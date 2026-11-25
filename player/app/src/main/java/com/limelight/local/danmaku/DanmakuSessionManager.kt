@@ -53,6 +53,7 @@ class DanmakuSessionManager(
         Thread(r, "depth3d-danmaku-io").apply { isDaemon = true }
     }
     private val closed = AtomicBoolean(false)
+    private val glUnavailable = AtomicBoolean(false)
     private val sidecarLoadGen = AtomicLong(0L)
 
     private val rasterizer = DanmakuRasterizer()
@@ -110,6 +111,25 @@ class DanmakuSessionManager(
         }
     }
 
+    /**
+     * Permanently stops danmaku fetching & ticking for this session when native GPU atlas/swapchain
+     * initialization fails so we never keep polling plugin `danmaku` endpoints pointlessly.
+     */
+    fun markGlUnavailable() {
+        if (!glUnavailable.compareAndSet(false, true)) return
+        sidecarLoadGen.incrementAndGet()
+        hasActiveSource = false
+        onLoadFailedChanged(false)
+        post {
+            handler.removeCallbacks(tickTask)
+            tickScheduled = false
+            fetcher.setFetchPaused(true)
+            fetcher.setDataSource(null, engine.currentSettings.mergeDuplicates)
+            engine.resetForNewItem(latestMediaMs)
+            tickOnWorker(forcePush = true)
+        }
+    }
+
     /** Configures a plugin item's danmaku source through non-blocking [PluginPlayerSession.fetchDanmakuIfIdle]. */
     fun bindPluginSource(
         session: PluginPlayerSession?,
@@ -118,16 +138,17 @@ class DanmakuSessionManager(
         mergeDuplicates: Boolean,
     ) {
         sidecarLoadGen.incrementAndGet()
-        hasActiveSource = supported && session != null
+        val effectiveSupported = supported && session != null
+        hasActiveSource = effectiveSupported && !glUnavailable.get()
         latestMediaMs = startMediaMs.coerceAtLeast(0L)
-        onSupportChanged(hasActiveSource)
+        onSupportChanged(effectiveSupported)
         onLoadFailedChanged(false)
         post {
             engine.resetForNewItem(startMediaMs)
             rendererRef?.clearDanmakuAtlas()
-            if (supported && session != null) {
+            if (effectiveSupported && !glUnavailable.get()) {
                 val src = DanmakuDataSource { fromMs, toMs ->
-                    val list = session.fetchDanmakuIfIdle(fromMs, toMs)
+                    val list = session!!.fetchDanmakuIfIdle(fromMs, toMs)
                     if (list == null) DanmakuFetchResult.Busy else DanmakuFetchResult.Loaded(list)
                 }
                 fetcher.setDataSource(
@@ -167,11 +188,12 @@ class DanmakuSessionManager(
             tickOnWorker(forcePush = true)
         }
         val xmlUrl = DanmakuXmlParser.sidecarXmlUrlFor(videoUri?.toString()) ?: return
+        if (glUnavailable.get()) return
         val headersCopy = HashMap(httpHeaders)
         ioExecutor.execute {
-            if (closed.get() || sidecarLoadGen.get() != loadGen) return@execute
+            if (closed.get() || glUnavailable.get() || sidecarLoadGen.get() != loadGen) return@execute
             val parsed = loadSidecarXmlBlocking(videoUri, xmlUrl, headersCopy)
-            if (closed.get() || sidecarLoadGen.get() != loadGen) return@execute
+            if (closed.get() || glUnavailable.get() || sidecarLoadGen.get() != loadGen) return@execute
             if (parsed == null || parsed.isEmpty()) return@execute
 
             // Bucket once by 60-second window so playback only slices active windows in O(1)
@@ -182,7 +204,7 @@ class DanmakuSessionManager(
             }
             val totalCount = parsed.size
             post {
-                if (closed.get() || sidecarLoadGen.get() != loadGen) return@post
+                if (closed.get() || glUnavailable.get() || sidecarLoadGen.get() != loadGen) return@post
                 hasActiveSource = true
                 onSupportChanged(true)
                 val src = DanmakuDataSource { fromMs, _ ->
@@ -244,7 +266,7 @@ class DanmakuSessionManager(
 
     override fun setFetchPaused(paused: Boolean) {
         post {
-            fetcher.setFetchPaused(paused)
+            fetcher.setFetchPaused(paused || glUnavailable.get())
         }
     }
 
@@ -300,8 +322,11 @@ class DanmakuSessionManager(
     }
 
     fun retryFetch() {
+        if (glUnavailable.get()) return
         post {
-            fetcher.retryCurrentWindow()
+            if (!glUnavailable.get()) {
+                fetcher.retryCurrentWindow()
+            }
         }
     }
 
@@ -384,7 +409,7 @@ class DanmakuSessionManager(
     }
 
     private fun scheduleNextTickIfNeeded() {
-        if (closed.get() || tickScheduled) return
+        if (closed.get() || glUnavailable.get() || tickScheduled) return
         val hasPendingUploads = engine.activeItems.any { !it.rasterized }
         if (hasActiveSource && engine.currentSettings.on
             && (!engine.isPaused || engine.activeItems.isNotEmpty() || hasPendingUploads)

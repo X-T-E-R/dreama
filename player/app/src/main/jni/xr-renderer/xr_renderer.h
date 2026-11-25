@@ -527,6 +527,8 @@ typedef struct XrCtx {
     // Draws the frame again with nothing new from the decoder, so the switch
     // shows at once on a picture that is standing still
     int warpRedraw;
+    int acquireFailStreak;
+    int64_t lastAcquireFailLogNs;
     // How many eyes the last draw left in the swapchain, which the video
     // layers follow: both halves, or the left one to both eyes
     int drawnEyes;

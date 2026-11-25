@@ -490,7 +490,18 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
 
     uint32_t imageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
-    if (!checkXr(xrAcquireSwapchainImage(ctx->swapchain, &acquireInfo, &imageIndex), "acquire image")) {
+    XrResult acqRes = xrAcquireSwapchainImage(ctx->swapchain, &acquireInfo, &imageIndex);
+    if (XR_FAILED(acqRes)) {
+        // Rate-limit acquire error logs (first failure, then at most once per 2 s) so a
+        // persistent failure while warpRedraw retries does not flood logcat every frame.
+        int64_t tNow = nowNs();
+        if (ctx->acquireFailStreak == 0
+                || tNow - ctx->lastAcquireFailLogNs >= 2000000000LL) {
+            LOGE("acquire image failed: %d (consecutive=%d)",
+                 (int)acqRes, ctx->acquireFailStreak + 1);
+            ctx->lastAcquireFailLogNs = tNow;
+        }
+        ctx->acquireFailStreak++;
         // S3: warpRedraw was cleared at the top of renderVideoFrame; re-arm it so a paused
         // video (especially right after a stereo swapchain upgrade with swapchainHasFrame == 0)
         // retries rendering on the next frame instead of remaining black.
@@ -505,6 +516,7 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         }
         return;
     }
+    ctx->acquireFailStreak = 0;
     XrSwapchainImageWaitInfo waitInfo = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
     waitInfo.timeout = XR_INFINITE_DURATION;
     xrWaitSwapchainImage(ctx->swapchain, &waitInfo);

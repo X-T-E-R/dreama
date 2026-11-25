@@ -1470,6 +1470,10 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrDanmakuUnavailable() {
         danmakuGlUnavailableUi = true;
+        DanmakuSessionManager dm = danmakuManager;
+        if (dm != null) {
+            dm.markGlUnavailable();
+        }
         final XrRenderer r = renderer;
         if (r != null) {
             r.showNotice(getString(R.string.vr_danmaku_unavailable_toast), null);
