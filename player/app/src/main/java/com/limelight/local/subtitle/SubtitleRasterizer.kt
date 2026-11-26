@@ -427,6 +427,7 @@ object SubtitleTextPanelLayout {
     const val BG_PILL_COLOR_ARGB = 0xA30E0F12.toInt() // #0E0F12 64% (§6.11)
     const val BG_BELOW_SOFT_COLOR_ARGB = 0x940E0F12.toInt() // #0E0F12 58% soft dark backing behind text
     const val R9_MIN_ANGULAR_FRAC = 0.6f
+    const val MAX_RENDER_LINES = 8
 
     @JvmStatic
     fun r9LegibilityScale(refScreenFovDeg: Float, actualScreenFovDeg: Float): Float {
@@ -449,7 +450,9 @@ object SubtitleTextPanelLayout {
         sheetWidth: Int = XrShared.SUBTITLE_TEX_W,
         sheetHeight: Int = XrShared.SUBTITLE_TEX_H,
     ): SubtitleTextPanelMetrics {
-        val n = lineCount.coerceIn(1, 3)
+        // U4: Support 4+ line text cues cleanly (clamping fontPx inside maxBlockH if needed)
+        // so tall multi-line cues measure their true height fraction > 3-line slot.
+        val n = lineCount.coerceIn(1, MAX_RENDER_LINES)
         val refFov = refScreenFovDeg.coerceIn(12.0f, 110.0f)
         val actFov = actualScreenFovDeg.coerceIn(12.0f, 110.0f)
         val chosenDeg = settings.fontAngularDeg()
@@ -760,7 +763,7 @@ class SubtitleRasterizer {
         actualScreenFovDeg: Float,
         authoredTopAligned: Boolean,
     ) {
-        val lineCount = lines.size.coerceAtMost(3)
+        val lineCount = lines.size.coerceIn(1, SubtitleTextPanelLayout.MAX_RENDER_LINES)
         val metrics = SubtitleTextPanelLayout.computeMetrics(
             lineCount = lineCount,
             settings = settings,

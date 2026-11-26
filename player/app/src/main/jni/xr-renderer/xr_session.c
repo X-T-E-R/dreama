@@ -1005,6 +1005,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
     ctx->lastScreenFovDeg = 50.0f;
     ctx->lastScreenVFovDeg = 28.125f;
+    overlayToastPlacementInit(&ctx->toastPlacement);
     ctx->localMedia = localMedia ? 1 : 0;
     ctx->stereoSourceFormat = (initialSourceFormat >= STEREO_SRC_AUTO
                                && initialSourceFormat <= STEREO_SRC_OU)

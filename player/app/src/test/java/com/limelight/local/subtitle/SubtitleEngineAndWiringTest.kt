@@ -2514,4 +2514,104 @@ class SubtitleEngineAndWiringTest {
             testBmp.recycle()
         }
     }
+
+    @Test
+    fun reviewRound4U4TallBitmapAndFourLineTextReserveStickyForTrack() {
+        var now = 0L
+        val ctrl = SubtitleTimelineController { now }
+        ctrl.onPlayerReady(0L, actuallyPlaying = true, speed = 1.0f)
+
+        val twoLineSlot = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+            slotLines = 2,
+            settings = ctrl.settings,
+            refScreenFovDeg = 50f,
+            actualScreenFovDeg = 50f,
+        )
+        val threeLineSlot = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+            slotLines = 3,
+            settings = ctrl.settings,
+            refScreenFovDeg = 50f,
+            actualScreenFovDeg = 50f,
+        )
+        assertTrue("3-line slot > 2-line slot", threeLineSlot > twoLineSlot + 0.08f)
+
+        // --- Part 1: Tall bitmap cue taller than the 3-line slot ---
+        ctrl.selectEmbedded("emb:pgs_tall")
+        assertEquals(twoLineSlot, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+
+        // Small bitmap cue within 2-line slot leaves reserve unchanged
+        assertEquals(twoLineSlot, ctrl.recordMeasuredCueHeight(0.26f), 1e-5f)
+        assertEquals(2, ctrl.evaluate().reservedSlotLines)
+        assertEquals(twoLineSlot, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+
+        // Tall bitmap cue taller than 3-line slot (0.78f > threeLineSlot):
+        // reserve becomes max(3-line slot, 0.78f) == 0.78f and STAYS sticky on subsequent small cues!
+        val grown = ctrl.recordMeasuredCueHeight(0.78f)
+        assertEquals(0.78f, grown, 1e-5f)
+        val cmdAfterTall = ctrl.evaluate()
+        assertEquals(3, cmdAfterTall.reservedSlotLines)
+        assertEquals(0.78f, cmdAfterTall.reserveHeightFrac, 1e-5f)
+
+        // Subsequent smaller bitmap cue does NOT shrink the sticky reserve
+        assertEquals(0.78f, ctrl.recordMeasuredCueHeight(0.24f), 1e-5f)
+        assertEquals(0.78f, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+
+        // Even taller bitmap cue (0.89f) raises the sticky reserve monotonically
+        assertEquals(0.89f, ctrl.recordMeasuredCueHeight(0.89f), 1e-5f)
+        assertEquals(0.89f, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+
+        // Changing bitmapScalePct resets sticky reserve back to 2-line slot
+        ctrl.updateSettings(ctrl.settings.copy(bitmapScalePct = 120))
+        assertEquals(2, ctrl.evaluate().reservedSlotLines)
+        assertEquals(twoLineSlot, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+
+        // Re-grow then verify track switch resets back to 2-line slot
+        assertEquals(0.82f, ctrl.recordMeasuredCueHeight(0.82f), 1e-5f)
+        assertEquals(0.82f, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+        ctrl.selectEmbedded("emb:text_4line")
+        assertEquals(2, ctrl.evaluate().reservedSlotLines)
+        assertEquals(twoLineSlot, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+
+        // --- Part 2: 4-line text cue taller than the 3-line slot ---
+        val fourLineMetrics = SubtitleTextPanelLayout.computeMetrics(
+            lineCount = 4,
+            settings = ctrl.settings,
+            refScreenFovDeg = 50f,
+            actualScreenFovDeg = 50f,
+        )
+        assertTrue(
+            "4-line text cue height (${fourLineMetrics.contentHeightFrac}) must exceed 3-line slot ($threeLineSlot)",
+            fourLineMetrics.contentHeightFrac > threeLineSlot + 0.08f,
+        )
+
+        val fourLines = listOf("第一行", "第二行", "第三行", "第四行")
+            .map { StyledSubtitleLine(listOf(StyledTextSpan(it))) }
+        ctrl.onEmbeddedCues(EmbeddedCueSnapshot(lines = fourLines))
+        val cmd4 = ctrl.evaluate()
+        assertEquals(3, cmd4.reservedSlotLines)
+        assertEquals(fourLineMetrics.contentHeightFrac, cmd4.reserveHeightFrac, 1e-5f)
+
+        // Subsequent 1-line cue keeps the sticky 4-line reserve for the rest of the track!
+        val oneLine = listOf(StyledSubtitleLine(listOf(StyledTextSpan("回到单行"))))
+        ctrl.onEmbeddedCues(EmbeddedCueSnapshot(lines = oneLine))
+        val cmdAfter4 = ctrl.evaluate()
+        assertEquals(3, cmdAfter4.reservedSlotLines)
+        assertEquals(fourLineMetrics.contentHeightFrac, cmdAfter4.reserveHeightFrac, 1e-5f)
+
+        // Changing font size resets sticky reserve back to 2-line slot at the new size
+        ctrl.updateSettings(ctrl.settings.copy(sizeTier = TextSizeTier.SMALL))
+        val smallTwoLine = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+            slotLines = 2,
+            settings = ctrl.settings,
+            refScreenFovDeg = 50f,
+            actualScreenFovDeg = 50f,
+        )
+        val cmdSmall = ctrl.evaluate()
+        assertEquals(2, cmdSmall.reservedSlotLines)
+        assertEquals(smallTwoLine, cmdSmall.reserveHeightFrac, 1e-5f)
+
+        // Turning subtitles OFF clears reserve to 0
+        ctrl.selectOff()
+        assertEquals(0.0f, ctrl.evaluate().reserveHeightFrac, 1e-5f)
+    }
 }

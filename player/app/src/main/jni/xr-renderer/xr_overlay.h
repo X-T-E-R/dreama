@@ -104,8 +104,10 @@
 #define OVERLAY_BAR_YIELD_WITH_SUB_MIN_BOT_DEG (-48.0f)
 #define OVERLAY_TOAST_YIELD_GAP_DEG       2.7f
 #define OVERLAY_TOAST_CLEARANCE_GAP_DEG   1.3f
+#define OVERLAY_TOAST_SIDE_HYST_DEG       2.0f
 #define OVERLAY_TOAST_YIELD_MIN_CENTER_DEG (-26.0f)
 #define OVERLAY_STRIP_SIDE_HYST_DEG       2.0f
+#define OVERLAY_STRIP_RESERVE_REDECIDE_DEG 0.5f
 // Below-screen subtitle placement constants (default SUBTITLE_POS_BELOW)
 #define OVERLAY_SUBTITLE_BELOW_GAP_DEG    0.6f
 #define OVERLAY_SUBTITLE_BELOW_MIN_BOT    (-50.0f)
@@ -394,8 +396,9 @@ void overlayScaleSubtitleSurfaceBottomAnchored(XrPosef screenPose, OverlaySurfac
 #define OVERLAY_STRIP_REF_DIST_M 3.0f
 float overlayStripDistanceScale(float screenDistM);
 
-// T1: Latched side state for ABOVE/BELOW strips so mid-playback subtitle reserve never flips
-// the strip between ABOVE and BELOW until the screen itself moves (with 2 deg hysteresis).
+// T1/U2: Latched side state for ABOVE/BELOW strips so mid-playback cues never flip the strip
+// between ABOVE and BELOW until the screen moves (2 deg hysteresis) or belowTopOffsetDeg changes
+// by > 0.5 deg (subtitles toggled, position switched, track loaded later, or sticky slot expansion).
 typedef struct {
     int initialized;
     int requestedPos;
@@ -405,6 +408,7 @@ typedef struct {
     float lastScreenCenterElevDeg;
     float lastScreenPitchDeg;
     float lastScreenDistM;
+    float lastBelowTopOffsetDeg;
 } DanmakuStripSideState;
 
 void overlayStripSideInit(DanmakuStripSideState* st);
@@ -498,6 +502,41 @@ float overlayComputeToastElevDeg(int danmakuActive, int effectivePos,
                                  int subtitleAboveActive, float subtitleAboveTopElevDeg,
                                  float screenVFovDeg,
                                  float defaultDropDeg, float toastHalfHeightDeg);
+
+// U5: Stateful toast & readout placement latch (allocation-free, embedded in XrCtx):
+// - Readout stays strictly at the elevation chosen at the start of an adjust gesture (no mid-gesture jump).
+// - Notice toasts apply 2 deg side hysteresis across notices, never flip while fading out, and never
+//   flip side more than once per subtitle/BELOW-strip toggle.
+typedef struct {
+    int readoutLatched;
+    float readoutElevDeg;
+    int lastToastSide;         // 0 = unset, -1 = below, +1 = above
+    int noticeActive;
+    int noticeKind;
+    int noticeArg;
+    float noticeElevDeg;
+    int noticeSide;            // -1 = below, +1 = above
+    int lastStackMask;         // bit 0: subBelowActive, bit 1: dmBelowActive
+    int flippedThisToggle;
+} OverlayToastPlacementState;
+
+void overlayToastPlacementInit(OverlayToastPlacementState* st);
+float overlayStepReadoutElevDeg(OverlayToastPlacementState* st, int readoutActive,
+                                int danmakuActive, int effectivePos,
+                                float dmTopElevDeg, float dmBotElevDeg,
+                                int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                float screenVFovDeg,
+                                float defaultDropDeg, float toastHalfHeightDeg);
+float overlayStepNoticeToastElevDeg(OverlayToastPlacementState* st,
+                                    int toastVisible, int fadingOut,
+                                    int noticeKind, int noticeArg,
+                                    int danmakuActive, int effectivePos,
+                                    float dmTopElevDeg, float dmBotElevDeg,
+                                    int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                    int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                    float screenVFovDeg,
+                                    float defaultDropDeg, float toastHalfHeightDeg);
 
 int overlayCountLocalLayers(const OverlayLayerFlags* f);
 
@@ -811,21 +850,16 @@ typedef struct {
     float contentBotElevDeg;    // bottom of actual visible text (screen-relative deg)
     float slotBotElevDeg;       // T1: stable bottom of reserved subtitle slot (screen-relative deg)
     float belowReserveDeg;      // T1: stable reserve below picBot for BELOW danmaku & transport bar stacking
-    float avoidLiftDeg;         // T7: smooth upward yield (deg >= 0) when a pinned palette overlaps the slot
 } OverlaySubtitlePlacementLayout;
 
 void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* cfg,
                                           OverlaySubtitlePlacementLayout* out);
 
-// T7: Reuses SubtitleAvoidanceState (hysteresis, margin, 200 ms ease-out) to yield below-screen
-// (or fallback-inside) subtitles upward when a pinned palette overlaps the subtitle slot,
-// without disturbing belowReserveDeg, transport bar, or danmaku stacking.
-float overlayStepSubtitleBelowAvoidance(SubtitleAvoidanceState* avoid,
-                                        const OverlaySubtitlePlacementLayout* lay,
-                                        float screenCenterElevDeg, float screenVFovDeg,
-                                        int occluderActive, float occluderTopElevDeg,
-                                        float occluderBotElevDeg, int occluderHorizOverlap,
-                                        float dtSec);
+// U3: Computes the OpenXR GL-origin subImage crop rect (offsetY, extentH) for the top-aligned
+// visible content slice of the 1440x400 subtitle swapchain when T8 fallbackInside runs the
+// real in-picture subtitle path (band bits, stereoscopic pop-out, avoidance, R9 size floor).
+void overlayComputeSubtitleFallbackInsideRect(float contentHeightFrac,
+                                              int* outOffsetY, int* outExtentH);
 
 // Builds flat quad or coaxial curved cylinder surface for the below/above-screen subtitle panel
 // strictly in screenPose's plane orientation (follows tilt/curve/distance), zero extra pop-out,

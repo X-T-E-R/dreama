@@ -184,10 +184,27 @@ class SubtitleTimelineController(
     private var lastVisualStyleKey: Long = 0L
     private var lastVisible: Boolean = false
     private var stickySlotLines: Int = 2
+    private var stickyMinReserveFrac: Float = 0.0f
     private var lastReserveHeightFrac: Float = 0.0f
     private var pendingDepthAnim: Boolean = false
     private var stateDirty: Boolean = true
     private var forceRedraw: Boolean = false
+
+    private fun resetStickyReserve() {
+        stickySlotLines = 2
+        stickyMinReserveFrac = 0.0f
+    }
+
+    private fun computeEffectiveReserveHeightFrac(trackActive: Boolean): Float {
+        if (!trackActive) return 0.0f
+        val baseSlot = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+            slotLines = stickySlotLines,
+            settings = settings,
+            refScreenFovDeg = screenFovDeg,
+            actualScreenFovDeg = actualScreenFovDeg,
+        )
+        return max(baseSlot, stickyMinReserveFrac)
+    }
 
     val isExternalTrackFailed: Boolean
         get() = mode == SubtitleActiveMode.EXTERNAL_FAILED
@@ -222,8 +239,8 @@ class SubtitleTimelineController(
             || next.bitmapScalePct != prev.bitmapScalePct
             || next.position != prev.position
         ) {
-            // T1: Reset sticky 3-line slot back to 2 lines when font size / scale / position changes.
-            stickySlotLines = 2
+            // T1/U4: Reset sticky slot & tall-cue reserve back to 2 lines when font size / scale / position changes.
+            resetStickyReserve()
         }
         val depthChanged = next.floatAuto != prev.floatAuto
             || next.floatAutoOffsetSteps != prev.floatAutoOffsetSteps
@@ -284,7 +301,7 @@ class SubtitleTimelineController(
         externalIndex = null
         embeddedActive = EmbeddedCueSnapshot()
         delayedEmbedded.clear()
-        stickySlotLines = 2
+        resetStickyReserve()
         stateDirty = true
     }
 
@@ -295,7 +312,7 @@ class SubtitleTimelineController(
         externalIndex = null
         embeddedActive = EmbeddedCueSnapshot()
         delayedEmbedded.clear()
-        stickySlotLines = 2
+        resetStickyReserve()
         stateDirty = true
     }
 
@@ -308,7 +325,7 @@ class SubtitleTimelineController(
         if (trackChanged) {
             embeddedActive = EmbeddedCueSnapshot()
             delayedEmbedded.clear()
-            stickySlotLines = 2
+            resetStickyReserve()
             forceRedraw = true
         }
         stateDirty = true
@@ -322,7 +339,7 @@ class SubtitleTimelineController(
         externalIndex = null
         embeddedActive = EmbeddedCueSnapshot()
         delayedEmbedded.clear()
-        stickySlotLines = 2
+        resetStickyReserve()
         stateDirty = true
         return gen
     }
@@ -332,7 +349,7 @@ class SubtitleTimelineController(
         if (gen != loadGeneration || activeTrackId != trackId) return false
         externalIndex = SubtitleTimelineIndex(cues)
         mode = SubtitleActiveMode.EXTERNAL_READY
-        stickySlotLines = 2
+        resetStickyReserve()
         forceRedraw = true
         stateDirty = true
         return true
@@ -344,6 +361,46 @@ class SubtitleTimelineController(
             stickySlotLines = 3
             stateDirty = true
         }
+    }
+
+    /**
+     * T1/U4: Records an actual rasterized cue height fraction (bitmap or 4+ line text cue).
+     * - Exceeding the 2-line slot promotes sticky slot to 3 lines.
+     * - Exceeding the 3-line slot grows the sticky track reserve to `max(3-line slot, cue height)`
+     *   for the rest of the track so the transport bar and BELOW danmaku strip never overlap it.
+     */
+    fun recordMeasuredCueHeight(measuredHeightFrac: Float): Float {
+        val trackActive = mode == SubtitleActiveMode.EMBEDDED || mode == SubtitleActiveMode.EXTERNAL_READY
+        if (!trackActive) return 0.0f
+        val cueFrac = measuredHeightFrac.coerceIn(0.16f, 1.0f)
+        val twoLineFrac = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+            slotLines = 2,
+            settings = settings,
+            refScreenFovDeg = screenFovDeg,
+            actualScreenFovDeg = actualScreenFovDeg,
+        )
+        val threeLineFrac = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+            slotLines = 3,
+            settings = settings,
+            refScreenFovDeg = screenFovDeg,
+            actualScreenFovDeg = actualScreenFovDeg,
+        )
+        if (cueFrac > twoLineFrac + 0.01f && stickySlotLines < 3) {
+            stickySlotLines = 3
+            stateDirty = true
+        }
+        if (cueFrac > threeLineFrac + 1e-3f) {
+            if (stickySlotLines < 3) {
+                stickySlotLines = 3
+            }
+            if (cueFrac > stickyMinReserveFrac + 1e-4f) {
+                stickyMinReserveFrac = cueFrac
+                stateDirty = true
+            }
+        }
+        val effective = computeEffectiveReserveHeightFrac(trackActive)
+        lastReserveHeightFrac = effective
+        return effective
     }
 
     /** Marks the active external track failed without affecting video playback or other tracks. */
@@ -385,7 +442,7 @@ class SubtitleTimelineController(
         delayedEmbedded.clear()
         lastVisible = false
         lastContentKey = 0L
-        stickySlotLines = 2
+        resetStickyReserve()
         stateDirty = true
     }
 
@@ -483,22 +540,39 @@ class SubtitleTimelineController(
         val trackActive = mode == SubtitleActiveMode.EMBEDDED || mode == SubtitleActiveMode.EXTERNAL_READY
 
         val visible = lines.isNotEmpty() || bitmaps.isNotEmpty()
-        // T1: Stable below-screen slot reservation: 2 lines while track is active, promoted to 3 lines
-        // only when a 3-line cue is shown and sticky until track/size/new-video reset; 0 when off.
-        if (trackActive && visible && bitmaps.isEmpty() && lines.size >= 3 && stickySlotLines < 3) {
-            stickySlotLines = 3
+        // T1/U4: Stable below-screen slot reservation: 2 lines while track is active, promoted to
+        // 3 lines when a 3-line cue is shown, and expanded to max(3-line slot, cue height) sticky
+        // for the track when a 4+ line text cue (or tall bitmap cue via recordMeasuredCueHeight)
+        // exceeds the 3-line slot; reset on track/size/scale/position/new-video; 0 when off.
+        if (trackActive && visible && bitmaps.isEmpty()) {
+            if (lines.size >= 3 && stickySlotLines < 3) {
+                stickySlotLines = 3
+            }
+            if (lines.size >= 4) {
+                val belowSettings = if (settings.position == SubtitlePosition.BELOW) {
+                    settings
+                } else {
+                    settings.copy(position = SubtitlePosition.BELOW)
+                }
+                val tallFrac = SubtitleTextPanelLayout.computeMetrics(
+                    lineCount = lines.size,
+                    settings = belowSettings,
+                    refScreenFovDeg = screenFovDeg,
+                    actualScreenFovDeg = actualScreenFovDeg,
+                ).contentHeightFrac
+                val threeLineFrac = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+                    slotLines = 3,
+                    settings = settings,
+                    refScreenFovDeg = screenFovDeg,
+                    actualScreenFovDeg = actualScreenFovDeg,
+                )
+                if (tallFrac > threeLineFrac + 1e-3f && tallFrac > stickyMinReserveFrac + 1e-4f) {
+                    stickyMinReserveFrac = tallFrac
+                }
+            }
         }
         val reservedSlotLines = if (trackActive) stickySlotLines else 0
-        val reserveHeightFrac = if (trackActive) {
-            SubtitleTextPanelLayout.computeStableReserveHeightFrac(
-                slotLines = reservedSlotLines,
-                settings = settings,
-                refScreenFovDeg = screenFovDeg,
-                actualScreenFovDeg = actualScreenFovDeg,
-            )
-        } else {
-            0.0f
-        }
+        val reserveHeightFrac = computeEffectiveReserveHeightFrac(trackActive)
         val reserveChanged = kotlin.math.abs(reserveHeightFrac - lastReserveHeightFrac) > 1e-4f
         lastReserveHeightFrac = reserveHeightFrac
 

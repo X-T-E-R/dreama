@@ -1368,7 +1368,13 @@ void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
                     || fabsf(elev - sideState->lastScreenCenterElevDeg) > 0.05f
                     || fabsf(pitchDeg - sideState->lastScreenPitchDeg) > 0.05f
                     || fabsf(curDist - sideState->lastScreenDistM) > 0.01f;
-            if (needInit) {
+            // U2: Re-decide whenever belowTopOffsetDeg changes by > 0.5 deg (subtitles toggled,
+            // position switched, track loaded later, or sticky slot expansion) so the BELOW strip
+            // is never squeezed past -50 deg nor left stuck on its fallback side.
+            int reserveChanged = (!needInit
+                    && fabsf(belowOffset - sideState->lastBelowTopOffsetDeg)
+                       > OVERLAY_STRIP_RESERVE_REDECIDE_DEG) ? 1 : 0;
+            if (needInit || reserveChanged) {
                 if (pos == DANMAKU_POS_ABOVE) {
                     if (availAbove < minNeeded - 1e-3f && availBelow >= minNeeded - 1e-3f) {
                         chosenSide = DANMAKU_POS_BELOW;
@@ -1381,7 +1387,7 @@ void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
                 }
             }
             else if (!screenMoved) {
-                // Screen has not moved: preserve latched side unconditionally mid-playback.
+                // Screen and reserve unchanged: preserve latched side mid-playback.
                 chosenSide = (sideState->latchedSide == DANMAKU_POS_ABOVE
                               || sideState->latchedSide == DANMAKU_POS_BELOW)
                         ? sideState->latchedSide : pos;
@@ -1416,7 +1422,7 @@ void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
                     }
                 }
             }
-            if (needInit || screenMoved) {
+            if (needInit || screenMoved || reserveChanged) {
                 sideState->initialized = 1;
                 sideState->requestedPos = pos;
                 sideState->latchedSide = chosenSide;
@@ -1425,6 +1431,7 @@ void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
                 sideState->lastScreenCenterElevDeg = elev;
                 sideState->lastScreenPitchDeg = pitchDeg;
                 sideState->lastScreenDistM = curDist;
+                sideState->lastBelowTopOffsetDeg = belowOffset;
             }
         }
 
@@ -1927,21 +1934,40 @@ float overlayComputeToastDropDeg(int danmakuActive, int effectivePos,
     return drop > defDrop ? drop : defDrop;
 }
 
-float overlayComputeToastElevDeg(int danmakuActive, int effectivePos,
-                                 float dmTopElevDeg, float dmBotElevDeg,
-                                 int subtitleBelowActive, float subtitleSlotBotElevDeg,
-                                 int subtitleAboveActive, float subtitleAboveTopElevDeg,
-                                 float screenVFovDeg,
-                                 float defaultDropDeg, float toastHalfHeightDeg) {
+static float computeToastElevInternal(int danmakuActive, int effectivePos,
+                                      float dmTopElevDeg, float dmBotElevDeg,
+                                      int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                      int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                      float screenVFovDeg,
+                                      float defaultDropDeg, float toastHalfHeightDeg,
+                                      int preferredSide, float* outBelowCand, float* outAboveCand,
+                                      int* outAboveFits) {
     float defDrop = defaultDropDeg > 0.0f ? defaultDropDeg : SCREEN_READOUT_DROP_DEG;
     float halfH = toastHalfHeightDeg > 0.1f ? toastHalfHeightDeg : (SCREEN_READOUT_FOV_H_DEG * 0.5f);
     int dmBelow = (danmakuActive && effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
     int subBelow = subtitleBelowActive ? 1 : 0;
+    float edgeOffset = halfH + OVERLAY_TOAST_CLEARANCE_GAP_DEG;
+
+    // Always compute the above-screen candidate so U5 callers holding the ABOVE side stay valid
+    // even if below-screen overlays briefly turn off mid-display.
+    float picTop = screenVFovDeg > 2.0f ? (screenVFovDeg * 0.5f) : 14.5f;
+    float overTopElev = picTop;
+    if (danmakuActive && effectivePos == DANMAKU_POS_ABOVE && dmTopElevDeg > overTopElev) {
+        overTopElev = dmTopElevDeg;
+    }
+    if (subtitleAboveActive && subtitleAboveTopElevDeg > overTopElev) {
+        overTopElev = subtitleAboveTopElevDeg;
+    }
+    float aboveCand = overTopElev + edgeOffset;
+    int aboveFits = (aboveCand + halfH <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f) ? 1 : 0;
+
     if (!dmBelow && !subBelow) {
+        if (outBelowCand != NULL) *outBelowCand = -defDrop;
+        if (outAboveCand != NULL) *outAboveCand = aboveCand;
+        if (outAboveFits != NULL) *outAboveFits = aboveFits;
         return -defDrop;
     }
 
-    float edgeOffset = halfH + OVERLAY_TOAST_CLEARANCE_GAP_DEG;
     float stackBotElev;
     if (dmBelow && subBelow) {
         stackBotElev = dmBotElevDeg < subtitleSlotBotElevDeg ? dmBotElevDeg : subtitleSlotBotElevDeg;
@@ -1956,27 +1982,154 @@ float overlayComputeToastElevDeg(int danmakuActive, int effectivePos,
     if (belowCand > -defDrop) {
         belowCand = -defDrop;
     }
-
-    float picTop = screenVFovDeg > 2.0f ? (screenVFovDeg * 0.5f) : 14.5f;
-    float overTopElev = picTop;
-    if (danmakuActive && effectivePos == DANMAKU_POS_ABOVE && dmTopElevDeg > overTopElev) {
-        overTopElev = dmTopElevDeg;
-    }
-    if (subtitleAboveActive && subtitleAboveTopElevDeg > overTopElev) {
-        overTopElev = subtitleAboveTopElevDeg;
-    }
-    float aboveCand = overTopElev + edgeOffset;
-    int aboveFits = (aboveCand + halfH <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f) ? 1 : 0;
-
-    // T2: Pick whichever side clearing the full stack is closer to gaze (within +55 deg top limit).
-    if (aboveFits && fabsf(aboveCand) < fabsf(belowCand)) {
-        return aboveCand;
-    }
     float minBelowCenter = OVERLAY_BELOW_MIN_BOT_DEG + halfH;
     if (belowCand < minBelowCenter) {
         belowCand = minBelowCenter;
     }
-    return belowCand;
+    if (outBelowCand != NULL) *outBelowCand = belowCand;
+    if (outAboveCand != NULL) *outAboveCand = aboveCand;
+    if (outAboveFits != NULL) *outAboveFits = aboveFits;
+
+    if (!aboveFits) {
+        return belowCand;
+    }
+    float belowDist = fabsf(belowCand);
+    float aboveDist = fabsf(aboveCand);
+    if (preferredSide < 0) {
+        return (aboveDist + OVERLAY_TOAST_SIDE_HYST_DEG < belowDist) ? aboveCand : belowCand;
+    }
+    if (preferredSide > 0) {
+        return (belowDist + OVERLAY_TOAST_SIDE_HYST_DEG < aboveDist) ? belowCand : aboveCand;
+    }
+    return (aboveDist < belowDist) ? aboveCand : belowCand;
+}
+
+float overlayComputeToastElevDeg(int danmakuActive, int effectivePos,
+                                 float dmTopElevDeg, float dmBotElevDeg,
+                                 int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                 int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                 float screenVFovDeg,
+                                 float defaultDropDeg, float toastHalfHeightDeg) {
+    return computeToastElevInternal(danmakuActive, effectivePos, dmTopElevDeg, dmBotElevDeg,
+                                    subtitleBelowActive, subtitleSlotBotElevDeg,
+                                    subtitleAboveActive, subtitleAboveTopElevDeg,
+                                    screenVFovDeg, defaultDropDeg, toastHalfHeightDeg,
+                                    0, NULL, NULL, NULL);
+}
+
+void overlayToastPlacementInit(OverlayToastPlacementState* st) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+float overlayStepReadoutElevDeg(OverlayToastPlacementState* st, int readoutActive,
+                                int danmakuActive, int effectivePos,
+                                float dmTopElevDeg, float dmBotElevDeg,
+                                int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                float screenVFovDeg,
+                                float defaultDropDeg, float toastHalfHeightDeg) {
+    if (st == NULL) {
+        return overlayComputeToastElevDeg(danmakuActive, effectivePos, dmTopElevDeg, dmBotElevDeg,
+                                          subtitleBelowActive, subtitleSlotBotElevDeg,
+                                          subtitleAboveActive, subtitleAboveTopElevDeg,
+                                          screenVFovDeg, defaultDropDeg, toastHalfHeightDeg);
+    }
+    if (!readoutActive) {
+        st->readoutLatched = 0;
+        return 0.0f;
+    }
+    // U5: Keep the readout strictly where it was placed at the start of this adjust gesture.
+    if (!st->readoutLatched) {
+        st->readoutElevDeg = computeToastElevInternal(
+                danmakuActive, effectivePos, dmTopElevDeg, dmBotElevDeg,
+                subtitleBelowActive, subtitleSlotBotElevDeg,
+                subtitleAboveActive, subtitleAboveTopElevDeg,
+                screenVFovDeg, defaultDropDeg, toastHalfHeightDeg,
+                st->lastToastSide, NULL, NULL, NULL);
+        st->readoutLatched = 1;
+        st->lastToastSide = st->readoutElevDeg >= 0.0f ? 1 : -1;
+    }
+    return st->readoutElevDeg;
+}
+
+float overlayStepNoticeToastElevDeg(OverlayToastPlacementState* st,
+                                    int toastVisible, int fadingOut,
+                                    int noticeKind, int noticeArg,
+                                    int danmakuActive, int effectivePos,
+                                    float dmTopElevDeg, float dmBotElevDeg,
+                                    int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                    int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                    float screenVFovDeg,
+                                    float defaultDropDeg, float toastHalfHeightDeg) {
+    float belowCand = 0.0f, aboveCand = 0.0f;
+    int aboveFits = 0;
+    int prefSide = (st != NULL) ? st->lastToastSide : 0;
+    float freshElev = computeToastElevInternal(
+            danmakuActive, effectivePos, dmTopElevDeg, dmBotElevDeg,
+            subtitleBelowActive, subtitleSlotBotElevDeg,
+            subtitleAboveActive, subtitleAboveTopElevDeg,
+            screenVFovDeg, defaultDropDeg, toastHalfHeightDeg,
+            prefSide, &belowCand, &aboveCand, &aboveFits);
+    if (st == NULL) {
+        return freshElev;
+    }
+    int curStackMask = (subtitleBelowActive ? 1 : 0)
+            | ((danmakuActive && effectivePos == DANMAKU_POS_BELOW) ? 2 : 0);
+    int freshSide = freshElev >= 0.0f ? 1 : -1;
+
+    if (!toastVisible) {
+        st->noticeActive = 0;
+        st->flippedThisToggle = 0;
+        st->lastStackMask = curStackMask;
+        return freshElev;
+    }
+
+    if (!st->noticeActive || st->noticeKind != noticeKind || st->noticeArg != noticeArg) {
+        int flippedOnStart = (st->lastToastSide != 0 && freshSide != st->lastToastSide) ? 1 : 0;
+        st->noticeActive = 1;
+        st->noticeKind = noticeKind;
+        st->noticeArg = noticeArg;
+        st->noticeElevDeg = freshElev;
+        st->noticeSide = freshSide;
+        st->lastToastSide = freshSide;
+        st->lastStackMask = curStackMask;
+        st->flippedThisToggle = flippedOnStart;
+        return st->noticeElevDeg;
+    }
+
+    // Same notice still showing: never jump while fading out.
+    if (fadingOut) {
+        return st->noticeElevDeg;
+    }
+
+    // U5: Allow at most one side flip when a subtitle track or BELOW strip toggles mid-display;
+    // keep elevation clear on the current side otherwise so toggles never bounce a toast back and forth.
+    if (curStackMask != st->lastStackMask) {
+        st->lastStackMask = curStackMask;
+        if (freshSide != st->noticeSide) {
+            if (!st->flippedThisToggle) {
+                st->noticeSide = freshSide;
+                st->noticeElevDeg = freshElev;
+                st->lastToastSide = freshSide;
+                st->flippedThisToggle = 1;
+            }
+            else {
+                // Already flipped once for this toggle: stay on current side (keep clear on same side).
+                st->noticeElevDeg = (st->noticeSide > 0 && aboveFits) ? aboveCand : belowCand;
+            }
+        }
+        else {
+            st->noticeElevDeg = freshElev;
+        }
+    }
+    else {
+        // No toggle: hold the current side unconditionally, updating height only if needed to stay clear.
+        st->noticeElevDeg = (st->noticeSide > 0 && aboveFits) ? aboveCand : belowCand;
+    }
+    return st->noticeElevDeg;
 }
 
 int overlayCountLocalLayers(const OverlayLayerFlags* f) {
@@ -3302,70 +3455,18 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
     }
 }
 
-float overlayStepSubtitleBelowAvoidance(SubtitleAvoidanceState* avoid,
-                                        const OverlaySubtitlePlacementLayout* lay,
-                                        float screenCenterElevDeg, float screenVFovDeg,
-                                        int occluderActive, float occluderTopElevDeg,
-                                        float occluderBotElevDeg, int occluderHorizOverlap,
-                                        float dtSec) {
-    if (avoid == NULL || lay == NULL || (!lay->placedBelow && !lay->fallbackInside)) {
-        return 0.0f;
-    }
-    float vFov = screenVFovDeg > 2.0f ? screenVFovDeg : 28.125f;
-    float baseTop = screenCenterElevDeg + lay->contentTopElevDeg;
-    float baseBot = screenCenterElevDeg + (lay->placedBelow ? lay->slotBotElevDeg : lay->contentBotElevDeg);
-    float slotH = baseTop - baseBot;
-    if (slotH < 0.5f) {
-        slotH = 0.5f;
-    }
-    float screenTopWorld = screenCenterElevDeg + vFov * 0.5f;
-    float maxBot = screenTopWorld - slotH;
-    if (maxBot < baseBot) {
-        maxBot = baseBot;
-    }
-
-    int wantAvoid = 0;
-    if (occluderActive && occluderHorizOverlap) {
-        if (!avoid->avoiding) {
-            wantAvoid = (occluderTopElevDeg > baseBot && occluderBotElevDeg < baseTop) ? 1 : 0;
-        }
-        else {
-            wantAvoid = (occluderTopElevDeg > baseBot - SUBTITLE_AVOID_HYST_DEG
-                         && occluderBotElevDeg < baseBot + avoid->currentLiftDeg
-                                                 + slotH + SUBTITLE_AVOID_HYST_DEG) ? 1 : 0;
-        }
-    }
-    avoid->avoiding = wantAvoid;
-
-    float targetLift = 0.0f;
-    if (wantAvoid) {
-        targetLift = (occluderTopElevDeg + SUBTITLE_AVOID_MARGIN_DEG) - baseBot;
-        if (targetLift < 0.0f) targetLift = 0.0f;
-        float maxLift = maxBot - baseBot;
-        if (maxLift < 0.0f) maxLift = 0.0f;
-        if (targetLift > maxLift) targetLift = maxLift;
-    }
-
-    if (fabsf(targetLift - avoid->animToDeg) > 0.05f) {
-        avoid->animFromDeg = avoid->currentLiftDeg;
-        avoid->animToDeg = targetLift;
-        avoid->animActive = 1;
-        avoid->animElapsedS = 0.0f;
-    }
-    if (avoid->animActive) {
-        avoid->animElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
-        if (avoid->animElapsedS >= OVERLAY_DEPTH_ANIM_S) {
-            avoid->animActive = 0;
-            avoid->currentLiftDeg = avoid->animToDeg;
-        }
-        else {
-            float u = 1.0f - (avoid->animElapsedS / OVERLAY_DEPTH_ANIM_S);
-            float ease = 1.0f - u * u * u;
-            avoid->currentLiftDeg = avoid->animFromDeg
-                    + (avoid->animToDeg - avoid->animFromDeg) * ease;
-        }
-    }
-    return avoid->currentLiftDeg;
+void overlayComputeSubtitleFallbackInsideRect(float contentHeightFrac,
+                                              int* outOffsetY, int* outExtentH) {
+    float frac = clampf(contentHeightFrac > 0.01f ? contentHeightFrac : 0.38f, 0.16f, 1.0f);
+    int extentH = (int)roundf(frac * (float)SUBTITLE_TEX_H);
+    // Keep extentH >= 80 px so extentH / SUBTITLE_TEX_W >= 0.0556 > 0.05 (overlayVerticalFovDeg guard).
+    if (extentH < 80) extentH = 80;
+    if (extentH > SUBTITLE_TEX_H) extentH = SUBTITLE_TEX_H;
+    // nativeUploadSubtitle flips Android Bitmap top-down into OpenGL ES bottom-up swapchain rows,
+    // so the top `extentH` rows of the Bitmap live at GL y = [SUBTITLE_TEX_H - extentH, SUBTITLE_TEX_H).
+    int offsetY = SUBTITLE_TEX_H - extentH;
+    if (outOffsetY != NULL) *outOffsetY = offsetY;
+    if (outExtentH != NULL) *outExtentH = extentH;
 }
 
 int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
@@ -3393,14 +3494,14 @@ int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, fl
 
     // Anchor panel in screenPose's exact plane off the actual drawn edge (-drawnH/2 or +drawnH/2)
     // so both flat AND curved screens keep an exact 0.6 deg gap with zero overlap or drift.
+    // U1: In BELOW mode the slot NEVER moves above picBottom - gap (pinned palette sits in front).
     float gapRad = degToRad(clampf(lay->gapDeg, 0.05f, 15.0f));
-    float liftRad = lay->avoidLiftDeg > 0.0f ? degToRad(lay->avoidLiftDeg) : 0.0f;
     float contentFrac = clampf(lay->contentHeightFrac > 0.01f ? lay->contentHeightFrac : 0.38f,
                                0.12f, 1.0f);
     float yTopLocal;
     if (lay->placedBelow) {
         float botEdgeRad = atanf(-(drawnH * 0.5f) / d);
-        float topRad = clampf(botEdgeRad - gapRad + liftRad, degToRad(-82.0f), degToRad(82.0f));
+        float topRad = clampf(botEdgeRad - gapRad, degToRad(-82.0f), degToRad(82.0f));
         yTopLocal = d * tanf(topRad);
     }
     else if (lay->fallbackAbove) {
@@ -3414,11 +3515,6 @@ int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, fl
             float botRad = clampf(topEdgeRad + gapRad, degToRad(-80.0f), degToRad(80.0f));
             yContentBotLocal = d * tanf(botRad);
         }
-        yTopLocal = yContentBotLocal + panelH * contentFrac;
-    }
-    else if (lay->fallbackInside) {
-        float botRad = degToRad(clampf(lay->contentBotElevDeg + lay->avoidLiftDeg, -80.0f, 80.0f));
-        float yContentBotLocal = d * tanf(botRad);
         yTopLocal = yContentBotLocal + panelH * contentFrac;
     }
     else {

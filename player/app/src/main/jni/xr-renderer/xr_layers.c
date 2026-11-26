@@ -844,18 +844,15 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                         &screenDist, &curFov, &vFov,
                                         &scrCenterElevDeg, &scrPitchDeg);
 
-    int occActive = 0, occHoriz = 0;
-    float occTopElev = -90.0f, occBotElev = -90.0f;
-    computePinnedPaletteOccluder(ctx, view, head, curFov,
-                                 &occActive, &occTopElev, &occBotElev, &occHoriz);
-
     OverlaySurfaceGeom surf;
-    if (ctx->subtitlePosMode == SUBTITLE_POS_BELOW) {
-        // Default SUBTITLE_POS_BELOW: sits directly below the screen (0.6 deg gap, screen plane
-        // orientation, zero extra pop-out, width == screen width; falls back above screen / above
-        // ABOVE danmaku strip within +55 deg, or in-picture bottom if +55 deg is exceeded, T8;
-        // yields upward over an overlapping pinned palette reusing SubtitleAvoidanceState, T7).
-        OverlaySubtitlePlacementLayout subLay;
+    int subRectOffsetY = 0;
+    int subRectExtentH = SUBTITLE_TEX_H;
+    int useInsidePath = (ctx->subtitlePosMode != SUBTITLE_POS_BELOW) ? 1 : 0;
+    int isFallbackInside = 0;
+    OverlaySubtitlePlacementLayout subLay;
+    memset(&subLay, 0, sizeof(subLay));
+
+    if (!useInsidePath) {
         if (ctx->lastSubtitleLayoutValid) {
             subLay = ctx->lastSubtitleLayout;
         }
@@ -878,9 +875,19 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             scfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
             overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
         }
-        subLay.avoidLiftDeg = overlayStepSubtitleBelowAvoidance(
-                &ctx->subtitleAvoid, &subLay, scrCenterElevDeg, vFov,
-                occActive, occTopElev, occBotElev, occHoriz, subDt);
+        if (subLay.fallbackInside) {
+            // U3: T8 fallback-inside runs the REAL in-picture path (band bits published,
+            // stereoscopic pop-out measurement, pinned-palette avoidance, and R9 size floor),
+            // cropping the top-aligned BELOW texture slice so visible text sits at bottom.
+            useInsidePath = 1;
+            isFallbackInside = 1;
+        }
+    }
+
+    if (!useInsidePath) {
+        // Default SUBTITLE_POS_BELOW (and fallbackAbove): sits strictly in its below/above slot
+        // (0.6 deg gap, screen plane orientation, zero extra pop-out, width == screen width).
+        // U1: NEVER lifted into the picture over a pinned palette (the nearer palette sits in front).
         uint32_t zeroBits = 0;
         atomic_store_explicit(&ctx->subtitleBandTopBits, zeroBits, memory_order_relaxed);
         atomic_store_explicit(&ctx->subtitleBandBotBits, zeroBits, memory_order_relaxed);
@@ -892,10 +899,18 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
     else {
-        // T4: INSIDE mode matches main behaviour (all cues including ASS top-aligned dialogue go
-        // through normal bottom-anchored placement with pinned-palette avoidance and R9 size floor,
-        // keeping the fixed centre-of-screen elevation/floor bug fix).
-        float boxH = overlayVerticalFovDeg(curFov, (float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
+        // T4 + U1 + U3: Real 画面内 path (also entered on T8 fallbackInside): pinned-palette
+        // avoidance, band bits published for 3D foreground depth measurement, stereoscopic pop-out,
+        // and R9 size floor, keeping the fixed centre-of-screen elevation/floor bug fix.
+        int occActive = 0, occHoriz = 0;
+        float occTopElev = -90.0f, occBotElev = -90.0f;
+        computePinnedPaletteOccluder(ctx, view, head, curFov,
+                                     &occActive, &occTopElev, &occBotElev, &occHoriz);
+        if (isFallbackInside) {
+            overlayComputeSubtitleFallbackInsideRect(ctx->subtitleContentFrac,
+                                                     &subRectOffsetY, &subRectExtentH);
+        }
+        float boxH = overlayVerticalFovDeg(curFov, (float)subRectExtentH / (float)SUBTITLE_TEX_W);
         float vTopFrac = 0.72f, vBotFrac = 0.96f;
         // C4: Keep subtitle physical position relative to the screen during a distance push.
         float physRefFov = screenPhysicalRefFovDeg(curFov, screenDist);
@@ -948,9 +963,9 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         cyl->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         cyl->subImage.swapchain = ctx->subtitleSwapchain;
         cyl->subImage.imageRect.offset.x = 0;
-        cyl->subImage.imageRect.offset.y = 0;
+        cyl->subImage.imageRect.offset.y = subRectOffsetY;
         cyl->subImage.imageRect.extent.width = SUBTITLE_TEX_W;
-        cyl->subImage.imageRect.extent.height = SUBTITLE_TEX_H;
+        cyl->subImage.imageRect.extent.height = subRectExtentH;
         cyl->subImage.imageArrayIndex = 0;
         cyl->space = view->space;
         cyl->pose = surf.axisPose;
@@ -963,7 +978,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         XrCompositionLayerQuad* quad = &layers->subtitleQuad;
         quadLayerRect(quad, layers->settingsChain,
                       XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                      ctx->subtitleSwapchain, 0, 0, SUBTITLE_TEX_W, SUBTITLE_TEX_H,
+                      ctx->subtitleSwapchain, 0, subRectOffsetY, SUBTITLE_TEX_W, subRectExtentH,
                       view->space, surf.quadPose, surf.quadWidth, surf.quadHeight);
         quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         pushLayer(ctx, layers, quad);
@@ -1759,11 +1774,17 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     float scrVFov = ctx->lastScreenVFovDeg > 2.0f ? ctx->lastScreenVFovDeg : 28.125f;
     int anyReadout = ctx->screenAdjustActive || ctx->dmZoneDrag.active;
 
-    // §6.7, §6.12, §6.13 & T2: screen-adjust / danmaku-zone readout reuses the toast
+    // §6.7, §6.12, §6.13, T2 & U5: screen-adjust / danmaku-zone readout reuses the toast
     // swapchain/slot at exact spec dimensions (960x112 sub-region, 24 deg x 2.8 deg),
-    // clearing BOTH the below-screen subtitle slot and any BELOW danmaku strip.
+    // clearing BOTH the below-screen subtitle slot and any BELOW danmaku strip, and staying
+    // latched at the elevation chosen at the start of the adjust gesture (zero mid-gesture jump).
     int readoutUp = screenShowReadoutLayer(ctx->localMedia, anyReadout,
                                            ctx->toastArtReady, ctx->toastDrawnKind);
+    float readoutElevDeg = overlayStepReadoutElevDeg(
+            &ctx->toastPlacement, anyReadout || readoutUp,
+            dmActive, dmEffPos, dmTopElev, dmBotElev,
+            subBelowActive, subSlotBotElev, subAboveActive, subAboveTopElev,
+            scrVFov, SCREEN_READOUT_DROP_DEG, SCREEN_READOUT_FOV_H_DEG * 0.5f);
     if (readoutUp) {
         fadeStep(&ctx->toastFade, 1, now, ctx->fadeNs, ctx->colorScaleSupported);
         float level = ctx->toastFade.level;
@@ -1774,11 +1795,7 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
         float dist = SCREEN_READOUT_DIST_M;
-        float elevDeg = overlayComputeToastElevDeg(
-                dmActive, dmEffPos, dmTopElev, dmBotElev,
-                subBelowActive, subSlotBotElev, subAboveActive, subAboveTopElev,
-                scrVFov, SCREEN_READOUT_DROP_DEG, SCREEN_READOUT_FOV_H_DEG * 0.5f);
-        pose.position.y = dist * tanf(elevDeg * (float)M_PI / 180.0f);
+        pose.position.y = dist * tanf(readoutElevDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
         float w = 2.0f * dist * tanf(SCREEN_READOUT_FOV_W_DEG * (float)M_PI / 360.0f);
         float h = 2.0f * dist * tanf(SCREEN_READOUT_FOV_H_DEG * (float)M_PI / 360.0f);
@@ -1795,21 +1812,24 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
                                            noticeShowing(&ctx->notices, now), noticeMatch);
     fadeStep(&ctx->toastFade, shown, now, ctx->fadeNs, ctx->colorScaleSupported);
     float level = ctx->toastFade.level;
-    if (level <= 0.0f || !ctx->toastArtReady
-            || ctx->toastDrawnKind == TOAST_SCREEN_READOUT
-            || ctx->toastDrawnKind == TOAST_DMZONE_READOUT) {
+    int toastVisible = (level > 0.0f && ctx->toastArtReady
+            && ctx->toastDrawnKind != TOAST_SCREEN_READOUT
+            && ctx->toastDrawnKind != TOAST_DMZONE_READOUT) ? 1 : 0;
+    float toastH = TOAST_W_M * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
+    float toastHalfH = atanf((toastH * 0.5f) / TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
+    float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
+    float elevDeg = overlayStepNoticeToastElevDeg(
+            &ctx->toastPlacement, toastVisible, (toastVisible && !shown) ? 1 : 0,
+            ctx->toastDrawnKind, ctx->toastDrawnArg,
+            dmActive, dmEffPos, dmTopElev, dmBotElev,
+            subBelowActive, subSlotBotElev, subAboveActive, subAboveTopElev,
+            scrVFov, defaultToastDropDeg, toastHalfH);
+    if (!toastVisible) {
         return;
     }
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
-    float toastH = TOAST_W_M * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
-    float toastHalfH = atanf((toastH * 0.5f) / TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
-    float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
-    float elevDeg = overlayComputeToastElevDeg(
-            dmActive, dmEffPos, dmTopElev, dmBotElev,
-            subBelowActive, subSlotBotElev, subAboveActive, subAboveTopElev,
-            scrVFov, defaultToastDropDeg, toastHalfH);
     pose.position.y = TOAST_DISTANCE_M * tanf(elevDeg * (float)M_PI / 180.0f);
     pose.position.z = -TOAST_DISTANCE_M;
     quadLayer(&layers->toast, fadeNext(ctx, layers, FADE_SLOT_TOAST, 1, level),

@@ -1628,6 +1628,7 @@ typedef struct XrCtx {
     float danmakuContentPhiSmoothed;
     float lastScreenFovDeg;
     float lastScreenVFovDeg;
+    OverlayToastPlacementState toastPlacement;
     int64_t lastDanmakuFrameNs;
     DanmakuZoneDragState dmZoneDrag;
     DanmakuZoneDragOutput dmZoneOut;

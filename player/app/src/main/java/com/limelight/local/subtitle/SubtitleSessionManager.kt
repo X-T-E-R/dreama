@@ -530,17 +530,10 @@ class SubtitleSessionManager @JvmOverloads constructor(
                 )
             }
             lastContentHeightFrac = r.lastContentHeightFrac
-            // T1: If a tall bitmap cue exceeds the 2-line slot, promote slot to 3 lines (sticky for track).
-            if (cmd.isBitmap && cmd.trackActive && cmd.reservedSlotLines < 3
-                && lastContentHeightFrac > reserveFrac + 0.01f
-            ) {
-                controller.promoteSlotToThreeLines()
-                reserveFrac = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
-                    slotLines = 3,
-                    settings = cmd.settings,
-                    refScreenFovDeg = controller.screenFovDeg,
-                    actualScreenFovDeg = cmd.actualScreenFovDeg,
-                )
+            // T1/U4: Tall bitmap cues and 4+ line text cues promote to 3 lines and, if taller
+            // than the 3-line slot, grow the sticky track reserve to max(3-line slot, cue height).
+            if (cmd.trackActive && (cmd.isBitmap || cmd.lines.size >= 4)) {
+                reserveFrac = controller.recordMeasuredCueHeight(lastContentHeightFrac)
             }
             xr.postSubtitle(buf, cmd.cueId)
         }
