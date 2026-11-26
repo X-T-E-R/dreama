@@ -350,6 +350,7 @@ class DanmakuEngine(
         val geomChanged = f != this.screenFovDeg || a != this.screenAspect || d != this.screenDistM
             || cylinderSupported != this.cylinderSupported || roomOn != this.roomOn
             || abs(roomMaxWidthDeg - this.roomMaxWidthDeg) > 0.25f
+            || abs(screenCenterElevDeg - this.screenCenterElevDeg) > 0.1f
         if (geomChanged || stereoActive != this.stereoActive || sourceFormat != this.sourceFormat) {
             dirtySnapshot = true
         }
@@ -1481,7 +1482,7 @@ data class TrackLayoutMetrics(
     val zoneWidthDeg: Float = screenFovDeg,
     val overhangDeg: Float = 0.0f,
     val zoneHeightDeg: Float = areaBottomDeg,
-    val effectivePos: DanmakuPosition = DanmakuPosition.CROSS,
+    val effectivePos: DanmakuPosition = DanmakuPosition.ABOVE,
     val texW: Int = XrShared.DANMAKU_TEX_W,
     val texH: Int = XrShared.DANMAKU_TEX_H,
     val zoneLayout: DanmakuZoneLayout? = null,

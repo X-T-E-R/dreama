@@ -63,7 +63,7 @@
 #define OVERLAY_CROSS_MAX_OVERHANG_DEG    25.0f
 #define OVERLAY_CROSS_DEFAULT_OVERHANG_DEG 10.0f
 #define OVERLAY_STRIP_MIN_OVERHANG_DEG    4.0f
-#define OVERLAY_STRIP_DEFAULT_OVERHANG_DEG 4.0f
+#define OVERLAY_STRIP_DEFAULT_OVERHANG_DEG 10.0f
 #define OVERLAY_ABOVE_MIN_GAP_DEG         (-3.0f)
 #define OVERLAY_BELOW_MIN_GAP_DEG         0.5f
 #define OVERLAY_STRIP_MAX_GAP_DEG         6.0f
@@ -463,8 +463,8 @@ typedef struct {
 void danmakuZoneDragInit(DanmakuZoneDragState* st);
 void danmakuZoneDragReset(DanmakuZoneDragState* st);
 
-// Ray hit-test against the danmaku zone surface with +1.0 deg hitbox expansion,
-// +0.5 deg exit hysteresis, and STRICT picture-overlap exclusion (§6.13).
+// Ray hit-test against the danmaku zone surface with strict edge bounds (F2: no snap/pad)
+// and STRICT picture-overlap exclusion (§6.13).
 int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
                              const OverlayDanmakuZoneLayout* layout, int wasHovered,
                              float* outU, float* outV, Vec3* outHitWorld);

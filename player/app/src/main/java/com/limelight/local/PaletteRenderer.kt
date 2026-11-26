@@ -330,6 +330,7 @@ class PaletteRenderer {
         val on = c.danmakuControlsEnabled
         val pos = c.global.danmakuPosition
         val footerText = when {
+            c.showDanmakuAboveFallbackBanner -> s.dmAboveFallbackBanner
             c.showDanmakuBelowFallbackBanner -> s.dmBelowFallbackBanner
             c.showDanmakuEmptyNotice -> s.danmakuEmptyNotice
             else -> null
@@ -337,20 +338,21 @@ class PaletteRenderer {
 
         when (c.danmakuPage) {
             0 -> {
+                // F3: Position control is Row 0 in order 上方 / 下方 / 跨屏 / 屏内
+                drawChipsRow(
+                    c, 0, s.rowDanmakuPos,
+                    arrayOf(s.dmPosAbove, s.dmPosBelow, s.dmPosCross, s.dmPosInside),
+                    PaletteController.danmakuPositionToChipIndex(pos), enabled = on,
+                )
                 if (c.danmakuSupported) {
                     drawChipsRow(
-                        c, 0, s.rowDanmakuToggle,
+                        c, 1, s.rowDanmakuToggle,
                         arrayOf(s.toggleOn, s.toggleOff),
                         if (c.global.danmakuOn) 0 else 1, enabled = true,
                     )
                 } else {
-                    drawInfoRow(0, s.dmUnsupportedBanner, primary = false)
+                    drawInfoRow(1, s.dmUnsupportedBanner, primary = false)
                 }
-                drawChipsRow(
-                    c, 1, s.rowDanmakuPos,
-                    arrayOf(s.dmPosCross, s.dmPosAbove, s.dmPosBelow, s.dmPosInside),
-                    pos.ordinal, enabled = on,
-                )
                 drawSliderRow(
                     c, 2, s.rowDanmakuOpacity,
                     progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 0, 2),

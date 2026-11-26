@@ -1445,6 +1445,7 @@ typedef struct XrCtx {
     int paletteRayOnLastFrame;
     int paletteShownByRaiseOut;
     int paletteRaiseToggledOut;
+    int paletteUntrackedToastOut;
     int paletteLeftHandHintOut;
     float paletteClickPxOut;
     float paletteClickPyOut;

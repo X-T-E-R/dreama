@@ -208,10 +208,11 @@ class PaletteStateAndPersistenceTest {
 
     @Test
     fun tabDanmakuUnsupportedFailedOffAndThreePages() {
-        // 1. §6.13: Source without DANMAKU capability shows banner on Row 0 while keeping Rows 1-2 & Pages 1-2 LIVE!
+        // 1. F3: Row 0 is Position (上方/下方/跨屏/屏内 in order); Row 1 is Toggle (or unsupported banner).
+        //    Source without DANMAKU capability shows banner on Row 1 while keeping Row 0 Position & Row 2 Opacity LIVE!
         val noDm = PaletteController(danmakuSupported = false)
         noDm.selectTab(XrShared.PALETTE_TAB_DANMAKU)
-        assertEquals(0b0110, noDm.activeRowMask()) // Row 0 banner (disabled), Row 1 Position & Row 2 Opacity LIVE!
+        assertEquals(0b0101, noDm.activeRowMask()) // Row 0 Position & Row 2 Opacity LIVE; Row 1 banner disabled!
         val yRes = noDm.toggleDanmakuQuick()
         assertEquals("这个片源没有弹幕", yRes.toastMessage)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, yRes.hapticKind)
@@ -234,11 +235,26 @@ class PaletteStateAndPersistenceTest {
         val dm = PaletteController(danmakuSupported = true)
         dm.selectTab(XrShared.PALETTE_TAB_DANMAKU)
         assertEquals(0b0111, dm.activeRowMask()) // rows 0,1,2 adjustable; row 3 is nav
+        assertEquals(DanmakuPosition.ABOVE, dm.global.danmakuPosition)
+
+        // F3: Row 0 Position chip order is strictly 上方 (0), 下方 (1), 跨屏 (2), 屏内 (3)
+        assertEquals(
+            listOf(DanmakuPosition.ABOVE, DanmakuPosition.BELOW, DanmakuPosition.CROSS, DanmakuPosition.INSIDE),
+            PaletteController.DANMAKU_POS_CHIP_ORDER.toList(),
+        )
+        dm.selectChip(0, 1) // chip 1 -> BELOW
+        assertEquals(DanmakuPosition.BELOW, dm.global.danmakuPosition)
+        dm.selectChip(0, 2) // chip 2 -> CROSS
+        assertEquals(DanmakuPosition.CROSS, dm.global.danmakuPosition)
+        dm.selectChip(0, 3) // chip 3 -> INSIDE
+        assertEquals(DanmakuPosition.INSIDE, dm.global.danmakuPosition)
+        dm.selectChip(0, 0) // chip 0 -> ABOVE
+        assertEquals(DanmakuPosition.ABOVE, dm.global.danmakuPosition)
 
         val toggleOff = dm.toggleDanmakuQuick()
         assertEquals("弹幕 已关", toggleOff.toastMessage)
         assertFalse(dm.global.danmakuOn)
-        assertEquals(0b0001, dm.activeRowMask()) // rows 1..3 disabled!
+        assertEquals(0b0010, dm.activeRowMask()) // Row 1 (toggle) active; Rows 0, 2, 3 disabled!
 
         val toggleOn = dm.toggleDanmakuQuick()
         assertEquals("弹幕 已开", toggleOn.toastMessage)
@@ -274,24 +290,45 @@ class PaletteStateAndPersistenceTest {
     }
 
     @Test
-    fun g5aPerPositionPersistenceMigrationDirectDragHighlightAndTransportYield() {
-        // 1. Pre-G5a install migration: sets float=35%, position=CROSS, and fires one-time toast
+    fun f3DanmakuDefaultAboveV2MigrationBidirectionalFallbackAndPerPositionPersistence() {
+        // 1. Pre-G5a install migration: sets float=35%, position=ABOVE (F3), and fires one-time toast
         val legacyStore = MapPrefsStore()
         legacyStore.putBoolean(PaletteStore.KEY_DANMAKU_ON, true)
         val migrated = PaletteStore.readGlobal(legacyStore)
-        assertEquals(DanmakuPosition.CROSS, migrated.danmakuPosition)
+        assertEquals(DanmakuPosition.ABOVE, migrated.danmakuPosition)
         assertEquals(35, migrated.floatPct)
         assertTrue(PaletteStore.consumeDanmakuMigrationToastPending(legacyStore))
         assertFalse("Migration toast must fire at most once", PaletteStore.consumeDanmakuMigrationToastPending(legacyStore))
 
-        // 2. Legacy "surround" mode migrates to ABOVE
-        val surroundStore = MapPrefsStore()
-        surroundStore.putString(PaletteStore.KEY_LEGACY_DANMAKU_MODE, "surround")
-        assertEquals(DanmakuPosition.ABOVE, PaletteStore.readGlobal(surroundStore).danmakuPosition)
+        // 2. F3 one-time V2 migration: existing installs with CROSS or INSIDE stored reset to ABOVE ONCE;
+        //    BELOW is preserved; subsequent user choice of CROSS / INSIDE is respected!
+        val v1CrossStore = MapPrefsStore()
+        v1CrossStore.putBoolean(PaletteStore.KEY_DMZONE_MIGRATED_V1, true)
+        v1CrossStore.putInt(PaletteStore.KEY_DANMAKU_POSITION, DanmakuPosition.CROSS.nativeCode)
+        assertEquals(DanmakuPosition.ABOVE, PaletteStore.readGlobal(v1CrossStore).danmakuPosition)
+        // User explicitly picks CROSS after V2 migration -> respected on reload!
+        PaletteStore.saveGlobal(v1CrossStore, PaletteStore.readGlobal(v1CrossStore).copy(danmakuPosition = DanmakuPosition.CROSS))
+        assertEquals(DanmakuPosition.CROSS, PaletteStore.readGlobal(v1CrossStore).danmakuPosition)
 
-        // 3. Brand-new install does NOT show migration toast
+        val v1InsideStore = MapPrefsStore()
+        v1InsideStore.putBoolean(PaletteStore.KEY_DMZONE_MIGRATED_V1, true)
+        v1InsideStore.putInt(PaletteStore.KEY_DANMAKU_POSITION, DanmakuPosition.INSIDE.nativeCode)
+        assertEquals(DanmakuPosition.ABOVE, PaletteStore.readGlobal(v1InsideStore).danmakuPosition)
+        PaletteStore.saveGlobal(v1InsideStore, PaletteStore.readGlobal(v1InsideStore).copy(danmakuPosition = DanmakuPosition.INSIDE))
+        assertEquals(DanmakuPosition.INSIDE, PaletteStore.readGlobal(v1InsideStore).danmakuPosition)
+
+        val v1BelowStore = MapPrefsStore()
+        v1BelowStore.putBoolean(PaletteStore.KEY_DMZONE_MIGRATED_V1, true)
+        v1BelowStore.putInt(PaletteStore.KEY_DANMAKU_POSITION, DanmakuPosition.BELOW.nativeCode)
+        assertEquals(DanmakuPosition.BELOW, PaletteStore.readGlobal(v1BelowStore).danmakuPosition)
+
+        // 3. Brand-new install defaults to ABOVE (3 rows, S+20 deg width, +1.0 deg gap), no migration toast
         val freshStore = MapPrefsStore()
-        PaletteStore.readGlobal(freshStore)
+        val fresh = PaletteStore.readGlobal(freshStore)
+        assertEquals(DanmakuPosition.ABOVE, fresh.danmakuPosition)
+        assertEquals(10.0f, fresh.dmAboveOverhangDeg, 1e-4f)
+        assertEquals(1.0f, fresh.dmAboveGapDeg, 1e-4f)
+        assertEquals(3, fresh.dmAboveRows)
         assertFalse(PaletteStore.consumeDanmakuMigrationToastPending(freshStore))
 
         // 4. First 3 hover hints allowed, 4th suppressed
@@ -300,19 +337,21 @@ class PaletteStateAndPersistenceTest {
         assertTrue(PaletteStore.consumeDanmakuHoverHintAllowed(freshStore))
         assertFalse(PaletteStore.consumeDanmakuHoverHintAllowed(freshStore))
 
-        // 5. Per-position settings persist independently across CROSS / ABOVE / BELOW and reset cleanly
+        // 5. Per-position settings persist independently across ABOVE / CROSS / BELOW and reset cleanly
         val c = PaletteController(danmakuSupported = true)
         c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        // Row 0 = Position; switch to CROSS (chip 2)
+        c.selectChip(0, PaletteController.danmakuPositionToChipIndex(DanmakuPosition.CROSS))
         c.stepPage(-1) // Page 1 (弹幕区)
         c.stepRow(0, 5) // CROSS overhang 10 -> 15 deg (W = 80 deg)
         assertEquals(15f, c.global.dmCrossOverhangDeg, 0.01f)
         assertEquals("80°", c.formatDanmakuWidthValue())
 
-        // Switch to ABOVE -> has its own independent overhang/gap/rows
+        // Switch back to ABOVE (chip 0) -> independent default overhang 10 deg (S+20) / gap +1.0 / rows 3
         c.stepPage(1) // Page 0
-        c.selectChip(1, DanmakuPosition.ABOVE.ordinal)
+        c.selectChip(0, PaletteController.danmakuPositionToChipIndex(DanmakuPosition.ABOVE))
         c.stepPage(-1) // Page 1
-        assertEquals(4f, c.global.dmAboveOverhangDeg, 0.01f)
+        assertEquals(10f, c.global.dmAboveOverhangDeg, 0.01f)
         c.stepRow(1, -4) // gap +1.0 -> -1.0 deg (压住 1.0°)
         assertEquals("压住 1.0°", c.formatDanmakuGapValue())
         c.stepRow(2, 1) // rows 3 -> 4
@@ -339,17 +378,88 @@ class PaletteStateAndPersistenceTest {
         assertTrue(reloaded.danmakuShadowOn)
 
         val reset = PaletteStore.resetDanmakuZoneDefaults(reloaded)
-        assertEquals(DanmakuPosition.CROSS, reset.danmakuPosition)
+        assertEquals(DanmakuPosition.ABOVE, reset.danmakuPosition)
+        assertEquals(10f, reset.dmAboveOverhangDeg, 0.01f)
         assertEquals(10f, reset.dmCrossOverhangDeg, 0.01f)
         assertEquals(1.0f, reset.dmAboveGapDeg, 0.01f)
         assertEquals(3, reset.dmAboveRows)
 
-        // 6. Giant-screen BELOW fallback sets showDanmakuBelowFallbackBanner
+        // 6. Bidirectional fallback banners:
+        //    (a) Giant-screen BELOW -> ABOVE sets showDanmakuBelowFallbackBanner
         val giantBelow = PaletteController(
             initialGlobal = GlobalPaletteSettings(screenFovDeg = 80f, danmakuPosition = DanmakuPosition.BELOW),
         )
         assertTrue(giantBelow.showDanmakuBelowFallbackBanner)
+        assertFalse(giantBelow.showDanmakuAboveFallbackBanner)
         assertEquals(DanmakuPosition.ABOVE, giantBelow.computeCurrentZoneLayout().effectivePos)
+
+        //    (b) High-placed screen (elev = +10 deg) ABOVE -> BELOW sets showDanmakuAboveFallbackBanner
+        //        AND protects saved dmAboveGapDeg/dmAboveRows during direct drag!
+        val highAbove = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 50f, danmakuPosition = DanmakuPosition.ABOVE),
+        )
+        highAbove.screenCenterElevDeg = 10.0f
+        assertTrue(highAbove.showDanmakuAboveFallbackBanner)
+        assertFalse(highAbove.showDanmakuBelowFallbackBanner)
+        assertEquals(DanmakuPosition.BELOW, highAbove.computeCurrentZoneLayout().effectivePos)
+        highAbove.applyDirectZoneResult(
+            overhangDeg = 12f,
+            gapDeg = 4.0f,
+            rows = 5,
+            clampMask = XrShared.DANMAKU_CLAMP_FALLBACK_BELOW,
+        )
+        assertEquals(12f, highAbove.global.dmAboveOverhangDeg, 1e-4f)
+        assertEquals(1.0f, highAbove.global.dmAboveGapDeg, 1e-4f)
+        assertEquals(3, highAbove.global.dmAboveRows)
+    }
+
+    @Test
+    fun f4PaletteScreenDistanceSliderKeepsPhysicalWidthAndSizeSliderKeepsDistance() {
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 60f, screenDistM = 3.0f),
+        )
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val origHalfW = 3.0 * kotlin.math.tan(Math.toRadians(60.0 * 0.5))
+
+        // Step distance farther (row 1, +5 steps): distance increases, FOV shrinks, physical width stays CONSTANT!
+        val resFar = c.stepRow(1, 5)
+        assertTrue(resFar.screenChanged)
+        assertTrue(c.global.screenDistM > 3.5f)
+        assertTrue(c.global.screenFovDeg < 60f)
+        val afterHalfW = c.global.screenDistM * kotlin.math.tan(Math.toRadians(c.global.screenFovDeg * 0.5))
+        assertEquals(origHalfW, afterHalfW, 1e-3)
+
+        // Step size bigger (row 0, +4 steps): FOV increases, distance stays CONSTANT!
+        val distBeforeSize = c.global.screenDistM
+        val fovBeforeSize = c.global.screenFovDeg
+        val resSize = c.stepRow(0, 4)
+        assertTrue(resSize.screenChanged)
+        assertEquals(distBeforeSize, c.global.screenDistM, 1e-4f)
+        assertEquals(Math.round(fovBeforeSize) + 4f, c.global.screenFovDeg, 1e-3f)
+
+        // Dragging distance slider past 30 deg FOV limit stops cleanly with latched PALETTE_HAPTIC_LIMIT!
+        val cSmall = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 50f, screenDistM = 2.0f),
+        )
+        cSmall.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val row1Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 1.5f
+        val sliderMaxX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W).toFloat()
+        val rLimit1 = cSmall.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderMaxX, hoverY = row1Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, rLimit1.hapticKind)
+        assertEquals(30f, cSmall.global.screenFovDeg, 1e-2f)
+        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(15.0))).toFloat()
+        assertEquals(expectedMaxD, cSmall.global.screenDistM, 1e-2f)
+        // Holding at limit does not buzz every frame
+        val rLimit2 = cSmall.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderMaxX, hoverY = row1Y, clickState = 2,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(XrShared.PALETTE_HAPTIC_NONE, rLimit2.hapticKind)
     }
 
     @Test
@@ -434,19 +544,16 @@ class PaletteStateAndPersistenceTest {
     }
 
     @Test
-    fun transportBarAdjustAndConditionalDanmakuHitTestAndTrackExpansion() {
-        // 「调整」 is always hit on right pill (1348..1512 inside 1536x112 strip)
-        assertTrue(TransportBar.onAdjustButton(1430f))
-        assertFalse(TransportBar.onAdjustButton(1290f))
+    fun f1TransportBarRemovesAdjustButtonAndRepositionsDanmakuAndTrack() {
+        // F1: 「调整」 button removed; 「弹」 sits cleanly at the right edge (1434..1512 inside 1536x112 strip)
+        assertTrue(TransportBar.onDanmakuButton(1470f, true))
+        assertFalse(TransportBar.onDanmakuButton(1470f, false))
+        assertFalse(TransportBar.onDanmakuButton(1380f, true))
 
-        // 「弹」 only hits when showDanmakuToggle == true (1254..1332)
-        assertTrue(TransportBar.onDanmakuButton(1290f, true))
-        assertFalse(TransportBar.onDanmakuButton(1290f, false))
-
-        // Track expands cleanly when 「弹」 is hidden (1064 -> 1158)
+        // Track expands cleanly when 「弹」 is hidden (1244 -> 1322)
         assertTrue(TransportBar.trackEnd(false) > TransportBar.trackEnd(true))
-        assertTrue(!TransportBar.trackFraction(1120f, false).isNaN())
-        assertTrue(TransportBar.trackFraction(1120f, true).isNaN())
+        assertTrue(!TransportBar.trackFraction(1280f, false).isNaN())
+        assertTrue(TransportBar.trackFraction(1280f, true).isNaN())
     }
 
     @Test
@@ -766,69 +873,16 @@ class PaletteStateAndPersistenceTest {
         assertEquals(0b1100, c.sliderRowMask())
         assertEquals(0xCF, c.nativeRowMask())
 
-        // 2. Raise-to-show persistence shares key with Settings & controls intro/Bar hint gating
+        // 2. F1: Palette hide/show preference (long-press ≡) persists cleanly & left-hand discovery fires once
         val store = MapPrefsStore()
         assertTrue(PaletteStore.isRaiseToShowEnabled(store))
         PaletteStore.setRaiseToShowEnabled(store, false)
         assertFalse(PaletteStore.isRaiseToShowEnabled(store))
-        assertFalse("Disabled raise-to-show suppresses intro hint", PaletteStore.consumeRaiseIntroHint(store))
-        assertFalse("Disabled raise-to-show suppresses bar try-raise hint", PaletteStore.consumeBarTryRaiseHint(store))
-
         PaletteStore.setRaiseToShowEnabled(store, true)
         assertTrue(PaletteStore.isRaiseToShowEnabled(store))
 
-        // 3. First-playback intro hint fires ONCE ever right after control bar first fades out (never while bar visible)
-        val tracker = PaletteHintTracker()
-        assertFalse(tracker.onBarVisibilityTick(barVisible = true, playing = true, store = store))
-        assertTrue(tracker.onBarVisibilityTick(barVisible = false, playing = true, store = store))
-        // Second fade-out or new video never repeats
-        assertFalse(tracker.onBarVisibilityTick(barVisible = true, playing = true, store = store))
-        assertFalse(tracker.onBarVisibilityTick(barVisible = false, playing = true, store = store))
-        tracker.resetForNewVideo()
-        assertFalse(tracker.onBarVisibilityTick(barVisible = true, playing = true, store = store))
-        assertFalse(tracker.onBarVisibilityTick(barVisible = false, playing = true, store = store))
-
-        // 4. Bar "调整" hint fires up to 3x, OR stops immediately once user raises hand even once
-        val storeA = MapPrefsStore()
-        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeA))
-        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeA))
-        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeA))
-        assertFalse("4th Bar open must not repeat hint", PaletteStore.consumeBarTryRaiseHint(storeA))
-
-        val storeB = MapPrefsStore()
-        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeB)) // 1st bar open
-        // First 3 raise-to-show appearances show controls hint and permanently silence Bar hint
-        assertTrue(PaletteStore.consumeRaiseShownHint(storeB))
-        assertFalse("After first raise, Bar try-raise hint must stop immediately", PaletteStore.consumeBarTryRaiseHint(storeB))
-        assertTrue(PaletteStore.consumeRaiseShownHint(storeB))
-        assertTrue(PaletteStore.consumeRaiseShownHint(storeB))
-        assertFalse("4th raise must not repeat controls hint", PaletteStore.consumeRaiseShownHint(storeB))
-
-        // 5. Left-handed discovery hint fires once ever
-        assertTrue(PaletteStore.consumeLeftHandDiscoveryHint(storeB))
-        assertFalse(PaletteStore.consumeLeftHandDiscoveryHint(storeB))
-
-        // 6. 20 s tired-hand hint: requires continuous unpinned hold >= 20 s AND an edit; max once per session
-        val holdTracker = PaletteHintTracker()
-        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = false, nowMs = 1_000L))
-        // Held 25 s WITHOUT any edit -> must NOT trigger
-        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = false, nowMs = 26_000L))
-        assertEquals(-1L, holdTracker.remainingTiredHandDelayMs(26_000L))
-        // Close and reopen, edit at t=32 s -> armed for 18 s remaining (triggers at t=50 s)
-        assertFalse(holdTracker.onPaletteState(open = false, pinned = false, editedNow = false, nowMs = 29_000L))
-        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = false, nowMs = 30_000L))
-        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 32_000L))
-        assertEquals(18_000L, holdTracker.remainingTiredHandDelayMs(32_000L))
-        assertFalse(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 49_999L))
-        assertTrue(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 50_000L))
-        // Max once per playback session (even after closing and holding another 30 s)
-        assertFalse(holdTracker.onPaletteState(open = false, pinned = false, editedNow = false, nowMs = 51_000L))
-        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 52_000L))
-        assertFalse(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 80_000L))
-        // New video resets session limit
-        holdTracker.resetForNewVideo()
-        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 100_000L))
-        assertTrue(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 120_000L))
+        assertTrue(PaletteStore.consumeLeftHandDiscoveryHint(store))
+        assertFalse(PaletteStore.consumeLeftHandDiscoveryHint(store))
     }
 
     @Test
@@ -987,7 +1041,7 @@ class PaletteStateAndPersistenceTest {
         assertEquals(4.0f, read.dmAboveOverhangDeg, 1e-4f)
         assertEquals(4.0f, read.dmBelowOverhangDeg, 1e-4f)
 
-        // B7: ABOVE/BELOW width ticks include S+40 middle tick when inside [S+8, max]
+        // B7 / F3: ABOVE/BELOW width ticks include S+20 (F3 default) and S+40 inside [S+8, max]
         val cStrip = PaletteController(
             initialGlobal = GlobalPaletteSettings(
                 screenFovDeg = 50f,
@@ -998,11 +1052,12 @@ class PaletteStateAndPersistenceTest {
         )
         val ticks = cStrip.danmakuWidthTicks()
         assertNotNull(ticks)
-        assertEquals(3, ticks!!.size)
-        // S=50 -> minW=58, S+40=90, maxW=100 -> middle tick = (90-58)/(100-58) = 32/42
+        assertEquals(4, ticks!!.size)
+        // S=50 -> minW=58, S+20=70, S+40=90, maxW=100
         assertEquals(0.0f, ticks[0], 1e-4f)
-        assertEquals(32.0f / 42.0f, ticks[1], 1e-3f)
-        assertEquals(1.0f, ticks[2], 1e-4f)
+        assertEquals(12.0f / 42.0f, ticks[1], 1e-3f)
+        assertEquals(32.0f / 42.0f, ticks[2], 1e-3f)
+        assertEquals(1.0f, ticks[3], 1e-4f)
 
         // B9a: 3D tab renderHash must NOT change when contentPhiDeg fluctuates without changing displayed float %
         val c3d = PaletteController(
@@ -1040,6 +1095,13 @@ class PaletteStateAndPersistenceTest {
             LocalPlayerXR.selectDanmakuHoverHintRes(
                 XrShared.DANMAKU_POS_ABOVE,
                 XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE,
+            ),
+        )
+        assertEquals(
+            com.limelight.R.string.vr_toast_dmzone_hover_hint_cross,
+            LocalPlayerXR.selectDanmakuHoverHintRes(
+                XrShared.DANMAKU_POS_BELOW,
+                XrShared.DANMAKU_CLAMP_FALLBACK_BELOW,
             ),
         )
     }
@@ -1133,13 +1195,13 @@ class PaletteStateAndPersistenceTest {
         assertEquals((70.0f - 58.0f) / (100.0f - 58.0f), crossBar.progress, 1e-4f)
         assertArrayEquals(arrayOf("58°", "70°", "100°"), crossBar.tickLabels)
 
-        // 3. Normal S=50 ABOVE [58..100]: ux-spec L1459 ticks are S+8 (58°), S+40 (90°), maxW (100°) ONLY (NO S+20)!
+        // 3. Normal S=50 ABOVE [58..100]: F3 strip ticks include S+8 (58°), S+20 (70° default), S+40 (90°), maxW (100°)!
         val aboveBar = com.limelight.binding.video.ScreenReadout.computeDanmakuZoneReadoutBar(
             XrShared.DMZONE_AXIS_WIDTH,
             90.0f, 58.0f, 100.0f, 50.0f, 10, 3, XrShared.DANMAKU_POS_ABOVE,
         )
         assertEquals(90, aboveBar.displayWidthDeg)
-        assertArrayEquals(arrayOf("58°", "90°", "100°"), aboveBar.tickLabels)
+        assertArrayEquals(arrayOf("58°", "70°", "90°", "100°"), aboveBar.tickLabels)
 
         // 4. PaletteController ticks and haptic detents agree with ScreenReadout & native xr_overlay.c:
         //    CROSS: S+20 (e=10) -> DETENT; S+40 (e=20) -> TICK (NOT detent)!

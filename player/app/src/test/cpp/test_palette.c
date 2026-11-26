@@ -116,7 +116,7 @@ static void testHandMountPoseAndRightHandMirror(void) {
     CHECK(acosf(fminf(1.0f, vecDot(nC, nT))) * 180.0f / (float)M_PI < 1.0f);
 }
 
-static void testAngleCullAndFade(void) {
+static void testTrackingFadeAndNoAngleCullInControllerMode(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
@@ -139,19 +139,18 @@ static void testAngleCullAndFade(void) {
     CHECK_NEAR(rp.alpha, 1.0f, 1e-4f);
     CHECK_NEAR(rp.scale, 1.0f, 1e-4f);
 
-    // Turn controller away 180 deg -> uncorrected normal angle > 50 deg -> input culled & fades out (250 ms)
+    // F1: Turning controller away 180 deg does NOT angle-cull in controller mode (always attached!)
     Vec3 up = { 0.0f, 1.0f, 0.0f };
     XrPosef flippedGrip = grip;
     flippedGrip.orientation = axisAngleQuat(up, (float)M_PI);
-    // Step several frames past 250 ms fade-out
     for (int i = 0; i < 40; i++) {
         paletteStepPoseAndFade(&st, head, flippedGrip, 1, 1, 0, 0, 0.02f, MS(1220 + i * 20), 1, &rp);
     }
-    CHECK(rp.inputAllowed == 0);
-    CHECK(rp.visible == 0);
-    CHECK_NEAR(rp.alpha, 0.0f, 1e-4f);
+    CHECK(rp.inputAllowed == 1);
+    CHECK(rp.visible == 1);
+    CHECK_NEAR(rp.alpha, 1.0f, 1e-4f);
 
-    // Close palette: 250 ms fade out from alpha=1
+    // Close palette (e.g. tracking loss or user long-press hide): 250 ms fade out from alpha=1
     paletteInit(&st);
     paletteOpenFromMenu(&st, head, grip, 1, 0, MS(1000));
     paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
@@ -166,7 +165,7 @@ static void testAngleCullAndFade(void) {
     CHECK_NEAR(rp.alpha, 0.0f, 1e-4f);
 }
 
-static void testPinUnpinFlyBackAndReopenCone(void) {
+static void testPinInPlaceUnpinFlyBackAndHandTracking(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
@@ -174,133 +173,99 @@ static void testPinUnpinFlyBackAndReopenCone(void) {
     XrPosef grip = identityPose(-0.20f, -0.25f, -0.45f);
     PaletteRenderPose rp;
 
-    // Open via Control Bar: pinned 20 deg below gaze at 0.50 m
-    paletteOpenFromBar(&st, head, 0, MS(1000));
-    CHECK(st.open == 1);
-    CHECK(st.pinned == 1);
-    float dropRad = PALETTE_PIN_DROP_DEG * (float)M_PI / 180.0f;
-    CHECK_NEAR(st.pinnedPose.position.x, 0.0f, 1e-4f);
-    CHECK_NEAR(st.pinnedPose.position.y, -PALETTE_PIN_DIST_M * sinf(dropRad), 1e-4f);
-    CHECK_NEAR(st.pinnedPose.position.z, -PALETTE_PIN_DIST_M * cosf(dropRad), 1e-4f);
-    // Upright facing eye -> normal angle ~0 deg
-    CHECK(paletteNormalAngleDeg(st.pinnedPose, headPos) < 1.0f);
+    // Show on hand first and settle pose
+    paletteOpenFromMenu(&st, head, grip, 1, 0, MS(1000));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
+    CHECK(st.open == 1 && st.pinned == 0);
+    XrPosef handPoseBeforePin = st.currentPose;
 
-    // §6.3: Re-clicking Bar "调整" while already pinned elsewhere flies smoothly to front of viewer
-    st.pinnedPose = identityPose(0.55f, 0.0f, -0.50f);
-    st.currentPose = st.pinnedPose;
-    paletteOpenFromBar(&st, head, 0, MS(1050));
-    CHECK(st.open == 1);
+    // F1: Pin in place stays floating at the EXACT current pose & same size (no jump/re-orient!)
+    paletteTogglePin(&st, headPos, 0, MS(1300));
     CHECK(st.pinned == 1);
-    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED);
-    CHECK_NEAR(st.pinnedPose.position.x, 0.0f, 1e-4f);
-    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1300), 1, &rp);
     CHECK(st.animMode == PALETTE_ANIM_NONE);
-    // Clicking Bar again when already right in front toggles closed cleanly
-    paletteOpenFromBar(&st, head, 0, MS(1350));
-    CHECK(st.open == 0);
-    // Re-open via Bar for subsequent reopen-cone assertions
-    paletteOpenFromBar(&st, head, 0, MS(1400));
-    CHECK(st.open == 1);
-    CHECK(st.pinned == 1);
+    CHECK_NEAR(st.pinnedPose.position.x, handPoseBeforePin.position.x, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.position.y, handPoseBeforePin.position.y, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.position.z, handPoseBeforePin.position.z, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.orientation.x, handPoseBeforePin.orientation.x, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.orientation.y, handPoseBeforePin.orientation.y, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.orientation.z, handPoseBeforePin.orientation.z, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.orientation.w, handPoseBeforePin.orientation.w, 1e-5f);
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1316), 1, &rp);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 1);
+    CHECK_NEAR(rp.scale, 1.0f, 1e-4f);
 
-    // Close and reopen while still facing forward (inside ±60 deg cone) -> stays pinned there!
-    paletteClose(&st, MS(1500));
-    paletteOpenFromMenu(&st, head, grip, 1, 0, MS(2000));
-    CHECK(st.pinned == 1);
-    CHECK_NEAR(st.pinnedPose.position.z, -PALETTE_PIN_DIST_M * cosf(dropRad), 1e-4f);
-
-    // Turn head 90 deg away (outside ±60 deg cone) and reopen -> resets to hand-mounted!
-    paletteClose(&st, MS(2100));
-    Vec3 up = { 0.0f, 1.0f, 0.0f };
-    XrPosef turnedHead = head;
-    turnedHead.orientation = axisAngleQuat(up, (float)M_PI * 0.5f);
-    CHECK(paletteWithinReopenCone(st.pinnedPose, turnedHead) == 0);
-    paletteOpenFromMenu(&st, turnedHead, grip, 1, 0, MS(2200));
-    CHECK(st.pinned == 0);
-
-    // Pin in place -> animates upright over 200 ms
-    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(2300), 1, &rp);
-    paletteTogglePin(&st, headPos, 0, MS(2300));
-    CHECK(st.pinned == 1);
-    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED);
-    // Mid-animation blocks input, ends at 200 ms
-    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(2400), 1, &rp);
-    CHECK(rp.inputAllowed == 0);
-    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(2510), 1, &rp);
-    CHECK(st.animMode == PALETTE_ANIM_NONE);
-    CHECK(rp.inputAllowed == 1);
-
-    // Unpin -> flies back to hand over 200 ms
-    paletteTogglePin(&st, headPos, 0, MS(2600));
+    // Unpin -> flies back to hand over 200 ms cubic ease-out (PALETTE_ANIM_TO_HAND)
+    paletteTogglePin(&st, headPos, 0, MS(1600));
     CHECK(st.pinned == 0);
     CHECK(st.animMode == PALETTE_ANIM_TO_HAND);
-    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(2700), 1, &rp);
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1700), 1, &rp);
     CHECK(rp.inputAllowed == 0);
-    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(2810), 1, &rp);
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1810), 1, &rp);
     CHECK(st.animMode == PALETTE_ANIM_NONE);
     CHECK(rp.inputAllowed == 1);
 
-    // Hand-tracking mode: opens pinned and top-right button (×) closes it
+    // Hand-tracking mode: unchanged (opens pinned in front, top-right button × closes it)
     paletteInit(&st);
     paletteOpenFromMenu(&st, head, grip, 0, 1, MS(3000));
     CHECK(st.open == 1);
     CHECK(st.pinned == 1);
     CHECK(st.handTrackingMode == 1);
+    float dropRad = PALETTE_PIN_DROP_DEG * (float)M_PI / 180.0f;
+    CHECK_NEAR(st.pinnedPose.position.z, -PALETTE_PIN_DIST_M * cosf(dropRad), 1e-4f);
+    CHECK(paletteNormalAngleDeg(st.pinnedPose, headPos) < 1.0f);
     paletteTogglePin(&st, headPos, 1, MS(3100));
     CHECK(st.open == 0);
 }
 
-static void testDeadzoneAndHoverHysteresis(void) {
+static void testStrictNoSnapNoDeadzoneNoStickyHover(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef panel = identityPose(0.0f, 0.0f, -0.50f);
     Vec3 eye = { 0.0f, 0.0f, 0.0f };
     PaletteHit hit;
 
-    // 1. Inside 1.5 cm deadzone right of panel (+0.10 m edge + 0.008 m = +0.108 m)
-    Vec3 dirDead = { 0.108f, 0.0f, -0.50f };
-    paletteRayHit(&st, panel, aimToward(eye, dirDead), 0xF, &hit);
-    CHECK(hit.zone == PALETTE_HIT_DEADZONE);
-
-    // 2. Outside 1.5 cm deadzone (+0.10 m + 0.020 m = +0.120 m) -> NONE
-    Vec3 dirFar = { 0.120f, 0.0f, -0.50f };
-    paletteRayHit(&st, panel, aimToward(eye, dirFar), 0xF, &hit);
+    // F2: 1 mm outside panel edge (+0.101 m) -> PALETTE_HIT_NONE (zero deadzone / snap band!)
+    Vec3 dirJustOut = { PALETTE_W_M * 0.5f + 0.001f, 0.0f, -0.50f };
+    paletteRayHit(&st, panel, aimToward(eye, dirJustOut), 0xF, &hit);
     CHECK(hit.zone == PALETTE_HIT_NONE);
 
-    // 3. Aim squarely at Tab 0 center (px=88, py=66 -> u=88/1024, v=66/768)
+    // 8 mm outside panel edge -> also PALETTE_HIT_NONE (old 1.5 cm deadzone removed)
+    Vec3 dirDead = { 0.108f, 0.0f, -0.50f };
+    paletteRayHit(&st, panel, aimToward(eye, dirDead), 0xF, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+
+    // Aim squarely at Tab 0 center -> exact hit on Tab 0, cursor == exact hit
     float uTab0 = (PALETTE_TAB0_X + PALETTE_TAB0_W * 0.5f) / (float)PALETTE_TEX_W;
     float vTab0 = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 dirTab0 = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vTab0) * PALETTE_H_M, -0.50f };
     paletteRayHit(&st, panel, aimToward(eye, dirTab0), 0xF, &hit);
     CHECK(hit.zone == PALETTE_HIT_TAB);
     CHECK(hit.index == 0);
+    CHECK_NEAR(hit.cursorU, hit.u, 1e-5f);
+    CHECK_NEAR(hit.cursorV, hit.v, 1e-5f);
 
-    // 4. Move 10 px below Tab 0 bottom (inside 20 px hysteresis) -> STILL holds Tab 0!
-    float vBelow10 = (PALETTE_TAB_Y + PALETTE_TAB_H + 10.0f) / (float)PALETTE_TEX_H;
-    Vec3 dirHyst = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vBelow10) * PALETTE_H_M, -0.50f };
-    paletteRayHit(&st, panel, aimToward(eye, dirHyst), 0xF, &hit);
-    CHECK(hit.zone == PALETTE_HIT_TAB);
-    CHECK(hit.index == 0);
-
-    // 5. Move 25 px below Tab 0 bottom (> 20 px hysteresis) -> leaves Tab 0
-    float vBelow25 = (PALETTE_TAB_Y + PALETTE_TAB_H + 25.0f) / (float)PALETTE_TEX_H;
-    Vec3 dirLeave = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vBelow25) * PALETTE_H_M, -0.50f };
+    // F2: Move just 4 px below Tab 0 bottom -> IMMEDIATELY leaves Tab 0 (zero 20 px sticky hover!)
+    float vBelow4 = (PALETTE_TAB_Y + PALETTE_TAB_H + 4.0f) / (float)PALETTE_TEX_H;
+    Vec3 dirLeave = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vBelow4) * PALETTE_H_M, -0.50f };
     paletteRayHit(&st, panel, aimToward(eye, dirLeave), 0xF, &hit);
     CHECK(hit.zone != PALETTE_HIT_TAB);
+    CHECK_NEAR(hit.cursorV, vBelow4, 1e-3f);
 
-    // 6. Row hit with activeRowMask: row 2 adjustable only when bit 2 is set
+    // Row hit with activeRowMask: row 2 adjustable only when bit 2 is set, and cursorV is NOT centerline-snapped!
     float uRow = 0.5f;
-    float vRow2 = (PALETTE_ROW_Y0 + 2.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
-    Vec3 dirRow2 = { (uRow - 0.5f) * PALETTE_W_M, (0.5f - vRow2) * PALETTE_H_M, -0.50f };
-    paletteRayHit(&st, panel, aimToward(eye, dirRow2), 0xB, &hit); // bit 2 cleared (e.g. curvature in room)
+    float vRow2Top = (PALETTE_ROW_Y0 + 2.0f * PALETTE_ROW_H + 15.0f) / (float)PALETTE_TEX_H;
+    Vec3 dirRow2 = { (uRow - 0.5f) * PALETTE_W_M, (0.5f - vRow2Top) * PALETTE_H_M, -0.50f };
+    paletteRayHit(&st, panel, aimToward(eye, dirRow2), 0xB, &hit);
     CHECK(hit.zone == PALETTE_HIT_ROW);
     CHECK(hit.index == 2);
     CHECK(hit.rowAdjustable == 0);
+    CHECK_NEAR(hit.cursorV, vRow2Top, 1e-3f);
 
-    paletteRayHit(&st, panel, aimToward(eye, dirRow2), 0xF, &hit); // bit 2 set
+    paletteRayHit(&st, panel, aimToward(eye, dirRow2), 0xF, &hit);
     CHECK(hit.zone == PALETTE_HIT_ROW);
     CHECK(hit.index == 2);
     CHECK(hit.rowAdjustable == 1);
+    CHECK_NEAR(hit.cursorV, vRow2Top, 1e-3f);
 }
 
 static void testHandSuppressionAndDragging(void) {
@@ -476,18 +441,18 @@ static void testSuppressReleaseLatchNoPhantomEdge(void) {
     CHECK(latch.triggerWaitRelease[0] == 1);
     CHECK(latch.gripWaitRelease[0] == 1);
 
-    // Frame 2: palette closes (or pins) while left trigger & left grip are STILL held!
+    // Frame 2: palette pins (or hides) while left trigger & left grip are STILL held!
     in.nowNs = MS(1216);
-    in.closeRequested = 1;
+    in.pinToggleRequested = 1;
     paletteGluePreStep(&st, &latch, &in, &out);
-    CHECK(st.open == 0);
+    CHECK(st.open == 1 && st.pinned == 1);
     CHECK(out.suppressRay[0] == 0);
     // Latched: MUST stay blocked so readSources/applyGrab cannot emit phantom edges!
     CHECK(out.blockTrigger[0] == 1);
     CHECK(out.blockGrip[0] == 1);
 
     // Frame 3: trigger dips to 0.50 (> PRESS_OFF) and grip stays 0.45 (> PRESS_OFF) -> still blocked
-    in.closeRequested = 0;
+    in.pinToggleRequested = 0;
     in.nowNs = MS(1232);
     in.rawTriggerDown[0] = 0;
     in.rawTriggerVal[0] = 0.50f;
@@ -536,16 +501,18 @@ static void testPaletteGluePostAndStickMirror(void) {
     rp.pose = panel;
     rp.alpha = 1.0f;
 
-    // 1. Right controller clicks row 0 -> clickState == 1, swallows trigger, starts slider drag
+    // 1. Right controller clicks slider area of Row 0 -> immediate slider drag (clickState == 1)
+    float uSlider = (PALETTE_ROW_X + PALETTE_SLIDER_OFFSET_X + 120.0f) / (float)PALETTE_TEX_W;
     float vRow0 = (PALETTE_ROW_Y0 + 0.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
     Vec3 eye = { 0.0f, 0.0f, 0.0f };
-    Vec3 dirRow0 = { 0.0f, (0.5f - vRow0) * PALETTE_H_M, -0.50f };
+    Vec3 dirRow0 = { (uSlider - 0.5f) * PALETTE_W_M, (0.5f - vRow0) * PALETTE_H_M, -0.50f };
 
     PalettePostGlueIn pin;
     PalettePostGlueOut pout;
     memset(&pin, 0, sizeof(pin));
     pin.headPose = head;
-    pin.activeRowMask = 0xF;
+    pin.activeRowMask = 0x1F; // bit 4 (0x10) = Row 0 is a continuous slider
+    pin.dt = 0.016f;
     pin.nowNs = MS(1200);
     pin.pressOn = 0.65f;
     pin.pressOff = 0.35f;
@@ -573,6 +540,7 @@ static void testPaletteGluePostAndStickMirror(void) {
     pin.triggerDown[1] = 1;
     pin.sliderDragging = pout.nextSliderDragging;
     pin.sliderHand = pout.nextSliderHand;
+    pin.nowNs = MS(1220);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.claimed == 1);
     CHECK(pout.clickState == 2);
@@ -582,21 +550,23 @@ static void testPaletteGluePostAndStickMirror(void) {
     pin.triggerDown[1] = 0;
     pin.sliderDragging = pout.nextSliderDragging;
     pin.sliderHand = pout.nextSliderHand;
+    pin.nowNs = MS(1240);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.nextSliderDragging == 0);
     CHECK(pout.nextSliderHand == -1);
 
-    // 4. Deadzone trigger click is swallowed (does not leak to video)
-    Vec3 dirDead = { 0.108f, 0.0f, -0.50f };
+    // 4. F2: 8 mm outside panel edge is NOT claimed (no deadzone / snap band!)
+    Vec3 dirOut = { 0.108f, 0.0f, -0.50f };
     pin.sliderDragging = 0;
     pin.sliderHand = -1;
-    pin.aimPoses[1] = aimToward(eye, dirDead);
+    pin.aimPoses[1] = aimToward(eye, dirOut);
     pin.triggerDown[1] = 1;
     pin.triggerEdge[1] = 1;
+    pin.nowNs = MS(1260);
     paletteGluePostStep(&st, &pin, &pout);
-    CHECK(pout.claimed == 1);
-    CHECK(pout.hit.zone == PALETTE_HIT_DEADZONE);
-    CHECK(pout.swallowHand == 1);
+    CHECK(pout.claimed == 0);
+    CHECK(pout.hit.zone == PALETTE_HIT_NONE);
+    CHECK(pout.swallowHand == -1);
     CHECK(pout.clickState == 0);
 
     // 5. Stick mirroring when palette is open on left hand vs right hand (§6.3)
@@ -623,7 +593,7 @@ static void testPaletteGluePostAndStickMirror(void) {
     CHECK_NEAR(palX, 0.8f, 1e-5f);
     CHECK_NEAR(palY, -0.4f, 1e-5f);
 
-    // 6. B-button glue: pinned palette returns to hand on B; hand-mounted palette closes + latches B drop
+    // 6. F1 B-button glue: pinned palette returns to hand on B; unpinned hand palette ignores B!
     Vec3 headPos = { 0.0f, 0.0f, 0.0f };
     int clearDrags = 0;
     CHECK(paletteGlueApplyCloseOnB(&st, 0, headPos, 0, MS(1900), &clearDrags) == 0);
@@ -638,16 +608,14 @@ static void testPaletteGluePostAndStickMirror(void) {
     CHECK(st.animMode == PALETTE_ANIM_TO_HAND);
     CHECK(clearDrags == 1);
 
-    // Hand-mounted -> B dismisses palette and arms 1 s B-drop latch
-    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 0, MS(1960), &clearDrags) == 1);
-    CHECK(st.open == 0);
-    CHECK(st.bDismissPending == 1);
-    CHECK(clearDrags == 1);
-    // Repeated close on already-closed palette is a clean no-op
-    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 0, MS(1970), &clearDrags) == 0);
+    // F1: Hand-mounted -> B does NOT hide/dismiss palette (returns 0, leaves st.open == 1!)
+    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 0, MS(1960), &clearDrags) == 0);
+    CHECK(st.open == 1);
+    CHECK(st.pinned == 0);
     CHECK(clearDrags == 0);
 
     // Closed palette: right stick always operates regardless of right-hand mount setting
+    paletteClose(&st, MS(1970));
     paletteGlueMirrorSticks(&st, bothCtrl, -0.7f, 0.6f, 1, 0.8f, -0.4f, 0,
                             &opX, &opY, &opClick, &palX, &palY);
     CHECK_NEAR(opX, 0.8f, 1e-5f);
@@ -663,207 +631,93 @@ static XrPosef raisedLeftGripPose(void) {
     return g;
 }
 
-static void testRaiseToShowHysteresisDwellSteadyAndSuppressions(void) {
+static void testF1AlwaysOnHandPaletteAndTrackingFreeze(void) {
     PaletteState st;
     paletteInit(&st);
     CHECK(st.raiseToShowEnabled == 1);
 
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
-    XrPosef raised = raisedLeftGripPose();
-    XrPosef lap = identityPose(-0.20f, -0.55f, -0.25f); // > 60 deg below gaze
-
-    // Verify raised pose satisfies enter geometry (gaze <= 30, uncorrected normal <= 35, dist 20-60 cm)
-    XrPosef baseP = paletteComputeHandBasePose(raised, 0, 0);
-    Vec3 headPos = { 0.0f, 0.0f, 0.0f };
-    CHECK(paletteGazeAngleDeg(baseP, head) <= PALETTE_RAISE_GAZE_ENTER_DEG);
-    CHECK(paletteNormalAngleDeg(baseP, headPos) <= PALETTE_RAISE_NORM_ENTER_DEG);
+    Vec3 up = { 0.0f, 1.0f, 0.0f };
+    // Controller in lap, facing away, far from eyes — still shows IMMEDIATELY (zero raise-to-show gating!)
+    XrPosef lapAway = identityPose(-0.35f, -0.65f, -1.20f);
+    lapAway.orientation = axisAngleQuat(up, (float)M_PI);
 
     PaletteRaiseIn rin;
     memset(&rin, 0, sizeof(rin));
     rin.headPose = head;
-    rin.gripPose = raised;
+    rin.gripPose = lapAway;
     rin.gripValid = 1;
     rin.gripTracked = 1;
+    rin.headTurnRateDegS = 140.0f;
+    rin.otherHandBusy = 1;
 
-    // 1. Enter dwell: 240 ms is NOT enough, 250 ms reveals palette!
+    // 1. Even right after playback start / recenter (no 1 s startup cooldown!), 0 ms dwell -> opens immediately!
+    paletteOnPlaybackStartOrRecenter(&st, MS(1000));
     rin.nowNs = MS(1000);
-    CHECK(paletteRaiseStep(&st, &rin) == 0);
-    CHECK(st.open == 0);
-    rin.nowNs = MS(1240);
-    CHECK(paletteRaiseStep(&st, &rin) == 0);
-    CHECK(st.open == 0);
-    rin.nowNs = MS(1250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
+    paletteRaiseStep(&st, &rin);
     CHECK(st.open == 1);
     CHECK(st.pinned == 0);
-    CHECK(st.shownByRaise == 1);
     PaletteRenderPose rp;
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1450), 1, &rp);
+    paletteStepPoseAndFade(&st, head, lapAway, 1, 1, 0, 0, 0.016f, MS(1160), 1, &rp);
     CHECK(rp.visible == 1);
+    CHECK(rp.inputAllowed == 1);
     CHECK_NEAR(rp.alpha, 1.0f, 1e-4f);
 
-    // 2. Brief drop (200 ms < 400 ms exit dwell) does NOT dismiss
-    rin.gripPose = lap;
-    rin.nowNs = MS(1500);
+    // 2. Stays open indefinitely in lap / fast motion / fast head turn (zero exit dwell!)
+    rin.nowNs = MS(5000);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(1700);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 1);
+    paletteStepPoseAndFade(&st, head, lapAway, 1, 1, 0, 0, 0.016f, MS(5000), 1, &rp);
+    CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
 
-    // Return to raised -> resets exit dwell
-    rin.gripPose = raised;
-    rin.nowNs = MS(1750);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 1);
-
-    // 3. Active grace: while rayOnPalette == 1, 500 ms drop does NOT dismiss, 1000 ms DOES!
-    rin.gripPose = lap;
-    rin.rayOnPalette = 1;
-    rin.nowNs = MS(2000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(2500);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 1);
-    rin.nowNs = MS(3000);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0);
-
-    // 4. Mid-fade-out recovery: during 250 ms fade-out (at 3100 ms), raising hand again
-    //    immediately restores palette WITHOUT waiting 250 ms dwell!
-    paletteStepPoseAndFade(&st, head, lap, 1, 1, 0, 0, 0.016f, MS(3100), 1, &rp);
-    CHECK(rp.visible == 1);
-    CHECK(rp.inputAllowed == 0); // input stops immediately on fade-out!
-    CHECK(rp.postFadeClickGuard == 1);
-    // Post-fade 300 ms click guard swallows screen click at last palette pose
-    Vec3 toLast = { st.fadeOutLastPose.position.x, st.fadeOutLastPose.position.y, st.fadeOutLastPose.position.z };
-    CHECK(paletteFadeOutBlocksClick(&st, aimToward(headPos, toLast), MS(3150)) == 1);
-    CHECK(paletteFadeOutBlocksClick(&st, aimToward(headPos, toLast), MS(3350)) == 0);
-
-    rin.rayOnPalette = 0;
-    rin.gripPose = raised;
-    st.motionCount = 0; // steady at raised pose
-    rin.nowNs = MS(3110);
-    CHECK(paletteRaiseStep(&st, &rin) == 0); // recovery returns 0 (same raise, no duplicate intro hint)
-    CHECK(st.open == 1);
-
-    // 5. Slider drag freezes dismissal indefinitely even if hand drops for 2 s
-    rin.gripPose = lap;
-    rin.sliderDragging = 1;
-    rin.nowNs = MS(4000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(6000);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 1);
-    rin.sliderDragging = 0;
-
-    // 6. Tracking-loss freeze: gripValid = 0 freezes pose for 300 ms, then closes
-    rin.gripValid = 0;
-    rin.gripTracked = 0;
-    rin.nowNs = MS(6100);
-    paletteRaiseStep(&st, &rin);
-    paletteStepPoseAndFade(&st, head, lap, 0, 0, 0, 0, 0.016f, MS(6250), 1, &rp);
-    CHECK(st.open == 1);
-    CHECK(rp.inputAllowed == 1); // still clickable while frozen <= 300 ms!
-    rin.nowNs = MS(6400);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0);
-
-    // 7. Velocity gates: fast head turn (>= 60 deg/s) or fast hand move (>= 0.35 m/s) blocks enter
-    paletteInit(&st);
-    rin.gripValid = 1;
-    rin.gripTracked = 1;
-    rin.gripPose = raised;
-    rin.headTurnRateDegS = 75.0f;
-    rin.nowNs = MS(10000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(10400);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0);
-
-    // Hand moving fast (> 0.35 m/s over 100 ms -> 0.05 m in 0.1 s = 0.50 m/s) blocks enter
-    rin.headTurnRateDegS = 0.0f;
-    st.motionCount = 0;
-    XrPosef movedRaised = raised;
-    rin.nowNs = MS(11000);
-    paletteRaiseStep(&st, &rin);
-    movedRaised.position.x += 0.06f;
-    rin.gripPose = movedRaised;
-    rin.nowNs = MS(11100);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0);
-    CHECK(st.raiseEnterTracking == 0);
-
-    // 8. Suppression: otherHandBusy + 500 ms cooldown after release
-    paletteInit(&st);
-    rin.gripPose = raised;
-    rin.otherHandBusy = 1;
-    rin.nowNs = MS(20000);
-    paletteRaiseStep(&st, &rin);
-    rin.otherHandBusy = 0;
-    // Still inside 500 ms cooldown at 20400 ms -> blocked
-    rin.nowNs = MS(20400);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.raiseEnterTracking == 0);
-    // After 500 ms cooldown (20500 ms) + 250 ms dwell (20750 ms) -> opens!
-    rin.nowNs = MS(20500);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(20750);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-    CHECK(st.open == 1);
-
-    // 9. System overlay hides already-open palette immediately
+    // 3. System overlay hides hand palette while active, then always-on restores immediately after!
     rin.systemOverlayActive = 1;
-    rin.nowNs = MS(21000);
+    rin.nowNs = MS(5500);
     paletteRaiseStep(&st, &rin);
     CHECK(st.open == 0);
     rin.systemOverlayActive = 0;
-
-    // 10. Playback start / recenter 1 s cooldown + B-dismiss 1 s hand-drop latch
-    paletteInit(&st);
-    paletteOnPlaybackStartOrRecenter(&st, MS(30000));
-    rin.gripPose = raised;
-    rin.nowNs = MS(30500);
+    rin.nowNs = MS(5600);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(30900);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0); // inside 1 s startup/recenter cooldown
-    rin.nowNs = MS(31000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(31250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
     CHECK(st.open == 1);
 
-    // Press B on hand-mounted palette -> closes & requires hand dropped >= 1 s!
-    CHECK(paletteHandleBButton(&st, headPos, 0, MS(32000)) == 1);
-    CHECK(st.open == 0);
-    CHECK(st.bDismissPending == 1);
-    // Keeping hand raised does NOT reopen!
-    rin.nowNs = MS(33500);
+    // 4. Tracking-loss freeze: freezes pose for 300 ms (still clickable!), then closes/fades out;
+    //    regaining tracking immediately restores & fades back in (150 ms)!
+    paletteStepPoseAndFade(&st, head, lapAway, 1, 1, 0, 0, 0.016f, MS(5800), 1, &rp);
+    rin.gripValid = 0;
+    rin.gripTracked = 0;
+    rin.nowNs = MS(6000);
     paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0);
-    // Drop hand for 1000 ms clears latch, then raising 250 ms opens again
-    rin.gripPose = lap;
-    rin.nowNs = MS(34000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(35000);
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.bDismissPending == 0);
-    rin.gripPose = raised;
-    st.motionCount = 0;
-    rin.nowNs = MS(35100);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(35350);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
+    paletteStepPoseAndFade(&st, head, lapAway, 0, 0, 0, 0, 0.016f, MS(6200), 1, &rp);
     CHECK(st.open == 1);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 1);
+    rin.nowNs = MS(6300);
+    paletteRaiseStep(&st, &rin);
+    CHECK(st.open == 0);
+    // Mid-fade-out click guard swallows click over last pose
+    paletteStepPoseAndFade(&st, head, lapAway, 0, 0, 0, 0, 0.016f, MS(6400), 1, &rp);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 0 && rp.postFadeClickGuard == 1);
+    // Tracking returns -> immediately re-opens & fades back in!
+    rin.gripValid = 1;
+    rin.gripTracked = 1;
+    rin.nowNs = MS(6450);
+    paletteRaiseStep(&st, &rin);
+    CHECK(st.open == 1 && st.fadeTarget == 1);
+
+    // 5. User hides palette via long-press ≡ (raiseToShowEnabled == 0) -> stays hidden even when tracked!
+    CHECK(paletteHandleMenuLongPress(&st, MS(7000)) == 0);
+    CHECK(st.raiseToShowEnabled == 0);
+    CHECK(st.open == 0);
+    rin.nowNs = MS(7500);
+    paletteRaiseStep(&st, &rin);
+    CHECK(st.open == 0);
 }
 
-static void testNearRayFilterLookbackReleaseLockSnapBandAndHaptics(void) {
+static void testF2NoCursorSnappingLowLag1EuroAndUniformPressLock(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
     XrPosef panel = identityPose(0.0f, 0.0f, -0.45f);
     st.open = 1;
-    st.pinned = 0; // hand-mounted on left hand (0) -> ray hand is right hand (1)
+    st.pinned = 0;
     st.currentPose = panel;
     st.poseValid = 1;
     st.fadeAlpha = 1.0f;
@@ -876,19 +730,18 @@ static void testNearRayFilterLookbackReleaseLockSnapBandAndHaptics(void) {
     rp.alpha = 1.0f;
     rp.scale = 1.0f;
 
-    // Aim origin 22 cm in front of panel (<= 30 cm -> enters near-ray mode!)
-    Vec3 nearOrigin = { 0.0f, 0.0f, -0.23f };
+    Vec3 nearOrigin = { 0.0f, 0.0f, -0.23f }; // 22 cm -> near ray
+    Vec3 farOrigin  = { 0.0f, 0.0f,  0.15f }; // 60 cm -> far ray
     float uTab1 = (PALETTE_TAB1_X + PALETTE_TAB1_W * 0.5f) / (float)PALETTE_TEX_W;
     float vTab1 = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 tab1Pt = { (uTab1 - 0.5f) * PALETTE_W_M, (0.5f - vTab1) * PALETTE_H_M, -0.45f };
 
-    // 1. Hover steadily on Tab 1 for 100 ms so 1-Euro filter & 60 ms lookback settle on Tab 1
     PalettePostGlueIn pin;
     PalettePostGlueOut pout;
     memset(&pin, 0, sizeof(pin));
     pin.headPose = head;
-    pin.activeRowMask = 0x4F; // all 4 rows active; bit 6 (0x40) = Row 2 is a continuous slider
-    pin.dt = 0.02f;
+    pin.activeRowMask = 0x4F; // bit 6 (0x40) = Row 2 is a continuous slider
+    pin.dt = 1.0f / 90.0f;
     pin.pressOn = 0.65f;
     pin.pressOff = 0.35f;
     pin.canPoint[1] = 1;
@@ -898,100 +751,84 @@ static void testNearRayFilterLookbackReleaseLockSnapBandAndHaptics(void) {
     pin.sliderHand = -1;
     pin.renderPose = rp;
 
+    // 1. LAND haptic on ray hand only
     int sawLandHaptic = 0;
     for (int i = 0; i < 6; i++) {
-        pin.nowNs = MS(1000 + i * 20);
+        pin.nowNs = MS(1000 + i * 11);
         paletteGluePostStep(&st, &pin, &pout);
         if (i == 0 && pout.hapticKind == PALETTE_HAPTIC_LAND) {
             sawLandHaptic = 1;
-            CHECK(pout.hapticHand == 1); // ray hand ONLY, never mount hand 0!
+            CHECK(pout.hapticHand == 1);
         }
     }
     CHECK(sawLandHaptic == 1);
     CHECK(pout.nearRayActive == 1);
-    CHECK(pout.hit.zone == PALETTE_HIT_TAB);
-    CHECK(pout.hit.index == 1);
+    CHECK(pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 1);
 
-    // 2. Near-ray hysteresis: move back to 35 cm (>30, <=38 cm) -> STAYS near ray; 40 cm (>38 cm) -> exits
-    Vec3 midOrigin = { 0.0f, 0.0f, -0.10f }; // 35 cm from panel
-    pin.aimPoses[1] = aimToward(midOrigin, vecSub(tab1Pt, midOrigin));
-    pin.nowNs = MS(1120);
-    paletteGluePostStep(&st, &pin, &pout);
-    CHECK(pout.nearRayActive == 1);
-
-    Vec3 farOrigin = { 0.0f, 0.0f, 0.05f }; // 50 cm from panel (> 38 cm)
-    pin.aimPoses[1] = aimToward(farOrigin, vecSub(tab1Pt, farOrigin));
-    pin.nowNs = MS(1140);
-    paletteGluePostStep(&st, &pin, &pout);
-    CHECK(pout.nearRayActive == 0);
-
-    // Re-enter near ray on Tab 1 and settle lookback ring on Tab 1
-    pin.aimPoses[1] = aimToward(nearOrigin, vecSub(tab1Pt, nearOrigin));
-    for (int i = 0; i < 6; i++) {
-        pin.nowNs = MS(1200 + i * 20);
+    // 2. F2: ZERO 60 ms lookback on press! Moving onto Row 0 and pressing locks Row 0 (where cursor IS), NOT Tab 1!
+    float vRow0Mid = (PALETTE_ROW_Y0 + 0.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
+    Vec3 row0Pt = { (uTab1 - 0.5f) * PALETTE_W_M, (0.5f - vRow0Mid) * PALETTE_H_M, -0.45f };
+    pin.aimPoses[1] = aimToward(nearOrigin, vecSub(row0Pt, nearOrigin));
+    for (int i = 0; i < 6; i++) { // settle cursor onto Row 0 (< 60 ms after Tab 1)
+        pin.nowNs = MS(1070 + i * 11);
         paletteGluePostStep(&st, &pin, &pout);
     }
-    CHECK(pout.nearRayActive == 1);
-
-    // 3. 60 ms lookback on press + 32 texel release lock:
-    //    On press frame (1320 ms), aim dips sharply downward toward Row 0 — 60 ms lookback
-    //    (1260 ms) was cleanly on Tab 1, so press MUST lock onto Tab 1!
-    float vRow0Top = (PALETTE_ROW_Y0 + 30.0f) / (float)PALETTE_TEX_H;
-    Vec3 dippedPt = { (uTab1 - 0.5f) * PALETTE_W_M, (0.5f - vRow0Top) * PALETTE_H_M, -0.45f };
-    pin.aimPoses[1] = aimToward(nearOrigin, vecSub(dippedPt, nearOrigin));
     pin.triggerDown[1] = 1;
     pin.triggerEdge[1] = 1;
-    pin.nowNs = MS(1320);
+    pin.nowNs = MS(1140);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(st.pressLockActive == 1);
-    CHECK(st.pressLockZone == PALETTE_HIT_TAB);
-    CHECK(st.pressLockIndex == 1);
-    CHECK(pout.clickState == 0); // waits for release within 32 texel!
-
-    // Release back near Tab 1 (within 32 texel expansion) -> commits Tab 1 click + CLICK haptic on ray hand!
-    pin.aimPoses[1] = aimToward(nearOrigin, vecSub(tab1Pt, nearOrigin));
+    CHECK(st.pressLockZone == PALETTE_HIT_ROW);
+    CHECK(st.pressLockIndex == 0);
+    CHECK(pout.clickState == 0);
+    // Release on Row 0 -> commits click on Row 0 with CLICK haptic!
     pin.triggerDown[1] = 0;
     pin.triggerEdge[1] = 0;
-    pin.nowNs = MS(1340);
+    pin.nowNs = MS(1160);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.clickState == 1);
     CHECK(pout.hapticKind == PALETTE_HAPTIC_CLICK);
     CHECK(pout.hapticHand == 1);
-    CHECK(pout.clickPx >= PALETTE_TAB1_X && pout.clickPx <= PALETTE_TAB1_X + PALETTE_TAB1_W);
+    CHECK(pout.clickPy >= PALETTE_ROW_Y0 && pout.clickPy <= PALETTE_ROW_Y0 + PALETTE_ROW_H);
 
-    // 4. Drag far away (> 32 texel) before releasing -> click cancelled!
-    for (int i = 0; i < 4; i++) {
-        pin.nowNs = MS(1400 + i * 20);
+    // 3. Uniform press lock also works in FAR ray (pinned) mode without moving cursor; dragging far off cancels click!
+    st.pinned = 1;
+    pin.aimPoses[1] = aimToward(farOrigin, vecSub(tab1Pt, farOrigin));
+    for (int i = 0; i < 8; i++) {
+        pin.nowNs = MS(1300 + i * 11);
         paletteGluePostStep(&st, &pin, &pout);
     }
+    CHECK(pout.nearRayActive == 0);
     pin.triggerDown[1] = 1;
     pin.triggerEdge[1] = 1;
-    pin.nowNs = MS(1480);
+    pin.nowNs = MS(1400);
     paletteGluePostStep(&st, &pin, &pout);
-    CHECK(st.pressLockActive == 1);
-    // Drag all the way down to Row 3 before releasing
+    CHECK(st.pressLockActive == 1 && st.pressLockZone == PALETTE_HIT_TAB && st.pressLockIndex == 1);
+    // Drag down to Row 3 -> click cancelled on release!
     float vRow3 = (PALETTE_ROW_Y0 + 3.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
     Vec3 row3Pt = { 0.0f, (0.5f - vRow3) * PALETTE_H_M, -0.45f };
-    pin.aimPoses[1] = aimToward(nearOrigin, vecSub(row3Pt, nearOrigin));
+    pin.aimPoses[1] = aimToward(farOrigin, vecSub(row3Pt, farOrigin));
     pin.triggerEdge[1] = 0;
     for (int i = 0; i < 12; i++) {
-        pin.nowNs = MS(1500 + i * 20);
+        pin.nowNs = MS(1420 + i * 11);
         paletteGluePostStep(&st, &pin, &pout);
     }
     pin.triggerDown[1] = 0;
-    pin.nowNs = MS(1760);
+    pin.nowNs = MS(1560);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.clickState == 0);
     CHECK(st.pressLockActive == 0);
 
-    // 5. Vertical centerline snap on Row 2 + ROW switch haptic on ray hand + immediate slider drag
-    float uSlider = 680.0f / (float)PALETTE_TEX_W;
-    float vRow2Off = (PALETTE_ROW_Y0 + 2.0f * PALETTE_ROW_H + 22.0f) / (float)PALETTE_TEX_H; // top edge of row 2
+    // 4. F2: ZERO vertical centerline snap on Row 2 (near ray & slider drag), plus immediate slider drag!
+    st.pinned = 0;
+    float uSlider = (PALETTE_ROW_X + PALETTE_SLIDER_OFFSET_X + 120.0f) / (float)PALETTE_TEX_W;
+    float vRow2Off = (PALETTE_ROW_Y0 + 2.0f * PALETTE_ROW_H + 18.0f) / (float)PALETTE_TEX_H;
+    float row2CenterV = (PALETTE_ROW_Y0 + 2.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
     Vec3 row2OffPt = { (uSlider - 0.5f) * PALETTE_W_M, (0.5f - vRow2Off) * PALETTE_H_M, -0.45f };
     pin.aimPoses[1] = aimToward(nearOrigin, vecSub(row2OffPt, nearOrigin));
     int sawRowHaptic = 0;
-    for (int i = 0; i < 15; i++) {
-        pin.nowNs = MS(1800 + i * 20);
+    for (int i = 0; i < 20; i++) {
+        pin.nowNs = MS(1800 + i * 11);
         paletteGluePostStep(&st, &pin, &pout);
         if (pout.hapticKind == PALETTE_HAPTIC_ROW) {
             sawRowHaptic = 1;
@@ -999,97 +836,153 @@ static void testNearRayFilterLookbackReleaseLockSnapBandAndHaptics(void) {
         }
     }
     CHECK(sawRowHaptic == 1);
-    CHECK(pout.hit.zone == PALETTE_HIT_ROW);
-    CHECK(pout.hit.index == 2);
-    float expectedCenterV = (PALETTE_ROW_Y0 + 2.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
-    CHECK_NEAR(pout.hit.cursorV, expectedCenterV, 1e-4f);
+    CHECK(pout.hit.zone == PALETTE_HIT_ROW && pout.hit.index == 2);
+    // Drawn cursor stays at actual ray V (NOT pulled to row2CenterV!)
+    CHECK_NEAR(pout.hit.cursorV, vRow2Off, 2e-3f);
+    CHECK(fabsf(pout.hit.cursorV - row2CenterV) > 0.03f);
 
-    // Pressing on Row 2 slider starts IMMEDIATE slider drag (not waiting for release!)
+    // Pressing on Row 2 slider starts IMMEDIATE slider drag AND keeps exact cursorV during drag!
     pin.triggerDown[1] = 1;
     pin.triggerEdge[1] = 1;
-    pin.nowNs = MS(2120);
+    pin.nowNs = MS(2050);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.clickState == 1);
     CHECK(pout.nextSliderDragging == 1);
-
-    // 6. 4 cm outer snap band in near-ray mode clamps cursor to edge & swallows trigger click!
-    pin.triggerDown[1] = 0;
     pin.triggerEdge[1] = 0;
+    pin.sliderDragging = 1;
+    pin.sliderHand = 1;
+    pin.nowNs = MS(2070);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.clickState == 2);
+    CHECK_NEAR(pout.hit.cursorV, vRow2Off, 2e-3f);
+    CHECK(fabsf(pout.hit.cursorV - row2CenterV) > 0.03f);
+
+    // 5. F2: ZERO 4 cm snap band in near-ray mode (2.5 cm outside panel -> NOT claimed!)
+    pin.triggerDown[1] = 0;
     pin.sliderDragging = 0;
     pin.sliderHand = -1;
-    Vec3 snapRightPt = { PALETTE_W_M * 0.5f + 0.025f, 0.0f, -0.45f }; // 2.5 cm outside right edge (< 4 cm)
+    Vec3 snapRightPt = { PALETTE_W_M * 0.5f + 0.025f, 0.0f, -0.45f };
     pin.aimPoses[1] = aimToward(nearOrigin, vecSub(snapRightPt, nearOrigin));
-    for (int i = 0; i < 15; i++) {
-        pin.nowNs = MS(2200 + i * 20);
+    for (int i = 0; i < 10; i++) {
+        pin.nowNs = MS(2200 + i * 11);
         paletteGluePostStep(&st, &pin, &pout);
     }
-    pin.triggerDown[1] = 1;
-    pin.triggerEdge[1] = 1;
-    pin.nowNs = MS(2520);
-    paletteGluePostStep(&st, &pin, &pout);
-    CHECK(pout.nearRayActive == 1);
-    CHECK(pout.claimed == 1);
-    CHECK(pout.hit.zone == PALETTE_HIT_DEADZONE);
-    CHECK_NEAR(pout.claimedU, 1.0f, 1e-4f); // clamped right onto right edge!
-    CHECK(pout.swallowHand == 1);           // trigger swallowed — never pauses video!
-    CHECK(pout.clickState == 0);
+    CHECK(pout.claimed == 0);
+    CHECK(pout.hit.zone == PALETTE_HIT_NONE);
+    CHECK(pout.swallowHand == -1);
+
+    // 6. F2: 1-Euro effective lag <= 20 ms at normal hand speed (150 px/s and 300 px/s at 90 Hz)
+    const float speeds[2] = { 150.0f, 300.0f };
+    for (int si = 0; si < 2; si++) {
+        paletteInit(&st);
+        st.open = 1;
+        st.pinned = 0;
+        st.currentPose = panel;
+        st.poseValid = 1;
+        st.fadeAlpha = 1.0f;
+        float speedPxS = speeds[si];
+        float dt = 1.0f / 90.0f;
+        float startPx = 150.0f;
+        float yPx = PALETTE_ROW_Y0 + 1.5f * PALETTE_ROW_H;
+        float lastLagMs = 999.0f;
+        for (int k = 0; k <= 90; k++) {
+            float rawPx = startPx + speedPxS * (k * dt);
+            float u = rawPx / (float)PALETTE_TEX_W;
+            float v = yPx / (float)PALETTE_TEX_H;
+            Vec3 pt = { (u - 0.5f) * PALETTE_W_M, (0.5f - v) * PALETTE_H_M, -0.45f };
+            PaletteHit nhit;
+            paletteNearRayStep(&st, panel, aimToward(nearOrigin, vecSub(pt, nearOrigin)),
+                               0xF, dt, MS(5000 + (int64_t)(k * dt * 1000.0f)), &nhit);
+            if (k == 90) {
+                float lagPx = rawPx - nhit.px;
+                lastLagMs = (lagPx / speedPxS) * 1000.0f;
+            }
+        }
+        CHECK(lastLagMs >= 0.0f && lastLagMs <= 20.0f);
+    }
 }
 
-static void testMenuShortLongLeftHandDiscoveryAndPoke(void) {
+static void testF1MenuShortLongUntrackedToastAndDebugFlags(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef grip = raisedLeftGripPose();
+    PaletteRenderPose rp;
 
-    // 1. ≡ short press when lowered -> opens pinned in front
-    paletteHandleMenuShortPress(&st, head, 0, 0, MS(1000));
-    CHECK(st.open == 1);
-    CHECK(st.pinned == 1);
-
-    // ≡ short press when pinned -> flies back to hand
-    paletteHandleMenuShortPress(&st, head, 0, 0, MS(1500));
-    CHECK(st.open == 1);
+    // 1. F1: ≡ short press when left controller is UNTRACKED -> does NOT open pinned in front; emits toast!
+    int unhid = 0, untrackedToast = 0;
+    paletteHandleMenuShortPress(&st, head, grip, 0 /* untracked */, 0, 0, MS(1000), &unhid, &untrackedToast);
+    CHECK(st.open == 0);
     CHECK(st.pinned == 0);
-    CHECK(st.animMode == PALETTE_ANIM_TO_HAND);
-    st.animMode = PALETTE_ANIM_NONE;
+    CHECK(unhid == 0);
+    CHECK(untrackedToast == 1);
 
-    // ≡ short press when visible on hand -> pins in place!
-    paletteHandleMenuShortPress(&st, head, 1, 0, MS(2000));
-    CHECK(st.open == 1);
-    CHECK(st.pinned == 1);
-    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED);
+    // 2. Tracked on hand -> ≡ short press pins at EXACT current pose (same pose & size, animMode == NONE)
+    paletteOpenFromMenu(&st, head, grip, 1, 0, MS(1100));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1300), 1, &rp);
+    XrPosef handPose = st.currentPose;
+    paletteHandleMenuShortPress(&st, head, grip, 1, 1, 0, MS(1400), &unhid, &untrackedToast);
+    CHECK(st.open == 1 && st.pinned == 1 && st.animMode == PALETTE_ANIM_NONE);
+    CHECK(unhid == 0 && untrackedToast == 0);
+    CHECK_NEAR(st.pinnedPose.position.x, handPose.position.x, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.position.y, handPose.position.y, 1e-5f);
+    CHECK_NEAR(st.pinnedPose.position.z, handPose.position.z, 1e-5f);
 
-    // 2. ≡ long press toggles raiseToShowEnabled ON <-> OFF
+    // 3. While pinned: ≡ short press with UNTRACKED hand -> stays pinned + emits untracked toast!
+    paletteHandleMenuShortPress(&st, head, grip, 0, 0, 0, MS(1500), &unhid, &untrackedToast);
+    CHECK(st.open == 1 && st.pinned == 1);
+    CHECK(untrackedToast == 1);
+
+    // 4. While pinned: ≡ short press with TRACKED hand -> flies back to left controller!
+    paletteHandleMenuShortPress(&st, head, grip, 1, 0, 0, MS(1600), &unhid, &untrackedToast);
+    CHECK(st.open == 1 && st.pinned == 0 && st.animMode == PALETTE_ANIM_TO_HAND);
+    CHECK(untrackedToast == 0);
+
+    // 5. F1: ≡ long press 0.8 s hides palette entirely (persisted pref = 0), and toggles back ON!
     CHECK(st.raiseToShowEnabled == 1);
-    CHECK(paletteHandleMenuLongPress(&st) == 0);
+    CHECK(paletteHandleMenuLongPress(&st, MS(2000)) == 0);
     CHECK(st.raiseToShowEnabled == 0);
-    CHECK(paletteHandleMenuLongPress(&st) == 1);
+    CHECK(st.open == 0);
+
+    // 6. While hidden: short press with UNTRACKED hand stays hidden + emits untracked toast!
+    paletteHandleMenuShortPress(&st, head, grip, 0, 0, 0, MS(2100), &unhid, &untrackedToast);
+    CHECK(st.raiseToShowEnabled == 0 && st.open == 0);
+    CHECK(unhid == 0 && untrackedToast == 1);
+
+    // 7. While hidden: short press with TRACKED hand shows palette again on hand (outUnhid == 1)!
+    paletteHandleMenuShortPress(&st, head, grip, 1, 0, 0, MS(2200), &unhid, &untrackedToast);
+    CHECK(st.raiseToShowEnabled == 1 && st.open == 1 && st.pinned == 0);
+    CHECK(unhid == 1 && untrackedToast == 0);
+
+    // Long press while pinned ALSO hides palette completely, and second long press re-enables!
+    st.pinned = 1;
+    CHECK(paletteHandleMenuLongPress(&st, MS(2500)) == 0);
+    CHECK(st.raiseToShowEnabled == 0 && st.open == 0);
+    CHECK(paletteHandleMenuLongPress(&st, MS(2600)) == 1);
     CHECK(st.raiseToShowEnabled == 1);
 
-    // 3. Left-handed discovery: 3 presses of inactive mount-hand trigger within 3 s fires ONCE
+    // 8. Left-handed discovery: 3 presses of inactive mount-hand trigger within 3 s fires ONCE
     paletteInit(&st);
     st.open = 1;
     st.pinned = 0;
-    // Spread > 3 s does not fire
     CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(1000)) == 0);
     CHECK(paletteTrackMountTrigger(&st, 1, 0, 0, MS(1050)) == 0);
     CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(2000)) == 0);
     CHECK(paletteTrackMountTrigger(&st, 1, 0, 0, MS(2050)) == 0);
-    CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(5000)) == 0); // 5000 - 1000 > 3000 ms
+    CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(5000)) == 0);
     CHECK(paletteTrackMountTrigger(&st, 1, 0, 0, MS(5050)) == 0);
-    // 2000, 5000, 5500 -> 5500 - 2000 = 3500 > 3000; add 6000 -> [5000, 5500, 6000] = 1000 ms <= 3000 ms!
     CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(5500)) == 0);
     CHECK(paletteTrackMountTrigger(&st, 1, 0, 0, MS(5550)) == 0);
     CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(6000)) == 1);
     CHECK(paletteTrackMountTrigger(&st, 1, 0, 0, MS(6050)) == 0);
-    // Subsequent presses never re-fire once emitted
     CHECK(paletteTrackMountTrigger(&st, 1, 1, 0, MS(6200)) == 0);
 
-    // 4. P1 + P2: Hand-tracking palm-up raise & index poke are DEBUG-ONLY and DEFAULT OFF!
+    // 9. P1 + P2: Hand-tracking palm-up raise & index poke remain DEBUG-ONLY and DEFAULT OFF!
     paletteInit(&st);
     CHECK(st.debugHandRaiseEnabled == 0);
     CHECK(st.debugHandPokeEnabled == 0);
     CHECK(st.debugPokeEnabled == 0);
-    XrPosef palm = identityPose(0.0f, -0.02f, -0.45f); // palm +Z faces eye directly at 45 cm
+    XrPosef palm = identityPose(0.0f, -0.02f, -0.45f);
     PaletteRaiseIn rin;
     memset(&rin, 0, sizeof(rin));
     rin.headPose = head;
@@ -1098,16 +991,14 @@ static void testMenuShortLongLeftHandDiscoveryAndPoke(void) {
     rin.gripTracked = 1;
     rin.handTracking = 1;
     rin.palmOpen = 1;
-    // Default OFF: palm-up dwell NEVER opens palette in hand-tracking mode!
     rin.nowNs = MS(1000);
     paletteRaiseStep(&st, &rin);
     rin.nowNs = MS(1500);
     CHECK(paletteRaiseStep(&st, &rin) == 0);
     CHECK(st.open == 0);
 
-    // When debugHandRaiseEnabled is explicitly turned ON: 300 ms dwell with palmOpen required
     paletteSetDebugHandRaise(&st, 1);
-    rin.palmOpen = 0; // fist / pinching -> blocked!
+    rin.palmOpen = 0;
     rin.nowNs = MS(1600);
     paletteRaiseStep(&st, &rin);
     rin.nowNs = MS(2000);
@@ -1117,37 +1008,34 @@ static void testMenuShortLongLeftHandDiscoveryAndPoke(void) {
     rin.palmOpen = 1;
     rin.nowNs = MS(2100);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(2350); // 250 ms < 300 ms hand dwell -> not yet!
+    rin.nowNs = MS(2350);
     paletteRaiseStep(&st, &rin);
     CHECK(st.open == 0);
-    rin.nowNs = MS(2400); // 300 ms -> opens!
+    rin.nowNs = MS(2400);
     CHECK(paletteRaiseStep(&st, &rin) == 1);
     CHECK(st.open == 1);
 
-    // Index-finger direct poke: OFF by default; when debugHandPokeEnabled ON, requires +Z front hover first!
+    // Index-finger & controller debug poke (OFF by default, front-hover gated when ON, zero centerline snap)
     XrPosef panel = identityPose(0.0f, 0.0f, -0.40f);
     PaletteHit phit;
     int pEdge = 0, rEdge = 0;
-    Vec3 tipHover = { 0.0f, 0.0f, -0.38f }; // 2 cm in front of panel (+Z)
-    Vec3 tipPress = { 0.0f, 0.0f, -0.405f }; // crossed plane by 5 mm (-Z)
-    Vec3 tipRetract = { 0.0f, 0.0f, -0.385f }; // retracted 1.5 cm (> 1 cm)
+    Vec3 tipHover = { 0.0f, 0.0f, -0.38f };
+    Vec3 tipPress = { 0.0f, 0.0f, -0.405f };
+    Vec3 tipRetract = { 0.0f, 0.0f, -0.385f };
     CHECK(palettePokeStep(&st, panel, tipHover, 1, 0xF, 0, 0, MS(2900), &phit, &pEdge, &rEdge) == 0);
     paletteSetDebugHandPoke(&st, 1);
-    // Reaching directly to signedZ <= 0 with NO prior +Z hover MUST NOT click!
     CHECK(palettePokeStep(&st, panel, tipPress, 1, 0xF, 0, 0, MS(2950), &phit, &pEdge, &rEdge) == 0);
     CHECK(pEdge == 0);
-    // Proper front approach: hover on +Z side -> cross plane <= 0 -> retract >= 1 cm
     CHECK(palettePokeStep(&st, panel, tipHover, 1, 0xF, 0, 0, MS(3000), &phit, &pEdge, &rEdge) == 1);
     CHECK(pEdge == 0);
+    CHECK_NEAR(phit.cursorV, phit.v, 1e-5f);
     CHECK(palettePokeStep(&st, panel, tipPress, 1, 0xF, 0, 0, MS(3050), &phit, &pEdge, &rEdge) == 1);
-    CHECK(pEdge == 1);
-    CHECK(rEdge == 0);
+    CHECK(pEdge == 1 && rEdge == 0);
     CHECK(palettePokeStep(&st, panel, tipRetract, 1, 0xF, 0, 0, MS(3100), &phit, &pEdge, &rEdge) == 1);
     CHECK(rEdge == 1);
 
-    // Debug controller poke: disabled by default, requires front hover then -1.5 cm push when enabled
-    Vec3 ctrlHover = { 0.0f, 0.0f, -0.385f }; // +1.5 cm in front
-    Vec3 ctrlTip = { 0.0f, 0.0f, -0.42f }; // 2 cm past plane
+    Vec3 ctrlHover = { 0.0f, 0.0f, -0.385f };
+    Vec3 ctrlTip = { 0.0f, 0.0f, -0.42f };
     CHECK(palettePokeStep(&st, panel, ctrlTip, 1, 0xF, 1, 0, MS(3200), &phit, &pEdge, &rEdge) == 0);
     paletteSetDebugPoke(&st, 1);
     CHECK(palettePokeStep(&st, panel, ctrlHover, 1, 0xF, 1, 0, MS(3220), &phit, &pEdge, &rEdge) == 1);
@@ -1266,9 +1154,8 @@ static void testP3TrackingLossFreezeDuringSliderDragAndAllShownStates(void) {
     rin.gripTracked = 1;
     rin.nowNs = MS(1000);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(1250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1500), 1, &rp);
+    CHECK(st.open == 1);
+    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
     CHECK(rp.visible == 1 && rp.inputAllowed == 1);
     XrPosef frozenPose = rp.pose;
 
@@ -1343,9 +1230,8 @@ static void testP3TrackingLossFreezeDuringSliderDragAndAllShownStates(void) {
     rin.gripTracked = 1;
     rin.nowNs = MS(6000);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(6250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(6400), 1, &rp);
+    CHECK(st.open == 1);
+    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(6200), 1, &rp);
     rin.sliderDragging = 1;
     rin.gripValid = 0;
     rin.gripTracked = 0;
@@ -1404,13 +1290,13 @@ static void testP4TrackedVsValidAtStateMachineLevel(void) {
     paletteClassifyLocationFlags(validOnly, &valid, &tracked);
     CHECK(valid == 1 && tracked == 0);
     paletteClassifyLocationFlags(validOriTrackedOnly, &valid, &tracked);
-    CHECK(valid == 1 && tracked == 0); // IMU orientation tracked, position NOT optically tracked -> lost!
+    CHECK(valid == 1 && tracked == 0);
     paletteClassifyLocationFlags(fullTracked, &valid, &tracked);
     CHECK(valid == 1 && tracked == 1);
     paletteClassifyLocationFlags(0ULL, &valid, &tracked);
     CHECK(valid == 0 && tracked == 0);
 
-    // 2. State machine: VALID-but-NOT-TRACKED (occluded IMU extrapolation) NEVER triggers raise enter!
+    // 2. State machine: VALID-but-NOT-TRACKED (occluded IMU extrapolation) NEVER reveals palette!
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
@@ -1423,7 +1309,7 @@ static void testP4TrackedVsValidAtStateMachineLevel(void) {
     rin.gripTracked = 0; // occluded!
     for (int t = 1000; t <= 1500; t += 50) {
         rin.nowNs = MS(t);
-        CHECK(paletteRaiseStep(&st, &rin) == 0);
+        paletteRaiseStep(&st, &rin);
     }
     CHECK(st.open == 0);
 
@@ -1433,13 +1319,11 @@ static void testP4TrackedVsValidAtStateMachineLevel(void) {
     rin.gripTracked = 1;
     rin.nowNs = MS(2000);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(2250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
+    CHECK(st.open == 1);
     PaletteRenderPose rp;
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(2450), 1, &rp);
+    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(2200), 1, &rp);
     XrPosef lastTrackedPose = rp.pose;
 
-    // Occlusion starts: VALID=1, TRACKED=0, IMU drifts +15 cm in X!
     XrPosef driftedImuGrip = raised;
     driftedImuGrip.position.x += 0.15f;
     rin.gripPose = driftedImuGrip;
@@ -1450,9 +1334,7 @@ static void testP4TrackedVsValidAtStateMachineLevel(void) {
     paletteStepPoseAndFade(&st, head, driftedImuGrip, 1, 0, 0, 0, 0.016f, MS(2650), 1, &rp);
     CHECK(st.open == 1);
     CHECK(rp.visible == 1 && rp.inputAllowed == 1);
-    // Frozen at lastTrackedPose — MUST NOT drift toward driftedImuGrip!
     CHECK_NEAR(rp.pose.position.x, lastTrackedPose.position.x, 1e-5f);
-    // After 300 ms occluded -> closes!
     rin.nowNs = MS(2800);
     paletteRaiseStep(&st, &rin);
     CHECK(st.open == 0);
@@ -1468,93 +1350,41 @@ static void testP4TrackedVsValidAtStateMachineLevel(void) {
     CHECK(rp.visible == 1);
 }
 
-static void testQ1FlyBackToRaisedHandAndThresholdOscillationNoFlicker(void) {
+static void testF1FlyBackToAnyHandPoseNoLoweredCullAndNearRayHysteresis(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
     Vec3 headPos = { 0.0f, 0.0f, 0.0f };
-    XrPosef raised = raisedLeftGripPose();
+    Vec3 rightAxis = { 1.0f, 0.0f, 0.0f };
+    XrPosef lowered = identityPose(-0.22f, -0.55f, -0.35f);
+    lowered.orientation = axisAngleQuat(rightAxis, -90.0f * (float)M_PI / 180.0f);
     PaletteRenderPose rp;
 
-    // 1. Q1: Pin palette, then paletteTogglePin fly-back onto raised hand -> enters shownByRaise=1 directly!
+    // 1. F1: Unpin fly-back to a lowered/angled tracked hand finishes cleanly and STAYS visible!
     paletteOpenFromBar(&st, head, 0, MS(1000));
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
+    paletteStepPoseAndFade(&st, head, lowered, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
     paletteTogglePin(&st, headPos, 0, MS(1250));
     CHECK(st.pinned == 0 && st.animMode == PALETTE_ANIM_TO_HAND);
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1460), 1, &rp);
+    paletteStepPoseAndFade(&st, head, lowered, 1, 1, 0, 0, 0.016f, MS(1460), 1, &rp);
     CHECK(st.animMode == PALETTE_ANIM_NONE);
     CHECK(st.open == 1);
-    CHECK(st.shownByRaise == 1); // Q1: directly in raise-shown state!
     CHECK(rp.visible == 1 && rp.inputAllowed == 1);
 
-    // 2. Oscillate normal angle across 50 deg (48 deg <-> 53 deg every 50 ms) after fly-back:
-    //    MUST NOT flicker or drop inputAllowed (400 ms exit hysteresis protects it!)
-    Vec3 up = { 0.0f, 1.0f, 0.0f };
-    XrPosef near50In = raised;
-    near50In.orientation = quatMul(axisAngleQuat(up, 45.0f * (float)M_PI / 180.0f), raised.orientation);
-    XrPosef near50Out = raised;
-    near50Out.orientation = quatMul(axisAngleQuat(up, 62.0f * (float)M_PI / 180.0f), raised.orientation);
-    CHECK(paletteNormalAngleDeg(paletteComputeHandBasePose(near50In, 0, 0), headPos) < PALETTE_RAISE_NORM_EXIT_DEG);
-    CHECK(paletteNormalAngleDeg(paletteComputeHandBasePose(near50Out, 0, 0), headPos) > PALETTE_RAISE_NORM_EXIT_DEG);
-
+    // Keeps staying open even when wrist angle crosses 50..90 deg (no exit dwell, no flicker!)
     PaletteRaiseIn rin;
     memset(&rin, 0, sizeof(rin));
     rin.headPose = head;
+    rin.gripPose = lowered;
     rin.gripValid = 1;
     rin.gripTracked = 1;
     for (int i = 0; i < 20; i++) {
-        rin.gripPose = (i % 2 == 0) ? near50Out : near50In;
         rin.nowNs = MS(1500 + i * 50);
         paletteRaiseStep(&st, &rin);
-        paletteStepPoseAndFade(&st, head, rin.gripPose, 1, 1, 0, 0, 0.05f, rin.nowNs, 1, &rp);
-        CHECK(st.open == 1);
-        CHECK(rp.visible == 1);
-        CHECK(rp.inputAllowed == 1); // ZERO flicker or input toggling!
+        paletteStepPoseAndFade(&st, head, lowered, 1, 1, 0, 0, 0.05f, rin.nowNs, 1, &rp);
+        CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
     }
 
-    // 3. Oscillate around gaze threshold (33 deg <-> 38 deg, between 30 enter & 40 exit):
-    //    stays open when open, stays closed when closed!
-    XrPosef gaze35 = identityPose(-0.34f, -0.15f, -0.42f); // ~34 deg off gaze
-    XrPosef gazeBase = paletteComputeHandBasePose(gaze35, 0, 0);
-    float gDeg = paletteGazeAngleDeg(gazeBase, head);
-    CHECK(gDeg > PALETTE_RAISE_GAZE_ENTER_DEG && gDeg < PALETTE_RAISE_GAZE_EXIT_DEG);
-    rin.gripPose = gaze35;
-    for (int i = 0; i < 10; i++) {
-        rin.nowNs = MS(3000 + i * 100);
-        paletteRaiseStep(&st, &rin);
-        CHECK(st.open == 1); // stays open inside 30..40 hysteresis band!
-    }
-    // Same band when closed -> stays closed!
-    paletteClose(&st, MS(4000));
-    for (int i = 0; i < 10; i++) {
-        rin.nowNs = MS(4500 + i * 100);
-        paletteRaiseStep(&st, &rin);
-        CHECK(st.open == 0);
-    }
-
-    // 4. Oscillate around distance threshold (63 cm <-> 67 cm, between 60 cm enter & 70 cm exit):
-    paletteInit(&st);
-    rin.gripPose = raised;
-    rin.nowNs = MS(5000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(5250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-    XrPosef dist65 = raised;
-    dist65.position.z = -0.60f; // base center ~65 cm from eye
-    float d65 = sqrtf(paletteComputeHandBasePose(dist65, 0, 0).position.x * paletteComputeHandBasePose(dist65, 0, 0).position.x
-                      + paletteComputeHandBasePose(dist65, 0, 0).position.y * paletteComputeHandBasePose(dist65, 0, 0).position.y
-                      + paletteComputeHandBasePose(dist65, 0, 0).position.z * paletteComputeHandBasePose(dist65, 0, 0).position.z);
-    CHECK(d65 > PALETTE_RAISE_DIST_MAX_ENTER_M && d65 < PALETTE_RAISE_DIST_MAX_EXIT_M);
-    for (int i = 0; i < 10; i++) {
-        XrPosef p = dist65;
-        p.position.z = (i % 2 == 0) ? -0.58f : -0.62f;
-        rin.gripPose = p;
-        rin.nowNs = MS(5400 + i * 100);
-        paletteRaiseStep(&st, &rin);
-        CHECK(st.open == 1); // zero flicker inside 60..70 cm hysteresis band!
-    }
-
-    // 5. Near-ray distance oscillation (32 cm <-> 36 cm, between 30 cm enter & 38 cm exit): no flicker!
+    // 2. Near-ray distance oscillation (32 cm <-> 36 cm, between 30 cm enter & 38 cm exit): no flicker!
     XrPosef panel = identityPose(0.0f, 0.0f, -0.45f);
     PaletteHit nhit;
     Vec3 enterOrigin = { 0.0f, 0.0f, -0.20f }; // 25 cm (<= 30 cm) -> enters near ray
@@ -1567,64 +1397,36 @@ static void testQ1FlyBackToRaisedHandAndThresholdOscillationNoFlicker(void) {
         Vec3 o = { 0.0f, 0.0f, z };
         paletteNearRayStep(&st, panel, aimToward(o, vecSub(centerPt, o)),
                            0xF, 0.016f, MS(7020 + i * 20), &nhit);
-        CHECK(st.nearRayActive == 1); // stays near-ray without flickering!
+        CHECK(st.nearRayActive == 1);
     }
 }
 
-static void testQ2LookbackRingClearOnEntryExitPokeIsolationAndStaleAge(void) {
+static void testQ2PokeLookbackIsolationAndStaleAge(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef panel = identityPose(0.0f, 0.0f, -0.45f);
     PaletteHit hit;
-    Vec3 nearOrigin = { 0.0f, 0.0f, -0.23f }; // 22 cm -> near ray
+    Vec3 nearOrigin = { 0.0f, 0.0f, -0.23f };
     float uTab0 = (PALETTE_TAB0_X + PALETTE_TAB0_W * 0.5f) / (float)PALETTE_TEX_W;
     float vTab0 = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 tab0Pt = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vTab0) * PALETTE_H_M, -0.45f };
 
-    // 1. Seed near-ray lookback on Tab 0 at t=1000 ms, then leave panel -> ring MUST clear!
+    // F2: Near-ray hover does NOT record controller lookback samples (no 60 ms cursor jump on press!)
     paletteNearRayStep(&st, panel, aimToward(nearOrigin, vecSub(tab0Pt, nearOrigin)),
                        0xF, 0.016f, MS(1000), &hit);
-    CHECK(st.lookbackCount == 1);
-    Vec3 farMiss = { 0.80f, 0.0f, -0.45f };
-    paletteNearRayStep(&st, panel, aimToward(nearOrigin, vecSub(farMiss, nearOrigin)),
-                       0xF, 0.016f, MS(1020), &hit);
     CHECK(st.lookbackCount == 0);
-
-    // 2. Stale sample > 120 ms old MUST be ignored by paletteLookbackSample!
-    paletteNearRayStep(&st, panel, aimToward(nearOrigin, vecSub(tab0Pt, nearOrigin)),
-                       0xF, 0.016f, MS(2000), &hit);
-    CHECK(st.lookbackCount == 1);
     float outPx = 0.0f, outPy = 0.0f;
-    // Query 200 ms later (> 120 ms max age): stale sample at 2000 ms MUST NOT pull fallback (800, 500)!
-    paletteLookbackSample(&st, MS(2200), PALETTE_NEAR_LOOKBACK_NS, 800.0f, 500.0f, &outPx, &outPy);
+    paletteLookbackSample(&st, MS(1050), PALETTE_NEAR_LOOKBACK_NS, 800.0f, 500.0f, &outPx, &outPy);
     CHECK_NEAR(outPx, 800.0f, 1e-3f);
     CHECK_NEAR(outPy, 500.0f, 1e-3f);
-    // Query 70 ms later (<= 120 ms max age): fresh sample IS returned!
-    paletteLookbackSample(&st, MS(2070), PALETTE_NEAR_LOOKBACK_NS, 800.0f, 500.0f, &outPx, &outPy);
-    CHECK_NEAR(outPx, PALETTE_TAB0_X + PALETTE_TAB0_W * 0.5f, 2.0f);
 
-    // 3. Far-ray sample cleared upon entering near-ray mode!
-    paletteInit(&st);
-    Vec3 farOrigin = { 0.0f, 0.0f, 0.15f }; // 60 cm -> far mode
-    paletteNearRayStep(&st, panel, aimToward(farOrigin, vecSub(tab0Pt, farOrigin)),
-                       0xF, 0.016f, MS(3000), &hit);
-    CHECK(st.nearRayActive == 0 && st.lookbackCount == 1);
-    // Enter near ray at Tab 2 -> old Tab 0 sample cleared on near-ray entry!
-    float uTab2 = (PALETTE_TAB2_X + PALETTE_TAB2_W * 0.5f) / (float)PALETTE_TEX_W;
-    Vec3 tab2Pt = { (uTab2 - 0.5f) * PALETTE_W_M, (0.5f - vTab0) * PALETTE_H_M, -0.45f };
-    paletteNearRayStep(&st, panel, aimToward(nearOrigin, vecSub(tab2Pt, nearOrigin)),
-                       0xF, 0.016f, MS(3020), &hit);
-    CHECK(st.nearRayActive == 1 && st.lookbackCount == 1);
-    paletteLookbackSample(&st, MS(3030), PALETTE_NEAR_LOOKBACK_NS, 0.0f, 0.0f, &outPx, &outPy);
-    CHECK_NEAR(outPx, PALETTE_TAB2_X + PALETTE_TAB2_W * 0.5f, 3.0f);
-
-    // 4. Poke uses isolated pokeLookbackRing and NEVER pollutes near-ray lookbackRing!
+    // Debug poke still maintains its isolated pokeLookbackRing
     paletteSetDebugHandPoke(&st, 1);
     int pEdge = 0, rEdge = 0;
     Vec3 pokeHover = { -0.08f, -0.05f, -0.43f };
     CHECK(palettePokeStep(&st, panel, pokeHover, 1, 0xF, 0, 0, MS(3040), &hit, &pEdge, &rEdge) == 1);
     CHECK(st.pokeLookbackCount == 1);
-    CHECK(st.lookbackCount == 1); // untouched!
+    CHECK(st.lookbackCount == 0);
 }
 
 static void testQ3TwoRayPinnedNoStateCorruption(void) {
@@ -1646,11 +1448,10 @@ static void testQ3TwoRayPinnedNoStateCorruption(void) {
     rp.alpha = 1.0f;
     rp.scale = 1.0f;
 
-    // Pinned palette: right hand (opH = 1, candidate 0) points AWAY at video while left hand
-    // (palH = 0, candidate 1) aims steadily in near-ray mode at Tab 1!
-    Vec3 nearLeft = { -0.05f, 0.0f, -0.23f }; // 22 cm from panel -> near ray
+    // Pinned palette: right hand points AWAY at video while left hand aims steadily at Tab 1!
+    Vec3 nearLeft = { -0.05f, 0.0f, -0.23f };
     Vec3 farRight = { 0.20f, 0.0f, -0.10f };
-    Vec3 videoPt = { 0.80f, 0.40f, -2.50f }; // completely off palette
+    Vec3 videoPt = { 0.80f, 0.40f, -2.50f };
     float uTab1 = (PALETTE_TAB1_X + PALETTE_TAB1_W * 0.5f) / (float)PALETTE_TEX_W;
     float vTab1 = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 tab1Pt = { (uTab1 - 0.5f) * PALETTE_W_M, (0.5f - vTab1) * PALETTE_H_M, -0.45f };
@@ -1660,33 +1461,29 @@ static void testQ3TwoRayPinnedNoStateCorruption(void) {
     memset(&pin, 0, sizeof(pin));
     pin.headPose = head;
     pin.activeRowMask = 0xF;
-    pin.dt = 0.02f;
+    pin.dt = 0.016f;
     pin.pressOn = 0.65f;
     pin.pressOff = 0.35f;
     pin.canPoint[0] = 1;
     pin.canPoint[1] = 1;
     pin.aimValid[0] = 1;
     pin.aimValid[1] = 1;
-    pin.aimPoses[1] = aimToward(farRight, vecSub(videoPt, farRight)); // right hand misses!
-    pin.aimPoses[0] = aimToward(nearLeft, vecSub(tab1Pt, nearLeft));  // left hand hits Tab 1!
+    pin.aimPoses[1] = aimToward(farRight, vecSub(videoPt, farRight));
+    pin.aimPoses[0] = aimToward(nearLeft, vecSub(tab1Pt, nearLeft));
     pin.dragHand = -1;
     pin.sliderHand = -1;
     pin.renderPose = rp;
 
     for (int i = 0; i < 6; i++) {
-        pin.nowNs = MS(1200 + i * 20);
+        pin.nowNs = MS(1200 + i * 16);
         paletteGluePostStep(&st, &pin, &pout);
         CHECK(pout.claimed == 1);
         CHECK(pout.claimedHand == 0);
         CHECK(pout.nearRayActive == 1);
-        CHECK(st.nearFilterPx.valid == 1); // NOT wiped by right hand miss!
+        CHECK(st.nearFilterPx.valid == 1);
     }
-    CHECK(st.lookbackCount >= 5); // lookback accumulated cleanly!
 
-    // Dip left hand on press frame -> 60 ms lookback STILL resolves Tab 1!
-    float vRow0Top = (PALETTE_ROW_Y0 + 30.0f) / (float)PALETTE_TEX_H;
-    Vec3 dippedPt = { (uTab1 - 0.5f) * PALETTE_W_M, (0.5f - vRow0Top) * PALETTE_H_M, -0.45f };
-    pin.aimPoses[0] = aimToward(nearLeft, vecSub(dippedPt, nearLeft));
+    // Press on Tab 1 locks Tab 1 to hand 0; right hand pointing onto Row 3 cannot steal pressLock!
     pin.triggerDown[0] = 1;
     pin.triggerEdge[0] = 1;
     pin.nowNs = MS(1320);
@@ -1696,52 +1493,46 @@ static void testQ3TwoRayPinnedNoStateCorruption(void) {
     CHECK(st.pressLockIndex == 1);
     CHECK(st.pressLockHand == 0);
 
-    // Even if right hand briefly points onto Row 3 while left hand holds pressLock, left stays sticky!
     float vRow3 = (PALETTE_ROW_Y0 + 3.5f * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
     Vec3 row3Pt = { 0.0f, (0.5f - vRow3) * PALETTE_H_M, -0.45f };
     pin.aimPoses[1] = aimToward(nearLeft, vecSub(row3Pt, nearLeft));
     pin.aimPoses[0] = aimToward(nearLeft, vecSub(tab1Pt, nearLeft));
     pin.triggerEdge[0] = 0;
-    pin.triggerDown[0] = 0; // release on Tab 1 -> commits Tab 1 cleanly!
+    pin.triggerDown[0] = 0;
     pin.nowNs = MS(1340);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.claimedHand == 0);
     CHECK(pout.clickState == 1);
     CHECK(pout.clickPx >= PALETTE_TAB1_X && pout.clickPx <= PALETTE_TAB1_X + PALETTE_TAB1_W);
 
-    // S10 Q3: Switching active pointing ray from Hand 0 (aimed at Tab 0 on left) to Hand 1
-    // (aimed at Tab 3 on right) MUST reset the 1-Euro cursor filter and lookback ring so
-    // Hand 1's very first frame lands directly on Tab 3 with zero pull from Hand 0's Tab 0!
+    // Switching active pointing ray from Hand 0 (Tab 0) to Hand 1 (Tab 3) resets 1-Euro cursor filter cleanly!
     float uTab0 = (PALETTE_TAB0_X + PALETTE_TAB0_W * 0.5f) / (float)PALETTE_TEX_W;
     float uTab3 = (PALETTE_TAB3_X + PALETTE_TAB3_W * 0.5f) / (float)PALETTE_TEX_W;
     float vTabs = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 tab0Pt = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vTabs) * PALETTE_H_M, -0.45f };
     Vec3 tab3Pt = { (uTab3 - 0.5f) * PALETTE_W_M, (0.5f - vTabs) * PALETTE_H_M, -0.45f };
-    pin.aimPoses[1] = aimToward(farRight, vecSub(videoPt, farRight)); // right misses
-    pin.aimPoses[0] = aimToward(nearLeft, vecSub(tab0Pt, nearLeft));  // left settles on Tab 0
+    pin.aimPoses[1] = aimToward(farRight, vecSub(videoPt, farRight));
+    pin.aimPoses[0] = aimToward(nearLeft, vecSub(tab0Pt, nearLeft));
     for (int i = 0; i < 6; i++) {
-        pin.nowNs = MS(1500 + i * 20);
+        pin.nowNs = MS(1500 + i * 16);
         paletteGluePostStep(&st, &pin, &pout);
     }
     CHECK(st.activeRaySrc == 0);
     CHECK(pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 0);
-    CHECK(st.lookbackCount >= 5);
 
-    // Next frame: Hand 0 leaves palette and Hand 1 aims directly at Tab 3 in near-ray mode!
     Vec3 nearRight = { 0.08f, 0.0f, -0.23f };
-    pin.aimPoses[0] = aimToward(farRight, vecSub(videoPt, farRight)); // left misses
-    pin.aimPoses[1] = aimToward(nearRight, vecSub(tab3Pt, nearRight)); // right hits Tab 3
+    pin.aimPoses[0] = aimToward(farRight, vecSub(videoPt, farRight));
+    pin.aimPoses[1] = aimToward(nearRight, vecSub(tab3Pt, nearRight));
     pin.nowNs = MS(1640);
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(st.activeRaySrc == 1);
     CHECK(pout.claimedHand == 1);
-    CHECK(st.lookbackCount == 1); // old Hand 0 lookback cleared on hand switch!
     CHECK(pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 3);
     float tab3CenterPx = PALETTE_TAB3_X + PALETTE_TAB3_W * 0.5f;
-    CHECK_NEAR(pout.hit.px, tab3CenterPx, 6.0f); // zero 1-Euro lag pull from Tab 0!
+    CHECK_NEAR(pout.hit.px, tab3CenterPx, 6.0f);
 }
 
-static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
+static void testQ4Q5Q6Q7Q8PostFadeGuardValueEditHintAndBeamTipFade(void) {
     PaletteState st;
     paletteInit(&st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
@@ -1749,62 +1540,23 @@ static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
     XrPosef raised = raisedLeftGripPose();
     PaletteRenderPose rp;
 
-    // Q4 + S10: Drive playback-start cooldown through the actual cross-thread mailbox path
-    // (paletteMailboxPostPlaybackStart -> paletteMailboxDrain -> paletteRaiseStep), NOT direct call!
-    PalettePlaybackMailbox mailbox;
-    memset(&mailbox, 0, sizeof(mailbox));
-    PaletteRaiseIn rin;
-    memset(&rin, 0, sizeof(rin));
-    rin.headPose = head;
-    rin.gripPose = raised;
-    rin.gripValid = 1;
-    rin.gripTracked = 1;
-    paletteMailboxPostPlaybackStart(&mailbox);
-    CHECK(paletteMailboxDrain(&mailbox, &st, MS(1000)) == 1);
-    CHECK(paletteMailboxDrain(&mailbox, &st, MS(1010)) == 0); // drained once
-    rin.nowNs = MS(2000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(2250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-    paletteClose(&st, MS(2500));
-    // Episode 2 starts at 10000 ms via mailbox -> blocked until 11000 ms!
-    paletteMailboxPostPlaybackStart(&mailbox);
-    CHECK(paletteMailboxDrain(&mailbox, &st, MS(10000)) == 1);
-    rin.nowNs = MS(10500);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(10900);
-    CHECK(paletteRaiseStep(&st, &rin) == 0);
-    CHECK(st.open == 0);
-    rin.nowNs = MS(11000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(11250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-
-    // Q5 + Q6: When open==1 (shownByRaise==0) and wrist turns > 50 deg -> visually culled & fading out:
-    //   - Q6: paletteIsHandLogicallyShown returns 0 IMMEDIATELY even while rp.visible == 1!
-    //   - Q5: Post-fade click guard swallows trigger click over last pose EVEN THOUGH st.open == 1!
-    paletteInit(&st);
+    // Post-fade click guard on tracking-loss fade-out swallows click over last pose!
     paletteOpenFromMenu(&st, head, raised, 1, 0, MS(20000));
     paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(20200), 1, &rp);
     CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
     CHECK(paletteIsHandLogicallyShown(&st) == 1);
 
-    Vec3 up = { 0.0f, 1.0f, 0.0f };
-    XrPosef flippedGrip = raised;
-    flippedGrip.orientation = axisAngleQuat(up, (float)M_PI);
-    paletteStepPoseAndFade(&st, head, flippedGrip, 1, 1, 0, 0, 0.016f, MS(20250), 1, &rp);
-    CHECK(st.open == 1);             // still open==1!
-    CHECK(rp.visible == 1);          // still mid fade-out alpha > 0!
-    CHECK(rp.inputAllowed == 0);     // input stopped immediately
-    CHECK(rp.postFadeClickGuard == 1);
-    CHECK(paletteIsHandLogicallyShown(&st) == 0); // Q6: logically NOT shown!
+    // Lose tracking > 300 ms -> enters fade-out and arms post-fade click guard!
+    paletteStepPoseAndFade(&st, head, raised, 0, 0, 0, 0, 0.016f, MS(20250), 1, &rp);
+    paletteStepPoseAndFade(&st, head, raised, 0, 0, 0, 0, 0.016f, MS(20600), 1, &rp);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 0 && rp.postFadeClickGuard == 1);
+    CHECK(paletteIsHandLogicallyShown(&st) == 0);
 
-    // Q5: Trigger click over last palette pose MUST be swallowed even though st.open == 1!
     PalettePostGlueIn pin;
     PalettePostGlueOut pout;
     memset(&pin, 0, sizeof(pin));
     pin.headPose = head;
-    pin.nowNs = MS(20300);
+    pin.nowNs = MS(20650);
     pin.aimValid[1] = 1;
     Vec3 lastPt = { st.fadeOutLastPose.position.x, st.fadeOutLastPose.position.y, st.fadeOutLastPose.position.z };
     pin.aimPoses[1] = aimToward(headPos, lastPt);
@@ -1817,13 +1569,7 @@ static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
     CHECK(pout.postFadeSwallowed == 1);
     CHECK(pout.swallowHand == 1);
 
-    // Q6: Menu short press using paletteIsHandLogicallyShown opens pinned in front (instead of pinning fading hand!)
-    paletteHandleMenuShortPress(&st, head, paletteIsHandLogicallyShown(&st), 0, MS(20320));
-    CHECK(st.open == 1 && st.pinned == 1);
-    float dropRad = PALETTE_PIN_DROP_DEG * (float)M_PI / 180.0f;
-    CHECK_NEAR(st.pinnedPose.position.z, -PALETTE_PIN_DIST_M * cosf(dropRad), 1e-3f);
-
-    // Q7a: Tab click & Pin click MUST NOT set valueEditHint (restrict paletteMarkEdited to value changes!)
+    // Q7a: Tab click & Pin click MUST NOT set valueEditHint!
     paletteInit(&st);
     XrPosef panel = identityPose(0.0f, 0.0f, -0.50f);
     paletteOpenFromBar(&st, head, 0, MS(30000));
@@ -1839,64 +1585,45 @@ static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
     pin.headPose = head;
     pin.activeRowMask = 0xF;
     pin.dt = 0.016f;
-    pin.nowNs = MS(30100);
     pin.canPoint[1] = 1;
     pin.aimValid[1] = 1;
     float uTab1 = (PALETTE_TAB1_X + PALETTE_TAB1_W * 0.5f) / (float)PALETTE_TEX_W;
     float vTab1 = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 tab1Pt = { (uTab1 - 0.5f) * PALETTE_W_M, (0.5f - vTab1) * PALETTE_H_M, -0.50f };
     pin.aimPoses[1] = aimToward(headPos, tab1Pt);
-    pin.triggerDown[1] = 1;
-    pin.triggerEdge[1] = 1;
     pin.dragHand = -1;
     pin.sliderHand = -1;
     pin.renderPose = rp;
+    // Uniform press lock: press on Tab 1 then release on Tab 1 commits clickState == 1 with valueEditHint == 0
+    pin.nowNs = MS(30100);
+    pin.triggerDown[1] = 1;
+    pin.triggerEdge[1] = 1;
+    paletteGluePostStep(&st, &pin, &pout);
+    pin.nowNs = MS(30120);
+    pin.triggerDown[1] = 0;
+    pin.triggerEdge[1] = 0;
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.clickState == 1);
-    CHECK(pout.valueEditHint == 0); // Tab click -> NOT a value edit!
+    CHECK(pout.valueEditHint == 0);
 
-    // Pin click -> NOT a value edit!
+    // Pin click -> press + release -> valueEditHint == 0!
     float uPin = (PALETTE_PIN_X + PALETTE_PIN_SIZE * 0.5f) / (float)PALETTE_TEX_W;
     float vPin = (PALETTE_PIN_Y + PALETTE_PIN_SIZE * 0.5f) / (float)PALETTE_TEX_H;
     Vec3 pinPt = { (uPin - 0.5f) * PALETTE_W_M, (0.5f - vPin) * PALETTE_H_M, -0.50f };
     pin.aimPoses[1] = aimToward(headPos, pinPt);
-    pin.nowNs = MS(30200);
+    for (int i = 0; i < 8; i++) {
+        pin.nowNs = MS(30200 + i * 16);
+        paletteGluePostStep(&st, &pin, &pout);
+    }
+    pin.nowNs = MS(30350);
+    pin.triggerDown[1] = 1;
+    pin.triggerEdge[1] = 1;
+    paletteGluePostStep(&st, &pin, &pout);
+    pin.nowNs = MS(30370);
+    pin.triggerDown[1] = 0;
+    pin.triggerEdge[1] = 0;
     paletteGluePostStep(&st, &pin, &pout);
     CHECK(pout.valueEditHint == 0);
-
-    // Q7b: Head turn rate smoothed over 150 ms:
-    //  - Single 11 ms frame jitter spike (~1 deg = 90 deg/s instantaneous!) does NOT break dwell!
-    //  - Sustained 80 deg/s rotation over 150 ms DOES block raise enter!
-    paletteInit(&st);
-    memset(&rin, 0, sizeof(rin));
-    rin.headPose = head;
-    rin.headWorldOrientValid = 1;
-    rin.headWorldOrient = head.orientation;
-    rin.gripPose = raised;
-    rin.gripValid = 1;
-    rin.gripTracked = 1;
-    for (int i = 0; i <= 25; i++) {
-        rin.nowNs = MS(40000 + i * 11);
-        // Inject a 1-frame 1.0 deg jitter spike at frame 10 (~91 deg/s raw 1-frame derivative!)
-        if (i == 10) {
-            rin.headWorldOrient = axisAngleQuat(up, 1.0f * (float)M_PI / 180.0f);
-        }
-        else {
-            rin.headWorldOrient = head.orientation;
-        }
-        paletteRaiseStep(&st, &rin);
-    }
-    CHECK(st.open == 1); // 150 ms smoothing absorbed the single-frame jitter spike!
-
-    // Sustained 80 deg/s world head turn over 300 ms -> blocks enter!
-    paletteInit(&st);
-    for (int i = 0; i <= 20; i++) {
-        rin.nowNs = MS(50000 + i * 20);
-        float angleDeg = (float)(i * 20) * 0.080f; // 80 deg/s
-        rin.headWorldOrient = axisAngleQuat(up, angleDeg * (float)M_PI / 180.0f);
-        paletteRaiseStep(&st, &rin);
-    }
-    CHECK(st.open == 0);
 
     // Q8: Near-ray beam longitudinal opacity fades smoothly to 10% at panel tip (along=1.0)
     CHECK_NEAR(paletteNearBeamAlongAlpha(0.0f), 0.0f, 1e-4f);
@@ -1919,13 +1646,13 @@ static void testM3PerHandTrackingLatchBothModesAndLogOnce(void) {
     paletteInit(&st);
     int v = 0, t = 0;
     CHECK(paletteClassifyLocationFlagsForHand(&st.gripTrackLatch, 0, validOnly, &v, &t)
-          == PALETTE_TRACK_MODE_VALID_ONLY); // logs once
+          == PALETTE_TRACK_MODE_VALID_ONLY);
     CHECK(v == 1 && t == 1);
     CHECK(paletteClassifyLocationFlagsForHand(&st.gripTrackLatch, 0, validOnly, &v, &t)
-          == PALETTE_TRACK_MODE_NONE); // never re-logs on subsequent frames
+          == PALETTE_TRACK_MODE_NONE);
     CHECK(v == 1 && t == 1);
 
-    // Raise-to-show MUST fire on this valid-only runtime!
+    // F1 always-on shows IMMEDIATELY on valid-only runtime (0 dwell)!
     PaletteRaiseIn rin;
     memset(&rin, 0, sizeof(rin));
     rin.headPose = head;
@@ -1934,13 +1661,9 @@ static void testM3PerHandTrackingLatchBothModesAndLogOnce(void) {
     rin.gripTracked = t;
     rin.nowNs = MS(2000);
     paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(2250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
     CHECK(st.open == 1);
 
-    // And a menu-opened palette stays open past 500 ms on this valid-only runtime!
-    paletteInit(&st);
-    paletteOpenFromMenu(&st, head, raised, 1, 0, MS(3000));
+    // And stays open past 500 ms on this valid-only runtime!
     PaletteRenderPose rp;
     for (int i = 0; i <= 10; i++) {
         paletteClassifyLocationFlagsForHand(&st.gripTrackLatch, 0, validOnly, &v, &t);
@@ -1952,8 +1675,7 @@ static void testM3PerHandTrackingLatchBothModesAndLogOnce(void) {
     }
     CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
 
-    // Mode 2: Runtime reports TRACKED on Hand 0 -> latches Hand 0, logs once, then occlusion
-    // (VALID-only) classifies as tracked=0! Hand 1 stays independent until it sees TRACKED.
+    // Mode 2: Runtime reports TRACKED on Hand 0 -> latches Hand 0, logs once, then occlusion classifies tracked=0
     PaletteTrackingLatch latch;
     paletteTrackingLatchReset(&latch);
     CHECK(paletteClassifyLocationFlagsForHand(&latch, 0, fullTracked, &v, &t)
@@ -1961,15 +1683,12 @@ static void testM3PerHandTrackingLatchBothModesAndLogOnce(void) {
     CHECK(v == 1 && t == 1);
     CHECK(paletteClassifyLocationFlagsForHand(&latch, 0, fullTracked, &v, &t)
           == PALETTE_TRACK_MODE_NONE);
-    // Hand 0 occluded -> VALID without TRACKED -> tracked=0!
     CHECK(paletteClassifyLocationFlagsForHand(&latch, 0, validOnly, &v, &t)
           == PALETTE_TRACK_MODE_NONE);
     CHECK(v == 1 && t == 0);
-    // Hand 1 never saw TRACKED -> still treated as tracked=1 in VALID-only mode!
     CHECK(paletteClassifyLocationFlagsForHand(&latch, 1, validOnly, &v, &t)
           == PALETTE_TRACK_MODE_VALID_ONLY);
     CHECK(v == 1 && t == 1);
-    // Hand 1 later receives TRACKED -> upgrades mode and logs once!
     CHECK(paletteClassifyLocationFlagsForHand(&latch, 1, fullTracked, &v, &t)
           == PALETTE_TRACK_MODE_TRACKED_BIT);
     CHECK(v == 1 && t == 1);
@@ -1978,100 +1697,16 @@ static void testM3PerHandTrackingLatchBothModesAndLogOnce(void) {
     CHECK(v == 1 && t == 0);
 }
 
-// M4: With raise-to-show OFF (or shownByRaise==0), 400 ms valid-but-untracked hides (culls)
-// without calling paletteClose, and restores immediately when tracking returns!
-static void testM4RaiseOffMenuOpenedCullsOnTrackingLossAndRestores(void) {
-    PaletteState st;
-    paletteInit(&st);
-    paletteSetRaiseToShow(&st, 0); // raise-to-show OFF!
-
-    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
-    XrPosef raised = raisedLeftGripPose();
-    PaletteRenderPose rp;
-    PaletteRaiseIn rin;
-    memset(&rin, 0, sizeof(rin));
-    rin.headPose = head;
-    rin.gripPose = raised;
-
-    // Open via ≡ menu -> st.open == 1, st.shownByRaise == 0
-    paletteOpenFromMenu(&st, head, raised, 1, 0, MS(1000));
-    CHECK(st.open == 1 && st.shownByRaise == 0);
-    rin.gripValid = 1;
-    rin.gripTracked = 1;
-    rin.nowNs = MS(1200);
-    paletteRaiseStep(&st, &rin);
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
-    CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
-
-    // 400 ms of valid-but-untracked (IMU extrapolation):
-    // - At 200 ms (< 300 ms): frozen visible & inputAllowed
-    // - At 400 ms (>= 300 ms): hidden/culled (rp.inputAllowed == 0, fades to visible == 0)
-    //   BUT st.open MUST STAY 1 (never closed by paletteClose)!
-    rin.gripValid = 1;
-    rin.gripTracked = 0;
-    for (int ms = 1250; ms <= 1650; ms += 50) {
-        rin.nowNs = MS(ms);
-        paletteRaiseStep(&st, &rin);
-        paletteStepPoseAndFade(&st, head, raised, 1, 0, 0, 0, 0.05f, MS(ms), 1, &rp);
-        if (ms == 1450) { // 200 ms lost -> still frozen!
-            CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
-        }
-    }
-    CHECK(st.open == 1); // MUST NOT have called paletteClose!
-    CHECK(rp.inputAllowed == 0);
-    // Advance another 160 ms while still untracked -> fade-out completes -> rp.visible == 0 (hidden)
-    rin.nowNs = MS(1850);
-    paletteRaiseStep(&st, &rin);
-    paletteStepPoseAndFade(&st, head, raised, 1, 0, 0, 0, 0.05f, MS(1850), 1, &rp);
-    CHECK(st.open == 1);
-    CHECK(rp.visible == 0 && rp.inputAllowed == 0);
-
-    // Tracking returns -> palette IMMEDIATELY begins fading back in & restores without raise dwell!
-    rin.gripValid = 1;
-    rin.gripTracked = 1;
-    rin.nowNs = MS(1900);
-    paletteRaiseStep(&st, &rin);
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1900), 1, &rp);
-    CHECK(st.open == 1 && st.fadeTarget == 1);
-    rin.nowNs = MS(2060); // 160 ms fade-in completes -> fully visible & interactive!
-    paletteRaiseStep(&st, &rin);
-    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(2060), 1, &rp);
-    CHECK(st.open == 1);
-    CHECK(rp.visible == 1 && rp.inputAllowed == 1);
-
-    // Contrast: raise-to-show ON & raise-shown palette STILL closes after 300 ms tracking loss
-    paletteInit(&st);
-    rin.gripValid = 1;
-    rin.gripTracked = 1;
-    rin.nowNs = MS(5000);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(5250);
-    CHECK(paletteRaiseStep(&st, &rin) == 1);
-    CHECK(st.open == 1 && st.shownByRaise == 1);
-    rin.gripTracked = 0;
-    rin.nowNs = MS(5300);
-    paletteRaiseStep(&st, &rin);
-    rin.nowNs = MS(5700); // 400 ms lost -> raise-shown closes so it returns via dwell
-    paletteRaiseStep(&st, &rin);
-    CHECK(st.open == 0);
-}
-
-// N3: With raise-to-show OFF, opening pinned via bar -> unpinning to raised hand -> lowering hand
-// MUST close via geometry exit dwell (open=0, visible=0, no hand suppression), AND as defence,
-// paletteShouldSuppressHand must never return 1 while the palette is hidden (e.g. M4 tracking loss).
-static void testN3RaiseOffUnpinLowerHandClosesAndNoInvisibleSuppression(void) {
+// F1 + M4 + N3: Hidden pref stays hidden, tracking-loss fades out cleanly and restores on regain,
+// and paletteShouldSuppressHand is 1 ONLY while palette is on hand AND visible (never when pinned or hidden)!
+static void testF1TrackingLossFadeRestoreAndHandSuppressionSafety(void) {
     PaletteState st;
     PaletteSuppressLatch latch;
     paletteInit(&st);
     paletteSuppressLatchReset(&latch);
-    paletteSetRaiseToShow(&st, 0); // raise-to-show OFF!
 
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
     XrPosef raised = raisedLeftGripPose();
-    Vec3 rightAxis = { 1.0f, 0.0f, 0.0f };
-    XrPosef lowered = identityPose(-0.22f, -0.55f, -0.35f);
-    lowered.orientation = axisAngleQuat(rightAxis, -90.0f * (float)M_PI / 180.0f);
-
     PalettePreGlueIn in;
     PalettePreGlueOut out;
     memset(&in, 0, sizeof(in));
@@ -2080,80 +1715,58 @@ static void testN3RaiseOffUnpinLowerHandClosesAndNoInvisibleSuppression(void) {
     in.gripValid = 1;
     in.gripTracked = 1;
     in.colorScaleSupported = 1;
-    in.dt = 0.016f;
+    in.dt = 0.05f;
     in.pressOff = 0.35f;
 
-    // 1. 「调整」 opens pinned -> mount hand NOT suppressed
+    // 1. Always-on opens on tracked hand and suppresses left hand ray
     in.nowNs = MS(1000);
-    in.barOpenRequested = 1;
     paletteGluePreStep(&st, &latch, &in, &out);
-    in.barOpenRequested = 0;
-    CHECK(st.open == 1 && st.pinned == 1);
-    CHECK(out.suppressRay[0] == 0);
-
-    // 2. Tap 图钉 -> unpins and flies to raised hand over 200 ms
     in.nowNs = MS(1200);
-    in.pinToggleRequested = 1;
     paletteGluePreStep(&st, &latch, &in, &out);
-    in.pinToggleRequested = 0;
-    CHECK(st.open == 1 && st.pinned == 0 && st.animMode == PALETTE_ANIM_TO_HAND);
-    for (int ms = 1250; ms <= 1450; ms += 50) {
-        in.nowNs = MS(ms);
-        in.dt = 0.05f;
-        paletteGluePreStep(&st, &latch, &in, &out);
-    }
-    CHECK(st.open == 1 && st.pinned == 0 && st.animMode == PALETTE_ANIM_NONE);
+    CHECK(st.open == 1 && st.pinned == 0);
     CHECK(out.renderPose.visible == 1 && out.renderPose.inputAllowed == 1);
     CHECK(paletteShouldSuppressHand(&st, 0, 0) == 1);
     CHECK(out.suppressRay[0] == 1);
 
-    // 3. Lower hand -> angle cull hides it immediately, and after 400 ms geometry exit dwell
-    //    it MUST close (open=0) with zero hand suppression!
-    in.gripPose = lowered;
-    for (int ms = 1500; ms <= 2200; ms += 50) {
+    // 2. Pin in place -> mount hand is NO LONGER suppressed!
+    in.nowNs = MS(1300);
+    in.pinToggleRequested = 1;
+    paletteGluePreStep(&st, &latch, &in, &out);
+    in.pinToggleRequested = 0;
+    CHECK(st.open == 1 && st.pinned == 1);
+    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0);
+    CHECK(out.suppressRay[0] == 0);
+
+    // 3. Unpin back to hand -> mount hand suppressed again
+    in.nowNs = MS(1400);
+    in.pinToggleRequested = 1;
+    paletteGluePreStep(&st, &latch, &in, &out);
+    in.pinToggleRequested = 0;
+    for (int ms = 1450; ms <= 1650; ms += 50) {
         in.nowNs = MS(ms);
-        in.dt = 0.05f;
         paletteGluePreStep(&st, &latch, &in, &out);
-        if (!out.renderPose.visible) {
-            CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0);
-            CHECK(out.suppressRay[0] == 0);
-        }
+    }
+    CHECK(st.open == 1 && st.pinned == 0 && st.animMode == PALETTE_ANIM_NONE);
+    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 1);
+
+    // 4. Tracking lost > 300 ms freeze + 250 ms fade-out -> invisible and NEVER suppresses hand!
+    in.gripTracked = 0;
+    for (int ms = 1700; ms <= 2350; ms += 50) {
+        in.nowNs = MS(ms);
+        paletteGluePreStep(&st, &latch, &in, &out);
     }
     CHECK(st.open == 0);
     CHECK(out.renderPose.visible == 0);
     CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0);
     CHECK(out.suppressRay[0] == 0);
 
-    // 4. Defence-in-depth: M4 tracking-loss hidden state (raise-to-show OFF, menu-opened,
-    //    open=1, visible=0 after 300 ms freeze + 250 ms fade-out) MUST NOT suppress mount hand!
-    paletteInit(&st);
-    paletteSuppressLatchReset(&latch);
-    paletteSetRaiseToShow(&st, 0);
-    paletteOpenFromMenu(&st, head, raised, 1, 0, MS(5000));
-    in.gripPose = raised;
-    in.gripValid = 1;
+    // 5. Tracking returns -> immediately restores and fades back in!
     in.gripTracked = 1;
-    in.nowNs = MS(5200);
+    in.nowNs = MS(2400);
     paletteGluePreStep(&st, &latch, &in, &out);
-    CHECK(st.open == 1 && out.renderPose.visible == 1 && out.suppressRay[0] == 1);
-
-    in.gripTracked = 0; // tracking lost (> 300 ms freeze + 250 ms fade)
-    for (int ms = 5250; ms <= 5900; ms += 50) {
-        in.nowNs = MS(ms);
-        paletteGluePreStep(&st, &latch, &in, &out);
-    }
-    CHECK(st.open == 1); // M4: still open so tracking return restores immediately
-    CHECK(out.renderPose.visible == 0);
-    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0); // N3 defence: invisible => NEVER suppress!
-    CHECK(out.suppressRay[0] == 0);
-
-    // Tracking returns -> visible again and mount hand suppressed again
-    in.gripTracked = 1;
-    in.nowNs = MS(6000);
+    in.nowNs = MS(2600);
     paletteGluePreStep(&st, &latch, &in, &out);
-    in.nowNs = MS(6160);
-    paletteGluePreStep(&st, &latch, &in, &out);
-    CHECK(st.open == 1 && out.renderPose.visible == 1);
+    CHECK(st.open == 1 && out.renderPose.visible == 1 && out.renderPose.inputAllowed == 1);
     CHECK(paletteShouldSuppressHand(&st, 0, 0) == 1);
     CHECK(out.suppressRay[0] == 1);
 }
@@ -2218,27 +1831,26 @@ static void testS9NearBeamOrientationIndependent(void) {
 
 int main(void) {
     testHandMountPoseAndRightHandMirror();
-    testAngleCullAndFade();
-    testPinUnpinFlyBackAndReopenCone();
-    testDeadzoneAndHoverHysteresis();
+    testTrackingFadeAndNoAngleCullInControllerMode();
+    testPinInPlaceUnpinFlyBackAndHandTracking();
+    testStrictNoSnapNoDeadzoneNoStickyHover();
     testHandSuppressionAndDragging();
     testScreenAdjustDimmingAndLayerPredicate();
     testDimmerDepthGatingAndStereoAspect();
     testSuppressReleaseLatchNoPhantomEdge();
     testPaletteGluePostAndStickMirror();
-    testRaiseToShowHysteresisDwellSteadyAndSuppressions();
-    testNearRayFilterLookbackReleaseLockSnapBandAndHaptics();
-    testMenuShortLongLeftHandDiscoveryAndPoke();
+    testF1AlwaysOnHandPaletteAndTrackingFreeze();
+    testF2NoCursorSnappingLowLag1EuroAndUniformPressLock();
+    testF1MenuShortLongUntrackedToastAndDebugFlags();
     testP1P2HandTrackingDefaultPinnedAndDebugGatedPokePinchSwallow();
     testP3TrackingLossFreezeDuringSliderDragAndAllShownStates();
     testP4TrackedVsValidAtStateMachineLevel();
-    testQ1FlyBackToRaisedHandAndThresholdOscillationNoFlicker();
-    testQ2LookbackRingClearOnEntryExitPokeIsolationAndStaleAge();
+    testF1FlyBackToAnyHandPoseNoLoweredCullAndNearRayHysteresis();
+    testQ2PokeLookbackIsolationAndStaleAge();
     testQ3TwoRayPinnedNoStateCorruption();
-    testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade();
+    testQ4Q5Q6Q7Q8PostFadeGuardValueEditHintAndBeamTipFade();
     testM3PerHandTrackingLatchBothModesAndLogOnce();
-    testM4RaiseOffMenuOpenedCullsOnTrackingLossAndRestores();
-    testN3RaiseOffUnpinLowerHandClosesAndNoInvisibleSuppression();
+    testF1TrackingLossFadeRestoreAndHandSuppressionSafety();
     testS9NearBeamOrientationIndependent();
     return checksDone("xr_palette");
 }

@@ -38,6 +38,43 @@ float screenFovFromFlatWidth(float flatW, float distM) {
     return 2.0f * atan2f(flatW * 0.5f, distM) * 180.0f / (float)M_PI;
 }
 
+int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
+                                            float targetDistM,
+                                            float* outFovDeg, float* outDistM) {
+    float fov0 = screenClampFov(curFovDeg);
+    float d0 = screenClampDist(curDistM);
+    float physW = screenFlatWidth(fov0, d0);
+    float minDistForMaxFov = physW / (2.0f * tanf(SCREEN_FOV_MAX_DEG * (float)M_PI / 360.0f));
+    float maxDistForMinFov = physW / (2.0f * tanf(SCREEN_FOV_MIN_DEG * (float)M_PI / 360.0f));
+    float lo = SCREEN_DIST_MIN_M > minDistForMaxFov ? SCREEN_DIST_MIN_M : minDistForMaxFov;
+    float hi = SCREEN_DIST_MAX_M < maxDistForMinFov ? SCREEN_DIST_MAX_M : maxDistForMinFov;
+    if (lo > hi) {
+        lo = d0;
+        hi = d0;
+    }
+    int hitLimit = 0;
+    float dNew = targetDistM;
+    if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-5f) {
+        dNew = lo;
+        hitLimit = 1;
+    }
+    else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-5f) {
+        dNew = hi;
+        hitLimit = 1;
+    }
+    else {
+        dNew = clampf(dNew, lo, hi);
+    }
+    float fovNew = screenClampFov(screenFovFromFlatWidth(physW, dNew));
+    if (outFovDeg != NULL) {
+        *outFovDeg = fovNew;
+    }
+    if (outDistM != NULL) {
+        *outDistM = dNew;
+    }
+    return hitLimit;
+}
+
 int screenDiagonalInches(float fovDeg, float distM) {
     float flatW = screenFlatWidth(fovDeg, distM);
     float diagM = flatW / SCREEN_DIAG_WIDTH_RATIO;
@@ -661,8 +698,12 @@ static void startAdjust(ScreenInputState* st, const ScreenInputFrame* in,
     st->detentHoldAxis = ADJUST_AXIS_NONE;
     st->detentHoldDir = 0;
     st->hasLastDetent = 0;
+    st->hasLastSizeDetent = 0;
+    st->hasLastDistDetent = 0;
     st->limitHitAxis = ADJUST_AXIS_NONE;
     st->limitHitDir = 0;
+    st->sizeLimitDir = 0;
+    st->distLimitDir = 0;
     st->stickPostAdjustLock = 0;
     st->stickXIntent = SCREEN_STICK_INTENT_NONE;
     st->stickXDir = 0;
@@ -687,16 +728,28 @@ static void lockStickAfterAdjust(ScreenInputState* st) {
 }
 
 static void finishAdjustSave(ScreenInputState* st, ScreenInputResult* out) {
-    st->adjustFovDeg = snapFovToDetent(st->adjustFovDeg);
-    st->adjustDistM = snapDistToDetent(st->adjustDistM);
+    // F4: Save exact visual FOV & distance on release (no sticky release snap).
+    // Hand-tracking pinch keeps its existing detent snap behavior.
+    if (st->adjustByHand) {
+        st->adjustFovDeg = snapFovToDetent(st->adjustFovDeg);
+        st->adjustDistM = snapDistToDetent(st->adjustDistM);
+    }
+    else {
+        st->adjustFovDeg = screenClampFov(st->adjustFovDeg);
+        st->adjustDistM = screenClampDist(st->adjustDistM);
+    }
     st->adjustActive = 0;
     st->adjustByGrip = 0;
     st->adjustByHand = 0;
     st->adjustAxis = ADJUST_AXIS_NONE;
     st->detentHoldUntilNs = 0;
     st->hasLastDetent = 0;
+    st->hasLastSizeDetent = 0;
+    st->hasLastDistDetent = 0;
     st->limitHitAxis = ADJUST_AXIS_NONE;
     st->limitHitDir = 0;
+    st->sizeLimitDir = 0;
+    st->distLimitDir = 0;
     lockStickAfterAdjust(st);
     out->adjustSaved = 1;
 }
@@ -710,14 +763,17 @@ static void cancelAdjustUndo(ScreenInputState* st, ScreenInputResult* out) {
     st->adjustAxis = ADJUST_AXIS_NONE;
     st->detentHoldUntilNs = 0;
     st->hasLastDetent = 0;
+    st->hasLastSizeDetent = 0;
+    st->hasLastDistDetent = 0;
     st->limitHitAxis = ADJUST_AXIS_NONE;
     st->limitHitDir = 0;
+    st->sizeLimitDir = 0;
+    st->distLimitDir = 0;
     lockStickAfterAdjust(st);
     out->adjustUndone = 1;
 }
 
-// Checks whether stepping from prev -> next along axis crossed a detent.
-// Returns 1 if a detent dwell was triggered (and writes *clampedNext = detent).
+// Checks whether stepping from prev -> next along axis crossed a detent (hand-tracking dwell).
 static int checkDetentCross(ScreenInputState* st, int axis, float prev, float next,
                             int dir, int64_t nowNs, int allowHaptic,
                             float* clampedNext, ScreenInputResult* out) {
@@ -750,7 +806,7 @@ static int checkDetentCross(ScreenInputState* st, int axis, float prev, float ne
         return 0;
     }
     *clampedNext = crossed;
-    st->detentHoldUntilNs = nowNs + SCREEN_DETENT_HOLD_NS;
+    st->detentHoldUntilNs = nowNs + SCREEN_HAND_DETENT_HOLD_NS;
     st->detentHoldAxis = axis;
     st->detentHoldValue = crossed;
     st->detentHoldDir = dir;
@@ -763,119 +819,127 @@ static int checkDetentCross(ScreenInputState* st, int axis, float prev, float ne
     return 1;
 }
 
+// F4: Light detent haptic tick without any sticky dwell freeze or value clamping.
+static void checkStickDetentTick(const float* detents, int count, float clearEps,
+                                 float prev, float next, int dir,
+                                 int* ioHasLast, float* ioLastVal,
+                                 ScreenInputResult* out) {
+    if (*ioHasLast && fabsf(prev - *ioLastVal) > clearEps) {
+        *ioHasLast = 0;
+    }
+    for (int i = 0; i < count; i++) {
+        float d = detents[i];
+        if (*ioHasLast && fabsf(d - *ioLastVal) < 1e-4f) {
+            continue;
+        }
+        if ((dir > 0 && prev < d - 1e-4f && next >= d)
+                || (dir < 0 && prev > d + 1e-4f && next <= d)) {
+            *ioHasLast = 1;
+            *ioLastVal = d;
+            if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
+                out->hapticEvent = SCREEN_HAPTIC_DETENT;
+            }
+            return;
+        }
+    }
+}
+
+static float stickResponseSquared(float raw) {
+    float mag = fabsf(raw);
+    if (mag <= SCREEN_STICK_DEADZONE) {
+        return 0.0f;
+    }
+    float norm = clampf((mag - SCREEN_STICK_DEADZONE) / (1.0f - SCREEN_STICK_DEADZONE),
+                        0.0f, 1.0f);
+    return norm * norm;
+}
+
 static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
                             ScreenInputResult* out) {
     float sx = in->rStickX;
     float sy = in->rStickY;
     float ax = fabsf(sx);
     float ay = fabsf(sy);
-    float stickMax = ax > ay ? ax : ay;
+    float curveX = stickResponseSquared(sx);
+    float curveY = stickResponseSquared(sy);
+    int dirX = curveX > 0.0f ? (sx > 0.0f ? 1 : -1) : 0;
+    int dirY = curveY > 0.0f ? (sy > 0.0f ? 1 : -1) : 0;
 
-    // Rule 7: returning to deadzone unlocks the axis and clears detent/limit latches
-    if (stickMax <= SCREEN_STICK_DEADZONE) {
+    if (dirX == 0 && dirY == 0) {
         st->adjustAxis = ADJUST_AXIS_NONE;
-        st->detentHoldUntilNs = 0;
-        st->detentHoldDir = 0;
+        st->sizeLimitDir = 0;
+        st->distLimitDir = 0;
         st->limitHitAxis = ADJUST_AXIS_NONE;
         st->limitHitDir = 0;
         return;
     }
 
-    if (st->adjustAxis == ADJUST_AXIS_NONE) {
-        if (stickMax <= SCREEN_STICK_ENGAGE) {
-            return;
-        }
-        st->adjustAxis = ax >= ay ? ADJUST_AXIS_SIZE : ADJUST_AXIS_DIST;
-        st->detentHoldUntilNs = 0;
-        st->limitHitAxis = ADJUST_AXIS_NONE;
-        st->limitHitDir = 0;
-    }
+    // F4: Both axes act simultaneously (no Rule 7 axis lock). Highlight dominant axis on readout.
+    st->adjustAxis = ax >= ay ? ADJUST_AXIS_SIZE : ADJUST_AXIS_DIST;
+    float dt = in->dt > 0.0f ? in->dt : 0.0f;
 
-    float raw = st->adjustAxis == ADJUST_AXIS_SIZE ? sx : sy;
-    float magRaw = fabsf(raw);
-    if (magRaw <= SCREEN_STICK_DEADZONE) {
-        // Still deflected on the non-locked axis: ignore non-locked axis
-        return;
-    }
-    int dir = raw > 0.0f ? 1 : -1;
-    float normMag = clampf((magRaw - SCREEN_STICK_DEADZONE) / (1.0f - SCREEN_STICK_DEADZONE),
-                           0.0f, 1.0f);
-
-    // Detent 300 ms dwell pause (breaks immediately if stick reverses)
-    if (st->detentHoldUntilNs != 0 && st->detentHoldAxis == st->adjustAxis) {
-        if (dir != st->detentHoldDir) {
-            st->detentHoldUntilNs = 0;
-            st->hasLastDetent = 0;
-        }
-        else if (in->nowNs < st->detentHoldUntilNs) {
-            if (st->adjustAxis == ADJUST_AXIS_SIZE) {
-                st->adjustFovDeg = st->detentHoldValue;
+    // Y axis: forward (+Y) pushes screen farther away at CONSTANT PHYSICAL WIDTH,
+    // so angular size shrinks receding and grows approaching, stopping at FOV/dist limits.
+    if (dirY != 0) {
+        float prevDist = st->adjustDistM;
+        float prevFov = st->adjustFovDeg;
+        float factor = powf(SCREEN_DIST_LOG_RATE, (float)dirY * curveY * dt);
+        float targetDist = prevDist * factor;
+        float nextFov = prevFov;
+        float nextDist = prevDist;
+        int hitLimit = screenApplyDistanceKeepingPhysicalWidth(
+                prevFov, prevDist, targetDist, &nextFov, &nextDist);
+        checkStickDetentTick(SCREEN_DIST_DETENTS, SCREEN_DIST_DETENT_COUNT, 0.04f,
+                             prevDist, nextDist, dirY,
+                             &st->hasLastDistDetent, &st->lastDistDetentValue, out);
+        st->adjustDistM = nextDist;
+        st->adjustFovDeg = nextFov;
+        if (hitLimit) {
+            if (st->distLimitDir != dirY) {
+                st->distLimitDir = dirY;
+                st->limitHitAxis = ADJUST_AXIS_DIST;
+                st->limitHitDir = dirY;
+                out->hapticEvent = SCREEN_HAPTIC_LIMIT;
             }
-            else {
-                st->adjustDistM = st->detentHoldValue;
-            }
-            return;
         }
         else {
-            st->detentHoldUntilNs = 0;
-        }
-    }
-
-    float dt = in->dt > 0.0f ? in->dt : 0.0f;
-    if (st->adjustAxis == ADJUST_AXIS_SIZE) {
-        float prev = st->adjustFovDeg;
-        float next = prev + (float)dir * normMag * SCREEN_FOV_SPEED_DEG_S * dt;
-        float clamped = next;
-        if (checkDetentCross(st, ADJUST_AXIS_SIZE, prev, next, dir, in->nowNs, 1, &clamped, out)) {
-            st->adjustFovDeg = clamped;
-            st->limitHitAxis = ADJUST_AXIS_NONE;
-            st->limitHitDir = 0;
-            return;
-        }
-        int hitMin = next <= SCREEN_FOV_MIN_DEG && dir < 0;
-        int hitMax = next >= SCREEN_FOV_MAX_DEG && dir > 0;
-        st->adjustFovDeg = screenClampFov(next);
-        if (hitMin || hitMax) {
-            if (st->limitHitAxis != ADJUST_AXIS_SIZE || st->limitHitDir != dir) {
-                st->limitHitAxis = ADJUST_AXIS_SIZE;
-                st->limitHitDir = dir;
-                if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
-                    out->hapticEvent = SCREEN_HAPTIC_LIMIT;
-                }
-            }
-        }
-        else if (st->limitHitAxis == ADJUST_AXIS_SIZE) {
-            st->limitHitAxis = ADJUST_AXIS_NONE;
-            st->limitHitDir = 0;
+            st->distLimitDir = 0;
         }
     }
     else {
-        float prev = st->adjustDistM;
-        float factor = powf(SCREEN_DIST_LOG_RATE, (float)dir * normMag * dt);
-        float next = prev * factor;
-        float clamped = next;
-        if (checkDetentCross(st, ADJUST_AXIS_DIST, prev, next, dir, in->nowNs, 1, &clamped, out)) {
-            st->adjustDistM = clamped;
-            st->limitHitAxis = ADJUST_AXIS_NONE;
-            st->limitHitDir = 0;
-            return;
-        }
-        int hitMin = next <= SCREEN_DIST_MIN_M && dir < 0;
-        int hitMax = next >= SCREEN_DIST_MAX_M && dir > 0;
-        st->adjustDistM = screenClampDist(next);
+        st->distLimitDir = 0;
+    }
+
+    // X axis: right (+X) enlarges physical size at constant distance.
+    if (dirX != 0) {
+        float prevFov = st->adjustFovDeg;
+        float nextFov = prevFov + (float)dirX * curveX * SCREEN_FOV_SPEED_DEG_S * dt;
+        int hitMin = nextFov <= SCREEN_FOV_MIN_DEG && dirX < 0;
+        int hitMax = nextFov >= SCREEN_FOV_MAX_DEG && dirX > 0;
+        float clampedFov = screenClampFov(nextFov);
+        checkStickDetentTick(SCREEN_FOV_DETENTS, SCREEN_FOV_DETENT_COUNT, 0.4f,
+                             prevFov, clampedFov, dirX,
+                             &st->hasLastSizeDetent, &st->lastSizeDetentValue, out);
+        st->adjustFovDeg = clampedFov;
         if (hitMin || hitMax) {
-            if (st->limitHitAxis != ADJUST_AXIS_DIST || st->limitHitDir != dir) {
-                st->limitHitAxis = ADJUST_AXIS_DIST;
-                st->limitHitDir = dir;
-                if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
-                    out->hapticEvent = SCREEN_HAPTIC_LIMIT;
-                }
+            if (st->sizeLimitDir != dirX) {
+                st->sizeLimitDir = dirX;
+                st->limitHitAxis = ADJUST_AXIS_SIZE;
+                st->limitHitDir = dirX;
+                out->hapticEvent = SCREEN_HAPTIC_LIMIT;
             }
         }
-        else if (st->limitHitAxis == ADJUST_AXIS_DIST) {
-            st->limitHitAxis = ADJUST_AXIS_NONE;
-            st->limitHitDir = 0;
+        else {
+            st->sizeLimitDir = 0;
         }
+    }
+    else {
+        st->sizeLimitDir = 0;
+    }
+
+    if (st->sizeLimitDir == 0 && st->distLimitDir == 0) {
+        st->limitHitAxis = ADJUST_AXIS_NONE;
+        st->limitHitDir = 0;
     }
 }
 
@@ -1071,7 +1135,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             out->bAction = SCREEN_B_CLOSE_CARD;
             st->lastBExitPromptNs = 0;
         }
-        else if (in->paletteOpen) {
+        else if (in->paletteOpen && !in->paletteOnHand) {
             out->bAction = SCREEN_B_CLOSE_PALETTE;
             st->lastBExitPromptNs = 0;
         }
@@ -1141,8 +1205,8 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             }
             if (in->triggerAdjustEnabled && !in->inRoom && !st->adjustActive
                     && !st->trigPrePushed) {
-                if (rStickMax > SCREEN_STICK_ENGAGE) {
-                    // Rule 3: enter adjust immediately regardless of 350 ms timer
+                if (rStickMax > SCREEN_STICK_DEADZONE) {
+                    // F4d: enter adjust as soon as stick leaves deadzone (0.25)
                     st->trigState = SCREEN_HOLD_ADJUSTING;
                     startAdjust(st, in, 0, 0, out);
                 }
@@ -1191,7 +1255,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         if (st->gripPrePushed && rStickMax <= SCREEN_STICK_DEADZONE) {
             st->gripPrePushed = 0;
         }
-        if (!st->gripPrePushed && !st->adjustActive && rStickMax > SCREEN_STICK_ENGAGE) {
+        if (!st->gripPrePushed && !st->adjustActive && rStickMax > SCREEN_STICK_DEADZONE) {
             st->gripState = SCREEN_GRIP_ADJUSTING;
             startAdjust(st, in, 1, 0, out);
         }

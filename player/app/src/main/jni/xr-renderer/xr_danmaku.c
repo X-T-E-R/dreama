@@ -355,9 +355,9 @@ void danmakuInit(XrCtx* ctx) {
     dm->floatAuto = 1;
     dm->floatPct = OVERLAY_FLOAT_PCT_DEFAULT;
     dm->spreadPct = OVERLAY_SPREAD_MEDIUM_PCT;
-    dm->position = DANMAKU_POS_CROSS;
+    dm->position = DANMAKU_POS_ABOVE;
     dm->area = 1;
-    dm->overhangDeg = OVERLAY_CROSS_DEFAULT_OVERHANG_DEG;
+    dm->overhangDeg = OVERLAY_STRIP_DEFAULT_OVERHANG_DEG;
     dm->gapDeg = OVERLAY_STRIP_DEFAULT_GAP_DEG;
     dm->rows = OVERLAY_STRIP_DEFAULT_ROWS;
     dm->fontDeg = 1.4f;
@@ -563,6 +563,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         return;
     }
     DanmakuState* dm = &ctx->danmaku;
+    dm->drawnScreenCenterElevDeg = screenCenterElevDeg;
 
     // 0. Check for position-switch 200 ms fade-out (§6.13, B6d):
     //    when switching position with flying items on screen, hold incoming snapshot & atlas

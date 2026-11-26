@@ -49,13 +49,16 @@
 #define SCREEN_STICK_DEADZONE     0.25f
 #define SCREEN_STICK_ENGAGE       0.50f
 
-// Full-deflection adjustment rates (§6.12, 待头显验证)
-// Size: 20 deg/s; Distance: x1.6/s (log scale, ~2.95 s across 2 m..8 m)
-#define SCREEN_FOV_SPEED_DEG_S    20.0f
-#define SCREEN_DIST_LOG_RATE      1.6f
+// Full-deflection adjustment rates (F4: PICO-style screen adjust)
+// Size: 24 deg/s (30..90 deg in 2.5 s);
+// Distance: x1.7411011/s = 4^(1/2.5) (log scale: 1.5..6.0 m and 2.0..8.0 m in 2.5 s)
+#define SCREEN_FOV_SPEED_DEG_S    24.0f
+#define SCREEN_DIST_LOG_RATE      1.7411011f
 
-// Detent dwell hold time (300 ms, 待头显验证) and release snap windows (§6.12)
-#define SCREEN_DETENT_HOLD_NS     300000000LL
+// Detent dwell hold time (F4: 0 ms on stick — haptic tick only, no sticky freeze;
+// hand-tracking pinch retains 300 ms visual hold via SCREEN_HAND_DETENT_HOLD_NS)
+#define SCREEN_DETENT_HOLD_NS     0LL
+#define SCREEN_HAND_DETENT_HOLD_NS 300000000LL
 #define SCREEN_FOV_SNAP_DEG       1.5f
 #define SCREEN_DIST_SNAP_FRAC     0.04f
 
@@ -189,6 +192,7 @@ typedef struct {
     float dt;
     int target;
     int paletteOpen;
+    int paletteOnHand;      // 1 when unpinned hand-mounted palette is open (F1: B never hides hand palette)
     int cardKind;
     int triggerAdjustEnabled;
     int inRoom;
@@ -258,9 +262,15 @@ typedef struct {
     int hasLastDetent;
     int lastDetentAxis;
     float lastDetentValue;
+    int hasLastSizeDetent;
+    float lastSizeDetentValue;
+    int hasLastDistDetent;
+    float lastDistDetentValue;
 
     int limitHitAxis;
     int limitHitDir;
+    int sizeLimitDir;
+    int distLimitDir;
 
     int stickPostAdjustLock;
     int stickXIntent;
@@ -315,6 +325,12 @@ float screenClampFov(float fovDeg);
 float screenClampDist(float distM);
 float screenFlatWidth(float fovDeg, float distM);
 float screenFovFromFlatWidth(float flatW, float distM);
+// F4: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
+// Stops at distance [SCREEN_DIST_MIN_M..SCREEN_DIST_MAX_M] and FOV [SCREEN_FOV_MIN_DEG..SCREEN_FOV_MAX_DEG].
+// Returns 1 if clamped against either distance or FOV limit in the direction of movement.
+int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
+                                            float targetDistM,
+                                            float* outFovDeg, float* outDistM);
 int screenDiagonalInches(float fovDeg, float distM);
 int screenSizePresetIndex(float fovDeg);
 float screenSizeNorm(float fovDeg);

@@ -350,13 +350,15 @@
 #define IN_DMZONE_MIN_WIDTH_TENTHS (IN_DMZONE_EFF_WIDTH_TENTHS + 1)
 #define IN_DMZONE_MAX_WIDTH_TENTHS (IN_DMZONE_MIN_WIDTH_TENTHS + 1)
 #define IN_TRANSPORT_YIELD_V (IN_DMZONE_MAX_WIDTH_TENTHS + 1)
-// depth3d G5b: raise-to-show hand palette, near ray, ≡ long-press toggle & left-hand discovery
+// depth3d G5b / F1: always-on hand palette, ≡ long-press hide/show, untracked toast & screen elevation
 #define IN_PALETTE_RAISE_ENABLED (IN_TRANSPORT_YIELD_V + 1)
 #define IN_PALETTE_RAISE_TOGGLED (IN_PALETTE_RAISE_ENABLED + 1)
 #define IN_PALETTE_SHOWN_BY_RAISE (IN_PALETTE_RAISE_TOGGLED + 1)
 #define IN_PALETTE_LEFT_HAND_HINT (IN_PALETTE_SHOWN_BY_RAISE + 1)
 #define IN_PALETTE_NEAR_RAY (IN_PALETTE_LEFT_HAND_HINT + 1)
-#define IN_SLOTS    (IN_PALETTE_NEAR_RAY + 1)
+#define IN_PALETTE_UNTRACKED_TOAST (IN_PALETTE_NEAR_RAY + 1)
+#define IN_SCREEN_CENTER_ELEV_TENTHS (IN_PALETTE_UNTRACKED_TOAST + 1)
+#define IN_SLOTS    (IN_SCREEN_CENTER_ELEV_TENTHS + 1)
 
 #define STEREO_UNAVAIL_DEPTH     1
 #define STEREO_UNAVAIL_SWAPCHAIN 2
@@ -880,6 +882,7 @@
 #define DANMAKU_CLAMP_FALLBACK_ABOVE 16
 #define DANMAKU_CLAMP_NO_CYL         32
 #define DANMAKU_CLAMP_ROOM_WIDTH     64
+#define DANMAKU_CLAMP_FALLBACK_BELOW 128
 
 // depth3d G3: single-layer static subtitle surface (§6.11)
 #define SUBTITLE_TEX_W               1440

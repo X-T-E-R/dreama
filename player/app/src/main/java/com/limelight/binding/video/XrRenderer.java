@@ -244,6 +244,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private boolean screenAdjustActive;
     private float lastReportedContentPhi = -1.0f;
     private float lastReportedTransportYieldV = -1.0f;
+    private float lastReportedScreenCenterElev = Float.NaN;
     private boolean lastDmZoneActive;
     private boolean lastDmZoneHover;
     private int lastDmZoneAxis = DMZONE_AXIS_NONE;
@@ -369,9 +370,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                       boolean dimFallback, float hoverX, float hoverY,
                                       int clickState, int rowStep, boolean rowReset,
                                       int tabStep, int pageStep) { }
-        default void onVrPaletteRaiseToggled(boolean enabled) { }
-        default void onVrPaletteShownByRaise() { }
+        default void onVrPaletteRaiseToggled(boolean enabled, boolean showToast) { }
+        default void onVrPaletteUntrackedToast() { }
         default void onVrPaletteLeftHandHint() { }
+        default void onVrScreenCenterElevChanged(float elevDeg) { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
@@ -2187,14 +2189,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         inputState[IN_PALETTE_ROW_RESET] != 0.0f,
                         (int)inputState[IN_PALETTE_TAB_STEP],
                         (int)inputState[IN_PALETTE_PAGE_STEP]);
-                if (inputState[IN_PALETTE_RAISE_TOGGLED] != 0.0f) {
-                    inputListener.onVrPaletteRaiseToggled(inputState[IN_PALETTE_RAISE_ENABLED] != 0.0f);
+                int raiseToggled = (int)inputState[IN_PALETTE_RAISE_TOGGLED];
+                if (raiseToggled != 0) {
+                    inputListener.onVrPaletteRaiseToggled(
+                            inputState[IN_PALETTE_RAISE_ENABLED] != 0.0f, raiseToggled == 1);
                 }
-                if (inputState[IN_PALETTE_SHOWN_BY_RAISE] != 0.0f) {
-                    inputListener.onVrPaletteShownByRaise();
+                if (inputState[IN_PALETTE_UNTRACKED_TOAST] != 0.0f) {
+                    inputListener.onVrPaletteUntrackedToast();
                 }
                 if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
                     inputListener.onVrPaletteLeftHandHint();
+                }
+                float screenElev = inputState[IN_SCREEN_CENTER_ELEV_TENTHS] / 10.0f;
+                if (Float.isNaN(lastReportedScreenCenterElev)
+                        || Math.abs(screenElev - lastReportedScreenCenterElev) >= 0.1f) {
+                    lastReportedScreenCenterElev = screenElev;
+                    inputListener.onVrScreenCenterElevChanged(screenElev);
                 }
                 float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
                 if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {

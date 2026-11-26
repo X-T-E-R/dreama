@@ -300,18 +300,21 @@ static void testRules1And2ClickVsControl(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.playPause == 1);
 
-    // Rule 2 boundary: stick nudged outside deadzone (0.30) during <350 ms hold -> NO playPause
+    // F4(d): stick leaving deadzone (0.30 > 0.25) while trigger held on screen immediately enters adjust
+    // and saves on release without triggering playPause!
     f = baseFrame(MS(3000), 0.016f);
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
     f.nowNs = MS(3100);
-    f.rStickX = 0.30f; // > 0.25 deadzone, < 0.50 engage
+    f.rStickX = 0.30f; // > 0.25 deadzone -> starts adjusting immediately!
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustActive == 0);
+    CHECK(res.adjustActive == 1);
+    CHECK(res.adjustStarted == 1);
     f.nowNs = MS(3200);
     f.triggerDown = 0;
     f.rStickX = 0.0f;
     screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
     CHECK(res.playPause == 0);
 }
 
@@ -440,48 +443,101 @@ static void testRule5PrePushedStick(void) {
     CHECK(res.adjustAxis == ADJUST_AXIS_DIST);
 }
 
-// Rule 7: axis lock until stick returns to deadzone
-static void testRule7AxisLock(void) {
+// F4(a)+(b)+(e)+(f): Simultaneous X+Y axes (no Rule 7 axis lock), independent 0.25 deadzones,
+// squared fine-control curve, forward/back changes distance at constant PHYSICAL width (+Y = farther),
+// left/right changes physical size at constant distance (+X = bigger), and 2.5 s full-deflection speeds.
+static void testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve(void) {
     ScreenInputState st;
     ScreenInputResult res;
     screenInputInit(&st);
 
+    // 1. Forward (+Y) moves screen farther away at CONSTANT physical width (angular FOV shrinks!)
     ScreenInputFrame f = baseFrame(MS(1000), 0.1f);
+    f.curFovDeg = 60.0f;
+    f.curDistM = 3.0f;
+    float origPhysW = screenFlatWidth(60.0f, 3.0f);
+    int origInches = screenDiagonalInches(60.0f, 3.0f);
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
 
-    // Push X first -> locks SIZE
-    f.nowNs = MS(1100);
-    f.rStickX = 0.9f;
+    f.nowNs = MS(1500);
+    f.dt = 0.5f;
+    f.rStickX = 0.0f;
+    f.rStickY = 1.0f; // +Y forward = move away!
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustActive == 1);
+    CHECK(res.distM > 3.5f);
+    CHECK(res.fovDeg < 60.0f); // visibly shrinks as it recedes!
+    CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), origPhysW, 1e-3f);
+    CHECK(screenDiagonalInches(res.fovDeg, res.distM) == origInches);
+
+    // Pull back (-Y) moves closer and grows angular size back at the SAME physical width!
+    float distAfterPush = res.distM;
+    float fovAfterPush = res.fovDeg;
+    f.nowNs = MS(2000);
+    f.dt = 0.5f;
+    f.rStickY = -1.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.distM < distAfterPush);
+    CHECK(res.fovDeg > fovAfterPush);
+    CHECK_NEAR(res.distM, 3.0f, 1e-3f);
+    CHECK_NEAR(res.fovDeg, 60.0f, 1e-2f);
+    CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), origPhysW, 1e-3f);
+
+    // 2. Simultaneous X and Y act together (no Rule 7 axis lock!)
+    f.nowNs = MS(2200);
+    f.dt = 0.2f;
+    f.rStickX = 1.0f; // bigger
+    f.rStickY = 1.0f; // farther
+    screenInputStep(&st, &f, &res);
+    CHECK(res.distM > 3.2f);
+    CHECK(screenFlatWidth(res.fovDeg, res.distM) > origPhysW + 0.1f); // X grew physical size while Y moved away!
+
+    // 3. Squared response curve: half-range deflection (0.625 -> norm=0.5) moves at 0.25x of full speed!
+    screenInputInit(&st);
+    f = baseFrame(MS(3000), 0.1f);
+    f.curFovDeg = 50.0f;
+    f.curDistM = 3.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(3100);
+    f.dt = 0.5f;
+    f.rStickX = 0.625f; // (0.625 - 0.25) / 0.75 = 0.5 -> 0.5^2 = 0.25 -> 24 * 0.25 * 0.5 = +3.0 deg
     f.rStickY = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustAxis == ADJUST_AXIS_SIZE);
-    float distBefore = res.distM;
+    CHECK_NEAR(res.fovDeg, 53.0f, 1e-3f);
+    CHECK_NEAR(res.distM, 3.0f, 1e-5f);
 
-    // Now push Y hard while X is still > 0.25 -> axis stays SIZE, distance MUST NOT move
-    f.nowNs = MS(1200);
-    f.rStickX = 0.4f;
+    // 4. Full-deflection speeds (F4e):
+    //    - Size: 30 deg -> 90 deg in exact 2.5 s (24.0 deg/s)
+    screenInputInit(&st);
+    f = baseFrame(MS(4000), 0.1f);
+    f.curFovDeg = 30.0f;
+    f.curDistM = 3.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int step = 1; step <= 25; step++) {
+        f.nowNs = MS(4000 + step * 100);
+        f.dt = 0.1f;
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK_NEAR(res.fovDeg, 90.0f, 1e-3f);
+
+    //    - Distance: log rate 1.7411011f covers 4x (e.g. 1.5->6 m or 2->8 m) in 2.5 s;
+    //      starting at 90 deg @ 2.0 m reaches 30 deg angular limit at D = 2/tan(15 deg) = 7.4641 m in ~2.37 s!
+    screenInputInit(&st);
+    f = baseFrame(MS(7000), 0.1f);
+    f.curFovDeg = 90.0f;
+    f.curDistM = 2.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(8250);
+    f.dt = 1.25f; // half of 2.5 s -> exact 2.0x distance (2.0 -> 4.0 m)
     f.rStickY = 1.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustAxis == ADJUST_AXIS_SIZE);
-    CHECK_NEAR(res.distM, distBefore, 1e-5);
-
-    // Return both axes to deadzone (<= 0.25) -> axis unlocks
-    f.nowNs = MS(1300);
-    f.rStickX = 0.1f;
-    f.rStickY = 0.2f;
-    screenInputStep(&st, &f, &res);
-    CHECK(res.adjustAxis == ADJUST_AXIS_NONE);
-
-    // Push Y > 0.5 -> now locks DIST, and X is ignored
-    float fovBefore = res.fovDeg;
-    f.nowNs = MS(1400);
-    f.rStickX = 0.3f;
-    f.rStickY = 1.0f;
-    screenInputStep(&st, &f, &res);
-    CHECK(res.adjustAxis == ADJUST_AXIS_DIST);
-    CHECK(res.distM > distBefore);
-    CHECK_NEAR(res.fovDeg, fovBefore, 1e-5);
+    CHECK_NEAR(res.distM, 4.0f, 1e-3f);
+    CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), screenFlatWidth(90.0f, 2.0f), 1e-3f);
 }
 
 // Rule 8 & Rule 11: stick X seek (10s -> 30s after 1s), palette row lock without leaking to seek,
@@ -762,68 +818,44 @@ static void testRules9And10And12(void) {
     CHECK(res.adjustSaved == 1);
 }
 
-// Detent 300ms hold, detent haptic, release snap (±1.5° / ±4%), and limit double haptic
-static void testDetentsSnapAndLimits(void) {
+// F4(c)+(a): Light detent haptic tick with ZERO freeze/snap, plus FOV & distance LIMIT haptics
+static void testF4DetentTickWithoutFreezeAndLimits(void) {
     ScreenInputState st;
     ScreenInputResult res;
     screenInputInit(&st);
 
-    // Start at 60 deg, push right across 62 deg detent
+    // 1. Crossing 62 deg detent fires SCREEN_HAPTIC_DETENT with ZERO freeze!
     ScreenInputFrame f = baseFrame(MS(1000), 0.1f);
     f.curFovDeg = 60.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
 
-    // Push full right: 20 deg/s * 0.15 s = +3 deg -> crosses 62 deg!
+    // Full right: 24 deg/s * 0.15 s = +3.6 deg -> 63.6 deg (crosses 62 deg smoothly without sticking!)
     f.nowNs = MS(1150);
     f.dt = 0.15f;
     f.rStickX = 1.0f;
     screenInputStep(&st, &f, &res);
     CHECK(res.adjustActive == 1);
-    CHECK_NEAR(res.fovDeg, 62.0f, 1e-4);
+    CHECK_NEAR(res.fovDeg, 63.6f, 1e-3f);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_DETENT);
 
-    // Held pinned at 62 deg for 300 ms
-    f.nowNs = MS(1350); // 200 ms elapsed (< 300 ms)
+    // Next frame keeps moving immediately (no 300 ms stall!)
+    f.nowNs = MS(1350);
     f.dt = 0.2f;
     screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.fovDeg, 62.0f, 1e-4);
+    CHECK_NEAR(res.fovDeg, 68.4f, 1e-3f);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
 
-    // After 300 ms hold expires, resumes moving past 62 deg
-    f.nowNs = MS(1500);
-    f.dt = 0.15f;
-    screenInputStep(&st, &f, &res);
-    CHECK(res.fovDeg > 62.5f);
-
-    // Move to 63.0 deg (within ±1.5 deg of 62) and release -> snaps to 62.0 deg
+    // Releasing near 62 deg (63.2 deg) does NOT snap back to 62 deg!
     st.adjustFovDeg = 63.2f;
     f.nowNs = MS(1600);
     f.triggerDown = 0;
     f.rStickX = 0.0f;
     screenInputStep(&st, &f, &res);
     CHECK(res.adjustSaved == 1);
-    CHECK_NEAR(res.fovDeg, 62.0f, 1e-4);
+    CHECK_NEAR(res.fovDeg, 63.2f, 1e-3f);
 
-    // Release outside ±1.5 deg (64.0 deg) -> does NOT snap
-    screenInputInit(&st);
-    f = baseFrame(MS(2000), 0.1f);
-    f.curFovDeg = 64.0f;
-    f.triggerDown = 1;
-    screenInputStep(&st, &f, &res);
-    f.nowNs = MS(2050);
-    f.rStickX = 0.6f;
-    f.dt = 0.01f;
-    screenInputStep(&st, &f, &res);
-    float midFov = res.fovDeg;
-    CHECK(midFov > 64.0f && midFov < 65.0f);
-    f.nowNs = MS(2100);
-    f.triggerDown = 0;
-    f.rStickX = 0.0f;
-    screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.fovDeg, midFov, 1e-3);
-
-    // Distance snap within ±4% (3.10 m is +3.3% of 3.0 m -> snaps to 3.0 m)
+    // 2. Releasing near 3.0 m (3.10 m) does NOT snap back to 3.0 m!
     screenInputInit(&st);
     f = baseFrame(MS(3000), 0.1f);
     f.curDistM = 3.10f;
@@ -833,13 +865,15 @@ static void testDetentsSnapAndLimits(void) {
     f.rStickY = 0.6f;
     f.dt = 0.001f;
     screenInputStep(&st, &f, &res);
+    float distBeforeRel = res.distM;
     f.nowNs = MS(3100);
     f.triggerDown = 0;
     f.rStickY = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.distM, 3.0f, 1e-4);
+    CHECK_NEAR(res.distM, distBeforeRel, 1e-4f);
+    CHECK(res.distM > 3.09f);
 
-    // Limit haptic fires ONCE when hitting 90 deg max, and 2 m -> 8 m takes ~3 s
+    // 3. Limit haptic fires ONCE when hitting 90 deg max FOV
     screenInputInit(&st);
     f = baseFrame(MS(4000), 0.1f);
     f.curFovDeg = 89.0f;
@@ -851,29 +885,55 @@ static void testDetentsSnapAndLimits(void) {
     screenInputStep(&st, &f, &res);
     CHECK_NEAR(res.fovDeg, 90.0f, 1e-4);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_LIMIT);
-    // Next frame still pushing at 90 deg -> does NOT re-trigger limit haptic endlessly
     f.nowNs = MS(4200);
     screenInputStep(&st, &f, &res);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
 
-    // Full forward push from 2.0 m reaches 8.0 m in ~3.0 s (excluding 300 ms detents)
+    // 4. F4(a): Distance push forward stops cleanly when angular FOV hits 30 deg min, with LIMIT haptic!
+    //    From 50 deg @ 2.0 m: halfW = 2*tan(25 deg) = 0.932615 m -> D_max = halfW/tan(15 deg) = 3.48057 m!
     screenInputInit(&st);
     f = baseFrame(MS(5000), 0.1f);
+    f.curFovDeg = 50.0f;
     f.curDistM = 2.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
-    int limitSeen = 0;
-    for (int step = 1; step <= 40; step++) {
+    int limitCount = 0;
+    for (int step = 1; step <= 25; step++) {
         f.nowNs = MS(5000 + step * 100);
         f.dt = 0.1f;
         f.rStickY = 1.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
-            limitSeen = 1;
+            limitCount++;
         }
     }
-    CHECK_NEAR(res.distM, 8.0f, 1e-4);
-    CHECK(limitSeen == 1);
+    float expectedDistAt30 = (2.0f * tanf(25.0f * (float)M_PI / 180.0f)) / tanf(15.0f * (float)M_PI / 180.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, expectedDistAt30, 1e-3f);
+    CHECK(limitCount == 1); // latched: fires ONCE at limit!
+
+    // 5. F4(a): Pulling distance closer stops cleanly when angular FOV hits 90 deg max, with LIMIT haptic!
+    //    From 62 deg @ 6.0 m: halfW = 6*tan(31 deg) = 3.60516 m -> D_min = halfW/tan(45 deg) = 3.60516 m!
+    screenInputInit(&st);
+    f = baseFrame(MS(8000), 0.1f);
+    f.curFovDeg = 62.0f;
+    f.curDistM = 6.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    limitCount = 0;
+    for (int step = 1; step <= 25; step++) {
+        f.nowNs = MS(8000 + step * 100);
+        f.dt = 0.1f;
+        f.rStickY = -1.0f;
+        screenInputStep(&st, &f, &res);
+        if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
+            limitCount++;
+        }
+    }
+    float expectedDistAt90 = 6.0f * tanf(31.0f * (float)M_PI / 180.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, expectedDistAt90, 1e-3f);
+    CHECK(limitCount == 1);
 }
 
 // Hand-tracking pinch-hold 350 ms (< 1.5° drift) adjust, 1 cm/deg, 1.5 cm/x1.05, no haptics
@@ -1365,19 +1425,21 @@ static void testPaletteOpenBPriorityLadder(void) {
     f.cardKind = SCREEN_CARD_NONE;
     screenInputStep(&st, &f, &res);
 
-    // 3. Palette open (no adjust, no card) -> B closes palette (NOT exit prompt)!
+    // 3. Pinned palette open (paletteOnHand == 0) -> B returns pinned palette to hand!
     f.nowNs = MS(1300);
+    f.paletteOnHand = 0;
     f.btnB = 1;
     screenInputStep(&st, &f, &res);
     CHECK(res.bAction == SCREEN_B_CLOSE_PALETTE);
 
     f.nowNs = MS(1350);
     f.btnB = 0;
-    f.paletteOpen = 0;
     screenInputStep(&st, &f, &res);
 
-    // 4. Palette now closed -> first B shows exit prompt, second B within 2s confirms exit!
+    // 4. F1: Always-on hand palette (paletteOpen == 1, paletteOnHand == 1) -> B falls through to double-B exit!
     f.nowNs = MS(1400);
+    f.paletteOpen = 1;
+    f.paletteOnHand = 1;
     f.btnB = 1;
     screenInputStep(&st, &f, &res);
     CHECK(res.bAction == SCREEN_B_EXIT_PROMPT);
@@ -1562,10 +1624,10 @@ int main(void) {
     testRules1And2ClickVsControl();
     testRules3And4And6AdjustAndHint();
     testRule5PrePushedStick();
-    testRule7AxisLock();
+    testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve();
     testRules8And11StickSeekAndPalette();
     testRules9And10And12();
-    testDetentsSnapAndLimits();
+    testF4DetentTickWithoutFreezeAndLimits();
     testHandTrackingAdjust();
     testSection64MatrixButtonsAndLeftStick();
     testLocalMediaGlueAndMutualExclusion();

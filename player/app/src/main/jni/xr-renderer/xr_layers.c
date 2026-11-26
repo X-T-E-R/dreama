@@ -1909,9 +1909,18 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
         float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
-        // A2: Elevation limits are measured relative to screen centre (0 deg in screen frame);
-        // real screen orientation places the danmaku surface in world space via view.screenPose.
+        // F3: Compute canonical screen-centre elevation relative to (0, 0, 0) when world-placed
+        // (head lean never shifts it; placing the screen high/low drives ABOVE <-> BELOW fallback).
         float scrCenterElevDeg = 0.0f;
+        if (!(view.headLocked && !view.roomOn)) {
+            float sx = view.screenPose.position.x;
+            float sy = view.screenPose.position.y;
+            float sz = view.screenPose.position.z;
+            float horiz = sqrtf(sx * sx + sz * sz);
+            if (horiz > 1e-4f || fabsf(sy) > 1e-4f) {
+                scrCenterElevDeg = atan2f(sy, horiz) * (180.0f / (float)M_PI);
+            }
+        }
         int inRoomOrVoid = view.roomOn || !ctx->passthrough;
         float dimmerAlpha = (!view.roomOn && ctx->passthrough && ctx->passthroughDim)
                 ? ((float)DIMMER_ALPHA_BYTE / 255.0f) : 0.0f;

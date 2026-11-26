@@ -82,24 +82,22 @@
 // Opacity while adjusting screen (§6.3)
 #define PALETTE_DIM_ALPHA                   0.40f
 
-// Hit-test safety margins & Near-Ray constants (§6.3, §8 #43, 待头显验证)
-// 1.5 cm deadzone in far mode; 4 cm outer snap band in near-ray mode
-#define PALETTE_DEADZONE_M                  0.015f
+// Near-ray visual distance hysteresis (beam width & cursor dot size only — NO cursor snapping!)
 #define PALETTE_NEAR_ENTER_DIST_M           0.30f
 #define PALETTE_NEAR_EXIT_DIST_M            0.38f
-#define PALETTE_NEAR_SNAP_BAND_M            0.040f
-#define PALETTE_NEAR_EXIT_BAND_M            0.060f
-// 20 px (~0.39 cm) hitbox expansion on leave for stable hover
-#define PALETTE_HYSTERESIS_PX               20.0f
-// Near-ray 1-Euro filter in panel-local texel coordinates (minCutoff 1.0 Hz, beta 0.05)
-#define PALETTE_NEAR_1EURO_MIN_CUTOFF       1.0f
-#define PALETTE_NEAR_1EURO_BETA             0.05f
-// Press lookback ring (60 ms controller near ray, 80 ms hand-tracking poke, ~120 ms max age)
+// F2: Single light 1-Euro cursor filter in panel-local texel coordinates (applied uniformly to
+// both near and far palette rays on raw un-filtered aim poses).
+// minCutoff = 8.0 Hz, beta = 0.08 (dCutoff = 1.0 Hz):
+//   worst-case effective lag tau = 1/(2*pi*8) = 19.9 ms at rest;
+//   ~10.0 ms at 100 px/s (~2 cm/s), ~5.0 ms at 300 px/s (~6 cm/s).
+#define PALETTE_NEAR_1EURO_MIN_CUTOFF       8.0f
+#define PALETTE_NEAR_1EURO_BETA             0.08f
+// Press lookback ring (retained for debug-only hand-tracking poke)
 #define PALETTE_NEAR_LOOKBACK_NS            60000000LL
 #define PALETTE_HAND_POKE_LOOKBACK_NS       80000000LL
 #define PALETTE_LOOKBACK_MAX_AGE_NS         120000000LL
 #define PALETTE_LOOKBACK_CAP                16
-// Release-lock hitbox expansion: 32 texel (~0.6 cm)
+// Release-lock hitbox expansion: 32 texel (~0.6 cm); keeps a press locked without moving cursor
 #define PALETTE_RELEASE_LOCK_PX             32.0f
 // Near-ray visual geometry: 0.6 cm (31 texel) cursor dot, half-width beam, 10% tip fade (§6.3)
 #define PALETTE_NEAR_CURSOR_M               0.006f
@@ -412,12 +410,17 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 void paletteClose(PaletteState* st, int64_t nowNs);
-// §6.3 ≡ short press: hand visible -> pin; pinned -> fly back to hand; lowered -> open pinned in front
-void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, int handVisible,
-                                 int handTracking, int64_t nowNs);
-// §6.3 ≡ long press (0.8 s): toggles raiseToShowEnabled and returns new state (0 or 1)
-int paletteHandleMenuLongPress(PaletteState* st);
-// §6.3 B button: pinned -> fly back to hand; hand-mounted -> dismiss until hand drops 1 s
+// F1 ≡ short press:
+// - pinned -> fly back to hand
+// - hidden (!raiseToShowEnabled) -> if tracked, re-enable & show on hand (*outUnhid=1); else toast
+// - on hand & visible -> pin in place at exact current pose
+// - untracked -> do nothing, set *outUntrackedToast = 1
+void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, XrPosef gripPose,
+                                 int gripTracked, int handVisible, int handTracking,
+                                 int64_t nowNs, int* outUnhid, int* outUntrackedToast);
+// F1 ≡ long press (0.8 s): toggles palette visibility (1 = shown, 0 = hidden completely)
+int paletteHandleMenuLongPress(PaletteState* st, int64_t nowNs);
+// F1 B button: pinned -> fly back to hand (or close in hand tracking); hand-mounted -> ignored (returns 0)
 int paletteHandleBButton(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 
 // Dragging (grip detach/drag or hand-tracking tab-bar drag)
@@ -431,12 +434,12 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
                             float dt, int64_t nowNs, int colorScaleSupported,
                             PaletteRenderPose* out);
 
-// Far-ray hit-test with 1.5 cm edge deadzone and 20 px hover hysteresis
+// Exact ray hit-test against [0..1] x [0..1] panel bounds (F2: zero snap band, zero sticky hover)
 void paletteRayHit(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
                    int activeRowMask, PaletteHit* out);
 
-// G5b near-ray hit-test: 30/38 cm hysteresis, 4/6 cm snap band, 1-Euro filter
-// (1.0 Hz, beta 0.05), 60 ms lookback ring, and vertical target-centerline snap.
+// F2: Exact mouse-like ray hit-test with light 1-Euro cursor smoothing (8.0 Hz, beta 0.08)
+// and zero snapping (no 4 cm snap band, no vertical centerline snap, no sticky hover).
 void paletteNearRayStep(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
                         int activeRowMask, float dt, int64_t nowNs, PaletteHit* out);
 

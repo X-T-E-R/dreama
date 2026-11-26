@@ -62,19 +62,14 @@ object PaletteStore {
     const val KEY_DANMAKU_SHADOW_ON = "vr_danmaku_shadow_on"
     const val KEY_DEBUG_LIFT_INSIDE_CAP = "vr_debug_lift_inside_cap"
     const val KEY_DMZONE_MIGRATED_V1 = "vr_dmzone_migrated_v1"
+    const val KEY_DMZONE_MIGRATED_V2 = "vr_dmzone_migrated_v2"
     const val KEY_DMZONE_MIGRATION_TOAST_PENDING = "vr_dmzone_migration_toast_pending"
     const val KEY_DMZONE_HOVER_HINT_COUNT = "vr_dmzone_hover_hint_count"
     const val KEY_LEGACY_DANMAKU_MODE = "vr_danmaku_mode"
     const val MAX_DMZONE_HOVER_HINTS = 3
 
-    // G5b §6.3 raise-to-show first-time hints & left-handed discovery counters
-    const val KEY_HINT_RAISE_INTRO_SHOWN = "vr_palette_hint_raise_intro_shown"
-    const val KEY_HINT_RAISE_SHOWN_COUNT = "vr_palette_hint_raise_shown_count"
-    const val KEY_HINT_EVER_RAISED = "vr_palette_hint_ever_raised"
-    const val KEY_HINT_BAR_TRY_RAISE_COUNT = "vr_palette_hint_bar_try_raise_count"
+    // Left-handed discovery hint counter
     const val KEY_HINT_LEFT_HAND_DISCOVERY_SHOWN = "vr_palette_hint_left_hand_discovery_shown"
-    const val MAX_RAISE_SHOWN_HINTS = 3
-    const val MAX_BAR_TRY_RAISE_HINTS = 3
 
     const val KEY_SUB_TEXT_SIZE = "vr_sub_text_size"
     const val KEY_SUB_BITMAP_SCALE = "vr_sub_bitmap_scale"
@@ -103,31 +98,42 @@ object PaletteStore {
         return if (u.isNotEmpty()) "uri:$u" else "anonymous"
     }
 
-    /** One-time §6.13 migration for installs upgrading from pre-G5a danmaku/float settings. */
+    /**
+     * One-time danmaku zone migrations:
+     * - V1 (pre-G5a): initializes floatPct & danmakuPosition to ABOVE for legacy installs.
+     * - V2 (F3): resets existing installs that stored CROSS or INSIDE to ABOVE once;
+     *   after V2 is stamped, user choices (including CROSS / INSIDE) are always respected.
+     */
     @JvmStatic
     fun migrateDanmakuZoneIfNeeded(store: PrefsStore) {
-        if (store.getBoolean(KEY_DMZONE_MIGRATED_V1, false)) return
-        val hasPreG5aPrefs = store.contains(KEY_DANMAKU_ON)
-            || store.contains(KEY_FLOAT_AUTO)
-            || store.contains(KEY_FLOAT_FIXED_STEPS)
-            || store.contains(KEY_DANMAKU_AREA)
-            || store.contains(KEY_LEGACY_DANMAKU_MODE)
-        store.batch { b ->
-            b.putBoolean(KEY_DMZONE_MIGRATED_V1, true)
-            if (hasPreG5aPrefs) {
-                val legacyMode = store.getString(KEY_LEGACY_DANMAKU_MODE, null)
-                val targetPos = if (legacyMode.equals("surround", ignoreCase = true)) {
-                    DanmakuPosition.ABOVE
-                } else {
-                    DanmakuPosition.CROSS
+        if (!store.getBoolean(KEY_DMZONE_MIGRATED_V1, false)) {
+            val hasPreG5aPrefs = store.contains(KEY_DANMAKU_ON)
+                || store.contains(KEY_FLOAT_AUTO)
+                || store.contains(KEY_FLOAT_FIXED_STEPS)
+                || store.contains(KEY_DANMAKU_AREA)
+                || store.contains(KEY_LEGACY_DANMAKU_MODE)
+            store.batch { b ->
+                b.putBoolean(KEY_DMZONE_MIGRATED_V1, true)
+                if (hasPreG5aPrefs) {
+                    if (!store.contains(KEY_FLOAT_PCT)) {
+                        b.putInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
+                    }
+                    if (!store.contains(KEY_DANMAKU_POSITION)) {
+                        b.putInt(KEY_DANMAKU_POSITION, DanmakuPosition.ABOVE.ordinal)
+                    }
+                    b.putBoolean(KEY_DMZONE_MIGRATION_TOAST_PENDING, true)
                 }
-                if (!store.contains(KEY_FLOAT_PCT)) {
-                    b.putInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
+            }
+        }
+        if (!store.getBoolean(KEY_DMZONE_MIGRATED_V2, false)) {
+            val storedPos = if (store.contains(KEY_DANMAKU_POSITION)) {
+                DanmakuPosition.fromOrdinal(store.getInt(KEY_DANMAKU_POSITION, DanmakuPosition.ABOVE.ordinal))
+            } else null
+            store.batch { b ->
+                b.putBoolean(KEY_DMZONE_MIGRATED_V2, true)
+                if (storedPos == DanmakuPosition.CROSS || storedPos == DanmakuPosition.INSIDE) {
+                    b.putInt(KEY_DANMAKU_POSITION, DanmakuPosition.ABOVE.ordinal)
                 }
-                if (!store.contains(KEY_DANMAKU_POSITION)) {
-                    b.putInt(KEY_DANMAKU_POSITION, targetPos.ordinal)
-                }
-                b.putBoolean(KEY_DMZONE_MIGRATION_TOAST_PENDING, true)
             }
         }
     }
@@ -155,44 +161,10 @@ object PaletteStore {
         PreferenceConfiguration.DEFAULT_VR_PALETTE_RAISE_TO_SHOW,
     )
 
-    /** §6.3: Persists raise-to-show toggle when toggled via long-press ≡ in playback. */
+    /** F1: Persists palette visibility toggle when toggled via long-press ≡ in playback. */
     @JvmStatic
     fun setRaiseToShowEnabled(store: PrefsStore, enabled: Boolean) {
         store.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, enabled)
-    }
-
-    /** §6.3: First-playback intro hint right after control bar first fades out (1x ever). */
-    @JvmStatic
-    fun consumeRaiseIntroHint(store: PrefsStore): Boolean {
-        if (!isRaiseToShowEnabled(store)) return false
-        if (store.getBoolean(KEY_HINT_RAISE_INTRO_SHOWN, false)) return false
-        store.putBoolean(KEY_HINT_RAISE_INTRO_SHOWN, true)
-        return true
-    }
-
-    /** §6.3: First 3x appearances via raise-to-show ("放下手就收起 · 按 ≡ 可以钉在空中"); also stops Bar hint forever. */
-    @JvmStatic
-    fun consumeRaiseShownHint(store: PrefsStore): Boolean {
-        val count = store.getInt(KEY_HINT_RAISE_SHOWN_COUNT, 0)
-        val allow = count < MAX_RAISE_SHOWN_HINTS
-        store.batch { b ->
-            b.putBoolean(KEY_HINT_EVER_RAISED, true)
-            if (allow) {
-                b.putInt(KEY_HINT_RAISE_SHOWN_COUNT, count + 1)
-            }
-        }
-        return allow
-    }
-
-    /** §6.3: Bar "调整" hint ("下次抬起左手就能看到"): max 3x AND stops permanently once user raises hand even once. */
-    @JvmStatic
-    fun consumeBarTryRaiseHint(store: PrefsStore): Boolean {
-        if (!isRaiseToShowEnabled(store)) return false
-        if (store.getBoolean(KEY_HINT_EVER_RAISED, false)) return false
-        val count = store.getInt(KEY_HINT_BAR_TRY_RAISE_COUNT, 0)
-        if (count >= MAX_BAR_TRY_RAISE_HINTS) return false
-        store.putInt(KEY_HINT_BAR_TRY_RAISE_COUNT, count + 1)
-        return true
     }
 
     /** §6.3: Left-handed discovery hint (1x ever after 3x mount-hand trigger in 3s). */
@@ -205,7 +177,7 @@ object PaletteStore {
 
     @JvmStatic
     fun resetDanmakuZoneDefaults(g: GlobalPaletteSettings): GlobalPaletteSettings = g.copy(
-        danmakuPosition = DanmakuPosition.CROSS,
+        danmakuPosition = DanmakuPosition.ABOVE,
         dmCrossOverhangDeg = DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG,
         dmAboveOverhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
         dmAboveGapDeg = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
@@ -282,13 +254,13 @@ object PaletteStore {
             ),
             floatPct = quantizedFloatPct,
             danmakuPosition = DanmakuPosition.fromOrdinal(
-                store.getInt(KEY_DANMAKU_POSITION, DanmakuPosition.CROSS.ordinal),
+                store.getInt(KEY_DANMAKU_POSITION, DanmakuPosition.ABOVE.ordinal),
             ),
             dmCrossOverhangDeg = (store.getInt(KEY_DM_CROSS_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
-            dmAboveOverhangDeg = (store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, 40).coerceIn(40, 250)) / 10f,
+            dmAboveOverhangDeg = (store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
             dmAboveGapDeg = (store.getInt(KEY_DM_ABOVE_GAP_TENTHS, 10).coerceIn(-30, 60)) / 10f,
             dmAboveRows = store.getInt(KEY_DM_ABOVE_ROWS, 3).coerceIn(1, 5),
-            dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 40).coerceIn(40, 250)) / 10f,
+            dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
             dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(5, 60)) / 10f,
             dmBelowRows = store.getInt(KEY_DM_BELOW_ROWS, 3).coerceIn(1, 5),
             danmakuBackingMode = DanmakuBackingMode.fromOrdinal(
@@ -319,6 +291,7 @@ object PaletteStore {
 
         store.batch { b ->
             b.putBoolean(KEY_DMZONE_MIGRATED_V1, true)
+            b.putBoolean(KEY_DMZONE_MIGRATED_V2, true)
             b.putBoolean(KEY_FLOAT_AUTO, settings.floatAuto)
             b.putInt(KEY_FLOAT_AUTO_OFFSET, settings.floatAutoOffsetSteps)
             b.putInt(KEY_FLOAT_FIXED_STEPS, settings.floatFixedSteps)

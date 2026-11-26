@@ -1440,6 +1440,7 @@ typedef struct {
     XrPosef headPose;
     int headValid;
     XrPosef aimPoses[SRC_COUNT];
+    XrPosef rawAimPoses[SRC_COUNT];
     int aimValid[SRC_COUNT];
     float hitU[SRC_COUNT];
     float hitV[SRC_COUNT];
@@ -1956,6 +1957,8 @@ static void readSources(XrCtx* ctx, InputFrame* f) {
         }
         // Hands and controllers go through the pose filter. Gaze does not:
         // eyes move in saccades and the cursor is already smoothed downstream.
+        // Keep raw un-filtered pose for F2 palette cursor (single retuned 1-Euro filter).
+        f->rawAimPoses[h] = loc.pose;
         if (h < HAND_COUNT) {
             XrPosef filtered = loc.pose;
             filtered.position.x = euroFilter(&ctx->aimFilterPos[h][0], filtered.position.x,
@@ -3040,7 +3043,8 @@ static void beamToHandle(XrCtx* ctx, InputFrame* f) {
 static void beamToFurniture(XrCtx* ctx, InputFrame* f) {
     Vec3 end = furniturePoint(ctx, f->hover, f->hitU[f->hand], f->hitV[f->hand],
                               f->screenPose, f->height, f->radius, f->curved, &f->bar);
-    ctx->beamStart = f->aimPoses[f->hand].position;
+    ctx->beamStart = (f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE)
+            ? f->rawAimPoses[f->hand].position : f->aimPoses[f->hand].position;
     ctx->beamEnd.x = end.x;
     ctx->beamEnd.y = end.y;
     ctx->beamEnd.z = end.z;
@@ -3705,7 +3709,8 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     for (int s = 0; s < SRC_COUNT; s++) {
         in.canPoint[s] = canPoint(ctx, f, s);
         in.aimValid[s] = f->aimValid[s];
-        in.aimPoses[s] = f->aimPoses[s];
+        // F2: Use raw un-filtered aim pose so palette cursor has only ONE retuned 1-Euro filter
+        in.aimPoses[s] = f->rawAimPoses[s];
         in.triggerDown[s] = ctx->triggerDown[s];
         in.triggerEdge[s] = ctx->triggerEdge[s];
     }
@@ -3899,8 +3904,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
 
     int modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->exitConfirmOpen
             || ctx->reportOpen || ctx->hintOpen;
-    in.paletteOpen = (ctx->palette.open || ctx->cogOpen || ctx->pickerOpen
-                      || ctx->exitConfirmOpen) ? 1 : 0;
+    int palModal = ctx->cogOpen || ctx->pickerOpen || ctx->exitConfirmOpen;
+    in.paletteOpen = ((ctx->palette.open && ctx->palettePose.visible) || palModal) ? 1 : 0;
+    in.paletteOnHand = (ctx->palette.open && !ctx->palette.pinned && !palModal) ? 1 : 0;
     in.externalGrabActive = screenIsExternalGrabBusy(ctx->grabMode)
             || ctx->palette.dragging || ctx->paletteSliderDragging
             || ctx->dmZoneDrag.active;
@@ -4131,23 +4137,52 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         f->out[IN_LOCAL_Y_DANMAKU] = 1.0f;
     }
     if (res.menuLongPress) {
-        int nowOn = paletteHandleMenuLongPress(&ctx->palette);
-        ctx->paletteRaiseToggledOut = 1;
-        applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
-        LOGEV("depth3d: palette raise-to-show toggled %s by long-press menu", nowOn ? "on" : "off");
-    }
-    if (res.menuTogglePalette) {
-        // Q6: Use logical hand-mounted shown state, NOT palettePose.visible (which includes fade-out alpha!)
-        int handVis = paletteIsHandLogicallyShown(&ctx->palette);
-        paletteHandleMenuShortPress(&ctx->palette, f->headPose, handVis, handTracking, f->now);
+        int nowOn = paletteHandleMenuLongPress(&ctx->palette, f->now);
+        if (nowOn && !handTracking && gripValid && gripTracked && !ctx->palette.open) {
+            PaletteRaiseIn rin;
+            memset(&rin, 0, sizeof(rin));
+            rin.headPose = f->headPose;
+            rin.gripPose = gripPose;
+            rin.gripValid = gripValid;
+            rin.gripTracked = gripTracked;
+            rin.handTracking = 0;
+            rin.systemOverlayActive = ctx->sessionState != XR_SESSION_STATE_FOCUSED ? 1 : 0;
+            rin.nowNs = f->now;
+            paletteRaiseStep(&ctx->palette, &rin);
+        }
         ctx->paletteSliderDragging = 0;
         ctx->paletteSliderHand = -1;
         ctx->paletteDragHand = -1;
-        LOGEV("depth3d: palette menu short-press (open=%d, pinned=%d, rightHand=%d)",
-              ctx->palette.open, ctx->palette.pinned, ctx->palette.onRightHand);
-        applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
+        ctx->paletteRaiseToggledOut = 1;
         paletteToggled = 1;
-        f->out[IN_LOCAL_MENU] = 1.0f;
+        applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
+        LOGEV("depth3d: palette visibility toggled %s by long-press menu", nowOn ? "on" : "off");
+    }
+    if (res.menuTogglePalette) {
+        int handVis = paletteIsHandLogicallyShown(&ctx->palette);
+        int unhid = 0;
+        int untrackedToast = 0;
+        paletteHandleMenuShortPress(&ctx->palette, f->headPose, gripPose,
+                                    (gripValid && gripTracked) ? 1 : 0,
+                                    handVis, handTracking, f->now,
+                                    &unhid, &untrackedToast);
+        if (unhid) {
+            // Silent persist of enabled=true (2 = persist without showing long-press toggle toast)
+            ctx->paletteRaiseToggledOut = 2;
+        }
+        if (untrackedToast) {
+            ctx->paletteUntrackedToastOut = 1;
+        }
+        else {
+            ctx->paletteSliderDragging = 0;
+            ctx->paletteSliderHand = -1;
+            ctx->paletteDragHand = -1;
+            applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
+            paletteToggled = 1;
+            f->out[IN_LOCAL_MENU] = 1.0f;
+        }
+        LOGEV("depth3d: palette menu short-press (open=%d, pinned=%d, unhid=%d, untracked=%d)",
+              ctx->palette.open, ctx->palette.pinned, unhid, untrackedToast);
     }
 
     ctx->paletteRowStepOut += res.paletteRowStep;
@@ -4424,15 +4459,18 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         out[IN_DMZONE_MIN_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.minWidthDeg * 10.0f);
         out[IN_DMZONE_MAX_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.maxWidthDeg * 10.0f);
         out[IN_TRANSPORT_YIELD_V] = ctx->transportYieldVFrac;
-        // depth3d G5b: raise-to-show, ≡ long-press toggle, left-hand discovery & near-ray telemetry
+        // depth3d G5b / F1 / F3: palette visibility toggle, untracked toast & screen elevation telemetry
         out[IN_PALETTE_RAISE_ENABLED] = ctx->palette.raiseToShowEnabled ? 1.0f : 0.0f;
-        out[IN_PALETTE_RAISE_TOGGLED] = ctx->paletteRaiseToggledOut ? 1.0f : 0.0f;
+        out[IN_PALETTE_RAISE_TOGGLED] = (float)ctx->paletteRaiseToggledOut;
         out[IN_PALETTE_SHOWN_BY_RAISE] = ctx->paletteShownByRaiseOut ? 1.0f : 0.0f;
         out[IN_PALETTE_LEFT_HAND_HINT] = ctx->paletteLeftHandHintOut ? 1.0f : 0.0f;
         out[IN_PALETTE_NEAR_RAY] = ctx->paletteNearRayActive ? 1.0f : 0.0f;
+        out[IN_PALETTE_UNTRACKED_TOAST] = ctx->paletteUntrackedToastOut ? 1.0f : 0.0f;
+        out[IN_SCREEN_CENTER_ELEV_TENTHS] = roundf(ctx->danmaku.drawnScreenCenterElevDeg * 10.0f);
         ctx->paletteRaiseToggledOut = 0;
         ctx->paletteShownByRaiseOut = 0;
         ctx->paletteLeftHandHintOut = 0;
+        ctx->paletteUntrackedToastOut = 0;
         ctx->dmZoneOut.saved = 0;
         ctx->dmZoneOut.undone = 0;
         ctx->paletteClickState = 0;

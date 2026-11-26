@@ -87,6 +87,45 @@ public final class ScreenReadout {
         return (float)Math.toDegrees(2.0 * Math.atan2(flatWidthM * 0.5, distM));
     }
 
+    /**
+     * F4: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
+     * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
+     * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
+     * against either distance [DIST_MIN_M..DIST_MAX_M] or angular size [FOV_MIN_DEG..FOV_MAX_DEG]
+     * in the direction of movement.
+     */
+    public static boolean applyDistanceKeepingPhysicalWidth(
+            float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
+        float fov0 = clampFov(curFovDeg);
+        float d0 = clampDist(curDistM);
+        float physW = flatWidthMeters(fov0, d0);
+        float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(FOV_MAX_DEG * 0.5))));
+        float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(FOV_MIN_DEG * 0.5))));
+        float lo = Math.max(DIST_MIN_M, minDistForMaxFov);
+        float hi = Math.min(DIST_MAX_M, maxDistForMinFov);
+        if (lo > hi) {
+            lo = d0;
+            hi = d0;
+        }
+        boolean hitLimit = false;
+        float dNew = targetDistM;
+        if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-5f) {
+            dNew = lo;
+            hitLimit = true;
+        } else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-5f) {
+            dNew = hi;
+            hitLimit = true;
+        } else {
+            dNew = Math.max(lo, Math.min(hi, dNew));
+        }
+        float fovNew = clampFov(fovDegFromFlatWidth(physW, dNew));
+        if (outFovAndDist != null && outFovAndDist.length >= 2) {
+            outFovAndDist[0] = fovNew;
+            outFovAndDist[1] = dNew;
+        }
+        return hitLimit;
+    }
+
     /** Equivalent 16:9 diagonal inches per ux-spec.md §6.12. */
     public static int diagonalInches(float fovDeg, float distM) {
         float widthM = flatWidthMeters(fovDeg, distM);
@@ -383,21 +422,20 @@ public final class ScreenReadout {
                     new float[] { 0.0f },
                     new String[] { Math.round(maxW) + "°" });
         }
-        // T4 (ux-spec L1459): CROSS ticks are S+8 / S+20 / max only; S+40 applies to ABOVE / BELOW only.
-        float[] posBuf = new float[3];
-        String[] lblBuf = new String[3];
+        // T4 / F3: CROSS ticks are S+8 / S+20 / max; ABOVE / BELOW include S+20 (F3 default) and S+40.
+        float[] posBuf = new float[4];
+        String[] lblBuf = new String[4];
         int n = 0;
         posBuf[n] = 0.0f;
         lblBuf[n] = Math.round(minW) + "°";
         n++;
-        if (effPos == DANMAKU_POS_CROSS) {
-            float w20 = screenFovDeg + 20.0f;
-            if (w20 > minW + 0.5f && w20 < maxW - 0.5f) {
-                posBuf[n] = (w20 - minW) / span;
-                lblBuf[n] = Math.round(w20) + "°";
-                n++;
-            }
-        } else {
+        float w20 = screenFovDeg + 20.0f;
+        if (w20 > minW + 0.5f && w20 < maxW - 0.5f) {
+            posBuf[n] = (w20 - minW) / span;
+            lblBuf[n] = Math.round(w20) + "°";
+            n++;
+        }
+        if (effPos != DANMAKU_POS_CROSS) {
             float w40 = screenFovDeg + 40.0f;
             if (w40 > minW + 0.5f && w40 < maxW - 0.5f) {
                 posBuf[n] = (w40 - minW) / span;

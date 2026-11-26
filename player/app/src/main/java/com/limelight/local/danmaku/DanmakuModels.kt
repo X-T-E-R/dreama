@@ -55,11 +55,11 @@ enum class DanmakuPosition(val nativeCode: Int) {
     companion object {
         @JvmStatic
         fun fromOrdinal(ord: Int): DanmakuPosition =
-            entries.getOrElse(ord) { CROSS }
+            entries.getOrElse(ord) { ABOVE }
 
         @JvmStatic
         fun fromNativeCode(code: Int): DanmakuPosition =
-            entries.firstOrNull { it.nativeCode == code } ?: CROSS
+            entries.firstOrNull { it.nativeCode == code } ?: ABOVE
     }
 }
 
@@ -148,8 +148,8 @@ data class DanmakuSettings(
     val floatFixedSteps: Int = 0,
     val depthLayer: DepthLayerLevel = DepthLayerLevel.MEDIUM,
     val floatPct: Int = DEFAULT_FLOAT_PCT,
-    val position: DanmakuPosition = DanmakuPosition.CROSS,
-    val overhangDeg: Float = DEFAULT_CROSS_OVERHANG_DEG,
+    val position: DanmakuPosition = DanmakuPosition.ABOVE,
+    val overhangDeg: Float = DEFAULT_STRIP_OVERHANG_DEG,
     val gapDeg: Float = DEFAULT_STRIP_GAP_DEG,
     val rows: Int = DEFAULT_STRIP_ROWS,
     val backingMode: DanmakuBackingMode = DanmakuBackingMode.AUTO,
@@ -198,7 +198,7 @@ data class DanmakuSettings(
         const val FONT_DEG_LARGE = 1.7f
         const val DEFAULT_FLOAT_PCT = 35
         const val DEFAULT_CROSS_OVERHANG_DEG = 10.0f
-        const val DEFAULT_STRIP_OVERHANG_DEG = 4.0f
+        const val DEFAULT_STRIP_OVERHANG_DEG = 10.0f
         const val DEFAULT_STRIP_GAP_DEG = 1.0f
         const val DEFAULT_STRIP_ROWS = 3
 
@@ -603,7 +603,7 @@ object DanmakuDepthMath {
         roomMaxWidthDeg: Float = 60.0f,
         area: DanmakuArea = DanmakuArea.HALF,
         fontDeg: Float = DanmakuSettings.FONT_DEG_MEDIUM,
-        requestedOverhangDeg: Float = DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG,
+        requestedOverhangDeg: Float = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
         requestedGapDeg: Float = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
         requestedRows: Int = DanmakuSettings.DEFAULT_STRIP_ROWS,
     ): DanmakuZoneLayout {
@@ -611,8 +611,10 @@ object DanmakuDepthMath {
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
         val fDeg = if (fontDeg > 0.5f) fontDeg else 1.4f
         val pitch = fDeg * 1.3f
-        // A2 (§6.13): All zone elevation limits are measured relative to the screen centre.
-        @Suppress("UNUSED_VARIABLE") val ignoredElev = screenCenterElevDeg
+        // F3: Zone top/bot stay screen-relative while world elevation limits (+24 / -23 deg) shift by screenCenterElevDeg.
+        val elev = screenCenterElevDeg.coerceIn(-60.0f, 60.0f)
+        val maxTopRel = ABOVE_MAX_TOP_DEG - elev
+        val minBotRel = BELOW_MIN_BOT_DEG - elev
         val picTop = vFov * 0.5f
         val picBot = -vFov * 0.5f
 
@@ -646,18 +648,22 @@ object DanmakuDepthMath {
             var g = reqGap.coerceIn(ABOVE_MIN_GAP_DEG, STRIP_MAX_GAP_DEG)
             var h = stripHeightDeg(r, fDeg)
             var top = picTop + g + h
-            if (top > ABOVE_MAX_TOP_DEG + 1e-3f) {
+            if (top > maxTopRel + 1e-3f) {
                 mask = mask or XrShared.DANMAKU_CLAMP_TOP_LIMIT
                 if (r > 2) {
                     r = 2; h = stripHeightDeg(r, fDeg); top = picTop + g + h
                 }
-                if (top > ABOVE_MAX_TOP_DEG + 1e-3f) {
-                    g = (ABOVE_MAX_TOP_DEG - picTop - h).coerceIn(ABOVE_MIN_GAP_DEG, g)
+                if (top > maxTopRel + 1e-3f && g > 0.0f) {
+                    g = max(0.0f, maxTopRel - picTop - h)
                     top = picTop + g + h
                 }
-                if (top > ABOVE_MAX_TOP_DEG + 1e-3f && r > 1) {
+                if (top > maxTopRel + 1e-3f) {
+                    g = (maxTopRel - picTop - h).coerceIn(ABOVE_MIN_GAP_DEG, g)
+                    top = picTop + g + h
+                }
+                if (top > maxTopRel + 1e-3f && r > 1) {
                     r = 1; h = stripHeightDeg(r, fDeg)
-                    g = (ABOVE_MAX_TOP_DEG - picTop - h).coerceIn(ABOVE_MIN_GAP_DEG, g)
+                    g = (maxTopRel - picTop - h).coerceIn(ABOVE_MIN_GAP_DEG, g)
                 }
             }
             val bot = picTop + g
@@ -670,6 +676,45 @@ object DanmakuDepthMath {
                 top = top, bot = bot, gap = g, rows = r, tracks = r,
                 feather = CROSS_FEATHER_DEG, mask = mask,
                 overlapTop = 0f, overlapBot = overlapBot,
+                sFov = sFov, canCurve = canCurve,
+            )
+        }
+
+        fun resolveBelow(reqOvh: Float, reqGap: Float, reqR: Int, initialMask: Int): DanmakuZoneLayout {
+            var mask = initialMask
+            val reqW = sFov + 2.0f * reqOvh.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
+            val w = reqW.coerceIn(minStripW, maxStripW)
+            if (w < reqW - 0.1f) {
+                mask = mask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
+                else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
+            }
+            var r = reqR.coerceIn(1, 5)
+            var g = reqGap.coerceIn(BELOW_MIN_GAP_DEG, STRIP_MAX_GAP_DEG)
+            var h = stripHeightDeg(r, fDeg)
+            var bot = picBot - g - h
+            if (bot < minBotRel - 1e-3f) {
+                mask = mask or XrShared.DANMAKU_CLAMP_BOT_LIMIT
+                if (r > 2) {
+                    r = 2; h = stripHeightDeg(r, fDeg); bot = picBot - g - h
+                }
+                if (bot < minBotRel - 1e-3f) {
+                    g = (picBot - minBotRel - h).coerceIn(BELOW_MIN_GAP_DEG, g)
+                    bot = picBot - g - h
+                }
+                if (bot < minBotRel - 1e-3f && r > 1) {
+                    r = 1; h = stripHeightDeg(r, fDeg)
+                    g = (picBot - minBotRel - h).coerceIn(BELOW_MIN_GAP_DEG, g)
+                }
+            }
+            val top = picBot - g
+            bot = top - stripHeightDeg(r, fDeg)
+            val e = (w - sFov) * 0.5f
+            return finalizeZone(
+                effectivePos = DanmakuPosition.BELOW,
+                w = w, e = e, minW = minStripW, maxW = maxStripW,
+                top = top, bot = bot, gap = g, rows = r, tracks = r,
+                feather = CROSS_FEATHER_DEG, mask = mask,
+                overlapTop = 0f, overlapBot = 0f,
                 sFov = sFov, canCurve = canCurve,
             )
         }
@@ -711,49 +756,31 @@ object DanmakuDepthMath {
                     sFov = sFov, canCurve = canCurve,
                 )
             }
-            DanmakuPosition.ABOVE -> resolveAbove(requestedOverhangDeg, requestedGapDeg, requestedRows, clampMask)
+            DanmakuPosition.ABOVE -> {
+                val minNeededBelow = stripHeightDeg(1, fDeg) + BELOW_MIN_GAP_DEG
+                val minGapAbove = if (requestedGapDeg < BELOW_MIN_GAP_DEG) {
+                    requestedGapDeg.coerceIn(ABOVE_MIN_GAP_DEG, BELOW_MIN_GAP_DEG)
+                } else {
+                    BELOW_MIN_GAP_DEG
+                }
+                val minNeededAbove = stripHeightDeg(1, fDeg) + minGapAbove
+                val availAbove = maxTopRel - picTop
+                val availBelow = picBot - minBotRel
+                if (availAbove < minNeededAbove - 1e-3f && availBelow >= minNeededBelow - 1e-3f) {
+                    val fbMask = clampMask or XrShared.DANMAKU_CLAMP_FALLBACK_BELOW or XrShared.DANMAKU_CLAMP_TOP_LIMIT
+                    resolveBelow(requestedOverhangDeg, DanmakuSettings.DEFAULT_STRIP_GAP_DEG, requestedRows, fbMask)
+                } else {
+                    resolveAbove(requestedOverhangDeg, requestedGapDeg, requestedRows, clampMask)
+                }
+            }
             DanmakuPosition.BELOW -> {
                 val minNeeded = stripHeightDeg(1, fDeg) + BELOW_MIN_GAP_DEG
-                val availBelow = picBot - BELOW_MIN_BOT_DEG
+                val availBelow = picBot - minBotRel
                 if (availBelow < minNeeded - 1e-3f) {
                     val fbMask = clampMask or XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE or XrShared.DANMAKU_CLAMP_BOT_LIMIT
                     resolveAbove(requestedOverhangDeg, DanmakuSettings.DEFAULT_STRIP_GAP_DEG, requestedRows, fbMask)
                 } else {
-                    val reqW = sFov + 2.0f * requestedOverhangDeg.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
-                    val w = reqW.coerceIn(minStripW, maxStripW)
-                    if (w < reqW - 0.1f) {
-                        clampMask = clampMask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
-                        else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
-                    }
-                    var r = requestedRows.coerceIn(1, 5)
-                    var g = requestedGapDeg.coerceIn(BELOW_MIN_GAP_DEG, STRIP_MAX_GAP_DEG)
-                    var h = stripHeightDeg(r, fDeg)
-                    var bot = picBot - g - h
-                    if (bot < BELOW_MIN_BOT_DEG - 1e-3f) {
-                        clampMask = clampMask or XrShared.DANMAKU_CLAMP_BOT_LIMIT
-                        if (r > 2) {
-                            r = 2; h = stripHeightDeg(r, fDeg); bot = picBot - g - h
-                        }
-                        if (bot < BELOW_MIN_BOT_DEG - 1e-3f) {
-                            g = (picBot - BELOW_MIN_BOT_DEG - h).coerceIn(BELOW_MIN_GAP_DEG, g)
-                            bot = picBot - g - h
-                        }
-                        if (bot < BELOW_MIN_BOT_DEG - 1e-3f && r > 1) {
-                            r = 1; h = stripHeightDeg(r, fDeg)
-                            g = (picBot - BELOW_MIN_BOT_DEG - h).coerceIn(BELOW_MIN_GAP_DEG, g)
-                        }
-                    }
-                    val top = picBot - g
-                    bot = top - stripHeightDeg(r, fDeg)
-                    val e = (w - sFov) * 0.5f
-                    finalizeZone(
-                        effectivePos = DanmakuPosition.BELOW,
-                        w = w, e = e, minW = minStripW, maxW = maxStripW,
-                        top = top, bot = bot, gap = g, rows = r, tracks = r,
-                        feather = CROSS_FEATHER_DEG, mask = clampMask,
-                        overlapTop = 0f, overlapBot = 0f,
-                        sFov = sFov, canCurve = canCurve,
-                    )
+                    resolveBelow(requestedOverhangDeg, requestedGapDeg, requestedRows, clampMask)
                 }
             }
         }

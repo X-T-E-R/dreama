@@ -242,7 +242,8 @@ data class PaletteStrings(
     val dmClampNoCyl: String = "不支持曲面",
     val dmClampRoom: String = "影院墙宽限制",
     val dmClampScreenBig: String = "屏幕太大",
-    val dmBelowFallbackBanner: String = "屏幕太大，下方放不下，暂时放在上方",
+    val dmBelowFallbackBanner: String = "下方空间不足，暂时放在上方",
+    val dmAboveFallbackBanner: String = "上方空间不足，暂时放在下方",
     val subDepthDecoupled: String = "贴着画面 · 自动避开前景 +0.10°",
     val toastFloatReadout: String = "漂浮感 %1\$d%% · 中层 %2\$s m · 画面 %3\$s m",
     val toastFloatReadoutInside: String = "漂浮感 %1\$d%% · 屏内上限 · 中层 %2\$s m",
@@ -290,9 +291,9 @@ data class GlobalPaletteSettings(
     val subtitleCurvatureMode: DanmakuCurvatureMode = DanmakuCurvatureMode.FOLLOW_SCREEN,
     val subtitleCustomCurvaturePct: Int = 0,
     val subtitleDefaultLang: SubtitleDefaultLang = SubtitleDefaultLang.SYSTEM,
-    // G5a §6.13 cross-screen stereoscopic danmaku zone fields
+    // G5a §6.13 / F3 cross-screen & strip danmaku zone fields (default ABOVE, S+20 deg, 3 rows)
     val floatPct: Int = DanmakuSettings.DEFAULT_FLOAT_PCT, // 0..50 step 5
-    val danmakuPosition: DanmakuPosition = DanmakuPosition.CROSS,
+    val danmakuPosition: DanmakuPosition = DanmakuPosition.ABOVE,
     val dmCrossOverhangDeg: Float = DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG,
     val dmAboveOverhangDeg: Float = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
     val dmAboveGapDeg: Float = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
@@ -440,8 +441,9 @@ class PaletteController(
     var localSidecarPermissionNeeded: Boolean = false
     /** T6: true ONLY when `MANAGE_EXTERNAL_STORAGE` is declared in AndroidManifest.xml. */
     var canOpenAllFilesSettings: Boolean = false
-    /** G5a §6.13: current effective display aspect ratio, measured foreground depth, and active direct-drag axis. */
+    /** G5a §6.13 / F3: current effective display aspect ratio, screen center elevation, measured depth, and active direct-drag axis. */
     var videoAspect: Float = 16f / 9f
+    var screenCenterElevDeg: Float = 0.0f
     var contentPhiDeg: Float = 0.0f
     var dmZoneDragAxis: Int = XrShared.DMZONE_AXIS_NONE
     var isOpen: Boolean = false
@@ -474,8 +476,9 @@ class PaletteController(
         private set
     private var subtitleDefaultCaptured: Boolean = false
     private var audioDefaultCaptured: Boolean = false
-    // S4: Latch so LIMIT haptic fires once on entering danmaku width cap instead of every held frame
+    // S4: Latch so LIMIT haptic fires once on entering danmaku width cap or distance FOV limit during drag
     private var dmWidthCapLimitLatched: Boolean = false
+    private var screenDistFovLimitLatched: Boolean = false
 
     /** Effective 3D strength (OFF when AI depth model failed in AUTO mode so UI matches actual flat output). */
     val effectiveStrength: DepthStrength
@@ -547,7 +550,7 @@ class PaletteController(
             requestedPos = global.danmakuPosition,
             screenFovDeg = global.screenFovDeg,
             screenVFovDeg = vFov,
-            screenCenterElevDeg = 0.0f,
+            screenCenterElevDeg = screenCenterElevDeg,
             cylinderSupported = cylinderSupported,
             roomOn = global.environment == PaletteEnvironment.THEATER,
             area = global.danmakuArea,
@@ -569,10 +572,15 @@ class PaletteController(
         )
     }
 
-    /** True when BELOW was requested on a giant screen and temporarily fell back to ABOVE (§6.13). */
+    /** True when BELOW was requested and temporarily fell back to ABOVE (§6.13 / F3). */
     val showDanmakuBelowFallbackBanner: Boolean
         get() = global.danmakuPosition == DanmakuPosition.BELOW &&
             (computeCurrentZoneLayout().clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
+
+    /** True when ABOVE was requested (e.g. screen placed high) and temporarily fell back to BELOW (F3). */
+    val showDanmakuAboveFallbackBanner: Boolean
+        get() = global.danmakuPosition == DanmakuPosition.ABOVE &&
+            (computeCurrentZoneLayout().clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_BELOW) != 0
 
     /** Which Page 1 row on Danmaku tab should highlight during live direct zone drag (§6.13). */
     val dmZoneChangingRow: Int
@@ -600,11 +608,10 @@ class PaletteController(
         dmZoneDragAxis = if (active) axis else XrShared.DMZONE_AXIS_NONE
         if (active) {
             val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
-            // A5/S7: Never overwrite saved BELOW gap/rows during giant-screen BELOW->ABOVE fallback;
-            // rely strictly on native's clampMask rather than re-deriving fallback in Kotlin.
-            val fallbackAbove = (clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
+            // A5/S7/F3: Never overwrite saved gap/rows during either ABOVE <-> BELOW temporary fallback
+            val fallbackActive = (clampMask and (XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE or XrShared.DANMAKU_CLAMP_FALLBACK_BELOW)) != 0
             var updated = global.withActiveDanmakuOverhang(overhangDeg)
-            if (isStrip && !fallbackAbove) {
+            if (isStrip && !fallbackActive) {
                 updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
             }
             global = updated
@@ -621,9 +628,9 @@ class PaletteController(
     ) {
         dmZoneDragAxis = XrShared.DMZONE_AXIS_NONE
         val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
-        val fallbackAbove = (clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
+        val fallbackActive = (clampMask and (XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE or XrShared.DANMAKU_CLAMP_FALLBACK_BELOW)) != 0
         var updated = global.withActiveDanmakuOverhang(overhangDeg)
-        if (isStrip && !fallbackAbove) {
+        if (isStrip && !fallbackActive) {
             updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
         }
         global = updated
@@ -873,7 +880,7 @@ class PaletteController(
         return if (clamped) "$base · ${strings.dmClampScreenBig}" else base
     }
 
-    /** Slider tick positions for Danmaku Page 1 Row 0 width (`S+8 / S+20 / max` for CROSS; `S+8 / S+40 / max` for strip). */
+    /** Slider tick positions for Danmaku Page 1 Row 0 width (`S+8 / S+20 / max` for CROSS; `S+8 / S+20 / S+40 / max` for strip). */
     fun danmakuWidthTicks(): FloatArray? {
         val pos = global.danmakuPosition
         if (pos == DanmakuPosition.INSIDE) return null
@@ -889,14 +896,19 @@ class PaletteController(
                 floatArrayOf(0f, 1f)
             }
         }
-        // B7 (§6.13): ABOVE / BELOW width ticks at S+8 (min), S+40 (if inside range), and max.
-        val midW = global.screenFovDeg + 40.0f
-        return if (midW > lay.minWidthDeg + 0.5f && midW < lay.maxWidthDeg - 0.5f) {
-            val tMid = ((midW - lay.minWidthDeg) / span).coerceIn(0f, 1f)
-            floatArrayOf(0f, tMid, 1f)
-        } else {
-            floatArrayOf(0f, 1f)
+        // F3: ABOVE / BELOW default width is S+20 deg; keep S+8 (min), S+20 (default), S+40 (if inside range), max.
+        val defW = global.screenFovDeg + 2.0f * DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG
+        val wideW = global.screenFovDeg + 40.0f
+        val ticks = ArrayList<Float>(4)
+        ticks.add(0f)
+        if (defW > lay.minWidthDeg + 0.5f && defW < lay.maxWidthDeg - 0.5f) {
+            ticks.add(((defW - lay.minWidthDeg) / span).coerceIn(0f, 1f))
         }
+        if (wideW > lay.minWidthDeg + 0.5f && wideW < lay.maxWidthDeg - 0.5f) {
+            ticks.add(((wideW - lay.minWidthDeg) / span).coerceIn(0f, 1f))
+        }
+        ticks.add(1f)
+        return ticks.toFloatArray()
     }
 
     /** Slider tick positions for Danmaku Page 1 Row 1 gap (`0°` and `+1.0°` for ABOVE; `+1.0°` for BELOW). */
@@ -983,9 +995,10 @@ class PaletteController(
         XrShared.PALETTE_TAB_DANMAKU -> when {
             danmakuGlUnavailable || danmakuLoadFailed -> false
             page == 0 -> when (row) {
-                0 -> danmakuSupported
-                1, 2 -> danmakuControlsEnabled
-                else -> false // Row 3 is "更多：弹幕区 · 字号 · 屏蔽 ›"
+                0 -> danmakuControlsEnabled // F3: Row 0 = 位置 (上方 / 下方 / 跨屏 / 屏内)
+                1 -> danmakuSupported       // Row 1 = 弹幕开关 (开 / 关) or unsupported banner
+                2 -> danmakuControlsEnabled // Row 2 = 不透明度
+                else -> false               // Row 3 = "更多：弹幕区 · 字号 · 屏蔽 ›"
             }
             page == 1 -> if (!danmakuControlsEnabled) false else when (row) {
                 0 -> global.danmakuPosition != DanmakuPosition.INSIDE
@@ -1039,8 +1052,8 @@ class PaletteController(
         XrShared.PALETTE_TAB_DANMAKU -> when {
             danmakuGlUnavailable || danmakuLoadFailed -> false
             page == 0 -> when (row) {
-                0 -> danmakuSupported && !global.danmakuOn
-                1 -> danmakuControlsEnabled && global.danmakuPosition != DanmakuPosition.CROSS
+                0 -> danmakuControlsEnabled && global.danmakuPosition != DanmakuPosition.ABOVE
+                1 -> danmakuSupported && !global.danmakuOn
                 2 -> danmakuControlsEnabled && global.danmakuOpacityPct != DEFAULT_DANMAKU_OPACITY
                 else -> false
             }
@@ -1320,10 +1333,12 @@ class PaletteController(
         if (!open) {
             hover = PaletteHover.None
             dmWidthCapLimitLatched = false
+            screenDistFovLimitLatched = false
             return PaletteActionResult()
         }
         if (clickState != 2) {
             dmWidthCapLimitLatched = false
+            screenDistFovLimitLatched = false
         }
 
         hover = hitTest(hoverX, hoverY)
@@ -1466,8 +1481,8 @@ class PaletteController(
             }
             XrShared.PALETTE_TAB_DANMAKU -> when (danmakuPage) {
                 0 -> when (row) {
-                    0 -> setDanmakuOn(chipIdx == 0)
-                    1 -> setDanmakuPosition(DanmakuPosition.fromOrdinal(chipIdx))
+                    0 -> setDanmakuPosition(danmakuPositionFromChipIndex(chipIdx))
+                    1 -> setDanmakuOn(chipIdx == 0)
                     else -> PaletteActionResult()
                 }
                 1 -> when (row) {
@@ -1541,15 +1556,15 @@ class PaletteController(
             XrShared.PALETTE_TAB_DANMAKU -> when (danmakuPage) {
                 0 -> when (row) {
                     0 -> {
+                        val cur = danmakuPositionToChipIndex(global.danmakuPosition)
+                        val next = (cur + steps).coerceIn(0, DANMAKU_POS_CHIP_ORDER.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setDanmakuPosition(DANMAKU_POS_CHIP_ORDER[next])
+                    }
+                    1 -> {
                         val wantOn = steps < 0 // Left chip is 开 (0), Right chip is 关 (1)
                         if (wantOn == global.danmakuOn) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
                         else setDanmakuOn(wantOn)
-                    }
-                    1 -> {
-                        val cur = global.danmakuPosition.ordinal
-                        val next = (cur + steps).coerceIn(0, DanmakuPosition.entries.lastIndex)
-                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                        else setDanmakuPosition(DanmakuPosition.entries[next])
                     }
                     2 -> stepDanmakuOpacity(steps)
                     else -> PaletteActionResult()
@@ -1635,7 +1650,7 @@ class PaletteController(
                     1 -> {
                         val raw = ScreenReadout.DIST_MIN_M * (ScreenReadout.DIST_MAX_M / ScreenReadout.DIST_MIN_M).toDouble().pow(frac.toDouble()).toFloat()
                         val snapped = snapDistDetent(raw)
-                        setScreenDist(snapped, hitDetent = isDistDetent(snapped))
+                        setScreenDist(snapped, hitDetent = isDistDetent(snapped), fromDrag = true)
                     }
                     2 -> {
                         val pct = ScreenReadout.quantizeCurvature((frac * 100f).roundToInt())
@@ -1746,8 +1761,8 @@ class PaletteController(
             }
             XrShared.PALETTE_TAB_DANMAKU -> when (danmakuPage) {
                 0 -> when (row) {
-                    0 -> setDanmakuOn(true)
-                    1 -> setDanmakuPosition(DanmakuPosition.CROSS)
+                    0 -> setDanmakuPosition(DanmakuPosition.ABOVE)
+                    1 -> setDanmakuOn(true)
                     2 -> setDanmakuOpacity(DEFAULT_DANMAKU_OPACITY)
                     else -> PaletteActionResult()
                 }
@@ -1932,22 +1947,45 @@ class PaletteController(
 
     private fun stepScreenDist(steps: Int): PaletteActionResult {
         val factor = DIST_LOG_STEP_RATIO.pow(steps.toDouble()).toFloat()
-        val raw = ScreenReadout.clampDist(global.screenDistM * factor)
-        if (abs(raw - global.screenDistM) < 0.005f) {
-            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-        }
-        val snapped = snapDistDetent(raw)
-        return setScreenDist(snapped, hitDetent = isDistDetent(snapped))
+        val raw = global.screenDistM * factor
+        val snapped = if (raw in ScreenReadout.DIST_MIN_M..ScreenReadout.DIST_MAX_M) snapDistDetent(raw) else raw
+        return setScreenDist(snapped, hitDetent = isDistDetent(snapped), fromDrag = false)
     }
 
-    private fun setScreenDist(distM: Float, hitDetent: Boolean): PaletteActionResult {
-        val clamped = ScreenReadout.clampDist(distM)
-        if (abs(clamped - global.screenDistM) < 0.005f) return PaletteActionResult()
-        global = global.copy(screenDistM = clamped)
+    /** F4: Distance slider keeps physical screen width constant, deriving new FOV and clamping at FOV/dist limits. */
+    private fun setScreenDist(distM: Float, hitDetent: Boolean, fromDrag: Boolean = false): PaletteActionResult {
+        val out = FloatArray(2)
+        val hitLimit = ScreenReadout.applyDistanceKeepingPhysicalWidth(
+            global.screenFovDeg, global.screenDistM, distM, out,
+        )
+        val nextFov = out[0]
+        val nextDist = out[1]
+        val moved = abs(nextDist - global.screenDistM) >= 0.005f || abs(nextFov - global.screenFovDeg) >= 0.05f
+        if (!moved) {
+            if (hitLimit) {
+                if (!fromDrag || !screenDistFovLimitLatched) {
+                    if (fromDrag) screenDistFovLimitLatched = true
+                    return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                }
+            }
+            return PaletteActionResult()
+        }
+        if (!hitLimit) {
+            screenDistFovLimitLatched = false
+        }
+        global = global.copy(screenFovDeg = nextFov, screenDistM = nextDist)
+        val haptic = when {
+            hitLimit && (!fromDrag || !screenDistFovLimitLatched) -> {
+                if (fromDrag) screenDistFovLimitLatched = true
+                XrShared.PALETTE_HAPTIC_LIMIT
+            }
+            hitDetent && !hitLimit -> XrShared.PALETTE_HAPTIC_DETENT
+            else -> XrShared.PALETTE_HAPTIC_TICK
+        }
         return PaletteActionResult(
             changed = true,
             screenChanged = true,
-            hapticKind = if (hitDetent) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
+            hapticKind = haptic,
             saveGlobalSettings = true,
         )
     }
@@ -2082,7 +2120,10 @@ class PaletteController(
         val effW = global.screenFovDeg + 2f * clamped
         val hitDetent = abs(clamped - minE) < 0.1f
             || (pos == DanmakuPosition.CROSS && abs(clamped - DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG) < 0.1f)
-            || (pos != DanmakuPosition.CROSS && abs(clamped - 20.0f) < 0.1f && effW <= lay.maxWidthDeg + 0.5f)
+            || (pos != DanmakuPosition.CROSS
+                && (abs(clamped - DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG) < 0.1f
+                    || abs(clamped - 20.0f) < 0.1f)
+                && effW <= lay.maxWidthDeg + 0.5f)
             || abs(effW - lay.maxWidthDeg) < 0.5f
         return PaletteActionResult(
             changed = true,
@@ -2480,6 +2521,7 @@ class PaletteController(
                 mixInt(global.danmakuSpeed.ordinal)
                 mixInt(global.danmakuBlockMask)
                 mixInt(global.screenFovDeg.roundToInt())
+                mixInt((screenCenterElevDeg * 10f).roundToInt())
                 mixInt(global.environment.ordinal)
                 mixInt((videoAspect * 100f).roundToInt())
                 mixInt(dmZoneDragAxis)
@@ -2534,8 +2576,8 @@ class PaletteController(
             RowControlKind.NONE
         } else when (page) {
             0 -> when (row) {
-                0 -> if (danmakuSupported) RowControlKind.CHIPS else RowControlKind.NONE
-                1 -> RowControlKind.CHIPS
+                0 -> RowControlKind.CHIPS
+                1 -> if (danmakuSupported) RowControlKind.CHIPS else RowControlKind.NONE
                 2 -> RowControlKind.SLIDER
                 else -> RowControlKind.NONE
             }
@@ -2584,8 +2626,8 @@ class PaletteController(
         XrShared.PALETTE_TAB_SCREEN -> if (row == 3) 4 else 0
         XrShared.PALETTE_TAB_DANMAKU -> when (page) {
             0 -> when (row) {
-                0 -> if (danmakuSupported) 2 else 0
-                1 -> 4 // 跨屏 / 上方 / 下方 / 屏内
+                0 -> 4 // F3: 上方 / 下方 / 跨屏 / 屏内
+                1 -> if (danmakuSupported) 2 else 0
                 else -> 0
             }
             1 -> if (row == 1 && (global.danmakuPosition == DanmakuPosition.CROSS || global.danmakuPosition == DanmakuPosition.INSIDE)) 3 else 0
@@ -2615,6 +2657,23 @@ class PaletteController(
         const val DEFAULT_DIST_M = 3.0f
         const val FULL_SBS_MIN_RATIO = 2.60f
         const val FULL_OU_MAX_RATIO = 1.25f
+
+        /** F3: Danmaku tab Row 0 chip order: 上方 / 下方 / 跨屏 / 屏内. */
+        @JvmField
+        val DANMAKU_POS_CHIP_ORDER: Array<DanmakuPosition> = arrayOf(
+            DanmakuPosition.ABOVE,
+            DanmakuPosition.BELOW,
+            DanmakuPosition.CROSS,
+            DanmakuPosition.INSIDE,
+        )
+
+        @JvmStatic
+        fun danmakuPositionFromChipIndex(chipIdx: Int): DanmakuPosition =
+            DANMAKU_POS_CHIP_ORDER.getOrElse(chipIdx) { DanmakuPosition.ABOVE }
+
+        @JvmStatic
+        fun danmakuPositionToChipIndex(pos: DanmakuPosition): Int =
+            DANMAKU_POS_CHIP_ORDER.indexOf(pos).takeIf { it >= 0 } ?: 0
 
         /** Effective per-eye display aspect (width / height), matching native paletteVideoHeightOverWidth. */
         @JvmStatic
@@ -2725,85 +2784,3 @@ data class StereoRenderParams(
     val depthLocal: Float,
     val sourceFormat: StereoSourceFormat,
 )
-
-/**
- * Pure-Kotlin state tracker for §6.3 raise-to-show first-time hints and the 20 s tired-hand pin hint.
- * Keeps all session-scoped timing logic deterministically testable on JVM without Android clocks.
- */
-class PaletteHintTracker {
-    private var handHoldStartMs: Long = -1L
-    private var editedDuringHandHold: Boolean = false
-    private var tiredHandHintShownThisSession: Boolean = false
-    private var barSeenVisibleThisSession: Boolean = false
-    private var introCheckedThisSession: Boolean = false
-
-    @Synchronized
-    fun resetForNewVideo() {
-        handHoldStartMs = -1L
-        editedDuringHandHold = false
-        tiredHandHintShownThisSession = false
-        barSeenVisibleThisSession = false
-        introCheckedThisSession = false
-    }
-
-    /**
-     * Called on each control-bar visibility tick: returns true ONCE per install right after
-     * the control bar first fades out during normal playback (§6.3, §6.7: never while bar is visible).
-     */
-    @Synchronized
-    fun onBarVisibilityTick(barVisible: Boolean, playing: Boolean, store: com.limelight.local.stream.PrefsStore): Boolean {
-        if (barVisible) {
-            barSeenVisibleThisSession = true
-            return false
-        }
-        if (playing && barSeenVisibleThisSession && !introCheckedThisSession) {
-            introCheckedThisSession = true
-            return PaletteStore.consumeRaiseIntroHint(store)
-        }
-        return false
-    }
-
-    /** Updates continuous hand-mounted hold tracking; returns true if the 20 s tired-hand hint should fire now. */
-    @Synchronized
-    fun onPaletteState(open: Boolean, pinned: Boolean, editedNow: Boolean, nowMs: Long): Boolean {
-        if (!open || pinned) {
-            handHoldStartMs = -1L
-            editedDuringHandHold = false
-            return false
-        }
-        if (handHoldStartMs < 0L) {
-            handHoldStartMs = nowMs
-            editedDuringHandHold = false
-        }
-        if (editedNow) {
-            editedDuringHandHold = true
-        }
-        return checkTiredHandDue(open, pinned, nowMs)
-    }
-
-    /** Returns remaining ms until the 20 s tired-hand hint is due, or -1 if not currently armed. */
-    @Synchronized
-    fun remainingTiredHandDelayMs(nowMs: Long): Long {
-        if (tiredHandHintShownThisSession || handHoldStartMs < 0L || !editedDuringHandHold) {
-            return -1L
-        }
-        return (TIRED_HAND_THRESHOLD_MS - (nowMs - handHoldStartMs)).coerceAtLeast(0L)
-    }
-
-    /** Checks whether the 20 s tired-hand hint has reached its threshold and marks it shown for this session. */
-    @Synchronized
-    fun checkTiredHandDue(open: Boolean, pinned: Boolean, nowMs: Long): Boolean {
-        if (tiredHandHintShownThisSession || !open || pinned || handHoldStartMs < 0L || !editedDuringHandHold) {
-            return false
-        }
-        if (nowMs - handHoldStartMs >= TIRED_HAND_THRESHOLD_MS) {
-            tiredHandHintShownThisSession = true
-            return true
-        }
-        return false
-    }
-
-    companion object {
-        const val TIRED_HAND_THRESHOLD_MS = 20_000L
-    }
-}

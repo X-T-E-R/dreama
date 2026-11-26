@@ -582,7 +582,7 @@ class DanmakuEngineAndFetcherTest {
         val engine = DanmakuEngine(clock)
         engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
 
-        engine.updateSettings(DanmakuSettings(area = DanmakuArea.FULL, sizeTier = TextSizeTier.MEDIUM))
+        engine.updateSettings(DanmakuSettings(position = DanmakuPosition.CROSS, area = DanmakuArea.FULL, sizeTier = TextSizeTier.MEDIUM))
         val full = engine.computeLayoutMetrics()
         // B6a: 50 deg 16:9 exact vertical FOV = 2*atan(tan(25 deg)*9/16) = 29.393 deg -> 12 FULL tracks
         assertEquals(29.393f, full.screenVFovDeg, 0.02f)
@@ -591,18 +591,18 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(0.0f, full.topSkipDeg, 1e-4f)
         assertEquals(full.screenVFovDeg - 6.5f, full.areaBottomDeg, 1e-3f)
 
-        engine.updateSettings(DanmakuSettings(area = DanmakuArea.HALF, sizeTier = TextSizeTier.MEDIUM))
+        engine.updateSettings(DanmakuSettings(position = DanmakuPosition.CROSS, area = DanmakuArea.HALF, sizeTier = TextSizeTier.MEDIUM))
         val half = engine.computeLayoutMetrics()
         assertEquals(7, half.scrollTrackCount)
         assertEquals(0.50f, half.areaBotFrac, 1e-3f)
 
-        engine.updateSettings(DanmakuSettings(area = DanmakuArea.QUARTER, sizeTier = TextSizeTier.MEDIUM))
+        engine.updateSettings(DanmakuSettings(position = DanmakuPosition.CROSS, area = DanmakuArea.QUARTER, sizeTier = TextSizeTier.MEDIUM))
         val quarter = engine.computeLayoutMetrics()
         assertEquals(3, quarter.scrollTrackCount)
         assertEquals(0.25f, quarter.areaBotFrac, 1e-3f)
 
         engine.updateScreenContext(80.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
-        engine.updateSettings(DanmakuSettings(area = DanmakuArea.FULL, speed = DanmakuSpeed.FAST))
+        engine.updateSettings(DanmakuSettings(position = DanmakuPosition.CROSS, area = DanmakuArea.FULL, speed = DanmakuSpeed.FAST))
         val giant = engine.computeLayoutMetrics()
         // B6a: 80 deg 16:9 exact V = 50.534 deg -> topSkipDeg = 50.534/2 - 18 = 7.267 deg
         assertEquals(50.534f, giant.screenVFovDeg, 0.02f)
@@ -776,7 +776,7 @@ class DanmakuEngineAndFetcherTest {
             val clock = VirtualClock(0L)
             val engine = DanmakuEngine(clock)
             engine.updateScreenContext(55.0f, 16.0f / 9.0f, 3.0f, stereoActive = true, StereoSourceFormat.AUTO, 0.35f)
-            engine.updateSettings(DanmakuSettings(area = DanmakuArea.FULL, density = DanmakuDensity.DENSE))
+            engine.updateSettings(DanmakuSettings(position = DanmakuPosition.CROSS, area = DanmakuArea.FULL, density = DanmakuDensity.DENSE))
             val items = (1..30).map { i ->
                 DanmakuRawItem(id = i.toLong(), timeMs = i * 80L, text = "弹幕#$i", mode = DanmakuMode.SCROLL)
             }
@@ -1276,8 +1276,8 @@ class DanmakuEngineAndFetcherTest {
     }
 
     @Test
-    fun a2ZoneElevationLimitsRelativeToScreenCentreMatchC() {
-        // S10 A2: Load the exact same shared golden table verified by C (test_overlay.c)
+    fun a2ZoneElevationLimitsAtHorizonAndF3BidirectionalFallbackMatchC() {
+        // S10 A2 + F3: Load the exact same shared golden table verified by C (test_overlay.c)
         val stream = javaClass.classLoader!!.getResourceAsStream("a2_zone_expected.csv")
         assertNotNull("Shared a2_zone_expected.csv fixture must exist on test classpath", stream)
         val lines = stream!!.bufferedReader().use { it.readLines() }
@@ -1285,7 +1285,6 @@ class DanmakuEngineAndFetcherTest {
             .filter { it.isNotEmpty() && !it.startsWith("#") }
         assertEquals(4, lines.size)
 
-        val elevs = floatArrayOf(0.0f, 10.0f, 30.0f, -10.0f)
         fun posFromCode(code: Int): DanmakuPosition = when (code) {
             1 -> DanmakuPosition.ABOVE
             2 -> DanmakuPosition.BELOW
@@ -1316,29 +1315,76 @@ class DanmakuEngineAndFetcherTest {
             val expWidth = cols[12].toFloat()
             val expClamp = cols[13].toInt()
 
-            for (elev in elevs) {
-                val lay = DanmakuDepthMath.resolveZoneLayout(
-                    requestedPos = pos,
-                    screenFovDeg = s,
-                    screenVFovDeg = v,
-                    screenCenterElevDeg = elev,
-                    cylinderSupported = true,
-                    roomOn = false,
-                    roomMaxWidthDeg = 0.0f,
-                    area = area,
-                    fontDeg = font,
-                    requestedOverhangDeg = reqOvh,
-                    requestedGapDeg = reqGap,
-                    requestedRows = reqRows,
-                )
-                assertEquals("pos=$pos elev=$elev effectivePos", expEffPos, lay.effectivePos)
-                assertEquals("pos=$pos elev=$elev topElevDeg", expTop, lay.topElevDeg, 1e-3f)
-                assertEquals("pos=$pos elev=$elev botElevDeg", expBot, lay.botElevDeg, 1e-3f)
-                assertEquals("pos=$pos elev=$elev trackCount", expTracks, lay.trackCount)
-                assertEquals("pos=$pos elev=$elev widthDeg", expWidth, lay.widthDeg, 1e-3f)
-                assertEquals("pos=$pos elev=$elev clampMask", expClamp, lay.clampMask)
-            }
+            val lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = pos,
+                screenFovDeg = s,
+                screenVFovDeg = v,
+                screenCenterElevDeg = 0.0f,
+                cylinderSupported = true,
+                roomOn = false,
+                roomMaxWidthDeg = 0.0f,
+                area = area,
+                fontDeg = font,
+                requestedOverhangDeg = reqOvh,
+                requestedGapDeg = reqGap,
+                requestedRows = reqRows,
+            )
+            assertEquals("pos=$pos effectivePos", expEffPos, lay.effectivePos)
+            assertEquals("pos=$pos topElevDeg", expTop, lay.topElevDeg, 1e-3f)
+            assertEquals("pos=$pos botElevDeg", expBot, lay.botElevDeg, 1e-3f)
+            assertEquals("pos=$pos trackCount", expTracks, lay.trackCount)
+            assertEquals("pos=$pos widthDeg", expWidth, lay.widthDeg, 1e-3f)
+            assertEquals("pos=$pos clampMask", expClamp, lay.clampMask)
         }
+
+        // F3 defaults: ABOVE, 3 rows, width S+20 deg (overhang=10 deg), gap +1.0 deg
+        val defSettings = DanmakuSettings()
+        assertEquals(DanmakuPosition.ABOVE, defSettings.position)
+        assertEquals(10.0f, defSettings.overhangDeg, 1e-4f)
+        assertEquals(1.0f, defSettings.gapDeg, 1e-4f)
+        assertEquals(3, defSettings.rows)
+
+        // F3 high screen (+10 deg) -> ABOVE automatically falls back to BELOW (matches C test_overlay.c!)
+        val highFallback = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.ABOVE,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = 10.0f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+        )
+        assertEquals(DanmakuPosition.BELOW, highFallback.effectivePos)
+        assertTrue((highFallback.clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_BELOW) != 0)
+        assertTrue((highFallback.clampMask and XrShared.DANMAKU_CLAMP_TOP_LIMIT) != 0)
+        assertEquals(-15.0625f, highFallback.topElevDeg, 1e-3f)
+        assertEquals(-21.0225f, highFallback.botElevDeg, 1e-3f)
+
+        // F3 low screen (-10 deg) -> BELOW automatically falls back to ABOVE (matches C test_overlay.c!)
+        val lowFallback = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.BELOW,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = -10.0f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+        )
+        assertEquals(DanmakuPosition.ABOVE, lowFallback.effectivePos)
+        assertTrue((lowFallback.clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0)
+        assertTrue((lowFallback.clampMask and XrShared.DANMAKU_CLAMP_BOT_LIMIT) != 0)
+        assertEquals(21.0225f, lowFallback.topElevDeg, 1e-3f)
+        assertEquals(15.0625f, lowFallback.botElevDeg, 1e-3f)
     }
 
     @Test

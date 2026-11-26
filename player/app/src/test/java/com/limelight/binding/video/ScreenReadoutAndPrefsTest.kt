@@ -305,6 +305,35 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_PALETTE_RAISE_TOGGLED + 1, XrShared.IN_PALETTE_SHOWN_BY_RAISE)
         assertEquals(XrShared.IN_PALETTE_SHOWN_BY_RAISE + 1, XrShared.IN_PALETTE_LEFT_HAND_HINT)
         assertEquals(XrShared.IN_PALETTE_LEFT_HAND_HINT + 1, XrShared.IN_PALETTE_NEAR_RAY)
-        assertEquals(XrShared.IN_PALETTE_NEAR_RAY + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_PALETTE_NEAR_RAY + 1, XrShared.IN_PALETTE_UNTRACKED_TOAST)
+        assertEquals(XrShared.IN_PALETTE_UNTRACKED_TOAST + 1, XrShared.IN_SCREEN_CENTER_ELEV_TENTHS)
+        assertEquals(XrShared.IN_SCREEN_CENTER_ELEV_TENTHS + 1, XrShared.IN_SLOTS)
+    }
+
+    @Test
+    fun f4ApplyDistanceKeepingPhysicalWidthPreservesWidthAndStopsAtFovLimits() {
+        // Increasing distance from 3.0 -> 4.0 m shrinks FOV while keeping 2*D*tan(fov/2) constant
+        val origHalfW = 3.0 * kotlin.math.tan(Math.toRadians(60.0 * 0.5))
+        val out = FloatArray(2)
+        val hitLimit = ScreenReadout.applyDistanceKeepingPhysicalWidth(60f, 3.0f, 4.0f, out)
+        assertFalse(hitLimit)
+        assertEquals(4.0f, out[1], 1e-4f)
+        assertTrue(out[0] < 60f)
+        val newHalfW = out[1] * kotlin.math.tan(Math.toRadians(out[0] * 0.5))
+        assertEquals(origHalfW, newHalfW, 1e-3)
+
+        // Pushing far past 30 deg min FOV stops at exact D_max = halfW / tan(15 deg) with hitLimit = true
+        val hitMinFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 2.0f, 8.0f, out)
+        assertTrue(hitMinFov)
+        assertEquals(ScreenReadout.FOV_MIN_DEG, out[0], 1e-3f)
+        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(15.0))).toFloat()
+        assertEquals(expectedMaxD, out[1], 1e-3f)
+
+        // Pulling closer past 90 deg max FOV stops at exact D_min = halfW / tan(45 deg) with hitLimit = true
+        val hitMaxFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(62f, 6.0f, 2.0f, out)
+        assertTrue(hitMaxFov)
+        assertEquals(ScreenReadout.FOV_MAX_DEG, out[0], 1e-3f)
+        val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(31.0))).toFloat()
+        assertEquals(expectedMinD, out[1], 1e-3f)
     }
 }

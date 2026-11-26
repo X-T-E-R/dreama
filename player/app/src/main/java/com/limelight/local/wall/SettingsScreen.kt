@@ -687,9 +687,9 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         ) {
                             SegmentedControl(
                                 options = listOf(
-                                    DanmakuPosition.CROSS to stringResource(R.string.vr_palette_dm_pos_cross),
                                     DanmakuPosition.ABOVE to stringResource(R.string.vr_palette_dm_pos_above),
                                     DanmakuPosition.BELOW to stringResource(R.string.vr_palette_dm_pos_below),
+                                    DanmakuPosition.CROSS to stringResource(R.string.vr_palette_dm_pos_cross),
                                     DanmakuPosition.INSIDE to stringResource(R.string.vr_palette_dm_pos_inside),
                                 ),
                                 selected = paletteGlobal.danmakuPosition,
@@ -1302,16 +1302,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 selected = snapshot.paletteHand,
                                 onSelect = { update { StreamSettingsMapper.setPaletteHand(store, it) } },
                             )
-                        }
-                    }
-                    item("palette-raise-to-show") {
-                        SettingRow(
-                            title = stringResource(R.string.settings_palette_raise_title),
-                            sub = stringResource(R.string.settings_palette_raise_sub),
-                        ) {
-                            WallSwitch(snapshot.paletteRaiseToShow) {
-                                update { StreamSettingsMapper.setPaletteRaiseToShow(store, it) }
-                            }
                         }
                     }
                     if (BuildConfig.DEBUG) {
