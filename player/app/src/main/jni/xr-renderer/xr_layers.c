@@ -421,10 +421,12 @@ static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
         return;
     }
     float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
+    float palW = paletteWidthM(&ctx->palette);
+    float palH = paletteHeightM(&ctx->palette);
     const void* next = fadeNext(ctx, layers, FADE_SLOT_PALETTE, 1, ctx->palettePose.alpha);
     quadLayer(&layers->palette, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
               ctx->paletteSwapchain, PALETTE_TEX_W, PALETTE_TEX_H, view->space,
-              ctx->palettePose.pose, PALETTE_W_M * s, PALETTE_H_M * s);
+              ctx->palettePose.pose, palW * s, palH * s);
     pushLayer(ctx, layers, &layers->palette);
 }
 
@@ -709,8 +711,10 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     int occHoriz = 0;
     if (ctx->palette.open && ctx->palette.pinned && ctx->palettePose.visible
             && ctx->palettePose.alpha > 0.05f) {
-        Vec3 topLocal = { 0.0f, PALETTE_H_M * 0.5f, 0.0f };
-        Vec3 botLocal = { 0.0f, -PALETTE_H_M * 0.5f, 0.0f };
+        float palW = paletteWidthM(&ctx->palette);
+        float palH = paletteHeightM(&ctx->palette);
+        Vec3 topLocal = { 0.0f, palH * 0.5f, 0.0f };
+        Vec3 botLocal = { 0.0f, -palH * 0.5f, 0.0f };
         XrPosef topPose = poseOffset(ctx->palettePose.pose, topLocal);
         XrPosef botPose = poseOffset(ctx->palettePose.pose, botLocal);
         Vec3 toTop = vecSub((Vec3){ topPose.position.x, topPose.position.y, topPose.position.z }, head);
@@ -721,13 +725,15 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         float hTop = sqrtf(toTop.x * toTop.x + toTop.z * toTop.z);
         float hBot = sqrtf(toBot.x * toBot.x + toBot.z * toBot.z);
         if (hTop > 1e-3f && hBot > 1e-3f && scrHoriz > 1e-3f) {
-            occTopElev = atan2f(toTop.y, hTop) * (180.0f / (float)M_PI);
-            occBotElev = atan2f(toBot.y, hBot) * (180.0f / (float)M_PI);
+            float eTop = atan2f(toTop.y, hTop) * (180.0f / (float)M_PI);
+            float eBot = atan2f(toBot.y, hBot) * (180.0f / (float)M_PI);
+            occTopElev = fmaxf(eTop, eBot);
+            occBotElev = fminf(eTop, eBot);
             float scrYaw = atan2f(toScr.x, -toScr.z);
             float palYaw = atan2f(toMid.x, -toMid.z);
             float dYaw = fabsf(palYaw - scrYaw) * (180.0f / (float)M_PI);
             if (dYaw > 180.0f) dYaw = 360.0f - dYaw;
-            float palHalfYawDeg = atan2f(PALETTE_W_M * 0.5f,
+            float palHalfYawDeg = atan2f(palW * 0.5f,
                                          sqrtf(toMid.x * toMid.x + toMid.z * toMid.z) + 1e-3f)
                     * (180.0f / (float)M_PI);
             occHoriz = dYaw <= (curFov * 0.42f + palHalfYawDeg) ? 1 : 0;

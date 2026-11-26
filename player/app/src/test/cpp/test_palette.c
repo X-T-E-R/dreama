@@ -67,74 +67,101 @@ static void testHandMountPoseAndRightHandMirror(void) {
     CHECK_NEAR(pL.position.y,  pR.position.y, 1e-4f);
     CHECK_NEAR(pL.position.z,  pR.position.z, 1e-4f);
 
-    // 1. Identity grip pose:
-    // Bottom edge is 3 cm above the 7 cm tracking ring (+10 cm Y), tilted back 35 deg around +X,
-    // with bottom Z anchored at +halfH*sin(35 deg) so panel centre sits directly above grip origin
-    // (0, +10 cm + 7.5 cm * cos(35 deg), 0) = (0, +16.144 cm, 0) and normal = (0, +sin35, +cos35).
-    float pitchRad = PALETTE_MOUNT_PITCH_DEG * (float)M_PI / 180.0f;
-    float centerUpM = PALETTE_MOUNT_UP_M + (PALETTE_H_M * 0.5f) * cosf(pitchRad);
+    // 1. Identity aim pose (thumb-web / 虎口 plane in OpenXR AIM space):
+    // Bottom edge sits at aim (0, +3.0 cm, +2.0 cm), extending forward. Normal tilts 20 deg
+    // from aim +Y toward +Z: n = (0, cos20, sin20); text-up points forward-up:
+    // u = (0, sin20, -cos20); no roll: r = (1, 0, 0).
+    // Centre = bottom + (H/2) * u = (0, +5.565 cm, -5.048 cm).
+    float tiltRad = PALETTE_MOUNT_TILT_DEG_DEFAULT * (float)M_PI / 180.0f;
+    float bottomYM = PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT * 0.01f;
+    float bottomZM = PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT * 0.01f;
+    float halfH = PALETTE_H_M * 0.5f;
+    float centerYLocal = bottomYM + halfH * sinf(tiltRad);
+    float centerZLocal = bottomZM - halfH * cosf(tiltRad);
     CHECK_NEAR(PALETTE_W_M, 0.20f, 1e-5f);
     CHECK_NEAR(PALETTE_H_M, 0.15f, 1e-5f);
-    CHECK_NEAR(PALETTE_MOUNT_PITCH_DEG, 35.0f, 1e-4f);
-    CHECK_NEAR(pL.position.y, -0.25f + centerUpM, 1e-4f);
-    CHECK_NEAR(pL.position.z, -0.45f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT, 0.0f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT, 3.0f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT, 2.0f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_TILT_DEG_DEFAULT, 20.0f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_SCALE_DEFAULT, 1.0f, 1e-4f);
+    CHECK_NEAR(pL.position.y, -0.25f + centerYLocal, 1e-4f);
+    CHECK_NEAR(pL.position.z, -0.45f + centerZLocal, 1e-4f);
 
-    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
     Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
-    Vec3 nId = quatRotate(pL.orientation, zLocal);
-    CHECK_NEAR(nId.x, 0.0f, 1e-4f);
-    CHECK_NEAR(nId.y, sinf(pitchRad), 1e-4f);
-    CHECK_NEAR(nId.z, cosf(pitchRad), 1e-4f);
-
-    // Verify bottom edge sits exactly 3 cm above 7 cm tracking ring (+10 cm above grip Y)
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    Vec3 rId = quatRotate(pL.orientation, xLocal);
     Vec3 uId = quatRotate(pL.orientation, yLocal);
-    float botY = pL.position.y - (PALETTE_H_M * 0.5f) * uId.y;
-    float botZ = pL.position.z - (PALETTE_H_M * 0.5f) * uId.z;
-    CHECK_NEAR(botY, -0.25f + PALETTE_RING_TOP_M + PALETTE_RING_CLEARANCE_M, 1e-4f);
-    CHECK_NEAR(botZ, -0.45f + (PALETTE_H_M * 0.5f) * sinf(pitchRad), 1e-4f);
+    Vec3 nId = quatRotate(pL.orientation, zLocal);
+    // No roll: right = aim +X for both left and right hands (text reads left-to-right)
+    Vec3 rRight = quatRotate(pR.orientation, xLocal);
+    CHECK_NEAR(rId.x, 1.0f, 1e-4f);
+    CHECK_NEAR(rId.y, 0.0f, 1e-4f);
+    CHECK_NEAR(rId.z, 0.0f, 1e-4f);
+    CHECK_NEAR(rRight.x, 1.0f, 1e-4f);
+    CHECK_NEAR(rRight.y, 0.0f, 1e-4f);
+    CHECK_NEAR(rRight.z, 0.0f, 1e-4f);
+    CHECK_NEAR(uId.x, 0.0f, 1e-4f);
+    CHECK_NEAR(uId.y, sinf(tiltRad), 1e-4f);
+    CHECK_NEAR(uId.z, -cosf(tiltRad), 1e-4f);
+    CHECK_NEAR(nId.x, 0.0f, 1e-4f);
+    CHECK_NEAR(nId.y, cosf(tiltRad), 1e-4f);
+    CHECK_NEAR(nId.z, sinf(tiltRad), 1e-4f);
+
+    // Verify bottom edge sits exactly at aim-frame (0, +0.030, +0.020) m
+    float botX = pL.position.x - halfH * uId.x;
+    float botY = pL.position.y - halfH * uId.y;
+    float botZ = pL.position.z - halfH * uId.z;
+    CHECK_NEAR(botX, -0.15f, 1e-4f);
+    CHECK_NEAR(botY, -0.25f + 0.030f, 1e-4f);
+    CHECK_NEAR(botZ, -0.45f + 0.020f, 1e-4f);
 
     // 2. Yaw +90 deg grip pose (controller pointing along -X):
-    // Panel centre stays strictly above grip (same Y, X/Z = grip X/Z); normal rotates to (+cos35, +sin35, 0).
+    // Local (0, cy, cz) rotates to (+cz, cy, 0); normal (0, cos20, sin20) rotates to (+sin20, cos20, 0).
     Vec3 up = { 0.0f, 1.0f, 0.0f };
     XrPosef yaw90Grip = identityPose(-0.10f, -0.20f, -0.50f);
     yaw90Grip.orientation = axisAngleQuat(up, (float)M_PI * 0.5f);
     XrPosef pYaw90 = paletteComputeHandPose(yaw90Grip, head, 0, NULL, NULL, 0.0f);
-    CHECK_NEAR(pYaw90.position.x, -0.10f, 1e-4f);
-    CHECK_NEAR(pYaw90.position.y, -0.20f + centerUpM, 1e-4f);
+    CHECK_NEAR(pYaw90.position.x, -0.10f + centerZLocal, 1e-4f);
+    CHECK_NEAR(pYaw90.position.y, -0.20f + centerYLocal, 1e-4f);
     CHECK_NEAR(pYaw90.position.z, -0.50f, 1e-4f);
     Vec3 nYaw90 = quatRotate(pYaw90.orientation, zLocal);
-    CHECK_NEAR(nYaw90.x, cosf(pitchRad), 1e-4f);
-    CHECK_NEAR(nYaw90.y, sinf(pitchRad), 1e-4f);
+    Vec3 uYaw90 = quatRotate(pYaw90.orientation, yLocal);
+    CHECK_NEAR(nYaw90.x, sinf(tiltRad), 1e-4f);
+    CHECK_NEAR(nYaw90.y, cosf(tiltRad), 1e-4f);
     CHECK_NEAR(nYaw90.z, 0.0f, 1e-4f);
+    CHECK_NEAR(uYaw90.x, -cosf(tiltRad), 1e-4f);
+    CHECK_NEAR(uYaw90.y, sinf(tiltRad), 1e-4f);
+    CHECK_NEAR(uYaw90.z, 0.0f, 1e-4f);
 
     // 3. Pitched +45 deg (tilted back toward viewer) AND -45 deg (pitched forward):
-    // Because centre_grip = (0, +centerUpM, 0), centre moves purely along rotated grip +Y
-    // with zero extra forward offset, and normal rotates rigidly by +/-45 deg.
+    // Centre and normal rotate rigidly with grip orientation around local +X.
     Vec3 localX = { 1.0f, 0.0f, 0.0f };
     float deg45 = 45.0f * (float)M_PI / 180.0f;
     XrPosef pitchUp45 = identityPose(0.0f, -0.20f, -0.45f);
     pitchUp45.orientation = axisAngleQuat(localX, deg45);
     XrPosef pUp45 = paletteComputeHandPose(pitchUp45, head, 0, NULL, NULL, 0.0f);
     CHECK_NEAR(pUp45.position.x, 0.0f, 1e-4f);
-    CHECK_NEAR(pUp45.position.y, -0.20f + centerUpM * cosf(deg45), 1e-4f);
-    CHECK_NEAR(pUp45.position.z, -0.45f + centerUpM * sinf(deg45), 1e-4f);
+    CHECK_NEAR(pUp45.position.y, -0.20f + centerYLocal * cosf(deg45) - centerZLocal * sinf(deg45), 1e-4f);
+    CHECK_NEAR(pUp45.position.z, -0.45f + centerYLocal * sinf(deg45) + centerZLocal * cosf(deg45), 1e-4f);
     Vec3 nUp45 = quatRotate(pUp45.orientation, zLocal);
-    float netUpRad = deg45 - pitchRad; // +10 deg around +X
+    float tiltUpRad = tiltRad + deg45; // 20 + 45 = 65 deg from +Y toward +Z
     CHECK_NEAR(nUp45.x, 0.0f, 1e-4f);
-    CHECK_NEAR(nUp45.y, -sinf(netUpRad), 1e-4f);
-    CHECK_NEAR(nUp45.z,  cosf(netUpRad), 1e-4f);
+    CHECK_NEAR(nUp45.y, cosf(tiltUpRad), 1e-4f);
+    CHECK_NEAR(nUp45.z, sinf(tiltUpRad), 1e-4f);
 
     XrPosef pitchFwd45 = identityPose(0.0f, -0.20f, -0.45f);
     pitchFwd45.orientation = axisAngleQuat(localX, -deg45);
     XrPosef pFwd45 = paletteComputeHandPose(pitchFwd45, head, 0, NULL, NULL, 0.0f);
     CHECK_NEAR(pFwd45.position.x, 0.0f, 1e-4f);
-    CHECK_NEAR(pFwd45.position.y, -0.20f + centerUpM * cosf(deg45), 1e-4f);
-    CHECK_NEAR(pFwd45.position.z, -0.45f - centerUpM * sinf(deg45), 1e-4f);
+    CHECK_NEAR(pFwd45.position.y, -0.20f + centerYLocal * cosf(deg45) + centerZLocal * sinf(deg45), 1e-4f);
+    CHECK_NEAR(pFwd45.position.z, -0.45f - centerYLocal * sinf(deg45) + centerZLocal * cosf(deg45), 1e-4f);
     Vec3 nFwd45 = quatRotate(pFwd45.orientation, zLocal);
-    float netFwdRad = deg45 + pitchRad; // -80 deg around +X -> normal tilted +80 deg up
+    float tiltFwdRad = tiltRad - deg45; // 20 - 45 = -25 deg from +Y toward +Z
     CHECK_NEAR(nFwd45.x, 0.0f, 1e-4f);
-    CHECK_NEAR(nFwd45.y, sinf(netFwdRad), 1e-4f);
-    CHECK_NEAR(nFwd45.z, cosf(netFwdRad), 1e-4f);
+    CHECK_NEAR(nFwd45.y, cosf(tiltFwdRad), 1e-4f);
+    CHECK_NEAR(nFwd45.z, sinf(tiltFwdRad), 1e-4f);
 
     // 4. Rigid tracking (zero multi-frame lag): sudden 30 deg wrist jump + 20 cm translation
     // lands on exact target pose on the very first frame (<= 1 frame lag, zero LPF tail).
@@ -1869,8 +1896,387 @@ static void testS9NearBeamOrientationIndependent(void) {
     }
 }
 
+// H2: Parameterized mount pose (identity default, tilt=90 upright, tilt=0 flat, size_scale & x_cm)
+// and debug.dreama.palette.mount string parsing / clamping (valid, partial, garbage).
+static void testMountParamsGeometryParsingAndClamping(void) {
+    XrPosef idGrip = identityPose(0.0f, 0.0f, 0.0f);
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+
+    // 1. Identity aim with default params -> expected centre and normal
+    PaletteMountParams def = paletteDefaultMountParams();
+    XrPosef pDef = paletteComputeHandBasePoseWithParams(idGrip, 0, 0, &def);
+    float rad20 = 20.0f * (float)M_PI / 180.0f;
+    CHECK_NEAR(pDef.position.x, 0.0f, 1e-5f);
+    CHECK_NEAR(pDef.position.y, 0.030f + 0.075f * sinf(rad20), 1e-5f);
+    CHECK_NEAR(pDef.position.z, 0.020f - 0.075f * cosf(rad20), 1e-5f);
+    Vec3 nDef = quatRotate(pDef.orientation, zLocal);
+    Vec3 uDef = quatRotate(pDef.orientation, yLocal);
+    Vec3 rDef = quatRotate(pDef.orientation, xLocal);
+    CHECK_NEAR(nDef.x, 0.0f, 1e-5f);
+    CHECK_NEAR(nDef.y, cosf(rad20), 1e-5f);
+    CHECK_NEAR(nDef.z, sinf(rad20), 1e-5f);
+    CHECK_NEAR(uDef.x, 0.0f, 1e-5f);
+    CHECK_NEAR(uDef.y, sinf(rad20), 1e-5f);
+    CHECK_NEAR(uDef.z, -cosf(rad20), 1e-5f);
+    CHECK_NEAR(rDef.x, 1.0f, 1e-5f);
+    CHECK_NEAR(rDef.y, 0.0f, 1e-5f);
+    CHECK_NEAR(rDef.z, 0.0f, 1e-5f);
+
+    // 2. tilt = 90 deg reproduces an upright panel facing the user (+Z normal, +Y up, +X right)
+    PaletteMountParams upright = def;
+    upright.tiltDeg = 90.0f;
+    XrPosef pUp = paletteComputeHandBasePoseWithParams(idGrip, 0, 0, &upright);
+    Vec3 nUp = quatRotate(pUp.orientation, zLocal);
+    Vec3 uUp = quatRotate(pUp.orientation, yLocal);
+    Vec3 rUp = quatRotate(pUp.orientation, xLocal);
+    CHECK_NEAR(nUp.x, 0.0f, 1e-5f);
+    CHECK_NEAR(nUp.y, 0.0f, 1e-5f);
+    CHECK_NEAR(nUp.z, 1.0f, 1e-5f);
+    CHECK_NEAR(uUp.x, 0.0f, 1e-5f);
+    CHECK_NEAR(uUp.y, 1.0f, 1e-5f);
+    CHECK_NEAR(uUp.z, 0.0f, 1e-5f);
+    CHECK_NEAR(rUp.x, 1.0f, 1e-5f);
+    CHECK_NEAR(pUp.position.x, 0.0f, 1e-5f);
+    CHECK_NEAR(pUp.position.y, 0.030f + 0.075f, 1e-5f);
+    CHECK_NEAR(pUp.position.z, 0.020f, 1e-5f);
+
+    // 3. tilt = 0 deg lies flat on top of fist (+Y normal, -Z up)
+    PaletteMountParams flat = def;
+    flat.tiltDeg = 0.0f;
+    XrPosef pFlat = paletteComputeHandBasePoseWithParams(idGrip, 0, 0, &flat);
+    Vec3 nFlat = quatRotate(pFlat.orientation, zLocal);
+    Vec3 uFlat = quatRotate(pFlat.orientation, yLocal);
+    CHECK_NEAR(nFlat.x, 0.0f, 1e-5f);
+    CHECK_NEAR(nFlat.y, 1.0f, 1e-5f);
+    CHECK_NEAR(nFlat.z, 0.0f, 1e-5f);
+    CHECK_NEAR(uFlat.x, 0.0f, 1e-5f);
+    CHECK_NEAR(uFlat.y, 0.0f, 1e-5f);
+    CHECK_NEAR(uFlat.z, -1.0f, 1e-5f);
+    CHECK_NEAR(pFlat.position.y, 0.030f, 1e-5f);
+    CHECK_NEAR(pFlat.position.z, 0.020f - 0.075f, 1e-5f);
+
+    // 4. sizeScale and xCm: bottom edge stays anchored, right hand mirrors xCm, ray hit uses scaled size
+    PaletteMountParams scaled = { 6.0f, -3.0f, 20.0f, 1.25f, 2.5f };
+    XrPosef pScaleL = paletteComputeHandBasePoseWithParams(idGrip, 0, 0, &scaled);
+    XrPosef pScaleR = paletteComputeHandBasePoseWithParams(idGrip, 1, 0, &scaled);
+    float scaledHalfH = PALETTE_H_M * 1.25f * 0.5f;
+    CHECK_NEAR(pScaleL.position.x,  0.025f, 1e-5f);
+    CHECK_NEAR(pScaleR.position.x, -0.025f, 1e-5f);
+    CHECK_NEAR(pScaleL.position.y, 0.060f + scaledHalfH * sinf(rad20), 1e-5f);
+    CHECK_NEAR(pScaleL.position.z, -0.030f - scaledHalfH * cosf(rad20), 1e-5f);
+
+    PaletteState st;
+    paletteInit(&st);
+    paletteSetMountParams(&st, scaled);
+    CHECK_NEAR(paletteWidthM(&st), 0.25f, 1e-5f);
+    CHECK_NEAR(paletteHeightM(&st), 0.1875f, 1e-5f);
+    XrPosef panel = identityPose(0.0f, 0.0f, -0.50f);
+    Vec3 eye = { 0.0f, 0.0f, 0.0f };
+    PaletteHit hit;
+    // x = +0.115 m is outside 20 cm default (halfW=0.10) but inside 25 cm scaled (halfW=0.125)
+    paletteRayHit(&st, panel, aimToward(eye, (Vec3){ 0.115f, 0.0f, -0.50f }), 0xF, &hit);
+    CHECK(hit.zone != PALETTE_HIT_NONE);
+    paletteRayHit(&st, panel, aimToward(eye, (Vec3){ 0.128f, 0.0f, -0.50f }), 0xF, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+
+    // 5. String parsing: valid 4-field & 5-field (with spaces)
+    PaletteMountParams p;
+    CHECK(paletteParseMountParams("3.0,2.0,20,1.0", &p) == 1);
+    CHECK_NEAR(p.bottomYCm, 3.0f, 1e-4f);
+    CHECK_NEAR(p.bottomZCm, 2.0f, 1e-4f);
+    CHECK_NEAR(p.tiltDeg, 20.0f, 1e-4f);
+    CHECK_NEAR(p.sizeScale, 1.0f, 1e-4f);
+    CHECK_NEAR(p.xCm, 0.0f, 1e-4f);
+
+    CHECK(paletteParseMountParams(" 6.5 , -3.25 , 35 , 1.25 , -2.5 ", &p) == 1);
+    CHECK_NEAR(p.bottomYCm, 6.5f, 1e-4f);
+    CHECK_NEAR(p.bottomZCm, -3.25f, 1e-4f);
+    CHECK_NEAR(p.tiltDeg, 35.0f, 1e-4f);
+    CHECK_NEAR(p.sizeScale, 1.25f, 1e-4f);
+    CHECK_NEAR(p.xCm, -2.5f, 1e-4f);
+
+    // 6. Clamping to sane ranges: y -5..30, z -30..15, tilt -30..120, scale 0.5..1.5, x -10..10
+    CHECK(paletteParseMountParams("50,-80,180,3.0,25", &p) == 1);
+    CHECK_NEAR(p.bottomYCm, 30.0f, 1e-4f);
+    CHECK_NEAR(p.bottomZCm, -30.0f, 1e-4f);
+    CHECK_NEAR(p.tiltDeg, 120.0f, 1e-4f);
+    CHECK_NEAR(p.sizeScale, 1.5f, 1e-4f);
+    CHECK_NEAR(p.xCm, 10.0f, 1e-4f);
+
+    CHECK(paletteParseMountParams("-20,50,-60,0.1,-25", &p) == 1);
+    CHECK_NEAR(p.bottomYCm, -5.0f, 1e-4f);
+    CHECK_NEAR(p.bottomZCm, 15.0f, 1e-4f);
+    CHECK_NEAR(p.tiltDeg, -30.0f, 1e-4f);
+    CHECK_NEAR(p.sizeScale, 0.5f, 1e-4f);
+    CHECK_NEAR(p.xCm, -10.0f, 1e-4f);
+
+    // 7. Partial strings -> rejected (returns 0) and falls back cleanly to built-in default
+    const char* partials[] = {
+        "6",
+        "6,-3",
+        "6,-3,25",
+        "6,-3,25,",
+        "6,-3,25,1.0,"
+    };
+    for (int i = 0; i < 5; i++) {
+        p.bottomYCm = 99.0f;
+        CHECK(paletteParseMountParams(partials[i], &p) == 0);
+        CHECK_NEAR(p.bottomYCm, def.bottomYCm, 1e-4f);
+        CHECK_NEAR(p.bottomZCm, def.bottomZCm, 1e-4f);
+        CHECK_NEAR(p.tiltDeg, def.tiltDeg, 1e-4f);
+        CHECK_NEAR(p.sizeScale, def.sizeScale, 1e-4f);
+        CHECK_NEAR(p.xCm, def.xCm, 1e-4f);
+    }
+
+    // 8. Empty & garbage strings -> rejected (returns 0) and falls back cleanly to built-in default
+    const char* garbage[] = {
+        NULL,
+        "",
+        "   \t\n ",
+        "garbage",
+        "6,-3,foo,1.0",
+        "6,-3,20,1.0xyz",
+        "6,-3,20,1.0,0,99",
+        "6,-3,20,1.0,0,",
+        "nan,-2,20,1.0",
+        "inf,-2,20,1.0",
+        ",4.5,-2,20,1.0",
+        "4.5,,20,1.0"
+    };
+    for (int i = 0; i < 12; i++) {
+        p.bottomYCm = -99.0f;
+        CHECK(paletteParseMountParams(garbage[i], &p) == 0);
+        CHECK_NEAR(p.bottomYCm, def.bottomYCm, 1e-4f);
+        CHECK_NEAR(p.bottomZCm, def.bottomZCm, 1e-4f);
+        CHECK_NEAR(p.tiltDeg, def.tiltDeg, 1e-4f);
+        CHECK_NEAR(p.sizeScale, def.sizeScale, 1e-4f);
+        CHECK_NEAR(p.xCm, def.xCm, 1e-4f);
+    }
+}
+
+// H1: Verify near-ray interaction from the other hand, back-side rejection, pin-in-place,
+// and fly-back work cleanly with the new thumb-web pose.
+static void testThumbWebNearRayPinAndFlyBack(void) {
+    PaletteState st;
+    paletteInit(&st);
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    Vec3 headPos = { 0.0f, 0.0f, 0.0f };
+    XrPosef leftGrip = identityPose(-0.15f, -0.30f, -0.40f);
+    PaletteRenderPose rp;
+
+    // Open always-on hand palette in thumb-web pose
+    PaletteRaiseIn rin;
+    memset(&rin, 0, sizeof(rin));
+    rin.headPose = head;
+    rin.gripPose = leftGrip;
+    rin.gripValid = 1;
+    rin.gripTracked = 1;
+    rin.nowNs = MS(1000);
+    paletteRaiseStep(&st, &rin);
+    paletteStepPoseAndFade(&st, head, leftGrip, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 1);
+
+    // Compute world point of Tab 1 centre on the thumb-web panel
+    float uTab1 = (PALETTE_TAB1_X + PALETTE_TAB1_W * 0.5f) / (float)PALETTE_TEX_W;
+    float vTab1 = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
+    Vec3 tab1World = screenPoint(uTab1, vTab1, rp.pose, paletteWidthM(&st), paletteHeightM(&st), 0.0f, 0);
+
+    // 1. Right hand aiming from above/front onto Tab 1 activates near-ray and commits click
+    Vec3 rightAbove = { 0.12f, -0.16f, -0.34f };
+    PalettePostGlueIn pin;
+    PalettePostGlueOut pout;
+    memset(&pin, 0, sizeof(pin));
+    pin.headPose = head;
+    pin.activeRowMask = 0x1F;
+    pin.dt = 0.016f;
+    pin.pressOn = 0.65f;
+    pin.pressOff = 0.35f;
+    pin.canPoint[1] = 1;
+    pin.aimValid[1] = 1;
+    pin.aimPoses[1] = aimToward(rightAbove, vecSub(tab1World, rightAbove));
+    pin.dragHand = -1;
+    pin.sliderHand = -1;
+    pin.renderPose = rp;
+
+    for (int i = 0; i < 6; i++) {
+        pin.nowNs = MS(1220 + i * 16);
+        paletteGluePostStep(&st, &pin, &pout);
+    }
+    CHECK(pout.claimed == 1 && pout.claimedHand == 1);
+    CHECK(pout.nearRayActive == 1);
+    CHECK(pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 1);
+
+    pin.triggerDown[1] = 1;
+    pin.triggerEdge[1] = 1;
+    pin.nowNs = MS(1320);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(st.pressLockActive == 1 && st.pressLockZone == PALETTE_HIT_TAB && st.pressLockIndex == 1);
+
+    pin.triggerDown[1] = 0;
+    pin.triggerEdge[1] = 0;
+    pin.nowNs = MS(1340);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.clickPx >= PALETTE_TAB1_X && pout.clickPx <= PALETTE_TAB1_X + PALETTE_TAB1_W);
+
+    // 2. Ray originating from underneath/behind the thumb-web plane is rejected (front-side only)
+    Vec3 rightUnder = { 0.12f, -0.38f, -0.48f };
+    pin.aimPoses[1] = aimToward(rightUnder, vecSub(tab1World, rightUnder));
+    pin.nowNs = MS(1360);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.claimed == 0 && pout.hit.zone == PALETTE_HIT_NONE);
+
+    // 3. Pin in place keeps exact thumb-web pose; right hand continues interacting after left hand moves
+    XrPosef pinnedBefore = rp.pose;
+    paletteTogglePin(&st, headPos, 0, MS(1400));
+    CHECK(st.pinned == 1);
+    XrPosef movedLeftGrip = identityPose(-0.30f, -0.40f, -0.35f);
+    Vec3 upAxis = { 0.0f, 1.0f, 0.0f };
+    movedLeftGrip.orientation = axisAngleQuat(upAxis, 0.5f);
+    paletteStepPoseAndFade(&st, head, movedLeftGrip, 1, 1, 0, 0, 0.016f, MS(1450), 1, &rp);
+    CHECK_NEAR(rp.pose.position.x, pinnedBefore.position.x, 1e-5f);
+    CHECK_NEAR(rp.pose.position.y, pinnedBefore.position.y, 1e-5f);
+    CHECK_NEAR(rp.pose.position.z, pinnedBefore.position.z, 1e-5f);
+
+    pin.renderPose = rp;
+    pin.aimPoses[1] = aimToward(rightAbove, vecSub(tab1World, rightAbove));
+    pin.nowNs = MS(1460);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.claimed == 1 && pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 1);
+
+    // 4. Unpin flies back smoothly over 200 ms to the moved/rotated left hand's thumb-web pose
+    paletteTogglePin(&st, headPos, 0, MS(1500));
+    CHECK(st.pinned == 0 && st.animMode == PALETTE_ANIM_TO_HAND);
+    paletteStepPoseAndFade(&st, head, movedLeftGrip, 1, 1, 0, 0, 0.016f, MS(1600), 1, &rp);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 0);
+    paletteStepPoseAndFade(&st, head, movedLeftGrip, 1, 1, 0, 0, 0.016f, MS(1710), 1, &rp);
+    CHECK(st.animMode == PALETTE_ANIM_NONE && rp.visible == 1 && rp.inputAllowed == 1);
+    XrPosef expectedTarget = paletteComputeHandBasePose(movedLeftGrip, 0, 0);
+    CHECK_NEAR(rp.pose.position.x, expectedTarget.position.x, 1e-4f);
+    CHECK_NEAR(rp.pose.position.y, expectedTarget.position.y, 1e-4f);
+    CHECK_NEAR(rp.pose.position.z, expectedTarget.position.z, 1e-4f);
+}
+
+// Amendment: Natural hold visibility & forward extent (aim pitched +15 deg and -30 deg,
+// eye 35 cm above and 35 cm behind): front face must be visible from eye (normal within
+// 75 deg of eye direction) and panel must extend forward ahead of aim origin (not behind
+// toward the wrist). Also tests paletteComputeGripInAim diagnostic transform.
+static void testAimMountNaturalHoldAndGripInAim(void) {
+    Vec3 localX = { 1.0f, 0.0f, 0.0f };
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    Vec3 aimOrigin = { -0.10f, -0.35f, -0.35f };
+    // Eye sits 35 cm above and 35 cm behind the aim origin
+    Vec3 eye = { aimOrigin.x, aimOrigin.y + 0.35f, aimOrigin.z + 0.35f };
+    const float pitchesDeg[2] = { 15.0f, -30.0f };
+    float halfH = PALETTE_H_M * 0.5f;
+
+    for (int i = 0; i < 2; i++) {
+        XrPosef aim = identityPose(aimOrigin.x, aimOrigin.y, aimOrigin.z);
+        aim.orientation = axisAngleQuat(localX, pitchesDeg[i] * (float)M_PI / 180.0f);
+        XrPosef pal = paletteComputeHandBasePose(aim, 0, 0);
+
+        // Front face visible from eye: normal within 75 deg of eye direction
+        float normAngleDeg = paletteNormalAngleDeg(pal, eye);
+        CHECK(normAngleDeg < 75.0f);
+        Vec3 palN = quatRotate(pal.orientation, zLocal);
+        Vec3 toEye = vecSub(eye, (Vec3){ pal.position.x, pal.position.y, pal.position.z });
+        CHECK(vecDot(palN, toEye) > 0.0f);
+
+        // Panel extends forward ahead of the aim origin (does not pass behind toward wrist)
+        Vec3 palU = quatRotate(pal.orientation, yLocal);
+        Vec3 topWorld = {
+            pal.position.x + halfH * palU.x,
+            pal.position.y + halfH * palU.y,
+            pal.position.z + halfH * palU.z
+        };
+        Vec3 botWorld = {
+            pal.position.x - halfH * palU.x,
+            pal.position.y - halfH * palU.y,
+            pal.position.z - halfH * palU.z
+        };
+        CHECK(pal.position.z < aim.position.z);
+        CHECK(topWorld.z < pal.position.z);
+        CHECK(botWorld.z <= aim.position.z + 0.030f);
+
+        // In aim local frame: centre and top are strictly forward (-Z), bottom anchored at +2 cm
+        XrPosef palInAim = poseInFrame(aim, pal);
+        Vec3 uInAim = quatRotate(palInAim.orientation, yLocal);
+        CHECK(palInAim.position.z < 0.0f);
+        CHECK(uInAim.z < 0.0f);
+        CHECK_NEAR(palInAim.position.z - halfH * uInAim.z, 0.020f, 1e-4f);
+        CHECK(palInAim.position.z + halfH * uInAim.z < palInAim.position.z);
+    }
+
+    // Diagnostic aim->grip relative transform: exact quaternion, axes & world-pose invariance
+    XrPosef baseAim = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef baseGrip = identityPose(0.01f, -0.02f, 0.04f);
+    // Simulate a grip rotated -45 deg around X and +90 deg around Z relative to aim
+    XrQuaternionf qRelExp = quatNorm(quatMul(
+            axisAngleQuat(localX, -45.0f * (float)M_PI / 180.0f),
+            axisAngleQuat(zLocal, 90.0f * (float)M_PI / 180.0f)));
+    baseGrip.orientation = qRelExp;
+
+    PaletteGripInAim gia0;
+    paletteComputeGripInAim(baseAim, baseGrip, &gia0);
+    CHECK(gia0.quat.w >= 0.0f);
+    CHECK_NEAR(gia0.posInAim.x, 0.01f, 1e-5f);
+    CHECK_NEAR(gia0.posInAim.y, -0.02f, 1e-5f);
+    CHECK_NEAR(gia0.posInAim.z, 0.04f, 1e-5f);
+    // Grip axes in aim frame must match rotating basis vectors by qRelExp
+    Vec3 expX = quatRotate(qRelExp, (Vec3){ 1.0f, 0.0f, 0.0f });
+    Vec3 expY = quatRotate(qRelExp, (Vec3){ 0.0f, 1.0f, 0.0f });
+    Vec3 expZ = quatRotate(qRelExp, (Vec3){ 0.0f, 0.0f, 1.0f });
+    CHECK_NEAR(gia0.gripXInAim.x, expX.x, 1e-4f);
+    CHECK_NEAR(gia0.gripXInAim.y, expX.y, 1e-4f);
+    CHECK_NEAR(gia0.gripXInAim.z, expX.z, 1e-4f);
+    CHECK_NEAR(gia0.gripYInAim.x, expY.x, 1e-4f);
+    CHECK_NEAR(gia0.gripYInAim.y, expY.y, 1e-4f);
+    CHECK_NEAR(gia0.gripYInAim.z, expY.z, 1e-4f);
+    CHECK_NEAR(gia0.gripZInAim.x, expZ.x, 1e-4f);
+    CHECK_NEAR(gia0.gripZInAim.y, expZ.y, 1e-4f);
+    CHECK_NEAR(gia0.gripZInAim.z, expZ.z, 1e-4f);
+    // Right-handed orthonormal axes
+    CHECK_NEAR(vecDot(vecCross(gia0.gripXInAim, gia0.gripYInAim), gia0.gripZInAim), 1.0f, 1e-4f);
+
+    // Apply arbitrary world transform to both aim and grip -> grip-in-aim is strictly invariant!
+    XrQuaternionf worldRot = quatNorm(quatMul(
+            axisAngleQuat(yLocal, 1.1f),
+            axisAngleQuat(localX, -0.4f)));
+    Vec3 worldTrans = { -0.25f, 0.40f, -0.60f };
+    XrPosef movedAim;
+    movedAim.orientation = worldRot;
+    movedAim.position.x = worldTrans.x;
+    movedAim.position.y = worldTrans.y;
+    movedAim.position.z = worldTrans.z;
+    Vec3 offsetWorld = quatRotate(worldRot, (Vec3){ 0.01f, -0.02f, 0.04f });
+    XrPosef movedGrip;
+    movedGrip.orientation = quatNorm(quatMul(worldRot, qRelExp));
+    movedGrip.position.x = worldTrans.x + offsetWorld.x;
+    movedGrip.position.y = worldTrans.y + offsetWorld.y;
+    movedGrip.position.z = worldTrans.z + offsetWorld.z;
+
+    PaletteGripInAim gia1;
+    paletteComputeGripInAim(movedAim, movedGrip, &gia1);
+    CHECK_NEAR(gia1.quat.x, gia0.quat.x, 1e-4f);
+    CHECK_NEAR(gia1.quat.y, gia0.quat.y, 1e-4f);
+    CHECK_NEAR(gia1.quat.z, gia0.quat.z, 1e-4f);
+    CHECK_NEAR(gia1.quat.w, gia0.quat.w, 1e-4f);
+    CHECK_NEAR(gia1.posInAim.x, gia0.posInAim.x, 1e-4f);
+    CHECK_NEAR(gia1.posInAim.y, gia0.posInAim.y, 1e-4f);
+    CHECK_NEAR(gia1.posInAim.z, gia0.posInAim.z, 1e-4f);
+    CHECK_NEAR(gia1.gripZInAim.x, gia0.gripZInAim.x, 1e-4f);
+    CHECK_NEAR(gia1.gripZInAim.y, gia0.gripZInAim.y, 1e-4f);
+    CHECK_NEAR(gia1.gripZInAim.z, gia0.gripZInAim.z, 1e-4f);
+}
+
 int main(void) {
     testHandMountPoseAndRightHandMirror();
+    testMountParamsGeometryParsingAndClamping();
+    testThumbWebNearRayPinAndFlyBack();
+    testAimMountNaturalHoldAndGripInAim();
     testTrackingFadeAndNoAngleCullInControllerMode();
     testPinInPlaceUnpinFlyBackAndHandTracking();
     testStrictNoSnapNoDeadzoneNoStickyHover();

@@ -426,6 +426,10 @@ typedef struct XrCompositionLayerSettingsFB {
 // EXIT_KNOB_DELAY_NS after it is first focused, as the system menu's quit does.
 #define PROP_START_FAIL "debug.moonlight.xrfail"
 #define EXIT_KNOB_DELAY_NS 5000000000LL
+// Live hand-palette mount tuning in aim space: "bottomY_cm,bottomZ_cm,tilt_deg,size_scale[,x_cm]"
+// Polled at <= 1 Hz in debug builds only (compiled out in release).
+#define PROP_PALETTE_MOUNT "debug.dreama.palette.mount"
+#define PALETTE_MOUNT_POLL_NS 1000000000LL
 
 // What the session asks the runtime's performance levels for
 #define PERF_LEVEL_NONE 0
@@ -863,6 +867,13 @@ typedef struct XrCtx {
     char lastCaptureTag[PROP_VALUE_MAX];
     int captureRequested;
     long capturePollCounter;
+    // Debug-only live hand-palette mount property polling state (<= 1 Hz, allocation-free)
+    int64_t paletteMountPollNs;
+    int paletteMountInitDone;
+    char lastPaletteMountProp[PROP_VALUE_MAX];
+    // Diagnostic aim->grip relative transform logging (once per session + on mount prop change)
+    int gripInAimLogged;
+    int gripInAimLogPending;
 
     XrSessionState sessionState;
     int sessionRunning;

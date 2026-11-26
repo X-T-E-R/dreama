@@ -7,6 +7,7 @@
 #include "xr_palette.h"
 #include "xr_layout.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -142,6 +143,7 @@ static void resetNearRayState(PaletteState* st) {
 
 void paletteInit(PaletteState* st) {
     memset(st, 0, sizeof(*st));
+    st->mount = paletteDefaultMountParams();
     st->raiseToShowEnabled = 1;
     st->currentPose.orientation.w = 1.0f;
     st->pinnedPose.orientation.w = 1.0f;
@@ -254,7 +256,7 @@ int paletteIsHandLogicallyShown(const PaletteState* st) {
 
 float paletteNearBeamAlongAlpha(float along01) {
     float a = clampf(along01, 0.0f, 1.0f);
-    // Short 8% soft ramp-in at controller grip origin, then smooth fade down to 10% at panel tip (§6.3)
+    // Short 8% soft ramp-in at controller aim origin, then smooth fade down to 10% at panel tip (§6.3)
     float originFade = a < 0.08f ? (a / 0.08f) : 1.0f;
     float tipFade = 1.0f - (1.0f - PALETTE_NEAR_BEAM_TIP_ALPHA) * a;
     return originFade * tipFade;
@@ -422,48 +424,202 @@ XrPosef paletteComputeBarOpenPose(XrPosef headPose) {
     return paletteComputeUprightPose(pos, head);
 }
 
-// First-principles derivation of controller hand-mount pose in OpenXR 1.0 grip space:
+PaletteMountParams paletteDefaultMountParams(void) {
+    PaletteMountParams p;
+    p.bottomYCm = PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT;
+    p.bottomZCm = PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT;
+    p.tiltDeg   = PALETTE_MOUNT_TILT_DEG_DEFAULT;
+    p.sizeScale = PALETTE_MOUNT_SCALE_DEFAULT;
+    p.xCm       = PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT;
+    return p;
+}
+
+PaletteMountParams paletteClampMountParams(PaletteMountParams p) {
+    PaletteMountParams def = paletteDefaultMountParams();
+    p.bottomYCm = isfinite(p.bottomYCm)
+            ? clampf(p.bottomYCm, PALETTE_MOUNT_Y_CM_MIN, PALETTE_MOUNT_Y_CM_MAX)
+            : def.bottomYCm;
+    p.bottomZCm = isfinite(p.bottomZCm)
+            ? clampf(p.bottomZCm, PALETTE_MOUNT_Z_CM_MIN, PALETTE_MOUNT_Z_CM_MAX)
+            : def.bottomZCm;
+    p.tiltDeg = isfinite(p.tiltDeg)
+            ? clampf(p.tiltDeg, PALETTE_MOUNT_TILT_DEG_MIN, PALETTE_MOUNT_TILT_DEG_MAX)
+            : def.tiltDeg;
+    p.sizeScale = isfinite(p.sizeScale)
+            ? clampf(p.sizeScale, PALETTE_MOUNT_SCALE_MIN, PALETTE_MOUNT_SCALE_MAX)
+            : def.sizeScale;
+    p.xCm = isfinite(p.xCm)
+            ? clampf(p.xCm, PALETTE_MOUNT_X_CM_MIN, PALETTE_MOUNT_X_CM_MAX)
+            : def.xCm;
+    return p;
+}
+
+static const char* skipMountSpaces(const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    return p;
+}
+
+int paletteParseMountParams(const char* str, PaletteMountParams* out) {
+    PaletteMountParams def = paletteDefaultMountParams();
+    if (out != NULL) {
+        *out = def;
+    }
+    if (str == NULL) {
+        return 0;
+    }
+    const char* p = skipMountSpaces(str);
+    if (*p == '\0') {
+        return 0;
+    }
+
+    float vals[5] = {
+        def.bottomYCm, def.bottomZCm, def.tiltDeg, def.sizeScale, def.xCm
+    };
+    int count = 0;
+    while (count < 5) {
+        p = skipMountSpaces(p);
+        if (*p == '\0') {
+            return 0;
+        }
+        char* end = NULL;
+        float v = strtof(p, &end);
+        if (end == p || !isfinite(v)) {
+            return 0;
+        }
+        vals[count++] = v;
+        p = skipMountSpaces(end);
+        if (*p == '\0') {
+            break;
+        }
+        if (*p != ',') {
+            return 0;
+        }
+        p++;
+        if (count == 5) {
+            return 0;
+        }
+    }
+    if (count < 4) {
+        return 0;
+    }
+
+    PaletteMountParams parsed;
+    parsed.bottomYCm = vals[0];
+    parsed.bottomZCm = vals[1];
+    parsed.tiltDeg   = vals[2];
+    parsed.sizeScale = vals[3];
+    parsed.xCm       = (count == 5) ? vals[4] : def.xCm;
+    parsed = paletteClampMountParams(parsed);
+    if (out != NULL) {
+        *out = parsed;
+    }
+    return 1;
+}
+
+void paletteSetMountParams(PaletteState* st, PaletteMountParams params) {
+    if (st == NULL) {
+        return;
+    }
+    st->mount = paletteClampMountParams(params);
+}
+
+static float effectiveMountScale(const PaletteState* st) {
+    if (st == NULL || !isfinite(st->mount.sizeScale) || st->mount.sizeScale <= 0.0f) {
+        return PALETTE_MOUNT_SCALE_DEFAULT;
+    }
+    return clampf(st->mount.sizeScale, PALETTE_MOUNT_SCALE_MIN, PALETTE_MOUNT_SCALE_MAX);
+}
+
+float paletteWidthM(const PaletteState* st) {
+    return PALETTE_W_M * effectiveMountScale(st);
+}
+
+float paletteHeightM(const PaletteState* st) {
+    return PALETTE_H_M * effectiveMountScale(st);
+}
+
+void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim* out) {
+    if (out == NULL) {
+        return;
+    }
+    XrPosef rel = poseInFrame(aimPose, gripPose);
+    XrQuaternionf q = quatNorm(rel.orientation);
+    if (q.w < 0.0f) {
+        q.x = -q.x;
+        q.y = -q.y;
+        q.z = -q.z;
+        q.w = -q.w;
+    }
+    out->quat = q;
+    out->posInAim.x = rel.position.x;
+    out->posInAim.y = rel.position.y;
+    out->posInAim.z = rel.position.z;
+    Vec3 ex = { 1.0f, 0.0f, 0.0f };
+    Vec3 ey = { 0.0f, 1.0f, 0.0f };
+    Vec3 ez = { 0.0f, 0.0f, 1.0f };
+    out->gripXInAim = quatRotate(q, ex);
+    out->gripYInAim = quatRotate(q, ey);
+    out->gripZInAim = quatRotate(q, ez);
+}
+
+// First-principles derivation of controller hand-mount pose in OpenXR 1.0 AIM space:
 //
-// 1. OpenXR 1.0 grip pose axes (/user/hand/{left,right}/input/grip/pose, §6.4.2;
-//    verified against make_controller.py & xr_controller.c):
-//      Origin = centre of the user's palm closing around the controller handle
-//      +X     = right (toward body midline on left hand, outward on right hand)
-//      +Y     = up out of the top face / tracking ring of the controller
-//      -Z     = forward along the pointing direction (+Z back toward the viewer)
+// 1. OpenXR 1.0 aim pose axes (/user/hand/{left,right}/input/aim/pose, §6.4.2):
+//      Origin = aiming origin near the front of the controller (trigger/index region)
+//      +X     = right (perpendicular to forward and up; right-handed)
+//      +Y     = up out of the top of the controller
+//      -Z     = forward along the pointing direction (+Z back toward the user/wrist)
+//    Note on grip pose (/user/hand/{left,right}/input/grip/pose): OpenXR 1.0 defines grip
+//    with -Z along the handle/palm-forward convention and +X as the palm normal rather than
+//    guaranteeing an aim-style pointing frame, and runtime conventions vary. We therefore
+//    mount from the unambiguous AIM pose (falling back to grip only when aim is invalid)
+//    and log the runtime's actual grip-in-aim transform once per session.
 //
 // 2. Quad layer local axes (XrCompositionLayerQuad):
-//      +X     = right across the panel face
-//      +Y     = up along the panel face (from bottom edge to top edge)
-//      +Z     = front face normal (must face the viewer's eyes)
+//      +X (r) = right across the panel face (text reads left-to-right for either hand)
+//      +Y (u) = up along the panel face (from bottom edge to top edge; text up)
+//      +Z (n) = front face normal
 //
-// 3. Orientation (tilt back theta = PALETTE_MOUNT_PITCH_DEG = 35 deg from vertical):
-//    By the right-hand rule around local +X, rotating by -theta yields:
-//      normal_grip = rotX(-theta) * (0, 0, 1) = (0, +sin(theta), +cos(theta))
-//                  = (0, +0.5736, +0.8192)  (face angled 35 deg up toward viewer's eyes)
-//      up_grip     = rotX(-theta) * (0, 1, 0) = (0, +cos(theta), -sin(theta))
-//                  = (0, +0.8192, -0.5736)  (top edge leans 35 deg away along -Z)
-//      right_grip  = (1, 0, 0)
+// 3. Orientation (thumb-web / 虎口 plane, tilt alpha = tiltDeg from aim +Y toward +Z):
+//    When holding the controller, the panel lies nearly parallel to the controller's top
+//    face, tilted alpha toward the user (+Z) so you read it like a small tablet resting
+//    above the fist and extending forward away from the wrist:
+//      n = (0, cos(alpha),  sin(alpha))   (alpha = 0 -> flat +Y; alpha = 90 -> upright +Z)
+//      u = (0, sin(alpha), -cos(alpha))   (alpha = 0 -> forward -Z; alpha = 90 -> up +Y)
+//      r = (1, 0, 0)                      (no roll; r x u = n, right-handed for all alpha)
+//    Relative to the identity quad (r=+X, u=+Y, n=+Z), this is a single right-handed
+//    rotation around local +X by phi = alpha - 90 deg:
+//      rotX(phi) * (0, 0, 1) = (0, -sin(alpha - 90), cos(alpha - 90)) = (0, cos(alpha),  sin(alpha)) = n
+//      rotX(phi) * (0, 1, 0) = (0,  cos(alpha - 90), sin(alpha - 90)) = (0, sin(alpha), -cos(alpha)) = u
+//    At default alpha = 20 deg (phi = -70 deg):
+//      n_aim = (0.0000, +0.9397, +0.3420)
+//      u_aim = (0.0000, +0.3420, -0.9397)
+//      r_aim = (1.0000,  0.0000,  0.0000)
 //
-// 4. Position (bottom edge 3 cm above tracking ring, panel centred over controller):
-//    - PICO 4 tracking ring top is at y_ring_top = +0.070 m (7.0 cm) above grip origin.
-//    - Bottom edge clearance is +0.030 m (3.0 cm) => y_bottom = +0.100 m (10.0 cm).
-//    - Previously, placing bottomLocal at z = 0 and adding halfH * up_grip pushed the panel
-//      centre -4.8 cm forward (-Z) at identity and -11+ cm forward when the wrist pitched
-//      down naturally, making the board appear to float far in front of the controller.
-//    - Anchoring the bottom edge at z_bottom = +(H/2) * sin(theta) = +0.0430 m (+4.30 cm)
-//      cancels the forward cantilever of the tilted half-height vector:
-//        bottom_grip = (0, +0.1000, +0.0430) m
-//        centre_grip = bottom_grip + (H/2) * up_grip
-//                    = (0, 0.1000 + 0.075 * cos(35 deg), +0.0430 - 0.075 * sin(35 deg))
-//                    = (0.0000, +0.1614, 0.0000) m  (strictly centred above grip origin!)
-//        top_grip    = (0, +0.2229, -0.0430) m
+// 4. Position (bottom edge anchored in aim space above thumb-web, size W x H = 20 x 15 cm):
+//    - bottom_aim = (onRightHand ? -x : +x, bottomY, bottomZ)
+//      Default: (0.0000, +0.0300, +0.0200) m  (x=0, y=+3.0 cm, z=+2.0 cm)
+//    - With H = PALETTE_H_M * sizeScale (0.15 m at scale 1.0, H/2 = 0.075 m):
+//      centre_aim = bottom_aim + (H/2) * u_aim
+//                 = (0.0000, 0.0300 + 0.075 * sin(20 deg), +0.0200 - 0.075 * cos(20 deg))
+//                 = (0.0000, +0.0557, -0.0505) m  (extends forward ahead of aim origin!)
+//      top_aim    = bottom_aim + H * u_aim
+//                 = (0.0000, +0.0813, -0.1210) m
 //
 // Hand-tracking palm mode (handTracking != 0): bottom 6 cm above palm centre along +Z.
-XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTracking) {
+XrPosef paletteComputeHandBasePoseWithParams(XrPosef gripPose, int onRightHand, int handTracking,
+                                             const PaletteMountParams* params) {
+    PaletteMountParams p = (params != NULL)
+            ? paletteClampMountParams(*params)
+            : paletteDefaultMountParams();
+    float halfH = PALETTE_H_M * p.sizeScale * 0.5f;
+
     XrPosef out;
     if (handTracking) {
         // Palm pose convention: +Z normal out of palm toward eyes, +Y toward fingers
-        Vec3 offsetLocal = { 0.0f, 0.0f, PALETTE_HAND_MOUNT_UP_M + PALETTE_H_M * 0.5f };
+        Vec3 offsetLocal = { 0.0f, 0.0f, PALETTE_HAND_MOUNT_UP_M + halfH };
         Vec3 offsetWorld = quatRotate(gripPose.orientation, offsetLocal);
         out.position.x = gripPose.position.x + offsetWorld.x;
         out.position.y = gripPose.position.y + offsetWorld.y;
@@ -471,18 +627,17 @@ XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTr
         out.orientation = quatNorm(gripPose.orientation);
         return out;
     }
-    float pitchRad = degToRad(PALETTE_MOUNT_PITCH_DEG);
-    Vec3 localX = { 1.0f, 0.0f, 0.0f };
-    XrQuaternionf tiltBack = axisAngleQuat(localX, -pitchRad);
-    XrQuaternionf baseOrient = quatNorm(quatMul(gripPose.orientation, tiltBack));
 
-    float halfH = PALETTE_H_M * 0.5f;
-    // Bottom edge: 3 cm above tracking ring top (+10 cm Y), shifted +halfH*sin(pitch) along +Z
-    // so the tilted panel centre sits directly above grip origin (x = 0, z = 0).
+    float rotXRad = degToRad(p.tiltDeg - 90.0f);
+    Vec3 localX = { 1.0f, 0.0f, 0.0f };
+    XrQuaternionf mountRot = axisAngleQuat(localX, rotXRad);
+    XrQuaternionf baseOrient = quatNorm(quatMul(gripPose.orientation, mountRot));
+
+    float xM = p.xCm * 0.01f;
     Vec3 bottomLocal = {
-        onRightHand ? -PALETTE_MOUNT_IN_M : PALETTE_MOUNT_IN_M,
-        PALETTE_MOUNT_UP_M,
-        halfH * sinf(pitchRad)
+        onRightHand ? -xM : xM,
+        p.bottomYCm * 0.01f,
+        p.bottomZCm * 0.01f
     };
     Vec3 bottomWorld = quatRotate(gripPose.orientation, bottomLocal);
     Vec3 halfUpLocal = { 0.0f, halfH, 0.0f };
@@ -495,15 +650,19 @@ XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTr
     return out;
 }
 
+XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTracking) {
+    return paletteComputeHandBasePoseWithParams(gripPose, onRightHand, handTracking, NULL);
+}
+
 static XrPosef computeHandPoseInternal(XrPosef gripPose, Vec3 headPos, int onRightHand,
-                                       int handTracking, XrQuaternionf* lpfOrient,
-                                       int* lpfValid, float dt) {
-    XrPosef base = paletteComputeHandBasePose(gripPose, onRightHand, handTracking);
+                                       int handTracking, const PaletteMountParams* mount,
+                                       XrQuaternionf* lpfOrient, int* lpfValid, float dt) {
+    XrPosef base = paletteComputeHandBasePoseWithParams(gripPose, onRightHand, handTracking, mount);
     Vec3 center = { base.position.x, base.position.y, base.position.z };
 
-    // G3: Rigid mount — eye-correction (PALETTE_EYE_CORRECT_MAX_DEG = 0) and orientation LPF
+    // Rigid mount — eye-correction (PALETTE_EYE_CORRECT_MAX_DEG = 0) and orientation LPF
     // (PALETTE_EYE_LPF_TAU_S = 0) are disabled so the board tracks the controller 1:1 with
-    // zero lag and its bottom edge never swings away from the controller ring.
+    // zero lag and its bottom edge stays rigidly anchored above the thumbstick.
     XrQuaternionf targetOrient = base.orientation;
     if (PALETTE_EYE_CORRECT_MAX_DEG > 1e-4f) {
         Vec3 fwdNormalLocal = { 0.0f, 0.0f, 1.0f };
@@ -541,7 +700,7 @@ static XrPosef computeHandPoseInternal(XrPosef gripPose, Vec3 headPos, int onRig
 
 XrPosef paletteComputeHandPose(XrPosef gripPose, Vec3 headPos, int onRightHand,
                                XrQuaternionf* lpfOrient, int* lpfValid, float dt) {
-    return computeHandPoseInternal(gripPose, headPos, onRightHand, 0, lpfOrient, lpfValid, dt);
+    return computeHandPoseInternal(gripPose, headPos, onRightHand, 0, NULL, lpfOrient, lpfValid, dt);
 }
 
 float paletteNormalAngleDeg(XrPosef palettePose, Vec3 headPos) {
@@ -778,7 +937,8 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
                 st->animMode = PALETTE_ANIM_NONE;
                 st->lpfValid = 0;
                 st->currentPose = computeHandPoseInternal(in->gripPose, headPos, st->onRightHand,
-                                                          0, &st->lpfOrient, &st->lpfValid, 0.0f);
+                                                          0, &st->mount, &st->lpfOrient,
+                                                          &st->lpfValid, 0.0f);
                 st->poseValid = 1;
                 startFade(st, 1, now);
                 return 1;
@@ -931,7 +1091,7 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
         st->raiseEnterTracking = 0;
         st->raiseExitTracking = 0;
         st->currentPose = computeHandPoseInternal(in->gripPose, headPos, st->onRightHand,
-                                                  1, &st->lpfOrient, &st->lpfValid, 0.0f);
+                                                  1, &st->mount, &st->lpfOrient, &st->lpfValid, 0.0f);
         st->poseValid = 1;
         startFade(st, 1, now);
         return 0;
@@ -956,7 +1116,7 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
         st->raiseEnterTracking = 0;
         st->raiseExitTracking = 0;
         st->currentPose = computeHandPoseInternal(in->gripPose, headPos, st->onRightHand,
-                                                  1, &st->lpfOrient, &st->lpfValid, 0.0f);
+                                                  1, &st->mount, &st->lpfOrient, &st->lpfValid, 0.0f);
         st->poseValid = 1;
         startFade(st, 1, now);
         return 1;
@@ -1043,7 +1203,7 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
         st->pinned = 0;
         Vec3 headPos = { headPose.position.x, headPose.position.y, headPose.position.z };
         st->currentPose = computeHandPoseInternal(gripPose, headPos, st->onRightHand, 0,
-                                                  &st->lpfOrient, &st->lpfValid, 0.0f);
+                                                  &st->mount, &st->lpfOrient, &st->lpfValid, 0.0f);
         st->poseValid = 1;
     }
     startFade(st, 1, nowNs);
@@ -1175,7 +1335,8 @@ void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, XrPosef gri
             st->lpfValid = 0;
             st->trackLostSinceNs = 0;
             st->currentPose = computeHandPoseInternal(gripPose, headPos, st->onRightHand,
-                                                      0, &st->lpfOrient, &st->lpfValid, 0.0f);
+                                                      0, &st->mount, &st->lpfOrient,
+                                                      &st->lpfValid, 0.0f);
             st->poseValid = 1;
             startFade(st, 1, nowNs);
             if (outUnhid != NULL) *outUnhid = 1;
@@ -1348,7 +1509,7 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
         else if (tracked) {
             st->trackLostSinceNs = 0;
             XrPosef handTarget = computeHandPoseInternal(gripPose, headPos, st->onRightHand,
-                                                         handTracking, &st->lpfOrient,
+                                                         handTracking, &st->mount, &st->lpfOrient,
                                                          &st->lpfValid, dt);
             if (st->animMode == PALETTE_ANIM_TO_HAND) {
                 float frac = (float)(nowNs - st->animStartNs) / (float)PALETTE_FLY_NS;
@@ -1398,7 +1559,7 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
             // slider drag) so tracking blips never hide the palette or cancel an active drag!
             if (!st->poseValid && gripValid) {
                 st->currentPose = computeHandPoseInternal(gripPose, headPos, st->onRightHand,
-                                                          handTracking, &st->lpfOrient,
+                                                          handTracking, &st->mount, &st->lpfOrient,
                                                           &st->lpfValid, 0.0f);
                 st->poseValid = 1;
             }
@@ -1632,8 +1793,10 @@ void paletteRayHit(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
     out->px = -1.0f;
     out->py = -1.0f;
 
+    float palW = paletteWidthM(st);
+    float palH = paletteHeightM(st);
     float u = 0.0f, v = 0.0f;
-    if (!screenProject(aimPose, palettePose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0, &u, &v)) {
+    if (!screenProject(aimPose, palettePose, palW, palH, 0.0f, 0, &u, &v)) {
         st->hoverZone = PALETTE_HIT_NONE;
         st->hoverIndex = -1;
         return;
@@ -1681,8 +1844,10 @@ void paletteNearRayStep(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
     out->px = -1.0f;
     out->py = -1.0f;
 
+    float palW = paletteWidthM(st);
+    float palH = paletteHeightM(st);
     float u = 0.0f, v = 0.0f;
-    if (!screenProject(aimPose, palettePose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0, &u, &v)
+    if (!screenProject(aimPose, palettePose, palW, palH, 0.0f, 0, &u, &v)
             || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
         // F2: Strict [0..1] x [0..1] hit test — no 4 cm snap band, no 6 cm exit band, no 1.5 cm deadzone
         resetNearRayCursorOnly(st);
@@ -1755,7 +1920,8 @@ int paletteFadeOutBlocksClick(const PaletteState* st, XrPosef aimPose, int64_t n
         return 0;
     }
     float u = 0.0f, v = 0.0f;
-    if (!screenProject(aimPose, st->fadeOutLastPose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0, &u, &v)) {
+    if (!screenProject(aimPose, st->fadeOutLastPose, paletteWidthM(st), paletteHeightM(st),
+                       0.0f, 0, &u, &v)) {
         return 0;
     }
     return (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) ? 1 : 0;
@@ -1796,8 +1962,8 @@ int palettePokeStep(PaletteState* st, XrPosef palettePose, Vec3 tipPos, int tipV
     tipPose.orientation.w = 1.0f;
     XrPosef local = poseInFrame(palettePose, tipPose);
 
-    float u = local.position.x / PALETTE_W_M + 0.5f;
-    float v = 0.5f - local.position.y / PALETTE_H_M;
+    float u = local.position.x / paletteWidthM(st) + 0.5f;
+    float v = 0.5f - local.position.y / paletteHeightM(st);
     float signedZ = local.position.z; // > 0 in front of panel, <= 0 crossed plane
 
     if (u < -0.05f || u > 1.05f || v < -0.05f || v > 1.05f
@@ -2120,10 +2286,11 @@ static void tryPostFadeSwallow(const PaletteState* st, const PalettePostGlueIn* 
 // F2: Pure side-effect-free candidate probe (1 = strictly hits [0..1] x [0..1] panel, 0 = outside).
 static int probeCandidateNearRay(const PaletteState* st, XrPosef palettePose,
                                  XrPosef aimPose, int isActiveSrc) {
-    (void)st;
     (void)isActiveSrc;
+    float palW = paletteWidthM(st);
+    float palH = paletteHeightM(st);
     float u = 0.0f, v = 0.0f;
-    if (!screenProject(aimPose, palettePose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0, &u, &v)) {
+    if (!screenProject(aimPose, palettePose, palW, palH, 0.0f, 0, &u, &v)) {
         return 0;
     }
     return (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) ? 1 : 0;
@@ -2188,7 +2355,7 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
         if (sh >= 0 && sh < 2 && in->triggerDown[sh]
                 && in->renderPose.inputAllowed && in->aimValid[sh]
                 && screenProject(in->aimPoses[sh], in->renderPose.pose,
-                                 PALETTE_W_M, PALETTE_H_M, 0.0f, 0, &u, &v)) {
+                                 paletteWidthM(st), paletteHeightM(st), 0.0f, 0, &u, &v)) {
             float rawPx = u * (float)PALETTE_TEX_W;
             float rawPy = v * (float)PALETTE_TEX_H;
             float filtPx = euroFilter(&st->nearFilterPx, rawPx, in->dt,
@@ -2544,7 +2711,7 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
                 float ru = 0.0f, rv = 0.0f;
                 if (in->aimValid[ph]
                         && screenProject(in->aimPoses[ph], in->renderPose.pose,
-                                         PALETTE_W_M, PALETTE_H_M, 0.0f, 0, &ru, &rv)
+                                         paletteWidthM(st), paletteHeightM(st), 0.0f, 0, &ru, &rv)
                         && paletteInsideReleaseLock(st->pressLockZone, st->pressLockIndex,
                                                     ru * (float)PALETTE_TEX_W,
                                                     rv * (float)PALETTE_TEX_H)) {

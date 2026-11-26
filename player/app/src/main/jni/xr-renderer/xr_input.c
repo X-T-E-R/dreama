@@ -1381,7 +1381,8 @@ static Vec3 furniturePoint(XrCtx* ctx, int hover, float u, float v, XrPosef scre
         return screenPoint(u, v, ctx->hintPose, ctx->hintW, ctx->hintH, 0.0f, 0);
     }
     if (hover == HOVER_PALETTE || hover == HOVER_PALETTE_DEADZONE) {
-        return screenPoint(u, v, ctx->palettePose.pose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0);
+        return screenPoint(u, v, ctx->palettePose.pose,
+                           paletteWidthM(&ctx->palette), paletteHeightM(&ctx->palette), 0.0f, 0);
     }
     if (hover == HOVER_DANMAKU_ZONE) {
         return ctx->dmZoneHitWorld;
@@ -3544,26 +3545,100 @@ static void applyPaletteHaptic(XrCtx* ctx, int kind, int hand, int64_t now) {
     }
 }
 
-static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, int handTracking,
-                             XrPosef* outGrip, int* outGripTracked, int* outPalmOpen) {
-    memset(outGrip, 0, sizeof(*outGrip));
-    outGrip->orientation.w = 1.0f;
-    *outGripTracked = 0;
+// Mounts the hand palette from the mount controller's unambiguous AIM pose
+// (-Z pointing forward, +Y up, +X right) located in localSpace at predictedDisplayTime,
+// falling back to grip pose only if aim is not valid. Also logs the runtime's relative
+// aim->grip transform once per session (and whenever debug.dreama.palette.mount changes).
+static int locatePaletteMountPose(XrCtx* ctx, const InputFrame* f, int handTracking,
+                                  XrPosef* outPose, int* outTracked, int* outPalmOpen) {
+    memset(outPose, 0, sizeof(*outPose));
+    outPose->orientation.w = 1.0f;
+    *outTracked = 0;
     *outPalmOpen = 0;
     int palH = paletteMountHand(&ctx->palette);
     if (handTracking) {
         // P1: Hand-tracking palm-up mount is strictly behind debugHandRaiseEnabled (default OFF;
         // default hand-tracking mode keeps palette always-pinned, opened from 「调整」).
         if (ctx->palette.debugHandRaiseEnabled && ctx->palmValid[palH]) {
-            *outGrip = ctx->palmPose[palH];
-            *outGripTracked = ctx->palmTracked[palH];
+            *outPose = ctx->palmPose[palH];
+            *outTracked = ctx->palmTracked[palH];
             *outPalmOpen = ctx->palmOpen[palH];
             return 1;
         }
         return 0;
     }
+    if (ctx->profileKind[palH] != PROFILE_CONTROLLER) {
+        return 0;
+    }
+
+    // 1. Primary: controller AIM pose in localSpace at predictedDisplayTime
+    int aimPoseOk = 0;
+    int aimTracked = 0;
+    XrPosef aimPoseLocal;
+    XrPosef aimPoseInFrame;
+    memset(&aimPoseLocal, 0, sizeof(aimPoseLocal));
+    aimPoseLocal.orientation.w = 1.0f;
+    if (ctx->aimSpaces[palH] != XR_NULL_HANDLE
+            && actionPoseActive(ctx, ctx->aimAction, palH)) {
+        XrSpaceLocation aimLoc = { XR_TYPE_SPACE_LOCATION };
+        if (XR_SUCCEEDED(xrLocateSpace(ctx->aimSpaces[palH], ctx->localSpace,
+                                       ctx->predictedDisplayTime, &aimLoc))) {
+            int valid = 0, tracked = 0;
+            int trackMode = paletteClassifyLocationFlagsForHand(
+                    &ctx->palette.aimTrackLatch, palH, (uint64_t)aimLoc.locationFlags,
+                    &valid, &tracked);
+            if (trackMode != PALETTE_TRACK_MODE_NONE) {
+                LOGI("depth3d: hand %d aim tracking mode: %s", palH,
+                     trackMode == PALETTE_TRACK_MODE_TRACKED_BIT
+                             ? "TRACKED bits active"
+                             : "VALID-only fallback (no TRACKED bits seen yet)");
+            }
+            if (valid) {
+                aimPoseLocal = aimLoc.pose;
+                aimPoseInFrame = aimLoc.pose;
+                if (intoFrame(&f->xform, &aimPoseInFrame)) {
+                    aimPoseOk = 1;
+                    aimTracked = tracked;
+                }
+            }
+        }
+    }
+
+    if (aimPoseOk) {
+        // Log runtime aim->grip relative rotation & grip axes in aim frame once per session
+        // and whenever debug.dreama.palette.mount changes.
+        if ((!ctx->gripInAimLogged || ctx->gripInAimLogPending)
+                && ctx->gripSpaces[palH] != XR_NULL_HANDLE
+                && actionPoseActive(ctx, ctx->gripAction, palH)) {
+            XrSpaceLocation gripLoc = { XR_TYPE_SPACE_LOCATION };
+            if (XR_SUCCEEDED(xrLocateSpace(ctx->gripSpaces[palH], ctx->localSpace,
+                                           ctx->predictedDisplayTime, &gripLoc))) {
+                int gValid = 0, gTracked = 0;
+                paletteClassifyLocationFlags((uint64_t)gripLoc.locationFlags, &gValid, &gTracked);
+                if (gValid) {
+                    PaletteGripInAim gia;
+                    paletteComputeGripInAim(aimPoseLocal, gripLoc.pose, &gia);
+                    LOGEV("depth3d: grip-in-aim hand=%d q=(%.4f,%.4f,%.4f,%.4f) "
+                          "gripX=(%.3f,%.3f,%.3f) gripY=(%.3f,%.3f,%.3f) gripZ=(%.3f,%.3f,%.3f) "
+                          "pos=(%.3f,%.3f,%.3f)m",
+                          palH,
+                          gia.quat.x, gia.quat.y, gia.quat.z, gia.quat.w,
+                          gia.gripXInAim.x, gia.gripXInAim.y, gia.gripXInAim.z,
+                          gia.gripYInAim.x, gia.gripYInAim.y, gia.gripYInAim.z,
+                          gia.gripZInAim.x, gia.gripZInAim.y, gia.gripZInAim.z,
+                          gia.posInAim.x, gia.posInAim.y, gia.posInAim.z);
+                    ctx->gripInAimLogged = 1;
+                    ctx->gripInAimLogPending = 0;
+                }
+            }
+        }
+        *outPose = aimPoseInFrame;
+        *outTracked = aimTracked;
+        return 1;
+    }
+
+    // 2. Fallback: controller grip pose only when aim pose is not valid
     if (ctx->gripSpaces[palH] == XR_NULL_HANDLE
-            || ctx->profileKind[palH] != PROFILE_CONTROLLER
             || !actionPoseActive(ctx, ctx->gripAction, palH)) {
         return 0;
     }
@@ -3572,21 +3647,19 @@ static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, int handTracking,
                                 ctx->predictedDisplayTime, &loc))) {
         return 0;
     }
-    // P4/M3: Per-hand session-latched VALID vs TRACKED classification. On runtimes that never set
-    // TRACKED bits, treat VALID as tracked; once TRACKED is seen on that hand, require TRACKED.
     int valid = 0, tracked = 0;
     int trackMode = paletteClassifyLocationFlagsForHand(
             &ctx->palette.gripTrackLatch, palH, (uint64_t)loc.locationFlags, &valid, &tracked);
     if (trackMode != PALETTE_TRACK_MODE_NONE) {
-        LOGI("depth3d: hand %d grip tracking mode: %s", palH,
+        LOGI("depth3d: hand %d grip fallback tracking mode: %s", palH,
              trackMode == PALETTE_TRACK_MODE_TRACKED_BIT
                      ? "TRACKED bits active" : "VALID-only fallback (no TRACKED bits seen yet)");
     }
     if (!valid || !intoFrame(&f->xform, &loc.pose)) {
         return 0;
     }
-    *outGrip = loc.pose;
-    *outGripTracked = tracked;
+    *outPose = loc.pose;
+    *outTracked = tracked;
     return 1;
 }
 
@@ -3605,7 +3678,7 @@ static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
     int handTracking = isPaletteHandTracking(ctx);
     int gripTracked = 0;
     int palmOpen = 0;
-    int gripValid = locatePaletteGrip(ctx, f, handTracking, outGrip, &gripTracked, &palmOpen);
+    int gripValid = locatePaletteMountPose(ctx, f, handTracking, outGrip, &gripTracked, &palmOpen);
     *outGripValid = gripValid;
     *outGripTracked = gripTracked;
     *outHandTracking = handTracking;
