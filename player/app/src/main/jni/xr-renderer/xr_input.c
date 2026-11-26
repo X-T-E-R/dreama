@@ -987,7 +987,7 @@ void recentreScreen(XrCtx* ctx) {
     int inRoom = ctx->roomHoldingScreen;
     XrPosef* pose = inRoom ? &ctx->savedScreenPose : &ctx->screenPose;
     XrPosef was = *pose;
-    *pose = poseRecentred(was);
+    *pose = screenRecentrePose(was, ctx->screenFaceViewer);
     if (inRoom) {
         // Written when the room hands it back, since what is saved from a
         // room's frames is the wall's placement rather than the user's
@@ -1254,13 +1254,16 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             Vec3 travel = vecSub(gazeHandPos(ctx, aims, h), ctx->grabHandStart);
             carry = gazeDragCarry(ctx, &ctx->grabRamp, travel, ctx->lastInputNs);
         }
-        // M1/T1: Move screen (gaze-carry or rigid-attach), keep tilt/roll facing viewer,
-        // and update screenPlacedDistM from canonical origin every GRAB_MOVE frame.
+        // G2: Move screen (gaze-carry or rigid-attach), tilting to face viewer in pitch & yaw
+        // with zero roll when screenFaceViewer is on (vertical yaw-only when off), and refresh
+        // screenPlacedDistM from canonical origin every GRAB_MOVE frame.
         Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        screenGrabMoveStep(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
-                           carry, ctx->grabScale, headNow,
-                           ctx->grabPitch, ctx->grabRoll,
-                           &ctx->screenPose, &ctx->screenPlacedDistM);
+        screenGrabMoveStepFacing(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
+                                 carry, ctx->grabScale, headNow,
+                                 ctx->screenFaceViewer ? ctx->grabPitch : 0.0f,
+                                 ctx->screenFaceViewer ? ctx->grabRoll : 0.0f,
+                                 ctx->screenFaceViewer,
+                                 &ctx->screenPose, &ctx->screenPlacedDistM);
         return;
     }
 
@@ -1608,6 +1611,9 @@ static void releaseInput(XrCtx* ctx, float* out) {
     }
     ctx->uiHapticSecondAtNs = 0;
     screenInputReset(&ctx->screenCtrl);
+    screenStickBadgeReset(&ctx->stickBadge);
+    ctx->stickBadgeVisible = 0;
+    ctx->stickBadgeAlpha = 0.0f;
     danmakuZoneDragReset(&ctx->dmZoneDrag);
     memset(&ctx->dmZoneOut, 0, sizeof(ctx->dmZoneOut));
     paletteOnSystemOverlay(&ctx->palette, nowNs());
@@ -3557,7 +3563,8 @@ static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, int handTracking,
         return 0;
     }
     if (ctx->gripSpaces[palH] == XR_NULL_HANDLE
-            || ctx->profileKind[palH] != PROFILE_CONTROLLER) {
+            || ctx->profileKind[palH] != PROFILE_CONTROLLER
+            || !actionPoseActive(ctx, ctx->gripAction, palH)) {
         return 0;
     }
     XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
@@ -4080,9 +4087,11 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                 ctx->grabPitch = screenPitch(ctx);
                 ctx->grabRoll = screenRoll(ctx);
             }
-            ctx->screenPose = screenSphereDrag(ctx->grabScreen, ctx->grabAim,
-                                               f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
-                                               ctx->grabPitch, ctx->grabRoll);
+            ctx->screenPose = screenSphereDragFacing(ctx->grabScreen, ctx->grabAim,
+                                                     f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
+                                                     ctx->screenFaceViewer ? ctx->grabPitch : 0.0f,
+                                                     ctx->screenFaceViewer ? ctx->grabRoll : 0.0f,
+                                                     ctx->screenFaceViewer);
             ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
             f->screenPose = ctx->screenPose;
             f->bar = barFrame(ctx);
@@ -4205,9 +4214,72 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     f->out[IN_ADJUST_INCHES] = (float)res.diagonalInches;
     f->out[IN_ADJUST_PRESET] = (float)res.sizePresetIdx;
 
+    // G1: Track which controller arms adjust and step stick badge timing/fade (120/100/150 ms)
+    if (res.stickBadgeArmed) {
+        int bh = ctx->stickBadgeHand;
+        if (ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByHand) {
+            if (ctx->screenCtrl.adjustByGrip) {
+                bh = ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT
+                        : (ctx->grabDown[HAND_LEFT] ? HAND_LEFT : opH);
+            }
+            else {
+                bh = ctx->triggerDown[HAND_RIGHT] ? HAND_RIGHT
+                        : (ctx->triggerDown[HAND_LEFT] ? HAND_LEFT : opH);
+            }
+        }
+        else if (ctx->screenCtrl.gripState == SCREEN_GRIP_SPHERE) {
+            bh = ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT
+                    : (ctx->grabDown[HAND_LEFT] ? HAND_LEFT : opH);
+        }
+        else if (f->hand >= 0 && f->hand < HAND_COUNT && ctx->triggerDown[f->hand]) {
+            bh = f->hand;
+        }
+        else if (ctx->triggerDown[HAND_RIGHT]) {
+            bh = HAND_RIGHT;
+        }
+        else if (ctx->triggerDown[HAND_LEFT]) {
+            bh = HAND_LEFT;
+        }
+        else {
+            bh = opH;
+        }
+        ctx->stickBadgeHand = bh;
+    }
+    ScreenStickBadgeOut badgeOut;
+    screenStickBadgeStep(&ctx->stickBadge, res.stickBadgeArmed,
+                         res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f->now, ctx->colorScaleSupported, &badgeOut);
+    ctx->stickBadgeVisible = badgeOut.visible;
+    ctx->stickBadgeAlpha = badgeOut.alpha;
+    f->out[IN_STICK_BADGE_VISIBLE] = badgeOut.visible ? 1.0f : 0.0f;
+    f->out[IN_STICK_BADGE_STICK_X] = badgeOut.stickX;
+    f->out[IN_STICK_BADGE_STICK_Y] = badgeOut.stickY;
+    f->out[IN_STICK_BADGE_LIMITS] = (float)badgeOut.limitMask;
+
     // Only clicks that began on a control (e.g. visible TransportBar) pass
     // VR_BUTTON_LEFT to Java; screen clicks use IN_LOCAL_PLAY_PAUSE instead.
     *outSuppressLeft = screenShouldSuppressLeft(&ctx->screenCtrl, in.externalGrabActive);
+}
+
+// G1: Computes controller-attached stick badge world pose after final beam/cursor hit is known
+// so the badge shifts outward by its diameter whenever it would cover the ray hit point.
+static void updateStickBadgePose(XrCtx* ctx, const InputFrame* f) {
+    if (!ctx->localMedia || !ctx->stickBadgeVisible) {
+        return;
+    }
+    int h = ctx->stickBadgeHand;
+    if (h < 0 || h >= HAND_COUNT) {
+        h = HAND_RIGHT;
+    }
+    if (!f->aimValid[h] || !f->headValid) {
+        ctx->stickBadgeVisible = 0;
+        return;
+    }
+    Vec3 head = { f->headPose.position.x, f->headPose.position.y, f->headPose.position.z };
+    Vec3 cursor = { ctx->beamEnd.x, ctx->beamEnd.y, ctx->beamEnd.z };
+    int cursorValid = (ctx->beamVisible && !ctx->beamFree) ? 1 : 0;
+    screenComputeStickBadgePose(f->rawAimPoses[h], head, cursor, cursorValid,
+                                h == HAND_LEFT ? 1 : 0, &ctx->stickBadgePose, NULL);
 }
 
 // The parts of a chord as the log names them
@@ -4737,6 +4809,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
 
     if (ctx->grabMode != GRAB_NONE) {
         beamToHandle(ctx, &f);
+        updateStickBadgePose(ctx, &f);
         writeInputPose(ctx, out);
         handBack(env, ctx, out, outArr);
         return;
@@ -4748,6 +4821,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         if (f.hand >= 0 && f.hover != HOVER_NONE && f.hover != HOVER_SCREEN) {
             beamToFurniture(ctx, &f);
         }
+        updateStickBadgePose(ctx, &f);
         ctx->buttonsDown = 0;
         writeInputPose(ctx, out);
         handBack(env, ctx, out, outArr);
@@ -4775,6 +4849,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         updateScroll(ctx, &f, hit);
     }
     beamIntoRoom(ctx, &f);
+    updateStickBadgePose(ctx, &f);
 
     writeInputPose(ctx, out);
     out[IN_PICKER_PICK] = (float)ctx->pickerPick;
@@ -4840,6 +4915,13 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation.z = p[5];
     ctx->screenPose.orientation.w = p[6];
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
+    {
+        // G2: Stored pose preserves full orientation quaternion; on restore enforce
+        // current screenFaceViewer preference (tilted toward viewer origin when ON,
+        // vertical yaw-only when OFF), upgrading legacy vertical elevated poses seamlessly.
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        screenApplyFaceViewerPose(&ctx->screenPose, origin, ctx->screenFaceViewer);
+    }
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
     ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
@@ -4876,4 +4958,21 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetTriggerScreenAdjust(JNIEnv*
     }
     ctx->triggerScreenAdjustOn = enabled ? 1 : 0;
     LOGI("depth3d: trigger screen adjust %s", enabled ? "on" : "off");
+}
+
+// G2: Whether the screen tilts in pitch + yaw to face the viewer (default ON; OFF = vertical).
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* env, jobject thiz,
+                                                                      jlong handle,
+                                                                      jboolean enabled) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->screenFaceViewer = enabled ? 1 : 0;
+    if (ctx->placementValid && roomEffective(ctx) <= 0) {
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        screenApplyFaceViewerPose(&ctx->screenPose, origin, ctx->screenFaceViewer);
+    }
+    LOGI("depth3d: screen face viewer %s", enabled ? "on" : "off");
 }

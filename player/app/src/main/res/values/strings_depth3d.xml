@@ -893,4 +893,14 @@
     <string name="vr_toast_palette_untracked_right">右手柄未追踪，请将手柄移入视野</string>
     <string name="vr_toast_left_hand_discovery">射线可以换到左手：设置 › 手柄与手势</string>
     <string name="vr_toast_right_hand_discovery">射线可以换到右手：设置 › 手柄与手势</string>
+
+    <!-- G1: Controller-attached stick badge while adjusting screen -->
+    <string name="vr_badge_push_far">推远</string>
+    <string name="vr_badge_pull_near">推近</string>
+    <string name="vr_badge_shrink">缩小</string>
+    <string name="vr_badge_enlarge">放大</string>
+
+    <!-- G2: Screen tilts to face viewer -->
+    <string name="settings_screen_face_viewer_title">屏幕朝向我</string>
+    <string name="settings_screen_face_viewer_sub">上下拖动屏幕时自动俯仰对准视线；关闭后始终保持竖直</string>
 </resources>

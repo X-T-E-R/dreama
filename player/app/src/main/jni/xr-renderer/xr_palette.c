@@ -422,10 +422,43 @@ XrPosef paletteComputeBarOpenPose(XrPosef headPose) {
     return paletteComputeUprightPose(pos, head);
 }
 
-// Uncorrected base mount pose:
-// - Controller mode: bottom 8 cm above grip origin, 2 cm toward midline, pitched back 40 deg.
-// - Hand-tracking palm mode: bottom 6 cm above palm center along palm normal (+Z), parallel to palm.
-// Used directly for §6.3 raise-to-show normal check (MUST exclude the 20 deg eye correction).
+// First-principles derivation of controller hand-mount pose in OpenXR 1.0 grip space:
+//
+// 1. OpenXR 1.0 grip pose axes (/user/hand/{left,right}/input/grip/pose, §6.4.2;
+//    verified against make_controller.py & xr_controller.c):
+//      Origin = centre of the user's palm closing around the controller handle
+//      +X     = right (toward body midline on left hand, outward on right hand)
+//      +Y     = up out of the top face / tracking ring of the controller
+//      -Z     = forward along the pointing direction (+Z back toward the viewer)
+//
+// 2. Quad layer local axes (XrCompositionLayerQuad):
+//      +X     = right across the panel face
+//      +Y     = up along the panel face (from bottom edge to top edge)
+//      +Z     = front face normal (must face the viewer's eyes)
+//
+// 3. Orientation (tilt back theta = PALETTE_MOUNT_PITCH_DEG = 35 deg from vertical):
+//    By the right-hand rule around local +X, rotating by -theta yields:
+//      normal_grip = rotX(-theta) * (0, 0, 1) = (0, +sin(theta), +cos(theta))
+//                  = (0, +0.5736, +0.8192)  (face angled 35 deg up toward viewer's eyes)
+//      up_grip     = rotX(-theta) * (0, 1, 0) = (0, +cos(theta), -sin(theta))
+//                  = (0, +0.8192, -0.5736)  (top edge leans 35 deg away along -Z)
+//      right_grip  = (1, 0, 0)
+//
+// 4. Position (bottom edge 3 cm above tracking ring, panel centred over controller):
+//    - PICO 4 tracking ring top is at y_ring_top = +0.070 m (7.0 cm) above grip origin.
+//    - Bottom edge clearance is +0.030 m (3.0 cm) => y_bottom = +0.100 m (10.0 cm).
+//    - Previously, placing bottomLocal at z = 0 and adding halfH * up_grip pushed the panel
+//      centre -4.8 cm forward (-Z) at identity and -11+ cm forward when the wrist pitched
+//      down naturally, making the board appear to float far in front of the controller.
+//    - Anchoring the bottom edge at z_bottom = +(H/2) * sin(theta) = +0.0430 m (+4.30 cm)
+//      cancels the forward cantilever of the tilted half-height vector:
+//        bottom_grip = (0, +0.1000, +0.0430) m
+//        centre_grip = bottom_grip + (H/2) * up_grip
+//                    = (0, 0.1000 + 0.075 * cos(35 deg), +0.0430 - 0.075 * sin(35 deg))
+//                    = (0.0000, +0.1614, 0.0000) m  (strictly centred above grip origin!)
+//        top_grip    = (0, +0.2229, -0.0430) m
+//
+// Hand-tracking palm mode (handTracking != 0): bottom 6 cm above palm centre along +Z.
 XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTracking) {
     XrPosef out;
     if (handTracking) {
@@ -438,17 +471,21 @@ XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTr
         out.orientation = quatNorm(gripPose.orientation);
         return out;
     }
+    float pitchRad = degToRad(PALETTE_MOUNT_PITCH_DEG);
     Vec3 localX = { 1.0f, 0.0f, 0.0f };
-    XrQuaternionf tiltBack = axisAngleQuat(localX, -degToRad(PALETTE_MOUNT_PITCH_DEG));
+    XrQuaternionf tiltBack = axisAngleQuat(localX, -pitchRad);
     XrQuaternionf baseOrient = quatNorm(quatMul(gripPose.orientation, tiltBack));
 
+    float halfH = PALETTE_H_M * 0.5f;
+    // Bottom edge: 3 cm above tracking ring top (+10 cm Y), shifted +halfH*sin(pitch) along +Z
+    // so the tilted panel centre sits directly above grip origin (x = 0, z = 0).
     Vec3 bottomLocal = {
         onRightHand ? -PALETTE_MOUNT_IN_M : PALETTE_MOUNT_IN_M,
         PALETTE_MOUNT_UP_M,
-        0.0f
+        halfH * sinf(pitchRad)
     };
     Vec3 bottomWorld = quatRotate(gripPose.orientation, bottomLocal);
-    Vec3 halfUpLocal = { 0.0f, PALETTE_H_M * 0.5f, 0.0f };
+    Vec3 halfUpLocal = { 0.0f, halfH, 0.0f };
     Vec3 halfUpWorld = quatRotate(baseOrient, halfUpLocal);
 
     out.position.x = gripPose.position.x + bottomWorld.x + halfUpWorld.x;
@@ -464,25 +501,28 @@ static XrPosef computeHandPoseInternal(XrPosef gripPose, Vec3 headPos, int onRig
     XrPosef base = paletteComputeHandBasePose(gripPose, onRightHand, handTracking);
     Vec3 center = { base.position.x, base.position.y, base.position.z };
 
-    // Eye-facing correction: rotate base normal toward eye by at most 20 deg
-    Vec3 fwdNormalLocal = { 0.0f, 0.0f, 1.0f };
-    Vec3 baseNormal = quatRotate(base.orientation, fwdNormalLocal);
-    Vec3 toEye = vecSub(headPos, center);
-    float dist = vecLen(toEye);
+    // G3: Rigid mount — eye-correction (PALETTE_EYE_CORRECT_MAX_DEG = 0) and orientation LPF
+    // (PALETTE_EYE_LPF_TAU_S = 0) are disabled so the board tracks the controller 1:1 with
+    // zero lag and its bottom edge never swings away from the controller ring.
     XrQuaternionf targetOrient = base.orientation;
-    if (dist > 1e-4f) {
-        toEye.x /= dist;
-        toEye.y /= dist;
-        toEye.z /= dist;
-        XrQuaternionf corr = clampedAlignQuat(baseNormal, toEye,
-                                              degToRad(PALETTE_EYE_CORRECT_MAX_DEG));
-        targetOrient = quatNorm(quatMul(corr, base.orientation));
+    if (PALETTE_EYE_CORRECT_MAX_DEG > 1e-4f) {
+        Vec3 fwdNormalLocal = { 0.0f, 0.0f, 1.0f };
+        Vec3 baseNormal = quatRotate(base.orientation, fwdNormalLocal);
+        Vec3 toEye = vecSub(headPos, center);
+        float dist = vecLen(toEye);
+        if (dist > 1e-4f) {
+            toEye.x /= dist;
+            toEye.y /= dist;
+            toEye.z /= dist;
+            XrQuaternionf corr = clampedAlignQuat(baseNormal, toEye,
+                                                  degToRad(PALETTE_EYE_CORRECT_MAX_DEG));
+            targetOrient = quatNorm(quatMul(corr, base.orientation));
+        }
     }
 
-    // 100 ms exponential low-pass filter on orientation to damp wrist tremor (position stays 1:1)
     XrQuaternionf finalOrient = targetOrient;
     if (lpfOrient != NULL && lpfValid != NULL) {
-        if (!*lpfValid || dt <= 0.0f) {
+        if (PALETTE_EYE_LPF_TAU_S <= 1e-4f || !*lpfValid || dt <= 0.0f) {
             *lpfOrient = targetOrient;
             *lpfValid = 1;
         }

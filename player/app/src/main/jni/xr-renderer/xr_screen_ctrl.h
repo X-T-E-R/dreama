@@ -102,6 +102,15 @@
 #define SCREEN_READOUT_FOV_H_DEG   2.8f
 #define SCREEN_READOUT_DROP_DEG    18.0f
 
+// G1: Controller-attached stick badge timing & geometry (local playback only)
+#define STICK_BADGE_DELAY_NS         120000000LL // 120 ms hold before appearing
+#define STICK_BADGE_FADE_IN_NS       100000000LL // 100 ms fade in
+#define STICK_BADGE_FADE_OUT_NS      150000000LL // 150 ms fade out on release
+#define STICK_BADGE_UP_M             0.06f       // 6 cm above aim pose origin (world up)
+#define STICK_BADGE_FWD_M            0.16f       // 16 cm in front along aim direction
+#define STICK_BADGE_DIAMETER_M       0.09f       // 9 cm diameter disc
+#define STICK_BADGE_OCCLUDE_MARGIN_M 0.005f      // 5 mm cursor clearance margin
+
 // Diagonal inches constant for 16:9 picture: cos(atan(9/16)) = 0.8716 (§6.12)
 #define SCREEN_DIAG_WIDTH_RATIO    0.8716f
 #define SCREEN_METRES_PER_INCH     0.0254f
@@ -314,7 +323,34 @@ typedef struct {
     float distM;
     int diagonalInches;
     int sizePresetIdx;
+
+    // G1: Controller-attached stick badge outputs (replaces old 350 ms showHintToast)
+    int stickBadgeArmed;
+    float stickBadgeStickX;
+    float stickBadgeStickY;
+    int stickBadgeLimits;
 } ScreenInputResult;
+
+// G1: Controller-attached stick badge fade & timing state (120 ms hold, 100 ms in, 150 ms out)
+typedef struct {
+    int armed;
+    int64_t armStartNs;
+    int fadeTarget;
+    int fadeRunning;
+    int64_t fadeStartNs;
+    float fadeStartAlpha;
+    float fadeAlpha;
+    int lastLimitMask;
+} ScreenStickBadgeState;
+
+typedef struct {
+    int visible;
+    int armed;
+    float alpha;
+    float stickX;
+    float stickY;
+    int limitMask;
+} ScreenStickBadgeOut;
 
 // ---- Screen size, distance, inches & curvature math ----
 
@@ -406,18 +442,43 @@ float screenCurvedChordZ(float radius, float halfAngle);
 int screenTransportBarHit(float u, float v, float videoAspect);
 int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac);
 
+// G2: Screen facing orientations — full pitch+yaw with zero roll (top edge horizontal)
+// vs legacy vertical (yaw-only, zero pitch and roll).
+XrQuaternionf screenOrientFaceViewer(Vec3 screenPos, Vec3 headPos, float fallbackYaw);
+XrQuaternionf screenOrientVertical(Vec3 screenPos, Vec3 headPos, float fallbackYaw);
+// G2: Applies screenFaceViewer orientation rule to a restored or toggled screen pose.
+void screenApplyFaceViewerPose(XrPosef* pose, Vec3 headPos, int faceViewer);
+// G2: Recentres screen straight ahead, vertical, preserving 3D distance when faceViewer is on.
+XrPosef screenRecentrePose(XrPosef screen, int faceViewer);
+
 // Grip-on-screen sphere drag preserving distance from headPos and facing viewer
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
+XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                               Vec3 headPos, float grabPitch, float grabRoll,
+                               int faceViewer);
 
 // Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
-// facing viewer while keeping grabPitch/grabRoll) AND refreshes screenPlacedDistM from the
-// canonical reference origin (0, 0, 0) so head lean never perturbs placed distance.
+// facing viewer) AND refreshes screenPlacedDistM from the canonical reference origin (0, 0, 0).
 void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                         Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
+void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                              Vec3 carry, float grabScale, Vec3 headPos,
+                              float grabPitch, float grabRoll, int faceViewer,
+                              XrPosef* ioScreenPose, float* ioPlacedDistM);
 void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
+
+// G1: Stick badge 4-direction limit mask, fade/delay state machine, and controller-attached pose
+int screenComputeStickBadgeLimits(float fovDeg, float distM, int distLimitDir, int sizeLimitDir);
+void screenStickBadgeReset(ScreenStickBadgeState* st);
+void screenStickBadgeStep(ScreenStickBadgeState* st, int armed, float stickX, float stickY,
+                          int limitMask, int64_t nowNs, int colorScaleSupported,
+                          ScreenStickBadgeOut* out);
+void screenComputeStickBadgePose(XrPosef aimPose, Vec3 headPos,
+                                 Vec3 cursorWorld, int cursorValid, int isLeftHand,
+                                 XrPosef* outPose, int* outShifted);
 
 // Screen-adjust rollback snapshot shared by B-undo and focus-loss releaseInput (M2)
 typedef struct {

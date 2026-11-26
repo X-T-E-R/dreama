@@ -92,6 +92,7 @@ typedef struct {
     XrCompositionLayerQuad transport;
     XrCompositionLayerCylinderKHR transportCylinder;
     XrCompositionLayerQuad palette;
+    XrCompositionLayerQuad stickBadge;
     XrCompositionLayerQuad handle;
     XrCompositionLayerQuad envButton;
     XrCompositionLayerQuad cogButton;
@@ -187,6 +188,7 @@ typedef struct {
 // Maps a pushed FrameLayers pointer to its production drop-ladder slot kind.
 static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->toast) return OVERLAY_SLOT_TOAST;
+    if (layer == &layers->stickBadge) return OVERLAY_SLOT_STICK_BADGE;
     if (layer == &layers->models) return OVERLAY_SLOT_MODELS;
     if (layer == &layers->cogMark[COG_OPTION_COUNT]) return OVERLAY_SLOT_COG_HOVER;
     if (layer == &layers->cogButton) return OVERLAY_SLOT_COG_BUTTON;
@@ -424,6 +426,20 @@ static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
               ctx->paletteSwapchain, PALETTE_TEX_W, PALETTE_TEX_H, view->space,
               ctx->palettePose.pose, PALETTE_W_M * s, PALETTE_H_M * s);
     pushLayer(ctx, layers, &layers->palette);
+}
+
+// G1: Controller-attached stick badge (9 cm round disc, 256x256, local playback only).
+static void addStickBadgeLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (!ctx->localMedia || !ctx->stickBadgeVisible || !ctx->stickBadgeArtReady
+            || ctx->stickBadgeAlpha <= 0.001f
+            || ctx->stickBadgeSwapchain == XR_NULL_HANDLE) {
+        return;
+    }
+    const void* next = fadeNext(ctx, layers, FADE_SLOT_STICK_BADGE, 1, ctx->stickBadgeAlpha);
+    quadLayer(&layers->stickBadge, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+              ctx->stickBadgeSwapchain, STICK_BADGE_TEX_SIZE, STICK_BADGE_TEX_SIZE,
+              view->space, ctx->stickBadgePose, STICK_BADGE_DIAMETER_M, STICK_BADGE_DIAMETER_M);
+    pushLayer(ctx, layers, &layers->stickBadge);
 }
 
 // The ambilight glow behind the picture
@@ -2021,6 +2037,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         addKeyboardLayers(ctx, &view, &layers);
         addPaletteLayer(ctx, &view, &layers);
         addModelLayer(ctx, &layers);
+        addStickBadgeLayer(ctx, &view, &layers);
         addPointerLayers(ctx, &view, &layers);
     }
     // Over everything in the scene, since it hangs off the eyes, but under

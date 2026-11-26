@@ -63,6 +63,7 @@ public class PreferenceConfiguration {
     public static final String VR_DISTANCE_PREF_STRING = "seekbar_vr_distance";
     public static final String VR_SCREEN_SIZE_PREF_STRING = "seekbar_vr_screen_size";
     public static final String VR_CURVATURE_PREF_STRING = "seekbar_vr_curvature";
+    public static final String VR_SCREEN_FACE_VIEWER_PREF_STRING = "checkbox_vr_screen_face_viewer";
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
     // VR quick palette hand mount (false = left hand default, true = right hand mirrored, §3.8 & §6.3)
     public static final String VR_PALETTE_HAND_RIGHT_PREF_STRING = "checkbox_vr_palette_hand_right";
@@ -231,6 +232,7 @@ public class PreferenceConfiguration {
     private static final int DEFAULT_VR_DISTANCE = 30;
     private static final int DEFAULT_VR_SCREEN_SIZE = 30;
     private static final int DEFAULT_VR_CURVATURE = 0;
+    public static final boolean DEFAULT_VR_SCREEN_FACE_VIEWER = true;
     public static final boolean DEFAULT_VR_TRIGGER_SCREEN_ADJUST = true;
     public static final boolean DEFAULT_VR_PALETTE_HAND_RIGHT = false;
     public static final boolean DEFAULT_VR_PALETTE_RAISE_TO_SHOW = true;
@@ -366,6 +368,8 @@ public class PreferenceConfiguration {
     public int vrScreenSize;
     // 0 to 100
     public int vrCurvature;
+    // G2: Whether the screen tilts in pitch+yaw to face the viewer (default true; false = always vertical)
+    public boolean vrScreenFaceViewer;
     // Whether holding trigger + stick adjusts screen distance/size in local playback (§3.8)
     public boolean vrTriggerScreenAdjust;
     // Whether the VR quick palette mounts on the right controller instead of left (§3.8)
@@ -706,6 +710,11 @@ public class PreferenceConfiguration {
 
     static boolean headAimOn(SharedPreferences prefs) {
         return prefs.getBoolean(VR_HEAD_AIM_PREF_STRING, DEFAULT_VR_HEAD_AIM);
+    }
+
+    public static boolean screenFaceViewerOn(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_SCREEN_FACE_VIEWER_PREF_STRING,
+                DEFAULT_VR_SCREEN_FACE_VIEWER);
     }
 
     public static boolean triggerScreenAdjustOn(SharedPreferences prefs) {
@@ -1535,6 +1544,7 @@ public class PreferenceConfiguration {
         config.vrScreenSize = prefs.getInt(VR_SCREEN_SIZE_PREF_STRING, DEFAULT_VR_SCREEN_SIZE);
         config.vrCurvature = clampCurvature(
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
+        config.vrScreenFaceViewer = screenFaceViewerOn(prefs);
         config.vrTriggerScreenAdjust = triggerScreenAdjustOn(prefs);
         config.vrPaletteOnRightHand = paletteOnRightHand(prefs);
         config.vrPaletteRaiseToShow = paletteRaiseToShowOn(prefs);

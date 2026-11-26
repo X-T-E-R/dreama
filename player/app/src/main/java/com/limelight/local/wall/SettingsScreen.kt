@@ -612,6 +612,16 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     }
+                    item("screen-face-viewer") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_screen_face_viewer_title),
+                            sub = stringResource(R.string.settings_screen_face_viewer_sub),
+                        ) {
+                            WallSwitch(snapshot.screenFaceViewer) {
+                                update { StreamSettingsMapper.setScreenFaceViewer(store, it) }
+                            }
+                        }
+                    }
                     item("env") {
                         SettingRow(
                             title = stringResource(R.string.settings_env_title),

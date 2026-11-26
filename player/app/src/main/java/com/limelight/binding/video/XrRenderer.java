@@ -254,6 +254,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private String lastDmZoneReadoutKey;
     private volatile int lastDanmakuArea = 1;
     private final ScreenReadout.ReadoutCache screenReadoutCache = new ScreenReadout.ReadoutCache();
+    private com.limelight.local.StickBadgeRenderer stickBadgeRenderer;
     private String[] screenPresetLabels;
     private String screenInchUnit;
     // The marks on the display tab's cells, drawn on the frame loop when one
@@ -592,6 +593,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native void nativeSetHandHint(long ctx, boolean wanted);
     // Whether holding trigger+stick enters screen adjustment in local playback (§3.8)
     private native void nativeSetTriggerScreenAdjust(long ctx, boolean enabled);
+    // G2: Whether screen tilts in pitch+yaw to face viewer (default true; false = vertical)
+    private native void nativeSetScreenFaceViewer(long ctx, boolean enabled);
+    // G1: Upload 256x256 RGBA stick badge pixels (local playback only, lazy swapchain)
+    private native void nativeUploadStickBadge(long ctx, ByteBuffer pixels);
     private native void nativeUploadStereoButton(long ctx, ByteBuffer off, ByteBuffer on);
     private native void nativeUploadRayButton(long ctx, ByteBuffer off, ByteBuffer on);
     private native void nativeUploadAimButton(long ctx, ByteBuffer off, ByteBuffer on);
@@ -1089,6 +1094,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         DepthPresets.values(depthSpec.defaultSeparation));
                 nativeSetPicture(nativeCtx, prefs.vrPicture);
                 nativeSetDepthRate(nativeCtx, prefs.vrDepthRate);
+                nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
                 restoreScreenPose();
                 startEnvironment(prefs);
                 // A few milliseconds here, and the first frame has it
@@ -1606,6 +1612,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             updateCogClock();
             updateKeyboardSheet();
             updateToast();
+            updateStickBadge();
             updateClickSound(prefs);
 
             // Switched off, the warp draws flat and the model is left idle.
@@ -1836,6 +1843,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         };
         screenInchUnit = prefsContext.getString(R.string.vr_screen_unit_inch);
         screenReadoutCache.reset();
+        if (localMedia) {
+            stickBadgeRenderer = new com.limelight.local.StickBadgeRenderer(
+                    prefsContext.getString(R.string.vr_badge_push_far),
+                    prefsContext.getString(R.string.vr_badge_pull_near),
+                    prefsContext.getString(R.string.vr_badge_shrink),
+                    prefsContext.getString(R.string.vr_badge_enlarge));
+        } else {
+            stickBadgeRenderer = null;
+        }
         screenAdjustActive = false;
         lastReportedContentPhi = -1.0f;
         lastReportedTransportYieldV = -1.0f;
@@ -1860,6 +1876,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         nativeSetGamepad(nativeCtx, prefs.vrGamepadToggle, prefs.deadzonePercentage);
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
+        nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
         nativeSetPaletteOptions(nativeCtx, prefs.vrPaletteRaiseToShow,
                 BuildConfig.DEBUG && prefs.vrPaletteDebugPoke,
@@ -2697,6 +2714,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             }
         }
         click.release();
+    }
+
+    // G1: Draws & uploads the 256x256 controller stick badge strictly on local playback
+    // and only when quantized stick deflection or limit mask changes (zero render-thread allocs).
+    private void updateStickBadge() {
+        if (!localMedia || stickBadgeRenderer == null
+                || inputState[IN_STICK_BADGE_VISIBLE] == 0.0f) {
+            return;
+        }
+        ByteBuffer sheet = stickBadgeRenderer.drawIfChanged(
+                inputState[IN_STICK_BADGE_STICK_X],
+                inputState[IN_STICK_BADGE_STICK_Y],
+                (int)inputState[IN_STICK_BADGE_LIMITS]);
+        if (sheet != null) {
+            nativeUploadStickBadge(nativeCtx, sheet);
+        }
     }
 
     // Queues the notices raised on this side since the last frame, then draws

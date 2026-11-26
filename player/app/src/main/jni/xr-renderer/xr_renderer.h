@@ -208,7 +208,8 @@ static inline int64_t nowNs(void) {
 #define FADE_SLOT_SPLASH FADE_PANELS
 #define FADE_SLOT_TOAST (FADE_PANELS + 1)
 #define FADE_SLOT_PALETTE (FADE_PANELS + 2)
-#define FADE_SLOTS (FADE_PANELS + 3)
+#define FADE_SLOT_STICK_BADGE (FADE_PANELS + 3)
+#define FADE_SLOTS (FADE_PANELS + 4)
 
 // Solid dark translucent backdrop texture for passthrough dimmer ("调暗", 待头显验证)
 #define DIMMER_TEX 16
@@ -1409,6 +1410,8 @@ typedef struct XrCtx {
 
     // depth3d G1: local-playback screen manipulation, continuous curvature & UI haptics
     int triggerScreenAdjustOn;
+    // G2: 1 = screen tilts in pitch + yaw to face viewer (default), 0 = always vertical
+    int screenFaceViewer;
     ScreenInputState screenCtrl;
     ScreenAdjustSnapshot adjustSnap;
     int screenAdjustActive;
@@ -1421,6 +1424,19 @@ typedef struct XrCtx {
     int64_t uiHapticSecondDurNs;
     float uiHapticSecondAmp;
     int uiHapticSecondHand;
+
+    // G1: Controller-attached stick badge (local playback only, lazy 256x256 swapchain)
+    ScreenStickBadgeState stickBadge;
+    int stickBadgeHand;
+    int stickBadgeVisible;
+    float stickBadgeAlpha;
+    XrPosef stickBadgePose;
+    XrSwapchain stickBadgeSwapchain;
+    uint32_t stickBadgeImageCount;
+    XrSwapchainImageOpenGLESKHR* stickBadgeImages;
+    int stickBadgeArtReady;
+    atomic_int stickBadgeSwapchainFailed;
+    unsigned char* stickBadgeFlipBuf;
 
     // depth3d G2: controller-mounted & pinnable VR quick palette (single quad layer)
     PaletteState palette;

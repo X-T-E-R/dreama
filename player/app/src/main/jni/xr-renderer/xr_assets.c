@@ -576,6 +576,8 @@ void freeArtSheets(XrCtx* ctx) {
     ctx->paletteFlipBuf = NULL;
     free(ctx->subtitleFlipBuf);
     ctx->subtitleFlipBuf = NULL;
+    free(ctx->stickBadgeFlipBuf);
+    ctx->stickBadgeFlipBuf = NULL;
 }
 
 // The thumbnail grid and the button that opens it, both drawn as Bitmaps in
@@ -1178,6 +1180,50 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadSubtitle(JNIEnv* env, jo
     if (uploadArt(ctx, ctx->subtitleSwapchain, ctx->subtitleImages,
                   ctx->subtitleFlipBuf, SUBTITLE_TEX_W, SUBTITLE_TEX_H)) {
         ctx->subtitleArtReady = (int)cueId;
+    }
+}
+
+// G1: Lazily allocates 256x256 stickBadgeSwapchain strictly for localMedia on first actual
+// badge render (PC streaming allocates 0 swapchains & 0 bytes). Persistent flip buffer keeps
+// subsequent render-thread uploads completely allocation-free.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadStickBadge(JNIEnv* env, jobject thiz,
+                                                                   jlong handle, jobject sheet) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localMedia || sheet == NULL
+            || atomic_load_explicit(&ctx->stickBadgeSwapchainFailed, memory_order_relaxed)) {
+        return;
+    }
+    const unsigned char* px = (*env)->GetDirectBufferAddress(env, sheet);
+    if (!artBufferFits(env, sheet, px, STICK_BADGE_TEX_SIZE, STICK_BADGE_TEX_SIZE)) {
+        return;
+    }
+    if (ctx->stickBadgeSwapchain == XR_NULL_HANDLE) {
+        if (!createArtSwapchain(ctx, STICK_BADGE_TEX_SIZE, STICK_BADGE_TEX_SIZE,
+                                "create stick badge swapchain",
+                                &ctx->stickBadgeSwapchain, &ctx->stickBadgeImages,
+                                &ctx->stickBadgeImageCount)) {
+            LOGW("depth3d: stick badge swapchain creation failed; latching unavailable");
+            atomic_store_explicit(&ctx->stickBadgeSwapchainFailed, 1, memory_order_relaxed);
+            return;
+        }
+    }
+    size_t stride = (size_t)STICK_BADGE_TEX_SIZE * 4;
+    if (ctx->stickBadgeFlipBuf == NULL) {
+        ctx->stickBadgeFlipBuf = malloc(stride * STICK_BADGE_TEX_SIZE);
+        if (ctx->stickBadgeFlipBuf == NULL) {
+            LOGE("depth3d: no memory for stick badge flip buffer");
+            atomic_store_explicit(&ctx->stickBadgeSwapchainFailed, 1, memory_order_relaxed);
+            return;
+        }
+    }
+    for (int y = 0; y < STICK_BADGE_TEX_SIZE; y++) {
+        memcpy(ctx->stickBadgeFlipBuf + stride * y,
+               px + stride * (STICK_BADGE_TEX_SIZE - 1 - y), stride);
+    }
+    if (uploadArt(ctx, ctx->stickBadgeSwapchain, ctx->stickBadgeImages,
+                  ctx->stickBadgeFlipBuf, STICK_BADGE_TEX_SIZE, STICK_BADGE_TEX_SIZE)) {
+        ctx->stickBadgeArtReady = 1;
     }
 }
 

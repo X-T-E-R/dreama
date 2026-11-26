@@ -352,6 +352,7 @@ data class Depth3dSettingsSnapshot(
         ScreenReadout.clampDist(actualScreenDistanceDm / 10f),
     ),
     val triggerScreenAdjust: Boolean = PreferenceConfiguration.DEFAULT_VR_TRIGGER_SCREEN_ADJUST,
+    val screenFaceViewer: Boolean = PreferenceConfiguration.DEFAULT_VR_SCREEN_FACE_VIEWER,
     val paletteHand: PaletteHand = PaletteHand.LEFT,
     val paletteRaiseToShow: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_RAISE_TO_SHOW,
     val debugPalettePoke: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_DEBUG_POKE,
@@ -402,6 +403,7 @@ object StreamSettingsMapper {
     const val KEY_SCREEN_SIZE = PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING
     const val KEY_SCREEN_DISTANCE = PreferenceConfiguration.VR_DISTANCE_PREF_STRING
     const val KEY_CURVATURE = PreferenceConfiguration.VR_CURVATURE_PREF_STRING
+    const val KEY_SCREEN_FACE_VIEWER = PreferenceConfiguration.VR_SCREEN_FACE_VIEWER_PREF_STRING
     const val KEY_TRIGGER_SCREEN_ADJUST = PreferenceConfiguration.VR_TRIGGER_SCREEN_ADJUST_PREF_STRING
     const val KEY_PALETTE_HAND_RIGHT = PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING
     const val KEY_PALETTE_RAISE_TO_SHOW = PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING
@@ -556,6 +558,7 @@ object StreamSettingsMapper {
             screenFovDeg = fovDeg,
             screenDiagonalInches = diagInches,
             triggerScreenAdjust = cfg.vrTriggerScreenAdjust,
+            screenFaceViewer = cfg.vrScreenFaceViewer,
             paletteHand = if (cfg.vrPaletteOnRightHand) PaletteHand.RIGHT else PaletteHand.LEFT,
             paletteRaiseToShow = cfg.vrPaletteRaiseToShow,
             debugPalettePoke = cfg.vrPaletteDebugPoke,
@@ -733,6 +736,11 @@ object StreamSettingsMapper {
             .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
         store.putInt(KEY_SCREEN_DISTANCE, newDistDm)
         store.putInt(KEY_SCREEN_SIZE, newSizeDm)
+    }
+
+    /** Setting: "屏幕朝向我" (G2: default ON = tilts in pitch+yaw; OFF = always vertical). */
+    fun setScreenFaceViewer(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(KEY_SCREEN_FACE_VIEWER, enabled)
     }
 
     /** Setting: "按住扳机调整屏幕" (§3.8, §6.4 Rule 12). */

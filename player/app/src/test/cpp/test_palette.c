@@ -59,61 +59,101 @@ static void testHandMountPoseAndRightHandMirror(void) {
 
     CHECK(validL == 1);
     CHECK(validR == 1);
-    // Left hand shifts +2 cm toward midline (+X), right hand shifts -2 cm (-X)
-    CHECK_NEAR(pL.position.x, -0.15f + PALETTE_MOUNT_IN_M, 1e-4f);
-    CHECK_NEAR(pR.position.x,  0.15f - PALETTE_MOUNT_IN_M, 1e-4f);
+    // G3: Centred horizontally over the controller (0 cm lateral offset)
+    CHECK_NEAR(pL.position.x, -0.15f, 1e-4f);
+    CHECK_NEAR(pR.position.x,  0.15f, 1e-4f);
     // Exact horizontal mirror: X is negated, Y and Z are identical
     CHECK_NEAR(pL.position.x, -pR.position.x, 1e-4f);
     CHECK_NEAR(pL.position.y,  pR.position.y, 1e-4f);
     CHECK_NEAR(pL.position.z,  pR.position.z, 1e-4f);
 
-    // Bottom edge is 8 cm above grip, center adds half-height rotated by 40 deg pitch back
+    // 1. Identity grip pose:
+    // Bottom edge is 3 cm above the 7 cm tracking ring (+10 cm Y), tilted back 35 deg around +X,
+    // with bottom Z anchored at +halfH*sin(35 deg) so panel centre sits directly above grip origin
+    // (0, +10 cm + 7.5 cm * cos(35 deg), 0) = (0, +16.144 cm, 0) and normal = (0, +sin35, +cos35).
     float pitchRad = PALETTE_MOUNT_PITCH_DEG * (float)M_PI / 180.0f;
-    float expectedY = -0.25f + PALETTE_MOUNT_UP_M + (PALETTE_H_M * 0.5f) * cosf(pitchRad);
-    float expectedZ = -0.45f - (PALETTE_H_M * 0.5f) * sinf(pitchRad);
-    CHECK_NEAR(pL.position.y, expectedY, 1e-4f);
-    CHECK_NEAR(pL.position.z, expectedZ, 1e-4f);
+    float centerUpM = PALETTE_MOUNT_UP_M + (PALETTE_H_M * 0.5f) * cosf(pitchRad);
+    CHECK_NEAR(PALETTE_W_M, 0.20f, 1e-5f);
+    CHECK_NEAR(PALETTE_H_M, 0.15f, 1e-5f);
+    CHECK_NEAR(PALETTE_MOUNT_PITCH_DEG, 35.0f, 1e-4f);
+    CHECK_NEAR(pL.position.y, -0.25f + centerUpM, 1e-4f);
+    CHECK_NEAR(pL.position.z, -0.45f, 1e-4f);
 
-    // Eye-facing correction capped at <= 20 deg from base normal:
-    // Turn grip 90 deg left so base normal points along -X; eye correction must
-    // NOT rotate normal more than 20 deg toward head.
-    Vec3 up = { 0.0f, 1.0f, 0.0f };
-    XrPosef sideGrip = identityPose(0.0f, -0.20f, -0.50f);
-    sideGrip.orientation = axisAngleQuat(up, (float)M_PI * 0.5f);
-    XrPosef pSide = paletteComputeHandPose(sideGrip, head, 0, NULL, NULL, 0.0f);
-    Vec3 localX = { 1.0f, 0.0f, 0.0f };
-    XrQuaternionf baseQ = quatNorm(quatMul(sideGrip.orientation,
-                                           axisAngleQuat(localX, -pitchRad)));
     Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
-    Vec3 baseN = quatRotate(baseQ, zLocal);
-    Vec3 corrN = quatRotate(pSide.orientation, zLocal);
-    float dot = vecDot(baseN, corrN);
-    if (dot > 1.0f) dot = 1.0f;
-    float corrDeg = acosf(dot) * 180.0f / (float)M_PI;
-    CHECK(corrDeg <= PALETTE_EYE_CORRECT_MAX_DEG + 0.1f);
-    CHECK(corrDeg >= PALETTE_EYE_CORRECT_MAX_DEG - 0.5f);
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 nId = quatRotate(pL.orientation, zLocal);
+    CHECK_NEAR(nId.x, 0.0f, 1e-4f);
+    CHECK_NEAR(nId.y, sinf(pitchRad), 1e-4f);
+    CHECK_NEAR(nId.z, cosf(pitchRad), 1e-4f);
 
-    // 100 ms LPF damps a sudden 30 deg wrist jump rather than snapping in 1 frame
+    // Verify bottom edge sits exactly 3 cm above 7 cm tracking ring (+10 cm above grip Y)
+    Vec3 uId = quatRotate(pL.orientation, yLocal);
+    float botY = pL.position.y - (PALETTE_H_M * 0.5f) * uId.y;
+    float botZ = pL.position.z - (PALETTE_H_M * 0.5f) * uId.z;
+    CHECK_NEAR(botY, -0.25f + PALETTE_RING_TOP_M + PALETTE_RING_CLEARANCE_M, 1e-4f);
+    CHECK_NEAR(botZ, -0.45f + (PALETTE_H_M * 0.5f) * sinf(pitchRad), 1e-4f);
+
+    // 2. Yaw +90 deg grip pose (controller pointing along -X):
+    // Panel centre stays strictly above grip (same Y, X/Z = grip X/Z); normal rotates to (+cos35, +sin35, 0).
+    Vec3 up = { 0.0f, 1.0f, 0.0f };
+    XrPosef yaw90Grip = identityPose(-0.10f, -0.20f, -0.50f);
+    yaw90Grip.orientation = axisAngleQuat(up, (float)M_PI * 0.5f);
+    XrPosef pYaw90 = paletteComputeHandPose(yaw90Grip, head, 0, NULL, NULL, 0.0f);
+    CHECK_NEAR(pYaw90.position.x, -0.10f, 1e-4f);
+    CHECK_NEAR(pYaw90.position.y, -0.20f + centerUpM, 1e-4f);
+    CHECK_NEAR(pYaw90.position.z, -0.50f, 1e-4f);
+    Vec3 nYaw90 = quatRotate(pYaw90.orientation, zLocal);
+    CHECK_NEAR(nYaw90.x, cosf(pitchRad), 1e-4f);
+    CHECK_NEAR(nYaw90.y, sinf(pitchRad), 1e-4f);
+    CHECK_NEAR(nYaw90.z, 0.0f, 1e-4f);
+
+    // 3. Pitched +45 deg (tilted back toward viewer) AND -45 deg (pitched forward):
+    // Because centre_grip = (0, +centerUpM, 0), centre moves purely along rotated grip +Y
+    // with zero extra forward offset, and normal rotates rigidly by +/-45 deg.
+    Vec3 localX = { 1.0f, 0.0f, 0.0f };
+    float deg45 = 45.0f * (float)M_PI / 180.0f;
+    XrPosef pitchUp45 = identityPose(0.0f, -0.20f, -0.45f);
+    pitchUp45.orientation = axisAngleQuat(localX, deg45);
+    XrPosef pUp45 = paletteComputeHandPose(pitchUp45, head, 0, NULL, NULL, 0.0f);
+    CHECK_NEAR(pUp45.position.x, 0.0f, 1e-4f);
+    CHECK_NEAR(pUp45.position.y, -0.20f + centerUpM * cosf(deg45), 1e-4f);
+    CHECK_NEAR(pUp45.position.z, -0.45f + centerUpM * sinf(deg45), 1e-4f);
+    Vec3 nUp45 = quatRotate(pUp45.orientation, zLocal);
+    float netUpRad = deg45 - pitchRad; // +10 deg around +X
+    CHECK_NEAR(nUp45.x, 0.0f, 1e-4f);
+    CHECK_NEAR(nUp45.y, -sinf(netUpRad), 1e-4f);
+    CHECK_NEAR(nUp45.z,  cosf(netUpRad), 1e-4f);
+
+    XrPosef pitchFwd45 = identityPose(0.0f, -0.20f, -0.45f);
+    pitchFwd45.orientation = axisAngleQuat(localX, -deg45);
+    XrPosef pFwd45 = paletteComputeHandPose(pitchFwd45, head, 0, NULL, NULL, 0.0f);
+    CHECK_NEAR(pFwd45.position.x, 0.0f, 1e-4f);
+    CHECK_NEAR(pFwd45.position.y, -0.20f + centerUpM * cosf(deg45), 1e-4f);
+    CHECK_NEAR(pFwd45.position.z, -0.45f - centerUpM * sinf(deg45), 1e-4f);
+    Vec3 nFwd45 = quatRotate(pFwd45.orientation, zLocal);
+    float netFwdRad = deg45 + pitchRad; // -80 deg around +X -> normal tilted +80 deg up
+    CHECK_NEAR(nFwd45.x, 0.0f, 1e-4f);
+    CHECK_NEAR(nFwd45.y, sinf(netFwdRad), 1e-4f);
+    CHECK_NEAR(nFwd45.z, cosf(netFwdRad), 1e-4f);
+
+    // 4. Rigid tracking (zero multi-frame lag): sudden 30 deg wrist jump + 20 cm translation
+    // lands on exact target pose on the very first frame (<= 1 frame lag, zero LPF tail).
     XrQuaternionf lpf = { 0, 0, 0, 1 };
     int lpfOk = 0;
-    XrPosef p0 = paletteComputeHandPose(leftGrip, head, 0, &lpf, &lpfOk, 0.016f);
+    (void)paletteComputeHandPose(leftGrip, head, 0, &lpf, &lpfOk, 0.011f);
     XrPosef jumpedGrip = leftGrip;
+    jumpedGrip.position.x += 0.20f;
     jumpedGrip.orientation = axisAngleQuat(up, 30.0f * (float)M_PI / 180.0f);
-    XrPosef p1 = paletteComputeHandPose(jumpedGrip, head, 0, &lpf, &lpfOk, 0.016f);
-    XrPosef pTarget = paletteComputeHandPose(jumpedGrip, head, 0, NULL, NULL, 0.0f);
-    Vec3 n0 = quatRotate(p0.orientation, zLocal);
+    XrPosef p1 = paletteComputeHandPose(jumpedGrip, head, 0, &lpf, &lpfOk, 0.011f);
+    XrPosef pTarget = paletteComputeHandBasePose(jumpedGrip, 0, 0);
+    CHECK_NEAR(p1.position.x, pTarget.position.x, 1e-5f);
+    CHECK_NEAR(p1.position.y, pTarget.position.y, 1e-5f);
+    CHECK_NEAR(p1.position.z, pTarget.position.z, 1e-5f);
     Vec3 n1 = quatRotate(p1.orientation, zLocal);
     Vec3 nT = quatRotate(pTarget.orientation, zLocal);
-    float dStart = acosf(fminf(1.0f, vecDot(n0, nT)));
-    float dStep = acosf(fminf(1.0f, vecDot(n0, n1)));
-    CHECK(dStep > 0.0f && dStep < dStart * 0.35f);
-    // After 500 ms (5 * tau), LPF converges close to target
-    XrPosef pConv = p1;
-    for (int i = 0; i < 30; i++) {
-        pConv = paletteComputeHandPose(jumpedGrip, head, 0, &lpf, &lpfOk, 0.016f);
-    }
-    Vec3 nC = quatRotate(pConv.orientation, zLocal);
-    CHECK(acosf(fminf(1.0f, vecDot(nC, nT))) * 180.0f / (float)M_PI < 1.0f);
+    CHECK_NEAR(n1.x, nT.x, 1e-5f);
+    CHECK_NEAR(n1.y, nT.y, 1e-5f);
+    CHECK_NEAR(n1.z, nT.z, 1e-5f);
 }
 
 static void testTrackingFadeAndNoAngleCullInControllerMode(void) {

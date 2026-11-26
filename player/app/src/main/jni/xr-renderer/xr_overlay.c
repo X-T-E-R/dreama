@@ -2284,6 +2284,7 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
     }
     static const int DROP_ORDER[] = {
         OVERLAY_SLOT_TOAST,
+        OVERLAY_SLOT_STICK_BADGE,
         OVERLAY_SLOT_MODELS,
         OVERLAY_SLOT_COG_HOVER,
         OVERLAY_SLOT_COG_BUTTON,

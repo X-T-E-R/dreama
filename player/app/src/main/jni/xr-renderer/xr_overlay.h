@@ -578,7 +578,8 @@ typedef enum {
     OVERLAY_SLOT_COG_CLOCK = 5,
     OVERLAY_SLOT_DANMAKU_SHADOW = 6,
     OVERLAY_SLOT_DANMAKU = 7,
-    OVERLAY_SLOT_SUBTITLE = 8
+    OVERLAY_SLOT_SUBTITLE = 8,
+    OVERLAY_SLOT_STICK_BADGE = 9
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).

@@ -353,35 +353,40 @@ static void testRules3And4And6AdjustAndHint(void) {
     CHECK(res.adjustActive == 0);
     CHECK(res.playPause == 0);
 
-    // Rule 4: hold >= 350 ms without stick push -> hint toast + 5ms/0.2 haptic, no pause on release
+    // Rule 4 (G1): hold >= 350 ms without stick push -> old text hint toast is replaced by
+    // controller stick badge (stickBadgeArmed == 1, showHintToast == 0), no pause on release.
     f = baseFrame(MS(2000), 0.016f);
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 1);
     f.nowNs = MS(2340);
     screenInputStep(&st, &f, &res);
     CHECK(res.showHintToast == 0);
+    CHECK(res.stickBadgeArmed == 1);
     f.nowNs = MS(2350);
     screenInputStep(&st, &f, &res);
-    CHECK(res.showHintToast == 1);
-    CHECK(res.hapticEvent == SCREEN_HAPTIC_HINT);
-    // Second frame does not re-fire hint
+    CHECK(res.showHintToast == 0);
+    CHECK(res.stickBadgeArmed == 1);
+    // Second frame does not fire old hint either
     f.nowNs = MS(2400);
     screenInputStep(&st, &f, &res);
     CHECK(res.showHintToast == 0);
-    // Release after hint -> nothing happens (no playPause)
+    // Release after >= 350 ms -> nothing happens (no playPause)
     f.nowNs = MS(2500);
     f.triggerDown = 0;
     screenInputStep(&st, &f, &res);
     CHECK(res.playPause == 0);
     CHECK(res.adjustSaved == 0);
+    CHECK(res.stickBadgeArmed == 0);
 
-    // Rule 4 -> Rule 3: pushing stick AFTER hint toast enters adjust
+    // Rule 4 -> Rule 3: pushing stick AFTER 350 ms hold still enters adjust
     f = baseFrame(MS(3000), 0.016f);
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
     f.nowNs = MS(3400);
     screenInputStep(&st, &f, &res);
-    CHECK(res.showHintToast == 1);
+    CHECK(res.showHintToast == 0);
+    CHECK(res.stickBadgeArmed == 1);
     f.nowNs = MS(3500);
     f.rStickY = 0.8f;
     screenInputStep(&st, &f, &res);
@@ -1615,6 +1620,398 @@ static void testM2ScreenAdjustFocusLossRestoresPlacedDist(void) {
     CHECK(screenAdjustSnapshotRestore(&snap, &curPose, &curW, &curR, &curDist) == 0);
 }
 
+// G2: Pose math at elevations 0 deg, +40 deg, -20 deg, combined yaw 30 deg, zero roll,
+// and tilted flat + curved screen ray hit-test round-trip.
+static void testG2ScreenTiltsToFaceViewerPoseMath(void) {
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    const float deg2rad = (float)M_PI / 180.0f;
+
+    // 1. Elevation 0 deg: straight ahead, vertical, normal = (0, 0, 1), zero roll
+    Vec3 pos0 = { 0.0f, 0.0f, -3.0f };
+    XrQuaternionf q0 = screenOrientFaceViewer(pos0, head, 0.0f);
+    Vec3 n0 = quatRotate(q0, zLocal);
+    Vec3 r0 = quatRotate(q0, xLocal);
+    Vec3 u0 = quatRotate(q0, yLocal);
+    CHECK_NEAR(n0.x, 0.0f, 1e-4f);
+    CHECK_NEAR(n0.y, 0.0f, 1e-4f);
+    CHECK_NEAR(n0.z, 1.0f, 1e-4f);
+    CHECK_NEAR(r0.y, 0.0f, 1e-5f);
+    CHECK_NEAR(u0.y, 1.0f, 1e-4f);
+
+    // 2. Elevation +40 deg: pitched 40 deg toward viewer, normal = (0, -sin40, +cos40), zero roll
+    float e40 = 40.0f * deg2rad;
+    Vec3 pos40 = { 0.0f, 3.0f * sinf(e40), -3.0f * cosf(e40) };
+    XrQuaternionf q40 = screenOrientFaceViewer(pos40, head, 0.0f);
+    Vec3 n40 = quatRotate(q40, zLocal);
+    Vec3 r40 = quatRotate(q40, xLocal);
+    Vec3 u40 = quatRotate(q40, yLocal);
+    CHECK_NEAR(n40.x, 0.0f, 1e-4f);
+    CHECK_NEAR(n40.y, -sinf(e40), 1e-4f);
+    CHECK_NEAR(n40.z,  cosf(e40), 1e-4f);
+    CHECK_NEAR(r40.x, 1.0f, 1e-4f);
+    CHECK_NEAR(r40.y, 0.0f, 1e-5f); // top edge strictly horizontal (no roll)
+    CHECK_NEAR(r40.z, 0.0f, 1e-4f);
+    CHECK_NEAR(u40.y, cosf(e40), 1e-4f);
+    CHECK_NEAR(u40.z, sinf(e40), 1e-4f);
+
+    // 3. Elevation -20 deg: pitched 20 deg upward toward viewer, normal = (0, +sin20, +cos20), no roll
+    float eNeg20 = -20.0f * deg2rad;
+    Vec3 posM20 = { 0.0f, 3.0f * sinf(eNeg20), -3.0f * cosf(eNeg20) };
+    XrQuaternionf qM20 = screenOrientFaceViewer(posM20, head, 0.0f);
+    Vec3 nM20 = quatRotate(qM20, zLocal);
+    Vec3 rM20 = quatRotate(qM20, xLocal);
+    CHECK_NEAR(nM20.x, 0.0f, 1e-4f);
+    CHECK_NEAR(nM20.y, -sinf(eNeg20), 1e-4f); // +sin(20 deg)
+    CHECK_NEAR(nM20.z,  cosf(eNeg20), 1e-4f);
+    CHECK_NEAR(rM20.y, 0.0f, 1e-5f);
+
+    // 4. Combined yaw 30 deg + elevation +40 deg: normal points at head, top edge stays horizontal
+    float yaw30 = 30.0f * deg2rad;
+    Vec3 posCombo = {
+        3.0f * cosf(e40) * sinf(yaw30),
+        3.0f * sinf(e40),
+        -3.0f * cosf(e40) * cosf(yaw30)
+    };
+    XrQuaternionf qCombo = screenOrientFaceViewer(posCombo, head, 0.0f);
+    Vec3 nCombo = quatRotate(qCombo, zLocal);
+    Vec3 rCombo = quatRotate(qCombo, xLocal);
+    Vec3 toHead = vecNorm(vecSub(head, posCombo));
+    CHECK_NEAR(nCombo.x, toHead.x, 1e-4f);
+    CHECK_NEAR(nCombo.y, toHead.y, 1e-4f);
+    CHECK_NEAR(nCombo.z, toHead.z, 1e-4f);
+    CHECK_NEAR(rCombo.y, 0.0f, 1e-5f); // zero roll even with combined yaw + pitch
+    CHECK_NEAR(vecDot(nCombo, rCombo), 0.0f, 1e-5f);
+
+    // 5. Tilted flat AND curved screens round-trip ray hit tests cleanly (screenPoint -> screenProject)
+    XrPosef tiltedFlat = { qCombo, { posCombo.x, posCombo.y, posCombo.z } };
+    float sw = 2.8f, sh = sw * (9.0f / 16.0f);
+    float testU = 0.72f, testV = 0.28f;
+    Vec3 ptFlat = screenPoint(testU, testV, tiltedFlat, sw, sh, 0.0f, 0);
+    Vec3 rayDir = vecNorm(vecSub(ptFlat, head));
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    Vec3 rayZ = { -rayDir.x, -rayDir.y, -rayDir.z };
+    Vec3 rayX = vecNorm(vecCross(worldUp, rayZ));
+    Vec3 rayY = vecCross(rayZ, rayX);
+    XrPosef aimFlat = { quatFromBasis(rayX, rayY, rayZ), { 0.0f, 0.0f, 0.0f } };
+    float outU = -1.0f, outV = -1.0f;
+    CHECK(screenProject(aimFlat, tiltedFlat, sw, sh, 0.0f, 0, &outU, &outV) == 1);
+    CHECK_NEAR(outU, testU, 1e-3f);
+    CHECK_NEAR(outV, testV, 1e-3f);
+
+    float curvedW = 0.0f, curvedR = 0.0f;
+    screenPlacementForFov(60.0f, 3.0f, 0.50f, 1, &curvedW, &curvedR);
+    float curvedH = curvedW * (9.0f / 16.0f);
+    Vec3 ptCurved = screenPoint(testU, testV, tiltedFlat, curvedW, curvedH, curvedR, 1);
+    Vec3 cDir = vecNorm(vecSub(ptCurved, head));
+    Vec3 cZ = { -cDir.x, -cDir.y, -cDir.z };
+    Vec3 cX = vecNorm(vecCross(worldUp, cZ));
+    Vec3 cY = vecCross(cZ, cX);
+    XrPosef aimCurved = { quatFromBasis(cX, cY, cZ), { 0.0f, 0.0f, 0.0f } };
+    float cU = -1.0f, cV = -1.0f;
+    CHECK(screenProject(aimCurved, tiltedFlat, curvedW, curvedH, curvedR, 1, &cU, &cV) == 1);
+    CHECK_NEAR(cU, testU, 1e-3f);
+    CHECK_NEAR(cV, testV, 1e-3f);
+}
+
+// G2: Drag sequence (sphere drag & move bar), save/restore round-trip, recentre, and setting OFF.
+static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    const float deg2rad = (float)M_PI / 180.0f;
+
+    XrPosef startScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.2f, -0.2f, -0.3f } };
+
+    // 1. Continuous sphere drag upward to +40 deg with faceViewer ON:
+    //    normal continuously points at headPos with zero roll, distance stays 3.0 m.
+    XrPosef dragged = startScreen;
+    for (int deg = 10; deg <= 40; deg += 10) {
+        XrPosef curAim = grabAim;
+        // Positive rotation around +X pitches aim -Z upward to +Y!
+        curAim.orientation = axisAngleQuat(xLocal, (float)deg * deg2rad);
+        dragged = screenSphereDragFacing(startScreen, grabAim, curAim, head, 0.0f, 0.0f, 1);
+        float d = sqrtf(dragged.position.x * dragged.position.x
+                        + dragged.position.y * dragged.position.y
+                        + dragged.position.z * dragged.position.z);
+        CHECK_NEAR(d, 3.0f, 1e-3f);
+        Vec3 pos = { dragged.position.x, dragged.position.y, dragged.position.z };
+        Vec3 n = quatRotate(dragged.orientation, zLocal);
+        Vec3 r = quatRotate(dragged.orientation, xLocal);
+        Vec3 expectedN = vecNorm(vecSub(head, pos));
+        CHECK_NEAR(n.x, expectedN.x, 1e-4f);
+        CHECK_NEAR(n.y, expectedN.y, 1e-4f);
+        CHECK_NEAR(n.z, expectedN.z, 1e-4f);
+        CHECK_NEAR(r.y, 0.0f, 1e-5f);
+    }
+    CHECK_NEAR(dragged.position.y, 3.0f * sinf(40.0f * deg2rad), 1e-3f);
+
+    // 2. Move-bar drag upward (GRAB_MOVE) with faceViewer ON also tilts to face head with zero roll
+    XrPosef barMoved = startScreen;
+    float placedDist = 3.0f;
+    Vec3 carryUp = { 0.0f, 1.0f, 0.0f }; // +2.0 m up (scale 2.0)
+    screenGrabMoveStepFacing(1, startScreen, grabAim, grabAim, carryUp, 2.0f,
+                             head, 0.0f, 0.0f, 1, &barMoved, &placedDist);
+    Vec3 barPos = { barMoved.position.x, barMoved.position.y, barMoved.position.z };
+    Vec3 barN = quatRotate(barMoved.orientation, zLocal);
+    Vec3 barR = quatRotate(barMoved.orientation, xLocal);
+    Vec3 barExpN = vecNorm(vecSub(head, barPos));
+    CHECK(barN.y < -0.5f); // pitched downward toward head
+    CHECK_NEAR(barN.x, barExpN.x, 1e-4f);
+    CHECK_NEAR(barN.y, barExpN.y, 1e-4f);
+    CHECK_NEAR(barN.z, barExpN.z, 1e-4f);
+    CHECK_NEAR(barR.y, 0.0f, 1e-5f);
+
+    // 3. Save/restore round-trip:
+    //    - Full saved pose restored with faceViewer ON preserves exact tilted orientation.
+    //    - Legacy saved vertical elevated pose upgrades to face viewer when faceViewer ON.
+    //    - Saved tilted pose restored with faceViewer OFF becomes vertical.
+    XrPosef restored = dragged;
+    screenApplyFaceViewerPose(&restored, head, 1);
+    Vec3 nSaved = quatRotate(dragged.orientation, zLocal);
+    Vec3 nRest = quatRotate(restored.orientation, zLocal);
+    CHECK_NEAR(nRest.x, nSaved.x, 1e-5f);
+    CHECK_NEAR(nRest.y, nSaved.y, 1e-5f);
+    CHECK_NEAR(nRest.z, nSaved.z, 1e-5f);
+
+    XrPosef legacyElevatedVertical = { { 0.0f, 0.0f, 0.0f, 1.0f }, dragged.position };
+    screenApplyFaceViewerPose(&legacyElevatedVertical, head, 1);
+    Vec3 nUpgraded = quatRotate(legacyElevatedVertical.orientation, zLocal);
+    CHECK_NEAR(nUpgraded.y, -sinf(40.0f * deg2rad), 1e-4f);
+
+    XrPosef restoredOff = dragged;
+    screenApplyFaceViewerPose(&restoredOff, head, 0);
+    Vec3 nRestOff = quatRotate(restoredOff.orientation, zLocal);
+    CHECK_NEAR(nRestOff.y, 0.0f, 1e-5f);
+
+    // 4. Recentre puts elevated tilted screen straight ahead, vertical, preserving 3D distance
+    XrPosef rec = screenRecentrePose(dragged, 1);
+    CHECK_NEAR(rec.position.x, 0.0f, 1e-5f);
+    CHECK_NEAR(rec.position.y, 0.0f, 1e-5f);
+    CHECK_NEAR(rec.position.z, -3.0f, 1e-3f);
+    Vec3 nRec = quatRotate(rec.orientation, zLocal);
+    Vec3 rRec = quatRotate(rec.orientation, xLocal);
+    CHECK_NEAR(nRec.x, 0.0f, 1e-5f);
+    CHECK_NEAR(nRec.y, 0.0f, 1e-5f);
+    CHECK_NEAR(nRec.z, 1.0f, 1e-5f);
+    CHECK_NEAR(rRec.y, 0.0f, 1e-5f);
+
+    // 5. Setting OFF: sphere drag & move-bar drag keep screen strictly vertical (old behavior)
+    XrPosef aimUp40 = grabAim;
+    aimUp40.orientation = axisAngleQuat(xLocal, 40.0f * deg2rad);
+    XrPosef draggedOff = screenSphereDragFacing(startScreen, grabAim, aimUp40, head, 0.0f, 0.0f, 0);
+    CHECK_NEAR(draggedOff.position.y, 3.0f * sinf(40.0f * deg2rad), 1e-3f);
+    Vec3 nOff = quatRotate(draggedOff.orientation, zLocal);
+    CHECK_NEAR(nOff.y, 0.0f, 1e-5f);
+    CHECK_NEAR(nOff.z, 1.0f, 1e-4f);
+
+    XrPosef barMovedOff = startScreen;
+    screenGrabMoveStepFacing(1, startScreen, grabAim, grabAim, carryUp, 2.0f,
+                             head, 0.0f, 0.0f, 0, &barMovedOff, &placedDist);
+    Vec3 barNOff = quatRotate(barMovedOff.orientation, zLocal);
+    CHECK_NEAR(barNOff.y, 0.0f, 1e-5f);
+}
+
+// G1: Stick badge hold delay (120 ms), fade-in (100 ms), fade-out (150 ms), arming rules,
+// 4-direction limit mask, controller-attached placement, and cursor occlusion shift.
+static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
+    ScreenInputState st;
+    screenInputInit(&st);
+    ScreenStickBadgeState badge;
+    screenStickBadgeReset(&badge);
+    ScreenInputResult res;
+    ScreenStickBadgeOut bout;
+
+    // 1. Quick tap (< 120 ms) on trigger toggles play/pause and NEVER flashes badge
+    ScreenInputFrame f = baseFrame(MS(1000), 0.016f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 1);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 0);
+    CHECK_NEAR(bout.alpha, 0.0f, 1e-5f);
+
+    f.nowNs = MS(1080); // 80 ms hold
+    screenInputStep(&st, &f, &res);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 0);
+
+    f.nowNs = MS(1090); // release at 90 ms -> play/pause, still invisible
+    f.triggerDown = 0;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.playPause == 1);
+    CHECK(res.stickBadgeArmed == 0);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 0);
+
+    // 2. Hold trigger >= 120 ms: stays hidden at 119 ms, fades in over 100 ms (120..220 ms),
+    //    stays up across 350 ms (no old showHintToast!), fades out over 150 ms on release.
+    f = baseFrame(MS(2000), 0.016f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 0);
+
+    f.nowNs = MS(2119);
+    screenInputStep(&st, &f, &res);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 0);
+
+    f.nowNs = MS(2120); // exact 120 ms threshold starts fade-in
+    screenInputStep(&st, &f, &res);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK_NEAR(bout.alpha, 0.0f, 1e-4f);
+
+    f.nowNs = MS(2170); // 50 ms into 100 ms fade-in -> alpha = 0.5
+    screenInputStep(&st, &f, &res);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 1);
+    CHECK_NEAR(bout.alpha, 0.5f, 1e-3f);
+
+    f.nowNs = MS(2220); // 100 ms fade-in complete -> alpha = 1.0
+    screenInputStep(&st, &f, &res);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 1);
+    CHECK_NEAR(bout.alpha, 1.0f, 1e-4f);
+
+    // Deflect stick while held -> exported to badge
+    f.nowNs = MS(2400);
+    f.rStickY = 0.8f;
+    f.rStickX = -0.5f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.showHintToast == 0);
+    CHECK(res.adjustActive == 1);
+    CHECK(res.stickBadgeArmed == 1);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK_NEAR(bout.stickY, 0.8f, 1e-4f);
+    CHECK_NEAR(bout.stickX, -0.5f, 1e-4f);
+
+    // Release at 2500 ms -> 150 ms fade-out (halfway at 2575 ms, gone at 2650 ms)
+    f.nowNs = MS(2500);
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.rStickY = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 0);
+    screenStickBadgeStep(&badge, res.stickBadgeArmed, res.stickBadgeStickX, res.stickBadgeStickY,
+                         res.stickBadgeLimits, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 1);
+    CHECK_NEAR(bout.alpha, 1.0f, 1e-4f);
+
+    f.nowNs = MS(2575);
+    screenStickBadgeStep(&badge, 0, 0.0f, 0.0f, 0, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 1);
+    CHECK_NEAR(bout.alpha, 0.5f, 1e-3f);
+    CHECK_NEAR(bout.stickX, 0.0f, 1e-5f);
+    CHECK_NEAR(bout.stickY, 0.0f, 1e-5f);
+
+    f.nowNs = MS(2650);
+    screenStickBadgeStep(&badge, 0, 0.0f, 0.0f, 0, f.nowNs, 1, &bout);
+    CHECK(bout.visible == 0);
+    CHECK_NEAR(bout.alpha, 0.0f, 1e-4f);
+
+    // 3. Grip on screen arms badge even when triggerAdjustEnabled == 0; room & hand tracking do NOT
+    f = baseFrame(MS(4000), 0.016f);
+    f.triggerAdjustEnabled = 0;
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 1);
+    f.nowNs = MS(4050);
+    f.gripDown = 0;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 0);
+
+    f = baseFrame(MS(5000), 0.016f);
+    f.inRoom = 1;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 0);
+
+    f = baseFrame(MS(6000), 0.016f);
+    f.isHandTracking = 1;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.stickBadgeArmed == 0);
+
+    // 4. 4-direction limit bitmask
+    CHECK(screenComputeStickBadgeLimits(50.0f, 3.0f, 0, 0) == 0);
+    int limMaxFov = screenComputeStickBadgeLimits(90.0f, 3.0f, 0, 0);
+    CHECK((limMaxFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
+    CHECK((limMaxFov & STICK_BADGE_LIMIT_NEAR) != 0);
+    CHECK((limMaxFov & STICK_BADGE_LIMIT_SHRINK) == 0);
+    int limMinFov = screenComputeStickBadgeLimits(30.0f, 3.0f, 0, 0);
+    CHECK((limMinFov & STICK_BADGE_LIMIT_SHRINK) != 0);
+    CHECK((limMinFov & STICK_BADGE_LIMIT_FAR) != 0);
+    int limMaxDist = screenComputeStickBadgeLimits(60.0f, 8.0f, 0, 0);
+    CHECK((limMaxDist & STICK_BADGE_LIMIT_FAR) != 0);
+    int limMinDist = screenComputeStickBadgeLimits(50.0f, 2.0f, 0, 0);
+    CHECK((limMinDist & STICK_BADGE_LIMIT_NEAR) != 0);
+
+    // 5. Placement: 6 cm above + 16 cm forward along aim -Z, upright billboard toward head
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    XrPosef aimRight = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.25f, -0.20f, -0.35f } };
+    Vec3 farCursor = { -1.5f, 0.8f, -3.0f }; // nowhere near badge line of sight
+    XrPosef bPose;
+    int shifted = 0;
+    screenComputeStickBadgePose(aimRight, head, farCursor, 1, 0, &bPose, &shifted);
+    CHECK(shifted == 0);
+    CHECK_NEAR(bPose.position.x, 0.25f, 1e-4f);
+    CHECK_NEAR(bPose.position.y, -0.20f + STICK_BADGE_UP_M, 1e-4f);
+    CHECK_NEAR(bPose.position.z, -0.35f - STICK_BADGE_FWD_M, 1e-4f);
+    Vec3 bPos = { bPose.position.x, bPose.position.y, bPose.position.z };
+    Vec3 bN = quatRotate(bPose.orientation, zLocal);
+    Vec3 bR = quatRotate(bPose.orientation, xLocal);
+    Vec3 toHead = vecNorm(vecSub(head, bPos));
+    CHECK_NEAR(bN.x, toHead.x, 1e-4f);
+    CHECK_NEAR(bN.y, toHead.y, 1e-4f);
+    CHECK_NEAR(bN.z, toHead.z, 1e-4f);
+    CHECK_NEAR(bR.y, 0.0f, 1e-5f); // upright billboard (no roll)
+
+    // 6. Cursor occlusion avoidance: place cursor directly behind badge as seen from head ->
+    //    must shift sideways outward by exact diameter (9 cm) for right (+X) and left (-X) hands.
+    Vec3 occludedCursor = { bPos.x * 6.0f, bPos.y * 6.0f, bPos.z * 6.0f };
+    XrPosef shiftedRight;
+    int shiftedR = 0;
+    screenComputeStickBadgePose(aimRight, head, occludedCursor, 1, 0, &shiftedRight, &shiftedR);
+    CHECK(shiftedR == 1);
+    float moveR = sqrtf((shiftedRight.position.x - bPose.position.x)
+                        * (shiftedRight.position.x - bPose.position.x)
+                        + (shiftedRight.position.y - bPose.position.y)
+                        * (shiftedRight.position.y - bPose.position.y)
+                        + (shiftedRight.position.z - bPose.position.z)
+                        * (shiftedRight.position.z - bPose.position.z));
+    CHECK_NEAR(moveR, STICK_BADGE_DIAMETER_M, 1e-4f);
+    CHECK(shiftedRight.position.x > bPose.position.x + 0.05f); // shifted outward (+X right)
+    Vec3 srRightAxis = quatRotate(shiftedRight.orientation, xLocal);
+    CHECK_NEAR(srRightAxis.y, 0.0f, 1e-5f); // remains upright after shift
+
+    // Left hand shifts outward toward -X
+    XrPosef aimLeft = { { 0.0f, 0.0f, 0.0f, 1.0f }, { -0.25f, -0.20f, -0.35f } };
+    XrPosef baseLeft;
+    screenComputeStickBadgePose(aimLeft, head, farCursor, 0, 1, &baseLeft, &shifted);
+    Vec3 occLeft = { baseLeft.position.x * 6.0f, baseLeft.position.y * 6.0f,
+                     baseLeft.position.z * 6.0f };
+    XrPosef shiftedLeft;
+    int shiftedL = 0;
+    screenComputeStickBadgePose(aimLeft, head, occLeft, 1, 1, &shiftedLeft, &shiftedL);
+    CHECK(shiftedL == 1);
+    CHECK(shiftedLeft.position.x < baseLeft.position.x - 0.05f); // shifted outward (-X left)
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -1637,5 +2034,8 @@ int main(void) {
     testA3ControlBarYieldClampDrawnEqualsHitTest();
     testM1GrabMoveUpdatesPlacedDistEveryFrameAndRelease();
     testM2ScreenAdjustFocusLossRestoresPlacedDist();
+    testG2ScreenTiltsToFaceViewerPoseMath();
+    testG2DragSequenceSaveRestoreRecentreAndSettingOff();
+    testG1StickBadgeTimingArmingLimitsAndPose();
     return checksDone("xr_screen_ctrl");
 }

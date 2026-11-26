@@ -361,8 +361,88 @@ static XrQuaternionf orientFromYawPitchRoll(float yaw, float pitch, float roll) 
     return quatNorm(quatMul(q, axisAngleQuat(fwd, roll)));
 }
 
-XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                         Vec3 headPos, float grabPitch, float grabRoll) {
+static float extractScreenYaw(XrQuaternionf q) {
+    Vec3 back = { 0.0f, 0.0f, 1.0f };
+    Vec3 fwd = quatRotate(q, back);
+    if (fwd.x * fwd.x + fwd.z * fwd.z > 1e-6f) {
+        return atan2f(fwd.x, fwd.z);
+    }
+    Vec3 rightLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 r = quatRotate(q, rightLocal);
+    if (r.x * r.x + r.z * r.z > 1e-6f) {
+        return atan2f(-r.z, r.x);
+    }
+    return 0.0f;
+}
+
+XrQuaternionf screenOrientFaceViewer(Vec3 screenPos, Vec3 headPos, float fallbackYaw) {
+    Vec3 toHead = vecSub(headPos, screenPos);
+    float len = sqrtf(vecDot(toHead, toHead));
+    if (len < 1e-4f) {
+        return orientFromYawPitchRoll(fallbackYaw, 0.0f, 0.0f);
+    }
+    Vec3 zAxis = { toHead.x / len, toHead.y / len, toHead.z / len };
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    // Horizontal right axis (worldUp x zAxis) guarantees xAxis.y == 0 (strictly zero roll)
+    Vec3 xAxis = vecCross(worldUp, zAxis);
+    float xLen = sqrtf(vecDot(xAxis, xAxis));
+    if (xLen < 1e-4f) {
+        xAxis.x = cosf(fallbackYaw);
+        xAxis.y = 0.0f;
+        xAxis.z = -sinf(fallbackYaw);
+    }
+    else {
+        xAxis.x /= xLen;
+        xAxis.y = 0.0f;
+        xAxis.z /= xLen;
+    }
+    Vec3 yAxis = vecCross(zAxis, xAxis);
+    return quatNorm(quatFromBasis(xAxis, yAxis, zAxis));
+}
+
+XrQuaternionf screenOrientVertical(Vec3 screenPos, Vec3 headPos, float fallbackYaw) {
+    float hx = headPos.x - screenPos.x;
+    float hz = headPos.z - screenPos.z;
+    float yaw = (hx * hx + hz * hz > 1e-6f) ? atan2f(hx, hz) : fallbackYaw;
+    return orientFromYawPitchRoll(yaw, 0.0f, 0.0f);
+}
+
+void screenApplyFaceViewerPose(XrPosef* pose, Vec3 headPos, int faceViewer) {
+    if (pose == NULL) {
+        return;
+    }
+    Vec3 pos = { pose->position.x, pose->position.y, pose->position.z };
+    float fallbackYaw = extractScreenYaw(pose->orientation);
+    pose->orientation = faceViewer
+            ? screenOrientFaceViewer(pos, headPos, fallbackYaw)
+            : screenOrientVertical(pos, headPos, fallbackYaw);
+}
+
+XrPosef screenRecentrePose(XrPosef screen, int faceViewer) {
+    if (!faceViewer) {
+        XrPosef out = poseRecentred(screen);
+        Vec3 pos = { out.position.x, out.position.y, out.position.z };
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        out.orientation = screenOrientVertical(pos, origin, 0.0f);
+        return out;
+    }
+    // G2: Recentre puts the screen straight ahead, vertical, preserving 3D viewing distance.
+    float dist = sqrtf(screen.position.x * screen.position.x
+                       + screen.position.y * screen.position.y
+                       + screen.position.z * screen.position.z);
+    if (dist < 0.25f) {
+        dist = SCREEN_DIST_DEFAULT_M;
+    }
+    XrPosef out;
+    memset(&out, 0, sizeof(out));
+    out.position.z = -dist;
+    out.orientation.w = 1.0f;
+    return out;
+}
+
+XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                               Vec3 headPos, float grabPitch, float grabRoll,
+                               int faceViewer) {
     Vec3 offset = {
         grabScreen.position.x - headPos.x,
         grabScreen.position.y - headPos.y,
@@ -386,18 +466,30 @@ XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
     next.position.y = headPos.y + rotated.y;
     next.position.z = headPos.z + rotated.z;
 
-    float hx = headPos.x - next.position.x;
-    float hz = headPos.z - next.position.z;
-    if (hx * hx + hz * hz > 0.0025f) {
-        next.orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
+    if (faceViewer) {
+        Vec3 pos = { next.position.x, next.position.y, next.position.z };
+        next.orientation = screenOrientFaceViewer(pos, headPos,
+                                                  extractScreenYaw(grabScreen.orientation));
+    }
+    else {
+        float hx = headPos.x - next.position.x;
+        float hz = headPos.z - next.position.z;
+        if (hx * hx + hz * hz > 0.0025f) {
+            next.orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
+        }
     }
     return next;
 }
 
-void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                        Vec3 carry, float grabScale, Vec3 headPos,
-                        float grabPitch, float grabRoll,
-                        XrPosef* ioScreenPose, float* ioPlacedDistM) {
+XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                         Vec3 headPos, float grabPitch, float grabRoll) {
+    return screenSphereDragFacing(grabScreen, grabAim, curAim, headPos, grabPitch, grabRoll, 0);
+}
+
+void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                              Vec3 carry, float grabScale, Vec3 headPos,
+                              float grabPitch, float grabRoll, int faceViewer,
+                              XrPosef* ioScreenPose, float* ioPlacedDistM) {
     if (ioScreenPose == NULL) {
         return;
     }
@@ -417,20 +509,216 @@ void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrP
         ioScreenPose->position.z = curAim.position.z + moved.z;
     }
 
-    float hx = headPos.x - ioScreenPose->position.x;
-    float hz = headPos.z - ioScreenPose->position.z;
-    if (hx * hx + hz * hz > 0.0025f) {
-        ioScreenPose->orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
+    if (faceViewer) {
+        Vec3 pos = { ioScreenPose->position.x, ioScreenPose->position.y, ioScreenPose->position.z };
+        ioScreenPose->orientation = screenOrientFaceViewer(pos, headPos,
+                                                           extractScreenYaw(grabScreen.orientation));
+    }
+    else {
+        float hx = headPos.x - ioScreenPose->position.x;
+        float hz = headPos.z - ioScreenPose->position.z;
+        if (hx * hx + hz * hz > 0.0025f) {
+            ioScreenPose->orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
+        }
     }
     if (ioPlacedDistM != NULL) {
         *ioPlacedDistM = screenPlacedDistanceFromOrigin(*ioScreenPose);
     }
 }
 
+void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                        Vec3 carry, float grabScale, Vec3 headPos,
+                        float grabPitch, float grabRoll,
+                        XrPosef* ioScreenPose, float* ioPlacedDistM) {
+    screenGrabMoveStepFacing(grabByGaze, grabScreen, grabAim, curAim, carry, grabScale,
+                             headPos, grabPitch, grabRoll, 0, ioScreenPose, ioPlacedDistM);
+}
+
 void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM) {
     if (ioPlacedDistM != NULL) {
         *ioPlacedDistM = screenPlacedDistanceFromOrigin(screenPose);
     }
+}
+
+int screenComputeStickBadgeLimits(float fovDeg, float distM, int distLimitDir, int sizeLimitDir) {
+    float fov = screenClampFov(fovDeg);
+    float dist = screenClampDist(distM);
+    float tanHalfCur = tanf(fov * ((float)M_PI / 360.0f));
+    float tanHalfMin = tanf(SCREEN_FOV_MIN_DEG * ((float)M_PI / 360.0f));
+    float tanHalfMax = tanf(SCREEN_FOV_MAX_DEG * ((float)M_PI / 360.0f));
+    float halfW = dist * tanHalfCur;
+    float maxDist = halfW / tanHalfMin;
+    if (maxDist > SCREEN_DIST_MAX_M) maxDist = SCREEN_DIST_MAX_M;
+    float minDist = halfW / tanHalfMax;
+    if (minDist < SCREEN_DIST_MIN_M) minDist = SCREEN_DIST_MIN_M;
+
+    int mask = 0;
+    if (distLimitDir > 0 || dist >= maxDist - 0.02f) {
+        mask |= STICK_BADGE_LIMIT_FAR;
+    }
+    if (distLimitDir < 0 || dist <= minDist + 0.02f) {
+        mask |= STICK_BADGE_LIMIT_NEAR;
+    }
+    if (sizeLimitDir < 0 || fov <= SCREEN_FOV_MIN_DEG + 0.15f) {
+        mask |= STICK_BADGE_LIMIT_SHRINK;
+    }
+    if (sizeLimitDir > 0 || fov >= SCREEN_FOV_MAX_DEG - 0.15f) {
+        mask |= STICK_BADGE_LIMIT_ENLARGE;
+    }
+    return mask;
+}
+
+void screenStickBadgeReset(ScreenStickBadgeState* st) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+void screenStickBadgeStep(ScreenStickBadgeState* st, int armed, float stickX, float stickY,
+                          int limitMask, int64_t nowNs, int colorScaleSupported,
+                          ScreenStickBadgeOut* out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (st == NULL) {
+        return;
+    }
+    int isArmed = armed ? 1 : 0;
+    if (isArmed && !st->armed) {
+        st->armed = 1;
+        st->armStartNs = nowNs;
+    }
+    else if (!isArmed) {
+        st->armed = 0;
+    }
+
+    int wantVisible = (st->armed && (nowNs - st->armStartNs) >= STICK_BADGE_DELAY_NS) ? 1 : 0;
+    if (wantVisible != st->fadeTarget) {
+        st->fadeTarget = wantVisible;
+        st->fadeStartNs = nowNs;
+        st->fadeStartAlpha = st->fadeAlpha;
+        st->fadeRunning = 1;
+    }
+    if (!colorScaleSupported) {
+        st->fadeAlpha = wantVisible ? 1.0f : 0.0f;
+        st->fadeRunning = 0;
+    }
+    else if (st->fadeRunning) {
+        int64_t dur = st->fadeTarget ? STICK_BADGE_FADE_IN_NS : STICK_BADGE_FADE_OUT_NS;
+        float elapsed = (float)(nowNs - st->fadeStartNs);
+        float t = dur > 0 ? clampf(elapsed / (float)dur, 0.0f, 1.0f) : 1.0f;
+        float tgt = st->fadeTarget ? 1.0f : 0.0f;
+        st->fadeAlpha = st->fadeStartAlpha + (tgt - st->fadeStartAlpha) * t;
+        if (t >= 1.0f) {
+            st->fadeAlpha = tgt;
+            st->fadeRunning = 0;
+        }
+    }
+    else {
+        st->fadeAlpha = st->fadeTarget ? 1.0f : 0.0f;
+    }
+
+    if (st->armed) {
+        st->lastLimitMask = limitMask;
+    }
+
+    if (out != NULL) {
+        out->armed = st->armed;
+        out->alpha = clampf(st->fadeAlpha, 0.0f, 1.0f);
+        out->visible = out->alpha > 0.001f ? 1 : 0;
+        out->stickX = st->armed ? clampf(stickX, -1.0f, 1.0f) : 0.0f;
+        out->stickY = st->armed ? clampf(stickY, -1.0f, 1.0f) : 0.0f;
+        out->limitMask = st->armed ? limitMask : st->lastLimitMask;
+    }
+}
+
+static void uprightBillboardBasis(Vec3 pos, Vec3 headPos,
+                                  Vec3* outX, Vec3* outY, Vec3* outZ) {
+    Vec3 toHead = vecSub(headPos, pos);
+    float len = sqrtf(vecDot(toHead, toHead));
+    Vec3 zAxis = { 0.0f, 0.0f, 1.0f };
+    if (len > 1e-4f) {
+        zAxis.x = toHead.x / len;
+        zAxis.y = toHead.y / len;
+        zAxis.z = toHead.z / len;
+    }
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    Vec3 xAxis = vecCross(worldUp, zAxis);
+    float xLen = sqrtf(vecDot(xAxis, xAxis));
+    if (xLen < 1e-4f) {
+        xAxis.x = 1.0f;
+        xAxis.y = 0.0f;
+        xAxis.z = 0.0f;
+    }
+    else {
+        xAxis.x /= xLen;
+        xAxis.y = 0.0f;
+        xAxis.z /= xLen;
+    }
+    Vec3 yAxis = vecCross(zAxis, xAxis);
+    *outX = xAxis;
+    *outY = yAxis;
+    *outZ = zAxis;
+}
+
+void screenComputeStickBadgePose(XrPosef aimPose, Vec3 headPos,
+                                 Vec3 cursorWorld, int cursorValid, int isLeftHand,
+                                 XrPosef* outPose, int* outShifted) {
+    if (outShifted != NULL) {
+        *outShifted = 0;
+    }
+    if (outPose == NULL) {
+        return;
+    }
+    Vec3 fwdLocal = { 0.0f, 0.0f, -1.0f };
+    Vec3 aimFwd = vecNorm(quatRotate(aimPose.orientation, fwdLocal));
+    Vec3 pos = {
+        aimPose.position.x + aimFwd.x * STICK_BADGE_FWD_M,
+        aimPose.position.y + aimFwd.y * STICK_BADGE_FWD_M + STICK_BADGE_UP_M,
+        aimPose.position.z + aimFwd.z * STICK_BADGE_FWD_M
+    };
+
+    Vec3 xAxis, yAxis, zAxis;
+    uprightBillboardBasis(pos, headPos, &xAxis, &yAxis, &zAxis);
+
+    // Never sit between the eye and the cursor on the screen: if the disc would cover
+    // the eye->cursor ray, shift sideways outward by one badge diameter (9 cm).
+    if (cursorValid) {
+        Vec3 toCursor = vecSub(cursorWorld, headPos);
+        float dCursor = sqrtf(vecDot(toCursor, toCursor));
+        Vec3 toBadge = vecSub(pos, headPos);
+        float dBadge = sqrtf(vecDot(toBadge, toBadge));
+        if (dCursor > 1e-3f && dBadge > 1e-3f && dBadge < dCursor) {
+            Vec3 dirCursor = { toCursor.x / dCursor, toCursor.y / dCursor, toCursor.z / dCursor };
+            float proj = vecDot(toBadge, dirCursor);
+            if (proj > 0.0f && proj < dCursor) {
+                Vec3 perp = {
+                    toBadge.x - dirCursor.x * proj,
+                    toBadge.y - dirCursor.y * proj,
+                    toBadge.z - dirCursor.z * proj
+                };
+                float perpDist = sqrtf(vecDot(perp, perp));
+                float occludeR = STICK_BADGE_DIAMETER_M * 0.5f + STICK_BADGE_OCCLUDE_MARGIN_M;
+                if (perpDist < occludeR) {
+                    float outwardSign = isLeftHand ? -1.0f : 1.0f;
+                    float shift = outwardSign * STICK_BADGE_DIAMETER_M;
+                    pos.x += xAxis.x * shift;
+                    pos.y += xAxis.y * shift;
+                    pos.z += xAxis.z * shift;
+                    uprightBillboardBasis(pos, headPos, &xAxis, &yAxis, &zAxis);
+                    if (outShifted != NULL) {
+                        *outShifted = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    outPose->position.x = pos.x;
+    outPose->position.y = pos.y;
+    outPose->position.z = pos.z;
+    outPose->orientation = quatNorm(quatFromBasis(xAxis, yAxis, zAxis));
 }
 
 void screenAdjustSnapshotCapture(ScreenAdjustSnapshot* snap, XrPosef pose,
@@ -1212,12 +1500,10 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                 }
                 else if (st->trigState == SCREEN_HOLD_ON_SCREEN && !st->trigStickLeftDz
                          && (in->nowNs - st->trigDownNs) >= SCREEN_CLICK_HOLD_NS) {
-                    // Rule 4: held >= 350 ms without stick push -> show hint toast + light haptic
+                    // G1: The controller-attached stick badge (after 120 ms) replaces the old
+                    // 350 ms text hint toast. Keep SCREEN_HOLD_HINTED so releasing after >= 350 ms
+                    // still does not toggle play/pause.
                     st->trigState = SCREEN_HOLD_HINTED;
-                    out->showHintToast = 1;
-                    if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
-                        out->hapticEvent = SCREEN_HAPTIC_HINT;
-                    }
                 }
             }
         }
@@ -1413,6 +1699,28 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     out->distM = st->adjustDistM;
     out->diagonalInches = screenDiagonalInches(out->fovDeg, out->distM);
     out->sizePresetIdx = screenSizePresetIndex(out->fovDeg);
+
+    // G1: Stick badge arms under the exact same controller condition that arms screen adjust.
+    int trigArmed = in->triggerAdjustEnabled
+            && (st->trigState == SCREEN_HOLD_ON_SCREEN || st->trigState == SCREEN_HOLD_HINTED)
+            && !st->trigHandMode && !st->trigPrePushed;
+    int gripArmed = (st->gripState == SCREEN_GRIP_SPHERE) && !st->gripPrePushed;
+    int adjByCtrl = st->adjustActive && !st->adjustByHand;
+    int badgeArmed = (!in->inRoom && !in->isHandTracking
+                      && (adjByCtrl || (!in->externalGrabActive && (trigArmed || gripArmed))))
+            ? 1 : 0;
+    float badgeFov = st->adjustActive ? st->adjustFovDeg
+            : (in->curFovDeg > 0.0f ? screenClampFov(in->curFovDeg) : SCREEN_FOV_DEFAULT_DEG);
+    float badgeDist = st->adjustActive ? st->adjustDistM
+            : (in->curDistM > 0.0f ? screenClampDist(in->curDistM) : SCREEN_DIST_DEFAULT_M);
+    out->stickBadgeArmed = badgeArmed;
+    out->stickBadgeStickX = badgeArmed ? rx : 0.0f;
+    out->stickBadgeStickY = badgeArmed ? ry : 0.0f;
+    out->stickBadgeLimits = badgeArmed
+            ? screenComputeStickBadgeLimits(badgeFov, badgeDist,
+                                            st->adjustActive ? st->distLimitDir : 0,
+                                            st->adjustActive ? st->sizeLimitDir : 0)
+            : 0;
 
     // Save previous edges
     st->prevTrigger = in->triggerDown ? 1 : 0;

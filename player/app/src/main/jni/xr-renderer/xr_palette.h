@@ -18,22 +18,29 @@
 // Centralized here so headset tuning modifies a single header.
 // ============================================================================
 
-// Physical panel size (metres): 20 x 15 cm (51.2 texel/cm at 1024x768)
+// Physical panel size (metres): 20 x 15 cm (ux-spec.md §6.3, 51.2 texel/cm at 1024x768)
 #define PALETTE_W_M                         0.20f
 #define PALETTE_H_M                         0.15f
 
-// Hand-mount offset relative to controller grip space (§6.3, 待头显验证)
-// Bottom edge sits 8 cm above grip origin (clears controller tracking ring),
-// shifted 2 cm toward body midline (+X on left hand, -X on right hand).
-#define PALETTE_MOUNT_UP_M                  0.08f
-#define PALETTE_MOUNT_IN_M                  0.02f
+// G3: Controller hand-mount geometry in OpenXR 1.0 grip space (derived in xr_palette.c):
+// - PICO 4 tracking ring top sits ~7.0 cm above the palm grip origin (+Y).
+// - Panel bottom edge sits 3.0 cm above the top of the tracking ring => +10.0 cm (+Y).
+// - Centred over the controller (0 cm lateral offset, 0 cm forward/back centre offset).
+// - Tilted back 35 deg from vertical around local +X so the face points at the viewer's eyes
+//   in a natural raised forearm pose.
+// - Rigidly attached at predictedDisplayTime with zero multi-frame lag (no eye-correction
+//   pivot around centre and no 100 ms orientation LPF).
+#define PALETTE_RING_TOP_M                  0.070f
+#define PALETTE_RING_CLEARANCE_M            0.030f
+#define PALETTE_MOUNT_UP_M                  (PALETTE_RING_TOP_M + PALETTE_RING_CLEARANCE_M)
+#define PALETTE_MOUNT_IN_M                  0.000f
 // Hand-tracking palm-up mount: 6 cm above palm center (§6.3, 待头显验证)
 #define PALETTE_HAND_MOUNT_UP_M             0.06f
-// Pitch back relative to grip so panel faces viewer (~40 deg, 待头显验证)
-#define PALETTE_MOUNT_PITCH_DEG             40.0f
-// Eye-facing angular correction cap & low-pass filter time constant (待头显验证)
-#define PALETTE_EYE_CORRECT_MAX_DEG         20.0f
-#define PALETTE_EYE_LPF_TAU_S               0.100f
+// Tilt back from vertical relative to grip so panel face points toward viewer eyes (35 deg)
+#define PALETTE_MOUNT_PITCH_DEG             35.0f
+// G3: Rigid mount — disabled eye-correction (0 deg) and orientation LPF (0 s, <= 1 frame lag)
+#define PALETTE_EYE_CORRECT_MAX_DEG         0.0f
+#define PALETTE_EYE_LPF_TAU_S               0.0f
 // Uncorrected normal-to-eye cull angle (§6.3: lowered from 60 deg to 50 deg)
 #define PALETTE_CULL_ANGLE_DEG              50.0f
 

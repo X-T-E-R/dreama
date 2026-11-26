@@ -63,6 +63,7 @@ class StreamSettingsMapperTest {
         assertEquals(cfg.vrDistance, snap.actualScreenDistanceDm)
         assertEquals(cfg.vrCurvature, snap.actualCurvature)
         assertEquals(cfg.vrCurvature > 0, snap.curvedScreen)
+        assertEquals(cfg.vrScreenFaceViewer, snap.screenFaceViewer)
 
         val expectedEnvId = EnvironmentIds.listValue(store).toIntOrNull() ?: PreferenceConfiguration.VR_ENV_VOID
         assertEquals(VrEnvironmentPreset.fromEnvId(expectedEnvId), snap.environment)
@@ -114,6 +115,7 @@ class StreamSettingsMapperTest {
         assertEquals(ScreenSizePreset.MEDIUM, nonGen1Ui.screenSize)
         assertEquals(ScreenDistancePreset.MEDIUM, nonGen1Ui.screenDistance)
         assertFalse(nonGen1Ui.curvedScreen)
+        assertTrue(nonGen1Ui.screenFaceViewer)
         assertEquals(VrEnvironmentPreset.VOID, nonGen1Ui.environment)
         assertTrue(nonGen1Ui.doffGrace)
         assertTrue(nonGen1Ui.handTracking)
@@ -318,6 +320,7 @@ class StreamSettingsMapperTest {
         StreamSettingsMapper.setScreenSize(store, ScreenSizePreset.GIANT)
         StreamSettingsMapper.setScreenDistance(store, ScreenDistancePreset.FAR)
         StreamSettingsMapper.setCurvedScreen(store, true)
+        StreamSettingsMapper.setScreenFaceViewer(store, false)
         StreamSettingsMapper.setAmbilight(store, false)
         StreamSettingsMapper.setDoffGrace(store, false)
         StreamSettingsMapper.setHandTracking(store, false)
@@ -343,6 +346,7 @@ class StreamSettingsMapperTest {
         assertEquals(ScreenSizePreset.GIANT, snap.screenSize)
         assertEquals(ScreenDistancePreset.FAR, snap.screenDistance)
         assertTrue(snap.curvedScreen)
+        assertFalse(snap.screenFaceViewer)
         assertFalse(snap.ambilight)
         assertFalse(snap.doffGrace)
         assertFalse(snap.handTracking)

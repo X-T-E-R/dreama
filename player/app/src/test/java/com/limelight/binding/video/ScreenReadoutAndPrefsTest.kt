@@ -307,7 +307,16 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_PALETTE_LEFT_HAND_HINT + 1, XrShared.IN_PALETTE_NEAR_RAY)
         assertEquals(XrShared.IN_PALETTE_NEAR_RAY + 1, XrShared.IN_PALETTE_UNTRACKED_TOAST)
         assertEquals(XrShared.IN_PALETTE_UNTRACKED_TOAST + 1, XrShared.IN_SCREEN_CENTER_ELEV_TENTHS)
-        assertEquals(XrShared.IN_SCREEN_CENTER_ELEV_TENTHS + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_SCREEN_CENTER_ELEV_TENTHS + 1, XrShared.IN_STICK_BADGE_VISIBLE)
+        assertEquals(XrShared.IN_STICK_BADGE_VISIBLE + 1, XrShared.IN_STICK_BADGE_STICK_X)
+        assertEquals(XrShared.IN_STICK_BADGE_STICK_X + 1, XrShared.IN_STICK_BADGE_STICK_Y)
+        assertEquals(XrShared.IN_STICK_BADGE_STICK_Y + 1, XrShared.IN_STICK_BADGE_LIMITS)
+        assertEquals(XrShared.IN_STICK_BADGE_LIMITS + 1, XrShared.IN_SLOTS)
+        assertEquals(256, XrShared.STICK_BADGE_TEX_SIZE)
+        assertEquals(1, XrShared.STICK_BADGE_LIMIT_FAR)
+        assertEquals(2, XrShared.STICK_BADGE_LIMIT_NEAR)
+        assertEquals(4, XrShared.STICK_BADGE_LIMIT_SHRINK)
+        assertEquals(8, XrShared.STICK_BADGE_LIMIT_ENLARGE)
     }
 
     @Test
