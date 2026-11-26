@@ -697,47 +697,60 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
-                    if (paletteGlobal.danmakuPosition != DanmakuPosition.INSIDE) {
-                        item("dm-width") {
-                            val minE = if (paletteGlobal.danmakuPosition == DanmakuPosition.CROSS) 4f else 0f
-                            val maxE = ((100f - snapshot.screenFovDeg) * 0.5f).coerceIn(minE, 25f)
-                            val curE = paletteGlobal.activeDanmakuOverhangDeg().coerceIn(minE, maxE)
-                            val totalW = (snapshot.screenFovDeg + 2f * curE).roundToInt()
-                            SettingRow(
-                                title = stringResource(R.string.settings_danmaku_width_title),
-                                sub = stringResource(R.string.settings_danmaku_width_sub),
+                    item("dm-width") {
+                        val isInside = paletteGlobal.danmakuPosition == DanmakuPosition.INSIDE
+                        // B7: ABOVE/BELOW minimum overhang is 4 deg (S+8 deg), matching CROSS.
+                        val minE = DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
+                        val maxE = ((100f - snapshot.screenFovDeg) * 0.5f).coerceIn(minE, 25f)
+                        val savedE = paletteGlobal.activeDanmakuOverhangDeg()
+                        val displayE = savedE.coerceIn(minE, maxE)
+                        val totalW = if (isInside) {
+                            snapshot.screenFovDeg.roundToInt()
+                        } else {
+                            (snapshot.screenFovDeg + 2f * displayE).roundToInt()
+                        }
+                        SettingRow(
+                            title = stringResource(R.string.settings_danmaku_width_title),
+                            sub = if (isInside) {
+                                stringResource(R.string.vr_palette_dm_width_inside_disabled)
+                            } else {
+                                stringResource(R.string.settings_danmaku_width_sub)
+                            },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    RoundButton(
-                                        WallIcons.Minus,
-                                        onClick = {
-                                            updatePalette {
-                                                it.withActiveDanmakuOverhang((curE - 1f).coerceIn(minE, maxE))
-                                            }
-                                        },
-                                        filled = true,
-                                        enabled = curE > minE + 0.1f,
-                                    )
-                                    Text(
-                                        "${totalW}°",
-                                        style = WallType.Label.copy(fontFeatureSettings = "tnum"),
-                                        modifier = Modifier.width(88.dp),
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                    )
-                                    RoundButton(
-                                        WallIcons.Plus,
-                                        onClick = {
-                                            updatePalette {
-                                                it.withActiveDanmakuOverhang((curE + 1f).coerceIn(minE, maxE))
-                                            }
-                                        },
-                                        filled = true,
-                                        enabled = curE < maxE - 0.1f,
-                                    )
-                                }
+                                RoundButton(
+                                    WallIcons.Minus,
+                                    onClick = {
+                                        updatePalette {
+                                            val nextE = (displayE - 1f).coerceIn(minE, maxE)
+                                            if (savedE > maxE + 0.05f && nextE >= maxE - 0.05f) it
+                                            else it.withActiveDanmakuOverhang(nextE)
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = !isInside && displayE > minE + 0.1f,
+                                )
+                                Text(
+                                    "${totalW}°",
+                                    style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                    color = if (isInside) Wall.Text3 else Wall.Text,
+                                    modifier = Modifier.width(88.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                                RoundButton(
+                                    WallIcons.Plus,
+                                    onClick = {
+                                        updatePalette {
+                                            if (savedE > maxE + 0.05f) it
+                                            else it.withActiveDanmakuOverhang((savedE + 1f).coerceIn(minE, maxE))
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = !isInside && savedE < maxE - 0.1f,
+                                )
                             }
                         }
                     }
@@ -891,20 +904,24 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     }
-                    item("dm-area") {
-                        SettingRow(
-                            title = stringResource(R.string.settings_danmaku_area_title),
-                            sub = stringResource(R.string.settings_danmaku_area_sub),
-                        ) {
-                            SegmentedControl(
-                                options = listOf(
-                                    DanmakuArea.FULL to stringResource(R.string.vr_palette_area_full),
-                                    DanmakuArea.HALF to stringResource(R.string.vr_palette_area_half),
-                                    DanmakuArea.QUARTER to stringResource(R.string.vr_palette_area_quarter),
-                                ),
-                                selected = paletteGlobal.danmakuArea,
-                                onSelect = { area -> updatePalette { it.copy(danmakuArea = area) } },
-                            )
+                    if (paletteGlobal.danmakuPosition == DanmakuPosition.CROSS
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.INSIDE
+                    ) {
+                        item("dm-area") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_danmaku_area_title),
+                                sub = stringResource(R.string.settings_danmaku_area_sub),
+                            ) {
+                                SegmentedControl(
+                                    options = listOf(
+                                        DanmakuArea.FULL to stringResource(R.string.vr_palette_area_full),
+                                        DanmakuArea.HALF to stringResource(R.string.vr_palette_area_half),
+                                        DanmakuArea.QUARTER to stringResource(R.string.vr_palette_area_quarter),
+                                    ),
+                                    selected = paletteGlobal.danmakuArea,
+                                    onSelect = { area -> updatePalette { it.copy(danmakuArea = area) } },
+                                )
+                            }
                         }
                     }
                     item("dm-opacity") {

@@ -1147,6 +1147,8 @@ public class LocalPlayerXR extends Activity
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // B11: Clear any stale All-Files-Access settings return latch when a new playback intent arrives.
+        awaitingAllFilesSettingsReturn = false;
         ExoPlayer p = player;
         if (p == null || relaunch != null) {
             return;
@@ -1787,6 +1789,19 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    /**
+     * Selects the §6.13 per-position hover hint string resource (B9):
+     * CROSS (or BELOW->ABOVE fallback where gap/rows are locked) shows width-only hint;
+     * ABOVE/BELOW strip shows grip + stick hint.
+     */
+    public static int selectDanmakuHoverHintRes(int effectivePos, int clampMask) {
+        boolean fallbackAbove = (clampMask & XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0;
+        if (effectivePos == XrShared.DANMAKU_POS_CROSS || fallbackAbove) {
+            return R.string.vr_toast_dmzone_hover_hint_cross;
+        }
+        return R.string.vr_toast_dmzone_hover_hint_strip;
+    }
+
     @Override
     public void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
                                     int rows, boolean saved, boolean undone, boolean hover,
@@ -1808,11 +1823,11 @@ public class LocalPlayerXR extends Activity
                     && globalPaletteStore != null
                     && PaletteStore.consumeDanmakuHoverHintAllowed(globalPaletteStore)
                     && r != null) {
-                r.showNotice(getString(R.string.vr_toast_dmzone_hover_hint), null);
+                r.showNotice(getString(selectDanmakuHoverHintRes(effectivePos, clampMask)), null);
             }
             lastDmZoneHoverOnWorker = hover;
             if (saved) {
-                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows);
+                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows, clampMask);
                 if (globalPaletteStore != null) {
                     PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
                 }
@@ -1821,14 +1836,14 @@ public class LocalPlayerXR extends Activity
                     redrawPaletteOnWorker(r);
                 }
             } else if (undone) {
-                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows);
+                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows, clampMask);
                 syncDanmakuContextOnWorker();
                 if (r != null) {
                     r.showNotice(getString(R.string.vr_toast_dmzone_undone), null);
                     redrawPaletteOnWorker(r);
                 }
             } else {
-                palette.syncDirectZoneDrag(active, axis, overhangDeg, gapDeg, rows);
+                palette.syncDirectZoneDrag(active, axis, overhangDeg, gapDeg, rows, clampMask);
                 if (active) {
                     syncDanmakuContextOnWorker();
                 }
@@ -2013,7 +2028,8 @@ public class LocalPlayerXR extends Activity
                 || res.getSourceFormatChanged() || res.getScreenChanged() || res.getEnvironmentChanged()) {
             syncDanmakuContextOnWorker();
         }
-        if (res.getFloatOrLayerChanged() && !palette.getDanmakuGlUnavailable()) {
+        if (res.getFloatOrLayerChanged() && !palette.getDanmakuGlUnavailable()
+                && palette.getGlobal().getDanmakuOn()) {
             DanmakuSessionManager dm = danmakuManager;
             if (dm != null) {
                 dm.pulseDepthPreview(3000L);
@@ -2695,6 +2711,7 @@ public class LocalPlayerXR extends Activity
         }
         boolean onDanmakuTab = palette.isOpen()
                 && palette.getActiveTab() == XrShared.PALETTE_TAB_DANMAKU
+                && palette.getGlobal().getDanmakuOn()
                 && palette.getDanmakuControlsEnabled();
         int outlineMode = onDanmakuTab
                 ? XrShared.DANMAKU_OUTLINE_IDLE

@@ -324,9 +324,24 @@ data class GlobalPaletteSettings(
     }
 
     fun withActiveDanmakuOverhang(overhangDeg: Float): GlobalPaletteSettings = when (danmakuPosition) {
-        DanmakuPosition.CROSS -> copy(dmCrossOverhangDeg = overhangDeg.coerceIn(4.0f, 25.0f))
-        DanmakuPosition.ABOVE -> copy(dmAboveOverhangDeg = overhangDeg.coerceIn(0.0f, 25.0f))
-        DanmakuPosition.BELOW -> copy(dmBelowOverhangDeg = overhangDeg.coerceIn(0.0f, 25.0f))
+        DanmakuPosition.CROSS -> copy(
+            dmCrossOverhangDeg = overhangDeg.coerceIn(
+                DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG,
+                DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG,
+            ),
+        )
+        DanmakuPosition.ABOVE -> copy(
+            dmAboveOverhangDeg = overhangDeg.coerceIn(
+                DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG,
+                DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG,
+            ),
+        )
+        DanmakuPosition.BELOW -> copy(
+            dmBelowOverhangDeg = overhangDeg.coerceIn(
+                DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG,
+                DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG,
+            ),
+        )
         DanmakuPosition.INSIDE -> this
     }
 
@@ -524,7 +539,7 @@ class PaletteController(
     /** Resolves current danmaku zone geometry matching native `xr_overlay.c` bit-for-bit. */
     fun computeCurrentZoneLayout(): DanmakuZoneLayout {
         val aspect = videoAspect.coerceIn(0.5f, 4.0f)
-        val vFov = global.screenFovDeg / aspect
+        val vFov = DanmakuDepthMath.verticalFovDeg(global.screenFovDeg, aspect)
         val dm = DanmakuSettings.fromGlobalPalette(global)
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = global.danmakuPosition,
@@ -571,12 +586,23 @@ class PaletteController(
         }
 
     /** Syncs live direct zone drag values from native `IN_DMZONE_*` onto the palette UI. */
-    fun syncDirectZoneDrag(active: Boolean, axis: Int, overhangDeg: Float, gapDeg: Float, rows: Int) {
+    @JvmOverloads
+    fun syncDirectZoneDrag(
+        active: Boolean,
+        axis: Int,
+        overhangDeg: Float,
+        gapDeg: Float,
+        rows: Int,
+        clampMask: Int = 0,
+    ) {
         dmZoneDragAxis = if (active) axis else XrShared.DMZONE_AXIS_NONE
         if (active) {
             val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
+            // A5: Never overwrite saved BELOW gap/rows during giant-screen BELOW->ABOVE fallback!
+            val fallbackAbove = (clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
+                || showDanmakuBelowFallbackBanner
             var updated = global.withActiveDanmakuOverhang(overhangDeg)
-            if (isStrip) {
+            if (isStrip && !fallbackAbove) {
                 updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
             }
             global = updated
@@ -584,11 +610,19 @@ class PaletteController(
     }
 
     /** Syncs committed or undone direct zone drag values from native `IN_DMZONE_*`. */
-    fun applyDirectZoneResult(overhangDeg: Float, gapDeg: Float, rows: Int) {
+    @JvmOverloads
+    fun applyDirectZoneResult(
+        overhangDeg: Float,
+        gapDeg: Float,
+        rows: Int,
+        clampMask: Int = 0,
+    ) {
         dmZoneDragAxis = XrShared.DMZONE_AXIS_NONE
         val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
+        val fallbackAbove = (clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
+            || showDanmakuBelowFallbackBanner
         var updated = global.withActiveDanmakuOverhang(overhangDeg)
-        if (isStrip) {
+        if (isStrip && !fallbackAbove) {
             updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
         }
         global = updated
@@ -838,16 +872,30 @@ class PaletteController(
         return if (clamped) "$base · ${strings.dmClampScreenBig}" else base
     }
 
-    /** Slider tick positions for Danmaku Page 1 Row 0 width (`S+8 / S+20 / max` for CROSS; `S / S+8 / max` for strip). */
+    /** Slider tick positions for Danmaku Page 1 Row 0 width (`S+8 / S+20 / max` for CROSS; `S+8 / S+40 / max` for strip). */
     fun danmakuWidthTicks(): FloatArray? {
         val pos = global.danmakuPosition
         if (pos == DanmakuPosition.INSIDE) return null
         val lay = computeCurrentZoneLayout()
         val span = lay.maxWidthDeg - lay.minWidthDeg
         if (span < 1.0f) return null
-        val defW = global.screenFovDeg + 2.0f * (if (pos == DanmakuPosition.CROSS) 10.0f else 4.0f)
-        val tDef = ((defW - lay.minWidthDeg) / span).coerceIn(0f, 1f)
-        return floatArrayOf(0f, tDef, 1f)
+        if (pos == DanmakuPosition.CROSS) {
+            val defW = global.screenFovDeg + 2.0f * DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG // S + 20 deg
+            return if (defW > lay.minWidthDeg + 0.5f && defW < lay.maxWidthDeg - 0.5f) {
+                val tDef = ((defW - lay.minWidthDeg) / span).coerceIn(0f, 1f)
+                floatArrayOf(0f, tDef, 1f)
+            } else {
+                floatArrayOf(0f, 1f)
+            }
+        }
+        // B7 (§6.13): ABOVE / BELOW width ticks at S+8 (min), S+40 (if inside range), and max.
+        val midW = global.screenFovDeg + 40.0f
+        return if (midW > lay.minWidthDeg + 0.5f && midW < lay.maxWidthDeg - 0.5f) {
+            val tMid = ((midW - lay.minWidthDeg) / span).coerceIn(0f, 1f)
+            floatArrayOf(0f, tMid, 1f)
+        } else {
+            floatArrayOf(0f, 1f)
+        }
     }
 
     /** Slider tick positions for Danmaku Page 1 Row 1 gap (`0°` and `+1.0°` for ABOVE; `+1.0°` for BELOW). */
@@ -1957,11 +2005,30 @@ class PaletteController(
 
     private fun stepDanmakuWidth(steps: Int): PaletteActionResult {
         val pos = global.danmakuPosition
-        if (pos == DanmakuPosition.INSIDE) return PaletteActionResult()
+        if (pos == DanmakuPosition.INSIDE || steps == 0) return PaletteActionResult()
         val lay = computeCurrentZoneLayout()
         val cur = global.activeDanmakuOverhangDeg()
-        val minE = if (pos == DanmakuPosition.CROSS) DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG else 0.0f
+        val minE = if (pos == DanmakuPosition.CROSS) {
+            DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG
+        } else {
+            DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
+        }
         val maxE = max(minE, (lay.maxWidthDeg - global.screenFovDeg) * 0.5f)
+        // A4: When the saved overhang already exceeds the display cap, pushing wider emits LIMIT
+        // and writes NOTHING (clamping only ever changes what is displayed, never the saved setting).
+        if (cur > maxE + 0.05f) {
+            if (steps > 0 || maxE <= minE + 0.05f) {
+                return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+            }
+            val next = (maxE.roundToInt() + steps).toFloat().coerceIn(minE, maxE)
+            if (next >= maxE - 0.05f) {
+                return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+            }
+            return setDanmakuOverhang(next)
+        }
+        if (cur < minE - 0.05f && steps < 0) {
+            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        }
         val next = (cur.roundToInt() + steps).toFloat().coerceIn(minE, maxE)
         if (abs(next - cur) < 0.05f) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
         return setDanmakuOverhang(next)
@@ -1971,17 +2038,31 @@ class PaletteController(
         val pos = global.danmakuPosition
         if (pos == DanmakuPosition.INSIDE) return PaletteActionResult()
         val lay = computeCurrentZoneLayout()
-        val minE = if (pos == DanmakuPosition.CROSS) DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG else 0.0f
+        val cur = global.activeDanmakuOverhangDeg()
+        val minE = if (pos == DanmakuPosition.CROSS) {
+            DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG
+        } else {
+            DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
+        }
         val maxE = max(minE, (lay.maxWidthDeg - global.screenFovDeg) * 0.5f)
         val rawE = minE + frac.coerceIn(0f, 1f) * (maxE - minE)
         val quantizedE = rawE.roundToInt().toFloat().coerceIn(minE, maxE)
+        // A4: If saved overhang already exceeds the display cap and the slider points to the cap,
+        // emit LIMIT haptic and preserve the saved value untouched!
+        if (cur > maxE + 0.05f && quantizedE >= maxE - 0.05f) {
+            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        }
         return setDanmakuOverhang(quantizedE)
     }
 
     private fun setDanmakuOverhang(overhangDeg: Float): PaletteActionResult {
         val pos = global.danmakuPosition
         if (pos == DanmakuPosition.INSIDE) return PaletteActionResult()
-        val minE = if (pos == DanmakuPosition.CROSS) DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG else 0.0f
+        val minE = if (pos == DanmakuPosition.CROSS) {
+            DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG
+        } else {
+            DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
+        }
         val clamped = overhangDeg.roundToInt().toFloat().coerceIn(minE, DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG)
         if (abs(clamped - global.activeDanmakuOverhangDeg()) < 0.05f) return PaletteActionResult()
         global = global.withActiveDanmakuOverhang(clamped)
@@ -2356,7 +2437,9 @@ class PaletteController(
                 mixInt(global.danmakuPosition.ordinal)
                 mixBool(global.debugLiftInsideCap)
                 mixInt((global.screenDistM * 100f).roundToInt())
-                mixInt((contentPhiDeg * 100f).roundToInt())
+                // B9: Hash only the displayed integer float % (not raw 10 Hz contentPhiDeg)
+                // so Tab 0 never redraws at 10 Hz when the rendered text/slider is unchanged.
+                mixInt(computeCurrentDepthBands().midPct.roundToInt())
                 mixInt(global.depthLayer.ordinal)
             }
             XrShared.PALETTE_TAB_SCREEN -> {

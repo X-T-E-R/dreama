@@ -1951,4 +1951,78 @@ class SubtitleEngineAndWiringTest {
         )
         assertFalse(pal.showSubtitleStoragePermHint)
     }
+
+    @Test
+    fun b10AssKeepsDominantAndTopPeerAn8DialogueWithInlineFsFnBordAndB9cDragReadoutFormats() {
+        // B10: Dominant and top-peer {\an8} bilingual dialogue lines with inline \fs/\fn/\bord MUST be kept as TOP!
+        val ass = buildString {
+            append("[Script Info]\nScriptType: v4.00+\n")
+            append("[V4+ Styles]\n")
+            append("Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Alignment\n")
+            append("Style: Default,Arial,48,&H00FFFFFF,0,0,2\n")
+            append("Style: TopDialog,Arial,42,&H00FFFFFF,0,0,8\n")
+            append("Style: Signs,Impact,60,&H0000FFFF,1,0,8\n")
+            append("[Events]\n")
+            append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            // Dominant plain lines (4)
+            append("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,第一句对白\n")
+            append("Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,第二句对白\n")
+            append("Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,第三句对白\n")
+            append("Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,第四句对白\n")
+            // Top-peer plain lines (2 -> 50% of dominant)
+            append("Dialogue: 0,0:00:01.00,0:00:03.00,TopDialog,,0,0,0,,顶部常规1\n")
+            append("Dialogue: 0,0:00:04.00,0:00:06.00,TopDialog,,0,0,0,,顶部常规2\n")
+            // B10 target cases: dominant & top-peer {\an8} dialogue with inline \fs / \fn / \bord -> MUST BE KEPT as TOP!
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8}中文\\N{\\fs14}English\n")
+            append("Dialogue: 0,0:00:17.00,0:00:20.00,Default,,0,0,0,,{\\an8\\fnSimHei\\bord2}双语注释台词\n")
+            append("Dialogue: 0,0:00:21.00,0:00:24.00,TopDialog,,0,0,0,,{\\an8}顶部中文\\N{\\fs14\\fnArial}Top English\n")
+            // Still MUST be dropped as SIGN: \pos+markers, \move, \org, long \fad, and minor Signs style!
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8\\pos(320,80)\\fs36}定位牌匾\n")
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8\\move(0,0,100,100)}移动标语\n")
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8\\org(640,360)}旋转中心牌\n")
+            append("Dialogue: 0,0:00:13.00,0:00:30.00,Default,,0,0,0,,{\\an8\\fad(600,600)}长淡入片名\n")
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Signs,,0,0,0,,{\\an8\\fs30}非主样式顶牌\n")
+        }
+        val parsed = SubtitleParsers.parseAss(ass)
+        val byText = parsed.associateBy { it.plainText }
+        assertTrue("Dominant {\\an8} with \\fs14 must be kept", byText.containsKey("中文\nEnglish"))
+        assertEquals(SubtitleCueCategory.TOP, byText["中文\nEnglish"]!!.category)
+        assertTrue("Dominant {\\an8} with \\fn\\bord must be kept", byText.containsKey("双语注释台词"))
+        assertEquals(SubtitleCueCategory.TOP, byText["双语注释台词"]!!.category)
+        assertTrue("Top-peer {\\an8} with \\fs\\fn must be kept", byText.containsKey("顶部中文\nTop English"))
+        assertEquals(SubtitleCueCategory.TOP, byText["顶部中文\nTop English"]!!.category)
+
+        assertFalse("\\pos with markers must still be dropped", byText.containsKey("定位牌匾"))
+        assertFalse("\\move must still be dropped", byText.containsKey("移动标语"))
+        assertFalse("\\org must still be dropped", byText.containsKey("旋转中心牌"))
+        assertFalse("long \\fad must still be dropped", byText.containsKey("长淡入片名"))
+        assertFalse("minor Signs style must still be dropped", byText.containsKey("非主样式顶牌"))
+
+        // B9c: Drag readout formats match ux-spec.md §6.13 L1505-1508
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        assertEquals(
+            "↔ 宽 70° · 跨屏 · 半屏",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_WIDTH, 70, 0, 7, XrShared.DANMAKU_POS_CROSS, 1, 0,
+            ),
+        )
+        assertEquals(
+            "↔ 宽 90° · 上方 · 3 行",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_WIDTH, 90, 10, 3, XrShared.DANMAKU_POS_ABOVE, 1, 0,
+            ),
+        )
+        assertEquals(
+            "↕ 离画面 1.5° · 宽 58° · 3 行",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_GAP, 58, 15, 3, XrShared.DANMAKU_POS_ABOVE, 1, 0,
+            ),
+        )
+        assertEquals(
+            "☰ 4 行 · 宽 58° · 离画面 1.0°",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_ROWS, 58, 10, 4, XrShared.DANMAKU_POS_ABOVE, 1, 0,
+            ),
+        )
+    }
 }

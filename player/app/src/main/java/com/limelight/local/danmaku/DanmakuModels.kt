@@ -12,10 +12,12 @@ import com.limelight.local.plugin.DanmakuMode
 import java.text.BreakIterator
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.tan
 
 /** Density presets from ux-spec.md §6.10. */
 enum class DanmakuDensity(val maxOnScreen: Int, val tailGapChars: Float) {
@@ -123,6 +125,7 @@ data class DanmakuZoneLayout(
     val picOverlapBotFrac: Float,
     val texW: Int,
     val texH: Int,
+    val texMarginV: Float = 0.0f,
 ) {
     val texelsPerDeg: Float
         get() = if (widthDeg > 1.0f) texW.toFloat() / widthDeg else 40.0f
@@ -359,7 +362,7 @@ object DanmakuDepthMath {
 
     const val CROSS_MIN_OVERHANG_DEG = 4.0f
     const val CROSS_MAX_OVERHANG_DEG = 25.0f
-    const val STRIP_MIN_OVERHANG_DEG = 0.0f
+    const val STRIP_MIN_OVERHANG_DEG = 4.0f
     const val ZONE_MAX_WIDTH_DEG = 100.0f
     const val ZONE_NO_CYL_MAX_WIDTH_DEG = 60.0f
     const val ZONE_CYL_THRESHOLD_DEG = 10.0f
@@ -371,8 +374,18 @@ object DanmakuDepthMath {
     const val CROSS_MAX_TOP_DEG = 18.0f
     const val SUBTITLE_SAFE_DEG = 6.5f
     const val STRIP_PAD_DEG = 0.5f
+    const val ZONE_TEX_MARGIN_DEG = 2.0f
     const val CROSS_FEATHER_DEG = 4.0f
     const val INSIDE_FEATHER_DEG = 1.5f
+
+    /** Exact vertical FOV for a rectangular screen: 2 * atan(tan(H/2) / widthOverHeight). */
+    @JvmStatic
+    fun verticalFovDeg(hFovDeg: Float, widthOverHeight: Float): Float {
+        val h = hFovDeg.coerceIn(1.0f, 170.0f)
+        val aspect = widthOverHeight.coerceIn(0.25f, 6.0f)
+        val halfRad = h * (PI / 360.0)
+        return (2.0 * atan(tan(halfRad) / aspect) * (180.0 / PI)).toFloat()
+    }
 
     @JvmStatic
     fun disparityToDistM(phiDeg: Float, screenDistM: Float): Float {
@@ -484,12 +497,15 @@ object DanmakuDepthMath {
             s = f
         }
 
+        val fOrig = f
         var reqFarPct = 0.0f
+        var autoPushed = false
         if (floatAuto && contentPhiDeg > 1e-4f) {
             val reqFarPhi = contentPhiDeg + AUTO_MARGIN_PHI_DEG
             reqFarPct = phiToPct(reqFarPhi, d)
             if (f - s < reqFarPct) {
                 f = reqFarPct + s
+                autoPushed = true
             }
         }
 
@@ -505,11 +521,17 @@ object DanmakuDepthMath {
             s = 0.0f
         } else if (near > fMax + 1e-4f) {
             clampedByDist = true
-            // Step 1: halve spread
+            // Step 1: halve spread (B3: auto-push anchors the far layer rather than spreading around pushed mid)
             s *= 0.5f
-            far = f - s
-            mid = f
-            near = f + s
+            if (autoPushed) {
+                far = max(reqFarPct, fOrig - s)
+                mid = far + s
+                near = far + 2.0f * s
+            } else {
+                far = f - s
+                mid = f
+                near = f + s
+            }
             if (near > fMax + 1e-4f) {
                 // Step 2: push all 3 back keeping halved s
                 near = fMax
@@ -586,32 +608,38 @@ object DanmakuDepthMath {
         requestedRows: Int = DanmakuSettings.DEFAULT_STRIP_ROWS,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(30.0f, 90.0f)
-        val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else sFov * (9.0f / 16.0f)
+        val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
         val fDeg = if (fontDeg > 0.5f) fontDeg else 1.4f
         val pitch = fDeg * 1.3f
-        val picTop = screenCenterElevDeg + vFov * 0.5f
-        val picBot = screenCenterElevDeg - vFov * 0.5f
+        // A2 (§6.13): All zone elevation limits are measured relative to the screen centre.
+        @Suppress("UNUSED_VARIABLE") val ignoredElev = screenCenterElevDeg
+        val picTop = vFov * 0.5f
+        val picBot = -vFov * 0.5f
 
-        val canCurve = cylinderSupported && !roomOn
+        // B7 (§6.13): Cylinder layers remain available in 3D rooms; room wall width cap applies
+        // only to widened ABOVE/BELOW strip ends, never collapsing CROSS to 60 deg / INSIDE.
+        val canCurve = cylinderSupported
+        val baseMaxW = if (canCurve) ZONE_MAX_WIDTH_DEG else ZONE_NO_CYL_MAX_WIDTH_DEG
         val roomCap = if (roomMaxWidthDeg > 1.0f) roomMaxWidthDeg else ZONE_NO_CYL_MAX_WIDTH_DEG
-        val flatMaxW = if (roomOn) min(roomCap, ZONE_NO_CYL_MAX_WIDTH_DEG) else ZONE_NO_CYL_MAX_WIDTH_DEG
-        val absMaxW = if (canCurve) ZONE_MAX_WIDTH_DEG else flatMaxW
-        val maxStripW = max(sFov, min(sFov + 2.0f * CROSS_MAX_OVERHANG_DEG, absMaxW))
+        val stripRoomCapped = roomOn && roomCap < baseMaxW
+        val stripAbsMaxW = if (stripRoomCapped) roomCap else baseMaxW
+        val maxStripW = max(sFov, min(sFov + 2.0f * CROSS_MAX_OVERHANG_DEG, stripAbsMaxW))
+        val minStripW = min(sFov + 2.0f * STRIP_MIN_OVERHANG_DEG, maxStripW)
 
         var pos = requestedPos
         var clampMask = 0
 
-        if (pos == DanmakuPosition.CROSS && !canCurve && (sFov + 2.0f * CROSS_MIN_OVERHANG_DEG > flatMaxW + 1e-3f)) {
+        if (pos == DanmakuPosition.CROSS && !canCurve && (sFov + 2.0f * CROSS_MIN_OVERHANG_DEG > baseMaxW + 1e-3f)) {
             pos = DanmakuPosition.INSIDE
-            clampMask = clampMask or if (roomOn) XrShared.DANMAKU_CLAMP_ROOM_WIDTH else XrShared.DANMAKU_CLAMP_NO_CYL
+            clampMask = clampMask or XrShared.DANMAKU_CLAMP_NO_CYL
         }
 
         fun resolveAbove(reqOvh: Float, reqGap: Float, reqR: Int, initialMask: Int): DanmakuZoneLayout {
             var mask = initialMask
             val reqW = sFov + 2.0f * reqOvh.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
-            val w = reqW.coerceIn(sFov, maxStripW)
+            val w = reqW.coerceIn(minStripW, maxStripW)
             if (w < reqW - 0.1f) {
-                mask = mask or if (roomOn) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
+                mask = mask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
                 else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
             }
             var r = reqR.coerceIn(1, 5)
@@ -638,7 +666,7 @@ object DanmakuDepthMath {
             val overlapBot = if (bot < picTop - 1e-3f && vFov > 1e-3f) ((picTop - bot) / vFov).coerceIn(0f, 1f) else 0f
             return finalizeZone(
                 effectivePos = DanmakuPosition.ABOVE,
-                w = w, e = e, minW = sFov, maxW = maxStripW,
+                w = w, e = e, minW = minStripW, maxW = maxStripW,
                 top = top, bot = bot, gap = g, rows = r, tracks = r,
                 feather = CROSS_FEATHER_DEG, mask = mask,
                 overlapTop = 0f, overlapBot = overlapBot,
@@ -649,13 +677,12 @@ object DanmakuDepthMath {
         return when (pos) {
             DanmakuPosition.INSIDE, DanmakuPosition.CROSS -> {
                 val minW = if (pos == DanmakuPosition.CROSS) sFov + 2.0f * CROSS_MIN_OVERHANG_DEG else sFov
-                val maxW = if (pos == DanmakuPosition.CROSS) max(minW, min(sFov + 2.0f * CROSS_MAX_OVERHANG_DEG, absMaxW)) else sFov
+                val maxW = if (pos == DanmakuPosition.CROSS) max(minW, min(sFov + 2.0f * CROSS_MAX_OVERHANG_DEG, baseMaxW)) else sFov
                 val w = if (pos == DanmakuPosition.CROSS) {
                     val reqW = sFov + 2.0f * requestedOverhangDeg.coerceIn(CROSS_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
                     val clamped = reqW.coerceIn(minW, maxW)
-                    if (clamped < reqW - 0.1f) {
-                        clampMask = clampMask or if (roomOn) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
-                        else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
+                    if (clamped < reqW - 0.1f && !canCurve) {
+                        clampMask = clampMask or XrShared.DANMAKU_CLAMP_NO_CYL
                     }
                     clamped
                 } else sFov
@@ -693,9 +720,9 @@ object DanmakuDepthMath {
                     resolveAbove(requestedOverhangDeg, DanmakuSettings.DEFAULT_STRIP_GAP_DEG, requestedRows, fbMask)
                 } else {
                     val reqW = sFov + 2.0f * requestedOverhangDeg.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
-                    val w = reqW.coerceIn(sFov, maxStripW)
+                    val w = reqW.coerceIn(minStripW, maxStripW)
                     if (w < reqW - 0.1f) {
-                        clampMask = clampMask or if (roomOn) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
+                        clampMask = clampMask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
                         else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
                     }
                     var r = requestedRows.coerceIn(1, 5)
@@ -721,7 +748,7 @@ object DanmakuDepthMath {
                     val e = (w - sFov) * 0.5f
                     finalizeZone(
                         effectivePos = DanmakuPosition.BELOW,
-                        w = w, e = e, minW = sFov, maxW = maxStripW,
+                        w = w, e = e, minW = minStripW, maxW = maxStripW,
                         top = top, bot = bot, gap = g, rows = r, tracks = r,
                         feather = CROSS_FEATHER_DEG, mask = clampMask,
                         overlapTop = 0f, overlapBot = 0f,
@@ -755,7 +782,9 @@ object DanmakuDepthMath {
         var texW = (40.0f * w).roundToInt().coerceIn(256, XrShared.DANMAKU_TEX_W)
         texW = min(XrShared.DANMAKU_TEX_W, (texW + 3) and 3.inv())
         val density = texW.toFloat() / max(1.0f, w)
-        var texH = (density * h).roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_H)
+        val paddedH = h + ZONE_TEX_MARGIN_DEG
+        val marginV = (ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH
+        var texH = (density * paddedH).roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_H)
         texH = min(XrShared.DANMAKU_TEX_H, (texH + 3) and 3.inv())
         return DanmakuZoneLayout(
             effectivePos = effectivePos,
@@ -776,6 +805,7 @@ object DanmakuDepthMath {
             picOverlapBotFrac = overlapBot,
             texW = texW,
             texH = texH,
+            texMarginV = marginV,
         )
     }
 

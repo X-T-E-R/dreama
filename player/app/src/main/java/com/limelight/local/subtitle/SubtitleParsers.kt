@@ -575,7 +575,10 @@ object SubtitleParsers {
                 p.hasPos && (hasSignMarker || p.hasKaraoke || !isDominant) -> SubtitleCueCategory.SIGN
                 p.hasKaraoke && (hasSignMarker || !isDominant) -> SubtitleCueCategory.SIGN
                 p.hasPos -> SubtitleCueCategory.POSITIONED
-                p.isTopAlign && (hasSignMarker || !isTopPeerStyle) -> SubtitleCueCategory.SIGN
+                // B10: For dominant or top-peer styles, keep {\an8} dialogue with inline \fs/\fn/\bord
+                // (e.g. bilingual `{\an8}中文\N{\fs14}English`); classify SIGN only on \pos+markers,
+                // \move/\org, or long \fad (all handled above). Minor non-dominant top styles stay SIGN.
+                p.isTopAlign && !(isDominant || isTopPeerStyle) -> SubtitleCueCategory.SIGN
                 p.isTopAlign -> SubtitleCueCategory.TOP
                 else -> SubtitleCueCategory.DIALOGUE
             }

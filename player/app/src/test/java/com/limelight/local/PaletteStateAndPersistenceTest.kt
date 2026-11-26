@@ -829,4 +829,204 @@ class PaletteStateAndPersistenceTest {
         assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 100_000L))
         assertTrue(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 120_000L))
     }
+
+    @Test
+    fun a3TransportBarYieldClampMatchesDrawnCenterOnSmallScreenBelow() {
+        val aspect = 16f / 9f
+        val margin = XrShared.TRANSPORT_MARGIN_FRAC
+        val stripH = (1f - 2f * margin) * XrShared.TRANSPORT_HEIGHT / XrShared.TRANSPORT_WIDTH * aspect
+
+        // 30 deg 16:9 screen in BELOW with 5 rows yields vFrac ~ 1.02 (> old 0.8 cap in TransportBar)
+        val yieldV = 1.02f
+        val clamped = TransportBar.clampYieldVFrac(yieldV)
+        assertEquals(yieldV, clamped, 1e-4f)
+        val drawnCenterV = 1f - margin * aspect - stripH * 0.5f + clamped
+        val hitX = TransportBar.computeTexX(0.5f, drawnCenterV, aspect, yieldV)
+        assertFalse("Tapping drawn yielded bar center (v=$drawnCenterV) must hit!", hitX.isNaN())
+        assertEquals(XrShared.TRANSPORT_WIDTH * 0.5f, hitX, 1e-2f)
+
+        // Extreme yield > TRANSPORT_YIELD_VFRAC_MAX clamps identically to shared ceiling
+        val hugeYield = 3.0f
+        val clampedHuge = TransportBar.clampYieldVFrac(hugeYield)
+        assertEquals(XrShared.TRANSPORT_YIELD_VFRAC_MAX, clampedHuge, 1e-4f)
+        val drawnHugeV = 1f - margin * aspect - stripH * 0.5f + clampedHuge
+        assertFalse(TransportBar.computeTexX(0.5f, drawnHugeV, aspect, hugeYield).isNaN())
+        val unclampedHugeV = 1f - margin * aspect - stripH * 0.5f + hugeYield
+        assertTrue(TransportBar.computeTexX(0.5f, unclampedHugeV, aspect, hugeYield).isNaN())
+    }
+
+    @Test
+    fun a4ClampedDisplayWidthNeverOverwritesSavedOverhang() {
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 50f,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.CROSS,
+                dmCrossOverhangDeg = 20f, // Saved 90 deg width
+            ),
+            danmakuSupported = true,
+            cylinderSupported = false, // Display capped at 60 deg -> maxDisplayE = 5 deg
+        )
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c.stepPage(-1) // Danmaku Page 1 (Row 0 = width; negative dir advances page 0 -> 1)
+        assertEquals(1, c.danmakuPage)
+
+        // Stepping wider when saved value already exceeds display cap: LIMIT haptic, write nothing!
+        val resWider = c.stepRow(0, +1)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, resWider.hapticKind)
+        assertFalse(resWider.changed)
+        assertFalse(resWider.saveGlobalSettings)
+        assertEquals(20f, c.global.dmCrossOverhangDeg, 1e-4f)
+
+        // Stepping narrower when saved exceeds display cap (50 deg flat screen: maxDisplayE=5, minE=4)
+        // moves strictly below the display cap to 4 deg (user explicitly asked to shrink below 60 deg),
+        // whereas on a 52 deg flat screen (maxDisplayE == minE == 4 deg) even -1 emits LIMIT and preserves saved!
+        val c52 = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 52f,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.CROSS,
+                dmCrossOverhangDeg = 20f,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = false, // maxWidth = 60 deg -> maxDisplayE = 4 deg == minE
+        )
+        c52.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c52.stepPage(-1)
+        val resNarrower = c52.stepRow(0, -1)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, resNarrower.hapticKind)
+        assertFalse(resNarrower.changed)
+        assertEquals(20f, c52.global.dmCrossOverhangDeg, 1e-4f)
+
+        // Sliding to right end (normalized 1.0) when saved already exceeds display cap: LIMIT haptic, write nothing!
+        val sliderMaxX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W).toFloat()
+        val row0Y = (XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 0.5f)
+        val resSlideMax = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderMaxX, hoverY = row0Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, resSlideMax.hapticKind)
+        assertFalse(resSlideMax.changed)
+        assertFalse(resSlideMax.saveGlobalSettings)
+        assertEquals(20f, c.global.dmCrossOverhangDeg, 1e-4f)
+
+        // Also check when maxDisplayE (10 deg on 40 deg flat screen) > minE (5 deg) and saved (20 deg) > maxDisplayE:
+        val c40 = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 40f,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.CROSS,
+                dmCrossOverhangDeg = 20f,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = false, // maxWidth = 60 deg -> maxDisplayE = 10 deg
+        )
+        c40.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c40.stepPage(-1)
+        val res40Wider = c40.stepRow(0, +1)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, res40Wider.hapticKind)
+        assertFalse(res40Wider.changed)
+        assertEquals(20f, c40.global.dmCrossOverhangDeg, 1e-4f)
+    }
+
+    @Test
+    fun a5FallbackAboveDirectDragDoesNotOverwriteSavedBelowGapOrRows() {
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 80f,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.BELOW,
+                dmBelowOverhangDeg = 4f,
+                dmBelowGapDeg = 1.5f,
+                dmBelowRows = 3,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = true,
+        )
+        assertTrue(c.showDanmakuBelowFallbackBanner)
+
+        // Syncing / applying direct drag while FALLBACK_ABOVE is active MUST NOT overwrite dmBelowGapDeg or dmBelowRows!
+        c.syncDirectZoneDrag(
+            active = true,
+            axis = XrShared.DMZONE_AXIS_GAP,
+            overhangDeg = 6f,
+            gapDeg = 4.0f,
+            rows = 5,
+        )
+        assertEquals(1.5f, c.global.dmBelowGapDeg, 1e-4f)
+        assertEquals(3, c.global.dmBelowRows)
+
+        c.applyDirectZoneResult(
+            overhangDeg = 6f,
+            gapDeg = 4.5f,
+            rows = 5,
+        )
+        assertEquals(1.5f, c.global.dmBelowGapDeg, 1e-4f)
+        assertEquals(3, c.global.dmBelowRows)
+        assertEquals(6f, c.global.dmBelowOverhangDeg, 1e-4f)
+    }
+
+    @Test
+    fun b7AndB9PaletteTicksStoreBoundsAnd3dTabHashQuantization() {
+        // B7: PaletteStore clamps ABOVE/BELOW overhang >= 4.0 deg (S+8 minimum strip width)
+        val store = MapPrefsStore()
+        store.putInt(PaletteStore.KEY_DM_ABOVE_OVERHANG_TENTHS, 0)
+        store.putInt(PaletteStore.KEY_DM_BELOW_OVERHANG_TENTHS, 10)
+        val read = PaletteStore.readGlobal(store)
+        assertEquals(4.0f, read.dmAboveOverhangDeg, 1e-4f)
+        assertEquals(4.0f, read.dmBelowOverhangDeg, 1e-4f)
+
+        // B7: ABOVE/BELOW width ticks include S+40 middle tick when inside [S+8, max]
+        val cStrip = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 50f,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.ABOVE,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = true,
+        )
+        val ticks = cStrip.danmakuWidthTicks()
+        assertNotNull(ticks)
+        assertEquals(3, ticks!!.size)
+        // S=50 -> minW=58, S+40=90, maxW=100 -> middle tick = (90-58)/(100-58) = 32/42
+        assertEquals(0.0f, ticks[0], 1e-4f)
+        assertEquals(32.0f / 42.0f, ticks[1], 1e-3f)
+        assertEquals(1.0f, ticks[2], 1e-4f)
+
+        // B9a: 3D tab renderHash must NOT change when contentPhiDeg fluctuates without changing displayed float %
+        val c3d = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenDistM = 3.0f,
+                floatAuto = true,
+                floatPct = 35,
+                depthLayer = DepthLayerLevel.MEDIUM,
+            ),
+            danmakuSupported = true,
+        )
+        c3d.selectTab(XrShared.PALETTE_TAB_3D)
+        c3d.contentPhiDeg = 0.05f
+        val h0 = c3d.renderHash()
+        c3d.contentPhiDeg = 0.12f // still well below far (25% ~ 0.40 deg) -> displayed 35% unchanged!
+        assertEquals("Small contentPhiDeg jitter must not force 10 Hz Tab 0 redraws", h0, c3d.renderHash())
+        c3d.contentPhiDeg = 0.50f // auto-pushes displayed midPct from 35% -> 40% -> MUST invalidate hash!
+        assertNotEquals("Displayed float % change must invalidate Tab 0 renderHash", h0, c3d.renderHash())
+
+        // B9b: Per-position hover hints distinguish CROSS (and FALLBACK_ABOVE) from ABOVE/BELOW
+        assertEquals(
+            com.limelight.R.string.vr_toast_dmzone_hover_hint_cross,
+            LocalPlayerXR.selectDanmakuHoverHintRes(XrShared.DANMAKU_POS_CROSS, 0),
+        )
+        assertEquals(
+            com.limelight.R.string.vr_toast_dmzone_hover_hint_strip,
+            LocalPlayerXR.selectDanmakuHoverHintRes(XrShared.DANMAKU_POS_ABOVE, 0),
+        )
+        assertEquals(
+            com.limelight.R.string.vr_toast_dmzone_hover_hint_strip,
+            LocalPlayerXR.selectDanmakuHoverHintRes(XrShared.DANMAKU_POS_BELOW, 0),
+        )
+        assertEquals(
+            com.limelight.R.string.vr_toast_dmzone_hover_hint_cross,
+            LocalPlayerXR.selectDanmakuHoverHintRes(
+                XrShared.DANMAKU_POS_ABOVE,
+                XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE,
+            ),
+        )
+    }
 }

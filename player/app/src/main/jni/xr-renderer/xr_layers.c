@@ -572,8 +572,9 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     // 1. Optional screen-plane drop shadow behind the danmaku (default OFF; clipped to picture)
     if (dm->drawnShadow && dm->shadowSwapchain != XR_NULL_HANDLE
             && dm->lastLayout.picOverlapBotFrac > dm->lastLayout.picOverlapTopFrac + 0.001f) {
-        Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        float screenDist = screenDistanceFrom(view->screenPose, head);
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        float screenDist = ctx->screenPlacedDistM >= 0.25f
+                ? ctx->screenPlacedDistM : screenDistanceFrom(view->screenPose, origin);
         OverlaySurfaceGeom shSurf;
         if (overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
                                   ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
@@ -825,7 +826,7 @@ static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
             || ctx->transportSwapchain == XR_NULL_HANDLE) {
         return;
     }
-    float yieldV = ctx->localMedia ? ctx->transportYieldVFrac : 0.0f;
+    float yieldV = ctx->localMedia ? screenClampTransportYieldVFrac(ctx->transportYieldVFrac) : 0.0f;
     if (view->screenCurved) {
         CurvedStrip strip;
         float texAspect = (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT;
@@ -1881,18 +1882,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     int64_t frameNs = nowNs();
     // depth3d G4/G5a: render instanced cross-screen stereoscopic danmaku layers strictly for local playback
     if (ctx->localMedia && ctx->shouldRender && ctx->everRendered) {
-        Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        float curDist = screenDistanceFrom(view.screenPose, head);
-        float curFov = screenFovFromPlacement(view.screenWidth, curDist, ctx->screenRadius,
+        // B2: Use screen placement distance (not live head-to-screen distance) so leaning does not
+        // pull danmaku depth layers with the head.
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        float refDist = ctx->screenPlacedDistM >= 0.25f
+                ? ctx->screenPlacedDistM : screenDistanceFrom(view.screenPose, origin);
+        float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
-        float curVFov = view.aspect > 0.1f ? (curFov * view.aspect) : (curFov * (9.0f / 16.0f));
+        // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
+        float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
-        Vec3 scrPos = { view.screenPose.position.x, view.screenPose.position.y,
-                        view.screenPose.position.z };
-        Vec3 toScr = vecSub(scrPos, head);
-        float scrHoriz = sqrtf(toScr.x * toScr.x + toScr.z * toScr.z);
-        float scrCenterElevDeg = scrHoriz > 1e-3f
-                ? atan2f(toScr.y, scrHoriz) * (180.0f / (float)M_PI) : 0.0f;
+        // A2: Elevation limits are measured relative to screen centre (0 deg in screen frame);
+        // real screen orientation places the danmaku surface in world space via view.screenPose.
+        float scrCenterElevDeg = 0.0f;
         int inRoomOrVoid = view.roomOn || !ctx->passthrough;
         float dimmerAlpha = (!view.roomOn && ctx->passthrough && ctx->passthroughDim)
                 ? ((float)DIMMER_ALPHA_BYTE / 255.0f) : 0.0f;
@@ -1913,7 +1915,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         danmakuRenderEyes(ctx, view.screenPose, view.screenWidth, view.screenHeight,
                           ctx->screenRadius, view.screenCurved,
                           view.roomOn, roomMaxW,
-                          curFov, curVFov, curDist, scrCenterElevDeg,
+                          curFov, curVFov, refDist, scrCenterElevDeg,
                           dimmerAlpha, inRoomOrVoid, outlineOverride,
                           dmDt, frameNs, view.stereo);
         ctx->transportYieldVFrac = overlayComputeControlBarYieldVFrac(

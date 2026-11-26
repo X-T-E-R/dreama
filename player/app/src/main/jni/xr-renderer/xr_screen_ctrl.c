@@ -238,6 +238,13 @@ static XrPosef localOffsetPose(XrPosef base, Vec3 local) {
     return out;
 }
 
+float screenClampTransportYieldVFrac(float yieldVFrac) {
+    if (!(yieldVFrac > 0.0f)) {
+        return 0.0f;
+    }
+    return yieldVFrac > TRANSPORT_YIELD_VFRAC_MAX ? TRANSPORT_YIELD_VFRAC_MAX : yieldVFrac;
+}
+
 int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
                              float screenRadius, float marginFrac, float texAspect,
                              float proudM, float yieldVFrac, CurvedStrip* out) {
@@ -261,7 +268,7 @@ int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screen
         r = 0.05f;
     }
     float stripH = (r * stripAngle) / texAspect;
-    float yShift = yieldVFrac > 0.0f ? yieldVFrac * drawnH : 0.0f;
+    float yShift = screenClampTransportYieldVFrac(yieldVFrac) * drawnH;
     float yCenter = -drawnH * 0.5f + stripH * 0.5f + drawnW * marginFrac - yShift;
     Vec3 axisLocal = { 0.0f, yCenter, screenRadius };
     out->axisPose = localOffsetPose(screenPose, axisLocal);
@@ -293,7 +300,7 @@ int screenTransportBarHitYielded(float u, float v, float videoAspect, float yiel
     float margin = TRANSPORT_MARGIN_FRAC;
     float stripH = (1.0f - 2.0f * margin)
             * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * videoAspect;
-    float yOff = yieldVFrac > 0.0f ? yieldVFrac : 0.0f;
+    float yOff = screenClampTransportYieldVFrac(yieldVFrac);
     float bottom = 1.0f - margin * videoAspect + yOff;
     float top = bottom - stripH;
     float slack = stripH * 0.35f;

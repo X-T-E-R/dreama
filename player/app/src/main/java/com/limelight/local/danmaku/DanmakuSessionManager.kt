@@ -393,7 +393,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         )
     }
 
-    /** Updates §6.13 outline visibility and moving preview state (works even when video has no danmaku source). */
+    /** Updates §6.13 outline visibility and moving preview state (only when danmaku is ON). */
     fun setOutlineAndPreview(outlineMode: Int, tabPreview: Boolean) {
         post {
             requestedOutlineMode = outlineMode
@@ -401,18 +401,21 @@ class DanmakuSessionManager @JvmOverloads constructor(
             val timedPreview = SystemClock.elapsedRealtime() < previewUntilWallMs
             engine.setPreviewRequested(
                 requested = tabPreviewActive || timedPreview,
-                allowWhenDanmakuOff = tabPreviewActive || timedPreview,
+                allowWhenDanmakuOff = false,
             )
             tickOnWorker(forcePush = true)
             scheduleNextTickIfNeeded()
         }
     }
 
-    /** Triggers a 3-second moving preview when adjusting Float / Layer on Tab 0 (3D) (§6.13). */
+    /** Triggers a 3-second moving preview when adjusting Float / Layer on Tab 0 (3D) (§6.13, only when danmaku is ON). */
     fun pulseDepthPreview(durationMs: Long = 3_000L) {
         post {
+            if (!engine.currentSettings.on) {
+                return@post
+            }
             previewUntilWallMs = SystemClock.elapsedRealtime() + durationMs.coerceAtLeast(500L)
-            engine.setPreviewRequested(requested = true, allowWhenDanmakuOff = true)
+            engine.setPreviewRequested(requested = true, allowWhenDanmakuOff = false)
             tickOnWorker(forcePush = true)
             scheduleNextTickIfNeeded()
         }
@@ -434,7 +437,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         // Expire temporary 3D-tab depth preview cleanly once its 3 s pulse finishes
         if (previewUntilWallMs > 0L && SystemClock.elapsedRealtime() >= previewUntilWallMs) {
             previewUntilWallMs = 0L
-            engine.setPreviewRequested(requested = tabPreviewActive, allowWhenDanmakuOff = tabPreviewActive)
+            engine.setPreviewRequested(requested = tabPreviewActive, allowWhenDanmakuOff = false)
         }
         rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
 
@@ -488,8 +491,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
         if (res.snapshotChanged || anyUploaded || forcePush) {
             val count = engine.packInstances(packedInstances)
             val s = engine.currentSettings
-            val previewOrOutline = engine.isPreviewActive || requestedOutlineMode > XrShared.DANMAKU_OUTLINE_NONE
-            val enabledForNative = !glUnavailable.get() && ((s.on && hasActiveSource) || previewOrOutline)
+            // B4 + B8 (§6.13): When danmaku is OFF, neither preview nor outline may appear or trigger GL init.
+            val outlineForNative = if (s.on) requestedOutlineMode else XrShared.DANMAKU_OUTLINE_NONE
+            val previewOrOutline = s.on && (engine.isPreviewActive || outlineForNative > XrShared.DANMAKU_OUTLINE_NONE)
+            val enabledForNative = !glUnavailable.get() && s.on && (hasActiveSource || previewOrOutline)
             if (count > 0 && !firstItemLoggedForItem && !engine.isPreviewActive) {
                 firstItemLoggedForItem = true
                 lastZeroVisibleReason = null
@@ -517,7 +522,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 s.backingMode.nativeCode,
                 s.shadowOn,
                 s.debugLiftInsideCap,
-                if (s.on || previewOrOutline) requestedOutlineMode else XrShared.DANMAKU_OUTLINE_NONE,
+                outlineForNative,
                 res.animateDepthTransition,
                 packedInstances,
                 count,

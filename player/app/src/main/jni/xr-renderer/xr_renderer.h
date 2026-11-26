@@ -818,6 +818,7 @@ typedef struct XrCtx {
     XrPosef savedScreenPose;
     float savedScreenWidth;
     float savedScreenRadius;
+    float savedScreenPlacedDistM;
     // A recentre turned the placement put aside, which is saved once the room
     // hands it back
     int recentredInRoom;
@@ -1364,6 +1365,8 @@ typedef struct XrCtx {
     XrPosef screenPose;
     float screenWidth;
     float screenRadius;
+    // B2: screen placement distance (updated only when screen is placed/adjusted, NOT when leaning)
+    float screenPlacedDistM;
     int placementValid;
     int sliderSeen;
     float lastDistance;
@@ -1408,6 +1411,7 @@ typedef struct XrCtx {
     XrPosef adjustSnapPose;
     float adjustSnapWidth;
     float adjustSnapRadius;
+    float adjustSnapDistM;
     int adjustSnapValid;
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;

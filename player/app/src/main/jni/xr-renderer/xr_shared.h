@@ -826,6 +826,9 @@
 
 // depth3d G4/G5a (+ G3 shared overlay): GPU danmaku premultiplied RGBA8 atlas,
 // eye render targets, slot generations, zone positions, backing, outline, and layer budget.
+// Shared control-bar downward yield clamp (screen height fractions) used identically by
+// overlayComputeControlBarYieldVFrac, addTransportLayer, screenTransportBarHitYielded & TransportBar.
+#define TRANSPORT_YIELD_VFRAC_MAX    2.0f
 #define DANMAKU_ATLAS_W              2048
 #define DANMAKU_ATLAS_H              2048
 #define DANMAKU_TEX_W                3072

@@ -70,32 +70,37 @@ final class TransportBar {
         }
     }
 
+    /** Shared clamp matching native screenClampTransportYieldVFrac (A3). */
+    static float clampYieldVFrac(float vFrac) {
+        if (!(vFrac > 0f)) {
+            return 0f;
+        }
+        return Math.min(XrShared.TRANSPORT_YIELD_VFRAC_MAX, vFrac);
+    }
+
+    /** Pure hit-test helper matching native screenTransportBarHitYielded & drawn bar geometry. */
+    static float computeTexX(float u, float v, float aspect, float yieldVFrac) {
+        float clampedYield = clampYieldVFrac(yieldVFrac);
+        float stripH = (1f - 2f * MARGIN) * TEX_H / TEX_W * aspect;
+        float bottom = 1f - MARGIN * aspect + clampedYield;
+        float top = bottom - stripH;
+        float slack = stripH * 0.35f;
+        if (v < top - slack || v > bottom + slack || u < MARGIN || u > 1f - MARGIN) {
+            return Float.NaN;
+        }
+        return (u - MARGIN) / (1f - 2f * MARGIN) * TEX_W;
+    }
+
     /** Shifts hit-testing downward to match native yielded transport bar placement (G5a §6.13). */
     void setYieldVFrac(float vFrac) {
-        yieldVFrac = Math.max(0f, Math.min(0.8f, vFrac));
+        yieldVFrac = clampYieldVFrac(vFrac);
     }
 
     // ---- where the strip is on the picture, u and v in 0..1, v down ----
 
-    private float top() {
-        return 1f - MARGIN * aspect - stripHeight() + yieldVFrac;
-    }
-
-    private float bottom() {
-        return 1f - MARGIN * aspect + yieldVFrac;
-    }
-
-    private float stripHeight() {
-        return (1f - 2f * MARGIN) * TEX_H / TEX_W * aspect;
-    }
-
     /** Texture x under picture u, or NaN when the point is off the strip. */
     float texX(float u, float v) {
-        float slack = stripHeight() * 0.35f;
-        if (v < top() - slack || v > bottom() + slack || u < MARGIN || u > 1f - MARGIN) {
-            return Float.NaN;
-        }
-        return (u - MARGIN) / (1f - 2f * MARGIN) * TEX_W;
+        return computeTexX(u, v, aspect, yieldVFrac);
     }
 
     static boolean onButton(float x) {

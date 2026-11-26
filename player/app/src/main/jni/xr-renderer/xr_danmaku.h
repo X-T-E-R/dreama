@@ -92,12 +92,13 @@ typedef struct {
     int debugLiftInsideCap;
     int outlineRequested;
     float backingAlphaCurrent;
-    int lastRenderedEffectivePos;
-    float posFadeAlpha;
+    DanmakuPosFadeState posFade;
 
     // Render-thread GL & OpenXR resources (staggered 4-stage lazy init only when enabled)
     int glInitStage; // 0: shaders/VAO, 1: atlas/FBO, 2: left eye chain, 3: right eye chain+scratch, 4: ready
     int glReady;
+    int allocTexW;   // current bucketed eye swapchain width
+    int allocTexH;   // current bucketed eye swapchain height
     atomic_int glFailed; // latched 1 on any GL/swapchain init error; never retries per frame
     GLuint program;
     GLuint bgProgram;
@@ -123,6 +124,7 @@ typedef struct {
     GLint bgFeatherUVUniform;
     GLint bgOutlineModeUniform;
     GLint bgTexSizeUniform;
+    GLint bgZoneVUniform;
 
     // Optional screen-plane drop shadow shader uniforms & lazy swapchain (default OFF)
     GLint shPicRectUniform;

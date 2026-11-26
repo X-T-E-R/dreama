@@ -78,7 +78,6 @@ class DanmakuEngine(
     private var paused: Boolean = false
     private var scrubbing: Boolean = false
     private var previewRequested: Boolean = false
-    private var previewAllowsWhenOff: Boolean = false
     private var previewActive: Boolean = false
     private var playbackSpeed: Float = 1.0f
 
@@ -88,8 +87,9 @@ class DanmakuEngine(
     // Dedicated wall-clock timeline for moving previews (keeps drifting even while video is paused!)
     private var previewTimelineMs: Long = 0L
 
-    // Last processed video media timestamp (ms) and bounded window anchor
+    // Last processed video media timestamp (ms), seek origin (B1), scroll watermark (B12) & window anchor
     private var lastMediaMs: Long = 0L
+    private var seekOriginMediaMs: Long = 0L
     private var mediaCursorReady: Boolean = false
     private var lastPrunedWindow: Int = Int.MIN_VALUE
 
@@ -98,9 +98,13 @@ class DanmakuEngine(
     private val scheduledIds = HashSet<Long>()
     private val emittedItemIds = HashSet<Long>()
     private val loadedWindowIndices = HashSet<Int>()
-    private var scheduledCursor: Int = 0 // SCROLL cursor (scans up to mediaPos + scrollLeadMs)
+    private var scheduledCursor: Int = 0 // SCROLL cursor (scans up to mediaPos + maxLeadMs)
     private var fixedCursor: Int = 0     // TOP / BOTTOM cursor (scans up to mediaPos)
     private var consumedThroughMediaMs: Long = Long.MIN_VALUE
+    private var scrollWatermarkMs: Long = Long.MIN_VALUE
+
+    // B1: Scroll items scanned up to maxLeadMs waiting for their per-layer departure timestamp
+    private val pendingScroll = ArrayList<DanmakuRawItem>()
 
     // Bounded 1 s wait queue when tracks, density cap, atlas, or upload queue are temporarily full
     private val waitQueue = ArrayDeque<WaitingItem>()
@@ -115,6 +119,9 @@ class DanmakuEngine(
     private var dirtySnapshot: Boolean = true
     private var droppedCount: Int = 0
 
+    private val usingPreviewClock: Boolean
+        get() = paused && previewActive
+
     val activeItems: List<ActiveDanmakuItem>
         get() = active
 
@@ -124,9 +131,9 @@ class DanmakuEngine(
     val currentTimelineRealMs: Long
         get() = timelineRealMs
 
-    /** Active anchor clock handed to native GL (moving preview clock when previewing, else playback clock). */
+    /** Active anchor clock handed to native GL (moving preview clock only while paused+previewing, else playback clock). */
     val activeAnchorTimelineMs: Long
-        get() = if (previewActive) previewTimelineMs else timelineRealMs
+        get() = if (usingPreviewClock) previewTimelineMs else timelineRealMs
 
     val isPreviewActive: Boolean
         get() = previewActive
@@ -158,7 +165,7 @@ class DanmakuEngine(
     fun computeZoneLayout(): DanmakuZoneLayout {
         val fovW = screenFovDeg.coerceIn(30.0f, 90.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
-        val vFov = fovW / aspect
+        val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = settings.position,
             screenFovDeg = fovW,
@@ -179,7 +186,7 @@ class DanmakuEngine(
     fun computeLayoutMetrics(): TrackLayoutMetrics {
         val fovW = screenFovDeg.coerceIn(30.0f, 90.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
-        val vFov = fovW / aspect
+        val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
         val fontDeg = settings.fontAngularDeg()
         val pitchDeg = fontDeg * TRACK_PITCH_RATIO
         val zone = computeZoneLayout()
@@ -241,10 +248,21 @@ class DanmakuEngine(
         return min(MAX_SCROLL_DEG_PER_SEC, m.speedDegPerSec * mul)
     }
 
-    /** Computes early-departure lead time in ms (`e / v`) so scroll items hit the picture edge at `timeMs`. */
-    fun scrollLeadMs(m: TrackLayoutMetrics): Long {
-        if (m.overhangDeg <= 0.1f || m.speedDegPerSec <= 0.1f) return 0L
-        return ((m.overhangDeg / m.speedDegPerSec) * 1000.0f).roundToLong().coerceAtLeast(0L)
+    /**
+     * Computes per-layer early-departure media lead time in ms (`(e / v_band) * playbackSpeed`)
+     * so each depth band's scrolling items cross the picture's right edge at exact `timeMs`
+     * across 0.5x–2.0x playback speeds (§6.13, B1).
+     */
+    @JvmOverloads
+    fun scrollLeadMs(
+        m: TrackLayoutMetrics,
+        band: DanmakuLayerBand = DanmakuLayerBand.MID,
+        layered: Boolean = false,
+    ): Long {
+        if (m.overhangDeg <= 0.1f) return 0L
+        val speedDeg = bandSpeedDegPerSec(m, band, layered)
+        if (speedDeg <= 0.1f) return 0L
+        return ((m.overhangDeg / speedDeg) * 1000.0f * playbackSpeed).roundToLong().coerceAtLeast(0L)
     }
 
     fun ingestWindowItems(items: List<DanmakuRawItem>, windowIndex: Int = -1) {
@@ -332,7 +350,7 @@ class DanmakuEngine(
         this.sourceFormat = sourceFormat
         this.contentPhiDeg = contentPhiDeg.coerceIn(0.0f, DanmakuDepthMath.MAX_NEAR_PHI_DEG)
         if (geomChanged && previewActive) {
-            clearActiveItems()
+            removeActiveMatching { it.isPreview }
             previewActive = false
         }
     }
@@ -349,18 +367,25 @@ class DanmakuEngine(
     fun updateSettings(next: DanmakuSettings) {
         val prev = this.settings
         if (next == prev) return
+        val wasUsingPreviewClock = usingPreviewClock
         this.settings = next
         dirtySnapshot = true
 
-        if (!next.on && !previewAllowsWhenOff) {
+        // B8 (§6.13): When danmaku is OFF, neither live items nor preview may show.
+        if (!next.on) {
             clearActiveItems()
             waitQueue.clear()
+            pendingScroll.clear()
             previewActive = false
+            if (wasUsingPreviewClock) {
+                pendingClockReset = true
+            }
             return
         }
 
         if (next.blockMask != prev.blockMask) {
             removeActiveMatching { !it.isPreview && next.isBlocked(it.mode, it.colorRgb) }
+            pendingScroll.removeAll { next.isBlocked(it.mode, it.colorRgb) }
         }
 
         val zoneChanged = next.position != prev.position
@@ -372,11 +397,14 @@ class DanmakuEngine(
             || next.speed != prev.speed
         if (zoneChanged) {
             if (previewActive) {
-                clearActiveItems()
+                removeActiveMatching { it.isPreview }
                 previewActive = false
+                if (wasUsingPreviewClock != usingPreviewClock) {
+                    pendingClockReset = true
+                }
             }
             if (next.position != prev.position) {
-                // Switching placement re-maps Y coordinates cleanly (native also runs 200 ms fade)
+                // Switching placement re-maps Y coordinates cleanly (native runs 200 ms fade-out first)
                 removeActiveMatching { !it.isPreview }
             } else {
                 val metrics = computeLayoutMetrics()
@@ -405,35 +433,61 @@ class DanmakuEngine(
 
     fun setPaused(isPaused: Boolean) {
         if (this.paused == isPaused) return
+        val wasUsingPreviewClock = usingPreviewClock
         advanceTimelineClock()
+        if (previewActive) {
+            val oldClock = if (wasUsingPreviewClock) previewTimelineMs else timelineRealMs
+            val newClock = if (isPaused) previewTimelineMs else timelineRealMs
+            for (i in active.indices) {
+                val item = active[i]
+                if (!item.isPreview) continue
+                if (item.mode == DanmakuMode.SCROLL && item.velNormPerSec < 0f) {
+                    active[i] = item.copy(
+                        xStartNorm = item.xNormAt(oldClock),
+                        spawnRealMs = newClock,
+                    )
+                } else {
+                    active[i] = item.copy(spawnRealMs = newClock)
+                }
+            }
+            pendingClockReset = true
+        }
         this.paused = isPaused
         dirtySnapshot = true
     }
 
     fun setScrubbing(isScrubbing: Boolean) {
         if (this.scrubbing == isScrubbing) return
+        val wasUsingPreviewClock = usingPreviewClock
         this.scrubbing = isScrubbing
         if (isScrubbing) {
             clearActiveItems()
             waitQueue.clear()
+            pendingScroll.clear()
             previewActive = false
+            if (wasUsingPreviewClock) {
+                pendingClockReset = true
+            }
         }
         dirtySnapshot = true
     }
 
     /**
-     * Controls §6.13 moving preview when Danmaku tab is open (even on unsupported sources!) or when
-     * adjusting Float / Layer on the 3D tab.
+     * Controls §6.13 moving preview when Danmaku tab is open or when adjusting Float / Layer
+     * on the 3D tab. Strictly suppressed whenever danmaku is turned OFF (§6.13, B8).
      */
     @JvmOverloads
     fun setPreviewRequested(requested: Boolean, allowWhenDanmakuOff: Boolean = false) {
-        if (this.previewRequested == requested && this.previewAllowsWhenOff == allowWhenDanmakuOff) return
+        @Suppress("UNUSED_PARAMETER") val ignored = allowWhenDanmakuOff
+        if (this.previewRequested == requested) return
+        val wasUsingPreviewClock = usingPreviewClock
         this.previewRequested = requested
-        this.previewAllowsWhenOff = allowWhenDanmakuOff
         if (!requested && previewActive) {
-            clearActiveItems()
+            removeActiveMatching { it.isPreview }
             previewActive = false
-            pendingClockReset = true
+            if (wasUsingPreviewClock != usingPreviewClock) {
+                pendingClockReset = true
+            }
             dirtySnapshot = true
         }
     }
@@ -450,10 +504,13 @@ class DanmakuEngine(
         }
         clearActiveItems()
         waitQueue.clear()
+        pendingScroll.clear()
         emittedItemIds.clear()
         consumedThroughMediaMs = Long.MIN_VALUE
+        scrollWatermarkMs = Long.MIN_VALUE
         previewActive = false
         lastMediaMs = pos
+        seekOriginMediaMs = pos
         mediaCursorReady = true
         pruneScheduledAround(pos, pos)
         val idx = lowerBoundTime(pos)
@@ -468,6 +525,7 @@ class DanmakuEngine(
         clearActiveItems()
         deferredSlotReleases.clear()
         waitQueue.clear()
+        pendingScroll.clear()
         scheduled.clear()
         scheduledIds.clear()
         emittedItemIds.clear()
@@ -475,9 +533,12 @@ class DanmakuEngine(
         scheduledCursor = 0
         fixedCursor = 0
         consumedThroughMediaMs = Long.MIN_VALUE
+        scrollWatermarkMs = Long.MIN_VALUE
         lastPrunedWindow = Int.MIN_VALUE
         atlas.clear()
-        lastMediaMs = startMediaMs.coerceAtLeast(0L)
+        val startPos = startMediaMs.coerceAtLeast(0L)
+        lastMediaMs = startPos
+        seekOriginMediaMs = startPos
         mediaCursorReady = false
         previewActive = false
         scrubbing = false
@@ -491,6 +552,7 @@ class DanmakuEngine(
 
     fun step(mediaTimeMs: Long, maxNewSpawns: Int = Int.MAX_VALUE): DanmakuStepResult {
         val newlySpawned = ArrayList<ActiveDanmakuItem>()
+        val wasUsingPreviewClock = usingPreviewClock
         val nowWall = clock.nowRealMs()
         val anchorMonoNs = monoClockNs()
         val wallDt = (nowWall - lastWallRealMs).coerceIn(0L, MAX_STEP_DT_MS)
@@ -504,12 +566,17 @@ class DanmakuEngine(
 
         val metrics = computeLayoutMetrics()
 
-        if ((!settings.on && !(previewRequested && previewAllowsWhenOff)) || scrubbing) {
+        // B8 (§6.13): When danmaku is OFF or scrubbing, neither live items nor preview may appear.
+        if (!settings.on || scrubbing) {
             if (active.isNotEmpty()) {
                 clearActiveItems()
                 dirtySnapshot = true
             }
+            pendingScroll.clear()
             previewActive = false
+            if (wasUsingPreviewClock != usingPreviewClock) {
+                pendingClockReset = true
+            }
             val changed = dirtySnapshot
             val anim = pendingDepthAnim
             val reset = pendingClockReset
@@ -525,6 +592,8 @@ class DanmakuEngine(
         if (!mediaCursorReady) {
             mediaCursorReady = true
             lastMediaMs = mediaPos
+            seekOriginMediaMs = mediaPos
+            scrollWatermarkMs = Long.MIN_VALUE
             pruneScheduledAround(mediaPos, mediaPos)
             val idx = lowerBoundTime(mediaPos)
             scheduledCursor = idx
@@ -540,25 +609,27 @@ class DanmakuEngine(
 
         pruneScheduledAround(mediaPos, lastMediaMs)
 
-        // 1. Reap expired real items (or wrap moving preview items cleanly around the right edge!)
-        if (!previewActive && !paused) {
+        // 1. Reap expired real items AND wrap moving preview items seamlessly around right edge
+        val previewClockMs = if (paused) previewTimelineMs else timelineRealMs
+        if (!paused) {
             val it = active.iterator()
             while (it.hasNext()) {
                 val item = it.next()
-                if (item.isExpiredAt(timelineRealMs)) {
+                if (!item.isPreview && item.isExpiredAt(timelineRealMs)) {
                     item.atlasSlot?.let(::releaseSlot)
                     it.remove()
                     dirtySnapshot = true
                 }
             }
-        } else if (previewActive) {
+        }
+        if (previewActive) {
             for (i in active.indices) {
                 val item = active[i]
                 if (item.isPreview && item.mode == DanmakuMode.SCROLL && item.velNormPerSec < 0f) {
-                    if (item.tailNormAt(previewTimelineMs) < -0.04f) {
+                    if (item.tailNormAt(previewClockMs) < -0.04f) {
                         // Reuse already-rasterized atlas slot and wrap back to right overhang seamlessly!
                         active[i] = item.copy(
-                            spawnRealMs = previewTimelineMs,
+                            spawnRealMs = previewClockMs,
                             xStartNorm = 1.02f,
                         )
                         dirtySnapshot = true
@@ -567,37 +638,40 @@ class DanmakuEngine(
             }
         }
 
-        // 2. If playing with danmaku ON and real danmaku exist, exit preview mode cleanly
-        if (!paused && settings.on && previewActive && (scheduled.isNotEmpty() || !previewRequested)) {
-            clearActiveItems()
-            previewActive = false
-            pendingClockReset = true
-            dirtySnapshot = true
-        }
-
-        // 3. Collect due real items when playing & danmaku ON (with §6.13 early scroll departure t - e/v)
+        // 2. Collect due real items when playing & danmaku ON (B1: per-layer lead = (e / v_band) * playbackSpeed,
+        //    post-seek items in [seekOrigin, seekOrigin + lead] delayed to depart cleanly at raw.timeMs from x = 1.0).
         val spawnBudget = maxNewSpawns.coerceAtLeast(0)
-        val leadMs = scrollLeadMs(metrics)
+        val depthBands = computeCurrentDepthBands()
+        val layered = depthBands.appliedSpreadPct > 0.1f
         if (!paused && settings.on) {
             if (scheduledCursor < scheduled.size && scheduled[scheduledCursor].timeMs < lastMediaMs - 50L) {
-                scheduledCursor = cursorForAnchor(lastMediaMs, exclusiveIfConsumed = true)
+                val anchor = max(lastMediaMs, scrollWatermarkMs)
+                scheduledCursor = cursorForAnchor(anchor, exclusiveIfConsumed = true)
             }
             if (fixedCursor < scheduled.size && scheduled[fixedCursor].timeMs < lastMediaMs - 50L) {
                 fixedCursor = cursorForAnchor(lastMediaMs, exclusiveIfConsumed = true)
             }
 
-            // 3a. Scrolling items depart early by leadMs = e / v so they enter the picture edge at timeMs
-            val scrollLimitMs = mediaPos + leadMs
+            val leadFar = scrollLeadMs(metrics, DanmakuLayerBand.FAR, layered)
+            val leadMid = scrollLeadMs(metrics, DanmakuLayerBand.MID, layered)
+            val leadNear = scrollLeadMs(metrics, DanmakuLayerBand.NEAR, layered)
+            val maxLeadMs = max(leadFar, max(leadMid, leadNear))
+
+            // 2a. Scan upcoming scrolling items up to maxLeadMs into pendingScroll
+            val scrollLimitMs = mediaPos + maxLeadMs
             while (scheduledCursor < scheduled.size && scheduled[scheduledCursor].timeMs <= scrollLimitMs) {
                 val raw = scheduled[scheduledCursor++]
                 if (raw.mode != DanmakuMode.SCROLL) continue
                 if (!emittedItemIds.add(raw.id)) continue
                 if (!settings.isBlocked(raw.mode, raw.colorRgb)) {
-                    waitQueue.addLast(WaitingItem(raw, timelineRealMs))
+                    pendingScroll.add(raw)
                 }
             }
+            if (scrollLimitMs > scrollWatermarkMs) {
+                scrollWatermarkMs = scrollLimitMs
+            }
 
-            // 3b. Top / bottom fixed items appear centered on picture at their exact timeMs
+            // 2b. Top / bottom fixed items appear centered on picture at their exact timeMs
             while (fixedCursor < scheduled.size && scheduled[fixedCursor].timeMs <= mediaPos) {
                 val raw = scheduled[fixedCursor++]
                 if (raw.mode == DanmakuMode.SCROLL) continue
@@ -610,8 +684,64 @@ class DanmakuEngine(
             lastMediaMs = mediaPos
             consumedThroughMediaMs = mediaPos
 
-            // 4. Drain wait queue (drop items waiting > 1,000 ms real time; throttle to spawnBudget)
-            val depthBands = computeCurrentDepthBands()
+            // 2c. Dispatch pendingScroll items strictly when a track of a due depth band is free
+            if (pendingScroll.isNotEmpty()) {
+                var hasFarTrack = false
+                var hasMidTrack = false
+                var hasNearTrack = false
+                for (t in 0 until metrics.scrollTrackCount) {
+                    when (DanmakuLayerBand.forScrollTrack(t)) {
+                        DanmakuLayerBand.FAR -> hasFarTrack = true
+                        DanmakuLayerBand.MID -> hasMidTrack = true
+                        DanmakuLayerBand.NEAR -> hasNearTrack = true
+                    }
+                }
+                fun departMs(rawTimeMs: Long, lead: Long): Long =
+                    if (rawTimeMs < seekOriginMediaMs + lead) rawTimeMs else rawTimeMs - lead
+
+                val stillPending = ArrayList<DanmakuRawItem>(pendingScroll.size)
+                for (raw in pendingScroll) {
+                    if (settings.isBlocked(raw.mode, raw.colorRgb)) continue
+                    val depFar = departMs(raw.timeMs, leadFar)
+                    val depMid = departMs(raw.timeMs, leadMid)
+                    val depNear = departMs(raw.timeMs, leadNear)
+                    val dueFar = hasFarTrack && mediaPos >= depFar
+                    val dueMid = hasMidTrack && mediaPos >= depMid
+                    val dueNear = hasNearTrack && mediaPos >= depNear
+
+                    var latestDep = Long.MIN_VALUE
+                    if (hasFarTrack) latestDep = max(latestDep, depFar)
+                    if (hasMidTrack) latestDep = max(latestDep, depMid)
+                    if (hasNearTrack) latestDep = max(latestDep, depNear)
+                    if (latestDep == Long.MIN_VALUE) latestDep = raw.timeMs
+
+                    if (!dueFar && !dueMid && !dueNear) {
+                        stillPending.add(raw)
+                        continue
+                    }
+
+                    val forcedTrack = findFreeScrollTrackForBands(metrics, dueFar, dueMid, dueNear)
+                    if (forcedTrack >= 0 && newlySpawned.size < spawnBudget) {
+                        val placed = tryPlaceItem(raw, metrics, depthBands, forcedTrack)
+                        if (placed != null) {
+                            active.add(placed)
+                            newlySpawned.add(placed)
+                            dirtySnapshot = true
+                            continue
+                        }
+                    }
+
+                    if (mediaPos >= latestDep) {
+                        waitQueue.addLast(WaitingItem(raw, timelineRealMs))
+                    } else {
+                        stillPending.add(raw)
+                    }
+                }
+                pendingScroll.clear()
+                pendingScroll.addAll(stillPending)
+            }
+
+            // 3. Drain wait queue (drop items waiting > 1,000 ms real time; throttle to spawnBudget)
             val retryQueue = ArrayList<WaitingItem>()
             while (waitQueue.isNotEmpty()) {
                 val w = waitQueue.removeFirst()
@@ -628,11 +758,6 @@ class DanmakuEngine(
                 }
                 val placed = tryPlaceItem(w.raw, metrics, depthBands)
                 if (placed != null) {
-                    if (previewActive) {
-                        clearActiveItems()
-                        previewActive = false
-                        pendingClockReset = true
-                    }
                     active.add(placed)
                     newlySpawned.add(placed)
                     dirtySnapshot = true
@@ -645,16 +770,21 @@ class DanmakuEngine(
             }
         }
 
-        // 5. §6.13 Moving preview when Danmaku tab is open (or 3D Float/Layer adjusted) & paused or no live real items
-        val hasRealActive = active.any { !it.isPreview }
-        val wantPreview = previewRequested && (paused || !hasRealActive || (!settings.on && previewAllowsWhenOff))
-        if (wantPreview && !previewActive && !hasRealActive && spawnBudget >= 3) {
-            spawnPreviewItems(metrics, computeCurrentDepthBands(), newlySpawned)
+        // 4. A1 + B8 (§6.13): Moving preview when danmaku ON, preview requested, and (paused || liveRealCount < 2).
+        //    Never flaps when scheduled is non-empty with 0..1 live items, never clears live real items, and
+        //    sets pendingClockReset ONLY when switching between playback clock and paused-preview clock.
+        val liveRealCount = active.count { !it.isPreview }
+        val wantPreview = settings.on && previewRequested && (paused || liveRealCount < 2)
+        if (wantPreview && !previewActive && spawnBudget >= 3) {
+            spawnPreviewItems(metrics, depthBands, newlySpawned)
         } else if (!wantPreview && previewActive) {
-            clearActiveItems()
+            removeActiveMatching { it.isPreview }
             previewActive = false
-            pendingClockReset = true
             dirtySnapshot = true
+        }
+
+        if (wasUsingPreviewClock != usingPreviewClock) {
+            pendingClockReset = true
         }
 
         val changed = dirtySnapshot || newlySpawned.isNotEmpty()
@@ -670,6 +800,7 @@ class DanmakuEngine(
 
     fun packInstances(out: FloatArray): Int {
         val maxItems = min(active.size, min(XrShared.DANMAKU_MAX_ITEMS, out.size / XrShared.DANMAKU_INSTANCE_FLOATS))
+        val freezeReal = usingPreviewClock
         var count = 0
         for (i in 0 until active.size) {
             if (count >= maxItems) break
@@ -677,11 +808,20 @@ class DanmakuEngine(
             if (!it.rasterized) continue
             val slot = it.atlasSlot ?: continue
             val base = count * XrShared.DANMAKU_INSTANCE_FLOATS
-            out[base + 0] = it.xStartNorm
+            if (freezeReal && !it.isPreview) {
+                out[base + 0] = it.xNormAt(timelineRealMs)
+                out[base + 4] = 0.0f
+                out[base + 13] = previewTimelineMs / 1000.0f
+                out[base + 14] = 0.0f
+            } else {
+                out[base + 0] = it.xStartNorm
+                out[base + 4] = it.velNormPerSec
+                out[base + 13] = it.spawnRealMs / 1000.0f
+                out[base + 14] = if (it.durationRealMs > 0L) it.durationRealMs / 1000.0f else 0.0f
+            }
             out[base + 1] = it.yNormInArea
             out[base + 2] = it.wNorm
             out[base + 3] = it.hNormInArea
-            out[base + 4] = it.velNormPerSec
             out[base + 5] = slot.u0
             out[base + 6] = slot.v0
             out[base + 7] = slot.du
@@ -690,8 +830,6 @@ class DanmakuEngine(
             out[base + 10] = ((it.colorRgb ushr 8) and 0xFF) / 255.0f
             out[base + 11] = (it.colorRgb and 0xFF) / 255.0f
             out[base + 12] = 1.0f
-            out[base + 13] = it.spawnRealMs / 1000.0f
-            out[base + 14] = if (it.durationRealMs > 0L) it.durationRealMs / 1000.0f else 0.0f
             out[base + 15] = it.fadeMs / 1000.0f
             val modeCode = when (it.mode) {
                 DanmakuMode.SCROLL -> XrShared.DANMAKU_MODE_SCROLL
@@ -716,14 +854,19 @@ class DanmakuEngine(
         raw: DanmakuRawItem,
         m: TrackLayoutMetrics,
         depthBands: DanmakuDepthBands,
+        forcedTrackIdx: Int = -1,
     ): ActiveDanmakuItem? {
         val liveRealCount = active.count { !it.isPreview }
         if (liveRealCount >= m.maxOnScreen) return null
 
-        val trackIdx = when (raw.mode) {
-            DanmakuMode.SCROLL -> findFreeScrollTrack(m)
-            DanmakuMode.TOP -> findFreeTopTrack(m)
-            DanmakuMode.BOTTOM -> findFreeBottomTrack(m)
+        val trackIdx = if (forcedTrackIdx >= 0) {
+            forcedTrackIdx
+        } else {
+            when (raw.mode) {
+                DanmakuMode.SCROLL -> findFreeScrollTrack(m)
+                DanmakuMode.TOP -> findFreeTopTrack(m)
+                DanmakuMode.BOTTOM -> findFreeBottomTrack(m)
+            }
         }
         if (trackIdx < 0) return null
 
@@ -747,7 +890,8 @@ class DanmakuEngine(
         val fixedPhi = depthBands.phiFor(band)
         val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
         val itemHeightDeg = m.pitchDeg * fontScale
-        val hNormInArea = (itemHeightDeg / m.zoneHeightDeg).coerceIn(0.02f, 0.96f)
+        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
         val yNormInArea = computeRowYNorm(raw.mode, trackIdx, m, itemHeightDeg, hNormInArea)
 
         return if (raw.mode == DanmakuMode.SCROLL) {
@@ -809,7 +953,9 @@ class DanmakuEngine(
         hNormInArea: Float,
     ): Float {
         val centerOffset = (m.pitchDeg - itemHeightDeg) * 0.5f
-        val yDeg = when (mode) {
+        val topMarginDeg = DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * 0.5f
+        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        val yDeg = topMarginDeg + when (mode) {
             DanmakuMode.BOTTOM -> {
                 val rowFromBottom = trackIdx + 1
                 m.zoneHeightDeg - 0.25f - rowFromBottom * m.pitchDeg + centerOffset
@@ -818,13 +964,25 @@ class DanmakuEngine(
                 0.25f + trackIdx * m.pitchDeg + centerOffset
             }
         }
-        return (yDeg / m.zoneHeightDeg).coerceIn(0.0f, max(0.0f, 1.0f - hNormInArea))
+        return (yDeg / paddedHeightDeg).coerceIn(0.0f, max(0.0f, 1.0f - hNormInArea))
     }
 
-    private fun findFreeScrollTrack(m: TrackLayoutMetrics): Int {
+    private fun findFreeScrollTrackForBands(
+        m: TrackLayoutMetrics,
+        allowFar: Boolean,
+        allowMid: Boolean,
+        allowNear: Boolean,
+    ): Int {
         val gapNorm = m.gapDeg / m.zoneWidthDeg
         val maxAllowedTail = 1.0f - gapNorm
         for (track in 0 until m.scrollTrackCount) {
+            val band = DanmakuLayerBand.forScrollTrack(track)
+            val allowed = when (band) {
+                DanmakuLayerBand.FAR -> allowFar
+                DanmakuLayerBand.MID -> allowMid
+                DanmakuLayerBand.NEAR -> allowNear
+            }
+            if (!allowed) continue
             var free = true
             for (it in active) {
                 if (!it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == track) {
@@ -838,6 +996,9 @@ class DanmakuEngine(
         }
         return -1
     }
+
+    private fun findFreeScrollTrack(m: TrackLayoutMetrics): Int =
+        findFreeScrollTrackForBands(m, allowFar = true, allowMid = true, allowNear = true)
 
     private fun findFreeTopTrack(m: TrackLayoutMetrics): Int {
         val maxTopRows = when (m.effectivePos) {
@@ -883,6 +1044,8 @@ class DanmakuEngine(
         val isStrip = m.effectivePos == DanmakuPosition.ABOVE || m.effectivePos == DanmakuPosition.BELOW
         val scrollCount = if (isStrip) m.scrollTrackCount.coerceIn(1, 5) else min(3, max(1, m.scrollTrackCount))
         val layered = depthBands.appliedSpreadPct > 0.1f
+        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        val spawnClockMs = if (paused) previewTimelineMs else timelineRealMs
         var spawnedAny = false
 
         for (i in 0 until scrollCount) {
@@ -897,9 +1060,10 @@ class DanmakuEngine(
             val slot = atlas.allocate(patchW, patchH) ?: continue
             val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
             val itemHeightDeg = m.pitchDeg * fontScale
-            val hNormInArea = (itemHeightDeg / m.zoneHeightDeg).coerceIn(0.02f, 0.96f)
+            val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
             val yNormInArea = computeRowYNorm(DanmakuMode.SCROLL, trackIdx, m, itemHeightDeg, hNormInArea)
-            val speedDeg = bandSpeedDegPerSec(m, band, layered) * PREVIEW_SPEED_FACTOR
+            // §6.13: Preview moves at each depth band's real speed (even while video is paused)
+            val speedDeg = bandSpeedDegPerSec(m, band, layered)
             val velNormPerSec = -(speedDeg / m.zoneWidthDeg)
             val xNorm = xStarts[i % xStarts.size].coerceIn(0.06f, max(0.06f, 0.92f - wNorm))
 
@@ -911,7 +1075,7 @@ class DanmakuEngine(
                 trackIndex = trackIdx,
                 layerBand = band,
                 fixedPhiDeg = depthBands.phiFor(band),
-                spawnRealMs = previewTimelineMs,
+                spawnRealMs = spawnClockMs,
                 durationRealMs = 0L, // Wraps continuously while preview is active
                 fadeMs = 0L,
                 xStartNorm = xNorm,
@@ -942,7 +1106,7 @@ class DanmakuEngine(
             if (slot != null) {
                 val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
                 val itemHeightDeg = m.pitchDeg * fontScale
-                val hNormInArea = (itemHeightDeg / m.zoneHeightDeg).coerceIn(0.02f, 0.96f)
+                val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
                 val yNormInArea = computeRowYNorm(DanmakuMode.TOP, 0, m, itemHeightDeg, hNormInArea)
                 val item = ActiveDanmakuItem(
                     runtimeId = nextRuntimeId++,
@@ -952,7 +1116,7 @@ class DanmakuEngine(
                     trackIndex = 0,
                     layerBand = band,
                     fixedPhiDeg = depthBands.phiFor(band),
-                    spawnRealMs = previewTimelineMs,
+                    spawnRealMs = spawnClockMs,
                     durationRealMs = 0L,
                     fadeMs = 0L,
                     xStartNorm = ((1.0f - wNorm) * 0.5f).coerceIn(0.0f, 1.0f - wNorm),
@@ -973,7 +1137,6 @@ class DanmakuEngine(
 
         if (spawnedAny) {
             previewActive = true
-            pendingClockReset = true
             dirtySnapshot = true
         }
     }
@@ -1077,9 +1240,15 @@ class DanmakuEngine(
     }
 
     private fun recomputeCursors(anchorMs: Long, exclusiveIfConsumed: Boolean) {
-        val idx = cursorForAnchor(anchorMs, exclusiveIfConsumed)
-        scheduledCursor = idx
-        fixedCursor = idx
+        fixedCursor = cursorForAnchor(anchorMs, exclusiveIfConsumed)
+        // B12: When a loaded window is replaced (e.g., toggling mergeDuplicates), never re-emit
+        // scroll comments inside the early-departure window [mediaPos, scrollWatermarkMs] that
+        // were already scanned or placed on screen.
+        scheduledCursor = if (exclusiveIfConsumed && scrollWatermarkMs > anchorMs) {
+            upperBoundTime(scrollWatermarkMs)
+        } else {
+            fixedCursor
+        }
     }
 
     private fun mergeSortedIntoScheduled(incoming: List<DanmakuRawItem>) {
@@ -1147,7 +1316,6 @@ class DanmakuEngine(
         const val SEEK_BACKWARD_GUARD_MS = 1_500L
         const val SEEK_FORWARD_GUARD_MS = 1_500L
         private const val MAX_STEP_DT_MS = 250L
-        private const val PREVIEW_SPEED_FACTOR = 0.65f
         private val ITEM_COMPARATOR = compareBy<DanmakuRawItem> { it.timeMs }.thenBy { it.id }
     }
 }

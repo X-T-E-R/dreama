@@ -830,12 +830,19 @@
     <string name="vr_toast_float_flat">漂浮感 贴屏 · 与画面同深</string>
     <string name="vr_toast_layer_readout">层次 %1$s · 远 %2$s m · 中 %3$s m · 近 %4$s m</string>
 
-    <string name="vr_dmzone_readout_width">弹幕宽 %1$d°</string>
-    <string name="vr_dmzone_readout_width_clamped">弹幕宽 %1$d° · %2$s</string>
-    <string name="vr_dmzone_readout_gap">离画面 %1$s°</string>
-    <string name="vr_dmzone_readout_gap_overlap">压住画面 %1$s°</string>
-    <string name="vr_dmzone_readout_rows">弹幕 %1$d 行</string>
-    <string name="vr_toast_dmzone_hover_hint">握把拖动调位置 · 推摇杆调宽和行数 · 按 B 撤销</string>
+    <string name="vr_dmzone_readout_width">↔ 宽 %1$d°</string>
+    <string name="vr_dmzone_readout_width_clamped">↔ 宽 %1$d° · %2$s</string>
+    <string name="vr_dmzone_readout_width_cross">↔ 宽 %1$d° · %2$s · %3$s</string>
+    <string name="vr_dmzone_readout_width_cross_clamped">↔ 宽 %1$d° · %2$s · %3$s · %4$s</string>
+    <string name="vr_dmzone_readout_width_strip">↔ 宽 %1$d° · %2$s · %3$d 行</string>
+    <string name="vr_dmzone_readout_width_strip_clamped">↔ 宽 %1$d° · %2$s · %3$d 行 · %4$s</string>
+    <string name="vr_dmzone_readout_gap">↕ 离画面 %1$s° · 宽 %2$d° · %3$d 行</string>
+    <string name="vr_dmzone_readout_gap_overlap">↕ 压住画面 %1$s° · 宽 %2$d° · %3$d 行</string>
+    <string name="vr_dmzone_readout_rows">☰ %1$d 行 · 宽 %2$d° · 离画面 %3$s°</string>
+    <string name="vr_dmzone_readout_rows_overlap">☰ %1$d 行 · 宽 %2$d° · 压住画面 %3$s°</string>
+    <string name="vr_toast_dmzone_hover_hint">按住握把拖动 · 推摇杆改宽度和行数</string>
+    <string name="vr_toast_dmzone_hover_hint_cross">推摇杆改宽度</string>
+    <string name="vr_toast_dmzone_hover_hint_strip">按住握把拖动 · 推摇杆改宽度和行数</string>
     <string name="vr_toast_dmzone_undone">已恢复弹幕区位置</string>
     <string name="vr_toast_dmzone_migrated">弹幕现在从屏幕外飞过来 · 在调色板弹幕页可以改回屏内</string>
 

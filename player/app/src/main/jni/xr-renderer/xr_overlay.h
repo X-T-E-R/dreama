@@ -62,7 +62,7 @@
 #define OVERLAY_CROSS_MIN_OVERHANG_DEG    4.0f
 #define OVERLAY_CROSS_MAX_OVERHANG_DEG    25.0f
 #define OVERLAY_CROSS_DEFAULT_OVERHANG_DEG 10.0f
-#define OVERLAY_STRIP_MIN_OVERHANG_DEG    0.0f
+#define OVERLAY_STRIP_MIN_OVERHANG_DEG    4.0f
 #define OVERLAY_STRIP_DEFAULT_OVERHANG_DEG 4.0f
 #define OVERLAY_ABOVE_MIN_GAP_DEG         (-3.0f)
 #define OVERLAY_BELOW_MIN_GAP_DEG         0.5f
@@ -73,6 +73,9 @@
 #define OVERLAY_STRIP_DEFAULT_ROWS        3
 #define OVERLAY_TRACK_PITCH_RATIO         1.3f
 #define OVERLAY_STRIP_PAD_DEG             0.5f
+// Vertical texture headroom (+1 deg top, +1 deg bottom = +2 deg total) so 1.08x near-layer
+// glyphs in the top row and descenders in the bottom row are never clipped (§6.13)
+#define OVERLAY_ZONE_TEX_MARGIN_DEG       2.0f
 // Per-layer visual & parallax speed cues (§6.13)
 #define OVERLAY_FONT_SCALE_FAR            0.92f
 #define OVERLAY_FONT_SCALE_MID            1.00f
@@ -142,15 +145,16 @@ typedef struct {
 typedef struct {
     int requestedPos;           // DANMAKU_POS_CROSS / ABOVE / BELOW / INSIDE
     float screenFovDeg;         // S: screen horizontal angular width (30..90 deg)
-    float screenVFovDeg;        // V: screen vertical angular height (S / aspect)
-    float screenCenterElevDeg;  // screen center elevation in viewer frame (0 at eye level)
-    float screenDistM;          // D: screen viewing distance (2..8 m)
+    float screenVFovDeg;        // V: screen vertical angular height (2*atan(tan(S/2)*h/w))
+    float screenCenterElevDeg;  // screen center elevation (kept for API compat; limits are screen-relative)
+    float screenDistM;          // D: screen placement distance (2..8 m)
     int cylinderSupported;      // 1 if XR_KHR_composition_layer_cylinder available
-    int roomOn;                 // 1 if inside a 3D baked cinema room
-    float roomMaxWidthDeg;      // wall angular width cap when roomOn (<= 0 -> default 60 deg)
+    int screenCurved;           // 1 if video screen itself is curved (affects flat-quad picU mapping)
+    int roomOn;                 // 1 if inside a 3D baked cinema room (caps ABOVE/BELOW strip ends only)
+    float roomMaxWidthDeg;      // wall angular width cap for ABOVE/BELOW when roomOn (<= 0 -> default 60 deg)
     int area;                   // 0 = FULL, 1 = HALF, 2 = QUARTER (used by CROSS & INSIDE)
     float fontDeg;              // 1.2 / 1.4 / 1.7 deg
-    float requestedOverhangDeg; // e per side (4..25 for CROSS, 0..25 for ABOVE/BELOW, 0 for INSIDE)
+    float requestedOverhangDeg; // e per side (4..25 for CROSS/ABOVE/BELOW, 0 for INSIDE)
     float requestedGapDeg;      // g (-3..+6 for ABOVE, +0.5..+6 for BELOW)
     int requestedRows;          // R (1..5 for ABOVE/BELOW)
 } OverlayDanmakuZoneConfig;
@@ -164,22 +168,24 @@ typedef struct {
     float overhangDeg;          // e = (W - S) / 2
     float minWidthDeg;          // minimum allowed width for current effectivePos
     float maxWidthDeg;          // maximum allowed width for current effectivePos
-    float topElevDeg;           // top elevation of zone (deg)
-    float botElevDeg;           // bottom elevation of zone (deg)
-    float heightDeg;            // topElevDeg - botElevDeg
+    float topElevDeg;           // top elevation of logical zone relative to screen centre (deg)
+    float botElevDeg;           // bottom elevation of logical zone relative to screen centre (deg)
+    float heightDeg;            // logical zone height: topElevDeg - botElevDeg
     float gapDeg;               // effective gap for ABOVE/BELOW
     int rows;                   // effective R (for ABOVE/BELOW) or track count (for CROSS/INSIDE)
     int trackCount;             // usable scroll track count
     // Picture overlap band in picture top-down [0..1] fraction for xr_depth.c histogram (0,0 = no overlap)
     float picOverlapTopFrac;
     float picOverlapBotFrac;
-    // Picture rectangle in danmaku-zone UV [0..1] for backing cutout (picU0 > picU1 = no overlap)
+    // Picture rectangle in danmaku-zone texture UV [0..1] (picU0 > picU1 = no overlap)
     float picU0, picV0, picU1, picV1;
-    // Surface mode & dynamic render viewport inside 3072x1152 swapchain
-    int isViewerCylinder;       // 1 when W > S + 10 deg && cylinderSupported && !roomOn
+    // Top & bottom normalized margin inside texture V reserved for +2 deg glyph headroom
+    float texMarginV;
+    // Surface mode & dynamic render viewport inside allocated eye swapchain
+    int isViewerCylinder;       // 1 when W > S + 10 deg && cylinderSupported
     float featherDeg;           // 4.0 deg (CROSS/ABOVE/BELOW) or 1.5 deg (INSIDE)
     int texW;                   // dynamic viewport width in [256..DANMAKU_TEX_W]
-    int texH;                   // dynamic viewport height in [64..DANMAKU_TEX_H]
+    int texH;                   // dynamic viewport height in [64..DANMAKU_TEX_H] (includes +2 deg margin)
 } OverlayDanmakuZoneLayout;
 
 // Flags describing every active local-playback composition layer for §6.5 budget checks.
@@ -241,6 +247,38 @@ float overlayHistogram98Percentile(const float* depthNorm, int w, int h,
 float overlayEyeShiftNormU(float deltaPhiDeg, float surfaceWidthDeg, int eyeIndex);
 
 // ---- Shared G3/G4/G5a overlay surface geometry & danmaku zone solver ----
+
+// Exact vertical FOV for a rectangular screen: 2 * atan(tan(H/2) * heightOverWidth).
+float overlayVerticalFovDeg(float hFovDeg, float heightOverWidth);
+
+// Lazy GL init gate (B4): returns 1 only when danmaku is enabled (never initializes when OFF).
+int overlayShouldInitDanmakuGl(int wantEnabled, int outlineMode);
+
+// Bucketed eye swapchain sizing (B4): chooses minimal swapchain dimensions covering neededW x neededH,
+// holding current allocation steady while dragging so drag never recreates swapchains mid-gesture.
+// Returns 1 if swapchain allocation should be (re)created.
+int overlaySelectDanmakuSwapchainBucket(int neededW, int neededH,
+                                        int curAllocW, int curAllocH,
+                                        int dragging,
+                                        int* outAllocW, int* outAllocH);
+
+// Eye submission integrity (B5): submits only when ALL requested eyes succeeded acquire/render.
+int overlayResolveSubmittedDanmakuEyes(int requestedEyes, int drawnEyes);
+
+// 200 ms fade-out state machine when switching danmaku position (§6.13, B6).
+// Holds incoming new-position snapshot & atlas uploads while flying items fade 1.0 -> 0.0 at the old
+// position, then adopts the new position cleanly at alpha = 1.0.
+typedef struct {
+    int fadingOut;
+    float alpha;
+} DanmakuPosFadeState;
+
+void overlayPosFadeInit(DanmakuPosFadeState* st);
+// Returns 1 when caller should adopt pending snapshot/uploads now, 0 while holding for old fade-out.
+int overlayPosFadeStep(DanmakuPosFadeState* st,
+                       int hasPendingSnapshot, int pendingEnabled, int pendingPosition,
+                       int currentPosition, int hasActiveItems, int clearAtlasPending,
+                       float dtSec);
 
 int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHeight,
                           float screenRadius, int screenCurved, int cylinderSupported,

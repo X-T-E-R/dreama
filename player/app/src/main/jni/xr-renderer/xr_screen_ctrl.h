@@ -373,6 +373,7 @@ int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
                           int cylinderSupported, int* outMigrated);
 
 // Coaxial curved strip geometry for bottom-aligned overlays (transport bar)
+float screenClampTransportYieldVFrac(float yieldVFrac);
 int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
                       float screenRadius, float marginFrac, float texAspect,
                       float proudM, CurvedStrip* out);

@@ -1,5 +1,11 @@
 package com.limelight.binding.video;
 
+import android.content.Context;
+
+import com.limelight.R;
+
+import java.util.Locale;
+
 import static com.limelight.binding.video.XrShared.*;
 
 /**
@@ -268,5 +274,60 @@ public final class ScreenReadout {
         if (hasPointer) count += 2;
         if (hasController) count += 1;
         return count;
+    }
+
+    /** Formats §6.13 direct danmaku-zone drag readout strings from Android string resources (B9c). */
+    public static String formatDanmakuZoneReadout(Context ctx, int axis, int totalW,
+                                                  int gapTenths, int rows, int effPos,
+                                                  int areaOrd, int clampMask) {
+        int clampedRows = Math.max(1, Math.min(5, rows));
+        float gapDeg = gapTenths / 10.0f;
+        if (axis == DMZONE_AXIS_GAP) {
+            if (gapDeg < -0.05f) {
+                return ctx.getString(R.string.vr_dmzone_readout_gap_overlap,
+                        String.format(Locale.US, "%.1f", Math.abs(gapDeg)), totalW, clampedRows);
+            }
+            String gapStr = Math.abs(gapDeg) < 0.05f
+                    ? "0.0" : String.format(Locale.US, "%.1f", gapDeg);
+            return ctx.getString(R.string.vr_dmzone_readout_gap, gapStr, totalW, clampedRows);
+        }
+        if (axis == DMZONE_AXIS_ROWS) {
+            if (gapDeg < -0.05f) {
+                return ctx.getString(R.string.vr_dmzone_readout_rows_overlap,
+                        clampedRows, totalW, String.format(Locale.US, "%.1f", Math.abs(gapDeg)));
+            }
+            String gapStr = Math.abs(gapDeg) < 0.05f
+                    ? "0.0" : String.format(Locale.US, "%.1f", gapDeg);
+            return ctx.getString(R.string.vr_dmzone_readout_rows, clampedRows, totalW, gapStr);
+        }
+        String posLabel;
+        if (effPos == DANMAKU_POS_ABOVE) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_above);
+        } else if (effPos == DANMAKU_POS_BELOW) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_below);
+        } else if (effPos == DANMAKU_POS_INSIDE) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_inside);
+        } else {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_cross);
+        }
+        String clampWhy = (clampMask & DANMAKU_CLAMP_NO_CYL) != 0
+                ? ctx.getString(R.string.vr_palette_dm_clamp_no_cyl)
+                : ((clampMask & DANMAKU_CLAMP_ROOM_WIDTH) != 0
+                        ? ctx.getString(R.string.vr_palette_dm_clamp_room) : null);
+        if (effPos == DANMAKU_POS_CROSS || effPos == DANMAKU_POS_INSIDE) {
+            int areaRes = areaOrd == 0 ? R.string.vr_palette_area_full
+                    : (areaOrd == 2 ? R.string.vr_palette_area_quarter : R.string.vr_palette_area_half);
+            String areaLabel = ctx.getString(areaRes);
+            return clampWhy != null
+                    ? ctx.getString(R.string.vr_dmzone_readout_width_cross_clamped,
+                            totalW, posLabel, areaLabel, clampWhy)
+                    : ctx.getString(R.string.vr_dmzone_readout_width_cross,
+                            totalW, posLabel, areaLabel);
+        }
+        return clampWhy != null
+                ? ctx.getString(R.string.vr_dmzone_readout_width_strip_clamped,
+                        totalW, posLabel, clampedRows, clampWhy)
+                : ctx.getString(R.string.vr_dmzone_readout_width_strip,
+                        totalW, posLabel, clampedRows);
     }
 }

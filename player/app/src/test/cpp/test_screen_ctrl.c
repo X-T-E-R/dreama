@@ -1392,6 +1392,51 @@ static void testPaletteOpenBPriorityLadder(void) {
     CHECK(res.bAction == SCREEN_B_EXIT_CONFIRM);
 }
 
+// A3: Control bar yield fraction uses one shared clamp; drawn strip center must always match hit-test.
+static void testA3ControlBarYieldClampDrawnEqualsHitTest(void) {
+    XrPosef screen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    float aspect = 16.0f / 9.0f;
+    float w = screenFlatWidth(30.0f, 3.0f);
+    float h = w / aspect;
+    float texAspect = (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT;
+    float margin = TRANSPORT_MARGIN_FRAC;
+    float stripH = (1.0f - 2.0f * margin) * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspect;
+
+    // Test both typical 30 deg BELOW 5-row yield (1.05 > old 0.8 Java cap) and an oversized yield (3.0)
+    // With shared clamp, drawn curved strip Y center and hit-test V center must agree for ALL yields!
+    const float yields[2] = { 1.05f, 3.0f };
+    for (int i = 0; i < 2; i++) {
+        float yReq = yields[i];
+        CurvedStrip strip;
+        float r = screenCurvatureRadius(3.0f, 0.5f);
+        float cw = screenCurvedArcWidth(30.0f, 3.0f, 0.5f);
+        float ch = cw / aspect;
+        CHECK(screenCurvedStripYielded(screen, cw, ch, r, margin, texAspect,
+                                       TRANSPORT_PROUD_M, yReq, &strip) == 1);
+        // Reconstruct effective clamped yield from drawn strip axis Y relative to un-yielded strip
+        CurvedStrip baseStrip;
+        CHECK(screenCurvedStripYielded(screen, cw, ch, r, margin, texAspect,
+                                       TRANSPORT_PROUD_M, 0.0f, &baseStrip) == 1);
+        float drawnYieldV = (baseStrip.axisPose.position.y - strip.axisPose.position.y) / ch;
+        // Oversized 3.0 MUST be clamped (never unbounded!)
+        if (yReq > 2.5f) {
+            CHECK(drawnYieldV <= 2.01f);
+        } else {
+            CHECK_NEAR(drawnYieldV, yReq, 1e-4f);
+        }
+        float vDrawnCenter = 1.0f - margin * aspect - stripH * 0.5f + drawnYieldV;
+        CHECK(screenTransportBarHitYielded(0.5f, vDrawnCenter, aspect, yReq) == 1);
+        CHECK(screenTransportBarHitYielded(0.5f, vDrawnCenter, aspect, drawnYieldV) == 1);
+        // Old unclamped center for yReq=3.0 must NOT hit when clamped!
+        if (yReq > 2.5f) {
+            float vUnclamped = 1.0f - margin * aspect - stripH * 0.5f + yReq;
+            CHECK(screenTransportBarHitYielded(0.5f, vUnclamped, aspect, yReq) == 0);
+        }
+    }
+    (void)w;
+    (void)h;
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -1411,5 +1456,6 @@ int main(void) {
     testPaletteStickRepeatAndTargetClassifier();
     testSetLocalDimsPreservesGrabbedPoseAcrossUpdatePlacement();
     testPaletteOpenBPriorityLadder();
+    testA3ControlBarYieldClampDrawnEqualsHitTest();
     return checksDone("xr_screen_ctrl");
 }

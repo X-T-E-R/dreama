@@ -251,6 +251,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private int lastDmZoneGapTenths = Integer.MIN_VALUE;
     private int lastDmZoneRows = -1;
     private String lastDmZoneReadoutKey;
+    private volatile int lastDanmakuArea = 1;
     private final ScreenReadout.ReadoutCache screenReadoutCache = new ScreenReadout.ReadoutCache();
     private String[] screenPresetLabels;
     private String screenInchUnit;
@@ -900,6 +901,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
+    /** Formats §6.13 direct danmaku-zone drag readout strings via pure helper (B9c). */
+    public static String formatDanmakuZoneReadout(Context ctx, int axis, int totalW,
+                                                  int gapTenths, int rows, int effPos,
+                                                  int areaOrd, int clampMask) {
+        return ScreenReadout.formatDanmakuZoneReadout(
+                ctx, axis, totalW, gapTenths, rows, effPos, areaOrd, clampMask);
+    }
+
     /** Publishes the latest active danmaku instance snapshot & §6.13 zone parameters to native GL. */
     public void setDanmakuSnapshot(boolean enabled, boolean paused,
                                    long anchorTimelineMs, long anchorMonoNs, boolean clockReset,
@@ -914,6 +923,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         if (!localMedia) {
             return;
         }
+        lastDanmakuArea = area;
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetDanmakuSnapshot(nativeCtx, enabled, paused,
@@ -2707,24 +2717,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                     (prefConfig != null ? ScreenReadout.fovDegFromFlatWidth(
                             prefConfig.vrScreenSize / 10.0f, prefConfig.vrDistance / 10.0f) : 50.0f));
             int totalW = Math.round(fovRounded + 2.0f * (ovhTenths / 10.0f));
-            String key = axis + "|" + totalW + "|" + gapTenths + "|" + rows + "|" + effPos + "|" + clampMask;
+            int curArea = lastDanmakuArea;
+            String key = axis + "|" + totalW + "|" + gapTenths + "|" + rows + "|" + effPos
+                    + "|" + clampMask + "|" + curArea;
             if (!key.equals(lastDmZoneReadoutKey)) {
                 lastDmZoneReadoutKey = key;
-                String readoutText;
+                String readoutText = formatDanmakuZoneReadout(
+                        prefsContext, axis, totalW, gapTenths, rows, effPos, curArea, clampMask);
                 float progress;
                 float[] ticks;
                 String[] tickLabels;
                 if (axis == DMZONE_AXIS_GAP) {
                     float gapDeg = gapTenths / 10.0f;
-                    if (gapDeg < -0.05f) {
-                        readoutText = prefsContext.getString(R.string.vr_dmzone_readout_gap_overlap,
-                                String.format(Locale.US, "%.1f", Math.abs(gapDeg)));
-                    } else if (Math.abs(gapDeg) < 0.05f) {
-                        readoutText = prefsContext.getString(R.string.vr_dmzone_readout_gap, "0.0");
-                    } else {
-                        readoutText = prefsContext.getString(R.string.vr_dmzone_readout_gap,
-                                String.format(Locale.US, "+%.1f", gapDeg));
-                    }
                     float minG = effPos == DANMAKU_POS_BELOW ? 0.5f : -3.0f;
                     progress = Math.max(0.0f, Math.min(1.0f, (gapDeg - minG) / (6.0f - minG)));
                     ticks = effPos == DANMAKU_POS_BELOW
@@ -2735,29 +2739,34 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                             : new String[] { "0°", "+1°" };
                 } else if (axis == DMZONE_AXIS_ROWS) {
                     int clampedRows = Math.max(1, Math.min(5, rows));
-                    readoutText = prefsContext.getString(R.string.vr_dmzone_readout_rows, clampedRows);
                     progress = (clampedRows - 1) / 4.0f;
                     ticks = new float[] { 0.0f, 0.5f, 1.0f };
                     tickLabels = new String[] { "1", "3", "5" };
                 } else {
-                    String clampWhy = (clampMask & DANMAKU_CLAMP_NO_CYL) != 0
-                            ? prefsContext.getString(R.string.vr_palette_dm_clamp_no_cyl)
-                            : ((clampMask & DANMAKU_CLAMP_ROOM_WIDTH) != 0
-                                    ? prefsContext.getString(R.string.vr_palette_dm_clamp_room) : null);
-                    readoutText = clampWhy != null
-                            ? prefsContext.getString(R.string.vr_dmzone_readout_width_clamped, totalW, clampWhy)
-                            : prefsContext.getString(R.string.vr_dmzone_readout_width, totalW);
-                    float minE = effPos == DANMAKU_POS_CROSS ? 4.0f : 0.0f;
+                    // B7 (§6.13): min overhang is 4 deg (S+8) for both CROSS & ABOVE/BELOW;
+                    // middle tick is S+20 for CROSS and S+40 for ABOVE/BELOW when within range.
+                    float minE = 4.0f;
                     float maxE = Math.min(25.0f, Math.max(minE, (100.0f - fovRounded) * 0.5f));
                     progress = maxE > minE
                             ? Math.max(0.0f, Math.min(1.0f, ((ovhTenths / 10.0f) - minE) / (maxE - minE)))
                             : 0.0f;
-                    ticks = new float[] { 0.0f, 0.5f, 1.0f };
-                    tickLabels = new String[] {
-                            Math.round(fovRounded + 2 * minE) + "°",
-                            Math.round(fovRounded + minE + maxE) + "°",
-                            Math.round(fovRounded + 2 * maxE) + "°"
-                    };
+                    float minW = fovRounded + 2.0f * minE;
+                    float maxW = fovRounded + 2.0f * maxE;
+                    float midW = effPos == DANMAKU_POS_CROSS ? (fovRounded + 20.0f) : (fovRounded + 40.0f);
+                    if (midW > minW + 0.5f && midW < maxW - 0.5f && maxW > minW + 0.5f) {
+                        ticks = new float[] { 0.0f, (midW - minW) / (maxW - minW), 1.0f };
+                        tickLabels = new String[] {
+                                Math.round(minW) + "°",
+                                Math.round(midW) + "°",
+                                Math.round(maxW) + "°"
+                        };
+                    } else {
+                        ticks = new float[] { 0.0f, 1.0f };
+                        tickLabels = new String[] {
+                                Math.round(minW) + "°",
+                                Math.round(maxW) + "°"
+                        };
+                    }
                 }
                 nativeUploadToast(nativeCtx,
                         toast.drawScreenReadout(readoutText, progress, ticks, tickLabels),

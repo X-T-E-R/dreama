@@ -285,10 +285,10 @@ object PaletteStore {
                 store.getInt(KEY_DANMAKU_POSITION, DanmakuPosition.CROSS.ordinal),
             ),
             dmCrossOverhangDeg = (store.getInt(KEY_DM_CROSS_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
-            dmAboveOverhangDeg = (store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, 40).coerceIn(0, 250)) / 10f,
+            dmAboveOverhangDeg = (store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, 40).coerceIn(40, 250)) / 10f,
             dmAboveGapDeg = (store.getInt(KEY_DM_ABOVE_GAP_TENTHS, 10).coerceIn(-30, 60)) / 10f,
             dmAboveRows = store.getInt(KEY_DM_ABOVE_ROWS, 3).coerceIn(1, 5),
-            dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 40).coerceIn(0, 250)) / 10f,
+            dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 40).coerceIn(40, 250)) / 10f,
             dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(5, 60)) / 10f,
             dmBelowRows = store.getInt(KEY_DM_BELOW_ROWS, 3).coerceIn(1, 5),
             danmakuBackingMode = DanmakuBackingMode.fromOrdinal(

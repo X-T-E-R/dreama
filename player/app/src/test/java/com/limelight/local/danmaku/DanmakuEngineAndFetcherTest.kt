@@ -24,6 +24,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
@@ -583,7 +584,9 @@ class DanmakuEngineAndFetcherTest {
 
         engine.updateSettings(DanmakuSettings(area = DanmakuArea.FULL, sizeTier = TextSizeTier.MEDIUM))
         val full = engine.computeLayoutMetrics()
-        assertEquals(11, full.scrollTrackCount)
+        // B6a: 50 deg 16:9 exact vertical FOV = 2*atan(tan(25 deg)*9/16) = 29.393 deg -> 12 FULL tracks
+        assertEquals(29.393f, full.screenVFovDeg, 0.02f)
+        assertEquals(12, full.scrollTrackCount)
         assertEquals(3, full.bottomTrackCount)
         assertEquals(0.0f, full.topSkipDeg, 1e-4f)
         assertEquals(full.screenVFovDeg - 6.5f, full.areaBottomDeg, 1e-3f)
@@ -601,7 +604,9 @@ class DanmakuEngineAndFetcherTest {
         engine.updateScreenContext(80.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
         engine.updateSettings(DanmakuSettings(area = DanmakuArea.FULL, speed = DanmakuSpeed.FAST))
         val giant = engine.computeLayoutMetrics()
-        assertEquals(4.5f, giant.topSkipDeg, 1e-3f)
+        // B6a: 80 deg 16:9 exact V = 50.534 deg -> topSkipDeg = 50.534/2 - 18 = 7.267 deg
+        assertEquals(50.534f, giant.screenVFovDeg, 0.02f)
+        assertEquals(7.267f, giant.topSkipDeg, 0.02f)
         assertEquals(12.0f, engine.bandSpeedDegPerSec(giant, DanmakuLayerBand.NEAR, layered = true), 1e-3f)
         assertTrue(giant.speedDegPerSec < 12.0f)
     }
@@ -1144,8 +1149,8 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(vMid * 1.1f, vNear, 1e-3f)
         assertTrue(vNear <= 12.0f + 1e-4f)
 
-        // Item at t = 10,000 ms MUST depart early at t = 8,400 ms (10,000 - 1,600), NOT wait until 10,000 ms,
-        // while a TOP fixed item at t = 10,000 ms waits until exact t = 10,000 ms!
+        // Item at t = 10,000 ms (track 0 = FAR when layered: vFar = 0.9 * 6.25 = 5.625 deg/s -> lead = 1,778 ms)
+        // departs early at 10,000 - 1,778 = 8,222 ms; TOP fixed item waits until exact t = 10,000 ms!
         engine.ingestWindowItems(
             listOf(
                 DanmakuRawItem(1L, 5_000L, "跳过前段", mode = DanmakuMode.SCROLL, windowIndex = 0),
@@ -1154,31 +1159,34 @@ class DanmakuEngineAndFetcherTest {
             ),
             windowIndex = 0,
         )
-        engine.onSeek(8_000L)
-        assertTrue("Seek to 8s must NOT backfill 5s item", engine.activeItems.isEmpty())
+        engine.onSeek(7_000L)
+        assertTrue("Seek to 7s must NOT backfill 5s item", engine.activeItems.isEmpty())
 
-        clock.advance(200L)
-        engine.step(8_200L) // 8.2s + 1.6s = 9.8s < 10.0s -> not yet due
+        clock.advance(1_200L)
+        engine.step(8_200L) // 8.2s < 8.222s -> FAR track not yet due
         assertTrue(engine.activeItems.isEmpty())
 
-        clock.advance(200L)
-        engine.step(8_400L) // 8.4s + 1.6s = 10.0s -> scroll item departs from right overhang!
+        clock.advance(50L)
+        engine.step(8_250L) // >= 8.222s -> scroll item departs from right overhang on FAR track!
         assertEquals(listOf("跨屏提前出发"), engine.activeItems.map { it.displayText })
         assertEquals(1.0f, engine.activeItems[0].xStartNorm, 1e-4f)
 
         // Fixed TOP item appears at exact t = 10,000 ms
-        for (step in 1..8) {
+        for (step in 1..9) {
             clock.advance(200L)
-            engine.step(8_400L + step * 200L)
+            engine.step(8_250L + step * 200L)
         }
         assertTrue(engine.activeItems.any { it.displayText == "顶部准点出现" })
 
-        // Seek directly to 9,000 ms: item at 10,000 ms is in [9,000, 10,600] -> enters from right edge (x = 1.0)!
+        // B1 (§6.13 L1389): Seek to 9,000 ms: item at 10,000 ms is in [9,000, 9,000 + lead] ->
+        // delayed to depart at raw.timeMs (10,000 ms) from x = 1.0 (NO burst on seek tick!).
         engine.onSeek(9_000L)
         clock.advance(50L)
         engine.step(9_050L)
-        assertEquals(listOf("跨屏提前出发"), engine.activeItems.map { it.displayText })
-        assertEquals(1.0f, engine.activeItems[0].xStartNorm, 1e-4f)
+        assertTrue("Post-seek item in [pos, pos+lead] must NOT burst on seek tick", engine.activeItems.isEmpty())
+        clock.advance(950L)
+        engine.step(10_000L)
+        assertTrue(engine.activeItems.any { it.displayText == "跨屏提前出发" && abs(it.xStartNorm - 1.0f) < 1e-4f })
     }
 
     @Test
@@ -1228,5 +1236,322 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(3, aboveM.scrollTrackCount)
         assertEquals(1, aboveM.bottomTrackCount)
         assertEquals(58.0f, aboveM.zoneWidthDeg, 1e-2f)
+    }
+
+    @Test
+    fun a1PreviewDoesNotFlapOrSpamClockResetDuringPlaybackWithFutureScheduledItems() {
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        engine.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.CROSS))
+        engine.setPaused(false)
+        engine.setPreviewRequested(true)
+
+        // Future scheduled items at t = 30 s, so scheduled is non-empty but nothing is on screen at t = 1 s
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(101L, 30_000L, "未来弹幕1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(102L, 30_100L, "未来弹幕2", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+
+        val first = engine.step(1_000L)
+        assertTrue("Preview must spawn when danmaku is on and nothing is on screen", engine.isPreviewActive)
+        assertTrue(first.newlySpawned.isNotEmpty())
+        first.newlySpawned.forEach { it.rasterized = true }
+
+        // Subsequent playback ticks while scheduled is non-empty and nothing real has spawned yet:
+        // MUST NOT clear+respawn preview and MUST NOT set clockReset!
+        for (i in 1..10) {
+            clock.advance(100L)
+            val res = engine.step(1_000L + i * 100L)
+            assertTrue("Preview must stay active without flapping on tick $i", engine.isPreviewActive)
+            assertTrue("Preview must not respawn every tick (tick $i)", res.newlySpawned.isEmpty())
+            assertFalse("clockReset must NOT fire every tick (tick $i)", res.clockReset)
+        }
+    }
+
+    @Test
+    fun a2ZoneElevationLimitsRelativeToScreenCentreMatchC() {
+        val elevs = floatArrayOf(0.0f, 10.0f, 30.0f, -10.0f)
+        val vFov = 28.125f
+
+        // CROSS HALF: identical track count & relative elevations regardless of screen tilt
+        val refCross = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.CROSS,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = vFov,
+            screenCenterElevDeg = 0.0f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+        )
+        assertTrue(refCross.trackCount >= 7)
+        for (elev in elevs) {
+            val lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.CROSS,
+                screenFovDeg = 50.0f,
+                screenVFovDeg = vFov,
+                screenCenterElevDeg = elev,
+                cylinderSupported = true,
+                roomOn = false,
+                roomMaxWidthDeg = 0.0f,
+                area = DanmakuArea.HALF,
+                fontDeg = 1.4f,
+                requestedOverhangDeg = 10.0f,
+                requestedGapDeg = 1.0f,
+                requestedRows = 3,
+            )
+            assertEquals("CROSS trackCount must match at elev=$elev", refCross.trackCount, lay.trackCount)
+            assertEquals(refCross.topElevDeg, lay.topElevDeg, 1e-3f)
+            assertEquals(refCross.botElevDeg, lay.botElevDeg, 1e-3f)
+            assertEquals(refCross.clampMask, lay.clampMask)
+        }
+
+        // ABOVE & BELOW 3 rows: identical rows & zero false clamp across all tilts
+        for (pos in listOf(DanmakuPosition.ABOVE, DanmakuPosition.BELOW)) {
+            val ref = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = pos,
+                screenFovDeg = 50.0f,
+                screenVFovDeg = vFov,
+                screenCenterElevDeg = 0.0f,
+                cylinderSupported = true,
+                roomOn = false,
+                roomMaxWidthDeg = 0.0f,
+                area = DanmakuArea.HALF,
+                fontDeg = 1.4f,
+                requestedOverhangDeg = 4.0f,
+                requestedGapDeg = 1.0f,
+                requestedRows = 3,
+            )
+            assertEquals(pos, ref.effectivePos)
+            assertEquals(3, ref.rows)
+            for (elev in elevs) {
+                val lay = DanmakuDepthMath.resolveZoneLayout(
+                    requestedPos = pos,
+                    screenFovDeg = 50.0f,
+                    screenVFovDeg = vFov,
+                    screenCenterElevDeg = elev,
+                    cylinderSupported = true,
+                    roomOn = false,
+                    roomMaxWidthDeg = 0.0f,
+                    area = DanmakuArea.HALF,
+                    fontDeg = 1.4f,
+                    requestedOverhangDeg = 4.0f,
+                    requestedGapDeg = 1.0f,
+                    requestedRows = 3,
+                )
+                assertEquals("$pos effectivePos must not fallback at elev=$elev", pos, lay.effectivePos)
+                assertEquals("$pos rows must stay 3 at elev=$elev", 3, lay.rows)
+                assertEquals(ref.topElevDeg, lay.topElevDeg, 1e-3f)
+                assertEquals(ref.botElevDeg, lay.botElevDeg, 1e-3f)
+            }
+        }
+    }
+
+    @Test
+    fun b1PerLayerEarlyDepartureAcrossPlaybackSpeedsAndNoPostSeekBurst() {
+        // 1. Verify FAR / MID / NEAR arrival at picture right edge matches exact timestamp at 0.5x, 1.0x, 2.0x!
+        for (speed in floatArrayOf(0.5f, 1.0f, 2.0f)) {
+            val clock = VirtualClock(0L)
+            val engine = DanmakuEngine(clock)
+            engine.updateScreenContext(60.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+            engine.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.CROSS,
+                    overhangDeg = 10.0f,
+                    speed = DanmakuSpeed.NORMAL,
+                    depthLayer = DepthLayerLevel.MEDIUM, // layered 0.9 / 1.0 / 1.1
+                ),
+            )
+            engine.setPlaybackSpeed(speed)
+            val m = engine.computeLayoutMetrics()
+            // Spec §6.13 L1384: at 60 deg (7.5 deg/s mid) & 10 deg overhang: 1.481 / 1.333 / 1.212 s scaled by speed!
+            val leadFar = engine.scrollLeadMs(m, DanmakuLayerBand.FAR, layered = true)
+            val leadMid = engine.scrollLeadMs(m, DanmakuLayerBand.MID, layered = true)
+            val leadNear = engine.scrollLeadMs(m, DanmakuLayerBand.NEAR, layered = true)
+            assertEquals(1481.0 * speed, leadFar.toDouble(), 5.0)
+            assertEquals(1333.0 * speed, leadMid.toDouble(), 5.0)
+            assertEquals(1212.0 * speed, leadNear.toDouble(), 5.0)
+
+            // 3 items sharing target timestamp 20,000 ms; tracks 0=FAR, 1=MID, 2=NEAR
+            // Pre-occupy track 0 with an item at 19,500 ms if needed? No: feed 3 items all at 20,000 ms,
+            // and verify each band departs at its own lead so all 3 reach picture right edge (1 - 10/80 = 0.875)
+            // at mediaPos == 20,000 ms!
+            val targetMs = 20_000L
+            val items = listOf(
+                // Block FAR tracks (0, 4) with items at 19,950 & 19,960 so 20,000 ms items land on FAR, MID, NEAR
+                DanmakuRawItem(1L, targetMs, "远层弹幕", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(2L, targetMs, "中层弹幕", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(3L, targetMs, "近层弹幕", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            )
+            // Use ABOVE 3 rows (gapDeg = -1.0f so all 3 rows fit below +24 deg ceiling on a 60 deg screen
+            // with exact spherical VFOV 35.99 deg) -> tracks are strictly 0=FAR, 1=MID, 2=NEAR!
+            engine.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.ABOVE,
+                    rows = 3,
+                    gapDeg = -1.0f,
+                    overhangDeg = 10.0f,
+                    speed = DanmakuSpeed.NORMAL,
+                    depthLayer = DepthLayerLevel.MEDIUM,
+                ),
+            )
+            engine.ingestWindowItems(items, windowIndex = 0)
+            engine.onSeek(10_000L)
+
+            var curMedia = 10_000L
+            val stepWallMs = 10L
+            val stepMediaMs = (stepWallMs * speed).toLong()
+            while (curMedia < targetMs) {
+                clock.advance(stepWallMs)
+                curMedia += stepMediaMs
+                engine.step(curMedia)
+            }
+            // At exact targetMs, all 3 bands (FAR, MID, NEAR) must be right at picRightNorm = 1 - 10/80 = 0.875!
+            val picRightNorm = 1.0f - (10.0f / 80.0f)
+            assertEquals("All 3 bands must be active at targetMs (speed=$speed)", 3, engine.activeItems.size)
+            val bandsSeen = engine.activeItems.map { it.layerBand }.toSet()
+            assertEquals(setOf(DanmakuLayerBand.FAR, DanmakuLayerBand.MID, DanmakuLayerBand.NEAR), bandsSeen)
+            for (it in engine.activeItems) {
+                val xAtTarget = it.xNormAt(engine.currentTimelineRealMs)
+                assertEquals(
+                    "Band ${it.layerBand} at speed $speed must hit picture right edge at targetMs",
+                    picRightNorm,
+                    xAtTarget,
+                    0.015f,
+                )
+            }
+        }
+
+        // 2. Post-seek burst check (§6.13 L1389): 5 items inside [10,000, 10,000 + leadNear (11,212)]
+        //    after seeking to 10,000 ms must NOT burst on the seek tick; each departs at raw.timeMs from x = 1.0!
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(60.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        engine.updateSettings(DanmakuSettings(position = DanmakuPosition.CROSS, overhangDeg = 10.0f))
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(10L, 10_200L, "p1", windowIndex = 0),
+                DanmakuRawItem(11L, 10_450L, "p2", windowIndex = 0),
+                DanmakuRawItem(12L, 10_700L, "p3", windowIndex = 0),
+                DanmakuRawItem(13L, 10_950L, "p4", windowIndex = 0),
+                DanmakuRawItem(14L, 11_150L, "p5", windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        engine.onSeek(10_000L)
+        clock.advance(50L)
+        engine.step(10_050L)
+        assertEquals("Zero items should burst on the seek tick", 0, engine.activeItems.size)
+
+        clock.advance(200L)
+        engine.step(10_250L)
+        assertEquals(listOf("p1"), engine.activeItems.map { it.displayText })
+        assertEquals(1.0f, engine.activeItems[0].xStartNorm, 1e-4f)
+
+        clock.advance(250L)
+        engine.step(10_500L)
+        assertEquals(listOf("p1", "p2"), engine.activeItems.map { it.displayText })
+    }
+
+    @Test
+    fun b3AutoPushAnchorsFarLayerSpecExampleAndB8PreviewRulesAndB12MergeToggle() {
+        // B3: Exact ux-spec.md L1347 example (3.0 m, content 0.50 deg, f=35%, s=10%, auto ON) -> 1.95/1.80/1.65 m
+        val b3 = DanmakuDepthMath.computeDepthBandsPct(0.50f, true, 35.0f, 10.0f, 3.0f, DanmakuPosition.CROSS)
+        assertEquals(1.95f, b3.farDistM, 0.01f)
+        assertEquals(1.80f, b3.midDistM, 0.01f)
+        assertEquals(1.65f, b3.nearDistM, 0.01f)
+
+        // B8: No preview when danmaku is OFF (even if allowWhenDanmakuOff=true is passed),
+        //     and preview stays active when < 2 live real items (exits once 2nd real item places)!
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        engine.updateSettings(DanmakuSettings(on = false, position = DanmakuPosition.CROSS))
+        engine.setPreviewRequested(requested = true, allowWhenDanmakuOff = true)
+        engine.step(1_000L)
+        assertFalse("Preview MUST NOT appear when danmaku is OFF", engine.isPreviewActive)
+        assertTrue(engine.activeItems.isEmpty())
+
+        // Turn danmaku ON with 1 live real item -> preview MUST show alongside it (< 2 live items)!
+        engine.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.INSIDE))
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 1_100L, "真实1", windowIndex = 0),
+                DanmakuRawItem(2L, 1_500L, "真实2", windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        clock.advance(100L)
+        engine.step(1_100L) // 1 real item live -> < 2 -> preview active AND real item preserved!
+        assertEquals(1, engine.activeItems.count { !it.isPreview })
+        assertTrue("Preview must show when fewer than 2 live real items", engine.isPreviewActive)
+
+        clock.advance(400L)
+        engine.step(1_500L) // 2nd real item spawns -> liveRealCount == 2 -> preview exits cleanly!
+        assertEquals(2, engine.activeItems.count { !it.isPreview })
+        assertFalse("Preview must exit once 2 live real items are on screen while playing", engine.isPreviewActive)
+
+        // Pausing with >= 2 live real items brings preview back while preserving frozen real items!
+        engine.setPaused(true)
+        clock.advance(100L)
+        engine.step(1_500L)
+        assertTrue("Preview must show when paused", engine.isPreviewActive)
+        assertEquals("Paused real items must remain intact", 2, engine.activeItems.count { !it.isPreview })
+
+        // B12: Toggling mergeDuplicates inside the early-departure window must NOT re-emit on-screen comments!
+        val c12 = VirtualClock(0L)
+        val e12 = DanmakuEngine(c12)
+        e12.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        e12.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.CROSS, overhangDeg = 10.0f))
+        // Initial merged window 0: merged comment at 10,000 ms (ID 100) + future comment at 15,000 ms (ID 101)
+        e12.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(100L, 10_000L, "哈哈哈", repeatCount = 3, windowIndex = 0),
+                DanmakuRawItem(101L, 15_000L, "后面弹幕", repeatCount = 1, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        e12.onSeek(7_000L)
+        // Advance to mediaPos = 9,000 ms: the 10,000 ms merged comment departed early (~8,222 ms) and is on screen!
+        var t = 7_000L
+        while (t < 9_000L) {
+            c12.advance(100L)
+            t += 100L
+            e12.step(t)
+        }
+        assertEquals(listOf("哈哈哈 ×3"), e12.activeItems.map { it.displayText })
+
+        // User toggles mergeDuplicates OFF -> fetcher re-fetches window 0 with fresh IDs (200..203)!
+        e12.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(200L, 10_000L, "哈哈哈", repeatCount = 1, windowIndex = 0),
+                DanmakuRawItem(201L, 10_200L, "哈哈哈", repeatCount = 1, windowIndex = 0),
+                DanmakuRawItem(202L, 10_400L, "哈哈哈", repeatCount = 1, windowIndex = 0),
+                DanmakuRawItem(203L, 15_000L, "后面弹幕", repeatCount = 1, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        c12.advance(100L)
+        val afterToggle = e12.step(9_100L)
+        assertTrue(
+            "Toggling mergeDuplicates inside early-departure window must NOT re-emit already-scanned comments",
+            afterToggle.newlySpawned.isEmpty(),
+        )
+        assertEquals(1, e12.activeItems.size)
+        // Future comment at 15,000 ms still arrives normally later!
+        while (t < 14_000L) {
+            c12.advance(100L)
+            t += 100L
+            e12.step(t)
+        }
+        assertTrue(e12.activeItems.any { it.displayText == "后面弹幕" })
     }
 }

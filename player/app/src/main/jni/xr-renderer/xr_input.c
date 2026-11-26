@@ -812,6 +812,10 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     ctx->screenPose = ps.screenPose;
     ctx->screenWidth = ps.screenWidth;
     ctx->screenRadius = ps.screenRadius;
+    if (reseeded || ctx->screenPlacedDistM < 0.25f) {
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        ctx->screenPlacedDistM = reseeded ? distance : screenDistanceFrom(ctx->screenPose, origin);
+    }
     ctx->poseNeedsCurveMigration = ps.poseNeedsCurveMigration;
     ctx->poseDirty = ps.poseDirty;
     ctx->grabMode = ps.grabMode;
@@ -929,6 +933,9 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->screenPose = ps.screenPose;
         ctx->screenWidth = ps.screenWidth;
         ctx->screenRadius = ps.screenRadius;
+        if (ps.placementValid && roomEffective(ctx) <= 0) {
+            ctx->screenPlacedDistM = screenClampDist(cmd.screenDistM);
+        }
         ctx->poseDirty = ps.poseDirty;
     }
     if (cmd.hasSubtitleState && ctx->localMedia) {
@@ -3988,6 +3995,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->adjustSnapPose = ctx->screenPose;
         ctx->adjustSnapWidth = ctx->screenWidth;
         ctx->adjustSnapRadius = ctx->screenRadius;
+        ctx->adjustSnapDistM = ctx->screenPlacedDistM;
         ctx->adjustSnapValid = 1;
         ctx->adjustRefHeadPos = head;
         Vec3 diff = vecSub(sp, head);
@@ -4004,6 +4012,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->screenPose = ctx->adjustSnapPose;
         ctx->screenWidth = ctx->adjustSnapWidth;
         ctx->screenRadius = ctx->adjustSnapRadius;
+        ctx->screenPlacedDistM = ctx->adjustSnapDistM;
         ctx->adjustSnapValid = 0;
         f->screenPose = ctx->screenPose;
         f->height = ctx->screenWidth * videoHOverW;
@@ -4015,6 +4024,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->screenPose.position.x = ctx->adjustRefHeadPos.x + ctx->adjustDirVec.x * res.distM;
         ctx->screenPose.position.y = ctx->adjustRefHeadPos.y + ctx->adjustDirVec.y * res.distM;
         ctx->screenPose.position.z = ctx->adjustRefHeadPos.z + ctx->adjustDirVec.z * res.distM;
+        ctx->screenPlacedDistM = res.distM;
         float curve = f->roomOn ? 0.0f : effectiveCurvature(ctx);
         screenPlacementForFov(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
                               &ctx->screenWidth, &ctx->screenRadius);
@@ -4766,6 +4776,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
+    Vec3 poseOrigin = { 0.0f, 0.0f, 0.0f };
+    ctx->screenPlacedDistM = screenDistanceFrom(ctx->screenPose, poseOrigin);
     ctx->placementValid = 1;
     ctx->poseNeedsCurveMigration = 1;
     ctx->sliderSeen = 0;
