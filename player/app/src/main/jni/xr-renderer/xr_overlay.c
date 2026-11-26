@@ -714,6 +714,7 @@ void overlayDanmakuBucketInit(DanmakuBucketState* st) {
 
 int overlayDanmakuBucketShouldResize(const DanmakuBucketState* st,
                                      int neededW, int neededH, int dragging,
+                                     int64_t nowNs,
                                      int* outTargetW, int* outTargetH) {
     int curW = st != NULL ? st->curW : 0;
     int curH = st != NULL ? st->curH : 0;
@@ -724,10 +725,15 @@ int overlayDanmakuBucketShouldResize(const DanmakuBucketState* st,
     if (need && st != NULL && curW > 0 && curH > 0
             && st->failedTargetW > 0 && st->failedTargetH > 0
             && tw == st->failedTargetW && th == st->failedTargetH) {
-        // Do not thrash retrying a bucket that previously failed allocation during this session.
-        tw = curW;
-        th = curH;
-        need = 0;
+        // T5: Retry a failed bucket after back-off (5 s, then 30 s, max 3 tries), never during drag
+        // (overlaySelectDanmakuSwapchainBucket already returned 0 while dragging).
+        int retryAllowed = (st->failCount < OVERLAY_BUCKET_RETRY_MAX_TRIES
+                            && nowNs >= st->nextRetryNs) ? 1 : 0;
+        if (!retryAllowed) {
+            tw = curW;
+            th = curH;
+            need = 0;
+        }
     }
     if (outTargetW != NULL) *outTargetW = tw;
     if (outTargetH != NULL) *outTargetH = th;
@@ -752,19 +758,35 @@ void overlayDanmakuBucketOnAllocReady(DanmakuBucketState* st) {
     if (st == NULL) {
         return;
     }
+    if (!st->inFallback && st->failedTargetW == st->curW && st->failedTargetH == st->curH) {
+        st->failedTargetW = 0;
+        st->failedTargetH = 0;
+        st->failCount = 0;
+        st->nextRetryNs = 0;
+    }
     st->inResize = 0;
     st->inFallback = 0;
     st->prevW = 0;
     st->prevH = 0;
 }
 
-int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st) {
+int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st, int64_t nowNs) {
     if (st == NULL) {
         return 0;
     }
     if (st->inResize && !st->inFallback && st->prevW > 0 && st->prevH > 0) {
-        st->failedTargetW = st->curW;
-        st->failedTargetH = st->curH;
+        if (st->failedTargetW == st->curW && st->failedTargetH == st->curH) {
+            st->failCount++;
+        }
+        else {
+            st->failedTargetW = st->curW;
+            st->failedTargetH = st->curH;
+            st->failCount = 1;
+        }
+        int64_t delayNs = st->failCount <= 1
+                ? OVERLAY_BUCKET_BACKOFF_1_NS
+                : OVERLAY_BUCKET_BACKOFF_2_NS;
+        st->nextRetryNs = nowNs + delayNs;
         st->curW = st->prevW;
         st->curH = st->prevH;
         st->inResize = 0;
@@ -801,27 +823,57 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
     if (clearAtlasPending || (hasPendingSnapshot && !pendingEnabled)) {
         st->fadingOut = 0;
         st->effFadeActive = 0;
+        st->holdLayoutDuringManual = 0;
+        st->recoveringManual = 0;
+        st->recoveringEff = 0;
         st->alpha = 1.0f;
         return 1;
     }
     if (!st->fadingOut) {
         if (hasPendingSnapshot && pendingEnabled && pendingPosition != currentPosition
                 && hasActiveItems) {
+            // T3: Take over smoothly from current alpha (never snap back to 1.0 if an
+            // effective-position fade or recovery ramp is already underway).
             st->fadingOut = 1;
+            st->holdLayoutDuringManual = st->effFadeActive ? 1 : 0;
             st->effFadeActive = 0;
-            st->alpha = 1.0f;
+            st->recoveringManual = 0;
+            st->recoveringEff = 0;
             if (dtSec > 0.0f) {
                 st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
                 if (st->alpha <= 0.001f) {
                     st->fadingOut = 0;
+                    st->holdLayoutDuringManual = 0;
                     st->alpha = 1.0f;
                     return 1;
                 }
             }
             return 0;
         }
-        if (!st->effFadeActive) {
+        if (st->recoveringManual) {
+            if (dtSec > 0.0f) {
+                st->alpha = clampf(st->alpha + dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+            }
+            if (st->alpha >= 0.999f) {
+                st->alpha = 1.0f;
+                st->recoveringManual = 0;
+            }
+        }
+        return 1;
+    }
+    // T3: Flipping back to the current position mid-manual-fade cancels fade-out and ramps
+    // alpha smoothly back toward 1.0 without snapping to 1.0 for a frame.
+    if (hasPendingSnapshot && pendingEnabled && pendingPosition == currentPosition) {
+        st->fadingOut = 0;
+        st->holdLayoutDuringManual = 0;
+        st->recoveringManual = 1;
+        st->recoveringEff = 0;
+        if (dtSec > 0.0f) {
+            st->alpha = clampf(st->alpha + dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+        }
+        if (st->alpha >= 0.999f) {
             st->alpha = 1.0f;
+            st->recoveringManual = 0;
         }
         return 1;
     }
@@ -830,6 +882,8 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
     }
     if (st->alpha <= 0.001f) {
         st->fadingOut = 0;
+        st->holdLayoutDuringManual = 0;
+        st->recoveringManual = 0;
         st->alpha = 1.0f;
         return 1;
     }
@@ -843,7 +897,9 @@ void overlayPosFadeSyncEffective(DanmakuPosFadeState* st, int effectivePos) {
     st->hasCommittedEffPos = 1;
     st->committedEffPos = effectivePos;
     st->effFadeActive = 0;
-    if (!st->fadingOut) {
+    st->recoveringEff = 0;
+    st->holdLayoutDuringManual = 0;
+    if (!st->fadingOut && !st->recoveringManual) {
         st->alpha = 1.0f;
     }
 }
@@ -855,41 +911,91 @@ int overlayPosFadeStepEffective(DanmakuPosFadeState* st,
         return 0;
     }
     if (st->fadingOut) {
-        // Manual position-switch fade is already driving alpha & holding the snapshot.
+        // Manual position-switch fade is driving alpha & holding the snapshot; also keep
+        // holding the previous layout if a resize fallback occurred before or during it.
+        if (st->holdLayoutDuringManual
+                || (st->hasCommittedEffPos && resolvedEffectivePos != st->committedEffPos)) {
+            st->holdLayoutDuringManual = 1;
+            return 1;
+        }
         return 0;
     }
     if (clearAtlasPending || !enabled || !st->hasCommittedEffPos) {
         st->hasCommittedEffPos = 1;
         st->committedEffPos = resolvedEffectivePos;
         st->effFadeActive = 0;
-        st->alpha = 1.0f;
+        st->recoveringEff = 0;
+        st->holdLayoutDuringManual = 0;
+        if (!st->recoveringManual) {
+            st->alpha = 1.0f;
+        }
         return 0;
     }
     if (resolvedEffectivePos == st->committedEffPos) {
-        // Returned to committed position (e.g. user backed off resize mid-fade): cancel fade.
-        st->effFadeActive = 0;
-        st->alpha = 1.0f;
+        // T3: Returned to committed position mid-fade -> ramp alpha smoothly back toward 1.0
+        // (never snap alpha straight to 1.0 on a single frame!).
+        if (st->effFadeActive) {
+            st->effFadeActive = 0;
+            st->recoveringEff = 1;
+        }
+        if (st->recoveringEff) {
+            if (dtSec > 0.0f) {
+                st->alpha = clampf(st->alpha + dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+            }
+            if (st->alpha >= 0.999f) {
+                st->alpha = 1.0f;
+                st->recoveringEff = 0;
+            }
+        }
         return 0;
     }
     if (!st->effFadeActive) {
         if (!hasActiveItems) {
             st->committedEffPos = resolvedEffectivePos;
-            st->alpha = 1.0f;
+            st->recoveringEff = 0;
+            if (!st->recoveringManual) {
+                st->alpha = 1.0f;
+            }
             return 0;
         }
+        // Start from current alpha (never snap to 1.0 if a recovery ramp was in progress).
         st->effFadeActive = 1;
-        st->alpha = 1.0f;
+        st->recoveringEff = 0;
+        st->recoveringManual = 0;
     }
     if (dtSec > 0.0f) {
         st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
     }
     if (st->alpha <= 0.001f) {
         st->effFadeActive = 0;
+        st->recoveringEff = 0;
         st->committedEffPos = resolvedEffectivePos;
         st->alpha = 1.0f;
         return 0;
     }
     return 1;
+}
+
+void overlayPublishDanmakuLayout(const OverlayDanmakuZoneLayout* resolvedLayout,
+                                 const OverlayDanmakuZoneLayout* heldLayout,
+                                 int useHeldLayout, int hasHeldLayout,
+                                 const OverlayDepthLayers* depth,
+                                 OverlayDanmakuZoneLayout* outPublished) {
+    if (resolvedLayout == NULL || outPublished == NULL) {
+        return;
+    }
+    const OverlayDanmakuZoneLayout* src = (useHeldLayout && hasHeldLayout && heldLayout != NULL)
+            ? heldLayout : resolvedLayout;
+    *outPublished = *src;
+    outPublished->clampMask &= ~(DANMAKU_CLAMP_DIST | DANMAKU_CLAMP_INSIDE);
+    if (depth != NULL) {
+        if (depth->clampedByDist) {
+            outPublished->clampMask |= DANMAKU_CLAMP_DIST;
+        }
+        if (depth->clampedByInside) {
+            outPublished->clampMask |= DANMAKU_CLAMP_INSIDE;
+        }
+    }
 }
 
 void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
@@ -1482,15 +1588,12 @@ static int dmzoneWidthDetents(const OverlayDanmakuZoneLayout* layout, float scre
     float s = screenFovDeg;
     int n = 0;
     if (layout->effectivePos == DANMAKU_POS_CROSS) {
+        // T4 (ux-spec L1459): 跨屏 detents are S+8 / S+20 / max only (S+40 applies to 上方/下方 only).
         if (s + 8.0f < layout->maxWidthDeg - 0.5f) {
             outDetents[n++] = s + 8.0f;
         }
         if (s + 20.0f < layout->maxWidthDeg - 0.5f) {
             outDetents[n++] = s + 20.0f;
-        }
-        // S5 (§6.13): S+40 deg detent whenever within the effective width cap
-        if (s + 40.0f < layout->maxWidthDeg - 0.5f) {
-            outDetents[n++] = s + 40.0f;
         }
         outDetents[n++] = layout->maxWidthDeg;
     }

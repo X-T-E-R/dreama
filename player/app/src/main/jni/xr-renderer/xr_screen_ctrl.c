@@ -71,6 +71,11 @@ float screenDistanceFrom(XrPosef screenPose, Vec3 refPos) {
     return d >= 0.1f ? d : SCREEN_DIST_DEFAULT_M;
 }
 
+float screenPlacedDistanceFromOrigin(XrPosef screenPose) {
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    return screenDistanceFrom(screenPose, origin);
+}
+
 float screenQuantizeCurve(float curve) {
     float c = clampf(curve, 0.0f, 1.0f);
     int pct = (int)roundf(c * 20.0f) * 5;
@@ -353,7 +358,7 @@ XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
 }
 
 void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                        Vec3 carry, float grabScale, Vec3 headPos, Vec3 placedRefPos,
+                        Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM) {
     if (ioScreenPose == NULL) {
@@ -381,13 +386,13 @@ void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrP
         ioScreenPose->orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
     }
     if (ioPlacedDistM != NULL) {
-        *ioPlacedDistM = screenDistanceFrom(*ioScreenPose, placedRefPos);
+        *ioPlacedDistM = screenPlacedDistanceFromOrigin(*ioScreenPose);
     }
 }
 
-void screenGrabMoveFinish(XrPosef screenPose, Vec3 placedRefPos, float* ioPlacedDistM) {
+void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM) {
     if (ioPlacedDistM != NULL) {
-        *ioPlacedDistM = screenDistanceFrom(screenPose, placedRefPos);
+        *ioPlacedDistM = screenPlacedDistanceFromOrigin(screenPose);
     }
 }
 

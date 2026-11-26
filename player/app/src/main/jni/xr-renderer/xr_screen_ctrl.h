@@ -322,6 +322,8 @@ float screenDistNorm(float distM);
 
 // Distance from viewer reference point to screen centre (fallback SCREEN_DIST_DEFAULT_M)
 float screenDistanceFrom(XrPosef screenPose, Vec3 refPos);
+// T1: Canonical placed distance from the reference origin at eye height (0, 0, 0), ignoring head lean
+float screenPlacedDistanceFromOrigin(XrPosef screenPose);
 
 // Continuous curvature radius R = D / c (0 when flat, c <= SCREEN_CURVE_EPS)
 float screenCurvatureRadius(float distM, float curve);
@@ -392,14 +394,14 @@ int screenTransportBarHitYielded(float u, float v, float videoAspect, float yiel
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
 
-// Move-bar GRAB_MOVE step & finish (M1): updates screenPose (gaze-carry or rigid-attach
-// facing viewer while keeping grabPitch/grabRoll) AND refreshes screenPlacedDistM from
-// placedRefPos every move frame and on release so danmaku & shadow distance never go stale.
+// Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
+// facing viewer while keeping grabPitch/grabRoll) AND refreshes screenPlacedDistM from the
+// canonical reference origin (0, 0, 0) so head lean never perturbs placed distance.
 void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                        Vec3 carry, float grabScale, Vec3 headPos, Vec3 placedRefPos,
+                        Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
-void screenGrabMoveFinish(XrPosef screenPose, Vec3 placedRefPos, float* ioPlacedDistM);
+void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
 
 // Screen-adjust rollback snapshot shared by B-undo and focus-loss releaseInput (M2)
 typedef struct {

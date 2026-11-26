@@ -572,9 +572,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     // 1. Optional screen-plane drop shadow behind the danmaku (default OFF; clipped to picture)
     if (dm->drawnShadow && dm->shadowSwapchain != XR_NULL_HANDLE
             && dm->lastLayout.picOverlapBotFrac > dm->lastLayout.picOverlapTopFrac + 0.001f) {
-        Vec3 origin = { 0.0f, 0.0f, 0.0f };
         float screenDist = ctx->screenPlacedDistM >= 0.25f
-                ? ctx->screenPlacedDistM : screenDistanceFrom(view->screenPose, origin);
+                ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view->screenPose);
         OverlaySurfaceGeom shSurf;
         if (overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
                                   ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
@@ -1903,7 +1902,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         Vec3 viewerPos = (view.headLocked && !view.roomOn) ? origin : headNow;
         float refDist = ctx->screenPlacedDistM >= 0.25f
-                ? ctx->screenPlacedDistM : screenDistanceFrom(view.screenPose, origin);
+                ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view.screenPose);
         float viewerDist = screenDistanceFrom(view.screenPose, viewerPos);
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);

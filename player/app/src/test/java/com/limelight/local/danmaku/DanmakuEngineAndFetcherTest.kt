@@ -1699,4 +1699,91 @@ class DanmakuEngineAndFetcherTest {
         assertFalse("Preview must leave once >= 2 holds for >= 1 s", engine.isPreviewActive)
         assertTrue(engine.activeItems.none { it.isPreview })
     }
+
+    @Test
+    fun t2PausedPreviewInBusySceneUsesFreeBandLanesAndRespawnsFromRightEdge() {
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        // CROSS HALF on 50 deg screen has >= 7 tracks: 0=FAR, 1=MID, 2=NEAR, 3=MID, 4=FAR, 5=MID, 6=NEAR
+        engine.updateSettings(
+            DanmakuSettings(
+                on = true,
+                position = DanmakuPosition.CROSS,
+                area = DanmakuArea.HALF,
+                overhangDeg = 0.0f, // zero lead so scheduled items at 1000ms land cleanly on lanes 0..2
+            ),
+        )
+        engine.setPaused(false)
+        engine.setPreviewRequested(true)
+
+        // 1. Busy scene: 3 real scrolling comments occupy lanes 0 (FAR), 1 (MID), 2 (NEAR)
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 1_000L, "busy-0-far", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(2L, 1_000L, "busy-1-mid", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(3L, 1_000L, "busy-2-near", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        clock.advance(100L)
+        engine.step(1_000L).newlySpawned.forEach { it.rasterized = true }
+        val realTracks = engine.activeItems.filter { !it.isPreview && it.mode == DanmakuMode.SCROLL }
+            .map { it.trackIndex }.toSet()
+        assertEquals(setOf(0, 1, 2), realTracks)
+
+        // 2. Pause with Danmaku tab open: MUST spawn previews on free lanes of each depth band (FAR=4, MID=3, NEAR=6)!
+        engine.setPaused(true)
+        clock.advance(100L)
+        val pausedStep = engine.step(1_000L)
+        pausedStep.newlySpawned.forEach { it.rasterized = true }
+        assertTrue("Paused busy scene must show previews on free band lanes", engine.isPreviewActive)
+        val scrollPreviews = engine.activeItems.filter { it.isPreview && it.mode == DanmakuMode.SCROLL }
+        assertEquals(
+            setOf(DanmakuLayerBand.FAR, DanmakuLayerBand.MID, DanmakuLayerBand.NEAR),
+            scrollPreviews.map { it.layerBand }.toSet(),
+        )
+        for (p in scrollPreviews) {
+            assertFalse("Preview lane ${p.trackIndex} must not overlap real lane", p.trackIndex in realTracks)
+        }
+        assertEquals(4, scrollPreviews.first { it.layerBand == DanmakuLayerBand.FAR }.trackIndex)
+        assertEquals(3, scrollPreviews.first { it.layerBand == DanmakuLayerBand.MID }.trackIndex)
+        assertEquals(6, scrollPreviews.first { it.layerBand == DanmakuLayerBand.NEAR }.trackIndex)
+
+        // 3. A preview that (re)spawns into a freed lane while preview session is active MUST fly in
+        //    from the right edge (xStartNorm == 1.0f), NOT pop mid-zone!
+        val clock2 = VirtualClock(0L)
+        val engine2 = DanmakuEngine(clock2)
+        engine2.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        engine2.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.INSIDE))
+        engine2.setPaused(false)
+        engine2.setPreviewRequested(true)
+
+        // Enter initial preview on lanes 0, 1, 2
+        engine2.step(1_000L)
+        clock2.advance(DanmakuEngine.PREVIEW_HYSTERESIS_MS)
+        engine2.step(2_000L).newlySpawned.forEach { it.rasterized = true }
+        assertEquals(3, engine2.activeItems.count { it.isPreview && it.mode == DanmakuMode.SCROLL })
+
+        // Real comment claims lane 0 -> evicts FAR preview on lane 0 (liveRealCount == 1 < 2, preview stays active)
+        engine2.ingestWindowItems(
+            listOf(DanmakuRawItem(20L, 2_200L, "real-on-0", mode = DanmakuMode.SCROLL, windowIndex = 0)),
+            windowIndex = 0,
+        )
+        clock2.advance(200L)
+        val respawnRes = engine2.step(2_200L)
+        respawnRes.newlySpawned.forEach { it.rasterized = true }
+        // FAR preview must have respawned into free FAR lane 4 flying in from the right edge (xStartNorm == 1.0f)!
+        val respawnedFar = engine2.activeItems.firstOrNull {
+            it.isPreview && it.mode == DanmakuMode.SCROLL && it.layerBand == DanmakuLayerBand.FAR
+        }
+        assertNotNull("FAR preview should respawn into a free FAR lane", respawnedFar)
+        assertEquals(4, respawnedFar!!.trackIndex)
+        assertEquals(
+            "Respawned preview in freed lane must fly in from right edge (xStartNorm = 1.0f), not mid-zone",
+            1.0f,
+            respawnedFar.xStartNorm,
+            1e-4f,
+        )
+    }
 }

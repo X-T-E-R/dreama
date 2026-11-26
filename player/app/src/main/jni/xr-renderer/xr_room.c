@@ -452,8 +452,7 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
     ctx->screenPose.position.y = mount;
     ctx->screenPose.position.z = p.screenZ + p.screenProud;
     ctx->screenWidth = width;
-    Vec3 roomOrigin = { 0.0f, 0.0f, 0.0f };
-    ctx->screenPlacedDistM = screenDistanceFrom(ctx->screenPose, roomOrigin);
+    ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
     // Once per room and picture shape rather than every frame, and once for a
     // resize, when it lets go, rather than for every step of it
     if (style != ctx->roomPlacedStyle

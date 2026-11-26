@@ -79,6 +79,17 @@ class DanmakuEngine(
     private var scrubbing: Boolean = false
     private var previewRequested: Boolean = false
     private var previewActive: Boolean = false
+    // T2: True once the current preview session has spawned its initial batch so any preview
+    // (re)spawning into a freed lane flies in from the right edge (x = 1.0) instead of mid-zone.
+    private var previewSessionActive: Boolean = false
+    // Hoisted once per engine instance to avoid per-tick array allocation in spawnPreviewItems
+    private val previewScrollLabels: Array<String> = arrayOf(
+        previewStrings.farLabel,
+        previewStrings.midLabel,
+        previewStrings.nearLabel,
+        previewStrings.line4Label,
+        previewStrings.line5Label,
+    )
     // S3: 1 s enter/leave hysteresis timers around liveRealCount == 2 during playback
     private var lowRealCountSinceWallMs: Long = Long.MIN_VALUE
     private var highRealCountSinceWallMs: Long = Long.MIN_VALUE
@@ -355,6 +366,7 @@ class DanmakuEngine(
         if (geomChanged && previewActive) {
             removeActiveMatching { it.isPreview }
             previewActive = false
+            previewSessionActive = false
         }
     }
 
@@ -380,6 +392,7 @@ class DanmakuEngine(
             waitQueue.clear()
             pendingScroll.clear()
             previewActive = false
+            previewSessionActive = false
             lowRealCountSinceWallMs = Long.MIN_VALUE
             highRealCountSinceWallMs = Long.MIN_VALUE
             if (wasUsingPreviewClock) {
@@ -408,6 +421,7 @@ class DanmakuEngine(
                     pendingClockReset = true
                 }
             }
+            previewSessionActive = false
             if (next.position != prev.position) {
                 // Switching placement re-maps Y coordinates cleanly (native runs 200 ms fade-out first)
                 removeActiveMatching { !it.isPreview }
@@ -470,6 +484,7 @@ class DanmakuEngine(
             waitQueue.clear()
             pendingScroll.clear()
             previewActive = false
+            previewSessionActive = false
             lowRealCountSinceWallMs = Long.MIN_VALUE
             highRealCountSinceWallMs = Long.MIN_VALUE
             if (wasUsingPreviewClock) {
@@ -491,13 +506,16 @@ class DanmakuEngine(
         this.previewRequested = requested
         lowRealCountSinceWallMs = Long.MIN_VALUE
         highRealCountSinceWallMs = Long.MIN_VALUE
-        if (!requested && previewActive) {
-            removeActiveMatching { it.isPreview }
-            previewActive = false
-            if (wasUsingPreviewClock != usingPreviewClock) {
-                pendingClockReset = true
+        if (!requested) {
+            previewSessionActive = false
+            if (previewActive) {
+                removeActiveMatching { it.isPreview }
+                previewActive = false
+                if (wasUsingPreviewClock != usingPreviewClock) {
+                    pendingClockReset = true
+                }
+                dirtySnapshot = true
             }
-            dirtySnapshot = true
         }
     }
 
@@ -518,6 +536,7 @@ class DanmakuEngine(
         consumedThroughMediaMs = Long.MIN_VALUE
         scrollWatermarkMs = Long.MIN_VALUE
         previewActive = false
+        previewSessionActive = false
         lowRealCountSinceWallMs = Long.MIN_VALUE
         highRealCountSinceWallMs = Long.MIN_VALUE
         lastMediaMs = pos
@@ -552,6 +571,7 @@ class DanmakuEngine(
         seekOriginMediaMs = startPos
         mediaCursorReady = false
         previewActive = false
+        previewSessionActive = false
         lowRealCountSinceWallMs = Long.MIN_VALUE
         highRealCountSinceWallMs = Long.MIN_VALUE
         scrubbing = false
@@ -587,6 +607,7 @@ class DanmakuEngine(
             }
             pendingScroll.clear()
             previewActive = false
+            previewSessionActive = false
             lowRealCountSinceWallMs = Long.MIN_VALUE
             highRealCountSinceWallMs = Long.MIN_VALUE
             if (wasUsingPreviewClock != usingPreviewClock) {
@@ -809,6 +830,7 @@ class DanmakuEngine(
         if (!settings.on || !previewRequested) {
             lowRealCountSinceWallMs = Long.MIN_VALUE
             highRealCountSinceWallMs = Long.MIN_VALUE
+            previewSessionActive = false
             if (previewActive) {
                 removeActiveMatching { it.isPreview }
                 previewActive = false
@@ -833,10 +855,15 @@ class DanmakuEngine(
             if (highRealCountSinceWallMs == Long.MIN_VALUE) {
                 highRealCountSinceWallMs = nowWall
             }
-            if (previewActive && (nowWall - highRealCountSinceWallMs) >= PREVIEW_HYSTERESIS_MS) {
-                removeActiveMatching { it.isPreview }
-                previewActive = false
-                dirtySnapshot = true
+            if ((previewActive || previewSessionActive)
+                && (nowWall - highRealCountSinceWallMs) >= PREVIEW_HYSTERESIS_MS
+            ) {
+                if (previewActive) {
+                    removeActiveMatching { it.isPreview }
+                    previewActive = false
+                    dirtySnapshot = true
+                }
+                previewSessionActive = false
             }
         }
 
@@ -1102,46 +1129,64 @@ class DanmakuEngine(
         }
     }
 
+    private fun findFreePreviewScrollTrack(m: TrackLayoutMetrics, band: DanmakuLayerBand): Int {
+        for (track in 0 until m.scrollTrackCount) {
+            if (DanmakuLayerBand.forScrollTrack(track) == band
+                && !isLaneOccupiedByPreview(DanmakuMode.SCROLL, track)
+                && !isLaneOccupiedByReal(DanmakuMode.SCROLL, track)
+            ) {
+                return track
+            }
+        }
+        return -1
+    }
+
     /**
      * §6.13 Moving preview: spawns scrolling preview comments drifting smoothly right-to-left across
      * the active zone (even while paused or when the video has no danmaku source), plus a centered
      * top-fixed golden preview line so width, rows, gap, float, and depth spread are all visible live.
-     * S2 + S3: Never spawns into a lane occupied by a real comment, and never respawns or
-     * re-rasterizes preview items that are already alive in their lane.
+     * S2 + S3 + T2: Never spawns into a lane occupied by a real comment, never respawns or
+     * re-rasterizes preview items already alive in their band/lane, picks the first free lane of
+     * each depth band in busy scenes, and flies newly (re)spawned freed-lane previews in from x=1.0.
      */
     private fun spawnPreviewItems(
         m: TrackLayoutMetrics,
         depthBands: DanmakuDepthBands,
         newlySpawned: MutableList<ActiveDanmakuItem>,
     ) {
-        val scrollLabels = arrayOf(
-            previewStrings.farLabel,
-            previewStrings.midLabel,
-            previewStrings.nearLabel,
-            previewStrings.line4Label,
-            previewStrings.line5Label,
-        )
-        val scrollColors = intArrayOf(0xFFFFFF, 0x7FD7FF, 0x8FE3B0, 0xFFFFFF, 0xFFD86B)
-        val xStarts = floatArrayOf(0.18f, 0.56f, 0.34f, 0.72f, 0.12f)
         val isStrip = m.effectivePos == DanmakuPosition.ABOVE || m.effectivePos == DanmakuPosition.BELOW
-        val scrollCount = if (isStrip) m.scrollTrackCount.coerceIn(1, 5) else min(3, max(1, m.scrollTrackCount))
+        val scrollSlots = if (isStrip) m.scrollTrackCount.coerceIn(1, 5) else PREVIEW_BANDS.size
         val layered = depthBands.appliedSpreadPct > 0.1f
         val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
         val spawnClockMs = if (paused) previewTimelineMs else timelineRealMs
+        val flyInFromRight = previewSessionActive
         var spawnedAny = false
 
-        for (i in 0 until scrollCount) {
-            val trackIdx = min(i, max(1, m.scrollTrackCount) - 1)
-            if (isLaneOccupiedByPreview(DanmakuMode.SCROLL, trackIdx)
-                || isLaneOccupiedByReal(DanmakuMode.SCROLL, trackIdx)
-            ) {
-                continue
+        for (i in 0 until scrollSlots) {
+            val trackIdx: Int
+            val band: DanmakuLayerBand
+            if (isStrip) {
+                trackIdx = i
+                if (isLaneOccupiedByPreview(DanmakuMode.SCROLL, trackIdx)
+                    || isLaneOccupiedByReal(DanmakuMode.SCROLL, trackIdx)
+                ) {
+                    continue
+                }
+                band = DanmakuLayerBand.forScrollTrack(trackIdx)
+            } else {
+                band = PREVIEW_BANDS[i]
+                if (active.any { it.isPreview && it.mode == DanmakuMode.SCROLL && it.layerBand == band }) {
+                    continue
+                }
+                trackIdx = findFreePreviewScrollTrack(m, band)
+                if (trackIdx < 0) {
+                    continue
+                }
             }
-            val band = DanmakuLayerBand.forScrollTrack(trackIdx)
             val fontScale = if (layered) band.fontScale() else 1.0f
             val effFontDeg = m.fontDeg * fontScale
             val (txt, widthDeg) = DanmakuDepthMath.fitToMaxWidthDeg(
-                scrollLabels[i % scrollLabels.size], effFontDeg, m.screenFovDeg * MAX_WIDTH_FRAC, measurer,
+                previewScrollLabels[i % previewScrollLabels.size], effFontDeg, m.screenFovDeg * MAX_WIDTH_FRAC, measurer,
             )
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH) ?: continue
@@ -1152,12 +1197,16 @@ class DanmakuEngine(
             // §6.13: Preview moves at each depth band's real speed (even while video is paused)
             val speedDeg = bandSpeedDegPerSec(m, band, layered)
             val velNormPerSec = -(speedDeg / m.zoneWidthDeg)
-            val xNorm = xStarts[i % xStarts.size].coerceIn(0.06f, max(0.06f, 0.92f - wNorm))
+            val xNorm = if (flyInFromRight) {
+                1.0f
+            } else {
+                PREVIEW_SCROLL_X_STARTS[i % PREVIEW_SCROLL_X_STARTS.size].coerceIn(0.06f, max(0.06f, 0.92f - wNorm))
+            }
 
             val item = ActiveDanmakuItem(
                 runtimeId = nextRuntimeId++,
                 displayText = txt,
-                colorRgb = scrollColors[i % scrollColors.size],
+                colorRgb = PREVIEW_SCROLL_COLORS[i % PREVIEW_SCROLL_COLORS.size],
                 mode = DanmakuMode.SCROLL,
                 trackIndex = trackIdx,
                 layerBand = band,
@@ -1227,6 +1276,7 @@ class DanmakuEngine(
 
         previewActive = active.any { it.isPreview }
         if (spawnedAny) {
+            previewSessionActive = true
             dirtySnapshot = true
         }
     }
@@ -1407,6 +1457,9 @@ class DanmakuEngine(
         const val SEEK_FORWARD_GUARD_MS = 1_500L
         const val PREVIEW_HYSTERESIS_MS = 1_000L
         private const val MAX_STEP_DT_MS = 250L
+        private val PREVIEW_SCROLL_COLORS = intArrayOf(0xFFFFFF, 0x7FD7FF, 0x8FE3B0, 0xFFFFFF, 0xFFD86B)
+        private val PREVIEW_SCROLL_X_STARTS = floatArrayOf(0.18f, 0.56f, 0.34f, 0.72f, 0.12f)
+        private val PREVIEW_BANDS = arrayOf(DanmakuLayerBand.FAR, DanmakuLayerBand.MID, DanmakuLayerBand.NEAR)
         private val ITEM_COMPARATOR = compareBy<DanmakuRawItem> { it.timeMs }.thenBy { it.id }
     }
 }

@@ -279,8 +279,13 @@ int overlayIsDanmakuBucketDragActive(int dmZoneDragActive, int screenAdjustActiv
                                      int screenGrabMode, int paletteSliderDragging,
                                      int paletteHandRowDragging, int paletteStickRowHolding);
 
-// S1: Bucket recreate & fallback state machine. A failed recreate falls back to the previous
-// bucket instead of latching glFailed; glFailed latches ONLY if initial alloc or fallback fails.
+// S1/T5: Bucket recreate, fallback, and retry back-off state machine. A failed recreate falls
+// back to the previous bucket instead of latching glFailed and retries after back-off (5 s,
+// then 30 s, max 3 total tries), never during a drag. glFailed latches ONLY on initial/fallback failure.
+#define OVERLAY_BUCKET_RETRY_MAX_TRIES    3
+#define OVERLAY_BUCKET_BACKOFF_1_NS       5000000000LL
+#define OVERLAY_BUCKET_BACKOFF_2_NS       30000000000LL
+
 typedef struct {
     int curW;
     int curH;
@@ -290,30 +295,37 @@ typedef struct {
     int inFallback;
     int failedTargetW;
     int failedTargetH;
+    int failCount;
+    int64_t nextRetryNs;
     int glFailed;
 } DanmakuBucketState;
 
 void overlayDanmakuBucketInit(DanmakuBucketState* st);
 int overlayDanmakuBucketShouldResize(const DanmakuBucketState* st,
                                      int neededW, int neededH, int dragging,
+                                     int64_t nowNs,
                                      int* outTargetW, int* outTargetH);
 void overlayDanmakuBucketBeginResize(DanmakuBucketState* st, int targetW, int targetH);
 void overlayDanmakuBucketOnAllocReady(DanmakuBucketState* st);
 // Returns 1 when falling back to previous bucket (do NOT latch glFailed), 0 when glFailed latched.
-int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st);
+int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st, int64_t nowNs);
 
 // Eye submission integrity (B5): submits only when ALL requested eyes succeeded acquire/render.
 int overlayResolveSubmittedDanmakuEyes(int requestedEyes, int drawnEyes);
 
-// 200 ms fade-out state machine when switching danmaku position (§6.13, B6/S7).
+// 200 ms fade-out state machine when switching danmaku position (§6.13, B6/S7/T3).
 // Handles both manual position switches (holding incoming snapshot/uploads) and automatic
-// resize-driven effective position changes (e.g. BELOW <-> ABOVE fallback, holding old layout).
+// resize-driven effective position changes (e.g. BELOW <-> ABOVE fallback, holding old layout)
+// without snapping alpha back to 1 on mid-fade reversals or manual takeover.
 typedef struct {
     int fadingOut;
     float alpha;
     int hasCommittedEffPos;
     int committedEffPos;
     int effFadeActive;
+    int holdLayoutDuringManual;
+    int recoveringManual;
+    int recoveringEff;
 } DanmakuPosFadeState;
 
 void overlayPosFadeInit(DanmakuPosFadeState* st);
@@ -324,12 +336,19 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
                        float dtSec);
 // S7: Syncs committed effective position immediately (e.g. right after manual fade finishes).
 void overlayPosFadeSyncEffective(DanmakuPosFadeState* st, int effectivePos);
-// S7: Steps 200 ms fade-out when effectivePos changes due to screen resize fallback (BELOW <-> ABOVE).
-// Returns 1 while fading out (caller keeps rendering held previous layout at st->alpha),
-// 0 when caller should render resolvedLayout at alpha = 1.0 (or manual fade alpha).
+// S7/T3: Steps 200 ms fade-out when effectivePos changes due to screen resize fallback (BELOW <-> ABOVE).
+// Returns 1 while caller should keep using the held previous layout (for rendering, control-bar
+// yield, zone hit test, and readout), 0 when caller should publish resolvedLayout.
 int overlayPosFadeStepEffective(DanmakuPosFadeState* st,
                                 int resolvedEffectivePos, int hasActiveItems,
                                 int clearAtlasPending, int enabled, float dtSec);
+// T3: Publishes the active layout (held layout during fade, else resolved) with current depth clamp
+// flags so drawing, control-bar yield, zone hit test, and readout always agree 1:1.
+void overlayPublishDanmakuLayout(const OverlayDanmakuZoneLayout* resolvedLayout,
+                                 const OverlayDanmakuZoneLayout* heldLayout,
+                                 int useHeldLayout, int hasHeldLayout,
+                                 const OverlayDepthLayers* depth,
+                                 OverlayDanmakuZoneLayout* outPublished);
 
 int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHeight,
                           float screenRadius, int screenCurved, int cylinderSupported,

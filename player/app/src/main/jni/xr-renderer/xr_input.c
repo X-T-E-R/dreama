@@ -828,7 +828,7 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     ctx->screenWidth = ps.screenWidth;
     ctx->screenRadius = ps.screenRadius;
     if (reseeded || ctx->screenPlacedDistM < 0.25f) {
-        ctx->screenPlacedDistM = reseeded ? distance : screenDistanceFrom(ctx->screenPose, origin);
+        ctx->screenPlacedDistM = reseeded ? distance : screenPlacedDistanceFromOrigin(ctx->screenPose);
     }
     ctx->poseNeedsCurveMigration = ps.poseNeedsCurveMigration;
     ctx->poseDirty = ps.poseDirty;
@@ -954,7 +954,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->screenWidth = ps.screenWidth;
         ctx->screenRadius = ps.screenRadius;
         if (ps.placementValid && roomEffective(ctx) <= 0) {
-            ctx->screenPlacedDistM = screenClampDist(cmd.screenDistM);
+            ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         }
         ctx->poseDirty = ps.poseDirty;
     }
@@ -994,8 +994,7 @@ void recentreScreen(XrCtx* ctx) {
         ctx->recentredInRoom = 1;
     }
     else {
-        Vec3 origin = { 0.0f, 0.0f, 0.0f };
-        ctx->screenPlacedDistM = screenDistanceFrom(ctx->screenPose, origin);
+        ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         ctx->poseDirty = 1;
     }
     Vec3 back = { 0.0f, 0.0f, 1.0f };
@@ -1143,9 +1142,9 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         int stillThere = valid[ctx->grabHand]
                 || (ctx->grabByGaze && pinchTracked(ctx, ctx->grabHand));
         if (!stillHeld || !stillThere) {
-            // M1: Refresh placed distance on move-bar release so danmaku & shadow never go stale
+            // M1/T1: Refresh placed distance from origin on move-bar release
             if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
-                screenGrabMoveFinish(ctx->screenPose, ctx->grabHeadPos, &ctx->screenPlacedDistM);
+                screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
             }
             // Persist where it ended up, not every frame of the drag
             ctx->grabMode = GRAB_NONE;
@@ -1255,11 +1254,11 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             Vec3 travel = vecSub(gazeHandPos(ctx, aims, h), ctx->grabHandStart);
             carry = gazeDragCarry(ctx, &ctx->grabRamp, travel, ctx->lastInputNs);
         }
-        // M1: Move screen (gaze-carry or rigid-attach), keep tilt/roll facing viewer,
-        // and update screenPlacedDistM from snapshotted grabHeadPos every GRAB_MOVE frame.
+        // M1/T1: Move screen (gaze-carry or rigid-attach), keep tilt/roll facing viewer,
+        // and update screenPlacedDistM from canonical origin every GRAB_MOVE frame.
         Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         screenGrabMoveStep(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
-                           carry, ctx->grabScale, headNow, ctx->grabHeadPos,
+                           carry, ctx->grabScale, headNow,
                            ctx->grabPitch, ctx->grabRoll,
                            &ctx->screenPose, &ctx->screenPlacedDistM);
         return;
@@ -1592,7 +1591,7 @@ static void releaseInput(XrCtx* ctx, float* out) {
     gazeBridgeTrack(&ctx->gazeBridge, 0, 0, 0);
     if (ctx->grabMode != 0) {
         if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
-            screenGrabMoveFinish(ctx->screenPose, ctx->grabHeadPos, &ctx->screenPlacedDistM);
+            screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
         }
         // Dropping focus mid grab has to count as letting go, or the
         // anchor is stale when focus comes back and the screen jumps
@@ -4045,7 +4044,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->screenPose.position.x = ctx->adjustRefHeadPos.x + ctx->adjustDirVec.x * res.distM;
         ctx->screenPose.position.y = ctx->adjustRefHeadPos.y + ctx->adjustDirVec.y * res.distM;
         ctx->screenPose.position.z = ctx->adjustRefHeadPos.z + ctx->adjustDirVec.z * res.distM;
-        ctx->screenPlacedDistM = res.distM;
+        ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         float curve = f->roomOn ? 0.0f : effectiveCurvature(ctx);
         screenPlacementForFov(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
                               &ctx->screenWidth, &ctx->screenRadius);
@@ -4078,13 +4077,13 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
             ctx->screenPose = screenSphereDrag(ctx->grabScreen, ctx->grabAim,
                                                f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
                                                ctx->grabPitch, ctx->grabRoll);
-            ctx->screenPlacedDistM = screenDistanceFrom(ctx->screenPose, ctx->grabHeadPos);
+            ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
             f->screenPose = ctx->screenPose;
             f->bar = barFrame(ctx);
         }
     }
     else if (ctx->grabMode == GRAB_SPHERE) {
-        screenGrabMoveFinish(ctx->screenPose, ctx->grabHeadPos, &ctx->screenPlacedDistM);
+        screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
         ctx->grabMode = GRAB_NONE;
         if (!res.adjustStarted && !res.adjustActive && !res.adjustUndone) {
             ctx->poseDirty = 1;
@@ -4277,7 +4276,7 @@ static void padPutPanelsAway(XrCtx* ctx, float* out) {
     }
     if (ctx->grabMode != GRAB_NONE) {
         if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
-            screenGrabMoveFinish(ctx->screenPose, ctx->grabHeadPos, &ctx->screenPlacedDistM);
+            screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
         }
         ctx->grabMode = GRAB_NONE;
         ctx->grabByGaze = 0;
@@ -4805,8 +4804,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
-    Vec3 poseOrigin = { 0.0f, 0.0f, 0.0f };
-    ctx->screenPlacedDistM = screenDistanceFrom(ctx->screenPose, poseOrigin);
+    ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
     ctx->placementValid = 1;
     ctx->poseNeedsCurveMigration = 1;
     ctx->sliderSeen = 0;

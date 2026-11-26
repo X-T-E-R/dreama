@@ -2056,6 +2056,108 @@ static void testM4RaiseOffMenuOpenedCullsOnTrackingLossAndRestores(void) {
     CHECK(st.open == 0);
 }
 
+// N3: With raise-to-show OFF, opening pinned via bar -> unpinning to raised hand -> lowering hand
+// MUST close via geometry exit dwell (open=0, visible=0, no hand suppression), AND as defence,
+// paletteShouldSuppressHand must never return 1 while the palette is hidden (e.g. M4 tracking loss).
+static void testN3RaiseOffUnpinLowerHandClosesAndNoInvisibleSuppression(void) {
+    PaletteState st;
+    PaletteSuppressLatch latch;
+    paletteInit(&st);
+    paletteSuppressLatchReset(&latch);
+    paletteSetRaiseToShow(&st, 0); // raise-to-show OFF!
+
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef raised = raisedLeftGripPose();
+    Vec3 rightAxis = { 1.0f, 0.0f, 0.0f };
+    XrPosef lowered = identityPose(-0.22f, -0.55f, -0.35f);
+    lowered.orientation = axisAngleQuat(rightAxis, -90.0f * (float)M_PI / 180.0f);
+
+    PalettePreGlueIn in;
+    PalettePreGlueOut out;
+    memset(&in, 0, sizeof(in));
+    in.headPose = head;
+    in.gripPose = raised;
+    in.gripValid = 1;
+    in.gripTracked = 1;
+    in.colorScaleSupported = 1;
+    in.dt = 0.016f;
+    in.pressOff = 0.35f;
+
+    // 1. 「调整」 opens pinned -> mount hand NOT suppressed
+    in.nowNs = MS(1000);
+    in.barOpenRequested = 1;
+    paletteGluePreStep(&st, &latch, &in, &out);
+    in.barOpenRequested = 0;
+    CHECK(st.open == 1 && st.pinned == 1);
+    CHECK(out.suppressRay[0] == 0);
+
+    // 2. Tap 图钉 -> unpins and flies to raised hand over 200 ms
+    in.nowNs = MS(1200);
+    in.pinToggleRequested = 1;
+    paletteGluePreStep(&st, &latch, &in, &out);
+    in.pinToggleRequested = 0;
+    CHECK(st.open == 1 && st.pinned == 0 && st.animMode == PALETTE_ANIM_TO_HAND);
+    for (int ms = 1250; ms <= 1450; ms += 50) {
+        in.nowNs = MS(ms);
+        in.dt = 0.05f;
+        paletteGluePreStep(&st, &latch, &in, &out);
+    }
+    CHECK(st.open == 1 && st.pinned == 0 && st.animMode == PALETTE_ANIM_NONE);
+    CHECK(out.renderPose.visible == 1 && out.renderPose.inputAllowed == 1);
+    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 1);
+    CHECK(out.suppressRay[0] == 1);
+
+    // 3. Lower hand -> angle cull hides it immediately, and after 400 ms geometry exit dwell
+    //    it MUST close (open=0) with zero hand suppression!
+    in.gripPose = lowered;
+    for (int ms = 1500; ms <= 2200; ms += 50) {
+        in.nowNs = MS(ms);
+        in.dt = 0.05f;
+        paletteGluePreStep(&st, &latch, &in, &out);
+        if (!out.renderPose.visible) {
+            CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0);
+            CHECK(out.suppressRay[0] == 0);
+        }
+    }
+    CHECK(st.open == 0);
+    CHECK(out.renderPose.visible == 0);
+    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0);
+    CHECK(out.suppressRay[0] == 0);
+
+    // 4. Defence-in-depth: M4 tracking-loss hidden state (raise-to-show OFF, menu-opened,
+    //    open=1, visible=0 after 300 ms freeze + 250 ms fade-out) MUST NOT suppress mount hand!
+    paletteInit(&st);
+    paletteSuppressLatchReset(&latch);
+    paletteSetRaiseToShow(&st, 0);
+    paletteOpenFromMenu(&st, head, raised, 1, 0, MS(5000));
+    in.gripPose = raised;
+    in.gripValid = 1;
+    in.gripTracked = 1;
+    in.nowNs = MS(5200);
+    paletteGluePreStep(&st, &latch, &in, &out);
+    CHECK(st.open == 1 && out.renderPose.visible == 1 && out.suppressRay[0] == 1);
+
+    in.gripTracked = 0; // tracking lost (> 300 ms freeze + 250 ms fade)
+    for (int ms = 5250; ms <= 5900; ms += 50) {
+        in.nowNs = MS(ms);
+        paletteGluePreStep(&st, &latch, &in, &out);
+    }
+    CHECK(st.open == 1); // M4: still open so tracking return restores immediately
+    CHECK(out.renderPose.visible == 0);
+    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 0); // N3 defence: invisible => NEVER suppress!
+    CHECK(out.suppressRay[0] == 0);
+
+    // Tracking returns -> visible again and mount hand suppressed again
+    in.gripTracked = 1;
+    in.nowNs = MS(6000);
+    paletteGluePreStep(&st, &latch, &in, &out);
+    in.nowNs = MS(6160);
+    paletteGluePreStep(&st, &latch, &in, &out);
+    CHECK(st.open == 1 && out.renderPose.visible == 1);
+    CHECK(paletteShouldSuppressHand(&st, 0, 0) == 1);
+    CHECK(out.suppressRay[0] == 1);
+}
+
 // S9: Near-ray beam strip is strictly Y-symmetric with +X hand->tip fade, and quad geometry
 // maps local -W/2 to hand `start` and +W/2 to tip `end` with +Z facing viewer!
 static void testS9NearBeamOrientationIndependent(void) {
@@ -2136,6 +2238,7 @@ int main(void) {
     testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade();
     testM3PerHandTrackingLatchBothModesAndLogOnce();
     testM4RaiseOffMenuOpenedCullsOnTrackingLossAndRestores();
+    testN3RaiseOffUnpinLowerHandClosesAndNoInvisibleSuppression();
     testS9NearBeamOrientationIndependent();
     return checksDone("xr_palette");
 }

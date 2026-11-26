@@ -354,7 +354,13 @@ int paletteOpHand(const PaletteState* st) {
 }
 
 int paletteShouldSuppressHand(const PaletteState* st, int hand, int handTracking) {
-    if (!st->open || st->pinned || handTracking) {
+    if (st == NULL || !st->open || st->pinned || handTracking) {
+        return 0;
+    }
+    // N3 defence-in-depth: never suppress the mount hand while the palette is not visible
+    // (e.g. culled by tracking loss or angle); paletteStepSuppressLatch and postFadeClickGuard
+    // handle the short post-hide swallow separately.
+    if (!st->poseValid || !st->fadeTarget) {
         return 0;
     }
     return hand == paletteMountHand(st) ? 1 : 0;
@@ -768,11 +774,11 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
 
     // Case 1: Hand-mounted palette is currently OPEN -> evaluate tracking loss & EXIT conditions
     if (st->open && !st->pinned) {
-        // M4: Only raise-shown palettes (raise-to-show ON and shownByRaise or flying back to hand)
-        // close through paletteClose on tracking loss / exit dwell. When raise-to-show is OFF or
-        // the palette was opened via ≡ menu (shownByRaise == 0), keep st->open == 1 so
-        // paletteStepPoseAndFade freezes for 300 ms / 2 s, hides (culls), and restores immediately
-        // when tracking returns without needing raise dwell.
+        // M4/N3: Gate ONLY the tracking-loss close on raiseDriven (raise-to-show ON and
+        // shownByRaise or flying back to hand); when raise-to-show is OFF or opened via ≡ menu,
+        // tracking loss freezes 300 ms / 2 s, hides (culls), and restores immediately on return.
+        // Geometry exit dwell (hand lowered / looked away -> close) runs for EVERY unpinned hand
+        // palette so lowering the hand always closes cleanly even when raise-to-show is OFF.
         int raiseDriven = (st->raiseToShowEnabled
                 && (st->shownByRaise || st->animMode == PALETTE_ANIM_TO_HAND)) ? 1 : 0;
         if (!gripTracked) {
@@ -788,10 +794,6 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
                 st->shownByRaise = 0;
                 st->raiseExitTracking = 0;
             }
-            return 0;
-        }
-        if (!raiseDriven) {
-            st->raiseExitTracking = 0;
             return 0;
         }
         if (st->animMode == PALETTE_ANIM_TO_HAND) {
@@ -1252,10 +1254,9 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
             float baseGazeDeg = paletteGazeAngleDeg(basePose, headPose);
             if (st->animMode == PALETTE_ANIM_TO_HAND) {
                 float frac = (float)(nowNs - st->animStartNs) / (float)PALETTE_FLY_NS;
-                // §6.3: if hand is lowered while flying back (when raise-to-show is ON), fade out during the fly
-                if (st->raiseToShowEnabled
-                        && (baseNormDeg > PALETTE_RAISE_NORM_EXIT_DEG
-                            || baseGazeDeg > PALETTE_RAISE_GAZE_EXIT_DEG)) {
+                // §6.3/N3: if hand is lowered while flying back, fade out during the fly
+                if (baseNormDeg > PALETTE_RAISE_NORM_EXIT_DEG
+                        || baseGazeDeg > PALETTE_RAISE_GAZE_EXIT_DEG) {
                     fadingWhileFlying = 1;
                 }
                 if (frac >= 1.0f) {

@@ -383,9 +383,9 @@ public final class ScreenReadout {
                     new float[] { 0.0f },
                     new String[] { Math.round(maxW) + "°" });
         }
-        // Build ticks from effective native [minW..maxW], adding interior S+20 (CROSS) and S+40 detents.
-        float[] posBuf = new float[4];
-        String[] lblBuf = new String[4];
+        // T4 (ux-spec L1459): CROSS ticks are S+8 / S+20 / max only; S+40 applies to ABOVE / BELOW only.
+        float[] posBuf = new float[3];
+        String[] lblBuf = new String[3];
         int n = 0;
         posBuf[n] = 0.0f;
         lblBuf[n] = Math.round(minW) + "°";
@@ -397,12 +397,13 @@ public final class ScreenReadout {
                 lblBuf[n] = Math.round(w20) + "°";
                 n++;
             }
-        }
-        float w40 = screenFovDeg + 40.0f;
-        if (w40 > minW + 0.5f && w40 < maxW - 0.5f) {
-            posBuf[n] = (w40 - minW) / span;
-            lblBuf[n] = Math.round(w40) + "°";
-            n++;
+        } else {
+            float w40 = screenFovDeg + 40.0f;
+            if (w40 > minW + 0.5f && w40 < maxW - 0.5f) {
+                posBuf[n] = (w40 - minW) / span;
+                lblBuf[n] = Math.round(w40) + "°";
+                n++;
+            }
         }
         posBuf[n] = 1.0f;
         lblBuf[n] = Math.round(maxW) + "°";

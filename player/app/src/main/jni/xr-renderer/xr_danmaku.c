@@ -142,7 +142,7 @@ static int ensureDanmakuShadowResources(XrCtx* ctx) {
     return 1;
 }
 
-static int danmakuStepInitGl(XrCtx* ctx) {
+static int danmakuStepInitGl(XrCtx* ctx, int64_t nowNs) {
     DanmakuState* dm = &ctx->danmaku;
     if (dm->glReady) {
         return 1;
@@ -291,7 +291,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
                                 "danmaku left swapchain",
                                 &dm->eyeSwapchain[0], &dm->eyeImages[0],
                                 &dm->eyeImageCount[0])) {
-            if (overlayDanmakuBucketOnAllocFail(&dm->bucket)) {
+            if (overlayDanmakuBucketOnAllocFail(&dm->bucket, nowNs)) {
                 dm->allocTexW = dm->bucket.curW;
                 dm->allocTexH = dm->bucket.curH;
                 dm->glInitStage = 2;
@@ -311,7 +311,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
                             "danmaku right swapchain",
                             &dm->eyeSwapchain[1], &dm->eyeImages[1],
                             &dm->eyeImageCount[1])) {
-        if (overlayDanmakuBucketOnAllocFail(&dm->bucket)) {
+        if (overlayDanmakuBucketOnAllocFail(&dm->bucket, nowNs)) {
             destroyArtSwapchain(ctx, &dm->eyeSwapchain[0], &dm->eyeImages[0]);
             dm->eyeImageCount[0] = 0;
             dm->allocTexW = dm->bucket.curW;
@@ -671,22 +671,20 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                           dm->floatPct, dm->spreadPct, screenDistM, viewerDistM,
                                           renderLayout->effectivePos, dm->debugLiftInsideCap,
                                           &snap.nextDepth);
-    if (snap.nextDepth.clampedByDist) {
-        layout.clampMask |= DANMAKU_CLAMP_DIST;
-    }
-    if (snap.nextDepth.clampedByInside) {
-        layout.clampMask |= DANMAKU_CLAMP_INSIDE;
-    }
-    dm->lastLayout = layout;
+    // T3: Publish the active (held during fade, else resolved) layout so control-bar yield,
+    // toast/readout drop, zone hit test, shadow clip, and readout stay aligned with drawing.
+    overlayPublishDanmakuLayout(&layout, &dm->heldFadeLayout,
+                                useHeldFadeLayout, dm->hasHeldFadeLayout,
+                                &snap.nextDepth, &dm->lastLayout);
     dm->lastDepth = snap.nextDepth;
 
     // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!)
     dm->lastSurfaceValid = overlayComputeDanmakuZoneSurface(
             screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
             ctx->cylinderSupported, roomOn, screenDistM, screenCenterElevDeg,
-            snap.nextDepth.midDistM, renderLayout, &dm->lastSurface);
+            snap.nextDepth.midDistM, &dm->lastLayout, &dm->lastSurface);
 
-    // 5. Staggered 4-stage lazy GL init & bucketed swapchain sizing (B4/S1)
+    // 5. Staggered 4-stage lazy GL init & bucketed swapchain sizing (B4/S1/T5)
     int outlineMode = wantEnabled
             ? (outlineModeOverride > DANMAKU_OUTLINE_NONE ? outlineModeOverride : dm->outlineRequested)
             : DANMAKU_OUTLINE_NONE;
@@ -699,7 +697,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         int nextAllocW = dm->bucket.curW;
         int nextAllocH = dm->bucket.curH;
         int needBucket = overlayDanmakuBucketShouldResize(
-                &dm->bucket, renderLayout->texW, renderLayout->texH, dragging,
+                &dm->bucket, renderLayout->texW, renderLayout->texH, dragging, frameMonoNs,
                 &nextAllocW, &nextAllocH);
         if (dm->glReady && needBucket) {
             // Recreate ONLY the eye swapchains outside active drag; shaders & atlas remain intact!
@@ -719,7 +717,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             dm->allocTexH = dm->bucket.curH;
         }
         if (!dm->glReady) {
-            if (danmakuStepInitGl(ctx) && adoptNow) {
+            if (danmakuStepInitGl(ctx, frameMonoNs) && adoptNow) {
                 uploadEventCount = drainAtlasUploads(dm, uploadEvents,
                                                      DANMAKU_MAX_UPLOADS_PER_FRAME + 2);
             }

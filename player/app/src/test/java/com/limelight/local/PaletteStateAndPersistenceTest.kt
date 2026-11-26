@@ -1108,7 +1108,7 @@ class PaletteStateAndPersistenceTest {
     }
 
     @Test
-    fun s5DrawnWidthReadoutBarTicksAndSPlus40DetentHaptic() {
+    fun t4CrossTicksAndDetentsMatchSpecSPlus8SPlus20MaxOnlyStripHasSPlus40() {
         // 1. When saved width (90 deg) exceeds cylinder-off cap (60 deg), readout bar & ticks use
         //    exported drawn width (60 deg) and effective min/max ([58..60] deg), NOT saved 90 deg!
         val cappedBar = com.limelight.binding.video.ScreenReadout.computeDanmakuZoneReadoutBar(
@@ -1124,17 +1124,42 @@ class PaletteStateAndPersistenceTest {
         assertArrayEquals(floatArrayOf(0.0f, 1.0f), cappedBar.ticks, 1e-4f)
         assertArrayEquals(arrayOf("58°", "60°"), cappedBar.tickLabels)
 
-        // 2. Normal S=50 CROSS [58..100]: ticks include S+8 (58°), S+20 (70°), S+40 (90°), maxW (100°)!
+        // 2. Normal S=50 CROSS [58..100]: ux-spec L1459 ticks are S+8 (58°), S+20 (70°), maxW (100°) ONLY (NO S+40)!
         val crossBar = com.limelight.binding.video.ScreenReadout.computeDanmakuZoneReadoutBar(
             XrShared.DMZONE_AXIS_WIDTH,
-            90.0f, 58.0f, 100.0f, 50.0f, 10, 3, XrShared.DANMAKU_POS_CROSS,
+            70.0f, 58.0f, 100.0f, 50.0f, 10, 3, XrShared.DANMAKU_POS_CROSS,
         )
-        assertEquals(90, crossBar.displayWidthDeg)
-        assertEquals((90.0f - 58.0f) / (100.0f - 58.0f), crossBar.progress, 1e-4f)
-        assertArrayEquals(arrayOf("58°", "70°", "90°", "100°"), crossBar.tickLabels)
+        assertEquals(70, crossBar.displayWidthDeg)
+        assertEquals((70.0f - 58.0f) / (100.0f - 58.0f), crossBar.progress, 1e-4f)
+        assertArrayEquals(arrayOf("58°", "70°", "100°"), crossBar.tickLabels)
 
-        // 3. PaletteController emits DETENT haptic when stepping onto S+40° (overhang = 20° at S=50° CROSS)!
-        val c = PaletteController(
+        // 3. Normal S=50 ABOVE [58..100]: ux-spec L1459 ticks are S+8 (58°), S+40 (90°), maxW (100°) ONLY (NO S+20)!
+        val aboveBar = com.limelight.binding.video.ScreenReadout.computeDanmakuZoneReadoutBar(
+            XrShared.DMZONE_AXIS_WIDTH,
+            90.0f, 58.0f, 100.0f, 50.0f, 10, 3, XrShared.DANMAKU_POS_ABOVE,
+        )
+        assertEquals(90, aboveBar.displayWidthDeg)
+        assertArrayEquals(arrayOf("58°", "90°", "100°"), aboveBar.tickLabels)
+
+        // 4. PaletteController ticks and haptic detents agree with ScreenReadout & native xr_overlay.c:
+        //    CROSS: S+20 (e=10) -> DETENT; S+40 (e=20) -> TICK (NOT detent)!
+        val cCross = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 50f,
+                danmakuOn = true,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.CROSS,
+                dmCrossOverhangDeg = 9f,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = true,
+        )
+        assertArrayEquals(crossBar.ticks, cCross.danmakuWidthTicks()!!, 1e-4f)
+        cCross.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        cCross.stepPage(-1)
+        val resCross70 = cCross.stepRow(0, +1) // 9 -> 10 (W = S+20 = 70 deg -> DETENT)
+        assertEquals(XrShared.PALETTE_HAPTIC_DETENT, resCross70.hapticKind)
+
+        val cCross90 = PaletteController(
             initialGlobal = GlobalPaletteSettings(
                 screenFovDeg = 50f,
                 danmakuOn = true,
@@ -1144,15 +1169,29 @@ class PaletteStateAndPersistenceTest {
             danmakuSupported = true,
             cylinderSupported = true,
         )
-        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
-        c.stepPage(-1)
-        val res90 = c.stepRow(0, +1) // 19 -> 20 (W = S+40 = 90 deg)
-        assertTrue(res90.changed)
-        assertEquals(20f, c.global.dmCrossOverhangDeg, 1e-4f)
-        assertEquals(XrShared.PALETTE_HAPTIC_DETENT, res90.hapticKind)
+        cCross90.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        cCross90.stepPage(-1)
+        val resCross90 = cCross90.stepRow(0, +1) // 19 -> 20 (W = S+40 = 90 deg -> TICK, NOT detent in CROSS!)
+        assertTrue(resCross90.changed)
+        assertEquals(20f, cCross90.global.dmCrossOverhangDeg, 1e-4f)
+        assertEquals(XrShared.PALETTE_HAPTIC_TICK, resCross90.hapticKind)
 
-        val res92 = c.stepRow(0, +1) // 20 -> 21 (W = 92 deg, non-detent)
-        assertEquals(XrShared.PALETTE_HAPTIC_TICK, res92.hapticKind)
+        //    ABOVE: S+20 (e=10) -> TICK; S+40 (e=20) -> DETENT!
+        val cAbove = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 50f,
+                danmakuOn = true,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.ABOVE,
+                dmAboveOverhangDeg = 19f,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = true,
+        )
+        assertArrayEquals(aboveBar.ticks, cAbove.danmakuWidthTicks()!!, 1e-4f)
+        cAbove.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        cAbove.stepPage(-1)
+        val resAbove90 = cAbove.stepRow(0, +1) // 19 -> 20 (W = S+40 = 90 deg -> DETENT in ABOVE!)
+        assertEquals(XrShared.PALETTE_HAPTIC_DETENT, resAbove90.hapticKind)
     }
 
     @Test

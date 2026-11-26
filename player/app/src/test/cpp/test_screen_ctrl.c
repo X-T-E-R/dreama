@@ -1437,48 +1437,79 @@ static void testA3ControlBarYieldClampDrawnEqualsHitTest(void) {
     (void)h;
 }
 
-// M1: GRAB_MOVE (rigid-attach & gaze-carry) updates screenPlacedDistM every frame and on release,
-// measured consistently from placedRefPos (and updatePlacement migration uses origin consistently).
+// M1/T1: GRAB_MOVE (rigid-attach & gaze-carry), sphere drag, palette slider, and release ALL
+// measure screenPlacedDistM from the canonical reference origin (0, 0, 0) ignoring head lean.
+// Grabbing and releasing the bar while standing 0.6 m in front of origin leaves the cache unchanged.
 static void testM1GrabMoveUpdatesPlacedDistEveryFrameAndRelease(void) {
     XrPosef grabScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.5f } };
     XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -0.5f } };
-    Vec3 grabHead = { 0.0f, 0.0f, -0.5f }; // user stepped forward: placed dist = 3.0 m (!= origin 3.5 m)
-    Vec3 headNow = grabHead;
+    Vec3 headFwd = { 0.0f, 0.0f, -0.5f }; // user stepped 0.5 m forward; origin dist = 3.5 m
     Vec3 zeroCarry = { 0.0f, 0.0f, 0.0f };
 
-    // 1. Rigid-attach GRAB_MOVE pulling screen from 3.0 m to 2.5 m then 2.0 m from grabHead
+    // 1. Rigid-attach GRAB_MOVE pulling screen from z=-3.5 to -3.0 then -2.5 -> placedDist = 3.0 then 2.5 m
     XrPosef screenPose = grabScreen;
-    float placedDist = 3.0f;
+    float placedDist = 3.5f;
     XrPosef curAim1 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } }; // +0.5 m toward viewer
     screenGrabMoveStep(0, grabScreen, grabAim, curAim1, zeroCarry, 1.0f,
-                       headNow, grabHead, 0.0f, 0.0f, &screenPose, &placedDist);
+                       headFwd, 0.0f, 0.0f, &screenPose, &placedDist);
     CHECK_NEAR(screenPose.position.z, -3.0f, 1e-4f);
-    CHECK_NEAR(placedDist, 2.5f, 1e-4f);
+    CHECK_NEAR(placedDist, 3.0f, 1e-4f);
 
     XrPosef curAim2 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.5f } }; // +1.0 m toward viewer
     screenGrabMoveStep(0, grabScreen, grabAim, curAim2, zeroCarry, 1.0f,
-                       headNow, grabHead, 0.0f, 0.0f, &screenPose, &placedDist);
+                       headFwd, 0.0f, 0.0f, &screenPose, &placedDist);
     CHECK_NEAR(screenPose.position.z, -2.5f, 1e-4f);
-    CHECK_NEAR(placedDist, 2.0f, 1e-4f);
+    CHECK_NEAR(placedDist, 2.5f, 1e-4f);
 
-    // Release preserves exact 2.0 m placed distance even if viewer leans slightly later
-    screenGrabMoveFinish(screenPose, grabHead, &placedDist);
-    CHECK_NEAR(placedDist, 2.0f, 1e-4f);
+    // Release preserves exact 2.5 m origin distance regardless of head lean
+    screenGrabMoveFinish(screenPose, &placedDist);
+    CHECK_NEAR(placedDist, 2.5f, 1e-4f);
 
-    // 2. Gaze-carry GRAB_MOVE pulling 3.0 m screen to 2.0 m
+    // 2. T1: User standing 0.6 m in front of origin grabs and releases bar WITHOUT moving:
+    //    screenPlacedDistM MUST remain 3.0 m (NOT change to 2.4 m)!
+    XrPosef scr3m = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    Vec3 head06 = { 0.0f, 0.0f, -0.6f };
+    XrPosef aimAt06 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.1f, -0.1f, -0.8f } };
+    XrPosef stillPose = scr3m;
+    float stillDist = screenPlacedDistanceFromOrigin(stillPose);
+    CHECK_NEAR(stillDist, 3.0f, 1e-4f);
+    screenGrabMoveStep(0, scr3m, aimAt06, aimAt06, zeroCarry, 1.0f,
+                       head06, 0.0f, 0.0f, &stillPose, &stillDist);
+    CHECK_NEAR(stillPose.position.z, -3.0f, 1e-4f);
+    CHECK_NEAR(stillDist, 3.0f, 1e-4f); // cache UNCHANGED (would have dropped to 2.4 m before T1!)
+    screenGrabMoveFinish(stillPose, &stillDist);
+    CHECK_NEAR(stillDist, 3.0f, 1e-4f);
+
+    // Sphere drag without moving while standing 0.6 m forward also keeps origin distance 3.0 m
+    XrPosef sphereStill = screenSphereDrag(scr3m, aimAt06, aimAt06, head06, 0.0f, 0.0f);
+    CHECK_NEAR(screenPlacedDistanceFromOrigin(sphereStill), 3.0f, 1e-4f);
+
+    // Palette slider (screenApplyLocalDims) + screenPlacedDistanceFromOrigin agrees with grab-release
+    ScreenPlacementState pSlider;
+    memset(&pSlider, 0, sizeof(pSlider));
+    pSlider.placementValid = 1;
+    pSlider.screenPose = scr3m;
+    float pCurve = 0.0f;
+    screenApplyLocalDims(&pSlider, head06, 50.0f, 3.0f, 0.0f, 1, 0, &pCurve);
+    float sliderDist = screenPlacedDistanceFromOrigin(pSlider.screenPose);
+    float afterReleaseDist = 0.0f;
+    screenGrabMoveFinish(pSlider.screenPose, &afterReleaseDist);
+    CHECK_NEAR(sliderDist, afterReleaseDist, 1e-4f);
+
+    // 3. Gaze-carry GRAB_MOVE pulling 3.0 m screen to 2.0 m
     XrPosef gazeGrabScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
     Vec3 origin = { 0.0f, 0.0f, 0.0f };
     XrPosef gazeScreen = gazeGrabScreen;
     float gazeDist = 3.0f;
     Vec3 carry = { 0.0f, 0.0f, 0.5f }; // scaled by 2.0 -> +1.0 m toward origin
     screenGrabMoveStep(1, gazeGrabScreen, grabAim, grabAim, carry, 2.0f,
-                       origin, origin, 0.0f, 0.0f, &gazeScreen, &gazeDist);
+                       head06, 0.0f, 0.0f, &gazeScreen, &gazeDist);
     CHECK_NEAR(gazeScreen.position.z, -2.0f, 1e-4f);
     CHECK_NEAR(gazeDist, 2.0f, 1e-4f);
-    screenGrabMoveFinish(gazeScreen, origin, &gazeDist);
+    screenGrabMoveFinish(gazeScreen, &gazeDist);
     CHECK_NEAR(gazeDist, 2.0f, 1e-4f);
 
-    // 3. Legacy curve migration in screenUpdatePlacement uses the passed origin (not stale head)
+    // 4. Legacy curve migration in screenUpdatePlacement uses the passed origin (not stale head)
     ScreenPlacementState ps;
     memset(&ps, 0, sizeof(ps));
     ps.placementValid = 1;

@@ -2076,12 +2076,13 @@ class PaletteController(
         val clamped = overhangDeg.roundToInt().toFloat().coerceIn(minE, DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG)
         if (abs(clamped - global.activeDanmakuOverhangDeg()) < 0.05f) return PaletteActionResult()
         global = global.withActiveDanmakuOverhang(clamped)
-        // S5 (§6.13): Width detents at S+8 (e=4), S+20 (e=10, CROSS), S+40 (e=20 when within cap), and effective maxW.
+        // T4 (ux-spec L1459): CROSS detents are S+8 (e=4), S+20 (e=10), maxW only;
+        // S+40 (e=20) applies to ABOVE / BELOW only.
         val lay = computeCurrentZoneLayout()
         val effW = global.screenFovDeg + 2f * clamped
         val hitDetent = abs(clamped - minE) < 0.1f
             || (pos == DanmakuPosition.CROSS && abs(clamped - DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG) < 0.1f)
-            || (abs(clamped - 20.0f) < 0.1f && effW <= lay.maxWidthDeg + 0.5f)
+            || (pos != DanmakuPosition.CROSS && abs(clamped - 20.0f) < 0.1f && effW <= lay.maxWidthDeg + 0.5f)
             || abs(effW - lay.maxWidthDeg) < 0.5f
         return PaletteActionResult(
             changed = true,
