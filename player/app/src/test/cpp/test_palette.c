@@ -1708,6 +1708,37 @@ static void testQ3TwoRayPinnedNoStateCorruption(void) {
     CHECK(pout.claimedHand == 0);
     CHECK(pout.clickState == 1);
     CHECK(pout.clickPx >= PALETTE_TAB1_X && pout.clickPx <= PALETTE_TAB1_X + PALETTE_TAB1_W);
+
+    // S10 Q3: Switching active pointing ray from Hand 0 (aimed at Tab 0 on left) to Hand 1
+    // (aimed at Tab 3 on right) MUST reset the 1-Euro cursor filter and lookback ring so
+    // Hand 1's very first frame lands directly on Tab 3 with zero pull from Hand 0's Tab 0!
+    float uTab0 = (PALETTE_TAB0_X + PALETTE_TAB0_W * 0.5f) / (float)PALETTE_TEX_W;
+    float uTab3 = (PALETTE_TAB3_X + PALETTE_TAB3_W * 0.5f) / (float)PALETTE_TEX_W;
+    float vTabs = (PALETTE_TAB_Y + PALETTE_TAB_H * 0.5f) / (float)PALETTE_TEX_H;
+    Vec3 tab0Pt = { (uTab0 - 0.5f) * PALETTE_W_M, (0.5f - vTabs) * PALETTE_H_M, -0.45f };
+    Vec3 tab3Pt = { (uTab3 - 0.5f) * PALETTE_W_M, (0.5f - vTabs) * PALETTE_H_M, -0.45f };
+    pin.aimPoses[1] = aimToward(farRight, vecSub(videoPt, farRight)); // right misses
+    pin.aimPoses[0] = aimToward(nearLeft, vecSub(tab0Pt, nearLeft));  // left settles on Tab 0
+    for (int i = 0; i < 6; i++) {
+        pin.nowNs = MS(1500 + i * 20);
+        paletteGluePostStep(&st, &pin, &pout);
+    }
+    CHECK(st.activeRaySrc == 0);
+    CHECK(pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 0);
+    CHECK(st.lookbackCount >= 5);
+
+    // Next frame: Hand 0 leaves palette and Hand 1 aims directly at Tab 3 in near-ray mode!
+    Vec3 nearRight = { 0.08f, 0.0f, -0.23f };
+    pin.aimPoses[0] = aimToward(farRight, vecSub(videoPt, farRight)); // left misses
+    pin.aimPoses[1] = aimToward(nearRight, vecSub(tab3Pt, nearRight)); // right hits Tab 3
+    pin.nowNs = MS(1640);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(st.activeRaySrc == 1);
+    CHECK(pout.claimedHand == 1);
+    CHECK(st.lookbackCount == 1); // old Hand 0 lookback cleared on hand switch!
+    CHECK(pout.hit.zone == PALETTE_HIT_TAB && pout.hit.index == 3);
+    float tab3CenterPx = PALETTE_TAB3_X + PALETTE_TAB3_W * 0.5f;
+    CHECK_NEAR(pout.hit.px, tab3CenterPx, 6.0f); // zero 1-Euro lag pull from Tab 0!
 }
 
 static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
@@ -1718,22 +1749,27 @@ static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
     XrPosef raised = raisedLeftGripPose();
     PaletteRenderPose rp;
 
-    // Q4: Calling paletteOnPlaybackStartOrRecenter on a SECOND playback start (next episode)
-    //     re-applies the 1 s startup raise cooldown!
+    // Q4 + S10: Drive playback-start cooldown through the actual cross-thread mailbox path
+    // (paletteMailboxPostPlaybackStart -> paletteMailboxDrain -> paletteRaiseStep), NOT direct call!
+    PalettePlaybackMailbox mailbox;
+    memset(&mailbox, 0, sizeof(mailbox));
     PaletteRaiseIn rin;
     memset(&rin, 0, sizeof(rin));
     rin.headPose = head;
     rin.gripPose = raised;
     rin.gripValid = 1;
     rin.gripTracked = 1;
-    paletteOnPlaybackStartOrRecenter(&st, MS(1000));
+    paletteMailboxPostPlaybackStart(&mailbox);
+    CHECK(paletteMailboxDrain(&mailbox, &st, MS(1000)) == 1);
+    CHECK(paletteMailboxDrain(&mailbox, &st, MS(1010)) == 0); // drained once
     rin.nowNs = MS(2000);
     paletteRaiseStep(&st, &rin);
     rin.nowNs = MS(2250);
     CHECK(paletteRaiseStep(&st, &rin) == 1);
     paletteClose(&st, MS(2500));
-    // Episode 2 starts at 10000 ms -> blocked until 11000 ms!
-    paletteOnPlaybackStartOrRecenter(&st, MS(10000));
+    // Episode 2 starts at 10000 ms via mailbox -> blocked until 11000 ms!
+    paletteMailboxPostPlaybackStart(&mailbox);
+    CHECK(paletteMailboxDrain(&mailbox, &st, MS(10000)) == 1);
     rin.nowNs = MS(10500);
     paletteRaiseStep(&st, &rin);
     rin.nowNs = MS(10900);
@@ -1870,6 +1906,214 @@ static void testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade(void) {
     CHECK_NEAR(paletteNearBeamAlongAlpha(1.0f), 0.10f, 1e-4f);
 }
 
+// M3: Per-hand session latch for runtimes that never report POSITION_TRACKED/ORIENTATION_TRACKED
+// vs runtimes that do report TRACKED bits (plus log-once mode transitions & per-hand independence).
+static void testM3PerHandTrackingLatchBothModesAndLogOnce(void) {
+    uint64_t validOnly = PALETTE_LOC_POSITION_VALID_BIT | PALETTE_LOC_ORIENTATION_VALID_BIT;
+    uint64_t fullTracked = validOnly | PALETTE_LOC_POSITION_TRACKED_BIT | PALETTE_LOC_ORIENTATION_TRACKED_BIT;
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef raised = raisedLeftGripPose();
+
+    // Mode 1: Runtime NEVER reports TRACKED bits -> VALID is treated as tracked!
+    PaletteState st;
+    paletteInit(&st);
+    int v = 0, t = 0;
+    CHECK(paletteClassifyLocationFlagsForHand(&st.gripTrackLatch, 0, validOnly, &v, &t)
+          == PALETTE_TRACK_MODE_VALID_ONLY); // logs once
+    CHECK(v == 1 && t == 1);
+    CHECK(paletteClassifyLocationFlagsForHand(&st.gripTrackLatch, 0, validOnly, &v, &t)
+          == PALETTE_TRACK_MODE_NONE); // never re-logs on subsequent frames
+    CHECK(v == 1 && t == 1);
+
+    // Raise-to-show MUST fire on this valid-only runtime!
+    PaletteRaiseIn rin;
+    memset(&rin, 0, sizeof(rin));
+    rin.headPose = head;
+    rin.gripPose = raised;
+    rin.gripValid = v;
+    rin.gripTracked = t;
+    rin.nowNs = MS(2000);
+    paletteRaiseStep(&st, &rin);
+    rin.nowNs = MS(2250);
+    CHECK(paletteRaiseStep(&st, &rin) == 1);
+    CHECK(st.open == 1);
+
+    // And a menu-opened palette stays open past 500 ms on this valid-only runtime!
+    paletteInit(&st);
+    paletteOpenFromMenu(&st, head, raised, 1, 0, MS(3000));
+    PaletteRenderPose rp;
+    for (int i = 0; i <= 10; i++) {
+        paletteClassifyLocationFlagsForHand(&st.gripTrackLatch, 0, validOnly, &v, &t);
+        rin.gripValid = v;
+        rin.gripTracked = t;
+        rin.nowNs = MS(3000 + i * 50);
+        paletteRaiseStep(&st, &rin);
+        paletteStepPoseAndFade(&st, head, raised, v, t, 0, 0, 0.05f, rin.nowNs, 1, &rp);
+    }
+    CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
+
+    // Mode 2: Runtime reports TRACKED on Hand 0 -> latches Hand 0, logs once, then occlusion
+    // (VALID-only) classifies as tracked=0! Hand 1 stays independent until it sees TRACKED.
+    PaletteTrackingLatch latch;
+    paletteTrackingLatchReset(&latch);
+    CHECK(paletteClassifyLocationFlagsForHand(&latch, 0, fullTracked, &v, &t)
+          == PALETTE_TRACK_MODE_TRACKED_BIT);
+    CHECK(v == 1 && t == 1);
+    CHECK(paletteClassifyLocationFlagsForHand(&latch, 0, fullTracked, &v, &t)
+          == PALETTE_TRACK_MODE_NONE);
+    // Hand 0 occluded -> VALID without TRACKED -> tracked=0!
+    CHECK(paletteClassifyLocationFlagsForHand(&latch, 0, validOnly, &v, &t)
+          == PALETTE_TRACK_MODE_NONE);
+    CHECK(v == 1 && t == 0);
+    // Hand 1 never saw TRACKED -> still treated as tracked=1 in VALID-only mode!
+    CHECK(paletteClassifyLocationFlagsForHand(&latch, 1, validOnly, &v, &t)
+          == PALETTE_TRACK_MODE_VALID_ONLY);
+    CHECK(v == 1 && t == 1);
+    // Hand 1 later receives TRACKED -> upgrades mode and logs once!
+    CHECK(paletteClassifyLocationFlagsForHand(&latch, 1, fullTracked, &v, &t)
+          == PALETTE_TRACK_MODE_TRACKED_BIT);
+    CHECK(v == 1 && t == 1);
+    CHECK(paletteClassifyLocationFlagsForHand(&latch, 1, validOnly, &v, &t)
+          == PALETTE_TRACK_MODE_NONE);
+    CHECK(v == 1 && t == 0);
+}
+
+// M4: With raise-to-show OFF (or shownByRaise==0), 400 ms valid-but-untracked hides (culls)
+// without calling paletteClose, and restores immediately when tracking returns!
+static void testM4RaiseOffMenuOpenedCullsOnTrackingLossAndRestores(void) {
+    PaletteState st;
+    paletteInit(&st);
+    paletteSetRaiseToShow(&st, 0); // raise-to-show OFF!
+
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef raised = raisedLeftGripPose();
+    PaletteRenderPose rp;
+    PaletteRaiseIn rin;
+    memset(&rin, 0, sizeof(rin));
+    rin.headPose = head;
+    rin.gripPose = raised;
+
+    // Open via ≡ menu -> st.open == 1, st.shownByRaise == 0
+    paletteOpenFromMenu(&st, head, raised, 1, 0, MS(1000));
+    CHECK(st.open == 1 && st.shownByRaise == 0);
+    rin.gripValid = 1;
+    rin.gripTracked = 1;
+    rin.nowNs = MS(1200);
+    paletteRaiseStep(&st, &rin);
+    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
+    CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
+
+    // 400 ms of valid-but-untracked (IMU extrapolation):
+    // - At 200 ms (< 300 ms): frozen visible & inputAllowed
+    // - At 400 ms (>= 300 ms): hidden/culled (rp.inputAllowed == 0, fades to visible == 0)
+    //   BUT st.open MUST STAY 1 (never closed by paletteClose)!
+    rin.gripValid = 1;
+    rin.gripTracked = 0;
+    for (int ms = 1250; ms <= 1650; ms += 50) {
+        rin.nowNs = MS(ms);
+        paletteRaiseStep(&st, &rin);
+        paletteStepPoseAndFade(&st, head, raised, 1, 0, 0, 0, 0.05f, MS(ms), 1, &rp);
+        if (ms == 1450) { // 200 ms lost -> still frozen!
+            CHECK(st.open == 1 && rp.visible == 1 && rp.inputAllowed == 1);
+        }
+    }
+    CHECK(st.open == 1); // MUST NOT have called paletteClose!
+    CHECK(rp.inputAllowed == 0);
+    // Advance another 160 ms while still untracked -> fade-out completes -> rp.visible == 0 (hidden)
+    rin.nowNs = MS(1850);
+    paletteRaiseStep(&st, &rin);
+    paletteStepPoseAndFade(&st, head, raised, 1, 0, 0, 0, 0.05f, MS(1850), 1, &rp);
+    CHECK(st.open == 1);
+    CHECK(rp.visible == 0 && rp.inputAllowed == 0);
+
+    // Tracking returns -> palette IMMEDIATELY begins fading back in & restores without raise dwell!
+    rin.gripValid = 1;
+    rin.gripTracked = 1;
+    rin.nowNs = MS(1900);
+    paletteRaiseStep(&st, &rin);
+    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(1900), 1, &rp);
+    CHECK(st.open == 1 && st.fadeTarget == 1);
+    rin.nowNs = MS(2060); // 160 ms fade-in completes -> fully visible & interactive!
+    paletteRaiseStep(&st, &rin);
+    paletteStepPoseAndFade(&st, head, raised, 1, 1, 0, 0, 0.016f, MS(2060), 1, &rp);
+    CHECK(st.open == 1);
+    CHECK(rp.visible == 1 && rp.inputAllowed == 1);
+
+    // Contrast: raise-to-show ON & raise-shown palette STILL closes after 300 ms tracking loss
+    paletteInit(&st);
+    rin.gripValid = 1;
+    rin.gripTracked = 1;
+    rin.nowNs = MS(5000);
+    paletteRaiseStep(&st, &rin);
+    rin.nowNs = MS(5250);
+    CHECK(paletteRaiseStep(&st, &rin) == 1);
+    CHECK(st.open == 1 && st.shownByRaise == 1);
+    rin.gripTracked = 0;
+    rin.nowNs = MS(5300);
+    paletteRaiseStep(&st, &rin);
+    rin.nowNs = MS(5700); // 400 ms lost -> raise-shown closes so it returns via dwell
+    paletteRaiseStep(&st, &rin);
+    CHECK(st.open == 0);
+}
+
+// S9: Near-ray beam strip is strictly Y-symmetric with +X hand->tip fade, and quad geometry
+// maps local -W/2 to hand `start` and +W/2 to tip `end` with +Z facing viewer!
+static void testS9NearBeamOrientationIndependent(void) {
+    const int W = 64, H = 64;
+    unsigned char rgba[64 * 64 * 4];
+    paletteFillNearBeamStripRgba(rgba, W, H);
+
+    // 1. Exact vertical symmetry: vertical texture flip (y -> H-1-y) is a bit-for-bit identity!
+    for (int y = 0; y < H / 2; y++) {
+        int mirY = H - 1 - y;
+        for (int x = 0; x < W; x++) {
+            const unsigned char* a = rgba + ((y * W) + x) * 4;
+            const unsigned char* b = rgba + ((mirY * W) + x) * 4;
+            CHECK(a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]);
+        }
+    }
+    // 2. Along +X centerline: hand end (x=6, ~10% along) is bright, panel tip (x=63) is ~10% alpha!
+    unsigned char handAlpha = rgba[((H / 2) * W + 6) * 4 + 3];
+    unsigned char tipAlpha = rgba[((H / 2) * W + (W - 1)) * 4 + 3];
+    CHECK(handAlpha > 210);
+    CHECK(tipAlpha >= 20 && tipAlpha <= 30);
+
+    // 3. Quad builder places local (-W/2,0,0) at hand `start`, (+W/2,0,0) at tip `end`, +Z toward head
+    Vec3 starts[2] = { { 0.15f, -0.10f, -0.20f }, { 0.0f, 0.0f, -0.20f } };
+    Vec3 ends[2] = { { -0.12f, -0.18f, -0.45f }, { 0.0f, 0.0f, -0.45f } }; // case 1: general; case 2: along sight line
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    for (int c = 0; c < 2; c++) {
+        XrPosef pose;
+        float qw = 0.0f, qh = 0.0f;
+        paletteBuildNearBeamQuad(starts[c], ends[c], head, 0.0024f, &pose, &qw, &qh);
+        Vec3 diff = vecSub(ends[c], starts[c]);
+        float expLen = sqrtf(vecDot(diff, diff));
+        CHECK_NEAR(qw, expLen, 1e-5f);
+        CHECK_NEAR(qh, 0.0024f, 1e-6f);
+
+        Vec3 negHalf = quatRotate(pose.orientation, (Vec3){ -qw * 0.5f, 0.0f, 0.0f });
+        Vec3 posHalf = quatRotate(pose.orientation, (Vec3){  qw * 0.5f, 0.0f, 0.0f });
+        Vec3 worldHand = { pose.position.x + negHalf.x, pose.position.y + negHalf.y, pose.position.z + negHalf.z };
+        Vec3 worldTip  = { pose.position.x + posHalf.x, pose.position.y + posHalf.y, pose.position.z + posHalf.z };
+        CHECK_NEAR(worldHand.x, starts[c].x, 1e-4f);
+        CHECK_NEAR(worldHand.y, starts[c].y, 1e-4f);
+        CHECK_NEAR(worldHand.z, starts[c].z, 1e-4f);
+        CHECK_NEAR(worldTip.x, ends[c].x, 1e-4f);
+        CHECK_NEAR(worldTip.y, ends[c].y, 1e-4f);
+        CHECK_NEAR(worldTip.z, ends[c].z, 1e-4f);
+
+        Vec3 qx = quatRotate(pose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
+        Vec3 qy = quatRotate(pose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+        Vec3 qz = quatRotate(pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+        // Right-handed basis: dot(qx x qy, qz) == +1
+        CHECK_NEAR(vecDot(vecCross(qx, qy), qz), 1.0f, 1e-4f);
+        if (c == 0) {
+            Vec3 toHead = vecSub(head, (Vec3){ pose.position.x, pose.position.y, pose.position.z });
+            CHECK(vecDot(qz, toHead) > 0.0f); // faces viewer
+        }
+    }
+}
+
 int main(void) {
     testHandMountPoseAndRightHandMirror();
     testAngleCullAndFade();
@@ -1890,5 +2134,8 @@ int main(void) {
     testQ2LookbackRingClearOnEntryExitPokeIsolationAndStaleAge();
     testQ3TwoRayPinnedNoStateCorruption();
     testQ4Q5Q6Q7Q8LifecyclePostFadeMenuHeadSmoothAndBeamTipFade();
+    testM3PerHandTrackingLatchBothModesAndLogOnce();
+    testM4RaiseOffMenuOpenedCullsOnTrackingLossAndRestores();
+    testS9NearBeamOrientationIndependent();
     return checksDone("xr_palette");
 }

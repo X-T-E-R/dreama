@@ -87,11 +87,11 @@ static inline int64_t nowNs(void) {
 #define XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME "XR_BD_controller_interaction"
 #endif
 
-// Beam, cursor dot, and Q8 near-ray beam (fading to 10% at tip) share one small swapchain
+// Beam, cursor dot, and Q8/S9 near-ray beam (Y-symmetric, +X hand->tip 10% fade) share one small swapchain
 #define PTR_TEX_W 64
 #define PTR_BEAM_H 256
 #define PTR_DOT_H 64
-#define PTR_NEAR_BEAM_H 256
+#define PTR_NEAR_BEAM_H 64
 #define PTR_NEAR_BEAM_Y (PTR_BEAM_H + PTR_DOT_H)
 #define PTR_TEX_H (PTR_BEAM_H + PTR_DOT_H + PTR_NEAR_BEAM_H)
 
@@ -1410,11 +1410,7 @@ typedef struct XrCtx {
     // depth3d G1: local-playback screen manipulation, continuous curvature & UI haptics
     int triggerScreenAdjustOn;
     ScreenInputState screenCtrl;
-    XrPosef adjustSnapPose;
-    float adjustSnapWidth;
-    float adjustSnapRadius;
-    float adjustSnapDistM;
-    int adjustSnapValid;
+    ScreenAdjustSnapshot adjustSnap;
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;
     Vec3 adjustDirVec;
@@ -1493,8 +1489,7 @@ typedef struct XrCtx {
         int debugHandRaise;
         int hasDebugHandPoke;
         int debugHandPoke;
-        int playbackStarted;
-        int markEdited;
+        PalettePlaybackMailbox paletteMailbox;
         int barOpen;
         int pinToggle;
         int close;

@@ -1148,12 +1148,38 @@ public class LocalPlayerXR extends Activity
         finish();
     }
 
+    enum NewIntentAction {
+        REJECT,
+        RELAUNCH,
+        ACCEPT
+    }
+
+    // S8: Pure classification for onNewIntent so awaitingAllFilesSettingsReturn is cleared ONLY
+    // when the incoming playback item is actually accepted (never on early returns / rejections).
+    static NewIntentAction classifyNewIntent(boolean hasPlayer, boolean hasRelaunch,
+                                             boolean castRejected, boolean incomingIsPlugin,
+                                             boolean hasDataUri, boolean currentIsPlugin) {
+        if (!hasPlayer || hasRelaunch || castRejected) {
+            return NewIntentAction.REJECT;
+        }
+        if (!incomingIsPlugin && !hasDataUri) {
+            return NewIntentAction.REJECT;
+        }
+        if (incomingIsPlugin != currentIsPlugin) {
+            return NewIntentAction.RELAUNCH;
+        }
+        return NewIntentAction.ACCEPT;
+    }
+
+    static boolean nextAwaitingAllFilesAfterNewIntent(boolean currentAwaiting,
+                                                      NewIntentAction action) {
+        return action == NewIntentAction.ACCEPT ? false : currentAwaiting;
+    }
+
     // A new film or cast while this is up plays here, in place of the last
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        // B11: Clear any stale All-Files-Access settings return latch when a new playback intent arrives.
-        awaitingAllFilesSettingsReturn = false;
         ExoPlayer p = player;
         if (p == null || relaunch != null) {
             return;
@@ -1168,19 +1194,26 @@ public class LocalPlayerXR extends Activity
             return;
         }
         boolean incomingIsPlugin = incomingPlugin != null;
-        if (!incomingIsPlugin && intent.getData() == null) {
+        boolean currentIsPlugin = PluginHostGuards.isPluginSource(sourceKind);
+        NewIntentAction action = classifyNewIntent(
+                true, false, false, incomingIsPlugin,
+                intent != null && intent.getData() != null, currentIsPlugin);
+        if (action == NewIntentAction.REJECT) {
             return;
         }
         saveProgress();
-        if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
+        if (currentIsPlugin && pluginSession != null) {
             pluginSession.reportStopFireAndForget(position(), duration());
         }
         // Switching between plugin and non-plugin mode requires rebuilding ExoPlayer's data source
-        if (incomingIsPlugin != PluginHostGuards.isPluginSource(sourceKind)) {
+        if (action == NewIntentAction.RELAUNCH) {
             relaunch = new Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             finish();
             return;
         }
+        // S8: Clear All-Files-Access settings return latch ONLY after the new item is accepted.
+        awaitingAllFilesSettingsReturn = nextAwaitingAllFilesAfterNewIntent(
+                awaitingAllFilesSettingsReturn, action);
         long old = castId;
         long next = intent.getLongExtra(EXTRA_CAST_ID, 0);
         if (old != next) {

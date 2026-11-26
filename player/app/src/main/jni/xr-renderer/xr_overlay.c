@@ -157,6 +157,16 @@ void overlayComputeDepthLayersPct(float contentPhiDeg, int floatAuto,
                                   float screenDistM, int position,
                                   int debugLiftInsideCap,
                                   OverlayDepthLayers* out) {
+    overlayComputeDepthLayersPctForViewer(contentPhiDeg, floatAuto, floatPct, spreadPct,
+                                          screenDistM, screenDistM, position,
+                                          debugLiftInsideCap, out);
+}
+
+void overlayComputeDepthLayersPctForViewer(float contentPhiDeg, int floatAuto,
+                                           float floatPct, float spreadPct,
+                                           float screenDistM, float viewerDistM,
+                                           int position, int debugLiftInsideCap,
+                                           OverlayDepthLayers* out) {
     if (out == NULL) {
         return;
     }
@@ -164,6 +174,21 @@ void overlayComputeDepthLayersPct(float contentPhiDeg, int floatAuto,
     float d = screenDistM > 0.25f ? screenDistM : 3.0f;
     float fMax = overlayMaxFloatPctAtDist(d);
     float maxPhi = overlayMaxPhiAtDistDeg(d);
+    // M1: Enforce the 1.50 m comfort floor and 1.5 deg vergence cap against the real viewer
+    // distance even when screenPlacedDistM is larger (e.g. viewer leaned forward toward screen).
+    if (viewerDistM > 0.0f) {
+        float vd = viewerDistM > 0.05f ? viewerDistM : 0.05f;
+        float viewerMaxPct = overlayMaxFloatPctAtDist(vd);
+        float maxSafePopM = vd * (viewerMaxPct * 0.01f);
+        float fMaxViewer = clampf((maxSafePopM / d) * 100.0f, 0.0f, 90.0f);
+        if (fMaxViewer < fMax) {
+            fMax = fMaxViewer;
+        }
+        float vMaxPhi = overlayMaxPhiAtDistDeg(vd);
+        if (vMaxPhi < maxPhi) {
+            maxPhi = vMaxPhi;
+        }
+    }
     out->maxFloatPct = fMax;
     out->maxPhiDeg = maxPhi;
 
@@ -608,6 +633,41 @@ int overlayShouldInitDanmakuGl(int wantEnabled, int outlineMode) {
     return wantEnabled ? 1 : 0;
 }
 
+static int selectAxisBucketWithHysteresis(int needed, int curAlloc,
+                                          const int* buckets, int count) {
+    int maxBucket = buckets[count - 1];
+    int raw = maxBucket;
+    for (int i = 0; i < count; i++) {
+        if (needed <= buckets[i]) {
+            raw = buckets[i];
+            break;
+        }
+    }
+    if (curAlloc <= 0) {
+        return raw;
+    }
+    // Grow immediately whenever needed exceeds current allocation so the viewport never clips.
+    if (raw > curAlloc) {
+        return raw;
+    }
+    if (raw == curAlloc) {
+        return curAlloc;
+    }
+    // S1: Apply ~5% shrink hysteresis so jitter near a bucket boundary never thrashes swapchains.
+    int chosen = curAlloc;
+    for (int i = 0; i < count; i++) {
+        if (buckets[i] >= curAlloc) {
+            break;
+        }
+        int shrinkThreshold = (int)(buckets[i] * 0.95f);
+        if (needed <= shrinkThreshold) {
+            chosen = buckets[i];
+            break;
+        }
+    }
+    return chosen;
+}
+
 int overlaySelectDanmakuSwapchainBucket(int neededW, int neededH,
                                         int curAllocW, int curAllocH,
                                         int dragging,
@@ -618,31 +678,103 @@ int overlaySelectDanmakuSwapchainBucket(int neededW, int neededH,
     int nw = neededW < 256 ? 256 : (neededW > DANMAKU_TEX_W ? DANMAKU_TEX_W : neededW);
     int nh = neededH < 64 ? 64 : (neededH > DANMAKU_TEX_H ? DANMAKU_TEX_H : neededH);
 
-    int bw = DANMAKU_TEX_W;
-    for (int i = 0; i < 4; i++) {
-        if (nw <= WIDTH_BUCKETS[i]) {
-            bw = WIDTH_BUCKETS[i];
-            break;
-        }
-    }
-    int bh = DANMAKU_TEX_H;
-    for (int i = 0; i < 3; i++) {
-        if (nh <= HEIGHT_BUCKETS[i]) {
-            bh = HEIGHT_BUCKETS[i];
-            break;
-        }
+    if (curAllocW > 0 && curAllocH > 0 && dragging) {
+        if (outAllocW != NULL) *outAllocW = curAllocW;
+        if (outAllocH != NULL) *outAllocH = curAllocH;
+        return 0;
     }
 
-    if (curAllocW > 0 && curAllocH > 0) {
-        if (dragging || (bw == curAllocW && bh == curAllocH)) {
-            if (outAllocW != NULL) *outAllocW = curAllocW;
-            if (outAllocH != NULL) *outAllocH = curAllocH;
-            return 0;
-        }
+    int bw = selectAxisBucketWithHysteresis(nw, curAllocW, WIDTH_BUCKETS, 4);
+    int bh = selectAxisBucketWithHysteresis(nh, curAllocH, HEIGHT_BUCKETS, 3);
+
+    if (curAllocW > 0 && curAllocH > 0 && bw == curAllocW && bh == curAllocH) {
+        if (outAllocW != NULL) *outAllocW = curAllocW;
+        if (outAllocH != NULL) *outAllocH = curAllocH;
+        return 0;
     }
     if (outAllocW != NULL) *outAllocW = bw;
     if (outAllocH != NULL) *outAllocH = bh;
     return 1;
+}
+
+int overlayIsDanmakuBucketDragActive(int dmZoneDragActive, int screenAdjustActive,
+                                     int screenGrabMode, int paletteSliderDragging,
+                                     int paletteHandRowDragging, int paletteStickRowHolding) {
+    return (dmZoneDragActive || screenAdjustActive || screenGrabMode != 0
+            || paletteSliderDragging || paletteHandRowDragging || paletteStickRowHolding)
+            ? 1 : 0;
+}
+
+void overlayDanmakuBucketInit(DanmakuBucketState* st) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+int overlayDanmakuBucketShouldResize(const DanmakuBucketState* st,
+                                     int neededW, int neededH, int dragging,
+                                     int* outTargetW, int* outTargetH) {
+    int curW = st != NULL ? st->curW : 0;
+    int curH = st != NULL ? st->curH : 0;
+    int tw = curW;
+    int th = curH;
+    int need = overlaySelectDanmakuSwapchainBucket(neededW, neededH, curW, curH, dragging,
+                                                   &tw, &th);
+    if (need && st != NULL && curW > 0 && curH > 0
+            && st->failedTargetW > 0 && st->failedTargetH > 0
+            && tw == st->failedTargetW && th == st->failedTargetH) {
+        // Do not thrash retrying a bucket that previously failed allocation during this session.
+        tw = curW;
+        th = curH;
+        need = 0;
+    }
+    if (outTargetW != NULL) *outTargetW = tw;
+    if (outTargetH != NULL) *outTargetH = th;
+    return need;
+}
+
+void overlayDanmakuBucketBeginResize(DanmakuBucketState* st, int targetW, int targetH) {
+    if (st == NULL) {
+        return;
+    }
+    if (st->curW > 0 && st->curH > 0) {
+        st->prevW = st->curW;
+        st->prevH = st->curH;
+        st->inResize = 1;
+        st->inFallback = 0;
+    }
+    st->curW = targetW;
+    st->curH = targetH;
+}
+
+void overlayDanmakuBucketOnAllocReady(DanmakuBucketState* st) {
+    if (st == NULL) {
+        return;
+    }
+    st->inResize = 0;
+    st->inFallback = 0;
+    st->prevW = 0;
+    st->prevH = 0;
+}
+
+int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st) {
+    if (st == NULL) {
+        return 0;
+    }
+    if (st->inResize && !st->inFallback && st->prevW > 0 && st->prevH > 0) {
+        st->failedTargetW = st->curW;
+        st->failedTargetH = st->curH;
+        st->curW = st->prevW;
+        st->curH = st->prevH;
+        st->inResize = 0;
+        st->inFallback = 1;
+        return 1;
+    }
+    st->glFailed = 1;
+    st->inResize = 0;
+    st->inFallback = 0;
+    return 0;
 }
 
 int overlayResolveSubmittedDanmakuEyes(int requestedEyes, int drawnEyes) {
@@ -654,7 +786,7 @@ int overlayResolveSubmittedDanmakuEyes(int requestedEyes, int drawnEyes) {
 
 void overlayPosFadeInit(DanmakuPosFadeState* st) {
     if (st == NULL) return;
-    st->fadingOut = 0;
+    memset(st, 0, sizeof(*st));
     st->alpha = 1.0f;
 }
 
@@ -668,6 +800,7 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
     // Seek/atlas clear or turning danmaku off aborts fade immediately
     if (clearAtlasPending || (hasPendingSnapshot && !pendingEnabled)) {
         st->fadingOut = 0;
+        st->effFadeActive = 0;
         st->alpha = 1.0f;
         return 1;
     }
@@ -675,6 +808,7 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
         if (hasPendingSnapshot && pendingEnabled && pendingPosition != currentPosition
                 && hasActiveItems) {
             st->fadingOut = 1;
+            st->effFadeActive = 0;
             st->alpha = 1.0f;
             if (dtSec > 0.0f) {
                 st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
@@ -686,7 +820,9 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
             }
             return 0;
         }
-        st->alpha = 1.0f;
+        if (!st->effFadeActive) {
+            st->alpha = 1.0f;
+        }
         return 1;
     }
     if (dtSec > 0.0f) {
@@ -698,6 +834,62 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
         return 1;
     }
     return 0;
+}
+
+void overlayPosFadeSyncEffective(DanmakuPosFadeState* st, int effectivePos) {
+    if (st == NULL) {
+        return;
+    }
+    st->hasCommittedEffPos = 1;
+    st->committedEffPos = effectivePos;
+    st->effFadeActive = 0;
+    if (!st->fadingOut) {
+        st->alpha = 1.0f;
+    }
+}
+
+int overlayPosFadeStepEffective(DanmakuPosFadeState* st,
+                                int resolvedEffectivePos, int hasActiveItems,
+                                int clearAtlasPending, int enabled, float dtSec) {
+    if (st == NULL) {
+        return 0;
+    }
+    if (st->fadingOut) {
+        // Manual position-switch fade is already driving alpha & holding the snapshot.
+        return 0;
+    }
+    if (clearAtlasPending || !enabled || !st->hasCommittedEffPos) {
+        st->hasCommittedEffPos = 1;
+        st->committedEffPos = resolvedEffectivePos;
+        st->effFadeActive = 0;
+        st->alpha = 1.0f;
+        return 0;
+    }
+    if (resolvedEffectivePos == st->committedEffPos) {
+        // Returned to committed position (e.g. user backed off resize mid-fade): cancel fade.
+        st->effFadeActive = 0;
+        st->alpha = 1.0f;
+        return 0;
+    }
+    if (!st->effFadeActive) {
+        if (!hasActiveItems) {
+            st->committedEffPos = resolvedEffectivePos;
+            st->alpha = 1.0f;
+            return 0;
+        }
+        st->effFadeActive = 1;
+        st->alpha = 1.0f;
+    }
+    if (dtSec > 0.0f) {
+        st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+    }
+    if (st->alpha <= 0.001f) {
+        st->effFadeActive = 0;
+        st->committedEffPos = resolvedEffectivePos;
+        st->alpha = 1.0f;
+        return 0;
+    }
+    return 1;
 }
 
 void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
@@ -906,9 +1098,11 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
     out->isViewerCylinder = (canCurve && out->widthDeg > S + OVERLAY_ZONE_CYL_THRESHOLD_DEG + 1e-3f)
             ? 1 : 0;
 
-    // B6b: Flat-quad fallback maps horizontal coordinates linearly by tan(angle) rather than angle,
-    // so picU0/picU1 must match tan(S/2)/tan(W/2) whenever the zone will render as a flat quad.
-    int isCylSurface = (out->isViewerCylinder || (canCurve && cfg->screenCurved)) ? 1 : 0;
+    // B6b/S7: Flat-quad fallback maps horizontal coordinates linearly by tan(angle) rather than angle,
+    // so picU0/picU1 must match tan(S/2)/tan(W/2) whenever the zone will render as a flat quad
+    // (including when screenCurved != 0 but screenRadius <= 0, matching Case 2 in surface builder).
+    int isCylSurface = (out->isViewerCylinder
+            || (canCurve && cfg->screenCurved && cfg->screenRadius > 1e-4f)) ? 1 : 0;
     if (out->picU0 < out->picU1 && !isCylSurface) {
         float tanHalfS = tanf(degToRad(S * 0.5f));
         float tanHalfW = tanf(degToRad(out->widthDeg * 0.5f));
@@ -1091,25 +1285,34 @@ float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
         return 0.0f;
     }
     float S = clampf(screenFovDeg, SCREEN_FOV_MIN_DEG, SCREEN_FOV_MAX_DEG);
-    float V = screenVFovDeg;
-    // A2: zoneBotElevDeg is measured relative to screen centre; picBot is -V/2.
-    float picBot = -V * 0.5f;
-    float barH = (1.0f - 2.0f * TRANSPORT_MARGIN_FRAC)
-            * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * S;
-    float marginDeg = TRANSPORT_MARGIN_FRAC * S;
-    float normalTopElev = picBot + marginDeg + barH;
-
-    // §6.13: bar top sits 1.3 deg below BELOW zone bottom, clamped so bar bottom >= -30 deg
-    float desiredTopElev = zoneBotElevDeg - OVERLAY_BAR_YIELD_GAP_DEG;
-    float minTopElev = OVERLAY_BAR_YIELD_MIN_BOT_DEG + barH;
-    if (desiredTopElev < minTopElev) {
-        desiredTopElev = minTopElev;
-    }
-    float dropDeg = normalTopElev - desiredTopElev;
-    if (dropDeg <= 0.0f) {
+    float V = clampf(screenVFovDeg, 1.0f, 170.0f);
+    // S6: Convert in tangent space matching addTransportLayer / screenCurvedStripYielded
+    // (screenHeight = 2*D*tan(V/2), screenWidth = 2*D*tan(S/2), y_bar = (normalTopFrac - yieldV)*H)
+    // so the actual angular gap between zone bottom and bar top stays 1.3 deg across all FOVs.
+    float tanHalfV = tanf(degToRad(V * 0.5f));
+    float twoTanHalfV = 2.0f * tanHalfV;
+    if (twoTanHalfV <= 1e-5f) {
         return 0.0f;
     }
-    return screenClampTransportYieldVFrac(dropDeg / V);
+    float aspectWOverH = tanf(degToRad(S * 0.5f)) / tanHalfV;
+    float marginFracH = TRANSPORT_MARGIN_FRAC * aspectWOverH;
+    float barHFracH = (1.0f - 2.0f * TRANSPORT_MARGIN_FRAC)
+            * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspectWOverH;
+    float normalTopFrac = -0.5f + marginFracH + barHFracH;
+
+    // §6.13: bar top sits 1.3 deg below BELOW zone bottom, clamped so bar bottom >= -30 deg
+    float desiredTopElev = clampf(zoneBotElevDeg - OVERLAY_BAR_YIELD_GAP_DEG, -85.0f, 85.0f);
+    float desiredTopFrac = tanf(degToRad(desiredTopElev)) / twoTanHalfV;
+    float minBotFrac = tanf(degToRad(OVERLAY_BAR_YIELD_MIN_BOT_DEG)) / twoTanHalfV;
+    float minTopFrac = minBotFrac + barHFracH;
+    if (desiredTopFrac < minTopFrac) {
+        desiredTopFrac = minTopFrac;
+    }
+    float yieldV = normalTopFrac - desiredTopFrac;
+    if (yieldV <= 0.0f) {
+        return 0.0f;
+    }
+    return screenClampTransportYieldVFrac(yieldV);
 }
 
 float overlayComputeToastDropDeg(int danmakuActive, int effectivePos,
@@ -1275,13 +1478,19 @@ int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
 }
 
 static int dmzoneWidthDetents(const OverlayDanmakuZoneLayout* layout, float screenFovDeg,
-                              float outDetents[3]) {
+                              float outDetents[4]) {
     float s = screenFovDeg;
     int n = 0;
     if (layout->effectivePos == DANMAKU_POS_CROSS) {
-        outDetents[n++] = s + 8.0f;
+        if (s + 8.0f < layout->maxWidthDeg - 0.5f) {
+            outDetents[n++] = s + 8.0f;
+        }
         if (s + 20.0f < layout->maxWidthDeg - 0.5f) {
             outDetents[n++] = s + 20.0f;
+        }
+        // S5 (§6.13): S+40 deg detent whenever within the effective width cap
+        if (s + 40.0f < layout->maxWidthDeg - 0.5f) {
+            outDetents[n++] = s + 40.0f;
         }
         outDetents[n++] = layout->maxWidthDeg;
     }
@@ -1554,7 +1763,7 @@ void overlayStepDanmakuZoneDrag(DanmakuZoneDragState* st,
                     if (st->hasLastDetent && fabsf(prevW - st->lastDetentWidthDeg) > 0.6f) {
                         st->hasLastDetent = 0;
                     }
-                    float detents[3];
+                    float detents[4];
                     int nDet = dmzoneWidthDetents(&in->layout, sFov, detents);
                     int crossed = 0;
                     float crossW = 0.0f;

@@ -491,10 +491,17 @@ class DanmakuSessionManager @JvmOverloads constructor(
         if (res.snapshotChanged || anyUploaded || forcePush) {
             val count = engine.packInstances(packedInstances)
             val s = engine.currentSettings
-            // B4 + B8 (§6.13): When danmaku is OFF, neither preview nor outline may appear or trigger GL init.
-            val outlineForNative = if (s.on) requestedOutlineMode else XrShared.DANMAKU_OUTLINE_NONE
-            val previewOrOutline = s.on && (engine.isPreviewActive || outlineForNative > XrShared.DANMAKU_OUTLINE_NONE)
-            val enabledForNative = !glUnavailable.get() && s.on && (hasActiveSource || previewOrOutline)
+            // B4 + B8 + S1 (§6.13): Kotlin owns policy (glUnavailable, settings.on, active source /
+            // preview / outline); native overlayShouldInitDanmakuGl enforces the render-thread guard
+            // (never initializes GL or renders outline when wantEnabled == 0).
+            val outlineForNative = if (s.on && !glUnavailable.get()) requestedOutlineMode else XrShared.DANMAKU_OUTLINE_NONE
+            val enabledForNative = shouldEnableNativeDanmaku(
+                glUnavailable = glUnavailable.get(),
+                danmakuOn = s.on,
+                hasActiveSource = hasActiveSource,
+                previewActive = engine.isPreviewActive,
+                outlineMode = outlineForNative,
+            )
             if (count > 0 && !firstItemLoggedForItem && !engine.isPreviewActive) {
                 firstItemLoggedForItem = true
                 lastZeroVisibleReason = null
@@ -564,11 +571,13 @@ class DanmakuSessionManager @JvmOverloads constructor(
 
     private fun scheduleNextTickIfNeeded() {
         if (closed.get() || glUnavailable.get() || tickScheduled) return
+        val sOn = engine.currentSettings.on
+        if (!sOn) return
         val hasPendingUploads = engine.activeItems.any { !it.rasterized }
         val previewOrOutline = engine.isPreviewActive || tabPreviewActive
             || SystemClock.elapsedRealtime() < previewUntilWallMs
             || requestedOutlineMode > XrShared.DANMAKU_OUTLINE_NONE
-        if (previewOrOutline || (hasActiveSource && engine.currentSettings.on
+        if (previewOrOutline || (hasActiveSource
             && (!engine.isPaused || engine.activeItems.isNotEmpty() || hasPendingUploads))
         ) {
             tickScheduled = true
@@ -611,5 +620,23 @@ class DanmakuSessionManager @JvmOverloads constructor(
         private const val TICK_INTERVAL_MS = 50L // 20 Hz worker tick; native GL interpolates at 72/90 Hz
         private const val MAX_SPAWNS_PER_TICK = 12
         private const val ZERO_VISIBLE_LOG_INTERVAL_MS = 10_000L
+
+        /**
+         * S1: Policy gate deciding whether native danmaku rendering & lazy GL init are enabled.
+         * Agrees with native `overlayShouldInitDanmakuGl(wantEnabled, outlineMode)`:
+         * - Kotlin decides whether danmaku is enabled (`!glUnavailable && danmakuOn && (hasActiveSource || previewActive || outline)`).
+         * - Native enforces the render-thread invariant (never initializes GL or draws outline when `wantEnabled == 0`).
+         */
+        @JvmStatic
+        fun shouldEnableNativeDanmaku(
+            glUnavailable: Boolean,
+            danmakuOn: Boolean,
+            hasActiveSource: Boolean,
+            previewActive: Boolean,
+            outlineMode: Int,
+        ): Boolean {
+            if (glUnavailable || !danmakuOn) return false
+            return hasActiveSource || previewActive || outlineMode > XrShared.DANMAKU_OUTLINE_NONE
+        }
     }
 }

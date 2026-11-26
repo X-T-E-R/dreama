@@ -1256,8 +1256,11 @@ class DanmakuEngineAndFetcherTest {
             windowIndex = 0,
         )
 
-        val first = engine.step(1_000L)
-        assertTrue("Preview must spawn when danmaku is on and nothing is on screen", engine.isPreviewActive)
+        // S3: Enter hysteresis during playback requires < 2 real items continuously for >= 1 s
+        engine.step(1_000L)
+        clock.advance(DanmakuEngine.PREVIEW_HYSTERESIS_MS)
+        val first = engine.step(2_000L)
+        assertTrue("Preview must spawn once < 2 live real items lasts >= 1 s", engine.isPreviewActive)
         assertTrue(first.newlySpawned.isNotEmpty())
         first.newlySpawned.forEach { it.rasterized = true }
 
@@ -1265,7 +1268,7 @@ class DanmakuEngineAndFetcherTest {
         // MUST NOT clear+respawn preview and MUST NOT set clockReset!
         for (i in 1..10) {
             clock.advance(100L)
-            val res = engine.step(1_000L + i * 100L)
+            val res = engine.step(2_000L + i * 100L)
             assertTrue("Preview must stay active without flapping on tick $i", engine.isPreviewActive)
             assertTrue("Preview must not respawn every tick (tick $i)", res.newlySpawned.isEmpty())
             assertFalse("clockReset must NOT fire every tick (tick $i)", res.clockReset)
@@ -1274,83 +1277,66 @@ class DanmakuEngineAndFetcherTest {
 
     @Test
     fun a2ZoneElevationLimitsRelativeToScreenCentreMatchC() {
-        val elevs = floatArrayOf(0.0f, 10.0f, 30.0f, -10.0f)
-        val vFov = 28.125f
+        // S10 A2: Load the exact same shared golden table verified by C (test_overlay.c)
+        val stream = javaClass.classLoader!!.getResourceAsStream("a2_zone_expected.csv")
+        assertNotNull("Shared a2_zone_expected.csv fixture must exist on test classpath", stream)
+        val lines = stream!!.bufferedReader().use { it.readLines() }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+        assertEquals(4, lines.size)
 
-        // CROSS HALF: identical track count & relative elevations regardless of screen tilt
-        val refCross = DanmakuDepthMath.resolveZoneLayout(
-            requestedPos = DanmakuPosition.CROSS,
-            screenFovDeg = 50.0f,
-            screenVFovDeg = vFov,
-            screenCenterElevDeg = 0.0f,
-            cylinderSupported = true,
-            roomOn = false,
-            roomMaxWidthDeg = 0.0f,
-            area = DanmakuArea.HALF,
-            fontDeg = 1.4f,
-            requestedOverhangDeg = 10.0f,
-            requestedGapDeg = 1.0f,
-            requestedRows = 3,
-        )
-        assertTrue(refCross.trackCount >= 7)
-        for (elev in elevs) {
-            val lay = DanmakuDepthMath.resolveZoneLayout(
-                requestedPos = DanmakuPosition.CROSS,
-                screenFovDeg = 50.0f,
-                screenVFovDeg = vFov,
-                screenCenterElevDeg = elev,
-                cylinderSupported = true,
-                roomOn = false,
-                roomMaxWidthDeg = 0.0f,
-                area = DanmakuArea.HALF,
-                fontDeg = 1.4f,
-                requestedOverhangDeg = 10.0f,
-                requestedGapDeg = 1.0f,
-                requestedRows = 3,
-            )
-            assertEquals("CROSS trackCount must match at elev=$elev", refCross.trackCount, lay.trackCount)
-            assertEquals(refCross.topElevDeg, lay.topElevDeg, 1e-3f)
-            assertEquals(refCross.botElevDeg, lay.botElevDeg, 1e-3f)
-            assertEquals(refCross.clampMask, lay.clampMask)
+        val elevs = floatArrayOf(0.0f, 10.0f, 30.0f, -10.0f)
+        fun posFromCode(code: Int): DanmakuPosition = when (code) {
+            1 -> DanmakuPosition.ABOVE
+            2 -> DanmakuPosition.BELOW
+            3 -> DanmakuPosition.INSIDE
+            else -> DanmakuPosition.CROSS
+        }
+        fun areaFromCode(code: Int): DanmakuArea = when (code) {
+            0 -> DanmakuArea.FULL
+            2 -> DanmakuArea.QUARTER
+            else -> DanmakuArea.HALF
         }
 
-        // ABOVE & BELOW 3 rows: identical rows & zero false clamp across all tilts
-        for (pos in listOf(DanmakuPosition.ABOVE, DanmakuPosition.BELOW)) {
-            val ref = DanmakuDepthMath.resolveZoneLayout(
-                requestedPos = pos,
-                screenFovDeg = 50.0f,
-                screenVFovDeg = vFov,
-                screenCenterElevDeg = 0.0f,
-                cylinderSupported = true,
-                roomOn = false,
-                roomMaxWidthDeg = 0.0f,
-                area = DanmakuArea.HALF,
-                fontDeg = 1.4f,
-                requestedOverhangDeg = 4.0f,
-                requestedGapDeg = 1.0f,
-                requestedRows = 3,
-            )
-            assertEquals(pos, ref.effectivePos)
-            assertEquals(3, ref.rows)
+        for (line in lines) {
+            val cols = line.split(",")
+            assertEquals(14, cols.size)
+            val pos = posFromCode(cols[0].toInt())
+            val s = cols[1].toFloat()
+            val v = cols[2].toFloat()
+            val area = areaFromCode(cols[3].toInt())
+            val font = cols[4].toFloat()
+            val reqOvh = cols[5].toFloat()
+            val reqGap = cols[6].toFloat()
+            val reqRows = cols[7].toInt()
+            val expEffPos = posFromCode(cols[8].toInt())
+            val expTop = cols[9].toFloat()
+            val expBot = cols[10].toFloat()
+            val expTracks = cols[11].toInt()
+            val expWidth = cols[12].toFloat()
+            val expClamp = cols[13].toInt()
+
             for (elev in elevs) {
                 val lay = DanmakuDepthMath.resolveZoneLayout(
                     requestedPos = pos,
-                    screenFovDeg = 50.0f,
-                    screenVFovDeg = vFov,
+                    screenFovDeg = s,
+                    screenVFovDeg = v,
                     screenCenterElevDeg = elev,
                     cylinderSupported = true,
                     roomOn = false,
                     roomMaxWidthDeg = 0.0f,
-                    area = DanmakuArea.HALF,
-                    fontDeg = 1.4f,
-                    requestedOverhangDeg = 4.0f,
-                    requestedGapDeg = 1.0f,
-                    requestedRows = 3,
+                    area = area,
+                    fontDeg = font,
+                    requestedOverhangDeg = reqOvh,
+                    requestedGapDeg = reqGap,
+                    requestedRows = reqRows,
                 )
-                assertEquals("$pos effectivePos must not fallback at elev=$elev", pos, lay.effectivePos)
-                assertEquals("$pos rows must stay 3 at elev=$elev", 3, lay.rows)
-                assertEquals(ref.topElevDeg, lay.topElevDeg, 1e-3f)
-                assertEquals(ref.botElevDeg, lay.botElevDeg, 1e-3f)
+                assertEquals("pos=$pos elev=$elev effectivePos", expEffPos, lay.effectivePos)
+                assertEquals("pos=$pos elev=$elev topElevDeg", expTop, lay.topElevDeg, 1e-3f)
+                assertEquals("pos=$pos elev=$elev botElevDeg", expBot, lay.botElevDeg, 1e-3f)
+                assertEquals("pos=$pos elev=$elev trackCount", expTracks, lay.trackCount)
+                assertEquals("pos=$pos elev=$elev widthDeg", expWidth, lay.widthDeg, 1e-3f)
+                assertEquals("pos=$pos elev=$elev clampMask", expClamp, lay.clampMask)
             }
         }
     }
@@ -1421,11 +1407,12 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(setOf(DanmakuLayerBand.FAR, DanmakuLayerBand.MID, DanmakuLayerBand.NEAR), bandsSeen)
             for (it in engine.activeItems) {
                 val xAtTarget = it.xNormAt(engine.currentTimelineRealMs)
+                // S10 B1: Tight <= 0.005f tolerance so 1.0x speed discriminates per-band lead times cleanly
                 assertEquals(
                     "Band ${it.layerBand} at speed $speed must hit picture right edge at targetMs",
                     picRightNorm,
                     xAtTarget,
-                    0.015f,
+                    0.004f,
                 )
             }
         }
@@ -1480,29 +1467,35 @@ class DanmakuEngineAndFetcherTest {
         assertFalse("Preview MUST NOT appear when danmaku is OFF", engine.isPreviewActive)
         assertTrue(engine.activeItems.isEmpty())
 
-        // Turn danmaku ON with 1 live real item -> preview MUST show alongside it (< 2 live items)!
+        // Turn danmaku ON with 1 live real item -> after 1 s hysteresis preview shows alongside it (< 2 live)!
         engine.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.INSIDE))
         engine.ingestWindowItems(
             listOf(
                 DanmakuRawItem(1L, 1_100L, "真实1", windowIndex = 0),
-                DanmakuRawItem(2L, 1_500L, "真实2", windowIndex = 0),
+                DanmakuRawItem(2L, 2_500L, "真实2", windowIndex = 0),
             ),
             windowIndex = 0,
         )
         clock.advance(100L)
-        engine.step(1_100L) // 1 real item live -> < 2 -> preview active AND real item preserved!
+        engine.step(1_100L) // 1 real item live -> timer starts
         assertEquals(1, engine.activeItems.count { !it.isPreview })
-        assertTrue("Preview must show when fewer than 2 live real items", engine.isPreviewActive)
+        clock.advance(DanmakuEngine.PREVIEW_HYSTERESIS_MS)
+        engine.step(2_100L) // < 2 for >= 1 s -> preview active AND real item preserved!
+        assertEquals(1, engine.activeItems.count { !it.isPreview })
+        assertTrue("Preview must show when fewer than 2 live real items for >= 1 s", engine.isPreviewActive)
 
         clock.advance(400L)
-        engine.step(1_500L) // 2nd real item spawns -> liveRealCount == 2 -> preview exits cleanly!
+        engine.step(2_500L) // 2nd real item spawns -> liveRealCount == 2 -> high timer starts
         assertEquals(2, engine.activeItems.count { !it.isPreview })
-        assertFalse("Preview must exit once 2 live real items are on screen while playing", engine.isPreviewActive)
+        clock.advance(DanmakuEngine.PREVIEW_HYSTERESIS_MS)
+        engine.step(3_500L) // >= 2 for >= 1 s -> preview exits cleanly!
+        assertEquals(2, engine.activeItems.count { !it.isPreview })
+        assertFalse("Preview must exit once >= 2 live real items holds for >= 1 s", engine.isPreviewActive)
 
-        // Pausing with >= 2 live real items brings preview back while preserving frozen real items!
+        // Pausing with >= 2 live real items brings preview back immediately while preserving frozen real items!
         engine.setPaused(true)
         clock.advance(100L)
-        engine.step(1_500L)
+        engine.step(3_500L)
         assertTrue("Preview must show when paused", engine.isPreviewActive)
         assertEquals("Paused real items must remain intact", 2, engine.activeItems.count { !it.isPreview })
 
@@ -1553,5 +1546,157 @@ class DanmakuEngineAndFetcherTest {
             e12.step(t)
         }
         assertTrue(e12.activeItems.any { it.displayText == "后面弹幕" })
+    }
+
+    @Test
+    fun s1KotlinNativeDanmakuGlGateAgreement() {
+        // S1: Kotlin policy gate agrees with native overlayShouldInitDanmakuGl:
+        // OFF or glUnavailable -> ALWAYS false (even with preview or outline active!)
+        assertFalse(
+            DanmakuSessionManager.shouldEnableNativeDanmaku(
+                glUnavailable = false, danmakuOn = false, hasActiveSource = true,
+                previewActive = true, outlineMode = XrShared.DANMAKU_OUTLINE_GRAB,
+            ),
+        )
+        assertFalse(
+            DanmakuSessionManager.shouldEnableNativeDanmaku(
+                glUnavailable = true, danmakuOn = true, hasActiveSource = true,
+                previewActive = true, outlineMode = XrShared.DANMAKU_OUTLINE_GRAB,
+            ),
+        )
+        // ON with no source, no preview, no outline -> false (zero GL allocation!)
+        assertFalse(
+            DanmakuSessionManager.shouldEnableNativeDanmaku(
+                glUnavailable = false, danmakuOn = true, hasActiveSource = false,
+                previewActive = false, outlineMode = XrShared.DANMAKU_OUTLINE_NONE,
+            ),
+        )
+        // ON with source OR preview OR outline -> true!
+        assertTrue(
+            DanmakuSessionManager.shouldEnableNativeDanmaku(
+                glUnavailable = false, danmakuOn = true, hasActiveSource = true,
+                previewActive = false, outlineMode = XrShared.DANMAKU_OUTLINE_NONE,
+            ),
+        )
+        assertTrue(
+            DanmakuSessionManager.shouldEnableNativeDanmaku(
+                glUnavailable = false, danmakuOn = true, hasActiveSource = false,
+                previewActive = true, outlineMode = XrShared.DANMAKU_OUTLINE_NONE,
+            ),
+        )
+        assertTrue(
+            DanmakuSessionManager.shouldEnableNativeDanmaku(
+                glUnavailable = false, danmakuOn = true, hasActiveSource = false,
+                previewActive = false, outlineMode = XrShared.DANMAKU_OUTLINE_IDLE,
+            ),
+        )
+    }
+
+    @Test
+    fun s2PreviewAndRealCommentsNeverShareLanes() {
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        engine.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.INSIDE))
+        engine.setPaused(false)
+        engine.setPreviewRequested(true)
+
+        // Enter preview after 1 s with no live comments: 3 SCROLL (tracks 0,1,2) + 1 gold TOP (track 0)
+        engine.step(1_000L)
+        clock.advance(DanmakuEngine.PREVIEW_HYSTERESIS_MS)
+        val entered = engine.step(2_000L)
+        entered.newlySpawned.forEach { it.rasterized = true }
+        assertTrue(engine.isPreviewActive)
+        assertEquals(3, engine.activeItems.count { it.isPreview && it.mode == DanmakuMode.SCROLL })
+        assertEquals(1, engine.activeItems.count { it.isPreview && it.mode == DanmakuMode.TOP && it.trackIndex == 0 })
+
+        // Ingest 1 real SCROLL (will claim track 0) and 1 real TOP (will claim TOP track 0)
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(10L, 2_200L, "real-scroll-0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(11L, 2_200L, "real-top-0", mode = DanmakuMode.TOP, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        clock.advance(200L)
+        val afterReal = engine.step(2_200L)
+        afterReal.newlySpawned.forEach { it.rasterized = true }
+
+        // Real SCROLL on track 0 evicted preview SCROLL on track 0; real TOP evicted gold TOP preview!
+        assertTrue(engine.activeItems.any { !it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == 0 })
+        assertFalse(
+            "Preview SCROLL on track 0 must be evicted when real comment claims track 0",
+            engine.activeItems.any { it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == 0 },
+        )
+        assertTrue(engine.activeItems.any { !it.isPreview && it.mode == DanmakuMode.TOP && it.trackIndex == 0 })
+        assertFalse(
+            "Gold TOP preview on track 0 must be evicted when first real TOP comment spawns",
+            engine.activeItems.any { it.isPreview && it.mode == DanmakuMode.TOP && it.trackIndex == 0 },
+        )
+        // Unoccupied preview lanes (SCROLL tracks 1 & 2) remain alive undisturbed!
+        assertEquals(2, engine.activeItems.count { it.isPreview && it.mode == DanmakuMode.SCROLL })
+
+        // Pausing & requesting preview must NOT spawn preview into lanes already occupied by real items!
+        engine.setPaused(true)
+        clock.advance(100L)
+        engine.step(2_200L)
+        assertFalse(engine.activeItems.any { it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == 0 })
+        assertFalse(engine.activeItems.any { it.isPreview && it.mode == DanmakuMode.TOP && it.trackIndex == 0 })
+    }
+
+    @Test
+    fun s3PreviewHysteresisAroundTwoLiveItemsAndNoRespawnAlive() {
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        engine.updateSettings(DanmakuSettings(on = true, position = DanmakuPosition.INSIDE))
+        engine.setPaused(false)
+        engine.setPreviewRequested(true)
+
+        // 1. Must NOT enter preview before < 2 holds for >= 1 s
+        engine.step(1_000L)
+        assertFalse("Must not enter preview at t=0", engine.isPreviewActive)
+        clock.advance(500L)
+        engine.step(1_500L)
+        assertFalse("Must not enter preview at t=500ms", engine.isPreviewActive)
+        clock.advance(450L)
+        engine.step(1_950L)
+        assertFalse("Must not enter preview at t=950ms", engine.isPreviewActive)
+        clock.advance(50L)
+        val enterRes = engine.step(2_000L)
+        assertTrue("Must enter preview at t=1000ms", engine.isPreviewActive)
+        enterRes.newlySpawned.forEach { it.rasterized = true }
+        val alivePreviewIdsByLane = engine.activeItems
+            .filter { it.isPreview }
+            .associate { Pair(it.mode, it.trackIndex) to it.runtimeId }
+        assertEquals(4, alivePreviewIdsByLane.size)
+
+        // 2. Spawn 2 real comments (tracks 0 & 1 -> S2 evicts previews on tracks 0 & 1; track 2 & TOP stay alive)
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 2_100L, "r1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(2L, 2_100L, "r2", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        clock.advance(100L)
+        engine.step(2_100L).newlySpawned.forEach { it.rasterized = true }
+        assertEquals(2, engine.activeItems.count { !it.isPreview })
+        assertTrue("Remaining preview lanes stay active during < 1 s leave hysteresis", engine.isPreviewActive)
+
+        // 3. At +900 ms with >= 2 real items -> still inside leave hysteresis; alive previews untouched!
+        clock.advance(900L)
+        val midRes = engine.step(3_000L)
+        assertTrue("Must not leave preview at 900 ms (< 1 s)", engine.isPreviewActive)
+        assertTrue("Alive previews must not respawn or re-rasterize", midRes.newlySpawned.none { it.isPreview })
+        val track2Item = engine.activeItems.first { it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == 2 }
+        assertEquals(alivePreviewIdsByLane[Pair(DanmakuMode.SCROLL, 2)], track2Item.runtimeId)
+        assertTrue(track2Item.rasterized)
+
+        // 4. At +1000 ms continuously >= 2 real items -> remaining previews leave cleanly!
+        clock.advance(100L)
+        engine.step(3_100L)
+        assertFalse("Preview must leave once >= 2 holds for >= 1 s", engine.isPreviewActive)
+        assertTrue(engine.activeItems.none { it.isPreview })
     }
 }

@@ -209,6 +209,42 @@ void paletteClassifyLocationFlags(uint64_t locationFlags, int* outValid, int* ou
     if (outTracked != NULL) *outTracked = tracked;
 }
 
+void paletteTrackingLatchReset(PaletteTrackingLatch* latch) {
+    if (latch == NULL) {
+        return;
+    }
+    memset(latch, 0, sizeof(*latch));
+}
+
+int paletteClassifyLocationFlagsForHand(PaletteTrackingLatch* latch, int hand,
+                                        uint64_t locationFlags, int* outValid, int* outTracked) {
+    int rawValid = 0;
+    int rawTracked = 0;
+    paletteClassifyLocationFlags(locationFlags, &rawValid, &rawTracked);
+    if (latch == NULL || hand < 0 || hand > 1) {
+        if (outValid != NULL) *outValid = rawValid;
+        if (outTracked != NULL) *outTracked = rawTracked;
+        return PALETTE_TRACK_MODE_NONE;
+    }
+    if (rawTracked) {
+        latch->trackedSeen[hand] = 1;
+    }
+    int effTracked = latch->trackedSeen[hand] ? rawTracked : rawValid;
+    if (outValid != NULL) *outValid = rawValid;
+    if (outTracked != NULL) *outTracked = effTracked;
+    if (!rawValid) {
+        return PALETTE_TRACK_MODE_NONE;
+    }
+    int mode = latch->trackedSeen[hand]
+            ? PALETTE_TRACK_MODE_TRACKED_BIT
+            : PALETTE_TRACK_MODE_VALID_ONLY;
+    if (latch->modeLogged[hand] != mode) {
+        latch->modeLogged[hand] = mode;
+        return mode;
+    }
+    return PALETTE_TRACK_MODE_NONE;
+}
+
 int paletteIsHandLogicallyShown(const PaletteState* st) {
     if (st == NULL) {
         return 0;
@@ -222,6 +258,91 @@ float paletteNearBeamAlongAlpha(float along01) {
     float originFade = a < 0.08f ? (a / 0.08f) : 1.0f;
     float tipFade = 1.0f - (1.0f - PALETTE_NEAR_BEAM_TIP_ALPHA) * a;
     return originFade * tipFade;
+}
+
+void paletteFillNearBeamStripRgba(unsigned char* outRgba, int width, int height) {
+    if (outRgba == NULL || width <= 0 || height <= 0) {
+        return;
+    }
+    const float halfH = (float)height * 0.5f;
+    for (int y = 0; y < height; y++) {
+        // Strictly Y-symmetric Gaussian cross-section: pixel(x, y) == pixel(x, height - 1 - y)
+        float r = fabsf(((float)y + 0.5f) - halfH) / halfH;
+        float t = r * 3.2f;
+        float crossFade = expf(-t * t);
+        for (int x = 0; x < width; x++) {
+            // Hand-to-tip longitudinal fade strictly along +X (x=0 -> -width/2 hand, x=W-1 -> +width/2 tip)
+            float along = ((float)x + 0.5f) / (float)width;
+            float a = crossFade * paletteNearBeamAlongAlpha(along);
+            unsigned char lit = (unsigned char)(a * 255.0f + 0.5f);
+            unsigned char* p = outRgba + ((y * width) + x) * 4;
+            p[0] = lit;
+            p[1] = lit;
+            p[2] = lit;
+            p[3] = lit;
+        }
+    }
+}
+
+void paletteBuildNearBeamQuad(Vec3 start, Vec3 end, Vec3 head, float beamWidth,
+                              XrPosef* outPose, float* outQuadW, float* outQuadH) {
+    Vec3 along = vecSub(end, start);
+    float length = vecLen(along);
+    Vec3 mid = { (start.x + end.x) * 0.5f, (start.y + end.y) * 0.5f, (start.z + end.z) * 0.5f };
+    Vec3 quadX = length > 1e-6f ? vecNorm(along) : (Vec3){ 1.0f, 0.0f, 0.0f };
+    Vec3 toHead = vecNorm(vecSub(head, mid));
+    Vec3 quadY = vecCross(toHead, quadX);
+    if (vecLen(quadY) < 0.15f) {
+        Vec3 up = { 0.0f, 1.0f, 0.0f };
+        quadY = vecCross(up, quadX);
+        if (vecLen(quadY) < 0.15f) {
+            Vec3 side = { 1.0f, 0.0f, 0.0f };
+            quadY = vecCross(side, quadX);
+        }
+    }
+    quadY = vecNorm(quadY);
+    Vec3 quadZ = vecCross(quadX, quadY);
+    if (outPose != NULL) {
+        outPose->orientation = quatFromBasis(quadX, quadY, quadZ);
+        outPose->position.x = mid.x;
+        outPose->position.y = mid.y;
+        outPose->position.z = mid.z;
+    }
+    if (outQuadW != NULL) {
+        *outQuadW = length;
+    }
+    if (outQuadH != NULL) {
+        *outQuadH = beamWidth;
+    }
+}
+
+void paletteMailboxPostPlaybackStart(PalettePlaybackMailbox* mb) {
+    if (mb != NULL) {
+        mb->playbackStarted = 1;
+    }
+}
+
+void paletteMailboxPostMarkEdited(PalettePlaybackMailbox* mb) {
+    if (mb != NULL) {
+        mb->markEdited = 1;
+    }
+}
+
+int paletteMailboxDrain(PalettePlaybackMailbox* mb, PaletteState* st, int64_t nowNs) {
+    if (mb == NULL || st == NULL) {
+        return 0;
+    }
+    int appliedCooldown = 0;
+    if (mb->playbackStarted) {
+        mb->playbackStarted = 0;
+        paletteOnPlaybackStartOrRecenter(st, nowNs);
+        appliedCooldown = 1;
+    }
+    if (mb->markEdited) {
+        mb->markEdited = 0;
+        paletteMarkEdited(st, nowNs);
+    }
+    return appliedCooldown;
 }
 
 int paletteMountHand(const PaletteState* st) {
@@ -647,9 +768,13 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
 
     // Case 1: Hand-mounted palette is currently OPEN -> evaluate tracking loss & EXIT conditions
     if (st->open && !st->pinned) {
-        // P3 + P4: Check tracking loss FIRST in EVERY shown state (slider drag, ANIM_TO_HAND,
-        // shownByRaise==0, and shownByRaise==1)! Freeze for 300 ms normally, or up to 2 s during
-        // an active slider drag until trigger release or tracking recovery.
+        // M4: Only raise-shown palettes (raise-to-show ON and shownByRaise or flying back to hand)
+        // close through paletteClose on tracking loss / exit dwell. When raise-to-show is OFF or
+        // the palette was opened via ≡ menu (shownByRaise == 0), keep st->open == 1 so
+        // paletteStepPoseAndFade freezes for 300 ms / 2 s, hides (culls), and restores immediately
+        // when tracking returns without needing raise dwell.
+        int raiseDriven = (st->raiseToShowEnabled
+                && (st->shownByRaise || st->animMode == PALETTE_ANIM_TO_HAND)) ? 1 : 0;
         if (!gripTracked) {
             if (st->trackLostSinceNs == 0) {
                 st->trackLostSinceNs = now;
@@ -658,11 +783,15 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
             int64_t freezeLimit = in->sliderDragging
                     ? PALETTE_DRAG_TRACK_LOSS_CAP_NS
                     : PALETTE_RAISE_TRACK_LOSS_FREEZE_NS;
-            if (now - st->trackLostSinceNs >= freezeLimit) {
+            if (raiseDriven && (now - st->trackLostSinceNs >= freezeLimit)) {
                 paletteClose(st, now);
                 st->shownByRaise = 0;
                 st->raiseExitTracking = 0;
             }
+            return 0;
+        }
+        if (!raiseDriven) {
+            st->raiseExitTracking = 0;
             return 0;
         }
         if (st->animMode == PALETTE_ANIM_TO_HAND) {
@@ -1123,9 +1252,10 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
             float baseGazeDeg = paletteGazeAngleDeg(basePose, headPose);
             if (st->animMode == PALETTE_ANIM_TO_HAND) {
                 float frac = (float)(nowNs - st->animStartNs) / (float)PALETTE_FLY_NS;
-                // §6.3: if hand is lowered while flying back, fade out during the fly
-                if (baseNormDeg > PALETTE_RAISE_NORM_EXIT_DEG
-                        || baseGazeDeg > PALETTE_RAISE_GAZE_EXIT_DEG) {
+                // §6.3: if hand is lowered while flying back (when raise-to-show is ON), fade out during the fly
+                if (st->raiseToShowEnabled
+                        && (baseNormDeg > PALETTE_RAISE_NORM_EXIT_DEG
+                            || baseGazeDeg > PALETTE_RAISE_GAZE_EXIT_DEG)) {
                     fadingWhileFlying = 1;
                 }
                 if (frac >= 1.0f) {
@@ -1136,9 +1266,10 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
                         st->shownByRaise = 0;
                     }
                     else {
-                        // Q1: Flying back onto a raised hand enters raise-shown state directly
-                        // (400/1000 ms hysteresis & tracking-loss freeze, zero 50-deg flicker!).
-                        st->shownByRaise = 1;
+                        // Q1/M4: Flying back onto a raised hand enters raise-shown state only when
+                        // raise-to-show is enabled; when raise-to-show is OFF stay non-raise so
+                        // tracking loss culls and restores instead of permanently closing.
+                        st->shownByRaise = st->raiseToShowEnabled ? 1 : 0;
                         st->raiseExitTracking = 0;
                     }
                 }
@@ -1150,10 +1281,10 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
                 st->currentPose = handTarget;
             }
             st->poseValid = 1;
-            // Hand-mounted angle cull (for direct non-raise callers or immediate cull > 50 deg
-            // on uncorrected normal; when shownByRaise is active, paletteRaiseStep governs the
-            // 400 ms / 1000 ms hysteresis dwell before closing!).
-            if (!st->shownByRaise && st->animMode == PALETTE_ANIM_NONE
+            // Hand-mounted angle cull (for direct non-raise callers or when raise-to-show is OFF;
+            // when raise-to-show & shownByRaise are active, paletteRaiseStep governs exit dwell).
+            if ((!st->shownByRaise || !st->raiseToShowEnabled)
+                    && st->animMode == PALETTE_ANIM_NONE
                     && baseNormDeg > PALETTE_CULL_ANGLE_DEG) {
                 culledByAngle = 1;
             }

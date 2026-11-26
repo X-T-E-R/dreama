@@ -392,6 +392,29 @@ int screenTransportBarHitYielded(float u, float v, float videoAspect, float yiel
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
 
+// Move-bar GRAB_MOVE step & finish (M1): updates screenPose (gaze-carry or rigid-attach
+// facing viewer while keeping grabPitch/grabRoll) AND refreshes screenPlacedDistM from
+// placedRefPos every move frame and on release so danmaku & shadow distance never go stale.
+void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                        Vec3 carry, float grabScale, Vec3 headPos, Vec3 placedRefPos,
+                        float grabPitch, float grabRoll,
+                        XrPosef* ioScreenPose, float* ioPlacedDistM);
+void screenGrabMoveFinish(XrPosef screenPose, Vec3 placedRefPos, float* ioPlacedDistM);
+
+// Screen-adjust rollback snapshot shared by B-undo and focus-loss releaseInput (M2)
+typedef struct {
+    int valid;
+    XrPosef pose;
+    float width;
+    float radius;
+    float placedDistM;
+} ScreenAdjustSnapshot;
+
+void screenAdjustSnapshotCapture(ScreenAdjustSnapshot* snap, XrPosef pose,
+                                 float width, float radius, float placedDistM);
+int screenAdjustSnapshotRestore(ScreenAdjustSnapshot* snap, XrPosef* outPose,
+                                float* outWidth, float* outRadius, float* outPlacedDistM);
+
 // ---- Shared xr_layers.c visibility predicates & §6.5 layer budget ----
 
 int screenShowTransportLayer(int localMedia, int screenAdjustActive,

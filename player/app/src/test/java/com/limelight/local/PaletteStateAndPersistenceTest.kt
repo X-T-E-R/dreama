@@ -9,6 +9,7 @@ import com.limelight.local.stream.PaletteHand
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.preferences.PreferenceConfiguration
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -942,13 +943,14 @@ class PaletteStateAndPersistenceTest {
         )
         assertTrue(c.showDanmakuBelowFallbackBanner)
 
-        // Syncing / applying direct drag while FALLBACK_ABOVE is active MUST NOT overwrite dmBelowGapDeg or dmBelowRows!
+        // Syncing / applying direct drag while native reports FALLBACK_ABOVE MUST NOT overwrite dmBelowGapDeg or dmBelowRows!
         c.syncDirectZoneDrag(
             active = true,
             axis = XrShared.DMZONE_AXIS_GAP,
             overhangDeg = 6f,
             gapDeg = 4.0f,
             rows = 5,
+            clampMask = XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE,
         )
         assertEquals(1.5f, c.global.dmBelowGapDeg, 1e-4f)
         assertEquals(3, c.global.dmBelowRows)
@@ -957,10 +959,22 @@ class PaletteStateAndPersistenceTest {
             overhangDeg = 6f,
             gapDeg = 4.5f,
             rows = 5,
+            clampMask = XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE,
         )
         assertEquals(1.5f, c.global.dmBelowGapDeg, 1e-4f)
         assertEquals(3, c.global.dmBelowRows)
         assertEquals(6f, c.global.dmBelowOverhangDeg, 1e-4f)
+
+        // S7: Kotlin relies strictly on native clampMask (does NOT re-derive fallback from local FOV):
+        // when native reports clampMask = 0, gap/rows updates are accepted even if Kotlin's FOV is 80 deg.
+        c.applyDirectZoneResult(
+            overhangDeg = 6f,
+            gapDeg = 2.5f,
+            rows = 4,
+            clampMask = 0,
+        )
+        assertEquals(2.5f, c.global.dmBelowGapDeg, 1e-4f)
+        assertEquals(4, c.global.dmBelowRows)
     }
 
     @Test
@@ -1028,5 +1042,144 @@ class PaletteStateAndPersistenceTest {
                 XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE,
             ),
         )
+    }
+
+    @Test
+    fun s4WidthCapLimitHapticFiresOnceWhileHeld() {
+        // S=40, CROSS, cylinderSupported=false -> maxW=60 (maxE=10), saved overhang=20 (> cap!)
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 40f,
+                danmakuOn = true,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.CROSS,
+                dmCrossOverhangDeg = 20f,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = false,
+        )
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c.stepPage(-1) // Danmaku Page 1 (Row 0 = width slider)
+
+        val row0CenterY = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 0.5f
+        val sliderRightX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W - 2).toFloat()
+        val sliderMidX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W * 0.5f)
+
+        // Frame 1: click at cap -> fires LIMIT haptic ONCE and preserves saved overhang 20 deg
+        val r1 = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderRightX, hoverY = row0CenterY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, r1.hapticKind)
+        assertEquals(20f, c.global.dmCrossOverhangDeg, 1e-4f)
+
+        // Frames 2..5: held at cap (clickState == 2) -> MUST NOT repeat LIMIT haptic!
+        for (i in 2..5) {
+            val rHeld = c.processFrameInput(
+                open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+                hoverX = sliderRightX, hoverY = row0CenterY, clickState = 2,
+                rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+            )
+            assertEquals("Frame $i held at cap must not repeat LIMIT haptic", XrShared.PALETTE_HAPTIC_NONE, rHeld.hapticKind)
+            assertEquals(20f, c.global.dmCrossOverhangDeg, 1e-4f)
+        }
+
+        // Release (clickState == 0) re-arms; fresh click at cap fires LIMIT once again!
+        c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderRightX, hoverY = row0CenterY, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        val rAgain = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderRightX, hoverY = row0CenterY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, rAgain.hapticKind)
+
+        // Dragging below cap clears latch and writes the new smaller overhang cleanly
+        val rDown = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderMidX, hoverY = row0CenterY, clickState = 2,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(rDown.changed)
+        assertTrue(c.global.dmCrossOverhangDeg < 10f)
+    }
+
+    @Test
+    fun s5DrawnWidthReadoutBarTicksAndSPlus40DetentHaptic() {
+        // 1. When saved width (90 deg) exceeds cylinder-off cap (60 deg), readout bar & ticks use
+        //    exported drawn width (60 deg) and effective min/max ([58..60] deg), NOT saved 90 deg!
+        val cappedBar = com.limelight.binding.video.ScreenReadout.computeDanmakuZoneReadoutBar(
+            XrShared.DMZONE_AXIS_WIDTH,
+            60.0f, // drawn width from native lastLayout.widthDeg
+            58.0f, // effective minWidthDeg
+            60.0f, // effective maxWidthDeg (!cylinderSupported cap)
+            50.0f, // screen FOV
+            10, 3, XrShared.DANMAKU_POS_CROSS,
+        )
+        assertEquals(60, cappedBar.displayWidthDeg)
+        assertEquals(1.0f, cappedBar.progress, 1e-4f)
+        assertArrayEquals(floatArrayOf(0.0f, 1.0f), cappedBar.ticks, 1e-4f)
+        assertArrayEquals(arrayOf("58°", "60°"), cappedBar.tickLabels)
+
+        // 2. Normal S=50 CROSS [58..100]: ticks include S+8 (58°), S+20 (70°), S+40 (90°), maxW (100°)!
+        val crossBar = com.limelight.binding.video.ScreenReadout.computeDanmakuZoneReadoutBar(
+            XrShared.DMZONE_AXIS_WIDTH,
+            90.0f, 58.0f, 100.0f, 50.0f, 10, 3, XrShared.DANMAKU_POS_CROSS,
+        )
+        assertEquals(90, crossBar.displayWidthDeg)
+        assertEquals((90.0f - 58.0f) / (100.0f - 58.0f), crossBar.progress, 1e-4f)
+        assertArrayEquals(arrayOf("58°", "70°", "90°", "100°"), crossBar.tickLabels)
+
+        // 3. PaletteController emits DETENT haptic when stepping onto S+40° (overhang = 20° at S=50° CROSS)!
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 50f,
+                danmakuOn = true,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.CROSS,
+                dmCrossOverhangDeg = 19f,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = true,
+        )
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c.stepPage(-1)
+        val res90 = c.stepRow(0, +1) // 19 -> 20 (W = S+40 = 90 deg)
+        assertTrue(res90.changed)
+        assertEquals(20f, c.global.dmCrossOverhangDeg, 1e-4f)
+        assertEquals(XrShared.PALETTE_HAPTIC_DETENT, res90.hapticKind)
+
+        val res92 = c.stepRow(0, +1) // 20 -> 21 (W = 92 deg, non-detent)
+        assertEquals(XrShared.PALETTE_HAPTIC_TICK, res92.hapticKind)
+    }
+
+    @Test
+    fun s8OnNewIntentClearsAllFilesLatchOnlyWhenAccepted() {
+        // Early returns / rejections MUST preserve awaitingAllFilesSettingsReturn == true!
+        val casesKeepLatch = listOf(
+            LocalPlayerXR.classifyNewIntent(false, false, false, false, true, false), // player == null
+            LocalPlayerXR.classifyNewIntent(true, true, false, false, true, false),   // relaunch != null
+            LocalPlayerXR.classifyNewIntent(true, false, true, true, false, true),    // cast rejected
+            LocalPlayerXR.classifyNewIntent(true, false, false, false, false, false), // null data URI
+            LocalPlayerXR.classifyNewIntent(true, false, false, true, false, false),  // mode switch relaunch
+        )
+        for (action in casesKeepLatch) {
+            assertNotEquals(LocalPlayerXR.NewIntentAction.ACCEPT, action)
+            assertTrue(
+                "Latch must stay true for non-accepted intent ($action)",
+                LocalPlayerXR.nextAwaitingAllFilesAfterNewIntent(true, action),
+            )
+        }
+
+        // Only an accepted new item clears awaitingAllFilesSettingsReturn!
+        val acceptedLocal = LocalPlayerXR.classifyNewIntent(true, false, false, false, true, false)
+        assertEquals(LocalPlayerXR.NewIntentAction.ACCEPT, acceptedLocal)
+        assertFalse(LocalPlayerXR.nextAwaitingAllFilesAfterNewIntent(true, acceptedLocal))
+
+        val acceptedPlugin = LocalPlayerXR.classifyNewIntent(true, false, false, true, false, true)
+        assertEquals(LocalPlayerXR.NewIntentAction.ACCEPT, acceptedPlugin)
+        assertFalse(LocalPlayerXR.nextAwaitingAllFilesAfterNewIntent(true, acceptedPlugin))
     }
 }

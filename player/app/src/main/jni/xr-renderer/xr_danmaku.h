@@ -93,13 +93,16 @@ typedef struct {
     int outlineRequested;
     float backingAlphaCurrent;
     DanmakuPosFadeState posFade;
+    OverlayDanmakuZoneLayout heldFadeLayout;
+    int hasHeldFadeLayout;
 
     // Render-thread GL & OpenXR resources (staggered 4-stage lazy init only when enabled)
     int glInitStage; // 0: shaders/VAO, 1: atlas/FBO, 2: left eye chain, 3: right eye chain+scratch, 4: ready
     int glReady;
-    int allocTexW;   // current bucketed eye swapchain width
-    int allocTexH;   // current bucketed eye swapchain height
-    atomic_int glFailed; // latched 1 on any GL/swapchain init error; never retries per frame
+    DanmakuBucketState bucket;
+    int allocTexW;   // current bucketed eye swapchain width (mirrored from bucket.curW)
+    int allocTexH;   // current bucketed eye swapchain height (mirrored from bucket.curH)
+    atomic_int glFailed; // latched 1 on unrecoverable GL/swapchain error; never retries per frame
     GLuint program;
     GLuint bgProgram;
     GLuint shadowProgram;
@@ -172,7 +175,7 @@ void danmakuRenderEyes(struct XrCtx* ctx, XrPosef screenPose,
                        float screenRadius, int screenCurved,
                        int roomOn, float roomMaxWidthDeg,
                        float screenFovDeg, float screenVFovDeg,
-                       float screenDistM, float screenCenterElevDeg,
+                       float screenDistM, float viewerDistM, float screenCenterElevDeg,
                        float dimmerAlpha, int inRoomOrVoid,
                        int outlineModeOverride,
                        float dt, int64_t frameMonoNs, int stereoActive);

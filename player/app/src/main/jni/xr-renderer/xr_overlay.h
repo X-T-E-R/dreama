@@ -150,6 +150,7 @@ typedef struct {
     float screenDistM;          // D: screen placement distance (2..8 m)
     int cylinderSupported;      // 1 if XR_KHR_composition_layer_cylinder available
     int screenCurved;           // 1 if video screen itself is curved (affects flat-quad picU mapping)
+    float screenRadius;         // screen cylinder radius in metres (> 0 when actually curved; <= 0 => flat quad)
     int roomOn;                 // 1 if inside a 3D baked cinema room (caps ABOVE/BELOW strip ends only)
     float roomMaxWidthDeg;      // wall angular width cap for ABOVE/BELOW when roomOn (<= 0 -> default 60 deg)
     int area;                   // 0 = FULL, 1 = HALF, 2 = QUARTER (used by CROSS & INSIDE)
@@ -230,6 +231,15 @@ void overlayComputeDepthLayersPct(float contentPhiDeg, int floatAuto,
                                   int debugLiftInsideCap,
                                   OverlayDepthLayers* out);
 
+// M1: Same solver using placed `screenDistM` (so light head lean does not wobble depth),
+// while strictly enforcing the 1.50 m comfort floor and 1.5 deg disparity cap against the
+// real `viewerDistM` when viewerDistM > 0.
+void overlayComputeDepthLayersPctForViewer(float contentPhiDeg, int floatAuto,
+                                           float floatPct, float spreadPct,
+                                           float screenDistM, float viewerDistM,
+                                           int position, int debugLiftInsideCap,
+                                           OverlayDepthLayers* out);
+
 float overlayResolveContentPhi(int stereoActive, int stereoSourceFormat,
                                float measuredDepthPhiDeg);
 float overlayStepContentDepth(float curPhiDeg, float targetPhiDeg, float dt);
@@ -254,23 +264,56 @@ float overlayVerticalFovDeg(float hFovDeg, float heightOverWidth);
 // Lazy GL init gate (B4): returns 1 only when danmaku is enabled (never initializes when OFF).
 int overlayShouldInitDanmakuGl(int wantEnabled, int outlineMode);
 
-// Bucketed eye swapchain sizing (B4): chooses minimal swapchain dimensions covering neededW x neededH,
-// holding current allocation steady while dragging so drag never recreates swapchains mid-gesture.
+// Bucketed eye swapchain sizing (B4/S1): chooses minimal swapchain dimensions covering neededW x neededH
+// with ~5% downward shrink hysteresis, holding current allocation steady while dragging.
 // Returns 1 if swapchain allocation should be (re)created.
 int overlaySelectDanmakuSwapchainBucket(int neededW, int neededH,
                                         int curAllocW, int curAllocH,
                                         int dragging,
                                         int* outAllocW, int* outAllocH);
 
+// S1: Returns 1 when any gesture that can continuously resize the danmaku zone (zone drag,
+// screen adjust/move/resize, palette slider drag, hand row drag, or palette stick row repeat)
+// is active so eye swapchains are never recreated mid-drag.
+int overlayIsDanmakuBucketDragActive(int dmZoneDragActive, int screenAdjustActive,
+                                     int screenGrabMode, int paletteSliderDragging,
+                                     int paletteHandRowDragging, int paletteStickRowHolding);
+
+// S1: Bucket recreate & fallback state machine. A failed recreate falls back to the previous
+// bucket instead of latching glFailed; glFailed latches ONLY if initial alloc or fallback fails.
+typedef struct {
+    int curW;
+    int curH;
+    int prevW;
+    int prevH;
+    int inResize;
+    int inFallback;
+    int failedTargetW;
+    int failedTargetH;
+    int glFailed;
+} DanmakuBucketState;
+
+void overlayDanmakuBucketInit(DanmakuBucketState* st);
+int overlayDanmakuBucketShouldResize(const DanmakuBucketState* st,
+                                     int neededW, int neededH, int dragging,
+                                     int* outTargetW, int* outTargetH);
+void overlayDanmakuBucketBeginResize(DanmakuBucketState* st, int targetW, int targetH);
+void overlayDanmakuBucketOnAllocReady(DanmakuBucketState* st);
+// Returns 1 when falling back to previous bucket (do NOT latch glFailed), 0 when glFailed latched.
+int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st);
+
 // Eye submission integrity (B5): submits only when ALL requested eyes succeeded acquire/render.
 int overlayResolveSubmittedDanmakuEyes(int requestedEyes, int drawnEyes);
 
-// 200 ms fade-out state machine when switching danmaku position (§6.13, B6).
-// Holds incoming new-position snapshot & atlas uploads while flying items fade 1.0 -> 0.0 at the old
-// position, then adopts the new position cleanly at alpha = 1.0.
+// 200 ms fade-out state machine when switching danmaku position (§6.13, B6/S7).
+// Handles both manual position switches (holding incoming snapshot/uploads) and automatic
+// resize-driven effective position changes (e.g. BELOW <-> ABOVE fallback, holding old layout).
 typedef struct {
     int fadingOut;
     float alpha;
+    int hasCommittedEffPos;
+    int committedEffPos;
+    int effFadeActive;
 } DanmakuPosFadeState;
 
 void overlayPosFadeInit(DanmakuPosFadeState* st);
@@ -279,6 +322,14 @@ int overlayPosFadeStep(DanmakuPosFadeState* st,
                        int hasPendingSnapshot, int pendingEnabled, int pendingPosition,
                        int currentPosition, int hasActiveItems, int clearAtlasPending,
                        float dtSec);
+// S7: Syncs committed effective position immediately (e.g. right after manual fade finishes).
+void overlayPosFadeSyncEffective(DanmakuPosFadeState* st, int effectivePos);
+// S7: Steps 200 ms fade-out when effectivePos changes due to screen resize fallback (BELOW <-> ABOVE).
+// Returns 1 while fading out (caller keeps rendering held previous layout at st->alpha),
+// 0 when caller should render resolvedLayout at alpha = 1.0 (or manual fade alpha).
+int overlayPosFadeStepEffective(DanmakuPosFadeState* st,
+                                int resolvedEffectivePos, int hasActiveItems,
+                                int clearAtlasPending, int enabled, float dtSec);
 
 int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHeight,
                           float screenRadius, int screenCurved, int cylinderSupported,

@@ -1473,17 +1473,29 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         float drawBeamW = nearPalette ? (ctx->beamWidth * PALETTE_NEAR_BEAM_WIDTH_SCALE) : ctx->beamWidth;
 
         if (length > minBeamLen && beamShown && !(nearPalette && ctx->paletteHit.isPoke)) {
-            beamX = vecNorm(beamX);
-            Vec3 beamZ = vecCross(beamX, beamY);
-            XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
-                                 { mid.x, mid.y, mid.z } };
+            if (nearPalette) {
+                // Q8/S9 (§6.3): Orientation-independent near-ray beam — quad +X runs explicitly
+                // from start (hand) to end (panel tip) while the strip is Y-symmetric, so any
+                // runtime vertical texture flip leaves the hand->tip 10% fade bit-identical.
+                XrPosef beamPose;
+                float quadW = 0.0f, quadH = 0.0f;
+                paletteBuildNearBeamQuad(start, end, head, drawBeamW, &beamPose, &quadW, &quadH);
+                quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                          ctx->pointerSwapchain, PTR_TEX_W, PTR_NEAR_BEAM_H, view->space,
+                          beamPose, quadW, quadH);
+                layers->beam.subImage.imageRect.offset.y = PTR_NEAR_BEAM_Y;
+            }
+            else {
+                beamX = vecNorm(beamX);
+                Vec3 beamZ = vecCross(beamX, beamY);
+                XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
+                                     { mid.x, mid.y, mid.z } };
 
-            int beamTexH = nearPalette ? PTR_NEAR_BEAM_H : PTR_BEAM_H;
-            quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                      ctx->pointerSwapchain, PTR_TEX_W, beamTexH, view->space, beamPose,
-                      drawBeamW, length);
-            // Q8 (§6.3): Near-ray uses dedicated beam strip that fades to 10% at the panel tip
-            layers->beam.subImage.imageRect.offset.y = nearPalette ? PTR_NEAR_BEAM_Y : 0;
+                quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                          ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
+                          drawBeamW, length);
+                layers->beam.subImage.imageRect.offset.y = 0;
+            }
             pushLayer(ctx, layers, &layers->beam);
         }
 
@@ -1885,11 +1897,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     int64_t frameNs = nowNs();
     // depth3d G4/G5a: render instanced cross-screen stereoscopic danmaku layers strictly for local playback
     if (ctx->localMedia && ctx->shouldRender && ctx->everRendered) {
-        // B2: Use screen placement distance (not live head-to-screen distance) so leaning does not
-        // pull danmaku depth layers with the head.
+        // B2/M1: Use screen placement distance for stable angular layout & ignoring light head
+        // lean, while passing the real viewer distance so the 1.50 m comfort floor is always held.
         Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        Vec3 viewerPos = (view.headLocked && !view.roomOn) ? origin : headNow;
         float refDist = ctx->screenPlacedDistM >= 0.25f
                 ? ctx->screenPlacedDistM : screenDistanceFrom(view.screenPose, origin);
+        float viewerDist = screenDistanceFrom(view.screenPose, viewerPos);
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
         // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
@@ -1918,7 +1933,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         danmakuRenderEyes(ctx, view.screenPose, view.screenWidth, view.screenHeight,
                           ctx->screenRadius, view.screenCurved,
                           view.roomOn, roomMaxW,
-                          curFov, curVFov, refDist, scrCenterElevDeg,
+                          curFov, curVFov, refDist, viewerDist, scrCenterElevDeg,
                           dimmerAlpha, inRoomOrVoid, outlineOverride,
                           dmDt, frameNs, view.stereo);
         ctx->transportYieldVFrac = overlayComputeControlBarYieldVFrac(

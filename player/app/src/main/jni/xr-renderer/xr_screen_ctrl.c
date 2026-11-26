@@ -352,6 +352,78 @@ XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
     return next;
 }
 
+void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                        Vec3 carry, float grabScale, Vec3 headPos, Vec3 placedRefPos,
+                        float grabPitch, float grabRoll,
+                        XrPosef* ioScreenPose, float* ioPlacedDistM) {
+    if (ioScreenPose == NULL) {
+        return;
+    }
+    if (grabByGaze) {
+        ioScreenPose->position.x = grabScreen.position.x + carry.x * grabScale;
+        ioScreenPose->position.y = grabScreen.position.y + carry.y * grabScale;
+        ioScreenPose->position.z = grabScreen.position.z + carry.z * grabScale;
+    }
+    else {
+        XrQuaternionf turn = quatMul(curAim.orientation, quatConj(grabAim.orientation));
+        Vec3 offset = { grabScreen.position.x - grabAim.position.x,
+                        grabScreen.position.y - grabAim.position.y,
+                        grabScreen.position.z - grabAim.position.z };
+        Vec3 moved = quatRotate(turn, offset);
+        ioScreenPose->position.x = curAim.position.x + moved.x;
+        ioScreenPose->position.y = curAim.position.y + moved.y;
+        ioScreenPose->position.z = curAim.position.z + moved.z;
+    }
+
+    float hx = headPos.x - ioScreenPose->position.x;
+    float hz = headPos.z - ioScreenPose->position.z;
+    if (hx * hx + hz * hz > 0.0025f) {
+        ioScreenPose->orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
+    }
+    if (ioPlacedDistM != NULL) {
+        *ioPlacedDistM = screenDistanceFrom(*ioScreenPose, placedRefPos);
+    }
+}
+
+void screenGrabMoveFinish(XrPosef screenPose, Vec3 placedRefPos, float* ioPlacedDistM) {
+    if (ioPlacedDistM != NULL) {
+        *ioPlacedDistM = screenDistanceFrom(screenPose, placedRefPos);
+    }
+}
+
+void screenAdjustSnapshotCapture(ScreenAdjustSnapshot* snap, XrPosef pose,
+                                 float width, float radius, float placedDistM) {
+    if (snap == NULL) {
+        return;
+    }
+    snap->pose = pose;
+    snap->width = width;
+    snap->radius = radius;
+    snap->placedDistM = placedDistM;
+    snap->valid = 1;
+}
+
+int screenAdjustSnapshotRestore(ScreenAdjustSnapshot* snap, XrPosef* outPose,
+                                float* outWidth, float* outRadius, float* outPlacedDistM) {
+    if (snap == NULL || !snap->valid) {
+        return 0;
+    }
+    if (outPose != NULL) {
+        *outPose = snap->pose;
+    }
+    if (outWidth != NULL) {
+        *outWidth = snap->width;
+    }
+    if (outRadius != NULL) {
+        *outRadius = snap->radius;
+    }
+    if (outPlacedDistM != NULL) {
+        *outPlacedDistM = snap->placedDistM;
+    }
+    snap->valid = 0;
+    return 1;
+}
+
 // ============================================================================
 // Shared xr_layers.c visibility predicates & §6.5 layer budget counter
 // ============================================================================

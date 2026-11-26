@@ -381,23 +381,10 @@ int uploadPointerArt(XrCtx* ctx) {
         }
     }
 
-    // Q8 (§6.3): Near-ray beam strip below the dot — fades smoothly from hand origin (-Y, y=0)
-    // down to 10% opacity at the panel tip (+Y, y=PTR_NEAR_BEAM_H-1) where it meets the 0.6 cm dot.
-    for (int y = 0; y < PTR_NEAR_BEAM_H; y++) {
-        float along = (y + 0.5f) / (float)PTR_NEAR_BEAM_H;
-        float lengthFade = paletteNearBeamAlongAlpha(along);
-        for (int x = 0; x < PTR_TEX_W; x++) {
-            float r = fabsf((x + 0.5f) - half) / half;
-            float t = r * 3.2f;
-            float a = expf(-t * t) * lengthFade;
-            unsigned char* p = px + (((PTR_NEAR_BEAM_Y + y) * PTR_TEX_W) + x) * 4;
-            unsigned char lit = (unsigned char)(a * 255.0f + 0.5f);
-            p[0] = lit;
-            p[1] = lit;
-            p[2] = lit;
-            p[3] = lit;
-        }
-    }
+    // Q8/S9 (§6.3): Orientation-independent near-ray beam strip below the dot — Y-symmetric
+    // Gaussian cross-section with hand->tip 10% alpha fade strictly along +X (width).
+    paletteFillNearBeamStripRgba(px + (PTR_NEAR_BEAM_Y * PTR_TEX_W) * 4,
+                                 PTR_TEX_W, PTR_NEAR_BEAM_H);
 
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
@@ -1291,7 +1278,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeNotifyPalettePlaybackStart(JNI
         return;
     }
     pthread_mutex_lock(&ctx->localCmdLock);
-    ctx->localPending.playbackStarted = 1;
+    paletteMailboxPostPlaybackStart(&ctx->localPending.paletteMailbox);
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
@@ -1303,7 +1290,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeMarkPaletteEdited(JNIEnv* env,
         return;
     }
     pthread_mutex_lock(&ctx->localCmdLock);
-    ctx->localPending.markEdited = 1;
+    paletteMailboxPostMarkEdited(&ctx->localPending.paletteMailbox);
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 

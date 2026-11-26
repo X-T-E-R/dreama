@@ -474,6 +474,8 @@ class PaletteController(
         private set
     private var subtitleDefaultCaptured: Boolean = false
     private var audioDefaultCaptured: Boolean = false
+    // S4: Latch so LIMIT haptic fires once on entering danmaku width cap instead of every held frame
+    private var dmWidthCapLimitLatched: Boolean = false
 
     /** Effective 3D strength (OFF when AI depth model failed in AUTO mode so UI matches actual flat output). */
     val effectiveStrength: DepthStrength
@@ -598,9 +600,9 @@ class PaletteController(
         dmZoneDragAxis = if (active) axis else XrShared.DMZONE_AXIS_NONE
         if (active) {
             val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
-            // A5: Never overwrite saved BELOW gap/rows during giant-screen BELOW->ABOVE fallback!
+            // A5/S7: Never overwrite saved BELOW gap/rows during giant-screen BELOW->ABOVE fallback;
+            // rely strictly on native's clampMask rather than re-deriving fallback in Kotlin.
             val fallbackAbove = (clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
-                || showDanmakuBelowFallbackBanner
             var updated = global.withActiveDanmakuOverhang(overhangDeg)
             if (isStrip && !fallbackAbove) {
                 updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
@@ -620,7 +622,6 @@ class PaletteController(
         dmZoneDragAxis = XrShared.DMZONE_AXIS_NONE
         val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
         val fallbackAbove = (clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0
-            || showDanmakuBelowFallbackBanner
         var updated = global.withActiveDanmakuOverhang(overhangDeg)
         if (isStrip && !fallbackAbove) {
             updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
@@ -1318,7 +1319,11 @@ class PaletteController(
         syncNativeVisualState(open, pinned, handTrackingMode, dimFallback)
         if (!open) {
             hover = PaletteHover.None
+            dmWidthCapLimitLatched = false
             return PaletteActionResult()
+        }
+        if (clickState != 2) {
+            dmWidthCapLimitLatched = false
         }
 
         hover = hitTest(hoverX, hoverY)
@@ -2047,11 +2052,16 @@ class PaletteController(
         val maxE = max(minE, (lay.maxWidthDeg - global.screenFovDeg) * 0.5f)
         val rawE = minE + frac.coerceIn(0f, 1f) * (maxE - minE)
         val quantizedE = rawE.roundToInt().toFloat().coerceIn(minE, maxE)
-        // A4: If saved overhang already exceeds the display cap and the slider points to the cap,
-        // emit LIMIT haptic and preserve the saved value untouched!
+        // A4/S4: If saved overhang already exceeds the display cap and the slider points to the cap,
+        // emit LIMIT haptic ONCE on entering the cap (never every held frame) and preserve saved value!
         if (cur > maxE + 0.05f && quantizedE >= maxE - 0.05f) {
-            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+            if (!dmWidthCapLimitLatched) {
+                dmWidthCapLimitLatched = true
+                return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+            }
+            return PaletteActionResult()
         }
+        dmWidthCapLimitLatched = false
         return setDanmakuOverhang(quantizedE)
     }
 
@@ -2066,12 +2076,17 @@ class PaletteController(
         val clamped = overhangDeg.roundToInt().toFloat().coerceIn(minE, DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG)
         if (abs(clamped - global.activeDanmakuOverhangDeg()) < 0.05f) return PaletteActionResult()
         global = global.withActiveDanmakuOverhang(clamped)
-        val defE = if (pos == DanmakuPosition.CROSS) DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG
-        else DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG
+        // S5 (§6.13): Width detents at S+8 (e=4), S+20 (e=10, CROSS), S+40 (e=20 when within cap), and effective maxW.
+        val lay = computeCurrentZoneLayout()
+        val effW = global.screenFovDeg + 2f * clamped
+        val hitDetent = abs(clamped - minE) < 0.1f
+            || (pos == DanmakuPosition.CROSS && abs(clamped - DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG) < 0.1f)
+            || (abs(clamped - 20.0f) < 0.1f && effW <= lay.maxWidthDeg + 0.5f)
+            || abs(effW - lay.maxWidthDeg) < 0.5f
         return PaletteActionResult(
             changed = true,
             danmakuChanged = true,
-            hapticKind = if (abs(clamped - defE) < 0.1f) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
+            hapticKind = if (hitDetent) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
             saveGlobalSettings = true,
         )
     }

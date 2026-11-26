@@ -169,6 +169,24 @@ typedef struct {
     int valid;
 } PaletteCursorSample;
 
+// M3: Per-hand session latch for runtimes that never report POSITION_TRACKED/ORIENTATION_TRACKED.
+// Until TRACKED is seen on a hand, VALID is treated as tracked; once TRACKED is ever seen on that
+// hand, optical TRACKED bits are required. modeLogged tracks which mode was logged (0/1/2).
+#define PALETTE_TRACK_MODE_NONE        0
+#define PALETTE_TRACK_MODE_VALID_ONLY  1
+#define PALETTE_TRACK_MODE_TRACKED_BIT 2
+
+typedef struct {
+    int trackedSeen[2];
+    int modeLogged[2];
+} PaletteTrackingLatch;
+
+// S10 Q4: Pure-C cross-thread playback-start mailbox drained onto PaletteState on the render thread.
+typedef struct {
+    int playbackStarted;
+    int markEdited;
+} PalettePlaybackMailbox;
+
 typedef struct {
     int open;
     int pinned;
@@ -280,6 +298,10 @@ typedef struct {
     int handRowIdx;
     Vec3 handRowAnchor;
     float handRowAccumM;
+
+    // M3: Per-hand session tracking-bit latches (controller grip & hand-tracking palm)
+    PaletteTrackingLatch gripTrackLatch;
+    PaletteTrackingLatch palmTrackLatch;
 } PaletteState;
 
 typedef struct {
@@ -332,10 +354,27 @@ void paletteSetDebugHandRaise(PaletteState* st, int enabled);
 void paletteSetDebugHandPoke(PaletteState* st, int enabled);
 // P4: separates VALID (renderable frozen pose) from TRACKED (optical tracking required for freeze/hide)
 void paletteClassifyLocationFlags(uint64_t locationFlags, int* outValid, int* outTracked);
+// M3: Per-hand session-latched classification: until TRACKED is seen on `hand`, VALID counts as tracked.
+// Returns PALETTE_TRACK_MODE_VALID_ONLY (1) or PALETTE_TRACK_MODE_TRACKED_BIT (2) ONCE when the hand's
+// effective mode enters/upgrades so the caller can log once; returns 0 on subsequent unchanged frames.
+void paletteTrackingLatchReset(PaletteTrackingLatch* latch);
+int paletteClassifyLocationFlagsForHand(PaletteTrackingLatch* latch, int hand,
+                                        uint64_t locationFlags, int* outValid, int* outTracked);
 // Q6: logical hand-mounted shown state (excludes fade-out alpha / angle-culled frames)
 int paletteIsHandLogicallyShown(const PaletteState* st);
-// Q8: longitudinal opacity along near-ray beam [0=hand .. 1=panel tip], fading smoothly to 10% at tip
+// Q8/S9: longitudinal opacity along near-ray beam [0=hand .. 1=panel tip], fading smoothly to 10% at tip
 float paletteNearBeamAlongAlpha(float along01);
+// S9: Orientation-independent near-ray beam strip generator & quad pose builder.
+// The RGBA strip places the hand->tip alpha fade strictly along +X (width) and a Y-symmetric Gaussian
+// cross-section along Y (height), so runtime vertical texture flip (v -> 1-v) is an exact identity.
+// The quad builder sets local +X = normalize(end - start) (hand=-W/2, tip=+W/2) with +Z facing head.
+void paletteFillNearBeamStripRgba(unsigned char* outRgba, int width, int height);
+void paletteBuildNearBeamQuad(Vec3 start, Vec3 end, Vec3 head, float beamWidth,
+                              XrPosef* outPose, float* outQuadW, float* outQuadH);
+// S10 Q4: Pure-C playback-start / edit mailbox helpers shared by JNI enqueue, xr_input drain & tests.
+void paletteMailboxPostPlaybackStart(PalettePlaybackMailbox* mb);
+void paletteMailboxPostMarkEdited(PalettePlaybackMailbox* mb);
+int paletteMailboxDrain(PalettePlaybackMailbox* mb, PaletteState* st, int64_t nowNs);
 int paletteMountHand(const PaletteState* st);
 int paletteOpHand(const PaletteState* st);
 

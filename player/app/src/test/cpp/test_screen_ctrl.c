@@ -1437,6 +1437,91 @@ static void testA3ControlBarYieldClampDrawnEqualsHitTest(void) {
     (void)h;
 }
 
+// M1: GRAB_MOVE (rigid-attach & gaze-carry) updates screenPlacedDistM every frame and on release,
+// measured consistently from placedRefPos (and updatePlacement migration uses origin consistently).
+static void testM1GrabMoveUpdatesPlacedDistEveryFrameAndRelease(void) {
+    XrPosef grabScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.5f } };
+    XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -0.5f } };
+    Vec3 grabHead = { 0.0f, 0.0f, -0.5f }; // user stepped forward: placed dist = 3.0 m (!= origin 3.5 m)
+    Vec3 headNow = grabHead;
+    Vec3 zeroCarry = { 0.0f, 0.0f, 0.0f };
+
+    // 1. Rigid-attach GRAB_MOVE pulling screen from 3.0 m to 2.5 m then 2.0 m from grabHead
+    XrPosef screenPose = grabScreen;
+    float placedDist = 3.0f;
+    XrPosef curAim1 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } }; // +0.5 m toward viewer
+    screenGrabMoveStep(0, grabScreen, grabAim, curAim1, zeroCarry, 1.0f,
+                       headNow, grabHead, 0.0f, 0.0f, &screenPose, &placedDist);
+    CHECK_NEAR(screenPose.position.z, -3.0f, 1e-4f);
+    CHECK_NEAR(placedDist, 2.5f, 1e-4f);
+
+    XrPosef curAim2 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.5f } }; // +1.0 m toward viewer
+    screenGrabMoveStep(0, grabScreen, grabAim, curAim2, zeroCarry, 1.0f,
+                       headNow, grabHead, 0.0f, 0.0f, &screenPose, &placedDist);
+    CHECK_NEAR(screenPose.position.z, -2.5f, 1e-4f);
+    CHECK_NEAR(placedDist, 2.0f, 1e-4f);
+
+    // Release preserves exact 2.0 m placed distance even if viewer leans slightly later
+    screenGrabMoveFinish(screenPose, grabHead, &placedDist);
+    CHECK_NEAR(placedDist, 2.0f, 1e-4f);
+
+    // 2. Gaze-carry GRAB_MOVE pulling 3.0 m screen to 2.0 m
+    XrPosef gazeGrabScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    XrPosef gazeScreen = gazeGrabScreen;
+    float gazeDist = 3.0f;
+    Vec3 carry = { 0.0f, 0.0f, 0.5f }; // scaled by 2.0 -> +1.0 m toward origin
+    screenGrabMoveStep(1, gazeGrabScreen, grabAim, grabAim, carry, 2.0f,
+                       origin, origin, 0.0f, 0.0f, &gazeScreen, &gazeDist);
+    CHECK_NEAR(gazeScreen.position.z, -2.0f, 1e-4f);
+    CHECK_NEAR(gazeDist, 2.0f, 1e-4f);
+    screenGrabMoveFinish(gazeScreen, origin, &gazeDist);
+    CHECK_NEAR(gazeDist, 2.0f, 1e-4f);
+
+    // 3. Legacy curve migration in screenUpdatePlacement uses the passed origin (not stale head)
+    ScreenPlacementState ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.placementValid = 1;
+    ps.poseNeedsCurveMigration = 1;
+    ps.screenPose = gazeGrabScreen; // at z = -3.0 from origin
+    ps.screenWidth = screenCurvedArcWidth(50.0f, 3.0f, 0.25f); // legacy R = 12 m (c = 0.25)
+    ps.screenRadius = 12.0f;
+    int migrated = 0;
+    CHECK(screenUpdatePlacement(&ps, origin, 3.0f, ps.screenWidth, 0.5f, 1, &migrated) == 0);
+    CHECK(migrated == 1);
+    CHECK_NEAR(ps.screenRadius, screenCurvatureRadius(3.0f, 0.5f), 1e-3f);
+    CHECK_NEAR(screenFovFromPlacement(ps.screenWidth, 3.0f, ps.screenRadius, 1), 50.0f, 0.1f);
+}
+
+// M2: Focus loss during screen adjust restores pose, width, radius AND screenPlacedDistM.
+static void testM2ScreenAdjustFocusLossRestoresPlacedDist(void) {
+    XrPosef origPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    float origW = screenFlatWidth(50.0f, 3.0f);
+    float origR = screenCurvatureRadius(3.0f, 0.5f);
+    float origDist = 3.0f;
+
+    ScreenAdjustSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    screenAdjustSnapshotCapture(&snap, origPose, origW, origR, origDist);
+    CHECK(snap.valid == 1);
+
+    // Simulate active adjust mutating pose, width, radius, and screenPlacedDistM to 2.0 m / 62 deg
+    XrPosef curPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -2.0f } };
+    float curW = screenFlatWidth(62.0f, 2.0f);
+    float curR = screenCurvatureRadius(2.0f, 0.5f);
+    float curDist = 2.0f;
+
+    // Focus loss calls screenAdjustSnapshotRestore (same path as B-undo): all 4 fields revert!
+    CHECK(screenAdjustSnapshotRestore(&snap, &curPose, &curW, &curR, &curDist) == 1);
+    CHECK(snap.valid == 0);
+    CHECK_NEAR(curPose.position.z, -3.0f, 1e-5f);
+    CHECK_NEAR(curW, origW, 1e-5f);
+    CHECK_NEAR(curR, origR, 1e-5f);
+    CHECK_NEAR(curDist, 3.0f, 1e-5f);
+    // Second restore is a no-op once snapshot is consumed
+    CHECK(screenAdjustSnapshotRestore(&snap, &curPose, &curW, &curR, &curDist) == 0);
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -1457,5 +1542,7 @@ int main(void) {
     testSetLocalDimsPreservesGrabbedPoseAcrossUpdatePlacement();
     testPaletteOpenBPriorityLadder();
     testA3ControlBarYieldClampDrawnEqualsHitTest();
+    testM1GrabMoveUpdatesPlacedDistEveryFrameAndRelease();
+    testM2ScreenAdjustFocusLossRestoresPlacedDist();
     return checksDone("xr_screen_ctrl");
 }
