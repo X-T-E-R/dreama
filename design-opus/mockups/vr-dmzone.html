@@ -1,0 +1,426 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>depth3d · 弹幕区（离屏弹幕）</title><style>/* ===== depth3d design-opus · shared base (identical in every mockup) ===== */
+:root{
+  --bg:#0E0F12;          /* 面板底色 */
+  --surface:#17191D;     /* 卡片、列表行、骨架 */
+  --surface-hi:#202328;  /* 悬停时的行底 */
+  --sheet:#1A1C20;       /* 弹层 */
+  --fill:rgba(255,255,255,.10);
+  --fill-hi:rgba(255,255,255,.18);
+  --sel:rgba(255,255,255,.20);
+  --text:#ECECEE;        /* 16.2:1 */
+  --text-2:#A6A9B0;      /* 8.1:1 */
+  --text-3:#7D818A;      /* 4.9:1，只用于禁用 */
+  --accent:#E3A857;      /* 进度与「已开启」 */
+  --danger:#EE8577;
+  --r-xl:28px; --r:16px; --m:64px;
+  --ease:cubic-bezier(.2,.8,.2,1);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a0a0b}
+body{font-family:"PingFang SC","Noto Sans SC","Noto Sans CJK SC","Source Han Sans SC","Microsoft YaHei",system-ui,sans-serif;
+  color:var(--text);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+.canvas{position:absolute;left:0;top:0;width:1600px;height:1000px;overflow:hidden;transform-origin:0 0}
+.abs{position:absolute}
+.ic{width:28px;height:28px;flex:none;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+
+/* ---------- 透视房间（示意，不是设计的一部分） ---------- */
+.room{position:absolute;inset:0;overflow:hidden;filter:saturate(.55) blur(1.2px)}
+.room i{position:absolute;display:block}
+.room .wall{inset:0;background:linear-gradient(180deg,#b9b2a7 0%,#c8c1b6 30%,#bfb7ab 75%,#b2a99c 100%)}
+.room .spill{left:-200px;top:0;width:900px;height:1000px;background:radial-gradient(ellipse at 20% 45%,rgba(255,252,244,.55),rgba(255,252,244,0) 60%)}
+.room .ceil{left:0;right:0;top:0;height:46px;background:#d6d0c6}
+.room .win{left:30px;top:120px;width:300px;height:600px;background:linear-gradient(180deg,#f4f6f5,#e2e8e7 70%,#cdd8cf);border:14px solid #e4dfd6}
+.room .win::before{content:"";position:absolute;left:50%;top:0;bottom:0;width:10px;margin-left:-5px;background:#e4dfd6}
+.room .win::after{content:"";position:absolute;left:0;right:0;top:46%;height:10px;background:#e4dfd6}
+.room .tree{left:50px;top:470px;width:240px;height:220px;border-radius:50% 50% 10% 10%;background:#9fb19a;opacity:.6;filter:blur(8px)}
+.room .curtain{left:330px;top:100px;width:70px;height:700px;background:linear-gradient(90deg,#d8d0c2,#c9c0b1 60%,#d3cbbd)}
+.room .floor{left:0;right:0;top:820px;bottom:0;background:linear-gradient(180deg,#958a7c,#7f7568)}
+.room .base{left:0;right:0;top:812px;height:10px;background:#ddd6cb}
+.room .shelf{left:1360px;top:250px;width:220px;height:570px;background:#8f8273}
+.room .shelf b{position:absolute;left:12px;right:12px;height:8px;background:#a99b8a}
+.room .books{position:absolute;left:18px;height:70px;display:flex;gap:4px;align-items:flex-end}
+.room .books u{display:block;width:16px;text-decoration:none}
+.room .lamp{left:1250px;top:560px;width:6px;height:260px;background:#55504a}
+.room .shade{left:1210px;top:500px;width:86px;height:70px;border-radius:8px 8px 2px 2px;background:#efe7d8}
+.room .plant{left:70px;top:740px;width:150px;height:150px;border-radius:50%;background:#6f7d60}
+.room .pot{left:105px;top:860px;width:80px;height:90px;border-radius:6px;background:#5d554c}
+.room .sofa{left:420px;top:900px;width:760px;height:140px;border-radius:30px 30px 0 0;background:#6b665f}
+.grain{position:absolute;inset:0;opacity:.10;mix-blend-mode:overlay;pointer-events:none}
+
+/* ---------- 面板外壳 ---------- */
+.stage{position:absolute;left:160px;top:130px;width:1280px;height:720px}
+.panel{position:absolute;inset:0;border-radius:var(--r-xl);background:var(--bg);overflow:hidden;
+  box-shadow:0 24px 70px rgba(30,24,16,.35)}
+.handle{position:absolute;left:570px;top:744px;width:140px;height:10px;border-radius:5px;background:rgba(255,255,255,.75)}
+
+/* ---------- 标注（不是设计的一部分） ---------- */
+.anno{position:absolute;z-index:100;font:500 15px/1.45 "SF Mono",Menlo,monospace;color:#f2f2f2;background:rgba(18,18,20,.78);
+  border-radius:8px;padding:6px 10px;letter-spacing:0}
+.anno b{font-weight:600;color:#fff}
+.anno.t{left:20px;top:18px;max-width:900px}
+.anno.t span{color:#b9b9b9}
+.anno.home{right:20px;top:18px;text-decoration:none}
+.anno.st{left:20px;bottom:18px;display:flex;gap:4px;align-items:center}
+.anno.st a{color:#d0d0d0;text-decoration:none;padding:2px 8px;border-radius:5px}
+.anno.st a.on{background:#f2f2f2;color:#111}
+.anno.note{right:20px;bottom:18px;max-width:640px;text-align:right}
+
+/* ---------- 字号阶梯 ---------- */
+.t-display{font-size:64px;line-height:1.1;font-weight:600}
+.t-title{font-size:44px;line-height:1.2;font-weight:600}
+.t-head{font-size:32px;line-height:1.3;font-weight:600}
+.t-body{font-size:28px;line-height:1.5;font-weight:400}
+.t-cap{font-size:24px;line-height:1.4;font-weight:500}
+.c2{color:var(--text-2)} .c3{color:var(--text-3)} .ca{color:var(--accent)} .cd{color:var(--danger)}
+.one{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ---------- 顶部导航 ---------- */
+.nav{position:absolute;left:0;right:0;top:0;height:96px;padding:0 var(--m);display:flex;align-items:center;gap:8px;z-index:10}
+.nav.solid{background:var(--bg)}
+.tab{height:60px;padding:0 26px;border-radius:30px;display:inline-flex;align-items:center;font-size:28px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.tab.sel{background:var(--sel);color:var(--text);font-weight:600}
+.tab:not(.sel):hover,.tab.is-hover{background:var(--fill);color:var(--text)}
+.nav-r{margin-left:auto;display:flex;gap:16px}
+.ibtn{width:64px;height:64px;border-radius:50%;display:inline-grid;place-items:center;color:var(--text);flex:none;transition:transform .12s var(--ease),background .12s}
+.ibtn .ic{width:30px;height:30px}
+.ibtn.bg{background:var(--fill)}
+.ibtn.sel{background:var(--sel)}
+.ibtn:hover,.ibtn.is-hover{background:var(--fill-hi);transform:scale(1.06)}
+
+/* ---------- 按钮 ---------- */
+.btn{height:64px;padding:0 32px;border-radius:var(--r);display:inline-flex;align-items:center;justify-content:center;gap:12px;
+  font-size:28px;font-weight:600;color:var(--text);background:var(--fill);white-space:nowrap;flex:none;
+  transition:transform .12s var(--ease),background .12s}
+.btn .ic{width:28px;height:28px}
+.btn.primary{background:var(--text);color:#0E0F12}
+.btn.ghost{background:transparent;color:var(--text-2)}
+.btn.sm{height:60px;padding:0 24px;font-size:24px}
+.btn.sm .ic{width:24px;height:24px}
+.btn:hover,.btn.is-hover{transform:scale(1.04);background:var(--fill-hi)}
+.btn.primary:hover,.btn.primary.is-hover{background:#fff}
+.btn.ghost:hover,.btn.ghost.is-hover{background:var(--fill);color:var(--text)}
+.btn.off{opacity:.45}
+.btns{display:flex;gap:16px;align-items:center}
+
+/* ---------- 分段选择 / 开关 ---------- */
+.seg{display:inline-flex;gap:4px;flex:none}
+.seg span{height:60px;min-width:92px;padding:0 22px;border-radius:14px;display:inline-flex;align-items:center;justify-content:center;
+  font-size:24px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.seg span.sel{background:var(--sel);color:var(--text);font-weight:600}
+.seg span:not(.sel):hover,.seg span.is-hover{background:var(--fill);color:var(--text)}
+.tog{width:76px;height:44px;border-radius:22px;background:rgba(255,255,255,.18);position:relative;flex:none}
+.tog::after{content:"";position:absolute;left:5px;top:5px;width:34px;height:34px;border-radius:50%;background:#B9BCC2}
+.tog.on{background:var(--accent)}
+.tog.on::after{left:37px;background:#fff}
+
+/* ---------- 列表行 ---------- */
+.list{display:flex;flex-direction:column;gap:8px}
+.row{display:flex;align-items:center;gap:24px;min-height:88px;padding:0 24px;border-radius:var(--r);transition:background .12s}
+.row:hover,.row.is-hover{background:var(--surface-hi)}
+.row.sel{background:var(--sel)}
+.row .lead{width:36px;height:36px;color:var(--text-2)}
+.row.sel .lead{color:var(--text)}
+.row .main{flex:1;min-width:0}
+.row .label{font-size:28px;line-height:1.3;font-weight:500}
+.row .sub{font-size:24px;line-height:1.35;font-weight:500;color:var(--text-2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .val{font-size:24px;font-weight:500;color:var(--text-2);display:flex;align-items:center;gap:6px;white-space:nowrap}
+.row .val .ic{width:24px;height:24px}
+
+/* ---------- 海报与卡片 ---------- */
+.shelf-row{position:absolute;left:var(--m);display:flex;gap:24px}
+.sec-title{position:absolute;left:var(--m);display:flex;align-items:center;gap:6px;font-size:32px;line-height:1.3;font-weight:600}
+.sec-title .ic{width:28px;height:28px;color:var(--text-2)}
+.poster{position:relative;width:168px;height:252px;border-radius:14px;overflow:hidden;flex:none;transition:transform .14s var(--ease),box-shadow .14s}
+.poster.lg{width:176px;height:264px}
+.poster .pt{position:absolute;left:14px;right:14px;bottom:18px;font-size:26px;line-height:1.2;font-weight:600;color:#F4F2EE;letter-spacing:.02em;z-index:2}
+.poster .pt.top{top:18px;bottom:auto}
+.poster .pt.v{writing-mode:vertical-rl;left:auto;right:16px;top:20px;bottom:auto;letter-spacing:.16em;font-size:28px}
+.poster .pt.dk{color:#1D2024}
+.poster:hover,.poster.is-hover,.card:hover .img,.card.is-hover .img,.tile:hover,.tile.is-hover{transform:scale(1.06);box-shadow:0 18px 44px rgba(0,0,0,.6)}
+.poster.dim,.card.dim{opacity:.4}
+.card{position:relative;width:264px;flex:none}
+.card .img{position:relative;width:100%;aspect-ratio:16/9;border-radius:14px;overflow:hidden;transition:transform .14s var(--ease),box-shadow .14s}
+.prog{position:absolute;left:14px;right:14px;bottom:12px;height:6px;border-radius:3px;background:rgba(14,15,18,.6);z-index:3}
+.prog b{display:block;height:100%;border-radius:3px;background:var(--accent)}
+.card .cap{margin-top:14px;font-size:24px;line-height:1.4;font-weight:500;display:flex;gap:12px;white-space:nowrap}
+.card .cap .tt{font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.card .cap .mt{color:var(--text-2);margin-left:auto}
+.card .cap .mt.l{margin-left:0}
+.playglyph{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;border-radius:50%;background:rgba(236,236,238,.92);
+  display:grid;place-items:center;color:#0E0F12;z-index:3}
+.playglyph .ic{width:28px;height:28px;margin-left:3px}
+.tile{position:relative;border-radius:var(--r);overflow:hidden;transition:transform .14s var(--ease),box-shadow .14s}
+
+/* ---------- 遮罩（仅用在图片上，保证文字可读） ---------- */
+.scrim-l{position:absolute;inset:0;background:linear-gradient(90deg,rgba(14,15,18,.88) 0%,rgba(14,15,18,.62) 34%,rgba(14,15,18,0) 66%)}
+.scrim-b{position:absolute;left:0;right:0;bottom:0;height:46%;background:linear-gradient(180deg,rgba(14,15,18,0),#0E0F12)}
+.scrim-t{position:absolute;left:0;right:0;top:0;height:170px;background:linear-gradient(180deg,rgba(14,15,18,.62),rgba(14,15,18,0))}
+.tile .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(14,15,18,0) 35%,rgba(14,15,18,.78))}
+
+/* ---------- 骨架 / 弹层 / 光标 ---------- */
+.sk{background:var(--surface);border-radius:12px;animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.55}}
+.spin{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.breath{width:14px;height:14px;border-radius:50%;background:var(--text-2);flex:none;animation:breath 2.4s ease-in-out infinite}
+@keyframes breath{50%{opacity:.35}}
+.scrim{position:absolute;inset:0;background:rgba(8,9,11,.66);z-index:30}
+.sheet{position:absolute;z-index:31;background:var(--sheet);border-radius:var(--r-xl);padding:40px 48px;box-shadow:0 30px 80px rgba(0,0,0,.5)}
+.cursor{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;background:#fff;box-shadow:0 0 0 3px rgba(0,0,0,.45),0 2px 8px rgba(0,0,0,.4);z-index:60;pointer-events:none}
+.back{position:absolute;left:var(--m);top:32px;z-index:12}
+.notice{display:flex;align-items:center;gap:12px;font-size:24px;font-weight:500}
+.notice .ic{width:26px;height:26px}
+
+/* ---------- 画面占位（内容，不是界面） ---------- */
+.scene{position:absolute;inset:0;overflow:hidden}
+.scene i{position:absolute;display:block}
+.sc-harbor{background:linear-gradient(180deg,#4d5b63 0%,#7c898d 38%,#a1a9a8 57%,#55626a 57.4%,#3a454b 100%)}
+.sc-harbor .fog{left:0;right:0;top:38%;height:30%;background:linear-gradient(180deg,rgba(214,220,219,0),rgba(214,220,219,.45) 50%,rgba(214,220,219,0))}
+.sc-harbor .pier{left:54%;width:46%;top:55%;height:3%;background:#2a3438}
+.sc-harbor .post{left:90%;top:47%;width:.9%;height:9%;background:#2a3438}
+.sc-harbor .crane{left:68%;top:22%;width:1.2%;height:35.6%;background:#2d373b}
+.sc-harbor .arm{left:60%;top:22%;width:20%;height:1.3%;background:#2d373b}
+.sc-harbor .cab{left:67%;top:22%;width:3.4%;height:4%;background:#2d373b}
+.sc-harbor .lamp{left:90.05%;top:45.5%;width:.8%;aspect-ratio:1;border-radius:50%;background:#efc583}
+.sc-harbor .ref{left:86%;top:60%;width:9%;height:.6%;background:rgba(239,197,131,.35)}
+.sc-tide{background:linear-gradient(180deg,#1e3245 0%,#4c677d 40%,#c2ae94 57%)}
+.sc-tide .sun{left:63%;top:48%;width:9%;aspect-ratio:1;border-radius:50%;background:#efd3a6}
+.sc-tide .sea{left:0;right:0;top:57%;bottom:0;background:linear-gradient(180deg,#36566c,#20384a 45%,#182b39)}
+.sc-tide .w{left:0;right:0;height:.6%;background:rgba(255,255,255,.12)}
+.sc-night{background:linear-gradient(180deg,#0b1222 0%,#1a2440 58%,#090d15 58%)}
+.sc-night .lights{left:0;right:0;top:55.6%;height:1.4%;background:repeating-linear-gradient(90deg,rgba(242,205,140,.85) 0 .7%,transparent .7% 2.6%)}
+.sc-night .moon{left:72%;top:14%;width:7%;aspect-ratio:1;border-radius:50%;background:#d6dbe5;opacity:.85}
+.sc-night .bl{bottom:42%;background:#0f1729}
+.sc-summer{background:linear-gradient(180deg,#e8cc95 0%,#dcab69 54%,#8a8240 54.3%,#59592a 100%)}
+.sc-summer .sun{left:24%;top:24%;width:12%;aspect-ratio:1;border-radius:50%;background:#f8e8c0}
+.sc-summer .tree{left:68%;top:38%;width:10%;height:17%;background:#4b4b23;border-radius:50% 50% 10% 10%}
+.sc-train{background:linear-gradient(180deg,#9cab92 0%,#cfd0b2 48%,#66734d 48.3%,#3e4732 100%)}
+.sc-train .rails{left:0;right:0;top:48.3%;bottom:0;background:#30362a;clip-path:polygon(48% 0,52% 0,78% 100%,22% 100%)}
+.sc-train .pole{left:30%;top:22%;width:1%;height:27%;background:#4a5140}
+.sc-train .wire{left:0;right:0;top:25%;height:.5%;background:#4a5140}
+.sc-glass{background:linear-gradient(180deg,#9bb0bd 0%,#d9e2e6 72%,#c3ccd1 100%)}
+.sc-glass .b{bottom:0;background:#6a808f}
+.sc-dusk{background:linear-gradient(180deg,#252a4b 0%,#7b4e67 46%,#d6925f 68%,#e7b27a 78%)}
+.sc-dusk .m1{left:0;right:0;bottom:0;height:46%;background:#2a2c48;clip-path:polygon(0 55%,16% 22%,30% 46%,50% 8%,68% 42%,84% 26%,100% 50%,100% 100%,0 100%)}
+.sc-dusk .m2{left:0;right:0;bottom:0;height:26%;background:#16182a;clip-path:polygon(0 40%,24% 10%,46% 46%,70% 18%,100% 52%,100% 100%,0 100%)}
+.sc-dusk .fire{left:44%;bottom:13%;width:1.2%;aspect-ratio:1;border-radius:50%;background:#f3c27c}
+.sc-echo{background:radial-gradient(circle at 50% 62%,#6a4470 0 7%,#52325a 7% 15%,#43284b 15% 25%,#36203e 25% 37%,#2a1830 37% 52%,#211327 52%)}
+.sc-shift{background:linear-gradient(180deg,#13221e,#0d1714)}
+.sc-shift .win{left:56%;top:30%;width:16%;height:22%;background:#e6d6a5}
+.sc-shift .win2{left:20%;top:30%;width:16%;height:22%;background:#1c2e29}
+.sc-shift .fig{left:61%;top:38%;width:4%;height:14%;border-radius:40% 40% 0 0;background:#2a2a20}
+.sc-rust{background:linear-gradient(180deg,#5a2e22 0%,#a5573b 54%,#6b3524 54.3%,#3b1e16 100%)}
+.sc-rust .pyl{top:36%;width:.8%;height:19%;background:#2b1610}
+.sc-salt{background:linear-gradient(180deg,#e9e4da 0%,#dcd6ca 58%,#c7bfb0 58.3%,#b8af9f 100%)}
+.sc-salt .fig{left:62%;top:50%;width:1.6%;height:8.4%;border-radius:40% 40% 0 0;background:#2d2a26}
+.sc-salt .line{left:0;right:0;top:58%;height:.5%;background:#a59b8a}
+.sc-snow{background:linear-gradient(180deg,#c5ced5 0%,#eef1f2 56%,#e0e6e9 100%)}
+.sc-snow .t{bottom:30%;width:1.2%;background:#3d4448}
+.sc-snow .gnd{left:0;right:0;bottom:0;height:30%;background:#f3f5f6}
+.qr{background:#fff;border-radius:18px;padding:16px;flex:none;align-self:flex-start}
+.qr svg{display:block}
+
+.vr{position:absolute;inset:0}
+.vr .dimmer{position:absolute;inset:0;background:rgb(6,6,8);opacity:.58;z-index:1}
+body[data-state=paused] .vr .dimmer{opacity:.14}
+.vr .screen{position:absolute;left:304px;top:221px;width:992px;height:558px;overflow:hidden;border-radius:4px;z-index:2}
+.vr .credits{position:absolute;inset:0;background:#0b0b0c}
+.vr .credits i{position:absolute;display:block;height:8px;border-radius:4px;background:rgba(220,220,220,.34)}
+.vr .subt{position:absolute;left:304px;width:992px;text-align:center;font-size:32px;line-height:1.3;font-weight:500;color:#F3F3F1;
+  text-shadow:0 0 4px rgba(0,0,0,.95),0 0 12px rgba(0,0,0,.6);z-index:3}
+.vp{position:absolute;background:rgba(18,19,23,.92);border-radius:24px;color:var(--text);z-index:5}
+.vp .ic{width:26px;height:26px}
+.vround{position:absolute;border-radius:50%;display:grid;place-items:center;z-index:6}
+.vround.pl{width:64px;height:64px;background:var(--text);color:#0E0F12}
+.vround.pl .ic{width:30px;height:30px}
+.vround.pl.hov{background:#fff;transform:scale(1.06)}
+.vround.ex{width:56px;height:56px;background:rgba(18,19,23,.92);color:var(--text)}
+.vt{position:absolute;font-size:22px;line-height:30px;font-weight:500;white-space:nowrap;z-index:6}
+.vtrack{position:absolute;left:508px;width:544px;top:860px;height:6px;border-radius:3px;background:rgba(255,255,255,.22);z-index:6}
+.vtrack .buf{position:absolute;left:0;top:0;bottom:0;width:52%;border-radius:3px;background:rgba(255,255,255,.34)}
+.vtrack .played{position:absolute;left:0;top:0;bottom:0;width:37.8%;border-radius:3px;background:var(--accent)}
+.vtrack.hov{top:858px;height:10px;border-radius:5px}
+.vtrack .tick{position:absolute;top:-8px;width:4px;height:26px;margin-left:-2px;border-radius:2px;background:#fff}
+.vbubble{position:absolute;padding:0 14px;height:40px;line-height:40px;border-radius:12px;background:var(--text);color:#0E0F12;
+  font-size:22px;font-weight:600;z-index:7}
+.vpill{position:absolute;height:56px;padding:0 18px;border-radius:28px;display:flex;align-items:center;gap:8px;
+  font-size:22px;font-weight:600;background:rgba(255,255,255,.10);z-index:6}
+.vpill .ic{width:24px;height:24px}
+.vpill.on{background:rgba(255,255,255,.22)}
+.vtabs{position:absolute;display:flex;gap:6px;z-index:6}
+.vtabs span,.vseg span{height:50px;padding:0 14px;min-width:60px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;
+  font-size:22px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.vtabs span.sel,.vseg span.sel{background:rgba(255,255,255,.22);color:var(--text);font-weight:600}
+.vseg span.hov{background:rgba(255,255,255,.14);color:var(--text);transform:scale(1.04)}
+.vseg{position:absolute;display:flex;gap:4px;z-index:6}
+.vseg span{min-width:72px}
+.vclose{position:absolute;width:50px;height:50px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.10);z-index:6}
+.vclose .ic{width:24px;height:24px}
+.vbtn2{height:52px;padding:0 22px;border-radius:14px;display:inline-flex;align-items:center;gap:8px;font-size:22px;font-weight:600;
+  background:rgba(255,255,255,.12);white-space:nowrap}
+.vbtn2.primary{background:var(--text);color:#0E0F12}
+.vbtn2.hov{transform:scale(1.04)}
+.vbtn2.primary.hov{background:#fff}
+.vbtn2 .ic{width:22px;height:22px}
+.ring{width:26px;height:26px;border-radius:50%;background:conic-gradient(var(--text) 0 72%,rgba(255,255,255,.2) 72% 100%);
+  -webkit-mask:radial-gradient(circle,transparent 8px,#000 9px);mask:radial-gradient(circle,transparent 8px,#000 9px);flex:none}
+.steps{display:flex;gap:6px}
+.steps i{display:block;width:22px;height:8px;border-radius:4px;background:rgba(255,255,255,.22)}
+.steps i.on{background:var(--accent)}
+.ray{position:absolute;inset:0;z-index:20;pointer-events:none}
+.vcur{position:absolute;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;background:#fff;
+  box-shadow:0 0 0 3px rgba(0,0,0,.45),0 0 10px rgba(255,255,255,.35);z-index:21}
+.ctrl{position:absolute;left:1262px;top:936px;width:96px;height:120px;border-radius:44px 44px 30px 30px;background:#26282c;
+  box-shadow:inset 0 0 0 3px #34373c;transform:rotate(-24deg);z-index:19}
+.ctrl::after{content:"";position:absolute;left:24px;top:14px;width:48px;height:48px;border-radius:50%;box-shadow:inset 0 0 0 5px #3d4046}
+.mz{position:absolute;z-index:40;font:500 14px/1.35 "SF Mono",Menlo,monospace;color:#0c1a20;background:#7FD7FF;border-radius:6px;padding:3px 8px;white-space:nowrap}
+.mzb{position:absolute;z-index:39;border:2px dashed #7FD7FF;border-radius:6px}
+.mzl{position:absolute;z-index:39;background:#7FD7FF}
+.anno.layers{right:20px;top:60px;white-space:nowrap}
+.anno.ruler{left:20px;bottom:60px;display:flex;align-items:center;gap:10px}
+.anno.ruler i{display:block;width:200px;height:10px;border:2px solid #f2f2f2;border-top:0}
+
+.anno.note{bottom:62px}
+.anno.st{flex-wrap:wrap;max-width:1560px}
+/* ---------- palette, drawn in texture px (1024 x 768 = 20 x 15 cm) ---------- */
+.palw{position:absolute;transform-origin:0 0;z-index:8}
+.pal{position:absolute;left:0;top:0;width:1024px;height:768px;border-radius:48px;background:rgba(18,19,23,.94);color:var(--text);overflow:hidden}
+.pal .tb{position:absolute;top:24px;height:128px;border-radius:64px;display:flex;align-items:center;justify-content:center;
+  font-size:56px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.pal .tb.sel{background:rgba(255,255,255,.20);color:var(--text);font-weight:600}
+.pal .hb{position:absolute;top:24px;left:872px;width:128px;height:128px;border-radius:64px;display:grid;place-items:center;
+  background:rgba(255,255,255,.10);color:var(--text)}
+.pal .hb.on{background:var(--text);color:#0E0F12}
+.pal .hb .ic{width:56px;height:56px;stroke-width:2}
+.pal .rw{position:absolute;left:24px;width:976px;height:144px;border-radius:32px}
+.pal .rw.hov{background:rgba(255,255,255,.08)}
+.pal .lb{position:absolute;left:32px;top:44px;font-size:56px;line-height:56px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.pal .rw.hov .lb{color:var(--text)}
+.pal .sg{position:absolute;left:224px;top:8px;height:128px;display:flex;gap:8px}
+.pal .sg span{height:128px;border-radius:24px;display:flex;align-items:center;justify-content:center;font-size:56px;font-weight:500;
+  color:var(--text-2);white-space:nowrap}
+.pal .sg span.sel{background:rgba(255,255,255,.20);color:var(--text);font-weight:600}
+.pal .sg span.hv{background:rgba(255,255,255,.12);color:var(--text)}
+.pal .sg span.x{background:rgba(255,255,255,.20);color:var(--text);text-decoration:line-through;text-decoration-thickness:5px}
+.pal .vl{position:absolute;top:8px;height:128px;display:flex;align-items:center;gap:6px;font-size:60px;font-weight:600;white-space:nowrap}
+.pal .vl .ic{width:44px;height:44px;color:var(--text-2);stroke-width:2.6}
+.pal .sl{position:absolute;top:66px;height:12px;border-radius:6px;background:rgba(255,255,255,.22)}
+.pal .sl b{position:absolute;left:0;top:0;bottom:0;border-radius:6px;background:rgba(236,236,238,.72)}
+.pal .sl i{position:absolute;top:-12px;width:6px;height:36px;margin-left:-3px;border-radius:3px;background:rgba(255,255,255,.40)}
+.pal .sl u{position:absolute;top:-16px;width:44px;height:44px;margin-left:-22px;border-radius:22px;background:var(--text)}
+.pal .cp{position:absolute;left:224px;top:8px;width:152px;height:128px;border-radius:24px;display:flex;align-items:center;justify-content:center;
+  gap:12px;font-size:56px;font-weight:500;color:var(--text-2);background:rgba(255,255,255,.08)}
+.pal .cp.on{background:rgba(255,255,255,.20);color:var(--text);font-weight:600}
+.pal .cp.on::before{content:"";width:16px;height:16px;border-radius:8px;background:var(--accent)}
+.pal .rs{position:absolute;left:840px;top:8px;width:128px;height:128px;border-radius:64px;display:grid;place-items:center;
+  background:rgba(255,255,255,.08);color:var(--text-2)}
+.pal .rs .ic{width:52px;height:52px}
+.pal .lk{position:absolute;left:32px;right:32px;top:0;height:144px;display:flex;align-items:center;justify-content:space-between;
+  font-size:56px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.pal .lk .ic{width:52px;height:52px}
+.pal .ms{position:absolute;left:32px;top:44px;font-size:56px;line-height:56px;font-weight:500;color:var(--text-3);white-space:nowrap}
+.pal .ms.c1{color:var(--text-2)}
+.pal .rw.dis .lb,.pal .rw.dis .vl,.pal .rw.dis .sg span,.pal .rw.dis .cp{color:var(--text-3)}
+.pal .rw.dis .sg span.sel{background:rgba(255,255,255,.07);color:var(--text-3)}
+.pal .rw.dis .sl b{background:rgba(255,255,255,.22)}
+.pal .rw.dis .sl u{background:var(--text-3)}
+.pal .why{position:absolute;left:224px;top:44px;font-size:56px;line-height:56px;font-weight:500;color:var(--text-3);white-space:nowrap}
+/* ---------- danmaku on the head view (1 deg = 20 px; 1.4 deg = 28 px) ---------- */
+.dml{position:absolute;left:304px;top:221px;width:992px;height:558px;overflow:hidden;z-index:3;
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 30px,#000 962px,transparent 992px);
+  mask-image:linear-gradient(90deg,transparent 0,#000 30px,#000 962px,transparent 992px)}
+.dmi{position:absolute;font-size:28px;line-height:36px;font-weight:700;white-space:nowrap;color:#F3F3F1;opacity:.8;
+  text-shadow:0 0 1px #0E0F12,1px 1px 1px rgba(14,15,18,.92),-1px -1px 1px rgba(14,15,18,.92),1px -1px 1px rgba(14,15,18,.92),
+  -1px 1px 1px rgba(14,15,18,.92),0 1px 3px rgba(0,0,0,.5)}
+.dmi.fx{transform:translateX(-50%)}
+.subt.box span{background:rgba(14,15,18,.64);padding:2px 12px;border-radius:8px;text-shadow:none}
+/* danmaku button on the control bar */
+.vround.dmb{width:56px;height:56px;background:rgba(255,255,255,.10);font-size:24px;font-weight:700}
+.vround.dmb span{color:var(--accent)}
+.vround.dmb.on{box-shadow:inset 0 0 0 2px rgba(227,168,87,.75)}
+.vround.dmb.off span{color:var(--text-2)}
+.vround.dmb.off i{position:absolute;left:12px;top:27px;width:32px;height:3px;border-radius:2px;background:var(--text-2);transform:rotate(-40deg)}
+.vround.dmb.hov{background:rgba(255,255,255,.20);transform:scale(1.06)}
+/* ---------- annotation helpers (not part of the design) ---------- */
+.spec{position:absolute;z-index:30;font:500 17px/1.6 "PingFang SC","Noto Sans SC","Noto Sans CJK SC",sans-serif;color:#e8e8ea;
+  background:rgba(18,18,20,.86);border-radius:12px;padding:16px 20px}
+.spec h3{font-size:20px;line-height:1.4;font-weight:600;color:#fff;margin:0 0 6px}
+.spec h4{font-size:17px;font-weight:600;color:#fff;margin:12px 0 2px}
+.spec p{margin-top:4px}
+.spec .k{color:#7FD7FF;font:500 15px/1.5 "SF Mono",Menlo,monospace}
+.spec table{border-collapse:collapse;margin-top:6px;width:100%}
+.spec td,.spec th{padding:4px 10px 4px 0;vertical-align:top;border-top:1px solid rgba(255,255,255,.10);text-align:left}
+.spec th{color:#fff;font-weight:600;border-top:0}
+.spec td:first-child{color:#a6a9b0;white-space:nowrap}
+.spec .num td{font-variant-numeric:tabular-nums}
+.spec.sm{font-size:15px;line-height:1.55;padding:12px 18px}
+.spec.sm h3{font-size:17px;margin-bottom:4px}
+.diag{position:absolute;left:0;top:0;z-index:10}
+.diag text{font-family:"PingFang SC","Noto Sans SC","Noto Sans CJK SC",sans-serif}
+.bg-plain{position:absolute;inset:0;background:#101114;z-index:1}
+.cap{position:absolute;z-index:30;font:500 16px/1.5 "PingFang SC","Noto Sans SC",sans-serif;color:#e8e8ea}
+.cap b{color:#fff;font-weight:600}
+.tl{position:absolute;z-index:12;height:22px;border-radius:11px}
+.tl.trig{background:rgba(242,242,242,.82)}
+.tl.stk{background:#8E949E;height:14px;border-radius:7px}
+.tl.adj{background:rgba(127,215,255,.28);height:40px;border-radius:8px}
+.tlab{position:absolute;z-index:13;font:500 15px/1.4 "PingFang SC","Noto Sans SC",sans-serif;color:#cfd2d8;white-space:nowrap}
+.tres{position:absolute;z-index:13;font:600 17px/1.4 "PingFang SC","Noto Sans SC",sans-serif;color:#fff;white-space:nowrap}
+.ring2{position:absolute;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;border:3px solid #fff;
+  box-shadow:0 0 0 3px rgba(0,0,0,.4);z-index:21}
+
+body[data-state=adjust] .vr .dimmer{opacity:.14}
+body[data-state=passthrough] .vr .dimmer{opacity:0}
+body[data-state=presets] .vr .dimmer,body[data-state=limits] .vr .dimmer,body[data-state=pal1] .vr .dimmer,
+body[data-state=pal2] .vr .dimmer{opacity:.9}
+.vshift{position:absolute;inset:0;z-index:2}
+/* the zone: comments clipped and feathered at both ends; outline and backing drawn separately */
+.zn{position:absolute;overflow:hidden;z-index:4}
+.zn .dmi{position:absolute}
+.zo{position:absolute;z-index:5;border:2px dashed rgba(255,255,255,.45);border-radius:2px;pointer-events:none}
+.zo.hov{border-style:solid;border-color:rgba(255,255,255,.7)}
+.zo.grab{border:2px solid #fff}
+.zo.grab i{position:absolute;width:20px;height:20px;border-color:#fff;border-style:solid;border-width:0}
+.zo.grab i.a{left:-6px;top:-6px;border-left-width:5px;border-top-width:5px}
+.zo.grab i.b{right:-6px;top:-6px;border-right-width:5px;border-top-width:5px}
+.zo.grab i.c{left:-6px;bottom:-6px;border-left-width:5px;border-bottom-width:5px}
+.zo.grab i.d{right:-6px;bottom:-6px;border-right-width:5px;border-bottom-width:5px}
+.zbk{position:absolute;z-index:3;background:#0E0F12;border-radius:20px;filter:blur(14px)}
+.ghostline{position:absolute;z-index:39;height:0;border-top:2px dashed #EE8577}
+/* readout in the toast slot (24 x 2.8 deg) */
+.rdo{position:absolute;height:56px;border-radius:28px;display:flex;align-items:center;gap:12px;padding:0 22px;white-space:nowrap;
+  font-size:22px;font-weight:500;background:rgba(18,19,23,.92);color:var(--text);z-index:6}
+.rdo b{font-weight:600}
+.rdo .ic{width:24px;height:24px}
+/* palette: second-page nav row split into two halves */
+.pal .lk2{position:absolute;left:0;right:0;top:0;height:144px;display:flex}
+.pal .lk2 span{flex:1;display:flex;align-items:center;gap:8px;padding:0 32px;font-size:56px;font-weight:500;color:var(--text-2);white-space:nowrap}
+.pal .lk2 span+span{justify-content:flex-end;box-shadow:inset 3px 0 0 rgba(255,255,255,.14)}
+.pal .lk2 .ic{width:52px;height:52px}
+.pal .rw.chg{background:rgba(255,255,255,.14)}
+/* mini overview views */
+.mini{position:absolute;z-index:11;border-radius:10px;background:#15171b;overflow:hidden}
+.mini .pic{position:absolute;overflow:hidden;border-radius:2px}
+.mini .zr{position:absolute;background:rgba(127,215,255,.16);border:2px dashed #7FD7FF}
+.mini .zr i{position:absolute;height:4px;border-radius:2px;background:rgba(243,243,241,.85)}
+.mini .cb{position:absolute;border-radius:6px;background:rgba(160,164,172,.55)}
+.mini .fov{position:absolute;top:0;bottom:0;width:0;border-left:2px dotted rgba(255,255,255,.22)}
+.mini .eye{position:absolute;left:0;right:0;height:0;border-top:1px solid rgba(255,255,255,.12)}
+.mini .ok{position:absolute;right:10px;top:8px;font:600 15px/1.4 "PingFang SC","Noto Sans SC",sans-serif;padding:2px 8px;border-radius:6px}
+.mini .ok.y{background:rgba(143,227,176,.18);color:#8FE3B0}
+.mini .ok.n{background:rgba(255,255,255,.08);color:#a6a9b0}
+/* 2D settings rows */
+.sl2{position:relative;width:240px;height:6px;border-radius:3px;background:rgba(255,255,255,.22);flex:none}
+.sl2 b{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:rgba(236,236,238,.72)}
+.sl2 u{position:absolute;top:-11px;width:28px;height:28px;margin-left:-14px;border-radius:14px;background:var(--text)}
+.sl2 i{position:absolute;top:-7px;width:3px;height:20px;margin-left:-1px;border-radius:2px;background:rgba(255,255,255,.35)}
+.row .vnum{font-size:26px;font-weight:600;min-width:120px;text-align:right;white-space:nowrap}
+.row.dis .label,.row.dis .vnum{color:var(--text-3)}
+</style></head><body data-default="presets"><svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.6v12.8c0 .9 1 1.4 1.7.9l9.6-6.4a1.1 1.1 0 0 0 0-1.8L9.7 4.7C9 4.2 8 4.7 8 5.6z" fill="currentColor" stroke="none"/></symbol><symbol id="i-pause" viewBox="0 0 24 24"><rect x="6.3" y="5" width="4" height="14" rx="1.3" fill="currentColor" stroke="none"/><rect x="13.7" y="5" width="4" height="14" rx="1.3" fill="currentColor" stroke="none"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.2"/><path d="M15.3 15.3 20 20"/></symbol><symbol id="i-gear" viewBox="0 0 24 24"><path d="M18.98 9.87 L21.48 10.50 L21.48 13.50 L18.98 14.13 L18.45 15.43 L19.77 17.64 L17.64 19.77 L15.43 18.45 L14.13 18.98 L13.50 21.48 L10.50 21.48 L9.87 18.98 L8.57 18.45 L6.36 19.77 L4.23 17.64 L5.55 15.43 L5.02 14.13 L2.52 13.50 L2.52 10.50 L5.02 9.87 L5.55 8.57 L4.23 6.36 L6.36 4.23 L8.57 5.55 L9.87 5.02 L10.50 2.52 L13.50 2.52 L14.13 5.02 L15.43 5.55 L17.64 4.23 L19.77 6.36 L18.45 8.57 Z"/><circle cx="12" cy="12" r="3.1"/></symbol><symbol id="i-chev-l" viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></symbol><symbol id="i-chev-r" viewBox="0 0 24 24"><path d="M9.5 5.5 16 12l-6.5 6.5"/></symbol><symbol id="i-chev-d" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.6 4.6L19 7.5"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol><symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h8.5M17.5 7H20M4 17h2.5M11.5 17H20"/><circle cx="15" cy="7" r="2.4"/><circle cx="9" cy="17" r="2.4"/></symbol><symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 19.3s-7.4-4.5-7.4-9.9A4.1 4.1 0 0 1 12 7.1a4.1 4.1 0 0 1 7.4 2.3c0 5.4-7.4 9.9-7.4 9.9z"/></symbol><symbol id="i-restart" viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.1-5"/><path d="M5 4.8V9h4.2"/></symbol><symbol id="i-cast" viewBox="0 0 24 24"><path d="M9 4.5h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-5"/><rect x="3" y="10" width="7" height="10.5" rx="1.8"/></symbol><symbol id="i-computer" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></symbol><symbol id="i-tablet" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2.5"/><path d="M10.8 18h2.4"/></symbol><symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2.8" width="10" height="18.4" rx="2.4"/><path d="M10.8 18.2h2.4"/></symbol><symbol id="i-server" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="1.8"/><rect x="4" y="13" width="16" height="7" rx="1.8"/><path d="M8 7.5h.01M8 16.5h.01"/></symbol><symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.6 18.5h9.6a3.9 3.9 0 0 0 .5-7.8 5.5 5.5 0 0 0-10.6 1.5 3.2 3.2 0 0 0 .5 6.3z"/></symbol><symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.3a1.9 1.9 0 0 1 1.9-1.9h3.9l2 2.1h7.3a1.9 1.9 0 0 1 1.9 1.9v7.9a1.9 1.9 0 0 1-1.9 1.9H5.4a1.9 1.9 0 0 1-1.9-1.9z"/></symbol><symbol id="i-headset" viewBox="0 0 24 24"><path d="M3.5 9.6A2.6 2.6 0 0 1 6.1 7h11.8a2.6 2.6 0 0 1 2.6 2.6v4.8a2.6 2.6 0 0 1-2.6 2.6h-2.7l-1.9-2.2a1.7 1.7 0 0 0-2.6 0L8.8 17H6.1a2.6 2.6 0 0 1-2.6-2.6z"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.1-5"/><path d="M19 4.8V9h-4.2"/></symbol><symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 7.6v5.2M12 16.3h.01"/></symbol><symbol id="i-cube" viewBox="0 0 24 24"><path d="M12 3.6l7.4 4v8.8L12 20.4l-7.4-4V7.6z"/><path d="M4.6 7.6 12 11.6l7.4-4M12 11.6v8.8"/></symbol><symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10V8.5h1.6M17 10V8.5h-1.6M7 14v1.5h1.6M17 14v1.5h-1.6"/></symbol><symbol id="i-subtitles" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.4"/><path d="M7 12.5h3.5M13 12.5h4M7 15.5h7"/></symbol><symbol id="i-audio" viewBox="0 0 24 24"><path d="M4.5 9.5h3l4.5-4v13l-4.5-4h-3z"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6M18 6.7a7.6 7.6 0 0 1 0 10.6"/></symbol><symbol id="i-env" viewBox="0 0 24 24"><path d="M3 18.5 9 10.5l3.6 4.8 2.4-3 6 6.2z"/><circle cx="16.5" cy="6.8" r="1.8"/></symbol><symbol id="i-move" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16M9.2 6.8 12 4l2.8 2.8M9.2 17.2 12 20l2.8-2.8M6.8 9.2 4 12l2.8 2.8M17.2 9.2 20 12l-2.8 2.8"/></symbol><symbol id="i-tap" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none"/></symbol><symbol id="i-stick" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M5.6 9 2.8 12l2.8 3M18.4 9l2.8 3-2.8 3"/></symbol><symbol id="i-wifi" viewBox="0 0 24 24"><path d="M3.5 9.6a12 12 0 0 1 17 0M6.6 12.9a7.6 7.6 0 0 1 10.8 0M9.6 16.1a3.3 3.3 0 0 1 4.8 0"/><path d="M12 19.4h.01"/></symbol><symbol id="i-spinner" viewBox="0 0 24 24"><path d="M12 3.5a8.5 8.5 0 1 1-8.5 8.5"/></symbol><symbol id="i-dim" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none"/></symbol><symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 7.4V12l3.2 2.1"/></symbol><symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.4" width="6" height="11.2" rx="3"/><path d="M5.6 11.4a6.4 6.4 0 0 0 12.8 0M12 17.8v2.8"/></symbol><symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.4" r="3.7"/><path d="M4.8 19.8a7.2 7.2 0 0 1 14.4 0"/></symbol><symbol id="i-fill-in" viewBox="0 0 24 24"><path d="M17.5 17.5 7.4 7.4M7 15.2V7h8.2"/></symbol></svg><div class="canvas"><svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3.6h6l-.9 5.6 3.1 3.2H6.8l3.1-3.2z"/><path d="M12 12.4v8"/></symbol><symbol id="i-dist" viewBox="0 0 24 24"><path d="M12 3.5v17M8.2 7.3 12 3.5l3.8 3.8M8.2 16.7 12 20.5l3.8-3.8"/></symbol><symbol id="i-size" viewBox="0 0 24 24"><path d="M4.5 9.5v-5h5M19.5 14.5v5h-5M4.5 4.5l6 6M19.5 19.5l-6-6"/></symbol><symbol id="i-pinch" viewBox="0 0 24 24"><path d="M7 13.5c0-3 2-5.5 5-5.5"/><circle cx="12" cy="8" r="2.2"/><path d="M12 10.2v8.3M8.5 18.5h7"/></symbol></svg><div class="room"><i class="wall"></i><i class="spill"></i><i class="ceil"></i><i class="win"></i><i class="tree"></i><i class="curtain"></i><i class="shelf"><b style="top:130px"></b><b style="top:270px"></b><b style="top:410px"></b><span class="books" style="top:60px"><u style="height:62px;background:#a39a8a"></u><u style="height:52px;background:#a39a8a"></u><u style="height:59px;background:#5b5148"></u><u style="height:59px;background:#b0a796"></u><u style="height:69px;background:#c5b9a5"></u><u style="height:47px;background:#5b5148"></u><u style="height:44px;background:#b0a796"></u></span><span class="books" style="top:200px"><u style="height:46px;background:#a39a8a"></u><u style="height:55px;background:#56606a"></u><u style="height:67px;background:#6e7b6a"></u><u style="height:52px;background:#c5b9a5"></u><u style="height:63px;background:#7a5a48"></u><u style="height:62px;background:#56606a"></u></span><span class="books" style="top:340px"><u style="height:62px;background:#56606a"></u><u style="height:55px;background:#5b5148"></u><u style="height:64px;background:#a39a8a"></u><u style="height:63px;background:#7a5a48"></u><u style="height:70px;background:#5b5148"></u><u style="height:52px;background:#c5b9a5"></u><u style="height:50px;background:#5b5148"></u></span></i><i class="lamp"></i><i class="shade"></i><i class="floor"></i><i class="base"></i><i class="plant"></i><i class="pot"></i></div><svg class="grain" width="1600" height="1000"><filter id="grain-f"><feTurbulence type="fractalNoise" baseFrequency=".85" numOctaves="2" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="1600" height="1000" filter="url(#grain-f)"/></svg><div class="vr"><div class="dimmer"></div><div data-st="presets"><div class="mini" style="left:40px;top:96px;width:550px;height:320px"><div class="eye" style="top:160px"></div><div class="fov" style="left:12px"></div><div class="fov" style="left:538px"></div><div class="pic" style="left:150px;top:90px;width:250px;height:140px"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="zr" style="left:150px;top:90px;width:250px;height:70px"><i style="left:12px;top:4px;width:38px"></i><i style="left:79px;top:13px;width:61px"></i><i style="left:146px;top:22px;width:44px"></i><i style="left:53px;top:31px;width:67px"></i><i style="left:120px;top:40px;width:50px"></i><i style="left:27px;top:50px;width:73px"></i><i style="left:94px;top:59px;width:56px"></i><i style="left:161px;top:4px;width:39px"></i><i style="left:68px;top:13px;width:62px"></i><i style="left:135px;top:22px;width:45px"></i><i style="left:42px;top:31px;width:68px"></i><i style="left:109px;top:40px;width:51px"></i><i style="left:16px;top:50px;width:74px"></i><i style="left:83px;top:59px;width:57px"></i><i style="left:150px;top:4px;width:40px"></i><i style="left:57px;top:13px;width:63px"></i><i style="left:124px;top:22px;width:46px"></i><i style="left:31px;top:31px;width:69px"></i><i style="left:98px;top:40px;width:52px"></i><i style="left:165px;top:50px;width:75px"></i><i style="left:72px;top:59px;width:58px"></i></div><div class="cb" style="left:175px;top:236px;width:200px;height:28px"></div><span class="ok n">挡上半屏</span></div><div class="cap" style="left:40px;top:424px;width:550px"><b>屏内（出厂）</b> · 和现在一样：画面上半屏，7 条轨道（50° 屏幕）。</div><div class="mini" style="left:620px;top:96px;width:550px;height:320px"><div class="eye" style="top:160px"></div><div class="fov" style="left:12px"></div><div class="fov" style="left:538px"></div><div class="pic" style="left:150px;top:90px;width:250px;height:140px"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="zr" style="left:130px;top:55px;width:290px;height:30px"><i style="left:12px;top:4px;width:38px"></i><i style="left:79px;top:13px;width:61px"></i><i style="left:146px;top:22px;width:44px"></i><i style="left:13px;top:4px;width:67px"></i><i style="left:80px;top:13px;width:50px"></i><i style="left:147px;top:22px;width:73px"></i><i style="left:14px;top:4px;width:56px"></i><i style="left:81px;top:13px;width:39px"></i><i style="left:148px;top:22px;width:62px"></i></div><div class="cb" style="left:175px;top:236px;width:200px;height:28px"></div><span class="ok y">不挡画面</span></div><div class="cap" style="left:620px;top:424px;width:550px"><b>上方</b> · 画面上沿外 1°：+15° 到 +21°，宽 58°（屏幕 + 两边各 4°），3 行。</div><div class="mini" style="left:40px;top:520px;width:550px;height:320px"><div class="eye" style="top:160px"></div><div class="fov" style="left:12px"></div><div class="fov" style="left:538px"></div><div class="pic" style="left:150px;top:90px;width:250px;height:140px"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="zr" style="left:130px;top:235px;width:290px;height:30px"><i style="left:12px;top:4px;width:38px"></i><i style="left:79px;top:13px;width:61px"></i><i style="left:146px;top:22px;width:44px"></i><i style="left:13px;top:4px;width:67px"></i><i style="left:80px;top:13px;width:50px"></i><i style="left:147px;top:22px;width:73px"></i><i style="left:14px;top:4px;width:56px"></i><i style="left:81px;top:13px;width:39px"></i><i style="left:148px;top:22px;width:62px"></i></div><div class="cb" style="left:175px;top:272px;width:200px;height:28px"></div><span class="ok y">不挡画面</span></div><div class="cap" style="left:40px;top:848px;width:550px"><b>下方</b> · 画面下沿外 1°：−15° 到 −21°，3 行。控制条跟着下沉 7°（灰条）。</div><div class="mini" style="left:620px;top:520px;width:550px;height:320px"><div class="eye" style="top:160px"></div><div class="fov" style="left:12px"></div><div class="fov" style="left:538px"></div><div class="pic" style="left:150px;top:90px;width:250px;height:140px"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="zr" style="left:50px;top:55px;width:450px;height:30px"><i style="left:12px;top:4px;width:38px"></i><i style="left:79px;top:13px;width:61px"></i><i style="left:146px;top:22px;width:44px"></i><i style="left:213px;top:4px;width:67px"></i><i style="left:280px;top:13px;width:50px"></i><i style="left:347px;top:22px;width:73px"></i><i style="left:54px;top:4px;width:56px"></i><i style="left:121px;top:13px;width:39px"></i><i style="left:188px;top:22px;width:62px"></i></div><div class="cb" style="left:175px;top:236px;width:200px;height:28px"></div><span class="ok y">不挡画面</span></div><div class="cap" style="left:620px;top:848px;width:550px"><b>环绕</b> · 和上方同高，宽 90°（屏幕 + 两边各 20°）：从视野边上飞进来。</div><div class="mz" style="left:40px;top:62px">每格 1° = 5 px · 视野画 110° × 64° · 点线 = PICO 4 水平视场 ±52.5° · 灰条 = 控制条</div><div class="spec" style="left:1196px;top:84px;width:374px"><h3>四个位置</h3><p>弹幕画在一块独立的「弹幕区」里，挂在屏幕上。屏内是出厂值，其余三个都在画面外面，<b>不挡画面</b>。</p><table class="num"><tr><th></th><th>宽</th><th>离画面</th><th>行</th></tr><tr><td>屏内</td><td>= 屏幕</td><td>—</td><td>半屏</td></tr><tr><td>上方</td><td>S + 8°</td><td>+1.0°</td><td>3</td></tr><tr><td>下方</td><td>S + 8°</td><td>+1.0°</td><td>3</td></tr><tr><td>环绕</td><td>S + 40°</td><td>+1.0°</td><td>3</td></tr></table><p style="margin-top:8px">S = 屏幕宽。宽度存成「每边多出多少」，所以屏幕变大变小，弹幕区跟着变。宽度最多 100°。</p><h4>为什么叫「屏内」</h4><p>调色板一行放 4 个选项，每个只有 142 texel，放得下 2 个字。「贴屏」已经是漂浮感里「深度贴着画面」的意思，不能再用。</p><h4>每个位置记住自己的微调</h4><p>上方改成 4 行，换到下方再换回来，还是 4 行。环绕和上方各记一份。</p><h4>容量</h4><p>每行每秒能进几条，只看速度和弹幕长度，和宽度无关。3 行大约是半屏 7 行的 3/7，热闹的片子会多丢一些（等 1 s 没有空轨道就丢，§6.10）。</p></div></div><div data-st="above"><div class="vshift" style="transform:translateY(40px)"><div class="screen"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="subt" style="top:716px">雾再大，灯也得亮着。</div><div class="zn" style="left:220px;top:81px;width:1160px;height:119px;-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px);mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px)"><span class="dmi" style="left:40px;top:5px">这雾拍得太绝了</span><span class="dmi" style="left:900px;top:5px">灯塔那段</span><span class="dmi" style="left:160px;top:41px">BGM 是什么</span><span class="dmi" style="left:610px;top:41px;color:#8FE3B0">这个构图像油画</span><span class="dmi" style="left:10px;top:78px">从片头追到这里</span><span class="dmi" style="left:380px;top:78px">哈哈哈哈哈 ×12</span><span class="dmi" style="left:820px;top:78px">老船长好帅</span><span class="dmi fx" style="left:580px;top:5px;color:#FFD86B">前方高能预警</span></div><div class="mz" style="left:1392px;top:78.79999999999995px">+21.0°</div><div class="mz" style="left:1392px;top:178px">+15.0°</div><div class="mz" style="left:1312px;top:224px">画面上沿 +14°</div><div class="mz" style="left:220px;top:46.799999999999955px">宽 58° = 屏幕 50° + 两边各 4°；两端各 4° 羽化（正好是多出来的那段）</div><div class="mz" style="left:60px;top:214px">弹幕区三层深度：</div><div class="mz" style="left:60px;top:240px">远 2.77 m</div><div class="mz" style="left:60px;top:266px">中 2.48 m</div><div class="mz" style="left:60px;top:292px">近 2.25 m</div><div class="mz" style="left:940px;top:640px">画面完全露出来：弹幕都在上沿外面</div><div class="mz" style="left:940px;top:668px">离屏时「内容」项取 0：弹幕区深度固定，不读深度图</div><div class="mz" style="left:940px;top:696px">远层 φ 0.10°（漂浮感自动 +0），层次中 → 近层 0.40°</div><div class="mz" style="left:304px;top:800px">字幕留在画面里（下沿上方 2°），规则不变</div><div class="mz" style="left:220px;top:210px">顶部弹幕：从第 1 行往下排，以屏幕中心为中</div></div></div><div data-st="below"><div class="vshift" style="transform:translateY(-120px)"><div class="screen"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="subt" style="top:716px">雾再大，灯也得亮着。</div><div class="zn" style="left:220px;top:800px;width:1160px;height:119px;-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px);mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px)"><span class="dmi" style="left:120px;top:5px">这里配乐绝了</span><span class="dmi" style="left:640px;top:5px">下集预告呢</span><span class="dmi" style="left:20px;top:41px">有人 2026 年还在看吗</span><span class="dmi" style="left:560px;top:41px;color:#FFA8BA">原来他早就知道</span><span class="dmi" style="left:980px;top:41px">泪目</span><span class="dmi" style="left:300px;top:78px">镜头一直在晃</span><span class="dmi" style="left:760px;top:78px">好安静的一段</span></div><div class="abs" style="left:0;top:0;width:1600px;height:1000px;transform:translateY(140px);z-index:6"><div class="vround ex" style="left:330px;top:834px"><svg class="ic " style=""><use href="#i-chev-l"/></svg></div><div class="vp" style="left:400px;top:806px;width:800px;height:112px"></div><div class="vround pl" style="left:420px;top:830px"><svg class="ic " style=""><use href="#i-pause"/></svg></div><div class="vt" style="left:508px;top:818px"><b style="font-weight:600">雾港</b><span class="c2"> · 2025 · 来自 小站</span></div><div class="vtrack" style="width:464px"><div class="buf"></div><div class="played"></div></div><div class="vt c2" style="left:508px;top:874px">0:42:18</div><div class="vt c2" style="left:872px;top:874px;width:100px;text-align:right">-1:09:42</div><div class="vround dmb on" style="left:996px;top:834px"><span>弹</span></div><div class="vpill" style="left:1076px;top:834px"><svg class="ic " style=""><use href="#i-sliders"/></svg>调整</div></div><div class="mz" style="left:1392px;top:794px">−15.0°</div><div class="mz" style="left:1392px;top:905.2px">−21.0°</div><div class="mz" style="left:1212px;top:950.0px">控制条 −22.3° … −27.9°（原来 −15.3° … −20.9°）</div><div class="mz" style="left:1212px;top:978.0px">俯角限制 10–30° 不变；下沿下限 −23° 就是为了它</div><div class="mz" style="left:220px;top:766px">离画面 1.0° · 下方不能往画面里压：那里是字幕</div><div class="mz" style="left:980px;top:240px">视线在这张图里往下移了 6°（画面整体上移）</div><div class="mz" style="left:980px;top:268px">自然视线本来就在平视以下 10–15°：下方最省力</div><div class="mz" style="left:40px;top:300px">提示 / 读数槽位：</div><div class="mz" style="left:40px;top:326px">降到弹幕区下沿下 2.7°</div><div class="mz" style="left:40px;top:352px">弹出卡片跟控制条下沉</div></div></div><div data-st="wrap"><div class="abs" style="left:525px;top:286px;width:550px;height:308px;overflow:hidden;border-radius:3px;z-index:2"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div><div class="subt" style="left:0;width:550px;top:268px;font-size:18px">雾再大，灯也得亮着。</div></div><div class="zn" style="left:305px;top:209px;width:990px;height:66px;-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 44px,#000 946px,transparent 990px);mask-image:linear-gradient(90deg,transparent 0,#000 44px,#000 946px,transparent 990px)"><span style="position:absolute;left:30px;top:3px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">第三刷打卡</span><span style="position:absolute;left:300px;top:3px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">这雾拍得太绝了</span><span style="position:absolute;left:640px;top:3px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">灯塔那段</span><span style="position:absolute;left:860px;top:3px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">从片头追到这里</span><span style="position:absolute;left:120px;top:23px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">前面那段铺垫好长</span><span style="position:absolute;left:470px;top:23px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">BGM 是什么</span><span style="position:absolute;left:760px;top:23px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">这个构图像油画</span><span style="position:absolute;left:10px;top:43px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">哈哈哈哈哈 ×12</span><span style="position:absolute;left:260px;top:43px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">老船长好帅</span><span style="position:absolute;left:560px;top:43px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">原来他早就知道</span><span style="position:absolute;left:900px;top:43px;font-size:15px;line-height:20px;font-weight:700;color:#F3F3F1;opacity:.8;white-space:nowrap;text-shadow:0 0 1px #0E0F12,1px 1px 1px #0E0F12,-1px -1px 1px #0E0F12">泪目</span></div><svg class="diag" width="1600" height="1000" style="z-index:12"><defs><marker id="awr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#7FD7FF"/></marker></defs><line x1="222" y1="90" x2="222" y2="840" stroke="#a6a9b0" stroke-opacity=".55" stroke-width="2" stroke-dasharray="6 6"/><text x="230" y="112" fill="#a6a9b0" font-size="15">PICO 4 视场 ±52.5°</text><line x1="1378" y1="90" x2="1378" y2="840" stroke="#a6a9b0" stroke-opacity=".55" stroke-width="2" stroke-dasharray="6 6"/><line x1="250" y1="90" x2="250" y2="840" stroke="#EE8577" stroke-opacity=".55" stroke-width="2" stroke-dasharray="6 6"/><text x="258" y="134" fill="#EE8577" font-size="15">宽度上限 100°</text><line x1="1350" y1="90" x2="1350" y2="840" stroke="#EE8577" stroke-opacity=".55" stroke-width="2" stroke-dasharray="6 6"/><line x1="1295" y1="187" x2="1075" y2="187" stroke="#7FD7FF" stroke-width="2.5" marker-end="url(#awr)"/><line x1="1075" y1="179" x2="1075" y2="286" stroke="#7FD7FF" stroke-opacity=".5" stroke-dasharray="3 4"/><text x="1185" y="175" fill="#7FD7FF" font-size="15" text-anchor="middle">多走 20° ≈ 2.7 s</text></svg><div class="mz" style="left:305px;top:175.44px">环绕：宽 90°（屏幕 50° + 两边各 20°），以人为中心的柱面，两端各 4° 羽化</div><div class="mz" style="left:1085px;top:294px">弹幕按 timeMs − 20° ÷ v 提前出发，在 timeMs 正好到屏幕右缘的方位</div><div class="mz" style="left:1085px;top:322px">速度按屏幕宽算（8 s 横穿 50°），不按弹幕区宽：宽了不会变快</div><div class="mz" style="left:305px;top:615px">每格 1° = 11 px · 视野画 145° × 80°，比头显宽，为了看到弹幕区两端</div><div class="mz" style="left:305px;top:643px">整条弹幕区在视场里：看着屏幕中心时，弹幕不会从视野外或身后冒出来</div><div class="mz" style="left:305px;top:671px">宽 > S + 10° 时改用以人为中心的柱面：平面两端会远出 40% 以上，字变小、深度跑到画面后面</div></div><div data-st="pal1"><div class="palw" style="left:60px;top:120px;transform:scale(0.75)"><div class="pal"><div class="tb" style="left:24px;width:128px">3D</div><div class="tb" style="left:160px;width:144px">屏幕</div><div class="tb sel" style="left:312px;width:144px">弹幕</div><div class="tb" style="left:464px;width:256px">字幕音轨</div><div class="hb"><svg class="ic " style=""><use href="#i-pin"/></svg></div><div class="rw" style="top:168px"><div class="lb">弹幕</div><div class="sg"><span class="sel" style="width:292px">开</span><span class="" style="width:292px">关</span></div></div><div class="rw hov" style="top:312px"><div class="lb">位置</div><div class="sg"><span class="" style="width:142px">屏内</span><span class="sel" style="width:142px">上方</span><span class="" style="width:142px">下方</span><span class="hv" style="width:142px">环绕</span></div><div class="rs"><svg class="ic " style=""><use href="#i-restart"/></svg></div></div><div class="rw" style="top:456px"><div class="lb">不透明</div><div class="vl" style="left:224px">80%</div><div class="sl" style="left:520px;width:296px"><b style="width:75.0%"></b><i style="left:75.0%"></i><u style="left:75.0%"></u></div></div><div class="rw" style="top:600px"><div class="lk"><span>更多：弹幕区 · 字号 · 屏蔽</span><svg class="ic " style=""><use href="#i-chev-r"/></svg></div></div></div></div><div class="mz" style="left:60px;top:712px">第 2 行原来是「区域」，换成「位置」：选一个位置 = 换一组值（宽度、离画面、行数）</div><div class="mz" style="left:60px;top:742px">4 个选项各 142 texel：每个最多 2 个字（56 texel 的字）</div><div class="mz" style="left:60px;top:772px">复位钮：不在屏内时出现，按下回到屏内；各位置记住的微调不丢</div><div class="mz" style="left:60px;top:802px">射线在「环绕」上：悬停提亮。右手摇杆左右 = 走一个选项</div><div class="spec" style="left:880px;top:84px;width:690px"><h3>弹幕 · 第 1 页</h3><table><tr><td>弹幕</td><td>开 / 关（不变）</td></tr><tr><td>位置</td><td><b>屏内</b> / 上方 / 下方 / 环绕。改了立即生效：屏幕上正在飞的弹幕 200 ms 淡出，新的按新位置出发</td></tr><tr><td>不透明</td><td>20–100%（不变）</td></tr><tr><td>更多</td><td>进第 2 页「弹幕区」：宽度 · 离画面 · 行数</td></tr></table><h4>三页</h4><p>1 常用 → 2 弹幕区 → 3 外观（字号 · 速度 · 屏蔽）。左手摇杆上下按顺序翻页，到头连振两下。切到别的标签再回来，回到第 1 页。</p><h4>「区域」去哪了</h4><p>在第 2 页第 3 行：屏内时是「区域：全屏 / 半屏 / 1/4」，其余位置是「行数」。位置本身已经说了弹幕在哪，区域只是屏内的细分。</p><h4>调的时候看得见</h4><p>弹幕标签开着时，头显里画出弹幕区的外框；暂停、这一段没人发或片源没有弹幕时，每行放一条会动的预览（见「调整中」）。</p><h4>片源没有弹幕</h4><p>第 1 行写「这个片源没有弹幕 · 下面的设置对所有片子生效」，其余行照常能改，并出预览。</p></div></div><div data-st="pal2"><div class="palw" style="left:40px;top:100px;transform:scale(0.6)"><div class="pal"><div class="tb" style="left:24px;width:128px">3D</div><div class="tb" style="left:160px;width:144px">屏幕</div><div class="tb sel" style="left:312px;width:144px">弹幕</div><div class="tb" style="left:464px;width:256px">字幕音轨</div><div class="hb"><svg class="ic " style=""><use href="#i-pin"/></svg></div><div class="rw" style="top:168px"><div class="lb">宽度</div><div class="vl" style="left:224px">58°</div><div class="sl" style="left:520px;width:296px"><b style="width:16.0%"></b><i style="left:0.0%"></i><i style="left:16.0%"></i><i style="left:80.0%"></i><i style="left:100.0%"></i><u style="left:16.0%"></u></div></div><div class="rw hov" style="top:312px"><div class="lb">离画面</div><div class="vl" style="left:224px"><svg class="ic " style=""><use href="#i-chev-l"/></svg>1.0°<svg class="ic " style=""><use href="#i-chev-r"/></svg></div><div class="sl" style="left:520px;width:296px"><b style="width:44.4%"></b><i style="left:33.3%"></i><i style="left:44.4%"></i><u style="left:44.4%"></u></div></div><div class="rw" style="top:456px"><div class="lb">行数</div><div class="vl" style="left:224px">3 行</div><div class="sl" style="left:520px;width:296px"><b style="width:50.0%"></b><i style="left:0.0%"></i><i style="left:25.0%"></i><i style="left:50.0%"></i><i style="left:75.0%"></i><i style="left:100.0%"></i><u style="left:50.0%"></u></div></div><div class="rw" style="top:600px"><div class="lk2"><span><svg class="ic " style=""><use href="#i-chev-l"/></svg> 返回</span><span>字号 · 速度 <svg class="ic " style=""><use href="#i-chev-r"/></svg></span></div></div></div></div><div class="palw" style="left:40px;top:600px;transform:scale(0.36)"><div class="pal"><div class="tb" style="left:24px;width:128px">3D</div><div class="tb" style="left:160px;width:144px">屏幕</div><div class="tb sel" style="left:312px;width:144px">弹幕</div><div class="tb" style="left:464px;width:256px">字幕音轨</div><div class="hb"><svg class="ic " style=""><use href="#i-pin"/></svg></div><div class="rw dis" style="top:168px"><div class="lb">宽度</div><div class="why">屏内时和屏幕一样宽</div></div><div class="rw dis" style="top:312px"><div class="lb">离画面</div><div class="why">屏内时在画面里</div></div><div class="rw hov" style="top:456px"><div class="lb">区域</div><div class="sg"><span class="" style="width:192px">全屏</span><span class="sel" style="width:192px">半屏</span><span class="" style="width:192px">1/4</span></div></div><div class="rw" style="top:600px"><div class="lk2"><span><svg class="ic " style=""><use href="#i-chev-l"/></svg> 返回</span><span>字号 · 速度 <svg class="ic " style=""><use href="#i-chev-r"/></svg></span></div></div></div></div><div class="palw" style="left:430px;top:600px;transform:scale(0.36)"><div class="pal"><div class="tb" style="left:24px;width:128px">3D</div><div class="tb" style="left:160px;width:144px">屏幕</div><div class="tb sel" style="left:312px;width:144px">弹幕</div><div class="tb" style="left:464px;width:256px">字幕音轨</div><div class="hb"><svg class="ic " style=""><use href="#i-pin"/></svg></div><div class="rw" style="top:168px"><div class="lb">字号</div><div class="sg"><span class="" style="width:192px">小</span><span class="sel" style="width:192px">中</span><span class="" style="width:192px">大</span></div></div><div class="rw" style="top:312px"><div class="lb">速度</div><div class="sg"><span class="" style="width:192px">慢</span><span class="sel" style="width:192px">标准</span><span class="" style="width:192px">快</span></div></div><div class="rw" style="top:456px"><div class="lb">屏蔽</div><div class="sg"><span class="" style="width:142px">滚动</span><span class="" style="width:142px">顶部</span><span class="" style="width:142px">底部</span><span class="" style="width:142px">彩色</span></div></div><div class="rw" style="top:600px"><div class="lk"><span><svg class="ic " style=""><use href="#i-chev-l"/></svg> 返回</span><span></span></div></div></div></div><div class="mz" style="left:40px;top:66px">第 2 页 · 弹幕区（上方）· 贴图按 0.6 显示</div><div class="mz" style="left:40px;top:568px">屏内时：宽度、离画面变灰并写原因</div><div class="mz" style="left:430px;top:568px">第 3 页 · 外观（原来的第 2 页）</div><div class="mz" style="left:40px;top:886px">第 4 行分两半，各 488 × 144（9.5 × 2.8 cm）：左回第 1 页，右去第 3 页</div><div class="spec" style="left:830px;top:84px;width:740px"><h3>弹幕 · 第 2 页「弹幕区」</h3><table class="num"><tr><th></th><th>范围</th><th>每格</th><th>档位</th></tr><tr><td>宽度</td><td>S … min(S + 50°, 100°)</td><td>2°</td><td>S · S + 8 · S + 40</td></tr><tr><td>离画面</td><td>上方、环绕 −3.0 … +6.0°<br>下方 +0.5 … +6.0°</td><td>0.5°</td><td>0 · 1.0°</td></tr><tr><td>行数</td><td>1–5 行</td><td>1</td><td>每格都是</td></tr></table><p style="margin-top:8px">数值：宽度写「58°」；离画面写「1.0°」，往画面里压时写「压住 2.0°」；行数写「3 行」。</p><h4>复位</h4><p>每一行复位回到<b>当前位置的预设值</b>（上方的宽度回到 S + 8°）。右手摇杆按下也是复位。</p><h4>距离不单设</h4><p>弹幕按角度定大小，拉近不会变大，也不会更清楚，只改聚散。远近用 3D 页的「漂浮感」：离屏时「内容」项取 0，远层就是 0.10° + k × 0.05°，固定不跳。再加一个距离，就有两个旋钮改同一件事。</p><h4>被夹住时</h4><p>屏幕太大、房间放不下时，显示的是实际值，存的值不变：离画面那一行写「压住 2.6° · 屏幕太大」，屏幕调小后自己恢复。</p><h4>屏内时</h4><p>第 3 行换成原来的「区域：全屏 / 半屏 / 1/4」，第 1、2 行变灰，没有复位钮。</p></div></div><div data-st="adjust"><div class="vshift" style="transform:translateY(30px)"><div class="screen"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="zn" style="left:220px;top:71px;width:1160px;height:119px;-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px);mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px)"><span class="dmi" style="left:700px;top:5px">弹幕预览</span><span class="dmi" style="left:360px;top:41px">从右边飞进来</span><span class="dmi" style="left:90px;top:78px">这一行离你最近</span></div><div class="zo grab" style="left:216px;top:67px;width:1168px;height:127px"><i class="a"></i><i class="b"></i><i class="c"></i><i class="d"></i></div><div class="rdo" style="left:560px;top:832px;width:480px"><svg class="ic " style="width:24px;height:24px;"><use href="#i-dist"/></svg><b>离画面 1.5°</b><span class="c2">· 宽 58° · 3 行</span></div><div class="palw" style="left:20px;top:520px;transform:scale(0.37)"><div class="pal"><div class="tb" style="left:24px;width:128px">3D</div><div class="tb" style="left:160px;width:144px">屏幕</div><div class="tb sel" style="left:312px;width:144px">弹幕</div><div class="tb" style="left:464px;width:256px">字幕音轨</div><div class="hb on"><svg class="ic " style=""><use href="#i-pin"/></svg></div><div class="rw" style="top:168px"><div class="lb">宽度</div><div class="vl" style="left:224px">58°</div><div class="sl" style="left:520px;width:296px"><b style="width:16.0%"></b><i style="left:0.0%"></i><i style="left:16.0%"></i><i style="left:80.0%"></i><i style="left:100.0%"></i><u style="left:16.0%"></u></div></div><div class="rw chg" style="top:312px"><div class="lb">离画面</div><div class="vl" style="left:224px">1.5°</div><div class="sl" style="left:520px;width:296px"><b style="width:50.0%"></b><i style="left:33.3%"></i><i style="left:44.4%"></i><u style="left:50.0%"></u></div><div class="rs"><svg class="ic " style=""><use href="#i-restart"/></svg></div></div><div class="rw" style="top:456px"><div class="lb">行数</div><div class="vl" style="left:224px">3 行</div><div class="sl" style="left:520px;width:296px"><b style="width:50.0%"></b><i style="left:0.0%"></i><i style="left:25.0%"></i><i style="left:50.0%"></i><i style="left:75.0%"></i><i style="left:100.0%"></i><u style="left:50.0%"></u></div></div><div class="rw" style="top:600px"><div class="lk2"><span><svg class="ic " style=""><use href="#i-chev-l"/></svg> 返回</span><span>字号 · 速度 <svg class="ic " style=""><use href="#i-chev-r"/></svg></span></div></div></div></div><svg class="ray" width="1600" height="1000"><defs><linearGradient id="rg-adjust" gradientUnits="userSpaceOnUse" x1="1306" y1="1000" x2="1100" y2="130.0"><stop offset="0" stop-color="#fff" stop-opacity=".7"/><stop offset="1" stop-color="#fff" stop-opacity=".05"/></linearGradient></defs><path d="M1301 1000 L1099 130.0 L1101 130.0 L1311 1000 Z" fill="url(#rg-adjust)"/></svg><div class="vcur" style="left:1100px;top:130.0px"></div><div class="ctrl"></div><div class="mz" style="left:220px;top:201.99999999999994px">拖着：白色实线 + 四角角标。暂停中，每行一条预览，按真实速度移动</div><div class="mz" style="left:1110px;top:148.0px">射线在弹幕区上 · 右握把按住 · 上下移动 = 离画面</div><div class="mz" style="left:1110px;top:176.0px">按住时右摇杆：左右 = 宽度 · 上下 = 行数（锁轴）</div><div class="mz" style="left:1110px;top:204.0px">松开 = 保存 · B = 撤销这次</div><div class="mz" style="left:940px;top:560px">只有调色板停在弹幕标签时，弹幕区才接受射线</div><div class="mz" style="left:940px;top:588px">和画面重叠的部分算画面：扳机单击照样暂停</div><div class="mz" style="left:940px;top:616px">射线先打最近的：调色板 > 控制条 > 弹幕区 > 画面</div><div class="mz" style="left:1050px;top:836px">读数在提示槽位；控制条隐藏</div><div class="mz" style="left:390px;top:660px">正在改的那一行提亮，数值跟着变</div></div></div><div data-st="passthrough"><div class="vshift" style="transform:translateY(40px)"><div class="screen"><div class="scene sc-harbor" style=""><i class="fog"></i><i class="pier"></i><i class="post"></i><i class="lamp"></i><i class="ref"></i><i class="crane"></i><i class="arm"></i><i class="cab"></i></div></div><div class="zbk" style="left:810px;top:73px;width:570px;height:135px;opacity:0.4"></div><div class="zn" style="left:220px;top:81px;width:1160px;height:119px;-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px);mask-image:linear-gradient(90deg,transparent 0,#000 80px,#000 1080px,transparent 1160px)"><span class="dmi" style="left:40px;top:5px">这雾拍得太绝了</span><span class="dmi" style="left:900px;top:5px">灯塔那段</span><span class="dmi" style="left:160px;top:41px">BGM 是什么</span><span class="dmi" style="left:610px;top:41px;color:#8FE3B0">这个构图像油画</span><span class="dmi" style="left:10px;top:78px">从片头追到这里</span><span class="dmi" style="left:380px;top:78px">哈哈哈哈哈 ×12</span><span class="dmi" style="left:820px;top:78px">老船长好帅</span><span class="dmi fx" style="left:580px;top:5px;color:#FFD86B">前方高能预警</span></div><div class="abs" style="left:799px;top:50px;width:2px;height:150px;background:#7FD7FF;z-index:39"></div><div class="mz" style="left:550px;top:20.0px">← 衬底关：窗户前读不清</div><div class="mz" style="left:812px;top:20.0px">自动衬底 40% →</div></div><div class="spec sm" style="left:20px;top:630px;width:1000px"><h3>透视时，画面外的弹幕要垫底</h3><table><tr><th>环境</th><th>自动衬底</th></tr><tr><td>透视</td><td><b>40%</b>：#0E0F12，四边 2° 软边，只画在画面外的部分</td></tr><tr><td>调暗</td><td>播放时 0（调暗层 58% 已经压住房间）；暂停时调暗层降到 14%，衬底升到 30%</td></tr><tr><td>影院 / 纯黑</td><td>0：背景本来就暗</td></tr></table><p>不透明度 = 40% × (1 − 调暗层 ÷ 58%)，和调暗层一起 300 ms 过渡。画进弹幕自己的两张贴图，在远层的视差上，不加层。不给每条弹幕单独加底：几十个小黑块在房间里比一条淡暗带更乱。设置里可以改成「关」或「开」（固定 40%）。</p></div></div><div data-st="limits"><svg class="diag" width="1600" height="1000" style="z-index:11"><rect width="1600" height="1000" fill="#0f1013"/><text x="40" y="96" fill="#fff" font-size="22" font-weight="600">侧视：上下限制（50° 屏幕，3 m）</text><text x="40" y="124" fill="#a6a9b0" font-size="15">角度从屏幕中心方向量起；屏幕挪高（躺着看）时，限制跟着屏幕走。1 m = 150 px</text><line x1="120" y1="430" x2="615" y2="430" stroke="#3a3d43" stroke-width="1" stroke-dasharray="4 5"/><line x1="120" y1="430" x2="615" y2="210" stroke="#EE8577" stroke-width="2" stroke-dasharray="8 6"/><line x1="120" y1="430" x2="615" y2="640" stroke="#EE8577" stroke-width="2" stroke-dasharray="8 6"/><line x1="120" y1="430" x2="450" y2="621" stroke="#a6a9b0" stroke-width="1.5" stroke-dasharray="3 5"/><line x1="570" y1="318" x2="570" y2="542" stroke="#8d9aa6" stroke-width="8" stroke-linecap="round"/><line x1="536" y1="319" x2="536" y2="271" stroke="#F3F3F1" stroke-width="6" stroke-linecap="round"/><line x1="536" y1="541" x2="536" y2="589" stroke="#F3F3F1" stroke-width="6" stroke-linecap="round"/><line x1="330" y1="487" x2="330" y2="510" stroke="#5d6068" stroke-width="6" stroke-linecap="round"/><line x1="330" y1="516" x2="330" y2="541" stroke="#a6a9b0" stroke-width="6" stroke-linecap="round"/><circle cx="120" cy="430" r="7" fill="#ECECEE"/><text x="636" y="211" fill="#EE8577" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">上沿上限 +24°（离屏）</text><text x="592" y="291" fill="#F3F3F1" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">上方 / 环绕 +15° … +21°（3 行）</text><text x="592" y="435" fill="#8d9aa6" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">画面 ±14°，3 m</text><text x="592" y="588" fill="#F3F3F1" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">下方 −15° … −21°</text><text x="636" y="648" fill="#EE8577" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">下沿下限 −23°</text><text x="352" y="504" fill="#8d9aa6" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">控制条原位 −15.3° … −20.9°</text><text x="352" y="541" fill="#a6a9b0" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">下方时沉到 −22.3° … −27.9°</text><text x="472" y="630" fill="#a6a9b0" font-size="15" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">控制条最低 −30°</text><text x="820" y="508" fill="#fff" font-size="22" font-weight="600">俯视：宽度和形状（环绕 90°）</text><line x1="1080" y1="920" x2="809" y2="712" stroke="#a6a9b0" stroke-width="1.5" stroke-dasharray="3 5"/><line x1="1080" y1="920" x2="1351" y2="712" stroke="#a6a9b0" stroke-width="1.5" stroke-dasharray="3 5"/><line x1="1080" y1="920" x2="818" y2="700" stroke="#EE8577" stroke-width="1.5" stroke-dasharray="8 6"/><line x1="1080" y1="920" x2="1342" y2="700" stroke="#EE8577" stroke-width="1.5" stroke-dasharray="8 6"/><line x1="947" y1="635" x2="1213" y2="635" stroke="#8d9aa6" stroke-width="7"/><line x1="817" y1="657" x2="1343" y2="657" stroke="#EE8577" stroke-width="2" stroke-dasharray="4 5"/><path d="M894 734 A263 263 0 0 1 1266 734" fill="none" stroke="#F3F3F1" stroke-width="4"/><path d="M894 734 A263 263 0 0 1 907 721" fill="none" stroke="#7FD7FF" stroke-width="7"/><path d="M1253 721 A263 263 0 0 1 1266 734" fill="none" stroke="#7FD7FF" stroke-width="7"/><circle cx="1080" cy="920" r="7" fill="#ECECEE"/><text x="1080" y="621" fill="#8d9aa6" font-size="15" text-anchor="middle" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">画面 50°，3 m（平面）</text><text x="1080" y="703" fill="#F3F3F1" font-size="15" text-anchor="middle" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">环绕：以人为中心的柱面，r = 2.77 m</text><text x="1353" y="662" fill="#EE8577" font-size="15" text-anchor="start" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">平面：两端 3.9 m（远 41%）</text><text x="1280" y="756" fill="#7FD7FF" font-size="15" text-anchor="start" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">两端 4° 羽化</text><text x="801" y="716" fill="#a6a9b0" font-size="15" text-anchor="end" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">视场 ±52.5°</text><text x="1350" y="694" fill="#EE8577" font-size="15" text-anchor="start" stroke="#0f1013" stroke-width="5" paint-order="stroke" stroke-linejoin="round">上限 ±50°</text></svg><div class="spec sm" style="left:820px;top:96px;width:750px"><h3>舒适限制（硬限制，超过就夹住）</h3><table class="num"><tr><td>上沿</td><td>≤ +24°（屏内仍 18°）</td><td>下沿</td><td>≥ −23°</td></tr><tr><td>宽度</td><td>≤ 100°</td><td>行数</td><td>≤ 5（高 ≤ 9.6°）</td></tr><tr><td>速度</td><td>按屏幕宽算，≤ 12°/s</td><td>羽化</td><td>离屏两端各 4°</td></tr><tr><td>最近</td><td colspan="3">近层 φ ≤ 1.0° 且 ≥ 1.6 m（§6.10，不变）</td></tr></table><p style="margin-top:6px">放不下时按这个顺序夹：宽度 → 行数降到 2 → 离画面减到 0 → 往画面里压（最多 3°）→ 1 行。只改显示，存的值不变。</p></div></div><div data-st="settings"><div class="stage" style="z-index:5"><div class="panel"><div class="abs list" style="left:40px;top:40px;width:344px"><div class="row c " style=""><div class="main"><div class="label one">播放与 3D</div></div></div><div class="row c " style=""><div class="main"><div class="label one">屏幕与环境</div></div></div><div class="row c sel" style=""><div class="main"><div class="label one">弹幕与字幕</div></div></div><div class="row c " style=""><div class="main"><div class="label one">投屏</div></div></div><div class="row c " style=""><div class="main"><div class="label one">手柄与手势</div></div></div><div class="row c " style=""><div class="main"><div class="label one">播放源</div></div></div><div class="row c " style=""><div class="main"><div class="label one">隐私</div></div></div><div class="row c " style=""><div class="main"><div class="label one">关于</div></div></div></div><div class="abs t-head" style="left:456px;top:40px">弹幕与字幕</div><div class="abs list" style="left:432px;top:100px;width:808px"><div class="row is-hover" style=""><div class="main"><div class="label one">弹幕位置</div><div class="sub">后三个在画面外，不挡画面</div></div><span class="seg"><span class="">屏内</span><span class="sel">上方</span><span class="">下方</span><span class=" is-hover">环绕</span></span></div><div class="row " style=""><div class="main"><div class="label one">宽度</div><div class="sub">比屏幕宽，就从更远处飞进来</div></div><span class="vnum">58°</span><span class="sl2"><b style="width:16.0%"></b><i style="left:0.0%"></i><i style="left:16.0%"></i><i style="left:80.0%"></i><u style="left:16.0%"></u></span></div><div class="row " style=""><div class="main"><div class="label one">离画面</div><div class="sub">上方可以往画面里压一点</div></div><span class="vnum">1.0°</span><span class="sl2"><b style="width:44.4%"></b><i style="left:33.3%"></i><u style="left:44.4%"></u></span></div><div class="row " style=""><div class="main"><div class="label one">行数</div><div class="sub">离屏时 1–5 行</div></div><span class="vnum">3 行</span><span class="sl2"><b style="width:50.0%"></b><i style="left:0.0%"></i><i style="left:25.0%"></i><i style="left:50.0%"></i><i style="left:75.0%"></i><i style="left:100.0%"></i><u style="left:50.0%"></u></span></div><div class="row " style=""><div class="main"><div class="label one">离屏衬底</div><div class="sub">透视时垫一层淡暗底</div></div><span class="seg"><span class="sel">自动</span><span class="">关</span><span class="">开</span></span></div><div class="row " style=""><div class="main"><div class="label one">恢复弹幕位置默认</div><div class="sub">回到屏内，清掉各位置的微调</div></div><span class="btn sm">恢复</span></div></div></div><div class="handle"></div></div><div class="mz" style="left:160px;top:96px">2D 设置页 · 右栏「弹幕与字幕」：「弹幕」开关下面插入这 6 行（不透明、字号、速度、密度、屏蔽、字幕各项不变）</div><div class="mz" style="left:160px;top:870px">宽度、离画面、行数改的是当前选中那个位置的值，和调色板同一个值；宽度按当前屏幕大小显示度数</div><div class="mz" style="left:160px;top:898px">选「屏内」时：宽度、离画面变灰；「行数」换成原来的「区域：全屏 / 半屏 / 1/4」</div></div></div><div class="anno t"><b>弹幕区 · 离屏弹幕</b> <span>· ux-spec.md §6.13 · 头显视野 1° = 20 px（另有标注的除外）</span></div><a class="anno home" href="index.html">总览</a><div class="anno layers" data-st="above">图层 6 / 16：调暗 1 · 画面 2 · 弹幕 2 · 字幕 1（和屏内一样）</div><div class="anno layers" data-st="below">图层 10 / 16：调暗 1 · 画面 2 · 弹幕 2 · 字幕 1 · 控制条 1 · 射线 2 · 手柄 1</div><div class="anno layers" data-st="adjust">图层 10 / 16：调暗 1 · 画面 2 · 弹幕 2（外框、预览画在里面）· 调色板 1 · 读数 1 · 射线 2 · 手柄 1</div><div class="anno layers" data-st="passthrough">图层 5 / 16：画面 2 · 弹幕 2（衬底画在里面）· 字幕 1；透视时没有调暗层</div><div class="anno st">状态：<a href="#presets">四个位置</a><a href="#above">上方</a><a href="#below">下方</a><a href="#wrap">环绕</a><a href="#pal1">调色板 1</a><a href="#pal2">调色板 2</a><a href="#adjust">调整中</a><a href="#passthrough">透视</a><a href="#limits">舒适限制</a><a href="#settings">设置页</a></div><div class="anno note" data-st="presets">屏内（出厂）、上方、下方、环绕。后三个都在画面外面，不挡画面。</div><div class="anno note" data-st="above">上方：画面上沿外 1°，3 行，宽 58°。画面完全露出来。</div><div class="anno note" data-st="below">下方：最省力的位置；控制条跟着下沉。</div><div class="anno note" data-st="wrap">环绕：宽 90°，弹幕从视野边上飞进来，提前出发。</div><div class="anno note" data-st="pal1">弹幕第 1 页：「区域」换成「位置」。</div><div class="anno note" data-st="pal2">弹幕第 2 页「弹幕区」：宽度、离画面、行数。</div><div class="anno note" data-st="adjust">握把按住拖弹幕区：外框、预览、读数。</div><div class="anno note" data-st="passthrough">透视时画面外的弹幕：自动衬底。</div><div class="anno note" data-st="limits">上下、左右的硬限制，和柱面的理由。</div><div class="anno note" data-st="settings">2D 设置页「弹幕与字幕」里的同一组值。</div></div><script>(function(){var c=document.querySelector('.canvas');
+function fit(){var s=Math.min(innerWidth/1600,innerHeight/1000);c.style.transform='translate('+(innerWidth-1600*s)/2+'px,'+(innerHeight-1000*s)/2+'px) scale('+s+')'}
+addEventListener('resize',fit);fit();var D=document.body.getAttribute('data-default');
+function st(){var s=(location.hash||'#'+D).slice(1);document.body.setAttribute('data-state',s);
+document.querySelectorAll('[data-st]').forEach(function(e){e.hidden=e.getAttribute('data-st').split(' ').indexOf(s)<0});
+document.querySelectorAll('.anno.st a').forEach(function(a){a.classList.toggle('on',a.getAttribute('href')=='#'+s)})}
+addEventListener('hashchange',st);st()})();</script></body></html>
