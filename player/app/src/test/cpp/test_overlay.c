@@ -564,63 +564,131 @@ static void testSubtitleDepthTrackerMedianForwardOnlyAndCeilings(void) {
     // 1. 2D mode: content = 0 -> floatAuto=1,k=0 sits at 0.10 deg (~23 cm in front, §6.10 table);
     // floatAuto=0,k=0 (贴屏) sits flat on screen (phi = 0, popOut = 0).
     float phi = -1.0f, pop = -1.0f;
-    float dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 1, 0, 0,
+    float dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 1u, 1, 0, 0,
                                    3.0f, 0, 0.016f, &phi, &pop);
     CHECK_NEAR(phi, 0.10f, 1e-4f);
     CHECK_NEAR(dist, 2.77f, 0.02f);
     CHECK_NEAR(pop, 0.23f, 0.02f);
 
     subtitleDepthReset(&tr);
-    dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 0, 0, 0,
+    dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 1u, 0, 0, 0,
                              3.0f, 0, 0.016f, &phi, &pop);
     CHECK_NEAR(phi, 0.0f, 1e-4f);
     CHECK_NEAR(dist, 3.0f, 1e-4f);
     CHECK_NEAR(pop, 0.0f, 1e-4f);
 
-    // 2. AI-3D mode cue #1: 3-frame median rejects single-frame 0.80 deg outlier!
-    // Samples: {0.80, 0.20, 0.20} -> median = 0.20 -> + 0.10 safety margin = 0.30 deg
+    // 2. AI-3D mode cue #1: 3 distinct depth maps reject single-map 0.80 deg outlier!
+    // Samples at depthSeq 1, 2, 3: {0.80, 0.20, 0.20} -> median = 0.20 -> + 0.10 = 0.30 deg
     subtitleDepthReset(&tr);
-    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.80f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
-    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.20f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
-    dist = subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.20f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.80f, 1u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.20f, 2u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    dist = subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.20f, 3u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
     CHECK_NEAR(phi, 0.30f, 1e-3f);
     CHECK_NEAR(dist, 2.40f, 0.03f);
     CHECK_NEAR(pop, 3.0f - dist, 1e-3f);
 
-    // 3. Forward-only during same cue #1: sudden foreground jump 0.20 -> 0.45 advances immediately;
-    // subsequent retreat 0.45 -> 0.05 stays at 0.55 deg (zero backward bounce!)
-    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.45f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    // 3. Forward-only during same cue #1 (S3): sudden foreground jump 0.20 -> 0.45 eases smoothly
+    // over ~200 ms (NOT instant jump!), then settles at 0.55 deg; subsequent retreat 0.45 -> 0.05
+    // stays at 0.55 deg (zero backward bounce!).
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.45f, 4u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK(phi > 0.305f && phi < 0.45f); // easing, NOT an instant snap to 0.55!
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.45f, 4u, 1, 0, 0, 3.0f, 0, 0.22f, &phi, &pop);
     CHECK_NEAR(phi, 0.55f, 1e-3f);
-    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.05f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.05f, 5u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
     CHECK_NEAR(phi, 0.55f, 1e-3f);
 
     // 4. New cue #2 resets median & snaps cleanly to shallower 0.10 + 0.10 = 0.20 deg
-    subtitleDepthStep(&tr, 2, 1, STEREO_SRC_AUTO, 0.10f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 2, 1, STEREO_SRC_AUTO, 0.10f, 6u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
     CHECK_NEAR(phi, 0.20f, 1e-3f);
 
     // 5. Native SBS/OU mode uses 0.25 deg content depth floor -> 0.35 deg
     subtitleDepthReset(&tr);
-    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
     CHECK_NEAR(phi, 0.35f, 1e-3f);
 
     // 6. User drags Float slider (userFloatChanged=1 starts 200 ms ease, subsequent frames step it!)
-    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 6, 0, 3.0f, 1, 0.011f, &phi, &pop);
-    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 6, 0, 3.0f, 0, 0.05f, &phi, &pop);
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 6, 0, 3.0f, 1, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 6, 0, 3.0f, 0, 0.05f, &phi, &pop);
     CHECK(phi > 0.36f && phi < 0.64f); // mid-ease
-    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 6, 0, 3.0f, 0, 0.25f, &phi, &pop);
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 6, 0, 3.0f, 0, 0.25f, &phi, &pop);
     CHECK_NEAR(phi, 0.65f, 1e-3f);     // settled at target
 
     // 7. Comfort ceilings hold across 2 m / 3 m / 5 m even under extreme disparity + Float +6
     float distances[3] = { 2.0f, 3.0f, 5.0f };
     for (int i = 0; i < 3; i++) {
         subtitleDepthReset(&tr);
-        dist = subtitleDepthStep(&tr, 10 + i, 1, STEREO_SRC_AUTO, 0.95f, 1, 6, 0,
+        dist = subtitleDepthStep(&tr, 10 + i, 1, STEREO_SRC_AUTO, 0.95f, (uint32_t)(10 + i), 1, 6, 0,
                                  distances[i], 0, 0.011f, &phi, &pop);
         CHECK(phi <= 1.0f + 1e-4f);
         CHECK(phi <= overlayMaxPhiAtDistDeg(distances[i]) + 1e-4f);
         CHECK(dist >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
         CHECK(pop >= 0.0f && pop <= distances[i] - OVERLAY_MIN_EYE_DIST_M + 1e-3f);
     }
+}
+
+static void testSubtitleDepthSeqGatingAndForwardEaseS3(void) {
+    // S3 regression: 90 Hz render loop calling subtitleDepthStep 5 times on the SAME depthSeq=10
+    // (0.85 deg single-map outlier) must NOT duplicate the stale value into all 3 median slots!
+    SubtitleDepthTracker tr;
+    subtitleDepthReset(&tr);
+    float phi = 0.0f, pop = 0.0f;
+
+    for (int f = 0; f < 5; f++) {
+        subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.85f, 10u, 1, 0, 0,
+                          3.0f, 0, 0.011f, &phi, &pop);
+    }
+    CHECK(tr.sampleCount == 1);
+
+    // Depth maps 11 and 12 arrive with real depth 0.15 deg -> median({0.85, 0.15, 0.15}) = 0.15 -> 0.25 deg!
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.15f, 11u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK(tr.sampleCount == 2);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.15f, 12u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK(tr.sampleCount == 3);
+    CHECK_NEAR(phi, 0.25f, 1e-3f);
+
+    // Settled cue forward move on depthSeq=13 (0.50 -> target 0.60): must ease smoothly over 200 ms
+    // and never retreat even if depthSeq=14 drops to 0.05 mid-ease!
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.50f, 13u, 1, 0, 0, 3.0f, 0, 0.02f, &phi, &pop);
+    float after20ms = phi;
+    CHECK(after20ms > 0.26f && after20ms < 0.50f);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.05f, 14u, 1, 0, 0, 3.0f, 0, 0.06f, &phi, &pop);
+    CHECK(phi > after20ms && phi < 0.59f); // keeps advancing toward 0.60 despite retreat
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.05f, 14u, 1, 0, 0, 3.0f, 0, 0.20f, &phi, &pop);
+    CHECK_NEAR(phi, 0.60f, 1e-3f);         // finishes cleanly at 0.60
+}
+
+static void testSubtitleFloorStabilisedAgainstHeadBobS4(void) {
+    // S4 regression: under -16 deg floor clamp (giant screen vFov=56, center=0 -> effPos=12 deg),
+    // oscillating head elevation by +/- 2.0 deg across 60 frames must cause ZERO drift on screen!
+    SubtitleAvoidanceState av;
+    subtitleAvoidanceReset(&av);
+    float vTop0 = 0.0f, vBot0 = 0.0f, effPos0 = 0.0f;
+    overlayStepSubtitlePlacement(&av, 80.0f, 56.0f, 0.0f, 2.0f, 4.0f,
+                                 0, 0.0f, 0.0f, 0, 0.016f, &vTop0, &vBot0, &effPos0);
+    CHECK_NEAR(effPos0, 12.0f, 1e-3f);
+    CHECK(av.floorClamped == 1);
+
+    for (int f = 0; f < 60; f++) {
+        float bobElev = (f % 2 == 0) ? 2.0f : -2.0f;
+        float vTop = 0.0f, vBot = 0.0f, effPos = 0.0f;
+        overlayStepSubtitlePlacement(&av, 80.0f, 56.0f, bobElev, 2.0f, 4.0f,
+                                     0, 0.0f, 0.0f, 0, 0.016f, &vTop, &vBot, &effPos);
+        CHECK_NEAR(effPos, effPos0, 1e-4f);
+        CHECK_NEAR(vBot, vBot0, 1e-4f);
+        CHECK_NEAR(vTop, vTop0, 1e-4f);
+    }
+
+    // Real G1 screen drag up by +15 deg (centerElev=+15 -> rawBot=-13 -> natural=-11 > -15 hyst):
+    // clamp releases and eases smoothly over ~200 ms back down to user pos 2.0 deg!
+    float vTopMid = 0.0f, vBotMid = 0.0f, effPosMid = 0.0f;
+    overlayStepSubtitlePlacement(&av, 80.0f, 56.0f, 15.0f, 2.0f, 4.0f,
+                                 0, 0.0f, 0.0f, 0, 0.05f, &vTopMid, &vBotMid, &effPosMid);
+    CHECK(av.floorClamped == 0);
+    CHECK(effPosMid > 2.5f && effPosMid < 11.5f); // smooth mid-ease, not instant snap
+    float vTopEnd = 0.0f, vBotEnd = 0.0f, effPosEnd = 0.0f;
+    overlayStepSubtitlePlacement(&av, 80.0f, 56.0f, 15.0f, 2.0f, 4.0f,
+                                 0, 0.0f, 0.0f, 0, 0.25f, &vTopEnd, &vBotEnd, &effPosEnd);
+    CHECK_NEAR(effPosEnd, 2.0f, 1e-3f);
 }
 
 static void testSubtitlePlacementAndPinnedPaletteAvoidance(void) {
@@ -685,6 +753,8 @@ int main(void) {
     testAnchorClockUnderPublishLatencyS1();
     testSubtitleDropLadderHigherPriorityThanDanmaku();
     testSubtitleDepthTrackerMedianForwardOnlyAndCeilings();
+    testSubtitleDepthSeqGatingAndForwardEaseS3();
     testSubtitlePlacementAndPinnedPaletteAvoidance();
+    testSubtitleFloorStabilisedAgainstHeadBobS4();
     return checksDone("xr_overlay");
 }

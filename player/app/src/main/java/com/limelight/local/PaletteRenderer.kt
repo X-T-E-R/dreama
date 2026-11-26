@@ -350,7 +350,11 @@ class PaletteRenderer {
                 ticks = null,
                 enabled = on,
             )
-            drawNavRow(c, 3, s.danmakuMore, forward = true, enabled = on)
+            if (c.showDanmakuEmptyNotice) {
+                drawNavRowWithStatusFooter(c, 3, s.danmakuMore, forward = true, enabled = on, statusText = s.danmakuEmptyNotice)
+            } else {
+                drawNavRow(c, 3, s.danmakuMore, forward = true, enabled = on)
+            }
         } else {
             drawChipsRow(
                 c, 0, s.rowDanmakuSize,
@@ -367,14 +371,20 @@ class PaletteRenderer {
                 arrayOf(s.blockScroll, s.blockTop, s.blockBottom, s.blockColor),
                 c.global.danmakuBlockMask, enabled = on,
             )
-            drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            if (c.showDanmakuEmptyNotice) {
+                drawNavRowWithStatusFooter(c, 3, s.danmakuBack, forward = false, enabled = true, statusText = s.danmakuEmptyNotice)
+            } else {
+                drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            }
         }
     }
 
     private fun drawTabSubAudio(c: PaletteController) {
         val s = c.strings
         if (c.subtitlePage == 0) {
-            if (c.subtitleTracks.isEmpty()) {
+            if (c.subtitleGlUnavailable) {
+                drawDisabledRow(c, 0, s.rowSubtitle, s.subGlUnavailableReason)
+            } else if (c.subtitleTracks.isEmpty()) {
                 drawDisabledRow(c, 0, s.rowSubtitle, s.subtitleNoneReason)
             } else {
                 val subLabel = c.selectedSubtitleTrack?.label ?: s.subtitleOff
@@ -388,11 +398,14 @@ class PaletteRenderer {
             }
 
             val subStyleEnabled = c.subtitleTracks.isNotEmpty() && c.selectedSubtitleIndex > 0 &&
-                !c.subtitleLoadFailed && !c.selectedSubtitleIsUnsupported
-            if (c.subtitleLoadFailed && c.selectedSubtitleIndex > 0) {
+                !c.subtitleLoadFailed && !c.selectedSubtitleIsUnsupported && !c.subtitleGlUnavailable
+            val unsupMsg = c.subtitleUnsupportedMessage
+            if (c.subtitleGlUnavailable) {
+                drawDisabledRow(c, 2, s.rowSubSize, s.subGlUnavailableReason)
+            } else if (c.subtitleLoadFailed && c.selectedSubtitleIndex > 0) {
                 drawSubtitleFailedRow(c, 2)
-            } else if (c.selectedSubtitleIsUnsupported) {
-                drawDisabledRow(c, 2, s.rowSubSize, s.subUnsupportedReason)
+            } else if (unsupMsg != null) {
+                drawDisabledRow(c, 2, s.rowSubSize, unsupMsg)
             } else if (c.selectedSubtitleIsBitmap) {
                 drawSliderRow(
                     c, 2, s.rowSubScale,
@@ -876,6 +889,49 @@ class PaletteRenderer {
         textPaint.color = if (enabled) (if (hot) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
         val display = if (forward) "$text  ›" else "‹  $text"
         canvas.drawText(display, rx + 40f, pillY + pillH * 0.5f + 10f, textPaint)
+    }
+
+    /** Compact Row 3 navigation pill + bottom status strip (D2: "这一段没有弹幕"). */
+    private fun drawNavRowWithStatusFooter(
+        c: PaletteController,
+        row: Int,
+        text: String,
+        forward: Boolean,
+        enabled: Boolean,
+        statusText: String,
+    ) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val hot = enabled && rowHover(c, row) != null
+        val pillY = ry + 14f
+        val pillH = 76f
+
+        paint.style = Paint.Style.FILL
+        paint.color = when {
+            !enabled -> COLOR_CHIP_DISABLED_BG
+            hot -> COLOR_CHIP_HOVER_BG
+            else -> COLOR_CHIP_BG
+        }
+        rect.set(rx + 12f, pillY, rx + rw - 12f, pillY + pillH)
+        canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 30f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = if (enabled) (if (hot) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
+        val display = if (forward) "$text  ›" else "‹  $text"
+        canvas.drawText(display, rx + 40f, pillY + pillH * 0.5f + 10f, textPaint)
+
+        paint.style = Paint.Style.FILL
+        paint.color = COLOR_DIVIDER
+        canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
+
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 26f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = COLOR_TEXT3
+        canvas.drawText(ellipsize(statusText, width - 72f), width * 0.5f, 748f, textPaint)
     }
 
     private fun drawInfoRow(row: Int, text: String, primary: Boolean) {

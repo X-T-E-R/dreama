@@ -156,15 +156,27 @@ data class ExternalSubtitleDescriptor(
     val origin: SubtitleTrackOrigin,
 )
 
+/**
+ * One graphic subtitle bitmap object (PGS / VobSub / DVB) with its Media3 normalized video-frame
+ * geometry (`0..1` fractions; `< 0f` means unset).
+ */
+data class BitmapCueObject(
+    val bitmap: Bitmap,
+    val widthFraction: Float = -1.0f,
+    val heightFraction: Float = -1.0f,
+    val positionFraction: Float = -1.0f,
+    val lineFraction: Float = -1.0f,
+    val positionAnchor: Int = Cue.ANCHOR_TYPE_START,
+    val lineAnchor: Int = Cue.ANCHOR_TYPE_START,
+)
+
 /** Immutable snapshot of embedded ExoPlayer cues forwarded off the main thread. */
 data class EmbeddedCueSnapshot(
     val lines: List<StyledSubtitleLine> = emptyList(),
-    val bitmap: Bitmap? = null,
-    val bitmapSizeFraction: Float = 0.0f,
-    val bitmapHeightFraction: Float = 0.0f,
+    val bitmaps: List<BitmapCueObject> = emptyList(),
 ) {
-    val isEmpty: Boolean get() = lines.isEmpty() && bitmap == null
-    val isBitmap: Boolean get() = bitmap != null
+    val isEmpty: Boolean get() = lines.isEmpty() && bitmaps.isEmpty()
+    val isBitmap: Boolean get() = bitmaps.isNotEmpty()
 }
 
 /**
@@ -360,19 +372,44 @@ object SubtitleTextLayout {
     @JvmStatic
     fun fromMedia3Cues(cues: List<Cue>): EmbeddedCueSnapshot {
         if (cues.isEmpty()) return EmbeddedCueSnapshot()
-        // Prefer bitmap cue if present (PGS / VobSub / DVB)
+        // Collect ALL bitmap objects of a graphic subtitle cue (PGS / VobSub / DVB) preserving
+        // their normalized video-frame size and relative position fractions (M1).
+        val bmpObjects = ArrayList<BitmapCueObject>()
         for (cue in cues) {
             val bmp = cue.bitmap
             if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
                 val copy = runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: bmp
-                val sizeFrac = if (cue.size != Cue.DIMEN_UNSET && cue.size > 0f) cue.size else 0f
-                val hFrac = if (cue.bitmapHeight != Cue.DIMEN_UNSET && cue.bitmapHeight > 0f) cue.bitmapHeight else 0f
-                return EmbeddedCueSnapshot(
-                    bitmap = copy,
-                    bitmapSizeFraction = sizeFrac,
-                    bitmapHeightFraction = hFrac,
+                val wFrac = if (cue.size != Cue.DIMEN_UNSET && cue.size > 0f && cue.size.isFinite()) cue.size else -1f
+                val hFrac = if (cue.bitmapHeight != Cue.DIMEN_UNSET && cue.bitmapHeight > 0f && cue.bitmapHeight.isFinite()) {
+                    cue.bitmapHeight
+                } else {
+                    -1f
+                }
+                val posFrac = if (cue.position != Cue.DIMEN_UNSET && cue.position.isFinite()) cue.position else -1f
+                val lineFrac = if (cue.line != Cue.DIMEN_UNSET && cue.line.isFinite() &&
+                    cue.lineType != Cue.LINE_TYPE_NUMBER
+                ) {
+                    cue.line
+                } else {
+                    -1f
+                }
+                val posAnchor = if (cue.positionAnchor != Cue.TYPE_UNSET) cue.positionAnchor else Cue.ANCHOR_TYPE_START
+                val lineAnchor = if (cue.lineAnchor != Cue.TYPE_UNSET) cue.lineAnchor else Cue.ANCHOR_TYPE_START
+                bmpObjects.add(
+                    BitmapCueObject(
+                        bitmap = copy,
+                        widthFraction = wFrac,
+                        heightFraction = hFrac,
+                        positionFraction = posFrac,
+                        lineFraction = lineFrac,
+                        positionAnchor = posAnchor,
+                        lineAnchor = lineAnchor,
+                    ),
                 )
             }
+        }
+        if (bmpObjects.isNotEmpty()) {
+            return EmbeddedCueSnapshot(bitmaps = bmpObjects)
         }
         val rawLines = ArrayList<StyledSubtitleLine>()
         for (cue in cues) {

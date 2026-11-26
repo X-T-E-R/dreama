@@ -8,12 +8,15 @@ import android.os.SystemClock
 import com.limelight.LimeLog
 import com.limelight.binding.video.XrRenderer
 import com.limelight.binding.video.XrShared
+import com.limelight.local.DiagnosticLogSanitizer
 import com.limelight.local.GlobalPaletteSettings
+import com.limelight.local.LocalSidecarResolver
 import com.limelight.local.PluginPlayerSession
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.plugin.DanmakuItem
 import java.io.Closeable
 import java.io.InputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -39,12 +42,13 @@ fun interface SidecarXmlStreamOpener {
  *   subsequent ticks, and tags every instance with `(slotIndex, generation)` so un-uploaded or
  *   reused slots NEVER render stale/corrupt text.
  */
-class DanmakuSessionManager(
+class DanmakuSessionManager @JvmOverloads constructor(
     context: Context,
     previewStrings: DanmakuPreviewStrings,
     private val sidecarOpener: SidecarXmlStreamOpener,
     private val onSupportChanged: (supported: Boolean) -> Unit,
     private val onLoadFailedChanged: (failed: Boolean) -> Unit,
+    private val onWindowEmptyChanged: (empty: Boolean) -> Unit = {},
 ) : DanmakuPlaybackSink, Closeable {
     private val appContext = context.applicationContext
     private val thread = HandlerThread("depth3d-danmaku").apply { start() }
@@ -74,6 +78,9 @@ class DanmakuSessionManager(
         onLoadStateChanged = { failed ->
             onLoadFailedChanged(failed)
         },
+        onWindowEmptyChanged = { empty ->
+            onWindowEmptyChanged(empty)
+        },
     )
 
     // Pre-allocated JNI instance transfer buffer (used exclusively on danmaku thread)
@@ -84,6 +91,12 @@ class DanmakuSessionManager(
     @Volatile private var latestMediaMs: Long = 0L
     @Volatile private var latestContentPhiDeg: Float = 0.0f
     @Volatile private var hasActiveSource: Boolean = false
+
+    // D1 rate-limited diagnostic state (worker thread only)
+    private var firstItemLoggedForItem: Boolean = false
+    private var lastLoggedEnabled: Boolean? = null
+    private var lastZeroVisibleReason: String? = null
+    private var lastZeroVisibleLogMs: Long = 0L
 
     private var tickScheduled = false
     private val tickTask = Runnable {
@@ -117,9 +130,11 @@ class DanmakuSessionManager(
      */
     fun markGlUnavailable() {
         if (!glUnavailable.compareAndSet(false, true)) return
+        LimeLog.warning("depth3d: danmaku GL unavailable; stopping danmaku fetcher and worker")
         sidecarLoadGen.incrementAndGet()
         hasActiveSource = false
         onLoadFailedChanged(false)
+        onWindowEmptyChanged(false)
         post {
             handler.removeCallbacks(tickTask)
             tickScheduled = false
@@ -131,24 +146,34 @@ class DanmakuSessionManager(
     }
 
     /** Configures a plugin item's danmaku source through non-blocking [PluginPlayerSession.fetchDanmakuIfIdle]. */
+    @JvmOverloads
     fun bindPluginSource(
         session: PluginPlayerSession?,
         supported: Boolean,
         startMediaMs: Long,
         mergeDuplicates: Boolean,
+        sourceId: String? = null,
     ) {
         sidecarLoadGen.incrementAndGet()
         val effectiveSupported = supported && session != null
         hasActiveSource = effectiveSupported && !glUnavailable.get()
         latestMediaMs = startMediaMs.coerceAtLeast(0L)
+        val safeSrc = DiagnosticLogSanitizer.sanitizeMessageHead(sourceId ?: "plugin", 40)
+        LimeLog.info(
+            "depth3d: danmaku bind sourceId=$safeSrc pluginDeclaresDanmaku=${if (effectiveSupported) "yes" else "no"} " +
+                "sidecar=no startMs=$latestMediaMs glUnavailable=${glUnavailable.get()}",
+        )
         onSupportChanged(effectiveSupported)
         onLoadFailedChanged(false)
+        onWindowEmptyChanged(false)
         post {
+            firstItemLoggedForItem = false
+            lastZeroVisibleReason = null
             engine.resetForNewItem(startMediaMs)
             rendererRef?.clearDanmakuAtlas()
             if (effectiveSupported && !glUnavailable.get()) {
                 val src = DanmakuDataSource { fromMs, toMs ->
-                    val list = session!!.fetchDanmakuIfIdle(fromMs, toMs)
+                    val list = session.fetchDanmakuIfIdle(fromMs, toMs)
                     if (list == null) DanmakuFetchResult.Busy else DanmakuFetchResult.Loaded(list)
                 }
                 fetcher.setDataSource(
@@ -166,35 +191,64 @@ class DanmakuSessionManager(
     }
 
     /**
-     * Probes and binds a local or WebDAV sidecar `.xml` file on the dedicated [ioExecutor]
-     * (never blocking seek or settings updates on `depth3d-danmaku`), indexing parsed items by
+     * Probes and binds a local (`file://` or MediaStore `content://` via [LocalSidecarResolver])
+     * or WebDAV sidecar `.xml` file on the dedicated [ioExecutor] (S10), indexing parsed items by
      * 60-second window bucket so [DanmakuWindowFetcher] serves only active windows.
      */
+    @JvmOverloads
     fun bindSidecarXmlSource(
         videoUri: Uri?,
         httpHeaders: Map<String, String>,
         startMediaMs: Long,
         mergeDuplicates: Boolean,
+        sourceId: String? = null,
     ) {
         val loadGen = sidecarLoadGen.incrementAndGet()
         hasActiveSource = false
         latestMediaMs = startMediaMs.coerceAtLeast(0L)
+        val safeSrc = DiagnosticLogSanitizer.sanitizeMessageHead(sourceId ?: "local", 40)
         onSupportChanged(false)
         onLoadFailedChanged(false)
+        onWindowEmptyChanged(false)
         post {
+            firstItemLoggedForItem = false
+            lastZeroVisibleReason = null
             engine.resetForNewItem(startMediaMs)
             rendererRef?.clearDanmakuAtlas()
             fetcher.setDataSource(null, mergeDuplicates)
             tickOnWorker(forcePush = true)
         }
-        val xmlUrl = DanmakuXmlParser.sidecarXmlUrlFor(videoUri?.toString()) ?: return
-        if (glUnavailable.get()) return
+        if (videoUri == null || glUnavailable.get()) {
+            LimeLog.info(
+                "depth3d: danmaku bind sourceId=$safeSrc pluginDeclaresDanmaku=no sidecar=no " +
+                    "reason=${if (glUnavailable.get()) "gl_unavailable" else "no_uri"}",
+            )
+            return
+        }
+        val scheme = videoUri.scheme?.lowercase(Locale.US).orEmpty()
         val headersCopy = HashMap(httpHeaders)
         ioExecutor.execute {
             if (closed.get() || glUnavailable.get() || sidecarLoadGen.get() != loadGen) return@execute
+            val xmlUrl = if (scheme == "content" || scheme == "file") {
+                LocalSidecarResolver.findSiblingDanmakuXmlUri(appContext, videoUri)
+                    ?: DanmakuXmlParser.sidecarXmlUrlFor(videoUri.toString())
+            } else {
+                DanmakuXmlParser.sidecarXmlUrlFor(videoUri.toString())
+            }
+            if (xmlUrl == null) {
+                LimeLog.info(
+                    "depth3d: danmaku bind sourceId=$safeSrc pluginDeclaresDanmaku=no sidecar=no scheme=$scheme",
+                )
+                return@execute
+            }
             val parsed = loadSidecarXmlBlocking(videoUri, xmlUrl, headersCopy)
             if (closed.get() || glUnavailable.get() || sidecarLoadGen.get() != loadGen) return@execute
-            if (parsed == null || parsed.isEmpty()) return@execute
+            if (parsed == null || parsed.isEmpty()) {
+                LimeLog.info(
+                    "depth3d: danmaku bind sourceId=$safeSrc pluginDeclaresDanmaku=no sidecar=no scheme=$scheme items=0",
+                )
+                return@execute
+            }
 
             // Bucket once by 60-second window so playback only slices active windows in O(1)
             val buckets = HashMap<Int, ArrayList<DanmakuItem>>()
@@ -217,7 +271,10 @@ class DanmakuSessionManager(
                     maxConcurrency = DanmakuWindowFetcher.MAX_CONCURRENT_LOCAL_FETCHES,
                 )
                 fetcher.ensureWindowsFor(latestMediaMs)
-                LimeLog.info("depth3d: loaded sidecar danmaku XML ($totalCount items in ${buckets.size} windows)")
+                LimeLog.info(
+                    "depth3d: danmaku bind sourceId=$safeSrc pluginDeclaresDanmaku=no sidecar=yes " +
+                        "items=$totalCount windows=${buckets.size}",
+                )
                 tickOnWorker(forcePush = true)
                 scheduleNextTickIfNeeded()
             }
@@ -227,6 +284,13 @@ class DanmakuSessionManager(
     fun updateSettings(global: GlobalPaletteSettings) {
         val dm = DanmakuSettings.fromGlobalPalette(global)
         post {
+            if (lastLoggedEnabled != dm.on) {
+                lastLoggedEnabled = dm.on
+                LimeLog.info(
+                    "depth3d: danmaku toggle enabled=${dm.on} hasSource=$hasActiveSource " +
+                        "glUnavailable=${glUnavailable.get()}",
+                )
+            }
             fetcher.setMergeDuplicates(dm.mergeDuplicates)
             engine.updateSettings(dm)
             if (dm.on && hasActiveSource) {
@@ -384,6 +448,11 @@ class DanmakuSessionManager(
         if (res.snapshotChanged || anyUploaded || forcePush) {
             val count = engine.packInstances(packedInstances)
             val s = engine.currentSettings
+            if (count > 0 && !firstItemLoggedForItem) {
+                firstItemLoggedForItem = true
+                lastZeroVisibleReason = null
+                LimeLog.info("depth3d: danmaku first item emitted mediaMs=$latestMediaMs active=$count")
+            }
             xr.setDanmakuSnapshot(
                 s.on && hasActiveSource,
                 engine.isPaused,
@@ -405,6 +474,35 @@ class DanmakuSessionManager(
             // Release slots freed before this snapshot strictly AFTER publishing it so same-tick
             // allocations never overwrite atlas pixels still referenced by the previous snapshot.
             engine.commitPublishedSnapshot()
+        }
+        maybeLogZeroVisibleDiagnosticOnWorker()
+    }
+
+    /** D1: rate-limited diagnostic explaining why 0 danmaku items are visible while enabled. */
+    private fun maybeLogZeroVisibleDiagnosticOnWorker() {
+        val s = engine.currentSettings
+        if (!s.on) return
+        if (engine.activeItems.isNotEmpty()) {
+            lastZeroVisibleReason = null
+            return
+        }
+        if (engine.isPaused) return
+        val curWin = fetcher.windowIndexFor(latestMediaMs)
+        val cached = fetcher.getCachedWindow(curWin)
+        val reason = when {
+            glUnavailable.get() -> "gl_unavailable"
+            !hasActiveSource -> "no_source"
+            fetcher.isLoadFailed -> "fetch_failing"
+            fetcher.isWindowInFlight(curWin) -> "fetching"
+            cached != null && cached.isEmpty() -> "window_empty"
+            cached != null && cached.isNotEmpty() && cached.all { s.isBlocked(it.mode, it.colorRgb) } -> "filtered_to_zero"
+            else -> return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (reason != lastZeroVisibleReason || now - lastZeroVisibleLogMs >= ZERO_VISIBLE_LOG_INTERVAL_MS) {
+            lastZeroVisibleReason = reason
+            lastZeroVisibleLogMs = now
+            LimeLog.info("depth3d: danmaku 0 visible reason=$reason mediaMs=$latestMediaMs seg=$curWin")
         }
     }
 
@@ -453,5 +551,6 @@ class DanmakuSessionManager(
     companion object {
         private const val TICK_INTERVAL_MS = 50L // 20 Hz worker tick; native GL interpolates at 72/90 Hz
         private const val MAX_SPAWNS_PER_TICK = 12
+        private const val ZERO_VISIBLE_LOG_INTERVAL_MS = 10_000L
     }
 }

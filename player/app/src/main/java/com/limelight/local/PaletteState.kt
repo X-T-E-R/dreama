@@ -206,6 +206,10 @@ data class PaletteStrings(
     val subBgBitmapDisabled: String = "图形字幕自带样式",
     val subFailedTitle: String = "字幕没加载出来",
     val subUnsupportedReason: String = "暂不支持该图形字幕",
+    val subUnsupportedGenericReason: String = "暂不支持该字幕格式",
+    val subGlUnavailableReason: String = "字幕渲染不可用",
+    val toastSubtitleUnavailable: String = "字幕图形初始化失败，本次播放暂不可用",
+    val danmakuEmptyNotice: String = "这一段没有弹幕",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -314,6 +318,15 @@ class PaletteController(
     var subtitlePage: Int = 0
         private set
     var subtitleLoadFailed: Boolean = false
+    var subtitleGlUnavailable: Boolean = false
+        set(value) {
+            field = value
+            if (value) {
+                subtitlePage = 0
+                subtitleLoadFailed = false
+            }
+        }
+    var danmakuWindowEmpty: Boolean = false
     var isOpen: Boolean = false
         private set
 
@@ -393,10 +406,24 @@ class PaletteController(
     val selectedSubtitleIsUnsupported: Boolean
         get() = selectedSubtitleTrack?.isUnsupported == true
 
+    /** S8 & S10: precise subtitle disabled reason distinguishing GL fail, graphic, and generic unsupported. */
+    val subtitleUnsupportedMessage: String?
+        get() = when {
+            subtitleGlUnavailable -> strings.subGlUnavailableReason
+            selectedSubtitleIsUnsupported && selectedSubtitleIsBitmap -> strings.subUnsupportedReason
+            selectedSubtitleIsUnsupported -> strings.subUnsupportedGenericReason
+            else -> null
+        }
+
+    /** D2: true when danmaku is enabled & healthy but the current 60s window returned 0 items. */
+    val showDanmakuEmptyNotice: Boolean
+        get() = danmakuSupported && !danmakuGlUnavailable && !danmakuLoadFailed &&
+            global.danmakuOn && danmakuWindowEmpty
+
     val canShowSubtitleMoreFooter: Boolean
         get() = activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
             subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
-            !subtitleLoadFailed && !selectedSubtitleIsUnsupported
+            !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
 
     /** Selected audio index: 0..N-1 in audioTracks (or -1 if empty). */
     val selectedAudioIndex: Int
@@ -622,10 +649,10 @@ class PaletteController(
         }
         XrShared.PALETTE_TAB_SUBTITLE -> {
             val subStyleOk = subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
-                !subtitleLoadFailed && !selectedSubtitleIsUnsupported
+                !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
             if (page == 0) {
                 when (row) {
-                    0 -> subtitleTracks.isNotEmpty()
+                    0 -> subtitleTracks.isNotEmpty() && !subtitleGlUnavailable
                     1 -> audioTracks.size > 1
                     2, 3 -> subStyleOk
                     else -> false
@@ -675,10 +702,10 @@ class PaletteController(
         }
         XrShared.PALETTE_TAB_SUBTITLE -> {
             val subStyleOk = subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
-                !subtitleLoadFailed && !selectedSubtitleIsUnsupported
+                !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
             if (page == 0) {
                 when (row) {
-                    0 -> subtitleTracks.isNotEmpty()
+                    0 -> subtitleTracks.isNotEmpty() && !subtitleGlUnavailable
                         && (selectedSubtitleTrack?.id ?: SUBTITLE_OFF_ID) != (defaultSubtitleId ?: SUBTITLE_OFF_ID)
                     1 -> audioTracks.size > 1 && selectedAudioTrack?.id != defaultAudioId
                     2 -> subStyleOk && (
@@ -749,7 +776,7 @@ class PaletteController(
         }
         if (activeTab == XrShared.PALETTE_TAB_SUBTITLE) {
             if (subtitleTracks.isEmpty() || selectedSubtitleIndex <= 0 ||
-                subtitleLoadFailed || selectedSubtitleIsUnsupported
+                subtitleLoadFailed || selectedSubtitleIsUnsupported || subtitleGlUnavailable
             ) {
                 return PaletteActionResult()
             }
@@ -846,7 +873,7 @@ class PaletteController(
 
         // External subtitle load-failed Retry button on Tab 3 Page 0 Row 2
         if (activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0
-            && subtitleLoadFailed && selectedSubtitleIndex > 0 && row == 2
+            && !subtitleGlUnavailable && subtitleLoadFailed && selectedSubtitleIndex > 0 && row == 2
         ) {
             val onRetry = localX >= RETRY_BTN_LOCAL_X && localX <= RETRY_BTN_LOCAL_X + RETRY_BTN_W
             return PaletteHover.Row(index = row, onRetry = onRetry)
@@ -1825,9 +1852,11 @@ class PaletteController(
         mixBool(cylinderSupported)
         mixBool(danmakuSupported)
         mixBool(danmakuLoadFailed)
+        mixBool(danmakuWindowEmpty)
         mixBool(depthModelUnavailable)
         mixBool(danmakuGlUnavailable)
         mixBool(subtitleLoadFailed)
+        mixBool(subtitleGlUnavailable)
 
         when (val hv = hover) {
             PaletteHover.None -> mixInt(0)
@@ -1937,8 +1966,9 @@ class PaletteController(
         }
         XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
             when (row) {
-                0, 1 -> RowControlKind.STEPPER
-                2 -> if (subtitleLoadFailed || selectedSubtitleIsUnsupported) RowControlKind.NONE
+                0 -> if (subtitleGlUnavailable) RowControlKind.NONE else RowControlKind.STEPPER
+                1 -> RowControlKind.STEPPER
+                2 -> if (subtitleGlUnavailable || subtitleLoadFailed || selectedSubtitleIsUnsupported) RowControlKind.NONE
                      else if (selectedSubtitleIsBitmap) RowControlKind.SLIDER
                      else RowControlKind.CHIPS
                 3 -> RowControlKind.SLIDER
@@ -1976,7 +2006,9 @@ class PaletteController(
             }
         }
         XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
-            if (row == 2 && !selectedSubtitleIsBitmap && !subtitleLoadFailed && !selectedSubtitleIsUnsupported) 3 else 0
+            if (row == 2 && !selectedSubtitleIsBitmap && !subtitleLoadFailed &&
+                !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
+            ) 3 else 0
         } else {
             if (row == 0 && !selectedSubtitleIsBitmap) 2 else 0
         }

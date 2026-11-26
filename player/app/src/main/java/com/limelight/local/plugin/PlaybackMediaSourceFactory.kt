@@ -27,6 +27,7 @@ import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleExtractor
+import com.limelight.LimeLog
 import com.limelight.local.PaletteTrackManager
 import com.limelight.local.RawTrackInfo
 import com.limelight.local.media.Artwork
@@ -86,6 +87,7 @@ object PluginPlayback {
         selectedQualityId: String? = null,
         selectedAudioId: String? = null,
         fallbackDurationMs: Long? = null,
+        includeSidecarSubtitles: Boolean = false,
     ): ExoMediaSource {
         // context reserved for future local cache / Media3 integration; all network I/O
         // goes strictly through source's policy-bound factory.
@@ -95,6 +97,7 @@ object PluginPlayback {
             selectedQualityId = selectedQualityId,
             selectedAudioId = selectedAudioId,
             fallbackDurationMs = fallbackDurationMs,
+            includeSidecarSubtitles = includeSidecarSubtitles,
         )
     }
 
@@ -1081,8 +1084,14 @@ internal class PlaybackMediaSourceFactory(
             is ResolvedStreamPlan.InlineMpd -> streamPlan.trustedOrigins
         }
 
-        val subtitlePlans = info.subtitles.map { sub ->
-            val validatedSub = networkPolicy.validateResourceUrlPrecheck(sub.url)
+        val subtitlePlans = info.subtitles.mapNotNull { sub ->
+            val validatedSub = runCatching {
+                networkPolicy.validateResourceUrlPrecheck(sub.url)
+            }.onFailure { err ->
+                LimeLog.warning(
+                    "depth3d: dropping invalid plugin subtitle track (id=${sub.id}, format=${sub.format}): ${err.javaClass.simpleName}",
+                )
+            }.getOrNull() ?: return@mapNotNull null
             val subOrigin = NetworkPolicy.originKey(validatedSub)
             // §11.2 + §11.3: ONLY inherit PlaybackInfo.headers when the subtitle shares
             // the same origin as the main stream; cross-origin subtitles receive ONLY
@@ -1115,7 +1124,7 @@ internal class PlaybackMediaSourceFactory(
         selectedQualityId: String? = null,
         selectedAudioId: String? = null,
         fallbackDurationMs: Long? = null,
-        includeSidecarSubtitles: Boolean = true,
+        includeSidecarSubtitles: Boolean = false,
     ): ExoMediaSource = createMediaSource(
         plan = plan(info, selectedQualityId, selectedAudioId, fallbackDurationMs),
         includeSidecarSubtitles = includeSidecarSubtitles,
@@ -1124,7 +1133,7 @@ internal class PlaybackMediaSourceFactory(
     @Suppress("DEPRECATION")
     fun createMediaSource(
         plan: PlaybackPlan,
-        includeSidecarSubtitles: Boolean = true,
+        includeSidecarSubtitles: Boolean = false,
     ): ExoMediaSource {
         val primarySource: ExoMediaSource = when (val s = plan.stream) {
             is ResolvedStreamPlan.DirectUrl -> buildDirectUrlSource(s)
@@ -1525,7 +1534,7 @@ class PlaybackSessionController internal constructor(
     /** Builds a policy-enforced Media3 [ExoMediaSource] from a resolved session. */
     fun createMediaSource(
         session: ResolvedPlaybackSession,
-        includeSidecarSubtitles: Boolean = true,
+        includeSidecarSubtitles: Boolean = false,
     ): ExoMediaSource = factory.createMediaSource(
         plan = session.plan,
         includeSidecarSubtitles = includeSidecarSubtitles,

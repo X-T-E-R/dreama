@@ -698,7 +698,7 @@ void subtitleDepthReset(SubtitleDepthTracker* t) {
 
 float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
                         int stereoActive, int stereoSourceFormat,
-                        float measuredSubPhiDeg,
+                        float measuredSubPhiDeg, uint32_t depthSeq,
                         int floatAuto, int floatAutoOffsetSteps, int floatFixedSteps,
                         float screenDistM, int userFloatChanged, float dtSec,
                         float* outFarPhiDeg, float* outPopOutM) {
@@ -718,28 +718,37 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
 
     int isNewCue = !t->initialized || cueId != t->lastCueId;
     int settlingCue = 0;
+    int hasFreshDepth = (depthSeq != t->lastDepthSeq);
     if (isNewCue) {
         t->initialized = 1;
         t->lastCueId = cueId;
+        t->lastDepthSeq = depthSeq;
         t->sampleCount = 1;
         t->samples[0] = rawContent;
         t->latchedContentPhiDeg = rawContent;
         t->animActive = 0;
+        t->animAllowRetreat = 0;
         t->animElapsedS = 0.0f;
         settlingCue = 1;
     }
     else if (t->sampleCount < 3) {
-        t->samples[t->sampleCount++] = rawContent;
-        if (t->sampleCount == 2) {
-            t->latchedContentPhiDeg = 0.5f * (t->samples[0] + t->samples[1]);
+        // S3: only sample the 3-depth-map median when a NEW depth map arrives (depthSeq changed),
+        // never duplicating a stale value across 90 Hz render frames.
+        if (hasFreshDepth) {
+            t->lastDepthSeq = depthSeq;
+            t->samples[t->sampleCount++] = rawContent;
+            if (t->sampleCount == 2) {
+                t->latchedContentPhiDeg = 0.5f * (t->samples[0] + t->samples[1]);
+            }
+            else {
+                // §6.11: lock cue's baseline content depth to median of first 3 distinct depth maps
+                t->latchedContentPhiDeg = median3f(t->samples[0], t->samples[1], t->samples[2]);
+            }
+            settlingCue = 1;
         }
-        else {
-            // §6.11: lock cue's baseline content depth to median of its first 3 frames
-            t->latchedContentPhiDeg = median3f(t->samples[0], t->samples[1], t->samples[2]);
-        }
-        settlingCue = 1;
     }
-    else {
+    else if (hasFreshDepth) {
+        t->lastDepthSeq = depthSeq;
         // §6.11: during the remainder of a cue's display lifetime, ONLY advance forward
         // (larger disparity / closer to viewer), NEVER retreat backward.
         if (rawContent > t->latchedContentPhiDeg) {
@@ -760,13 +769,41 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
         t->animFromPhiDeg = t->currentFarPhiDeg;
         t->animToPhiDeg = targetFarPhi;
         t->animActive = 1;
+        t->animAllowRetreat = 1;
         t->animElapsedS = 0.0f;
     }
-    else if (t->animActive) {
-        t->animToPhiDeg = targetFarPhi;
+    else if (settlingCue) {
+        t->animActive = 0;
+        t->animAllowRetreat = 0;
+        t->currentFarPhiDeg = targetFarPhi;
+    }
+    else {
+        // S3: forward content moves on a settled cue ease smoothly over ~200 ms instead of jumping.
+        if (targetFarPhi > t->currentFarPhiDeg + 1e-4f) {
+            if (!t->animActive || targetFarPhi > t->animToPhiDeg + 1e-4f) {
+                t->animFromPhiDeg = t->currentFarPhiDeg;
+                t->animToPhiDeg = targetFarPhi;
+                t->animActive = 1;
+                t->animAllowRetreat = 0;
+                t->animElapsedS = 0.0f;
+            }
+        }
+    }
+
+    if (!isNewCue && t->animActive) {
+        if (t->animAllowRetreat) {
+            t->animToPhiDeg = targetFarPhi;
+        }
+        else if (targetFarPhi > t->animToPhiDeg) {
+            t->animToPhiDeg = targetFarPhi;
+        }
+        if (t->animToPhiDeg > dl.maxPhiDeg) {
+            t->animToPhiDeg = dl.maxPhiDeg;
+        }
         t->animElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
         if (t->animElapsedS >= OVERLAY_DEPTH_ANIM_S) {
             t->animActive = 0;
+            t->animAllowRetreat = 0;
             t->currentFarPhiDeg = t->animToPhiDeg;
         }
         else {
@@ -774,19 +811,6 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
             float ease = 1.0f - u * u * u;
             t->currentFarPhiDeg = t->animFromPhiDeg
                     + (t->animToPhiDeg - t->animFromPhiDeg) * ease;
-        }
-    }
-    else if (settlingCue) {
-        t->currentFarPhiDeg = targetFarPhi;
-    }
-    else {
-        // Same settled cue: advance forward immediately if target grew, never retreat
-        // except to honor the hard comfort ceiling (<= 1.0 deg & >= 1.60 m).
-        if (targetFarPhi > t->currentFarPhiDeg) {
-            t->currentFarPhiDeg = targetFarPhi;
-        }
-        if (t->currentFarPhiDeg > dl.maxPhiDeg) {
-            t->currentFarPhiDeg = dl.maxPhiDeg;
         }
     }
 
@@ -814,6 +838,9 @@ void subtitleAvoidanceReset(SubtitleAvoidanceState* s) {
     memset(s, 0, sizeof(*s));
 }
 
+#define SUBTITLE_FLOOR_DEADBAND_DEG 2.5f
+#define SUBTITLE_FLOOR_HYST_DEG 1.0f
+
 void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
                                   float screenFovDeg, float screenVFovDeg,
                                   float screenCenterElevDeg,
@@ -828,18 +855,94 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
     float boxH = clampf(boxHeightDeg, 1.0f, vFov);
     float posDeg = clampf(userPosDeg, 1.0f, 12.0f);
 
-    float screenBotElev = screenCenterElevDeg - vFov * 0.5f;
-    float screenTopElev = screenCenterElevDeg + vFov * 0.5f;
-
-    // §6.11: subtitle bottom sits userPosDeg above screen bottom, clamped >= -16 deg eye-level
-    float baseBotElev = screenBotElev + posDeg;
-    if (baseBotElev < SUBTITLE_MIN_ELEV_DEG) {
-        baseBotElev = SUBTITLE_MIN_ELEV_DEG;
+    float rawScreenBotElev = screenCenterElevDeg - vFov * 0.5f;
+    float maxEffPos = vFov - boxH;
+    if (maxEffPos < 0.0f) {
+        maxEffPos = 0.0f;
     }
+
+    // S4: stabilise screen-bottom elevation with a 2.5 deg deadband + 1.0 deg floor-clamp
+    // hysteresis + 200 ms ease so normal head movement causes zero vertical drift on screen.
+    float stableScreenBotElev = rawScreenBotElev;
+    float floorLiftDeg = 0.0f;
+    if (avoid != NULL) {
+        int firstInit = !avoid->floorInitialized;
+        if (firstInit) {
+            avoid->floorInitialized = 1;
+            avoid->stableScreenBotElevDeg = rawScreenBotElev;
+        }
+        else if (fabsf(rawScreenBotElev - avoid->stableScreenBotElevDeg)
+                 > SUBTITLE_FLOOR_DEADBAND_DEG) {
+            avoid->stableScreenBotElevDeg = rawScreenBotElev;
+        }
+        stableScreenBotElev = avoid->stableScreenBotElevDeg;
+
+        float naturalBotElev = stableScreenBotElev + posDeg;
+        if (!avoid->floorClamped) {
+            if (naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
+                avoid->floorClamped = 1;
+            }
+        }
+        else {
+            if (naturalBotElev > SUBTITLE_MIN_ELEV_DEG + SUBTITLE_FLOOR_HYST_DEG) {
+                avoid->floorClamped = 0;
+            }
+        }
+
+        float targetFloorLift = 0.0f;
+        if (avoid->floorClamped && naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
+            targetFloorLift = SUBTITLE_MIN_ELEV_DEG - naturalBotElev;
+        }
+        if (posDeg + targetFloorLift > maxEffPos) {
+            targetFloorLift = maxEffPos - posDeg;
+            if (targetFloorLift < 0.0f) targetFloorLift = 0.0f;
+        }
+
+        if (firstInit) {
+            avoid->currentFloorLiftDeg = targetFloorLift;
+            avoid->floorAnimFromDeg = targetFloorLift;
+            avoid->floorAnimToDeg = targetFloorLift;
+            avoid->floorAnimActive = 0;
+            avoid->floorAnimElapsedS = 0.0f;
+        }
+        else {
+            if (fabsf(targetFloorLift - avoid->floorAnimToDeg) > 0.05f) {
+                avoid->floorAnimFromDeg = avoid->currentFloorLiftDeg;
+                avoid->floorAnimToDeg = targetFloorLift;
+                avoid->floorAnimActive = 1;
+                avoid->floorAnimElapsedS = 0.0f;
+            }
+            if (avoid->floorAnimActive) {
+                avoid->floorAnimElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
+                if (avoid->floorAnimElapsedS >= OVERLAY_DEPTH_ANIM_S) {
+                    avoid->floorAnimActive = 0;
+                    avoid->currentFloorLiftDeg = avoid->floorAnimToDeg;
+                }
+                else {
+                    float u = 1.0f - (avoid->floorAnimElapsedS / OVERLAY_DEPTH_ANIM_S);
+                    float ease = 1.0f - u * u * u;
+                    avoid->currentFloorLiftDeg = avoid->floorAnimFromDeg
+                            + (avoid->floorAnimToDeg - avoid->floorAnimFromDeg) * ease;
+                }
+            }
+        }
+        floorLiftDeg = avoid->currentFloorLiftDeg;
+    }
+    else {
+        float naturalBotElev = rawScreenBotElev + posDeg;
+        if (naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
+            floorLiftDeg = SUBTITLE_MIN_ELEV_DEG - naturalBotElev;
+        }
+    }
+
+    float screenBotElev = stableScreenBotElev;
+    float screenTopElev = stableScreenBotElev + vFov;
     float maxBotElev = screenTopElev - boxH;
     if (maxBotElev < screenBotElev) {
         maxBotElev = screenBotElev;
     }
+
+    float baseBotElev = screenBotElev + posDeg + floorLiftDeg;
     if (baseBotElev > maxBotElev) {
         baseBotElev = maxBotElev;
     }

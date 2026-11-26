@@ -10,11 +10,177 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
+import androidx.media3.common.text.Cue
 import com.limelight.binding.video.XrShared
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/** Pure-Kotlin input descriptor for one graphic subtitle object (JVM-testable without Android Bitmap). */
+data class BitmapCueGeometryInput(
+    val pixelWidth: Int,
+    val pixelHeight: Int,
+    val widthFraction: Float = -1.0f,
+    val heightFraction: Float = -1.0f,
+    val positionFraction: Float = -1.0f,
+    val lineFraction: Float = -1.0f,
+    val positionAnchor: Int = Cue.ANCHOR_TYPE_START,
+    val lineAnchor: Int = Cue.ANCHOR_TYPE_START,
+)
+
+/** Computed integer destination rectangle inside the subtitle RGBA sheet. */
+data class PlacedBitmapRect(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+}
+
+/**
+ * Pure-Kotlin graphic subtitle compositor geometry (M1):
+ * - Maps each bitmap object's normalized video-frame fractions (`widthFraction`, `heightFraction`,
+ *   `positionFraction`, `lineFraction`) onto the screen-width-matched subtitle sheet
+ *   (`videoPlaneW = sheetWidth`, `videoPlaneH = sheetWidth / videoAspectRatio`), so font height
+ *   stays rock-steady from cue to cue regardless of line length.
+ * - Composites ALL bitmap objects of a cue preserving their exact relative positions and sizes.
+ * - Applies the user's `bitmapScalePct` (70–150%) uniformly to the composite group, then applies a
+ *   uniform fit-to-box clamp so wide or multi-object cues never clip off the sheet.
+ */
+object SubtitleBitmapLayout {
+    private const val HORIZ_MARGIN_PX = 12
+    private const val TOP_PAD_PX = 8
+    private const val BOTTOM_PAD_PX = 12
+    private const val FALLBACK_REF_VIDEO_W = 1920.0f
+    private const val UNSET_STACK_GAP_PX = 6.0f
+
+    private data class RawPlaneBox(
+        val left: Float,
+        val top: Float,
+        val width: Float,
+        val height: Float,
+    )
+
+    @JvmStatic
+    fun computePlacement(
+        objects: List<BitmapCueGeometryInput>,
+        sheetWidth: Int,
+        sheetHeight: Int,
+        bitmapScalePct: Int,
+        videoAspectRatio: Float = 16.0f / 9.0f,
+    ): List<PlacedBitmapRect> {
+        if (objects.isEmpty() || sheetWidth <= HORIZ_MARGIN_PX * 2 || sheetHeight <= TOP_PAD_PX + BOTTOM_PAD_PX) {
+            return emptyList()
+        }
+        val aspect = if (videoAspectRatio.isFinite() && videoAspectRatio > 0.1f) {
+            videoAspectRatio.coerceIn(0.5f, 3.5f)
+        } else {
+            16.0f / 9.0f
+        }
+        val planeW = sheetWidth.toFloat()
+        val planeH = planeW / aspect
+        val fallbackScale = planeW / FALLBACK_REF_VIDEO_W
+
+        val rawBoxes = ArrayList<RawPlaneBox>(objects.size)
+        var unsetBottomCursorY = planeH
+        for (obj in objects) {
+            if (obj.pixelWidth <= 0 || obj.pixelHeight <= 0) continue
+            val hasW = obj.widthFraction.isFinite() && obj.widthFraction > 0.0f
+            val hasH = obj.heightFraction.isFinite() && obj.heightFraction > 0.0f
+            val pixAspect = obj.pixelWidth.toFloat() / obj.pixelHeight.toFloat()
+
+            val wPx: Float
+            val hPx: Float
+            when {
+                hasW && hasH -> {
+                    wPx = obj.widthFraction * planeW
+                    hPx = obj.heightFraction * planeH
+                }
+                hasW -> {
+                    wPx = obj.widthFraction * planeW
+                    hPx = wPx / pixAspect
+                }
+                hasH -> {
+                    hPx = obj.heightFraction * planeH
+                    wPx = hPx * pixAspect
+                }
+                else -> {
+                    wPx = obj.pixelWidth.toFloat() * fallbackScale
+                    hPx = obj.pixelHeight.toFloat() * fallbackScale
+                }
+            }
+
+            val leftPx = if (obj.positionFraction.isFinite() && obj.positionFraction >= 0.0f) {
+                val anchorX = obj.positionFraction * planeW
+                when (obj.positionAnchor) {
+                    Cue.ANCHOR_TYPE_MIDDLE -> anchorX - wPx * 0.5f
+                    Cue.ANCHOR_TYPE_END -> anchorX - wPx
+                    else -> anchorX
+                }
+            } else {
+                (planeW - wPx) * 0.5f
+            }
+
+            val topPx = if (obj.lineFraction.isFinite() && obj.lineFraction >= 0.0f) {
+                val anchorY = obj.lineFraction * planeH
+                when (obj.lineAnchor) {
+                    Cue.ANCHOR_TYPE_MIDDLE -> anchorY - hPx * 0.5f
+                    Cue.ANCHOR_TYPE_END -> anchorY - hPx
+                    else -> anchorY
+                }
+            } else {
+                val t = unsetBottomCursorY - hPx
+                unsetBottomCursorY = t - UNSET_STACK_GAP_PX
+                t
+            }
+
+            rawBoxes.add(RawPlaneBox(leftPx, topPx, max(1.0f, wPx), max(1.0f, hPx)))
+        }
+        if (rawBoxes.isEmpty()) return emptyList()
+
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (b in rawBoxes) {
+            if (b.left < minX) minX = b.left
+            if (b.top < minY) minY = b.top
+            if (b.left + b.width > maxX) maxX = b.left + b.width
+            if (b.top + b.height > maxY) maxY = b.top + b.height
+        }
+        val groupW = max(1.0f, maxX - minX)
+        val groupH = max(1.0f, maxY - minY)
+
+        val userScale = bitmapScalePct.coerceIn(70, 150) / 100.0f
+        val availW = (sheetWidth - HORIZ_MARGIN_PX * 2).toFloat()
+        val availH = (sheetHeight - TOP_PAD_PX - BOTTOM_PAD_PX).toFloat()
+        val fitClamp = min(1.0f, min(availW / (groupW * userScale), availH / (groupH * userScale)))
+        val effectiveScale = userScale * fitClamp
+
+        val finalGroupW = groupW * effectiveScale
+        val finalGroupH = groupH * effectiveScale
+        val dstGroupLeft = (sheetWidth.toFloat() - finalGroupW) * 0.5f
+        val dstGroupTop = max(TOP_PAD_PX.toFloat(), (sheetHeight - BOTTOM_PAD_PX).toFloat() - finalGroupH)
+
+        val placed = ArrayList<PlacedBitmapRect>(rawBoxes.size)
+        for (b in rawBoxes) {
+            val l = (dstGroupLeft + (b.left - minX) * effectiveScale).roundToInt()
+            val t = (dstGroupTop + (b.top - minY) * effectiveScale).roundToInt()
+            val w = max(1, (b.width * effectiveScale).roundToInt())
+            val h = max(1, (b.height * effectiveScale).roundToInt())
+            val clampedL = l.coerceIn(0, max(0, sheetWidth - 1))
+            val clampedT = t.coerceIn(0, max(0, sheetHeight - 1))
+            val clampedR = (clampedL + w).coerceIn(clampedL + 1, sheetWidth)
+            val clampedB = (clampedT + h).coerceIn(clampedT + 1, sheetHeight)
+            placed.add(PlacedBitmapRect(clampedL, clampedT, clampedR, clampedB))
+        }
+        return placed
+    }
+}
 
 /**
  * Worker-thread-only `1440 × 400` premultiplied `GL_RGBA8` static subtitle rasterizer
@@ -84,35 +250,43 @@ class SubtitleRasterizer {
         return encodePremultipliedRgba()
     }
 
-    /** Rasterizes a graphic subtitle bitmap (PGS/VobSub) scaled by `settings.bitmapScalePct`. */
-    fun rasterizeBitmap(
-        cueBitmap: Bitmap,
+    /**
+     * Composites all graphic subtitle bitmap objects (PGS/VobSub/DVB) of a cue using their
+     * normalized video-frame fractions mapped onto the screen, scaled by `settings.bitmapScalePct`
+     * (70–150%) with a uniform fit-to-box clamp (M1).
+     */
+    fun rasterizeBitmaps(
+        cueBitmaps: List<BitmapCueObject>,
         settings: SubtitleSettings,
+        videoAspectRatio: Float = 16.0f / 9.0f,
     ): ByteBuffer {
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        if (!cueBitmap.isRecycled && cueBitmap.width > 0 && cueBitmap.height > 0) {
-            val scaleFactor = settings.bitmapScalePct.coerceIn(70, 150) / 100.0f
-            val baseMaxW = width * 0.78f
-            val baseMaxH = height * 0.72f
-            val fitScale = min(baseMaxW / cueBitmap.width.toFloat(), baseMaxH / cueBitmap.height.toFloat())
-            val finalScale = fitScale * scaleFactor
-            var drawW = (cueBitmap.width * finalScale).roundToInt().coerceAtLeast(1)
-            var drawH = (cueBitmap.height * finalScale).roundToInt().coerceAtLeast(1)
-            if (drawW > width - 24) {
-                val clamp = (width - 24).toFloat() / drawW.toFloat()
-                drawW = (drawW * clamp).roundToInt().coerceAtLeast(1)
-                drawH = (drawH * clamp).roundToInt().coerceAtLeast(1)
+        val valid = cueBitmaps.filter { !it.bitmap.isRecycled && it.bitmap.width > 0 && it.bitmap.height > 0 }
+        if (valid.isNotEmpty()) {
+            val inputs = valid.map { obj ->
+                BitmapCueGeometryInput(
+                    pixelWidth = obj.bitmap.width,
+                    pixelHeight = obj.bitmap.height,
+                    widthFraction = obj.widthFraction,
+                    heightFraction = obj.heightFraction,
+                    positionFraction = obj.positionFraction,
+                    lineFraction = obj.lineFraction,
+                    positionAnchor = obj.positionAnchor,
+                    lineAnchor = obj.lineAnchor,
+                )
             }
-            if (drawH > height - 24) {
-                val clamp = (height - 24).toFloat() / drawH.toFloat()
-                drawW = (drawW * clamp).roundToInt().coerceAtLeast(1)
-                drawH = (drawH * clamp).roundToInt().coerceAtLeast(1)
+            val rects = SubtitleBitmapLayout.computePlacement(
+                objects = inputs,
+                sheetWidth = width,
+                sheetHeight = height,
+                bitmapScalePct = settings.bitmapScalePct,
+                videoAspectRatio = videoAspectRatio,
+            )
+            for (i in 0 until min(valid.size, rects.size)) {
+                val r = rects[i]
+                dstRect.set(r.left, r.top, r.right, r.bottom)
+                canvas.drawBitmap(valid[i].bitmap, null, dstRect, bmpPaint)
             }
-            val left = (width - drawW) / 2
-            val bottom = height - BOTTOM_PAD_PX
-            val top = (bottom - drawH).coerceAtLeast(8)
-            dstRect.set(left, top, left + drawW, top + drawH)
-            canvas.drawBitmap(cueBitmap, null, dstRect, bmpPaint)
         }
         return encodePremultipliedRgba()
     }

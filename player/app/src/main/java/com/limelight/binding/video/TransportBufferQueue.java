@@ -25,6 +25,8 @@ public final class TransportBufferQueue {
     private final Object lock = new Object();
     private ByteBuffer staging;
     private ByteBuffer upload;
+    private int stagingTag;
+    private int uploadTag;
     private boolean dirty;
 
     public TransportBufferQueue(int byteCapacity) {
@@ -46,6 +48,15 @@ public final class TransportBufferQueue {
      * buffer position/limit.
      */
     public boolean post(ByteBuffer pixels) {
+        return post(pixels, 0);
+    }
+
+    /**
+     * Atomically copies {@code byteCapacity} bytes from {@code pixels} together with an integer
+     * {@code tag} (e.g. subtitle {@code cueId}) under the queue lock so the GL thread always
+     * receives the exact tag matching the uploaded pixels (S2).
+     */
+    public boolean post(ByteBuffer pixels, int tag) {
         if (pixels == null || pixels.remaining() < byteCapacity) {
             return false;
         }
@@ -55,6 +66,7 @@ public final class TransportBufferQueue {
             staging.clear();
             staging.put(slice);
             staging.flip();
+            stagingTag = tag;
             dirty = true;
         }
         return true;
@@ -65,6 +77,14 @@ public final class TransportBufferQueue {
      * {@code null} if nothing new was posted since the last poll.
      */
     public ByteBuffer pollForUpload() {
+        return pollForUpload(null);
+    }
+
+    /**
+     * Atomically swaps the staging buffer and its associated tag under the queue lock (S2).
+     * When non-null and {@code outTag} has length >= 1, writes the matching tag to {@code outTag[0]}.
+     */
+    public ByteBuffer pollForUpload(int[] outTag) {
         synchronized (lock) {
             if (!dirty) {
                 return null;
@@ -72,8 +92,12 @@ public final class TransportBufferQueue {
             ByteBuffer swapped = staging;
             staging = upload;
             upload = swapped;
+            uploadTag = stagingTag;
             dirty = false;
             upload.rewind();
+            if (outTag != null && outTag.length > 0) {
+                outTag[0] = uploadTag;
+            }
             return upload;
         }
     }
@@ -81,6 +105,8 @@ public final class TransportBufferQueue {
     public void clear() {
         synchronized (lock) {
             dirty = false;
+            stagingTag = 0;
+            uploadTag = 0;
         }
     }
 }

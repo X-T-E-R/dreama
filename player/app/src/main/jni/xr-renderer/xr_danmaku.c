@@ -154,6 +154,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
 
         dm->glInitStage = 1;
+        LOGEV("depth3d: danmaku GL stage 0->1 (program + VAO/VBOs ready)");
         return 0;
     }
 
@@ -206,6 +207,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
         glActiveTexture((GLenum)prevActiveTex);
 
         dm->glInitStage = 2;
+        LOGEV("depth3d: danmaku GL stage 1->2 (atlas %dx%d RGBA8 ready)", DANMAKU_ATLAS_W, DANMAKU_ATLAS_H);
         return 0;
     }
 
@@ -219,6 +221,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
             return 0;
         }
         dm->glInitStage = 3;
+        LOGEV("depth3d: danmaku GL stage 2->3 (left eye swapchain ready)");
         return 0;
     }
 
@@ -239,7 +242,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
     danmakuSlotTableClear(&dm->pipe.slotTable);
     dm->glInitStage = 4;
     dm->glReady = 1;
-    LOGEV("depth3d: danmaku GPU atlas (%dx%d RGBA8) and eye swapchains (%dx%d x2) ready (4-stage lazy init)",
+    LOGEV("depth3d: danmaku GL stage 3->4 (GPU atlas %dx%d RGBA8 and eye swapchains %dx%d x2 ready)",
           DANMAKU_ATLAS_W, DANMAKU_ATLAS_H, DANMAKU_TEX_W, DANMAKU_TEX_H);
     return 1;
 }

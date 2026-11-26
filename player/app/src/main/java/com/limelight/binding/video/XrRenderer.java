@@ -362,6 +362,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
+        default void onVrSubtitleUnavailable() { }
         default void onVrContentDepthPhi(float phiDeg) { }
     }
 
@@ -649,8 +650,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             new TransportBufferQueue(PALETTE_TEX_W * PALETTE_TEX_H * 4);
     private final TransportBufferQueue subtitleQueue =
             new TransportBufferQueue(SUBTITLE_TEX_W * SUBTITLE_TEX_H * 4);
-    private final java.util.concurrent.atomic.AtomicInteger pendingSubtitleCueId =
-            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final int[] polledSubtitleCueId = new int[1];
     private final Object localEnvLock = new Object();
     private int pendingLocalEnvCell = -1;
     private boolean pendingLocalEnvDim;
@@ -665,6 +665,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean subtitleUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile boolean stereoRequestedThisSession;
 
@@ -704,10 +706,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         return paletteQueue.post(pixels);
     }
 
-    /** Posts a rasterized 1440x400 RGBA8 subtitle frame lock-free from the subtitle worker thread. */
+    /** Posts a rasterized 1440x400 RGBA8 subtitle frame with atomic cueId from the worker thread (S2). */
     public boolean postSubtitle(ByteBuffer pixels, int cueId) {
-        pendingSubtitleCueId.set(cueId);
-        return subtitleQueue.post(pixels);
+        return subtitleQueue.post(pixels, cueId);
     }
 
     /** Updates subtitle visibility, position, curvature, and shared float depth without blocking render. */
@@ -1621,9 +1622,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             if (paletteSheet != null) {
                 nativeUploadPalette(nativeCtx, paletteSheet);
             }
-            ByteBuffer subtitleSheet = subtitleQueue.pollForUpload();
+            ByteBuffer subtitleSheet = subtitleQueue.pollForUpload(polledSubtitleCueId);
             if (subtitleSheet != null) {
-                nativeUploadSubtitle(nativeCtx, subtitleSheet, pendingSubtitleCueId.get());
+                nativeUploadSubtitle(nativeCtx, subtitleSheet, polledSubtitleCueId[0]);
             }
 
             ByteBuffer grid = pendingPickerArt.getAndSet(null);
@@ -2117,6 +2118,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 if (inputState[IN_DANMAKU_UNAVAILABLE] != 0.0f
                         && danmakuUnavailableNotified.compareAndSet(false, true)) {
                     inputListener.onVrDanmakuUnavailable();
+                }
+                if (inputState[IN_SUBTITLE_UNAVAILABLE] != 0.0f
+                        && subtitleUnavailableNotified.compareAndSet(false, true)) {
+                    inputListener.onVrSubtitleUnavailable();
                 }
             }
         }

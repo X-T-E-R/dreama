@@ -1,6 +1,5 @@
 package com.limelight.local.subtitle
 
-import android.graphics.Bitmap
 import kotlin.math.max
 
 /**
@@ -30,6 +29,10 @@ class LocalSubtitlePlaybackBridge(
     private var ready: Boolean = false
     private var refreshInFlight: Boolean = false
     private var scrubbing: Boolean = false
+
+    val isReady: Boolean get() = ready
+    val isRefreshing: Boolean get() = refreshInFlight
+    val isScrubbing: Boolean get() = scrubbing
 
     fun onNewItemLoading() {
         ready = false
@@ -111,9 +114,9 @@ data class SubtitleRenderCommand(
     val cueId: Int,
     val needsTextureUpload: Boolean,
     val lines: List<StyledSubtitleLine>,
-    val bitmap: Bitmap?,
+    val bitmaps: List<BitmapCueObject>,
     val isBitmap: Boolean,
-    val bitmapSizeFraction: Float,
+    val videoAspectRatio: Float,
     val settings: SubtitleSettings,
     val animateDepth: Boolean,
     val stateChanged: Boolean,
@@ -142,6 +145,8 @@ class SubtitleTimelineController(
     var settings: SubtitleSettings = SubtitleSettings()
         private set
     var screenFovDeg: Float = 50.0f
+        private set
+    var videoAspectRatio: Float = 16.0f / 9.0f
         private set
 
     var mode: SubtitleActiveMode = SubtitleActiveMode.OFF
@@ -216,9 +221,22 @@ class SubtitleTimelineController(
     }
 
     fun updateScreenFovDeg(fovDeg: Float) {
-        val clamped = fovDeg.coerceIn(30.0f, 90.0f)
-        if (kotlin.math.abs(clamped - screenFovDeg) >= 0.5f) {
-            screenFovDeg = clamped
+        updateScreenContext(fovDeg, videoAspectRatio)
+    }
+
+    fun updateScreenContext(fovDeg: Float, aspectRatio: Float) {
+        val clampedFov = fovDeg.coerceIn(30.0f, 90.0f)
+        if (kotlin.math.abs(clampedFov - screenFovDeg) >= 0.5f) {
+            screenFovDeg = clampedFov
+            forceRedraw = true
+        }
+        val clampedAspect = if (aspectRatio.isFinite() && aspectRatio > 0.1f) {
+            aspectRatio.coerceIn(0.5f, 3.5f)
+        } else {
+            16.0f / 9.0f
+        }
+        if (kotlin.math.abs(clampedAspect - videoAspectRatio) >= 0.02f) {
+            videoAspectRatio = clampedAspect
             forceRedraw = true
         }
     }
@@ -380,36 +398,31 @@ class SubtitleTimelineController(
         }
 
         val lines: List<StyledSubtitleLine>
-        val bmp: Bitmap?
-        val bmpSizeFrac: Float
+        val bitmaps: List<BitmapCueObject>
         if (!ready || scrubbing) {
             lines = emptyList()
-            bmp = null
-            bmpSizeFrac = 0f
+            bitmaps = emptyList()
         } else {
             when (mode) {
                 SubtitleActiveMode.EXTERNAL_READY -> {
                     val idx = externalIndex
                     val queryMs = nowMedia - settings.offsetMs
                     lines = if (idx != null && queryMs >= 0L) idx.combinedLinesAt(queryMs) else emptyList()
-                    bmp = null
-                    bmpSizeFrac = 0f
+                    bitmaps = emptyList()
                 }
                 SubtitleActiveMode.EMBEDDED -> {
                     lines = embeddedActive.lines
-                    bmp = embeddedActive.bitmap
-                    bmpSizeFrac = embeddedActive.bitmapSizeFraction
+                    bitmaps = embeddedActive.bitmaps
                 }
                 else -> {
                     lines = emptyList()
-                    bmp = null
-                    bmpSizeFrac = 0f
+                    bitmaps = emptyList()
                 }
             }
         }
 
-        val visible = lines.isNotEmpty() || bmp != null
-        val contentKey = if (visible) computeContentKey(lines, bmp) else 0L
+        val visible = lines.isNotEmpty() || bitmaps.isNotEmpty()
+        val contentKey = if (visible) computeContentKey(lines, bitmaps) else 0L
         val styleKey = computeVisualStyleKey()
 
         var needsUpload = false
@@ -440,25 +453,32 @@ class SubtitleTimelineController(
             cueId = if (visible) currentCueId else 0,
             needsTextureUpload = needsUpload,
             lines = lines,
-            bitmap = bmp,
-            isBitmap = bmp != null,
-            bitmapSizeFraction = bmpSizeFrac,
+            bitmaps = bitmaps,
+            isBitmap = bitmaps.isNotEmpty(),
+            videoAspectRatio = videoAspectRatio,
             settings = settings,
             animateDepth = anim,
             stateChanged = changed,
         )
     }
 
-    private fun computeContentKey(lines: List<StyledSubtitleLine>, bmp: Bitmap?): Long {
+    private fun computeContentKey(lines: List<StyledSubtitleLine>, bitmaps: List<BitmapCueObject>): Long {
         var h = -3750763034362895579L
         fun mix(v: Long) {
             h = (h xor v) * 1099511628211L
         }
-        if (bmp != null) {
+        if (bitmaps.isNotEmpty()) {
             mix(0xB17A4FL)
-            mix(System.identityHashCode(bmp).toLong())
-            mix(bmp.width.toLong())
-            mix(bmp.height.toLong())
+            mix(bitmaps.size.toLong())
+            for (obj in bitmaps) {
+                mix(System.identityHashCode(obj.bitmap).toLong())
+                mix(obj.bitmap.width.toLong())
+                mix(obj.bitmap.height.toLong())
+                mix(java.lang.Float.floatToRawIntBits(obj.widthFraction).toLong())
+                mix(java.lang.Float.floatToRawIntBits(obj.heightFraction).toLong())
+                mix(java.lang.Float.floatToRawIntBits(obj.positionFraction).toLong())
+                mix(java.lang.Float.floatToRawIntBits(obj.lineFraction).toLong())
+            }
         }
         mix(lines.size.toLong())
         for (line in lines) {
@@ -482,6 +502,7 @@ class SubtitleTimelineController(
         mix(settings.bitmapScalePct.toLong())
         mix(settings.background.ordinal.toLong())
         mix((screenFovDeg * 10f).toLong())
+        mix((videoAspectRatio * 100f).toLong())
         return h
     }
 

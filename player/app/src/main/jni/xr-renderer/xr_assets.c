@@ -1139,7 +1139,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadSubtitle(JNIEnv* env, jo
                                                                  jlong handle, jobject sheet,
                                                                  jint cueId) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || !ctx->localMedia || sheet == NULL || ctx->subtitleSwapchainFailed) {
+    if (ctx == NULL || !ctx->localMedia || sheet == NULL
+            || atomic_load_explicit(&ctx->subtitleSwapchainFailed, memory_order_relaxed)) {
         return;
     }
     const unsigned char* px = (*env)->GetDirectBufferAddress(env, sheet);
@@ -1152,7 +1153,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadSubtitle(JNIEnv* env, jo
                                 &ctx->subtitleSwapchain, &ctx->subtitleImages,
                                 &ctx->subtitleImageCount)) {
             LOGW("depth3d: subtitle swapchain creation failed; latching unavailable for session");
-            ctx->subtitleSwapchainFailed = 1;
+            atomic_store_explicit(&ctx->subtitleSwapchainFailed, 1, memory_order_relaxed);
             return;
         }
     }
@@ -1161,7 +1162,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadSubtitle(JNIEnv* env, jo
         ctx->subtitleFlipBuf = malloc(stride * SUBTITLE_TEX_H);
         if (ctx->subtitleFlipBuf == NULL) {
             LOGE("depth3d: no memory for subtitle flip buffer");
-            ctx->subtitleSwapchainFailed = 1;
+            atomic_store_explicit(&ctx->subtitleSwapchainFailed, 1, memory_order_relaxed);
             return;
         }
     }

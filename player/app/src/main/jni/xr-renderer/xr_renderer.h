@@ -1504,7 +1504,7 @@ typedef struct XrCtx {
     XrSwapchain subtitleSwapchain;
     uint32_t subtitleImageCount;
     XrSwapchainImageOpenGLESKHR* subtitleImages;
-    int subtitleSwapchainFailed;
+    atomic_int subtitleSwapchainFailed;
     int subtitleArtReady;
     unsigned char* subtitleFlipBuf;
     int subtitleVisible;
@@ -1519,6 +1519,7 @@ typedef struct XrCtx {
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;
+    atomic_uint subtitleContentPhiSeq;
     atomic_uint subtitleBandTopBits;
     atomic_uint subtitleBandBotBits;
     int64_t lastSubtitleFrameNs;

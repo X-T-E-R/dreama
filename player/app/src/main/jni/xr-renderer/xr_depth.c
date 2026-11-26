@@ -589,6 +589,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         uint32_t subBits = 0;
         memcpy(&subBits, &subPhiDeg, sizeof(subBits));
         atomic_store_explicit(&ctx->subtitleContentPhiBits, subBits, memory_order_relaxed);
+        // S3: increment sequence with release order so subtitleDepthStep samples once per depth map
+        atomic_fetch_add_explicit(&ctx->subtitleContentPhiSeq, 1, memory_order_release);
     }
 
     // Always the next slot in the rotation, never a function of where the

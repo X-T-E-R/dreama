@@ -689,13 +689,14 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     atomic_store_explicit(&ctx->subtitleBandTopBits, topBits, memory_order_relaxed);
     atomic_store_explicit(&ctx->subtitleBandBotBits, botBits, memory_order_relaxed);
 
-    // Compute per-cue 3-frame median + forward-only stereoscopic Far-layer pop-out distance (§6.11)
+    // Compute per-cue 3-depth-map median + 200 ms forward-only stereoscopic pop-out (§6.11, S3)
+    uint32_t phiSeq = atomic_load_explicit(&ctx->subtitleContentPhiSeq, memory_order_acquire);
     uint32_t phiBits = atomic_load_explicit(&ctx->subtitleContentPhiBits, memory_order_relaxed);
     float measuredSubPhi = 0.0f;
     memcpy(&measuredSubPhi, &phiBits, sizeof(measuredSubPhi));
     float farPhiDeg = 0.0f, popOutM = 0.0f;
     subtitleDepthStep(&ctx->subtitleDepth, ctx->subtitleCueId,
-                      view->stereo, ctx->stereoSourceFormat, measuredSubPhi,
+                      view->stereo, ctx->stereoSourceFormat, measuredSubPhi, phiSeq,
                       ctx->subtitleFloatAuto, ctx->subtitleFloatAutoOffset,
                       ctx->subtitleFloatFixedSteps, screenDist,
                       ctx->subtitleDepthAnimFlag, subDt,

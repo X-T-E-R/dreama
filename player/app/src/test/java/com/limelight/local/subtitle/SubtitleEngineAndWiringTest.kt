@@ -1,8 +1,16 @@
 package com.limelight.local.subtitle
 
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.media3.common.text.Cue
+import androidx.media3.exoplayer.source.MergingMediaSource
+import com.limelight.binding.video.TransportBufferQueue
 import com.limelight.binding.video.XrShared
 import com.limelight.local.BuiltTrackSnapshot
+import com.limelight.local.DiagnosticLogSanitizer
 import com.limelight.local.GlobalPaletteSettings
+import com.limelight.local.LocalPlayerXR
+import com.limelight.local.LocalSidecarResolver
 import com.limelight.local.PaletteController
 import com.limelight.local.PaletteHover
 import com.limelight.local.PaletteStore
@@ -13,17 +21,30 @@ import com.limelight.local.TextSizeTier
 import com.limelight.local.TrackLabelStrings
 import com.limelight.local.VideoPaletteOverrides
 import com.limelight.local.danmaku.DanmakuCurvatureMode
+import com.limelight.local.danmaku.DanmakuDataSource
+import com.limelight.local.danmaku.DanmakuFetchResult
+import com.limelight.local.danmaku.DanmakuPlaybackSink
+import com.limelight.local.danmaku.DanmakuWindowFetcher
+import com.limelight.local.danmaku.LocalDanmakuPlaybackBridge
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.media.SubtitleFormat
 import com.limelight.local.media.SubtitleTrack
+import com.limelight.local.plugin.DanmakuItem
+import com.limelight.local.plugin.DanmakuMode
 import com.limelight.local.plugin.NetworkPolicy
 import com.limelight.local.plugin.PlaybackMediaSourceFactory
 import com.limelight.local.plugin.PluginPermissions
 import com.limelight.local.stream.MapPrefsStore
-import androidx.media3.exoplayer.source.MergingMediaSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -31,8 +52,17 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -131,9 +161,9 @@ class SubtitleEngineAndWiringTest {
 
             [Events]
             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-            Dialogue: 0,0:00:01.00,0:00:04.50,Default,,0,0,0,,{\pos(320,240)\fad(100,100)\b1\c&H00D0FF&}重要台词{\b0}\N{\i1}English Line{\i0}
+            Dialogue: 0,0:00:01.00,0:00:04.50,Default,,0,0,0,,{\fad(100,100)\b1\c&H00D0FF&}重要台词{\b0}\N{\i1}English Line{\i0}
             Dialogue: 0,0:00:05.00,0:00:08.00,Signs,,0,0,0,,{\p1}m 0 0 l 100 0 100 100 0 100{\p0}
-            Dialogue: 0,0:00:09.00,0:00:12.00,Default,,0,0,0,,{\move(10,10,50,50)\t(0,500,\fscx120)\clip(0,0,100,100)}保留正文{\unclosed
+            Dialogue: 0,0:00:09.00,0:00:12.00,Default,,0,0,0,,{\t(0,500,\fscx120)\clip(0,0,100,100)}保留正文{\unclosed
         """.trimIndent()
         val cues = SubtitleParsers.parse(ass.toByteArray(Charsets.UTF_8), "ass", "anime.ass")
         // Vector drawing Dialogue (\p1) MUST be completely skipped -> only 2 dialogue cues remain
@@ -554,5 +584,709 @@ class SubtitleEngineAndWiringTest {
         assertEquals(1, palA.subtitlePage)
         assertFalse("Bitmap subtitles must disable Background row", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
         assertTrue("Offset row remains usable on bitmap subtitles", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 1))
+    }
+
+    // ---- 7. G3 Review Round 1 Regression Tests (M1-M2, S1-S10, D1-D2) ----
+
+    @Test
+    fun bitmapSubtitleGeometryPreservesConsistentHeightAndMultiObjectLayoutM1() {
+        val sheetW = XrShared.SUBTITLE_TEX_W // 1440
+        val sheetH = XrShared.SUBTITLE_TEX_H // 400
+        val aspect16x9 = 16.0f / 9.0f
+
+        // Short cue (4 chars) vs long cue (20 chars) with same vertical heightFraction=0.06
+        val shortRects = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(
+                BitmapCueGeometryInput(
+                    pixelWidth = 288,
+                    pixelHeight = 65,
+                    widthFraction = 0.15f,
+                    heightFraction = 0.06f,
+                    positionFraction = 0.425f,
+                    lineFraction = 0.86f,
+                ),
+            ),
+            sheetWidth = sheetW,
+            sheetHeight = sheetH,
+            bitmapScalePct = 100,
+            videoAspectRatio = aspect16x9,
+        )
+        val longRects = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(
+                BitmapCueGeometryInput(
+                    pixelWidth = 1248,
+                    pixelHeight = 65,
+                    widthFraction = 0.65f,
+                    heightFraction = 0.06f,
+                    positionFraction = 0.175f,
+                    lineFraction = 0.86f,
+                ),
+            ),
+            sheetWidth = sheetW,
+            sheetHeight = sheetH,
+            bitmapScalePct = 100,
+            videoAspectRatio = aspect16x9,
+        )
+        assertEquals(1, shortRects.size)
+        assertEquals(1, longRects.size)
+        // Both cues MUST keep identical font height (~49 px = 0.06 * 810 px), NOT blow short cue to 288 px!
+        assertEquals(shortRects[0].height, longRects[0].height)
+        assertTrue("Expected ~49px height, got ${shortRects[0].height}", shortRects[0].height in 47..51)
+        assertTrue("Short cue width should be ~216px, got ${shortRects[0].width}", shortRects[0].width in 214..218)
+        assertTrue("Long cue width should be ~936px, got ${longRects[0].width}", longRects[0].width in 934..938)
+
+        // User 70% and 150% scale apply uniformly
+        val scaled70 = SubtitleBitmapLayout.computePlacement(
+            listOf(BitmapCueGeometryInput(288, 65, 0.15f, 0.06f, 0.425f, 0.86f)),
+            sheetW, sheetH, 70, aspect16x9,
+        )[0]
+        val scaled150 = SubtitleBitmapLayout.computePlacement(
+            listOf(BitmapCueGeometryInput(288, 65, 0.15f, 0.06f, 0.425f, 0.86f)),
+            sheetW, sheetH, 150, aspect16x9,
+        )[0]
+        assertTrue("70% height ~34px (got ${scaled70.height})", scaled70.height in 32..36)
+        assertTrue("150% height ~73px (got ${scaled150.height})", scaled150.height in 71..75)
+
+        // Oversized cue at 150% uniformly clamps inside sheet box without clipping
+        val clamped = SubtitleBitmapLayout.computePlacement(
+            listOf(BitmapCueGeometryInput(1800, 500, 0.95f, 0.45f, 0.025f, 0.50f)),
+            sheetW, sheetH, 150, aspect16x9,
+        )[0]
+        assertTrue(clamped.left >= 0 && clamped.right <= sheetW)
+        assertTrue(clamped.top >= 0 && clamped.bottom <= sheetH)
+        assertTrue(clamped.height <= sheetH - 20)
+
+        // Multi-object PGS cue: 2 objects keep relative (x, y) positions and sizes
+        val multi = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(
+                BitmapCueGeometryInput(360, 65, 0.25f, 0.06f, 0.15f, 0.76f),
+                BitmapCueGeometryInput(432, 65, 0.30f, 0.06f, 0.55f, 0.84f),
+            ),
+            sheetWidth = sheetW,
+            sheetHeight = sheetH,
+            bitmapScalePct = 100,
+            videoAspectRatio = aspect16x9,
+        )
+        assertEquals(2, multi.size)
+        assertEquals(multi[0].height, multi[1].height)
+        assertTrue("Second object must stay to the right of first", multi[1].left > multi[0].right)
+        assertTrue("Second object must stay below first", multi[1].top > multi[0].bottom)
+
+        // fromMedia3Cues collects ALL bitmap objects in a cue, not only the first!
+        val bmpA = Bitmap.createBitmap(120, 40, Bitmap.Config.ARGB_8888)
+        val bmpB = Bitmap.createBitmap(160, 40, Bitmap.Config.ARGB_8888)
+        val cueA = Cue.Builder()
+            .setBitmap(bmpA)
+            .setSize(0.20f)
+            .setBitmapHeight(0.05f)
+            .setPosition(0.15f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setLine(0.78f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .build()
+        val cueB = Cue.Builder()
+            .setBitmap(bmpB)
+            .setSize(0.25f)
+            .setBitmapHeight(0.05f)
+            .setPosition(0.55f)
+            .setPositionAnchor(Cue.ANCHOR_TYPE_START)
+            .setLine(0.86f, Cue.LINE_TYPE_FRACTION)
+            .setLineAnchor(Cue.ANCHOR_TYPE_START)
+            .build()
+        val snap = SubtitleTextLayout.fromMedia3Cues(listOf(cueA, cueB))
+        assertEquals(2, snap.bitmaps.size)
+        assertEquals(0.20f, snap.bitmaps[0].widthFraction, 1e-4f)
+        assertEquals(0.25f, snap.bitmaps[1].widthFraction, 1e-4f)
+        assertEquals(0.15f, snap.bitmaps[0].positionFraction, 1e-4f)
+        assertEquals(0.55f, snap.bitmaps[1].positionFraction, 1e-4f)
+        bmpA.recycle()
+        bmpB.recycle()
+    }
+
+    @Test
+    fun badPluginSubtitleUrlDroppedWithoutFailingPlanAndDefaultExcludesSidecarsM2() {
+        val policy = NetworkPolicy(
+            permissions = PluginPermissions(hosts = listOf("cdn.example.com"), lan = false),
+            dnsResolver = { listOf(InetAddress.getByName("93.184.216.34")) },
+        )
+        val factory = PlaybackMediaSourceFactory(networkPolicy = policy)
+        val info = PlaybackInfo(
+            url = "https://cdn.example.com/movie.mp4",
+            subtitles = listOf(
+                SubtitleTrack("bad_file", "Bad File", "zh", "file:///etc/passwd", SubtitleFormat.SRT),
+                SubtitleTrack("bad_lan", "Blocked LAN", "en", "http://192.168.1.50/sub.srt", SubtitleFormat.SRT),
+                SubtitleTrack("bad_loopback", "Loopback", "ja", "http://127.0.0.1/sub.srt", SubtitleFormat.SRT),
+                SubtitleTrack("good_zh", "简体中文", "zh", "https://cdn.example.com/good.srt", SubtitleFormat.SRT, isDefault = true),
+            ),
+        )
+        // Must NOT throw despite two invalid/forbidden subtitle URLs!
+        val plan = factory.plan(info)
+        assertEquals(1, plan.subtitles.size)
+        assertEquals("good_zh", plan.subtitles[0].track.id)
+
+        // Default createMediaSource(plan) MUST NOT merge sidecar subtitles into ExoPlayer
+        val defaultSrc = factory.createMediaSource(plan)
+        assertFalse("Default createMediaSource must exclude sidecar subtitles", defaultSrc is MergingMediaSource)
+
+        // Explicit opt-in still builds MergingMediaSource if requested
+        val optInSrc = factory.createMediaSource(plan, includeSidecarSubtitles = true)
+        assertTrue("Explicit includeSidecarSubtitles=true still wraps MergingMediaSource", optInSrc is MergingMediaSource)
+    }
+
+    @Test
+    fun proactiveRefreshBridgesStayLiveAndNoRefreshRearmsAndFailedExternalRefetchesS1() {
+        // Part A: Bridge-level test for BOTH LocalDanmakuPlaybackBridge and LocalSubtitlePlaybackBridge
+        val dmTicks = AtomicInteger(0)
+        val dmSeeks = CopyOnWriteArrayList<Long>()
+        val dmFetchPaused = CopyOnWriteArrayList<Boolean>()
+        val dmBridge = LocalDanmakuPlaybackBridge(
+            object : DanmakuPlaybackSink {
+                override fun setFetchPaused(paused: Boolean) { dmFetchPaused.add(paused) }
+                override fun setPausedWithoutPosition() {}
+                override fun updatePlaybackPosition(mediaTimeMs: Long, playing: Boolean, playbackSpeed: Float) {
+                    if (playing) dmTicks.incrementAndGet()
+                }
+                override fun onSeek(targetMs: Long) { dmSeeks.add(targetMs) }
+                override fun setScrubbing(scrubbing: Boolean) {}
+            },
+        )
+        val subTicks = AtomicInteger(0)
+        val subReadyPos = CopyOnWriteArrayList<Long>()
+        val subBridge = LocalSubtitlePlaybackBridge(
+            object : SubtitlePlaybackSink {
+                override fun onNewItemLoading() {}
+                override fun onPluginRefreshStarted() {}
+                override fun onPlayerReady(resolvedStartMs: Long, actuallyPlaying: Boolean, playbackSpeed: Float) {
+                    subReadyPos.add(resolvedStartMs)
+                }
+                override fun onPlaybackUpdate(mediaTimeMs: Long, actuallyPlaying: Boolean, buffering: Boolean, playbackSpeed: Float) {
+                    if (actuallyPlaying) subTicks.incrementAndGet()
+                }
+                override fun onUserSeek(targetMs: Long) {}
+                override fun onScrubbing(scrubbing: Boolean) {}
+            },
+        )
+
+        dmBridge.onPlayerReady(30_000L, true, 1.0f)
+        subBridge.onPlayerReady(30_000L, true, 1.0f)
+
+        // During proactive refresh before onRefreshed: bridges stay un-parked so old stream keeps ticking!
+        dmBridge.onPlaybackUpdate(31_000L, LocalDanmakuPlaybackBridge.PLAYBACK_STATE_READY, true, false, 1.0f)
+        subBridge.onPlaybackUpdate(31_000L, LocalSubtitlePlaybackBridge.PLAYBACK_STATE_READY, true, false, 1.0f)
+        assertTrue(dmTicks.get() >= 2)
+        assertEquals(1, subTicks.get())
+        assertFalse(dmBridge.isRefreshing)
+        assertFalse(subBridge.isRefreshing)
+
+        // If parked via onPluginRefreshStarted() and then onNoRefreshNeeded re-arms via onPlayerReady():
+        dmBridge.onPluginRefreshStarted()
+        subBridge.onPluginRefreshStarted()
+        assertTrue(dmBridge.isRefreshing)
+        assertTrue(subBridge.isRefreshing)
+        val dmBefore = dmTicks.get()
+        val subBefore = subTicks.get()
+        dmBridge.onPlaybackUpdate(32_000L, LocalDanmakuPlaybackBridge.PLAYBACK_STATE_READY, true, false, 1.0f)
+        subBridge.onPlaybackUpdate(32_000L, LocalSubtitlePlaybackBridge.PLAYBACK_STATE_READY, true, false, 1.0f)
+        assertEquals(dmBefore, dmTicks.get())
+        assertEquals(subBefore, subTicks.get())
+
+        // Re-arm on onNoRefreshNeeded: both bridges leave refreshInFlight and accept subsequent ticks!
+        dmBridge.onPlayerReady(32_500L, true, 1.0f)
+        subBridge.onPlayerReady(32_500L, true, 1.0f)
+        assertFalse(dmBridge.isRefreshing)
+        assertFalse(subBridge.isRefreshing)
+        dmBridge.onPlaybackUpdate(33_000L, LocalDanmakuPlaybackBridge.PLAYBACK_STATE_READY, true, false, 1.0f)
+        subBridge.onPlaybackUpdate(33_000L, LocalSubtitlePlaybackBridge.PLAYBACK_STATE_READY, true, false, 1.0f)
+        assertTrue(dmTicks.get() > dmBefore)
+        assertTrue(subTicks.get() > subBefore)
+        assertEquals(32_500L, subReadyPos.last())
+
+        // Part B: Active EXTERNAL_FAILED track auto-refetches when bindPluginExternalSubtitles(..., preserveCache=true) runs!
+        val failedLatch = CountDownLatch(1)
+        val recoveredLatch = CountDownLatch(1)
+        val failedSeen = AtomicBoolean(false)
+        val mgr = SubtitleSessionManager(
+            sidecarOpener = { _, _, _ -> null },
+            onExternalTracksDiscovered = {},
+            onExternalLoadFailedChanged = { trackId, failed ->
+                if (trackId == "ext_zh" && failed) {
+                    failedSeen.set(true)
+                    failedLatch.countDown()
+                } else if (trackId == "ext_zh" && !failed && failedSeen.get()) {
+                    recoveredLatch.countDown()
+                }
+            },
+            ioDispatcher = Dispatchers.IO,
+        )
+        try {
+            val expiredSpec = ExternalSubtitleSpec(
+                id = "ext_zh",
+                label = "简体中文",
+                language = "zh",
+                formatHint = "srt",
+                fileNameHint = "zh.srt",
+                isDefault = true,
+                origin = SubtitleTrackOrigin.EXTERNAL_PLUGIN,
+                loader = { throw java.io.IOException("HTTP 403 expired") },
+            )
+            mgr.bindPluginExternalSubtitles(listOf(expiredSpec), preserveCache = false)
+            mgr.selectTrack("ext_zh", isExternal = true, isUnsupported = false)
+            assertTrue("Initial expired fetch must report EXTERNAL_FAILED", failedLatch.await(3, TimeUnit.SECONDS))
+
+            val freshAttempts = AtomicInteger(0)
+            val freshLoadedLatch = CountDownLatch(1)
+            val freshSpec = expiredSpec.copy(
+                loader = {
+                    freshAttempts.incrementAndGet()
+                    freshLoadedLatch.countDown()
+                    "1\n00:00:01,000 --> 00:00:05,000\n刷新成功\n".toByteArray(StandardCharsets.UTF_8)
+                },
+            )
+            mgr.bindPluginExternalSubtitles(listOf(freshSpec), preserveCache = true)
+            assertTrue("preserveCache bind must auto-refetch active EXTERNAL_FAILED track", freshLoadedLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("preserveCache bind must clear failed state", recoveredLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(1, freshAttempts.get())
+        } finally {
+            mgr.close()
+        }
+    }
+
+    @Test
+    fun transportBufferQueuePairsCueIdAtomicallyWithPixelsS2() {
+        val cap = 64
+        val queue = TransportBufferQueue(cap)
+        val buf1 = ByteBuffer.allocateDirect(cap)
+        val buf2 = ByteBuffer.allocateDirect(cap)
+        for (i in 0 until cap) {
+            buf1.put(0x11.toByte())
+            buf2.put(0x22.toByte())
+        }
+        buf1.flip()
+        buf2.flip()
+
+        assertTrue(queue.post(buf1, 101))
+        assertTrue(queue.post(buf2, 102))
+        val tagOut = IntArray(1)
+        val polled = queue.pollForUpload(tagOut)
+        assertNotNull(polled)
+        assertEquals(102, tagOut[0])
+        assertEquals(0x22.toByte(), polled!!.get(0))
+
+        // Concurrent producer/consumer stress: zero pixel/tag mismatches
+        val stop = AtomicBoolean(false)
+        val mismatch = AtomicInteger(0)
+        val polledCount = AtomicInteger(0)
+        val writer = Thread {
+            val src = ByteBuffer.allocateDirect(cap)
+            for (tag in 1..400) {
+                src.clear()
+                val fill = (tag and 0x7F).toByte()
+                for (k in 0 until cap) src.put(fill)
+                src.flip()
+                queue.post(src, tag)
+            }
+            stop.set(true)
+        }
+        writer.start()
+        val rxTag = IntArray(1)
+        while (!stop.get()) {
+            val b = queue.pollForUpload(rxTag)
+            if (b != null) {
+                polledCount.incrementAndGet()
+                val expectedByte = (rxTag[0] and 0x7F).toByte()
+                if (b.get(0) != expectedByte || b.get(cap - 1) != expectedByte) {
+                    mismatch.incrementAndGet()
+                }
+            }
+        }
+        writer.join(3000)
+        val finalBuf = queue.pollForUpload(rxTag)
+        if (finalBuf != null) {
+            polledCount.incrementAndGet()
+            val expectedByte = (rxTag[0] and 0x7F).toByte()
+            if (finalBuf.get(0) != expectedByte) mismatch.incrementAndGet()
+        }
+        assertEquals("Zero tag/pixel mismatches allowed across concurrent posts", 0, mismatch.get())
+        assertTrue(polledCount.get() > 0)
+    }
+
+    @Test
+    fun subtitleSessionManagerCancelsBlockingLoaderAndReusesWebDavProbeBytesS5() {
+        // Part A: Cancellation of a fake blocking suspend loader on track switch & item switch
+        val startedA = CountDownLatch(1)
+        val cancelledA = CountDownLatch(1)
+        val loadedB = CountDownLatch(1)
+        val mgr = SubtitleSessionManager(
+            sidecarOpener = { _, _, _ -> null },
+            onExternalTracksDiscovered = {},
+            onExternalLoadFailedChanged = { trackId, failed ->
+                if (trackId == "subB" && !failed) loadedB.countDown()
+            },
+            ioDispatcher = Dispatchers.IO,
+            probeDeadlineMs = 5_000L,
+            fetchDeadlineMs = 5_000L,
+        )
+        try {
+            val specA = ExternalSubtitleSpec(
+                id = "subA", label = "Slow A", language = "zh", formatHint = "srt", fileNameHint = "a.srt",
+                isDefault = true, origin = SubtitleTrackOrigin.EXTERNAL_PLUGIN,
+                loader = {
+                    startedA.countDown()
+                    try {
+                        awaitCancellation()
+                    } catch (ce: CancellationException) {
+                        cancelledA.countDown()
+                        throw ce
+                    }
+                },
+            )
+            val specB = ExternalSubtitleSpec(
+                id = "subB", label = "Fast B", language = "en", formatHint = "srt", fileNameHint = "b.srt",
+                isDefault = false, origin = SubtitleTrackOrigin.EXTERNAL_PLUGIN,
+                loader = { "1\n00:00:01,000 --> 00:00:03,000\nFast B\n".toByteArray(StandardCharsets.UTF_8) },
+            )
+            mgr.bindPluginExternalSubtitles(listOf(specA, specB), preserveCache = false)
+            mgr.selectTrack("subA", isExternal = true, isUnsupported = false)
+            assertTrue("Blocking loader A must start", startedA.await(3, TimeUnit.SECONDS))
+
+            // Switch to track B: must cancel blocking loader A immediately!
+            mgr.selectTrack("subB", isExternal = true, isUnsupported = false)
+            assertTrue("Switching track must cancel in-flight loader A", cancelledA.await(3, TimeUnit.SECONDS))
+            assertTrue("Track B must load cleanly after cancelling A", loadedB.await(3, TimeUnit.SECONDS))
+
+            // Part B: WebDAV probe reuses initialBytes on first load (1 open, NOT 2) and re-fetches on Retry!
+            val openCount = AtomicInteger(0)
+            val discoveredLatch = CountDownLatch(1)
+            val loadedWebDavLatch = CountDownLatch(1)
+            val retriedWebDavLatch = CountDownLatch(1)
+            val srtBytes = "1\n00:00:01,000 --> 00:00:04,000\nWebDAV 复用测试\n".toByteArray(StandardCharsets.UTF_8)
+
+            val webdavMgr = SubtitleSessionManager(
+                sidecarOpener = { _, url, _ ->
+                    if (url.endsWith(".srt")) {
+                        openCount.incrementAndGet()
+                        ByteArrayInputStream(srtBytes)
+                    } else {
+                        null
+                    }
+                },
+                onExternalTracksDiscovered = { list ->
+                    if (list.isNotEmpty()) discoveredLatch.countDown()
+                },
+                onExternalLoadFailedChanged = { trackId, failed ->
+                    if (trackId == "sidecar|webdav=srt" && !failed) {
+                        if (loadedWebDavLatch.count > 0) loadedWebDavLatch.countDown()
+                        else retriedWebDavLatch.countDown()
+                    }
+                },
+                ioDispatcher = Dispatchers.IO,
+            )
+            try {
+                webdavMgr.probeNonPluginSidecars(Uri.parse("https://dav.example.com/movies/ep01.mkv"), emptyMap())
+                assertTrue(discoveredLatch.await(3, TimeUnit.SECONDS))
+                assertEquals("Probe should open .srt exactly once", 1, openCount.get())
+
+                webdavMgr.selectTrack("sidecar|webdav=srt", isExternal = true, isUnsupported = false)
+                assertTrue(loadedWebDavLatch.await(3, TimeUnit.SECONDS))
+                // Small settle wait to ensure no extra async open fires
+                Thread.sleep(100)
+                assertEquals("First load MUST reuse probe bytes without a 2nd HTTP GET", 1, openCount.get())
+
+                webdavMgr.retryActiveExternalTrack()
+                assertTrue(retriedWebDavLatch.await(3, TimeUnit.SECONDS))
+                Thread.sleep(100)
+                assertEquals("Explicit Retry MUST perform a fresh HTTP GET", 2, openCount.get())
+            } finally {
+                webdavMgr.close()
+            }
+        } finally {
+            mgr.close()
+        }
+    }
+
+    @Test
+    fun charsetDetectionHandlesBig5Gb18030AndBomlessUtf16SamplesS6() {
+        val sampleBig5Text = "1\n00:00:01,000 --> 00:00:04,000\n這是繁體中文字幕，測試編碼偵測！我們現在開始吧。\n"
+        val big5Charset = Charset.forName("Big5")
+        val big5Bytes = sampleBig5Text.toByteArray(big5Charset)
+        assertEquals("Big5 must be detected instead of GB18030", big5Charset, SubtitleParsers.detectCharset(big5Bytes))
+        val big5Cues = SubtitleParsers.parse(big5Bytes, "srt", "tw.srt")
+        assertEquals(1, big5Cues.size)
+        assertTrue(big5Cues[0].plainText.contains("這是繁體中文字幕"))
+        assertTrue(big5Cues[0].plainText.contains("測試編碼偵測"))
+
+        val sampleGbText = "1\n00:00:01,000 --> 00:00:04,000\n这是简体中文字幕，测试编码检测！我们现在开始吧。\n"
+        val gbCharset = Charset.forName("GB18030")
+        val gbBytes = sampleGbText.toByteArray(gbCharset)
+        assertEquals(gbCharset, SubtitleParsers.detectCharset(gbBytes))
+        val gbCues = SubtitleParsers.parse(gbBytes, "srt", "cn.srt")
+        assertEquals(1, gbCues.size)
+        assertTrue(gbCues[0].plainText.contains("这是简体中文字幕"))
+
+        // BOM-less UTF-16LE
+        val u16Sample = "1\n00:00:02,000 --> 00:00:05,000\n无 BOM UTF-16 字幕测试\n"
+        val u16LeBytes = u16Sample.toByteArray(StandardCharsets.UTF_16LE)
+        assertEquals(StandardCharsets.UTF_16LE, SubtitleParsers.detectCharset(u16LeBytes))
+        assertEquals("无 BOM UTF-16 字幕测试", SubtitleParsers.parse(u16LeBytes, "srt")[0].plainText)
+
+        // BOM-less UTF-16BE
+        val u16BeBytes = u16Sample.toByteArray(StandardCharsets.UTF_16BE)
+        assertEquals(StandardCharsets.UTF_16BE, SubtitleParsers.detectCharset(u16BeBytes))
+        assertEquals("无 BOM UTF-16 字幕测试", SubtitleParsers.parse(u16BeBytes, "srt")[0].plainText)
+
+        // Standard UTF-8 (no BOM)
+        val utf8Bytes = sampleGbText.toByteArray(StandardCharsets.UTF_8)
+        assertEquals(StandardCharsets.UTF_8, SubtitleParsers.detectCharset(utf8Bytes))
+    }
+
+    @Test
+    fun assDropsPositionedTopAndDrawingBeforeCapAndCombinedLinesPrefersRecentS7() {
+        val ass = buildString {
+            append("[Script Info]\nScriptType: v4.00+\n")
+            append("[V4+ Styles]\n")
+            append("Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Alignment\n")
+            append("Style: Default,Arial,48,&H00FFFFFF,0,0,2\n")
+            append("Style: TopNote,Arial,36,&H00FFFFFF,0,0,8\n")
+            append("[Events]\n")
+            append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            append("Comment: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Ignored comment\n")
+            append("Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,120)}Shop Sign\n")
+            append("Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\move(0,0,100,100)}Moving Title\n")
+            append("Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\an8}Top Translator Note\n")
+            append("Dialogue: 0,0:00:01.00,0:00:05.00,TopNote,,0,0,0,,Top Style Credits\n")
+            append("Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,Banner;10,Scrolling Credit\n")
+            append("Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100{\\p0}\n")
+            append("Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,,Real Dialogue Line\n")
+        }
+        val parsed = SubtitleParsers.parseAss(ass)
+        assertEquals("Only real bottom dialogue must survive filtering", 1, parsed.size)
+        assertEquals("Real Dialogue Line", parsed[0].plainText)
+
+        // Cap-after-filter: 26,000 positioned sign events BEFORE real dialogue must NOT truncate dialogue!
+        val heavyAss = buildString(capacity = 1_500_000) {
+            append("[Events]\n")
+            append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            for (i in 0 until 26_000) {
+                append("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(100,50)}Sign$i\n")
+            }
+            append("Dialogue: 0,0:10:00.00,0:10:04.00,Default,,0,0,0,,Dialogue After 26k Signs\n")
+        }
+        val afterHeavy = SubtitleParsers.parseAss(heavyAss)
+        assertEquals(1, afterHeavy.size)
+        assertEquals("Dialogue After 26k Signs", afterHeavy[0].plainText)
+
+        // combinedLinesAt prefers most recently started lines so whole-episode credit never steals a slot!
+        val idx = SubtitleTimelineIndex(
+            listOf(
+                SubtitleCue(0L, 1_440_000L, listOf(StyledSubtitleLine(listOf(StyledTextSpan("字幕组长期水印"))))),
+                SubtitleCue(
+                    300_000L, 305_000L,
+                    listOf(
+                        StyledSubtitleLine(listOf(StyledTextSpan("第一句中文"))),
+                        StyledSubtitleLine(listOf(StyledTextSpan("First line English"))),
+                    ),
+                ),
+                SubtitleCue(301_000L, 304_000L, listOf(StyledSubtitleLine(listOf(StyledTextSpan("第二位角色发言"))))),
+            ),
+        )
+        val combined = idx.combinedLinesAt(302_000L).map { it.plainText }
+        assertEquals(listOf("第一句中文", "First line English", "第二位角色发言"), combined)
+    }
+
+    @Test
+    fun sidecarHttpFetcherAllowsSameOriginRedirectAndBlocksCrossOriginS9() {
+        val server1 = MockWebServer()
+        val server2 = MockWebServer()
+        server1.start()
+        server2.start()
+        try {
+            // 1. Same-origin 302 succeeds and forwards Authorization header
+            server1.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/subs/actual.srt"))
+            server1.enqueue(MockResponse().setResponseCode(200).setBody("1\n00:00:01,000 --> 00:00:02,000\nOK\n"))
+            val stream1 = LocalPlayerXR.openSameOriginSidecarStream(
+                server1.url("/movie.srt").toString(),
+                mapOf("Authorization" to "Basic secret123"),
+                3000,
+                5000,
+            )
+            assertNotNull("Same-origin 302 must succeed", stream1)
+            val body = stream1!!.bufferedReader().use { it.readText() }
+            assertTrue(body.contains("OK"))
+            val req1 = server1.takeRequest(1, TimeUnit.SECONDS)
+            val req2 = server1.takeRequest(1, TimeUnit.SECONDS)
+            assertEquals("Basic secret123", req1?.getHeader("Authorization"))
+            assertEquals("Basic secret123", req2?.getHeader("Authorization"))
+            assertEquals("/subs/actual.srt", req2?.path)
+
+            // 2. Cross-origin 302 (different port = different origin) MUST be rejected with ZERO requests to server2!
+            val crossTarget = server2.url("/steal.srt").toString()
+            server1.enqueue(MockResponse().setResponseCode(302).setHeader("Location", crossTarget))
+            val stream2 = LocalPlayerXR.openSameOriginSidecarStream(
+                server1.url("/evil.srt").toString(),
+                mapOf("Authorization" to "Basic secret123"),
+                3000,
+                5000,
+            )
+            assertNull("Cross-origin 302 must be blocked", stream2)
+            assertEquals("Cross-origin target must NEVER be contacted", 0, server2.requestCount)
+        } finally {
+            server1.shutdown()
+            server2.shutdown()
+        }
+    }
+
+    @Test
+    fun paletteGlUnavailableUnsupportedWordingAndLocalSidecarResolutionS8S10() {
+        val pal = PaletteController()
+        val bitmapUnsup = PaletteSubtitleTrack("sub:dvd", "DVD (不支持)", isBitmap = true, isUnsupported = true)
+        val genericUnsup = PaletteSubtitleTrack("sub:weird", "未知 (不支持)", isBitmap = false, isUnsupported = true)
+        pal.setTracks(listOf(bitmapUnsup, genericUnsup), emptyList(), defaultSubId = bitmapUnsup.id)
+        pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+
+        assertEquals(pal.strings.subUnsupportedReason, pal.subtitleUnsupportedMessage)
+        assertTrue(pal.subtitleUnsupportedMessage!!.contains("图形字幕"))
+
+        pal.stepRow(0, 1) // switch to non-graphic unsupported track
+        assertEquals(pal.strings.subUnsupportedGenericReason, pal.subtitleUnsupportedMessage)
+        assertFalse("Non-graphic unsupported track must NOT say 图形字幕", pal.subtitleUnsupportedMessage!!.contains("图形"))
+
+        val hashBefore = pal.renderHash()
+        pal.subtitleGlUnavailable = true
+        assertNotEquals(hashBefore, pal.renderHash())
+        assertEquals(pal.strings.subGlUnavailableReason, pal.subtitleUnsupportedMessage)
+        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
+        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 3))
+        assertFalse(pal.canShowSubtitleMoreFooter)
+
+        // S10: LocalSidecarResolver discovers same-name subtitle & danmaku XML siblings in directory
+        val tmpDir = java.nio.file.Files.createTempDirectory("depth3d_sidecar_").toFile()
+        try {
+            val videoFile = File(tmpDir, "ep01.mkv").apply { writeBytes(byteArrayOf(0)) }
+            File(tmpDir, "ep01.srt").writeText("1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+            File(tmpDir, "ep01.zh.ass").writeText("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好\n")
+            File(tmpDir, "ep01.xml").writeText("<i><d p=\"1.0,1,25,16777215,0,0,0,0\">弹幕</d></i>")
+            File(tmpDir, "other.srt").writeText("ignored")
+
+            val subs = LocalSidecarResolver.discoverSubtitlesInDirectory(videoFile)
+            assertEquals(2, subs.size)
+            assertEquals("ep01.srt", subs[0].displayName)
+            assertNull(subs[0].languageSuffix)
+            assertEquals("ep01.zh.ass", subs[1].displayName)
+            assertEquals("zh", subs[1].languageSuffix)
+
+            val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+            val xmlUri = LocalSidecarResolver.findSiblingDanmakuXmlUri(ctx, Uri.fromFile(videoFile))
+            assertNotNull(xmlUri)
+            assertTrue(xmlUri!!.endsWith("ep01.xml"))
+
+            // Also test MediaStore content:// URI resolution for both subtitles and danmaku XML (S10)
+            val testAuthority = "com.limelight.test.mediastore"
+            val fakeProvider = object : android.content.ContentProvider() {
+                override fun onCreate(): Boolean = true
+                override fun query(
+                    uri: Uri,
+                    projection: Array<out String>?,
+                    selection: String?,
+                    selectionArgs: Array<out String>?,
+                    sortOrder: String?,
+                ): android.database.Cursor {
+                    val cursor = android.database.MatrixCursor(
+                        arrayOf(
+                            android.provider.MediaStore.MediaColumns.DATA,
+                            android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                        ),
+                    )
+                    cursor.addRow(arrayOf(videoFile.absolutePath, videoFile.name))
+                    return cursor
+                }
+                override fun getType(uri: Uri): String? = "video/x-matroska"
+                override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+                override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+                override fun update(uri: Uri, values: android.content.ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            }
+            org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(testAuthority, fakeProvider)
+            val contentVideoUri = Uri.parse("content://$testAuthority/external/video/media/42")
+            val contentSubs = LocalSidecarResolver.discoverSiblingSubtitles(ctx, contentVideoUri)
+            assertEquals("content:// MediaStore video must discover both sibling subtitles", 2, contentSubs.size)
+            assertEquals("ep01.srt", contentSubs[0].displayName)
+            val contentXml = LocalSidecarResolver.findSiblingDanmakuXmlUri(ctx, contentVideoUri)
+            assertNotNull("content:// MediaStore video must discover sibling danmaku XML", contentXml)
+            assertTrue(contentXml!!.endsWith("ep01.xml"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun danmakuEmptyWindowStatusAndLogSanitizerD1D2() = runBlocking {
+        val emptyEvents = CopyOnWriteArrayList<Boolean>()
+        val failEvents = CopyOnWriteArrayList<Boolean>()
+        val doneWin0 = CountDownLatch(1)
+        val doneWin1 = CountDownLatch(1)
+        val failWin2 = CountDownLatch(1)
+
+        val fetcher = DanmakuWindowFetcher(
+            ioDispatcher = Dispatchers.IO,
+            backoffScheduleMs = longArrayOf(), // fail fast on window 2
+            onWindowReady = { w, _ ->
+                if (w == 0) doneWin0.countDown()
+                if (w == 1) doneWin1.countDown()
+            },
+            onLoadStateChanged = { failed ->
+                failEvents.add(failed)
+                if (failed) failWin2.countDown()
+            },
+            onWindowEmptyChanged = { empty ->
+                emptyEvents.add(empty)
+            },
+        )
+        try {
+            val src = DanmakuDataSource { fromMs, _ ->
+                when ((fromMs / DanmakuWindowFetcher.WINDOW_MS).toInt()) {
+                    0 -> DanmakuFetchResult.Loaded(emptyList())
+                    1 -> DanmakuFetchResult.Loaded(listOf(DanmakuItem(65_000L, "有弹幕", "#FFFFFF", DanmakuMode.SCROLL)))
+                    else -> throw java.io.IOException("Simulated 502 with https://secret.example/api?token=abc")
+                }
+            }
+            fetcher.setDataSource(src, mergeDuplicates = true, maxConcurrency = 1)
+            fetcher.ensureWindowsFor(10_000L)
+            assertTrue(doneWin0.await(3, TimeUnit.SECONDS))
+            assertTrue("Empty window must flag isCurrentWindowEmpty", fetcher.isCurrentWindowEmpty)
+            assertFalse(fetcher.isLoadFailed)
+
+            // Seek to window 1 (non-empty) clears empty flag
+            fetcher.onSeek(65_000L)
+            assertTrue(doneWin1.await(3, TimeUnit.SECONDS))
+            assertFalse(fetcher.isCurrentWindowEmpty)
+
+            // Seek to window 2 (fails) flags loadFailed and clears empty flag
+            fetcher.onSeek(130_000L)
+            assertTrue(failWin2.await(3, TimeUnit.SECONDS))
+            assertTrue(fetcher.isLoadFailed)
+            assertFalse(fetcher.isCurrentWindowEmpty)
+        } finally {
+            fetcher.close()
+        }
+
+        // PaletteController D2 empty-window state + hash change
+        val pal = PaletteController(danmakuSupported = true)
+        pal.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        assertFalse(pal.showDanmakuEmptyNotice)
+        val hashNormal = pal.renderHash()
+        pal.danmakuWindowEmpty = true
+        assertTrue(pal.showDanmakuEmptyNotice)
+        assertNotEquals(hashNormal, pal.renderHash())
+        pal.danmakuLoadFailed = true
+        assertFalse("Failure notice takes precedence over empty notice", pal.showDanmakuEmptyNotice)
+
+        // D1 log sanitizer strips URLs, cookies, and auth tokens
+        val sanitized = DiagnosticLogSanitizer.sanitizeMessageHead(
+            "HTTP 403 at https://api.example.com/dm?token=secret123 Cookie: SESSDATA=xyz Authorization: Bearer tok",
+        )
+        assertFalse(sanitized.contains("secret123"))
+        assertFalse(sanitized.contains("SESSDATA=xyz"))
+        assertFalse(sanitized.contains("Bearer tok"))
+        assertFalse(sanitized.contains("api.example.com"))
     }
 }

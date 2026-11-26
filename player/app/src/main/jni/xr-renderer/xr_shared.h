@@ -319,7 +319,9 @@
 #define IN_STEREO_UNAVAILABLE (IN_CONTENT_PHI_CENTI + 1)
 // Latched 1 when danmaku GPU atlas/swapchain initialization failed (G4 R3)
 #define IN_DANMAKU_UNAVAILABLE (IN_STEREO_UNAVAILABLE + 1)
-#define IN_SLOTS    (IN_DANMAKU_UNAVAILABLE + 1)
+// Latched 1 when subtitle swapchain or flip-buffer allocation failed (G3 S8)
+#define IN_SUBTITLE_UNAVAILABLE (IN_DANMAKU_UNAVAILABLE + 1)
+#define IN_SLOTS    (IN_SUBTITLE_UNAVAILABLE + 1)
 
 #define STEREO_UNAVAIL_DEPTH     1
 #define STEREO_UNAVAIL_SWAPCHAIN 2

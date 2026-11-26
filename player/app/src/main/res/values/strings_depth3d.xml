@@ -694,6 +694,7 @@
     <string name="vr_palette_danmaku_gl_unavailable_title">弹幕渲染不可用</string>
     <string name="vr_palette_danmaku_gl_unavailable_sub">图形资源初始化失败，不影响正常看片</string>
     <string name="vr_palette_danmaku_failed_title">弹幕没加载出来</string>
+    <string name="vr_palette_danmaku_empty_notice">这一段没有弹幕</string>
     <string name="vr_danmaku_unavailable_toast">弹幕图形初始化失败，本次播放暂不可用</string>
 
     <string name="vr_palette_row_subtitle">字幕</string>
@@ -774,6 +775,9 @@
     <string name="vr_palette_sub_bg_bitmap_disabled">图形字幕自带样式</string>
     <string name="vr_palette_sub_failed_title">字幕没加载出来</string>
     <string name="vr_palette_sub_unsupported_reason">暂不支持该图形字幕</string>
+    <string name="vr_palette_sub_unsupported_generic_reason">暂不支持该字幕格式</string>
+    <string name="vr_palette_sub_gl_unavailable_reason">字幕渲染不可用</string>
+    <string name="vr_subtitle_unavailable_toast">字幕图形初始化失败，本次播放暂不可用</string>
     <string name="vr_track_unsupported_suffix">不支持</string>
 
     <string name="settings_sub_lang_title">默认字幕语言</string>

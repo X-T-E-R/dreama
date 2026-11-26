@@ -258,20 +258,22 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
 typedef struct {
     int initialized;
     uint32_t lastCueId;
-    int sampleCount;        // 0..3 samples collected at the start of a cue
+    uint32_t lastDepthSeq;  // S3: only sample median when depth map sequence advances
+    int sampleCount;        // 0..3 distinct depth-map samples collected at start of cue
     float samples[3];
     float latchedContentPhiDeg;
     float currentFarPhiDeg;
     float animFromPhiDeg;
     float animToPhiDeg;
     int animActive;
+    int animAllowRetreat;   // 1 for user Float drag, 0 for forward-only content advance
     float animElapsedS;
 } SubtitleDepthTracker;
 
 void subtitleDepthReset(SubtitleDepthTracker* t);
 float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
                         int stereoActive, int stereoSourceFormat,
-                        float measuredSubPhiDeg,
+                        float measuredSubPhiDeg, uint32_t depthSeq,
                         int floatAuto, int floatAutoOffsetSteps, int floatFixedSteps,
                         float screenDistM, int userFloatChanged, float dtSec,
                         float* outFarPhiDeg, float* outPopOutM);
@@ -283,6 +285,15 @@ typedef struct {
     float animToDeg;
     int animActive;
     float animElapsedS;
+    // S4: stabilised screen bottom elevation + hysteresis latch for the -16 deg eye-level floor
+    int floorInitialized;
+    int floorClamped;
+    float stableScreenBotElevDeg;
+    float currentFloorLiftDeg;
+    float floorAnimFromDeg;
+    float floorAnimToDeg;
+    int floorAnimActive;
+    float floorAnimElapsedS;
 } SubtitleAvoidanceState;
 
 void subtitleAvoidanceReset(SubtitleAvoidanceState* s);

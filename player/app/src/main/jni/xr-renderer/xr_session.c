@@ -944,6 +944,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     danmakuInit(ctx);
     atomic_init(&ctx->depthContentPhiBits, 0);
     atomic_init(&ctx->subtitleContentPhiBits, 0);
+    atomic_init(&ctx->subtitleContentPhiSeq, 0);
+    atomic_init(&ctx->subtitleSwapchainFailed, 0);
     {
         float defTop = 0.72f, defBot = 0.96f;
         uint32_t topBits = 0, botBits = 0;

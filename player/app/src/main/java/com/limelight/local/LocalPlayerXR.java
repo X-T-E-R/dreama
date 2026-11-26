@@ -160,6 +160,7 @@ public class LocalPlayerXR extends Activity
     private volatile StereoSourceFormat activeSourceFormatUi = StereoSourceFormat.AUTO;
     private volatile boolean depthModelUnavailableUi;
     private volatile boolean danmakuGlUnavailableUi;
+    private volatile boolean subtitleGlUnavailableUi;
     private volatile boolean paletteOpenUi;
     private volatile boolean danmakuSupportedUi;
     private volatile boolean danmakuOnUi = true;
@@ -276,6 +277,18 @@ public class LocalPlayerXR extends Activity
                         }
                     });
                     return kotlin.Unit.INSTANCE;
+                },
+                empty -> {
+                    postToPaletteWorker(() -> {
+                        if (palette != null) {
+                            palette.setDanmakuWindowEmpty(empty);
+                            XrRenderer xr = renderer;
+                            if (xr != null) {
+                                redrawPaletteOnWorker(xr);
+                            }
+                        }
+                    });
+                    return kotlin.Unit.INSTANCE;
                 });
         danmakuBridge = new LocalDanmakuPlaybackBridge(danmakuManager);
         subtitleManager = new SubtitleSessionManager(
@@ -302,7 +315,8 @@ public class LocalPlayerXR extends Activity
                         }
                     });
                     return kotlin.Unit.INSTANCE;
-                });
+                },
+                videoUri -> LocalSidecarResolver.discoverSiblingSubtitles(this, videoUri));
         subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
         initPaletteForIntent(getIntent(), false);
 
@@ -456,7 +470,8 @@ public class LocalPlayerXR extends Activity
                                     pluginSession,
                                     supportsDm,
                                     media.getResumePositionMs(),
-                                    danmakuMergeDuplicatesUi);
+                                    danmakuMergeDuplicatesUi,
+                                    args.getSourceId());
                         }
                         SubtitleSessionManager sm = subtitleManager;
                         if (sm != null) {
@@ -541,9 +556,13 @@ public class LocalPlayerXR extends Activity
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
             if (castId != 0) {
-                dm.bindPluginSource(null, false, startMs, danmakuMergeDuplicatesUi);
+                dm.bindPluginSource(null, false, startMs, danmakuMergeDuplicatesUi, "cast");
             } else {
-                dm.bindSidecarXmlSource(uri, h, startMs, danmakuMergeDuplicatesUi);
+                String nonPluginSrcId = in.getStringExtra(EXTRA_SOURCE_ID);
+                if (nonPluginSrcId == null || nonPluginSrcId.isEmpty()) {
+                    nonPluginSrcId = sourceKind != null ? sourceKind.name().toLowerCase(Locale.US) : "local";
+                }
+                dm.bindSidecarXmlSource(uri, h, startMs, danmakuMergeDuplicatesUi, nonPluginSrcId);
             }
         }
         SubtitleSessionManager sm = subtitleManager;
@@ -775,14 +794,19 @@ public class LocalPlayerXR extends Activity
             }
             return;
         }
+        final boolean proactive = (fallbackError == null);
         refreshInFlight = true;
-        if (danmakuBridge != null) {
-            danmakuBridge.onPluginRefreshStarted();
+        // S1: For proactive refresh while the old stream keeps playing, do NOT freeze danmaku
+        // or hide subtitles until onRefreshed right before setMediaSource().
+        if (!proactive) {
+            if (danmakuBridge != null) {
+                danmakuBridge.onPluginRefreshStarted();
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onPluginRefreshStarted();
+            }
+            notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
         }
-        if (subtitleBridge != null) {
-            subtitleBridge.onPluginRefreshStarted();
-        }
-        notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
         pluginSession.refreshAsync(resumePos, httpCode, new PluginPlayerSession.RefreshCallback() {
             @Override
             public void onRefreshed(LoadedPluginMedia media) {
@@ -798,6 +822,15 @@ public class LocalPlayerXR extends Activity
                 errorReason = null;
                 ready = false;
                 startMs = media.getResumePositionMs();
+                if (proactive) {
+                    if (danmakuBridge != null) {
+                        danmakuBridge.onPluginRefreshStarted();
+                    }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onPluginRefreshStarted();
+                    }
+                    notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
+                }
                 SubtitleSessionManager sm = subtitleManager;
                 if (sm != null) {
                     sm.bindPluginExternalSubtitles(media.getExternalSubtitles(), true);
@@ -812,6 +845,20 @@ public class LocalPlayerXR extends Activity
                 refreshInFlight = false;
                 if (fallbackError != null && !isDestroyedOrFinishing()) {
                     handlePlaybackFailure(fallbackError);
+                    return;
+                }
+                // S1: Re-arm both bridges cleanly if either was parked in refreshInFlight
+                ExoPlayer p = player;
+                if (p != null && ready && !errored && !isDestroyedOrFinishing()) {
+                    long pos = position();
+                    boolean isPlaying = playing();
+                    float spd = p.getPlaybackParameters().speed;
+                    if (danmakuBridge != null && (danmakuBridge.isRefreshing() || !danmakuBridge.isReady())) {
+                        danmakuBridge.onPlayerReady(pos, isPlaying, spd);
+                    }
+                    if (subtitleBridge != null && (subtitleBridge.isRefreshing() || !subtitleBridge.isReady())) {
+                        subtitleBridge.onPlayerReady(pos, isPlaying, spd);
+                    }
                 }
             }
 
@@ -962,6 +1009,13 @@ public class LocalPlayerXR extends Activity
 
         @Override
         public void onVideoSizeChanged(VideoSize size) {
+            if (size.width > 0 && size.height > 0) {
+                if (sessionW <= 0 || sessionH <= 0) {
+                    sessionW = size.width;
+                    sessionH = size.height;
+                }
+                postToPaletteWorker(() -> syncSubtitleContextOnWorker());
+            }
             if (!checkShape || size.width <= 0 || size.height <= 0 || sessionW <= 0 || sessionH <= 0) {
                 return;
             }
@@ -1640,6 +1694,27 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
+    public void onVrSubtitleUnavailable() {
+        subtitleGlUnavailableUi = true;
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.markGlUnavailable();
+        }
+        final XrRenderer r = renderer;
+        if (r != null) {
+            r.showNotice(getString(R.string.vr_subtitle_unavailable_toast), null);
+        }
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setSubtitleGlUnavailable(true);
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
+    }
+
+    @Override
     public void onVrContentDepthPhi(float phiDeg) {
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
@@ -1751,7 +1826,7 @@ public class LocalPlayerXR extends Activity
             syncActiveSubtitleSelectionOnWorker();
         }
         if (res.getSubtitleStyleChanged() || res.getStereoChanged()
-                || res.getScreenChanged() || res.getSubtitleTrackChanged()) {
+                || res.getSourceFormatChanged() || res.getScreenChanged() || res.getSubtitleTrackChanged()) {
             syncSubtitleContextOnWorker();
         }
         if (res.getHapticKind() > XrShared.PALETTE_HAPTIC_NONE) {
@@ -1944,7 +2019,11 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_sub_bg_semi),
                 getString(R.string.vr_palette_sub_bg_bitmap_disabled),
                 getString(R.string.vr_palette_sub_failed_title),
-                getString(R.string.vr_palette_sub_unsupported_reason));
+                getString(R.string.vr_palette_sub_unsupported_reason),
+                getString(R.string.vr_palette_sub_unsupported_generic_reason),
+                getString(R.string.vr_palette_sub_gl_unavailable_reason),
+                getString(R.string.vr_subtitle_unavailable_toast),
+                getString(R.string.vr_palette_danmaku_empty_notice));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -2005,6 +2084,7 @@ public class LocalPlayerXR extends Activity
             palette = new PaletteController(
                     global, video, strings, cylOk, danmakuSupported, false,
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
+            palette.setSubtitleGlUnavailable(subtitleGlUnavailableUi);
             if (paletteRenderer != null) {
                 paletteRenderer.invalidate();
             }
@@ -2028,33 +2108,61 @@ public class LocalPlayerXR extends Activity
      * (guarded via [PluginHostGuards.isPluginSource] so plugin sources always stay inside
      * [PluginPlayerSession.fetchDanmaku]).
      */
-    private InputStream openNonPluginSidecarXml(Uri videoUri, String xmlUrl, Map<String, String> reqHeaders) {
-        if (PluginHostGuards.isPluginSource(sourceKind) || videoUri == null || xmlUrl == null) {
+    private static final int SIDECAR_MAX_REDIRECTS = 5;
+
+    private static String httpOriginKey(URL url) {
+        if (url == null) return null;
+        String scheme = url.getProtocol() != null ? url.getProtocol().toLowerCase(Locale.US) : "";
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
+        String host = url.getHost() != null ? url.getHost().toLowerCase(Locale.US) : "";
+        if (host.isEmpty()) return null;
+        int port = url.getPort() > 0 ? url.getPort() : ("https".equals(scheme) ? 443 : 80);
+        return scheme + "://" + host + ":" + port;
+    }
+
+    /**
+     * Manual same-origin HTTP redirect fetcher strictly for audited non-plugin WebDAV sidecars (S9).
+     * Disables automatic redirects so Authorization headers are NEVER forwarded cross-origin.
+     */
+    public static InputStream openSameOriginSidecarStream(
+            String rawUrl, Map<String, String> reqHeaders, int connectTimeoutMs, int readTimeoutMs)
+            throws java.io.IOException {
+        if (rawUrl == null || rawUrl.isEmpty()) {
             return null;
         }
-        String scheme = videoUri.getScheme() != null ? videoUri.getScheme().toLowerCase(Locale.US) : "";
+        URL currentUrl;
         try {
-            if ("file".equals(scheme)) {
-                String path = Uri.parse(xmlUrl).getPath();
-                if (path == null) return null;
-                File xmlFile = new File(path);
-                return (xmlFile.isFile() && xmlFile.canRead()) ? new FileInputStream(xmlFile) : null;
+            currentUrl = new URL(rawUrl);
+        } catch (Exception e) {
+            return null;
+        }
+        String initialOrigin = httpOriginKey(currentUrl);
+        if (initialOrigin == null) {
+            return null;
+        }
+        for (int hop = 0; hop <= SIDECAR_MAX_REDIRECTS; hop++) {
+            String hopOrigin = httpOriginKey(currentUrl);
+            if (!initialOrigin.equals(hopOrigin)) {
+                LimeLog.warning("depth3d: blocked cross-origin sidecar request");
+                return null;
             }
-            if ("http".equals(scheme) || "https".equals(scheme)) {
-                HttpURLConnection conn = (HttpURLConnection) new URL(xmlUrl).openConnection();
-                conn.setConnectTimeout(3000);
-                conn.setReadTimeout(4000);
-                conn.setInstanceFollowRedirects(true);
-                if (reqHeaders != null) {
-                    for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
-                        conn.setRequestProperty(e.getKey(), e.getValue());
-                    }
+            HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setInstanceFollowRedirects(false);
+            if (reqHeaders != null) {
+                for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+                    conn.setRequestProperty(e.getKey(), e.getValue());
                 }
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    conn.disconnect();
-                    return null;
-                }
+            }
+            int code;
+            try {
+                code = conn.getResponseCode();
+            } catch (java.io.IOException ioe) {
+                conn.disconnect();
+                throw ioe;
+            }
+            if (code >= 200 && code < 300) {
                 return new java.io.FilterInputStream(conn.getInputStream()) {
                     @Override
                     public void close() throws java.io.IOException {
@@ -2066,17 +2174,50 @@ public class LocalPlayerXR extends Activity
                     }
                 };
             }
-            if ("content".equals(scheme)) {
-                String path = videoUri.getPath();
-                if (path != null && new File(path).exists()) {
-                    String sidecarPath = DanmakuXmlParser.sidecarXmlUrlFor(path);
-                    if (sidecarPath != null) {
-                        File sidecar = new File(sidecarPath);
-                        if (sidecar.isFile() && sidecar.canRead()) {
-                            return new FileInputStream(sidecar);
-                        }
-                    }
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.isEmpty()) {
+                    return null;
                 }
+                URL nextUrl;
+                try {
+                    nextUrl = new URL(currentUrl, location);
+                } catch (Exception e) {
+                    return null;
+                }
+                if (!initialOrigin.equals(httpOriginKey(nextUrl))) {
+                    LimeLog.warning("depth3d: blocked cross-origin sidecar redirect (HTTP " + code + ")");
+                    return null;
+                }
+                currentUrl = nextUrl;
+                continue;
+            }
+            conn.disconnect();
+            return null;
+        }
+        LimeLog.warning("depth3d: sidecar fetch exceeded max redirects (" + SIDECAR_MAX_REDIRECTS + ")");
+        return null;
+    }
+
+    private InputStream openNonPluginSidecarXml(Uri videoUri, String xmlUrl, Map<String, String> reqHeaders) {
+        if (PluginHostGuards.isPluginSource(sourceKind) || videoUri == null || xmlUrl == null) {
+            return null;
+        }
+        try {
+            Uri parsed = Uri.parse(xmlUrl);
+            String targetScheme = parsed.getScheme() != null ? parsed.getScheme().toLowerCase(Locale.US) : "";
+            if ("file".equals(targetScheme)) {
+                String path = parsed.getPath();
+                if (path == null) return null;
+                File xmlFile = new File(path);
+                return (xmlFile.isFile() && xmlFile.canRead()) ? new FileInputStream(xmlFile) : null;
+            }
+            if ("content".equals(targetScheme)) {
+                return getContentResolver().openInputStream(parsed);
+            }
+            if ("http".equals(targetScheme) || "https".equals(targetScheme)) {
+                return openSameOriginSidecarStream(xmlUrl, reqHeaders, 3000, 4000);
             }
         } catch (Exception e) {
             LimeLog.info("depth3d: sidecar danmaku XML unavailable (" + e.getClass().getSimpleName() + ")");
@@ -2087,45 +2228,27 @@ public class LocalPlayerXR extends Activity
     /**
      * Opens a local or WebDAV sidecar subtitle stream strictly for non-plugin sources
      * (guarded via [PluginHostGuards.isPluginSource] so plugin subtitles ALWAYS stay inside
-     * [PlaybackMediaSourceFactory.fetchSubtitleBytes] + [NetworkPolicy]).
+     * [PlaybackMediaSourceFactory.fetchSubtitleBytes] + [NetworkPolicy], and enforcing
+     * same-origin-only redirects via [openSameOriginSidecarStream] per S9).
      */
     private InputStream openNonPluginSidecarSubtitle(Uri videoUri, String subUrl, Map<String, String> reqHeaders) {
         if (PluginHostGuards.isPluginSource(sourceKind) || videoUri == null || subUrl == null) {
             return null;
         }
-        String scheme = videoUri.getScheme() != null ? videoUri.getScheme().toLowerCase(Locale.US) : "";
         try {
-            if ("file".equals(scheme)) {
-                String path = Uri.parse(subUrl).getPath();
+            Uri parsed = Uri.parse(subUrl);
+            String targetScheme = parsed.getScheme() != null ? parsed.getScheme().toLowerCase(Locale.US) : "";
+            if ("file".equals(targetScheme)) {
+                String path = parsed.getPath();
                 if (path == null) return null;
                 File subFile = new File(path);
                 return (subFile.isFile() && subFile.canRead()) ? new FileInputStream(subFile) : null;
             }
-            if ("http".equals(scheme) || "https".equals(scheme)) {
-                HttpURLConnection conn = (HttpURLConnection) new URL(subUrl).openConnection();
-                conn.setConnectTimeout(3000);
-                conn.setReadTimeout(5000);
-                conn.setInstanceFollowRedirects(true);
-                if (reqHeaders != null) {
-                    for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
-                        conn.setRequestProperty(e.getKey(), e.getValue());
-                    }
-                }
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    conn.disconnect();
-                    return null;
-                }
-                return new java.io.FilterInputStream(conn.getInputStream()) {
-                    @Override
-                    public void close() throws java.io.IOException {
-                        try {
-                            super.close();
-                        } finally {
-                            conn.disconnect();
-                        }
-                    }
-                };
+            if ("content".equals(targetScheme)) {
+                return getContentResolver().openInputStream(parsed);
+            }
+            if ("http".equals(targetScheme) || "https".equals(targetScheme)) {
+                return openSameOriginSidecarStream(subUrl, reqHeaders, 3000, 5000);
             }
         } catch (Exception e) {
             LimeLog.info("depth3d: sidecar subtitle unavailable (" + e.getClass().getSimpleName() + ")");
@@ -2140,7 +2263,11 @@ public class LocalPlayerXR extends Activity
         }
         GlobalPaletteSettings g = palette.getGlobal();
         VideoPaletteOverrides v = palette.getVideo();
-        sm.updateSettings(g, v.getSubtitleOffsetMs(), g.getScreenFovDeg());
+        int w = sessionW > 0 ? sessionW : 1920;
+        int h = sessionH > 0 ? sessionH : 1080;
+        StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
+        float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
+        sm.updateSettings(g, v.getSubtitleOffsetMs(), g.getScreenFovDeg(), aspect);
     }
 
     private void syncActiveSubtitleSelectionOnWorker() {
