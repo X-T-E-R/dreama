@@ -35,28 +35,32 @@ object SubtitleParsers {
     private val ASS_TIME_RE = Regex("""(\d{1,2}):(\d{2}):(\d{2})[.:](\d{1,3})""")
     private val FONT_COLOR_RE = Regex("""color\s*=\s*["']?#?([0-9a-fA-F]{6})["']?""", RegexOption.IGNORE_CASE)
 
-    // Pure-Kotlin character frequency sets used strictly by detectCharset() to distinguish
-    // Big5 (Traditional Chinese) from GB18030/GBK (Simplified Chinese) without external libraries.
+    // Pure-Kotlin strictly-disjoint character frequency sets used by detectCharset() (T7):
+    // - CJK_SHARED_COMMON: identical in Simplified & Traditional (equal weight for both GB18030 & Big5)
+    // - CJK_SIMP_ONLY: strictly Simplified-only forms not encodable in Big5 (never penalizes Big5 on shared chars)
+    // - CJK_TRAD_ONLY: strictly Traditional-only forms distinct from Simplified
     private val CJK_COMMON_PUNCT: Set<Char> = setOf(
         '，', '。', '！', '？', '；', '：', '、', '（', '）', '《', '》', '「', '」', '『', '』',
         '“', '”', '—', '…', '·', '【', '】',
     )
     private val CJK_SHARED_COMMON: Set<Char> = (
-        "的一是在不了有人大中上我他她你那去都到就也和要可出好天年下子生能多自小面心想看做知如前以成家方手目水火风山月日明高老新正非真很太再已把被向比跟但而或因所以如果只是什么可以不是知道现在今天明天昨天时候地方东西事情问题世界声音字幕电影故事开始人物时间大家怎么为什么没有自己不要已经可以这样那样这里那里出来下去回来过去起来"
+        "的一是在不了有人大中上我他她你那去都到就也和要可出好天年下子生能多自小面心想看做知如前以成家方手目水火山月日明高老新正非真很太再已把被向比跟但而或因所果只什么道今昨候地西事情世界音字幕影故始物怎己里回起得忘相信希望感化理解助保定星船后体云听离斗机器准与于并么气"
     ).toSet()
-    private val CJK_SIMP_COMMON: Set<Char> = (
-        "这为们说时来会对里发后个国过还进没关动头点经电开见问觉体样无实话应该请谢欢爱学车门马长张东风云书听写画乐让给从着连运远边选达谁读认记讲许论设试该语误课调谈离难虽现视频弹幕观剧影节场战斗机器飞船舰星际历史纪录专业终于决定准备继续结束记得忘记相信希望感觉变化发现处理解释选择帮助保护离开简体编码检测"
+    private val CJK_SIMP_ONLY: Set<Char> = (
+        "这为们说时来会对发个国过还进没关动头点经电开见问觉样无实话应请谢欢爱学车门马长张东风书写画乐让给从着连运远边选达谁读认记讲许论设试该语误课调谈难虽现视频弹观剧节场战飞舰际历纪专终决继结释择帮护简编检将当则却吗"
     ).toSet()
-    private val CJK_TRAD_COMMON: Set<Char> = (
-        "這為們說時來會對裡發後個國過還進沒關動頭點經電開見問覺體樣無實話應該請謝歡愛學車門馬長張東風雲書聽寫畫樂讓給從著連運遠邊選達誰讀認記講許論設試該語誤課調談離難雖現視頻彈幕觀劇影節場戰鬥機器飛船艦星際歷史紀錄專業終於決定準備繼續結束記得忘記相信希望感覺變化發現處理解釋選擇幫助保護離開繁體編碼偵測與於將當並則卻麼嗎呢吧喔嘛囉氣點樣"
+    private val CJK_TRAD_ONLY: Set<Char> = (
+        "這為們說時來會對裡發後個國過還進沒關動頭點經電開見問覺體樣無實話應請謝歡愛學車門馬長張東風雲書聽寫畫樂讓給從著連運遠邊選達誰讀認記講許論設試該語誤課調談離難雖現視頻彈觀劇節場戰鬥機飛艦際歷紀專終決準繼結釋擇幫護繁編偵與於將當並則卻麼嗎囉氣"
     ).toSet()
 
     /**
-     * Detects subtitle text encoding (pure Kotlin, JVM-testable — S6):
+     * Detects subtitle text encoding (pure Kotlin, JVM-testable — S6 / T7):
      * 1. Explicit UTF-8 / UTF-16LE / UTF-16BE BOM.
      * 2. BOM-less UTF-16LE / UTF-16BE via even/odd null-byte distribution on ASCII timestamps/tags.
-     * 3. Strict UTF-8 validation.
-     * 4. Pure-Kotlin Big5 vs GB18030/GBK scoring heuristic for legacy Chinese files.
+     * 3. UTF-8 byte validation tolerating a small invalid ratio (<= 2% vs valid multi-byte UTF-8
+     *    sequences, or <= 2 stray bytes with >= 8 valid multi-byte chars) so one corrupt byte never
+     *    sends a UTF-8 file to GB18030.
+     * 4. Pure-Kotlin Big5 vs GB18030/GBK scoring heuristic using strictly disjoint frequency sets.
      */
     @JvmStatic
     fun detectCharset(bytes: ByteArray): Charset {
@@ -71,22 +75,96 @@ object SubtitleParsers {
             return StandardCharsets.UTF_16BE
         }
 
-        // Check BOM-less UTF-16LE / UTF-16BE BEFORE strict UTF-8 because NUL (0x00) is valid UTF-8.
+        // Check BOM-less UTF-16LE / UTF-16BE BEFORE UTF-8 because NUL (0x00) is valid UTF-8.
         detectBomlessUtf16(bytes)?.let { return it }
 
-        // Strict UTF-8 check
-        val isUtf8 = try {
-            StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-            true
-        } catch (_: Exception) {
-            false
+        // T7: Tolerant UTF-8 scan (pure UTF-8 OR valid UTF-8 with a tiny fraction of stray bad bytes)
+        val (validMultiSeqs, invalidUtf8Bytes) = analyzeUtf8(bytes)
+        if (invalidUtf8Bytes == 0) return StandardCharsets.UTF_8
+        if (validMultiSeqs > 0 && (
+                invalidUtf8Bytes * 50 <= validMultiSeqs ||
+                    (invalidUtf8Bytes <= 2 && validMultiSeqs >= 8 && invalidUtf8Bytes * 8 <= validMultiSeqs)
+                )
+        ) {
+            return StandardCharsets.UTF_8
         }
-        if (isUtf8) return StandardCharsets.UTF_8
 
         return detectLegacyCjkCharset(bytes)
+    }
+
+    /** Scans up to 32 KB counting valid multi-byte UTF-8 sequences and invalid bytes (T7). */
+    private fun analyzeUtf8(bytes: ByteArray): Pair<Int, Int> {
+        val limit = minOf(bytes.size, 32768)
+        var i = 0
+        var validMulti = 0
+        var invalid = 0
+        while (i < limit) {
+            val b0 = bytes[i].toInt() and 0xFF
+            when {
+                b0 <= 0x7F -> {
+                    i++
+                }
+                b0 in 0xC2..0xDF -> {
+                    if (i + 1 >= limit) {
+                        if (limit < bytes.size) break // truncated by 32KB sample boundary
+                        invalid++
+                        break
+                    }
+                    val b1 = bytes[i + 1].toInt() and 0xFF
+                    if ((b1 and 0xC0) == 0x80) {
+                        validMulti++
+                        i += 2
+                    } else {
+                        invalid++
+                        i++
+                    }
+                }
+                b0 in 0xE0..0xEF -> {
+                    if (i + 2 >= limit) {
+                        if (limit < bytes.size) break
+                        invalid++
+                        break
+                    }
+                    val b1 = bytes[i + 1].toInt() and 0xFF
+                    val b2 = bytes[i + 2].toInt() and 0xFF
+                    val valid3 = ((b1 and 0xC0) == 0x80 && (b2 and 0xC0) == 0x80) &&
+                        !(b0 == 0xE0 && b1 < 0xA0) && // overlong
+                        !(b0 == 0xED && b1 >= 0xA0)   // UTF-16 surrogate half
+                    if (valid3) {
+                        validMulti++
+                        i += 3
+                    } else {
+                        invalid++
+                        i++
+                    }
+                }
+                b0 in 0xF0..0xF4 -> {
+                    if (i + 3 >= limit) {
+                        if (limit < bytes.size) break
+                        invalid++
+                        break
+                    }
+                    val b1 = bytes[i + 1].toInt() and 0xFF
+                    val b2 = bytes[i + 2].toInt() and 0xFF
+                    val b3 = bytes[i + 3].toInt() and 0xFF
+                    val valid4 = ((b1 and 0xC0) == 0x80 && (b2 and 0xC0) == 0x80 && (b3 and 0xC0) == 0x80) &&
+                        !(b0 == 0xF0 && b1 < 0x90) && // overlong
+                        !(b0 == 0xF4 && b1 > 0x8F)    // > U+10FFFF
+                    if (valid4) {
+                        validMulti++
+                        i += 4
+                    } else {
+                        invalid++
+                        i++
+                    }
+                }
+                else -> {
+                    invalid++
+                    i++
+                }
+            }
+        }
+        return validMulti to invalid
     }
 
     private fun detectBomlessUtf16(bytes: ByteArray): Charset? {
@@ -158,8 +236,8 @@ object SubtitleParsers {
                 code < 0x7F -> Unit // ASCII neutral
                 ch in CJK_COMMON_PUNCT -> score += 8
                 ch in CJK_SHARED_COMMON -> score += 5
-                ch in CJK_SIMP_COMMON -> score += if (isBig5) 1 else 7
-                ch in CJK_TRAD_COMMON -> score += if (isBig5) 7 else 1
+                ch in CJK_SIMP_ONLY -> score += if (isBig5) 0 else 7
+                ch in CJK_TRAD_ONLY -> score += if (isBig5) 7 else 1
                 code in 0x4E00..0x9FFF -> score += 1
                 code in 0xE000..0xF8FF -> score -= 15 // Private Use Area
                 code in 0x00A0..0x024F || code in 0x0370..0x04FF ||
@@ -322,21 +400,40 @@ object SubtitleParsers {
         val topAligned: Boolean = false,
     )
 
+    private data class ParsedAssText(
+        val lines: List<StyledSubtitleLine>,
+        val hasPos: Boolean,
+        val hasMoveOrOrg: Boolean,
+        val isTopAlign: Boolean,
+        val hasTypesetMarkers: Boolean,
+        val hasKaraoke: Boolean,
+        val hasFad: Boolean,
+    )
+
+    private data class RawAssEvent(
+        val startMs: Long,
+        val endMs: Long,
+        val styleName: String,
+        val parsed: ParsedAssText,
+    )
+
     /**
-     * Parses ASS / SSA subtitles with graceful G3 downgrade (S7):
-     * - Keeps bottom-band dialogue text, `\N`/`\n` line breaks, `\h` spaces, basic bold (`\b`),
-     *   italic (`\i`), and color (`\c` / `\1c` / style `PrimaryColour`).
-     * - Drops positioned signs (`\pos`, `\move`, `\org`), top-aligned notes/credits (`\an7`–`\an9`,
-     *   legacy `\a5`–`\a7`, or top-aligned styles without bottom override), scrolling credit effects
-     *   (`Banner` / `Scroll up` / `Scroll down`), vector drawings (`\p1`..`\p9`), and non-Dialogue
-     *   events BEFORE applying [MAX_CUE_COUNT] so heavy typesetting never truncates dialogue.
+     * Parses ASS / SSA subtitles with graceful G3 downgrade & two-pass cue tagging (N2):
+     * - Keeps bottom-band dialogue (`DIALOGUE`), top-aligned dialogue (`TOP` — e.g. `{\an8}` when
+     *   burned-in text covers bottom, Netflix ASS, bilingual top tracks — rendered in the normal
+     *   subtitle band), and dominant-style speaker placement (`POSITIONED`, ranked below dialogue).
+     * - Tags & drops true typeset signs (`SIGN`): `\move`/`\org`, `\p1+` vector drawings, scrolling
+     *   credit effects (`Banner`/`Scroll up`/`Scroll down`), positioned cues accompanied by
+     *   typesetting markers (`\fs`, `\fn`, `\frz`, `\clip`, `\t`, `\blur`, `\bord`, `\fad` on long
+     *   lines) or non-dominant styles, and karaoke FX before applying [MAX_CUE_COUNT] so heavy
+     *   karaoke/typesetting never truncates late dialogue.
      */
     @JvmStatic
     fun parseAss(text: String): List<SubtitleCue> {
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
         val styles = HashMap<String, AssStyleDef>()
-        val cues = ArrayList<SubtitleCue>()
-        val rawFilteredLimit = MAX_CUE_COUNT * 4
+        val rawEvents = ArrayList<RawAssEvent>()
+        val rawFilteredLimit = MAX_CUE_COUNT * 6
 
         var section = ""
         var styleNameIdx = 0
@@ -399,7 +496,6 @@ object SubtitleParsers {
                     evEffectIdx = cols.indexOf("effect")
                     evTextIdx = cols.indexOf("text").takeIf { it >= 0 } ?: (cols.size - 1)
                 } else if (line.startsWith("Dialogue:", ignoreCase = true)) {
-                    if (cues.size >= rawFilteredLimit) continue
                     val payload = line.substringAfter(':').trimStart()
                     val parts = splitAssDialogue(payload, evFieldCount)
                     if (parts.size <= maxOf(evStartIdx, evEndIdx, evTextIdx)) continue
@@ -412,17 +508,82 @@ object SubtitleParsers {
                     if (endMs <= startMs) continue
                     val styleName = parts.getOrNull(evStyleIdx)?.trim()?.lowercase(Locale.US).orEmpty()
                     val baseStyle = styles[styleName] ?: AssStyleDef()
-                    val styledLines = parseAssDialogueText(parts[evTextIdx], baseStyle)
-                    if (styledLines.isNotEmpty()) {
-                        cues.add(SubtitleCue(startMs, endMs, SubtitleTextLayout.layoutLines(styledLines)))
+                    val parsed = parseAssDialogueText(parts[evTextIdx], baseStyle)
+                    if (parsed.lines.isEmpty()) continue
+                    // Drop unconditional signs/moving FX immediately so 30k karaoke/typeset lines
+                    // never push late dialogue past rawFilteredLimit!
+                    val longFad = parsed.hasFad && (endMs - startMs) >= LONG_SIGN_FAD_MS
+                    if (parsed.hasMoveOrOrg || longFad || (parsed.hasPos && (parsed.hasTypesetMarkers || parsed.hasKaraoke))) {
+                        continue
+                    }
+                    if (rawEvents.size < rawFilteredLimit) {
+                        rawEvents.add(RawAssEvent(startMs, endMs, styleName, parsed))
                     }
                 }
             }
         }
+
+        if (rawEvents.isEmpty()) return emptyList()
+
+        // Pass 2: identify dominant dialogue style(s) by plain-dialogue event count & duration
+        val plainCount = HashMap<String, Int>()
+        val plainDur = HashMap<String, Long>()
+        for (ev in rawEvents) {
+            val p = ev.parsed
+            val longFad = p.hasFad && (ev.endMs - ev.startMs) >= LONG_SIGN_FAD_MS
+            if (!p.hasPos && !p.hasTypesetMarkers && !p.hasKaraoke && !longFad) {
+                plainCount[ev.styleName] = (plainCount[ev.styleName] ?: 0) + 1
+                plainDur[ev.styleName] = (plainDur[ev.styleName] ?: 0L) + (ev.endMs - ev.startMs)
+            }
+        }
+        val maxPlainCount = plainCount.values.maxOrNull() ?: 0
+        val maxPlainDur = plainDur.values.maxOrNull() ?: 0L
+        val dominantStyles = HashSet<String>()
+        if (maxPlainCount > 0) {
+            val countFloor = maxOf(1, (maxPlainCount * 0.15).toInt())
+            val durFloor = maxOf(1L, (maxPlainDur * 0.15).toLong())
+            for ((style, cnt) in plainCount) {
+                val dur = plainDur[style] ?: 0L
+                if (cnt >= countFloor || dur >= durFloor) {
+                    dominantStyles.add(style)
+                }
+            }
+        }
+
+        val cues = ArrayList<SubtitleCue>(minOf(rawEvents.size, MAX_CUE_COUNT))
+        for (ev in rawEvents) {
+            val p = ev.parsed
+            val isDominant = dominantStyles.isEmpty() || ev.styleName in dominantStyles
+            val longFad = p.hasFad && (ev.endMs - ev.startMs) >= LONG_SIGN_FAD_MS
+            val hasSignMarker = p.hasTypesetMarkers || longFad
+            val category = when {
+                longFad -> SubtitleCueCategory.SIGN
+                p.hasPos && (hasSignMarker || p.hasKaraoke || !isDominant) -> SubtitleCueCategory.SIGN
+                p.hasKaraoke && (hasSignMarker || !isDominant) -> SubtitleCueCategory.SIGN
+                p.hasPos -> SubtitleCueCategory.POSITIONED
+                p.isTopAlign && hasSignMarker && !isDominant -> SubtitleCueCategory.SIGN
+                p.isTopAlign -> SubtitleCueCategory.TOP
+                else -> SubtitleCueCategory.DIALOGUE
+            }
+            if (category == SubtitleCueCategory.SIGN) continue
+            cues.add(
+                SubtitleCue(
+                    startMs = ev.startMs,
+                    endMs = ev.endMs,
+                    lines = SubtitleTextLayout.layoutLines(p.lines),
+                    category = category,
+                ),
+            )
+        }
         if (cues.size <= MAX_CUE_COUNT) {
             return cues
         }
-        return cues.sortedWith(compareBy<SubtitleCue> { it.startMs }.thenBy { it.endMs }).take(MAX_CUE_COUNT)
+        // Apply 25k cap AFTER filtering, prioritizing dialogue over top/positioned cues
+        return cues.sortedWith(
+            compareBy<SubtitleCue> { it.category.priority }
+                .thenBy { it.startMs }
+                .thenBy { it.endMs },
+        ).take(MAX_CUE_COUNT)
     }
 
     /** Parses plugin JSON subtitle payloads (`{"body":[...]}` / `{"cues":[...]}` / array). */
@@ -542,7 +703,9 @@ object SubtitleParsers {
         return if (rgb == 0xFFFFFF) null else rgb
     }
 
-    private fun parseAssDialogueText(rawText: String, baseStyle: AssStyleDef): List<StyledSubtitleLine> {
+    private const val LONG_SIGN_FAD_MS = 8_000L
+
+    private fun parseAssDialogueText(rawText: String, baseStyle: AssStyleDef): ParsedAssText {
         val lines = ArrayList<StyledSubtitleLine>()
         var curSpans = ArrayList<StyledTextSpan>()
         val buf = StringBuilder()
@@ -552,6 +715,12 @@ object SubtitleParsers {
         var colorRgb = baseStyle.colorRgb
         var drawingMode = false
         var explicitBottomAlign = false
+        var explicitTopAlign = false
+        var hasPos = false
+        var hasMoveOrOrg = false
+        var hasTypesetMarkers = false
+        var hasKaraoke = false
+        var hasFad = false
 
         fun flushBuf() {
             if (buf.isNotEmpty()) {
@@ -600,23 +769,42 @@ object SubtitleParsers {
                     val token = tagBlock.substring(slash + 1, end).trim()
                     val lowerToken = token.lowercase(Locale.US)
                     when {
-                        // S7: Drop positioned signs (\pos, \move, \org) and top-aligned notes/credits (\an7-9, \a5-7)
-                        lowerToken.startsWith("pos(") ||
-                            lowerToken.startsWith("move(") ||
-                            lowerToken.startsWith("org(") -> return emptyList()
+                        // N2: Tag positioning, alignment, and typesetting markers without discarding real dialogue
+                        lowerToken.startsWith("pos(") -> hasPos = true
+                        lowerToken.startsWith("move(") || lowerToken.startsWith("org(") -> {
+                            hasMoveOrOrg = true
+                            hasTypesetMarkers = true
+                        }
                         lowerToken.startsWith("an") && lowerToken.length >= 3 && lowerToken[2].isDigit() -> {
                             val an = lowerToken.substring(2).takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-                            if (an in 7..9) return emptyList()
-                            if (an in 1..3) explicitBottomAlign = true
+                            if (an in 7..9) explicitTopAlign = true
+                            else if (an in 1..3) explicitBottomAlign = true
                         }
                         lowerToken.startsWith("a") && lowerToken.length >= 2 && lowerToken[1].isDigit() -> {
                             val a = lowerToken.substring(1).takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-                            if (a in 5..7) return emptyList()
-                            if (a in 1..3) explicitBottomAlign = true
+                            if (a in 5..7) explicitTopAlign = true
+                            else if (a in 1..3) explicitBottomAlign = true
+                        }
+                        lowerToken.startsWith("fad(") || lowerToken.startsWith("fade(") -> hasFad = true
+                        (lowerToken.startsWith("kf") && lowerToken.length >= 3 && lowerToken[2].isDigit()) ||
+                            (lowerToken.startsWith("ko") && lowerToken.length >= 3 && lowerToken[2].isDigit()) ||
+                            (lowerToken.startsWith("k") && lowerToken.length >= 2 && lowerToken[1].isDigit()) -> {
+                            hasKaraoke = true
+                        }
+                        (lowerToken.startsWith("fs") && lowerToken.length >= 3 && (lowerToken[2].isDigit() || lowerToken[2] == '.')) ||
+                            (lowerToken.startsWith("fn") && lowerToken.length >= 3) ||
+                            lowerToken.startsWith("frz") || lowerToken.startsWith("frx") || lowerToken.startsWith("fry") ||
+                            lowerToken.startsWith("fscx") || lowerToken.startsWith("fscy") ||
+                            lowerToken.startsWith("clip(") || lowerToken.startsWith("iclip(") ||
+                            lowerToken.startsWith("t(") ||
+                            lowerToken.startsWith("blur") ||
+                            lowerToken.startsWith("bord") || lowerToken.startsWith("xbord") || lowerToken.startsWith("ybord") -> {
+                            hasTypesetMarkers = true
                         }
                         token.startsWith("p", ignoreCase = false) && token.length >= 2 && token[1].isDigit() -> {
                             val level = token.substring(1).takeWhile { it.isDigit() }.toIntOrNull() ?: 0
                             drawingMode = level > 0
+                            if (level > 0) hasTypesetMarkers = true
                         }
                         token == "r" || token.startsWith("r") && token.length > 1 && !token[1].isLowerCase() -> {
                             bold = baseStyle.bold
@@ -637,8 +825,6 @@ object SubtitleParsers {
                         token.startsWith("c&H", ignoreCase = true) -> {
                             colorRgb = parseAssBgrColor(token.substring(1))
                         }
-                        // Other complex tags (\frz, \t, \clip, \fad, \k, \fn, \fs, \blur, ...)
-                        // are ignored cleanly as part of G3 ASS downgrade.
                     }
                     j = end
                 }
@@ -663,11 +849,17 @@ object SubtitleParsers {
                 i++
             }
         }
-        if (baseStyle.topAligned && !explicitBottomAlign) {
-            return emptyList()
-        }
         finishLine()
-        return lines
+        val effectiveTop = explicitTopAlign || (baseStyle.topAligned && !explicitBottomAlign)
+        return ParsedAssText(
+            lines = lines,
+            hasPos = hasPos,
+            hasMoveOrOrg = hasMoveOrOrg,
+            isTopAlign = effectiveTop,
+            hasTypesetMarkers = hasTypesetMarkers,
+            hasKaraoke = hasKaraoke,
+            hasFad = hasFad,
+        )
     }
 
     private fun parseMarkupLines(rawLines: List<String>): List<StyledSubtitleLine> {
@@ -806,9 +998,12 @@ class SubtitleTimelineIndex(cues: List<SubtitleCue>) {
     )
 
     /**
-     * Combines active overlapping cues into up to 3 deduplicated display lines (S7):
-     * - Prioritizes most recently started cues (`startMs DESC`), breaking ties by shorter cue
-     *   duration so whole-episode credit/watermark lines never steal slots from active dialogue.
+     * Combines active overlapping cues into up to 3 deduplicated display lines (N2 / S7):
+     * - Ranks `DIALOGUE` ahead of `TOP` and `POSITIONED` cues (`category.priority ASC`).
+     * - Within the same category, prioritizes most recently started cues (`startMs DESC`),
+     *   breaking ties by shorter cue duration so whole-episode credit/watermark lines never steal
+     *   slots from active dialogue.
+     * - `TOP`-tagged dialogue is rendered in the normal subtitle band rather than dropped.
      * - Returns the chosen lines in natural reading order (`cueStartMs ASC`, then original line order).
      */
     fun combinedLinesAt(queryTimeMs: Long): List<StyledSubtitleLine> {
@@ -818,7 +1013,8 @@ class SubtitleTimelineIndex(cues: List<SubtitleCue>) {
 
         val indexed = active.mapIndexed { idx, cue -> idx to cue }
         val prioritized = indexed.sortedWith(
-            compareByDescending<Pair<Int, SubtitleCue>> { it.second.startMs }
+            compareBy<Pair<Int, SubtitleCue>> { it.second.category.priority }
+                .thenByDescending { it.second.startMs }
                 .thenBy { it.second.endMs - it.second.startMs }
                 .thenBy { it.first },
         )

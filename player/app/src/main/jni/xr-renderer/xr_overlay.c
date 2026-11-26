@@ -717,19 +717,29 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
     }
 
     int isNewCue = !t->initialized || cueId != t->lastCueId;
-    int settlingCue = 0;
+    int isAi3d = (stereoActive && stereoSourceFormat == STEREO_SRC_AUTO) ? 1 : 0;
     int hasFreshDepth = (depthSeq != t->lastDepthSeq);
     if (isNewCue) {
         t->initialized = 1;
         t->lastCueId = cueId;
         t->lastDepthSeq = depthSeq;
-        t->sampleCount = 1;
         t->samples[0] = rawContent;
-        t->latchedContentPhiDeg = rawContent;
         t->animActive = 0;
         t->animAllowRetreat = 0;
         t->animElapsedS = 0.0f;
-        settlingCue = 1;
+        if (isAi3d) {
+            // T8-S3: hold content depth at 0.0 on the first AI-3D depth map, then advance
+            // monotonically via min(s0, s1) on map #2 and median(s0, s1, s2) on map #3.
+            // Because 0 <= min(a, b) <= median(a, b, c) for all a, b, c >= 0, a single-map
+            // outlier NEVER causes a backward depth hop!
+            t->sampleCount = 1;
+            t->latchedContentPhiDeg = 0.0f;
+        }
+        else {
+            // 2D (0.0) and native SBS/OU (fixed 0.25 deg) have no per-frame depth noise.
+            t->sampleCount = 3;
+            t->latchedContentPhiDeg = rawContent;
+        }
     }
     else if (t->sampleCount < 3) {
         // S3: only sample the 3-depth-map median when a NEW depth map arrives (depthSeq changed),
@@ -738,13 +748,18 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
             t->lastDepthSeq = depthSeq;
             t->samples[t->sampleCount++] = rawContent;
             if (t->sampleCount == 2) {
-                t->latchedContentPhiDeg = 0.5f * (t->samples[0] + t->samples[1]);
+                float m2 = t->samples[0] < t->samples[1] ? t->samples[0] : t->samples[1];
+                if (m2 > t->latchedContentPhiDeg) {
+                    t->latchedContentPhiDeg = m2;
+                }
             }
             else {
                 // §6.11: lock cue's baseline content depth to median of first 3 distinct depth maps
-                t->latchedContentPhiDeg = median3f(t->samples[0], t->samples[1], t->samples[2]);
+                float m3 = median3f(t->samples[0], t->samples[1], t->samples[2]);
+                if (m3 > t->latchedContentPhiDeg) {
+                    t->latchedContentPhiDeg = m3;
+                }
             }
-            settlingCue = 1;
         }
     }
     else if (hasFreshDepth) {
@@ -772,13 +787,9 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
         t->animAllowRetreat = 1;
         t->animElapsedS = 0.0f;
     }
-    else if (settlingCue) {
-        t->animActive = 0;
-        t->animAllowRetreat = 0;
-        t->currentFarPhiDeg = targetFarPhi;
-    }
     else {
-        // S3: forward content moves on a settled cue ease smoothly over ~200 ms instead of jumping.
+        // S3/T8: all forward content moves (both during 3-map ramp-in and after settling)
+        // ease smoothly forward over ~200 ms with zero backward depth hops!
         if (targetFarPhi > t->currentFarPhiDeg + 1e-4f) {
             if (!t->animActive || targetFarPhi > t->animToPhiDeg + 1e-4f) {
                 t->animFromPhiDeg = t->currentFarPhiDeg;
@@ -947,26 +958,32 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
         baseBotElev = maxBotElev;
     }
 
+    // T8-S4: shift occluder bounds into the exact same stabilised elevation frame as baseBotElev
+    // so head bob within the 2.5 deg deadband produces 0.000 deg mismatch in palette avoidance.
+    float deltaElev = rawScreenBotElev - stableScreenBotElev;
+    float occTopStable = occluderTopElevDeg - deltaElev;
+    float occBotStable = occluderBotElevDeg - deltaElev;
+
     float liftDeg = 0.0f;
     if (avoid != NULL) {
         int wantAvoid = 0;
         if (occluderActive && occluderHorizOverlap) {
             if (!avoid->avoiding) {
-                wantAvoid = (occluderTopElevDeg > baseBotElev
-                             && occluderBotElevDeg < baseBotElev + boxH) ? 1 : 0;
+                wantAvoid = (occTopStable > baseBotElev
+                             && occBotStable < baseBotElev + boxH) ? 1 : 0;
             }
             else {
                 // 1 deg hysteresis band before dropping back down (§6.11)
-                wantAvoid = (occluderTopElevDeg > baseBotElev - SUBTITLE_AVOID_HYST_DEG
-                             && occluderBotElevDeg < baseBotElev + avoid->currentLiftDeg
-                                                     + boxH + SUBTITLE_AVOID_HYST_DEG) ? 1 : 0;
+                wantAvoid = (occTopStable > baseBotElev - SUBTITLE_AVOID_HYST_DEG
+                             && occBotStable < baseBotElev + avoid->currentLiftDeg
+                                               + boxH + SUBTITLE_AVOID_HYST_DEG) ? 1 : 0;
             }
         }
         avoid->avoiding = wantAvoid;
 
         float targetLift = 0.0f;
         if (wantAvoid) {
-            targetLift = (occluderTopElevDeg + SUBTITLE_AVOID_MARGIN_DEG) - baseBotElev;
+            targetLift = (occTopStable + SUBTITLE_AVOID_MARGIN_DEG) - baseBotElev;
             if (targetLift < 0.0f) targetLift = 0.0f;
             float maxLift = maxBotElev - baseBotElev;
             if (maxLift < 0.0f) maxLift = 0.0f;

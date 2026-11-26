@@ -779,6 +779,9 @@
     <string name="vr_palette_sub_gl_unavailable_reason">字幕渲染不可用</string>
     <string name="vr_subtitle_unavailable_toast">字幕图形初始化失败，本次播放暂不可用</string>
     <string name="vr_track_unsupported_suffix">不支持</string>
+    <string name="vr_palette_sub_storage_perm_hint">同名字幕文件需要「所有文件访问」权限</string>
+    <string name="vr_palette_danmaku_storage_perm_hint">同名弹幕文件需要「所有文件访问」权限</string>
+    <string name="vr_palette_action_open_storage_perm">去授权</string>
 
     <string name="settings_sub_lang_title">默认字幕语言</string>
     <string name="settings_sub_lang_sub">视频有多条字幕轨时优先选用的语言</string>

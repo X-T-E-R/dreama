@@ -210,6 +210,9 @@ data class PaletteStrings(
     val subGlUnavailableReason: String = "字幕渲染不可用",
     val toastSubtitleUnavailable: String = "字幕图形初始化失败，本次播放暂不可用",
     val danmakuEmptyNotice: String = "这一段没有弹幕",
+    val subStoragePermHint: String = "同名字幕文件需要「所有文件访问」权限",
+    val danmakuStoragePermHint: String = "同名弹幕文件需要「所有文件访问」权限",
+    val actionOpenStoragePerm: String = "去授权",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -259,6 +262,7 @@ sealed class PaletteHover {
     data class Tab(val index: Int) : PaletteHover()
     data object Pin : PaletteHover()
     data object SubtitleMoreFooter : PaletteHover()
+    data object StoragePermAction : PaletteHover()
     data class Row(
         val index: Int,
         val chipIndex: Int = -1,
@@ -283,6 +287,7 @@ data class PaletteActionResult(
     val audioTrackChanged: Boolean = false,
     val subtitleStyleChanged: Boolean = false,
     val subtitleRetryRequested: Boolean = false,
+    val openAllFilesSettingsRequested: Boolean = false,
     val hapticKind: Int = XrShared.PALETTE_HAPTIC_NONE,
     val clickSound: Boolean = false,
     val toastMessage: String? = null,
@@ -327,6 +332,10 @@ class PaletteController(
             }
         }
     var danmakuWindowEmpty: Boolean = false
+    /** T6: true when local video on Android 11+ lacks All Files Access for non-media sibling files. */
+    var localSidecarPermissionNeeded: Boolean = false
+    /** T6: true ONLY when `MANAGE_EXTERNAL_STORAGE` is declared in AndroidManifest.xml. */
+    var canOpenAllFilesSettings: Boolean = false
     var isOpen: Boolean = false
         private set
 
@@ -420,10 +429,30 @@ class PaletteController(
         get() = danmakuSupported && !danmakuGlUnavailable && !danmakuLoadFailed &&
             global.danmakuOn && danmakuWindowEmpty
 
+    /** T6: 1-line Android 11+ permission hint on Danmaku tab when local video lacks All Files Access. */
+    val showDanmakuStoragePermHint: Boolean
+        get() = !danmakuSupported && !danmakuGlUnavailable && localSidecarPermissionNeeded
+
+    /** T6: 1-line Android 11+ permission hint on Subtitle tab when local video has no external sidecars. */
+    val showSubtitleStoragePermHint: Boolean
+        get() = !subtitleGlUnavailable && localSidecarPermissionNeeded && subtitleTracks.none { it.isExternal }
+
     val canShowSubtitleMoreFooter: Boolean
         get() = activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
             subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
             !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
+
+    /** T6: whether the bottom storage permission hint footer is currently visible on the active tab/page. */
+    val activeStoragePermHintVisible: Boolean
+        get() = when (activeTab) {
+            XrShared.PALETTE_TAB_DANMAKU -> showDanmakuStoragePermHint
+            XrShared.PALETTE_TAB_SUBTITLE -> showSubtitleStoragePermHint && (subtitlePage == 1 || !canShowSubtitleMoreFooter)
+            else -> false
+        }
+
+    /** T6: clickable "去授权" action is ONLY enabled when `MANAGE_EXTERNAL_STORAGE` is declared in manifest. */
+    val canClickStoragePermAction: Boolean
+        get() = activeStoragePermHintVisible && canOpenAllFilesSettings
 
     /** Selected audio index: 0..N-1 in audioTracks (or -1 if empty). */
     val selectedAudioIndex: Int
@@ -845,6 +874,12 @@ class PaletteController(
         ) {
             return PaletteHover.SubtitleMoreFooter
         }
+        // T6: Android 11+ local sidecar All Files Access action button at y = 714..764 (ONLY when declared)
+        if (canClickStoragePermAction && py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1 &&
+            px >= STORAGE_PERM_BTN_X0 && px <= STORAGE_PERM_BTN_X1
+        ) {
+            return PaletteHover.StoragePermAction
+        }
         // Rows 0..3
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val rw = XrShared.PALETTE_ROW_W.toFloat()
@@ -981,6 +1016,18 @@ class PaletteController(
                 subtitlePage = 1
                 PaletteActionResult(
                     changed = true,
+                    hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                    clickSound = true,
+                )
+            } else {
+                PaletteActionResult()
+            }
+        }
+        PaletteHover.StoragePermAction -> {
+            if (canClickStoragePermAction) {
+                PaletteActionResult(
+                    changed = true,
+                    openAllFilesSettingsRequested = true,
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
                     clickSound = true,
                 )
@@ -1853,6 +1900,8 @@ class PaletteController(
         mixBool(danmakuSupported)
         mixBool(danmakuLoadFailed)
         mixBool(danmakuWindowEmpty)
+        mixBool(localSidecarPermissionNeeded)
+        mixBool(canOpenAllFilesSettings)
         mixBool(depthModelUnavailable)
         mixBool(danmakuGlUnavailable)
         mixBool(subtitleLoadFailed)
@@ -1876,6 +1925,7 @@ class PaletteController(
                 mixBool(hv.onRetry)
             }
             PaletteHover.SubtitleMoreFooter -> mixInt(4)
+            PaletteHover.StoragePermAction -> mixInt(5)
         }
 
         when (activeTab) {
@@ -2047,6 +2097,8 @@ class PaletteController(
         const val RETRY_BTN_W = 180f
         const val SUB_MORE_FOOTER_Y0 = 714f
         const val SUB_MORE_FOOTER_Y1 = 764f
+        const val STORAGE_PERM_BTN_X0 = 804f
+        const val STORAGE_PERM_BTN_X1 = 984f
 
         val TAB_X = floatArrayOf(
             XrShared.PALETTE_TAB0_X.toFloat(),
@@ -2114,6 +2166,7 @@ class PaletteController(
                 audioTrackChanged = a.audioTrackChanged || b.audioTrackChanged,
                 subtitleStyleChanged = a.subtitleStyleChanged || b.subtitleStyleChanged,
                 subtitleRetryRequested = a.subtitleRetryRequested || b.subtitleRetryRequested,
+                openAllFilesSettingsRequested = a.openAllFilesSettingsRequested || b.openAllFilesSettingsRequested,
                 hapticKind = if (b.hapticKind != XrShared.PALETTE_HAPTIC_NONE) b.hapticKind else a.hapticKind,
                 clickSound = a.clickSound || b.clickSound,
                 toastMessage = b.toastMessage ?: a.toastMessage,

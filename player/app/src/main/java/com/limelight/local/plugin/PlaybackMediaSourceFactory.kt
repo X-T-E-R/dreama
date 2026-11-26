@@ -1084,14 +1084,15 @@ internal class PlaybackMediaSourceFactory(
             is ResolvedStreamPlan.InlineMpd -> streamPlan.trustedOrigins
         }
 
-        val subtitlePlans = info.subtitles.mapNotNull { sub ->
+        val subtitlePlans = info.subtitles.mapIndexedNotNull { idx, sub ->
             val validatedSub = runCatching {
                 networkPolicy.validateResourceUrlPrecheck(sub.url)
             }.onFailure { err ->
                 LimeLog.warning(
-                    "depth3d: dropping invalid plugin subtitle track (id=${sub.id}, format=${sub.format}): ${err.javaClass.simpleName}",
+                    "depth3d: dropping invalid plugin subtitle track (idx=$idx, format=${sub.format}, " +
+                        "tag=${com.limelight.local.DiagnosticLogSanitizer.trackLogTag(sub.id)}): ${err.javaClass.simpleName}",
                 )
-            }.getOrNull() ?: return@mapNotNull null
+            }.getOrNull() ?: return@mapIndexedNotNull null
             val subOrigin = NetworkPolicy.originKey(validatedSub)
             // §11.2 + §11.3: ONLY inherit PlaybackInfo.headers when the subtitle shares
             // the same origin as the main stream; cross-origin subtitles receive ONLY
@@ -1180,28 +1181,40 @@ internal class PlaybackMediaSourceFactory(
             trustedOrigins = sub.trustedOrigins,
             totalTimeoutMs = SUBTITLE_FETCH_TIMEOUT_MS,
         ).use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Subtitle fetch failed (HTTP ${resp.code})")
-            }
-            val len = resp.body.contentLength()
-            if (len > maxBytes) {
-                throw IOException("Subtitle exceeds max byte limit ($maxBytes)")
-            }
-            val out = ByteArrayOutputStream(8192)
-            val buf = ByteArray(8192)
-            var total = 0L
-            resp.body.byteStream().use { stream ->
-                while (true) {
-                    val n = stream.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > maxBytes) {
-                        throw IOException("Subtitle exceeds max byte limit ($maxBytes)")
-                    }
-                    out.write(buf, 0, n)
+            val cancelToken = kotlinx.coroutines.currentCoroutineContext()[
+                com.limelight.local.subtitle.SidecarCancelElement,
+            ]?.token
+            val closeResp = java.io.Closeable { runCatching { resp.close() } }
+            cancelToken?.register(closeResp)
+            val cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                ?.invokeOnCompletion { runCatching { resp.close() } }
+            try {
+                if (!resp.isSuccessful) {
+                    throw IOException("Subtitle fetch failed (HTTP ${resp.code})")
                 }
+                val len = resp.body.contentLength()
+                if (len > maxBytes) {
+                    throw IOException("Subtitle exceeds max byte limit ($maxBytes)")
+                }
+                val out = ByteArrayOutputStream(8192)
+                val buf = ByteArray(8192)
+                var total = 0L
+                resp.body.byteStream().use { stream ->
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw IOException("Subtitle exceeds max byte limit ($maxBytes)")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                out.toByteArray()
+            } finally {
+                cancelToken?.unregister(closeResp)
+                cancelHandle?.dispose()
             }
-            out.toByteArray()
         }
     }
 

@@ -51,15 +51,18 @@ import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
 import com.limelight.local.stream.DepthStrength;
 import com.limelight.local.stream.PrefsStore;
+import com.limelight.local.subtitle.CancelableSidecarSubtitleStreamOpener;
 import com.limelight.local.subtitle.ExternalSubtitleDescriptor;
 import com.limelight.local.subtitle.LocalSubtitlePlaybackBridge;
 import com.limelight.local.subtitle.SubtitleDefaultLang;
 import com.limelight.local.subtitle.SubtitleSessionManager;
 import com.limelight.preferences.PreferenceConfiguration;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
@@ -72,6 +75,10 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Plays a video on MoonlightXR's virtual screen. The renderer hands out the
@@ -161,6 +168,8 @@ public class LocalPlayerXR extends Activity
     private volatile boolean depthModelUnavailableUi;
     private volatile boolean danmakuGlUnavailableUi;
     private volatile boolean subtitleGlUnavailableUi;
+    private volatile boolean localSidecarPermissionNeededUi;
+    private volatile boolean canOpenAllFilesSettingsUi;
     private volatile boolean paletteOpenUi;
     private volatile boolean danmakuSupportedUi;
     private volatile boolean danmakuOnUi = true;
@@ -179,7 +188,7 @@ public class LocalPlayerXR extends Activity
     private int lastPaletteTabOnWorker = -1;
     private Tracks latestTracks = Tracks.EMPTY;
     private long fallbackDurationMs;
-    private boolean refreshInFlight;
+    private PluginRefreshCoordinator refreshCoordinator;
     private boolean held;
     private long castId;
     private long startMs;
@@ -292,7 +301,7 @@ public class LocalPlayerXR extends Activity
                 });
         danmakuBridge = new LocalDanmakuPlaybackBridge(danmakuManager);
         subtitleManager = new SubtitleSessionManager(
-                this::openNonPluginSidecarSubtitle,
+                (CancelableSidecarSubtitleStreamOpener) this::openNonPluginSidecarSubtitle,
                 descriptors -> {
                     main.post(() -> {
                         latestExternalSubtitles = descriptors;
@@ -318,6 +327,7 @@ public class LocalPlayerXR extends Activity
                 },
                 videoUri -> LocalSidecarResolver.discoverSiblingSubtitles(this, videoUri));
         subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
+        refreshCoordinator = createPluginRefreshCoordinator();
         initPaletteForIntent(getIntent(), false);
 
         SubtitleDefaultLang prefSubLang = PaletteStore.readGlobal(
@@ -423,7 +433,17 @@ public class LocalPlayerXR extends Activity
         errored = false;
         errorReason = null;
         errorCanRetry = true;
-        refreshInFlight = false;
+        if (refreshCoordinator != null) {
+            refreshCoordinator.resetForNewItem();
+        }
+        localSidecarPermissionNeededUi = false;
+        canOpenAllFilesSettingsUi = false;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setLocalSidecarPermissionNeeded(false);
+                palette.setCanOpenAllFilesSettings(false);
+            }
+        });
         wantPlay = true;
         resetTrackSelectorForNewItem();
         latestExternalSubtitles = Collections.emptyList();
@@ -539,6 +559,21 @@ public class LocalPlayerXR extends Activity
         errorReason = null;
         errorCanRetry = true;
         wantPlay = true;
+        final boolean needStoragePerm = (castId == 0)
+                && LocalSidecarResolver.needsAllFilesAccessForLocalSidecars(this, uri);
+        final boolean canOpenAllFiles = LocalSidecarResolver.isManageExternalStorageDeclared(this);
+        localSidecarPermissionNeededUi = needStoragePerm;
+        canOpenAllFilesSettingsUi = canOpenAllFiles;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setLocalSidecarPermissionNeeded(needStoragePerm);
+                palette.setCanOpenAllFilesSettings(canOpenAllFiles);
+                XrRenderer xr = renderer;
+                if (xr != null) {
+                    redrawPaletteOnWorker(xr);
+                }
+            }
+        });
         resetTrackSelectorForNewItem();
         latestExternalSubtitles = Collections.emptyList();
         if (danmakuBridge != null) {
@@ -787,32 +822,76 @@ public class LocalPlayerXR extends Activity
         tickBar();
     }
 
-    private void triggerPluginRefresh(long resumePos, Integer httpCode, Throwable fallbackError) {
-        if (pluginSession == null || refreshInFlight) {
-            if (fallbackError != null) {
-                handlePlaybackFailure(fallbackError);
-            }
-            return;
-        }
-        final boolean proactive = (fallbackError == null);
-        refreshInFlight = true;
-        // S1: For proactive refresh while the old stream keeps playing, do NOT freeze danmaku
-        // or hide subtitles until onRefreshed right before setMediaSource().
-        if (!proactive) {
-            if (danmakuBridge != null) {
-                danmakuBridge.onPluginRefreshStarted();
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onPluginRefreshStarted();
-            }
-            notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
-        }
-        pluginSession.refreshAsync(resumePos, httpCode, new PluginPlayerSession.RefreshCallback() {
+    private boolean isRefreshInFlight() {
+        return refreshCoordinator != null && refreshCoordinator.isRefreshInFlight();
+    }
+
+    private PluginRefreshCoordinator createPluginRefreshCoordinator() {
+        return new PluginRefreshCoordinator(new PluginRefreshCoordinator.Host() {
             @Override
-            public void onRefreshed(LoadedPluginMedia media) {
-                refreshInFlight = false;
+            public boolean isDestroyedOrFinishing() {
+                return LocalPlayerXR.this.isDestroyedOrFinishing();
+            }
+
+            @Override
+            public boolean isReady() {
+                return ready;
+            }
+
+            @Override
+            public boolean isErrored() {
+                return errored;
+            }
+
+            @Override
+            public long currentPositionMs() {
+                return position();
+            }
+
+            @Override
+            public long computeResumePositionMs() {
+                return PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
+            }
+
+            @Override
+            public boolean shouldProactiveRefresh() {
+                return pluginSession != null && pluginSession.shouldProactiveRefresh();
+            }
+
+            @Override
+            public boolean canAttemptReactiveRefresh(Integer httpCode) {
+                return pluginSession != null && pluginSession.canAttemptAutoRefresh(httpCode);
+            }
+
+            @Override
+            public void requestRefreshAsync(
+                    long resumePosMs, Integer httpCode, PluginPlayerSession.RefreshCallback callback) {
+                if (pluginSession != null) {
+                    pluginSession.refreshAsync(resumePosMs, httpCode, callback);
+                } else {
+                    callback.onNoRefreshNeeded();
+                }
+            }
+
+            @Override
+            public void onBridgesRefreshStarted() {
+                if (danmakuBridge != null) {
+                    danmakuBridge.onPluginRefreshStarted();
+                }
+                if (subtitleBridge != null) {
+                    subtitleBridge.onPluginRefreshStarted();
+                }
+            }
+
+            @Override
+            public void showRefreshingNotice() {
+                notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
+            }
+
+            @Override
+            public void onRefreshedMediaReady(LoadedPluginMedia media, long effectiveStartMs) {
                 ExoPlayer p = player;
-                if (p == null || isDestroyedOrFinishing()) {
+                if (p == null || LocalPlayerXR.this.isDestroyedOrFinishing()) {
                     return;
                 }
                 if (media.getDurationMs() != null && media.getDurationMs() > 0L) {
@@ -821,16 +900,7 @@ public class LocalPlayerXR extends Activity
                 errored = false;
                 errorReason = null;
                 ready = false;
-                startMs = media.getResumePositionMs();
-                if (proactive) {
-                    if (danmakuBridge != null) {
-                        danmakuBridge.onPluginRefreshStarted();
-                    }
-                    if (subtitleBridge != null) {
-                        subtitleBridge.onPluginRefreshStarted();
-                    }
-                    notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
-                }
+                startMs = effectiveStartMs;
                 SubtitleSessionManager sm = subtitleManager;
                 if (sm != null) {
                     sm.bindPluginExternalSubtitles(media.getExternalSubtitles(), true);
@@ -841,34 +911,8 @@ public class LocalPlayerXR extends Activity
             }
 
             @Override
-            public void onNoRefreshNeeded() {
-                refreshInFlight = false;
-                if (fallbackError != null && !isDestroyedOrFinishing()) {
-                    handlePlaybackFailure(fallbackError);
-                    return;
-                }
-                // S1: Re-arm both bridges cleanly if either was parked in refreshInFlight
-                ExoPlayer p = player;
-                if (p != null && ready && !errored && !isDestroyedOrFinishing()) {
-                    long pos = position();
-                    boolean isPlaying = playing();
-                    float spd = p.getPlaybackParameters().speed;
-                    if (danmakuBridge != null && (danmakuBridge.isRefreshing() || !danmakuBridge.isReady())) {
-                        danmakuBridge.onPlayerReady(pos, isPlaying, spd);
-                    }
-                    if (subtitleBridge != null && (subtitleBridge.isRefreshing() || !subtitleBridge.isReady())) {
-                        subtitleBridge.onPlayerReady(pos, isPlaying, spd);
-                    }
-                }
-            }
-
-            @Override
-            public void onFailed(Throwable error) {
-                refreshInFlight = false;
-                if (!isDestroyedOrFinishing()) {
-                    LimeLog.warning("depth3d: plugin refresh failed: " + error.getClass().getSimpleName());
-                    handlePlaybackFailure(error);
-                }
+            public void onReactiveFailure(Throwable error) {
+                handlePlaybackFailure(error);
             }
         });
     }
@@ -977,7 +1021,7 @@ public class LocalPlayerXR extends Activity
             }
             if (isPlaying) {
                 pluginSession.reportStartAsync(position(), duration());
-            } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !refreshInFlight) {
+            } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !isRefreshInFlight()) {
                 pluginSession.reportPauseAsync(position(), duration());
             }
         }
@@ -1034,10 +1078,7 @@ public class LocalPlayerXR extends Activity
             }
             if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
                 Integer httpCode = PluginPlayerSession.extractHttpStatusCode(e);
-                long resumePos = PluginPlayerLaunch.computeRetryPositionMs(curPos, lastKnownPositionMs, startMs);
-                if (!refreshInFlight && pluginSession.canAttemptAutoRefresh(httpCode)) {
-                    LimeLog.info("depth3d: refreshing plugin stream after HTTP " + httpCode);
-                    triggerPluginRefresh(resumePos, httpCode, e);
+                if (refreshCoordinator != null && refreshCoordinator.tryTriggerReactiveRefresh(httpCode, e)) {
                     return;
                 }
                 LimeLog.warning("depth3d: plugin playback error: " + e.getErrorCodeName());
@@ -1470,7 +1511,7 @@ public class LocalPlayerXR extends Activity
         }
         report();
         boolean on = playing();
-        if (ready && !errored && !refreshInFlight) {
+        if (ready && !errored && !isRefreshInFlight()) {
             long curPos = position();
             if (curPos > 0) {
                 lastKnownPositionMs = curPos;
@@ -1487,10 +1528,8 @@ public class LocalPlayerXR extends Activity
                     p.getPlaybackParameters().speed);
         }
         if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null && ready && !errored) {
-            if (!refreshInFlight && pluginSession.shouldProactiveRefresh()) {
-                LimeLog.info("depth3d: proactively refreshing expiring plugin stream");
-                long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
-                triggerPluginRefresh(resumePos, null, null);
+            if (refreshCoordinator != null) {
+                refreshCoordinator.maybeTriggerProactiveRefresh();
             }
             if (on) {
                 pluginSession.reportPeriodicIfDueAsync(position(), duration());
@@ -1815,6 +1854,15 @@ public class LocalPlayerXR extends Activity
                 sm.retryActiveExternalTrack();
             }
         }
+        if (res.getOpenAllFilesSettingsRequested()) {
+            main.post(() -> {
+                try {
+                    startActivity(LocalSidecarResolver.createAllFilesAccessIntent(this));
+                } catch (Exception e) {
+                    LimeLog.warning("depth3d: unable to open all-files access settings: " + e.getClass().getSimpleName());
+                }
+            });
+        }
         int curTab = palette.getActiveTab();
         boolean tabOrOpenChanged = (wasOpen != paletteOpenUi) || (curTab != lastPaletteTabOnWorker);
         lastPaletteTabOnWorker = curTab;
@@ -2023,7 +2071,10 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_sub_unsupported_generic_reason),
                 getString(R.string.vr_palette_sub_gl_unavailable_reason),
                 getString(R.string.vr_subtitle_unavailable_toast),
-                getString(R.string.vr_palette_danmaku_empty_notice));
+                getString(R.string.vr_palette_danmaku_empty_notice),
+                getString(R.string.vr_palette_sub_storage_perm_hint),
+                getString(R.string.vr_palette_danmaku_storage_perm_hint),
+                getString(R.string.vr_palette_action_open_storage_perm));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -2085,6 +2136,8 @@ public class LocalPlayerXR extends Activity
                     global, video, strings, cylOk, danmakuSupported, false,
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
             palette.setSubtitleGlUnavailable(subtitleGlUnavailableUi);
+            palette.setLocalSidecarPermissionNeeded(localSidecarPermissionNeededUi);
+            palette.setCanOpenAllFilesSettings(canOpenAllFilesSettingsUi);
             if (paletteRenderer != null) {
                 paletteRenderer.invalidate();
             }
@@ -2120,13 +2173,43 @@ public class LocalPlayerXR extends Activity
         return scheme + "://" + host + ":" + port;
     }
 
+    private static boolean isSameHostHttpToHttpsUpgrade(URL from, URL to) {
+        if (from == null || to == null) return false;
+        String s1 = from.getProtocol() != null ? from.getProtocol().toLowerCase(Locale.US) : "";
+        String s2 = to.getProtocol() != null ? to.getProtocol().toLowerCase(Locale.US) : "";
+        if (!"http".equals(s1) || !"https".equals(s2)) return false;
+        String h1 = from.getHost() != null ? from.getHost().toLowerCase(Locale.US) : "";
+        String h2 = to.getHost() != null ? to.getHost().toLowerCase(Locale.US) : "";
+        return !h1.isEmpty() && h1.equals(h2);
+    }
+
     /**
-     * Manual same-origin HTTP redirect fetcher strictly for audited non-plugin WebDAV sidecars (S9).
-     * Disables automatic redirects so Authorization headers are NEVER forwarded cross-origin.
+     * Manual HTTP redirect fetcher strictly for audited non-plugin WebDAV sidecars (S9 / T1 / T2):
+     * - Follows up to 5 `http`/`https` redirects.
+     * - Preserves request headers on same-origin redirects AND same-host `http -> https` upgrades.
+     * - Follows cross-origin redirects (e.g. Alist WebDAV 302 -> cloud direct link) with a fresh
+     *   request carrying NONE of the original headers (and never re-attaches them on later hops).
+     * - Registers `conn::disconnect` on `cancelToken` so coroutine cancellation or total deadline
+     *   immediately tears down blocked connect, header, and body socket reads.
      */
-    public static InputStream openSameOriginSidecarStream(
-            String rawUrl, Map<String, String> reqHeaders, int connectTimeoutMs, int readTimeoutMs)
-            throws java.io.IOException {
+    public static InputStream openSidecarHttpStream(
+            String rawUrl,
+            Map<String, String> reqHeaders,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            SidecarCancelToken cancelToken) throws java.io.IOException {
+        return openSidecarHttpStream(
+                rawUrl, reqHeaders, connectTimeoutMs, readTimeoutMs, cancelToken, null, null);
+    }
+
+    public static InputStream openSidecarHttpStream(
+            String rawUrl,
+            Map<String, String> reqHeaders,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            SidecarCancelToken cancelToken,
+            SSLSocketFactory testSslFactory,
+            HostnameVerifier testHostnameVerifier) throws java.io.IOException {
         if (rawUrl == null || rawUrl.isEmpty()) {
             return null;
         }
@@ -2136,46 +2219,111 @@ public class LocalPlayerXR extends Activity
         } catch (Exception e) {
             return null;
         }
-        String initialOrigin = httpOriginKey(currentUrl);
-        if (initialOrigin == null) {
+        if (httpOriginKey(currentUrl) == null) {
             return null;
         }
+        boolean forwardHeaders = reqHeaders != null && !reqHeaders.isEmpty();
         for (int hop = 0; hop <= SIDECAR_MAX_REDIRECTS; hop++) {
-            String hopOrigin = httpOriginKey(currentUrl);
-            if (!initialOrigin.equals(hopOrigin)) {
-                LimeLog.warning("depth3d: blocked cross-origin sidecar request");
+            if (cancelToken != null && cancelToken.isCancelled()) {
+                throw new InterruptedIOException("Sidecar request cancelled");
+            }
+            if (httpOriginKey(currentUrl) == null) {
                 return null;
             }
             HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
+            if (conn instanceof HttpsURLConnection) {
+                if (testSslFactory != null) {
+                    ((HttpsURLConnection) conn).setSSLSocketFactory(testSslFactory);
+                }
+                if (testHostnameVerifier != null) {
+                    ((HttpsURLConnection) conn).setHostnameVerifier(testHostnameVerifier);
+                }
+            }
             conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(readTimeoutMs);
             conn.setInstanceFollowRedirects(false);
-            if (reqHeaders != null) {
+            if (forwardHeaders) {
                 for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
                     conn.setRequestProperty(e.getKey(), e.getValue());
                 }
+            }
+            final Closeable disconnectHandle = conn::disconnect;
+            if (cancelToken != null) {
+                cancelToken.register(disconnectHandle);
             }
             int code;
             try {
                 code = conn.getResponseCode();
             } catch (java.io.IOException ioe) {
+                if (cancelToken != null) {
+                    cancelToken.unregister(disconnectHandle);
+                }
                 conn.disconnect();
                 throw ioe;
             }
             if (code >= 200 && code < 300) {
-                return new java.io.FilterInputStream(conn.getInputStream()) {
+                final InputStream rawStream;
+                try {
+                    rawStream = conn.getInputStream();
+                } catch (java.io.IOException ioe) {
+                    if (cancelToken != null) {
+                        cancelToken.unregister(disconnectHandle);
+                    }
+                    conn.disconnect();
+                    throw ioe;
+                }
+                final class CancelableSidecarInputStream extends java.io.FilterInputStream
+                        implements CancelTokenManagedStream {
+                    CancelableSidecarInputStream(InputStream in) {
+                        super(in);
+                    }
+
+                    @Override
+                    public int read() throws java.io.IOException {
+                        if (cancelToken != null && cancelToken.isCancelled()) {
+                            throw new InterruptedIOException("Sidecar stream cancelled");
+                        }
+                        int b = super.read();
+                        if (cancelToken != null && cancelToken.isCancelled()) {
+                            throw new InterruptedIOException("Sidecar stream cancelled");
+                        }
+                        return b;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws java.io.IOException {
+                        if (cancelToken != null && cancelToken.isCancelled()) {
+                            throw new InterruptedIOException("Sidecar stream cancelled");
+                        }
+                        int n = super.read(b, off, len);
+                        if (cancelToken != null && cancelToken.isCancelled()) {
+                            throw new InterruptedIOException("Sidecar stream cancelled");
+                        }
+                        return n;
+                    }
+
                     @Override
                     public void close() throws java.io.IOException {
+                        if (cancelToken != null) {
+                            cancelToken.unregister(disconnectHandle);
+                        }
+                        // T1: disconnect BEFORE super.close() so HttpURLConnection's KeepAliveStream
+                        // NEVER blocks draining remaining slow-drip/oversized body bytes on abort!
+                        conn.disconnect();
                         try {
                             super.close();
-                        } finally {
-                            conn.disconnect();
+                        } catch (java.io.IOException ignored) {
+                            // Underlying socket was already disconnected above
                         }
                     }
-                };
+                }
+                return new CancelableSidecarInputStream(rawStream);
             }
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String location = conn.getHeaderField("Location");
+                if (cancelToken != null) {
+                    cancelToken.unregister(disconnectHandle);
+                }
                 conn.disconnect();
                 if (location == null || location.isEmpty()) {
                     return null;
@@ -2186,12 +2334,23 @@ public class LocalPlayerXR extends Activity
                 } catch (Exception e) {
                     return null;
                 }
-                if (!initialOrigin.equals(httpOriginKey(nextUrl))) {
-                    LimeLog.warning("depth3d: blocked cross-origin sidecar redirect (HTTP " + code + ")");
+                String nextOrigin = httpOriginKey(nextUrl);
+                if (nextOrigin == null) {
+                    LimeLog.warning("depth3d: blocked non-http sidecar redirect (HTTP " + code + ")");
                     return null;
+                }
+                boolean keepHeaders = nextOrigin.equals(httpOriginKey(currentUrl))
+                        || isSameHostHttpToHttpsUpgrade(currentUrl, nextUrl);
+                if (forwardHeaders && !keepHeaders) {
+                    // T2: cross-origin redirect (or HTTPS->HTTP downgrade) continues with a fresh
+                    // request carrying NONE of the original headers.
+                    forwardHeaders = false;
                 }
                 currentUrl = nextUrl;
                 continue;
+            }
+            if (cancelToken != null) {
+                cancelToken.unregister(disconnectHandle);
             }
             conn.disconnect();
             return null;
@@ -2217,7 +2376,7 @@ public class LocalPlayerXR extends Activity
                 return getContentResolver().openInputStream(parsed);
             }
             if ("http".equals(targetScheme) || "https".equals(targetScheme)) {
-                return openSameOriginSidecarStream(xmlUrl, reqHeaders, 3000, 4000);
+                return openSidecarHttpStream(xmlUrl, reqHeaders, 3000, 4000, null);
             }
         } catch (Exception e) {
             LimeLog.info("depth3d: sidecar danmaku XML unavailable (" + e.getClass().getSimpleName() + ")");
@@ -2229,9 +2388,10 @@ public class LocalPlayerXR extends Activity
      * Opens a local or WebDAV sidecar subtitle stream strictly for non-plugin sources
      * (guarded via [PluginHostGuards.isPluginSource] so plugin subtitles ALWAYS stay inside
      * [PlaybackMediaSourceFactory.fetchSubtitleBytes] + [NetworkPolicy], and enforcing
-     * same-origin-only redirects via [openSameOriginSidecarStream] per S9).
+     * origin-scoped header stripping + cancelable sockets via [openSidecarHttpStream] per T1/T2).
      */
-    private InputStream openNonPluginSidecarSubtitle(Uri videoUri, String subUrl, Map<String, String> reqHeaders) {
+    private InputStream openNonPluginSidecarSubtitle(
+            Uri videoUri, String subUrl, Map<String, String> reqHeaders, SidecarCancelToken cancelToken) {
         if (PluginHostGuards.isPluginSource(sourceKind) || videoUri == null || subUrl == null) {
             return null;
         }
@@ -2248,10 +2408,12 @@ public class LocalPlayerXR extends Activity
                 return getContentResolver().openInputStream(parsed);
             }
             if ("http".equals(targetScheme) || "https".equals(targetScheme)) {
-                return openSameOriginSidecarStream(subUrl, reqHeaders, 3000, 5000);
+                return openSidecarHttpStream(subUrl, reqHeaders, 3000, 5000, cancelToken);
             }
         } catch (Exception e) {
-            LimeLog.info("depth3d: sidecar subtitle unavailable (" + e.getClass().getSimpleName() + ")");
+            if (cancelToken == null || !cancelToken.isCancelled()) {
+                LimeLog.info("depth3d: sidecar subtitle unavailable (" + e.getClass().getSimpleName() + ")");
+            }
         }
         return null;
     }

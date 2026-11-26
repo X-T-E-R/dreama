@@ -319,6 +319,9 @@ class PaletteRenderer {
         if (!c.danmakuSupported) {
             drawInfoRow(0, s.danmakuUnsupportedTitle, primary = true)
             drawInfoRow(1, s.danmakuUnsupportedSub, primary = false)
+            if (c.showDanmakuStoragePermHint) {
+                drawStoragePermFooterStrip(c, s.danmakuStoragePermHint)
+            }
             return
         }
         if (c.danmakuGlUnavailable) {
@@ -426,6 +429,8 @@ class PaletteRenderer {
 
             if (c.canShowSubtitleMoreFooter) {
                 drawSubtitlePosRowWithMoreFooter(c)
+            } else if (c.showSubtitleStoragePermHint) {
+                drawSubtitlePosRowWithStoragePermFooter(c, subStyleEnabled)
             } else {
                 drawSliderRow(
                     c, 3, s.rowSubPos,
@@ -456,7 +461,11 @@ class PaletteRenderer {
                 enabled = true,
             )
             drawFloatRow(c, 2, s.rowSubDepth)
-            drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            if (c.showSubtitleStoragePermHint) {
+                drawNavRowWithStoragePermFooter(c, 3, s.danmakuBack, forward = false, enabled = true, hintText = s.subStoragePermHint)
+            } else {
+                drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            }
         }
     }
 
@@ -523,6 +532,117 @@ class PaletteRenderer {
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = if (footerHot) COLOR_TEXT else COLOR_TEXT2
         canvas.drawText("${c.strings.subtitleMore}  ›", width * 0.5f, 748f, textPaint)
+    }
+
+    /** Compact Row 3 (Position) + 1-line Android 11+ local sidecar permission hint strip (T6). */
+    private fun drawSubtitlePosRowWithStoragePermFooter(c: PaletteController, enabled: Boolean) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H).toFloat() // 600
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val rowTop = ry + 6f
+        val rowBot = ry + 106f
+        val rowMid = (rowTop + rowBot) * 0.5f
+        val hovered = enabled && rowHover(c, 3) != null
+        if (hovered) {
+            paint.style = Paint.Style.FILL
+            paint.color = COLOR_ROW_HOVER
+            rect.set(rx, rowTop, rx + rw, rowBot)
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+        }
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 32f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = if (enabled) (if (hovered) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
+        canvas.drawText(c.strings.rowSubPos, rx + XrShared.PALETTE_LABEL_OFFSET_X, rowMid + 11f, textPaint)
+
+        val progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 0, 3)
+        val onDetent = kotlin.math.abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.1f
+        val trackX = rx + XrShared.PALETTE_SLIDER_OFFSET_X
+        val trackW = XrShared.PALETTE_SLIDER_W.toFloat()
+        drawSliderTrack(trackX, rowMid, trackW, progress.coerceIn(0f, 1f), null, enabled = enabled, hovered = hovered)
+
+        textPaint.typeface = if (enabled && onDetent) boldTypeface else regularTypeface
+        textPaint.textSize = 30f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = when {
+            !enabled -> COLOR_DISABLED
+            onDetent -> COLOR_AMBER
+            else -> COLOR_TEXT
+        }
+        val valueText = c.formatSubPosValue()
+        val display = if (hovered) "‹ $valueText ›" else valueText
+        canvas.drawText(display, rx + XrShared.PALETTE_CTRL_OFFSET_X, rowMid + 11f, textPaint)
+        drawStoragePermFooterStrip(c, c.strings.subStoragePermHint)
+    }
+
+    private fun drawNavRowWithStoragePermFooter(
+        c: PaletteController,
+        row: Int,
+        text: String,
+        forward: Boolean,
+        enabled: Boolean,
+        hintText: String,
+    ) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val hot = enabled && rowHover(c, row) != null
+        val pillY = ry + 14f
+        val pillH = 76f
+
+        paint.style = Paint.Style.FILL
+        paint.color = when {
+            !enabled -> COLOR_CHIP_DISABLED_BG
+            hot -> COLOR_CHIP_HOVER_BG
+            else -> COLOR_CHIP_BG
+        }
+        rect.set(rx + 12f, pillY, rx + rw - 12f, pillY + pillH)
+        canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 30f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = if (enabled) (if (hot) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
+        val display = if (forward) "$text  ›" else "‹  $text"
+        canvas.drawText(display, rx + 40f, pillY + pillH * 0.5f + 10f, textPaint)
+        drawStoragePermFooterStrip(c, hintText)
+    }
+
+    /** 1-line Android 11+ local sidecar permission hint strip + conditional "去授权" pill (T6). */
+    private fun drawStoragePermFooterStrip(c: PaletteController, hintText: String) {
+        paint.style = Paint.Style.FILL
+        paint.color = COLOR_DIVIDER
+        canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
+
+        if (c.canOpenAllFilesSettings) {
+            val btnX0 = PaletteController.STORAGE_PERM_BTN_X0
+            val btnX1 = PaletteController.STORAGE_PERM_BTN_X1
+            val btnY0 = 718f
+            val btnY1 = 760f
+            val hot = c.hover is PaletteHover.StoragePermAction
+            paint.style = Paint.Style.FILL
+            paint.color = if (hot) COLOR_TEXT else COLOR_AMBER
+            rect.set(btnX0, btnY0, btnX1, btnY1)
+            canvas.drawRoundRect(rect, 14f, 14f, paint)
+
+            textPaint.typeface = boldTypeface
+            textPaint.textSize = 24f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = COLOR_ON_AMBER
+            canvas.drawText(c.strings.actionOpenStoragePerm, (btnX0 + btnX1) * 0.5f, 747f, textPaint)
+
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 25f
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.color = COLOR_TEXT3
+            canvas.drawText(ellipsize(hintText, btnX0 - 56f), 40f, 748f, textPaint)
+        } else {
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 25f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = COLOR_TEXT3
+            canvas.drawText(ellipsize(hintText, width - 72f), width * 0.5f, 748f, textPaint)
+        }
     }
 
     private fun drawSubtitleFailedRow(c: PaletteController, row: Int) {

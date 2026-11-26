@@ -2,33 +2,131 @@ package com.limelight.local
 
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import com.limelight.LimeLog
+import com.limelight.local.plugin.PluginLogger
+import java.io.Closeable
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
- * Shared diagnostic log sanitizer ensuring zero URLs, cookies, or auth tokens ever enter LimeLog (D1).
+ * Thread-safe cancellation token bridging coroutine cancellation / wall-clock deadlines to
+ * blocking network handles (`HttpURLConnection.disconnect()` and `InputStream.close()`) so
+ * stalled probes and slow-drip body reads abort immediately (T1).
+ */
+class SidecarCancelToken {
+    private val lock = Any()
+    private var cancelled = false
+    private val handles = ArrayList<Closeable>(2)
+
+    val isCancelled: Boolean
+        get() = synchronized(lock) { cancelled }
+
+    fun register(handle: Closeable) {
+        val closeNow: Boolean
+        synchronized(lock) {
+            closeNow = cancelled
+            if (!closeNow) {
+                handles.add(handle)
+            }
+        }
+        if (closeNow) {
+            runCatching { handle.close() }
+        }
+    }
+
+    fun unregister(handle: Closeable) {
+        synchronized(lock) { handles.remove(handle) }
+    }
+
+    fun cancel() {
+        val toClose: List<Closeable>
+        synchronized(lock) {
+            if (cancelled) return
+            cancelled = true
+            toClose = handles.toList()
+            handles.clear()
+        }
+        for (h in toClose) {
+            runCatching { h.close() }
+        }
+    }
+}
+
+/**
+ * Marker interface for an [java.io.InputStream] whose underlying transport socket is already
+ * wired to a [SidecarCancelToken] (e.g. via `HttpURLConnection.disconnect()`), so the token
+ * tears down the connection without contending on synchronized stream locks.
+ */
+interface CancelTokenManagedStream
+
+/**
+ * Shared diagnostic log sanitizer ensuring zero URLs (with or without scheme), cookies, auth
+ * headers, query secrets, or raw plugin track IDs ever enter LimeLog (N1 / D1).
  */
 object DiagnosticLogSanitizer {
-    private val URL_RE = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
-    private val SECRET_KV_RE = Regex(
-        """(?i)\b(token|cookie|set-cookie|authorization|auth|apikey|api_key|key|sig|signature|sess|session|password|secret)\s*[=:]\s*\S+""",
+    // 1. Redact everything after Cookie / Set-Cookie / Authorization to end of line
+    private val HEADER_LINE_SECRET_RE = Regex(
+        """(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie|authorization)\s*[:=][^\r\n]*""",
+    )
+    // 2. Strip full http(s) URLs
+    private val FULL_URL_RE = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+    // 3. Strip scheme-less host/path URLs (e.g. api.bilibili.com/x/v2/dm?access_key=...)
+    private val SCHEMELESS_URL_RE = Regex(
+        """(?i)(?<![A-Za-z0-9@._-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d{1,5})?/[^\s"'<>]*""",
+    )
+    // 4. Redact query/semicolon secret params regardless of underscore prefix/suffix
+    private val QUERY_SECRET_RE = Regex(
+        """(?i)([?&;]\w*(?:key|token|sig|sign|sess|jct|csrf|auth|pass|secret|pwd|cookie)\w*=)[^&#;\s"'<>]+""",
+    )
+    // 5. Redact remaining standalone secret key=value / key: value tokens (including Bearer/Basic)
+    private val KV_SECRET_RE = Regex(
+        """(?i)(?<![A-Za-z0-9])([\w-]*(?:key|token|sig|sign|sess|jct|csrf|auth|pass|secret|pwd|cookie)[\w-]*\s*[:=]\s*(?:(?:bearer|basic)\s+)?)[^\s&;,"'\r\n]+""",
     )
     private val WS_RE = Regex("""[\r\n\t]+""")
 
     @JvmStatic
     @JvmOverloads
-    fun sanitizeMessageHead(raw: String?, maxLen: Int = 80): String {
+    fun sanitizeMessageHead(
+        raw: String?,
+        maxLen: Int = 80,
+        knownSecrets: Collection<String> = emptyList(),
+    ): String {
         if (raw.isNullOrBlank()) return ""
-        val noUrls = URL_RE.replace(raw, "<url>")
-        val noSecrets = SECRET_KV_RE.replace(noUrls, "$1=<redacted>")
-        val collapsed = WS_RE.replace(noSecrets, " ").trim()
+        var out = PluginLogger.redact(raw, knownSecrets)
+        out = HEADER_LINE_SECRET_RE.replace(out, "$1=<redacted>")
+        out = FULL_URL_RE.replace(out, "<url>")
+        out = SCHEMELESS_URL_RE.replace(out, "<url>")
+        out = QUERY_SECRET_RE.replace(out, "$1<redacted>")
+        out = KV_SECRET_RE.replace(out, "$1<redacted>")
+        val collapsed = WS_RE.replace(out, " ").trim()
         return if (collapsed.length <= maxLen) collapsed else collapsed.substring(0, maxLen) + "..."
     }
+
+    /**
+     * Produces a safe, deterministic short hash tag for a subtitle track ID so plugin-provided
+     * IDs (which might embed URLs, paths, or tokens) are never logged verbatim (N1).
+     */
+    @JvmStatic
+    fun trackLogTag(trackId: String?): String {
+        if (trackId.isNullOrBlank()) return "off"
+        val digest = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(10).append('#')
+        for (i in 0 until 4) {
+            val b = digest[i].toInt() and 0xFF
+            sb.append(HEX_CHARS[b ushr 4]).append(HEX_CHARS[b and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    private const val HEX_CHARS = "0123456789abcdef"
 }
 
 /** One discovered local sibling subtitle or danmaku file. */
@@ -259,5 +357,52 @@ object LocalSidecarResolver {
             }
         }
         return out.sortedBy { it.displayName.lowercase(Locale.US) }
+    }
+
+    /**
+     * Returns true when a local (`file://` or `content://`) video on Android 11+ (API 30+)
+     * lacks `Environment.isExternalStorageManager()`, meaning Scoped Storage may hide non-media
+     * sibling `.srt`/`.ass`/`.ssa`/`.vtt`/`.xml` files created by other apps (T6).
+     */
+    @JvmStatic
+    fun needsAllFilesAccessForLocalSidecars(context: Context, videoUri: Uri?): Boolean {
+        if (videoUri == null) return false
+        val scheme = videoUri.scheme?.lowercase(Locale.US).orEmpty()
+        if (scheme != "file" && scheme != "content") return false
+        if (Build.VERSION.SDK_INT < 30) return false
+        return runCatching { !Environment.isExternalStorageManager() }.getOrDefault(false)
+    }
+
+    /**
+     * Checks whether `android.permission.MANAGE_EXTERNAL_STORAGE` is declared in this build's
+     * `AndroidManifest.xml` so the Palette only offers the system grant button when the manifest
+     * actually supports it (T6).
+     */
+    @JvmStatic
+    fun isManageExternalStorageDeclared(context: Context): Boolean {
+        return runCatching {
+            val info = context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_PERMISSIONS,
+            )
+            info.requestedPermissions?.any {
+                it == android.Manifest.permission.MANAGE_EXTERNAL_STORAGE
+            } == true
+        }.getOrDefault(false)
+    }
+
+    /** Builds the system settings Intent to grant All Files Access for this app (T6). */
+    @JvmStatic
+    fun createAllFilesAccessIntent(context: Context): Intent {
+        val intent = if (Build.VERSION.SDK_INT >= 30) {
+            Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            )
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return intent
     }
 }

@@ -125,11 +125,24 @@ data class StyledSubtitleLine(
     fun isBlank(): Boolean = spans.all { it.text.isBlank() }
 }
 
+/** Semantic priority category for parsed subtitle cues (N2). */
+enum class SubtitleCueCategory(val priority: Int) {
+    /** Standard dialogue (highest display priority). */
+    DIALOGUE(0),
+    /** Top-aligned dialogue (`\an7–9`, `\a5–7`, or top-aligned style without sign typesetting). */
+    TOP(1),
+    /** Positioned dialogue (`\pos` in dominant dialogue style without sign typesetting). */
+    POSITIONED(2),
+    /** Typeset sign / moving title / karaoke FX (filtered out of bottom subtitle band). */
+    SIGN(3),
+}
+
 /** Parsed timed subtitle cue from SRT, WebVTT, ASS/SSA, or plugin JSON. */
 data class SubtitleCue(
     val startMs: Long,
     val endMs: Long,
     val lines: List<StyledSubtitleLine>,
+    val category: SubtitleCueCategory = SubtitleCueCategory.DIALOGUE,
 ) {
     val plainText: String
         get() = lines.joinToString("\n") { it.plainText }
@@ -177,6 +190,26 @@ data class EmbeddedCueSnapshot(
 ) {
     val isEmpty: Boolean get() = lines.isEmpty() && bitmaps.isEmpty()
     val isBitmap: Boolean get() = bitmaps.isNotEmpty()
+
+    /**
+     * Converts any non-ARGB_8888 or mutable cue bitmaps to immutable software ARGB_8888 copies on
+     * the subtitle worker thread so `onEmbeddedCues` NEVER allocates or copies on the main thread (T5).
+     */
+    fun ensureWorkerSafeBitmaps(): EmbeddedCueSnapshot {
+        if (bitmaps.isEmpty()) return this
+        val safe = ArrayList<BitmapCueObject>(bitmaps.size)
+        for (obj in bitmaps) {
+            val bmp = obj.bitmap
+            if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) continue
+            val resolved = if (bmp.config != Bitmap.Config.ARGB_8888 || bmp.isMutable) {
+                runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: bmp
+            } else {
+                bmp
+            }
+            safe.add(if (resolved === bmp) obj else obj.copy(bitmap = resolved))
+        }
+        return copy(bitmaps = safe)
+    }
 }
 
 /**
@@ -368,17 +401,26 @@ object SubtitleTextLayout {
         return res
     }
 
-    /** Converts Media3 embedded [Cue] list into an immutable [EmbeddedCueSnapshot]. */
+    /**
+     * Converts Media3 embedded [Cue] list into an [EmbeddedCueSnapshot].
+     * T5: defaults `copyBitmaps = false` so calling from ExoPlayer's main-thread `onCues` does zero
+     * `Bitmap.copy()` allocations; the worker thread calls [EmbeddedCueSnapshot.ensureWorkerSafeBitmaps].
+     */
     @JvmStatic
-    fun fromMedia3Cues(cues: List<Cue>): EmbeddedCueSnapshot {
+    @JvmOverloads
+    fun fromMedia3Cues(cues: List<Cue>, copyBitmaps: Boolean = false): EmbeddedCueSnapshot {
         if (cues.isEmpty()) return EmbeddedCueSnapshot()
         // Collect ALL bitmap objects of a graphic subtitle cue (PGS / VobSub / DVB) preserving
-        // their normalized video-frame size and relative position fractions (M1).
+        // their normalized video-frame size and relative position fractions (M1 / T5).
         val bmpObjects = ArrayList<BitmapCueObject>()
         for (cue in cues) {
             val bmp = cue.bitmap
             if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                val copy = runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: bmp
+                val targetBmp = if (copyBitmaps) {
+                    runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: bmp
+                } else {
+                    bmp
+                }
                 val wFrac = if (cue.size != Cue.DIMEN_UNSET && cue.size > 0f && cue.size.isFinite()) cue.size else -1f
                 val hFrac = if (cue.bitmapHeight != Cue.DIMEN_UNSET && cue.bitmapHeight > 0f && cue.bitmapHeight.isFinite()) {
                     cue.bitmapHeight
@@ -397,7 +439,7 @@ object SubtitleTextLayout {
                 val lineAnchor = if (cue.lineAnchor != Cue.TYPE_UNSET) cue.lineAnchor else Cue.ANCHOR_TYPE_START
                 bmpObjects.add(
                     BitmapCueObject(
-                        bitmap = copy,
+                        bitmap = targetBmp,
                         widthFraction = wFrac,
                         heightFraction = hFrac,
                         positionFraction = posFrac,
