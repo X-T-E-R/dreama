@@ -25,7 +25,7 @@ PAGES = [
     ('settings', '设置', pages.settings, [('default', '播放与 3D'), ('screen', '屏幕与环境'), ('about', '关于')]),
     ('vr-player', 'VR 播放中', vr.vr_page, [('menu', '快捷菜单（旧）'), ('bar', '控制条'), ('paused', '暂停'), ('toast', '提示'), ('next', '下一集'), ('cast', '投屏请求'), ('buffer', '缓冲'), ('clean', '沉浸'), ('measure', '尺寸标注')]),
     ('vr-palette', 'VR 调色板与弹幕', palette.palette_page, [(s, l) for s, l, _ in palette.STATES]),
-    ('vr-dmzone', '弹幕区（离屏弹幕）', dmzone.dmzone_page, [(s, l) for s, l, _ in dmzone.STATES]),
+    ('vr-dmzone', '弹幕区（跨屏与立体弹幕）', dmzone.dmzone_page, [(s, l) for s, l, _ in dmzone.STATES]),
 ]
 
 for name, _, fn, _ in PAGES:
