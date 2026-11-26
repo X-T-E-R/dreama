@@ -114,6 +114,31 @@ void readStartKnobs(XrCtx* ctx) {
     if (ctx->perfLevel != perf) {
         LOGEV("performance level knob %d", ctx->perfLevel);
     }
+    propFlag(PROP_DEPTH_CROP, &ctx->depthCropEnabled);
+    {
+        int gpuPost = atomic_load_explicit(&ctx->depthGpuPostEnabled, memory_order_relaxed);
+        int was = gpuPost;
+        propFlag(PROP_DEPTH_GPU_POST, &gpuPost);
+        if (gpuPost != was) {
+            atomic_store_explicit(&ctx->depthGpuPostEnabled, gpuPost, memory_order_relaxed);
+            LOGEV("depth gpu post %d", gpuPost);
+        }
+    }
+    {
+        char av[PROP_VALUE_MAX];
+        av[0] = '\0';
+        int ov = -1;
+        if (__system_property_get(PROP_DEPTH_ALIGNED, av) > 0 && av[0] != '\0') {
+            ov = av[0] != '0' ? 1 : 0;
+        }
+        int was = atomic_load_explicit(&ctx->depthAlignedOverride, memory_order_relaxed);
+        if (ov != was) {
+            atomic_store_explicit(&ctx->depthAlignedOverride, ov, memory_order_relaxed);
+            LOGEV("depth aligned override %d", ov);
+        }
+    }
+    propIntEvent(PROP_DEPTH_TAU_ALIGNED, &ctx->depthTauAlignedMs, DEPTH_TAU_MAX_MS,
+                 "depth aligned tau ms");
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -211,6 +236,31 @@ void pollCaptureRequest(XrCtx* ctx) {
     // sample to the picture inside them. Same trap again: one left at 0 from an
     // earlier session quietly turns the detection off.
     propFlag(PROP_LETTERBOX, &ctx->ambiBarDetect);
+    propFlag(PROP_DEPTH_CROP, &ctx->depthCropEnabled);
+    {
+        int gpuPost = atomic_load_explicit(&ctx->depthGpuPostEnabled, memory_order_relaxed);
+        int was = gpuPost;
+        propFlag(PROP_DEPTH_GPU_POST, &gpuPost);
+        if (gpuPost != was) {
+            atomic_store_explicit(&ctx->depthGpuPostEnabled, gpuPost, memory_order_relaxed);
+            LOGEV("depth gpu post %d", gpuPost);
+        }
+    }
+    {
+        char av[PROP_VALUE_MAX];
+        av[0] = '\0';
+        int ov = -1;
+        if (__system_property_get(PROP_DEPTH_ALIGNED, av) > 0 && av[0] != '\0') {
+            ov = av[0] != '0' ? 1 : 0;
+        }
+        int was = atomic_load_explicit(&ctx->depthAlignedOverride, memory_order_relaxed);
+        if (ov != was) {
+            atomic_store_explicit(&ctx->depthAlignedOverride, ov, memory_order_relaxed);
+            LOGEV("depth aligned override %d", ov);
+        }
+    }
+    propIntEvent(PROP_DEPTH_TAU_ALIGNED, &ctx->depthTauAlignedMs, DEPTH_TAU_MAX_MS,
+                 "depth aligned tau ms");
     // 1 lifts the glow to a steady luma and rolls a dark edge off, as shipped,
     // 0 draws it straight from the sample. Said in the log when it moves.
     propIntEvent(PROP_GLOW_NORM, &ctx->glowNorm, 1, "glow normalisation");
@@ -291,8 +341,12 @@ void writeCapture(XrCtx* ctx, const char* what, const void* data, size_t bytes) 
 
 // Reads back the depth texture the warp actually sampled this frame, so the
 // captured warp can be reproduced exactly rather than approximately. Depth is
-// the alpha channel, the rgb alongside it is the guide.
-void writeCaptureDepthTexture(XrCtx* ctx) {
+// the alpha channel, the rgb alongside it is the guide. The caller has already
+// waited on whichever fence guards depthTex (both unaligned and aligned paths).
+void writeCaptureDepthTexture(XrCtx* ctx, GLuint depthTex, DepthCropRect crop) {
+    if (depthTex == 0) {
+        return;
+    }
     const int w = ctx->depthTexW;
     const int h = ctx->depthTexH;
     const int count = w * h;
@@ -304,12 +358,11 @@ void writeCaptureDepthTexture(XrCtx* ctx) {
         return;
     }
 
-    waitForDepthSlot(ctx);
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                           ctx->depthTextures[ctx->depthReadIndex], 0);
+                           depthTex, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         for (int i = 0; i < count; i++) {
@@ -317,10 +370,13 @@ void writeCaptureDepthTexture(XrCtx* ctx) {
         }
         writeCapture(ctx, "depthtex", red, (size_t)count);
         writeCapture(ctx, "guidetex", rgba, (size_t)count * 4);
-        // The map's size, since it is no longer always square, then the part
-        // of the frame it covers, which is all of it. tools/warp_lab.py reads
-        // this to shape the other files.
-        float shape[6] = { (float)w, (float)h, 0.0f, 0.0f, 1.0f, 1.0f };
+        // The map's size, since it is no longer always square, then the active
+        // picture rectangle it covers. tools/warp_lab.py reads this to shape
+        // the other files.
+        if (!ctx->localMedia || crop.w <= 1e-4f || crop.h <= 1e-4f) {
+            crop = depthCropFull();
+        }
+        float shape[6] = { (float)w, (float)h, crop.x0, crop.y0, crop.w, crop.h };
         writeCapture(ctx, "depthrect", shape, sizeof(shape));
     }
     else {

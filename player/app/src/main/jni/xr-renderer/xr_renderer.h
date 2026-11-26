@@ -38,6 +38,7 @@
 #include "xr_math.h"
 #include "xr_shared.h"
 #include "xr_depthmap.h"
+#include "xr_depthalign.h"
 #include "xr_roommesh.h"
 #include "xr_layout.h"
 #include "xr_rate.h"
@@ -393,6 +394,18 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_AMBILIGHT "debug.moonlight.ambilight"
 #define PROP_AMBI_SMOOTH "debug.moonlight.ambismooth"
 #define PROP_LETTERBOX "debug.moonlight.letterbox"
+// 1 crops letterbox/pillarbox before the depth model (default), 0 feeds full frame
+#define PROP_DEPTH_CROP "debug.dreama.depth.crop"
+// 1 runs temporal EMA, 3x separable box blur and remap on the GPU (default),
+// 0 falls back to the legacy CPU post-processing path for A/B comparison.
+#define PROP_DEPTH_GPU_POST "debug.dreama.depth.gpupost"
+// 0/1 override for per-frame depth alignment on eligible local/DLNA/plugin VOD
+// sources (unset leaves the "深度逐帧对齐" playback setting in charge).
+#define PROP_DEPTH_ALIGNED "debug.dreama.depth.aligned"
+// Per-texel EMA time constant (ms) used when frame-exact alignment is active.
+#define PROP_DEPTH_TAU_ALIGNED "debug.dreama.depth.tau_aligned"
+// Interval between stage-thread per-stage timing log lines (5 s)
+#define DEPTH_PROF_LOG_NS 5000000000LL
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
 // shipped, and 0 draws the glow straight from the sample the way it was before
 #define PROP_GLOW_NORM "debug.moonlight.glownorm"
@@ -570,6 +583,9 @@ typedef struct XrCtx {
     // One fence per slot, set right after the upload it guards and cleared by
     // whichever frame loop site first samples that slot
     GLsync depthFences[DEPTH_TEX_COUNT];
+    // Active picture crop rectangle that produced each depth slot, published
+    // alongside depthStagedIndex so upsample/offset/warp always match the slot.
+    DepthCropRect depthSlotCrop[DEPTH_TEX_COUNT];
 
     // Second context in the same share group for the depth thread. Inference
     // takes longer than a display frame, so it cannot run on the frame loop.
@@ -586,16 +602,32 @@ typedef struct XrCtx {
     // goes back up into the depth texture
     GLuint downscaleProgram;
     GLint downscaleTexMatrixUniform;
+    GLint downscaleCropUniform;
     GLuint downscaleTexture;
     GLuint downscaleFbo;
+    // Fine-resolution (model-input sized) bar detector dedicated to depth crop
+    // on localMedia, completely independent of ambilight's 32x32 sample pass.
+    GLuint depthBarTexture;
+    GLuint depthBarFbo;
+    GLuint depthBarPbo;
+    GLsync depthBarFence;
+    int depthBarPending;
     // One set per pair. The frame loop queues a readback into a pair's pixel
     // buffer and leaves a fence, the stage thread waits on it and maps the
     // buffer into the pair's model input, and the model writes the pair's
     // output. Java hands the pairs out, so each has one owner at a time.
     GLuint depthPbos[DEPTH_PAIRS];
     GLsync captureFences[DEPTH_PAIRS];
+    DepthCropRect pairCrop[DEPTH_PAIRS];
+    int pairAlignSlot[DEPTH_PAIRS];
+    uint64_t pairAlignSeq[DEPTH_PAIRS];
+    int pairCutFlags[DEPTH_PAIRS];
+    int pairReturnedToBefore[DEPTH_PAIRS];
     float* modelInput[DEPTH_PAIRS];
     float* modelOutput[DEPTH_PAIRS];
+    // Stage-thread copy of the last uploaded crop rect; a change resets temporal state
+    DepthCropRect lastUploadedCrop;
+    int lastUploadedCropValid;
     // The pair the live map was made from, for the frame capture only
     atomic_int depthLastPair;
     unsigned char* depthUploadBuf;
@@ -609,6 +641,135 @@ typedef struct XrCtx {
     float* depthLow;
     float* depthScratch;
     float* depthColSums;
+    // Subsampled (stride 4) buffers for low-cost CPU percentile statistics and
+    // overlay foreground histograms on the GPU post-processing path.
+    float* depthSubRaw;
+    float* depthSubTau;
+    float* depthSubNorm;
+    int depthSubCap;
+    // GPU depth post-processing resources owned exclusively by depthStageContext
+    atomic_int depthGpuPostEnabled;
+    int gpuPostReady;
+    int gpuEmaIndex;
+    int gpuEmaValid;
+    int lastPostWasGpu;
+    int profPathValid;
+    int pairHasGuideTex[DEPTH_PAIRS];
+    int64_t pairGuideUploadNs[DEPTH_PAIRS];
+    GLuint gpuPostVbo;
+    GLuint gpuEmaNormProgram;
+    GLint gpuEmaSizeUniform;
+    GLint gpuEmaAlphaUniform;
+    GLint gpuEmaSeedUniform;
+    GLint gpuEmaFallbackLoUniform;
+    GLint gpuEmaRangeLoUniform;
+    GLint gpuEmaRangeScaleUniform;
+    GLint gpuEmaPrevCropUniform;
+    GLint gpuEmaCurCropUniform;
+    GLint gpuEmaCropChangedUniform;
+    GLuint gpuBlurProgram;
+    GLint gpuBlurStepUniform;
+    GLint gpuBlurRadiusUniform;
+    GLuint gpuRemapProgram;
+    GLint gpuRemapOnUniform;
+    GLint gpuRemapConvUniform;
+    GLint gpuRemapKgUniform;
+    GLint gpuRemapKlUniform;
+    GLuint gpuRawTex;
+    GLuint gpuGuideTex[DEPTH_PAIRS];
+    GLuint gpuEmaTex[2];
+    GLuint gpuNormTex;
+    GLuint gpuBlurTex[2];
+    GLuint gpuEmaFbos[2];
+    GLuint gpuBlurFbos[2];
+    GLuint gpuSlotFbos[DEPTH_TEX_COUNT];
+    GLuint alignDepthSlotFbos[DEPTH_ALIGN_RING_SLOTS];
+    int alignDepthSlotFbosReady;
+    // Per-frame depth alignment (Part 3, local/DLNA/plugin VOD only; never PC/AirPlay)
+    atomic_int depthAlignedEligible;
+    atomic_int depthAlignedSetting;
+    atomic_int depthAlignedOverride; // -1 unset, 0 force off, 1 force on
+    atomic_int depthAlignedPaused;
+    atomic_int depthAlignedLive;
+    atomic_uint depthAlignedFpsBits;
+    atomic_uint depthAlignedSpeedBits;
+    atomic_llong depthAlignedAppliedDelayNs;
+    atomic_int depthAlignedActiveFlag;
+    atomic_uint depthAlignResetSeq;
+    uint32_t depthAlignResetSeen;
+    atomic_llong depthLastInferNs;
+    atomic_uint depthInferSeq;
+    uint32_t depthInferSeen;
+    DepthAlignRing alignRing;
+    DepthAlignCutState alignCutState;
+    int depthTauAlignedMs;
+    int alignRingGlReady;
+    int alignRingGlFailed;
+    int alignRingInitStage;
+    int alignRingMemLogged;
+    int alignRingW;
+    int alignRingH;
+    int alignRingSlots;
+    int alignBudgetBypassLogged;
+    GLuint alignColorTex[DEPTH_ALIGN_RING_SLOTS];
+    GLuint alignCopyFbo[DEPTH_ALIGN_RING_SLOTS];
+    GLuint alignDepthTex[DEPTH_ALIGN_RING_SLOTS];
+    GLsync alignDepthFences[DEPTH_ALIGN_RING_SLOTS];
+    DepthCropRect alignDepthCrop[DEPTH_ALIGN_RING_SLOTS];
+    int alignDepthIsCut[DEPTH_ALIGN_RING_SLOTS];
+    _Atomic uint64_t alignDepthSeq[DEPTH_ALIGN_RING_SLOTS];
+    GLuint alignBlendDepthTex;
+    GLuint alignBlendFbo;
+    GLuint copyOesProgram;
+    GLint copyOesTexMatrixUniform;
+    GLuint depthBlendProgram;
+    GLint depthBlendMixUniform;
+    // 2D-sampler mirrors of warp/upsample/ambilight programs for delayed ring textures
+    GLuint program2d;
+    GLint texMatrix2dUniform;
+    GLint disparity2dUniform;
+    GLint tint2dUniform;
+    GLint barTest2dUniform;
+    GLint occlusion2dUniform;
+    GLint eyeIndex2dUniform;
+    GLint convergence2dUniform;
+    GLint dispTexels2dUniform;
+    GLint lowResWidth2dUniform;
+    GLint frameWidth2dUniform;
+    GLint srcInset2dUniform;
+    GLint edgeFade2dUniform;
+    GLint depthCubic2dUniform;
+    GLint gradeOn2dUniform;
+    GLint grade2dUniform;
+    GLint sourceFormat2dUniform;
+    GLint crop2dUniform;
+    GLint depthCropped2dUniform;
+    GLuint upsampleProgram2d;
+    GLint upsample2dTexMatrixUniform;
+    GLint upsample2dSigmaUniform;
+    GLint upsample2dSharpUniform;
+    GLint upsample2dCropUniform;
+    GLint upsample2dConvUniform;
+    GLuint ambiProgram2d;
+    GLint ambi2dTexMatrixUniform;
+    GLint ambi2dCropUniform;
+    GLint ambi2dGradeOnUniform;
+    GLint ambi2dGradeUniform;
+    // Per-stage CPU profiling accumulators (stage thread only, logged every 5 s)
+    int64_t profWindowStartNs;
+    int profInputCount;
+    int64_t profInputWaitNs;
+    int64_t profInputConvNs;
+    int64_t profInputCutNs;
+    int profPostCount;
+    int64_t profEmaNs;
+    int64_t profStatsNs;
+    int64_t profNormNs;
+    int64_t profBlurNs;
+    int64_t profRemapNs;
+    int64_t profUploadNs;
+    int64_t profOverlayNs;
+    int64_t profTotalNs;
     float depthGlobal;
     float depthLocal;
     DepthRange depthRange;
@@ -634,12 +795,17 @@ typedef struct XrCtx {
     long depthCutChecks;
     int64_t depthCutLogNs;
     int depthCutUnlogged;
+    // Incremented by Java on new videos so the render thread resets depth crop
+    // immediately to full frame (no immediate bar adoption on scene cuts).
+    atomic_uint depthNewVideoSeq;
 
     // Edge aware upsample of the depth map, quarter of the video size
     GLuint upsampleProgram;
     GLint upsampleTexMatrixUniform;
     GLint upsampleSigmaUniform;
     GLint upsampleSharpUniform;
+    GLint upsampleCropUniform;
+    GLint upsampleConvUniform;
     float depthSharp;
     GLuint upsampleTexture;
     GLuint upsampleFbo;
@@ -652,6 +818,7 @@ typedef struct XrCtx {
     GLuint offsetProgram;
     GLint offsetDispUniform;
     GLint offsetConvUniform;
+    GLint offsetCropUniform;
     GLuint offsetTexture;
     GLuint offsetFbo;
     int occlusionEnabled;
@@ -692,6 +859,12 @@ typedef struct XrCtx {
     int ambiDetectPending;
     // 1 detects and crops, 0 leaves the whole frame alone
     int ambiBarDetect;
+    // 1 crops letterbox/pillarbox before the depth model (localMedia only)
+    int depthCropEnabled;
+    // Depth crop hysteresis state (render thread only)
+    DepthCropState depthCrop;
+    int64_t lastDepthBarDetectNs;
+    uint32_t depthCropNewVideoSeen;
     // Frames of the sample pass since the last readback
     int ambiBarCounter;
     // Per edge, in AMBI_EDGE_* order. The applied count is what the crop is
@@ -880,6 +1053,8 @@ typedef struct XrCtx {
     GLint gradeOnUniform;
     GLint gradeUniform;
     GLint sourceFormatUniform;
+    GLint cropUniform;
+    GLint depthCroppedUniform;
     GLuint fbo;
     int barTestFramesLogged;
     // depth3d G2: 0 = auto/depth-warp, 1 = SBS, 2 = OU
@@ -1929,9 +2104,16 @@ extern PFNDELETEQUERIESEXT pfnDeleteQueries;
 GLuint compileShader(GLenum type, const char* src);
 void setGradeUniforms(XrCtx* ctx, GLint onUniform, GLint gradeUniform, int on);
 int linkProgram(GLuint* out, const char* fragmentSrc, const char* what);
+int linkProgram2D(GLuint* out, const char* oesFragmentSrc, const char* what);
 int initGl(XrCtx* ctx);
 int ensureDepthModelGl(XrCtx* ctx);
+int ensureAlignRingGl(XrCtx* ctx);
+void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now);
 void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation);
+void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float separation);
+void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive);
+void waitForAlignDepthSlot(XrCtx* ctx, int slot);
+void runFrameColorSample2D(XrCtx* ctx, GLuint colorTex2D);
 
 // xr_depth.c: the depth model staging and the stage thread's uploads
 int initDepthModel(XrCtx* ctx);
@@ -2055,6 +2237,6 @@ int startFailKnob(const char* step);
 void propFlag(const char* name, int* target);
 void pollCaptureRequest(XrCtx* ctx);
 void writeCapture(XrCtx* ctx, const char* what, const void* data, size_t bytes);
-void writeCaptureDepthTexture(XrCtx* ctx);
+void writeCaptureDepthTexture(XrCtx* ctx, GLuint depthTex, DepthCropRect crop);
 
 #endif

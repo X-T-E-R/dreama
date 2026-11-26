@@ -155,6 +155,8 @@ public class PreferenceConfiguration {
     // Depth maps a second. The key is the old cadence's, every Nth frame,
     // whose stored value is moved to a rate once (moveCadenceToDepthRate).
     static final String VR_DEPTH_RATE_PREF_STRING = "seekbar_vr_inference_cadence";
+    // Frame-exact depth alignment for local / DLNA / plugin VOD playback (default ON).
+    public static final String VR_DEPTH_ALIGNED_PREF_STRING = "checkbox_vr_depth_aligned";
     public static final String VR_CONVERGENCE_PREF_STRING = "seekbar_vr_convergence";
     private static final String VR_DEPTH_SCALE_PREF_STRING = "seekbar_vr_depth_scale";
     public static final String VR_AMBILIGHT_PREF_STRING = "checkbox_vr_ambilight";
@@ -293,6 +295,7 @@ public class PreferenceConfiguration {
     // Maps a second, what a cadence of 3 gave a 60 fps stream. Gen 1 headsets
     // are seeded GEN1_DEPTH_RATE instead.
     static final int DEFAULT_VR_DEPTH_RATE = XrShared.DEPTH_RATE_DEFAULT;
+    public static final boolean DEFAULT_VR_DEPTH_ALIGNED = false;
     // Neither of these is in the 2d settings. Measured on device, neither is
     // perceptible at a comfortable separation, so they would be sliders that
     // do nothing. Convergence is on the in headset panel instead, where it sits
@@ -439,6 +442,8 @@ public class PreferenceConfiguration {
     // The most depth maps a second the model runs at. The renderer cuts it
     // for a while when the headset cannot keep up, before the display rate.
     public int vrDepthRate;
+    // Frame-exact depth alignment for local/DLNA/plugin VOD playback (default ON).
+    public boolean vrDepthAligned;
     public int vrConvergence;
     public int vrDepthScale;
     // Colours from the frame bleeding into the space around the screen, and
@@ -1691,6 +1696,7 @@ public class PreferenceConfiguration {
         config.vrStereoSeparation = storedSeparation(prefs, config.vrDepthModel);
         config.vrDepthDebug = prefs.getBoolean(VR_DEPTH_DEBUG_PREF_STRING, DEFAULT_VR_DEPTH_DEBUG);
         config.vrDepthRate = storedDepthRate(prefs, isGen1);
+        config.vrDepthAligned = prefs.getBoolean(VR_DEPTH_ALIGNED_PREF_STRING, DEFAULT_VR_DEPTH_ALIGNED);
         config.vrConvergence = storedConvergence(prefs, config.vrDepthModel);
         config.vrDepthScale = prefs.getInt(VR_DEPTH_SCALE_PREF_STRING, DEFAULT_VR_DEPTH_SCALE);
         config.vrAmbilight = prefs.getBoolean(VR_AMBILIGHT_PREF_STRING, DEFAULT_VR_AMBILIGHT);

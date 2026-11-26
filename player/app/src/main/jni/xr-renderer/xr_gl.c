@@ -122,6 +122,45 @@ int linkProgram(GLuint* out, const char* fragmentSrc, const char* what) {
     return 1;
 }
 
+// Compiles a GL_TEXTURE_2D mirror of an OES fragment shader by stripping the
+// external-image extension directive and swapping samplerExternalOES -> sampler2D.
+// Called once during lazy aligned-ring init (never per frame).
+int linkProgram2D(GLuint* out, const char* oesFragmentSrc, const char* what) {
+    if (oesFragmentSrc == NULL) {
+        return 0;
+    }
+    size_t len = strlen(oesFragmentSrc);
+    char* buf = malloc(len + 1);
+    if (buf == NULL) {
+        return 0;
+    }
+    static const char EXT_LINE[] = "#extension GL_OES_EGL_image_external_essl3 : require\n";
+    static const char OES_TOK[] = "samplerExternalOES";
+    static const char SAMPLER2D[] = "sampler2D";
+    const size_t extLen = sizeof(EXT_LINE) - 1;
+    const size_t oesLen = sizeof(OES_TOK) - 1;
+    const size_t s2dLen = sizeof(SAMPLER2D) - 1;
+    const char* p = oesFragmentSrc;
+    char* q = buf;
+    while (*p != '\0') {
+        if (strncmp(p, EXT_LINE, extLen) == 0) {
+            p += extLen;
+        }
+        else if (strncmp(p, OES_TOK, oesLen) == 0) {
+            memcpy(q, SAMPLER2D, s2dLen);
+            q += s2dLen;
+            p += oesLen;
+        }
+        else {
+            *q++ = *p++;
+        }
+    }
+    *q = '\0';
+    int ok = linkProgram(out, buf, what);
+    free(buf);
+    return ok;
+}
+
 // The picture grade into a program that carries GRADE_GLSL. With it off only
 // the switch goes in, and the shader never reads the rest.
 void setGradeUniforms(XrCtx* ctx, GLint onUniform, GLint gradeUniform, int on) {
@@ -144,12 +183,16 @@ static int initUpsample(XrCtx* ctx) {
     ctx->upsampleTexMatrixUniform = glGetUniformLocation(ctx->upsampleProgram, "u_texmatrix");
     ctx->upsampleSigmaUniform = glGetUniformLocation(ctx->upsampleProgram, "u_sigmaR");
     ctx->upsampleSharpUniform = glGetUniformLocation(ctx->upsampleProgram, "u_sharp");
+    ctx->upsampleCropUniform = glGetUniformLocation(ctx->upsampleProgram, "u_crop");
+    ctx->upsampleConvUniform = glGetUniformLocation(ctx->upsampleProgram, "u_convergence");
     glUseProgram(ctx->upsampleProgram);
     glUniform1i(glGetUniformLocation(ctx->upsampleProgram, "u_texture"), 0);
     glUniform1i(glGetUniformLocation(ctx->upsampleProgram, "u_depth"), 1);
     // The map's size is the session's, so it is set once here
     glUniform2f(glGetUniformLocation(ctx->upsampleProgram, "u_depthSize"),
                 (float)ctx->depthTexW, (float)ctx->depthTexH);
+    glUniform4f(ctx->upsampleCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->upsampleConvUniform, ctx->convergence);
 
     glGenTextures(1, &ctx->upsampleTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->upsampleTexture);
@@ -176,8 +219,10 @@ static int initUpsample(XrCtx* ctx) {
     }
     ctx->offsetDispUniform = glGetUniformLocation(ctx->offsetProgram, "u_dispTexels");
     ctx->offsetConvUniform = glGetUniformLocation(ctx->offsetProgram, "u_convergence");
+    ctx->offsetCropUniform = glGetUniformLocation(ctx->offsetProgram, "u_crop");
     glUseProgram(ctx->offsetProgram);
     glUniform1i(glGetUniformLocation(ctx->offsetProgram, "u_depth"), 1);
+    glUniform4f(ctx->offsetCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
 
     glGenTextures(1, &ctx->offsetTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->offsetTexture);
@@ -244,6 +289,8 @@ int initGl(XrCtx* ctx) {
     ctx->gradeOnUniform = glGetUniformLocation(ctx->program, "u_gradeOn");
     ctx->gradeUniform = glGetUniformLocation(ctx->program, "u_grade");
     ctx->sourceFormatUniform = glGetUniformLocation(ctx->program, "u_sourceFormat");
+    ctx->cropUniform = glGetUniformLocation(ctx->program, "u_crop");
+    ctx->depthCroppedUniform = glGetUniformLocation(ctx->program, "u_depthCropped");
 
     // Sampler units are fixed: color on 0, depth on 1
     glUseProgram(ctx->program);
@@ -252,6 +299,8 @@ int initGl(XrCtx* ctx) {
     glUniform1i(glGetUniformLocation(ctx->program, "u_offsets"), 2);
     glUniform1f(glGetUniformLocation(ctx->program, "u_showDepth"),
                 ctx->depthDebug ? 1.0f : 0.0f);
+    glUniform4f(ctx->cropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->depthCroppedUniform, 0.0f);
 
     glGenTextures(DEPTH_TEX_COUNT, ctx->depthTextures);
     if (!fillSyntheticDepth(ctx)) {
@@ -363,7 +412,7 @@ int ensureDepthModelGl(XrCtx* ctx) {
 // Runs every video frame rather than only when new depth lands, which also
 // re-snaps a depth map that is a few frames old onto the colour edges of the
 // frame it is actually warping.
-static void runUpsample(XrCtx* ctx, const float* texMatrix) {
+static void runUpsample(XrCtx* ctx, const float* texMatrix, DepthCropRect crop) {
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->upsampleFbo);
     glViewport(0, 0, ctx->upsampleWidth, ctx->upsampleHeight);
     if (ctx->srgbWriteControl) {
@@ -379,6 +428,8 @@ static void runUpsample(XrCtx* ctx, const float* texMatrix) {
     glUniformMatrix4fv(ctx->upsampleTexMatrixUniform, 1, GL_FALSE, texMatrix);
     glUniform1f(ctx->upsampleSigmaUniform, ctx->upsampleSigmaR);
     glUniform1f(ctx->upsampleSharpUniform, ctx->depthSharp);
+    glUniform4f(ctx->upsampleCropUniform, crop.x0, crop.y0, crop.w, crop.h);
+    glUniform1f(ctx->upsampleConvUniform, ctx->convergence);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -390,7 +441,7 @@ static void runUpsample(XrCtx* ctx, const float* texMatrix) {
 }
 
 // Both eyes in one pass, since they search the same depth reads
-static void runOffsetSearch(XrCtx* ctx, float separation) {
+static void runOffsetSearch(XrCtx* ctx, float separation, DepthCropRect crop) {
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->offsetFbo);
     glViewport(0, 0, ctx->upsampleWidth, ctx->upsampleHeight);
     if (ctx->srgbWriteControl) {
@@ -402,6 +453,7 @@ static void runOffsetSearch(XrCtx* ctx, float separation) {
     glBindTexture(GL_TEXTURE_2D, ctx->upsampleTexture);
     glUniform1f(ctx->offsetDispUniform, separation * ctx->upsampleWidth);
     glUniform1f(ctx->offsetConvUniform, ctx->convergence);
+    glUniform4f(ctx->offsetCropUniform, crop.x0, crop.y0, crop.w, crop.h);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -412,28 +464,175 @@ static void runOffsetSearch(XrCtx* ctx, float separation) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
-    // Picks up whatever the stage thread most recently finished, once per
-    // frame and before anything below samples a depth slot. The acquire is
-    // what makes the fence stored alongside the index visible here; the wait
-    // on it belongs to the site that samples the texture.
-    ctx->depthReadIndex = atomic_load_explicit(&ctx->depthStagedIndex, memory_order_acquire);
-    ctx->warpRedraw = 0;
+static void runUpsample2D(XrCtx* ctx, GLuint colorTex, GLuint depthTex, DepthCropRect crop) {
+    static const float IDENTITY[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->upsampleFbo);
+    glViewport(0, 0, ctx->upsampleWidth, ctx->upsampleHeight);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glUseProgram(ctx->upsampleProgram2d);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, colorTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, depthTex);
+    glUniformMatrix4fv(ctx->upsample2dTexMatrixUniform, 1, GL_FALSE, IDENTITY);
+    glUniform1f(ctx->upsample2dSigmaUniform, ctx->upsampleSigmaR);
+    glUniform1f(ctx->upsample2dSharpUniform, ctx->depthSharp);
+    glUniform4f(ctx->upsample2dCropUniform, crop.x0, crop.y0, crop.w, crop.h);
+    glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
 
-    // Both eyes warped, unless the 3D is switched off for the session or has
-    // only just come back on and is waiting for a fresh map. Native SBS/OU
-    // stereo sources bypass the depth model and draw left/right halves directly.
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void runDepthBlend(XrCtx* ctx, GLuint depthTexA, GLuint depthTexB, float mixFactor) {
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
+    glViewport(0, 0, ctx->depthTexW, ctx->depthTexH);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glDisable(GL_BLEND);
+    glUseProgram(ctx->depthBlendProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, depthTexA);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, depthTexB);
+    glUniform1f(ctx->depthBlendMixUniform, mixFactor);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// Returns 1 if idle or finished reading back; returns 0 if the GPU fence has
+// not signaled yet (caller retries next frame without stalling the render thread).
+static int finishDepthBarDetect(XrCtx* ctx, int64_t now) {
+    if (!ctx->depthBarPending || ctx->depthBarPbo == 0) {
+        return 1;
+    }
+    if (ctx->depthBarFence != NULL) {
+        GLenum st = glClientWaitSync(ctx->depthBarFence, 0, 0);
+        if (st == GL_TIMEOUT_EXPIRED) {
+            return 0;
+        }
+        glDeleteSync(ctx->depthBarFence);
+        ctx->depthBarFence = NULL;
+    }
+    ctx->depthBarPending = 0;
+    const int w = ctx->depthTexW;
+    const int h = ctx->depthTexH;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, ctx->depthBarPbo);
+    const unsigned char* px = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0,
+                                               (GLsizeiptr)w * h * 4, GL_MAP_READ_BIT);
+    if (px != NULL) {
+        DepthBarSample sample;
+        depthBarMeasureFine(px, w, h, ctx->depthCrop.applied, &sample);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        if (depthCropStepFine(&ctx->depthCrop, &sample, now)) {
+            LOGEV("depth crop bars l=%d r=%d b=%d t=%d (%dx%d) target=(%.3f,%.3f,%.3f,%.3f)",
+                  ctx->depthCrop.applied[DEPTH_CROP_EDGE_LEFT],
+                  ctx->depthCrop.applied[DEPTH_CROP_EDGE_RIGHT],
+                  ctx->depthCrop.applied[DEPTH_CROP_EDGE_BOTTOM],
+                  ctx->depthCrop.applied[DEPTH_CROP_EDGE_TOP],
+                  w, h,
+                  ctx->depthCrop.targetRect.x0, ctx->depthCrop.targetRect.y0,
+                  ctx->depthCrop.targetRect.w, ctx->depthCrop.targetRect.h);
+        }
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    return 1;
+}
+
+static void runDepthBarDetect(XrCtx* ctx, const float* texMatrix) {
+    const int w = ctx->depthTexW;
+    const int h = ctx->depthTexH;
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->depthBarFbo);
+    glViewport(0, 0, w, h);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glDisable(GL_BLEND);
+    glUseProgram(ctx->downscaleProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
+    glUniformMatrix4fv(ctx->downscaleTexMatrixUniform, 1, GL_FALSE, texMatrix);
+    glUniform4f(ctx->downscaleCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, ctx->depthBarPbo);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (ctx->depthBarFence != NULL) {
+        glDeleteSync(ctx->depthBarFence);
+    }
+    ctx->depthBarFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    ctx->depthBarPending = 1;
+}
+
+// Fine-resolution conservative black-bar detector strictly for depth cropping.
+// Runs ZERO GL/PBO work whenever depthCropActive is 0 (3D off, PC stream, etc.).
+void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive) {
+    uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
+    if (newVidSeq != ctx->depthCropNewVideoSeen) {
+        ctx->depthCropNewVideoSeen = newVidSeq;
+        depthCropReset(&ctx->depthCrop);
+        if (ctx->depthBarFence != NULL) {
+            glDeleteSync(ctx->depthBarFence);
+            ctx->depthBarFence = NULL;
+        }
+        ctx->depthBarPending = 0;
+        ctx->lastDepthBarDetectNs = 0;
+    }
+    int64_t now = nowNs();
+    depthCropTickFade(&ctx->depthCrop, now);
+    if (!depthCropActive || ctx->depthBarFbo == 0 || ctx->depthBarPbo == 0) {
+        return;
+    }
+    if (!finishDepthBarDetect(ctx, now)) {
+        return;
+    }
+    if (ctx->lastDepthBarDetectNs == 0
+            || (now - ctx->lastDepthBarDetectNs >= DEPTH_BAR_DETECT_PERIOD_NS)) {
+        ctx->lastDepthBarDetectNs = now;
+        runDepthBarDetect(ctx, texMatrix);
+    }
+}
+
+// Shared implementation for both live OES frames (use2D == 0) and delayed
+// ring frames (use2D == 1), so upsample, offset search, warp, bar/eye tests,
+// GPU timer queries, ambilight/room lighting, and debug capture stay identical.
+static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
+                                   const float* texMatrix, GLuint depthTex, int haveDepth,
+                                   DepthCropRect slotCrop, int nativeStereoSrc,
+                                   float separation) {
     int depthGaveUp = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
-    int nativeStereoSrc = ctx->stereoSourceFormat == STEREO_SRC_SBS
-            || ctx->stereoSourceFormat == STEREO_SRC_OU;
-    int depthMapReady = ctx->stereoMode == DEPTH_MODE_MODEL
-            ? (ctx->depthModelGlReady && !depthGaveUp
-               && atomic_load_explicit(&ctx->depthMapsStaged, memory_order_acquire) > 0)
-            : (ctx->stereoMode != DEPTH_MODE_OFF);
     int warping = ctx->swapchainStereo && (nativeStereoSrc
             ? 1
             : (ctx->stereoMode != DEPTH_MODE_OFF && ctx->stereoLive
-               && !ctx->stereoWaiting && depthMapReady));
+               && !ctx->stereoWaiting && haveDepth));
     int upsampling = !nativeStereoSrc && warping
             && ctx->stereoMode == DEPTH_MODE_MODEL && ctx->depthModelGlReady
             && ctx->upsampleEnabled;
@@ -457,10 +656,15 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
     }
 
     if (upsampling) {
-        runUpsample(ctx, texMatrix);
+        if (use2D) {
+            runUpsample2D(ctx, colorTex2D, depthTex, slotCrop);
+        }
+        else {
+            runUpsample(ctx, texMatrix, slotCrop);
+        }
     }
     if (occluding) {
-        runOffsetSearch(ctx, separation);
+        runOffsetSearch(ctx, separation, slotCrop);
     }
 
     // Inside the query window with the rest of them, so what the glow costs
@@ -479,7 +683,12 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         ctx->ambiSeeded = 0;
     }
     if (sampled) {
-        runFrameColorSample(ctx, texMatrix);
+        if (use2D) {
+            runFrameColorSample2D(ctx, colorTex2D);
+        }
+        else {
+            runFrameColorSample(ctx, texMatrix);
+        }
     }
     if (glowOn) {
         runGlowRender(ctx);
@@ -529,25 +738,45 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
 
-    glUseProgram(ctx->program);
+    GLuint prog = use2D ? ctx->program2d : ctx->program;
+    GLint uTexMatrix = use2D ? ctx->texMatrix2dUniform : ctx->texMatrixUniform;
+    GLint uDisparity = use2D ? ctx->disparity2dUniform : ctx->disparityUniform;
+    GLint uTint = use2D ? ctx->tint2dUniform : ctx->tintUniform;
+    GLint uBarTest = use2D ? ctx->barTest2dUniform : ctx->barTestUniform;
+    GLint uOcclusion = use2D ? ctx->occlusion2dUniform : ctx->occlusionUniform;
+    GLint uEyeIndex = use2D ? ctx->eyeIndex2dUniform : ctx->eyeIndexUniform;
+    GLint uConvergence = use2D ? ctx->convergence2dUniform : ctx->convergenceUniform;
+    GLint uDispTexels = use2D ? ctx->dispTexels2dUniform : ctx->dispTexelsUniform;
+    GLint uLowResWidth = use2D ? ctx->lowResWidth2dUniform : ctx->lowResWidthUniform;
+    GLint uFrameWidth = use2D ? ctx->frameWidth2dUniform : ctx->frameWidthUniform;
+    GLint uSrcInset = use2D ? ctx->srcInset2dUniform : ctx->srcInsetUniform;
+    GLint uEdgeFade = use2D ? ctx->edgeFade2dUniform : ctx->edgeFadeUniform;
+    GLint uDepthCubic = use2D ? ctx->depthCubic2dUniform : ctx->depthCubicUniform;
+    GLint uGradeOn = use2D ? ctx->gradeOn2dUniform : ctx->gradeOnUniform;
+    GLint uGrade = use2D ? ctx->grade2dUniform : ctx->gradeUniform;
+    GLint uSourceFormat = use2D ? ctx->sourceFormat2dUniform : ctx->sourceFormatUniform;
+    GLint uCrop = use2D ? ctx->crop2dUniform : ctx->cropUniform;
+    GLint uDepthCropped = use2D ? ctx->depthCropped2dUniform : ctx->depthCroppedUniform;
+
+    glUseProgram(prog);
 
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
+    if (use2D) {
+        glBindTexture(GL_TEXTURE_2D, colorTex2D);
+    }
+    else {
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
+    }
     glActiveTexture(GL_TEXTURE1);
-    // Either the raw map or the edge aware upsample of it. Both carry
-    // depth in alpha, so the warp shader does not care which it got. With the
-    // upsample on, runUpsample already waited on this slot and this is a no-op.
-    waitForDepthSlot(ctx);
-    glBindTexture(GL_TEXTURE_2D, upsampling ? ctx->upsampleTexture
-                                            : ctx->depthTextures[ctx->depthReadIndex]);
+    glBindTexture(GL_TEXTURE_2D, upsampling ? ctx->upsampleTexture : depthTex);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, ctx->offsetTexture);
-    glUniformMatrix4fv(ctx->texMatrixUniform, 1, GL_FALSE, texMatrix);
-    glUniform1f(ctx->occlusionUniform, occluding ? 1.0f : 0.0f);
-    glUniform1f(ctx->convergenceUniform, ctx->convergence);
-    glUniform1f(ctx->dispTexelsUniform, separation * ctx->upsampleWidth);
-    glUniform1f(ctx->lowResWidthUniform, (float)ctx->upsampleWidth);
-    glUniform1f(ctx->frameWidthUniform, (float)ctx->videoWidth);
+    glUniformMatrix4fv(uTexMatrix, 1, GL_FALSE, texMatrix);
+    glUniform1f(uOcclusion, occluding ? 1.0f : 0.0f);
+    glUniform1f(uConvergence, ctx->convergence);
+    glUniform1f(uDispTexels, separation * ctx->upsampleWidth);
+    glUniform1f(uLowResWidth, (float)ctx->upsampleWidth);
+    glUniform1f(uFrameWidth, (float)ctx->videoWidth);
 
     // Mono is a single full width draw with zero disparity, which with the 3D
     // switched off lands in the left half of the double wide chain. Stereo
@@ -557,14 +786,18 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
 
     // Half a texel of the frame, which the shifted sample is held inside, or
     // with the clamp off a whole frame outside either edge, so nothing is held
-    glUniform1f(ctx->srcInsetUniform,
-                ctx->srcInsetOn ? 0.5f / (float)ctx->videoWidth : -1.0f);
-    glUniform1f(ctx->edgeFadeUniform, (float)ctx->edgeFadePx / (float)ctx->videoWidth);
+    glUniform1f(uSrcInset, ctx->srcInsetOn ? 0.5f / (float)ctx->videoWidth : -1.0f);
+    glUniform1f(uEdgeFade, (float)ctx->edgeFadePx / (float)ctx->videoWidth);
     // Mono never uses the depth it reads, so it keeps the single fetch
-    glUniform1f(ctx->depthCubicUniform, ctx->depthCubic && eyes == 2 ? 1.0f : 0.0f);
-    glUniform1f(ctx->sourceFormatUniform, (float)ctx->stereoSourceFormat);
-    setGradeUniforms(ctx, ctx->gradeOnUniform, ctx->gradeUniform, ctx->gradeOn);
+    glUniform1f(uDepthCubic, ctx->depthCubic && eyes == 2 ? 1.0f : 0.0f);
+    glUniform1f(uSourceFormat, (float)ctx->stereoSourceFormat);
+    glUniform4f(uCrop, slotCrop.x0, slotCrop.y0, slotCrop.w, slotCrop.h);
+    glUniform1f(uDepthCropped,
+                (!upsampling && !nativeStereoSrc && ctx->localMedia
+                 && ctx->stereoMode == DEPTH_MODE_MODEL) ? 1.0f : 0.0f);
+    setGradeUniforms(ctx, uGradeOn, uGrade, ctx->gradeOn);
 
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
@@ -579,13 +812,13 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         captureBuf = malloc(captureBytes);
         if (captureBuf != NULL) {
             glViewport(0, 0, ctx->videoWidth, ctx->videoHeight);
-            glUniform1f(ctx->disparityUniform, 0.0f);
-            glUniform1f(ctx->barTestUniform, 0.0f);
-            glUniform3f(ctx->tintUniform, 1.0f, 1.0f, 1.0f);
+            glUniform1f(uDisparity, 0.0f);
+            glUniform1f(uBarTest, 0.0f);
+            glUniform3f(uTint, 1.0f, 1.0f, 1.0f);
             // The frame as it arrived, which is what the depth passes saw
-            glUniform1f(ctx->gradeOnUniform, 0.0f);
+            glUniform1f(uGradeOn, 0.0f);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-            glUniform1f(ctx->gradeOnUniform, ctx->gradeOn ? 1.0f : 0.0f);
+            glUniform1f(uGradeOn, ctx->gradeOn ? 1.0f : 0.0f);
             glReadPixels(0, 0, ctx->videoWidth, ctx->videoHeight, GL_RGBA, GL_UNSIGNED_BYTE,
                          captureBuf);
             writeCapture(ctx, "source", captureBuf, captureBytes);
@@ -598,21 +831,21 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         if (eyes == 2 && ctx->stereoMode != DEPTH_MODE_EYETEST) {
             disparity = (eye == 0) ? separation : -separation;
         }
-        glUniform1f(ctx->disparityUniform, disparity);
-        glUniform1f(ctx->eyeIndexUniform, (float)eye);
-        glUniform1f(ctx->barTestUniform, ctx->stereoMode == DEPTH_MODE_SHIFTTEST ? 1.0f : 0.0f);
+        glUniform1f(uDisparity, disparity);
+        glUniform1f(uEyeIndex, (float)eye);
+        glUniform1f(uBarTest, ctx->stereoMode == DEPTH_MODE_SHIFTTEST ? 1.0f : 0.0f);
 
         if (ctx->stereoMode == DEPTH_MODE_EYETEST) {
             // Half 0 red, half 1 blue
             if (eye == 0) {
-                glUniform3f(ctx->tintUniform, 1.0f, 0.2f, 0.2f);
+                glUniform3f(uTint, 1.0f, 0.2f, 0.2f);
             }
             else {
-                glUniform3f(ctx->tintUniform, 0.2f, 0.2f, 1.0f);
+                glUniform3f(uTint, 0.2f, 0.2f, 1.0f);
             }
         }
         else {
-            glUniform3f(ctx->tintUniform, 1.0f, 1.0f, 1.0f);
+            glUniform3f(uTint, 1.0f, 1.0f, 1.0f);
         }
 
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -658,7 +891,7 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
             }
             free(captureBuf);
         }
-        writeCaptureDepthTexture(ctx);
+        writeCaptureDepthTexture(ctx, depthTex, slotCrop);
         if (upsampling) {
             size_t count = (size_t)ctx->upsampleWidth * ctx->upsampleHeight;
             unsigned char* rgba = malloc(count * 4);
@@ -745,21 +978,23 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         }
     }
 
-    // Letterbox detection, once every so many frames the colour sample ran, so
-    // it stops with the sample rather than running on its own. Down here rather
-    // than beside the sample on purpose: this reads the result back, and a
-    // readback inside the query window can leave a query that never becomes
-    // available on this driver, which is the same trap the capture path avoids
-    // by not timing itself at all. The room's query has not opened yet either,
-    // so the read sits between the two.
-    if (sampled && ctx->ambiBarDetect) {
-        // Last time's readback first, then this frame's request if it is due
-        finishAmbiBarDetect(ctx);
-        ctx->ambiBarCounter++;
-        if (ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
-            ctx->ambiBarCounter = 0;
-            runAmbiBarDetect(ctx, texMatrix);
+    // Letterbox detection on live OES frames: ambilight runs strictly on its
+    // original 30-frame cadence when ambilight/room is active (identical to main),
+    // and depth bar detection runs independently only when depth crop needs it.
+    // Down here outside the warp and room GPU timer queries so PBO readback
+    // cannot starve timer query availability.
+    if (!use2D) {
+        if (sampled && ctx->ambiBarDetect) {
+            finishAmbiBarDetect(ctx);
+            if (++ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
+                ctx->ambiBarCounter = 0;
+                runAmbiBarDetect(ctx, texMatrix);
+            }
         }
+        int depthCropActive = ctx->localMedia && ctx->stereoMode == DEPTH_MODE_MODEL
+                && ctx->stereoLive && !nativeStereoSrc
+                && ctx->depthModelGlReady && !depthGaveUp && ctx->depthCropEnabled;
+        stepDepthBarDetect(ctx, texMatrix, depthCropActive);
     }
 
     // Last of all, after the video has been queued and the main query closed.
@@ -808,6 +1043,366 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
     }
 
     ctx->everRendered = 1;
+}
+
+void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
+    // Picks up whatever the stage thread most recently finished, once per
+    // frame and before anything below samples a depth slot. The acquire is
+    // what makes the fence stored alongside the index visible here.
+    ctx->depthReadIndex = atomic_load_explicit(&ctx->depthStagedIndex, memory_order_acquire);
+    ctx->warpRedraw = 0;
+
+    int depthGaveUp = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
+    int nativeStereoSrc = ctx->stereoSourceFormat == STEREO_SRC_SBS
+            || ctx->stereoSourceFormat == STEREO_SRC_OU;
+    int depthMapReady = ctx->stereoMode == DEPTH_MODE_MODEL
+            ? (ctx->depthModelGlReady && !depthGaveUp
+               && atomic_load_explicit(&ctx->depthMapsStaged, memory_order_acquire) > 0)
+            : (ctx->stereoMode != DEPTH_MODE_OFF);
+    DepthCropRect slotCrop = (!nativeStereoSrc && ctx->localMedia
+            && ctx->stereoMode == DEPTH_MODE_MODEL && depthMapReady)
+            ? ctx->depthSlotCrop[ctx->depthReadIndex] : depthCropFull();
+    if (slotCrop.w <= 1e-4f || slotCrop.h <= 1e-4f) {
+        slotCrop = depthCropFull();
+    }
+    waitForDepthSlot(ctx);
+    GLuint depthTex = ctx->depthTextures[ctx->depthReadIndex];
+    renderVideoFrameCommon(ctx, 0, 0, texMatrix, depthTex, depthMapReady,
+                           slotCrop, nativeStereoSrc, separation);
+}
+
+static void cleanupPartialAlignRingGl(XrCtx* ctx) {
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        if (ctx->alignCopyFbo[i] != 0) {
+            glDeleteFramebuffers(1, &ctx->alignCopyFbo[i]);
+            ctx->alignCopyFbo[i] = 0;
+        }
+        if (ctx->alignColorTex[i] != 0) {
+            glDeleteTextures(1, &ctx->alignColorTex[i]);
+            ctx->alignColorTex[i] = 0;
+        }
+    }
+    if (ctx->alignBlendFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->alignBlendFbo);
+        ctx->alignBlendFbo = 0;
+    }
+    if (ctx->alignBlendDepthTex != 0) {
+        glDeleteTextures(1, &ctx->alignBlendDepthTex);
+        ctx->alignBlendDepthTex = 0;
+    }
+    if (ctx->copyOesProgram != 0) { glDeleteProgram(ctx->copyOesProgram); ctx->copyOesProgram = 0; }
+    if (ctx->depthBlendProgram != 0) { glDeleteProgram(ctx->depthBlendProgram); ctx->depthBlendProgram = 0; }
+    if (ctx->program2d != 0) { glDeleteProgram(ctx->program2d); ctx->program2d = 0; }
+    if (ctx->upsampleProgram2d != 0) { glDeleteProgram(ctx->upsampleProgram2d); ctx->upsampleProgram2d = 0; }
+    if (ctx->ambiProgram2d != 0) { glDeleteProgram(ctx->ambiProgram2d); ctx->ambiProgram2d = 0; }
+    ctx->alignRingInitStage = 0;
+}
+
+// Staggered lazy initialization of the delayed-presentation GL_TEXTURE_2D ring
+// (1 shader group or 1 native-resolution color slot per frame) so enabling
+// aligned mode never causes a one-time render-thread hitch. Logs total ring MiB once.
+int ensureAlignRingGl(XrCtx* ctx) {
+    if (ctx->alignRingGlReady) {
+        return 1;
+    }
+    if (ctx->alignRingGlFailed || ctx->alignRingSlots <= 0 || ctx->alignDepthTex[0] == 0) {
+        return 0;
+    }
+
+    int stage = ctx->alignRingInitStage;
+    if (stage == 0) {
+        if (!linkProgram(&ctx->copyOesProgram, COPY_OES_FRAGMENT_SRC, "copy oes")
+                || !linkProgram(&ctx->depthBlendProgram, DEPTH_BLEND_FRAGMENT_SRC, "depth blend")) {
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->copyOesTexMatrixUniform = glGetUniformLocation(ctx->copyOesProgram, "u_texmatrix");
+        glUseProgram(ctx->copyOesProgram);
+        glUniform1i(glGetUniformLocation(ctx->copyOesProgram, "u_texture"), 0);
+
+        ctx->depthBlendMixUniform = glGetUniformLocation(ctx->depthBlendProgram, "u_mix");
+        glUseProgram(ctx->depthBlendProgram);
+        glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthA"), 0);
+        glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthB"), 1);
+
+        glGenTextures(1, &ctx->alignBlendDepthTex);
+        glBindTexture(GL_TEXTURE_2D, ctx->alignBlendDepthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->depthTexW, ctx->depthTexH, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &ctx->alignBlendFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->alignBlendDepthTex, 0);
+        GLenum blendSt = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (blendSt != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth align: blend FBO incomplete (0x%x)", blendSt);
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->alignRingInitStage = 1;
+        return 0;
+    }
+
+    if (stage == 1) {
+        if (!linkProgram2D(&ctx->program2d, FRAGMENT_SRC, "warp 2d")) {
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->texMatrix2dUniform = glGetUniformLocation(ctx->program2d, "u_texmatrix");
+        ctx->disparity2dUniform = glGetUniformLocation(ctx->program2d, "u_disparity");
+        ctx->tint2dUniform = glGetUniformLocation(ctx->program2d, "u_tint");
+        ctx->barTest2dUniform = glGetUniformLocation(ctx->program2d, "u_barTest");
+        ctx->occlusion2dUniform = glGetUniformLocation(ctx->program2d, "u_occlusion");
+        ctx->eyeIndex2dUniform = glGetUniformLocation(ctx->program2d, "u_eyeIndex");
+        ctx->convergence2dUniform = glGetUniformLocation(ctx->program2d, "u_convergence");
+        ctx->dispTexels2dUniform = glGetUniformLocation(ctx->program2d, "u_dispTexels");
+        ctx->lowResWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_lowResWidth");
+        ctx->frameWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_frameWidth");
+        ctx->srcInset2dUniform = glGetUniformLocation(ctx->program2d, "u_srcInset");
+        ctx->edgeFade2dUniform = glGetUniformLocation(ctx->program2d, "u_edgeFade");
+        ctx->depthCubic2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCubic");
+        ctx->gradeOn2dUniform = glGetUniformLocation(ctx->program2d, "u_gradeOn");
+        ctx->grade2dUniform = glGetUniformLocation(ctx->program2d, "u_grade");
+        ctx->sourceFormat2dUniform = glGetUniformLocation(ctx->program2d, "u_sourceFormat");
+        ctx->crop2dUniform = glGetUniformLocation(ctx->program2d, "u_crop");
+        ctx->depthCropped2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCropped");
+        glUseProgram(ctx->program2d);
+        glUniform1i(glGetUniformLocation(ctx->program2d, "u_texture"), 0);
+        glUniform1i(glGetUniformLocation(ctx->program2d, "u_depth"), 1);
+        glUniform1i(glGetUniformLocation(ctx->program2d, "u_offsets"), 2);
+        glUniform1f(glGetUniformLocation(ctx->program2d, "u_showDepth"),
+                    ctx->depthDebug ? 1.0f : 0.0f);
+        glUniform4f(ctx->crop2dUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+        glUniform1f(ctx->depthCropped2dUniform, 0.0f);
+        ctx->alignRingInitStage = 2;
+        return 0;
+    }
+
+    if (stage == 2) {
+        if (!linkProgram2D(&ctx->upsampleProgram2d, UPSAMPLE_FRAGMENT_SRC, "upsample 2d")
+                || !linkProgram2D(&ctx->ambiProgram2d, AMBI_FRAGMENT_SRC, "ambi 2d")) {
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->upsample2dTexMatrixUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_texmatrix");
+        ctx->upsample2dSigmaUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sigmaR");
+        ctx->upsample2dSharpUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sharp");
+        ctx->upsample2dCropUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_crop");
+        ctx->upsample2dConvUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_convergence");
+        glUseProgram(ctx->upsampleProgram2d);
+        glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_texture"), 0);
+        glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_depth"), 1);
+        glUniform2f(glGetUniformLocation(ctx->upsampleProgram2d, "u_depthSize"),
+                    (float)ctx->depthTexW, (float)ctx->depthTexH);
+        glUniform4f(ctx->upsample2dCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+        glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
+
+        ctx->ambi2dTexMatrixUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_texmatrix");
+        ctx->ambi2dCropUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_crop");
+        ctx->ambi2dGradeOnUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_gradeOn");
+        ctx->ambi2dGradeUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_grade");
+        glUseProgram(ctx->ambiProgram2d);
+        glUniform1i(glGetUniformLocation(ctx->ambiProgram2d, "u_texture"), 0);
+        ctx->alignRingInitStage = 3;
+        return 0;
+    }
+
+    // Stages 3 .. 3 + alignRingSlots - 1: allocate exactly ONE color ring slot per frame.
+    int slot = stage - 3;
+    if (slot >= 0 && slot < ctx->alignRingSlots) {
+        glGenTextures(1, &ctx->alignColorTex[slot]);
+        glBindTexture(GL_TEXTURE_2D, ctx->alignColorTex[slot]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->alignRingW, ctx->alignRingH, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &ctx->alignCopyFbo[slot]);
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignCopyFbo[slot]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->alignColorTex[slot], 0);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth align: color ring FBO %d incomplete (0x%x)", slot, st);
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->alignRingInitStage = stage + 1;
+        if (slot + 1 < ctx->alignRingSlots) {
+            return 0;
+        }
+    }
+
+    ctx->alignRingGlReady = 1;
+    if (!ctx->alignRingMemLogged) {
+        ctx->alignRingMemLogged = 1;
+        size_t vram = depthAlignRingVramBytes(ctx->alignRingW, ctx->alignRingH,
+                                              ctx->depthTexW, ctx->depthTexH,
+                                              ctx->alignRingSlots);
+        LOGEV("depth align ring ready: %d slots at native %dx%d, depth %dx%d, %.1f MiB VRAM",
+              ctx->alignRingSlots, ctx->alignRingW, ctx->alignRingH,
+              ctx->depthTexW, ctx->depthTexH, (double)vram / (1024.0 * 1024.0));
+    }
+    return 1;
+}
+
+// Reconciles cross-thread playback state, stage-thread depth uploads, smooth
+// lead ramp, recovery probes and 5-second telemetry strictly on the render thread.
+void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
+    uint32_t resetSeq = atomic_load_explicit(&ctx->depthAlignResetSeq, memory_order_acquire);
+    if (resetSeq != ctx->depthAlignResetSeen) {
+        ctx->depthAlignResetSeen = resetSeq;
+        depthAlignReset(&ctx->alignRing);
+    }
+
+    int eligible = atomic_load_explicit(&ctx->depthAlignedEligible, memory_order_relaxed);
+    int setting = atomic_load_explicit(&ctx->depthAlignedSetting, memory_order_relaxed);
+    int override = atomic_load_explicit(&ctx->depthAlignedOverride, memory_order_relaxed);
+    int paused = atomic_load_explicit(&ctx->depthAlignedPaused, memory_order_relaxed);
+    int isLive = atomic_load_explicit(&ctx->depthAlignedLive, memory_order_relaxed);
+    uint32_t fpsBits = atomic_load_explicit(&ctx->depthAlignedFpsBits, memory_order_relaxed);
+    uint32_t spdBits = atomic_load_explicit(&ctx->depthAlignedSpeedBits, memory_order_relaxed);
+    float fps = 30.0f, spd = 1.0f;
+    memcpy(&fps, &fpsBits, sizeof(fps));
+    memcpy(&spd, &spdBits, sizeof(spd));
+
+    int minSlotsNow = (fps * spd > 35.0f) ? DEPTH_ALIGN_MIN_SLOTS_HIGH_FPS : DEPTH_ALIGN_MIN_SLOTS;
+    int budgetOk = ctx->alignRingSlots >= minSlotsNow && !ctx->alignRingGlFailed;
+    if (eligible && ctx->alignRingSlots > 0 && !budgetOk && !ctx->alignBudgetBypassLogged) {
+        ctx->alignBudgetBypassLogged = 1;
+        LOGEV("depth align bypassed: %dx%d @ %.1f fps x%.2f needs >=%d slots, only %d fit 300 MiB cap",
+              ctx->videoWidth, ctx->videoHeight, fps, spd, minSlotsNow, ctx->alignRingSlots);
+    }
+
+    int wasDegraded = ctx->alignRing.degraded;
+    depthAlignConfigure(&ctx->alignRing, eligible && budgetOk, setting, override,
+                        stereoActive, isLive, fps, spd);
+    depthAlignSetPaused(&ctx->alignRing, paused, now);
+
+    if (depthAlignWanted(&ctx->alignRing) && !ctx->alignRingGlReady && !ctx->alignRingGlFailed) {
+        ensureAlignRingGl(ctx);
+    }
+
+    if (ctx->alignRingGlReady) {
+        depthAlignStepRamp(&ctx->alignRing, now);
+    }
+
+    for (int i = 0; i < ctx->alignRingSlots; i++) {
+        uint64_t raw = atomic_load_explicit(&ctx->alignDepthSeq[i], memory_order_acquire);
+        if (raw == 0) {
+            continue;
+        }
+        uint64_t seq = raw & ~(1ULL << 63);
+        if ((raw & (1ULL << 63)) != 0) {
+            depthAlignMarkDepthSkipped(&ctx->alignRing, i, seq);
+        }
+        else {
+            depthAlignMarkDepthReady(&ctx->alignRing, i, seq, ctx->alignDepthIsCut[i]);
+        }
+    }
+
+    uint32_t inferSeq = atomic_load_explicit(&ctx->depthInferSeq, memory_order_acquire);
+    if (inferSeq != ctx->depthInferSeen) {
+        ctx->depthInferSeen = inferSeq;
+        int64_t inferNs = (int64_t)atomic_load_explicit(&ctx->depthLastInferNs,
+                                                        memory_order_relaxed);
+        depthAlignNoteInferenceNs(&ctx->alignRing, inferNs, now);
+    }
+    if (wasDegraded && !ctx->alignRing.degraded && depthAlignActive(&ctx->alignRing)) {
+        LOGEV("depth align recovered after throttle (avg infer %.1f ms <= 65%% of %.1f ms)",
+              ctx->alignRing.lastInferDurationNs / 1e6, ctx->alignRing.targetDelayNs / 1e6);
+    }
+
+    int useRing = depthAlignUseRing(&ctx->alignRing) && ctx->alignRingGlReady;
+    atomic_store_explicit(&ctx->depthAlignedActiveFlag, useRing, memory_order_release);
+    int64_t appliedNs = (useRing && !ctx->alignRing.paused) ? ctx->alignRing.appliedDelayNs : 0;
+    atomic_store_explicit(&ctx->depthAlignedAppliedDelayNs, appliedNs, memory_order_release);
+
+    if (ctx->stereoWaiting && depthAlignActive(&ctx->alignRing) && ctx->alignRingGlReady
+            && ctx->alignRing.lastReadyDepthSlot >= 0) {
+        ctx->stereoWaiting = 0;
+        ctx->warpRedraw = 1;
+        LOGI("3d warping again (aligned) after %.0f ms", (now - ctx->stereoWaitNs) / 1e6);
+    }
+
+    DepthAlignStats st;
+    if (depthAlignTakeLogWindow(&ctx->alignRing, now, &st)) {
+        double n = st.windowPresented > 0 ? (double)st.windowPresented : 1.0;
+        LOGI("Depth align (%s, %.1f fps x%.2f, every %d, tau %d ms): "
+             "delay %.1f ms (target %.1f ms), "
+             "age[exact=%d 1f=%d 2f+=%d avg=%.1f ms worst=%.1f ms], "
+             "blends=%d, fallbacks=%d (total=%d), cuts=%d",
+             ctx->alignRing.degraded ? "degraded" : "active",
+             ctx->alignRing.contentFps, ctx->alignRing.playbackSpeed,
+             ctx->alignRing.inferEvery, ctx->depthTauAlignedMs,
+             ctx->alignRing.appliedDelayNs / 1e6,
+             ctx->alignRing.targetDelayNs / 1e6,
+             st.windowExact, st.windowAge1, st.windowAge2Plus,
+             st.windowAgeNsSum / n / 1e6, st.windowAgeNsWorst / 1e6,
+             st.windowBlends, st.windowFallbacks, st.totalFallbacks, st.windowCuts);
+    }
+}
+
+// Presents one delayed frame from the ring paired with its exact (or linearly
+// interpolated 50/60 fps) depth map via the shared renderVideoFrameCommon path.
+void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float separation) {
+    static const float IDENTITY[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    if (dec == NULL || dec->colorSlot < 0 || dec->colorSlot >= ctx->alignRingSlots) {
+        return;
+    }
+    ctx->warpRedraw = 0;
+    ctx->depthReadIndex = atomic_load_explicit(&ctx->depthStagedIndex, memory_order_acquire);
+
+    GLuint colorTex = ctx->alignColorTex[dec->colorSlot];
+    GLuint depthTex = 0;
+    DepthCropRect slotCrop = depthCropFull();
+    int haveAlignDepth = 0;
+    if (dec->depthSlotA >= 0 && dec->depthSlotA < ctx->alignRingSlots) {
+        waitForAlignDepthSlot(ctx, dec->depthSlotA);
+        slotCrop = ctx->alignDepthCrop[dec->depthSlotA];
+        haveAlignDepth = 1;
+        if (dec->depthSlotB >= 0 && dec->depthSlotB < ctx->alignRingSlots
+                && dec->depthMix > 0.0f) {
+            waitForAlignDepthSlot(ctx, dec->depthSlotB);
+            runDepthBlend(ctx, ctx->alignDepthTex[dec->depthSlotA],
+                          ctx->alignDepthTex[dec->depthSlotB], dec->depthMix);
+            depthTex = ctx->alignBlendDepthTex;
+        }
+        else {
+            depthTex = ctx->alignDepthTex[dec->depthSlotA];
+        }
+    }
+    else {
+        waitForDepthSlot(ctx);
+        depthTex = ctx->depthTextures[ctx->depthReadIndex];
+        slotCrop = ctx->depthSlotCrop[ctx->depthReadIndex];
+        haveAlignDepth = atomic_load_explicit(&ctx->depthMapsStaged, memory_order_acquire) > 0;
+    }
+    if (slotCrop.w <= 1e-4f || slotCrop.h <= 1e-4f) {
+        slotCrop = depthCropFull();
+    }
+
+    int nativeStereoSrc = ctx->stereoSourceFormat == STEREO_SRC_SBS
+            || ctx->stereoSourceFormat == STEREO_SRC_OU;
+    renderVideoFrameCommon(ctx, 1, colorTex, IDENTITY, depthTex, haveAlignDepth,
+                           slotCrop, nativeStereoSrc, separation);
 }
 
 // Average GPU time of the warp since this was last called, which is what the

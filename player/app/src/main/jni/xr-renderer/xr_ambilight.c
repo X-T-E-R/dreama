@@ -373,6 +373,49 @@ void runFrameColorSample(XrCtx* ctx, const float* texMatrix) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+// Same frame colour sample reading a GL_TEXTURE_2D delayed ring slot (already
+// transformed by SurfaceTexture texMatrix during copy into the ring).
+void runFrameColorSample2D(XrCtx* ctx, GLuint colorTex2D) {
+    static const float IDENTITY[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    if (ctx->ambiProgram2d == 0 || colorTex2D == 0) {
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->ambiFbo);
+    glViewport(0, 0, AMBI_SAMPLE_TEX, AMBI_SAMPLE_TEX);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+
+    glUseProgram(ctx->ambiProgram2d);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, colorTex2D);
+    glUniformMatrix4fv(ctx->ambi2dTexMatrixUniform, 1, GL_FALSE, IDENTITY);
+    glUniform4fv(ctx->ambi2dCropUniform, 1,
+                 ctx->ambiBarDetect ? ctx->ambiCrop : AMBI_CROP_FULL);
+    setGradeUniforms(ctx, ctx->ambi2dGradeOnUniform, ctx->ambi2dGradeUniform, ctx->gradeOn);
+
+    if (ctx->ambiSeeded) {
+        glEnable(GL_BLEND);
+        glBlendColor(ctx->ambiSmooth, ctx->ambiSmooth, ctx->ambiSmooth, ctx->ambiSmooth);
+        glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+    }
+
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glDisable(GL_BLEND);
+    ctx->ambiSeeded = 1;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 // Lifts the sample to a steady luma and rolls its dark edges off, into the
 // glow's copy of it. A 32 square draw where only the 124 ring texels do much
 // work, each reading the ring GLOW_ROLLOFF_REACH either side: at a third that

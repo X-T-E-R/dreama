@@ -8,6 +8,7 @@
 #define XR_DEPTHMAP_H
 
 #include <math.h>
+#include <stdint.h>
 
 #include "xr_shared.h"
 
@@ -195,5 +196,222 @@ void depthResetsSet(DepthResets* r, int pair, int flags);
 int depthResetsTake(DepthResets* r, int pair);
 // This pair's capture made no map, so its resets go to the next one made
 void depthResetsDrop(DepthResets* r, int pair);
+
+// Black-bar cropping for the depth model: conservative fine-resolution detector
+// (measured at model-input resolution, e.g. 512x288) completely independent of
+// ambilight. A bar edge must be near-black (max channel < 0.03), low variance
+// along its length, symmetric (top~bottom / left~right), and show a sharp luma
+// step into the active picture; dark frames (candidate active picture mean < 0.08,
+// excluding candidate bars) never adopt. New bars adopt only after the minimum
+// observed bar over >= 1.0 s of non-dark frames remains positive (tolerating up
+// to 20% failed samples), with ~200 ms smooth transition and EMA remapping (no
+// hard reset). Picture content expanding across an adopted boundary shrinks it
+// quickly (within 2 samples) using a Schmitt hysteresis band [0.03, 0.045], and
+// if the adopted bar region itself stops qualifying as a bar across >= 1.0 s of
+// non-dark frames, a slow release cross-fades down to the window's minimum.
+#define DEPTH_CROP_EDGE_LEFT 0
+#define DEPTH_CROP_EDGE_RIGHT 1
+#define DEPTH_CROP_EDGE_BOTTOM 2
+#define DEPTH_CROP_EDGE_TOP 3
+#define DEPTH_CROP_EDGES 4
+
+#define DEPTH_BAR_ENTER_MAX 0.03f
+#define DEPTH_BAR_HOLD_MAX 0.045f
+#define DEPTH_BAR_ENTER_VAR 0.0001f
+#define DEPTH_BAR_HOLD_VAR 0.00025f
+#define DEPTH_BAR_FRAME_LUMA_MIN 0.08f
+#define DEPTH_BAR_BOUNDARY_STEP 0.06f
+#define DEPTH_BAR_MAX_FRAC 0.30f
+// Tolerate isolated bright content inside a bar (hard-subbed subtitles, corner
+// logos, timecodes) as long as clean black rows separate it from the picture
+// edge, each row still has >= 25% black margin, and >= 60% of the bar region is black.
+#define DEPTH_BAR_ROW_DARK_MIN 0.25f
+#define DEPTH_BAR_REGION_DARK_MIN 0.60f
+// Elevated non-black bar region (enterDarkFrac[0] < 0.50 & enterDarkMean < 0.60)
+// triggers slow release only when >= 2% of its pixels exceed DEPTH_BAR_HOLD_MAX
+// (holdDarkMean < 0.98), separating dark-margin picture objects from uniform 9/255 drift.
+#define DEPTH_BAR_ELEVATED_HOLD_MAX 0.98f
+
+#define DEPTH_CROP_CONFIRM_NS 1000000000LL
+#define DEPTH_CROP_FAIL_MAX_PCT 20
+#define DEPTH_CROP_CONSEC_FAIL_ABORT 3
+#define DEPTH_CROP_SHRINK_SAMPLES 2
+#define DEPTH_CROP_FADE_NS 200000000LL
+#define DEPTH_BAR_DETECT_PERIOD_NS 125000000LL
+
+// Active picture rectangle in plain quad UV space (x0, y0, w, h), with
+// (0, 0, 1, 1) representing the uncropped full frame.
+typedef struct {
+    float x0, y0, w, h;
+} DepthCropRect;
+
+typedef struct {
+    int enterBars[DEPTH_CROP_EDGES];
+    int holdBars[DEPTH_CROP_EDGES];
+    // Per-edge release target evaluated strictly on the adopted bar area [0..applied-1]
+    // (independent of active-picture boundary contrast); equals applied[e] while valid.
+    int barAreaBars[DEPTH_CROP_EDGES];
+    float frameMeanLuma;
+    int nonDark;
+    int gridW;
+    int gridH;
+} DepthBarSample;
+
+typedef struct {
+    int applied[DEPTH_CROP_EDGES];
+    int gridW;
+    int gridH;
+    // Grow/adopt window: tracks minimum confirmed bar across >= 1.0 s of non-dark
+    // frames, tolerating up to 20% isolated failed samples without restarting.
+    int growActive;
+    int growMin[DEPTH_CROP_EDGES];
+    int growSamples;
+    int growFailSamples;
+    int growConsecFails;
+    int64_t growStartNs;
+    // Fast shrink: tracks picture content expanding across an adopted edge (2 samples).
+    int shrinkStreak;
+    int shrinkMin[DEPTH_CROP_EDGES];
+    // Slow release: if the adopted bar region itself is no longer a bar across
+    // >= 1.0 s of non-dark frames (barAreaBars < applied), cross-fade down to
+    // the window's minimum without reacting to dark scenes or boundary sky.
+    int releaseActive;
+    int releaseMin[DEPTH_CROP_EDGES];
+    int releaseSamples;
+    int64_t releaseStartNs;
+    // Smooth ~200 ms crop cross-fade on growth/slow release so boundaries never pop.
+    DepthCropRect targetRect;
+    DepthCropRect fadeStartRect;
+    int64_t fadeStartNs;
+    int fading;
+    DepthCropRect rect;
+} DepthCropState;
+
+static inline DepthCropRect depthCropFull(void) {
+    DepthCropRect r = { 0.0f, 0.0f, 1.0f, 1.0f };
+    return r;
+}
+
+static inline int depthCropEqual(DepthCropRect a, DepthCropRect b) {
+    return fabsf(a.x0 - b.x0) < 1e-6f && fabsf(a.y0 - b.y0) < 1e-6f
+            && fabsf(a.w - b.w) < 1e-6f && fabsf(a.h - b.h) < 1e-6f;
+}
+
+// Conservative fine-resolution bar detector on a w x h RGBA8 bottom-up frame
+// (row 0 = v = 0, row h-1 = v = 1). Measures bars from the picture edge outward,
+// ignoring isolated bright content inside a bar (subtitles, logos, timecode)
+// when separated from the picture edge by black rows/columns. When applied is
+// non-NULL, holdBars checks rows/columns immediately adjacent to applied edges
+// so shrink triggers ONLY on genuine aspect-ratio changes.
+void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
+                         const int applied[DEPTH_CROP_EDGES], DepthBarSample* out);
+
+// Converts bar counts on a gridW x gridH grid into a normalised active rectangle.
+DepthCropRect depthCropRectFromBarsWH(const int bars[DEPTH_CROP_EDGES], int gridW, int gridH);
+
+// Initialises / resets crop state immediately to no-crop (0,0,1,1).
+void depthCropInit(DepthCropState* s);
+void depthCropReset(DepthCropState* s);
+
+// Feeds one conservative bar measurement at timestamp nowNs.
+// Returns 1 if the target adopted bar set changed.
+int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t nowNs);
+
+// Advances any in-progress ~200 ms crop cross-fade to timestamp nowNs.
+void depthCropTickFade(DepthCropState* s, int64_t nowNs);
+
+// Remaps an EMA buffer from prevCrop into curCrop (bilinear overlap, NAN on
+// newly exposed border texels so they seed cleanly without hard-resetting the interior).
+void depthTauRemap(float* emaBuf, float* scratch, int w, int h, int bottomUp,
+                   DepthCropRect prevCrop, DepthCropRect curCrop);
+
+// Full-resolution 98th-percentile foreground disparity inside a vertical band of
+// a raw top-down model output map (restores full 512x288 sampling density on the
+// GPU post-processing path without touching xr_overlay.c).
+float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int h,
+                                             float vTopFrac, float vBotFrac,
+                                             float fallbackLo, float rangeLo, float rangeScale,
+                                             float convergence, float separation,
+                                             float screenFovDeg);
+
+// Returns 1 if full-frame UV (u, v) lies inside the active rectangle r.
+int depthCropContains(DepthCropRect r, float u, float v);
+
+// Maps full-frame UV to cropped active-picture UV [0..1]^2 and back.
+void depthCropFullToActive(DepthCropRect r, float fullU, float fullV, float* outU, float* outV);
+void depthCropActiveToFull(DepthCropRect r, float actU, float actV, float* outU, float* outV);
+
+// Maps a full-frame top-down vertical band [vTopFrac, vBotFrac] (0 = top, 1 = bottom)
+// onto the active cropped depth map's top-down vertical coordinates. Returns 0 if the
+// band lies completely inside black bars (no overlap with the active picture).
+int depthCropMapOverlayBand(DepthCropRect r, float vTopFrac, float vBotFrac,
+                            float* outTopFrac, float* outBotFrac);
+
+// Exact active texel index bounds [minX..maxX] x [minY..maxY] in a w x h full-frame
+// texture (upsample / offset map), matching the GPU shaders so active sampling never
+// touches bar texels.
+void depthCropTexelBounds(DepthCropRect r, int w, int h,
+                          int* outMinX, int* outMaxX, int* outMinY, int* outMaxY);
+
+// Host-side reference matching the warp/upsample cropped depth read: returns exact
+// convergence (zero disparity) outside r, and bilinearly samples activeDepth strictly
+// inside r with zero bar bleeding.
+float depthCropEvalDepth(const float* activeDepth, int dw, int dh, DepthCropRect r,
+                         float fullU, float fullV, float convergence);
+
+// 2nd/98th percentile over finite texels inside active rect r of a full-frame map,
+// ignoring black bar regions.
+void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
+                        float* outLo, float* outHi);
+
+// Input conversion: bottom-up RGBA8 PBO pixels -> top-down float32 RGB [0..1].
+// Uses ARM NEON row-vectorisation on AArch64 / ARMv7+NEON, scalar elsewhere.
+void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
+// Portable scalar reference for unit-test parity verification.
+void depthRgbaToRgbFloatScalar(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
+
+// Subsampling stride used on CPU for 2nd/98th percentile statistics and overlay
+// foreground histograms on the GPU post-processing path (4 -> 128x72 at 512x288,
+// 16x fewer samples, zero GPU readback stall).
+#define DEPTH_STATS_STRIDE 4
+
+// Extracts every stride-th texel on both axes (centred at stride/2) from a w x h
+// raw top-down depth map into outSub (dimensions outSubW x outSubH).
+void depthSubsampleRaw(const float* raw, int w, int h, int stride,
+                       float* outSub, int* outSubW, int* outSubH);
+
+// 2nd/98th percentile computed directly on a strided grid (no scratch allocation).
+void robustRangeSubsampled(const float* v, int w, int h, int stride,
+                           float* outLo, float* outHi);
+
+// Rounds a float to IEEE-754 binary16 (GL_R16F) precision for host-side reference
+// testing of the GPU fragment shader pipeline.
+float depthQuantizeFp16(float x);
+
+// Host-side C port of the GPU post-processing shaders (R32F temporal EMA + R16F
+// norm + 3x separable paired-bilinear box blur + remap + RGBA8 quantization) plus
+// stride-4 subsampled percentile statistics, used to verify parity with the CPU path.
+typedef struct {
+    float* emaR32f;     // w * h, bottom-up GL order (matches gpuEmaTex)
+    int emaValid;
+    float* subRaw;      // subW * subH
+    float* subTau;      // subW * subH
+    int subW, subH;
+    DepthRange range;
+    float* normR16f;    // w * h, bottom-up GL order
+    float* blurA;       // w * h
+    float* blurB;       // w * h
+} DepthGpuRefState;
+
+void depthGpuRefRemapCrop(DepthGpuRefState* st, float* scratch, int w, int h,
+                          DepthCropRect prevCrop, DepthCropRect curCrop);
+
+void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
+                     const unsigned char* guideRgbaBottomUp,
+                     int w, int h, float dtSec, float tauSec, float rangeTauSec,
+                     int resetTexel, int resetRange,
+                     int remapping, int rx, int ry,
+                     float conv, float kg, float kl,
+                     unsigned char* outRgbaBottomUp);
 
 #endif

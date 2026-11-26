@@ -323,6 +323,7 @@ data class Depth3dSettingsSnapshot(
     val depthStrength: DepthStrength,
     val depthQuality: DepthQualityMode,
     val actualDepthRate: Int,
+    val depthAligned: Boolean = PreferenceConfiguration.DEFAULT_VR_DEPTH_ALIGNED,
     val sharpening: Boolean,
     val supersampling: Boolean,
     val screenSize: ScreenSizePreset,
@@ -397,6 +398,7 @@ object StreamSettingsMapper {
     const val KEY_DEPTH_SOURCE = PreferenceConfiguration.VR_DEPTH_SOURCE_PREF_STRING
     const val KEY_SEPARATION = PreferenceConfiguration.VR_SEPARATION_PREF_STRING
     const val KEY_DEPTH_RATE = "seekbar_vr_inference_cadence"
+    const val KEY_DEPTH_ALIGNED = PreferenceConfiguration.VR_DEPTH_ALIGNED_PREF_STRING
     const val KEY_SHARPENING = PreferenceConfiguration.VR_SHARPENING_PREF_STRING
     const val KEY_SUPERSAMPLING = PreferenceConfiguration.VR_SUPERSAMPLING_PREF_STRING
 
@@ -543,6 +545,7 @@ object StreamSettingsMapper {
             depthStrength = depthStrength,
             depthQuality = depthQuality,
             actualDepthRate = cfg.vrDepthRate,
+            depthAligned = cfg.vrDepthAligned,
             sharpening = cfg.vrSharpening != 0,
             supersampling = cfg.vrSupersampling != 0,
             screenSize = ScreenSizePreset.fromDecimeters(clampedStream[1]),
@@ -689,6 +692,10 @@ object StreamSettingsMapper {
             DepthQualityMode.QUALITY -> XrShared.DEPTH_RATE_DEFAULT
         }
         store.putInt(KEY_DEPTH_RATE, rate)
+    }
+
+    fun setDepthAligned(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(KEY_DEPTH_ALIGNED, enabled)
     }
 
     fun setSharpening(store: PrefsStore, enabled: Boolean) {

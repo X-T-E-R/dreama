@@ -22,6 +22,7 @@ import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
@@ -136,6 +137,7 @@ public class LocalPlayerXR extends Activity
 
     // Main thread
     private ExoPlayer player;
+    private AlignedDepthRenderersFactory alignRenderersFactory;
     private DefaultTrackSelector trackSelector;
     private DefaultHttpDataSource.Factory http;
     private SourceKind sourceKind = SourceKind.LOCAL;
@@ -343,10 +345,18 @@ public class LocalPlayerXR extends Activity
                 globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
         trackSelector = createTrackSelector(this, prefSubLang);
 
+        boolean alignEligibleAtLaunch = AlignedDepthRenderersFactory.isEligibleAtLaunch(
+                uri != null ? uri.getScheme() : null,
+                PreferenceConfiguration.readPreferences(this).vrDepthAligned,
+                XrRenderer.readDebugDepthAlignedOverride());
+        alignRenderersFactory = alignEligibleAtLaunch ? new AlignedDepthRenderersFactory(this) : null;
+        ExoPlayer.Builder playerBuilder = alignRenderersFactory != null
+                ? new ExoPlayer.Builder(this, alignRenderersFactory)
+                : new ExoPlayer.Builder(this);
         if (pluginMode) {
             // Plugin sources NEVER use DefaultHttpDataSource: every manifest, segment,
             // backup URL, and subtitle goes strictly through PluginPlayback + NetworkPolicy.
-            player = new ExoPlayer.Builder(this)
+            player = playerBuilder
                     .setTrackSelector(trackSelector)
                     .build();
             pluginSession = PluginPlayerSession.create(this);
@@ -356,7 +366,7 @@ public class LocalPlayerXR extends Activity
             http = new DefaultHttpDataSource.Factory()
                     .setUserAgent("stagefright/1.2 (Linux;Android " + Build.VERSION.RELEASE + ")")
                     .setAllowCrossProtocolRedirects(true);
-            player = new ExoPlayer.Builder(this)
+            player = playerBuilder
                     .setTrackSelector(trackSelector)
                     .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http)))
                     .build();
@@ -694,6 +704,7 @@ public class LocalPlayerXR extends Activity
 
         XrRenderer r = new XrRenderer();
         r.setLocalMedia(true);
+        r.setDepthAlignedEligible(alignRenderersFactory != null);
         r.setInitialStereoLive(startStereoLive);
         r.setInitialSourceFormat(activeSourceFormatUi.getNativeCode());
         r.setInputListener(this);
@@ -764,6 +775,16 @@ public class LocalPlayerXR extends Activity
             redrawPaletteOnWorker(r);
         });
         p.setVideoSurface(r.getInputSurface());
+        if (alignRenderersFactory != null) {
+            p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
+                r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
+                if (format != null && format.frameRate > 0f) {
+                    alignRenderersFactory.setContentFps(format.frameRate);
+                }
+            });
+            alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
+            alignRenderersFactory.attachRenderer(r);
+        }
         surfaceSet = true;
         if (pendingNotice != null) {
             r.showNotice(pendingNotice, pendingMore);
@@ -955,10 +976,21 @@ public class LocalPlayerXR extends Activity
 
     private final Player.Listener events = new Player.Listener() {
         @Override
+        public void onTimelineChanged(Timeline timeline, int reason) {
+            ExoPlayer p = player;
+            if (p != null && alignRenderersFactory != null) {
+                alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
+            }
+        }
+
+        @Override
         public void onPlaybackStateChanged(int state) {
             ExoPlayer p = player;
             if (p == null) {
                 return;
+            }
+            if (alignRenderersFactory != null) {
+                alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
             }
             if (state == Player.STATE_READY && !ready) {
                 ready = true;
@@ -1232,6 +1264,7 @@ public class LocalPlayerXR extends Activity
         if (curXr != null) {
             // Q4 (§6.3): Apply 1 s raise-to-show startup cooldown on every new item / next episode
             curXr.notifyPalettePlaybackStart();
+            curXr.notifyNewVideo();
             postToPaletteWorker(() -> {
                 applyPaletteStereoOnWorker(curXr);
                 redrawPaletteOnWorker(curXr);
@@ -3100,6 +3133,9 @@ public class LocalPlayerXR extends Activity
             }
             pluginSession.close();
             pluginSession = null;
+        }
+        if (alignRenderersFactory != null) {
+            alignRenderersFactory.attachRenderer(null);
         }
         if (p != null) {
             saveProgress();

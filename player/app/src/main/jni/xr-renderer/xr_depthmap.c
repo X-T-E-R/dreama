@@ -1,5 +1,9 @@
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "xr_depthmap.h"
 #include "xr_shared.h"
@@ -355,4 +359,1432 @@ int depthResetsTake(DepthResets* r, int pair) {
 void depthResetsDrop(DepthResets* r, int pair) {
     r->carry |= r->pair[pair];
     r->pair[pair] = 0;
+}
+
+#define BAR_SCAN_MAX 256
+
+static int barSymmetryTol(int dim) {
+    if (dim <= 96) {
+        return 1;
+    }
+    int t = dim / 128;
+    if (t < 1) t = 1;
+    if (t > 2) t = 2;
+    return t;
+}
+
+static int barMaxThickness(int dim) {
+    int m = (int)floorf((float)dim * DEPTH_BAR_MAX_FRAC);
+    if (m < 0) m = 0;
+    if (m >= dim / 2) m = (dim / 2) - 1;
+    return m < 0 ? 0 : m;
+}
+
+static void evalRowStats(const unsigned char* rgba, int w, int y,
+                         float* outMax, float* outMean, float* outVar,
+                         float* outDarkFrac, float* outHoldDarkFrac) {
+    const unsigned char* row = rgba + (size_t)y * (size_t)w * 4u;
+    const float inv255 = 1.0f / 255.0f;
+    // Pixel counts as enter-black if max(r,g,b)/255 < DEPTH_BAR_ENTER_MAX (0.03 -> byte <= 7),
+    // and hold-black if max(r,g,b)/255 < DEPTH_BAR_HOLD_MAX (0.045 -> byte <= 11).
+    const int darkByteLimit = (int)floorf(DEPTH_BAR_ENTER_MAX * 255.0f);
+    const int holdDarkByteLimit = (int)floorf(DEPTH_BAR_HOLD_MAX * 255.0f);
+    int maxByte = 0;
+    int darkCount = 0;
+    int holdDarkCount = 0;
+    double sum = 0.0;
+    double sumSq = 0.0;
+    for (int x = 0; x < w; x++) {
+        const unsigned char* p = row + (size_t)x * 4u;
+        int m = p[0] > p[1] ? p[0] : p[1];
+        if (p[2] > m) m = p[2];
+        if (m > maxByte) maxByte = m;
+        if (m <= darkByteLimit) darkCount++;
+        if (m <= holdDarkByteLimit) holdDarkCount++;
+        double v = (double)m * (double)inv255;
+        sum += v;
+        sumSq += v * v;
+    }
+    double mean = w > 0 ? sum / (double)w : 0.0;
+    double var = w > 0 ? (sumSq / (double)w - mean * mean) : 0.0;
+    if (var < 0.0) var = 0.0;
+    *outMax = (float)maxByte * inv255;
+    *outMean = (float)mean;
+    *outVar = (float)var;
+    *outDarkFrac = w > 0 ? (float)darkCount / (float)w : 0.0f;
+    *outHoldDarkFrac = w > 0 ? (float)holdDarkCount / (float)w : 0.0f;
+}
+
+static void evalColStats(const unsigned char* rgba, int w, int y0, int y1, int x,
+                         float* outMax, float* outMean, float* outVar,
+                         float* outDarkFrac, float* outHoldDarkFrac) {
+    const float inv255 = 1.0f / 255.0f;
+    const int darkByteLimit = (int)floorf(DEPTH_BAR_ENTER_MAX * 255.0f);
+    const int holdDarkByteLimit = (int)floorf(DEPTH_BAR_HOLD_MAX * 255.0f);
+    int maxByte = 0;
+    int darkCount = 0;
+    int holdDarkCount = 0;
+    double sum = 0.0;
+    double sumSq = 0.0;
+    int count = y1 - y0;
+    for (int y = y0; y < y1; y++) {
+        const unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+        int m = p[0] > p[1] ? p[0] : p[1];
+        if (p[2] > m) m = p[2];
+        if (m > maxByte) maxByte = m;
+        if (m <= darkByteLimit) darkCount++;
+        if (m <= holdDarkByteLimit) holdDarkCount++;
+        double v = (double)m * (double)inv255;
+        sum += v;
+        sumSq += v * v;
+    }
+    double mean = count > 0 ? sum / (double)count : 0.0;
+    double var = count > 0 ? (sumSq / (double)count - mean * mean) : 0.0;
+    if (var < 0.0) var = 0.0;
+    *outMax = (float)maxByte * inv255;
+    *outMean = (float)mean;
+    *outVar = (float)var;
+    *outDarkFrac = count > 0 ? (float)darkCount / (float)count : 0.0f;
+    *outHoldDarkFrac = count > 0 ? (float)holdDarkCount / (float)count : 0.0f;
+}
+
+// Measures candidate bar thickness from the picture edge outward, tolerating
+// isolated bright overlays inside a bar (hard-subbed subtitles, corner logos,
+// timecodes) provided clean black lines separate them from the picture boundary
+// and the bar region remains predominantly near-black.
+static int measureEnterBarEdge(int maxK, int strip,
+                               const float* meanCh, const float* darkFrac,
+                               const unsigned char* isEnter) {
+    if (maxK <= 0 || strip <= 0) {
+        return 0;
+    }
+    // Never look past the first full-picture line (low black margin + bright mean),
+    // so an internal black stripe inside the active scene cannot be mistaken for a bar.
+    int stopLimit = maxK;
+    for (int k = 0; k < maxK; k++) {
+        if (darkFrac[k] < DEPTH_BAR_ROW_DARK_MIN && meanCh[k] >= DEPTH_BAR_BOUNDARY_STEP) {
+            stopLimit = k;
+            break;
+        }
+    }
+    if (stopLimit <= 0) {
+        return 0;
+    }
+
+    int sepMin = maxK >= 40 ? 2 : 1;
+    // Walk from the picture edge (stopLimit) outward to find the picture boundary b.
+    for (int b = stopLimit; b >= 1; b--) {
+        if (!isEnter[b - 1]) {
+            continue;
+        }
+        if (b < stopLimit && isEnter[b]) {
+            continue;
+        }
+        // Require a sharp luma step across the boundary from bar into picture.
+        double picSum = 0.0;
+        for (int s = 0; s < strip; s++) {
+            picSum += (double)meanCh[b + s];
+        }
+        float picMean = (float)(picSum / (double)strip);
+        if ((picMean - meanCh[b - 1]) < DEPTH_BAR_BOUNDARY_STEP) {
+            continue;
+        }
+        // Measure the contiguous clean-black band touching the picture boundary b.
+        int contigBlack = 0;
+        for (int k = b - 1; k >= 0; k--) {
+            if (isEnter[k]) {
+                contigBlack++;
+            }
+            else {
+                break;
+            }
+        }
+        if (contigBlack == b) {
+            return b;
+        }
+        // Isolated bright content (subtitle, logo, timecode) exists deeper inside
+        // the bar [0..b-contigBlack-1]: require clean black separation from the
+        // picture edge, predominantly black bar region, and non-full-picture outer edge.
+        if (contigBlack < sepMin || darkFrac[0] < 0.50f) {
+            continue;
+        }
+        double darkSum = 0.0;
+        for (int k = 0; k < b; k++) {
+            darkSum += (double)darkFrac[k];
+        }
+        if ((float)(darkSum / (double)b) >= DEPTH_BAR_REGION_DARK_MIN) {
+            return b;
+        }
+    }
+    return 0;
+}
+
+// Measures hold-bar extent for fast shrink from the currently adopted picture
+// edge outward: shrink triggers ONLY when rows/columns immediately adjacent to
+// the adopted picture edge stop being hold-black (real aspect change). Bright
+// content inside the bar separated from the picture edge by black rows is ignored.
+static int measureHoldBarEdge(int appliedEdge, int maxK, const unsigned char* isHold) {
+    if (appliedEdge > 0) {
+        int a = appliedEdge <= maxK ? appliedEdge : maxK;
+        if (a <= 0) {
+            return 0;
+        }
+        if (isHold[a - 1]) {
+            // Row/column immediately adjacent to the active picture edge is still
+            // black -> no aspect-ratio opening, ignore any subtitle/logo deeper inside.
+            return a;
+        }
+        // Picture content crossed the adopted boundary: walk outward while contiguous
+        // non-black content continues to find the new true bar thickness.
+        int k = a - 1;
+        while (k >= 0 && !isHold[k]) {
+            k--;
+        }
+        return k + 1;
+    }
+    // No adopted bar on this edge yet: standard inward hold count for diagnostics.
+    int count = 0;
+    for (int k = 0; k < maxK; k++) {
+        if (isHold[k]) {
+            count++;
+        }
+        else {
+            break;
+        }
+    }
+    return count;
+}
+
+static float regionMeanLuma(const unsigned char* rgba, int w, int h,
+                            int x0, int x1, int y0, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (x1 > w) x1 = w;
+    if (y0 < 0) y0 = 0;
+    if (y1 > h) y1 = h;
+    int rw = x1 - x0;
+    int rh = y1 - y0;
+    if (rw <= 0 || rh <= 0) {
+        return 0.0f;
+    }
+    int sx = rw > 128 ? (rw / 128) : 1;
+    int sy = rh > 72 ? (rh / 72) : 1;
+    double sum = 0.0;
+    int count = 0;
+    const float inv255 = 1.0f / 255.0f;
+    for (int y = y0 + sy / 2; y < y1; y += sy) {
+        const unsigned char* row = rgba + (size_t)y * (size_t)w * 4u;
+        for (int x = x0 + sx / 2; x < x1; x += sx) {
+            const unsigned char* p = row + (size_t)x * 4u;
+            int m = p[0] > p[1] ? p[0] : p[1];
+            if (p[2] > m) m = p[2];
+            sum += (double)m * (double)inv255;
+            count++;
+        }
+    }
+    return count > 0 ? (float)(sum / (double)count) : 0.0f;
+}
+
+// Evaluates whether an adopted symmetric bar pair (edgeA, edgeB) still qualifies
+// as a bar strictly inside the adopted bar region [0..applied-1], completely
+// independent of the boundary contrast into the active picture.
+// Releases the axis (sets barAreaBars < applied) ONLY when:
+//   (1) an adopted edge's outermost line is not hold-black (holdDarkFrac[0] < 0.50), OR
+//   (2) ALL adopted edges on the axis drop below 0.60 hold-dark fraction (requiring
+//       both bars of a symmetric pair prevents an opaque 80%-wide bottom subtitle box
+//       or corner logo in one bar from releasing while the opposite bar stays black), OR
+//   (3) an adopted edge is no longer strict-black (enterDarkFrac[0] < 0.50 &&
+//       enterDarkMean < 0.60) AND contains >= 2% bright pixels > DEPTH_BAR_HOLD_MAX
+//       (holdDarkMean < 0.98), separating dark-margin full-frame scenes with bright
+//       objects from a uniform drifted 9/255 bar (whose holdDarkMean == 1.00).
+static void evalAdoptedBarAxis(int appA, int enterA, int maxA,
+                               const float* enterDarkA, const float* holdDarkA,
+                               int appB, int enterB, int maxB,
+                               const float* enterDarkB, const float* holdDarkB,
+                               int* outBarAreaA, int* outBarAreaB) {
+    *outBarAreaA = appA;
+    *outBarAreaB = appB;
+    int hasA = appA > 0;
+    int hasB = appB > 0;
+    if (!hasA && !hasB) {
+        return;
+    }
+    int outerBroken = 0;
+    int elevatedBright = 0;
+    int belowHoldA = 1;
+    int belowHoldB = 1;
+    if (hasA) {
+        int a = appA <= maxA ? appA : maxA;
+        double eSum = 0.0, hSum = 0.0;
+        for (int k = 0; k < a; k++) {
+            eSum += (double)enterDarkA[k];
+            hSum += (double)holdDarkA[k];
+        }
+        float eMean = a > 0 ? (float)(eSum / (double)a) : 1.0f;
+        float hMean = a > 0 ? (float)(hSum / (double)a) : 1.0f;
+        if (a > 0 && holdDarkA[0] < 0.50f) {
+            outerBroken = 1;
+        }
+        if (a > 0 && enterDarkA[0] < 0.50f && eMean < DEPTH_BAR_REGION_DARK_MIN
+                && hMean < DEPTH_BAR_ELEVATED_HOLD_MAX) {
+            elevatedBright = 1;
+        }
+        belowHoldA = (hMean < DEPTH_BAR_REGION_DARK_MIN) ? 1 : 0;
+    }
+    if (hasB) {
+        int b = appB <= maxB ? appB : maxB;
+        double eSum = 0.0, hSum = 0.0;
+        for (int k = 0; k < b; k++) {
+            eSum += (double)enterDarkB[k];
+            hSum += (double)holdDarkB[k];
+        }
+        float eMean = b > 0 ? (float)(eSum / (double)b) : 1.0f;
+        float hMean = b > 0 ? (float)(hSum / (double)b) : 1.0f;
+        if (b > 0 && holdDarkB[0] < 0.50f) {
+            outerBroken = 1;
+        }
+        if (b > 0 && enterDarkB[0] < 0.50f && eMean < DEPTH_BAR_REGION_DARK_MIN
+                && hMean < DEPTH_BAR_ELEVATED_HOLD_MAX) {
+            elevatedBright = 1;
+        }
+        belowHoldB = (hMean < DEPTH_BAR_REGION_DARK_MIN) ? 1 : 0;
+    }
+    int allAdoptedBelowHold = (!hasA || belowHoldA) && (!hasB || belowHoldB);
+    if (outerBroken || allAdoptedBelowHold || elevatedBright) {
+        if (hasA) *outBarAreaA = enterA < appA ? enterA : 0;
+        if (hasB) *outBarAreaB = enterB < appB ? enterB : 0;
+    }
+}
+
+void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
+                         const int applied[DEPTH_CROP_EDGES], DepthBarSample* out) {
+    memset(out, 0, sizeof(*out));
+    if (rgba == NULL || w < 8 || h < 8) {
+        return;
+    }
+    out->gridW = w;
+    out->gridH = h;
+
+    int app[DEPTH_CROP_EDGES] = { 0, 0, 0, 0 };
+    if (applied != NULL) {
+        memcpy(app, applied, sizeof(app));
+    }
+
+    int stripY = h >= 128 ? (h / 128) : 1;
+    int stripX = w >= 128 ? (w / 128) : 1;
+    int maxY = barMaxThickness(h);
+    int maxX = barMaxThickness(w);
+    if (maxY + stripY > BAR_SCAN_MAX) maxY = BAR_SCAN_MAX - stripY;
+    if (maxX + stripX > BAR_SCAN_MAX) maxX = BAR_SCAN_MAX - stripX;
+    if (maxY < 0) maxY = 0;
+    if (maxX < 0) maxX = 0;
+
+    float meanCh[BAR_SCAN_MAX];
+    float enterDarkA[BAR_SCAN_MAX];
+    float holdDarkA[BAR_SCAN_MAX];
+    float enterDarkB[BAR_SCAN_MAX];
+    float holdDarkB[BAR_SCAN_MAX];
+    unsigned char isEnter[BAR_SCAN_MAX];
+    unsigned char isHold[BAR_SCAN_MAX];
+
+    // 1) Bottom edge (y = 0 .. maxY + stripY - 1)
+    for (int k = 0; k < maxY + stripY; k++) {
+        float mx, mn, vr, df, hdf;
+        evalRowStats(rgba, w, k, &mx, &mn, &vr, &df, &hdf);
+        meanCh[k] = mn;
+        enterDarkA[k] = df;
+        holdDarkA[k] = hdf;
+        isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
+        isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
+    }
+    int botEnter = measureEnterBarEdge(maxY, stripY, meanCh, enterDarkA, isEnter);
+    int botHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_BOTTOM], maxY, isHold);
+
+    // 2) Top edge (y = h - 1 - k)
+    for (int k = 0; k < maxY + stripY; k++) {
+        float mx, mn, vr, df, hdf;
+        evalRowStats(rgba, w, h - 1 - k, &mx, &mn, &vr, &df, &hdf);
+        meanCh[k] = mn;
+        enterDarkB[k] = df;
+        holdDarkB[k] = hdf;
+        isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
+        isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
+    }
+    int topEnter = measureEnterBarEdge(maxY, stripY, meanCh, enterDarkB, isEnter);
+    int topHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_TOP], maxY, isHold);
+
+    // Symmetry gate for letterbox adoption (both bars already tolerate internal
+    // subtitles/logos/timecode so hard-subbed 2.39:1 remains symmetric).
+    int symY = barSymmetryTol(h);
+    if (!(botEnter > 0 && topEnter > 0 && abs(topEnter - botEnter) <= symY)) {
+        botEnter = 0;
+        topEnter = 0;
+    }
+    int botArea = app[DEPTH_CROP_EDGE_BOTTOM];
+    int topArea = app[DEPTH_CROP_EDGE_TOP];
+    evalAdoptedBarAxis(app[DEPTH_CROP_EDGE_BOTTOM], botEnter, maxY, enterDarkA, holdDarkA,
+                       app[DEPTH_CROP_EDGE_TOP], topEnter, maxY, enterDarkB, holdDarkB,
+                       &botArea, &topArea);
+
+    // Active vertical slice for pillarbox scan so letterbox bars don't dilute column stats.
+    int colY0 = botEnter > app[DEPTH_CROP_EDGE_BOTTOM] ? botEnter : app[DEPTH_CROP_EDGE_BOTTOM];
+    int colTop = topEnter > app[DEPTH_CROP_EDGE_TOP] ? topEnter : app[DEPTH_CROP_EDGE_TOP];
+    int colY1 = h - colTop;
+    if (colY1 <= colY0 + 4) {
+        colY0 = 0;
+        colY1 = h;
+    }
+
+    // 3) Left edge (x = 0 .. maxX + stripX - 1)
+    for (int k = 0; k < maxX + stripX; k++) {
+        float mx, mn, vr, df, hdf;
+        evalColStats(rgba, w, colY0, colY1, k, &mx, &mn, &vr, &df, &hdf);
+        meanCh[k] = mn;
+        enterDarkA[k] = df;
+        holdDarkA[k] = hdf;
+        isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
+        isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
+    }
+    int leftEnter = measureEnterBarEdge(maxX, stripX, meanCh, enterDarkA, isEnter);
+    int leftHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_LEFT], maxX, isHold);
+
+    // 4) Right edge (x = w - 1 - k)
+    for (int k = 0; k < maxX + stripX; k++) {
+        float mx, mn, vr, df, hdf;
+        evalColStats(rgba, w, colY0, colY1, w - 1 - k, &mx, &mn, &vr, &df, &hdf);
+        meanCh[k] = mn;
+        enterDarkB[k] = df;
+        holdDarkB[k] = hdf;
+        isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
+        isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
+    }
+    int rightEnter = measureEnterBarEdge(maxX, stripX, meanCh, enterDarkB, isEnter);
+    int rightHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_RIGHT], maxX, isHold);
+
+    int symX = barSymmetryTol(w);
+    if (!(leftEnter > 0 && rightEnter > 0 && abs(leftEnter - rightEnter) <= symX)) {
+        leftEnter = 0;
+        rightEnter = 0;
+    }
+    int leftArea = app[DEPTH_CROP_EDGE_LEFT];
+    int rightArea = app[DEPTH_CROP_EDGE_RIGHT];
+    evalAdoptedBarAxis(app[DEPTH_CROP_EDGE_LEFT], leftEnter, maxX, enterDarkA, holdDarkA,
+                       app[DEPTH_CROP_EDGE_RIGHT], rightEnter, maxX, enterDarkB, holdDarkB,
+                       &leftArea, &rightArea);
+
+    out->enterBars[DEPTH_CROP_EDGE_LEFT] = leftEnter;
+    out->enterBars[DEPTH_CROP_EDGE_RIGHT] = rightEnter;
+    out->enterBars[DEPTH_CROP_EDGE_BOTTOM] = botEnter;
+    out->enterBars[DEPTH_CROP_EDGE_TOP] = topEnter;
+
+    out->holdBars[DEPTH_CROP_EDGE_LEFT] = leftHold;
+    out->holdBars[DEPTH_CROP_EDGE_RIGHT] = rightHold;
+    out->holdBars[DEPTH_CROP_EDGE_BOTTOM] = botHold;
+    out->holdBars[DEPTH_CROP_EDGE_TOP] = topHold;
+
+    out->barAreaBars[DEPTH_CROP_EDGE_LEFT] = leftArea;
+    out->barAreaBars[DEPTH_CROP_EDGE_RIGHT] = rightArea;
+    out->barAreaBars[DEPTH_CROP_EDGE_BOTTOM] = botArea;
+    out->barAreaBars[DEPTH_CROP_EDGE_TOP] = topArea;
+
+    // 5) Darkness gate evaluated over the CANDIDATE ACTIVE PICTURE area (excluding
+    //    candidate bars so wide 2.39:1 bars do not drag a dark film below 0.08).
+    int picX0 = leftEnter;
+    int picX1 = w - rightEnter;
+    int picY0 = botEnter;
+    int picY1 = h - topEnter;
+    if (picX1 <= picX0 || picY1 <= picY0) {
+        picX0 = 0; picX1 = w;
+        picY0 = 0; picY1 = h;
+    }
+    out->frameMeanLuma = regionMeanLuma(rgba, w, h, picX0, picX1, picY0, picY1);
+    out->nonDark = out->frameMeanLuma >= DEPTH_BAR_FRAME_LUMA_MIN ? 1 : 0;
+}
+
+DepthCropRect depthCropRectFromBarsWH(const int bars[DEPTH_CROP_EDGES], int gridW, int gridH) {
+    if (bars == NULL || gridW <= 0 || gridH <= 0) {
+        return depthCropFull();
+    }
+    int maxX = barMaxThickness(gridW);
+    int maxY = barMaxThickness(gridH);
+    int left = bars[DEPTH_CROP_EDGE_LEFT];
+    int right = bars[DEPTH_CROP_EDGE_RIGHT];
+    int bottom = bars[DEPTH_CROP_EDGE_BOTTOM];
+    int top = bars[DEPTH_CROP_EDGE_TOP];
+    if (left < 0) left = 0;
+    if (right < 0) right = 0;
+    if (bottom < 0) bottom = 0;
+    if (top < 0) top = 0;
+    if (left > maxX) left = maxX;
+    if (right > maxX) right = maxX;
+    if (bottom > maxY) bottom = maxY;
+    if (top > maxY) top = maxY;
+    if (left + right >= gridW || bottom + top >= gridH) {
+        return depthCropFull();
+    }
+    DepthCropRect r;
+    r.x0 = (float)left / (float)gridW;
+    r.y0 = (float)bottom / (float)gridH;
+    r.w = (float)(gridW - left - right) / (float)gridW;
+    r.h = (float)(gridH - bottom - top) / (float)gridH;
+    return r;
+}
+
+void depthCropInit(DepthCropState* s) {
+    memset(s, 0, sizeof(*s));
+    s->rect = depthCropFull();
+    s->targetRect = depthCropFull();
+    s->fadeStartRect = depthCropFull();
+}
+
+void depthCropReset(DepthCropState* s) {
+    depthCropInit(s);
+}
+
+void depthCropTickFade(DepthCropState* s, int64_t nowNs) {
+    if (s == NULL || !s->fading) {
+        return;
+    }
+    int64_t elapsed = nowNs - s->fadeStartNs;
+    if (elapsed <= 0) {
+        s->rect = s->fadeStartRect;
+        return;
+    }
+    if (elapsed >= DEPTH_CROP_FADE_NS) {
+        s->rect = s->targetRect;
+        s->fading = 0;
+        return;
+    }
+    float t = (float)elapsed / (float)DEPTH_CROP_FADE_NS;
+    s->rect.x0 = s->fadeStartRect.x0 + t * (s->targetRect.x0 - s->fadeStartRect.x0);
+    s->rect.y0 = s->fadeStartRect.y0 + t * (s->targetRect.y0 - s->fadeStartRect.y0);
+    s->rect.w = s->fadeStartRect.w + t * (s->targetRect.w - s->fadeStartRect.w);
+    s->rect.h = s->fadeStartRect.h + t * (s->targetRect.h - s->fadeStartRect.h);
+}
+
+int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t nowNs) {
+    if (s == NULL || sample == NULL || sample->gridW <= 0 || sample->gridH <= 0) {
+        return 0;
+    }
+    depthCropTickFade(s, nowNs);
+
+    if (s->gridW != sample->gridW || s->gridH != sample->gridH) {
+        if (s->gridW > 0 && s->gridH > 0) {
+            s->applied[DEPTH_CROP_EDGE_LEFT] =
+                    (s->applied[DEPTH_CROP_EDGE_LEFT] * sample->gridW) / s->gridW;
+            s->applied[DEPTH_CROP_EDGE_RIGHT] =
+                    (s->applied[DEPTH_CROP_EDGE_RIGHT] * sample->gridW) / s->gridW;
+            s->applied[DEPTH_CROP_EDGE_BOTTOM] =
+                    (s->applied[DEPTH_CROP_EDGE_BOTTOM] * sample->gridH) / s->gridH;
+            s->applied[DEPTH_CROP_EDGE_TOP] =
+                    (s->applied[DEPTH_CROP_EDGE_TOP] * sample->gridH) / s->gridH;
+        }
+        s->gridW = sample->gridW;
+        s->gridH = sample->gridH;
+        s->growActive = 0;
+        s->growSamples = 0;
+        s->growFailSamples = 0;
+        s->growConsecFails = 0;
+        s->shrinkStreak = 0;
+        s->releaseActive = 0;
+        s->releaseSamples = 0;
+    }
+
+    // 1) Fast shrink check: shrink ONLY when rows/columns immediately adjacent
+    //    to the adopted picture edge stop being hold-black (real aspect change).
+    int wantsShrink = 0;
+    for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+        if (s->applied[e] > 0 && sample->holdBars[e] < s->applied[e]) {
+            wantsShrink = 1;
+            break;
+        }
+    }
+    if (wantsShrink) {
+        s->growActive = 0;
+        s->growSamples = 0;
+        s->growFailSamples = 0;
+        s->growConsecFails = 0;
+        s->releaseActive = 0;
+        s->releaseSamples = 0;
+        if (s->shrinkStreak == 0) {
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                s->shrinkMin[e] = sample->holdBars[e] < s->applied[e]
+                        ? sample->holdBars[e] : s->applied[e];
+            }
+        }
+        else {
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                int v = sample->holdBars[e] < s->applied[e]
+                        ? sample->holdBars[e] : s->applied[e];
+                if (v < s->shrinkMin[e]) {
+                    s->shrinkMin[e] = v;
+                }
+            }
+        }
+        s->shrinkStreak++;
+        if (s->shrinkStreak >= DEPTH_CROP_SHRINK_SAMPLES) {
+            s->shrinkStreak = 0;
+            int next[DEPTH_CROP_EDGES];
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                next[e] = s->shrinkMin[e];
+            }
+            // Keep opposite edges symmetric when shrinking (if content appeared
+            // in one bar, shrink the opposite bar to match so no asymmetric bar remains).
+            int symY = barSymmetryTol(sample->gridH);
+            int symX = barSymmetryTol(sample->gridW);
+            if (abs(next[DEPTH_CROP_EDGE_TOP] - next[DEPTH_CROP_EDGE_BOTTOM]) > symY) {
+                int m = next[DEPTH_CROP_EDGE_TOP] < next[DEPTH_CROP_EDGE_BOTTOM]
+                        ? next[DEPTH_CROP_EDGE_TOP] : next[DEPTH_CROP_EDGE_BOTTOM];
+                next[DEPTH_CROP_EDGE_TOP] = m;
+                next[DEPTH_CROP_EDGE_BOTTOM] = m;
+            }
+            if (abs(next[DEPTH_CROP_EDGE_LEFT] - next[DEPTH_CROP_EDGE_RIGHT]) > symX) {
+                int m = next[DEPTH_CROP_EDGE_LEFT] < next[DEPTH_CROP_EDGE_RIGHT]
+                        ? next[DEPTH_CROP_EDGE_LEFT] : next[DEPTH_CROP_EDGE_RIGHT];
+                next[DEPTH_CROP_EDGE_LEFT] = m;
+                next[DEPTH_CROP_EDGE_RIGHT] = m;
+            }
+            int changed = 0;
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                if (next[e] != s->applied[e]) changed = 1;
+                s->applied[e] = next[e];
+            }
+            if (changed) {
+                s->targetRect = depthCropRectFromBarsWH(s->applied, s->gridW, s->gridH);
+                // Reveal newly active picture immediately (EMA remaps cleanly in upload).
+                s->rect = s->targetRect;
+                s->fadeStartRect = s->targetRect;
+                s->fading = 0;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    s->shrinkStreak = 0;
+
+    // 1.5) Slow release: based strictly on the adopted bar region itself
+    //      (sample->barAreaBars, independent of boundary contrast into dark skies).
+    //      If the adopted bar area stops qualifying as a bar on non-dark samples for
+    //      an entire >= 1.0 s window, cross-fade down to that window's minimum.
+    int anySmaller = 0;
+    if (sample->nonDark) {
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            if (s->applied[e] > 0 && sample->barAreaBars[e] < s->applied[e]) {
+                anySmaller = 1;
+                break;
+            }
+        }
+    }
+    if (!anySmaller) {
+        s->releaseActive = 0;
+        s->releaseSamples = 0;
+    }
+    else if (!s->releaseActive) {
+        s->releaseActive = 1;
+        s->releaseStartNs = nowNs;
+        s->releaseSamples = 1;
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            s->releaseMin[e] = sample->barAreaBars[e] < s->applied[e]
+                    ? sample->barAreaBars[e] : s->applied[e];
+        }
+    }
+    else {
+        s->releaseSamples++;
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            int v = sample->barAreaBars[e] < s->applied[e]
+                    ? sample->barAreaBars[e] : s->applied[e];
+            if (v < s->releaseMin[e]) {
+                s->releaseMin[e] = v;
+            }
+        }
+        if (nowNs - s->releaseStartNs >= DEPTH_CROP_CONFIRM_NS && s->releaseSamples >= 2) {
+            int symY = barSymmetryTol(sample->gridH);
+            int symX = barSymmetryTol(sample->gridW);
+            int next[DEPTH_CROP_EDGES];
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                next[e] = s->releaseMin[e] < s->applied[e] ? s->releaseMin[e] : s->applied[e];
+            }
+            if (abs(next[DEPTH_CROP_EDGE_TOP] - next[DEPTH_CROP_EDGE_BOTTOM]) > symY) {
+                int m = next[DEPTH_CROP_EDGE_TOP] < next[DEPTH_CROP_EDGE_BOTTOM]
+                        ? next[DEPTH_CROP_EDGE_TOP] : next[DEPTH_CROP_EDGE_BOTTOM];
+                next[DEPTH_CROP_EDGE_TOP] = m;
+                next[DEPTH_CROP_EDGE_BOTTOM] = m;
+            }
+            if (abs(next[DEPTH_CROP_EDGE_LEFT] - next[DEPTH_CROP_EDGE_RIGHT]) > symX) {
+                int m = next[DEPTH_CROP_EDGE_LEFT] < next[DEPTH_CROP_EDGE_RIGHT]
+                        ? next[DEPTH_CROP_EDGE_LEFT] : next[DEPTH_CROP_EDGE_RIGHT];
+                next[DEPTH_CROP_EDGE_LEFT] = m;
+                next[DEPTH_CROP_EDGE_RIGHT] = m;
+            }
+            s->releaseActive = 0;
+            s->releaseSamples = 0;
+            s->growActive = 0;
+            s->growSamples = 0;
+            s->growFailSamples = 0;
+            s->growConsecFails = 0;
+            int changed = 0;
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                if (next[e] != s->applied[e]) changed = 1;
+                s->applied[e] = next[e];
+            }
+            if (changed) {
+                s->fadeStartRect = s->rect;
+                s->targetRect = depthCropRectFromBarsWH(s->applied, s->gridW, s->gridH);
+                s->fadeStartNs = nowNs;
+                s->fading = 1;
+                return 1;
+            }
+        }
+    }
+
+    // 2) Slow windowed adoption / growth: track the minimum strict enterBars
+    //    observed across >= 1.0 s of non-dark frames. Isolated failed samples
+    //    (e.g. a single dark cut or transient) do NOT restart the whole 1.0 s
+    //    window: up to 20% failed samples are tolerated across the window, while
+    //    >= 3 consecutive failures or > 20% failures at confirmation abort it.
+    int anyLarger = 0;
+    if (sample->nonDark) {
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            if (sample->enterBars[e] > s->applied[e]) {
+                anyLarger = 1;
+                break;
+            }
+        }
+    }
+
+    if (!s->growActive) {
+        if (!anyLarger) {
+            return 0;
+        }
+        s->growActive = 1;
+        s->growStartNs = nowNs;
+        s->growSamples = 1;
+        s->growFailSamples = 0;
+        s->growConsecFails = 0;
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            s->growMin[e] = sample->enterBars[e];
+        }
+        return 0;
+    }
+
+    // Check whether this sample sustains a candidate bar larger than applied.
+    int samplePassed = 0;
+    int candMin[DEPTH_CROP_EDGES];
+    if (anyLarger) {
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            candMin[e] = sample->enterBars[e] < s->growMin[e]
+                    ? sample->enterBars[e] : s->growMin[e];
+            if (candMin[e] > s->applied[e]) {
+                samplePassed = 1;
+            }
+        }
+    }
+
+    if (!samplePassed) {
+        s->growFailSamples++;
+        s->growConsecFails++;
+        int total = s->growSamples + s->growFailSamples;
+        if (s->growConsecFails >= DEPTH_CROP_CONSEC_FAIL_ABORT
+                || (s->growFailSamples > 2 && s->growFailSamples * 100 > total * DEPTH_CROP_FAIL_MAX_PCT)
+                || (nowNs - s->growStartNs >= DEPTH_CROP_CONFIRM_NS
+                    && s->growFailSamples * 100 > total * DEPTH_CROP_FAIL_MAX_PCT)) {
+            s->growActive = 0;
+            s->growSamples = 0;
+            s->growFailSamples = 0;
+            s->growConsecFails = 0;
+        }
+        return 0;
+    }
+
+    s->growSamples++;
+    s->growConsecFails = 0;
+    for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+        s->growMin[e] = candMin[e];
+    }
+
+    int total = s->growSamples + s->growFailSamples;
+    if (nowNs - s->growStartNs >= DEPTH_CROP_CONFIRM_NS && s->growSamples >= 2) {
+        if (s->growFailSamples * 100 > total * DEPTH_CROP_FAIL_MAX_PCT) {
+            // Allow 1-2 extra samples past 1.0 s when fail count is small (e.g. 2/9 -> 2/10 = 20%);
+            // otherwise the window failed the 20% gate -> re-seed from this passing sample.
+            if (s->growFailSamples > 2 || nowNs - s->growStartNs >= DEPTH_CROP_CONFIRM_NS + 250000000LL) {
+                s->growStartNs = nowNs;
+                s->growSamples = 1;
+                s->growFailSamples = 0;
+                s->growConsecFails = 0;
+                for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                    s->growMin[e] = sample->enterBars[e];
+                }
+            }
+            return 0;
+        }
+        int symY = barSymmetryTol(sample->gridH);
+        int symX = barSymmetryTol(sample->gridW);
+        int next[DEPTH_CROP_EDGES];
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            next[e] = s->growMin[e] > s->applied[e] ? s->growMin[e] : s->applied[e];
+        }
+        if (abs(next[DEPTH_CROP_EDGE_TOP] - next[DEPTH_CROP_EDGE_BOTTOM]) > symY) {
+            int m = next[DEPTH_CROP_EDGE_TOP] < next[DEPTH_CROP_EDGE_BOTTOM]
+                    ? next[DEPTH_CROP_EDGE_TOP] : next[DEPTH_CROP_EDGE_BOTTOM];
+            next[DEPTH_CROP_EDGE_TOP] = m;
+            next[DEPTH_CROP_EDGE_BOTTOM] = m;
+        }
+        if (abs(next[DEPTH_CROP_EDGE_LEFT] - next[DEPTH_CROP_EDGE_RIGHT]) > symX) {
+            int m = next[DEPTH_CROP_EDGE_LEFT] < next[DEPTH_CROP_EDGE_RIGHT]
+                    ? next[DEPTH_CROP_EDGE_LEFT] : next[DEPTH_CROP_EDGE_RIGHT];
+            next[DEPTH_CROP_EDGE_LEFT] = m;
+            next[DEPTH_CROP_EDGE_RIGHT] = m;
+        }
+        s->growActive = 0;
+        s->growSamples = 0;
+        s->growFailSamples = 0;
+        s->growConsecFails = 0;
+        int changed = 0;
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            if (next[e] != s->applied[e]) changed = 1;
+            s->applied[e] = next[e];
+        }
+        if (changed) {
+            s->fadeStartRect = s->rect;
+            s->targetRect = depthCropRectFromBarsWH(s->applied, s->gridW, s->gridH);
+            s->fadeStartNs = nowNs;
+            s->fading = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void depthTauRemap(float* emaBuf, float* scratch, int w, int h, int bottomUp,
+                   DepthCropRect prevCrop, DepthCropRect curCrop) {
+    if (emaBuf == NULL || scratch == NULL || w <= 0 || h <= 0
+            || depthCropEqual(prevCrop, curCrop)) {
+        return;
+    }
+    const float pw = prevCrop.w > 1e-6f ? prevCrop.w : 1.0f;
+    const float ph = prevCrop.h > 1e-6f ? prevCrop.h : 1.0f;
+    for (int y = 0; y < h; y++) {
+        // vGl runs bottom-up [0..1] in plain quad space
+        float curV = bottomUp ? (((float)y + 0.5f) / (float)h)
+                              : (1.0f - ((float)y + 0.5f) / (float)h);
+        float fullV = curCrop.y0 + curV * curCrop.h;
+        float prevV = (fullV - prevCrop.y0) / ph;
+        for (int x = 0; x < w; x++) {
+            float curU = ((float)x + 0.5f) / (float)w;
+            float fullU = curCrop.x0 + curU * curCrop.w;
+            float prevU = (fullU - prevCrop.x0) / pw;
+            if (prevU < 0.0f || prevU > 1.0f || prevV < 0.0f || prevV > 1.0f) {
+                scratch[(size_t)y * w + x] = NAN;
+                continue;
+            }
+            float fx = prevU * (float)w - 0.5f;
+            float fy = (bottomUp ? prevV : (1.0f - prevV)) * (float)h - 0.5f;
+            int x0 = (int)floorf(fx);
+            int y0 = (int)floorf(fy);
+            float tx = fx - (float)x0;
+            float ty = fy - (float)y0;
+            int x1 = x0 + 1;
+            int y1 = y0 + 1;
+            if (x0 < 0) x0 = 0;
+            if (x0 >= w) x0 = w - 1;
+            if (x1 < 0) x1 = 0;
+            if (x1 >= w) x1 = w - 1;
+            if (y0 < 0) y0 = 0;
+            if (y0 >= h) y0 = h - 1;
+            if (y1 < 0) y1 = 0;
+            if (y1 >= h) y1 = h - 1;
+            float s00 = emaBuf[(size_t)y0 * w + x0];
+            float s10 = emaBuf[(size_t)y0 * w + x1];
+            float s01 = emaBuf[(size_t)y1 * w + x0];
+            float s11 = emaBuf[(size_t)y1 * w + x1];
+            float wSum = 0.0f, vSum = 0.0f;
+            float w00 = (1.0f - tx) * (1.0f - ty);
+            float w10 = tx * (1.0f - ty);
+            float w01 = (1.0f - tx) * ty;
+            float w11 = tx * ty;
+            if (isfinite(s00)) { vSum += w00 * s00; wSum += w00; }
+            if (isfinite(s10)) { vSum += w10 * s10; wSum += w10; }
+            if (isfinite(s01)) { vSum += w01 * s01; wSum += w01; }
+            if (isfinite(s11)) { vSum += w11 * s11; wSum += w11; }
+            scratch[(size_t)y * w + x] = wSum > 1e-6f ? (vSum / wSum) : NAN;
+        }
+    }
+    memcpy(emaBuf, scratch, (size_t)w * (size_t)h * sizeof(float));
+}
+
+float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int h,
+                                             float vTopFrac, float vBotFrac,
+                                             float fallbackLo, float rangeLo, float rangeScale,
+                                             float convergence, float separation,
+                                             float screenFovDeg) {
+    if (rawTopDown == NULL || w <= 0 || h <= 0 || separation <= 0.0f || screenFovDeg <= 1.0f) {
+        return 0.0f;
+    }
+    float topF = vTopFrac < 0.0f ? 0.0f : (vTopFrac > 1.0f ? 1.0f : vTopFrac);
+    float botF = vBotFrac < topF ? topF : (vBotFrac > 1.0f ? 1.0f : vBotFrac);
+    if (botF <= topF + 1e-4f) {
+        return 0.0f;
+    }
+    // Match overlayHistogram98Percentile's exact bottom-up row range [yMin, yMax)
+    // mapped into top-down rawTopDown row index (h - 1 - yGl).
+    int yMinGl = (int)floorf((1.0f - botF) * (float)h);
+    int yMaxGl = (int)ceilf((1.0f - topF) * (float)h);
+    if (yMinGl < 0) yMinGl = 0;
+    if (yMaxGl > h) yMaxGl = h;
+    if (yMinGl >= yMaxGl) {
+        return 0.0f;
+    }
+    int bins[256];
+    memset(bins, 0, sizeof(bins));
+    int total = 0;
+    for (int yGl = yMinGl; yGl < yMaxGl; yGl++) {
+        const float* row = rawTopDown + (size_t)(h - 1 - yGl) * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            float v = (depthRead(row[x], fallbackLo) - rangeLo) * rangeScale;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            int b = (int)(v * 255.0f + 0.5f);
+            if (b < 0) b = 0;
+            if (b >= 256) b = 255;
+            bins[b]++;
+            total++;
+        }
+    }
+    if (total <= 0) {
+        return 0.0f;
+    }
+    int targetCount = (total * 98 + 99) / 100;
+    int accum = 0;
+    int p98Bin = 0;
+    for (int b = 0; b < 256; b++) {
+        accum += bins[b];
+        if (accum >= targetCount) {
+            p98Bin = b;
+            break;
+        }
+    }
+    float d98 = (float)p98Bin / 255.0f;
+    float popOutNorm = d98 - convergence;
+    if (popOutNorm <= 0.0f) {
+        return 0.0f;
+    }
+    float phiDeg = 2.0f * separation * popOutNorm * screenFovDeg;
+    if (phiDeg < 0.0f) phiDeg = 0.0f;
+    if (phiDeg > 3.5f) phiDeg = 3.5f;
+    return phiDeg;
+}
+
+int depthCropContains(DepthCropRect r, float u, float v) {
+    return u >= r.x0 && u <= r.x0 + r.w && v >= r.y0 && v <= r.y0 + r.h;
+}
+
+void depthCropFullToActive(DepthCropRect r, float fullU, float fullV, float* outU, float* outV) {
+    float u = r.w > 1e-6f ? (fullU - r.x0) / r.w : 0.0f;
+    float v = r.h > 1e-6f ? (fullV - r.y0) / r.h : 0.0f;
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    if (outU != NULL) *outU = u;
+    if (outV != NULL) *outV = v;
+}
+
+void depthCropActiveToFull(DepthCropRect r, float actU, float actV, float* outU, float* outV) {
+    if (actU < 0.0f) actU = 0.0f;
+    if (actU > 1.0f) actU = 1.0f;
+    if (actV < 0.0f) actV = 0.0f;
+    if (actV > 1.0f) actV = 1.0f;
+    if (outU != NULL) *outU = r.x0 + actU * r.w;
+    if (outV != NULL) *outV = r.y0 + actV * r.h;
+}
+
+int depthCropMapOverlayBand(DepthCropRect r, float vTopFrac, float vBotFrac,
+                            float* outTopFrac, float* outBotFrac) {
+    if (r.h <= 1e-6f) {
+        return 0;
+    }
+    // Top-down [0..1] fraction of the active picture inside the full frame:
+    // v_plain.y = 1.0 is top (f = 0), v_plain.y = 0.0 is bottom (f = 1).
+    float activeTop = 1.0f - (r.y0 + r.h);
+    float activeBot = 1.0f - r.y0;
+    float lo = vTopFrac > activeTop ? vTopFrac : activeTop;
+    float hi = vBotFrac < activeBot ? vBotFrac : activeBot;
+    if (hi <= lo + 1e-4f) {
+        return 0;
+    }
+    float mappedTop = (lo - activeTop) / r.h;
+    float mappedBot = (hi - activeTop) / r.h;
+    if (mappedTop < 0.0f) mappedTop = 0.0f;
+    if (mappedTop > 1.0f) mappedTop = 1.0f;
+    if (mappedBot < 0.0f) mappedBot = 0.0f;
+    if (mappedBot > 1.0f) mappedBot = 1.0f;
+    if (mappedBot <= mappedTop + 1e-4f) {
+        return 0;
+    }
+    if (outTopFrac != NULL) *outTopFrac = mappedTop;
+    if (outBotFrac != NULL) *outBotFrac = mappedBot;
+    return 1;
+}
+
+void depthCropTexelBounds(DepthCropRect r, int w, int h,
+                          int* outMinX, int* outMaxX, int* outMinY, int* outMaxY) {
+    int minX = (int)ceilf(r.x0 * (float)w - 0.5f);
+    int maxX = (int)floorf((r.x0 + r.w) * (float)w - 0.5f);
+    int minY = (int)ceilf(r.y0 * (float)h - 0.5f);
+    int maxY = (int)floorf((r.y0 + r.h) * (float)h - 0.5f);
+    if (minX < 0) minX = 0;
+    if (minX > w - 1) minX = w - 1;
+    if (maxX < minX) maxX = minX;
+    if (maxX > w - 1) maxX = w - 1;
+    if (minY < 0) minY = 0;
+    if (minY > h - 1) minY = h - 1;
+    if (maxY < minY) maxY = minY;
+    if (maxY > h - 1) maxY = h - 1;
+    if (outMinX != NULL) *outMinX = minX;
+    if (outMaxX != NULL) *outMaxX = maxX;
+    if (outMinY != NULL) *outMinY = minY;
+    if (outMaxY != NULL) *outMaxY = maxY;
+}
+
+float depthCropEvalDepth(const float* activeDepth, int dw, int dh, DepthCropRect r,
+                         float fullU, float fullV, float convergence) {
+    if (activeDepth == NULL || dw <= 0 || dh <= 0 || !depthCropContains(r, fullU, fullV)) {
+        return convergence;
+    }
+    float au, av;
+    depthCropFullToActive(r, fullU, fullV, &au, &av);
+    float fx = au * (float)dw - 0.5f;
+    float fy = av * (float)dh - 0.5f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    if (x0 < 0) x0 = 0;
+    if (x0 >= dw) x0 = dw - 1;
+    if (x1 < 0) x1 = 0;
+    if (x1 >= dw) x1 = dw - 1;
+    if (y0 < 0) y0 = 0;
+    if (y0 >= dh) y0 = dh - 1;
+    if (y1 < 0) y1 = 0;
+    if (y1 >= dh) y1 = dh - 1;
+    float d00 = activeDepth[(size_t)y0 * dw + x0];
+    float d10 = activeDepth[(size_t)y0 * dw + x1];
+    float d01 = activeDepth[(size_t)y1 * dw + x0];
+    float d11 = activeDepth[(size_t)y1 * dw + x1];
+    float d0 = d00 + tx * (d10 - d00);
+    float d1 = d01 + tx * (d11 - d01);
+    return d0 + ty * (d1 - d0);
+}
+
+void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
+                        float* outLo, float* outHi) {
+    if (fullMap == NULL || w <= 0 || h <= 0) {
+        *outLo = 0.0f;
+        *outHi = 1.0f;
+        return;
+    }
+    int minX, maxX, minY, maxY;
+    depthCropTexelBounds(r, w, h, &minX, &maxX, &minY, &maxY);
+    float lo = INFINITY, hi = -INFINITY;
+    int finite = 0;
+    for (int y = minY; y <= maxY; y++) {
+        const float* row = fullMap + (size_t)y * w;
+        for (int x = minX; x <= maxX; x++) {
+            float v = row[x];
+            if (!isfinite(v)) {
+                continue;
+            }
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            finite++;
+        }
+    }
+    if (finite == 0) {
+        *outLo = 0.0f;
+        *outHi = 1.0f;
+        return;
+    }
+    if (hi <= lo) {
+        *outLo = lo;
+        *outHi = lo + fmaxf(1.0f, depthSpanFloor(lo));
+        return;
+    }
+    int hist[DEPTH_HIST_BINS];
+    memset(hist, 0, sizeof(hist));
+    float scale = DEPTH_HIST_BINS / (hi - lo);
+    for (int y = minY; y <= maxY; y++) {
+        const float* row = fullMap + (size_t)y * w;
+        for (int x = minX; x <= maxX; x++) {
+            float v = row[x];
+            if (!isfinite(v)) {
+                continue;
+            }
+            int b = (int)((v - lo) * scale);
+            if (b < 0) b = 0;
+            if (b >= DEPTH_HIST_BINS) b = DEPTH_HIST_BINS - 1;
+            hist[b]++;
+        }
+    }
+    int loTarget = (int)(finite * 0.02f);
+    int hiTarget = (int)(finite * 0.98f);
+    int acc = 0, loBin = 0, hiBin = DEPTH_HIST_BINS - 1;
+    for (int b = 0; b < DEPTH_HIST_BINS; b++) {
+        acc += hist[b];
+        if (acc >= loTarget) {
+            loBin = b;
+            break;
+        }
+    }
+    acc = 0;
+    for (int b = 0; b < DEPTH_HIST_BINS; b++) {
+        acc += hist[b];
+        if (acc >= hiTarget) {
+            hiBin = b;
+            break;
+        }
+    }
+    *outLo = lo + loBin / scale;
+    *outHi = lo + (hiBin + 1) / scale;
+    if (!(*outHi - *outLo >= depthSpanFloor(*outLo))) {
+        *outHi = *outLo + depthSpanFloor(*outLo);
+    }
+}
+
+void depthRgbaToRgbFloatScalar(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h) {
+    const float inv255 = 1.0f / 255.0f;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* src = rgbaBottomUp + (size_t)(h - 1 - y) * w * 4;
+        float* dst = rgbTopDown + (size_t)y * w * 3;
+        for (int x = 0; x < w; x++) {
+            dst[x * 3 + 0] = src[x * 4 + 0] * inv255;
+            dst[x * 3 + 1] = src[x * 4 + 1] * inv255;
+            dst[x * 3 + 2] = src[x * 4 + 2] * inv255;
+        }
+    }
+}
+
+void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float inv255 = 1.0f / 255.0f;
+    const float32x4_t scale = vdupq_n_f32(inv255);
+    for (int y = 0; y < h; y++) {
+        const unsigned char* src = rgbaBottomUp + (size_t)(h - 1 - y) * w * 4;
+        float* dst = rgbTopDown + (size_t)y * w * 3;
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint8x8x4_t px = vld4_u8(src + (size_t)x * 4);
+            uint16x8_t r16 = vmovl_u8(px.val[0]);
+            uint16x8_t g16 = vmovl_u8(px.val[1]);
+            uint16x8_t b16 = vmovl_u8(px.val[2]);
+
+            float32x4x3_t lo;
+            lo.val[0] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), scale);
+            lo.val[1] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), scale);
+            lo.val[2] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), scale);
+            vst3q_f32(dst + (size_t)x * 3, lo);
+
+            float32x4x3_t hi;
+            hi.val[0] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), scale);
+            hi.val[1] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), scale);
+            hi.val[2] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), scale);
+            vst3q_f32(dst + (size_t)(x + 4) * 3, hi);
+        }
+        for (; x < w; x++) {
+            dst[x * 3 + 0] = src[x * 4 + 0] * inv255;
+            dst[x * 3 + 1] = src[x * 4 + 1] * inv255;
+            dst[x * 3 + 2] = src[x * 4 + 2] * inv255;
+        }
+    }
+#else
+    depthRgbaToRgbFloatScalar(rgbaBottomUp, rgbTopDown, w, h);
+#endif
+}
+
+void depthSubsampleRaw(const float* raw, int w, int h, int stride,
+                       float* outSub, int* outSubW, int* outSubH) {
+    if (stride < 1) stride = 1;
+    int sx0 = w >= stride ? stride / 2 : 0;
+    int sy0 = h >= stride ? stride / 2 : 0;
+    int sw = 0, sh = 0;
+    for (int y = sy0; y < h; y += stride) {
+        const float* row = raw + (size_t)y * w;
+        int col = 0;
+        for (int x = sx0; x < w; x += stride) {
+            outSub[(size_t)sh * ((w - sx0 + stride - 1) / stride) + col] = row[x];
+            col++;
+        }
+        sw = col;
+        sh++;
+    }
+    if (outSubW != NULL) *outSubW = sw;
+    if (outSubH != NULL) *outSubH = sh;
+}
+
+void robustRangeSubsampled(const float* v, int w, int h, int stride,
+                           float* outLo, float* outHi) {
+    if (v == NULL || w <= 0 || h <= 0) {
+        *outLo = 0.0f;
+        *outHi = 1.0f;
+        return;
+    }
+    if (stride < 1) stride = 1;
+    int sx0 = w >= stride ? stride / 2 : 0;
+    int sy0 = h >= stride ? stride / 2 : 0;
+    float lo = INFINITY, hi = -INFINITY;
+    int finite = 0;
+    for (int y = sy0; y < h; y += stride) {
+        const float* row = v + (size_t)y * w;
+        for (int x = sx0; x < w; x += stride) {
+            float val = row[x];
+            if (!isfinite(val)) {
+                continue;
+            }
+            if (val < lo) lo = val;
+            if (val > hi) hi = val;
+            finite++;
+        }
+    }
+    if (finite == 0) {
+        *outLo = 0.0f;
+        *outHi = 1.0f;
+        return;
+    }
+    if (hi <= lo) {
+        *outLo = lo;
+        *outHi = lo + fmaxf(1.0f, depthSpanFloor(lo));
+        return;
+    }
+    int hist[DEPTH_HIST_BINS];
+    memset(hist, 0, sizeof(hist));
+    float scale = DEPTH_HIST_BINS / (hi - lo);
+    for (int y = sy0; y < h; y += stride) {
+        const float* row = v + (size_t)y * w;
+        for (int x = sx0; x < w; x += stride) {
+            float val = row[x];
+            if (!isfinite(val)) {
+                continue;
+            }
+            int b = (int)((val - lo) * scale);
+            if (b < 0) b = 0;
+            if (b >= DEPTH_HIST_BINS) b = DEPTH_HIST_BINS - 1;
+            hist[b]++;
+        }
+    }
+    int loTarget = (int)(finite * 0.02f);
+    int hiTarget = (int)(finite * 0.98f);
+    int acc = 0, loBin = 0, hiBin = DEPTH_HIST_BINS - 1;
+    for (int b = 0; b < DEPTH_HIST_BINS; b++) {
+        acc += hist[b];
+        if (acc >= loTarget) {
+            loBin = b;
+            break;
+        }
+    }
+    acc = 0;
+    for (int b = 0; b < DEPTH_HIST_BINS; b++) {
+        acc += hist[b];
+        if (acc >= hiTarget) {
+            hiBin = b;
+            break;
+        }
+    }
+    *outLo = lo + loBin / scale;
+    *outHi = lo + (hiBin + 1) / scale;
+    if (!(*outHi - *outLo >= depthSpanFloor(*outLo))) {
+        *outHi = *outLo + depthSpanFloor(*outLo);
+    }
+}
+
+float depthQuantizeFp16(float x) {
+    if (!isfinite(x)) {
+        return x;
+    }
+    uint32_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    uint32_t sign = (bits >> 31) & 1u;
+    int exp = (int)((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp > 15) {
+        return sign ? -65504.0f : 65504.0f;
+    }
+    if (exp < -24) {
+        return sign ? -0.0f : 0.0f;
+    }
+    if (exp < -14) {
+        // Subnormal binary16: 10-bit mantissa shifted down
+        uint32_t fullMant = mant | 0x800000u;
+        int shift = -14 - exp + 13;
+        uint32_t halfMant = (fullMant + (1u << (shift - 1))) >> shift;
+        float res = ldexpf((float)halfMant, -24);
+        return sign ? -res : res;
+    }
+    // Normal binary16: round 23-bit mantissa to 10 bits (round-to-nearest-even)
+    uint32_t roundBit = (mant >> 12) & 1u;
+    uint32_t sticky = mant & 0xFFFu;
+    uint32_t hMant = mant >> 13;
+    if (roundBit && (sticky || (hMant & 1u))) {
+        hMant++;
+        if (hMant == 0x400u) {
+            hMant = 0;
+            exp++;
+            if (exp > 15) {
+                return sign ? -65504.0f : 65504.0f;
+            }
+        }
+    }
+    uint32_t outBits = (sign << 31) | ((uint32_t)(exp + 127) << 23) | (hMant << 13);
+    float out = 0.0f;
+    memcpy(&out, &outBits, sizeof(out));
+    return out;
+}
+
+// Simulates GL_LINEAR + GL_CLAMP_TO_EDGE 1D sampling along one axis, matching
+// DEPTH_BLUR_FRAGMENT_SRC's paired-bilinear shader exactly.
+static float sampleLinear1D(const float* src, int w, int h, int x, int y,
+                            float uvOffX, float uvOffY) {
+    float fx = ((float)x + 0.5f) + uvOffX * (float)w - 0.5f;
+    float fy = ((float)y + 0.5f) + uvOffY * (float)h - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > (float)(w - 1)) fx = (float)(w - 1);
+    if (fy < 0.0f) fy = 0.0f;
+    if (fy > (float)(h - 1)) fy = (float)(h - 1);
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float s00 = src[(size_t)y0 * w + x0];
+    float s10 = src[(size_t)y0 * w + x1];
+    float s01 = src[(size_t)y1 * w + x0];
+    float s11 = src[(size_t)y1 * w + x1];
+    float a = s00 + tx * (s10 - s00);
+    float b = s01 + tx * (s11 - s01);
+    return a + ty * (b - a);
+}
+
+static void gpuBlurPassRef(const float* src, float* dst, int w, int h, int radius, int horiz) {
+    float stepX = horiz ? 1.0f / (float)w : 0.0f;
+    float stepY = horiz ? 0.0f : 1.0f / (float)h;
+    float inv = 1.0f / (float)(2 * radius + 1);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float sum = sampleLinear1D(src, w, h, x, y, 0.0f, 0.0f);
+            int k = 1;
+            for (; k + 1 <= radius; k += 2) {
+                float off = (float)k + 0.5f;
+                sum += 2.0f * (sampleLinear1D(src, w, h, x, y, off * stepX, off * stepY)
+                             + sampleLinear1D(src, w, h, x, y, -off * stepX, -off * stepY));
+            }
+            if (k <= radius) {
+                float off = (float)k;
+                sum += sampleLinear1D(src, w, h, x, y, off * stepX, off * stepY)
+                     + sampleLinear1D(src, w, h, x, y, -off * stepX, -off * stepY);
+            }
+            dst[(size_t)y * w + x] = depthQuantizeFp16(sum * inv);
+        }
+    }
+}
+
+void depthGpuRefRemapCrop(DepthGpuRefState* st, float* scratch, int w, int h,
+                          DepthCropRect prevCrop, DepthCropRect curCrop) {
+    if (st == NULL || scratch == NULL || !st->emaValid || depthCropEqual(prevCrop, curCrop)) {
+        return;
+    }
+    depthTauRemap(st->emaR32f, scratch, w, h, 1, prevCrop, curCrop);
+    if (st->subW > 0 && st->subH > 0) {
+        depthTauRemap(st->subTau, scratch, st->subW, st->subH, 0, prevCrop, curCrop);
+    }
+}
+
+void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
+                     const unsigned char* guideRgbaBottomUp,
+                     int w, int h, float dtSec, float tauSec, float rangeTauSec,
+                     int resetTexel, int resetRange,
+                     int remapping, int rx, int ry,
+                     float conv, float kg, float kl,
+                     unsigned char* outRgbaBottomUp) {
+    if (resetTexel) {
+        st->emaValid = 0;
+    }
+    if (resetRange) {
+        st->range.valid = 0;
+    }
+
+    int seed = !(tauSec > 0.0f) || !st->emaValid;
+    float alpha = seed ? 1.0f : depthTauAlpha(dtSec, tauSec);
+
+    // 1) CPU subsampled EMA + 2/98 percentile + range EMA
+    int sw = 0, sh = 0;
+    depthSubsampleRaw(modelOutput, w, h, DEPTH_STATS_STRIDE, st->subRaw, &sw, &sh);
+    st->subW = sw;
+    st->subH = sh;
+    depthTauBlend(st->subTau, st->subRaw, sw * sh, alpha, seed);
+    float lo, hi;
+    robustRange(st->subTau, sw * sh, &lo, &hi);
+    depthRangeStep(&st->range, lo, hi, dtSec, rangeTauSec);
+    float rangeLo = st->range.lo;
+    float rangeScale = depthRangeScale(&st->range);
+
+    // 2) GPU Pass 1 (DEPTH_EMA_NORM_FRAGMENT_SRC): R32F EMA + R16F normalized depth
+    for (int y = 0; y < h; y++) {
+        const float* rawRow = modelOutput + (size_t)(h - 1 - y) * w;
+        float* emaRow = st->emaR32f + (size_t)y * w;
+        float* normRow = st->normR16f + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            float rawVal = rawRow[x];
+            int rawFinite = isfinite(rawVal);
+            float emaVal;
+            if (seed) {
+                emaVal = rawVal;
+            }
+            else {
+                float prevVal = emaRow[x];
+                int prevFinite = isfinite(prevVal);
+                if (rawFinite) {
+                    emaVal = prevFinite ? (prevVal + alpha * (rawVal - prevVal)) : rawVal;
+                }
+                else {
+                    emaVal = prevVal;
+                }
+            }
+            emaRow[x] = emaVal;
+            float readVal = isfinite(emaVal) ? emaVal : lo;
+            float n = (readVal - rangeLo) * rangeScale;
+            if (n < 0.0f) n = 0.0f;
+            if (n > 1.0f) n = 1.0f;
+            normRow[x] = depthQuantizeFp16(n);
+        }
+    }
+    st->emaValid = (tauSec > 0.0f) ? 1 : 0;
+
+    // 3) GPU Passes 2-7 (DEPTH_BLUR_FRAGMENT_SRC): 3x separable paired-bilinear box blur
+    if (remapping) {
+        gpuBlurPassRef(st->normR16f, st->blurA, w, h, rx, 1);
+        gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
+        gpuBlurPassRef(st->blurB, st->blurA, w, h, rx, 1);
+        gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
+        gpuBlurPassRef(st->blurB, st->blurA, w, h, rx, 1);
+        gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
+    }
+
+    // 4) GPU Final Pass (DEPTH_REMAP_PACK_FRAGMENT_SRC): remap + pack into RGBA8
+    for (int y = 0; y < h; y++) {
+        const float* normRow = st->normR16f + (size_t)y * w;
+        const float* lowRow = st->blurB + (size_t)y * w;
+        const unsigned char* gRow = guideRgbaBottomUp + (size_t)y * w * 4;
+        unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            float n = normRow[x];
+            float v = remapping ? (conv + kg * (lowRow[x] - conv) + kl * (n - lowRow[x])) : n;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            dst[x * 4 + 0] = gRow[x * 4 + 0];
+            dst[x * 4 + 1] = gRow[x * 4 + 1];
+            dst[x * 4 + 2] = gRow[x * 4 + 2];
+            dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+        }
+    }
 }

@@ -423,6 +423,16 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
+                    item("depth-aligned") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_depth_aligned_title),
+                            sub = stringResource(R.string.settings_depth_aligned_sub),
+                        ) {
+                            WallSwitch(snapshot.depthAligned) {
+                                update { StreamSettingsMapper.setDepthAligned(store, it) }
+                            }
+                        }
+                    }
                     item("dm-float") {
                         val floatLabel = if (paletteGlobal.floatPct <= 0) {
                             stringResource(R.string.vr_palette_float_flat)

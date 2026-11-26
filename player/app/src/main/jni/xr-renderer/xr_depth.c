@@ -25,12 +25,14 @@ int initDepthModel(XrCtx* ctx) {
         return 0;
     }
     ctx->downscaleTexMatrixUniform = glGetUniformLocation(ctx->downscaleProgram, "u_texmatrix");
+    ctx->downscaleCropUniform = glGetUniformLocation(ctx->downscaleProgram, "u_crop");
     glUseProgram(ctx->downscaleProgram);
     glUniform1i(glGetUniformLocation(ctx->downscaleProgram, "u_texture"), 0);
     // One destination texel on each axis, so the box filter spans one texel
     // of the map at any size. Fixed for the session, so set once here.
     glUniform2f(glGetUniformLocation(ctx->downscaleProgram, "u_texel"),
                 1.0f / (float)w, 1.0f / (float)h);
+    glUniform4f(ctx->downscaleCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
 
     glGenTextures(1, &ctx->downscaleTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->downscaleTexture);
@@ -106,14 +108,97 @@ int initDepthModel(XrCtx* ctx) {
     ctx->depthLow = malloc(count * sizeof(float));
     ctx->depthScratch = malloc(count * sizeof(float));
     ctx->depthColSums = malloc((size_t)w * sizeof(float));
+    int subW = (w + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE;
+    int subH = (h + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE;
+    ctx->depthSubCap = subW * subH;
+    ctx->depthSubRaw = malloc((size_t)ctx->depthSubCap * sizeof(float));
+    ctx->depthSubTau = malloc((size_t)ctx->depthSubCap * sizeof(float));
+    ctx->depthSubNorm = malloc((size_t)ctx->depthSubCap * sizeof(float));
     if (!pairsOk || ctx->depthUploadBuf == NULL || ctx->depthNorm == NULL ||
             ctx->depthTau == NULL || ctx->depthLow == NULL ||
-            ctx->depthScratch == NULL || ctx->depthColSums == NULL) {
+            ctx->depthScratch == NULL || ctx->depthColSums == NULL ||
+            ctx->depthSubRaw == NULL || ctx->depthSubTau == NULL ||
+            ctx->depthSubNorm == NULL) {
         LOGE("depth staging buffer allocation failed");
         return 0;
     }
 
-    LOGI("depth model staging ready at %dx%d", w, h);
+    // Dedicated fine-resolution (model-input sized) bar detector for localMedia
+    // depth cropping, completely independent of ambilight's 32x32 sample pass.
+    if (ctx->localMedia) {
+        glGenTextures(1, &ctx->depthBarTexture);
+        glBindTexture(GL_TEXTURE_2D, ctx->depthBarTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &ctx->depthBarFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->depthBarFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->depthBarTexture, 0);
+        GLenum barStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (barStatus != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth bar detector FBO incomplete (0x%x), depth crop disabled", barStatus);
+            glDeleteFramebuffers(1, &ctx->depthBarFbo);
+            glDeleteTextures(1, &ctx->depthBarTexture);
+            ctx->depthBarFbo = 0;
+            ctx->depthBarTexture = 0;
+        }
+        else {
+            glGenBuffers(1, &ctx->depthBarPbo);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, ctx->depthBarPbo);
+            glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)(count * 4), NULL, GL_STREAM_READ);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
+    }
+
+    // Plan native-resolution ring memory within the ~300 MB VRAM cap (reducing
+    // ring length before ever bypassing; never downscaling source resolution).
+    ctx->alignRingSlots = 0;
+    ctx->alignRingW = 0;
+    ctx->alignRingH = 0;
+    if (atomic_load_explicit(&ctx->depthAlignedEligible, memory_order_relaxed)) {
+        float initFps = ctx->streamFps > 0 ? (float)ctx->streamFps : 30.0f;
+        size_t plannedBytes = 0;
+        int planOk = depthAlignPlanRingMemory(ctx->videoWidth, ctx->videoHeight, w, h,
+                                              initFps, 1.0f,
+                                              &ctx->alignRingW, &ctx->alignRingH,
+                                              &ctx->alignRingSlots, &plannedBytes);
+        if (!planOk || ctx->alignRingSlots <= 0) {
+            ctx->alignRingSlots = 0;
+            ctx->alignRingGlFailed = 1;
+            LOGEV("depth align bypassed: source %dx%d @ %.0f fps needs %.1f MiB (> %.0f MiB VRAM cap)",
+                  ctx->videoWidth, ctx->videoHeight, initFps,
+                  (double)plannedBytes / (1024.0 * 1024.0),
+                  (double)DEPTH_ALIGN_VRAM_BUDGET_BYTES / (1024.0 * 1024.0));
+        }
+        else {
+            depthAlignSetCapacity(&ctx->alignRing, ctx->alignRingSlots);
+            unsigned char* flat = malloc(count * 4);
+            if (flat != NULL) {
+                memset(flat, 128, count * 4);
+                glGenTextures(ctx->alignRingSlots, ctx->alignDepthTex);
+                for (int i = 0; i < ctx->alignRingSlots; i++) {
+                    glBindTexture(GL_TEXTURE_2D, ctx->alignDepthTex[i]);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                }
+                free(flat);
+            }
+            else {
+                ctx->alignRingSlots = 0;
+                ctx->alignRingGlFailed = 1;
+                LOGW("depth align: could not allocate flat seed buffer for depth ring");
+            }
+        }
+    }
+
+    LOGI("depth model staging ready at %dx%d (stats grid %dx%d)", w, h, subW, subH);
     return 1;
 }
 
@@ -149,12 +234,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetModelOutput(JNIEnv* env, jo
 // stage thread waits on the fence left behind here and maps the buffer into
 // the pair's model input, in nativeFinishDepthCapture, on a thread with no
 // frame deadline to miss. Java only hands over a pair nothing else is using.
-JNIEXPORT jlong JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeCaptureDepthInput(JNIEnv* env, jobject thiz,
-                                                                    jlong handle,
-                                                                    jfloatArray texMatrixArr,
-                                                                    jint pair) {
-    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+static jlong captureDepthInputImpl(XrCtx* ctx, const float* texMatrix, int pair,
+                                   int alignSlot, uint64_t alignSeq) {
     if (ctx == NULL || ctx->depthPbos[0] == 0 || !pairOk(pair)) {
         return 0;
     }
@@ -162,19 +243,26 @@ Java_com_limelight_binding_video_XrRenderer_nativeCaptureDepthInput(JNIEnv* env,
     const int h = ctx->depthTexH;
     int64_t startNs = nowNs();
 
-    float texMatrix[16];
-    (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
-
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->downscaleFbo);
     glViewport(0, 0, w, h);
     if (ctx->srgbWriteControl) {
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
 
+    // Advance any ~200 ms crop cross-fade and snapshot the active crop rect for
+    // this pair (PC streaming stays uncropped).
+    depthCropTickFade(&ctx->depthCrop, startNs);
+    DepthCropRect crop = (ctx->localMedia && ctx->depthCropEnabled)
+            ? ctx->depthCrop.rect : depthCropFull();
+    ctx->pairCrop[pair] = crop;
+    ctx->pairAlignSlot[pair] = alignSlot;
+    ctx->pairAlignSeq[pair] = alignSeq;
+
     glUseProgram(ctx->downscaleProgram);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
     glUniformMatrix4fv(ctx->downscaleTexMatrixUniform, 1, GL_FALSE, texMatrix);
+    glUniform4f(ctx->downscaleCropUniform, crop.x0, crop.y0, crop.w, crop.h);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -205,11 +293,40 @@ Java_com_limelight_binding_video_XrRenderer_nativeCaptureDepthInput(JNIEnv* env,
     return nowNs() - startNs;
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeCaptureDepthInput(JNIEnv* env, jobject thiz,
+                                                                    jlong handle,
+                                                                    jfloatArray texMatrixArr,
+                                                                    jint pair) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return 0;
+    }
+    float texMatrix[16];
+    (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+    return captureDepthInputImpl(ctx, texMatrix, pair, -1, 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeCaptureDepthInputForSlot(
+        JNIEnv* env, jobject thiz, jlong handle, jfloatArray texMatrixArr,
+        jint pair, jint alignSlot, jlong alignSeq) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return 0;
+    }
+    float texMatrix[16];
+    (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+    return captureDepthInputImpl(ctx, texMatrix, pair, alignSlot, (uint64_t)alignSeq);
+}
+
 // The scene cut detector, on the capture just copied into the pair's model
 // input. Captures are finished in the order they were taken, so the detector
 // steps through them in order, and what it finds stays with the pair until
 // the map made from it goes up.
 static void depthCutCheck(XrCtx* ctx, int pair, int w, int h) {
+    ctx->pairCutFlags[pair] = 0;
+    ctx->pairReturnedToBefore[pair] = 0;
     int level = ctx->depthCutLevel;
     if (level == 0) {
         depthCutClear(&ctx->depthCut);
@@ -218,6 +335,7 @@ static void depthCutCheck(XrCtx* ctx, int pair, int w, int h) {
 
     DepthThumb thumb;
     depthThumbMake(&thumb, ctx->modelInput[pair], w, h);
+    int wasPending = ctx->depthCut.pending;
     // What the detector is about to judge, taken before the step moves it on
     int trace = level >= 2;
     float td = -1.0f, th = -1.0f, td2 = -1.0f, th2 = -1.0f, tcorr = 0.0f;
@@ -236,6 +354,8 @@ static void depthCutCheck(XrCtx* ctx, int pair, int w, int h) {
     }
     float diff, hist;
     int cut = depthCutStep(&ctx->depthCut, &thumb, &diff, &hist);
+    ctx->pairCutFlags[pair] = cut;
+    ctx->pairReturnedToBefore[pair] = (wasPending && !(cut & DEPTH_CUT_CONFIRMED)) ? 1 : 0;
     ctx->depthCutChecks++;
     if (trace) {
         // One fixed line per capture, for a parser: the count of captures
@@ -309,26 +429,44 @@ Java_com_limelight_binding_video_XrRenderer_nativeFinishDepthCapture(JNIEnv* env
     glBindBuffer(GL_PIXEL_PACK_BUFFER, ctx->depthPbos[slot]);
     const unsigned char* pixels = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0,
                                                    (GLsizeiptr)w * h * 4, GL_MAP_READ_BIT);
+    int64_t mappedNs = nowNs();
     if (pixels == NULL) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         LOGW("depth readback could not be mapped: 0x%x", glGetError());
         return -1;
     }
 
-    for (int y = 0; y < h; y++) {
-        const unsigned char* src = pixels + (size_t)(h - 1 - y) * w * 4;
-        float* dst = ctx->modelInput[pair] + (size_t)y * w * 3;
-        for (int x = 0; x < w; x++) {
-            dst[x * 3 + 0] = src[x * 4 + 0] * (1.0f / 255.0f);
-            dst[x * 3 + 1] = src[x * 4 + 1] * (1.0f / 255.0f);
-            dst[x * 3 + 2] = src[x * 4 + 2] * (1.0f / 255.0f);
-        }
+    // Upload the raw bottom-up RGBA8 guide colour directly for GPU post-processing
+    // while pixels are already mapped, eliminating the CPU float->u8 roundtrip.
+    ctx->pairHasGuideTex[pair] = 0;
+    ctx->pairGuideUploadNs[pair] = 0;
+    if (ctx->localMedia && ctx->gpuPostReady
+            && atomic_load_explicit(&ctx->depthGpuPostEnabled, memory_order_relaxed)) {
+        int64_t g0 = nowNs();
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuGuideTex[pair]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        ctx->pairGuideUploadNs[pair] = nowNs() - g0;
+        ctx->pairHasGuideTex[pair] = 1;
     }
+
+    // Bundled LiteRT 1.4.2 GPU delegate exports no GL texture/SSBO tensor binding
+    // API, so input still passes through a CPU ByteBuffer; ARM NEON vectorisation
+    // converts 8 RGBA8 pixels per iteration into top-down float32 RGB.
+    int64_t convStartNs = nowNs();
+    depthRgbaToRgbFloat(pixels, ctx->modelInput[pair], w, h);
+    int64_t convDoneNs = nowNs();
 
     glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     depthCutCheck(ctx, pair, w, h);
-    return nowNs() - startNs;
+    int64_t cutDoneNs = nowNs();
+
+    ctx->profInputCount++;
+    ctx->profInputWaitNs += (mappedNs - startNs);
+    ctx->profInputConvNs += (convDoneNs - convStartNs);
+    ctx->profInputCutNs += (cutDoneNs - convDoneNs);
+    return cutDoneNs - startNs;
 }
 
 static void destroyContext(XrCtx* ctx, EGLContext* context, EGLSurface* surface) {
@@ -391,6 +529,241 @@ Java_com_limelight_binding_video_XrRenderer_nativeDepthGaveUp(JNIEnv* env, jobje
     }
 }
 
+// Creates a single-channel or RGBA texture at depth map resolution on depthStageContext.
+static GLuint makeStageTex(int w, int h, GLint internalFormat, GLenum format,
+                           GLenum type, GLint filter) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
+}
+
+static void destroyDepthGpuPost(XrCtx* ctx) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (ctx->gpuEmaFbos[0] != 0 || ctx->gpuEmaFbos[1] != 0) {
+        glDeleteFramebuffers(2, ctx->gpuEmaFbos);
+        ctx->gpuEmaFbos[0] = ctx->gpuEmaFbos[1] = 0;
+    }
+    if (ctx->gpuBlurFbos[0] != 0 || ctx->gpuBlurFbos[1] != 0) {
+        glDeleteFramebuffers(2, ctx->gpuBlurFbos);
+        ctx->gpuBlurFbos[0] = ctx->gpuBlurFbos[1] = 0;
+    }
+    if (ctx->gpuSlotFbos[0] != 0) {
+        glDeleteFramebuffers(DEPTH_TEX_COUNT, ctx->gpuSlotFbos);
+        memset(ctx->gpuSlotFbos, 0, sizeof(ctx->gpuSlotFbos));
+    }
+    if (ctx->alignDepthSlotFbos[0] != 0 && ctx->alignRingSlots > 0) {
+        glDeleteFramebuffers(ctx->alignRingSlots, ctx->alignDepthSlotFbos);
+        memset(ctx->alignDepthSlotFbos, 0, sizeof(ctx->alignDepthSlotFbos));
+    }
+    ctx->alignDepthSlotFbosReady = 0;
+    if (ctx->gpuRawTex != 0) {
+        glDeleteTextures(1, &ctx->gpuRawTex);
+        ctx->gpuRawTex = 0;
+    }
+    if (ctx->gpuGuideTex[0] != 0) {
+        glDeleteTextures(DEPTH_PAIRS, ctx->gpuGuideTex);
+        memset(ctx->gpuGuideTex, 0, sizeof(ctx->gpuGuideTex));
+    }
+    if (ctx->gpuEmaTex[0] != 0 || ctx->gpuEmaTex[1] != 0) {
+        glDeleteTextures(2, ctx->gpuEmaTex);
+        ctx->gpuEmaTex[0] = ctx->gpuEmaTex[1] = 0;
+    }
+    if (ctx->gpuNormTex != 0) {
+        glDeleteTextures(1, &ctx->gpuNormTex);
+        ctx->gpuNormTex = 0;
+    }
+    if (ctx->gpuBlurTex[0] != 0 || ctx->gpuBlurTex[1] != 0) {
+        glDeleteTextures(2, ctx->gpuBlurTex);
+        ctx->gpuBlurTex[0] = ctx->gpuBlurTex[1] = 0;
+    }
+    if (ctx->gpuPostVbo != 0) {
+        glDeleteBuffers(1, &ctx->gpuPostVbo);
+        ctx->gpuPostVbo = 0;
+    }
+    if (ctx->gpuEmaNormProgram != 0) {
+        glDeleteProgram(ctx->gpuEmaNormProgram);
+        ctx->gpuEmaNormProgram = 0;
+    }
+    if (ctx->gpuBlurProgram != 0) {
+        glDeleteProgram(ctx->gpuBlurProgram);
+        ctx->gpuBlurProgram = 0;
+    }
+    if (ctx->gpuRemapProgram != 0) {
+        glDeleteProgram(ctx->gpuRemapProgram);
+        ctx->gpuRemapProgram = 0;
+    }
+    ctx->gpuPostReady = 0;
+    ctx->gpuEmaValid = 0;
+    ctx->gpuEmaIndex = 0;
+}
+
+// Initialises GPU depth post-processing shaders, textures and FBOs on
+// depthStageContext (FBOs are per-context in GLES 3.0 and not shared).
+// PC streaming (!localMedia) leaves its existing CPU path untouched.
+static void initDepthGpuPost(XrCtx* ctx) {
+    ctx->gpuPostReady = 0;
+    if (!ctx->localMedia) {
+        return;
+    }
+    const char* glExts = (const char*)glGetString(GL_EXTENSIONS);
+    if (glExts == NULL || strstr(glExts, "GL_EXT_color_buffer_float") == NULL) {
+        LOGW("depth GPU post: GL_EXT_color_buffer_float unavailable, using CPU path");
+        return;
+    }
+
+    const int w = ctx->depthTexW;
+    const int h = ctx->depthTexH;
+
+    if (!linkProgram(&ctx->gpuEmaNormProgram, DEPTH_EMA_NORM_FRAGMENT_SRC, "depth ema/norm")
+            || !linkProgram(&ctx->gpuBlurProgram, DEPTH_BLUR_FRAGMENT_SRC, "depth blur")
+            || !linkProgram(&ctx->gpuRemapProgram, DEPTH_REMAP_PACK_FRAGMENT_SRC, "depth remap")) {
+        destroyDepthGpuPost(ctx);
+        return;
+    }
+
+    ctx->gpuEmaSizeUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_size");
+    ctx->gpuEmaAlphaUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_alpha");
+    ctx->gpuEmaSeedUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_seed");
+    ctx->gpuEmaFallbackLoUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_fallbackLo");
+    ctx->gpuEmaRangeLoUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_rangeLo");
+    ctx->gpuEmaRangeScaleUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_rangeScale");
+    ctx->gpuEmaPrevCropUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_prevCrop");
+    ctx->gpuEmaCurCropUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_curCrop");
+    ctx->gpuEmaCropChangedUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_cropChanged");
+    glUseProgram(ctx->gpuEmaNormProgram);
+    glUniform1i(glGetUniformLocation(ctx->gpuEmaNormProgram, "u_raw"), 0);
+    glUniform1i(glGetUniformLocation(ctx->gpuEmaNormProgram, "u_prevEma"), 1);
+    glUniform2i(ctx->gpuEmaSizeUniform, w, h);
+    glUniform4f(ctx->gpuEmaPrevCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform4f(ctx->gpuEmaCurCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->gpuEmaCropChangedUniform, 0.0f);
+
+    ctx->gpuBlurStepUniform = glGetUniformLocation(ctx->gpuBlurProgram, "u_step");
+    ctx->gpuBlurRadiusUniform = glGetUniformLocation(ctx->gpuBlurProgram, "u_radius");
+    glUseProgram(ctx->gpuBlurProgram);
+    glUniform1i(glGetUniformLocation(ctx->gpuBlurProgram, "u_src"), 0);
+
+    ctx->gpuRemapOnUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_remapping");
+    ctx->gpuRemapConvUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_conv");
+    ctx->gpuRemapKgUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_kg");
+    ctx->gpuRemapKlUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_kl");
+    glUseProgram(ctx->gpuRemapProgram);
+    glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_guide"), 0);
+    glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_norm"), 1);
+    glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_low"), 2);
+
+    glGenBuffers(1, &ctx->gpuPostVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->gpuPostVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(VERTEX_DATA), VERTEX_DATA, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    ctx->gpuRawTex = makeStageTex(w, h, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    for (int i = 0; i < DEPTH_PAIRS; i++) {
+        ctx->gpuGuideTex[i] = makeStageTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
+    }
+    ctx->gpuEmaTex[0] = makeStageTex(w, h, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    ctx->gpuEmaTex[1] = makeStageTex(w, h, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    ctx->gpuNormTex = makeStageTex(w, h, GL_R16F, GL_RED, GL_HALF_FLOAT, GL_LINEAR);
+    ctx->gpuBlurTex[0] = makeStageTex(w, h, GL_R16F, GL_RED, GL_HALF_FLOAT, GL_LINEAR);
+    ctx->gpuBlurTex[1] = makeStageTex(w, h, GL_R16F, GL_RED, GL_HALF_FLOAT, GL_LINEAR);
+
+    static const GLenum EMA_DRAW_BUFS[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+    glGenFramebuffers(2, ctx->gpuEmaFbos);
+    for (int i = 0; i < 2; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->gpuEmaFbos[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->gpuEmaTex[i], 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D,
+                               ctx->gpuNormTex, 0);
+        glDrawBuffers(2, EMA_DRAW_BUFS);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth GPU post: EMA MRT FBO incomplete (0x%x), falling back to CPU", st);
+            destroyDepthGpuPost(ctx);
+            return;
+        }
+    }
+
+    glGenFramebuffers(2, ctx->gpuBlurFbos);
+    for (int i = 0; i < 2; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->gpuBlurFbos[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->gpuBlurTex[i], 0);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth GPU post: blur FBO incomplete (0x%x), falling back to CPU", st);
+            destroyDepthGpuPost(ctx);
+            return;
+        }
+    }
+
+    glGenFramebuffers(DEPTH_TEX_COUNT, ctx->gpuSlotFbos);
+    for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->gpuSlotFbos[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->depthTextures[i], 0);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth GPU post: slot FBO incomplete (0x%x), falling back to CPU", st);
+            destroyDepthGpuPost(ctx);
+            return;
+        }
+    }
+
+    ctx->alignDepthSlotFbosReady = 0;
+    if (ctx->alignDepthTex[0] != 0 && ctx->alignRingSlots > 0) {
+        glGenFramebuffers(ctx->alignRingSlots, ctx->alignDepthSlotFbos);
+        int allOk = 1;
+        for (int i = 0; i < ctx->alignRingSlots; i++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignDepthSlotFbos[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                   ctx->alignDepthTex[i], 0);
+            GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (st != GL_FRAMEBUFFER_COMPLETE) {
+                LOGW("depth GPU post: align slot %d FBO incomplete (0x%x)", i, st);
+                allOk = 0;
+                break;
+            }
+        }
+        if (allOk) {
+            ctx->alignDepthSlotFbosReady = 1;
+        }
+        else {
+            glDeleteFramebuffers(ctx->alignRingSlots, ctx->alignDepthSlotFbos);
+            memset(ctx->alignDepthSlotFbos, 0, sizeof(ctx->alignDepthSlotFbos));
+        }
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+
+    ctx->gpuPostReady = 1;
+    ctx->gpuEmaIndex = 0;
+    ctx->gpuEmaValid = 0;
+    LOGEV("depth GPU post-processing ready at %dx%d (R32F EMA + R16F 3x separable blur)", w, h);
+}
+
+static void drawStageQuad(XrCtx* ctx) {
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->gpuPostVbo);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (const void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (const void*)8);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 // The same for the stage thread, called once from it before it touches GL
 JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeBindDepthStageContext(JNIEnv* env, jobject thiz,
@@ -399,7 +772,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeBindDepthStageContext(JNIEnv* 
     if (ctx == NULL) {
         return JNI_FALSE;
     }
-    return bindContext(ctx, &ctx->depthStageContext, &ctx->depthStagePbuffer, "depth stage");
+    jboolean ok = bindContext(ctx, &ctx->depthStageContext, &ctx->depthStagePbuffer, "depth stage");
+    if (ok == JNI_TRUE) {
+        initDepthGpuPost(ctx);
+    }
+    return ok;
 }
 
 JNIEXPORT void JNICALL
@@ -410,6 +787,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUnbindDepthStageContext(JNIEnv
     if (ctx == NULL) {
         return;
     }
+    destroyDepthGpuPost(ctx);
     unbindContext(ctx, &ctx->depthStageContext, &ctx->depthStagePbuffer);
 }
 
@@ -419,8 +797,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUnbindDepthStageContext(JNIEnv
 // range, since the range is smoothed over a history of its own and has to be
 // found on the map that is drawn. Hands back the map to normalise, which is
 // the model output itself when the time constant is 0.
-static const float* depthTauMap(XrCtx* ctx, const float* output, int count, int64_t now) {
-    int tauMs = ctx->depthTauMs;
+static const float* depthTauMap(XrCtx* ctx, const float* output, int count, int64_t now,
+                                int tauMs) {
     if (tauMs <= 0) {
         ctx->depthTauValid = 0;
         return output;
@@ -455,6 +833,139 @@ static const float* depthTauMap(XrCtx* ctx, const float* output, int count, int6
 // a different one in the same share group, would see the result. A fence is
 // something that context can wait on itself, at the point it samples the
 // texture.
+static void resetDepthProfWindow(XrCtx* ctx, int64_t now) {
+    ctx->profWindowStartNs = now;
+    ctx->profInputCount = 0;
+    ctx->profInputWaitNs = 0;
+    ctx->profInputConvNs = 0;
+    ctx->profInputCutNs = 0;
+    ctx->profPostCount = 0;
+    ctx->profEmaNs = 0;
+    ctx->profStatsNs = 0;
+    ctx->profNormNs = 0;
+    ctx->profBlurNs = 0;
+    ctx->profRemapNs = 0;
+    ctx->profUploadNs = 0;
+    ctx->profOverlayNs = 0;
+    ctx->profTotalNs = 0;
+}
+
+static void maybeLogDepthProf(XrCtx* ctx, int useGpu, int remapping, int64_t now) {
+    if (ctx->profWindowStartNs == 0) {
+        ctx->profWindowStartNs = now;
+        return;
+    }
+    if (now - ctx->profWindowStartNs < DEPTH_PROF_LOG_NS || ctx->profPostCount <= 0) {
+        return;
+    }
+    double nPost = (double)ctx->profPostCount;
+    double nIn = ctx->profInputCount > 0 ? (double)ctx->profInputCount : 1.0;
+    LOGI("Depth post (%s, %dx%d, remap %d, %d maps/5s): "
+         "in[wait %.2f conv %.2f cut %.2f] "
+         "post[total %.2f = ema %.2f stats %.2f norm %.2f blur %.2f remap %.2f upload %.2f ovl %.2f] ms",
+         useGpu ? "GPU" : "CPU", ctx->depthTexW, ctx->depthTexH, remapping, ctx->profPostCount,
+         ctx->profInputWaitNs / nIn / 1e6,
+         ctx->profInputConvNs / nIn / 1e6,
+         ctx->profInputCutNs / nIn / 1e6,
+         ctx->profTotalNs / nPost / 1e6,
+         ctx->profEmaNs / nPost / 1e6,
+         ctx->profStatsNs / nPost / 1e6,
+         ctx->profNormNs / nPost / 1e6,
+         ctx->profBlurNs / nPost / 1e6,
+         ctx->profRemapNs / nPost / 1e6,
+         ctx->profUploadNs / nPost / 1e6,
+         ctx->profOverlayNs / nPost / 1e6);
+    resetDepthProfWindow(ctx, now);
+}
+
+static void updateOverlayForegroundPhi(XrCtx* ctx, const float* normBuf, int nw, int nh,
+                                       DepthCropRect crop, float conv) {
+    if (!ctx->localMedia) {
+        return;
+    }
+    float sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
+    float fov = ctx->lastScreenFovDeg > 1.0f ? ctx->lastScreenFovDeg : 50.0f;
+    uint32_t dTopBits = atomic_load_explicit(&ctx->danmakuBandTopBits, memory_order_relaxed);
+    uint32_t dBotBits = atomic_load_explicit(&ctx->danmakuBandBotBits, memory_order_relaxed);
+    float dmTop = 0.0f, dmBot = 0.0f;
+    memcpy(&dmTop, &dTopBits, sizeof(dmTop));
+    memcpy(&dmBot, &dBotBits, sizeof(dmBot));
+    float phiDeg = 0.0f;
+    float dmActTop = 0.0f, dmActBot = 0.0f;
+    if (dmBot > dmTop + 0.001f
+            && depthCropMapOverlayBand(crop, dmTop, dmBot, &dmActTop, &dmActBot)) {
+        phiDeg = overlayHistogram98Percentile(normBuf, nw, nh, dmActTop, dmActBot,
+                                              conv, sep, fov);
+    }
+    uint32_t bits = 0;
+    memcpy(&bits, &phiDeg, sizeof(bits));
+    atomic_store_explicit(&ctx->depthContentPhiBits, bits, memory_order_relaxed);
+
+    // G3: also measure 98th-percentile foreground disparity inside the subtitle box
+    // (0, 0 published by xr_layers.c when SUBTITLE_POS_BELOW/fallbackAbove = zero picture overlap).
+    uint32_t sTopBits = atomic_load_explicit(&ctx->subtitleBandTopBits, memory_order_relaxed);
+    uint32_t sBotBits = atomic_load_explicit(&ctx->subtitleBandBotBits, memory_order_relaxed);
+    float subTop = 0.0f, subBot = 0.0f;
+    memcpy(&subTop, &sTopBits, sizeof(subTop));
+    memcpy(&subBot, &sBotBits, sizeof(subBot));
+    float subPhiDeg = 0.0f;
+    float subActTop = 0.0f, subActBot = 0.0f;
+    if (subBot > subTop + 0.001f
+            && depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
+        subPhiDeg = overlayHistogram98Percentile(normBuf, nw, nh, subActTop, subActBot,
+                                                 conv, sep, fov);
+    }
+    uint32_t subBits = 0;
+    memcpy(&subBits, &subPhiDeg, sizeof(subBits));
+    atomic_store_explicit(&ctx->subtitleContentPhiBits, subBits, memory_order_relaxed);
+    // S3: increment sequence with release order so subtitleDepthStep samples once per depth map
+    atomic_fetch_add_explicit(&ctx->subtitleContentPhiSeq, 1, memory_order_release);
+}
+
+static void updateOverlayForegroundPhiRaw(XrCtx* ctx, const float* rawTopDown, int w, int h,
+                                          DepthCropRect crop, float fallbackLo, float rangeLo,
+                                          float rangeScale, float conv) {
+    if (!ctx->localMedia) {
+        return;
+    }
+    float sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
+    float fov = ctx->lastScreenFovDeg > 1.0f ? ctx->lastScreenFovDeg : 50.0f;
+    uint32_t dTopBits = atomic_load_explicit(&ctx->danmakuBandTopBits, memory_order_relaxed);
+    uint32_t dBotBits = atomic_load_explicit(&ctx->danmakuBandBotBits, memory_order_relaxed);
+    float dmTop = 0.0f, dmBot = 0.0f;
+    memcpy(&dmTop, &dTopBits, sizeof(dmTop));
+    memcpy(&dmBot, &dBotBits, sizeof(dmBot));
+    float phiDeg = 0.0f;
+    float dmActTop = 0.0f, dmActBot = 0.0f;
+    if (dmBot > dmTop + 0.001f
+            && depthCropMapOverlayBand(crop, dmTop, dmBot, &dmActTop, &dmActBot)) {
+        phiDeg = overlayHistogram98PercentileRawTopDown(rawTopDown, w, h, dmActTop, dmActBot,
+                                                        fallbackLo, rangeLo, rangeScale,
+                                                        conv, sep, fov);
+    }
+    uint32_t bits = 0;
+    memcpy(&bits, &phiDeg, sizeof(bits));
+    atomic_store_explicit(&ctx->depthContentPhiBits, bits, memory_order_relaxed);
+
+    uint32_t sTopBits = atomic_load_explicit(&ctx->subtitleBandTopBits, memory_order_relaxed);
+    uint32_t sBotBits = atomic_load_explicit(&ctx->subtitleBandBotBits, memory_order_relaxed);
+    float subTop = 0.0f, subBot = 0.0f;
+    memcpy(&subTop, &sTopBits, sizeof(subTop));
+    memcpy(&subBot, &sBotBits, sizeof(subBot));
+    float subPhiDeg = 0.0f;
+    float subActTop = 0.0f, subActBot = 0.0f;
+    if (subBot > subTop + 0.001f
+            && depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
+        subPhiDeg = overlayHistogram98PercentileRawTopDown(rawTopDown, w, h, subActTop, subActBot,
+                                                           fallbackLo, rangeLo, rangeScale,
+                                                           conv, sep, fov);
+    }
+    uint32_t subBits = 0;
+    memcpy(&subBits, &subPhiDeg, sizeof(subBits));
+    atomic_store_explicit(&ctx->subtitleContentPhiBits, subBits, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctx->subtitleContentPhiSeq, 1, memory_order_release);
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobject thiz,
                                                               jlong handle, jint pair) {
@@ -466,17 +977,222 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     const int h = ctx->depthTexH;
     int64_t startNs = nowNs();
 
+    int alignSlot = ctx->pairAlignSlot[pair];
+    uint64_t alignSeq = ctx->pairAlignSeq[pair];
+    int isAligned = (alignSlot >= 0 && alignSlot < ctx->alignRingSlots
+            && ctx->alignDepthTex[alignSlot] != 0);
+    int wantGpu = ctx->localMedia && ctx->gpuPostReady && ctx->pairHasGuideTex[pair]
+            && (!isAligned || ctx->alignDepthSlotFbosReady)
+            && atomic_load_explicit(&ctx->depthGpuPostEnabled, memory_order_relaxed);
+
     // Whatever the cut check found on this map's capture, or on an earlier
-    // one whose model run made no map
-    int resets = depthResetsTake(&ctx->depthResets, pair);
+    // one whose model run made no map. In aligned mode, use look-ahead cut
+    // resolution so the very first frame of a new shot resets both temporal
+    // filters (and a 1-frame flash restores the saved range EMA).
+    int carryResets = depthResetsTake(&ctx->depthResets, pair);
+    int resets;
+    if (isAligned) {
+        int ownResets = depthCutResets(ctx->pairCutFlags[pair]);
+        int droppedCarry = carryResets & ~ownResets;
+        resets = droppedCarry | depthAlignCutResolve(&ctx->alignCutState, 1,
+                                                     ctx->pairCutFlags[pair],
+                                                     ctx->pairReturnedToBefore[pair],
+                                                     &ctx->depthRange);
+    }
+    else {
+        depthAlignCutReset(&ctx->alignCutState);
+        resets = carryResets;
+    }
+    int activeTauMs = depthAlignActiveTauMs(isAligned, ctx->depthTauMs, ctx->depthTauAlignedMs);
+    DepthCropRect crop = ctx->localMedia ? ctx->pairCrop[pair] : depthCropFull();
+    DepthCropRect prevCrop = crop;
+    int cropChanged = 0;
+    if (!ctx->lastUploadedCropValid) {
+        ctx->lastUploadedCrop = crop;
+        ctx->lastUploadedCropValid = 1;
+    }
+    else if (!depthCropEqual(crop, ctx->lastUploadedCrop)) {
+        // Active crop rectangle changed: remap previous EMA state into the new
+        // rectangle and keep DepthRange continuous (no hard reset pop).
+        prevCrop = ctx->lastUploadedCrop;
+        ctx->lastUploadedCrop = crop;
+        cropChanged = 1;
+    }
+    if (ctx->profPathValid && wantGpu != ctx->lastPostWasGpu) {
+        // Switched CPU <-> GPU live via debug.dreama.depth.gpupost: re-seed
+        // temporal state and start a clean 5 s timing window for the new path.
+        resets |= (DEPTH_RESET_TEXEL | DEPTH_RESET_RANGE);
+        resetDepthProfWindow(ctx, startNs);
+    }
+    ctx->lastPostWasGpu = wantGpu;
+    ctx->profPathValid = 1;
+
     if (resets & DEPTH_RESET_TEXEL) {
         ctx->depthTauValid = 0;
+        ctx->gpuEmaValid = 0;
     }
     if (resets & DEPTH_RESET_RANGE) {
         ctx->depthRange.valid = 0;
     }
 
-    const float* raw = depthTauMap(ctx, ctx->modelOutput[pair], w * h, startNs);
+    float kg = ctx->depthGlobal;
+    float kl = ctx->depthLocal;
+    float conv = ctx->convergence;
+    int remapping = kg < 0.995f || kg > 1.005f || kl < 0.995f || kl > 1.005f;
+    int rx = DEPTH_LOWPASS_RADIUS * w / DEPTH_TEX_SIZE_DEFAULT;
+    int ry = DEPTH_LOWPASS_RADIUS * h / DEPTH_TEX_SIZE_DEFAULT;
+    int writeIndex = ctx->depthWriteIndex;
+
+    if (wantGpu) {
+        // 1) CPU subsampled stride-4 EMA + 2/98 percentile + range EMA (~0.06 ms,
+        //    zero GPU readback stall, exact match to per-texel EMA distribution).
+        int64_t tStats0 = startNs;
+        int tauMs = activeTauMs;
+        int seed = tauMs <= 0 || !ctx->gpuEmaValid;
+        float alpha = seed ? 1.0f
+                           : depthTauAlpha((float)(startNs - ctx->depthTauNs) / 1e9f,
+                                           (float)tauMs / 1000.0f);
+        ctx->depthTauNs = startNs;
+
+        int sw = 0, sh = 0;
+        depthSubsampleRaw(ctx->modelOutput[pair], w, h, DEPTH_STATS_STRIDE,
+                          ctx->depthSubRaw, &sw, &sh);
+        int subCount = sw * sh;
+        if (cropChanged && !seed) {
+            depthTauRemap(ctx->depthSubTau, ctx->depthSubNorm, sw, sh, 0, prevCrop, crop);
+        }
+        depthTauBlend(ctx->depthSubTau, ctx->depthSubRaw, subCount, alpha, seed);
+        float lo, hi;
+        robustRange(ctx->depthSubTau, subCount, &lo, &hi);
+        depthRangeStep(&ctx->depthRange, lo, hi, (float)(startNs - ctx->rangeNs) / 1e9f,
+                       (float)ctx->rangeTauMs / 1000.0f);
+        ctx->rangeNs = startNs;
+        const float rangeLo = ctx->depthRange.lo;
+        const float rangeScale = depthRangeScale(&ctx->depthRange);
+        int64_t tStats1 = nowNs();
+
+        // 2) GPU Pass 1: upload raw R32F output and run MRT EMA + Y-flip + normalise
+        int prevIdx = ctx->gpuEmaIndex;
+        int nextIdx = 1 - prevIdx;
+        glViewport(0, 0, w, h);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuRawTex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_FLOAT, ctx->modelOutput[pair]);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuEmaTex[prevIdx]);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->gpuEmaFbos[nextIdx]);
+        glUseProgram(ctx->gpuEmaNormProgram);
+        glUniform1f(ctx->gpuEmaAlphaUniform, alpha);
+        glUniform1f(ctx->gpuEmaSeedUniform, seed ? 1.0f : 0.0f);
+        glUniform1f(ctx->gpuEmaFallbackLoUniform, lo);
+        glUniform1f(ctx->gpuEmaRangeLoUniform, rangeLo);
+        glUniform1f(ctx->gpuEmaRangeScaleUniform, rangeScale);
+        glUniform4f(ctx->gpuEmaPrevCropUniform, prevCrop.x0, prevCrop.y0, prevCrop.w, prevCrop.h);
+        glUniform4f(ctx->gpuEmaCurCropUniform, crop.x0, crop.y0, crop.w, crop.h);
+        glUniform1f(ctx->gpuEmaCropChangedUniform, (cropChanged && !seed) ? 1.0f : 0.0f);
+        drawStageQuad(ctx);
+        ctx->gpuEmaIndex = nextIdx;
+        ctx->gpuEmaValid = tauMs > 0 ? 1 : 0;
+        int64_t tEma1 = nowNs();
+
+        // 3) GPU Passes 2..7: 3x separable paired-bilinear box blur (ping-pong R16F)
+        if (remapping) {
+            glUseProgram(ctx->gpuBlurProgram);
+            glActiveTexture(GL_TEXTURE0);
+            const float stepX = 1.0f / (float)w;
+            const float stepY = 1.0f / (float)h;
+            for (int iter = 0; iter < 3; iter++) {
+                // Horizontal pass into gpuBlurFbos[0]
+                glBindFramebuffer(GL_FRAMEBUFFER, ctx->gpuBlurFbos[0]);
+                glBindTexture(GL_TEXTURE_2D, iter == 0 ? ctx->gpuNormTex : ctx->gpuBlurTex[1]);
+                glUniform2f(ctx->gpuBlurStepUniform, stepX, 0.0f);
+                glUniform1i(ctx->gpuBlurRadiusUniform, rx);
+                drawStageQuad(ctx);
+
+                // Vertical pass into gpuBlurFbos[1]
+                glBindFramebuffer(GL_FRAMEBUFFER, ctx->gpuBlurFbos[1]);
+                glBindTexture(GL_TEXTURE_2D, ctx->gpuBlurTex[0]);
+                glUniform2f(ctx->gpuBlurStepUniform, 0.0f, stepY);
+                glUniform1i(ctx->gpuBlurRadiusUniform, ry);
+                drawStageQuad(ctx);
+            }
+        }
+        int64_t tBlur1 = nowNs();
+
+        // 4) GPU Final Pass: remap + pack RGBA8 directly into target depth slot FBO
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          isAligned ? ctx->alignDepthSlotFbos[alignSlot]
+                                    : ctx->gpuSlotFbos[writeIndex]);
+        glUseProgram(ctx->gpuRemapProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuGuideTex[pair]);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuNormTex);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuBlurTex[1]);
+        glUniform1f(ctx->gpuRemapOnUniform, remapping ? 1.0f : 0.0f);
+        glUniform1f(ctx->gpuRemapConvUniform, conv);
+        glUniform1f(ctx->gpuRemapKgUniform, kg);
+        glUniform1f(ctx->gpuRemapKlUniform, kl);
+        drawStageQuad(ctx);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        int64_t tRemap1 = nowNs();
+
+        if (isAligned) {
+            if (ctx->alignDepthFences[alignSlot] != NULL) {
+                glDeleteSync(ctx->alignDepthFences[alignSlot]);
+            }
+            GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            glFlush();
+            ctx->alignDepthFences[alignSlot] = fence;
+            ctx->alignDepthCrop[alignSlot] = crop;
+            ctx->alignDepthIsCut[alignSlot] = (ctx->pairCutFlags[pair] & DEPTH_CUT_JUMP) != 0;
+            atomic_store_explicit(&ctx->alignDepthSeq[alignSlot], alignSeq, memory_order_release);
+        }
+        else {
+            if (ctx->depthFences[writeIndex] != NULL) {
+                glDeleteSync(ctx->depthFences[writeIndex]);
+            }
+            GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            glFlush();
+            ctx->depthFences[writeIndex] = fence;
+            ctx->depthSlotCrop[writeIndex] = crop;
+            atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
+        }
+        atomic_store_explicit(&ctx->depthLastPair, pair, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ctx->depthMapsStaged, 1, memory_order_relaxed);
+        int64_t tUpload1 = nowNs();
+
+        // Overlay foreground histogram at full w x h sampling density (no 1/16 subsampling)
+        updateOverlayForegroundPhiRaw(ctx, ctx->modelOutput[pair], w, h, crop,
+                                      lo, rangeLo, rangeScale, conv);
+        int64_t endNs = nowNs();
+
+        if (!isAligned) {
+            ctx->depthWriteIndex = (writeIndex + 1) % DEPTH_TEX_COUNT;
+        }
+        ctx->profPostCount++;
+        ctx->profStatsNs += (tStats1 - tStats0);
+        ctx->profEmaNs += (tEma1 - tStats1);
+        ctx->profBlurNs += (tBlur1 - tEma1);
+        ctx->profRemapNs += (tRemap1 - tBlur1);
+        ctx->profUploadNs += (tUpload1 - tRemap1) + ctx->pairGuideUploadNs[pair];
+        ctx->profOverlayNs += (endNs - tUpload1);
+        ctx->profTotalNs += (endNs - startNs);
+        maybeLogDepthProf(ctx, 1, remapping, endNs);
+        return endNs - startNs;
+    }
+
+    // Legacy CPU post-processing path (used when debug.dreama.depth.gpupost=0,
+    // on PC streaming !localMedia, or when GL_EXT_color_buffer_float is absent).
+    if (cropChanged && ctx->depthTauValid && activeTauMs > 0) {
+        depthTauRemap(ctx->depthTau, ctx->depthScratch, w, h, 0, prevCrop, crop);
+    }
+    const float* raw = depthTauMap(ctx, ctx->modelOutput[pair], w * h, startNs, activeTauMs);
+    int64_t tEma1 = nowNs();
+
     float lo, hi;
     robustRange(raw, w * h, &lo, &hi);
     depthRangeStep(&ctx->depthRange, lo, hi, (float)(startNs - ctx->rangeNs) / 1e9f,
@@ -484,6 +1200,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     ctx->rangeNs = startNs;
     const float rangeLo = ctx->depthRange.lo;
     const float scale = depthRangeScale(&ctx->depthRange);
+    int64_t tStats1 = nowNs();
 
     for (int y = 0; y < h; y++) {
         const float* src = raw + (size_t)(h - 1 - y) * w;
@@ -498,23 +1215,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             norm[x] = v;
         }
     }
-
-    float kg = ctx->depthGlobal;
-    float kl = ctx->depthLocal;
-    float conv = ctx->convergence;
+    int64_t tNorm1 = nowNs();
 
     // The low pass is only needed to split the map into overall shape and
     // local detail, so skip it when the remap is doing nothing. It costs
     // about 10 ms on this thread, which is latency the depth map cannot
     // afford for an effect measured to be invisible.
-    int remapping = kg < 0.995f || kg > 1.005f || kl < 0.995f || kl > 1.005f;
     if (remapping) {
         // Scaled with the map on each axis, so the split covers the same part
         // of the picture at any size
         lowPass(ctx->depthNorm, ctx->depthLow, ctx->depthScratch, ctx->depthColSums, w, h,
-                DEPTH_LOWPASS_RADIUS * w / DEPTH_TEX_SIZE_DEFAULT,
-                DEPTH_LOWPASS_RADIUS * h / DEPTH_TEX_SIZE_DEFAULT);
+                rx, ry);
     }
+    int64_t tBlur1 = nowNs();
 
     for (int y = 0; y < h; y++) {
         const float* guide = ctx->modelInput[pair] + (size_t)(h - 1 - y) * w * 3;
@@ -533,79 +1246,71 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
         }
     }
+    int64_t tRemap1 = nowNs();
 
-    int writeIndex = ctx->depthWriteIndex;
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx->depthTextures[writeIndex]);
+    glBindTexture(GL_TEXTURE_2D,
+                  isAligned ? ctx->alignDepthTex[alignSlot] : ctx->depthTextures[writeIndex]);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, ctx->depthUploadBuf);
 
-    if (ctx->depthFences[writeIndex] != NULL) {
-        // The frame loop normally takes a slot's fence the frame after it is
-        // published, so a live one here means it never got that far. Not a
-        // rare path: frames are only rendered while the runtime asks for
-        // them, while captures follow every decoded frame, so a headset off
-        // the head publishes slots nothing adopts for as long as it lasts.
-        glDeleteSync(ctx->depthFences[writeIndex]);
+    if (isAligned) {
+        if (ctx->alignDepthFences[alignSlot] != NULL) {
+            glDeleteSync(ctx->alignDepthFences[alignSlot]);
+        }
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        ctx->alignDepthFences[alignSlot] = fence;
+        ctx->alignDepthCrop[alignSlot] = crop;
+        ctx->alignDepthIsCut[alignSlot] = (ctx->pairCutFlags[pair] & DEPTH_CUT_JUMP) != 0;
+        atomic_store_explicit(&ctx->alignDepthSeq[alignSlot], alignSeq, memory_order_release);
     }
+    else {
+        if (ctx->depthFences[writeIndex] != NULL) {
+            // The frame loop normally takes a slot's fence the frame after it is
+            // published, so a live one here means it never got that far. Not a
+            // rare path: frames are only rendered while the runtime asks for
+            // them, while captures follow every decoded frame, so a headset off
+            // the head publishes slots nothing adopts for as long as it lasts.
+            glDeleteSync(ctx->depthFences[writeIndex]);
+        }
 
-    // Fence before flush, for the same reason as in the capture: a fence left
-    // unflushed in this queue is one the frame loop may never see satisfied
-    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    glFlush();
-    ctx->depthFences[writeIndex] = fence;
+        // Fence before flush, for the same reason as in the capture: a fence left
+        // unflushed in this queue is one the frame loop may never see satisfied
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        ctx->depthFences[writeIndex] = fence;
+        ctx->depthSlotCrop[writeIndex] = crop;
 
-    // Index and fence go out together under one release store, so the frame
-    // loop can never see the new index without the fence that belongs to it
-    atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
+        // Index, crop rect and fence go out together under one release store, so the
+        // frame loop can never see the new index without the fence and crop that belong to it
+        atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
+    }
     atomic_store_explicit(&ctx->depthLastPair, pair, memory_order_relaxed);
     // Counted for the splash, which waits for the first
     atomic_fetch_add_explicit(&ctx->depthMapsStaged, 1, memory_order_relaxed);
+    int64_t tUpload1 = nowNs();
 
-    // depth3d G4/G5a/G3 shared: compute 64-bin 98th-percentile foreground disparity
-    // directly from CPU-resident depthNorm on the background stage thread (< 0.04 ms,
-    // zero GPU overhead & zero render-thread stall) for automatic layered float.
-    if (ctx->localMedia) {
-        float sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
-        float fov = ctx->lastScreenFovDeg > 1.0f ? ctx->lastScreenFovDeg : 50.0f;
-        uint32_t dTopBits = atomic_load_explicit(&ctx->danmakuBandTopBits, memory_order_relaxed);
-        uint32_t dBotBits = atomic_load_explicit(&ctx->danmakuBandBotBits, memory_order_relaxed);
-        float dmTop = 0.0f, dmBot = 0.0f;
-        memcpy(&dmTop, &dTopBits, sizeof(dmTop));
-        memcpy(&dmBot, &dBotBits, sizeof(dmBot));
-        float phiDeg = 0.0f;
-        if (dmBot > dmTop + 0.001f) {
-            phiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, dmTop, dmBot,
-                                                  conv, sep, fov);
-        }
-        uint32_t bits = 0;
-        memcpy(&bits, &phiDeg, sizeof(bits));
-        atomic_store_explicit(&ctx->depthContentPhiBits, bits, memory_order_relaxed);
-
-        // G3: also measure 98th-percentile foreground disparity inside the subtitle box
-        uint32_t sTopBits = atomic_load_explicit(&ctx->subtitleBandTopBits, memory_order_relaxed);
-        uint32_t sBotBits = atomic_load_explicit(&ctx->subtitleBandBotBits, memory_order_relaxed);
-        float subTop = 0.72f, subBot = 0.96f;
-        memcpy(&subTop, &sTopBits, sizeof(subTop));
-        memcpy(&subBot, &sBotBits, sizeof(subBot));
-        if (subBot <= subTop + 0.02f) {
-            subTop = 0.72f;
-            subBot = 0.96f;
-        }
-        float subPhiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, subTop, subBot,
-                                                       conv, sep, fov);
-        uint32_t subBits = 0;
-        memcpy(&subBits, &subPhiDeg, sizeof(subBits));
-        atomic_store_explicit(&ctx->subtitleContentPhiBits, subBits, memory_order_relaxed);
-        // S3: increment sequence with release order so subtitleDepthStep samples once per depth map
-        atomic_fetch_add_explicit(&ctx->subtitleContentPhiSeq, 1, memory_order_release);
-    }
+    updateOverlayForegroundPhi(ctx, ctx->depthNorm, w, h, crop, conv);
+    int64_t endNs = nowNs();
 
     // Always the next slot in the rotation, never a function of where the
     // frame loop currently is, which is what keeps this from landing on a slot
     // it could still have a draw in flight against
-    ctx->depthWriteIndex = (writeIndex + 1) % DEPTH_TEX_COUNT;
+    if (!isAligned) {
+        ctx->depthWriteIndex = (writeIndex + 1) % DEPTH_TEX_COUNT;
+    }
 
-    return nowNs() - startNs;
+    ctx->profPostCount++;
+    ctx->profEmaNs += (tEma1 - startNs);
+    ctx->profStatsNs += (tStats1 - tEma1);
+    ctx->profNormNs += (tNorm1 - tStats1);
+    ctx->profBlurNs += (tBlur1 - tNorm1);
+    ctx->profRemapNs += (tRemap1 - tBlur1);
+    ctx->profUploadNs += (tUpload1 - tRemap1);
+    ctx->profOverlayNs += (endNs - tUpload1);
+    ctx->profTotalNs += (endNs - startNs);
+    maybeLogDepthProf(ctx, 0, remapping, endNs);
+    return endNs - startNs;
 }
 
 // A capture that made no map, its readback unmappable or its model run
@@ -618,7 +1323,169 @@ Java_com_limelight_binding_video_XrRenderer_nativeDropDepth(JNIEnv* env, jobject
     if (ctx == NULL || !pairOk(pair)) {
         return;
     }
+    int alignSlot = ctx->pairAlignSlot[pair];
+    uint64_t alignSeq = ctx->pairAlignSeq[pair];
+    if (alignSlot >= 0 && alignSlot < ctx->alignRingSlots && alignSeq > 0) {
+        // High bit marks the slot skipped/failed so the render thread does not
+        // wait on it and cleanly falls back on its deadline.
+        atomic_store_explicit(&ctx->alignDepthSeq[alignSlot],
+                              alignSeq | (1ULL << 63), memory_order_release);
+    }
     depthResetsDrop(&ctx->depthResets, pair);
+}
+
+// Signals that a new video item started in this session so the black-bar crop
+// resets to full frame and adopts the new video's bars immediately. Any thread.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeNotifyNewVideo(JNIEnv* env, jobject thiz,
+                                                                 jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL) {
+        atomic_fetch_add_explicit(&ctx->depthNewVideoSeq, 1, memory_order_release);
+        atomic_fetch_add_explicit(&ctx->depthAlignResetSeq, 1, memory_order_release);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetDepthAlignedPlayback(
+        JNIEnv* env, jobject thiz, jlong handle, jboolean playing, jfloat speed,
+        jboolean isLive, jfloat contentFps) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    atomic_store_explicit(&ctx->depthAlignedPaused, playing ? 0 : 1, memory_order_relaxed);
+    atomic_store_explicit(&ctx->depthAlignedLive, isLive ? 1 : 0, memory_order_relaxed);
+    if (isfinite(speed) && speed >= 0.25f && speed <= 4.0f) {
+        uint32_t bits = 0;
+        memcpy(&bits, &speed, sizeof(bits));
+        atomic_store_explicit(&ctx->depthAlignedSpeedBits, bits, memory_order_relaxed);
+    }
+    if (isfinite(contentFps) && contentFps >= 5.0f && contentFps <= 240.0f) {
+        uint32_t bits = 0;
+        memcpy(&bits, &contentFps, sizeof(bits));
+        atomic_store_explicit(&ctx->depthAlignedFpsBits, bits, memory_order_relaxed);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeResetDepthAlignment(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL) {
+        atomic_fetch_add_explicit(&ctx->depthAlignResetSeq, 1, memory_order_release);
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetAppliedDepthDelayNs(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jlong)atomic_load_explicit(&ctx->depthAlignedAppliedDelayNs, memory_order_acquire);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeIsDepthAlignedActive(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    return atomic_load_explicit(&ctx->depthAlignedActiveFlag, memory_order_acquire) != 0
+            ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeNoteDepthInferenceNs(
+        JNIEnv* env, jobject thiz, jlong handle, jlong inferNs) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || inferNs <= 0) {
+        return;
+    }
+    atomic_store_explicit(&ctx->depthLastInferNs, (long long)inferNs, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctx->depthInferSeq, 1, memory_order_release);
+}
+
+// Render thread: copies the just-latched OES video frame into a free slot of
+// the delayed-presentation GL_TEXTURE_2D ring and records its target display
+// deadline. Returns ((frameSeq << 8) | ((slot & 0x7F) << 1) | needsDepth), or
+// -1 if aligned mode is not active.
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeAlignIngestFrame(
+        JNIEnv* env, jobject thiz, jlong handle, jfloatArray texMatrixArr,
+        jlong mediaPtsUs, jlong releaseTimeNs) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !depthAlignUseRing(&ctx->alignRing) || !ctx->alignRingGlReady) {
+        return -1;
+    }
+    int64_t now = nowNs();
+    int64_t anchorNs = now;
+    // ExoPlayer queues scheduled SurfaceTexture frames up to ~50 ms ahead of
+    // releaseTimeNs; anchoring on releaseTimeNs (clamped safely) removes that
+    // delivery jitter and locks presented frames to the exact audio clock.
+    if (releaseTimeNs > now && releaseTimeNs - now <= 60000000LL) {
+        anchorNs = (int64_t)releaseTimeNs;
+    }
+
+    uint64_t seq = 0;
+    int needsDepth = 0;
+    int slot = depthAlignPushFrame(&ctx->alignRing, (int64_t)mediaPtsUs, anchorNs,
+                                   &seq, &needsDepth);
+    if (slot < 0 || slot >= ctx->alignRingSlots) {
+        return -1;
+    }
+
+    float texMatrix[16];
+    (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignCopyFbo[slot]);
+    glViewport(0, 0, ctx->alignRingW, ctx->alignRingH);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glDisable(GL_BLEND);
+    glUseProgram(ctx->copyOesProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
+    glUniformMatrix4fv(ctx->copyOesTexMatrixUniform, 1, GL_FALSE, texMatrix);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    int wantLegacyDepth = (ctx->alignRing.degraded && ctx->alignRing.stereoActive) ? 1 : 0;
+    return (jlong)((seq << 8) | ((uint64_t)wantLegacyDepth << 7)
+            | ((uint64_t)(slot & 0x3F) << 1) | (uint64_t)(needsDepth & 1));
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeAlignMarkDepthSkipped(
+        JNIEnv* env, jobject thiz, jlong handle, jint slot, jlong frameSeq) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    depthAlignMarkDepthSkipped(&ctx->alignRing, slot, (uint64_t)frameSeq);
+}
+
+// Waits, once, for the fence guarding an aligned depth ring slot before sampling.
+void waitForAlignDepthSlot(XrCtx* ctx, int slot) {
+    if (slot < 0 || slot >= DEPTH_ALIGN_RING_SLOTS) {
+        return;
+    }
+    GLsync fence = ctx->alignDepthFences[slot];
+    if (fence != NULL) {
+        glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(fence);
+        ctx->alignDepthFences[slot] = NULL;
+    }
 }
 
 // Waits, once, for the fence guarding the slot the frame loop is about to

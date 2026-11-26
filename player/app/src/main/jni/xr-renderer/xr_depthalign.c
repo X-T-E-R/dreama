@@ -1,0 +1,705 @@
+#include <math.h>
+#include <string.h>
+
+#include "xr_depthalign.h"
+
+void depthAlignComputePlan(float contentFps, float playbackSpeed,
+                           int* outInferEvery, int64_t* outDelayNs) {
+    float fps = (isfinite(contentFps) && contentFps >= 5.0f && contentFps <= 240.0f)
+            ? contentFps : 30.0f;
+    float spd = (isfinite(playbackSpeed) && playbackSpeed >= 0.25f && playbackSpeed <= 4.0f)
+            ? playbackSpeed : 1.0f;
+    float effFps = fps * spd;
+
+    int inferEvery = effFps > 35.0f ? 2 : 1;
+    int64_t framePeriodNs = (int64_t)llround(1e9 / (double)effFps);
+    int64_t delayNs;
+    if (inferEvery == 1) {
+        // Target 2-3 frames at 24/30 fps, strictly bounded <= 120 ms:
+        // 24 fps -> 2 frames (~83.3 ms), 25 fps -> 3 frames (120 ms),
+        // 30 fps -> 3 frames (100 ms).
+        int frames = (int)(DEPTH_ALIGN_MAX_DELAY_NS / (framePeriodNs > 0 ? framePeriodNs : 1));
+        if (frames < 2) frames = 2;
+        if (frames > 3) frames = 3;
+        delayNs = (int64_t)frames * framePeriodNs;
+    }
+    else {
+        // 50/60 fps: alternate frames (25/30 maps/s) with ~100 ms buffer so
+        // both neighbouring inferred maps (N-1 and N+1) are ready before N displays.
+        int frames = (int)llround(0.100 * (double)effFps);
+        if (frames < 4) frames = 4;
+        if (frames > 6) frames = 6;
+        delayNs = (int64_t)frames * framePeriodNs;
+    }
+    if (delayNs > DEPTH_ALIGN_MAX_DELAY_NS) {
+        delayNs = DEPTH_ALIGN_MAX_DELAY_NS;
+    }
+    if (delayNs < DEPTH_ALIGN_MIN_DELAY_NS) {
+        delayNs = DEPTH_ALIGN_MIN_DELAY_NS;
+    }
+    if (outInferEvery != NULL) *outInferEvery = inferEvery;
+    if (outDelayNs != NULL) *outDelayNs = delayNs;
+}
+
+size_t depthAlignRingVramBytes(int ringW, int ringH, int depthW, int depthH, int slots) {
+    if (ringW <= 0 || ringH <= 0 || depthW <= 0 || depthH <= 0 || slots <= 0) {
+        return 0;
+    }
+    size_t colorBytes = (size_t)ringW * (size_t)ringH * 4u * (size_t)slots;
+    // slots per-slot depth textures + 1 blended scratch depth texture (all RGBA8)
+    size_t depthBytes = (size_t)depthW * (size_t)depthH * 4u * (size_t)(slots + 1);
+    return colorBytes + depthBytes;
+}
+
+int depthAlignPlanRingMemory(int displayW, int displayH, int depthW, int depthH,
+                             float contentFps, float playbackSpeed,
+                             int* outW, int* outH, int* outSlots, size_t* outBytes) {
+    int w = displayW > 0 ? displayW : 1920;
+    int h = displayH > 0 ? displayH : 1080;
+    int dw = depthW > 0 ? depthW : 512;
+    int dh = depthH > 0 ? depthH : 288;
+    float fps = (isfinite(contentFps) && contentFps >= 5.0f && contentFps <= 240.0f)
+            ? contentFps : 30.0f;
+    float spd = (isfinite(playbackSpeed) && playbackSpeed >= 0.25f && playbackSpeed <= 4.0f)
+            ? playbackSpeed : 1.0f;
+    int minNeeded = (fps * spd > 35.0f) ? DEPTH_ALIGN_MIN_SLOTS_HIGH_FPS : DEPTH_ALIGN_MIN_SLOTS;
+
+    size_t slotBytes = (size_t)w * (size_t)h * 4u + (size_t)dw * (size_t)dh * 4u;
+    size_t fixedBytes = (size_t)dw * (size_t)dh * 4u;
+    int fitSlots = 0;
+    if (slotBytes > 0 && DEPTH_ALIGN_VRAM_BUDGET_BYTES > fixedBytes) {
+        size_t n = (DEPTH_ALIGN_VRAM_BUDGET_BYTES - fixedBytes) / slotBytes;
+        fitSlots = n > DEPTH_ALIGN_RING_SLOTS ? DEPTH_ALIGN_RING_SLOTS : (int)n;
+    }
+
+    if (outW != NULL) *outW = w;
+    if (outH != NULL) *outH = h;
+    if (fitSlots < minNeeded) {
+        if (outSlots != NULL) *outSlots = 0;
+        if (outBytes != NULL) *outBytes = depthAlignRingVramBytes(w, h, dw, dh, minNeeded);
+        return 0;
+    }
+    if (outSlots != NULL) *outSlots = fitSlots;
+    if (outBytes != NULL) *outBytes = depthAlignRingVramBytes(w, h, dw, dh, fitSlots);
+    return 1;
+}
+
+static int activeCap(const DepthAlignRing* r) {
+    if (r == NULL) return DEPTH_ALIGN_RING_SLOTS;
+    if (r->ringCapacity < DEPTH_ALIGN_MIN_SLOTS) return DEPTH_ALIGN_MIN_SLOTS;
+    if (r->ringCapacity > DEPTH_ALIGN_RING_SLOTS) return DEPTH_ALIGN_RING_SLOTS;
+    return r->ringCapacity;
+}
+
+static int hasUnpresentedSlots(const DepthAlignRing* r) {
+    int cap = activeCap(r);
+    for (int i = 0; i < cap; i++) {
+        if (r->slots[i].occupied && !r->slots[i].presented) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int depthAlignActiveTauMs(int alignedActive, int unalignedTauMs, int alignedTauMs) {
+    int tau = alignedActive ? alignedTauMs : unalignedTauMs;
+    return tau < 0 ? 0 : tau;
+}
+
+int depthAlignWanted(const DepthAlignRing* r) {
+    if (r == NULL || !r->eligible || r->isLive || !r->stereoActive) {
+        return 0;
+    }
+    if (r->debugOverride >= 0) {
+        return r->debugOverride != 0;
+    }
+    return r->settingEnabled != 0;
+}
+
+int depthAlignActive(const DepthAlignRing* r) {
+    return depthAlignWanted(r) && !r->degraded;
+}
+
+int depthAlignUseRing(const DepthAlignRing* r) {
+    if (r == NULL || !r->eligible || r->isLive) {
+        return 0;
+    }
+    if (depthAlignActive(r)) {
+        return 1;
+    }
+    return r->appliedDelayNs > 0 || hasUnpresentedSlots(r);
+}
+
+int64_t depthAlignLeadMediaUs(const DepthAlignRing* r) {
+    if (r == NULL || !depthAlignUseRing(r) || r->paused || r->appliedDelayNs <= 0) {
+        return 0;
+    }
+    float spd = (isfinite(r->playbackSpeed) && r->playbackSpeed > 0.0f) ? r->playbackSpeed : 1.0f;
+    return (int64_t)llround(((double)r->appliedDelayNs / 1000.0) * (double)spd);
+}
+
+static void refreshSchedule(DepthAlignRing* r) {
+    depthAlignComputePlan(r->contentFps, r->playbackSpeed, &r->inferEvery, &r->targetDelayNs);
+    // Respect reduced ring capacity (e.g. 4 slots for 5K) by keeping buffered
+    // frames <= ringCapacity - 2 (1 presented + 1 incoming write slot).
+    int cap = activeCap(r);
+    int maxBuffered = cap - 2;
+    if (maxBuffered < 2) maxBuffered = 2;
+    float effFps = r->contentFps * r->playbackSpeed;
+    if (isfinite(effFps) && effFps >= 5.0f) {
+        int64_t frameNs = (int64_t)llround(1e9 / (double)effFps);
+        int64_t capDelayNs = (int64_t)maxBuffered * frameNs;
+        if (capDelayNs < r->targetDelayNs) {
+            r->targetDelayNs = capDelayNs;
+        }
+    }
+    r->desiredDelayNs = depthAlignActive(r) ? r->targetDelayNs : 0;
+}
+
+void depthAlignSetCapacity(DepthAlignRing* r, int slots) {
+    if (r == NULL) return;
+    if (slots < DEPTH_ALIGN_MIN_SLOTS) slots = DEPTH_ALIGN_MIN_SLOTS;
+    if (slots > DEPTH_ALIGN_RING_SLOTS) slots = DEPTH_ALIGN_RING_SLOTS;
+    r->ringCapacity = slots;
+    refreshSchedule(r);
+}
+
+int64_t depthAlignStepRamp(DepthAlignRing* r, int64_t nowNs) {
+    if (r == NULL) return 0;
+    if (!r->eligible || r->isLive) {
+        r->desiredDelayNs = 0;
+        r->appliedDelayNs = 0;
+        r->lastRampNs = nowNs;
+        return 0;
+    }
+    if (r->paused) {
+        r->lastRampNs = nowNs;
+        return r->appliedDelayNs;
+    }
+    int64_t dtNs = (r->lastRampNs > 0 && nowNs > r->lastRampNs)
+            ? (nowNs - r->lastRampNs) : 11111111LL;
+    if (dtNs < 1000000LL) dtNs = 1000000LL;
+    if (dtNs > 50000000LL) dtNs = 50000000LL;
+    r->lastRampNs = nowNs;
+
+    // Rate ~100 ms/s (1 s for 100 ms), strictly capped at <= 1 ms per frame.
+    int64_t step = dtNs / DEPTH_ALIGN_RAMP_DIVISOR;
+    if (step < 1) step = 1;
+    if (step > DEPTH_ALIGN_RAMP_MAX_STEP_NS) step = DEPTH_ALIGN_RAMP_MAX_STEP_NS;
+
+    if (r->appliedDelayNs < r->desiredDelayNs) {
+        r->appliedDelayNs += step;
+        if (r->appliedDelayNs > r->desiredDelayNs) {
+            r->appliedDelayNs = r->desiredDelayNs;
+        }
+    }
+    else if (r->appliedDelayNs > r->desiredDelayNs) {
+        r->appliedDelayNs -= step;
+        if (r->appliedDelayNs < r->desiredDelayNs) {
+            r->appliedDelayNs = r->desiredDelayNs;
+        }
+    }
+    return r->appliedDelayNs;
+}
+
+void depthAlignInit(DepthAlignRing* r) {
+    memset(r, 0, sizeof(*r));
+    r->settingEnabled = 0;
+    r->debugOverride = -1;
+    r->contentFps = 30.0f;
+    r->playbackSpeed = 1.0f;
+    r->ringCapacity = DEPTH_ALIGN_RING_SLOTS;
+    r->presentedSlot = -1;
+    r->lastReadyDepthSlot = -1;
+    refreshSchedule(r);
+}
+
+void depthAlignReset(DepthAlignRing* r) {
+    if (r == NULL) {
+        return;
+    }
+    memset(r->slots, 0, sizeof(r->slots));
+    r->writeSlot = 0;
+    r->presentedSlot = -1;
+    r->lastReadyDepthSlot = -1;
+    r->lastReadyDepthSeq = 0;
+    r->consecutiveLate = 0;
+    r->consecutiveOnTime = 0;
+    r->seekPreviewPending = 1;
+    if (!depthAlignActive(r)) {
+        r->appliedDelayNs = 0;
+    }
+    // Keep nextFrameSeq monotonic so in-flight depth uploads from before a seek
+    // can never match new slots even if they land on the same ring index.
+    r->nextFrameSeq += DEPTH_ALIGN_RING_SLOTS;
+}
+
+void depthAlignConfigure(DepthAlignRing* r, int eligible, int settingEnabled,
+                         int debugOverride, int stereoActive, int isLive,
+                         float contentFps, float playbackSpeed) {
+    if (r == NULL) {
+        return;
+    }
+    int prevEligible = r->eligible;
+    int prevLive = r->isLive;
+    r->eligible = eligible ? 1 : 0;
+    r->settingEnabled = settingEnabled ? 1 : 0;
+    r->debugOverride = debugOverride < 0 ? -1 : (debugOverride ? 1 : 0);
+    r->stereoActive = stereoActive ? 1 : 0;
+    r->isLive = isLive ? 1 : 0;
+    if (isfinite(contentFps) && contentFps >= 5.0f && contentFps <= 240.0f) {
+        r->contentFps = contentFps;
+    }
+    if (isfinite(playbackSpeed) && playbackSpeed >= 0.25f && playbackSpeed <= 4.0f) {
+        r->playbackSpeed = playbackSpeed;
+    }
+    if (!depthAlignWanted(r)) {
+        r->degraded = 0;
+        r->consecutiveLate = 0;
+        r->consecutiveOnTime = 0;
+    }
+    refreshSchedule(r);
+    // Hard-reset only on eligibility/live loss; 3D on/off and degrade transitions
+    // ramp appliedDelayNs smoothly via depthAlignStepRamp so playback never skips.
+    if (!r->eligible || r->isLive) {
+        r->appliedDelayNs = 0;
+        if (prevEligible != r->eligible || prevLive != r->isLive) {
+            depthAlignReset(r);
+        }
+    }
+}
+
+void depthAlignSetPaused(DepthAlignRing* r, int paused, int64_t nowNs) {
+    if (r == NULL) {
+        return;
+    }
+    int p = paused ? 1 : 0;
+    if (p == r->paused) {
+        return;
+    }
+    r->paused = p;
+    if (p) {
+        r->pauseStartedNs = nowNs;
+    }
+    else if (r->pauseStartedNs > 0 && nowNs > r->pauseStartedNs) {
+        int64_t deltaNs = nowNs - r->pauseStartedNs;
+        int cap = activeCap(r);
+        for (int i = 0; i < cap; i++) {
+            if (r->slots[i].occupied && !r->slots[i].presented) {
+                r->slots[i].targetPresentNs += deltaNs;
+            }
+        }
+        r->pauseStartedNs = 0;
+    }
+}
+
+void depthAlignNoteInferenceNs(DepthAlignRing* r, int64_t inferNs, int64_t nowNs) {
+    if (r == NULL || inferNs <= 0) {
+        return;
+    }
+    if (r->lastInferDurationNs == 0) {
+        r->lastInferDurationNs = inferNs;
+    }
+    else {
+        r->lastInferDurationNs = (r->lastInferDurationNs * 3 + inferNs) / 4;
+    }
+    if (r->degraded && depthAlignWanted(r)
+            && nowNs - r->degradedSinceNs >= DEPTH_ALIGN_RECOVER_COOLDOWN_NS
+            && r->lastInferDurationNs <= (r->targetDelayNs * 65) / 100) {
+        r->degraded = 0;
+        r->consecutiveLate = 0;
+        r->consecutiveOnTime = 0;
+        refreshSchedule(r);
+        // Do NOT hard-reset or jump appliedDelayNs: depthAlignStepRamp ramps it back up smoothly.
+    }
+}
+
+int depthAlignPushFrame(DepthAlignRing* r, int64_t mediaPtsUs, int64_t nowNs,
+                        uint64_t* outFrameSeq, int* outNeedsDepth) {
+    if (r == NULL) {
+        return -1;
+    }
+    int cap = activeCap(r);
+    // Choose a free slot first; if full, recycle the oldest slot that is NOT
+    // currently presented on screen.
+    int chosen = -1;
+    for (int k = 0; k < cap; k++) {
+        int idx = (r->writeSlot + k) % cap;
+        if (idx == r->presentedSlot) {
+            continue;
+        }
+        if (!r->slots[idx].occupied || r->slots[idx].presented) {
+            chosen = idx;
+            break;
+        }
+    }
+    if (chosen < 0) {
+        uint64_t oldestSeq = UINT64_MAX;
+        for (int idx = 0; idx < cap; idx++) {
+            if (idx == r->presentedSlot) {
+                continue;
+            }
+            if (r->slots[idx].frameSeq < oldestSeq) {
+                oldestSeq = r->slots[idx].frameSeq;
+                chosen = idx;
+            }
+        }
+    }
+    if (chosen < 0) {
+        chosen = 0;
+    }
+
+    uint64_t seq = ++r->nextFrameSeq;
+    int needsDepth = depthAlignActive(r)
+            && ((r->inferEvery <= 1) || ((seq % (uint64_t)r->inferEvery) == 0)
+                || r->seekPreviewPending);
+
+    DepthAlignSlot* s = &r->slots[chosen];
+    s->occupied = 1;
+    s->frameSeq = seq;
+    s->mediaPtsUs = mediaPtsUs;
+    s->arrivalNs = nowNs;
+    s->targetPresentNs = nowNs + r->appliedDelayNs;
+    s->needsDepth = needsDepth;
+    s->depthState = needsDepth ? DEPTH_ALIGN_DEPTH_PENDING : DEPTH_ALIGN_DEPTH_NONE;
+    s->isSceneCut = 0;
+    s->presented = 0;
+
+    if (chosen == r->lastReadyDepthSlot) {
+        r->lastReadyDepthSlot = -1;
+        r->lastReadyDepthSeq = 0;
+    }
+
+    r->writeSlot = (chosen + 1) % cap;
+    if (outFrameSeq != NULL) *outFrameSeq = seq;
+    if (outNeedsDepth != NULL) *outNeedsDepth = needsDepth;
+    return chosen;
+}
+
+void depthAlignMarkDepthReady(DepthAlignRing* r, int slot, uint64_t frameSeq, int isSceneCut) {
+    if (r == NULL || slot < 0 || slot >= activeCap(r)) {
+        return;
+    }
+    DepthAlignSlot* s = &r->slots[slot];
+    if (!s->occupied || s->frameSeq != frameSeq) {
+        return;
+    }
+    s->depthState = DEPTH_ALIGN_DEPTH_READY;
+    s->isSceneCut = isSceneCut ? 1 : 0;
+    if (isSceneCut) {
+        r->stats.windowCuts++;
+    }
+    if (r->lastReadyDepthSlot < 0 || frameSeq >= r->lastReadyDepthSeq) {
+        r->lastReadyDepthSlot = slot;
+        r->lastReadyDepthSeq = frameSeq;
+    }
+}
+
+void depthAlignMarkDepthSkipped(DepthAlignRing* r, int slot, uint64_t frameSeq) {
+    if (r == NULL || slot < 0 || slot >= activeCap(r)) {
+        return;
+    }
+    DepthAlignSlot* s = &r->slots[slot];
+    if (!s->occupied || s->frameSeq != frameSeq) {
+        return;
+    }
+    if (s->depthState == DEPTH_ALIGN_DEPTH_PENDING) {
+        s->depthState = DEPTH_ALIGN_DEPTH_SKIPPED;
+    }
+}
+
+static int findSlotBySeq(const DepthAlignRing* r, uint64_t seq) {
+    int cap = activeCap(r);
+    for (int i = 0; i < cap; i++) {
+        if (r->slots[i].occupied && r->slots[i].frameSeq == seq) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int findNearestReadyDepth(const DepthAlignRing* r, uint64_t targetSeq,
+                                 uint64_t* outSeq, int64_t* outArrivalNs) {
+    int best = -1;
+    uint64_t bestDist = UINT64_MAX;
+    int cap = activeCap(r);
+    for (int i = 0; i < cap; i++) {
+        const DepthAlignSlot* s = &r->slots[i];
+        if (!s->occupied || s->depthState != DEPTH_ALIGN_DEPTH_READY) {
+            continue;
+        }
+        uint64_t dist = s->frameSeq >= targetSeq
+                ? (s->frameSeq - targetSeq) : (targetSeq - s->frameSeq);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        if (outSeq != NULL) *outSeq = r->slots[best].frameSeq;
+        if (outArrivalNs != NULL) *outArrivalNs = r->slots[best].arrivalNs;
+    }
+    return best;
+}
+
+static void recordStats(DepthAlignRing* r, const DepthAlignDecision* d, int64_t nowNs) {
+    if (r->stats.windowStartNs == 0) {
+        r->stats.windowStartNs = nowNs;
+    }
+    r->stats.windowPresented++;
+    if (d->ageFrames == 0) {
+        r->stats.windowExact++;
+    }
+    else if (d->ageFrames == 1) {
+        r->stats.windowAge1++;
+    }
+    else {
+        r->stats.windowAge2Plus++;
+    }
+    if (d->depthSlotB >= 0 && d->depthMix > 0.0f) {
+        r->stats.windowBlends++;
+    }
+    if (d->isFallback) {
+        r->stats.windowFallbacks++;
+        r->stats.totalFallbacks++;
+    }
+    r->stats.windowAgeNsSum += d->ageNs;
+    if (d->ageNs > r->stats.windowAgeNsWorst) {
+        r->stats.windowAgeNsWorst = d->ageNs;
+    }
+}
+
+void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecision* out) {
+    memset(out, 0, sizeof(*out));
+    out->colorSlot = r != NULL ? r->presentedSlot : -1;
+    out->depthSlotA = -1;
+    out->depthSlotB = -1;
+    if (r == NULL) {
+        return;
+    }
+
+    // Find the oldest unpresented slot in FIFO frameSeq order.
+    int nextSlot = -1;
+    uint64_t oldestSeq = UINT64_MAX;
+    int cap = activeCap(r);
+    for (int i = 0; i < cap; i++) {
+        if (r->slots[i].occupied && !r->slots[i].presented
+                && r->slots[i].frameSeq < oldestSeq) {
+            oldestSeq = r->slots[i].frameSeq;
+            nextSlot = i;
+        }
+    }
+    if (nextSlot < 0) {
+        return;
+    }
+
+    DepthAlignSlot* s = &r->slots[nextSlot];
+    if (r->paused) {
+        // When paused after a seek, show the seek preview frame once its depth
+        // lands (or after max delay); otherwise stay frozen on presentedSlot.
+        if (!r->seekPreviewPending) {
+            return;
+        }
+        int readyNow = (s->depthState == DEPTH_ALIGN_DEPTH_READY)
+                || (nowNs >= s->arrivalNs + DEPTH_ALIGN_MAX_DELAY_NS);
+        if (!readyNow) {
+            return;
+        }
+    }
+    else {
+        // Wait until targetPresentNs so A/V stays locked to ExoPlayer's audio clock.
+        if (nowNs < s->targetPresentNs) {
+            return;
+        }
+    }
+
+    // Frame is due! Never stall video: select exact depth, neighbour blend, or
+    // nearest available fallback immediately.
+    out->presentNow = 1;
+    out->colorSlot = nextSlot;
+    r->seekPreviewPending = 0;
+
+    if (s->depthState == DEPTH_ALIGN_DEPTH_READY) {
+        out->depthSlotA = nextSlot;
+        out->depthSlotB = -1;
+        out->depthMix = 0.0f;
+        out->isFallback = 0;
+        out->ageFrames = 0;
+        out->ageNs = 0;
+    }
+    else if (!s->needsDepth && r->inferEvery == 2) {
+        // 50/60 fps in-between frame: blend prev (N-1) and next (N+1) if both
+        // are ready and no scene cut sits on N+1; else use prev map cleanly.
+        int prevSlot = findSlotBySeq(r, s->frameSeq - 1);
+        int nextDepthSlot = findSlotBySeq(r, s->frameSeq + 1);
+        int prevReady = prevSlot >= 0 && r->slots[prevSlot].depthState == DEPTH_ALIGN_DEPTH_READY;
+        int nextReady = nextDepthSlot >= 0
+                && r->slots[nextDepthSlot].depthState == DEPTH_ALIGN_DEPTH_READY;
+        if (prevReady && nextReady && !r->slots[nextDepthSlot].isSceneCut) {
+            out->depthSlotA = prevSlot;
+            out->depthSlotB = nextDepthSlot;
+            out->depthMix = 0.5f;
+            out->isFallback = 0;
+            out->ageFrames = 0;
+            out->ageNs = 0;
+        }
+        else if (prevReady) {
+            out->depthSlotA = prevSlot;
+            out->depthSlotB = -1;
+            out->depthMix = 0.0f;
+            out->isFallback = 0;
+            out->ageFrames = 1;
+            int64_t age = s->arrivalNs - r->slots[prevSlot].arrivalNs;
+            out->ageNs = age > 0 ? age : 0;
+        }
+        else if (nextReady) {
+            out->depthSlotA = nextDepthSlot;
+            out->depthSlotB = -1;
+            out->depthMix = 0.0f;
+            out->isFallback = 0;
+            out->ageFrames = 1;
+            int64_t age = r->slots[nextDepthSlot].arrivalNs - s->arrivalNs;
+            out->ageNs = age > 0 ? age : 0;
+        }
+        else {
+            uint64_t nearSeq = 0;
+            int64_t nearArr = 0;
+            int nearSlot = findNearestReadyDepth(r, s->frameSeq, &nearSeq, &nearArr);
+            out->depthSlotA = nearSlot;
+            out->isFallback = 1;
+            if (nearSlot >= 0) {
+                uint64_t df = s->frameSeq >= nearSeq ? (s->frameSeq - nearSeq)
+                                                     : (nearSeq - s->frameSeq);
+                out->ageFrames = (int)df;
+                int64_t da = s->arrivalNs >= nearArr ? (s->arrivalNs - nearArr)
+                                                     : (nearArr - s->arrivalNs);
+                out->ageNs = da;
+            }
+            else {
+                out->ageFrames = 2;
+                out->ageNs = r->appliedDelayNs;
+            }
+        }
+    }
+    else if (!s->needsDepth && !depthAlignActive(r)) {
+        // Smooth ramp-down after 3D off or graceful degrade: never stall, never
+        // inflate fallback counters, and sample the live legacy depth texture.
+        out->depthSlotA = -1;
+        out->depthSlotB = -1;
+        out->depthMix = 0.0f;
+        out->isFallback = 0;
+        out->ageFrames = 0;
+        out->ageNs = 0;
+    }
+    else {
+        // Depth for an inferred frame did not finish in time (thermal throttle
+        // or slow device): fall back to nearest available map without stalling.
+        uint64_t nearSeq = 0;
+        int64_t nearArr = 0;
+        int nearSlot = findNearestReadyDepth(r, s->frameSeq, &nearSeq, &nearArr);
+        out->depthSlotA = nearSlot;
+        out->isFallback = 1;
+        if (nearSlot >= 0) {
+            uint64_t df = s->frameSeq >= nearSeq ? (s->frameSeq - nearSeq)
+                                                 : (nearSeq - s->frameSeq);
+            out->ageFrames = (int)df;
+            int64_t da = s->arrivalNs >= nearArr ? (s->arrivalNs - nearArr)
+                                                 : (nearArr - s->arrivalNs);
+            out->ageNs = da;
+        }
+        else {
+            out->ageFrames = 2;
+            out->ageNs = r->appliedDelayNs;
+        }
+    }
+
+    s->presented = 1;
+    r->presentedSlot = nextSlot;
+    recordStats(r, out, nowNs);
+
+    if (out->isFallback) {
+        // Ignore ramp-up frames whose delay has not yet reached targetDelayNs;
+        // once at steady state, 4 consecutive late frames trigger graceful
+        // degradation with a smooth ramp down (desiredDelayNs = 0, never jumping).
+        if (depthAlignActive(r) && r->appliedDelayNs >= r->targetDelayNs) {
+            r->consecutiveLate++;
+            r->consecutiveOnTime = 0;
+            if (!r->degraded && r->consecutiveLate >= DEPTH_ALIGN_DEGRADE_LATE_FRAMES) {
+                r->degraded = 1;
+                r->degradedSinceNs = nowNs;
+                r->desiredDelayNs = 0;
+            }
+        }
+    }
+    else {
+        r->consecutiveLate = 0;
+        r->consecutiveOnTime++;
+    }
+}
+
+int depthAlignTakeLogWindow(DepthAlignRing* r, int64_t nowNs, DepthAlignStats* outStats) {
+    if (r == NULL || outStats == NULL) {
+        return 0;
+    }
+    if (r->stats.windowStartNs == 0) {
+        r->stats.windowStartNs = nowNs;
+        return 0;
+    }
+    if (nowNs - r->stats.windowStartNs < DEPTH_ALIGN_LOG_NS || r->stats.windowPresented <= 0) {
+        return 0;
+    }
+    *outStats = r->stats;
+    int totalFb = r->stats.totalFallbacks;
+    memset(&r->stats, 0, sizeof(r->stats));
+    r->stats.totalFallbacks = totalFb;
+    r->stats.windowStartNs = nowNs;
+    return 1;
+}
+
+void depthAlignCutReset(DepthAlignCutState* s) {
+    if (s != NULL) {
+        memset(s, 0, sizeof(*s));
+    }
+}
+
+int depthAlignCutResolve(DepthAlignCutState* s, int alignedActive, int cutFlags,
+                         int returnedToBefore, DepthRange* range) {
+    if (!alignedActive || s == NULL) {
+        return depthCutResets(cutFlags);
+    }
+
+    int resets = depthCutResets(cutFlags);
+
+    // If the previous frame jumped and this frame did NOT confirm a cut AND
+    // returned back to the scene before the jump (e.g. a 1-frame camera flash),
+    // restore the saved pre-jump range EMA so the shot's range stays smooth.
+    if (s->pendingJump) {
+        s->pendingJump = 0;
+        if ((cutFlags & DEPTH_CUT_CONFIRMED) == 0 && returnedToBefore
+                && s->hasSavedRange && range != NULL) {
+            *range = s->savedRange;
+            s->hasSavedRange = 0;
+            resets &= ~DEPTH_RESET_RANGE;
+        }
+        else {
+            s->hasSavedRange = 0;
+        }
+    }
+
+    // Look-ahead cut reset: on the very first frame of a new shot (DEPTH_CUT_JUMP),
+    // save the current range EMA and reset BOTH per-texel EMA AND range EMA on
+    // this frame itself so frame 0 of the new shot has zero blending from the old shot.
+    if (cutFlags & DEPTH_CUT_JUMP) {
+        if (range != NULL && range->valid) {
+            s->savedRange = *range;
+            s->hasSavedRange = 1;
+        }
+        else {
+            s->hasSavedRange = 0;
+        }
+        s->pendingJump = 1;
+        resets |= (DEPTH_RESET_TEXEL | DEPTH_RESET_RANGE);
+    }
+
+    return resets;
+}
