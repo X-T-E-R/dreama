@@ -45,11 +45,18 @@ import com.limelight.R
 import com.limelight.binding.video.ScreenReadout
 import com.limelight.local.DanmakuArea
 import com.limelight.local.DanmakuSpeed
+import com.limelight.local.DepthLayerLevel
 import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.PaletteStore
 import com.limelight.local.TextSizeTier
+import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
+import com.limelight.local.danmaku.DanmakuDepthMath
+import com.limelight.local.danmaku.DanmakuPosition
+import com.limelight.local.danmaku.DanmakuSettings
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import com.limelight.local.dlna.CastReceiver
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.BitratePreset
@@ -109,6 +116,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     var showRenameSheet by remember { mutableStateOf(false) }
     var showLicenseSheet by remember { mutableStateOf(false) }
     var resetPoseConfirmed by remember { mutableStateOf(false) }
+    var resetDmZoneConfirmed by remember { mutableStateOf(false) }
     var showResetPairingConfirm by remember { mutableStateOf(false) }
     var resettingPairing by remember { mutableStateOf(false) }
     var resetPairingResult by remember { mutableStateOf<Boolean?>(null) }
@@ -145,6 +153,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 ) {
                     selectedCategory = cat
                     resetPoseConfirmed = false
+                    resetDmZoneConfirmed = false
                     resetPairingResult = null
                 }
             }
@@ -413,6 +422,76 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
+                    item("dm-float") {
+                        val floatLabel = if (paletteGlobal.floatPct <= 0) {
+                            stringResource(R.string.vr_palette_float_flat)
+                        } else {
+                            "${paletteGlobal.floatPct}%"
+                        }
+                        SettingRow(
+                            title = stringResource(R.string.settings_float_title),
+                            sub = stringResource(R.string.settings_float_sub),
+                            vertical = true,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.settings_float_auto_label),
+                                    style = WallType.Caption,
+                                    color = Wall.Text2,
+                                )
+                                WallSwitch(paletteGlobal.floatAuto) { auto ->
+                                    updatePalette { it.copy(floatAuto = auto) }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                RoundButton(
+                                    WallIcons.Minus,
+                                    onClick = {
+                                        updatePalette {
+                                            it.copy(floatPct = (it.floatPct - 5).coerceIn(0, 50))
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = paletteGlobal.floatPct > 0,
+                                )
+                                Text(
+                                    floatLabel,
+                                    style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                    modifier = Modifier.width(88.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                                RoundButton(
+                                    WallIcons.Plus,
+                                    onClick = {
+                                        updatePalette {
+                                            it.copy(floatPct = (it.floatPct + 5).coerceIn(0, 50))
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = paletteGlobal.floatPct < 50,
+                                )
+                            }
+                        }
+                    }
+                    item("dm-layer") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_depth_layer_title),
+                            sub = stringResource(R.string.settings_depth_layer_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DepthLayerLevel.OFF to stringResource(R.string.vr_palette_layer_off),
+                                    DepthLayerLevel.SHALLOW to stringResource(R.string.vr_palette_layer_shallow),
+                                    DepthLayerLevel.MEDIUM to stringResource(R.string.vr_palette_layer_medium),
+                                    DepthLayerLevel.DEEP to stringResource(R.string.vr_palette_layer_deep),
+                                ),
+                                selected = paletteGlobal.depthLayer,
+                                onSelect = { lv -> updatePalette { it.copy(depthLayer = lv) } },
+                            )
+                        }
+                    }
                     item("sharpening") {
                         SettingRow(
                             title = stringResource(R.string.settings_sharpening_title),
@@ -601,20 +680,248 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     }
-                    item("dm-area") {
+                    item("dm-pos") {
                         SettingRow(
-                            title = stringResource(R.string.settings_danmaku_area_title),
-                            sub = stringResource(R.string.settings_danmaku_area_sub),
+                            title = stringResource(R.string.settings_danmaku_pos_title),
+                            sub = stringResource(R.string.settings_danmaku_pos_sub),
                         ) {
                             SegmentedControl(
                                 options = listOf(
-                                    DanmakuArea.FULL to stringResource(R.string.vr_palette_area_full),
-                                    DanmakuArea.HALF to stringResource(R.string.vr_palette_area_half),
-                                    DanmakuArea.QUARTER to stringResource(R.string.vr_palette_area_quarter),
+                                    DanmakuPosition.CROSS to stringResource(R.string.vr_palette_dm_pos_cross),
+                                    DanmakuPosition.ABOVE to stringResource(R.string.vr_palette_dm_pos_above),
+                                    DanmakuPosition.BELOW to stringResource(R.string.vr_palette_dm_pos_below),
+                                    DanmakuPosition.INSIDE to stringResource(R.string.vr_palette_dm_pos_inside),
                                 ),
-                                selected = paletteGlobal.danmakuArea,
-                                onSelect = { area -> updatePalette { it.copy(danmakuArea = area) } },
+                                selected = paletteGlobal.danmakuPosition,
+                                onSelect = { pos -> updatePalette { it.copy(danmakuPosition = pos) } },
                             )
+                        }
+                    }
+                    item("dm-width") {
+                        val isInside = paletteGlobal.danmakuPosition == DanmakuPosition.INSIDE
+                        // B7: ABOVE/BELOW minimum overhang is 4 deg (S+8 deg), matching CROSS.
+                        val minE = DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
+                        val maxE = ((100f - snapshot.screenFovDeg) * 0.5f).coerceIn(minE, 25f)
+                        val savedE = paletteGlobal.activeDanmakuOverhangDeg()
+                        val displayE = savedE.coerceIn(minE, maxE)
+                        val totalW = if (isInside) {
+                            snapshot.screenFovDeg.roundToInt()
+                        } else {
+                            (snapshot.screenFovDeg + 2f * displayE).roundToInt()
+                        }
+                        SettingRow(
+                            title = stringResource(R.string.settings_danmaku_width_title),
+                            sub = if (isInside) {
+                                stringResource(R.string.vr_palette_dm_width_inside_disabled)
+                            } else {
+                                stringResource(R.string.settings_danmaku_width_sub)
+                            },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                RoundButton(
+                                    WallIcons.Minus,
+                                    onClick = {
+                                        updatePalette {
+                                            val nextE = (displayE - 1f).coerceIn(minE, maxE)
+                                            if (savedE > maxE + 0.05f && nextE >= maxE - 0.05f) it
+                                            else it.withActiveDanmakuOverhang(nextE)
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = !isInside && displayE > minE + 0.1f,
+                                )
+                                Text(
+                                    "${totalW}°",
+                                    style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                    color = if (isInside) Wall.Text3 else Wall.Text,
+                                    modifier = Modifier.width(88.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                                RoundButton(
+                                    WallIcons.Plus,
+                                    onClick = {
+                                        updatePalette {
+                                            if (savedE > maxE + 0.05f) it
+                                            else it.withActiveDanmakuOverhang((savedE + 1f).coerceIn(minE, maxE))
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = !isInside && savedE < maxE - 0.1f,
+                                )
+                            }
+                        }
+                    }
+                    if (paletteGlobal.danmakuPosition == DanmakuPosition.ABOVE
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.BELOW
+                    ) {
+                        item("dm-gap") {
+                            val minG = if (paletteGlobal.danmakuPosition == DanmakuPosition.ABOVE) {
+                                DanmakuDepthMath.ABOVE_MIN_GAP_DEG
+                            } else {
+                                DanmakuDepthMath.BELOW_MIN_GAP_DEG
+                            }
+                            val curG = paletteGlobal.activeDanmakuGapDeg()
+                            val gapLabel = if (curG < -0.05f) {
+                                stringResource(
+                                    R.string.vr_palette_dm_gap_overlap_fmt,
+                                    String.format(java.util.Locale.US, "%.1f", abs(curG)),
+                                )
+                            } else if (abs(curG) < 0.05f) {
+                                "0.0°"
+                            } else {
+                                String.format(java.util.Locale.US, "+%.1f°", curG)
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_danmaku_gap_title),
+                                sub = stringResource(R.string.settings_danmaku_gap_sub),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    RoundButton(
+                                        WallIcons.Minus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.withActiveDanmakuGap((curG - 0.5f).coerceIn(minG, 6.0f))
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = curG > minG + 0.05f,
+                                    )
+                                    Text(
+                                        gapLabel,
+                                        style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                        modifier = Modifier.width(116.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    RoundButton(
+                                        WallIcons.Plus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.withActiveDanmakuGap((curG + 0.5f).coerceIn(minG, 6.0f))
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = curG < 5.95f,
+                                    )
+                                }
+                            }
+                        }
+                        item("dm-rows") {
+                            val curR = paletteGlobal.activeDanmakuRows()
+                            SettingRow(
+                                title = stringResource(R.string.settings_danmaku_rows_title),
+                                sub = stringResource(R.string.settings_danmaku_rows_sub),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    RoundButton(
+                                        WallIcons.Minus,
+                                        onClick = {
+                                            updatePalette { it.withActiveDanmakuRows((curR - 1).coerceIn(1, 5)) }
+                                        },
+                                        filled = true,
+                                        enabled = curR > 1,
+                                    )
+                                    Text(
+                                        stringResource(R.string.vr_palette_dm_rows_fmt, curR),
+                                        style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                        modifier = Modifier.width(88.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    RoundButton(
+                                        WallIcons.Plus,
+                                        onClick = {
+                                            updatePalette { it.withActiveDanmakuRows((curR + 1).coerceIn(1, 5)) }
+                                        },
+                                        filled = true,
+                                        enabled = curR < 5,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item("dm-backing") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_danmaku_backing_title),
+                            sub = stringResource(R.string.settings_danmaku_backing_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DanmakuBackingMode.AUTO to stringResource(R.string.settings_danmaku_backing_auto),
+                                    DanmakuBackingMode.OFF to stringResource(R.string.settings_danmaku_backing_off),
+                                    DanmakuBackingMode.ON to stringResource(R.string.settings_danmaku_backing_on),
+                                ),
+                                selected = paletteGlobal.danmakuBackingMode,
+                                onSelect = { m -> updatePalette { it.copy(danmakuBackingMode = m) } },
+                            )
+                        }
+                    }
+                    item("dm-shadow") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_danmaku_shadow_title),
+                            sub = stringResource(R.string.settings_danmaku_shadow_sub),
+                        ) {
+                            WallSwitch(paletteGlobal.danmakuShadowOn) { on ->
+                                updatePalette { it.copy(danmakuShadowOn = on) }
+                            }
+                        }
+                    }
+                    item("dm-reset-zone") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_danmaku_reset_zone_title),
+                            sub = if (resetDmZoneConfirmed) {
+                                stringResource(R.string.settings_danmaku_reset_zone_done)
+                            } else {
+                                stringResource(R.string.settings_danmaku_reset_zone_sub)
+                            },
+                        ) {
+                            WallButton(
+                                text = stringResource(R.string.settings_danmaku_reset_zone_btn),
+                                onClick = {
+                                    updatePalette { PaletteStore.resetDanmakuZoneDefaults(it) }
+                                    resetDmZoneConfirmed = true
+                                },
+                                small = true,
+                            )
+                        }
+                    }
+                    if (BuildConfig.DEBUG) {
+                        item("dm-debug-lift-inside") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_debug_lift_inside_title),
+                                sub = stringResource(R.string.settings_debug_lift_inside_sub),
+                            ) {
+                                WallSwitch(paletteGlobal.debugLiftInsideCap) { on ->
+                                    updatePalette { it.copy(debugLiftInsideCap = on) }
+                                }
+                            }
+                        }
+                    }
+                    if (paletteGlobal.danmakuPosition == DanmakuPosition.CROSS
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.INSIDE
+                    ) {
+                        item("dm-area") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_danmaku_area_title),
+                                sub = stringResource(R.string.settings_danmaku_area_sub),
+                            ) {
+                                SegmentedControl(
+                                    options = listOf(
+                                        DanmakuArea.FULL to stringResource(R.string.vr_palette_area_full),
+                                        DanmakuArea.HALF to stringResource(R.string.vr_palette_area_half),
+                                        DanmakuArea.QUARTER to stringResource(R.string.vr_palette_area_quarter),
+                                    ),
+                                    selected = paletteGlobal.danmakuArea,
+                                    onSelect = { area -> updatePalette { it.copy(danmakuArea = area) } },
+                                )
+                            }
                         }
                     }
                     item("dm-opacity") {
@@ -995,6 +1302,48 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 selected = snapshot.paletteHand,
                                 onSelect = { update { StreamSettingsMapper.setPaletteHand(store, it) } },
                             )
+                        }
+                    }
+                    item("palette-raise-to-show") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_palette_raise_title),
+                            sub = stringResource(R.string.settings_palette_raise_sub),
+                        ) {
+                            WallSwitch(snapshot.paletteRaiseToShow) {
+                                update { StreamSettingsMapper.setPaletteRaiseToShow(store, it) }
+                            }
+                        }
+                    }
+                    if (BuildConfig.DEBUG) {
+                        item("palette-debug-poke") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_palette_debug_poke_title),
+                                sub = stringResource(R.string.settings_palette_debug_poke_sub),
+                            ) {
+                                WallSwitch(snapshot.debugPalettePoke) {
+                                    update { StreamSettingsMapper.setDebugPalettePoke(store, it) }
+                                }
+                            }
+                        }
+                        item("palette-debug-hand-raise") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_palette_debug_hand_raise_title),
+                                sub = stringResource(R.string.settings_palette_debug_hand_raise_sub),
+                            ) {
+                                WallSwitch(snapshot.debugPaletteHandRaise) {
+                                    update { StreamSettingsMapper.setDebugPaletteHandRaise(store, it) }
+                                }
+                            }
+                        }
+                        item("palette-debug-hand-poke") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_palette_debug_hand_poke_title),
+                                sub = stringResource(R.string.settings_palette_debug_hand_poke_sub),
+                            ) {
+                                WallSwitch(snapshot.debugPaletteHandPoke) {
+                                    update { StreamSettingsMapper.setDebugPaletteHandPoke(store, it) }
+                                }
+                            }
                         }
                     }
                     item("hand-tracking") {

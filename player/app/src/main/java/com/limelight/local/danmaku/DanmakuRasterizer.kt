@@ -25,8 +25,8 @@ import java.nio.ByteOrder
  *   heap allocations).
  */
 class DanmakuRasterizer : DanmakuTextMeasurer {
-    private val maxPatchW = 1024
-    private val maxPatchH = 92
+    private val maxPatchW = 1280
+    private val maxPatchH = 108
 
     private val bitmap = Bitmap.createBitmap(maxPatchW, maxPatchH, Bitmap.Config.ARGB_8888)
     private val canvas = Canvas(bitmap)
@@ -63,14 +63,20 @@ class DanmakuRasterizer : DanmakuTextMeasurer {
     }
 
     private var currentFovDeg: Float = 50.0f
+    private var texelsPerDeg: Float = 40.0f
 
     fun setScreenFovDeg(fovDeg: Float) {
         currentFovDeg = fovDeg.coerceIn(30.0f, 90.0f)
     }
 
+    /** Sets dynamic zone texel density (`drawnTexW / zoneWidthDeg`, max 40 texel/deg per §6.13). */
+    fun setTexelsPerDeg(density: Float) {
+        texelsPerDeg = density.coerceIn(20.0f, 40.0f)
+    }
+
     override fun measureWidthDeg(text: String, fontDeg: Float): Float {
-        val pxPerDeg = com.limelight.binding.video.XrShared.DANMAKU_TEX_W.toFloat() / currentFovDeg
-        val textPx = (fontDeg * pxPerDeg).coerceIn(28f, 68f)
+        val pxPerDeg = texelsPerDeg
+        val textPx = (fontDeg * pxPerDeg).coerceIn(26f, 76f)
         fillPaint.textSize = textPx
         val rawW = fillPaint.measureText(text)
         val padPx = textPx * 0.24f + 10f
@@ -87,8 +93,8 @@ class DanmakuRasterizer : DanmakuTextMeasurer {
         val w = slot.width.coerceIn(1, maxPatchW)
         val h = slot.height.coerceIn(1, maxPatchH)
 
-        val textPx = (h * 0.68f).coerceIn(26f, 64f)
-        val strokePx = (textPx * 0.16f).coerceIn(3.0f, 9.0f) // 0.08 em radius
+        val textPx = (h * 0.71f).coerceIn(26f, 76f)
+        val strokePx = (textPx * 0.16f).coerceIn(3.0f, 11.0f) // 0.08 em radius
 
         fillPaint.textSize = textPx
         fillPaint.color = (colorRgb and 0xFFFFFF) or 0xFF000000.toInt()

@@ -525,26 +525,36 @@ object SubtitleParsers {
 
         if (rawEvents.isEmpty()) return emptyList()
 
-        // Pass 2: identify dominant dialogue style(s) by plain-dialogue event count & duration
+        // Pass 2: identify dominant dialogue style(s) by plain-dialogue event count & duration.
+        // Separate non-top plain dialogue counts from all plain counts so a minor top-only
+        // Signs/Notes style (whose plain {\an8} lines are classified as SIGN below) cannot
+        // promote itself into dominantStyles and keep its \pos signs.
         val plainCount = HashMap<String, Int>()
-        val plainDur = HashMap<String, Long>()
+        val nonTopPlainCount = HashMap<String, Int>()
+        val nonTopPlainDur = HashMap<String, Long>()
         for (ev in rawEvents) {
             val p = ev.parsed
             val longFad = p.hasFad && (ev.endMs - ev.startMs) >= LONG_SIGN_FAD_MS
             if (!p.hasPos && !p.hasTypesetMarkers && !p.hasKaraoke && !longFad) {
                 plainCount[ev.styleName] = (plainCount[ev.styleName] ?: 0) + 1
-                plainDur[ev.styleName] = (plainDur[ev.styleName] ?: 0L) + (ev.endMs - ev.startMs)
+                if (!p.isTopAlign) {
+                    nonTopPlainCount[ev.styleName] = (nonTopPlainCount[ev.styleName] ?: 0) + 1
+                    nonTopPlainDur[ev.styleName] = (nonTopPlainDur[ev.styleName] ?: 0L) + (ev.endMs - ev.startMs)
+                }
             }
         }
         val maxPlainCount = plainCount.values.maxOrNull() ?: 0
-        val maxPlainDur = plainDur.values.maxOrNull() ?: 0L
+        val maxNonTopCount = nonTopPlainCount.values.maxOrNull() ?: 0
+        val maxNonTopDur = nonTopPlainDur.values.maxOrNull() ?: 0L
         val dominantStyles = HashSet<String>()
         if (maxPlainCount > 0) {
-            val countFloor = maxOf(1, (maxPlainCount * 0.15).toInt())
-            val durFloor = maxOf(1L, (maxPlainDur * 0.15).toLong())
             for ((style, cnt) in plainCount) {
-                val dur = plainDur[style] ?: 0L
-                if (cnt >= countFloor || dur >= durFloor) {
+                val isTopPeer = cnt * 2 >= maxPlainCount
+                val nonTopCnt = nonTopPlainCount[style] ?: 0
+                val nonTopDur = nonTopPlainDur[style] ?: 0L
+                val meetsNonTopFloor = maxNonTopCount > 0 &&
+                    (nonTopCnt * 100 >= maxNonTopCount * 15 || nonTopDur * 100L >= maxNonTopDur * 15L)
+                if (isTopPeer || meetsNonTopFloor) {
                     dominantStyles.add(style)
                 }
             }
@@ -554,6 +564,10 @@ object SubtitleParsers {
         for (ev in rawEvents) {
             val p = ev.parsed
             val isDominant = dominantStyles.isEmpty() || ev.styleName in dominantStyles
+            // F1: non-dominant top-aligned styles (e.g. fansub Signs/Notes/Credits with plain {\an8})
+            // are classified as SIGN unless the style is a near-peer of the dominant style (>= 50%
+            // of its plain-event count), keeping bilingual top dialogue tracks intact.
+            val isTopPeerStyle = maxPlainCount == 0 || (plainCount[ev.styleName] ?: 0) * 2 >= maxPlainCount
             val longFad = p.hasFad && (ev.endMs - ev.startMs) >= LONG_SIGN_FAD_MS
             val hasSignMarker = p.hasTypesetMarkers || longFad
             val category = when {
@@ -561,7 +575,10 @@ object SubtitleParsers {
                 p.hasPos && (hasSignMarker || p.hasKaraoke || !isDominant) -> SubtitleCueCategory.SIGN
                 p.hasKaraoke && (hasSignMarker || !isDominant) -> SubtitleCueCategory.SIGN
                 p.hasPos -> SubtitleCueCategory.POSITIONED
-                p.isTopAlign && hasSignMarker && !isDominant -> SubtitleCueCategory.SIGN
+                // B10: For dominant or top-peer styles, keep {\an8} dialogue with inline \fs/\fn/\bord
+                // (e.g. bilingual `{\an8}中文\N{\fs14}English`); classify SIGN only on \pos+markers,
+                // \move/\org, or long \fad (all handled above). Minor non-dominant top styles stay SIGN.
+                p.isTopAlign && !(isDominant || isTopPeerStyle) -> SubtitleCueCategory.SIGN
                 p.isTopAlign -> SubtitleCueCategory.TOP
                 else -> SubtitleCueCategory.DIALOGUE
             }

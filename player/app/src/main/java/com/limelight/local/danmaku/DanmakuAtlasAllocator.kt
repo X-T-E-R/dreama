@@ -6,7 +6,7 @@ import com.limelight.binding.video.XrShared
  * Pure-Kotlin shelf allocator for the 2048x2048 premultiplied GL_RGBA8 danmaku atlas
  * (ux-spec.md §6.10, §7).
  *
- * - Partitions the atlas into horizontal shelves sized to the 3 font tiers (56 / 72 / 92 px).
+ * - Partitions the atlas into horizontal shelves sized to the 3 font tiers (76 / 88 / 108 px).
  * - Assigns each live allocation a bounded [DanmakuAtlasSlot.slotIndex] in `[0, DANMAKU_MAX_SLOTS)`
  *   plus a strictly monotonic [DanmakuAtlasSlot.generation] (`>= 1`) so native GPU rendering skips
  *   any instance until that exact `(slotIndex, generation)` upload has landed.
@@ -58,8 +58,11 @@ class DanmakuAtlasAllocator(
 
     private fun buildShelves() {
         shelves.clear()
-        val tierHeights = intArrayOf(56, 72, 92)
-        val tierCounts = intArrayOf(8, 14, 6)
+        // G5a §6.13: 76 / 88 / 108 px shelves (5*76 + 10*88 + 7*108 = 2016 <= 2048 px)
+        // matching SMALL (<=74 px), MEDIUM (<=86 px), and LARGE (<=106 px) across all three
+        // depth bands (far x0.92, mid x1.00, near x1.08) at full 1:1 40 texel/deg resolution.
+        val tierHeights = intArrayOf(76, 88, 108)
+        val tierCounts = intArrayOf(5, 10, 7)
         var y = 0
         var idx = 0
         for (t in tierHeights.indices) {
@@ -79,15 +82,15 @@ class DanmakuAtlasAllocator(
         if (width <= 0 || height <= 0 || freeSlotIndices.isEmpty()) return null
         val needW = width + gutterPx
         val needH = height + gutterPx
-        if (needW > atlasWidth || needH > 92) return null
+        if (needW > atlasWidth || needH > 108) return null
 
         for (pass in 0..1) {
             for (shelf in shelves) {
                 if (shelf.height < needH) continue
                 val isExactTier = when {
-                    needH <= 56 -> shelf.height == 56
-                    needH <= 72 -> shelf.height == 72
-                    else -> shelf.height == 92
+                    needH <= 76 -> shelf.height == 76
+                    needH <= 88 -> shelf.height == 88
+                    else -> shelf.height == 108
                 }
                 if (pass == 0 && !isExactTier) continue
                 if (pass == 1 && isExactTier) continue

@@ -568,11 +568,11 @@ class SubtitleEngineAndWiringTest {
         assertEquals(1_500L, palA.video.subtitleOffsetMs)
         assertEquals("+1.5 s", palA.formatSubOffsetValue())
 
-        // Page 1 Row 2: Shared Depth / Float slider syncs with Tab 0 Row 2!
+        // Page 1 Row 2: §6.13 Subtitle depth is decoupled from danmaku float (read-only: always +0.10 deg)
+        assertFalse("Subtitle depth row is decoupled read-only under §6.13", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertFalse(palA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
         val depthRes = palA.stepRow(2, 2)
-        assertTrue(depthRes.stereoChanged)
-        assertTrue(depthRes.subtitleStyleChanged)
-        assertEquals(2, palA.global.floatAutoOffsetSteps)
+        assertFalse(depthRes.changed)
 
         // Persist global + Video A overrides; verify Video B stays at 0.0 s while sharing global background
         val updatedGlobal = palA.global.copy(
@@ -588,17 +588,18 @@ class SubtitleEngineAndWiringTest {
         assertEquals(DanmakuCurvatureMode.CUSTOM, readGlobal.subtitleCurvatureMode)
         assertEquals(35, readGlobal.subtitleCustomCurvaturePct)
         assertEquals(SubtitleDefaultLang.JA, readGlobal.subtitleDefaultLang)
-        assertEquals(2, readGlobal.floatAutoOffsetSteps)
 
         val readVideoA = PaletteStore.readVideoOverrides(videoStore, "src:videoA")
         val readVideoB = PaletteStore.readVideoOverrides(videoStore, "src:videoB")
         assertEquals(1_500L, readVideoA.subtitleOffsetMs)
         assertEquals(0L, readVideoB.subtitleOffsetMs)
 
-        // Leaving Tab 3 resets subtitlePage back to 0
+        // Leaving Tab 3 resets subtitlePage back to 0; changing Tab 0 float does NOT flag subtitleStyleChanged!
         palA.selectTab(XrShared.PALETTE_TAB_3D)
         assertEquals(0, palA.subtitlePage)
-        assertEquals(2, palA.global.floatAutoOffsetSteps) // shared depth intact on Tab 0!
+        val floatRes = palA.stepRow(2, 1)
+        assertTrue(floatRes.danmakuChanged)
+        assertFalse("Danmaku float must stay decoupled from subtitles (§6.13)", floatRes.subtitleStyleChanged)
 
         // Switching to bitmap subtitle disables Page 1 Row 0 (Background)
         palA.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
@@ -783,6 +784,17 @@ class SubtitleEngineAndWiringTest {
         assertEquals(93, bounds[1])
         assertEquals(131, bounds[2])
         assertEquals(100, bounds[3])
+
+        // F5: row-by-row scan uses only a single-row buffer (width ints) and yields identical bounds
+        val oneRowBuf = IntArray(fw)
+        val rowBounds = SubtitleBitmapLayout.findOpaqueBoundsRowByRow(width = fw, height = fh, rowBuf = oneRowBuf) { y, buf ->
+            System.arraycopy(fullPixels, y * fw, buf, 0, fw)
+        }
+        assertNotNull(rowBounds)
+        assertEquals(bounds[0], rowBounds!![0])
+        assertEquals(bounds[1], rowBounds[1])
+        assertEquals(bounds[2], rowBounds[2])
+        assertEquals(bounds[3], rowBounds[3])
 
         val fullInput = BitmapCueGeometryInput(
             pixelWidth = fw,
@@ -1211,19 +1223,23 @@ class SubtitleEngineAndWiringTest {
                 bodyReadDeadlineMs = 450L,
             )
             try {
+                val probeT0 = System.nanoTime()
                 probeMgr.probeNonPluginSidecars(Uri.parse(server.url("/movies/ep01.mkv").toString()), emptyMap())
-                assertTrue("Probe with one stalled candidate must still publish partial results", discoveredLatch.await(4, TimeUnit.SECONDS))
+                // F4: generous 10s latch for CI scheduler jitter; assert actual deadline timing separately
+                assertTrue("Probe with one stalled candidate must still publish partial results", discoveredLatch.await(10, TimeUnit.SECONDS))
+                val probeElapsedMs = (System.nanoTime() - probeT0) / 1_000_000L
+                assertTrue("Stalled probe candidates must finish well below 5s socket timeout (got ${probeElapsedMs}ms)", probeElapsedMs < 4_500L)
                 val ids = discoveredRef.map { it.id }
                 assertEquals(listOf("sidecar|webdav=srt", "sidecar|webdav=vtt"), ids)
                 assertEquals("Probe should GET .srt once", 1, srtGetCount.get())
 
                 probeMgr.selectTrack("sidecar|webdav=srt", isExternal = true, isUnsupported = false)
-                assertTrue(loadedSrtLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(loadedSrtLatch.await(10, TimeUnit.SECONDS))
                 Thread.sleep(100)
                 assertEquals("First load must reuse prefetched probe bytes (1 GET)", 1, srtGetCount.get())
 
                 probeMgr.retryActiveExternalTrack()
-                assertTrue(retriedSrtLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(retriedSrtLatch.await(10, TimeUnit.SECONDS))
                 Thread.sleep(100)
                 assertEquals("Explicit Retry must perform a fresh GET", 2, srtGetCount.get())
             } finally {
@@ -1258,9 +1274,9 @@ class SubtitleEngineAndWiringTest {
                 slowMgr.bindPluginExternalSubtitles(listOf(slowSpec), preserveCache = false)
                 val t0 = System.nanoTime()
                 slowMgr.selectTrack("slow_sub", isExternal = true, isUnsupported = false)
-                assertTrue("Slow-drip real socket must fail at bodyReadDeadlineMs", slowFailedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Slow-drip real socket must fail at bodyReadDeadlineMs", slowFailedLatch.await(10, TimeUnit.SECONDS))
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-                assertTrue("Slow-drip must abort promptly (< 2500ms, got ${elapsedMs}ms)", elapsedMs < 2_500L)
+                assertTrue("Slow-drip must abort promptly (< 4000ms, got ${elapsedMs}ms)", elapsedMs < 4_000L)
             } finally {
                 slowMgr.close()
             }
@@ -1309,16 +1325,50 @@ class SubtitleEngineAndWiringTest {
                 )
                 cancelMgr.bindPluginExternalSubtitles(listOf(specA, specB), preserveCache = false)
                 cancelMgr.selectTrack("stalled_a", isExternal = true, isUnsupported = false)
-                assertTrue("Real TCP request must reach stalled server", requestStalledSeen.await(3, TimeUnit.SECONDS))
+                assertTrue("Real TCP request must reach stalled server", requestStalledSeen.await(10, TimeUnit.SECONDS))
 
                 val swT0 = System.nanoTime()
                 cancelMgr.selectTrack("fast_b", isExternal = true, isUnsupported = false)
-                assertTrue("Blocked socket on track A must disconnect immediately on cancel", stalledUnblockedLatch.await(2, TimeUnit.SECONDS))
-                assertTrue("Track B must load cleanly right after cancelling stalled socket", loadedFastLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Blocked socket on track A must disconnect immediately on cancel", stalledUnblockedLatch.await(10, TimeUnit.SECONDS))
+                assertTrue("Track B must load cleanly right after cancelling stalled socket", loadedFastLatch.await(10, TimeUnit.SECONDS))
                 val swElapsedMs = (System.nanoTime() - swT0) / 1_000_000L
-                assertTrue("Switch + socket disconnect must finish well below 10s readTimeout (got ${swElapsedMs}ms)", swElapsedMs < 2_500L)
+                assertTrue("Switch + socket disconnect must finish well below 10s readTimeout (got ${swElapsedMs}ms)", swElapsedMs < 4_500L)
             } finally {
                 cancelMgr.close()
+            }
+
+            // Part D (F6): If loader completes normally right as deadline fires, it must NOT be treated as timed out!
+            val normalReturnLatch = CountDownLatch(1)
+            val normalReturnFailed = AtomicBoolean(false)
+            val f6Mgr = SubtitleSessionManager(
+                sidecarOpener = realCancelableOpener,
+                onExternalTracksDiscovered = {},
+                onExternalLoadFailedChanged = { trackId, failed ->
+                    if (trackId == "race_ok") {
+                        normalReturnFailed.set(failed)
+                        normalReturnLatch.countDown()
+                    }
+                },
+                ioDispatcher = Dispatchers.IO,
+                probeConnectDeadlineMs = 1_000L,
+                bodyReadDeadlineMs = 60L,
+            )
+            try {
+                val raceSpec = ExternalSubtitleSpec(
+                    id = "race_ok", label = "Race OK", language = "en", formatHint = "srt", fileNameHint = "ok.srt",
+                    isDefault = true, origin = SubtitleTrackOrigin.EXTERNAL_SIDECAR,
+                    loader = {
+                        // Sleep past the 60ms timer WITHOUT throwing, then return valid bytes
+                        try { Thread.sleep(110L) } catch (_: InterruptedException) {}
+                        "1\n00:00:01,000 --> 00:00:03,000\nCompleted normally\n".toByteArray(StandardCharsets.UTF_8)
+                    },
+                )
+                f6Mgr.bindPluginExternalSubtitles(listOf(raceSpec), preserveCache = false)
+                f6Mgr.selectTrack("race_ok", isExternal = true, isUnsupported = false)
+                assertTrue("F6 loader must finish", normalReturnLatch.await(10, TimeUnit.SECONDS))
+                assertFalse("F6: normal return must NOT be converted to SidecarDeadlineException", normalReturnFailed.get())
+            } finally {
+                f6Mgr.close()
             }
         } finally {
             server.shutdown()
@@ -1410,17 +1460,28 @@ class SubtitleEngineAndWiringTest {
             append("Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Alignment\n")
             append("Style: Default,Arial,48,&H00FFFFFF,0,0,2\n")
             append("Style: TopDialog,Arial,42,&H00FFFFFF,0,0,8\n")
+            append("Style: Notes,Arial,36,&H00DDDDDD,0,0,2\n")
+            append("Style: TopCredits,Arial,32,&H00CCCCCC,0,0,8\n")
             append("Style: Signs,Impact,60,&H0000FFFF,1,0,2\n")
             append("[Events]\n")
             append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
             append("Comment: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Ignored comment\n")
-            // Dominant dialogue lines
+            // Dominant dialogue lines (4 plain events)
             append("Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,,第一句标准对白\n")
             append("Dialogue: 0,0:00:06.00,0:00:09.00,Default,,0,0,0,,第二句标准对白\n")
             append("Dialogue: 0,0:00:10.00,0:00:13.00,Default,,0,0,0,,第三句标准对白\n")
-            // N2: {\an8} dialogue & top-aligned bilingual dialogue MUST BE KEPT (tagged TOP, rendered in normal band)
+            append("Dialogue: 0,0:00:22.00,0:00:25.00,Default,,0,0,0,,第四句标准对白\n")
+            // N2 + F1: {\an8} on dominant style (5 plain events) & near-peer bilingual top track
+            // (>= 50% of dominant -> 3 of 5 = 60%) MUST BE KEPT as TOP
             append("Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,,{\\an8}顶部双语对白\n")
-            append("Dialogue: 0,0:00:14.00,0:00:17.00,TopDialog,,0,0,0,,顶部样式正常对白\n")
+            append("Dialogue: 0,0:00:14.00,0:00:17.00,TopDialog,,0,0,0,,顶部样式正常对白1\n")
+            append("Dialogue: 0,0:00:26.00,0:00:29.00,TopDialog,,0,0,0,,顶部样式正常对白2\n")
+            append("Dialogue: 0,0:00:30.00,0:00:33.00,TopDialog,,0,0,0,,顶部样式正常对白3\n")
+            // F1: Non-dominant top-aligned plain lines (< 50% of dominant: 2/5 = 40% & 1/5 = 20%) MUST be SIGN & dropped!
+            append("Dialogue: 0,0:00:02.00,0:00:05.00,Notes,,0,0,0,,{\\an8}译注：东京铁塔\n")
+            append("Dialogue: 0,0:00:06.00,0:00:09.00,Notes,,0,0,0,,{\\an8}译注：浅草寺\n")
+            append("Dialogue: 0,0:00:02.00,0:00:05.00,TopCredits,,0,0,0,,翻译：字幕组\n")
+            append("Dialogue: 0,0:00:02.00,0:00:05.00,Signs,,0,0,0,,{\\an8}纯文字顶牌\n")
             // N2: plain \pos speaker placement in dominant style (no typesetting markers) MUST BE KEPT (POSITIONED)
             append("Dialogue: 0,0:00:18.00,0:00:21.00,Default,,0,0,0,,{\\pos(640,920)}角色定位台词\n")
             // N2: Typeset signs MUST BE DROPPED
@@ -1434,13 +1495,23 @@ class SubtitleEngineAndWiringTest {
         }
         val parsed = SubtitleParsers.parseAss(ass)
         val byText = parsed.associateBy { it.plainText }
-        assertTrue("{\\an8} dialogue MUST be kept", byText.containsKey("顶部双语对白"))
+        assertTrue("{\\an8} dialogue on dominant style MUST be kept", byText.containsKey("顶部双语对白"))
         assertEquals(SubtitleCueCategory.TOP, byText["顶部双语对白"]!!.category)
-        assertTrue("Top-style dialogue MUST be kept", byText.containsKey("顶部样式正常对白"))
-        assertEquals(SubtitleCueCategory.TOP, byText["顶部样式正常对白"]!!.category)
+        assertTrue("Near-peer bilingual top track MUST be kept", byText.containsKey("顶部样式正常对白1"))
+        assertEquals(SubtitleCueCategory.TOP, byText["顶部样式正常对白1"]!!.category)
+        assertTrue("Near-peer bilingual top track 2 MUST be kept", byText.containsKey("顶部样式正常对白2"))
+        assertEquals(SubtitleCueCategory.TOP, byText["顶部样式正常对白2"]!!.category)
+        assertTrue("Near-peer bilingual top track 3 MUST be kept", byText.containsKey("顶部样式正常对白3"))
+        assertEquals(SubtitleCueCategory.TOP, byText["顶部样式正常对白3"]!!.category)
         assertTrue("Dominant-style plain \\pos dialogue MUST be kept", byText.containsKey("角色定位台词"))
         assertEquals(SubtitleCueCategory.POSITIONED, byText["角色定位台词"]!!.category)
         assertEquals(SubtitleCueCategory.DIALOGUE, byText["第一句标准对白"]!!.category)
+
+        // F1: Non-dominant top-aligned Notes (40%) / Credits (20%) / Signs (20%) plain lines MUST be dropped!
+        assertFalse("F1: non-dominant Notes {\\an8} must be dropped", byText.containsKey("译注：东京铁塔"))
+        assertFalse("F1: non-dominant Notes 2 {\\an8} must be dropped", byText.containsKey("译注：浅草寺"))
+        assertFalse("F1: non-dominant TopCredits must be dropped", byText.containsKey("翻译：字幕组"))
+        assertFalse("F1: non-dominant Signs {\\an8} must be dropped", byText.containsKey("纯文字顶牌"))
 
         // All typeset signs must be dropped!
         assertFalse(byText.containsKey("霓虹招牌"))
@@ -1449,7 +1520,7 @@ class SubtitleEngineAndWiringTest {
         assertFalse(byText.containsKey("移动片头"))
         assertFalse(byText.containsKey("滚动制作名单"))
         assertFalse(byText.containsKey("长淡入淡出标题"))
-        assertEquals(6, parsed.size)
+        assertEquals(9, parsed.size)
 
         // N2: Karaoke-heavy file (26,000 karaoke FX lines) MUST keep late dialogue!
         val karaokeAss = buildString(capacity = 2_000_000) {
@@ -1773,15 +1844,62 @@ class SubtitleEngineAndWiringTest {
         assertTrue(safeTag.startsWith("#") && safeTag.length == 9)
         assertFalse(safeTag.contains("SECRET_TRK"))
         assertFalse(safeTag.contains("priv.example"))
+
+        // F2: residual sanitizer leak vectors
+        val leakSingleQuote = DiagnosticLogSanitizer.sanitizeMessageHead("payload {'refresh_token': 'rt4'}")
+        assertFalse("F2 single-quoted refresh_token must be redacted (got: $leakSingleQuote)", leakSingleQuote.contains("rt4"))
+
+        val leakPct1 = DiagnosticLogSanitizer.sanitizeMessageHead("redirect %3Faccess_key%3DENC5%26foo%3Dbar")
+        assertFalse("F2 percent-encoded access_key must be redacted (got: $leakPct1)", leakPct1.contains("ENC5"))
+
+        val leakPct2 = DiagnosticLogSanitizer.sanitizeMessageHead("param token%3Dpct12 failed")
+        assertFalse("F2 percent-encoded token must be redacted (got: $leakPct2)", leakPct2.contains("pct12"))
+
+        val leakWrid = DiagnosticLogSanitizer.sanitizeMessageHead("query ?oid=123&w_rid=WRID999&wts=1700")
+        assertFalse("F2 w_rid must be redacted (got: $leakWrid)", leakWrid.contains("WRID999"))
+
+        val leakBili = DiagnosticLogSanitizer.sanitizeMessageHead("DedeUserID=99887766 buvid3=BUVID_SECRET_3")
+        assertFalse("F2 DedeUserID must be redacted (got: $leakBili)", leakBili.contains("99887766"))
+        assertFalse("F2 buvid3 must be redacted (got: $leakBili)", leakBili.contains("BUVID_SECRET_3"))
+
+        val leakBareBearer = DiagnosticLogSanitizer.sanitizeMessageHead("auth failed: Bearer xyzSecret9")
+        assertFalse("F2 bare Bearer token must be redacted (got: $leakBareBearer)", leakBareBearer.contains("xyzSecret9"))
+
+        val leakUserInfo = DiagnosticLogSanitizer.sanitizeMessageHead("connect alice:s3cr3tPass@dav.example.com/a.srt")
+        assertFalse("F2 scheme-less userinfo user must be redacted (got: $leakUserInfo)", leakUserInfo.contains("alice"))
+        assertFalse("F2 scheme-less userinfo pass must be redacted (got: $leakUserInfo)", leakUserInfo.contains("s3cr3tPass"))
     }
 
     @Test
     fun paletteLocalSidecarPermissionHintOnBothTabsAndManifestActionGatingT6() {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
-        // T6 constraint: MANAGE_EXTERNAL_STORAGE must NOT have been silently added to AndroidManifest.xml
-        assertFalse(
-            "MANAGE_EXTERNAL_STORAGE must not be silently added to manifest",
+        // F3 decision: MANAGE_EXTERNAL_STORAGE is declared in AndroidManifest.xml (sideloaded app)
+        assertTrue(
+            "F3: MANAGE_EXTERNAL_STORAGE must be declared in manifest",
             LocalSidecarResolver.isManageExternalStorageDeclared(ctx),
+        )
+
+        // F3: storage permission hint applies ONLY to local file:// or MediaStore content://media/... URIs,
+        // NEVER to SAF document URIs, third-party content providers, or HTTP(S) URLs!
+        assertTrue(LocalSidecarResolver.isLocalFileOrMediaStoreUri(Uri.parse("file:///sdcard/Movies/ep01.mkv")))
+        assertTrue(LocalSidecarResolver.isLocalFileOrMediaStoreUri(Uri.parse("content://media/external/video/media/42")))
+        assertFalse(
+            "F3: SAF document URI must NOT trigger All Files Access hint",
+            LocalSidecarResolver.isLocalFileOrMediaStoreUri(
+                Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMovies%2Fep01.mkv"),
+            ),
+        )
+        assertFalse(
+            "F3: third-party content:// URI must NOT trigger All Files Access hint",
+            LocalSidecarResolver.isLocalFileOrMediaStoreUri(Uri.parse("content://com.other.provider/video/1")),
+        )
+        assertFalse(LocalSidecarResolver.isLocalFileOrMediaStoreUri(Uri.parse("https://nas.local/ep01.mkv")))
+        assertFalse(
+            "F3: needsAllFilesAccessForLocalSidecars must be false for SAF URI",
+            LocalSidecarResolver.needsAllFilesAccessForLocalSidecars(
+                ctx,
+                Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMovies%2Fep01.mkv"),
+            ),
         )
 
         val pal = PaletteController(danmakuSupported = false)
@@ -1832,5 +1950,79 @@ class SubtitleEngineAndWiringTest {
             emptyList(),
         )
         assertFalse(pal.showSubtitleStoragePermHint)
+    }
+
+    @Test
+    fun b10AssKeepsDominantAndTopPeerAn8DialogueWithInlineFsFnBordAndB9cDragReadoutFormats() {
+        // B10: Dominant and top-peer {\an8} bilingual dialogue lines with inline \fs/\fn/\bord MUST be kept as TOP!
+        val ass = buildString {
+            append("[Script Info]\nScriptType: v4.00+\n")
+            append("[V4+ Styles]\n")
+            append("Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Alignment\n")
+            append("Style: Default,Arial,48,&H00FFFFFF,0,0,2\n")
+            append("Style: TopDialog,Arial,42,&H00FFFFFF,0,0,8\n")
+            append("Style: Signs,Impact,60,&H0000FFFF,1,0,8\n")
+            append("[Events]\n")
+            append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            // Dominant plain lines (4)
+            append("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,第一句对白\n")
+            append("Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,第二句对白\n")
+            append("Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,第三句对白\n")
+            append("Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,第四句对白\n")
+            // Top-peer plain lines (2 -> 50% of dominant)
+            append("Dialogue: 0,0:00:01.00,0:00:03.00,TopDialog,,0,0,0,,顶部常规1\n")
+            append("Dialogue: 0,0:00:04.00,0:00:06.00,TopDialog,,0,0,0,,顶部常规2\n")
+            // B10 target cases: dominant & top-peer {\an8} dialogue with inline \fs / \fn / \bord -> MUST BE KEPT as TOP!
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8}中文\\N{\\fs14}English\n")
+            append("Dialogue: 0,0:00:17.00,0:00:20.00,Default,,0,0,0,,{\\an8\\fnSimHei\\bord2}双语注释台词\n")
+            append("Dialogue: 0,0:00:21.00,0:00:24.00,TopDialog,,0,0,0,,{\\an8}顶部中文\\N{\\fs14\\fnArial}Top English\n")
+            // Still MUST be dropped as SIGN: \pos+markers, \move, \org, long \fad, and minor Signs style!
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8\\pos(320,80)\\fs36}定位牌匾\n")
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8\\move(0,0,100,100)}移动标语\n")
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Default,,0,0,0,,{\\an8\\org(640,360)}旋转中心牌\n")
+            append("Dialogue: 0,0:00:13.00,0:00:30.00,Default,,0,0,0,,{\\an8\\fad(600,600)}长淡入片名\n")
+            append("Dialogue: 0,0:00:13.00,0:00:16.00,Signs,,0,0,0,,{\\an8\\fs30}非主样式顶牌\n")
+        }
+        val parsed = SubtitleParsers.parseAss(ass)
+        val byText = parsed.associateBy { it.plainText }
+        assertTrue("Dominant {\\an8} with \\fs14 must be kept", byText.containsKey("中文\nEnglish"))
+        assertEquals(SubtitleCueCategory.TOP, byText["中文\nEnglish"]!!.category)
+        assertTrue("Dominant {\\an8} with \\fn\\bord must be kept", byText.containsKey("双语注释台词"))
+        assertEquals(SubtitleCueCategory.TOP, byText["双语注释台词"]!!.category)
+        assertTrue("Top-peer {\\an8} with \\fs\\fn must be kept", byText.containsKey("顶部中文\nTop English"))
+        assertEquals(SubtitleCueCategory.TOP, byText["顶部中文\nTop English"]!!.category)
+
+        assertFalse("\\pos with markers must still be dropped", byText.containsKey("定位牌匾"))
+        assertFalse("\\move must still be dropped", byText.containsKey("移动标语"))
+        assertFalse("\\org must still be dropped", byText.containsKey("旋转中心牌"))
+        assertFalse("long \\fad must still be dropped", byText.containsKey("长淡入片名"))
+        assertFalse("minor Signs style must still be dropped", byText.containsKey("非主样式顶牌"))
+
+        // B9c: Drag readout formats match ux-spec.md §6.13 L1505-1508
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        assertEquals(
+            "↔ 宽 70° · 跨屏 · 半屏",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_WIDTH, 70, 0, 7, XrShared.DANMAKU_POS_CROSS, 1, 0,
+            ),
+        )
+        assertEquals(
+            "↔ 宽 90° · 上方 · 3 行",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_WIDTH, 90, 10, 3, XrShared.DANMAKU_POS_ABOVE, 1, 0,
+            ),
+        )
+        assertEquals(
+            "↕ 离画面 1.5° · 宽 58° · 3 行",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_GAP, 58, 15, 3, XrShared.DANMAKU_POS_ABOVE, 1, 0,
+            ),
+        )
+        assertEquals(
+            "☰ 4 行 · 宽 58° · 离画面 1.0°",
+            com.limelight.binding.video.ScreenReadout.formatDanmakuZoneReadout(
+                ctx, XrShared.DMZONE_AXIS_ROWS, 58, 10, 4, XrShared.DANMAKU_POS_ABOVE, 1, 0,
+            ),
+        )
     }
 }

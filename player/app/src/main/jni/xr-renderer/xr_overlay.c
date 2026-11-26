@@ -1,6 +1,7 @@
 // Pure C shared overlay surface geometry, stereoscopic layered-float math,
-// 64-bin depth 98th-percentile histogram, and §6.5 layer budget accounting.
-// Shared directly by G4 (danmaku) and G3 (static subtitles).
+// cross-screen danmaku zone solver & direct manipulation, 64-bin depth 98th-percentile
+// histogram, and §6.5 layer budget accounting.
+// Shared directly by G4/G5a (danmaku) and G3 (static subtitles).
 
 #include "xr_overlay.h"
 #include <math.h>
@@ -55,6 +56,43 @@ float overlayMaxPhiAtDistDeg(float screenDistM) {
     return maxDeg;
 }
 
+float overlayPctToDistM(float pct, float screenDistM) {
+    float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    float p = clampf(pct, 0.0f, 90.0f) * 0.01f;
+    return d * (1.0f - p);
+}
+
+float overlayPctToPhiDeg(float pct, float screenDistM) {
+    float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    float p = clampf(pct, 0.0f, 90.0f) * 0.01f;
+    if (p <= 1e-6f) {
+        return 0.0f;
+    }
+    float phiRad = (OVERLAY_IPD_M / d) * (p / (1.0f - p));
+    return radToDeg(phiRad);
+}
+
+float overlayPhiToPct(float phiDeg, float screenDistM) {
+    float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    if (phiDeg <= 1e-6f) {
+        return 0.0f;
+    }
+    float dist = overlayDisparityToDistM(phiDeg, d);
+    float pct = (1.0f - dist / d) * 100.0f;
+    return clampf(pct, 0.0f, 90.0f);
+}
+
+float overlayMaxFloatPctAtDist(float screenDistM) {
+    if (screenDistM <= OVERLAY_MIN_EYE_DIST_M + 1e-4f) {
+        return 0.0f;
+    }
+    float pctDist = (1.0f - (OVERLAY_MIN_EYE_DIST_M / screenDistM)) * 100.0f;
+    float maxPhiRad = degToRad(OVERLAY_MAX_NEAR_PHI_DEG);
+    float pctPhi = 100.0f * maxPhiRad / ((OVERLAY_IPD_M / screenDistM) + maxPhiRad);
+    float best = pctDist < pctPhi ? pctDist : pctPhi;
+    return clampf(best, 0.0f, 90.0f);
+}
+
 void overlayComputeDepthLayers(float contentPhiDeg, int floatAuto,
                                int floatAutoOffsetSteps, int floatFixedSteps,
                                float layerSpreadDeg, float screenDistM,
@@ -66,6 +104,7 @@ void overlayComputeDepthLayers(float contentPhiDeg, int floatAuto,
     float d = screenDistM > 0.25f ? screenDistM : 3.0f;
     float maxPhi = overlayMaxPhiAtDistDeg(d);
     out->maxPhiDeg = maxPhi;
+    out->maxFloatPct = overlayMaxFloatPctAtDist(d);
 
     float farRaw = 0.0f;
     if (floatAuto) {
@@ -87,16 +126,17 @@ void overlayComputeDepthLayers(float contentPhiDeg, int floatAuto,
 
     float delta = layerSpreadDeg > 0.0f ? layerSpreadDeg : 0.0f;
     float farPhi = farRaw;
-    // §6.10 ceiling order: compress layer spread delta FIRST, then compress far layer
     if (farPhi > maxPhi) {
         farPhi = maxPhi;
         delta = 0.0f;
+        out->clampedByDist = 1;
     }
     else if (farPhi + delta > maxPhi) {
         delta = maxPhi - farPhi;
         if (delta < 0.0f) {
             delta = 0.0f;
         }
+        out->clampedByDist = 1;
     }
 
     out->farPhiDeg = farPhi;
@@ -106,6 +146,162 @@ void overlayComputeDepthLayers(float contentPhiDeg, int floatAuto,
     out->farDistM = overlayDisparityToDistM(out->farPhiDeg, d);
     out->midDistM = overlayDisparityToDistM(out->midPhiDeg, d);
     out->nearDistM = overlayDisparityToDistM(out->nearPhiDeg, d);
+    out->farPct = overlayPhiToPct(out->farPhiDeg, d);
+    out->midPct = overlayPhiToPct(out->midPhiDeg, d);
+    out->nearPct = overlayPhiToPct(out->nearPhiDeg, d);
+    out->appliedSpreadPct = (out->nearPct - out->farPct) * 0.5f;
+}
+
+void overlayComputeDepthLayersPct(float contentPhiDeg, int floatAuto,
+                                  float floatPct, float spreadPct,
+                                  float screenDistM, int position,
+                                  int debugLiftInsideCap,
+                                  OverlayDepthLayers* out) {
+    overlayComputeDepthLayersPctForViewer(contentPhiDeg, floatAuto, floatPct, spreadPct,
+                                          screenDistM, screenDistM, position,
+                                          debugLiftInsideCap, out);
+}
+
+void overlayComputeDepthLayersPctForViewer(float contentPhiDeg, int floatAuto,
+                                           float floatPct, float spreadPct,
+                                           float screenDistM, float viewerDistM,
+                                           int position, int debugLiftInsideCap,
+                                           OverlayDepthLayers* out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    float fMax = overlayMaxFloatPctAtDist(d);
+    float maxPhi = overlayMaxPhiAtDistDeg(d);
+    // M1: Enforce the 1.50 m comfort floor and 1.5 deg vergence cap against the real viewer
+    // distance even when screenPlacedDistM is larger (e.g. viewer leaned forward toward screen).
+    if (viewerDistM > 0.0f) {
+        float vd = viewerDistM > 0.05f ? viewerDistM : 0.05f;
+        float viewerMaxPct = overlayMaxFloatPctAtDist(vd);
+        float maxSafePopM = vd * (viewerMaxPct * 0.01f);
+        float fMaxViewer = clampf((maxSafePopM / d) * 100.0f, 0.0f, 90.0f);
+        if (fMaxViewer < fMax) {
+            fMax = fMaxViewer;
+        }
+        float vMaxPhi = overlayMaxPhiAtDistDeg(vd);
+        if (vMaxPhi < maxPhi) {
+            maxPhi = vMaxPhi;
+        }
+    }
+    out->maxFloatPct = fMax;
+    out->maxPhiDeg = maxPhi;
+
+    float f = clampf(floatPct, 0.0f, OVERLAY_FLOAT_PCT_MAX);
+    float s = clampf(spreadPct, 0.0f, OVERLAY_SPREAD_DEEP_PCT);
+
+    // §6.13: INSIDE caps display float <= 10% and spread <= 5% (SHALLOW) unless debug lifted.
+    if (position == DANMAKU_POS_INSIDE && !debugLiftInsideCap) {
+        if (f > OVERLAY_INSIDE_MAX_FLOAT_PCT + 1e-4f) {
+            f = OVERLAY_INSIDE_MAX_FLOAT_PCT;
+            out->clampedByInside = 1;
+        }
+        if (s > OVERLAY_INSIDE_MAX_SPREAD_PCT + 1e-4f) {
+            s = OVERLAY_INSIDE_MAX_SPREAD_PCT;
+            out->clampedByInside = 1;
+        }
+    }
+
+    // Never push far layer behind the video screen (far >= 0%): cap symmetric spread at f.
+    if (s > f) {
+        s = f;
+    }
+
+    // §6.13 auto mode: if 3D content inside picture-overlap band approaches closer than
+    // far - 0.15 deg, push all 3 layers forward together so far sits >= content + 0.15 deg.
+    float fOrig = f;
+    float reqFarPct = 0.0f;
+    int autoPushed = 0;
+    if (floatAuto && contentPhiDeg > 1e-4f) {
+        float reqFarPhi = contentPhiDeg + OVERLAY_AUTO_MARGIN_PHI_DEG;
+        reqFarPct = overlayPhiToPct(reqFarPhi, d);
+        if (f - s < reqFarPct) {
+            f = reqFarPct + s;
+            autoPushed = 1;
+        }
+    }
+
+    float far = f - s;
+    float mid = f;
+    float near = f + s;
+
+    // §6.13 exact 3-step comfort clamp (d_near >= 1.50 m and phi_near <= 1.5 deg):
+    // 1. Halve spread s (anchoring far layer when auto-pushed, else symmetric around mid)
+    // 2. Push all 3 back together keeping halved s (respecting reqFarPct if auto)
+    // 3. Stack all 3 at ceiling with s = 0
+    if (fMax <= 1e-4f) {
+        if (near > 1e-4f) {
+            out->clampedByDist = 1;
+        }
+        far = mid = near = 0.0f;
+        s = 0.0f;
+    }
+    else if (near > fMax + 1e-4f) {
+        out->clampedByDist = 1;
+        // Step 1: halve spread (B3: auto-push anchors the far layer rather than spreading around pushed mid)
+        s *= 0.5f;
+        if (autoPushed) {
+            far = reqFarPct;
+            if (fOrig - s > far) {
+                far = fOrig - s;
+            }
+            mid = far + s;
+            near = far + 2.0f * s;
+        }
+        else {
+            far = f - s;
+            mid = f;
+            near = f + s;
+        }
+
+        if (near > fMax + 1e-4f) {
+            // Step 2: push all 3 back together keeping halved s
+            near = fMax;
+            mid = fMax - s;
+            far = fMax - 2.0f * s;
+            if (far < 0.0f) {
+                // Step 3: even halved s does not fit -> stack all 3 at ceiling (s = 0)
+                far = mid = near = fMax;
+                s = 0.0f;
+            }
+            if (floatAuto && reqFarPct > 1e-4f && far < reqFarPct - 1e-4f) {
+                if (reqFarPct >= fMax - 1e-4f || (fMax - reqFarPct) < 2.0f * s - 1e-4f) {
+                    // Step 3: stack all 3 at ceiling (s = 0)
+                    far = mid = near = fMax;
+                    s = 0.0f;
+                }
+                else {
+                    far = reqFarPct;
+                    mid = far + s;
+                    near = far + 2.0f * s;
+                }
+            }
+        }
+    }
+
+    if (far < 0.0f) far = 0.0f;
+    if (mid < far) mid = far;
+    if (near < mid) near = mid;
+    if (near > fMax) near = fMax;
+
+    out->farPct = far;
+    out->midPct = mid;
+    out->nearPct = near;
+    out->appliedSpreadPct = (near - far) * 0.5f;
+
+    out->farDistM = overlayPctToDistM(far, d);
+    out->midDistM = overlayPctToDistM(mid, d);
+    out->nearDistM = overlayPctToDistM(near, d);
+
+    out->farPhiDeg = overlayPctToPhiDeg(far, d);
+    out->midPhiDeg = overlayPctToPhiDeg(mid, d);
+    out->nearPhiDeg = overlayPctToPhiDeg(near, d);
+    out->appliedDeltaDeg = out->nearPhiDeg - out->farPhiDeg;
 }
 
 float overlayResolveContentPhi(int stereoActive, int stereoSourceFormat,
@@ -123,7 +319,6 @@ float overlayStepContentDepth(float curPhiDeg, float targetPhiDeg, float dt) {
     float cur = curPhiDeg > 0.0f ? curPhiDeg : 0.0f;
     float target = targetPhiDeg > 0.0f ? targetPhiDeg : 0.0f;
     if (target >= cur) {
-        // Closer foreground: follow immediately so text never sinks behind objects
         return target;
     }
     if (dt <= 0.0f) {
@@ -143,7 +338,9 @@ float overlayHistogram98Percentile(const float* depthNorm, int w, int h,
     }
     float topF = clampf(vTopFrac, 0.0f, 1.0f);
     float botF = clampf(vBotFrac, topF, 1.0f);
-    // depthNorm is stored bottom-up (row 0 = bottom of picture, row h-1 = top).
+    if (botF <= topF + 1e-4f) {
+        return 0.0f;
+    }
     int yMin = (int)floorf((1.0f - botF) * (float)h);
     int yMax = (int)ceilf((1.0f - topF) * (float)h);
     if (yMin < 0) yMin = 0;
@@ -184,16 +381,15 @@ float overlayHistogram98Percentile(const float* depthNorm, int w, int h,
     if (popOutNorm <= 0.0f) {
         return 0.0f;
     }
-    // Binocular crossed disparity across both eyes = 2 * separation * (d98 - convergence) * fovDeg
     float phiDeg = 2.0f * separation * popOutNorm * screenFovDeg;
     return clampf(phiDeg, 0.0f, OVERLAY_MAX_NEAR_PHI_DEG);
 }
 
-float overlayEyeShiftNormU(float phiDeg, float screenFovDeg, int eyeIndex) {
-    if (screenFovDeg <= 1.0f || fabsf(phiDeg) < 1e-5f) {
+float overlayEyeShiftNormU(float deltaPhiDeg, float surfaceWidthDeg, int eyeIndex) {
+    if (surfaceWidthDeg <= 1.0f || fabsf(deltaPhiDeg) < 1e-5f) {
         return 0.0f;
     }
-    float halfShift = (phiDeg * 0.5f) / screenFovDeg;
+    float halfShift = (deltaPhiDeg * 0.5f) / surfaceWidthDeg;
     return eyeIndex == 0 ? halfShift : -halfShift;
 }
 
@@ -215,7 +411,6 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
     float pop = popOutM > 0.0f ? popOutM : 0.0f;
     float d = screenDistM > 0.25f ? screenDistM : 3.0f;
 
-    // Effective drawn screen bounds (accounting for cylinder clamp if curved)
     float drawnW = screenWidth;
     float drawnH = screenHeight;
     float screenHalfAngle = 0.0f;
@@ -228,14 +423,10 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
         screenChordZ = screenCurvedChordZ(screenRadius, screenHalfAngle);
     }
 
-    // Center Y of the vertical sub-region [topF, botF] in screen-local coordinates
-    // (+Y is up, screen top = +drawnH/2, screen bottom = -drawnH/2)
     float regionCenterFracFromTop = 0.5f * (topF + botF);
     float yCenter = (0.5f - regionCenterFracFromTop) * drawnH;
     float regionH = drawnH * fracH;
 
-    // Determine effective overlay curvature mode (§6.12):
-    // In a 3D theater room or on headsets without cylinder extension, forced flat.
     int canCurve = cylinderSupported && !roomOn;
     float desiredCurve = 0.0f;
     int followCoaxial = 0;
@@ -249,13 +440,11 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
     }
 
     if (followCoaxial) {
-        // Coaxial cylinder sharing the screen's axis, pulled forward by OVERLAY_PROUD_M + pop
         float angle = cylinderAngle(screenWidth, screenRadius);
         float r = screenRadius - (OVERLAY_PROUD_M + pop);
         if (r < 0.05f) {
             r = 0.05f;
         }
-        // Keep angular height identical when pulling closer (scale vertical size with r / screenRadius)
         float scale = r / screenRadius;
         float scaledH = regionH * scale;
         float scaledY = yCenter * scale;
@@ -273,9 +462,6 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
     }
 
     if (canCurve && desiredCurve > SCREEN_CURVE_EPS) {
-        // Custom overlay curvature (§6.12): radius R_ov = D / c_ov, tangent to the
-        // screen at center OR edges (whichever sits closer to viewer) so overlay NEVER
-        // passes behind the video screen!
         float ovRadius = d / desiredCurve;
         float screenAngle = screenCurved && screenRadius > 1e-4f
                 ? cylinderAngle(screenWidth, screenRadius)
@@ -284,10 +470,6 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
         float ovHalfAngle = ovAngle * 0.5f;
         float ovChordZ = screenCurvedChordZ(ovRadius, ovHalfAngle);
 
-        // Screen surface local Z at center is 0, at edges is +screenChordZ (+Z toward viewer).
-        // After perspective scaling r = ovRadius * (d - zCenter) / d, overlay edge Z is:
-        //   zCenter + ovChordZ * (d - zCenter) / d >= screenChordZ + clearance
-        // Solving directly for zCenter ensures exact edge clearance with zero clipping!
         float clearance = OVERLAY_PROUD_M + pop;
         float zCenter = clearance;
         float denom = 1.0f - (ovChordZ / d);
@@ -311,7 +493,6 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
         float arcW = r * ovAngle;
         float scaledH = regionH * scale;
         float scaledY = yCenter * scale;
-        // Axis sits +r behind overlay center (which is at local Z = zCenter)
         Vec3 axisLocal = { 0.0f, scaledY, zCenter + r };
         out->useCylinder = 1;
         out->axisPose = localOffset(screenPose, axisLocal);
@@ -321,9 +502,6 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
         return 1;
     }
 
-    // Flat quad mode (flat screen, room, !cylinderSupported, or OVERLAY_CURVE_FLAT):
-    // When video screen is curved, place the flat quad on the screen's chord (+screenChordZ)
-    // plus clearance so its edges never sink behind the curved picture (§6.12).
     float zFront = screenChordZ + OVERLAY_PROUD_M + pop;
     float scale = (d - zFront) / d;
     if (scale < 0.25f) {
@@ -332,7 +510,6 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
     float chordW = (screenCurved && screenRadius > 1e-4f)
             ? (2.0f * screenRadius * sinf(screenHalfAngle))
             : drawnW;
-    // Scale proportionally when popped closer to eye so angular width stays locked to picture
     float quadW = (screenCurved && screenRadius > 1e-4f)
             ? chordW * ((d - zFront) / (d - screenChordZ > 0.1f ? (d - screenChordZ) : d))
             : drawnW * scale;
@@ -347,6 +524,918 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
     return 1;
 }
 
+static float stripHeightDeg(int rows, float fontDeg) {
+    int r = rows < 1 ? 1 : (rows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : rows);
+    return (float)r * (fontDeg * OVERLAY_TRACK_PITCH_RATIO) + OVERLAY_STRIP_PAD_DEG;
+}
+
+static int computeTrackCountFromDeg(float usableDeg, float fontDeg) {
+    float pitch = fontDeg * OVERLAY_TRACK_PITCH_RATIO;
+    if (usableDeg <= OVERLAY_STRIP_PAD_DEG || pitch <= 0.1f) {
+        return 1;
+    }
+    int n = (int)floorf((usableDeg - OVERLAY_STRIP_PAD_DEG) / pitch);
+    return n < 1 ? 1 : n;
+}
+
+static void resolveAboveStrip(float S, float V, float picTop, float fontDeg,
+                              float minW, float maxW, float reqOverhang,
+                              float reqGap, int reqRows, int canCurve, int roomOn,
+                              OverlayDanmakuZoneLayout* out) {
+    float reqW = S + 2.0f * clampf(reqOverhang, OVERLAY_STRIP_MIN_OVERHANG_DEG,
+                                   OVERLAY_CROSS_MAX_OVERHANG_DEG);
+    float W = clampf(reqW, minW, maxW);
+    if (W < reqW - 0.1f) {
+        out->clampMask |= roomOn ? DANMAKU_CLAMP_ROOM_WIDTH
+                : (!canCurve ? DANMAKU_CLAMP_NO_CYL : 0);
+    }
+    int R = reqRows < OVERLAY_STRIP_MIN_ROWS ? OVERLAY_STRIP_MIN_ROWS
+            : (reqRows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : reqRows);
+    float g = clampf(reqGap, OVERLAY_ABOVE_MIN_GAP_DEG, OVERLAY_STRIP_MAX_GAP_DEG);
+
+    float h = stripHeightDeg(R, fontDeg);
+    float top = picTop + g + h;
+    if (top > OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f) {
+        out->clampMask |= DANMAKU_CLAMP_TOP_LIMIT;
+        // §6.13 narrowing order:
+        // (1) width already narrowed to horizontal bounds
+        // (2) rows down to at most 2
+        if (R > 2) {
+            R = 2;
+            h = stripHeightDeg(R, fontDeg);
+            top = picTop + g + h;
+        }
+        // (3) gap down toward 0
+        if (top > OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f && g > 0.0f) {
+            float gFit = OVERLAY_ABOVE_MAX_TOP_DEG - picTop - h;
+            g = gFit < 0.0f ? 0.0f : gFit;
+            top = picTop + g + h;
+        }
+        // (4) overlap picture top up to -3.0 deg
+        if (top > OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f) {
+            float gFit = OVERLAY_ABOVE_MAX_TOP_DEG - picTop - h;
+            g = clampf(gFit, OVERLAY_ABOVE_MIN_GAP_DEG, g);
+            top = picTop + g + h;
+        }
+        // (5) drop to 1 row
+        if (top > OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f && R > 1) {
+            R = 1;
+            h = stripHeightDeg(R, fontDeg);
+            float gFit = OVERLAY_ABOVE_MAX_TOP_DEG - picTop - h;
+            g = clampf(gFit, OVERLAY_ABOVE_MIN_GAP_DEG, g);
+            top = picTop + g + h;
+        }
+    }
+
+    float bot = picTop + g;
+    top = bot + stripHeightDeg(R, fontDeg);
+    float e = (W - S) * 0.5f;
+
+    out->effectivePos = DANMAKU_POS_ABOVE;
+    out->widthDeg = W;
+    out->overhangDeg = e;
+    out->minWidthDeg = minW;
+    out->maxWidthDeg = maxW;
+    out->botElevDeg = bot;
+    out->topElevDeg = top;
+    out->heightDeg = top - bot;
+    out->gapDeg = g;
+    out->rows = R;
+    out->trackCount = R;
+    out->featherDeg = OVERLAY_CROSS_FEATHER_DEG;
+
+    if (bot < picTop - 1e-3f && V > 1e-3f) {
+        out->picOverlapTopFrac = 0.0f;
+        out->picOverlapBotFrac = clampf((picTop - bot) / V, 0.0f, 1.0f);
+        out->picU0 = e / W;
+        out->picU1 = (e + S) / W;
+        out->picV0 = clampf((top - picTop) / (top - bot), 0.0f, 1.0f);
+        out->picV1 = 1.0f;
+    }
+    else {
+        out->picOverlapTopFrac = 0.0f;
+        out->picOverlapBotFrac = 0.0f;
+        out->picU0 = 1.0f;
+        out->picU1 = 0.0f;
+        out->picV0 = 1.0f;
+        out->picV1 = 0.0f;
+    }
+}
+
+float overlayVerticalFovDeg(float hFovDeg, float heightOverWidth) {
+    float h = clampf(hFovDeg, 1.0f, 170.0f);
+    float ratio = heightOverWidth > 0.05f ? heightOverWidth : (9.0f / 16.0f);
+    return 2.0f * atanf(tanf(degToRad(h * 0.5f)) * ratio) * (180.0f / (float)M_PI);
+}
+
+int overlayShouldInitDanmakuGl(int wantEnabled, int outlineMode) {
+    (void)outlineMode;
+    return wantEnabled ? 1 : 0;
+}
+
+static int selectAxisBucketWithHysteresis(int needed, int curAlloc,
+                                          const int* buckets, int count) {
+    int maxBucket = buckets[count - 1];
+    int raw = maxBucket;
+    for (int i = 0; i < count; i++) {
+        if (needed <= buckets[i]) {
+            raw = buckets[i];
+            break;
+        }
+    }
+    if (curAlloc <= 0) {
+        return raw;
+    }
+    // Grow immediately whenever needed exceeds current allocation so the viewport never clips.
+    if (raw > curAlloc) {
+        return raw;
+    }
+    if (raw == curAlloc) {
+        return curAlloc;
+    }
+    // S1: Apply ~5% shrink hysteresis so jitter near a bucket boundary never thrashes swapchains.
+    int chosen = curAlloc;
+    for (int i = 0; i < count; i++) {
+        if (buckets[i] >= curAlloc) {
+            break;
+        }
+        int shrinkThreshold = (int)(buckets[i] * 0.95f);
+        if (needed <= shrinkThreshold) {
+            chosen = buckets[i];
+            break;
+        }
+    }
+    return chosen;
+}
+
+int overlaySelectDanmakuSwapchainBucket(int neededW, int neededH,
+                                        int curAllocW, int curAllocH,
+                                        int dragging,
+                                        int* outAllocW, int* outAllocH) {
+    static const int WIDTH_BUCKETS[4] = { 2048, 2560, 2816, DANMAKU_TEX_W };
+    static const int HEIGHT_BUCKETS[3] = { 384, 704, DANMAKU_TEX_H };
+
+    int nw = neededW < 256 ? 256 : (neededW > DANMAKU_TEX_W ? DANMAKU_TEX_W : neededW);
+    int nh = neededH < 64 ? 64 : (neededH > DANMAKU_TEX_H ? DANMAKU_TEX_H : neededH);
+
+    if (curAllocW > 0 && curAllocH > 0 && dragging) {
+        if (outAllocW != NULL) *outAllocW = curAllocW;
+        if (outAllocH != NULL) *outAllocH = curAllocH;
+        return 0;
+    }
+
+    int bw = selectAxisBucketWithHysteresis(nw, curAllocW, WIDTH_BUCKETS, 4);
+    int bh = selectAxisBucketWithHysteresis(nh, curAllocH, HEIGHT_BUCKETS, 3);
+
+    if (curAllocW > 0 && curAllocH > 0 && bw == curAllocW && bh == curAllocH) {
+        if (outAllocW != NULL) *outAllocW = curAllocW;
+        if (outAllocH != NULL) *outAllocH = curAllocH;
+        return 0;
+    }
+    if (outAllocW != NULL) *outAllocW = bw;
+    if (outAllocH != NULL) *outAllocH = bh;
+    return 1;
+}
+
+int overlayIsDanmakuBucketDragActive(int dmZoneDragActive, int screenAdjustActive,
+                                     int screenGrabMode, int paletteSliderDragging,
+                                     int paletteHandRowDragging, int paletteStickRowHolding) {
+    return (dmZoneDragActive || screenAdjustActive || screenGrabMode != 0
+            || paletteSliderDragging || paletteHandRowDragging || paletteStickRowHolding)
+            ? 1 : 0;
+}
+
+void overlayDanmakuBucketInit(DanmakuBucketState* st) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+int overlayDanmakuBucketShouldResize(const DanmakuBucketState* st,
+                                     int neededW, int neededH, int dragging,
+                                     int64_t nowNs,
+                                     int* outTargetW, int* outTargetH) {
+    int curW = st != NULL ? st->curW : 0;
+    int curH = st != NULL ? st->curH : 0;
+    int tw = curW;
+    int th = curH;
+    int need = overlaySelectDanmakuSwapchainBucket(neededW, neededH, curW, curH, dragging,
+                                                   &tw, &th);
+    if (need && st != NULL && curW > 0 && curH > 0
+            && st->failedTargetW > 0 && st->failedTargetH > 0
+            && tw == st->failedTargetW && th == st->failedTargetH) {
+        // T5: Retry a failed bucket after back-off (5 s, then 30 s, max 3 tries), never during drag
+        // (overlaySelectDanmakuSwapchainBucket already returned 0 while dragging).
+        int retryAllowed = (st->failCount < OVERLAY_BUCKET_RETRY_MAX_TRIES
+                            && nowNs >= st->nextRetryNs) ? 1 : 0;
+        if (!retryAllowed) {
+            tw = curW;
+            th = curH;
+            need = 0;
+        }
+    }
+    if (outTargetW != NULL) *outTargetW = tw;
+    if (outTargetH != NULL) *outTargetH = th;
+    return need;
+}
+
+void overlayDanmakuBucketBeginResize(DanmakuBucketState* st, int targetW, int targetH) {
+    if (st == NULL) {
+        return;
+    }
+    if (st->curW > 0 && st->curH > 0) {
+        st->prevW = st->curW;
+        st->prevH = st->curH;
+        st->inResize = 1;
+        st->inFallback = 0;
+    }
+    st->curW = targetW;
+    st->curH = targetH;
+}
+
+void overlayDanmakuBucketOnAllocReady(DanmakuBucketState* st) {
+    if (st == NULL) {
+        return;
+    }
+    if (!st->inFallback && st->failedTargetW == st->curW && st->failedTargetH == st->curH) {
+        st->failedTargetW = 0;
+        st->failedTargetH = 0;
+        st->failCount = 0;
+        st->nextRetryNs = 0;
+    }
+    st->inResize = 0;
+    st->inFallback = 0;
+    st->prevW = 0;
+    st->prevH = 0;
+}
+
+int overlayDanmakuBucketOnAllocFail(DanmakuBucketState* st, int64_t nowNs) {
+    if (st == NULL) {
+        return 0;
+    }
+    if (st->inResize && !st->inFallback && st->prevW > 0 && st->prevH > 0) {
+        if (st->failedTargetW == st->curW && st->failedTargetH == st->curH) {
+            st->failCount++;
+        }
+        else {
+            st->failedTargetW = st->curW;
+            st->failedTargetH = st->curH;
+            st->failCount = 1;
+        }
+        int64_t delayNs = st->failCount <= 1
+                ? OVERLAY_BUCKET_BACKOFF_1_NS
+                : OVERLAY_BUCKET_BACKOFF_2_NS;
+        st->nextRetryNs = nowNs + delayNs;
+        st->curW = st->prevW;
+        st->curH = st->prevH;
+        st->inResize = 0;
+        st->inFallback = 1;
+        return 1;
+    }
+    st->glFailed = 1;
+    st->inResize = 0;
+    st->inFallback = 0;
+    return 0;
+}
+
+int overlayResolveSubmittedDanmakuEyes(int requestedEyes, int drawnEyes) {
+    if (requestedEyes <= 0 || drawnEyes != requestedEyes) {
+        return 0;
+    }
+    return drawnEyes > 2 ? 2 : drawnEyes;
+}
+
+void overlayPosFadeInit(DanmakuPosFadeState* st) {
+    if (st == NULL) return;
+    memset(st, 0, sizeof(*st));
+    st->alpha = 1.0f;
+}
+
+int overlayPosFadeStep(DanmakuPosFadeState* st,
+                       int hasPendingSnapshot, int pendingEnabled, int pendingPosition,
+                       int currentPosition, int hasActiveItems, int clearAtlasPending,
+                       float dtSec) {
+    if (st == NULL) {
+        return 1;
+    }
+    // Seek/atlas clear or turning danmaku off aborts fade immediately
+    if (clearAtlasPending || (hasPendingSnapshot && !pendingEnabled)) {
+        st->fadingOut = 0;
+        st->effFadeActive = 0;
+        st->holdLayoutDuringManual = 0;
+        st->recoveringManual = 0;
+        st->recoveringEff = 0;
+        st->alpha = 1.0f;
+        return 1;
+    }
+    if (!st->fadingOut) {
+        if (hasPendingSnapshot && pendingEnabled && pendingPosition != currentPosition
+                && hasActiveItems) {
+            // T3: Take over smoothly from current alpha (never snap back to 1.0 if an
+            // effective-position fade or recovery ramp is already underway).
+            st->fadingOut = 1;
+            st->holdLayoutDuringManual = st->effFadeActive ? 1 : 0;
+            st->effFadeActive = 0;
+            st->recoveringManual = 0;
+            st->recoveringEff = 0;
+            if (dtSec > 0.0f) {
+                st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+                if (st->alpha <= 0.001f) {
+                    st->fadingOut = 0;
+                    st->holdLayoutDuringManual = 0;
+                    st->alpha = 1.0f;
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        if (st->recoveringManual) {
+            if (dtSec > 0.0f) {
+                st->alpha = clampf(st->alpha + dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+            }
+            if (st->alpha >= 0.999f) {
+                st->alpha = 1.0f;
+                st->recoveringManual = 0;
+            }
+        }
+        return 1;
+    }
+    // T3: Flipping back to the current position mid-manual-fade cancels fade-out and ramps
+    // alpha smoothly back toward 1.0 without snapping to 1.0 for a frame.
+    if (hasPendingSnapshot && pendingEnabled && pendingPosition == currentPosition) {
+        st->fadingOut = 0;
+        st->holdLayoutDuringManual = 0;
+        st->recoveringManual = 1;
+        st->recoveringEff = 0;
+        if (dtSec > 0.0f) {
+            st->alpha = clampf(st->alpha + dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+        }
+        if (st->alpha >= 0.999f) {
+            st->alpha = 1.0f;
+            st->recoveringManual = 0;
+        }
+        return 1;
+    }
+    if (dtSec > 0.0f) {
+        st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+    }
+    if (st->alpha <= 0.001f) {
+        st->fadingOut = 0;
+        st->holdLayoutDuringManual = 0;
+        st->recoveringManual = 0;
+        st->alpha = 1.0f;
+        return 1;
+    }
+    return 0;
+}
+
+void overlayPosFadeSyncEffective(DanmakuPosFadeState* st, int effectivePos) {
+    if (st == NULL) {
+        return;
+    }
+    st->hasCommittedEffPos = 1;
+    st->committedEffPos = effectivePos;
+    st->effFadeActive = 0;
+    st->recoveringEff = 0;
+    st->holdLayoutDuringManual = 0;
+    if (!st->fadingOut && !st->recoveringManual) {
+        st->alpha = 1.0f;
+    }
+}
+
+int overlayPosFadeStepEffective(DanmakuPosFadeState* st,
+                                int resolvedEffectivePos, int hasActiveItems,
+                                int clearAtlasPending, int enabled, float dtSec) {
+    if (st == NULL) {
+        return 0;
+    }
+    if (st->fadingOut) {
+        // Manual position-switch fade is driving alpha & holding the snapshot; also keep
+        // holding the previous layout if a resize fallback occurred before or during it.
+        if (st->holdLayoutDuringManual
+                || (st->hasCommittedEffPos && resolvedEffectivePos != st->committedEffPos)) {
+            st->holdLayoutDuringManual = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (clearAtlasPending || !enabled || !st->hasCommittedEffPos) {
+        st->hasCommittedEffPos = 1;
+        st->committedEffPos = resolvedEffectivePos;
+        st->effFadeActive = 0;
+        st->recoveringEff = 0;
+        st->holdLayoutDuringManual = 0;
+        if (!st->recoveringManual) {
+            st->alpha = 1.0f;
+        }
+        return 0;
+    }
+    if (resolvedEffectivePos == st->committedEffPos) {
+        // T3: Returned to committed position mid-fade -> ramp alpha smoothly back toward 1.0
+        // (never snap alpha straight to 1.0 on a single frame!).
+        if (st->effFadeActive) {
+            st->effFadeActive = 0;
+            st->recoveringEff = 1;
+        }
+        if (st->recoveringEff) {
+            if (dtSec > 0.0f) {
+                st->alpha = clampf(st->alpha + dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+            }
+            if (st->alpha >= 0.999f) {
+                st->alpha = 1.0f;
+                st->recoveringEff = 0;
+            }
+        }
+        return 0;
+    }
+    if (!st->effFadeActive) {
+        if (!hasActiveItems) {
+            st->committedEffPos = resolvedEffectivePos;
+            st->recoveringEff = 0;
+            if (!st->recoveringManual) {
+                st->alpha = 1.0f;
+            }
+            return 0;
+        }
+        // Start from current alpha (never snap to 1.0 if a recovery ramp was in progress).
+        st->effFadeActive = 1;
+        st->recoveringEff = 0;
+        st->recoveringManual = 0;
+    }
+    if (dtSec > 0.0f) {
+        st->alpha = clampf(st->alpha - dtSec / OVERLAY_POS_FADE_S, 0.0f, 1.0f);
+    }
+    if (st->alpha <= 0.001f) {
+        st->effFadeActive = 0;
+        st->recoveringEff = 0;
+        st->committedEffPos = resolvedEffectivePos;
+        st->alpha = 1.0f;
+        return 0;
+    }
+    return 1;
+}
+
+void overlayPublishDanmakuLayout(const OverlayDanmakuZoneLayout* resolvedLayout,
+                                 const OverlayDanmakuZoneLayout* heldLayout,
+                                 int useHeldLayout, int hasHeldLayout,
+                                 const OverlayDepthLayers* depth,
+                                 OverlayDanmakuZoneLayout* outPublished) {
+    if (resolvedLayout == NULL || outPublished == NULL) {
+        return;
+    }
+    const OverlayDanmakuZoneLayout* src = (useHeldLayout && hasHeldLayout && heldLayout != NULL)
+            ? heldLayout : resolvedLayout;
+    *outPublished = *src;
+    outPublished->clampMask &= ~(DANMAKU_CLAMP_DIST | DANMAKU_CLAMP_INSIDE);
+    if (depth != NULL) {
+        if (depth->clampedByDist) {
+            outPublished->clampMask |= DANMAKU_CLAMP_DIST;
+        }
+        if (depth->clampedByInside) {
+            outPublished->clampMask |= DANMAKU_CLAMP_INSIDE;
+        }
+    }
+}
+
+void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
+                               OverlayDanmakuZoneLayout* out) {
+    if (cfg == NULL || out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+
+    float S = clampf(cfg->screenFovDeg, SCREEN_FOV_MIN_DEG, SCREEN_FOV_MAX_DEG);
+    float V = cfg->screenVFovDeg > 2.0f ? cfg->screenVFovDeg
+            : overlayVerticalFovDeg(S, 9.0f / 16.0f);
+    float fontDeg = cfg->fontDeg > 0.5f ? cfg->fontDeg : 1.4f;
+    float pitch = fontDeg * OVERLAY_TRACK_PITCH_RATIO;
+    // A2 (§6.13): All zone elevation limits are measured relative to the screen centre.
+    // Real screen orientation places the surface in world space via screenPose.
+    float picTop = V * 0.5f;
+    float picBot = -V * 0.5f;
+
+    // B7 (§6.13): Cylinder layers remain available in 3D rooms; room wall width cap applies
+    // only to widened ABOVE/BELOW strip ends, never collapsing CROSS to 60 deg / INSIDE.
+    int canCurve = cfg->cylinderSupported ? 1 : 0;
+    float baseMaxW = canCurve ? OVERLAY_ZONE_MAX_WIDTH_DEG : OVERLAY_ZONE_NO_CYL_MAX_WIDTH_DEG;
+    float roomCap = cfg->roomMaxWidthDeg > 1.0f ? cfg->roomMaxWidthDeg : OVERLAY_ZONE_NO_CYL_MAX_WIDTH_DEG;
+    float stripAbsMaxW = baseMaxW;
+    int stripRoomCapped = 0;
+    if (cfg->roomOn && roomCap < stripAbsMaxW) {
+        stripAbsMaxW = roomCap;
+        stripRoomCapped = 1;
+    }
+    float maxStripW = S + 2.0f * OVERLAY_CROSS_MAX_OVERHANG_DEG;
+    if (maxStripW > stripAbsMaxW) {
+        maxStripW = stripAbsMaxW;
+    }
+    if (maxStripW < S) {
+        maxStripW = S;
+    }
+    float minStripW = S + 2.0f * OVERLAY_STRIP_MIN_OVERHANG_DEG;
+    if (minStripW > maxStripW) {
+        minStripW = maxStripW;
+    }
+
+    int pos = cfg->requestedPos;
+    if (pos < DANMAKU_POS_CROSS || pos > DANMAKU_POS_INSIDE) {
+        pos = DANMAKU_POS_CROSS;
+    }
+
+    // §6.13: CROSS needs at least S + 8 deg. On flat-only headsets (max 60 deg) where
+    // S + 8 > 60 deg, fall back to INSIDE display with DANMAKU_CLAMP_NO_CYL.
+    if (pos == DANMAKU_POS_CROSS
+            && (!canCurve && (S + 2.0f * OVERLAY_CROSS_MIN_OVERHANG_DEG > baseMaxW + 1e-3f))) {
+        pos = DANMAKU_POS_INSIDE;
+        out->clampMask |= DANMAKU_CLAMP_NO_CYL;
+    }
+
+    if (pos == DANMAKU_POS_INSIDE || pos == DANMAKU_POS_CROSS) {
+        float W = S;
+        float minW = S;
+        float maxW = S;
+        if (pos == DANMAKU_POS_CROSS) {
+            minW = S + 2.0f * OVERLAY_CROSS_MIN_OVERHANG_DEG;
+            maxW = S + 2.0f * OVERLAY_CROSS_MAX_OVERHANG_DEG;
+            if (maxW > baseMaxW) {
+                maxW = baseMaxW;
+            }
+            if (maxW < minW) {
+                maxW = minW;
+            }
+            float reqW = S + 2.0f * clampf(cfg->requestedOverhangDeg,
+                                           OVERLAY_CROSS_MIN_OVERHANG_DEG,
+                                           OVERLAY_CROSS_MAX_OVERHANG_DEG);
+            W = clampf(reqW, minW, maxW);
+            if (W < reqW - 0.1f && !canCurve) {
+                out->clampMask |= DANMAKU_CLAMP_NO_CYL;
+            }
+        }
+        float e = (W - S) * 0.5f;
+
+        // Shared area vertical span (top track <= +18 deg, bottom avoids 6.5 deg subtitle band)
+        float maxNonSub = V - OVERLAY_SUBTITLE_SAFE_DEG;
+        if (maxNonSub < pitch + OVERLAY_STRIP_PAD_DEG) {
+            maxNonSub = pitch + OVERLAY_STRIP_PAD_DEG;
+        }
+        float areaSpan = maxNonSub;
+        if (cfg->area == 2 /* QUARTER */) {
+            areaSpan = V * 0.25f;
+            if (areaSpan > maxNonSub) areaSpan = maxNonSub;
+        }
+        else if (cfg->area == 1 /* HALF */) {
+            areaSpan = V * 0.50f;
+            if (areaSpan > maxNonSub) areaSpan = maxNonSub;
+        }
+        if (areaSpan < pitch + OVERLAY_STRIP_PAD_DEG) {
+            areaSpan = pitch + OVERLAY_STRIP_PAD_DEG;
+        }
+
+        float top = picTop < OVERLAY_CROSS_MAX_TOP_DEG ? picTop : OVERLAY_CROSS_MAX_TOP_DEG;
+        float bot = picTop - areaSpan;
+        if (top - bot < pitch + OVERLAY_STRIP_PAD_DEG) {
+            bot = top - (pitch + OVERLAY_STRIP_PAD_DEG);
+        }
+        float zoneH = top - bot;
+        int tracks = computeTrackCountFromDeg(zoneH, fontDeg);
+
+        out->effectivePos = pos;
+        out->widthDeg = W;
+        out->overhangDeg = e;
+        out->minWidthDeg = minW;
+        out->maxWidthDeg = maxW;
+        out->topElevDeg = top;
+        out->botElevDeg = bot;
+        out->heightDeg = zoneH;
+        out->gapDeg = 0.0f;
+        out->rows = tracks;
+        out->trackCount = tracks;
+        out->featherDeg = pos == DANMAKU_POS_INSIDE ? OVERLAY_EDGE_FEATHER_DEG
+                : OVERLAY_CROSS_FEATHER_DEG;
+
+        out->picOverlapTopFrac = clampf((picTop - top) / V, 0.0f, 1.0f);
+        out->picOverlapBotFrac = clampf((picTop - bot) / V, out->picOverlapTopFrac, 1.0f);
+        out->picU0 = e / W;
+        out->picU1 = (e + S) / W;
+        out->picV0 = 0.0f;
+        out->picV1 = 1.0f;
+    }
+    else if (pos == DANMAKU_POS_ABOVE) {
+        resolveAboveStrip(S, V, picTop, fontDeg, minStripW, maxStripW,
+                          cfg->requestedOverhangDeg, cfg->requestedGapDeg,
+                          cfg->requestedRows, canCurve, stripRoomCapped, out);
+    }
+    else {
+        // DANMAKU_POS_BELOW: cannot overlap picture (min gap = +0.5 deg), bottom >= -23 deg.
+        float minNeededH = stripHeightDeg(1, fontDeg) + OVERLAY_BELOW_MIN_GAP_DEG;
+        float availBelow = picBot - OVERLAY_BELOW_MIN_BOT_DEG;
+        if (availBelow < minNeededH - 1e-3f) {
+            // §6.13 giant-screen fallback: cannot fit even 1 row above -23 deg -> temporarily ABOVE!
+            out->clampMask |= DANMAKU_CLAMP_FALLBACK_ABOVE | DANMAKU_CLAMP_BOT_LIMIT;
+            resolveAboveStrip(S, V, picTop, fontDeg, minStripW, maxStripW,
+                              cfg->requestedOverhangDeg, OVERLAY_STRIP_DEFAULT_GAP_DEG,
+                              cfg->requestedRows, canCurve, stripRoomCapped, out);
+        }
+        else {
+            float reqW = S + 2.0f * clampf(cfg->requestedOverhangDeg,
+                                           OVERLAY_STRIP_MIN_OVERHANG_DEG,
+                                           OVERLAY_CROSS_MAX_OVERHANG_DEG);
+            float W = clampf(reqW, minStripW, maxStripW);
+            if (W < reqW - 0.1f) {
+                out->clampMask |= stripRoomCapped ? DANMAKU_CLAMP_ROOM_WIDTH
+                        : (!canCurve ? DANMAKU_CLAMP_NO_CYL : 0);
+            }
+            int R = cfg->requestedRows < OVERLAY_STRIP_MIN_ROWS ? OVERLAY_STRIP_MIN_ROWS
+                    : (cfg->requestedRows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : cfg->requestedRows);
+            float g = clampf(cfg->requestedGapDeg, OVERLAY_BELOW_MIN_GAP_DEG,
+                             OVERLAY_STRIP_MAX_GAP_DEG);
+
+            float h = stripHeightDeg(R, fontDeg);
+            float bot = picBot - g - h;
+            if (bot < OVERLAY_BELOW_MIN_BOT_DEG - 1e-3f) {
+                out->clampMask |= DANMAKU_CLAMP_BOT_LIMIT;
+                // Narrowing order: (2) rows down to 2, (3) gap down to 0.5 deg, (5) rows down to 1
+                if (R > 2) {
+                    R = 2;
+                    h = stripHeightDeg(R, fontDeg);
+                    bot = picBot - g - h;
+                }
+                if (bot < OVERLAY_BELOW_MIN_BOT_DEG - 1e-3f) {
+                    float gFit = picBot - OVERLAY_BELOW_MIN_BOT_DEG - h;
+                    g = clampf(gFit, OVERLAY_BELOW_MIN_GAP_DEG, g);
+                    bot = picBot - g - h;
+                }
+                if (bot < OVERLAY_BELOW_MIN_BOT_DEG - 1e-3f && R > 1) {
+                    R = 1;
+                    h = stripHeightDeg(R, fontDeg);
+                    float gFit = picBot - OVERLAY_BELOW_MIN_BOT_DEG - h;
+                    g = clampf(gFit, OVERLAY_BELOW_MIN_GAP_DEG, g);
+                    bot = picBot - g - h;
+                }
+            }
+
+            float top = picBot - g;
+            bot = top - stripHeightDeg(R, fontDeg);
+            float e = (W - S) * 0.5f;
+
+            out->effectivePos = DANMAKU_POS_BELOW;
+            out->widthDeg = W;
+            out->overhangDeg = e;
+            out->minWidthDeg = minStripW;
+            out->maxWidthDeg = maxStripW;
+            out->topElevDeg = top;
+            out->botElevDeg = bot;
+            out->heightDeg = top - bot;
+            out->gapDeg = g;
+            out->rows = R;
+            out->trackCount = R;
+            out->featherDeg = OVERLAY_CROSS_FEATHER_DEG;
+            out->picOverlapTopFrac = 0.0f;
+            out->picOverlapBotFrac = 0.0f;
+            out->picU0 = 1.0f;
+            out->picU1 = 0.0f;
+            out->picV0 = 1.0f;
+            out->picV1 = 0.0f;
+        }
+    }
+
+    // Viewer-centred cylinder whenever W > S + 10 deg and cylinder layers are supported (§6.13, B7)
+    out->isViewerCylinder = (canCurve && out->widthDeg > S + OVERLAY_ZONE_CYL_THRESHOLD_DEG + 1e-3f)
+            ? 1 : 0;
+
+    // B6b/S7: Flat-quad fallback maps horizontal coordinates linearly by tan(angle) rather than angle,
+    // so picU0/picU1 must match tan(S/2)/tan(W/2) whenever the zone will render as a flat quad
+    // (including when screenCurved != 0 but screenRadius <= 0, matching Case 2 in surface builder).
+    int isCylSurface = (out->isViewerCylinder
+            || (canCurve && cfg->screenCurved && cfg->screenRadius > 1e-4f)) ? 1 : 0;
+    if (out->picU0 < out->picU1 && !isCylSurface) {
+        float tanHalfS = tanf(degToRad(S * 0.5f));
+        float tanHalfW = tanf(degToRad(out->widthDeg * 0.5f));
+        float ratio = tanHalfW > 1e-4f ? clampf(tanHalfS / tanHalfW, 0.0f, 1.0f) : 1.0f;
+        out->picU0 = 0.5f * (1.0f - ratio);
+        out->picU1 = 0.5f * (1.0f + ratio);
+    }
+
+    // Dynamic viewport inside allocated eye swapchain (40 texel/deg up to 76.8 deg, 3072 above)
+    int texW = (int)roundf(40.0f * out->widthDeg);
+    if (texW < 256) texW = 256;
+    if (texW > DANMAKU_TEX_W) texW = DANMAKU_TEX_W;
+    texW = (texW + 3) & ~3;
+    if (texW > DANMAKU_TEX_W) texW = DANMAKU_TEX_W;
+
+    // B6c (§6.13): Add +2 deg vertical texture headroom (+1 deg top, +1 deg bottom) so 1.08x
+    // near-layer glyphs in the top row and descenders in the bottom row are never clipped.
+    float paddedH = out->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG;
+    float marginV = (OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH;
+    out->texMarginV = marginV;
+    if (out->picV0 < out->picV1) {
+        float vSpan = 1.0f - 2.0f * marginV;
+        out->picV0 = marginV + out->picV0 * vSpan;
+        out->picV1 = marginV + out->picV1 * vSpan;
+    }
+
+    float density = (float)texW / (out->widthDeg > 1.0f ? out->widthDeg : 50.0f);
+    int texH = (int)roundf(density * paddedH);
+    if (texH < 64) texH = 64;
+    if (texH > DANMAKU_TEX_H) texH = DANMAKU_TEX_H;
+    texH = (texH + 3) & ~3;
+    if (texH > DANMAKU_TEX_H) texH = DANMAKU_TEX_H;
+
+    out->texW = texW;
+    out->texH = texH;
+}
+
+int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
+                                     float screenRadius, int screenCurved, int cylinderSupported,
+                                     int roomOn, float screenDistM, float screenCenterElevDeg,
+                                     float midDistM, const OverlayDanmakuZoneLayout* layout,
+                                     OverlaySurfaceGeom* out) {
+    (void)roomOn;
+    (void)screenCenterElevDeg;
+    if (out == NULL || layout == NULL || screenWidth <= 1e-4f || screenHeight <= 1e-4f
+            || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    float dMid = clampf(midDistM, 0.25f, d);
+    if (dMid > d - OVERLAY_PROUD_M) {
+        dMid = d - OVERLAY_PROUD_M;
+        if (dMid < 0.25f) dMid = 0.25f;
+    }
+
+    // A2 + B6c: layout elevations are already relative to screen centre; expand surface vertically
+    // by +/- 1 deg (+2 deg total texture margin) so 1.08x near-layer glyphs are never clipped.
+    float halfMarginDeg = OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f;
+    float topRelRad = degToRad(layout->topElevDeg + halfMarginDeg);
+    float botRelRad = degToRad(layout->botElevDeg - halfMarginDeg);
+    float tanTop = tanf(topRelRad);
+    float tanBot = tanf(botRelRad);
+    if (tanTop <= tanBot + 1e-4f) {
+        return 0;
+    }
+
+    int canCurve = cylinderSupported ? 1 : 0;
+
+    // Case 1 (§6.13): Viewer-centred cylinder of radius d_mid when W > S + 10 deg
+    if (layout->isViewerCylinder && canCurve) {
+        float r = dMid;
+        float centralAngle = clampf(degToRad(layout->widthDeg), 1e-3f, CYLINDER_MAX_ANGLE);
+        float yCenter = 0.5f * r * (tanTop + tanBot);
+        float cylH = r * (tanTop - tanBot);
+        float arcW = r * centralAngle;
+        if (cylH <= 1e-4f || arcW <= 1e-4f) {
+            return 0;
+        }
+        // Axis passes through viewer eye (screenPose + normal * D), shifted vertically by yCenter
+        Vec3 axisLocal = { 0.0f, yCenter, d };
+        out->useCylinder = 1;
+        out->axisPose = localOffset(screenPose, axisLocal);
+        out->radius = r;
+        out->centralAngle = centralAngle;
+        out->aspectRatio = arcW / cylH;
+        return 1;
+    }
+
+    // Case 2: Screen-matching coaxial cylinder when W <= S + 10 deg and screen is curved
+    if (canCurve && screenCurved && screenRadius > 1e-4f) {
+        float screenAngle = cylinderAngle(screenWidth, screenRadius);
+        float sFov = screenFovFromPlacement(screenWidth, d, screenRadius, 1);
+        float scaleW = sFov > 1.0f ? (layout->widthDeg / sFov) : 1.0f;
+        float ovAngle = clampf(screenAngle * scaleW, 1e-3f, CYLINDER_MAX_ANGLE);
+        float distRatio = dMid / d;
+        float r = screenRadius * distRatio;
+        if (r < 0.10f) r = 0.10f;
+        // Center of cylinder surface sits at zCenter = D - dMid in front of screenPose
+        float zCenter = d - dMid;
+        float yCenter = 0.5f * dMid * (tanTop + tanBot);
+        float cylH = dMid * (tanTop - tanBot);
+        float arcW = r * ovAngle;
+        if (cylH <= 1e-4f || arcW <= 1e-4f) {
+            return 0;
+        }
+        Vec3 axisLocal = { 0.0f, yCenter, zCenter + r };
+        out->useCylinder = 1;
+        out->axisPose = localOffset(screenPose, axisLocal);
+        out->radius = r;
+        out->centralAngle = ovAngle;
+        out->aspectRatio = arcW / cylH;
+        return 1;
+    }
+
+    // Case 3: Flat quad at d_mid (or chord + proud if screen is curved & cylinder unavailable)
+    float screenChordZ = 0.0f;
+    if (screenCurved && screenRadius > 1e-4f) {
+        float halfAngle = cylinderAngle(screenWidth, screenRadius) * 0.5f;
+        screenChordZ = screenCurvedChordZ(screenRadius, halfAngle);
+    }
+    float zFront = d - dMid;
+    if (zFront < screenChordZ + OVERLAY_PROUD_M) {
+        zFront = screenChordZ + OVERLAY_PROUD_M;
+    }
+    float dQuad = d - zFront;
+    if (dQuad < 0.25f) {
+        dQuad = 0.25f;
+        zFront = d - dQuad;
+    }
+    float quadW = 2.0f * dQuad * tanf(degToRad(layout->widthDeg * 0.5f));
+    float quadH = dQuad * (tanTop - tanBot);
+    float quadY = 0.5f * dQuad * (tanTop + tanBot);
+    if (quadW <= 1e-4f || quadH <= 1e-4f) {
+        return 0;
+    }
+    Vec3 quadLocal = { 0.0f, quadY, zFront };
+    out->useCylinder = 0;
+    out->quadPose = localOffset(screenPose, quadLocal);
+    out->quadWidth = quadW;
+    out->quadHeight = quadH;
+    out->aspectRatio = quadW / quadH;
+    return 1;
+}
+
+float overlayComputeBackingTargetAlpha(int backingMode, int inRoomOrVoid, float dimmerAlpha) {
+    if (backingMode == DANMAKU_BACKING_OFF) {
+        return 0.0f;
+    }
+    if (backingMode == DANMAKU_BACKING_ON) {
+        return OVERLAY_BACKING_MAX_ALPHA;
+    }
+    // AUTO: off in theater/void, else 0.40 * (1 - dimmerAlpha / 0.58)
+    if (inRoomOrVoid) {
+        return 0.0f;
+    }
+    float frac = 1.0f - clampf(dimmerAlpha / OVERLAY_DIMMER_REF_ALPHA, 0.0f, 1.0f);
+    return OVERLAY_BACKING_MAX_ALPHA * frac;
+}
+
+float overlayStepBackingAlpha(float currentAlpha, float targetAlpha, float dtSec) {
+    float cur = clampf(currentAlpha, 0.0f, OVERLAY_BACKING_MAX_ALPHA);
+    float tgt = clampf(targetAlpha, 0.0f, OVERLAY_BACKING_MAX_ALPHA);
+    if (dtSec <= 0.0f) {
+        return cur;
+    }
+    float maxDelta = (OVERLAY_BACKING_MAX_ALPHA / OVERLAY_BACKING_EASE_S) * dtSec;
+    float diff = tgt - cur;
+    if (fabsf(diff) <= maxDelta) {
+        return tgt;
+    }
+    return cur + (diff > 0.0f ? maxDelta : -maxDelta);
+}
+
+float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
+                                         float zoneBotElevDeg, float screenFovDeg,
+                                         float screenVFovDeg, float screenCenterElevDeg) {
+    (void)screenCenterElevDeg;
+    if (!danmakuActive || effectivePos != DANMAKU_POS_BELOW || screenVFovDeg <= 1.0f) {
+        return 0.0f;
+    }
+    float S = clampf(screenFovDeg, SCREEN_FOV_MIN_DEG, SCREEN_FOV_MAX_DEG);
+    float V = clampf(screenVFovDeg, 1.0f, 170.0f);
+    // S6: Convert in tangent space matching addTransportLayer / screenCurvedStripYielded
+    // (screenHeight = 2*D*tan(V/2), screenWidth = 2*D*tan(S/2), y_bar = (normalTopFrac - yieldV)*H)
+    // so the actual angular gap between zone bottom and bar top stays 1.3 deg across all FOVs.
+    float tanHalfV = tanf(degToRad(V * 0.5f));
+    float twoTanHalfV = 2.0f * tanHalfV;
+    if (twoTanHalfV <= 1e-5f) {
+        return 0.0f;
+    }
+    float aspectWOverH = tanf(degToRad(S * 0.5f)) / tanHalfV;
+    float marginFracH = TRANSPORT_MARGIN_FRAC * aspectWOverH;
+    float barHFracH = (1.0f - 2.0f * TRANSPORT_MARGIN_FRAC)
+            * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspectWOverH;
+    float normalTopFrac = -0.5f + marginFracH + barHFracH;
+
+    // §6.13: bar top sits 1.3 deg below BELOW zone bottom, clamped so bar bottom >= -30 deg
+    float desiredTopElev = clampf(zoneBotElevDeg - OVERLAY_BAR_YIELD_GAP_DEG, -85.0f, 85.0f);
+    float desiredTopFrac = tanf(degToRad(desiredTopElev)) / twoTanHalfV;
+    float minBotFrac = tanf(degToRad(OVERLAY_BAR_YIELD_MIN_BOT_DEG)) / twoTanHalfV;
+    float minTopFrac = minBotFrac + barHFracH;
+    if (desiredTopFrac < minTopFrac) {
+        desiredTopFrac = minTopFrac;
+    }
+    float yieldV = normalTopFrac - desiredTopFrac;
+    if (yieldV <= 0.0f) {
+        return 0.0f;
+    }
+    return screenClampTransportYieldVFrac(yieldV);
+}
+
+float overlayComputeToastDropDeg(int danmakuActive, int effectivePos,
+                                 float zoneBotElevDeg, float defaultDropDeg) {
+    float defDrop = defaultDropDeg > 0.0f ? defaultDropDeg : SCREEN_READOUT_DROP_DEG;
+    if (!danmakuActive || effectivePos != DANMAKU_POS_BELOW) {
+        return defDrop;
+    }
+    // §6.13: toast/readout center drops to zoneBot - 2.7 deg, floor at -26 deg (max 26 deg drop)
+    float targetElev = zoneBotElevDeg - OVERLAY_TOAST_YIELD_GAP_DEG;
+    if (targetElev < OVERLAY_TOAST_YIELD_MIN_CENTER_DEG) {
+        targetElev = OVERLAY_TOAST_YIELD_MIN_CENTER_DEG;
+    }
+    float drop = -targetElev;
+    return drop > defDrop ? drop : defDrop;
+}
+
 int overlayCountLocalLayers(const OverlayLayerFlags* f) {
     if (f == NULL) {
         return 0;
@@ -355,6 +1444,7 @@ int overlayCountLocalLayers(const OverlayLayerFlags* f) {
     if (f->roomOrDimmer) total += 1;
     if (f->glow) total += 1;
     total += f->videoEyes > 1 ? 2 : (f->videoEyes > 0 ? 1 : 0);
+    if (f->danmakuShadow) total += 1;
     total += f->danmakuEyes > 1 ? 2 : (f->danmakuEyes > 0 ? 1 : 0);
     if (f->subtitle) total += 1;
     if (f->transportBar) total += 1;
@@ -367,10 +1457,537 @@ int overlayCountLocalLayers(const OverlayLayerFlags* f) {
     return total;
 }
 
-void danmakuSlotTableClear(DanmakuSlotTable* t) {
-    if (t == NULL) {
+// ---- Pure-C G5a danmaku zone ray hit-test & direct drag state machine ----
+
+void danmakuZoneDragInit(DanmakuZoneDragState* st) {
+    if (st == NULL) return;
+    memset(st, 0, sizeof(*st));
+}
+
+void danmakuZoneDragReset(DanmakuZoneDragState* st) {
+    if (st == NULL) return;
+    memset(st, 0, sizeof(*st));
+}
+
+int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
+                             const OverlayDanmakuZoneLayout* layout, int wasHovered,
+                             float* outU, float* outV, Vec3* outHitWorld) {
+    if (surf == NULL || layout == NULL
+            || layout->effectivePos == DANMAKU_POS_INSIDE
+            || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
+        return 0;
+    }
+    Vec3 rayO = { aimPose.position.x, aimPose.position.y, aimPose.position.z };
+    Vec3 fwd = { 0.0f, 0.0f, -1.0f };
+    Vec3 rayD = vecNorm(quatRotate(aimPose.orientation, fwd));
+
+    float u = -1.0f, v = -1.0f;
+    float tHit = -1.0f;
+
+    if (!surf->useCylinder) {
+        if (surf->quadWidth <= 1e-4f || surf->quadHeight <= 1e-4f) {
+            return 0;
+        }
+        XrQuaternionf invQ = quatConj(surf->quadPose.orientation);
+        Vec3 qPos = { surf->quadPose.position.x, surf->quadPose.position.y, surf->quadPose.position.z };
+        Vec3 oLoc = quatRotate(invQ, vecSub(rayO, qPos));
+        Vec3 dLoc = quatRotate(invQ, rayD);
+        if (fabsf(dLoc.z) < 1e-5f) {
+            return 0;
+        }
+        float t = -oLoc.z / dLoc.z;
+        if (t <= 0.05f || t > 30.0f) {
+            return 0;
+        }
+        float hx = oLoc.x + t * dLoc.x;
+        float hy = oLoc.y + t * dLoc.y;
+        u = hx / surf->quadWidth + 0.5f;
+        v = 0.5f - hy / surf->quadHeight;
+        tHit = t;
+    }
+    else {
+        if (surf->radius <= 1e-4f || surf->centralAngle <= 1e-4f || surf->aspectRatio <= 1e-4f) {
+            return 0;
+        }
+        float cylH = (surf->radius * surf->centralAngle) / surf->aspectRatio;
+        if (cylH <= 1e-4f) {
+            return 0;
+        }
+        XrQuaternionf invQ = quatConj(surf->axisPose.orientation);
+        Vec3 aPos = { surf->axisPose.position.x, surf->axisPose.position.y, surf->axisPose.position.z };
+        Vec3 oLoc = quatRotate(invQ, vecSub(rayO, aPos));
+        Vec3 dLoc = quatRotate(invQ, rayD);
+
+        float a = dLoc.x * dLoc.x + dLoc.z * dLoc.z;
+        if (a < 1e-6f) {
+            return 0;
+        }
+        float b = 2.0f * (oLoc.x * dLoc.x + oLoc.z * dLoc.z);
+        float c = oLoc.x * oLoc.x + oLoc.z * oLoc.z - surf->radius * surf->radius;
+        float disc = b * b - 4.0f * a * c;
+        if (disc < 0.0f) {
+            return 0;
+        }
+        float sqrtD = sqrtf(disc);
+        float t1 = (-b - sqrtD) / (2.0f * a);
+        float t2 = (-b + sqrtD) / (2.0f * a);
+        // Pick the front concave wall hit (z < 0 in axis frame, t > 0.05)
+        float t = -1.0f;
+        float candidates[2] = { t1, t2 };
+        for (int i = 0; i < 2; i++) {
+            float tc = candidates[i];
+            if (tc <= 0.05f || tc > 30.0f) continue;
+            float hz = oLoc.z + tc * dLoc.z;
+            if (hz < 0.0f) {
+                t = tc;
+                break;
+            }
+        }
+        if (t < 0.0f) {
+            return 0;
+        }
+        float hx = oLoc.x + t * dLoc.x;
+        float hy = oLoc.y + t * dLoc.y;
+        float hz = oLoc.z + t * dLoc.z;
+        float theta = atan2f(hx, -hz);
+        u = theta / surf->centralAngle + 0.5f;
+        v = 0.5f - hy / cylH;
+        tHit = t;
+    }
+
+    float padDeg = OVERLAY_DMZONE_HIT_PAD_DEG + (wasHovered ? OVERLAY_DMZONE_HIT_HYST_DEG : 0.0f);
+    float padU = padDeg / layout->widthDeg;
+    float paddedH = layout->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG;
+    float padV = padDeg / (paddedH > 0.5f ? paddedH : 1.0f);
+    float vMin = layout->texMarginV;
+    float vMax = 1.0f - layout->texMarginV;
+    if (u < -padU || u > 1.0f + padU || v < vMin - padV || v > vMax + padV) {
+        return 0;
+    }
+
+    // Strict picture-overlap exclusion (§6.13): screen owns any ray landing on the picture!
+    if (layout->picU0 < layout->picU1 && layout->picV0 < layout->picV1) {
+        if (u >= layout->picU0 && u <= layout->picU1
+                && v >= layout->picV0 && v <= layout->picV1) {
+            return 0;
+        }
+    }
+
+    if (outU != NULL) *outU = clampf(u, 0.0f, 1.0f);
+    if (outV != NULL) *outV = clampf(v, 0.0f, 1.0f);
+    if (outHitWorld != NULL) {
+        outHitWorld->x = rayO.x + rayD.x * tHit;
+        outHitWorld->y = rayO.y + rayD.y * tHit;
+        outHitWorld->z = rayO.z + rayD.z * tHit;
+    }
+    return 1;
+}
+
+static int dmzoneWidthDetents(const OverlayDanmakuZoneLayout* layout, float screenFovDeg,
+                              float outDetents[4]) {
+    float s = screenFovDeg;
+    int n = 0;
+    if (layout->effectivePos == DANMAKU_POS_CROSS) {
+        // T4 (ux-spec L1459): 跨屏 detents are S+8 / S+20 / max only (S+40 applies to 上方/下方 only).
+        if (s + 8.0f < layout->maxWidthDeg - 0.5f) {
+            outDetents[n++] = s + 8.0f;
+        }
+        if (s + 20.0f < layout->maxWidthDeg - 0.5f) {
+            outDetents[n++] = s + 20.0f;
+        }
+        outDetents[n++] = layout->maxWidthDeg;
+    }
+    else {
+        if (s + 8.0f < layout->maxWidthDeg - 0.5f) {
+            outDetents[n++] = s + 8.0f;
+        }
+        if (s + 40.0f < layout->maxWidthDeg - 0.5f) {
+            outDetents[n++] = s + 40.0f;
+        }
+        outDetents[n++] = layout->maxWidthDeg;
+    }
+    return n;
+}
+
+void overlayStepDanmakuZoneDrag(DanmakuZoneDragState* st,
+                                const DanmakuZoneDragInput* in,
+                                DanmakuZoneDragOutput* out) {
+    if (st == NULL || in == NULL || out == NULL) {
         return;
     }
+    memset(out, 0, sizeof(*out));
+    out->overhangDeg = in->curOverhangDeg;
+    out->gapDeg = in->curGapDeg;
+    out->rows = in->curRows;
+
+    int gripEdge = in->gripDown && !st->prevGrip;
+    int trigEdge = in->triggerDown && !st->prevTrigger;
+    int bEdge = in->btnB && !st->prevB;
+    st->prevGrip = in->gripDown;
+    st->prevTrigger = in->triggerDown;
+    st->prevB = in->btnB;
+
+    if (!in->eligible || in->layout.effectivePos == DANMAKU_POS_INSIDE) {
+        st->active = 0;
+        st->hover = 0;
+        st->handHolding = 0;
+        st->trigCandidate = 0;
+        return;
+    }
+
+    float sFov = in->layout.widthDeg - 2.0f * in->layout.overhangDeg;
+    if (sFov < SCREEN_FOV_MIN_DEG) sFov = SCREEN_FOV_MIN_DEG;
+    int isStrip = (in->layout.effectivePos == DANMAKU_POS_ABOVE
+                   || in->layout.effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
+    // A5: When BELOW temporarily falls back to ABOVE on giant screens, disable gap & rows drag
+    // axes so dragging the temporary strip never overwrites the user's saved BELOW gap or rows.
+    int fallbackAbove = (in->layout.clampMask & DANMAKU_CLAMP_FALLBACK_ABOVE) != 0 ? 1 : 0;
+    int allowGapRows = (isStrip && !fallbackAbove) ? 1 : 0;
+    float minOverhang = (in->layout.minWidthDeg - sFov) * 0.5f;
+    float maxOverhang = (in->layout.maxWidthDeg - sFov) * 0.5f;
+    if (maxOverhang < minOverhang) maxOverhang = minOverhang;
+    float minGap = in->layout.effectivePos == DANMAKU_POS_ABOVE
+            ? OVERLAY_ABOVE_MIN_GAP_DEG : OVERLAY_BELOW_MIN_GAP_DEG;
+    float maxGap = OVERLAY_STRIP_MAX_GAP_DEG;
+
+    if (!st->active) {
+        st->hover = in->rayHitsOffPictureZone ? 1 : 0;
+        out->hover = st->hover;
+        out->claimRay = st->hover;
+
+        int startDrag = 0;
+        int byTrigger = 0;
+        int byHand = 0;
+
+        if (!in->isHandTracking) {
+            st->handHolding = 0;
+            if (st->hover && gripEdge) {
+                startDrag = 1;
+            }
+            else if (in->triggerAdjustEnabled) {
+                if (st->hover && trigEdge) {
+                    st->trigCandidate = 1;
+                    st->trigDownNs = in->nowNs;
+                }
+                if (!in->triggerDown) {
+                    st->trigCandidate = 0;
+                }
+                else if (st->trigCandidate && fabsf(in->rStickX) > SCREEN_STICK_ENGAGE) {
+                    startDrag = 1;
+                    byTrigger = 1;
+                    st->trigCandidate = 0;
+                }
+            }
+        }
+        else {
+            st->trigCandidate = 0;
+            if (st->hover && trigEdge) {
+                st->handHolding = 1;
+                st->handHoldStartNs = in->nowNs;
+            }
+            if (!in->triggerDown || !st->hover) {
+                st->handHolding = 0;
+            }
+            else if (st->handHolding
+                     && (in->nowNs - st->handHoldStartNs) >= OVERLAY_DMZONE_HAND_HOLD_NS) {
+                startDrag = 1;
+                byHand = 1;
+                st->handHolding = 0;
+            }
+        }
+
+        if (startDrag) {
+            st->active = 1;
+            st->byTrigger = byTrigger;
+            st->byHand = byHand;
+            st->axis = byTrigger ? DMZONE_AXIS_WIDTH : DMZONE_AXIS_NONE;
+            st->prePos = in->layout.effectivePos;
+            st->preOverhangDeg = in->curOverhangDeg;
+            st->preGapDeg = in->curGapDeg;
+            st->preRows = in->curRows;
+            st->curOverhangDeg = in->curOverhangDeg;
+            st->curGapDeg = in->curGapDeg;
+            st->curRows = in->curRows;
+            st->startAimElevDeg = in->aimElevDeg;
+            st->startGapDeg = in->curGapDeg;
+            st->handOrigin = in->handPos;
+            st->handStartOverhangDeg = in->curOverhangDeg;
+            st->handStartGapDeg = in->curGapDeg;
+            st->detentHoldUntilNs = 0;
+            st->hasLastDetent = 0;
+            st->limitHitAxis = DMZONE_AXIS_NONE;
+            st->limitHitDir = 0;
+            st->rowStickLatched = 0;
+
+            out->active = 1;
+            out->started = 1;
+            out->axis = st->axis;
+            out->claimRay = 1;
+            out->hapticEvent = SCREEN_HAPTIC_HINT;
+            return;
+        }
+        return;
+    }
+
+    // Active drag: B undoes immediately and consumes B before palette/exit!
+    if (bEdge) {
+        st->active = 0;
+        st->hover = 0;
+        out->undone = 1;
+        out->consumeB = 1;
+        out->overhangDeg = st->preOverhangDeg;
+        out->gapDeg = st->preGapDeg;
+        out->rows = st->preRows;
+        out->hapticEvent = SCREEN_HAPTIC_HINT;
+        return;
+    }
+
+    int stillHeld = st->byHand ? in->triggerDown
+            : (st->byTrigger ? in->triggerDown : in->gripDown);
+    if (!stillHeld) {
+        st->active = 0;
+        out->saved = 1;
+        out->overhangDeg = st->curOverhangDeg;
+        out->gapDeg = st->curGapDeg;
+        out->rows = st->curRows;
+        out->axis = st->axis;
+        return;
+    }
+
+    float dt = in->dt > 0.0f ? in->dt : 0.0f;
+    if (dt > 0.1f) dt = 0.1f;
+
+    if (st->byHand) {
+        Vec3 delta = vecSub(in->handPos, st->handOrigin);
+        float dx = vecDot(delta, in->headRight);
+        float dy = vecDot(delta, in->headUp);
+        if (st->axis == DMZONE_AXIS_NONE) {
+            if (fabsf(dx) >= OVERLAY_DMZONE_HAND_DEADZONE_M
+                    || (allowGapRows && fabsf(dy) >= OVERLAY_DMZONE_HAND_DEADZONE_M)) {
+                st->axis = (allowGapRows && fabsf(dy) > fabsf(dx))
+                        ? DMZONE_AXIS_GAP : DMZONE_AXIS_WIDTH;
+                st->handOrigin = in->handPos;
+                st->handStartOverhangDeg = st->curOverhangDeg;
+                st->handStartGapDeg = st->curGapDeg;
+            }
+        }
+        else if (st->axis == DMZONE_AXIS_WIDTH) {
+            // A4: Never overwrite a saved overhang that already exceeds the display cap!
+            if (st->handStartOverhangDeg > maxOverhang + 1e-3f) {
+                if (dx >= 0.0f || maxOverhang <= minOverhang + 1e-3f) {
+                    if (st->limitHitAxis != DMZONE_AXIS_WIDTH || st->limitHitDir != 1) {
+                        st->limitHitAxis = DMZONE_AXIS_WIDTH;
+                        st->limitHitDir = 1;
+                        out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                    }
+                }
+                else {
+                    float rawW = in->layout.maxWidthDeg + dx * OVERLAY_DMZONE_HAND_WIDTH_DEG_PER_M;
+                    if (rawW < in->layout.maxWidthDeg - 1e-3f) {
+                        float clampedW = clampf(rawW, in->layout.minWidthDeg, in->layout.maxWidthDeg);
+                        st->curOverhangDeg = clampf((clampedW - sFov) * 0.5f, minOverhang, maxOverhang);
+                    }
+                }
+            }
+            else if (st->handStartOverhangDeg < minOverhang - 1e-3f) {
+                if (dx <= 0.0f || maxOverhang <= minOverhang + 1e-3f) {
+                    if (st->limitHitAxis != DMZONE_AXIS_WIDTH || st->limitHitDir != -1) {
+                        st->limitHitAxis = DMZONE_AXIS_WIDTH;
+                        st->limitHitDir = -1;
+                        out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                    }
+                }
+                else {
+                    float rawW = in->layout.minWidthDeg + dx * OVERLAY_DMZONE_HAND_WIDTH_DEG_PER_M;
+                    if (rawW > in->layout.minWidthDeg + 1e-3f) {
+                        float clampedW = clampf(rawW, in->layout.minWidthDeg, in->layout.maxWidthDeg);
+                        st->curOverhangDeg = clampf((clampedW - sFov) * 0.5f, minOverhang, maxOverhang);
+                    }
+                }
+            }
+            else {
+                float rawW = sFov + 2.0f * st->handStartOverhangDeg
+                        + dx * OVERLAY_DMZONE_HAND_WIDTH_DEG_PER_M;
+                float clampedW = clampf(rawW, in->layout.minWidthDeg, in->layout.maxWidthDeg);
+                st->curOverhangDeg = clampf((clampedW - sFov) * 0.5f, minOverhang, maxOverhang);
+            }
+        }
+        else if (st->axis == DMZONE_AXIS_GAP && allowGapRows) {
+            float sign = in->layout.effectivePos == DANMAKU_POS_ABOVE ? 1.0f : -1.0f;
+            float rawGap = st->handStartGapDeg + sign * dy * OVERLAY_DMZONE_HAND_GAP_DEG_PER_M;
+            st->curGapDeg = clampf(roundf(rawGap * 2.0f) * 0.5f, minGap, maxGap);
+        }
+    }
+    else {
+        // Controller grip or trigger+stickX drag:
+        // 1. Stick X adjusts width at 20 deg/s with 300 ms dwell at detents
+        float ax = fabsf(in->rStickX);
+        if (ax > SCREEN_STICK_DEADZONE) {
+            int dir = in->rStickX > 0.0f ? 1 : -1;
+            float normMag = clampf((ax - SCREEN_STICK_DEADZONE) / (1.0f - SCREEN_STICK_DEADZONE),
+                                   0.0f, 1.0f);
+            st->axis = DMZONE_AXIS_WIDTH;
+
+            // A4: When saved overhang already exceeds the display cap (or is below floor), pushing
+            // further past the limit emits LIMIT haptic and preserves the saved value untouched!
+            int blockedBeyondMax = (st->curOverhangDeg > maxOverhang + 1e-3f)
+                    && (dir > 0 || maxOverhang <= minOverhang + 1e-3f);
+            int blockedBelowMin = (st->curOverhangDeg < minOverhang - 1e-3f)
+                    && (dir < 0 || maxOverhang <= minOverhang + 1e-3f);
+            if (blockedBeyondMax || blockedBelowMin) {
+                if (st->limitHitAxis != DMZONE_AXIS_WIDTH || st->limitHitDir != dir) {
+                    st->limitHitAxis = DMZONE_AXIS_WIDTH;
+                    st->limitHitDir = dir;
+                    out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                }
+            }
+            else {
+                int heldDetent = 0;
+                if (st->detentHoldUntilNs != 0) {
+                    if (dir != st->detentHoldDir) {
+                        st->detentHoldUntilNs = 0;
+                        st->hasLastDetent = 0;
+                    }
+                    else if (in->nowNs < st->detentHoldUntilNs) {
+                        st->curOverhangDeg = clampf((st->detentHoldWidthDeg - sFov) * 0.5f,
+                                                    minOverhang, maxOverhang);
+                        heldDetent = 1;
+                    }
+                    else {
+                        st->detentHoldUntilNs = 0;
+                    }
+                }
+
+                if (!heldDetent) {
+                    float effStartOverhang = clampf(st->curOverhangDeg, minOverhang, maxOverhang);
+                    float prevW = sFov + 2.0f * effStartOverhang;
+                    float nextW = prevW + (float)dir * normMag * OVERLAY_DMZONE_WIDTH_SPEED_DEG_S * dt;
+
+                    if (st->hasLastDetent && fabsf(prevW - st->lastDetentWidthDeg) > 0.6f) {
+                        st->hasLastDetent = 0;
+                    }
+                    float detents[4];
+                    int nDet = dmzoneWidthDetents(&in->layout, sFov, detents);
+                    int crossed = 0;
+                    float crossW = 0.0f;
+                    for (int i = 0; i < nDet; i++) {
+                        float dw = detents[i];
+                        if (st->hasLastDetent && fabsf(dw - st->lastDetentWidthDeg) < 0.1f) {
+                            continue;
+                        }
+                        if ((dir > 0 && prevW < dw - 1e-3f && nextW >= dw)
+                                || (dir < 0 && prevW > dw + 1e-3f && nextW <= dw)) {
+                            if (!crossed || (dir > 0 ? dw < crossW : dw > crossW)) {
+                                crossW = dw;
+                                crossed = 1;
+                            }
+                        }
+                    }
+                    if (crossed) {
+                        st->curOverhangDeg = clampf((crossW - sFov) * 0.5f, minOverhang, maxOverhang);
+                        st->detentHoldUntilNs = in->nowNs + OVERLAY_DMZONE_DETENT_HOLD_NS;
+                        st->detentHoldWidthDeg = crossW;
+                        st->detentHoldDir = dir;
+                        st->hasLastDetent = 1;
+                        st->lastDetentWidthDeg = crossW;
+                        st->limitHitAxis = DMZONE_AXIS_NONE;
+                        out->hapticEvent = SCREEN_HAPTIC_DETENT;
+                    }
+                    else {
+                        int hitMin = (nextW <= in->layout.minWidthDeg && dir < 0);
+                        int hitMax = (nextW >= in->layout.maxWidthDeg && dir > 0);
+                        float clampedW = clampf(nextW, in->layout.minWidthDeg, in->layout.maxWidthDeg);
+                        st->curOverhangDeg = clampf((clampedW - sFov) * 0.5f, minOverhang, maxOverhang);
+                        if (hitMin || hitMax) {
+                            if (st->limitHitAxis != DMZONE_AXIS_WIDTH || st->limitHitDir != dir) {
+                                st->limitHitAxis = DMZONE_AXIS_WIDTH;
+                                st->limitHitDir = dir;
+                                out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                            }
+                        }
+                        else if (st->limitHitAxis == DMZONE_AXIS_WIDTH) {
+                            st->limitHitAxis = DMZONE_AXIS_NONE;
+                            st->limitHitDir = 0;
+                        }
+                    }
+                }
+            }
+        }
+        else {
+            st->detentHoldUntilNs = 0;
+            if (st->limitHitAxis == DMZONE_AXIS_WIDTH) {
+                st->limitHitAxis = DMZONE_AXIS_NONE;
+                st->limitHitDir = 0;
+            }
+        }
+
+        // 2. Grip on ABOVE/BELOW (disabled during BELOW->ABOVE fallback per A5):
+        //    vertical hand aim motion adjusts gap (cannot cross picture!)
+        if (!st->byTrigger && allowGapRows) {
+            float dElev = in->aimElevDeg - st->startAimElevDeg;
+            if (fabsf(dElev) >= 0.4f) {
+                float sign = in->layout.effectivePos == DANMAKU_POS_ABOVE ? 1.0f : -1.0f;
+                float rawGap = st->startGapDeg + sign * dElev;
+                float snapped = roundf(rawGap * 2.0f) * 0.5f;
+                float clampedGap = clampf(snapped, minGap, maxGap);
+                if (fabsf(clampedGap - st->curGapDeg) >= 0.25f) {
+                    st->curGapDeg = clampedGap;
+                    st->axis = DMZONE_AXIS_GAP;
+                }
+                if ((rawGap < minGap - 0.1f || rawGap > maxGap + 0.1f)) {
+                    int limDir = rawGap < minGap ? -1 : 1;
+                    if (st->limitHitAxis != DMZONE_AXIS_GAP || st->limitHitDir != limDir) {
+                        st->limitHitAxis = DMZONE_AXIS_GAP;
+                        st->limitHitDir = limDir;
+                        if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
+                            out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                        }
+                    }
+                }
+                else if (st->limitHitAxis == DMZONE_AXIS_GAP) {
+                    st->limitHitAxis = DMZONE_AXIS_NONE;
+                    st->limitHitDir = 0;
+                }
+            }
+
+            // 3. Stick Y discrete push adjusts row count (1 row per push, 1..5)
+            float ay = fabsf(in->rStickY);
+            if (ay < SCREEN_STICK_DEADZONE) {
+                st->rowStickLatched = 0;
+            }
+            else if (!st->rowStickLatched && ay > 0.55f && ax < 0.45f) {
+                st->rowStickLatched = 1;
+                int dir = in->rStickY > 0.0f ? 1 : -1;
+                int nextR = st->curRows + dir;
+                if (nextR < OVERLAY_STRIP_MIN_ROWS || nextR > OVERLAY_STRIP_MAX_ROWS) {
+                    if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
+                        out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                    }
+                }
+                else {
+                    st->curRows = nextR;
+                    st->axis = DMZONE_AXIS_ROWS;
+                    if (out->hapticEvent == SCREEN_HAPTIC_NONE) {
+                        out->hapticEvent = SCREEN_HAPTIC_HINT;
+                    }
+                }
+            }
+        }
+    }
+
+    out->active = 1;
+    out->hover = 1;
+    out->claimRay = 1;
+    out->axis = st->axis;
+    out->overhangDeg = st->curOverhangDeg;
+    out->gapDeg = st->curGapDeg;
+    out->rows = st->curRows;
+}
+
+// ---- Slot table, anchor clock, frame pipeline & layer drop ladder ----
+
+void danmakuSlotTableClear(DanmakuSlotTable* t) {
+    if (t == NULL) return;
     memset(t->uploadedGen, 0, sizeof(t->uploadedGen));
 }
 
@@ -389,17 +2006,13 @@ int danmakuSlotTableIsReady(const DanmakuSlotTable* t, int slotIndex, uint32_t g
 }
 
 void danmakuClockReset(DanmakuClockTracker* c) {
-    if (c == NULL) {
-        return;
-    }
+    if (c == NULL) return;
     memset(c, 0, sizeof(*c));
 }
 
 void danmakuClockSetAnchor(DanmakuClockTracker* c, int64_t timelineMs,
                            int64_t anchorMonoNs, int paused, int hardReset) {
-    if (c == NULL) {
-        return;
-    }
+    if (c == NULL) return;
     double anchorSec = timelineMs > 0 ? ((double)timelineMs / 1000.0) : 0.0;
     c->anchorTimelineSec = anchorSec;
     c->anchorMonoNs = anchorMonoNs;
@@ -409,7 +2022,6 @@ void danmakuClockSetAnchor(DanmakuClockTracker* c, int64_t timelineMs,
         c->initialized = 1;
     }
     else if (c->paused) {
-        // Never step backward when transitioning to pause; freeze at max(current, anchor)
         if (anchorSec > c->currentSec) {
             c->currentSec = anchorSec;
         }
@@ -432,23 +2044,17 @@ float danmakuClockSample(DanmakuClockTracker* c, int64_t nowMonoNs, float dtSec)
         elapsedSinceAnchor = (double)(nowMonoNs - c->anchorMonoNs) / 1e9;
     }
     double targetSec = c->anchorTimelineSec + elapsedSinceAnchor;
-    // Compare targetSec at nowMonoNs against the end-of-frame predicted time (currentSec + dt)
-    // so steady-state tracking has err == 0 (rate == 1.00) with zero +1-frame lead bias.
     double predictedSec = c->currentSec + dt;
     double err = targetSec - predictedSec;
 
-    // Large discontinuity (> 0.5 s, e.g. long pause resume or missed reset): snap forward only
     if (err > 0.50) {
         c->currentSec = targetSec;
         return (float)c->currentSec;
     }
     if (err < -0.50) {
-        // Still never regress backward without explicit hardReset (seek/new item)
         return (float)c->currentSec;
     }
 
-    // Smooth monotonic catch-up: rate in [0.85, 1.25] eliminates +/-14 ms snapshot jitter
-    // while strictly guaranteeing currentSec never steps backward.
     double rate = 1.0 + err * 4.0;
     if (rate < 0.85) rate = 0.85;
     if (rate > 1.25) rate = 1.25;
@@ -467,9 +2073,7 @@ static float overlayPhiForBand(const OverlayDepthLayers* d, int band) {
 }
 
 void danmakuPipelineInit(DanmakuFramePipeline* pipe) {
-    if (pipe == NULL) {
-        return;
-    }
+    if (pipe == NULL) return;
     memset(pipe, 0, sizeof(*pipe));
     danmakuSlotTableClear(&pipe->slotTable);
     danmakuClockReset(&pipe->clockTracker);
@@ -488,8 +2092,6 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         return 0;
     }
 
-    // 1. Apply drained atlas clear / upload slot-generation landings FIRST so an incoming
-    //    snapshot referencing those newly uploaded slots draws cleanly on the exact same frame.
     if (uploads != NULL && uploadCount > 0) {
         for (int i = 0; i < uploadCount; i++) {
             if (uploads[i].isClear) {
@@ -502,7 +2104,6 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         }
     }
 
-    // 2. Absorb latest snapshot (when dirty) and update monotonic anchor clock & depth animation.
     if (snapshot != NULL && snapshot->hasSnapshot) {
         float prevFar = pipe->currentDepth.farPhiDeg;
         float prevMid = pipe->currentDepth.midPhiDeg;
@@ -549,7 +2150,6 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         return 0;
     }
 
-    // 3. Sample anchor-driven monotonic clock (zero snapshot jitter)
     float clockSec = danmakuClockSample(&pipe->clockTracker, frameMonoNs, dtSec);
 
     float animT = 1.0f;
@@ -566,10 +2166,10 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         }
     }
 
-    // 4. Pack visible instances — strictly skip any item whose slot generation has not landed!
     int cap = maxOut < DANMAKU_MAX_ITEMS ? maxOut : DANMAKU_MAX_ITEMS;
     int visible = 0;
     int anyParallax = 0;
+    float midPhi = pipe->currentDepth.midPhiDeg;
     for (int i = 0; i < pipe->itemCount && visible < cap; i++) {
         const DanmakuNativeItem* it = &pipe->items[i];
         if (!danmakuSlotTableIsReady(&pipe->slotTable, it->slotIndex, it->slotGen)) {
@@ -608,7 +2208,9 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         if (phi < 0.0f) {
             phi = 0.0f;
         }
-        if (phi > 0.002f) {
+        // Layers are placed at real midDistM (midPhiDeg): need 2 eyes whenever any item
+        // deviates from the mid plane (or when legacy flat placement has phi > 0).
+        if (fabsf(phi - midPhi) > 0.002f) {
             anyParallax = 1;
         }
 
@@ -655,13 +2257,13 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         OVERLAY_SLOT_COG_HOVER,
         OVERLAY_SLOT_COG_BUTTON,
         OVERLAY_SLOT_COG_CLOCK,
+        OVERLAY_SLOT_DANMAKU_SHADOW,
         OVERLAY_SLOT_DANMAKU,
         OVERLAY_SLOT_SUBTITLE
     };
     const int numStages = (int)(sizeof(DROP_ORDER) / sizeof(DROP_ORDER[0]));
     for (int s = 0; s < numStages && kept > limit; s++) {
         int kind = DROP_ORDER[s];
-        // For danmaku, shed all active danmaku eyes together so stereo never splits half-blind
         if (kind == OVERLAY_SLOT_DANMAKU) {
             for (int i = count - 1; i >= 0; i--) {
                 if (keepOut[i] && slotKinds[i] == kind) {
@@ -690,30 +2292,36 @@ static float median3f(float a, float b, float c) {
 }
 
 void subtitleDepthReset(SubtitleDepthTracker* t) {
-    if (t == NULL) {
-        return;
-    }
+    if (t == NULL) return;
     memset(t, 0, sizeof(*t));
 }
 
+// §6.11 & §6.13: Subtitles stay strictly decoupled from danmaku float % — always sitting
+// cleanly at content + 0.10 deg (2D = 0.10 deg, SBS/OU = 0.35 deg, AI-3D = 3-map median + 0.10 deg)
+// clamped by the comfort ceiling at screen distance D.
 float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
                         int stereoActive, int stereoSourceFormat,
                         float measuredSubPhiDeg, uint32_t depthSeq,
                         int floatAuto, int floatAutoOffsetSteps, int floatFixedSteps,
                         float screenDistM, int userFloatChanged, float dtSec,
                         float* outFarPhiDeg, float* outPopOutM) {
+    (void)floatAuto;
+    (void)floatAutoOffsetSteps;
+    (void)floatFixedSteps;
+    (void)userFloatChanged;
+
     float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    float maxPhi = overlayMaxPhiAtDistDeg(d);
     float rawContent = overlayResolveContentPhi(stereoActive, stereoSourceFormat, measuredSubPhiDeg);
 
     if (t == NULL) {
-        OverlayDepthLayers dl;
-        overlayComputeDepthLayers(rawContent, floatAuto, floatAutoOffsetSteps, floatFixedSteps,
-                                  0.0f, d, &dl);
-        float pop = d - dl.farDistM;
+        float farPhi = clampf(rawContent + SUBTITLE_AUTO_MARGIN_PHI_DEG, 0.0f, maxPhi);
+        float farDist = overlayDisparityToDistM(farPhi, d);
+        float pop = d - farDist;
         if (pop < 0.0f) pop = 0.0f;
-        if (outFarPhiDeg != NULL) *outFarPhiDeg = dl.farPhiDeg;
+        if (outFarPhiDeg != NULL) *outFarPhiDeg = farPhi;
         if (outPopOutM != NULL) *outPopOutM = pop;
-        return dl.farDistM;
+        return farDist;
     }
 
     int isNewCue = !t->initialized || cueId != t->lastCueId;
@@ -728,22 +2336,15 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
         t->animAllowRetreat = 0;
         t->animElapsedS = 0.0f;
         if (isAi3d) {
-            // T8-S3: hold content depth at 0.0 on the first AI-3D depth map, then advance
-            // monotonically via min(s0, s1) on map #2 and median(s0, s1, s2) on map #3.
-            // Because 0 <= min(a, b) <= median(a, b, c) for all a, b, c >= 0, a single-map
-            // outlier NEVER causes a backward depth hop!
             t->sampleCount = 1;
             t->latchedContentPhiDeg = 0.0f;
         }
         else {
-            // 2D (0.0) and native SBS/OU (fixed 0.25 deg) have no per-frame depth noise.
             t->sampleCount = 3;
             t->latchedContentPhiDeg = rawContent;
         }
     }
     else if (t->sampleCount < 3) {
-        // S3: only sample the 3-depth-map median when a NEW depth map arrives (depthSeq changed),
-        // never duplicating a stale value across 90 Hz render frames.
         if (hasFreshDepth) {
             t->lastDepthSeq = depthSeq;
             t->samples[t->sampleCount++] = rawContent;
@@ -754,7 +2355,6 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
                 }
             }
             else {
-                // §6.11: lock cue's baseline content depth to median of first 3 distinct depth maps
                 float m3 = median3f(t->samples[0], t->samples[1], t->samples[2]);
                 if (m3 > t->latchedContentPhiDeg) {
                     t->latchedContentPhiDeg = m3;
@@ -764,52 +2364,32 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
     }
     else if (hasFreshDepth) {
         t->lastDepthSeq = depthSeq;
-        // §6.11: during the remainder of a cue's display lifetime, ONLY advance forward
-        // (larger disparity / closer to viewer), NEVER retreat backward.
         if (rawContent > t->latchedContentPhiDeg) {
             t->latchedContentPhiDeg = rawContent;
         }
     }
 
-    OverlayDepthLayers dl;
-    overlayComputeDepthLayers(t->latchedContentPhiDeg, floatAuto, floatAutoOffsetSteps,
-                              floatFixedSteps, 0.0f, d, &dl);
-    float targetFarPhi = dl.farPhiDeg;
+    float targetFarPhi = clampf(t->latchedContentPhiDeg + SUBTITLE_AUTO_MARGIN_PHI_DEG, 0.0f, maxPhi);
 
     if (isNewCue) {
         t->currentFarPhiDeg = targetFarPhi;
     }
-    else if (userFloatChanged) {
-        // §6.10/§6.11: smooth 200 ms depth transition when user adjusts Float
-        t->animFromPhiDeg = t->currentFarPhiDeg;
-        t->animToPhiDeg = targetFarPhi;
-        t->animActive = 1;
-        t->animAllowRetreat = 1;
-        t->animElapsedS = 0.0f;
-    }
-    else {
-        // S3/T8: all forward content moves (both during 3-map ramp-in and after settling)
-        // ease smoothly forward over ~200 ms with zero backward depth hops!
-        if (targetFarPhi > t->currentFarPhiDeg + 1e-4f) {
-            if (!t->animActive || targetFarPhi > t->animToPhiDeg + 1e-4f) {
-                t->animFromPhiDeg = t->currentFarPhiDeg;
-                t->animToPhiDeg = targetFarPhi;
-                t->animActive = 1;
-                t->animAllowRetreat = 0;
-                t->animElapsedS = 0.0f;
-            }
+    else if (targetFarPhi > t->currentFarPhiDeg + 1e-4f) {
+        if (!t->animActive || targetFarPhi > t->animToPhiDeg + 1e-4f) {
+            t->animFromPhiDeg = t->currentFarPhiDeg;
+            t->animToPhiDeg = targetFarPhi;
+            t->animActive = 1;
+            t->animAllowRetreat = 0;
+            t->animElapsedS = 0.0f;
         }
     }
 
     if (!isNewCue && t->animActive) {
-        if (t->animAllowRetreat) {
+        if (targetFarPhi > t->animToPhiDeg) {
             t->animToPhiDeg = targetFarPhi;
         }
-        else if (targetFarPhi > t->animToPhiDeg) {
-            t->animToPhiDeg = targetFarPhi;
-        }
-        if (t->animToPhiDeg > dl.maxPhiDeg) {
-            t->animToPhiDeg = dl.maxPhiDeg;
+        if (t->animToPhiDeg > maxPhi) {
+            t->animToPhiDeg = maxPhi;
         }
         t->animElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
         if (t->animElapsedS >= OVERLAY_DEPTH_ANIM_S) {
@@ -828,8 +2408,8 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
     if (t->currentFarPhiDeg < 0.0f) {
         t->currentFarPhiDeg = 0.0f;
     }
-    if (t->currentFarPhiDeg > dl.maxPhiDeg) {
-        t->currentFarPhiDeg = dl.maxPhiDeg;
+    if (t->currentFarPhiDeg > maxPhi) {
+        t->currentFarPhiDeg = maxPhi;
     }
 
     float farDistM = overlayDisparityToDistM(t->currentFarPhiDeg, d);
@@ -843,9 +2423,7 @@ float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
 }
 
 void subtitleAvoidanceReset(SubtitleAvoidanceState* s) {
-    if (s == NULL) {
-        return;
-    }
+    if (s == NULL) return;
     memset(s, 0, sizeof(*s));
 }
 
@@ -872,8 +2450,6 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
         maxEffPos = 0.0f;
     }
 
-    // S4: stabilise screen-bottom elevation with a 2.5 deg deadband + 1.0 deg floor-clamp
-    // hysteresis + 200 ms ease so normal head movement causes zero vertical drift on screen.
     float stableScreenBotElev = rawScreenBotElev;
     float floorLiftDeg = 0.0f;
     if (avoid != NULL) {
@@ -958,8 +2534,6 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
         baseBotElev = maxBotElev;
     }
 
-    // T8-S4: shift occluder bounds into the exact same stabilised elevation frame as baseBotElev
-    // so head bob within the 2.5 deg deadband produces 0.000 deg mismatch in palette avoidance.
     float deltaElev = rawScreenBotElev - stableScreenBotElev;
     float occTopStable = occluderTopElevDeg - deltaElev;
     float occBotStable = occluderBotElevDeg - deltaElev;
@@ -973,7 +2547,6 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
                              && occBotStable < baseBotElev + boxH) ? 1 : 0;
             }
             else {
-                // 1 deg hysteresis band before dropping back down (§6.11)
                 wantAvoid = (occTopStable > baseBotElev - SUBTITLE_AVOID_HYST_DEG
                              && occBotStable < baseBotElev + avoid->currentLiftDeg
                                                + boxH + SUBTITLE_AVOID_HYST_DEG) ? 1 : 0;

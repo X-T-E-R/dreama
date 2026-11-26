@@ -1,0 +1,7 @@
+# Shared A2 golden expected table for C (test_overlay.c) and Kotlin (DanmakuEngineAndFetcherTest.kt).
+# Columns: pos,S,V,area,font,reqOvh,reqGap,reqRows,expEffPos,expTop,expBot,expTracks,expWidth,expClampMask
+# pos/expEffPos: 0=CROSS, 1=ABOVE, 2=BELOW, 3=INSIDE; area: 0=FULL, 1=HALF, 2=QUARTER
+0,50.0,28.125,1,1.4,10.0,1.0,3,0,14.0625,0.0,7,70.0,0
+0,50.0,28.125,0,1.4,10.0,1.0,3,0,14.0625,-7.5625,11,70.0,0
+1,50.0,28.125,1,1.4,4.0,1.0,3,1,21.0225,15.0625,3,58.0,0
+2,50.0,28.125,1,1.4,4.0,1.0,3,2,-15.0625,-21.0225,3,58.0,0

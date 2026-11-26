@@ -1,5 +1,11 @@
 package com.limelight.binding.video;
 
+import android.content.Context;
+
+import com.limelight.R;
+
+import java.util.Locale;
+
 import static com.limelight.binding.video.XrShared.*;
 
 /**
@@ -268,5 +274,144 @@ public final class ScreenReadout {
         if (hasPointer) count += 2;
         if (hasController) count += 1;
         return count;
+    }
+
+    /** Formats §6.13 direct danmaku-zone drag readout strings from Android string resources (B9c). */
+    public static String formatDanmakuZoneReadout(Context ctx, int axis, int totalW,
+                                                  int gapTenths, int rows, int effPos,
+                                                  int areaOrd, int clampMask) {
+        int clampedRows = Math.max(1, Math.min(5, rows));
+        float gapDeg = gapTenths / 10.0f;
+        if (axis == DMZONE_AXIS_GAP) {
+            if (gapDeg < -0.05f) {
+                return ctx.getString(R.string.vr_dmzone_readout_gap_overlap,
+                        String.format(Locale.US, "%.1f", Math.abs(gapDeg)), totalW, clampedRows);
+            }
+            String gapStr = Math.abs(gapDeg) < 0.05f
+                    ? "0.0" : String.format(Locale.US, "%.1f", gapDeg);
+            return ctx.getString(R.string.vr_dmzone_readout_gap, gapStr, totalW, clampedRows);
+        }
+        if (axis == DMZONE_AXIS_ROWS) {
+            if (gapDeg < -0.05f) {
+                return ctx.getString(R.string.vr_dmzone_readout_rows_overlap,
+                        clampedRows, totalW, String.format(Locale.US, "%.1f", Math.abs(gapDeg)));
+            }
+            String gapStr = Math.abs(gapDeg) < 0.05f
+                    ? "0.0" : String.format(Locale.US, "%.1f", gapDeg);
+            return ctx.getString(R.string.vr_dmzone_readout_rows, clampedRows, totalW, gapStr);
+        }
+        String posLabel;
+        if (effPos == DANMAKU_POS_ABOVE) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_above);
+        } else if (effPos == DANMAKU_POS_BELOW) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_below);
+        } else if (effPos == DANMAKU_POS_INSIDE) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_inside);
+        } else {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_cross);
+        }
+        String clampWhy = (clampMask & DANMAKU_CLAMP_NO_CYL) != 0
+                ? ctx.getString(R.string.vr_palette_dm_clamp_no_cyl)
+                : ((clampMask & DANMAKU_CLAMP_ROOM_WIDTH) != 0
+                        ? ctx.getString(R.string.vr_palette_dm_clamp_room) : null);
+        if (effPos == DANMAKU_POS_CROSS || effPos == DANMAKU_POS_INSIDE) {
+            int areaRes = areaOrd == 0 ? R.string.vr_palette_area_full
+                    : (areaOrd == 2 ? R.string.vr_palette_area_quarter : R.string.vr_palette_area_half);
+            String areaLabel = ctx.getString(areaRes);
+            return clampWhy != null
+                    ? ctx.getString(R.string.vr_dmzone_readout_width_cross_clamped,
+                            totalW, posLabel, areaLabel, clampWhy)
+                    : ctx.getString(R.string.vr_dmzone_readout_width_cross,
+                            totalW, posLabel, areaLabel);
+        }
+        return clampWhy != null
+                ? ctx.getString(R.string.vr_dmzone_readout_width_strip_clamped,
+                        totalW, posLabel, clampedRows, clampWhy)
+                : ctx.getString(R.string.vr_dmzone_readout_width_strip,
+                        totalW, posLabel, clampedRows);
+    }
+
+    /** S5: Pure readout bar geometry driven directly by native lastLayout drawn width & min/max. */
+    public static final class DanmakuZoneReadoutBar {
+        public final int displayWidthDeg;
+        public final float progress;
+        public final float[] ticks;
+        public final String[] tickLabels;
+
+        public DanmakuZoneReadoutBar(int displayWidthDeg, float progress,
+                                     float[] ticks, String[] tickLabels) {
+            this.displayWidthDeg = displayWidthDeg;
+            this.progress = progress;
+            this.ticks = ticks;
+            this.tickLabels = tickLabels;
+        }
+    }
+
+    public static DanmakuZoneReadoutBar computeDanmakuZoneReadoutBar(
+            int axis, float effWidthDeg, float minWidthDeg, float maxWidthDeg,
+            float screenFovDeg, int gapTenths, int rows, int effPos) {
+        int displayW = Math.round(effWidthDeg);
+        if (axis == DMZONE_AXIS_GAP) {
+            float gapDeg = gapTenths / 10.0f;
+            float minG = effPos == DANMAKU_POS_BELOW ? 0.5f : -3.0f;
+            float progress = Math.max(0.0f, Math.min(1.0f, (gapDeg - minG) / (6.0f - minG)));
+            float[] ticks = effPos == DANMAKU_POS_BELOW
+                    ? new float[] { 0.5f / 5.5f }
+                    : new float[] { 3.0f / 9.0f, 4.0f / 9.0f };
+            String[] tickLabels = effPos == DANMAKU_POS_BELOW
+                    ? new String[] { "+1°" }
+                    : new String[] { "0°", "+1°" };
+            return new DanmakuZoneReadoutBar(displayW, progress, ticks, tickLabels);
+        }
+        if (axis == DMZONE_AXIS_ROWS) {
+            int clampedRows = Math.max(1, Math.min(5, rows));
+            float progress = (clampedRows - 1) / 4.0f;
+            return new DanmakuZoneReadoutBar(
+                    displayW, progress,
+                    new float[] { 0.0f, 0.5f, 1.0f },
+                    new String[] { "1", "3", "5" });
+        }
+        float minW = minWidthDeg;
+        float maxW = Math.max(minW, maxWidthDeg);
+        float span = maxW - minW;
+        float progress = span > 0.05f
+                ? Math.max(0.0f, Math.min(1.0f, (effWidthDeg - minW) / span))
+                : 1.0f;
+        if (span <= 0.5f) {
+            return new DanmakuZoneReadoutBar(
+                    displayW, progress,
+                    new float[] { 0.0f },
+                    new String[] { Math.round(maxW) + "°" });
+        }
+        // T4 (ux-spec L1459): CROSS ticks are S+8 / S+20 / max only; S+40 applies to ABOVE / BELOW only.
+        float[] posBuf = new float[3];
+        String[] lblBuf = new String[3];
+        int n = 0;
+        posBuf[n] = 0.0f;
+        lblBuf[n] = Math.round(minW) + "°";
+        n++;
+        if (effPos == DANMAKU_POS_CROSS) {
+            float w20 = screenFovDeg + 20.0f;
+            if (w20 > minW + 0.5f && w20 < maxW - 0.5f) {
+                posBuf[n] = (w20 - minW) / span;
+                lblBuf[n] = Math.round(w20) + "°";
+                n++;
+            }
+        } else {
+            float w40 = screenFovDeg + 40.0f;
+            if (w40 > minW + 0.5f && w40 < maxW - 0.5f) {
+                posBuf[n] = (w40 - minW) / span;
+                lblBuf[n] = Math.round(w40) + "°";
+                n++;
+            }
+        }
+        posBuf[n] = 1.0f;
+        lblBuf[n] = Math.round(maxW) + "°";
+        n++;
+        float[] ticks = new float[n];
+        String[] tickLabels = new String[n];
+        System.arraycopy(posBuf, 0, ticks, 0, n);
+        System.arraycopy(lblBuf, 0, tickLabels, 0, n);
+        return new DanmakuZoneReadoutBar(displayW, progress, ticks, tickLabels);
     }
 }

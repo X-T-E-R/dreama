@@ -141,7 +141,9 @@ static void collectModelTimer(XrCtx* ctx) {
 // are synced here.
 void updateControllerModels(XrCtx* ctx) {
     int shown[HAND_COUNT] = { 0, 0 };
-    int live = ctx->modelOn && ctx->modelReady && !ctx->modelPassFailed && ctx->inputReady
+    int wantModels = ctx->modelOn
+            || (ctx->localMedia && paletteShouldShowControllers(&ctx->palette, &ctx->palettePose));
+    int live = wantModels && ctx->modelReady && !ctx->modelPassFailed && ctx->inputReady
             && ctx->gripAction != XR_NULL_HANDLE && !ctx->passthrough && ctx->shouldRender
             && ctx->sessionState == XR_SESSION_STATE_FOCUSED
             && ctx->splash.phase == SPLASH_GONE;

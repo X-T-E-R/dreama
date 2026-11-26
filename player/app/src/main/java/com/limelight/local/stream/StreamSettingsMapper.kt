@@ -353,6 +353,10 @@ data class Depth3dSettingsSnapshot(
     ),
     val triggerScreenAdjust: Boolean = PreferenceConfiguration.DEFAULT_VR_TRIGGER_SCREEN_ADJUST,
     val paletteHand: PaletteHand = PaletteHand.LEFT,
+    val paletteRaiseToShow: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_RAISE_TO_SHOW,
+    val debugPalettePoke: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_DEBUG_POKE,
+    val debugPaletteHandRaise: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_DEBUG_HAND_RAISE,
+    val debugPaletteHandPoke: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_DEBUG_HAND_POKE,
     val cylinderSupported: Boolean = true,
     val curvatureDisabledReason: CurvatureDisabledReason? = null,
 ) {
@@ -400,6 +404,10 @@ object StreamSettingsMapper {
     const val KEY_CURVATURE = PreferenceConfiguration.VR_CURVATURE_PREF_STRING
     const val KEY_TRIGGER_SCREEN_ADJUST = PreferenceConfiguration.VR_TRIGGER_SCREEN_ADJUST_PREF_STRING
     const val KEY_PALETTE_HAND_RIGHT = PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING
+    const val KEY_PALETTE_RAISE_TO_SHOW = PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING
+    const val KEY_PALETTE_DEBUG_POKE = PreferenceConfiguration.VR_PALETTE_DEBUG_POKE_PREF_STRING
+    const val KEY_PALETTE_DEBUG_HAND_RAISE = PreferenceConfiguration.VR_PALETTE_DEBUG_HAND_RAISE_PREF_STRING
+    const val KEY_PALETTE_DEBUG_HAND_POKE = PreferenceConfiguration.VR_PALETTE_DEBUG_HAND_POKE_PREF_STRING
     const val KEY_CYLINDER_SUPPORTED = PreferenceConfiguration.VR_CYLINDER_SUPPORTED_PREF_STRING
     const val KEY_ENV_ID = PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING
     const val KEY_PASSTHROUGH = PreferenceConfiguration.VR_PASSTHROUGH_PREF_STRING
@@ -549,6 +557,10 @@ object StreamSettingsMapper {
             screenDiagonalInches = diagInches,
             triggerScreenAdjust = cfg.vrTriggerScreenAdjust,
             paletteHand = if (cfg.vrPaletteOnRightHand) PaletteHand.RIGHT else PaletteHand.LEFT,
+            paletteRaiseToShow = cfg.vrPaletteRaiseToShow,
+            debugPalettePoke = cfg.vrPaletteDebugPoke,
+            debugPaletteHandRaise = cfg.vrPaletteDebugHandRaise,
+            debugPaletteHandPoke = cfg.vrPaletteDebugHandPoke,
             cylinderSupported = cylinderSupported,
             curvatureDisabledReason = curvatureDisabledReason,
         )
@@ -731,6 +743,26 @@ object StreamSettingsMapper {
     /** Setting: "调色板挂在 左手 / 右手" (§3.8, §6.3). */
     fun setPaletteHand(store: PrefsStore, hand: PaletteHand) {
         store.putBoolean(KEY_PALETTE_HAND_RIGHT, hand == PaletteHand.RIGHT)
+    }
+
+    /** Setting: "抬手显示调色板" (§6.3, default ON, synced with long-press ≡). */
+    fun setPaletteRaiseToShow(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(KEY_PALETTE_RAISE_TO_SHOW, enabled)
+    }
+
+    /** Debug-only setting: controller poke interaction on hand palette (§6.3, default OFF). */
+    fun setDebugPalettePoke(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(KEY_PALETTE_DEBUG_POKE, enabled)
+    }
+
+    /** Debug-only setting: hand-tracking palm-up raise-to-show (default OFF, P1). */
+    fun setDebugPaletteHandRaise(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(KEY_PALETTE_DEBUG_HAND_RAISE, enabled)
+    }
+
+    /** Debug-only setting: hand-tracking index-finger poke (default OFF, P2). */
+    fun setDebugPaletteHandPoke(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(KEY_PALETTE_DEBUG_HAND_POKE, enabled)
     }
 
     fun setEnvironment(store: PrefsStore, preset: VrEnvironmentPreset) {

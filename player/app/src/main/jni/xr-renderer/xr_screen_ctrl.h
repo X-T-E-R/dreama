@@ -76,6 +76,8 @@
 #define SCREEN_SEEK_FAST_HOLD_NS  1000000000LL
 #define SCREEN_SEEK_REPEAT_NS     400000000LL
 #define SCREEN_B_EXIT_WINDOW_NS   2000000000LL
+// Left menu (≡) long-press threshold for toggling raise-to-show (§6.3, §6.4: 0.8 s)
+#define SCREEN_MENU_LONG_PRESS_NS 800000000LL
 
 // Palette row continuous stick repeat (§6.3, §6.5, 待头显验证): 400 ms delay -> 8 Hz (125 ms)
 #define SCREEN_PALETTE_REPEAT_DELAY_NS    400000000LL
@@ -219,6 +221,8 @@ typedef struct {
     int prevB;
     int prevY;
     int prevMenu;
+    int64_t menuDownNs;
+    int menuLongFired;
     int prevRStickClick;
 
     int trigState;
@@ -278,6 +282,7 @@ typedef struct {
     int bAction;
     int yToggleDanmaku;
     int menuTogglePalette;
+    int menuLongPress;
     int clickControl;
     int paletteRowStep;
     int paletteRowReset;
@@ -317,6 +322,8 @@ float screenDistNorm(float distM);
 
 // Distance from viewer reference point to screen centre (fallback SCREEN_DIST_DEFAULT_M)
 float screenDistanceFrom(XrPosef screenPose, Vec3 refPos);
+// T1: Canonical placed distance from the reference origin at eye height (0, 0, 0), ignoring head lean
+float screenPlacedDistanceFromOrigin(XrPosef screenPose);
 
 // Continuous curvature radius R = D / c (0 when flat, c <= SCREEN_CURVE_EPS)
 float screenCurvatureRadius(float distM, float curve);
@@ -368,19 +375,47 @@ int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
                           int cylinderSupported, int* outMigrated);
 
 // Coaxial curved strip geometry for bottom-aligned overlays (transport bar)
+float screenClampTransportYieldVFrac(float yieldVFrac);
 int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
                       float screenRadius, float marginFrac, float texAspect,
                       float proudM, CurvedStrip* out);
+int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
+                             float screenRadius, float marginFrac, float texAspect,
+                             float proudM, float yieldVFrac, CurvedStrip* out);
 
 // Chord sagitta offset so a flat overlay sits cleanly in front of curved edges
 float screenCurvedChordZ(float radius, float halfAngle);
 
-// Shared hit test matching TransportBar.java bounds
+// Shared hit test matching TransportBar.java bounds (optional downward yield for BELOW danmaku)
 int screenTransportBarHit(float u, float v, float videoAspect);
+int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac);
 
 // Grip-on-screen sphere drag preserving distance from headPos and facing viewer
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
+
+// Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
+// facing viewer while keeping grabPitch/grabRoll) AND refreshes screenPlacedDistM from the
+// canonical reference origin (0, 0, 0) so head lean never perturbs placed distance.
+void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                        Vec3 carry, float grabScale, Vec3 headPos,
+                        float grabPitch, float grabRoll,
+                        XrPosef* ioScreenPose, float* ioPlacedDistM);
+void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
+
+// Screen-adjust rollback snapshot shared by B-undo and focus-loss releaseInput (M2)
+typedef struct {
+    int valid;
+    XrPosef pose;
+    float width;
+    float radius;
+    float placedDistM;
+} ScreenAdjustSnapshot;
+
+void screenAdjustSnapshotCapture(ScreenAdjustSnapshot* snap, XrPosef pose,
+                                 float width, float radius, float placedDistM);
+int screenAdjustSnapshotRestore(ScreenAdjustSnapshot* snap, XrPosef* outPose,
+                                float* outWidth, float* outRadius, float* outPlacedDistM);
 
 // ---- Shared xr_layers.c visibility predicates & §6.5 layer budget ----
 
@@ -404,6 +439,10 @@ int screenClassifyLocalTarget(int modalOpen, int hoverKind, int transportVisible
 int screenClassifyLocalTargetWithPalette(int modalOpen, int hoverKind, int paletteRowAdjustable,
                                          int transportVisible, float hitU, float hitV,
                                          float videoAspect);
+int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
+                                                int paletteRowAdjustable,
+                                                int transportVisible, float hitU, float hitV,
+                                                float videoAspect, float yieldVFrac);
 int screenShouldSuppressLeft(const ScreenInputState* st, int externalGrabActive);
 int screenAllowExternalGrab(int grabMode, const ScreenInputState* st);
 int screenIsExternalGrabBusy(int grabMode);

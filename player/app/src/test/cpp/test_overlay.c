@@ -37,34 +37,35 @@ static void testDisparityDistanceTableAndCeilings(void) {
     // phi = 1.00 deg -> ~136 cm in front -> d ~ 1.64 m
     CHECK_NEAR(overlayDisparityToDistM(1.00f, 3.0f), 1.64f, 0.03f);
 
-    // At D = 2 m: 1.60 m minimum distance caps phi around 0.45 deg
+    // §6.13 updated ceilings: min eye distance 1.50 m, max angular disparity 1.5 deg.
+    // At D = 2 m: 1.50 m minimum distance caps phi around 0.6016 deg
     float max2m = overlayMaxPhiAtDistDeg(2.0f);
-    CHECK_NEAR(max2m, 0.45f, 0.02f);
-    CHECK_NEAR(overlayDisparityToDistM(max2m, 2.0f), 1.60f, 0.01f);
+    CHECK_NEAR(max2m, 0.6016f, 0.02f);
+    CHECK_NEAR(overlayDisparityToDistM(max2m, 2.0f), 1.50f, 0.01f);
 
-    // At D = 3 m and D = 5 m: 1.0 deg angular cap dominates (>= 1.60 m)
-    CHECK_NEAR(overlayMaxPhiAtDistDeg(3.0f), 1.0f, 1e-4f);
-    CHECK_NEAR(overlayMaxPhiAtDistDeg(5.0f), 1.0f, 1e-4f);
-    CHECK(overlayDisparityToDistM(1.0f, 3.0f) >= 1.60f);
-    CHECK(overlayDisparityToDistM(1.0f, 5.0f) >= 1.60f);
+    // At D = 3 m: 1.50 m distance caps phi at ~1.2032 deg; at D = 5 m: 1.5 deg angular cap dominates
+    CHECK_NEAR(overlayMaxPhiAtDistDeg(3.0f), 1.2032f, 0.02f);
+    CHECK_NEAR(overlayMaxPhiAtDistDeg(5.0f), 1.5f, 1e-4f);
+    CHECK(overlayDisparityToDistM(overlayMaxPhiAtDistDeg(3.0f), 3.0f) >= 1.50f - 1e-3f);
+    CHECK(overlayDisparityToDistM(1.5f, 5.0f) >= 1.50f);
 
-    // Worked example from §6.10: D = 3 m, content = 0.20 deg, auto k = 0, medium delta = 0.30 deg
-    // far = 0.30 deg (~2.40 m), mid = 0.45 deg (~2.18 m), near = 0.60 deg (~2.00 m)
+    // Legacy degree-step helper now uses +0.15 deg auto margin (§6.13):
+    // D = 3 m, content = 0.20 deg, auto k = 0, medium delta = 0.30 deg -> far=0.35, mid=0.50, near=0.65
     OverlayDepthLayers dl;
     overlayComputeDepthLayers(0.20f, 1, 0, 0, 0.30f, 3.0f, &dl);
-    CHECK_NEAR(dl.farPhiDeg, 0.30f, 1e-4f);
-    CHECK_NEAR(dl.midPhiDeg, 0.45f, 1e-4f);
-    CHECK_NEAR(dl.nearPhiDeg, 0.60f, 1e-4f);
-    CHECK_NEAR(dl.farDistM, 2.40f, 0.03f);
-    CHECK_NEAR(dl.midDistM, 2.18f, 0.03f);
-    CHECK_NEAR(dl.nearDistM, 2.00f, 0.03f);
+    CHECK_NEAR(dl.farPhiDeg, 0.35f, 1e-4f);
+    CHECK_NEAR(dl.midPhiDeg, 0.50f, 1e-4f);
+    CHECK_NEAR(dl.nearPhiDeg, 0.65f, 1e-4f);
+    CHECK_NEAR(dl.farDistM, 2.324f, 0.03f);
+    CHECK_NEAR(dl.midDistM, 2.119f, 0.03f);
+    CHECK_NEAR(dl.nearDistM, 1.948f, 0.03f);
 
-    // Ceiling compression order: at D = 2 m (maxPhi ~ 0.45 deg), content = 0.20 deg -> far = 0.30 deg,
-    // requested delta = 0.30 deg exceeds 0.45 deg -> delta is compressed to ~0.15 deg while far stays 0.30!
+    // Ceiling compression order: at D = 2 m (maxPhi ~ 0.6016 deg), content = 0.20 deg -> far = 0.35 deg,
+    // requested delta = 0.30 deg exceeds 0.6016 deg -> delta compresses to ~0.25 deg while far stays 0.35!
     overlayComputeDepthLayers(0.20f, 1, 0, 0, 0.30f, 2.0f, &dl);
-    CHECK_NEAR(dl.farPhiDeg, 0.30f, 1e-4f);
+    CHECK_NEAR(dl.farPhiDeg, 0.35f, 1e-4f);
     CHECK_NEAR(dl.nearPhiDeg, max2m, 1e-3f);
-    CHECK(dl.appliedDeltaDeg < 0.20f && dl.appliedDeltaDeg > 0.10f);
+    CHECK(dl.appliedDeltaDeg < 0.27f && dl.appliedDeltaDeg > 0.23f);
     CHECK(dl.nearDistM >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
 
     // Extreme case: farRaw itself exceeds ceiling -> delta becomes 0 and far clamps to maxPhi
@@ -424,18 +425,21 @@ static void testDanmakuPipelineUploadBeforeSnapshotAndGenGating(void) {
     CHECK_NEAR(out[0].uv[0], 0.11f, 1e-5f); // item A landed on same frame; item B skipped!
 
     // Frame 2: slot 3 is reused in snapshot with gen=2 BEFORE gen=2 uploads, while item B
-    // (slot=4, gen=1) finally lands. Reused slot 3 gen=2 MUST be skipped (never draws stale gen=1!),
-    // while item B now draws cleanly!
+    // (slot=4, gen=1) finally lands. With flat depth (midPhi == item.phi == 0), anyParallax == 0.
+    // Reused slot 3 gen=2 MUST be skipped (never draws stale gen=1!), while item B draws cleanly!
     DanmakuUploadSlotEvent up2[1] = { { 0, 4, 1 } };
     DanmakuNativeItem items2[2] = {
         makeTestDanmakuItem(3, 2, 0.33f, 5.0f, 0.0f),
         makeTestDanmakuItem(4, 1, 0.22f, 5.0f, 0.0f)
     };
+    OverlayDepthLayers flatDepth;
+    overlayComputeDepthLayersPct(0.0f, 0, 0.0f, 0.0f, 3.0f, DANMAKU_POS_CROSS, 0, &flatDepth);
     DanmakuSnapshotInput snap2 = snap1;
     snap2.clockReset = 0;
     snap2.anchorTimelineMs = 5011;
     snap2.anchorMonoNs = t0Ns + 11111111LL;
     snap2.items = items2;
+    snap2.nextDepth = flatDepth;
 
     int vis2 = danmakuPipelineStepFrame(&pipe, up2, 1, &snap2, t0Ns + 11111111LL, 0.0111f,
                                         out, DANMAKU_MAX_ITEMS, &anyParallax);
@@ -561,8 +565,8 @@ static void testSubtitleDepthTrackerMedianForwardOnlyAndCeilings(void) {
     SubtitleDepthTracker tr;
     subtitleDepthReset(&tr);
 
-    // 1. 2D mode: content = 0 -> floatAuto=1,k=0 sits at 0.10 deg (~23 cm in front, §6.10 table);
-    // floatAuto=0,k=0 (贴屏) sits flat on screen (phi = 0, popOut = 0).
+    // 1. §6.13 decoupling: subtitles ALWAYS sit at content + 0.10 deg regardless of danmaku float settings.
+    // In 2D mode (content = 0), both floatAuto=1 and floatAuto=0 keep subtitle at 0.10 deg (~2.77 m)!
     float phi = -1.0f, pop = -1.0f;
     float dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 1u, 1, 0, 0,
                                    3.0f, 0, 0.016f, &phi, &pop);
@@ -573,9 +577,9 @@ static void testSubtitleDepthTrackerMedianForwardOnlyAndCeilings(void) {
     subtitleDepthReset(&tr);
     dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 1u, 0, 0, 0,
                              3.0f, 0, 0.016f, &phi, &pop);
-    CHECK_NEAR(phi, 0.0f, 1e-4f);
-    CHECK_NEAR(dist, 3.0f, 1e-4f);
-    CHECK_NEAR(pop, 0.0f, 1e-4f);
+    CHECK_NEAR(phi, 0.10f, 1e-4f);
+    CHECK_NEAR(dist, 2.77f, 0.02f);
+    CHECK_NEAR(pop, 0.23f, 0.02f);
 
     // 2. AI-3D mode cue #1 (T8-S3): 3 distinct depth maps reject single-map 0.80 deg outlier
     // WITH ZERO BACKWARD DEPTH HOP across all 3 permutations of {0.80, 0.20, 0.20} and {0.10, 0.50, 0.30}!
@@ -639,14 +643,15 @@ static void testSubtitleDepthTrackerMedianForwardOnlyAndCeilings(void) {
     subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
     CHECK_NEAR(phi, 0.35f, 1e-3f);
 
-    // 6. User drags Float slider (userFloatChanged=1 starts 200 ms ease, subsequent frames step it!)
+    // 6. §6.13 decoupling: changing danmaku float slider (+6) MUST NOT move subtitles!
+    // Subtitle remains locked at content (0.25) + 0.10 = 0.35 deg.
     subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 6, 0, 3.0f, 1, 0.011f, &phi, &pop);
     subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 6, 0, 3.0f, 0, 0.05f, &phi, &pop);
-    CHECK(phi > 0.36f && phi < 0.64f); // mid-ease
+    CHECK_NEAR(phi, 0.35f, 1e-3f);
     subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 6, 0, 3.0f, 0, 0.25f, &phi, &pop);
-    CHECK_NEAR(phi, 0.65f, 1e-3f);     // settled at target
+    CHECK_NEAR(phi, 0.35f, 1e-3f);
 
-    // 7. Comfort ceilings hold across 2 m / 3 m / 5 m even under extreme disparity (3 maps) + Float +6
+    // 7. Comfort ceilings hold across 2 m / 3 m / 5 m even under extreme disparity (3 maps)
     float distances[3] = { 2.0f, 3.0f, 5.0f };
     for (int i = 0; i < 3; i++) {
         subtitleDepthReset(&tr);
@@ -654,7 +659,7 @@ static void testSubtitleDepthTrackerMedianForwardOnlyAndCeilings(void) {
         subtitleDepthStep(&tr, 10 + i, 1, STEREO_SRC_AUTO, 0.95f, 2u, 1, 6, 0, distances[i], 0, 0.011f, &phi, &pop);
         dist = subtitleDepthStep(&tr, 10 + i, 1, STEREO_SRC_AUTO, 0.95f, 3u, 1, 6, 0,
                                  distances[i], 0, 0.25f, &phi, &pop);
-        CHECK(phi <= 1.0f + 1e-4f);
+        CHECK(phi <= OVERLAY_MAX_NEAR_PHI_DEG + 1e-4f);
         CHECK(phi <= overlayMaxPhiAtDistDeg(distances[i]) + 1e-4f);
         CHECK(dist >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
         CHECK(pop >= 0.0f && pop <= distances[i] - OVERLAY_MIN_EYE_DIST_M + 1e-3f);
@@ -813,6 +818,1176 @@ static void testSubtitlePlacementAndPinnedPaletteAvoidance(void) {
     CHECK_NEAR(effPos, 2.0f, 1e-3f);
 }
 
+static void testG5aPercentageDepthModelAndThreeStepClamp(void) {
+    OverlayDepthLayers dl;
+
+    // 1. Default 3 m screen, f = 35%, s = 10% (medium spread), 2D content (0 deg):
+    //    far = 25% -> 2.25 m, mid = 35% -> 1.95 m, near = 45% -> 1.65 m (all inside 1.50 m & 1.5 deg!)
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, 3.0f, DANMAKU_POS_CROSS, 0, &dl);
+    CHECK_NEAR(dl.farPct, 25.0f, 1e-3f);
+    CHECK_NEAR(dl.midPct, 35.0f, 1e-3f);
+    CHECK_NEAR(dl.nearPct, 45.0f, 1e-3f);
+    CHECK_NEAR(dl.farDistM, 2.25f, 0.01f);
+    CHECK_NEAR(dl.midDistM, 1.95f, 0.01f);
+    CHECK_NEAR(dl.nearDistM, 1.65f, 0.01f);
+    CHECK(dl.clampedByDist == 0);
+    CHECK(dl.clampedByInside == 0);
+
+    // 2. 5 m screen, f = 35%, s = 10%: far 3.75 m, mid 3.25 m, near 2.75 m (never clamped)
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, 5.0f, DANMAKU_POS_CROSS, 0, &dl);
+    CHECK_NEAR(dl.farDistM, 3.75f, 0.01f);
+    CHECK_NEAR(dl.midDistM, 3.25f, 0.01f);
+    CHECK_NEAR(dl.nearDistM, 2.75f, 0.01f);
+    CHECK(dl.clampedByDist == 0);
+
+    // 3. 2 m screen: 1.50 m floor gives maxFloatPct = 25.0%.
+    //    With f = 35%, s = 10% -> step 1 halves s to 5% (near 40% > 25%),
+    //    step 2 pushes all 3 back keeping s = 5% -> near = 25% (1.50 m), mid = 20% (1.60 m), far = 15% (1.70 m)!
+    CHECK_NEAR(overlayMaxFloatPctAtDist(2.0f), 25.0f, 1e-2f);
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, 2.0f, DANMAKU_POS_CROSS, 0, &dl);
+    CHECK(dl.clampedByDist == 1);
+    CHECK_NEAR(dl.appliedSpreadPct, 5.0f, 1e-2f);
+    CHECK_NEAR(dl.nearPct, 25.0f, 1e-2f);
+    CHECK_NEAR(dl.midPct, 20.0f, 1e-2f);
+    CHECK_NEAR(dl.farPct, 15.0f, 1e-2f);
+    CHECK_NEAR(dl.nearDistM, 1.50f, 1e-2f);
+
+    // 4. Step 3 extreme clamp: D = 1.56 m -> maxFloatPct = 3.85% (< 2 * 5% halved spread):
+    //    stacks all 3 at ceiling (s = 0), nearDistM >= 1.50 m!
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, 1.56f, DANMAKU_POS_CROSS, 0, &dl);
+    CHECK(dl.clampedByDist == 1);
+    CHECK_NEAR(dl.appliedSpreadPct, 0.0f, 1e-3f);
+    CHECK_NEAR(dl.farPct, dl.nearPct, 1e-3f);
+    CHECK(dl.nearDistM >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
+
+    // 5. INSIDE cap: f = 35%, s = 10% -> clamped to f = 10%, s = 5% (clampedByInside = 1);
+    //    debugLiftInsideCap = 1 lifts it back to 35% / 10%!
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, 3.0f, DANMAKU_POS_INSIDE, 0, &dl);
+    CHECK(dl.clampedByInside == 1);
+    CHECK_NEAR(dl.midPct, 10.0f, 1e-2f);
+    CHECK_NEAR(dl.appliedSpreadPct, 5.0f, 1e-2f);
+    CHECK_NEAR(dl.farPct, 5.0f, 1e-2f);
+    CHECK_NEAR(dl.nearPct, 15.0f, 1e-2f);
+
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, 3.0f, DANMAKU_POS_INSIDE, 1, &dl);
+    CHECK(dl.clampedByInside == 0);
+    CHECK_NEAR(dl.midPct, 35.0f, 1e-2f);
+    CHECK_NEAR(dl.appliedSpreadPct, 10.0f, 1e-2f);
+
+    // 6. Auto content push (+0.15 deg): when contentPhi = 0.50 deg at 3 m, far MUST sit >= 0.65 deg!
+    overlayComputeDepthLayersPct(0.50f, 1, 20.0f, 5.0f, 3.0f, DANMAKU_POS_CROSS, 0, &dl);
+    CHECK(dl.farPhiDeg >= 0.65f - 1e-3f);
+    CHECK(dl.nearDistM >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
+    CHECK(dl.nearPhiDeg <= OVERLAY_MAX_NEAR_PHI_DEG + 1e-3f);
+
+    // 7. Manual mode (floatAuto = 0) ignores contentPhi push even at 0% (flat on screen)
+    overlayComputeDepthLayersPct(0.50f, 0, 0.0f, 0.0f, 3.0f, DANMAKU_POS_CROSS, 0, &dl);
+    CHECK_NEAR(dl.midPhiDeg, 0.0f, 1e-4f);
+    CHECK_NEAR(dl.midDistM, 3.0f, 1e-4f);
+}
+
+static void testG5aDanmakuZoneLayoutNarrowingAndFallbacks(void) {
+    OverlayDanmakuZoneConfig cfg;
+    OverlayDanmakuZoneLayout lay;
+
+    // 1. Default 50 deg flat screen at 3 m (V = 28.125 deg), CROSS, e = 10 deg, HALF
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.screenCenterElevDeg = 0.0f;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.roomOn = 0;
+    cfg.area = 1; // HALF
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 10.0f;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_CROSS);
+    CHECK_NEAR(lay.widthDeg, 70.0f, 1e-2f);
+    CHECK_NEAR(lay.overhangDeg, 10.0f, 1e-2f);
+    CHECK(lay.isViewerCylinder == 1); // 70 > 50 + 10
+    CHECK_NEAR(lay.featherDeg, OVERLAY_CROSS_FEATHER_DEG, 1e-3f);
+    CHECK_NEAR(lay.picOverlapTopFrac, 0.0f, 1e-3f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.5f, 1e-2f);
+    CHECK(lay.picU0 > 0.10f && lay.picU1 < 0.90f);
+    CHECK(lay.texW <= DANMAKU_TEX_W && lay.texH <= DANMAKU_TEX_H);
+
+    // 2. Narrow CROSS overhang = 4 deg -> W = 58 <= S + 10 -> isViewerCylinder == 0
+    cfg.requestedOverhangDeg = 4.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK_NEAR(lay.widthDeg, 58.0f, 1e-2f);
+    CHECK(lay.isViewerCylinder == 0);
+
+    // 3. ABOVE default (e = 4 deg, gap = +1.0 deg, R = 3): zero picture overlap!
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.requestedOverhangDeg = 4.0f;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+    CHECK(lay.picU0 > lay.picU1); // no picture cutout
+    CHECK(lay.botElevDeg > 14.5f && lay.topElevDeg <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f);
+    CHECK(lay.rows == 3);
+
+    // 4. ABOVE negative gap (-2.0 deg): overlaps top strip of picture -> picOverlapBotFrac > 0
+    cfg.requestedGapDeg = -2.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.picOverlapBotFrac > 0.05f);
+
+    // 5. ABOVE on giant 80 deg screen (V = 45 deg, top = +22.5 deg): narrows gap & rows, top <= +24 deg
+    cfg.screenFovDeg = 80.0f;
+    cfg.screenVFovDeg = 45.0f;
+    cfg.requestedGapDeg = 2.0f;
+    cfg.requestedRows = 5;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay.topElevDeg <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-2f);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_TOP_LIMIT) != 0);
+    CHECK(lay.rows < 5);
+
+    // 6. BELOW on giant 80 deg screen (bot = -22.5 deg): cannot fit even 1 row above -23 deg ->
+    //    temporarily falls back to ABOVE with DANMAKU_CLAMP_FALLBACK_ABOVE!
+    cfg.requestedPos = DANMAKU_POS_BELOW;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_FALLBACK_ABOVE) != 0);
+
+    // 7. BELOW on normal 50 deg screen (V = 28.125 deg, bot = -14.06 deg): fits cleanly & yields bar/toast!
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.requestedPos = DANMAKU_POS_BELOW;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_BELOW);
+    CHECK(lay.botElevDeg >= OVERLAY_BELOW_MIN_BOT_DEG - 1e-2f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+    float yieldV = overlayComputeControlBarYieldVFrac(1, lay.effectivePos, lay.botElevDeg,
+                                                     50.0f, 28.125f, 0.0f);
+    CHECK(yieldV > 0.15f);
+    float toastDrop = overlayComputeToastDropDeg(1, lay.effectivePos, lay.botElevDeg, 18.0f);
+    CHECK(toastDrop > 21.0f && toastDrop <= 26.0f + 1e-3f);
+    // CROSS never yields bar or toast
+    CHECK_NEAR(overlayComputeControlBarYieldVFrac(1, DANMAKU_POS_CROSS, lay.botElevDeg,
+                                                  50.0f, 28.125f, 0.0f), 0.0f, 1e-5f);
+    CHECK_NEAR(overlayComputeToastDropDeg(1, DANMAKU_POS_CROSS, lay.botElevDeg, 18.0f), 18.0f, 1e-4f);
+
+    // 8a. !cylinderSupported on 50 deg screen (50 + 8 <= 60): stays CROSS flat quad capped at 60 deg
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.cylinderSupported = 0;
+    cfg.requestedOverhangDeg = 10.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_CROSS);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_NO_CYL) != 0);
+    CHECK(lay.isViewerCylinder == 0);
+    CHECK_NEAR(lay.widthDeg, 60.0f, 1e-2f);
+
+    // 8b. !cylinderSupported on 62 deg screen (62 + 8 > 60): falls back to INSIDE with DANMAKU_CLAMP_NO_CYL
+    cfg.screenFovDeg = 62.0f;
+    cfg.screenVFovDeg = 62.0f * (9.0f / 16.0f);
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_INSIDE);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_NO_CYL) != 0);
+    CHECK(lay.isViewerCylinder == 0);
+    CHECK_NEAR(lay.widthDeg, 62.0f, 1e-2f);
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+
+    // 9. B7: In-room mode keeps cylinder layers for CROSS (no false collapse to 60 deg / INSIDE),
+    //    and applies roomMaxWidthDeg cap ONLY to widened ABOVE/BELOW strip ends!
+    cfg.cylinderSupported = 1;
+    cfg.roomOn = 1;
+    cfg.roomMaxWidthDeg = 60.0f;
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.requestedOverhangDeg = 10.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_CROSS);
+    CHECK_NEAR(lay.widthDeg, 70.0f, 1e-2f);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_ROOM_WIDTH) == 0);
+    CHECK(lay.isViewerCylinder == 1);
+
+    // ABOVE strip in same 60 deg room wall IS capped to 60 deg with DANMAKU_CLAMP_ROOM_WIDTH!
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.requestedOverhangDeg = 15.0f; // wants 80 deg
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK_NEAR(lay.widthDeg, 60.0f, 1e-2f);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_ROOM_WIDTH) != 0);
+    CHECK_NEAR(lay.minWidthDeg, 58.0f, 1e-2f); // S + 8 deg minimum strip width!
+}
+
+static void testG5aZoneSurfaceBackingDirectDragAndShadowLadder(void) {
+    // 1. Viewer-centred cylinder at real midDistM = 1.95 m
+    XrPosef screen = identityPose(0.0f, 0.0f, -3.0f);
+    float sw = screenFlatWidth(50.0f, 3.0f);
+    float sh = sw * (9.0f / 16.0f);
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.area = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 10.0f;
+    OverlayDanmakuZoneLayout lay;
+    overlayResolveDanmakuZone(&cfg, &lay);
+
+    OverlaySurfaceGeom surf;
+    CHECK(overlayComputeDanmakuZoneSurface(screen, sw, sh, 0.0f, 0, 1, 0,
+                                           3.0f, 0.0f, 1.95f, &lay, &surf) == 1);
+    CHECK(surf.useCylinder == 1);
+    CHECK_NEAR(surf.radius, 1.95f, 1e-3f);
+    CHECK_NEAR(surf.centralAngle, 70.0f * (float)M_PI / 180.0f, 1e-3f);
+
+    // 2. Off-picture soft dark backing opacity & 300 ms ease (§6.13)
+    CHECK_NEAR(overlayComputeBackingTargetAlpha(DANMAKU_BACKING_AUTO, 0, 0.0f), 0.40f, 1e-4f);
+    CHECK_NEAR(overlayComputeBackingTargetAlpha(DANMAKU_BACKING_AUTO, 0, 0.58f), 0.0f, 1e-4f);
+    CHECK_NEAR(overlayComputeBackingTargetAlpha(DANMAKU_BACKING_AUTO, 1, 0.0f), 0.0f, 1e-4f);
+    CHECK_NEAR(overlayComputeBackingTargetAlpha(DANMAKU_BACKING_OFF, 0, 0.0f), 0.0f, 1e-4f);
+    CHECK_NEAR(overlayComputeBackingTargetAlpha(DANMAKU_BACKING_ON, 1, 0.58f), 0.40f, 1e-4f);
+    float midAlpha = overlayStepBackingAlpha(0.0f, 0.40f, 0.15f);
+    CHECK(midAlpha > 0.15f && midAlpha < 0.25f);
+    CHECK_NEAR(overlayStepBackingAlpha(midAlpha, 0.40f, 0.20f), 0.40f, 1e-4f);
+
+    // 3. Direct ray hit test: picture center MUST BE EXCLUDED, right overhang (+30 deg yaw, +7 deg pitch) HITS!
+    XrPosef aimCenter = identityPose(0.0f, 0.0f, 0.0f);
+    Vec3 xAxis = { 1.0f, 0.0f, 0.0f };
+    Vec3 yAxis = { 0.0f, 1.0f, 0.0f };
+    aimCenter.orientation = axisAngleQuat(xAxis, 7.0f * (float)M_PI / 180.0f);
+    float hu = 0.0f, hv = 0.0f;
+    Vec3 hWorld = { 0.0f, 0.0f, 0.0f };
+    CHECK(overlayDanmakuZoneRayHit(aimCenter, &surf, &lay, 0, &hu, &hv, &hWorld) == 0); // inside picture!
+
+    XrPosef aimOverhang = identityPose(0.0f, 0.0f, 0.0f);
+    aimOverhang.orientation = quatMul(axisAngleQuat(yAxis, -30.0f * (float)M_PI / 180.0f),
+                                      axisAngleQuat(xAxis, 7.0f * (float)M_PI / 180.0f));
+    CHECK(overlayDanmakuZoneRayHit(aimOverhang, &surf, &lay, 0, &hu, &hv, &hWorld) == 1);
+    CHECK(hu > lay.picU1 && hu <= 1.0f);
+
+    // 4. Direct drag state machine: grip widens overhang + stick Y steps rows + B undoes & consumes B!
+    DanmakuZoneDragState ds;
+    danmakuZoneDragInit(&ds);
+    DanmakuZoneDragInput din;
+    DanmakuZoneDragOutput dout;
+    memset(&din, 0, sizeof(din));
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.requestedOverhangDeg = 4.0f;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    overlayResolveDanmakuZone(&cfg, &din.layout);
+    din.eligible = 1;
+    din.triggerAdjustEnabled = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.curOverhangDeg = 4.0f;
+    din.curGapDeg = 1.0f;
+    din.curRows = 3;
+    din.nowNs = 1000000000LL;
+    din.dt = 0.016f;
+    din.aimElevDeg = 18.0f;
+
+    // Hover frame
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.hover == 1 && dout.active == 0 && dout.claimRay == 1);
+
+    // Press grip -> starts drag
+    din.nowNs += 16000000LL;
+    din.gripDown = 1;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 1 && dout.started == 1);
+
+    // Push stick X right for 0.5 s + raise aim by +2 deg -> widens overhang & raises gap
+    din.nowNs += 500000000LL;
+    din.dt = 0.5f;
+    din.rStickX = 1.0f;
+    din.rStickY = 0.0f;
+    din.aimElevDeg = 20.0f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 1);
+    CHECK(dout.overhangDeg > 4.5f);
+    CHECK(dout.gapDeg > 2.5f);
+
+    // Next frame: flick stick Y up (dominant Y axis) -> +1 row
+    din.nowNs += 16000000LL;
+    din.dt = 0.016f;
+    din.rStickX = 0.0f;
+    din.rStickY = 0.8f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 1);
+    CHECK(dout.rows == 4);
+
+    // Press B mid-drag -> undoes ALL changes AND consumes B so palette/exit never see it!
+    din.nowNs += 16000000LL;
+    din.dt = 0.016f;
+    din.btnB = 1;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 0 && dout.undone == 1 && dout.consumeB == 1);
+    CHECK_NEAR(dout.overhangDeg, 4.0f, 1e-3f);
+    CHECK_NEAR(dout.gapDeg, 1.0f, 1e-3f);
+    CHECK(dout.rows == 3);
+
+    // 5. Shadow layer drops BEFORE danmaku in the 16-layer drop ladder
+    int frame17[17];
+    for (int i = 0; i < 14; i++) frame17[i] = OVERLAY_SLOT_OTHER;
+    frame17[14] = OVERLAY_SLOT_DANMAKU_SHADOW;
+    frame17[15] = OVERLAY_SLOT_DANMAKU;
+    frame17[16] = OVERLAY_SLOT_DANMAKU;
+    int keep[24];
+    int kept = overlayApplyLayerBudget(frame17, 17, 16, keep);
+    CHECK(kept == 16);
+    CHECK(keep[14] == 0);                 // shadow dropped first
+    CHECK(keep[15] == 1 && keep[16] == 1); // danmaku eyes preserved!
+}
+
+// A2 + S10: Shared golden table of expected numbers checked by BOTH C and Kotlin tests
+// across screen tilts 0, +10, +30, -10 deg.
+static void testA2ZoneElevationLimitsRelativeToScreenCentre(void) {
+    const float elevs[4] = { 0.0f, 10.0f, 30.0f, -10.0f };
+    FILE* fp = fopen("../resources/a2_zone_expected.csv", "r");
+    CHECK(fp != NULL);
+    if (fp == NULL) {
+        return;
+    }
+    char line[256];
+    int rowsChecked = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
+            continue;
+        }
+        int pos = 0, area = 0, reqRows = 0, expEffPos = 0, expTracks = 0, expClamp = 0;
+        float S = 0.0f, V = 0.0f, font = 0.0f, reqOvh = 0.0f, reqGap = 0.0f;
+        float expTop = 0.0f, expBot = 0.0f, expWidth = 0.0f;
+        int parsed = sscanf(line, "%d,%f,%f,%d,%f,%f,%f,%d,%d,%f,%f,%d,%f,%d",
+                            &pos, &S, &V, &area, &font, &reqOvh, &reqGap, &reqRows,
+                            &expEffPos, &expTop, &expBot, &expTracks, &expWidth, &expClamp);
+        CHECK(parsed == 14);
+        for (int i = 0; i < 4; i++) {
+            OverlayDanmakuZoneConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.requestedPos = pos;
+            cfg.screenFovDeg = S;
+            cfg.screenVFovDeg = V;
+            cfg.screenCenterElevDeg = elevs[i];
+            cfg.screenDistM = 3.0f;
+            cfg.cylinderSupported = 1;
+            cfg.area = area;
+            cfg.fontDeg = font;
+            cfg.requestedOverhangDeg = reqOvh;
+            cfg.requestedGapDeg = reqGap;
+            cfg.requestedRows = reqRows;
+
+            OverlayDanmakuZoneLayout lay;
+            overlayResolveDanmakuZone(&cfg, &lay);
+            CHECK(lay.effectivePos == expEffPos);
+            CHECK_NEAR(lay.topElevDeg, expTop, 1e-3f);
+            CHECK_NEAR(lay.botElevDeg, expBot, 1e-3f);
+            CHECK(lay.trackCount == expTracks);
+            CHECK_NEAR(lay.widthDeg, expWidth, 1e-3f);
+            CHECK(lay.clampMask == expClamp);
+        }
+        rowsChecked++;
+    }
+    fclose(fp);
+    CHECK(rowsChecked == 4);
+}
+
+// A4: Direct drag when saved overhang exceeds display cap must emit LIMIT and never overwrite saved overhang.
+static void testA4DirectDragDoesNotOverwriteSavedOverhangBeyondCap(void) {
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 0; // Caps display width to 60 deg -> maxOverhang = 5.0 deg
+    cfg.area = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 20.0f; // Saved 90 deg width (overhang = 20 deg)
+
+    OverlayDanmakuZoneLayout lay;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK_NEAR(lay.maxWidthDeg, 60.0f, 1e-2f);
+
+    DanmakuZoneDragState ds;
+    danmakuZoneDragInit(&ds);
+    DanmakuZoneDragInput din;
+    DanmakuZoneDragOutput dout;
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.triggerAdjustEnabled = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.layout = lay;
+    din.curOverhangDeg = 20.0f;
+    din.curGapDeg = 1.0f;
+    din.curRows = 3;
+    din.nowNs = 1000000000LL;
+    din.dt = 0.016f;
+
+    // Enter drag with grip + push stick right (wider) -> LIMIT haptic, saved 20.0 deg MUST NOT be overwritten!
+    din.gripDown = 1;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 1);
+
+    din.nowNs += 100000000LL;
+    din.dt = 0.1f;
+    din.rStickX = 1.0f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.hapticEvent == SCREEN_HAPTIC_LIMIT);
+    CHECK_NEAR(dout.overhangDeg, 20.0f, 1e-3f);
+
+    // Release -> saved overhang stays 20.0 deg
+    din.nowNs += 16000000LL;
+    din.dt = 0.016f;
+    din.gripDown = 0;
+    din.rStickX = 0.0f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK_NEAR(dout.overhangDeg, 20.0f, 1e-3f);
+}
+
+// A5: Dragging during BELOW->ABOVE fallback must disable gap & rows axes so saved BELOW gap/rows are never overwritten.
+static void testA5FallbackAboveDisablesGapAndRowsDragAxes(void) {
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_BELOW;
+    cfg.screenFovDeg = 80.0f;
+    cfg.screenVFovDeg = 45.0f;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.area = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 4.0f;
+    cfg.requestedGapDeg = 1.5f;
+    cfg.requestedRows = 3;
+
+    OverlayDanmakuZoneLayout lay;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_FALLBACK_ABOVE) != 0);
+
+    DanmakuZoneDragState ds;
+    danmakuZoneDragInit(&ds);
+    DanmakuZoneDragInput din;
+    DanmakuZoneDragOutput dout;
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.triggerAdjustEnabled = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.layout = lay;
+    din.curOverhangDeg = 4.0f;
+    din.curGapDeg = 1.5f;
+    din.curRows = 3;
+    din.nowNs = 1000000000LL;
+    din.dt = 0.016f;
+    din.aimElevDeg = 22.0f;
+
+    // Grip down + move aim up +3 deg -> gap MUST NOT change!
+    din.gripDown = 1;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 1);
+
+    din.nowNs += 200000000LL;
+    din.dt = 0.2f;
+    din.aimElevDeg = 25.0f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK_NEAR(dout.gapDeg, 1.5f, 1e-4f);
+
+    // Push stick Y up -> rows MUST NOT change!
+    din.nowNs += 16000000LL;
+    din.dt = 0.016f;
+    din.rStickY = 0.9f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.rows == 3);
+    CHECK_NEAR(dout.gapDeg, 1.5f, 1e-4f);
+
+    // Push stick X right -> width drag still works!
+    din.nowNs += 200000000LL;
+    din.dt = 0.2f;
+    din.rStickY = 0.0f;
+    din.rStickX = 1.0f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.overhangDeg > 4.5f);
+    CHECK_NEAR(dout.gapDeg, 1.5f, 1e-4f);
+    CHECK(dout.rows == 3);
+}
+
+// B2, B3, B4, B5, B6, B7 pure-C regression suite
+static void testG5aReviewRound1ShouldFixB2ToB7(void) {
+    // B2: Depth reference distance uses placement distance (independent of head leaning)
+    XrPosef screen = identityPose(0.0f, 0.0f, -3.0f);
+    float sw = screenFlatWidth(50.0f, 3.0f);
+    float sh = sw * (9.0f / 16.0f);
+    float placedDist = 3.0f;
+    OverlayDepthLayers dPlaced, dLeaning;
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, placedDist, DANMAKU_POS_CROSS, 0, &dPlaced);
+    // Leaning head +0.5 m forward changes live head-to-screen distance to 2.5 m, but using
+    // placedDist keeps depth layers & cylinder radius anchored at 1.95 m!
+    overlayComputeDepthLayersPct(0.0f, 1, 35.0f, 10.0f, placedDist, DANMAKU_POS_CROSS, 0, &dLeaning);
+    CHECK_NEAR(dPlaced.midDistM, 1.95f, 1e-3f);
+    CHECK_NEAR(dLeaning.midDistM, dPlaced.midDistM, 1e-5f);
+    OverlayDanmakuZoneConfig zcfg;
+    memset(&zcfg, 0, sizeof(zcfg));
+    zcfg.requestedPos = DANMAKU_POS_CROSS;
+    zcfg.screenFovDeg = 50.0f;
+    zcfg.screenVFovDeg = overlayVerticalFovDeg(50.0f, 9.0f / 16.0f);
+    zcfg.screenDistM = placedDist;
+    zcfg.cylinderSupported = 1;
+    zcfg.area = 1;
+    zcfg.fontDeg = 1.4f;
+    zcfg.requestedOverhangDeg = 10.0f;
+    OverlayDanmakuZoneLayout zlay;
+    overlayResolveDanmakuZone(&zcfg, &zlay);
+    OverlaySurfaceGeom surfA, surfB;
+    CHECK(overlayComputeDanmakuZoneSurface(screen, sw, sh, 0.0f, 0, 1, 0,
+                                           placedDist, 0.0f, dPlaced.midDistM, &zlay, &surfA) == 1);
+    CHECK(overlayComputeDanmakuZoneSurface(screen, sw, sh, 0.0f, 0, 1, 0,
+                                           placedDist, 0.0f, dLeaning.midDistM, &zlay, &surfB) == 1);
+    CHECK_NEAR(surfA.radius, surfB.radius, 1e-5f);
+    CHECK_NEAR(surfA.axisPose.position.z, surfB.axisPose.position.z, 1e-5f);
+
+    // B3: Exact ux-spec.md L1347 example: D = 3.0 m, content = 0.50 deg, f = 35%, s = 10%, auto ON
+    //     Auto-push anchors far layer -> 1.95 / 1.80 / 1.65 m (NOT 1.80 / 1.65 / 1.50 m)!
+    OverlayDepthLayers b3;
+    overlayComputeDepthLayersPct(0.50f, 1, 35.0f, 10.0f, 3.0f, DANMAKU_POS_CROSS, 0, &b3);
+    CHECK_NEAR(b3.farDistM, 1.95f, 0.01f);
+    CHECK_NEAR(b3.midDistM, 1.80f, 0.01f);
+    CHECK_NEAR(b3.nearDistM, 1.65f, 0.01f);
+    CHECK_NEAR(b3.appliedSpreadPct, 5.0f, 0.05f);
+
+    // B4: GL init gate stays 0 when wantEnabled == 0 even if outlineMode > 0
+    CHECK(overlayShouldInitDanmakuGl(0, DANMAKU_OUTLINE_NONE) == 0);
+    CHECK(overlayShouldInitDanmakuGl(0, DANMAKU_OUTLINE_IDLE) == 0);
+    CHECK(overlayShouldInitDanmakuGl(0, DANMAKU_OUTLINE_GRAB) == 0);
+    CHECK(overlayShouldInitDanmakuGl(1, DANMAKU_OUTLINE_NONE) == 1);
+    CHECK(overlayShouldInitDanmakuGl(1, DANMAKU_OUTLINE_IDLE) == 1);
+
+    // B4: Bucketed swapchain sizing saves significant memory and never recreates mid-drag
+    int bw = 0, bh = 0;
+    CHECK(overlaySelectDanmakuSwapchainBucket(2320, 320, 0, 0, 0, &bw, &bh) == 1);
+    CHECK(bw == 2560 && bh == 384); // ABOVE/BELOW 3 rows: 23.6 MB vs 84.9 MB (-72%)
+    CHECK(overlaySelectDanmakuSwapchainBucket(2800, 680, 0, 0, 0, &bw, &bh) == 1);
+    CHECK(bw == 2816 && bh == 704); // CROSS 70 deg HALF: 47.6 MB vs 84.9 MB (-44%)
+    // Mid-drag: width jumps to 3072 -> holds current 2816x704 allocation until drag releases!
+    CHECK(overlaySelectDanmakuSwapchainBucket(3072, 704, 2816, 704, 1, &bw, &bh) == 0);
+    CHECK(bw == 2816 && bh == 704);
+    // After drag releases: upgrades cleanly to 3072x704
+    CHECK(overlaySelectDanmakuSwapchainBucket(3072, 704, 2816, 704, 0, &bw, &bh) == 1);
+    CHECK(bw == 3072 && bh == 704);
+
+    // B5: Failed eye 1 acquire must skip frame (return 0), never submit eye 0 as mono
+    CHECK(overlayResolveSubmittedDanmakuEyes(2, 2) == 2);
+    CHECK(overlayResolveSubmittedDanmakuEyes(2, 1) == 0);
+    CHECK(overlayResolveSubmittedDanmakuEyes(2, 0) == 0);
+    CHECK(overlayResolveSubmittedDanmakuEyes(1, 1) == 1);
+    CHECK(overlayResolveSubmittedDanmakuEyes(1, 0) == 0);
+
+    // B6a: Exact vertical FOV 2*atan(tan(H/2)*h/w)
+    float vf50 = overlayVerticalFovDeg(50.0f, 9.0f / 16.0f);
+    CHECK_NEAR(vf50, 29.393f, 0.02f);
+    float vf80 = overlayVerticalFovDeg(80.0f, 9.0f / 16.0f);
+    CHECK_NEAR(vf80, 50.534f, 0.02f);
+
+    // B6b: Flat-quad fallback picU0/picU1 uses tan(S/2)/tan(W/2) (not linear angle ratio)
+    OverlayDanmakuZoneConfig flatCfg = zcfg;
+    flatCfg.cylinderSupported = 0; // flat quad, 50 deg screen, W = 60 deg
+    flatCfg.screenCurved = 0;
+    flatCfg.requestedOverhangDeg = 5.0f;
+    OverlayDanmakuZoneLayout flatLay;
+    overlayResolveDanmakuZone(&flatCfg, &flatLay);
+    CHECK(flatLay.isViewerCylinder == 0);
+    float expTanRatio = tanf(25.0f * (float)M_PI / 180.0f) / tanf(30.0f * (float)M_PI / 180.0f);
+    CHECK_NEAR(flatLay.picU0, 0.5f * (1.0f - expTanRatio), 1e-4f);
+    CHECK_NEAR(flatLay.picU1, 0.5f * (1.0f + expTanRatio), 1e-4f);
+    // Differs meaningfully from angle ratio (5/60 = 0.0833 vs tan ratio ~ 0.0962)
+    CHECK(fabsf(flatLay.picU0 - (5.0f / 60.0f)) > 0.01f);
+
+    // B6c: +2 deg vertical texture margin included in texH & texMarginV
+    CHECK(zlay.texMarginV > 0.05f && zlay.texMarginV < 0.15f);
+    float density = (float)zlay.texW / zlay.widthDeg;
+    int expTexH = ((int)roundf(density * (zlay.heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG)) + 3) & ~3;
+    CHECK(zlay.texH == expTexH);
+
+    // B6d: Position switch performs 200 ms fade-out (1.0 -> 0.0) holding new snapshot, then adopts at 1.0
+    DanmakuPosFadeState pf;
+    overlayPosFadeInit(&pf);
+    CHECK(pf.fadingOut == 0 && fabsf(pf.alpha - 1.0f) < 1e-5f);
+    // Switch CROSS -> ABOVE with active flying items: holds snapshot & starts fading out!
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_ABOVE, DANMAKU_POS_CROSS, 1, 0, 0.05f) == 0);
+    CHECK(pf.fadingOut == 1);
+    CHECK_NEAR(pf.alpha, 0.75f, 1e-3f);
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_ABOVE, DANMAKU_POS_CROSS, 1, 0, 0.10f) == 0);
+    CHECK_NEAR(pf.alpha, 0.25f, 1e-3f);
+    // Reaching 200 ms finishes fade-out and adopts new position at alpha = 1.0!
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_ABOVE, DANMAKU_POS_CROSS, 1, 0, 0.06f) == 1);
+    CHECK(pf.fadingOut == 0 && fabsf(pf.alpha - 1.0f) < 1e-5f);
+    // When no active items exist, position switches immediately with zero delay
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_BELOW, DANMAKU_POS_ABOVE, 0, 0, 0.016f) == 1);
+    // Seek/clearAtlasPending aborts an active fade immediately
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_CROSS, DANMAKU_POS_BELOW, 1, 0, 0.05f) == 0);
+    CHECK(pf.fadingOut == 1);
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_CROSS, DANMAKU_POS_BELOW, 1, 1, 0.016f) == 1);
+    CHECK(pf.fadingOut == 0);
+
+    // B7: ABOVE/BELOW minimum width is S + 8 deg (STRIP_MIN_OVERHANG_DEG = 4.0)
+    OverlayDanmakuZoneConfig stripCfg = zcfg;
+    stripCfg.requestedPos = DANMAKU_POS_ABOVE;
+    stripCfg.requestedOverhangDeg = 0.0f; // below minimum -> clamps up to S + 8 = 58 deg
+    stripCfg.requestedGapDeg = 1.0f;
+    stripCfg.requestedRows = 3;
+    OverlayDanmakuZoneLayout stripLay;
+    overlayResolveDanmakuZone(&stripCfg, &stripLay);
+    CHECK_NEAR(stripLay.minWidthDeg, 58.0f, 1e-2f);
+    CHECK_NEAR(stripLay.widthDeg, 58.0f, 1e-2f);
+    CHECK_NEAR(stripLay.overhangDeg, 4.0f, 1e-2f);
+}
+
+// M1: Placed distance != real viewer distance: ignores light head lean while strictly enforcing
+// the 1.50 m comfort floor and 1.5 deg vergence cap against the real viewer distance!
+static void testM1PlacedVsViewerDistanceComfortFloor(void) {
+    // 1. Light head lean (placed=3.0 m, viewer=2.85 m, f=35%, s=10% -> popNear = 1.35 m):
+    //    viewerDist - 1.35 = 1.50 m -> NOT clamped, midDistM stays 1.95 m (lean ignored!).
+    OverlayDepthLayers dLight;
+    overlayComputeDepthLayersPctForViewer(0.0f, 1, 35.0f, 10.0f, 3.0f, 2.85f,
+                                          DANMAKU_POS_CROSS, 0, &dLight);
+    CHECK(dLight.clampedByDist == 0);
+    CHECK_NEAR(dLight.midDistM, 1.95f, 1e-3f);
+    CHECK_NEAR(dLight.nearDistM, 1.65f, 1e-3f);
+
+    // 2. Deep head lean (placed=3.0 m, viewer=2.0 m, f=35%, s=10%):
+    //    Real viewer is 2.0 m away, so max safe pop is 0.50 m (real near dist >= 1.50 m)!
+    OverlayDepthLayers dDeep;
+    overlayComputeDepthLayersPctForViewer(0.0f, 1, 35.0f, 10.0f, 3.0f, 2.0f,
+                                          DANMAKU_POS_CROSS, 0, &dDeep);
+    float popNearM = 3.0f - dDeep.nearDistM;
+    float realViewerNearM = 2.0f - popNearM;
+    CHECK(dDeep.clampedByDist == 1);
+    CHECK(realViewerNearM >= 1.50f - 1e-3f);
+    CHECK_NEAR(realViewerNearM, 1.50f, 0.01f);
+
+    // 3. Viewer inside 1.50 m comfort floor (placed=3.0 m, viewer=1.40 m): zero pop-out!
+    OverlayDepthLayers dTooClose;
+    overlayComputeDepthLayersPctForViewer(0.0f, 1, 35.0f, 10.0f, 3.0f, 1.40f,
+                                          DANMAKU_POS_CROSS, 0, &dTooClose);
+    CHECK(dTooClose.clampedByDist == 1);
+    CHECK_NEAR(dTooClose.nearPct, 0.0f, 1e-4f);
+    CHECK_NEAR(dTooClose.midPct, 0.0f, 1e-4f);
+    CHECK_NEAR(dTooClose.farPct, 0.0f, 1e-4f);
+
+    // 4. Viewer leaning BACK (placed=2.0 m, viewer=2.6 m): placed 2.0 m cap (25%) still holds
+    OverlayDepthLayers dBack;
+    overlayComputeDepthLayersPctForViewer(0.0f, 1, 35.0f, 10.0f, 2.0f, 2.6f,
+                                          DANMAKU_POS_CROSS, 0, &dBack);
+    CHECK(dBack.clampedByDist == 1);
+    CHECK(dBack.nearDistM >= 1.50f - 1e-3f);
+}
+
+// S1: ~5% shrink hysteresis, palette slider drag suppression, and failed-recreate fallback before glFailed
+static void testS1BucketHysteresisPaletteDragSuppressionAndFallback(void) {
+    // 1. ~5% shrink hysteresis on width (2560 -> 2048 threshold = 1945) & height (704 -> 384 threshold = 364)
+    int bw = 0, bh = 0;
+    CHECK(overlaySelectDanmakuSwapchainBucket(2000, 704, 2560, 704, 0, &bw, &bh) == 0);
+    CHECK(bw == 2560 && bh == 704); // within 5% below 2048 -> hold 2560!
+    CHECK(overlaySelectDanmakuSwapchainBucket(1940, 704, 2560, 704, 0, &bw, &bh) == 1);
+    CHECK(bw == 2048 && bh == 704); // > 5% below 2048 -> shrink cleanly to 2048!
+    // Growing crosses upward immediately (never clips viewport)
+    CHECK(overlaySelectDanmakuSwapchainBucket(2049, 704, 2048, 704, 0, &bw, &bh) == 1);
+    CHECK(bw == 2560 && bh == 704);
+    // Height shrink hysteresis
+    CHECK(overlaySelectDanmakuSwapchainBucket(2560, 376, 2560, 704, 0, &bw, &bh) == 0);
+    CHECK(bw == 2560 && bh == 704); // within 5% below 384 -> hold 704!
+    CHECK(overlaySelectDanmakuSwapchainBucket(2560, 360, 2560, 704, 0, &bw, &bh) == 1);
+    CHECK(bw == 2560 && bh == 384);
+
+    // 2. Palette slider drags (controller slider, hand row drag, stick row repeat) count as dragging
+    CHECK(overlayIsDanmakuBucketDragActive(0, 0, 0, 0, 0, 0) == 0);
+    CHECK(overlayIsDanmakuBucketDragActive(0, 0, 0, 1, 0, 0) == 1); // palette slider drag
+    CHECK(overlayIsDanmakuBucketDragActive(0, 0, 0, 0, 1, 0) == 1); // hand row drag
+    CHECK(overlayIsDanmakuBucketDragActive(0, 0, 0, 0, 0, 1) == 1); // stick row hold
+    CHECK(overlayIsDanmakuBucketDragActive(0, 0, 1, 0, 0, 0) == 1); // screen GRAB_MOVE
+
+    // 3. Failed recreate falls back to previous bucket instead of latching glFailed;
+    //    latches glFailed ONLY when fallback ALSO fails (or initial alloc fails)!
+    DanmakuBucketState bs;
+    overlayDanmakuBucketInit(&bs);
+    int64_t t0 = 1000000000LL;
+    int tw = 0, th = 0;
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 2320, 320, 0, t0, &tw, &th) == 1);
+    CHECK(tw == 2560 && th == 384);
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    overlayDanmakuBucketOnAllocReady(&bs);
+    CHECK(bs.curW == 2560 && bs.curH == 384 && bs.glFailed == 0);
+
+    // Upgrade to 3072x704 fails -> fallback to 2560x384, glFailed stays 0!
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, t0 + 1000000000LL, &tw, &th) == 1);
+    CHECK(tw == 3072 && th == 704);
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bs, t0 + 1000000000LL) == 1);
+    CHECK(bs.curW == 2560 && bs.curH == 384);
+    CHECK(bs.inFallback == 1 && bs.glFailed == 0);
+    // Fallback succeeds -> ready again, and does NOT thrash retrying failed 3072x704 during back-off!
+    overlayDanmakuBucketOnAllocReady(&bs);
+    CHECK(bs.inFallback == 0 && bs.glFailed == 0);
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, t0 + 2000000000LL, &tw, &th) == 0);
+    CHECK(tw == 2560 && th == 384);
+
+    // If a resize fails AND fallback ALSO fails -> latches glFailed!
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 2700, 680, 0, t0 + 2000000000LL, &tw, &th) == 1);
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bs, t0 + 2000000000LL) == 1); // enter fallback
+    CHECK(bs.glFailed == 0);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bs, t0 + 2000000000LL) == 0); // fallback also fails -> latch!
+    CHECK(bs.glFailed == 1);
+
+    // Initial allocation failure (no previous bucket) latches glFailed immediately
+    DanmakuBucketState bsInit;
+    overlayDanmakuBucketInit(&bsInit);
+    overlayDanmakuBucketBeginResize(&bsInit, 2560, 384);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bsInit, t0) == 0);
+    CHECK(bsInit.glFailed == 1);
+}
+
+// T5: Transient swapchain allocation failure retries after back-off (5 s -> 30 s, max 3 tries),
+// never during a drag, and clears failedTargetW/H once a retry succeeds!
+static void testT5BucketRetryBackoffDragGuardAndMaxTries(void) {
+    const int64_t SEC = 1000000000LL;
+    DanmakuBucketState bs;
+    overlayDanmakuBucketInit(&bs);
+    int tw = 0, th = 0;
+
+    // Initial 2560x384 alloc succeeds at t = 1 s
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 2320, 320, 0, 1 * SEC, &tw, &th) == 1);
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    overlayDanmakuBucketOnAllocReady(&bs);
+    CHECK(bs.curW == 2560 && bs.curH == 384);
+
+    // Try 1: resize to 3072x704 fails at t = 10 s -> falls back to 2560x384, back-off 5 s
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 10 * SEC, &tw, &th) == 1);
+    CHECK(tw == 3072 && th == 704);
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bs, 10 * SEC) == 1);
+    overlayDanmakuBucketOnAllocReady(&bs); // fallback ready (MUST keep failedTargetW/H & failCount=1!)
+    CHECK(bs.failCount == 1);
+    CHECK(bs.failedTargetW == 3072 && bs.failedTargetH == 704);
+
+    // Inside 5 s back-off (t = 14.9 s) -> no retry
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 14 * SEC + 900000000LL, &tw, &th) == 0);
+    // At 5 s (t = 15 s) while DRAGGING -> MUST NOT retry during drag!
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 1, 15 * SEC, &tw, &th) == 0);
+    // Drag ends at t = 15.1 s -> Try 2 allowed!
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 15 * SEC + 100000000LL, &tw, &th) == 1);
+    CHECK(tw == 3072 && th == 704);
+
+    // Try 2 fails at t = 15.1 s -> back-off extends to 30 s (nextRetry = 45.1 s)
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bs, 15 * SEC + 100000000LL) == 1);
+    overlayDanmakuBucketOnAllocReady(&bs);
+    CHECK(bs.failCount == 2);
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 20 * SEC, &tw, &th) == 0);
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 45 * SEC, &tw, &th) == 0);
+    // At 45.1 s while dragging -> still blocked!
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 1, 45 * SEC + 100000000LL, &tw, &th) == 0);
+    // At 45.1 s outside drag -> Try 3 allowed!
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 45 * SEC + 100000000LL, &tw, &th) == 1);
+    CHECK(tw == 3072 && th == 704);
+
+    // Try 3 fails at t = 45.1 s -> max 3 tries exhausted; stays capped even an hour later!
+    overlayDanmakuBucketBeginResize(&bs, tw, th);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bs, 45 * SEC + 100000000LL) == 1);
+    overlayDanmakuBucketOnAllocReady(&bs);
+    CHECK(bs.failCount == 3);
+    CHECK(overlayDanmakuBucketShouldResize(&bs, 3000, 680, 0, 4000 * SEC, &tw, &th) == 0);
+    CHECK(bs.glFailed == 0);
+
+    // Recovery: transient failure on Try 1, succeeds on Try 2 after 5 s -> clears failedTargetW/H!
+    DanmakuBucketState bsRec;
+    overlayDanmakuBucketInit(&bsRec);
+    overlayDanmakuBucketBeginResize(&bsRec, 2560, 384);
+    overlayDanmakuBucketOnAllocReady(&bsRec);
+    CHECK(overlayDanmakuBucketShouldResize(&bsRec, 3000, 680, 0, 10 * SEC, &tw, &th) == 1);
+    overlayDanmakuBucketBeginResize(&bsRec, tw, th);
+    CHECK(overlayDanmakuBucketOnAllocFail(&bsRec, 10 * SEC) == 1);
+    overlayDanmakuBucketOnAllocReady(&bsRec);
+    CHECK(overlayDanmakuBucketShouldResize(&bsRec, 3000, 680, 0, 15 * SEC, &tw, &th) == 1);
+    overlayDanmakuBucketBeginResize(&bsRec, tw, th);
+    overlayDanmakuBucketOnAllocReady(&bsRec); // Try 2 SUCCEEDS!
+    CHECK(bsRec.curW == 3072 && bsRec.curH == 704);
+    CHECK(bsRec.failedTargetW == 0 && bsRec.failedTargetH == 0 && bsRec.failCount == 0);
+}
+
+// T4: 跨屏 detents follow ux-spec L1459 — S+8 / S+20 / max only; S+40 applies to 上方/下方 only.
+static void testT4CrossDetentsSPlus8SPlus20MaxOnlyStripIncludesSPlus40(void) {
+    // 1. CROSS (S=50, maxW=100): S+20 (70 deg, e=10) fires detent, S+40 (90 deg, e=20) MUST NOT!
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = overlayVerticalFovDeg(50.0f, 9.0f / 16.0f);
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.area = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 8.0f; // W = 66 deg (just below S+20 = 70 deg)
+
+    OverlayDanmakuZoneLayout lay;
+    overlayResolveDanmakuZone(&cfg, &lay);
+
+    DanmakuZoneDragState ds;
+    danmakuZoneDragInit(&ds);
+    DanmakuZoneDragInput din;
+    DanmakuZoneDragOutput dout;
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.gripDown = 1;
+    din.layout = lay;
+    din.curOverhangDeg = 8.0f;
+    din.nowNs = 1000000000LL;
+    din.dt = 0.016f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 1);
+
+    // Push stick X right across 70 deg (S+20) -> MUST hit detent at overhang=10.0 deg!
+    int hitDetent70 = 0;
+    for (int i = 0; i < 30; i++) {
+        din.nowNs += 20000000LL;
+        din.dt = 0.02f;
+        din.rStickX = 1.0f;
+        overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+        if (dout.hapticEvent == SCREEN_HAPTIC_DETENT && fabsf(dout.overhangDeg - 10.0f) < 0.1f) {
+            hitDetent70 = 1;
+            break;
+        }
+    }
+    CHECK(hitDetent70 == 1);
+
+    // Start at W = 86 deg (overhang=18) in CROSS and push across 90 deg (S+40) -> MUST NOT hit detent!
+    cfg.requestedOverhangDeg = 18.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    danmakuZoneDragInit(&ds);
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.gripDown = 1;
+    din.layout = lay;
+    din.curOverhangDeg = 18.0f;
+    din.nowNs = 2000000000LL;
+    din.dt = 0.016f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    int hitDetent90Cross = 0;
+    for (int i = 0; i < 20; i++) {
+        din.nowNs += 20000000LL;
+        din.dt = 0.02f;
+        din.rStickX = 1.0f;
+        overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+        if (dout.hapticEvent == SCREEN_HAPTIC_DETENT && fabsf(dout.overhangDeg - 20.0f) < 0.2f) {
+            hitDetent90Cross = 1;
+        }
+    }
+    CHECK(hitDetent90Cross == 0);
+    CHECK(dout.overhangDeg > 21.0f); // crossed 90 deg cleanly without 300 ms detent hold!
+
+    // 2. ABOVE (S=50, maxW=100): S+40 (90 deg, e=20) MUST fire detent, S+20 (70 deg, e=10) MUST NOT!
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    cfg.requestedOverhangDeg = 8.0f; // W = 66 deg
+    overlayResolveDanmakuZone(&cfg, &lay);
+    danmakuZoneDragInit(&ds);
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.gripDown = 1;
+    din.layout = lay;
+    din.curOverhangDeg = 8.0f;
+    din.nowNs = 3000000000LL;
+    din.dt = 0.016f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    int hitDetent70Above = 0;
+    for (int i = 0; i < 20; i++) {
+        din.nowNs += 20000000LL;
+        din.dt = 0.02f;
+        din.rStickX = 1.0f;
+        overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+        if (dout.hapticEvent == SCREEN_HAPTIC_DETENT && fabsf(dout.overhangDeg - 10.0f) < 0.2f) {
+            hitDetent70Above = 1;
+        }
+    }
+    CHECK(hitDetent70Above == 0);
+    CHECK(dout.overhangDeg > 11.0f);
+
+    cfg.requestedOverhangDeg = 18.0f; // W = 86 deg
+    overlayResolveDanmakuZone(&cfg, &lay);
+    danmakuZoneDragInit(&ds);
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.gripDown = 1;
+    din.layout = lay;
+    din.curOverhangDeg = 18.0f;
+    din.nowNs = 4000000000LL;
+    din.dt = 0.016f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    int hitDetent90Above = 0;
+    for (int i = 0; i < 30; i++) {
+        din.nowNs += 20000000LL;
+        din.dt = 0.02f;
+        din.rStickX = 1.0f;
+        overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+        if (dout.hapticEvent == SCREEN_HAPTIC_DETENT && fabsf(dout.overhangDeg - 20.0f) < 0.1f) {
+            hitDetent90Above = 1;
+            break;
+        }
+    }
+    CHECK(hitDetent90Above == 1);
+}
+
+// S6: Control-bar yield conversion in tangent space preserves 1.3 deg gap at S=30 deg, BELOW, 5 rows!
+static void testS6ControlBarYieldTangentSpaceExactGap(void) {
+    const float S = 30.0f;
+    const float V = overlayVerticalFovDeg(S, 9.0f / 16.0f);
+    const float fonts[2] = { 1.4f, 1.7f }; // MEDIUM and LARGE
+    for (int fi = 0; fi < 2; fi++) {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_BELOW;
+        cfg.screenFovDeg = S;
+        cfg.screenVFovDeg = V;
+        cfg.screenDistM = 3.0f;
+        cfg.cylinderSupported = 1;
+        cfg.fontDeg = fonts[fi];
+        cfg.requestedOverhangDeg = 4.0f;
+        cfg.requestedGapDeg = 1.0f;
+        cfg.requestedRows = 5;
+
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        CHECK(lay.effectivePos == DANMAKU_POS_BELOW);
+        CHECK(lay.rows == 5);
+
+        float yieldV = overlayComputeControlBarYieldVFrac(1, lay.effectivePos, lay.botElevDeg,
+                                                          S, V, 0.0f);
+        CHECK(yieldV > 0.5f && yieldV <= TRANSPORT_YIELD_VFRAC_MAX);
+
+        // Reconstruct actual bar top elevation from addTransportLayer's exact tangent-space placement
+        float tanHalfV = tanf((V * 0.5f) * (float)M_PI / 180.0f);
+        float twoTanHalfV = 2.0f * tanHalfV;
+        float aspectWOverH = tanf((S * 0.5f) * (float)M_PI / 180.0f) / tanHalfV;
+        float marginFracH = TRANSPORT_MARGIN_FRAC * aspectWOverH;
+        float barHFracH = (1.0f - 2.0f * TRANSPORT_MARGIN_FRAC)
+                * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspectWOverH;
+        float normalTopFrac = -0.5f + marginFracH + barHFracH;
+        float actualTopFrac = normalTopFrac - yieldV;
+        float actualTopElevDeg = atanf(actualTopFrac * twoTanHalfV) * (180.0f / (float)M_PI);
+        float actualGapDeg = lay.botElevDeg - actualTopElevDeg;
+        CHECK_NEAR(actualGapDeg, OVERLAY_BAR_YIELD_GAP_DEG, 0.02f);
+    }
+
+    // Extreme low zone clamps bar bottom at exact -30 deg in tangent space
+    float yieldClamp = overlayComputeControlBarYieldVFrac(1, DANMAKU_POS_BELOW, -29.0f, S, V, 0.0f);
+    float tanHalfV = tanf((V * 0.5f) * (float)M_PI / 180.0f);
+    float twoTanHalfV = 2.0f * tanHalfV;
+    float aspectWOverH = tanf((S * 0.5f) * (float)M_PI / 180.0f) / tanHalfV;
+    float marginFracH = TRANSPORT_MARGIN_FRAC * aspectWOverH;
+    float barBotFrac = (-0.5f + marginFracH) - yieldClamp;
+    float actualBotElevDeg = atanf(barBotFrac * twoTanHalfV) * (180.0f / (float)M_PI);
+    CHECK_NEAR(actualBotElevDeg, OVERLAY_BAR_YIELD_MIN_BOT_DEG, 0.05f);
+}
+
+// S7: B6 cylinder check requires screenRadius > 0, and resize fallback (BELOW <-> ABOVE) uses 200 ms fade
+static void testS7ResizeFallbackFadeAndScreenRadiusZeroCylinderCheck(void) {
+    // 1. B6 cylinder check: screenCurved == 1 with screenRadius == 0 must treat surface as flat quad
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_CROSS;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = overlayVerticalFovDeg(50.0f, 9.0f / 16.0f);
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.screenCurved = 1;
+    cfg.screenRadius = 0.0f; // zero radius => flat quad fallback!
+    cfg.area = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 5.0f; // W = 60 <= S+10 -> isViewerCylinder == 0
+
+    OverlayDanmakuZoneLayout flatLay, cylLay;
+    overlayResolveDanmakuZone(&cfg, &flatLay);
+    float expTanRatio = tanf(25.0f * (float)M_PI / 180.0f) / tanf(30.0f * (float)M_PI / 180.0f);
+    CHECK(flatLay.isViewerCylinder == 0);
+    CHECK_NEAR(flatLay.picU0, 0.5f * (1.0f - expTanRatio), 1e-4f);
+    CHECK_NEAR(flatLay.picU1, 0.5f * (1.0f + expTanRatio), 1e-4f);
+
+    // With screenRadius > 0, coaxial cylinder applies -> linear angle ratio e/W = 5/60
+    cfg.screenRadius = 3.0f;
+    overlayResolveDanmakuZone(&cfg, &cylLay);
+    CHECK_NEAR(cylLay.picU0, 5.0f / 60.0f, 1e-4f);
+    CHECK_NEAR(cylLay.picU1, 55.0f / 60.0f, 1e-4f);
+
+    // 2. Resize fallback (BELOW -> ABOVE -> BELOW) uses 200 ms fade-out holding previous layout
+    DanmakuPosFadeState pf;
+    overlayPosFadeInit(&pf);
+    // Initial frame at BELOW establishes committedEffPos = BELOW with alpha = 1.0
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_BELOW, 1, 0, 1, 0.016f) == 0);
+    CHECK(pf.committedEffPos == DANMAKU_POS_BELOW && fabsf(pf.alpha - 1.0f) < 1e-5f);
+
+    // Screen resized larger -> effectivePos flips BELOW -> ABOVE with flying items: 200 ms fade-out!
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_ABOVE, 1, 0, 1, 0.05f) == 1);
+    CHECK(pf.effFadeActive == 1);
+    CHECK_NEAR(pf.alpha, 0.75f, 1e-3f);
+    CHECK(pf.committedEffPos == DANMAKU_POS_BELOW); // still holding BELOW!
+
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_ABOVE, 1, 0, 1, 0.10f) == 1);
+    CHECK_NEAR(pf.alpha, 0.25f, 1e-3f);
+
+    // At 200 ms total: switches to ABOVE cleanly at alpha = 1.0!
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_ABOVE, 1, 0, 1, 0.06f) == 0);
+    CHECK(pf.effFadeActive == 0);
+    CHECK(pf.committedEffPos == DANMAKU_POS_ABOVE);
+    CHECK_NEAR(pf.alpha, 1.0f, 1e-5f);
+
+    // Shrinking screen back (ABOVE -> BELOW) mid-fade canceled if user resizes back to ABOVE:
+    // T3: MUST ramp smoothly back toward 1.0 (NOT snap to 1.0 in one frame!).
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_BELOW, 1, 0, 1, 0.05f) == 1);
+    CHECK_NEAR(pf.alpha, 0.75f, 1e-3f);
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_ABOVE, 1, 0, 1, 0.016f) == 0);
+    CHECK(pf.effFadeActive == 0);
+    CHECK(pf.alpha > 0.75f && pf.alpha < 0.90f); // smooth ramp (~0.83), NOT snapped to 1.0!
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_ABOVE, 1, 0, 1, 0.05f) == 0);
+    CHECK_NEAR(pf.alpha, 1.0f, 1e-5f);
+
+    // T3: Manual switch during an active effective-position fade MUST NOT snap alpha to 1.0!
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_BELOW, 1, 0, 1, 0.10f) == 1);
+    CHECK_NEAR(pf.alpha, 0.50f, 1e-3f);
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_CROSS, DANMAKU_POS_BELOW, 1, 0, 0.02f) == 0);
+    CHECK(pf.fadingOut == 1);
+    CHECK_NEAR(pf.alpha, 0.40f, 1e-3f); // continued down from 0.50 -> 0.40, NEVER snapped to 1.0!
+    // Must also continue holding old layout while manual fade finishes!
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_BELOW, 1, 0, 1, 0.02f) == 1);
+    // Finish manual fade
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_CROSS, DANMAKU_POS_BELOW, 1, 0, 0.10f) == 1);
+    overlayPosFadeSyncEffective(&pf, DANMAKU_POS_CROSS);
+    CHECK_NEAR(pf.alpha, 1.0f, 1e-5f);
+
+    // T3: Flipping back mid-manual-fade MUST NOT snap alpha to 1.0 for a frame!
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_ABOVE, DANMAKU_POS_CROSS, 1, 0, 0.10f) == 0);
+    CHECK(pf.fadingOut == 1 && fabsf(pf.alpha - 0.50f) < 1e-3f);
+    // User flips back to CROSS while fading out -> smooth recovery ramp (0.50 -> 0.58), NOT 1.0!
+    CHECK(overlayPosFadeStep(&pf, 1, 1, DANMAKU_POS_CROSS, DANMAKU_POS_CROSS, 1, 0, 0.016f) == 1);
+    CHECK(pf.fadingOut == 0);
+    CHECK(pf.alpha > 0.50f && pf.alpha < 0.70f);
+    CHECK(overlayPosFadeStep(&pf, 0, 1, DANMAKU_POS_CROSS, DANMAKU_POS_CROSS, 1, 0, 0.10f) == 1);
+    CHECK_NEAR(pf.alpha, 1.0f, 1e-5f);
+
+    // Empty screen switches immediately with zero fade delay
+    CHECK(overlayPosFadeStepEffective(&pf, DANMAKU_POS_BELOW, 0, 0, 1, 0.016f) == 0);
+    CHECK(pf.committedEffPos == DANMAKU_POS_BELOW && fabsf(pf.alpha - 1.0f) < 1e-5f);
+}
+
+// T3: During the 200 ms position fade, published lastLayout MUST stay on the held layout so
+// control-bar yield, toast/readout drop, zone hit test, and exported readout never switch 200 ms early.
+static void testT3PositionFadeHeldLayoutControlBarHitTestAndReadout(void) {
+    XrPosef screenPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    float sSmall = 50.0f;
+    float vSmall = overlayVerticalFovDeg(sSmall, 9.0f / 16.0f);
+    float sBig = 80.0f;
+    float vBig = overlayVerticalFovDeg(sBig, 9.0f / 16.0f);
+
+    // Frame 0: S=50 BELOW fits below screen -> committed BELOW layout
+    OverlayDanmakuZoneConfig cfgBelow;
+    memset(&cfgBelow, 0, sizeof(cfgBelow));
+    cfgBelow.requestedPos = DANMAKU_POS_BELOW;
+    cfgBelow.screenFovDeg = sSmall;
+    cfgBelow.screenVFovDeg = vSmall;
+    cfgBelow.screenDistM = 3.0f;
+    cfgBelow.cylinderSupported = 1;
+    cfgBelow.fontDeg = 1.4f;
+    cfgBelow.requestedOverhangDeg = 10.0f; // W = S+20 -> viewer cylinder for both BELOW and ABOVE
+    cfgBelow.requestedGapDeg = 1.0f;
+    cfgBelow.requestedRows = 3;
+    OverlayDanmakuZoneLayout belowLay;
+    overlayResolveDanmakuZone(&cfgBelow, &belowLay);
+    CHECK(belowLay.effectivePos == DANMAKU_POS_BELOW);
+
+    // Frame 1: Screen grows to S=80 -> BELOW falls back to ABOVE!
+    OverlayDanmakuZoneConfig cfgAbove = cfgBelow;
+    cfgAbove.screenFovDeg = sBig;
+    cfgAbove.screenVFovDeg = vBig;
+    OverlayDanmakuZoneLayout aboveLay;
+    overlayResolveDanmakuZone(&cfgAbove, &aboveLay);
+    CHECK(aboveLay.effectivePos == DANMAKU_POS_ABOVE);
+
+    DanmakuPosFadeState pf;
+    overlayPosFadeInit(&pf);
+    OverlayDepthLayers depth;
+    memset(&depth, 0, sizeof(depth));
+    depth.midDistM = 1.95f;
+
+    // Commit initial BELOW frame
+    int useHeld0 = overlayPosFadeStepEffective(&pf, belowLay.effectivePos, 1, 0, 1, 0.016f);
+    CHECK(useHeld0 == 0);
+    OverlayDanmakuZoneLayout heldLay = belowLay;
+    OverlayDanmakuZoneLayout lastLayout;
+    overlayPublishDanmakuLayout(&belowLay, &heldLay, useHeld0, 1, &depth, &lastLayout);
+    CHECK(lastLayout.effectivePos == DANMAKU_POS_BELOW);
+
+    // Mid-fade (50 ms into 200 ms fade): useHeld == 1 -> published lastLayout MUST stay BELOW!
+    int useHeldMid = overlayPosFadeStepEffective(&pf, aboveLay.effectivePos, 1, 0, 1, 0.05f);
+    CHECK(useHeldMid == 1);
+    overlayPublishDanmakuLayout(&aboveLay, &heldLay, useHeldMid, 1, &depth, &lastLayout);
+    CHECK(lastLayout.effectivePos == DANMAKU_POS_BELOW);
+    CHECK_NEAR(lastLayout.botElevDeg, belowLay.botElevDeg, 1e-4f);
+    CHECK_NEAR(lastLayout.widthDeg, belowLay.widthDeg, 1e-4f);
+
+    // Control-bar yield & toast/readout drop MUST still yield for BELOW mid-fade!
+    float yieldMid = overlayComputeControlBarYieldVFrac(1, lastLayout.effectivePos,
+                                                        lastLayout.botElevDeg, sBig, vBig, 0.0f);
+    CHECK(yieldMid > 0.0f);
+    float toastDropMid = overlayComputeToastDropDeg(1, lastLayout.effectivePos,
+                                                    lastLayout.botElevDeg, 18.0f);
+    CHECK(toastDropMid > 18.0f);
+
+    // Zone ray hit test against surface built with lastLayout hits BELOW (negative elev), misses ABOVE!
+    float sw = screenFlatWidth(sBig, 3.0f);
+    float sh = sw * (9.0f / 16.0f);
+    OverlaySurfaceGeom surfMid;
+    CHECK(overlayComputeDanmakuZoneSurface(screenPose, sw, sh, 0.0f, 0, 1, 0, 3.0f, 0.0f,
+                                           depth.midDistM, &lastLayout, &surfMid) == 1);
+    float belowMidRad = ((belowLay.topElevDeg + belowLay.botElevDeg) * 0.5f) * (float)M_PI / 180.0f;
+    float aboveMidRad = ((aboveLay.topElevDeg + aboveLay.botElevDeg) * 0.5f) * (float)M_PI / 180.0f;
+    XrPosef aimBelow = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    Vec3 xAxis = { 1.0f, 0.0f, 0.0f };
+    Vec3 yAxis = { 0.0f, 1.0f, 0.0f };
+    aimBelow.orientation = axisAngleQuat(xAxis, belowMidRad);
+    // At S=80 deg, ABOVE (W=100 deg) overlaps the upper picture (±40 deg), so aim at off-picture wing (+45 deg yaw)
+    XrPosef aimAbove = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    aimAbove.orientation = quatMul(axisAngleQuat(yAxis, -45.0f * (float)M_PI / 180.0f),
+                                   axisAngleQuat(xAxis, aboveMidRad));
+    CHECK(overlayDanmakuZoneRayHit(aimBelow, &surfMid, &lastLayout, 0, NULL, NULL, NULL) == 1);
+    CHECK(overlayDanmakuZoneRayHit(aimAbove, &surfMid, &lastLayout, 0, NULL, NULL, NULL) == 0);
+
+    // Fade-out completes at 200 ms -> useHeld == 0 -> all consumers switch together to ABOVE!
+    int useHeldDone = overlayPosFadeStepEffective(&pf, aboveLay.effectivePos, 1, 0, 1, 0.16f);
+    CHECK(useHeldDone == 0);
+    overlayPublishDanmakuLayout(&aboveLay, &heldLay, useHeldDone, 1, &depth, &lastLayout);
+    CHECK(lastLayout.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK_NEAR(overlayComputeControlBarYieldVFrac(1, lastLayout.effectivePos,
+                                                  lastLayout.botElevDeg, sBig, vBig, 0.0f),
+               0.0f, 1e-5f);
+    CHECK_NEAR(overlayComputeToastDropDeg(1, lastLayout.effectivePos,
+                                          lastLayout.botElevDeg, 18.0f),
+               18.0f, 1e-5f);
+    OverlaySurfaceGeom surfDone;
+    CHECK(overlayComputeDanmakuZoneSurface(screenPose, sw, sh, 0.0f, 0, 1, 0, 3.0f, 0.0f,
+                                           depth.midDistM, &lastLayout, &surfDone) == 1);
+    CHECK(overlayDanmakuZoneRayHit(aimAbove, &surfDone, &lastLayout, 0, NULL, NULL, NULL) == 1);
+    CHECK(overlayDanmakuZoneRayHit(aimBelow, &surfDone, &lastLayout, 0, NULL, NULL, NULL) == 0);
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -828,5 +2003,19 @@ int main(void) {
     testSubtitleDepthSeqGatingAndForwardEaseS3();
     testSubtitlePlacementAndPinnedPaletteAvoidance();
     testSubtitleFloorStabilisedAgainstHeadBobS4();
+    testG5aPercentageDepthModelAndThreeStepClamp();
+    testG5aDanmakuZoneLayoutNarrowingAndFallbacks();
+    testG5aZoneSurfaceBackingDirectDragAndShadowLadder();
+    testA2ZoneElevationLimitsRelativeToScreenCentre();
+    testA4DirectDragDoesNotOverwriteSavedOverhangBeyondCap();
+    testA5FallbackAboveDisablesGapAndRowsDragAxes();
+    testG5aReviewRound1ShouldFixB2ToB7();
+    testM1PlacedVsViewerDistanceComfortFloor();
+    testS1BucketHysteresisPaletteDragSuppressionAndFallback();
+    testT5BucketRetryBackoffDragGuardAndMaxTries();
+    testT4CrossDetentsSPlus8SPlus20MaxOnlyStripIncludesSPlus40();
+    testS6ControlBarYieldTangentSpaceExactGap();
+    testS7ResizeFallbackFadeAndScreenRadiusZeroCylinderCheck();
+    testT3PositionFadeHeldLayoutControlBarHitTestAndReadout();
     return checksDone("xr_overlay");
 }

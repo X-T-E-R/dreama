@@ -117,6 +117,40 @@ object SubtitleBitmapLayout {
     }
 
     /**
+     * Row-streaming variant of [findOpaqueBounds] using a single-row [rowBuf] (`width * 4` bytes
+     * instead of an 8 MB full-frame scratch array, F5).
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun findOpaqueBoundsRowByRow(
+        width: Int,
+        height: Int,
+        alphaThreshold: Int = 8,
+        rowBuf: IntArray = IntArray(max(0, width)),
+        readRow: (y: Int, buf: IntArray) -> Unit,
+    ): IntArray? {
+        if (width <= 0 || height <= 0 || rowBuf.size < width) return null
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until height) {
+            readRow(y, rowBuf)
+            for (x in 0 until width) {
+                val a = (rowBuf[x] ushr 24) and 0xFF
+                if (a >= alphaThreshold) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return null
+        return intArrayOf(minX, minY, maxX + 1, maxY + 1)
+    }
+
+    /**
      * Re-projects a cropped sub-rectangle `[cropLeft, cropTop, cropRight, cropBottom)` of a bitmap
      * back into normalized video-frame geometry so full-frame PGS/VobSub bitmaps render at true
      * dialogue scale rather than shrinking to fit transparent borders (T5).
@@ -374,7 +408,7 @@ class SubtitleRasterizer {
     private val bgRect = RectF()
     private val srcRect = Rect()
     private val dstRect = Rect()
-    private var cropScratch: IntArray = IntArray(0)
+    private var cropRowScratch: IntArray = IntArray(0)
 
     /** Rasterizes styled text lines into premultiplied `GL_RGBA8` [ByteBuffer]. */
     fun rasterizeText(
@@ -419,13 +453,18 @@ class SubtitleRasterizer {
                     lineAnchor = obj.lineAnchor,
                 )
                 if (SubtitleBitmapLayout.shouldCropTransparentPadding(baseInput)) {
-                    val needed = bmp.width * bmp.height
-                    if (cropScratch.size < needed) {
-                        cropScratch = IntArray(needed)
+                    // F5: scan row-by-row with a single-row buffer (~7.5 KB for 1080p vs 8 MB full frame)
+                    if (cropRowScratch.size < bmp.width) {
+                        cropRowScratch = IntArray(bmp.width)
                     }
                     val bounds = runCatching {
-                        bmp.getPixels(cropScratch, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                        SubtitleBitmapLayout.findOpaqueBounds(cropScratch, bmp.width, bmp.height)
+                        SubtitleBitmapLayout.findOpaqueBoundsRowByRow(
+                            width = bmp.width,
+                            height = bmp.height,
+                            rowBuf = cropRowScratch,
+                        ) { y, buf ->
+                            bmp.getPixels(buf, 0, bmp.width, 0, y, bmp.width, 1)
+                        }
                     }.getOrNull()
                     if (bounds == null) {
                         continue // completely transparent padded frame
@@ -615,6 +654,7 @@ class SubtitleRasterizer {
     }
 
     fun release() {
+        cropRowScratch = IntArray(0)
         if (!bitmap.isRecycled) bitmap.recycle()
     }
 

@@ -370,6 +370,7 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
         ctx->savedScreenPose = ctx->screenPose;
         ctx->savedScreenWidth = ctx->screenWidth;
         ctx->savedScreenRadius = ctx->screenRadius;
+        ctx->savedScreenPlacedDistM = ctx->screenPlacedDistM;
         ctx->roomHoldingScreen = 1;
         // Anything held would spend the rest of the drag fighting the wall
         ctx->grabMode = GRAB_NONE;
@@ -380,11 +381,13 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
         ctx->savedScreenPose = ctx->screenPose;
         ctx->savedScreenWidth = ctx->screenWidth;
         ctx->savedScreenRadius = ctx->screenRadius;
+        ctx->savedScreenPlacedDistM = ctx->screenPlacedDistM;
     }
     else if (!roomOn && ctx->roomHoldingScreen) {
         ctx->screenPose = ctx->savedScreenPose;
         ctx->screenWidth = ctx->savedScreenWidth;
         ctx->screenRadius = ctx->savedScreenRadius;
+        ctx->screenPlacedDistM = ctx->savedScreenPlacedDistM;
         ctx->roomHoldingScreen = 0;
         // A room's corner still held as the room went would carry on as a free
         // resize of the placement just handed back
@@ -449,6 +452,7 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
     ctx->screenPose.position.y = mount;
     ctx->screenPose.position.z = p.screenZ + p.screenProud;
     ctx->screenWidth = width;
+    ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
     // Once per room and picture shape rather than every frame, and once for a
     // resize, when it lets go, rather than for every step of it
     if (style != ctx->roomPlacedStyle

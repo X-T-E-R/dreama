@@ -16,6 +16,7 @@ import android.preference.PreferenceManager;
 import android.text.TextUtils;
 import android.view.Surface;
 
+import com.limelight.BuildConfig;
 import com.limelight.FileLog;
 import com.limelight.LimeLog;
 import com.limelight.R;
@@ -242,6 +243,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private XrPanels.Toast toast;
     private boolean screenAdjustActive;
     private float lastReportedContentPhi = -1.0f;
+    private float lastReportedTransportYieldV = -1.0f;
+    private boolean lastDmZoneActive;
+    private boolean lastDmZoneHover;
+    private int lastDmZoneAxis = DMZONE_AXIS_NONE;
+    private int lastDmZoneOvhTenths = Integer.MIN_VALUE;
+    private int lastDmZoneGapTenths = Integer.MIN_VALUE;
+    private int lastDmZoneRows = -1;
+    private String lastDmZoneReadoutKey;
+    private volatile int lastDanmakuArea = 1;
     private final ScreenReadout.ReadoutCache screenReadoutCache = new ScreenReadout.ReadoutCache();
     private String[] screenPresetLabels;
     private String screenInchUnit;
@@ -359,11 +369,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                       boolean dimFallback, float hoverX, float hoverY,
                                       int clickState, int rowStep, boolean rowReset,
                                       int tabStep, int pageStep) { }
+        default void onVrPaletteRaiseToggled(boolean enabled) { }
+        default void onVrPaletteShownByRaise() { }
+        default void onVrPaletteLeftHandHint() { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
         default void onVrContentDepthPhi(float phiDeg) { }
+        default void onVrTransportYieldChanged(float yieldVFrac) { }
+        default void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
+                                         int rows, boolean saved, boolean undone, boolean hover,
+                                         int effectivePos, int clampMask) { }
     }
 
     public void setInputListener(InputListener listener) {
@@ -611,6 +628,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
     private native void nativeSetPaletteHand(long ctx, boolean rightHand);
     private native void nativeSetPaletteRowMask(long ctx, int mask);
+    private native void nativeSetPaletteOptions(long ctx, boolean raiseToShow, boolean debugPoke,
+                                                boolean debugHandRaise, boolean debugHandPoke);
+    private native void nativeNotifyPalettePlaybackStart(long ctx);
+    private native void nativeMarkPaletteEdited(long ctx);
     private native void nativeOpenPaletteFromBar(long ctx);
     private native void nativeTogglePalettePin(long ctx);
     private native void nativeClosePalette(long ctx);
@@ -633,8 +654,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                                  boolean clockReset,
                                                  float areaBotFrac, float globalOpacity,
                                                  int curveMode, float customCurvePct,
-                                                 boolean floatAuto, int floatAutoOffset,
-                                                 int floatFixedSteps, float layerSpreadDeg,
+                                                 boolean floatAuto, float floatPct,
+                                                 float spreadPct,
+                                                 int position, int area, float overhangDeg,
+                                                 float gapDeg, int rows, float fontDeg,
+                                                 int backingMode, boolean shadowOn,
+                                                 boolean debugLiftInsideCap, int outlineMode,
                                                  boolean animateDepth,
                                                  float[] instances, int count);
     // depth3d G3: single-layer static subtitle surface (1440x400 RGBA8) & placement state
@@ -737,6 +762,37 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetPaletteRowMask(nativeCtx, mask);
+            }
+        }
+    }
+
+    public void setPaletteOptions(boolean raiseToShow, boolean debugPoke,
+                                  boolean debugHandRaise, boolean debugHandPoke) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPaletteOptions(nativeCtx, raiseToShow,
+                        BuildConfig.DEBUG && debugPoke,
+                        BuildConfig.DEBUG && debugHandRaise,
+                        BuildConfig.DEBUG && debugHandPoke);
+            }
+        }
+    }
+
+    public void notifyPalettePlaybackStart() {
+        if (!localMedia) {
+            return;
+        }
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeNotifyPalettePlaybackStart(nativeCtx);
+            }
+        }
+    }
+
+    public void markPaletteEdited() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeMarkPaletteEdited(nativeCtx);
             }
         }
     }
@@ -862,24 +918,38 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
-    /** Publishes the latest active danmaku instance snapshot with monotonic clock anchor to native GL. */
+    /** Formats §6.13 direct danmaku-zone drag readout strings via pure helper (B9c). */
+    public static String formatDanmakuZoneReadout(Context ctx, int axis, int totalW,
+                                                  int gapTenths, int rows, int effPos,
+                                                  int areaOrd, int clampMask) {
+        return ScreenReadout.formatDanmakuZoneReadout(
+                ctx, axis, totalW, gapTenths, rows, effPos, areaOrd, clampMask);
+    }
+
+    /** Publishes the latest active danmaku instance snapshot & §6.13 zone parameters to native GL. */
     public void setDanmakuSnapshot(boolean enabled, boolean paused,
                                    long anchorTimelineMs, long anchorMonoNs, boolean clockReset,
                                    float areaBotFrac, float globalOpacity,
                                    int curveMode, float customCurvePct,
-                                   boolean floatAuto, int floatAutoOffset, int floatFixedSteps,
-                                   float layerSpreadDeg, boolean animateDepth,
+                                   boolean floatAuto, float floatPct, float spreadPct,
+                                   int position, int area, float overhangDeg, float gapDeg,
+                                   int rows, float fontDeg, int backingMode, boolean shadowOn,
+                                   boolean debugLiftInsideCap, int outlineMode,
+                                   boolean animateDepth,
                                    float[] instances, int count) {
         if (!localMedia) {
             return;
         }
+        lastDanmakuArea = area;
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetDanmakuSnapshot(nativeCtx, enabled, paused,
                         anchorTimelineMs, anchorMonoNs, clockReset,
                         areaBotFrac, globalOpacity,
-                        curveMode, customCurvePct, floatAuto, floatAutoOffset,
-                        floatFixedSteps, layerSpreadDeg, animateDepth, instances, count);
+                        curveMode, customCurvePct, floatAuto, floatPct, spreadPct,
+                        position, area, overhangDeg, gapDeg, rows, fontDeg,
+                        backingMode, shadowOn, debugLiftInsideCap, outlineMode,
+                        animateDepth, instances, count);
             }
         }
     }
@@ -1766,6 +1836,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         screenReadoutCache.reset();
         screenAdjustActive = false;
         lastReportedContentPhi = -1.0f;
+        lastReportedTransportYieldV = -1.0f;
+        lastDmZoneActive = false;
+        lastDmZoneHover = false;
+        lastDmZoneAxis = DMZONE_AXIS_NONE;
+        lastDmZoneOvhTenths = Integer.MIN_VALUE;
+        lastDmZoneGapTenths = Integer.MIN_VALUE;
+        lastDmZoneRows = -1;
+        lastDmZoneReadoutKey = null;
         cogMarks = new XrPanels.Marks();
         cogClock = new XrPanels.ClockStrip();
         clock = new XrClock(prefsContext);
@@ -1781,6 +1859,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
+        nativeSetPaletteOptions(nativeCtx, prefs.vrPaletteRaiseToShow,
+                BuildConfig.DEBUG && prefs.vrPaletteDebugPoke,
+                BuildConfig.DEBUG && prefs.vrPaletteDebugHandRaise,
+                BuildConfig.DEBUG && prefs.vrPaletteDebugHandPoke);
         nativeSetPassthroughDim(nativeCtx, localMedia && prefs.vrPassthroughDim && passthroughOn);
         if (localMedia && !initialStereoLive) {
             stereoLive = false;
@@ -2105,6 +2187,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         inputState[IN_PALETTE_ROW_RESET] != 0.0f,
                         (int)inputState[IN_PALETTE_TAB_STEP],
                         (int)inputState[IN_PALETTE_PAGE_STEP]);
+                if (inputState[IN_PALETTE_RAISE_TOGGLED] != 0.0f) {
+                    inputListener.onVrPaletteRaiseToggled(inputState[IN_PALETTE_RAISE_ENABLED] != 0.0f);
+                }
+                if (inputState[IN_PALETTE_SHOWN_BY_RAISE] != 0.0f) {
+                    inputListener.onVrPaletteShownByRaise();
+                }
+                if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
+                    inputListener.onVrPaletteLeftHandHint();
+                }
                 float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
                 if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {
                     lastReportedContentPhi = contentPhi;
@@ -2122,6 +2213,40 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 if (inputState[IN_SUBTITLE_UNAVAILABLE] != 0.0f
                         && subtitleUnavailableNotified.compareAndSet(false, true)) {
                     inputListener.onVrSubtitleUnavailable();
+                }
+                float yieldV = inputState[IN_TRANSPORT_YIELD_V];
+                if (Math.abs(yieldV - lastReportedTransportYieldV) >= 0.002f) {
+                    lastReportedTransportYieldV = yieldV;
+                    inputListener.onVrTransportYieldChanged(yieldV);
+                }
+                boolean dmActive = inputState[IN_DMZONE_ACTIVE] != 0.0f;
+                boolean dmHover = inputState[IN_DMZONE_HOVER] != 0.0f;
+                boolean dmSaved = inputState[IN_DMZONE_SAVED] != 0.0f;
+                boolean dmUndone = inputState[IN_DMZONE_UNDONE] != 0.0f;
+                int dmAxis = (int)inputState[IN_DMZONE_AXIS];
+                int dmOvhTenths = (int)inputState[IN_DMZONE_OVERHANG_TENTHS];
+                int dmGapTenths = (int)inputState[IN_DMZONE_GAP_TENTHS];
+                int dmRows = (int)inputState[IN_DMZONE_ROWS];
+                int dmEffPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
+                int dmClampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
+                boolean dmChanged = dmActive != lastDmZoneActive
+                        || dmHover != lastDmZoneHover
+                        || dmSaved || dmUndone
+                        || (dmActive && (dmAxis != lastDmZoneAxis
+                                || dmOvhTenths != lastDmZoneOvhTenths
+                                || dmGapTenths != lastDmZoneGapTenths
+                                || dmRows != lastDmZoneRows));
+                if (dmChanged) {
+                    lastDmZoneActive = dmActive;
+                    lastDmZoneHover = dmHover;
+                    lastDmZoneAxis = dmAxis;
+                    lastDmZoneOvhTenths = dmOvhTenths;
+                    lastDmZoneGapTenths = dmGapTenths;
+                    lastDmZoneRows = dmRows;
+                    inputListener.onVrDanmakuZoneDrag(
+                            dmActive, dmAxis,
+                            dmOvhTenths / 10.0f, dmGapTenths / 10.0f, dmRows,
+                            dmSaved, dmUndone, dmHover, dmEffPos, dmClampMask);
                 }
             }
         }
@@ -2599,6 +2724,44 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             return;
         }
         screenReadoutCache.reset();
+        if (localMedia && inputState[IN_DMZONE_ACTIVE] != 0.0f
+                && toast != null && prefsContext != null) {
+            int axis = (int)inputState[IN_DMZONE_AXIS];
+            int ovhTenths = (int)inputState[IN_DMZONE_EFF_OVERHANG_TENTHS];
+            int gapTenths = (int)inputState[IN_DMZONE_EFF_GAP_TENTHS];
+            int rows = (int)inputState[IN_DMZONE_EFF_ROWS];
+            int effPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
+            int clampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
+            int effWTenths = (int)inputState[IN_DMZONE_EFF_WIDTH_TENTHS];
+            int minWTenths = (int)inputState[IN_DMZONE_MIN_WIDTH_TENTHS];
+            int maxWTenths = (int)inputState[IN_DMZONE_MAX_WIDTH_TENTHS];
+            float fallbackFov = prefConfig != null ? ScreenReadout.fovDegFromFlatWidth(
+                    prefConfig.vrScreenSize / 10.0f, prefConfig.vrDistance / 10.0f) : 50.0f;
+            // S5: Use drawn width and effective min/max exported directly from native lastLayout.
+            float effW = effWTenths > 0 ? (effWTenths / 10.0f) : (fallbackFov + 2.0f * (ovhTenths / 10.0f));
+            float minW = minWTenths > 0 ? (minWTenths / 10.0f) : (fallbackFov + 8.0f);
+            float maxW = maxWTenths > 0 ? (maxWTenths / 10.0f) : Math.min(100.0f, fallbackFov + 50.0f);
+            float screenFov = effW - 2.0f * (ovhTenths / 10.0f);
+            if (screenFov < ScreenReadout.FOV_MIN_DEG) {
+                screenFov = fallbackFov;
+            }
+            int curArea = lastDanmakuArea;
+            ScreenReadout.DanmakuZoneReadoutBar bar = ScreenReadout.computeDanmakuZoneReadoutBar(
+                    axis, effW, minW, maxW, screenFov, gapTenths, rows, effPos);
+            int totalW = bar.displayWidthDeg;
+            String key = axis + "|" + totalW + "|" + minWTenths + "|" + maxWTenths + "|"
+                    + gapTenths + "|" + rows + "|" + effPos + "|" + clampMask + "|" + curArea;
+            if (!key.equals(lastDmZoneReadoutKey)) {
+                lastDmZoneReadoutKey = key;
+                String readoutText = formatDanmakuZoneReadout(
+                        prefsContext, axis, totalW, gapTenths, rows, effPos, curArea, clampMask);
+                nativeUploadToast(nativeCtx,
+                        toast.drawScreenReadout(readoutText, bar.progress, bar.ticks, bar.tickLabels),
+                        TOAST_DMZONE_READOUT, 0);
+            }
+            return;
+        }
+        lastDmZoneReadoutKey = null;
         int kind = (int)inputState[IN_TOAST];
         if (kind < 0 || toast == null || prefsContext == null) {
             return;

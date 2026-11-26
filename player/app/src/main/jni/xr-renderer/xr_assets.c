@@ -381,6 +381,11 @@ int uploadPointerArt(XrCtx* ctx) {
         }
     }
 
+    // Q8/S9 (§6.3): Orientation-independent near-ray beam strip below the dot — Y-symmetric
+    // Gaussian cross-section with hand->tip 10% alpha fade strictly along +X (width).
+    paletteFillNearBeamStripRgba(px + (PTR_NEAR_BEAM_Y * PTR_TEX_W) * 4,
+                                 PTR_TEX_W, PTR_NEAR_BEAM_H);
+
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
     if (checkXr(xrAcquireSwapchainImage(ctx->pointerSwapchain, &acquire, &index),
@@ -1227,7 +1232,65 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteRowMask(JNIEnv* env,
     }
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.hasRowMask = 1;
-    ctx->localPending.rowMask = mask & 0xF;
+    // Bits 0..3: adjustable rows; bits 4..7: continuous slider rows (§6.3 near-ray drag vs release-lock)
+    ctx->localPending.rowMask = mask & 0xFF;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteOptions(JNIEnv* env, jobject thiz,
+                                                                    jlong handle,
+                                                                    jboolean raiseToShow,
+                                                                    jboolean debugPoke,
+                                                                    jboolean debugHandRaise,
+                                                                    jboolean debugHandPoke) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasRaiseToShow = 1;
+    ctx->localPending.raiseToShow = raiseToShow ? 1 : 0;
+    ctx->localPending.hasDebugPoke = 1;
+    ctx->localPending.hasDebugHandRaise = 1;
+    ctx->localPending.hasDebugHandPoke = 1;
+#ifdef XR_DEBUG_KNOBS
+    ctx->localPending.debugPoke = debugPoke ? 1 : 0;
+    ctx->localPending.debugHandRaise = debugHandRaise ? 1 : 0;
+    ctx->localPending.debugHandPoke = debugHandPoke ? 1 : 0;
+#else
+    (void)debugPoke;
+    (void)debugHandRaise;
+    (void)debugHandPoke;
+    ctx->localPending.debugPoke = 0;
+    ctx->localPending.debugHandRaise = 0;
+    ctx->localPending.debugHandPoke = 0;
+#endif
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeNotifyPalettePlaybackStart(JNIEnv* env,
+                                                                             jobject thiz,
+                                                                             jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    paletteMailboxPostPlaybackStart(&ctx->localPending.paletteMailbox);
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeMarkPaletteEdited(JNIEnv* env, jobject thiz,
+                                                                    jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    paletteMailboxPostMarkEdited(&ctx->localPending.paletteMailbox);
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 

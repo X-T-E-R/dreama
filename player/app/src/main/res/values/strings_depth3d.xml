@@ -799,4 +799,104 @@
     <string name="settings_sub_curve_sub">默认跟随屏幕曲度；也可设为平面或自定义更平缓的曲度</string>
     <string name="settings_sub_curve_custom_title">字幕自定义曲度</string>
     <string name="settings_sub_curve_custom_sub">按 5%% 步进调整；曲面屏前会自动前移保持边缘安全距离</string>
+
+    <!-- G5a: Cross-screen stereoscopic danmaku zone (§6.13) -->
+    <string name="vr_palette_row_dm_pos">位置</string>
+    <string name="vr_palette_dm_pos_cross">跨屏</string>
+    <string name="vr_palette_dm_pos_above">上方</string>
+    <string name="vr_palette_dm_pos_below">下方</string>
+    <string name="vr_palette_dm_pos_inside">屏内</string>
+    <string name="vr_palette_danmaku_more_zone">更多：弹幕区 · 字号 · 屏蔽</string>
+    <string name="vr_palette_danmaku_more_look">字号 · 速度</string>
+    <string name="vr_palette_row_dm_width">宽度</string>
+    <string name="vr_palette_row_dm_gap">离画面</string>
+    <string name="vr_palette_row_dm_rows">行数</string>
+    <string name="vr_palette_row_dm_depth">深度</string>
+    <string name="vr_palette_dm_rows_fmt">%1$d 行</string>
+    <string name="vr_palette_dm_gap_overlap_fmt">压住 %1$s°</string>
+    <string name="vr_palette_dm_width_inside_disabled">屏内时和屏幕一样宽</string>
+    <string name="vr_palette_dm_depth_cross_hint">在画面前面 · 去 3D 页调</string>
+    <string name="vr_palette_dm_depth_inside_hint">屏内最多浮 10%%</string>
+    <string name="vr_palette_dm_unsupported_banner">这个片源没有弹幕 · 下面的设置对所有片子生效</string>
+    <string name="vr_palette_dm_clamp_no_cyl">不支持曲面</string>
+    <string name="vr_palette_dm_clamp_room">影院墙宽限制</string>
+    <string name="vr_palette_dm_clamp_screen_big">屏幕太大</string>
+    <string name="vr_palette_dm_below_fallback_banner">屏幕太大，下方放不下，暂时放在上方</string>
+    <string name="vr_palette_sub_depth_decoupled">贴着画面 · 自动避开前景 +0.10°</string>
+
+    <string name="vr_toast_float_readout">漂浮感 %1$d%% · 中层 %2$s m · 画面 %3$s m</string>
+    <string name="vr_toast_float_readout_inside">漂浮感 %1$d%% · 屏内上限 · 中层 %2$s m</string>
+    <string name="vr_toast_float_readout_close">漂浮感 %1$d%% · 屏幕太近 · 中层 %2$s m</string>
+    <string name="vr_toast_float_flat">漂浮感 贴屏 · 与画面同深</string>
+    <string name="vr_toast_layer_readout">层次 %1$s · 远 %2$s m · 中 %3$s m · 近 %4$s m</string>
+
+    <string name="vr_dmzone_readout_width">↔ 宽 %1$d°</string>
+    <string name="vr_dmzone_readout_width_clamped">↔ 宽 %1$d° · %2$s</string>
+    <string name="vr_dmzone_readout_width_cross">↔ 宽 %1$d° · %2$s · %3$s</string>
+    <string name="vr_dmzone_readout_width_cross_clamped">↔ 宽 %1$d° · %2$s · %3$s · %4$s</string>
+    <string name="vr_dmzone_readout_width_strip">↔ 宽 %1$d° · %2$s · %3$d 行</string>
+    <string name="vr_dmzone_readout_width_strip_clamped">↔ 宽 %1$d° · %2$s · %3$d 行 · %4$s</string>
+    <string name="vr_dmzone_readout_gap">↕ 离画面 %1$s° · 宽 %2$d° · %3$d 行</string>
+    <string name="vr_dmzone_readout_gap_overlap">↕ 压住画面 %1$s° · 宽 %2$d° · %3$d 行</string>
+    <string name="vr_dmzone_readout_rows">☰ %1$d 行 · 宽 %2$d° · 离画面 %3$s°</string>
+    <string name="vr_dmzone_readout_rows_overlap">☰ %1$d 行 · 宽 %2$d° · 压住画面 %3$s°</string>
+    <string name="vr_toast_dmzone_hover_hint">按住握把拖动 · 推摇杆改宽度和行数</string>
+    <string name="vr_toast_dmzone_hover_hint_cross">推摇杆改宽度</string>
+    <string name="vr_toast_dmzone_hover_hint_strip">按住握把拖动 · 推摇杆改宽度和行数</string>
+    <string name="vr_toast_dmzone_undone">已恢复弹幕区位置</string>
+    <string name="vr_toast_dmzone_migrated">弹幕现在从屏幕外飞过来 · 在调色板弹幕页可以改回屏内</string>
+
+    <string name="vr_danmaku_preview_line1">弹幕预览</string>
+    <string name="vr_danmaku_preview_line2">从右边飞进来</string>
+    <string name="vr_danmaku_preview_line3">这一行离你最近</string>
+    <string name="vr_danmaku_preview_line4">第 4 行</string>
+    <string name="vr_danmaku_preview_line5">第 5 行</string>
+    <string name="vr_danmaku_preview_top">顶部弹幕停在这里</string>
+
+    <string name="settings_float_title">弹幕漂浮感</string>
+    <string name="settings_float_sub">弹幕浮在画面前方的比例；自动开启时会避开 3D 前景物体</string>
+    <string name="settings_float_auto_label">自动避让</string>
+    <string name="settings_depth_layer_title">弹幕景深层次</string>
+    <string name="settings_depth_layer_sub">滚动弹幕分到远中近三层，增强穿屏立体层次感</string>
+    <string name="settings_danmaku_pos_title">弹幕位置</string>
+    <string name="settings_danmaku_pos_sub">默认跨屏从画面外飞过；也可放到画面上方、下方或退回屏内</string>
+    <string name="settings_danmaku_width_title">弹幕区宽度</string>
+    <string name="settings_danmaku_width_sub">左右超出画面的跨屏总宽度（相对当前屏幕视角）</string>
+    <string name="settings_danmaku_gap_title">离画面距离</string>
+    <string name="settings_danmaku_gap_sub">上方或下方弹幕区边缘与画面之间的间隔视角</string>
+    <string name="settings_danmaku_rows_title">弹幕行数</string>
+    <string name="settings_danmaku_rows_sub">上方或下方弹幕区同时显示的行数（1–5 行）</string>
+    <string name="settings_danmaku_backing_title">离屏衬底</string>
+    <string name="settings_danmaku_backing_sub">透视模式下在画面外的弹幕背后加柔和暗底，自动模式随调暗联动</string>
+    <string name="settings_danmaku_backing_auto">自动</string>
+    <string name="settings_danmaku_backing_off">关</string>
+    <string name="settings_danmaku_backing_on">开</string>
+    <string name="settings_danmaku_shadow_title">弹幕影子</string>
+    <string name="settings_danmaku_shadow_sub">实验项：在画面平面投射柔和影子增强悬空感（额外占 1 个合成层）</string>
+    <string name="settings_danmaku_reset_zone_title">恢复弹幕位置默认</string>
+    <string name="settings_danmaku_reset_zone_sub">将跨屏、上方、下方的宽度、离画面距离与行数恢复为默认</string>
+    <string name="settings_danmaku_reset_zone_done">已恢复所有弹幕区默认位置</string>
+    <string name="settings_danmaku_reset_zone_btn">恢复默认</string>
+    <string name="settings_debug_lift_inside_title">调试：放开屏内漂浮上限</string>
+    <string name="settings_debug_lift_inside_sub">仅 Debug 构建可见：取消屏内 10%% 漂浮上限用于对比边缘窗口违和感</string>
+
+    <!-- G5b: Raise-to-show hand palette & near-ray interaction (§6.3) -->
+    <string name="settings_palette_raise_title">抬手显示调色板</string>
+    <string name="settings_palette_raise_sub">抬起手柄并将正面转向自己时自动显示；播放中长按 ≡ 可随时开关</string>
+    <string name="settings_palette_debug_poke_title">调试：手柄戳调色板</string>
+    <string name="settings_palette_debug_poke_sub">仅 Debug 构建可见：开启后可用另一只手柄前端轻触调色板测试近距离操作</string>
+    <string name="settings_palette_debug_hand_raise_title">调试：手势抬掌显示调色板</string>
+    <string name="settings_palette_debug_hand_raise_sub">仅 Debug 构建可见：手势追踪下默认钉在空中由「调整」打开；开启后测试抬手心自动显示</string>
+    <string name="settings_palette_debug_hand_poke_title">调试：手势食指戳调色板</string>
+    <string name="settings_palette_debug_hand_poke_sub">仅 Debug 构建可见：手势追踪下默认使用捏合射线；开启后测试正面接近食指直接戳击</string>
+    <string name="vr_toast_raise_off">抬手显示 已关 · 长按 ≡ 打开</string>
+    <string name="vr_toast_raise_on">抬手显示 已开</string>
+    <string name="vr_toast_left_hand_discovery">射线可以换到左手：设置 › 手柄与手势</string>
+    <string name="vr_toast_right_hand_discovery">射线可以换到右手：设置 › 手柄与手势</string>
+    <string name="vr_hint_raise_intro_left">抬起左手，看看手柄</string>
+    <string name="vr_hint_raise_intro_right">抬起右手，看看手柄</string>
+    <string name="vr_hint_raise_controls">放下手就收起 · 按 ≡ 可以钉在空中</string>
+    <string name="vr_hint_bar_try_raise_left">下次抬起左手就能看到</string>
+    <string name="vr_hint_bar_try_raise_right">下次抬起右手就能看到</string>
+    <string name="vr_hint_hand_tired_pin">手酸了可以按 ≡ 钉在空中</string>
 </resources>

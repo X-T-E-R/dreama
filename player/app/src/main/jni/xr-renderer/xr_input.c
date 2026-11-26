@@ -667,6 +667,10 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
     if (!ctx->jointTracking || ctx->handTrackers[hand] == XR_NULL_HANDLE) {
         ctx->pinchPointValid[hand] = 0;
         ctx->handRayValid[hand] = 0;
+        ctx->palmValid[hand] = 0;
+        ctx->palmTracked[hand] = 0;
+        ctx->palmOpen[hand] = 0;
+        ctx->indexTipValid[hand] = 0;
         return;
     }
 
@@ -697,7 +701,58 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
     if (!located) {
         ctx->pinchPointValid[hand] = 0;
         ctx->handRayValid[hand] = 0;
+        ctx->palmValid[hand] = 0;
+        ctx->palmTracked[hand] = 0;
+        ctx->palmOpen[hand] = 0;
+        ctx->indexTipValid[hand] = 0;
         return;
+    }
+
+    // depth3d G5b/M3: capture palm pose (per-hand latched VALID vs TRACKED), open-hand check, and index fingertip
+    const XrHandJointLocationEXT* palm = &joints[XR_HAND_JOINT_PALM_EXT];
+    int palmValid = 0, palmTracked = 0;
+    int palmTrackMode = paletteClassifyLocationFlagsForHand(
+            &ctx->palette.palmTrackLatch, hand, (uint64_t)palm->locationFlags,
+            &palmValid, &palmTracked);
+    if (palmTrackMode != PALETTE_TRACK_MODE_NONE) {
+        LOGI("depth3d: hand %d palm tracking mode: %s", hand,
+             palmTrackMode == PALETTE_TRACK_MODE_TRACKED_BIT
+                     ? "TRACKED bits active" : "VALID-only fallback (no TRACKED bits seen yet)");
+    }
+    if (palmValid) {
+        // OpenXR palm joint: -Y points out of the palm, -Z points toward fingers, +X right/left.
+        // Convert to palette-palm convention (+Z out of palm, +Y toward fingers) so base normal
+        // faces eyes when the user holds their palm toward their face.
+        Vec3 pOut = quatRotate(palm->pose.orientation, (Vec3){ 0.0f, -1.0f, 0.0f });
+        Vec3 pFing = quatRotate(palm->pose.orientation, (Vec3){ 0.0f, 0.0f, -1.0f });
+        Vec3 pX = vecNorm(vecCross(pFing, pOut));
+        Vec3 pY = vecCross(pOut, pX);
+        ctx->palmPose[hand].position = palm->pose.position;
+        ctx->palmPose[hand].orientation = quatFromBasis(pX, pY, pOut);
+        ctx->palmValid[hand] = 1;
+        ctx->palmTracked[hand] = palmTracked;
+        // Open palm: middle & ring tips extended (>= 6.5 cm from palm) and not pinching
+        const XrHandJointLocationEXT* midTip = &joints[XR_HAND_JOINT_MIDDLE_TIP_EXT];
+        const XrHandJointLocationEXT* ringTip = &joints[XR_HAND_JOINT_RING_TIP_EXT];
+        int tipsOk = (midTip->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)
+                && (ringTip->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+        int openHand = 0;
+        if (tipsOk) {
+            Vec3 pp = { palm->pose.position.x, palm->pose.position.y, palm->pose.position.z };
+            Vec3 mp = { midTip->pose.position.x, midTip->pose.position.y, midTip->pose.position.z };
+            Vec3 rp = { ringTip->pose.position.x, ringTip->pose.position.y, ringTip->pose.position.z };
+            Vec3 dm = vecSub(mp, pp);
+            Vec3 dr = vecSub(rp, pp);
+            float dMid = sqrtf(vecDot(dm, dm));
+            float dRing = sqrtf(vecDot(dr, dr));
+            openHand = (dMid >= 0.065f && dRing >= 0.060f && !ctx->aimPinch[hand] && !ctx->pinchDown[hand]) ? 1 : 0;
+        }
+        ctx->palmOpen[hand] = openHand;
+    }
+    else {
+        ctx->palmValid[hand] = 0;
+        ctx->palmTracked[hand] = 0;
+        ctx->palmOpen[hand] = 0;
     }
 
     if (headValid) {
@@ -710,6 +765,15 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
 
     const XrHandJointLocationEXT* thumb = &joints[XR_HAND_JOINT_THUMB_TIP_EXT];
     const XrHandJointLocationEXT* index = &joints[XR_HAND_JOINT_INDEX_TIP_EXT];
+    if (index->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
+        ctx->indexTipPos[hand].x = index->pose.position.x;
+        ctx->indexTipPos[hand].y = index->pose.position.y;
+        ctx->indexTipPos[hand].z = index->pose.position.z;
+        ctx->indexTipValid[hand] = 1;
+    }
+    else {
+        ctx->indexTipValid[hand] = 0;
+    }
     if (!(thumb->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)
             || !(index->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
         ctx->pinchPointValid[hand] = 0;
@@ -748,9 +812,13 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
 
     float oldW = ctx->screenWidth;
     float oldR = ctx->screenRadius;
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
     Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     int migrated = 0;
-    int reseeded = screenUpdatePlacement(&ps, headRef, distance, quadWidth, curvature,
+    // M1: For localMedia, legacy pose curve migration measures from the same localSpace origin
+    // as nativeSetScreenPose / reseed / xr_room (leaving PC streaming path untouched).
+    int reseeded = screenUpdatePlacement(&ps, ctx->localMedia ? origin : headRef,
+                                         distance, quadWidth, curvature,
                                          ctx->cylinderSupported, &migrated);
     ctx->placementValid = ps.placementValid;
     ctx->sliderSeen = ps.sliderSeen;
@@ -759,6 +827,9 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     ctx->screenPose = ps.screenPose;
     ctx->screenWidth = ps.screenWidth;
     ctx->screenRadius = ps.screenRadius;
+    if (reseeded || ctx->screenPlacedDistM < 0.25f) {
+        ctx->screenPlacedDistM = reseeded ? distance : screenPlacedDistanceFromOrigin(ctx->screenPose);
+    }
     ctx->poseNeedsCurveMigration = ps.poseNeedsCurveMigration;
     ctx->poseDirty = ps.poseDirty;
     ctx->grabMode = ps.grabMode;
@@ -795,6 +866,22 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     }
     if (cmd.hasRowMask) {
         ctx->paletteActiveRowMask = cmd.rowMask;
+    }
+    if (cmd.hasRaiseToShow) {
+        paletteSetRaiseToShow(&ctx->palette, cmd.raiseToShow);
+        LOGI("depth3d: palette raise-to-show %s", cmd.raiseToShow ? "on" : "off");
+    }
+    if (cmd.hasDebugPoke) {
+        paletteSetDebugPoke(&ctx->palette, cmd.debugPoke);
+    }
+    if (cmd.hasDebugHandRaise) {
+        paletteSetDebugHandRaise(&ctx->palette, cmd.debugHandRaise);
+    }
+    if (cmd.hasDebugHandPoke) {
+        paletteSetDebugHandPoke(&ctx->palette, cmd.debugHandPoke);
+    }
+    if (paletteMailboxDrain(&cmd.paletteMailbox, &ctx->palette, nowNs())) {
+        LOGI("depth3d: palette playback-start raise cooldown applied");
     }
     if (cmd.close) {
         ctx->paletteCloseRequested = 1;
@@ -866,6 +953,9 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->screenPose = ps.screenPose;
         ctx->screenWidth = ps.screenWidth;
         ctx->screenRadius = ps.screenRadius;
+        if (ps.placementValid && roomEffective(ctx) <= 0) {
+            ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+        }
         ctx->poseDirty = ps.poseDirty;
     }
     if (cmd.hasSubtitleState && ctx->localMedia) {
@@ -904,6 +994,7 @@ void recentreScreen(XrCtx* ctx) {
         ctx->recentredInRoom = 1;
     }
     else {
+        ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         ctx->poseDirty = 1;
     }
     Vec3 back = { 0.0f, 0.0f, 1.0f };
@@ -1051,6 +1142,10 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         int stillThere = valid[ctx->grabHand]
                 || (ctx->grabByGaze && pinchTracked(ctx, ctx->grabHand));
         if (!stillHeld || !stillThere) {
+            // M1/T1: Refresh placed distance from origin on move-bar release
+            if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
+                screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+            }
             // Persist where it ended up, not every frame of the drag
             ctx->grabMode = GRAB_NONE;
             ctx->grabByGaze = 0;
@@ -1152,43 +1247,20 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
 
     int h = ctx->grabHand;
     if (ctx->grabMode == GRAB_MOVE) {
+        Vec3 carry = { 0.0f, 0.0f, 0.0f };
         if (ctx->grabByGaze) {
             // Nothing to attach to, since the eyes did the pointing. The
             // picture slides by however far the hand has carried it.
             Vec3 travel = vecSub(gazeHandPos(ctx, aims, h), ctx->grabHandStart);
-            Vec3 carry = gazeDragCarry(ctx, &ctx->grabRamp, travel, ctx->lastInputNs);
-            ctx->screenPose.position.x = ctx->grabScreen.position.x + carry.x * ctx->grabScale;
-            ctx->screenPose.position.y = ctx->grabScreen.position.y + carry.y * ctx->grabScale;
-            ctx->screenPose.position.z = ctx->grabScreen.position.z + carry.z * ctx->grabScale;
+            carry = gazeDragCarry(ctx, &ctx->grabRamp, travel, ctx->lastInputNs);
         }
-        else {
-            // Where it goes is still the rigid attach: the offset from the
-            // hand is carried round by the full hand turn, so the screen swings
-            // with the same leverage it always did rather than sliding flat.
-            XrQuaternionf turn = quatMul(aims[h].orientation,
-                                         quatConj(ctx->grabAim.orientation));
-            Vec3 offset = { ctx->grabScreen.position.x - ctx->grabAim.position.x,
-                            ctx->grabScreen.position.y - ctx->grabAim.position.y,
-                            ctx->grabScreen.position.z - ctx->grabAim.position.z };
-            Vec3 moved = quatRotate(turn, offset);
-
-            ctx->screenPose.position.x = aims[h].position.x + moved.x;
-            ctx->screenPose.position.y = aims[h].position.y + moved.y;
-            ctx->screenPose.position.z = aims[h].position.z + moved.z;
-        }
-
-        // Which way it faces does not. Inheriting the wrist tumbled the
-        // picture on all three axes, so instead it keeps the tilt and roll it
-        // was picked up with and turns to face the viewer from wherever it has
-        // been dragged to.
-        float hx = ctx->headPos.x - ctx->screenPose.position.x;
-        float hz = ctx->headPos.z - ctx->screenPose.position.z;
-        // Dragged directly over or under the head there is no sensible way to
-        // face, and the yaw would spin on noise. Keep last frame's.
-        if (hx * hx + hz * hz > 0.0025f) {
-            ctx->screenPose.orientation = screenOrient(atan2f(hx, hz), ctx->grabPitch,
-                                                       ctx->grabRoll);
-        }
+        // M1/T1: Move screen (gaze-carry or rigid-attach), keep tilt/roll facing viewer,
+        // and update screenPlacedDistM from canonical origin every GRAB_MOVE frame.
+        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        screenGrabMoveStep(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
+                           carry, ctx->grabScale, headNow,
+                           ctx->grabPitch, ctx->grabRoll,
+                           &ctx->screenPose, &ctx->screenPlacedDistM);
         return;
     }
 
@@ -1307,6 +1379,9 @@ static Vec3 furniturePoint(XrCtx* ctx, int hover, float u, float v, XrPosef scre
     }
     if (hover == HOVER_PALETTE || hover == HOVER_PALETTE_DEADZONE) {
         return screenPoint(u, v, ctx->palettePose.pose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0);
+    }
+    if (hover == HOVER_DANMAKU_ZONE) {
+        return ctx->dmZoneHitWorld;
     }
     return screenPoint(u, v, screenPose, ctx->screenWidth, height, radius, curved);
 }
@@ -1515,6 +1590,9 @@ static void releaseInput(XrCtx* ctx, float* out) {
     // And the eyes are not being asked for, which is not their going missing
     gazeBridgeTrack(&ctx->gazeBridge, 0, 0, 0);
     if (ctx->grabMode != 0) {
+        if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
+            screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+        }
         // Dropping focus mid grab has to count as letting go, or the
         // anchor is stale when focus comes back and the screen jumps
         ctx->grabMode = 0;
@@ -1522,20 +1600,22 @@ static void releaseInput(XrCtx* ctx, float* out) {
         ctx->poseDirty = 1;
     }
     if (ctx->screenAdjustActive) {
-        if (ctx->adjustSnapValid) {
-            ctx->screenPose = ctx->adjustSnapPose;
-            ctx->screenWidth = ctx->adjustSnapWidth;
-            ctx->screenRadius = ctx->adjustSnapRadius;
-            ctx->adjustSnapValid = 0;
-        }
+        // M2: Focus loss restores pose, width, radius AND screenPlacedDistM identically to B-undo
+        screenAdjustSnapshotRestore(&ctx->adjustSnap, &ctx->screenPose, &ctx->screenWidth,
+                                    &ctx->screenRadius, &ctx->screenPlacedDistM);
         ctx->screenAdjustActive = 0;
     }
     ctx->uiHapticSecondAtNs = 0;
     screenInputReset(&ctx->screenCtrl);
+    danmakuZoneDragReset(&ctx->dmZoneDrag);
+    memset(&ctx->dmZoneOut, 0, sizeof(ctx->dmZoneOut));
+    paletteOnSystemOverlay(&ctx->palette, nowNs());
     paletteEndDrag(&ctx->palette);
     ctx->paletteDragHand = -1;
     ctx->paletteSliderDragging = 0;
     ctx->paletteSliderHand = -1;
+    ctx->paletteNearRayActive = 0;
+    ctx->paletteRayOnLastFrame = 0;
     ctx->palettePose.visible = 0;
     if (ctx->cogDragSlider >= 0) {
         // Same for a slider: a drag must not survive the trigger it
@@ -1603,6 +1683,15 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
                       f->radius, f->curved, &pu, &pv)) {
         picture = hoverTest(pu, pv, ctx->screenWidth, f->height, f->cornerSide,
                             &f->corners[h]);
+        if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible
+                && ctx->transportYieldVFrac > 0.0f) {
+            float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                        ctx->stereoSourceFormat);
+            float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
+            if (screenTransportBarHitYielded(pu, pv, vAspect, ctx->transportYieldVFrac)) {
+                picture = HOVER_SCREEN;
+            }
+        }
     }
     if (picture == HOVER_SCREEN) {
         f->hovers[h] = picture;
@@ -1666,6 +1755,16 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], ctx->screenWidth, f->height,
                                   f->cornerSide, &f->corners[h]);
+            if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible
+                    && ctx->transportYieldVFrac > 0.0f) {
+                float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                            ctx->stereoSourceFormat);
+                float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
+                if (screenTransportBarHitYielded(f->hitU[h], f->hitV[h], vAspect,
+                                                 ctx->transportYieldVFrac)) {
+                    hover = HOVER_SCREEN;
+                }
+            }
             f->hovers[h] = furnitureHover(ctx, hover, f->hitU[h], f->hitV[h], &f->bar);
         }
     }
@@ -3400,9 +3499,25 @@ static void applyUiHaptic(XrCtx* ctx, int hapticEvent, int hand, int64_t now) {
 }
 
 static void applyPaletteHaptic(XrCtx* ctx, int kind, int hand, int64_t now) {
-    if (kind == PALETTE_HAPTIC_TICK) {
+    // §6.3: NEVER vibrate the palette mount hand while hand-mounted (avoids shaking the panel!)
+    if (ctx->palette.open && !ctx->palette.pinned && hand == paletteMountHand(&ctx->palette)) {
+        hand = paletteOpHand(&ctx->palette);
+    }
+    if (kind == PALETTE_HAPTIC_LAND) {
+        sendUiHapticPulse(ctx, hand, (int64_t)PALETTE_HAPTIC_LAND_MS * 1000000LL,
+                          PALETTE_HAPTIC_LAND_AMP);
+    }
+    else if (kind == PALETTE_HAPTIC_ROW) {
+        sendUiHapticPulse(ctx, hand, (int64_t)PALETTE_HAPTIC_ROW_MS * 1000000LL,
+                          PALETTE_HAPTIC_ROW_AMP);
+    }
+    else if (kind == PALETTE_HAPTIC_TICK) {
         sendUiHapticPulse(ctx, hand, (int64_t)PALETTE_HAPTIC_TICK_MS * 1000000LL,
                           PALETTE_HAPTIC_TICK_AMP);
+    }
+    else if (kind == PALETTE_HAPTIC_CLICK) {
+        sendUiHapticPulse(ctx, hand, (int64_t)PALETTE_HAPTIC_CLICK_MS * 1000000LL,
+                          PALETTE_HAPTIC_CLICK_AMP);
     }
     else if (kind == PALETTE_HAPTIC_DETENT) {
         sendUiHapticPulse(ctx, hand, (int64_t)PALETTE_HAPTIC_DETENT_MS * 1000000LL,
@@ -3419,24 +3534,48 @@ static void applyPaletteHaptic(XrCtx* ctx, int kind, int hand, int64_t now) {
     }
 }
 
-static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, XrPosef* outGrip) {
+static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, int handTracking,
+                             XrPosef* outGrip, int* outGripTracked, int* outPalmOpen) {
     memset(outGrip, 0, sizeof(*outGrip));
     outGrip->orientation.w = 1.0f;
+    *outGripTracked = 0;
+    *outPalmOpen = 0;
     int palH = paletteMountHand(&ctx->palette);
+    if (handTracking) {
+        // P1: Hand-tracking palm-up mount is strictly behind debugHandRaiseEnabled (default OFF;
+        // default hand-tracking mode keeps palette always-pinned, opened from 「调整」).
+        if (ctx->palette.debugHandRaiseEnabled && ctx->palmValid[palH]) {
+            *outGrip = ctx->palmPose[palH];
+            *outGripTracked = ctx->palmTracked[palH];
+            *outPalmOpen = ctx->palmOpen[palH];
+            return 1;
+        }
+        return 0;
+    }
     if (ctx->gripSpaces[palH] == XR_NULL_HANDLE
             || ctx->profileKind[palH] != PROFILE_CONTROLLER) {
         return 0;
     }
     XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
-    const XrSpaceLocationFlags needed = XR_SPACE_LOCATION_POSITION_VALID_BIT
-            | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     if (XR_FAILED(xrLocateSpace(ctx->gripSpaces[palH], ctx->localSpace,
-                                ctx->predictedDisplayTime, &loc))
-            || (loc.locationFlags & needed) != needed
-            || !intoFrame(&f->xform, &loc.pose)) {
+                                ctx->predictedDisplayTime, &loc))) {
+        return 0;
+    }
+    // P4/M3: Per-hand session-latched VALID vs TRACKED classification. On runtimes that never set
+    // TRACKED bits, treat VALID as tracked; once TRACKED is seen on that hand, require TRACKED.
+    int valid = 0, tracked = 0;
+    int trackMode = paletteClassifyLocationFlagsForHand(
+            &ctx->palette.gripTrackLatch, palH, (uint64_t)loc.locationFlags, &valid, &tracked);
+    if (trackMode != PALETTE_TRACK_MODE_NONE) {
+        LOGI("depth3d: hand %d grip tracking mode: %s", palH,
+             trackMode == PALETTE_TRACK_MODE_TRACKED_BIT
+                     ? "TRACKED bits active" : "VALID-only fallback (no TRACKED bits seen yet)");
+    }
+    if (!valid || !intoFrame(&f->xform, &loc.pose)) {
         return 0;
     }
     *outGrip = loc.pose;
+    *outGripTracked = tracked;
     return 1;
 }
 
@@ -3446,21 +3585,40 @@ static int isPaletteHandTracking(const XrCtx* ctx) {
 }
 
 // Runs before pickPointingSource: processes pending Java open/pin/close calls,
-// steps hand-mounted/pinned pose & fade, and suppresses the palette hand's
-// ray/trigger/grip with per-hand release latches preventing phantom edges (§6.3).
+// evaluates §6.3 raise-to-show & left-hand discovery, steps hand-mounted/pinned
+// pose & fade, wakes pointer/controllers while visible, and suppresses the palette
+// hand's ray/trigger/grip with per-hand release latches.
 static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
-                                  int* outGripValid, int* outHandTracking) {
+                                  int* outGripValid, int* outGripTracked,
+                                  int* outHandTracking) {
     int handTracking = isPaletteHandTracking(ctx);
-    int gripValid = locatePaletteGrip(ctx, f, outGrip);
+    int gripTracked = 0;
+    int palmOpen = 0;
+    int gripValid = locatePaletteGrip(ctx, f, handTracking, outGrip, &gripTracked, &palmOpen);
     *outGripValid = gripValid;
+    *outGripTracked = gripTracked;
     *outHandTracking = handTracking;
+
+    int opH = paletteOpHand(&ctx->palette);
+    int otherHandBusy = ctx->screenAdjustActive || ctx->dmZoneDrag.active || ctx->grabMode != GRAB_NONE
+            || ctx->triggerDown[opH] || f->grab[opH] > PRESS_OFF;
 
     PalettePreGlueIn in;
     memset(&in, 0, sizeof(in));
     in.headPose = f->headPose;
+    // Q7: Pass world head orientation so xr_palette smooths head angular speed over 150 ms
+    in.headWorldOrientValid = f->xform.ok ? 1 : 0;
+    in.headWorldOrient = f->xform.head.orientation;
     in.gripPose = *outGrip;
     in.gripValid = gripValid;
+    in.gripTracked = gripTracked;
     in.handTracking = handTracking;
+    in.palmOpen = palmOpen;
+    in.headTurnRateDegS = 0.0f;
+    in.otherHandBusy = otherHandBusy;
+    in.systemOverlayActive = ctx->sessionState != XR_SESSION_STATE_FOCUSED ? 1 : 0;
+    in.rayOnPaletteLastFrame = ctx->paletteRayOnLastFrame;
+    in.sliderDragging = ctx->paletteSliderDragging;
     in.screenAdjustActive = ctx->screenAdjustActive;
     in.colorScaleSupported = ctx->colorScaleSupported;
     in.dt = f->dt;
@@ -3481,6 +3639,18 @@ static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
     PalettePreGlueOut out;
     paletteGluePreStep(&ctx->palette, &ctx->paletteLatch, &in, &out);
     ctx->palettePose = out.renderPose;
+    if (out.shownByRaisePulse) {
+        ctx->paletteShownByRaiseOut = 1;
+        LOGEV("depth3d: palette revealed by raise-to-show (hands=%d)", handTracking);
+    }
+    if (out.leftHandHintPulse) {
+        ctx->paletteLeftHandHintOut = 1;
+        LOGEV("depth3d: left-handed discovery triggered (3x mount-hand trigger in 3s)");
+    }
+    if (out.shouldShowControllers) {
+        ctx->pointerAwake = 1;
+        ctx->stillFor = 0.0f;
+    }
     if (out.clearActiveDrags) {
         ctx->paletteSliderDragging = 0;
         ctx->paletteSliderHand = -1;
@@ -3508,8 +3678,9 @@ static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
 }
 
 // Runs after pickPointingSource and before applyGrab / updateLocalMediaInput:
-// delegates ray hit-test (1.5 cm deadzone + 20 px hysteresis), pin/close click,
-// grip/tab-bar drag, controller slider capture, and hand-tracking 8 mm row drag
+// delegates near-ray (1-Euro, 60 ms lookback, 32 px release-lock, 4 cm snap band,
+// vertical centerline snap), fingertip/debug poke, ray-hand-only haptics, pin/close
+// click, grip/tab-bar drag, controller slider capture, and hand-tracking 8 mm row drag
 // to pure C paletteGluePostStep.
 static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) {
     ctx->paletteClickState = 0;
@@ -3517,6 +3688,8 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     ctx->paletteRowResetOut = 0;
     ctx->paletteTabStepOut = 0;
     ctx->palettePageStepOut = 0;
+    ctx->paletteClickPxOut = -1.0f;
+    ctx->paletteClickPyOut = -1.0f;
 
     PalettePostGlueIn in;
     memset(&in, 0, sizeof(in));
@@ -3525,6 +3698,7 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     in.screenAdjustActive = ctx->screenCtrl.adjustActive;
     in.grabMode = ctx->grabMode;
     in.activeRowMask = ctx->paletteActiveRowMask;
+    in.dt = f->dt;
     in.nowNs = f->now;
     in.pressOn = PRESS_ON;
     in.pressOff = PRESS_OFF;
@@ -3539,6 +3713,8 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
         in.grabVal[h] = f->grab[h];
         in.grabDown[h] = ctx->grabDown[h];
         in.handDragPos[h] = gazeHandPos(ctx, f->aimPoses, h);
+        in.indexTipValid[h] = ctx->indexTipValid[h];
+        in.indexTipPos[h] = ctx->indexTipPos[h];
     }
     in.dragHand = ctx->paletteDragHand;
     in.sliderDragging = ctx->paletteSliderDragging;
@@ -3549,11 +3725,21 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     paletteGluePostStep(&ctx->palette, &in, &out);
 
     ctx->paletteHit = out.hit;
+    ctx->paletteNearRayActive = out.nearRayActive;
+    ctx->paletteRayOnLastFrame = (out.claimed && out.claimedHover == HOVER_PALETTE) ? 1 : 0;
     ctx->paletteDragHand = out.nextDragHand;
     ctx->paletteSliderDragging = out.nextSliderDragging;
     ctx->paletteSliderHand = out.nextSliderHand;
     ctx->paletteClickState = out.clickState;
+    ctx->paletteClickPxOut = out.clickPx;
+    ctx->paletteClickPyOut = out.clickPy;
     ctx->paletteRowStepOut = out.rowStep;
+    ctx->paletteHapticHand = out.hapticHand;
+    // Q7: Only continuous value drags mark edited natively; discrete clicks mark edited from
+    // LocalPlayerXR.drainPaletteOnWorker strictly when a setting value changes (never tab/pin!).
+    if (out.valueEditHint) {
+        paletteMarkEdited(&ctx->palette, f->now);
+    }
     if (out.poseUpdated) {
         ctx->palettePose.pose = out.updatedPose;
     }
@@ -3574,10 +3760,134 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     }
 }
 
+// depth3d G5a: ray hit-test & direct manipulation of the off-picture danmaku zone
+// (grip drag vertical gap + stick X width + stick Y rows; trigger+stick X width;
+// hand-tracking 350 ms pinch hold; B undo; palette stays 100% opaque).
+static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracking) {
+    memset(&ctx->dmZoneOut, 0, sizeof(ctx->dmZoneOut));
+    int modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->exitConfirmOpen
+            || ctx->reportOpen || ctx->hintOpen;
+    int paletteBusy = ctx->palette.dragging || ctx->paletteSliderDragging
+            || f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE;
+    int dmReady = ctx->danmaku.pipe.enabled && ctx->danmaku.lastSurfaceValid
+            && ctx->danmaku.drawnEyes > 0
+            && (ctx->dmZoneDrag.active || ctx->danmaku.outlineRequested > DANMAKU_OUTLINE_NONE);
+    int eligible = dmReady && !modalOpen && !ctx->screenCtrl.adjustActive
+            && (ctx->dmZoneDrag.active || (ctx->grabMode == GRAB_NONE && !paletteBusy));
+
+    int opH = ctx->palette.open ? paletteOpHand(&ctx->palette) : HAND_RIGHT;
+    int src = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hand : opH;
+
+    // Exclude rays landing on the visible (possibly yielded) transport bar
+    float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                    ctx->stereoSourceFormat);
+    float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
+    int onTransportBar = ctx->transportVisible && f->hand >= 0 && f->hover == HOVER_SCREEN
+            && screenTransportBarHitYielded(f->hitU[f->hand], f->hitV[f->hand],
+                                            videoAspect, ctx->transportYieldVFrac);
+
+    int rayHitsZone = 0;
+    float zu = 0.0f, zv = 0.0f;
+    Vec3 hitWorld = ctx->dmZoneHitWorld;
+    if (eligible && !onTransportBar && canPoint(ctx, f, src) && f->aimValid[src]) {
+        rayHitsZone = overlayDanmakuZoneRayHit(f->aimPoses[src], &ctx->danmaku.lastSurface,
+                                               &ctx->danmaku.lastLayout, ctx->dmZoneDrag.hover,
+                                               &zu, &zv, &hitWorld);
+    }
+
+    DanmakuZoneDragInput in;
+    memset(&in, 0, sizeof(in));
+    in.nowNs = f->now;
+    in.dt = f->dt;
+    in.eligible = eligible;
+    in.triggerAdjustEnabled = ctx->triggerScreenAdjustOn ? 1 : 0;
+    int pointingHands = handTracking
+            || (src >= 0 && src < HAND_COUNT && ctx->usingHands[src])
+            || src == SRC_GAZE
+            || (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byHand);
+    in.isHandTracking = pointingHands ? 1 : 0;
+    in.rayHitsOffPictureZone = rayHitsZone;
+
+    in.gripDown = ctx->grabDown[opH]
+            || (src >= 0 && src < HAND_COUNT && ctx->grabDown[src]);
+    if (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byTrigger) {
+        in.triggerDown = ctx->triggerDown[HAND_RIGHT] || ctx->triggerDown[HAND_LEFT];
+    }
+    else if (src >= 0 && src < SRC_COUNT) {
+        in.triggerDown = ctx->triggerDown[src] && !ctx->triggerSwallowed[src];
+    }
+    if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
+        in.btnB = actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
+    }
+
+    int isCtrl[HAND_COUNT] = {
+        ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER,
+        ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER
+    };
+    int unusedClick = 0;
+    float unusedLx = 0.0f, unusedLy = 0.0f;
+    paletteGlueMirrorSticks(&ctx->palette, isCtrl,
+                            f->stick[HAND_LEFT].x, f->stick[HAND_LEFT].y, 0,
+                            f->stick[HAND_RIGHT].x, f->stick[HAND_RIGHT].y, 0,
+                            &in.rStickX, &in.rStickY, &unusedClick,
+                            &unusedLx, &unusedLy);
+
+    Vec3 fwdLocal = { 0.0f, 0.0f, -1.0f };
+    if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+        Vec3 aimDir = quatRotate(f->aimPoses[src].orientation, fwdLocal);
+        float horiz = sqrtf(aimDir.x * aimDir.x + aimDir.z * aimDir.z);
+        in.aimElevDeg = atan2f(aimDir.y, horiz > 1e-4f ? horiz : 1e-4f) * (180.0f / (float)M_PI);
+    }
+    if (src >= 0 && src < HAND_COUNT && pinchTracked(ctx, src)) {
+        in.handPos = ctx->pinchPoint[src];
+    }
+    else if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+        in.handPos.x = f->aimPoses[src].position.x;
+        in.handPos.y = f->aimPoses[src].position.y;
+        in.handPos.z = f->aimPoses[src].position.z;
+    }
+
+    Vec3 hFwd = f->headValid ? quatRotate(f->headPose.orientation, fwdLocal) : fwdLocal;
+    hFwd.y = 0.0f;
+    if (vecDot(hFwd, hFwd) < 1e-4f) {
+        hFwd.x = 0.0f; hFwd.y = 0.0f; hFwd.z = -1.0f;
+    }
+    else {
+        hFwd = vecNorm(hFwd);
+    }
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    in.headUp = worldUp;
+    in.headRight = vecNorm(vecCross(hFwd, worldUp));
+    in.layout = ctx->danmaku.lastLayout;
+    in.curOverhangDeg = ctx->danmaku.overhangDeg;
+    in.curGapDeg = ctx->danmaku.gapDeg;
+    in.curRows = ctx->danmaku.rows;
+
+    overlayStepDanmakuZoneDrag(&ctx->dmZoneDrag, &in, &ctx->dmZoneOut);
+
+    if (ctx->dmZoneOut.active || ctx->dmZoneOut.saved || ctx->dmZoneOut.undone) {
+        ctx->danmaku.overhangDeg = ctx->dmZoneOut.overhangDeg;
+        ctx->danmaku.gapDeg = ctx->dmZoneOut.gapDeg;
+        ctx->danmaku.rows = ctx->dmZoneOut.rows;
+    }
+    if (ctx->dmZoneOut.claimRay) {
+        if (rayHitsZone) {
+            ctx->dmZoneHitWorld = hitWorld;
+        }
+        if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+            f->hand = src;
+            f->hover = HOVER_DANMAKU_ZONE;
+        }
+    }
+    if (ctx->dmZoneOut.hapticEvent != SCREEN_HAPTIC_NONE) {
+        applyUiHaptic(ctx, ctx->dmZoneOut.hapticEvent, opH, f->now);
+    }
+}
+
 // Applies local-playback screen manipulation, continuous curvature, and §6.4
 // input rules without disturbing PC streaming (!ctx->localMedia).
 static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, int gripValid,
-                                  int handTracking, int* outSuppressLeft) {
+                                  int gripTracked, int handTracking, int* outSuppressLeft) {
     *outSuppressLeft = 0;
 
     ScreenInputFrame in;
@@ -3592,17 +3902,19 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     in.paletteOpen = (ctx->palette.open || ctx->cogOpen || ctx->pickerOpen
                       || ctx->exitConfirmOpen) ? 1 : 0;
     in.externalGrabActive = screenIsExternalGrabBusy(ctx->grabMode)
-            || ctx->palette.dragging || ctx->paletteSliderDragging;
+            || ctx->palette.dragging || ctx->paletteSliderDragging
+            || ctx->dmZoneDrag.active;
 
     float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                                     ctx->stereoSourceFormat);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
-    in.target = screenClassifyLocalTargetWithPalette(modalOpen, f->hover,
-                                                     ctx->paletteHit.rowAdjustable,
-                                                     ctx->transportVisible && f->hand >= 0,
-                                                     hitU, hitV, videoAspect);
+    in.target = screenClassifyLocalTargetWithPaletteYielded(modalOpen, f->hover,
+                                                            ctx->paletteHit.rowAdjustable,
+                                                            ctx->transportVisible && f->hand >= 0,
+                                                            hitU, hitV, videoAspect,
+                                                            ctx->transportYieldVFrac);
 
     int pointingHands = (f->hand >= 0 && f->hand < HAND_COUNT && ctx->usingHands[f->hand])
             || f->hand == SRC_GAZE
@@ -3639,7 +3951,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     // Physical face & system buttons remain on their native Quest/Pico controllers
     if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
         in.btnA = actionBool(ctx, ctx->rightClickAction, HAND_RIGHT);
-        in.btnB = actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
+        in.btnB = ctx->dmZoneOut.consumeB ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
     }
     if (ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER) {
         in.btnY = actionBool(ctx, ctx->middleClickAction, HAND_LEFT);
@@ -3688,23 +4000,25 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     applyUiHaptic(ctx, res.hapticEvent, opH, f->now);
     if (ctx->palettePendingHaptic != PALETTE_HAPTIC_NONE) {
         // Map distinct SCREEN_HAPTIC_* and PALETTE_HAPTIC_* enums onto one unified priority scale
-        int screenPrio = res.hapticEvent == SCREEN_HAPTIC_LIMIT ? 3
-                : (res.hapticEvent == SCREEN_HAPTIC_DETENT ? 2
-                   : (res.hapticEvent == SCREEN_HAPTIC_HINT ? 1 : 0));
-        int palettePrio = ctx->palettePendingHaptic == PALETTE_HAPTIC_LIMIT ? 3
-                : (ctx->palettePendingHaptic == PALETTE_HAPTIC_DETENT ? 2
-                   : (ctx->palettePendingHaptic == PALETTE_HAPTIC_TICK ? 1 : 0));
+        int screenPrio = res.hapticEvent == SCREEN_HAPTIC_LIMIT ? 4
+                : (res.hapticEvent == SCREEN_HAPTIC_DETENT ? 3
+                   : (res.hapticEvent == SCREEN_HAPTIC_HINT ? 2 : 0));
+        int palettePrio = ctx->palettePendingHaptic == PALETTE_HAPTIC_LIMIT ? 4
+                : ((ctx->palettePendingHaptic == PALETTE_HAPTIC_DETENT
+                    || ctx->palettePendingHaptic == PALETTE_HAPTIC_CLICK) ? 3
+                   : ((ctx->palettePendingHaptic == PALETTE_HAPTIC_TICK
+                       || ctx->palettePendingHaptic == PALETTE_HAPTIC_ROW) ? 2 : 1));
+        int hapticTargetHand = ctx->paletteHapticHand >= 0 && ctx->paletteHapticHand < HAND_COUNT
+                ? ctx->paletteHapticHand : opH;
         if (palettePrio > screenPrio) {
-            applyPaletteHaptic(ctx, ctx->palettePendingHaptic, opH, f->now);
+            applyPaletteHaptic(ctx, ctx->palettePendingHaptic, hapticTargetHand, f->now);
         }
         ctx->palettePendingHaptic = PALETTE_HAPTIC_NONE;
     }
 
     if (res.adjustStarted) {
-        ctx->adjustSnapPose = ctx->screenPose;
-        ctx->adjustSnapWidth = ctx->screenWidth;
-        ctx->adjustSnapRadius = ctx->screenRadius;
-        ctx->adjustSnapValid = 1;
+        screenAdjustSnapshotCapture(&ctx->adjustSnap, ctx->screenPose, ctx->screenWidth,
+                                    ctx->screenRadius, ctx->screenPlacedDistM);
         ctx->adjustRefHeadPos = head;
         Vec3 diff = vecSub(sp, head);
         ctx->adjustDirVec = vecDot(diff, diff) > 1e-4f ? vecNorm(diff) : fwdLocal;
@@ -3716,11 +4030,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
               : (ctx->screenCtrl.adjustByGrip ? "grip" : "trigger"));
     }
 
-    if (res.adjustUndone && ctx->adjustSnapValid) {
-        ctx->screenPose = ctx->adjustSnapPose;
-        ctx->screenWidth = ctx->adjustSnapWidth;
-        ctx->screenRadius = ctx->adjustSnapRadius;
-        ctx->adjustSnapValid = 0;
+    if (res.adjustUndone
+            && screenAdjustSnapshotRestore(&ctx->adjustSnap, &ctx->screenPose,
+                                           &ctx->screenWidth, &ctx->screenRadius,
+                                           &ctx->screenPlacedDistM)) {
         f->screenPose = ctx->screenPose;
         f->height = ctx->screenWidth * videoHOverW;
         f->radius = ctx->screenRadius;
@@ -3731,6 +4044,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->screenPose.position.x = ctx->adjustRefHeadPos.x + ctx->adjustDirVec.x * res.distM;
         ctx->screenPose.position.y = ctx->adjustRefHeadPos.y + ctx->adjustDirVec.y * res.distM;
         ctx->screenPose.position.z = ctx->adjustRefHeadPos.z + ctx->adjustDirVec.z * res.distM;
+        ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         float curve = f->roomOn ? 0.0f : effectiveCurvature(ctx);
         screenPlacementForFov(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
                               &ctx->screenWidth, &ctx->screenRadius);
@@ -3740,7 +4054,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         f->bar = barFrame(ctx);
         if (res.adjustSaved) {
             ctx->poseDirty = 1;
-            ctx->adjustSnapValid = 0;
+            ctx->adjustSnap.valid = 0;
             f->out[IN_ADJUST_SAVED] = 1.0f;
             LOGEV("depth3d: screen adjust saved (fov %.1f deg, dist %.2f m, %d in)",
                   res.fovDeg, res.distM, res.diagonalInches);
@@ -3763,11 +4077,13 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
             ctx->screenPose = screenSphereDrag(ctx->grabScreen, ctx->grabAim,
                                                f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
                                                ctx->grabPitch, ctx->grabRoll);
+            ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
             f->screenPose = ctx->screenPose;
             f->bar = barFrame(ctx);
         }
     }
     else if (ctx->grabMode == GRAB_SPHERE) {
+        screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
         ctx->grabMode = GRAB_NONE;
         if (!res.adjustStarted && !res.adjustActive && !res.adjustUndone) {
             ctx->poseDirty = 1;
@@ -3783,14 +4099,15 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->pickerOpen = 0;
         ctx->exitConfirmOpen = 0;
         int clearDrags = 0;
-        if (paletteGlueApplyCloseOnB(&ctx->palette, 1, f->now, &clearDrags)) {
+        if (paletteGlueApplyCloseOnB(&ctx->palette, 1, head, handTracking, f->now, &clearDrags)) {
             if (clearDrags) {
                 ctx->paletteSliderDragging = 0;
                 ctx->paletteSliderHand = -1;
                 ctx->paletteDragHand = -1;
             }
             paletteToggled = 1;
-            LOGEV("depth3d: palette closed by B");
+            LOGEV("depth3d: palette B action (pinned=%d, open=%d)",
+                  ctx->palette.pinned, ctx->palette.open);
         }
         f->out[IN_LOCAL_B_ACTION] = 2.0f;
     }
@@ -3813,20 +4130,21 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     if (res.yToggleDanmaku) {
         f->out[IN_LOCAL_Y_DANMAKU] = 1.0f;
     }
+    if (res.menuLongPress) {
+        int nowOn = paletteHandleMenuLongPress(&ctx->palette);
+        ctx->paletteRaiseToggledOut = 1;
+        applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
+        LOGEV("depth3d: palette raise-to-show toggled %s by long-press menu", nowOn ? "on" : "off");
+    }
     if (res.menuTogglePalette) {
-        if (ctx->palette.open) {
-            paletteClose(&ctx->palette, f->now);
-            ctx->paletteSliderDragging = 0;
-            ctx->paletteSliderHand = -1;
-            ctx->paletteDragHand = -1;
-            LOGEV("depth3d: palette closed by menu");
-        }
-        else {
-            paletteOpenFromMenu(&ctx->palette, f->headPose, gripPose, gripValid,
-                                handTracking, f->now);
-            LOGEV("depth3d: palette opened by menu (pinned=%d, rightHand=%d)",
-                  ctx->palette.pinned, ctx->palette.onRightHand);
-        }
+        // Q6: Use logical hand-mounted shown state, NOT palettePose.visible (which includes fade-out alpha!)
+        int handVis = paletteIsHandLogicallyShown(&ctx->palette);
+        paletteHandleMenuShortPress(&ctx->palette, f->headPose, handVis, handTracking, f->now);
+        ctx->paletteSliderDragging = 0;
+        ctx->paletteSliderHand = -1;
+        ctx->paletteDragHand = -1;
+        LOGEV("depth3d: palette menu short-press (open=%d, pinned=%d, rightHand=%d)",
+              ctx->palette.open, ctx->palette.pinned, ctx->palette.onRightHand);
         applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
         paletteToggled = 1;
         f->out[IN_LOCAL_MENU] = 1.0f;
@@ -3841,8 +4159,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     ctx->screenAdjustActive = res.adjustActive;
     if (paletteToggled || prevAdjust != ctx->screenAdjustActive) {
         // Re-evaluate pose/dimming immediately on the same frame (zero 1-frame lag)
-        paletteStepPoseAndFade(&ctx->palette, f->headPose, gripPose, gripValid, handTracking,
-                               ctx->screenAdjustActive, 0.0f, f->now,
+        paletteStepPoseAndFade(&ctx->palette, f->headPose, gripPose, gripValid, gripTracked,
+                               handTracking, ctx->screenAdjustActive, 0.0f, f->now,
                                ctx->colorScaleSupported, &ctx->palettePose);
     }
     f->out[IN_ADJUST_ACTIVE] = res.adjustActive ? 1.0f : 0.0f;
@@ -3957,6 +4275,9 @@ static void padPutPanelsAway(XrCtx* ctx, float* out) {
         cogDragEnded(ctx, out);
     }
     if (ctx->grabMode != GRAB_NONE) {
+        if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
+            screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+        }
         ctx->grabMode = GRAB_NONE;
         ctx->grabByGaze = 0;
         ctx->poseDirty = 1;
@@ -4051,14 +4372,20 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
                 ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat,
                 atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed)) ? 1.0f : 0.0f;
 
-        // depth3d G2: quick palette state & one-shot input events
+        // depth3d G2/G5b: quick palette state & one-shot input events
         out[IN_PALETTE_OPEN] = ctx->palette.open ? 1.0f : 0.0f;
         out[IN_PALETTE_PINNED] = ctx->palette.pinned ? 1.0f : 0.0f;
         out[IN_PALETTE_HAND_MODE] = ctx->palette.handTrackingMode ? 1.0f : 0.0f;
         int palHoverValid = ctx->paletteHit.zone != PALETTE_HIT_NONE
                 && ctx->paletteHit.zone != PALETTE_HIT_DEADZONE;
-        out[IN_PALETTE_HOVER_X] = palHoverValid ? ctx->paletteHit.px : -1.0f;
-        out[IN_PALETTE_HOVER_Y] = palHoverValid ? ctx->paletteHit.py : -1.0f;
+        if (ctx->paletteClickState == 1 && ctx->paletteClickPxOut >= 0.0f && ctx->paletteClickPyOut >= 0.0f) {
+            out[IN_PALETTE_HOVER_X] = ctx->paletteClickPxOut;
+            out[IN_PALETTE_HOVER_Y] = ctx->paletteClickPyOut;
+        }
+        else {
+            out[IN_PALETTE_HOVER_X] = palHoverValid ? ctx->paletteHit.px : -1.0f;
+            out[IN_PALETTE_HOVER_Y] = palHoverValid ? ctx->paletteHit.py : -1.0f;
+        }
         out[IN_PALETTE_CLICK] = (float)ctx->paletteClickState;
         out[IN_PALETTE_ROW_STEP] = (float)ctx->paletteRowStepOut;
         out[IN_PALETTE_ROW_RESET] = ctx->paletteRowResetOut ? 1.0f : 0.0f;
@@ -4079,6 +4406,35 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
                 &ctx->danmaku.glFailed, memory_order_relaxed) ? 1.0f : 0.0f;
         out[IN_SUBTITLE_UNAVAILABLE] = atomic_load_explicit(
                 &ctx->subtitleSwapchainFailed, memory_order_relaxed) ? 1.0f : 0.0f;
+        // depth3d G5a: danmaku zone direct drag & effective resolved layout telemetry
+        out[IN_DMZONE_ACTIVE] = ctx->dmZoneOut.active ? 1.0f : 0.0f;
+        out[IN_DMZONE_AXIS] = (float)ctx->dmZoneOut.axis;
+        out[IN_DMZONE_OVERHANG_TENTHS] = roundf(ctx->dmZoneOut.overhangDeg * 10.0f);
+        out[IN_DMZONE_GAP_TENTHS] = roundf(ctx->dmZoneOut.gapDeg * 10.0f);
+        out[IN_DMZONE_ROWS] = (float)ctx->dmZoneOut.rows;
+        out[IN_DMZONE_SAVED] = ctx->dmZoneOut.saved ? 1.0f : 0.0f;
+        out[IN_DMZONE_UNDONE] = ctx->dmZoneOut.undone ? 1.0f : 0.0f;
+        out[IN_DMZONE_HOVER] = ctx->dmZoneOut.hover ? 1.0f : 0.0f;
+        out[IN_DMZONE_EFFECTIVE_POS] = (float)ctx->danmaku.lastLayout.effectivePos;
+        out[IN_DMZONE_CLAMP_MASK] = (float)ctx->danmaku.lastLayout.clampMask;
+        out[IN_DMZONE_EFF_OVERHANG_TENTHS] = roundf(ctx->danmaku.lastLayout.overhangDeg * 10.0f);
+        out[IN_DMZONE_EFF_GAP_TENTHS] = roundf(ctx->danmaku.lastLayout.gapDeg * 10.0f);
+        out[IN_DMZONE_EFF_ROWS] = (float)ctx->danmaku.lastLayout.rows;
+        out[IN_DMZONE_EFF_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.widthDeg * 10.0f);
+        out[IN_DMZONE_MIN_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.minWidthDeg * 10.0f);
+        out[IN_DMZONE_MAX_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.maxWidthDeg * 10.0f);
+        out[IN_TRANSPORT_YIELD_V] = ctx->transportYieldVFrac;
+        // depth3d G5b: raise-to-show, ≡ long-press toggle, left-hand discovery & near-ray telemetry
+        out[IN_PALETTE_RAISE_ENABLED] = ctx->palette.raiseToShowEnabled ? 1.0f : 0.0f;
+        out[IN_PALETTE_RAISE_TOGGLED] = ctx->paletteRaiseToggledOut ? 1.0f : 0.0f;
+        out[IN_PALETTE_SHOWN_BY_RAISE] = ctx->paletteShownByRaiseOut ? 1.0f : 0.0f;
+        out[IN_PALETTE_LEFT_HAND_HINT] = ctx->paletteLeftHandHintOut ? 1.0f : 0.0f;
+        out[IN_PALETTE_NEAR_RAY] = ctx->paletteNearRayActive ? 1.0f : 0.0f;
+        ctx->paletteRaiseToggledOut = 0;
+        ctx->paletteShownByRaiseOut = 0;
+        ctx->paletteLeftHandHintOut = 0;
+        ctx->dmZoneOut.saved = 0;
+        ctx->dmZoneOut.undone = 0;
         ctx->paletteClickState = 0;
         ctx->paletteRowStepOut = 0;
         ctx->paletteRowResetOut = 0;
@@ -4259,9 +4615,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     memset(&paletteGrip, 0, sizeof(paletteGrip));
     paletteGrip.orientation.w = 1.0f;
     int paletteGripValid = 0;
+    int paletteGripTracked = 0;
     int paletteHandTracking = 0;
     if (ctx->localMedia) {
-        updateLocalPalettePre(ctx, &f, &paletteGrip, &paletteGripValid, &paletteHandTracking);
+        updateLocalPalettePre(ctx, &f, &paletteGrip, &paletteGripValid, &paletteGripTracked,
+                              &paletteHandTracking);
     }
     pickPointingSource(ctx, &f);
     clearHotState(ctx);
@@ -4291,13 +4649,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
 
     if (ctx->localMedia) {
         updateLocalPalettePost(ctx, &f, paletteHandTracking);
+        updateLocalDanmakuZoneDrag(ctx, &f, paletteHandTracking);
     }
 
     // Where the handle is clear of the picture, so a trigger press there cannot
     // have been meant as a click
     int offPicture = f.hand >= 0 && (f.hitU[f.hand] < 0.0f || f.hitU[f.hand] > 1.0f
                                      || f.hitV[f.hand] < 0.0f || f.hitV[f.hand] > 1.0f);
-    if (!(ctx->localMedia && ctx->palette.dragging)) {
+    if (!(ctx->localMedia && (ctx->palette.dragging || ctx->dmZoneDrag.active
+                              || ctx->dmZoneOut.claimRay))) {
         applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, f.hover, ctx->hoverCorner,
                   offPicture, f.height, f.curved);
     }
@@ -4308,8 +4668,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
 
     int suppressLeftButton = 0;
     if (ctx->localMedia) {
-        updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteHandTracking,
-                              &suppressLeftButton);
+        updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteGripTracked,
+                              paletteHandTracking, &suppressLeftButton);
     }
 
     // A handle stays lit while it is being dragged, however far the ray has
@@ -4366,7 +4726,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             || f.hover == HOVER_EXITPROMPT || f.hover == HOVER_STEREOBUTTON
             || f.hover == HOVER_RAYBUTTON || f.hover == HOVER_AIMBUTTON
             || f.hover == HOVER_PADBUTTON || f.hover == HOVER_REPORT
-            || f.hover == HOVER_PALETTE || f.hover == HOVER_PALETTE_DEADZONE)
+            || f.hover == HOVER_PALETTE || f.hover == HOVER_PALETTE_DEADZONE
+            || f.hover == HOVER_DANMAKU_ZONE)
             && f.headValid && f.hand >= 0) {
         beamToFurniture(ctx, &f);
     }
@@ -4443,6 +4804,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
+    ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
     ctx->placementValid = 1;
     ctx->poseNeedsCurveMigration = 1;
     ctx->sliderSeen = 0;

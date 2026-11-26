@@ -149,8 +149,11 @@ public class LocalPlayerXR extends Activity
     private final PaletteDrainedInput paletteDrained = new PaletteDrainedInput();
     private final PaletteSaveDebouncer paletteSaveDebouncer = new PaletteSaveDebouncer();
     private final PalettePendingSaveBuffer palettePendingSaves = new PalettePendingSaveBuffer();
+    private final PaletteHintTracker paletteHintTracker = new PaletteHintTracker();
     private final Runnable paletteDrainTask = this::drainPaletteOnWorker;
     private final Runnable paletteFlushSaveTask = this::flushPaletteSavesOnWorker;
+    private final Runnable paletteTiredHandTask = this::checkTiredHandHintOnWorker;
+    private volatile boolean paletteOnRightHandUi;
     private PaletteController palette;
     private PaletteRenderer paletteRenderer;
     private PrefsStore globalPaletteStore;
@@ -170,6 +173,7 @@ public class LocalPlayerXR extends Activity
     private volatile boolean subtitleGlUnavailableUi;
     private volatile boolean localSidecarPermissionNeededUi;
     private volatile boolean canOpenAllFilesSettingsUi;
+    private boolean awaitingAllFilesSettingsReturn;
     private volatile boolean paletteOpenUi;
     private volatile boolean danmakuSupportedUi;
     private volatile boolean danmakuOnUi = true;
@@ -216,6 +220,10 @@ public class LocalPlayerXR extends Activity
     private volatile float pointerU = -1f, pointerV = -1f;
     private volatile long pointerMovedMs;
     private volatile boolean screenAdjusting;
+    private volatile boolean dmZoneDragging;
+    private volatile float latestContentPhiUi;
+    private boolean lastDmZoneHoverOnWorker;
+    private boolean migrationToastChecked;
     private float lastU, lastV;
     private static final long BAR_LINGER_MS = 3000;
     private static final long BAR_TICK_MS = 200;
@@ -770,6 +778,7 @@ public class LocalPlayerXR extends Activity
             }
         }
         if (ready && !errored) {
+            r.notifyPalettePlaybackStart();
             tryShowFirstTimeGestureHint(r);
             p.setPlayWhenReady(wantPlay);
             if (wantPlay && PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
@@ -963,6 +972,10 @@ public class LocalPlayerXR extends Activity
                     p.seekTo(startMs);
                 }
                 if (surfaceSet) {
+                    XrRenderer xrReady = renderer;
+                    if (xrReady != null) {
+                        xrReady.notifyPalettePlaybackStart();
+                    }
                     tryShowFirstTimeGestureHint(renderer);
                     p.setPlayWhenReady(wantPlay);
                     if (wantPlay && PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
@@ -1135,6 +1148,34 @@ public class LocalPlayerXR extends Activity
         finish();
     }
 
+    enum NewIntentAction {
+        REJECT,
+        RELAUNCH,
+        ACCEPT
+    }
+
+    // S8: Pure classification for onNewIntent so awaitingAllFilesSettingsReturn is cleared ONLY
+    // when the incoming playback item is actually accepted (never on early returns / rejections).
+    static NewIntentAction classifyNewIntent(boolean hasPlayer, boolean hasRelaunch,
+                                             boolean castRejected, boolean incomingIsPlugin,
+                                             boolean hasDataUri, boolean currentIsPlugin) {
+        if (!hasPlayer || hasRelaunch || castRejected) {
+            return NewIntentAction.REJECT;
+        }
+        if (!incomingIsPlugin && !hasDataUri) {
+            return NewIntentAction.REJECT;
+        }
+        if (incomingIsPlugin != currentIsPlugin) {
+            return NewIntentAction.RELAUNCH;
+        }
+        return NewIntentAction.ACCEPT;
+    }
+
+    static boolean nextAwaitingAllFilesAfterNewIntent(boolean currentAwaiting,
+                                                      NewIntentAction action) {
+        return action == NewIntentAction.ACCEPT ? false : currentAwaiting;
+    }
+
     // A new film or cast while this is up plays here, in place of the last
     @Override
     protected void onNewIntent(Intent intent) {
@@ -1153,19 +1194,26 @@ public class LocalPlayerXR extends Activity
             return;
         }
         boolean incomingIsPlugin = incomingPlugin != null;
-        if (!incomingIsPlugin && intent.getData() == null) {
+        boolean currentIsPlugin = PluginHostGuards.isPluginSource(sourceKind);
+        NewIntentAction action = classifyNewIntent(
+                true, false, false, incomingIsPlugin,
+                intent != null && intent.getData() != null, currentIsPlugin);
+        if (action == NewIntentAction.REJECT) {
             return;
         }
         saveProgress();
-        if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
+        if (currentIsPlugin && pluginSession != null) {
             pluginSession.reportStopFireAndForget(position(), duration());
         }
         // Switching between plugin and non-plugin mode requires rebuilding ExoPlayer's data source
-        if (incomingIsPlugin != PluginHostGuards.isPluginSource(sourceKind)) {
+        if (action == NewIntentAction.RELAUNCH) {
             relaunch = new Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             finish();
             return;
         }
+        // S8: Clear All-Files-Access settings return latch ONLY after the new item is accepted.
+        awaitingAllFilesSettingsReturn = nextAwaitingAllFilesAfterNewIntent(
+                awaitingAllFilesSettingsReturn, action);
         long old = castId;
         long next = intent.getLongExtra(EXTRA_CAST_ID, 0);
         if (old != next) {
@@ -1181,6 +1229,8 @@ public class LocalPlayerXR extends Activity
         }
         XrRenderer curXr = renderer;
         if (curXr != null) {
+            // Q4 (§6.3): Apply 1 s raise-to-show startup cooldown on every new item / next episode
+            curXr.notifyPalettePlaybackStart();
             postToPaletteWorker(() -> {
                 applyPaletteStereoOnWorker(curXr);
                 redrawPaletteOnWorker(curXr);
@@ -1460,12 +1510,15 @@ public class LocalPlayerXR extends Activity
             XrRenderer xr = renderer;
             if (!Float.isNaN(x) && TransportBar.onAdjustButton(x)) {
                 if (xr != null) {
-                    if (paletteOpenUi) {
-                        xr.closePalette();
-                    } else {
-                        xr.openPaletteFromBar();
-                    }
+                    boolean wasOpen = paletteOpenUi;
+                    xr.openPaletteFromBar();
                     xr.playClickSound();
+                    if (!wasOpen && globalPaletteStore != null
+                            && PaletteStore.consumeBarTryRaiseHint(globalPaletteStore)) {
+                        xr.showNotice(getString(paletteOnRightHandUi
+                                ? R.string.vr_hint_bar_try_raise_right
+                                : R.string.vr_hint_bar_try_raise_left), null);
+                    }
                 }
                 tickBar();
                 return;
@@ -1563,11 +1616,17 @@ public class LocalPlayerXR extends Activity
                         errorCanRetry,
                         retryHot,
                         backHot));
-            } else if (screenAdjusting) {
+            } else if (screenAdjusting || dmZoneDragging) {
                 r.setTransportVisible(false);
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
                 r.setTransportVisible(show);
+                if (ready && globalPaletteStore != null
+                        && paletteHintTracker.onBarVisibilityTick(show, on, globalPaletteStore)) {
+                    r.showNotice(getString(paletteOnRightHandUi
+                            ? R.string.vr_hint_raise_intro_right
+                            : R.string.vr_hint_raise_intro_left), null);
+                }
                 if (show) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
@@ -1755,10 +1814,84 @@ public class LocalPlayerXR extends Activity
 
     @Override
     public void onVrContentDepthPhi(float phiDeg) {
+        latestContentPhiUi = phiDeg;
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
             dm.offerContentPhiFromRenderThread(phiDeg);
         }
+    }
+
+    @Override
+    public void onVrTransportYieldChanged(float yieldVFrac) {
+        TransportBar b = bar;
+        if (b != null) {
+            b.setYieldVFrac(yieldVFrac);
+        }
+    }
+
+    /**
+     * Selects the §6.13 per-position hover hint string resource (B9):
+     * CROSS (or BELOW->ABOVE fallback where gap/rows are locked) shows width-only hint;
+     * ABOVE/BELOW strip shows grip + stick hint.
+     */
+    public static int selectDanmakuHoverHintRes(int effectivePos, int clampMask) {
+        boolean fallbackAbove = (clampMask & XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE) != 0;
+        if (effectivePos == XrShared.DANMAKU_POS_CROSS || fallbackAbove) {
+            return R.string.vr_toast_dmzone_hover_hint_cross;
+        }
+        return R.string.vr_toast_dmzone_hover_hint_strip;
+    }
+
+    @Override
+    public void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
+                                    int rows, boolean saved, boolean undone, boolean hover,
+                                    int effectivePos, int clampMask) {
+        boolean wasDragging = dmZoneDragging;
+        dmZoneDragging = active;
+        final XrRenderer r = renderer;
+        if (active && !wasDragging && r != null) {
+            r.setTransportVisible(false);
+            main.post(this::tickBar);
+        } else if (!active && wasDragging) {
+            main.post(this::tickBar);
+        }
+        postToPaletteWorker(() -> {
+            if (palette == null) {
+                return;
+            }
+            if (hover && !lastDmZoneHoverOnWorker && !active
+                    && globalPaletteStore != null
+                    && PaletteStore.consumeDanmakuHoverHintAllowed(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(selectDanmakuHoverHintRes(effectivePos, clampMask)), null);
+            }
+            lastDmZoneHoverOnWorker = hover;
+            if (saved) {
+                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows, clampMask);
+                if (globalPaletteStore != null) {
+                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                }
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            } else if (undone) {
+                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows, clampMask);
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    r.showNotice(getString(R.string.vr_toast_dmzone_undone), null);
+                    redrawPaletteOnWorker(r);
+                }
+            } else {
+                palette.syncDirectZoneDrag(active, axis, overhangDeg, gapDeg, rows, clampMask);
+                if (active) {
+                    syncDanmakuContextOnWorker();
+                }
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
     }
 
     /**
@@ -1782,6 +1915,45 @@ public class LocalPlayerXR extends Activity
                 h.post(paletteDrainTask);
             }
         }
+    }
+
+    @Override
+    public void onVrPaletteRaiseToggled(boolean enabled) {
+        final XrRenderer r = renderer;
+        if (r != null) {
+            r.showNotice(getString(enabled ? R.string.vr_toast_raise_on : R.string.vr_toast_raise_off), null);
+        }
+        postToPaletteWorker(() -> {
+            if (globalPaletteStore != null) {
+                PaletteStore.setRaiseToShowEnabled(globalPaletteStore, enabled);
+            }
+        });
+    }
+
+    @Override
+    public void onVrPaletteShownByRaise() {
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (globalPaletteStore != null
+                    && PaletteStore.consumeRaiseShownHint(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(R.string.vr_hint_raise_controls), null);
+            }
+        });
+    }
+
+    @Override
+    public void onVrPaletteLeftHandHint() {
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (globalPaletteStore != null
+                    && PaletteStore.consumeLeftHandDiscoveryHint(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(paletteOnRightHandUi
+                        ? R.string.vr_toast_right_hand_discovery
+                        : R.string.vr_toast_left_hand_discovery), null);
+            }
+        });
     }
 
     // ---- G2 VR Quick Palette worker (single-thread confined: zero render-thread contention) ----
@@ -1826,6 +1998,30 @@ public class LocalPlayerXR extends Activity
 
         redrawPaletteOnWorker(r);
 
+        boolean editedNow = res.getStereoChanged() || res.getSourceFormatChanged()
+                || res.getScreenChanged() || res.getEnvironmentChanged()
+                || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
+                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged();
+        if (editedNow) {
+            r.markPaletteEdited();
+        }
+        long monoMs = android.os.SystemClock.elapsedRealtime();
+        boolean tiredNow = paletteHintTracker.onPaletteState(
+                palette.isOpen(), palette.isPinned(), editedNow, monoMs);
+        Handler ph = paletteHandler;
+        if (tiredNow) {
+            if (ph != null) {
+                ph.removeCallbacks(paletteTiredHandTask);
+            }
+            r.showNotice(getString(R.string.vr_hint_hand_tired_pin), null);
+        } else if (ph != null) {
+            ph.removeCallbacks(paletteTiredHandTask);
+            long remMs = paletteHintTracker.remainingTiredHandDelayMs(monoMs);
+            if (remMs >= 0L) {
+                ph.postDelayed(paletteTiredHandTask, remMs);
+            }
+        }
+
         if (res.getStereoChanged() || res.getSourceFormatChanged()) {
             applyPaletteStereoOnWorker(r);
             if (res.getSourceFormatChanged()) {
@@ -1857,8 +2053,10 @@ public class LocalPlayerXR extends Activity
         if (res.getOpenAllFilesSettingsRequested()) {
             main.post(() -> {
                 try {
+                    awaitingAllFilesSettingsReturn = true;
                     startActivity(LocalSidecarResolver.createAllFilesAccessIntent(this));
                 } catch (Exception e) {
+                    awaitingAllFilesSettingsReturn = false;
                     LimeLog.warning("depth3d: unable to open all-files access settings: " + e.getClass().getSimpleName());
                 }
             });
@@ -1867,8 +2065,15 @@ public class LocalPlayerXR extends Activity
         boolean tabOrOpenChanged = (wasOpen != paletteOpenUi) || (curTab != lastPaletteTabOnWorker);
         lastPaletteTabOnWorker = curTab;
         if (tabOrOpenChanged || res.getDanmakuChanged() || res.getStereoChanged()
-                || res.getSourceFormatChanged() || res.getScreenChanged()) {
+                || res.getSourceFormatChanged() || res.getScreenChanged() || res.getEnvironmentChanged()) {
             syncDanmakuContextOnWorker();
+        }
+        if (res.getFloatOrLayerChanged() && !palette.getDanmakuGlUnavailable()
+                && palette.getGlobal().getDanmakuOn()) {
+            DanmakuSessionManager dm = danmakuManager;
+            if (dm != null) {
+                dm.pulseDepthPreview(3000L);
+            }
         }
         if (res.getSubtitleTrackChanged()) {
             syncActiveSubtitleSelectionOnWorker();
@@ -1916,6 +2121,20 @@ public class LocalPlayerXR extends Activity
             });
         } else if (barRefresh) {
             main.post(this::tickBar);
+        }
+    }
+
+    private void checkTiredHandHintOnWorker() {
+        if (paletteWorkerClosed || palette == null) {
+            return;
+        }
+        XrRenderer r = renderer;
+        if (r == null) {
+            return;
+        }
+        if (paletteHintTracker.checkTiredHandDue(
+                palette.isOpen(), palette.isPinned(), android.os.SystemClock.elapsedRealtime())) {
+            r.showNotice(getString(R.string.vr_hint_hand_tired_pin), null);
         }
     }
 
@@ -2074,7 +2293,34 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_danmaku_empty_notice),
                 getString(R.string.vr_palette_sub_storage_perm_hint),
                 getString(R.string.vr_palette_danmaku_storage_perm_hint),
-                getString(R.string.vr_palette_action_open_storage_perm));
+                getString(R.string.vr_palette_action_open_storage_perm),
+                getString(R.string.vr_palette_row_dm_pos),
+                getString(R.string.vr_palette_dm_pos_cross),
+                getString(R.string.vr_palette_dm_pos_above),
+                getString(R.string.vr_palette_dm_pos_below),
+                getString(R.string.vr_palette_dm_pos_inside),
+                getString(R.string.vr_palette_danmaku_more_zone),
+                getString(R.string.vr_palette_danmaku_more_look),
+                getString(R.string.vr_palette_row_dm_width),
+                getString(R.string.vr_palette_row_dm_gap),
+                getString(R.string.vr_palette_row_dm_rows),
+                getString(R.string.vr_palette_row_dm_depth),
+                getString(R.string.vr_palette_dm_rows_fmt),
+                getString(R.string.vr_palette_dm_gap_overlap_fmt),
+                getString(R.string.vr_palette_dm_width_inside_disabled),
+                getString(R.string.vr_palette_dm_depth_cross_hint),
+                getString(R.string.vr_palette_dm_depth_inside_hint),
+                getString(R.string.vr_palette_dm_unsupported_banner),
+                getString(R.string.vr_palette_dm_clamp_no_cyl),
+                getString(R.string.vr_palette_dm_clamp_room),
+                getString(R.string.vr_palette_dm_clamp_screen_big),
+                getString(R.string.vr_palette_dm_below_fallback_banner),
+                getString(R.string.vr_palette_sub_depth_decoupled),
+                getString(R.string.vr_toast_float_readout),
+                getString(R.string.vr_toast_float_readout_inside),
+                getString(R.string.vr_toast_float_readout_close),
+                getString(R.string.vr_toast_float_flat),
+                getString(R.string.vr_toast_layer_readout));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -2114,6 +2360,8 @@ public class LocalPlayerXR extends Activity
         activeSourceFormatUi = effSource;
         danmakuSupportedUi = danmakuSupported;
         danmakuOnUi = global.getDanmakuOn();
+        paletteOnRightHandUi = global.getPaletteOnRightHand();
+        paletteHintTracker.resetForNewVideo();
         danmakuMergeDuplicatesUi = global.getDanmakuMergeDuplicates();
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
@@ -2121,6 +2369,10 @@ public class LocalPlayerXR extends Activity
         }
 
         postToPaletteWorker(() -> {
+            Handler h = paletteHandler;
+            if (h != null) {
+                h.removeCallbacks(paletteTiredHandTask);
+            }
             handleSaveDirectiveOnWorker(paletteSaveDebouncer.onForceFlush());
             palettePendingSaves.clear();
             paletteSaveDebouncer.reset();
@@ -2151,9 +2403,12 @@ public class LocalPlayerXR extends Activity
 
     private DanmakuPreviewStrings buildDanmakuPreviewStrings() {
         return new DanmakuPreviewStrings(
-                getString(R.string.vr_danmaku_preview_far),
-                getString(R.string.vr_danmaku_preview_mid),
-                getString(R.string.vr_danmaku_preview_near));
+                getString(R.string.vr_danmaku_preview_line1),
+                getString(R.string.vr_danmaku_preview_line2),
+                getString(R.string.vr_danmaku_preview_line3),
+                getString(R.string.vr_danmaku_preview_line4),
+                getString(R.string.vr_danmaku_preview_line5),
+                getString(R.string.vr_danmaku_preview_top));
     }
 
     /**
@@ -2247,6 +2502,10 @@ public class LocalPlayerXR extends Activity
                     conn.setRequestProperty(e.getKey(), e.getValue());
                 }
             }
+            // F4/T1: disable HTTP keep-alive on sidecar fetches so JDK HttpURLConnection never
+            // wraps the body in KeepAliveStream (whose close() drains remaining slow-drip bytes
+            // during disconnect() instead of immediately closing the socket).
+            conn.setRequestProperty("Connection", "close");
             final Closeable disconnectHandle = conn::disconnect;
             if (cancelToken != null) {
                 cancelToken.register(disconnectHandle);
@@ -2464,10 +2723,25 @@ public class LocalPlayerXR extends Activity
         int h = sessionH > 0 ? sessionH : 1080;
         StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
         float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
+        palette.setVideoAspect(aspect);
+        palette.setContentPhiDeg(latestContentPhiUi);
         boolean stereoOn = palette.getEffectiveStrength() != DepthStrength.OFF
                 || fmt != StereoSourceFormat.AUTO;
-        dm.updateScreenAndStereo(g.getScreenFovDeg(), aspect, g.getScreenDistM(), stereoOn, fmt);
+        boolean inRoom = g.getEnvironment() == PaletteEnvironment.THEATER;
+        dm.updateScreenAndStereo(
+                g.getScreenFovDeg(), aspect, g.getScreenDistM(), stereoOn, fmt,
+                palette.getCylinderSupported(), inRoom);
         syncDanmakuPreviewOnWorker();
+
+        if (!migrationToastChecked && globalPaletteStore != null) {
+            XrRenderer xr = renderer;
+            if (xr != null && palette.getDanmakuSupported() && g.getDanmakuOn()) {
+                migrationToastChecked = true;
+                if (PaletteStore.consumeDanmakuMigrationToastPending(globalPaletteStore)) {
+                    xr.showNotice(getString(R.string.vr_toast_dmzone_migrated), null);
+                }
+            }
+        }
     }
 
     private void syncDanmakuPreviewOnWorker() {
@@ -2475,12 +2749,14 @@ public class LocalPlayerXR extends Activity
         if (dm == null || palette == null) {
             return;
         }
-        boolean wantPreview = palette.isOpen()
+        boolean onDanmakuTab = palette.isOpen()
                 && palette.getActiveTab() == XrShared.PALETTE_TAB_DANMAKU
-                && palette.getDanmakuSupported()
-                && !palette.getDanmakuGlUnavailable()
-                && !palette.getDanmakuLoadFailed();
-        dm.setPreviewRequested(wantPreview);
+                && palette.getGlobal().getDanmakuOn()
+                && palette.getDanmakuControlsEnabled();
+        int outlineMode = onDanmakuTab
+                ? XrShared.DANMAKU_OUTLINE_IDLE
+                : XrShared.DANMAKU_OUTLINE_NONE;
+        dm.setOutlineAndPreview(outlineMode, onDanmakuTab);
     }
 
     private void applyPaletteStereoOnWorker(XrRenderer r) {
@@ -2497,7 +2773,7 @@ public class LocalPlayerXR extends Activity
         if (palette == null || paletteRenderer == null) {
             return;
         }
-        int mask = palette.activeRowMask();
+        int mask = palette.nativeRowMask();
         ByteBuffer sheet = paletteRenderer.drawIfChanged(palette);
         if (mask != lastPaletteRowMask) {
             lastPaletteRowMask = mask;
@@ -2722,14 +2998,60 @@ public class LocalPlayerXR extends Activity
     // ---- lifecycle ----
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (awaitingAllFilesSettingsReturn) {
+            awaitingAllFilesSettingsReturn = false;
+            reprobeLocalSidecarsIfAllFilesGranted();
+        }
+    }
+
+    /**
+     * F3: When returning from the system All Files Access grant screen, re-probe local sidecar
+     * subtitles and danmaku XML for the current video without restarting ExoPlayer playback.
+     */
+    private void reprobeLocalSidecarsIfAllFilesGranted() {
+        if (PluginHostGuards.isPluginSource(sourceKind) || castId != 0 || !localSidecarPermissionNeededUi) {
+            return;
+        }
+        Intent in = getIntent();
+        Uri uri = in != null ? in.getData() : null;
+        if (uri == null || LocalSidecarResolver.needsAllFilesAccessForLocalSidecars(this, uri)) {
+            return;
+        }
+        localSidecarPermissionNeededUi = false;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setLocalSidecarPermissionNeeded(false);
+                XrRenderer xr = renderer;
+                if (xr != null) {
+                    redrawPaletteOnWorker(xr);
+                }
+            }
+        });
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.probeNonPluginSidecars(uri, headers);
+        }
+        DanmakuSessionManager dm = danmakuManager;
+        if (dm != null) {
+            String nonPluginSrcId = in.getStringExtra(EXTRA_SOURCE_ID);
+            if (nonPluginSrcId == null || nonPluginSrcId.isEmpty()) {
+                nonPluginSrcId = sourceKind != null ? sourceKind.name().toLowerCase(Locale.US) : "local";
+            }
+            dm.bindSidecarXmlSource(uri, headers, position(), danmakuMergeDuplicatesUi, nonPluginSrcId);
+        }
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
         // Before the first focus a boundary prompt can stop us without the
-        // user having left; after it, a stop means they did
+        // user having left; after it, a stop means they did (unless returning from All Files Access settings, F3)
         saveProgress();
         postToPaletteWorker(() -> handleSaveDirectiveOnWorker(paletteSaveDebouncer.onForceFlush()));
         XrRenderer r = renderer;
-        if (r != null && r.hasBeenFocused()) {
+        if (!awaitingAllFilesSettingsReturn && r != null && r.hasBeenFocused()) {
             finish();
         }
     }

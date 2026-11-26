@@ -87,11 +87,13 @@ static inline int64_t nowNs(void) {
 #define XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME "XR_BD_controller_interaction"
 #endif
 
-// Beam and cursor art share one small swapchain, beam on top, dot below
+// Beam, cursor dot, and Q8/S9 near-ray beam (Y-symmetric, +X hand->tip 10% fade) share one small swapchain
 #define PTR_TEX_W 64
 #define PTR_BEAM_H 256
 #define PTR_DOT_H 64
-#define PTR_TEX_H (PTR_BEAM_H + PTR_DOT_H)
+#define PTR_NEAR_BEAM_H 64
+#define PTR_NEAR_BEAM_Y (PTR_BEAM_H + PTR_DOT_H)
+#define PTR_TEX_H (PTR_BEAM_H + PTR_DOT_H + PTR_NEAR_BEAM_H)
 
 #define HAND_LEFT  0
 #define HAND_RIGHT 1
@@ -818,6 +820,7 @@ typedef struct XrCtx {
     XrPosef savedScreenPose;
     float savedScreenWidth;
     float savedScreenRadius;
+    float savedScreenPlacedDistM;
     // A recentre turned the placement put aside, which is saved once the room
     // hands it back
     int recentredInRoom;
@@ -1364,6 +1367,8 @@ typedef struct XrCtx {
     XrPosef screenPose;
     float screenWidth;
     float screenRadius;
+    // B2: screen placement distance (updated only when screen is placed/adjusted, NOT when leaning)
+    float screenPlacedDistM;
     int placementValid;
     int sliderSeen;
     float lastDistance;
@@ -1405,10 +1410,7 @@ typedef struct XrCtx {
     // depth3d G1: local-playback screen manipulation, continuous curvature & UI haptics
     int triggerScreenAdjustOn;
     ScreenInputState screenCtrl;
-    XrPosef adjustSnapPose;
-    float adjustSnapWidth;
-    float adjustSnapRadius;
-    int adjustSnapValid;
+    ScreenAdjustSnapshot adjustSnap;
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;
     Vec3 adjustDirVec;
@@ -1438,6 +1440,21 @@ typedef struct XrCtx {
     int paletteDragHand;
     int paletteSliderDragging;
     int paletteSliderHand;
+    // depth3d G5b: raise-to-show, near ray, 60 ms lookback click, left-hand discovery & palm/poke joints
+    int paletteNearRayActive;
+    int paletteRayOnLastFrame;
+    int paletteShownByRaiseOut;
+    int paletteRaiseToggledOut;
+    int paletteLeftHandHintOut;
+    float paletteClickPxOut;
+    float paletteClickPyOut;
+    int paletteHapticHand;
+    XrPosef palmPose[HAND_COUNT];
+    int palmValid[HAND_COUNT];
+    int palmTracked[HAND_COUNT];
+    int palmOpen[HAND_COUNT];
+    Vec3 indexTipPos[HAND_COUNT];
+    int indexTipValid[HAND_COUNT];
     XrSwapchain paletteSwapchain;
     uint32_t paletteImageCount;
     XrSwapchainImageOpenGLESKHR* paletteImages;
@@ -1464,6 +1481,15 @@ typedef struct XrCtx {
         int handRight;
         int hasRowMask;
         int rowMask;
+        int hasRaiseToShow;
+        int raiseToShow;
+        int hasDebugPoke;
+        int debugPoke;
+        int hasDebugHandRaise;
+        int debugHandRaise;
+        int hasDebugHandPoke;
+        int debugHandPoke;
+        PalettePlaybackMailbox paletteMailbox;
         int barOpen;
         int pinToggle;
         int close;
@@ -1524,13 +1550,20 @@ typedef struct XrCtx {
     atomic_uint subtitleBandBotBits;
     int64_t lastSubtitleFrameNs;
 
-    // depth3d G4 (+ G3 shared overlay depth): GPU danmaku compositor & 64-bin
-    // 98th-percentile foreground content depth published atomically from stage thread
+    // depth3d G4/G5a (+ G3 shared overlay depth): GPU danmaku compositor, cross-screen
+    // zone direct drag, and 64-bin 98th-percentile foreground content depth published
+    // atomically from stage thread
     DanmakuState danmaku;
     _Atomic uint32_t depthContentPhiBits;
+    atomic_uint danmakuBandTopBits;
+    atomic_uint danmakuBandBotBits;
     float danmakuContentPhiSmoothed;
     float lastScreenFovDeg;
     int64_t lastDanmakuFrameNs;
+    DanmakuZoneDragState dmZoneDrag;
+    DanmakuZoneDragOutput dmZoneOut;
+    Vec3 dmZoneHitWorld;
+    float transportYieldVFrac;
 
     // Hover state, read by the frame loop to decide which handle to draw
     int hoverKind;

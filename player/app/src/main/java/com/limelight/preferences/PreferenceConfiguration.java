@@ -66,6 +66,14 @@ public class PreferenceConfiguration {
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
     // VR quick palette hand mount (false = left hand default, true = right hand mirrored, §3.8 & §6.3)
     public static final String VR_PALETTE_HAND_RIGHT_PREF_STRING = "checkbox_vr_palette_hand_right";
+    // VR quick palette raise-to-show (default ON; toggled in Settings › 手柄与手势 or long-press ≡, §6.3)
+    public static final String VR_PALETTE_RAISE_TO_SHOW_PREF_STRING = "checkbox_vr_palette_raise_to_show";
+    // Debug-only controller poke interaction for palette (default OFF, §6.3)
+    public static final String VR_PALETTE_DEBUG_POKE_PREF_STRING = "checkbox_vr_palette_debug_poke";
+    // Debug-only hand-tracking palm-up raise-to-show (default OFF; default hand tracking stays always-pinned, P1)
+    public static final String VR_PALETTE_DEBUG_HAND_RAISE_PREF_STRING = "checkbox_vr_palette_debug_hand_raise";
+    // Debug-only hand-tracking index-finger poke (default OFF; default hand tracking uses pinch ray, P2)
+    public static final String VR_PALETTE_DEBUG_HAND_POKE_PREF_STRING = "checkbox_vr_palette_debug_hand_poke";
     // Passthrough dimmer ("调暗" environment mode in VR quick palette, §6.3)
     public static final String VR_PASSTHROUGH_DIM_PREF_STRING = "checkbox_vr_passthrough_dim";
     // First-time local-playback screen adjustment gesture hint (shown once ever)
@@ -225,6 +233,10 @@ public class PreferenceConfiguration {
     private static final int DEFAULT_VR_CURVATURE = 0;
     public static final boolean DEFAULT_VR_TRIGGER_SCREEN_ADJUST = true;
     public static final boolean DEFAULT_VR_PALETTE_HAND_RIGHT = false;
+    public static final boolean DEFAULT_VR_PALETTE_RAISE_TO_SHOW = true;
+    public static final boolean DEFAULT_VR_PALETTE_DEBUG_POKE = false;
+    public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_RAISE = false;
+    public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_POKE = false;
     public static final boolean DEFAULT_VR_PASSTHROUGH_DIM = false;
     // ZipDepth, the newer model and the only one a Gen 1 headset can run
     static final String DEFAULT_VR_DEPTH_SOURCE = VR_DEPTH_SOURCE_ZIPDEPTH;
@@ -358,6 +370,14 @@ public class PreferenceConfiguration {
     public boolean vrTriggerScreenAdjust;
     // Whether the VR quick palette mounts on the right controller instead of left (§3.8)
     public boolean vrPaletteOnRightHand;
+    // Whether raising the palette hand auto-shows the palette (§6.3, default ON)
+    public boolean vrPaletteRaiseToShow;
+    // Debug-only controller poke interaction for palette (§6.3, default OFF)
+    public boolean vrPaletteDebugPoke;
+    // Debug-only hand-tracking palm-up raise-to-show (default OFF, P1)
+    public boolean vrPaletteDebugHandRaise;
+    // Debug-only hand-tracking index-finger poke (default OFF, P2)
+    public boolean vrPaletteDebugHandPoke;
     // Whether passthrough dimmer ("调暗") is enabled in local playback (§6.3)
     public boolean vrPassthroughDim;
     // 0 off, 1 flat, 2 ramp, 3 blob, 4 eye test, 5 shift test, 6 depth model
@@ -696,6 +716,26 @@ public class PreferenceConfiguration {
     public static boolean paletteOnRightHand(SharedPreferences prefs) {
         return prefs.getBoolean(VR_PALETTE_HAND_RIGHT_PREF_STRING,
                 DEFAULT_VR_PALETTE_HAND_RIGHT);
+    }
+
+    public static boolean paletteRaiseToShowOn(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_PALETTE_RAISE_TO_SHOW_PREF_STRING,
+                DEFAULT_VR_PALETTE_RAISE_TO_SHOW);
+    }
+
+    public static boolean paletteDebugPokeOn(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_PALETTE_DEBUG_POKE_PREF_STRING,
+                DEFAULT_VR_PALETTE_DEBUG_POKE);
+    }
+
+    public static boolean paletteDebugHandRaiseOn(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_PALETTE_DEBUG_HAND_RAISE_PREF_STRING,
+                DEFAULT_VR_PALETTE_DEBUG_HAND_RAISE);
+    }
+
+    public static boolean paletteDebugHandPokeOn(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_PALETTE_DEBUG_HAND_POKE_PREF_STRING,
+                DEFAULT_VR_PALETTE_DEBUG_HAND_POKE);
     }
 
     public static boolean passthroughDimOn(SharedPreferences prefs) {
@@ -1497,6 +1537,10 @@ public class PreferenceConfiguration {
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
         config.vrTriggerScreenAdjust = triggerScreenAdjustOn(prefs);
         config.vrPaletteOnRightHand = paletteOnRightHand(prefs);
+        config.vrPaletteRaiseToShow = paletteRaiseToShowOn(prefs);
+        config.vrPaletteDebugPoke = paletteDebugPokeOn(prefs);
+        config.vrPaletteDebugHandRaise = paletteDebugHandRaiseOn(prefs);
+        config.vrPaletteDebugHandPoke = paletteDebugHandPokeOn(prefs);
         config.vrPassthroughDim = passthroughDimOn(prefs);
         // A Gen 1 headset runs ZipDepth for a stored MiDaS it does not offer
         String depthSource = depthSourceForHeadset(

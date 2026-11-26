@@ -987,17 +987,41 @@ static void testSection64MatrixButtonsAndLeftStick(void) {
     ScreenInputState st;
     ScreenInputResult res;
 
-    // 1. PLAYING: A=play/pause, Y=danmaku, Menu=palette, RStickClick=none, LStick=none
+    // 1. PLAYING: A=play/pause, Y=danmaku, Menu short press (<0.8s)=palette, RStickClick=none, LStick=none
     screenInputInit(&st);
     ScreenInputFrame f = baseFrame(MS(1000), 0.016f);
     f.btnA = 1; f.btnY = 1; f.btnMenu = 1; f.rStickClick = 1; f.lStickX = 0.9f; f.lStickY = 0.9f;
     screenInputStep(&st, &f, &res);
     CHECK(res.playPause == 1);
     CHECK(res.yToggleDanmaku == 1);
-    CHECK(res.menuTogglePalette == 1);
+    CHECK(res.menuTogglePalette == 0); // G5b: short press resolves on release < 800 ms
+    CHECK(res.menuLongPress == 0);
     CHECK(res.paletteRowReset == 0);
     CHECK(res.paletteTabStep == 0);
     CHECK(res.palettePageStep == 0);
+    f.nowNs = MS(1200);
+    f.btnA = 0; f.btnY = 0; f.btnMenu = 0; f.rStickClick = 0; f.lStickX = 0.0f; f.lStickY = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuTogglePalette == 1);
+    CHECK(res.menuLongPress == 0);
+
+    // G5b: ≡ long press (>= 800 ms) fires menuLongPress and suppresses short press on release
+    f.nowNs = MS(1300);
+    f.btnMenu = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 0);
+    f.nowNs = MS(2099);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 0);
+    f.nowNs = MS(2100);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 1);
+    CHECK(res.menuTogglePalette == 0);
+    f.nowNs = MS(2200);
+    f.btnMenu = 0;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 0);
+    CHECK(res.menuTogglePalette == 0);
 
     // 2. PALETTE_HOVER_ROW (Review #4): A=play/pause in EVERY non-adjust column!
     screenInputInit(&st);
@@ -1368,6 +1392,167 @@ static void testPaletteOpenBPriorityLadder(void) {
     CHECK(res.bAction == SCREEN_B_EXIT_CONFIRM);
 }
 
+// A3: Control bar yield fraction uses one shared clamp; drawn strip center must always match hit-test.
+static void testA3ControlBarYieldClampDrawnEqualsHitTest(void) {
+    XrPosef screen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    float aspect = 16.0f / 9.0f;
+    float w = screenFlatWidth(30.0f, 3.0f);
+    float h = w / aspect;
+    float texAspect = (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT;
+    float margin = TRANSPORT_MARGIN_FRAC;
+    float stripH = (1.0f - 2.0f * margin) * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspect;
+
+    // Test both typical 30 deg BELOW 5-row yield (1.05 > old 0.8 Java cap) and an oversized yield (3.0)
+    // With shared clamp, drawn curved strip Y center and hit-test V center must agree for ALL yields!
+    const float yields[2] = { 1.05f, 3.0f };
+    for (int i = 0; i < 2; i++) {
+        float yReq = yields[i];
+        CurvedStrip strip;
+        float r = screenCurvatureRadius(3.0f, 0.5f);
+        float cw = screenCurvedArcWidth(30.0f, 3.0f, 0.5f);
+        float ch = cw / aspect;
+        CHECK(screenCurvedStripYielded(screen, cw, ch, r, margin, texAspect,
+                                       TRANSPORT_PROUD_M, yReq, &strip) == 1);
+        // Reconstruct effective clamped yield from drawn strip axis Y relative to un-yielded strip
+        CurvedStrip baseStrip;
+        CHECK(screenCurvedStripYielded(screen, cw, ch, r, margin, texAspect,
+                                       TRANSPORT_PROUD_M, 0.0f, &baseStrip) == 1);
+        float drawnYieldV = (baseStrip.axisPose.position.y - strip.axisPose.position.y) / ch;
+        // Oversized 3.0 MUST be clamped (never unbounded!)
+        if (yReq > 2.5f) {
+            CHECK(drawnYieldV <= 2.01f);
+        } else {
+            CHECK_NEAR(drawnYieldV, yReq, 1e-4f);
+        }
+        float vDrawnCenter = 1.0f - margin * aspect - stripH * 0.5f + drawnYieldV;
+        CHECK(screenTransportBarHitYielded(0.5f, vDrawnCenter, aspect, yReq) == 1);
+        CHECK(screenTransportBarHitYielded(0.5f, vDrawnCenter, aspect, drawnYieldV) == 1);
+        // Old unclamped center for yReq=3.0 must NOT hit when clamped!
+        if (yReq > 2.5f) {
+            float vUnclamped = 1.0f - margin * aspect - stripH * 0.5f + yReq;
+            CHECK(screenTransportBarHitYielded(0.5f, vUnclamped, aspect, yReq) == 0);
+        }
+    }
+    (void)w;
+    (void)h;
+}
+
+// M1/T1: GRAB_MOVE (rigid-attach & gaze-carry), sphere drag, palette slider, and release ALL
+// measure screenPlacedDistM from the canonical reference origin (0, 0, 0) ignoring head lean.
+// Grabbing and releasing the bar while standing 0.6 m in front of origin leaves the cache unchanged.
+static void testM1GrabMoveUpdatesPlacedDistEveryFrameAndRelease(void) {
+    XrPosef grabScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.5f } };
+    XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -0.5f } };
+    Vec3 headFwd = { 0.0f, 0.0f, -0.5f }; // user stepped 0.5 m forward; origin dist = 3.5 m
+    Vec3 zeroCarry = { 0.0f, 0.0f, 0.0f };
+
+    // 1. Rigid-attach GRAB_MOVE pulling screen from z=-3.5 to -3.0 then -2.5 -> placedDist = 3.0 then 2.5 m
+    XrPosef screenPose = grabScreen;
+    float placedDist = 3.5f;
+    XrPosef curAim1 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } }; // +0.5 m toward viewer
+    screenGrabMoveStep(0, grabScreen, grabAim, curAim1, zeroCarry, 1.0f,
+                       headFwd, 0.0f, 0.0f, &screenPose, &placedDist);
+    CHECK_NEAR(screenPose.position.z, -3.0f, 1e-4f);
+    CHECK_NEAR(placedDist, 3.0f, 1e-4f);
+
+    XrPosef curAim2 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.5f } }; // +1.0 m toward viewer
+    screenGrabMoveStep(0, grabScreen, grabAim, curAim2, zeroCarry, 1.0f,
+                       headFwd, 0.0f, 0.0f, &screenPose, &placedDist);
+    CHECK_NEAR(screenPose.position.z, -2.5f, 1e-4f);
+    CHECK_NEAR(placedDist, 2.5f, 1e-4f);
+
+    // Release preserves exact 2.5 m origin distance regardless of head lean
+    screenGrabMoveFinish(screenPose, &placedDist);
+    CHECK_NEAR(placedDist, 2.5f, 1e-4f);
+
+    // 2. T1: User standing 0.6 m in front of origin grabs and releases bar WITHOUT moving:
+    //    screenPlacedDistM MUST remain 3.0 m (NOT change to 2.4 m)!
+    XrPosef scr3m = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    Vec3 head06 = { 0.0f, 0.0f, -0.6f };
+    XrPosef aimAt06 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.1f, -0.1f, -0.8f } };
+    XrPosef stillPose = scr3m;
+    float stillDist = screenPlacedDistanceFromOrigin(stillPose);
+    CHECK_NEAR(stillDist, 3.0f, 1e-4f);
+    screenGrabMoveStep(0, scr3m, aimAt06, aimAt06, zeroCarry, 1.0f,
+                       head06, 0.0f, 0.0f, &stillPose, &stillDist);
+    CHECK_NEAR(stillPose.position.z, -3.0f, 1e-4f);
+    CHECK_NEAR(stillDist, 3.0f, 1e-4f); // cache UNCHANGED (would have dropped to 2.4 m before T1!)
+    screenGrabMoveFinish(stillPose, &stillDist);
+    CHECK_NEAR(stillDist, 3.0f, 1e-4f);
+
+    // Sphere drag without moving while standing 0.6 m forward also keeps origin distance 3.0 m
+    XrPosef sphereStill = screenSphereDrag(scr3m, aimAt06, aimAt06, head06, 0.0f, 0.0f);
+    CHECK_NEAR(screenPlacedDistanceFromOrigin(sphereStill), 3.0f, 1e-4f);
+
+    // Palette slider (screenApplyLocalDims) + screenPlacedDistanceFromOrigin agrees with grab-release
+    ScreenPlacementState pSlider;
+    memset(&pSlider, 0, sizeof(pSlider));
+    pSlider.placementValid = 1;
+    pSlider.screenPose = scr3m;
+    float pCurve = 0.0f;
+    screenApplyLocalDims(&pSlider, head06, 50.0f, 3.0f, 0.0f, 1, 0, &pCurve);
+    float sliderDist = screenPlacedDistanceFromOrigin(pSlider.screenPose);
+    float afterReleaseDist = 0.0f;
+    screenGrabMoveFinish(pSlider.screenPose, &afterReleaseDist);
+    CHECK_NEAR(sliderDist, afterReleaseDist, 1e-4f);
+
+    // 3. Gaze-carry GRAB_MOVE pulling 3.0 m screen to 2.0 m
+    XrPosef gazeGrabScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    XrPosef gazeScreen = gazeGrabScreen;
+    float gazeDist = 3.0f;
+    Vec3 carry = { 0.0f, 0.0f, 0.5f }; // scaled by 2.0 -> +1.0 m toward origin
+    screenGrabMoveStep(1, gazeGrabScreen, grabAim, grabAim, carry, 2.0f,
+                       head06, 0.0f, 0.0f, &gazeScreen, &gazeDist);
+    CHECK_NEAR(gazeScreen.position.z, -2.0f, 1e-4f);
+    CHECK_NEAR(gazeDist, 2.0f, 1e-4f);
+    screenGrabMoveFinish(gazeScreen, &gazeDist);
+    CHECK_NEAR(gazeDist, 2.0f, 1e-4f);
+
+    // 4. Legacy curve migration in screenUpdatePlacement uses the passed origin (not stale head)
+    ScreenPlacementState ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.placementValid = 1;
+    ps.poseNeedsCurveMigration = 1;
+    ps.screenPose = gazeGrabScreen; // at z = -3.0 from origin
+    ps.screenWidth = screenCurvedArcWidth(50.0f, 3.0f, 0.25f); // legacy R = 12 m (c = 0.25)
+    ps.screenRadius = 12.0f;
+    int migrated = 0;
+    CHECK(screenUpdatePlacement(&ps, origin, 3.0f, ps.screenWidth, 0.5f, 1, &migrated) == 0);
+    CHECK(migrated == 1);
+    CHECK_NEAR(ps.screenRadius, screenCurvatureRadius(3.0f, 0.5f), 1e-3f);
+    CHECK_NEAR(screenFovFromPlacement(ps.screenWidth, 3.0f, ps.screenRadius, 1), 50.0f, 0.1f);
+}
+
+// M2: Focus loss during screen adjust restores pose, width, radius AND screenPlacedDistM.
+static void testM2ScreenAdjustFocusLossRestoresPlacedDist(void) {
+    XrPosef origPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    float origW = screenFlatWidth(50.0f, 3.0f);
+    float origR = screenCurvatureRadius(3.0f, 0.5f);
+    float origDist = 3.0f;
+
+    ScreenAdjustSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    screenAdjustSnapshotCapture(&snap, origPose, origW, origR, origDist);
+    CHECK(snap.valid == 1);
+
+    // Simulate active adjust mutating pose, width, radius, and screenPlacedDistM to 2.0 m / 62 deg
+    XrPosef curPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -2.0f } };
+    float curW = screenFlatWidth(62.0f, 2.0f);
+    float curR = screenCurvatureRadius(2.0f, 0.5f);
+    float curDist = 2.0f;
+
+    // Focus loss calls screenAdjustSnapshotRestore (same path as B-undo): all 4 fields revert!
+    CHECK(screenAdjustSnapshotRestore(&snap, &curPose, &curW, &curR, &curDist) == 1);
+    CHECK(snap.valid == 0);
+    CHECK_NEAR(curPose.position.z, -3.0f, 1e-5f);
+    CHECK_NEAR(curW, origW, 1e-5f);
+    CHECK_NEAR(curR, origR, 1e-5f);
+    CHECK_NEAR(curDist, 3.0f, 1e-5f);
+    // Second restore is a no-op once snapshot is consumed
+    CHECK(screenAdjustSnapshotRestore(&snap, &curPose, &curW, &curR, &curDist) == 0);
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -1387,5 +1572,8 @@ int main(void) {
     testPaletteStickRepeatAndTargetClassifier();
     testSetLocalDimsPreservesGrabbedPoseAcrossUpdatePlacement();
     testPaletteOpenBPriorityLadder();
+    testA3ControlBarYieldClampDrawnEqualsHitTest();
+    testM1GrabMoveUpdatesPlacedDistEveryFrameAndRelease();
+    testM2ScreenAdjustFocusLossRestoresPlacedDist();
     return checksDone("xr_screen_ctrl");
 }

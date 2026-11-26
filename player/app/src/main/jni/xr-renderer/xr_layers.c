@@ -82,6 +82,8 @@ typedef struct {
     XrCompositionLayerCylinderKHR glowCylinder;
     XrCompositionLayerQuad video[2];
     XrCompositionLayerCylinderKHR cylinder[2];
+    XrCompositionLayerQuad danmakuShadowQuad;
+    XrCompositionLayerCylinderKHR danmakuShadowCyl;
     XrCompositionLayerQuad danmakuQuad[2];
     XrCompositionLayerCylinderKHR danmakuCyl[2];
     XrCompositionLayerQuad subtitleQuad;
@@ -189,6 +191,9 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->cogMark[COG_OPTION_COUNT]) return OVERLAY_SLOT_COG_HOVER;
     if (layer == &layers->cogButton) return OVERLAY_SLOT_COG_BUTTON;
     if (layer == &layers->cogClock) return OVERLAY_SLOT_COG_CLOCK;
+    if (layer == &layers->danmakuShadowQuad || layer == &layers->danmakuShadowCyl) {
+        return OVERLAY_SLOT_DANMAKU_SHADOW;
+    }
     if (layer == &layers->danmakuQuad[0] || layer == &layers->danmakuQuad[1]
             || layer == &layers->danmakuCyl[0] || layer == &layers->danmakuCyl[1]) {
         return OVERLAY_SLOT_DANMAKU;
@@ -406,17 +411,18 @@ static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     }
 }
 
-// depth3d G2: single-quad VR Quick Palette layer (1024x768 -> 20x15 cm, §6.3 & §6.5).
+// depth3d G2/G5b: single-quad VR Quick Palette layer (1024x768 -> 20x15 cm, 0.96->1.0 fade-in scale).
 static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
                           ctx->paletteArtReady, ctx->palettePose.alpha)
             || ctx->paletteSwapchain == XR_NULL_HANDLE) {
         return;
     }
+    float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
     const void* next = fadeNext(ctx, layers, FADE_SLOT_PALETTE, 1, ctx->palettePose.alpha);
     quadLayer(&layers->palette, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
               ctx->paletteSwapchain, PALETTE_TEX_W, PALETTE_TEX_H, view->space,
-              ctx->palettePose.pose, PALETTE_W_M, PALETTE_H_M);
+              ctx->palettePose.pose, PALETTE_W_M * s, PALETTE_H_M * s);
     pushLayer(ctx, layers, &layers->palette);
 }
 
@@ -547,38 +553,75 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     }
 }
 
-// depth3d G4: per-eye danmaku composition layers (0 layers when idle/empty,
-// 1 layer when flat mono, 2 eye-split layers when layered 3D float is active).
-// Placed directly over the video surface and behind the transport bar & palette
-// using the shared G4/G3 overlayComputeSurface() geometry.
+// depth3d G4/G5a: optional screen-plane drop shadow (0 or 1 layer, default OFF) +
+// per-eye danmaku composition layers physically placed at real mid distance d_mid
+// (0 layers when idle/empty, 1 shared layer when flat mono, 2 eye-split layers
+// when layered 3D spread is active). Uses the pre-resolved surface from
+// danmakuRenderEyes() so hit-testing in xr_input.c and submission match 1:1.
 static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!ctx->localMedia) {
         return;
     }
     DanmakuState* dm = &ctx->danmaku;
     int eyeCount = dm->drawnEyes;
-    if (eyeCount <= 0 || dm->drawnTexH <= 0) {
+    if (eyeCount <= 0 || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
         return;
     }
     if (eyeCount > 2) eyeCount = 2;
 
-    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-    float screenDist = screenDistanceFrom(view->screenPose, head);
-    OverlaySurfaceGeom surf;
-    if (!overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
-                               ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
-                               view->roomOn, dm->curveMode, dm->customCurvePct,
-                               screenDist, 0.0f, dm->drawnAreaBotFrac, 0.0f, &surf)) {
-        return;
+    // 1. Optional screen-plane drop shadow behind the danmaku (default OFF; clipped to picture)
+    if (dm->drawnShadow && dm->shadowSwapchain != XR_NULL_HANDLE
+            && dm->lastLayout.picOverlapBotFrac > dm->lastLayout.picOverlapTopFrac + 0.001f) {
+        float screenDist = ctx->screenPlacedDistM >= 0.25f
+                ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view->screenPose);
+        OverlaySurfaceGeom shSurf;
+        if (overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
+                                  ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
+                                  view->roomOn, OVERLAY_CURVE_FOLLOW, 0.0f,
+                                  screenDist, dm->lastLayout.picOverlapTopFrac,
+                                  dm->lastLayout.picOverlapBotFrac, 0.0f, &shSurf)) {
+            if (shSurf.useCylinder) {
+                XrCompositionLayerCylinderKHR* cyl = &layers->danmakuShadowCyl;
+                memset(cyl, 0, sizeof(*cyl));
+                cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
+                cyl->next = NULL;
+                cyl->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                cyl->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                cyl->subImage.swapchain = dm->shadowSwapchain;
+                cyl->subImage.imageRect.offset.x = 0;
+                cyl->subImage.imageRect.offset.y = 0;
+                cyl->subImage.imageRect.extent.width = DANMAKU_SHADOW_TEX_W;
+                cyl->subImage.imageRect.extent.height = DANMAKU_SHADOW_TEX_H;
+                cyl->subImage.imageArrayIndex = 0;
+                cyl->space = view->space;
+                cyl->pose = shSurf.axisPose;
+                cyl->radius = shSurf.radius;
+                cyl->centralAngle = shSurf.centralAngle;
+                cyl->aspectRatio = shSurf.aspectRatio;
+                pushLayer(ctx, layers, cyl);
+            }
+            else {
+                XrCompositionLayerQuad* quad = &layers->danmakuShadowQuad;
+                quadLayerRect(quad, NULL,
+                              XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                              dm->shadowSwapchain, 0, 0,
+                              DANMAKU_SHADOW_TEX_W, DANMAKU_SHADOW_TEX_H,
+                              view->space, shSurf.quadPose, shSurf.quadWidth, shSurf.quadHeight);
+                quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                pushLayer(ctx, layers, quad);
+            }
+        }
     }
 
+    // 2. Danmaku eye layer(s) physically positioned at d_mid with dynamic texW x texH sub-rect
+    const OverlaySurfaceGeom* surf = &dm->lastSurface;
     for (int eye = 0; eye < eyeCount; eye++) {
         if (dm->eyeSwapchain[eye] == XR_NULL_HANDLE) {
             continue;
         }
         XrEyeVisibility vis = eyeCount == 1 ? XR_EYE_VISIBILITY_BOTH
                 : (eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT);
-        if (surf.useCylinder) {
+        if (surf->useCylinder) {
             XrCompositionLayerCylinderKHR* cyl = &layers->danmakuCyl[eye];
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
@@ -588,22 +631,22 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             cyl->subImage.swapchain = dm->eyeSwapchain[eye];
             cyl->subImage.imageRect.offset.x = 0;
             cyl->subImage.imageRect.offset.y = 0;
-            cyl->subImage.imageRect.extent.width = DANMAKU_TEX_W;
+            cyl->subImage.imageRect.extent.width = dm->drawnTexW;
             cyl->subImage.imageRect.extent.height = dm->drawnTexH;
             cyl->subImage.imageArrayIndex = 0;
             cyl->space = view->space;
-            cyl->pose = surf.axisPose;
-            cyl->radius = surf.radius;
-            cyl->centralAngle = surf.centralAngle;
-            cyl->aspectRatio = surf.aspectRatio;
+            cyl->pose = surf->axisPose;
+            cyl->radius = surf->radius;
+            cyl->centralAngle = surf->centralAngle;
+            cyl->aspectRatio = surf->aspectRatio;
             pushLayer(ctx, layers, cyl);
         }
         else {
             XrCompositionLayerQuad* quad = &layers->danmakuQuad[eye];
             quadLayerRect(quad, layers->settingsChain,
                           XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                          dm->eyeSwapchain[eye], 0, 0, DANMAKU_TEX_W, dm->drawnTexH,
-                          view->space, surf.quadPose, surf.quadWidth, surf.quadHeight);
+                          dm->eyeSwapchain[eye], 0, 0, dm->drawnTexW, dm->drawnTexH,
+                          view->space, surf->quadPose, surf->quadWidth, surf->quadHeight);
             quad->eyeVisibility = vis;
             pushLayer(ctx, layers, quad);
         }
@@ -775,18 +818,20 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
 // VR control bar is visible (view->barArea) AND whenever Java turns it on for
 // a red network-degradation warning (ctx->transportVisible).
 static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!screenShowTransportLayer(ctx->localMedia, ctx->screenAdjustActive,
+    if (!screenShowTransportLayer(ctx->localMedia,
+                                  ctx->screenAdjustActive || ctx->dmZoneDrag.active,
                                   ctx->transportVisible, view->barArea,
                                   ctx->transportHasContent)
             || ctx->transportSwapchain == XR_NULL_HANDLE) {
         return;
     }
+    float yieldV = ctx->localMedia ? screenClampTransportYieldVFrac(ctx->transportYieldVFrac) : 0.0f;
     if (view->screenCurved) {
         CurvedStrip strip;
         float texAspect = (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT;
-        if (screenCurvedStrip(view->screenPose, view->screenWidth, view->screenHeight,
-                              ctx->screenRadius, TRANSPORT_MARGIN_FRAC, texAspect,
-                              TRANSPORT_PROUD_M, &strip)) {
+        if (screenCurvedStripYielded(view->screenPose, view->screenWidth, view->screenHeight,
+                                     ctx->screenRadius, TRANSPORT_MARGIN_FRAC, texAspect,
+                                     TRANSPORT_PROUD_M, yieldV, &strip)) {
             XrCompositionLayerCylinderKHR* cyl = &layers->transportCylinder;
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
@@ -811,7 +856,9 @@ static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
     float margin = view->screenWidth * TRANSPORT_MARGIN_FRAC;
     float w = view->screenWidth - 2.0f * margin;
     float h = w * (float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH;
-    Vec3 local = { 0.0f, -view->screenHeight * 0.5f + h * 0.5f + margin, TRANSPORT_PROUD_M };
+    float yShift = yieldV > 0.0f ? yieldV * view->screenHeight : 0.0f;
+    Vec3 local = { 0.0f, -view->screenHeight * 0.5f + h * 0.5f + margin - yShift,
+                   TRANSPORT_PROUD_M };
     quadLayer(&layers->transport, layers->settingsChain,
               XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->transportSwapchain,
               TRANSPORT_WIDTH, TRANSPORT_HEIGHT, view->space,
@@ -1419,38 +1466,71 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             }
         }
 
-        if (length > 0.10f && beamShown) {
-            beamX = vecNorm(beamX);
-            Vec3 beamZ = vecCross(beamX, beamY);
-            XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
-                                 { mid.x, mid.y, mid.z } };
+        int nearPalette = ctx->localMedia && ctx->paletteNearRayActive
+                && (ctx->hoverKind == HOVER_PALETTE || ctx->hoverKind == HOVER_PALETTE_DEADZONE);
+        float minBeamLen = nearPalette ? 0.015f : 0.10f;
+        float drawBeamW = nearPalette ? (ctx->beamWidth * PALETTE_NEAR_BEAM_WIDTH_SCALE) : ctx->beamWidth;
 
-            quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                      ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
-                      ctx->beamWidth, length);
+        if (length > minBeamLen && beamShown && !(nearPalette && ctx->paletteHit.isPoke)) {
+            if (nearPalette) {
+                // Q8/S9 (§6.3): Orientation-independent near-ray beam — quad +X runs explicitly
+                // from start (hand) to end (panel tip) while the strip is Y-symmetric, so any
+                // runtime vertical texture flip leaves the hand->tip 10% fade bit-identical.
+                XrPosef beamPose;
+                float quadW = 0.0f, quadH = 0.0f;
+                paletteBuildNearBeamQuad(start, end, head, drawBeamW, &beamPose, &quadW, &quadH);
+                quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                          ctx->pointerSwapchain, PTR_TEX_W, PTR_NEAR_BEAM_H, view->space,
+                          beamPose, quadW, quadH);
+                layers->beam.subImage.imageRect.offset.y = PTR_NEAR_BEAM_Y;
+            }
+            else {
+                beamX = vecNorm(beamX);
+                Vec3 beamZ = vecCross(beamX, beamY);
+                XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
+                                     { mid.x, mid.y, mid.z } };
+
+                quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                          ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
+                          drawBeamW, length);
+                layers->beam.subImage.imageRect.offset.y = 0;
+            }
             pushLayer(ctx, layers, &layers->beam);
         }
 
         // Cursor sits just off the surface facing the viewer, which works
-        // on the cylinder as well as the flat screen. Independent of the
-        // ribbon: a gaze has a cursor and no ray, a ray aimed at nothing
-        // has no cursor.
+        // on the cylinder as well as the flat screen. In G5b near-ray mode,
+        // the 0.6 cm dot sits flush on the palette plane on the same cursor layer.
         if (!ctx->beamFree) {
-            // As wide as the distance asks, so it looks the same size near or far
-            Vec3 toHead = vecSub(head, end);
-            float away = sqrtf(vecDot(toHead, toHead));
-            float dotSize = pointerDotSize(away);
-            if (fabsf(dotSize - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
-                LOGI("cursor dot %.1f cm across at %.2f m", dotSize * 100.0f, away);
-                ctx->dotSizeSaid = dotSize;
+            XrPosef dotPose;
+            float dotSize;
+            if (nearPalette && ctx->palettePose.visible) {
+                dotSize = PALETTE_NEAR_CURSOR_M;
+                Vec3 palNLocal = { 0.0f, 0.0f, 1.0f };
+                Vec3 palN = quatRotate(ctx->palettePose.pose.orientation, palNLocal);
+                dotPose.orientation = ctx->palettePose.pose.orientation;
+                dotPose.position.x = end.x + palN.x * 0.002f;
+                dotPose.position.y = end.y + palN.y * 0.002f;
+                dotPose.position.z = end.z + palN.z * 0.002f;
             }
-            Vec3 dotZ = vecNorm(toHead);
-            Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
-            Vec3 dotX = vecNorm(vecCross(worldUp, dotZ));
-            Vec3 dotY = vecCross(dotZ, dotX);
-            XrPosef dotPose = { quatFromBasis(dotX, dotY, dotZ),
-                                { end.x + dotZ.x * 0.012f, end.y + dotZ.y * 0.012f,
-                                  end.z + dotZ.z * 0.012f } };
+            else {
+                // As wide as the distance asks, so it looks the same size near or far
+                Vec3 toHeadDot = vecSub(head, end);
+                float away = sqrtf(vecDot(toHeadDot, toHeadDot));
+                dotSize = pointerDotSize(away);
+                if (fabsf(dotSize - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
+                    LOGI("cursor dot %.1f cm across at %.2f m", dotSize * 100.0f, away);
+                    ctx->dotSizeSaid = dotSize;
+                }
+                Vec3 dotZ = vecNorm(toHeadDot);
+                Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+                Vec3 dotX = vecNorm(vecCross(worldUp, dotZ));
+                Vec3 dotY = vecCross(dotZ, dotX);
+                dotPose.orientation = quatFromBasis(dotX, dotY, dotZ);
+                dotPose.position.x = end.x + dotZ.x * 0.012f;
+                dotPose.position.y = end.y + dotZ.y * 0.012f;
+                dotPose.position.z = end.z + dotZ.z * 0.012f;
+            }
 
             quadLayer(&layers->dot, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                       ctx->pointerSwapchain, PTR_TEX_W, PTR_DOT_H, view->space, dotPose,
@@ -1467,9 +1547,15 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // tests it: a press aimed through it lands on whatever is behind. It shows
 // while the notice it was drawn for is the one up, and fades out after.
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
-    // §6.7 & §6.12: screen-adjust readout reuses the toast swapchain/slot at
-    // exact spec dimensions (960x112 sub-region, 24 deg x 2.8 deg) until done
-    int readoutUp = screenShowReadoutLayer(ctx->localMedia, ctx->screenAdjustActive,
+    int dmActive = ctx->localMedia && ctx->danmaku.drawnEyes > 0;
+    int dmEffPos = ctx->danmaku.lastLayout.effectivePos;
+    float dmBotElev = ctx->danmaku.lastLayout.botElevDeg;
+    int anyReadout = ctx->screenAdjustActive || ctx->dmZoneDrag.active;
+
+    // §6.7, §6.12 & §6.13: screen-adjust / danmaku-zone readout reuses the toast
+    // swapchain/slot at exact spec dimensions (960x112 sub-region, 24 deg x 2.8 deg),
+    // yielding downward when danmaku zone is effectively BELOW.
+    int readoutUp = screenShowReadoutLayer(ctx->localMedia, anyReadout,
                                            ctx->toastArtReady, ctx->toastDrawnKind);
     if (readoutUp) {
         fadeStep(&ctx->toastFade, 1, now, ctx->fadeNs, ctx->colorScaleSupported);
@@ -1481,7 +1567,9 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
         float dist = SCREEN_READOUT_DIST_M;
-        pose.position.y = -dist * tanf(SCREEN_READOUT_DROP_DEG * (float)M_PI / 180.0f);
+        float dropDeg = overlayComputeToastDropDeg(dmActive, dmEffPos, dmBotElev,
+                                                   SCREEN_READOUT_DROP_DEG);
+        pose.position.y = -dist * tanf(dropDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
         float w = 2.0f * dist * tanf(SCREEN_READOUT_FOV_W_DEG * (float)M_PI / 360.0f);
         float h = 2.0f * dist * tanf(SCREEN_READOUT_FOV_H_DEG * (float)M_PI / 360.0f);
@@ -1493,18 +1581,22 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     }
     int noticeMatch = ctx->toastDrawnKind == ctx->notices.current.kind
             && ctx->toastDrawnArg == ctx->notices.current.arg;
-    int shown = screenShowNoticeToastLayer(ctx->localMedia, ctx->screenAdjustActive,
+    int shown = screenShowNoticeToastLayer(ctx->localMedia, anyReadout,
                                            ctx->toastArtReady, ctx->toastDrawnKind,
                                            noticeShowing(&ctx->notices, now), noticeMatch);
     fadeStep(&ctx->toastFade, shown, now, ctx->fadeNs, ctx->colorScaleSupported);
     float level = ctx->toastFade.level;
-    if (level <= 0.0f || !ctx->toastArtReady || ctx->toastDrawnKind == TOAST_SCREEN_READOUT) {
+    if (level <= 0.0f || !ctx->toastArtReady
+            || ctx->toastDrawnKind == TOAST_SCREEN_READOUT
+            || ctx->toastDrawnKind == TOAST_DMZONE_READOUT) {
         return;
     }
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
-    pose.position.y = -TOAST_DROP_M;
+    float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
+    float dropDeg = overlayComputeToastDropDeg(dmActive, dmEffPos, dmBotElev, defaultToastDropDeg);
+    pose.position.y = -TOAST_DISTANCE_M * tanf(dropDeg * (float)M_PI / 180.0f);
     pose.position.z = -TOAST_DISTANCE_M;
     quadLayer(&layers->toast, fadeNext(ctx, layers, FADE_SLOT_TOAST, 1, level),
               XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->toastSwapchain,
@@ -1802,23 +1894,57 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // A panel on its way out keeps the furniture down until it has gone, the
     // way an open one does, so the two never stack up in one frame
     int64_t frameNs = nowNs();
-    // depth3d G4: render instanced per-eye danmaku layers strictly for local playback
+    // depth3d G4/G5a: render instanced cross-screen stereoscopic danmaku layers strictly for local playback
     if (ctx->localMedia && ctx->shouldRender && ctx->everRendered) {
-        Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        float curDist = screenDistanceFrom(view.screenPose, head);
-        float curFov = screenFovFromPlacement(view.screenWidth, curDist, ctx->screenRadius,
+        // B2/M1: Use screen placement distance for stable angular layout & ignoring light head
+        // lean, while passing the real viewer distance so the 1.50 m comfort floor is always held.
+        Vec3 origin = { 0.0f, 0.0f, 0.0f };
+        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        Vec3 viewerPos = (view.headLocked && !view.roomOn) ? origin : headNow;
+        float refDist = ctx->screenPlacedDistM >= 0.25f
+                ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view.screenPose);
+        float viewerDist = screenDistanceFrom(view.screenPose, viewerPos);
+        float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
+        // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
+        float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
+        // A2: Elevation limits are measured relative to screen centre (0 deg in screen frame);
+        // real screen orientation places the danmaku surface in world space via view.screenPose.
+        float scrCenterElevDeg = 0.0f;
+        int inRoomOrVoid = view.roomOn || !ctx->passthrough;
+        float dimmerAlpha = (!view.roomOn && ctx->passthrough && ctx->passthroughDim)
+                ? ((float)DIMMER_ALPHA_BYTE / 255.0f) : 0.0f;
+        int outlineOverride = DANMAKU_OUTLINE_NONE;
+        if (ctx->dmZoneDrag.active) {
+            outlineOverride = DANMAKU_OUTLINE_GRAB;
+        }
+        else if (ctx->dmZoneDrag.hover) {
+            outlineOverride = DANMAKU_OUTLINE_HOVER;
+        }
+        float roomMaxW = view.roomOn ? fmaxf(curFov, 60.0f) : 0.0f;
         float dmDt = 0.0f;
         if (ctx->lastDanmakuFrameNs != 0 && frameNs > ctx->lastDanmakuFrameNs) {
             dmDt = (float)(frameNs - ctx->lastDanmakuFrameNs) / 1e9f;
             if (dmDt > 0.10f) dmDt = 0.10f;
         }
         ctx->lastDanmakuFrameNs = frameNs;
-        danmakuRenderEyes(ctx, curFov, curDist, dmDt, frameNs, view.stereo);
+        danmakuRenderEyes(ctx, view.screenPose, view.screenWidth, view.screenHeight,
+                          ctx->screenRadius, view.screenCurved,
+                          view.roomOn, roomMaxW,
+                          curFov, curVFov, refDist, viewerDist, scrCenterElevDeg,
+                          dimmerAlpha, inRoomOrVoid, outlineOverride,
+                          dmDt, frameNs, view.stereo);
+        ctx->transportYieldVFrac = overlayComputeControlBarYieldVFrac(
+                ctx->danmaku.drawnEyes > 0,
+                ctx->danmaku.lastLayout.effectivePos,
+                ctx->danmaku.lastLayout.botElevDeg,
+                curFov, curVFov, scrCenterElevDeg);
     }
     else if (ctx->localMedia) {
         ctx->danmaku.drawnEyes = 0;
+        ctx->danmaku.drawnShadow = 0;
+        ctx->transportYieldVFrac = 0.0f;
     }
     stepPanelFades(ctx, frameNs);
     stepSplash(ctx, frameNs);

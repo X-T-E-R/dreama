@@ -12,9 +12,12 @@ import com.limelight.local.plugin.DanmakuMode
 import java.text.BreakIterator
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.atan
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.tan
 
 /** Density presets from ux-spec.md §6.10. */
 enum class DanmakuDensity(val maxOnScreen: Int, val tailGapChars: Float) {
@@ -42,11 +45,56 @@ enum class DanmakuCurvatureMode(val nativeCode: Int) {
     }
 }
 
-/** Stereoscopic depth band per ux-spec.md §6.10 (tracks cycle FAR, MID, NEAR, MID). */
+/** Danmaku zone placement per ux-spec.md §6.13 (matches XrShared.DANMAKU_POS_*). */
+enum class DanmakuPosition(val nativeCode: Int) {
+    CROSS(XrShared.DANMAKU_POS_CROSS),
+    ABOVE(XrShared.DANMAKU_POS_ABOVE),
+    BELOW(XrShared.DANMAKU_POS_BELOW),
+    INSIDE(XrShared.DANMAKU_POS_INSIDE);
+
+    companion object {
+        @JvmStatic
+        fun fromOrdinal(ord: Int): DanmakuPosition =
+            entries.getOrElse(ord) { CROSS }
+
+        @JvmStatic
+        fun fromNativeCode(code: Int): DanmakuPosition =
+            entries.firstOrNull { it.nativeCode == code } ?: CROSS
+    }
+}
+
+/** Off-picture dark backing mode per ux-spec.md §6.13 (matches XrShared.DANMAKU_BACKING_*). */
+enum class DanmakuBackingMode(val nativeCode: Int) {
+    AUTO(XrShared.DANMAKU_BACKING_AUTO),
+    OFF(XrShared.DANMAKU_BACKING_OFF),
+    ON(XrShared.DANMAKU_BACKING_ON);
+
+    companion object {
+        @JvmStatic
+        fun fromOrdinal(ord: Int): DanmakuBackingMode =
+            entries.getOrElse(ord) { AUTO }
+    }
+}
+
+/** Stereoscopic depth band per ux-spec.md §6.10 & §6.13 (tracks cycle FAR, MID, NEAR, MID). */
 enum class DanmakuLayerBand(val nativeCode: Int) {
     FAR(XrShared.DANMAKU_LAYER_FAR),
     MID(XrShared.DANMAKU_LAYER_MID),
     NEAR(XrShared.DANMAKU_LAYER_NEAR);
+
+    /** Per-band visual text scale (§6.13: far 0.92, mid 1.00, near 1.08). */
+    fun fontScale(): Float = when (this) {
+        FAR -> 0.92f
+        MID -> 1.00f
+        NEAR -> 1.08f
+    }
+
+    /** Per-band angular speed multiplier (§6.13: far 0.9, mid 1.0, near 1.1). */
+    fun speedScale(): Float = when (this) {
+        FAR -> 0.9f
+        MID -> 1.0f
+        NEAR -> 1.1f
+    }
 
     companion object {
         private val TRACK_CYCLE = arrayOf(FAR, MID, NEAR, MID)
@@ -55,6 +103,32 @@ enum class DanmakuLayerBand(val nativeCode: Int) {
         fun forScrollTrack(trackIndex: Int): DanmakuLayerBand =
             TRACK_CYCLE[Math.floorMod(trackIndex, TRACK_CYCLE.size)]
     }
+}
+
+/** Resolved danmaku zone geometry mirroring `OverlayDanmakuZoneLayout` in `xr_overlay.c` bit-for-bit. */
+data class DanmakuZoneLayout(
+    val effectivePos: DanmakuPosition,
+    val widthDeg: Float,
+    val overhangDeg: Float,
+    val minWidthDeg: Float,
+    val maxWidthDeg: Float,
+    val topElevDeg: Float,
+    val botElevDeg: Float,
+    val heightDeg: Float,
+    val gapDeg: Float,
+    val rows: Int,
+    val trackCount: Int,
+    val featherDeg: Float,
+    val isViewerCylinder: Boolean,
+    val clampMask: Int,
+    val picOverlapTopFrac: Float,
+    val picOverlapBotFrac: Float,
+    val texW: Int,
+    val texH: Int,
+    val texMarginV: Float = 0.0f,
+) {
+    val texelsPerDeg: Float
+        get() = if (widthDeg > 1.0f) texW.toFloat() / widthDeg else 40.0f
 }
 
 /** Unified danmaku & depth-float settings consumed by [DanmakuEngine] and native GPU compositor. */
@@ -73,6 +147,14 @@ data class DanmakuSettings(
     val floatAutoOffsetSteps: Int = 0,
     val floatFixedSteps: Int = 0,
     val depthLayer: DepthLayerLevel = DepthLayerLevel.MEDIUM,
+    val floatPct: Int = DEFAULT_FLOAT_PCT,
+    val position: DanmakuPosition = DanmakuPosition.CROSS,
+    val overhangDeg: Float = DEFAULT_CROSS_OVERHANG_DEG,
+    val gapDeg: Float = DEFAULT_STRIP_GAP_DEG,
+    val rows: Int = DEFAULT_STRIP_ROWS,
+    val backingMode: DanmakuBackingMode = DanmakuBackingMode.AUTO,
+    val shadowOn: Boolean = false,
+    val debugLiftInsideCap: Boolean = false,
 ) {
     fun fontAngularDeg(): Float = when (sizeTier) {
         TextSizeTier.SMALL -> FONT_DEG_SMALL
@@ -86,6 +168,15 @@ data class DanmakuSettings(
         DanmakuSpeed.FAST -> 6.0f
     }
 
+    /** §6.13 symmetric layer spread percentage `s` (0 / 5 / 10 / 15%). */
+    fun spreadPct(): Float = when (depthLayer) {
+        DepthLayerLevel.OFF -> 0.0f
+        DepthLayerLevel.SHALLOW -> 5.0f
+        DepthLayerLevel.MEDIUM -> 10.0f
+        DepthLayerLevel.DEEP -> 15.0f
+    }
+
+    /** Legacy disparity spread helper kept for callers referencing §6.10 units. */
     fun layerSpreadDeg(): Float = when (depthLayer) {
         DepthLayerLevel.OFF -> 0.0f
         DepthLayerLevel.SHALLOW -> 0.15f
@@ -105,6 +196,11 @@ data class DanmakuSettings(
         const val FONT_DEG_SMALL = 1.2f
         const val FONT_DEG_MEDIUM = 1.4f
         const val FONT_DEG_LARGE = 1.7f
+        const val DEFAULT_FLOAT_PCT = 35
+        const val DEFAULT_CROSS_OVERHANG_DEG = 10.0f
+        const val DEFAULT_STRIP_OVERHANG_DEG = 4.0f
+        const val DEFAULT_STRIP_GAP_DEG = 1.0f
+        const val DEFAULT_STRIP_ROWS = 3
 
         @JvmStatic
         fun fromGlobalPalette(g: GlobalPaletteSettings): DanmakuSettings = DanmakuSettings(
@@ -122,6 +218,14 @@ data class DanmakuSettings(
             floatAutoOffsetSteps = g.floatAutoOffsetSteps,
             floatFixedSteps = g.floatFixedSteps,
             depthLayer = g.depthLayer,
+            floatPct = g.floatPct.coerceIn(0, 50),
+            position = g.danmakuPosition,
+            overhangDeg = g.activeDanmakuOverhangDeg(),
+            gapDeg = g.activeDanmakuGapDeg(),
+            rows = g.activeDanmakuRows(),
+            backingMode = g.danmakuBackingMode,
+            shadowOn = g.danmakuShadowOn,
+            debugLiftInsideCap = g.debugLiftInsideCap,
         )
     }
 }
@@ -187,7 +291,7 @@ data class DanmakuAtlasSlot(
     val dv: Float get() = max(1.0f, height - 1.0f) / XrShared.DANMAKU_ATLAS_H.toFloat()
 }
 
-/** Live placed danmaku item currently visible on screen (or stationary preview). */
+/** Live placed danmaku item currently visible on screen (or moving preview). */
 data class ActiveDanmakuItem(
     val runtimeId: Long,
     val displayText: String,
@@ -220,7 +324,7 @@ data class ActiveDanmakuItem(
         durationRealMs > 0L && (nowRealMs - spawnRealMs) >= durationRealMs
 }
 
-/** Computed Far / Mid / Near disparities mirroring native `xr_overlay.c` exactly. */
+/** Computed Far / Mid / Near depths & disparities mirroring native `xr_overlay.c` §6.13 exactly. */
 data class DanmakuDepthBands(
     val farPhiDeg: Float,
     val midPhiDeg: Float,
@@ -229,6 +333,13 @@ data class DanmakuDepthBands(
     val midDistM: Float,
     val nearDistM: Float,
     val maxPhiDeg: Float,
+    val farPct: Float = 0.0f,
+    val midPct: Float = 0.0f,
+    val nearPct: Float = 0.0f,
+    val appliedSpreadPct: Float = 0.0f,
+    val maxFloatPct: Float = 0.0f,
+    val clampedByDist: Boolean = false,
+    val clampedByInside: Boolean = false,
 ) {
     fun phiFor(band: DanmakuLayerBand): Float = when (band) {
         DanmakuLayerBand.FAR -> farPhiDeg
@@ -237,14 +348,44 @@ data class DanmakuDepthBands(
     }
 }
 
-/** Pure-Kotlin mirror of `xr_overlay.c` disparity/distance math (kept bit-consistent with C tests). */
+/** Pure-Kotlin mirror of `xr_overlay.c` §6.13 percentage depth model, 3-step clamp, and zone solver. */
 object DanmakuDepthMath {
     const val IPD_M = 0.063f
-    const val MAX_NEAR_PHI_DEG = 1.0f
-    const val MIN_EYE_DIST_M = 1.60f
+    const val MAX_NEAR_PHI_DEG = 1.5f
+    const val MIN_EYE_DIST_M = 1.50f
     const val NATIVE_3D_CONTENT_PHI_DEG = 0.25f
-    const val AUTO_MARGIN_PHI_DEG = 0.10f
+    const val AUTO_MARGIN_PHI_DEG = 0.15f
     const val FLOAT_STEP_DEG = 0.05f
+    const val FLOAT_PCT_MAX = 50.0f
+    const val INSIDE_MAX_FLOAT_PCT = 10.0f
+    const val INSIDE_MAX_SPREAD_PCT = 5.0f
+
+    const val CROSS_MIN_OVERHANG_DEG = 4.0f
+    const val CROSS_MAX_OVERHANG_DEG = 25.0f
+    const val STRIP_MIN_OVERHANG_DEG = 4.0f
+    const val ZONE_MAX_WIDTH_DEG = 100.0f
+    const val ZONE_NO_CYL_MAX_WIDTH_DEG = 60.0f
+    const val ZONE_CYL_THRESHOLD_DEG = 10.0f
+    const val ABOVE_MIN_GAP_DEG = -3.0f
+    const val BELOW_MIN_GAP_DEG = 0.5f
+    const val STRIP_MAX_GAP_DEG = 6.0f
+    const val ABOVE_MAX_TOP_DEG = 24.0f
+    const val BELOW_MIN_BOT_DEG = -23.0f
+    const val CROSS_MAX_TOP_DEG = 18.0f
+    const val SUBTITLE_SAFE_DEG = 6.5f
+    const val STRIP_PAD_DEG = 0.5f
+    const val ZONE_TEX_MARGIN_DEG = 2.0f
+    const val CROSS_FEATHER_DEG = 4.0f
+    const val INSIDE_FEATHER_DEG = 1.5f
+
+    /** Exact vertical FOV for a rectangular screen: 2 * atan(tan(H/2) / widthOverHeight). */
+    @JvmStatic
+    fun verticalFovDeg(hFovDeg: Float, widthOverHeight: Float): Float {
+        val h = hFovDeg.coerceIn(1.0f, 170.0f)
+        val aspect = widthOverHeight.coerceIn(0.25f, 6.0f)
+        val halfRad = h * (PI / 360.0)
+        return (2.0 * atan(tan(halfRad) / aspect) * (180.0 / PI)).toFloat()
+    }
 
     @JvmStatic
     fun disparityToDistM(phiDeg: Float, screenDistM: Float): Float {
@@ -264,6 +405,39 @@ object DanmakuDepthMath {
     }
 
     @JvmStatic
+    fun pctToDistM(pct: Float, screenDistM: Float): Float {
+        val d = if (screenDistM > 0.25f) screenDistM else 3.0f
+        val p = pct.coerceIn(0.0f, 90.0f) * 0.01f
+        return d * (1.0f - p)
+    }
+
+    @JvmStatic
+    fun pctToPhiDeg(pct: Float, screenDistM: Float): Float {
+        val d = if (screenDistM > 0.25f) screenDistM else 3.0f
+        val p = pct.coerceIn(0.0f, 90.0f) * 0.01f
+        if (p <= 1e-6f) return 0.0f
+        val phiRad = (IPD_M / d) * (p / (1.0f - p))
+        return (phiRad * 180.0 / PI).toFloat()
+    }
+
+    @JvmStatic
+    fun phiToPct(phiDeg: Float, screenDistM: Float): Float {
+        val d = if (screenDistM > 0.25f) screenDistM else 3.0f
+        if (phiDeg <= 1e-6f) return 0.0f
+        val dist = disparityToDistM(phiDeg, d)
+        return ((1.0f - dist / d) * 100.0f).coerceIn(0.0f, 90.0f)
+    }
+
+    @JvmStatic
+    fun maxFloatPctAtDist(screenDistM: Float): Float {
+        if (screenDistM <= MIN_EYE_DIST_M + 1e-4f) return 0.0f
+        val pctDist = (1.0f - (MIN_EYE_DIST_M / screenDistM)) * 100.0f
+        val maxPhiRad = (MAX_NEAR_PHI_DEG * PI / 180.0).toFloat()
+        val pctPhi = 100.0f * maxPhiRad / ((IPD_M / screenDistM) + maxPhiRad)
+        return min(pctDist, pctPhi).coerceIn(0.0f, 90.0f)
+    }
+
+    @JvmStatic
     fun resolveContentPhi(
         stereoActive: Boolean,
         sourceFormat: StereoSourceFormat,
@@ -274,39 +448,364 @@ object DanmakuDepthMath {
         else -> measuredDepthPhiDeg.coerceIn(0.0f, MAX_NEAR_PHI_DEG)
     }
 
+    /** Exact §6.13 percentage depth model + INSIDE cap + auto push + 3-step clamp matching C bit-for-bit. */
     @JvmStatic
     fun computeDepthBands(
         contentPhiDeg: Float,
         settings: DanmakuSettings,
         screenDistM: Float,
+    ): DanmakuDepthBands = computeDepthBandsPct(
+        contentPhiDeg = contentPhiDeg,
+        floatAuto = settings.floatAuto,
+        floatPct = settings.floatPct.toFloat(),
+        spreadPct = settings.spreadPct(),
+        screenDistM = screenDistM,
+        position = settings.position,
+        debugLiftInsideCap = settings.debugLiftInsideCap,
+    )
+
+    @JvmStatic
+    fun computeDepthBandsPct(
+        contentPhiDeg: Float,
+        floatAuto: Boolean,
+        floatPct: Float,
+        spreadPct: Float,
+        screenDistM: Float,
+        position: DanmakuPosition,
+        debugLiftInsideCap: Boolean = false,
     ): DanmakuDepthBands {
-        val d = max(0.25f, screenDistM)
+        val d = if (screenDistM > 0.25f) screenDistM else 3.0f
+        val fMax = maxFloatPctAtDist(d)
         val maxPhi = maxPhiAtDistDeg(d)
-        val farRaw = if (settings.floatAuto) {
-            val k = settings.floatAutoOffsetSteps.coerceIn(-2, 6)
-            max(0.0f, max(0.0f, contentPhiDeg) + AUTO_MARGIN_PHI_DEG + k * FLOAT_STEP_DEG)
-        } else {
-            val k = settings.floatFixedSteps.coerceIn(0, 12)
-            k * FLOAT_STEP_DEG
+
+        var f = floatPct.coerceIn(0.0f, FLOAT_PCT_MAX)
+        var s = spreadPct.coerceIn(0.0f, 15.0f)
+        var clampedByInside = false
+        var clampedByDist = false
+
+        if (position == DanmakuPosition.INSIDE && !debugLiftInsideCap) {
+            if (f > INSIDE_MAX_FLOAT_PCT + 1e-4f) {
+                f = INSIDE_MAX_FLOAT_PCT
+                clampedByInside = true
+            }
+            if (s > INSIDE_MAX_SPREAD_PCT + 1e-4f) {
+                s = INSIDE_MAX_SPREAD_PCT
+                clampedByInside = true
+            }
         }
-        var delta = max(0.0f, settings.layerSpreadDeg())
-        var far = farRaw
-        if (far > maxPhi) {
-            far = maxPhi
-            delta = 0.0f
-        } else if (far + delta > maxPhi) {
-            delta = max(0.0f, maxPhi - far)
+        if (s > f) {
+            s = f
         }
-        val mid = far + delta * 0.5f
-        val near = far + delta
+
+        val fOrig = f
+        var reqFarPct = 0.0f
+        var autoPushed = false
+        if (floatAuto && contentPhiDeg > 1e-4f) {
+            val reqFarPhi = contentPhiDeg + AUTO_MARGIN_PHI_DEG
+            reqFarPct = phiToPct(reqFarPhi, d)
+            if (f - s < reqFarPct) {
+                f = reqFarPct + s
+                autoPushed = true
+            }
+        }
+
+        var far = f - s
+        var mid = f
+        var near = f + s
+
+        if (fMax <= 1e-4f) {
+            if (near > 1e-4f) clampedByDist = true
+            far = 0.0f
+            mid = 0.0f
+            near = 0.0f
+            s = 0.0f
+        } else if (near > fMax + 1e-4f) {
+            clampedByDist = true
+            // Step 1: halve spread (B3: auto-push anchors the far layer rather than spreading around pushed mid)
+            s *= 0.5f
+            if (autoPushed) {
+                far = max(reqFarPct, fOrig - s)
+                mid = far + s
+                near = far + 2.0f * s
+            } else {
+                far = f - s
+                mid = f
+                near = f + s
+            }
+            if (near > fMax + 1e-4f) {
+                // Step 2: push all 3 back keeping halved s
+                near = fMax
+                mid = fMax - s
+                far = fMax - 2.0f * s
+                if (far < 0.0f) {
+                    // Step 3: stack all 3 at ceiling (s = 0)
+                    far = fMax
+                    mid = fMax
+                    near = fMax
+                    s = 0.0f
+                }
+                if (floatAuto && reqFarPct > 1e-4f && far < reqFarPct - 1e-4f) {
+                    if (reqFarPct >= fMax - 1e-4f || (fMax - reqFarPct) < 2.0f * s - 1e-4f) {
+                        far = fMax
+                        mid = fMax
+                        near = fMax
+                        s = 0.0f
+                    } else {
+                        far = reqFarPct
+                        mid = far + s
+                        near = far + 2.0f * s
+                    }
+                }
+            }
+        }
+
+        if (far < 0.0f) far = 0.0f
+        if (mid < far) mid = far
+        if (near < mid) near = mid
+        if (near > fMax) near = fMax
+
+        val farPhi = pctToPhiDeg(far, d)
+        val midPhi = pctToPhiDeg(mid, d)
+        val nearPhi = pctToPhiDeg(near, d)
+
         return DanmakuDepthBands(
-            farPhiDeg = far,
-            midPhiDeg = mid,
-            nearPhiDeg = near,
-            farDistM = disparityToDistM(far, d),
-            midDistM = disparityToDistM(mid, d),
-            nearDistM = disparityToDistM(near, d),
+            farPhiDeg = farPhi,
+            midPhiDeg = midPhi,
+            nearPhiDeg = nearPhi,
+            farDistM = pctToDistM(far, d),
+            midDistM = pctToDistM(mid, d),
+            nearDistM = pctToDistM(near, d),
             maxPhiDeg = maxPhi,
+            farPct = far,
+            midPct = mid,
+            nearPct = near,
+            appliedSpreadPct = (near - far) * 0.5f,
+            maxFloatPct = fMax,
+            clampedByDist = clampedByDist,
+            clampedByInside = clampedByInside,
+        )
+    }
+
+    private fun stripHeightDeg(rows: Int, fontDeg: Float): Float {
+        val r = rows.coerceIn(1, 5)
+        return r * fontDeg * 1.3f + STRIP_PAD_DEG
+    }
+
+    /** Exact mirror of `overlayResolveDanmakuZone` in `xr_overlay.c` (§6.13). */
+    @JvmStatic
+    fun resolveZoneLayout(
+        requestedPos: DanmakuPosition,
+        screenFovDeg: Float,
+        screenVFovDeg: Float,
+        screenCenterElevDeg: Float = 0.0f,
+        cylinderSupported: Boolean = true,
+        roomOn: Boolean = false,
+        roomMaxWidthDeg: Float = 60.0f,
+        area: DanmakuArea = DanmakuArea.HALF,
+        fontDeg: Float = DanmakuSettings.FONT_DEG_MEDIUM,
+        requestedOverhangDeg: Float = DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG,
+        requestedGapDeg: Float = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
+        requestedRows: Int = DanmakuSettings.DEFAULT_STRIP_ROWS,
+    ): DanmakuZoneLayout {
+        val sFov = screenFovDeg.coerceIn(30.0f, 90.0f)
+        val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
+        val fDeg = if (fontDeg > 0.5f) fontDeg else 1.4f
+        val pitch = fDeg * 1.3f
+        // A2 (§6.13): All zone elevation limits are measured relative to the screen centre.
+        @Suppress("UNUSED_VARIABLE") val ignoredElev = screenCenterElevDeg
+        val picTop = vFov * 0.5f
+        val picBot = -vFov * 0.5f
+
+        // B7 (§6.13): Cylinder layers remain available in 3D rooms; room wall width cap applies
+        // only to widened ABOVE/BELOW strip ends, never collapsing CROSS to 60 deg / INSIDE.
+        val canCurve = cylinderSupported
+        val baseMaxW = if (canCurve) ZONE_MAX_WIDTH_DEG else ZONE_NO_CYL_MAX_WIDTH_DEG
+        val roomCap = if (roomMaxWidthDeg > 1.0f) roomMaxWidthDeg else ZONE_NO_CYL_MAX_WIDTH_DEG
+        val stripRoomCapped = roomOn && roomCap < baseMaxW
+        val stripAbsMaxW = if (stripRoomCapped) roomCap else baseMaxW
+        val maxStripW = max(sFov, min(sFov + 2.0f * CROSS_MAX_OVERHANG_DEG, stripAbsMaxW))
+        val minStripW = min(sFov + 2.0f * STRIP_MIN_OVERHANG_DEG, maxStripW)
+
+        var pos = requestedPos
+        var clampMask = 0
+
+        if (pos == DanmakuPosition.CROSS && !canCurve && (sFov + 2.0f * CROSS_MIN_OVERHANG_DEG > baseMaxW + 1e-3f)) {
+            pos = DanmakuPosition.INSIDE
+            clampMask = clampMask or XrShared.DANMAKU_CLAMP_NO_CYL
+        }
+
+        fun resolveAbove(reqOvh: Float, reqGap: Float, reqR: Int, initialMask: Int): DanmakuZoneLayout {
+            var mask = initialMask
+            val reqW = sFov + 2.0f * reqOvh.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
+            val w = reqW.coerceIn(minStripW, maxStripW)
+            if (w < reqW - 0.1f) {
+                mask = mask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
+                else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
+            }
+            var r = reqR.coerceIn(1, 5)
+            var g = reqGap.coerceIn(ABOVE_MIN_GAP_DEG, STRIP_MAX_GAP_DEG)
+            var h = stripHeightDeg(r, fDeg)
+            var top = picTop + g + h
+            if (top > ABOVE_MAX_TOP_DEG + 1e-3f) {
+                mask = mask or XrShared.DANMAKU_CLAMP_TOP_LIMIT
+                if (r > 2) {
+                    r = 2; h = stripHeightDeg(r, fDeg); top = picTop + g + h
+                }
+                if (top > ABOVE_MAX_TOP_DEG + 1e-3f) {
+                    g = (ABOVE_MAX_TOP_DEG - picTop - h).coerceIn(ABOVE_MIN_GAP_DEG, g)
+                    top = picTop + g + h
+                }
+                if (top > ABOVE_MAX_TOP_DEG + 1e-3f && r > 1) {
+                    r = 1; h = stripHeightDeg(r, fDeg)
+                    g = (ABOVE_MAX_TOP_DEG - picTop - h).coerceIn(ABOVE_MIN_GAP_DEG, g)
+                }
+            }
+            val bot = picTop + g
+            top = bot + stripHeightDeg(r, fDeg)
+            val e = (w - sFov) * 0.5f
+            val overlapBot = if (bot < picTop - 1e-3f && vFov > 1e-3f) ((picTop - bot) / vFov).coerceIn(0f, 1f) else 0f
+            return finalizeZone(
+                effectivePos = DanmakuPosition.ABOVE,
+                w = w, e = e, minW = minStripW, maxW = maxStripW,
+                top = top, bot = bot, gap = g, rows = r, tracks = r,
+                feather = CROSS_FEATHER_DEG, mask = mask,
+                overlapTop = 0f, overlapBot = overlapBot,
+                sFov = sFov, canCurve = canCurve,
+            )
+        }
+
+        return when (pos) {
+            DanmakuPosition.INSIDE, DanmakuPosition.CROSS -> {
+                val minW = if (pos == DanmakuPosition.CROSS) sFov + 2.0f * CROSS_MIN_OVERHANG_DEG else sFov
+                val maxW = if (pos == DanmakuPosition.CROSS) max(minW, min(sFov + 2.0f * CROSS_MAX_OVERHANG_DEG, baseMaxW)) else sFov
+                val w = if (pos == DanmakuPosition.CROSS) {
+                    val reqW = sFov + 2.0f * requestedOverhangDeg.coerceIn(CROSS_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
+                    val clamped = reqW.coerceIn(minW, maxW)
+                    if (clamped < reqW - 0.1f && !canCurve) {
+                        clampMask = clampMask or XrShared.DANMAKU_CLAMP_NO_CYL
+                    }
+                    clamped
+                } else sFov
+                val e = (w - sFov) * 0.5f
+                val maxNonSub = max(pitch + STRIP_PAD_DEG, vFov - SUBTITLE_SAFE_DEG)
+                val areaSpan = max(
+                    pitch + STRIP_PAD_DEG,
+                    when (area) {
+                        DanmakuArea.QUARTER -> min(vFov * 0.25f, maxNonSub)
+                        DanmakuArea.HALF -> min(vFov * 0.50f, maxNonSub)
+                        DanmakuArea.FULL -> maxNonSub
+                    },
+                )
+                val top = min(picTop, CROSS_MAX_TOP_DEG)
+                val bot = min(picTop - areaSpan, top - (pitch + STRIP_PAD_DEG))
+                val zoneH = top - bot
+                val tracks = computeTrackCount(zoneH, fDeg)
+                val ovTop = ((picTop - top) / vFov).coerceIn(0f, 1f)
+                val ovBot = ((picTop - bot) / vFov).coerceIn(ovTop, 1f)
+                finalizeZone(
+                    effectivePos = pos,
+                    w = w, e = e, minW = minW, maxW = maxW,
+                    top = top, bot = bot, gap = 0f, rows = tracks, tracks = tracks,
+                    feather = if (pos == DanmakuPosition.INSIDE) INSIDE_FEATHER_DEG else CROSS_FEATHER_DEG,
+                    mask = clampMask, overlapTop = ovTop, overlapBot = ovBot,
+                    sFov = sFov, canCurve = canCurve,
+                )
+            }
+            DanmakuPosition.ABOVE -> resolveAbove(requestedOverhangDeg, requestedGapDeg, requestedRows, clampMask)
+            DanmakuPosition.BELOW -> {
+                val minNeeded = stripHeightDeg(1, fDeg) + BELOW_MIN_GAP_DEG
+                val availBelow = picBot - BELOW_MIN_BOT_DEG
+                if (availBelow < minNeeded - 1e-3f) {
+                    val fbMask = clampMask or XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE or XrShared.DANMAKU_CLAMP_BOT_LIMIT
+                    resolveAbove(requestedOverhangDeg, DanmakuSettings.DEFAULT_STRIP_GAP_DEG, requestedRows, fbMask)
+                } else {
+                    val reqW = sFov + 2.0f * requestedOverhangDeg.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG)
+                    val w = reqW.coerceIn(minStripW, maxStripW)
+                    if (w < reqW - 0.1f) {
+                        clampMask = clampMask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
+                        else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
+                    }
+                    var r = requestedRows.coerceIn(1, 5)
+                    var g = requestedGapDeg.coerceIn(BELOW_MIN_GAP_DEG, STRIP_MAX_GAP_DEG)
+                    var h = stripHeightDeg(r, fDeg)
+                    var bot = picBot - g - h
+                    if (bot < BELOW_MIN_BOT_DEG - 1e-3f) {
+                        clampMask = clampMask or XrShared.DANMAKU_CLAMP_BOT_LIMIT
+                        if (r > 2) {
+                            r = 2; h = stripHeightDeg(r, fDeg); bot = picBot - g - h
+                        }
+                        if (bot < BELOW_MIN_BOT_DEG - 1e-3f) {
+                            g = (picBot - BELOW_MIN_BOT_DEG - h).coerceIn(BELOW_MIN_GAP_DEG, g)
+                            bot = picBot - g - h
+                        }
+                        if (bot < BELOW_MIN_BOT_DEG - 1e-3f && r > 1) {
+                            r = 1; h = stripHeightDeg(r, fDeg)
+                            g = (picBot - BELOW_MIN_BOT_DEG - h).coerceIn(BELOW_MIN_GAP_DEG, g)
+                        }
+                    }
+                    val top = picBot - g
+                    bot = top - stripHeightDeg(r, fDeg)
+                    val e = (w - sFov) * 0.5f
+                    finalizeZone(
+                        effectivePos = DanmakuPosition.BELOW,
+                        w = w, e = e, minW = minStripW, maxW = maxStripW,
+                        top = top, bot = bot, gap = g, rows = r, tracks = r,
+                        feather = CROSS_FEATHER_DEG, mask = clampMask,
+                        overlapTop = 0f, overlapBot = 0f,
+                        sFov = sFov, canCurve = canCurve,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun finalizeZone(
+        effectivePos: DanmakuPosition,
+        w: Float,
+        e: Float,
+        minW: Float,
+        maxW: Float,
+        top: Float,
+        bot: Float,
+        gap: Float,
+        rows: Int,
+        tracks: Int,
+        feather: Float,
+        mask: Int,
+        overlapTop: Float,
+        overlapBot: Float,
+        sFov: Float,
+        canCurve: Boolean,
+    ): DanmakuZoneLayout {
+        val h = max(0.5f, top - bot)
+        val isCyl = canCurve && w > sFov + ZONE_CYL_THRESHOLD_DEG + 1e-3f
+        var texW = (40.0f * w).roundToInt().coerceIn(256, XrShared.DANMAKU_TEX_W)
+        texW = min(XrShared.DANMAKU_TEX_W, (texW + 3) and 3.inv())
+        val density = texW.toFloat() / max(1.0f, w)
+        val paddedH = h + ZONE_TEX_MARGIN_DEG
+        val marginV = (ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH
+        var texH = (density * paddedH).roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_H)
+        texH = min(XrShared.DANMAKU_TEX_H, (texH + 3) and 3.inv())
+        return DanmakuZoneLayout(
+            effectivePos = effectivePos,
+            widthDeg = w,
+            overhangDeg = e,
+            minWidthDeg = minW,
+            maxWidthDeg = maxW,
+            topElevDeg = top,
+            botElevDeg = bot,
+            heightDeg = h,
+            gapDeg = gap,
+            rows = rows,
+            trackCount = tracks,
+            featherDeg = feather,
+            isViewerCylinder = isCyl,
+            clampMask = mask,
+            picOverlapTopFrac = overlapTop,
+            picOverlapBotFrac = overlapBot,
+            texW = texW,
+            texH = texH,
+            texMarginV = marginV,
         )
     }
 
@@ -322,11 +821,9 @@ object DanmakuDepthMath {
     /**
      * Sanitizes danmaku text per §6.10:
      * - Maps `\n`, `\r`, `\t` to spaces and collapses runs of spaces.
-     * - Strips C0/DEL/C1 control characters, BiDi overrides/isolates/marks (U+202A–202E,
-     *   U+2066–2069, U+200E, U+200F, U+061C), zero-width chars (U+200B, U+FEFF; preserves
-     *   U+200C ZWNJ required by Persian/Indic scripts), and Object Replacement Character (U+FFFC).
-     * - Truncates strictly on Unicode grapheme-cluster boundaries (`maxGraphemes = 40` + `…`)
-     *   so surrogate pairs and ZWJ emoji sequences are NEVER split mid-sequence.
+     * - Strips C0/DEL/C1 control characters, BiDi overrides/isolates/marks, zero-width chars,
+     *   and Object Replacement Character (U+FFFC).
+     * - Truncates strictly on Unicode grapheme-cluster boundaries (`maxGraphemes = 40` + `…`).
      */
     @JvmStatic
     fun sanitizeText(raw: String, maxGraphemes: Int = 40): String {
@@ -347,7 +844,6 @@ object DanmakuDepthMath {
             sb.append(ch)
             lastWasSpace = false
         }
-        // Strip leading/trailing spaces and stray leading/trailing ZWJ
         var start = 0
         var end = sb.length
         while (start < end && (sb[start] == ' ' || sb[start] == '\u200D')) start++
@@ -390,7 +886,7 @@ object DanmakuDepthMath {
         return text.substring(0, ends[maxGraphemes - 1]) + "…"
     }
 
-    /** Truncates sanitized text on grapheme boundaries to fit within `maxWidthDeg` (60% width per §6.10). */
+    /** Truncates sanitized text on grapheme boundaries to fit within `maxWidthDeg` (60% screen width per §6.10). */
     @JvmStatic
     fun fitToMaxWidthDeg(
         text: String,
@@ -422,7 +918,7 @@ object DanmakuDepthMath {
         return best to bestW
     }
 
-    /** Computes track geometry matching §6.10 (11 / 7 / 3 tracks on 50° 16:9 medium screen). */
+    /** Computes track geometry matching §6.10 / §6.13 (11 / 7 / 3 tracks on 50° 16:9 medium screen). */
     @JvmStatic
     fun computeTrackCount(usableAreaDeg: Float, fontDeg: Float): Int {
         val pitchDeg = fontDeg * 1.3f

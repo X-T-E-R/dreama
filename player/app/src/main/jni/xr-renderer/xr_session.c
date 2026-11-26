@@ -664,11 +664,23 @@ static void handleSessionStateChange(XrCtx* ctx, XrSessionState newState) {
         case XR_SESSION_STATE_FOCUSED:
             if (!ctx->everFocused) {
                 LOGEV("session focused for the first time");
+                if (ctx->localMedia) {
+                    paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
+                }
             }
             ctx->everFocused = 1;
             displayFocused(ctx);
             break;
+        case XR_SESSION_STATE_VISIBLE:
+        case XR_SESSION_STATE_SYNCHRONIZED:
+            if (ctx->localMedia) {
+                paletteOnSystemOverlay(&ctx->palette, nowNs());
+            }
+            break;
         case XR_SESSION_STATE_STOPPING:
+            if (ctx->localMedia) {
+                paletteOnSystemOverlay(&ctx->palette, nowNs());
+            }
             checkXr(xrEndSession(ctx->session), "xrEndSession");
             ctx->sessionRunning = 0;
             ctx->sessionEnds++;
@@ -707,6 +719,9 @@ static void pollEvents(XrCtx* ctx) {
                         (XrEventDataReferenceSpaceChangePending*)&event;
                 if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
                     recentreScreen(ctx);
+                    if (ctx->localMedia) {
+                        paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
+                    }
                     // The head jumps in the space when the change lands, which
                     // head aim must not read as a turn. The change time can
                     // come back as 0 or ahead of when it really lands, so a
@@ -942,7 +957,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     pthread_mutex_init(&ctx->localCmdLock, NULL);
     ctx->localCmdLockReady = 1;
     danmakuInit(ctx);
+    danmakuZoneDragInit(&ctx->dmZoneDrag);
     atomic_init(&ctx->depthContentPhiBits, 0);
+    {
+        float dmDefTop = 0.0f, dmDefBot = 0.5f;
+        uint32_t dmTopBits = 0, dmBotBits = 0;
+        memcpy(&dmTopBits, &dmDefTop, sizeof(dmTopBits));
+        memcpy(&dmBotBits, &dmDefBot, sizeof(dmBotBits));
+        atomic_init(&ctx->danmakuBandTopBits, dmTopBits);
+        atomic_init(&ctx->danmakuBandBotBits, dmBotBits);
+    }
     atomic_init(&ctx->subtitleContentPhiBits, 0);
     atomic_init(&ctx->subtitleContentPhiSeq, 0);
     atomic_init(&ctx->subtitleSwapchainFailed, 0);

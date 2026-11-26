@@ -37,6 +37,8 @@
 // depth3d G2: local-playback quick palette interior and 1.5 cm edge deadzone
 #define HOVER_PALETTE 19
 #define HOVER_PALETTE_DEADZONE 20
+// depth3d G5a: local-playback off-picture danmaku zone (for direct grab/width/gap/rows)
+#define HOVER_DANMAKU_ZONE 21
 // How far past each edge that reaches, as a fraction of the screen
 #define HALO_FRAC 0.5f
 
