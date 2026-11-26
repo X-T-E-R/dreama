@@ -1,5 +1,7 @@
 package com.limelight.local.danmaku
 
+import com.limelight.LimeLog
+import com.limelight.local.DiagnosticLogSanitizer
 import com.limelight.local.plugin.DanmakuItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -54,6 +56,7 @@ class DanmakuWindowFetcher(
     private val maxItemsPerWindow: Int = MAX_ITEMS_PER_WINDOW,
     private val onWindowReady: (windowIndex: Int, items: List<DanmakuRawItem>) -> Unit = { _, _ -> },
     private val onLoadStateChanged: (failed: Boolean) -> Unit = {},
+    private val onWindowEmptyChanged: (empty: Boolean) -> Unit = {},
 ) : Closeable {
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -74,10 +77,18 @@ class DanmakuWindowFetcher(
     private var lastPositionMs: Long = 0L
     private var mergeDuplicates: Boolean = true
     private var lastReportedFailed: Boolean = false
+    private var lastReportedEmpty: Boolean = false
     private var closed: Boolean = false
 
     val isLoadFailed: Boolean
         get() = synchronized(lock) { lastReportedFailed }
+
+    val isCurrentWindowEmpty: Boolean
+        get() = synchronized(lock) { lastReportedEmpty }
+
+    fun isWindowInFlight(windowIndex: Int): Boolean = synchronized(lock) {
+        inFlight.containsKey(windowIndex)
+    }
 
     fun setDataSource(
         source: DanmakuDataSource?,
@@ -95,6 +106,7 @@ class DanmakuWindowFetcher(
             jobsToCancel = inFlight.values.toList()
             inFlight.clear()
             updateFailedStateLocked(false)
+            updateEmptyStateLocked(false)
         }
         jobsToCancel.forEach { it.cancel() }
     }
@@ -134,6 +146,7 @@ class DanmakuWindowFetcher(
             if (!failedAtMs.containsKey(curWin)) {
                 updateFailedStateLocked(false)
             }
+            refreshCurrentWindowEmptyLocked()
         }
         jobsToCancel.forEach { it.cancel() }
         ensureWindowsFor(pos)
@@ -149,6 +162,7 @@ class DanmakuWindowFetcher(
         synchronized(lock) {
             if (closed || dataSource == null) return
             lastPositionMs = pos
+            refreshCurrentWindowEmptyLocked()
             if (fetchPaused) return
             maybeRequestWindowLocked(curWin, isCurrent = true, nowMs = nowMs)
             if (wantNext) {
@@ -166,6 +180,7 @@ class DanmakuWindowFetcher(
             failedAtMs.remove(curWin)
             cache.remove(curWin)
             updateFailedStateLocked(false)
+            updateEmptyStateLocked(false)
             if (!fetchPaused) {
                 maybeRequestWindowLocked(curWin, isCurrent = true, nowMs = nowMs)
             }
@@ -224,19 +239,28 @@ class DanmakuWindowFetcher(
         if (windowIndex < 0) return
         val cached = cache[windowIndex]
         if (cached != null) {
-            if (isCurrent) updateFailedStateLocked(false)
+            if (isCurrent) {
+                updateFailedStateLocked(false)
+                updateEmptyStateLocked(cached.isEmpty())
+            }
             return
         }
         if (inFlight.containsKey(windowIndex)) return
         val prevFailedAt = failedAtMs[windowIndex]
         if (prevFailedAt != null) {
             if (nowMs - prevFailedAt < failedCooldownMs) {
-                if (isCurrent) updateFailedStateLocked(true)
+                if (isCurrent) {
+                    updateFailedStateLocked(true)
+                    updateEmptyStateLocked(false)
+                }
                 return
             }
             // Cooldown elapsed: automatically retry the previously failed window
             failedAtMs.remove(windowIndex)
-            if (isCurrent) updateFailedStateLocked(false)
+            if (isCurrent) {
+                updateFailedStateLocked(false)
+                updateEmptyStateLocked(false)
+            }
         }
         if (inFlight.size >= maxConcurrentFetches) return
         val src = dataSource ?: return
@@ -270,15 +294,25 @@ class DanmakuWindowFetcher(
                 }
                 return
             }
+            val attemptStartMs = clockMs()
             try {
                 when (val outcome = src.fetchWindow(fromMs, toMs)) {
                     is DanmakuFetchResult.Busy -> {
                         if (!isGenerationActive(gen)) return
+                        val elapsedMs = (clockMs() - attemptStartMs).coerceAtLeast(0L)
                         if (busyRetries < MAX_BUSY_RESCHEDULES) {
                             busyRetries++
+                            if (busyRetries == 1) {
+                                LimeLog.info(
+                                    "depth3d: danmaku fetch seg=$windowIndex busy retry=$busyRetries ms=$elapsedMs",
+                                )
+                            }
                             if (busyRetryDelayMs > 0L) delay(busyRetryDelayMs)
                             continue
                         }
+                        LimeLog.info(
+                            "depth3d: danmaku fetch seg=$windowIndex busy deferred after $busyRetries retries ms=$elapsedMs",
+                        )
                         // Still busy after bounded reschedules: release slot without marking failed;
                         // next ensureWindowsFor tick will retry automatically.
                         synchronized(lock) {
@@ -288,7 +322,12 @@ class DanmakuWindowFetcher(
                     }
                     is DanmakuFetchResult.Loaded -> {
                         if (!isGenerationActive(gen)) return
+                        val elapsedMs = (clockMs() - attemptStartMs).coerceAtLeast(0L)
                         val normalized = normalizeAndMerge(outcome.items, windowIndex, doMerge)
+                        LimeLog.info(
+                            "depth3d: danmaku fetch seg=$windowIndex (${fromMs / 1000L}s..${toMs / 1000L}s) " +
+                                "raw=${outcome.items.size} kept=${normalized.size} ms=$elapsedMs",
+                        )
                         var deliver = false
                         synchronized(lock) {
                             if (!closed && generation == gen) {
@@ -297,6 +336,7 @@ class DanmakuWindowFetcher(
                                 cache[windowIndex] = normalized
                                 if (windowIndex == windowIndexFor(lastPositionMs)) {
                                     updateFailedStateLocked(false)
+                                    updateEmptyStateLocked(normalized.isEmpty())
                                 }
                                 deliver = true
                             }
@@ -309,7 +349,12 @@ class DanmakuWindowFetcher(
                 }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                val elapsedMs = (clockMs() - attemptStartMs).coerceAtLeast(0L)
+                LimeLog.warning(
+                    "depth3d: danmaku fetch seg=$windowIndex attempt=${attempt + 1} failed " +
+                        "error=${e.javaClass.simpleName} msg=${DiagnosticLogSanitizer.sanitizeMessageHead(e.message)} ms=$elapsedMs",
+                )
                 if (attempt < backoffScheduleMs.size) {
                     val waitMs = backoffScheduleMs[attempt]
                     if (waitMs > 0L) delay(waitMs)
@@ -324,6 +369,7 @@ class DanmakuWindowFetcher(
                 failedAtMs[windowIndex] = failedTime
                 if (windowIndex == windowIndexFor(lastPositionMs)) {
                     updateFailedStateLocked(true)
+                    updateEmptyStateLocked(false)
                 }
             }
         }
@@ -342,6 +388,20 @@ class DanmakuWindowFetcher(
             lastReportedFailed = failed
             onLoadStateChanged(failed)
         }
+    }
+
+    private fun updateEmptyStateLocked(empty: Boolean) {
+        if (lastReportedEmpty != empty) {
+            lastReportedEmpty = empty
+            onWindowEmptyChanged(empty)
+        }
+    }
+
+    private fun refreshCurrentWindowEmptyLocked() {
+        val curWin = windowIndexFor(lastPositionMs)
+        val cached = cache[curWin]
+        val empty = !closed && dataSource != null && !lastReportedFailed && cached != null && cached.isEmpty()
+        updateEmptyStateLocked(empty)
     }
 
     private fun normalizeAndMerge(

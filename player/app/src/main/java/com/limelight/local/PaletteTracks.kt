@@ -1,5 +1,7 @@
 package com.limelight.local
 
+import com.limelight.local.subtitle.ExternalSubtitleDescriptor
+import com.limelight.local.subtitle.SubtitleDefaultLang
 import java.util.Locale
 
 /** Localized labels for track formatting, injected from Android string resources. */
@@ -15,6 +17,7 @@ data class TrackLabelStrings(
     val langDe: String = "德语",
     val langEs: String = "西班牙语",
     val langRu: String = "俄语",
+    val unsupportedSuffix: String = "不支持",
 )
 
 /** Pure metadata snapshot extracted from an ExoPlayer Tracks.Group entry (100% JVM-testable). */
@@ -28,6 +31,7 @@ data class RawTrackInfo(
     val channelCount: Int = 0,
     val isSelected: Boolean = false,
     val isDefaultFlag: Boolean = false,
+    val isSupported: Boolean = true,
 )
 
 /** Result of transforming raw ExoPlayer tracks into stable-ID palette tracks + natural defaults. */
@@ -215,10 +219,29 @@ object PaletteTrackManager {
             subSeen[baseKey] = dup + 1
             val id = if (dup == 0) baseKey else buildStableTrackId("sub", raw, dup)
             val bitmap = isBitmapSubtitleMime(raw.sampleMimeType)
-            val label = formatSubtitleLabel(raw, subs.size + 1, strings)
-            subs.add(PaletteSubtitleTrack(id, label, bitmap, raw.groupIndex, raw.trackIndex))
-            if (raw.isSelected && selectedSubId == null) selectedSubId = id
-            if (raw.isDefaultFlag && flagDefaultSubId == null) flagDefaultSubId = id
+            val unsupported = !raw.isSupported
+            val baseLabel = formatSubtitleLabel(raw, subs.size + 1, strings)
+            val label = if (unsupported && !baseLabel.contains(strings.unsupportedSuffix)) {
+                "$baseLabel (${strings.unsupportedSuffix})"
+            } else {
+                baseLabel
+            }
+            subs.add(
+                PaletteSubtitleTrack(
+                    id = id,
+                    label = label,
+                    isBitmap = bitmap,
+                    groupIndex = raw.groupIndex,
+                    trackIndex = raw.trackIndex,
+                    isExternal = false,
+                    isUnsupported = unsupported,
+                    language = raw.language,
+                ),
+            )
+            if (!unsupported) {
+                if (raw.isSelected && selectedSubId == null) selectedSubId = id
+                if (raw.isDefaultFlag && flagDefaultSubId == null) flagDefaultSubId = id
+            }
         }
 
         val audSeen = HashMap<String, Int>()
@@ -246,6 +269,110 @@ object PaletteTrackManager {
         )
     }
 
+    /** Returns true if a track's language tag matches the user's [SubtitleDefaultLang] preference. */
+    @JvmStatic
+    fun matchesPreferredLanguage(trackLang: String?, pref: SubtitleDefaultLang): Boolean {
+        if (pref == SubtitleDefaultLang.OFF) return false
+        val code = trackLang?.trim()?.lowercase(Locale.US).orEmpty()
+        if (code.isEmpty() || code == "und") return false
+        val isZhHant = code.startsWith("zh-tw") || code.startsWith("zh-hk") ||
+            code.startsWith("zh-mo") || code.startsWith("zh-hant") || code == "cht"
+        val isZhHans = !isZhHant && (code.startsWith("zh") || code == "chi" || code == "zho" || code == "chs")
+        return when (pref) {
+            SubtitleDefaultLang.ZH_HANS -> isZhHans
+            SubtitleDefaultLang.ZH_HANT -> isZhHant
+            SubtitleDefaultLang.EN -> code.startsWith("en") || code == "eng"
+            SubtitleDefaultLang.JA -> code.startsWith("ja") || code == "jpn"
+            SubtitleDefaultLang.SYSTEM -> {
+                val sys = Locale.getDefault()
+                val sysLang = sys.language.lowercase(Locale.US)
+                val sysCountry = sys.country.uppercase(Locale.US)
+                when {
+                    sysLang == "zh" && (sysCountry == "TW" || sysCountry == "HK" || sysCountry == "MO") -> isZhHant
+                    sysLang == "zh" -> isZhHans
+                    sysLang.isNotEmpty() -> code.startsWith(sysLang)
+                    else -> isZhHans
+                }
+            }
+            SubtitleDefaultLang.OFF -> false
+        }
+    }
+
+    /**
+     * Merges embedded ExoPlayer tracks with decoupled external plugin/sidecar subtitles and picks
+     * the natural default honoring [preferredLang] (never defaulting to an unsupported track).
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun mergeWithExternalSubtitles(
+        embedded: BuiltTrackSnapshot,
+        externals: List<ExternalSubtitleDescriptor>,
+        preferredLang: SubtitleDefaultLang = SubtitleDefaultLang.SYSTEM,
+        strings: TrackLabelStrings = TrackLabelStrings(),
+    ): BuiltTrackSnapshot {
+        val merged = ArrayList<PaletteSubtitleTrack>(embedded.subtitles.size + externals.size)
+        val seenIds = HashSet<String>(embedded.subtitles.size + externals.size)
+        for (t in embedded.subtitles) {
+            if (seenIds.add(t.id)) merged.add(t)
+        }
+        for (ext in externals) {
+            if (!seenIds.add(ext.id)) continue
+            val raw = RawTrackInfo(
+                groupIndex = -1,
+                trackIndex = -1,
+                formatId = ext.id,
+                language = ext.language,
+                label = ext.label,
+                sampleMimeType = null,
+                isDefaultFlag = ext.isDefault,
+            )
+            val displayLabel = formatSubtitleLabel(raw, merged.size + 1, strings)
+            merged.add(
+                PaletteSubtitleTrack(
+                    id = ext.id,
+                    label = displayLabel,
+                    isBitmap = false,
+                    groupIndex = -1,
+                    trackIndex = -1,
+                    isExternal = true,
+                    isUnsupported = false,
+                    language = ext.language,
+                ),
+            )
+        }
+
+        val supported = merged.filter { !it.isUnsupported }
+        val naturalSub = when {
+            preferredLang == SubtitleDefaultLang.OFF -> PaletteController.SUBTITLE_OFF_ID
+            supported.isEmpty() -> PaletteController.SUBTITLE_OFF_ID
+            else -> {
+                val embeddedDef = supported.firstOrNull { !it.isExternal && it.id == embedded.naturalDefaultSubId }
+                val matchingExtDefault = externals.firstOrNull { ext ->
+                    ext.isDefault && matchesPreferredLanguage(ext.language, preferredLang)
+                }?.let { ext -> supported.firstOrNull { it.id == ext.id } }
+                val matchingAny = supported.firstOrNull { matchesPreferredLanguage(it.language, preferredLang) }
+                val extDefault = externals.firstOrNull { it.isDefault }?.let { ext ->
+                    supported.firstOrNull { it.id == ext.id }
+                }
+                when {
+                    embeddedDef != null && matchesPreferredLanguage(embeddedDef.language, preferredLang) -> embeddedDef.id
+                    matchingExtDefault != null -> matchingExtDefault.id
+                    matchingAny != null -> matchingAny.id
+                    embeddedDef != null -> embeddedDef.id
+                    extDefault != null -> extDefault.id
+                    externals.isNotEmpty() -> supported.firstOrNull { it.isExternal }?.id ?: PaletteController.SUBTITLE_OFF_ID
+                    else -> PaletteController.SUBTITLE_OFF_ID
+                }
+            }
+        }
+        return BuiltTrackSnapshot(
+            subtitles = merged,
+            audios = embedded.audios,
+            naturalDefaultSubId = naturalSub,
+            naturalDefaultAudId = embedded.naturalDefaultAudId,
+        )
+    }
+
     /** Plan applied before loading every new media item so disabled subtitles never leak across videos. */
     @JvmStatic
     fun planNewItemReset(): TrackSelectorPlan = TrackSelectorPlan(
@@ -264,9 +391,14 @@ object PaletteTrackManager {
         selectedSubtitle: PaletteSubtitleTrack?,
         selectedAudio: PaletteAudioTrack?,
     ): TrackSelectorPlan {
-        val disableText = hasSubtitles && selectedSubtitle == null
-        val textG = if (hasSubtitles && selectedSubtitle != null) selectedSubtitle.groupIndex else -1
-        val textT = if (hasSubtitles && selectedSubtitle != null) selectedSubtitle.trackIndex else -1
+        // External or unsupported tracks disable ExoPlayer's internal text track so only the VR
+        // external renderer drives subtitle output (and never shows conflicting embedded cues).
+        val useEmbeddedText = hasSubtitles && selectedSubtitle != null &&
+            !selectedSubtitle.isExternal && !selectedSubtitle.isUnsupported &&
+            selectedSubtitle.groupIndex >= 0 && selectedSubtitle.trackIndex >= 0
+        val disableText = hasSubtitles && !useEmbeddedText
+        val textG = if (useEmbeddedText) selectedSubtitle.groupIndex else -1
+        val textT = if (useEmbeddedText) selectedSubtitle.trackIndex else -1
         val audG = selectedAudio?.groupIndex ?: -1
         val audT = selectedAudio?.trackIndex ?: -1
         return TrackSelectorPlan(

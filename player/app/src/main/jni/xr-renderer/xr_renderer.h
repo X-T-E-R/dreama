@@ -527,6 +527,8 @@ typedef struct XrCtx {
     // Draws the frame again with nothing new from the decoder, so the switch
     // shows at once on a picture that is standing still
     int warpRedraw;
+    int acquireFailStreak;
+    int64_t lastAcquireFailLogNs;
     // How many eyes the last draw left in the swapchain, which the video
     // layers follow: both halves, or the left one to both eyes
     int drawnEyes;
@@ -1479,6 +1481,16 @@ typedef struct XrCtx {
         float screenDistM;
         float screenCurve;
         int pendingHaptic;
+        int hasSubtitleState;
+        int subtitleVisible;
+        uint32_t subtitleCueId;
+        float subtitlePosDeg;
+        int subtitleCurveMode;
+        float subtitleCustomCurvePct;
+        int subtitleFloatAuto;
+        int subtitleFloatAutoOffset;
+        int subtitleFloatFixedSteps;
+        int subtitleAnimateDepth;
     } localPending;
 
     // depth3d G2: passthrough dimmer layer ("调暗" environment, 1 quad layer)
@@ -1487,6 +1499,30 @@ typedef struct XrCtx {
     XrSwapchainImageOpenGLESKHR* dimmerImages;
     int dimmerArtReady;
     int passthroughDim;
+
+    // depth3d G3: single-layer static subtitle surface (1440x400, lazy swapchain on localMedia)
+    XrSwapchain subtitleSwapchain;
+    uint32_t subtitleImageCount;
+    XrSwapchainImageOpenGLESKHR* subtitleImages;
+    atomic_int subtitleSwapchainFailed;
+    int subtitleArtReady;
+    unsigned char* subtitleFlipBuf;
+    int subtitleVisible;
+    uint32_t subtitleCueId;
+    float subtitlePosDeg;
+    int subtitleCurveMode;
+    float subtitleCustomCurvePct;
+    int subtitleFloatAuto;
+    int subtitleFloatAutoOffset;
+    int subtitleFloatFixedSteps;
+    int subtitleDepthAnimFlag;
+    SubtitleDepthTracker subtitleDepth;
+    SubtitleAvoidanceState subtitleAvoid;
+    atomic_uint subtitleContentPhiBits;
+    atomic_uint subtitleContentPhiSeq;
+    atomic_uint subtitleBandTopBits;
+    atomic_uint subtitleBandBotBits;
+    int64_t lastSubtitleFrameNs;
 
     // depth3d G4 (+ G3 shared overlay depth): GPU danmaku compositor & 64-bin
     // 98th-percentile foreground content depth published atomically from stage thread

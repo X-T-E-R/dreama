@@ -282,6 +282,7 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_PALETTE_DIM_FALLBACK + 1, XrShared.IN_CONTENT_PHI_CENTI)
         assertEquals(XrShared.IN_CONTENT_PHI_CENTI + 1, XrShared.IN_STEREO_UNAVAILABLE)
         assertEquals(XrShared.IN_STEREO_UNAVAILABLE + 1, XrShared.IN_DANMAKU_UNAVAILABLE)
-        assertEquals(XrShared.IN_DANMAKU_UNAVAILABLE + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_DANMAKU_UNAVAILABLE + 1, XrShared.IN_SUBTITLE_UNAVAILABLE)
+        assertEquals(XrShared.IN_SUBTITLE_UNAVAILABLE + 1, XrShared.IN_SLOTS)
     }
 }

@@ -319,7 +319,9 @@
 #define IN_STEREO_UNAVAILABLE (IN_CONTENT_PHI_CENTI + 1)
 // Latched 1 when danmaku GPU atlas/swapchain initialization failed (G4 R3)
 #define IN_DANMAKU_UNAVAILABLE (IN_STEREO_UNAVAILABLE + 1)
-#define IN_SLOTS    (IN_DANMAKU_UNAVAILABLE + 1)
+// Latched 1 when subtitle swapchain or flip-buffer allocation failed (G3 S8)
+#define IN_SUBTITLE_UNAVAILABLE (IN_DANMAKU_UNAVAILABLE + 1)
+#define IN_SLOTS    (IN_SUBTITLE_UNAVAILABLE + 1)
 
 #define STEREO_UNAVAIL_DEPTH     1
 #define STEREO_UNAVAIL_SWAPCHAIN 2
@@ -814,5 +816,12 @@
 #define DANMAKU_MODE_SCROLL          0
 #define DANMAKU_MODE_TOP             1
 #define DANMAKU_MODE_BOTTOM          2
+
+// depth3d G3: single-layer static subtitle surface (§6.11)
+#define SUBTITLE_TEX_W               1440
+#define SUBTITLE_TEX_H               400
+#define SUBTITLE_MIN_ELEV_DEG        (-16.0f)
+#define SUBTITLE_AVOID_MARGIN_DEG    1.0f
+#define SUBTITLE_AVOID_HYST_DEG      1.0f
 
 #endif

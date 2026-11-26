@@ -573,6 +573,24 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         uint32_t bits = 0;
         memcpy(&bits, &phiDeg, sizeof(bits));
         atomic_store_explicit(&ctx->depthContentPhiBits, bits, memory_order_relaxed);
+
+        // G3: also measure 98th-percentile foreground disparity inside the subtitle box
+        uint32_t sTopBits = atomic_load_explicit(&ctx->subtitleBandTopBits, memory_order_relaxed);
+        uint32_t sBotBits = atomic_load_explicit(&ctx->subtitleBandBotBits, memory_order_relaxed);
+        float subTop = 0.72f, subBot = 0.96f;
+        memcpy(&subTop, &sTopBits, sizeof(subTop));
+        memcpy(&subBot, &sBotBits, sizeof(subBot));
+        if (subBot <= subTop + 0.02f) {
+            subTop = 0.72f;
+            subBot = 0.96f;
+        }
+        float subPhiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, subTop, subBot,
+                                                       conv, sep, fov);
+        uint32_t subBits = 0;
+        memcpy(&subBits, &subPhiDeg, sizeof(subBits));
+        atomic_store_explicit(&ctx->subtitleContentPhiBits, subBits, memory_order_relaxed);
+        // S3: increment sequence with release order so subtitleDepthStep samples once per depth map
+        atomic_fetch_add_explicit(&ctx->subtitleContentPhiSeq, 1, memory_order_release);
     }
 
     // Always the next slot in the rotation, never a function of where the

@@ -29,6 +29,7 @@ import com.limelight.local.plugin.PluginPlayback
 import com.limelight.local.plugin.ProgressEvent
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.StringLookup
+import com.limelight.local.subtitle.ExternalSubtitleSpec
 import com.limelight.local.wall.PluginHost
 import com.limelight.local.wall.SourceErrorDispatcher
 import kotlinx.coroutines.CancellationException
@@ -152,6 +153,7 @@ data class LoadedPluginMedia(
     val selectedQualityId: String?,
     val sessionId: String?,
     val sourceName: String,
+    val externalSubtitles: List<ExternalSubtitleSpec> = emptyList(),
 )
 
 /** Localized Chinese error text shown inside [LocalPlayerXR] / [TransportBar]. */
@@ -193,7 +195,8 @@ class PluginPlayerSession(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val closed = AtomicBoolean(false)
-    private val consecutiveRefreshes = AtomicInteger(0)
+    private val consecutiveProactiveRefreshes = AtomicInteger(0)
+    private val consecutiveReactiveRefreshes = AtomicInteger(0)
     private val proactiveRefreshExhausted = AtomicBoolean(false)
     private val startReported = AtomicBoolean(false)
     private val finishReported = AtomicBoolean(false)
@@ -269,7 +272,8 @@ class PluginPlayerSession(
             resumePositionMs = resumePositionMs,
             fallbackDurationMs = fallbackDurationMs,
         )
-        val exoMediaSource = ctrl.createMediaSource(session)
+        val exoMediaSource = ctrl.createMediaSource(session, includeSidecarSubtitles = false)
+        val externalSubs = ctrl.buildExternalSubtitleSpecs(session)
 
         this.activeSource = pluginSource
         this.controller = ctrl
@@ -277,7 +281,8 @@ class PluginPlayerSession(
         this.activeSessionId = session.info.sessionId
         this.fallbackDurationMs = session.info.durationMs ?: fallbackDurationMs
         this.currentExpiresAtMs = session.info.expiresAtMs
-        this.consecutiveRefreshes.set(0)
+        this.consecutiveProactiveRefreshes.set(0)
+        this.consecutiveReactiveRefreshes.set(0)
         // If initial URL is valid right now but has <=60s TTL, avoid proactive refresh thrashing;
         // real HTTP 401/403/410 playback errors will still trigger error-based refresh (#6).
         val initExp = session.info.expiresAtMs
@@ -299,6 +304,7 @@ class PluginPlayerSession(
             selectedQualityId = session.selectedQualityId,
             sessionId = session.info.sessionId,
             sourceName = pluginSource.source.name,
+            externalSubtitles = externalSubs,
         )
     }
 
@@ -332,10 +338,11 @@ class PluginPlayerSession(
 
     fun markPlaybackReady() {
         val now = clockMs()
-        // Reset error/refresh counter whenever the stream is valid right now (including short-TTL
+        // Reset error/refresh counters whenever the stream is valid right now (including short-TTL
         // streams that disabled proactive polling so error-based 401/403/410 recovery keeps working).
         if (!isLiterallyExpired(now)) {
-            consecutiveRefreshes.set(0)
+            consecutiveProactiveRefreshes.set(0)
+            consecutiveReactiveRefreshes.set(0)
             val exp = currentExpiresAtMs
             val isShortTtl = exp != null && (exp - now) <= PROACTIVE_REFRESH_LEAD_MS
             if (!isShortTtl && controller?.isExpired(now) != true) {
@@ -353,7 +360,7 @@ class PluginPlayerSession(
         val ctrl = controller ?: return false
         val isAuthOrGone = httpStatusCode == 401 || httpStatusCode == 403 || httpStatusCode == 410
         if (!isAuthOrGone && !ctrl.isExpired(clockMs())) return false
-        return consecutiveRefreshes.get() < MAX_CONSECUTIVE_ERROR_REFRESHES
+        return consecutiveReactiveRefreshes.get() < MAX_CONSECUTIVE_ERROR_REFRESHES
     }
 
     suspend fun refreshIfExpiredOrFailed(
@@ -366,7 +373,11 @@ class PluginPlayerSession(
         if (!isHttpTriggered && !ctrl.isExpired(clockMs())) {
             return null
         }
-        val attempt = consecutiveRefreshes.incrementAndGet()
+        val attempt = if (isHttpTriggered) {
+            consecutiveReactiveRefreshes.incrementAndGet()
+        } else {
+            consecutiveProactiveRefreshes.incrementAndGet()
+        }
         if (attempt > MAX_CONSECUTIVE_ERROR_REFRESHES) {
             if (!isHttpTriggered) {
                 proactiveRefreshExhausted.set(true)
@@ -394,7 +405,8 @@ class PluginPlayerSession(
             proactiveRefreshExhausted.set(true)
         }
 
-        val exoMediaSource = ctrl.createMediaSource(refreshed)
+        val exoMediaSource = ctrl.createMediaSource(refreshed, includeSidecarSubtitles = false)
+        val externalSubs = ctrl.buildExternalSubtitleSpecs(refreshed)
         activeSessionId = refreshed.info.sessionId
         fallbackDurationMs = refreshed.info.durationMs ?: fallbackDurationMs
         return LoadedPluginMedia(
@@ -407,6 +419,7 @@ class PluginPlayerSession(
             selectedQualityId = refreshed.selectedQualityId,
             sessionId = refreshed.info.sessionId,
             sourceName = src.source.name,
+            externalSubtitles = externalSubs,
         )
     }
 
@@ -697,5 +710,154 @@ class PluginPlayerSession(
             }
             return false
         }
+    }
+}
+
+/**
+ * Coordinates proactive and reactive plugin stream refreshes for [LocalPlayerXR] (S1 / T3 / T4 / T9):
+ * - Proactive refresh keeps playback, danmaku, and subtitles running live while fetching the new URL.
+ * - On proactive `onRefreshed`, captures the LIVE current player position (T3: never rewinds to
+ *   the stale position from refresh start), parks both bridges right before `setMediaSource()`,
+ *   and rebinds external subtitles with `preserveCache = true` in strict order.
+ * - On proactive `onFailed`, logs and backs off exponentially (5s -> 15s -> 30s) without killing
+ *   the healthy active stream (T4).
+ * - Reactive refresh (on HTTP 401/403/410 or expired playback error) immediately parks bridges,
+ *   resumes at `media.resumePositionMs`, and routes `onNoRefreshNeeded` / `onFailed` directly to
+ *   `onReactiveFailure` with zero dead re-arm code (T4).
+ */
+@OptIn(UnstableApi::class)
+class PluginRefreshCoordinator @JvmOverloads constructor(
+    private val host: Host,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val proactiveBackoffMs: LongArray = DEFAULT_PROACTIVE_BACKOFF_MS,
+) {
+    interface Host {
+        fun isDestroyedOrFinishing(): Boolean
+        fun isReady(): Boolean
+        fun isErrored(): Boolean
+        fun currentPositionMs(): Long
+        fun computeResumePositionMs(): Long
+        fun shouldProactiveRefresh(): Boolean
+        fun canAttemptReactiveRefresh(httpCode: Int?): Boolean
+        fun requestRefreshAsync(
+            resumePosMs: Long,
+            httpCode: Int?,
+            callback: PluginPlayerSession.RefreshCallback,
+        )
+        fun onBridgesRefreshStarted()
+        fun showRefreshingNotice()
+        fun onRefreshedMediaReady(media: LoadedPluginMedia, effectiveStartMs: Long)
+        fun onReactiveFailure(error: Throwable)
+    }
+
+    var isRefreshInFlight: Boolean = false
+        private set
+    var proactiveFailureCount: Int = 0
+        private set
+    var nextProactiveAllowedAtMs: Long = 0L
+        private set
+
+    fun resetForNewItem() {
+        isRefreshInFlight = false
+        proactiveFailureCount = 0
+        nextProactiveAllowedAtMs = 0L
+    }
+
+    /** Called periodically from `tickBar()` while ready and healthy. */
+    fun maybeTriggerProactiveRefresh(): Boolean {
+        if (isRefreshInFlight || !host.isReady() || host.isErrored() || host.isDestroyedOrFinishing()) {
+            return false
+        }
+        val now = clockMs()
+        if (now < nextProactiveAllowedAtMs) {
+            return false
+        }
+        if (!host.shouldProactiveRefresh()) {
+            return false
+        }
+        val resumePos = host.computeResumePositionMs()
+        LimeLog.info("depth3d: proactively refreshing expiring plugin stream")
+        startRefresh(proactive = true, resumePosMs = resumePos, httpCode = null, fallbackError = null)
+        return true
+    }
+
+    /**
+     * Called from `onPlayerError()` for plugin playback failures.
+     * Returns `true` if a reactive refresh was initiated, `false` if caller should handle failure.
+     */
+    fun tryTriggerReactiveRefresh(httpCode: Int?, fallbackError: Throwable): Boolean {
+        if (isRefreshInFlight || !host.canAttemptReactiveRefresh(httpCode)) {
+            return false
+        }
+        val resumePos = host.computeResumePositionMs()
+        LimeLog.info("depth3d: refreshing plugin stream after HTTP $httpCode")
+        startRefresh(proactive = false, resumePosMs = resumePos, httpCode = httpCode, fallbackError = fallbackError)
+        return true
+    }
+
+    private fun startRefresh(
+        proactive: Boolean,
+        resumePosMs: Long,
+        httpCode: Int?,
+        fallbackError: Throwable?,
+    ) {
+        isRefreshInFlight = true
+        if (!proactive) {
+            host.onBridgesRefreshStarted()
+            host.showRefreshingNotice()
+        }
+        host.requestRefreshAsync(resumePosMs, httpCode, object : PluginPlayerSession.RefreshCallback {
+            override fun onRefreshed(media: LoadedPluginMedia) {
+                isRefreshInFlight = false
+                proactiveFailureCount = 0
+                nextProactiveAllowedAtMs = 0L
+                if (host.isDestroyedOrFinishing()) {
+                    return
+                }
+                // T3: For proactive refresh, playback kept advancing during the async fetch —
+                // resume from the LIVE player position instead of rewinding to refresh start!
+                val livePos = if (proactive) host.currentPositionMs() else 0L
+                val effectiveStartMs = if (proactive && livePos > 0L) livePos else media.resumePositionMs
+                if (proactive) {
+                    host.onBridgesRefreshStarted()
+                    host.showRefreshingNotice()
+                }
+                host.onRefreshedMediaReady(media, effectiveStartMs)
+            }
+
+            override fun onNoRefreshNeeded() {
+                isRefreshInFlight = false
+                if (!proactive && fallbackError != null && !host.isDestroyedOrFinishing()) {
+                    host.onReactiveFailure(fallbackError)
+                }
+            }
+
+            override fun onFailed(error: Throwable) {
+                isRefreshInFlight = false
+                if (host.isDestroyedOrFinishing()) {
+                    return
+                }
+                if (proactive) {
+                    // T4: Never tear down a healthy playing stream on proactive refresh failure!
+                    // Log, back off exponentially, and retry later.
+                    proactiveFailureCount++
+                    val idx = (proactiveFailureCount - 1).coerceIn(0, proactiveBackoffMs.lastIndex)
+                    val backoffMs = proactiveBackoffMs[idx]
+                    nextProactiveAllowedAtMs = clockMs() + backoffMs
+                    LimeLog.warning(
+                        "depth3d: proactive plugin refresh failed (attempt=$proactiveFailureCount, " +
+                            "backoffMs=$backoffMs): ${error.javaClass.simpleName}",
+                    )
+                } else {
+                    LimeLog.warning("depth3d: reactive plugin refresh failed: ${error.javaClass.simpleName}")
+                    host.onReactiveFailure(error)
+                }
+            }
+        })
+    }
+
+    companion object {
+        @JvmField
+        val DEFAULT_PROACTIVE_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 30_000L)
     }
 }

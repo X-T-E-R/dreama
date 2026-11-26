@@ -79,8 +79,10 @@ class DanmakuEngine(
     // Pending timeline items from active windows [cur-1 .. cur+1], strictly sorted by (timeMs, id)
     private var scheduled = ArrayList<DanmakuRawItem>()
     private val scheduledIds = HashSet<Long>()
+    private val emittedItemIds = HashSet<Long>()
     private val loadedWindowIndices = HashSet<Int>()
     private var scheduledCursor: Int = 0
+    private var consumedThroughMediaMs: Long = Long.MIN_VALUE
 
     // Bounded 1 s wait queue when tracks, density cap, atlas, or upload queue are temporarily full
     private val waitQueue = ArrayDeque<WaitingItem>()
@@ -183,13 +185,14 @@ class DanmakuEngine(
                 return
             }
         }
+        val replacingLoadedWindow = windowIndex >= 0 && loadedWindowIndices.contains(windowIndex)
         if (windowIndex >= 0) {
             removeWindowFromScheduled(windowIndex)
             loadedWindowIndices.add(windowIndex)
         }
         if (items.isEmpty()) {
             if (mediaCursorReady) {
-                scheduledCursor = lowerBoundTime(lastMediaMs)
+                scheduledCursor = cursorForAnchor(lastMediaMs, exclusiveIfConsumed = replacingLoadedWindow)
             }
             return
         }
@@ -221,8 +224,8 @@ class DanmakuEngine(
         }
         mergeSortedIntoScheduled(incoming)
         if (mediaCursorReady) {
-            pruneScheduledAround(lastMediaMs)
-            scheduledCursor = lowerBoundTime(lastMediaMs)
+            pruneScheduledAround(lastMediaMs, lastMediaMs)
+            scheduledCursor = cursorForAnchor(lastMediaMs, exclusiveIfConsumed = replacingLoadedWindow)
         }
     }
 
@@ -346,10 +349,12 @@ class DanmakuEngine(
         }
         clearActiveItems()
         waitQueue.clear()
+        emittedItemIds.clear()
+        consumedThroughMediaMs = Long.MIN_VALUE
         previewActive = false
         lastMediaMs = pos
         mediaCursorReady = true
-        pruneScheduledAround(pos)
+        pruneScheduledAround(pos, pos)
         scheduledCursor = lowerBoundTime(pos)
         pendingClockReset = true
         dirtySnapshot = true
@@ -362,8 +367,10 @@ class DanmakuEngine(
         waitQueue.clear()
         scheduled.clear()
         scheduledIds.clear()
+        emittedItemIds.clear()
         loadedWindowIndices.clear()
         scheduledCursor = 0
+        consumedThroughMediaMs = Long.MIN_VALUE
         lastPrunedWindow = Int.MIN_VALUE
         atlas.clear()
         lastMediaMs = startMediaMs.coerceAtLeast(0L)
@@ -416,7 +423,7 @@ class DanmakuEngine(
         if (!mediaCursorReady) {
             mediaCursorReady = true
             lastMediaMs = mediaPos
-            pruneScheduledAround(mediaPos)
+            pruneScheduledAround(mediaPos, mediaPos)
             scheduledCursor = lowerBoundTime(mediaPos)
         } else if (!paused) {
             val expectedAdvanceMs = (dt * max(1.0f, playbackSpeed)).toLong()
@@ -429,7 +436,9 @@ class DanmakuEngine(
             }
         }
 
-        pruneScheduledAround(mediaPos)
+        // Prune out-of-range windows around mediaPos, but anchor the recomputed cursor at
+        // lastMediaMs so items in (lastMediaMs, mediaPos] are never dropped on minute boundaries!
+        pruneScheduledAround(mediaPos, lastMediaMs)
 
         // 1. Reap expired active items and recycle (or defer recycling of) their atlas slots
         if (!previewActive && !paused) {
@@ -455,15 +464,19 @@ class DanmakuEngine(
         val spawnBudget = maxNewSpawns.coerceAtLeast(0)
         if (!paused) {
             if (scheduledCursor < scheduled.size && scheduled[scheduledCursor].timeMs < lastMediaMs - 50L) {
-                scheduledCursor = lowerBoundTime(lastMediaMs)
+                scheduledCursor = cursorForAnchor(lastMediaMs, exclusiveIfConsumed = true)
             }
             while (scheduledCursor < scheduled.size && scheduled[scheduledCursor].timeMs <= mediaPos) {
                 val raw = scheduled[scheduledCursor++]
+                if (!emittedItemIds.add(raw.id)) {
+                    continue
+                }
                 if (!settings.isBlocked(raw.mode, raw.colorRgb)) {
                     waitQueue.addLast(WaitingItem(raw, timelineRealMs))
                 }
             }
             lastMediaMs = mediaPos
+            consumedThroughMediaMs = mediaPos
 
             // 4. Drain wait queue (drop items waiting > 1,000 ms real time; throttle to spawnBudget)
             val depthBands = computeCurrentDepthBands()
@@ -818,8 +831,8 @@ class DanmakuEngine(
     }
 
     /** Keeps strictly `[curWindow - 1, curWindow + 1]` in memory so long dense videos stay O(1) RAM. */
-    private fun pruneScheduledAround(mediaMs: Long) {
-        val curWin = windowIndexFor(mediaMs)
+    private fun pruneScheduledAround(windowAnchorMs: Long, cursorAnchorMs: Long) {
+        val curWin = windowIndexFor(windowAnchorMs)
         if (curWin == lastPrunedWindow) return
         lastPrunedWindow = curWin
         val minKeep = curWin - 1
@@ -838,12 +851,13 @@ class DanmakuEngine(
         for (it in scheduled) {
             if (it.windowIndex >= 0 && (it.windowIndex < minKeep || it.windowIndex > maxKeep)) {
                 scheduledIds.remove(it.id)
+                emittedItemIds.remove(it.id)
             } else {
                 kept.add(it)
             }
         }
         scheduled = kept
-        scheduledCursor = lowerBoundTime(mediaMs)
+        scheduledCursor = cursorForAnchor(cursorAnchorMs, exclusiveIfConsumed = true)
     }
 
     /** O(N + M) merge of two already-sorted lists into [scheduled]. */
@@ -871,12 +885,29 @@ class DanmakuEngine(
         scheduled = merged
     }
 
+    private fun cursorForAnchor(anchorMs: Long, exclusiveIfConsumed: Boolean): Int =
+        if (exclusiveIfConsumed && consumedThroughMediaMs >= anchorMs) {
+            upperBoundTime(anchorMs)
+        } else {
+            lowerBoundTime(anchorMs)
+        }
+
     private fun lowerBoundTime(targetMs: Long): Int {
         var lo = 0
         var hi = scheduled.size
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
             if (scheduled[mid].timeMs < targetMs) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun upperBoundTime(targetMs: Long): Int {
+        var lo = 0
+        var hi = scheduled.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (scheduled[mid].timeMs <= targetMs) lo = mid + 1 else hi = mid
         }
         return lo
     }

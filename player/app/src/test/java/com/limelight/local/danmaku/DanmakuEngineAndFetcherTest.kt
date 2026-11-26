@@ -982,4 +982,85 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(ctrl.strings.toastDanmakuUnavailable, quick.toastMessage)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, quick.hapticKind)
     }
+
+    // ---- 11. G4 Follow-ups: Minute-Boundary Prune Zero-Drop & Exact-Timestamp Re-Ingest Dedup ----
+
+    @Test
+    fun minuteBoundaryPruneNeverDropsOrDuplicatesItemsBetweenTicks() {
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        // Load windows 0, 1, and 2 around window 1 so crossing into window 2 triggers pruning of window 0
+        engine.onSeek(119_500L)
+        engine.ingestWindowItems(
+            listOf(DanmakuRawItem(1L, 10_000L, "W0-old", windowIndex = 0)),
+            windowIndex = 0,
+        )
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(10L, 119_850L, "W1-before-boundary", windowIndex = 1),
+                DanmakuRawItem(11L, 119_920L, "W1-in-tick-gap", windowIndex = 1),
+            ),
+            windowIndex = 1,
+        )
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(20L, 120_000L, "W2-exact-boundary", windowIndex = 2),
+                DanmakuRawItem(21L, 120_080L, "W2-after-boundary", windowIndex = 2),
+            ),
+            windowIndex = 2,
+        )
+
+        // Tick 1 advances to 119_850 ms: spawns W1-before-boundary
+        clock.advance(350L)
+        val r1 = engine.step(119_850L)
+        assertEquals(listOf("W1-before-boundary"), r1.newlySpawned.map { it.displayText })
+
+        // Tick 2 crosses minute boundary 119_850 -> 120_100 ms (window 1 -> window 2), which prunes
+        // window 0 BEFORE the spawn loop. MUST spawn all 3 items in (119_850, 120_100] with ZERO drops
+        // and MUST NOT duplicate W1-before-boundary at 119_850!
+        clock.advance(250L)
+        val r2 = engine.step(120_100L)
+        assertEquals(
+            listOf("W1-in-tick-gap", "W2-exact-boundary", "W2-after-boundary"),
+            r2.newlySpawned.map { it.displayText },
+        )
+        assertEquals(1, engine.activeItems.count { it.displayText == "W1-before-boundary" })
+    }
+
+    @Test
+    fun reingestAtExactLastMediaMsDoesNotDuplicateSameOrFreshIds() {
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        val win0Initial = listOf(
+            DanmakuRawItem(100L, 1_000L, "AtExact1s", windowIndex = 0),
+            DanmakuRawItem(101L, 1_200L, "At1200ms", windowIndex = 0),
+        )
+        engine.onSeek(900L)
+        engine.ingestWindowItems(win0Initial, windowIndex = 0)
+
+        clock.advance(100L)
+        val t1 = engine.step(1_000L)
+        assertEquals(listOf("AtExact1s"), t1.newlySpawned.map { it.displayText })
+
+        // Case A: Re-ingest same window with SAME IDs at exact lastMediaMs = 1_000 ms
+        engine.ingestWindowItems(win0Initial, windowIndex = 0)
+        clock.advance(100L)
+        val t2 = engine.step(1_100L)
+        assertTrue("Same-ID item at timeMs == lastMediaMs must NOT spawn twice", t2.newlySpawned.isEmpty())
+
+        // Case B: Re-ingest same window with FRESH IDs (e.g. mergeDuplicates toggle) at exact lastMediaMs = 1_100 ms
+        val win0Replaced = listOf(
+            DanmakuRawItem(200L, 1_000L, "AtExact1s", windowIndex = 0),
+            DanmakuRawItem(201L, 1_100L, "AtExact1100ms", windowIndex = 0),
+            DanmakuRawItem(202L, 1_200L, "At1200ms", windowIndex = 0),
+        )
+        engine.ingestWindowItems(win0Replaced, windowIndex = 0)
+        clock.advance(150L)
+        val t3 = engine.step(1_250L)
+        assertEquals(
+            "Replaced window must only spawn strictly future items > lastMediaMs",
+            listOf("At1200ms"),
+            t3.newlySpawned.map { it.displayText },
+        )
+    }
 }

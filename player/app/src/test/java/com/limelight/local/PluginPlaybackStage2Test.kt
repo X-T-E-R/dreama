@@ -273,11 +273,18 @@ class PluginPlaybackStage2Test {
         assertEquals(45_000L, loaded.resumePositionMs)
         assertEquals("1080p", loaded.selectedQualityId)
         assertEquals(1, loaded.subtitleCount)
+        assertEquals(1, loaded.externalSubtitles.size)
         assertEquals("sess-1", loaded.sessionId)
-        // MergingMediaSource proves the external subtitle source was merged in
-        assertTrue(
-            "Expected MergingMediaSource when external subtitle is present, got ${loaded.mediaSource.javaClass.simpleName}",
+        // G3: external plugin subtitles are decoupled from ExoPlayer's MergingMediaSource so a
+        // subtitle fetch error can never kill video playback, while still enforcing NetworkPolicy.
+        assertFalse(
+            "Expected decoupled MediaSource (not MergingMediaSource) for external plugin subtitles, got ${loaded.mediaSource.javaClass.simpleName}",
             loaded.mediaSource is MergingMediaSource,
+        )
+        val fetchedSubBytes = loaded.externalSubtitles[0].loader()
+        assertTrue(
+            "Decoupled plugin subtitle loader must fetch via policy-enforced HTTP executor",
+            String(fetchedSubBytes, Charsets.UTF_8).contains("你好世界"),
         )
 
         // Verify ExoPlayer accepts the plugin MediaSource with DefaultTrackSelector without errors

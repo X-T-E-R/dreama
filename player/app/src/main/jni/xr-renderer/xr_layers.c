@@ -84,6 +84,8 @@ typedef struct {
     XrCompositionLayerCylinderKHR cylinder[2];
     XrCompositionLayerQuad danmakuQuad[2];
     XrCompositionLayerCylinderKHR danmakuCyl[2];
+    XrCompositionLayerQuad subtitleQuad;
+    XrCompositionLayerCylinderKHR subtitleCyl;
     XrCompositionLayerQuad overlay;
     XrCompositionLayerQuad transport;
     XrCompositionLayerCylinderKHR transportCylinder;
@@ -190,6 +192,9 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->danmakuQuad[0] || layer == &layers->danmakuQuad[1]
             || layer == &layers->danmakuCyl[0] || layer == &layers->danmakuCyl[1]) {
         return OVERLAY_SLOT_DANMAKU;
+    }
+    if (layer == &layers->subtitleQuad || layer == &layers->subtitleCyl) {
+        return OVERLAY_SLOT_SUBTITLE;
     }
     return OVERLAY_SLOT_OTHER;
 }
@@ -602,6 +607,138 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             quad->eyeVisibility = vis;
             pushLayer(ctx, layers, quad);
         }
+    }
+}
+
+// depth3d G3: single-layer static subtitle (1440x400, both eyes, real geometric pop-out depth
+// shared with danmaku Far layer, pinned-palette avoidance, and shared curved/flat placement).
+// Strictly gated on ctx->localMedia so PC streaming is completely untouched.
+static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers,
+                             int64_t frameNs) {
+    if (!ctx->localMedia || !ctx->subtitleVisible
+            || ctx->subtitleSwapchain == XR_NULL_HANDLE
+            || ctx->subtitleCueId == 0u
+            || ctx->subtitleArtReady != (int)ctx->subtitleCueId) {
+        return;
+    }
+
+    float subDt = 0.0f;
+    if (ctx->lastSubtitleFrameNs != 0 && frameNs > ctx->lastSubtitleFrameNs) {
+        subDt = (float)(frameNs - ctx->lastSubtitleFrameNs) / 1e9f;
+        if (subDt > 0.10f) subDt = 0.10f;
+    }
+    ctx->lastSubtitleFrameNs = frameNs;
+
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    float screenDist = screenDistanceFrom(view->screenPose, head);
+    float curFov = screenFovFromPlacement(view->screenWidth, screenDist, ctx->screenRadius,
+                                          view->screenCurved);
+    float vFov = view->aspect > 0.1f ? (curFov * view->aspect) : (curFov * (9.0f / 16.0f));
+    float boxH = curFov * ((float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
+
+    Vec3 scrPos = { view->screenPose.position.x, view->screenPose.position.y,
+                    view->screenPose.position.z };
+    Vec3 toScr = vecSub(scrPos, head);
+    float scrHoriz = sqrtf(toScr.x * toScr.x + toScr.z * toScr.z);
+    float scrCenterElevDeg = scrHoriz > 1e-3f
+            ? atan2f(toScr.y, scrHoriz) * (180.0f / (float)M_PI) : 0.0f;
+
+    // §6.11 avoidance: ONLY pinned palette pushes subtitles upward; hand-mounted palette NEVER does.
+    int occActive = 0;
+    float occTopElev = -90.0f;
+    float occBotElev = -90.0f;
+    int occHoriz = 0;
+    if (ctx->palette.open && ctx->palette.pinned && ctx->palettePose.visible
+            && ctx->palettePose.alpha > 0.05f) {
+        Vec3 topLocal = { 0.0f, PALETTE_H_M * 0.5f, 0.0f };
+        Vec3 botLocal = { 0.0f, -PALETTE_H_M * 0.5f, 0.0f };
+        XrPosef topPose = poseOffset(ctx->palettePose.pose, topLocal);
+        XrPosef botPose = poseOffset(ctx->palettePose.pose, botLocal);
+        Vec3 toTop = vecSub((Vec3){ topPose.position.x, topPose.position.y, topPose.position.z }, head);
+        Vec3 toBot = vecSub((Vec3){ botPose.position.x, botPose.position.y, botPose.position.z }, head);
+        Vec3 toMid = vecSub((Vec3){ ctx->palettePose.pose.position.x,
+                                    ctx->palettePose.pose.position.y,
+                                    ctx->palettePose.pose.position.z }, head);
+        float hTop = sqrtf(toTop.x * toTop.x + toTop.z * toTop.z);
+        float hBot = sqrtf(toBot.x * toBot.x + toBot.z * toBot.z);
+        if (hTop > 1e-3f && hBot > 1e-3f && scrHoriz > 1e-3f) {
+            occTopElev = atan2f(toTop.y, hTop) * (180.0f / (float)M_PI);
+            occBotElev = atan2f(toBot.y, hBot) * (180.0f / (float)M_PI);
+            float scrYaw = atan2f(toScr.x, -toScr.z);
+            float palYaw = atan2f(toMid.x, -toMid.z);
+            float dYaw = fabsf(palYaw - scrYaw) * (180.0f / (float)M_PI);
+            if (dYaw > 180.0f) dYaw = 360.0f - dYaw;
+            float palHalfYawDeg = atan2f(PALETTE_W_M * 0.5f,
+                                         sqrtf(toMid.x * toMid.x + toMid.z * toMid.z) + 1e-3f)
+                    * (180.0f / (float)M_PI);
+            occHoriz = dYaw <= (curFov * 0.42f + palHalfYawDeg) ? 1 : 0;
+            occActive = 1;
+        }
+    }
+
+    float vTopFrac = 0.72f, vBotFrac = 0.96f;
+    overlayStepSubtitlePlacement(&ctx->subtitleAvoid, curFov, vFov, scrCenterElevDeg,
+                                 ctx->subtitlePosDeg, boxH,
+                                 occActive, occTopElev, occBotElev, occHoriz, subDt,
+                                 &vTopFrac, &vBotFrac, NULL);
+
+    // Publish active subtitle vertical band atomically to xr_depth.c for 98th-percentile measurement
+    uint32_t topBits = 0, botBits = 0;
+    memcpy(&topBits, &vTopFrac, sizeof(topBits));
+    memcpy(&botBits, &vBotFrac, sizeof(botBits));
+    atomic_store_explicit(&ctx->subtitleBandTopBits, topBits, memory_order_relaxed);
+    atomic_store_explicit(&ctx->subtitleBandBotBits, botBits, memory_order_relaxed);
+
+    // Compute per-cue 3-depth-map median + 200 ms forward-only stereoscopic pop-out (§6.11, S3)
+    uint32_t phiSeq = atomic_load_explicit(&ctx->subtitleContentPhiSeq, memory_order_acquire);
+    uint32_t phiBits = atomic_load_explicit(&ctx->subtitleContentPhiBits, memory_order_relaxed);
+    float measuredSubPhi = 0.0f;
+    memcpy(&measuredSubPhi, &phiBits, sizeof(measuredSubPhi));
+    float farPhiDeg = 0.0f, popOutM = 0.0f;
+    subtitleDepthStep(&ctx->subtitleDepth, ctx->subtitleCueId,
+                      view->stereo, ctx->stereoSourceFormat, measuredSubPhi, phiSeq,
+                      ctx->subtitleFloatAuto, ctx->subtitleFloatAutoOffset,
+                      ctx->subtitleFloatFixedSteps, screenDist,
+                      ctx->subtitleDepthAnimFlag, subDt,
+                      &farPhiDeg, &popOutM);
+    ctx->subtitleDepthAnimFlag = 0;
+
+    OverlaySurfaceGeom surf;
+    if (!overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
+                               ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
+                               view->roomOn, ctx->subtitleCurveMode, ctx->subtitleCustomCurvePct,
+                               screenDist, vTopFrac, vBotFrac, popOutM, &surf)) {
+        return;
+    }
+
+    if (surf.useCylinder) {
+        XrCompositionLayerCylinderKHR* cyl = &layers->subtitleCyl;
+        memset(cyl, 0, sizeof(*cyl));
+        cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
+        cyl->next = layers->settingsChain;
+        cyl->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        cyl->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        cyl->subImage.swapchain = ctx->subtitleSwapchain;
+        cyl->subImage.imageRect.offset.x = 0;
+        cyl->subImage.imageRect.offset.y = 0;
+        cyl->subImage.imageRect.extent.width = SUBTITLE_TEX_W;
+        cyl->subImage.imageRect.extent.height = SUBTITLE_TEX_H;
+        cyl->subImage.imageArrayIndex = 0;
+        cyl->space = view->space;
+        cyl->pose = surf.axisPose;
+        cyl->radius = surf.radius;
+        cyl->centralAngle = surf.centralAngle;
+        cyl->aspectRatio = surf.aspectRatio;
+        pushLayer(ctx, layers, cyl);
+    }
+    else {
+        XrCompositionLayerQuad* quad = &layers->subtitleQuad;
+        quadLayerRect(quad, layers->settingsChain,
+                      XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->subtitleSwapchain, 0, 0, SUBTITLE_TEX_W, SUBTITLE_TEX_H,
+                      view->space, surf.quadPose, surf.quadWidth, surf.quadHeight);
+        quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        pushLayer(ctx, layers, quad);
     }
 }
 
@@ -1736,6 +1873,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (!splashUp && ctx->everRendered && ctx->shouldRender) {
         addVideoLayers(ctx, &view, &layers);
         addDanmakuLayers(ctx, &view, &layers);
+        addSubtitleLayer(ctx, &view, &layers, frameNs);
         addOverlayLayer(ctx, &view, &layers);
         addTransportLayer(ctx, &view, &layers);
         addHandleLayer(ctx, &view, &layers);

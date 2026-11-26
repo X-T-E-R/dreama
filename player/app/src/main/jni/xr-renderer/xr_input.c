@@ -868,6 +868,19 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->screenRadius = ps.screenRadius;
         ctx->poseDirty = ps.poseDirty;
     }
+    if (cmd.hasSubtitleState && ctx->localMedia) {
+        ctx->subtitleVisible = cmd.subtitleVisible ? 1 : 0;
+        ctx->subtitleCueId = cmd.subtitleCueId;
+        ctx->subtitlePosDeg = cmd.subtitlePosDeg;
+        ctx->subtitleCurveMode = cmd.subtitleCurveMode;
+        ctx->subtitleCustomCurvePct = cmd.subtitleCustomCurvePct;
+        ctx->subtitleFloatAuto = cmd.subtitleFloatAuto ? 1 : 0;
+        ctx->subtitleFloatAutoOffset = cmd.subtitleFloatAutoOffset;
+        ctx->subtitleFloatFixedSteps = cmd.subtitleFloatFixedSteps;
+        if (cmd.subtitleAnimateDepth) {
+            ctx->subtitleDepthAnimFlag = 1;
+        }
+    }
 }
 
 // Recentring is the user saying where forward is. The screen comes round to
@@ -4064,6 +4077,8 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         out[IN_STEREO_UNAVAILABLE] = (float)unavailMask;
         out[IN_DANMAKU_UNAVAILABLE] = atomic_load_explicit(
                 &ctx->danmaku.glFailed, memory_order_relaxed) ? 1.0f : 0.0f;
+        out[IN_SUBTITLE_UNAVAILABLE] = atomic_load_explicit(
+                &ctx->subtitleSwapchainFailed, memory_order_relaxed) ? 1.0f : 0.0f;
         ctx->paletteClickState = 0;
         ctx->paletteRowStepOut = 0;
         ctx->paletteRowResetOut = 0;

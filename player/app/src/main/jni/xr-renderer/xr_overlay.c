@@ -655,7 +655,8 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         OVERLAY_SLOT_COG_HOVER,
         OVERLAY_SLOT_COG_BUTTON,
         OVERLAY_SLOT_COG_CLOCK,
-        OVERLAY_SLOT_DANMAKU
+        OVERLAY_SLOT_DANMAKU,
+        OVERLAY_SLOT_SUBTITLE
     };
     const int numStages = (int)(sizeof(DROP_ORDER) / sizeof(DROP_ORDER[0]));
     for (int s = 0; s < numStages && kept > limit; s++) {
@@ -679,4 +680,346 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         }
     }
     return kept;
+}
+
+static float median3f(float a, float b, float c) {
+    if (a > b) { float t = a; a = b; b = t; }
+    if (b > c) { float t = b; b = c; c = t; }
+    if (a > b) { float t = a; a = b; b = t; }
+    return b;
+}
+
+void subtitleDepthReset(SubtitleDepthTracker* t) {
+    if (t == NULL) {
+        return;
+    }
+    memset(t, 0, sizeof(*t));
+}
+
+float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
+                        int stereoActive, int stereoSourceFormat,
+                        float measuredSubPhiDeg, uint32_t depthSeq,
+                        int floatAuto, int floatAutoOffsetSteps, int floatFixedSteps,
+                        float screenDistM, int userFloatChanged, float dtSec,
+                        float* outFarPhiDeg, float* outPopOutM) {
+    float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    float rawContent = overlayResolveContentPhi(stereoActive, stereoSourceFormat, measuredSubPhiDeg);
+
+    if (t == NULL) {
+        OverlayDepthLayers dl;
+        overlayComputeDepthLayers(rawContent, floatAuto, floatAutoOffsetSteps, floatFixedSteps,
+                                  0.0f, d, &dl);
+        float pop = d - dl.farDistM;
+        if (pop < 0.0f) pop = 0.0f;
+        if (outFarPhiDeg != NULL) *outFarPhiDeg = dl.farPhiDeg;
+        if (outPopOutM != NULL) *outPopOutM = pop;
+        return dl.farDistM;
+    }
+
+    int isNewCue = !t->initialized || cueId != t->lastCueId;
+    int isAi3d = (stereoActive && stereoSourceFormat == STEREO_SRC_AUTO) ? 1 : 0;
+    int hasFreshDepth = (depthSeq != t->lastDepthSeq);
+    if (isNewCue) {
+        t->initialized = 1;
+        t->lastCueId = cueId;
+        t->lastDepthSeq = depthSeq;
+        t->samples[0] = rawContent;
+        t->animActive = 0;
+        t->animAllowRetreat = 0;
+        t->animElapsedS = 0.0f;
+        if (isAi3d) {
+            // T8-S3: hold content depth at 0.0 on the first AI-3D depth map, then advance
+            // monotonically via min(s0, s1) on map #2 and median(s0, s1, s2) on map #3.
+            // Because 0 <= min(a, b) <= median(a, b, c) for all a, b, c >= 0, a single-map
+            // outlier NEVER causes a backward depth hop!
+            t->sampleCount = 1;
+            t->latchedContentPhiDeg = 0.0f;
+        }
+        else {
+            // 2D (0.0) and native SBS/OU (fixed 0.25 deg) have no per-frame depth noise.
+            t->sampleCount = 3;
+            t->latchedContentPhiDeg = rawContent;
+        }
+    }
+    else if (t->sampleCount < 3) {
+        // S3: only sample the 3-depth-map median when a NEW depth map arrives (depthSeq changed),
+        // never duplicating a stale value across 90 Hz render frames.
+        if (hasFreshDepth) {
+            t->lastDepthSeq = depthSeq;
+            t->samples[t->sampleCount++] = rawContent;
+            if (t->sampleCount == 2) {
+                float m2 = t->samples[0] < t->samples[1] ? t->samples[0] : t->samples[1];
+                if (m2 > t->latchedContentPhiDeg) {
+                    t->latchedContentPhiDeg = m2;
+                }
+            }
+            else {
+                // §6.11: lock cue's baseline content depth to median of first 3 distinct depth maps
+                float m3 = median3f(t->samples[0], t->samples[1], t->samples[2]);
+                if (m3 > t->latchedContentPhiDeg) {
+                    t->latchedContentPhiDeg = m3;
+                }
+            }
+        }
+    }
+    else if (hasFreshDepth) {
+        t->lastDepthSeq = depthSeq;
+        // §6.11: during the remainder of a cue's display lifetime, ONLY advance forward
+        // (larger disparity / closer to viewer), NEVER retreat backward.
+        if (rawContent > t->latchedContentPhiDeg) {
+            t->latchedContentPhiDeg = rawContent;
+        }
+    }
+
+    OverlayDepthLayers dl;
+    overlayComputeDepthLayers(t->latchedContentPhiDeg, floatAuto, floatAutoOffsetSteps,
+                              floatFixedSteps, 0.0f, d, &dl);
+    float targetFarPhi = dl.farPhiDeg;
+
+    if (isNewCue) {
+        t->currentFarPhiDeg = targetFarPhi;
+    }
+    else if (userFloatChanged) {
+        // §6.10/§6.11: smooth 200 ms depth transition when user adjusts Float
+        t->animFromPhiDeg = t->currentFarPhiDeg;
+        t->animToPhiDeg = targetFarPhi;
+        t->animActive = 1;
+        t->animAllowRetreat = 1;
+        t->animElapsedS = 0.0f;
+    }
+    else {
+        // S3/T8: all forward content moves (both during 3-map ramp-in and after settling)
+        // ease smoothly forward over ~200 ms with zero backward depth hops!
+        if (targetFarPhi > t->currentFarPhiDeg + 1e-4f) {
+            if (!t->animActive || targetFarPhi > t->animToPhiDeg + 1e-4f) {
+                t->animFromPhiDeg = t->currentFarPhiDeg;
+                t->animToPhiDeg = targetFarPhi;
+                t->animActive = 1;
+                t->animAllowRetreat = 0;
+                t->animElapsedS = 0.0f;
+            }
+        }
+    }
+
+    if (!isNewCue && t->animActive) {
+        if (t->animAllowRetreat) {
+            t->animToPhiDeg = targetFarPhi;
+        }
+        else if (targetFarPhi > t->animToPhiDeg) {
+            t->animToPhiDeg = targetFarPhi;
+        }
+        if (t->animToPhiDeg > dl.maxPhiDeg) {
+            t->animToPhiDeg = dl.maxPhiDeg;
+        }
+        t->animElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
+        if (t->animElapsedS >= OVERLAY_DEPTH_ANIM_S) {
+            t->animActive = 0;
+            t->animAllowRetreat = 0;
+            t->currentFarPhiDeg = t->animToPhiDeg;
+        }
+        else {
+            float u = 1.0f - (t->animElapsedS / OVERLAY_DEPTH_ANIM_S);
+            float ease = 1.0f - u * u * u;
+            t->currentFarPhiDeg = t->animFromPhiDeg
+                    + (t->animToPhiDeg - t->animFromPhiDeg) * ease;
+        }
+    }
+
+    if (t->currentFarPhiDeg < 0.0f) {
+        t->currentFarPhiDeg = 0.0f;
+    }
+    if (t->currentFarPhiDeg > dl.maxPhiDeg) {
+        t->currentFarPhiDeg = dl.maxPhiDeg;
+    }
+
+    float farDistM = overlayDisparityToDistM(t->currentFarPhiDeg, d);
+    float popOutM = d - farDistM;
+    if (popOutM < 0.0f) {
+        popOutM = 0.0f;
+    }
+    if (outFarPhiDeg != NULL) *outFarPhiDeg = t->currentFarPhiDeg;
+    if (outPopOutM != NULL) *outPopOutM = popOutM;
+    return farDistM;
+}
+
+void subtitleAvoidanceReset(SubtitleAvoidanceState* s) {
+    if (s == NULL) {
+        return;
+    }
+    memset(s, 0, sizeof(*s));
+}
+
+#define SUBTITLE_FLOOR_DEADBAND_DEG 2.5f
+#define SUBTITLE_FLOOR_HYST_DEG 1.0f
+
+void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
+                                  float screenFovDeg, float screenVFovDeg,
+                                  float screenCenterElevDeg,
+                                  float userPosDeg, float boxHeightDeg,
+                                  int occluderActive, float occluderTopElevDeg,
+                                  float occluderBotElevDeg, int occluderHorizOverlap,
+                                  float dtSec,
+                                  float* outVTopFrac, float* outVBotFrac,
+                                  float* outEffectivePosDeg) {
+    (void)screenFovDeg;
+    float vFov = screenVFovDeg > 2.0f ? screenVFovDeg : 28.0f;
+    float boxH = clampf(boxHeightDeg, 1.0f, vFov);
+    float posDeg = clampf(userPosDeg, 1.0f, 12.0f);
+
+    float rawScreenBotElev = screenCenterElevDeg - vFov * 0.5f;
+    float maxEffPos = vFov - boxH;
+    if (maxEffPos < 0.0f) {
+        maxEffPos = 0.0f;
+    }
+
+    // S4: stabilise screen-bottom elevation with a 2.5 deg deadband + 1.0 deg floor-clamp
+    // hysteresis + 200 ms ease so normal head movement causes zero vertical drift on screen.
+    float stableScreenBotElev = rawScreenBotElev;
+    float floorLiftDeg = 0.0f;
+    if (avoid != NULL) {
+        int firstInit = !avoid->floorInitialized;
+        if (firstInit) {
+            avoid->floorInitialized = 1;
+            avoid->stableScreenBotElevDeg = rawScreenBotElev;
+        }
+        else if (fabsf(rawScreenBotElev - avoid->stableScreenBotElevDeg)
+                 > SUBTITLE_FLOOR_DEADBAND_DEG) {
+            avoid->stableScreenBotElevDeg = rawScreenBotElev;
+        }
+        stableScreenBotElev = avoid->stableScreenBotElevDeg;
+
+        float naturalBotElev = stableScreenBotElev + posDeg;
+        if (!avoid->floorClamped) {
+            if (naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
+                avoid->floorClamped = 1;
+            }
+        }
+        else {
+            if (naturalBotElev > SUBTITLE_MIN_ELEV_DEG + SUBTITLE_FLOOR_HYST_DEG) {
+                avoid->floorClamped = 0;
+            }
+        }
+
+        float targetFloorLift = 0.0f;
+        if (avoid->floorClamped && naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
+            targetFloorLift = SUBTITLE_MIN_ELEV_DEG - naturalBotElev;
+        }
+        if (posDeg + targetFloorLift > maxEffPos) {
+            targetFloorLift = maxEffPos - posDeg;
+            if (targetFloorLift < 0.0f) targetFloorLift = 0.0f;
+        }
+
+        if (firstInit) {
+            avoid->currentFloorLiftDeg = targetFloorLift;
+            avoid->floorAnimFromDeg = targetFloorLift;
+            avoid->floorAnimToDeg = targetFloorLift;
+            avoid->floorAnimActive = 0;
+            avoid->floorAnimElapsedS = 0.0f;
+        }
+        else {
+            if (fabsf(targetFloorLift - avoid->floorAnimToDeg) > 0.05f) {
+                avoid->floorAnimFromDeg = avoid->currentFloorLiftDeg;
+                avoid->floorAnimToDeg = targetFloorLift;
+                avoid->floorAnimActive = 1;
+                avoid->floorAnimElapsedS = 0.0f;
+            }
+            if (avoid->floorAnimActive) {
+                avoid->floorAnimElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
+                if (avoid->floorAnimElapsedS >= OVERLAY_DEPTH_ANIM_S) {
+                    avoid->floorAnimActive = 0;
+                    avoid->currentFloorLiftDeg = avoid->floorAnimToDeg;
+                }
+                else {
+                    float u = 1.0f - (avoid->floorAnimElapsedS / OVERLAY_DEPTH_ANIM_S);
+                    float ease = 1.0f - u * u * u;
+                    avoid->currentFloorLiftDeg = avoid->floorAnimFromDeg
+                            + (avoid->floorAnimToDeg - avoid->floorAnimFromDeg) * ease;
+                }
+            }
+        }
+        floorLiftDeg = avoid->currentFloorLiftDeg;
+    }
+    else {
+        float naturalBotElev = rawScreenBotElev + posDeg;
+        if (naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
+            floorLiftDeg = SUBTITLE_MIN_ELEV_DEG - naturalBotElev;
+        }
+    }
+
+    float screenBotElev = stableScreenBotElev;
+    float screenTopElev = stableScreenBotElev + vFov;
+    float maxBotElev = screenTopElev - boxH;
+    if (maxBotElev < screenBotElev) {
+        maxBotElev = screenBotElev;
+    }
+
+    float baseBotElev = screenBotElev + posDeg + floorLiftDeg;
+    if (baseBotElev > maxBotElev) {
+        baseBotElev = maxBotElev;
+    }
+
+    // T8-S4: shift occluder bounds into the exact same stabilised elevation frame as baseBotElev
+    // so head bob within the 2.5 deg deadband produces 0.000 deg mismatch in palette avoidance.
+    float deltaElev = rawScreenBotElev - stableScreenBotElev;
+    float occTopStable = occluderTopElevDeg - deltaElev;
+    float occBotStable = occluderBotElevDeg - deltaElev;
+
+    float liftDeg = 0.0f;
+    if (avoid != NULL) {
+        int wantAvoid = 0;
+        if (occluderActive && occluderHorizOverlap) {
+            if (!avoid->avoiding) {
+                wantAvoid = (occTopStable > baseBotElev
+                             && occBotStable < baseBotElev + boxH) ? 1 : 0;
+            }
+            else {
+                // 1 deg hysteresis band before dropping back down (§6.11)
+                wantAvoid = (occTopStable > baseBotElev - SUBTITLE_AVOID_HYST_DEG
+                             && occBotStable < baseBotElev + avoid->currentLiftDeg
+                                               + boxH + SUBTITLE_AVOID_HYST_DEG) ? 1 : 0;
+            }
+        }
+        avoid->avoiding = wantAvoid;
+
+        float targetLift = 0.0f;
+        if (wantAvoid) {
+            targetLift = (occTopStable + SUBTITLE_AVOID_MARGIN_DEG) - baseBotElev;
+            if (targetLift < 0.0f) targetLift = 0.0f;
+            float maxLift = maxBotElev - baseBotElev;
+            if (maxLift < 0.0f) maxLift = 0.0f;
+            if (targetLift > maxLift) targetLift = maxLift;
+        }
+
+        if (fabsf(targetLift - avoid->animToDeg) > 0.05f) {
+            avoid->animFromDeg = avoid->currentLiftDeg;
+            avoid->animToDeg = targetLift;
+            avoid->animActive = 1;
+            avoid->animElapsedS = 0.0f;
+        }
+        if (avoid->animActive) {
+            avoid->animElapsedS += (dtSec > 0.0f ? dtSec : 0.0f);
+            if (avoid->animElapsedS >= OVERLAY_DEPTH_ANIM_S) {
+                avoid->animActive = 0;
+                avoid->currentLiftDeg = avoid->animToDeg;
+            }
+            else {
+                float u = 1.0f - (avoid->animElapsedS / OVERLAY_DEPTH_ANIM_S);
+                float ease = 1.0f - u * u * u;
+                avoid->currentLiftDeg = avoid->animFromDeg
+                        + (avoid->animToDeg - avoid->animFromDeg) * ease;
+            }
+        }
+        liftDeg = avoid->currentLiftDeg;
+    }
+
+    float effBotElev = baseBotElev + liftDeg;
+    if (effBotElev > maxBotElev) {
+        effBotElev = maxBotElev;
+    }
+    float vBot = clampf((screenTopElev - effBotElev) / vFov, 0.05f, 1.0f);
+    float vTop = clampf(vBot - (boxH / vFov), 0.0f, vBot - 0.02f);
+
+    if (outVTopFrac != NULL) *outVTopFrac = vTop;
+    if (outVBotFrac != NULL) *outVBotFrac = vBot;
+    if (outEffectivePosDeg != NULL) *outEffectivePosDeg = effBotElev - screenBotElev;
 }

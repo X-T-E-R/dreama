@@ -154,11 +154,24 @@ static int danmakuStepInitGl(XrCtx* ctx) {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
 
         dm->glInitStage = 1;
+        LOGEV("depth3d: danmaku GL stage 0->1 (program + VAO/VBOs ready)");
         return 0;
     }
 
     if (dm->glInitStage == 1) {
-        // Stage 1: 2048x2048 premultiplied GL_RGBA8 atlas (16 MB VRAM) + FBO + GPU clear
+        // Stage 1: 2048x2048 premultiplied GL_RGBA8 atlas (16 MB VRAM) + FBO + GPU clear.
+        // Explicitly save/restore GL active texture, texture binding, FBO, and viewport so
+        // callers never observe mutated state after lazy init runs mid-session.
+        GLint prevViewport[4] = { 0, 0, 0, 0 };
+        GLint prevActiveTex = GL_TEXTURE0;
+        GLint prevFbo = 0;
+        GLint prevTex0 = 0;
+        glGetIntegerv(GL_VIEWPORT, prevViewport);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+
         while (glGetError() != GL_NO_ERROR) {
             // Drain any unrelated prior error before checking atlas texture allocation
         }
@@ -172,6 +185,10 @@ static int danmakuStepInitGl(XrCtx* ctx) {
                      GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         GLenum err = glGetError();
         if (dm->atlasTex == 0 || err != GL_NO_ERROR) {
+            glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex0);
+            glActiveTexture((GLenum)prevActiveTex);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
             latchDanmakuGlFailed(ctx, "atlas texture allocation");
             return 0;
         }
@@ -183,9 +200,14 @@ static int danmakuStepInitGl(XrCtx* ctx) {
         glViewport(0, 0, DANMAKU_ATLAS_W, DANMAKU_ATLAS_H);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+        glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex0);
+        glActiveTexture((GLenum)prevActiveTex);
 
         dm->glInitStage = 2;
+        LOGEV("depth3d: danmaku GL stage 1->2 (atlas %dx%d RGBA8 ready)", DANMAKU_ATLAS_W, DANMAKU_ATLAS_H);
         return 0;
     }
 
@@ -199,6 +221,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
             return 0;
         }
         dm->glInitStage = 3;
+        LOGEV("depth3d: danmaku GL stage 2->3 (left eye swapchain ready)");
         return 0;
     }
 
@@ -219,7 +242,7 @@ static int danmakuStepInitGl(XrCtx* ctx) {
     danmakuSlotTableClear(&dm->pipe.slotTable);
     dm->glInitStage = 4;
     dm->glReady = 1;
-    LOGEV("depth3d: danmaku GPU atlas (%dx%d RGBA8) and eye swapchains (%dx%d x2) ready (4-stage lazy init)",
+    LOGEV("depth3d: danmaku GL stage 3->4 (GPU atlas %dx%d RGBA8 and eye swapchains %dx%d x2 ready)",
           DANMAKU_ATLAS_W, DANMAKU_ATLAS_H, DANMAKU_TEX_W, DANMAKU_TEX_H);
     return 1;
 }
@@ -309,13 +332,18 @@ static int drainAtlasUploads(DanmakuState* dm, DanmakuUploadSlotEvent* events, i
 
         if (wantClear) {
             didClear = 1;
+            GLint prevViewport[4] = { 0, 0, 0, 0 };
+            GLint prevFbo = 0;
+            glGetIntegerv(GL_VIEWPORT, prevViewport);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
             glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                    dm->atlasTex, 0);
             glViewport(0, 0, DANMAKU_ATLAS_W, DANMAKU_ATLAS_H);
             glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
             if (eventCount < maxEvents) {
                 events[eventCount].isClear = 1;
                 events[eventCount].slotIndex = -1;

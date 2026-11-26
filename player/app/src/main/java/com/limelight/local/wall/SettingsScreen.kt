@@ -69,6 +69,8 @@ import com.limelight.local.stream.StreamResolution
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.UserFacingError
 import com.limelight.local.stream.VrEnvironmentPreset
+import com.limelight.local.subtitle.SubtitleBackgroundMode
+import com.limelight.local.subtitle.SubtitleDefaultLang
 import com.limelight.preferences.PreferenceConfiguration
 
 private enum class SettingsCategory(
@@ -781,6 +783,26 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     }
+                    item("sub-lang") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_sub_lang_title),
+                            sub = stringResource(R.string.settings_sub_lang_sub),
+                            vertical = true,
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    SubtitleDefaultLang.SYSTEM to stringResource(R.string.settings_sub_lang_system),
+                                    SubtitleDefaultLang.ZH_HANS to stringResource(R.string.settings_sub_lang_zh_hans),
+                                    SubtitleDefaultLang.ZH_HANT to stringResource(R.string.settings_sub_lang_zh_hant),
+                                    SubtitleDefaultLang.EN to stringResource(R.string.settings_sub_lang_en),
+                                    SubtitleDefaultLang.JA to stringResource(R.string.settings_sub_lang_ja),
+                                    SubtitleDefaultLang.OFF to stringResource(R.string.settings_sub_lang_off),
+                                ),
+                                selected = paletteGlobal.subtitleDefaultLang,
+                                onSelect = { lang -> updatePalette { it.copy(subtitleDefaultLang = lang) } },
+                            )
+                        }
+                    }
                     item("sub-size") {
                         SettingRow(
                             title = stringResource(R.string.settings_sub_size_title),
@@ -795,6 +817,135 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 selected = paletteGlobal.subtitleTextSize,
                                 onSelect = { sz -> updatePalette { it.copy(subtitleTextSize = sz) } },
                             )
+                        }
+                    }
+                    item("sub-pos") {
+                        val posTenths = Math.round(paletteGlobal.subtitlePosDeg * 10f)
+                        val posLabel = if (posTenths % 10 == 0) {
+                            "${posTenths / 10}°"
+                        } else {
+                            String.format(java.util.Locale.US, "%.1f°", posTenths / 10f)
+                        }
+                        SettingRow(
+                            title = stringResource(R.string.settings_sub_pos_title),
+                            sub = stringResource(R.string.settings_sub_pos_sub),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                RoundButton(
+                                    WallIcons.Minus,
+                                    onClick = {
+                                        updatePalette {
+                                            it.copy(subtitlePosDeg = (it.subtitlePosDeg - 0.5f).coerceIn(1.0f, 12.0f))
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = paletteGlobal.subtitlePosDeg > 1.05f,
+                                )
+                                Text(
+                                    posLabel,
+                                    style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                    modifier = Modifier.width(88.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                                RoundButton(
+                                    WallIcons.Plus,
+                                    onClick = {
+                                        updatePalette {
+                                            it.copy(subtitlePosDeg = (it.subtitlePosDeg + 0.5f).coerceIn(1.0f, 12.0f))
+                                        }
+                                    },
+                                    filled = true,
+                                    enabled = paletteGlobal.subtitlePosDeg < 11.95f,
+                                )
+                            }
+                        }
+                    }
+                    item("sub-bg") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_sub_bg_title),
+                            sub = stringResource(R.string.settings_sub_bg_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    SubtitleBackgroundMode.NONE to stringResource(R.string.vr_palette_sub_bg_none),
+                                    SubtitleBackgroundMode.SEMI_TRANSPARENT to stringResource(R.string.vr_palette_sub_bg_semi),
+                                ),
+                                selected = paletteGlobal.subtitleBackground,
+                                onSelect = { bg -> updatePalette { it.copy(subtitleBackground = bg) } },
+                            )
+                        }
+                    }
+                    item("sub-curve") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_sub_curve_title),
+                            sub = stringResource(R.string.settings_sub_curve_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DanmakuCurvatureMode.FOLLOW_SCREEN to stringResource(R.string.settings_danmaku_curve_follow),
+                                    DanmakuCurvatureMode.FLAT to stringResource(R.string.settings_danmaku_curve_flat),
+                                    DanmakuCurvatureMode.CUSTOM to stringResource(R.string.settings_danmaku_curve_custom),
+                                ),
+                                selected = paletteGlobal.subtitleCurvatureMode,
+                                onSelect = { mode -> updatePalette { it.copy(subtitleCurvatureMode = mode) } },
+                            )
+                        }
+                    }
+                    if (paletteGlobal.subtitleCurvatureMode == DanmakuCurvatureMode.CUSTOM) {
+                        item("sub-curve-custom") {
+                            val customCurve = paletteGlobal.subtitleCustomCurvaturePct
+                            val customLabel = if (customCurve <= 0) {
+                                stringResource(R.string.settings_curved_flat_label)
+                            } else {
+                                stringResource(R.string.settings_curved_percent, customCurve)
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_sub_curve_custom_title),
+                                sub = stringResource(R.string.settings_sub_curve_custom_sub),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    RoundButton(
+                                        WallIcons.Minus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.copy(
+                                                    subtitleCustomCurvaturePct = ScreenReadout.quantizeCurvature(
+                                                        it.subtitleCustomCurvaturePct - ScreenReadout.CURVATURE_STEP,
+                                                    ),
+                                                )
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = customCurve > 0,
+                                    )
+                                    Text(
+                                        customLabel,
+                                        style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                        modifier = Modifier.width(104.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    RoundButton(
+                                        WallIcons.Plus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.copy(
+                                                    subtitleCustomCurvaturePct = ScreenReadout.quantizeCurvature(
+                                                        it.subtitleCustomCurvaturePct + ScreenReadout.CURVATURE_STEP,
+                                                    ),
+                                                )
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = customCurve < 100,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
