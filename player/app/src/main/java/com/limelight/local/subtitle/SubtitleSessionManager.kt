@@ -117,6 +117,7 @@ class SubtitleSessionManager @JvmOverloads constructor(
     private val itemGen = AtomicLong(0L)
 
     private var rasterizer: SubtitleRasterizer? = null
+    private var lastContentHeightFrac: Float = 0.38f
     private val controller = SubtitleTimelineController { SystemClock.elapsedRealtime() }
 
     private val externalSpecs = LinkedHashMap<String, ExternalSubtitleSpec>()
@@ -161,6 +162,7 @@ class SubtitleSessionManager @JvmOverloads constructor(
                 xr.setSubtitleState(
                     false, 0, s.posDeg, s.curvatureMode.nativeCode, s.customCurvaturePct.toFloat(),
                     s.floatAuto, s.floatAutoOffsetSteps, s.floatFixedSteps, false,
+                    s.position.nativeCode, false, lastContentHeightFrac, false,
                 )
             }
         }
@@ -352,10 +354,12 @@ class SubtitleSessionManager @JvmOverloads constructor(
         offsetMs: Long,
         screenFovDeg: Float,
         videoAspectRatio: Float = 16.0f / 9.0f,
+        actualScreenFovDeg: Float = screenFovDeg,
+        screenDistM: Float = 3.0f,
     ) {
         val settings = SubtitleSettings.fromGlobalPalette(global, offsetMs)
         post {
-            controller.updateScreenContext(screenFovDeg, videoAspectRatio)
+            controller.updateScreenContext(screenFovDeg, videoAspectRatio, actualScreenFovDeg, screenDistM)
             controller.updateSettings(settings)
             if (!glUnavailable.get()) {
                 evaluateAndPushOnWorker(forceUpload = false)
@@ -508,10 +512,23 @@ class SubtitleSessionManager @JvmOverloads constructor(
         if (cmd.visible && cmd.needsTextureUpload) {
             val r = rasterizer ?: SubtitleRasterizer().also { rasterizer = it }
             val buf = if (cmd.isBitmap && cmd.bitmaps.isNotEmpty()) {
-                r.rasterizeBitmaps(cmd.bitmaps, cmd.settings, cmd.videoAspectRatio)
+                r.rasterizeBitmaps(
+                    cmd.bitmaps,
+                    cmd.settings,
+                    cmd.videoAspectRatio,
+                    cmd.actualScreenFovDeg,
+                    controller.screenFovDeg,
+                )
             } else {
-                r.rasterizeText(cmd.lines, cmd.settings, controller.screenFovDeg)
+                r.rasterizeText(
+                    cmd.lines,
+                    cmd.settings,
+                    controller.screenFovDeg,
+                    cmd.actualScreenFovDeg,
+                    cmd.authoredTopAligned,
+                )
             }
+            lastContentHeightFrac = r.lastContentHeightFrac
             xr.postSubtitle(buf, cmd.cueId)
         }
         val s = cmd.settings
@@ -525,6 +542,10 @@ class SubtitleSessionManager @JvmOverloads constructor(
             s.floatAutoOffsetSteps,
             s.floatFixedSteps,
             cmd.animateDepth,
+            s.position.nativeCode,
+            cmd.trackActive,
+            lastContentHeightFrac,
+            cmd.authoredTopAligned,
         )
     }
 

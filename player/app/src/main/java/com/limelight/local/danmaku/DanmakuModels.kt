@@ -704,6 +704,7 @@ object DanmakuDepthMath {
         screenPitchDeg: Float? = null,
         screenBotWorldElevDeg: Float? = null,
         screenDistM: Float = 3.0f,
+        belowTopOffsetDeg: Float = 0.0f,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(12.0f, 110.0f)
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
@@ -817,6 +818,9 @@ object DanmakuDepthMath {
             )
         }
 
+        val belowOffset = max(0.0f, belowTopOffsetDeg)
+        val belowAnchor = picBot - belowOffset
+
         fun resolveBelow(reqOvh: Float, reqGap: Float, reqR: Int, initialMask: Int): DanmakuZoneLayout {
             var mask = initialMask
             val reqW = sFov + 2.0f * (reqOvh.coerceIn(STRIP_MIN_OVERHANG_DEG, CROSS_MAX_OVERHANG_DEG) * stripScale)
@@ -825,9 +829,9 @@ object DanmakuDepthMath {
                 mask = mask or if (stripRoomCapped) XrShared.DANMAKU_CLAMP_ROOM_WIDTH
                 else if (!canCurve) XrShared.DANMAKU_CLAMP_NO_CYL else 0
             }
-            val (r, g, clamped) = fitStrip(picBot - minBotRel, reqGap, reqR)
+            val (r, g, clamped) = fitStrip(belowAnchor - minBotRel, reqGap, reqR)
             if (clamped) mask = mask or XrShared.DANMAKU_CLAMP_BOT_LIMIT
-            val top = picBot - g
+            val top = belowAnchor - g
             val bot = top - stripHeightDeg(r, fDeg) * stripScale
             val e = (w - sFov) * 0.5f
             return finalizeZone(
@@ -880,7 +884,7 @@ object DanmakuDepthMath {
             DanmakuPosition.ABOVE -> {
                 val minNeeded = (stripHeightDeg(1, fDeg) + STRIP_MIN_GAP_DEG) * stripScale
                 val availAbove = maxTopRel - picTop
-                val availBelow = picBot - minBotRel
+                val availBelow = belowAnchor - minBotRel
                 if (availAbove < minNeeded - 1e-3f && availBelow >= minNeeded - 1e-3f) {
                     val fbMask = clampMask or XrShared.DANMAKU_CLAMP_FALLBACK_BELOW or XrShared.DANMAKU_CLAMP_TOP_LIMIT
                     resolveBelow(requestedOverhangDeg, DanmakuSettings.DEFAULT_STRIP_GAP_DEG, requestedRows, fbMask)
@@ -890,7 +894,7 @@ object DanmakuDepthMath {
             }
             DanmakuPosition.BELOW -> {
                 val minNeeded = (stripHeightDeg(1, fDeg) + STRIP_MIN_GAP_DEG) * stripScale
-                val availBelow = picBot - minBotRel
+                val availBelow = belowAnchor - minBotRel
                 val availAbove = maxTopRel - picTop
                 if (availBelow < minNeeded - 1e-3f && availAbove >= minNeeded - 1e-3f) {
                     val fbMask = clampMask or XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE or XrShared.DANMAKU_CLAMP_BOT_LIMIT

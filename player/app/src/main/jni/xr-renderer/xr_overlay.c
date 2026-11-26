@@ -1303,13 +1303,16 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
     }
     else if (pos == DANMAKU_POS_ABOVE) {
         // A5 + C4: Strip NEVER overlaps picture (min gap = 1 deg * stripScale): reduce rows first,
-        // then fall back to BELOW if 1 row + min gap fits; if neither fits, 1 row on ABOVE.
+        // then fall back to BELOW if 1 row + min gap fits (respecting below-screen subtitle reserve);
+        // if neither fits, 1 row on ABOVE.
+        float belowOffset = cfg->belowTopOffsetDeg > 0.0f ? cfg->belowTopOffsetDeg : 0.0f;
+        float belowAnchor = picBot - belowOffset;
         float minNeeded = (stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG) * stripScale;
         float availAbove = maxTopRel - picTop;
-        float availBelow = picBot - minBotRel;
+        float availBelow = belowAnchor - minBotRel;
         if (availAbove < minNeeded - 1e-3f && availBelow >= minNeeded - 1e-3f) {
             out->clampMask |= DANMAKU_CLAMP_FALLBACK_BELOW | DANMAKU_CLAMP_TOP_LIMIT;
-            resolveBelowStrip(S, picBot, minBotRel, fontDeg, minStripW, maxStripW,
+            resolveBelowStrip(S, belowAnchor, minBotRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, OVERLAY_STRIP_DEFAULT_GAP_DEG,
                               cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
@@ -1320,9 +1323,12 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
         }
     }
     else {
-        // DANMAKU_POS_BELOW: min gap = 1 deg * stripScale; reduce rows first, then fall back to ABOVE.
+        // DANMAKU_POS_BELOW: stacks below any active below-screen subtitles (`belowTopOffsetDeg`);
+        // min gap = 1 deg * stripScale; reduce rows first, then fall back to ABOVE.
+        float belowOffset = cfg->belowTopOffsetDeg > 0.0f ? cfg->belowTopOffsetDeg : 0.0f;
+        float belowAnchor = picBot - belowOffset;
         float minNeeded = (stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG) * stripScale;
-        float availBelow = picBot - minBotRel;
+        float availBelow = belowAnchor - minBotRel;
         float availAbove = maxTopRel - picTop;
         if (availBelow < minNeeded - 1e-3f && availAbove >= minNeeded - 1e-3f) {
             out->clampMask |= DANMAKU_CLAMP_FALLBACK_ABOVE | DANMAKU_CLAMP_BOT_LIMIT;
@@ -1331,7 +1337,7 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
                               cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
         else {
-            resolveBelowStrip(S, picBot, minBotRel, fontDeg, minStripW, maxStripW,
+            resolveBelowStrip(S, belowAnchor, minBotRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, cfg->requestedGapDeg,
                               cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
@@ -1668,18 +1674,18 @@ float overlayStepBackingAlpha(float currentAlpha, float targetAlpha, float dtSec
     return cur + (diff > 0.0f ? maxDelta : -maxDelta);
 }
 
-float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
-                                         float zoneBotElevDeg, float screenFovDeg,
-                                         float screenVFovDeg, float screenCenterElevDeg) {
-    (void)screenCenterElevDeg;
-    if (!danmakuActive || effectivePos != DANMAKU_POS_BELOW || screenVFovDeg <= 1.0f) {
+static float computeControlBarYieldInternal(int danmakuBelowActive, float zoneBotElevDeg,
+                                            int subtitleBelowActive, float subtitleBotElevDeg,
+                                            float minBotFloorDeg,
+                                            float screenFovDeg, float screenVFovDeg) {
+    if ((!danmakuBelowActive && !subtitleBelowActive) || screenVFovDeg <= 1.0f) {
         return 0.0f;
     }
     float S = clampf(screenFovDeg, SCREEN_DIST_FOV_MIN_DEG, SCREEN_DIST_FOV_MAX_DEG);
     float V = clampf(screenVFovDeg, 1.0f, 170.0f);
     // S6: Convert in tangent space matching addTransportLayer / screenCurvedStripYielded
     // (screenHeight = 2*D*tan(V/2), screenWidth = 2*D*tan(S/2), y_bar = (normalTopFrac - yieldV)*H)
-    // so the actual angular gap between zone bottom and bar top stays 1.3 deg across all FOVs.
+    // so the actual angular gap between lowest below-screen overlay and bar top stays exact across all FOVs.
     float tanHalfV = tanf(degToRad(V * 0.5f));
     float twoTanHalfV = 2.0f * tanHalfV;
     if (twoTanHalfV <= 1e-5f) {
@@ -1691,10 +1697,23 @@ float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
             * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspectWOverH;
     float normalTopFrac = -0.5f + marginFracH + barHFracH;
 
-    // §6.13: bar top sits 1.3 deg below BELOW zone bottom, clamped so bar bottom >= -30 deg
-    float desiredTopElev = clampf(zoneBotElevDeg - OVERLAY_BAR_YIELD_GAP_DEG, -85.0f, 85.0f);
+    // Pick lowest (most negative) bottom edge among active below-screen subtitles & BELOW danmaku.
+    float lowestBotElev = 0.0f;
+    float gapDeg = OVERLAY_BAR_YIELD_GAP_DEG;
+    if (danmakuBelowActive && subtitleBelowActive) {
+        lowestBotElev = zoneBotElevDeg < subtitleBotElevDeg ? zoneBotElevDeg : subtitleBotElevDeg;
+    }
+    else if (danmakuBelowActive) {
+        lowestBotElev = zoneBotElevDeg;
+    }
+    else {
+        lowestBotElev = subtitleBotElevDeg;
+        gapDeg = 0.8f;
+    }
+
+    float desiredTopElev = clampf(lowestBotElev - gapDeg, -85.0f, 85.0f);
     float desiredTopFrac = tanf(degToRad(desiredTopElev)) / twoTanHalfV;
-    float minBotFrac = tanf(degToRad(OVERLAY_BAR_YIELD_MIN_BOT_DEG)) / twoTanHalfV;
+    float minBotFrac = tanf(degToRad(minBotFloorDeg)) / twoTanHalfV;
     float minTopFrac = minBotFrac + barHFracH;
     if (desiredTopFrac < minTopFrac) {
         desiredTopFrac = minTopFrac;
@@ -1704,6 +1723,35 @@ float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
         return 0.0f;
     }
     return screenClampTransportYieldVFrac(yieldV);
+}
+
+float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
+                                         float zoneBotElevDeg, float screenFovDeg,
+                                         float screenVFovDeg, float screenCenterElevDeg) {
+    (void)screenCenterElevDeg;
+    int dmBelow = (danmakuActive && effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
+    return computeControlBarYieldInternal(dmBelow, zoneBotElevDeg,
+                                          0, 0.0f,
+                                          OVERLAY_BAR_YIELD_MIN_BOT_DEG,
+                                          screenFovDeg, screenVFovDeg);
+}
+
+float overlayComputeControlBarYieldVFracWithSubtitle(int danmakuActive, int effectivePos,
+                                                     float zoneBotElevDeg,
+                                                     int subtitleBelowActive,
+                                                     float subtitleBotElevDeg,
+                                                     float screenFovDeg,
+                                                     float screenVFovDeg,
+                                                     float screenCenterElevDeg) {
+    (void)screenCenterElevDeg;
+    int dmBelow = (danmakuActive && effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
+    float floorDeg = subtitleBelowActive
+            ? OVERLAY_BAR_YIELD_WITH_SUB_MIN_BOT_DEG
+            : OVERLAY_BAR_YIELD_MIN_BOT_DEG;
+    return computeControlBarYieldInternal(dmBelow, zoneBotElevDeg,
+                                          subtitleBelowActive ? 1 : 0, subtitleBotElevDeg,
+                                          floorDeg,
+                                          screenFovDeg, screenVFovDeg);
 }
 
 float overlayComputeToastDropDeg(int danmakuActive, int effectivePos,
@@ -2772,8 +2820,14 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
         if (avoid->floorClamped && naturalBotElev < SUBTITLE_MIN_ELEV_DEG) {
             targetFloorLift = SUBTITLE_MIN_ELEV_DEG - naturalBotElev;
         }
-        if (posDeg + targetFloorLift > maxEffPos) {
-            targetFloorLift = maxEffPos - posDeg;
+        // Regression fix: never let the -16 deg comfort floor hoist inside-screen subtitles
+        // into the middle of a lowered screen (cap floor lift to the lower 25% of vFov).
+        float maxFloorEffPos = vFov * 0.25f;
+        if (maxFloorEffPos > maxEffPos) {
+            maxFloorEffPos = maxEffPos;
+        }
+        if (posDeg + targetFloorLift > maxFloorEffPos) {
+            targetFloorLift = maxFloorEffPos - posDeg;
             if (targetFloorLift < 0.0f) targetFloorLift = 0.0f;
         }
 
@@ -2887,4 +2941,198 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
     if (outVTopFrac != NULL) *outVTopFrac = vTop;
     if (outVBotFrac != NULL) *outVBotFrac = vBot;
     if (outEffectivePosDeg != NULL) *outEffectivePosDeg = effBotElev - screenBotElev;
+}
+
+void overlayComputeSubtitleScreenContext(XrPosef screenPose, int headLocked, int roomOn,
+                                         Vec3 headPos, float screenWidth, float aspect,
+                                         float screenRadius, int screenCurved,
+                                         float placedDistM,
+                                         float* outDistM, float* outCurFovDeg,
+                                         float* outVFovDeg, float* outCenterElevDeg,
+                                         float* outPitchDeg) {
+    (void)headPos;
+    // Regression fix for centre-of-screen subtitles:
+    // 1. In head-locked mode (viewSpace), screenPose is already head-relative, so NEVER
+    //    subtract localSpace headPos from it (which created a bogus negative elevation).
+    // 2. In world-locked mode, use canonical placement origin (0, 0, 0) matching danmakuRenderEyes
+    //    so standing/sitting taller never shifts screenCenterElevDeg negative and hoists subtitles.
+    // 3. Use exact overlayVerticalFovDeg instead of linear curFov * aspect.
+    float effAspect = aspect > 0.1f ? aspect : (9.0f / 16.0f);
+    float dist = placedDistM >= 0.25f ? placedDistM : screenPlacedDistanceFromOrigin(screenPose);
+    float curFov = screenFovFromPlacement(screenWidth, dist, screenRadius, screenCurved);
+    float vFov = overlayVerticalFovDeg(curFov, effAspect);
+    float centerElev = 0.0f;
+    float pitchDeg = 0.0f;
+    if (!(headLocked && !roomOn)) {
+        float sx = screenPose.position.x;
+        float sy = screenPose.position.y;
+        float sz = screenPose.position.z;
+        float horiz = sqrtf(sx * sx + sz * sz);
+        if (horiz > 1e-4f || fabsf(sy) > 1e-4f) {
+            centerElev = atan2f(sy, horiz) * (180.0f / (float)M_PI);
+        }
+        pitchDeg = screenPosePitch(screenPose.orientation) * (180.0f / (float)M_PI);
+    }
+    if (outDistM != NULL) *outDistM = dist;
+    if (outCurFovDeg != NULL) *outCurFovDeg = curFov;
+    if (outVFovDeg != NULL) *outVFovDeg = vFov;
+    if (outCenterElevDeg != NULL) *outCenterElevDeg = centerElev;
+    if (outPitchDeg != NULL) *outPitchDeg = pitchDeg;
+}
+
+void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* cfg,
+                                          OverlaySubtitlePlacementLayout* out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (cfg == NULL || cfg->posMode != SUBTITLE_POS_BELOW) {
+        return;
+    }
+    float S = clampf(cfg->screenFovDeg > 1.0f ? cfg->screenFovDeg : 50.0f,
+                     SCREEN_DIST_FOV_MIN_DEG, SCREEN_DIST_FOV_MAX_DEG);
+    float V = clampf(cfg->screenVFovDeg > 1.0f ? cfg->screenVFovDeg : 28.125f, 1.0f, 170.0f);
+    float elev = clampf(cfg->screenCenterElevDeg, -85.0f, 85.0f);
+    float pitch = clampf(cfg->screenPitchDeg, -85.0f, 85.0f);
+    float d = cfg->screenDistM > 0.25f ? cfg->screenDistM : SCREEN_DIST_DEFAULT_M;
+
+    float picTop = V * 0.5f;
+    float picBot = -V * 0.5f;
+    float stripScale = overlayStripDistanceScale(d);
+    // Exact 0.6 deg gap at 3 m; scales cleanly with distance push while staying >= 0.25 deg
+    float gapDeg = OVERLAY_SUBTITLE_BELOW_GAP_DEG * stripScale;
+    if (gapDeg < 0.25f) {
+        gapDeg = 0.25f;
+    }
+    // Panel width equals screen width (S deg), aspect 1440:400 -> exact panel angular height
+    float panelH = overlayVerticalFovDeg(S, (float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
+    float contentFrac = clampf(cfg->contentHeightFrac > 0.01f ? cfg->contentHeightFrac : 0.38f,
+                               0.12f, 1.0f);
+    float contentH = panelH * contentFrac;
+
+    // World elevation limit -50 deg mapped onto the screen's own tilted plane (exact A6 math)
+    float minBotRel = computeScreenPlaneRelLimitDeg(elev, pitch,
+                                                    OVERLAY_SUBTITLE_BELOW_MIN_BOT, 0);
+    float availBelow = picBot - minBotRel;
+
+    out->gapDeg = gapDeg;
+    out->panelHeightDeg = panelH;
+    out->contentHeightFrac = contentFrac;
+    out->contentHeightDeg = contentH;
+
+    if (availBelow >= gapDeg + contentH - 1e-3f) {
+        out->placedBelow = 1;
+        out->fallbackAbove = 0;
+        out->aboveDanmakuAnchored = 0;
+        out->contentTopElevDeg = picBot - gapDeg;
+        out->contentBotElevDeg = out->contentTopElevDeg - contentH;
+        out->topElevDeg = out->contentTopElevDeg;
+        out->botElevDeg = out->topElevDeg - panelH;
+        out->belowReserveDeg = cfg->active ? (gapDeg + contentH) : 0.0f;
+    }
+    else {
+        // No room below (-50 deg world limit) -> subtitles move ABOVE the screen
+        // (and above the ABOVE danmaku strip if present).
+        out->placedBelow = 0;
+        out->fallbackAbove = 1;
+        out->aboveDanmakuAnchored = cfg->aboveDanmakuActive ? 1 : 0;
+        float anchorBot = cfg->aboveDanmakuActive
+                ? (cfg->aboveDanmakuTopElevDeg + gapDeg)
+                : (picTop + gapDeg);
+        out->contentBotElevDeg = anchorBot;
+        out->contentTopElevDeg = anchorBot + contentH;
+        // Text in 1440x400 sheet is top-aligned (occupies [0..contentH] from top edge), so
+        // anchoring panel top at contentTopElevDeg places the visible text bottom at exact anchorBot!
+        out->topElevDeg = out->contentTopElevDeg;
+        out->botElevDeg = out->topElevDeg - panelH;
+        out->belowReserveDeg = 0.0f;
+    }
+}
+
+int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
+                                       float screenRadius, int screenCurved, int cylinderSupported,
+                                       int roomOn, float screenDistM,
+                                       const OverlaySubtitlePlacementLayout* lay,
+                                       OverlaySurfaceGeom* out) {
+    if (out == NULL || lay == NULL || screenWidth <= 1e-4f || screenHeight <= 1e-4f) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    float d = screenDistM > 0.25f ? screenDistM : SCREEN_DIST_DEFAULT_M;
+
+    float drawnW = screenWidth;
+    float drawnH = screenHeight;
+    if (screenCurved && screenRadius > 1e-4f) {
+        float fit = cylinderFit(screenWidth, screenRadius);
+        drawnW = screenWidth * fit;
+        drawnH = screenHeight * fit;
+    }
+    float panelH = drawnW * ((float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
+    if (panelH <= 1e-4f) {
+        return 0;
+    }
+
+    // Anchor panel in screenPose's exact plane off the actual drawn edge (-drawnH/2 or +drawnH/2)
+    // so both flat AND curved screens keep an exact 0.6 deg gap with zero overlap or drift.
+    float gapRad = degToRad(clampf(lay->gapDeg, 0.05f, 15.0f));
+    float contentFrac = clampf(lay->contentHeightFrac > 0.01f ? lay->contentHeightFrac : 0.38f,
+                               0.12f, 1.0f);
+    float yTopLocal;
+    if (lay->placedBelow) {
+        float botEdgeRad = atanf(-(drawnH * 0.5f) / d);
+        float topRad = clampf(botEdgeRad - gapRad, degToRad(-82.0f), degToRad(82.0f));
+        yTopLocal = d * tanf(topRad);
+    }
+    else if (lay->fallbackAbove) {
+        float yContentBotLocal;
+        if (lay->aboveDanmakuAnchored) {
+            float botRad = degToRad(clampf(lay->contentBotElevDeg, -80.0f, 80.0f));
+            yContentBotLocal = d * tanf(botRad);
+        }
+        else {
+            float topEdgeRad = atanf((drawnH * 0.5f) / d);
+            float botRad = clampf(topEdgeRad + gapRad, degToRad(-80.0f), degToRad(80.0f));
+            yContentBotLocal = d * tanf(botRad);
+        }
+        yTopLocal = yContentBotLocal + panelH * contentFrac;
+    }
+    else {
+        float topRad = degToRad(clampf(lay->topElevDeg, -82.0f, 82.0f));
+        yTopLocal = d * tanf(topRad);
+    }
+    float yCenterLocal = yTopLocal - panelH * 0.5f;
+
+    int followCoaxial = (cylinderSupported && !roomOn && screenCurved && screenRadius > 1e-4f) ? 1 : 0;
+    if (followCoaxial) {
+        float angle = cylinderAngle(screenWidth, screenRadius);
+        // Zero extra pop-out: stay strictly at the screen plane depth (tiny proud avoids z-fighting)
+        float r = screenRadius - OVERLAY_PROUD_M;
+        if (r < 0.05f) {
+            r = 0.05f;
+        }
+        float scale = r / screenRadius;
+        float scaledH = panelH * scale;
+        float scaledY = yCenterLocal * scale;
+        float arcW = r * angle;
+        if (scaledH <= 1e-4f || arcW <= 1e-4f) {
+            return 0;
+        }
+        Vec3 axisLocal = { 0.0f, scaledY, screenRadius };
+        out->useCylinder = 1;
+        out->axisPose = localOffset(screenPose, axisLocal);
+        out->radius = r;
+        out->centralAngle = angle;
+        out->aspectRatio = arcW / scaledH;
+        return 1;
+    }
+
+    // Flat quad in screenPose's exact orientation (follows tilt/pitch/yaw/roll/distance)
+    // at screen plane depth (zero extra pop-out), width == drawnW (screen width).
+    Vec3 quadLocal = { 0.0f, yCenterLocal, OVERLAY_PROUD_M };
+    out->useCylinder = 0;
+    out->quadPose = localOffset(screenPose, quadLocal);
+    out->quadWidth = drawnW;
+    out->quadHeight = panelH;
+    out->aspectRatio = drawnW / panelH;
+    return 1;
 }

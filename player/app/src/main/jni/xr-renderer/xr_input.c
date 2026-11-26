@@ -960,6 +960,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->poseDirty = ps.poseDirty;
     }
     if (cmd.hasSubtitleState && ctx->localMedia) {
+        int prevMode = ctx->subtitlePosMode;
         ctx->subtitleVisible = cmd.subtitleVisible ? 1 : 0;
         ctx->subtitleCueId = cmd.subtitleCueId;
         ctx->subtitlePosDeg = cmd.subtitlePosDeg;
@@ -968,6 +969,15 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->subtitleFloatAuto = cmd.subtitleFloatAuto ? 1 : 0;
         ctx->subtitleFloatAutoOffset = cmd.subtitleFloatAutoOffset;
         ctx->subtitleFloatFixedSteps = cmd.subtitleFloatFixedSteps;
+        ctx->subtitlePosMode = cmd.subtitlePosMode;
+        ctx->subtitleTrackActive = cmd.subtitleTrackActive ? 1 : 0;
+        if (cmd.subtitleContentFrac > 0.01f) {
+            ctx->subtitleContentFrac = cmd.subtitleContentFrac;
+        }
+        ctx->subtitleAuthoredTop = cmd.subtitleAuthoredTop ? 1 : 0;
+        if (prevMode != ctx->subtitlePosMode) {
+            subtitleAvoidanceReset(&ctx->subtitleAvoid);
+        }
         if (cmd.subtitleAnimateDepth) {
             ctx->subtitleDepthAnimFlag = 1;
         }
@@ -980,6 +990,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
 // there it is the placement waiting behind the room that comes round.
 void recentreScreen(XrCtx* ctx) {
     ctx->grabMode = GRAB_NONE;
+    subtitleAvoidanceReset(&ctx->subtitleAvoid);
     if (!ctx->placementValid) {
         // Nothing placed yet, and the first frame places it ahead anyway
         LOGI("recentred before the screen was placed");

@@ -14,6 +14,7 @@ import com.limelight.local.danmaku.DanmakuZoneLayout
 import com.limelight.local.stream.DepthStrength
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
+import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.local.subtitle.SubtitleSettings
 import java.util.Locale
 import kotlin.math.abs
@@ -190,7 +191,7 @@ data class PaletteStrings(
     val rowAudio: String = "音轨",
     val rowSubSize: String = "字号",
     val rowSubScale: String = "缩放",
-    val rowSubPos: String = "位置",
+    val rowSubPos: String = "字幕位置",
     val subtitleOff: String = "关闭",
     val subtitleNoneReason: String = "这部片子没有字幕",
     val audioSingleReason: String = "只有一条音轨",
@@ -248,6 +249,9 @@ data class PaletteStrings(
     val dmBelowFallbackBanner: String = "下方空间不足，暂时放在上方",
     val dmAboveFallbackBanner: String = "上方空间不足，暂时放在下方",
     val subDepthDecoupled: String = "贴着画面 · 自动避开前景 +0.10°",
+    val subPosBelow: String = "屏幕下方",
+    val subPosInside: String = "画面内",
+    val subDepthBelowFlat: String = "贴屏（无额外出屏）",
     val toastFloatReadout: String = "漂浮感 %1\$d%% · 中层 %2\$s m · 画面 %3\$s m",
     val toastFloatReadoutInside: String = "漂浮感 %1\$d%% · 屏内上限 · 中层 %2\$s m",
     val toastFloatReadoutClose: String = "漂浮感 %1\$d%% · 屏幕太近 · 中层 %2\$s m",
@@ -289,6 +293,7 @@ data class GlobalPaletteSettings(
     val subtitleTextSize: TextSizeTier = TextSizeTier.MEDIUM,
     val subtitleBitmapScalePct: Int = 100,
     val subtitlePosDeg: Float = 2.0f,
+    val subtitlePosition: SubtitlePosition = SubtitlePosition.BELOW,
     val paletteOnRightHand: Boolean = false,
     val subtitleBackground: SubtitleBackgroundMode = SubtitleBackgroundMode.NONE,
     val subtitleCurvatureMode: DanmakuCurvatureMode = DanmakuCurvatureMode.FOLLOW_SCREEN,
@@ -1104,7 +1109,7 @@ class PaletteController(
                         if (selectedSubtitleIsBitmap) global.subtitleBitmapScalePct != DEFAULT_SUB_BITMAP_SCALE
                         else global.subtitleTextSize != TextSizeTier.MEDIUM
                     )
-                    3 -> subStyleOk && abs(global.subtitlePosDeg - DEFAULT_SUB_POS_DEG) > 0.1f
+                    3 -> subStyleOk && global.subtitlePosition != SubtitlePosition.BELOW
                     else -> false
                 }
             } else {
@@ -1512,10 +1517,14 @@ class PaletteController(
                 }
             }
             XrShared.PALETTE_TAB_SUBTITLE -> if (subtitlePage == 0) {
-                if (row == 2 && !selectedSubtitleIsBitmap) {
-                    setSubtitleTextSize(TextSizeTier.fromOrdinal(chipIdx))
-                } else {
-                    PaletteActionResult()
+                when (row) {
+                    2 -> if (!selectedSubtitleIsBitmap) {
+                        setSubtitleTextSize(TextSizeTier.fromOrdinal(chipIdx))
+                    } else {
+                        PaletteActionResult()
+                    }
+                    3 -> setSubtitlePosition(SubtitlePosition.fromOrdinal(chipIdx))
+                    else -> PaletteActionResult()
                 }
             } else {
                 if (row == 0 && !selectedSubtitleIsBitmap) {
@@ -1621,7 +1630,12 @@ class PaletteController(
                         if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
                         else setSubtitleTextSize(TextSizeTier.entries[next])
                     }
-                    3 -> stepSubtitlePos(steps)
+                    3 -> {
+                        val cur = global.subtitlePosition.ordinal
+                        val next = (cur + steps).coerceIn(0, SubtitlePosition.entries.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setSubtitlePosition(SubtitlePosition.entries[next])
+                    }
                     else -> PaletteActionResult()
                 }
             } else {
@@ -1721,10 +1735,6 @@ class PaletteController(
                         val pct = (70 + (frac * 8f).roundToInt() * 10).coerceIn(70, 150)
                         setSubtitleBitmapScale(pct)
                     } else PaletteActionResult()
-                    3 -> {
-                        val halfSteps = (frac * 22f).roundToInt().coerceIn(0, 22)
-                        setSubtitlePos(1.0f + halfSteps * 0.5f)
-                    }
                     else -> PaletteActionResult()
                 }
             } else {
@@ -1859,7 +1869,7 @@ class PaletteController(
                     }
                     2 -> if (selectedSubtitleIsBitmap) setSubtitleBitmapScale(DEFAULT_SUB_BITMAP_SCALE)
                          else setSubtitleTextSize(TextSizeTier.MEDIUM)
-                    3 -> setSubtitlePos(DEFAULT_SUB_POS_DEG)
+                    3 -> setSubtitlePosition(SubtitlePosition.BELOW)
                     else -> PaletteActionResult()
                 }
             } else {
@@ -2392,6 +2402,18 @@ class PaletteController(
         )
     }
 
+    private fun setSubtitlePosition(pos: SubtitlePosition): PaletteActionResult {
+        if (pos == global.subtitlePosition) return PaletteActionResult()
+        global = global.copy(subtitlePosition = pos)
+        return PaletteActionResult(
+            changed = true,
+            subtitleStyleChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            saveGlobalSettings = true,
+        )
+    }
+
     private fun setSubtitleBackground(bg: SubtitleBackgroundMode): PaletteActionResult {
         if (bg == global.subtitleBackground) return PaletteActionResult()
         global = global.copy(subtitleBackground = bg)
@@ -2591,6 +2613,7 @@ class PaletteController(
                 mixInt(global.subtitleTextSize.ordinal)
                 mixInt(global.subtitleBitmapScalePct)
                 mixInt((global.subtitlePosDeg * 10f).roundToInt())
+                mixInt(global.subtitlePosition.ordinal)
                 mixInt(global.subtitleBackground.ordinal)
                 mix(video.subtitleOffsetMs)
                 mixBool(global.floatAuto)
@@ -2658,7 +2681,7 @@ class PaletteController(
                 2 -> if (subtitleGlUnavailable || subtitleLoadFailed || selectedSubtitleIsUnsupported) RowControlKind.NONE
                      else if (selectedSubtitleIsBitmap) RowControlKind.SLIDER
                      else RowControlKind.CHIPS
-                3 -> RowControlKind.SLIDER
+                3 -> RowControlKind.CHIPS
                 else -> RowControlKind.NONE
             }
         } else {
@@ -2693,9 +2716,13 @@ class PaletteController(
             }
         }
         XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
-            if (row == 2 && !selectedSubtitleIsBitmap && !subtitleLoadFailed &&
-                !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
-            ) 3 else 0
+            when (row) {
+                2 -> if (!selectedSubtitleIsBitmap && !subtitleLoadFailed &&
+                    !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
+                ) 3 else 0
+                3 -> 2
+                else -> 0
+            }
         } else {
             if (row == 0 && !selectedSubtitleIsBitmap) 2 else 0
         }

@@ -78,6 +78,7 @@ import com.limelight.local.stream.UserFacingError
 import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
+import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.preferences.PreferenceConfiguration
 
 private enum class SettingsCategory(
@@ -1144,47 +1145,64 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
-                    item("sub-pos") {
-                        val posTenths = Math.round(paletteGlobal.subtitlePosDeg * 10f)
-                        val posLabel = if (posTenths % 10 == 0) {
-                            "${posTenths / 10}°"
-                        } else {
-                            String.format(java.util.Locale.US, "%.1f°", posTenths / 10f)
-                        }
+                    item("sub-pos-mode") {
                         SettingRow(
-                            title = stringResource(R.string.settings_sub_pos_title),
-                            sub = stringResource(R.string.settings_sub_pos_sub),
+                            title = stringResource(R.string.settings_sub_pos_mode_title),
+                            sub = stringResource(R.string.settings_sub_pos_mode_sub),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            SegmentedControl(
+                                options = listOf(
+                                    SubtitlePosition.BELOW to stringResource(R.string.vr_palette_sub_pos_below),
+                                    SubtitlePosition.INSIDE to stringResource(R.string.vr_palette_sub_pos_inside),
+                                ),
+                                selected = paletteGlobal.subtitlePosition,
+                                onSelect = { pos -> updatePalette { it.copy(subtitlePosition = pos) } },
+                            )
+                        }
+                    }
+                    if (paletteGlobal.subtitlePosition == SubtitlePosition.INSIDE) {
+                        item("sub-pos") {
+                            val posTenths = Math.round(paletteGlobal.subtitlePosDeg * 10f)
+                            val posLabel = if (posTenths % 10 == 0) {
+                                "${posTenths / 10}°"
+                            } else {
+                                String.format(java.util.Locale.US, "%.1f°", posTenths / 10f)
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_sub_pos_title),
+                                sub = stringResource(R.string.settings_sub_pos_sub),
                             ) {
-                                RoundButton(
-                                    WallIcons.Minus,
-                                    onClick = {
-                                        updatePalette {
-                                            it.copy(subtitlePosDeg = (it.subtitlePosDeg - 0.5f).coerceIn(1.0f, 12.0f))
-                                        }
-                                    },
-                                    filled = true,
-                                    enabled = paletteGlobal.subtitlePosDeg > 1.05f,
-                                )
-                                Text(
-                                    posLabel,
-                                    style = WallType.Label.copy(fontFeatureSettings = "tnum"),
-                                    modifier = Modifier.width(88.dp),
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                )
-                                RoundButton(
-                                    WallIcons.Plus,
-                                    onClick = {
-                                        updatePalette {
-                                            it.copy(subtitlePosDeg = (it.subtitlePosDeg + 0.5f).coerceIn(1.0f, 12.0f))
-                                        }
-                                    },
-                                    filled = true,
-                                    enabled = paletteGlobal.subtitlePosDeg < 11.95f,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    RoundButton(
+                                        WallIcons.Minus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.copy(subtitlePosDeg = (it.subtitlePosDeg - 0.5f).coerceIn(1.0f, 12.0f))
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = paletteGlobal.subtitlePosDeg > 1.05f,
+                                    )
+                                    Text(
+                                        posLabel,
+                                        style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                        modifier = Modifier.width(88.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    RoundButton(
+                                        WallIcons.Plus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.copy(subtitlePosDeg = (it.subtitlePosDeg + 0.5f).coerceIn(1.0f, 12.0f))
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = paletteGlobal.subtitlePosDeg < 11.95f,
+                                    )
+                                }
                             }
                         }
                     }

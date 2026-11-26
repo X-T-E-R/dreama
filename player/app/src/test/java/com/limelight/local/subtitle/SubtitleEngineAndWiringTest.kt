@@ -1507,11 +1507,18 @@ class SubtitleEngineAndWiringTest {
         assertEquals(SubtitleCueCategory.POSITIONED, byText["角色定位台词"]!!.category)
         assertEquals(SubtitleCueCategory.DIALOGUE, byText["第一句标准对白"]!!.category)
 
-        // F1: Non-dominant top-aligned Notes (40%) / Credits (20%) / Signs (20%) plain lines MUST be dropped!
-        assertFalse("F1: non-dominant Notes {\\an8} must be dropped", byText.containsKey("译注：东京铁塔"))
-        assertFalse("F1: non-dominant Notes 2 {\\an8} must be dropped", byText.containsKey("译注：浅草寺"))
-        assertFalse("F1: non-dominant TopCredits must be dropped", byText.containsKey("翻译：字幕组"))
-        assertFalse("F1: non-dominant Signs {\\an8} must be dropped", byText.containsKey("纯文字顶牌"))
+        // Plain non-dominant top-aligned Notes / Credits / Signs are tagged TOP_NOTE:
+        // omitted in INSIDE mode (combinedLinesAt), included & normalized in BELOW mode!
+        assertEquals(SubtitleCueCategory.TOP_NOTE, byText["译注：东京铁塔"]?.category)
+        assertEquals(SubtitleCueCategory.TOP_NOTE, byText["译注：浅草寺"]?.category)
+        assertEquals(SubtitleCueCategory.TOP_NOTE, byText["翻译：字幕组"]?.category)
+        assertEquals(SubtitleCueCategory.TOP_NOTE, byText["纯文字顶牌"]?.category)
+        val parsedIdx = SubtitleTimelineIndex(parsed)
+        val insideAt3s = parsedIdx.combinedLinesAt(3_000L).map { it.plainText }
+        assertFalse("INSIDE mode omits TOP_NOTE", insideAt3s.contains("译注：东京铁塔"))
+        assertFalse("INSIDE mode omits TOP_NOTE credits", insideAt3s.contains("翻译：字幕组"))
+        val belowAt3s = parsedIdx.combinedCueBlockAt(3_000L, includeTopNotes = true).first.map { it.plainText }
+        assertTrue("BELOW mode stacks dialogue + TOP_NOTE up to 3 lines", belowAt3s.size <= 3 && belowAt3s.isNotEmpty())
 
         // All typeset signs must be dropped!
         assertFalse(byText.containsKey("霓虹招牌"))
@@ -1520,7 +1527,7 @@ class SubtitleEngineAndWiringTest {
         assertFalse(byText.containsKey("移动片头"))
         assertFalse(byText.containsKey("滚动制作名单"))
         assertFalse(byText.containsKey("长淡入淡出标题"))
-        assertEquals(9, parsed.size)
+        assertEquals(13, parsed.size)
 
         // N2: Karaoke-heavy file (26,000 karaoke FX lines) MUST keep late dialogue!
         val karaokeAss = buildString(capacity = 2_000_000) {
@@ -2024,5 +2031,199 @@ class SubtitleEngineAndWiringTest {
                 ctx, XrShared.DMZONE_AXIS_ROWS, 58, 10, 4, XrShared.DANMAKU_POS_ABOVE, 1, 0,
             ),
         )
+    }
+
+    @Test
+    fun belowScreenPositionNormalizationBitmapCropR9LegibilityAndMigration() {
+        // 1. Authored-position normalization across ASS (\an8 / \pos / TOP_NOTE), WebVTT (line:10%),
+        //    embedded Media3 top-line cue, and Bilibili JSON.
+        val ass = """
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, Alignment
+            Style: Default,Noto Sans,48,&H00FFFFFF,2
+            Style: Notes,Noto Sans,36,&H00FFFF00,8
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,普通对话第一行
+            Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\an8}顶部对白第二行
+            Dialogue: 0,0:00:01.00,0:00:05.00,Notes,,0,0,0,,{\an8}译注：顶牌说明
+            Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\pos(640,900)}第四行应被截断
+            Dialogue: 0,0:00:06.00,0:00:09.00,Default,,0,0,0,,{\an8}纯顶部台词
+        """.trimIndent()
+        val assCues = SubtitleParsers.parseAss(ass)
+
+        var clockMs = 0L
+        val ctrl = SubtitleTimelineController { clockMs }
+        val loadGen = ctrl.beginExternalLoad("ext:ass")
+        assertTrue(ctrl.onExternalLoadSucceeded(loadGen, "ext:ass", assCues))
+        ctrl.onPlayerReady(0L, actuallyPlaying = true, speed = 1.0f)
+
+        // Default position is BELOW: dialogue + top notes all normalize to below panel, max 3 lines visible,
+        // authoredTopAligned == false even for pure {\an8} cues!
+        assertEquals(SubtitlePosition.BELOW, ctrl.settings.position)
+        ctrl.onPlaybackUpdate(2_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmdBelowStack = ctrl.evaluate()
+        assertTrue(cmdBelowStack.visible)
+        assertTrue(cmdBelowStack.trackActive)
+        assertFalse("BELOW mode normalizes authored top alignment", cmdBelowStack.authoredTopAligned)
+        assertEquals(3, cmdBelowStack.lines.size) // strictly capped at max 3 lines visible
+        assertTrue(cmdBelowStack.lines.any { it.plainText.contains("普通对话第一行") })
+        assertTrue(cmdBelowStack.lines.any { it.plainText.contains("译注：顶牌说明") || it.plainText.contains("顶部对白第二行") })
+
+        ctrl.onPlaybackUpdate(7_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmdBelowTopOnly = ctrl.evaluate()
+        assertTrue(cmdBelowTopOnly.visible)
+        assertFalse("BELOW mode normalizes standalone {\\an8} cue to below panel", cmdBelowTopOnly.authoredTopAligned)
+
+        // Switching to INSIDE preserves authored top alignment and excludes TOP_NOTE!
+        ctrl.updateSettings(ctrl.settings.copy(position = SubtitlePosition.INSIDE))
+        val cmdInsideTopOnly = ctrl.evaluate()
+        assertTrue(cmdInsideTopOnly.visible)
+        assertTrue("INSIDE mode respects authored {\\an8} top alignment", cmdInsideTopOnly.authoredTopAligned)
+
+        // WebVTT top line cue (line:10% position:20%) normalized in BELOW, preserved in INSIDE
+        val vtt = """
+            WEBVTT
+
+            00:00:01.000 --> 00:00:04.000 line:10% position:20% align:start
+            Top VTT Sign
+        """.trimIndent()
+        val vttCues = SubtitleParsers.parseVtt(vtt)
+        assertEquals(1, vttCues.size)
+        assertTrue("WebVTT line:10% records authoredTopAligned", vttCues[0].authoredTopAligned)
+        val vttGen = ctrl.beginExternalLoad("ext:vtt")
+        ctrl.onExternalLoadSucceeded(vttGen, "ext:vtt", vttCues)
+        ctrl.onPlaybackUpdate(2_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        assertTrue("INSIDE mode respects VTT line:10%", ctrl.evaluate().authoredTopAligned)
+        ctrl.updateSettings(ctrl.settings.copy(position = SubtitlePosition.BELOW))
+        assertFalse("BELOW mode normalizes VTT line:10%", ctrl.evaluate().authoredTopAligned)
+
+        // Embedded Media3 top cue normalized in BELOW, preserved in INSIDE
+        val topMedia3Cue = androidx.media3.common.text.Cue.Builder()
+            .setText("Embedded Top Cue")
+            .setLine(0.10f, androidx.media3.common.text.Cue.LINE_TYPE_FRACTION)
+            .build()
+        val snap = SubtitleTextLayout.fromMedia3Cues(listOf(topMedia3Cue), copyBitmaps = false)
+        assertTrue(snap.authoredTopAligned)
+        ctrl.selectEmbedded("emb:0")
+        ctrl.onEmbeddedCues(snap)
+        assertFalse("BELOW normalizes embedded top cue", ctrl.evaluate().authoredTopAligned)
+        ctrl.updateSettings(ctrl.settings.copy(position = SubtitlePosition.INSIDE))
+        assertTrue("INSIDE respects embedded top cue", ctrl.evaluate().authoredTopAligned)
+
+        // 2. Top-aligned text layout, soft dark backing only behind text, and R9 >= 0.6x angular floor
+        val belowSettings = SubtitleSettings(
+            sizeTier = TextSizeTier.MEDIUM,
+            position = SubtitlePosition.BELOW,
+            background = SubtitleBackgroundMode.NONE,
+        )
+        val m1 = SubtitleTextPanelLayout.computeMetrics(1, belowSettings, refScreenFovDeg = 50f, actualScreenFovDeg = 50f)
+        val m3 = SubtitleTextPanelLayout.computeMetrics(3, belowSettings, refScreenFovDeg = 50f, actualScreenFovDeg = 50f)
+        assertTrue("BELOW is top-aligned", m1.alignTop && m3.alignTop)
+        assertTrue("BELOW draws soft dark backing behind text", m1.drawBacking)
+        assertEquals("Line 1 baseline stays anchored at top as extra lines grow downward", m1.baselineYs[0], m3.baselineYs[0], 0.5f)
+        assertTrue("Extra lines grow strictly downward", m3.baselineYs[1] > m3.baselineYs[0] && m3.baselineYs[2] > m3.baselineYs[1])
+        assertTrue("3-line contentHeightFrac > 1-line contentHeightFrac", m3.contentHeightFrac > m1.contentHeightFrac)
+
+        // R9 legibility on distance push: 3 m (50 deg) -> 4.5 m (34.5 deg) keeps constant fontPx;
+        // at 9 m (17.7 deg), fontPx grows physically to keep angular height >= chosen * 0.6!
+        val mMidDist = SubtitleTextPanelLayout.computeMetrics(2, belowSettings, refScreenFovDeg = 50f, actualScreenFovDeg = 34.5f)
+        assertEquals("Normal distance push preserves physical fontPx", m1.fontPx, mMidDist.fontPx, 0.5f)
+        val mFarDist = SubtitleTextPanelLayout.computeMetrics(2, belowSettings, refScreenFovDeg = 50f, actualScreenFovDeg = 17.7f)
+        assertTrue("Beyond ~6 m, fontPx grows physically for R9 legibility", mFarDist.fontPx > m1.fontPx * 1.4f)
+        assertTrue(
+            "R9 minimum angular height >= chosen * 0.6",
+            mFarDist.effectiveFontDeg >= belowSettings.fontAngularDeg() * 0.6f - 0.05f,
+        )
+
+        // 3. Bitmap subtitles: crop opaque bounds + top-aligned centered scaling inside below panel
+        val paddedW = 400
+        val paddedH = 200
+        val pixels = IntArray(paddedW * paddedH)
+        for (y in 120 until 160) {
+            for (x in 100 until 300) {
+                pixels[y * paddedW + x] = 0xFFFFFFFF.toInt()
+            }
+        }
+        val opaque = SubtitleBitmapLayout.findOpaqueBounds(pixels, paddedW, paddedH)!!
+        org.junit.Assert.assertArrayEquals(intArrayOf(100, 120, 300, 160), opaque)
+        val rawInput = BitmapCueGeometryInput(
+            pixelWidth = paddedW,
+            pixelHeight = paddedH,
+            widthFraction = 0.8f,
+            heightFraction = 0.2f,
+            positionFraction = 0.1f,
+            lineFraction = 0.08f, // authored at TOP of picture!
+        )
+        val cropped = SubtitleBitmapLayout.adjustGeometryForCrop(rawInput, opaque[0], opaque[1], opaque[2], opaque[3])
+        assertEquals(200, cropped.pixelWidth)
+        assertEquals(40, cropped.pixelHeight)
+        val belowRects = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(cropped),
+            sheetWidth = XrShared.SUBTITLE_TEX_W,
+            sheetHeight = XrShared.SUBTITLE_TEX_H,
+            bitmapScalePct = 100,
+            alignTop = true,
+            includeAllRegions = true,
+        )
+        assertEquals(1, belowRects.size)
+        assertEquals("BELOW bitmap is top-aligned nearest picture bottom", 8, belowRects[0].top)
+        assertTrue("BELOW bitmap stays within screen-width sheet", belowRects[0].left >= 0 && belowRects[0].right <= XrShared.SUBTITLE_TEX_W)
+        val centerErr = kotlin.math.abs((belowRects[0].left + belowRects[0].right) * 0.5f - XrShared.SUBTITLE_TEX_W * 0.5f)
+        assertTrue("BELOW bitmap is horizontally centered", centerErr <= 2.0f)
+
+        // 4. BELOW danmaku strip shifts below subtitle reservation cleanly
+        val vFov = com.limelight.local.danmaku.DanmakuDepthMath.verticalFovDeg(50f, 16f / 9f)
+        val dmBase = com.limelight.local.danmaku.DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = com.limelight.local.danmaku.DanmakuPosition.BELOW,
+            screenFovDeg = 50f,
+            screenVFovDeg = vFov,
+            belowTopOffsetDeg = 0.0f,
+        )
+        val dmWithSub = com.limelight.local.danmaku.DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = com.limelight.local.danmaku.DanmakuPosition.BELOW,
+            screenFovDeg = 50f,
+            screenVFovDeg = vFov,
+            belowTopOffsetDeg = 6.0f,
+        )
+        assertEquals(com.limelight.local.danmaku.DanmakuPosition.BELOW, dmWithSub.effectivePos)
+        assertTrue(
+            "BELOW danmaku stacks strictly below subtitle reserve",
+            dmWithSub.topElevDeg <= dmBase.topElevDeg - 5.9f,
+        )
+
+        // 5. Palette 「字幕位置」 setting + one-time migration to 屏幕下方 (BELOW)
+        val store = MapPrefsStore()
+        // Simulate legacy install before migration (even if old pref or INSIDE existed)
+        store.putInt(PaletteStore.KEY_SUB_POS_TENTHS, 45)
+        store.putInt(PaletteStore.KEY_SUB_POSITION, SubtitlePosition.INSIDE.ordinal)
+        val migrated = PaletteStore.readGlobal(store)
+        assertEquals("One-time migration defaults legacy install to 屏幕下方", SubtitlePosition.BELOW, migrated.subtitlePosition)
+        assertTrue(store.getBoolean(PaletteStore.KEY_SUB_POS_MIGRATED_V1, false))
+
+        // User explicitly switches to 画面内 (INSIDE) in Palette Row 3 -> persists without re-migrating!
+        val pal = PaletteController(initialGlobal = migrated)
+        pal.setTracks(
+            subtitles = listOf(PaletteSubtitleTrack("sub:0", "中文")),
+            audios = emptyList(),
+            defaultSubId = "sub:0",
+        )
+        pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        assertEquals("字幕位置", pal.strings.rowSubPos)
+        assertEquals("屏幕下方", pal.strings.subPosBelow)
+        assertEquals("画面内", pal.strings.subPosInside)
+        assertFalse("No reset button on default 屏幕下方", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 3))
+        val chipRes = pal.selectChip(3, 1) // 画面内
+        assertTrue(chipRes.changed && chipRes.subtitleStyleChanged && chipRes.saveGlobalSettings)
+        assertEquals(SubtitlePosition.INSIDE, pal.global.subtitlePosition)
+        assertTrue("Reset button appears on 画面内", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 3))
+
+        PaletteStore.saveGlobal(store, pal.global)
+        val reloaded = PaletteStore.readGlobal(store)
+        assertEquals("User choice 画面内 persists across reloads after one-time migration", SubtitlePosition.INSIDE, reloaded.subtitlePosition)
+
+        val resetRes = pal.resetRow(3)
+        assertTrue(resetRes.changed && resetRes.subtitleStyleChanged)
+        assertEquals(SubtitlePosition.BELOW, pal.global.subtitlePosition)
     }
 }

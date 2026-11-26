@@ -1573,6 +1573,10 @@ typedef struct XrCtx {
         int subtitleFloatAutoOffset;
         int subtitleFloatFixedSteps;
         int subtitleAnimateDepth;
+        int subtitlePosMode;
+        int subtitleTrackActive;
+        float subtitleContentFrac;
+        int subtitleAuthoredTop;
     } localPending;
 
     // depth3d G2: passthrough dimmer layer ("调暗" environment, 1 quad layer)
@@ -1598,6 +1602,12 @@ typedef struct XrCtx {
     int subtitleFloatAutoOffset;
     int subtitleFloatFixedSteps;
     int subtitleDepthAnimFlag;
+    int subtitlePosMode;
+    int subtitleTrackActive;
+    float subtitleContentFrac;
+    int subtitleAuthoredTop;
+    OverlaySubtitlePlacementLayout lastSubtitleLayout;
+    int lastSubtitleLayoutValid;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;

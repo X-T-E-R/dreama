@@ -120,6 +120,10 @@ data class SubtitleRenderCommand(
     val settings: SubtitleSettings,
     val animateDepth: Boolean,
     val stateChanged: Boolean,
+    val trackActive: Boolean = false,
+    val authoredTopAligned: Boolean = false,
+    val actualScreenFovDeg: Float = 50.0f,
+    val screenDistM: Float = 3.0f,
 )
 
 /**
@@ -145,6 +149,10 @@ class SubtitleTimelineController(
     var settings: SubtitleSettings = SubtitleSettings()
         private set
     var screenFovDeg: Float = 50.0f
+        private set
+    var actualScreenFovDeg: Float = 50.0f
+        private set
+    var screenDistM: Float = 3.0f
         private set
     var videoAspectRatio: Float = 16.0f / 9.0f
         private set
@@ -202,6 +210,7 @@ class SubtitleTimelineController(
         val visualChanged = next.sizeTier != prev.sizeTier
             || next.bitmapScalePct != prev.bitmapScalePct
             || next.background != prev.background
+            || next.position != prev.position
         if (visualChanged) {
             forceRedraw = true
         }
@@ -221,13 +230,29 @@ class SubtitleTimelineController(
     }
 
     fun updateScreenFovDeg(fovDeg: Float) {
-        updateScreenContext(fovDeg, videoAspectRatio)
+        updateScreenContext(fovDeg, videoAspectRatio, fovDeg, screenDistM)
     }
 
-    fun updateScreenContext(fovDeg: Float, aspectRatio: Float) {
+    @JvmOverloads
+    fun updateScreenContext(
+        fovDeg: Float,
+        aspectRatio: Float,
+        actualFovDeg: Float = fovDeg,
+        distM: Float = this.screenDistM,
+    ) {
         val clampedFov = fovDeg.coerceIn(12.0f, 110.0f)
         if (kotlin.math.abs(clampedFov - screenFovDeg) >= 0.5f) {
             screenFovDeg = clampedFov
+            forceRedraw = true
+        }
+        val clampedActual = actualFovDeg.coerceIn(12.0f, 110.0f)
+        if (kotlin.math.abs(clampedActual - actualScreenFovDeg) >= 0.5f) {
+            actualScreenFovDeg = clampedActual
+            forceRedraw = true
+        }
+        val clampedDist = distM.coerceIn(1.2f, 12.0f)
+        if (kotlin.math.abs(clampedDist - screenDistM) >= 0.05f) {
+            screenDistM = clampedDist
             forceRedraw = true
         }
         val clampedAspect = if (aspectRatio.isFinite() && aspectRatio > 0.1f) {
@@ -399,30 +424,43 @@ class SubtitleTimelineController(
 
         val lines: List<StyledSubtitleLine>
         val bitmaps: List<BitmapCueObject>
+        val authoredTop: Boolean
+        val normalizeBelow = settings.position == SubtitlePosition.BELOW
         if (!ready || scrubbing) {
             lines = emptyList()
             bitmaps = emptyList()
+            authoredTop = false
         } else {
             when (mode) {
                 SubtitleActiveMode.EXTERNAL_READY -> {
                     val idx = externalIndex
                     val queryMs = nowMedia - settings.offsetMs
-                    lines = if (idx != null && queryMs >= 0L) idx.combinedLinesAt(queryMs) else emptyList()
+                    if (idx != null && queryMs >= 0L) {
+                        val (combined, isTop) = idx.combinedCueBlockAt(queryMs, includeTopNotes = normalizeBelow)
+                        lines = combined
+                        authoredTop = !normalizeBelow && isTop
+                    } else {
+                        lines = emptyList()
+                        authoredTop = false
+                    }
                     bitmaps = emptyList()
                 }
                 SubtitleActiveMode.EMBEDDED -> {
                     lines = embeddedActive.lines
                     bitmaps = embeddedActive.bitmaps
+                    authoredTop = !normalizeBelow && embeddedActive.authoredTopAligned
                 }
                 else -> {
                     lines = emptyList()
                     bitmaps = emptyList()
+                    authoredTop = false
                 }
             }
         }
+        val trackActive = mode == SubtitleActiveMode.EMBEDDED || mode == SubtitleActiveMode.EXTERNAL_READY
 
         val visible = lines.isNotEmpty() || bitmaps.isNotEmpty()
-        val contentKey = if (visible) computeContentKey(lines, bitmaps) else 0L
+        val contentKey = if (visible) computeContentKey(lines, bitmaps, authoredTop) else 0L
         val styleKey = computeVisualStyleKey()
 
         var needsUpload = false
@@ -459,14 +497,23 @@ class SubtitleTimelineController(
             settings = settings,
             animateDepth = anim,
             stateChanged = changed,
+            trackActive = trackActive,
+            authoredTopAligned = authoredTop,
+            actualScreenFovDeg = actualScreenFovDeg,
+            screenDistM = screenDistM,
         )
     }
 
-    private fun computeContentKey(lines: List<StyledSubtitleLine>, bitmaps: List<BitmapCueObject>): Long {
+    private fun computeContentKey(
+        lines: List<StyledSubtitleLine>,
+        bitmaps: List<BitmapCueObject>,
+        authoredTop: Boolean,
+    ): Long {
         var h = -3750763034362895579L
         fun mix(v: Long) {
             h = (h xor v) * 1099511628211L
         }
+        mix(if (authoredTop) 1L else 0L)
         if (bitmaps.isNotEmpty()) {
             mix(0xB17A4FL)
             mix(bitmaps.size.toLong())
@@ -501,7 +548,18 @@ class SubtitleTimelineController(
         mix(settings.sizeTier.ordinal.toLong())
         mix(settings.bitmapScalePct.toLong())
         mix(settings.background.ordinal.toLong())
+        mix(settings.position.ordinal.toLong())
         mix((screenFovDeg * 10f).toLong())
+        val refFov = screenFovDeg.coerceIn(12.0f, 110.0f)
+        val actFov = actualScreenFovDeg.coerceIn(12.0f, 110.0f)
+        // R9 legibility scale stays 1.00 across normal distances (~1.2..5 m) so no wasted redraws,
+        // and triggers re-rasterization beyond ~5..6 m where subtitle text grows physically.
+        val r9Scale = if (settings.position == SubtitlePosition.BELOW) {
+            max(1.0f, 0.6f * refFov / actFov)
+        } else {
+            1.0f
+        }
+        mix((r9Scale * 100f).toLong())
         mix((videoAspectRatio * 100f).toLong())
         return h
     }

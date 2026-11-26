@@ -899,6 +899,8 @@
 // depth3d G3: single-layer static subtitle surface (§6.11)
 #define SUBTITLE_TEX_W               1440
 #define SUBTITLE_TEX_H               400
+#define SUBTITLE_POS_BELOW           0
+#define SUBTITLE_POS_INSIDE          1
 #define SUBTITLE_MIN_ELEV_DEG        (-16.0f)
 #define SUBTITLE_AVOID_MARGIN_DEG    1.0f
 #define SUBTITLE_AVOID_HYST_DEG      1.0f

@@ -882,7 +882,7 @@ class PaletteStateAndPersistenceTest {
         assertEquals(0b0100, c.sliderRowMask())
         assertEquals(0x47, c.nativeRowMask())
 
-        // Tab 3 Page 0 (Subtitle text vs bitmap): Row 2 is chips for text, slider for bitmap; Row 3 (pos) is slider
+        // Tab 3 Page 0 (Subtitle text vs bitmap): Row 2 is chips for text, slider for bitmap; Row 3 (字幕位置) is 2 chips
         c.setTracks(
             subtitles = listOf(
                 PaletteSubtitleTrack("sub_txt", "中文", isBitmap = false),
@@ -896,13 +896,13 @@ class PaletteStateAndPersistenceTest {
             defaultAudId = "aud_1",
         )
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
-        assertEquals(0b1000, c.sliderRowMask()) // text sub: only row 3 (position) is slider
-        assertEquals(0x8F, c.nativeRowMask())
-        // Step to bitmap subtitle -> rows 2 (scale) & 3 (pos) both sliders
+        assertEquals(0b0000, c.sliderRowMask()) // text sub: rows 2 (字号) & 3 (字幕位置) are chips
+        assertEquals(0x0F, c.nativeRowMask())
+        // Step to bitmap subtitle -> row 2 (缩放) is slider, row 3 (字幕位置) stays 2 chips
         c.stepRow(0, 1)
         assertTrue(c.selectedSubtitleIsBitmap)
-        assertEquals(0b1100, c.sliderRowMask())
-        assertEquals(0xCF, c.nativeRowMask())
+        assertEquals(0b0100, c.sliderRowMask())
+        assertEquals(0x4F, c.nativeRowMask())
 
         // 2. F1: Palette hide/show preference (long-press ≡) persists cleanly & left-hand discovery fires once
         val store = MapPrefsStore()

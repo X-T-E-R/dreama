@@ -2302,6 +2302,9 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_dm_below_fallback_banner),
                 getString(R.string.vr_palette_dm_above_fallback_banner),
                 getString(R.string.vr_palette_sub_depth_decoupled),
+                getString(R.string.vr_palette_sub_pos_below),
+                getString(R.string.vr_palette_sub_pos_inside),
+                getString(R.string.vr_palette_sub_depth_below),
                 getString(R.string.vr_toast_float_readout),
                 getString(R.string.vr_toast_float_readout_inside),
                 getString(R.string.vr_toast_float_readout_close),
@@ -2677,10 +2680,11 @@ public class LocalPlayerXR extends Activity
         int h = sessionH > 0 ? sessionH : 1080;
         StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
         float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
-        // C4/R9: Keep subtitle rasterized physical size invariant across distance pushes
-        // (native addSubtitleLayer enforces the >= 0.6x chosen angular floor beyond ~6 m).
+        // C4/R9: Pass both physicalRefFovDeg and actual FOV/distance so below-screen subtitles
+        // keep width <= screen width while honoring the >= 0.6x chosen angular size floor beyond ~6 m.
         float subRefFov = ScreenReadout.physicalRefFovDeg(g.getScreenFovDeg(), g.getScreenDistM());
-        sm.updateSettings(g, v.getSubtitleOffsetMs(), subRefFov, aspect);
+        sm.updateSettings(g, v.getSubtitleOffsetMs(), subRefFov, aspect,
+                g.getScreenFovDeg(), g.getScreenDistM());
     }
 
     private void syncActiveSubtitleSelectionOnWorker() {

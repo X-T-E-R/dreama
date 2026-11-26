@@ -995,6 +995,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
         atomic_init(&ctx->subtitleBandBotBits, botBits);
     }
     ctx->subtitlePosDeg = 2.0f;
+    ctx->subtitlePosMode = SUBTITLE_POS_BELOW;
+    ctx->subtitleTrackActive = 0;
+    ctx->subtitleContentFrac = 0.38f;
+    ctx->subtitleAuthoredTop = 0;
     ctx->subtitleFloatAuto = 1;
     subtitleDepthReset(&ctx->subtitleDepth);
     subtitleAvoidanceReset(&ctx->subtitleAvoid);

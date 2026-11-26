@@ -15,6 +15,7 @@ import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
+import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.local.subtitle.SubtitleSettings
 import com.limelight.preferences.PreferenceConfiguration
 import kotlin.math.roundToInt
@@ -74,6 +75,8 @@ object PaletteStore {
     const val KEY_SUB_TEXT_SIZE = "vr_sub_text_size"
     const val KEY_SUB_BITMAP_SCALE = "vr_sub_bitmap_scale"
     const val KEY_SUB_POS_TENTHS = "vr_sub_pos_tenths"
+    const val KEY_SUB_POSITION = "vr_sub_position"
+    const val KEY_SUB_POS_MIGRATED_V1 = "vr_sub_pos_migrated_v1"
     const val KEY_SUB_BACKGROUND = "vr_sub_background"
     const val KEY_SUB_CURVE_MODE = "vr_sub_curve_mode"
     const val KEY_SUB_CUSTOM_CURVE_PCT = "vr_sub_custom_curve_pct"
@@ -208,9 +211,24 @@ object PaletteStore {
         dmBelowRows = DanmakuSettings.DEFAULT_STRIP_ROWS,
     )
 
+    /**
+     * One-time migration for subtitle position: migrates existing installs to [SubtitlePosition.BELOW]
+     * (屏幕下方) once; afterwards explicit user switches to [SubtitlePosition.INSIDE] (画面内) persist.
+     */
+    @JvmStatic
+    fun migrateSubtitlePositionIfNeeded(store: PrefsStore) {
+        if (!store.getBoolean(KEY_SUB_POS_MIGRATED_V1, false)) {
+            store.batch { b ->
+                b.putBoolean(KEY_SUB_POS_MIGRATED_V1, true)
+                b.putInt(KEY_SUB_POSITION, SubtitlePosition.BELOW.ordinal)
+            }
+        }
+    }
+
     @JvmStatic
     fun readGlobal(store: PrefsStore, isGen1: Boolean = false): GlobalPaletteSettings {
         migrateDanmakuZoneIfNeeded(store)
+        migrateSubtitlePositionIfNeeded(store)
         val snap = StreamSettingsMapper.read(store, isGen1)
         val passthroughDim = store.getBoolean(
             PreferenceConfiguration.VR_PASSTHROUGH_DIM_PREF_STRING,
@@ -280,6 +298,9 @@ object PaletteStore {
             subtitleBitmapScalePct = store.getInt(KEY_SUB_BITMAP_SCALE, PaletteController.DEFAULT_SUB_BITMAP_SCALE)
                 .coerceIn(70, 150),
             subtitlePosDeg = (store.getInt(KEY_SUB_POS_TENTHS, 20).coerceIn(10, 120)) / 10f,
+            subtitlePosition = SubtitlePosition.fromOrdinal(
+                store.getInt(KEY_SUB_POSITION, SubtitlePosition.BELOW.ordinal),
+            ),
             paletteOnRightHand = store.getBoolean(
                 PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING,
                 PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
@@ -401,6 +422,8 @@ object PaletteStore {
             b.putInt(KEY_SUB_TEXT_SIZE, settings.subtitleTextSize.ordinal)
             b.putInt(KEY_SUB_BITMAP_SCALE, settings.subtitleBitmapScalePct)
             b.putInt(KEY_SUB_POS_TENTHS, (settings.subtitlePosDeg * 10f).roundToInt())
+            b.putBoolean(KEY_SUB_POS_MIGRATED_V1, true)
+            b.putInt(KEY_SUB_POSITION, settings.subtitlePosition.ordinal)
             b.putInt(KEY_SUB_BACKGROUND, settings.subtitleBackground.ordinal)
             b.putInt(KEY_SUB_CURVE_MODE, settings.subtitleCurvatureMode.ordinal)
             b.putInt(KEY_SUB_CUSTOM_CURVE_PCT, ScreenReadout.quantizeCurvature(settings.subtitleCustomCurvaturePct))

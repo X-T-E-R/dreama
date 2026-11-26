@@ -6,12 +6,25 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import androidx.media3.common.text.Cue
+import com.limelight.binding.video.XrShared
 import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.TextSizeTier
 import com.limelight.local.danmaku.DanmakuCurvatureMode
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
+
+/** Subtitle placement mode: default BELOW screen (0.6° gap, zero pop-out) or legacy INSIDE picture. */
+enum class SubtitlePosition(val nativeCode: Int) {
+    BELOW(XrShared.SUBTITLE_POS_BELOW),
+    INSIDE(XrShared.SUBTITLE_POS_INSIDE);
+
+    companion object {
+        @JvmStatic
+        fun fromOrdinal(ord: Int): SubtitlePosition =
+            entries.getOrElse(ord) { BELOW }
+    }
+}
 
 /** Subtitle background style per ux-spec.md §3.8 & §6.11 (default NONE). */
 enum class SubtitleBackgroundMode {
@@ -59,6 +72,7 @@ data class SubtitleSettings(
     val sizeTier: TextSizeTier = TextSizeTier.MEDIUM,
     val bitmapScalePct: Int = 100,
     val posDeg: Float = 2.0f,
+    val position: SubtitlePosition = SubtitlePosition.BELOW,
     val background: SubtitleBackgroundMode = SubtitleBackgroundMode.NONE,
     val curvatureMode: DanmakuCurvatureMode = DanmakuCurvatureMode.FOLLOW_SCREEN,
     val customCurvaturePct: Int = 0,
@@ -96,6 +110,7 @@ data class SubtitleSettings(
                 sizeTier = g.subtitleTextSize,
                 bitmapScalePct = g.subtitleBitmapScalePct.coerceIn(70, 150),
                 posDeg = g.subtitlePosDeg.coerceIn(1.0f, 12.0f),
+                position = g.subtitlePosition,
                 background = g.subtitleBackground,
                 curvatureMode = g.subtitleCurvatureMode,
                 customCurvaturePct = g.subtitleCustomCurvaturePct.coerceIn(0, 100),
@@ -131,10 +146,12 @@ enum class SubtitleCueCategory(val priority: Int) {
     DIALOGUE(0),
     /** Top-aligned dialogue (`\an7–9`, `\a5–7`, or top-aligned style without sign typesetting). */
     TOP(1),
+    /** Non-dominant top-aligned note/sign (`\an8` translator notes/signs normalized into BELOW panel). */
+    TOP_NOTE(2),
     /** Positioned dialogue (`\pos` in dominant dialogue style without sign typesetting). */
-    POSITIONED(2),
-    /** Typeset sign / moving title / karaoke FX (filtered out of bottom subtitle band). */
-    SIGN(3),
+    POSITIONED(3),
+    /** Typeset sign / moving title / karaoke FX (filtered out of subtitle band). */
+    SIGN(4),
 }
 
 /** Parsed timed subtitle cue from SRT, WebVTT, ASS/SSA, or plugin JSON. */
@@ -143,6 +160,7 @@ data class SubtitleCue(
     val endMs: Long,
     val lines: List<StyledSubtitleLine>,
     val category: SubtitleCueCategory = SubtitleCueCategory.DIALOGUE,
+    val authoredTopAligned: Boolean = false,
 ) {
     val plainText: String
         get() = lines.joinToString("\n") { it.plainText }
@@ -187,6 +205,7 @@ data class BitmapCueObject(
 data class EmbeddedCueSnapshot(
     val lines: List<StyledSubtitleLine> = emptyList(),
     val bitmaps: List<BitmapCueObject> = emptyList(),
+    val authoredTopAligned: Boolean = false,
 ) {
     val isEmpty: Boolean get() = lines.isEmpty() && bitmaps.isEmpty()
     val isBitmap: Boolean get() = bitmaps.isNotEmpty()
@@ -454,12 +473,23 @@ object SubtitleTextLayout {
             return EmbeddedCueSnapshot(bitmaps = bmpObjects)
         }
         val rawLines = ArrayList<StyledSubtitleLine>()
+        var textCueCount = 0
+        var topCueCount = 0
         for (cue in cues) {
             val cs = cue.text ?: continue
             if (cs.isBlank()) continue
+            textCueCount++
+            val isTop = cue.line != Cue.DIMEN_UNSET && cue.line.isFinite() && (
+                (cue.lineType == Cue.LINE_TYPE_FRACTION && cue.line < 0.35f) ||
+                    (cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line >= 0f && cue.line <= 3f)
+                )
+            if (isTop) topCueCount++
             extractLinesFromCharSequence(cs, rawLines)
         }
-        return EmbeddedCueSnapshot(lines = layoutLines(rawLines))
+        return EmbeddedCueSnapshot(
+            lines = layoutLines(rawLines),
+            authoredTopAligned = textCueCount > 0 && topCueCount == textCueCount,
+        )
     }
 
     private fun extractLinesFromCharSequence(cs: CharSequence, out: MutableList<StyledSubtitleLine>) {

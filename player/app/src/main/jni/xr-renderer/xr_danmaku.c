@@ -747,6 +747,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                        float screenFovDeg, float screenVFovDeg,
                        float screenDistM, float viewerDistM,
                        float screenCenterElevDeg, float screenPitchDeg,
+                       float subtitleBelowReserveDeg,
                        int headLocked, XrSpace viewSpace,
                        float dimmerAlpha, int inRoomOrVoid,
                        int outlineModeOverride,
@@ -842,6 +843,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.requestedOverhangDeg = effOverhang;
     zcfg.requestedGapDeg = effGap;
     zcfg.requestedRows = effRows;
+    zcfg.belowTopOffsetDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
 
     OverlayDanmakuZoneLayout layout;
     overlayResolveDanmakuZone(&zcfg, &layout);
