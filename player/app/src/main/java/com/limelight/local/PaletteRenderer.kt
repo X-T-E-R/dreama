@@ -14,6 +14,7 @@ import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.subtitle.SubtitlePosition
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 
 /**
  * Draws the 1024x768 VR Quick Palette texture matching `design-opus/mockups/vr-palette.html`
@@ -532,12 +533,18 @@ class PaletteRenderer {
                 ticks = floatArrayOf(0.5f),
                 enabled = true,
             )
-            val depthHint = if (c.global.subtitlePosition == SubtitlePosition.BELOW) {
-                s.subDepthBelowFlat
+            if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+                drawSliderRow(
+                    c, 2, s.rowSubHeight,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 2),
+                    valueText = c.formatSubPosValue(),
+                    onDetent = abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.05f,
+                    ticks = floatArrayOf((PaletteController.DEFAULT_SUB_POS_DEG - 1.0f) / 11.0f),
+                    enabled = true,
+                )
             } else {
-                s.subDepthDecoupled
+                drawDisabledRow(c, 2, s.rowSubDepth, s.subDepthBelowFlat)
             }
-            drawDisabledRow(c, 2, s.rowSubDepth, depthHint)
             if (c.showSubtitleStoragePermHint) {
                 drawNavRowWithStoragePermFooter(c, 3, s.danmakuBack, forward = false, enabled = true, hintText = s.subStoragePermHint)
             } else {
@@ -601,7 +608,12 @@ class PaletteRenderer {
         textPaint.textSize = 27f
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = if (footerHot) COLOR_TEXT else COLOR_TEXT2
-        canvas.drawText("${c.strings.subtitleMore}  ›", width * 0.5f, 748f, textPaint)
+        val moreText = if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+            c.strings.subtitleMoreInside
+        } else {
+            c.strings.subtitleMore
+        }
+        canvas.drawText("$moreText  ›", width * 0.5f, 748f, textPaint)
     }
 
     /** Compact Row 3 (字幕位置: 屏幕下方 / 画面内) + 1-line Android 11+ local sidecar permission hint strip (T6). */

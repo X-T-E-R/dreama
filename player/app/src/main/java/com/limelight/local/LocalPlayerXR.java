@@ -2309,7 +2309,9 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_float_readout_inside),
                 getString(R.string.vr_toast_float_readout_close),
                 getString(R.string.vr_toast_float_flat),
-                getString(R.string.vr_toast_layer_readout));
+                getString(R.string.vr_toast_layer_readout),
+                getString(R.string.vr_palette_row_sub_height),
+                getString(R.string.vr_palette_sub_more_inside));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {

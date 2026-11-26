@@ -676,7 +676,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                                boolean floatAuto, int floatAutoOffset,
                                                int floatFixedSteps, boolean animateDepth,
                                                int posMode, boolean trackActive,
-                                               float contentHeightFrac, boolean authoredTop);
+                                               float contentHeightFrac, float reserveHeightFrac,
+                                               boolean authoredTop);
 
     private final TransportBufferQueue transportQueue =
             new TransportBufferQueue(TRANSPORT_WIDTH * TRANSPORT_HEIGHT * 4);
@@ -752,7 +753,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                  int floatFixedSteps, boolean animateDepth) {
         setSubtitleState(visible, cueId, posDeg, curveMode, customCurvePct,
                 floatAuto, floatAutoOffset, floatFixedSteps, animateDepth,
-                SUBTITLE_POS_BELOW, visible, 0.38f, false);
+                SUBTITLE_POS_BELOW, visible, 0.38f, visible ? 0.38f : 0.0f, false);
     }
 
     /** Updates subtitle visibility, placement mode (BELOW/INSIDE), content height fraction, and depth. */
@@ -762,12 +763,26 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                  int floatFixedSteps, boolean animateDepth,
                                  int posMode, boolean trackActive,
                                  float contentHeightFrac, boolean authoredTop) {
+        setSubtitleState(visible, cueId, posDeg, curveMode, customCurvePct,
+                floatAuto, floatAutoOffset, floatFixedSteps, animateDepth,
+                posMode, trackActive, contentHeightFrac,
+                trackActive ? contentHeightFrac : 0.0f, authoredTop);
+    }
+
+    /** Updates subtitle visibility, placement mode (BELOW/INSIDE), content & stable reserve height fracs, and depth. */
+    public void setSubtitleState(boolean visible, int cueId, float posDeg,
+                                 int curveMode, float customCurvePct,
+                                 boolean floatAuto, int floatAutoOffset,
+                                 int floatFixedSteps, boolean animateDepth,
+                                 int posMode, boolean trackActive,
+                                 float contentHeightFrac, float reserveHeightFrac,
+                                 boolean authoredTop) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetSubtitleState(nativeCtx, visible, cueId, posDeg,
                         curveMode, customCurvePct, floatAuto, floatAutoOffset,
                         floatFixedSteps, animateDepth, posMode, trackActive,
-                        contentHeightFrac, authoredTop);
+                        contentHeightFrac, reserveHeightFrac, authoredTop);
             }
         }
     }

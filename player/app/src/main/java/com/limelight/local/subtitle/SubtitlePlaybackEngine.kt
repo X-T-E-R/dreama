@@ -124,6 +124,8 @@ data class SubtitleRenderCommand(
     val authoredTopAligned: Boolean = false,
     val actualScreenFovDeg: Float = 50.0f,
     val screenDistM: Float = 3.0f,
+    val reservedSlotLines: Int = 0,
+    val reserveHeightFrac: Float = 0.0f,
 )
 
 /**
@@ -181,6 +183,8 @@ class SubtitleTimelineController(
     private var lastContentKey: Long = 0L
     private var lastVisualStyleKey: Long = 0L
     private var lastVisible: Boolean = false
+    private var stickySlotLines: Int = 2
+    private var lastReserveHeightFrac: Float = 0.0f
     private var pendingDepthAnim: Boolean = false
     private var stateDirty: Boolean = true
     private var forceRedraw: Boolean = false
@@ -213,6 +217,13 @@ class SubtitleTimelineController(
             || next.position != prev.position
         if (visualChanged) {
             forceRedraw = true
+        }
+        if (next.sizeTier != prev.sizeTier
+            || next.bitmapScalePct != prev.bitmapScalePct
+            || next.position != prev.position
+        ) {
+            // T1: Reset sticky 3-line slot back to 2 lines when font size / scale / position changes.
+            stickySlotLines = 2
         }
         val depthChanged = next.floatAuto != prev.floatAuto
             || next.floatAutoOffsetSteps != prev.floatAutoOffsetSteps
@@ -273,6 +284,7 @@ class SubtitleTimelineController(
         externalIndex = null
         embeddedActive = EmbeddedCueSnapshot()
         delayedEmbedded.clear()
+        stickySlotLines = 2
         stateDirty = true
     }
 
@@ -283,6 +295,7 @@ class SubtitleTimelineController(
         externalIndex = null
         embeddedActive = EmbeddedCueSnapshot()
         delayedEmbedded.clear()
+        stickySlotLines = 2
         stateDirty = true
     }
 
@@ -295,6 +308,7 @@ class SubtitleTimelineController(
         if (trackChanged) {
             embeddedActive = EmbeddedCueSnapshot()
             delayedEmbedded.clear()
+            stickySlotLines = 2
             forceRedraw = true
         }
         stateDirty = true
@@ -308,6 +322,7 @@ class SubtitleTimelineController(
         externalIndex = null
         embeddedActive = EmbeddedCueSnapshot()
         delayedEmbedded.clear()
+        stickySlotLines = 2
         stateDirty = true
         return gen
     }
@@ -317,9 +332,18 @@ class SubtitleTimelineController(
         if (gen != loadGeneration || activeTrackId != trackId) return false
         externalIndex = SubtitleTimelineIndex(cues)
         mode = SubtitleActiveMode.EXTERNAL_READY
+        stickySlotLines = 2
         forceRedraw = true
         stateDirty = true
         return true
+    }
+
+    /** T1: Promotes the active track's reserved below-screen slot from 2 lines to 3 lines (sticky until reset). */
+    fun promoteSlotToThreeLines() {
+        if (stickySlotLines < 3) {
+            stickySlotLines = 3
+            stateDirty = true
+        }
     }
 
     /** Marks the active external track failed without affecting video playback or other tracks. */
@@ -361,6 +385,7 @@ class SubtitleTimelineController(
         delayedEmbedded.clear()
         lastVisible = false
         lastContentKey = 0L
+        stickySlotLines = 2
         stateDirty = true
     }
 
@@ -424,42 +449,59 @@ class SubtitleTimelineController(
 
         val lines: List<StyledSubtitleLine>
         val bitmaps: List<BitmapCueObject>
-        val authoredTop: Boolean
+        // T4: INSIDE mode matches main (all cues including ASS top-aligned dialogue render in the
+        // bottom subtitle band with pinned-palette avoidance and R9 size floor); BELOW normalizes
+        // dialogue + top notes/signs into the below-screen panel.
+        val authoredTop = false
         val normalizeBelow = settings.position == SubtitlePosition.BELOW
         if (!ready || scrubbing) {
             lines = emptyList()
             bitmaps = emptyList()
-            authoredTop = false
         } else {
             when (mode) {
                 SubtitleActiveMode.EXTERNAL_READY -> {
                     val idx = externalIndex
                     val queryMs = nowMedia - settings.offsetMs
                     if (idx != null && queryMs >= 0L) {
-                        val (combined, isTop) = idx.combinedCueBlockAt(queryMs, includeTopNotes = normalizeBelow)
+                        val (combined, _) = idx.combinedCueBlockAt(queryMs, includeTopNotes = normalizeBelow)
                         lines = combined
-                        authoredTop = !normalizeBelow && isTop
                     } else {
                         lines = emptyList()
-                        authoredTop = false
                     }
                     bitmaps = emptyList()
                 }
                 SubtitleActiveMode.EMBEDDED -> {
                     lines = embeddedActive.lines
                     bitmaps = embeddedActive.bitmaps
-                    authoredTop = !normalizeBelow && embeddedActive.authoredTopAligned
                 }
                 else -> {
                     lines = emptyList()
                     bitmaps = emptyList()
-                    authoredTop = false
                 }
             }
         }
         val trackActive = mode == SubtitleActiveMode.EMBEDDED || mode == SubtitleActiveMode.EXTERNAL_READY
 
         val visible = lines.isNotEmpty() || bitmaps.isNotEmpty()
+        // T1: Stable below-screen slot reservation: 2 lines while track is active, promoted to 3 lines
+        // only when a 3-line cue is shown and sticky until track/size/new-video reset; 0 when off.
+        if (trackActive && visible && bitmaps.isEmpty() && lines.size >= 3 && stickySlotLines < 3) {
+            stickySlotLines = 3
+        }
+        val reservedSlotLines = if (trackActive) stickySlotLines else 0
+        val reserveHeightFrac = if (trackActive) {
+            SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+                slotLines = reservedSlotLines,
+                settings = settings,
+                refScreenFovDeg = screenFovDeg,
+                actualScreenFovDeg = actualScreenFovDeg,
+            )
+        } else {
+            0.0f
+        }
+        val reserveChanged = kotlin.math.abs(reserveHeightFrac - lastReserveHeightFrac) > 1e-4f
+        lastReserveHeightFrac = reserveHeightFrac
+
         val contentKey = if (visible) computeContentKey(lines, bitmaps, authoredTop) else 0L
         val styleKey = computeVisualStyleKey()
 
@@ -481,7 +523,7 @@ class SubtitleTimelineController(
         val visChanged = visible != lastVisible
         lastVisible = visible
         val anim = pendingDepthAnim
-        val changed = stateDirty || visChanged || needsUpload || anim || forceUpload
+        val changed = stateDirty || visChanged || needsUpload || anim || forceUpload || reserveChanged
         stateDirty = false
         pendingDepthAnim = false
         forceRedraw = false
@@ -501,6 +543,8 @@ class SubtitleTimelineController(
             authoredTopAligned = authoredTop,
             actualScreenFovDeg = actualScreenFovDeg,
             screenDistM = screenDistM,
+            reservedSlotLines = reservedSlotLines,
+            reserveHeightFrac = reserveHeightFrac,
         )
     }
 

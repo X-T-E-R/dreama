@@ -257,6 +257,8 @@ data class PaletteStrings(
     val toastFloatReadoutClose: String = "漂浮感 %1\$d%% · 屏幕太近 · 中层 %2\$s m",
     val toastFloatFlat: String = "漂浮感 贴屏 · 与画面同深",
     val toastLayerReadout: String = "层次 %1\$s · 远 %2\$s m · 中 %3\$s m · 近 %4\$s m",
+    val rowSubHeight: String = "画面内高度",
+    val subtitleMoreInside: String = "更多：背景 · 偏移 · 高度",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -1038,7 +1040,8 @@ class PaletteController(
                 when (row) {
                     0 -> subStyleOk && !selectedSubtitleIsBitmap
                     1 -> subStyleOk
-                    2 -> false // §6.13: Subtitle depth is decoupled (read-only: always +0.10 deg)
+                    // T4: Restore in-picture subtitle height slider, shown ONLY when 字幕位置=画面内.
+                    2 -> subStyleOk && global.subtitlePosition == SubtitlePosition.INSIDE
                     else -> false // Row 3 is "返回" navigation link
                 }
             }
@@ -1117,7 +1120,8 @@ class PaletteController(
                     0 -> subStyleOk && !selectedSubtitleIsBitmap &&
                         global.subtitleBackground != SubtitleBackgroundMode.NONE
                     1 -> subStyleOk && video.subtitleOffsetMs != 0L
-                    2 -> false // Decoupled read-only subtitle depth row
+                    2 -> subStyleOk && global.subtitlePosition == SubtitlePosition.INSIDE &&
+                        abs(global.subtitlePosDeg - DEFAULT_SUB_POS_DEG) > 0.05f
                     else -> false
                 }
             }
@@ -1647,7 +1651,9 @@ class PaletteController(
                         else setSubtitleBackground(SubtitleBackgroundMode.entries[next])
                     } else PaletteActionResult()
                     1 -> stepSubtitleOffset(steps)
-                    2 -> stepFloatSlider(steps)
+                    2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
+                        stepSubtitlePos(steps)
+                    } else PaletteActionResult()
                     else -> PaletteActionResult()
                 }
             }
@@ -1744,6 +1750,11 @@ class PaletteController(
                         val steps = (frac * 40f).roundToInt().coerceIn(0, 40) - 20
                         setSubtitleOffsetMs(steps * SubtitleSettings.OFFSET_STEP_MS)
                     }
+                    2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
+                        val frac = sliderFrac(localX)
+                        val deg = 1.0f + (frac * 22f).roundToInt() * 0.5f
+                        setSubtitlePos(deg)
+                    } else PaletteActionResult()
                     else -> PaletteActionResult()
                 }
             }
@@ -1876,6 +1887,9 @@ class PaletteController(
                 when (row) {
                     0 -> setSubtitleBackground(SubtitleBackgroundMode.NONE)
                     1 -> setSubtitleOffsetMs(0L)
+                    2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
+                        setSubtitlePos(DEFAULT_SUB_POS_DEG)
+                    } else PaletteActionResult()
                     else -> PaletteActionResult()
                 }
             }
@@ -2479,13 +2493,15 @@ class PaletteController(
         XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
             when (row) {
                 2 -> (global.subtitleBitmapScalePct - 70) / 80f
-                3 -> (global.subtitlePosDeg - 1.0f) / 11.0f
                 else -> 0f
             }
         } else {
             when (row) {
                 1 -> (video.subtitleOffsetMs - SubtitleSettings.MIN_OFFSET_MS).toFloat() /
                     (SubtitleSettings.MAX_OFFSET_MS - SubtitleSettings.MIN_OFFSET_MS).toFloat()
+                2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
+                    ((global.subtitlePosDeg - 1.0f) / 11.0f).coerceIn(0f, 1f)
+                } else 0f
                 else -> 0f
             }
         }
@@ -2688,7 +2704,9 @@ class PaletteController(
             when (row) {
                 0 -> if (selectedSubtitleIsBitmap) RowControlKind.NONE else RowControlKind.CHIPS
                 1 -> RowControlKind.SLIDER
-                2 -> RowControlKind.NONE // §6.13 decoupled read-only subtitle depth
+                2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
+                    RowControlKind.SLIDER
+                } else RowControlKind.NONE
                 else -> RowControlKind.NONE
             }
         }

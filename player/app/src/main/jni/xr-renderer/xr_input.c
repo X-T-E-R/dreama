@@ -974,6 +974,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         if (cmd.subtitleContentFrac > 0.01f) {
             ctx->subtitleContentFrac = cmd.subtitleContentFrac;
         }
+        ctx->subtitleReserveFrac = cmd.subtitleReserveFrac >= 0.0f ? cmd.subtitleReserveFrac : 0.0f;
         ctx->subtitleAuthoredTop = cmd.subtitleAuthoredTop ? 1 : 0;
         if (prevMode != ctx->subtitlePosMode) {
             subtitleAvoidanceReset(&ctx->subtitleAvoid);

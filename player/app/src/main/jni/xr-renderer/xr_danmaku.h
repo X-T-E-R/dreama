@@ -93,6 +93,7 @@ typedef struct {
     int outlineRequested;
     float backingAlphaCurrent;
     DanmakuPosFadeState posFade;
+    DanmakuStripSideState stripSide;
     OverlayDanmakuZoneLayout heldFadeLayout;
     int hasHeldFadeLayout;
 

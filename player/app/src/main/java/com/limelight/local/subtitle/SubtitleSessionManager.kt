@@ -162,7 +162,7 @@ class SubtitleSessionManager @JvmOverloads constructor(
                 xr.setSubtitleState(
                     false, 0, s.posDeg, s.curvatureMode.nativeCode, s.customCurvaturePct.toFloat(),
                     s.floatAuto, s.floatAutoOffsetSteps, s.floatFixedSteps, false,
-                    s.position.nativeCode, false, lastContentHeightFrac, false,
+                    s.position.nativeCode, false, lastContentHeightFrac, 0.0f, false,
                 )
             }
         }
@@ -509,6 +509,7 @@ class SubtitleSessionManager @JvmOverloads constructor(
         val cmd = controller.evaluate(forceUpload = forceUpload)
         if (!cmd.stateChanged && !cmd.needsTextureUpload) return
 
+        var reserveFrac = cmd.reserveHeightFrac
         if (cmd.visible && cmd.needsTextureUpload) {
             val r = rasterizer ?: SubtitleRasterizer().also { rasterizer = it }
             val buf = if (cmd.isBitmap && cmd.bitmaps.isNotEmpty()) {
@@ -529,6 +530,18 @@ class SubtitleSessionManager @JvmOverloads constructor(
                 )
             }
             lastContentHeightFrac = r.lastContentHeightFrac
+            // T1: If a tall bitmap cue exceeds the 2-line slot, promote slot to 3 lines (sticky for track).
+            if (cmd.isBitmap && cmd.trackActive && cmd.reservedSlotLines < 3
+                && lastContentHeightFrac > reserveFrac + 0.01f
+            ) {
+                controller.promoteSlotToThreeLines()
+                reserveFrac = SubtitleTextPanelLayout.computeStableReserveHeightFrac(
+                    slotLines = 3,
+                    settings = cmd.settings,
+                    refScreenFovDeg = controller.screenFovDeg,
+                    actualScreenFovDeg = cmd.actualScreenFovDeg,
+                )
+            }
             xr.postSubtitle(buf, cmd.cueId)
         }
         val s = cmd.settings
@@ -545,6 +558,7 @@ class SubtitleSessionManager @JvmOverloads constructor(
             s.position.nativeCode,
             cmd.trackActive,
             lastContentHeightFrac,
+            reserveFrac,
             cmd.authoredTopAligned,
         )
     }

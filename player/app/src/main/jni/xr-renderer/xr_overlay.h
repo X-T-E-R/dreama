@@ -55,6 +55,7 @@
 #define OVERLAY_SURROUND_DEFAULT_CENTER_DEG (-28.0f)
 #define OVERLAY_SURROUND_MIN_CENTER_DEG   (-50.0f)
 #define OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG 4.0f
+#define OVERLAY_SURROUND_STACK_CLEARANCE_DEG  2.0f
 #define OVERLAY_SURROUND_REANCHOR_DIST_M  0.5f
 #define OVERLAY_SURROUND_FLAT_SEG_MAX_DEG 6.0f
 #define OVERLAY_SURROUND_MAX_SEGMENTS     32
@@ -102,7 +103,9 @@
 #define OVERLAY_BAR_YIELD_MIN_BOT_DEG     (-30.0f)
 #define OVERLAY_BAR_YIELD_WITH_SUB_MIN_BOT_DEG (-48.0f)
 #define OVERLAY_TOAST_YIELD_GAP_DEG       2.7f
+#define OVERLAY_TOAST_CLEARANCE_GAP_DEG   1.3f
 #define OVERLAY_TOAST_YIELD_MIN_CENTER_DEG (-26.0f)
+#define OVERLAY_STRIP_SIDE_HYST_DEG       2.0f
 // Below-screen subtitle placement constants (default SUBTITLE_POS_BELOW)
 #define OVERLAY_SUBTITLE_BELOW_GAP_DEG    0.6f
 #define OVERLAY_SUBTITLE_BELOW_MIN_BOT    (-50.0f)
@@ -181,6 +184,8 @@ typedef struct {
     float requestedGapDeg;      // g (-3..+6 for ABOVE, +0.5..+6 for BELOW)
     int requestedRows;          // R (1..5 for ABOVE/BELOW)
     float belowTopOffsetDeg;    // extra downward reserve below picBot for below-screen subtitles (deg >= 0)
+    int hasUnderScreenStackBotWorldElev;   // 1 when underScreenStackBotWorldElevDeg is supplied (T3 SURROUND)
+    float underScreenStackBotWorldElevDeg; // world elevation of bottom of under-screen stack (subtitles + bar)
 } OverlayDanmakuZoneConfig;
 
 // Resolved danmaku zone bounds, effective position after narrowing/fallback, dynamic viewport,
@@ -389,8 +394,25 @@ void overlayScaleSubtitleSurfaceBottomAnchored(XrPosef screenPose, OverlaySurfac
 #define OVERLAY_STRIP_REF_DIST_M 3.0f
 float overlayStripDistanceScale(float screenDistM);
 
+// T1: Latched side state for ABOVE/BELOW strips so mid-playback subtitle reserve never flips
+// the strip between ABOVE and BELOW until the screen itself moves (with 2 deg hysteresis).
+typedef struct {
+    int initialized;
+    int requestedPos;
+    int latchedSide;            // DANMAKU_POS_ABOVE or DANMAKU_POS_BELOW
+    float lastScreenFovDeg;
+    float lastScreenVFovDeg;
+    float lastScreenCenterElevDeg;
+    float lastScreenPitchDeg;
+    float lastScreenDistM;
+} DanmakuStripSideState;
+
+void overlayStripSideInit(DanmakuStripSideState* st);
 void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
                                OverlayDanmakuZoneLayout* out);
+void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
+                                            DanmakuStripSideState* sideState,
+                                            OverlayDanmakuZoneLayout* out);
 
 // Surround band viewer-anchor state (anchored on placement/recentre; re-anchors on > 0.5 m head move).
 typedef struct {
@@ -416,6 +438,16 @@ void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos, int he
 void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
                                           float* outCenterElevDeg, float* outTopElevDeg,
                                           float* outBotElevDeg);
+// T3: Surround vertical bounds clearing both screen bottom (-4 deg) and under-screen stack bottom
+// (subtitles + bar position, -2 deg), staying within -50 deg and dropping rows down to 1 before overlapping.
+void overlayComputeSurroundVerticalBoundsWithStack(float screenBotWorldElevDeg,
+                                                   int hasStackBotWorldElev,
+                                                   float stackBotWorldElevDeg,
+                                                   int requestedRows, float fontDeg,
+                                                   int* outEffectiveRows,
+                                                   float* outCenterElevDeg,
+                                                   float* outTopElevDeg,
+                                                   float* outBotElevDeg);
 int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
                                   int cylinderSupported, const OverlayDanmakuZoneLayout* layout,
                                   OverlaySurfaceGeom* out);
@@ -448,8 +480,24 @@ float overlayComputeControlBarYieldVFracWithSubtitle(int danmakuActive, int effe
                                                      float screenFovDeg,
                                                      float screenVFovDeg,
                                                      float screenCenterElevDeg);
+float overlayComputeControlBarBottomRelDeg(int danmakuActive, int effectivePos,
+                                           float zoneBotElevDeg,
+                                           int subtitleBelowActive,
+                                           float subtitleBotElevDeg,
+                                           float screenFovDeg,
+                                           float screenVFovDeg,
+                                           float barScale);
 float overlayComputeToastDropDeg(int danmakuActive, int effectivePos,
                                  float zoneBotElevDeg, float defaultDropDeg);
+// T2: Signed view-space elevation (deg; negative = below gaze, positive = above gaze) for toasts
+// & readouts clearing BOTH below-screen subtitle slot and BELOW danmaku strip (picking below stack
+// or above screen/over-screen stack, whichever is closer to gaze within +55 deg ceiling).
+float overlayComputeToastElevDeg(int danmakuActive, int effectivePos,
+                                 float dmTopElevDeg, float dmBotElevDeg,
+                                 int subtitleBelowActive, float subtitleSlotBotElevDeg,
+                                 int subtitleAboveActive, float subtitleAboveTopElevDeg,
+                                 float screenVFovDeg,
+                                 float defaultDropDeg, float toastHalfHeightDeg);
 
 int overlayCountLocalLayers(const OverlayLayerFlags* f);
 
@@ -740,27 +788,44 @@ typedef struct {
     float screenPitchDeg;       // screen plane pitch (deg, 0 = vertical, -elev = facing viewer)
     float screenDistM;          // D: placement distance (m)
     float contentHeightFrac;    // fraction of SUBTITLE_TEX_H occupied by visible lines/bitmap [0.12..1.0]
+    float reserveHeightFrac;    // T1: stable track slot height frac (2-line sticky to 3-line); <= 0 uses contentHeightFrac
+    float inPicturePosDeg;      // T8: fallback-inside bottom offset (deg; <= 0 defaults to 2.0 deg)
     int aboveDanmakuActive;     // 1 when danmaku is rendered in DANMAKU_POS_ABOVE
     float aboveDanmakuTopElevDeg; // top elevation of ABOVE danmaku strip (screen-relative deg)
 } OverlaySubtitlePlacementConfig;
 
 typedef struct {
     int placedBelow;            // 1 if below screen, 0 if fallback above or inside
-    int fallbackAbove;          // 1 if BELOW had no room above -50 deg and fell back ABOVE
+    int fallbackAbove;          // 1 if BELOW had no room above -50 deg and fell back ABOVE (within +55 deg)
+    int fallbackInside;         // 1 if BOTH below (-50 deg) and above (+55 deg) had no room -> in-picture bottom (T8)
     int aboveDanmakuAnchored;   // 1 if fallbackAbove is stacked above an active ABOVE danmaku strip
     float gapDeg;               // gap between screen (or ABOVE danmaku) and visible text
     float panelHeightDeg;       // full 1440x400 panel angular height at width == screen width
     float contentHeightFrac;    // fraction of SUBTITLE_TEX_H occupied by visible content [0.12..1.0]
     float contentHeightDeg;     // angular height of actual visible subtitle lines/bitmap
+    float slotHeightFrac;       // T1: stable reserved slot fraction of SUBTITLE_TEX_H
+    float slotHeightDeg;        // T1: stable reserved slot angular height (deg)
     float topElevDeg;           // top edge of 1440x400 panel (screen-relative deg)
     float botElevDeg;           // bottom edge of 1440x400 panel (screen-relative deg)
     float contentTopElevDeg;    // top of actual visible text (screen-relative deg)
     float contentBotElevDeg;    // bottom of actual visible text (screen-relative deg)
-    float belowReserveDeg;      // reserve below picBot for BELOW danmaku & transport bar stacking
+    float slotBotElevDeg;       // T1: stable bottom of reserved subtitle slot (screen-relative deg)
+    float belowReserveDeg;      // T1: stable reserve below picBot for BELOW danmaku & transport bar stacking
+    float avoidLiftDeg;         // T7: smooth upward yield (deg >= 0) when a pinned palette overlaps the slot
 } OverlaySubtitlePlacementLayout;
 
 void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* cfg,
                                           OverlaySubtitlePlacementLayout* out);
+
+// T7: Reuses SubtitleAvoidanceState (hysteresis, margin, 200 ms ease-out) to yield below-screen
+// (or fallback-inside) subtitles upward when a pinned palette overlaps the subtitle slot,
+// without disturbing belowReserveDeg, transport bar, or danmaku stacking.
+float overlayStepSubtitleBelowAvoidance(SubtitleAvoidanceState* avoid,
+                                        const OverlaySubtitlePlacementLayout* lay,
+                                        float screenCenterElevDeg, float screenVFovDeg,
+                                        int occluderActive, float occluderTopElevDeg,
+                                        float occluderBotElevDeg, int occluderHorizOverlap,
+                                        float dtSec);
 
 // Builds flat quad or coaxial curved cylinder surface for the below/above-screen subtitle panel
 // strictly in screenPose's plane orientation (follows tilt/curve/distance), zero extra pop-out,

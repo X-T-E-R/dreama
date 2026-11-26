@@ -1576,6 +1576,7 @@ typedef struct XrCtx {
         int subtitlePosMode;
         int subtitleTrackActive;
         float subtitleContentFrac;
+        float subtitleReserveFrac;
         int subtitleAuthoredTop;
     } localPending;
 
@@ -1605,6 +1606,7 @@ typedef struct XrCtx {
     int subtitlePosMode;
     int subtitleTrackActive;
     float subtitleContentFrac;
+    float subtitleReserveFrac;
     int subtitleAuthoredTop;
     OverlaySubtitlePlacementLayout lastSubtitleLayout;
     int lastSubtitleLayoutValid;
@@ -1625,6 +1627,7 @@ typedef struct XrCtx {
     atomic_uint danmakuBandBotBits;
     float danmakuContentPhiSmoothed;
     float lastScreenFovDeg;
+    float lastScreenVFovDeg;
     int64_t lastDanmakuFrameNs;
     DanmakuZoneDragState dmZoneDrag;
     DanmakuZoneDragOutput dmZoneOut;

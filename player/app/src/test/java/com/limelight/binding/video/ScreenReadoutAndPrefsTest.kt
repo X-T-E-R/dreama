@@ -397,6 +397,30 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(40, streamAfter.actualScreenDistanceDm)
         assertEquals(62.0f, streamAfter.screenFovDeg, 0.5f)
 
+        // T9: Changing size or distance in 2D Settings (StreamSettingsMapper) MUST also update local
+        // playback keys so 2D Settings continues to control global defaults for local playback too!
+        StreamSettingsMapper.setScreenFovDeg(store, 80.0f)
+        val localAfterSize = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals("T9: 2D Settings size updates local playback FOV", 80.0f, localAfterSize.screenFovDeg, 1.5f)
+        assertEquals("T9: 2D Settings size updates streaming FOV too", 80.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.5f)
+
+        StreamSettingsMapper.setScreenDistanceMeters(store, 5.0f)
+        val localAfterDist = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals("T9: 2D Settings distance updates local playback distance", 5.0f, localAfterDist.screenDistM, 0.05f)
+        assertEquals("T9: 2D Settings distance keeps local FOV constant", 80.0f, localAfterDist.screenFovDeg, 1.5f)
+        assertEquals(50, PreferenceConfiguration.readPreferences(store, false).vrLocalDistance)
+        assertEquals(50, PreferenceConfiguration.readPreferences(store, false).vrDistance)
+
+        // Saving wide local VR dimensions via PaletteStore still leaves PC streaming keys untouched!
+        com.limelight.local.PaletteStore.saveGlobal(
+            store,
+            localAfterDist.copy(screenFovDeg = 105.0f, screenDistM = 1.4f),
+        )
+        val streamStillClean = StreamSettingsMapper.read(store, false)
+        assertEquals(50, streamStillClean.actualScreenDistanceDm)
+        assertEquals(80.0f, streamStillClean.screenFovDeg, 1.5f)
+        assertEquals(14, PreferenceConfiguration.readPreferences(store, false).vrLocalDistance)
+
         // Even if legacy/dirty streaming prefs contain 1.2 m / 110 deg, streaming clamps into 2..8 m & 30..90 deg
         val dirtyStream = MapPrefsStore()
         dirtyStream.putInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, 12)

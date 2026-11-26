@@ -2969,6 +2969,392 @@ static void testSubtitlesBelowScreenStackingFallbackAndCenterBugRegression(void)
     }
 }
 
+static void testReviewRound3T1T2T3T4T7T8(void) {
+    const float fovDeg = 50.0f;
+    const float distM = 3.0f;
+    const float aspect = 9.0f / 16.0f;
+    const float vFovDeg = overlayVerticalFovDeg(fovDeg, aspect);
+    const float flatW = screenFlatWidth(fovDeg, distM);
+    const float flatH = flatW * aspect;
+
+    // --- T1a: Stable below-screen subtitle slot (1-line -> 2-line -> 1-line leaves bar & strip unchanged) ---
+    {
+        const float twoLineReserveFrac = 0.39f;
+        const float threeLineReserveFrac = 0.57f;
+        const float cueFracs[3] = { 0.22f, 0.39f, 0.22f }; // 1-line -> 2-line -> 1-line
+        float barYields[3] = { 0 };
+        float dmTops[3] = { 0 };
+        float dmBots[3] = { 0 };
+        float subReserves[3] = { 0 };
+        float subSlotBots[3] = { 0 };
+
+        DanmakuStripSideState sideSt;
+        overlayStripSideInit(&sideSt);
+
+        for (int i = 0; i < 3; i++) {
+            OverlaySubtitlePlacementConfig scfg;
+            memset(&scfg, 0, sizeof(scfg));
+            scfg.posMode = SUBTITLE_POS_BELOW;
+            scfg.active = 1;
+            scfg.visible = 1;
+            scfg.screenFovDeg = fovDeg;
+            scfg.screenVFovDeg = vFovDeg;
+            scfg.screenDistM = distM;
+            scfg.contentHeightFrac = cueFracs[i];
+            scfg.reserveHeightFrac = twoLineReserveFrac;
+
+            OverlaySubtitlePlacementLayout subLay;
+            overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
+            CHECK(subLay.placedBelow == 1);
+            subReserves[i] = subLay.belowReserveDeg;
+            subSlotBots[i] = subLay.slotBotElevDeg;
+
+            OverlayDanmakuZoneConfig dcfg;
+            memset(&dcfg, 0, sizeof(dcfg));
+            dcfg.requestedPos = DANMAKU_POS_BELOW;
+            dcfg.screenFovDeg = fovDeg;
+            dcfg.screenVFovDeg = vFovDeg;
+            dcfg.screenDistM = distM;
+            dcfg.cylinderSupported = 1;
+            dcfg.fontDeg = 1.4f;
+            dcfg.requestedOverhangDeg = 10.0f;
+            dcfg.requestedGapDeg = 1.0f;
+            dcfg.requestedRows = 3;
+            dcfg.belowTopOffsetDeg = subLay.belowReserveDeg;
+
+            OverlayDanmakuZoneLayout dmLay;
+            overlayResolveDanmakuZoneWithSideLatch(&dcfg, &sideSt, &dmLay);
+            CHECK(dmLay.effectivePos == DANMAKU_POS_BELOW);
+            dmTops[i] = dmLay.topElevDeg;
+            dmBots[i] = dmLay.botElevDeg;
+
+            barYields[i] = overlayComputeControlBarYieldVFracWithSubtitle(
+                    1, dmLay.effectivePos, dmLay.botElevDeg,
+                    subLay.placedBelow, subLay.slotBotElevDeg,
+                    fovDeg, vFovDeg, 0.0f);
+        }
+        // 1-line -> 2-line -> 1-line MUST leave reserve, slot bottom, BELOW strip, and bar IDENTICAL!
+        CHECK_NEAR(subReserves[0], subReserves[1], 1e-5f);
+        CHECK_NEAR(subReserves[1], subReserves[2], 1e-5f);
+        CHECK_NEAR(subSlotBots[0], subSlotBots[1], 1e-5f);
+        CHECK_NEAR(subSlotBots[1], subSlotBots[2], 1e-5f);
+        CHECK_NEAR(dmTops[0], dmTops[1], 1e-5f);
+        CHECK_NEAR(dmTops[1], dmTops[2], 1e-5f);
+        CHECK_NEAR(dmBots[0], dmBots[1], 1e-5f);
+        CHECK_NEAR(dmBots[1], dmBots[2], 1e-5f);
+        CHECK_NEAR(barYields[0], barYields[1], 1e-5f);
+        CHECK_NEAR(barYields[1], barYields[2], 1e-5f);
+
+        // Bar without BELOW danmaku also stays bit-identical across 1-line -> 2-line -> 1-line!
+        float barSubOnly0 = overlayComputeControlBarYieldVFracWithSubtitle(
+                0, DANMAKU_POS_ABOVE, 0.0f, 1, subSlotBots[0], fovDeg, vFovDeg, 0.0f);
+        float barSubOnly1 = overlayComputeControlBarYieldVFracWithSubtitle(
+                0, DANMAKU_POS_ABOVE, 0.0f, 1, subSlotBots[1], fovDeg, vFovDeg, 0.0f);
+        float barSubOnly2 = overlayComputeControlBarYieldVFracWithSubtitle(
+                0, DANMAKU_POS_ABOVE, 0.0f, 1, subSlotBots[2], fovDeg, vFovDeg, 0.0f);
+        CHECK_NEAR(barSubOnly0, barSubOnly1, 1e-5f);
+        CHECK_NEAR(barSubOnly1, barSubOnly2, 1e-5f);
+
+        // 3-line promotion expands reserve cleanly; subtitles OFF -> zero reserve!
+        OverlaySubtitlePlacementConfig scfg3;
+        memset(&scfg3, 0, sizeof(scfg3));
+        scfg3.posMode = SUBTITLE_POS_BELOW;
+        scfg3.active = 1;
+        scfg3.visible = 1;
+        scfg3.screenFovDeg = fovDeg;
+        scfg3.screenVFovDeg = vFovDeg;
+        scfg3.screenDistM = distM;
+        scfg3.contentHeightFrac = threeLineReserveFrac;
+        scfg3.reserveHeightFrac = threeLineReserveFrac;
+        OverlaySubtitlePlacementLayout lay3;
+        overlayResolveSubtitleBelowPlacement(&scfg3, &lay3);
+        CHECK(lay3.placedBelow == 1);
+        CHECK(lay3.belowReserveDeg > subReserves[0] + 1.0f);
+
+        OverlaySubtitlePlacementConfig scfgOff;
+        memset(&scfgOff, 0, sizeof(scfgOff));
+        scfgOff.posMode = SUBTITLE_POS_BELOW;
+        scfgOff.active = 0;
+        scfgOff.visible = 0;
+        scfgOff.screenFovDeg = fovDeg;
+        scfgOff.screenVFovDeg = vFovDeg;
+        scfgOff.screenDistM = distM;
+        OverlaySubtitlePlacementLayout layOff;
+        overlayResolveSubtitleBelowPlacement(&scfgOff, &layOff);
+        CHECK(layOff.placedBelow == 0);
+        CHECK_NEAR(layOff.belowReserveDeg, 0.0f, 1e-5f);
+    }
+
+    // --- T1b: Side latch + 2 deg hysteresis prevents mid-playback BELOW <-> ABOVE flips ---
+    {
+        DanmakuStripSideState sideSt;
+        overlayStripSideInit(&sideSt);
+
+        // At elev = -27.5 deg (tilted pitch = +27.5 deg), picBot world = -42.26 deg -> 7.74 deg room above -50 deg.
+        // With stable 2-line reserve = 4.0 deg, availBelow = 3.74 deg >= minNeeded (3.32 deg) -> latches BELOW!
+        OverlayDanmakuZoneConfig dcfg;
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.requestedPos = DANMAKU_POS_BELOW;
+        dcfg.screenFovDeg = fovDeg;
+        dcfg.screenVFovDeg = vFovDeg;
+        dcfg.screenCenterElevDeg = -27.5f;
+        dcfg.hasScreenPitch = 1;
+        dcfg.screenPitchDeg = 27.5f;
+        dcfg.screenDistM = distM;
+        dcfg.cylinderSupported = 1;
+        dcfg.fontDeg = 1.4f;
+        dcfg.requestedOverhangDeg = 10.0f;
+        dcfg.requestedGapDeg = 1.0f;
+        dcfg.requestedRows = 3;
+        dcfg.belowTopOffsetDeg = 4.0f;
+
+        OverlayDanmakuZoneLayout layInit;
+        overlayResolveDanmakuZoneWithSideLatch(&dcfg, &sideSt, &layInit);
+        CHECK(layInit.effectivePos == DANMAKU_POS_BELOW);
+
+        // Mid-playback 3-line cue grows belowTopOffsetDeg to 5.5 deg while screen is stationary:
+        // MUST NOT flip BELOW -> ABOVE mid-playback!
+        dcfg.belowTopOffsetDeg = 5.5f;
+        OverlayDanmakuZoneLayout layMid3;
+        overlayResolveDanmakuZoneWithSideLatch(&dcfg, &sideSt, &layMid3);
+        CHECK(layMid3.effectivePos == DANMAKU_POS_BELOW);
+
+        // Now move screen down to -29.0 deg -> availBelow drops below minNeeded -> flips to ABOVE!
+        dcfg.belowTopOffsetDeg = 4.0f;
+        dcfg.screenCenterElevDeg = -29.0f;
+        dcfg.screenPitchDeg = 29.0f;
+        OverlayDanmakuZoneLayout layFlipped;
+        overlayResolveDanmakuZoneWithSideLatch(&dcfg, &sideSt, &layFlipped);
+        CHECK(layFlipped.effectivePos == DANMAKU_POS_ABOVE);
+
+        // Move screen back up only slightly to -27.5 deg (availBelow = 3.74 < minNeeded + 2.0 = 5.32):
+        // 2 deg hysteresis keeps ABOVE (no chatter!).
+        dcfg.screenCenterElevDeg = -27.5f;
+        dcfg.screenPitchDeg = 27.5f;
+        OverlayDanmakuZoneLayout layHystHold;
+        overlayResolveDanmakuZoneWithSideLatch(&dcfg, &sideSt, &layHystHold);
+        CHECK(layHystHold.effectivePos == DANMAKU_POS_ABOVE);
+
+        // Move screen up by > 2 deg past threshold (elev = -25.0 deg, availBelow = 6.24 >= 5.32):
+        // cleanly returns to BELOW!
+        dcfg.screenCenterElevDeg = -25.0f;
+        dcfg.screenPitchDeg = 25.0f;
+        OverlayDanmakuZoneLayout layReturned;
+        overlayResolveDanmakuZoneWithSideLatch(&dcfg, &sideSt, &layReturned);
+        CHECK(layReturned.effectivePos == DANMAKU_POS_BELOW);
+    }
+
+    // --- T2: Toasts & readouts clear BOTH subtitle slot and BELOW danmaku (below stack vs above screen) ---
+    {
+        const float readoutHalfH = SCREEN_READOUT_FOV_H_DEG * 0.5f; // 1.4 deg
+        const float picTop = vFovDeg * 0.5f;                      // +14.76 deg
+        const float subSlotBot = -20.5f;
+
+        // 1. Subtitles BELOW + Danmaku ABOVE (dmTop = +22.0): below stack (-23.2) is closer to gaze than above (+24.7)
+        float elevBelow = overlayComputeToastElevDeg(
+                1, DANMAKU_POS_ABOVE, 22.0f, 15.8f,
+                1, subSlotBot, 0, 0.0f, vFovDeg,
+                SCREEN_READOUT_DROP_DEG, readoutHalfH);
+        CHECK(elevBelow < 0.0f);
+        CHECK(elevBelow + readoutHalfH <= subSlotBot - 1.25f); // clears subtitle slot!
+
+        // 2. Subtitles BELOW + Danmaku OFF: above screen (+17.46) is closer to gaze than below subtitles (-23.2)
+        float elevAboveSubOnly = overlayComputeToastElevDeg(
+                0, DANMAKU_POS_ABOVE, 0.0f, 0.0f,
+                1, subSlotBot, 0, 0.0f, vFovDeg,
+                SCREEN_READOUT_DROP_DEG, readoutHalfH);
+        CHECK(elevAboveSubOnly > 0.0f);
+        CHECK(elevAboveSubOnly - readoutHalfH >= picTop + 1.25f); // clears picture top AND subtitle slot!
+
+        // 3. Subtitles BELOW + Danmaku BELOW (dmBot = -27.5): above screen (+17.46) is far closer than -30.2
+        float elevAboveStack = overlayComputeToastElevDeg(
+                1, DANMAKU_POS_BELOW, -21.5f, -27.5f,
+                1, subSlotBot, 0, 0.0f, vFovDeg,
+                SCREEN_READOUT_DROP_DEG, readoutHalfH);
+        CHECK(elevAboveStack > 0.0f);
+        CHECK(elevAboveStack - readoutHalfH >= picTop + 1.25f);
+
+        // 4. Notice toast (larger half-height ~3.4 deg) with subtitles BELOW + Danmaku ABOVE: clears subtitle slot
+        float noticeHalfH = 3.4f;
+        float noticeElev = overlayComputeToastElevDeg(
+                1, DANMAKU_POS_ABOVE, 25.0f, 18.0f,
+                1, subSlotBot, 0, 0.0f, vFovDeg,
+                9.93f, noticeHalfH);
+        CHECK(noticeElev < 0.0f);
+        CHECK(noticeElev + noticeHalfH <= subSlotBot - 1.25f);
+
+        // 5. No below overlays -> default drop unchanged
+        float elevDefault = overlayComputeToastElevDeg(
+                0, DANMAKU_POS_ABOVE, 0.0f, 0.0f,
+                0, 0.0f, 0, 0.0f, vFovDeg,
+                SCREEN_READOUT_DROP_DEG, readoutHalfH);
+        CHECK_NEAR(elevDefault, -SCREEN_READOUT_DROP_DEG, 1e-4f);
+    }
+
+    // --- T3: Surround danmaku band clears under-screen stack (subtitles + bar) by >= 2 deg, drops rows at -50 deg ---
+    {
+        OverlaySubtitlePlacementConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.posMode = SUBTITLE_POS_BELOW;
+        scfg.active = 1;
+        scfg.visible = 1;
+        scfg.screenFovDeg = fovDeg;
+        scfg.screenVFovDeg = vFovDeg;
+        scfg.screenDistM = distM;
+        scfg.contentHeightFrac = 0.39f;
+        scfg.reserveHeightFrac = 0.39f;
+        OverlaySubtitlePlacementLayout subLay;
+        overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
+        CHECK(subLay.placedBelow == 1);
+
+        // Centered screen WITH active below subtitles: surround band must shift below bar bottom by >= 2 deg!
+        float barBotRel = overlayComputeControlBarBottomRelDeg(
+                0, DANMAKU_POS_SURROUND, 0.0f, 1, subLay.slotBotElevDeg, fovDeg, vFovDeg, 1.0f);
+        float expectedStackBot = barBotRel < subLay.slotBotElevDeg ? barBotRel : subLay.slotBotElevDeg;
+
+        OverlayDanmakuZoneConfig dcfg;
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.requestedPos = DANMAKU_POS_SURROUND;
+        dcfg.screenFovDeg = fovDeg;
+        dcfg.screenVFovDeg = vFovDeg;
+        dcfg.screenCenterElevDeg = 0.0f;
+        dcfg.screenDistM = distM;
+        dcfg.cylinderSupported = 1;
+        dcfg.fontDeg = 1.4f;
+        dcfg.requestedRows = 3;
+        dcfg.belowTopOffsetDeg = subLay.belowReserveDeg;
+
+        OverlayDanmakuZoneLayout surLay;
+        overlayResolveDanmakuZone(&dcfg, &surLay);
+        CHECK(surLay.effectivePos == DANMAKU_POS_SURROUND);
+        CHECK(surLay.rows == 3);
+        CHECK(surLay.topElevDeg <= expectedStackBot - OVERLAY_SURROUND_STACK_CLEARANCE_DEG + 1e-2f);
+
+        // Tight stack at -45.5 deg (maxTop = -47.5 deg): 3 rows at -50 deg has top -47.02 > -47.5 ->
+        // keeps -50 deg and drops to 2 rows (top = -47.93 <= -47.5)!
+        int effRows = 0;
+        float c = 0.0f, t = 0.0f, b = 0.0f;
+        overlayComputeSurroundVerticalBoundsWithStack(-30.0f, 1, -45.5f, 3, 1.4f, &effRows, &c, &t, &b);
+        CHECK(effRows == 2);
+        CHECK_NEAR(c, OVERLAY_SURROUND_MIN_CENTER_DEG, 1e-3f);
+        CHECK(t <= -45.5f - OVERLAY_SURROUND_STACK_CLEARANCE_DEG + 1e-3f);
+
+        // Tighter stack at -46.5 deg (maxTop = -48.5 deg): drops further to 1 row (top = -48.84 <= -48.5)!
+        overlayComputeSurroundVerticalBoundsWithStack(-30.0f, 1, -46.5f, 3, 1.4f, &effRows, &c, &t, &b);
+        CHECK(effRows == 1);
+        CHECK_NEAR(c, OVERLAY_SURROUND_MIN_CENTER_DEG, 1e-3f);
+        CHECK(t <= -46.5f - OVERLAY_SURROUND_STACK_CLEARANCE_DEG + 1e-3f);
+
+        // Extreme stack at -48.5 deg: stays at 1 row and -50 deg (never drops below 1 row or below -50 deg)
+        overlayComputeSurroundVerticalBoundsWithStack(-35.0f, 1, -48.5f, 5, 1.4f, &effRows, &c, &t, &b);
+        CHECK(effRows == 1);
+        CHECK_NEAR(c, OVERLAY_SURROUND_MIN_CENTER_DEG, 1e-3f);
+    }
+
+    // --- T7: Pinned palette overlapping below-screen subtitle slot yields smoothly upward ---
+    {
+        OverlaySubtitlePlacementConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.posMode = SUBTITLE_POS_BELOW;
+        scfg.active = 1;
+        scfg.visible = 1;
+        scfg.screenFovDeg = fovDeg;
+        scfg.screenVFovDeg = vFovDeg;
+        scfg.screenDistM = distM;
+        scfg.contentHeightFrac = 0.39f;
+        scfg.reserveHeightFrac = 0.39f;
+        OverlaySubtitlePlacementLayout subLay;
+        overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
+        CHECK(subLay.placedBelow == 1);
+        float reserveBefore = subLay.belowReserveDeg;
+
+        SubtitleAvoidanceState avoid;
+        subtitleAvoidanceReset(&avoid);
+        // Default pinned palette at -20 deg drop spans roughly [-28.5, -11.5] deg, covering slot [-20.2, -15.4]
+        float liftMid = overlayStepSubtitleBelowAvoidance(
+                &avoid, &subLay, 0.0f, vFovDeg,
+                1, -11.5f, -28.5f, 1, 0.100f);
+        CHECK(liftMid > 0.0f);
+        float liftFull = overlayStepSubtitleBelowAvoidance(
+                &avoid, &subLay, 0.0f, vFovDeg,
+                1, -11.5f, -28.5f, 1, 0.150f);
+        CHECK(liftFull > liftMid);
+        // Lifted subtitle bottom clears occTop (-11.5) + margin (1.5) = -10.0 deg
+        CHECK(subLay.slotBotElevDeg + liftFull >= -11.5f + SUBTITLE_AVOID_MARGIN_DEG - 0.1f);
+        // Stable reserve is untouched by avoidance!
+        CHECK_NEAR(subLay.belowReserveDeg, reserveBefore, 1e-5f);
+
+        // Plane surface reflects avoidLiftDeg upward!
+        XrPosef sp = identityPose(0.0f, 0.0f, -distM);
+        OverlaySurfaceGeom surfBase, surfLifted;
+        CHECK(overlayComputeSubtitlePlaneSurface(sp, flatW, flatH, 0.0f, 0, 1, 0, distM, &subLay, &surfBase) == 1);
+        subLay.avoidLiftDeg = liftFull;
+        CHECK(overlayComputeSubtitlePlaneSurface(sp, flatW, flatH, 0.0f, 0, 1, 0, distM, &subLay, &surfLifted) == 1);
+        CHECK(surfLifted.quadPose.position.y > surfBase.quadPose.position.y + 0.3f);
+
+        // Removing pinned palette smoothly eases lift back to 0
+        float liftReturned = overlayStepSubtitleBelowAvoidance(
+                &avoid, &subLay, 0.0f, vFovDeg,
+                0, -90.0f, -90.0f, 0, 0.250f);
+        CHECK_NEAR(liftReturned, 0.0f, 1e-4f);
+    }
+
+    // --- T8: OVERLAY_SUBTITLE_ABOVE_MAX_TOP (+55 deg world limit) falls back to in-picture bottom ---
+    {
+        // Lowered screen at -33 deg (pitch = +33 deg) has no room below -50 deg, AND an ABOVE danmaku
+        // top pushed right near the +55 deg world limit -> aboveDanmakuTop + gap + slotH exceeds +55 deg!
+        // With elev = -33, pitch = +33, world +55 deg corresponds to rel = +88 deg? No, use a raised/large
+        // screen where below < -50 AND above > +55: e.g., giant vertical FOV 102 deg centered at +2 deg
+        // (picBot = -49 deg, picTop = +53 deg -> only 1 deg room below -50 and only 2 deg room above +55!).
+        OverlaySubtitlePlacementConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.posMode = SUBTITLE_POS_BELOW;
+        scfg.active = 1;
+        scfg.visible = 1;
+        scfg.screenFovDeg = 110.0f;
+        scfg.screenVFovDeg = 102.0f;
+        scfg.screenCenterElevDeg = 2.0f;
+        scfg.screenPitchDeg = -2.0f;
+        scfg.screenDistM = 3.0f;
+        scfg.contentHeightFrac = 0.35f;
+        scfg.reserveHeightFrac = 0.39f;
+        scfg.inPicturePosDeg = 2.5f;
+
+        OverlaySubtitlePlacementLayout lay;
+        overlayResolveSubtitleBelowPlacement(&scfg, &lay);
+        CHECK(lay.placedBelow == 0);
+        CHECK(lay.fallbackAbove == 0);
+        CHECK(lay.fallbackInside == 1);
+        CHECK_NEAR(lay.belowReserveDeg, 0.0f, 1e-5f);
+        // Sits inside the bottom of the picture (>= picBot and < picTop)
+        float picBot = -scfg.screenVFovDeg * 0.5f;
+        float picTop = scfg.screenVFovDeg * 0.5f;
+        CHECK(lay.contentBotElevDeg >= picBot + 2.0f);
+        CHECK(lay.contentTopElevDeg <= picTop);
+
+        // Also test lowered screen where above danmaku pushes fallback-above past +55 deg world limit:
+        // elev = +10 deg, pitch = -10 deg, vFov = 116 deg -> picBot world = -48 (< 2 deg room below),
+        // picTop world = +68 (> +55 deg) -> falls back inside!
+        scfg.screenCenterElevDeg = 10.0f;
+        scfg.screenPitchDeg = -10.0f;
+        scfg.screenVFovDeg = 116.0f;
+        overlayResolveSubtitleBelowPlacement(&scfg, &lay);
+        CHECK(lay.fallbackInside == 1);
+        CHECK(lay.fallbackAbove == 0);
+        CHECK(lay.placedBelow == 0);
+
+        // Verify surface places top-aligned texture visible bottom at exact contentBotElevDeg inside picture!
+        XrPosef sp = identityPose(0.0f, 0.0f, -distM);
+        OverlaySurfaceGeom surfIn;
+        CHECK(overlayComputeSubtitlePlaneSurface(sp, flatW, flatH, 0.0f, 0, 1, 0,
+                                                 distM, &lay, &surfIn) == 1);
+        float panelTopY = surfIn.quadPose.position.y + surfIn.quadHeight * 0.5f;
+        float visibleBotY = panelTopY - surfIn.quadHeight * lay.contentHeightFrac;
+        float expectedBotY = distM * tanf(lay.contentBotElevDeg * (float)M_PI / 180.0f);
+        CHECK_NEAR(visibleBotY, expectedBotY, 1e-3f);
+    }
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -3003,5 +3389,6 @@ int main(void) {
     testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush();
     testReviewRound2R2R6R7R9();
     testSubtitlesBelowScreenStackingFallbackAndCenterBugRegression();
+    testReviewRound3T1T2T3T4T7T8();
     return checksDone("xr_overlay");
 }

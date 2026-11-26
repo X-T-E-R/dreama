@@ -1336,7 +1336,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetSubtitleState(
         jfloat posDeg, jint curveMode, jfloat customCurvePct,
         jboolean floatAuto, jint floatAutoOffset, jint floatFixedSteps,
         jboolean animateDepth, jint posMode, jboolean trackActive,
-        jfloat contentHeightFrac, jboolean authoredTop) {
+        jfloat contentHeightFrac, jfloat reserveHeightFrac, jboolean authoredTop) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || !ctx->localMedia || !ctx->localCmdLockReady) {
         return;
@@ -1355,6 +1355,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetSubtitleState(
             ? SUBTITLE_POS_INSIDE : SUBTITLE_POS_BELOW;
     ctx->localPending.subtitleTrackActive = trackActive ? 1 : 0;
     ctx->localPending.subtitleContentFrac = contentHeightFrac;
+    ctx->localPending.subtitleReserveFrac = reserveHeightFrac;
     ctx->localPending.subtitleAuthoredTop = authoredTop ? 1 : 0;
     if (animateDepth) {
         ctx->localPending.subtitleAnimateDepth = 1;

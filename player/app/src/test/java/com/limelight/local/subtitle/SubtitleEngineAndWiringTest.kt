@@ -768,22 +768,22 @@ class SubtitleEngineAndWiringTest {
         assertEquals(1, topOnly.size)
         assertTrue("Top-only cue must render at native height (~49px, got ${topOnly[0].height})", topOnly[0].height in 47..51)
 
-        // 3. Full-frame 1920x1080 bitmap with opaque dialogue pixels ONLY in bottom 700x65 band (x=610..1310, y=929..994):
-        // cropping first keeps full ~49 px height instead of shrinking whole 1080px frame to ~0.47x!
-        val fw = 192
-        val fh = 108
+        // 3. Full-frame 16:9 bitmap with opaque dialogue pixels ONLY in bottom band (700/1920 x 70/1080):
+        // cropping first keeps full ~53 px height instead of shrinking whole frame to ~0.47x!
+        val fw = 960
+        val fh = 540
         val fullPixels = IntArray(fw * fh)
-        for (y in 93 until 100) {
-            for (x in 61 until 131) {
+        for (y in 465 until 500) {
+            for (x in 305 until 655) {
                 fullPixels[y * fw + x] = 0xFFFFFFFF.toInt()
             }
         }
         val bounds = SubtitleBitmapLayout.findOpaqueBounds(fullPixels, fw, fh)
         assertNotNull(bounds)
-        assertEquals(61, bounds!![0])
-        assertEquals(93, bounds[1])
-        assertEquals(131, bounds[2])
-        assertEquals(100, bounds[3])
+        assertEquals(305, bounds!![0])
+        assertEquals(465, bounds[1])
+        assertEquals(655, bounds[2])
+        assertEquals(500, bounds[3])
 
         // F5: row-by-row scan uses only a single-row buffer (width ints) and yields identical bounds
         val oneRowBuf = IntArray(fw)
@@ -806,16 +806,16 @@ class SubtitleEngineAndWiringTest {
         )
         assertTrue(SubtitleBitmapLayout.shouldCropTransparentPadding(fullInput))
         val cropped = SubtitleBitmapLayout.adjustGeometryForCrop(fullInput, bounds[0], bounds[1], bounds[2], bounds[3])
-        assertEquals(70f / 192f, cropped.widthFraction, 1e-4f)
-        assertEquals(7f / 108f, cropped.heightFraction, 1e-4f)
-        assertEquals(93f / 108f, cropped.lineFraction, 1e-4f)
+        assertEquals(350f / 960f, cropped.widthFraction, 1e-4f)
+        assertEquals(35f / 540f, cropped.heightFraction, 1e-4f)
+        assertEquals(465f / 540f, cropped.lineFraction, 1e-4f)
 
         val placedFull = SubtitleBitmapLayout.computePlacement(
             listOf(cropped), sheetW, sheetH, 100, aspect16x9,
         )
         assertEquals(1, placedFull.size)
-        // 7/108 * 810 = 52.5 px (full 1.0x native scale, NOT ~24 px 0.47x!)
-        assertTrue("Cropped full-frame bitmap must render at native height (~53px, got ${placedFull[0].height})", placedFull[0].height in 50..56)
+        // 35/540 * 810 = 52.5 px (exact 1.5x of 35px native, NOT ~24 px 0.47x!)
+        assertTrue("Cropped full-frame bitmap must render at native height (~52px, got ${placedFull[0].height})", placedFull[0].height in 50..56)
 
         // End-to-end rasterizer check on an Android full-frame ARGB_8888 Bitmap
         val fullBmp = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888)
@@ -2075,13 +2075,18 @@ class SubtitleEngineAndWiringTest {
         assertTrue(cmdBelowTopOnly.visible)
         assertFalse("BELOW mode normalizes standalone {\\an8} cue to below panel", cmdBelowTopOnly.authoredTopAligned)
 
-        // Switching to INSIDE preserves authored top alignment and excludes TOP_NOTE!
+        // T4: Switching to INSIDE matches main: ASS top-aligned dialogue renders in normal bottom
+        // subtitle band (authoredTopAligned == false, bottom-aligned) and excludes TOP_NOTE!
         ctrl.updateSettings(ctrl.settings.copy(position = SubtitlePosition.INSIDE))
         val cmdInsideTopOnly = ctrl.evaluate()
         assertTrue(cmdInsideTopOnly.visible)
-        assertTrue("INSIDE mode respects authored {\\an8} top alignment", cmdInsideTopOnly.authoredTopAligned)
+        assertFalse("T4: INSIDE puts ASS top-aligned dialogue in main's bottom band", cmdInsideTopOnly.authoredTopAligned)
+        assertEquals("纯顶部台词", cmdInsideTopOnly.lines[0].plainText)
+        ctrl.onPlaybackUpdate(2_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmdInsideStack = ctrl.evaluate()
+        assertFalse("T4: INSIDE omits TOP_NOTE matching main", cmdInsideStack.lines.any { it.plainText.contains("译注：顶牌说明") })
 
-        // WebVTT top line cue (line:10% position:20%) normalized in BELOW, preserved in INSIDE
+        // WebVTT top line cue (line:10% position:20%) normalized in BELOW, bottom-band in INSIDE (T4)
         val vtt = """
             WEBVTT
 
@@ -2094,11 +2099,11 @@ class SubtitleEngineAndWiringTest {
         val vttGen = ctrl.beginExternalLoad("ext:vtt")
         ctrl.onExternalLoadSucceeded(vttGen, "ext:vtt", vttCues)
         ctrl.onPlaybackUpdate(2_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
-        assertTrue("INSIDE mode respects VTT line:10%", ctrl.evaluate().authoredTopAligned)
+        assertFalse("T4: INSIDE puts VTT cue in main's bottom band", ctrl.evaluate().authoredTopAligned)
         ctrl.updateSettings(ctrl.settings.copy(position = SubtitlePosition.BELOW))
         assertFalse("BELOW mode normalizes VTT line:10%", ctrl.evaluate().authoredTopAligned)
 
-        // Embedded Media3 top cue normalized in BELOW, preserved in INSIDE
+        // Embedded Media3 top cue normalized in BELOW, bottom-band in INSIDE (T4)
         val topMedia3Cue = androidx.media3.common.text.Cue.Builder()
             .setText("Embedded Top Cue")
             .setLine(0.10f, androidx.media3.common.text.Cue.LINE_TYPE_FRACTION)
@@ -2109,9 +2114,9 @@ class SubtitleEngineAndWiringTest {
         ctrl.onEmbeddedCues(snap)
         assertFalse("BELOW normalizes embedded top cue", ctrl.evaluate().authoredTopAligned)
         ctrl.updateSettings(ctrl.settings.copy(position = SubtitlePosition.INSIDE))
-        assertTrue("INSIDE respects embedded top cue", ctrl.evaluate().authoredTopAligned)
+        assertFalse("T4: INSIDE puts embedded top cue in main's bottom band", ctrl.evaluate().authoredTopAligned)
 
-        // 2. Top-aligned text layout, soft dark backing only behind text, and R9 >= 0.6x angular floor
+        // 2. Top-aligned text layout, T6 background=NONE respected in BELOW, and R9 >= 0.6x angular floor
         val belowSettings = SubtitleSettings(
             sizeTier = TextSizeTier.MEDIUM,
             position = SubtitlePosition.BELOW,
@@ -2119,8 +2124,15 @@ class SubtitleEngineAndWiringTest {
         )
         val m1 = SubtitleTextPanelLayout.computeMetrics(1, belowSettings, refScreenFovDeg = 50f, actualScreenFovDeg = 50f)
         val m3 = SubtitleTextPanelLayout.computeMetrics(3, belowSettings, refScreenFovDeg = 50f, actualScreenFovDeg = 50f)
+        val mSemi = SubtitleTextPanelLayout.computeMetrics(
+            1,
+            belowSettings.copy(background = SubtitleBackgroundMode.SEMI_TRANSPARENT),
+            refScreenFovDeg = 50f,
+            actualScreenFovDeg = 50f,
+        )
         assertTrue("BELOW is top-aligned", m1.alignTop && m3.alignTop)
-        assertTrue("BELOW draws soft dark backing behind text", m1.drawBacking)
+        assertFalse("T6: BELOW with background=NONE draws NO backing pill", m1.drawBacking)
+        assertTrue("T6: BELOW with background=SEMI_TRANSPARENT draws backing pill", mSemi.drawBacking)
         assertEquals("Line 1 baseline stays anchored at top as extra lines grow downward", m1.baselineYs[0], m3.baselineYs[0], 0.5f)
         assertTrue("Extra lines grow strictly downward", m3.baselineYs[1] > m3.baselineYs[0] && m3.baselineYs[2] > m3.baselineYs[1])
         assertTrue("3-line contentHeightFrac > 1-line contentHeightFrac", m3.contentHeightFrac > m1.contentHeightFrac)
@@ -2225,5 +2237,281 @@ class SubtitleEngineAndWiringTest {
         val resetRes = pal.resetRow(3)
         assertTrue(resetRes.changed && resetRes.subtitleStyleChanged)
         assertEquals(SubtitlePosition.BELOW, pal.global.subtitlePosition)
+    }
+
+    @Test
+    fun reviewRound3T1T4T5T6StableSlotInsideSliderBitmapUpscaleCapAndBelowNoBacking() {
+        // --- T1: Sticky 2-line -> 3-line stable below-screen slot reservation & resets ---
+        val srt = """
+            1
+            00:00:01,000 --> 00:00:03,000
+            第一句单行
+
+            2
+            00:00:04,000 --> 00:00:06,000
+            第二句第一行
+            第二句第二行
+
+            3
+            00:00:07,000 --> 00:00:09,000
+            第三句单行
+
+            4
+            00:00:12,000 --> 00:00:14,000
+            三行字幕一
+            三行字幕二
+            三行字幕三
+
+            5
+            00:00:15,000 --> 00:00:17,000
+            回到单行但槽位保持三行
+        """.trimIndent()
+        val cues = SubtitleParsers.parse(srt.toByteArray(StandardCharsets.UTF_8), "srt", "t1.srt")
+        var now = 0L
+        val ctrl = SubtitleTimelineController { now }
+
+        // Subtitles OFF -> 0 lines, 0 reserve
+        val cmdOff = ctrl.evaluate()
+        assertFalse(cmdOff.trackActive)
+        assertEquals(0, cmdOff.reservedSlotLines)
+        assertEquals(0.0f, cmdOff.reserveHeightFrac, 1e-5f)
+
+        // Active track before first cue -> reserves 2 lines immediately!
+        val gen1 = ctrl.beginExternalLoad("ext:t1")
+        assertTrue(ctrl.onExternalLoadSucceeded(gen1, "ext:t1", cues))
+        ctrl.onPlayerReady(0L, actuallyPlaying = true, speed = 1.0f)
+        val cmdPreCue = ctrl.evaluate()
+        assertTrue(cmdPreCue.trackActive)
+        assertFalse(cmdPreCue.visible)
+        assertEquals(2, cmdPreCue.reservedSlotLines)
+        val twoLineReserve = cmdPreCue.reserveHeightFrac
+        assertTrue(twoLineReserve > 0.25f)
+
+        // 1-line -> 2-line -> 1-line -> silent gap: reserveHeightFrac is BIT-IDENTICAL!
+        ctrl.onPlaybackUpdate(2_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmd1 = ctrl.evaluate()
+        assertEquals(1, cmd1.lines.size)
+        assertEquals(2, cmd1.reservedSlotLines)
+        assertEquals(twoLineReserve, cmd1.reserveHeightFrac, 1e-6f)
+
+        ctrl.onPlaybackUpdate(5_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmd2 = ctrl.evaluate()
+        assertEquals(2, cmd2.lines.size)
+        assertEquals(2, cmd2.reservedSlotLines)
+        assertEquals(twoLineReserve, cmd2.reserveHeightFrac, 1e-6f)
+
+        ctrl.onPlaybackUpdate(8_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmd1Again = ctrl.evaluate()
+        assertEquals(1, cmd1Again.lines.size)
+        assertEquals(2, cmd1Again.reservedSlotLines)
+        assertEquals(twoLineReserve, cmd1Again.reserveHeightFrac, 1e-6f)
+
+        ctrl.onPlaybackUpdate(10_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmdGap = ctrl.evaluate()
+        assertFalse(cmdGap.visible)
+        assertEquals(2, cmdGap.reservedSlotLines)
+        assertEquals(twoLineReserve, cmdGap.reserveHeightFrac, 1e-6f)
+
+        // 3-line cue promotes to 3 lines and STAYS 3 lines on subsequent 1-line cue!
+        ctrl.onPlaybackUpdate(13_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmd3 = ctrl.evaluate()
+        assertEquals(3, cmd3.lines.size)
+        assertEquals(3, cmd3.reservedSlotLines)
+        val threeLineReserve = cmd3.reserveHeightFrac
+        assertTrue("3-line slot must exceed 2-line slot", threeLineReserve > twoLineReserve + 0.08f)
+
+        ctrl.onPlaybackUpdate(16_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        val cmdAfter3 = ctrl.evaluate()
+        assertEquals(1, cmdAfter3.lines.size)
+        assertEquals(3, cmdAfter3.reservedSlotLines)
+        assertEquals(threeLineReserve, cmdAfter3.reserveHeightFrac, 1e-6f)
+
+        // Size change resets sticky slot back to 2 lines at the new font size
+        ctrl.updateSettings(ctrl.settings.copy(sizeTier = TextSizeTier.LARGE))
+        val cmdLarge = ctrl.evaluate()
+        assertEquals(2, cmdLarge.reservedSlotLines)
+        assertTrue("Large 2-line reserve > Medium 2-line reserve", cmdLarge.reserveHeightFrac > twoLineReserve)
+
+        // Re-promote to 3 lines, then verify track change resets back to 2 lines
+        ctrl.onPlaybackUpdate(13_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        assertEquals(3, ctrl.evaluate().reservedSlotLines)
+        ctrl.selectEmbedded("emb:next")
+        assertEquals(2, ctrl.evaluate().reservedSlotLines)
+
+        // Re-promote to 3 lines via helper, then verify new video resets to OFF (0 reserve)
+        ctrl.promoteSlotToThreeLines()
+        assertEquals(3, ctrl.evaluate().reservedSlotLines)
+        ctrl.onNewItemLoading()
+        val cmdNewVideo = ctrl.evaluate()
+        assertEquals(0, cmdNewVideo.reservedSlotLines)
+        assertEquals(0.0f, cmdNewVideo.reserveHeightFrac, 1e-5f)
+
+        // --- T4: Restored in-picture subtitle height slider in Palette Subtitle tab ONLY when 字幕位置=画面内 ---
+        val pal = PaletteController(initialGlobal = GlobalPaletteSettings(subtitlePosition = SubtitlePosition.BELOW))
+        pal.setTracks(
+            subtitles = listOf(PaletteSubtitleTrack("sub:0", "中文")),
+            audios = emptyList(),
+            defaultSubId = "sub:0",
+        )
+        pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        // Navigate to Page 1 while BELOW (stick-Y down = -1): Row 2 is NOT adjustable and NOT a slider!
+        assertTrue(pal.canShowSubtitleMoreFooter)
+        pal.stepPage(-1)
+        assertEquals(1, pal.activePage)
+        assertFalse("Height slider hidden/disabled when BELOW", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertEquals(PaletteController.RowControlKind.NONE, pal.rowKind(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertFalse(pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+
+        // Switch to 画面内 (INSIDE): Row 2 on Page 1 becomes the restored height slider (1.0°..12.0°)!
+        pal.stepPage(+1)
+        assertEquals(0, pal.activePage)
+        pal.selectChip(3, 1) // 画面内
+        assertEquals(SubtitlePosition.INSIDE, pal.global.subtitlePosition)
+        pal.stepPage(-1)
+        assertEquals(1, pal.activePage)
+        assertTrue("Height slider adjustable when INSIDE", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertEquals(PaletteController.RowControlKind.SLIDER, pal.rowKind(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertEquals(2.0f, pal.global.subtitlePosDeg, 1e-4f)
+        assertFalse("No reset button at default 2.0°", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+
+        val stepRes = pal.stepRow(2, 4) // +2.0° -> 4.0°
+        assertTrue(stepRes.changed && stepRes.subtitleStyleChanged && stepRes.saveGlobalSettings)
+        assertEquals(4.0f, pal.global.subtitlePosDeg, 1e-4f)
+        assertTrue("Reset button visible at 4.0°", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+
+        val dragX = XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W * 0.5f
+        val dragRes = pal.handleSliderDrag(2, dragX)
+        assertTrue(dragRes.changed && dragRes.subtitleStyleChanged)
+        assertEquals(6.5f, pal.global.subtitlePosDeg, 0.05f)
+
+        val resetHeight = pal.resetRow(2)
+        assertTrue(resetHeight.changed && resetHeight.subtitleStyleChanged)
+        assertEquals(2.0f, pal.global.subtitlePosDeg, 1e-4f)
+
+        // INSIDE text metrics ignore authoredTopAligned (always bottom-aligned as in main)
+        val insideM = SubtitleTextPanelLayout.computeMetrics(
+            lineCount = 1,
+            settings = SubtitleSettings(position = SubtitlePosition.INSIDE),
+            refScreenFovDeg = 50f,
+            actualScreenFovDeg = 50f,
+            authoredTopAligned = true,
+        )
+        assertFalse("T4: INSIDE text stays bottom-aligned even for ASS top cues", insideM.alignTop)
+
+        // --- T5: Bitmap subtitles total upscale strictly capped at 1.5x of native pixels ---
+        val sheetW = XrShared.SUBTITLE_TEX_W // 1440
+        val sheetH = XrShared.SUBTITLE_TEX_H // 400
+
+        // (a) 1080p PGS bitmap (400x60) with user 150% AND legibility 3.0x (would be 4.5x uncapped!)
+        val pgs1080 = BitmapCueGeometryInput(
+            pixelWidth = 400,
+            pixelHeight = 60,
+            widthFraction = 400f / 1920f,
+            heightFraction = 60f / 1080f,
+            positionFraction = 0.4f,
+            lineFraction = 0.85f,
+        )
+        val placedPgs = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(pgs1080),
+            sheetWidth = sheetW,
+            sheetHeight = sheetH,
+            bitmapScalePct = 150,
+            videoAspectRatio = 16f / 9f,
+            alignTop = true,
+            includeAllRegions = true,
+            distLegibilityScale = 3.0f,
+        )
+        assertEquals(1, placedPgs.size)
+        // Base on 1440x810 sheet is 300x45; combined scale capped at 1.5x -> <= 450x68 (NEVER 1350x203!)
+        assertTrue("1080p bitmap width <= 450 (got ${placedPgs[0].width})", placedPgs[0].width <= 452)
+        assertTrue("1080p bitmap height <= 68 (got ${placedPgs[0].height})", placedPgs[0].height <= 69)
+        assertTrue("1080p bitmap never exceeds 1.5x native pixels", placedPgs[0].width <= 600 && placedPgs[0].height <= 90)
+
+        // (b) 720p bitmap (500x50 on 1280x720) at 150% user scale: sheet base is 1.125x, total capped at 1.5x native (750x75)!
+        val bmp720 = BitmapCueGeometryInput(
+            pixelWidth = 500,
+            pixelHeight = 50,
+            widthFraction = 500f / 1280f,
+            heightFraction = 50f / 720f,
+            positionFraction = 0.3f,
+            lineFraction = 0.85f,
+        )
+        val placed720 = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(bmp720),
+            sheetWidth = sheetW,
+            sheetHeight = sheetH,
+            bitmapScalePct = 150,
+            videoAspectRatio = 16f / 9f,
+            alignTop = true,
+            includeAllRegions = true,
+            distLegibilityScale = 2.0f,
+        )
+        assertEquals(1, placed720.size)
+        assertTrue("720p bitmap width <= 1.5x native (750, got ${placed720[0].width})", placed720[0].width <= 750)
+        assertTrue("720p bitmap height <= 1.5x native (75, got ${placed720[0].height})", placed720[0].height <= 75)
+
+        // (c) 480p DVD VobSub bitmap (300x48 on 720x480): base sheet ratio is 2.0x -> capped at 1.5x native (450x72)!
+        val dvd480 = BitmapCueGeometryInput(
+            pixelWidth = 300,
+            pixelHeight = 48,
+            widthFraction = 300f / 720f,
+            heightFraction = 48f / 480f,
+            positionFraction = 0.3f,
+            lineFraction = 0.85f,
+        )
+        val placed480 = SubtitleBitmapLayout.computePlacement(
+            objects = listOf(dvd480),
+            sheetWidth = sheetW,
+            sheetHeight = sheetH,
+            bitmapScalePct = 150,
+            videoAspectRatio = 3f / 2f,
+            alignTop = true,
+            includeAllRegions = true,
+            distLegibilityScale = 2.5f,
+        )
+        assertEquals(1, placed480.size)
+        assertTrue("480p DVD bitmap width <= 1.5x native (450, got ${placed480[0].width})", placed480[0].width <= 450)
+        assertTrue("480p DVD bitmap height <= 1.5x native (72, got ${placed480[0].height})", placed480[0].height <= 72)
+
+        // --- T6: BELOW mode respects 字幕背景=无 (no backing pill for text or bitmap; keeps outline/shadow) ---
+        val testBmp = Bitmap.createBitmap(200, 40, Bitmap.Config.ARGB_8888)
+        testBmp.eraseColor(0xFFFFFFFF.toInt())
+        val rast = SubtitleRasterizer()
+        try {
+            val sampleText = listOf(StyledSubtitleLine(listOf(StyledTextSpan("无底描边测试"))))
+            rast.rasterizeText(
+                sampleText,
+                SubtitleSettings(position = SubtitlePosition.BELOW, background = SubtitleBackgroundMode.NONE),
+                50f,
+            )
+            assertFalse("T6: BELOW text with background=NONE draws no backing", rast.lastDrewBacking)
+            rast.rasterizeText(
+                sampleText,
+                SubtitleSettings(position = SubtitlePosition.BELOW, background = SubtitleBackgroundMode.SEMI_TRANSPARENT),
+                50f,
+            )
+            assertTrue("T6: BELOW text with background=SEMI_TRANSPARENT draws backing", rast.lastDrewBacking)
+
+            val cueObj = BitmapCueObject(
+                bitmap = testBmp,
+                widthFraction = 200f / 1920f,
+                heightFraction = 40f / 1080f,
+                positionFraction = 0.45f,
+                lineFraction = 0.85f,
+            )
+            rast.rasterizeBitmaps(
+                listOf(cueObj),
+                SubtitleSettings(position = SubtitlePosition.BELOW, background = SubtitleBackgroundMode.NONE),
+            )
+            assertFalse("T6: BELOW bitmap with background=NONE draws no backing", rast.lastDrewBacking)
+            rast.rasterizeBitmaps(
+                listOf(cueObj),
+                SubtitleSettings(position = SubtitlePosition.BELOW, background = SubtitleBackgroundMode.SEMI_TRANSPARENT),
+            )
+            assertTrue("T6: BELOW bitmap with background=SEMI_TRANSPARENT draws backing", rast.lastDrewBacking)
+        } finally {
+            rast.release()
+            testBmp.recycle()
+        }
     }
 }

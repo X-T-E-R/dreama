@@ -402,6 +402,8 @@ object StreamSettingsMapper {
 
     const val KEY_SCREEN_SIZE = PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING
     const val KEY_SCREEN_DISTANCE = PreferenceConfiguration.VR_DISTANCE_PREF_STRING
+    const val KEY_LOCAL_SCREEN_SIZE = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING
+    const val KEY_LOCAL_SCREEN_DISTANCE = PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING
     const val KEY_CURVATURE = PreferenceConfiguration.VR_CURVATURE_PREF_STRING
     const val KEY_SCREEN_FACE_VIEWER = PreferenceConfiguration.VR_SCREEN_FACE_VIEWER_PREF_STRING
     const val KEY_TRIGGER_SCREEN_ADJUST = PreferenceConfiguration.VR_TRIGGER_SCREEN_ADJUST_PREF_STRING
@@ -698,11 +700,17 @@ object StreamSettingsMapper {
     }
 
     fun setScreenSize(store: PrefsStore, preset: ScreenSizePreset) {
-        store.putInt(KEY_SCREEN_SIZE, preset.decimeters)
+        store.batch { b ->
+            b.putInt(KEY_SCREEN_SIZE, preset.decimeters)
+            b.putInt(KEY_LOCAL_SCREEN_SIZE, preset.decimeters)
+        }
     }
 
     fun setScreenDistance(store: PrefsStore, preset: ScreenDistancePreset) {
-        store.putInt(KEY_SCREEN_DISTANCE, preset.decimeters)
+        store.batch { b ->
+            b.putInt(KEY_SCREEN_DISTANCE, preset.decimeters)
+            b.putInt(KEY_LOCAL_SCREEN_DISTANCE, preset.decimeters)
+        }
     }
 
     fun setCurvedScreen(store: PrefsStore, curved: Boolean) {
@@ -714,7 +722,11 @@ object StreamSettingsMapper {
         store.putInt(KEY_CURVATURE, ScreenReadout.quantizeCurvature(percent))
     }
 
-    /** Sets horizontal screen FOV (30°..90°) keeping current distance unchanged (§6.12, PC streaming bounds). */
+    /**
+     * Sets default horizontal screen FOV (30°..90°) keeping current distance unchanged (§6.12).
+     * T9: 2D Settings controls global immersive defaults for BOTH PC streaming and local playback,
+     * so writing here updates both the streaming key and the local playback key.
+     */
     fun setScreenFovDeg(store: PrefsStore, fovDeg: Float) {
         val distDm = store.getInt(KEY_SCREEN_DISTANCE, 30)
             .coerceIn(ScreenReadout.STREAM_MIN_DIST_DM, ScreenReadout.STREAM_MAX_DIST_DM)
@@ -722,10 +734,21 @@ object StreamSettingsMapper {
         val clampedFov = ScreenReadout.clampStreamFov(fovDeg)
         val flatWidthDm = (ScreenReadout.flatWidthMeters(clampedFov, distM) * 10f).roundToInt()
             .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
-        store.putInt(KEY_SCREEN_SIZE, flatWidthDm)
+        val localDistDm = store.getInt(KEY_LOCAL_SCREEN_DISTANCE, distDm)
+            .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
+        val localSizeDm = (ScreenReadout.flatWidthMeters(clampedFov, localDistDm / 10f) * 10f).roundToInt()
+            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        store.batch { b ->
+            b.putInt(KEY_SCREEN_SIZE, flatWidthDm)
+            b.putInt(KEY_LOCAL_SCREEN_SIZE, localSizeDm)
+        }
     }
 
-    /** Sets viewing distance (2.0..8.0 m) while keeping angular FOV constant (§6.12, PC streaming bounds). */
+    /**
+     * Sets default viewing distance (2.0..8.0 m) while keeping angular FOV constant (§6.12).
+     * T9: 2D Settings controls global immersive defaults for BOTH PC streaming and local playback,
+     * so writing here updates both the streaming keys and the local playback keys.
+     */
     fun setScreenDistanceMeters(store: PrefsStore, meters: Float) {
         val prevDistDm = store.getInt(KEY_SCREEN_DISTANCE, 30)
             .coerceIn(ScreenReadout.STREAM_MIN_DIST_DM, ScreenReadout.STREAM_MAX_DIST_DM)
@@ -739,8 +762,27 @@ object StreamSettingsMapper {
             .coerceIn(ScreenReadout.STREAM_MIN_DIST_DM, ScreenReadout.STREAM_MAX_DIST_DM)
         val newSizeDm = (ScreenReadout.flatWidthMeters(fovDeg, newDistM) * 10f).roundToInt()
             .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
-        store.putInt(KEY_SCREEN_DISTANCE, newDistDm)
-        store.putInt(KEY_SCREEN_SIZE, newSizeDm)
+
+        val hasLocal = store.contains(KEY_LOCAL_SCREEN_DISTANCE) || store.contains(KEY_LOCAL_SCREEN_SIZE)
+        val localNewSizeDm = if (hasLocal) {
+            val prevLocalDistDm = store.getInt(KEY_LOCAL_SCREEN_DISTANCE, prevDistDm)
+                .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
+            val prevLocalSizeDm = store.getInt(KEY_LOCAL_SCREEN_SIZE, prevSizeDm)
+                .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+            val localFovDeg = ScreenReadout.clampDistFov(
+                ScreenReadout.fovDegFromFlatWidth(prevLocalSizeDm / 10f, prevLocalDistDm / 10f),
+            )
+            (ScreenReadout.flatWidthMeters(localFovDeg, newDistM) * 10f).roundToInt()
+                .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        } else {
+            newSizeDm
+        }
+        store.batch { b ->
+            b.putInt(KEY_SCREEN_DISTANCE, newDistDm)
+            b.putInt(KEY_SCREEN_SIZE, newSizeDm)
+            b.putInt(KEY_LOCAL_SCREEN_DISTANCE, newDistDm)
+            b.putInt(KEY_LOCAL_SCREEN_SIZE, localNewSizeDm)
+        }
     }
 
     /** Setting: "屏幕朝向我" (G2: default ON = tilts in pitch+yaw; OFF = always vertical). */

@@ -763,6 +763,58 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     }
 }
 
+// §6.11 / T7 avoidance helper shared by BELOW and INSIDE subtitle placement:
+// ONLY pinned palette triggers subtitle avoidance; hand-mounted palette NEVER does.
+static void computePinnedPaletteOccluder(const XrCtx* ctx, const FrameView* view,
+                                         Vec3 head, float curFov,
+                                         int* outActive, float* outTopElev,
+                                         float* outBotElev, int* outHoriz) {
+    int occActive = 0;
+    float occTopElev = -90.0f;
+    float occBotElev = -90.0f;
+    int occHoriz = 0;
+    if (!(view->headLocked && !view->roomOn)
+            && ctx->palette.open && ctx->palette.pinned && ctx->palettePose.visible
+            && ctx->palettePose.alpha > 0.05f) {
+        Vec3 scrPos = { view->screenPose.position.x, view->screenPose.position.y,
+                        view->screenPose.position.z };
+        Vec3 toScr = vecSub(scrPos, head);
+        float scrHoriz = sqrtf(toScr.x * toScr.x + toScr.z * toScr.z);
+        float palW = paletteWidthM(&ctx->palette);
+        float palH = paletteHeightM(&ctx->palette);
+        Vec3 topLocal = { 0.0f, palH * 0.5f, 0.0f };
+        Vec3 botLocal = { 0.0f, -palH * 0.5f, 0.0f };
+        XrPosef topPose = poseOffset(ctx->palettePose.pose, topLocal);
+        XrPosef botPose = poseOffset(ctx->palettePose.pose, botLocal);
+        Vec3 toTop = vecSub((Vec3){ topPose.position.x, topPose.position.y, topPose.position.z }, head);
+        Vec3 toBot = vecSub((Vec3){ botPose.position.x, botPose.position.y, botPose.position.z }, head);
+        Vec3 toMid = vecSub((Vec3){ ctx->palettePose.pose.position.x,
+                                    ctx->palettePose.pose.position.y,
+                                    ctx->palettePose.pose.position.z }, head);
+        float hTop = sqrtf(toTop.x * toTop.x + toTop.z * toTop.z);
+        float hBot = sqrtf(toBot.x * toBot.x + toBot.z * toBot.z);
+        if (hTop > 1e-3f && hBot > 1e-3f && scrHoriz > 1e-3f) {
+            float eTop = atan2f(toTop.y, hTop) * (180.0f / (float)M_PI);
+            float eBot = atan2f(toBot.y, hBot) * (180.0f / (float)M_PI);
+            occTopElev = fmaxf(eTop, eBot);
+            occBotElev = fminf(eTop, eBot);
+            float scrYaw = atan2f(toScr.x, -toScr.z);
+            float palYaw = atan2f(toMid.x, -toMid.z);
+            float dYaw = fabsf(palYaw - scrYaw) * (180.0f / (float)M_PI);
+            if (dYaw > 180.0f) dYaw = 360.0f - dYaw;
+            float palHalfYawDeg = atan2f(palW * 0.5f,
+                                         sqrtf(toMid.x * toMid.x + toMid.z * toMid.z) + 1e-3f)
+                    * (180.0f / (float)M_PI);
+            occHoriz = dYaw <= (curFov * 0.42f + palHalfYawDeg) ? 1 : 0;
+            occActive = 1;
+        }
+    }
+    *outActive = occActive;
+    *outTopElev = occTopElev;
+    *outBotElev = occBotElev;
+    *outHoriz = occHoriz;
+}
+
 // depth3d G3: single-layer static subtitle (1440x400, both eyes, real geometric pop-out depth
 // shared with danmaku Far layer, pinned-palette avoidance, and shared curved/flat placement).
 // Strictly gated on ctx->localMedia so PC streaming is completely untouched.
@@ -792,11 +844,17 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                         &screenDist, &curFov, &vFov,
                                         &scrCenterElevDeg, &scrPitchDeg);
 
+    int occActive = 0, occHoriz = 0;
+    float occTopElev = -90.0f, occBotElev = -90.0f;
+    computePinnedPaletteOccluder(ctx, view, head, curFov,
+                                 &occActive, &occTopElev, &occBotElev, &occHoriz);
+
     OverlaySurfaceGeom surf;
     if (ctx->subtitlePosMode == SUBTITLE_POS_BELOW) {
         // Default SUBTITLE_POS_BELOW: sits directly below the screen (0.6 deg gap, screen plane
         // orientation, zero extra pop-out, width == screen width; falls back above screen / above
-        // ABOVE danmaku strip when below hits -50 deg world elevation limit).
+        // ABOVE danmaku strip within +55 deg, or in-picture bottom if +55 deg is exceeded, T8;
+        // yields upward over an overlapping pinned palette reusing SubtitleAvoidanceState, T7).
         OverlaySubtitlePlacementLayout subLay;
         if (ctx->lastSubtitleLayoutValid) {
             subLay = ctx->lastSubtitleLayout;
@@ -813,11 +871,16 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             scfg.screenPitchDeg = scrPitchDeg;
             scfg.screenDistM = screenDist;
             scfg.contentHeightFrac = ctx->subtitleContentFrac;
+            scfg.reserveHeightFrac = ctx->subtitleReserveFrac;
+            scfg.inPicturePosDeg = ctx->subtitlePosDeg;
             scfg.aboveDanmakuActive = (ctx->danmaku.drawnEyes > 0
                     && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
             scfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
             overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
         }
+        subLay.avoidLiftDeg = overlayStepSubtitleBelowAvoidance(
+                &ctx->subtitleAvoid, &subLay, scrCenterElevDeg, vFov,
+                occActive, occTopElev, occBotElev, occHoriz, subDt);
         uint32_t zeroBits = 0;
         atomic_store_explicit(&ctx->subtitleBandTopBits, zeroBits, memory_order_relaxed);
         atomic_store_explicit(&ctx->subtitleBandBotBits, zeroBits, memory_order_relaxed);
@@ -829,70 +892,20 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
     else {
+        // T4: INSIDE mode matches main behaviour (all cues including ASS top-aligned dialogue go
+        // through normal bottom-anchored placement with pinned-palette avoidance and R9 size floor,
+        // keeping the fixed centre-of-screen elevation/floor bug fix).
         float boxH = overlayVerticalFovDeg(curFov, (float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
-        Vec3 scrPos = { view->screenPose.position.x, view->screenPose.position.y,
-                        view->screenPose.position.z };
-        Vec3 occRef = (view->headLocked && !view->roomOn)
-                ? (Vec3){ 0.0f, 0.0f, 0.0f } : head;
-        Vec3 toScr = vecSub(scrPos, occRef);
-        float scrHoriz = sqrtf(toScr.x * toScr.x + toScr.z * toScr.z);
-
-        // §6.11 avoidance: ONLY pinned palette pushes subtitles upward; hand-mounted palette NEVER does.
-        int occActive = 0;
-        float occTopElev = -90.0f;
-        float occBotElev = -90.0f;
-        int occHoriz = 0;
-        if (!(view->headLocked && !view->roomOn)
-                && ctx->palette.open && ctx->palette.pinned && ctx->palettePose.visible
-                && ctx->palettePose.alpha > 0.05f) {
-            float palW = paletteWidthM(&ctx->palette);
-            float palH = paletteHeightM(&ctx->palette);
-            Vec3 topLocal = { 0.0f, palH * 0.5f, 0.0f };
-            Vec3 botLocal = { 0.0f, -palH * 0.5f, 0.0f };
-            XrPosef topPose = poseOffset(ctx->palettePose.pose, topLocal);
-            XrPosef botPose = poseOffset(ctx->palettePose.pose, botLocal);
-            Vec3 toTop = vecSub((Vec3){ topPose.position.x, topPose.position.y, topPose.position.z }, occRef);
-            Vec3 toBot = vecSub((Vec3){ botPose.position.x, botPose.position.y, botPose.position.z }, occRef);
-            Vec3 toMid = vecSub((Vec3){ ctx->palettePose.pose.position.x,
-                                        ctx->palettePose.pose.position.y,
-                                        ctx->palettePose.pose.position.z }, occRef);
-            float hTop = sqrtf(toTop.x * toTop.x + toTop.z * toTop.z);
-            float hBot = sqrtf(toBot.x * toBot.x + toBot.z * toBot.z);
-            if (hTop > 1e-3f && hBot > 1e-3f && scrHoriz > 1e-3f) {
-                float eTop = atan2f(toTop.y, hTop) * (180.0f / (float)M_PI);
-                float eBot = atan2f(toBot.y, hBot) * (180.0f / (float)M_PI);
-                occTopElev = fmaxf(eTop, eBot);
-                occBotElev = fminf(eTop, eBot);
-                float scrYaw = atan2f(toScr.x, -toScr.z);
-                float palYaw = atan2f(toMid.x, -toMid.z);
-                float dYaw = fabsf(palYaw - scrYaw) * (180.0f / (float)M_PI);
-                if (dYaw > 180.0f) dYaw = 360.0f - dYaw;
-                float palHalfYawDeg = atan2f(palW * 0.5f,
-                                             sqrtf(toMid.x * toMid.x + toMid.z * toMid.z) + 1e-3f)
-                        * (180.0f / (float)M_PI);
-                occHoriz = dYaw <= (curFov * 0.42f + palHalfYawDeg) ? 1 : 0;
-                occActive = 1;
-            }
-        }
-
         float vTopFrac = 0.72f, vBotFrac = 0.96f;
-        if (ctx->subtitleAuthoredTop) {
-            // INSIDE mode respects authored top-aligned cues (e.g. ASS {\an8} / WebVTT top line).
-            float fracH = vFov > 1.0f ? fmaxf(0.05f, fminf(0.55f, boxH / vFov)) : 0.25f;
-            vTopFrac = 0.04f;
-            vBotFrac = fmaxf(0.08f, fminf(0.60f, vTopFrac + fracH));
-        }
-        else {
-            // C4: Keep subtitle physical position relative to the screen during a distance push.
-            float physRefFov = screenPhysicalRefFovDeg(curFov, screenDist);
-            float refVFov = overlayVerticalFovDeg(physRefFov,
-                                                  view->aspect > 0.1f ? view->aspect : (9.0f / 16.0f));
-            float effUserPosDeg = refVFov > 1.0f ? (ctx->subtitlePosDeg * (vFov / refVFov)) : ctx->subtitlePosDeg;
-            overlayStepSubtitlePlacement(&ctx->subtitleAvoid, curFov, vFov, scrCenterElevDeg,
-                                         effUserPosDeg, boxH,
-                                         occActive, occTopElev, occBotElev, occHoriz, subDt,
-                                         &vTopFrac, &vBotFrac, NULL);
-        }
+        // C4: Keep subtitle physical position relative to the screen during a distance push.
+        float physRefFov = screenPhysicalRefFovDeg(curFov, screenDist);
+        float refVFov = overlayVerticalFovDeg(physRefFov,
+                                              view->aspect > 0.1f ? view->aspect : (9.0f / 16.0f));
+        float effUserPosDeg = refVFov > 1.0f ? (ctx->subtitlePosDeg * (vFov / refVFov)) : ctx->subtitlePosDeg;
+        overlayStepSubtitlePlacement(&ctx->subtitleAvoid, curFov, vFov, scrCenterElevDeg,
+                                     effUserPosDeg, boxH,
+                                     occActive, occTopElev, occBotElev, occHoriz, subDt,
+                                     &vTopFrac, &vBotFrac, NULL);
 
         // Publish active subtitle vertical band atomically to xr_depth.c for 98th-percentile measurement
         uint32_t topBits = 0, botBits = 0;
@@ -923,9 +936,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
         // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m)
         float subScale = screenSubtitlePhysicalScale(curFov, screenDist);
-        if (!ctx->subtitleAuthoredTop) {
-            overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
-        }
+        overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
     }
 
     if (surf.useCylinder) {
@@ -1736,12 +1747,21 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     int dmActive = ctx->localMedia && ctx->danmaku.drawnEyes > 0;
     int dmEffPos = ctx->danmaku.lastLayout.effectivePos;
+    float dmTopElev = ctx->danmaku.lastLayout.topElevDeg;
     float dmBotElev = ctx->danmaku.lastLayout.botElevDeg;
+    int subActive = ctx->localMedia && ctx->lastSubtitleLayoutValid
+            && ctx->subtitlePosMode == SUBTITLE_POS_BELOW
+            && (ctx->subtitleTrackActive || ctx->subtitleVisible);
+    int subBelowActive = subActive && ctx->lastSubtitleLayout.placedBelow;
+    float subSlotBotElev = ctx->lastSubtitleLayout.slotBotElevDeg;
+    int subAboveActive = subActive && ctx->lastSubtitleLayout.fallbackAbove;
+    float subAboveTopElev = ctx->lastSubtitleLayout.contentTopElevDeg;
+    float scrVFov = ctx->lastScreenVFovDeg > 2.0f ? ctx->lastScreenVFovDeg : 28.125f;
     int anyReadout = ctx->screenAdjustActive || ctx->dmZoneDrag.active;
 
-    // §6.7, §6.12 & §6.13: screen-adjust / danmaku-zone readout reuses the toast
+    // §6.7, §6.12, §6.13 & T2: screen-adjust / danmaku-zone readout reuses the toast
     // swapchain/slot at exact spec dimensions (960x112 sub-region, 24 deg x 2.8 deg),
-    // yielding downward when danmaku zone is effectively BELOW.
+    // clearing BOTH the below-screen subtitle slot and any BELOW danmaku strip.
     int readoutUp = screenShowReadoutLayer(ctx->localMedia, anyReadout,
                                            ctx->toastArtReady, ctx->toastDrawnKind);
     if (readoutUp) {
@@ -1754,9 +1774,11 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
         float dist = SCREEN_READOUT_DIST_M;
-        float dropDeg = overlayComputeToastDropDeg(dmActive, dmEffPos, dmBotElev,
-                                                   SCREEN_READOUT_DROP_DEG);
-        pose.position.y = -dist * tanf(dropDeg * (float)M_PI / 180.0f);
+        float elevDeg = overlayComputeToastElevDeg(
+                dmActive, dmEffPos, dmTopElev, dmBotElev,
+                subBelowActive, subSlotBotElev, subAboveActive, subAboveTopElev,
+                scrVFov, SCREEN_READOUT_DROP_DEG, SCREEN_READOUT_FOV_H_DEG * 0.5f);
+        pose.position.y = dist * tanf(elevDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
         float w = 2.0f * dist * tanf(SCREEN_READOUT_FOV_W_DEG * (float)M_PI / 360.0f);
         float h = 2.0f * dist * tanf(SCREEN_READOUT_FOV_H_DEG * (float)M_PI / 360.0f);
@@ -1781,14 +1803,18 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
+    float toastH = TOAST_W_M * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
+    float toastHalfH = atanf((toastH * 0.5f) / TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
     float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
-    float dropDeg = overlayComputeToastDropDeg(dmActive, dmEffPos, dmBotElev, defaultToastDropDeg);
-    pose.position.y = -TOAST_DISTANCE_M * tanf(dropDeg * (float)M_PI / 180.0f);
+    float elevDeg = overlayComputeToastElevDeg(
+            dmActive, dmEffPos, dmTopElev, dmBotElev,
+            subBelowActive, subSlotBotElev, subAboveActive, subAboveTopElev,
+            scrVFov, defaultToastDropDeg, toastHalfH);
+    pose.position.y = TOAST_DISTANCE_M * tanf(elevDeg * (float)M_PI / 180.0f);
     pose.position.z = -TOAST_DISTANCE_M;
     quadLayer(&layers->toast, fadeNext(ctx, layers, FADE_SLOT_TOAST, 1, level),
               XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->toastSwapchain,
-              TOAST_TEX_W, TOAST_TEX_H, ctx->viewSpace, pose, TOAST_W_M,
-              TOAST_W_M * TOAST_TEX_H / TOAST_TEX_W);
+              TOAST_TEX_W, TOAST_TEX_H, ctx->viewSpace, pose, TOAST_W_M, toastH);
     pushLayer(ctx, layers, &layers->toast);
 }
 
@@ -2099,6 +2125,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
         float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
+        ctx->lastScreenVFovDeg = curVFov;
         // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0)
         // when world-placed (head lean never shifts them; tilted screen plane determines world
         // elevation limits +55 / -50 deg for ABOVE/BELOW strips).
@@ -2146,6 +2173,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         subCfg.screenPitchDeg = scrPitchDeg;
         subCfg.screenDistM = refDist;
         subCfg.contentHeightFrac = ctx->subtitleContentFrac;
+        subCfg.reserveHeightFrac = ctx->subtitleReserveFrac;
+        subCfg.inPicturePosDeg = ctx->subtitlePosDeg;
         OverlaySubtitlePlacementLayout subLay;
         overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
 
@@ -2158,7 +2187,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           dimmerAlpha, inRoomOrVoid, outlineOverride,
                           dmDt, frameNs, view.stereo);
 
-        // If subtitles fell back ABOVE (below hit -50 deg), place them cleanly ABOVE any ABOVE danmaku strip.
+        // If subtitles fell back ABOVE (below hit -50 deg), place them cleanly ABOVE any ABOVE
+        // danmaku strip (and if that exceeds +55 deg, overlayResolveSubtitleBelowPlacement falls
+        // back to in-picture bottom, T8).
         if (subBelowWanted && subLay.fallbackAbove
                 && ctx->danmaku.drawnEyes > 0
                 && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) {
@@ -2174,7 +2205,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                 ctx->danmaku.lastLayout.effectivePos,
                 ctx->danmaku.lastLayout.botElevDeg,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0,
-                subLay.contentBotElevDeg,
+                subLay.slotBotElevDeg,
                 curFov, curVFov, scrCenterElevDeg);
     }
     else if (ctx->localMedia) {

@@ -387,6 +387,8 @@ object DanmakuDepthMath {
     const val SURROUND_DEFAULT_CENTER_DEG = -28.0f
     const val SURROUND_MIN_CENTER_DEG = -50.0f
     const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
+    const val SURROUND_STACK_CLEARANCE_DEG = 2.0f
+    const val STRIP_SIDE_HYST_DEG = 2.0f
 
     @JvmStatic
     fun surroundRadiusM(screenDistM: Float): Float {
@@ -406,19 +408,51 @@ object DanmakuDepthMath {
         return 1.0f / c
     }
 
+    /**
+     * T3: Surround vertical bounds clearing BOTH screen bottom (-4°) and under-screen stack bottom
+     * (subtitles + bar position, -2°), staying within -50° and dropping rows down to 1 before overlapping.
+     * Returns `[centerElevDeg, topElevDeg, botElevDeg, effectiveRows]`.
+     */
+    @JvmStatic
+    fun computeSurroundVerticalBoundsWithStack(
+        screenBotWorldElevDeg: Float,
+        hasStackBotWorldElev: Boolean,
+        stackBotWorldElevDeg: Float,
+        requestedRows: Int,
+        fontDeg: Float,
+    ): FloatArray {
+        var r = requestedRows.coerceIn(1, 5)
+        val f = if (fontDeg > 0.5f) fontDeg else 1.4f
+        var maxTop = screenBotWorldElevDeg - SURROUND_SCREEN_CLEARANCE_DEG
+        if (hasStackBotWorldElev) {
+            maxTop = min(maxTop, stackBotWorldElevDeg - SURROUND_STACK_CLEARANCE_DEG)
+        }
+        var h = stripHeightDeg(r, f)
+        var center = min(SURROUND_DEFAULT_CENTER_DEG, maxTop - h * 0.5f)
+        if (center < SURROUND_MIN_CENTER_DEG) {
+            while (r > 1 && (SURROUND_MIN_CENTER_DEG + stripHeightDeg(r, f) * 0.5f) > maxTop + 1e-3f) {
+                r--
+            }
+            h = stripHeightDeg(r, f)
+            center = SURROUND_MIN_CENTER_DEG
+        }
+        return floatArrayOf(center, center + h * 0.5f, center - h * 0.5f, r.toFloat())
+    }
+
     @JvmStatic
     fun computeSurroundVerticalBounds(
         screenBotWorldElevDeg: Float,
         rows: Int,
         fontDeg: Float,
     ): FloatArray {
-        val r = rows.coerceIn(1, 5)
-        val f = if (fontDeg > 0.5f) fontDeg else 1.4f
-        val h = stripHeightDeg(r, f)
-        val maxTop = screenBotWorldElevDeg - SURROUND_SCREEN_CLEARANCE_DEG
-        val center = min(SURROUND_DEFAULT_CENTER_DEG, maxTop - h * 0.5f)
-            .coerceAtLeast(SURROUND_MIN_CENTER_DEG)
-        return floatArrayOf(center, center + h * 0.5f, center - h * 0.5f)
+        val full = computeSurroundVerticalBoundsWithStack(
+            screenBotWorldElevDeg = screenBotWorldElevDeg,
+            hasStackBotWorldElev = false,
+            stackBotWorldElevDeg = 0.0f,
+            requestedRows = rows,
+            fontDeg = fontDeg,
+        )
+        return floatArrayOf(full[0], full[1], full[2])
     }
 
     /** Exact vertical FOV for a rectangular screen: 2 * atan(tan(H/2) / widthOverHeight). */
@@ -653,6 +687,30 @@ object DanmakuDepthMath {
         return r * fontDeg * 1.3f + STRIP_PAD_DEG
     }
 
+    /** Exact mirror of C `overlayComputeControlBarBottomRelDeg` for subtitle-only under-screen stack (T3). */
+    private fun computeControlBarBottomRelDegForSubtitle(
+        subtitleBotElevDeg: Float,
+        screenFovDeg: Float,
+        screenVFovDeg: Float,
+    ): Float {
+        val tanHalfV = tan(screenVFovDeg * (PI / 360.0)).toFloat()
+        val twoTanHalfV = 2.0f * tanHalfV
+        if (twoTanHalfV <= 1e-5f) return -screenVFovDeg * 0.5f
+        val aspectWOverH = tan(screenFovDeg * (PI / 360.0)).toFloat() / tanHalfV
+        val marginFracH = XrShared.TRANSPORT_MARGIN_FRAC * aspectWOverH
+        val barHFracH = (1.0f - 2.0f * XrShared.TRANSPORT_MARGIN_FRAC) *
+            (XrShared.TRANSPORT_HEIGHT.toFloat() / XrShared.TRANSPORT_WIDTH.toFloat()) * aspectWOverH
+        val normalTopFrac = -0.5f + marginFracH + barHFracH
+        val desiredTopElev = (subtitleBotElevDeg - 0.8f).coerceIn(-85.0f, 85.0f)
+        var desiredTopFrac = tan(desiredTopElev * (PI / 180.0)).toFloat() / twoTanHalfV
+        val minBotFrac = tan(-48.0 * (PI / 180.0)).toFloat() / twoTanHalfV
+        val minTopFrac = minBotFrac + barHFracH
+        if (desiredTopFrac < minTopFrac) desiredTopFrac = minTopFrac
+        val yieldV = (normalTopFrac - desiredTopFrac).coerceIn(0.0f, XrShared.TRANSPORT_YIELD_VFRAC_MAX)
+        val barBotFrac = -0.5f + marginFracH - yieldV
+        return (atan((barBotFrac * twoTanHalfV).toDouble()) * (180.0 / PI)).toFloat()
+    }
+
     /**
      * A6: Closed-form screen-plane relative elevation angle (deg) whose world elevation from
      * viewer origin hits [worldLimitDeg] (+55° above / -50° below), given screen centre world
@@ -705,6 +763,7 @@ object DanmakuDepthMath {
         screenBotWorldElevDeg: Float? = null,
         screenDistM: Float = 3.0f,
         belowTopOffsetDeg: Float = 0.0f,
+        underScreenStackBotWorldElevDeg: Float? = null,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(12.0f, 110.0f)
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
@@ -716,9 +775,28 @@ object DanmakuDepthMath {
         if (requestedPos == DanmakuPosition.SURROUND) {
             val r = requestedRows.coerceIn(1, 5)
             val scrBot = screenBotWorldElevDeg ?: (elev - vFov * 0.5f)
-            val bounds = computeSurroundVerticalBounds(scrBot, r, fDeg)
+            val hasStack: Boolean
+            val stackBotWorld: Float
+            if (underScreenStackBotWorldElevDeg != null) {
+                hasStack = true
+                stackBotWorld = underScreenStackBotWorldElevDeg
+            } else if (belowTopOffsetDeg > 1e-4f) {
+                val picBot = -vFov * 0.5f
+                val subBotRel = picBot - belowTopOffsetDeg
+                val barBotRel = computeControlBarBottomRelDegForSubtitle(subBotRel, sFov, vFov)
+                val stackBotRel = min(subBotRel, barBotRel)
+                val extraDrop = max(0.0f, picBot - stackBotRel)
+                hasStack = true
+                stackBotWorld = scrBot - extraDrop
+            } else {
+                hasStack = false
+                stackBotWorld = scrBot
+            }
+            val bounds = computeSurroundVerticalBoundsWithStack(scrBot, hasStack, stackBotWorld, r, fDeg)
+            val center = bounds[0]
             val top = bounds[1]
             val bot = bounds[2]
+            val effRows = bounds[3].roundToInt().coerceIn(1, 5)
             val h = max(0.15f, top - bot)
             val texW = XrShared.DANMAKU_TEX_W
             val paddedH = h + ZONE_TEX_MARGIN_DEG
@@ -726,9 +804,14 @@ object DanmakuDepthMath {
             val density = texW.toFloat() / SURROUND_SPAN_DEG
             val rawTexH = (density * paddedH).roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_H)
             val texH = ((rawTexH + 3) and 3.inv()).coerceAtMost(XrShared.DANMAKU_TEX_H)
+            val surroundClampMask = if (effRows < r || center <= SURROUND_MIN_CENTER_DEG + 1e-3f) {
+                XrShared.DANMAKU_CLAMP_BOT_LIMIT
+            } else {
+                0
+            }
             return DanmakuZoneLayout(
                 effectivePos = DanmakuPosition.SURROUND,
-                clampMask = 0,
+                clampMask = surroundClampMask,
                 widthDeg = SURROUND_SPAN_DEG,
                 overhangDeg = 0.0f,
                 minWidthDeg = SURROUND_SPAN_DEG,
@@ -737,8 +820,8 @@ object DanmakuDepthMath {
                 botElevDeg = bot,
                 heightDeg = h,
                 gapDeg = 0.0f,
-                rows = r,
-                trackCount = r,
+                rows = effRows,
+                trackCount = effRows,
                 picOverlapTopFrac = 0.0f,
                 picOverlapBotFrac = 0.0f,
                 texMarginV = marginV,

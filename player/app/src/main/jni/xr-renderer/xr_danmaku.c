@@ -385,6 +385,7 @@ void danmakuInit(XrCtx* ctx) {
     dm->backingMode = DANMAKU_BACKING_AUTO;
     dm->shadowOn = 0;
     overlayPosFadeInit(&dm->posFade);
+    overlayStripSideInit(&dm->stripSide);
     dm->drawnTexW = 2800;
     dm->drawnTexH = DANMAKU_TEX_H / 2;
     dm->drawnAreaBotFrac = 0.5f;
@@ -844,9 +845,35 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.requestedGapDeg = effGap;
     zcfg.requestedRows = effRows;
     zcfg.belowTopOffsetDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
+    if (zcfg.requestedPos == DANMAKU_POS_SURROUND && zcfg.belowTopOffsetDeg > 1e-4f) {
+        // T3: Compute exact world elevation of the bottom of the under-screen stack
+        // (stable subtitle slot + yielded transport bar position) relative to surroundAnchorPos.
+        float picBotRel = -screenVFovDeg * 0.5f;
+        float subBotRel = picBotRel - zcfg.belowTopOffsetDeg;
+        float barBotRel = overlayComputeControlBarBottomRelDeg(
+                0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel,
+                screenFovDeg, screenVFovDeg, 1.0f);
+        float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
+        float clampedRel = stackBotRel < -82.0f ? -82.0f : (stackBotRel > 82.0f ? 82.0f : stackBotRel);
+        float dRef = screenDistM > 0.25f ? screenDistM : SCREEN_DIST_DEFAULT_M;
+        Vec3 stackLocal = { 0.0f, dRef * tanf(clampedRel * ((float)M_PI / 180.0f)), 0.0f };
+        Vec3 stackOff = quatRotate(screenPose.orientation, stackLocal);
+        Vec3 stackPt = {
+            screenPose.position.x + stackOff.x,
+            screenPose.position.y + stackOff.y,
+            screenPose.position.z + stackOff.z
+        };
+        Vec3 toStack = vecSub(stackPt, surroundAnchorPos);
+        float stackHoriz = sqrtf(toStack.x * toStack.x + toStack.z * toStack.z);
+        float stackWorldElev = (stackHoriz > 1e-4f || fabsf(toStack.y) > 1e-4f)
+                ? (atan2f(toStack.y, stackHoriz) * (180.0f / (float)M_PI))
+                : (scrBotWorldElevDeg - (picBotRel - stackBotRel));
+        zcfg.hasUnderScreenStackBotWorldElev = 1;
+        zcfg.underScreenStackBotWorldElevDeg = stackWorldElev;
+    }
 
     OverlayDanmakuZoneLayout layout;
-    overlayResolveDanmakuZone(&zcfg, &layout);
+    overlayResolveDanmakuZoneWithSideLatch(&zcfg, &dm->stripSide, &layout);
 
     // S7: A resize-driven effective position change (e.g. BELOW <-> ABOVE fallback) uses the
     // same 200 ms fade-out as a manual switch while holding the previous layout for rendering.

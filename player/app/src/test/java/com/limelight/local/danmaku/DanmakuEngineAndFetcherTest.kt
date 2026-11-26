@@ -1941,6 +1941,30 @@ class DanmakuEngineAndFetcherTest {
         val extremeLow = DanmakuDepthMath.computeSurroundVerticalBounds(-48.0f, rows = 3, fontDeg = 1.4f)
         assertEquals(-50.0f, extremeLow[0], 1e-3f) // clamped at -50 deg
 
+        // T3: Surround clears under-screen stack (subtitles + bar) by >= 2 deg, dropping rows down to 1 at -50 deg
+        val withSubLay = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = DanmakuDepthMath.verticalFovDeg(50.0f, 16.0f / 9.0f),
+            screenCenterElevDeg = 0.0f,
+            requestedRows = 3,
+            fontDeg = 1.4f,
+            belowTopOffsetDeg = 5.4f,
+        )
+        assertEquals(DanmakuPosition.SURROUND, withSubLay.effectivePos)
+        assertEquals(3, withSubLay.rows)
+        assertTrue("T3: Surround shifts below subtitle+bar stack", withSubLay.topElevDeg < -26.0f)
+
+        val dropTo2 = DanmakuDepthMath.computeSurroundVerticalBoundsWithStack(-30.0f, true, -45.5f, 3, 1.4f)
+        assertEquals(2.0f, dropTo2[3], 1e-4f)
+        assertEquals(-50.0f, dropTo2[0], 1e-3f)
+        assertTrue(dropTo2[1] <= -45.5f - DanmakuDepthMath.SURROUND_STACK_CLEARANCE_DEG + 1e-3f)
+
+        val dropTo1 = DanmakuDepthMath.computeSurroundVerticalBoundsWithStack(-30.0f, true, -46.5f, 3, 1.4f)
+        assertEquals(1.0f, dropTo1[3], 1e-4f)
+        assertEquals(-50.0f, dropTo1[0], 1e-3f)
+        assertTrue(dropTo1[1] <= -46.5f - DanmakuDepthMath.SURROUND_STACK_CLEARANCE_DEG + 1e-3f)
+
         // 3. Zone layout: 150 deg span, 12 deg end fades, real geometry depth (zero extra pop-out)
         val lay = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.SURROUND,
