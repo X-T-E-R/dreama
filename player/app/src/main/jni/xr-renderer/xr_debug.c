@@ -84,6 +84,15 @@ void readStartKnobs(XrCtx* ctx) {
         LOGEV("performance level knob %d", ctx->perfLevel);
     }
     propFlag(PROP_DEPTH_CROP, &ctx->depthCropEnabled);
+    {
+        int gpuPost = atomic_load_explicit(&ctx->depthGpuPostEnabled, memory_order_relaxed);
+        int was = gpuPost;
+        propFlag(PROP_DEPTH_GPU_POST, &gpuPost);
+        if (gpuPost != was) {
+            atomic_store_explicit(&ctx->depthGpuPostEnabled, gpuPost, memory_order_relaxed);
+            LOGEV("depth gpu post %d", gpuPost);
+        }
+    }
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -182,6 +191,15 @@ void pollCaptureRequest(XrCtx* ctx) {
     // earlier session quietly turns the detection off.
     propFlag(PROP_LETTERBOX, &ctx->ambiBarDetect);
     propFlag(PROP_DEPTH_CROP, &ctx->depthCropEnabled);
+    {
+        int gpuPost = atomic_load_explicit(&ctx->depthGpuPostEnabled, memory_order_relaxed);
+        int was = gpuPost;
+        propFlag(PROP_DEPTH_GPU_POST, &gpuPost);
+        if (gpuPost != was) {
+            atomic_store_explicit(&ctx->depthGpuPostEnabled, gpuPost, memory_order_relaxed);
+            LOGEV("depth gpu post %d", gpuPost);
+        }
+    }
     // 1 lifts the glow to a steady luma and rolls a dark edge off, as shipped,
     // 0 draws it straight from the sample. Said in the log when it moves.
     propIntEvent(PROP_GLOW_NORM, &ctx->glowNorm, 1, "glow normalisation");

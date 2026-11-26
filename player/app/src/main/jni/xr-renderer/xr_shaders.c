@@ -419,6 +419,100 @@ const char* const DOWNSCALE_FRAGMENT_SRC =
     "    fragColor = vec4(sum * (1.0 / 16.0), 1.0);\n"
     "}\n";
 
+// GPU depth post-processing Pass 1: flips raw top-down model output into GL
+// bottom-up order, updates the per-texel R32F temporal EMA (with non-finite
+// protection matching depthTauBlend/depthRead), and writes the normalised
+// [0..1] depth into a second R16F MRT attachment.
+const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D u_raw;\n"
+    "uniform sampler2D u_prevEma;\n"
+    "uniform ivec2 u_size;\n"
+    "uniform float u_alpha;\n"
+    "uniform float u_seed;\n"
+    "uniform float u_fallbackLo;\n"
+    "uniform float u_rangeLo;\n"
+    "uniform float u_rangeScale;\n"
+    "layout(location = 0) out vec4 outEma;\n"
+    "layout(location = 1) out vec4 outNorm;\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    float rawVal = texelFetch(u_raw, ivec2(p.x, u_size.y - 1 - p.y), 0).r;\n"
+    "    bool rawFinite = !(isnan(rawVal) || isinf(rawVal));\n"
+    "    float emaVal;\n"
+    "    if (u_seed > 0.5) {\n"
+    "        emaVal = rawVal;\n"
+    "    }\n"
+    "    else {\n"
+    "        float prevVal = texelFetch(u_prevEma, p, 0).r;\n"
+    "        bool prevFinite = !(isnan(prevVal) || isinf(prevVal));\n"
+    "        if (rawFinite) {\n"
+    "            emaVal = prevFinite ? (prevVal + u_alpha * (rawVal - prevVal)) : rawVal;\n"
+    "        }\n"
+    "        else {\n"
+    "            emaVal = prevVal;\n"
+    "        }\n"
+    "    }\n"
+    "    bool emaFinite = !(isnan(emaVal) || isinf(emaVal));\n"
+    "    float readVal = emaFinite ? emaVal : u_fallbackLo;\n"
+    "    float normVal = clamp((readVal - u_rangeLo) * u_rangeScale, 0.0, 1.0);\n"
+    "    outEma = vec4(emaVal, 0.0, 0.0, 1.0);\n"
+    "    outNorm = vec4(normVal, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
+// GPU depth post-processing Passes 2..7: 1D separable box blur with paired
+// bilinear fetches (half the texture reads, exact clamp-to-edge semantics).
+const char* const DEPTH_BLUR_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 v_plain;\n"
+    "uniform sampler2D u_src;\n"
+    "uniform vec2 u_step;\n"
+    "uniform int u_radius;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    float sum = texture(u_src, v_plain).r;\n"
+    "    int k = 1;\n"
+    "    for (; k + 1 <= u_radius; k += 2) {\n"
+    "        vec2 off = (float(k) + 0.5) * u_step;\n"
+    "        sum += 2.0 * (texture(u_src, v_plain + off).r\n"
+    "                    + texture(u_src, v_plain - off).r);\n"
+    "    }\n"
+    "    if (k <= u_radius) {\n"
+    "        vec2 off = float(k) * u_step;\n"
+    "        sum += texture(u_src, v_plain + off).r\n"
+    "             + texture(u_src, v_plain - off).r;\n"
+    "    }\n"
+    "    fragColor = vec4(sum / float(2 * u_radius + 1), 0.0, 0.0, 1.0);\n"
+    "}\n";
+
+// GPU depth post-processing Final Pass: splits normalised depth into overall
+// shape (low) and local detail (norm - low), applies kg/kl remap, and packs
+// the RGBA8 guide colour + final depth directly into the target depth slot.
+const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D u_guide;\n"
+    "uniform sampler2D u_norm;\n"
+    "uniform sampler2D u_low;\n"
+    "uniform float u_remapping;\n"
+    "uniform float u_conv;\n"
+    "uniform float u_kg;\n"
+    "uniform float u_kl;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    vec3 guide = texelFetch(u_guide, p, 0).rgb;\n"
+    "    float n = texelFetch(u_norm, p, 0).r;\n"
+    "    float v = n;\n"
+    "    if (u_remapping > 0.5) {\n"
+    "        float l = texelFetch(u_low, p, 0).r;\n"
+    "        v = clamp(u_conv + u_kg * (l - u_conv) + u_kl * (n - l), 0.0, 1.0);\n"
+    "    }\n"
+    "    fragColor = vec4(guide, v);\n"
+    "}\n";
+
 // Feeds the ambilight. Thirty two square is coarse enough to read as a wash
 // rather than as a blurred copy of the picture, and the same 4x4 box the depth
 // downscale uses is what keeps it steady: one tap per output texel and the

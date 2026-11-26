@@ -783,6 +783,9 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     free(ctx->depthLow);
     free(ctx->depthScratch);
     free(ctx->depthColSums);
+    free(ctx->depthSubRaw);
+    free(ctx->depthSubTau);
+    free(ctx->depthSubNorm);
 
     // Destroying the context below would take these anyway. Said explicitly so
     // the glow's resources go together with the swapchain it draws into.
@@ -1152,6 +1155,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // on the whole frame
     ctx->ambiBarDetect = 1;
     ctx->depthCropEnabled = 1;
+    atomic_init(&ctx->depthGpuPostEnabled, 1);
     depthCropInit(&ctx->depthCrop);
     atomic_init(&ctx->depthCutSeq, 0);
     atomic_init(&ctx->depthNewVideoSeq, 0);

@@ -384,6 +384,11 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_LETTERBOX "debug.moonlight.letterbox"
 // 1 crops letterbox/pillarbox before the depth model (default), 0 feeds full frame
 #define PROP_DEPTH_CROP "debug.dreama.depth.crop"
+// 1 runs temporal EMA, 3x separable box blur and remap on the GPU (default),
+// 0 falls back to the legacy CPU post-processing path for A/B comparison.
+#define PROP_DEPTH_GPU_POST "debug.dreama.depth.gpupost"
+// Interval between stage-thread per-stage timing log lines (5 s)
+#define DEPTH_PROF_LOG_NS 5000000000LL
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
 // shipped, and 0 draws the glow straight from the sample the way it was before
 #define PROP_GLOW_NORM "debug.moonlight.glownorm"
@@ -603,6 +608,60 @@ typedef struct XrCtx {
     float* depthLow;
     float* depthScratch;
     float* depthColSums;
+    // Subsampled (stride 4) buffers for low-cost CPU percentile statistics and
+    // overlay foreground histograms on the GPU post-processing path.
+    float* depthSubRaw;
+    float* depthSubTau;
+    float* depthSubNorm;
+    int depthSubCap;
+    // GPU depth post-processing resources owned exclusively by depthStageContext
+    atomic_int depthGpuPostEnabled;
+    int gpuPostReady;
+    int gpuEmaIndex;
+    int gpuEmaValid;
+    int lastPostWasGpu;
+    int profPathValid;
+    int pairHasGuideTex[DEPTH_PAIRS];
+    int64_t pairGuideUploadNs[DEPTH_PAIRS];
+    GLuint gpuPostVbo;
+    GLuint gpuEmaNormProgram;
+    GLint gpuEmaSizeUniform;
+    GLint gpuEmaAlphaUniform;
+    GLint gpuEmaSeedUniform;
+    GLint gpuEmaFallbackLoUniform;
+    GLint gpuEmaRangeLoUniform;
+    GLint gpuEmaRangeScaleUniform;
+    GLuint gpuBlurProgram;
+    GLint gpuBlurStepUniform;
+    GLint gpuBlurRadiusUniform;
+    GLuint gpuRemapProgram;
+    GLint gpuRemapOnUniform;
+    GLint gpuRemapConvUniform;
+    GLint gpuRemapKgUniform;
+    GLint gpuRemapKlUniform;
+    GLuint gpuRawTex;
+    GLuint gpuGuideTex[DEPTH_PAIRS];
+    GLuint gpuEmaTex[2];
+    GLuint gpuNormTex;
+    GLuint gpuBlurTex[2];
+    GLuint gpuEmaFbos[2];
+    GLuint gpuBlurFbos[2];
+    GLuint gpuSlotFbos[DEPTH_TEX_COUNT];
+    // Per-stage CPU profiling accumulators (stage thread only, logged every 5 s)
+    int64_t profWindowStartNs;
+    int profInputCount;
+    int64_t profInputWaitNs;
+    int64_t profInputConvNs;
+    int64_t profInputCutNs;
+    int profPostCount;
+    int64_t profEmaNs;
+    int64_t profStatsNs;
+    int64_t profNormNs;
+    int64_t profBlurNs;
+    int64_t profRemapNs;
+    int64_t profUploadNs;
+    int64_t profOverlayNs;
+    int64_t profTotalNs;
     float depthGlobal;
     float depthLocal;
     DepthRange depthRange;

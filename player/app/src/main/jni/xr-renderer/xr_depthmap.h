@@ -290,4 +290,51 @@ float depthCropEvalDepth(const float* activeDepth, int dw, int dh, DepthCropRect
 void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
                         float* outLo, float* outHi);
 
+// Input conversion: bottom-up RGBA8 PBO pixels -> top-down float32 RGB [0..1].
+// Uses ARM NEON row-vectorisation on AArch64 / ARMv7+NEON, scalar elsewhere.
+void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
+// Portable scalar reference for unit-test parity verification.
+void depthRgbaToRgbFloatScalar(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
+
+// Subsampling stride used on CPU for 2nd/98th percentile statistics and overlay
+// foreground histograms on the GPU post-processing path (4 -> 128x72 at 512x288,
+// 16x fewer samples, zero GPU readback stall).
+#define DEPTH_STATS_STRIDE 4
+
+// Extracts every stride-th texel on both axes (centred at stride/2) from a w x h
+// raw top-down depth map into outSub (dimensions outSubW x outSubH).
+void depthSubsampleRaw(const float* raw, int w, int h, int stride,
+                       float* outSub, int* outSubW, int* outSubH);
+
+// 2nd/98th percentile computed directly on a strided grid (no scratch allocation).
+void robustRangeSubsampled(const float* v, int w, int h, int stride,
+                           float* outLo, float* outHi);
+
+// Rounds a float to IEEE-754 binary16 (GL_R16F) precision for host-side reference
+// testing of the GPU fragment shader pipeline.
+float depthQuantizeFp16(float x);
+
+// Host-side C port of the GPU post-processing shaders (R32F temporal EMA + R16F
+// norm + 3x separable paired-bilinear box blur + remap + RGBA8 quantization) plus
+// stride-4 subsampled percentile statistics, used to verify parity with the CPU path.
+typedef struct {
+    float* emaR32f;     // w * h, bottom-up GL order (matches gpuEmaTex)
+    int emaValid;
+    float* subRaw;      // subW * subH
+    float* subTau;      // subW * subH
+    int subW, subH;
+    DepthRange range;
+    float* normR16f;    // w * h, bottom-up GL order
+    float* blurA;       // w * h
+    float* blurB;       // w * h
+} DepthGpuRefState;
+
+void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
+                     const unsigned char* guideRgbaBottomUp,
+                     int w, int h, float dtSec, float tauSec, float rangeTauSec,
+                     int resetTexel, int resetRange,
+                     int remapping, int rx, int ry,
+                     float conv, float kg, float kl,
+                     unsigned char* outRgbaBottomUp);
+
 #endif

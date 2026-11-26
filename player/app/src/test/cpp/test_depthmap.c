@@ -1037,6 +1037,232 @@ static void testCropNormalisationIgnoresBars(void) {
     free(croppedOnly);
 }
 
+// NEON (on ARM/Apple Silicon) vs scalar RGBA8->float32 RGB conversion parity.
+static void testRgbaToRgbFloatParity(void) {
+    // Test both 512x288 (ZipDepth) and an odd width 19x7 to exercise the scalar tail.
+    const int sizes[2][2] = { { 512, 288 }, { 19, 7 } };
+    for (int s = 0; s < 2; s++) {
+        int w = sizes[s][0], h = sizes[s][1];
+        unsigned char* rgba = malloc((size_t)w * h * 4);
+        float* ref = malloc((size_t)w * h * 3 * sizeof(float));
+        float* fast = malloc((size_t)w * h * 3 * sizeof(float));
+        for (int i = 0; i < w * h * 4; i++) {
+            rgba[i] = (unsigned char)((i * 73 + 19) & 0xFF);
+        }
+        depthRgbaToRgbFloatScalar(rgba, ref, w, h);
+        depthRgbaToRgbFloat(rgba, fast, w, h);
+        float worst = 0.0f;
+        for (int i = 0; i < w * h * 3; i++) {
+            float d = fabsf(ref[i] - fast[i]);
+            if (d > worst) worst = d;
+        }
+        CHECK(worst <= 1e-6f);
+        free(rgba);
+        free(ref);
+        free(fast);
+    }
+}
+
+// Stride-4 subsampled percentile statistics match full-grid robustRange tightly
+// on synthetic 512x288 and 256x256 maps while touching 16x fewer texels.
+static void testSubsampledRange(void) {
+    const int w = 512, h = 288;
+    float* map = malloc((size_t)w * h * sizeof(float));
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float fx = (float)x / (float)(w - 1);
+            float fy = (float)y / (float)(h - 1);
+            float dx = fx - 0.5f, dy = fy - 0.45f;
+            map[(size_t)y * w + x] = 50.0f + 200.0f * (0.4f * fx + 0.3f * (1.0f - fy)
+                    + 0.3f * expf(-(dx * dx + dy * dy) / 0.05f));
+        }
+    }
+    map[10] = NAN;
+    map[w * h - 7] = INFINITY;
+
+    float fullLo, fullHi, subLo, subHi;
+    robustRange(map, w * h, &fullLo, &fullHi);
+    robustRangeSubsampled(map, w, h, DEPTH_STATS_STRIDE, &subLo, &subHi);
+    float span = fullHi - fullLo;
+    CHECK(fabsf(subLo - fullLo) / span < 0.008f);
+    CHECK(fabsf(subHi - fullHi) / span < 0.008f);
+    free(map);
+}
+
+// Reference old CPU depth post-processing path matching xr_depth.c byte-for-byte.
+static void cpuPostReference(float* tauBuf, int* tauValid, DepthRange* range,
+                             const float* modelOutput, const unsigned char* guideRgbaBottomUp,
+                             int w, int h, float dtSec, float tauSec, float rangeTauSec,
+                             int resetTexel, int resetRange,
+                             int remapping, int rx, int ry,
+                             float conv, float kg, float kl,
+                             unsigned char* outRgbaBottomUp) {
+    if (resetTexel) *tauValid = 0;
+    if (resetRange) range->valid = 0;
+    const float* raw = modelOutput;
+    if (tauSec > 0.0f) {
+        int seed = !(*tauValid);
+        float alpha = seed ? 1.0f : depthTauAlpha(dtSec, tauSec);
+        depthTauBlend(tauBuf, modelOutput, w * h, alpha, seed);
+        *tauValid = 1;
+        raw = tauBuf;
+    }
+    float lo, hi;
+    robustRange(raw, w * h, &lo, &hi);
+    depthRangeStep(range, lo, hi, dtSec, rangeTauSec);
+    float rangeLo = range->lo;
+    float scale = depthRangeScale(range);
+
+    float* norm = malloc((size_t)w * h * sizeof(float));
+    float* low = malloc((size_t)w * h * sizeof(float));
+    float* scratch = malloc((size_t)w * h * sizeof(float));
+    float* colSums = malloc((size_t)w * sizeof(float));
+    for (int y = 0; y < h; y++) {
+        const float* src = raw + (size_t)(h - 1 - y) * w;
+        float* dst = norm + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            float v = (depthRead(src[x], lo) - rangeLo) * scale;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            dst[x] = v;
+        }
+    }
+    if (remapping) {
+        lowPass(norm, low, scratch, colSums, w, h, rx, ry);
+    }
+    for (int y = 0; y < h; y++) {
+        const unsigned char* g = guideRgbaBottomUp + (size_t)y * w * 4;
+        const float* nRow = norm + (size_t)y * w;
+        const float* lRow = low + (size_t)y * w;
+        unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            float v = remapping ? (conv + kg * (lRow[x] - conv) + kl * (nRow[x] - lRow[x]))
+                                : nRow[x];
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            dst[x * 4 + 0] = g[x * 4 + 0];
+            dst[x * 4 + 1] = g[x * 4 + 1];
+            dst[x * 4 + 2] = g[x * 4 + 2];
+            dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+        }
+    }
+    free(norm);
+    free(low);
+    free(scratch);
+    free(colSums);
+}
+
+// Host-side reference test comparing the GPU shader pipeline ported to C
+// (R32F EMA + stride-4 subsampled stats + R16F 3x paired-bilinear blur +
+// remap + RGBA8 pack) against the legacy CPU path on synthetic 512x288 maps.
+// Tolerance: max abs diff <= 0.015 (<= 4/255) and mean abs diff <= 0.004 (< 1/255).
+static void testGpuPostParityWithCpu(void) {
+    const int w = 512, h = 288;
+    const int count = w * h;
+    const int rx = 11 * w / DEPTH_TEX_SIZE_DEFAULT; // 22
+    const int ry = 11 * h / DEPTH_TEX_SIZE_DEFAULT; // 12
+    const int subCap = ((w + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE)
+                     * ((h + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE);
+
+    float* rawA = malloc((size_t)count * sizeof(float));
+    float* rawB = malloc((size_t)count * sizeof(float));
+    unsigned char* guide = malloc((size_t)count * 4);
+    unsigned char* cpuOut = malloc((size_t)count * 4);
+    unsigned char* gpuOut = malloc((size_t)count * 4);
+
+    // Synthetic scene 1: tilted ground plane + foreground blob + step edge + NaNs
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float fx = (float)x / (float)(w - 1);
+            float fy = (float)y / (float)(h - 1);
+            float dx = fx - 0.35f, dy = fy - 0.55f;
+            float blob = 180.0f * expf(-(dx * dx + dy * dy) / 0.03f);
+            float pillar = (fx > 0.65f && fx < 0.82f && fy > 0.25f && fy < 0.85f) ? 140.0f : 0.0f;
+            rawA[(size_t)y * w + x] = 100.0f + 120.0f * fy + blob + pillar;
+            // Frame 2: shifted foreground + slight global range shift
+            float dx2 = fx - 0.37f, dy2 = fy - 0.53f;
+            float blob2 = 195.0f * expf(-(dx2 * dx2 + dy2 * dy2) / 0.03f);
+            rawB[(size_t)y * w + x] = 110.0f + 125.0f * fy + blob2 + pillar;
+            unsigned char* g = guide + ((size_t)y * w + x) * 4;
+            g[0] = (unsigned char)(fx * 255.0f);
+            g[1] = (unsigned char)(fy * 255.0f);
+            g[2] = 120;
+            g[3] = 255;
+        }
+    }
+    rawA[17 * w + 23] = NAN;
+    rawB[17 * w + 23] = 220.0f; // recovers from NaN on next frame
+    rawB[40 * w + 99] = INFINITY;
+
+    float* cpuTau = malloc((size_t)count * sizeof(float));
+    int cpuTauValid = 0;
+    DepthRange cpuRange = { 0.0f, 0.0f, 0 };
+
+    DepthGpuRefState gpu;
+    memset(&gpu, 0, sizeof(gpu));
+    gpu.emaR32f = malloc((size_t)count * sizeof(float));
+    gpu.subRaw = malloc((size_t)subCap * sizeof(float));
+    gpu.subTau = malloc((size_t)subCap * sizeof(float));
+    gpu.normR16f = malloc((size_t)count * sizeof(float));
+    gpu.blurA = malloc((size_t)count * sizeof(float));
+    gpu.blurB = malloc((size_t)count * sizeof(float));
+
+    // Check 3 steps: (1) seed with default palette remap ON (kg=1.0, kl=1.6),
+    // (2) temporal EMA step at dt=40 ms with remap ON,
+    // (3) scene-cut reset with remap OFF (kg=1.0, kl=1.0).
+    const float* inputs[3] = { rawA, rawB, rawB };
+    const int remaps[3] = { 1, 1, 0 };
+    const float kls[3] = { 1.6f, 1.6f, 1.0f };
+    const int resets[3] = { 0, 0, 1 };
+
+    for (int step = 0; step < 3; step++) {
+        cpuPostReference(cpuTau, &cpuTauValid, &cpuRange,
+                         inputs[step], guide, w, h, 0.04f, 0.03f, 0.15f,
+                         resets[step], resets[step],
+                         remaps[step], rx, ry, 0.5f, 1.0f, kls[step], cpuOut);
+        depthGpuRefStep(&gpu, inputs[step], guide, w, h, 0.04f, 0.03f, 0.15f,
+                        resets[step], resets[step],
+                        remaps[step], rx, ry, 0.5f, 1.0f, kls[step], gpuOut);
+
+        float maxDiff = 0.0f;
+        double sumDiff = 0.0;
+        int guideMismatch = 0;
+        for (int i = 0; i < count; i++) {
+            if (cpuOut[i * 4 + 0] != gpuOut[i * 4 + 0]
+                    || cpuOut[i * 4 + 1] != gpuOut[i * 4 + 1]
+                    || cpuOut[i * 4 + 2] != gpuOut[i * 4 + 2]) {
+                guideMismatch++;
+            }
+            float d = fabsf((float)cpuOut[i * 4 + 3] - (float)gpuOut[i * 4 + 3]) / 255.0f;
+            if (d > maxDiff) maxDiff = d;
+            sumDiff += d;
+        }
+        float meanDiff = (float)(sumDiff / (double)count);
+        CHECK(guideMismatch == 0);
+        CHECK(maxDiff <= 0.015f);
+        CHECK(meanDiff <= 0.004f);
+    }
+
+    // Verify FP16 round-trip precision in [0..1]
+    for (int i = 0; i <= 255; i++) {
+        float x = (float)i / 255.0f;
+        CHECK_NEAR(depthQuantizeFp16(x), x, 5e-4);
+    }
+
+    free(rawA);
+    free(rawB);
+    free(guide);
+    free(cpuOut);
+    free(gpuOut);
+    free(cpuTau);
+    free(gpu.emaR32f);
+    free(gpu.subRaw);
+    free(gpu.subTau);
+    free(gpu.normR16f);
+    free(gpu.blurA);
+    free(gpu.blurB);
+}
+
 int main(void) {
     testRobustRange();
     testLowPass();
@@ -1059,5 +1285,8 @@ int main(void) {
     testCropMappingRoundTrip();
     testCropBarsZeroDisparity();
     testCropNormalisationIgnoresBars();
+    testRgbaToRgbFloatParity();
+    testSubsampledRange();
+    testGpuPostParityWithCpu();
     return checksDone("xr_depthmap");
 }

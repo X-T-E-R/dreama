@@ -1,5 +1,8 @@
 #include <math.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "xr_depthmap.h"
 #include "xr_shared.h"
@@ -695,5 +698,331 @@ void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
     *outHi = lo + (hiBin + 1) / scale;
     if (!(*outHi - *outLo >= depthSpanFloor(*outLo))) {
         *outHi = *outLo + depthSpanFloor(*outLo);
+    }
+}
+
+void depthRgbaToRgbFloatScalar(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h) {
+    const float inv255 = 1.0f / 255.0f;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* src = rgbaBottomUp + (size_t)(h - 1 - y) * w * 4;
+        float* dst = rgbTopDown + (size_t)y * w * 3;
+        for (int x = 0; x < w; x++) {
+            dst[x * 3 + 0] = src[x * 4 + 0] * inv255;
+            dst[x * 3 + 1] = src[x * 4 + 1] * inv255;
+            dst[x * 3 + 2] = src[x * 4 + 2] * inv255;
+        }
+    }
+}
+
+void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float inv255 = 1.0f / 255.0f;
+    const float32x4_t scale = vdupq_n_f32(inv255);
+    for (int y = 0; y < h; y++) {
+        const unsigned char* src = rgbaBottomUp + (size_t)(h - 1 - y) * w * 4;
+        float* dst = rgbTopDown + (size_t)y * w * 3;
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint8x8x4_t px = vld4_u8(src + (size_t)x * 4);
+            uint16x8_t r16 = vmovl_u8(px.val[0]);
+            uint16x8_t g16 = vmovl_u8(px.val[1]);
+            uint16x8_t b16 = vmovl_u8(px.val[2]);
+
+            float32x4x3_t lo;
+            lo.val[0] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), scale);
+            lo.val[1] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), scale);
+            lo.val[2] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), scale);
+            vst3q_f32(dst + (size_t)x * 3, lo);
+
+            float32x4x3_t hi;
+            hi.val[0] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), scale);
+            hi.val[1] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), scale);
+            hi.val[2] = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), scale);
+            vst3q_f32(dst + (size_t)(x + 4) * 3, hi);
+        }
+        for (; x < w; x++) {
+            dst[x * 3 + 0] = src[x * 4 + 0] * inv255;
+            dst[x * 3 + 1] = src[x * 4 + 1] * inv255;
+            dst[x * 3 + 2] = src[x * 4 + 2] * inv255;
+        }
+    }
+#else
+    depthRgbaToRgbFloatScalar(rgbaBottomUp, rgbTopDown, w, h);
+#endif
+}
+
+void depthSubsampleRaw(const float* raw, int w, int h, int stride,
+                       float* outSub, int* outSubW, int* outSubH) {
+    if (stride < 1) stride = 1;
+    int sx0 = w >= stride ? stride / 2 : 0;
+    int sy0 = h >= stride ? stride / 2 : 0;
+    int sw = 0, sh = 0;
+    for (int y = sy0; y < h; y += stride) {
+        const float* row = raw + (size_t)y * w;
+        int col = 0;
+        for (int x = sx0; x < w; x += stride) {
+            outSub[(size_t)sh * ((w - sx0 + stride - 1) / stride) + col] = row[x];
+            col++;
+        }
+        sw = col;
+        sh++;
+    }
+    if (outSubW != NULL) *outSubW = sw;
+    if (outSubH != NULL) *outSubH = sh;
+}
+
+void robustRangeSubsampled(const float* v, int w, int h, int stride,
+                           float* outLo, float* outHi) {
+    if (v == NULL || w <= 0 || h <= 0) {
+        *outLo = 0.0f;
+        *outHi = 1.0f;
+        return;
+    }
+    if (stride < 1) stride = 1;
+    int sx0 = w >= stride ? stride / 2 : 0;
+    int sy0 = h >= stride ? stride / 2 : 0;
+    float lo = INFINITY, hi = -INFINITY;
+    int finite = 0;
+    for (int y = sy0; y < h; y += stride) {
+        const float* row = v + (size_t)y * w;
+        for (int x = sx0; x < w; x += stride) {
+            float val = row[x];
+            if (!isfinite(val)) {
+                continue;
+            }
+            if (val < lo) lo = val;
+            if (val > hi) hi = val;
+            finite++;
+        }
+    }
+    if (finite == 0) {
+        *outLo = 0.0f;
+        *outHi = 1.0f;
+        return;
+    }
+    if (hi <= lo) {
+        *outLo = lo;
+        *outHi = lo + fmaxf(1.0f, depthSpanFloor(lo));
+        return;
+    }
+    int hist[DEPTH_HIST_BINS];
+    memset(hist, 0, sizeof(hist));
+    float scale = DEPTH_HIST_BINS / (hi - lo);
+    for (int y = sy0; y < h; y += stride) {
+        const float* row = v + (size_t)y * w;
+        for (int x = sx0; x < w; x += stride) {
+            float val = row[x];
+            if (!isfinite(val)) {
+                continue;
+            }
+            int b = (int)((val - lo) * scale);
+            if (b < 0) b = 0;
+            if (b >= DEPTH_HIST_BINS) b = DEPTH_HIST_BINS - 1;
+            hist[b]++;
+        }
+    }
+    int loTarget = (int)(finite * 0.02f);
+    int hiTarget = (int)(finite * 0.98f);
+    int acc = 0, loBin = 0, hiBin = DEPTH_HIST_BINS - 1;
+    for (int b = 0; b < DEPTH_HIST_BINS; b++) {
+        acc += hist[b];
+        if (acc >= loTarget) {
+            loBin = b;
+            break;
+        }
+    }
+    acc = 0;
+    for (int b = 0; b < DEPTH_HIST_BINS; b++) {
+        acc += hist[b];
+        if (acc >= hiTarget) {
+            hiBin = b;
+            break;
+        }
+    }
+    *outLo = lo + loBin / scale;
+    *outHi = lo + (hiBin + 1) / scale;
+    if (!(*outHi - *outLo >= depthSpanFloor(*outLo))) {
+        *outHi = *outLo + depthSpanFloor(*outLo);
+    }
+}
+
+float depthQuantizeFp16(float x) {
+    if (!isfinite(x)) {
+        return x;
+    }
+    uint32_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    uint32_t sign = (bits >> 31) & 1u;
+    int exp = (int)((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp > 15) {
+        return sign ? -65504.0f : 65504.0f;
+    }
+    if (exp < -24) {
+        return sign ? -0.0f : 0.0f;
+    }
+    if (exp < -14) {
+        // Subnormal binary16: 10-bit mantissa shifted down
+        uint32_t fullMant = mant | 0x800000u;
+        int shift = -14 - exp + 13;
+        uint32_t halfMant = (fullMant + (1u << (shift - 1))) >> shift;
+        float res = ldexpf((float)halfMant, -24);
+        return sign ? -res : res;
+    }
+    // Normal binary16: round 23-bit mantissa to 10 bits (round-to-nearest-even)
+    uint32_t roundBit = (mant >> 12) & 1u;
+    uint32_t sticky = mant & 0xFFFu;
+    uint32_t hMant = mant >> 13;
+    if (roundBit && (sticky || (hMant & 1u))) {
+        hMant++;
+        if (hMant == 0x400u) {
+            hMant = 0;
+            exp++;
+            if (exp > 15) {
+                return sign ? -65504.0f : 65504.0f;
+            }
+        }
+    }
+    uint32_t outBits = (sign << 31) | ((uint32_t)(exp + 127) << 23) | (hMant << 13);
+    float out = 0.0f;
+    memcpy(&out, &outBits, sizeof(out));
+    return out;
+}
+
+// Simulates GL_LINEAR + GL_CLAMP_TO_EDGE 1D sampling along one axis, matching
+// DEPTH_BLUR_FRAGMENT_SRC's paired-bilinear shader exactly.
+static float sampleLinear1D(const float* src, int w, int h, int x, int y,
+                            float uvOffX, float uvOffY) {
+    float fx = ((float)x + 0.5f) + uvOffX * (float)w - 0.5f;
+    float fy = ((float)y + 0.5f) + uvOffY * (float)h - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > (float)(w - 1)) fx = (float)(w - 1);
+    if (fy < 0.0f) fy = 0.0f;
+    if (fy > (float)(h - 1)) fy = (float)(h - 1);
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float s00 = src[(size_t)y0 * w + x0];
+    float s10 = src[(size_t)y0 * w + x1];
+    float s01 = src[(size_t)y1 * w + x0];
+    float s11 = src[(size_t)y1 * w + x1];
+    float a = s00 + tx * (s10 - s00);
+    float b = s01 + tx * (s11 - s01);
+    return a + ty * (b - a);
+}
+
+static void gpuBlurPassRef(const float* src, float* dst, int w, int h, int radius, int horiz) {
+    float stepX = horiz ? 1.0f / (float)w : 0.0f;
+    float stepY = horiz ? 0.0f : 1.0f / (float)h;
+    float inv = 1.0f / (float)(2 * radius + 1);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float sum = sampleLinear1D(src, w, h, x, y, 0.0f, 0.0f);
+            int k = 1;
+            for (; k + 1 <= radius; k += 2) {
+                float off = (float)k + 0.5f;
+                sum += 2.0f * (sampleLinear1D(src, w, h, x, y, off * stepX, off * stepY)
+                             + sampleLinear1D(src, w, h, x, y, -off * stepX, -off * stepY));
+            }
+            if (k <= radius) {
+                float off = (float)k;
+                sum += sampleLinear1D(src, w, h, x, y, off * stepX, off * stepY)
+                     + sampleLinear1D(src, w, h, x, y, -off * stepX, -off * stepY);
+            }
+            dst[(size_t)y * w + x] = depthQuantizeFp16(sum * inv);
+        }
+    }
+}
+
+void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
+                     const unsigned char* guideRgbaBottomUp,
+                     int w, int h, float dtSec, float tauSec, float rangeTauSec,
+                     int resetTexel, int resetRange,
+                     int remapping, int rx, int ry,
+                     float conv, float kg, float kl,
+                     unsigned char* outRgbaBottomUp) {
+    if (resetTexel) {
+        st->emaValid = 0;
+    }
+    if (resetRange) {
+        st->range.valid = 0;
+    }
+
+    int seed = !(tauSec > 0.0f) || !st->emaValid;
+    float alpha = seed ? 1.0f : depthTauAlpha(dtSec, tauSec);
+
+    // 1) CPU subsampled EMA + 2/98 percentile + range EMA
+    int sw = 0, sh = 0;
+    depthSubsampleRaw(modelOutput, w, h, DEPTH_STATS_STRIDE, st->subRaw, &sw, &sh);
+    st->subW = sw;
+    st->subH = sh;
+    depthTauBlend(st->subTau, st->subRaw, sw * sh, alpha, seed);
+    float lo, hi;
+    robustRange(st->subTau, sw * sh, &lo, &hi);
+    depthRangeStep(&st->range, lo, hi, dtSec, rangeTauSec);
+    float rangeLo = st->range.lo;
+    float rangeScale = depthRangeScale(&st->range);
+
+    // 2) GPU Pass 1 (DEPTH_EMA_NORM_FRAGMENT_SRC): R32F EMA + R16F normalized depth
+    for (int y = 0; y < h; y++) {
+        const float* rawRow = modelOutput + (size_t)(h - 1 - y) * w;
+        float* emaRow = st->emaR32f + (size_t)y * w;
+        float* normRow = st->normR16f + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            float rawVal = rawRow[x];
+            int rawFinite = isfinite(rawVal);
+            float emaVal;
+            if (seed) {
+                emaVal = rawVal;
+            }
+            else {
+                float prevVal = emaRow[x];
+                int prevFinite = isfinite(prevVal);
+                if (rawFinite) {
+                    emaVal = prevFinite ? (prevVal + alpha * (rawVal - prevVal)) : rawVal;
+                }
+                else {
+                    emaVal = prevVal;
+                }
+            }
+            emaRow[x] = emaVal;
+            float readVal = isfinite(emaVal) ? emaVal : lo;
+            float n = (readVal - rangeLo) * rangeScale;
+            if (n < 0.0f) n = 0.0f;
+            if (n > 1.0f) n = 1.0f;
+            normRow[x] = depthQuantizeFp16(n);
+        }
+    }
+    st->emaValid = (tauSec > 0.0f) ? 1 : 0;
+
+    // 3) GPU Passes 2-7 (DEPTH_BLUR_FRAGMENT_SRC): 3x separable paired-bilinear box blur
+    if (remapping) {
+        gpuBlurPassRef(st->normR16f, st->blurA, w, h, rx, 1);
+        gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
+        gpuBlurPassRef(st->blurB, st->blurA, w, h, rx, 1);
+        gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
+        gpuBlurPassRef(st->blurB, st->blurA, w, h, rx, 1);
+        gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
+    }
+
+    // 4) GPU Final Pass (DEPTH_REMAP_PACK_FRAGMENT_SRC): remap + pack into RGBA8
+    for (int y = 0; y < h; y++) {
+        const float* normRow = st->normR16f + (size_t)y * w;
+        const float* lowRow = st->blurB + (size_t)y * w;
+        const unsigned char* gRow = guideRgbaBottomUp + (size_t)y * w * 4;
+        unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            float n = normRow[x];
+            float v = remapping ? (conv + kg * (lowRow[x] - conv) + kl * (n - lowRow[x])) : n;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            dst[x * 4 + 0] = gRow[x * 4 + 0];
+            dst[x * 4 + 1] = gRow[x * 4 + 1];
+            dst[x * 4 + 2] = gRow[x * 4 + 2];
+            dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+        }
     }
 }
