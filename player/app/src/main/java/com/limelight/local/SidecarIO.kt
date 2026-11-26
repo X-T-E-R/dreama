@@ -72,25 +72,61 @@ interface CancelTokenManagedStream
  * headers, query secrets, or raw plugin track IDs ever enter LimeLog (N1 / D1).
  */
 object DiagnosticLogSanitizer {
+    private const val SECRET_KEY_STEM =
+        "(?:key|token|sig|sign|sess|jct|csrf|auth|pass|secret|pwd|cookie|w_rid|dedeuserid|buvid\\w*)"
+
     // 1. Redact everything after Cookie / Set-Cookie / Authorization to end of line
     private val HEADER_LINE_SECRET_RE = Regex(
         """(?i)(?<![A-Za-z0-9_-])((?:set-)?cookie|authorization)\s*[:=][^\r\n]*""",
     )
     // 2. Strip full http(s) URLs
     private val FULL_URL_RE = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
-    // 3. Strip scheme-less host/path URLs (e.g. api.bilibili.com/x/v2/dm?access_key=...)
+    // 3. Strip scheme-less user:pass@host credentials (F2)
+    private val USERINFO_HOST_RE = Regex(
+        """(?i)(?<![A-Za-z0-9._-])[^\s:/@"'<>]+:[^\s/@"'<>]+@[a-z0-9.-]+(?::\d{1,5})?(?:/[^\s"'<>]*)?""",
+    )
+    // 4. Strip scheme-less host/path URLs (e.g. api.bilibili.com/x/v2/dm?access_key=...)
     private val SCHEMELESS_URL_RE = Regex(
         """(?i)(?<![A-Za-z0-9@._-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d{1,5})?/[^\s"'<>]*""",
     )
-    // 4. Redact query/semicolon secret params regardless of underscore prefix/suffix
+    // 5. Redact query/semicolon secret params regardless of underscore prefix/suffix (including w_rid, DedeUserID, buvid3)
     private val QUERY_SECRET_RE = Regex(
-        """(?i)([?&;]\w*(?:key|token|sig|sign|sess|jct|csrf|auth|pass|secret|pwd|cookie)\w*=)[^&#;\s"'<>]+""",
+        """(?i)([?&;]\w*$SECRET_KEY_STEM\w*=)[^&#;\s"'<>]+""",
     )
-    // 5. Redact remaining standalone secret key=value / key: value tokens (including Bearer/Basic)
+    // 6. Redact remaining standalone secret key=value / key: value tokens (supports single/double quoted keys & values, F2)
     private val KV_SECRET_RE = Regex(
-        """(?i)(?<![A-Za-z0-9])([\w-]*(?:key|token|sig|sign|sess|jct|csrf|auth|pass|secret|pwd|cookie)[\w-]*\s*[:=]\s*(?:(?:bearer|basic)\s+)?)[^\s&;,"'\r\n]+""",
+        """(?i)(?<![A-Za-z0-9])(["']?[\w-]*$SECRET_KEY_STEM[\w-]*["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?["']?)[^\s&;,"'}\]\r\n]+""",
+    )
+    // 7. Redact bare Bearer / Basic auth tokens outside Authorization headers (F2)
+    private val BARE_AUTH_SCHEME_RE = Regex(
+        """(?i)(?<![A-Za-z0-9_-])(bearer|basic)\s+[^\s&;,"'}\]\r\n]+""",
     )
     private val WS_RE = Regex("""[\r\n\t]+""")
+
+    private fun percentDecodeOnce(input: String): String {
+        if (input.indexOf('%') < 0) return input
+        val n = input.length
+        val sb = StringBuilder(n)
+        var i = 0
+        while (i < n) {
+            val c = input[i]
+            if (c == '%' && i + 2 < n) {
+                val hi = Character.digit(input[i + 1], 16)
+                val lo = Character.digit(input[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    val b = (hi shl 4) or lo
+                    if (b in 0x20..0x7E) {
+                        sb.append(b.toChar())
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
 
     @JvmStatic
     @JvmOverloads
@@ -101,11 +137,14 @@ object DiagnosticLogSanitizer {
     ): String {
         if (raw.isNullOrBlank()) return ""
         var out = PluginLogger.redact(raw, knownSecrets)
+        out = percentDecodeOnce(out)
         out = HEADER_LINE_SECRET_RE.replace(out, "$1=<redacted>")
         out = FULL_URL_RE.replace(out, "<url>")
+        out = USERINFO_HOST_RE.replace(out, "<redacted>@<host>")
         out = SCHEMELESS_URL_RE.replace(out, "<url>")
         out = QUERY_SECRET_RE.replace(out, "$1<redacted>")
         out = KV_SECRET_RE.replace(out, "$1<redacted>")
+        out = BARE_AUTH_SCHEME_RE.replace(out, "$1 <redacted>")
         val collapsed = WS_RE.replace(out, " ").trim()
         return if (collapsed.length <= maxLen) collapsed else collapsed.substring(0, maxLen) + "..."
     }
@@ -360,15 +399,30 @@ object LocalSidecarResolver {
     }
 
     /**
-     * Returns true when a local (`file://` or `content://`) video on Android 11+ (API 30+)
-     * lacks `Environment.isExternalStorageManager()`, meaning Scoped Storage may hide non-media
-     * sibling `.srt`/`.ass`/`.ssa`/`.vtt`/`.xml` files created by other apps (T6).
+     * Returns true ONLY for local `file://` URIs and Android MediaStore (`content://media/...`)
+     * URIs — explicitly excluding SAF / third-party `content://` providers where All Files Access
+     * would not apply (F3).
+     */
+    @JvmStatic
+    fun isLocalFileOrMediaStoreUri(videoUri: Uri?): Boolean {
+        if (videoUri == null) return false
+        val scheme = videoUri.scheme?.lowercase(Locale.US).orEmpty()
+        if (scheme == "file") return true
+        if (scheme == "content") {
+            val auth = videoUri.authority?.lowercase(Locale.US).orEmpty()
+            return auth == MediaStore.AUTHORITY
+        }
+        return false
+    }
+
+    /**
+     * Returns true when a local (`file://` or MediaStore `content://media/...`) video on Android
+     * 11+ (API 30+) lacks `Environment.isExternalStorageManager()`, meaning Scoped Storage may
+     * hide non-media sibling `.srt`/`.ass`/`.ssa`/`.vtt`/`.xml` files (T6 / F3).
      */
     @JvmStatic
     fun needsAllFilesAccessForLocalSidecars(context: Context, videoUri: Uri?): Boolean {
-        if (videoUri == null) return false
-        val scheme = videoUri.scheme?.lowercase(Locale.US).orEmpty()
-        if (scheme != "file" && scheme != "content") return false
+        if (!isLocalFileOrMediaStoreUri(videoUri)) return false
         if (Build.VERSION.SDK_INT < 30) return false
         return runCatching { !Environment.isExternalStorageManager() }.getOrDefault(false)
     }

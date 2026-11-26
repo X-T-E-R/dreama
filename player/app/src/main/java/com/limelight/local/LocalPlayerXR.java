@@ -170,6 +170,7 @@ public class LocalPlayerXR extends Activity
     private volatile boolean subtitleGlUnavailableUi;
     private volatile boolean localSidecarPermissionNeededUi;
     private volatile boolean canOpenAllFilesSettingsUi;
+    private boolean awaitingAllFilesSettingsReturn;
     private volatile boolean paletteOpenUi;
     private volatile boolean danmakuSupportedUi;
     private volatile boolean danmakuOnUi = true;
@@ -1857,8 +1858,10 @@ public class LocalPlayerXR extends Activity
         if (res.getOpenAllFilesSettingsRequested()) {
             main.post(() -> {
                 try {
+                    awaitingAllFilesSettingsReturn = true;
                     startActivity(LocalSidecarResolver.createAllFilesAccessIntent(this));
                 } catch (Exception e) {
+                    awaitingAllFilesSettingsReturn = false;
                     LimeLog.warning("depth3d: unable to open all-files access settings: " + e.getClass().getSimpleName());
                 }
             });
@@ -2247,6 +2250,10 @@ public class LocalPlayerXR extends Activity
                     conn.setRequestProperty(e.getKey(), e.getValue());
                 }
             }
+            // F4/T1: disable HTTP keep-alive on sidecar fetches so JDK HttpURLConnection never
+            // wraps the body in KeepAliveStream (whose close() drains remaining slow-drip bytes
+            // during disconnect() instead of immediately closing the socket).
+            conn.setRequestProperty("Connection", "close");
             final Closeable disconnectHandle = conn::disconnect;
             if (cancelToken != null) {
                 cancelToken.register(disconnectHandle);
@@ -2722,14 +2729,60 @@ public class LocalPlayerXR extends Activity
     // ---- lifecycle ----
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (awaitingAllFilesSettingsReturn) {
+            awaitingAllFilesSettingsReturn = false;
+            reprobeLocalSidecarsIfAllFilesGranted();
+        }
+    }
+
+    /**
+     * F3: When returning from the system All Files Access grant screen, re-probe local sidecar
+     * subtitles and danmaku XML for the current video without restarting ExoPlayer playback.
+     */
+    private void reprobeLocalSidecarsIfAllFilesGranted() {
+        if (PluginHostGuards.isPluginSource(sourceKind) || castId != 0 || !localSidecarPermissionNeededUi) {
+            return;
+        }
+        Intent in = getIntent();
+        Uri uri = in != null ? in.getData() : null;
+        if (uri == null || LocalSidecarResolver.needsAllFilesAccessForLocalSidecars(this, uri)) {
+            return;
+        }
+        localSidecarPermissionNeededUi = false;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setLocalSidecarPermissionNeeded(false);
+                XrRenderer xr = renderer;
+                if (xr != null) {
+                    redrawPaletteOnWorker(xr);
+                }
+            }
+        });
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.probeNonPluginSidecars(uri, headers);
+        }
+        DanmakuSessionManager dm = danmakuManager;
+        if (dm != null) {
+            String nonPluginSrcId = in.getStringExtra(EXTRA_SOURCE_ID);
+            if (nonPluginSrcId == null || nonPluginSrcId.isEmpty()) {
+                nonPluginSrcId = sourceKind != null ? sourceKind.name().toLowerCase(Locale.US) : "local";
+            }
+            dm.bindSidecarXmlSource(uri, headers, position(), danmakuMergeDuplicatesUi, nonPluginSrcId);
+        }
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
         // Before the first focus a boundary prompt can stop us without the
-        // user having left; after it, a stop means they did
+        // user having left; after it, a stop means they did (unless returning from All Files Access settings, F3)
         saveProgress();
         postToPaletteWorker(() -> handleSaveDirectiveOnWorker(paletteSaveDebouncer.onForceFlush()));
         XrRenderer r = renderer;
-        if (r != null && r.hasBeenFocused()) {
+        if (!awaitingAllFilesSettingsReturn && r != null && r.hasBeenFocused()) {
             finish();
         }
     }

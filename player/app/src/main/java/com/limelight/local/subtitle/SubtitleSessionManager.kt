@@ -657,8 +657,8 @@ class SubtitleSessionManager @JvmOverloads constructor(
         } else {
             sidecarOpener.open(videoUri, subtitleUrl, headers)
         }
-        if (stream != null && cancelToken.isCancelled) {
-            runCatching { stream.close() }
+        if (cancelToken.isCancelled) {
+            if (stream != null) runCatching { stream.close() }
             throw java.io.InterruptedIOException("Sidecar request cancelled")
         }
         return stream
@@ -682,20 +682,21 @@ class SubtitleSessionManager @JvmOverloads constructor(
             val result = withContext(SidecarCancelElement(cancelToken)) {
                 block()
             }
-            if (timedOut.get() && parentJob.isActive) {
-                throw SidecarDeadlineException(phase, deadlineMs)
-            }
+            // F6: cancel the timer before returning; a normal return is never treated as timed out!
+            deadlineTimer.cancel()
             if (!parentJob.isActive) {
                 throw CancellationException("Sidecar $phase cancelled")
             }
             return result
         } catch (ce: CancellationException) {
+            deadlineTimer.cancel()
             cancelToken.cancel()
             if (timedOut.get() && parentJob.isActive) {
                 throw SidecarDeadlineException(phase, deadlineMs)
             }
             throw ce
         } catch (t: Throwable) {
+            deadlineTimer.cancel()
             if (timedOut.get() && parentJob.isActive) {
                 throw SidecarDeadlineException(phase, deadlineMs)
             }
