@@ -1,7 +1,9 @@
 // GPU-accelerated instanced danmaku compositor with 2048x2048 premultiplied RGBA8
-// glyph/emoji/stroke atlas, slot-generation gating, anchor-based monotonic 72/90 Hz
-// clock, bounded incremental glTexSubImage2D uploads, staggered 4-stage lazy GL init,
-// and per-eye stereoscopic rendering.
+// glyph/emoji/stroke atlas, 3072x1152 eye swapchains placed physically at d_mid,
+// off-picture soft backing & adjusting outline (0 extra layers), optional screen-plane
+// drop shadow (1 lazy layer, default OFF), slot-generation gating, anchor-based
+// monotonic 72/90 Hz clock, bounded incremental glTexSubImage2D uploads, and staggered
+// 4-stage lazy GL init.
 // Strictly gated on ctx->localMedia AND active enabled danmaku so PC streaming and
 // videos without active danmaku allocate zero GPU resources.
 
@@ -19,8 +21,8 @@
 
 // Bounded ring buffer for partial atlas uploads from the danmaku worker thread
 #define DANMAKU_UPLOAD_QUEUE_CAP 32
-// Max bytes for a single rasterized RGBA8 danmaku patch (1024 x 96 x 4 B = 393,216 B)
-#define DANMAKU_PATCH_MAX_BYTES  409600
+// Max bytes for a single rasterized RGBA8 danmaku patch (1024 x 108 x 4 B = 442,368 B)
+#define DANMAKU_PATCH_MAX_BYTES  458752
 
 typedef struct {
     int used;
@@ -54,9 +56,18 @@ typedef struct {
     int pendingCurveMode;
     float pendingCustomCurvePct;
     int pendingFloatAuto;
-    int pendingFloatAutoOffset;
-    int pendingFloatFixedSteps;
-    float pendingLayerSpreadDeg;
+    float pendingFloatPct;
+    float pendingSpreadPct;
+    int pendingPosition;
+    int pendingArea;
+    float pendingOverhangDeg;
+    float pendingGapDeg;
+    int pendingRows;
+    float pendingFontDeg;
+    int pendingBackingMode;
+    int pendingShadowOn;
+    int pendingDebugLiftInsideCap;
+    int pendingOutlineRequested;
     int pendingAnimateDepth;
     int pendingCount;
     DanmakuNativeItem pendingItems[DANMAKU_MAX_ITEMS];
@@ -68,25 +79,61 @@ typedef struct {
     int curveMode;
     float customCurvePct;
     int floatAuto;
-    int floatAutoOffset;
-    int floatFixedSteps;
-    float layerSpreadDeg;
+    float floatPct;
+    float spreadPct;
+    int position;
+    int area;
+    float overhangDeg;
+    float gapDeg;
+    int rows;
+    float fontDeg;
+    int backingMode;
+    int shadowOn;
+    int debugLiftInsideCap;
+    int outlineRequested;
+    float backingAlphaCurrent;
+    int lastRenderedEffectivePos;
+    float posFadeAlpha;
 
     // Render-thread GL & OpenXR resources (staggered 4-stage lazy init only when enabled)
     int glInitStage; // 0: shaders/VAO, 1: atlas/FBO, 2: left eye chain, 3: right eye chain+scratch, 4: ready
     int glReady;
     atomic_int glFailed; // latched 1 on any GL/swapchain init error; never retries per frame
     GLuint program;
+    GLuint bgProgram;
+    GLuint shadowProgram;
     GLuint vao;
+    GLuint bgVao;
     GLuint quadVbo;
     GLuint instVbo;
     GLuint atlasTex;
     GLuint fbo;
     GLint eyeSignUniform;
-    GLint screenFovUniform;
+    GLint zoneWidthUniform;
+    GLint midPhiUniform;
     GLint globalOpacityUniform;
     GLint featherUUniform;
     GLint atlasUniform;
+
+    // Off-picture backing & outline shader uniforms (bgProgram)
+    GLint bgPassModeUniform;
+    GLint bgBackingAlphaUniform;
+    GLint bgBackingShiftUUniform;
+    GLint bgPicRectUniform;
+    GLint bgFeatherUVUniform;
+    GLint bgOutlineModeUniform;
+    GLint bgTexSizeUniform;
+
+    // Optional screen-plane drop shadow shader uniforms & lazy swapchain (default OFF)
+    GLint shPicRectUniform;
+    GLint shOffsetUVUniform;
+    GLint shAtlasUniform;
+    GLint shGlobalOpacityUniform;
+    GLint shBlurStepUVUniform;
+    XrSwapchain shadowSwapchain;
+    uint32_t shadowImageCount;
+    XrSwapchainImageOpenGLESKHR* shadowImages;
+    int shadowInitFailed;
 
     XrSwapchain eyeSwapchain[2];
     uint32_t eyeImageCount[2];
@@ -97,17 +144,35 @@ typedef struct {
     DanmakuNativeItem snapScratch[DANMAKU_MAX_ITEMS];
     DanmakuGpuInstance gpuInst[DANMAKU_MAX_ITEMS];
 
-    // Output state read by addDanmakuLayers() in xr_layers.c
-    int drawnEyes;       // 0 = hidden (submit 0 layers), 1 = flat mono (1 layer), 2 = stereo (2 layers)
-    int drawnTexH;       // cropped height in [1..DANMAKU_TEX_H] matching areaBotFrac
+    // Rate-limited acquire failure diagnostics
+    int64_t lastAcquireFailLogNs;
+
+    // Output state read by addDanmakuLayers() in xr_layers.c & direct drag in xr_input.c
+    int drawnEyes;       // 0 = hidden (submit 0 layers), 1 = single plane at d_mid, 2 = stereo at d_mid
+    int drawnShadow;     // 1 when optional shadow layer rendered this frame
+    int drawnTexW;       // dynamic viewport width in [256..DANMAKU_TEX_W]
+    int drawnTexH;       // dynamic viewport height in [64..DANMAKU_TEX_H]
     float drawnAreaBotFrac;
+    float drawnMidDistM;
+    float drawnScreenCenterElevDeg;
+    OverlayDanmakuZoneLayout lastLayout;
+    OverlayDepthLayers lastDepth;
+    OverlaySurfaceGeom lastSurface;
+    int lastSurfaceValid;
 } DanmakuState;
 
 struct XrCtx;
 
 void danmakuInit(struct XrCtx* ctx);
 void danmakuDestroy(struct XrCtx* ctx);
-void danmakuRenderEyes(struct XrCtx* ctx, float screenFovDeg, float screenDistM,
+void danmakuRenderEyes(struct XrCtx* ctx, XrPosef screenPose,
+                       float screenWidth, float screenHeight,
+                       float screenRadius, int screenCurved,
+                       int roomOn, float roomMaxWidthDeg,
+                       float screenFovDeg, float screenVFovDeg,
+                       float screenDistM, float screenCenterElevDeg,
+                       float dimmerAlpha, int inRoomOrVoid,
+                       int outlineModeOverride,
                        float dt, int64_t frameMonoNs, int stereoActive);
 
 #endif

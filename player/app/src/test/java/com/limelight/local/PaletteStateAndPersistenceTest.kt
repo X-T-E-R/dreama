@@ -1,6 +1,8 @@
 package com.limelight.local
 
 import com.limelight.binding.video.XrShared
+import com.limelight.local.danmaku.DanmakuBackingMode
+import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.stream.DepthStrength
 import com.limelight.local.stream.MapPrefsStore
 import com.limelight.local.stream.PaletteHand
@@ -105,14 +107,17 @@ class PaletteStateAndPersistenceTest {
         assertEquals(StereoSourceFormat.AUTO, c.effectiveSourceFormat)
         assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
 
-        // Row 2: Float pop-out (Auto vs Fixed)
-        assertEquals("自动", c.formatFloatValue())
+        // Row 2: §6.13 percentage Float pop-out (default 35% + Auto ON, readout toast on change)
+        assertEquals("35%", c.formatFloatValue())
         assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
-        c.stepRow(2, 2) // +0.10° in auto mode
-        assertEquals("+0.10°", c.formatFloatValue())
+        val stepUp = c.stepRow(2, 2) // 35% -> 45%
+        assertEquals("45%", c.formatFloatValue())
+        assertTrue(stepUp.floatOrLayerChanged)
+        assertNotNull(stepUp.toastMessage)
+        assertTrue(stepUp.toastMessage!!.contains("漂浮感 45%"))
         assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
 
-        // Click "自动" chip to switch to fixed mode
+        // Click "自动" chip to toggle floatAuto OFF while preserving 45%
         val autoChipX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + 30).toFloat()
         val row2Y = (XrShared.PALETTE_ROW_Y0 + 2 * XrShared.PALETTE_ROW_H + 74).toFloat()
         c.processFrameInput(
@@ -121,20 +126,22 @@ class PaletteStateAndPersistenceTest {
             rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
         )
         assertFalse(c.global.floatAuto)
+        assertEquals("45%", c.formatFloatValue())
+        c.stepRow(2, -9) // 45% -> 0% (贴屏)
         assertEquals("贴屏", c.formatFloatValue())
-        c.stepRow(2, 4) // 0.20° -> positive cm pop-out at 3 m
-        assertTrue(c.formatFloatValue().endsWith(" cm"))
 
-        // Reset Row 2 restores Auto @ 0 offset
+        // Reset Row 2 restores Auto @ 35%
         c.resetRow(2)
         assertTrue(c.global.floatAuto)
-        assertEquals(0, c.global.floatAutoOffsetSteps)
+        assertEquals(35, c.global.floatPct)
         assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
 
-        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP)
+        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) with distance readout toast
         assertEquals(DepthLayerLevel.MEDIUM, c.global.depthLayer)
-        c.stepRow(3, 1)
+        val deepRes = c.stepRow(3, 1)
         assertEquals(DepthLayerLevel.DEEP, c.global.depthLayer)
+        assertTrue(deepRes.floatOrLayerChanged)
+        assertTrue(deepRes.toastMessage!!.contains("层次 深"))
         assertEquals(2.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(3, 1).hapticKind)
         c.resetRow(3)
@@ -199,11 +206,11 @@ class PaletteStateAndPersistenceTest {
     }
 
     @Test
-    fun tabDanmakuUnsupportedFailedOffAndTwoPages() {
-        // 1. Source without DANMAKU capability
+    fun tabDanmakuUnsupportedFailedOffAndThreePages() {
+        // 1. §6.13: Source without DANMAKU capability shows banner on Row 0 while keeping Rows 1-2 & Pages 1-2 LIVE!
         val noDm = PaletteController(danmakuSupported = false)
         noDm.selectTab(XrShared.PALETTE_TAB_DANMAKU)
-        assertEquals(0, noDm.activeRowMask())
+        assertEquals(0b0110, noDm.activeRowMask()) // Row 0 banner (disabled), Row 1 Position & Row 2 Opacity LIVE!
         val yRes = noDm.toggleDanmakuQuick()
         assertEquals("这个片源没有弹幕", yRes.toastMessage)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, yRes.hapticKind)
@@ -222,10 +229,10 @@ class PaletteStateAndPersistenceTest {
         assertTrue(retryRes.danmakuRetryRequested)
         assertFalse(failed.danmakuLoadFailed)
 
-        // 3. Normal Danmaku tab: Page 1 controls & disabling rows 1..3 when danmaku OFF
+        // 3. Normal Danmaku tab: Page 0 (常用) -> Page 1 (弹幕区) -> Page 2 (外观)
         val dm = PaletteController(danmakuSupported = true)
         dm.selectTab(XrShared.PALETTE_TAB_DANMAKU)
-        assertEquals(0b0111, dm.activeRowMask()) // rows 0,1,2 adjustable; row 3 is "更多" nav
+        assertEquals(0b0111, dm.activeRowMask()) // rows 0,1,2 adjustable; row 3 is nav
 
         val toggleOff = dm.toggleDanmakuQuick()
         assertEquals("弹幕 已关", toggleOff.toastMessage)
@@ -241,16 +248,107 @@ class PaletteStateAndPersistenceTest {
         assertEquals(60, dm.global.danmakuOpacityPct)
         assertTrue(dm.isRowResetVisible(XrShared.PALETTE_TAB_DANMAKU, 0, 2))
 
-        // Open Page 2 & toggle multi-select block flags
+        // Enter Page 1 (弹幕区) -> verify split nav Row 3 (left = Back to 0, right = Look Page 2)
         dm.stepPage(-1)
         assertEquals(1, dm.danmakuPage)
+        val row3Y = XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H + 74f
+        val rightHalfX = XrShared.PALETTE_ROW_X + XrShared.PALETTE_ROW_W * 0.75f
+        dm.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = rightHalfX, hoverY = row3Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals("Clicking right half of Page 1 Row 3 must enter Page 2 (外观)", 2, dm.danmakuPage)
+        // Pushing further down from Page 2 fires limit haptic
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, dm.stepPage(-1).hapticKind)
+
+        // Page 2 Row 2: toggle multi-select block flags & reset
         dm.selectChip(2, 0) // block SCROLL
         dm.selectChip(2, 3) // block COLOR
         assertEquals(DanmakuBlockFlags.SCROLL or DanmakuBlockFlags.COLOR, dm.global.danmakuBlockMask)
-        assertTrue(dm.isRowResetVisible(XrShared.PALETTE_TAB_DANMAKU, 1, 2))
+        assertTrue(dm.isRowResetVisible(XrShared.PALETTE_TAB_DANMAKU, 2, 2))
         dm.resetRow(2)
         assertEquals(0, dm.global.danmakuBlockMask)
-        assertFalse(dm.isRowResetVisible(XrShared.PALETTE_TAB_DANMAKU, 1, 2))
+        assertFalse(dm.isRowResetVisible(XrShared.PALETTE_TAB_DANMAKU, 2, 2))
+    }
+
+    @Test
+    fun g5aPerPositionPersistenceMigrationDirectDragHighlightAndTransportYield() {
+        // 1. Pre-G5a install migration: sets float=35%, position=CROSS, and fires one-time toast
+        val legacyStore = MapPrefsStore()
+        legacyStore.putBoolean(PaletteStore.KEY_DANMAKU_ON, true)
+        val migrated = PaletteStore.readGlobal(legacyStore)
+        assertEquals(DanmakuPosition.CROSS, migrated.danmakuPosition)
+        assertEquals(35, migrated.floatPct)
+        assertTrue(PaletteStore.consumeDanmakuMigrationToastPending(legacyStore))
+        assertFalse("Migration toast must fire at most once", PaletteStore.consumeDanmakuMigrationToastPending(legacyStore))
+
+        // 2. Legacy "surround" mode migrates to ABOVE
+        val surroundStore = MapPrefsStore()
+        surroundStore.putString(PaletteStore.KEY_LEGACY_DANMAKU_MODE, "surround")
+        assertEquals(DanmakuPosition.ABOVE, PaletteStore.readGlobal(surroundStore).danmakuPosition)
+
+        // 3. Brand-new install does NOT show migration toast
+        val freshStore = MapPrefsStore()
+        PaletteStore.readGlobal(freshStore)
+        assertFalse(PaletteStore.consumeDanmakuMigrationToastPending(freshStore))
+
+        // 4. First 3 hover hints allowed, 4th suppressed
+        assertTrue(PaletteStore.consumeDanmakuHoverHintAllowed(freshStore))
+        assertTrue(PaletteStore.consumeDanmakuHoverHintAllowed(freshStore))
+        assertTrue(PaletteStore.consumeDanmakuHoverHintAllowed(freshStore))
+        assertFalse(PaletteStore.consumeDanmakuHoverHintAllowed(freshStore))
+
+        // 5. Per-position settings persist independently across CROSS / ABOVE / BELOW and reset cleanly
+        val c = PaletteController(danmakuSupported = true)
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c.stepPage(-1) // Page 1 (弹幕区)
+        c.stepRow(0, 5) // CROSS overhang 10 -> 15 deg (W = 80 deg)
+        assertEquals(15f, c.global.dmCrossOverhangDeg, 0.01f)
+        assertEquals("80°", c.formatDanmakuWidthValue())
+
+        // Switch to ABOVE -> has its own independent overhang/gap/rows
+        c.stepPage(1) // Page 0
+        c.selectChip(1, DanmakuPosition.ABOVE.ordinal)
+        c.stepPage(-1) // Page 1
+        assertEquals(4f, c.global.dmAboveOverhangDeg, 0.01f)
+        c.stepRow(1, -4) // gap +1.0 -> -1.0 deg (压住 1.0°)
+        assertEquals("压住 1.0°", c.formatDanmakuGapValue())
+        c.stepRow(2, 1) // rows 3 -> 4
+        assertEquals("4 行", c.formatDanmakuRowsValue())
+
+        // Direct zone drag highlights corresponding row on Page 1
+        c.syncDirectZoneDrag(true, XrShared.DMZONE_AXIS_GAP, 6f, 2.5f, 4)
+        assertEquals(1, c.dmZoneChangingRow)
+        assertEquals(2.5f, c.global.dmAboveGapDeg, 0.01f)
+        c.applyDirectZoneResult(6f, 2.5f, 4)
+        assertEquals(-1, c.dmZoneChangingRow)
+
+        // Save & reload round-trip preserves CROSS + ABOVE + backing + shadow
+        PaletteStore.saveGlobal(
+            freshStore,
+            c.global.copy(danmakuBackingMode = DanmakuBackingMode.ON, danmakuShadowOn = true),
+        )
+        val reloaded = PaletteStore.readGlobal(freshStore)
+        assertEquals(15f, reloaded.dmCrossOverhangDeg, 0.01f)
+        assertEquals(6f, reloaded.dmAboveOverhangDeg, 0.01f)
+        assertEquals(2.5f, reloaded.dmAboveGapDeg, 0.01f)
+        assertEquals(4, reloaded.dmAboveRows)
+        assertEquals(DanmakuBackingMode.ON, reloaded.danmakuBackingMode)
+        assertTrue(reloaded.danmakuShadowOn)
+
+        val reset = PaletteStore.resetDanmakuZoneDefaults(reloaded)
+        assertEquals(DanmakuPosition.CROSS, reset.danmakuPosition)
+        assertEquals(10f, reset.dmCrossOverhangDeg, 0.01f)
+        assertEquals(1.0f, reset.dmAboveGapDeg, 0.01f)
+        assertEquals(3, reset.dmAboveRows)
+
+        // 6. Giant-screen BELOW fallback sets showDanmakuBelowFallbackBanner
+        val giantBelow = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 80f, danmakuPosition = DanmakuPosition.BELOW),
+        )
+        assertTrue(giantBelow.showDanmakuBelowFallbackBanner)
+        assertEquals(DanmakuPosition.ABOVE, giantBelow.computeCurrentZoneLayout().effectivePos)
     }
 
     @Test

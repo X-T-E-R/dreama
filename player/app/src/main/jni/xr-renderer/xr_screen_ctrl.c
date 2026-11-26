@@ -238,9 +238,9 @@ static XrPosef localOffsetPose(XrPosef base, Vec3 local) {
     return out;
 }
 
-int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
-                      float screenRadius, float marginFrac, float texAspect,
-                      float proudM, CurvedStrip* out) {
+int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
+                             float screenRadius, float marginFrac, float texAspect,
+                             float proudM, float yieldVFrac, CurvedStrip* out) {
     if (out == NULL || screenWidth <= 1e-4f || screenHeight <= 1e-4f
             || screenRadius <= 1e-4f || texAspect <= 1e-4f) {
         return 0;
@@ -261,13 +261,21 @@ int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
         r = 0.05f;
     }
     float stripH = (r * stripAngle) / texAspect;
-    float yCenter = -drawnH * 0.5f + stripH * 0.5f + drawnW * marginFrac;
+    float yShift = yieldVFrac > 0.0f ? yieldVFrac * drawnH : 0.0f;
+    float yCenter = -drawnH * 0.5f + stripH * 0.5f + drawnW * marginFrac - yShift;
     Vec3 axisLocal = { 0.0f, yCenter, screenRadius };
     out->axisPose = localOffsetPose(screenPose, axisLocal);
     out->radius = r;
     out->centralAngle = stripAngle;
     out->aspectRatio = texAspect;
     return 1;
+}
+
+int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
+                      float screenRadius, float marginFrac, float texAspect,
+                      float proudM, CurvedStrip* out) {
+    return screenCurvedStripYielded(screenPose, screenWidth, screenHeight, screenRadius,
+                                    marginFrac, texAspect, proudM, 0.0f, out);
 }
 
 float screenCurvedChordZ(float radius, float halfAngle) {
@@ -278,17 +286,22 @@ float screenCurvedChordZ(float radius, float halfAngle) {
     return radius * (1.0f - cosf(a));
 }
 
-int screenTransportBarHit(float u, float v, float videoAspect) {
+int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac) {
     if (videoAspect <= 1e-4f) {
         return 0;
     }
     float margin = TRANSPORT_MARGIN_FRAC;
     float stripH = (1.0f - 2.0f * margin)
             * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * videoAspect;
-    float bottom = 1.0f - margin * videoAspect;
+    float yOff = yieldVFrac > 0.0f ? yieldVFrac : 0.0f;
+    float bottom = 1.0f - margin * videoAspect + yOff;
     float top = bottom - stripH;
     float slack = stripH * 0.35f;
     return u >= margin && u <= 1.0f - margin && v >= top - slack && v <= bottom + slack;
+}
+
+int screenTransportBarHit(float u, float v, float videoAspect) {
+    return screenTransportBarHitYielded(u, v, videoAspect, 0.0f);
 }
 
 static XrQuaternionf orientFromYawPitchRoll(float yaw, float pitch, float roll) {
@@ -360,8 +373,9 @@ int screenShowBarArea(int localMedia, int screenAdjustActive,
 
 int screenShowReadoutLayer(int localMedia, int screenAdjustActive,
                            int toastArtReady, int toastDrawnKind) {
-    return (localMedia && screenAdjustActive && toastArtReady
-            && toastDrawnKind == TOAST_SCREEN_READOUT) ? 1 : 0;
+    int isReadoutKind = (toastDrawnKind == TOAST_SCREEN_READOUT
+                         || toastDrawnKind == TOAST_DMZONE_READOUT);
+    return (localMedia && screenAdjustActive && toastArtReady && isReadoutKind) ? 1 : 0;
 }
 
 int screenShowNoticeToastLayer(int localMedia, int screenAdjustActive,
@@ -370,8 +384,9 @@ int screenShowNoticeToastLayer(int localMedia, int screenAdjustActive,
     if (screenShowReadoutLayer(localMedia, screenAdjustActive, toastArtReady, toastDrawnKind)) {
         return 0;
     }
-    return (toastArtReady && toastDrawnKind != TOAST_SCREEN_READOUT
-            && noticeShowing && noticeMatches) ? 1 : 0;
+    int isReadoutKind = (toastDrawnKind == TOAST_SCREEN_READOUT
+                         || toastDrawnKind == TOAST_DMZONE_READOUT);
+    return (toastArtReady && !isReadoutKind && noticeShowing && noticeMatches) ? 1 : 0;
 }
 
 int screenLayerBudgetCount(const LayerBudgetScene* s) {
@@ -435,9 +450,10 @@ int screenLayerBudgetOk(int count, int maxLimit) {
 // Shared xr_input.c glue helpers (tested directly on host)
 // ============================================================================
 
-int screenClassifyLocalTargetWithPalette(int modalOpen, int hoverKind, int paletteRowAdjustable,
-                                         int transportVisible, float hitU, float hitV,
-                                         float videoAspect) {
+int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
+                                                int paletteRowAdjustable,
+                                                int transportVisible, float hitU, float hitV,
+                                                float videoAspect, float yieldVFrac) {
     if (modalOpen) {
         return SCREEN_TARGET_CONTROL;
     }
@@ -447,14 +463,26 @@ int screenClassifyLocalTargetWithPalette(int modalOpen, int hoverKind, int palet
     if (hoverKind == HOVER_PALETTE_DEADZONE) {
         return SCREEN_TARGET_PALETTE_OTHER;
     }
+    if (hoverKind == HOVER_DANMAKU_ZONE) {
+        return SCREEN_TARGET_CONTROL;
+    }
     if (hoverKind == HOVER_SCREEN) {
-        int onBar = transportVisible && screenTransportBarHit(hitU, hitV, videoAspect);
+        int onBar = transportVisible
+                && screenTransportBarHitYielded(hitU, hitV, videoAspect, yieldVFrac);
         return onBar ? SCREEN_TARGET_CONTROL : SCREEN_TARGET_SCREEN;
     }
     if (hoverKind != HOVER_NONE && hoverKind != HOVER_HALO) {
         return SCREEN_TARGET_CONTROL;
     }
     return SCREEN_TARGET_NONE;
+}
+
+int screenClassifyLocalTargetWithPalette(int modalOpen, int hoverKind, int paletteRowAdjustable,
+                                         int transportVisible, float hitU, float hitV,
+                                         float videoAspect) {
+    return screenClassifyLocalTargetWithPaletteYielded(modalOpen, hoverKind, paletteRowAdjustable,
+                                                       transportVisible, hitU, hitV,
+                                                       videoAspect, 0.0f);
 }
 
 int screenClassifyLocalTarget(int modalOpen, int hoverKind, int transportVisible,

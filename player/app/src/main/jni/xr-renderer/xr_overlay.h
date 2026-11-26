@@ -1,7 +1,8 @@
 // Shared overlay surface geometry, stereoscopic layered-float depth placement,
-// 64-bin depth histogram 98th-percentile readout, and §6.5 layer budget math.
-// Built in G4 (danmaku) and designed for direct reuse by G3 (static subtitles)
-// with zero GL, Android, or OpenXR runtime dependencies.
+// cross-screen danmaku zone layout & direct manipulation, 64-bin depth histogram
+// 98th-percentile readout, and §6.5 layer budget math.
+// Shared directly by G4/G5a (danmaku) and G3 (static subtitles) with zero GL,
+// Android, or OpenXR runtime dependencies.
 
 #ifndef XR_OVERLAY_H
 #define XR_OVERLAY_H
@@ -12,32 +13,98 @@
 #include "xr_screen_ctrl.h"
 
 // ============================================================================
-// Tunable spatial, stereoscopic float & timing constants (待头显验证)
+// Tunable spatial, stereoscopic float, zone & direct-drag constants (待头显验证)
 // ============================================================================
 
-// Standard IPD used for disparity <-> distance conversion (§6.10)
+// Standard IPD used for disparity <-> distance conversion (§6.10, §6.13)
 #define OVERLAY_IPD_M                     0.063f
-// Hard stereoscopic comfort ceilings (§6.10): near layer <= 1.0 deg & >= 1.60 m
-#define OVERLAY_MAX_NEAR_PHI_DEG          1.0f
-#define OVERLAY_MIN_EYE_DIST_M            1.60f
-// Assumed foreground content disparity for native SBS/OU (no depth map, §6.10)
+// Hard stereoscopic comfort ceilings (§6.13): near layer <= 1.5 deg & >= 1.50 m
+#define OVERLAY_MAX_NEAR_PHI_DEG          1.5f
+#define OVERLAY_MIN_EYE_DIST_M            1.50f
+// Assumed foreground content disparity for native SBS/OU (no depth map, §6.10/§6.13)
 #define OVERLAY_NATIVE_3D_CONTENT_PHI_DEG 0.25f
-// Automatic float clearance in front of 98th-percentile foreground content (§6.10)
-#define OVERLAY_AUTO_MARGIN_PHI_DEG       0.10f
+// Automatic float clearance in front of 98th-percentile foreground content:
+// Danmaku: +0.15 deg (§6.13); Subtitles: decoupled +0.10 deg (§6.11, §6.13)
+#define OVERLAY_AUTO_MARGIN_PHI_DEG       0.15f
+#define SUBTITLE_AUTO_MARGIN_PHI_DEG      0.10f
 #define OVERLAY_FLOAT_STEP_DEG            0.05f
+// G5a percentage-based float & 3-band spread model (§6.13)
+#define OVERLAY_FLOAT_PCT_DEFAULT         35.0f
+#define OVERLAY_FLOAT_PCT_MAX             50.0f
+#define OVERLAY_FLOAT_PCT_STEP            5.0f
+#define OVERLAY_INSIDE_MAX_FLOAT_PCT      10.0f
+#define OVERLAY_INSIDE_MAX_SPREAD_PCT     5.0f
+#define OVERLAY_SPREAD_OFF_PCT            0.0f
+#define OVERLAY_SPREAD_SHALLOW_PCT        5.0f
+#define OVERLAY_SPREAD_MEDIUM_PCT         10.0f
+#define OVERLAY_SPREAD_DEEP_PCT           15.0f
 // Temporal smoothing on content depth: instant forward, <= 0.05 deg/s retreat (§6.10)
 #define OVERLAY_DEPTH_RETREAT_DEG_PER_S   0.05f
-// Smooth depth transition duration when user drags Float/Layer slider (§5.6, §6.10)
+// Smooth depth & position transition duration (§5.6, §6.10, §6.13)
 #define OVERLAY_DEPTH_ANIM_S              0.200f
-// Left & right edge feather angular width on danmaku layer (§6.10)
+#define OVERLAY_POS_FADE_S                0.200f
+// Horizontal edge feather angular width: 4.0 deg cross-screen/strip, 1.5 deg inside (§6.13)
 #define OVERLAY_EDGE_FEATHER_DEG          1.5f
+#define OVERLAY_CROSS_FEATHER_DEG         4.0f
+// Off-picture soft dark backing (#0E0F12, 2 deg soft edges, max 40%, 300 ms ease, §6.13)
+#define OVERLAY_BACKING_MAX_ALPHA         0.40f
+#define OVERLAY_BACKING_FEATHER_DEG       2.0f
+#define OVERLAY_DIMMER_REF_ALPHA          0.58f
+#define OVERLAY_BACKING_EASE_S            0.300f
+// Cross-screen & above/below danmaku zone angular limits & defaults (§6.13)
+#define OVERLAY_ZONE_MAX_WIDTH_DEG        100.0f
+#define OVERLAY_ZONE_NO_CYL_MAX_WIDTH_DEG 60.0f
+#define OVERLAY_ZONE_CYL_THRESHOLD_DEG    10.0f
+#define OVERLAY_ABOVE_MAX_TOP_DEG         24.0f
+#define OVERLAY_BELOW_MIN_BOT_DEG         (-23.0f)
+#define OVERLAY_CROSS_MAX_TOP_DEG         18.0f
+#define OVERLAY_SUBTITLE_SAFE_DEG         6.5f
+#define OVERLAY_CROSS_MIN_OVERHANG_DEG    4.0f
+#define OVERLAY_CROSS_MAX_OVERHANG_DEG    25.0f
+#define OVERLAY_CROSS_DEFAULT_OVERHANG_DEG 10.0f
+#define OVERLAY_STRIP_MIN_OVERHANG_DEG    0.0f
+#define OVERLAY_STRIP_DEFAULT_OVERHANG_DEG 4.0f
+#define OVERLAY_ABOVE_MIN_GAP_DEG         (-3.0f)
+#define OVERLAY_BELOW_MIN_GAP_DEG         0.5f
+#define OVERLAY_STRIP_MAX_GAP_DEG         6.0f
+#define OVERLAY_STRIP_DEFAULT_GAP_DEG     1.0f
+#define OVERLAY_STRIP_MIN_ROWS            1
+#define OVERLAY_STRIP_MAX_ROWS            5
+#define OVERLAY_STRIP_DEFAULT_ROWS        3
+#define OVERLAY_TRACK_PITCH_RATIO         1.3f
+#define OVERLAY_STRIP_PAD_DEG             0.5f
+// Per-layer visual & parallax speed cues (§6.13)
+#define OVERLAY_FONT_SCALE_FAR            0.92f
+#define OVERLAY_FONT_SCALE_MID            1.00f
+#define OVERLAY_FONT_SCALE_NEAR           1.08f
+#define OVERLAY_SPEED_SCALE_FAR           0.90f
+#define OVERLAY_SPEED_SCALE_MID           1.00f
+#define OVERLAY_SPEED_SCALE_NEAR          1.10f
+#define OVERLAY_MAX_NEAR_SPEED_DEG_S      12.0f
+// Control bar & toast downward yield when danmaku zone is BELOW (§6.13)
+#define OVERLAY_BAR_YIELD_GAP_DEG         1.3f
+#define OVERLAY_BAR_YIELD_MIN_BOT_DEG     (-30.0f)
+#define OVERLAY_TOAST_YIELD_GAP_DEG       2.7f
+#define OVERLAY_TOAST_YIELD_MIN_CENTER_DEG (-26.0f)
+// Direct danmaku-zone manipulation hitbox, rates & hand-tracking thresholds (§6.13)
+#define OVERLAY_DMZONE_HIT_PAD_DEG        1.0f
+#define OVERLAY_DMZONE_HIT_HYST_DEG       0.5f
+#define OVERLAY_DMZONE_WIDTH_SPEED_DEG_S  20.0f
+#define OVERLAY_DMZONE_DETENT_HOLD_NS     300000000LL
+#define OVERLAY_DMZONE_HAND_HOLD_NS       350000000LL
+#define OVERLAY_DMZONE_HAND_DEADZONE_M    0.015f
+#define OVERLAY_DMZONE_HAND_GAP_DEG_PER_M 50.0f
+#define OVERLAY_DMZONE_HAND_WIDTH_DEG_PER_M 200.0f
+// Optional screen-plane drop shadow behind danmaku (default OFF, §6.13)
+#define OVERLAY_SHADOW_OFFSET_DEG         0.4f
+#define OVERLAY_SHADOW_BLUR_DEG           0.6f
+#define OVERLAY_SHADOW_ALPHA              0.25f
 // Small proud offset in front of video surface to avoid z-fighting (8 mm)
 #define OVERLAY_PROUD_M                   0.008f
 // Histogram bin count for depth map 98th percentile (§7)
 #define OVERLAY_HIST_BINS                 64
 
-// Resulting stereoscopic disparities & physical distances for the 3 depth bands.
-// G4 danmaku uses all 3 bands (FAR, MID, NEAR); G3 subtitles sit at FAR (farDistM).
+// Resulting stereoscopic disparities, percentages & physical distances for the 3 depth bands.
 typedef struct {
     float farPhiDeg;
     float midPhiDeg;
@@ -47,10 +114,17 @@ typedef struct {
     float nearDistM;
     float appliedDeltaDeg;
     float maxPhiDeg;
+    // G5a percentage-based model outputs (§6.13)
+    float farPct;
+    float midPct;
+    float nearPct;
+    float appliedSpreadPct;
+    float maxFloatPct;
+    int clampedByDist;
+    int clampedByInside;
 } OverlayDepthLayers;
 
-// Computed OpenXR layer placement for a screen-anchored overlay strip or sub-region
-// (shared directly by G4 danmaku eyes and G3 static subtitles).
+// Computed OpenXR layer placement for a screen-anchored or viewer-centred overlay surface.
 typedef struct {
     int useCylinder;     // 1 -> submit XrCompositionLayerCylinderKHR, 0 -> XrCompositionLayerQuad
     // Cylinder fields (when useCylinder == 1)
@@ -64,12 +138,57 @@ typedef struct {
     float quadHeight;
 } OverlaySurfaceGeom;
 
+// Inputs to the G5a danmaku zone geometry & narrowing solver (§6.13).
+typedef struct {
+    int requestedPos;           // DANMAKU_POS_CROSS / ABOVE / BELOW / INSIDE
+    float screenFovDeg;         // S: screen horizontal angular width (30..90 deg)
+    float screenVFovDeg;        // V: screen vertical angular height (S / aspect)
+    float screenCenterElevDeg;  // screen center elevation in viewer frame (0 at eye level)
+    float screenDistM;          // D: screen viewing distance (2..8 m)
+    int cylinderSupported;      // 1 if XR_KHR_composition_layer_cylinder available
+    int roomOn;                 // 1 if inside a 3D baked cinema room
+    float roomMaxWidthDeg;      // wall angular width cap when roomOn (<= 0 -> default 60 deg)
+    int area;                   // 0 = FULL, 1 = HALF, 2 = QUARTER (used by CROSS & INSIDE)
+    float fontDeg;              // 1.2 / 1.4 / 1.7 deg
+    float requestedOverhangDeg; // e per side (4..25 for CROSS, 0..25 for ABOVE/BELOW, 0 for INSIDE)
+    float requestedGapDeg;      // g (-3..+6 for ABOVE, +0.5..+6 for BELOW)
+    int requestedRows;          // R (1..5 for ABOVE/BELOW)
+} OverlayDanmakuZoneConfig;
+
+// Resolved danmaku zone bounds, effective position after narrowing/fallback, dynamic viewport,
+// picture-overlap bounds (for backing cutout & depth histogram), and clamp reasons (§6.13).
+typedef struct {
+    int effectivePos;           // effective DANMAKU_POS_* after fallback (BELOW->ABOVE, CROSS->INSIDE)
+    int clampMask;              // DANMAKU_CLAMP_* bitmask
+    float widthDeg;             // W: effective horizontal angular width of danmaku zone
+    float overhangDeg;          // e = (W - S) / 2
+    float minWidthDeg;          // minimum allowed width for current effectivePos
+    float maxWidthDeg;          // maximum allowed width for current effectivePos
+    float topElevDeg;           // top elevation of zone (deg)
+    float botElevDeg;           // bottom elevation of zone (deg)
+    float heightDeg;            // topElevDeg - botElevDeg
+    float gapDeg;               // effective gap for ABOVE/BELOW
+    int rows;                   // effective R (for ABOVE/BELOW) or track count (for CROSS/INSIDE)
+    int trackCount;             // usable scroll track count
+    // Picture overlap band in picture top-down [0..1] fraction for xr_depth.c histogram (0,0 = no overlap)
+    float picOverlapTopFrac;
+    float picOverlapBotFrac;
+    // Picture rectangle in danmaku-zone UV [0..1] for backing cutout (picU0 > picU1 = no overlap)
+    float picU0, picV0, picU1, picV1;
+    // Surface mode & dynamic render viewport inside 3072x1152 swapchain
+    int isViewerCylinder;       // 1 when W > S + 10 deg && cylinderSupported && !roomOn
+    float featherDeg;           // 4.0 deg (CROSS/ABOVE/BELOW) or 1.5 deg (INSIDE)
+    int texW;                   // dynamic viewport width in [256..DANMAKU_TEX_W]
+    int texH;                   // dynamic viewport height in [64..DANMAKU_TEX_H]
+} OverlayDanmakuZoneLayout;
+
 // Flags describing every active local-playback composition layer for §6.5 budget checks.
 typedef struct {
     int roomOrDimmer;    // 0 or 1 (mutually exclusive)
     int glow;            // 0 or 1
     int videoEyes;       // 1 (mono) or 2 (stereo)
-    int danmakuEyes;     // 0 (none/off), 1 (flat mono), or 2 (layered stereo)
+    int danmakuShadow;   // 0 or 1 (optional screen-plane drop shadow, default OFF)
+    int danmakuEyes;     // 0 (none/off), 1 (flat/single-plane), or 2 (layered stereo at d_mid)
     int subtitle;        // 0 or 1 (G3 slot)
     int transportBar;    // 0 or 1
     int popupCard;       // 0 or 1
@@ -79,26 +198,34 @@ typedef struct {
     int controllerModel; // 0 or 1 (0 in hand tracking)
 } OverlayLayerFlags;
 
-// Converts crossed disparity angle (degrees) at screen distance D to physical eye distance (m).
+// ---- Disparity, percentage float & comfort ceiling math (§6.10, §6.13) ----
+
 float overlayDisparityToDistM(float phiDeg, float screenDistM);
-
-// Computes the hard ceiling disparity (degrees) at distance D satisfying both
-// phi <= 1.0 deg and physical distance >= 1.60 m.
 float overlayMaxPhiAtDistDeg(float screenDistM);
+float overlayPctToDistM(float pct, float screenDistM);
+float overlayPctToPhiDeg(float pct, float screenDistM);
+float overlayPhiToPct(float phiDeg, float screenDistM);
+float overlayMaxFloatPctAtDist(float screenDistM);
 
-// Computes Far / Mid / Near layer disparities and distances per §6.10, compressing
-// spread delta first and far layer second whenever the comfort ceiling is exceeded.
+// Legacy degree-step depth layers helper (retained for compatibility).
 void overlayComputeDepthLayers(float contentPhiDeg, int floatAuto,
                                int floatAutoOffsetSteps, int floatFixedSteps,
                                float layerSpreadDeg, float screenDistM,
                                OverlayDepthLayers* out);
 
-// Resolves target foreground content disparity (deg) for 2D / AI-3D / native SBS/OU.
+// G5a percentage-based 3-layer depth solver (§6.13):
+// - Applies INSIDE cap (f <= 10%, s <= 5%) unless debugLiftInsideCap != 0.
+// - In floatAuto mode, pushes all 3 layers forward if far < contentPhi + 0.15 deg.
+// - Enforces d_near >= 1.50 m and phi_near <= 1.5 deg via exact 3-step clamp:
+//   (1) halve spread s -> (2) push all 3 back keeping halved s -> (3) stack at ceiling (s = 0).
+void overlayComputeDepthLayersPct(float contentPhiDeg, int floatAuto,
+                                  float floatPct, float spreadPct,
+                                  float screenDistM, int position,
+                                  int debugLiftInsideCap,
+                                  OverlayDepthLayers* out);
+
 float overlayResolveContentPhi(int stereoActive, int stereoSourceFormat,
                                float measuredDepthPhiDeg);
-
-// Steps smoothed content disparity: follows closer (larger phi) immediately,
-// retreats farther (smaller phi) at most 0.05 deg/s.
 float overlayStepContentDepth(float curPhiDeg, float targetPhiDeg, float dt);
 
 // Computes 64-bin 98th-percentile foreground crossed disparity (degrees) from a
@@ -109,31 +236,140 @@ float overlayHistogram98Percentile(const float* depthNorm, int w, int h,
                                    float convergence, float separation,
                                    float screenFovDeg);
 
-// Per-eye horizontal UV shift for a given disparity phiDeg on a screen of width screenFovDeg.
-// eyeIndex == 0 (left) shifts right (+), eyeIndex == 1 (right) shifts left (-) -> pops forward.
-float overlayEyeShiftNormU(float phiDeg, float screenFovDeg, int eyeIndex);
+// Per-eye horizontal UV shift for a given relative disparity deltaPhiDeg across a
+// surface of horizontal angular width surfaceWidthDeg.
+float overlayEyeShiftNormU(float deltaPhiDeg, float surfaceWidthDeg, int eyeIndex);
 
-// Computes shared curved/flat overlay geometry for a vertical sub-region [vTopFrac, vBotFrac]
-// (0 = top of screen, 1 = bottom of screen). Guarantees the overlay NEVER intersects behind
-// the video screen for Follow-Screen, Flat (placed on chord), and Custom curvature modes,
-// and supports geometric pop-out distance `popOutM` for G3 single-layer subtitles.
+// ---- Shared G3/G4/G5a overlay surface geometry & danmaku zone solver ----
+
 int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHeight,
                           float screenRadius, int screenCurved, int cylinderSupported,
                           int roomOn, int curveMode, float customCurvePct,
                           float screenDistM, float vTopFrac, float vBotFrac,
                           float popOutM, OverlaySurfaceGeom* out);
 
-// Returns total composition layers for a local playback frame per §6.5.
+void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
+                               OverlayDanmakuZoneLayout* out);
+
+// Places the 2 danmaku eye layers physically at real mid distance `midDistM` (§6.13):
+// - Viewer-centred cylinder of radius `midDistM` when `layout->isViewerCylinder != 0`.
+// - Screen-matching coaxial cylinder or flat quad at `midDistM` otherwise, always guaranteed
+//   strictly in front of flat or curved video screens.
+int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
+                                     float screenRadius, int screenCurved, int cylinderSupported,
+                                     int roomOn, float screenDistM, float screenCenterElevDeg,
+                                     float midDistM, const OverlayDanmakuZoneLayout* layout,
+                                     OverlaySurfaceGeom* out);
+
+// Off-picture soft dark backing auto opacity (§6.13):
+// AUTO: 0.40 * (1 - dimmerAlpha / 0.58) (0 in theater/void), OFF: 0, ON: 0.40; 300 ms ease.
+float overlayComputeBackingTargetAlpha(int backingMode, int inRoomOrVoid, float dimmerAlpha);
+float overlayStepBackingAlpha(float currentAlpha, float targetAlpha, float dtSec);
+
+// Control bar & toast downward yield when danmaku zone is effectively BELOW (§6.13).
+float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
+                                         float zoneBotElevDeg, float screenFovDeg,
+                                         float screenVFovDeg, float screenCenterElevDeg);
+float overlayComputeToastDropDeg(int danmakuActive, int effectivePos,
+                                 float zoneBotElevDeg, float defaultDropDeg);
+
 int overlayCountLocalLayers(const OverlayLayerFlags* f);
+
+// ============================================================================
+// Pure-C G5a direct manipulation of danmaku zone (hover + grip/trigger/hand drag)
+// ============================================================================
+
+typedef struct {
+    int active;
+    int hover;
+    int byTrigger;
+    int byHand;
+    int axis;               // DMZONE_AXIS_*
+    int prePos;
+    float preOverhangDeg;
+    float preGapDeg;
+    int preRows;
+    float curOverhangDeg;
+    float curGapDeg;
+    int curRows;
+    float startAimElevDeg;
+    float startGapDeg;
+    Vec3 handOrigin;
+    float handStartOverhangDeg;
+    float handStartGapDeg;
+    int64_t handHoldStartNs;
+    int handHolding;
+    int64_t trigDownNs;
+    int trigCandidate;
+    // Width detent dwell (300 ms) & discrete row-step edge latch
+    int64_t detentHoldUntilNs;
+    float detentHoldWidthDeg;
+    int detentHoldDir;
+    int hasLastDetent;
+    float lastDetentWidthDeg;
+    int limitHitAxis;
+    int limitHitDir;
+    int rowStickLatched;
+    int prevGrip;
+    int prevTrigger;
+    int prevB;
+} DanmakuZoneDragState;
+
+typedef struct {
+    int64_t nowNs;
+    float dt;
+    int eligible;              // 1 if localMedia, danmaku enabled, not modal/screen-adjust/palette-busy
+    int triggerAdjustEnabled;  // user's "按住扳机调整屏幕" setting also allows trigger+stickX on zone
+    int isHandTracking;
+    int rayHitsOffPictureZone; // from overlayDanmakuZoneRayHit (excludes picture overlap!)
+    int gripDown;
+    int triggerDown;
+    int btnB;
+    float rStickX;
+    float rStickY;
+    float aimElevDeg;          // operating controller ray elevation angle (deg)
+    Vec3 handPos;
+    Vec3 headRight;
+    Vec3 headUp;
+    OverlayDanmakuZoneLayout layout;
+    float curOverhangDeg;
+    float curGapDeg;
+    int curRows;
+} DanmakuZoneDragInput;
+
+typedef struct {
+    int hover;
+    int active;
+    int started;
+    int saved;
+    int undone;
+    int axis;                  // DMZONE_AXIS_*
+    float overhangDeg;
+    float gapDeg;
+    int rows;
+    int hapticEvent;           // SCREEN_HAPTIC_NONE / HINT / DETENT / LIMIT
+    int consumeB;              // 1 if B undid zone drag (must NOT pass B to palette/exit!)
+    int claimRay;              // 1 while hovering or dragging off-picture zone
+} DanmakuZoneDragOutput;
+
+void danmakuZoneDragInit(DanmakuZoneDragState* st);
+void danmakuZoneDragReset(DanmakuZoneDragState* st);
+
+// Ray hit-test against the danmaku zone surface with +1.0 deg hitbox expansion,
+// +0.5 deg exit hysteresis, and STRICT picture-overlap exclusion (§6.13).
+int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
+                             const OverlayDanmakuZoneLayout* layout, int wasHovered,
+                             float* outU, float* outV, Vec3* outHitWorld);
+
+void overlayStepDanmakuZoneDrag(DanmakuZoneDragState* st,
+                                const DanmakuZoneDragInput* in,
+                                DanmakuZoneDragOutput* out);
 
 // ============================================================================
 // Pure-C production helpers for danmaku slot generations, anchor-based monotonic
 // snapshot clock, and §6.5/16-layer real drop ladder (shared & host-tested).
 // ============================================================================
 
-// Tracks the latest GPU-landed generation per atlas slot so an instance can NEVER
-// render stale text or un-uploaded pixels when a slot is reused or queued behind
-// the per-frame upload limit.
 typedef struct {
     uint32_t uploadedGen[DANMAKU_MAX_SLOTS];
 } DanmakuSlotTable;
@@ -142,10 +378,6 @@ void danmakuSlotTableClear(DanmakuSlotTable* t);
 void danmakuSlotTableMarkUploaded(DanmakuSlotTable* t, int slotIndex, uint32_t gen);
 int danmakuSlotTableIsReady(const DanmakuSlotTable* t, int slotIndex, uint32_t gen);
 
-// Anchor-based monotonic clock for 72/90 Hz danmaku scrolling:
-// Worker publishes (anchorTimelineMs, anchorMonoNs, paused); render thread extrapolates
-// continuously from CLOCK_MONOTONIC without stepping backward or jumping +/-14 ms on
-// every 20 Hz snapshot arrival.
 typedef struct {
     int initialized;
     int paused;
@@ -159,21 +391,18 @@ void danmakuClockSetAnchor(DanmakuClockTracker* c, int64_t timelineMs,
                            int64_t anchorMonoNs, int paused, int hardReset);
 float danmakuClockSample(DanmakuClockTracker* c, int64_t nowMonoNs, float dtSec);
 
-// Pure-C danmaku render-frame pipeline shared directly by xr_danmaku.c and host tests:
-// drains upload-landed slot generations FIRST, absorbs snapshots SECOND, and packs ONLY
-// visible GPU instances whose (slotIndex, slotGen) has already landed in slotTable.
 typedef struct {
     float x0;           // normalized [0..1] start X at spawnTimeSec (top-left of quad)
-    float y0;           // normalized [0..1] top Y within active overlay area [0..areaBotFrac]
-    float w;            // normalized width relative to screen width
-    float h;            // normalized height relative to active overlay area height
-    float velXPerSec;   // normalized screen-width units/sec (negative for scroll left)
+    float y0;           // normalized [0..1] top Y within active zone [0..1]
+    float w;            // normalized width relative to zone width W
+    float h;            // normalized height relative to zone height
+    float velXPerSec;   // normalized zone-width units/sec (negative for scroll left)
     float u0, v0;       // atlas top-left UV [0..1] (half-texel inset)
     float du, dv;       // atlas UV span (half-texel inset)
-    float r, g, b;      // linear/sRGB text color [0..1] (baked in RGBA8 atlas; alpha in baseAlpha)
+    float r, g, b;      // text color [0..1] (baked in RGBA8 atlas; alpha in baseAlpha)
     float baseAlpha;    // 0..1 base opacity
     float spawnTimeSec; // item spawn time on native danmaku timeline
-    float durationSec;  // item lifetime in real seconds
+    float durationSec;  // item lifetime in real seconds (0 = infinite/preview)
     float fadeSec;      // linear fade-in/fade-out duration (0.15s for top/bottom, 0 for scroll)
     int mode;           // DANMAKU_MODE_SCROLL / TOP / BOTTOM
     int layerBand;      // DANMAKU_LAYER_FAR / MID / NEAR
@@ -186,7 +415,7 @@ typedef struct {
 
 // Packed per-instance GPU vertex buffer struct (13 floats = 52 bytes)
 typedef struct {
-    float rect[4];      // x0, y0, w, h in [0..1] overlay area coords
+    float rect[4];      // x0, y0, w, h in [0..1] zone coords
     float uv[4];        // u0, v0, du, dv in [0..1] atlas coords
     float colorAlpha[4];// r, g, b, alpha
     float phiDeg;       // effective crossed disparity in degrees
@@ -239,20 +468,19 @@ typedef enum {
     OVERLAY_SLOT_COG_HOVER = 3,
     OVERLAY_SLOT_COG_BUTTON = 4,
     OVERLAY_SLOT_COG_CLOCK = 5,
-    OVERLAY_SLOT_DANMAKU = 6,
-    OVERLAY_SLOT_SUBTITLE = 7
+    OVERLAY_SLOT_DANMAKU_SHADOW = 6,
+    OVERLAY_SLOT_DANMAKU = 7,
+    OVERLAY_SLOT_SUBTITLE = 8
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).
-// Writes keepOut[i] = 1 (keep) or 0 (drop) for i in [0, count) and returns kept layer count.
-// Drop priority order: toast -> models -> cogHover -> cogButton -> cogClock -> danmaku -> subtitle
-// (subtitle sits at strictly higher priority than danmaku per G3 / §6.5).
+// Drop priority: toast -> models -> cogHover -> cogButton -> cogClock -> danmakuShadow -> danmaku -> subtitle.
 int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut);
 
 // ============================================================================
-// Pure-C G3 static subtitle stereoscopic depth tracker (3-frame median +
-// forward-only per cue + 200 ms float-drag ease) and pinned-palette avoidance
-// (+1 deg clearance, 1 deg hysteresis, 200 ms ease, -16 deg eye-level floor).
+// Pure-C G3 static subtitle stereoscopic depth tracker (decoupled from danmaku
+// float % per §6.13: always content + 0.10 deg, 3-frame median + forward-only)
+// and pinned-palette avoidance.
 // ============================================================================
 
 typedef struct {
@@ -266,7 +494,7 @@ typedef struct {
     float animFromPhiDeg;
     float animToPhiDeg;
     int animActive;
-    int animAllowRetreat;   // 1 for user Float drag, 0 for forward-only content advance
+    int animAllowRetreat;
     float animElapsedS;
 } SubtitleDepthTracker;
 
@@ -285,7 +513,6 @@ typedef struct {
     float animToDeg;
     int animActive;
     float animElapsedS;
-    // S4: stabilised screen bottom elevation + hysteresis latch for the -16 deg eye-level floor
     int floorInitialized;
     int floorClamped;
     float stableScreenBotElevDeg;

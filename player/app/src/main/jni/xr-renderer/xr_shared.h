@@ -175,6 +175,14 @@
 #define TOAST_SCREEN_HINT 10
 #define TOAST_EXIT_AGAIN 11
 #define TOAST_SCREEN_READOUT 12
+// depth3d G5a: danmaku-zone direct-drag readout reusing the toast layer slot
+#define TOAST_DMZONE_READOUT 13
+
+// Danmaku zone direct-drag axis identifiers
+#define DMZONE_AXIS_NONE 0
+#define DMZONE_AXIS_WIDTH 1
+#define DMZONE_AXIS_GAP 2
+#define DMZONE_AXIS_ROWS 3
 
 // Screen adjust axis and size preset identifiers shared with Java readout
 #define ADJUST_AXIS_NONE 0
@@ -321,7 +329,22 @@
 #define IN_DANMAKU_UNAVAILABLE (IN_STEREO_UNAVAILABLE + 1)
 // Latched 1 when subtitle swapchain or flip-buffer allocation failed (G3 S8)
 #define IN_SUBTITLE_UNAVAILABLE (IN_DANMAKU_UNAVAILABLE + 1)
-#define IN_SLOTS    (IN_SUBTITLE_UNAVAILABLE + 1)
+// depth3d G5a: cross-screen danmaku zone direct-manipulation & layout feedback slots
+#define IN_DMZONE_ACTIVE (IN_SUBTITLE_UNAVAILABLE + 1)
+#define IN_DMZONE_AXIS (IN_DMZONE_ACTIVE + 1)
+#define IN_DMZONE_OVERHANG_TENTHS (IN_DMZONE_AXIS + 1)
+#define IN_DMZONE_GAP_TENTHS (IN_DMZONE_OVERHANG_TENTHS + 1)
+#define IN_DMZONE_ROWS (IN_DMZONE_GAP_TENTHS + 1)
+#define IN_DMZONE_SAVED (IN_DMZONE_ROWS + 1)
+#define IN_DMZONE_UNDONE (IN_DMZONE_SAVED + 1)
+#define IN_DMZONE_HOVER (IN_DMZONE_UNDONE + 1)
+#define IN_DMZONE_EFFECTIVE_POS (IN_DMZONE_HOVER + 1)
+#define IN_DMZONE_CLAMP_MASK (IN_DMZONE_EFFECTIVE_POS + 1)
+#define IN_DMZONE_EFF_OVERHANG_TENTHS (IN_DMZONE_CLAMP_MASK + 1)
+#define IN_DMZONE_EFF_GAP_TENTHS (IN_DMZONE_EFF_OVERHANG_TENTHS + 1)
+#define IN_DMZONE_EFF_ROWS (IN_DMZONE_EFF_GAP_TENTHS + 1)
+#define IN_TRANSPORT_YIELD_V (IN_DMZONE_EFF_ROWS + 1)
+#define IN_SLOTS    (IN_TRANSPORT_YIELD_V + 1)
 
 #define STEREO_UNAVAIL_DEPTH     1
 #define STEREO_UNAVAIL_SWAPCHAIN 2
@@ -792,16 +815,18 @@
 #define HINT_ZONE_OK    1
 #define HINT_ZONE_NEVER 2
 
-// depth3d G4 (+ G3 shared overlay): GPU danmaku premultiplied RGBA8 atlas,
-// eye render targets, slot generations, curvature modes, and layer budget.
+// depth3d G4/G5a (+ G3 shared overlay): GPU danmaku premultiplied RGBA8 atlas,
+// eye render targets, slot generations, zone positions, backing, outline, and layer budget.
 #define DANMAKU_ATLAS_W              2048
 #define DANMAKU_ATLAS_H              2048
-#define DANMAKU_TEX_W                2048
+#define DANMAKU_TEX_W                3072
 #define DANMAKU_TEX_H                1152
-#define DANMAKU_MAX_ITEMS            160
+#define DANMAKU_SHADOW_TEX_W         1024
+#define DANMAKU_SHADOW_TEX_H         576
+#define DANMAKU_MAX_ITEMS            200
 #define DANMAKU_MAX_SLOTS            256
 #define DANMAKU_MAX_UPLOADS_PER_FRAME 6
-#define DANMAKU_UPLOAD_BYTES_PER_FRAME 393216
+#define DANMAKU_UPLOAD_BYTES_PER_FRAME 458752
 #define DANMAKU_INSTANCE_FLOATS      20
 #define OVERLAY_HARD_MAX_LAYERS      16
 
@@ -816,6 +841,30 @@
 #define DANMAKU_MODE_SCROLL          0
 #define DANMAKU_MODE_TOP             1
 #define DANMAKU_MODE_BOTTOM          2
+
+// G5a danmaku zone positions, off-picture backing, adjusting outline & clamp flags (§6.13)
+#define DANMAKU_POS_CROSS            0
+#define DANMAKU_POS_ABOVE            1
+#define DANMAKU_POS_BELOW            2
+#define DANMAKU_POS_INSIDE           3
+
+#define DANMAKU_BACKING_AUTO         0
+#define DANMAKU_BACKING_OFF          1
+#define DANMAKU_BACKING_ON           2
+
+#define DANMAKU_OUTLINE_NONE         0
+#define DANMAKU_OUTLINE_IDLE         1
+#define DANMAKU_OUTLINE_HOVER        2
+#define DANMAKU_OUTLINE_GRAB         3
+
+#define DANMAKU_CLAMP_NONE           0
+#define DANMAKU_CLAMP_DIST           1
+#define DANMAKU_CLAMP_INSIDE         2
+#define DANMAKU_CLAMP_TOP_LIMIT      4
+#define DANMAKU_CLAMP_BOT_LIMIT      8
+#define DANMAKU_CLAMP_FALLBACK_ABOVE 16
+#define DANMAKU_CLAMP_NO_CYL         32
+#define DANMAKU_CLAMP_ROOM_WIDTH     64
 
 // depth3d G3: single-layer static subtitle surface (§6.11)
 #define SUBTITLE_TEX_W               1440

@@ -242,6 +242,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private XrPanels.Toast toast;
     private boolean screenAdjustActive;
     private float lastReportedContentPhi = -1.0f;
+    private float lastReportedTransportYieldV = -1.0f;
+    private boolean lastDmZoneActive;
+    private boolean lastDmZoneHover;
+    private int lastDmZoneAxis = DMZONE_AXIS_NONE;
+    private int lastDmZoneOvhTenths = Integer.MIN_VALUE;
+    private int lastDmZoneGapTenths = Integer.MIN_VALUE;
+    private int lastDmZoneRows = -1;
+    private String lastDmZoneReadoutKey;
     private final ScreenReadout.ReadoutCache screenReadoutCache = new ScreenReadout.ReadoutCache();
     private String[] screenPresetLabels;
     private String screenInchUnit;
@@ -364,6 +372,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
         default void onVrContentDepthPhi(float phiDeg) { }
+        default void onVrTransportYieldChanged(float yieldVFrac) { }
+        default void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
+                                         int rows, boolean saved, boolean undone, boolean hover,
+                                         int effectivePos, int clampMask) { }
     }
 
     public void setInputListener(InputListener listener) {
@@ -633,8 +645,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                                  boolean clockReset,
                                                  float areaBotFrac, float globalOpacity,
                                                  int curveMode, float customCurvePct,
-                                                 boolean floatAuto, int floatAutoOffset,
-                                                 int floatFixedSteps, float layerSpreadDeg,
+                                                 boolean floatAuto, float floatPct,
+                                                 float spreadPct,
+                                                 int position, int area, float overhangDeg,
+                                                 float gapDeg, int rows, float fontDeg,
+                                                 int backingMode, boolean shadowOn,
+                                                 boolean debugLiftInsideCap, int outlineMode,
                                                  boolean animateDepth,
                                                  float[] instances, int count);
     // depth3d G3: single-layer static subtitle surface (1440x400 RGBA8) & placement state
@@ -862,13 +878,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
-    /** Publishes the latest active danmaku instance snapshot with monotonic clock anchor to native GL. */
+    /** Publishes the latest active danmaku instance snapshot & §6.13 zone parameters to native GL. */
     public void setDanmakuSnapshot(boolean enabled, boolean paused,
                                    long anchorTimelineMs, long anchorMonoNs, boolean clockReset,
                                    float areaBotFrac, float globalOpacity,
                                    int curveMode, float customCurvePct,
-                                   boolean floatAuto, int floatAutoOffset, int floatFixedSteps,
-                                   float layerSpreadDeg, boolean animateDepth,
+                                   boolean floatAuto, float floatPct, float spreadPct,
+                                   int position, int area, float overhangDeg, float gapDeg,
+                                   int rows, float fontDeg, int backingMode, boolean shadowOn,
+                                   boolean debugLiftInsideCap, int outlineMode,
+                                   boolean animateDepth,
                                    float[] instances, int count) {
         if (!localMedia) {
             return;
@@ -878,8 +897,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 nativeSetDanmakuSnapshot(nativeCtx, enabled, paused,
                         anchorTimelineMs, anchorMonoNs, clockReset,
                         areaBotFrac, globalOpacity,
-                        curveMode, customCurvePct, floatAuto, floatAutoOffset,
-                        floatFixedSteps, layerSpreadDeg, animateDepth, instances, count);
+                        curveMode, customCurvePct, floatAuto, floatPct, spreadPct,
+                        position, area, overhangDeg, gapDeg, rows, fontDeg,
+                        backingMode, shadowOn, debugLiftInsideCap, outlineMode,
+                        animateDepth, instances, count);
             }
         }
     }
@@ -1766,6 +1787,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         screenReadoutCache.reset();
         screenAdjustActive = false;
         lastReportedContentPhi = -1.0f;
+        lastReportedTransportYieldV = -1.0f;
+        lastDmZoneActive = false;
+        lastDmZoneHover = false;
+        lastDmZoneAxis = DMZONE_AXIS_NONE;
+        lastDmZoneOvhTenths = Integer.MIN_VALUE;
+        lastDmZoneGapTenths = Integer.MIN_VALUE;
+        lastDmZoneRows = -1;
+        lastDmZoneReadoutKey = null;
         cogMarks = new XrPanels.Marks();
         cogClock = new XrPanels.ClockStrip();
         clock = new XrClock(prefsContext);
@@ -2122,6 +2151,40 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 if (inputState[IN_SUBTITLE_UNAVAILABLE] != 0.0f
                         && subtitleUnavailableNotified.compareAndSet(false, true)) {
                     inputListener.onVrSubtitleUnavailable();
+                }
+                float yieldV = inputState[IN_TRANSPORT_YIELD_V];
+                if (Math.abs(yieldV - lastReportedTransportYieldV) >= 0.002f) {
+                    lastReportedTransportYieldV = yieldV;
+                    inputListener.onVrTransportYieldChanged(yieldV);
+                }
+                boolean dmActive = inputState[IN_DMZONE_ACTIVE] != 0.0f;
+                boolean dmHover = inputState[IN_DMZONE_HOVER] != 0.0f;
+                boolean dmSaved = inputState[IN_DMZONE_SAVED] != 0.0f;
+                boolean dmUndone = inputState[IN_DMZONE_UNDONE] != 0.0f;
+                int dmAxis = (int)inputState[IN_DMZONE_AXIS];
+                int dmOvhTenths = (int)inputState[IN_DMZONE_OVERHANG_TENTHS];
+                int dmGapTenths = (int)inputState[IN_DMZONE_GAP_TENTHS];
+                int dmRows = (int)inputState[IN_DMZONE_ROWS];
+                int dmEffPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
+                int dmClampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
+                boolean dmChanged = dmActive != lastDmZoneActive
+                        || dmHover != lastDmZoneHover
+                        || dmSaved || dmUndone
+                        || (dmActive && (dmAxis != lastDmZoneAxis
+                                || dmOvhTenths != lastDmZoneOvhTenths
+                                || dmGapTenths != lastDmZoneGapTenths
+                                || dmRows != lastDmZoneRows));
+                if (dmChanged) {
+                    lastDmZoneActive = dmActive;
+                    lastDmZoneHover = dmHover;
+                    lastDmZoneAxis = dmAxis;
+                    lastDmZoneOvhTenths = dmOvhTenths;
+                    lastDmZoneGapTenths = dmGapTenths;
+                    lastDmZoneRows = dmRows;
+                    inputListener.onVrDanmakuZoneDrag(
+                            dmActive, dmAxis,
+                            dmOvhTenths / 10.0f, dmGapTenths / 10.0f, dmRows,
+                            dmSaved, dmUndone, dmHover, dmEffPos, dmClampMask);
                 }
             }
         }
@@ -2599,6 +2662,77 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             return;
         }
         screenReadoutCache.reset();
+        if (localMedia && inputState[IN_DMZONE_ACTIVE] != 0.0f
+                && toast != null && prefsContext != null) {
+            int axis = (int)inputState[IN_DMZONE_AXIS];
+            int ovhTenths = (int)inputState[IN_DMZONE_EFF_OVERHANG_TENTHS];
+            int gapTenths = (int)inputState[IN_DMZONE_EFF_GAP_TENTHS];
+            int rows = (int)inputState[IN_DMZONE_EFF_ROWS];
+            int effPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
+            int clampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
+            int fovRounded = Math.round(
+                    (prefConfig != null ? ScreenReadout.fovDegFromFlatWidth(
+                            prefConfig.vrScreenSize / 10.0f, prefConfig.vrDistance / 10.0f) : 50.0f));
+            int totalW = Math.round(fovRounded + 2.0f * (ovhTenths / 10.0f));
+            String key = axis + "|" + totalW + "|" + gapTenths + "|" + rows + "|" + effPos + "|" + clampMask;
+            if (!key.equals(lastDmZoneReadoutKey)) {
+                lastDmZoneReadoutKey = key;
+                String readoutText;
+                float progress;
+                float[] ticks;
+                String[] tickLabels;
+                if (axis == DMZONE_AXIS_GAP) {
+                    float gapDeg = gapTenths / 10.0f;
+                    if (gapDeg < -0.05f) {
+                        readoutText = prefsContext.getString(R.string.vr_dmzone_readout_gap_overlap,
+                                String.format(Locale.US, "%.1f", Math.abs(gapDeg)));
+                    } else if (Math.abs(gapDeg) < 0.05f) {
+                        readoutText = prefsContext.getString(R.string.vr_dmzone_readout_gap, "0.0");
+                    } else {
+                        readoutText = prefsContext.getString(R.string.vr_dmzone_readout_gap,
+                                String.format(Locale.US, "+%.1f", gapDeg));
+                    }
+                    float minG = effPos == DANMAKU_POS_BELOW ? 0.5f : -3.0f;
+                    progress = Math.max(0.0f, Math.min(1.0f, (gapDeg - minG) / (6.0f - minG)));
+                    ticks = effPos == DANMAKU_POS_BELOW
+                            ? new float[] { 0.5f / 5.5f }
+                            : new float[] { 3.0f / 9.0f, 4.0f / 9.0f };
+                    tickLabels = effPos == DANMAKU_POS_BELOW
+                            ? new String[] { "+1°" }
+                            : new String[] { "0°", "+1°" };
+                } else if (axis == DMZONE_AXIS_ROWS) {
+                    int clampedRows = Math.max(1, Math.min(5, rows));
+                    readoutText = prefsContext.getString(R.string.vr_dmzone_readout_rows, clampedRows);
+                    progress = (clampedRows - 1) / 4.0f;
+                    ticks = new float[] { 0.0f, 0.5f, 1.0f };
+                    tickLabels = new String[] { "1", "3", "5" };
+                } else {
+                    String clampWhy = (clampMask & DANMAKU_CLAMP_NO_CYL) != 0
+                            ? prefsContext.getString(R.string.vr_palette_dm_clamp_no_cyl)
+                            : ((clampMask & DANMAKU_CLAMP_ROOM_WIDTH) != 0
+                                    ? prefsContext.getString(R.string.vr_palette_dm_clamp_room) : null);
+                    readoutText = clampWhy != null
+                            ? prefsContext.getString(R.string.vr_dmzone_readout_width_clamped, totalW, clampWhy)
+                            : prefsContext.getString(R.string.vr_dmzone_readout_width, totalW);
+                    float minE = effPos == DANMAKU_POS_CROSS ? 4.0f : 0.0f;
+                    float maxE = Math.min(25.0f, Math.max(minE, (100.0f - fovRounded) * 0.5f));
+                    progress = maxE > minE
+                            ? Math.max(0.0f, Math.min(1.0f, ((ovhTenths / 10.0f) - minE) / (maxE - minE)))
+                            : 0.0f;
+                    ticks = new float[] { 0.0f, 0.5f, 1.0f };
+                    tickLabels = new String[] {
+                            Math.round(fovRounded + 2 * minE) + "°",
+                            Math.round(fovRounded + minE + maxE) + "°",
+                            Math.round(fovRounded + 2 * maxE) + "°"
+                    };
+                }
+                nativeUploadToast(nativeCtx,
+                        toast.drawScreenReadout(readoutText, progress, ticks, tickLabels),
+                        TOAST_DMZONE_READOUT, 0);
+            }
+            return;
+        }
+        lastDmZoneReadoutKey = null;
         int kind = (int)inputState[IN_TOAST];
         if (kind < 0 || toast == null || prefsContext == null) {
             return;

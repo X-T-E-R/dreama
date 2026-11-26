@@ -91,6 +91,9 @@ class DanmakuSessionManager @JvmOverloads constructor(
     @Volatile private var latestMediaMs: Long = 0L
     @Volatile private var latestContentPhiDeg: Float = 0.0f
     @Volatile private var hasActiveSource: Boolean = false
+    private var requestedOutlineMode: Int = XrShared.DANMAKU_OUTLINE_NONE
+    private var previewUntilWallMs: Long = 0L
+    private var tabPreviewActive: Boolean = false
 
     // D1 rate-limited diagnostic state (worker thread only)
     private var firstItemLoggedForItem: Boolean = false
@@ -302,12 +305,15 @@ class DanmakuSessionManager @JvmOverloads constructor(
         }
     }
 
+    @JvmOverloads
     fun updateScreenAndStereo(
         fovDeg: Float,
         aspect: Float,
         distM: Float,
         stereoActive: Boolean,
         sourceFormat: StereoSourceFormat,
+        cylinderSupported: Boolean = true,
+        roomOn: Boolean = false,
     ) {
         post {
             rasterizer.setScreenFovDeg(fovDeg)
@@ -318,7 +324,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 stereoActive = stereoActive,
                 sourceFormat = sourceFormat,
                 contentPhiDeg = latestContentPhiDeg,
+                cylinderSupported = cylinderSupported,
+                roomOn = roomOn,
             )
+            rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
             tickOnWorker(forcePush = false)
         }
     }
@@ -378,8 +387,32 @@ class DanmakuSessionManager @JvmOverloads constructor(
     }
 
     fun setPreviewRequested(requested: Boolean) {
+        setOutlineAndPreview(
+            outlineMode = if (requested) XrShared.DANMAKU_OUTLINE_IDLE else XrShared.DANMAKU_OUTLINE_NONE,
+            tabPreview = requested,
+        )
+    }
+
+    /** Updates §6.13 outline visibility and moving preview state (works even when video has no danmaku source). */
+    fun setOutlineAndPreview(outlineMode: Int, tabPreview: Boolean) {
         post {
-            engine.setPreviewRequested(requested)
+            requestedOutlineMode = outlineMode
+            tabPreviewActive = tabPreview
+            val timedPreview = SystemClock.elapsedRealtime() < previewUntilWallMs
+            engine.setPreviewRequested(
+                requested = tabPreviewActive || timedPreview,
+                allowWhenDanmakuOff = tabPreviewActive || timedPreview,
+            )
+            tickOnWorker(forcePush = true)
+            scheduleNextTickIfNeeded()
+        }
+    }
+
+    /** Triggers a 3-second moving preview when adjusting Float / Layer on Tab 0 (3D) (§6.13). */
+    fun pulseDepthPreview(durationMs: Long = 3_000L) {
+        post {
+            previewUntilWallMs = SystemClock.elapsedRealtime() + durationMs.coerceAtLeast(500L)
+            engine.setPreviewRequested(requested = true, allowWhenDanmakuOff = true)
             tickOnWorker(forcePush = true)
             scheduleNextTickIfNeeded()
         }
@@ -397,6 +430,13 @@ class DanmakuSessionManager @JvmOverloads constructor(
     private fun tickOnWorker(forcePush: Boolean) {
         val xr = rendererRef
         engine.updateContentPhi(latestContentPhiDeg)
+
+        // Expire temporary 3D-tab depth preview cleanly once its 3 s pulse finishes
+        if (previewUntilWallMs > 0L && SystemClock.elapsedRealtime() >= previewUntilWallMs) {
+            previewUntilWallMs = 0L
+            engine.setPreviewRequested(requested = tabPreviewActive, allowWhenDanmakuOff = tabPreviewActive)
+        }
+        rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
 
         // Ensure any cached windows in [curWin-1 .. curWin+1] are resident before stepping
         // (covers normal forward playback advancing into previously cached windows).
@@ -448,15 +488,17 @@ class DanmakuSessionManager @JvmOverloads constructor(
         if (res.snapshotChanged || anyUploaded || forcePush) {
             val count = engine.packInstances(packedInstances)
             val s = engine.currentSettings
-            if (count > 0 && !firstItemLoggedForItem) {
+            val previewOrOutline = engine.isPreviewActive || requestedOutlineMode > XrShared.DANMAKU_OUTLINE_NONE
+            val enabledForNative = !glUnavailable.get() && ((s.on && hasActiveSource) || previewOrOutline)
+            if (count > 0 && !firstItemLoggedForItem && !engine.isPreviewActive) {
                 firstItemLoggedForItem = true
                 lastZeroVisibleReason = null
                 LimeLog.info("depth3d: danmaku first item emitted mediaMs=$latestMediaMs active=$count")
             }
             xr.setDanmakuSnapshot(
-                s.on && hasActiveSource,
-                engine.isPaused,
-                engine.currentTimelineRealMs,
+                enabledForNative,
+                engine.effectivePausedForRender,
+                engine.activeAnchorTimelineMs,
                 res.anchorMonoNs,
                 res.clockReset,
                 res.areaBotFrac,
@@ -464,9 +506,18 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 s.curvatureMode.nativeCode,
                 s.customCurvaturePct.toFloat(),
                 s.floatAuto,
-                s.floatAutoOffsetSteps,
-                s.floatFixedSteps,
-                s.layerSpreadDeg(),
+                s.floatPct.toFloat(),
+                s.spreadPct(),
+                s.position.nativeCode,
+                s.area.ordinal,
+                s.overhangDeg,
+                s.gapDeg,
+                s.rows,
+                s.fontAngularDeg(),
+                s.backingMode.nativeCode,
+                s.shadowOn,
+                s.debugLiftInsideCap,
+                if (s.on || previewOrOutline) requestedOutlineMode else XrShared.DANMAKU_OUTLINE_NONE,
                 res.animateDepthTransition,
                 packedInstances,
                 count,
@@ -509,8 +560,11 @@ class DanmakuSessionManager @JvmOverloads constructor(
     private fun scheduleNextTickIfNeeded() {
         if (closed.get() || glUnavailable.get() || tickScheduled) return
         val hasPendingUploads = engine.activeItems.any { !it.rasterized }
-        if (hasActiveSource && engine.currentSettings.on
-            && (!engine.isPaused || engine.activeItems.isNotEmpty() || hasPendingUploads)
+        val previewOrOutline = engine.isPreviewActive || tabPreviewActive
+            || SystemClock.elapsedRealtime() < previewUntilWallMs
+            || requestedOutlineMode > XrShared.DANMAKU_OUTLINE_NONE
+        if (previewOrOutline || (hasActiveSource && engine.currentSettings.on
+            && (!engine.isPaused || engine.activeItems.isNotEmpty() || hasPendingUploads))
         ) {
             tickScheduled = true
             handler.postDelayed(tickTask, TICK_INTERVAL_MS)

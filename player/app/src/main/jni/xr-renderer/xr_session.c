@@ -942,7 +942,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     pthread_mutex_init(&ctx->localCmdLock, NULL);
     ctx->localCmdLockReady = 1;
     danmakuInit(ctx);
+    danmakuZoneDragInit(&ctx->dmZoneDrag);
     atomic_init(&ctx->depthContentPhiBits, 0);
+    {
+        float dmDefTop = 0.0f, dmDefBot = 0.5f;
+        uint32_t dmTopBits = 0, dmBotBits = 0;
+        memcpy(&dmTopBits, &dmDefTop, sizeof(dmTopBits));
+        memcpy(&dmBotBits, &dmDefBot, sizeof(dmBotBits));
+        atomic_init(&ctx->danmakuBandTopBits, dmTopBits);
+        atomic_init(&ctx->danmakuBandBotBits, dmBotBits);
+    }
     atomic_init(&ctx->subtitleContentPhiBits, 0);
     atomic_init(&ctx->subtitleContentPhiSeq, 0);
     atomic_init(&ctx->subtitleSwapchainFailed, 0);

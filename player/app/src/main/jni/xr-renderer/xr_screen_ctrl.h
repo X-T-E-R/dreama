@@ -371,12 +371,16 @@ int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
 int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
                       float screenRadius, float marginFrac, float texAspect,
                       float proudM, CurvedStrip* out);
+int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
+                             float screenRadius, float marginFrac, float texAspect,
+                             float proudM, float yieldVFrac, CurvedStrip* out);
 
 // Chord sagitta offset so a flat overlay sits cleanly in front of curved edges
 float screenCurvedChordZ(float radius, float halfAngle);
 
-// Shared hit test matching TransportBar.java bounds
+// Shared hit test matching TransportBar.java bounds (optional downward yield for BELOW danmaku)
 int screenTransportBarHit(float u, float v, float videoAspect);
+int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac);
 
 // Grip-on-screen sphere drag preserving distance from headPos and facing viewer
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
@@ -404,6 +408,10 @@ int screenClassifyLocalTarget(int modalOpen, int hoverKind, int transportVisible
 int screenClassifyLocalTargetWithPalette(int modalOpen, int hoverKind, int paletteRowAdjustable,
                                          int transportVisible, float hitU, float hitV,
                                          float videoAspect);
+int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
+                                                int paletteRowAdjustable,
+                                                int transportVisible, float hitU, float hitV,
+                                                float videoAspect, float yieldVFrac);
 int screenShouldSuppressLeft(const ScreenInputState* st, int externalGrabActive);
 int screenAllowExternalGrab(int grabMode, const ScreenInputState* st);
 int screenIsExternalGrabBusy(int grabMode);

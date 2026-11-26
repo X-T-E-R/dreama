@@ -217,6 +217,10 @@ public class LocalPlayerXR extends Activity
     private volatile float pointerU = -1f, pointerV = -1f;
     private volatile long pointerMovedMs;
     private volatile boolean screenAdjusting;
+    private volatile boolean dmZoneDragging;
+    private volatile float latestContentPhiUi;
+    private boolean lastDmZoneHoverOnWorker;
+    private boolean migrationToastChecked;
     private float lastU, lastV;
     private static final long BAR_LINGER_MS = 3000;
     private static final long BAR_TICK_MS = 200;
@@ -1564,7 +1568,7 @@ public class LocalPlayerXR extends Activity
                         errorCanRetry,
                         retryHot,
                         backHot));
-            } else if (screenAdjusting) {
+            } else if (screenAdjusting || dmZoneDragging) {
                 r.setTransportVisible(false);
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
@@ -1756,10 +1760,71 @@ public class LocalPlayerXR extends Activity
 
     @Override
     public void onVrContentDepthPhi(float phiDeg) {
+        latestContentPhiUi = phiDeg;
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
             dm.offerContentPhiFromRenderThread(phiDeg);
         }
+    }
+
+    @Override
+    public void onVrTransportYieldChanged(float yieldVFrac) {
+        TransportBar b = bar;
+        if (b != null) {
+            b.setYieldVFrac(yieldVFrac);
+        }
+    }
+
+    @Override
+    public void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
+                                    int rows, boolean saved, boolean undone, boolean hover,
+                                    int effectivePos, int clampMask) {
+        boolean wasDragging = dmZoneDragging;
+        dmZoneDragging = active;
+        final XrRenderer r = renderer;
+        if (active && !wasDragging && r != null) {
+            r.setTransportVisible(false);
+            main.post(this::tickBar);
+        } else if (!active && wasDragging) {
+            main.post(this::tickBar);
+        }
+        postToPaletteWorker(() -> {
+            if (palette == null) {
+                return;
+            }
+            if (hover && !lastDmZoneHoverOnWorker && !active
+                    && globalPaletteStore != null
+                    && PaletteStore.consumeDanmakuHoverHintAllowed(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(R.string.vr_toast_dmzone_hover_hint), null);
+            }
+            lastDmZoneHoverOnWorker = hover;
+            if (saved) {
+                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows);
+                if (globalPaletteStore != null) {
+                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                }
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            } else if (undone) {
+                palette.applyDirectZoneResult(overhangDeg, gapDeg, rows);
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    r.showNotice(getString(R.string.vr_toast_dmzone_undone), null);
+                    redrawPaletteOnWorker(r);
+                }
+            } else {
+                palette.syncDirectZoneDrag(active, axis, overhangDeg, gapDeg, rows);
+                if (active) {
+                    syncDanmakuContextOnWorker();
+                }
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
     }
 
     /**
@@ -1870,8 +1935,14 @@ public class LocalPlayerXR extends Activity
         boolean tabOrOpenChanged = (wasOpen != paletteOpenUi) || (curTab != lastPaletteTabOnWorker);
         lastPaletteTabOnWorker = curTab;
         if (tabOrOpenChanged || res.getDanmakuChanged() || res.getStereoChanged()
-                || res.getSourceFormatChanged() || res.getScreenChanged()) {
+                || res.getSourceFormatChanged() || res.getScreenChanged() || res.getEnvironmentChanged()) {
             syncDanmakuContextOnWorker();
+        }
+        if (res.getFloatOrLayerChanged() && !palette.getDanmakuGlUnavailable()) {
+            DanmakuSessionManager dm = danmakuManager;
+            if (dm != null) {
+                dm.pulseDepthPreview(3000L);
+            }
         }
         if (res.getSubtitleTrackChanged()) {
             syncActiveSubtitleSelectionOnWorker();
@@ -2077,7 +2148,34 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_danmaku_empty_notice),
                 getString(R.string.vr_palette_sub_storage_perm_hint),
                 getString(R.string.vr_palette_danmaku_storage_perm_hint),
-                getString(R.string.vr_palette_action_open_storage_perm));
+                getString(R.string.vr_palette_action_open_storage_perm),
+                getString(R.string.vr_palette_row_dm_pos),
+                getString(R.string.vr_palette_dm_pos_cross),
+                getString(R.string.vr_palette_dm_pos_above),
+                getString(R.string.vr_palette_dm_pos_below),
+                getString(R.string.vr_palette_dm_pos_inside),
+                getString(R.string.vr_palette_danmaku_more_zone),
+                getString(R.string.vr_palette_danmaku_more_look),
+                getString(R.string.vr_palette_row_dm_width),
+                getString(R.string.vr_palette_row_dm_gap),
+                getString(R.string.vr_palette_row_dm_rows),
+                getString(R.string.vr_palette_row_dm_depth),
+                getString(R.string.vr_palette_dm_rows_fmt),
+                getString(R.string.vr_palette_dm_gap_overlap_fmt),
+                getString(R.string.vr_palette_dm_width_inside_disabled),
+                getString(R.string.vr_palette_dm_depth_cross_hint),
+                getString(R.string.vr_palette_dm_depth_inside_hint),
+                getString(R.string.vr_palette_dm_unsupported_banner),
+                getString(R.string.vr_palette_dm_clamp_no_cyl),
+                getString(R.string.vr_palette_dm_clamp_room),
+                getString(R.string.vr_palette_dm_clamp_screen_big),
+                getString(R.string.vr_palette_dm_below_fallback_banner),
+                getString(R.string.vr_palette_sub_depth_decoupled),
+                getString(R.string.vr_toast_float_readout),
+                getString(R.string.vr_toast_float_readout_inside),
+                getString(R.string.vr_toast_float_readout_close),
+                getString(R.string.vr_toast_float_flat),
+                getString(R.string.vr_toast_layer_readout));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -2154,9 +2252,12 @@ public class LocalPlayerXR extends Activity
 
     private DanmakuPreviewStrings buildDanmakuPreviewStrings() {
         return new DanmakuPreviewStrings(
-                getString(R.string.vr_danmaku_preview_far),
-                getString(R.string.vr_danmaku_preview_mid),
-                getString(R.string.vr_danmaku_preview_near));
+                getString(R.string.vr_danmaku_preview_line1),
+                getString(R.string.vr_danmaku_preview_line2),
+                getString(R.string.vr_danmaku_preview_line3),
+                getString(R.string.vr_danmaku_preview_line4),
+                getString(R.string.vr_danmaku_preview_line5),
+                getString(R.string.vr_danmaku_preview_top));
     }
 
     /**
@@ -2471,10 +2572,25 @@ public class LocalPlayerXR extends Activity
         int h = sessionH > 0 ? sessionH : 1080;
         StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
         float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
+        palette.setVideoAspect(aspect);
+        palette.setContentPhiDeg(latestContentPhiUi);
         boolean stereoOn = palette.getEffectiveStrength() != DepthStrength.OFF
                 || fmt != StereoSourceFormat.AUTO;
-        dm.updateScreenAndStereo(g.getScreenFovDeg(), aspect, g.getScreenDistM(), stereoOn, fmt);
+        boolean inRoom = g.getEnvironment() == PaletteEnvironment.THEATER;
+        dm.updateScreenAndStereo(
+                g.getScreenFovDeg(), aspect, g.getScreenDistM(), stereoOn, fmt,
+                palette.getCylinderSupported(), inRoom);
         syncDanmakuPreviewOnWorker();
+
+        if (!migrationToastChecked && globalPaletteStore != null) {
+            XrRenderer xr = renderer;
+            if (xr != null && palette.getDanmakuSupported() && g.getDanmakuOn()) {
+                migrationToastChecked = true;
+                if (PaletteStore.consumeDanmakuMigrationToastPending(globalPaletteStore)) {
+                    xr.showNotice(getString(R.string.vr_toast_dmzone_migrated), null);
+                }
+            }
+        }
     }
 
     private void syncDanmakuPreviewOnWorker() {
@@ -2482,12 +2598,13 @@ public class LocalPlayerXR extends Activity
         if (dm == null || palette == null) {
             return;
         }
-        boolean wantPreview = palette.isOpen()
+        boolean onDanmakuTab = palette.isOpen()
                 && palette.getActiveTab() == XrShared.PALETTE_TAB_DANMAKU
-                && palette.getDanmakuSupported()
-                && !palette.getDanmakuGlUnavailable()
-                && !palette.getDanmakuLoadFailed();
-        dm.setPreviewRequested(wantPreview);
+                && palette.getDanmakuControlsEnabled();
+        int outlineMode = onDanmakuTab
+                ? XrShared.DANMAKU_OUTLINE_IDLE
+                : XrShared.DANMAKU_OUTLINE_NONE;
+        dm.setOutlineAndPreview(outlineMode, onDanmakuTab);
     }
 
     private void applyPaletteStereoOnWorker(XrRenderer r) {

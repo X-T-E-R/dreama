@@ -19,5 +19,9 @@ extern const char* const MODEL_VERTEX_SRC;
 extern const char* const MODEL_FRAGMENT_SRC;
 extern const char* const DANMAKU_VERTEX_SRC;
 extern const char* const DANMAKU_FRAGMENT_SRC;
+extern const char* const DANMAKU_BG_VERTEX_SRC;
+extern const char* const DANMAKU_BG_FRAGMENT_SRC;
+extern const char* const DANMAKU_SHADOW_VERTEX_SRC;
+extern const char* const DANMAKU_SHADOW_FRAGMENT_SRC;
 
 #endif

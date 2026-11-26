@@ -9,6 +9,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
+import com.limelight.local.danmaku.DanmakuPosition
+import com.limelight.local.danmaku.DanmakuSettings
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -316,14 +318,6 @@ class PaletteRenderer {
 
     private fun drawTabDanmaku(c: PaletteController) {
         val s = c.strings
-        if (!c.danmakuSupported) {
-            drawInfoRow(0, s.danmakuUnsupportedTitle, primary = true)
-            drawInfoRow(1, s.danmakuUnsupportedSub, primary = false)
-            if (c.showDanmakuStoragePermHint) {
-                drawStoragePermFooterStrip(c, s.danmakuStoragePermHint)
-            }
-            return
-        }
         if (c.danmakuGlUnavailable) {
             drawInfoRow(0, s.danmakuGlUnavailableTitle, primary = true)
             drawInfoRow(1, s.danmakuGlUnavailableSub, primary = false)
@@ -333,51 +327,115 @@ class PaletteRenderer {
             drawDanmakuFailedRow(c)
             return
         }
-        val on = c.global.danmakuOn
-        if (c.danmakuPage == 0) {
-            drawChipsRow(
-                c, 0, s.rowDanmakuToggle,
-                arrayOf(s.toggleOn, s.toggleOff),
-                if (on) 0 else 1, enabled = true,
-            )
-            drawChipsRow(
-                c, 1, s.rowDanmakuArea,
-                arrayOf(s.areaFull, s.areaHalf, s.areaQuarter),
-                c.global.danmakuArea.ordinal, enabled = on,
-            )
-            drawSliderRow(
-                c, 2, s.rowDanmakuOpacity,
-                progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 0, 2),
-                valueText = "${c.global.danmakuOpacityPct}%",
-                onDetent = false,
-                ticks = null,
-                enabled = on,
-            )
-            if (c.showDanmakuEmptyNotice) {
-                drawNavRowWithStatusFooter(c, 3, s.danmakuMore, forward = true, enabled = on, statusText = s.danmakuEmptyNotice)
-            } else {
-                drawNavRow(c, 3, s.danmakuMore, forward = true, enabled = on)
+        val on = c.danmakuControlsEnabled
+        val pos = c.global.danmakuPosition
+        val footerText = when {
+            c.showDanmakuBelowFallbackBanner -> s.dmBelowFallbackBanner
+            c.showDanmakuEmptyNotice -> s.danmakuEmptyNotice
+            else -> null
+        }
+
+        when (c.danmakuPage) {
+            0 -> {
+                if (c.danmakuSupported) {
+                    drawChipsRow(
+                        c, 0, s.rowDanmakuToggle,
+                        arrayOf(s.toggleOn, s.toggleOff),
+                        if (c.global.danmakuOn) 0 else 1, enabled = true,
+                    )
+                } else {
+                    drawInfoRow(0, s.dmUnsupportedBanner, primary = false)
+                }
+                drawChipsRow(
+                    c, 1, s.rowDanmakuPos,
+                    arrayOf(s.dmPosCross, s.dmPosAbove, s.dmPosBelow, s.dmPosInside),
+                    pos.ordinal, enabled = on,
+                )
+                drawSliderRow(
+                    c, 2, s.rowDanmakuOpacity,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 0, 2),
+                    valueText = "${c.global.danmakuOpacityPct}%",
+                    onDetent = c.global.danmakuOpacityPct == PaletteController.DEFAULT_DANMAKU_OPACITY,
+                    ticks = null,
+                    enabled = on,
+                )
+                when {
+                    c.showDanmakuStoragePermHint ->
+                        drawNavRowWithStoragePermFooter(c, 3, s.danmakuMoreZone, forward = true, enabled = on, hintText = s.danmakuStoragePermHint)
+                    footerText != null ->
+                        drawNavRowWithStatusFooter(c, 3, s.danmakuMoreZone, forward = true, enabled = on, statusText = footerText)
+                    else ->
+                        drawNavRow(c, 3, s.danmakuMoreZone, forward = true, enabled = on)
+                }
             }
-        } else {
-            drawChipsRow(
-                c, 0, s.rowDanmakuSize,
-                arrayOf(s.sizeSmall, s.sizeMedium, s.sizeLarge),
-                c.global.danmakuSize.ordinal, enabled = on,
-            )
-            drawChipsRow(
-                c, 1, s.rowDanmakuSpeed,
-                arrayOf(s.speedSlow, s.speedNormal, s.speedFast),
-                c.global.danmakuSpeed.ordinal, enabled = on,
-            )
-            drawBlockChipsRow(
-                c, 2, s.rowDanmakuBlock,
-                arrayOf(s.blockScroll, s.blockTop, s.blockBottom, s.blockColor),
-                c.global.danmakuBlockMask, enabled = on,
-            )
-            if (c.showDanmakuEmptyNotice) {
-                drawNavRowWithStatusFooter(c, 3, s.danmakuBack, forward = false, enabled = true, statusText = s.danmakuEmptyNotice)
-            } else {
-                drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            1 -> {
+                val isStrip = pos == DanmakuPosition.ABOVE || pos == DanmakuPosition.BELOW
+                if (pos == DanmakuPosition.INSIDE) {
+                    drawDisabledRow(c, 0, s.rowDmWidth, s.dmWidthInsideDisabled)
+                } else {
+                    val defE = if (pos == DanmakuPosition.CROSS) DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG
+                    else DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG
+                    drawSliderRow(
+                        c, 0, s.rowDmWidth,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 0),
+                        valueText = c.formatDanmakuWidthValue(),
+                        onDetent = kotlin.math.abs(c.global.activeDanmakuOverhangDeg() - defE) < 0.2f,
+                        ticks = c.danmakuWidthTicks(),
+                        enabled = on,
+                    )
+                }
+                if (!isStrip) {
+                    drawChipsRow(
+                        c, 1, s.rowDanmakuArea,
+                        arrayOf(s.areaFull, s.areaHalf, s.areaQuarter),
+                        c.global.danmakuArea.ordinal, enabled = on,
+                    )
+                    drawDisabledRow(
+                        c, 2, s.rowDmDepth,
+                        if (pos == DanmakuPosition.INSIDE) s.dmDepthInsideHint else s.dmDepthCrossHint,
+                    )
+                } else {
+                    val gap = c.global.activeDanmakuGapDeg()
+                    drawSliderRow(
+                        c, 1, s.rowDmGap,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 1),
+                        valueText = c.formatDanmakuGapValue(),
+                        onDetent = kotlin.math.abs(gap) < 0.05f || kotlin.math.abs(gap - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f,
+                        ticks = c.danmakuGapTicks(),
+                        enabled = on,
+                    )
+                    drawSliderRow(
+                        c, 2, s.rowDmRows,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 2),
+                        valueText = c.formatDanmakuRowsValue(),
+                        onDetent = c.global.activeDanmakuRows() == DanmakuSettings.DEFAULT_STRIP_ROWS,
+                        ticks = floatArrayOf(0.5f),
+                        enabled = on,
+                    )
+                }
+                drawSplitNavRow(c, 3, s.danmakuBack, s.danmakuMoreLook, enabled = on, statusText = footerText)
+            }
+            else -> {
+                drawChipsRow(
+                    c, 0, s.rowDanmakuSize,
+                    arrayOf(s.sizeSmall, s.sizeMedium, s.sizeLarge),
+                    c.global.danmakuSize.ordinal, enabled = on,
+                )
+                drawChipsRow(
+                    c, 1, s.rowDanmakuSpeed,
+                    arrayOf(s.speedSlow, s.speedNormal, s.speedFast),
+                    c.global.danmakuSpeed.ordinal, enabled = on,
+                )
+                drawBlockChipsRow(
+                    c, 2, s.rowDanmakuBlock,
+                    arrayOf(s.blockScroll, s.blockTop, s.blockBottom, s.blockColor),
+                    c.global.danmakuBlockMask, enabled = on,
+                )
+                if (footerText != null) {
+                    drawNavRowWithStatusFooter(c, 3, s.danmakuBack, forward = false, enabled = true, statusText = footerText)
+                } else {
+                    drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+                }
             }
         }
     }
@@ -460,7 +518,7 @@ class PaletteRenderer {
                 ticks = floatArrayOf(0.5f),
                 enabled = true,
             )
-            drawFloatRow(c, 2, s.rowSubDepth)
+            drawDisabledRow(c, 2, s.rowSubDepth, s.subDepthDecoupled)
             if (c.showSubtitleStoragePermHint) {
                 drawNavRowWithStoragePermFooter(c, 3, s.danmakuBack, forward = false, enabled = true, hintText = s.subStoragePermHint)
             } else {
@@ -684,14 +742,15 @@ class PaletteRenderer {
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
         val rw = XrShared.PALETTE_ROW_W.toFloat()
         val rh = XrShared.PALETTE_ROW_H.toFloat()
-        val hovered = rowHover(c, row) != null && enabled
+        val changing = c.dmZoneChangingRow == row
+        val hovered = (rowHover(c, row) != null && enabled) || changing
         if (hovered) {
             paint.style = Paint.Style.FILL
-            paint.color = COLOR_ROW_HOVER
+            paint.color = if (changing) COLOR_ROW_CHANGING else COLOR_ROW_HOVER
             rect.set(rx, ry + 10f, rx + rw, ry + rh - 10f)
             canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
         }
-        textPaint.typeface = regularTypeface
+        textPaint.typeface = if (changing) boldTypeface else regularTypeface
         textPaint.textSize = 32f
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = if (enabled) (if (hovered) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
@@ -879,8 +938,8 @@ class PaletteRenderer {
         val trackX = rx + XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X
         val trackW = XrShared.PALETTE_FLOAT_SLIDER_W.toFloat()
         val progress = c.sliderNormalized(c.activeTab, c.activePage, row)
-        val autoTicks = if (autoActive) floatArrayOf(0.25f) else null // 0 offset detent in -2..+6
-        drawSliderTrack(trackX, cy, trackW, progress, autoTicks, enabled = true, hovered = hoverRow != null)
+        val floatTicks = floatArrayOf(0.0f, 0.2f, 0.7f) // §6.13: 0% / 10% (屏内上限) / 35% (默认)
+        drawSliderTrack(trackX, cy, trackW, progress, floatTicks, enabled = true, hovered = hoverRow != null)
 
         textPaint.typeface = regularTypeface
         textPaint.textSize = 30f
@@ -983,6 +1042,70 @@ class PaletteRenderer {
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = COLOR_TEXT3
         canvas.drawText(reason, rx + XrShared.PALETTE_CTRL_OFFSET_X, ry + rh * 0.5f + 10f, textPaint)
+    }
+
+    /** Split half-and-half nav row for Danmaku Page 1 Row 3 (`‹ 返回 │ 字号 · 速度 ›`, §6.13 / dmzone.py). */
+    private fun drawSplitNavRow(
+        c: PaletteController,
+        row: Int,
+        leftText: String,
+        rightText: String,
+        enabled: Boolean,
+        statusText: String?,
+    ) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val rh = XrShared.PALETTE_ROW_H.toFloat()
+        val pillH = if (statusText != null) 76f else 88f
+        val pillY = if (statusText != null) ry + 14f else ry + (rh - pillH) * 0.5f
+        val leftX = rx + 12f
+        val rightX = rx + rw - 12f
+        val midX = (leftX + rightX) * 0.5f
+        val hv = if (enabled) rowHover(c, row) else null
+        val leftHot = hv != null && hv.splitSide <= 0
+        val rightHot = hv != null && hv.splitSide > 0
+
+        paint.style = Paint.Style.FILL
+        paint.color = if (!enabled) COLOR_CHIP_DISABLED_BG else COLOR_CHIP_BG
+        rect.set(leftX, pillY, rightX, pillY + pillH)
+        canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+
+        if (leftHot) {
+            paint.color = COLOR_CHIP_HOVER_BG
+            rect.set(leftX, pillY, midX - 1f, pillY + pillH)
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+        } else if (rightHot) {
+            paint.color = COLOR_CHIP_HOVER_BG
+            rect.set(midX + 1f, pillY, rightX, pillY + pillH)
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+        }
+
+        // Center divider matching dmzone.py L59
+        paint.color = COLOR_DIVIDER
+        canvas.drawRect(midX - 1.5f, pillY + 14f, midX + 1.5f, pillY + pillH - 14f, paint)
+
+        val cy = pillY + pillH * 0.5f + 10f
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 30f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = if (enabled) (if (leftHot) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
+        canvas.drawText("‹  $leftText", leftX + 28f, cy, textPaint)
+
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.color = if (enabled) (if (rightHot) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
+        canvas.drawText("$rightText  ›", rightX - 28f, cy, textPaint)
+
+        if (statusText != null) {
+            paint.style = Paint.Style.FILL
+            paint.color = COLOR_DIVIDER
+            canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 26f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = COLOR_TEXT3
+            canvas.drawText(ellipsize(statusText, width - 72f), width * 0.5f, 748f, textPaint)
+        }
     }
 
     private fun drawNavRow(c: PaletteController, row: Int, text: String, forward: Boolean, enabled: Boolean) {
@@ -1164,6 +1287,7 @@ class PaletteRenderer {
         private const val COLOR_TAB_ACTIVE_BG = 0x1CFFFFFF
         private const val COLOR_HOVER_BG = 0x10FFFFFF
         private const val COLOR_ROW_HOVER = 0x0CFFFFFF
+        private const val COLOR_ROW_CHANGING = 0x24FFFFFF
         private const val COLOR_CHIP_BG = 0x10FFFFFF
         private const val COLOR_CHIP_HOVER_BG = 0x22FFFFFF
         private const val COLOR_CHIP_DISABLED_BG = 0x08FFFFFF

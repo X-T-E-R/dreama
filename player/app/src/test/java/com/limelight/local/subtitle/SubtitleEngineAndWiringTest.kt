@@ -568,11 +568,11 @@ class SubtitleEngineAndWiringTest {
         assertEquals(1_500L, palA.video.subtitleOffsetMs)
         assertEquals("+1.5 s", palA.formatSubOffsetValue())
 
-        // Page 1 Row 2: Shared Depth / Float slider syncs with Tab 0 Row 2!
+        // Page 1 Row 2: §6.13 Subtitle depth is decoupled from danmaku float (read-only: always +0.10 deg)
+        assertFalse("Subtitle depth row is decoupled read-only under §6.13", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertFalse(palA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
         val depthRes = palA.stepRow(2, 2)
-        assertTrue(depthRes.stereoChanged)
-        assertTrue(depthRes.subtitleStyleChanged)
-        assertEquals(2, palA.global.floatAutoOffsetSteps)
+        assertFalse(depthRes.changed)
 
         // Persist global + Video A overrides; verify Video B stays at 0.0 s while sharing global background
         val updatedGlobal = palA.global.copy(
@@ -588,17 +588,18 @@ class SubtitleEngineAndWiringTest {
         assertEquals(DanmakuCurvatureMode.CUSTOM, readGlobal.subtitleCurvatureMode)
         assertEquals(35, readGlobal.subtitleCustomCurvaturePct)
         assertEquals(SubtitleDefaultLang.JA, readGlobal.subtitleDefaultLang)
-        assertEquals(2, readGlobal.floatAutoOffsetSteps)
 
         val readVideoA = PaletteStore.readVideoOverrides(videoStore, "src:videoA")
         val readVideoB = PaletteStore.readVideoOverrides(videoStore, "src:videoB")
         assertEquals(1_500L, readVideoA.subtitleOffsetMs)
         assertEquals(0L, readVideoB.subtitleOffsetMs)
 
-        // Leaving Tab 3 resets subtitlePage back to 0
+        // Leaving Tab 3 resets subtitlePage back to 0; changing Tab 0 float does NOT flag subtitleStyleChanged!
         palA.selectTab(XrShared.PALETTE_TAB_3D)
         assertEquals(0, palA.subtitlePage)
-        assertEquals(2, palA.global.floatAutoOffsetSteps) // shared depth intact on Tab 0!
+        val floatRes = palA.stepRow(2, 1)
+        assertTrue(floatRes.danmakuChanged)
+        assertFalse("Danmaku float must stay decoupled from subtitles (§6.13)", floatRes.subtitleStyleChanged)
 
         // Switching to bitmap subtitle disables Page 1 Row 0 (Background)
         palA.selectTab(XrShared.PALETTE_TAB_SUBTITLE)

@@ -3,8 +3,11 @@ package com.limelight.local
 import android.content.Context
 import com.limelight.binding.video.EnvironmentIds
 import com.limelight.binding.video.ScreenReadout
+import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
+import com.limelight.local.danmaku.DanmakuPosition
+import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.DepthStrength
 import com.limelight.local.stream.PrefsStore
@@ -32,6 +35,7 @@ object PaletteStore {
     const val KEY_FLOAT_AUTO = "vr_palette_float_auto"
     const val KEY_FLOAT_AUTO_OFFSET = "vr_palette_float_auto_offset"
     const val KEY_FLOAT_FIXED_STEPS = "vr_palette_float_fixed_steps"
+    const val KEY_FLOAT_PCT = "vr_palette_float_pct"
     const val KEY_DEPTH_LAYER = "vr_palette_depth_layer"
     const val KEY_LAST_ROOM_ENV_ID = "vr_palette_last_room_env_id"
 
@@ -45,6 +49,23 @@ object PaletteStore {
     const val KEY_DANMAKU_MERGE_DUPLICATES = "vr_danmaku_merge_duplicates"
     const val KEY_DANMAKU_CURVE_MODE = "vr_danmaku_curve_mode"
     const val KEY_DANMAKU_CUSTOM_CURVE_PCT = "vr_danmaku_custom_curve_pct"
+    // G5a §6.13 cross-screen danmaku zone per-position settings & migration keys
+    const val KEY_DANMAKU_POSITION = "vr_danmaku_position"
+    const val KEY_DM_CROSS_OVERHANG_TENTHS = "vr_dm_cross_overhang_tenths"
+    const val KEY_DM_ABOVE_OVERHANG_TENTHS = "vr_dm_above_overhang_tenths"
+    const val KEY_DM_ABOVE_GAP_TENTHS = "vr_dm_above_gap_tenths"
+    const val KEY_DM_ABOVE_ROWS = "vr_dm_above_rows"
+    const val KEY_DM_BELOW_OVERHANG_TENTHS = "vr_dm_below_overhang_tenths"
+    const val KEY_DM_BELOW_GAP_TENTHS = "vr_dm_below_gap_tenths"
+    const val KEY_DM_BELOW_ROWS = "vr_dm_below_rows"
+    const val KEY_DANMAKU_BACKING_MODE = "vr_danmaku_backing_mode"
+    const val KEY_DANMAKU_SHADOW_ON = "vr_danmaku_shadow_on"
+    const val KEY_DEBUG_LIFT_INSIDE_CAP = "vr_debug_lift_inside_cap"
+    const val KEY_DMZONE_MIGRATED_V1 = "vr_dmzone_migrated_v1"
+    const val KEY_DMZONE_MIGRATION_TOAST_PENDING = "vr_dmzone_migration_toast_pending"
+    const val KEY_DMZONE_HOVER_HINT_COUNT = "vr_dmzone_hover_hint_count"
+    const val KEY_LEGACY_DANMAKU_MODE = "vr_danmaku_mode"
+    const val MAX_DMZONE_HOVER_HINTS = 3
 
     const val KEY_SUB_TEXT_SIZE = "vr_sub_text_size"
     const val KEY_SUB_BITMAP_SCALE = "vr_sub_bitmap_scale"
@@ -73,8 +94,66 @@ object PaletteStore {
         return if (u.isNotEmpty()) "uri:$u" else "anonymous"
     }
 
+    /** One-time §6.13 migration for installs upgrading from pre-G5a danmaku/float settings. */
+    @JvmStatic
+    fun migrateDanmakuZoneIfNeeded(store: PrefsStore) {
+        if (store.getBoolean(KEY_DMZONE_MIGRATED_V1, false)) return
+        val hasPreG5aPrefs = store.contains(KEY_DANMAKU_ON)
+            || store.contains(KEY_FLOAT_AUTO)
+            || store.contains(KEY_FLOAT_FIXED_STEPS)
+            || store.contains(KEY_DANMAKU_AREA)
+            || store.contains(KEY_LEGACY_DANMAKU_MODE)
+        store.batch { b ->
+            b.putBoolean(KEY_DMZONE_MIGRATED_V1, true)
+            if (hasPreG5aPrefs) {
+                val legacyMode = store.getString(KEY_LEGACY_DANMAKU_MODE, null)
+                val targetPos = if (legacyMode.equals("surround", ignoreCase = true)) {
+                    DanmakuPosition.ABOVE
+                } else {
+                    DanmakuPosition.CROSS
+                }
+                if (!store.contains(KEY_FLOAT_PCT)) {
+                    b.putInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
+                }
+                if (!store.contains(KEY_DANMAKU_POSITION)) {
+                    b.putInt(KEY_DANMAKU_POSITION, targetPos.ordinal)
+                }
+                b.putBoolean(KEY_DMZONE_MIGRATION_TOAST_PENDING, true)
+            }
+        }
+    }
+
+    @JvmStatic
+    fun consumeDanmakuMigrationToastPending(store: PrefsStore): Boolean {
+        migrateDanmakuZoneIfNeeded(store)
+        if (!store.getBoolean(KEY_DMZONE_MIGRATION_TOAST_PENDING, false)) return false
+        store.putBoolean(KEY_DMZONE_MIGRATION_TOAST_PENDING, false)
+        return true
+    }
+
+    @JvmStatic
+    fun consumeDanmakuHoverHintAllowed(store: PrefsStore): Boolean {
+        val count = store.getInt(KEY_DMZONE_HOVER_HINT_COUNT, 0)
+        if (count >= MAX_DMZONE_HOVER_HINTS) return false
+        store.putInt(KEY_DMZONE_HOVER_HINT_COUNT, count + 1)
+        return true
+    }
+
+    @JvmStatic
+    fun resetDanmakuZoneDefaults(g: GlobalPaletteSettings): GlobalPaletteSettings = g.copy(
+        danmakuPosition = DanmakuPosition.CROSS,
+        dmCrossOverhangDeg = DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG,
+        dmAboveOverhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
+        dmAboveGapDeg = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
+        dmAboveRows = DanmakuSettings.DEFAULT_STRIP_ROWS,
+        dmBelowOverhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
+        dmBelowGapDeg = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
+        dmBelowRows = DanmakuSettings.DEFAULT_STRIP_ROWS,
+    )
+
     @JvmStatic
     fun readGlobal(store: PrefsStore, isGen1: Boolean = false): GlobalPaletteSettings {
+        migrateDanmakuZoneIfNeeded(store)
         val snap = StreamSettingsMapper.read(store, isGen1)
         val passthroughDim = store.getBoolean(
             PreferenceConfiguration.VR_PASSTHROUGH_DIM_PREF_STRING,
@@ -88,6 +167,8 @@ object PaletteStore {
             VrEnvironmentPreset.GRAND_CINEMA,
             VrEnvironmentPreset.SYNTHWAVE -> PaletteEnvironment.THEATER
         }
+        val rawFloatPct = store.getInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
+        val quantizedFloatPct = ((rawFloatPct / 5f).roundToInt() * 5).coerceIn(0, 50)
         return GlobalPaletteSettings(
             defaultStrength = snap.depthStrength,
             floatAuto = store.getBoolean(KEY_FLOAT_AUTO, true),
@@ -135,6 +216,22 @@ object PaletteStore {
             subtitleDefaultLang = SubtitleDefaultLang.fromOrdinal(
                 store.getInt(KEY_SUB_DEFAULT_LANG, SubtitleDefaultLang.SYSTEM.ordinal),
             ),
+            floatPct = quantizedFloatPct,
+            danmakuPosition = DanmakuPosition.fromOrdinal(
+                store.getInt(KEY_DANMAKU_POSITION, DanmakuPosition.CROSS.ordinal),
+            ),
+            dmCrossOverhangDeg = (store.getInt(KEY_DM_CROSS_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
+            dmAboveOverhangDeg = (store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, 40).coerceIn(0, 250)) / 10f,
+            dmAboveGapDeg = (store.getInt(KEY_DM_ABOVE_GAP_TENTHS, 10).coerceIn(-30, 60)) / 10f,
+            dmAboveRows = store.getInt(KEY_DM_ABOVE_ROWS, 3).coerceIn(1, 5),
+            dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 40).coerceIn(0, 250)) / 10f,
+            dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(5, 60)) / 10f,
+            dmBelowRows = store.getInt(KEY_DM_BELOW_ROWS, 3).coerceIn(1, 5),
+            danmakuBackingMode = DanmakuBackingMode.fromOrdinal(
+                store.getInt(KEY_DANMAKU_BACKING_MODE, DanmakuBackingMode.AUTO.ordinal),
+            ),
+            danmakuShadowOn = store.getBoolean(KEY_DANMAKU_SHADOW_ON, false),
+            debugLiftInsideCap = store.getBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, false),
         )
     }
 
@@ -157,9 +254,11 @@ object PaletteStore {
         val curvePct = ScreenReadout.quantizeCurvature(settings.screenCurvaturePct)
 
         store.batch { b ->
+            b.putBoolean(KEY_DMZONE_MIGRATED_V1, true)
             b.putBoolean(KEY_FLOAT_AUTO, settings.floatAuto)
             b.putInt(KEY_FLOAT_AUTO_OFFSET, settings.floatAutoOffsetSteps)
             b.putInt(KEY_FLOAT_FIXED_STEPS, settings.floatFixedSteps)
+            b.putInt(KEY_FLOAT_PCT, ((settings.floatPct / 5f).roundToInt() * 5).coerceIn(0, 50))
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
             // Sync Screen tab directly with 2D Settings keys in one atomic batch
@@ -205,6 +304,17 @@ object PaletteStore {
             b.putBoolean(KEY_DANMAKU_MERGE_DUPLICATES, settings.danmakuMergeDuplicates)
             b.putInt(KEY_DANMAKU_CURVE_MODE, settings.danmakuCurvatureMode.ordinal)
             b.putInt(KEY_DANMAKU_CUSTOM_CURVE_PCT, ScreenReadout.quantizeCurvature(settings.danmakuCustomCurvaturePct))
+            b.putInt(KEY_DANMAKU_POSITION, settings.danmakuPosition.ordinal)
+            b.putInt(KEY_DM_CROSS_OVERHANG_TENTHS, (settings.dmCrossOverhangDeg * 10f).roundToInt().coerceIn(40, 250))
+            b.putInt(KEY_DM_ABOVE_OVERHANG_TENTHS, (settings.dmAboveOverhangDeg * 10f).roundToInt().coerceIn(0, 250))
+            b.putInt(KEY_DM_ABOVE_GAP_TENTHS, (settings.dmAboveGapDeg * 10f).roundToInt().coerceIn(-30, 60))
+            b.putInt(KEY_DM_ABOVE_ROWS, settings.dmAboveRows.coerceIn(1, 5))
+            b.putInt(KEY_DM_BELOW_OVERHANG_TENTHS, (settings.dmBelowOverhangDeg * 10f).roundToInt().coerceIn(0, 250))
+            b.putInt(KEY_DM_BELOW_GAP_TENTHS, (settings.dmBelowGapDeg * 10f).roundToInt().coerceIn(5, 60))
+            b.putInt(KEY_DM_BELOW_ROWS, settings.dmBelowRows.coerceIn(1, 5))
+            b.putInt(KEY_DANMAKU_BACKING_MODE, settings.danmakuBackingMode.ordinal)
+            b.putBoolean(KEY_DANMAKU_SHADOW_ON, settings.danmakuShadowOn)
+            b.putBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, settings.debugLiftInsideCap)
 
             b.putInt(KEY_SUB_TEXT_SIZE, settings.subtitleTextSize.ordinal)
             b.putInt(KEY_SUB_BITMAP_SCALE, settings.subtitleBitmapScalePct)

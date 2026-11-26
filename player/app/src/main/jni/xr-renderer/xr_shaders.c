@@ -660,10 +660,10 @@ const char* const MODEL_FRAGMENT_SRC =
     "    fragColor = vec4(v_color, 1.0);\n"
     "}\n";
 
-// depth3d G4: instanced danmaku quad pass into per-eye overlay textures.
-// Coordinates a_rect = (x0, y0, w, h) in top-down normalized [0..1] overlay
-// area space. Per-eye crossed disparity shifts left eye right (+u) and right
-// eye left (-u) so text floats cleanly in front of the video surface.
+// depth3d G4/G5a: instanced danmaku quad pass into per-eye overlay textures placed at
+// real mid distance d_mid. Coordinates a_rect = (x0, y0, w, h) in top-down normalized
+// [0..1] zone space. Per-eye relative disparity shifts FAR backward and NEAR forward
+// around d_mid while MID has zero in-texture shift.
 const char* const DANMAKU_VERTEX_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -673,12 +673,13 @@ const char* const DANMAKU_VERTEX_SRC =
     "layout(location = 3) in vec4 a_colorAlpha;\n"
     "layout(location = 4) in float a_phiDeg;\n"
     "uniform float u_eyeSign;\n"
-    "uniform float u_screenFovDeg;\n"
+    "uniform float u_zoneWidthDeg;\n"
+    "uniform float u_midPhiDeg;\n"
     "out vec2 v_uv;\n"
     "out vec4 v_colorAlpha;\n"
     "out float v_screenU;\n"
     "void main() {\n"
-    "    float shiftU = u_eyeSign * (a_phiDeg * 0.5 / max(u_screenFovDeg, 1.0));\n"
+    "    float shiftU = u_eyeSign * ((a_phiDeg - u_midPhiDeg) * 0.5 / max(u_zoneWidthDeg, 1.0));\n"
     "    float u = a_rect.x + a_corner.x * a_rect.z + shiftU;\n"
     "    float v = a_rect.y + a_corner.y * a_rect.w;\n"
     "    vec2 ndc = vec2(u * 2.0 - 1.0, 1.0 - v * 2.0);\n"
@@ -690,7 +691,7 @@ const char* const DANMAKU_VERTEX_SRC =
 
 // Premultiplied GL_RGBA8 danmaku atlas: baked text color, full-color Android emoji,
 // 0.08em #0E0F12 stroke, and 1-texel soft drop shadow. Multiplies per-item fade,
-// live global opacity, and 1.5 deg horizontal edge feathering in one pass.
+// live global opacity, and horizontal edge feathering (4 deg cross/strip, 1.5 deg inside).
 const char* const DANMAKU_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision mediump float;\n"
@@ -713,4 +714,130 @@ const char* const DANMAKU_FRAGMENT_SRC =
     "    }\n"
     "    float mask = v_colorAlpha.a * u_globalOpacity * edge;\n"
     "    fragColor = tex * mask;\n"
+    "}\n";
+
+// depth3d G5a: fullscreen quad pass inside the danmaku eye swapchains (0 extra layers)
+// drawing either (u_passMode == 0) the off-picture soft dark backing (#0E0F12, 2 deg
+// soft edges, far-layer disparity) OR (u_passMode == 1) the zone adjusting outline
+// (IDLE dashed 45%, HOVER solid 70%, GRAB solid 100% + corner brackets).
+const char* const DANMAKU_BG_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec2 a_corner;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    v_uv = a_corner;\n"
+    "    vec2 ndc = vec2(a_corner.x * 2.0 - 1.0, 1.0 - a_corner.y * 2.0);\n"
+    "    gl_Position = vec4(ndc, 0.0, 1.0);\n"
+    "}\n";
+
+const char* const DANMAKU_BG_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "in vec2 v_uv;\n"
+    "uniform int u_passMode;\n"
+    "uniform float u_backingAlpha;\n"
+    "uniform float u_backingShiftU;\n"
+    "uniform vec4 u_picRect;\n"
+    "uniform vec2 u_featherUV;\n"
+    "uniform int u_outlineMode;\n"
+    "uniform vec2 u_texSize;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    if (u_passMode == 0) {\n"
+    "        if (u_backingAlpha <= 0.002) discard;\n"
+    "        float su = v_uv.x - u_backingShiftU;\n"
+    "        float sv = v_uv.y;\n"
+    "        if (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) discard;\n"
+    "        float fu = max(u_featherUV.x, 0.001);\n"
+    "        float fv = max(u_featherUV.y, 0.001);\n"
+    "        float outer = smoothstep(0.0, fu, su) * smoothstep(0.0, fu, 1.0 - su)\n"
+    "                    * smoothstep(0.0, fv, sv) * smoothstep(0.0, fv, 1.0 - sv);\n"
+    "        float outPic = 1.0;\n"
+    "        if (u_picRect.x < u_picRect.z && u_picRect.y < u_picRect.w) {\n"
+    "            float dx = max(u_picRect.x - su, su - u_picRect.z);\n"
+    "            float dy = max(u_picRect.y - sv, sv - u_picRect.w);\n"
+    "            float nx = dx > 0.0 ? clamp(dx / fu, 0.0, 1.0) : 0.0;\n"
+    "            float ny = dy > 0.0 ? clamp(dy / fv, 0.0, 1.0) : 0.0;\n"
+    "            outPic = smoothstep(0.0, 1.0, max(nx, ny));\n"
+    "        }\n"
+    "        float a = u_backingAlpha * outer * outPic;\n"
+    "        if (a <= 0.002) discard;\n"
+    "        fragColor = vec4(0.055, 0.059, 0.071, 1.0) * a;\n"
+    "        return;\n"
+    "    }\n"
+    "    if (u_outlineMode <= 0) discard;\n"
+    "    vec2 px = v_uv * u_texSize;\n"
+    "    vec2 distEdge = min(px, u_texSize - px);\n"
+    "    float d = min(distEdge.x, distEdge.y);\n"
+    "    float thick = (u_outlineMode == 3) ? 4.0 : 3.0;\n"
+    "    float a = 0.0;\n"
+    "    if (d <= thick) {\n"
+    "        if (u_outlineMode == 1) {\n"
+    "            float perim = (distEdge.y < distEdge.x) ? px.x : px.y;\n"
+    "            if (mod(perim, 28.0) < 16.0) a = 0.45;\n"
+    "        } else if (u_outlineMode == 2) {\n"
+    "            a = 0.70;\n"
+    "        } else {\n"
+    "            a = 0.85;\n"
+    "        }\n"
+    "    }\n"
+    "    if (u_outlineMode == 3) {\n"
+    "        float cornerLen = 28.0;\n"
+    "        float cornerThick = 7.0;\n"
+    "        bool inCorner = (distEdge.x <= cornerLen && distEdge.y <= cornerThick)\n"
+    "                     || (distEdge.y <= cornerLen && distEdge.x <= cornerThick);\n"
+    "        if (inCorner) a = 1.0;\n"
+    "    }\n"
+    "    if (a <= 0.002) discard;\n"
+    "    fragColor = vec4(1.0, 1.0, 1.0, 1.0) * a;\n"
+    "}\n";
+
+// depth3d G5a optional screen-plane drop shadow behind danmaku (default OFF, §6.13):
+// remaps zone-space instances into picture UV [0..1] with down-right (+0.4 deg, +0.4 deg)
+// offset and clips strictly to the video picture rectangle.
+const char* const DANMAKU_SHADOW_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec2 a_corner;\n"
+    "layout(location = 1) in vec4 a_rect;\n"
+    "layout(location = 2) in vec4 a_uv;\n"
+    "layout(location = 3) in vec4 a_colorAlpha;\n"
+    "layout(location = 4) in float a_phiDeg;\n"
+    "uniform vec4 u_picRect;\n"
+    "uniform vec2 u_offsetUV;\n"
+    "out vec2 v_uv;\n"
+    "out float v_alpha;\n"
+    "out vec2 v_picUV;\n"
+    "void main() {\n"
+    "    vec2 zuv = a_rect.xy + a_corner * a_rect.zw + u_offsetUV;\n"
+    "    vec2 picSpan = max(u_picRect.zw - u_picRect.xy, vec2(0.001));\n"
+    "    vec2 puv = (zuv - u_picRect.xy) / picSpan;\n"
+    "    vec2 ndc = vec2(puv.x * 2.0 - 1.0, 1.0 - puv.y * 2.0);\n"
+    "    gl_Position = vec4(ndc, 0.0, 1.0);\n"
+    "    v_uv = a_uv.xy + a_corner * a_uv.zw;\n"
+    "    v_alpha = a_colorAlpha.a;\n"
+    "    v_picUV = puv;\n"
+    "}\n";
+
+const char* const DANMAKU_SHADOW_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "in vec2 v_uv;\n"
+    "in float v_alpha;\n"
+    "in vec2 v_picUV;\n"
+    "uniform sampler2D u_atlas;\n"
+    "uniform float u_globalOpacity;\n"
+    "uniform vec2 u_blurStepUV;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    if (v_picUV.x < 0.0 || v_picUV.x > 1.0 || v_picUV.y < 0.0 || v_picUV.y > 1.0) discard;\n"
+    "    float a = texture(u_atlas, v_uv).a * 0.36;\n"
+    "    a += texture(u_atlas, v_uv + vec2(u_blurStepUV.x, 0.0)).a * 0.16;\n"
+    "    a += texture(u_atlas, v_uv - vec2(u_blurStepUV.x, 0.0)).a * 0.16;\n"
+    "    a += texture(u_atlas, v_uv + vec2(0.0, u_blurStepUV.y)).a * 0.16;\n"
+    "    a += texture(u_atlas, v_uv - vec2(0.0, u_blurStepUV.y)).a * 0.16;\n"
+    "    float mask = a * v_alpha * u_globalOpacity * 0.25;\n"
+    "    if (mask <= 0.003) discard;\n"
+    "    fragColor = vec4(0.055, 0.059, 0.071, 1.0) * mask;\n"
     "}\n";

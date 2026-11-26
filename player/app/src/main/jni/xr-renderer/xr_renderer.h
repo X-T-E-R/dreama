@@ -1524,13 +1524,20 @@ typedef struct XrCtx {
     atomic_uint subtitleBandBotBits;
     int64_t lastSubtitleFrameNs;
 
-    // depth3d G4 (+ G3 shared overlay depth): GPU danmaku compositor & 64-bin
-    // 98th-percentile foreground content depth published atomically from stage thread
+    // depth3d G4/G5a (+ G3 shared overlay depth): GPU danmaku compositor, cross-screen
+    // zone direct drag, and 64-bin 98th-percentile foreground content depth published
+    // atomically from stage thread
     DanmakuState danmaku;
     _Atomic uint32_t depthContentPhiBits;
+    atomic_uint danmakuBandTopBits;
+    atomic_uint danmakuBandBotBits;
     float danmakuContentPhiSmoothed;
     float lastScreenFovDeg;
     int64_t lastDanmakuFrameNs;
+    DanmakuZoneDragState dmZoneDrag;
+    DanmakuZoneDragOutput dmZoneOut;
+    Vec3 dmZoneHitWorld;
+    float transportYieldVFrac;
 
     // Hover state, read by the frame loop to decide which handle to draw
     int hoverKind;

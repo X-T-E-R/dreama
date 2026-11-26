@@ -561,15 +561,22 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     // Counted for the splash, which waits for the first
     atomic_fetch_add_explicit(&ctx->depthMapsStaged, 1, memory_order_relaxed);
 
-    // depth3d G4/G3 shared: compute 64-bin 98th-percentile foreground disparity
+    // depth3d G4/G5a/G3 shared: compute 64-bin 98th-percentile foreground disparity
     // directly from CPU-resident depthNorm on the background stage thread (< 0.04 ms,
     // zero GPU overhead & zero render-thread stall) for automatic layered float.
     if (ctx->localMedia) {
         float sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
         float fov = ctx->lastScreenFovDeg > 1.0f ? ctx->lastScreenFovDeg : 50.0f;
-        float botFrac = ctx->danmaku.drawnAreaBotFrac > 0.1f ? ctx->danmaku.drawnAreaBotFrac : 0.5f;
-        float phiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, 0.0f, botFrac,
-                                                    conv, sep, fov);
+        uint32_t dTopBits = atomic_load_explicit(&ctx->danmakuBandTopBits, memory_order_relaxed);
+        uint32_t dBotBits = atomic_load_explicit(&ctx->danmakuBandBotBits, memory_order_relaxed);
+        float dmTop = 0.0f, dmBot = 0.0f;
+        memcpy(&dmTop, &dTopBits, sizeof(dmTop));
+        memcpy(&dmBot, &dBotBits, sizeof(dmBot));
+        float phiDeg = 0.0f;
+        if (dmBot > dmTop + 0.001f) {
+            phiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, dmTop, dmBot,
+                                                  conv, sep, fov);
+        }
         uint32_t bits = 0;
         memcpy(&bits, &phiDeg, sizeof(bits));
         atomic_store_explicit(&ctx->depthContentPhiBits, bits, memory_order_relaxed);

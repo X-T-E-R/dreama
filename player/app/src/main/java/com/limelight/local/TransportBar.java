@@ -53,6 +53,7 @@ final class TransportBar {
     private final ByteBuffer[] buffers = new ByteBuffer[2];
     private int next;
     private volatile float aspect;  // effective display width over height
+    private volatile float yieldVFrac; // downward shift fraction when BELOW danmaku zone is active
 
     TransportBar(int videoWidth, int videoHeight) {
         aspect = (float) videoWidth / Math.max(1, videoHeight);
@@ -69,14 +70,19 @@ final class TransportBar {
         }
     }
 
+    /** Shifts hit-testing downward to match native yielded transport bar placement (G5a §6.13). */
+    void setYieldVFrac(float vFrac) {
+        yieldVFrac = Math.max(0f, Math.min(0.8f, vFrac));
+    }
+
     // ---- where the strip is on the picture, u and v in 0..1, v down ----
 
     private float top() {
-        return 1f - MARGIN * aspect - stripHeight();
+        return 1f - MARGIN * aspect - stripHeight() + yieldVFrac;
     }
 
     private float bottom() {
-        return 1f - MARGIN * aspect;
+        return 1f - MARGIN * aspect + yieldVFrac;
     }
 
     private float stripHeight() {

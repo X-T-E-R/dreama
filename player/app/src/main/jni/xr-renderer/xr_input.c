@@ -1308,6 +1308,9 @@ static Vec3 furniturePoint(XrCtx* ctx, int hover, float u, float v, XrPosef scre
     if (hover == HOVER_PALETTE || hover == HOVER_PALETTE_DEADZONE) {
         return screenPoint(u, v, ctx->palettePose.pose, PALETTE_W_M, PALETTE_H_M, 0.0f, 0);
     }
+    if (hover == HOVER_DANMAKU_ZONE) {
+        return ctx->dmZoneHitWorld;
+    }
     return screenPoint(u, v, screenPose, ctx->screenWidth, height, radius, curved);
 }
 
@@ -1532,6 +1535,8 @@ static void releaseInput(XrCtx* ctx, float* out) {
     }
     ctx->uiHapticSecondAtNs = 0;
     screenInputReset(&ctx->screenCtrl);
+    danmakuZoneDragReset(&ctx->dmZoneDrag);
+    memset(&ctx->dmZoneOut, 0, sizeof(ctx->dmZoneOut));
     paletteEndDrag(&ctx->palette);
     ctx->paletteDragHand = -1;
     ctx->paletteSliderDragging = 0;
@@ -1603,6 +1608,15 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
                       f->radius, f->curved, &pu, &pv)) {
         picture = hoverTest(pu, pv, ctx->screenWidth, f->height, f->cornerSide,
                             &f->corners[h]);
+        if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible
+                && ctx->transportYieldVFrac > 0.0f) {
+            float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                        ctx->stereoSourceFormat);
+            float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
+            if (screenTransportBarHitYielded(pu, pv, vAspect, ctx->transportYieldVFrac)) {
+                picture = HOVER_SCREEN;
+            }
+        }
     }
     if (picture == HOVER_SCREEN) {
         f->hovers[h] = picture;
@@ -1666,6 +1680,16 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], ctx->screenWidth, f->height,
                                   f->cornerSide, &f->corners[h]);
+            if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible
+                    && ctx->transportYieldVFrac > 0.0f) {
+                float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                            ctx->stereoSourceFormat);
+                float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
+                if (screenTransportBarHitYielded(f->hitU[h], f->hitV[h], vAspect,
+                                                 ctx->transportYieldVFrac)) {
+                    hover = HOVER_SCREEN;
+                }
+            }
             f->hovers[h] = furnitureHover(ctx, hover, f->hitU[h], f->hitV[h], &f->bar);
         }
     }
@@ -3574,6 +3598,130 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     }
 }
 
+// depth3d G5a: ray hit-test & direct manipulation of the off-picture danmaku zone
+// (grip drag vertical gap + stick X width + stick Y rows; trigger+stick X width;
+// hand-tracking 350 ms pinch hold; B undo; palette stays 100% opaque).
+static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracking) {
+    memset(&ctx->dmZoneOut, 0, sizeof(ctx->dmZoneOut));
+    int modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->exitConfirmOpen
+            || ctx->reportOpen || ctx->hintOpen;
+    int paletteBusy = ctx->palette.dragging || ctx->paletteSliderDragging
+            || f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE;
+    int dmReady = ctx->danmaku.pipe.enabled && ctx->danmaku.lastSurfaceValid
+            && ctx->danmaku.drawnEyes > 0
+            && (ctx->dmZoneDrag.active || ctx->danmaku.outlineRequested > DANMAKU_OUTLINE_NONE);
+    int eligible = dmReady && !modalOpen && !ctx->screenCtrl.adjustActive
+            && (ctx->dmZoneDrag.active || (ctx->grabMode == GRAB_NONE && !paletteBusy));
+
+    int opH = ctx->palette.open ? paletteOpHand(&ctx->palette) : HAND_RIGHT;
+    int src = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hand : opH;
+
+    // Exclude rays landing on the visible (possibly yielded) transport bar
+    float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                    ctx->stereoSourceFormat);
+    float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
+    int onTransportBar = ctx->transportVisible && f->hand >= 0 && f->hover == HOVER_SCREEN
+            && screenTransportBarHitYielded(f->hitU[f->hand], f->hitV[f->hand],
+                                            videoAspect, ctx->transportYieldVFrac);
+
+    int rayHitsZone = 0;
+    float zu = 0.0f, zv = 0.0f;
+    Vec3 hitWorld = ctx->dmZoneHitWorld;
+    if (eligible && !onTransportBar && canPoint(ctx, f, src) && f->aimValid[src]) {
+        rayHitsZone = overlayDanmakuZoneRayHit(f->aimPoses[src], &ctx->danmaku.lastSurface,
+                                               &ctx->danmaku.lastLayout, ctx->dmZoneDrag.hover,
+                                               &zu, &zv, &hitWorld);
+    }
+
+    DanmakuZoneDragInput in;
+    memset(&in, 0, sizeof(in));
+    in.nowNs = f->now;
+    in.dt = f->dt;
+    in.eligible = eligible;
+    in.triggerAdjustEnabled = ctx->triggerScreenAdjustOn ? 1 : 0;
+    int pointingHands = handTracking
+            || (src >= 0 && src < HAND_COUNT && ctx->usingHands[src])
+            || src == SRC_GAZE
+            || (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byHand);
+    in.isHandTracking = pointingHands ? 1 : 0;
+    in.rayHitsOffPictureZone = rayHitsZone;
+
+    in.gripDown = ctx->grabDown[opH]
+            || (src >= 0 && src < HAND_COUNT && ctx->grabDown[src]);
+    if (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byTrigger) {
+        in.triggerDown = ctx->triggerDown[HAND_RIGHT] || ctx->triggerDown[HAND_LEFT];
+    }
+    else if (src >= 0 && src < SRC_COUNT) {
+        in.triggerDown = ctx->triggerDown[src] && !ctx->triggerSwallowed[src];
+    }
+    if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
+        in.btnB = actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
+    }
+
+    int isCtrl[HAND_COUNT] = {
+        ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER,
+        ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER
+    };
+    int unusedClick = 0;
+    float unusedLx = 0.0f, unusedLy = 0.0f;
+    paletteGlueMirrorSticks(&ctx->palette, isCtrl,
+                            f->stick[HAND_LEFT].x, f->stick[HAND_LEFT].y, 0,
+                            f->stick[HAND_RIGHT].x, f->stick[HAND_RIGHT].y, 0,
+                            &in.rStickX, &in.rStickY, &unusedClick,
+                            &unusedLx, &unusedLy);
+
+    Vec3 fwdLocal = { 0.0f, 0.0f, -1.0f };
+    if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+        Vec3 aimDir = quatRotate(f->aimPoses[src].orientation, fwdLocal);
+        float horiz = sqrtf(aimDir.x * aimDir.x + aimDir.z * aimDir.z);
+        in.aimElevDeg = atan2f(aimDir.y, horiz > 1e-4f ? horiz : 1e-4f) * (180.0f / (float)M_PI);
+    }
+    if (src >= 0 && src < HAND_COUNT && pinchTracked(ctx, src)) {
+        in.handPos = ctx->pinchPoint[src];
+    }
+    else if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+        in.handPos.x = f->aimPoses[src].position.x;
+        in.handPos.y = f->aimPoses[src].position.y;
+        in.handPos.z = f->aimPoses[src].position.z;
+    }
+
+    Vec3 hFwd = f->headValid ? quatRotate(f->headPose.orientation, fwdLocal) : fwdLocal;
+    hFwd.y = 0.0f;
+    if (vecDot(hFwd, hFwd) < 1e-4f) {
+        hFwd.x = 0.0f; hFwd.y = 0.0f; hFwd.z = -1.0f;
+    }
+    else {
+        hFwd = vecNorm(hFwd);
+    }
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    in.headUp = worldUp;
+    in.headRight = vecNorm(vecCross(hFwd, worldUp));
+    in.layout = ctx->danmaku.lastLayout;
+    in.curOverhangDeg = ctx->danmaku.overhangDeg;
+    in.curGapDeg = ctx->danmaku.gapDeg;
+    in.curRows = ctx->danmaku.rows;
+
+    overlayStepDanmakuZoneDrag(&ctx->dmZoneDrag, &in, &ctx->dmZoneOut);
+
+    if (ctx->dmZoneOut.active || ctx->dmZoneOut.saved || ctx->dmZoneOut.undone) {
+        ctx->danmaku.overhangDeg = ctx->dmZoneOut.overhangDeg;
+        ctx->danmaku.gapDeg = ctx->dmZoneOut.gapDeg;
+        ctx->danmaku.rows = ctx->dmZoneOut.rows;
+    }
+    if (ctx->dmZoneOut.claimRay) {
+        if (rayHitsZone) {
+            ctx->dmZoneHitWorld = hitWorld;
+        }
+        if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+            f->hand = src;
+            f->hover = HOVER_DANMAKU_ZONE;
+        }
+    }
+    if (ctx->dmZoneOut.hapticEvent != SCREEN_HAPTIC_NONE) {
+        applyUiHaptic(ctx, ctx->dmZoneOut.hapticEvent, opH, f->now);
+    }
+}
+
 // Applies local-playback screen manipulation, continuous curvature, and §6.4
 // input rules without disturbing PC streaming (!ctx->localMedia).
 static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, int gripValid,
@@ -3592,17 +3740,19 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     in.paletteOpen = (ctx->palette.open || ctx->cogOpen || ctx->pickerOpen
                       || ctx->exitConfirmOpen) ? 1 : 0;
     in.externalGrabActive = screenIsExternalGrabBusy(ctx->grabMode)
-            || ctx->palette.dragging || ctx->paletteSliderDragging;
+            || ctx->palette.dragging || ctx->paletteSliderDragging
+            || ctx->dmZoneDrag.active;
 
     float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                                     ctx->stereoSourceFormat);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
-    in.target = screenClassifyLocalTargetWithPalette(modalOpen, f->hover,
-                                                     ctx->paletteHit.rowAdjustable,
-                                                     ctx->transportVisible && f->hand >= 0,
-                                                     hitU, hitV, videoAspect);
+    in.target = screenClassifyLocalTargetWithPaletteYielded(modalOpen, f->hover,
+                                                            ctx->paletteHit.rowAdjustable,
+                                                            ctx->transportVisible && f->hand >= 0,
+                                                            hitU, hitV, videoAspect,
+                                                            ctx->transportYieldVFrac);
 
     int pointingHands = (f->hand >= 0 && f->hand < HAND_COUNT && ctx->usingHands[f->hand])
             || f->hand == SRC_GAZE
@@ -3639,7 +3789,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     // Physical face & system buttons remain on their native Quest/Pico controllers
     if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
         in.btnA = actionBool(ctx, ctx->rightClickAction, HAND_RIGHT);
-        in.btnB = actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
+        in.btnB = ctx->dmZoneOut.consumeB ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
     }
     if (ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER) {
         in.btnY = actionBool(ctx, ctx->middleClickAction, HAND_LEFT);
@@ -4079,6 +4229,23 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
                 &ctx->danmaku.glFailed, memory_order_relaxed) ? 1.0f : 0.0f;
         out[IN_SUBTITLE_UNAVAILABLE] = atomic_load_explicit(
                 &ctx->subtitleSwapchainFailed, memory_order_relaxed) ? 1.0f : 0.0f;
+        // depth3d G5a: danmaku zone direct drag & effective resolved layout telemetry
+        out[IN_DMZONE_ACTIVE] = ctx->dmZoneOut.active ? 1.0f : 0.0f;
+        out[IN_DMZONE_AXIS] = (float)ctx->dmZoneOut.axis;
+        out[IN_DMZONE_OVERHANG_TENTHS] = roundf(ctx->dmZoneOut.overhangDeg * 10.0f);
+        out[IN_DMZONE_GAP_TENTHS] = roundf(ctx->dmZoneOut.gapDeg * 10.0f);
+        out[IN_DMZONE_ROWS] = (float)ctx->dmZoneOut.rows;
+        out[IN_DMZONE_SAVED] = ctx->dmZoneOut.saved ? 1.0f : 0.0f;
+        out[IN_DMZONE_UNDONE] = ctx->dmZoneOut.undone ? 1.0f : 0.0f;
+        out[IN_DMZONE_HOVER] = ctx->dmZoneOut.hover ? 1.0f : 0.0f;
+        out[IN_DMZONE_EFFECTIVE_POS] = (float)ctx->danmaku.lastLayout.effectivePos;
+        out[IN_DMZONE_CLAMP_MASK] = (float)ctx->danmaku.lastLayout.clampMask;
+        out[IN_DMZONE_EFF_OVERHANG_TENTHS] = roundf(ctx->danmaku.lastLayout.overhangDeg * 10.0f);
+        out[IN_DMZONE_EFF_GAP_TENTHS] = roundf(ctx->danmaku.lastLayout.gapDeg * 10.0f);
+        out[IN_DMZONE_EFF_ROWS] = (float)ctx->danmaku.lastLayout.rows;
+        out[IN_TRANSPORT_YIELD_V] = ctx->transportYieldVFrac;
+        ctx->dmZoneOut.saved = 0;
+        ctx->dmZoneOut.undone = 0;
         ctx->paletteClickState = 0;
         ctx->paletteRowStepOut = 0;
         ctx->paletteRowResetOut = 0;
@@ -4291,13 +4458,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
 
     if (ctx->localMedia) {
         updateLocalPalettePost(ctx, &f, paletteHandTracking);
+        updateLocalDanmakuZoneDrag(ctx, &f, paletteHandTracking);
     }
 
     // Where the handle is clear of the picture, so a trigger press there cannot
     // have been meant as a click
     int offPicture = f.hand >= 0 && (f.hitU[f.hand] < 0.0f || f.hitU[f.hand] > 1.0f
                                      || f.hitV[f.hand] < 0.0f || f.hitV[f.hand] > 1.0f);
-    if (!(ctx->localMedia && ctx->palette.dragging)) {
+    if (!(ctx->localMedia && (ctx->palette.dragging || ctx->dmZoneDrag.active
+                              || ctx->dmZoneOut.claimRay))) {
         applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, f.hover, ctx->hoverCorner,
                   offPicture, f.height, f.curved);
     }
@@ -4366,7 +4535,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             || f.hover == HOVER_EXITPROMPT || f.hover == HOVER_STEREOBUTTON
             || f.hover == HOVER_RAYBUTTON || f.hover == HOVER_AIMBUTTON
             || f.hover == HOVER_PADBUTTON || f.hover == HOVER_REPORT
-            || f.hover == HOVER_PALETTE || f.hover == HOVER_PALETTE_DEADZONE)
+            || f.hover == HOVER_PALETTE || f.hover == HOVER_PALETTE_DEADZONE
+            || f.hover == HOVER_DANMAKU_ZONE)
             && f.headValid && f.hand >= 0) {
         beamToFurniture(ctx, &f);
     }
