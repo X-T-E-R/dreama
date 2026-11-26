@@ -305,6 +305,191 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_PALETTE_RAISE_TOGGLED + 1, XrShared.IN_PALETTE_SHOWN_BY_RAISE)
         assertEquals(XrShared.IN_PALETTE_SHOWN_BY_RAISE + 1, XrShared.IN_PALETTE_LEFT_HAND_HINT)
         assertEquals(XrShared.IN_PALETTE_LEFT_HAND_HINT + 1, XrShared.IN_PALETTE_NEAR_RAY)
-        assertEquals(XrShared.IN_PALETTE_NEAR_RAY + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_PALETTE_NEAR_RAY + 1, XrShared.IN_PALETTE_UNTRACKED_TOAST)
+        assertEquals(XrShared.IN_PALETTE_UNTRACKED_TOAST + 1, XrShared.IN_SCREEN_CENTER_ELEV_TENTHS)
+        assertEquals(XrShared.IN_SCREEN_CENTER_ELEV_TENTHS + 1, XrShared.IN_STICK_BADGE_VISIBLE)
+        assertEquals(XrShared.IN_STICK_BADGE_VISIBLE + 1, XrShared.IN_STICK_BADGE_STICK_X)
+        assertEquals(XrShared.IN_STICK_BADGE_STICK_X + 1, XrShared.IN_STICK_BADGE_STICK_Y)
+        assertEquals(XrShared.IN_STICK_BADGE_STICK_Y + 1, XrShared.IN_STICK_BADGE_LIMITS)
+        assertEquals(XrShared.IN_STICK_BADGE_LIMITS + 1, XrShared.IN_SLOTS)
+        assertEquals(256, XrShared.STICK_BADGE_TEX_SIZE)
+        assertEquals(1, XrShared.STICK_BADGE_LIMIT_FAR)
+        assertEquals(2, XrShared.STICK_BADGE_LIMIT_NEAR)
+        assertEquals(4, XrShared.STICK_BADGE_LIMIT_SHRINK)
+        assertEquals(8, XrShared.STICK_BADGE_LIMIT_ENLARGE)
+    }
+
+    @Test
+    fun f4ApplyDistanceKeepingPhysicalWidthPreservesWidthAndStopsAtC2Limits() {
+        // Increasing distance from 3.0 -> 4.0 m shrinks FOV while keeping 2*D*tan(fov/2) constant
+        val origHalfW = 3.0 * kotlin.math.tan(Math.toRadians(60.0 * 0.5))
+        val out = FloatArray(2)
+        val hitLimit = ScreenReadout.applyDistanceKeepingPhysicalWidth(60f, 3.0f, 4.0f, out)
+        assertFalse(hitLimit)
+        assertEquals(4.0f, out[1], 1e-4f)
+        assertTrue(out[0] < 60f)
+        val newHalfW = out[1] * kotlin.math.tan(Math.toRadians(out[0] * 0.5))
+        assertEquals(origHalfW, newHalfW, 1e-3)
+
+        // C2: Small 30 deg screen at 2.0 m pushes past old 30 deg floor all the way to 12 deg (~5.10 m)!
+        val hitMinFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(30f, 2.0f, 12.0f, out)
+        assertTrue(hitMinFov)
+        assertEquals(ScreenReadout.DIST_FOV_MIN_DEG, out[0], 1e-3f)
+        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(15.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
+        assertEquals(expectedMaxD, out[1], 1e-3f)
+
+        // C2: Large 80 deg screen at 6.0 m pulls near past old 90 deg cap all the way to 110 deg!
+        val hitMaxFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(80f, 6.0f, 1.2f, out)
+        assertTrue(hitMaxFov)
+        assertEquals(ScreenReadout.DIST_FOV_MAX_DEG, out[0], 1e-3f)
+        val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(40.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
+        assertEquals(expectedMinD, out[1], 1e-3f)
+
+        // C2: 50 deg screen at 3.0 m travels the full 1.2..12.0 m range without hitting angular clamp
+        val hitFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 12.0f, out)
+        assertTrue(hitFar)
+        assertEquals(12.0f, out[1], 1e-3f)
+        assertTrue(out[0] > 12.5f && out[0] < 14.5f)
+        val hitNear = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 1.2f, out)
+        assertTrue(hitNear)
+        assertEquals(1.2f, out[1], 1e-3f)
+        assertTrue(out[0] > 97.0f && out[0] < 101.0f)
+
+        // C4: physicalRefFovDeg is invariant across distance pushes at constant physical width
+        val refAt3 = ScreenReadout.physicalRefFovDeg(50f, 3.0f)
+        val refAt12 = ScreenReadout.physicalRefFovDeg(
+            ScreenReadout.fovDegFromFlatWidth(ScreenReadout.flatWidthMeters(50f, 3.0f), 12.0f),
+            12.0f,
+        )
+        assertEquals(refAt3, refAt12, 1e-3f)
+    }
+
+    @Test
+    fun reviewRound2R1R4R8R9StreamIsolationSliderPitchAndLegibility() {
+        // --- R1: PC streaming constants strictly match main (commit 5720107) ---
+        assertEquals(2.0f, ScreenReadout.STREAM_DIST_MIN_M, 1e-6f)
+        assertEquals(8.0f, ScreenReadout.STREAM_DIST_MAX_M, 1e-6f)
+        assertEquals(30.0f, ScreenReadout.STREAM_FOV_MIN_DEG, 1e-6f)
+        assertEquals(90.0f, ScreenReadout.STREAM_FOV_MAX_DEG, 1e-6f)
+        assertEquals(8, ScreenReadout.STREAM_MIN_SIZE_DM)
+        assertEquals(160, ScreenReadout.STREAM_MAX_SIZE_DM)
+        assertEquals(20, ScreenReadout.STREAM_MIN_DIST_DM)
+        assertEquals(80, ScreenReadout.STREAM_MAX_DIST_DM)
+
+        // Separate local keys: saving a local 1.2 m / 110 deg pose NEVER contaminates PC streaming prefs
+        val store = MapPrefsStore()
+        StreamSettingsMapper.setScreenDistanceMeters(store, 4.0f)
+        StreamSettingsMapper.setScreenFovDeg(store, 62.0f)
+        val streamBefore = StreamSettingsMapper.read(store, isGen1Headset = false)
+        assertEquals(40, streamBefore.actualScreenDistanceDm)
+        assertEquals(62.0f, streamBefore.screenFovDeg, 0.5f)
+
+        // Write local far/wide pose into local keys via PreferenceConfiguration
+        store.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, 12)
+        store.putInt(
+            PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
+            kotlin.math.round(ScreenReadout.flatWidthMeters(110.0f, 1.2f) * 10.0f).toInt(),
+        )
+        val cfg = PreferenceConfiguration.readPreferences(store, false)
+        assertEquals(40, cfg.vrDistance)
+        assertEquals(12, cfg.vrLocalDistance)
+        val streamAfter = StreamSettingsMapper.read(store, isGen1Headset = false)
+        assertEquals(40, streamAfter.actualScreenDistanceDm)
+        assertEquals(62.0f, streamAfter.screenFovDeg, 0.5f)
+
+        // T9: Changing size or distance in 2D Settings (StreamSettingsMapper) MUST also update local
+        // playback keys so 2D Settings continues to control global defaults for local playback too!
+        StreamSettingsMapper.setScreenFovDeg(store, 80.0f)
+        val localAfterSize = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals("T9: 2D Settings size updates local playback FOV", 80.0f, localAfterSize.screenFovDeg, 1.5f)
+        assertEquals("T9: 2D Settings size updates streaming FOV too", 80.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.5f)
+
+        StreamSettingsMapper.setScreenDistanceMeters(store, 5.0f)
+        val localAfterDist = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals("T9: 2D Settings distance updates local playback distance", 5.0f, localAfterDist.screenDistM, 0.05f)
+        assertEquals("T9: 2D Settings distance keeps local FOV constant", 80.0f, localAfterDist.screenFovDeg, 1.5f)
+        assertEquals(50, PreferenceConfiguration.readPreferences(store, false).vrLocalDistance)
+        assertEquals(50, PreferenceConfiguration.readPreferences(store, false).vrDistance)
+
+        // Saving wide local VR dimensions via PaletteStore still leaves PC streaming keys untouched!
+        com.limelight.local.PaletteStore.saveGlobal(
+            store,
+            localAfterDist.copy(screenFovDeg = 105.0f, screenDistM = 1.4f),
+        )
+        val streamStillClean = StreamSettingsMapper.read(store, false)
+        assertEquals(50, streamStillClean.actualScreenDistanceDm)
+        assertEquals(80.0f, streamStillClean.screenFovDeg, 1.5f)
+        assertEquals(14, PreferenceConfiguration.readPreferences(store, false).vrLocalDistance)
+
+        // Even if legacy/dirty streaming prefs contain 1.2 m / 110 deg, streaming clamps into 2..8 m & 30..90 deg
+        val dirtyStream = MapPrefsStore()
+        dirtyStream.putInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, 12)
+        dirtyStream.putInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, 343) // 34.3 m
+        val clampedSnap = StreamSettingsMapper.read(dirtyStream, isGen1Headset = false)
+        assertEquals(20, clampedSnap.actualScreenDistanceDm) // 2.0 m
+        assertEquals(90.0f, clampedSnap.screenFovDeg, 0.5f)
+        val clampedDims = PreferenceConfiguration.clampStreamingScreenDimensions(12, 343)
+        assertEquals(20, clampedDims[0])
+        assertTrue(clampedDims[1] <= ScreenReadout.STREAM_MAX_SIZE_DM)
+        assertEquals(90.0f, ScreenReadout.fovDegFromFlatWidth(clampedDims[1] / 10.0f, clampedDims[0] / 10.0f), 1.0f)
+
+        // StreamSettingsMapper setters strictly obey PC streaming 2..8 m / 30..90 deg limits
+        StreamSettingsMapper.setScreenDistanceMeters(store, 12.0f)
+        assertEquals(80, StreamSettingsMapper.read(store, false).actualScreenDistanceDm)
+        StreamSettingsMapper.setScreenDistanceMeters(store, 1.2f)
+        assertEquals(20, StreamSettingsMapper.read(store, false).actualScreenDistanceDm)
+        StreamSettingsMapper.setScreenFovDeg(store, 110.0f)
+        assertEquals(90.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.0f)
+        StreamSettingsMapper.setScreenFovDeg(store, 12.0f)
+        assertEquals(30.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.0f)
+
+        // --- R4: Size slider relative drag starts from real FOV with zero jump ---
+        assertEquals(18.0f, ScreenReadout.sizeSliderTargetFov(18.0f, 0.5f, 0.5f), 1e-4f)
+        assertEquals(18.0f, ScreenReadout.sizeSliderTargetFov(18.0f, 0.5f, 0.3f), 1e-4f)
+        assertEquals(30.0f, ScreenReadout.sizeSliderTargetFov(18.0f, 0.5f, 0.7f), 1e-3f)
+        assertEquals(105.0f, ScreenReadout.sizeSliderTargetFov(105.0f, 0.5f, 0.5f), 1e-4f)
+        assertEquals(105.0f, ScreenReadout.sizeSliderTargetFov(105.0f, 0.5f, 0.8f), 1e-4f)
+        assertEquals(87.0f, ScreenReadout.sizeSliderTargetFov(105.0f, 0.5f, 0.2f), 1e-3f)
+        assertEquals(60.0f, ScreenReadout.sizeSliderTargetFov(50.0f, 0.5f, 0.5f), 1e-4f)
+
+        // --- R8: Saved pose serialization carries explicit hasExplicitPitch flag ---
+        val zeroPitchPose = floatArrayOf(0.0f, 1.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 2.8f, 0.0f, 0.0f)
+        val encoded = ScreenReadout.formatSavedPose(zeroPitchPose, 0, true)
+        val outPoseNew = FloatArray(10)
+        val outPitchNew = BooleanArray(1)
+        assertTrue(ScreenReadout.parseSavedPose(encoded, outPoseNew, outPitchNew))
+        assertTrue(outPitchNew[0])
+        assertEquals(1.0f, outPoseNew[1], 1e-5f)
+        assertEquals(0.0f, outPoseNew[3], 1e-5f)
+
+        val legacy10 = "0.0,1.0,-3.0,0.0,0.0,0.0,1.0,2.8,0.0,0.0"
+        val outPoseLegacy = FloatArray(10)
+        val outPitchLegacy = BooleanArray(1)
+        assertTrue(ScreenReadout.parseSavedPose(legacy10, outPoseLegacy, outPitchLegacy))
+        assertFalse(outPitchLegacy[0])
+        assertEquals(1.0f, outPoseLegacy[1], 1e-5f)
+
+        // --- R9: Transport bar (>= 2.2 deg) & subtitle (>= 0.6x) legibility floor beyond ~6 m ---
+        val wPhys = ScreenReadout.flatWidthMeters(50.0f, 3.0f)
+        val barBaseWFrac = 1.0f - 2.0f * XrShared.TRANSPORT_MARGIN_FRAC
+        val barAspectInv = XrShared.TRANSPORT_HEIGHT.toFloat() / XrShared.TRANSPORT_WIDTH.toFloat()
+        assertEquals(1.0f, ScreenReadout.transportScaleForDistance(wPhys, 3.0f), 1e-5f)
+        assertEquals(1.0f, ScreenReadout.transportScaleForDistance(wPhys, 5.0f), 1e-5f)
+        for (d in floatArrayOf(6.0f, 8.0f, 12.0f)) {
+            val sc = ScreenReadout.transportScaleForDistance(wPhys, d)
+            assertTrue("Expected physical growth at ${d}m", sc > 1.01f)
+            val barH = wPhys * barBaseWFrac * sc * barAspectInv
+            val angH = Math.toDegrees(2.0 * kotlin.math.atan((barH / (2.0f * d)).toDouble())).toFloat()
+            assertEquals(ScreenReadout.TRANSPORT_MIN_ANGULAR_H_DEG, angH, 0.02f)
+
+            val curFov = ScreenReadout.fovDegFromFlatWidth(wPhys, d)
+            for (chosenDeg in floatArrayOf(1.15f, 1.4f, 1.7f)) {
+                val effSubDeg = ScreenReadout.subtitleEffectiveAngularDeg(chosenDeg, curFov, d)
+                assertTrue(
+                    "Subtitle at ${d}m for chosen=${chosenDeg}deg must be >= 0.6x (got $effSubDeg)",
+                    effSubDeg >= chosenDeg * ScreenReadout.SUBTITLE_MIN_ANGULAR_FRAC - 1e-3f,
+                )
+            }
+        }
     }
 }

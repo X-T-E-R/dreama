@@ -62,12 +62,20 @@ public class PreferenceConfiguration {
     public static final String VR_HEAD_LOCKED_PREF_STRING = "checkbox_vr_head_locked";
     public static final String VR_DISTANCE_PREF_STRING = "seekbar_vr_distance";
     public static final String VR_SCREEN_SIZE_PREF_STRING = "seekbar_vr_screen_size";
+    // R1: Separate local-playback screen dimension keys (1.2..12 m, 12..110 deg, max 36 m) so
+    // wide local distance pushes never contaminate PC streaming's 2..8 m / 30..90 deg / 16 m keys.
+    public static final String VR_LOCAL_DISTANCE_PREF_STRING = "vr_local_distance";
+    public static final String VR_LOCAL_SCREEN_SIZE_PREF_STRING = "vr_local_screen_size";
     public static final String VR_CURVATURE_PREF_STRING = "seekbar_vr_curvature";
+    public static final String VR_SCREEN_FACE_VIEWER_PREF_STRING = "checkbox_vr_screen_face_viewer";
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
     // VR quick palette hand mount (false = left hand default, true = right hand mirrored, §3.8 & §6.3)
     public static final String VR_PALETTE_HAND_RIGHT_PREF_STRING = "checkbox_vr_palette_hand_right";
-    // VR quick palette raise-to-show (default ON; toggled in Settings › 手柄与手势 or long-press ≡, §6.3)
+    // Legacy raise-to-show preference key (pre-F1); no longer controls palette visibility so
+    // upgraded installs never start with a hidden palette (A8).
     public static final String VR_PALETTE_RAISE_TO_SHOW_PREF_STRING = "checkbox_vr_palette_raise_to_show";
+    // A8: New preference key for palette hidden state (default false = shown; toggled via long-press ≡).
+    public static final String VR_PALETTE_HIDDEN_PREF_STRING = "checkbox_vr_palette_hidden";
     // Debug-only controller poke interaction for palette (default OFF, §6.3)
     public static final String VR_PALETTE_DEBUG_POKE_PREF_STRING = "checkbox_vr_palette_debug_poke";
     // Debug-only hand-tracking palm-up raise-to-show (default OFF; default hand tracking stays always-pinned, P1)
@@ -114,8 +122,10 @@ public class PreferenceConfiguration {
     public static final String VR_GAMEPAD_TOGGLE_MENU_GRIP = "menu_grip";
     public static final String VR_GAMEPAD_TOGGLE_STICKS = "sticks";
     public static final String VR_GAMEPAD_TOGGLE_TRIGGERS_GRIPS = "triggers_grips";
-    // Not a setting, this is where a screen moved with the controllers is kept
+    // Not a setting, this is where a screen moved with the controllers is kept (PC streaming)
     public static final String VR_SCREEN_POSE_PREF_STRING = "vr_screen_pose";
+    // R1: Separate local-playback screen pose key so wide local poses never leak into PC streaming
+    public static final String VR_LOCAL_SCREEN_POSE_PREF_STRING = "vr_local_screen_pose";
     // Nor is this: the cell the environment grid was last left on. Legacy, and
     // only read now to move an old install onto the ids below.
     public static final String VR_ENVIRONMENT_PREF_STRING = "vr_environment";
@@ -233,9 +243,11 @@ public class PreferenceConfiguration {
     private static final int DEFAULT_VR_DISTANCE = 30;
     private static final int DEFAULT_VR_SCREEN_SIZE = 30;
     private static final int DEFAULT_VR_CURVATURE = 0;
+    public static final boolean DEFAULT_VR_SCREEN_FACE_VIEWER = true;
     public static final boolean DEFAULT_VR_TRIGGER_SCREEN_ADJUST = true;
     public static final boolean DEFAULT_VR_PALETTE_HAND_RIGHT = false;
     public static final boolean DEFAULT_VR_PALETTE_RAISE_TO_SHOW = true;
+    public static final boolean DEFAULT_VR_PALETTE_HIDDEN = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_POKE = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_RAISE = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_POKE = false;
@@ -364,11 +376,16 @@ public class PreferenceConfiguration {
     public boolean enableGlRenderPath;
     public boolean enableVrMode;
     public boolean vrHeadLocked;
-    // Tenths of a meter
+    // Tenths of a meter (PC streaming global keys)
     public int vrDistance;
     public int vrScreenSize;
+    // R1: Local playback dimensions in tenths of a meter (separate keys, fallback to global)
+    public int vrLocalDistance;
+    public int vrLocalScreenSize;
     // 0 to 100
     public int vrCurvature;
+    // G2: Whether the screen tilts in pitch+yaw to face the viewer (default true; false = always vertical)
+    public boolean vrScreenFaceViewer;
     // Whether holding trigger + stick adjusts screen distance/size in local playback (§3.8)
     public boolean vrTriggerScreenAdjust;
     // Whether the VR quick palette mounts on the right controller instead of left (§3.8)
@@ -713,6 +730,11 @@ public class PreferenceConfiguration {
         return prefs.getBoolean(VR_HEAD_AIM_PREF_STRING, DEFAULT_VR_HEAD_AIM);
     }
 
+    public static boolean screenFaceViewerOn(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_SCREEN_FACE_VIEWER_PREF_STRING,
+                DEFAULT_VR_SCREEN_FACE_VIEWER);
+    }
+
     public static boolean triggerScreenAdjustOn(SharedPreferences prefs) {
         return prefs.getBoolean(VR_TRIGGER_SCREEN_ADJUST_PREF_STRING,
                 DEFAULT_VR_TRIGGER_SCREEN_ADJUST);
@@ -723,9 +745,13 @@ public class PreferenceConfiguration {
                 DEFAULT_VR_PALETTE_HAND_RIGHT);
     }
 
+    public static boolean paletteHidden(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_PALETTE_HIDDEN_PREF_STRING,
+                DEFAULT_VR_PALETTE_HIDDEN);
+    }
+
     public static boolean paletteRaiseToShowOn(SharedPreferences prefs) {
-        return prefs.getBoolean(VR_PALETTE_RAISE_TO_SHOW_PREF_STRING,
-                DEFAULT_VR_PALETTE_RAISE_TO_SHOW);
+        return !paletteHidden(prefs);
     }
 
     public static boolean paletteDebugPokeOn(SharedPreferences prefs) {
@@ -761,21 +787,63 @@ public class PreferenceConfiguration {
     }
 
     /**
-     * Persists global screen distance and flat-equivalent width (decimetres) when
-     * in-VR screen adjustment saves, keeping 2D Settings and VR playback in sync.
+     * R1: Clamps raw distance/width decimetres strictly into PC streaming limits matching main
+     * (2.0..8.0 m, 30..90 deg FOV, max width 16.0 m) without modifying stored local preferences.
+     */
+    public static int[] clampStreamingScreenDimensions(int rawDistDm, int rawSizeDm) {
+        int distDm = Math.max(com.limelight.binding.video.ScreenReadout.STREAM_MIN_DIST_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.STREAM_MAX_DIST_DM, rawDistDm));
+        float distM = distDm / 10.0f;
+        float rawDistM = Math.max(0.5f, rawDistDm / 10.0f);
+        float rawW = Math.max(0.25f, rawSizeDm / 10.0f);
+        float fovDeg = com.limelight.binding.video.ScreenReadout.clampStreamFov(
+                com.limelight.binding.video.ScreenReadout.fovDegFromFlatWidth(rawW, rawDistM));
+        float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(fovDeg, distM);
+        int sizeDm = Math.max(com.limelight.binding.video.ScreenReadout.STREAM_MIN_SIZE_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.STREAM_MAX_SIZE_DM,
+                        Math.round(flatW * 10.0f)));
+        return new int[] { distDm, sizeDm };
+    }
+
+    /**
+     * Persists PC streaming global screen distance and flat-equivalent width (decimetres)
+     * strictly within main's streaming bounds (2.0..8.0 m, 30..90 deg, <= 16.0 m).
      */
     public static void saveGlobalScreenDimensions(SharedPreferences prefs,
                                                   float fovDeg, float distM) {
-        int distDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM,
-                        Math.round(distM * 10.0f)));
-        float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(fovDeg, distM);
-        int sizeDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM,
+        float clampedDist = com.limelight.binding.video.ScreenReadout.clampStreamDist(distM);
+        float clampedFov = com.limelight.binding.video.ScreenReadout.clampStreamFov(fovDeg);
+        int distDm = Math.max(com.limelight.binding.video.ScreenReadout.STREAM_MIN_DIST_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.STREAM_MAX_DIST_DM,
+                        Math.round(clampedDist * 10.0f)));
+        float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(clampedFov, clampedDist);
+        int sizeDm = Math.max(com.limelight.binding.video.ScreenReadout.STREAM_MIN_SIZE_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.STREAM_MAX_SIZE_DM,
                         Math.round(flatW * 10.0f)));
         prefs.edit()
                 .putInt(VR_DISTANCE_PREF_STRING, distDm)
                 .putInt(VR_SCREEN_SIZE_PREF_STRING, sizeDm)
+                .apply();
+    }
+
+    /**
+     * R1: Persists local-playback screen distance and flat-equivalent width (decimetres) to
+     * dedicated local keys (1.2..12.0 m, 12..110 deg, <= 36.0 m) without touching PC streaming prefs.
+     */
+    public static void saveLocalScreenDimensions(SharedPreferences prefs,
+                                                 float fovDeg, float distM) {
+        float clampedDist = com.limelight.binding.video.ScreenReadout.clampDist(distM);
+        float clampedFov = com.limelight.binding.video.ScreenReadout.clampDistFov(fovDeg);
+        int distDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM,
+                        Math.round(clampedDist * 10.0f)));
+        float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(clampedFov, clampedDist);
+        int sizeDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM,
+                        Math.round(flatW * 10.0f)));
+        prefs.edit()
+                .putInt(VR_LOCAL_DISTANCE_PREF_STRING, distDm)
+                .putInt(VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
                 .apply();
     }
 
@@ -1538,8 +1606,19 @@ public class PreferenceConfiguration {
         config.vrHeadLocked = prefs.getBoolean(VR_HEAD_LOCKED_PREF_STRING, DEFAULT_VR_HEAD_LOCKED);
         config.vrDistance = prefs.getInt(VR_DISTANCE_PREF_STRING, DEFAULT_VR_DISTANCE);
         config.vrScreenSize = prefs.getInt(VR_SCREEN_SIZE_PREF_STRING, DEFAULT_VR_SCREEN_SIZE);
+        int rawLocalDist = prefs.contains(VR_LOCAL_DISTANCE_PREF_STRING)
+                ? prefs.getInt(VR_LOCAL_DISTANCE_PREF_STRING, config.vrDistance)
+                : config.vrDistance;
+        int rawLocalSize = prefs.contains(VR_LOCAL_SCREEN_SIZE_PREF_STRING)
+                ? prefs.getInt(VR_LOCAL_SCREEN_SIZE_PREF_STRING, config.vrScreenSize)
+                : config.vrScreenSize;
+        config.vrLocalDistance = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM, rawLocalDist));
+        config.vrLocalScreenSize = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
+                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM, rawLocalSize));
         config.vrCurvature = clampCurvature(
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
+        config.vrScreenFaceViewer = screenFaceViewerOn(prefs);
         config.vrTriggerScreenAdjust = triggerScreenAdjustOn(prefs);
         config.vrPaletteOnRightHand = paletteOnRightHand(prefs);
         config.vrPaletteRaiseToShow = paletteRaiseToShowOn(prefs);

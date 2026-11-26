@@ -78,6 +78,7 @@ import com.limelight.local.stream.UserFacingError
 import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
+import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.preferences.PreferenceConfiguration
 
 private enum class SettingsCategory(
@@ -622,6 +623,16 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     }
+                    item("screen-face-viewer") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_screen_face_viewer_title),
+                            sub = stringResource(R.string.settings_screen_face_viewer_sub),
+                        ) {
+                            WallSwitch(snapshot.screenFaceViewer) {
+                                update { StreamSettingsMapper.setScreenFaceViewer(store, it) }
+                            }
+                        }
+                    }
                     item("env") {
                         SettingRow(
                             title = stringResource(R.string.settings_env_title),
@@ -697,9 +708,10 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         ) {
                             SegmentedControl(
                                 options = listOf(
-                                    DanmakuPosition.CROSS to stringResource(R.string.vr_palette_dm_pos_cross),
                                     DanmakuPosition.ABOVE to stringResource(R.string.vr_palette_dm_pos_above),
                                     DanmakuPosition.BELOW to stringResource(R.string.vr_palette_dm_pos_below),
+                                    DanmakuPosition.SURROUND to stringResource(R.string.vr_palette_dm_pos_surround),
+                                    DanmakuPosition.CROSS to stringResource(R.string.vr_palette_dm_pos_cross),
                                     DanmakuPosition.INSIDE to stringResource(R.string.vr_palette_dm_pos_inside),
                                 ),
                                 selected = paletteGlobal.danmakuPosition,
@@ -709,22 +721,24 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     }
                     item("dm-width") {
                         val isInside = paletteGlobal.danmakuPosition == DanmakuPosition.INSIDE
+                        val isSurround = paletteGlobal.danmakuPosition == DanmakuPosition.SURROUND
+                        val widthFixed = isInside || isSurround
                         // B7: ABOVE/BELOW minimum overhang is 4 deg (S+8 deg), matching CROSS.
                         val minE = DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
                         val maxE = ((100f - snapshot.screenFovDeg) * 0.5f).coerceIn(minE, 25f)
                         val savedE = paletteGlobal.activeDanmakuOverhangDeg()
                         val displayE = savedE.coerceIn(minE, maxE)
-                        val totalW = if (isInside) {
-                            snapshot.screenFovDeg.roundToInt()
-                        } else {
-                            (snapshot.screenFovDeg + 2f * displayE).roundToInt()
+                        val totalW = when {
+                            isInside -> snapshot.screenFovDeg.roundToInt()
+                            isSurround -> DanmakuDepthMath.SURROUND_SPAN_DEG.roundToInt()
+                            else -> (snapshot.screenFovDeg + 2f * displayE).roundToInt()
                         }
                         SettingRow(
                             title = stringResource(R.string.settings_danmaku_width_title),
-                            sub = if (isInside) {
-                                stringResource(R.string.vr_palette_dm_width_inside_disabled)
-                            } else {
-                                stringResource(R.string.settings_danmaku_width_sub)
+                            sub = when {
+                                isInside -> stringResource(R.string.vr_palette_dm_width_inside_disabled)
+                                isSurround -> stringResource(R.string.vr_palette_dm_width_surround_disabled)
+                                else -> stringResource(R.string.settings_danmaku_width_sub)
                             },
                         ) {
                             Row(
@@ -741,12 +755,12 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                         }
                                     },
                                     filled = true,
-                                    enabled = !isInside && displayE > minE + 0.1f,
+                                    enabled = !widthFixed && displayE > minE + 0.1f,
                                 )
                                 Text(
                                     "${totalW}°",
                                     style = WallType.Label.copy(fontFeatureSettings = "tnum"),
-                                    color = if (isInside) Wall.Text3 else Wall.Text,
+                                    color = if (widthFixed) Wall.Text3 else Wall.Text,
                                     modifier = Modifier.width(88.dp),
                                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                 )
@@ -759,7 +773,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                         }
                                     },
                                     filled = true,
-                                    enabled = !isInside && savedE < maxE - 0.1f,
+                                    enabled = !widthFixed && savedE < maxE - 0.1f,
                                 )
                             }
                         }
@@ -821,6 +835,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 }
                             }
                         }
+                    }
+                    if (paletteGlobal.danmakuPosition == DanmakuPosition.ABOVE
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.BELOW
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.SURROUND
+                    ) {
                         item("dm-rows") {
                             val curR = paletteGlobal.activeDanmakuRows()
                             SettingRow(
@@ -1136,47 +1155,64 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
-                    item("sub-pos") {
-                        val posTenths = Math.round(paletteGlobal.subtitlePosDeg * 10f)
-                        val posLabel = if (posTenths % 10 == 0) {
-                            "${posTenths / 10}°"
-                        } else {
-                            String.format(java.util.Locale.US, "%.1f°", posTenths / 10f)
-                        }
+                    item("sub-pos-mode") {
                         SettingRow(
-                            title = stringResource(R.string.settings_sub_pos_title),
-                            sub = stringResource(R.string.settings_sub_pos_sub),
+                            title = stringResource(R.string.settings_sub_pos_mode_title),
+                            sub = stringResource(R.string.settings_sub_pos_mode_sub),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            SegmentedControl(
+                                options = listOf(
+                                    SubtitlePosition.BELOW to stringResource(R.string.vr_palette_sub_pos_below),
+                                    SubtitlePosition.INSIDE to stringResource(R.string.vr_palette_sub_pos_inside),
+                                ),
+                                selected = paletteGlobal.subtitlePosition,
+                                onSelect = { pos -> updatePalette { it.copy(subtitlePosition = pos) } },
+                            )
+                        }
+                    }
+                    if (paletteGlobal.subtitlePosition == SubtitlePosition.INSIDE) {
+                        item("sub-pos") {
+                            val posTenths = Math.round(paletteGlobal.subtitlePosDeg * 10f)
+                            val posLabel = if (posTenths % 10 == 0) {
+                                "${posTenths / 10}°"
+                            } else {
+                                String.format(java.util.Locale.US, "%.1f°", posTenths / 10f)
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_sub_pos_title),
+                                sub = stringResource(R.string.settings_sub_pos_sub),
                             ) {
-                                RoundButton(
-                                    WallIcons.Minus,
-                                    onClick = {
-                                        updatePalette {
-                                            it.copy(subtitlePosDeg = (it.subtitlePosDeg - 0.5f).coerceIn(1.0f, 12.0f))
-                                        }
-                                    },
-                                    filled = true,
-                                    enabled = paletteGlobal.subtitlePosDeg > 1.05f,
-                                )
-                                Text(
-                                    posLabel,
-                                    style = WallType.Label.copy(fontFeatureSettings = "tnum"),
-                                    modifier = Modifier.width(88.dp),
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                )
-                                RoundButton(
-                                    WallIcons.Plus,
-                                    onClick = {
-                                        updatePalette {
-                                            it.copy(subtitlePosDeg = (it.subtitlePosDeg + 0.5f).coerceIn(1.0f, 12.0f))
-                                        }
-                                    },
-                                    filled = true,
-                                    enabled = paletteGlobal.subtitlePosDeg < 11.95f,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    RoundButton(
+                                        WallIcons.Minus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.copy(subtitlePosDeg = (it.subtitlePosDeg - 0.5f).coerceIn(1.0f, 12.0f))
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = paletteGlobal.subtitlePosDeg > 1.05f,
+                                    )
+                                    Text(
+                                        posLabel,
+                                        style = WallType.Label.copy(fontFeatureSettings = "tnum"),
+                                        modifier = Modifier.width(88.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    RoundButton(
+                                        WallIcons.Plus,
+                                        onClick = {
+                                            updatePalette {
+                                                it.copy(subtitlePosDeg = (it.subtitlePosDeg + 0.5f).coerceIn(1.0f, 12.0f))
+                                            }
+                                        },
+                                        filled = true,
+                                        enabled = paletteGlobal.subtitlePosDeg < 11.95f,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1312,16 +1348,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 selected = snapshot.paletteHand,
                                 onSelect = { update { StreamSettingsMapper.setPaletteHand(store, it) } },
                             )
-                        }
-                    }
-                    item("palette-raise-to-show") {
-                        SettingRow(
-                            title = stringResource(R.string.settings_palette_raise_title),
-                            sub = stringResource(R.string.settings_palette_raise_sub),
-                        ) {
-                            WallSwitch(snapshot.paletteRaiseToShow) {
-                                update { StreamSettingsMapper.setPaletteRaiseToShow(store, it) }
-                            }
                         }
                     }
                     if (BuildConfig.DEBUG) {

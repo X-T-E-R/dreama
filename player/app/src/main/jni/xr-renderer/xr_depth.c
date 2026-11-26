@@ -902,18 +902,16 @@ static void updateOverlayForegroundPhi(XrCtx* ctx, const float* normBuf, int nw,
     atomic_store_explicit(&ctx->depthContentPhiBits, bits, memory_order_relaxed);
 
     // G3: also measure 98th-percentile foreground disparity inside the subtitle box
+    // (0, 0 published by xr_layers.c when SUBTITLE_POS_BELOW/fallbackAbove = zero picture overlap).
     uint32_t sTopBits = atomic_load_explicit(&ctx->subtitleBandTopBits, memory_order_relaxed);
     uint32_t sBotBits = atomic_load_explicit(&ctx->subtitleBandBotBits, memory_order_relaxed);
-    float subTop = 0.72f, subBot = 0.96f;
+    float subTop = 0.0f, subBot = 0.0f;
     memcpy(&subTop, &sTopBits, sizeof(subTop));
     memcpy(&subBot, &sBotBits, sizeof(subBot));
-    if (subBot <= subTop + 0.02f) {
-        subTop = 0.72f;
-        subBot = 0.96f;
-    }
     float subPhiDeg = 0.0f;
     float subActTop = 0.0f, subActBot = 0.0f;
-    if (depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
+    if (subBot > subTop + 0.001f
+            && depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
         subPhiDeg = overlayHistogram98Percentile(normBuf, nw, nh, subActTop, subActBot,
                                                  conv, sep, fov);
     }
@@ -951,16 +949,13 @@ static void updateOverlayForegroundPhiRaw(XrCtx* ctx, const float* rawTopDown, i
 
     uint32_t sTopBits = atomic_load_explicit(&ctx->subtitleBandTopBits, memory_order_relaxed);
     uint32_t sBotBits = atomic_load_explicit(&ctx->subtitleBandBotBits, memory_order_relaxed);
-    float subTop = 0.72f, subBot = 0.96f;
+    float subTop = 0.0f, subBot = 0.0f;
     memcpy(&subTop, &sTopBits, sizeof(subTop));
     memcpy(&subBot, &sBotBits, sizeof(subBot));
-    if (subBot <= subTop + 0.02f) {
-        subTop = 0.72f;
-        subBot = 0.96f;
-    }
     float subPhiDeg = 0.0f;
     float subActTop = 0.0f, subActBot = 0.0f;
-    if (depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
+    if (subBot > subTop + 0.001f
+            && depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
         subPhiDeg = overlayHistogram98PercentileRawTopDown(rawTopDown, w, h, subActTop, subActBot,
                                                            fallbackLo, rangeLo, rangeScale,
                                                            conv, sep, fov);

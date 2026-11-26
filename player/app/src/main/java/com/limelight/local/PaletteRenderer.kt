@@ -11,8 +11,10 @@ import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
+import com.limelight.local.subtitle.SubtitlePosition
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 
 /**
  * Draws the 1024x768 VR Quick Palette texture matching `design-opus/mockups/vr-palette.html`
@@ -27,7 +29,7 @@ class PaletteRenderer {
     private val bitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     private val canvas: Canvas = Canvas(bitmap)
     private val paint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val textPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint: Paint = createTextPaint(bold = false, textSizePx = 30f, align = Paint.Align.LEFT)
     private val strokePaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect: RectF = RectF()
     private val iconPath: Path = Path()
@@ -40,8 +42,8 @@ class PaletteRenderer {
     private var lastHashHi = 0L
     private val hashScratch = LongArray(2)
 
-    private val regularTypeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-    private val boldTypeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    private val regularTypeface = createRegularTypeface()
+    private val boldTypeface = createBoldTypeface()
 
     /**
      * Redraws ONLY if [controller.computeRenderHash] differs from the last uploaded sheet.
@@ -330,6 +332,7 @@ class PaletteRenderer {
         val on = c.danmakuControlsEnabled
         val pos = c.global.danmakuPosition
         val footerText = when {
+            c.showDanmakuAboveFallbackBanner -> s.dmAboveFallbackBanner
             c.showDanmakuBelowFallbackBanner -> s.dmBelowFallbackBanner
             c.showDanmakuEmptyNotice -> s.danmakuEmptyNotice
             else -> null
@@ -337,20 +340,21 @@ class PaletteRenderer {
 
         when (c.danmakuPage) {
             0 -> {
+                // F3 + Part B: Position control is Row 0 in order 上方 / 下方 / 环绕 / 跨屏 / 屏内
+                drawChipsRow(
+                    c, 0, s.rowDanmakuPos,
+                    PaletteController.danmakuPosChipLabels(s),
+                    PaletteController.danmakuPositionToChipIndex(pos), enabled = on,
+                )
                 if (c.danmakuSupported) {
                     drawChipsRow(
-                        c, 0, s.rowDanmakuToggle,
+                        c, 1, s.rowDanmakuToggle,
                         arrayOf(s.toggleOn, s.toggleOff),
                         if (c.global.danmakuOn) 0 else 1, enabled = true,
                     )
                 } else {
-                    drawInfoRow(0, s.dmUnsupportedBanner, primary = false)
+                    drawInfoRow(1, s.dmUnsupportedBanner, primary = false)
                 }
-                drawChipsRow(
-                    c, 1, s.rowDanmakuPos,
-                    arrayOf(s.dmPosCross, s.dmPosAbove, s.dmPosBelow, s.dmPosInside),
-                    pos.ordinal, enabled = on,
-                )
                 drawSliderRow(
                     c, 2, s.rowDanmakuOpacity,
                     progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 0, 2),
@@ -370,8 +374,11 @@ class PaletteRenderer {
             }
             1 -> {
                 val isStrip = pos == DanmakuPosition.ABOVE || pos == DanmakuPosition.BELOW
+                val isSurround = pos == DanmakuPosition.SURROUND
                 if (pos == DanmakuPosition.INSIDE) {
                     drawDisabledRow(c, 0, s.rowDmWidth, s.dmWidthInsideDisabled)
+                } else if (isSurround) {
+                    drawDisabledRow(c, 0, s.rowDmWidth, s.dmWidthSurroundDisabled)
                 } else {
                     val defE = if (pos == DanmakuPosition.CROSS) DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG
                     else DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG
@@ -384,7 +391,17 @@ class PaletteRenderer {
                         enabled = on,
                     )
                 }
-                if (!isStrip) {
+                if (isSurround) {
+                    drawDisabledRow(c, 1, s.rowDmGap, s.dmGapSurroundDisabled)
+                    drawSliderRow(
+                        c, 2, s.rowDmRows,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 2),
+                        valueText = c.formatDanmakuRowsValue(),
+                        onDetent = c.global.activeDanmakuRows() == DanmakuSettings.DEFAULT_STRIP_ROWS,
+                        ticks = floatArrayOf(0.5f),
+                        enabled = on,
+                    )
+                } else if (!isStrip) {
                     drawChipsRow(
                         c, 1, s.rowDanmakuArea,
                         arrayOf(s.areaFull, s.areaHalf, s.areaQuarter),
@@ -400,7 +417,7 @@ class PaletteRenderer {
                         c, 1, s.rowDmGap,
                         progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 1),
                         valueText = c.formatDanmakuGapValue(),
-                        onDetent = kotlin.math.abs(gap) < 0.05f || kotlin.math.abs(gap - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f,
+                        onDetent = kotlin.math.abs(gap - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f,
                         ticks = c.danmakuGapTicks(),
                         enabled = on,
                     )
@@ -490,12 +507,10 @@ class PaletteRenderer {
             } else if (c.showSubtitleStoragePermHint) {
                 drawSubtitlePosRowWithStoragePermFooter(c, subStyleEnabled)
             } else {
-                drawSliderRow(
+                drawChipsRow(
                     c, 3, s.rowSubPos,
-                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 0, 3),
-                    valueText = c.formatSubPosValue(),
-                    onDetent = kotlin.math.abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.1f,
-                    ticks = null,
+                    arrayOf(s.subPosBelow, s.subPosInside),
+                    c.global.subtitlePosition.ordinal,
                     enabled = subStyleEnabled,
                 )
             }
@@ -518,7 +533,18 @@ class PaletteRenderer {
                 ticks = floatArrayOf(0.5f),
                 enabled = true,
             )
-            drawDisabledRow(c, 2, s.rowSubDepth, s.subDepthDecoupled)
+            if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+                drawSliderRow(
+                    c, 2, s.rowSubHeight,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 2),
+                    valueText = c.formatSubPosValue(),
+                    onDetent = abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.05f,
+                    ticks = floatArrayOf((PaletteController.DEFAULT_SUB_POS_DEG - 1.0f) / 11.0f),
+                    enabled = true,
+                )
+            } else {
+                drawDisabledRow(c, 2, s.rowSubDepth, s.subDepthBelowFlat)
+            }
             if (c.showSubtitleStoragePermHint) {
                 drawNavRowWithStoragePermFooter(c, 3, s.danmakuBack, forward = false, enabled = true, hintText = s.subStoragePermHint)
             } else {
@@ -527,7 +553,7 @@ class PaletteRenderer {
         }
     }
 
-    /** Compact Row 3 (Position) + clickable footer link to Subtitle Page 2 ("更多：背景 · 偏移 · 深度 ›"). */
+    /** Compact Row 3 (字幕位置: 屏幕下方 / 画面内) + clickable footer link to Subtitle Page 2. */
     private fun drawSubtitlePosRowWithMoreFooter(c: PaletteController) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H).toFloat() // 600
@@ -548,19 +574,12 @@ class PaletteRenderer {
         textPaint.color = if (hovered) COLOR_TEXT else COLOR_TEXT2
         canvas.drawText(c.strings.rowSubPos, rx + XrShared.PALETTE_LABEL_OFFSET_X, rowMid + 11f, textPaint)
 
-        val progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 0, 3)
-        val onDetent = kotlin.math.abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.1f
-        val trackX = rx + XrShared.PALETTE_SLIDER_OFFSET_X
-        val trackW = XrShared.PALETTE_SLIDER_W.toFloat()
-        drawSliderTrack(trackX, rowMid, trackW, progress.coerceIn(0f, 1f), null, enabled = true, hovered = hovered)
-
-        textPaint.typeface = if (onDetent) boldTypeface else regularTypeface
-        textPaint.textSize = 30f
-        textPaint.textAlign = Paint.Align.LEFT
-        textPaint.color = if (onDetent) COLOR_AMBER else COLOR_TEXT
-        val valueText = c.formatSubPosValue()
-        val display = if (hovered) "‹ $valueText ›" else valueText
-        canvas.drawText(display, rx + XrShared.PALETTE_CTRL_OFFSET_X, rowMid + 11f, textPaint)
+        drawCompactChips(
+            c, 3, rowMid,
+            arrayOf(c.strings.subPosBelow, c.strings.subPosInside),
+            c.global.subtitlePosition.ordinal,
+            enabled = true,
+        )
 
         if (c.isRowResetVisible(c.activeTab, c.activePage, 3)) {
             val hitCx = rx + XrShared.PALETTE_RESET_OFFSET_X + XrShared.PALETTE_RESET_SIZE * 0.5f
@@ -589,10 +608,15 @@ class PaletteRenderer {
         textPaint.textSize = 27f
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = if (footerHot) COLOR_TEXT else COLOR_TEXT2
-        canvas.drawText("${c.strings.subtitleMore}  ›", width * 0.5f, 748f, textPaint)
+        val moreText = if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+            c.strings.subtitleMoreInside
+        } else {
+            c.strings.subtitleMore
+        }
+        canvas.drawText("$moreText  ›", width * 0.5f, 748f, textPaint)
     }
 
-    /** Compact Row 3 (Position) + 1-line Android 11+ local sidecar permission hint strip (T6). */
+    /** Compact Row 3 (字幕位置: 屏幕下方 / 画面内) + 1-line Android 11+ local sidecar permission hint strip (T6). */
     private fun drawSubtitlePosRowWithStoragePermFooter(c: PaletteController, enabled: Boolean) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H).toFloat() // 600
@@ -613,24 +637,59 @@ class PaletteRenderer {
         textPaint.color = if (enabled) (if (hovered) COLOR_TEXT else COLOR_TEXT2) else COLOR_DISABLED
         canvas.drawText(c.strings.rowSubPos, rx + XrShared.PALETTE_LABEL_OFFSET_X, rowMid + 11f, textPaint)
 
-        val progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 0, 3)
-        val onDetent = kotlin.math.abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.1f
-        val trackX = rx + XrShared.PALETTE_SLIDER_OFFSET_X
-        val trackW = XrShared.PALETTE_SLIDER_W.toFloat()
-        drawSliderTrack(trackX, rowMid, trackW, progress.coerceIn(0f, 1f), null, enabled = enabled, hovered = hovered)
-
-        textPaint.typeface = if (enabled && onDetent) boldTypeface else regularTypeface
-        textPaint.textSize = 30f
-        textPaint.textAlign = Paint.Align.LEFT
-        textPaint.color = when {
-            !enabled -> COLOR_DISABLED
-            onDetent -> COLOR_AMBER
-            else -> COLOR_TEXT
-        }
-        val valueText = c.formatSubPosValue()
-        val display = if (hovered) "‹ $valueText ›" else valueText
-        canvas.drawText(display, rx + XrShared.PALETTE_CTRL_OFFSET_X, rowMid + 11f, textPaint)
+        drawCompactChips(
+            c, 3, rowMid,
+            arrayOf(c.strings.subPosBelow, c.strings.subPosInside),
+            c.global.subtitlePosition.ordinal,
+            enabled = enabled,
+        )
         drawStoragePermFooterStrip(c, c.strings.subStoragePermHint)
+    }
+
+    private fun drawCompactChips(
+        c: PaletteController,
+        row: Int,
+        rowMidY: Float,
+        options: Array<String>,
+        selected: Int,
+        enabled: Boolean,
+    ) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
+        val totalW = XrShared.PALETTE_CTRL_W.toFloat()
+        val count = options.size
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
+        val chipH = 74f
+        val chipY = rowMidY - chipH * 0.5f
+        val hoverChip = if (enabled) rowHover(c, row)?.chipIndex ?: -1 else -1
+
+        for (i in 0 until count) {
+            val cx = startX + i * (chipW + gap)
+            val isSel = i == selected
+            val isHot = i == hoverChip
+            paint.style = Paint.Style.FILL
+            paint.color = when {
+                !enabled && isSel -> COLOR_CHIP_DISABLED_ACTIVE
+                !enabled -> COLOR_CHIP_DISABLED_BG
+                isSel -> COLOR_AMBER
+                isHot -> COLOR_CHIP_HOVER_BG
+                else -> COLOR_CHIP_BG
+            }
+            rect.set(cx, chipY, cx + chipW, chipY + chipH)
+            canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint)
+
+            textPaint.typeface = if (isSel && enabled) boldTypeface else regularTypeface
+            textPaint.textSize = 28f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = when {
+                !enabled -> COLOR_DISABLED
+                isSel -> COLOR_ON_AMBER
+                isHot -> COLOR_TEXT
+                else -> COLOR_TEXT2
+            }
+            canvas.drawText(options[i], cx + chipW * 0.5f, chipY + chipH * 0.5f + 10f, textPaint)
+        }
     }
 
     private fun drawNavRowWithStoragePermFooter(
@@ -789,13 +848,14 @@ class PaletteRenderer {
         val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
         val totalW = XrShared.PALETTE_CTRL_W.toFloat()
         val count = options.size
-        val chipW = (totalW - PaletteController.CHIP_GAP * (count - 1)) / count
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
         val chipH = 80f
         val chipY = ry + (rh - chipH) * 0.5f
         val hoverChip = if (enabled) rowHover(c, row)?.chipIndex ?: -1 else -1
 
         for (i in 0 until count) {
-            val cx = startX + i * (chipW + PaletteController.CHIP_GAP)
+            val cx = startX + i * (chipW + gap)
             val isSel = i == selected
             val isHot = i == hoverChip
             paint.style = Paint.Style.FILL
@@ -838,13 +898,14 @@ class PaletteRenderer {
         val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
         val totalW = XrShared.PALETTE_CTRL_W.toFloat()
         val count = options.size
-        val chipW = (totalW - PaletteController.CHIP_GAP * (count - 1)) / count
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
         val chipH = 80f
         val chipY = ry + (rh - chipH) * 0.5f
         val hoverChip = if (enabled) rowHover(c, row)?.chipIndex ?: -1 else -1
 
         for (i in 0 until count) {
-            val cx = startX + i * (chipW + PaletteController.CHIP_GAP)
+            val cx = startX + i * (chipW + gap)
             val blocked = (blockMask and (1 shl i)) != 0
             val isHot = i == hoverChip
             paint.style = Paint.Style.FILL
@@ -1275,6 +1336,24 @@ class PaletteRenderer {
     }
 
     companion object {
+        // A11: Shared font/rasteriser configuration used by both PaletteRenderer and StickBadgeRenderer
+        const val TEXT_PAINT_FLAGS: Int = Paint.ANTI_ALIAS_FLAG
+        const val TEXT_FONT_FAMILY_NAME: String = "sans-serif"
+
+        @JvmStatic
+        fun createRegularTypeface(): Typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+
+        @JvmStatic
+        fun createBoldTypeface(): Typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+
+        @JvmStatic
+        fun createTextPaint(bold: Boolean, textSizePx: Float, align: Paint.Align): Paint =
+            Paint(TEXT_PAINT_FLAGS).apply {
+                typeface = if (bold) createBoldTypeface() else createRegularTypeface()
+                textSize = textSizePx
+                textAlign = align
+            }
+
         private const val CARD_RADIUS = 48f
         private const val TAB_RADIUS = 22f
         private const val ROW_RADIUS = 26f

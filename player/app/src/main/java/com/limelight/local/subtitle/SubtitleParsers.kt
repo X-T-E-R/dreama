@@ -384,10 +384,20 @@ object SubtitleParsers {
                 match.groupValues[8],
             )
             if (endMs <= startMs) continue
+            val settingsSuffix = rawLines[timeLineIdx].substring(match.range.last + 1)
+            val vttTopAligned = parseVttLineIsTop(settingsSuffix)
             val payloadLines = rawLines.subList(timeLineIdx + 1, rawLines.size)
             val styled = parseMarkupLines(payloadLines)
             if (styled.isNotEmpty()) {
-                cues.add(SubtitleCue(startMs, endMs, SubtitleTextLayout.layoutLines(styled)))
+                cues.add(
+                    SubtitleCue(
+                        startMs = startMs,
+                        endMs = endMs,
+                        lines = SubtitleTextLayout.layoutLines(styled),
+                        category = if (vttTopAligned) SubtitleCueCategory.TOP else SubtitleCueCategory.DIALOGUE,
+                        authoredTopAligned = vttTopAligned,
+                    ),
+                )
             }
         }
         return cues
@@ -575,10 +585,11 @@ object SubtitleParsers {
                 p.hasPos && (hasSignMarker || p.hasKaraoke || !isDominant) -> SubtitleCueCategory.SIGN
                 p.hasKaraoke && (hasSignMarker || !isDominant) -> SubtitleCueCategory.SIGN
                 p.hasPos -> SubtitleCueCategory.POSITIONED
-                // B10: For dominant or top-peer styles, keep {\an8} dialogue with inline \fs/\fn/\bord
-                // (e.g. bilingual `{\an8}中文\N{\fs14}English`); classify SIGN only on \pos+markers,
-                // \move/\org, or long \fad (all handled above). Minor non-dominant top styles stay SIGN.
-                p.isTopAlign && !(isDominant || isTopPeerStyle) -> SubtitleCueCategory.SIGN
+                // Keep non-dominant top-aligned readable notes/signs as TOP_NOTE so BELOW mode
+                // normalizes dialogue + top signs/notes together into the below panel (max 3 lines),
+                // while INSIDE mode omits TOP_NOTE to preserve legacy F1 filtering.
+                p.isTopAlign && !(isDominant || isTopPeerStyle) ->
+                    if (hasSignMarker) SubtitleCueCategory.SIGN else SubtitleCueCategory.TOP_NOTE
                 p.isTopAlign -> SubtitleCueCategory.TOP
                 else -> SubtitleCueCategory.DIALOGUE
             }
@@ -589,6 +600,7 @@ object SubtitleParsers {
                     endMs = ev.endMs,
                     lines = SubtitleTextLayout.layoutLines(p.lines),
                     category = category,
+                    authoredTopAligned = p.isTopAlign,
                 ),
             )
         }
@@ -952,6 +964,21 @@ object SubtitleParsers {
         return out
     }
 
+    private fun parseVttLineIsTop(settingsSuffix: String): Boolean {
+        if (settingsSuffix.isBlank()) return false
+        for (tok in settingsSuffix.trim().split(Regex("\\s+"))) {
+            if (!tok.startsWith("line:", ignoreCase = true)) continue
+            val raw = tok.substring(5).substringBefore(',').trim()
+            if (raw.endsWith("%")) {
+                val pct = raw.dropLast(1).toFloatOrNull() ?: continue
+                return pct in 0f..34.9f
+            }
+            val lineNum = raw.toFloatOrNull() ?: continue
+            return lineNum in 0f..3f
+        }
+        return false
+    }
+
     private fun decodeBasicHtmlEntities(s: String): String =
         if (!s.contains('&')) s
         else s.replace("&amp;", "&")
@@ -1023,10 +1050,33 @@ class SubtitleTimelineIndex(cues: List<SubtitleCue>) {
      * - `TOP`-tagged dialogue is rendered in the normal subtitle band rather than dropped.
      * - Returns the chosen lines in natural reading order (`cueStartMs ASC`, then original line order).
      */
-    fun combinedLinesAt(queryTimeMs: Long): List<StyledSubtitleLine> {
-        val active = activeCuesAt(queryTimeMs)
-        if (active.isEmpty()) return emptyList()
-        if (active.size == 1) return active[0].lines
+    @JvmOverloads
+    fun combinedLinesAt(queryTimeMs: Long, includeTopNotes: Boolean = false): List<StyledSubtitleLine> =
+        combinedCueBlockAt(queryTimeMs, includeTopNotes).first
+
+    /**
+     * Combines active overlapping cues into up to 3 deduplicated display lines plus whether the
+     * selected block was authored top-aligned (for INSIDE mode).
+     * When [includeTopNotes] is true (BELOW mode), dialogue AND top-positioned signs/notes all
+     * stack into the below panel (dialogue prioritized, max 3 lines visible).
+     */
+    @JvmOverloads
+    fun combinedCueBlockAt(
+        queryTimeMs: Long,
+        includeTopNotes: Boolean = false,
+    ): Pair<List<StyledSubtitleLine>, Boolean> {
+        val rawActive = activeCuesAt(queryTimeMs)
+        if (rawActive.isEmpty()) return emptyList<StyledSubtitleLine>() to false
+        val active = if (includeTopNotes) {
+            rawActive
+        } else {
+            rawActive.filter { it.category != SubtitleCueCategory.TOP_NOTE }
+        }
+        if (active.isEmpty()) return emptyList<StyledSubtitleLine>() to false
+        if (active.size == 1) {
+            val c = active[0]
+            return c.lines to (!includeTopNotes && c.authoredTopAligned)
+        }
 
         val indexed = active.mapIndexed { idx, cue -> idx to cue }
         val prioritized = indexed.sortedWith(
@@ -1038,6 +1088,7 @@ class SubtitleTimelineIndex(cues: List<SubtitleCue>) {
 
         val chosen = ArrayList<SelectedLine>(3)
         val seenText = HashSet<String>(4)
+        var allTopAuthored = true
         for ((origIdx, cue) in prioritized) {
             for (lineIdx in cue.lines.indices) {
                 if (chosen.size >= 3) break
@@ -1045,6 +1096,9 @@ class SubtitleTimelineIndex(cues: List<SubtitleCue>) {
                 val key = line.plainText
                 if (key.isNotEmpty() && seenText.add(key)) {
                     chosen.add(SelectedLine(cue.startMs, origIdx, lineIdx, line))
+                    if (!cue.authoredTopAligned) {
+                        allTopAuthored = false
+                    }
                 }
             }
             if (chosen.size >= 3) break
@@ -1056,6 +1110,6 @@ class SubtitleTimelineIndex(cues: List<SubtitleCue>) {
                     .thenBy { it.lineIdx },
             )
         }
-        return chosen.map { it.line }
+        return chosen.map { it.line } to (!includeTopNotes && chosen.isNotEmpty() && allTopAuthored)
     }
 }

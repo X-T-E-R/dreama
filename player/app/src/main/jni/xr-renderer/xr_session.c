@@ -559,6 +559,11 @@ static int initXrSession(XrCtx* ctx) {
         startStoppedAtLast(ctx, "space");
         return 0;
     }
+    // Optional stage space for C3 floor height; unsupported runtimes fall back to headY - 1.2 m.
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    if (XR_FAILED(xrCreateReferenceSpace(ctx->session, &spaceInfo, &ctx->stageSpace))) {
+        ctx->stageSpace = XR_NULL_HANDLE;
+    }
 
     readStartKnobs(ctx);
     startDisplay(ctx);
@@ -865,7 +870,9 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
     destroyArtSwapchain(ctx, &ctx->paletteSwapchain, &ctx->paletteImages);
     destroyArtSwapchain(ctx, &ctx->dimmerSwapchain, &ctx->dimmerImages);
+    destroyArtSwapchain(ctx, &ctx->groundSwapchain, &ctx->groundImages);
     destroyArtSwapchain(ctx, &ctx->subtitleSwapchain, &ctx->subtitleImages);
+    destroyArtSwapchain(ctx, &ctx->stickBadgeSwapchain, &ctx->stickBadgeImages);
     danmakuDestroy(ctx);
     destroyArtSwapchain(ctx, &ctx->pointerSwapchain, &ctx->pointerImages);
     destroyArtSwapchain(ctx, &ctx->barSwapchain, &ctx->barImages);
@@ -888,6 +895,9 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     destroyArtSwapchain(ctx, &ctx->splashSwapchain, &ctx->splashImages);
     destroyArtSwapchain(ctx, &ctx->toastSwapchain, &ctx->toastImages);
     freeArtSheets(ctx);
+    if (ctx->stageSpace != XR_NULL_HANDLE) {
+        xrDestroySpace(ctx->stageSpace);
+    }
     if (ctx->localSpace != XR_NULL_HANDLE) {
         xrDestroySpace(ctx->localSpace);
     }
@@ -1007,6 +1017,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     atomic_init(&ctx->subtitleContentPhiBits, 0);
     atomic_init(&ctx->subtitleContentPhiSeq, 0);
     atomic_init(&ctx->subtitleSwapchainFailed, 0);
+    atomic_init(&ctx->stickBadgeSwapchainFailed, 0);
+    ctx->screenFaceViewer = 1;
+    ctx->screenTiltOffset = 0.0f;
+    ctx->screenAdjustHand = -1;
+    ctx->stickBadgeHand = HAND_RIGHT;
+    screenStickBadgeReset(&ctx->stickBadge);
     {
         float defTop = 0.72f, defBot = 0.96f;
         uint32_t topBits = 0, botBits = 0;
@@ -1016,10 +1032,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
         atomic_init(&ctx->subtitleBandBotBits, botBits);
     }
     ctx->subtitlePosDeg = 2.0f;
+    ctx->subtitlePosMode = SUBTITLE_POS_BELOW;
+    ctx->subtitleTrackActive = 0;
+    ctx->subtitleContentFrac = 0.38f;
+    ctx->subtitleReserveFrac = 0.0f;
+    ctx->subtitleAuthoredTop = 0;
     ctx->subtitleFloatAuto = 1;
     subtitleDepthReset(&ctx->subtitleDepth);
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
     ctx->lastScreenFovDeg = 50.0f;
+    ctx->lastScreenVFovDeg = 28.125f;
+    overlayToastPlacementInit(&ctx->toastPlacement);
     ctx->localMedia = localMedia ? 1 : 0;
     ctx->stereoSourceFormat = (initialSourceFormat >= STEREO_SRC_AUTO
                                && initialSourceFormat <= STEREO_SRC_OU)

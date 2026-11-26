@@ -14,12 +14,21 @@
 // Centralized here so headset tuning touches one place.
 // ============================================================================
 
-// Unified screen physical width bounds (metres).
-// Max 16.0 m matches 90 deg flat width at 8.0 m (2 * 8 * tan(45 deg)) so VR
-// screen adjust, corner resize, cog slider, pose restore, and 2D prefs all
-// share the exact same upper bound without truncating 62 deg @ 8 m.
-#define SCREEN_MIN_WIDTH          0.25f
-#define SCREEN_MAX_WIDTH          16.0f
+// PC streaming screen bounds — strictly identical to main (never widened by Part C
+// local-playback distance push).
+#define SCREEN_STREAM_MIN_WIDTH    0.25f
+#define SCREEN_STREAM_MAX_WIDTH    16.0f
+#define SCREEN_STREAM_FOV_MIN_DEG  30.0f
+#define SCREEN_STREAM_FOV_MAX_DEG  90.0f
+#define SCREEN_STREAM_DIST_MIN_M   2.0f
+#define SCREEN_STREAM_DIST_MAX_M   8.0f
+
+// Shared default screen physical width bounds (metres) match PC streaming / main (16 m).
+// Local playback distance push (C2) uses SCREEN_LOCAL_MAX_WIDTH (36 m) to cover
+// 110 deg flat width at 12.0 m (2 * 12 * tan(55 deg) = 34.28 m).
+#define SCREEN_MIN_WIDTH           SCREEN_STREAM_MIN_WIDTH
+#define SCREEN_MAX_WIDTH           SCREEN_STREAM_MAX_WIDTH
+#define SCREEN_LOCAL_MAX_WIDTH     36.0f
 
 // Grab modes shared between applyGrab (xr_input.c) and glue guards
 #define GRAB_NONE   0
@@ -27,15 +36,19 @@
 #define GRAB_RESIZE 2
 #define GRAB_SPHERE 3
 
-// Screen size (horizontal angular width, degrees) and detents (§6.12)
+// Screen size (horizontal angular width, degrees) and detents (§6.12).
+// Size axis (stick X / size slider) keeps 30..90 deg; distance push (stick Y /
+// distance slider, C2) allows resulting angular width 12..110 deg across 1.2..12 m.
 #define SCREEN_FOV_MIN_DEG        30.0f
 #define SCREEN_FOV_MAX_DEG        90.0f
+#define SCREEN_DIST_FOV_MIN_DEG   12.0f
+#define SCREEN_DIST_FOV_MAX_DEG   110.0f
 #define SCREEN_FOV_DEFAULT_DEG    50.0f
 #define SCREEN_FOV_DETENT_COUNT   4
 
-// Screen viewing distance (metres, logarithmic scale) and detents (§6.12)
-#define SCREEN_DIST_MIN_M         2.0f
-#define SCREEN_DIST_MAX_M         8.0f
+// Screen viewing distance (metres, logarithmic scale) and detents (C2: 1.2..12.0 m)
+#define SCREEN_DIST_MIN_M         1.2f
+#define SCREEN_DIST_MAX_M         12.0f
 #define SCREEN_DIST_DEFAULT_M     3.0f
 #define SCREEN_DIST_DETENT_COUNT  3
 
@@ -49,13 +62,16 @@
 #define SCREEN_STICK_DEADZONE     0.25f
 #define SCREEN_STICK_ENGAGE       0.50f
 
-// Full-deflection adjustment rates (§6.12, 待头显验证)
-// Size: 20 deg/s; Distance: x1.6/s (log scale, ~2.95 s across 2 m..8 m)
-#define SCREEN_FOV_SPEED_DEG_S    20.0f
-#define SCREEN_DIST_LOG_RATE      1.6f
+// Full-deflection adjustment rates (F4: PICO-style screen adjust)
+// Size: 24 deg/s (30..90 deg in 2.5 s);
+// Distance: x1.7411011/s = 4^(1/2.5) (log scale: 1.5..6.0 m and 2.0..8.0 m in 2.5 s)
+#define SCREEN_FOV_SPEED_DEG_S    24.0f
+#define SCREEN_DIST_LOG_RATE      1.7411011f
 
-// Detent dwell hold time (300 ms, 待头显验证) and release snap windows (§6.12)
-#define SCREEN_DETENT_HOLD_NS     300000000LL
+// Detent dwell hold time (F4: 0 ms on stick — haptic tick only, no sticky freeze;
+// hand-tracking pinch retains 300 ms visual hold via SCREEN_HAND_DETENT_HOLD_NS)
+#define SCREEN_DETENT_HOLD_NS     0LL
+#define SCREEN_HAND_DETENT_HOLD_NS 300000000LL
 #define SCREEN_FOV_SNAP_DEG       1.5f
 #define SCREEN_DIST_SNAP_FRAC     0.04f
 
@@ -99,12 +115,28 @@
 #define SCREEN_READOUT_FOV_H_DEG   2.8f
 #define SCREEN_READOUT_DROP_DEG    18.0f
 
+// G1: Controller-attached stick badge timing & geometry (local playback only)
+#define STICK_BADGE_DELAY_NS         120000000LL // 120 ms hold before appearing
+#define STICK_BADGE_FADE_IN_NS       100000000LL // 100 ms fade in
+#define STICK_BADGE_FADE_OUT_NS      150000000LL // 150 ms fade out on release
+#define STICK_BADGE_UP_M             0.06f       // 6 cm above aim pose origin (world up)
+#define STICK_BADGE_FWD_M            0.16f       // 16 cm in front along aim direction
+#define STICK_BADGE_DIAMETER_M       0.09f       // 9 cm diameter disc
+#define STICK_BADGE_OCCLUDE_MARGIN_M 0.005f      // 5 mm cursor clearance margin
+#define STICK_BADGE_OCCLUDE_HYST_M   0.020f      // 2 cm hysteresis against edge flicker (A7)
+
 // Diagonal inches constant for 16:9 picture: cos(atan(9/16)) = 0.8716 (§6.12)
 #define SCREEN_DIAG_WIDTH_RATIO    0.8716f
 #define SCREEN_METRES_PER_INCH     0.0254f
 
 // Proud offset for coaxial curved transport strip (1.2 cm in front of screen)
-#define TRANSPORT_PROUD_M          0.012f
+#define TRANSPORT_PROUD_M            0.012f
+// C4 legibility floors (R9): transport bar stays >= 2.2 deg angular height and
+// subtitle text stays >= 0.6x of the user's chosen angular size on far distance pushes.
+#define TRANSPORT_MIN_ANGULAR_H_DEG  2.2f
+#define TRANSPORT_MAX_DIST_SCALE     4.0f
+#define SUBTITLE_MIN_ANGULAR_FRAC    0.6f
+#define SUBTITLE_MAX_DIST_SCALE      4.0f
 
 // Hardware ceiling & §6.5 simultaneous layer design budget
 #define LAYER_BUDGET_HARDWARE_MAX  16
@@ -189,6 +221,7 @@ typedef struct {
     float dt;
     int target;
     int paletteOpen;
+    int paletteOnHand;      // 1 when unpinned hand-mounted palette is open (F1: B never hides hand palette)
     int cardKind;
     int triggerAdjustEnabled;
     int inRoom;
@@ -258,9 +291,17 @@ typedef struct {
     int hasLastDetent;
     int lastDetentAxis;
     float lastDetentValue;
+    int hasLastSizeDetent;
+    float lastSizeDetentValue;
+    int hasLastDistDetent;
+    float lastDistDetentValue;
 
     int limitHitAxis;
     int limitHitDir;
+    int sizeLimitDir;
+    int distLimitDir;
+    int sizeAtLimitNow;
+    int distAtLimitNow;
 
     int stickPostAdjustLock;
     int stickXIntent;
@@ -304,7 +345,82 @@ typedef struct {
     float distM;
     int diagonalInches;
     int sizePresetIdx;
+
+    // G1: Controller-attached stick badge outputs (replaces old 350 ms showHintToast)
+    int stickBadgeArmed;
+    float stickBadgeStickX;
+    float stickBadgeStickY;
+    int stickBadgeLimits;
 } ScreenInputResult;
+
+// G1: Controller-attached stick badge fade & timing state (120 ms hold, 100 ms in, 150 ms out)
+typedef struct {
+    int armed;
+    int64_t armStartNs;
+    int fadeTarget;
+    int fadeRunning;
+    int64_t fadeStartNs;
+    float fadeStartAlpha;
+    float fadeAlpha;
+    int lastLimitMask;
+    int occludedShifted;
+} ScreenStickBadgeState;
+
+typedef struct {
+    int visible;
+    int armed;
+    float alpha;
+    float stickX;
+    float stickY;
+    int limitMask;
+} ScreenStickBadgeOut;
+
+// C3 / R3: Ground reference floor quad geometry & 1 cm movement cache
+#define SCREEN_GROUND_HOLD_NS         600000000LL // 600 ms hold after stick adjust ends
+#define SCREEN_GROUND_FADE_NS         250000000LL // 250 ms fade-out after hold
+#define SCREEN_GROUND_FALLBACK_DROP_M 1.2f        // 1.2 m below head if floor height unknown
+#define SCREEN_GROUND_GRID_CELL_M     1.0f        // 1 m floor grid cells
+#define SCREEN_GROUND_GRID_FADE_M     14.0f       // grid lines fade out by 14 m
+#define SCREEN_GROUND_GRID_SIZE_M     28.0f       // 28 m x 28 m floor grid quad (28 cells)
+#define SCREEN_GROUND_CONTACT_EPS_M   0.01f       // update contact quad only when screen moves >= 1 cm
+#define SCREEN_GROUND_CONTACT_LIFT_M  0.003f      // 3 mm above grid quad to prevent z-fighting
+// Fraction of contact texture width spanned by the crisp under-screen bar (left/right margin for glow)
+#define SCREEN_GROUND_LINE_SPAN_FRAC  0.76f
+
+typedef struct {
+    int active;
+    int wasAdjusting;
+    int64_t releaseNs;
+} ScreenGroundRefState;
+
+typedef struct {
+    int visible;
+    int showGrid;
+    int showLineAndGlow;
+    float alpha;
+} ScreenGroundRefOut;
+
+typedef struct {
+    XrPosef gridPose;       // flat on floor in localSpace, snapped to 1 m world grid near viewer
+    float gridSizeM;        // width == height == SCREEN_GROUND_GRID_SIZE_M
+    XrPosef contactPose;    // flat on floor under screen bottom edge in localSpace
+    float contactWidthM;    // along screen bottom edge (segmentLen / SCREEN_GROUND_LINE_SPAN_FRAC)
+    float contactDepthM;    // perpendicular to screen bottom edge (glow band depth)
+    float contactAlphaScale;// height attenuation [0.25..1.0]
+    float floorY;
+    Vec3 lineA;
+    Vec3 lineB;
+    float heightAboveFloor;
+} ScreenGroundQuads;
+
+typedef struct {
+    int valid;
+    Vec3 lastPosA;
+    Vec3 lastPosB;
+    float lastFloorY;
+    float lastHeightAbove;
+    ScreenGroundQuads cached;
+} ScreenGroundCache;
 
 // ---- Screen size, distance, inches & curvature math ----
 
@@ -312,9 +428,32 @@ extern const float SCREEN_FOV_DETENTS[SCREEN_FOV_DETENT_COUNT];
 extern const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT];
 
 float screenClampFov(float fovDeg);
+float screenClampDistFov(float fovDeg);
 float screenClampDist(float distM);
+float screenStreamClampDist(float distM);
+float screenStreamClampFov(float fovDeg);
+float screenStreamClampWidth(float widthM);
+// R1/R4: Clamps a local size operation target FOV strictly to [30..90] when starting inside [30..90],
+// or prevents moving further outside [30..90] without jumping when starting from a distance-pushed FOV.
+float screenClampLocalSizeTarget(float startFovDeg, float rawTargetFovDeg);
+// R4: Computes target FOV for a 30..90 size slider; in local playback when startFovDeg is outside
+// [30..90], moves relatively from startFovDeg with zero jump on touch.
+float screenSizeSliderTargetFov(float startFovDeg, float startNorm, float curNorm, int localMedia);
 float screenFlatWidth(float fovDeg, float distM);
 float screenFovFromFlatWidth(float flatW, float distM);
+// C4: Angular FOV that the screen's physical width would subtend at the default 3.0 m distance.
+// Invariant across distance pushes (constant physical width) and equal to fovDeg at 3.0 m.
+float screenPhysicalRefFovDeg(float fovDeg, float distM);
+// R9: Physical growth multiplier (>= 1.0) so transport bar holds >= 2.2 deg angular height on far pushes.
+float screenTransportScaleForDistance(float screenWidth, float distM);
+// R9: Physical growth multiplier (>= 1.0) so subtitle text holds >= 0.6x chosen angular size on far pushes.
+float screenSubtitlePhysicalScale(float curFovDeg, float distM);
+// F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
+// Limited only by distance [1.2..12.0 m] and resulting angular width [12..110 deg].
+// Returns 1 if clamped against either distance or angular-width limit in the direction of movement.
+int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
+                                            float targetDistM,
+                                            float* outFovDeg, float* outDistM);
 int screenDiagonalInches(float fovDeg, float distM);
 int screenSizePresetIndex(float fovDeg);
 float screenSizeNorm(float fovDeg);
@@ -334,10 +473,13 @@ float screenFovFromPlacement(float width, float distM, float radius, int curved)
 // Quantize continuous curvature [0..1] to 5% steps (0, 0.05, ..., 1.0)
 float screenQuantizeCurve(float curve);
 
-// Unified placement helper shared by adjust, corner resize, cog sliders, and updatePlacement:
-// clamps horizontal FOV to [30, 90] deg and computes width + radius (R = D / c when curved).
+// PC streaming & standard 30..90 deg placement helper (max width 16 m, identical to main).
 void screenPlacementForFov(float fovDeg, float distM, float curve, int cylinderSupported,
                            float* outWidth, float* outRadius);
+// Local-playback placement helper allowing C2 distance-push angular width [12..110] deg
+// and physical width up to SCREEN_LOCAL_MAX_WIDTH (36 m).
+void screenPlacementForLocal(float fovDeg, float distM, float curve, int cylinderSupported,
+                             float* outWidth, float* outRadius);
 
 // Migrates a saved pose (potentially from the legacy R = D*(1+3*(1-c)) formula) to R = D / c
 // while preserving the horizontal angular width the viewer originally saw.
@@ -345,6 +487,10 @@ void screenMigratePoseGeometry(XrPosef screenPose, Vec3 refPos,
                                float storedWidth, float storedRadius,
                                float curve, int cylinderSupported,
                                float* outWidth, float* outRadius);
+void screenMigratePoseGeometryForMode(XrPosef screenPose, Vec3 refPos,
+                                      float storedWidth, float storedRadius,
+                                      float curve, int cylinderSupported, int localMedia,
+                                      float* outWidth, float* outRadius);
 
 // Placement state shared by xr_input.c updatePlacement and local palette set-dims
 // so host unit tests directly verify that palette size/distance/curve updates
@@ -373,6 +519,9 @@ void screenApplyLocalDims(ScreenPlacementState* st, Vec3 headPos,
 int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
                           float distance, float quadWidth, float curvature,
                           int cylinderSupported, int* outMigrated);
+int screenUpdatePlacementForMode(ScreenPlacementState* st, Vec3 headPos,
+                                 float distance, float quadWidth, float curvature,
+                                 int cylinderSupported, int localMedia, int* outMigrated);
 
 // Coaxial curved strip geometry for bottom-aligned overlays (transport bar)
 float screenClampTransportYieldVFrac(float yieldVFrac);
@@ -382,26 +531,88 @@ int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
 int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
                              float screenRadius, float marginFrac, float texAspect,
                              float proudM, float yieldVFrac, CurvedStrip* out);
+int screenCurvedStripScaled(XrPosef screenPose, float screenWidth, float screenHeight,
+                            float screenRadius, float marginFrac, float texAspect,
+                            float proudM, float yieldVFrac, float barScale, CurvedStrip* out);
 
 // Chord sagitta offset so a flat overlay sits cleanly in front of curved edges
 float screenCurvedChordZ(float radius, float halfAngle);
 
-// Shared hit test matching TransportBar.java bounds (optional downward yield for BELOW danmaku)
+// Shared hit test matching TransportBar.java bounds (optional downward yield & R9 legibility scale)
 int screenTransportBarHit(float u, float v, float videoAspect);
 int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac);
+int screenTransportBarHitScaled(float u, float v, float videoAspect, float yieldVFrac, float barScale);
+
+// G2 / A1 / A2: Screen facing gate, angle extraction, canonical placement reference point,
+// and single shared facing helper used by sphere drag, bar drag, restore, recentre & cog sliders.
+int screenFaceViewerActive(int localMedia, int inRoom, int faceViewerPref);
+Vec3 screenPlacementOrigin(void);
+float screenPoseYaw(XrQuaternionf q);
+float screenPosePitch(XrQuaternionf q);
+float screenPoseRoll(XrQuaternionf q);
+float screenAutoFacingYaw(Vec3 screenPos, Vec3 refPos, float fallbackYaw);
+float screenAutoFacingPitch(Vec3 screenPos, Vec3 refPos);
+XrQuaternionf screenComputeFacingOrientation(Vec3 screenPos, Vec3 refPos,
+                                             float tiltOffsetRad, float rollRad,
+                                             float fallbackYaw);
+XrQuaternionf screenOrientFaceViewer(Vec3 screenPos, Vec3 headPos, float fallbackYaw);
+XrQuaternionf screenOrientVertical(Vec3 screenPos, Vec3 headPos, float fallbackYaw);
+// A1/A2: Applies facing rule on restore ONLY when faceActive != 0; setting OFF / PC streaming is a no-op.
+void screenApplyFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int faceActive);
+// R8: Restores saved screen orientation using an explicit hasExplicitPitch flag so deliberate
+// savedPitch == 0 (cog Tilt cancelling auto-pitch) is never misclassified as legacy vertical data.
+void screenRestorePoseOrientation(XrPosef* pose, Vec3 refPos, int faceActive,
+                                  int hasExplicitPitch, float maxTiltRad,
+                                  float* outTiltOffsetRad);
+// A1/A2: Applies live toggle of screenFaceViewer in local playback outside a room, preserving tilt offset & roll.
+void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int enabled);
+// A1/A2: Recentre keeps main's poseRecentred height & roll/tilt; when faceActive != 0 re-orients via shared helper.
+XrPosef screenRecentrePose(XrPosef screen, int faceActive);
+// A1: Cog Tilt & Height helpers honoring screenFaceViewerActive (Tilt = offset on top of autoPitch; Height re-tilts).
+float screenCogReadTiltRad(XrPosef screenPose, Vec3 refPos, int faceActive, float maxTiltRad);
+void screenCogApplyTiltRad(XrPosef* screenPose, Vec3 refPos, int faceActive,
+                           float targetTiltRad, float* ioTiltOffsetRad);
+void screenCogApplyHeightY(XrPosef* screenPose, Vec3 refPos, int faceActive,
+                           float newY, float* ioTiltOffsetRad);
 
 // Grip-on-screen sphere drag preserving distance from headPos and facing viewer
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
+XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                               Vec3 headPos, float grabPitch, float grabRoll,
+                               int faceActive);
 
 // Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
-// facing viewer while keeping grabPitch/grabRoll) AND refreshes screenPlacedDistM from the
-// canonical reference origin (0, 0, 0) so head lean never perturbs placed distance.
+// facing viewer) AND refreshes screenPlacedDistM from the canonical reference origin (0, 0, 0).
 void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                         Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
+void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                              Vec3 carry, float grabScale, Vec3 headPos,
+                              float grabPitch, float grabRoll, int faceActive,
+                              XrPosef* ioScreenPose, float* ioPlacedDistM);
 void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
+
+// A7: Resolves which controller hand is holding trigger/grip on the picture so that
+// the same controller's stick adjusts the screen and hosts the stick badge (-1 if none).
+int screenResolveAdjustControllerHand(int prevHoldHand, int opHand,
+                                      int adjustActive, int adjustByGrip, int adjustByHand,
+                                      int gripState, int target,
+                                      const int isController[2],
+                                      const int triggerDown[2], const int triggerSwallowed[2],
+                                      const int gripDown[2], int rayHand);
+
+// G1: Stick badge 4-direction limit mask, fade/delay state machine, and controller-attached pose
+// (ioShifted carries 2 cm hysteresis state across frames when non-NULL).
+int screenComputeStickBadgeLimits(float fovDeg, float distM, int distLimitDir, int sizeLimitDir);
+void screenStickBadgeReset(ScreenStickBadgeState* st);
+void screenStickBadgeStep(ScreenStickBadgeState* st, int armed, float stickX, float stickY,
+                          int limitMask, int64_t nowNs, int colorScaleSupported,
+                          ScreenStickBadgeOut* out);
+void screenComputeStickBadgePose(XrPosef aimPose, Vec3 headPos,
+                                 Vec3 cursorWorld, int cursorValid, int isLeftHand,
+                                 XrPosef* outPose, int* ioShifted);
 
 // Screen-adjust rollback snapshot shared by B-undo and focus-loss releaseInput (M2)
 typedef struct {
@@ -443,9 +654,32 @@ int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
                                                 int paletteRowAdjustable,
                                                 int transportVisible, float hitU, float hitV,
                                                 float videoAspect, float yieldVFrac);
+int screenClassifyLocalTargetWithPaletteScaled(int modalOpen, int hoverKind,
+                                               int paletteRowAdjustable,
+                                               int transportVisible, float hitU, float hitV,
+                                               float videoAspect, float yieldVFrac, float barScale);
 int screenShouldSuppressLeft(const ScreenInputState* st, int externalGrabActive);
 int screenAllowExternalGrab(int grabMode, const ScreenInputState* st);
 int screenIsExternalGrabBusy(int grabMode);
+
+// C3 / R3: Ground reference visibility/timing state machine & lightweight floor quad helpers
+void screenGroundRefReset(ScreenGroundRefState* st);
+void screenGroundRefStep(ScreenGroundRefState* st, int localMedia, int inRoom,
+                         int passthrough, int adjusting, int64_t nowNs,
+                         ScreenGroundRefOut* out);
+float screenComputeGroundFloorY(int hasStageFloor, float stageFloorY, float headY);
+void screenComputeGroundLine(XrPosef screenPose, float screenWidth, float screenHeight,
+                             float screenRadius, int screenCurved, float floorY,
+                             Vec3* outA, Vec3* outB, float* outHeightAboveFloor);
+// R3: Computes flat floor grid quad + under-screen line/glow quad in localSpace (even when
+// headLocked != 0, transforming screenPose through headWorldPose so the floor stays world-fixed).
+// Returns 1 if contact geometry updated (first call or screen moved >= 1 cm), 0 if cached reused.
+int screenComputeGroundQuads(ScreenGroundCache* cache,
+                             XrPosef screenPose, int headLocked, XrPosef headWorldPose,
+                             float screenWidth, float screenHeight,
+                             float screenRadius, int screenCurved,
+                             Vec3 viewerWorldPos, float floorY,
+                             ScreenGroundQuads* out);
 
 // ---- Pure local-playback input state machine ----
 

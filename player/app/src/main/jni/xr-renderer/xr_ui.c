@@ -591,8 +591,12 @@ float cogSliderValue(XrCtx* ctx, int face, int slider) {
         t = (p.y - COG_HEIGHT_MIN) / (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
     }
     else if (slider == COG_SLIDER_TILT) {
-        // Level sits at the middle of the track
-        t = (screenPitch(ctx) + COG_TILT_MAX) / (2.0f * COG_TILT_MAX);
+        // Level (or zero offset when G2 auto-facing is active) sits at the middle of the track
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        float tilt = screenCogReadTiltRad(ctx->screenPose, screenPlacementOrigin(),
+                                          faceActive, COG_TILT_MAX);
+        t = (tilt + COG_TILT_MAX) / (2.0f * COG_TILT_MAX);
     }
     else if (slider == COG_SLIDER_ROTATE) {
         // Reversed against the others: the right hand end turns the picture
@@ -719,13 +723,25 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
             ctx->screenPose.position.z = headRef.z - wanted;
         }
         // Preserve angular width and keep R = D / c consistent across distance changes
-        screenPlacementForFov(fovDeg, wanted, curve, ctx->cylinderSupported,
-                              &ctx->screenWidth, &ctx->screenRadius);
+        if (ctx->localMedia) {
+            screenPlacementForLocal(fovDeg, wanted, curve, ctx->cylinderSupported,
+                                    &ctx->screenWidth, &ctx->screenRadius);
+        }
+        else {
+            screenPlacementForFov(fovDeg, wanted, curve, ctx->cylinderSupported,
+                                  &ctx->screenWidth, &ctx->screenRadius);
+        }
     }
     else if (slider == COG_SLIDER_HEIGHT) {
         // Straight up and down, so raising the screen does not also bring it
-        // nearer the way an arc about the viewer would
-        ctx->screenPose.position.y = COG_HEIGHT_MIN + t * (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
+        // nearer the way an arc about the viewer would. When G2 auto-facing is active
+        // in local playback, re-tilt to face the canonical placement origin preserving
+        // both cog Tilt offset and Rotate roll (A1).
+        float newY = COG_HEIGHT_MIN + t * (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        screenCogApplyHeightY(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+                              newY, &ctx->screenTiltOffset);
     }
     else if (slider == COG_SLIDER_TILT) {
         float target = -COG_TILT_MAX + t * (2.0f * COG_TILT_MAX);
@@ -737,13 +753,11 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         // axis, which stops being horizontal once the picture has been rolled
         // and would swing it round instead of tipping it. Identical result on
         // a level screen, and it lands on the target in one step.
-        Vec3 back = { 0.0f, 0.0f, 1.0f };
-        Vec3 fwd = quatRotate(ctx->screenPose.orientation, back);
-        float yaw = atan2f(fwd.x, fwd.z);
-        float roll = screenRoll(ctx);
-        // Position untouched, so it tilts about its own centre rather than
-        // swinging around the viewer
-        ctx->screenPose.orientation = screenOrient(yaw, target, roll);
+        // A1: When G2 auto-facing is active in local playback, Tilt is an offset on autoPitch.
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        screenCogApplyTiltRad(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+                              target, &ctx->screenTiltOffset);
     }
     else if (slider == COG_SLIDER_ROTATE) {
         // Dragging right turns the picture clockwise as the viewer sees it,
@@ -772,18 +786,39 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         float fovDeg = screenFovFromPlacement(ctx->screenWidth, d, ctx->screenRadius, wasCurved);
         float newCurve = screenQuantizeCurve(t);
         ctx->panelCurve = newCurve;
-        screenPlacementForFov(fovDeg, d, newCurve, ctx->cylinderSupported,
-                              &ctx->screenWidth, &ctx->screenRadius);
+        if (ctx->localMedia) {
+            screenPlacementForLocal(fovDeg, d, newCurve, ctx->cylinderSupported,
+                                    &ctx->screenWidth, &ctx->screenRadius);
+        }
+        else {
+            screenPlacementForFov(fovDeg, d, newCurve, ctx->cylinderSupported,
+                                  &ctx->screenWidth, &ctx->screenRadius);
+        }
     }
     else if (slider == COG_SLIDER_SIZE) {
-        // Unified angular FOV clamp [30, 90] deg + R = D / c so curved screens
-        // never wrap past 90 deg and agree with trigger+stick adjust
+        // R1/R4: PC streaming stays strictly 30..90 deg / <= 16 m (identical to main).
+        // Local playback keeps the 30..90 deg track and starts relatively from the real FOV
+        // without jumping when a distance push left the screen outside 30..90 deg.
         Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         float d = screenDistanceFrom(ctx->screenPose, headRef);
-        float fovDeg = SCREEN_FOV_MIN_DEG + t * (SCREEN_FOV_MAX_DEG - SCREEN_FOV_MIN_DEG);
         float curve = effectiveCurvature(ctx);
-        screenPlacementForFov(fovDeg, d, curve, ctx->cylinderSupported,
-                              &ctx->screenWidth, &ctx->screenRadius);
+        if (ctx->localMedia) {
+            float fovDeg;
+            if (ctx->cogDragSizeActive) {
+                fovDeg = screenSizeSliderTargetFov(ctx->cogDragStartFov, ctx->cogDragStartT, t, 1);
+            }
+            else {
+                fovDeg = SCREEN_FOV_MIN_DEG + t * (SCREEN_FOV_MAX_DEG - SCREEN_FOV_MIN_DEG);
+            }
+            screenPlacementForLocal(fovDeg, d, curve, ctx->cylinderSupported,
+                                    &ctx->screenWidth, &ctx->screenRadius);
+        }
+        else {
+            float fovDeg = SCREEN_STREAM_FOV_MIN_DEG
+                    + t * (SCREEN_STREAM_FOV_MAX_DEG - SCREEN_STREAM_FOV_MIN_DEG);
+            screenPlacementForFov(fovDeg, d, curve, ctx->cylinderSupported,
+                                  &ctx->screenWidth, &ctx->screenRadius);
+        }
     }
 }
 
@@ -1079,6 +1114,7 @@ void cogDragEnded(XrCtx* ctx, float* out) {
     ctx->cogDragHand = -1;
     ctx->cogDragFace = -1;
     ctx->cogDragByGaze = 0;
+    ctx->cogDragSizeActive = 0;
 
     if (slider < 0) {
         return;
@@ -1166,6 +1202,24 @@ void cogStepTrack(XrCtx* ctx, int face, int row, int dir, float* out) {
         return;
     }
     float before = cogSliderValue(ctx, face, row);
+    if (ctx->localMedia && face == COG_TAB_SCREEN && row == COG_SLIDER_SIZE) {
+        Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        float d = screenDistanceFrom(ctx->screenPose, headRef);
+        float curve = effectiveCurvature(ctx);
+        int curved = curve > SCREEN_CURVE_EPS && ctx->cylinderSupported;
+        float curFov = screenFovFromPlacement(ctx->screenWidth, d, ctx->screenRadius, curved);
+        if (curFov < SCREEN_FOV_MIN_DEG - 0.05f || curFov > SCREEN_FOV_MAX_DEG + 0.05f) {
+            float stepDeg = (SCREEN_FOV_MAX_DEG - SCREEN_FOV_MIN_DEG) / (float)steps;
+            float nextFov = screenClampLocalSizeTarget(curFov, curFov + (float)dir * stepDeg);
+            screenPlacementForLocal(nextFov, d, curve, ctx->cylinderSupported,
+                                    &ctx->screenWidth, &ctx->screenRadius);
+            ctx->cogDragSlider = row;
+            ctx->cogDragFace = face;
+            ctx->cogDragHand = -1;
+            cogDragEnded(ctx, out);
+            return;
+        }
+    }
     int step = cogStepIndex(before, steps, dir);
     cogApplySlider(ctx, face, row, cogRunU((float)step / (float)steps));
     float after = cogSliderValue(ctx, face, row);

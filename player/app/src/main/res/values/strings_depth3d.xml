@@ -702,7 +702,11 @@
     <string name="vr_palette_row_subtitle">字幕</string>
     <string name="vr_palette_row_audio">音轨</string>
     <string name="vr_palette_row_sub_scale">缩放</string>
-    <string name="vr_palette_row_sub_pos">位置</string>
+    <string name="vr_palette_row_sub_pos">字幕位置</string>
+    <string name="vr_palette_row_sub_height">画面内高度</string>
+    <string name="vr_palette_sub_pos_below">屏幕下方</string>
+    <string name="vr_palette_sub_pos_inside">画面内</string>
+    <string name="vr_palette_sub_depth_below">贴屏（无额外出屏）</string>
     <string name="vr_palette_subtitle_off">关闭</string>
     <string name="vr_palette_subtitle_none">这部片子没有字幕</string>
     <string name="vr_palette_audio_single">只有一条音轨</string>
@@ -769,6 +773,7 @@
 
     <!-- G3: VR Subtitle Rendering (Palette Page 2, failure/unsupported, 2D Settings §3.8) -->
     <string name="vr_palette_sub_more">更多：背景 · 偏移 · 深度</string>
+    <string name="vr_palette_sub_more_inside">更多：背景 · 偏移 · 高度</string>
     <string name="vr_palette_row_sub_bg">背景</string>
     <string name="vr_palette_row_sub_offset">偏移</string>
     <string name="vr_palette_row_sub_depth">深度</string>
@@ -793,8 +798,10 @@
     <string name="settings_sub_lang_en">英语</string>
     <string name="settings_sub_lang_ja">日语</string>
     <string name="settings_sub_lang_off">关闭</string>
-    <string name="settings_sub_pos_title">字幕位置</string>
-    <string name="settings_sub_pos_sub">距离画面底边的视角高度，可随时在调色板里微调</string>
+    <string name="settings_sub_pos_mode_title">字幕位置</string>
+    <string name="settings_sub_pos_mode_sub">默认位于屏幕正下方，不遮挡画面；也可切回画面内</string>
+    <string name="settings_sub_pos_title">画面内高度</string>
+    <string name="settings_sub_pos_sub">画面内模式下距离底边的视角高度</string>
     <string name="settings_sub_bg_title">字幕背景</string>
     <string name="settings_sub_bg_sub">默认描边无底不挡画面；也可开启半透明底增强可读性</string>
     <string name="settings_sub_curve_title">字幕曲度</string>
@@ -807,6 +814,7 @@
     <string name="vr_palette_dm_pos_cross">跨屏</string>
     <string name="vr_palette_dm_pos_above">上方</string>
     <string name="vr_palette_dm_pos_below">下方</string>
+    <string name="vr_palette_dm_pos_surround">环绕</string>
     <string name="vr_palette_dm_pos_inside">屏内</string>
     <string name="vr_palette_danmaku_more_zone">更多：弹幕区 · 字号 · 屏蔽</string>
     <string name="vr_palette_danmaku_more_look">字号 · 速度</string>
@@ -817,13 +825,16 @@
     <string name="vr_palette_dm_rows_fmt">%1$d 行</string>
     <string name="vr_palette_dm_gap_overlap_fmt">压住 %1$s°</string>
     <string name="vr_palette_dm_width_inside_disabled">屏内时和屏幕一样宽</string>
+    <string name="vr_palette_dm_width_surround_disabled">环绕固定 150° 水平视角</string>
+    <string name="vr_palette_dm_gap_surround_disabled">环绕自动位于画面下方</string>
     <string name="vr_palette_dm_depth_cross_hint">在画面前面 · 去 3D 页调</string>
     <string name="vr_palette_dm_depth_inside_hint">屏内最多浮 10%%</string>
     <string name="vr_palette_dm_unsupported_banner">这个片源没有弹幕 · 下面的设置对所有片子生效</string>
     <string name="vr_palette_dm_clamp_no_cyl">不支持曲面</string>
     <string name="vr_palette_dm_clamp_room">影院墙宽限制</string>
     <string name="vr_palette_dm_clamp_screen_big">屏幕太大</string>
-    <string name="vr_palette_dm_below_fallback_banner">屏幕太大，下方放不下，暂时放在上方</string>
+    <string name="vr_palette_dm_below_fallback_banner">下方空间不足，暂时放在上方</string>
+    <string name="vr_palette_dm_above_fallback_banner">上方空间不足，暂时放在下方</string>
     <string name="vr_palette_sub_depth_decoupled">贴着画面 · 自动避开前景 +0.10°</string>
 
     <string name="vr_toast_float_readout">漂浮感 %1$d%% · 中层 %2$s m · 画面 %3$s m</string>
@@ -861,7 +872,7 @@
     <string name="settings_depth_layer_title">弹幕景深层次</string>
     <string name="settings_depth_layer_sub">滚动弹幕分到远中近三层，增强穿屏立体层次感</string>
     <string name="settings_danmaku_pos_title">弹幕位置</string>
-    <string name="settings_danmaku_pos_sub">默认跨屏从画面外飞过；也可放到画面上方、下方或退回屏内</string>
+    <string name="settings_danmaku_pos_sub">默认在画面上方，不遮挡画面；也可放到下方、跨屏或屏内</string>
     <string name="settings_danmaku_width_title">弹幕区宽度</string>
     <string name="settings_danmaku_width_sub">左右超出画面的跨屏总宽度（相对当前屏幕视角）</string>
     <string name="settings_danmaku_gap_title">离画面距离</string>
@@ -882,23 +893,27 @@
     <string name="settings_debug_lift_inside_title">调试：放开屏内漂浮上限</string>
     <string name="settings_debug_lift_inside_sub">仅 Debug 构建可见：取消屏内 10%% 漂浮上限用于对比边缘窗口违和感</string>
 
-    <!-- G5b: Raise-to-show hand palette & near-ray interaction (§6.3) -->
-    <string name="settings_palette_raise_title">抬手显示调色板</string>
-    <string name="settings_palette_raise_sub">抬起手柄并将正面转向自己时自动显示；播放中长按 ≡ 可随时开关</string>
+    <!-- Hand-mounted palette & near-ray interaction (F1) -->
     <string name="settings_palette_debug_poke_title">调试：手柄戳调色板</string>
     <string name="settings_palette_debug_poke_sub">仅 Debug 构建可见：开启后可用另一只手柄前端轻触调色板测试近距离操作</string>
     <string name="settings_palette_debug_hand_raise_title">调试：手势抬掌显示调色板</string>
-    <string name="settings_palette_debug_hand_raise_sub">仅 Debug 构建可见：手势追踪下默认钉在空中由「调整」打开；开启后测试抬手心自动显示</string>
+    <string name="settings_palette_debug_hand_raise_sub">仅 Debug 构建可见：手势追踪下默认钉在空中；开启后测试抬手心自动显示</string>
     <string name="settings_palette_debug_hand_poke_title">调试：手势食指戳调色板</string>
     <string name="settings_palette_debug_hand_poke_sub">仅 Debug 构建可见：手势追踪下默认使用捏合射线；开启后测试正面接近食指直接戳击</string>
-    <string name="vr_toast_raise_off">抬手显示 已关 · 长按 ≡ 打开</string>
-    <string name="vr_toast_raise_on">抬手显示 已开</string>
+    <string name="vr_toast_raise_off">调整盘已隐藏 · 长按 ≡ 恢复</string>
+    <string name="vr_toast_raise_on">调整盘已显示</string>
+    <string name="vr_toast_palette_untracked_left">左手柄未追踪，请将手柄移入视野</string>
+    <string name="vr_toast_palette_untracked_right">右手柄未追踪，请将手柄移入视野</string>
     <string name="vr_toast_left_hand_discovery">射线可以换到左手：设置 › 手柄与手势</string>
     <string name="vr_toast_right_hand_discovery">射线可以换到右手：设置 › 手柄与手势</string>
-    <string name="vr_hint_raise_intro_left">抬起左手，看看手柄</string>
-    <string name="vr_hint_raise_intro_right">抬起右手，看看手柄</string>
-    <string name="vr_hint_raise_controls">放下手就收起 · 按 ≡ 可以钉在空中</string>
-    <string name="vr_hint_bar_try_raise_left">下次抬起左手就能看到</string>
-    <string name="vr_hint_bar_try_raise_right">下次抬起右手就能看到</string>
-    <string name="vr_hint_hand_tired_pin">手酸了可以按 ≡ 钉在空中</string>
+
+    <!-- G1: Controller-attached stick badge while adjusting screen -->
+    <string name="vr_badge_push_far">推远</string>
+    <string name="vr_badge_pull_near">推近</string>
+    <string name="vr_badge_shrink">缩小</string>
+    <string name="vr_badge_enlarge">放大</string>
+
+    <!-- G2: Screen tilts to face viewer -->
+    <string name="settings_screen_face_viewer_title">屏幕朝向我</string>
+    <string name="settings_screen_face_viewer_sub">上下拖动屏幕时自动俯仰对准视线；关闭后始终保持竖直</string>
 </resources>

@@ -314,6 +314,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         sourceFormat: StereoSourceFormat,
         cylinderSupported: Boolean = true,
         roomOn: Boolean = false,
+        screenCenterElevDeg: Float = 0.0f,
     ) {
         post {
             rasterizer.setScreenFovDeg(fovDeg)
@@ -326,6 +327,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 contentPhiDeg = latestContentPhiDeg,
                 cylinderSupported = cylinderSupported,
                 roomOn = roomOn,
+                screenCenterElevDeg = screenCenterElevDeg,
             )
             rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
             tickOnWorker(forcePush = false)

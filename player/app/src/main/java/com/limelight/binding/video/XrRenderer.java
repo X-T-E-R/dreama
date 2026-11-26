@@ -244,6 +244,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private boolean screenAdjustActive;
     private float lastReportedContentPhi = -1.0f;
     private float lastReportedTransportYieldV = -1.0f;
+    private float lastReportedScreenCenterElev = Float.NaN;
     private boolean lastDmZoneActive;
     private boolean lastDmZoneHover;
     private int lastDmZoneAxis = DMZONE_AXIS_NONE;
@@ -253,6 +254,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private String lastDmZoneReadoutKey;
     private volatile int lastDanmakuArea = 1;
     private final ScreenReadout.ReadoutCache screenReadoutCache = new ScreenReadout.ReadoutCache();
+    private com.limelight.local.StickBadgeRenderer stickBadgeRenderer;
     private String[] screenPresetLabels;
     private String screenInchUnit;
     // The marks on the display tab's cells, drawn on the frame loop when one
@@ -369,9 +371,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                       boolean dimFallback, float hoverX, float hoverY,
                                       int clickState, int rowStep, boolean rowReset,
                                       int tabStep, int pageStep) { }
-        default void onVrPaletteRaiseToggled(boolean enabled) { }
-        default void onVrPaletteShownByRaise() { }
+        default void onVrPaletteRaiseToggled(boolean enabled, boolean showToast) { }
+        default void onVrPaletteUntrackedToast() { }
         default void onVrPaletteLeftHandHint() { }
+        default void onVrScreenCenterElevChanged(float elevDeg) { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
@@ -557,7 +560,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                           float curvature, boolean headLocked,
                                           boolean pointerEnabled, boolean gazeEnabled,
                                           boolean pointerSleep, float[] out);
-    private native void nativeSetScreenPose(long ctx, float[] pose);
+    private native void nativeSetScreenPose(long ctx, float[] pose, boolean hasExplicitPitch);
     // The room's assets name the picker cell they belong to, which the native
     // side turns into its own room style
     private native void nativeUploadRoomModel(long ctx, ByteBuffer mesh, int length, int cell);
@@ -603,6 +606,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native void nativeSetHandHint(long ctx, boolean wanted);
     // Whether holding trigger+stick enters screen adjustment in local playback (§3.8)
     private native void nativeSetTriggerScreenAdjust(long ctx, boolean enabled);
+    // G2: Whether screen tilts in pitch+yaw to face viewer (default true; false = vertical)
+    private native void nativeSetScreenFaceViewer(long ctx, boolean enabled);
+    // G1: Upload 256x256 RGBA stick badge pixels (local playback only, lazy swapchain)
+    private native void nativeUploadStickBadge(long ctx, ByteBuffer pixels);
     private native void nativeUploadStereoButton(long ctx, ByteBuffer off, ByteBuffer on);
     private native void nativeUploadRayButton(long ctx, ByteBuffer off, ByteBuffer on);
     private native void nativeUploadAimButton(long ctx, ByteBuffer off, ByteBuffer on);
@@ -680,7 +687,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native void nativeSetSubtitleState(long ctx, boolean visible, int cueId,
                                                float posDeg, int curveMode, float customCurvePct,
                                                boolean floatAuto, int floatAutoOffset,
-                                               int floatFixedSteps, boolean animateDepth);
+                                               int floatFixedSteps, boolean animateDepth,
+                                               int posMode, boolean trackActive,
+                                               float contentHeightFrac, float reserveHeightFrac,
+                                               boolean authoredTop);
 
     private final TransportBufferQueue transportQueue =
             new TransportBufferQueue(TRANSPORT_WIDTH * TRANSPORT_HEIGHT * 4);
@@ -826,11 +836,38 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                  int curveMode, float customCurvePct,
                                  boolean floatAuto, int floatAutoOffset,
                                  int floatFixedSteps, boolean animateDepth) {
+        setSubtitleState(visible, cueId, posDeg, curveMode, customCurvePct,
+                floatAuto, floatAutoOffset, floatFixedSteps, animateDepth,
+                SUBTITLE_POS_BELOW, visible, 0.38f, visible ? 0.38f : 0.0f, false);
+    }
+
+    /** Updates subtitle visibility, placement mode (BELOW/INSIDE), content height fraction, and depth. */
+    public void setSubtitleState(boolean visible, int cueId, float posDeg,
+                                 int curveMode, float customCurvePct,
+                                 boolean floatAuto, int floatAutoOffset,
+                                 int floatFixedSteps, boolean animateDepth,
+                                 int posMode, boolean trackActive,
+                                 float contentHeightFrac, boolean authoredTop) {
+        setSubtitleState(visible, cueId, posDeg, curveMode, customCurvePct,
+                floatAuto, floatAutoOffset, floatFixedSteps, animateDepth,
+                posMode, trackActive, contentHeightFrac,
+                trackActive ? contentHeightFrac : 0.0f, authoredTop);
+    }
+
+    /** Updates subtitle visibility, placement mode (BELOW/INSIDE), content & stable reserve height fracs, and depth. */
+    public void setSubtitleState(boolean visible, int cueId, float posDeg,
+                                 int curveMode, float customCurvePct,
+                                 boolean floatAuto, int floatAutoOffset,
+                                 int floatFixedSteps, boolean animateDepth,
+                                 int posMode, boolean trackActive,
+                                 float contentHeightFrac, float reserveHeightFrac,
+                                 boolean authoredTop) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetSubtitleState(nativeCtx, visible, cueId, posDeg,
                         curveMode, customCurvePct, floatAuto, floatAutoOffset,
-                        floatFixedSteps, animateDepth);
+                        floatFixedSteps, animateDepth, posMode, trackActive,
+                        contentHeightFrac, reserveHeightFrac, authoredTop);
             }
         }
     }
@@ -951,9 +988,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
             }
             if (prefConfig != null) {
-                prefConfig.vrDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
+                prefConfig.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
                         Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
-                prefConfig.vrScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
+                prefConfig.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
                         Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
                                 Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
             }
@@ -1182,6 +1219,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         DepthPresets.values(depthSpec.defaultSeparation));
                 nativeSetPicture(nativeCtx, prefs.vrPicture);
                 nativeSetDepthRate(nativeCtx, prefs.vrDepthRate);
+                nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
                 restoreScreenPose();
                 startEnvironment(prefs);
                 // A few milliseconds here, and the first frame has it
@@ -1623,8 +1661,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
     // True where the runtime ended the loop, false where a stop asked for here did
     private boolean runFrameLoop(PreferenceConfiguration prefs) {
-        float distance = prefs.vrDistance / 10.0f;
-        float quadWidth = prefs.vrScreenSize / 10.0f;
+        float distance;
+        float quadWidth;
+        if (localMedia) {
+            distance = prefs.vrLocalDistance / 10.0f;
+            quadWidth = prefs.vrLocalScreenSize / 10.0f;
+        } else {
+            int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
+                    prefs.vrDistance, prefs.vrScreenSize);
+            distance = streamDims[0] / 10.0f;
+            quadWidth = streamDims[1] / 10.0f;
+        }
         float curvature = prefs.vrCurvature / 100.0f;
         // Stored as tenths of a percent of frame width
         float separation = prefs.vrStereoSeparation / 1000.0f;
@@ -1702,6 +1749,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             updateCogClock();
             updateKeyboardSheet();
             updateToast();
+            updateStickBadge();
             updateClickSound(prefs);
 
             // Switched off, the warp draws flat and the model is left idle.
@@ -1979,6 +2027,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         };
         screenInchUnit = prefsContext.getString(R.string.vr_screen_unit_inch);
         screenReadoutCache.reset();
+        if (localMedia) {
+            stickBadgeRenderer = new com.limelight.local.StickBadgeRenderer(
+                    prefsContext.getString(R.string.vr_badge_push_far),
+                    prefsContext.getString(R.string.vr_badge_pull_near),
+                    prefsContext.getString(R.string.vr_badge_shrink),
+                    prefsContext.getString(R.string.vr_badge_enlarge));
+        } else {
+            stickBadgeRenderer = null;
+        }
         screenAdjustActive = false;
         lastReportedContentPhi = -1.0f;
         lastReportedTransportYieldV = -1.0f;
@@ -2003,6 +2060,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         nativeSetGamepad(nativeCtx, prefs.vrGamepadToggle, prefs.deadzonePercentage);
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
+        nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
         nativeSetPaletteOptions(nativeCtx, prefs.vrPaletteRaiseToShow,
                 BuildConfig.DEBUG && prefs.vrPaletteDebugPoke,
@@ -2332,14 +2390,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         inputState[IN_PALETTE_ROW_RESET] != 0.0f,
                         (int)inputState[IN_PALETTE_TAB_STEP],
                         (int)inputState[IN_PALETTE_PAGE_STEP]);
-                if (inputState[IN_PALETTE_RAISE_TOGGLED] != 0.0f) {
-                    inputListener.onVrPaletteRaiseToggled(inputState[IN_PALETTE_RAISE_ENABLED] != 0.0f);
+                int raiseToggled = (int)inputState[IN_PALETTE_RAISE_TOGGLED];
+                if (raiseToggled != 0) {
+                    inputListener.onVrPaletteRaiseToggled(
+                            inputState[IN_PALETTE_RAISE_ENABLED] != 0.0f, raiseToggled == 1);
                 }
-                if (inputState[IN_PALETTE_SHOWN_BY_RAISE] != 0.0f) {
-                    inputListener.onVrPaletteShownByRaise();
+                if (inputState[IN_PALETTE_UNTRACKED_TOAST] != 0.0f) {
+                    inputListener.onVrPaletteUntrackedToast();
                 }
                 if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
                     inputListener.onVrPaletteLeftHandHint();
+                }
+                float screenElev = inputState[IN_SCREEN_CENTER_ELEV_TENTHS] / 10.0f;
+                if (Float.isNaN(lastReportedScreenCenterElev)
+                        || Math.abs(screenElev - lastReportedScreenCenterElev) >= 0.1f) {
+                    lastReportedScreenCenterElev = screenElev;
+                    inputListener.onVrScreenCenterElevChanged(screenElev);
                 }
                 float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
                 if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {
@@ -2416,14 +2482,27 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 && !EnvironmentIds.isRoomCell(environmentChoice)) {
             float fovDeg = inputState[IN_ADJUST_FOV_TENTHS] / 10.0f;
             float distM = inputState[IN_ADJUST_DIST_CM] / 100.0f;
-            PreferenceConfiguration.saveGlobalScreenDimensions(
-                    PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
-            if (prefConfig != null) {
-                prefConfig.vrDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
-                        Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
-                prefConfig.vrScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
-                        Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
-                                Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
+            if (localMedia) {
+                // R1: Write local adjust dimensions to dedicated local keys so PC streaming stays isolated.
+                PreferenceConfiguration.saveLocalScreenDimensions(
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
+                if (prefConfig != null) {
+                    prefConfig.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
+                            Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
+                    prefConfig.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
+                            Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
+                                    Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
+                }
+            } else {
+                PreferenceConfiguration.saveGlobalScreenDimensions(
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
+                if (prefConfig != null) {
+                    int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
+                            Math.round(distM * 10.0f),
+                            Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f));
+                    prefConfig.vrDistance = streamDims[0];
+                    prefConfig.vrScreenSize = streamDims[1];
+                }
             }
             if (inputListener != null && localMedia) {
                 inputListener.onVrScreenDimensionsSaved(fovDeg, distM);
@@ -2834,6 +2913,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         click.release();
     }
 
+    // G1: Draws & uploads the 256x256 controller stick badge strictly on local playback
+    // and only when quantized stick deflection or limit mask changes (zero render-thread allocs).
+    private void updateStickBadge() {
+        if (!localMedia || stickBadgeRenderer == null
+                || inputState[IN_STICK_BADGE_VISIBLE] == 0.0f) {
+            return;
+        }
+        ByteBuffer sheet = stickBadgeRenderer.drawIfChanged(
+                inputState[IN_STICK_BADGE_STICK_X],
+                inputState[IN_STICK_BADGE_STICK_Y],
+                (int)inputState[IN_STICK_BADGE_LIMITS]);
+        if (sheet != null) {
+            nativeUploadStickBadge(nativeCtx, sheet);
+        }
+    }
+
     // Queues the notices raised on this side since the last frame, then draws
     // whichever notice the frame says has just gone up and hands it straight
     // up, since this is the thread with the GL context
@@ -2881,7 +2976,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             int minWTenths = (int)inputState[IN_DMZONE_MIN_WIDTH_TENTHS];
             int maxWTenths = (int)inputState[IN_DMZONE_MAX_WIDTH_TENTHS];
             float fallbackFov = prefConfig != null ? ScreenReadout.fovDegFromFlatWidth(
-                    prefConfig.vrScreenSize / 10.0f, prefConfig.vrDistance / 10.0f) : 50.0f;
+                    prefConfig.vrLocalScreenSize / 10.0f, prefConfig.vrLocalDistance / 10.0f) : 50.0f;
             // S5: Use drawn width and effective min/max exported directly from native lastLayout.
             float effW = effWTenths > 0 ? (effWTenths / 10.0f) : (fallbackFov + 2.0f * (ovhTenths / 10.0f));
             float minW = minWTenths > 0 ? (minWTenths / 10.0f) : (fallbackFov + 8.0f);
@@ -3245,50 +3340,66 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 + (setting == SETTING_ROOM_GLOW ? String.valueOf(value != 0) : value) + " saved");
     }
 
+    /**
+     * R8: Serializes a 10-float screen pose plus an explicit pitch flag token (11th field: 1/0)
+     * so restore distinguishes deliberate savedPitch == 0 from legacy vertical poses.
+     */
+    static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch) {
+        return ScreenReadout.formatSavedPose(src, offset, hasExplicitPitch);
+    }
+
+    /**
+     * R8: Parses a serialized screen pose (legacy 9/10-field strings yield hasExplicitPitch = false;
+     * 11-field strings decode the explicit pitch flag).
+     */
+    static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch) {
+        return ScreenReadout.parseSavedPose(saved, outPose, outHasExplicitPitch);
+    }
+
     // Written once when a grab ends, so the screen is where it was left next
     // time. Cleared by the reset in settings.
+    // R1: Local playback and PC streaming use separate pose keys so wide local poses never
+    // contaminate PC streaming.
     private void saveScreenPose() {
         if (prefsContext == null) {
             return;
         }
 
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < POSE_VALUES; i++) {
-            if (i > 0) {
-                sb.append(',');
-            }
-            sb.append(inputState[IN_POSE + i]);
-        }
+        boolean hasExplicitPitch = localMedia && prefConfig != null && prefConfig.vrScreenFaceViewer
+                && !EnvironmentIds.isRoomCell(environmentChoice);
+        String encoded = formatSavedPose(inputState, IN_POSE, hasExplicitPitch);
+        String key = localMedia
+                ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
+                : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
 
         PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
-                .putString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, sb.toString())
+                .putString(key, encoded)
                 .apply();
     }
 
     private void restoreScreenPose() {
-        String saved = PreferenceManager.getDefaultSharedPreferences(prefsContext)
-                .getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
+        android.content.SharedPreferences prefs =
+                PreferenceManager.getDefaultSharedPreferences(prefsContext);
+        String saved;
+        if (localMedia) {
+            saved = prefs.getString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, null);
+            if (saved == null) {
+                saved = prefs.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
+            }
+        } else {
+            saved = prefs.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
+        }
         if (saved == null) {
             return;
         }
 
-        String[] parts = saved.split(",");
-        // Anything saved before the settings panel existed is one value short,
-        // and a missing curvature means nobody has chosen one
-        if (parts.length < POSE_VALUES - 1) {
-            return;
-        }
-
         float[] pose = new float[POSE_VALUES];
-        try {
-            for (int i = 0; i < POSE_VALUES; i++) {
-                pose[i] = i < parts.length ? Float.parseFloat(parts[i]) : -1.0f;
-            }
-        } catch (NumberFormatException e) {
+        boolean[] hasExplicitPitch = new boolean[1];
+        if (!parseSavedPose(saved, pose, hasExplicitPitch)) {
             return;
         }
 
-        nativeSetScreenPose(nativeCtx, pose);
+        nativeSetScreenPose(nativeCtx, pose, hasExplicitPitch[0]);
     }
 
     /**

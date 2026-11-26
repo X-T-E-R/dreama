@@ -350,13 +350,26 @@
 #define IN_DMZONE_MIN_WIDTH_TENTHS (IN_DMZONE_EFF_WIDTH_TENTHS + 1)
 #define IN_DMZONE_MAX_WIDTH_TENTHS (IN_DMZONE_MIN_WIDTH_TENTHS + 1)
 #define IN_TRANSPORT_YIELD_V (IN_DMZONE_MAX_WIDTH_TENTHS + 1)
-// depth3d G5b: raise-to-show hand palette, near ray, ≡ long-press toggle & left-hand discovery
+// depth3d G5b / F1: always-on hand palette, ≡ long-press hide/show, untracked toast & screen elevation
 #define IN_PALETTE_RAISE_ENABLED (IN_TRANSPORT_YIELD_V + 1)
 #define IN_PALETTE_RAISE_TOGGLED (IN_PALETTE_RAISE_ENABLED + 1)
 #define IN_PALETTE_SHOWN_BY_RAISE (IN_PALETTE_RAISE_TOGGLED + 1)
 #define IN_PALETTE_LEFT_HAND_HINT (IN_PALETTE_SHOWN_BY_RAISE + 1)
 #define IN_PALETTE_NEAR_RAY (IN_PALETTE_LEFT_HAND_HINT + 1)
-#define IN_SLOTS    (IN_PALETTE_NEAR_RAY + 1)
+#define IN_PALETTE_UNTRACKED_TOAST (IN_PALETTE_NEAR_RAY + 1)
+#define IN_SCREEN_CENTER_ELEV_TENTHS (IN_PALETTE_UNTRACKED_TOAST + 1)
+// G1: Controller-attached stick badge state during screen adjust (local playback only)
+#define IN_STICK_BADGE_VISIBLE (IN_SCREEN_CENTER_ELEV_TENTHS + 1)
+#define IN_STICK_BADGE_STICK_X (IN_STICK_BADGE_VISIBLE + 1)
+#define IN_STICK_BADGE_STICK_Y (IN_STICK_BADGE_STICK_X + 1)
+#define IN_STICK_BADGE_LIMITS (IN_STICK_BADGE_STICK_Y + 1)
+#define IN_SLOTS    (IN_STICK_BADGE_LIMITS + 1)
+
+#define STICK_BADGE_TEX_SIZE 256
+#define STICK_BADGE_LIMIT_FAR 1
+#define STICK_BADGE_LIMIT_NEAR 2
+#define STICK_BADGE_LIMIT_SHRINK 4
+#define STICK_BADGE_LIMIT_ENLARGE 8
 
 #define STEREO_UNAVAIL_DEPTH     1
 #define STEREO_UNAVAIL_SWAPCHAIN 2
@@ -857,11 +870,12 @@
 #define DANMAKU_MODE_TOP             1
 #define DANMAKU_MODE_BOTTOM          2
 
-// G5a danmaku zone positions, off-picture backing, adjusting outline & clamp flags (§6.13)
+// G5a + surround danmaku zone positions, off-picture backing, adjusting outline & clamp flags (§6.13)
 #define DANMAKU_POS_CROSS            0
 #define DANMAKU_POS_ABOVE            1
 #define DANMAKU_POS_BELOW            2
 #define DANMAKU_POS_INSIDE           3
+#define DANMAKU_POS_SURROUND         4
 
 #define DANMAKU_BACKING_AUTO         0
 #define DANMAKU_BACKING_OFF          1
@@ -880,10 +894,13 @@
 #define DANMAKU_CLAMP_FALLBACK_ABOVE 16
 #define DANMAKU_CLAMP_NO_CYL         32
 #define DANMAKU_CLAMP_ROOM_WIDTH     64
+#define DANMAKU_CLAMP_FALLBACK_BELOW 128
 
 // depth3d G3: single-layer static subtitle surface (§6.11)
 #define SUBTITLE_TEX_W               1440
 #define SUBTITLE_TEX_H               400
+#define SUBTITLE_POS_BELOW           0
+#define SUBTITLE_POS_INSIDE          1
 #define SUBTITLE_MIN_ELEV_DEG        (-16.0f)
 #define SUBTITLE_AVOID_MARGIN_DEG    1.0f
 #define SUBTITLE_AVOID_HYST_DEG      1.0f

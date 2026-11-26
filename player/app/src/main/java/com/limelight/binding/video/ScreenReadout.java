@@ -16,22 +16,41 @@ import static com.limelight.binding.video.XrShared.*;
  */
 public final class ScreenReadout {
 
+    // PC streaming limits — strictly identical to main (never widened by Part C local distance push)
+    public static final float STREAM_FOV_MIN_DEG = 30.0f;
+    public static final float STREAM_FOV_MAX_DEG = 90.0f;
+    public static final float STREAM_DIST_MIN_M = 2.0f;
+    public static final float STREAM_DIST_MAX_M = 8.0f;
+    public static final int STREAM_MIN_SIZE_DM = 8;
+    public static final int STREAM_MAX_SIZE_DM = 160;
+    public static final int STREAM_MIN_DIST_DM = 20;
+    public static final int STREAM_MAX_DIST_DM = 80;
+
     public static final float FOV_MIN_DEG = 30.0f;
     public static final float FOV_MAX_DEG = 90.0f;
+    public static final float DIST_FOV_MIN_DEG = 12.0f;
+    public static final float DIST_FOV_MAX_DEG = 110.0f;
     public static final float FOV_DEFAULT_DEG = 50.0f;
     public static final float[] FOV_DETENTS = { 40.0f, 50.0f, 62.0f, 80.0f };
 
-    public static final float DIST_MIN_M = 2.0f;
-    public static final float DIST_MAX_M = 8.0f;
+    public static final float DIST_MIN_M = 1.2f;
+    public static final float DIST_MAX_M = 12.0f;
     public static final float DIST_DEFAULT_M = 3.0f;
     public static final float[] DIST_DETENTS = { 2.0f, 3.0f, 5.0f };
 
-    // Unified global width preference bounds in decimetres:
-    // max 160 dm (16.0 m) = 2 * 8.0 m * tan(45 deg), matching native SCREEN_MAX_WIDTH
-    public static final int MIN_SCREEN_SIZE_DM = 8;
-    public static final int MAX_SCREEN_SIZE_DM = 160;
-    public static final int MIN_SCREEN_DIST_DM = 20;
-    public static final int MAX_SCREEN_DIST_DM = 80;
+    // Local-playback screen width & distance preference bounds in decimetres (C2):
+    // min 3 dm (0.3 m) covers 12..30 deg at 1.2 m (matching native SCREEN_MIN_WIDTH = 0.25 m);
+    // max 360 dm (36.0 m) covers 110 deg flat width at 12.0 m (34.28 m), matching SCREEN_LOCAL_MAX_WIDTH.
+    public static final int MIN_SCREEN_SIZE_DM = 3;
+    public static final int MAX_SCREEN_SIZE_DM = 360;
+    public static final int MIN_SCREEN_DIST_DM = 12;
+    public static final int MAX_SCREEN_DIST_DM = 120;
+
+    // R9: C4 legibility floors on far distance pushes
+    public static final float TRANSPORT_MIN_ANGULAR_H_DEG = 2.2f;
+    public static final float TRANSPORT_MAX_DIST_SCALE = 4.0f;
+    public static final float SUBTITLE_MIN_ANGULAR_FRAC = 0.6f;
+    public static final float SUBTITLE_MAX_DIST_SCALE = 4.0f;
 
     public static final int CURVATURE_STEP = 5;
     public static final float DIAG_WIDTH_RATIO = 0.8716f;
@@ -59,8 +78,100 @@ public final class ScreenReadout {
         return Math.max(FOV_MIN_DEG, Math.min(FOV_MAX_DEG, fovDeg));
     }
 
+    /** C2: Distance-axis angular width clamp [12°..110°], separate from the 30°..90° size axis. */
+    public static float clampDistFov(float fovDeg) {
+        return Math.max(DIST_FOV_MIN_DEG, Math.min(DIST_FOV_MAX_DEG, fovDeg));
+    }
+
     public static float clampDist(float distM) {
         return Math.max(DIST_MIN_M, Math.min(DIST_MAX_M, distM));
+    }
+
+    public static float clampStreamDist(float distM) {
+        return Math.max(STREAM_DIST_MIN_M, Math.min(STREAM_DIST_MAX_M, distM));
+    }
+
+    public static float clampStreamFov(float fovDeg) {
+        return Math.max(STREAM_FOV_MIN_DEG, Math.min(STREAM_FOV_MAX_DEG, fovDeg));
+    }
+
+    /**
+     * R1/R4: Clamps a local size operation strictly to [30..90°] when starting inside [30..90°],
+     * or prevents moving further outside [30..90°] without jumping when starting from an
+     * out-of-range distance-pushed FOV. Matches native screenClampLocalSizeTarget verbatim.
+     */
+    public static float clampLocalSizeTarget(float startFovDeg, float rawTargetFovDeg) {
+        float s = clampDistFov(startFovDeg);
+        float lo = Math.min(FOV_MIN_DEG, s);
+        float hi = Math.max(FOV_MAX_DEG, s);
+        return Math.max(lo, Math.min(hi, rawTargetFovDeg));
+    }
+
+    /**
+     * R4: Computes target FOV for a 30..90° size slider in local playback; when startFovDeg is
+     * outside [30..90°], moves relatively from startFovDeg with zero jump on initial touch.
+     * Matches native screenSizeSliderTargetFov verbatim.
+     */
+    public static float sizeSliderTargetFov(float startFovDeg, float startNorm, float curNorm) {
+        float t = Math.max(0.0f, Math.min(1.0f, curNorm));
+        float s = clampDistFov(startFovDeg);
+        if (s < FOV_MIN_DEG - 0.05f || s > FOV_MAX_DEG + 0.05f) {
+            float dt = t - Math.max(0.0f, Math.min(1.0f, startNorm));
+            float raw = s + dt * (FOV_MAX_DEG - FOV_MIN_DEG);
+            return clampLocalSizeTarget(s, raw);
+        }
+        return FOV_MIN_DEG + t * (FOV_MAX_DEG - FOV_MIN_DEG);
+    }
+
+    /** C4: Reference angular FOV at default 3.0 m distance (invariant across distance pushes). */
+    public static float physicalRefFovDeg(float fovDeg, float distM) {
+        return clampDistFov(fovDegFromFlatWidth(flatWidthMeters(fovDeg, distM), DIST_DEFAULT_M));
+    }
+
+    /**
+     * R9: Physical growth multiplier (>= 1.0) so the transport bar keeps >= 2.2° angular height
+     * on far distance pushes (~6..12 m). Matches native screenTransportScaleForDistance verbatim.
+     */
+    public static float transportScaleForDistance(float screenWidthM, float distM) {
+        if (screenWidthM <= 1e-4f || distM <= 1e-4f) {
+            return 1.0f;
+        }
+        float normalW = screenWidthM * (1.0f - 2.0f * TRANSPORT_MARGIN_FRAC);
+        float normalH = normalW * ((float) TRANSPORT_HEIGHT / (float) TRANSPORT_WIDTH);
+        float minH = (float) (2.0 * distM * Math.tan(Math.toRadians(TRANSPORT_MIN_ANGULAR_H_DEG * 0.5)));
+        if (normalH <= 1e-4f || minH <= normalH) {
+            return 1.0f;
+        }
+        return Math.min(TRANSPORT_MAX_DIST_SCALE, minH / normalH);
+    }
+
+    /**
+     * R9: Physical growth multiplier (>= 1.0) so subtitle text holds >= 0.6x of the user's chosen
+     * angular size on far distance pushes. Matches native screenSubtitlePhysicalScale verbatim.
+     */
+    public static float subtitlePhysicalScale(float curFovDeg, float distM) {
+        if (curFovDeg <= 1e-3f || distM <= 1e-3f) {
+            return 1.0f;
+        }
+        float refFov = physicalRefFovDeg(curFovDeg, distM);
+        if (refFov <= 1e-3f) {
+            return 1.0f;
+        }
+        float ratio = curFovDeg / refFov;
+        if (ratio >= SUBTITLE_MIN_ANGULAR_FRAC) {
+            return 1.0f;
+        }
+        return Math.min(SUBTITLE_MAX_DIST_SCALE, SUBTITLE_MIN_ANGULAR_FRAC / Math.max(1e-3f, ratio));
+    }
+
+    /** Effective angular height of subtitle text seen by the viewer after R9 floor scaling. */
+    public static float subtitleEffectiveAngularDeg(float chosenFontDeg, float curFovDeg, float distM) {
+        float refFov = physicalRefFovDeg(curFovDeg, distM);
+        if (refFov <= 1e-3f) {
+            return chosenFontDeg;
+        }
+        float scale = subtitlePhysicalScale(curFovDeg, distM);
+        return chosenFontDeg * (curFovDeg / refFov) * scale;
     }
 
     public static int clampCurvature(int percent) {
@@ -85,6 +196,100 @@ public final class ScreenReadout {
             return FOV_DEFAULT_DEG;
         }
         return (float)Math.toDegrees(2.0 * Math.atan2(flatWidthM * 0.5, distM));
+    }
+
+    /**
+     * F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
+     * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
+     * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
+     * against either distance [1.2..12.0 m] or angular width [12°..110°] in the movement direction.
+     */
+    public static boolean applyDistanceKeepingPhysicalWidth(
+            float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
+        float fov0 = clampDistFov(curFovDeg);
+        float d0 = clampDist(curDistM);
+        // C2 + A12: Consistent angular-width boundary check matching native xr_screen_ctrl.c
+        if (targetDistM > d0 + 1e-6f && fov0 <= DIST_FOV_MIN_DEG + 1e-4f) {
+            if (outFovAndDist != null && outFovAndDist.length >= 2) {
+                outFovAndDist[0] = DIST_FOV_MIN_DEG;
+                outFovAndDist[1] = d0;
+            }
+            return true;
+        }
+        if (targetDistM < d0 - 1e-6f && fov0 >= DIST_FOV_MAX_DEG - 1e-4f) {
+            if (outFovAndDist != null && outFovAndDist.length >= 2) {
+                outFovAndDist[0] = DIST_FOV_MAX_DEG;
+                outFovAndDist[1] = d0;
+            }
+            return true;
+        }
+        float physW = flatWidthMeters(fov0, d0);
+        float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MAX_DEG * 0.5))));
+        float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MIN_DEG * 0.5))));
+        float lo = Math.max(DIST_MIN_M, minDistForMaxFov);
+        float hi = Math.min(DIST_MAX_M, maxDistForMinFov);
+        if (lo > hi) {
+            lo = d0;
+            hi = d0;
+        }
+        boolean hitLimit = false;
+        float dNew = targetDistM;
+        if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-4f) {
+            dNew = lo;
+            hitLimit = true;
+        } else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-4f) {
+            dNew = hi;
+            hitLimit = true;
+        } else {
+            dNew = Math.max(lo, Math.min(hi, dNew));
+        }
+        float fovNew = clampDistFov(fovDegFromFlatWidth(physW, dNew));
+        if (outFovAndDist != null && outFovAndDist.length >= 2) {
+            outFovAndDist[0] = fovNew;
+            outFovAndDist[1] = dNew;
+        }
+        return hitLimit;
+    }
+
+    /**
+     * R8: Formats a 10-float screen pose with an explicit 11th field encoding whether the saved
+     * orientation carries an intentional pitch (1) vs legacy vertical-only pose (0).
+     */
+    public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 10; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(src[offset + i]);
+        }
+        sb.append(',').append(hasExplicitPitch ? '1' : '0');
+        return sb.toString();
+    }
+
+    /**
+     * R8: Parses a saved pose string (10-field legacy format or 11-field format with explicit pitch
+     * flag) into outPose[0..9] and outHasExplicitPitch[0]. Returns false if malformed.
+     */
+    public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch) {
+        if (saved == null || outPose == null || outPose.length < 10) {
+            return false;
+        }
+        String[] parts = saved.split(",");
+        if (parts.length < 9) {
+            return false;
+        }
+        try {
+            for (int i = 0; i < 9; i++) {
+                outPose[i] = Float.parseFloat(parts[i]);
+            }
+            outPose[9] = parts.length >= 10 ? Float.parseFloat(parts[9]) : -1.0f;
+            boolean explicitPitch = parts.length >= 11 && "1".equals(parts[10].trim());
+            if (outHasExplicitPitch != null && outHasExplicitPitch.length > 0) {
+                outHasExplicitPitch[0] = explicitPitch;
+            }
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     /** Equivalent 16:9 diagonal inches per ux-spec.md §6.12. */
@@ -305,6 +510,8 @@ public final class ScreenReadout {
             posLabel = ctx.getString(R.string.vr_palette_dm_pos_above);
         } else if (effPos == DANMAKU_POS_BELOW) {
             posLabel = ctx.getString(R.string.vr_palette_dm_pos_below);
+        } else if (effPos == DANMAKU_POS_SURROUND) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_surround);
         } else if (effPos == DANMAKU_POS_INSIDE) {
             posLabel = ctx.getString(R.string.vr_palette_dm_pos_inside);
         } else {
@@ -353,14 +560,10 @@ public final class ScreenReadout {
         int displayW = Math.round(effWidthDeg);
         if (axis == DMZONE_AXIS_GAP) {
             float gapDeg = gapTenths / 10.0f;
-            float minG = effPos == DANMAKU_POS_BELOW ? 0.5f : -3.0f;
+            float minG = 1.0f;
             float progress = Math.max(0.0f, Math.min(1.0f, (gapDeg - minG) / (6.0f - minG)));
-            float[] ticks = effPos == DANMAKU_POS_BELOW
-                    ? new float[] { 0.5f / 5.5f }
-                    : new float[] { 3.0f / 9.0f, 4.0f / 9.0f };
-            String[] tickLabels = effPos == DANMAKU_POS_BELOW
-                    ? new String[] { "+1°" }
-                    : new String[] { "0°", "+1°" };
+            float[] ticks = new float[] { 0.0f };
+            String[] tickLabels = new String[] { "+1°" };
             return new DanmakuZoneReadoutBar(displayW, progress, ticks, tickLabels);
         }
         if (axis == DMZONE_AXIS_ROWS) {
@@ -383,21 +586,20 @@ public final class ScreenReadout {
                     new float[] { 0.0f },
                     new String[] { Math.round(maxW) + "°" });
         }
-        // T4 (ux-spec L1459): CROSS ticks are S+8 / S+20 / max only; S+40 applies to ABOVE / BELOW only.
-        float[] posBuf = new float[3];
-        String[] lblBuf = new String[3];
+        // T4 / F3: CROSS ticks are S+8 / S+20 / max; ABOVE / BELOW include S+20 (F3 default) and S+40.
+        float[] posBuf = new float[4];
+        String[] lblBuf = new String[4];
         int n = 0;
         posBuf[n] = 0.0f;
         lblBuf[n] = Math.round(minW) + "°";
         n++;
-        if (effPos == DANMAKU_POS_CROSS) {
-            float w20 = screenFovDeg + 20.0f;
-            if (w20 > minW + 0.5f && w20 < maxW - 0.5f) {
-                posBuf[n] = (w20 - minW) / span;
-                lblBuf[n] = Math.round(w20) + "°";
-                n++;
-            }
-        } else {
+        float w20 = screenFovDeg + 20.0f;
+        if (w20 > minW + 0.5f && w20 < maxW - 0.5f) {
+            posBuf[n] = (w20 - minW) / span;
+            lblBuf[n] = Math.round(w20) + "°";
+            n++;
+        }
+        if (effPos != DANMAKU_POS_CROSS) {
             float w40 = screenFovDeg + 40.0f;
             if (w40 > minW + 0.5f && w40 < maxW - 0.5f) {
                 posBuf[n] = (w40 - minW) / span;

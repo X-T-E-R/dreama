@@ -18,22 +18,44 @@
 // Centralized here so headset tuning modifies a single header.
 // ============================================================================
 
-// Physical panel size (metres): 20 x 15 cm (51.2 texel/cm at 1024x768)
+// Physical panel size (metres): 20 x 15 cm (ux-spec.md §6.3, 51.2 texel/cm at 1024x768)
 #define PALETTE_W_M                         0.20f
 #define PALETTE_H_M                         0.15f
 
-// Hand-mount offset relative to controller grip space (§6.3, 待头显验证)
-// Bottom edge sits 8 cm above grip origin (clears controller tracking ring),
-// shifted 2 cm toward body midline (+X on left hand, -X on right hand).
-#define PALETTE_MOUNT_UP_M                  0.08f
-#define PALETTE_MOUNT_IN_M                  0.02f
+// Default thumb-web (虎口) hand-mount geometry in OpenXR 1.0 AIM space (derived in xr_palette.c;
+// falls back to grip space only if aim pose is unavailable):
+// - Aim frame is unambiguous across runtimes: -Z pointing forward, +Y up, +X right.
+// - Panel lies nearly parallel to the controller's top face (thumbstick/buttons), extending
+//   forward away from the wrist like a small tablet resting above the thumb-index web.
+// - Panel bottom edge centre sits at aim-frame (0, +3.0 cm, +2.0 cm), extending forward.
+// - Panel normal tilts 20 deg from aim +Y toward +Z: n = (0, cos20, sin20).
+// - Panel up (text up) points forward-up: u = (0, sin20, -cos20); right = aim +X (no roll).
+// - Panel centre = bottom + (H/2) * u.
+// - Rigidly attached at predictedDisplayTime with zero multi-frame lag (no eye-correction
+//   pivot and no orientation LPF).
+#define PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT   0.0f
+#define PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT   3.0f
+#define PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT   2.0f
+#define PALETTE_MOUNT_TILT_DEG_DEFAULT      20.0f
+#define PALETTE_MOUNT_SCALE_DEFAULT         1.0f
+
+// Clamping bounds for live mount tuning (debug.dreama.palette.mount)
+#define PALETTE_MOUNT_X_CM_MIN             -10.0f
+#define PALETTE_MOUNT_X_CM_MAX              10.0f
+#define PALETTE_MOUNT_Y_CM_MIN             -5.0f
+#define PALETTE_MOUNT_Y_CM_MAX              30.0f
+#define PALETTE_MOUNT_Z_CM_MIN             -30.0f
+#define PALETTE_MOUNT_Z_CM_MAX              15.0f
+#define PALETTE_MOUNT_TILT_DEG_MIN         -30.0f
+#define PALETTE_MOUNT_TILT_DEG_MAX          120.0f
+#define PALETTE_MOUNT_SCALE_MIN             0.5f
+#define PALETTE_MOUNT_SCALE_MAX             1.5f
+
 // Hand-tracking palm-up mount: 6 cm above palm center (§6.3, 待头显验证)
 #define PALETTE_HAND_MOUNT_UP_M             0.06f
-// Pitch back relative to grip so panel faces viewer (~40 deg, 待头显验证)
-#define PALETTE_MOUNT_PITCH_DEG             40.0f
-// Eye-facing angular correction cap & low-pass filter time constant (待头显验证)
-#define PALETTE_EYE_CORRECT_MAX_DEG         20.0f
-#define PALETTE_EYE_LPF_TAU_S               0.100f
+// Rigid mount — disabled eye-correction (0 deg) and orientation LPF (0 s, <= 1 frame lag)
+#define PALETTE_EYE_CORRECT_MAX_DEG         0.0f
+#define PALETTE_EYE_LPF_TAU_S               0.0f
 // Uncorrected normal-to-eye cull angle (§6.3: lowered from 60 deg to 50 deg)
 #define PALETTE_CULL_ANGLE_DEG              50.0f
 
@@ -82,24 +104,22 @@
 // Opacity while adjusting screen (§6.3)
 #define PALETTE_DIM_ALPHA                   0.40f
 
-// Hit-test safety margins & Near-Ray constants (§6.3, §8 #43, 待头显验证)
-// 1.5 cm deadzone in far mode; 4 cm outer snap band in near-ray mode
-#define PALETTE_DEADZONE_M                  0.015f
+// Near-ray visual distance hysteresis (beam width & cursor dot size only — NO cursor snapping!)
 #define PALETTE_NEAR_ENTER_DIST_M           0.30f
 #define PALETTE_NEAR_EXIT_DIST_M            0.38f
-#define PALETTE_NEAR_SNAP_BAND_M            0.040f
-#define PALETTE_NEAR_EXIT_BAND_M            0.060f
-// 20 px (~0.39 cm) hitbox expansion on leave for stable hover
-#define PALETTE_HYSTERESIS_PX               20.0f
-// Near-ray 1-Euro filter in panel-local texel coordinates (minCutoff 1.0 Hz, beta 0.05)
-#define PALETTE_NEAR_1EURO_MIN_CUTOFF       1.0f
-#define PALETTE_NEAR_1EURO_BETA             0.05f
-// Press lookback ring (60 ms controller near ray, 80 ms hand-tracking poke, ~120 ms max age)
+// F2: Single light 1-Euro cursor filter in panel-local texel coordinates (applied uniformly to
+// both near and far palette rays on raw un-filtered aim poses).
+// minCutoff = 8.0 Hz, beta = 0.08 (dCutoff = 1.0 Hz):
+//   worst-case effective lag tau = 1/(2*pi*8) = 19.9 ms at rest;
+//   ~10.0 ms at 100 px/s (~2 cm/s), ~5.0 ms at 300 px/s (~6 cm/s).
+#define PALETTE_NEAR_1EURO_MIN_CUTOFF       8.0f
+#define PALETTE_NEAR_1EURO_BETA             0.08f
+// Press lookback ring (retained for debug-only hand-tracking poke)
 #define PALETTE_NEAR_LOOKBACK_NS            60000000LL
 #define PALETTE_HAND_POKE_LOOKBACK_NS       80000000LL
 #define PALETTE_LOOKBACK_MAX_AGE_NS         120000000LL
 #define PALETTE_LOOKBACK_CAP                16
-// Release-lock hitbox expansion: 32 texel (~0.6 cm)
+// Release-lock hitbox expansion: 32 texel (~0.6 cm); keeps a press locked without moving cursor
 #define PALETTE_RELEASE_LOCK_PX             32.0f
 // Near-ray visual geometry: 0.6 cm (31 texel) cursor dot, half-width beam, 10% tip fade (§6.3)
 #define PALETTE_NEAR_CURSOR_M               0.006f
@@ -181,6 +201,24 @@ typedef struct {
     int modeLogged[2];
 } PaletteTrackingLatch;
 
+// Controller hand-mount tuning parameters in AIM space (default in release, live-tunable in debug).
+typedef struct {
+    float bottomYCm; // aim +Y of bottom edge centre, cm [-5..30], default 3.0
+    float bottomZCm; // aim +Z of bottom edge centre, cm [-30..15] (negative = forward), default +2.0
+    float tiltDeg;   // normal tilt from aim +Y toward +Z, deg [-30..120] (0=flat, 90=upright), default 20
+    float sizeScale; // uniform panel size multiplier [0.5..1.5], default 1.0
+    float xCm;       // lateral offset of bottom edge centre, cm [-10..10] (mirrored on right hand), default 0
+} PaletteMountParams;
+
+// Diagnostic relative transform aim -> grip (logged as "depth3d: grip-in-aim")
+typedef struct {
+    XrQuaternionf quat; // canonical relative rotation aim -> grip: conj(aim) * grip (w >= 0)
+    Vec3 posInAim;      // grip origin expressed in aim frame (m)
+    Vec3 gripXInAim;    // grip +X axis expressed in aim frame
+    Vec3 gripYInAim;    // grip +Y axis expressed in aim frame
+    Vec3 gripZInAim;    // grip +Z axis expressed in aim frame
+} PaletteGripInAim;
+
 // S10 Q4: Pure-C cross-thread playback-start mailbox drained onto PaletteState on the render thread.
 typedef struct {
     int playbackStarted;
@@ -192,6 +230,7 @@ typedef struct {
     int pinned;
     int onRightHand;      // 0 = left hand (default), 1 = right hand (mirrored)
     int handTrackingMode; // 1 = operating in hand tracking
+    PaletteMountParams mount; // Active hand-mount parameters (defaults unless tuned in debug)
 
     // G5b raise-to-show & debug-only experimental flags
     int raiseToShowEnabled;    // 1 by default (controllers, §3.8, §6.3)
@@ -299,7 +338,8 @@ typedef struct {
     Vec3 handRowAnchor;
     float handRowAccumM;
 
-    // M3: Per-hand session tracking-bit latches (controller grip & hand-tracking palm)
+    // M3: Per-hand session tracking-bit latches (controller aim/grip & hand-tracking palm)
+    PaletteTrackingLatch aimTrackLatch;
     PaletteTrackingLatch gripTrackLatch;
     PaletteTrackingLatch palmTrackLatch;
 } PaletteState;
@@ -385,8 +425,22 @@ int paletteShouldSuppressHand(const PaletteState* st, int hand, int handTracking
 // Returns 1 when palette visibility requires both controller models & ray awake (§6.3).
 int paletteShouldShowControllers(const PaletteState* st, const PaletteRenderPose* rp);
 
+// Hand-mount tuning parameter helpers (pure C, allocation-free, host-tested)
+PaletteMountParams paletteDefaultMountParams(void);
+PaletteMountParams paletteClampMountParams(PaletteMountParams params);
+// Parses "bottomY_cm,bottomZ_cm,tilt_deg,size_scale[,x_cm]"; returns 1 if valid, 0 if empty/invalid
+// (in which case *out receives built-in defaults).
+int paletteParseMountParams(const char* str, PaletteMountParams* out);
+void paletteSetMountParams(PaletteState* st, PaletteMountParams params);
+float paletteWidthM(const PaletteState* st);
+float paletteHeightM(const PaletteState* st);
+void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim* out);
+
 // Pure spatial pose calculators
-// Uncorrected base hand/palm pose (NO 20 deg eye correction) used for raise normal check (§6.3)
+// Single parameterized hand/palm mount pose function (NULL params = built-in defaults)
+XrPosef paletteComputeHandBasePoseWithParams(XrPosef gripPose, int onRightHand, int handTracking,
+                                             const PaletteMountParams* params);
+// Uncorrected base hand/palm pose using built-in defaults
 XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTracking);
 XrPosef paletteComputeHandPose(XrPosef gripPose, Vec3 headPos, int onRightHand,
                                XrQuaternionf* lpfOrient, int* lpfValid, float dt);
@@ -412,13 +466,20 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 void paletteClose(PaletteState* st, int64_t nowNs);
-// §6.3 ≡ short press: hand visible -> pin; pinned -> fly back to hand; lowered -> open pinned in front
-void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, int handVisible,
-                                 int handTracking, int64_t nowNs);
-// §6.3 ≡ long press (0.8 s): toggles raiseToShowEnabled and returns new state (0 or 1)
-int paletteHandleMenuLongPress(PaletteState* st);
-// §6.3 B button: pinned -> fly back to hand; hand-mounted -> dismiss until hand drops 1 s
-int paletteHandleBButton(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
+// F1 ≡ short press:
+// - pinned -> fly back to hand
+// - hidden (!raiseToShowEnabled) -> if tracked, re-enable & show on hand (*outUnhid=1); else toast
+// - on hand & visible -> pin in place at exact current pose
+// - untracked -> do nothing, set *outUntrackedToast = 1
+void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, XrPosef gripPose,
+                                 int gripTracked, int handVisible, int handTracking,
+                                 int64_t nowNs, int* outUnhid, int* outUntrackedToast);
+// F1 ≡ long press (0.8 s): toggles palette visibility (1 = shown, 0 = hidden completely)
+int paletteHandleMenuLongPress(PaletteState* st, int64_t nowNs);
+// F1 / A10 B button: pinned -> fly back to hand if tracked (else toast & stay pinned, same as ≡);
+// hand-tracking / hidden -> close; hand-mounted -> ignored (returns 0)
+int paletteHandleBButton(PaletteState* st, Vec3 headPos, int gripTracked,
+                         int handTracking, int64_t nowNs, int* outUntrackedToast);
 
 // Dragging (grip detach/drag or hand-tracking tab-bar drag)
 void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGrip, int64_t nowNs);
@@ -431,12 +492,12 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
                             float dt, int64_t nowNs, int colorScaleSupported,
                             PaletteRenderPose* out);
 
-// Far-ray hit-test with 1.5 cm edge deadzone and 20 px hover hysteresis
+// Exact ray hit-test against [0..1] x [0..1] panel bounds (F2: zero snap band, zero sticky hover)
 void paletteRayHit(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
                    int activeRowMask, PaletteHit* out);
 
-// G5b near-ray hit-test: 30/38 cm hysteresis, 4/6 cm snap band, 1-Euro filter
-// (1.0 Hz, beta 0.05), 60 ms lookback ring, and vertical target-centerline snap.
+// F2: Exact mouse-like ray hit-test with light 1-Euro cursor smoothing (8.0 Hz, beta 0.08)
+// and zero snapping (no 4 cm snap band, no vertical centerline snap, no sticky hover).
 void paletteNearRayStep(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
                         int activeRowMask, float dt, int64_t nowNs, PaletteHit* out);
 
@@ -606,9 +667,10 @@ void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsControll
                              float* outOpX, float* outOpY, int* outOpStickClick,
                              float* outPalX, float* outPalY);
 
-// Applies a local-playback B-button decision to the palette: pinned -> fly back to hand;
-// hand-mounted -> dismiss until lowered >= 1 s. Returns 1 if palette handled B.
+// Applies a local-playback B-button decision to the palette: pinned -> fly back to hand if tracked
+// (or stay pinned + toast if untracked, matching ≡); hand-mounted -> ignored. Returns 1 if handled.
 int paletteGlueApplyCloseOnB(PaletteState* st, int isClosePaletteB, Vec3 headPos,
-                             int handTracking, int64_t nowNs, int* outClearDrags);
+                             int gripTracked, int handTracking, int64_t nowNs,
+                             int* outClearDrags, int* outUntrackedToast);
 
 #endif
