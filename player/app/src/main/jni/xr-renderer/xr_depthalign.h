@@ -1,0 +1,206 @@
+// Per-frame depth alignment for local / DLNA / plugin VOD playback.
+// Holds a bounded ring of decoded video frames (target 2-3 frames at 24/30 fps,
+// <= 120 ms) so each displayed frame is warped with the depth map computed from
+// that exact frame (or, at 50/60 fps, a cheap linear blend of its two inferred
+// neighbours). Pure C with no GL/OpenXR dependencies so host tests cover every
+// rule directly.
+
+#ifndef XR_DEPTHALIGN_H
+#define XR_DEPTHALIGN_H
+
+#include <stdint.h>
+
+#include "xr_depthmap.h"
+
+// Fixed ring capacity: up to 6 buffered frames at 60 fps + 1 currently presented
+// + 1 incoming write slot. Never reallocates on the render thread.
+#define DEPTH_ALIGN_RING_SLOTS 8
+
+// Maximum allowed presentation delay (120 ms) and minimum useful delay (60 ms).
+#define DEPTH_ALIGN_MAX_DELAY_NS 120000000LL
+#define DEPTH_ALIGN_MIN_DELAY_NS 60000000LL
+// Default delay used before content frame rate is known (~3 frames at 30 fps).
+#define DEPTH_ALIGN_DEFAULT_DELAY_NS 100000000LL
+
+// Cap ring color textures to 1080p (aspect-preserving, even dimensions) so 8
+// RGBA8 slots stay <= 66.4 MB on PICO 4's 8 GB unified memory (vs 265 MB at 4K).
+#define DEPTH_ALIGN_MAX_W 1920
+#define DEPTH_ALIGN_MAX_H 1080
+
+// Lighter per-texel EMA time constant when depth is frame-exact (vs 30 ms
+// unaligned): at 24-30 fps alpha is 0.964-0.985, removing motion smear while
+// damping single-frame fp16 noise on static backgrounds.
+#define DEPTH_TAU_ALIGNED_DEFAULT_MS 10
+
+// Thermal/slow-device graceful degradation thresholds: never stall video.
+// After 4 consecutive late frames, shrink appliedDelayNs to 0 (time-paced);
+// probe recovery after 5 s once inference fits cleanly inside the delay budget.
+#define DEPTH_ALIGN_DEGRADE_LATE_FRAMES 4
+#define DEPTH_ALIGN_RECOVER_GOOD_FRAMES 30
+#define DEPTH_ALIGN_RECOVER_COOLDOWN_NS 5000000000LL
+#define DEPTH_ALIGN_LOG_NS 5000000000LL
+
+// Ring slot depth status
+#define DEPTH_ALIGN_DEPTH_NONE    0  // In-between frame at 50/60 fps (not inferred)
+#define DEPTH_ALIGN_DEPTH_PENDING 1  // Inference queued / in flight
+#define DEPTH_ALIGN_DEPTH_READY   2  // Depth map uploaded and fence ready
+#define DEPTH_ALIGN_DEPTH_SKIPPED 3  // Inference skipped because pairs were busy
+
+typedef struct {
+    int occupied;
+    uint64_t frameSeq;
+    int64_t mediaPtsUs;
+    int64_t arrivalNs;
+    int64_t targetPresentNs;
+    int needsDepth;
+    int depthState;
+    int isSceneCut;
+    int presented;
+} DepthAlignSlot;
+
+// What the render thread should display on this frame loop tick.
+typedef struct {
+    int presentNow;       // 1 if a new frame is due to present now
+    int colorSlot;        // ring slot for the video color texture (-1 if none)
+    int depthSlotA;       // primary depth ring slot (-1 -> fall back to legacy depthReadIndex)
+    int depthSlotB;       // optional second depth slot for 50/60 fps linear blend (-1 if none)
+    float depthMix;       // 0.0 -> use depthSlotA only; 0.5 -> mix(A, B, 0.5)
+    int isFallback;       // 1 if depth for this frame was late/missing
+    int ageFrames;        // 0 for exact aligned / interpolated frames
+    int64_t ageNs;        // 0 for exact aligned / interpolated frames
+} DepthAlignDecision;
+
+typedef struct {
+    int windowExact;      // age == 0
+    int windowAge1;       // age == 1 frame
+    int windowAge2Plus;   // age >= 2 frames
+    int windowFallbacks;
+    int totalFallbacks;
+    int windowCuts;
+    int windowBlends;
+    int windowPresented;
+    int64_t windowAgeNsSum;
+    int64_t windowAgeNsWorst;
+    int64_t windowStartNs;
+} DepthAlignStats;
+
+typedef struct {
+    // Configuration / eligibility
+    int eligible;         // 1 only for local / WebDAV / DLNA / plugin VOD (never PC/AirPlay)
+    int settingEnabled;   // user setting "深度逐帧对齐" (default 1)
+    int debugOverride;    // -1 unset, 0 force off, 1 force on (debug.dreama.depth.aligned)
+    int isLive;           // 1 if live stream -> forces aligned off
+    int stereoActive;     // 1 when AI 3D depth model warp is active
+    float contentFps;     // detected video fps (default 30)
+    float playbackSpeed;  // current playback speed (default 1.0)
+
+    // Derived schedule
+    int inferEvery;       // 1 for effective <= 35 fps, 2 for 50/60 fps
+    int64_t targetDelayNs;
+    int64_t appliedDelayNs; // 0 when inactive or degraded
+
+    // Playback state
+    int paused;
+    int64_t pauseStartedNs;
+    int seekPreviewPending;
+
+    // Degradation / recovery state
+    int degraded;
+    int consecutiveLate;
+    int consecutiveOnTime;
+    int64_t degradedSinceNs;
+    int64_t lastInferDurationNs;
+
+    // Ring slots
+    DepthAlignSlot slots[DEPTH_ALIGN_RING_SLOTS];
+    uint64_t nextFrameSeq;
+    int writeSlot;        // round-robin write cursor
+    int presentedSlot;    // slot currently shown on screen (-1 if none)
+    int lastReadyDepthSlot; // most recent slot with DEPTH_ALIGN_DEPTH_READY (-1 if none)
+    uint64_t lastReadyDepthSeq;
+
+    // 5 s telemetry window
+    DepthAlignStats stats;
+} DepthAlignRing;
+
+// Computes inference stride (1 for effective fps <= 35, 2 for 50/60 fps) and
+// bounded target presentation delay (2-3 frames at 24/30 fps, strictly <= 120 ms).
+void depthAlignComputePlan(float contentFps, float playbackSpeed,
+                           int* outInferEvery, int64_t* outDelayNs);
+
+// Aspect-preserving ring texture resolution capped at DEPTH_ALIGN_MAX_W x DEPTH_ALIGN_MAX_H
+// (even dimensions). Also reports total estimated VRAM bytes for color + depth rings.
+void depthAlignRingDimensions(int videoW, int videoH, int* outW, int* outH);
+size_t depthAlignRingVramBytes(int ringW, int ringH, int depthW, int depthH);
+
+// Selects lighter EMA tau in aligned mode and legacy tau in unaligned/degraded mode.
+int depthAlignActiveTauMs(int alignedActive, int unalignedTauMs, int alignedTauMs);
+
+// Returns whether aligned mode is currently requested (eligible, not live, stereo
+// active, and enabled by setting or debug override).
+int depthAlignWanted(const DepthAlignRing* r);
+
+// Returns whether aligned mode is actively delaying frames (wanted and not degraded).
+int depthAlignActive(const DepthAlignRing* r);
+
+// Computes the exact media-time lead (microseconds) the video renderer adds to
+// ExoPlayer's audio clock so delayed video presentation stays in 0 ms A/V sync
+// across playback speed changes, pause, live streams, and degradation.
+int64_t depthAlignLeadMediaUs(const DepthAlignRing* r);
+
+void depthAlignInit(DepthAlignRing* r);
+
+// Clears all buffered frames (seek, track switch, new video, disable) while
+// preserving eligibility/settings/cumulative fallback counter.
+void depthAlignReset(DepthAlignRing* r);
+
+void depthAlignConfigure(DepthAlignRing* r, int eligible, int settingEnabled,
+                         int debugOverride, int stereoActive, int isLive,
+                         float contentFps, float playbackSpeed);
+
+// Freezes presentation on pause; on resume shifts every buffered slot's
+// targetPresentNs by the paused duration so buffered frames resume smoothly.
+void depthAlignSetPaused(DepthAlignRing* r, int paused, int64_t nowNs);
+
+// Records latest observed end-to-end depth map latency for degradation recovery probes.
+void depthAlignNoteInferenceNs(DepthAlignRing* r, int64_t inferNs, int64_t nowNs);
+
+// Ingests a newly decoded video frame into a free ring slot (never overwriting
+// presentedSlot). Returns the chosen slot index [0..DEPTH_ALIGN_RING_SLOTS-1]
+// and outputs frameSeq and whether this frame should run depth inference.
+int depthAlignPushFrame(DepthAlignRing* r, int64_t mediaPtsUs, int64_t nowNs,
+                        uint64_t* outFrameSeq, int* outNeedsDepth);
+
+// Marks a ring slot's depth as ready (only if the slot still holds frameSeq).
+void depthAlignMarkDepthReady(DepthAlignRing* r, int slot, uint64_t frameSeq, int isSceneCut);
+
+// Marks a ring slot's depth as skipped (pairs busy).
+void depthAlignMarkDepthSkipped(DepthAlignRing* r, int slot, uint64_t frameSeq);
+
+// Decides what to display at nowNs. Never stalls video: when targetPresentNs
+// arrives before depth is ready, falls back to the nearest available depth map,
+// increments fallback counters, and shrinks appliedDelayNs to 0 after sustained
+// lateness.
+void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecision* out);
+
+// Returns 1 if the 5 s telemetry window has elapsed, fills outStats with a
+// snapshot of the window, and resets the window accumulators.
+int depthAlignTakeLogWindow(DepthAlignRing* r, int64_t nowNs, DepthAlignStats* outStats);
+
+// Look-ahead scene-cut helper for aligned mode: resets BOTH per-texel EMA and
+// range EMA on the very first frame of a new shot (DEPTH_CUT_JUMP), saving the
+// previous range so a 1-frame flash returning to the old shot restores it.
+typedef struct {
+    DepthRange savedRange;
+    int hasSavedRange;
+    int pendingJump;
+} DepthAlignCutState;
+
+void depthAlignCutReset(DepthAlignCutState* s);
+// Given the cut flags for the current capture (DEPTH_CUT_JUMP / DEPTH_CUT_CONFIRMED)
+// and whether aligned mode is active, returns the reset bitmask (DEPTH_RESET_*) to
+// apply to this frame and optionally restores range on a rejected 1-frame flash.
+int depthAlignCutResolve(DepthAlignCutState* s, int alignedActive, int cutFlags,
+                         int returnedToBefore, DepthRange* range);
+
+#endif

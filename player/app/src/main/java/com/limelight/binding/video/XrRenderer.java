@@ -522,16 +522,28 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                    boolean perfOverlay,
                                    boolean ambilight, int ambiLevel, boolean roomLight,
                                    int envResTier, boolean localMedia,
-                                   boolean startStereoLive, int initialSourceFormat);
+                                   boolean startStereoLive, int initialSourceFormat,
+                                   boolean depthAlignedEligible, boolean depthAlignedSetting);
     private native void nativeSetCaptureDir(long ctx, String dir);
     private native int nativeGetTexId(long ctx);
     private native ByteBuffer nativeGetModelInput(long ctx, int pair);
     private native ByteBuffer nativeGetModelOutput(long ctx, int pair);
     private native long nativeCaptureDepthInput(long ctx, float[] texMatrix, int pair);
+    private native long nativeCaptureDepthInputForSlot(long ctx, float[] texMatrix, int pair,
+                                                       int alignSlot, long alignSeq);
     private native long nativeFinishDepthCapture(long ctx, int pair);
     private native long nativeUploadDepth(long ctx, int pair);
     private native void nativeDropDepth(long ctx, int pair);
     private native void nativeNotifyNewVideo(long ctx);
+    private native void nativeSetDepthAlignedPlayback(long ctx, boolean playing, float speed,
+                                                      boolean isLive, float contentFps);
+    private native void nativeResetDepthAlignment(long ctx);
+    private native long nativeGetAppliedDepthDelayNs(long ctx);
+    private native boolean nativeIsDepthAlignedActive(long ctx);
+    private native void nativeNoteDepthInferenceNs(long ctx, long inferNs);
+    private native long nativeAlignIngestFrame(long ctx, float[] texMatrix,
+                                               long mediaPtsUs, long releaseTimeNs);
+    private native void nativeAlignMarkDepthSkipped(long ctx, int slot, long frameSeq);
     private native boolean nativeBindDepthContext(long ctx);
     private native void nativeUnbindDepthContext(long ctx);
     private native boolean nativeBindDepthStageContext(long ctx);
@@ -685,6 +697,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private boolean depthThreadStarted;
     private boolean firstDepthCapturePending;
     private volatile boolean localMedia;
+    private volatile boolean depthAlignedEligible;
+    // Zero-allocation primitive FIFO ring for ExoPlayer video frame metadata
+    // (ptsUs, releaseTimeNs) read on the render thread when SurfaceTexture latches.
+    private static final int FRAME_META_RING_CAP = 16;
+    private final Object frameMetaLock = new Object();
+    private final long[] frameMetaPtsUs = new long[FRAME_META_RING_CAP];
+    private final long[] frameMetaReleaseNs = new long[FRAME_META_RING_CAP];
+    private int frameMetaHead;
+    private int frameMetaTail;
+    private int frameMetaCount;
     private volatile boolean cylinderSupportedCached = true;
     private volatile boolean initialStereoLive = true;
     private volatile int initialSourceFormat = STEREO_SRC_AUTO;
@@ -699,6 +721,65 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     /** Before start(): this session plays a local file rather than a stream. */
     public void setLocalMedia(boolean on) {
         localMedia = on;
+    }
+
+    /**
+     * Before start(): marks this session eligible for frame-exact delayed depth alignment
+     * (only local / WebDAV / DLNA / plugin VOD playback; never PC streaming or AirPlay).
+     */
+    public void setDepthAlignedEligible(boolean eligible) {
+        depthAlignedEligible = eligible;
+    }
+
+    /** Records decoded frame timing from ExoPlayer's VideoFrameMetadataListener (zero allocation). */
+    public void onVideoFrameMetadata(long presentationTimeUs, long releaseTimeNs) {
+        synchronized (frameMetaLock) {
+            if (frameMetaCount == FRAME_META_RING_CAP) {
+                frameMetaHead = (frameMetaHead + 1) % FRAME_META_RING_CAP;
+                frameMetaCount--;
+            }
+            frameMetaPtsUs[frameMetaTail] = presentationTimeUs;
+            frameMetaReleaseNs[frameMetaTail] = releaseTimeNs;
+            frameMetaTail = (frameMetaTail + 1) % FRAME_META_RING_CAP;
+            frameMetaCount++;
+        }
+    }
+
+    /** Updates playback state for frame-exact depth alignment (any thread). */
+    public void setDepthAlignedPlayback(boolean playing, float speed, boolean isLive,
+                                        float contentFps) {
+        if (!depthAlignedEligible) {
+            return;
+        }
+        long c = nativeCtx;
+        if (c != 0) {
+            nativeSetDepthAlignedPlayback(c, playing, speed, isLive, contentFps);
+        }
+    }
+
+    /** Flushes buffered frames in the alignment ring on seek / track switch / new item (any thread). */
+    public void resetDepthAlignment() {
+        synchronized (frameMetaLock) {
+            frameMetaHead = 0;
+            frameMetaTail = 0;
+            frameMetaCount = 0;
+        }
+        if (!depthAlignedEligible) {
+            return;
+        }
+        long c = nativeCtx;
+        if (c != 0) {
+            nativeResetDepthAlignment(c);
+        }
+    }
+
+    /** Returns the active wall-clock presentation delay held in the depth ring (0 when inactive). */
+    public long getAppliedDepthDelayNs() {
+        if (!depthAlignedEligible) {
+            return 0L;
+        }
+        long c = nativeCtx;
+        return c != 0 ? nativeGetAppliedDepthDelayNs(c) : 0L;
     }
 
     /** Before start(): allows local playback to start with 3D off while keeping stereo ready to toggle on. */
@@ -1061,7 +1142,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         prefs.vrHandTracking, prefs.vrSharpening, prefs.vrSupersampling,
                         prefs.enablePerfOverlay,
                         prefs.vrAmbilight, prefs.vrAmbilightLevel, prefs.vrRoomLight,
-                        prefs.vrEnvResTier, localMedia, initialStereoLive, initialSourceFormat);
+                        prefs.vrEnvResTier, localMedia, initialStereoLive, initialSourceFormat,
+                        depthAlignedEligible, prefs.vrDepthAligned);
                 if (nativeCtx == 0) {
                     initLatch.countDown();
                     return;
@@ -1461,6 +1543,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             if (!ok) {
                 continue;
             }
+            if (depthAlignedEligible) {
+                nativeNoteDepthInferenceNs(nativeCtx, total);
+            }
 
             long gap = lastMapNs == 0 ? 0 : end - lastMapNs;
             lastMapNs = end;
@@ -1644,7 +1729,36 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 surfaceTexture.updateTexImage();
                 surfaceTexture.getTransformMatrix(texMatrix);
 
-                if (depthReady && stereoOn) {
+                long framePtsUs = 0L;
+                long frameReleaseNs = 0L;
+                synchronized (frameMetaLock) {
+                    if (frameMetaCount > 0) {
+                        framePtsUs = frameMetaPtsUs[frameMetaHead];
+                        frameReleaseNs = frameMetaReleaseNs[frameMetaHead];
+                        frameMetaHead = (frameMetaHead + 1) % FRAME_META_RING_CAP;
+                        frameMetaCount--;
+                    }
+                }
+
+                boolean handledAligned = false;
+                if (depthReady && stereoOn && depthAlignedEligible
+                        && nativeIsDepthAlignedActive(nativeCtx)) {
+                    long ingest = nativeAlignIngestFrame(
+                            nativeCtx, texMatrix, framePtsUs, frameReleaseNs);
+                    if (ingest >= 0L) {
+                        handledAligned = true;
+                        int alignSlot = (int)((ingest >>> 1) & 0x7FL);
+                        boolean needsDepth = (ingest & 1L) != 0L;
+                        long frameSeq = ingest >>> 8;
+                        firstDepthCapturePending = false;
+                        lastDepthAgeMs = 0.0f;
+                        if (needsDepth) {
+                            startDepthCaptureForSlot(alignSlot, frameSeq);
+                        }
+                    }
+                }
+
+                if (!handledAligned && depthReady && stereoOn) {
                     boolean forceCapture = stereoBack || firstDepthCapturePending;
                     firstDepthCapturePending = false;
                     // By time since the last capture rather than by frame
@@ -1680,8 +1794,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                     && videoFrameIndex > 0) {
                 // Nothing new from the decoder, so the frame still latched
                 firstDepthCapturePending = false;
-                nativeDepthDue(nativeCtx, true);
-                startDepthCapture();
+                if (depthAlignedEligible && nativeIsDepthAlignedActive(nativeCtx)) {
+                    long ingest = nativeAlignIngestFrame(nativeCtx, texMatrix, 0L, 0L);
+                    if (ingest >= 0L) {
+                        int alignSlot = (int)((ingest >>> 1) & 0x7FL);
+                        long frameSeq = ingest >>> 8;
+                        startDepthCaptureForSlot(alignSlot, frameSeq);
+                    } else {
+                        nativeDepthDue(nativeCtx, true);
+                        startDepthCapture();
+                    }
+                } else {
+                    nativeDepthDue(nativeCtx, true);
+                    startDepthCapture();
+                }
             }
             ByteBuffer splash = pendingSplash.getAndSet(null);
             if (splash != null) {
@@ -3176,6 +3302,29 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         // Still free as far as the lock knows, but only this thread hands out
         // free pairs, so it is this capture's until it is marked below
         pairCaptureNs[pair] = nativeCaptureDepthInput(nativeCtx, texMatrix, pair);
+        pairFrameIndex[pair] = videoFrameIndex;
+        pairFrameNs[pair] = System.nanoTime();
+
+        synchronized (depthLock) {
+            pairs.captured(pair);
+            depthLock.notifyAll();
+        }
+    }
+
+    /** Same as {@link #startDepthCapture()}, binding the output map to an aligned ring slot. */
+    private void startDepthCaptureForSlot(int alignSlot, long alignSeq) {
+        int pair;
+        synchronized (depthLock) {
+            pair = pairs.forCapture();
+            if (pair < 0) {
+                skippedFrames++;
+                nativeAlignMarkDepthSkipped(nativeCtx, alignSlot, alignSeq);
+                return;
+            }
+        }
+
+        pairCaptureNs[pair] = nativeCaptureDepthInputForSlot(
+                nativeCtx, texMatrix, pair, alignSlot, alignSeq);
         pairFrameIndex[pair] = videoFrameIndex;
         pairFrameNs[pair] = System.nanoTime();
 

@@ -774,6 +774,57 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
     // available on this driver, which is the same trap the capture path avoids
     // by not timing itself at all. The room's query has not opened yet either,
     // so the read sits between the two.
+    stepLetterboxBarDetect(ctx, texMatrix, sampled, nativeStereoSrc);
+
+    // Last of all, after the video has been queued and the main query closed.
+    // GL runs one queue in order, and under head motion the compositor preempts
+    // this full resolution pass often enough to stretch it past 20 ms: anything
+    // queued behind it waits, which is what the video was doing while this ran
+    // first. Behind the warp a preempted room only holds up its own layer, and
+    // the compositor covers that by reprojecting the image it already has.
+    // The two timer pairs stay disjoint: the main one is ended just above, and
+    // renderRoom opens its own once it has its swapchain image.
+    if (roomOn) {
+        renderRoom(ctx);
+    }
+
+    // The room's pair is opened just above, but collected down here, on every
+    // frame rather than only the ones it drew: a query from the last frame it
+    // rendered still has to be picked up after it goes away.
+    if (timing) {
+        int roomOther = ctx->roomTimerSlot;
+        if (ctx->roomTimerPending[roomOther]) {
+            GLuint ready = 0;
+            pfnGetQueryObjectuiv(ctx->roomTimerQueries[roomOther], GL_QUERY_RESULT_AVAILABLE_EXT,
+                                 &ready);
+            if (ready) {
+                GLuint64 elapsed = 0;
+                pfnGetQueryObjectui64v(ctx->roomTimerQueries[roomOther], GL_QUERY_RESULT_EXT,
+                                       &elapsed);
+                ctx->roomTimerPending[roomOther] = 0;
+                ctx->roomTimerPendingFrames[roomOther] = 0;
+                // Same plausibility filter as the warp's, for the same reason
+                if (elapsed > 0 && elapsed < 50000000ull) {
+                    ctx->roomGpuTotalNs += (int64_t)elapsed;
+                    ctx->roomGpuSamples++;
+                    rateBudgetRoom(&ctx->rateBudget, (int64_t)elapsed);
+                }
+                else {
+                    ctx->roomGpuDropped++;
+                }
+            }
+            else if (++ctx->roomTimerPendingFrames[roomOther] > 90) {
+                ctx->roomTimerPending[roomOther] = 0;
+                ctx->roomTimerPendingFrames[roomOther] = 0;
+                LOGW("room: gave up on a GPU timer query that never landed");
+            }
+        }
+    }
+
+    ctx->everRendered = 1;
+}
+
+void stepLetterboxBarDetect(XrCtx* ctx, const float* texMatrix, int sampled, int nativeStereoSrc) {
     int depthCropActive = ctx->localMedia && ctx->stereoMode == DEPTH_MODE_MODEL
             && ctx->depthCropEnabled && ctx->ambiBarDetect && !nativeStereoSrc;
     uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
@@ -815,22 +866,511 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
             runAmbiBarDetect(ctx, texMatrix);
         }
     }
+}
 
-    // Last of all, after the video has been queued and the main query closed.
-    // GL runs one queue in order, and under head motion the compositor preempts
-    // this full resolution pass often enough to stretch it past 20 ms: anything
-    // queued behind it waits, which is what the video was doing while this ran
-    // first. Behind the warp a preempted room only holds up its own layer, and
-    // the compositor covers that by reprojecting the image it already has.
-    // The two timer pairs stay disjoint: the main one is ended just above, and
-    // renderRoom opens its own once it has its swapchain image.
+static void cleanupPartialAlignRingGl(XrCtx* ctx) {
+    if (ctx->alignCopyFbo[0] != 0) {
+        glDeleteFramebuffers(DEPTH_ALIGN_RING_SLOTS, ctx->alignCopyFbo);
+        memset(ctx->alignCopyFbo, 0, sizeof(ctx->alignCopyFbo));
+    }
+    if (ctx->alignColorTex[0] != 0) {
+        glDeleteTextures(DEPTH_ALIGN_RING_SLOTS, ctx->alignColorTex);
+        memset(ctx->alignColorTex, 0, sizeof(ctx->alignColorTex));
+    }
+    if (ctx->alignBlendFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->alignBlendFbo);
+        ctx->alignBlendFbo = 0;
+    }
+    if (ctx->alignBlendDepthTex != 0) {
+        glDeleteTextures(1, &ctx->alignBlendDepthTex);
+        ctx->alignBlendDepthTex = 0;
+    }
+    if (ctx->copyOesProgram != 0) { glDeleteProgram(ctx->copyOesProgram); ctx->copyOesProgram = 0; }
+    if (ctx->depthBlendProgram != 0) { glDeleteProgram(ctx->depthBlendProgram); ctx->depthBlendProgram = 0; }
+    if (ctx->program2d != 0) { glDeleteProgram(ctx->program2d); ctx->program2d = 0; }
+    if (ctx->upsampleProgram2d != 0) { glDeleteProgram(ctx->upsampleProgram2d); ctx->upsampleProgram2d = 0; }
+    if (ctx->ambiProgram2d != 0) { glDeleteProgram(ctx->ambiProgram2d); ctx->ambiProgram2d = 0; }
+}
+
+// Lazily builds the delayed-presentation GL_TEXTURE_2D ring and 2D-sampler
+// shader mirrors once on the render thread when aligned mode is requested.
+int ensureAlignRingGl(XrCtx* ctx) {
+    if (ctx->alignRingGlReady) {
+        return 1;
+    }
+    if (ctx->alignRingGlFailed || ctx->alignDepthTex[0] == 0) {
+        return 0;
+    }
+
+    depthAlignRingDimensions(ctx->videoWidth, ctx->videoHeight, &ctx->alignRingW, &ctx->alignRingH);
+
+    if (!linkProgram(&ctx->copyOesProgram, COPY_OES_FRAGMENT_SRC, "copy oes")
+            || !linkProgram(&ctx->depthBlendProgram, DEPTH_BLEND_FRAGMENT_SRC, "depth blend")
+            || !linkProgram(&ctx->program2d, FRAGMENT_SRC_2D, "warp 2d")
+            || !linkProgram(&ctx->upsampleProgram2d, UPSAMPLE_FRAGMENT_SRC_2D, "upsample 2d")
+            || !linkProgram(&ctx->ambiProgram2d, AMBI_FRAGMENT_SRC_2D, "ambi 2d")) {
+        cleanupPartialAlignRingGl(ctx);
+        ctx->alignRingGlFailed = 1;
+        return 0;
+    }
+
+    ctx->copyOesTexMatrixUniform = glGetUniformLocation(ctx->copyOesProgram, "u_texmatrix");
+    glUseProgram(ctx->copyOesProgram);
+    glUniform1i(glGetUniformLocation(ctx->copyOesProgram, "u_texture"), 0);
+
+    ctx->depthBlendMixUniform = glGetUniformLocation(ctx->depthBlendProgram, "u_mix");
+    glUseProgram(ctx->depthBlendProgram);
+    glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthA"), 0);
+    glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthB"), 1);
+
+    ctx->texMatrix2dUniform = glGetUniformLocation(ctx->program2d, "u_texmatrix");
+    ctx->disparity2dUniform = glGetUniformLocation(ctx->program2d, "u_disparity");
+    ctx->tint2dUniform = glGetUniformLocation(ctx->program2d, "u_tint");
+    ctx->barTest2dUniform = glGetUniformLocation(ctx->program2d, "u_barTest");
+    ctx->occlusion2dUniform = glGetUniformLocation(ctx->program2d, "u_occlusion");
+    ctx->eyeIndex2dUniform = glGetUniformLocation(ctx->program2d, "u_eyeIndex");
+    ctx->convergence2dUniform = glGetUniformLocation(ctx->program2d, "u_convergence");
+    ctx->dispTexels2dUniform = glGetUniformLocation(ctx->program2d, "u_dispTexels");
+    ctx->lowResWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_lowResWidth");
+    ctx->frameWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_frameWidth");
+    ctx->srcInset2dUniform = glGetUniformLocation(ctx->program2d, "u_srcInset");
+    ctx->edgeFade2dUniform = glGetUniformLocation(ctx->program2d, "u_edgeFade");
+    ctx->depthCubic2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCubic");
+    ctx->gradeOn2dUniform = glGetUniformLocation(ctx->program2d, "u_gradeOn");
+    ctx->grade2dUniform = glGetUniformLocation(ctx->program2d, "u_grade");
+    ctx->sourceFormat2dUniform = glGetUniformLocation(ctx->program2d, "u_sourceFormat");
+    ctx->crop2dUniform = glGetUniformLocation(ctx->program2d, "u_crop");
+    ctx->depthCropped2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCropped");
+    glUseProgram(ctx->program2d);
+    glUniform1i(glGetUniformLocation(ctx->program2d, "u_texture"), 0);
+    glUniform1i(glGetUniformLocation(ctx->program2d, "u_depth"), 1);
+    glUniform1i(glGetUniformLocation(ctx->program2d, "u_offsets"), 2);
+    glUniform1f(glGetUniformLocation(ctx->program2d, "u_showDepth"),
+                ctx->depthDebug ? 1.0f : 0.0f);
+    glUniform4f(ctx->crop2dUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->depthCropped2dUniform, 0.0f);
+
+    ctx->upsample2dTexMatrixUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_texmatrix");
+    ctx->upsample2dSigmaUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sigmaR");
+    ctx->upsample2dSharpUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sharp");
+    ctx->upsample2dCropUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_crop");
+    ctx->upsample2dConvUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_convergence");
+    glUseProgram(ctx->upsampleProgram2d);
+    glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_texture"), 0);
+    glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_depth"), 1);
+    glUniform2f(glGetUniformLocation(ctx->upsampleProgram2d, "u_depthSize"),
+                (float)ctx->depthTexW, (float)ctx->depthTexH);
+    glUniform4f(ctx->upsample2dCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
+
+    ctx->ambi2dTexMatrixUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_texmatrix");
+    ctx->ambi2dCropUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_crop");
+    ctx->ambi2dGradeOnUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_gradeOn");
+    ctx->ambi2dGradeUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_grade");
+    glUseProgram(ctx->ambiProgram2d);
+    glUniform1i(glGetUniformLocation(ctx->ambiProgram2d, "u_texture"), 0);
+
+    glGenTextures(DEPTH_ALIGN_RING_SLOTS, ctx->alignColorTex);
+    glGenFramebuffers(DEPTH_ALIGN_RING_SLOTS, ctx->alignCopyFbo);
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        glBindTexture(GL_TEXTURE_2D, ctx->alignColorTex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->alignRingW, ctx->alignRingH, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignCopyFbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->alignColorTex[i], 0);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth align: color ring FBO %d incomplete (0x%x)", i, st);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+    }
+
+    glGenTextures(1, &ctx->alignBlendDepthTex);
+    glBindTexture(GL_TEXTURE_2D, ctx->alignBlendDepthTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->depthTexW, ctx->depthTexH, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenFramebuffers(1, &ctx->alignBlendFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           ctx->alignBlendDepthTex, 0);
+    GLenum blendSt = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (blendSt != GL_FRAMEBUFFER_COMPLETE) {
+        LOGW("depth align: blend FBO incomplete (0x%x)", blendSt);
+        cleanupPartialAlignRingGl(ctx);
+        ctx->alignRingGlFailed = 1;
+        return 0;
+    }
+
+    ctx->alignRingGlReady = 1;
+    size_t vram = depthAlignRingVramBytes(ctx->alignRingW, ctx->alignRingH,
+                                          ctx->depthTexW, ctx->depthTexH);
+    LOGEV("depth align ring ready: %d slots at %dx%d (src %dx%d), depth %dx%d, %.1f MB VRAM",
+          DEPTH_ALIGN_RING_SLOTS, ctx->alignRingW, ctx->alignRingH,
+          ctx->videoWidth, ctx->videoHeight, ctx->depthTexW, ctx->depthTexH,
+          (double)vram / (1024.0 * 1024.0));
+    return 1;
+}
+
+// Reconciles cross-thread playback state, stage-thread depth uploads, recovery
+// probes and 5-second telemetry strictly on the render thread.
+void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
+    uint32_t resetSeq = atomic_load_explicit(&ctx->depthAlignResetSeq, memory_order_acquire);
+    if (resetSeq != ctx->depthAlignResetSeen) {
+        ctx->depthAlignResetSeen = resetSeq;
+        depthAlignReset(&ctx->alignRing);
+    }
+
+    int eligible = atomic_load_explicit(&ctx->depthAlignedEligible, memory_order_relaxed);
+    int setting = atomic_load_explicit(&ctx->depthAlignedSetting, memory_order_relaxed);
+    int override = atomic_load_explicit(&ctx->depthAlignedOverride, memory_order_relaxed);
+    int paused = atomic_load_explicit(&ctx->depthAlignedPaused, memory_order_relaxed);
+    int isLive = atomic_load_explicit(&ctx->depthAlignedLive, memory_order_relaxed);
+    uint32_t fpsBits = atomic_load_explicit(&ctx->depthAlignedFpsBits, memory_order_relaxed);
+    uint32_t spdBits = atomic_load_explicit(&ctx->depthAlignedSpeedBits, memory_order_relaxed);
+    float fps = 30.0f, spd = 1.0f;
+    memcpy(&fps, &fpsBits, sizeof(fps));
+    memcpy(&spd, &spdBits, sizeof(spd));
+
+    int wasDegraded = ctx->alignRing.degraded;
+    depthAlignConfigure(&ctx->alignRing, eligible, setting, override, stereoActive, isLive,
+                        fps, spd);
+    depthAlignSetPaused(&ctx->alignRing, paused, now);
+
+    if (depthAlignWanted(&ctx->alignRing) && !ctx->alignRingGlReady && !ctx->alignRingGlFailed) {
+        ensureAlignRingGl(ctx);
+    }
+
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        uint64_t raw = atomic_load_explicit(&ctx->alignDepthSeq[i], memory_order_acquire);
+        if (raw == 0) {
+            continue;
+        }
+        uint64_t seq = raw & ~(1ULL << 63);
+        if ((raw & (1ULL << 63)) != 0) {
+            depthAlignMarkDepthSkipped(&ctx->alignRing, i, seq);
+        }
+        else {
+            depthAlignMarkDepthReady(&ctx->alignRing, i, seq, ctx->alignDepthIsCut[i]);
+        }
+    }
+
+    uint32_t inferSeq = atomic_load_explicit(&ctx->depthInferSeq, memory_order_acquire);
+    if (inferSeq != ctx->depthInferSeen) {
+        ctx->depthInferSeen = inferSeq;
+        int64_t inferNs = (int64_t)atomic_load_explicit(&ctx->depthLastInferNs,
+                                                        memory_order_relaxed);
+        depthAlignNoteInferenceNs(&ctx->alignRing, inferNs, now);
+    }
+    if (wasDegraded && !ctx->alignRing.degraded && depthAlignActive(&ctx->alignRing)) {
+        LOGEV("depth align recovered after throttle (avg infer %.1f ms <= 65%% of %.1f ms)",
+              ctx->alignRing.lastInferDurationNs / 1e6, ctx->alignRing.targetDelayNs / 1e6);
+    }
+
+    int active = depthAlignActive(&ctx->alignRing) && ctx->alignRingGlReady;
+    atomic_store_explicit(&ctx->depthAlignedActiveFlag, active, memory_order_release);
+    int64_t appliedNs = (active && !ctx->alignRing.paused) ? ctx->alignRing.appliedDelayNs : 0;
+    atomic_store_explicit(&ctx->depthAlignedAppliedDelayNs, appliedNs, memory_order_release);
+
+    if (ctx->stereoWaiting && active && ctx->alignRing.lastReadyDepthSlot >= 0) {
+        ctx->stereoWaiting = 0;
+        ctx->warpRedraw = 1;
+        LOGI("3d warping again (aligned) after %.0f ms", (now - ctx->stereoWaitNs) / 1e6);
+    }
+
+    DepthAlignStats st;
+    if (depthAlignTakeLogWindow(&ctx->alignRing, now, &st)) {
+        double n = st.windowPresented > 0 ? (double)st.windowPresented : 1.0;
+        LOGI("Depth align (%s, %.1f fps x%.2f, every %d, tau %d ms): "
+             "delay %.1f ms (target %.1f ms), "
+             "age[exact=%d 1f=%d 2f+=%d avg=%.1f ms worst=%.1f ms], "
+             "blends=%d, fallbacks=%d (total=%d), cuts=%d",
+             ctx->alignRing.degraded ? "degraded" : "active",
+             ctx->alignRing.contentFps, ctx->alignRing.playbackSpeed,
+             ctx->alignRing.inferEvery, ctx->depthTauAlignedMs,
+             ctx->alignRing.appliedDelayNs / 1e6,
+             ctx->alignRing.targetDelayNs / 1e6,
+             st.windowExact, st.windowAge1, st.windowAge2Plus,
+             st.windowAgeNsSum / n / 1e6, st.windowAgeNsWorst / 1e6,
+             st.windowBlends, st.windowFallbacks, st.totalFallbacks, st.windowCuts);
+    }
+}
+
+static void runDepthBlend(XrCtx* ctx, GLuint depthTexA, GLuint depthTexB, float mixFactor) {
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
+    glViewport(0, 0, ctx->depthTexW, ctx->depthTexH);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glDisable(GL_BLEND);
+    glUseProgram(ctx->depthBlendProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, depthTexA);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, depthTexB);
+    glUniform1f(ctx->depthBlendMixUniform, mixFactor);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void runUpsample2D(XrCtx* ctx, GLuint colorTex, GLuint depthTex, DepthCropRect crop) {
+    static const float IDENTITY[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->upsampleFbo);
+    glViewport(0, 0, ctx->upsampleWidth, ctx->upsampleHeight);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glUseProgram(ctx->upsampleProgram2d);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, colorTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, depthTex);
+    glUniformMatrix4fv(ctx->upsample2dTexMatrixUniform, 1, GL_FALSE, IDENTITY);
+    glUniform1f(ctx->upsample2dSigmaUniform, ctx->upsampleSigmaR);
+    glUniform1f(ctx->upsample2dSharpUniform, ctx->depthSharp);
+    glUniform4f(ctx->upsample2dCropUniform, crop.x0, crop.y0, crop.w, crop.h);
+    glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// Presents one delayed frame from the ring paired with its exact (or linearly
+// interpolated 50/60 fps) depth map, keeping audio, subtitles, danmaku and
+// room lighting aligned to the delayed picture.
+void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float separation) {
+    static const float IDENTITY[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    if (dec == NULL || dec->colorSlot < 0 || dec->colorSlot >= DEPTH_ALIGN_RING_SLOTS) {
+        return;
+    }
+    ctx->warpRedraw = 0;
+    ctx->depthReadIndex = atomic_load_explicit(&ctx->depthStagedIndex, memory_order_acquire);
+
+    GLuint colorTex = ctx->alignColorTex[dec->colorSlot];
+    GLuint depthTex = 0;
+    DepthCropRect slotCrop = depthCropFull();
+    int haveAlignDepth = 0;
+    if (dec->depthSlotA >= 0 && dec->depthSlotA < DEPTH_ALIGN_RING_SLOTS) {
+        waitForAlignDepthSlot(ctx, dec->depthSlotA);
+        slotCrop = ctx->alignDepthCrop[dec->depthSlotA];
+        haveAlignDepth = 1;
+        if (dec->depthSlotB >= 0 && dec->depthSlotB < DEPTH_ALIGN_RING_SLOTS
+                && dec->depthMix > 0.0f) {
+            waitForAlignDepthSlot(ctx, dec->depthSlotB);
+            runDepthBlend(ctx, ctx->alignDepthTex[dec->depthSlotA],
+                          ctx->alignDepthTex[dec->depthSlotB], dec->depthMix);
+            depthTex = ctx->alignBlendDepthTex;
+        }
+        else {
+            depthTex = ctx->alignDepthTex[dec->depthSlotA];
+        }
+    }
+    else {
+        waitForDepthSlot(ctx);
+        depthTex = ctx->depthTextures[ctx->depthReadIndex];
+        slotCrop = ctx->depthSlotCrop[ctx->depthReadIndex];
+        haveAlignDepth = atomic_load_explicit(&ctx->depthMapsStaged, memory_order_acquire) > 0;
+    }
+    if (slotCrop.w <= 1e-4f || slotCrop.h <= 1e-4f) {
+        slotCrop = depthCropFull();
+    }
+
+    int warping = ctx->swapchainStereo && ctx->stereoLive && !ctx->stereoWaiting && haveAlignDepth;
+    int upsampling = warping && ctx->depthModelGlReady && ctx->upsampleEnabled;
+    int occluding = upsampling && ctx->occlusionEnabled && separation > 0.0f;
+    int timing = ctx->timerSupported && !ctx->captureRequested;
+
+    int roomOn = roomEffective(ctx) > 0;
+    if (roomOn) {
+        prepareRoom(ctx);
+    }
+
+    if (timing && !ctx->timerPending[ctx->timerSlot]) {
+        pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->timerQueries[ctx->timerSlot]);
+    }
+
+    if (upsampling) {
+        runUpsample2D(ctx, colorTex, depthTex, slotCrop);
+    }
+    if (occluding) {
+        runOffsetSearch(ctx, separation, slotCrop);
+    }
+
+    int glowOn;
+    float glowLevel;
+    ambiEffective(ctx, &glowOn, &glowLevel);
+    int sampled = glowOn || roomOn;
+    if (!sampled) {
+        ctx->ambiSeeded = 0;
+    }
+    if (sampled) {
+        runFrameColorSample2D(ctx, colorTex);
+    }
+    if (glowOn) {
+        runGlowRender(ctx);
+    }
+    else {
+        ctx->glowDrawnOn = 0;
+    }
+
+    uint32_t imageIndex = 0;
+    XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    XrResult acqRes = xrAcquireSwapchainImage(ctx->swapchain, &acquireInfo, &imageIndex);
+    if (XR_FAILED(acqRes)) {
+        int64_t tNow = nowNs();
+        if (ctx->acquireFailStreak == 0
+                || tNow - ctx->lastAcquireFailLogNs >= 2000000000LL) {
+            LOGE("acquire image failed (aligned): %d (consecutive=%d)",
+                 (int)acqRes, ctx->acquireFailStreak + 1);
+            ctx->lastAcquireFailLogNs = tNow;
+        }
+        ctx->acquireFailStreak++;
+        ctx->warpRedraw = 1;
+        if (timing && !ctx->timerPending[ctx->timerSlot]) {
+            pfnEndQuery(GL_TIME_ELAPSED_EXT);
+            ctx->timerPending[ctx->timerSlot] = 1;
+            ctx->timerPendingFrames[ctx->timerSlot] = 0;
+            ctx->timerSlot = 1 - ctx->timerSlot;
+        }
+        return;
+    }
+    ctx->acquireFailStreak = 0;
+    XrSwapchainImageWaitInfo waitInfo = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(ctx->swapchain, &waitInfo);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           ctx->swapchainImages[imageIndex].image, 0);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+
+    glUseProgram(ctx->program2d);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, colorTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, upsampling ? ctx->upsampleTexture : depthTex);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, ctx->offsetTexture);
+    glUniformMatrix4fv(ctx->texMatrix2dUniform, 1, GL_FALSE, IDENTITY);
+    glUniform1f(ctx->occlusion2dUniform, occluding ? 1.0f : 0.0f);
+    glUniform1f(ctx->convergence2dUniform, ctx->convergence);
+    glUniform1f(ctx->dispTexels2dUniform, separation * ctx->upsampleWidth);
+    glUniform1f(ctx->lowResWidth2dUniform, (float)ctx->upsampleWidth);
+    glUniform1f(ctx->frameWidth2dUniform, (float)ctx->videoWidth);
+
+    int eyes = warping ? 2 : 1;
+    glUniform1f(ctx->srcInset2dUniform,
+                ctx->srcInsetOn ? 0.5f / (float)ctx->videoWidth : -1.0f);
+    glUniform1f(ctx->edgeFade2dUniform, (float)ctx->edgeFadePx / (float)ctx->videoWidth);
+    glUniform1f(ctx->depthCubic2dUniform, ctx->depthCubic && eyes == 2 ? 1.0f : 0.0f);
+    glUniform1f(ctx->sourceFormat2dUniform, (float)ctx->stereoSourceFormat);
+    glUniform4f(ctx->crop2dUniform, slotCrop.x0, slotCrop.y0, slotCrop.w, slotCrop.h);
+    glUniform1f(ctx->depthCropped2dUniform, !upsampling ? 1.0f : 0.0f);
+    setGradeUniforms(ctx, ctx->gradeOn2dUniform, ctx->grade2dUniform, ctx->gradeOn);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+
+    for (int eye = 0; eye < eyes; eye++) {
+        glViewport(eye * ctx->videoWidth, 0, ctx->videoWidth, ctx->videoHeight);
+        float disparity = (eyes == 2) ? ((eye == 0) ? separation : -separation) : 0.0f;
+        glUniform1f(ctx->disparity2dUniform, disparity);
+        glUniform1f(ctx->eyeIndex2dUniform, (float)eye);
+        glUniform1f(ctx->barTest2dUniform, 0.0f);
+        glUniform3f(ctx->tint2dUniform, 1.0f, 1.0f, 1.0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    if (ctx->captureRequested) {
+        ctx->captureRequested = 0;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    XrSwapchainImageReleaseInfo releaseInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(ctx->swapchain, &releaseInfo);
+    ctx->swapchainHasFrame = 1;
+    ctx->drawnEyes = eyes;
+
+    if (timing) {
+        if (!ctx->timerPending[ctx->timerSlot]) {
+            pfnEndQuery(GL_TIME_ELAPSED_EXT);
+            ctx->timerPending[ctx->timerSlot] = 1;
+            ctx->timerPendingFrames[ctx->timerSlot] = 0;
+            ctx->timerSlot = 1 - ctx->timerSlot;
+        }
+        int other = ctx->timerSlot;
+        if (ctx->timerPending[other]) {
+            GLuint ready = 0;
+            pfnGetQueryObjectuiv(ctx->timerQueries[other], GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
+            if (ready) {
+                GLuint64 elapsed = 0;
+                pfnGetQueryObjectui64v(ctx->timerQueries[other], GL_QUERY_RESULT_EXT, &elapsed);
+                ctx->timerPending[other] = 0;
+                ctx->timerPendingFrames[other] = 0;
+                if (elapsed > 0 && elapsed < 50000000ull) {
+                    ctx->gpuTotalNs += (int64_t)elapsed;
+                    ctx->gpuSamples++;
+                    ctx->overlayGpuTotalNs += (int64_t)elapsed;
+                    ctx->overlayGpuSamples++;
+                    rateBudgetGpu(&ctx->rateBudget, (int64_t)elapsed);
+                    if ((int64_t)elapsed > ctx->gpuMaxNs) {
+                        ctx->gpuMaxNs = (int64_t)elapsed;
+                    }
+                }
+                else {
+                    ctx->gpuDropped++;
+                    ctx->gpuLastDroppedNs = elapsed;
+                }
+            }
+            else if (++ctx->timerPendingFrames[other] > 90) {
+                ctx->timerPending[other] = 0;
+                ctx->timerPendingFrames[other] = 0;
+                LOGW("XR warp (aligned): gave up on a GPU timer query that never landed");
+            }
+        }
+    }
+
     if (roomOn) {
         renderRoom(ctx);
     }
-
-    // The room's pair is opened just above, but collected down here, on every
-    // frame rather than only the ones it drew: a query from the last frame it
-    // rendered still has to be picked up after it goes away.
     if (timing) {
         int roomOther = ctx->roomTimerSlot;
         if (ctx->roomTimerPending[roomOther]) {
@@ -843,7 +1383,6 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
                                        &elapsed);
                 ctx->roomTimerPending[roomOther] = 0;
                 ctx->roomTimerPendingFrames[roomOther] = 0;
-                // Same plausibility filter as the warp's, for the same reason
                 if (elapsed > 0 && elapsed < 50000000ull) {
                     ctx->roomGpuTotalNs += (int64_t)elapsed;
                     ctx->roomGpuSamples++;

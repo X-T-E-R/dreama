@@ -1827,10 +1827,75 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ensureVideoSwapchainStereo(ctx);
     }
 
+    // Reconcile per-frame depth alignment state for eligible local/DLNA/plugin VOD
+    // sessions (never PC streaming, AirPlay, or live streams).
+    int stereoModelActive = ctx->localMedia
+            && ctx->stereoMode == DEPTH_MODE_MODEL
+            && ctx->stereoLive
+            && ctx->stereoSourceFormat == STEREO_SRC_AUTO
+            && ctx->depthModelGlReady
+            && !depthGaveUpNow;
+    int64_t alignNowNs = nowNs();
+    syncDepthAlignState(ctx, stereoModelActive, alignNowNs);
+    int alignActive = depthAlignActive(&ctx->alignRing) && ctx->alignRingGlReady;
+
     // A switch of the 3D redraws the frame already latched, since the decoder
     // sends nothing while the picture stands still
     int redraw = ctx->warpRedraw && ctx->everRendered;
-    if ((newFrame || redraw) && ctx->shouldRender) {
+    if (alignActive && ctx->shouldRender) {
+        DepthAlignDecision dec;
+        depthAlignSelectPresent(&ctx->alignRing, alignNowNs, &dec);
+        int doPresent = dec.presentNow;
+        if (!doPresent && redraw && ctx->alignRing.presentedSlot >= 0) {
+            doPresent = 1;
+            dec.colorSlot = ctx->alignRing.presentedSlot;
+            if (ctx->alignRing.slots[dec.colorSlot].depthState == DEPTH_ALIGN_DEPTH_READY) {
+                dec.depthSlotA = dec.colorSlot;
+            }
+            else {
+                dec.depthSlotA = ctx->alignRing.lastReadyDepthSlot;
+            }
+            dec.depthSlotB = -1;
+            dec.depthMix = 0.0f;
+        }
+        if (doPresent && dec.colorSlot >= 0) {
+            int64_t startNs = nowNs();
+            renderVideoFrameAligned(ctx, &dec, separation);
+            int64_t elapsed = nowNs() - startNs;
+            ctx->statFrames++;
+            ctx->statTotalNs += elapsed;
+            if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
+            logWarpStats(ctx);
+        }
+        else if (redraw && ctx->alignRing.presentedSlot < 0) {
+            // Toggled 3D on while paused before any aligned ring frame arrived:
+            // draw immediately from the latched OES texture so screen updates.
+            int64_t startNs = nowNs();
+            float texMatrix[16];
+            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+            renderVideoFrame(ctx, texMatrix, separation);
+            int64_t elapsed = nowNs() - startNs;
+            ctx->statFrames++;
+            ctx->statTotalNs += elapsed;
+            if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
+            logWarpStats(ctx);
+        }
+        else if (ctx->everRendered && glowStale(ctx) && ctx->alignRing.presentedSlot >= 0) {
+            runFrameColorSample2D(ctx, ctx->alignColorTex[ctx->alignRing.presentedSlot]);
+            runGlowRender(ctx);
+            LOGI("glow redrawn on a still picture at %.2f", ctx->glowDrawnLevel);
+        }
+        if (newFrame) {
+            float texMatrix[16];
+            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+            int glowOn;
+            float glowLevel;
+            ambiEffective(ctx, &glowOn, &glowLevel);
+            int sampled = glowOn || roomEffective(ctx) > 0;
+            stepLetterboxBarDetect(ctx, texMatrix, sampled, 0);
+        }
+    }
+    else if ((newFrame || redraw) && ctx->shouldRender) {
         int64_t startNs = nowNs();
 
         float texMatrix[16];

@@ -766,6 +766,25 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
             glDeleteSync(ctx->depthFences[i]);
         }
     }
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        if (ctx->alignDepthFences[i] != NULL) {
+            glDeleteSync(ctx->alignDepthFences[i]);
+        }
+    }
+    if (ctx->alignRingGlReady) {
+        glDeleteFramebuffers(DEPTH_ALIGN_RING_SLOTS, ctx->alignCopyFbo);
+        glDeleteTextures(DEPTH_ALIGN_RING_SLOTS, ctx->alignColorTex);
+        glDeleteFramebuffers(1, &ctx->alignBlendFbo);
+        glDeleteTextures(1, &ctx->alignBlendDepthTex);
+        if (ctx->copyOesProgram != 0) glDeleteProgram(ctx->copyOesProgram);
+        if (ctx->depthBlendProgram != 0) glDeleteProgram(ctx->depthBlendProgram);
+        if (ctx->program2d != 0) glDeleteProgram(ctx->program2d);
+        if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
+        if (ctx->ambiProgram2d != 0) glDeleteProgram(ctx->ambiProgram2d);
+    }
+    if (ctx->alignDepthTex[0] != 0) {
+        glDeleteTextures(DEPTH_ALIGN_RING_SLOTS, ctx->alignDepthTex);
+    }
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         if (ctx->captureFences[i] != NULL) {
             glDeleteSync(ctx->captureFences[i]);
@@ -955,7 +974,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
                                                        jint ambiLevel, jboolean roomLight,
                                                        jint envResTier, jboolean localMedia,
                                                        jboolean startStereoLive,
-                                                       jint initialSourceFormat) {
+                                                       jint initialSourceFormat,
+                                                       jboolean depthAlignedEligible,
+                                                       jboolean depthAlignedSetting) {
     XrCtx* ctx = calloc(1, sizeof(XrCtx));
     pthread_mutex_init(&ctx->localCmdLock, NULL);
     ctx->localCmdLockReady = 1;
@@ -1023,8 +1044,37 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // is normalised against over 150 ms, whatever rate the model runs at. A
     // scene cut starts both again rather than smoothing across it.
     ctx->depthTauMs = DEPTH_TAU_DEFAULT_MS;
+    ctx->depthTauAlignedMs = DEPTH_TAU_ALIGNED_DEFAULT_MS;
     ctx->rangeTauMs = DEPTH_RANGE_TAU_DEFAULT_MS;
     ctx->depthCutLevel = 1;
+    atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
+    atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
+    atomic_init(&ctx->depthAlignedOverride, -1);
+    atomic_init(&ctx->depthAlignedPaused, 0);
+    atomic_init(&ctx->depthAlignedLive, 0);
+    {
+        float initFps = fps > 0 ? (float)fps : 30.0f;
+        float initSpd = 1.0f;
+        uint32_t fpsBits = 0, spdBits = 0;
+        memcpy(&fpsBits, &initFps, sizeof(fpsBits));
+        memcpy(&spdBits, &initSpd, sizeof(spdBits));
+        atomic_init(&ctx->depthAlignedFpsBits, fpsBits);
+        atomic_init(&ctx->depthAlignedSpeedBits, spdBits);
+    }
+    atomic_init(&ctx->depthAlignedAppliedDelayNs, 0);
+    atomic_init(&ctx->depthAlignedActiveFlag, 0);
+    atomic_init(&ctx->depthAlignResetSeq, 0);
+    atomic_init(&ctx->depthLastInferNs, 0);
+    atomic_init(&ctx->depthInferSeq, 0);
+    depthAlignInit(&ctx->alignRing);
+    depthAlignCutReset(&ctx->alignCutState);
+    for (int i = 0; i < DEPTH_PAIRS; i++) {
+        ctx->pairAlignSlot[i] = -1;
+    }
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        ctx->alignDepthCrop[i] = depthCropFull();
+        atomic_init(&ctx->alignDepthSeq[i], 0);
+    }
     // 0.25 measured best on a captured frame: same 5 px edge as tighter
     // values with a tenth of the speckle
     ctx->upsampleSigmaR = 0.25f;

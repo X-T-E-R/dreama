@@ -93,6 +93,21 @@ void readStartKnobs(XrCtx* ctx) {
             LOGEV("depth gpu post %d", gpuPost);
         }
     }
+    {
+        char av[PROP_VALUE_MAX];
+        av[0] = '\0';
+        int ov = -1;
+        if (__system_property_get(PROP_DEPTH_ALIGNED, av) > 0 && av[0] != '\0') {
+            ov = av[0] != '0' ? 1 : 0;
+        }
+        int was = atomic_load_explicit(&ctx->depthAlignedOverride, memory_order_relaxed);
+        if (ov != was) {
+            atomic_store_explicit(&ctx->depthAlignedOverride, ov, memory_order_relaxed);
+            LOGEV("depth aligned override %d", ov);
+        }
+    }
+    propIntEvent(PROP_DEPTH_TAU_ALIGNED, &ctx->depthTauAlignedMs, DEPTH_TAU_MAX_MS,
+                 "depth aligned tau ms");
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -200,6 +215,21 @@ void pollCaptureRequest(XrCtx* ctx) {
             LOGEV("depth gpu post %d", gpuPost);
         }
     }
+    {
+        char av[PROP_VALUE_MAX];
+        av[0] = '\0';
+        int ov = -1;
+        if (__system_property_get(PROP_DEPTH_ALIGNED, av) > 0 && av[0] != '\0') {
+            ov = av[0] != '0' ? 1 : 0;
+        }
+        int was = atomic_load_explicit(&ctx->depthAlignedOverride, memory_order_relaxed);
+        if (ov != was) {
+            atomic_store_explicit(&ctx->depthAlignedOverride, ov, memory_order_relaxed);
+            LOGEV("depth aligned override %d", ov);
+        }
+    }
+    propIntEvent(PROP_DEPTH_TAU_ALIGNED, &ctx->depthTauAlignedMs, DEPTH_TAU_MAX_MS,
+                 "depth aligned tau ms");
     // 1 lifts the glow to a steady luma and rolls a dark edge off, as shipped,
     // 0 draws it straight from the sample. Said in the log when it moves.
     propIntEvent(PROP_GLOW_NORM, &ctx->glowNorm, 1, "glow normalisation");
