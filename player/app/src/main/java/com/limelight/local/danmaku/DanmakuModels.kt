@@ -45,12 +45,13 @@ enum class DanmakuCurvatureMode(val nativeCode: Int) {
     }
 }
 
-/** Danmaku zone placement per ux-spec.md §6.13 (matches XrShared.DANMAKU_POS_*). */
+/** Danmaku zone placement per ux-spec.md §6.13 + surround band (matches XrShared.DANMAKU_POS_*). */
 enum class DanmakuPosition(val nativeCode: Int) {
     CROSS(XrShared.DANMAKU_POS_CROSS),
     ABOVE(XrShared.DANMAKU_POS_ABOVE),
     BELOW(XrShared.DANMAKU_POS_BELOW),
-    INSIDE(XrShared.DANMAKU_POS_INSIDE);
+    INSIDE(XrShared.DANMAKU_POS_INSIDE),
+    SURROUND(XrShared.DANMAKU_POS_SURROUND);
 
     companion object {
         @JvmStatic
@@ -378,6 +379,35 @@ object DanmakuDepthMath {
     const val ZONE_TEX_MARGIN_DEG = 2.0f
     const val CROSS_FEATHER_DEG = 4.0f
     const val INSIDE_FEATHER_DEG = 1.5f
+    const val SURROUND_FEATHER_DEG = 12.0f
+    const val SURROUND_SPAN_DEG = 150.0f
+    const val SURROUND_RADIUS_MAX_M = 1.8f
+    const val SURROUND_RADIUS_MIN_M = 1.0f
+    const val SURROUND_SCREEN_MARGIN_M = 0.4f
+    const val SURROUND_DEFAULT_CENTER_DEG = -28.0f
+    const val SURROUND_MIN_CENTER_DEG = -50.0f
+    const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
+
+    @JvmStatic
+    fun surroundRadiusM(screenDistM: Float): Float {
+        val d = if (screenDistM > 0.0f) screenDistM else 3.0f
+        return (d - SURROUND_SCREEN_MARGIN_M).coerceIn(SURROUND_RADIUS_MIN_M, SURROUND_RADIUS_MAX_M)
+    }
+
+    @JvmStatic
+    fun computeSurroundVerticalBounds(
+        screenBotWorldElevDeg: Float,
+        rows: Int,
+        fontDeg: Float,
+    ): FloatArray {
+        val r = rows.coerceIn(1, 5)
+        val f = if (fontDeg > 0.5f) fontDeg else 1.4f
+        val h = stripHeightDeg(r, f)
+        val maxTop = screenBotWorldElevDeg - SURROUND_SCREEN_CLEARANCE_DEG
+        val center = min(SURROUND_DEFAULT_CENTER_DEG, maxTop - h * 0.5f)
+            .coerceAtLeast(SURROUND_MIN_CENTER_DEG)
+        return floatArrayOf(center, center + h * 0.5f, center - h * 0.5f)
+    }
 
     /** Exact vertical FOV for a rectangular screen: 2 * atan(tan(H/2) / widthOverHeight). */
     @JvmStatic
@@ -476,6 +506,25 @@ object DanmakuDepthMath {
         debugLiftInsideCap: Boolean = false,
     ): DanmakuDepthBands {
         val d = if (screenDistM > 0.25f) screenDistM else 3.0f
+        if (position == DanmakuPosition.SURROUND) {
+            val r = surroundRadiusM(d)
+            return DanmakuDepthBands(
+                farPhiDeg = 0.0f,
+                midPhiDeg = 0.0f,
+                nearPhiDeg = 0.0f,
+                farDistM = r,
+                midDistM = r,
+                nearDistM = r,
+                maxPhiDeg = 0.0f,
+                farPct = 0.0f,
+                midPct = 0.0f,
+                nearPct = 0.0f,
+                appliedSpreadPct = 0.0f,
+                maxFloatPct = 0.0f,
+                clampedByDist = false,
+                clampedByInside = false,
+            )
+        }
         val fMax = maxFloatPctAtDist(d)
         val maxPhi = maxPhiAtDistDeg(d)
 
@@ -634,6 +683,7 @@ object DanmakuDepthMath {
         requestedGapDeg: Float = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
         requestedRows: Int = DanmakuSettings.DEFAULT_STRIP_ROWS,
         screenPitchDeg: Float? = null,
+        screenBotWorldElevDeg: Float? = null,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(30.0f, 90.0f)
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
@@ -642,6 +692,41 @@ object DanmakuDepthMath {
         // A6: Zone top/bot stay screen-relative (attached to screenPose's plane), while "does it fit"
         // uses world elevation limits (+55 deg above / -50 deg below) against the possibly tilted screen.
         val elev = screenCenterElevDeg.coerceIn(-85.0f, 85.0f)
+        if (requestedPos == DanmakuPosition.SURROUND) {
+            val r = requestedRows.coerceIn(1, 5)
+            val scrBot = screenBotWorldElevDeg ?: (elev - vFov * 0.5f)
+            val bounds = computeSurroundVerticalBounds(scrBot, r, fDeg)
+            val top = bounds[1]
+            val bot = bounds[2]
+            val h = max(0.5f, top - bot)
+            val texW = XrShared.DANMAKU_TEX_W
+            val paddedH = h + ZONE_TEX_MARGIN_DEG
+            val marginV = (ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH
+            val density = texW.toFloat() / SURROUND_SPAN_DEG
+            val rawTexH = (density * paddedH).roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_H)
+            val texH = ((rawTexH + 3) and 3.inv()).coerceAtMost(XrShared.DANMAKU_TEX_H)
+            return DanmakuZoneLayout(
+                effectivePos = DanmakuPosition.SURROUND,
+                clampMask = 0,
+                widthDeg = SURROUND_SPAN_DEG,
+                overhangDeg = 0.0f,
+                minWidthDeg = SURROUND_SPAN_DEG,
+                maxWidthDeg = SURROUND_SPAN_DEG,
+                topElevDeg = top,
+                botElevDeg = bot,
+                heightDeg = h,
+                gapDeg = 0.0f,
+                rows = r,
+                trackCount = r,
+                picOverlapTopFrac = 0.0f,
+                picOverlapBotFrac = 0.0f,
+                texMarginV = marginV,
+                isViewerCylinder = cylinderSupported,
+                featherDeg = SURROUND_FEATHER_DEG,
+                texW = texW,
+                texH = texH,
+            )
+        }
         val effPitch = (screenPitchDeg ?: -elev).coerceIn(-85.0f, 85.0f)
         val maxTopRel = computeScreenPlaneRelLimitDeg(elev, effPitch, ABOVE_MAX_TOP_DEG, isUpper = true)
         val minBotRel = computeScreenPlaneRelLimitDeg(elev, effPitch, BELOW_MIN_BOT_DEG, isUpper = false)
@@ -791,6 +876,7 @@ object DanmakuDepthMath {
                     resolveBelow(requestedOverhangDeg, requestedGapDeg, requestedRows, clampMask)
                 }
             }
+            DanmakuPosition.SURROUND -> error("Handled above")
         }
     }
 

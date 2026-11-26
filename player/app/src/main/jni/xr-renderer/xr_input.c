@@ -1002,6 +1002,7 @@ void recentreScreen(XrCtx* ctx) {
         ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         ctx->poseDirty = 1;
     }
+    ctx->danmaku.surroundReanchorPending = 1;
     Vec3 back = { 0.0f, 0.0f, 1.0f };
     Vec3 fwd = quatRotate(was.orientation, back);
     XrVector3f p = pose->position;
@@ -5015,6 +5016,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
     ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+    ctx->danmaku.surroundReanchorPending = 1;
     ctx->placementValid = 1;
     ctx->poseNeedsCurveMigration = 1;
     ctx->sliderSeen = 0;

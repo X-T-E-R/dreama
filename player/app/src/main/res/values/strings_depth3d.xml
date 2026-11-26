@@ -805,6 +805,7 @@
     <string name="vr_palette_dm_pos_cross">跨屏</string>
     <string name="vr_palette_dm_pos_above">上方</string>
     <string name="vr_palette_dm_pos_below">下方</string>
+    <string name="vr_palette_dm_pos_surround">环绕</string>
     <string name="vr_palette_dm_pos_inside">屏内</string>
     <string name="vr_palette_danmaku_more_zone">更多：弹幕区 · 字号 · 屏蔽</string>
     <string name="vr_palette_danmaku_more_look">字号 · 速度</string>
@@ -815,6 +816,8 @@
     <string name="vr_palette_dm_rows_fmt">%1$d 行</string>
     <string name="vr_palette_dm_gap_overlap_fmt">压住 %1$s°</string>
     <string name="vr_palette_dm_width_inside_disabled">屏内时和屏幕一样宽</string>
+    <string name="vr_palette_dm_width_surround_disabled">环绕固定 150° 水平视角</string>
+    <string name="vr_palette_dm_gap_surround_disabled">环绕自动位于画面下方</string>
     <string name="vr_palette_dm_depth_cross_hint">在画面前面 · 去 3D 页调</string>
     <string name="vr_palette_dm_depth_inside_hint">屏内最多浮 10%%</string>
     <string name="vr_palette_dm_unsupported_banner">这个片源没有弹幕 · 下面的设置对所有片子生效</string>

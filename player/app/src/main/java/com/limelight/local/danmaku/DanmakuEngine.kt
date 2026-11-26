@@ -215,7 +215,27 @@ class DanmakuEngine(
         // Preserve 0.9 : 1.0 : 1.1 ratio across depth bands while guaranteeing v_near <= 12 deg/s (§6.13)
         val rawMidSpeed = fovW / settings.transitDurationSec()
         val scaleCap = min(1.0f, MAX_SCROLL_DEG_PER_SEC / max(0.01f, rawMidSpeed * 1.1f))
-        val speedDegPerSec = rawMidSpeed * scaleCap
+        val baseSpeedDegPerSec = rawMidSpeed * scaleCap
+        val speedDegPerSec = if (zone.effectivePos == DanmakuPosition.SURROUND) {
+            // S1: Define surround angular speed so full-arc travel time matches ABOVE strip at same speed.
+            val aboveRef = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.ABOVE,
+                screenFovDeg = fovW,
+                screenVFovDeg = vFov,
+                screenCenterElevDeg = 0.0f,
+                cylinderSupported = cylinderSupported,
+                roomOn = roomOn,
+                roomMaxWidthDeg = roomMaxWidthDeg,
+                area = settings.area,
+                fontDeg = fontDeg,
+                requestedOverhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
+                requestedGapDeg = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
+                requestedRows = settings.rows,
+            )
+            baseSpeedDegPerSec * (zone.widthDeg / max(1.0f, aboveRef.widthDeg))
+        } else {
+            baseSpeedDegPerSec
+        }
 
         // §6.13 density scaling: cap grows proportionally to W/S up to 2.0x (never exceeds DANMAKU_MAX_ITEMS)
         val widthRatio = (zone.widthDeg / fovW).coerceIn(1.0f, 2.0f)
@@ -230,6 +250,7 @@ class DanmakuEngine(
                 val topFixedRows = ceil(zone.rows / 2.0).toInt().coerceAtLeast(1)
                 max(1, zone.rows - topFixedRows)
             }
+            DanmakuPosition.SURROUND -> 1
             else -> min(MAX_BOTTOM_ROWS, scrollTracks)
         }
 
@@ -258,6 +279,9 @@ class DanmakuEngine(
 
     /** Computes angular speed for a given depth band (`0.9 : 1.0 : 1.1` when layered, capped at 12°/s). */
     fun bandSpeedDegPerSec(m: TrackLayoutMetrics, band: DanmakuLayerBand, layered: Boolean): Float {
+        if (m.effectivePos == DanmakuPosition.SURROUND) {
+            return m.speedDegPerSec
+        }
         val mul = if (layered) band.speedScale() else 1.0f
         return min(MAX_SCROLL_DEG_PER_SEC, m.speedDegPerSec * mul)
     }
@@ -1088,6 +1112,7 @@ class DanmakuEngine(
     private fun findFreeTopTrack(m: TrackLayoutMetrics): Int {
         val maxTopRows = when (m.effectivePos) {
             DanmakuPosition.ABOVE, DanmakuPosition.BELOW -> ceil(m.scrollTrackCount / 2.0).toInt().coerceAtLeast(1)
+            DanmakuPosition.SURROUND -> 1
             else -> m.scrollTrackCount
         }
         for (track in 0 until maxTopRows) {
@@ -1155,7 +1180,8 @@ class DanmakuEngine(
         depthBands: DanmakuDepthBands,
         newlySpawned: MutableList<ActiveDanmakuItem>,
     ) {
-        val isStrip = m.effectivePos == DanmakuPosition.ABOVE || m.effectivePos == DanmakuPosition.BELOW
+        val isStrip = m.effectivePos == DanmakuPosition.ABOVE || m.effectivePos == DanmakuPosition.BELOW ||
+            m.effectivePos == DanmakuPosition.SURROUND
         val scrollSlots = if (isStrip) m.scrollTrackCount.coerceIn(1, 5) else PREVIEW_BANDS.size
         val layered = depthBands.appliedSpreadPct > 0.1f
         val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG

@@ -172,6 +172,25 @@ void overlayComputeDepthLayersPctForViewer(float contentPhiDeg, int floatAuto,
     }
     memset(out, 0, sizeof(*out));
     float d = screenDistM > 0.25f ? screenDistM : 3.0f;
+    if (position == DANMAKU_POS_SURROUND) {
+        // S1: Surround band sits at real cylindrical radius R (no extra stereoscopic pop-out).
+        float r = overlaySurroundRadiusM(d);
+        out->farDistM = r;
+        out->midDistM = r;
+        out->nearDistM = r;
+        out->farPhiDeg = 0.0f;
+        out->midPhiDeg = 0.0f;
+        out->nearPhiDeg = 0.0f;
+        out->farPct = 0.0f;
+        out->midPct = 0.0f;
+        out->nearPct = 0.0f;
+        out->appliedSpreadPct = 0.0f;
+        out->appliedDeltaDeg = 0.0f;
+        out->maxFloatPct = 0.0f;
+        out->maxPhiDeg = 0.0f;
+        return;
+    }
+
     float fMax = overlayMaxFloatPctAtDist(d);
     float maxPhi = overlayMaxPhiAtDistDeg(d);
     // M1: Enforce the 1.50 m comfort floor and 1.5 deg vergence cap against the real viewer
@@ -1098,8 +1117,52 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
     }
 
     int pos = cfg->requestedPos;
-    if (pos < DANMAKU_POS_CROSS || pos > DANMAKU_POS_INSIDE) {
+    if (pos < DANMAKU_POS_CROSS || pos > DANMAKU_POS_SURROUND) {
         pos = DANMAKU_POS_ABOVE;
+    }
+
+    if (pos == DANMAKU_POS_SURROUND) {
+        int r = cfg->requestedRows;
+        if (r < OVERLAY_STRIP_MIN_ROWS) r = OVERLAY_STRIP_MIN_ROWS;
+        if (r > OVERLAY_STRIP_MAX_ROWS) r = OVERLAY_STRIP_MAX_ROWS;
+        float scrBotElev = cfg->hasScreenBotWorldElev
+                ? cfg->screenBotWorldElevDeg : (elev - V * 0.5f);
+        float centerElev = 0.0f, topElev = 0.0f, botElev = 0.0f;
+        overlayComputeSurroundVerticalBounds(scrBotElev, r, fontDeg,
+                                             &centerElev, &topElev, &botElev);
+        out->effectivePos = DANMAKU_POS_SURROUND;
+        out->clampMask = 0;
+        out->widthDeg = OVERLAY_SURROUND_SPAN_DEG;
+        out->overhangDeg = 0.0f;
+        out->minWidthDeg = OVERLAY_SURROUND_SPAN_DEG;
+        out->maxWidthDeg = OVERLAY_SURROUND_SPAN_DEG;
+        out->topElevDeg = topElev;
+        out->botElevDeg = botElev;
+        out->heightDeg = topElev - botElev;
+        out->gapDeg = 0.0f;
+        out->rows = r;
+        out->trackCount = r;
+        out->featherDeg = OVERLAY_SURROUND_FEATHER_DEG;
+        out->picOverlapTopFrac = 0.0f;
+        out->picOverlapBotFrac = 0.0f;
+        out->picU0 = 1.0f;
+        out->picU1 = 0.0f;
+        out->picV0 = 1.0f;
+        out->picV1 = 0.0f;
+        out->isViewerCylinder = canCurve ? 1 : 0;
+
+        int texW = DANMAKU_TEX_W;
+        float paddedH = out->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG;
+        out->texMarginV = (OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH;
+        float density = (float)texW / OVERLAY_SURROUND_SPAN_DEG;
+        int texH = (int)roundf(density * paddedH);
+        if (texH < 64) texH = 64;
+        if (texH > DANMAKU_TEX_H) texH = DANMAKU_TEX_H;
+        texH = (texH + 3) & ~3;
+        if (texH > DANMAKU_TEX_H) texH = DANMAKU_TEX_H;
+        out->texW = texW;
+        out->texH = texH;
+        return;
     }
 
     // §6.13: CROSS needs at least S + 8 deg. On flat-only headsets (max 60 deg) where
@@ -1261,6 +1324,138 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
 
     out->texW = texW;
     out->texH = texH;
+}
+
+float overlaySurroundRadiusM(float screenDistM) {
+    float d = screenDistM > 0.0f ? screenDistM : 3.0f;
+    float r = d - OVERLAY_SURROUND_SCREEN_MARGIN_M;
+    if (r > OVERLAY_SURROUND_RADIUS_MAX_M) {
+        r = OVERLAY_SURROUND_RADIUS_MAX_M;
+    }
+    if (r < OVERLAY_SURROUND_RADIUS_MIN_M) {
+        r = OVERLAY_SURROUND_RADIUS_MIN_M;
+    }
+    return r;
+}
+
+void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos,
+                                 int headValid, int forceReanchor) {
+    if (st == NULL || !headValid) {
+        return;
+    }
+    if (!st->valid || forceReanchor) {
+        st->pos = headPos;
+        st->valid = 1;
+        return;
+    }
+    Vec3 delta = vecSub(headPos, st->pos);
+    float distSq = vecDot(delta, delta);
+    if (distSq > OVERLAY_SURROUND_REANCHOR_DIST_M * OVERLAY_SURROUND_REANCHOR_DIST_M) {
+        st->pos = headPos;
+    }
+}
+
+void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
+                                          float* outCenterElevDeg, float* outTopElevDeg,
+                                          float* outBotElevDeg) {
+    int r = rows;
+    if (r < OVERLAY_STRIP_MIN_ROWS) r = OVERLAY_STRIP_MIN_ROWS;
+    if (r > OVERLAY_STRIP_MAX_ROWS) r = OVERLAY_STRIP_MAX_ROWS;
+    float f = fontDeg > 0.5f ? fontDeg : 1.4f;
+    float h = stripHeightDeg(r, f);
+    float maxTop = screenBotWorldElevDeg - OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG;
+    float center = OVERLAY_SURROUND_DEFAULT_CENTER_DEG;
+    if (maxTop - h * 0.5f < center) {
+        center = maxTop - h * 0.5f;
+    }
+    if (center < OVERLAY_SURROUND_MIN_CENTER_DEG) {
+        center = OVERLAY_SURROUND_MIN_CENTER_DEG;
+    }
+    if (outCenterElevDeg != NULL) *outCenterElevDeg = center;
+    if (outTopElevDeg != NULL) *outTopElevDeg = center + h * 0.5f;
+    if (outBotElevDeg != NULL) *outBotElevDeg = center - h * 0.5f;
+}
+
+int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
+                                  int cylinderSupported, const OverlayDanmakuZoneLayout* layout,
+                                  OverlaySurfaceGeom* out) {
+    if (out == NULL || layout == NULL || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    float r = overlaySurroundRadiusM(screenDistM);
+    float halfMarginDeg = OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f;
+    float topRad = degToRad(clampf(layout->topElevDeg + halfMarginDeg, -80.0f, 80.0f));
+    float botRad = degToRad(clampf(layout->botElevDeg - halfMarginDeg, -80.0f, 80.0f));
+    float yTop = r * tanf(topRad);
+    float yBot = r * tanf(botRad);
+    float cylH = yTop - yBot;
+    if (cylH <= 1e-4f) {
+        return 0;
+    }
+    float yCenter = 0.5f * (yTop + yBot);
+    float centralAngle = clampf(degToRad(layout->widthDeg), 1e-3f, CYLINDER_MAX_ANGLE);
+    float arcW = r * centralAngle;
+
+    // Screen azimuth relative to viewer anchor around world up (+Y):
+    // OpenXR cylinder u=0.5 sits along local -Z, and rotating (0,0,-1) by yaw around +Y gives
+    // (-sin(yaw), 0, -cos(yaw)), so yaw = atan2(-dx, -dz) aligns u=0.5 straight with the screen.
+    float dx = screenPose.position.x - anchorPos.x;
+    float dz = screenPose.position.z - anchorPos.z;
+    float yaw = (dx * dx + dz * dz > 1e-6f)
+            ? atan2f(-dx, -dz) : screenPoseYaw(screenPose.orientation);
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+
+    out->useCylinder = cylinderSupported ? 1 : 0;
+    out->axisPose.orientation = axisAngleQuat(worldUp, yaw);
+    out->axisPose.position.x = anchorPos.x;
+    out->axisPose.position.y = anchorPos.y + yCenter;
+    out->axisPose.position.z = anchorPos.z;
+    out->radius = r;
+    out->centralAngle = centralAngle;
+    out->aspectRatio = arcW / cylH;
+    return 1;
+}
+
+int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
+                                     OverlaySurroundSegment* outSegs, int maxSegs) {
+    if (cylSurf == NULL || outSegs == NULL || maxSegs <= 0
+            || cylSurf->radius <= 1e-4f || cylSurf->centralAngle <= 1e-4f
+            || cylSurf->aspectRatio <= 1e-4f) {
+        return 0;
+    }
+    float spanDeg = cylSurf->centralAngle * (180.0f / (float)M_PI);
+    int n = (int)ceilf((spanDeg / OVERLAY_SURROUND_FLAT_SEG_MAX_DEG) - 1e-4f);
+    if (n < 1) n = 1;
+    if (n > maxSegs) n = maxSegs;
+    if (n > OVERLAY_SURROUND_MAX_SEGMENTS) n = OVERLAY_SURROUND_MAX_SEGMENTS;
+
+    float r = cylSurf->radius;
+    float segAngle = cylSurf->centralAngle / (float)n;
+    float segW = 2.0f * r * tanf(segAngle * 0.5f);
+    float segH = (r * cylSurf->centralAngle) / cylSurf->aspectRatio;
+    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    Vec3 forwardAtR = { 0.0f, 0.0f, -r };
+
+    for (int i = 0; i < n; i++) {
+        float u0 = (float)i / (float)n;
+        float u1 = (float)(i + 1) / (float)n;
+        float uMid = 0.5f * (u0 + u1);
+        // u=0 is left (+centralAngle/2 around +Y), u=1 is right (-centralAngle/2 around +Y)
+        float localYaw = (0.5f - uMid) * cylSurf->centralAngle;
+        XrQuaternionf segOri = quatNorm(quatMul(cylSurf->axisPose.orientation,
+                                                axisAngleQuat(worldUp, localYaw)));
+        Vec3 off = quatRotate(segOri, forwardAtR);
+        outSegs[i].pose.orientation = segOri;
+        outSegs[i].pose.position.x = cylSurf->axisPose.position.x + off.x;
+        outSegs[i].pose.position.y = cylSurf->axisPose.position.y + off.y;
+        outSegs[i].pose.position.z = cylSurf->axisPose.position.z + off.z;
+        outSegs[i].width = segW;
+        outSegs[i].height = segH;
+        outSegs[i].u0 = u0;
+        outSegs[i].u1 = u1;
+    }
+    return n;
 }
 
 int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
@@ -1491,6 +1686,7 @@ int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
                              float* outU, float* outV, Vec3* outHitWorld) {
     if (surf == NULL || layout == NULL
             || layout->effectivePos == DANMAKU_POS_INSIDE
+            || layout->effectivePos == DANMAKU_POS_SURROUND
             || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
         return 0;
     }
@@ -1645,7 +1841,8 @@ void overlayStepDanmakuZoneDrag(DanmakuZoneDragState* st,
     st->prevTrigger = in->triggerDown;
     st->prevB = in->btnB;
 
-    if (!in->eligible || in->layout.effectivePos == DANMAKU_POS_INSIDE) {
+    if (!in->eligible || in->layout.effectivePos == DANMAKU_POS_INSIDE
+            || in->layout.effectivePos == DANMAKU_POS_SURROUND) {
         st->active = 0;
         st->hover = 0;
         st->handHolding = 0;

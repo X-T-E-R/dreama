@@ -237,16 +237,24 @@ class PaletteStateAndPersistenceTest {
         assertEquals(0b0111, dm.activeRowMask()) // rows 0,1,2 adjustable; row 3 is nav
         assertEquals(DanmakuPosition.ABOVE, dm.global.danmakuPosition)
 
-        // F3: Row 0 Position chip order is strictly 上方 (0), 下方 (1), 跨屏 (2), 屏内 (3)
+        // F3 + Part B: Row 0 Position chip order is strictly 上方 (0), 下方 (1), 环绕 (2), 跨屏 (3), 屏内 (4)
         assertEquals(
-            listOf(DanmakuPosition.ABOVE, DanmakuPosition.BELOW, DanmakuPosition.CROSS, DanmakuPosition.INSIDE),
+            listOf(
+                DanmakuPosition.ABOVE,
+                DanmakuPosition.BELOW,
+                DanmakuPosition.SURROUND,
+                DanmakuPosition.CROSS,
+                DanmakuPosition.INSIDE,
+            ),
             PaletteController.DANMAKU_POS_CHIP_ORDER.toList(),
         )
         dm.selectChip(0, 1) // chip 1 -> BELOW
         assertEquals(DanmakuPosition.BELOW, dm.global.danmakuPosition)
-        dm.selectChip(0, 2) // chip 2 -> CROSS
+        dm.selectChip(0, 2) // chip 2 -> SURROUND
+        assertEquals(DanmakuPosition.SURROUND, dm.global.danmakuPosition)
+        dm.selectChip(0, 3) // chip 3 -> CROSS
         assertEquals(DanmakuPosition.CROSS, dm.global.danmakuPosition)
-        dm.selectChip(0, 3) // chip 3 -> INSIDE
+        dm.selectChip(0, 4) // chip 4 -> INSIDE
         assertEquals(DanmakuPosition.INSIDE, dm.global.danmakuPosition)
         dm.selectChip(0, 0) // chip 0 -> ABOVE
         assertEquals(DanmakuPosition.ABOVE, dm.global.danmakuPosition)
@@ -1386,5 +1394,67 @@ class PaletteStateAndPersistenceTest {
         // Raising screen to +38 deg triggers ABOVE -> BELOW fallback -> displayed banner changes -> hash MUST change!
         c.screenCenterElevDeg = 38.0f
         assertNotEquals("Fallback state change must invalidate palette renderHash", h0, c.renderHash())
+    }
+
+    @Test
+    fun partBSurroundDanmakuPaletteRowOrderNoTruncationPersistenceAndRows() {
+        // 1. Palette row has exactly 5 entries in order: 上方 / 下方 / 环绕 / 跨屏 / 屏内
+        val labels = PaletteController.danmakuPosChipLabels()
+        assertEquals(listOf("上方", "下方", "环绕", "跨屏", "屏内"), labels.toList())
+        assertEquals(5, PaletteController.DANMAKU_POS_CHIP_ORDER.size)
+
+        val c = PaletteController(danmakuSupported = true)
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        assertEquals(5, c.chipCount(XrShared.PALETTE_TAB_DANMAKU, 0, 0))
+
+        // 2. Compact 5-chip geometry fits cleanly without truncation inside PALETTE_CTRL_W (592 px):
+        //    gap = 6 px -> chipW = (592 - 24) / 5 = 113.6 px (2 CJK chars at 28 px take ~56 px, leaving > 55 px margin!)
+        val chipW = PaletteController.chipWidthForCount(5)
+        val gap = PaletteController.chipGapForCount(5)
+        assertEquals(6f, gap, 1e-4f)
+        assertEquals(113.6f, chipW, 0.05f)
+        assertTrue("Chip width must comfortably fit 2-char CJK label without truncation", chipW >= 100f)
+
+        // Hit-testing every chip center maps to the exact expected DanmakuPosition in order
+        val expectedOrder = listOf(
+            DanmakuPosition.ABOVE,
+            DanmakuPosition.BELOW,
+            DanmakuPosition.SURROUND,
+            DanmakuPosition.CROSS,
+            DanmakuPosition.INSIDE,
+        )
+        for (i in expectedOrder.indices) {
+            val centerX = XrShared.PALETTE_CTRL_OFFSET_X + i * (chipW + gap) + chipW * 0.5f
+            assertEquals(i, PaletteController.hitChipIndex(centerX, 5))
+            c.selectChip(0, i)
+            assertEquals(expectedOrder[i], c.global.danmakuPosition)
+        }
+
+        // 3. Selecting SURROUND: Page 1 reuses strip rows (default 3, 1..5), width & gap disabled
+        c.selectChip(0, PaletteController.danmakuPositionToChipIndex(DanmakuPosition.SURROUND))
+        assertEquals(DanmakuPosition.SURROUND, c.global.danmakuPosition)
+        c.stepPage(-1) // Page 1
+        assertEquals(1, c.danmakuPage)
+        assertEquals(0b0100, c.activeRowMask()) // only row 2 (rows) active; rows 0 (width) & 1 (gap) disabled
+        assertEquals("3 行", c.formatDanmakuRowsValue())
+        c.stepRow(2, 2) // 3 -> 5
+        assertEquals(5, c.global.dmAboveRows)
+        assertEquals("5 行", c.formatDanmakuRowsValue())
+        c.resetRow(2)
+        assertEquals(3, c.global.dmAboveRows)
+
+        // 4. Persistence round trip & default stays ABOVE (no migration)
+        val freshStore = MapPrefsStore()
+        assertEquals(DanmakuPosition.ABOVE, PaletteStore.readGlobal(freshStore).danmakuPosition)
+
+        val saveStore = MapPrefsStore()
+        PaletteStore.saveGlobal(
+            saveStore,
+            c.global.copy(danmakuPosition = DanmakuPosition.SURROUND, dmAboveRows = 4),
+        )
+        val loaded = PaletteStore.readGlobal(saveStore)
+        assertEquals(DanmakuPosition.SURROUND, loaded.danmakuPosition)
+        assertEquals(4, loaded.dmAboveRows)
+        assertEquals(4, loaded.activeDanmakuRows())
     }
 }

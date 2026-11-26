@@ -2215,6 +2215,159 @@ static void testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits(void) {
     CHECK_NEAR(vecDot(screenN, stripN), 1.0f, 1e-3f);
 }
 
+// Part B (S1/S2): Surround danmaku band around viewer below screen — radius rule, vertical placement,
+// head anchor (> 0.5 m re-anchor / recentre), 150 deg span, 12 deg end fades, real depth (no pop-out),
+// ray pass-through, and N flat segments (<= 6 deg each) fallback.
+static void testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough(void) {
+    // 1. Radius rule: R = clamp(min(1.8, screenDist - 0.4), 1.0, 1.8)
+    CHECK_NEAR(overlaySurroundRadiusM(2.0f), 1.6f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(2.2f), 1.8f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(4.0f), 1.8f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(8.0f), 1.8f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(1.2f), 1.0f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(0.8f), 1.0f, 1e-4f);
+
+    // 2. Vertical placement vs screen bottom (3 rows, fontDeg = 1.4 -> height = 5.96 deg, halfH = 2.98 deg)
+    float center = 0.0f, top = 0.0f, bot = 0.0f;
+    // Centred screen (bot = -14.06 deg): top -25.02 <= -18.06 -> keeps default -28 deg centre
+    overlayComputeSurroundVerticalBounds(-14.0625f, 3, 1.4f, &center, &top, &bot);
+    CHECK_NEAR(center, -28.0f, 1e-3f);
+    CHECK(top <= -14.0625f - OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG + 1e-3f);
+    CHECK_NEAR(top - bot, 5.96f, 1e-2f);
+
+    // Raised screen (bot = +5.0 deg): keeps default -28 deg centre
+    overlayComputeSurroundVerticalBounds(5.0f, 3, 1.4f, &center, &top, &bot);
+    CHECK_NEAR(center, -28.0f, 1e-3f);
+
+    // Lowered screen (bot = -28.0 deg): top must stay <= -32.0 deg -> pushed down to centre -34.98 deg
+    overlayComputeSurroundVerticalBounds(-28.0f, 3, 1.4f, &center, &top, &bot);
+    CHECK_NEAR(top, -32.0f, 1e-2f);
+    CHECK_NEAR(center, -34.98f, 1e-2f);
+    CHECK(center > OVERLAY_SURROUND_MIN_CENTER_DEG);
+
+    // Extremely low screen (bot = -48.0 deg): clamps centre at -50.0 deg and accepts overlap
+    overlayComputeSurroundVerticalBounds(-48.0f, 3, 1.4f, &center, &top, &bot);
+    CHECK_NEAR(center, OVERLAY_SURROUND_MIN_CENTER_DEG, 1e-3f);
+
+    // 3. Layout resolution: 150 deg span, 12 deg end fades, reuses strip rows (default 3), zero pic cutout
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_SURROUND;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.screenCenterElevDeg = 0.0f;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedRows = 3;
+    OverlayDanmakuZoneLayout lay;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+    CHECK_NEAR(lay.widthDeg, 150.0f, 1e-3f);
+    CHECK_NEAR(lay.featherDeg, 12.0f, 1e-3f);
+    CHECK(lay.rows == 3 && lay.trackCount == 3);
+    CHECK(lay.isViewerCylinder == 1);
+    CHECK(lay.picU0 > lay.picU1);
+
+    // 4. Stereo depth: real geometry depth at surround radius, zero extra pop-out!
+    OverlayDepthLayers dl;
+    overlayComputeDepthLayersPctForViewer(0.60f, 1, 35.0f, 10.0f, 2.0f, 2.0f,
+                                          DANMAKU_POS_SURROUND, 0, &dl);
+    CHECK_NEAR(dl.farDistM, 1.6f, 1e-4f);
+    CHECK_NEAR(dl.midDistM, 1.6f, 1e-4f);
+    CHECK_NEAR(dl.nearDistM, 1.6f, 1e-4f);
+    CHECK_NEAR(dl.farPhiDeg, 0.0f, 1e-5f);
+    CHECK_NEAR(dl.midPhiDeg, 0.0f, 1e-5f);
+    CHECK_NEAR(dl.nearPhiDeg, 0.0f, 1e-5f);
+
+    // 5. Head anchor: does NOT move on <= 0.5 m head motion; re-anchors on > 0.5 m or forceReanchor (recentre)
+    OverlaySurroundAnchor anchor;
+    memset(&anchor, 0, sizeof(anchor));
+    Vec3 h0 = { 0.0f, 1.5f, 0.0f };
+    overlayUpdateSurroundAnchor(&anchor, h0, 1, 0);
+    CHECK(anchor.valid == 1);
+    CHECK_NEAR(anchor.pos.y, 1.5f, 1e-5f);
+
+    Vec3 hSmall = { 0.30f, 1.60f, 0.20f }; // dist ~ 0.374 m <= 0.5 m
+    overlayUpdateSurroundAnchor(&anchor, hSmall, 1, 0);
+    CHECK_NEAR(anchor.pos.x, 0.0f, 1e-5f);
+
+    Vec3 hFar = { 0.60f, 1.50f, 0.0f }; // dist = 0.60 m > 0.5 m
+    overlayUpdateSurroundAnchor(&anchor, hFar, 1, 0);
+    CHECK_NEAR(anchor.pos.x, 0.60f, 1e-5f);
+
+    Vec3 hRecentre = { 0.65f, 1.52f, -0.05f }; // small move, but forceReanchor = 1
+    overlayUpdateSurroundAnchor(&anchor, hRecentre, 1, 1);
+    CHECK_NEAR(anchor.pos.x, 0.65f, 1e-5f);
+
+    // 6. Surround surface: centred on anchor, world up axis, azimuth centred on screen azimuth (yaw = -30 deg)
+    Vec3 anchorPos = { 0.0f, 1.5f, 0.0f };
+    float screenYaw = -30.0f * (float)M_PI / 180.0f; // screen 30 deg to right (+X, -Z)
+    XrPosef screenRight = {
+        axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, screenYaw),
+        { 3.0f * sinf(-screenYaw), 1.5f, -3.0f * cosf(-screenYaw) }
+    };
+    OverlaySurfaceGeom surf;
+    CHECK(overlayComputeSurroundSurface(anchorPos, screenRight, 3.0f, 1, &lay, &surf) == 1);
+    CHECK(surf.useCylinder == 1);
+    CHECK_NEAR(surf.radius, 1.8f, 1e-4f);
+    CHECK_NEAR(surf.centralAngle, 150.0f * (float)M_PI / 180.0f, 1e-4f);
+    Vec3 cylUp = quatRotate(surf.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+    CHECK_NEAR(cylUp.x, 0.0f, 1e-4f);
+    CHECK_NEAR(cylUp.y, 1.0f, 1e-4f);
+    CHECK_NEAR(cylUp.z, 0.0f, 1e-4f);
+    // Cylinder forward (-Z rotated) points from anchor toward screen azimuth (+0.5, 0, -0.866)
+    Vec3 cylFwd = quatRotate(surf.axisPose.orientation, (Vec3){ 0.0f, 0.0f, -1.0f });
+    CHECK_NEAR(cylFwd.x, sinf(30.0f * (float)M_PI / 180.0f), 1e-3f);
+    CHECK_NEAR(cylFwd.y, 0.0f, 1e-4f);
+    CHECK_NEAR(cylFwd.z, -cosf(30.0f * (float)M_PI / 180.0f), 1e-3f);
+
+    // 7. Pointer rays MUST pass through SURROUND (never hit-testable, never draggable)
+    XrPosef aimAtBand = identityPose(0.0f, 1.5f, 0.0f);
+    aimAtBand.orientation = quatMul(
+            axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, screenYaw),
+            axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, -28.0f * (float)M_PI / 180.0f));
+    CHECK(overlayDanmakuZoneRayHit(aimAtBand, &surf, &lay, 0, NULL, NULL, NULL) == 0);
+    CHECK(overlayDanmakuZoneRayHit(aimAtBand, &surf, &lay, 1, NULL, NULL, NULL) == 0);
+
+    DanmakuZoneDragState ds;
+    danmakuZoneDragInit(&ds);
+    DanmakuZoneDragInput din;
+    DanmakuZoneDragOutput dout;
+    memset(&din, 0, sizeof(din));
+    din.eligible = 1;
+    din.triggerAdjustEnabled = 1;
+    din.rayHitsOffPictureZone = 1;
+    din.gripDown = 1;
+    din.layout = lay;
+    din.nowNs = 1000000000LL;
+    din.dt = 0.016f;
+    overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+    CHECK(dout.active == 0 && dout.hover == 0 && dout.claimRay == 0);
+
+    // 8. Fallback flat segments: 150 deg / 6 deg = 25 segments, each <= 6 deg, tangent at R facing axis
+    OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
+    int nSeg = overlayBuildSurroundFlatSegments(&surf, segs, OVERLAY_SURROUND_MAX_SEGMENTS);
+    CHECK(nSeg == 25);
+    CHECK_NEAR(segs[0].u0, 0.0f, 1e-5f);
+    CHECK_NEAR(segs[nSeg - 1].u1, 1.0f, 1e-5f);
+    for (int i = 0; i < nSeg; i++) {
+        CHECK_NEAR(segs[i].u1 - segs[i].u0, 1.0f / 25.0f, 1e-5f);
+        CHECK(segs[i].width > 0.0f && segs[i].height > 0.0f);
+        // Distance from axis horizontally equals exact radius R = 1.8 m
+        float dx = segs[i].pose.position.x - surf.axisPose.position.x;
+        float dz = segs[i].pose.position.z - surf.axisPose.position.z;
+        CHECK_NEAR(sqrtf(dx * dx + dz * dz), surf.radius, 1e-3f);
+        // Segment front normal (+Z rotated) points inward toward cylinder axis!
+        Vec3 nrm = quatRotate(segs[i].pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+        Vec3 toAxis = { -dx / surf.radius, 0.0f, -dz / surf.radius };
+        CHECK_NEAR(vecDot(nrm, toAxis), 1.0f, 1e-3f);
+        // Segment up (+Y rotated) equals world up
+        Vec3 segUp = quatRotate(segs[i].pose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+        CHECK_NEAR(segUp.y, 1.0f, 1e-4f);
+    }
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -2245,5 +2398,6 @@ int main(void) {
     testS7ResizeFallbackFadeAndScreenRadiusZeroCylinderCheck();
     testT3PositionFadeHeldLayoutControlBarHitTestAndReadout();
     testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits();
+    testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough();
     return checksDone("xr_overlay");
 }

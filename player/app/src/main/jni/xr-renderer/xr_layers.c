@@ -86,6 +86,8 @@ typedef struct {
     XrCompositionLayerCylinderKHR danmakuShadowCyl;
     XrCompositionLayerQuad danmakuQuad[2];
     XrCompositionLayerCylinderKHR danmakuCyl[2];
+    XrCompositionLayerProjection danmakuSurroundProj;
+    XrCompositionLayerProjectionView danmakuSurroundViews[ROOM_EYES];
     XrCompositionLayerQuad subtitleQuad;
     XrCompositionLayerCylinderKHR subtitleCyl;
     XrCompositionLayerQuad overlay;
@@ -197,7 +199,8 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
         return OVERLAY_SLOT_DANMAKU_SHADOW;
     }
     if (layer == &layers->danmakuQuad[0] || layer == &layers->danmakuQuad[1]
-            || layer == &layers->danmakuCyl[0] || layer == &layers->danmakuCyl[1]) {
+            || layer == &layers->danmakuCyl[0] || layer == &layers->danmakuCyl[1]
+            || layer == &layers->danmakuSurroundProj) {
         return OVERLAY_SLOT_DANMAKU;
     }
     if (layer == &layers->subtitleQuad || layer == &layers->subtitleCyl) {
@@ -629,6 +632,33 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                 pushLayer(ctx, layers, quad);
             }
         }
+    }
+
+    // 2. Part B !cylinderSupported surround fallback: 1 stereo projection layer of N flat <= 6 deg segments
+    if (dm->drawnSurroundProj && dm->surroundProjSwapchain != XR_NULL_HANDLE) {
+        XrCompositionLayerProjection* proj = &layers->danmakuSurroundProj;
+        memset(proj, 0, sizeof(*proj));
+        proj->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+        proj->next = layers->settingsChain;
+        proj->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        proj->space = view->space;
+        proj->viewCount = ROOM_EYES;
+        proj->views = layers->danmakuSurroundViews;
+        for (int eye = 0; eye < ROOM_EYES; eye++) {
+            XrCompositionLayerProjectionView* pv = &layers->danmakuSurroundViews[eye];
+            memset(pv, 0, sizeof(*pv));
+            pv->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            pv->pose = dm->surroundProjViews[eye].pose;
+            pv->fov = dm->surroundProjViews[eye].fov;
+            pv->subImage.swapchain = dm->surroundProjSwapchain;
+            pv->subImage.imageRect.offset.x = eye * dm->surroundProjEyeW;
+            pv->subImage.imageRect.offset.y = 0;
+            pv->subImage.imageRect.extent.width = dm->surroundProjEyeW;
+            pv->subImage.imageRect.extent.height = dm->surroundProjEyeH;
+            pv->subImage.imageArrayIndex = 0;
+        }
+        pushLayer(ctx, layers, proj);
+        return;
     }
 
     // 2. Danmaku eye layer(s) physically positioned at d_mid with dynamic texW x texH sub-rect
@@ -1899,6 +1929,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // rather than snapping back to the preference
     view.curve = effectiveCurvature(ctx);
     int reseeded = updatePlacement(ctx, distance, quadWidth, view.curve);
+    if (reseeded) {
+        ctx->danmaku.surroundReanchorPending = 1;
+    }
     // Then the wall has the last word on where the picture is, and a picture
     // flat on a wall is flat
     applyRoomPlacement(ctx, roomStyle, view.aspect, reseeded);
@@ -1967,6 +2000,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           ctx->screenRadius, view.screenCurved,
                           view.roomOn, roomMaxW,
                           curFov, curVFov, refDist, viewerDist, scrCenterElevDeg, scrPitchDeg,
+                          view.headLocked, view.space,
                           dimmerAlpha, inRoomOrVoid, outlineOverride,
                           dmDt, frameNs, view.stereo);
         ctx->transportYieldVFrac = overlayComputeControlBarYieldVFrac(

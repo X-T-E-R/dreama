@@ -359,6 +359,8 @@ public final class ScreenReadout {
             posLabel = ctx.getString(R.string.vr_palette_dm_pos_above);
         } else if (effPos == DANMAKU_POS_BELOW) {
             posLabel = ctx.getString(R.string.vr_palette_dm_pos_below);
+        } else if (effPos == DANMAKU_POS_SURROUND) {
+            posLabel = ctx.getString(R.string.vr_palette_dm_pos_surround);
         } else if (effPos == DANMAKU_POS_INSIDE) {
             posLabel = ctx.getString(R.string.vr_palette_dm_pos_inside);
         } else {

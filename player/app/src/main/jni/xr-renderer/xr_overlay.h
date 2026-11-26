@@ -43,9 +43,21 @@
 // Smooth depth & position transition duration (§5.6, §6.10, §6.13)
 #define OVERLAY_DEPTH_ANIM_S              0.200f
 #define OVERLAY_POS_FADE_S                0.200f
-// Horizontal edge feather angular width: 4.0 deg cross-screen/strip, 1.5 deg inside (§6.13)
+// Horizontal edge feather angular width: 4.0 deg cross-screen/strip, 1.5 deg inside, 12.0 deg surround (§6.13)
 #define OVERLAY_EDGE_FEATHER_DEG          1.5f
 #define OVERLAY_CROSS_FEATHER_DEG         4.0f
+#define OVERLAY_SURROUND_FEATHER_DEG      12.0f
+// Surround cylindrical band geometry (S1): 150 deg arc around viewer below screen, real depth only
+#define OVERLAY_SURROUND_RADIUS_MAX_M     1.8f
+#define OVERLAY_SURROUND_RADIUS_MIN_M     1.0f
+#define OVERLAY_SURROUND_SCREEN_MARGIN_M  0.4f
+#define OVERLAY_SURROUND_SPAN_DEG         150.0f
+#define OVERLAY_SURROUND_DEFAULT_CENTER_DEG (-28.0f)
+#define OVERLAY_SURROUND_MIN_CENTER_DEG   (-50.0f)
+#define OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG 4.0f
+#define OVERLAY_SURROUND_REANCHOR_DIST_M  0.5f
+#define OVERLAY_SURROUND_FLAT_SEG_MAX_DEG 6.0f
+#define OVERLAY_SURROUND_MAX_SEGMENTS     32
 // Off-picture soft dark backing (#0E0F12, 2 deg soft edges, max 40%, 300 ms ease, §6.13)
 #define OVERLAY_BACKING_MAX_ALPHA         0.40f
 #define OVERLAY_BACKING_FEATHER_DEG       2.0f
@@ -150,6 +162,8 @@ typedef struct {
     float screenCenterElevDeg;  // screen center world elevation from viewer origin (deg)
     int hasScreenPitch;         // 1 when screenPitchDeg is supplied; 0 assumes screen faces viewer (-elev)
     float screenPitchDeg;       // screen plane pitch in degrees (0 = vertical, -elev = facing viewer)
+    int hasScreenBotWorldElev;  // 1 when screenBotWorldElevDeg is supplied (used by SURROUND)
+    float screenBotWorldElevDeg;// screen bottom edge world elevation from viewer anchor (deg)
     float screenDistM;          // D: screen placement distance (2..8 m)
     int cylinderSupported;      // 1 if XR_KHR_composition_layer_cylinder available
     int screenCurved;           // 1 if video screen itself is curved (affects flat-quad picU mapping)
@@ -361,6 +375,33 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
 
 void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
                                OverlayDanmakuZoneLayout* out);
+
+// Surround band viewer-anchor state (anchored on placement/recentre; re-anchors on > 0.5 m head move).
+typedef struct {
+    int valid;
+    Vec3 pos;
+} OverlaySurroundAnchor;
+
+// One flat tangent segment (<= 6 deg) for the !cylinderSupported surround band fallback.
+typedef struct {
+    XrPosef pose;
+    float width;
+    float height;
+    float u0;
+    float u1;
+} OverlaySurroundSegment;
+
+// Surround danmaku band pure-C geometry helpers (S1).
+float overlaySurroundRadiusM(float screenDistM);
+void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos, int headValid, int forceReanchor);
+void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
+                                          float* outCenterElevDeg, float* outTopElevDeg,
+                                          float* outBotElevDeg);
+int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
+                                  int cylinderSupported, const OverlayDanmakuZoneLayout* layout,
+                                  OverlaySurfaceGeom* out);
+int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
+                                     OverlaySurroundSegment* outSegs, int maxSegs);
 
 // Places the 2 danmaku eye layers physically at real mid distance `midDistM` (§6.13):
 // - Viewer-centred cylinder of radius `midDistM` when `layout->isViewerCylinder != 0`.

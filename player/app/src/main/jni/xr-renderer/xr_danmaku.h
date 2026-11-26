@@ -164,6 +164,26 @@ typedef struct {
     OverlayDepthLayers lastDepth;
     OverlaySurfaceGeom lastSurface;
     int lastSurfaceValid;
+
+    // Part B: Surround cylindrical band anchor & !cylinderSupported N-segment projection fallback
+    OverlaySurroundAnchor surroundAnchor;
+    int surroundReanchorPending;
+    GLuint surroundProjProg;
+    GLint surroundProjVpUniform;
+    GLint surroundProjTexUniform;
+    GLuint surroundProjVao;
+    GLuint surroundProjVbo;
+    GLuint surroundProjIbo;
+    XrSwapchain surroundProjSwapchain;
+    XrSwapchainImageOpenGLESKHR* surroundProjImages;
+    uint32_t surroundProjImageCount;
+    int surroundProjEyeW;
+    int surroundProjEyeH;
+    int surroundProjReady;
+    int surroundProjFailed;
+    int drawnSurroundProj;
+    XrView surroundProjViews[2];
+    float surroundVerts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 5];
 } DanmakuState;
 
 struct XrCtx;
@@ -177,6 +197,7 @@ void danmakuRenderEyes(struct XrCtx* ctx, XrPosef screenPose,
                        float screenFovDeg, float screenVFovDeg,
                        float screenDistM, float viewerDistM,
                        float screenCenterElevDeg, float screenPitchDeg,
+                       int headLocked, XrSpace viewSpace,
                        float dimmerAlpha, int inRoomOrVoid,
                        int outlineModeOverride,
                        float dt, int64_t frameMonoNs, int stereoActive);

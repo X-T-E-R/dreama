@@ -699,6 +699,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 options = listOf(
                                     DanmakuPosition.ABOVE to stringResource(R.string.vr_palette_dm_pos_above),
                                     DanmakuPosition.BELOW to stringResource(R.string.vr_palette_dm_pos_below),
+                                    DanmakuPosition.SURROUND to stringResource(R.string.vr_palette_dm_pos_surround),
                                     DanmakuPosition.CROSS to stringResource(R.string.vr_palette_dm_pos_cross),
                                     DanmakuPosition.INSIDE to stringResource(R.string.vr_palette_dm_pos_inside),
                                 ),
@@ -709,22 +710,24 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     }
                     item("dm-width") {
                         val isInside = paletteGlobal.danmakuPosition == DanmakuPosition.INSIDE
+                        val isSurround = paletteGlobal.danmakuPosition == DanmakuPosition.SURROUND
+                        val widthFixed = isInside || isSurround
                         // B7: ABOVE/BELOW minimum overhang is 4 deg (S+8 deg), matching CROSS.
                         val minE = DanmakuDepthMath.STRIP_MIN_OVERHANG_DEG
                         val maxE = ((100f - snapshot.screenFovDeg) * 0.5f).coerceIn(minE, 25f)
                         val savedE = paletteGlobal.activeDanmakuOverhangDeg()
                         val displayE = savedE.coerceIn(minE, maxE)
-                        val totalW = if (isInside) {
-                            snapshot.screenFovDeg.roundToInt()
-                        } else {
-                            (snapshot.screenFovDeg + 2f * displayE).roundToInt()
+                        val totalW = when {
+                            isInside -> snapshot.screenFovDeg.roundToInt()
+                            isSurround -> DanmakuDepthMath.SURROUND_SPAN_DEG.roundToInt()
+                            else -> (snapshot.screenFovDeg + 2f * displayE).roundToInt()
                         }
                         SettingRow(
                             title = stringResource(R.string.settings_danmaku_width_title),
-                            sub = if (isInside) {
-                                stringResource(R.string.vr_palette_dm_width_inside_disabled)
-                            } else {
-                                stringResource(R.string.settings_danmaku_width_sub)
+                            sub = when {
+                                isInside -> stringResource(R.string.vr_palette_dm_width_inside_disabled)
+                                isSurround -> stringResource(R.string.vr_palette_dm_width_surround_disabled)
+                                else -> stringResource(R.string.settings_danmaku_width_sub)
                             },
                         ) {
                             Row(
@@ -741,12 +744,12 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                         }
                                     },
                                     filled = true,
-                                    enabled = !isInside && displayE > minE + 0.1f,
+                                    enabled = !widthFixed && displayE > minE + 0.1f,
                                 )
                                 Text(
                                     "${totalW}°",
                                     style = WallType.Label.copy(fontFeatureSettings = "tnum"),
-                                    color = if (isInside) Wall.Text3 else Wall.Text,
+                                    color = if (widthFixed) Wall.Text3 else Wall.Text,
                                     modifier = Modifier.width(88.dp),
                                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                 )
@@ -759,7 +762,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                         }
                                     },
                                     filled = true,
-                                    enabled = !isInside && savedE < maxE - 0.1f,
+                                    enabled = !widthFixed && savedE < maxE - 0.1f,
                                 )
                             }
                         }
@@ -821,6 +824,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 }
                             }
                         }
+                    }
+                    if (paletteGlobal.danmakuPosition == DanmakuPosition.ABOVE
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.BELOW
+                        || paletteGlobal.danmakuPosition == DanmakuPosition.SURROUND
+                    ) {
                         item("dm-rows") {
                             val curR = paletteGlobal.activeDanmakuRows()
                             SettingRow(

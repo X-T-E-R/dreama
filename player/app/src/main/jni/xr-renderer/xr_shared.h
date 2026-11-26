@@ -870,11 +870,12 @@
 #define DANMAKU_MODE_TOP             1
 #define DANMAKU_MODE_BOTTOM          2
 
-// G5a danmaku zone positions, off-picture backing, adjusting outline & clamp flags (§6.13)
+// G5a + surround danmaku zone positions, off-picture backing, adjusting outline & clamp flags (§6.13)
 #define DANMAKU_POS_CROSS            0
 #define DANMAKU_POS_ABOVE            1
 #define DANMAKU_POS_BELOW            2
 #define DANMAKU_POS_INSIDE           3
+#define DANMAKU_POS_SURROUND         4
 
 #define DANMAKU_BACKING_AUTO         0
 #define DANMAKU_BACKING_OFF          1

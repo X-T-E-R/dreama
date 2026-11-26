@@ -1913,4 +1913,151 @@ class DanmakuEngineAndFetcherTest {
             1e-4f,
         )
     }
+
+    @Test
+    fun partBSurroundDanmakuRadiusVerticalTravelTimeEndFadesAndFixedPlacement() {
+        // 1. Band radius rule: R = clamp(min(1.8, screenDist - 0.4), 1.0, 1.8)
+        assertEquals(1.6f, DanmakuDepthMath.surroundRadiusM(2.0f), 1e-4f)
+        assertEquals(1.8f, DanmakuDepthMath.surroundRadiusM(2.2f), 1e-4f)
+        assertEquals(1.8f, DanmakuDepthMath.surroundRadiusM(4.0f), 1e-4f)
+        assertEquals(1.8f, DanmakuDepthMath.surroundRadiusM(8.0f), 1e-4f)
+        assertEquals(1.0f, DanmakuDepthMath.surroundRadiusM(1.2f), 1e-4f)
+
+        // 2. Vertical placement vs screen bottom (centred, raised, lowered, extreme low clamped -50 deg)
+        val centred = DanmakuDepthMath.computeSurroundVerticalBounds(-14.0625f, rows = 3, fontDeg = 1.4f)
+        assertEquals(-28.0f, centred[0], 1e-3f)
+        assertTrue(centred[1] <= -14.0625f - DanmakuDepthMath.SURROUND_SCREEN_CLEARANCE_DEG + 1e-3f)
+
+        val raised = DanmakuDepthMath.computeSurroundVerticalBounds(+6.0f, rows = 3, fontDeg = 1.4f)
+        assertEquals(-28.0f, raised[0], 1e-3f)
+
+        val lowered = DanmakuDepthMath.computeSurroundVerticalBounds(-28.0f, rows = 3, fontDeg = 1.4f)
+        assertEquals(-32.0f, lowered[1], 1e-2f) // top stays >= 4 deg below screen bottom
+        assertTrue(lowered[0] < -28.0f && lowered[0] > -50.0f)
+
+        val extremeLow = DanmakuDepthMath.computeSurroundVerticalBounds(-48.0f, rows = 3, fontDeg = 1.4f)
+        assertEquals(-50.0f, extremeLow[0], 1e-3f) // clamped at -50 deg
+
+        // 3. Zone layout: 150 deg span, 12 deg end fades, real geometry depth (zero extra pop-out)
+        val lay = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = DanmakuDepthMath.verticalFovDeg(50.0f, 16.0f / 9.0f),
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 60.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 0.0f,
+            requestedGapDeg = 0.0f,
+            requestedRows = 3,
+        )
+        assertEquals(DanmakuPosition.SURROUND, lay.effectivePos)
+        assertEquals(150.0f, lay.widthDeg, 1e-3f)
+        assertEquals(12.0f, lay.featherDeg, 1e-3f)
+        assertEquals(12.0f / 150.0f, lay.featherDeg / lay.widthDeg, 1e-5f)
+        assertEquals(3, lay.rows)
+
+        val depthBands = DanmakuDepthMath.computeDepthBandsPct(
+            contentPhiDeg = 0.60f,
+            floatAuto = true,
+            floatPct = 35.0f,
+            spreadPct = 10.0f,
+            screenDistM = 2.0f,
+            position = DanmakuPosition.SURROUND,
+        )
+        assertEquals(1.6f, depthBands.midDistM, 1e-4f)
+        assertEquals(0.0f, depthBands.farPhiDeg, 1e-5f)
+        assertEquals(0.0f, depthBands.midPhiDeg, 1e-5f)
+        assertEquals(0.0f, depthBands.nearPhiDeg, 1e-5f)
+
+        // 4. Arc travel time equals ABOVE strip travel time across SLOW / NORMAL / FAST,
+        //    and angular text size equals ABOVE strip at default screen distance
+        for (speed in DanmakuSpeed.values()) {
+            val clock = VirtualClock(0L)
+            val aboveEngine = DanmakuEngine(clock)
+            aboveEngine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+            aboveEngine.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.ABOVE,
+                    overhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
+                    rows = 3,
+                    speed = speed,
+                    sizeTier = TextSizeTier.MEDIUM,
+                ),
+            )
+            val aboveMetrics = aboveEngine.computeLayoutMetrics()
+            val aboveBandSpeed = aboveEngine.bandSpeedDegPerSec(aboveMetrics, DanmakuLayerBand.MID, layered = false)
+            val aboveTravelSec = aboveMetrics.zoneWidthDeg / aboveBandSpeed
+
+            val surroundEngine = DanmakuEngine(clock)
+            surroundEngine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+            surroundEngine.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.SURROUND,
+                    rows = 3,
+                    speed = speed,
+                    sizeTier = TextSizeTier.MEDIUM,
+                ),
+            )
+            val surroundMetrics = surroundEngine.computeLayoutMetrics()
+            val surroundBandSpeed = surroundEngine.bandSpeedDegPerSec(surroundMetrics, DanmakuLayerBand.MID, layered = false)
+            val surroundTravelSec = surroundMetrics.zoneWidthDeg / surroundBandSpeed
+
+            assertEquals("Arc travel time for $speed must match ABOVE strip travel time", aboveTravelSec, surroundTravelSec, 0.01f)
+            assertEquals("Angular text size must equal ABOVE strip", aboveMetrics.fontDeg, surroundMetrics.fontDeg, 1e-4f)
+            assertEquals(3, surroundMetrics.scrollTrackCount)
+            assertEquals(1, surroundMetrics.bottomTrackCount)
+        }
+
+        // 5. Fixed danmaku placement: TOP centred on screen azimuth in top row (0),
+        //    BOTTOM centred on screen azimuth in bottom row (rows - 1 = 2), SCROLL travels right->left
+        val clock = VirtualClock(0L)
+        val engine = DanmakuEngine(clock)
+        engine.updateScreenContext(50.0f, 16.0f / 9.0f, 3.0f, stereoActive = true, StereoSourceFormat.AUTO, 0.0f)
+        engine.updateSettings(
+            DanmakuSettings(
+                position = DanmakuPosition.SURROUND,
+                rows = 3,
+                opacityPct = 70,
+                speed = DanmakuSpeed.NORMAL,
+                density = DanmakuDensity.MEDIUM,
+            ),
+        )
+        engine.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 100L, "环绕顶部固定", mode = DanmakuMode.TOP),
+                DanmakuRawItem(2L, 100L, "环绕底部固定", mode = DanmakuMode.BOTTOM),
+                DanmakuRawItem(3L, 100L, "环绕右进左出滚动", mode = DanmakuMode.SCROLL),
+            ),
+            windowIndex = 0,
+        )
+        engine.step(0L)
+        clock.advance(100L)
+        engine.step(100L)
+
+        val topItem = engine.activeItems.firstOrNull { it.mode == DanmakuMode.TOP }
+        val botItem = engine.activeItems.firstOrNull { it.mode == DanmakuMode.BOTTOM }
+        val scrollItem = engine.activeItems.firstOrNull { it.mode == DanmakuMode.SCROLL }
+        assertNotNull(topItem)
+        assertNotNull(botItem)
+        assertNotNull(scrollItem)
+
+        // TOP in top row (track 0), centred on screen azimuth (u = 0.5)
+        assertEquals(0, topItem!!.trackIndex)
+        assertEquals(0.5f, topItem.xStartNorm + topItem.wNorm * 0.5f, 1e-4f)
+        assertEquals(0.0f, topItem.velNormPerSec, 1e-6f)
+        assertEquals(0.0f, topItem.fixedPhiDeg, 1e-6f)
+
+        // BOTTOM in bottom row (bottom track 0 -> visually at bottom row, below TOP), centred on u = 0.5
+        assertEquals(0, botItem!!.trackIndex)
+        assertEquals(0.5f, botItem.xStartNorm + botItem.wNorm * 0.5f, 1e-4f)
+        assertEquals(0.0f, botItem.velNormPerSec, 1e-6f)
+        assertTrue("BOTTOM fixed row must sit below TOP fixed row in the band", botItem.yNormInArea > topItem.yNormInArea)
+
+        // SCROLL enters at right end (1.0) and travels right->left (vel < 0) with zero pop-out
+        assertEquals(1.0f, scrollItem!!.xStartNorm, 1e-4f)
+        assertTrue(scrollItem.velNormPerSec < 0.0f)
+        assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
+    }
 }

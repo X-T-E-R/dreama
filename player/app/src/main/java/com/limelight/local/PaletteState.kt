@@ -226,6 +226,7 @@ data class PaletteStrings(
     val dmPosCross: String = "跨屏",
     val dmPosAbove: String = "上方",
     val dmPosBelow: String = "下方",
+    val dmPosSurround: String = "环绕",
     val dmPosInside: String = "屏内",
     val danmakuMoreZone: String = "更多：弹幕区 · 字号 · 屏蔽",
     val danmakuMoreLook: String = "字号 · 速度",
@@ -236,6 +237,8 @@ data class PaletteStrings(
     val dmRowsFmt: String = "%1\$d 行",
     val dmGapOverlapFmt: String = "压住 %1\$s°",
     val dmWidthInsideDisabled: String = "屏内时和屏幕一样宽",
+    val dmWidthSurroundDisabled: String = "环绕固定 150° 水平视角",
+    val dmGapSurroundDisabled: String = "环绕自动位于画面下方",
     val dmDepthCrossHint: String = "在画面前面 · 去 3D 页调",
     val dmDepthInsideHint: String = "屏内最多浮 10%",
     val dmUnsupportedBanner: String = "这个片源没有弹幕 · 下面的设置对所有片子生效",
@@ -309,7 +312,7 @@ data class GlobalPaletteSettings(
         DanmakuPosition.CROSS -> dmCrossOverhangDeg
         DanmakuPosition.ABOVE -> dmAboveOverhangDeg
         DanmakuPosition.BELOW -> dmBelowOverhangDeg
-        DanmakuPosition.INSIDE -> 0.0f
+        DanmakuPosition.INSIDE, DanmakuPosition.SURROUND -> 0.0f
     }
 
     fun activeDanmakuGapDeg(): Float = when (danmakuPosition) {
@@ -319,7 +322,7 @@ data class GlobalPaletteSettings(
     }
 
     fun activeDanmakuRows(): Int = when (danmakuPosition) {
-        DanmakuPosition.ABOVE -> dmAboveRows
+        DanmakuPosition.ABOVE, DanmakuPosition.SURROUND -> dmAboveRows
         DanmakuPosition.BELOW -> dmBelowRows
         else -> DanmakuSettings.DEFAULT_STRIP_ROWS
     }
@@ -343,7 +346,7 @@ data class GlobalPaletteSettings(
                 DanmakuDepthMath.CROSS_MAX_OVERHANG_DEG,
             ),
         )
-        DanmakuPosition.INSIDE -> this
+        DanmakuPosition.INSIDE, DanmakuPosition.SURROUND -> this
     }
 
     fun withActiveDanmakuGap(gapDeg: Float): GlobalPaletteSettings = when (danmakuPosition) {
@@ -353,7 +356,7 @@ data class GlobalPaletteSettings(
     }
 
     fun withActiveDanmakuRows(rows: Int): GlobalPaletteSettings = when (danmakuPosition) {
-        DanmakuPosition.ABOVE -> copy(dmAboveRows = rows.coerceIn(1, 5))
+        DanmakuPosition.ABOVE, DanmakuPosition.SURROUND -> copy(dmAboveRows = rows.coerceIn(1, 5))
         DanmakuPosition.BELOW -> copy(dmBelowRows = rows.coerceIn(1, 5))
         else -> this
     }
@@ -588,7 +591,7 @@ class PaletteController(
             if (activeTab != XrShared.PALETTE_TAB_DANMAKU || danmakuPage != 1) return -1
             val isStrip = global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
             return when (dmZoneDragAxis) {
-                XrShared.DMZONE_AXIS_WIDTH -> if (global.danmakuPosition != DanmakuPosition.INSIDE) 0 else -1
+                XrShared.DMZONE_AXIS_WIDTH -> if (global.danmakuPosition != DanmakuPosition.INSIDE && global.danmakuPosition != DanmakuPosition.SURROUND) 0 else -1
                 XrShared.DMZONE_AXIS_GAP -> if (isStrip) 1 else -1
                 XrShared.DMZONE_AXIS_ROWS -> if (isStrip) 2 else -1
                 else -> -1
@@ -883,7 +886,7 @@ class PaletteController(
     /** Slider tick positions for Danmaku Page 1 Row 0 width (`S+8 / S+20 / max` for CROSS; `S+8 / S+20 / S+40 / max` for strip). */
     fun danmakuWidthTicks(): FloatArray? {
         val pos = global.danmakuPosition
-        if (pos == DanmakuPosition.INSIDE) return null
+        if (pos == DanmakuPosition.INSIDE || pos == DanmakuPosition.SURROUND) return null
         val lay = computeCurrentZoneLayout()
         val span = lay.maxWidthDeg - lay.minWidthDeg
         if (span < 1.0f) return null
@@ -1000,9 +1003,9 @@ class PaletteController(
                 else -> false               // Row 3 = "更多：弹幕区 · 字号 · 屏蔽 ›"
             }
             page == 1 -> if (!danmakuControlsEnabled) false else when (row) {
-                0 -> global.danmakuPosition != DanmakuPosition.INSIDE
-                1 -> true // 区域 (CROSS/INSIDE) or 离画面 (ABOVE/BELOW)
-                2 -> global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW
+                0 -> global.danmakuPosition != DanmakuPosition.INSIDE && global.danmakuPosition != DanmakuPosition.SURROUND
+                1 -> global.danmakuPosition != DanmakuPosition.SURROUND // 区域 (CROSS/INSIDE) or 离画面 (ABOVE/BELOW)
+                2 -> global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW || global.danmakuPosition == DanmakuPosition.SURROUND
                 else -> false // Row 3 is split nav row (‹ 返回 | 字号 · 速度 ›)
             }
             else -> when (row) { // Page 2: 外观 (字号 / 速度 / 屏蔽 / ‹ 返回)
@@ -1061,15 +1064,16 @@ class PaletteController(
                     DanmakuPosition.CROSS -> abs(global.dmCrossOverhangDeg - DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG) > 0.2f
                     DanmakuPosition.ABOVE -> abs(global.dmAboveOverhangDeg - DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG) > 0.2f
                     DanmakuPosition.BELOW -> abs(global.dmBelowOverhangDeg - DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG) > 0.2f
-                    DanmakuPosition.INSIDE -> false
+                    DanmakuPosition.INSIDE, DanmakuPosition.SURROUND -> false
                 }
                 1 -> when (global.danmakuPosition) {
                     DanmakuPosition.CROSS, DanmakuPosition.INSIDE -> global.danmakuArea != DanmakuArea.HALF
                     DanmakuPosition.ABOVE -> abs(global.dmAboveGapDeg - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) > 0.1f
                     DanmakuPosition.BELOW -> abs(global.dmBelowGapDeg - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) > 0.1f
+                    DanmakuPosition.SURROUND -> false
                 }
                 2 -> when (global.danmakuPosition) {
-                    DanmakuPosition.ABOVE -> global.dmAboveRows != DanmakuSettings.DEFAULT_STRIP_ROWS
+                    DanmakuPosition.ABOVE, DanmakuPosition.SURROUND -> global.dmAboveRows != DanmakuSettings.DEFAULT_STRIP_ROWS
                     DanmakuPosition.BELOW -> global.dmBelowRows != DanmakuSettings.DEFAULT_STRIP_ROWS
                     else -> false
                 }
@@ -1671,7 +1675,7 @@ class PaletteController(
                         1 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW) {
                             setDanmakuGapNormalized(frac)
                         } else PaletteActionResult()
-                        2 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW) {
+                        2 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW || global.danmakuPosition == DanmakuPosition.SURROUND) {
                             setDanmakuRows((1 + (frac * 4f).roundToInt()).coerceIn(1, 5))
                         } else PaletteActionResult()
                         else -> PaletteActionResult()
@@ -1775,7 +1779,7 @@ class PaletteController(
                     } else {
                         setDanmakuGap(DanmakuSettings.DEFAULT_STRIP_GAP_DEG)
                     }
-                    2 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW) {
+                    2 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW || global.danmakuPosition == DanmakuPosition.SURROUND) {
                         setDanmakuRows(DanmakuSettings.DEFAULT_STRIP_ROWS)
                     } else PaletteActionResult()
                     else -> PaletteActionResult()
@@ -2047,7 +2051,7 @@ class PaletteController(
 
     private fun stepDanmakuWidth(steps: Int): PaletteActionResult {
         val pos = global.danmakuPosition
-        if (pos == DanmakuPosition.INSIDE || steps == 0) return PaletteActionResult()
+        if (pos == DanmakuPosition.INSIDE || pos == DanmakuPosition.SURROUND || steps == 0) return PaletteActionResult()
         val lay = computeCurrentZoneLayout()
         val cur = global.activeDanmakuOverhangDeg()
         val minE = if (pos == DanmakuPosition.CROSS) {
@@ -2078,7 +2082,7 @@ class PaletteController(
 
     private fun setDanmakuWidthNormalized(frac: Float): PaletteActionResult {
         val pos = global.danmakuPosition
-        if (pos == DanmakuPosition.INSIDE) return PaletteActionResult()
+        if (pos == DanmakuPosition.INSIDE || pos == DanmakuPosition.SURROUND) return PaletteActionResult()
         val lay = computeCurrentZoneLayout()
         val cur = global.activeDanmakuOverhangDeg()
         val minE = if (pos == DanmakuPosition.CROSS) {
@@ -2104,7 +2108,7 @@ class PaletteController(
 
     private fun setDanmakuOverhang(overhangDeg: Float): PaletteActionResult {
         val pos = global.danmakuPosition
-        if (pos == DanmakuPosition.INSIDE) return PaletteActionResult()
+        if (pos == DanmakuPosition.INSIDE || pos == DanmakuPosition.SURROUND) return PaletteActionResult()
         val minE = if (pos == DanmakuPosition.CROSS) {
             DanmakuDepthMath.CROSS_MIN_OVERHANG_DEG
         } else {
@@ -2170,7 +2174,7 @@ class PaletteController(
 
     private fun stepDanmakuRows(steps: Int): PaletteActionResult {
         val pos = global.danmakuPosition
-        if (pos != DanmakuPosition.ABOVE && pos != DanmakuPosition.BELOW) return PaletteActionResult()
+        if (pos != DanmakuPosition.ABOVE && pos != DanmakuPosition.BELOW && pos != DanmakuPosition.SURROUND) return PaletteActionResult()
         val cur = global.activeDanmakuRows()
         val next = (cur + steps).coerceIn(1, 5)
         if (next == cur) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
@@ -2179,7 +2183,7 @@ class PaletteController(
 
     private fun setDanmakuRows(rows: Int): PaletteActionResult {
         val pos = global.danmakuPosition
-        if (pos != DanmakuPosition.ABOVE && pos != DanmakuPosition.BELOW) return PaletteActionResult()
+        if (pos != DanmakuPosition.ABOVE && pos != DanmakuPosition.BELOW && pos != DanmakuPosition.SURROUND) return PaletteActionResult()
         val clamped = rows.coerceIn(1, 5)
         if (clamped == global.activeDanmakuRows()) return PaletteActionResult()
         global = global.withActiveDanmakuRows(clamped)
@@ -2393,7 +2397,7 @@ class PaletteController(
         XrShared.PALETTE_TAB_DANMAKU -> when (page) {
             0 -> if (row == 2) (global.danmakuOpacityPct - 20) / 80f else 0f
             1 -> when (row) {
-                0 -> if (global.danmakuPosition == DanmakuPosition.INSIDE) 0f else {
+                0 -> if (global.danmakuPosition == DanmakuPosition.INSIDE || global.danmakuPosition == DanmakuPosition.SURROUND) 0f else {
                     val lay = computeCurrentZoneLayout()
                     val span = lay.maxWidthDeg - lay.minWidthDeg
                     if (span > 0.5f) ((lay.widthDeg - lay.minWidthDeg) / span).coerceIn(0f, 1f) else 0f
@@ -2591,11 +2595,13 @@ class PaletteController(
                 else -> RowControlKind.NONE
             }
             1 -> when (row) {
-                0 -> if (global.danmakuPosition == DanmakuPosition.INSIDE) RowControlKind.NONE else RowControlKind.SLIDER
-                1 -> if (global.danmakuPosition == DanmakuPosition.CROSS || global.danmakuPosition == DanmakuPosition.INSIDE) {
-                    RowControlKind.CHIPS
-                } else RowControlKind.SLIDER
-                2 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW) {
+                0 -> if (global.danmakuPosition == DanmakuPosition.INSIDE || global.danmakuPosition == DanmakuPosition.SURROUND) RowControlKind.NONE else RowControlKind.SLIDER
+                1 -> when (global.danmakuPosition) {
+                    DanmakuPosition.CROSS, DanmakuPosition.INSIDE -> RowControlKind.CHIPS
+                    DanmakuPosition.SURROUND -> RowControlKind.NONE
+                    else -> RowControlKind.SLIDER
+                }
+                2 -> if (global.danmakuPosition == DanmakuPosition.ABOVE || global.danmakuPosition == DanmakuPosition.BELOW || global.danmakuPosition == DanmakuPosition.SURROUND) {
                     RowControlKind.SLIDER
                 } else RowControlKind.NONE
                 else -> RowControlKind.NONE
@@ -2635,7 +2641,7 @@ class PaletteController(
         XrShared.PALETTE_TAB_SCREEN -> if (row == 3) 4 else 0
         XrShared.PALETTE_TAB_DANMAKU -> when (page) {
             0 -> when (row) {
-                0 -> 4 // F3: 上方 / 下方 / 跨屏 / 屏内
+                0 -> DANMAKU_POS_CHIP_ORDER.size // 上方 / 下方 / 环绕 / 跨屏 / 屏内
                 1 -> if (danmakuSupported) 2 else 0
                 else -> 0
             }
@@ -2667,13 +2673,24 @@ class PaletteController(
         const val FULL_SBS_MIN_RATIO = 2.60f
         const val FULL_OU_MAX_RATIO = 1.25f
 
-        /** F3: Danmaku tab Row 0 chip order: 上方 / 下方 / 跨屏 / 屏内. */
+        /** F3 + Part B: Danmaku tab Row 0 chip order: 上方 / 下方 / 环绕 / 跨屏 / 屏内. */
         @JvmField
         val DANMAKU_POS_CHIP_ORDER: Array<DanmakuPosition> = arrayOf(
             DanmakuPosition.ABOVE,
             DanmakuPosition.BELOW,
+            DanmakuPosition.SURROUND,
             DanmakuPosition.CROSS,
             DanmakuPosition.INSIDE,
+        )
+
+        /** Labels matching [DANMAKU_POS_CHIP_ORDER] in display order. */
+        @JvmStatic
+        fun danmakuPosChipLabels(s: PaletteStrings = PaletteStrings()): Array<String> = arrayOf(
+            s.dmPosAbove,
+            s.dmPosBelow,
+            s.dmPosSurround,
+            s.dmPosCross,
+            s.dmPosInside,
         )
 
         @JvmStatic
@@ -2700,6 +2717,19 @@ class PaletteController(
         const val DEFAULT_SUB_POS_DEG = 2.0f
         const val DIST_LOG_STEP_RATIO = 1.05
         const val CHIP_GAP = XrShared.PALETTE_SEG_GAP.toFloat()
+        const val CHIP_GAP_COMPACT = 6f
+
+        /** Segment gap for a chip row; tightens from 8 px to 6 px on 5-chip rows so labels never truncate. */
+        @JvmStatic
+        fun chipGapForCount(count: Int): Float = if (count >= 5) CHIP_GAP_COMPACT else CHIP_GAP
+
+        /** Computed chip width in palette texture pixels for `count` chips inside PALETTE_CTRL_W (592 px). */
+        @JvmStatic
+        fun chipWidthForCount(count: Int): Float {
+            if (count <= 0) return 0f
+            val gap = chipGapForCount(count)
+            return (XrShared.PALETTE_CTRL_W.toFloat() - gap * (count - 1)) / count
+        }
         const val STEPPER_BTN_W = 84f
         const val RETRY_BTN_LOCAL_X = 636f
         const val RETRY_BTN_W = 180f
@@ -2750,10 +2780,10 @@ class PaletteController(
         fun hitChipIndex(localX: Float, count: Int): Int {
             if (count <= 0) return -1
             val start = XrShared.PALETTE_CTRL_OFFSET_X.toFloat()
-            val totalW = XrShared.PALETTE_CTRL_W.toFloat()
-            val chipW = (totalW - CHIP_GAP * (count - 1)) / count
+            val gap = chipGapForCount(count)
+            val chipW = chipWidthForCount(count)
             for (i in 0 until count) {
-                val x0 = start + i * (chipW + CHIP_GAP)
+                val x0 = start + i * (chipW + gap)
                 if (localX >= x0 && localX <= x0 + chipW) return i
             }
             return -1

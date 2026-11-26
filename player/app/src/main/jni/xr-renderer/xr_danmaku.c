@@ -61,6 +61,27 @@ static void cleanupDanmakuGlResources(XrCtx* ctx) {
         glDeleteProgram(dm->shadowProgram);
         dm->shadowProgram = 0;
     }
+    if (dm->surroundProjProg != 0) {
+        glDeleteProgram(dm->surroundProjProg);
+        dm->surroundProjProg = 0;
+    }
+    if (dm->surroundProjVao != 0) {
+        glDeleteVertexArrays(1, &dm->surroundProjVao);
+        dm->surroundProjVao = 0;
+    }
+    if (dm->surroundProjVbo != 0) {
+        glDeleteBuffers(1, &dm->surroundProjVbo);
+        dm->surroundProjVbo = 0;
+    }
+    if (dm->surroundProjIbo != 0) {
+        glDeleteBuffers(1, &dm->surroundProjIbo);
+        dm->surroundProjIbo = 0;
+    }
+    destroyArtSwapchain(ctx, &dm->surroundProjSwapchain, &dm->surroundProjImages);
+    dm->surroundProjImageCount = 0;
+    dm->surroundProjReady = 0;
+    dm->surroundProjFailed = 0;
+    dm->drawnSurroundProj = 0;
     if (dm->vao != 0) {
         glDeleteVertexArrays(1, &dm->vao);
         dm->vao = 0;
@@ -550,6 +571,175 @@ static int acquireAndWaitDanmakuChain(DanmakuState* dm, XrSwapchain chain,
     return 1;
 }
 
+static int ensureSurroundFallbackResources(XrCtx* ctx) {
+    DanmakuState* dm = &ctx->danmaku;
+    if (dm->surroundProjReady && dm->surroundProjSwapchain != XR_NULL_HANDLE) {
+        return 1;
+    }
+    if (dm->surroundProjFailed) {
+        return 0;
+    }
+    if (dm->surroundProjProg == 0) {
+        dm->surroundProjProg = linkDanmakuProgram(DANMAKU_SURROUND_FALLBACK_VERTEX_SRC,
+                                                  DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC,
+                                                  "danmaku surround fallback");
+        if (dm->surroundProjProg == 0) {
+            dm->surroundProjFailed = 1;
+            return 0;
+        }
+        dm->surroundProjVpUniform = glGetUniformLocation(dm->surroundProjProg, "u_viewProj");
+        dm->surroundProjTexUniform = glGetUniformLocation(dm->surroundProjProg, "u_tex");
+    }
+    if (dm->surroundProjVao == 0) {
+        uint16_t indices[OVERLAY_SURROUND_MAX_SEGMENTS * 6];
+        for (int i = 0; i < OVERLAY_SURROUND_MAX_SEGMENTS; i++) {
+            uint16_t base = (uint16_t)(i * 4);
+            indices[i * 6 + 0] = (uint16_t)(base + 0);
+            indices[i * 6 + 1] = (uint16_t)(base + 2);
+            indices[i * 6 + 2] = (uint16_t)(base + 1);
+            indices[i * 6 + 3] = (uint16_t)(base + 1);
+            indices[i * 6 + 4] = (uint16_t)(base + 2);
+            indices[i * 6 + 5] = (uint16_t)(base + 3);
+        }
+        glGenVertexArrays(1, &dm->surroundProjVao);
+        glBindVertexArray(dm->surroundProjVao);
+        glGenBuffers(1, &dm->surroundProjVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, dm->surroundProjVbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(dm->surroundVerts), NULL, GL_STREAM_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        glGenBuffers(1, &dm->surroundProjIbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dm->surroundProjIbo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)sizeof(indices), indices, GL_STATIC_DRAW);
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    }
+    if (dm->surroundProjSwapchain == XR_NULL_HANDLE) {
+        int eyeW = ctx->modelEyeWidth > 0 ? ctx->modelEyeWidth : 1024;
+        int eyeH = ctx->modelEyeHeight > 0 ? ctx->modelEyeHeight : 1024;
+        if (eyeW > 1024) eyeW = 1024;
+        if (eyeH > 1024) eyeH = 1024;
+        if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH,
+                                "danmaku surround fallback swapchain",
+                                &dm->surroundProjSwapchain, &dm->surroundProjImages,
+                                &dm->surroundProjImageCount)) {
+            dm->surroundProjFailed = 1;
+            return 0;
+        }
+        dm->surroundProjEyeW = eyeW;
+        dm->surroundProjEyeH = eyeH;
+    }
+    dm->surroundProjReady = 1;
+    return 1;
+}
+
+static int renderSurroundFallbackProjection(XrCtx* ctx, DanmakuState* dm,
+                                            GLuint srcTex, int texW, int texH,
+                                            XrSpace viewSpace, int64_t frameMonoNs) {
+    if (!ensureSurroundFallbackResources(ctx)) {
+        return 0;
+    }
+    OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
+    int segCount = overlayBuildSurroundFlatSegments(&dm->lastSurface, segs,
+                                                    OVERLAY_SURROUND_MAX_SEGMENTS);
+    if (segCount <= 0) {
+        return 0;
+    }
+
+    XrViewLocateInfo locateInfo = { XR_TYPE_VIEW_LOCATE_INFO };
+    locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    locateInfo.displayTime = ctx->predictedDisplayTime;
+    locateInfo.space = viewSpace;
+    XrViewState state = { XR_TYPE_VIEW_STATE };
+    uint32_t viewCount = 0;
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        dm->surroundProjViews[eye].type = XR_TYPE_VIEW;
+        dm->surroundProjViews[eye].next = NULL;
+    }
+    if (XR_FAILED(xrLocateViews(ctx->session, &locateInfo, &state, ROOM_EYES,
+                                &viewCount, dm->surroundProjViews))
+            || viewCount < ROOM_EYES) {
+        return 0;
+    }
+    XrViewStateFlags needed = XR_VIEW_STATE_ORIENTATION_VALID_BIT
+            | XR_VIEW_STATE_POSITION_VALID_BIT;
+    if ((state.viewStateFlags & needed) != needed) {
+        return 0;
+    }
+
+    // Build N flat tangent quad vertices (<= 6 deg each) into preallocated staging buffer
+    float uScale = dm->allocTexW > 0 ? ((float)texW / (float)dm->allocTexW) : 1.0f;
+    float vScale = dm->allocTexH > 0 ? ((float)texH / (float)dm->allocTexH) : 1.0f;
+    for (int i = 0; i < segCount; i++) {
+        const OverlaySurroundSegment* s = &segs[i];
+        float hw = s->width * 0.5f;
+        float hh = s->height * 0.5f;
+        Vec3 localCorners[4] = {
+            { -hw,  hh, 0.0f }, // top-left
+            {  hw,  hh, 0.0f }, // top-right
+            { -hw, -hh, 0.0f }, // bottom-left
+            {  hw, -hh, 0.0f }  // bottom-right
+        };
+        float uvCorners[4][2] = {
+            { s->u0 * uScale, vScale },
+            { s->u1 * uScale, vScale },
+            { s->u0 * uScale, 0.0f   },
+            { s->u1 * uScale, 0.0f   }
+        };
+        float* vDst = dm->surroundVerts + i * 4 * 5;
+        for (int c = 0; c < 4; c++) {
+            Vec3 rot = quatRotate(s->pose.orientation, localCorners[c]);
+            vDst[c * 5 + 0] = s->pose.position.x + rot.x;
+            vDst[c * 5 + 1] = s->pose.position.y + rot.y;
+            vDst[c * 5 + 2] = s->pose.position.z + rot.z;
+            vDst[c * 5 + 3] = uvCorners[c][0];
+            vDst[c * 5 + 4] = uvCorners[c][1];
+        }
+    }
+
+    uint32_t imgIdx = 0;
+    if (!acquireAndWaitDanmakuChain(dm, dm->surroundProjSwapchain, frameMonoNs,
+                                    &imgIdx, "danmaku surround fallback")) {
+        return 0;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           dm->surroundProjImages[imgIdx].image, 0);
+    glViewport(0, 0, dm->surroundProjEyeW * ROOM_EYES, dm->surroundProjEyeH);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glBindVertexArray(dm->surroundProjVao);
+    glBindBuffer(GL_ARRAY_BUFFER, dm->surroundProjVbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0,
+                    (GLsizeiptr)((size_t)segCount * 4 * 5 * sizeof(float)),
+                    dm->surroundVerts);
+    glUseProgram(dm->surroundProjProg);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, srcTex);
+    glUniform1i(dm->surroundProjTexUniform, 0);
+
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * dm->surroundProjEyeW, 0, dm->surroundProjEyeW, dm->surroundProjEyeH);
+        float proj[16], view[16], viewProj[16];
+        projectionFromFov(proj, dm->surroundProjViews[eye].fov, ROOM_NEAR_M, ROOM_FAR_MIN_M);
+        viewFromPose(view, dm->surroundProjViews[eye].pose);
+        matMul(viewProj, proj, view);
+        glUniformMatrix4fv(dm->surroundProjVpUniform, 1, GL_FALSE, viewProj);
+        glDrawElements(GL_TRIANGLES, segCount * 6, GL_UNSIGNED_SHORT, (void*)0);
+    }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(dm->surroundProjSwapchain, &rel);
+    return 1;
+}
+
 void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                        float screenWidth, float screenHeight,
                        float screenRadius, int screenCurved,
@@ -557,6 +747,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                        float screenFovDeg, float screenVFovDeg,
                        float screenDistM, float viewerDistM,
                        float screenCenterElevDeg, float screenPitchDeg,
+                       int headLocked, XrSpace viewSpace,
                        float dimmerAlpha, int inRoomOrVoid,
                        int outlineModeOverride,
                        float dt, int64_t frameMonoNs, int stereoActive) {
@@ -606,7 +797,30 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float effGap = ctx->dmZoneDrag.active ? ctx->dmZoneDrag.curGapDeg : dm->gapDeg;
     int effRows = ctx->dmZoneDrag.active ? ctx->dmZoneDrag.curRows : dm->rows;
 
-    // 3. Resolve G5a danmaku zone geometry & narrowing order
+    // Update surround anchor (head position at placement/recentre; re-anchors on > 0.5 m head move)
+    Vec3 surroundAnchorPos = { 0.0f, 0.0f, 0.0f };
+    if (headLocked && !roomOn) {
+        dm->surroundAnchor.valid = 1;
+        dm->surroundAnchor.pos = surroundAnchorPos;
+        dm->surroundReanchorPending = 0;
+    }
+    else {
+        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        overlayUpdateSurroundAnchor(&dm->surroundAnchor, headNow, 1, dm->surroundReanchorPending);
+        dm->surroundReanchorPending = 0;
+        surroundAnchorPos = dm->surroundAnchor.pos;
+    }
+
+    // Actual world elevation of screen's bottom-centre edge relative to surround anchor
+    Vec3 scrBotPt = screenPoint(0.5f, 1.0f, screenPose, screenWidth, screenHeight,
+                                screenRadius, screenCurved);
+    Vec3 toScrBot = vecSub(scrBotPt, surroundAnchorPos);
+    float scrBotHoriz = sqrtf(toScrBot.x * toScrBot.x + toScrBot.z * toScrBot.z);
+    float scrBotWorldElevDeg = (scrBotHoriz > 1e-4f || fabsf(toScrBot.y) > 1e-4f)
+            ? (atan2f(toScrBot.y, scrBotHoriz) * (180.0f / (float)M_PI))
+            : (screenCenterElevDeg - screenVFovDeg * 0.5f);
+
+    // 3. Resolve G5a + surround danmaku zone geometry & narrowing order
     OverlayDanmakuZoneConfig zcfg;
     memset(&zcfg, 0, sizeof(zcfg));
     zcfg.requestedPos = dm->position;
@@ -615,6 +829,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.screenCenterElevDeg = screenCenterElevDeg;
     zcfg.hasScreenPitch = 1;
     zcfg.screenPitchDeg = screenPitchDeg;
+    zcfg.hasScreenBotWorldElev = 1;
+    zcfg.screenBotWorldElevDeg = scrBotWorldElevDeg;
     zcfg.screenDistM = screenDistM;
     zcfg.cylinderSupported = ctx->cylinderSupported;
     zcfg.screenCurved = screenCurved;
@@ -683,10 +899,17 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     dm->lastDepth = snap.nextDepth;
 
     // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!)
-    dm->lastSurfaceValid = overlayComputeDanmakuZoneSurface(
-            screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
-            ctx->cylinderSupported, roomOn, screenDistM, screenCenterElevDeg,
-            snap.nextDepth.midDistM, &dm->lastLayout, &dm->lastSurface);
+    if (dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND) {
+        dm->lastSurfaceValid = overlayComputeSurroundSurface(
+                surroundAnchorPos, screenPose, screenDistM,
+                ctx->cylinderSupported, &dm->lastLayout, &dm->lastSurface);
+    }
+    else {
+        dm->lastSurfaceValid = overlayComputeDanmakuZoneSurface(
+                screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+                ctx->cylinderSupported, roomOn, screenDistM, screenCenterElevDeg,
+                snap.nextDepth.midDistM, &dm->lastLayout, &dm->lastSurface);
+    }
 
     // 5. Staggered 4-stage lazy GL init & bucketed swapchain sizing (B4/S1/T5)
     int outlineMode = wantEnabled
@@ -746,11 +969,18 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     }
     dm->backingAlphaCurrent = overlayStepBackingAlpha(dm->backingAlphaCurrent, backingTarget, dt);
 
-    int showOutline = (wantEnabled && outlineMode > DANMAKU_OUTLINE_NONE) ? 1 : 0;
+    int showOutline = (wantEnabled && outlineMode > DANMAKU_OUTLINE_NONE
+            && renderLayout->effectivePos != DANMAKU_POS_SURROUND) ? 1 : 0;
     if (!dm->glReady || !dm->lastSurfaceValid || (visible == 0 && !showOutline)) {
         dm->drawnEyes = 0;
         dm->drawnShadow = 0;
+        dm->drawnSurroundProj = 0;
         return;
+    }
+
+    // S1: Surround band uses real cylindrical depth only (no extra stereo pop-out -> 1 eye texture).
+    if (renderLayout->effectivePos == DANMAKU_POS_SURROUND) {
+        anyParallax = 0;
     }
 
     // If off-picture backing is visible and far != mid, need 2 eyes so backing sits at far depth
@@ -764,6 +994,9 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     if (dm->allocTexW > 0 && texW > dm->allocTexW) texW = dm->allocTexW;
     if (dm->allocTexH > 0 && texH > dm->allocTexH) texH = dm->allocTexH;
     int eyeCount = anyParallax ? 2 : 1;
+    int needSurroundFallback = (renderLayout->effectivePos == DANMAKU_POS_SURROUND
+            && !ctx->cylinderSupported) ? 1 : 0;
+    int drawnSurroundProj = 0;
 
     if (visible > 0) {
         glBindBuffer(GL_ARRAY_BUFFER, dm->instVbo);
@@ -854,6 +1087,12 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
 
+        if (needSurroundFallback && eye == 0) {
+            drawnSurroundProj = renderSurroundFallbackProjection(
+                    ctx, dm, dm->eyeImages[0][imgIdx].image, texW, texH,
+                    viewSpace, frameMonoNs);
+        }
+
         XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
         xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel);
         drawn++;
@@ -862,6 +1101,9 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     // B5: Submit danmaku layers ONLY when ALL requested eyes succeeded; never submit eye 0 as mono
     // if stereo eye 1 failed acquire!
     int submittedEyes = overlayResolveSubmittedDanmakuEyes(eyeCount, drawn);
+    if (needSurroundFallback && !drawnSurroundProj) {
+        submittedEyes = 0;
+    }
 
     // Optional screen-plane drop shadow (default OFF, 1 lazily-allocated layer when enabled & overlapping picture)
     int drawnShadow = 0;
@@ -906,6 +1148,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
 
     dm->drawnEyes = submittedEyes;
     dm->drawnShadow = drawnShadow;
+    dm->drawnSurroundProj = (submittedEyes > 0 && drawnSurroundProj) ? 1 : 0;
     dm->drawnTexW = texW;
     dm->drawnTexH = texH;
     dm->drawnAreaBotFrac = dm->areaBotFrac;

@@ -338,10 +338,10 @@ class PaletteRenderer {
 
         when (c.danmakuPage) {
             0 -> {
-                // F3: Position control is Row 0 in order 上方 / 下方 / 跨屏 / 屏内
+                // F3 + Part B: Position control is Row 0 in order 上方 / 下方 / 环绕 / 跨屏 / 屏内
                 drawChipsRow(
                     c, 0, s.rowDanmakuPos,
-                    arrayOf(s.dmPosAbove, s.dmPosBelow, s.dmPosCross, s.dmPosInside),
+                    PaletteController.danmakuPosChipLabels(s),
                     PaletteController.danmakuPositionToChipIndex(pos), enabled = on,
                 )
                 if (c.danmakuSupported) {
@@ -372,8 +372,11 @@ class PaletteRenderer {
             }
             1 -> {
                 val isStrip = pos == DanmakuPosition.ABOVE || pos == DanmakuPosition.BELOW
+                val isSurround = pos == DanmakuPosition.SURROUND
                 if (pos == DanmakuPosition.INSIDE) {
                     drawDisabledRow(c, 0, s.rowDmWidth, s.dmWidthInsideDisabled)
+                } else if (isSurround) {
+                    drawDisabledRow(c, 0, s.rowDmWidth, s.dmWidthSurroundDisabled)
                 } else {
                     val defE = if (pos == DanmakuPosition.CROSS) DanmakuSettings.DEFAULT_CROSS_OVERHANG_DEG
                     else DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG
@@ -386,7 +389,17 @@ class PaletteRenderer {
                         enabled = on,
                     )
                 }
-                if (!isStrip) {
+                if (isSurround) {
+                    drawDisabledRow(c, 1, s.rowDmGap, s.dmGapSurroundDisabled)
+                    drawSliderRow(
+                        c, 2, s.rowDmRows,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 2),
+                        valueText = c.formatDanmakuRowsValue(),
+                        onDetent = c.global.activeDanmakuRows() == DanmakuSettings.DEFAULT_STRIP_ROWS,
+                        ticks = floatArrayOf(0.5f),
+                        enabled = on,
+                    )
+                } else if (!isStrip) {
                     drawChipsRow(
                         c, 1, s.rowDanmakuArea,
                         arrayOf(s.areaFull, s.areaHalf, s.areaQuarter),
@@ -791,13 +804,14 @@ class PaletteRenderer {
         val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
         val totalW = XrShared.PALETTE_CTRL_W.toFloat()
         val count = options.size
-        val chipW = (totalW - PaletteController.CHIP_GAP * (count - 1)) / count
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
         val chipH = 80f
         val chipY = ry + (rh - chipH) * 0.5f
         val hoverChip = if (enabled) rowHover(c, row)?.chipIndex ?: -1 else -1
 
         for (i in 0 until count) {
-            val cx = startX + i * (chipW + PaletteController.CHIP_GAP)
+            val cx = startX + i * (chipW + gap)
             val isSel = i == selected
             val isHot = i == hoverChip
             paint.style = Paint.Style.FILL
@@ -840,13 +854,14 @@ class PaletteRenderer {
         val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
         val totalW = XrShared.PALETTE_CTRL_W.toFloat()
         val count = options.size
-        val chipW = (totalW - PaletteController.CHIP_GAP * (count - 1)) / count
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
         val chipH = 80f
         val chipY = ry + (rh - chipH) * 0.5f
         val hoverChip = if (enabled) rowHover(c, row)?.chipIndex ?: -1 else -1
 
         for (i in 0 until count) {
-            val cx = startX + i * (chipW + PaletteController.CHIP_GAP)
+            val cx = startX + i * (chipW + gap)
             val blocked = (blockMask and (1 shl i)) != 0
             val isHot = i == hoverChip
             paint.style = Paint.Style.FILL
