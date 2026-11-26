@@ -382,7 +382,7 @@ object DanmakuDepthMath {
     const val SURROUND_FEATHER_DEG = 12.0f
     const val SURROUND_SPAN_DEG = 150.0f
     const val SURROUND_RADIUS_MAX_M = 1.8f
-    const val SURROUND_RADIUS_MIN_M = 1.0f
+    const val SURROUND_RADIUS_MIN_M = 0.8f
     const val SURROUND_SCREEN_MARGIN_M = 0.4f
     const val SURROUND_DEFAULT_CENTER_DEG = -28.0f
     const val SURROUND_MIN_CENTER_DEG = -50.0f
@@ -392,6 +392,18 @@ object DanmakuDepthMath {
     fun surroundRadiusM(screenDistM: Float): Float {
         val d = if (screenDistM > 0.0f) screenDistM else 3.0f
         return (d - SURROUND_SCREEN_MARGIN_M).coerceIn(SURROUND_RADIUS_MIN_M, SURROUND_RADIUS_MAX_M)
+    }
+
+    /**
+     * R7: Pre-compensates horizontal glyph scale on a vertical cylinder at elevation
+     * `centerElevDeg` (`1 / cos(centerElevRad)`) so glyphs keep their true 1:1 visual aspect
+     * as seen by the viewer (compensating ~12% horizontal squeeze at -28 deg).
+     */
+    @JvmStatic
+    fun surroundHorizScale(centerElevDeg: Float): Float {
+        val e = centerElevDeg.coerceIn(-65.0f, 65.0f)
+        val c = kotlin.math.cos(Math.toRadians(e.toDouble())).toFloat().coerceAtLeast(0.35f)
+        return 1.0f / c
     }
 
     @JvmStatic
@@ -706,7 +718,7 @@ object DanmakuDepthMath {
             val bounds = computeSurroundVerticalBounds(scrBot, r, fDeg)
             val top = bounds[1]
             val bot = bounds[2]
-            val h = max(0.5f, top - bot)
+            val h = max(0.15f, top - bot)
             val texW = XrShared.DANMAKU_TEX_W
             val paddedH = h + ZONE_TEX_MARGIN_DEG
             val marginV = (ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH
@@ -910,7 +922,7 @@ object DanmakuDepthMath {
         canCurve: Boolean,
         effScale: Float = 1.0f,
     ): DanmakuZoneLayout {
-        val h = max(0.5f, top - bot)
+        val h = max(0.15f, top - bot)
         val isCyl = canCurve && w > sFov + ZONE_CYL_THRESHOLD_DEG * effScale + 1e-3f
         var texW = (40.0f * w).roundToInt().coerceIn(256, XrShared.DANMAKU_TEX_W)
         texW = min(XrShared.DANMAKU_TEX_W, (texW + 3) and 3.inv())

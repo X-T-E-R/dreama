@@ -47,9 +47,9 @@
 #define OVERLAY_EDGE_FEATHER_DEG          1.5f
 #define OVERLAY_CROSS_FEATHER_DEG         4.0f
 #define OVERLAY_SURROUND_FEATHER_DEG      12.0f
-// Surround cylindrical band geometry (S1): 150 deg arc around viewer below screen, real depth only
+// Surround cylindrical band geometry (S1/R6): 150 deg arc around viewer below screen, real depth only
 #define OVERLAY_SURROUND_RADIUS_MAX_M     1.8f
-#define OVERLAY_SURROUND_RADIUS_MIN_M     1.0f
+#define OVERLAY_SURROUND_RADIUS_MIN_M     0.8f
 #define OVERLAY_SURROUND_SCREEN_MARGIN_M  0.4f
 #define OVERLAY_SURROUND_SPAN_DEG         150.0f
 #define OVERLAY_SURROUND_DEFAULT_CENTER_DEG (-28.0f)
@@ -372,6 +372,11 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
                           int roomOn, int curveMode, float customCurvePct,
                           float screenDistM, float vTopFrac, float vBotFrac,
                           float popOutM, OverlaySurfaceGeom* out);
+// R9: Uniformly scales a subtitle surface (quad or cylinder) by scale >= 1.0 around its bottom
+// edge along screenPose +Y so far distance pushes keep >= 0.6x chosen angular text height and
+// preserve the exact 1440:400 texel aspect without clipping.
+void overlayScaleSubtitleSurfaceBottomAnchored(XrPosef screenPose, OverlaySurfaceGeom* surf,
+                                               float scale);
 
 // C4: Reference distance (3.0 m) for ABOVE/BELOW danmaku strip physical-size scaling so
 // strips keep constant physical size relative to the screen during a distance push.
@@ -396,8 +401,11 @@ typedef struct {
     float u1;
 } OverlaySurroundSegment;
 
-// Surround danmaku band pure-C geometry helpers (S1).
+// Surround danmaku band pure-C geometry helpers (S1/R6/R7).
 float overlaySurroundRadiusM(float screenDistM);
+// R7: Pre-compensates horizontal glyph scale on a vertical cylinder at elevation centerElevDeg
+// (1 / cos(centerElevRad)) so glyphs keep their true 1:1 visual aspect as seen by the viewer.
+float overlaySurroundHorizScale(float centerElevDeg);
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos, int headValid, int forceReanchor);
 void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
                                           float* outCenterElevDeg, float* outTopElevDeg,
@@ -617,22 +625,25 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
                              DanmakuGpuInstance* outInst, int maxOut,
                              int* outAnyParallax);
 
-// Real composition-layer categories used by xr_layers.c and its §6.5 drop ladder.
+// Real composition-layer categories used by xr_layers.c and its §6.5/R2 drop ladder.
 typedef enum {
     OVERLAY_SLOT_OTHER = 0,
     OVERLAY_SLOT_TOAST = 1,
-    OVERLAY_SLOT_MODELS = 2,
-    OVERLAY_SLOT_COG_HOVER = 3,
-    OVERLAY_SLOT_COG_BUTTON = 4,
-    OVERLAY_SLOT_COG_CLOCK = 5,
-    OVERLAY_SLOT_DANMAKU_SHADOW = 6,
-    OVERLAY_SLOT_DANMAKU = 7,
-    OVERLAY_SLOT_SUBTITLE = 8,
-    OVERLAY_SLOT_STICK_BADGE = 9
+    OVERLAY_SLOT_GROUND_GLOW = 2,
+    OVERLAY_SLOT_GROUND_GRID = 3,
+    OVERLAY_SLOT_MODELS = 4,
+    OVERLAY_SLOT_COG_HOVER = 5,
+    OVERLAY_SLOT_COG_BUTTON = 6,
+    OVERLAY_SLOT_COG_CLOCK = 7,
+    OVERLAY_SLOT_DANMAKU_SHADOW = 8,
+    OVERLAY_SLOT_DANMAKU = 9,
+    OVERLAY_SLOT_SUBTITLE = 10,
+    OVERLAY_SLOT_STICK_BADGE = 11
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).
-// Drop priority: toast -> models -> cogHover -> cogButton -> cogClock -> danmakuShadow -> danmaku -> subtitle.
+// Drop priority (R2): toast -> contact glow -> ground grid -> models -> cogHover -> cogButton ->
+// cogClock -> danmakuShadow -> danmaku -> subtitle -> stick badge (last among optional layers).
 int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut);
 
 // ============================================================================

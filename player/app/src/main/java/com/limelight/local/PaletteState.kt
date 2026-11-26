@@ -482,6 +482,11 @@ class PaletteController(
     // S4: Latch so LIMIT haptic fires once on entering danmaku width cap or distance FOV limit during drag
     private var dmWidthCapLimitLatched: Boolean = false
     private var screenDistFovLimitLatched: Boolean = false
+    // R4: Relative size-slider drag anchor so touching a clamped 30..90 deg size slider after
+    // a distance push (12..30 or 90..110 deg) moves smoothly from the real FOV with zero jump.
+    private var sizeSliderDragActive: Boolean = false
+    private var sizeSliderStartFov: Float = ScreenReadout.FOV_DEFAULT_DEG
+    private var sizeSliderStartFrac: Float = 0.0f
 
     /** Effective 3D strength (OFF when AI depth model failed in AUTO mode so UI matches actual flat output). */
     val effectiveStrength: DepthStrength
@@ -1338,11 +1343,15 @@ class PaletteController(
             hover = PaletteHover.None
             dmWidthCapLimitLatched = false
             screenDistFovLimitLatched = false
+            sizeSliderDragActive = false
             return PaletteActionResult()
         }
         if (clickState != 2) {
             dmWidthCapLimitLatched = false
             screenDistFovLimitLatched = false
+        }
+        if (clickState == 0) {
+            sizeSliderDragActive = false
         }
 
         hover = hitTest(hoverX, hoverY)
@@ -1646,10 +1655,31 @@ class PaletteController(
                 val frac = sliderFrac(localX)
                 when (row) {
                     0 -> {
-                        var fov = ScreenReadout.FOV_MIN_DEG + frac * (ScreenReadout.FOV_MAX_DEG - ScreenReadout.FOV_MIN_DEG)
-                        fov = fov.roundToInt().toFloat()
-                        val snapped = snapFovDetent(fov)
-                        setScreenFov(snapped, hitDetent = isFovDetent(snapped))
+                        if (!sizeSliderDragActive) {
+                            sizeSliderDragActive = true
+                            sizeSliderStartFov = global.screenFovDeg
+                            sizeSliderStartFrac = frac
+                        }
+                        val outOfRangeStart = sizeSliderStartFov < ScreenReadout.FOV_MIN_DEG - 0.05f ||
+                            sizeSliderStartFov > ScreenReadout.FOV_MAX_DEG + 0.05f
+                        if (outOfRangeStart && abs(frac - sizeSliderStartFrac) < 1e-4f) {
+                            // R4: Initial touch on clamped slider outside 30..90 deg must not jump!
+                            PaletteActionResult()
+                        } else {
+                            val rawFov = ScreenReadout.sizeSliderTargetFov(
+                                sizeSliderStartFov,
+                                sizeSliderStartFrac,
+                                frac,
+                            )
+                            val rounded = rawFov.roundToInt().toFloat()
+                            val clamped = ScreenReadout.clampLocalSizeTarget(sizeSliderStartFov, rounded)
+                            val snapped = if (clamped in ScreenReadout.FOV_MIN_DEG..ScreenReadout.FOV_MAX_DEG) {
+                                snapFovDetent(clamped)
+                            } else {
+                                clamped
+                            }
+                            setScreenFov(snapped, hitDetent = isFovDetent(snapped))
+                        }
                     }
                     1 -> {
                         val raw = ScreenReadout.DIST_MIN_M * (ScreenReadout.DIST_MAX_M / ScreenReadout.DIST_MIN_M).toDouble().pow(frac.toDouble()).toFloat()
@@ -1947,7 +1977,7 @@ class PaletteController(
     }
 
     private fun setScreenFov(fovDeg: Float, hitDetent: Boolean): PaletteActionResult {
-        val clamped = ScreenReadout.clampDistFov(fovDeg)
+        val clamped = ScreenReadout.clampLocalSizeTarget(global.screenFovDeg, fovDeg)
         if (abs(clamped - global.screenFovDeg) < 0.05f) return PaletteActionResult()
         global = global.copy(screenFovDeg = clamped)
         return PaletteActionResult(

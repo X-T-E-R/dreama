@@ -55,6 +55,7 @@ final class TransportBar {
     private int next;
     private volatile float aspect;  // effective display width over height
     private volatile float yieldVFrac; // downward shift fraction when BELOW danmaku zone is active
+    private volatile float barScale = 1.0f; // R9: physical scale >= 1.0 to hold >= 2.2 deg angular height
 
     TransportBar(int videoWidth, int videoHeight) {
         aspect = (float) videoWidth / Math.max(1, videoHeight);
@@ -71,6 +72,12 @@ final class TransportBar {
         }
     }
 
+    /** R9: Updates transport bar scale factor from current screen FOV & distance. */
+    void setScreenScaleFor(float screenFovDeg, float screenDistM) {
+        float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(screenFovDeg, screenDistM);
+        barScale = com.limelight.binding.video.ScreenReadout.transportScaleForDistance(flatW, screenDistM);
+    }
+
     /** Shared clamp matching native screenClampTransportYieldVFrac (A3). */
     static float clampYieldVFrac(float vFrac) {
         if (!(vFrac > 0f)) {
@@ -79,17 +86,28 @@ final class TransportBar {
         return Math.min(XrShared.TRANSPORT_YIELD_VFRAC_MAX, vFrac);
     }
 
-    /** Pure hit-test helper matching native screenTransportBarHitYielded & drawn bar geometry. */
-    static float computeTexX(float u, float v, float aspect, float yieldVFrac) {
+    /** Pure hit-test helper matching native screenTransportBarHitScaled & drawn bar geometry. */
+    static float computeTexX(float u, float v, float aspect, float yieldVFrac, float barScale) {
         float clampedYield = clampYieldVFrac(yieldVFrac);
-        float stripH = (1f - 2f * MARGIN) * TEX_H / TEX_W * aspect;
+        float scale = barScale > 1.0f
+                ? Math.min(com.limelight.binding.video.ScreenReadout.TRANSPORT_MAX_DIST_SCALE, barScale)
+                : 1.0f;
+        float barUWidth = (1f - 2f * MARGIN) * scale;
+        float uMin = 0.5f - barUWidth * 0.5f;
+        float uMax = 0.5f + barUWidth * 0.5f;
+        float stripH = barUWidth * TEX_H / TEX_W * aspect;
         float bottom = 1f - MARGIN * aspect + clampedYield;
         float top = bottom - stripH;
         float slack = stripH * 0.35f;
-        if (v < top - slack || v > bottom + slack || u < MARGIN || u > 1f - MARGIN) {
+        if (v < top - slack || v > bottom + slack || u < uMin || u > uMax) {
             return Float.NaN;
         }
-        return (u - MARGIN) / (1f - 2f * MARGIN) * TEX_W;
+        return (u - uMin) / barUWidth * TEX_W;
+    }
+
+    /** Pure hit-test helper matching native screenTransportBarHitYielded & drawn bar geometry. */
+    static float computeTexX(float u, float v, float aspect, float yieldVFrac) {
+        return computeTexX(u, v, aspect, yieldVFrac, 1.0f);
     }
 
     /** Shifts hit-testing downward to match native yielded transport bar placement (G5a §6.13). */
@@ -101,7 +119,7 @@ final class TransportBar {
 
     /** Texture x under picture u, or NaN when the point is off the strip. */
     float texX(float u, float v) {
-        return computeTexX(u, v, aspect, yieldVFrac);
+        return computeTexX(u, v, aspect, yieldVFrac, barScale);
     }
 
     static boolean onButton(float x) {

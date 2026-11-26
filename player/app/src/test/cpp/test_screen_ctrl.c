@@ -95,13 +95,20 @@ static void testCurvatureFormulaAndAngularInvariance(void) {
         }
     }
 
-    // Unified screenPlacementForFov (Review #7 & #8 + C2 12..110 deg angular width range):
-    // 2 m, 100% curvature, oversized target FOV clamps to 110 deg (never wraps 229 deg!)
+    // Unified screenPlacementForFov (R1: strictly matches main's 30..90 deg & 16 m PC streaming bounds):
+    // 2 m, 100% curvature, oversized target FOV clamps to 90 deg (never wraps 229 deg!)
     float w2, r2;
     screenPlacementForFov(160.0f, 2.0f, 1.0f, 1, &w2, &r2);
     CHECK_NEAR(r2, 2.0f, 1e-4);
-    CHECK_NEAR(cylinderAngle(w2, r2), 110.0f * (float)M_PI / 180.0f, 1e-3); // exact 110 deg arc
-    CHECK_NEAR(screenFovFromPlacement(w2, 2.0f, r2, 1), 110.0f, 0.05);
+    CHECK_NEAR(cylinderAngle(w2, r2), 90.0f * (float)M_PI / 180.0f, 1e-3); // exact 90 deg arc
+    CHECK_NEAR(screenFovFromPlacement(w2, 2.0f, r2, 1), 90.0f, 0.05);
+
+    // Local-playback placement helper (C2) allows distance-pushed 12..110 deg angular width:
+    float w2Local, r2Local;
+    screenPlacementForLocal(160.0f, 2.0f, 1.0f, 1, &w2Local, &r2Local);
+    CHECK_NEAR(r2Local, 2.0f, 1e-4);
+    CHECK_NEAR(cylinderAngle(w2Local, r2Local), 110.0f * (float)M_PI / 180.0f, 1e-3);
+    CHECK_NEAR(screenFovFromPlacement(w2Local, 2.0f, r2Local, 1), 110.0f, 0.05);
 
     // 8 m @ 62 deg and 90 deg flat are NEVER truncated to 8 m (SCREEN_MAX_WIDTH = 16 m)
     float w8_62, r8_62, w8_90, r8_90;
@@ -2324,11 +2331,11 @@ static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
     }
     CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
 
-    // Saved wide pose at 12 m @ 105 deg fits inside SCREEN_MAX_WIDTH = 36 m without truncation
+    // Saved wide local pose at 12 m @ 105 deg fits inside SCREEN_LOCAL_MAX_WIDTH = 36 m without truncation
     float w12_105 = 0.0f, r12_105 = 0.0f;
-    screenPlacementForFov(105.0f, 12.0f, 0.0f, 1, &w12_105, &r12_105);
+    screenPlacementForLocal(105.0f, 12.0f, 0.0f, 1, &w12_105, &r12_105);
     CHECK_NEAR(w12_105, screenFlatWidth(105.0f, 12.0f), 1e-2f);
-    CHECK(w12_105 > 30.0f && w12_105 <= SCREEN_MAX_WIDTH);
+    CHECK(w12_105 > 30.0f && w12_105 <= SCREEN_LOCAL_MAX_WIDTH);
 
     // --- C3: Ground reference visibility predicate & 600 ms hold + 250 ms fade timing ---
     ScreenGroundRefState gr;
@@ -2416,6 +2423,211 @@ static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
     CHECK_NEAR(b8.x - a8.x, 2.8f, 1e-4f);
 }
 
+// Review Round 2 fixes: R1 (PC streaming parity with main + local size 30..90),
+// R3 (lightweight floor quad geometry, 1 cm cache, world-fixed head-locked floor),
+// R4 (no-jump size slider from outside 30..90), R8 (explicit-pitch pose restore),
+// and R9 (transport bar >= 2.2 deg & subtitle >= 0.6x physical growth beyond ~6 m).
+static void testReviewRound2R1R3R4R8R9(void) {
+    // --- R1: PC streaming constants strictly equal main (commit 5720107) ---
+    CHECK_NEAR(SCREEN_STREAM_MIN_WIDTH, 0.25f, 1e-6f);
+    CHECK_NEAR(SCREEN_STREAM_MAX_WIDTH, 16.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_MIN_WIDTH, 0.25f, 1e-6f);
+    CHECK_NEAR(SCREEN_MAX_WIDTH, 16.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_STREAM_FOV_MIN_DEG, 30.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_STREAM_FOV_MAX_DEG, 90.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_STREAM_DIST_MIN_M, 2.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_STREAM_DIST_MAX_M, 8.0f, 1e-6f);
+
+    // PC streaming placement clamps strictly to 30..90 deg and 16 m max width
+    float sw = 0.0f, sr = 0.0f;
+    screenPlacementForFov(12.0f, 3.0f, 0.0f, 1, &sw, &sr);
+    CHECK_NEAR(screenFovFromPlacement(sw, 3.0f, sr, 0), 30.0f, 0.05f);
+    screenPlacementForFov(110.0f, 3.0f, 0.0f, 1, &sw, &sr);
+    CHECK_NEAR(screenFovFromPlacement(sw, 3.0f, sr, 0), 90.0f, 0.05f);
+    screenPlacementForFov(105.0f, 12.0f, 0.0f, 1, &sw, &sr);
+    CHECK(sw <= SCREEN_STREAM_MAX_WIDTH + 1e-4f);
+
+    // screenUpdatePlacement (PC streaming) rejects/clamps local out-of-range values into 2..8 m / 30..90 deg / <= 16 m
+    ScreenPlacementState ps;
+    memset(&ps, 0, sizeof(ps));
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    screenUpdatePlacement(&ps, origin, 1.2f, screenFlatWidth(110.0f, 2.0f), 0.0f, 1, NULL);
+    CHECK_NEAR(-ps.screenPose.position.z, 2.0f, 1e-4f);
+    CHECK_NEAR(screenFovFromPlacement(ps.screenWidth, 2.0f, ps.screenRadius, 0), 90.0f, 0.1f);
+    CHECK(ps.screenWidth <= SCREEN_STREAM_MAX_WIDTH + 1e-4f);
+
+    memset(&ps, 0, sizeof(ps));
+    screenUpdatePlacement(&ps, origin, 12.0f, screenFlatWidth(15.0f, 12.0f), 0.0f, 1, NULL);
+    CHECK_NEAR(-ps.screenPose.position.z, 8.0f, 1e-4f);
+    CHECK_NEAR(screenFovFromPlacement(ps.screenWidth, 8.0f, ps.screenRadius, 0), 30.0f, 0.1f);
+
+    // Local size operations (corner drag / stick X / sliders) clamp inside 30..90 when starting inside,
+    // and never jump or push further outside when starting from a distance-pushed FOV (18 deg or 105 deg).
+    CHECK_NEAR(screenClampLocalSizeTarget(50.0f, 18.0f), 30.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(50.0f, 105.0f), 90.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(18.0f, 14.0f), 18.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(18.0f, 24.0f), 24.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(18.0f, 100.0f), 90.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(105.0f, 110.0f), 105.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(105.0f, 96.0f), 96.0f, 1e-4f);
+    CHECK_NEAR(screenClampLocalSizeTarget(105.0f, 20.0f), 30.0f, 1e-4f);
+
+    // --- R3: Lightweight floor quads, 1 cm cache, and world-fixed floor in head-locked mode ---
+    ScreenGroundCache gc;
+    memset(&gc, 0, sizeof(gc));
+    ScreenGroundQuads gq;
+    XrPosef idPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    XrPosef scr = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.25f, 0.4f, -3.5f } };
+    Vec3 viewerPos = { 1.4f, 0.1f, -2.7f };
+
+    int updated = screenComputeGroundQuads(&gc, scr, 0, idPose, 2.8f, 1.575f, 0.0f, 0,
+                                           viewerPos, -1.2f, &gq);
+    CHECK(updated == 1);
+    CHECK_NEAR(gq.gridSizeM, SCREEN_GROUND_GRID_SIZE_M, 1e-4f);
+    // Floor grid snaps to integer metres near viewer and lies flat on floor (local +Z == world +Y)
+    CHECK_NEAR(gq.gridPose.position.x, 1.0f, 1e-4f);
+    CHECK_NEAR(gq.gridPose.position.y, -1.2f, 1e-4f);
+    CHECK_NEAR(gq.gridPose.position.z, -3.0f, 1e-4f);
+    Vec3 gridNormal = quatRotate(gq.gridPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    CHECK_NEAR(gridNormal.x, 0.0f, 1e-4f);
+    CHECK_NEAR(gridNormal.y, 1.0f, 1e-4f);
+    CHECK_NEAR(gridNormal.z, 0.0f, 1e-4f);
+    // Contact quad sits 3 mm above floor directly under screen bottom edge
+    CHECK_NEAR(gq.contactPose.position.x, 0.25f, 1e-3f);
+    CHECK_NEAR(gq.contactPose.position.y, -1.2f + SCREEN_GROUND_CONTACT_LIFT_M, 1e-4f);
+    CHECK_NEAR(gq.contactPose.position.z, -3.5f, 1e-3f);
+    CHECK_NEAR(gq.contactWidthM, 2.8f / SCREEN_GROUND_LINE_SPAN_FRAC, 1e-3f);
+    Vec3 contactNormal = quatRotate(gq.contactPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    CHECK_NEAR(contactNormal.y, 1.0f, 1e-4f);
+
+    // Moving screen by < 1 cm (4 mm) reuses cached contact quad (returns 0)
+    XrPosef scrTiny = scr;
+    scrTiny.position.z -= 0.004f;
+    ScreenGroundQuads gqTiny;
+    CHECK(screenComputeGroundQuads(&gc, scrTiny, 0, idPose, 2.8f, 1.575f, 0.0f, 0,
+                                   viewerPos, -1.2f, &gqTiny) == 0);
+    CHECK_NEAR(gqTiny.contactPose.position.z, -3.5f, 1e-4f);
+
+    // Moving screen by >= 1 cm (2 cm) updates contact quad (returns 1)
+    XrPosef scrMove = scr;
+    scrMove.position.z -= 0.02f;
+    ScreenGroundQuads gqMove;
+    CHECK(screenComputeGroundQuads(&gc, scrMove, 0, idPose, 2.8f, 1.575f, 0.0f, 0,
+                                   viewerPos, -1.2f, &gqMove) == 1);
+    CHECK_NEAR(gqMove.contactPose.position.z, -3.52f, 1e-3f);
+
+    // Head-locked mode: screen is in viewSpace at (0, 0, -3.0); head turns 90 deg left (+Y yaw)
+    // and pitches up 20 deg at world (0.5, 0.2, 0.0). Floor MUST stay world-fixed (+Y normal, y = floorY),
+    // and contact line projects along world -X (where rotated head looks)!
+    XrPosef scrView = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    XrPosef headWorld = {
+        quatMul(axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, (float)M_PI * 0.5f),
+                axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, 20.0f * (float)M_PI / 180.0f)),
+        { 0.5f, 0.2f, 0.0f }
+    };
+    ScreenGroundQuads gqHL;
+    CHECK(screenComputeGroundQuads(&gc, scrView, 1, headWorld, 2.8f, 1.575f, 0.0f, 0,
+                                   (Vec3){ 0.5f, 0.2f, 0.0f }, -1.2f, &gqHL) == 1);
+    Vec3 hlGridNormal = quatRotate(gqHL.gridPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    Vec3 hlContactNormal = quatRotate(gqHL.contactPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    CHECK_NEAR(hlGridNormal.y, 1.0f, 1e-4f);
+    CHECK_NEAR(hlContactNormal.y, 1.0f, 1e-4f);
+    CHECK_NEAR(gqHL.gridPose.position.y, -1.2f, 1e-4f);
+    CHECK_NEAR(gqHL.contactPose.position.y, -1.2f + SCREEN_GROUND_CONTACT_LIFT_M, 1e-4f);
+    // Rotated head looks toward -X: projected screen bottom sits near x = 0.5 - 3*cos(20°) ~ -2.32, z ~ 0
+    CHECK(gqHL.contactPose.position.x < -1.5f);
+    CHECK_NEAR(gqHL.contactPose.position.z, 0.0f, 0.1f);
+
+    // --- R4: Size slider touching outside 30..90 moves relatively with ZERO jump ---
+    CHECK_NEAR(screenSizeSliderTargetFov(18.0f, 0.5f, 0.5f, 1), 18.0f, 1e-4f);   // touch mid-track -> no jump
+    CHECK_NEAR(screenSizeSliderTargetFov(18.0f, 0.0f, 0.0f, 1), 18.0f, 1e-4f);   // touch left edge -> no jump
+    CHECK_NEAR(screenSizeSliderTargetFov(18.0f, 0.2f, 0.1f, 1), 18.0f, 1e-4f);   // drag left -> clamped at 18
+    CHECK_NEAR(screenSizeSliderTargetFov(18.0f, 0.2f, 0.4f, 1), 30.0f, 1e-3f);   // drag +0.2 (+12 deg) -> 30
+    CHECK_NEAR(screenSizeSliderTargetFov(105.0f, 0.8f, 0.8f, 1), 105.0f, 1e-4f); // touch -> no jump
+    CHECK_NEAR(screenSizeSliderTargetFov(105.0f, 0.8f, 0.9f, 1), 105.0f, 1e-4f); // drag right -> clamped at 105
+    CHECK_NEAR(screenSizeSliderTargetFov(105.0f, 0.8f, 0.5f, 1), 87.0f, 1e-3f);  // drag -0.3 (-18 deg) -> 87
+    // Inside 30..90 or PC streaming -> absolute 30..90 mapping
+    CHECK_NEAR(screenSizeSliderTargetFov(50.0f, 0.5f, 0.5f, 1), 60.0f, 1e-4f);
+    CHECK_NEAR(screenSizeSliderTargetFov(18.0f, 0.5f, 0.5f, 0), 60.0f, 1e-4f);
+
+    // --- R8: Pose restore uses explicit hasExplicitPitch flag (savedPitch == 0 is NOT legacy!) ---
+    float maxTilt = 30.0f * (float)M_PI / 180.0f;
+    // Elevated screen at y = +1.0, z = -3.0 (autoPitch = -atan2(1, 3) ~ -18.43 deg) where user
+    // deliberately set cog Tilt so final savedPitch == 0.0f!
+    XrPosef explicitZero = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, -3.0f } };
+    float tiltOut = 0.0f;
+    screenRestorePoseOrientation(&explicitZero, origin, 1, 1 /* hasExplicitPitch */, maxTilt, &tiltOut);
+    CHECK_NEAR(screenPosePitch(explicitZero.orientation), 0.0f, 1e-3f); // exact pitch == 0 preserved!
+    float autoP = screenAutoFacingPitch((Vec3){ 0.0f, 1.0f, -3.0f }, origin);
+    CHECK_NEAR(tiltOut, -autoP, 1e-3f); // cog Tilt offset recovered cleanly!
+
+    // Legacy pose (hasExplicitPitch == 0) with savedPitch == 0 upgrades to auto-facing with tiltOffset == 0
+    XrPosef legacyZero = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, -3.0f } };
+    float legacyTilt = 99.0f;
+    screenRestorePoseOrientation(&legacyZero, origin, 1, 0 /* legacy */, maxTilt, &legacyTilt);
+    CHECK_NEAR(legacyTilt, 0.0f, 1e-4f);
+    CHECK_NEAR(screenPosePitch(legacyZero.orientation), autoP, 1e-3f);
+
+    // --- R9: Transport bar & subtitles keep physical size until ~5-6 m, then enforce min angular legibility ---
+    float wPhys = screenFlatWidth(50.0f, 3.0f);
+    float hPhys = wPhys * (9.0f / 16.0f);
+    // Transport bar stays 1.0x physical scale at 2..5 m (constant physical size relative to screen!)
+    CHECK_NEAR(screenTransportScaleForDistance(wPhys, 2.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(screenTransportScaleForDistance(wPhys, 3.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(screenTransportScaleForDistance(wPhys, 5.0f), 1.0f, 1e-5f);
+
+    // Beyond ~5.1-6 m (6 m, 8 m, 12 m), transport bar grows physically to guarantee >= 2.2 deg angular height
+    const float farDists[] = { 6.0f, 8.0f, 12.0f };
+    const float barBaseWFrac = 1.0f - 2.0f * TRANSPORT_MARGIN_FRAC;
+    const float barAspectInv = (float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH;
+    for (int i = 0; i < 3; i++) {
+        float d = farDists[i];
+        float sc = screenTransportScaleForDistance(wPhys, d);
+        CHECK(sc > 1.01f);
+        float barW = wPhys * barBaseWFrac * sc;
+        float barH = barW * barAspectInv;
+        float angH = 2.0f * atanf(barH / (2.0f * d)) * (180.0f / (float)M_PI);
+        CHECK_NEAR(angH, TRANSPORT_MIN_ANGULAR_H_DEG, 0.02f);
+
+        // Curved strip scales identically and hit test matches enlarged bar
+        XrPosef p = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -d } };
+        float r = screenCurvatureRadius(d, 0.45f);
+        CurvedStrip cs1, csScaled;
+        CHECK(screenCurvedStripScaled(p, wPhys, hPhys, r, TRANSPORT_MARGIN_FRAC,
+                                      (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT,
+                                      0.02f, 0.0f, 1.0f, &cs1) == 1);
+        CHECK(screenCurvedStripScaled(p, wPhys, hPhys, r, TRANSPORT_MARGIN_FRAC,
+                                      (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT,
+                                      0.02f, 0.0f, sc, &csScaled) == 1);
+        CHECK_NEAR(csScaled.centralAngle, cs1.centralAngle * sc, 1e-3f);
+        CHECK_NEAR(csScaled.aspectRatio, cs1.aspectRatio, 1e-4f);
+        float h1 = (cs1.radius * cs1.centralAngle) / cs1.aspectRatio;
+        float hScaled = (csScaled.radius * csScaled.centralAngle) / csScaled.aspectRatio;
+        CHECK_NEAR(hScaled, h1 * sc, 1e-3f);
+        // Hit near widened edge (outside 1.0x [0.02..0.98], inside scaled half-width) succeeds ONLY with sc
+        float edgeU = 0.5f + 0.5f * barBaseWFrac * sc - 0.02f;
+        float barHFrac = barBaseWFrac * sc * (16.0f / 9.0f) * barAspectInv;
+        float midV = 1.0f - (TRANSPORT_MARGIN_FRAC + barHFrac * 0.5f);
+        if (edgeU > 0.99f) {
+            CHECK(screenTransportBarHitScaled(edgeU, midV, 16.0f / 9.0f, 0.0f, 1.0f) == 0);
+            CHECK(screenTransportBarHitScaled(edgeU, midV, 16.0f / 9.0f, 0.0f, sc) == 1);
+        }
+    }
+
+    // Subtitles stay 1.0x physical size through 5 m, then grow physically to guarantee >= 0.6x chosen angular size
+    CHECK_NEAR(screenSubtitlePhysicalScale(50.0f, 3.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(screenSubtitlePhysicalScale(screenFovFromFlatWidth(wPhys, 5.0f), 5.0f), 1.0f, 1e-5f);
+    for (int i = 0; i < 3; i++) {
+        float d = farDists[i];
+        float curFov = screenFovFromFlatWidth(wPhys, d);
+        float refFov = screenPhysicalRefFovDeg(curFov, d);
+        float sc = screenSubtitlePhysicalScale(curFov, d);
+        CHECK(sc > 1.01f);
+        // Effective angular scale = (curFov / refFov) * sc == 0.60 exactly!
+        CHECK_NEAR((curFov / refFov) * sc, SUBTITLE_MIN_ANGULAR_FRAC, 1e-3f);
+    }
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -2443,5 +2655,6 @@ int main(void) {
     testPartAReviewFixesA1A2A7A12();
     testG1StickBadgeTimingArmingLimitsAndPose();
     testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine();
+    testReviewRound2R1R3R4R8R9();
     return checksDone("xr_screen_ctrl");
 }

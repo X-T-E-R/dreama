@@ -547,7 +547,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                           float curvature, boolean headLocked,
                                           boolean pointerEnabled, boolean gazeEnabled,
                                           boolean pointerSleep, float[] out);
-    private native void nativeSetScreenPose(long ctx, float[] pose);
+    private native void nativeSetScreenPose(long ctx, float[] pose, boolean hasExplicitPitch);
     // The room's assets name the picker cell they belong to, which the native
     // side turns into its own room style
     private native void nativeUploadRoomModel(long ctx, ByteBuffer mesh, int length, int cell);
@@ -864,9 +864,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
             }
             if (prefConfig != null) {
-                prefConfig.vrDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
+                prefConfig.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
                         Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
-                prefConfig.vrScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
+                prefConfig.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
                         Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
                                 Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
             }
@@ -1533,8 +1533,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
     // True where the runtime ended the loop, false where a stop asked for here did
     private boolean runFrameLoop(PreferenceConfiguration prefs) {
-        float distance = prefs.vrDistance / 10.0f;
-        float quadWidth = prefs.vrScreenSize / 10.0f;
+        float distance;
+        float quadWidth;
+        if (localMedia) {
+            distance = prefs.vrLocalDistance / 10.0f;
+            quadWidth = prefs.vrLocalScreenSize / 10.0f;
+        } else {
+            int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
+                    prefs.vrDistance, prefs.vrScreenSize);
+            distance = streamDims[0] / 10.0f;
+            quadWidth = streamDims[1] / 10.0f;
+        }
         float curvature = prefs.vrCurvature / 100.0f;
         // Stored as tenths of a percent of frame width
         float separation = prefs.vrStereoSeparation / 1000.0f;
@@ -2298,14 +2307,27 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 && !EnvironmentIds.isRoomCell(environmentChoice)) {
             float fovDeg = inputState[IN_ADJUST_FOV_TENTHS] / 10.0f;
             float distM = inputState[IN_ADJUST_DIST_CM] / 100.0f;
-            PreferenceConfiguration.saveGlobalScreenDimensions(
-                    PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
-            if (prefConfig != null) {
-                prefConfig.vrDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
-                        Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
-                prefConfig.vrScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
-                        Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
-                                Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
+            if (localMedia) {
+                // R1: Write local adjust dimensions to dedicated local keys so PC streaming stays isolated.
+                PreferenceConfiguration.saveLocalScreenDimensions(
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
+                if (prefConfig != null) {
+                    prefConfig.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
+                            Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
+                    prefConfig.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
+                            Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
+                                    Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
+                }
+            } else {
+                PreferenceConfiguration.saveGlobalScreenDimensions(
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
+                if (prefConfig != null) {
+                    int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
+                            Math.round(distM * 10.0f),
+                            Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f));
+                    prefConfig.vrDistance = streamDims[0];
+                    prefConfig.vrScreenSize = streamDims[1];
+                }
             }
             if (inputListener != null && localMedia) {
                 inputListener.onVrScreenDimensionsSaved(fovDeg, distM);
@@ -2779,7 +2801,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             int minWTenths = (int)inputState[IN_DMZONE_MIN_WIDTH_TENTHS];
             int maxWTenths = (int)inputState[IN_DMZONE_MAX_WIDTH_TENTHS];
             float fallbackFov = prefConfig != null ? ScreenReadout.fovDegFromFlatWidth(
-                    prefConfig.vrScreenSize / 10.0f, prefConfig.vrDistance / 10.0f) : 50.0f;
+                    prefConfig.vrLocalScreenSize / 10.0f, prefConfig.vrLocalDistance / 10.0f) : 50.0f;
             // S5: Use drawn width and effective min/max exported directly from native lastLayout.
             float effW = effWTenths > 0 ? (effWTenths / 10.0f) : (fallbackFov + 2.0f * (ovhTenths / 10.0f));
             float minW = minWTenths > 0 ? (minWTenths / 10.0f) : (fallbackFov + 8.0f);
@@ -3143,50 +3165,66 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 + (setting == SETTING_ROOM_GLOW ? String.valueOf(value != 0) : value) + " saved");
     }
 
+    /**
+     * R8: Serializes a 10-float screen pose plus an explicit pitch flag token (11th field: 1/0)
+     * so restore distinguishes deliberate savedPitch == 0 from legacy vertical poses.
+     */
+    static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch) {
+        return ScreenReadout.formatSavedPose(src, offset, hasExplicitPitch);
+    }
+
+    /**
+     * R8: Parses a serialized screen pose (legacy 9/10-field strings yield hasExplicitPitch = false;
+     * 11-field strings decode the explicit pitch flag).
+     */
+    static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch) {
+        return ScreenReadout.parseSavedPose(saved, outPose, outHasExplicitPitch);
+    }
+
     // Written once when a grab ends, so the screen is where it was left next
     // time. Cleared by the reset in settings.
+    // R1: Local playback and PC streaming use separate pose keys so wide local poses never
+    // contaminate PC streaming.
     private void saveScreenPose() {
         if (prefsContext == null) {
             return;
         }
 
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < POSE_VALUES; i++) {
-            if (i > 0) {
-                sb.append(',');
-            }
-            sb.append(inputState[IN_POSE + i]);
-        }
+        boolean hasExplicitPitch = localMedia && prefConfig != null && prefConfig.vrScreenFaceViewer
+                && !EnvironmentIds.isRoomCell(environmentChoice);
+        String encoded = formatSavedPose(inputState, IN_POSE, hasExplicitPitch);
+        String key = localMedia
+                ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
+                : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
 
         PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
-                .putString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, sb.toString())
+                .putString(key, encoded)
                 .apply();
     }
 
     private void restoreScreenPose() {
-        String saved = PreferenceManager.getDefaultSharedPreferences(prefsContext)
-                .getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
+        android.content.SharedPreferences prefs =
+                PreferenceManager.getDefaultSharedPreferences(prefsContext);
+        String saved;
+        if (localMedia) {
+            saved = prefs.getString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, null);
+            if (saved == null) {
+                saved = prefs.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
+            }
+        } else {
+            saved = prefs.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
+        }
         if (saved == null) {
             return;
         }
 
-        String[] parts = saved.split(",");
-        // Anything saved before the settings panel existed is one value short,
-        // and a missing curvature means nobody has chosen one
-        if (parts.length < POSE_VALUES - 1) {
-            return;
-        }
-
         float[] pose = new float[POSE_VALUES];
-        try {
-            for (int i = 0; i < POSE_VALUES; i++) {
-                pose[i] = i < parts.length ? Float.parseFloat(parts[i]) : -1.0f;
-            }
-        } catch (NumberFormatException e) {
+        boolean[] hasExplicitPitch = new boolean[1];
+        if (!parseSavedPose(saved, pose, hasExplicitPitch)) {
             return;
         }
 
-        nativeSetScreenPose(nativeCtx, pose);
+        nativeSetScreenPose(nativeCtx, pose, hasExplicitPitch[0]);
     }
 
     /**

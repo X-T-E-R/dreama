@@ -1460,15 +1460,17 @@ class PaletteStateAndPersistenceTest {
 
     @Test
     fun partCC2SavedPosesOutsideOldLimitsAndSizeAxisKeeps30To90() {
-        // 1. Saved far small pose (12.0 m @ 15 deg) round-trips without clamping back to old 8 m / 30 deg
+        // 1. Saved far small local pose (12.0 m @ 15 deg) round-trips in PaletteStore WITHOUT
+        //    contaminating PC streaming StreamSettingsMapper (R1 separate local keys).
         val storeFar = MapPrefsStore()
         PaletteStore.saveGlobal(
             storeFar,
             GlobalPaletteSettings(screenFovDeg = 15.0f, screenDistM = 12.0f),
         )
+        val defaultStreamFov = com.limelight.binding.video.ScreenReadout.fovDegFromFlatWidth(3.0f, 3.0f)
         val snapFar = StreamSettingsMapper.read(storeFar, isGen1Headset = false)
-        assertEquals(120, snapFar.actualScreenDistanceDm)
-        assertEquals(15.0f, snapFar.screenFovDeg, 0.5f)
+        assertEquals(30, snapFar.actualScreenDistanceDm) // PC streaming stays untouched at 3.0 m default
+        assertEquals(defaultStreamFov, snapFar.screenFovDeg, 0.5f)  // PC streaming stays untouched at default
         val palFar = PaletteStore.readGlobal(storeFar)
         assertEquals(12.0f, palFar.screenDistM, 0.05f)
         assertEquals(15.0f, palFar.screenFovDeg, 0.5f)
@@ -1482,6 +1484,10 @@ class PaletteStateAndPersistenceTest {
         val palNearWide = PaletteStore.readGlobal(storeNearWide)
         assertEquals(1.2f, palNearWide.screenDistM, 0.05f)
         assertEquals(105.0f, palNearWide.screenFovDeg, 1.5f)
+        // PC streaming still unaffected!
+        val snapNear = StreamSettingsMapper.read(storeNearWide, isGen1Headset = false)
+        assertEquals(30, snapNear.actualScreenDistanceDm)
+        assertEquals(defaultStreamFov, snapNear.screenFovDeg, 0.5f)
 
         val storeNearSmall = MapPrefsStore()
         PaletteStore.saveGlobal(
@@ -1518,5 +1524,78 @@ class PaletteStateAndPersistenceTest {
         assertTrue(shrinkFrom102.changed)
         assertEquals(101.0f, cNearWide.global.screenFovDeg, 1e-3f)
         assertEquals(1.2f, cNearWide.global.screenDistM, 1e-3f)
+
+        // 4. R4: Palette size slider drag starts relatively from real FOV with ZERO jump,
+        //    and readout shows the true FOV (18° / 105°).
+        val cSliderLow = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 18.0f, screenDistM = 10.0f),
+        )
+        cSliderLow.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertEquals("18°", cSliderLow.formatSizeValue())
+        val row0Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 0.5f
+        val sliderLeft = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X).toFloat()
+        val trackW = XrShared.PALETTE_SLIDER_W.toFloat()
+        val midTrackX = sliderLeft + trackW * 0.5f
+        // Touching middle of slider at 18° MUST NOT jump to 60°!
+        cSliderLow.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX, hoverY = row0Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(18.0f, cSliderLow.global.screenFovDeg, 1e-3f)
+        // Dragging further left stays at 18° (never shrinks below real value)
+        cSliderLow.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX - trackW * 0.2f, hoverY = row0Y, clickState = 2,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(18.0f, cSliderLow.global.screenFovDeg, 1e-3f)
+        // Dragging right by +0.25 of track (+15°) smoothly brings FOV to 33°
+        cSliderLow.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX + trackW * 0.25f, hoverY = row0Y, clickState = 2,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(33.0f, cSliderLow.global.screenFovDeg, 0.2f)
+        cSliderLow.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX + trackW * 0.25f, hoverY = row0Y, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+
+        val cSliderHigh = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 105.0f, screenDistM = 1.2f),
+        )
+        cSliderHigh.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertEquals("105°", cSliderHigh.formatSizeValue())
+        cSliderHigh.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX, hoverY = row0Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(105.0f, cSliderHigh.global.screenFovDeg, 1e-3f) // zero jump on touch!
+        cSliderHigh.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX + trackW * 0.2f, hoverY = row0Y, clickState = 2,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(105.0f, cSliderHigh.global.screenFovDeg, 1e-3f) // cannot enlarge further!
+        cSliderHigh.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = midTrackX - trackW * 0.3f, hoverY = row0Y, clickState = 2,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(87.0f, cSliderHigh.global.screenFovDeg, 0.2f) // smooth -18° inward!
+
+        // 5. R9: TransportBar.computeTexX honors barScale identically to native hit-test
+        val wPhys = com.limelight.binding.video.ScreenReadout.flatWidthMeters(50.0f, 3.0f)
+        val sc12 = com.limelight.binding.video.ScreenReadout.transportScaleForDistance(wPhys, 12.0f)
+        val barBaseWFrac = 1.0f - 2.0f * XrShared.TRANSPORT_MARGIN_FRAC
+        val barAspectInv = XrShared.TRANSPORT_HEIGHT.toFloat() / XrShared.TRANSPORT_WIDTH.toFloat()
+        val edgeU = 0.5f + 0.5f * barBaseWFrac * sc12 - 0.02f
+        val barHFrac = barBaseWFrac * sc12 * (16.0f / 9.0f) * barAspectInv
+        val midV = 1.0f - (XrShared.TRANSPORT_MARGIN_FRAC + barHFrac * 0.5f)
+        assertTrue(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, 1.0f).isNaN())
+        assertFalse(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, sc12).isNaN())
     }
 }

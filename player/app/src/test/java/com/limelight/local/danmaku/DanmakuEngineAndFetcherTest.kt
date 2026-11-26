@@ -1916,12 +1916,15 @@ class DanmakuEngineAndFetcherTest {
 
     @Test
     fun partBSurroundDanmakuRadiusVerticalTravelTimeEndFadesAndFixedPlacement() {
-        // 1. Band radius rule: R = clamp(min(1.8, screenDist - 0.4), 1.0, 1.8)
+        // 1. Band radius rule (R6): R = clamp(screenDist - 0.4, 0.8, 1.8)
         assertEquals(1.6f, DanmakuDepthMath.surroundRadiusM(2.0f), 1e-4f)
         assertEquals(1.8f, DanmakuDepthMath.surroundRadiusM(2.2f), 1e-4f)
         assertEquals(1.8f, DanmakuDepthMath.surroundRadiusM(4.0f), 1e-4f)
         assertEquals(1.8f, DanmakuDepthMath.surroundRadiusM(8.0f), 1e-4f)
-        assertEquals(1.0f, DanmakuDepthMath.surroundRadiusM(1.2f), 1e-4f)
+        assertEquals(1.1f, DanmakuDepthMath.surroundRadiusM(1.5f), 1e-4f)
+        assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(1.2f), 1e-4f)
+        assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(1.0f), 1e-4f)
+        assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(0.8f), 1e-4f)
 
         // 2. Vertical placement vs screen bottom (centred, raised, lowered, extreme low clamped -50 deg)
         val centred = DanmakuDepthMath.computeSurroundVerticalBounds(-14.0625f, rows = 3, fontDeg = 1.4f)
@@ -1971,8 +1974,9 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(0.0f, depthBands.midPhiDeg, 1e-5f)
         assertEquals(0.0f, depthBands.nearPhiDeg, 1e-5f)
 
-        // 4. Arc travel time equals ABOVE strip travel time across SLOW / NORMAL / FAST,
-        //    and angular text size equals ABOVE strip at default screen distance
+        // 4. R5: Surround angular speed (deg/s) equals ABOVE strip angular speed across SLOW / NORMAL / FAST
+        //    (so text moves across view at the same deg/s and stays longer on the 150 deg arc).
+        //    R7: Surround pre-compensates horizontal scale by 1 / cos(centerElev) (~1.133x at -28 deg).
         for (speed in DanmakuSpeed.values()) {
             val clock = VirtualClock(0L)
             val aboveEngine = DanmakuEngine(clock)
@@ -2004,8 +2008,12 @@ class DanmakuEngineAndFetcherTest {
             val surroundBandSpeed = surroundEngine.bandSpeedDegPerSec(surroundMetrics, DanmakuLayerBand.MID, layered = false)
             val surroundTravelSec = surroundMetrics.zoneWidthDeg / surroundBandSpeed
 
-            assertEquals("Arc travel time for $speed must match ABOVE strip travel time", aboveTravelSec, surroundTravelSec, 0.01f)
+            assertEquals("Surround angular speed for $speed must equal ABOVE strip deg/s", aboveBandSpeed, surroundBandSpeed, 1e-4f)
+            assertEquals("Surround speedDegPerSec must equal ABOVE speedDegPerSec", aboveMetrics.speedDegPerSec, surroundMetrics.speedDegPerSec, 1e-4f)
+            assertTrue("150 deg surround arc must stay longer than narrower ABOVE strip", surroundTravelSec > aboveTravelSec * 1.5f)
             assertEquals("Angular text size must equal ABOVE strip", aboveMetrics.fontDeg, surroundMetrics.fontDeg, 1e-4f)
+            assertEquals(1.0f, aboveMetrics.horizAspectScale, 1e-5f)
+            assertEquals(1.0f / kotlin.math.cos(Math.toRadians(-28.0)).toFloat(), surroundMetrics.horizAspectScale, 1e-4f)
             assertEquals(3, surroundMetrics.scrollTrackCount)
             assertEquals(1, surroundMetrics.bottomTrackCount)
         }
@@ -2059,5 +2067,78 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(1.0f, scrollItem!!.xStartNorm, 1e-4f)
         assertTrue(scrollItem.velNormPerSec < 0.0f)
         assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
+
+        // R7: Surround glyphs are pre-compensated horizontally by 1 / cos(centerElev) (~1.1326 at -28 deg)
+        // so the viewer sees exact 1:1 visual aspect ratio (wNorm * 150 * cos(-28 deg) == widthDeg)!
+        val cos28 = kotlin.math.cos(Math.toRadians(-28.0)).toFloat()
+        assertEquals(scrollItem.widthDeg, scrollItem.wNorm * 150.0f * cos28, 1e-3f)
+        assertEquals(topItem.widthDeg, topItem.wNorm * 150.0f * cos28, 1e-3f)
+        assertEquals(botItem.widthDeg, botItem.wNorm * 150.0f * cos28, 1e-3f)
+
+        // Lowered screen pushes surround band down below -28 deg -> larger cos compensation keeps 1:1 aspect!
+        val lowClock = VirtualClock(0L)
+        val lowEngine = DanmakuEngine(lowClock)
+        lowEngine.updateScreenContext(
+            fovDeg = 50.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+            stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+            screenCenterElevDeg = -18.0f, // screen bottom at -32.06 -> band pushed below -36 deg
+        )
+        lowEngine.updateSettings(DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 3))
+        val lowMetrics = lowEngine.computeLayoutMetrics()
+        val lowCenter = (lowMetrics.zoneLayout!!.topElevDeg + lowMetrics.zoneLayout!!.botElevDeg) * 0.5f
+        assertTrue("Lowered screen must lower surround band center below -28 deg", lowCenter < -34.0f)
+        assertEquals(1.0f / kotlin.math.cos(Math.toRadians(lowCenter.toDouble())).toFloat(), lowMetrics.horizAspectScale, 1e-4f)
+    }
+
+    @Test
+    fun reviewRound2R9AboveAndBelowDanmakuStripsKeepPhysicalSizeOnDistancePush() {
+        // Verify BOTH ABOVE and BELOW strips keep invariant normalized item height/row position and
+        // constant physical font/strip size across 3 m -> 6 m -> 10 m -> 12 m distance pushes.
+        val wPhys = com.limelight.binding.video.ScreenReadout.flatWidthMeters(50.0f, 3.0f)
+        for (pos in listOf(DanmakuPosition.ABOVE, DanmakuPosition.BELOW)) {
+            var refHNorm = -1.0f
+            var refYNorm = -1.0f
+            var refPhysFont = -1.0f
+            var refPhysStripH = -1.0f
+            for (d in floatArrayOf(3.0f, 6.0f, 10.0f, 12.0f)) {
+                val clock = VirtualClock(0L)
+                val eng = DanmakuEngine(clock)
+                val sFov = com.limelight.binding.video.ScreenReadout.fovDegFromFlatWidth(wPhys, d)
+                eng.updateScreenContext(sFov, 16.0f / 9.0f, d, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+                eng.updateSettings(
+                    DanmakuSettings(
+                        position = pos,
+                        overhangDeg = 10.0f,
+                        gapDeg = 1.5f,
+                        rows = 3,
+                        sizeTier = TextSizeTier.MEDIUM,
+                    ),
+                )
+                val m = eng.computeLayoutMetrics()
+                assertEquals(pos, m.effectivePos)
+                assertEquals(3, m.scrollTrackCount)
+                val physFont = d * Math.toRadians(m.fontDeg.toDouble()).toFloat()
+                val physStripH = d * Math.toRadians(m.zoneHeightDeg.toDouble()).toFloat()
+
+                eng.ingestWindowItems(listOf(DanmakuRawItem(1L, 100L, "物理大小测试弹幕", mode = DanmakuMode.SCROLL)), 0)
+                eng.step(0L)
+                clock.advance(100L)
+                eng.step(100L)
+                val item = eng.activeItems.firstOrNull { !it.isPreview }
+                assertNotNull("Expected spawned item for $pos at ${d}m", item)
+
+                if (refHNorm < 0.0f) {
+                    refHNorm = item!!.hNormInArea
+                    refYNorm = item.yNormInArea
+                    refPhysFont = physFont
+                    refPhysStripH = physStripH
+                } else {
+                    assertEquals("hNormInArea must stay invariant for $pos at ${d}m", refHNorm, item!!.hNormInArea, 1e-4f)
+                    assertEquals("yNormInArea must stay invariant for $pos at ${d}m", refYNorm, item.yNormInArea, 1e-4f)
+                    assertEquals("Physical font height must stay constant for $pos at ${d}m", refPhysFont, physFont, 1e-4f)
+                    assertEquals("Physical strip height must stay constant for $pos at ${d}m", refPhysStripH, physStripH, 1e-4f)
+                }
+            }
+        }
     }
 }

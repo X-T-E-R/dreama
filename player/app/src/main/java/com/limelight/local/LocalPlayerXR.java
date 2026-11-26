@@ -2661,16 +2661,24 @@ public class LocalPlayerXR extends Activity
 
     private void syncSubtitleContextOnWorker() {
         SubtitleSessionManager sm = subtitleManager;
-        if (sm == null || palette == null) {
+        if (palette == null) {
             return;
         }
         GlobalPaletteSettings g = palette.getGlobal();
+        TransportBar b = bar;
+        if (b != null) {
+            b.setScreenScaleFor(g.getScreenFovDeg(), g.getScreenDistM());
+        }
+        if (sm == null) {
+            return;
+        }
         VideoPaletteOverrides v = palette.getVideo();
         int w = sessionW > 0 ? sessionW : 1920;
         int h = sessionH > 0 ? sessionH : 1080;
         StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
         float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
-        // C4: Keep subtitle rasterized physical size invariant across distance pushes.
+        // C4/R9: Keep subtitle rasterized physical size invariant across distance pushes
+        // (native addSubtitleLayer enforces the >= 0.6x chosen angular floor beyond ~6 m).
         float subRefFov = ScreenReadout.physicalRefFovDeg(g.getScreenFovDeg(), g.getScreenDistM());
         sm.updateSettings(g, v.getSubtitleOffsetMs(), subRefFov, aspect);
     }

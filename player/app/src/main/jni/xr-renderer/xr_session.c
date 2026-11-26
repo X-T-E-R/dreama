@@ -819,10 +819,6 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     if (ctx->roomProgram != 0) {
         glDeleteProgram(ctx->roomProgram);
     }
-    glDeleteBuffers(1, &ctx->groundVbo);
-    if (ctx->groundProgram != 0) {
-        glDeleteProgram(ctx->groundProgram);
-    }
     // And the controller models', which exist once one has shown
     glDeleteBuffers(1, &ctx->modelVertexBuffer);
     glDeleteBuffers(1, &ctx->modelIndexBuffer);
@@ -839,6 +835,7 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
     destroyArtSwapchain(ctx, &ctx->paletteSwapchain, &ctx->paletteImages);
     destroyArtSwapchain(ctx, &ctx->dimmerSwapchain, &ctx->dimmerImages);
+    destroyArtSwapchain(ctx, &ctx->groundSwapchain, &ctx->groundImages);
     destroyArtSwapchain(ctx, &ctx->subtitleSwapchain, &ctx->subtitleImages);
     destroyArtSwapchain(ctx, &ctx->stickBadgeSwapchain, &ctx->stickBadgeImages);
     danmakuDestroy(ctx);

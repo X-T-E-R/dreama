@@ -226,6 +226,29 @@ object PaletteStore {
         }
         val rawFloatPct = store.getInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
         val quantizedFloatPct = ((rawFloatPct / 5f).roundToInt() * 5).coerceIn(0, 50)
+        // R1: Read local playback screen dimensions from dedicated local keys (falling back to
+        // streaming global keys on first run) so local 1.2..12 m / 12..110 deg poses stay isolated.
+        val hasLocalDims = store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING)
+            || store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING)
+        val localDistM: Float
+        val localFovDeg: Float
+        if (hasLocalDims) {
+            val localDistDm = store.getInt(
+                PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING,
+                snap.actualScreenDistanceDm,
+            ).coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
+            val localSizeDm = store.getInt(
+                PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
+                snap.actualScreenSizeDm,
+            ).coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+            localDistM = ScreenReadout.clampDist(localDistDm / 10f)
+            localFovDeg = ScreenReadout.clampDistFov(
+                ScreenReadout.fovDegFromFlatWidth(localSizeDm / 10f, localDistM),
+            )
+        } else {
+            localDistM = snap.actualScreenDistanceDm / 10f
+            localFovDeg = snap.screenFovDeg
+        }
         return GlobalPaletteSettings(
             defaultStrength = snap.depthStrength,
             floatAuto = store.getBoolean(KEY_FLOAT_AUTO, true),
@@ -234,8 +257,8 @@ object PaletteStore {
             floatFixedSteps = store.getInt(KEY_FLOAT_FIXED_STEPS, 0)
                 .coerceIn(0, PaletteController.FLOAT_FIXED_MAX_STEPS),
             depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)),
-            screenFovDeg = snap.screenFovDeg,
-            screenDistM = snap.actualScreenDistanceDm / 10f,
+            screenFovDeg = localFovDeg,
+            screenDistM = localDistM,
             screenCurvaturePct = snap.actualCurvature,
             environment = env,
             danmakuOn = store.getBoolean(KEY_DANMAKU_ON, true),
@@ -319,9 +342,10 @@ object PaletteStore {
             b.putInt(KEY_FLOAT_PCT, ((settings.floatPct / 5f).roundToInt() * 5).coerceIn(0, 50))
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
-            // Sync Screen tab directly with 2D Settings keys in one atomic batch
-            b.putInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, distDm)
-            b.putInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, sizeDm)
+            // R1: Persist local playback screen distance/size into dedicated local keys so wide
+            // local poses (1.2..12 m, 12..110 deg) never contaminate PC streaming's global keys.
+            b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, distDm)
+            b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
 
             if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {

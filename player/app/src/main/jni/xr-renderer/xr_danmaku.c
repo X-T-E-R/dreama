@@ -1015,9 +1015,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
 
-    float paddedH = renderLayout->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG;
+    float paddedH = (renderLayout->texMarginV > 0.001f && renderLayout->texMarginV < 0.45f)
+            ? (renderLayout->heightDeg / (1.0f - 2.0f * renderLayout->texMarginV))
+            : (renderLayout->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG);
     float backingFeatherU = OVERLAY_BACKING_FEATHER_DEG / (renderLayout->widthDeg > 1.0f ? renderLayout->widthDeg : 50.0f);
-    float backingFeatherV = OVERLAY_BACKING_FEATHER_DEG / (paddedH > 0.5f ? paddedH : 10.0f);
+    float backingFeatherV = OVERLAY_BACKING_FEATHER_DEG / (paddedH > 0.15f ? paddedH : 10.0f);
     if (backingFeatherV > 0.25f) backingFeatherV = 0.25f;
     float posFadeAlpha = dm->posFade.alpha;
     float effOpacity = dm->globalOpacity * posFadeAlpha;

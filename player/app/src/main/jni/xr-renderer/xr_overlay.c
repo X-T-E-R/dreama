@@ -543,6 +543,49 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
     return 1;
 }
 
+void overlayScaleSubtitleSurfaceBottomAnchored(XrPosef screenPose, OverlaySurfaceGeom* surf,
+                                               float scale) {
+    if (surf == NULL || scale <= 1.0005f) {
+        return;
+    }
+    float s = scale > SUBTITLE_MAX_DIST_SCALE ? SUBTITLE_MAX_DIST_SCALE : scale;
+    Vec3 upWorld = quatRotate(screenPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+    if (surf->useCylinder) {
+        if (surf->centralAngle <= 1e-4f || surf->aspectRatio <= 1e-4f || surf->radius <= 1e-4f) {
+            return;
+        }
+        float oldAngle = surf->centralAngle;
+        float oldH = (surf->radius * oldAngle) / surf->aspectRatio;
+        float newAngle = oldAngle * s;
+        if (newAngle > CYLINDER_MAX_ANGLE) {
+            newAngle = CYLINDER_MAX_ANGLE;
+        }
+        float effScale = newAngle / oldAngle;
+        float newH = oldH * effScale;
+        float dy = 0.5f * (newH - oldH);
+        surf->axisPose.position.x += upWorld.x * dy;
+        surf->axisPose.position.y += upWorld.y * dy;
+        surf->axisPose.position.z += upWorld.z * dy;
+        surf->centralAngle = newAngle;
+        surf->aspectRatio = newH > 1e-4f ? ((surf->radius * newAngle) / newH) : surf->aspectRatio;
+    }
+    else {
+        if (surf->quadWidth <= 1e-4f || surf->quadHeight <= 1e-4f) {
+            return;
+        }
+        float oldH = surf->quadHeight;
+        float newW = surf->quadWidth * s;
+        float newH = oldH * s;
+        float dy = 0.5f * (newH - oldH);
+        surf->quadPose.position.x += upWorld.x * dy;
+        surf->quadPose.position.y += upWorld.y * dy;
+        surf->quadPose.position.z += upWorld.z * dy;
+        surf->quadWidth = newW;
+        surf->quadHeight = newH;
+        surf->aspectRatio = newH > 1e-4f ? (newW / newH) : surf->aspectRatio;
+    }
+}
+
 static float stripHeightDeg(int rows, float fontDeg) {
     int r = rows < 1 ? 1 : (rows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : rows);
     return (float)r * (fontDeg * OVERLAY_TRACK_PITCH_RATIO) + OVERLAY_STRIP_PAD_DEG;
@@ -1357,6 +1400,15 @@ float overlaySurroundRadiusM(float screenDistM) {
     return r;
 }
 
+float overlaySurroundHorizScale(float centerElevDeg) {
+    float e = clampf(centerElevDeg, -65.0f, 65.0f);
+    float c = cosf(degToRad(e));
+    if (c < 0.35f) {
+        c = 0.35f;
+    }
+    return 1.0f / c;
+}
+
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos,
                                  int headValid, int forceReanchor) {
     if (st == NULL || !headValid) {
@@ -1398,7 +1450,7 @@ void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows,
 int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
                                   int cylinderSupported, const OverlayDanmakuZoneLayout* layout,
                                   OverlaySurfaceGeom* out) {
-    if (out == NULL || layout == NULL || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
+    if (out == NULL || layout == NULL || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.1f) {
         return 0;
     }
     memset(out, 0, sizeof(*out));
@@ -1485,7 +1537,7 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
     (void)roomOn;
     (void)screenCenterElevDeg;
     if (out == NULL || layout == NULL || screenWidth <= 1e-4f || screenHeight <= 1e-4f
-            || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
+            || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.1f) {
         return 0;
     }
     memset(out, 0, sizeof(*out));
@@ -1708,7 +1760,7 @@ int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
     if (surf == NULL || layout == NULL
             || layout->effectivePos == DANMAKU_POS_INSIDE
             || layout->effectivePos == DANMAKU_POS_SURROUND
-            || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.5f) {
+            || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.1f) {
         return 0;
     }
     Vec3 rayO = { aimPose.position.x, aimPose.position.y, aimPose.position.z };
@@ -2490,14 +2542,16 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
     }
     static const int DROP_ORDER[] = {
         OVERLAY_SLOT_TOAST,
-        OVERLAY_SLOT_STICK_BADGE,
+        OVERLAY_SLOT_GROUND_GLOW,
+        OVERLAY_SLOT_GROUND_GRID,
         OVERLAY_SLOT_MODELS,
         OVERLAY_SLOT_COG_HOVER,
         OVERLAY_SLOT_COG_BUTTON,
         OVERLAY_SLOT_COG_CLOCK,
         OVERLAY_SLOT_DANMAKU_SHADOW,
         OVERLAY_SLOT_DANMAKU,
-        OVERLAY_SLOT_SUBTITLE
+        OVERLAY_SLOT_SUBTITLE,
+        OVERLAY_SLOT_STICK_BADGE
     };
     const int numStages = (int)(sizeof(DROP_ORDER) / sizeof(DROP_ORDER[0]));
     for (int s = 0; s < numStages && kept > limit; s++) {

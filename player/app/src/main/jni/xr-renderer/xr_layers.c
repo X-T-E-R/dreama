@@ -77,6 +77,8 @@ typedef struct {
     XrCompositionLayerProjection room;
     XrCompositionLayerProjectionView roomViews[ROOM_EYES];
     XrCompositionLayerQuad dimmer;
+    XrCompositionLayerQuad groundGrid;
+    XrCompositionLayerQuad groundContact;
     XrCompositionLayerQuad glow;
     // The glow's shape round a curved picture, in the quad's place
     XrCompositionLayerCylinderKHR glowCylinder;
@@ -190,6 +192,8 @@ typedef struct {
 // Maps a pushed FrameLayers pointer to its production drop-ladder slot kind.
 static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->toast) return OVERLAY_SLOT_TOAST;
+    if (layer == &layers->groundContact) return OVERLAY_SLOT_GROUND_GLOW;
+    if (layer == &layers->groundGrid) return OVERLAY_SLOT_GROUND_GRID;
     if (layer == &layers->stickBadge) return OVERLAY_SLOT_STICK_BADGE;
     if (layer == &layers->models) return OVERLAY_SLOT_MODELS;
     if (layer == &layers->cogMark[COG_OPTION_COUNT]) return OVERLAY_SLOT_COG_HOVER;
@@ -399,36 +403,62 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
     }
 }
 
-// Part C (C3): Ground reference layer (perspective floor grid + screen-bottom line + contact glow)
-// submitted ONLY in non-room local playback while adjusting (+ 600 ms hold + 250 ms fade),
-// reusing ctx->roomSwapchain and layers->room with alpha blend behind the screen & glow.
+// Part C / R3: Lightweight floor-reference quad layers (1 m world-locked floor grid +
+// under-screen line & contact glow), submitted ONLY in non-room local playback while adjusting
+// (+ 600 ms hold + 250 ms fade) from the dedicated static 1024x1280 swapchain (zero full-eye
+// render pass, zero depth buffer). Floor always stays world-fixed in ctx->localSpace even when
+// the screen is head-locked.
 static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!ctx->localMedia || view->roomOn || !ctx->groundRefOut.visible
-            || !ctx->groundRefRendered || !ctx->roomViewsValid
-            || ctx->roomSwapchain == XR_NULL_HANDLE) {
+            || !ctx->groundArtReady || ctx->groundSwapchain == XR_NULL_HANDLE) {
         return;
     }
-    XrCompositionLayerProjection* ground = &layers->room;
-    memset(ground, 0, sizeof(*ground));
-    memset(layers->roomViews, 0, sizeof(layers->roomViews));
-    ground->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-    ground->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    ground->space = ctx->groundRefSpace != XR_NULL_HANDLE ? ctx->groundRefSpace : view->space;
-    ground->viewCount = ROOM_EYES;
-    ground->views = layers->roomViews;
-    for (int eye = 0; eye < ROOM_EYES; eye++) {
-        XrCompositionLayerProjectionView* projView = &layers->roomViews[eye];
-        projView->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-        projView->pose = ctx->roomViews[eye].pose;
-        projView->fov = ctx->roomViews[eye].fov;
-        projView->subImage.swapchain = ctx->roomSwapchain;
-        projView->subImage.imageRect.offset.x = eye * ctx->roomEyeWidth;
-        projView->subImage.imageRect.offset.y = 0;
-        projView->subImage.imageRect.extent.width = ctx->roomEyeWidth;
-        projView->subImage.imageRect.extent.height = ctx->roomEyeHeight;
-        projView->subImage.imageArrayIndex = 0;
+    XrPosef headWorld = ctx->headWorldPoseValid ? ctx->headWorldPose : (XrPosef){
+        { 0.0f, 0.0f, 0.0f, 1.0f },
+        { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z }
+    };
+    Vec3 viewerWorld = { headWorld.position.x, headWorld.position.y, headWorld.position.z };
+    int hasStageFloor = 0;
+    float stageFloorY = 0.0f;
+    if (ctx->stageSpace != XR_NULL_HANDLE) {
+        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+        if (XR_SUCCEEDED(xrLocateSpace(ctx->stageSpace, ctx->localSpace,
+                                       ctx->predictedDisplayTime, &loc))
+                && (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+            float y = loc.pose.position.y;
+            if (y < viewerWorld.y - 0.30f && y > viewerWorld.y - 3.00f) {
+                hasStageFloor = 1;
+                stageFloorY = y;
+            }
+        }
     }
-    pushLayer(ctx, layers, ground);
+    float floorY = screenComputeGroundFloorY(hasStageFloor, stageFloorY, viewerWorld.y);
+    ScreenGroundQuads gq;
+    screenComputeGroundQuads(&ctx->groundCache,
+                             view->screenPose, view->headLocked, headWorld,
+                             view->screenWidth, view->screenHeight,
+                             ctx->screenRadius, view->screenCurved,
+                             viewerWorld, floorY, &gq);
+
+    float alpha = ctx->groundRefOut.alpha;
+    if (ctx->groundRefOut.showGrid) {
+        const void* gridNext = fadeNext(ctx, layers, FADE_SLOT_GROUND_GRID, 0, alpha);
+        quadLayerRect(&layers->groundGrid, gridNext,
+                      XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->groundSwapchain, 0, 0, GROUND_GRID_TEX, GROUND_GRID_TEX,
+                      ctx->localSpace, gq.gridPose, gq.gridSizeM, gq.gridSizeM);
+        pushLayer(ctx, layers, &layers->groundGrid);
+    }
+    if (ctx->groundRefOut.showLineAndGlow) {
+        float contactAlpha = alpha * gq.contactAlphaScale;
+        const void* glowNext = fadeNext(ctx, layers, FADE_SLOT_GROUND_GLOW, 0, contactAlpha);
+        quadLayerRect(&layers->groundContact, glowNext,
+                      XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->groundSwapchain, 0, GROUND_GRID_TEX,
+                      GROUND_CONTACT_TEX_W, GROUND_CONTACT_TEX_H,
+                      ctx->localSpace, gq.contactPose, gq.contactWidthM, gq.contactDepthM);
+        pushLayer(ctx, layers, &layers->groundContact);
+    }
 }
 
 // depth3d G2: passthrough dimmer ("调暗" environment), mutually exclusive with
@@ -844,6 +874,10 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                screenDist, vTopFrac, vBotFrac, popOutM, &surf)) {
         return;
     }
+    // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m) by growing
+    // the subtitle surface physically from its bottom edge while preserving exact 1440:400 aspect.
+    float subScale = screenSubtitlePhysicalScale(curFov, screenDist);
+    overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
 
     if (surf.useCylinder) {
         XrCompositionLayerCylinderKHR* cyl = &layers->subtitleCyl;
@@ -917,12 +951,22 @@ static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
         return;
     }
     float yieldV = ctx->localMedia ? screenClampTransportYieldVFrac(ctx->transportYieldVFrac) : 0.0f;
+    // R9: Keep transport bar physical size relative to the screen on distance pushes, while
+    // enforcing a >= 2.2 deg angular height floor beyond ~6 m in local playback.
+    float barScale = 1.0f;
+    if (ctx->localMedia) {
+        Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        float dist = view->headLocked
+                ? screenPlacedDistanceFromOrigin(view->screenPose)
+                : screenDistanceFrom(view->screenPose, headRef);
+        barScale = screenTransportScaleForDistance(view->screenWidth, dist);
+    }
     if (view->screenCurved) {
         CurvedStrip strip;
         float texAspect = (float)TRANSPORT_WIDTH / (float)TRANSPORT_HEIGHT;
-        if (screenCurvedStripYielded(view->screenPose, view->screenWidth, view->screenHeight,
-                                     ctx->screenRadius, TRANSPORT_MARGIN_FRAC, texAspect,
-                                     TRANSPORT_PROUD_M, yieldV, &strip)) {
+        if (screenCurvedStripScaled(view->screenPose, view->screenWidth, view->screenHeight,
+                                    ctx->screenRadius, TRANSPORT_MARGIN_FRAC, texAspect,
+                                    TRANSPORT_PROUD_M, yieldV, barScale, &strip)) {
             XrCompositionLayerCylinderKHR* cyl = &layers->transportCylinder;
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
@@ -945,7 +989,7 @@ static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
         }
     }
     float margin = view->screenWidth * TRANSPORT_MARGIN_FRAC;
-    float w = view->screenWidth - 2.0f * margin;
+    float w = (view->screenWidth - 2.0f * margin) * barScale;
     float h = w * (float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH;
     float yShift = yieldV > 0.0f ? yieldV * view->screenHeight : 0.0f;
     Vec3 local = { 0.0f, -view->screenHeight * 0.5f + h * 0.5f + margin - yShift,
@@ -2060,18 +2104,13 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     stepSplash(ctx, frameNs);
     int splashUp = ctx->splash.phase == SPLASH_UP;
 
-    // Part C (C3): Step ground reference visibility (adjust + 600 ms hold + 250 ms fade) and
-    // draw into the reused roomSwapchain ONLY in non-room local playback while visible.
+    // Part C / R3: Step ground reference visibility (adjust + 600 ms hold + 250 ms fade).
+    // Lightweight quad layers are submitted directly from the pre-rendered groundSwapchain with
+    // zero per-frame eye projection pass and zero roomSwapchain allocation.
     screenGroundRefStep(&ctx->groundRef, ctx->localMedia, view.roomOn, ctx->passthrough,
                         ctx->screenAdjustActive, frameNs, &ctx->groundRefOut);
-    if (!splashUp && ctx->localMedia && !view.roomOn && ctx->shouldRender && ctx->everRendered
-            && ctx->groundRefOut.visible) {
-        renderGroundRef(ctx, view.space, view.screenPose, view.screenWidth, view.screenHeight,
-                        ctx->screenRadius, view.screenCurved, view.headLocked,
-                        ctx->groundRefOut.showGrid, ctx->groundRefOut.alpha);
-    }
-    else {
-        ctx->groundRefRendered = 0;
+    if (!ctx->groundRefOut.visible) {
+        ctx->groundCache.valid = 0;
     }
     int modalOrFading = ctx->pickerOpen || ctx->cogOpen || ctx->kbOpen
             || ctx->exitConfirmOpen || ctx->reportOpen || ctx->hintOpen

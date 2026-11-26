@@ -209,7 +209,17 @@ static inline int64_t nowNs(void) {
 #define FADE_SLOT_TOAST (FADE_PANELS + 1)
 #define FADE_SLOT_PALETTE (FADE_PANELS + 2)
 #define FADE_SLOT_STICK_BADGE (FADE_PANELS + 3)
-#define FADE_SLOTS (FADE_PANELS + 4)
+#define FADE_SLOT_GROUND_GRID (FADE_PANELS + 4)
+#define FADE_SLOT_GROUND_GLOW (FADE_PANELS + 5)
+#define FADE_SLOTS (FADE_PANELS + 6)
+
+// R3: Dedicated lightweight ground-reference texture atlas (local playback only, 1 swapchain,
+// 0 depth buffer): top 1024x1024 floor grid + bottom 512x256 under-screen line & contact glow.
+#define GROUND_GRID_TEX       1024
+#define GROUND_CONTACT_TEX_W  512
+#define GROUND_CONTACT_TEX_H  256
+#define GROUND_TEX_W          1024
+#define GROUND_TEX_H          (GROUND_GRID_TEX + GROUND_CONTACT_TEX_H)
 
 // Solid dark translucent backdrop texture for passthrough dimmer ("调暗", 待头显验证)
 #define DIMMER_TEX 16
@@ -807,26 +817,19 @@ typedef struct XrCtx {
     // frame, and retrying every frame would only fill the log
     int roomFailed;
     int roomRendered;
-    // Part C (C3): Ground reference (perspective floor grid + screen-bottom line + contact glow)
-    // drawn during screen adjust + 600 ms hold + 250 ms fade, reusing roomSwapchain when !roomOn.
+    // Part C / R3: Lightweight quad-layer ground reference (local playback only).
+    // Uses one dedicated 1024x1280 swapchain rendered once at startup — never allocates
+    // roomSwapchain or a depth buffer, and does zero per-frame eye projection passes.
     ScreenGroundRefState groundRef;
     ScreenGroundRefOut groundRefOut;
-    XrSpace groundRefSpace;
-    int groundRefRendered;
-    GLuint groundProgram;
-    GLuint groundVbo;
-    GLint groundViewProjUniform;
-    GLint groundQuadCenterUniform;
-    GLint groundHalfExtentUniform;
-    GLint groundHeadXZUniform;
-    GLint groundLineAUniform;
-    GLint groundLineBUniform;
-    GLint groundHeightUniform;
-    GLint groundShowGridUniform;
-    GLint groundAlphaUniform;
-    GLint groundFadeDistUniform;
-    int groundProgramReady;
-    int groundProgramFailed;
+    ScreenGroundCache groundCache;
+    XrSwapchain groundSwapchain;
+    uint32_t groundImageCount;
+    XrSwapchainImageOpenGLESKHR* groundImages;
+    int groundArtReady;
+    // Always located in localSpace even when head-locked, so the floor stays world-fixed.
+    XrPosef headWorldPose;
+    int headWorldPoseValid;
     float roomSpillGain;
     // How far the room in the buffers reaches, as the far plane it is drawn
     // with
@@ -1682,6 +1685,11 @@ typedef struct XrCtx {
     Vec3 cogDragHandStart;
     float cogDragScale;
     float cogDragStartU;
+    // R4: Real FOV and track position captured on COG_SLIDER_SIZE drag start so touching an
+    // out-of-range (12..30 or 90..110 deg) local size slider moves relatively with zero jump.
+    float cogDragStartFov;
+    float cogDragStartT;
+    int cogDragSizeActive;
     DragRamp cogDragRamp;
     // The strip of percents beside the Room tab's tracks, and the values it
     // was last drawn with, so it only shows once it says what the rows do
@@ -1936,9 +1944,6 @@ int roomGlowOn(XrCtx* ctx, int style);
 void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded);
 void prepareRoom(XrCtx* ctx);
 void renderRoom(XrCtx* ctx);
-void renderGroundRef(XrCtx* ctx, XrSpace space, XrPosef screenPose,
-                     float screenWidth, float screenHeight, float screenRadius,
-                     int screenCurved, int headLocked, int showGrid, float alpha);
 void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 
 // xr_model.c: the bundled controller model

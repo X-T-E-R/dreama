@@ -146,6 +146,11 @@ int createPointerSwapchain(XrCtx* ctx) {
                        &ctx->paletteSwapchain, &ctx->paletteImages, &ctx->paletteImageCount);
     createArtSwapchain(ctx, DIMMER_TEX, DIMMER_TEX, "create dimmer swapchain",
                        &ctx->dimmerSwapchain, &ctx->dimmerImages, &ctx->dimmerImageCount);
+    // R3: Lightweight ground-reference atlas (1024x1280, local playback only, 0 depth buffer)
+    if (ctx->localMedia) {
+        createArtSwapchain(ctx, GROUND_TEX_W, GROUND_TEX_H, "create ground ref swapchain",
+                           &ctx->groundSwapchain, &ctx->groundImages, &ctx->groundImageCount);
+    }
 
     LOGEV("swapchains alive %d", ctx->swapchainsAlive);
     return 1;
@@ -327,6 +332,102 @@ static void buildHandleArt(XrCtx* ctx) {
         ctx->dimmerArtReady = uploadArt(ctx, ctx->dimmerSwapchain, ctx->dimmerImages,
                                         dimmer, DIMMER_TEX, DIMMER_TEX);
         free(dimmer);
+    }
+
+    // R3: Render static ground-reference atlas ONCE at session startup behind the launch splash:
+    // - [0..1024, 0..1024): 28 m x 28 m floor grid (1 m cells) with smooth radial fade out by 14 m
+    // - [0..512, 1024..1280): soft floor contact glow + bright tapered under-screen bar
+    // Both regions are Y-symmetric with zero alpha at borders and premultiplied RGBA8.
+    if (ctx->localMedia && ctx->groundSwapchain != XR_NULL_HANDLE) {
+        unsigned char* ground = calloc((size_t)GROUND_TEX_W * GROUND_TEX_H * 4, 1);
+        if (ground != NULL) {
+            const float halfM = SCREEN_GROUND_GRID_SIZE_M * 0.5f;
+            const float pxPerM = (float)GROUND_GRID_TEX / SCREEN_GROUND_GRID_SIZE_M;
+            const float lineHalfPx = 0.85f;
+            for (int y = 0; y < GROUND_GRID_TEX; y++) {
+                float wz = ((y + 0.5f) / (float)GROUND_GRID_TEX - 0.5f) * SCREEN_GROUND_GRID_SIZE_M;
+                float cz = fabsf(wz - roundf(wz)) * pxPerM;
+                for (int x = 0; x < GROUND_GRID_TEX; x++) {
+                    float wx = ((x + 0.5f) / (float)GROUND_GRID_TEX - 0.5f)
+                            * SCREEN_GROUND_GRID_SIZE_M;
+                    float cx = fabsf(wx - roundf(wx)) * pxPerM;
+                    float r = sqrtf(wx * wx + wz * wz);
+                    if (r >= halfM - 0.15f) {
+                        continue;
+                    }
+                    float dMin = cx < cz ? cx : cz;
+                    float lineCov = edgeAlpha(dMin, lineHalfPx);
+                    if (lineCov <= 0.001f) {
+                        continue;
+                    }
+                    // Smoothstep radial fade from 3.5 m out to 13.8 m (hits 0 before quad edge)
+                    float rt = (r - 3.5f) / (SCREEN_GROUND_GRID_FADE_M - 3.7f);
+                    if (rt < 0.0f) rt = 0.0f;
+                    if (rt > 1.0f) rt = 1.0f;
+                    float radialFade = 1.0f - (rt * rt * (3.0f - 2.0f * rt));
+                    float a = lineCov * radialFade * 0.24f;
+                    unsigned char* p = ground + (((size_t)y * GROUND_TEX_W) + x) * 4;
+                    p[0] = (unsigned char)(0.70f * a * 255.0f + 0.5f);
+                    p[1] = (unsigned char)(0.80f * a * 255.0f + 0.5f);
+                    p[2] = (unsigned char)(0.94f * a * 255.0f + 0.5f);
+                    p[3] = (unsigned char)(a * 255.0f + 0.5f);
+                }
+            }
+
+            // Bottom region: under-screen line + soft contact glow at [0..512, 1024..1280)
+            const float uMargin = (1.0f - SCREEN_GROUND_LINE_SPAN_FRAC) * 0.5f;
+            const float uMin = uMargin;
+            const float uMax = 1.0f - uMargin;
+            for (int y = 0; y < GROUND_CONTACT_TEX_H; y++) {
+                float v = (y + 0.5f) / (float)GROUND_CONTACT_TEX_H;
+                float dv = (v - 0.5f) * 2.0f; // [-1, +1]
+                // Smooth fade to 0 at top/bottom texture border
+                float vEdge = 1.0f - fabsf(dv);
+                float vWin = vEdge < 0.08f ? (vEdge / 0.08f) : 1.0f;
+                for (int x = 0; x < GROUND_CONTACT_TEX_W; x++) {
+                    float u = (x + 0.5f) / (float)GROUND_CONTACT_TEX_W;
+                    float uEdge = u < 0.5f ? u : (1.0f - u);
+                    float uWin = uEdge < 0.04f ? (uEdge / 0.04f) : 1.0f;
+                    float clampedU = u < uMin ? uMin : (u > uMax ? uMax : u);
+                    float duNorm = (u - clampedU) / (uMargin > 1e-4f ? uMargin : 0.1f); // 0 on bar, 1 at edge
+                    // Soft elliptical Gaussian contact glow around the bar
+                    float g2 = duNorm * duNorm * 2.6f + dv * dv * 3.4f;
+                    float glowA = expf(-g2) * 0.34f * uWin * vWin;
+                    float outR = 0.54f * glowA;
+                    float outG = 0.78f * glowA;
+                    float outB = 1.00f * glowA;
+                    float outA = glowA;
+                    // Crisp luminous under-screen bar spanning exact [uMin..uMax] at v = 0.5
+                    float tSeg = (clampedU - uMin) / (uMax - uMin);
+                    float endTaper = 1.0f;
+                    if (tSeg < 0.04f) endTaper = tSeg / 0.04f;
+                    else if (tSeg > 0.96f) endTaper = (1.0f - tSeg) / 0.04f;
+                    float dxPx = fabsf(u - clampedU) * (float)GROUND_CONTACT_TEX_W;
+                    float dyPx = fabsf(v - 0.5f) * (float)GROUND_CONTACT_TEX_H;
+                    float dBarPx = sqrtf(dxPx * dxPx + dyPx * dyPx);
+                    float barCov = edgeAlpha(dBarPx, 2.2f);
+                    float barA = barCov * (0.65f + 0.35f * endTaper) * 0.90f * uWin * vWin;
+                    if (barA > 0.001f) {
+                        outR = 0.88f * barA + outR * (1.0f - barA);
+                        outG = 0.96f * barA + outG * (1.0f - barA);
+                        outB = 1.00f * barA + outB * (1.0f - barA);
+                        outA = barA + outA * (1.0f - barA);
+                    }
+                    if (outA <= 0.002f) {
+                        continue;
+                    }
+                    unsigned char* p = ground
+                            + (((size_t)(GROUND_GRID_TEX + y) * GROUND_TEX_W) + x) * 4;
+                    p[0] = (unsigned char)(outR * 255.0f + 0.5f);
+                    p[1] = (unsigned char)(outG * 255.0f + 0.5f);
+                    p[2] = (unsigned char)(outB * 255.0f + 0.5f);
+                    p[3] = (unsigned char)(outA * 255.0f + 0.5f);
+                }
+            }
+            ctx->groundArtReady = uploadArt(ctx, ctx->groundSwapchain, ctx->groundImages,
+                                            ground, GROUND_TEX_W, GROUND_TEX_H);
+            free(ground);
+        }
     }
 
     free(bar);

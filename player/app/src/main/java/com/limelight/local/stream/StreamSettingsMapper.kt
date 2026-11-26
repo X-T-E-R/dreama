@@ -513,9 +513,13 @@ object StreamSettingsMapper {
             inRoom -> CurvatureDisabledReason.IN_ROOM
             else -> null
         }
-        val distM = ScreenReadout.clampDist(cfg.vrDistance / 10f)
-        val fovDeg = ScreenReadout.clampDistFov(
-            ScreenReadout.fovDegFromFlatWidth(cfg.vrScreenSize / 10f, cfg.vrDistance / 10f),
+        val clampedStream = PreferenceConfiguration.clampStreamingScreenDimensions(
+            cfg.vrDistance,
+            cfg.vrScreenSize,
+        )
+        val distM = ScreenReadout.clampStreamDist(clampedStream[0] / 10f)
+        val fovDeg = ScreenReadout.clampStreamFov(
+            ScreenReadout.fovDegFromFlatWidth(clampedStream[1] / 10f, distM),
         )
         val diagInches = ScreenReadout.diagonalInches(fovDeg, distM)
 
@@ -539,10 +543,10 @@ object StreamSettingsMapper {
             actualDepthRate = cfg.vrDepthRate,
             sharpening = cfg.vrSharpening != 0,
             supersampling = cfg.vrSupersampling != 0,
-            screenSize = ScreenSizePreset.fromDecimeters(cfg.vrScreenSize),
-            actualScreenSizeDm = cfg.vrScreenSize,
-            screenDistance = ScreenDistancePreset.fromDecimeters(cfg.vrDistance),
-            actualScreenDistanceDm = cfg.vrDistance,
+            screenSize = ScreenSizePreset.fromDecimeters(clampedStream[1]),
+            actualScreenSizeDm = clampedStream[1],
+            screenDistance = ScreenDistancePreset.fromDecimeters(clampedStream[0]),
+            actualScreenDistanceDm = clampedStream[0],
             curvedScreen = cfg.vrCurvature > 0,
             actualCurvature = cfg.vrCurvature,
             environment = environment,
@@ -710,31 +714,31 @@ object StreamSettingsMapper {
         store.putInt(KEY_CURVATURE, ScreenReadout.quantizeCurvature(percent))
     }
 
-    /** Sets horizontal screen FOV (30°..90°) keeping current distance unchanged (§6.12). */
+    /** Sets horizontal screen FOV (30°..90°) keeping current distance unchanged (§6.12, PC streaming bounds). */
     fun setScreenFovDeg(store: PrefsStore, fovDeg: Float) {
         val distDm = store.getInt(KEY_SCREEN_DISTANCE, 30)
-            .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
+            .coerceIn(ScreenReadout.STREAM_MIN_DIST_DM, ScreenReadout.STREAM_MAX_DIST_DM)
         val distM = distDm / 10f
-        val clampedFov = ScreenReadout.clampFov(fovDeg)
+        val clampedFov = ScreenReadout.clampStreamFov(fovDeg)
         val flatWidthDm = (ScreenReadout.flatWidthMeters(clampedFov, distM) * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+            .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
         store.putInt(KEY_SCREEN_SIZE, flatWidthDm)
     }
 
-    /** Sets viewing distance (2.0..8.0 m) while keeping angular FOV constant (§6.12). */
+    /** Sets viewing distance (2.0..8.0 m) while keeping angular FOV constant (§6.12, PC streaming bounds). */
     fun setScreenDistanceMeters(store: PrefsStore, meters: Float) {
         val prevDistDm = store.getInt(KEY_SCREEN_DISTANCE, 30)
-            .coerceIn(10, ScreenReadout.MAX_SCREEN_DIST_DM)
+            .coerceIn(ScreenReadout.STREAM_MIN_DIST_DM, ScreenReadout.STREAM_MAX_DIST_DM)
         val prevSizeDm = store.getInt(KEY_SCREEN_SIZE, 30)
-            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
-        val fovDeg = ScreenReadout.clampDistFov(
+            .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
+        val fovDeg = ScreenReadout.clampStreamFov(
             ScreenReadout.fovDegFromFlatWidth(prevSizeDm / 10f, prevDistDm / 10f),
         )
-        val newDistM = ScreenReadout.clampDist(meters)
+        val newDistM = ScreenReadout.clampStreamDist(meters)
         val newDistDm = (newDistM * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
+            .coerceIn(ScreenReadout.STREAM_MIN_DIST_DM, ScreenReadout.STREAM_MAX_DIST_DM)
         val newSizeDm = (ScreenReadout.flatWidthMeters(fovDeg, newDistM) * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+            .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
         store.putInt(KEY_SCREEN_DISTANCE, newDistDm)
         store.putInt(KEY_SCREEN_SIZE, newSizeDm)
     }
@@ -799,7 +803,10 @@ object StreamSettingsMapper {
     }
 
     fun resetScreenPose(store: PrefsStore) {
-        store.remove(KEY_SCREEN_POSE)
+        store.batch { b ->
+            b.remove(KEY_SCREEN_POSE)
+            b.remove(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING)
+        }
     }
 
     fun setHandTracking(store: PrefsStore, enabled: Boolean) {

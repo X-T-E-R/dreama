@@ -815,11 +815,12 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     Vec3 origin = { 0.0f, 0.0f, 0.0f };
     Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     int migrated = 0;
-    // M1: For localMedia, legacy pose curve migration measures from the same localSpace origin
-    // as nativeSetScreenPose / reseed / xr_room (leaving PC streaming path untouched).
-    int reseeded = screenUpdatePlacement(&ps, ctx->localMedia ? origin : headRef,
-                                         distance, quadWidth, curvature,
-                                         ctx->cylinderSupported, &migrated);
+    // M1/R1: For localMedia, allow local wide bounds & canonical origin; PC streaming uses
+    // strict main limits (2..8 m, 30..90 deg, max width 16 m).
+    int reseeded = screenUpdatePlacementForMode(&ps, ctx->localMedia ? origin : headRef,
+                                                distance, quadWidth, curvature,
+                                                ctx->cylinderSupported, ctx->localMedia,
+                                                &migrated);
     ctx->placementValid = ps.placementValid;
     ctx->sliderSeen = ps.sliderSeen;
     ctx->lastDistance = ps.lastDistance;
@@ -1323,8 +1324,17 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
     float startFov = screenFovFromPlacement(ctx->grabWidth, d, ctx->grabRadius, curved);
     float targetFlatW = screenFlatWidth(startFov, d) * scale;
     float targetFov = screenFovFromFlatWidth(targetFlatW, d);
-    screenPlacementForFov(targetFov, d, curve, ctx->cylinderSupported,
-                          &ctx->screenWidth, &ctx->screenRadius);
+    if (ctx->localMedia) {
+        // R1: Local corner resize stays within 30..90 deg (never jumps if starting outside 30..90)
+        float clampedFov = screenClampLocalSizeTarget(startFov, targetFov);
+        screenPlacementForLocal(clampedFov, d, curve, ctx->cylinderSupported,
+                                &ctx->screenWidth, &ctx->screenRadius);
+    }
+    else {
+        // R1: PC streaming corner resize matches main strictly (30..90 deg, max width 16 m)
+        screenPlacementForFov(targetFov, d, curve, ctx->cylinderSupported,
+                              &ctx->screenWidth, &ctx->screenRadius);
+    }
 
     // The centre stays where it was, so the screen grows evenly about the spot
     // it was placed on rather than walking off towards one corner
@@ -1699,13 +1709,17 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
                       f->radius, f->curved, &pu, &pv)) {
         picture = hoverTest(pu, pv, ctx->screenWidth, f->height, f->cornerSide,
                             &f->corners[h]);
-        if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible
-                && ctx->transportYieldVFrac > 0.0f) {
-            float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                        ctx->stereoSourceFormat);
-            float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
-            if (screenTransportBarHitYielded(pu, pv, vAspect, ctx->transportYieldVFrac)) {
-                picture = HOVER_SCREEN;
+        if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
+            float barScale = screenTransportScaleForDistance(ctx->screenWidth,
+                                                             ctx->screenPlacedDistM);
+            if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
+                float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                            ctx->stereoSourceFormat);
+                float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
+                if (screenTransportBarHitScaled(pu, pv, vAspect,
+                                                ctx->transportYieldVFrac, barScale)) {
+                    picture = HOVER_SCREEN;
+                }
             }
         }
     }
@@ -1771,14 +1785,17 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], ctx->screenWidth, f->height,
                                   f->cornerSide, &f->corners[h]);
-            if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible
-                    && ctx->transportYieldVFrac > 0.0f) {
-                float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                            ctx->stereoSourceFormat);
-                float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
-                if (screenTransportBarHitYielded(f->hitU[h], f->hitV[h], vAspect,
-                                                 ctx->transportYieldVFrac)) {
-                    hover = HOVER_SCREEN;
+            if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
+                float barScale = screenTransportScaleForDistance(ctx->screenWidth,
+                                                                 ctx->screenPlacedDistM);
+                if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
+                    float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
+                                                                ctx->stereoSourceFormat);
+                    float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
+                    if (screenTransportBarHitScaled(f->hitU[h], f->hitV[h], vAspect,
+                                                    ctx->transportYieldVFrac, barScale)) {
+                        hover = HOVER_SCREEN;
+                    }
                 }
             }
             f->hovers[h] = furnitureHover(ctx, hover, f->hitU[h], f->hitV[h], &f->bar);
@@ -2462,6 +2479,16 @@ static void cogStartDrag(XrCtx* ctx, InputFrame* f, int h, int face, int row, fl
                          float pv) {
     ctx->cogDragByGaze = 0;
     ctx->cogDragHand = h;
+    ctx->cogDragSizeActive = 0;
+    if (ctx->localMedia && face == COG_TAB_SCREEN && row == COG_SLIDER_SIZE) {
+        Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        float d = screenDistanceFrom(ctx->screenPose, headRef);
+        int curved = effectiveCurvature(ctx) > SCREEN_CURVE_EPS && ctx->cylinderSupported;
+        ctx->cogDragStartFov = screenFovFromPlacement(ctx->screenWidth, d, ctx->screenRadius,
+                                                      curved);
+        ctx->cogDragStartT = cogRunPlace(pu);
+        ctx->cogDragSizeActive = 1;
+    }
     if (h == SRC_GAZE) {
         Vec3 target = screenPoint(pu, pv, ctx->cogPose, ctx->cogW, ctx->cogH, 0.0f, 0);
         int hand = gazeDragHand(ctx, f->aimPoses, f->aimValid, target,
@@ -3871,13 +3898,15 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     int opH = ctx->palette.open ? paletteOpHand(&ctx->palette) : HAND_RIGHT;
     int src = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hand : opH;
 
-    // Exclude rays landing on the visible (possibly yielded) transport bar
+    // Exclude rays landing on the visible (possibly yielded/scaled) transport bar
     float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                                     ctx->stereoSourceFormat);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
+    float barScale = ctx->localMedia
+            ? screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM) : 1.0f;
     int onTransportBar = ctx->transportVisible && f->hand >= 0 && f->hover == HOVER_SCREEN
-            && screenTransportBarHitYielded(f->hitU[f->hand], f->hitV[f->hand],
-                                            videoAspect, ctx->transportYieldVFrac);
+            && screenTransportBarHitScaled(f->hitU[f->hand], f->hitV[f->hand],
+                                           videoAspect, ctx->transportYieldVFrac, barScale);
 
     int rayHitsZone = 0;
     float zu = 0.0f, zv = 0.0f;
@@ -3988,7 +4017,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     in.nowNs = f->now;
     in.dt = f->dt;
     in.triggerAdjustEnabled = ctx->triggerScreenAdjustOn ? 1 : 0;
-    in.inRoom = f->roomOn ? 1 : 0;
+    in.inRoom = (roomEffective(ctx) > 0) ? 1 : 0;
 
     int modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->exitConfirmOpen
             || ctx->reportOpen || ctx->hintOpen;
@@ -4002,13 +4031,14 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                                     ctx->stereoSourceFormat);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
+    float barScale = screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
-    in.target = screenClassifyLocalTargetWithPaletteYielded(modalOpen, f->hover,
-                                                            ctx->paletteHit.rowAdjustable,
-                                                            ctx->transportVisible && f->hand >= 0,
-                                                            hitU, hitV, videoAspect,
-                                                            ctx->transportYieldVFrac);
+    in.target = screenClassifyLocalTargetWithPaletteScaled(modalOpen, f->hover,
+                                                           ctx->paletteHit.rowAdjustable,
+                                                           ctx->transportVisible && f->hand >= 0,
+                                                           hitU, hitV, videoAspect,
+                                                           ctx->transportYieldVFrac, barScale);
 
     int pointingHands = (f->hand >= 0 && f->hand < HAND_COUNT && ctx->usingHands[f->hand])
             || f->hand == SRC_GAZE
@@ -4153,9 +4183,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->screenPose.position.y = ctx->adjustRefHeadPos.y + ctx->adjustDirVec.y * res.distM;
         ctx->screenPose.position.z = ctx->adjustRefHeadPos.z + ctx->adjustDirVec.z * res.distM;
         ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
-        float curve = f->roomOn ? 0.0f : effectiveCurvature(ctx);
-        screenPlacementForFov(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
-                              &ctx->screenWidth, &ctx->screenRadius);
+        float curve = (roomEffective(ctx) > 0) ? 0.0f : effectiveCurvature(ctx);
+        screenPlacementForLocal(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
+                                &ctx->screenWidth, &ctx->screenRadius);
         f->screenPose = ctx->screenPose;
         f->height = ctx->screenWidth * videoHOverW;
         f->radius = ctx->screenRadius;
@@ -4182,7 +4212,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                 ctx->grabPitch = screenPitch(ctx);
                 ctx->grabRoll = screenRoll(ctx);
             }
-            int faceActive = screenFaceViewerActive(ctx->localMedia, f->roomOn,
+            int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                     ctx->screenFaceViewer);
             ctx->screenPose = screenSphereDragFacing(ctx->grabScreen, ctx->grabAim,
                                                      f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
@@ -4783,6 +4813,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     f.xform.ok = headOk && (head.locationFlags & placed) == placed;
     f.xform.head = head.pose;
+    if (f.xform.ok) {
+        ctx->headWorldPose = head.pose;
+        ctx->headWorldPoseValid = 1;
+    }
     if (f.xform.toHead) {
         // In its own frame the head is always at the origin looking down -z
         memset(&f.headPose, 0, sizeof(f.headPose));
@@ -4996,7 +5030,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetRumble(JNIEnv* env, jobject
 // already seen stops the first frame taking the screen straight back off it.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, jobject thiz,
-                                                                jlong handle, jfloatArray poseArr) {
+                                                                jlong handle, jfloatArray poseArr,
+                                                                jboolean hasExplicitPitch) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || poseArr == NULL) {
         return;
@@ -5007,7 +5042,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     }
     (*env)->GetFloatArrayRegion(env, poseArr, 0, POSE_VALUES, p);
 
-    if (p[7] < SCREEN_MIN_WIDTH || p[7] > SCREEN_MAX_WIDTH || p[8] <= 0.0f) {
+    float maxW = ctx->localMedia ? SCREEN_LOCAL_MAX_WIDTH : SCREEN_STREAM_MAX_WIDTH;
+    if (p[7] < SCREEN_MIN_WIDTH || p[7] > maxW || p[8] <= 0.0f) {
         LOGW("stored screen placement out of range, ignoring it");
         return;
     }
@@ -5024,21 +5060,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation.w = p[6];
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
     {
-        // A1/A2: Only re-derive orientation on restore when G2 auto-facing is active in local
-        // playback outside rooms; setting OFF and PC streaming restore the saved quaternion verbatim.
+        // A1/A2/R8: Only re-derive orientation on restore when G2 auto-facing is active in local
+        // playback outside rooms; uses the explicit hasExplicitPitch flag so deliberate
+        // savedPitch == 0 (cog Tilt cancelling auto-pitch) is never misclassified as legacy data.
         int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
-        if (faceActive) {
-            Vec3 refPos = screenPlacementOrigin();
-            float savedPitch = screenPosePitch(ctx->screenPose.orientation);
-            // Recover saved cog Tilt offset when the saved pose was tilted (preserves cog Tilt
-            // round-trip identically); legacy vertical elevated poses (savedPitch == 0) upgrade
-            // cleanly with tiltOffset = 0.
-            ctx->screenTiltOffset = (fabsf(savedPitch) > 1e-4f)
-                    ? screenCogReadTiltRad(ctx->screenPose, refPos, 1, COG_TILT_MAX)
-                    : 0.0f;
-            screenApplyFaceViewerPose(&ctx->screenPose, refPos, ctx->screenTiltOffset, 1);
-        }
+        screenRestorePoseOrientation(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+                                     hasExplicitPitch ? 1 : 0, COG_TILT_MAX,
+                                     &ctx->screenTiltOffset);
     }
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];

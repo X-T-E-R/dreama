@@ -28,6 +28,40 @@ float screenClampDist(float distM) {
     return clampf(distM, SCREEN_DIST_MIN_M, SCREEN_DIST_MAX_M);
 }
 
+float screenStreamClampDist(float distM) {
+    return clampf(distM, SCREEN_STREAM_DIST_MIN_M, SCREEN_STREAM_DIST_MAX_M);
+}
+
+float screenStreamClampFov(float fovDeg) {
+    return clampf(fovDeg, SCREEN_STREAM_FOV_MIN_DEG, SCREEN_STREAM_FOV_MAX_DEG);
+}
+
+float screenStreamClampWidth(float widthM) {
+    return clampf(widthM, SCREEN_STREAM_MIN_WIDTH, SCREEN_STREAM_MAX_WIDTH);
+}
+
+float screenClampLocalSizeTarget(float startFovDeg, float rawTargetFovDeg) {
+    float s = screenClampDistFov(startFovDeg);
+    float lo = s < SCREEN_FOV_MIN_DEG ? s : SCREEN_FOV_MIN_DEG;
+    float hi = s > SCREEN_FOV_MAX_DEG ? s : SCREEN_FOV_MAX_DEG;
+    return clampf(rawTargetFovDeg, lo, hi);
+}
+
+float screenSizeSliderTargetFov(float startFovDeg, float startNorm, float curNorm, int localMedia) {
+    float t = clampf(curNorm, 0.0f, 1.0f);
+    if (!localMedia) {
+        return SCREEN_STREAM_FOV_MIN_DEG
+                + t * (SCREEN_STREAM_FOV_MAX_DEG - SCREEN_STREAM_FOV_MIN_DEG);
+    }
+    float s = screenClampDistFov(startFovDeg);
+    if (s < SCREEN_FOV_MIN_DEG - 0.05f || s > SCREEN_FOV_MAX_DEG + 0.05f) {
+        float dt = t - clampf(startNorm, 0.0f, 1.0f);
+        float raw = s + dt * (SCREEN_FOV_MAX_DEG - SCREEN_FOV_MIN_DEG);
+        return screenClampLocalSizeTarget(s, raw);
+    }
+    return SCREEN_FOV_MIN_DEG + t * (SCREEN_FOV_MAX_DEG - SCREEN_FOV_MIN_DEG);
+}
+
 float screenFlatWidth(float fovDeg, float distM) {
     float fov = clampf(fovDeg, 1.0f, 170.0f);
     float d = distM > 0.05f ? distM : 0.05f;
@@ -45,6 +79,36 @@ float screenFovFromFlatWidth(float flatW, float distM) {
 float screenPhysicalRefFovDeg(float fovDeg, float distM) {
     float flatW = screenFlatWidth(fovDeg, distM);
     return screenClampDistFov(screenFovFromFlatWidth(flatW, SCREEN_DIST_DEFAULT_M));
+}
+
+float screenTransportScaleForDistance(float screenWidth, float distM) {
+    if (screenWidth <= 1e-4f || distM <= 1e-4f) {
+        return 1.0f;
+    }
+    float normalW = screenWidth * (1.0f - 2.0f * TRANSPORT_MARGIN_FRAC);
+    float normalH = normalW * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH);
+    float minH = 2.0f * distM * tanf(TRANSPORT_MIN_ANGULAR_H_DEG * ((float)M_PI / 360.0f));
+    if (normalH <= 1e-4f || minH <= normalH) {
+        return 1.0f;
+    }
+    float scale = minH / normalH;
+    return scale > TRANSPORT_MAX_DIST_SCALE ? TRANSPORT_MAX_DIST_SCALE : scale;
+}
+
+float screenSubtitlePhysicalScale(float curFovDeg, float distM) {
+    if (curFovDeg <= 1e-3f || distM <= 1e-3f) {
+        return 1.0f;
+    }
+    float refFov = screenPhysicalRefFovDeg(curFovDeg, distM);
+    if (refFov <= 1e-3f) {
+        return 1.0f;
+    }
+    float ratio = curFovDeg / refFov;
+    if (ratio >= SUBTITLE_MIN_ANGULAR_FRAC) {
+        return 1.0f;
+    }
+    float scale = SUBTITLE_MIN_ANGULAR_FRAC / (ratio > 1e-3f ? ratio : 1e-3f);
+    return scale > SUBTITLE_MAX_DIST_SCALE ? SUBTITLE_MAX_DIST_SCALE : scale;
 }
 
 int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
@@ -183,9 +247,10 @@ float screenFovFromPlacement(float width, float distM, float radius, int curved)
     return 2.0f * atan2f(x, zFromViewer) * 180.0f / (float)M_PI;
 }
 
-void screenPlacementForFov(float fovDeg, float distM, float curve, int cylinderSupported,
-                           float* outWidth, float* outRadius) {
-    float fov = screenClampDistFov(fovDeg);
+static void computePlacementInternal(float fovDeg, float distM, float curve,
+                                     int cylinderSupported, int localWide,
+                                     float* outWidth, float* outRadius) {
+    float fov = localWide ? screenClampDistFov(fovDeg) : screenStreamClampFov(fovDeg);
     float d = distM > 0.05f ? distM : SCREEN_DIST_DEFAULT_M;
     float width;
     float radius;
@@ -197,11 +262,12 @@ void screenPlacementForFov(float fovDeg, float distM, float curve, int cylinderS
         radius = d * 4.0f;
         width = screenFlatWidth(fov, d);
     }
+    float maxW = localWide ? SCREEN_LOCAL_MAX_WIDTH : SCREEN_STREAM_MAX_WIDTH;
     if (width < SCREEN_MIN_WIDTH) {
         width = SCREEN_MIN_WIDTH;
     }
-    if (width > SCREEN_MAX_WIDTH) {
-        width = SCREEN_MAX_WIDTH;
+    if (width > maxW) {
+        width = maxW;
     }
     if (outWidth != NULL) {
         *outWidth = width;
@@ -211,14 +277,33 @@ void screenPlacementForFov(float fovDeg, float distM, float curve, int cylinderS
     }
 }
 
+void screenPlacementForFov(float fovDeg, float distM, float curve, int cylinderSupported,
+                           float* outWidth, float* outRadius) {
+    computePlacementInternal(fovDeg, distM, curve, cylinderSupported, 0, outWidth, outRadius);
+}
+
+void screenPlacementForLocal(float fovDeg, float distM, float curve, int cylinderSupported,
+                             float* outWidth, float* outRadius) {
+    computePlacementInternal(fovDeg, distM, curve, cylinderSupported, 1, outWidth, outRadius);
+}
+
+void screenMigratePoseGeometryForMode(XrPosef screenPose, Vec3 refPos,
+                                      float storedWidth, float storedRadius,
+                                      float curve, int cylinderSupported, int localMedia,
+                                      float* outWidth, float* outRadius) {
+    float d = screenDistanceFrom(screenPose, refPos);
+    int oldCurved = curve > SCREEN_CURVE_EPS && cylinderSupported && storedRadius > 1e-4f;
+    float fovDeg = screenFovFromPlacement(storedWidth, d, storedRadius, oldCurved);
+    computePlacementInternal(fovDeg, d, curve, cylinderSupported, localMedia ? 1 : 0,
+                             outWidth, outRadius);
+}
+
 void screenMigratePoseGeometry(XrPosef screenPose, Vec3 refPos,
                                float storedWidth, float storedRadius,
                                float curve, int cylinderSupported,
                                float* outWidth, float* outRadius) {
-    float d = screenDistanceFrom(screenPose, refPos);
-    int oldCurved = curve > SCREEN_CURVE_EPS && cylinderSupported && storedRadius > 1e-4f;
-    float fovDeg = screenFovFromPlacement(storedWidth, d, storedRadius, oldCurved);
-    screenPlacementForFov(fovDeg, d, curve, cylinderSupported, outWidth, outRadius);
+    screenMigratePoseGeometryForMode(screenPose, refPos, storedWidth, storedRadius,
+                                     curve, cylinderSupported, 0, outWidth, outRadius);
 }
 
 void screenApplyLocalDims(ScreenPlacementState* st, Vec3 headPos,
@@ -240,17 +325,18 @@ void screenApplyLocalDims(ScreenPlacementState* st, Vec3 headPos,
     st->screenPose.position.x = headPos.x + dir.x * dist;
     st->screenPose.position.y = headPos.y + dir.y * dist;
     st->screenPose.position.z = headPos.z + dir.z * dist;
-    screenPlacementForFov(fov, dist, qCurve, cylinderSupported,
-                          &st->screenWidth, &st->screenRadius);
+    screenPlacementForLocal(fov, dist, qCurve, cylinderSupported,
+                            &st->screenWidth, &st->screenRadius);
     st->poseDirty = 1;
 }
 
-int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
-                          float distance, float quadWidth, float curvature,
-                          int cylinderSupported, int* outMigrated) {
+int screenUpdatePlacementForMode(ScreenPlacementState* st, Vec3 headPos,
+                                 float distance, float quadWidth, float curvature,
+                                 int cylinderSupported, int localMedia, int* outMigrated) {
     if (outMigrated != NULL) {
         *outMigrated = 0;
     }
+    float effDist = localMedia ? screenClampDist(distance) : screenStreamClampDist(distance);
     int sliderMoved = st->sliderSeen
             && (fabsf(distance - st->lastDistance) > 1e-4f
                 || fabsf(quadWidth - st->lastQuadWidth) > 1e-4f);
@@ -259,10 +345,10 @@ int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
     if (reseeded) {
         memset(&st->screenPose, 0, sizeof(st->screenPose));
         st->screenPose.orientation.w = 1.0f;
-        st->screenPose.position.z = -distance;
-        float fovDeg = screenFovFromFlatWidth(quadWidth, distance);
-        screenPlacementForFov(fovDeg, distance, curvature, cylinderSupported,
-                              &st->screenWidth, &st->screenRadius);
+        st->screenPose.position.z = -effDist;
+        float fovDeg = screenFovFromFlatWidth(quadWidth, effDist);
+        computePlacementInternal(fovDeg, effDist, curvature, cylinderSupported,
+                                 localMedia ? 1 : 0, &st->screenWidth, &st->screenRadius);
         st->placementValid = 1;
         st->poseNeedsCurveMigration = 0;
         st->grabMode = GRAB_NONE;
@@ -272,8 +358,8 @@ int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
         st->poseNeedsCurveMigration = 0;
         float newW = st->screenWidth;
         float newR = st->screenRadius;
-        screenMigratePoseGeometry(st->screenPose, headPos, st->screenWidth, st->screenRadius,
-                                  curvature, cylinderSupported, &newW, &newR);
+        screenMigratePoseGeometryForMode(st->screenPose, headPos, st->screenWidth, st->screenRadius,
+                                         curvature, cylinderSupported, localMedia, &newW, &newR);
         if (fabsf(newW - st->screenWidth) > 1e-3f
                 || fabsf(newR - st->screenRadius) > 1e-3f) {
             st->screenWidth = newW;
@@ -289,6 +375,13 @@ int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
     st->lastQuadWidth = quadWidth;
     st->sliderSeen = 1;
     return reseeded;
+}
+
+int screenUpdatePlacement(ScreenPlacementState* st, Vec3 headPos,
+                          float distance, float quadWidth, float curvature,
+                          int cylinderSupported, int* outMigrated) {
+    return screenUpdatePlacementForMode(st, headPos, distance, quadWidth, curvature,
+                                        cylinderSupported, 0, outMigrated);
 }
 
 static XrPosef localOffsetPose(XrPosef base, Vec3 local) {
@@ -308,18 +401,22 @@ float screenClampTransportYieldVFrac(float yieldVFrac) {
     return yieldVFrac > TRANSPORT_YIELD_VFRAC_MAX ? TRANSPORT_YIELD_VFRAC_MAX : yieldVFrac;
 }
 
-int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
-                             float screenRadius, float marginFrac, float texAspect,
-                             float proudM, float yieldVFrac, CurvedStrip* out) {
+int screenCurvedStripScaled(XrPosef screenPose, float screenWidth, float screenHeight,
+                            float screenRadius, float marginFrac, float texAspect,
+                            float proudM, float yieldVFrac, float barScale, CurvedStrip* out) {
     if (out == NULL || screenWidth <= 1e-4f || screenHeight <= 1e-4f
             || screenRadius <= 1e-4f || texAspect <= 1e-4f) {
         return 0;
+    }
+    float scale = barScale > 1.0f ? barScale : 1.0f;
+    if (scale > TRANSPORT_MAX_DIST_SCALE) {
+        scale = TRANSPORT_MAX_DIST_SCALE;
     }
     float fit = cylinderFit(screenWidth, screenRadius);
     float drawnW = screenWidth * fit;
     float drawnH = screenHeight * fit;
     float videoAngle = cylinderAngle(screenWidth, screenRadius);
-    float stripAngle = (1.0f - 2.0f * marginFrac) * videoAngle;
+    float stripAngle = (1.0f - 2.0f * marginFrac) * videoAngle * scale;
     if (stripAngle > CYLINDER_MAX_ANGLE) {
         stripAngle = CYLINDER_MAX_ANGLE;
     }
@@ -341,11 +438,18 @@ int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screen
     return 1;
 }
 
+int screenCurvedStripYielded(XrPosef screenPose, float screenWidth, float screenHeight,
+                             float screenRadius, float marginFrac, float texAspect,
+                             float proudM, float yieldVFrac, CurvedStrip* out) {
+    return screenCurvedStripScaled(screenPose, screenWidth, screenHeight, screenRadius,
+                                   marginFrac, texAspect, proudM, yieldVFrac, 1.0f, out);
+}
+
 int screenCurvedStrip(XrPosef screenPose, float screenWidth, float screenHeight,
                       float screenRadius, float marginFrac, float texAspect,
                       float proudM, CurvedStrip* out) {
-    return screenCurvedStripYielded(screenPose, screenWidth, screenHeight, screenRadius,
-                                    marginFrac, texAspect, proudM, 0.0f, out);
+    return screenCurvedStripScaled(screenPose, screenWidth, screenHeight, screenRadius,
+                                   marginFrac, texAspect, proudM, 0.0f, 1.0f, out);
 }
 
 float screenCurvedChordZ(float radius, float halfAngle) {
@@ -356,22 +460,33 @@ float screenCurvedChordZ(float radius, float halfAngle) {
     return radius * (1.0f - cosf(a));
 }
 
-int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac) {
+int screenTransportBarHitScaled(float u, float v, float videoAspect, float yieldVFrac, float barScale) {
     if (videoAspect <= 1e-4f) {
         return 0;
     }
+    float scale = barScale > 1.0f ? barScale : 1.0f;
+    if (scale > TRANSPORT_MAX_DIST_SCALE) {
+        scale = TRANSPORT_MAX_DIST_SCALE;
+    }
     float margin = TRANSPORT_MARGIN_FRAC;
-    float stripH = (1.0f - 2.0f * margin)
+    float barUWidth = (1.0f - 2.0f * margin) * scale;
+    float uMin = 0.5f - barUWidth * 0.5f;
+    float uMax = 0.5f + barUWidth * 0.5f;
+    float stripH = barUWidth
             * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * videoAspect;
     float yOff = screenClampTransportYieldVFrac(yieldVFrac);
     float bottom = 1.0f - margin * videoAspect + yOff;
     float top = bottom - stripH;
     float slack = stripH * 0.35f;
-    return u >= margin && u <= 1.0f - margin && v >= top - slack && v <= bottom + slack;
+    return u >= uMin && u <= uMax && v >= top - slack && v <= bottom + slack;
+}
+
+int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac) {
+    return screenTransportBarHitScaled(u, v, videoAspect, yieldVFrac, 1.0f);
 }
 
 int screenTransportBarHit(float u, float v, float videoAspect) {
-    return screenTransportBarHitYielded(u, v, videoAspect, 0.0f);
+    return screenTransportBarHitScaled(u, v, videoAspect, 0.0f, 1.0f);
 }
 
 static XrQuaternionf orientFromYawPitchRoll(float yaw, float pitch, float roll) {
@@ -465,6 +580,30 @@ void screenApplyFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, 
     float fallbackYaw = screenPoseYaw(pose->orientation);
     float roll = screenPoseRoll(pose->orientation);
     pose->orientation = screenComputeFacingOrientation(pos, refPos, tiltOffsetRad, roll, fallbackYaw);
+}
+
+void screenRestorePoseOrientation(XrPosef* pose, Vec3 refPos, int faceActive,
+                                  int hasExplicitPitch, float maxTiltRad,
+                                  float* outTiltOffsetRad) {
+    if (pose == NULL || !faceActive) {
+        return;
+    }
+    float tiltOffset = 0.0f;
+    if (hasExplicitPitch) {
+        // R8: Explicit pitch flag guarantees deliberate savedPitch == 0 (cog Tilt cancelling
+        // auto-pitch) is recovered accurately instead of being misclassified as legacy data.
+        tiltOffset = screenCogReadTiltRad(*pose, refPos, 1, maxTiltRad);
+    }
+    else {
+        float savedPitch = screenPosePitch(pose->orientation);
+        tiltOffset = (fabsf(savedPitch) > 1e-4f)
+                ? screenCogReadTiltRad(*pose, refPos, 1, maxTiltRad)
+                : 0.0f;
+    }
+    if (outTiltOffsetRad != NULL) {
+        *outTiltOffsetRad = tiltOffset;
+    }
+    screenApplyFaceViewerPose(pose, refPos, tiltOffset, 1);
 }
 
 void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int enabled) {
@@ -1055,10 +1194,10 @@ int screenLayerBudgetOk(int count, int maxLimit) {
 // Shared xr_input.c glue helpers (tested directly on host)
 // ============================================================================
 
-int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
-                                                int paletteRowAdjustable,
-                                                int transportVisible, float hitU, float hitV,
-                                                float videoAspect, float yieldVFrac) {
+int screenClassifyLocalTargetWithPaletteScaled(int modalOpen, int hoverKind,
+                                               int paletteRowAdjustable,
+                                               int transportVisible, float hitU, float hitV,
+                                               float videoAspect, float yieldVFrac, float barScale) {
     if (modalOpen) {
         return SCREEN_TARGET_CONTROL;
     }
@@ -1073,13 +1212,22 @@ int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
     }
     if (hoverKind == HOVER_SCREEN) {
         int onBar = transportVisible
-                && screenTransportBarHitYielded(hitU, hitV, videoAspect, yieldVFrac);
+                && screenTransportBarHitScaled(hitU, hitV, videoAspect, yieldVFrac, barScale);
         return onBar ? SCREEN_TARGET_CONTROL : SCREEN_TARGET_SCREEN;
     }
     if (hoverKind != HOVER_NONE && hoverKind != HOVER_HALO) {
         return SCREEN_TARGET_CONTROL;
     }
     return SCREEN_TARGET_NONE;
+}
+
+int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
+                                                int paletteRowAdjustable,
+                                                int transportVisible, float hitU, float hitV,
+                                                float videoAspect, float yieldVFrac) {
+    return screenClassifyLocalTargetWithPaletteScaled(modalOpen, hoverKind, paletteRowAdjustable,
+                                                      transportVisible, hitU, hitV,
+                                                      videoAspect, yieldVFrac, 1.0f);
 }
 
 int screenClassifyLocalTargetWithPalette(int modalOpen, int hoverKind, int paletteRowAdjustable,
@@ -1225,6 +1373,107 @@ void screenComputeGroundLine(XrPosef screenPose, float screenWidth, float screen
         float above = midY - floorY;
         *outHeightAboveFloor = above > 0.0f ? above : 0.0f;
     }
+}
+
+static XrPosef composePoses(XrPosef parent, XrPosef child) {
+    XrPosef out;
+    out.orientation = quatNorm(quatMul(parent.orientation, child.orientation));
+    Vec3 childPos = { child.position.x, child.position.y, child.position.z };
+    Vec3 rotPos = quatRotate(parent.orientation, childPos);
+    out.position.x = parent.position.x + rotPos.x;
+    out.position.y = parent.position.y + rotPos.y;
+    out.position.z = parent.position.z + rotPos.z;
+    return out;
+}
+
+int screenComputeGroundQuads(ScreenGroundCache* cache,
+                             XrPosef screenPose, int headLocked, XrPosef headWorldPose,
+                             float screenWidth, float screenHeight,
+                             float screenRadius, int screenCurved,
+                             Vec3 viewerWorldPos, float floorY,
+                             ScreenGroundQuads* out) {
+    if (out == NULL) {
+        return 0;
+    }
+    // R3: In head-locked mode, transform the view-space screen pose into localSpace so the
+    // floor grid and under-screen contact quad stay world-fixed in localSpace.
+    XrPosef worldScreenPose = headLocked ? composePoses(headWorldPose, screenPose) : screenPose;
+
+    Vec3 lineA, lineB;
+    float heightAbove = 0.0f;
+    screenComputeGroundLine(worldScreenPose, screenWidth, screenHeight, screenRadius,
+                            screenCurved, floorY, &lineA, &lineB, &heightAbove);
+
+    // Flat floor grid quad lying in localSpace (normal +Y = rotate +Z by -90 deg about +X).
+    // Snap centre to integer metres so 1 m grid lines remain world-locked with zero sliding.
+    Vec3 xAxis = { 1.0f, 0.0f, 0.0f };
+    XrQuaternionf floorFlatOri = axisAngleQuat(xAxis, -(float)M_PI * 0.5f);
+    float gridCx = floorf(viewerWorldPos.x + 0.5f);
+    float gridCz = floorf(viewerWorldPos.z + 0.5f);
+
+    int contactUpdated = 1;
+    if (cache != NULL && cache->valid) {
+        float da = sqrtf((lineA.x - cache->lastPosA.x) * (lineA.x - cache->lastPosA.x)
+                         + (lineA.z - cache->lastPosA.z) * (lineA.z - cache->lastPosA.z));
+        float db = sqrtf((lineB.x - cache->lastPosB.x) * (lineB.x - cache->lastPosB.x)
+                         + (lineB.z - cache->lastPosB.z) * (lineB.z - cache->lastPosB.z));
+        float df = fabsf(floorY - cache->lastFloorY);
+        float dh = fabsf(heightAbove - cache->lastHeightAbove);
+        if (da < SCREEN_GROUND_CONTACT_EPS_M && db < SCREEN_GROUND_CONTACT_EPS_M
+                && df < SCREEN_GROUND_CONTACT_EPS_M && dh < SCREEN_GROUND_CONTACT_EPS_M) {
+            contactUpdated = 0;
+        }
+    }
+
+    ScreenGroundQuads res;
+    if (!contactUpdated && cache != NULL) {
+        res = cache->cached;
+    }
+    else {
+        memset(&res, 0, sizeof(res));
+        res.floorY = floorY;
+        res.lineA = lineA;
+        res.lineB = lineB;
+        res.heightAboveFloor = heightAbove;
+
+        float dx = lineB.x - lineA.x;
+        float dz = lineB.z - lineA.z;
+        float segLen = sqrtf(dx * dx + dz * dz);
+        Vec3 dirX = segLen > 1e-4f
+                ? (Vec3){ dx / segLen, 0.0f, dz / segLen }
+                : (Vec3){ 1.0f, 0.0f, 0.0f };
+        // Quad normal +Z points straight up (+Y); quad +Y = +Z x +X lies horizontally on the floor.
+        Vec3 dirZ = { 0.0f, 1.0f, 0.0f };
+        Vec3 dirY = vecCross(dirZ, dirX);
+        res.contactPose.orientation = quatFromBasis(dirX, dirY, dirZ);
+        res.contactPose.position.x = 0.5f * (lineA.x + lineB.x);
+        res.contactPose.position.y = floorY + SCREEN_GROUND_CONTACT_LIFT_M;
+        res.contactPose.position.z = 0.5f * (lineA.z + lineB.z);
+
+        float clampedH = clampf(heightAbove, 0.0f, 4.0f);
+        float glowSigma = 0.28f + 0.25f * clampedH;
+        res.contactWidthM = (segLen > 0.20f ? segLen : 0.20f) / SCREEN_GROUND_LINE_SPAN_FRAC;
+        res.contactDepthM = 2.0f * (2.6f * glowSigma);
+        res.contactAlphaScale = clampf(1.0f / (1.0f + 0.45f * clampedH), 0.25f, 1.0f);
+
+        if (cache != NULL) {
+            cache->valid = 1;
+            cache->lastPosA = lineA;
+            cache->lastPosB = lineB;
+            cache->lastFloorY = floorY;
+            cache->lastHeightAbove = heightAbove;
+            cache->cached = res;
+        }
+    }
+
+    res.gridPose.orientation = floorFlatOri;
+    res.gridPose.position.x = gridCx;
+    res.gridPose.position.y = floorY;
+    res.gridPose.position.z = gridCz;
+    res.gridSizeM = SCREEN_GROUND_GRID_SIZE_M;
+
+    *out = res;
+    return contactUpdated;
 }
 
 // ============================================================================

@@ -2219,13 +2219,15 @@ static void testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits(void) {
 // head anchor (> 0.5 m re-anchor / recentre), 150 deg span, 12 deg end fades, real depth (no pop-out),
 // ray pass-through, and N flat segments (<= 6 deg each) fallback.
 static void testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough(void) {
-    // 1. Radius rule: R = clamp(min(1.8, screenDist - 0.4), 1.0, 1.8)
+    // 1. Radius rule (R6): R = clamp(screenDist - 0.4, 0.8, 1.8)
     CHECK_NEAR(overlaySurroundRadiusM(2.0f), 1.6f, 1e-4f);
     CHECK_NEAR(overlaySurroundRadiusM(2.2f), 1.8f, 1e-4f);
     CHECK_NEAR(overlaySurroundRadiusM(4.0f), 1.8f, 1e-4f);
     CHECK_NEAR(overlaySurroundRadiusM(8.0f), 1.8f, 1e-4f);
-    CHECK_NEAR(overlaySurroundRadiusM(1.2f), 1.0f, 1e-4f);
-    CHECK_NEAR(overlaySurroundRadiusM(0.8f), 1.0f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(1.5f), 1.1f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(1.2f), 0.8f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(1.0f), 0.8f, 1e-4f);
+    CHECK_NEAR(overlaySurroundRadiusM(0.8f), 0.8f, 1e-4f);
 
     // 2. Vertical placement vs screen bottom (3 rows, fontDeg = 1.4 -> height = 5.96 deg, halfH = 2.98 deg)
     float center = 0.0f, top = 0.0f, bot = 0.0f;
@@ -2430,6 +2432,226 @@ static void testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush(void) 
     CHECK_NEAR(vt3, vt6, 1e-4f);
 }
 
+// Review Round 2 fixes: R2 (exact 16-layer adjusting budget & drop order with stick badge last),
+// R6 (surround radius min 0.8 m), R7 (surround horizontal cos(elev) compensation),
+// and R9 (ABOVE & BELOW strip physical invariance + subtitle bottom-anchored far legibility scaling).
+static void testReviewRound2R2R6R7R9(void) {
+    // --- R2: Layer budget with dimmer, ground grid, contact glow, ambilight glow, video (2),
+    //         danmaku (3: shadow + 2 eyes), subtitles, palette, controller model, stick badge,
+    //         ray + cursor (2), toast = 16 layers, plus sweep verifying exact drop order ---
+    enum {
+        IDX_DIMMER = 0,
+        IDX_GROUND_GRID = 1,
+        IDX_CONTACT_GLOW = 2,
+        IDX_AMBI_GLOW = 3,
+        IDX_VIDEO_L = 4,
+        IDX_VIDEO_R = 5,
+        IDX_DM_SHADOW = 6,
+        IDX_DM_L = 7,
+        IDX_DM_R = 8,
+        IDX_SUBTITLE = 9,
+        IDX_PALETTE = 10,
+        IDX_CTRL_MODEL = 11,
+        IDX_STICK_BADGE = 12,
+        IDX_RAY = 13,
+        IDX_CURSOR = 14,
+        IDX_TOAST = 15,
+        IDX_EXTRA_REQUIRED = 16
+    };
+    int scene16[16];
+    scene16[IDX_DIMMER]       = OVERLAY_SLOT_OTHER;
+    scene16[IDX_GROUND_GRID]  = OVERLAY_SLOT_GROUND_GRID;
+    scene16[IDX_CONTACT_GLOW] = OVERLAY_SLOT_GROUND_GLOW;
+    scene16[IDX_AMBI_GLOW]    = OVERLAY_SLOT_OTHER;
+    scene16[IDX_VIDEO_L]      = OVERLAY_SLOT_OTHER;
+    scene16[IDX_VIDEO_R]      = OVERLAY_SLOT_OTHER;
+    scene16[IDX_DM_SHADOW]    = OVERLAY_SLOT_DANMAKU_SHADOW;
+    scene16[IDX_DM_L]         = OVERLAY_SLOT_DANMAKU;
+    scene16[IDX_DM_R]         = OVERLAY_SLOT_DANMAKU;
+    scene16[IDX_SUBTITLE]     = OVERLAY_SLOT_SUBTITLE;
+    scene16[IDX_PALETTE]      = OVERLAY_SLOT_OTHER;
+    scene16[IDX_CTRL_MODEL]   = OVERLAY_SLOT_MODELS;
+    scene16[IDX_STICK_BADGE]  = OVERLAY_SLOT_STICK_BADGE;
+    scene16[IDX_RAY]          = OVERLAY_SLOT_OTHER;
+    scene16[IDX_CURSOR]       = OVERLAY_SLOT_OTHER;
+    scene16[IDX_TOAST]        = OVERLAY_SLOT_TOAST;
+
+    int keep[24];
+    // At hardware ceiling (16), all 16 layers fit cleanly!
+    CHECK(overlayApplyLayerBudget(scene16, 16, 16, keep) == 16);
+    for (int i = 0; i < 16; i++) {
+        CHECK(keep[i] == 1);
+    }
+
+    // Drop 1 (budget 15): TOAST drops first; contact glow, ground grid, badge all kept
+    CHECK(overlayApplyLayerBudget(scene16, 16, 15, keep) == 15);
+    CHECK(keep[IDX_TOAST] == 0);
+    CHECK(keep[IDX_CONTACT_GLOW] == 1 && keep[IDX_GROUND_GRID] == 1 && keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 2 (budget 14): CONTACT GLOW drops second; ground grid & badge kept
+    CHECK(overlayApplyLayerBudget(scene16, 16, 14, keep) == 14);
+    CHECK(keep[IDX_TOAST] == 0 && keep[IDX_CONTACT_GLOW] == 0);
+    CHECK(keep[IDX_GROUND_GRID] == 1 && keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 3 (budget 13): GROUND GRID drops third; models & badge kept
+    CHECK(overlayApplyLayerBudget(scene16, 16, 13, keep) == 13);
+    CHECK(keep[IDX_TOAST] == 0 && keep[IDX_CONTACT_GLOW] == 0 && keep[IDX_GROUND_GRID] == 0);
+    CHECK(keep[IDX_CTRL_MODEL] == 1 && keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 4 (budget 12): CONTROLLER MODEL drops fourth
+    CHECK(overlayApplyLayerBudget(scene16, 16, 12, keep) == 12);
+    CHECK(keep[IDX_CTRL_MODEL] == 0);
+    CHECK(keep[IDX_DM_SHADOW] == 1 && keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 5 (budget 11): DANMAKU SHADOW drops fifth
+    CHECK(overlayApplyLayerBudget(scene16, 16, 11, keep) == 11);
+    CHECK(keep[IDX_DM_SHADOW] == 0);
+    CHECK(keep[IDX_DM_L] == 1 && keep[IDX_DM_R] == 1 && keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 6..7 (budget 9): both DANMAKU eyes drop next; subtitles & badge kept
+    CHECK(overlayApplyLayerBudget(scene16, 16, 9, keep) == 9);
+    CHECK(keep[IDX_DM_L] == 0 && keep[IDX_DM_R] == 0);
+    CHECK(keep[IDX_SUBTITLE] == 1 && keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 8 (budget 8): SUBTITLE drops before stick badge; STICK BADGE is STILL KEPT!
+    CHECK(overlayApplyLayerBudget(scene16, 16, 8, keep) == 8);
+    CHECK(keep[IDX_SUBTITLE] == 0);
+    CHECK(keep[IDX_STICK_BADGE] == 1);
+
+    // Drop 9 (budget 7): STICK BADGE drops LAST among all optional layers; required core (7) remains!
+    CHECK(overlayApplyLayerBudget(scene16, 16, 7, keep) == 7);
+    CHECK(keep[IDX_STICK_BADGE] == 0);
+    CHECK(keep[IDX_DIMMER] == 1 && keep[IDX_AMBI_GLOW] == 1 && keep[IDX_VIDEO_L] == 1
+          && keep[IDX_VIDEO_R] == 1 && keep[IDX_PALETTE] == 1
+          && keep[IDX_RAY] == 1 && keep[IDX_CURSOR] == 1);
+
+    // Realistic 17-layer overflow (e.g. second controller model or extra core layer at 16 cap):
+    // TOAST drops first, NEVER the stick badge!
+    int scene17[17];
+    memcpy(scene17, scene16, sizeof(scene16));
+    scene17[IDX_EXTRA_REQUIRED] = OVERLAY_SLOT_OTHER;
+    CHECK(overlayApplyLayerBudget(scene17, 17, 16, keep) == 16);
+    CHECK(keep[IDX_TOAST] == 0);
+    CHECK(keep[IDX_STICK_BADGE] == 1 && keep[IDX_GROUND_GRID] == 1 && keep[IDX_CONTACT_GLOW] == 1);
+
+    // --- R7: Surround glyph horizontal cos(elevation) compensation ---
+    CHECK_NEAR(overlaySurroundHorizScale(0.0f), 1.0f, 1e-5f);
+    float sc28 = overlaySurroundHorizScale(-28.0f);
+    CHECK_NEAR(sc28, 1.0f / cosf(28.0f * (float)M_PI / 180.0f), 1e-4f);
+    CHECK(sc28 > 1.13f && sc28 < 1.14f); // cancels ~11.7% horizontal squeeze at -28 deg
+    CHECK_NEAR(sc28 * cosf(-28.0f * (float)M_PI / 180.0f), 1.0f, 1e-5f);
+    float sc50 = overlaySurroundHorizScale(-50.0f);
+    CHECK_NEAR(sc50 * cosf(-50.0f * (float)M_PI / 180.0f), 1.0f, 1e-5f);
+
+    // --- R9: BOTH ABOVE and BELOW strips keep physical height & width across 2..12 m pushes ---
+    float wPhys = screenFlatWidth(50.0f, 3.0f);
+    float hPhys = wPhys * (9.0f / 16.0f);
+    const int stripPositions[2] = { DANMAKU_POS_ABOVE, DANMAKU_POS_BELOW };
+    const float testDists[5] = { 2.0f, 3.0f, 6.0f, 10.0f, 12.0f };
+    for (int pi = 0; pi < 2; pi++) {
+        float refPhysH = 0.0f;
+        float refPhysW = 0.0f;
+        for (int di = 0; di < 5; di++) {
+            float d = testDists[di];
+            float sFov = screenFovFromFlatWidth(wPhys, d);
+            float vFov = overlayVerticalFovDeg(sFov, 9.0f / 16.0f);
+            OverlayDanmakuZoneConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.requestedPos = stripPositions[pi];
+            cfg.screenFovDeg = sFov;
+            cfg.screenVFovDeg = vFov;
+            cfg.screenDistM = d;
+            cfg.cylinderSupported = 1;
+            cfg.fontDeg = 1.4f;
+            cfg.requestedOverhangDeg = 10.0f;
+            cfg.requestedGapDeg = 1.5f;
+            cfg.requestedRows = 3;
+
+            OverlayDanmakuZoneLayout lay;
+            overlayResolveDanmakuZone(&cfg, &lay);
+            CHECK(lay.effectivePos == stripPositions[pi]);
+            CHECK(lay.rows == 3);
+
+            XrPosef sp = identityPose(0.0f, 0.0f, -d);
+            OverlaySurfaceGeom surf;
+            CHECK(overlayComputeDanmakuZoneSurface(sp, wPhys, hPhys, 0.0f, 0, 1, 0,
+                                                   d, 0.0f, d - 0.05f, &lay, &surf) == 1);
+            float physH = d * (lay.heightDeg * (float)M_PI / 180.0f);
+            float physGap = d * (lay.gapDeg * (float)M_PI / 180.0f);
+            float physOvh = d * (lay.overhangDeg * (float)M_PI / 180.0f);
+            float physW = d * (lay.widthDeg * (float)M_PI / 180.0f);
+            float expectedPhysW = d * (sFov * (float)M_PI / 180.0f) + 2.0f * physOvh;
+            CHECK_NEAR(physW, expectedPhysW, 1e-3f);
+            if (di == 0) {
+                refPhysH = physH;
+                refPhysW = physOvh;
+            }
+            CHECK_NEAR(physH, refPhysH, 1e-3f);
+            CHECK_NEAR(physOvh, refPhysW, 1e-3f);
+            CHECK_NEAR(physGap, 3.0f * (1.5f * (float)M_PI / 180.0f), 1e-3f);
+        }
+    }
+
+    // Even 1-row SMALL (1.15 deg) strip at 12 m (heightDeg ~ 0.499 deg) still builds a valid surface!
+    {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_ABOVE;
+        cfg.screenFovDeg = screenFovFromFlatWidth(wPhys, 12.0f);
+        cfg.screenVFovDeg = overlayVerticalFovDeg(cfg.screenFovDeg, 9.0f / 16.0f);
+        cfg.screenDistM = 12.0f;
+        cfg.cylinderSupported = 1;
+        cfg.fontDeg = 1.15f;
+        cfg.requestedOverhangDeg = 10.0f;
+        cfg.requestedGapDeg = 1.0f;
+        cfg.requestedRows = 1;
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        OverlaySurfaceGeom surf;
+        CHECK(overlayComputeDanmakuZoneSurface(identityPose(0.0f, 0.0f, -12.0f),
+                                               wPhys, hPhys, 0.0f, 0, 1, 0,
+                                               12.0f, 0.0f, 11.9f, &lay, &surf) == 1);
+    }
+
+    // --- R9: Subtitle bottom-anchored scaling on flat quad & curved cylinder at 8 m and 12 m ---
+    for (int curved = 0; curved <= 1; curved++) {
+        float d = 12.0f;
+        float curFov = screenFovFromFlatWidth(wPhys, d);
+        float scale = screenSubtitlePhysicalScale(curFov, d);
+        CHECK(scale > 2.2f); // at 12 m, curFov/refFov ~ 0.26 -> scale ~ 2.3x to hit 0.6x angular floor!
+        XrPosef sp = identityPose(0.0f, 0.2f, -d);
+        float scrR = curved ? screenCurvatureRadius(d, 0.5f) : 0.0f;
+        float scrW = curved ? screenCurvedArcWidth(curFov, d, 0.5f) : wPhys;
+        float scrH = scrW * (9.0f / 16.0f);
+
+        OverlaySurfaceGeom sBase, sGrown;
+        CHECK(overlayComputeSurface(sp, scrW, scrH, scrR, curved, 1, 0, 0, 0.0f,
+                                    d, 0.55f, 0.96f, 0.02f, &sBase) == 1);
+        sGrown = sBase;
+        overlayScaleSubtitleSurfaceBottomAnchored(sp, &sGrown, scale);
+
+        CHECK_NEAR(sGrown.aspectRatio, sBase.aspectRatio, 1e-4f); // exact 1440:400 aspect preserved
+        if (!curved) {
+            CHECK(sGrown.useCylinder == 0);
+            CHECK_NEAR(sGrown.quadWidth, sBase.quadWidth * scale, 1e-4f);
+            CHECK_NEAR(sGrown.quadHeight, sBase.quadHeight * scale, 1e-4f);
+            // Bottom edge Y is strictly anchored!
+            float baseBotY = sBase.quadPose.position.y - sBase.quadHeight * 0.5f;
+            float grownBotY = sGrown.quadPose.position.y - sGrown.quadHeight * 0.5f;
+            CHECK_NEAR(grownBotY, baseBotY, 1e-4f);
+        } else {
+            CHECK(sGrown.useCylinder == 1);
+            CHECK_NEAR(sGrown.centralAngle, sBase.centralAngle * scale, 1e-3f);
+            float baseH = (sBase.radius * sBase.centralAngle) / sBase.aspectRatio;
+            float grownH = (sGrown.radius * sGrown.centralAngle) / sGrown.aspectRatio;
+            CHECK_NEAR(grownH, baseH * scale, 1e-3f);
+            float baseBotY = sBase.axisPose.position.y - baseH * 0.5f;
+            float grownBotY = sGrown.axisPose.position.y - grownH * 0.5f;
+            CHECK_NEAR(grownBotY, baseBotY, 1e-3f);
+        }
+    }
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -2462,5 +2684,6 @@ int main(void) {
     testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits();
     testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough();
     testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush();
+    testReviewRound2R2R6R7R9();
     return checksDone("xr_overlay");
 }
