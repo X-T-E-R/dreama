@@ -219,8 +219,15 @@ void depthResetsDrop(DepthResets* r, int pair);
 #define DEPTH_BAR_FRAME_LUMA_MIN 0.08f
 #define DEPTH_BAR_BOUNDARY_STEP 0.06f
 #define DEPTH_BAR_MAX_FRAC 0.30f
+// Tolerate isolated bright content inside a bar (hard-subbed subtitles, corner
+// logos, timecodes) as long as clean black rows separate it from the picture
+// edge, each row still has >= 25% black margin, and >= 60% of the bar region is black.
+#define DEPTH_BAR_ROW_DARK_MIN 0.25f
+#define DEPTH_BAR_REGION_DARK_MIN 0.60f
 
 #define DEPTH_CROP_CONFIRM_NS 1000000000LL
+#define DEPTH_CROP_FAIL_MAX_PCT 20
+#define DEPTH_CROP_CONSEC_FAIL_ABORT 3
 #define DEPTH_CROP_SHRINK_SAMPLES 2
 #define DEPTH_CROP_FADE_NS 200000000LL
 #define DEPTH_BAR_DETECT_PERIOD_NS 125000000LL
@@ -244,10 +251,13 @@ typedef struct {
     int applied[DEPTH_CROP_EDGES];
     int gridW;
     int gridH;
-    // Grow/adopt window: tracks minimum confirmed bar across >= 1.0 s of non-dark frames.
+    // Grow/adopt window: tracks minimum confirmed bar across >= 1.0 s of non-dark
+    // frames, tolerating up to 20% isolated failed samples without restarting.
     int growActive;
     int growMin[DEPTH_CROP_EDGES];
     int growSamples;
+    int growFailSamples;
+    int growConsecFails;
     int64_t growStartNs;
     // Fast shrink: tracks picture content reappearing inside an adopted bar (2 samples).
     int shrinkStreak;
@@ -271,8 +281,13 @@ static inline int depthCropEqual(DepthCropRect a, DepthCropRect b) {
 }
 
 // Conservative fine-resolution bar detector on a w x h RGBA8 bottom-up frame
-// (row 0 = v = 0, row h-1 = v = 1).
-void depthBarMeasureFine(const unsigned char* rgba, int w, int h, DepthBarSample* out);
+// (row 0 = v = 0, row h-1 = v = 1). Measures bars from the picture edge outward,
+// ignoring isolated bright content inside a bar (subtitles, logos, timecode)
+// when separated from the picture edge by black rows/columns. When applied is
+// non-NULL, holdBars checks rows/columns immediately adjacent to applied edges
+// so shrink triggers ONLY on genuine aspect-ratio changes.
+void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
+                         const int applied[DEPTH_CROP_EDGES], DepthBarSample* out);
 
 // Converts bar counts on a gridW x gridH grid into a normalised active rectangle.
 DepthCropRect depthCropRectFromBarsWH(const int bars[DEPTH_CROP_EDGES], int gridW, int gridH);
@@ -370,6 +385,9 @@ typedef struct {
     float* blurA;       // w * h
     float* blurB;       // w * h
 } DepthGpuRefState;
+
+void depthGpuRefRemapCrop(DepthGpuRefState* st, float* scratch, int w, int h,
+                          DepthCropRect prevCrop, DepthCropRect curCrop);
 
 void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
                      const unsigned char* guideRgbaBottomUp,

@@ -594,6 +594,7 @@ typedef struct XrCtx {
     GLuint depthBarTexture;
     GLuint depthBarFbo;
     GLuint depthBarPbo;
+    GLsync depthBarFence;
     int depthBarPending;
     // One set per pair. The frame loop queues a readback into a pair's pixel
     // buffer and leaves a fence, the stage thread waits on it and maps the
@@ -688,6 +689,8 @@ typedef struct XrCtx {
     int depthTauAlignedMs;
     int alignRingGlReady;
     int alignRingGlFailed;
+    int alignRingInitStage;
+    int alignRingMemLogged;
     int alignRingW;
     int alignRingH;
     int alignRingSlots;

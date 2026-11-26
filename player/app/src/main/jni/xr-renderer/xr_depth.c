@@ -1423,7 +1423,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeAlignIngestFrame(
         JNIEnv* env, jobject thiz, jlong handle, jfloatArray texMatrixArr,
         jlong mediaPtsUs, jlong releaseTimeNs) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || !depthAlignUseRing(&ctx->alignRing) || !ensureAlignRingGl(ctx)) {
+    if (ctx == NULL || !depthAlignUseRing(&ctx->alignRing) || !ctx->alignRingGlReady) {
         return -1;
     }
     int64_t now = nowNs();

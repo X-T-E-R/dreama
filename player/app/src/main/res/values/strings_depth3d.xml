@@ -385,7 +385,7 @@
     <string name="settings_depth_smooth">流畅优先</string>
     <string name="settings_depth_quality">画质优先</string>
     <string name="settings_depth_aligned_title">深度逐帧对齐</string>
-    <string name="settings_depth_aligned_sub">本地、网盘、DLNA 与插件点播时为每帧匹配对应深度图，减少运动重影</string>
+    <string name="settings_depth_aligned_sub">本地、网盘、DLNA 与插件点播时为每帧匹配对应深度图，减少运动重影（下次播放生效）</string>
     <string name="settings_sharpening_title">画面锐化</string>
     <string name="settings_sharpening_sub">增强文字和画面边缘清晰度，几乎不增加功耗</string>
     <string name="settings_supersampling_title">画面超采样</string>

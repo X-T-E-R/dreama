@@ -771,21 +771,23 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
             glDeleteSync(ctx->alignDepthFences[i]);
         }
     }
-    if (ctx->alignRingGlReady) {
-        if (ctx->alignRingSlots > 0) {
-            glDeleteFramebuffers(ctx->alignRingSlots, ctx->alignCopyFbo);
-            glDeleteTextures(ctx->alignRingSlots, ctx->alignColorTex);
-        }
-        glDeleteFramebuffers(1, &ctx->alignBlendFbo);
-        glDeleteTextures(1, &ctx->alignBlendDepthTex);
-        if (ctx->copyOesProgram != 0) glDeleteProgram(ctx->copyOesProgram);
-        if (ctx->depthBlendProgram != 0) glDeleteProgram(ctx->depthBlendProgram);
-        if (ctx->program2d != 0) glDeleteProgram(ctx->program2d);
-        if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
-        if (ctx->ambiProgram2d != 0) glDeleteProgram(ctx->ambiProgram2d);
+    // Clean up any fully or partially staged aligned-ring GL resources
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        if (ctx->alignCopyFbo[i] != 0) glDeleteFramebuffers(1, &ctx->alignCopyFbo[i]);
+        if (ctx->alignColorTex[i] != 0) glDeleteTextures(1, &ctx->alignColorTex[i]);
     }
+    if (ctx->alignBlendFbo != 0) glDeleteFramebuffers(1, &ctx->alignBlendFbo);
+    if (ctx->alignBlendDepthTex != 0) glDeleteTextures(1, &ctx->alignBlendDepthTex);
+    if (ctx->copyOesProgram != 0) glDeleteProgram(ctx->copyOesProgram);
+    if (ctx->depthBlendProgram != 0) glDeleteProgram(ctx->depthBlendProgram);
+    if (ctx->program2d != 0) glDeleteProgram(ctx->program2d);
+    if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
+    if (ctx->ambiProgram2d != 0) glDeleteProgram(ctx->ambiProgram2d);
     if (ctx->alignDepthTex[0] != 0 && ctx->alignRingSlots > 0) {
         glDeleteTextures(ctx->alignRingSlots, ctx->alignDepthTex);
+    }
+    if (ctx->depthBarFence != NULL) {
+        glDeleteSync(ctx->depthBarFence);
     }
     if (ctx->depthBarFbo != 0) {
         glDeleteFramebuffers(1, &ctx->depthBarFbo);

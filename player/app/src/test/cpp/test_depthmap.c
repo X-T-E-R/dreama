@@ -800,11 +800,19 @@ static void makeBarFrame(unsigned char* rgba, int w, int h, int left, int right,
     }
 }
 
+static void cpuPostReference(float* tauBuf, int* tauValid, DepthRange* range,
+                             const float* modelOutput, const unsigned char* guideRgbaBottomUp,
+                             int w, int h, float dtSec, float tauSec, float rangeTauSec,
+                             int resetTexel, int resetRange,
+                             int remapping, int rx, int ry,
+                             float conv, float kg, float kl,
+                             unsigned char* outRgbaBottomUp);
+
 // Conservative crop hysteresis on fine 512x288 grid:
 // - adopts/grows only after minimum bar over >= 1.0 s of non-dark frames
 // - ~200 ms smooth cross-fade on grow (no pop)
 // - Schmitt hysteresis [0.03, 0.045] prevents toggling near threshold
-// - fast 2-sample shrink when picture content appears inside an adopted bar
+// - fast 2-sample shrink when picture content expands across the adopted edge
 // - no immediate adoption after scene cut; new video resets immediately to full
 static void testCropHysteresis(void) {
     const int w = 512, h = 288;
@@ -816,7 +824,7 @@ static void testCropHysteresis(void) {
     DepthBarSample sample;
     // 2.39:1 letterbox at 512x288: 37 rows top & bottom (exact, no bar sliver)
     makeBarFrame(rgba, w, h, 0, 0, 37, 37, 2, 160, 130, 100);
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.nonDark == 1);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 37);
@@ -835,7 +843,7 @@ static void testCropHysteresis(void) {
     // minimum over the window (35, not 37) must be adopted at >= 1.0 s!
     DepthBarSample thinner;
     makeBarFrame(rgba, w, h, 0, 0, 35, 35, 2, 160, 130, 100);
-    depthBarMeasureFine(rgba, w, h, &thinner);
+    depthBarMeasureFine(rgba, w, h, s.applied, &thinner);
     CHECK(depthCropStepFine(&s, &thinner, t0 + 750000000LL) == 0);
     CHECK(depthCropStepFine(&s, &sample, t0 + DEPTH_CROP_CONFIRM_NS) == 1);
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
@@ -855,7 +863,7 @@ static void testCropHysteresis(void) {
     // and 0.045 hold) must NOT toggle or drop the adopted crop!
     makeBarFrame(rgba, w, h, 0, 0, 35, 35, 9, 160, 130, 100);
     DepthBarSample midThresh;
-    depthBarMeasureFine(rgba, w, h, &midThresh);
+    depthBarMeasureFine(rgba, w, h, s.applied, &midThresh);
     CHECK(midThresh.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
     CHECK(midThresh.holdBars[DEPTH_CROP_EDGE_BOTTOM] >= 35);
     for (int i = 0; i < 10; i++) {
@@ -867,17 +875,17 @@ static void testCropHysteresis(void) {
     // Dark scene inside an adopted 2.39:1 film keeps the adopted bars without growing
     makeBarFrame(rgba, w, h, 0, 0, 70, 70, 2, 12, 12, 12);
     DepthBarSample darkScene;
-    depthBarMeasureFine(rgba, w, h, &darkScene);
+    depthBarMeasureFine(rgba, w, h, s.applied, &darkScene);
     CHECK(darkScene.nonDark == 0);
     CHECK(depthCropStepFine(&s, &darkScene, t0 + 4000000000LL) == 0);
     CHECK(depthCropStepFine(&s, &darkScene, t0 + 5500000000LL) == 0);
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
 
-    // Fast shrink: picture content appearing in the bottom bar shrinks/removes
+    // Fast shrink: genuine picture expansion across the bottom edge shrinks/removes
     // the crop symmetrically within exactly 2 samples (not 1 sample -> glitch-immune).
     makeBarFrame(rgba, w, h, 0, 0, 0, 35, 2, 140, 140, 140);
     DepthBarSample contentInBottom;
-    depthBarMeasureFine(rgba, w, h, &contentInBottom);
+    depthBarMeasureFine(rgba, w, h, s.applied, &contentInBottom);
     CHECK(depthCropStepFine(&s, &contentInBottom, t0 + 6000000000LL) == 0);
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
     CHECK(depthCropStepFine(&s, &contentInBottom, t0 + 6125000000LL) == 1);
@@ -885,6 +893,9 @@ static void testCropHysteresis(void) {
     CHECK(depthCropEqual(s.rect, depthCropFull()));
 
     // New video resets immediately to no-crop and requires full >= 1.0 s window again
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 2, 160, 130, 100);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(depthCropStepFine(&s, &sample, t0 + 7000000000LL) == 0);
     CHECK(depthCropStepFine(&s, &sample, t0 + 8000000000LL) == 1);
     depthCropTickFade(&s, t0 + 8300000000LL);
@@ -893,6 +904,168 @@ static void testCropHysteresis(void) {
     CHECK(depthCropEqual(s.rect, depthCropFull()));
     CHECK(depthCropStepFine(&s, &sample, t0 + 8400000000LL) == 0);
     CHECK(depthCropEqual(s.rect, depthCropFull()));
+
+    free(rgba);
+}
+
+// V1 + V2:
+// - Subtitles appearing/disappearing in the bottom black bar (separated from the
+//   picture edge by black rows) keep an adopted 2.39:1 crop 100% stable AND do not
+//   break symmetry during initial adoption.
+// - A bright corner logo in a 4:3 pillarbox bar still adopts symmetrically and stays stable.
+// - A genuine aspect change (2.39:1 -> 16:9 IMAX, or 2.39:1 -> 1.85:1) still shrinks
+//   within 2 samples because rows immediately adjacent to the picture edge turn bright.
+// - Dark 2.39:1 films (active picture >= 0.08, whole-frame < 0.08 with bars) still adopt,
+//   and up to 20% failed samples inside the 1.0 s window do not restart confirmation.
+static void testCropSubtitlesLogosAspectAndDarkFilms(void) {
+    const int w = 512, h = 288;
+    unsigned char* rgba = malloc((size_t)w * (size_t)h * 4u);
+    DepthBarSample sample;
+    DepthCropState s;
+    depthCropInit(&s);
+
+    // 1) Hard-subbed 2.39:1 film (37-row top/bottom bars) with bright white 2-line
+    //    subtitle in bottom bar rows 8..24 (leaving rows 25..36 clean black):
+    //    must adopt symmetrically EVEN WHILE subtitles are continuously on screen!
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    for (int y = 8; y < 24; y++) {
+        if ((y >= 8 && y < 14) || (y >= 18 && y < 24)) {
+            for (int x = 110; x < 402; x++) {
+                if ((x % 3) != 0) {
+                    unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+                    p[0] = 245; p[1] = 245; p[2] = 245;
+                }
+            }
+        }
+    }
+    int64_t t = 1000000000LL;
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 37);
+    for (int i = 0; i <= 8; i++) {
+        depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+        int ch = depthCropStepFine(&s, &sample, t + i * 125000000LL);
+        if (i < 8) CHECK(ch == 0);
+        else CHECK(ch == 1);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+    depthCropTickFade(&s, t + 1300000000LL);
+
+    // Toggle hard-subbed subtitles ON and OFF repeatedly (including wide bright solid box
+    // covering 60% width on rows 6..28, still separated from row 37 by rows 29..36):
+    // crop MUST stay locked at 37 with ZERO flips!
+    t += 1500000000LL;
+    for (int cycle = 0; cycle < 12; cycle++) {
+        makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+        if (cycle % 2 == 0) {
+            for (int y = 6; y < 29; y++) {
+                for (int x = 100; x < 412; x++) {
+                    unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+                    p[0] = 255; p[1] = 255; p[2] = 220;
+                }
+            }
+        }
+        depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+        CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+        CHECK(depthCropStepFine(&s, &sample, t + cycle * 125000000LL) == 0);
+        CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37);
+        CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+    }
+
+    // Genuine partial aspect change (2.39:1 -> 1.85:1 with 10-row bars): rows 10..36
+    // immediately adjacent to row 37 turn bright -> shrinks to 10 within 2 samples!
+    t += 2000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 10, 10, 1, 150, 140, 120);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 10);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_TOP] == 10);
+    CHECK(depthCropStepFine(&s, &sample, t) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t + 125000000LL) == 1);
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 10);
+    CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 10);
+
+    // Genuine full IMAX aspect change (1.85:1 -> full 16:9): removes crop within 2 samples!
+    t += 500000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 0, 0, 1, 150, 140, 120);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
+    CHECK(depthCropStepFine(&s, &sample, t) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t + 125000000LL) == 1);
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 0 && s.applied[DEPTH_CROP_EDGE_TOP] == 0);
+    CHECK(depthCropEqual(s.rect, depthCropFull()));
+
+    // 2) Bright corner logo inside a 4:3 pillarbox bar (left/right = 64 cols,
+    //    opaque 36x44 logo at cols 8..44, rows 220..264, separated from col 64 by 45..63):
+    //    adopts symmetrically AND stays locked when logo flashes on/off!
+    depthCropReset(&s);
+    makeBarFrame(rgba, w, h, 64, 64, 0, 0, 1, 140, 150, 170);
+    for (int y = 220; y < 264; y++) {
+        for (int x = 8; x < 44; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 250; p[1] = 200; p[2] = 60;
+        }
+    }
+    t = 10000000000LL;
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_LEFT] == 64);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_RIGHT] == 64);
+    CHECK(depthCropStepFine(&s, &sample, t) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t + DEPTH_CROP_CONFIRM_NS) == 1);
+    CHECK(s.applied[DEPTH_CROP_EDGE_LEFT] == 64);
+    CHECK(s.applied[DEPTH_CROP_EDGE_RIGHT] == 64);
+    // Logo stays or disappears -> holdBars stays 64, ZERO flip!
+    for (int i = 0; i < 6; i++) {
+        depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+        CHECK(sample.holdBars[DEPTH_CROP_EDGE_LEFT] == 64);
+        CHECK(depthCropStepFine(&s, &sample, t + 1200000000LL + i * 125000000LL) == 0);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_LEFT] == 64 && s.applied[DEPTH_CROP_EDGE_RIGHT] == 64);
+
+    // 3) V2: Dark 2.39:1 film whose active picture has mean luma 24/255 (~0.094 >= 0.08),
+    //    whereas whole-frame mean including the 25.7% black bars would be 0.070 (< 0.08):
+    //    excluding candidate bars from the darkness gate lets it adopt cleanly!
+    depthCropReset(&s);
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 0, 24, 24, 24);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 37);
+    CHECK(sample.frameMeanLuma >= DEPTH_BAR_FRAME_LUMA_MIN);
+    CHECK(sample.nonDark == 1);
+
+    // 4) V2: Up to 20% failed samples inside the 1.0 s window do NOT restart it;
+    //    > 20% failed samples DO reject adoption.
+    DepthBarSample darkFail;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 0, 10, 10, 10);
+    depthBarMeasureFine(rgba, w, h, s.applied, &darkFail);
+    CHECK(darkFail.nonDark == 0);
+
+    // 8 passing + 2 non-consecutive failed samples (= 20% fail) across 1.125 s -> adopts!
+    t = 20000000000LL;
+    int adopted = 0;
+    for (int i = 0; i < 10; i++) {
+        const DepthBarSample* cur = (i == 2 || i == 6) ? &darkFail : &sample;
+        if (depthCropStepFine(&s, cur, t + i * 125000000LL) == 1) {
+            adopted = 1;
+        }
+    }
+    CHECK(adopted == 1);
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37);
+
+    // 3 non-consecutive failed samples out of 10 (30% > 20%) -> MUST NOT adopt at 1.0 s!
+    depthCropReset(&s);
+    t = 30000000000LL;
+    adopted = 0;
+    for (int i = 0; i < 10; i++) {
+        const DepthBarSample* cur = (i == 1 || i == 4 || i == 7) ? &darkFail : &sample;
+        if (depthCropStepFine(&s, cur, t + i * 125000000LL) == 1) {
+            adopted = 1;
+        }
+    }
+    CHECK(adopted == 0);
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 0);
 
     free(rgba);
 }
@@ -928,7 +1101,7 @@ static void testCropRejectsDarkNightSkyFadeCredits(void) {
             }
         }
     }
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.enterBars[0] == 0 && sample.enterBars[1] == 0
           && sample.enterBars[2] == 0 && sample.enterBars[3] == 0);
     for (int i = 0; i < 20; i++) {
@@ -936,10 +1109,10 @@ static void testCropRejectsDarkNightSkyFadeCredits(void) {
     }
     CHECK(depthCropEqual(s.rect, depthCropFull()));
 
-    // 2) Dark shot / fade-from-black: even with pure black outer bands, frame mean
-    //    luma < 0.08 -> nonDark == 0 -> NEVER adopts over 3 seconds!
+    // 2) Dark shot / fade-from-black: even with pure black outer bands, candidate
+    //    picture area mean luma (14/255 = 0.055 < 0.08) -> nonDark == 0 -> NEVER adopts!
     makeBarFrame(rgba, w, h, 0, 0, 40, 40, 0, 14, 14, 14);
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.frameMeanLuma < DEPTH_BAR_FRAME_LUMA_MIN);
     CHECK(sample.nonDark == 0);
     for (int i = 0; i < 24; i++) {
@@ -957,7 +1130,7 @@ static void testCropRejectsDarkNightSkyFadeCredits(void) {
             p[0] = (unsigned char)val; p[1] = (unsigned char)val; p[2] = (unsigned char)val; p[3] = 255;
         }
     }
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.nonDark == 1);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 0);
@@ -974,7 +1147,7 @@ static void testCropRejectsDarkNightSkyFadeCredits(void) {
             }
         }
     }
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.nonDark == 0);
     for (int i = 0; i < 20; i++) {
         CHECK(depthCropStepFine(&s, &sample, 9000000000LL + i * 125000000LL) == 0);
@@ -983,7 +1156,7 @@ static void testCropRejectsDarkNightSkyFadeCredits(void) {
 
     // 5) Asymmetric pure-black top band (e.g. dark ceiling/sky) with bright bottom: rejected!
     makeBarFrame(rgba, w, h, 0, 0, 0, 45, 0, 170, 170, 170);
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 0);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
 
@@ -998,7 +1171,7 @@ static void testCropRejectsDarkNightSkyFadeCredits(void) {
             pt[0] = pt[1] = pt[2] = v;
         }
     }
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 0);
 
@@ -1014,7 +1187,7 @@ static void testCropMappingRoundTrip(void) {
 
     // 1) 2.39:1 in 16:9 (138/1080 = 36.8 -> 37 rows of 288 on top & bottom)
     makeBarFrame(rgba, w, h, 0, 0, 37, 37, 2, 180, 140, 100);
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, NULL, &sample);
     CHECK(sample.nonDark == 1);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_LEFT] == 0 && sample.enterBars[DEPTH_CROP_EDGE_RIGHT] == 0);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 37 && sample.enterBars[DEPTH_CROP_EDGE_TOP] == 37);
@@ -1025,7 +1198,7 @@ static void testCropMappingRoundTrip(void) {
 
     // 2) 4:3 in 16:9 (left/right bars = 64/512 each, saturated blue active picture)
     makeBarFrame(rgba, w, h, 64, 64, 0, 0, 2, 0, 0, 200);
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, NULL, &sample);
     CHECK(sample.nonDark == 1);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_LEFT] == 64 && sample.enterBars[DEPTH_CROP_EDGE_RIGHT] == 64);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0 && sample.enterBars[DEPTH_CROP_EDGE_TOP] == 0);
@@ -1033,7 +1206,7 @@ static void testCropMappingRoundTrip(void) {
 
     // 3) Full 16:9 with no bars
     makeBarFrame(rgba, w, h, 0, 0, 0, 0, 0, 120, 120, 120);
-    depthBarMeasureFine(rgba, w, h, &sample);
+    depthBarMeasureFine(rgba, w, h, NULL, &sample);
     CHECK(sample.nonDark == 1);
     CHECK(sample.enterBars[0] == 0 && sample.enterBars[1] == 0
           && sample.enterBars[2] == 0 && sample.enterBars[3] == 0);
@@ -1120,12 +1293,14 @@ static void testCropBarsZeroDisparity(void) {
     free(active);
 }
 
-// Production-path normalisation & EMA-remap test: detects 2.39:1 bars via
-// depthBarMeasureFine/depthCropStepFine, resamples active picture through
-// depthCropActiveToFull (matching DOWNSCALE_FRAGMENT_SRC), runs production
-// depthGpuRefStep + CPU depthTauBlend/robustRange/depthRangeStep, and verifies
-// (a) bar garbage depth is excluded and (b) crop change remaps EMA seamlessly
-// without hard-resetting temporal state or DepthRange.
+// V6: End-to-end production-path normalisation & EMA-remap test:
+// Detects 2.39:1 bars via depthBarMeasureFine/depthCropStepFine, resamples active
+// picture through depthCropActiveToFull (matching DOWNSCALE_FRAGMENT_SRC), runs
+// BOTH the production GPU post-processing pipeline (depthGpuRefStep + depthGpuRefRemapCrop)
+// AND the production CPU post-processing pipeline (cpuPostReference + depthTauRemap),
+// verifying: (a) bar garbage depth is excluded and active pixels retain full [0..255]
+// dynamic range (vs crushed range uncropped), and (b) crop transitions remap EMA
+// seamlessly without hard-resetting temporal state or DepthRange.
 static void testCropNormalisationIgnoresBars(void) {
     const int w = 128, h = 72;
     const int count = w * h;
@@ -1134,9 +1309,9 @@ static void testCropNormalisationIgnoresBars(void) {
 
     // 1) Detect bars via production state machine (>= 1.0 s + 200 ms fade)
     DepthBarSample barSample;
-    depthBarMeasureFine(frameRgba, w, h, &barSample);
     DepthCropState cs;
     depthCropInit(&cs);
+    depthBarMeasureFine(frameRgba, w, h, cs.applied, &barSample);
     CHECK(depthCropStepFine(&cs, &barSample, 0) == 0);
     CHECK(depthCropStepFine(&cs, &barSample, DEPTH_CROP_CONFIRM_NS) == 1);
     depthCropTickFade(&cs, DEPTH_CROP_CONFIRM_NS + DEPTH_CROP_FADE_NS);
@@ -1180,11 +1355,18 @@ static void testCropNormalisationIgnoresBars(void) {
         }
     }
 
-    // Uncropped production pipeline gets wrecked by bar garbage
+    // 3) Run BOTH production GPU post-processing AND production CPU post-processing
     const int subCap = ((w + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE)
                      * ((h + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE);
-    unsigned char* outUncrop = malloc((size_t)count * 4u);
-    unsigned char* outCrop = malloc((size_t)count * 4u);
+    unsigned char* outGpuUncrop = malloc((size_t)count * 4u);
+    unsigned char* outGpuCrop = malloc((size_t)count * 4u);
+    unsigned char* outCpuUncrop = malloc((size_t)count * 4u);
+    unsigned char* outCpuCrop = malloc((size_t)count * 4u);
+    float* cpuTauUncrop = malloc((size_t)count * sizeof(float));
+    float* cpuTauCrop = malloc((size_t)count * sizeof(float));
+    int cpuValidUncrop = 0, cpuValidCrop = 0;
+    DepthRange cpuRangeUncrop = { 0.0f, 0.0f, 0 }, cpuRangeCrop = { 0.0f, 0.0f, 0 };
+
     DepthGpuRefState stUncrop = { 0 }, stCrop = { 0 };
     stUncrop.emaR32f = malloc((size_t)count * sizeof(float));
     stUncrop.subRaw = malloc((size_t)subCap * sizeof(float));
@@ -1200,48 +1382,98 @@ static void testCropNormalisationIgnoresBars(void) {
     stCrop.blurB = malloc((size_t)count * sizeof(float));
 
     depthGpuRefStep(&stUncrop, fullDepth, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
-                    0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outUncrop);
+                    0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outGpuUncrop);
     depthGpuRefStep(&stCrop, croppedModelOut, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
-                    0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outCrop);
+                    0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outGpuCrop);
+    cpuPostReference(cpuTauUncrop, &cpuValidUncrop, &cpuRangeUncrop,
+                     fullDepth, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                     0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outCpuUncrop);
+    cpuPostReference(cpuTauCrop, &cpuValidCrop, &cpuRangeCrop,
+                     croppedModelOut, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                     0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outCpuCrop);
 
-    // Uncropped DepthRange is blown up by bars; cropped DepthRange stays locked to [10.2, 19.8]
+    // Uncropped DepthRange is blown up by bars on BOTH GPU and CPU paths;
+    // cropped DepthRange stays locked to [10.2, 19.8] on BOTH paths.
     CHECK(stUncrop.range.lo < 0.0f && stUncrop.range.hi > 100.0f);
+    CHECK(cpuRangeUncrop.lo < 0.0f && cpuRangeUncrop.hi > 100.0f);
     CHECK_NEAR(stCrop.range.lo, 10.2f, 0.25);
     CHECK_NEAR(stCrop.range.hi, 19.8f, 0.25);
+    CHECK_NEAR(cpuRangeCrop.lo, 10.2f, 0.15);
+    CHECK_NEAR(cpuRangeCrop.hi, 19.8f, 0.15);
 
-    // 3) Smooth EMA remap (depthTauRemap) when crop transitions full -> r239 -> full:
-    //    interior values map continuously (no hard reset) and newly exposed borders
-    //    become NAN so depthTauBlend seeds them cleanly on the next frame!
-    float* ema = malloc((size_t)count * sizeof(float));
+    // Verify actual normalised output alpha spans full [0..255] when cropped vs
+    // crushed dynamic range (< 10/255 across the active picture) when uncropped!
+    int uncropActMin = 255, uncropActMax = 0;
+    for (int y = 9; y < h - 9; y++) {
+        int a = outGpuUncrop[((size_t)y * w + (w / 2)) * 4u + 3];
+        if (a < uncropActMin) uncropActMin = a;
+        if (a > uncropActMax) uncropActMax = a;
+    }
+    CHECK((uncropActMax - uncropActMin) < 10);
+    CHECK(outGpuCrop[((size_t)0 * w + (w / 2)) * 4u + 3] <= 5);
+    CHECK(outGpuCrop[((size_t)(h - 1) * w + (w / 2)) * 4u + 3] >= 250);
+    CHECK(outCpuCrop[((size_t)0 * w + (w / 2)) * 4u + 3] <= 5);
+    CHECK(outCpuCrop[((size_t)(h - 1) * w + (w / 2)) * 4u + 3] >= 250);
+
+    // 4) Live crop transition through production GPU & CPU remap without hard-reset pop:
+    //    seed full-frame [10..20] gradient, remap to r239 (without resetting DepthRange),
+    //    step one frame, and verify interior center stays continuous (~128/255) and range holds.
+    float* fullClean = malloc((size_t)count * sizeof(float));
     float* scratch = malloc((size_t)count * sizeof(float));
     for (int y = 0; y < h; y++) {
         float fv = 1.0f - ((float)y + 0.5f) / (float)h;
         for (int x = 0; x < w; x++) {
-            ema[(size_t)y * w + x] = 100.0f * fv;
+            fullClean[(size_t)y * w + x] = 10.0f + 10.0f * fv;
         }
     }
-    depthTauRemap(ema, scratch, w, h, 0, depthCropFull(), r239);
-    // Center texel (av=0.5 -> fv=0.5) must still read ~50.0 with zero discontinuity!
-    CHECK_NEAR(ema[(size_t)(h / 2) * w + (w / 2)], 50.0f, 1.0);
-    // Bottom active texel (av ~ 0 -> fv ~ 0.125) must read ~12.5!
-    CHECK_NEAR(ema[(size_t)(h - 1) * w + (w / 2)], 12.5f + 0.5f * (75.0f / (float)h), 1.5);
-    // Now remap back to full frame: newly revealed bar rows become NAN (seed cleanly),
-    // while interior center stays ~50.0 without hard-resetting!
-    depthTauRemap(ema, scratch, w, h, 0, r239, depthCropFull());
-    CHECK(!isfinite(ema[0 * w + (w / 2)]));
-    CHECK(!isfinite(ema[(h - 1) * w + (w / 2)]));
-    CHECK_NEAR(ema[(size_t)(h / 2) * w + (w / 2)], 50.0f, 1.0);
+    // Seed both pipelines on fullClean
+    depthGpuRefStep(&stCrop, fullClean, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                    1, 1, 0, 5, 3, 0.5f, 1.0f, 1.0f, outGpuCrop);
+    cpuPostReference(cpuTauCrop, &cpuValidCrop, &cpuRangeCrop,
+                     fullClean, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                     1, 1, 0, 5, 3, 0.5f, 1.0f, 1.0f, outCpuCrop);
+    int midBeforeGpu = outGpuCrop[((size_t)(h / 2) * w + (w / 2)) * 4u + 3];
+    int midBeforeCpu = outCpuCrop[((size_t)(h / 2) * w + (w / 2)) * 4u + 3];
+
+    // Remap EMA from full -> r239 (NO resetTexel, NO resetRange!) and feed croppedModelOut
+    depthGpuRefRemapCrop(&stCrop, scratch, w, h, depthCropFull(), r239);
+    depthGpuRefStep(&stCrop, croppedModelOut, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                    0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outGpuCrop);
+    depthTauRemap(cpuTauCrop, scratch, w, h, 0, depthCropFull(), r239);
+    cpuPostReference(cpuTauCrop, &cpuValidCrop, &cpuRangeCrop,
+                     croppedModelOut, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                     0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outCpuCrop);
+    int midAfterGpu = outGpuCrop[((size_t)(h / 2) * w + (w / 2)) * 4u + 3];
+    int midAfterCpu = outCpuCrop[((size_t)(h / 2) * w + (w / 2)) * 4u + 3];
+    CHECK(abs(midAfterGpu - midBeforeGpu) <= 6);
+    CHECK(abs(midAfterCpu - midBeforeCpu) <= 6);
+    CHECK(stCrop.range.valid == 1 && cpuRangeCrop.valid == 1);
+
+    // Remap back to full frame: newly revealed borders become NAN and re-seed cleanly
+    depthTauRemap(cpuTauCrop, scratch, w, h, 0, r239, depthCropFull());
+    CHECK(!isfinite(cpuTauCrop[0 * w + (w / 2)]));
+    CHECK(!isfinite(cpuTauCrop[(h - 1) * w + (w / 2)]));
+    CHECK(isfinite(cpuTauCrop[(size_t)(h / 2) * w + (w / 2)]));
+    cpuPostReference(cpuTauCrop, &cpuValidCrop, &cpuRangeCrop,
+                     fullClean, frameRgba, w, h, 0.04f, 0.03f, 0.15f,
+                     0, 0, 0, 5, 3, 0.5f, 1.0f, 1.0f, outCpuCrop);
+    CHECK(isfinite(cpuTauCrop[0 * w + (w / 2)]));
+    CHECK(isfinite(cpuTauCrop[(h - 1) * w + (w / 2)]));
 
     free(frameRgba);
     free(fullDepth);
     free(croppedModelOut);
-    free(outUncrop);
-    free(outCrop);
+    free(fullClean);
+    free(outGpuUncrop);
+    free(outGpuCrop);
+    free(outCpuUncrop);
+    free(outCpuCrop);
+    free(cpuTauUncrop);
+    free(cpuTauCrop);
     free(stUncrop.emaR32f); free(stUncrop.subRaw); free(stUncrop.subTau);
     free(stUncrop.normR16f); free(stUncrop.blurA); free(stUncrop.blurB);
     free(stCrop.emaR32f); free(stCrop.subRaw); free(stCrop.subTau);
     free(stCrop.normR16f); free(stCrop.blurA); free(stCrop.blurB);
-    free(ema);
     free(scratch);
 }
 
@@ -1533,6 +1765,7 @@ int main(void) {
     testResets();
     testResetsInPipeline();
     testCropHysteresis();
+    testCropSubtitlesLogosAspectAndDarkFilms();
     testCropRejectsDarkNightSkyFadeCredits();
     testCropMappingRoundTrip();
     testCropBarsZeroDisparity();

@@ -519,9 +519,19 @@ static void runDepthBlend(XrCtx* ctx, GLuint depthTexA, GLuint depthTexB, float 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-static void finishDepthBarDetect(XrCtx* ctx, int64_t now) {
+// Returns 1 if idle or finished reading back; returns 0 if the GPU fence has
+// not signaled yet (caller retries next frame without stalling the render thread).
+static int finishDepthBarDetect(XrCtx* ctx, int64_t now) {
     if (!ctx->depthBarPending || ctx->depthBarPbo == 0) {
-        return;
+        return 1;
+    }
+    if (ctx->depthBarFence != NULL) {
+        GLenum st = glClientWaitSync(ctx->depthBarFence, 0, 0);
+        if (st == GL_TIMEOUT_EXPIRED) {
+            return 0;
+        }
+        glDeleteSync(ctx->depthBarFence);
+        ctx->depthBarFence = NULL;
     }
     ctx->depthBarPending = 0;
     const int w = ctx->depthTexW;
@@ -531,7 +541,7 @@ static void finishDepthBarDetect(XrCtx* ctx, int64_t now) {
                                                (GLsizeiptr)w * h * 4, GL_MAP_READ_BIT);
     if (px != NULL) {
         DepthBarSample sample;
-        depthBarMeasureFine(px, w, h, &sample);
+        depthBarMeasureFine(px, w, h, ctx->depthCrop.applied, &sample);
         glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         if (depthCropStepFine(&ctx->depthCrop, &sample, now)) {
             LOGEV("depth crop bars l=%d r=%d b=%d t=%d (%dx%d) target=(%.3f,%.3f,%.3f,%.3f)",
@@ -545,6 +555,7 @@ static void finishDepthBarDetect(XrCtx* ctx, int64_t now) {
         }
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    return 1;
 }
 
 static void runDepthBarDetect(XrCtx* ctx, const float* texMatrix) {
@@ -573,6 +584,11 @@ static void runDepthBarDetect(XrCtx* ctx, const float* texMatrix) {
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (ctx->depthBarFence != NULL) {
+        glDeleteSync(ctx->depthBarFence);
+    }
+    ctx->depthBarFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
     ctx->depthBarPending = 1;
 }
 
@@ -583,6 +599,10 @@ void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive)
     if (newVidSeq != ctx->depthCropNewVideoSeen) {
         ctx->depthCropNewVideoSeen = newVidSeq;
         depthCropReset(&ctx->depthCrop);
+        if (ctx->depthBarFence != NULL) {
+            glDeleteSync(ctx->depthBarFence);
+            ctx->depthBarFence = NULL;
+        }
         ctx->depthBarPending = 0;
         ctx->lastDepthBarDetectNs = 0;
     }
@@ -591,7 +611,9 @@ void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive)
     if (!depthCropActive || ctx->depthBarFbo == 0 || ctx->depthBarPbo == 0) {
         return;
     }
-    finishDepthBarDetect(ctx, now);
+    if (!finishDepthBarDetect(ctx, now)) {
+        return;
+    }
     if (ctx->lastDepthBarDetectNs == 0
             || (now - ctx->lastDepthBarDetectNs >= DEPTH_BAR_DETECT_PERIOD_NS)) {
         ctx->lastDepthBarDetectNs = now;
@@ -1050,13 +1072,15 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
 }
 
 static void cleanupPartialAlignRingGl(XrCtx* ctx) {
-    if (ctx->alignCopyFbo[0] != 0 && ctx->alignRingSlots > 0) {
-        glDeleteFramebuffers(ctx->alignRingSlots, ctx->alignCopyFbo);
-        memset(ctx->alignCopyFbo, 0, sizeof(ctx->alignCopyFbo));
-    }
-    if (ctx->alignColorTex[0] != 0 && ctx->alignRingSlots > 0) {
-        glDeleteTextures(ctx->alignRingSlots, ctx->alignColorTex);
-        memset(ctx->alignColorTex, 0, sizeof(ctx->alignColorTex));
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        if (ctx->alignCopyFbo[i] != 0) {
+            glDeleteFramebuffers(1, &ctx->alignCopyFbo[i]);
+            ctx->alignCopyFbo[i] = 0;
+        }
+        if (ctx->alignColorTex[i] != 0) {
+            glDeleteTextures(1, &ctx->alignColorTex[i]);
+            ctx->alignColorTex[i] = 0;
+        }
     }
     if (ctx->alignBlendFbo != 0) {
         glDeleteFramebuffers(1, &ctx->alignBlendFbo);
@@ -1071,11 +1095,12 @@ static void cleanupPartialAlignRingGl(XrCtx* ctx) {
     if (ctx->program2d != 0) { glDeleteProgram(ctx->program2d); ctx->program2d = 0; }
     if (ctx->upsampleProgram2d != 0) { glDeleteProgram(ctx->upsampleProgram2d); ctx->upsampleProgram2d = 0; }
     if (ctx->ambiProgram2d != 0) { glDeleteProgram(ctx->ambiProgram2d); ctx->ambiProgram2d = 0; }
+    ctx->alignRingInitStage = 0;
 }
 
-// Lazily builds the delayed-presentation GL_TEXTURE_2D ring (at native display
-// resolution, within the ~300 MB budget planned in initDepthModel) and compiles
-// 2D-sampler mirrors of the OES shaders once on the render thread.
+// Staggered lazy initialization of the delayed-presentation GL_TEXTURE_2D ring
+// (1 shader group or 1 native-resolution color slot per frame) so enabling
+// aligned mode never causes a one-time render-thread hitch. Logs total ring MiB once.
 int ensureAlignRingGl(XrCtx* ctx) {
     if (ctx->alignRingGlReady) {
         return 1;
@@ -1084,123 +1109,152 @@ int ensureAlignRingGl(XrCtx* ctx) {
         return 0;
     }
 
-    if (!linkProgram(&ctx->copyOesProgram, COPY_OES_FRAGMENT_SRC, "copy oes")
-            || !linkProgram(&ctx->depthBlendProgram, DEPTH_BLEND_FRAGMENT_SRC, "depth blend")
-            || !linkProgram2D(&ctx->program2d, FRAGMENT_SRC, "warp 2d")
-            || !linkProgram2D(&ctx->upsampleProgram2d, UPSAMPLE_FRAGMENT_SRC, "upsample 2d")
-            || !linkProgram2D(&ctx->ambiProgram2d, AMBI_FRAGMENT_SRC, "ambi 2d")) {
-        cleanupPartialAlignRingGl(ctx);
-        ctx->alignRingGlFailed = 1;
+    int stage = ctx->alignRingInitStage;
+    if (stage == 0) {
+        if (!linkProgram(&ctx->copyOesProgram, COPY_OES_FRAGMENT_SRC, "copy oes")
+                || !linkProgram(&ctx->depthBlendProgram, DEPTH_BLEND_FRAGMENT_SRC, "depth blend")) {
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->copyOesTexMatrixUniform = glGetUniformLocation(ctx->copyOesProgram, "u_texmatrix");
+        glUseProgram(ctx->copyOesProgram);
+        glUniform1i(glGetUniformLocation(ctx->copyOesProgram, "u_texture"), 0);
+
+        ctx->depthBlendMixUniform = glGetUniformLocation(ctx->depthBlendProgram, "u_mix");
+        glUseProgram(ctx->depthBlendProgram);
+        glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthA"), 0);
+        glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthB"), 1);
+
+        glGenTextures(1, &ctx->alignBlendDepthTex);
+        glBindTexture(GL_TEXTURE_2D, ctx->alignBlendDepthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->depthTexW, ctx->depthTexH, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &ctx->alignBlendFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               ctx->alignBlendDepthTex, 0);
+        GLenum blendSt = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (blendSt != GL_FRAMEBUFFER_COMPLETE) {
+            LOGW("depth align: blend FBO incomplete (0x%x)", blendSt);
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->alignRingInitStage = 1;
         return 0;
     }
 
-    ctx->copyOesTexMatrixUniform = glGetUniformLocation(ctx->copyOesProgram, "u_texmatrix");
-    glUseProgram(ctx->copyOesProgram);
-    glUniform1i(glGetUniformLocation(ctx->copyOesProgram, "u_texture"), 0);
+    if (stage == 1) {
+        if (!linkProgram2D(&ctx->program2d, FRAGMENT_SRC, "warp 2d")) {
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->texMatrix2dUniform = glGetUniformLocation(ctx->program2d, "u_texmatrix");
+        ctx->disparity2dUniform = glGetUniformLocation(ctx->program2d, "u_disparity");
+        ctx->tint2dUniform = glGetUniformLocation(ctx->program2d, "u_tint");
+        ctx->barTest2dUniform = glGetUniformLocation(ctx->program2d, "u_barTest");
+        ctx->occlusion2dUniform = glGetUniformLocation(ctx->program2d, "u_occlusion");
+        ctx->eyeIndex2dUniform = glGetUniformLocation(ctx->program2d, "u_eyeIndex");
+        ctx->convergence2dUniform = glGetUniformLocation(ctx->program2d, "u_convergence");
+        ctx->dispTexels2dUniform = glGetUniformLocation(ctx->program2d, "u_dispTexels");
+        ctx->lowResWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_lowResWidth");
+        ctx->frameWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_frameWidth");
+        ctx->srcInset2dUniform = glGetUniformLocation(ctx->program2d, "u_srcInset");
+        ctx->edgeFade2dUniform = glGetUniformLocation(ctx->program2d, "u_edgeFade");
+        ctx->depthCubic2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCubic");
+        ctx->gradeOn2dUniform = glGetUniformLocation(ctx->program2d, "u_gradeOn");
+        ctx->grade2dUniform = glGetUniformLocation(ctx->program2d, "u_grade");
+        ctx->sourceFormat2dUniform = glGetUniformLocation(ctx->program2d, "u_sourceFormat");
+        ctx->crop2dUniform = glGetUniformLocation(ctx->program2d, "u_crop");
+        ctx->depthCropped2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCropped");
+        glUseProgram(ctx->program2d);
+        glUniform1i(glGetUniformLocation(ctx->program2d, "u_texture"), 0);
+        glUniform1i(glGetUniformLocation(ctx->program2d, "u_depth"), 1);
+        glUniform1i(glGetUniformLocation(ctx->program2d, "u_offsets"), 2);
+        glUniform1f(glGetUniformLocation(ctx->program2d, "u_showDepth"),
+                    ctx->depthDebug ? 1.0f : 0.0f);
+        glUniform4f(ctx->crop2dUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+        glUniform1f(ctx->depthCropped2dUniform, 0.0f);
+        ctx->alignRingInitStage = 2;
+        return 0;
+    }
 
-    ctx->depthBlendMixUniform = glGetUniformLocation(ctx->depthBlendProgram, "u_mix");
-    glUseProgram(ctx->depthBlendProgram);
-    glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthA"), 0);
-    glUniform1i(glGetUniformLocation(ctx->depthBlendProgram, "u_depthB"), 1);
+    if (stage == 2) {
+        if (!linkProgram2D(&ctx->upsampleProgram2d, UPSAMPLE_FRAGMENT_SRC, "upsample 2d")
+                || !linkProgram2D(&ctx->ambiProgram2d, AMBI_FRAGMENT_SRC, "ambi 2d")) {
+            cleanupPartialAlignRingGl(ctx);
+            ctx->alignRingGlFailed = 1;
+            return 0;
+        }
+        ctx->upsample2dTexMatrixUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_texmatrix");
+        ctx->upsample2dSigmaUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sigmaR");
+        ctx->upsample2dSharpUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sharp");
+        ctx->upsample2dCropUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_crop");
+        ctx->upsample2dConvUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_convergence");
+        glUseProgram(ctx->upsampleProgram2d);
+        glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_texture"), 0);
+        glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_depth"), 1);
+        glUniform2f(glGetUniformLocation(ctx->upsampleProgram2d, "u_depthSize"),
+                    (float)ctx->depthTexW, (float)ctx->depthTexH);
+        glUniform4f(ctx->upsample2dCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+        glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
 
-    ctx->texMatrix2dUniform = glGetUniformLocation(ctx->program2d, "u_texmatrix");
-    ctx->disparity2dUniform = glGetUniformLocation(ctx->program2d, "u_disparity");
-    ctx->tint2dUniform = glGetUniformLocation(ctx->program2d, "u_tint");
-    ctx->barTest2dUniform = glGetUniformLocation(ctx->program2d, "u_barTest");
-    ctx->occlusion2dUniform = glGetUniformLocation(ctx->program2d, "u_occlusion");
-    ctx->eyeIndex2dUniform = glGetUniformLocation(ctx->program2d, "u_eyeIndex");
-    ctx->convergence2dUniform = glGetUniformLocation(ctx->program2d, "u_convergence");
-    ctx->dispTexels2dUniform = glGetUniformLocation(ctx->program2d, "u_dispTexels");
-    ctx->lowResWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_lowResWidth");
-    ctx->frameWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_frameWidth");
-    ctx->srcInset2dUniform = glGetUniformLocation(ctx->program2d, "u_srcInset");
-    ctx->edgeFade2dUniform = glGetUniformLocation(ctx->program2d, "u_edgeFade");
-    ctx->depthCubic2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCubic");
-    ctx->gradeOn2dUniform = glGetUniformLocation(ctx->program2d, "u_gradeOn");
-    ctx->grade2dUniform = glGetUniformLocation(ctx->program2d, "u_grade");
-    ctx->sourceFormat2dUniform = glGetUniformLocation(ctx->program2d, "u_sourceFormat");
-    ctx->crop2dUniform = glGetUniformLocation(ctx->program2d, "u_crop");
-    ctx->depthCropped2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCropped");
-    glUseProgram(ctx->program2d);
-    glUniform1i(glGetUniformLocation(ctx->program2d, "u_texture"), 0);
-    glUniform1i(glGetUniformLocation(ctx->program2d, "u_depth"), 1);
-    glUniform1i(glGetUniformLocation(ctx->program2d, "u_offsets"), 2);
-    glUniform1f(glGetUniformLocation(ctx->program2d, "u_showDepth"),
-                ctx->depthDebug ? 1.0f : 0.0f);
-    glUniform4f(ctx->crop2dUniform, 0.0f, 0.0f, 1.0f, 1.0f);
-    glUniform1f(ctx->depthCropped2dUniform, 0.0f);
+        ctx->ambi2dTexMatrixUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_texmatrix");
+        ctx->ambi2dCropUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_crop");
+        ctx->ambi2dGradeOnUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_gradeOn");
+        ctx->ambi2dGradeUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_grade");
+        glUseProgram(ctx->ambiProgram2d);
+        glUniform1i(glGetUniformLocation(ctx->ambiProgram2d, "u_texture"), 0);
+        ctx->alignRingInitStage = 3;
+        return 0;
+    }
 
-    ctx->upsample2dTexMatrixUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_texmatrix");
-    ctx->upsample2dSigmaUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sigmaR");
-    ctx->upsample2dSharpUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sharp");
-    ctx->upsample2dCropUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_crop");
-    ctx->upsample2dConvUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_convergence");
-    glUseProgram(ctx->upsampleProgram2d);
-    glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_texture"), 0);
-    glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_depth"), 1);
-    glUniform2f(glGetUniformLocation(ctx->upsampleProgram2d, "u_depthSize"),
-                (float)ctx->depthTexW, (float)ctx->depthTexH);
-    glUniform4f(ctx->upsample2dCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
-    glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
-
-    ctx->ambi2dTexMatrixUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_texmatrix");
-    ctx->ambi2dCropUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_crop");
-    ctx->ambi2dGradeOnUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_gradeOn");
-    ctx->ambi2dGradeUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_grade");
-    glUseProgram(ctx->ambiProgram2d);
-    glUniform1i(glGetUniformLocation(ctx->ambiProgram2d, "u_texture"), 0);
-
-    glGenTextures(ctx->alignRingSlots, ctx->alignColorTex);
-    glGenFramebuffers(ctx->alignRingSlots, ctx->alignCopyFbo);
-    for (int i = 0; i < ctx->alignRingSlots; i++) {
-        glBindTexture(GL_TEXTURE_2D, ctx->alignColorTex[i]);
+    // Stages 3 .. 3 + alignRingSlots - 1: allocate exactly ONE color ring slot per frame.
+    int slot = stage - 3;
+    if (slot >= 0 && slot < ctx->alignRingSlots) {
+        glGenTextures(1, &ctx->alignColorTex[slot]);
+        glBindTexture(GL_TEXTURE_2D, ctx->alignColorTex[slot]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->alignRingW, ctx->alignRingH, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignCopyFbo[i]);
+        glGenFramebuffers(1, &ctx->alignCopyFbo[slot]);
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignCopyFbo[slot]);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                               ctx->alignColorTex[i], 0);
+                               ctx->alignColorTex[slot], 0);
         GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
         if (st != GL_FRAMEBUFFER_COMPLETE) {
-            LOGW("depth align: color ring FBO %d incomplete (0x%x)", i, st);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            LOGW("depth align: color ring FBO %d incomplete (0x%x)", slot, st);
             cleanupPartialAlignRingGl(ctx);
             ctx->alignRingGlFailed = 1;
             return 0;
         }
-    }
-
-    glGenTextures(1, &ctx->alignBlendDepthTex);
-    glBindTexture(GL_TEXTURE_2D, ctx->alignBlendDepthTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ctx->depthTexW, ctx->depthTexH, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glGenFramebuffers(1, &ctx->alignBlendFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                           ctx->alignBlendDepthTex, 0);
-    GLenum blendSt = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (blendSt != GL_FRAMEBUFFER_COMPLETE) {
-        LOGW("depth align: blend FBO incomplete (0x%x)", blendSt);
-        cleanupPartialAlignRingGl(ctx);
-        ctx->alignRingGlFailed = 1;
-        return 0;
+        ctx->alignRingInitStage = stage + 1;
+        if (slot + 1 < ctx->alignRingSlots) {
+            return 0;
+        }
     }
 
     ctx->alignRingGlReady = 1;
-    size_t vram = depthAlignRingVramBytes(ctx->alignRingW, ctx->alignRingH,
-                                          ctx->depthTexW, ctx->depthTexH,
-                                          ctx->alignRingSlots);
-    LOGEV("depth align ring ready: %d slots at native %dx%d, depth %dx%d, %.1f MB VRAM",
-          ctx->alignRingSlots, ctx->alignRingW, ctx->alignRingH,
-          ctx->depthTexW, ctx->depthTexH, (double)vram / (1024.0 * 1024.0));
+    if (!ctx->alignRingMemLogged) {
+        ctx->alignRingMemLogged = 1;
+        size_t vram = depthAlignRingVramBytes(ctx->alignRingW, ctx->alignRingH,
+                                              ctx->depthTexW, ctx->depthTexH,
+                                              ctx->alignRingSlots);
+        LOGEV("depth align ring ready: %d slots at native %dx%d, depth %dx%d, %.1f MiB VRAM",
+              ctx->alignRingSlots, ctx->alignRingW, ctx->alignRingH,
+              ctx->depthTexW, ctx->depthTexH, (double)vram / (1024.0 * 1024.0));
+    }
     return 1;
 }
 
