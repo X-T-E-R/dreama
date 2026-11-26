@@ -22,6 +22,7 @@ import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.stream.StreamSessionBridge
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * depth3d's single 2D entry point: Home, Library, Cast & PC Streaming, and Settings.
@@ -58,6 +59,7 @@ class WallActivity : ComponentActivity(), WallActions {
             )
         }
         applyInitialTab(intent)
+        debugInstallPlugin(intent)
         if (savedInstanceState == null && !LocalVideoSource.hasPermission(this)) {
             storage.launch(LocalVideoSource.permission)
         }
@@ -79,6 +81,49 @@ class WallActivity : ComponentActivity(), WallActions {
         super.onNewIntent(intent)
         setIntent(intent)
         applyInitialTab(intent)
+        debugInstallPlugin(intent)
+    }
+
+    /**
+     * Debug builds only: install a plugin package that adb pushed into this app's own
+     * `files/plugins/` folder, without the in-headset confirmation card:
+     *   am start -n …/com.limelight.local.wall.WallActivity --es install_plugin name.d3plugin
+     * Release builds ignore the extra, so the permission card stays the only way in there.
+     * The source still has to be signed in from the headset afterwards.
+     */
+    private fun debugInstallPlugin(intent: Intent?) {
+        if (!com.limelight.BuildConfig.DEBUG) return
+        val name = intent?.getStringExtra("install_plugin") ?: return
+        intent.removeExtra("install_plugin")
+        val dir = java.io.File(getExternalFilesDir(null), "plugins")
+        val file = java.io.File(dir, name)
+        if (name.contains('/') || name.contains("..") || !file.isFile) {
+            LimeLog.warning("depth3d: debug plugin install: no such file in files/plugins: $name")
+            return
+        }
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            try {
+                model.pluginHost.awaitBuiltInReady()
+                val pm = model.pluginHost.packageManager()
+                val res = pm.installFromFile(file)
+                pm.confirmPermissions(res.manifest.id)
+                val created = if (model.pluginHost.store.listInstancesForPlugin(res.manifest.id).isEmpty()) {
+                    pm.createInstance(pluginId = res.manifest.id, displayName = res.entity.name)
+                    true
+                } else {
+                    false
+                }
+                model.pluginHost.notifyChanged()
+                LimeLog.info(
+                    "depth3d: debug plugin install ok: ${res.manifest.id} ${res.manifest.version}" +
+                        " update=${res.isUpdate} instanceCreated=$created",
+                )
+            } catch (t: Throwable) {
+                LimeLog.warning(
+                    "depth3d: debug plugin install failed: ${t.javaClass.simpleName}: ${t.message?.take(200)}",
+                )
+            }
+        }
     }
 
     // The DLNA cast receiver runs while the wall is in front (and the player
