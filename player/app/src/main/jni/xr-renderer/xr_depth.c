@@ -169,7 +169,7 @@ int initDepthModel(XrCtx* ctx) {
         if (!planOk || ctx->alignRingSlots <= 0) {
             ctx->alignRingSlots = 0;
             ctx->alignRingGlFailed = 1;
-            LOGEV("depth align bypassed: source %dx%d @ %.0f fps needs %.1f MB (> %.0f MB VRAM cap)",
+            LOGEV("depth align bypassed: source %dx%d @ %.0f fps needs %.1f MiB (> %.0f MiB VRAM cap)",
                   ctx->videoWidth, ctx->videoHeight, initFps,
                   (double)plannedBytes / (1024.0 * 1024.0),
                   (double)DEPTH_ALIGN_VRAM_BUDGET_BYTES / (1024.0 * 1024.0));

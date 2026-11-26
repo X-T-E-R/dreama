@@ -860,14 +860,25 @@ static void testCropHysteresis(void) {
     CHECK_NEAR(s.rect.h, (288.0f - 70.0f) / 288.0f, 1e-6);
 
     // Hysteresis around threshold: bar noise at 9/255 (~0.035, between 0.03 enter
-    // and 0.045 hold) must NOT toggle or drop the adopted crop!
+    // and 0.045 hold) must NOT trigger fast 2-sample shrink (< 1.0 s), and readings
+    // oscillating across the 0.03 threshold (7/255 <-> 9/255) over > 2 s must never toggle!
     makeBarFrame(rgba, w, h, 0, 0, 35, 35, 9, 160, 130, 100);
     DepthBarSample midThresh;
     depthBarMeasureFine(rgba, w, h, s.applied, &midThresh);
     CHECK(midThresh.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
     CHECK(midThresh.holdBars[DEPTH_CROP_EDGE_BOTTOM] >= 35);
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 7; i++) {
         CHECK(depthCropStepFine(&s, &midThresh, t0 + 2000000000LL + i * 125000000LL) == 0);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
+    CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 35);
+    makeBarFrame(rgba, w, h, 0, 0, 35, 35, 7, 160, 130, 100);
+    DepthBarSample lowThresh;
+    depthBarMeasureFine(rgba, w, h, s.applied, &lowThresh);
+    CHECK(lowThresh.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 35);
+    for (int i = 0; i < 18; i++) {
+        const DepthBarSample* osc = (i % 2 == 0) ? &lowThresh : &midThresh;
+        CHECK(depthCropStepFine(&s, osc, t0 + 3000000000LL + i * 125000000LL) == 0);
     }
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
     CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 35);
@@ -877,8 +888,8 @@ static void testCropHysteresis(void) {
     DepthBarSample darkScene;
     depthBarMeasureFine(rgba, w, h, s.applied, &darkScene);
     CHECK(darkScene.nonDark == 0);
-    CHECK(depthCropStepFine(&s, &darkScene, t0 + 4000000000LL) == 0);
-    CHECK(depthCropStepFine(&s, &darkScene, t0 + 5500000000LL) == 0);
+    CHECK(depthCropStepFine(&s, &darkScene, t0 + 6000000000LL) == 0);
+    CHECK(depthCropStepFine(&s, &darkScene, t0 + 7500000000LL) == 0);
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
 
     // Fast shrink: genuine picture expansion across the bottom edge shrinks/removes
@@ -886,9 +897,9 @@ static void testCropHysteresis(void) {
     makeBarFrame(rgba, w, h, 0, 0, 0, 35, 2, 140, 140, 140);
     DepthBarSample contentInBottom;
     depthBarMeasureFine(rgba, w, h, s.applied, &contentInBottom);
-    CHECK(depthCropStepFine(&s, &contentInBottom, t0 + 6000000000LL) == 0);
+    CHECK(depthCropStepFine(&s, &contentInBottom, t0 + 8000000000LL) == 0);
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
-    CHECK(depthCropStepFine(&s, &contentInBottom, t0 + 6125000000LL) == 1);
+    CHECK(depthCropStepFine(&s, &contentInBottom, t0 + 8125000000LL) == 1);
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 0 && s.applied[DEPTH_CROP_EDGE_TOP] == 0);
     CHECK(depthCropEqual(s.rect, depthCropFull()));
 
@@ -896,13 +907,13 @@ static void testCropHysteresis(void) {
     depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     makeBarFrame(rgba, w, h, 0, 0, 37, 37, 2, 160, 130, 100);
     depthBarMeasureFine(rgba, w, h, s.applied, &sample);
-    CHECK(depthCropStepFine(&s, &sample, t0 + 7000000000LL) == 0);
-    CHECK(depthCropStepFine(&s, &sample, t0 + 8000000000LL) == 1);
-    depthCropTickFade(&s, t0 + 8300000000LL);
+    CHECK(depthCropStepFine(&s, &sample, t0 + 9000000000LL) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t0 + 10000000000LL) == 1);
+    depthCropTickFade(&s, t0 + 10300000000LL);
     CHECK(!depthCropEqual(s.rect, depthCropFull()));
     depthCropReset(&s);
     CHECK(depthCropEqual(s.rect, depthCropFull()));
-    CHECK(depthCropStepFine(&s, &sample, t0 + 8400000000LL) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t0 + 10400000000LL) == 0);
     CHECK(depthCropEqual(s.rect, depthCropFull()));
 
     free(rgba);
@@ -954,8 +965,8 @@ static void testCropSubtitlesLogosAspectAndDarkFilms(void) {
     depthCropTickFade(&s, t + 1300000000LL);
 
     // Toggle hard-subbed subtitles ON and OFF repeatedly (including wide bright solid box
-    // covering 60% width on rows 6..28, still separated from row 37 by rows 29..36):
-    // crop MUST stay locked at 37 with ZERO flips!
+    // covering 60% width on rows 6..28, still separated from row 37 by rows 29..36),
+    // AND hold subtitles continuously ON for 1.5 s: crop MUST stay locked at 37 with ZERO flips!
     t += 1500000000LL;
     for (int cycle = 0; cycle < 12; cycle++) {
         makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
@@ -969,10 +980,78 @@ static void testCropSubtitlesLogosAspectAndDarkFilms(void) {
         }
         depthBarMeasureFine(rgba, w, h, s.applied, &sample);
         CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+        CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
         CHECK(depthCropStepFine(&s, &sample, t + cycle * 125000000LL) == 0);
         CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37);
         CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 37);
     }
+    t += 1600000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    for (int y = 6; y < 29; y++) {
+        for (int x = 100; x < 412; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 255; p[1] = 255; p[2] = 220;
+        }
+    }
+    for (int i = 0; i < 12; i++) {
+        depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+        CHECK(depthCropStepFine(&s, &sample, t + i * 125000000LL) == 0);
+        CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37);
+        CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+    }
+
+    // W1 slow release: 37-row crop adopted, then picture opens up to full-frame with
+    // rows 0..36 at 9/255 (hold=37 because row 36 < 0.045) and bright objects at rows 5..15
+    // (enter=0): slow release cross-fades cleanly back to full frame within ~1.5 s!
+    t += 2000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 9, 150, 140, 120);
+    for (int y = 5; y <= 15; y++) {
+        for (int x = 40; x < 200; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 220; p[1] = 210; p[2] = 190;
+        }
+        for (int x = 320; x < 460; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 200; p[1] = 230; p[2] = 240;
+        }
+    }
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
+    int slowReleased = 0;
+    int64_t releaseNs = 0;
+    for (int i = 0; i <= 10; i++) {
+        int64_t ts = t + i * 125000000LL;
+        depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+        int ch = depthCropStepFine(&s, &sample, ts);
+        if (i < 8) {
+            CHECK(ch == 0);
+        }
+        else if (i == 8) {
+            CHECK(ch == 1);
+            CHECK(s.fading == 1);
+            CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 0);
+            CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 0);
+            slowReleased = 1;
+            releaseNs = ts;
+        }
+    }
+    CHECK(slowReleased == 1);
+    // Cross-fade completes by t + 1.2 s (well within ~1.5 s)
+    depthCropTickFade(&s, releaseNs + DEPTH_CROP_FADE_NS);
+    CHECK(s.fading == 0);
+    CHECK(depthCropEqual(s.rect, depthCropFull()));
+    CHECK((releaseNs + DEPTH_CROP_FADE_NS - t) <= 1500000000LL);
+
+    // Re-adopt 37-row crop to test fast 2-sample aspect shrink right after
+    t += 4000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(depthCropStepFine(&s, &sample, t) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t + DEPTH_CROP_CONFIRM_NS) == 1);
+    depthCropTickFade(&s, t + DEPTH_CROP_CONFIRM_NS + DEPTH_CROP_FADE_NS);
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37 && s.applied[DEPTH_CROP_EDGE_TOP] == 37);
 
     // Genuine partial aspect change (2.39:1 -> 1.85:1 with 10-row bars): rows 10..36
     // immediately adjacent to row 37 turn bright -> shrinks to 10 within 2 samples!

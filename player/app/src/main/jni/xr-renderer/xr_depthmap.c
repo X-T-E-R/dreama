@@ -783,6 +783,8 @@ int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t n
         s->growFailSamples = 0;
         s->growConsecFails = 0;
         s->shrinkStreak = 0;
+        s->releaseActive = 0;
+        s->releaseSamples = 0;
     }
 
     // 1) Fast shrink check: shrink ONLY when rows/columns immediately adjacent
@@ -799,6 +801,8 @@ int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t n
         s->growSamples = 0;
         s->growFailSamples = 0;
         s->growConsecFails = 0;
+        s->releaseActive = 0;
+        s->releaseSamples = 0;
         if (s->shrinkStreak == 0) {
             for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
                 s->shrinkMin[e] = sample->holdBars[e] < s->applied[e]
@@ -854,6 +858,83 @@ int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t n
         return 0;
     }
     s->shrinkStreak = 0;
+
+    // 1.5) Slow release: if strict enterBars (which tolerates isolated subtitles
+    //      and logos inside bars) stays smaller than the applied crop on non-dark
+    //      samples for an entire >= 1.0 s window, cross-fade down to that window's
+    //      minimum. Prevents getting stuck cropped when the picture opens to a
+    //      taller/wider aspect whose rows adjacent to the old crop edge sit in
+    //      [0.03, 0.045] while real content lives further out.
+    int anySmaller = 0;
+    if (sample->nonDark) {
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            if (s->applied[e] > 0 && sample->enterBars[e] < s->applied[e]) {
+                anySmaller = 1;
+                break;
+            }
+        }
+    }
+    if (!anySmaller) {
+        s->releaseActive = 0;
+        s->releaseSamples = 0;
+    }
+    else if (!s->releaseActive) {
+        s->releaseActive = 1;
+        s->releaseStartNs = nowNs;
+        s->releaseSamples = 1;
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            s->releaseMin[e] = sample->enterBars[e] < s->applied[e]
+                    ? sample->enterBars[e] : s->applied[e];
+        }
+    }
+    else {
+        s->releaseSamples++;
+        for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+            int v = sample->enterBars[e] < s->applied[e]
+                    ? sample->enterBars[e] : s->applied[e];
+            if (v < s->releaseMin[e]) {
+                s->releaseMin[e] = v;
+            }
+        }
+        if (nowNs - s->releaseStartNs >= DEPTH_CROP_CONFIRM_NS && s->releaseSamples >= 2) {
+            int symY = barSymmetryTol(sample->gridH);
+            int symX = barSymmetryTol(sample->gridW);
+            int next[DEPTH_CROP_EDGES];
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                next[e] = s->releaseMin[e] < s->applied[e] ? s->releaseMin[e] : s->applied[e];
+            }
+            if (abs(next[DEPTH_CROP_EDGE_TOP] - next[DEPTH_CROP_EDGE_BOTTOM]) > symY) {
+                int m = next[DEPTH_CROP_EDGE_TOP] < next[DEPTH_CROP_EDGE_BOTTOM]
+                        ? next[DEPTH_CROP_EDGE_TOP] : next[DEPTH_CROP_EDGE_BOTTOM];
+                next[DEPTH_CROP_EDGE_TOP] = m;
+                next[DEPTH_CROP_EDGE_BOTTOM] = m;
+            }
+            if (abs(next[DEPTH_CROP_EDGE_LEFT] - next[DEPTH_CROP_EDGE_RIGHT]) > symX) {
+                int m = next[DEPTH_CROP_EDGE_LEFT] < next[DEPTH_CROP_EDGE_RIGHT]
+                        ? next[DEPTH_CROP_EDGE_LEFT] : next[DEPTH_CROP_EDGE_RIGHT];
+                next[DEPTH_CROP_EDGE_LEFT] = m;
+                next[DEPTH_CROP_EDGE_RIGHT] = m;
+            }
+            s->releaseActive = 0;
+            s->releaseSamples = 0;
+            s->growActive = 0;
+            s->growSamples = 0;
+            s->growFailSamples = 0;
+            s->growConsecFails = 0;
+            int changed = 0;
+            for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
+                if (next[e] != s->applied[e]) changed = 1;
+                s->applied[e] = next[e];
+            }
+            if (changed) {
+                s->fadeStartRect = s->rect;
+                s->targetRect = depthCropRectFromBarsWH(s->applied, s->gridW, s->gridH);
+                s->fadeStartNs = nowNs;
+                s->fading = 1;
+                return 1;
+            }
+        }
+    }
 
     // 2) Slow windowed adoption / growth: track the minimum strict enterBars
     //    observed across >= 1.0 s of non-dark frames. Isolated failed samples

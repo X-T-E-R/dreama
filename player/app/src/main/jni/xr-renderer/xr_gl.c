@@ -1282,7 +1282,7 @@ void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
     int budgetOk = ctx->alignRingSlots >= minSlotsNow && !ctx->alignRingGlFailed;
     if (eligible && ctx->alignRingSlots > 0 && !budgetOk && !ctx->alignBudgetBypassLogged) {
         ctx->alignBudgetBypassLogged = 1;
-        LOGEV("depth align bypassed: %dx%d @ %.1f fps x%.2f needs >=%d slots, only %d fit 300 MB cap",
+        LOGEV("depth align bypassed: %dx%d @ %.1f fps x%.2f needs >=%d slots, only %d fit 300 MiB cap",
               ctx->videoWidth, ctx->videoHeight, fps, spd, minSlotsNow, ctx->alignRingSlots);
     }
 

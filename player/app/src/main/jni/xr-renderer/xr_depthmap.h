@@ -201,11 +201,15 @@ void depthResetsDrop(DepthResets* r, int pair);
 // (measured at model-input resolution, e.g. 512x288) completely independent of
 // ambilight. A bar edge must be near-black (max channel < 0.03), low variance
 // along its length, symmetric (top~bottom / left~right), and show a sharp luma
-// step into the active picture; dark frames (frame mean < 0.08) never adopt.
-// New bars adopt only after the minimum observed bar over >= 1.0 s of non-dark
-// frames remains positive, with ~200 ms smooth transition and EMA remapping (no
-// hard reset). Picture content appearing inside an adopted bar shrinks it
-// quickly (within 2 samples) using a Schmitt hysteresis band [0.03, 0.045].
+// step into the active picture; dark frames (candidate active picture mean < 0.08,
+// excluding candidate bars) never adopt. New bars adopt only after the minimum
+// observed bar over >= 1.0 s of non-dark frames remains positive (tolerating up
+// to 20% failed samples), with ~200 ms smooth transition and EMA remapping (no
+// hard reset). Picture content expanding across an adopted boundary shrinks it
+// quickly (within 2 samples) using a Schmitt hysteresis band [0.03, 0.045], and
+// if strict enterBars (which tolerates subtitles/logos) stays smaller than the
+// applied crop across >= 1.0 s of non-dark frames, a slow release cross-fades
+// down to the window's minimum.
 #define DEPTH_CROP_EDGE_LEFT 0
 #define DEPTH_CROP_EDGE_RIGHT 1
 #define DEPTH_CROP_EDGE_BOTTOM 2
@@ -259,10 +263,17 @@ typedef struct {
     int growFailSamples;
     int growConsecFails;
     int64_t growStartNs;
-    // Fast shrink: tracks picture content reappearing inside an adopted bar (2 samples).
+    // Fast shrink: tracks picture content expanding across an adopted edge (2 samples).
     int shrinkStreak;
     int shrinkMin[DEPTH_CROP_EDGES];
-    // Smooth ~200 ms crop cross-fade on growth so boundaries never pop.
+    // Slow release: if strict enterBars (which tolerates subtitles/logos) stays
+    // smaller than applied across >= 1.0 s of non-dark frames, cross-fade down to
+    // the window's minimum so real aspect openings with dark inner rows never stick.
+    int releaseActive;
+    int releaseMin[DEPTH_CROP_EDGES];
+    int releaseSamples;
+    int64_t releaseStartNs;
+    // Smooth ~200 ms crop cross-fade on growth/slow release so boundaries never pop.
     DepthCropRect targetRect;
     DepthCropRect fadeStartRect;
     int64_t fadeStartNs;
