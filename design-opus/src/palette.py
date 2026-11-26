@@ -388,19 +388,19 @@ def st_special():
     a = pal('弹幕', [r_msg(0, '这个片源不提供弹幕', strong=True), r_msg(1, '插件声明了弹幕能力才有')], xs[0], y, s)
     b = pal('屏幕', page_screen(hov=-1, curve_why='影院房间里屏幕是平的'), xs[1], y, s)
     c = pal('字幕音轨', page_sub(hov=2, bitmap=True), xs[2], y, s)
-    d = pal('3D', page_3d(hov=3, pct=35), xs[3], y, s, hb='close')
+    d = pal('3D', page_3d(hov=3, pct=35), xs[3], y, s)
     caps = [
         ('片源没有弹幕', '标签还在（位置不跳），内容写原因。控制条上的「弹」不出现，按 Y 出提示「这个片源没有弹幕」。'
                      '加载失败时第一行换成「弹幕没加载出来」加「重试」。电脑串流时整个标签没有：3D / 屏幕 / 串流。'),
         ('曲度不能用', '影院房间：「影院房间里屏幕是平的」；头显不支持柱面层：「这台头显不支持曲面」。没有复位钮，记住的值不丢。'),
         ('图形字幕', '「字号」换成「缩放」（70–150%）。背景在设置里变灰：「图形字幕自带样式」。位置、深度、曲度照常。'),
-        ('手势追踪', '调色板总是钉住，从控制条「调整」打开，在视线下方 20°、0.5 m。图钉换成 ×。捏住一行左右拖改值，每 8 mm 一格；'
-                 '捏一下滑杆直接跳到那里。'),
+        ('手势追踪', '左手手心朝自己 300 ms 就出现，挂在手掌上方 6 cm。另一只手食指直接戳：3 cm 内悬停，穿过面板 = 按下。'
+                 '远处仍可捏住一行拖，每 8 mm 一格。「调整」照常钉在面前。'),
     ]
     out = a + b + c + d
     for x, (t, n) in zip(xs, caps):
         out += f'<div class="cap" style="left:{x}px;top:{y + 290}px;width:369px"><b>{t}</b><br>{n}</div>'
-    out += mz(xs[3] + 300, y - 30, '× 代替图钉')
+    out += mz(xs[3], y - 30, '挂在手上，手心朝自己出现')
     out += mz(32, 110, '四种特殊情况 · 贴图按 0.36 缩放')
     return out
 
@@ -426,10 +426,10 @@ def st_hand():
     h += (mz(860, 300, '调色板 20 × 15 cm，挂在左手：握把上方 8 cm，朝身体中线偏 2 cm')
           + mz(860, 330, '距眼 35–55 cm（常用 45 cm）→ 25° × 19°，比控制条近得多')
           + mz(860, 360, '相对握把后仰约 40°，再朝眼睛修正最多 20°（100 ms 低通）')
-          + mz(860, 390, '背向眼睛超过 60°：淡出，不接受输入')
-          + mz(860, 440, '右手射线指行 · 右手摇杆左右改值 · 按下复位')
-          + mz(860, 470, '左手摇杆左右切标签 · 上下翻页 · ≡ 收起')
-          + mz(860, 500, '左手的射线、扳机、握把这时不工作（它托着调色板）')
+          + mz(860, 390, '一直挂着：正面转向自己 250 ms 出现，放下或转开 400 ms 后淡出')
+          + mz(860, 440, '右手近射线指行 · 右手摇杆左右改值 · 按下复位（见「近处」）')
+          + mz(860, 470, '左手摇杆左右切标签 · 上下翻页 · ≡ 就地钉住')
+          + mz(860, 500, '左手没有射线，扳机、握把不工作（它托着调色板）')
           + mz(860, 550, '右手握把在调色板上按住 → 从手上拿下来，松开处钉住'))
     h += mz(330, 190, '看调色板时画面在视野上沿：调弹幕时钉到画面旁边更好')
     return h
@@ -457,20 +457,21 @@ def st_mount():
           '<text x="560" y="730" fill="#7FD7FF" font-size="18">8 cm，避开环</text>'
           # tilt arc
           '<path d="M820 760 A120 120 0 0 0 880 650" fill="none" stroke="#7FD7FF" stroke-width="2"/>'
-          '<text x="890" y="720" fill="#7FD7FF" font-size="18">相对握把后仰约 40°</text>'
-          '<text x="890" y="746" fill="#7FD7FF" font-size="18">再朝眼睛修正 ≤ 20°（100 ms 低通）</text>'
-          '<text x="890" y="772" fill="#7FD7FF" font-size="18">背向眼睛 &gt; 60° 淡出，停止输入</text>'
+          '<text x="790" y="806" fill="#7FD7FF" font-size="18">相对握把后仰约 40°</text>'
+          '<text x="790" y="832" fill="#7FD7FF" font-size="18">再朝眼睛修正 ≤ 20°（100 ms 低通）</text>'
+          '<text x="790" y="858" fill="#7FD7FF" font-size="18">法线离眼 ≤ 35° 出现，&gt; 50° 消失（不含修正）</text>'
           '</svg>')
     card = ('<h3>挂在手柄上</h3>'
-            '<p>参照 Open Brush：调色板固定在左手握把的姿态上，手一抬就到眼前，放下就离开视野，不用找。</p>'
+            '<p>参照 Open Brush：调色板一直固定在左手握把的姿态上，没有「打开」这一步。手一抬就到眼前，放下就离开视野，不用找。</p>'
             '<table><tr><td>位置</td><td>下沿在握把原点上方约 8 cm（不压住环），朝身体中线偏 2 cm</td></tr>'
             '<tr><td>角度</td><td>相对握把后仰约 40°；再按眼睛方向修正，最多 20°，100 ms 低通，免得手抖时面板跟着抖</td></tr>'
             '<tr><td>距离</td><td>自然抬手时 35–55 cm，常用 45 cm</td></tr>'
-            '<tr><td>失效</td><td>面板法线和视线夹角 &gt; 60°：淡出，射线打不中</td></tr>'
+            '<tr><td>跟手</td><td>位置 1 : 1 不低通，用预测的显示时间取姿态，和手柄模型同一个姿态</td></tr>'
+            '<tr><td>看得到</td><td>法线和视线夹角 ≤ 35° 出现、&gt; 50° 消失，并且在视野中间 30°（见「抬手」）</td></tr>'
             '<tr><td>换手</td><td>设置 › 手柄与手势 › 调色板挂在 左手 / 右手（镜像）</td></tr></table>'
             '<p>这些数都是估计值，要在头显上调（§8）。</p>'
             '<h4>钉住</h4><p>点图钉：留在当前位置，转成竖直、正对头部。右手握把按住可以拖。再点一次图钉，200 ms 飞回手上。'
-            '下次按 ≡：上次钉住的位置还在视线 ±60° 内就在原处打开，否则回到手上。</p>')
+            '钉住时抬左手不会再出一块；短按 ≡、图钉或 B 回到手上。下次播放从手上开始。</p>')
     return sv + f'<div class="spec" style="left:1060px;top:84px;width:510px">{card}</div>'
 
 
@@ -487,6 +488,8 @@ def st_pinned():
           + mz(1290, 548, '右手握把按住可拖动')
           + mz(1290, 576, '左右手摇杆都能用：')
           + mz(1290, 604, '空着的手左右 = 切标签')
+          + mz(1290, 642, '回到手上：图钉 · 短按 ≡ · B')
+          + mz(1290, 670, '钉住时抬左手不再出一块')
           + mz(330, 540, '字幕抬到调色板上沿以上 1°（滞回 1°，200 ms 移过去）')
           + mz(304, 190, '弹幕从调色板后面经过：调色板更近（约 0.5 m），层也排在弹幕之后，深度和遮挡一致'))
     return h
@@ -829,6 +832,132 @@ def st_sub():
 
 
 # ---------------------------------------------------------------- page
+NEAR_CUR = (645, 737)   # where the cursor (texel 676, 528 of the tilted palette) lands on screen
+
+
+def _vignette(x, y, title, gaze, pang, nang, verdict, ok, r=207):
+    """Side view: head, the 30/40 deg cone around head-forward, the palette (15 cm) and its normal. 1 cm = 4.6 px."""
+    import math
+    ex, ey = x + 104, y + 144
+    rad = math.radians
+    def pt(a, r):
+        return ex + r * math.cos(rad(a)), ey + r * math.sin(rad(a))
+    s = f'<text x="{x}" y="{y + 18}" fill="#ECECEE" font-size="19" font-weight="600">{title}</text>'
+    # head: the visor turns with the gaze
+    s += (f'<circle cx="{x + 70}" cy="{y + 150}" r="40" fill="#2a2c31"/>'
+          f'<g transform="rotate({gaze} {ex} {ey})"><rect x="{ex - 12}" y="{ey - 18}" width="30" height="34" rx="9" fill="#1b1c1f"/></g>'
+          f'<circle cx="{ex}" cy="{ey}" r="4" fill="#ECECEE"/>')
+    # cones: shaded 30 deg (show), dashed 40 deg (hide)
+    a1, a2 = pt(gaze - 30, 205), pt(gaze + 30, 205)
+    s += f'<path d="M{ex} {ey} L{a1[0]:.0f} {a1[1]:.0f} A205 205 0 0 1 {a2[0]:.0f} {a2[1]:.0f} Z" fill="#7FD7FF" fill-opacity=".10"/>'
+    for a in (gaze - 40, gaze + 40):
+        p = pt(a, 205)
+        s += f'<line x1="{ex}" y1="{ey}" x2="{p[0]:.0f}" y2="{p[1]:.0f}" stroke="#7FD7FF" stroke-opacity=".45" stroke-width="1.5" stroke-dasharray="5 5"/>'
+    g = pt(gaze, 230)
+    s += f'<line x1="{ex}" y1="{ey}" x2="{g[0]:.0f}" y2="{g[1]:.0f}" stroke="#7FD7FF" stroke-width="1.5"/>'
+    # palette centre 45 cm away at pang, drawn as a 15 cm segment perpendicular to its normal nang
+    px, py = pt(pang, r)
+    tx, ty = math.cos(rad(nang + 90)) * 34.5, math.sin(rad(nang + 90)) * 34.5
+    s += f'<line x1="{px - tx:.0f}" y1="{py - ty:.0f}" x2="{px + tx:.0f}" y2="{py + ty:.0f}" stroke="#ECECEE" stroke-width="7" stroke-linecap="round"/>'
+    nx, ny = px + math.cos(rad(nang)) * 38, py + math.sin(rad(nang)) * 38
+    s += f'<line x1="{px:.0f}" y1="{py:.0f}" x2="{nx:.0f}" y2="{ny:.0f}" stroke="#FFD86B" stroke-width="2.5" marker-end="url(#ahy)"/>'
+    # the controller under the palette (grip roughly 8 cm below its lower edge)
+    gx, gy = px - math.cos(rad(nang)) * 30, py - math.sin(rad(nang)) * 30 + 26
+    s += f'<rect x="{gx - 8:.0f}" y="{gy - 20:.0f}" width="16" height="40" rx="8" fill="#3a3d43"/>'
+    col = '#8FE3B0' if ok else '#EE8577'
+    s += f'<text x="{x}" y="{y + 345}" fill="{col}" font-size="17" font-weight="600">{verdict}</text>'
+    return s
+
+
+def st_raise():
+    defs = ('<defs><marker id="ahy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">'
+            '<path d="M0 0 L10 5 L0 10 z" fill="#FFD86B"/></marker></defs>')
+    sv = '<svg class="diag" width="1600" height="1000">' + defs
+    sv += _vignette(40, 96, '① 手放在腿上', 0, 62, -60, '不出现：不在视野中间（> 40°）', False, r=135)
+    sv += _vignette(370, 96, '② 抬起来，正面朝外', 22, 26, -25, '不出现：正面没对着眼（> 35°）', False)
+    sv += _vignette(700, 96, '③ 抬起来，正面转向自己', 22, 26, 196, '等 250 ms → 淡入 150 ms', True)
+    # timeline: 0..3200 ms
+    X0, K = 190, .26
+    X = lambda ms: X0 + ms * K
+    yA, yB = 520, 596
+    sv += (f'<text x="40" y="{yA + 20}" fill="#ECECEE" font-size="17">抬手条件</text>'
+           f'<text x="40" y="{yB + 30}" fill="#ECECEE" font-size="17">调色板</text>'
+           f'<line x1="{X0}" y1="{yB + 52}" x2="{X(3200):.0f}" y2="{yB + 52}" stroke="#55585f" stroke-width="1.5"/>')
+    for a, b in ((300, 1500), (1700, 2250)):
+        sv += f'<rect x="{X(a):.0f}" y="{yA}" width="{(b - a) * K:.0f}" height="28" rx="5" fill="#8FE3B0" fill-opacity=".55"/>'
+    sv += f'<rect x="{X(1500):.0f}" y="{yA}" width="{200 * K:.0f}" height="28" rx="5" fill="none" stroke="#EE8577" stroke-width="2" stroke-dasharray="4 3"/>'
+    # opacity curve, 0 at yB+52, 1 at yB
+    pts = [(0, 0), (550, 0), (700, 1), (2650, 1), (2900, 0), (3200, 0)]
+    path = ' '.join(f'{"M" if i == 0 else "L"}{X(ms):.0f} {yB + 52 - v * 52:.0f}' for i, (ms, v) in enumerate(pts))
+    sv += f'<path d="{path} L{X(3200):.0f} {yB + 52} L{X0} {yB + 52} Z" fill="#ECECEE" fill-opacity=".18"/><path d="{path}" fill="none" stroke="#ECECEE" stroke-width="2.5"/>'
+    for ms in (300, 550, 700, 2250, 2650, 2900):
+        sv += f'<line x1="{X(ms):.0f}" y1="{yA - 6}" x2="{X(ms):.0f}" y2="{yB + 60}" stroke="#7FD7FF" stroke-opacity=".5" stroke-dasharray="3 4"/>'
+    sv += '</svg>'
+    h = sv
+    h += (mz(X(300) - 4, yB + 70, '等 250')
+          + mz(X(700) - 50, yB + 98, '淡入 150')
+          + mz(X(1500) - 30, yA - 34, '只掉出 200 ms（< 400）：不消失')
+          + mz(X(2250) + 4, yB + 70, '等 400')
+          + mz(X(2650) + 8, yB + 98, '淡出 250'))
+    # the other ways to see it
+    ways = [('≡ 短按', '手上看得到：就地钉住。钉住时：飞回手上。手放在腿上：钉在面前打开'),
+            ('≡ 长按 0.8 s', '「抬手显示」关 / 开。提示「抬手显示 已关 · 长按 ≡ 打开」，和设置同一个开关'),
+            ('控制条「调整」', '钉在面前（视线下方 20°、0.5 m）。出提示「下次抬起左手就能看到」，最多 3 次'),
+            ('B', '钉住的回到手上；手上的这次先收起，手放下 1 s 再抬才出现')]
+    for i, (t, n) in enumerate(ways):
+        h += f'<div class="cap" style="left:{40 + i * 250}px;top:756px;width:232px"><b>{t}</b><br>{n}</div>'
+    card = ('<h3>抬手就看到</h3>'
+            '<p>调色板一直挂在左手上，没有「打开」这一步。下面几条同时满足 <b>250 ms</b> 就出现；出现后任何一条越过「消失」持续 <b>400 ms</b> 才淡出。</p>'
+            '<table class="num"><tr><th></th><th>出现</th><th>消失</th></tr>'
+            '<tr><td>头前方 → 面板</td><td>≤ 30°</td><td>&gt; 40°</td></tr>'
+            '<tr><td>法线 → 眼</td><td>≤ 35°</td><td>&gt; 50°</td></tr>'
+            '<tr><td>眼到面板</td><td>20–60 cm</td><td>&lt; 15 / &gt; 70 cm</td></tr>'
+            '<tr><td>托着的手</td><td>&lt; 0.35 m/s · 90°/s</td><td>不看</td></tr>'
+            '<tr><td>头</td><td>&lt; 60°/s</td><td>不看</td></tr>'
+            '<tr><td>淡入 / 淡出</td><td>150 ms</td><td>250 ms</td></tr></table>'
+            '<h4>不出现（只拦出现，不收起已经出现的）</h4>'
+            '<p>另一只手的扳机或握把按着（调整屏幕、拖弹幕区、拖画面、拖进度条），以及松开后 500 ms；开始播放、重新居中后 1 s；系统菜单；B 收起后手要先放下 1 s。</p>'
+            '<h4>正在改的时候</h4>'
+            '<p>射线在面板上，或 1.5 s 内改过值：消失前等 1 s。扳机按在面板上拖滑杆：松开前不消失。法线用握把姿态算，不含朝眼睛的 20° 修正。</p>')
+    h += f'<div class="spec sm" style="left:1060px;top:96px;width:510px">{card}</div>'
+    return h
+
+
+def st_near():
+    up = 560
+    h = (f'<div class="screen" style="top:{221 - up}px">{scene("harbor")}</div>'
+         f'<div class="subt" style="top:{716 - up}px">雾再大，灯也得亮着。</div>')
+    h += controller_svg(560, 905, rot=-12, scale=1.0)
+    tf = 'perspective(1600px) rotateX(24deg) rotateY(10deg) rotateZ(4deg) scale(.5)'
+    # 4 cm snap band around the panel (205 texel), drawn in the palette's own plane
+    h += (f'<div class="palw" style="left:318px;top:440px;transform:{tf}">'
+          '<div style="position:absolute;left:-205px;top:-205px;width:1434px;height:1178px;border:6px dashed #7FD7FF;border-radius:150px;opacity:.75"></div></div>')
+    cur = ('<div style="position:absolute;left:676px;top:528px;width:31px;height:31px;margin:-16px 0 0 -16px;border-radius:50%;'
+           'background:#fff;box-shadow:0 0 0 4px rgba(10,10,12,.85)"></div>')
+    h += pal('3D', page_3d(hov=2), 318, 440, tf=tf, extra=cur)
+    # right controller close by, with the short near ray (half width, fading to 10 %)
+    h += controller_svg(985, 790, rot=28, scale=1.0, side='r')
+    h += ('<svg class="diag" width="1600" height="1000" style="z-index:9"><defs><linearGradient id="nr" gradientUnits="userSpaceOnUse" '
+          f'x1="933" y1="722" x2="{NEAR_CUR[0]}" y2="{NEAR_CUR[1]}"><stop offset="0" stop-color="#fff" stop-opacity=".75"/>'
+          '<stop offset="1" stop-color="#fff" stop-opacity=".10"/></linearGradient></defs>'
+          f'<path d="M931 725 L{NEAR_CUR[0]} {NEAR_CUR[1] - 1} L{NEAR_CUR[0]} {NEAR_CUR[1] + 1} L935 719 Z" fill="url(#nr)"/></svg>')
+    h += (mz(860, 300, '近射线：射线手离面板 ≤ 30 cm 进入，> 38 cm 退出')
+          + mz(860, 330, '只画手柄到面板这一段，宽度减半；光标 0.6 cm 白点，贴在面板上')
+          + mz(860, 360, '光标在面板坐标里算，再做 1€ 滤波：托着的手抖，面板和光标一起抖')
+          + mz(860, 390, '竖直吸到这一行的中线；扳机按下用 60 ms 前的位置判定')
+          + mz(860, 420, '虚线 = 面板外 4 cm：射线落在这里，光标停在边上，扳机不会落到画面上')
+          + mz(860, 470, '摇杆照旧：右摇杆左右改这一行，按下复位；左摇杆切标签、翻页')
+          + mz(860, 500, '振动只给射线手：落到面板 5 ms · 换行 5 ms · 点击 15 ms')
+          + mz(840, 640, '两只手柄 20–40 cm')
+          + mz(330, 244, '目标尺寸不变：行 2.81 cm，最小 2.5 cm；从 30 cm 外看约 4.8°'))
+    card = ('<h3>为什么不做戳</h3>'
+            '<p>戳要让两只手柄靠到 10 cm 以内。PICO 4 靠头显摄像头看手柄环上的红外灯定位，两只环这么近会互相挡住，只剩 IMU，位置漂几厘米再跳回来，正好在「按下」那一刻。'
+            '空中也没有东西可碰，按多深算点击只能靠立体视觉。</p>'
+            '<p>近射线让两只手柄保持 20 cm 以上，仍可能挡住：托着的手柄丢追踪时，面板冻在最后的姿态 300 ms。测试版留开关试戳（§8 #43）。手势追踪下用食指戳。</p>')
+    h += f'<div class="spec sm" style="left:1080px;top:560px;width:490px">{card}</div>'
+    return h
+
+
 STATES = [
     ('p3d', '3D 页', '调色板的 3D 页，贴图 1024 × 768 按 0.75 显示。射线停在「漂浮感」上：这一行提亮，数值两边出现 ‹ ›，右手摇杆左右改值。'),
     ('pscreen', '屏幕页', '屏幕页：大小和距离是连续值，经过档位有吸附和振动。曲度从开关变成 0–100% 的连续值。'),
@@ -836,7 +965,9 @@ STATES = [
     ('pdm2', '弹幕 2', '弹幕第二页：字号、速度、屏蔽（多选，划线 = 不显示）。第 4 行返回。'),
     ('psub', '字幕音轨', '字幕和音轨合成一页。字幕的深度不单独设，贴着画面，不跟漂浮感。'),
     ('special', '特殊情况', '没有弹幕、曲度不能用、图形字幕、手势追踪：都在原位置变灰或换内容并写原因，不让标签和行跳位置。'),
+    ('raise', '抬手', '调色板一直挂在左手上：抬起来、正面转向自己 250 ms 就出现，放下或转开 400 ms 后淡出。≡、「调整」、B 是另外几条路。'),
     ('hand', '手上', '低头看左手：调色板挂在握把上方，面向眼睛，右手射线操作。这时画面在视野上沿，看不到弹幕。'),
+    ('near', '近处', '两只手离得近：射线变短，光标贴在面板上，外面 4 cm 一圈吸边。不做戳，两只手柄靠太近会挡住追踪。'),
     ('mount', '挂载', '侧视：调色板相对左手握把的位置和角度。数值都要在头显上调。'),
     ('pinned', '钉住', '钉住的调色板留在空中。和字幕重叠时字幕往上让；弹幕从它后面经过，不用让。'),
     ('bar', '弹幕开关', '控制条上的「弹」：一键开关，B 站用户的习惯。只在片源支持弹幕时出现。'),
@@ -851,6 +982,7 @@ STATES = [
 
 LAYERS = {
     'hand': '10 / 16：调暗 1 · 画面 2 · 弹幕 2 · 字幕 1 · 调色板 1 · 射线 2 · 手柄 1',
+    'near': '10 / 16：调暗 1 · 画面 2 · 弹幕 2 · 字幕 1 · 调色板 1 · 射线 2（近射线 + 光标）· 手柄 1',
     'pinned': '10 / 16：调暗 1 · 画面 2 · 弹幕 2 · 字幕 1 · 调色板 1 · 射线 2 · 手柄 1',
     'bar': '10 / 16：调暗 1 · 画面 2 · 弹幕 2 · 字幕 1 · 控制条 1 · 射线 2 · 手柄 1',
     'dmflat': '6 / 16：调暗 1 · 画面 2 · 弹幕 2（左右眼各一）· 字幕 1',
@@ -864,7 +996,9 @@ def palette_page():
     for k in ('p3d', 'pscreen', 'pdm', 'pdm2', 'psub'):
         S[k] = st_palette_tab(k)
     S['special'] = st_special()
+    S['raise'] = st_raise()
     S['hand'] = st_hand()
+    S['near'] = st_near()
     S['mount'] = st_mount()
     S['pinned'] = st_pinned()
     S['bar'] = st_bar()
