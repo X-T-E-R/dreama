@@ -204,7 +204,7 @@ int64_t depthAlignStepRamp(DepthAlignRing* r, int64_t nowNs) {
 
 void depthAlignInit(DepthAlignRing* r) {
     memset(r, 0, sizeof(*r));
-    r->settingEnabled = 1;
+    r->settingEnabled = 0;
     r->debugOverride = -1;
     r->contentFps = 30.0f;
     r->playbackSpeed = 1.0f;

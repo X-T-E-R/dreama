@@ -295,7 +295,7 @@ public class PreferenceConfiguration {
     // Maps a second, what a cadence of 3 gave a 60 fps stream. Gen 1 headsets
     // are seeded GEN1_DEPTH_RATE instead.
     static final int DEFAULT_VR_DEPTH_RATE = XrShared.DEPTH_RATE_DEFAULT;
-    public static final boolean DEFAULT_VR_DEPTH_ALIGNED = true;
+    public static final boolean DEFAULT_VR_DEPTH_ALIGNED = false;
     // Neither of these is in the 2d settings. Measured on device, neither is
     // perceptible at a comfortable separation, so they would be sliders that
     // do nothing. Convergence is on the in headset panel instead, where it sits

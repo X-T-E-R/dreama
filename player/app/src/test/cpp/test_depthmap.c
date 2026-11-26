@@ -860,14 +860,15 @@ static void testCropHysteresis(void) {
     CHECK_NEAR(s.rect.h, (288.0f - 70.0f) / 288.0f, 1e-6);
 
     // Hysteresis around threshold: bar noise at 9/255 (~0.035, between 0.03 enter
-    // and 0.045 hold) must NOT trigger fast 2-sample shrink (< 1.0 s), and readings
-    // oscillating across the 0.03 threshold (7/255 <-> 9/255) over > 2 s must never toggle!
+    // and 0.045 hold) must NOT toggle or drop the adopted crop for the full 10 samples
+    // (1.125 s > 1.0 s), and oscillating across 7/255 <-> 9/255 must never toggle!
     makeBarFrame(rgba, w, h, 0, 0, 35, 35, 9, 160, 130, 100);
     DepthBarSample midThresh;
     depthBarMeasureFine(rgba, w, h, s.applied, &midThresh);
     CHECK(midThresh.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
     CHECK(midThresh.holdBars[DEPTH_CROP_EDGE_BOTTOM] >= 35);
-    for (int i = 0; i < 7; i++) {
+    CHECK(midThresh.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 35);
+    for (int i = 0; i < 10; i++) {
         CHECK(depthCropStepFine(&s, &midThresh, t0 + 2000000000LL + i * 125000000LL) == 0);
     }
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
@@ -878,7 +879,7 @@ static void testCropHysteresis(void) {
     CHECK(lowThresh.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 35);
     for (int i = 0; i < 18; i++) {
         const DepthBarSample* osc = (i % 2 == 0) ? &lowThresh : &midThresh;
-        CHECK(depthCropStepFine(&s, osc, t0 + 3000000000LL + i * 125000000LL) == 0);
+        CHECK(depthCropStepFine(&s, osc, t0 + 3500000000LL + i * 125000000LL) == 0);
     }
     CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 35);
     CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 35);
@@ -1000,10 +1001,88 @@ static void testCropSubtitlesLogosAspectAndDarkFilms(void) {
         CHECK(s.applied[DEPTH_CROP_EDGE_TOP] == 37);
     }
 
-    // W1 slow release: 37-row crop adopted, then picture opens up to full-frame with
-    // rows 0..36 at 9/255 (hold=37 because row 36 < 0.045) and bright objects at rows 5..15
-    // (enter=0): slow release cross-fades cleanly back to full frame within ~1.5 s!
+    // X1 hold case 1: dark sky at 15/255 adjacent to the top bar for 3 s (active picture
+    // stays bright below so nonDark == 1; boundary step at top fails so enterBars == 0):
+    // MUST hold 37/37 with ZERO release!
     t += 2000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    for (int y = h - 90; y < h - 37; y++) {
+        for (int x = 0; x < w; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 15; p[1] = 15; p[2] = 15;
+        }
+    }
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 0);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_TOP] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    for (int i = 0; i <= 24; i++) {
+        CHECK(depthCropStepFine(&s, &sample, t + i * 125000000LL) == 0);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37 && s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+
+    // X1 hold case 2: near-black night sky at 6/255 adjacent to the top bar for 3 s:
+    // MUST hold 37/37 with ZERO release!
+    t += 4000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    for (int y = h - 90; y < h - 37; y++) {
+        for (int x = 0; x < w; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 6; p[1] = 6; p[2] = 6;
+        }
+    }
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_TOP] == 0);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_TOP] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    for (int i = 0; i <= 24; i++) {
+        CHECK(depthCropStepFine(&s, &sample, t + i * 125000000LL) == 0);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37 && s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+
+    // X1 hold case 3: opaque subtitle box 80% wide on rows 4..31 of the bottom bar
+    // shown continuously for > 1 s (2.0 s): bottom darkFrac < 0.60, but rows 0..3 & 32..36
+    // are black and top bar is still pure black -> MUST hold 37/37!
+    t += 4000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    for (int y = 4; y <= 31; y++) {
+        for (int x = 51; x < 461; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 240; p[1] = 240; p[2] = 240;
+        }
+    }
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_TOP] == 37);
+    for (int i = 0; i <= 16; i++) {
+        CHECK(depthCropStepFine(&s, &sample, t + i * 125000000LL) == 0);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37 && s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+
+    // X1 hold case 4: bar black level drifting to a steady 9/255 for > 1 s (2.0 s):
+    // uniform hold-black bar with zero bright content -> MUST hold 37/37!
+    t += 3000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 9, 150, 140, 120);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.nonDark == 1);
+    CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_TOP] == 37);
+    for (int i = 0; i <= 16; i++) {
+        CHECK(depthCropStepFine(&s, &sample, t + i * 125000000LL) == 0);
+    }
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37 && s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+
+    // X1/W1 release case: 37-row crop adopted, then full-frame picture with rows 0..36
+    // at 9/255 (hold=37 because row 36 < 0.045) and bright objects on rows 5..15
+    // (enterDark=0 & >=2% bright pixels > 0.045 -> barAreaBars=0): slow release
+    // cross-fades cleanly back to full frame within ~1.5 s!
+    t += 3000000000LL;
     makeBarFrame(rgba, w, h, 0, 0, 37, 37, 9, 150, 140, 120);
     for (int y = 5; y <= 15; y++) {
         for (int x = 40; x < 200; x++) {
@@ -1019,6 +1098,7 @@ static void testCropSubtitlesLogosAspectAndDarkFilms(void) {
     CHECK(sample.nonDark == 1);
     CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
     CHECK(sample.enterBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
     int slowReleased = 0;
     int64_t releaseNs = 0;
     for (int i = 0; i <= 10; i++) {
@@ -1044,8 +1124,33 @@ static void testCropSubtitlesLogosAspectAndDarkFilms(void) {
     CHECK(depthCropEqual(s.rect, depthCropFull()));
     CHECK((releaseNs + DEPTH_CROP_FADE_NS - t) <= 1500000000LL);
 
-    // Re-adopt 37-row crop to test fast 2-sample aspect shrink right after
+    // Re-adopt 37-row crop and also verify outermost-edge bright release (rows 0..2 bright
+    // while rows 3..36 stay black -> hold=37, outerHoldDark < 0.50 -> releases within 1.5 s)
     t += 4000000000LL;
+    makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(depthCropStepFine(&s, &sample, t) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t + DEPTH_CROP_CONFIRM_NS) == 1);
+    depthCropTickFade(&s, t + DEPTH_CROP_CONFIRM_NS + DEPTH_CROP_FADE_NS);
+    CHECK(s.applied[DEPTH_CROP_EDGE_BOTTOM] == 37 && s.applied[DEPTH_CROP_EDGE_TOP] == 37);
+
+    t += 2000000000LL;
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < w; x++) {
+            unsigned char* p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = 180; p[1] = 170; p[2] = 160;
+        }
+    }
+    depthBarMeasureFine(rgba, w, h, s.applied, &sample);
+    CHECK(sample.holdBars[DEPTH_CROP_EDGE_BOTTOM] == 37);
+    CHECK(sample.barAreaBars[DEPTH_CROP_EDGE_BOTTOM] == 0);
+    CHECK(depthCropStepFine(&s, &sample, t) == 0);
+    CHECK(depthCropStepFine(&s, &sample, t + DEPTH_CROP_CONFIRM_NS) == 1);
+    depthCropTickFade(&s, t + DEPTH_CROP_CONFIRM_NS + DEPTH_CROP_FADE_NS);
+    CHECK(depthCropEqual(s.rect, depthCropFull()));
+
+    // Re-adopt 37-row crop to test fast 2-sample aspect shrink right after
+    t += 3000000000LL;
     makeBarFrame(rgba, w, h, 0, 0, 37, 37, 1, 150, 140, 120);
     depthBarMeasureFine(rgba, w, h, s.applied, &sample);
     CHECK(depthCropStepFine(&s, &sample, t) == 0);

@@ -207,9 +207,8 @@ void depthResetsDrop(DepthResets* r, int pair);
 // to 20% failed samples), with ~200 ms smooth transition and EMA remapping (no
 // hard reset). Picture content expanding across an adopted boundary shrinks it
 // quickly (within 2 samples) using a Schmitt hysteresis band [0.03, 0.045], and
-// if strict enterBars (which tolerates subtitles/logos) stays smaller than the
-// applied crop across >= 1.0 s of non-dark frames, a slow release cross-fades
-// down to the window's minimum.
+// if the adopted bar region itself stops qualifying as a bar across >= 1.0 s of
+// non-dark frames, a slow release cross-fades down to the window's minimum.
 #define DEPTH_CROP_EDGE_LEFT 0
 #define DEPTH_CROP_EDGE_RIGHT 1
 #define DEPTH_CROP_EDGE_BOTTOM 2
@@ -228,6 +227,10 @@ void depthResetsDrop(DepthResets* r, int pair);
 // edge, each row still has >= 25% black margin, and >= 60% of the bar region is black.
 #define DEPTH_BAR_ROW_DARK_MIN 0.25f
 #define DEPTH_BAR_REGION_DARK_MIN 0.60f
+// Elevated non-black bar region (enterDarkFrac[0] < 0.50 & enterDarkMean < 0.60)
+// triggers slow release only when >= 2% of its pixels exceed DEPTH_BAR_HOLD_MAX
+// (holdDarkMean < 0.98), separating dark-margin picture objects from uniform 9/255 drift.
+#define DEPTH_BAR_ELEVATED_HOLD_MAX 0.98f
 
 #define DEPTH_CROP_CONFIRM_NS 1000000000LL
 #define DEPTH_CROP_FAIL_MAX_PCT 20
@@ -245,6 +248,9 @@ typedef struct {
 typedef struct {
     int enterBars[DEPTH_CROP_EDGES];
     int holdBars[DEPTH_CROP_EDGES];
+    // Per-edge release target evaluated strictly on the adopted bar area [0..applied-1]
+    // (independent of active-picture boundary contrast); equals applied[e] while valid.
+    int barAreaBars[DEPTH_CROP_EDGES];
     float frameMeanLuma;
     int nonDark;
     int gridW;
@@ -266,9 +272,9 @@ typedef struct {
     // Fast shrink: tracks picture content expanding across an adopted edge (2 samples).
     int shrinkStreak;
     int shrinkMin[DEPTH_CROP_EDGES];
-    // Slow release: if strict enterBars (which tolerates subtitles/logos) stays
-    // smaller than applied across >= 1.0 s of non-dark frames, cross-fade down to
-    // the window's minimum so real aspect openings with dark inner rows never stick.
+    // Slow release: if the adopted bar region itself is no longer a bar across
+    // >= 1.0 s of non-dark frames (barAreaBars < applied), cross-fade down to
+    // the window's minimum without reacting to dark scenes or boundary sky.
     int releaseActive;
     int releaseMin[DEPTH_CROP_EDGES];
     int releaseSamples;

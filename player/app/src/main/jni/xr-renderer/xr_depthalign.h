@@ -95,7 +95,7 @@ typedef struct {
 typedef struct {
     // Configuration / eligibility
     int eligible;         // 1 only for local / WebDAV / DLNA / plugin VOD (never PC/AirPlay)
-    int settingEnabled;   // user setting "深度逐帧对齐" (default 1)
+    int settingEnabled;   // user setting "深度逐帧对齐" (default 0)
     int debugOverride;    // -1 unset, 0 force off, 1 force on (debug.dreama.depth.aligned)
     int isLive;           // 1 if live stream -> forces aligned off
     int stereoActive;     // 1 when AI 3D depth model warp is active

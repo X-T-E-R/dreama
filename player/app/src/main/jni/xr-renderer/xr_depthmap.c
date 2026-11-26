@@ -382,13 +382,16 @@ static int barMaxThickness(int dim) {
 
 static void evalRowStats(const unsigned char* rgba, int w, int y,
                          float* outMax, float* outMean, float* outVar,
-                         float* outDarkFrac) {
+                         float* outDarkFrac, float* outHoldDarkFrac) {
     const unsigned char* row = rgba + (size_t)y * (size_t)w * 4u;
     const float inv255 = 1.0f / 255.0f;
-    // Pixel counts as near-black if max(r,g,b)/255 < DEPTH_BAR_ENTER_MAX (0.03 -> byte <= 7)
+    // Pixel counts as enter-black if max(r,g,b)/255 < DEPTH_BAR_ENTER_MAX (0.03 -> byte <= 7),
+    // and hold-black if max(r,g,b)/255 < DEPTH_BAR_HOLD_MAX (0.045 -> byte <= 11).
     const int darkByteLimit = (int)floorf(DEPTH_BAR_ENTER_MAX * 255.0f);
+    const int holdDarkByteLimit = (int)floorf(DEPTH_BAR_HOLD_MAX * 255.0f);
     int maxByte = 0;
     int darkCount = 0;
+    int holdDarkCount = 0;
     double sum = 0.0;
     double sumSq = 0.0;
     for (int x = 0; x < w; x++) {
@@ -397,6 +400,7 @@ static void evalRowStats(const unsigned char* rgba, int w, int y,
         if (p[2] > m) m = p[2];
         if (m > maxByte) maxByte = m;
         if (m <= darkByteLimit) darkCount++;
+        if (m <= holdDarkByteLimit) holdDarkCount++;
         double v = (double)m * (double)inv255;
         sum += v;
         sumSq += v * v;
@@ -408,15 +412,18 @@ static void evalRowStats(const unsigned char* rgba, int w, int y,
     *outMean = (float)mean;
     *outVar = (float)var;
     *outDarkFrac = w > 0 ? (float)darkCount / (float)w : 0.0f;
+    *outHoldDarkFrac = w > 0 ? (float)holdDarkCount / (float)w : 0.0f;
 }
 
 static void evalColStats(const unsigned char* rgba, int w, int y0, int y1, int x,
                          float* outMax, float* outMean, float* outVar,
-                         float* outDarkFrac) {
+                         float* outDarkFrac, float* outHoldDarkFrac) {
     const float inv255 = 1.0f / 255.0f;
     const int darkByteLimit = (int)floorf(DEPTH_BAR_ENTER_MAX * 255.0f);
+    const int holdDarkByteLimit = (int)floorf(DEPTH_BAR_HOLD_MAX * 255.0f);
     int maxByte = 0;
     int darkCount = 0;
+    int holdDarkCount = 0;
     double sum = 0.0;
     double sumSq = 0.0;
     int count = y1 - y0;
@@ -426,6 +433,7 @@ static void evalColStats(const unsigned char* rgba, int w, int y0, int y1, int x
         if (p[2] > m) m = p[2];
         if (m > maxByte) maxByte = m;
         if (m <= darkByteLimit) darkCount++;
+        if (m <= holdDarkByteLimit) holdDarkCount++;
         double v = (double)m * (double)inv255;
         sum += v;
         sumSq += v * v;
@@ -437,6 +445,7 @@ static void evalColStats(const unsigned char* rgba, int w, int y0, int y1, int x
     *outMean = (float)mean;
     *outVar = (float)var;
     *outDarkFrac = count > 0 ? (float)darkCount / (float)count : 0.0f;
+    *outHoldDarkFrac = count > 0 ? (float)holdDarkCount / (float)count : 0.0f;
 }
 
 // Measures candidate bar thickness from the picture edge outward, tolerating
@@ -575,6 +584,77 @@ static float regionMeanLuma(const unsigned char* rgba, int w, int h,
     return count > 0 ? (float)(sum / (double)count) : 0.0f;
 }
 
+// Evaluates whether an adopted symmetric bar pair (edgeA, edgeB) still qualifies
+// as a bar strictly inside the adopted bar region [0..applied-1], completely
+// independent of the boundary contrast into the active picture.
+// Releases the axis (sets barAreaBars < applied) ONLY when:
+//   (1) an adopted edge's outermost line is not hold-black (holdDarkFrac[0] < 0.50), OR
+//   (2) ALL adopted edges on the axis drop below 0.60 hold-dark fraction (requiring
+//       both bars of a symmetric pair prevents an opaque 80%-wide bottom subtitle box
+//       or corner logo in one bar from releasing while the opposite bar stays black), OR
+//   (3) an adopted edge is no longer strict-black (enterDarkFrac[0] < 0.50 &&
+//       enterDarkMean < 0.60) AND contains >= 2% bright pixels > DEPTH_BAR_HOLD_MAX
+//       (holdDarkMean < 0.98), separating dark-margin full-frame scenes with bright
+//       objects from a uniform drifted 9/255 bar (whose holdDarkMean == 1.00).
+static void evalAdoptedBarAxis(int appA, int enterA, int maxA,
+                               const float* enterDarkA, const float* holdDarkA,
+                               int appB, int enterB, int maxB,
+                               const float* enterDarkB, const float* holdDarkB,
+                               int* outBarAreaA, int* outBarAreaB) {
+    *outBarAreaA = appA;
+    *outBarAreaB = appB;
+    int hasA = appA > 0;
+    int hasB = appB > 0;
+    if (!hasA && !hasB) {
+        return;
+    }
+    int outerBroken = 0;
+    int elevatedBright = 0;
+    int belowHoldA = 1;
+    int belowHoldB = 1;
+    if (hasA) {
+        int a = appA <= maxA ? appA : maxA;
+        double eSum = 0.0, hSum = 0.0;
+        for (int k = 0; k < a; k++) {
+            eSum += (double)enterDarkA[k];
+            hSum += (double)holdDarkA[k];
+        }
+        float eMean = a > 0 ? (float)(eSum / (double)a) : 1.0f;
+        float hMean = a > 0 ? (float)(hSum / (double)a) : 1.0f;
+        if (a > 0 && holdDarkA[0] < 0.50f) {
+            outerBroken = 1;
+        }
+        if (a > 0 && enterDarkA[0] < 0.50f && eMean < DEPTH_BAR_REGION_DARK_MIN
+                && hMean < DEPTH_BAR_ELEVATED_HOLD_MAX) {
+            elevatedBright = 1;
+        }
+        belowHoldA = (hMean < DEPTH_BAR_REGION_DARK_MIN) ? 1 : 0;
+    }
+    if (hasB) {
+        int b = appB <= maxB ? appB : maxB;
+        double eSum = 0.0, hSum = 0.0;
+        for (int k = 0; k < b; k++) {
+            eSum += (double)enterDarkB[k];
+            hSum += (double)holdDarkB[k];
+        }
+        float eMean = b > 0 ? (float)(eSum / (double)b) : 1.0f;
+        float hMean = b > 0 ? (float)(hSum / (double)b) : 1.0f;
+        if (b > 0 && holdDarkB[0] < 0.50f) {
+            outerBroken = 1;
+        }
+        if (b > 0 && enterDarkB[0] < 0.50f && eMean < DEPTH_BAR_REGION_DARK_MIN
+                && hMean < DEPTH_BAR_ELEVATED_HOLD_MAX) {
+            elevatedBright = 1;
+        }
+        belowHoldB = (hMean < DEPTH_BAR_REGION_DARK_MIN) ? 1 : 0;
+    }
+    int allAdoptedBelowHold = (!hasA || belowHoldA) && (!hasB || belowHoldB);
+    if (outerBroken || allAdoptedBelowHold || elevatedBright) {
+        if (hasA) *outBarAreaA = enterA < appA ? enterA : 0;
+        if (hasB) *outBarAreaB = enterB < appB ? enterB : 0;
+    }
+}
+
 void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
                          const int applied[DEPTH_CROP_EDGES], DepthBarSample* out) {
     memset(out, 0, sizeof(*out));
@@ -599,32 +679,37 @@ void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
     if (maxX < 0) maxX = 0;
 
     float meanCh[BAR_SCAN_MAX];
-    float darkFrac[BAR_SCAN_MAX];
+    float enterDarkA[BAR_SCAN_MAX];
+    float holdDarkA[BAR_SCAN_MAX];
+    float enterDarkB[BAR_SCAN_MAX];
+    float holdDarkB[BAR_SCAN_MAX];
     unsigned char isEnter[BAR_SCAN_MAX];
     unsigned char isHold[BAR_SCAN_MAX];
 
     // 1) Bottom edge (y = 0 .. maxY + stripY - 1)
     for (int k = 0; k < maxY + stripY; k++) {
-        float mx, mn, vr, df;
-        evalRowStats(rgba, w, k, &mx, &mn, &vr, &df);
+        float mx, mn, vr, df, hdf;
+        evalRowStats(rgba, w, k, &mx, &mn, &vr, &df, &hdf);
         meanCh[k] = mn;
-        darkFrac[k] = df;
+        enterDarkA[k] = df;
+        holdDarkA[k] = hdf;
         isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
         isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
     }
-    int botEnter = measureEnterBarEdge(maxY, stripY, meanCh, darkFrac, isEnter);
+    int botEnter = measureEnterBarEdge(maxY, stripY, meanCh, enterDarkA, isEnter);
     int botHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_BOTTOM], maxY, isHold);
 
     // 2) Top edge (y = h - 1 - k)
     for (int k = 0; k < maxY + stripY; k++) {
-        float mx, mn, vr, df;
-        evalRowStats(rgba, w, h - 1 - k, &mx, &mn, &vr, &df);
+        float mx, mn, vr, df, hdf;
+        evalRowStats(rgba, w, h - 1 - k, &mx, &mn, &vr, &df, &hdf);
         meanCh[k] = mn;
-        darkFrac[k] = df;
+        enterDarkB[k] = df;
+        holdDarkB[k] = hdf;
         isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
         isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
     }
-    int topEnter = measureEnterBarEdge(maxY, stripY, meanCh, darkFrac, isEnter);
+    int topEnter = measureEnterBarEdge(maxY, stripY, meanCh, enterDarkB, isEnter);
     int topHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_TOP], maxY, isHold);
 
     // Symmetry gate for letterbox adoption (both bars already tolerate internal
@@ -634,6 +719,11 @@ void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
         botEnter = 0;
         topEnter = 0;
     }
+    int botArea = app[DEPTH_CROP_EDGE_BOTTOM];
+    int topArea = app[DEPTH_CROP_EDGE_TOP];
+    evalAdoptedBarAxis(app[DEPTH_CROP_EDGE_BOTTOM], botEnter, maxY, enterDarkA, holdDarkA,
+                       app[DEPTH_CROP_EDGE_TOP], topEnter, maxY, enterDarkB, holdDarkB,
+                       &botArea, &topArea);
 
     // Active vertical slice for pillarbox scan so letterbox bars don't dilute column stats.
     int colY0 = botEnter > app[DEPTH_CROP_EDGE_BOTTOM] ? botEnter : app[DEPTH_CROP_EDGE_BOTTOM];
@@ -646,26 +736,28 @@ void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
 
     // 3) Left edge (x = 0 .. maxX + stripX - 1)
     for (int k = 0; k < maxX + stripX; k++) {
-        float mx, mn, vr, df;
-        evalColStats(rgba, w, colY0, colY1, k, &mx, &mn, &vr, &df);
+        float mx, mn, vr, df, hdf;
+        evalColStats(rgba, w, colY0, colY1, k, &mx, &mn, &vr, &df, &hdf);
         meanCh[k] = mn;
-        darkFrac[k] = df;
+        enterDarkA[k] = df;
+        holdDarkA[k] = hdf;
         isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
         isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
     }
-    int leftEnter = measureEnterBarEdge(maxX, stripX, meanCh, darkFrac, isEnter);
+    int leftEnter = measureEnterBarEdge(maxX, stripX, meanCh, enterDarkA, isEnter);
     int leftHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_LEFT], maxX, isHold);
 
     // 4) Right edge (x = w - 1 - k)
     for (int k = 0; k < maxX + stripX; k++) {
-        float mx, mn, vr, df;
-        evalColStats(rgba, w, colY0, colY1, w - 1 - k, &mx, &mn, &vr, &df);
+        float mx, mn, vr, df, hdf;
+        evalColStats(rgba, w, colY0, colY1, w - 1 - k, &mx, &mn, &vr, &df, &hdf);
         meanCh[k] = mn;
-        darkFrac[k] = df;
+        enterDarkB[k] = df;
+        holdDarkB[k] = hdf;
         isEnter[k] = (mx < DEPTH_BAR_ENTER_MAX && vr < DEPTH_BAR_ENTER_VAR) ? 1 : 0;
         isHold[k] = (mx < DEPTH_BAR_HOLD_MAX && vr < DEPTH_BAR_HOLD_VAR) ? 1 : 0;
     }
-    int rightEnter = measureEnterBarEdge(maxX, stripX, meanCh, darkFrac, isEnter);
+    int rightEnter = measureEnterBarEdge(maxX, stripX, meanCh, enterDarkB, isEnter);
     int rightHold = measureHoldBarEdge(app[DEPTH_CROP_EDGE_RIGHT], maxX, isHold);
 
     int symX = barSymmetryTol(w);
@@ -673,6 +765,11 @@ void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
         leftEnter = 0;
         rightEnter = 0;
     }
+    int leftArea = app[DEPTH_CROP_EDGE_LEFT];
+    int rightArea = app[DEPTH_CROP_EDGE_RIGHT];
+    evalAdoptedBarAxis(app[DEPTH_CROP_EDGE_LEFT], leftEnter, maxX, enterDarkA, holdDarkA,
+                       app[DEPTH_CROP_EDGE_RIGHT], rightEnter, maxX, enterDarkB, holdDarkB,
+                       &leftArea, &rightArea);
 
     out->enterBars[DEPTH_CROP_EDGE_LEFT] = leftEnter;
     out->enterBars[DEPTH_CROP_EDGE_RIGHT] = rightEnter;
@@ -683,6 +780,11 @@ void depthBarMeasureFine(const unsigned char* rgba, int w, int h,
     out->holdBars[DEPTH_CROP_EDGE_RIGHT] = rightHold;
     out->holdBars[DEPTH_CROP_EDGE_BOTTOM] = botHold;
     out->holdBars[DEPTH_CROP_EDGE_TOP] = topHold;
+
+    out->barAreaBars[DEPTH_CROP_EDGE_LEFT] = leftArea;
+    out->barAreaBars[DEPTH_CROP_EDGE_RIGHT] = rightArea;
+    out->barAreaBars[DEPTH_CROP_EDGE_BOTTOM] = botArea;
+    out->barAreaBars[DEPTH_CROP_EDGE_TOP] = topArea;
 
     // 5) Darkness gate evaluated over the CANDIDATE ACTIVE PICTURE area (excluding
     //    candidate bars so wide 2.39:1 bars do not drag a dark film below 0.08).
@@ -859,16 +961,14 @@ int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t n
     }
     s->shrinkStreak = 0;
 
-    // 1.5) Slow release: if strict enterBars (which tolerates isolated subtitles
-    //      and logos inside bars) stays smaller than the applied crop on non-dark
-    //      samples for an entire >= 1.0 s window, cross-fade down to that window's
-    //      minimum. Prevents getting stuck cropped when the picture opens to a
-    //      taller/wider aspect whose rows adjacent to the old crop edge sit in
-    //      [0.03, 0.045] while real content lives further out.
+    // 1.5) Slow release: based strictly on the adopted bar region itself
+    //      (sample->barAreaBars, independent of boundary contrast into dark skies).
+    //      If the adopted bar area stops qualifying as a bar on non-dark samples for
+    //      an entire >= 1.0 s window, cross-fade down to that window's minimum.
     int anySmaller = 0;
     if (sample->nonDark) {
         for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
-            if (s->applied[e] > 0 && sample->enterBars[e] < s->applied[e]) {
+            if (s->applied[e] > 0 && sample->barAreaBars[e] < s->applied[e]) {
                 anySmaller = 1;
                 break;
             }
@@ -883,15 +983,15 @@ int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t n
         s->releaseStartNs = nowNs;
         s->releaseSamples = 1;
         for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
-            s->releaseMin[e] = sample->enterBars[e] < s->applied[e]
-                    ? sample->enterBars[e] : s->applied[e];
+            s->releaseMin[e] = sample->barAreaBars[e] < s->applied[e]
+                    ? sample->barAreaBars[e] : s->applied[e];
         }
     }
     else {
         s->releaseSamples++;
         for (int e = 0; e < DEPTH_CROP_EDGES; e++) {
-            int v = sample->enterBars[e] < s->applied[e]
-                    ? sample->enterBars[e] : s->applied[e];
+            int v = sample->barAreaBars[e] < s->applied[e]
+                    ? sample->barAreaBars[e] : s->applied[e];
             if (v < s->releaseMin[e]) {
                 s->releaseMin[e] = v;
             }
