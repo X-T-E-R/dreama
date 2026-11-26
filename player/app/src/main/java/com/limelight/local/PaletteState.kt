@@ -561,6 +561,7 @@ class PaletteController(
             requestedOverhangDeg = global.activeDanmakuOverhangDeg(),
             requestedGapDeg = global.activeDanmakuGapDeg(),
             requestedRows = global.activeDanmakuRows(),
+            screenDistM = global.screenDistM,
         )
     }
 
@@ -757,10 +758,10 @@ class PaletteController(
         defaultSourceFormat = format
     }
 
-    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment. */
+    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg, 1.2..12 m). */
     fun syncExternalScreen(fovDeg: Float, distM: Float) {
         global = global.copy(
-            screenFovDeg = ScreenReadout.clampFov(fovDeg),
+            screenFovDeg = ScreenReadout.clampDistFov(fovDeg),
             screenDistM = ScreenReadout.clampDist(distM),
         )
     }
@@ -1930,14 +1931,23 @@ class PaletteController(
     }
 
     private fun stepScreenFov(steps: Int): PaletteActionResult {
-        val cur = global.screenFovDeg.roundToInt()
-        val next = (cur + steps).coerceIn(ScreenReadout.FOV_MIN_DEG.toInt(), ScreenReadout.FOV_MAX_DEG.toInt())
-        if (next == cur) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-        return setScreenFov(next.toFloat(), hitDetent = isFovDetent(next.toFloat()))
+        val cur = global.screenFovDeg
+        val minFov = ScreenReadout.FOV_MIN_DEG
+        val maxFov = ScreenReadout.FOV_MAX_DEG
+        if (steps < 0 && cur <= minFov + 0.05f) {
+            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        }
+        if (steps > 0 && cur >= maxFov - 0.05f) {
+            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        }
+        val rawNext = (cur.roundToInt() + steps).toFloat()
+        val next = if (steps < 0) rawNext.coerceAtLeast(minFov) else rawNext.coerceAtMost(maxFov)
+        if (abs(next - cur) < 0.05f) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        return setScreenFov(next, hitDetent = isFovDetent(next))
     }
 
     private fun setScreenFov(fovDeg: Float, hitDetent: Boolean): PaletteActionResult {
-        val clamped = ScreenReadout.clampFov(fovDeg)
+        val clamped = ScreenReadout.clampDistFov(fovDeg)
         if (abs(clamped - global.screenFovDeg) < 0.05f) return PaletteActionResult()
         global = global.copy(screenFovDeg = clamped)
         return PaletteActionResult(

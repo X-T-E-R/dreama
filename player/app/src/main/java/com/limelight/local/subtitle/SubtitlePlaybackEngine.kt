@@ -225,7 +225,7 @@ class SubtitleTimelineController(
     }
 
     fun updateScreenContext(fovDeg: Float, aspectRatio: Float) {
-        val clampedFov = fovDeg.coerceIn(30.0f, 90.0f)
+        val clampedFov = fovDeg.coerceIn(12.0f, 110.0f)
         if (kotlin.math.abs(clampedFov - screenFovDeg) >= 0.5f) {
             screenFovDeg = clampedFov
             forceRedraw = true

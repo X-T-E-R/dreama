@@ -399,6 +399,38 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
     }
 }
 
+// Part C (C3): Ground reference layer (perspective floor grid + screen-bottom line + contact glow)
+// submitted ONLY in non-room local playback while adjusting (+ 600 ms hold + 250 ms fade),
+// reusing ctx->roomSwapchain and layers->room with alpha blend behind the screen & glow.
+static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (!ctx->localMedia || view->roomOn || !ctx->groundRefOut.visible
+            || !ctx->groundRefRendered || !ctx->roomViewsValid
+            || ctx->roomSwapchain == XR_NULL_HANDLE) {
+        return;
+    }
+    XrCompositionLayerProjection* ground = &layers->room;
+    memset(ground, 0, sizeof(*ground));
+    memset(layers->roomViews, 0, sizeof(layers->roomViews));
+    ground->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+    ground->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    ground->space = ctx->groundRefSpace != XR_NULL_HANDLE ? ctx->groundRefSpace : view->space;
+    ground->viewCount = ROOM_EYES;
+    ground->views = layers->roomViews;
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        XrCompositionLayerProjectionView* projView = &layers->roomViews[eye];
+        projView->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        projView->pose = ctx->roomViews[eye].pose;
+        projView->fov = ctx->roomViews[eye].fov;
+        projView->subImage.swapchain = ctx->roomSwapchain;
+        projView->subImage.imageRect.offset.x = eye * ctx->roomEyeWidth;
+        projView->subImage.imageRect.offset.y = 0;
+        projView->subImage.imageRect.extent.width = ctx->roomEyeWidth;
+        projView->subImage.imageRect.extent.height = ctx->roomEyeHeight;
+        projView->subImage.imageArrayIndex = 0;
+    }
+    pushLayer(ctx, layers, ground);
+}
+
 // depth3d G2: passthrough dimmer ("调暗" environment), mutually exclusive with
 // the 3D room layer and strictly gated on localMedia so PC streaming is unaffected.
 static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
@@ -772,8 +804,15 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     }
 
     float vTopFrac = 0.72f, vBotFrac = 0.96f;
+    // C4: Keep subtitle physical position relative to the screen during a distance push
+    // (scale angular userPosDeg by realVFov / refVFov so vBotFrac = 1 - userPosDeg / refVFov
+    // stays constant when physical screen width is unchanged, while world-space elevation
+    // floor/avoidance remains exact and D = 3.0 m stays bit-identical).
+    float physRefFov = screenPhysicalRefFovDeg(curFov, screenDist);
+    float refVFov = view->aspect > 0.1f ? (physRefFov * view->aspect) : (physRefFov * (9.0f / 16.0f));
+    float effUserPosDeg = refVFov > 1.0f ? (ctx->subtitlePosDeg * (vFov / refVFov)) : ctx->subtitlePosDeg;
     overlayStepSubtitlePlacement(&ctx->subtitleAvoid, curFov, vFov, scrCenterElevDeg,
-                                 ctx->subtitlePosDeg, boxH,
+                                 effUserPosDeg, boxH,
                                  occActive, occTopElev, occBotElev, occHoriz, subDt,
                                  &vTopFrac, &vBotFrac, NULL);
 
@@ -1475,8 +1514,9 @@ static void addModelLayer(XrCtx* ctx, FrameLayers* layers) {
 // The laser and the cursor at the end of it
 static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     // The beam goes when the ray is switched off, the hands' as well, unless
-    // a panel is up. Only the beam: the dot stays where the ray lands.
-    int beamShown = rayDrawn(ctx->raySetting, ctx->rayFlipped, panelUp(ctx));
+    // a panel is up or C5 screen adjust is active. Only the beam: the dot stays.
+    int beamShown = rayDrawn(ctx->raySetting, ctx->rayFlipped,
+                             panelUp(ctx) || (ctx->localMedia && ctx->screenAdjustActive));
     if (beamShown != ctx->rayDrawnSaid) {
         if (ctx->rayDrawnSaid >= 0 || !beamShown) {
             LOGI("ray %s", beamShown ? (raySwitchOn(ctx->raySetting, ctx->rayFlipped)
@@ -1566,10 +1606,12 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                 dotPose.position.z = end.z + palN.z * 0.002f;
             }
             else {
-                // As wide as the distance asks, so it looks the same size near or far
+                // C5: During screen adjust the cursor dot scales like a real physical object
+                // (1.5 cm at 2 m, min 0.35 deg); otherwise constant angular width.
                 Vec3 toHeadDot = vecSub(head, end);
                 float away = sqrtf(vecDot(toHeadDot, toHeadDot));
-                dotSize = pointerDotSize(away);
+                dotSize = (ctx->localMedia && ctx->screenAdjustActive)
+                        ? pointerDotSizeAdjust(away) : pointerDotSize(away);
                 if (fabsf(dotSize - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
                     LOGI("cursor dot %.1f cm across at %.2f m", dotSize * 100.0f, away);
                     ctx->dotSizeSaid = dotSize;
@@ -2017,6 +2059,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     stepPanelFades(ctx, frameNs);
     stepSplash(ctx, frameNs);
     int splashUp = ctx->splash.phase == SPLASH_UP;
+
+    // Part C (C3): Step ground reference visibility (adjust + 600 ms hold + 250 ms fade) and
+    // draw into the reused roomSwapchain ONLY in non-room local playback while visible.
+    screenGroundRefStep(&ctx->groundRef, ctx->localMedia, view.roomOn, ctx->passthrough,
+                        ctx->screenAdjustActive, frameNs, &ctx->groundRefOut);
+    if (!splashUp && ctx->localMedia && !view.roomOn && ctx->shouldRender && ctx->everRendered
+            && ctx->groundRefOut.visible) {
+        renderGroundRef(ctx, view.space, view.screenPose, view.screenWidth, view.screenHeight,
+                        ctx->screenRadius, view.screenCurved, view.headLocked,
+                        ctx->groundRefOut.showGrid, ctx->groundRefOut.alpha);
+    }
+    else {
+        ctx->groundRefRendered = 0;
+    }
     int modalOrFading = ctx->pickerOpen || ctx->cogOpen || ctx->kbOpen
             || ctx->exitConfirmOpen || ctx->reportOpen || ctx->hintOpen
             || ctx->panelFadingOut;
@@ -2062,6 +2118,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (!splashUp) {
         addRoomLayer(ctx, &view, &layers);
         addDimmerLayer(ctx, &view, &layers);
+        addGroundRefLayer(ctx, &view, &layers);
         addGlowLayer(ctx, &view, &layers);
     }
     if (!splashUp && ctx->everRendered && ctx->shouldRender) {

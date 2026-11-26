@@ -559,6 +559,11 @@ static int initXrSession(XrCtx* ctx) {
         startStoppedAtLast(ctx, "space");
         return 0;
     }
+    // Optional stage space for C3 floor height; unsupported runtimes fall back to headY - 1.2 m.
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    if (XR_FAILED(xrCreateReferenceSpace(ctx->session, &spaceInfo, &ctx->stageSpace))) {
+        ctx->stageSpace = XR_NULL_HANDLE;
+    }
 
     readStartKnobs(ctx);
     startDisplay(ctx);
@@ -814,6 +819,10 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     if (ctx->roomProgram != 0) {
         glDeleteProgram(ctx->roomProgram);
     }
+    glDeleteBuffers(1, &ctx->groundVbo);
+    if (ctx->groundProgram != 0) {
+        glDeleteProgram(ctx->groundProgram);
+    }
     // And the controller models', which exist once one has shown
     glDeleteBuffers(1, &ctx->modelVertexBuffer);
     glDeleteBuffers(1, &ctx->modelIndexBuffer);
@@ -854,6 +863,9 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     destroyArtSwapchain(ctx, &ctx->splashSwapchain, &ctx->splashImages);
     destroyArtSwapchain(ctx, &ctx->toastSwapchain, &ctx->toastImages);
     freeArtSheets(ctx);
+    if (ctx->stageSpace != XR_NULL_HANDLE) {
+        xrDestroySpace(ctx->stageSpace);
+    }
     if (ctx->localSpace != XR_NULL_HANDLE) {
         xrDestroySpace(ctx->localSpace);
     }

@@ -477,6 +477,7 @@ typedef struct XrCtx {
     XrSession session;
     XrSpace localSpace;
     XrSpace viewSpace;
+    XrSpace stageSpace;
 
     XrSwapchain swapchain;
     uint32_t swapchainImageCount;
@@ -806,6 +807,26 @@ typedef struct XrCtx {
     // frame, and retrying every frame would only fill the log
     int roomFailed;
     int roomRendered;
+    // Part C (C3): Ground reference (perspective floor grid + screen-bottom line + contact glow)
+    // drawn during screen adjust + 600 ms hold + 250 ms fade, reusing roomSwapchain when !roomOn.
+    ScreenGroundRefState groundRef;
+    ScreenGroundRefOut groundRefOut;
+    XrSpace groundRefSpace;
+    int groundRefRendered;
+    GLuint groundProgram;
+    GLuint groundVbo;
+    GLint groundViewProjUniform;
+    GLint groundQuadCenterUniform;
+    GLint groundHalfExtentUniform;
+    GLint groundHeadXZUniform;
+    GLint groundLineAUniform;
+    GLint groundLineBUniform;
+    GLint groundHeightUniform;
+    GLint groundShowGridUniform;
+    GLint groundAlphaUniform;
+    GLint groundFadeDistUniform;
+    int groundProgramReady;
+    int groundProgramFailed;
     float roomSpillGain;
     // How far the room in the buffers reaches, as the far plane it is drawn
     // with
@@ -1915,6 +1936,9 @@ int roomGlowOn(XrCtx* ctx, int style);
 void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded);
 void prepareRoom(XrCtx* ctx);
 void renderRoom(XrCtx* ctx);
+void renderGroundRef(XrCtx* ctx, XrSpace space, XrPosef screenPose,
+                     float screenWidth, float screenHeight, float screenRadius,
+                     int screenCurved, int headLocked, int showGrid, float alpha);
 void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 
 // xr_model.c: the bundled controller model

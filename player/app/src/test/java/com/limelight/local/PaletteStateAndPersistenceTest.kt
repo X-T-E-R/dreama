@@ -449,7 +449,7 @@ class PaletteStateAndPersistenceTest {
         assertEquals(distBeforeSize, c.global.screenDistM, 1e-4f)
         assertEquals(Math.round(fovBeforeSize) + 4f, c.global.screenFovDeg, 1e-3f)
 
-        // Dragging distance slider past 30 deg FOV limit stops cleanly with latched PALETTE_HAPTIC_LIMIT!
+        // C2: Dragging distance slider past 12 deg angular-width floor stops cleanly with latched PALETTE_HAPTIC_LIMIT!
         val cSmall = PaletteController(
             initialGlobal = GlobalPaletteSettings(screenFovDeg = 50f, screenDistM = 2.0f),
         )
@@ -462,8 +462,8 @@ class PaletteStateAndPersistenceTest {
             rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
         )
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, rLimit1.hapticKind)
-        assertEquals(30f, cSmall.global.screenFovDeg, 1e-2f)
-        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(15.0))).toFloat()
+        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_FOV_MIN_DEG, cSmall.global.screenFovDeg, 1e-2f)
+        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
         assertEquals(expectedMaxD, cSmall.global.screenDistM, 1e-2f)
         // Holding at limit does not buzz every frame
         val rLimit2 = cSmall.processFrameInput(
@@ -1456,5 +1456,67 @@ class PaletteStateAndPersistenceTest {
         assertEquals(DanmakuPosition.SURROUND, loaded.danmakuPosition)
         assertEquals(4, loaded.dmAboveRows)
         assertEquals(4, loaded.activeDanmakuRows())
+    }
+
+    @Test
+    fun partCC2SavedPosesOutsideOldLimitsAndSizeAxisKeeps30To90() {
+        // 1. Saved far small pose (12.0 m @ 15 deg) round-trips without clamping back to old 8 m / 30 deg
+        val storeFar = MapPrefsStore()
+        PaletteStore.saveGlobal(
+            storeFar,
+            GlobalPaletteSettings(screenFovDeg = 15.0f, screenDistM = 12.0f),
+        )
+        val snapFar = StreamSettingsMapper.read(storeFar, isGen1Headset = false)
+        assertEquals(120, snapFar.actualScreenDistanceDm)
+        assertEquals(15.0f, snapFar.screenFovDeg, 0.5f)
+        val palFar = PaletteStore.readGlobal(storeFar)
+        assertEquals(12.0f, palFar.screenDistM, 0.05f)
+        assertEquals(15.0f, palFar.screenFovDeg, 0.5f)
+
+        // 2. Saved near wide pose (1.2 m @ 105 deg) & near small pose (1.2 m @ 28 deg) round-trip cleanly
+        val storeNearWide = MapPrefsStore()
+        PaletteStore.saveGlobal(
+            storeNearWide,
+            GlobalPaletteSettings(screenFovDeg = 105.0f, screenDistM = 1.2f),
+        )
+        val palNearWide = PaletteStore.readGlobal(storeNearWide)
+        assertEquals(1.2f, palNearWide.screenDistM, 0.05f)
+        assertEquals(105.0f, palNearWide.screenFovDeg, 1.5f)
+
+        val storeNearSmall = MapPrefsStore()
+        PaletteStore.saveGlobal(
+            storeNearSmall,
+            GlobalPaletteSettings(screenFovDeg = 28.0f, screenDistM = 1.2f),
+        )
+        val palNearSmall = PaletteStore.readGlobal(storeNearSmall)
+        assertEquals(1.2f, palNearSmall.screenDistM, 0.05f)
+        assertEquals(28.0f, palNearSmall.screenFovDeg, 2.0f)
+
+        // 3. Size axis keeps its own 30..90 deg bounds without snapping when starting outside 30..90
+        val cFarSmall = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 18.0f, screenDistM = 10.0f),
+        )
+        cFarSmall.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val shrinkAt18 = cFarSmall.stepRow(0, -1)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, shrinkAt18.hapticKind)
+        assertFalse(shrinkAt18.changed)
+        assertEquals(18.0f, cFarSmall.global.screenFovDeg, 1e-3f)
+        val growFrom18 = cFarSmall.stepRow(0, +1)
+        assertTrue(growFrom18.changed)
+        assertEquals(19.0f, cFarSmall.global.screenFovDeg, 1e-3f)
+        assertEquals(10.0f, cFarSmall.global.screenDistM, 1e-3f)
+
+        val cNearWide = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 102.0f, screenDistM = 1.2f),
+        )
+        cNearWide.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val growAt102 = cNearWide.stepRow(0, +1)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, growAt102.hapticKind)
+        assertFalse(growAt102.changed)
+        assertEquals(102.0f, cNearWide.global.screenFovDeg, 1e-3f)
+        val shrinkFrom102 = cNearWide.stepRow(0, -1)
+        assertTrue(shrinkFrom102.changed)
+        assertEquals(101.0f, cNearWide.global.screenFovDeg, 1e-3f)
+        assertEquals(1.2f, cNearWide.global.screenDistM, 1e-3f)
     }
 }

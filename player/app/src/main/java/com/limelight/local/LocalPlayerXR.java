@@ -35,6 +35,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.video.ScreenReadout;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
 import com.limelight.binding.video.XrStartFailure;
@@ -2669,7 +2670,9 @@ public class LocalPlayerXR extends Activity
         int h = sessionH > 0 ? sessionH : 1080;
         StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
         float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
-        sm.updateSettings(g, v.getSubtitleOffsetMs(), g.getScreenFovDeg(), aspect);
+        // C4: Keep subtitle rasterized physical size invariant across distance pushes.
+        float subRefFov = ScreenReadout.physicalRefFovDeg(g.getScreenFovDeg(), g.getScreenDistM());
+        sm.updateSettings(g, v.getSubtitleOffsetMs(), subRefFov, aspect);
     }
 
     private void syncActiveSubtitleSelectionOnWorker() {

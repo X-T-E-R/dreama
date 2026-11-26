@@ -1619,6 +1619,7 @@ static void releaseInput(XrCtx* ctx, float* out) {
     ctx->uiHapticSecondAtNs = 0;
     screenInputReset(&ctx->screenCtrl);
     screenStickBadgeReset(&ctx->stickBadge);
+    screenGroundRefReset(&ctx->groundRef);
     ctx->screenAdjustHand = -1;
     ctx->stickBadgeVisible = 0;
     ctx->stickBadgeAlpha = 0.0f;
@@ -4925,6 +4926,32 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         beamToFurniture(ctx, &f);
     }
     sendPointer(ctx, &f, hit);
+    // C5: While adjusting screen distance/size with controller, keep the laser ray visibly
+    // ending on the screen at its live distance (re-projected against the updated screenPose).
+    if (ctx->localMedia && ctx->screenAdjustActive && !ctx->screenCtrl.adjustByHand && f.headValid) {
+        int ah = (ctx->screenAdjustHand >= 0 && ctx->screenAdjustHand < HAND_COUNT
+                  && f.aimValid[ctx->screenAdjustHand])
+                ? ctx->screenAdjustHand
+                : ((f.hand >= 0 && f.hand < HAND_COUNT && f.aimValid[f.hand]) ? f.hand : -1);
+        if (ah >= 0) {
+            float au = 0.5f, av = 0.5f;
+            if (screenProject(f.aimPoses[ah], f.screenPose, ctx->screenWidth, f.height,
+                              f.radius, f.curved, &au, &av)) {
+                if (au < 0.0f) au = 0.0f;
+                if (au > 1.0f) au = 1.0f;
+                if (av < 0.0f) av = 0.0f;
+                if (av > 1.0f) av = 1.0f;
+            }
+            Vec3 endPt = screenPoint(au, av, f.screenPose, ctx->screenWidth, f.height,
+                                     f.radius, f.curved);
+            ctx->beamStart = f.aimPoses[ah].position;
+            ctx->beamEnd.x = endPt.x;
+            ctx->beamEnd.y = endPt.y;
+            ctx->beamEnd.z = endPt.z;
+            ctx->beamVisible = 1;
+            ctx->beamFree = 0;
+        }
+    }
     updateButtons(ctx, &f, hit, suppressLeftButton);
     if (!ctx->localMedia) {
         updateScroll(ctx, &f, hit);

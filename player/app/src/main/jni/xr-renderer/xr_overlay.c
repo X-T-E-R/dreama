@@ -548,6 +548,11 @@ static float stripHeightDeg(int rows, float fontDeg) {
     return (float)r * (fontDeg * OVERLAY_TRACK_PITCH_RATIO) + OVERLAY_STRIP_PAD_DEG;
 }
 
+float overlayStripDistanceScale(float screenDistM) {
+    float d = screenDistM > 0.25f ? screenDistM : OVERLAY_STRIP_REF_DIST_M;
+    return clampf(OVERLAY_STRIP_REF_DIST_M / d, 0.25f, 2.5f);
+}
+
 static int computeTrackCountFromDeg(float usableDeg, float fontDeg) {
     float pitch = fontDeg * OVERLAY_TRACK_PITCH_RATIO;
     if (usableDeg <= OVERLAY_STRIP_PAD_DEG || pitch <= 0.1f) {
@@ -578,27 +583,30 @@ static float computeScreenPlaneRelLimitDeg(float elevDeg, float pitchDeg,
     return clampf(alphaDeg, -85.0f, 85.0f);
 }
 
-// A5: Fits a strip inside available angular headroom `availDeg` while NEVER overlapping
-// the picture (minimum gap = OVERLAY_STRIP_MIN_GAP_DEG = 1.0 deg):
-// reduces rows first (down to 1), then shrinks gap down to 1.0 deg if needed.
-static void fitStripRowsAndGap(float availDeg, float reqGap, int reqRows, float fontDeg,
-                               int* outRows, float* outGap, int* outClamped) {
+// A5 + C4: Fits a strip inside available angular headroom `availDeg` while NEVER overlapping
+// the picture (minimum gap = OVERLAY_STRIP_MIN_GAP_DEG * scale):
+// reduces rows first (down to 1), then shrinks gap down to the non-overlap floor if needed.
+static void fitStripRowsAndGapScaled(float availDeg, float reqGap, int reqRows,
+                                     float fontDeg, float scale,
+                                     int* outRows, float* outGap, int* outClamped) {
     int R = reqRows < OVERLAY_STRIP_MIN_ROWS ? OVERLAY_STRIP_MIN_ROWS
             : (reqRows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : reqRows);
-    float g = clampf(reqGap, OVERLAY_STRIP_MIN_GAP_DEG, OVERLAY_STRIP_MAX_GAP_DEG);
+    float minG = OVERLAY_STRIP_MIN_GAP_DEG * scale;
+    float maxG = OVERLAY_STRIP_MAX_GAP_DEG * scale;
+    float g = clampf(reqGap * scale, minG, maxG);
     int clamped = 0;
-    float h = stripHeightDeg(R, fontDeg);
+    float h = stripHeightDeg(R, fontDeg) * scale;
     if (g + h > availDeg + 1e-3f) {
         clamped = 1;
-        // 1. Reduce rows first while preserving requested gap >= 1 deg
+        // 1. Reduce rows first while preserving requested physical gap
         while (R > OVERLAY_STRIP_MIN_ROWS && g + h > availDeg + 1e-3f) {
             R--;
-            h = stripHeightDeg(R, fontDeg);
+            h = stripHeightDeg(R, fontDeg) * scale;
         }
-        // 2. If 1 row + requested gap still exceeds headroom, narrow gap down to 1 deg floor
+        // 2. If 1 row + requested gap still exceeds headroom, narrow gap down to floor
         if (g + h > availDeg + 1e-3f) {
             float gFit = availDeg - h;
-            g = clampf(gFit, OVERLAY_STRIP_MIN_GAP_DEG, g);
+            g = clampf(gFit, minG, g);
         }
     }
     *outRows = R;
@@ -608,26 +616,27 @@ static void fitStripRowsAndGap(float availDeg, float reqGap, int reqRows, float 
 
 static void resolveAboveStrip(float S, float V, float picTop, float maxTopElev, float fontDeg,
                               float minW, float maxW, float reqOverhang,
-                              float reqGap, int reqRows, int canCurve, int roomOn,
+                              float reqGap, int reqRows, float scale, int canCurve, int roomOn,
                               OverlayDanmakuZoneLayout* out) {
     (void)V;
-    float reqW = S + 2.0f * clampf(reqOverhang, OVERLAY_STRIP_MIN_OVERHANG_DEG,
-                                   OVERLAY_CROSS_MAX_OVERHANG_DEG);
+    float scaledOvh = clampf(reqOverhang, OVERLAY_STRIP_MIN_OVERHANG_DEG,
+                             OVERLAY_CROSS_MAX_OVERHANG_DEG) * scale;
+    float reqW = S + 2.0f * scaledOvh;
     float W = clampf(reqW, minW, maxW);
     if (W < reqW - 0.1f) {
         out->clampMask |= roomOn ? DANMAKU_CLAMP_ROOM_WIDTH
                 : (!canCurve ? DANMAKU_CLAMP_NO_CYL : 0);
     }
     int R = OVERLAY_STRIP_MIN_ROWS;
-    float g = OVERLAY_STRIP_MIN_GAP_DEG;
+    float g = OVERLAY_STRIP_MIN_GAP_DEG * scale;
     int clamped = 0;
-    fitStripRowsAndGap(maxTopElev - picTop, reqGap, reqRows, fontDeg, &R, &g, &clamped);
+    fitStripRowsAndGapScaled(maxTopElev - picTop, reqGap, reqRows, fontDeg, scale, &R, &g, &clamped);
     if (clamped) {
         out->clampMask |= DANMAKU_CLAMP_TOP_LIMIT;
     }
 
     float bot = picTop + g;
-    float top = bot + stripHeightDeg(R, fontDeg);
+    float top = bot + stripHeightDeg(R, fontDeg) * scale;
     float e = (W - S) * 0.5f;
 
     out->effectivePos = DANMAKU_POS_ABOVE;
@@ -641,8 +650,8 @@ static void resolveAboveStrip(float S, float V, float picTop, float maxTopElev, 
     out->gapDeg = g;
     out->rows = R;
     out->trackCount = R;
-    out->featherDeg = OVERLAY_CROSS_FEATHER_DEG;
-    // A5: Minimum 1 deg gap guarantees ABOVE strip NEVER overlaps the picture
+    out->featherDeg = OVERLAY_CROSS_FEATHER_DEG * scale;
+    // A5: Minimum gap guarantees ABOVE strip NEVER overlaps the picture
     out->picOverlapTopFrac = 0.0f;
     out->picOverlapBotFrac = 0.0f;
     out->picU0 = 1.0f;
@@ -653,26 +662,27 @@ static void resolveAboveStrip(float S, float V, float picTop, float maxTopElev, 
 
 static void resolveBelowStrip(float S, float picBot, float minBotElev, float fontDeg,
                               float minW, float maxW, float reqOverhang,
-                              float reqGap, int reqRows, int canCurve, int stripRoomCapped,
+                              float reqGap, int reqRows, float scale, int canCurve, int stripRoomCapped,
                               OverlayDanmakuZoneLayout* out) {
-    float reqW = S + 2.0f * clampf(reqOverhang,
-                                   OVERLAY_STRIP_MIN_OVERHANG_DEG,
-                                   OVERLAY_CROSS_MAX_OVERHANG_DEG);
+    float scaledOvh = clampf(reqOverhang,
+                             OVERLAY_STRIP_MIN_OVERHANG_DEG,
+                             OVERLAY_CROSS_MAX_OVERHANG_DEG) * scale;
+    float reqW = S + 2.0f * scaledOvh;
     float W = clampf(reqW, minW, maxW);
     if (W < reqW - 0.1f) {
         out->clampMask |= stripRoomCapped ? DANMAKU_CLAMP_ROOM_WIDTH
                 : (!canCurve ? DANMAKU_CLAMP_NO_CYL : 0);
     }
     int R = OVERLAY_STRIP_MIN_ROWS;
-    float g = OVERLAY_STRIP_MIN_GAP_DEG;
+    float g = OVERLAY_STRIP_MIN_GAP_DEG * scale;
     int clamped = 0;
-    fitStripRowsAndGap(picBot - minBotElev, reqGap, reqRows, fontDeg, &R, &g, &clamped);
+    fitStripRowsAndGapScaled(picBot - minBotElev, reqGap, reqRows, fontDeg, scale, &R, &g, &clamped);
     if (clamped) {
         out->clampMask |= DANMAKU_CLAMP_BOT_LIMIT;
     }
 
     float top = picBot - g;
-    float bot = top - stripHeightDeg(R, fontDeg);
+    float bot = top - stripHeightDeg(R, fontDeg) * scale;
     float e = (W - S) * 0.5f;
 
     out->effectivePos = DANMAKU_POS_BELOW;
@@ -686,7 +696,7 @@ static void resolveBelowStrip(float S, float picBot, float minBotElev, float fon
     out->gapDeg = g;
     out->rows = R;
     out->trackCount = R;
-    out->featherDeg = OVERLAY_CROSS_FEATHER_DEG;
+    out->featherDeg = OVERLAY_CROSS_FEATHER_DEG * scale;
     out->picOverlapTopFrac = 0.0f;
     out->picOverlapBotFrac = 0.0f;
     out->picU0 = 1.0f;
@@ -1078,7 +1088,7 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
     }
     memset(out, 0, sizeof(*out));
 
-    float S = clampf(cfg->screenFovDeg, SCREEN_FOV_MIN_DEG, SCREEN_FOV_MAX_DEG);
+    float S = clampf(cfg->screenFovDeg, SCREEN_DIST_FOV_MIN_DEG, SCREEN_DIST_FOV_MAX_DEG);
     float V = cfg->screenVFovDeg > 2.0f ? cfg->screenVFovDeg
             : overlayVerticalFovDeg(S, 9.0f / 16.0f);
     float fontDeg = cfg->fontDeg > 0.5f ? cfg->fontDeg : 1.4f;
@@ -1093,6 +1103,11 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
     float maxTopRel = computeScreenPlaneRelLimitDeg(elev, pitchDeg, OVERLAY_ABOVE_MAX_TOP_DEG, 1);
     float minBotRel = computeScreenPlaneRelLimitDeg(elev, pitchDeg, OVERLAY_BELOW_MIN_BOT_DEG, 0);
 
+    // C4: ABOVE/BELOW strips scale angular dimensions by 3.0 / screenDistM so they keep
+    // their exact physical size relative to the screen during a distance push (receding with it),
+    // and keep position during a size change (screenDistM constant). Equals 1.0 at 3.0 m.
+    float stripScale = overlayStripDistanceScale(cfg->screenDistM);
+
     // B7 (§6.13): Cylinder layers remain available in 3D rooms; room wall width cap applies
     // only to widened ABOVE/BELOW strip ends, never collapsing CROSS to 60 deg / INSIDE.
     int canCurve = cfg->cylinderSupported ? 1 : 0;
@@ -1104,14 +1119,14 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
         stripAbsMaxW = roomCap;
         stripRoomCapped = 1;
     }
-    float maxStripW = S + 2.0f * OVERLAY_CROSS_MAX_OVERHANG_DEG;
+    float maxStripW = S + 2.0f * (OVERLAY_CROSS_MAX_OVERHANG_DEG * stripScale);
     if (maxStripW > stripAbsMaxW) {
         maxStripW = stripAbsMaxW;
     }
     if (maxStripW < S) {
         maxStripW = S;
     }
-    float minStripW = S + 2.0f * OVERLAY_STRIP_MIN_OVERHANG_DEG;
+    float minStripW = S + 2.0f * (OVERLAY_STRIP_MIN_OVERHANG_DEG * stripScale);
     if (minStripW > maxStripW) {
         minStripW = maxStripW;
     }
@@ -1244,45 +1259,48 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
         out->picV1 = 1.0f;
     }
     else if (pos == DANMAKU_POS_ABOVE) {
-        // A5: Strip NEVER overlaps picture (min gap 1 deg): reduce rows first, then fall back to
-        // BELOW if 1 row + 1 deg fits there; if neither fits, shrink to 1 row on ABOVE with 1 deg gap.
-        float minNeeded = stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG;
+        // A5 + C4: Strip NEVER overlaps picture (min gap = 1 deg * stripScale): reduce rows first,
+        // then fall back to BELOW if 1 row + min gap fits; if neither fits, 1 row on ABOVE.
+        float minNeeded = (stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG) * stripScale;
         float availAbove = maxTopRel - picTop;
         float availBelow = picBot - minBotRel;
         if (availAbove < minNeeded - 1e-3f && availBelow >= minNeeded - 1e-3f) {
             out->clampMask |= DANMAKU_CLAMP_FALLBACK_BELOW | DANMAKU_CLAMP_TOP_LIMIT;
             resolveBelowStrip(S, picBot, minBotRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, OVERLAY_STRIP_DEFAULT_GAP_DEG,
-                              cfg->requestedRows, canCurve, stripRoomCapped, out);
+                              cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
         else {
             resolveAboveStrip(S, V, picTop, maxTopRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, cfg->requestedGapDeg,
-                              cfg->requestedRows, canCurve, stripRoomCapped, out);
+                              cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
     }
     else {
-        // DANMAKU_POS_BELOW: min gap 1 deg; reduce rows first, then fall back to ABOVE if 1 row
-        // + 1 deg fits there; if neither fits, shrink to 1 row on BELOW with 1 deg gap.
-        float minNeeded = stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG;
+        // DANMAKU_POS_BELOW: min gap = 1 deg * stripScale; reduce rows first, then fall back to ABOVE.
+        float minNeeded = (stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG) * stripScale;
         float availBelow = picBot - minBotRel;
         float availAbove = maxTopRel - picTop;
         if (availBelow < minNeeded - 1e-3f && availAbove >= minNeeded - 1e-3f) {
             out->clampMask |= DANMAKU_CLAMP_FALLBACK_ABOVE | DANMAKU_CLAMP_BOT_LIMIT;
             resolveAboveStrip(S, V, picTop, maxTopRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, OVERLAY_STRIP_DEFAULT_GAP_DEG,
-                              cfg->requestedRows, canCurve, stripRoomCapped, out);
+                              cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
         else {
             resolveBelowStrip(S, picBot, minBotRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, cfg->requestedGapDeg,
-                              cfg->requestedRows, canCurve, stripRoomCapped, out);
+                              cfg->requestedRows, stripScale, canCurve, stripRoomCapped, out);
         }
     }
 
-    // Viewer-centred cylinder whenever W > S + 10 deg and cylinder layers are supported (§6.13, B7)
-    out->isViewerCylinder = (canCurve && out->widthDeg > S + OVERLAY_ZONE_CYL_THRESHOLD_DEG + 1e-3f)
-            ? 1 : 0;
+    int isStripPos = (out->effectivePos == DANMAKU_POS_ABOVE
+                      || out->effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
+    float effScale = isStripPos ? stripScale : 1.0f;
+
+    // Viewer-centred cylinder whenever W > S + 10 deg * effScale and cylinder layers are supported
+    out->isViewerCylinder = (canCurve
+            && out->widthDeg > S + OVERLAY_ZONE_CYL_THRESHOLD_DEG * effScale + 1e-3f) ? 1 : 0;
 
     // B6b/S7: Flat-quad fallback maps horizontal coordinates linearly by tan(angle) rather than angle,
     // so picU0/picU1 must match tan(S/2)/tan(W/2) whenever the zone will render as a flat quad
@@ -1304,10 +1322,11 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
     texW = (texW + 3) & ~3;
     if (texW > DANMAKU_TEX_W) texW = DANMAKU_TEX_W;
 
-    // B6c (§6.13): Add +2 deg vertical texture headroom (+1 deg top, +1 deg bottom) so 1.08x
-    // near-layer glyphs in the top row and descenders in the bottom row are never clipped.
-    float paddedH = out->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG;
-    float marginV = (OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f) / paddedH;
+    // B6c (§6.13) + C4: Add +2 deg * effScale vertical texture headroom so marginV stays
+    // invariant across distance pushes on ABOVE/BELOW strips.
+    float texMarginDeg = OVERLAY_ZONE_TEX_MARGIN_DEG * effScale;
+    float paddedH = out->heightDeg + texMarginDeg;
+    float marginV = (texMarginDeg * 0.5f) / paddedH;
     out->texMarginV = marginV;
     if (out->picV0 < out->picV1) {
         float vSpan = 1.0f - 2.0f * marginV;
@@ -1477,9 +1496,11 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
         if (dMid < 0.25f) dMid = 0.25f;
     }
 
-    // A2 + B6c: layout elevations are already relative to screen centre; expand surface vertically
-    // by +/- 1 deg (+2 deg total texture margin) so 1.08x near-layer glyphs are never clipped.
-    float halfMarginDeg = OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f;
+    // A2 + B6c + C4: layout elevations are screen-relative; expand surface vertically by the
+    // exact margin matching layout->texMarginV (which equals 1 deg at 3 m and scales with C4 strips).
+    float halfMarginDeg = (layout->texMarginV > 0.001f && layout->texMarginV < 0.45f)
+            ? (layout->heightDeg * layout->texMarginV / (1.0f - 2.0f * layout->texMarginV))
+            : (OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f);
     float topRelRad = degToRad(layout->topElevDeg + halfMarginDeg);
     float botRelRad = degToRad(layout->botElevDeg - halfMarginDeg);
     float tanTop = tanf(topRelRad);
@@ -1602,7 +1623,7 @@ float overlayComputeControlBarYieldVFrac(int danmakuActive, int effectivePos,
     if (!danmakuActive || effectivePos != DANMAKU_POS_BELOW || screenVFovDeg <= 1.0f) {
         return 0.0f;
     }
-    float S = clampf(screenFovDeg, SCREEN_FOV_MIN_DEG, SCREEN_FOV_MAX_DEG);
+    float S = clampf(screenFovDeg, SCREEN_DIST_FOV_MIN_DEG, SCREEN_DIST_FOV_MAX_DEG);
     float V = clampf(screenVFovDeg, 1.0f, 170.0f);
     // S6: Convert in tangent space matching addTransportLayer / screenCurvedStripYielded
     // (screenHeight = 2*D*tan(V/2), screenWidth = 2*D*tan(S/2), y_bar = (normalTopFrac - yieldV)*H)
@@ -1851,7 +1872,7 @@ void overlayStepDanmakuZoneDrag(DanmakuZoneDragState* st,
     }
 
     float sFov = in->layout.widthDeg - 2.0f * in->layout.overhangDeg;
-    if (sFov < SCREEN_FOV_MIN_DEG) sFov = SCREEN_FOV_MIN_DEG;
+    if (sFov < SCREEN_DIST_FOV_MIN_DEG) sFov = SCREEN_DIST_FOV_MIN_DEG;
     int isStrip = (in->layout.effectivePos == DANMAKU_POS_ABOVE
                    || in->layout.effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
     // A5 / F3: When ABOVE <-> BELOW temporarily falls back to the opposite edge, disable gap & rows
@@ -2659,7 +2680,7 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
     (void)screenFovDeg;
     float vFov = screenVFovDeg > 2.0f ? screenVFovDeg : 28.0f;
     float boxH = clampf(boxHeightDeg, 1.0f, vFov);
-    float posDeg = clampf(userPosDeg, 1.0f, 12.0f);
+    float posDeg = clampf(userPosDeg, 0.1f, 30.0f);
 
     float rawScreenBotElev = screenCenterElevDeg - vFov * 0.5f;
     float maxEffPos = vFov - boxH;

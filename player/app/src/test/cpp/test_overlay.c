@@ -2368,6 +2368,68 @@ static void testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough(void
     }
 }
 
+// Part C (C4): ABOVE/BELOW danmaku strip and subtitles keep physical size relative to the screen
+// during a distance push (receding with it), and keep position during a size change.
+static void testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush(void) {
+    // 1. ABOVE strip at D=3 m (S=50 deg, W_phys=2.798 m) pushed to D=6 m (S=26.25 deg, same W_phys):
+    //    angular strip height, gap, and overhang halve so physical size in metres stays constant!
+    float wPhys = screenFlatWidth(50.0f, 3.0f);
+    float s6 = screenFovFromFlatWidth(wPhys, 6.0f);
+    float v3 = overlayVerticalFovDeg(50.0f, 9.0f / 16.0f);
+    float v6 = overlayVerticalFovDeg(s6, 9.0f / 16.0f);
+
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = v3;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 10.0f;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+
+    OverlayDanmakuZoneLayout lay3, lay6;
+    overlayResolveDanmakuZone(&cfg, &lay3);
+
+    cfg.screenFovDeg = s6;
+    cfg.screenVFovDeg = v6;
+    cfg.screenDistM = 6.0f;
+    overlayResolveDanmakuZone(&cfg, &lay6);
+
+    CHECK(lay3.effectivePos == DANMAKU_POS_ABOVE && lay6.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay3.rows == 3 && lay6.rows == 3);
+    CHECK_NEAR(lay6.heightDeg, lay3.heightDeg * 0.5f, 1e-3f);
+    CHECK_NEAR(lay6.gapDeg, lay3.gapDeg * 0.5f, 1e-3f);
+    CHECK_NEAR(lay6.overhangDeg, lay3.overhangDeg * 0.5f, 1e-3f);
+    CHECK_NEAR(lay6.texMarginV, lay3.texMarginV, 1e-4f);
+    // Physical strip height at screen distance (D * heightRad) stays constant!
+    float physH3 = 3.0f * (lay3.heightDeg * (float)M_PI / 180.0f);
+    float physH6 = 6.0f * (lay6.heightDeg * (float)M_PI / 180.0f);
+    CHECK_NEAR(physH6, physH3, 1e-3f);
+
+    // 2. Subtitle physical position (vBotFrac / vTopFrac) stays constant across distance push 3 m -> 6 m
+    SubtitleAvoidanceState av3, av6;
+    subtitleAvoidanceReset(&av3);
+    subtitleAvoidanceReset(&av6);
+    float vt3 = 0.0f, vb3 = 0.0f, vt6 = 0.0f, vb6 = 0.0f;
+    float aspect = 9.0f / 16.0f;
+    float boxH3 = 50.0f * ((float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
+    float boxH6 = s6 * ((float)SUBTITLE_TEX_H / (float)SUBTITLE_TEX_W);
+    float refFov3 = screenPhysicalRefFovDeg(50.0f, 3.0f);
+    float refFov6 = screenPhysicalRefFovDeg(s6, 6.0f);
+    CHECK_NEAR(refFov3, refFov6, 1e-3f);
+    float effPos3 = 2.0f * ((50.0f * aspect) / (refFov3 * aspect));
+    float effPos6 = 2.0f * ((s6 * aspect) / (refFov6 * aspect));
+    overlayStepSubtitlePlacement(&av3, 50.0f, 50.0f * aspect, 0.0f, effPos3, boxH3,
+                                 0, 0.0f, 0.0f, 0, 0.016f, &vt3, &vb3, NULL);
+    overlayStepSubtitlePlacement(&av6, s6, s6 * aspect, 0.0f, effPos6, boxH6,
+                                 0, 0.0f, 0.0f, 0, 0.016f, &vt6, &vb6, NULL);
+    CHECK_NEAR(vb3, vb6, 1e-4f);
+    CHECK_NEAR(vt3, vt6, 1e-4f);
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -2399,5 +2461,6 @@ int main(void) {
     testT3PositionFadeHeldLayoutControlBarHitTestAndReadout();
     testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits();
     testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough();
+    testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush();
     return checksDone("xr_overlay");
 }

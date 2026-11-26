@@ -373,6 +373,11 @@ int overlayComputeSurface(XrPosef screenPose, float screenWidth, float screenHei
                           float screenDistM, float vTopFrac, float vBotFrac,
                           float popOutM, OverlaySurfaceGeom* out);
 
+// C4: Reference distance (3.0 m) for ABOVE/BELOW danmaku strip physical-size scaling so
+// strips keep constant physical size relative to the screen during a distance push.
+#define OVERLAY_STRIP_REF_DIST_M 3.0f
+float overlayStripDistanceScale(float screenDistM);
+
 void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
                                OverlayDanmakuZoneLayout* out);
 

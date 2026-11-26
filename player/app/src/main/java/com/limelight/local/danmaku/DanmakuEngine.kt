@@ -177,7 +177,7 @@ class DanmakuEngine(
 
     /** Resolves current cross-screen / above / below / inside zone geometry matching `xr_overlay.c`. */
     fun computeZoneLayout(): DanmakuZoneLayout {
-        val fovW = screenFovDeg.coerceIn(30.0f, 90.0f)
+        val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
         return DanmakuDepthMath.resolveZoneLayout(
@@ -193,17 +193,20 @@ class DanmakuEngine(
             requestedOverhangDeg = settings.overhangDeg,
             requestedGapDeg = settings.gapDeg,
             requestedRows = settings.rows,
+            screenDistM = screenDistM,
         )
     }
 
     /** Computes current usable zone & track geometry matching §6.10 & §6.13 exactly. */
     fun computeLayoutMetrics(): TrackLayoutMetrics {
-        val fovW = screenFovDeg.coerceIn(30.0f, 90.0f)
+        val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
-        val fontDeg = settings.fontAngularDeg()
-        val pitchDeg = fontDeg * TRACK_PITCH_RATIO
         val zone = computeZoneLayout()
+        val isStrip = zone.effectivePos == DanmakuPosition.ABOVE || zone.effectivePos == DanmakuPosition.BELOW
+        val stripScale = if (isStrip) DanmakuDepthMath.stripDistanceScale(screenDistM) else 1.0f
+        val fontDeg = settings.fontAngularDeg() * stripScale
+        val pitchDeg = fontDeg * TRACK_PITCH_RATIO
 
         val topSkipDeg = max(0.0f, vFov * 0.5f - MAX_ELEVATION_DEG)
         val areaBotFrac = if (zone.effectivePos == DanmakuPosition.CROSS || zone.effectivePos == DanmakuPosition.INSIDE) {
@@ -368,9 +371,9 @@ class DanmakuEngine(
         roomMaxWidthDeg: Float = this.roomMaxWidthDeg,
         screenCenterElevDeg: Float = this.screenCenterElevDeg,
     ) {
-        val f = fovDeg.coerceIn(30.0f, 90.0f)
+        val f = fovDeg.coerceIn(12.0f, 110.0f)
         val a = aspect.coerceIn(0.5f, 4.0f)
-        val d = distM.coerceIn(1.5f, 8.0f)
+        val d = distM.coerceIn(1.2f, 12.0f)
         val geomChanged = f != this.screenFovDeg || a != this.screenAspect || d != this.screenDistM
             || cylinderSupported != this.cylinderSupported || roomOn != this.roomOn
             || abs(roomMaxWidthDeg - this.roomMaxWidthDeg) > 0.25f

@@ -18,20 +18,23 @@ public final class ScreenReadout {
 
     public static final float FOV_MIN_DEG = 30.0f;
     public static final float FOV_MAX_DEG = 90.0f;
+    public static final float DIST_FOV_MIN_DEG = 12.0f;
+    public static final float DIST_FOV_MAX_DEG = 110.0f;
     public static final float FOV_DEFAULT_DEG = 50.0f;
     public static final float[] FOV_DETENTS = { 40.0f, 50.0f, 62.0f, 80.0f };
 
-    public static final float DIST_MIN_M = 2.0f;
-    public static final float DIST_MAX_M = 8.0f;
+    public static final float DIST_MIN_M = 1.2f;
+    public static final float DIST_MAX_M = 12.0f;
     public static final float DIST_DEFAULT_M = 3.0f;
     public static final float[] DIST_DETENTS = { 2.0f, 3.0f, 5.0f };
 
-    // Unified global width preference bounds in decimetres:
-    // max 160 dm (16.0 m) = 2 * 8.0 m * tan(45 deg), matching native SCREEN_MAX_WIDTH
-    public static final int MIN_SCREEN_SIZE_DM = 8;
-    public static final int MAX_SCREEN_SIZE_DM = 160;
-    public static final int MIN_SCREEN_DIST_DM = 20;
-    public static final int MAX_SCREEN_DIST_DM = 80;
+    // Unified global width preference bounds in decimetres (C2):
+    // min 3 dm (0.3 m) covers 12..30 deg at 1.2 m (matching native SCREEN_MIN_WIDTH = 0.25 m);
+    // max 360 dm (36.0 m) covers 110 deg flat width at 12.0 m (34.28 m), matching native SCREEN_MAX_WIDTH.
+    public static final int MIN_SCREEN_SIZE_DM = 3;
+    public static final int MAX_SCREEN_SIZE_DM = 360;
+    public static final int MIN_SCREEN_DIST_DM = 12;
+    public static final int MAX_SCREEN_DIST_DM = 120;
 
     public static final int CURVATURE_STEP = 5;
     public static final float DIAG_WIDTH_RATIO = 0.8716f;
@@ -59,8 +62,18 @@ public final class ScreenReadout {
         return Math.max(FOV_MIN_DEG, Math.min(FOV_MAX_DEG, fovDeg));
     }
 
+    /** C2: Distance-axis angular width clamp [12°..110°], separate from the 30°..90° size axis. */
+    public static float clampDistFov(float fovDeg) {
+        return Math.max(DIST_FOV_MIN_DEG, Math.min(DIST_FOV_MAX_DEG, fovDeg));
+    }
+
     public static float clampDist(float distM) {
         return Math.max(DIST_MIN_M, Math.min(DIST_MAX_M, distM));
+    }
+
+    /** C4: Reference angular FOV at default 3.0 m distance (invariant across distance pushes). */
+    public static float physicalRefFovDeg(float fovDeg, float distM) {
+        return clampDistFov(fovDegFromFlatWidth(flatWidthMeters(fovDeg, distM), DIST_DEFAULT_M));
     }
 
     public static int clampCurvature(int percent) {
@@ -88,34 +101,33 @@ public final class ScreenReadout {
     }
 
     /**
-     * F4: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
+     * F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
      * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
      * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
-     * against either distance [DIST_MIN_M..DIST_MAX_M] or angular size [FOV_MIN_DEG..FOV_MAX_DEG]
-     * in the direction of movement.
+     * against either distance [1.2..12.0 m] or angular width [12°..110°] in the movement direction.
      */
     public static boolean applyDistanceKeepingPhysicalWidth(
             float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
-        float fov0 = clampFov(curFovDeg);
+        float fov0 = clampDistFov(curFovDeg);
         float d0 = clampDist(curDistM);
-        // A12: Consistent FOV boundary check matching native xr_screen_ctrl.c
-        if (targetDistM > d0 + 1e-6f && fov0 <= FOV_MIN_DEG + 1e-4f) {
+        // C2 + A12: Consistent angular-width boundary check matching native xr_screen_ctrl.c
+        if (targetDistM > d0 + 1e-6f && fov0 <= DIST_FOV_MIN_DEG + 1e-4f) {
             if (outFovAndDist != null && outFovAndDist.length >= 2) {
-                outFovAndDist[0] = FOV_MIN_DEG;
+                outFovAndDist[0] = DIST_FOV_MIN_DEG;
                 outFovAndDist[1] = d0;
             }
             return true;
         }
-        if (targetDistM < d0 - 1e-6f && fov0 >= FOV_MAX_DEG - 1e-4f) {
+        if (targetDistM < d0 - 1e-6f && fov0 >= DIST_FOV_MAX_DEG - 1e-4f) {
             if (outFovAndDist != null && outFovAndDist.length >= 2) {
-                outFovAndDist[0] = FOV_MAX_DEG;
+                outFovAndDist[0] = DIST_FOV_MAX_DEG;
                 outFovAndDist[1] = d0;
             }
             return true;
         }
         float physW = flatWidthMeters(fov0, d0);
-        float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(FOV_MAX_DEG * 0.5))));
-        float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(FOV_MIN_DEG * 0.5))));
+        float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MAX_DEG * 0.5))));
+        float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MIN_DEG * 0.5))));
         float lo = Math.max(DIST_MIN_M, minDistForMaxFov);
         float hi = Math.min(DIST_MAX_M, maxDistForMinFov);
         if (lo > hi) {
@@ -133,7 +145,7 @@ public final class ScreenReadout {
         } else {
             dNew = Math.max(lo, Math.min(hi, dNew));
         }
-        float fovNew = clampFov(fovDegFromFlatWidth(physW, dNew));
+        float fovNew = clampDistFov(fovDegFromFlatWidth(physW, dNew));
         if (outFovAndDist != null && outFovAndDist.length >= 2) {
             outFovAndDist[0] = fovNew;
             outFovAndDist[1] = dNew;

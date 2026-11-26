@@ -320,7 +320,7 @@ class ScreenReadoutAndPrefsTest {
     }
 
     @Test
-    fun f4ApplyDistanceKeepingPhysicalWidthPreservesWidthAndStopsAtFovLimits() {
+    fun f4ApplyDistanceKeepingPhysicalWidthPreservesWidthAndStopsAtC2Limits() {
         // Increasing distance from 3.0 -> 4.0 m shrinks FOV while keeping 2*D*tan(fov/2) constant
         val origHalfW = 3.0 * kotlin.math.tan(Math.toRadians(60.0 * 0.5))
         val out = FloatArray(2)
@@ -331,18 +331,36 @@ class ScreenReadoutAndPrefsTest {
         val newHalfW = out[1] * kotlin.math.tan(Math.toRadians(out[0] * 0.5))
         assertEquals(origHalfW, newHalfW, 1e-3)
 
-        // Pushing far past 30 deg min FOV stops at exact D_max = halfW / tan(15 deg) with hitLimit = true
-        val hitMinFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 2.0f, 8.0f, out)
+        // C2: Small 30 deg screen at 2.0 m pushes past old 30 deg floor all the way to 12 deg (~5.10 m)!
+        val hitMinFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(30f, 2.0f, 12.0f, out)
         assertTrue(hitMinFov)
-        assertEquals(ScreenReadout.FOV_MIN_DEG, out[0], 1e-3f)
-        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(15.0))).toFloat()
+        assertEquals(ScreenReadout.DIST_FOV_MIN_DEG, out[0], 1e-3f)
+        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(15.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
         assertEquals(expectedMaxD, out[1], 1e-3f)
 
-        // Pulling closer past 90 deg max FOV stops at exact D_min = halfW / tan(45 deg) with hitLimit = true
-        val hitMaxFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(62f, 6.0f, 2.0f, out)
+        // C2: Large 80 deg screen at 6.0 m pulls near past old 90 deg cap all the way to 110 deg!
+        val hitMaxFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(80f, 6.0f, 1.2f, out)
         assertTrue(hitMaxFov)
-        assertEquals(ScreenReadout.FOV_MAX_DEG, out[0], 1e-3f)
-        val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(31.0))).toFloat()
+        assertEquals(ScreenReadout.DIST_FOV_MAX_DEG, out[0], 1e-3f)
+        val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(40.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
         assertEquals(expectedMinD, out[1], 1e-3f)
+
+        // C2: 50 deg screen at 3.0 m travels the full 1.2..12.0 m range without hitting angular clamp
+        val hitFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 12.0f, out)
+        assertTrue(hitFar)
+        assertEquals(12.0f, out[1], 1e-3f)
+        assertTrue(out[0] > 12.5f && out[0] < 14.5f)
+        val hitNear = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 1.2f, out)
+        assertTrue(hitNear)
+        assertEquals(1.2f, out[1], 1e-3f)
+        assertTrue(out[0] > 97.0f && out[0] < 101.0f)
+
+        // C4: physicalRefFovDeg is invariant across distance pushes at constant physical width
+        val refAt3 = ScreenReadout.physicalRefFovDeg(50f, 3.0f)
+        val refAt12 = ScreenReadout.physicalRefFovDeg(
+            ScreenReadout.fovDegFromFlatWidth(ScreenReadout.flatWidthMeters(50f, 3.0f), 12.0f),
+            12.0f,
+        )
+        assertEquals(refAt3, refAt12, 1e-3f)
     }
 }

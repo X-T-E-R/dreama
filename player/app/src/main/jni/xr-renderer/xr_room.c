@@ -630,6 +630,40 @@ void worldEyeSize(XrCtx* ctx, int* outW, int* outH) {
     *outH = eyeH;
 }
 
+// Lazily creates ONLY the side-by-side eye swapchain + FBO + depth buffer shared by
+// baked 3D rooms and the C3 non-room ground reference pass (0 extra swapchains when both run).
+static int ensureRoomSwapchain(XrCtx* ctx) {
+    if (ctx->roomSwapchain != XR_NULL_HANDLE && ctx->roomFbo != 0) {
+        return 1;
+    }
+    if (ctx->session == XR_NULL_HANDLE) {
+        return 0;
+    }
+    int eyeW = 0;
+    int eyeH = 0;
+    worldEyeSize(ctx, &eyeW, &eyeH);
+    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create room swapchain",
+                            &ctx->roomSwapchain, &ctx->roomImages, &ctx->roomImageCount)) {
+        return 0;
+    }
+    LOGEV("swapchains alive %d with the room's", ctx->swapchainsAlive);
+
+    glGenRenderbuffers(1, &ctx->roomDepthBuffer);
+    glBindRenderbuffer(GL_RENDERBUFFER, ctx->roomDepthBuffer);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eyeW * ROOM_EYES, eyeH);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    glGenFramebuffers(1, &ctx->roomFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
+                              ctx->roomDepthBuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    ctx->roomEyeWidth = eyeW;
+    ctx->roomEyeHeight = eyeH;
+    return 1;
+}
+
 // Brings up everything the room draws with, the first frame that asks for it.
 // A swapchain made mid session, the way the panels' art arrives.
 static int initRoom(XrCtx* ctx) {
@@ -643,33 +677,13 @@ static int initRoom(XrCtx* ctx) {
 
     // The side by side colour swapchain and the depth buffer come to a couple
     // of hundred megabytes, which is the reason none of it exists until a room
-    // is picked
+    // or the C3 ground reference needs it
     int tier = ctx->envResTier;
-    int eyeW;
-    int eyeH;
-    worldEyeSize(ctx, &eyeW, &eyeH);
-
-    // Side by side, the same arrangement the video swapchain uses in stereo
-    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create room swapchain",
-                            &ctx->roomSwapchain, &ctx->roomImages, &ctx->roomImageCount)) {
+    if (!ensureRoomSwapchain(ctx)) {
         return 0;
     }
-    LOGEV("swapchains alive %d with the room's", ctx->swapchainsAlive);
-
-    // The one pass in here that needs a depth buffer, since it is the only one
-    // drawing geometry that can be in front of other geometry
-    glGenRenderbuffers(1, &ctx->roomDepthBuffer);
-    glBindRenderbuffer(GL_RENDERBUFFER, ctx->roomDepthBuffer);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eyeW * ROOM_EYES, eyeH);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-
-    // Colour comes from whichever swapchain image the frame acquires, so only
-    // the depth attachment can be made once
-    glGenFramebuffers(1, &ctx->roomFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
-                              ctx->roomDepthBuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    int eyeW = ctx->roomEyeWidth;
+    int eyeH = ctx->roomEyeHeight;
 
     GLuint vs = compileShader(GL_VERTEX_SHADER, ROOM_VERTEX_SRC);
     GLuint fs = compileShader(GL_FRAGMENT_SHADER, ROOM_FRAGMENT_SRC);
@@ -739,13 +753,12 @@ static int initRoom(XrCtx* ctx) {
     return 1;
 }
 
-// Where both eyes are this frame. Only the room needs this, so it is only
-// asked for while a room is on.
-static int locateRoomViews(XrCtx* ctx) {
+// Where both eyes are this frame in the requested reference space.
+static int locateViewsInSpace(XrCtx* ctx, XrSpace space) {
     XrViewLocateInfo locateInfo = { XR_TYPE_VIEW_LOCATE_INFO };
     locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     locateInfo.displayTime = ctx->predictedDisplayTime;
-    locateInfo.space = ctx->localSpace;
+    locateInfo.space = space;
 
     XrViewState state = { XR_TYPE_VIEW_STATE };
     XrView views[ROOM_EYES];
@@ -771,6 +784,10 @@ static int locateRoomViews(XrCtx* ctx) {
     }
     ctx->roomViewsValid = 1;
     return 1;
+}
+
+static int locateRoomViews(XrCtx* ctx) {
+    return locateViewsInSpace(ctx, ctx->localSpace);
 }
 
 // Everything the room has to have built or rebuilt before it can be drawn.
@@ -958,6 +975,171 @@ void renderRoom(XrCtx* ctx) {
     XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(ctx->roomSwapchain, &release);
     ctx->roomRendered = 1;
+}
+
+// Part C (C3): Lazily initializes the single floor-quad shader & static 4-vertex VBO for the
+// adjust ground reference. Zero per-frame allocations; reuses ctx->roomSwapchain & ctx->roomFbo.
+static int initGroundRef(XrCtx* ctx) {
+    if (ctx->groundProgramReady) {
+        return ensureRoomSwapchain(ctx);
+    }
+    if (ctx->groundProgramFailed || ctx->session == XR_NULL_HANDLE) {
+        return 0;
+    }
+    ctx->groundProgramFailed = 1;
+    if (!ensureRoomSwapchain(ctx)) {
+        return 0;
+    }
+    GLuint vs = compileShader(GL_VERTEX_SHADER, GROUND_REF_VERTEX_SRC);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, GROUND_REF_FRAGMENT_SRC);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) glDeleteShader(vs);
+        if (fs != 0) glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "a_xz");
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(prog, sizeof(log), NULL, log);
+        LOGE("ground ref program link failed: %s", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    static const float FLOOR_QUAD_XZ[8] = {
+        -1.0f, -1.0f,
+         1.0f, -1.0f,
+        -1.0f,  1.0f,
+         1.0f,  1.0f
+    };
+    glGenBuffers(1, &ctx->groundVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->groundVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(FLOOR_QUAD_XZ), FLOOR_QUAD_XZ, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    ctx->groundProgram = prog;
+    ctx->groundViewProjUniform = glGetUniformLocation(prog, "u_viewproj");
+    ctx->groundQuadCenterUniform = glGetUniformLocation(prog, "u_quadCenter");
+    ctx->groundHalfExtentUniform = glGetUniformLocation(prog, "u_halfExtent");
+    ctx->groundHeadXZUniform = glGetUniformLocation(prog, "u_headXZ");
+    ctx->groundLineAUniform = glGetUniformLocation(prog, "u_lineA");
+    ctx->groundLineBUniform = glGetUniformLocation(prog, "u_lineB");
+    ctx->groundHeightUniform = glGetUniformLocation(prog, "u_heightAboveFloor");
+    ctx->groundShowGridUniform = glGetUniformLocation(prog, "u_showGrid");
+    ctx->groundAlphaUniform = glGetUniformLocation(prog, "u_alpha");
+    ctx->groundFadeDistUniform = glGetUniformLocation(prog, "u_gridFadeDist");
+    ctx->groundProgramReady = 1;
+    ctx->groundProgramFailed = 0;
+    return 1;
+}
+
+void renderGroundRef(XrCtx* ctx, XrSpace space, XrPosef screenPose,
+                     float screenWidth, float screenHeight, float screenRadius,
+                     int screenCurved, int headLocked, int showGrid, float alpha) {
+    ctx->groundRefRendered = 0;
+    if (ctx == NULL || alpha <= 0.001f || !initGroundRef(ctx)) {
+        return;
+    }
+    if (!locateViewsInSpace(ctx, space)) {
+        return;
+    }
+    float headX = headLocked ? 0.0f : ctx->headPos.x;
+    float headY = headLocked ? 0.0f : ctx->headPos.y;
+    float headZ = headLocked ? 0.0f : ctx->headPos.z;
+    int hasStageFloor = 0;
+    float stageFloorY = 0.0f;
+    if (!headLocked && ctx->stageSpace != XR_NULL_HANDLE) {
+        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+        if (XR_SUCCEEDED(xrLocateSpace(ctx->stageSpace, ctx->localSpace,
+                                       ctx->predictedDisplayTime, &loc))
+                && (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+            float y = loc.pose.position.y;
+            if (y < headY - 0.30f && y > headY - 3.00f) {
+                hasStageFloor = 1;
+                stageFloorY = y;
+            }
+        }
+    }
+    float floorY = screenComputeGroundFloorY(hasStageFloor, stageFloorY, headY);
+    Vec3 lineA, lineB;
+    float heightAboveFloor = 0.0f;
+    screenComputeGroundLine(screenPose, screenWidth, screenHeight, screenRadius,
+                            screenCurved, floorY, &lineA, &lineB, &heightAboveFloor);
+
+    // Centre the 36 m x 36 m floor quad midway between head and screen so both the
+    // 14 m grid radius around the head and a 12 m distant screen bottom line stay inside.
+    float midX = 0.5f * (headX + 0.5f * (lineA.x + lineB.x));
+    float midZ = 0.5f * (headZ + 0.5f * (lineA.z + lineB.z));
+
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (!checkXr(xrAcquireSwapchainImage(ctx->roomSwapchain, &acquire, &index),
+                 "acquire ground ref image")) {
+        return;
+    }
+    XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wait.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(ctx->roomSwapchain, &wait);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           ctx->roomImages[index].image, 0);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, ctx->roomEyeWidth * ROOM_EYES, ctx->roomEyeHeight);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(ctx->groundProgram);
+    glUniform3f(ctx->groundQuadCenterUniform, midX, floorY, midZ);
+    glUniform1f(ctx->groundHalfExtentUniform, 18.0f);
+    glUniform2f(ctx->groundHeadXZUniform, headX, headZ);
+    glUniform2f(ctx->groundLineAUniform, lineA.x, lineA.z);
+    glUniform2f(ctx->groundLineBUniform, lineB.x, lineB.z);
+    glUniform1f(ctx->groundHeightUniform, heightAboveFloor);
+    glUniform1f(ctx->groundShowGridUniform, showGrid ? 1.0f : 0.0f);
+    glUniform1f(ctx->groundAlphaUniform, alpha);
+    glUniform1f(ctx->groundFadeDistUniform, SCREEN_GROUND_GRID_FADE_M);
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->groundVbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (const void*)0);
+
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * ctx->roomEyeWidth, 0, ctx->roomEyeWidth, ctx->roomEyeHeight);
+        float proj[16];
+        float view[16];
+        float viewProj[16];
+        projectionFromFov(proj, ctx->roomViews[eye].fov, ROOM_NEAR_M, 60.0f);
+        viewFromPose(view, ctx->roomViews[eye].pose);
+        matMul(viewProj, proj, view);
+        glUniformMatrix4fv(ctx->groundViewProjUniform, 1, GL_FALSE, viewProj);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    glEnableVertexAttribArray(1);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(ctx->roomSwapchain, &release);
+    ctx->groundRefSpace = space;
+    ctx->groundRefRendered = 1;
 }
 
 // One atlas slot, dropped. Every upload makes a fresh texture, so nothing of

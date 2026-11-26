@@ -46,10 +46,10 @@ static void testInchesAndNorms(void) {
     CHECK(screenSizePresetIndex(80.0f) == SCREEN_PRESET_GIANT);
     CHECK(screenSizePresetIndex(54.0f) == SCREEN_PRESET_NONE);
 
-    // Log distance scale and linear size scale endpoints & detents
-    CHECK_NEAR(screenDistNorm(2.0f), 0.0f, 1e-5);
-    CHECK_NEAR(screenDistNorm(8.0f), 1.0f, 1e-5);
-    CHECK_NEAR(screenDistNorm(4.0f), 0.5f, 1e-5); // geometric midpoint of 2..8
+    // Log distance scale (C2: 1.2..12.0 m) and linear size scale (30..90 deg) endpoints & detents
+    CHECK_NEAR(screenDistNorm(1.2f), 0.0f, 1e-5);
+    CHECK_NEAR(screenDistNorm(12.0f), 1.0f, 1e-5);
+    CHECK_NEAR(screenDistNorm(sqrtf(1.2f * 12.0f)), 0.5f, 1e-5); // geometric midpoint of 1.2..12
     CHECK_NEAR(screenSizeNorm(30.0f), 0.0f, 1e-5);
     CHECK_NEAR(screenSizeNorm(60.0f), 0.5f, 1e-5);
     CHECK_NEAR(screenSizeNorm(90.0f), 1.0f, 1e-5);
@@ -95,13 +95,13 @@ static void testCurvatureFormulaAndAngularInvariance(void) {
         }
     }
 
-    // Unified screenPlacementForFov (Review #7 & #8):
-    // 2 m, 100% curvature, oversized target FOV clamps to 90 deg (never wraps 229 deg!)
+    // Unified screenPlacementForFov (Review #7 & #8 + C2 12..110 deg angular width range):
+    // 2 m, 100% curvature, oversized target FOV clamps to 110 deg (never wraps 229 deg!)
     float w2, r2;
     screenPlacementForFov(160.0f, 2.0f, 1.0f, 1, &w2, &r2);
     CHECK_NEAR(r2, 2.0f, 1e-4);
-    CHECK_NEAR(cylinderAngle(w2, r2), (float)M_PI * 0.5f, 1e-3); // exact 90 deg arc
-    CHECK_NEAR(screenFovFromPlacement(w2, 2.0f, r2, 1), 90.0f, 0.05);
+    CHECK_NEAR(cylinderAngle(w2, r2), 110.0f * (float)M_PI / 180.0f, 1e-3); // exact 110 deg arc
+    CHECK_NEAR(screenFovFromPlacement(w2, 2.0f, r2, 1), 110.0f, 0.05);
 
     // 8 m @ 62 deg and 90 deg flat are NEVER truncated to 8 m (SCREEN_MAX_WIDTH = 16 m)
     float w8_62, r8_62, w8_90, r8_90;
@@ -894,16 +894,16 @@ static void testF4DetentTickWithoutFreezeAndLimits(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
 
-    // 4. F4(a): Distance push forward stops cleanly when angular FOV hits 30 deg min, with LIMIT haptic!
-    //    From 50 deg @ 2.0 m: halfW = 2*tan(25 deg) = 0.932615 m -> D_max = halfW/tan(15 deg) = 3.48057 m!
+    // 4. F4(a) + C2: Distance push forward stops cleanly when angular width hits 12 deg min, with LIMIT haptic!
+    //    From 30 deg @ 2.0 m: halfW = 2*tan(15 deg) = 0.53590 m -> D_max = halfW/tan(6 deg) = 5.0987 m!
     screenInputInit(&st);
     f = baseFrame(MS(5000), 0.1f);
-    f.curFovDeg = 50.0f;
+    f.curFovDeg = 30.0f;
     f.curDistM = 2.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
     int limitCount = 0;
-    for (int step = 1; step <= 25; step++) {
+    for (int step = 1; step <= 35; step++) {
         f.nowNs = MS(5000 + step * 100);
         f.dt = 0.1f;
         f.rStickY = 1.0f;
@@ -912,21 +912,21 @@ static void testF4DetentTickWithoutFreezeAndLimits(void) {
             limitCount++;
         }
     }
-    float expectedDistAt30 = (2.0f * tanf(25.0f * (float)M_PI / 180.0f)) / tanf(15.0f * (float)M_PI / 180.0f);
-    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-3f);
-    CHECK_NEAR(res.distM, expectedDistAt30, 1e-3f);
+    float expectedDistAt12 = (2.0f * tanf(15.0f * (float)M_PI / 180.0f)) / tanf(6.0f * (float)M_PI / 180.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, expectedDistAt12, 1e-3f);
     CHECK(limitCount == 1); // latched: fires ONCE at limit!
 
-    // 5. F4(a): Pulling distance closer stops cleanly when angular FOV hits 90 deg max, with LIMIT haptic!
-    //    From 62 deg @ 6.0 m: halfW = 6*tan(31 deg) = 3.60516 m -> D_min = halfW/tan(45 deg) = 3.60516 m!
+    // 5. F4(a) + C2: Pulling distance closer stops cleanly when angular width hits 110 deg max, with LIMIT haptic!
+    //    From 80 deg @ 6.0 m: halfW = 6*tan(40 deg) = 5.03460 m -> D_min = halfW/tan(55 deg) = 3.52527 m!
     screenInputInit(&st);
     f = baseFrame(MS(8000), 0.1f);
-    f.curFovDeg = 62.0f;
+    f.curFovDeg = 80.0f;
     f.curDistM = 6.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
     limitCount = 0;
-    for (int step = 1; step <= 25; step++) {
+    for (int step = 1; step <= 35; step++) {
         f.nowNs = MS(8000 + step * 100);
         f.dt = 0.1f;
         f.rStickY = -1.0f;
@@ -935,9 +935,9 @@ static void testF4DetentTickWithoutFreezeAndLimits(void) {
             limitCount++;
         }
     }
-    float expectedDistAt90 = 6.0f * tanf(31.0f * (float)M_PI / 180.0f);
-    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
-    CHECK_NEAR(res.distM, expectedDistAt90, 1e-3f);
+    float expectedDistAt110 = (6.0f * tanf(40.0f * (float)M_PI / 180.0f)) / tanf(55.0f * (float)M_PI / 180.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, expectedDistAt110, 1e-3f);
     CHECK(limitCount == 1);
 }
 
@@ -1994,12 +1994,12 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     screenComputeStickBadgePose(aimBadge, origin, cMid, 1, 0, &bp, &hystShifted);
     CHECK(hystShifted == 0);
 
-    // --- A12: One haptic tick at FOV 30/90 limit during distance push, silence until stick centres ---
+    // --- A12 + C2: One haptic tick at distance angular-width limit (12/110 deg), silence until stick centres ---
     ScreenInputState st;
     screenInputInit(&st);
     ScreenInputResult res;
     ScreenInputFrame f = baseFrame(MS(1000), 0.016f);
-    f.curFovDeg = 30.2f; // just above 30 deg min FOV
+    f.curFovDeg = 12.2f; // just above 12 deg min distance angular width
     f.curDistM = 3.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
@@ -2007,19 +2007,19 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     int limitTicks = 0;
     for (int i = 1; i <= 25; i++) {
         f.nowNs = MS(1000 + i * 16);
-        f.rStickY = 1.0f; // push farther -> shrinks FOV to 30 deg floor
+        f.rStickY = 1.0f; // push farther -> shrinks FOV to 12 deg distance floor
         f.rStickX = 0.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
             limitTicks++;
         }
         if (i >= 5) {
-            // Badge MUST dim the FAR direction while blocked at FOV 30 deg
+            // Badge MUST dim the FAR direction while blocked at 12 deg
             CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
         }
     }
     CHECK(limitTicks == 1); // Exactly ONE tick, never buzzes repeatedly!
-    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-2f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-2f);
 
     // Return stick Y to centre -> latch resets, pushing forward again emits ONE tick
     f.nowNs = MS(1500);
@@ -2035,10 +2035,10 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
 
-    // Same for pulling nearer into FOV 90 deg ceiling
+    // Same for pulling nearer into 110 deg distance ceiling
     screenInputInit(&st);
     f = baseFrame(MS(2000), 0.016f);
-    f.curFovDeg = 89.8f;
+    f.curFovDeg = 109.8f;
     f.curDistM = 3.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
@@ -2046,7 +2046,7 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     int nearTicks = 0;
     for (int i = 1; i <= 25; i++) {
         f.nowNs = MS(2000 + i * 16);
-        f.rStickY = -1.0f; // pull nearer -> widens FOV to 90 deg ceiling
+        f.rStickY = -1.0f; // pull nearer -> widens FOV to 110 deg ceiling
         f.rStickX = 0.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
@@ -2057,7 +2057,7 @@ static void testPartAReviewFixesA1A2A7A12(void) {
         }
     }
     CHECK(nearTicks == 1);
-    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-2f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MAX_DEG, 1e-2f);
 }
 
 // G1: Stick badge hold delay (120 ms), fade-in (100 ms), fade-out (150 ms), arming rules,
@@ -2190,18 +2190,24 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.stickBadgeArmed == 0);
 
-    // 4. 4-direction limit bitmask
+    // 4. 4-direction limit bitmask (C2: distance uses 1.2..12 m & 12..110 deg; size keeps 30..90 deg)
     CHECK(screenComputeStickBadgeLimits(50.0f, 3.0f, 0, 0) == 0);
-    int limMaxFov = screenComputeStickBadgeLimits(90.0f, 3.0f, 0, 0);
-    CHECK((limMaxFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
-    CHECK((limMaxFov & STICK_BADGE_LIMIT_NEAR) != 0);
-    CHECK((limMaxFov & STICK_BADGE_LIMIT_SHRINK) == 0);
-    int limMinFov = screenComputeStickBadgeLimits(30.0f, 3.0f, 0, 0);
-    CHECK((limMinFov & STICK_BADGE_LIMIT_SHRINK) != 0);
-    CHECK((limMinFov & STICK_BADGE_LIMIT_FAR) != 0);
-    int limMaxDist = screenComputeStickBadgeLimits(60.0f, 8.0f, 0, 0);
+    int limMaxSizeFov = screenComputeStickBadgeLimits(90.0f, 3.0f, 0, 0);
+    CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
+    CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_NEAR) == 0); // 90 deg can still pull closer up to 110 deg!
+    CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_SHRINK) == 0);
+    int limMinSizeFov = screenComputeStickBadgeLimits(30.0f, 3.0f, 0, 0);
+    CHECK((limMinSizeFov & STICK_BADGE_LIMIT_SHRINK) != 0);
+    CHECK((limMinSizeFov & STICK_BADGE_LIMIT_FAR) == 0); // 30 deg can still push farther down to 12 deg!
+    int limMaxDistFov = screenComputeStickBadgeLimits(110.0f, 3.0f, 0, 0);
+    CHECK((limMaxDistFov & STICK_BADGE_LIMIT_NEAR) != 0);
+    CHECK((limMaxDistFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
+    int limMinDistFov = screenComputeStickBadgeLimits(12.0f, 3.0f, 0, 0);
+    CHECK((limMinDistFov & STICK_BADGE_LIMIT_FAR) != 0);
+    CHECK((limMinDistFov & STICK_BADGE_LIMIT_SHRINK) != 0);
+    int limMaxDist = screenComputeStickBadgeLimits(50.0f, 12.0f, 0, 0);
     CHECK((limMaxDist & STICK_BADGE_LIMIT_FAR) != 0);
-    int limMinDist = screenComputeStickBadgeLimits(50.0f, 2.0f, 0, 0);
+    int limMinDist = screenComputeStickBadgeLimits(50.0f, 1.2f, 0, 0);
     CHECK((limMinDist & STICK_BADGE_LIMIT_NEAR) != 0);
 
     // 5. Placement: 6 cm above + 16 cm forward along aim -Z, upright billboard toward head
@@ -2257,6 +2263,159 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
     CHECK(shiftedLeft.position.x < baseLeft.position.x - 0.05f); // shifted outward (-X left)
 }
 
+// Part C: C2 (distance 1.2..12 m, distance angular-width limits 12..110 deg separate from size 30..90 deg,
+// saved poses outside old limits) + C3 (ground reference visibility predicate, 600 ms hold + 250 ms fade,
+// passthrough line+glow only, floor height & screen-bottom floor line geometry).
+static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
+    // --- C2: Distance range 1.2..12.0 m & angular width 12..110 deg ---
+    CHECK_NEAR(screenClampDist(0.5f), 1.2f, 1e-4f);
+    CHECK_NEAR(screenClampDist(20.0f), 12.0f, 1e-4f);
+    CHECK_NEAR(screenDistNorm(1.2f), 0.0f, 1e-4f);
+    CHECK_NEAR(screenDistNorm(12.0f), 1.0f, 1e-4f);
+
+    // 1. Default 50 deg screen at 3.0 m (W = 2.798 m) travels the ENTIRE 1.2..12.0 m range!
+    float fov = 0.0f, dist = 0.0f;
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 12.0f, &fov, &dist) == 1); // hits 12 m dist cap
+    CHECK_NEAR(dist, 12.0f, 1e-3f);
+    CHECK(fov > 12.5f && fov < 14.5f); // ~13.3 deg, cleanly below old 30 deg clamp!
+    CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(50.0f, 3.0f), 1e-3f);
+
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 1.2f, &fov, &dist) == 1); // hits 1.2 m dist cap
+    CHECK_NEAR(dist, 1.2f, 1e-3f);
+    CHECK(fov > 97.0f && fov < 101.0f); // ~98.7 deg, cleanly above old 90 deg clamp!
+    CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(50.0f, 3.0f), 1e-3f);
+
+    // 2. Small 30 deg screen at 2.0 m can travel far past old 30 deg floor down to 12 deg (~5.10 m)!
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(30.0f, 2.0f, 4.0f, &fov, &dist) == 0);
+    CHECK_NEAR(dist, 4.0f, 1e-3f);
+    CHECK(fov < 16.0f && fov > 14.5f); // ~15.27 deg
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(30.0f, 2.0f, 12.0f, &fov, &dist) == 1);
+    CHECK_NEAR(fov, 12.0f, 1e-3f);
+    CHECK(dist > 5.0f && dist < 5.2f);
+
+    // 3. Size axis keeps 30..90 deg limits; when starting at 18 deg (from a far push),
+    //    shrinking hits size limit without snapping up to 30 deg, while enlarging grows smoothly!
+    ScreenInputState st;
+    screenInputInit(&st);
+    ScreenInputResult res;
+    ScreenInputFrame f = baseFrame(MS(1000), 0.1f);
+    f.curFovDeg = 18.0f;
+    f.curDistM = 8.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.fovDeg, 18.0f, 1e-3f); // saved/current pose outside 30..90 loads cleanly!
+
+    f.nowNs = MS(1100);
+    f.rStickX = -1.0f; // try shrinking below 30 deg
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.fovDeg, 18.0f, 1e-3f); // stays 18 deg, NEVER snaps to 30 deg!
+    CHECK(res.hapticEvent == SCREEN_HAPTIC_LIMIT);
+
+    f.nowNs = MS(1200);
+    f.rStickX = 1.0f; // enlarge smoothly from 18 deg
+    screenInputStep(&st, &f, &res);
+    CHECK(res.fovDeg > 19.5f && res.fovDeg < 22.0f); // smooth +2.4 deg/step, no jump to 30 deg!
+
+    // Enlarge all the way -> stops cleanly at size-axis max 90 deg
+    for (int i = 1; i <= 40; i++) {
+        f.nowNs = MS(1200 + i * 100);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
+
+    // Saved wide pose at 12 m @ 105 deg fits inside SCREEN_MAX_WIDTH = 36 m without truncation
+    float w12_105 = 0.0f, r12_105 = 0.0f;
+    screenPlacementForFov(105.0f, 12.0f, 0.0f, 1, &w12_105, &r12_105);
+    CHECK_NEAR(w12_105, screenFlatWidth(105.0f, 12.0f), 1e-2f);
+    CHECK(w12_105 > 30.0f && w12_105 <= SCREEN_MAX_WIDTH);
+
+    // --- C3: Ground reference visibility predicate & 600 ms hold + 250 ms fade timing ---
+    ScreenGroundRefState gr;
+    ScreenGroundRefOut gout;
+    screenGroundRefReset(&gr);
+
+    // Never visible at idle
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(1000), &gout);
+    CHECK(gout.visible == 0 && gout.showGrid == 0 && gout.showLineAndGlow == 0);
+    CHECK_NEAR(gout.alpha, 0.0f, 1e-5f);
+
+    // Never visible in PC streaming (localMedia = 0) or in a 3D room (inRoom = 1)
+    screenGroundRefStep(&gr, 0, 0, 0, 1, MS(1100), &gout);
+    CHECK(gout.visible == 0);
+    screenGroundRefStep(&gr, 1, 1, 0, 1, MS(1200), &gout);
+    CHECK(gout.visible == 0);
+
+    // Non-room, non-passthrough local adjust -> grid + line + glow at alpha 1.0
+    screenGroundRefStep(&gr, 1, 0, 0, 1, MS(2000), &gout);
+    CHECK(gout.visible == 1 && gout.showGrid == 1 && gout.showLineAndGlow == 1);
+    CHECK_NEAR(gout.alpha, 1.0f, 1e-5f);
+
+    // Passthrough local adjust -> ONLY line & glow (no grid!)
+    screenGroundRefStep(&gr, 1, 0, 1, 1, MS(2100), &gout);
+    CHECK(gout.visible == 1 && gout.showGrid == 0 && gout.showLineAndGlow == 1);
+    CHECK_NEAR(gout.alpha, 1.0f, 1e-5f);
+
+    // Release adjust at 3000 ms -> holds at alpha 1.0 for 600 ms (3000..3600 ms)
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(3000), &gout);
+    CHECK(gout.visible == 1 && gout.showGrid == 1 && gout.showLineAndGlow == 1);
+    CHECK_NEAR(gout.alpha, 1.0f, 1e-5f);
+
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(3599), &gout);
+    CHECK(gout.visible == 1);
+    CHECK_NEAR(gout.alpha, 1.0f, 1e-4f);
+
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(3600), &gout);
+    CHECK(gout.visible == 1);
+    CHECK_NEAR(gout.alpha, 1.0f, 1e-4f);
+
+    // Fades linearly over 250 ms (3600..3850 ms): halfway at 3725 ms -> alpha = 0.5
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(3725), &gout);
+    CHECK(gout.visible == 1 && gout.showGrid == 1);
+    CHECK_NEAR(gout.alpha, 0.5f, 1e-3f);
+
+    // Gone cleanly at 3850 ms (600 + 250 ms) and stays gone
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(3850), &gout);
+    CHECK(gout.visible == 0 && gout.showGrid == 0 && gout.showLineAndGlow == 0);
+    CHECK_NEAR(gout.alpha, 0.0f, 1e-5f);
+
+    // Re-entering adjust mid-fade restores alpha = 1.0; entering a room hides immediately
+    screenGroundRefStep(&gr, 1, 0, 0, 1, MS(4000), &gout);
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(4100), &gout);
+    screenGroundRefStep(&gr, 1, 0, 0, 0, MS(4825), &gout); // halfway through fade
+    CHECK_NEAR(gout.alpha, 0.5f, 1e-3f);
+    screenGroundRefStep(&gr, 1, 0, 0, 1, MS(4850), &gout);
+    CHECK(gout.visible == 1);
+    CHECK_NEAR(gout.alpha, 1.0f, 1e-5f);
+    screenGroundRefStep(&gr, 1, 1, 0, 0, MS(4900), &gout); // entered room
+    CHECK(gout.visible == 0);
+
+    // Floor height: known stage floor vs fallback headY - 1.2 m
+    CHECK_NEAR(screenComputeGroundFloorY(1, -1.35f, 0.2f), -1.35f, 1e-5f);
+    CHECK_NEAR(screenComputeGroundFloorY(0, -1.35f, 0.2f), -1.0f, 1e-5f);
+
+    // Floor line lies directly under screen's bottom edge at y = floorY and tracks distance
+    XrPosef sp3 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.3f, -3.0f } };
+    Vec3 a3, b3;
+    float h3 = 0.0f;
+    screenComputeGroundLine(sp3, 2.8f, 1.575f, 0.0f, 0, -1.2f, &a3, &b3, &h3);
+    CHECK_NEAR(a3.x, -1.4f, 1e-4f);
+    CHECK_NEAR(b3.x,  1.4f, 1e-4f);
+    CHECK_NEAR(a3.y, -1.2f, 1e-4f);
+    CHECK_NEAR(b3.y, -1.2f, 1e-4f);
+    CHECK_NEAR(a3.z, -3.0f, 1e-4f);
+    CHECK_NEAR(b3.z, -3.0f, 1e-4f);
+    CHECK_NEAR(h3, (0.3f - 1.575f * 0.5f) - (-1.2f), 1e-4f);
+
+    XrPosef sp8 = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.3f, -8.0f } };
+    Vec3 a8, b8;
+    float h8 = 0.0f;
+    screenComputeGroundLine(sp8, 2.8f, 1.575f, 0.0f, 0, -1.2f, &a8, &b8, &h8);
+    CHECK_NEAR(a8.z, -8.0f, 1e-4f);
+    CHECK_NEAR(b8.z, -8.0f, 1e-4f);
+    CHECK_NEAR(b8.x - a8.x, 2.8f, 1e-4f);
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -2283,5 +2442,6 @@ int main(void) {
     testG2DragSequenceSaveRestoreRecentreAndSettingOff();
     testPartAReviewFixesA1A2A7A12();
     testG1StickBadgeTimingArmingLimitsAndPose();
+    testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine();
     return checksDone("xr_screen_ctrl");
 }

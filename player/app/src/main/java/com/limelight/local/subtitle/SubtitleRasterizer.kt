@@ -511,7 +511,7 @@ class SubtitleRasterizer {
         settings: SubtitleSettings,
         screenFovDeg: Float,
     ) {
-        val fov = screenFovDeg.coerceIn(30.0f, 90.0f)
+        val fov = screenFovDeg.coerceIn(12.0f, 110.0f)
         val pxPerDeg = width.toFloat() / fov
         val fontDeg = settings.fontAngularDeg()
         var fontPx = (fontDeg * pxPerDeg).coerceIn(28f, 96f)

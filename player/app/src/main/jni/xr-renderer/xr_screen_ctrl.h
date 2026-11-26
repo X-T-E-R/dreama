@@ -15,11 +15,11 @@
 // ============================================================================
 
 // Unified screen physical width bounds (metres).
-// Max 16.0 m matches 90 deg flat width at 8.0 m (2 * 8 * tan(45 deg)) so VR
-// screen adjust, corner resize, cog slider, pose restore, and 2D prefs all
-// share the exact same upper bound without truncating 62 deg @ 8 m.
+// Max 36.0 m covers 110 deg flat width at 12.0 m (2 * 12 * tan(55 deg) = 34.28 m)
+// so VR screen adjust, corner resize, cog slider, pose restore, and 2D prefs all
+// share the exact same upper bound without truncating far/wide poses (C2).
 #define SCREEN_MIN_WIDTH          0.25f
-#define SCREEN_MAX_WIDTH          16.0f
+#define SCREEN_MAX_WIDTH          36.0f
 
 // Grab modes shared between applyGrab (xr_input.c) and glue guards
 #define GRAB_NONE   0
@@ -27,15 +27,19 @@
 #define GRAB_RESIZE 2
 #define GRAB_SPHERE 3
 
-// Screen size (horizontal angular width, degrees) and detents (§6.12)
+// Screen size (horizontal angular width, degrees) and detents (§6.12).
+// Size axis (stick X / size slider) keeps 30..90 deg; distance push (stick Y /
+// distance slider, C2) allows resulting angular width 12..110 deg across 1.2..12 m.
 #define SCREEN_FOV_MIN_DEG        30.0f
 #define SCREEN_FOV_MAX_DEG        90.0f
+#define SCREEN_DIST_FOV_MIN_DEG   12.0f
+#define SCREEN_DIST_FOV_MAX_DEG   110.0f
 #define SCREEN_FOV_DEFAULT_DEG    50.0f
 #define SCREEN_FOV_DETENT_COUNT   4
 
-// Screen viewing distance (metres, logarithmic scale) and detents (§6.12)
-#define SCREEN_DIST_MIN_M         2.0f
-#define SCREEN_DIST_MAX_M         8.0f
+// Screen viewing distance (metres, logarithmic scale) and detents (C2: 1.2..12.0 m)
+#define SCREEN_DIST_MIN_M         1.2f
+#define SCREEN_DIST_MAX_M         12.0f
 #define SCREEN_DIST_DEFAULT_M     3.0f
 #define SCREEN_DIST_DETENT_COUNT  3
 
@@ -356,18 +360,42 @@ typedef struct {
     int limitMask;
 } ScreenStickBadgeOut;
 
+// C3: Ground reference grid + screen-bottom floor line + contact glow timing & geometry
+#define SCREEN_GROUND_HOLD_NS         600000000LL // 600 ms hold after stick adjust ends
+#define SCREEN_GROUND_FADE_NS         250000000LL // 250 ms fade-out after hold
+#define SCREEN_GROUND_FALLBACK_DROP_M 1.2f        // 1.2 m below head if floor height unknown
+#define SCREEN_GROUND_GRID_CELL_M     1.0f        // 1 m floor grid cells
+#define SCREEN_GROUND_GRID_FADE_M     14.0f       // grid lines fade out by 14 m
+
+typedef struct {
+    int active;
+    int wasAdjusting;
+    int64_t releaseNs;
+} ScreenGroundRefState;
+
+typedef struct {
+    int visible;
+    int showGrid;
+    int showLineAndGlow;
+    float alpha;
+} ScreenGroundRefOut;
+
 // ---- Screen size, distance, inches & curvature math ----
 
 extern const float SCREEN_FOV_DETENTS[SCREEN_FOV_DETENT_COUNT];
 extern const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT];
 
 float screenClampFov(float fovDeg);
+float screenClampDistFov(float fovDeg);
 float screenClampDist(float distM);
 float screenFlatWidth(float fovDeg, float distM);
 float screenFovFromFlatWidth(float flatW, float distM);
-// F4: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
-// Stops at distance [SCREEN_DIST_MIN_M..SCREEN_DIST_MAX_M] and FOV [SCREEN_FOV_MIN_DEG..SCREEN_FOV_MAX_DEG].
-// Returns 1 if clamped against either distance or FOV limit in the direction of movement.
+// C4: Angular FOV that the screen's physical width would subtend at the default 3.0 m distance.
+// Invariant across distance pushes (constant physical width) and equal to fovDeg at 3.0 m.
+float screenPhysicalRefFovDeg(float fovDeg, float distM);
+// F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
+// Limited only by distance [1.2..12.0 m] and resulting angular width [12..110 deg].
+// Returns 1 if clamped against either distance or angular-width limit in the direction of movement.
 int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float targetDistM,
                                             float* outFovDeg, float* outDistM);
@@ -555,6 +583,16 @@ int screenClassifyLocalTargetWithPaletteYielded(int modalOpen, int hoverKind,
 int screenShouldSuppressLeft(const ScreenInputState* st, int externalGrabActive);
 int screenAllowExternalGrab(int grabMode, const ScreenInputState* st);
 int screenIsExternalGrabBusy(int grabMode);
+
+// C3: Ground reference visibility/timing state machine & floor projection helpers
+void screenGroundRefReset(ScreenGroundRefState* st);
+void screenGroundRefStep(ScreenGroundRefState* st, int localMedia, int inRoom,
+                         int passthrough, int adjusting, int64_t nowNs,
+                         ScreenGroundRefOut* out);
+float screenComputeGroundFloorY(int hasStageFloor, float stageFloorY, float headY);
+void screenComputeGroundLine(XrPosef screenPose, float screenWidth, float screenHeight,
+                             float screenRadius, int screenCurved, float floorY,
+                             Vec3* outA, Vec3* outB, float* outHeightAboveFloor);
 
 // ---- Pure local-playback input state machine ----
 

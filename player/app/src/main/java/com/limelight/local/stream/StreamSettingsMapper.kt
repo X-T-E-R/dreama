@@ -342,11 +342,11 @@ data class Depth3dSettingsSnapshot(
     val fileLog: FileLogMode,
     val rememberSearchHistory: Boolean = true,
     val isGen1Headset: Boolean,
-    val screenFovDeg: Float = ScreenReadout.clampFov(
+    val screenFovDeg: Float = ScreenReadout.clampDistFov(
         ScreenReadout.fovDegFromFlatWidth(actualScreenSizeDm / 10f, actualScreenDistanceDm / 10f),
     ),
     val screenDiagonalInches: Int = ScreenReadout.diagonalInches(
-        ScreenReadout.clampFov(
+        ScreenReadout.clampDistFov(
             ScreenReadout.fovDegFromFlatWidth(actualScreenSizeDm / 10f, actualScreenDistanceDm / 10f),
         ),
         ScreenReadout.clampDist(actualScreenDistanceDm / 10f),
@@ -514,7 +514,7 @@ object StreamSettingsMapper {
             else -> null
         }
         val distM = ScreenReadout.clampDist(cfg.vrDistance / 10f)
-        val fovDeg = ScreenReadout.clampFov(
+        val fovDeg = ScreenReadout.clampDistFov(
             ScreenReadout.fovDegFromFlatWidth(cfg.vrScreenSize / 10f, cfg.vrDistance / 10f),
         )
         val diagInches = ScreenReadout.diagonalInches(fovDeg, distM)
@@ -727,7 +727,7 @@ object StreamSettingsMapper {
             .coerceIn(10, ScreenReadout.MAX_SCREEN_DIST_DM)
         val prevSizeDm = store.getInt(KEY_SCREEN_SIZE, 30)
             .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
-        val fovDeg = ScreenReadout.clampFov(
+        val fovDeg = ScreenReadout.clampDistFov(
             ScreenReadout.fovDegFromFlatWidth(prevSizeDm / 10f, prevDistDm / 10f),
         )
         val newDistM = ScreenReadout.clampDist(meters)

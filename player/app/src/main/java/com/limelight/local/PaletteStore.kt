@@ -303,7 +303,7 @@ object PaletteStore {
             PreferenceConfiguration.VR_ENV_HOME_THEATER
         }
         val clampedDist = ScreenReadout.clampDist(settings.screenDistM)
-        val clampedFov = ScreenReadout.clampFov(settings.screenFovDeg)
+        val clampedFov = ScreenReadout.clampDistFov(settings.screenFovDeg)
         val distDm = (clampedDist * 10f).roundToInt()
             .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
         val sizeDm = (ScreenReadout.flatWidthMeters(clampedFov, clampedDist) * 10f).roundToInt()
