@@ -1344,12 +1344,12 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(1.0f, defSettings.gapDeg, 1e-4f)
         assertEquals(3, defSettings.rows)
 
-        // F3 high screen (+10 deg) -> ABOVE automatically falls back to BELOW (matches C test_overlay.c!)
+        // F3 + A5/A6 high screen (+38 deg) -> ABOVE automatically falls back to BELOW (matches C test_overlay.c!)
         val highFallback = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.ABOVE,
             screenFovDeg = 50.0f,
             screenVFovDeg = 28.125f,
-            screenCenterElevDeg = 10.0f,
+            screenCenterElevDeg = 38.0f,
             cylinderSupported = true,
             roomOn = false,
             roomMaxWidthDeg = 0.0f,
@@ -1365,12 +1365,12 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(-15.0625f, highFallback.topElevDeg, 1e-3f)
         assertEquals(-21.0225f, highFallback.botElevDeg, 1e-3f)
 
-        // F3 low screen (-10 deg) -> BELOW automatically falls back to ABOVE (matches C test_overlay.c!)
+        // F3 + A5/A6 low screen (-34 deg) -> BELOW automatically falls back to ABOVE (matches C test_overlay.c!)
         val lowFallback = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.BELOW,
             screenFovDeg = 50.0f,
             screenVFovDeg = 28.125f,
-            screenCenterElevDeg = -10.0f,
+            screenCenterElevDeg = -34.0f,
             cylinderSupported = true,
             roomOn = false,
             roomMaxWidthDeg = 0.0f,
@@ -1385,6 +1385,87 @@ class DanmakuEngineAndFetcherTest {
         assertTrue((lowFallback.clampMask and XrShared.DANMAKU_CLAMP_BOT_LIMIT) != 0)
         assertEquals(21.0225f, lowFallback.topElevDeg, 1e-3f)
         assertEquals(15.0625f, lowFallback.botElevDeg, 1e-3f)
+    }
+
+    @Test
+    fun a5AndA6NonOverlapOrderAndTiltedScreenPlaneLimitsMatchC() {
+        // A5: Negative gap clamped to >= 1.0 deg (never overlaps picture)
+        val negGap = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.ABOVE,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = 0.0f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = -3.0f,
+            requestedRows = 3,
+        )
+        assertEquals(DanmakuPosition.ABOVE, negGap.effectivePos)
+        assertEquals(1.0f, negGap.gapDeg, 1e-4f)
+        assertEquals(0.0f, negGap.picOverlapBotFrac, 1e-4f)
+
+        // A5 step 1: reduce rows first (3 -> 2 -> 1) keeping >= 1 deg gap
+        val twoRows = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.ABOVE,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = 35.0f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+        )
+        assertEquals(DanmakuPosition.ABOVE, twoRows.effectivePos)
+        assertEquals(2, twoRows.rows)
+        assertEquals(1.0f, twoRows.gapDeg, 1e-4f)
+        assertEquals(0.0f, twoRows.picOverlapBotFrac, 1e-4f)
+
+        // A5 step 3: neither side fits -> 1 row on default/requested side with 1 deg gap
+        val neitherFits = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.ABOVE,
+            screenFovDeg = 90.0f,
+            screenVFovDeg = 103.0f,
+            screenCenterElevDeg = 2.5f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+        )
+        assertEquals(DanmakuPosition.ABOVE, neitherFits.effectivePos)
+        assertEquals(1, neitherFits.rows)
+        assertEquals(1.0f, neitherFits.gapDeg, 1e-4f)
+        assertEquals(0.0f, neitherFits.picOverlapBotFrac, 1e-4f)
+
+        // A6: Tilted vs vertical screen plane limits at +35 deg elevation
+        val vertical35 = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.ABOVE,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = 35.0f,
+            cylinderSupported = true,
+            roomOn = false,
+            roomMaxWidthDeg = 0.0f,
+            area = DanmakuArea.HALF,
+            fontDeg = 1.4f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+            screenPitchDeg = 0.0f,
+        )
+        assertEquals(DanmakuPosition.ABOVE, vertical35.effectivePos)
+        assertEquals(3, vertical35.rows)
     }
 
     @Test
@@ -1423,13 +1504,13 @@ class DanmakuEngineAndFetcherTest {
                 DanmakuRawItem(2L, targetMs, "中层弹幕", mode = DanmakuMode.SCROLL, windowIndex = 0),
                 DanmakuRawItem(3L, targetMs, "近层弹幕", mode = DanmakuMode.SCROLL, windowIndex = 0),
             )
-            // Use ABOVE 3 rows (gapDeg = -1.0f so all 3 rows fit below +24 deg ceiling on a 60 deg screen
-            // with exact spherical VFOV 35.99 deg) -> tracks are strictly 0=FAR, 1=MID, 2=NEAR!
+            // Use ABOVE 3 rows (gapDeg = 1.0f; all 3 rows fit below +55 deg world ceiling on a 60 deg screen)
+            // -> tracks are strictly 0=FAR, 1=MID, 2=NEAR!
             engine.updateSettings(
                 DanmakuSettings(
                     position = DanmakuPosition.ABOVE,
                     rows = 3,
-                    gapDeg = -1.0f,
+                    gapDeg = 1.0f,
                     overhangDeg = 10.0f,
                     speed = DanmakuSpeed.NORMAL,
                     depthLayer = DepthLayerLevel.MEDIUM,

@@ -1421,8 +1421,12 @@ typedef struct XrCtx {
 
     // depth3d G1: local-playback screen manipulation, continuous curvature & UI haptics
     int triggerScreenAdjustOn;
-    // G2: 1 = screen tilts in pitch + yaw to face viewer (default), 0 = always vertical
+    // G2: 1 = screen tilts in pitch + yaw to face viewer (default, localMedia only), 0 = pre-G2
     int screenFaceViewer;
+    // A1: User's cog Tilt offset (rad) added on top of auto-facing pitch when screenFaceViewer is active
+    float screenTiltOffset;
+    // A7: Controller hand currently holding trigger/grip on picture for stick adjust & badge (-1 = none)
+    int screenAdjustHand;
     ScreenInputState screenCtrl;
     ScreenAdjustSnapshot adjustSnap;
     int screenAdjustActive;

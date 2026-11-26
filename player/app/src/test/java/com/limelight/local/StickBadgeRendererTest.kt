@@ -82,4 +82,10 @@ class StickBadgeRendererTest {
         val sPushLimit = StickBadgeRenderer.packSignature(0.0f, 0.5f, XrShared.STICK_BADGE_LIMIT_FAR)
         assertNotEquals(sPush, sPushLimit)
     }
+
+    @Test
+    fun a11BadgeTextUsesSameFontFamilyAndPaintFlagsAsPaletteRenderer() {
+        assertEquals(PaletteRenderer.TEXT_PAINT_FLAGS, StickBadgeRenderer.TEXT_PAINT_FLAGS)
+        assertEquals(PaletteRenderer.TEXT_FONT_FAMILY_NAME, StickBadgeRenderer.TEXT_FONT_FAMILY_NAME)
+    }
 }

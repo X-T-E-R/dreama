@@ -29,15 +29,18 @@ final class TransportBar {
     static final int TEX_H = XrShared.TRANSPORT_HEIGHT;
     private static final float MARGIN = XrShared.TRANSPORT_MARGIN_FRAC;
 
-    // Texture x of each part inside 1536x112 strip (F1: 「调整」 removed; 「弹」 sits on right edge)
+    // Texture x of each part inside 1536x112 strip:
+    // A3: 「调整」 is shown ONLY while hand tracking is the active input (no controllers).
     private static final float BTN_END = 120f;
     private static final float TRACK_START = 330f;
-    // Right-hand button: 「弹」 shown only when source supports danmaku
-    private static final float DANMAKU_X1 = TEX_W - 24f;      // 1512
-    private static final float DANMAKU_X0 = DANMAKU_X1 - 78f; // 1434
+    private static final float ADJUST_X0 = TEX_W - 188f;          // 1348 (hand-tracking only)
+    private static final float ADJUST_X1 = TEX_W - 24f;           // 1512
+    private static final float DANMAKU_W = 78f;
+    private static final float DANMAKU_X1_NO_ADJ = TEX_W - 24f;   // 1512
+    private static final float DANMAKU_X0_NO_ADJ = DANMAKU_X1_NO_ADJ - DANMAKU_W; // 1434
+    private static final float DANMAKU_X1_WITH_ADJ = ADJUST_X0 - 16f; // 1332
+    private static final float DANMAKU_X0_WITH_ADJ = DANMAKU_X1_WITH_ADJ - DANMAKU_W; // 1254
     private static final float TIME_RIGHT_W = 190f;
-    private static final float TRACK_END_PLAIN = TEX_W - 24f - TIME_RIGHT_W;    // 1322
-    private static final float TRACK_END_DANMAKU = DANMAKU_X0 - TIME_RIGHT_W;   // 1244
 
     // Error state pill buttons on the right of the strip
     private static final float ERR_RETRY_X0 = TEX_W - 436f;
@@ -105,8 +108,26 @@ final class TransportBar {
         return !Float.isNaN(x) && x <= BTN_END + 20f;
     }
 
+    static float danmakuX0(boolean showAdjustButton) {
+        return showAdjustButton ? DANMAKU_X0_WITH_ADJ : DANMAKU_X0_NO_ADJ;
+    }
+
+    static float danmakuX1(boolean showAdjustButton) {
+        return showAdjustButton ? DANMAKU_X1_WITH_ADJ : DANMAKU_X1_NO_ADJ;
+    }
+
+    static boolean onAdjustButton(float x, boolean showAdjustButton) {
+        return showAdjustButton && !Float.isNaN(x) && x >= ADJUST_X0 - 8f && x <= ADJUST_X1 + 8f;
+    }
+
     static boolean onDanmakuButton(float x, boolean showDanmakuToggle) {
-        return showDanmakuToggle && !Float.isNaN(x) && x >= DANMAKU_X0 - 8f && x <= DANMAKU_X1 + 8f;
+        return onDanmakuButton(x, false, showDanmakuToggle);
+    }
+
+    static boolean onDanmakuButton(float x, boolean showAdjustButton, boolean showDanmakuToggle) {
+        return showDanmakuToggle && !Float.isNaN(x)
+                && x >= danmakuX0(showAdjustButton) - 8f
+                && x <= danmakuX1(showAdjustButton) + 8f;
     }
 
     static boolean onErrorRetry(float x) {
@@ -118,17 +139,29 @@ final class TransportBar {
     }
 
     static float trackEnd(boolean showDanmakuToggle) {
-        return showDanmakuToggle ? TRACK_END_DANMAKU : TRACK_END_PLAIN;
+        return trackEnd(false, showDanmakuToggle);
+    }
+
+    static float trackEnd(boolean showAdjustButton, boolean showDanmakuToggle) {
+        if (showDanmakuToggle) {
+            return danmakuX0(showAdjustButton) - TIME_RIGHT_W;
+        }
+        return (showAdjustButton ? ADJUST_X0 : (TEX_W - 24f)) - TIME_RIGHT_W;
     }
 
     /** 0..1 along the track for texture x, or NaN when it is not on the track. */
     static float trackFraction(float x) {
-        return trackFraction(x, false);
+        return trackFraction(x, false, false);
     }
 
     /** 0..1 along the track for texture x, accounting for the optional 「弹」 button. */
     static float trackFraction(float x, boolean showDanmakuToggle) {
-        float end = trackEnd(showDanmakuToggle);
+        return trackFraction(x, false, showDanmakuToggle);
+    }
+
+    /** 0..1 along the track for texture x, accounting for optional 「调整」 (hand tracking) & 「弹」. */
+    static float trackFraction(float x, boolean showAdjustButton, boolean showDanmakuToggle) {
+        float end = trackEnd(showAdjustButton, showDanmakuToggle);
         if (Float.isNaN(x) || x < TRACK_START - 30f || x > end + 30f) {
             return Float.NaN;
         }
@@ -142,8 +175,10 @@ final class TransportBar {
      * fraction under the pointer, or NaN. Labels must be supplied from Android string resources.
      */
     ByteBuffer draw(boolean playing, int posMs, int durMs, float hover, boolean buttonHot,
-                    String title, String danmakuLabel,
-                    boolean showDanmakuToggle, boolean danmakuOn, boolean danmakuHot) {
+                    String title, String adjustLabel, String danmakuLabel,
+                    boolean showAdjustButton, boolean showDanmakuToggle,
+                    boolean danmakuOn, boolean paletteOpen,
+                    boolean adjustHot, boolean danmakuHot) {
         canvas.drawColor(0, PorterDuff.Mode.SRC);
         canvas.save();
         // Texture rows run bottom up
@@ -177,7 +212,7 @@ final class TransportBar {
 
         // Track
         float x0 = TRACK_START;
-        float x1 = trackEnd(showDanmakuToggle);
+        float x1 = trackEnd(showAdjustButton, showDanmakuToggle);
         float h = 10f;
         paint.setColor(0x50FFFFFF);
         canvas.drawRoundRect(new RectF(x0, cy - h / 2, x1, cy + h / 2), h / 2, h / 2, paint);
@@ -201,18 +236,34 @@ final class TransportBar {
 
         // Optional 「弹」 quick toggle pill (hidden when source has no danmaku capability)
         if (showDanmakuToggle) {
+            float dmX0 = danmakuX0(showAdjustButton);
+            float dmX1 = danmakuX1(showAdjustButton);
             int dmBg = danmakuOn
                     ? (danmakuHot ? 0x55F0A957 : 0x33F0A957)
                     : (danmakuHot ? 0x36FFFFFF : 0x1AFFFFFF);
             paint.setColor(dmBg);
-            canvas.drawRoundRect(new RectF(DANMAKU_X0, 18f, DANMAKU_X1, TEX_H - 18f), 20f, 20f, paint);
+            canvas.drawRoundRect(new RectF(dmX0, 18f, dmX1, TEX_H - 18f), 20f, 20f, paint);
             paint.setTextSize(32f);
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setColor(danmakuOn ? 0xFFF0A957 : 0x88ECECEE);
             paint.setStrikeThruText(!danmakuOn);
             canvas.drawText(danmakuLabel != null ? danmakuLabel : "",
-                    (DANMAKU_X0 + DANMAKU_X1) / 2f, cy + 11f, paint);
+                    (dmX0 + dmX1) / 2f, cy + 11f, paint);
             paint.setStrikeThruText(false);
+        }
+
+        // A3: 「调整」 pill button shown ONLY while hand tracking is the active input (no controllers)
+        if (showAdjustButton) {
+            int adjBg = paletteOpen
+                    ? 0xFFF0A957
+                    : (adjustHot ? 0x3AFFFFFF : 0x22FFFFFF);
+            paint.setColor(adjBg);
+            canvas.drawRoundRect(new RectF(ADJUST_X0, 18f, ADJUST_X1, TEX_H - 18f), 20f, 20f, paint);
+            paint.setTextSize(32f);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(paletteOpen ? 0xFF0E0F12 : 0xFFECECEE);
+            canvas.drawText(adjustLabel != null ? adjustLabel : "",
+                    (ADJUST_X0 + ADJUST_X1) / 2f, cy + 11f, paint);
         }
 
         if (title != null && !playing) {

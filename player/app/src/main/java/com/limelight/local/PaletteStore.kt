@@ -129,10 +129,21 @@ object PaletteStore {
             val storedPos = if (store.contains(KEY_DANMAKU_POSITION)) {
                 DanmakuPosition.fromOrdinal(store.getInt(KEY_DANMAKU_POSITION, DanmakuPosition.ABOVE.ordinal))
             } else null
+            val oldStripOverhangTenths = 40
+            val newStripOverhangTenths = (DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG * 10f).roundToInt()
+            val resetAboveOverhang = store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, -1) == oldStripOverhangTenths
+            val resetBelowOverhang = store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, -1) == oldStripOverhangTenths
             store.batch { b ->
                 b.putBoolean(KEY_DMZONE_MIGRATED_V2, true)
                 if (storedPos == DanmakuPosition.CROSS || storedPos == DanmakuPosition.INSIDE) {
                     b.putInt(KEY_DANMAKU_POSITION, DanmakuPosition.ABOVE.ordinal)
+                }
+                // A4: Reset stored pre-F3 default strip overhang (4.0 deg = 40 tenths) to new default (10.0 deg = 100 tenths)
+                if (resetAboveOverhang) {
+                    b.putInt(KEY_DM_ABOVE_OVERHANG_TENTHS, newStripOverhangTenths)
+                }
+                if (resetBelowOverhang) {
+                    b.putInt(KEY_DM_BELOW_OVERHANG_TENTHS, newStripOverhangTenths)
                 }
             }
         }
@@ -154,17 +165,27 @@ object PaletteStore {
         return true
     }
 
-    /** §6.3: Reads raise-to-show toggle (shared with Settings › 手柄与手势). */
+    /** A8: Reads palette hidden state from the new key (default false = shown; ignores legacy raise-to-show key). */
     @JvmStatic
-    fun isRaiseToShowEnabled(store: PrefsStore): Boolean = store.getBoolean(
-        PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING,
-        PreferenceConfiguration.DEFAULT_VR_PALETTE_RAISE_TO_SHOW,
+    fun isPaletteHidden(store: PrefsStore): Boolean = store.getBoolean(
+        PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING,
+        PreferenceConfiguration.DEFAULT_VR_PALETTE_HIDDEN,
     )
 
-    /** F1: Persists palette visibility toggle when toggled via long-press ≡ in playback. */
+    /** A8: Persists palette hidden state under the new preference key. */
+    @JvmStatic
+    fun setPaletteHidden(store: PrefsStore, hidden: Boolean) {
+        store.putBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, hidden)
+    }
+
+    /** F1/A8: Returns whether palette is shown (inverse of [isPaletteHidden]). */
+    @JvmStatic
+    fun isRaiseToShowEnabled(store: PrefsStore): Boolean = !isPaletteHidden(store)
+
+    /** F1/A8: Persists palette visibility toggle when toggled via long-press ≡ in playback. */
     @JvmStatic
     fun setRaiseToShowEnabled(store: PrefsStore, enabled: Boolean) {
-        store.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, enabled)
+        setPaletteHidden(store, !enabled)
     }
 
     /** §6.3: Left-handed discovery hint (1x ever after 3x mount-hand trigger in 3s). */
@@ -258,10 +279,10 @@ object PaletteStore {
             ),
             dmCrossOverhangDeg = (store.getInt(KEY_DM_CROSS_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
             dmAboveOverhangDeg = (store.getInt(KEY_DM_ABOVE_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
-            dmAboveGapDeg = (store.getInt(KEY_DM_ABOVE_GAP_TENTHS, 10).coerceIn(-30, 60)) / 10f,
+            dmAboveGapDeg = (store.getInt(KEY_DM_ABOVE_GAP_TENTHS, 10).coerceIn(10, 60)) / 10f,
             dmAboveRows = store.getInt(KEY_DM_ABOVE_ROWS, 3).coerceIn(1, 5),
             dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
-            dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(5, 60)) / 10f,
+            dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(10, 60)) / 10f,
             dmBelowRows = store.getInt(KEY_DM_BELOW_ROWS, 3).coerceIn(1, 5),
             danmakuBackingMode = DanmakuBackingMode.fromOrdinal(
                 store.getInt(KEY_DANMAKU_BACKING_MODE, DanmakuBackingMode.AUTO.ordinal),

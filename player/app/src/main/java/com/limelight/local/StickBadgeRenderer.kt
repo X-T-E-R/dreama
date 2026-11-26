@@ -62,11 +62,13 @@ class StickBadgeRenderer(
         style = Paint.Style.FILL
         color = COLOR_ARROW_IDLE
     }
-    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // A11: Uses the exact same font family and Paint rasteriser configuration as PaletteRenderer
+    private val labelPaint = PaletteRenderer.createTextPaint(
+        bold = true,
+        textSizePx = 26f,
+        align = Paint.Align.CENTER,
+    ).apply {
         color = COLOR_TEXT
-        textSize = 26f
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
     }
     private val arrowPath = Path()
     private val unitDiscOut = FloatArray(2)
@@ -284,6 +286,11 @@ class StickBadgeRenderer(
                 ((activeBits and 0x0F) shl 12) or
                 ((lim and 0x0F) shl 16)
         }
+
+        // A11: Shared font/rasteriser parameters mirrored directly from PaletteRenderer
+        const val TEXT_PAINT_FLAGS: Int = PaletteRenderer.TEXT_PAINT_FLAGS
+        const val TEXT_FONT_FAMILY_NAME: String = PaletteRenderer.TEXT_FONT_FAMILY_NAME
+        const val TEXT_FONT_STYLE: Int = Typeface.BOLD
 
         fun evaluateState(stickX: Float, stickY: Float, limitMask: Int): VisualState {
             val disc = FloatArray(2)

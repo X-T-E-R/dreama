@@ -555,7 +555,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                        float screenRadius, int screenCurved,
                        int roomOn, float roomMaxWidthDeg,
                        float screenFovDeg, float screenVFovDeg,
-                       float screenDistM, float viewerDistM, float screenCenterElevDeg,
+                       float screenDistM, float viewerDistM,
+                       float screenCenterElevDeg, float screenPitchDeg,
                        float dimmerAlpha, int inRoomOrVoid,
                        int outlineModeOverride,
                        float dt, int64_t frameMonoNs, int stereoActive) {
@@ -612,6 +613,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.screenFovDeg = screenFovDeg;
     zcfg.screenVFovDeg = screenVFovDeg;
     zcfg.screenCenterElevDeg = screenCenterElevDeg;
+    zcfg.hasScreenPitch = 1;
+    zcfg.screenPitchDeg = screenPitchDeg;
     zcfg.screenDistM = screenDistM;
     zcfg.cylinderSupported = ctx->cylinderSupported;
     zcfg.screenCurved = screenCurved;

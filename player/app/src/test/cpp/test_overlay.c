@@ -933,30 +933,40 @@ static void testG5aDanmakuZoneLayoutNarrowingAndFallbacks(void) {
     CHECK(lay.botElevDeg > 14.5f && lay.topElevDeg <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-3f);
     CHECK(lay.rows == 3);
 
-    // 4. ABOVE negative gap (-2.0 deg): overlaps top strip of picture -> picOverlapBotFrac > 0
+    // 4. A5: Negative requested gap (-2.0 deg) is clamped to >= +1.0 deg: strip NEVER overlaps picture!
     cfg.requestedGapDeg = -2.0f;
     overlayResolveDanmakuZone(&cfg, &lay);
-    CHECK(lay.picOverlapBotFrac > 0.05f);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK_NEAR(lay.gapDeg, OVERLAY_STRIP_MIN_GAP_DEG, 1e-4f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+    CHECK(lay.picU0 > lay.picU1);
 
-    // 5. ABOVE on giant 80 deg screen (V = 45 deg, top = +22.5 deg): narrows gap & rows, top <= +24 deg
+    // 5. A5/A6: Elevated giant 80 deg screen (V = 45 deg, elev = +28 deg, top = +50.5 deg):
+    //    only 4.5 deg left below +55 deg -> reduces rows (5 -> 1) while keeping gap >= 1 deg!
     cfg.screenFovDeg = 80.0f;
     cfg.screenVFovDeg = 45.0f;
+    cfg.screenCenterElevDeg = 28.0f;
     cfg.requestedGapDeg = 2.0f;
     cfg.requestedRows = 5;
     overlayResolveDanmakuZone(&cfg, &lay);
     CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
-    CHECK(lay.topElevDeg <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-2f);
+    CHECK(lay.topElevDeg + cfg.screenCenterElevDeg <= OVERLAY_ABOVE_MAX_TOP_DEG + 1e-2f);
     CHECK((lay.clampMask & DANMAKU_CLAMP_TOP_LIMIT) != 0);
     CHECK(lay.rows < 5);
+    CHECK(lay.gapDeg >= OVERLAY_STRIP_MIN_GAP_DEG - 1e-4f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
 
-    // 6. BELOW on giant 80 deg screen (bot = -22.5 deg): cannot fit even 1 row above -23 deg ->
-    //    temporarily falls back to ABOVE with DANMAKU_CLAMP_FALLBACK_ABOVE!
+    // 6. A5/A6: BELOW on low giant 80 deg screen (elev = -26 deg, bot = -48.5 deg): cannot fit even
+    //    1 row + 1 deg gap above -50 deg -> temporarily falls back to ABOVE with DANMAKU_CLAMP_FALLBACK_ABOVE!
     cfg.requestedPos = DANMAKU_POS_BELOW;
+    cfg.screenCenterElevDeg = -26.0f;
     cfg.requestedGapDeg = 1.0f;
     cfg.requestedRows = 3;
     overlayResolveDanmakuZone(&cfg, &lay);
     CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
     CHECK((lay.clampMask & DANMAKU_CLAMP_FALLBACK_ABOVE) != 0);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+    cfg.screenCenterElevDeg = 0.0f;
 
     // 7. BELOW on normal 50 deg screen (V = 28.125 deg, bot = -14.06 deg): fits cleanly & yields bar/toast!
     cfg.screenFovDeg = 50.0f;
@@ -1214,9 +1224,10 @@ static void testA2ZoneElevationLimitsAndF3BidirectionalFallback(void) {
     CHECK(flay.rows == 3);
     CHECK_NEAR(flay.picOverlapBotFrac, 0.0f, 1e-4f);
 
-    // F3: High screen (elev = +10 deg, +30 deg) -> ABOVE lacks room above +24 deg -> falls back to BELOW!
+    // F3 + A5/A6: High screen (elev = +38 deg, top = +52.06 deg) -> ABOVE lacks room below +55 deg
+    // for even 1 row + 1 deg gap -> falls back to BELOW!
     f3.requestedPos = DANMAKU_POS_ABOVE;
-    f3.screenCenterElevDeg = 10.0f;
+    f3.screenCenterElevDeg = 38.0f;
     overlayResolveDanmakuZone(&f3, &flay);
     CHECK(flay.effectivePos == DANMAKU_POS_BELOW);
     CHECK((flay.clampMask & DANMAKU_CLAMP_FALLBACK_BELOW) != 0);
@@ -1257,9 +1268,10 @@ static void testA2ZoneElevationLimitsAndF3BidirectionalFallback(void) {
     overlayStepDanmakuZoneDrag(&ds, &din, &dout);
     CHECK(dout.overhangDeg > 10.5f);
 
-    // F3: Low screen (elev = -10 deg) -> BELOW lacks room above -23 deg -> falls back to ABOVE!
+    // F3 + A5/A6: Low screen (elev = -34 deg, bot = -48.06 deg) -> BELOW lacks room above -50 deg
+    // for even 1 row + 1 deg gap -> falls back to ABOVE!
     f3.requestedPos = DANMAKU_POS_BELOW;
-    f3.screenCenterElevDeg = -10.0f;
+    f3.screenCenterElevDeg = -34.0f;
     overlayResolveDanmakuZone(&f3, &flay);
     CHECK(flay.effectivePos == DANMAKU_POS_ABOVE);
     CHECK((flay.clampMask & DANMAKU_CLAMP_FALLBACK_ABOVE) != 0);
@@ -1357,6 +1369,7 @@ static void testA5FallbackAboveDisablesGapAndRowsDragAxes(void) {
     cfg.requestedPos = DANMAKU_POS_BELOW;
     cfg.screenFovDeg = 80.0f;
     cfg.screenVFovDeg = 45.0f;
+    cfg.screenCenterElevDeg = -26.0f;
     cfg.screenDistM = 3.0f;
     cfg.cylinderSupported = 1;
     cfg.area = 1;
@@ -1996,12 +2009,13 @@ static void testT3PositionFadeHeldLayoutControlBarHitTestAndReadout(void) {
     float sBig = 80.0f;
     float vBig = overlayVerticalFovDeg(sBig, 9.0f / 16.0f);
 
-    // Frame 0: S=50 BELOW fits below screen -> committed BELOW layout
+    // Frame 0: S=50 BELOW at elev=-26 deg fits below screen (bot=-40.06, -40.06-1-5.96=-47.02 >= -50)
     OverlayDanmakuZoneConfig cfgBelow;
     memset(&cfgBelow, 0, sizeof(cfgBelow));
     cfgBelow.requestedPos = DANMAKU_POS_BELOW;
     cfgBelow.screenFovDeg = sSmall;
     cfgBelow.screenVFovDeg = vSmall;
+    cfgBelow.screenCenterElevDeg = -26.0f;
     cfgBelow.screenDistM = 3.0f;
     cfgBelow.cylinderSupported = 1;
     cfgBelow.fontDeg = 1.4f;
@@ -2012,7 +2026,7 @@ static void testT3PositionFadeHeldLayoutControlBarHitTestAndReadout(void) {
     overlayResolveDanmakuZone(&cfgBelow, &belowLay);
     CHECK(belowLay.effectivePos == DANMAKU_POS_BELOW);
 
-    // Frame 1: Screen grows to S=80 -> BELOW falls back to ABOVE!
+    // Frame 1: Screen grows to S=80 at elev=-26 deg (bot=-48.5 deg) -> BELOW falls back to ABOVE!
     OverlayDanmakuZoneConfig cfgAbove = cfgBelow;
     cfgAbove.screenFovDeg = sBig;
     cfgAbove.screenVFovDeg = vBig;
@@ -2087,6 +2101,120 @@ static void testT3PositionFadeHeldLayoutControlBarHitTestAndReadout(void) {
     CHECK(overlayDanmakuZoneRayHit(aimBelow, &surfDone, &lastLayout, 0, NULL, NULL, NULL) == 0);
 }
 
+// Part A A5 + A6: Strip never overlaps picture (min gap 1 deg; reduce rows first, then fallback
+// to other side, then 1 row on default side with 1 deg gap); elevation limits (+55 / -50 deg)
+// computed relative to the screen's own tilted plane orientation.
+static void testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits(void) {
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 10.0f;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+
+    OverlayDanmakuZoneLayout lay;
+
+    // 1. A5 step 1: Tighten space gradually -> reduces rows 3 -> 2 -> 1 FIRST, never overlapping picture!
+    //    V/2 = 14.0625 deg; 3 rows = 5.96 deg, 2 rows = 4.14 deg, 1 row = 2.32 deg.
+    //    At elev = +35.0 deg: relTopLimit = 55 - 35 = 20.0 deg; budget above pic = 20.0 - 14.0625 = 5.9375 deg.
+    //    With 1 deg gap: 3 rows needs 6.96 (no), 2 rows needs 5.14 (fits!).
+    cfg.screenCenterElevDeg = 35.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay.rows == 2);
+    CHECK_NEAR(lay.gapDeg, 1.0f, 1e-4f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+    CHECK(lay.botElevDeg >= 14.0625f + 1.0f - 1e-3f);
+
+    // At elev = +37.0 deg: budget above pic = 18.0 - 14.0625 = 3.9375 deg.
+    // 2 rows + 1 deg = 5.14 (no), 1 row + 1 deg = 3.32 (fits!).
+    cfg.screenCenterElevDeg = 37.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay.rows == 1);
+    CHECK_NEAR(lay.gapDeg, 1.0f, 1e-4f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+
+    // 2. A5 step 2: At elev = +38.0 deg: budget above pic = 17.0 - 14.0625 = 2.9375 deg < 3.32 deg ->
+    //    falls back to BELOW with full 3 rows and 1 deg gap!
+    cfg.screenCenterElevDeg = 38.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_BELOW);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_FALLBACK_BELOW) != 0);
+    CHECK(lay.rows == 3);
+    CHECK_NEAR(lay.gapDeg, 1.0f, 1e-4f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+
+    // 3. A5 step 3: Neither side fits (huge screen filling [-49 deg, +54 deg] -> V = 103 deg, elev = +2.5 deg) ->
+    //    stays on requested/default side (ABOVE) with 1 row and exact 1.0 deg gap (never overlaps picture!).
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.screenFovDeg = 90.0f;
+    cfg.screenVFovDeg = 103.0f;
+    cfg.screenCenterElevDeg = 2.5f;
+    cfg.requestedRows = 3;
+    cfg.requestedGapDeg = 1.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay.rows == 1);
+    CHECK_NEAR(lay.gapDeg, 1.0f, 1e-4f);
+    CHECK_NEAR(lay.picOverlapBotFrac, 0.0f, 1e-4f);
+    CHECK_NEAR(lay.botElevDeg, 51.5f + 1.0f, 1e-3f);
+
+    // 4. A6: Screen-plane relative limits depend on actual screen pitch:
+    //    At elev = +35 deg, screen facing viewer (pitch = -35 deg) gives relLimit = 55 - 35 = 20.0 deg -> 2 rows fit.
+    //    Vertical screen at same elev = +35 deg (pitch = 0 deg) has tan(alpha) = sin(20)/cos(55) ->
+    //    alpha = atan(0.3420 / 0.5736) = 30.80 deg -> all 3 rows fit cleanly inside +55 deg world elevation!
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_ABOVE;
+    cfg.screenFovDeg = 50.0f;
+    cfg.screenVFovDeg = 28.125f;
+    cfg.screenCenterElevDeg = 35.0f;
+    cfg.hasScreenPitch = 1;
+    cfg.screenPitchDeg = -35.0f; // tilted toward viewer (G2 ON)
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedOverhangDeg = 10.0f;
+    cfg.requestedGapDeg = 1.0f;
+    cfg.requestedRows = 3;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay.rows == 2);
+
+    cfg.screenPitchDeg = 0.0f; // vertical screen (G2 OFF)
+    overlayResolveDanmakuZone(&cfg, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK(lay.rows == 3);
+    CHECK_NEAR(lay.gapDeg, 1.0f, 1e-4f);
+
+    // Tilted screen surface attaches strip in screenPose's own tilted plane orientation
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    float elevRad = 30.0f * (float)M_PI / 180.0f;
+    XrPosef tiltedScreen = {
+        axisAngleQuat(xLocal, -elevRad),
+        { 0.0f, 3.0f * sinf(elevRad), -3.0f * cosf(elevRad) }
+    };
+    cfg.screenCenterElevDeg = 30.0f;
+    cfg.screenPitchDeg = -30.0f;
+    overlayResolveDanmakuZone(&cfg, &lay);
+    float sw = screenFlatWidth(50.0f, 3.0f);
+    float sh = sw * (9.0f / 16.0f);
+    OverlaySurfaceGeom surf;
+    CHECK(overlayComputeDanmakuZoneSurface(tiltedScreen, sw, sh, 0.0f, 0, 1, 0,
+                                           3.0f, 0.0f, 2.0f, &lay, &surf) == 1);
+    Vec3 screenN = quatRotate(tiltedScreen.orientation, zLocal);
+    XrPosef stripPose = surf.useCylinder ? surf.axisPose : surf.quadPose;
+    Vec3 stripN = quatRotate(stripPose.orientation, zLocal);
+    // Strip faces the viewer with the same orientation plane as the tilted screen
+    CHECK_NEAR(vecDot(screenN, stripN), 1.0f, 1e-3f);
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -2116,5 +2244,6 @@ int main(void) {
     testS6ControlBarYieldTangentSpaceExactGap();
     testS7ResizeFallbackFadeAndScreenRadiusZeroCylinderCheck();
     testT3PositionFadeHeldLayoutControlBarHitTestAndReadout();
+    testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits();
     return checksDone("xr_overlay");
 }

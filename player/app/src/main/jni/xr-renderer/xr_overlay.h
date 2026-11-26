@@ -51,12 +51,12 @@
 #define OVERLAY_BACKING_FEATHER_DEG       2.0f
 #define OVERLAY_DIMMER_REF_ALPHA          0.58f
 #define OVERLAY_BACKING_EASE_S            0.300f
-// Cross-screen & above/below danmaku zone angular limits & defaults (§6.13)
+// Cross-screen & above/below danmaku zone angular limits & defaults (§6.13, A5/A6)
 #define OVERLAY_ZONE_MAX_WIDTH_DEG        100.0f
 #define OVERLAY_ZONE_NO_CYL_MAX_WIDTH_DEG 60.0f
 #define OVERLAY_ZONE_CYL_THRESHOLD_DEG    10.0f
-#define OVERLAY_ABOVE_MAX_TOP_DEG         24.0f
-#define OVERLAY_BELOW_MIN_BOT_DEG         (-23.0f)
+#define OVERLAY_ABOVE_MAX_TOP_DEG         55.0f
+#define OVERLAY_BELOW_MIN_BOT_DEG         (-50.0f)
 #define OVERLAY_CROSS_MAX_TOP_DEG         18.0f
 #define OVERLAY_SUBTITLE_SAFE_DEG         6.5f
 #define OVERLAY_CROSS_MIN_OVERHANG_DEG    4.0f
@@ -64,8 +64,9 @@
 #define OVERLAY_CROSS_DEFAULT_OVERHANG_DEG 10.0f
 #define OVERLAY_STRIP_MIN_OVERHANG_DEG    4.0f
 #define OVERLAY_STRIP_DEFAULT_OVERHANG_DEG 10.0f
-#define OVERLAY_ABOVE_MIN_GAP_DEG         (-3.0f)
-#define OVERLAY_BELOW_MIN_GAP_DEG         0.5f
+#define OVERLAY_STRIP_MIN_GAP_DEG         1.0f
+#define OVERLAY_ABOVE_MIN_GAP_DEG         OVERLAY_STRIP_MIN_GAP_DEG
+#define OVERLAY_BELOW_MIN_GAP_DEG         OVERLAY_STRIP_MIN_GAP_DEG
 #define OVERLAY_STRIP_MAX_GAP_DEG         6.0f
 #define OVERLAY_STRIP_DEFAULT_GAP_DEG     1.0f
 #define OVERLAY_STRIP_MIN_ROWS            1
@@ -146,7 +147,9 @@ typedef struct {
     int requestedPos;           // DANMAKU_POS_CROSS / ABOVE / BELOW / INSIDE
     float screenFovDeg;         // S: screen horizontal angular width (30..90 deg)
     float screenVFovDeg;        // V: screen vertical angular height (2*atan(tan(S/2)*h/w))
-    float screenCenterElevDeg;  // screen center elevation (kept for API compat; limits are screen-relative)
+    float screenCenterElevDeg;  // screen center world elevation from viewer origin (deg)
+    int hasScreenPitch;         // 1 when screenPitchDeg is supplied; 0 assumes screen faces viewer (-elev)
+    float screenPitchDeg;       // screen plane pitch in degrees (0 = vertical, -elev = facing viewer)
     float screenDistM;          // D: screen placement distance (2..8 m)
     int cylinderSupported;      // 1 if XR_KHR_composition_layer_cylinder available
     int screenCurved;           // 1 if video screen itself is curved (affects flat-quad picU mapping)

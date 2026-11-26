@@ -152,6 +152,7 @@ public class LocalPlayerXR extends Activity
     private final Runnable paletteDrainTask = this::drainPaletteOnWorker;
     private final Runnable paletteFlushSaveTask = this::flushPaletteSavesOnWorker;
     private volatile boolean paletteOnRightHandUi;
+    private volatile boolean handTrackingModeUi;
     private PaletteController palette;
     private PaletteRenderer paletteRenderer;
     private PrefsStore globalPaletteStore;
@@ -1431,10 +1432,12 @@ public class LocalPlayerXR extends Activity
                     return;
                 }
                 float x = b.texX(u, v);
+                boolean showAdj = handTrackingModeUi;
                 if (!Float.isNaN(x)
                         && !TransportBar.onButton(x)
-                        && !TransportBar.onDanmakuButton(x, danmakuSupportedUi)) {
-                    float f = TransportBar.trackFraction(x, danmakuSupportedUi);
+                        && !TransportBar.onAdjustButton(x, showAdj)
+                        && !TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi)) {
+                    float f = TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
                     if (!Float.isNaN(f)) {
                         barScrubbing = true;
                         barScrubFraction = f;
@@ -1468,8 +1471,9 @@ public class LocalPlayerXR extends Activity
             }
             pointerMovedMs = System.currentTimeMillis();
             float x = b.texX(u, v);
+            boolean showAdj = handTrackingModeUi;
             if (barScrubbing) {
-                float f = !Float.isNaN(x) ? TransportBar.trackFraction(x, danmakuSupportedUi) : barScrubFraction;
+                float f = !Float.isNaN(x) ? TransportBar.trackFraction(x, showAdj, danmakuSupportedUi) : barScrubFraction;
                 if (Float.isNaN(f)) {
                     f = barScrubFraction;
                 }
@@ -1506,7 +1510,15 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             XrRenderer xr = renderer;
-            if (!Float.isNaN(x) && TransportBar.onDanmakuButton(x, danmakuSupportedUi)) {
+            if (!Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj)) {
+                if (xr != null) {
+                    xr.openPaletteFromBar();
+                    xr.playClickSound();
+                }
+                tickBar();
+                return;
+            }
+            if (!Float.isNaN(x) && TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi)) {
                 toggleDanmakuFromUi();
                 if (xr != null) {
                     xr.playClickSound();
@@ -1515,7 +1527,7 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             float f = Float.isNaN(x) || TransportBar.onButton(x)
-                    ? Float.NaN : TransportBar.trackFraction(x, danmakuSupportedUi);
+                    ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
             if (!Float.isNaN(f)) {
                 long d = duration();
                 if (d > 0 && p.isCurrentMediaItemSeekable()) {
@@ -1575,10 +1587,11 @@ public class LocalPlayerXR extends Activity
         TransportBar b = bar;
         if (r != null && b != null) {
             long since = System.currentTimeMillis() - pointerMovedMs;
+            boolean showAdj = handTrackingModeUi;
             if (barScrubbing) {
                 float sx = b.texX(pointerU, pointerV);
                 if (!Float.isNaN(sx)) {
-                    float sf = TransportBar.trackFraction(sx, danmakuSupportedUi);
+                    float sf = TransportBar.trackFraction(sx, showAdj, danmakuSupportedUi);
                     if (!Float.isNaN(sf)) {
                         barScrubFraction = sf;
                     }
@@ -1607,13 +1620,15 @@ public class LocalPlayerXR extends Activity
                 if (show) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
-                    boolean onDm = !Float.isNaN(x) && TransportBar.onDanmakuButton(x, danmakuSupportedUi);
-                    float hover = Float.isNaN(x) || onBtn || onDm
-                            ? Float.NaN : TransportBar.trackFraction(x, danmakuSupportedUi);
+                    boolean onAdj = !Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj);
+                    boolean onDm = !Float.isNaN(x) && TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi);
+                    float hover = Float.isNaN(x) || onBtn || onAdj || onDm
+                            ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
                     r.postTransport(b.draw(
                             on, (int) position(), (int) duration(), hover, onBtn, title(),
+                            getString(R.string.vr_bar_adjust),
                             getString(R.string.vr_bar_danmaku),
-                            danmakuSupportedUi, danmakuOnUi, onDm));
+                            showAdj, danmakuSupportedUi, danmakuOnUi, paletteOpenUi, onAdj, onDm));
                 }
             }
         }
@@ -1880,6 +1895,10 @@ public class LocalPlayerXR extends Activity
                                  boolean dimFallback, float hoverX, float hoverY,
                                  int clickState, int rowStep, boolean rowReset,
                                  int tabStep, int pageStep) {
+        if (handTrackingMode != handTrackingModeUi) {
+            handTrackingModeUi = handTrackingMode;
+            main.post(this::tickBar);
+        }
         if (paletteWorkerClosed) {
             return;
         }
@@ -1924,7 +1943,10 @@ public class LocalPlayerXR extends Activity
             if (palette != null) {
                 palette.setScreenCenterElevDeg(elevDeg);
                 syncDanmakuContextOnWorker();
-                if (r != null) {
+                // A9: Only attempt redraw while palette is open; PaletteRenderer.drawIfChanged
+                // hashes displayed layout values (not raw elevation) so dragging stays 0-redraw
+                // unless displayed fallback/rows/gap/width actually changes.
+                if (r != null && palette.isOpen()) {
                     redrawPaletteOnWorker(r);
                 }
             }

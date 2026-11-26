@@ -27,7 +27,7 @@ class PaletteRenderer {
     private val bitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     private val canvas: Canvas = Canvas(bitmap)
     private val paint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val textPaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint: Paint = createTextPaint(bold = false, textSizePx = 30f, align = Paint.Align.LEFT)
     private val strokePaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect: RectF = RectF()
     private val iconPath: Path = Path()
@@ -40,8 +40,8 @@ class PaletteRenderer {
     private var lastHashHi = 0L
     private val hashScratch = LongArray(2)
 
-    private val regularTypeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-    private val boldTypeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    private val regularTypeface = createRegularTypeface()
+    private val boldTypeface = createBoldTypeface()
 
     /**
      * Redraws ONLY if [controller.computeRenderHash] differs from the last uploaded sheet.
@@ -402,7 +402,7 @@ class PaletteRenderer {
                         c, 1, s.rowDmGap,
                         progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 1, 1),
                         valueText = c.formatDanmakuGapValue(),
-                        onDetent = kotlin.math.abs(gap) < 0.05f || kotlin.math.abs(gap - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f,
+                        onDetent = kotlin.math.abs(gap - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f,
                         ticks = c.danmakuGapTicks(),
                         enabled = on,
                     )
@@ -1277,6 +1277,24 @@ class PaletteRenderer {
     }
 
     companion object {
+        // A11: Shared font/rasteriser configuration used by both PaletteRenderer and StickBadgeRenderer
+        const val TEXT_PAINT_FLAGS: Int = Paint.ANTI_ALIAS_FLAG
+        const val TEXT_FONT_FAMILY_NAME: String = "sans-serif"
+
+        @JvmStatic
+        fun createRegularTypeface(): Typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+
+        @JvmStatic
+        fun createBoldTypeface(): Typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+
+        @JvmStatic
+        fun createTextPaint(bold: Boolean, textSizePx: Float, align: Paint.Align): Paint =
+            Paint(TEXT_PAINT_FLAGS).apply {
+                typeface = if (bold) createBoldTypeface() else createRegularTypeface()
+                textSize = textSizePx
+                textAlign = align
+            }
+
         private const val CARD_RADIUS = 48f
         private const val TAB_RADIUS = 22f
         private const val ROW_RADIUS = 26f

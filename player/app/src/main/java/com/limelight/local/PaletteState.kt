@@ -347,8 +347,8 @@ data class GlobalPaletteSettings(
     }
 
     fun withActiveDanmakuGap(gapDeg: Float): GlobalPaletteSettings = when (danmakuPosition) {
-        DanmakuPosition.ABOVE -> copy(dmAboveGapDeg = gapDeg.coerceIn(-3.0f, 6.0f))
-        DanmakuPosition.BELOW -> copy(dmBelowGapDeg = gapDeg.coerceIn(0.5f, 6.0f))
+        DanmakuPosition.ABOVE -> copy(dmAboveGapDeg = gapDeg.coerceIn(DanmakuDepthMath.STRIP_MIN_GAP_DEG, DanmakuDepthMath.STRIP_MAX_GAP_DEG))
+        DanmakuPosition.BELOW -> copy(dmBelowGapDeg = gapDeg.coerceIn(DanmakuDepthMath.STRIP_MIN_GAP_DEG, DanmakuDepthMath.STRIP_MAX_GAP_DEG))
         else -> this
     }
 
@@ -911,10 +911,9 @@ class PaletteController(
         return ticks.toFloatArray()
     }
 
-    /** Slider tick positions for Danmaku Page 1 Row 1 gap (`0°` and `+1.0°` for ABOVE; `+1.0°` for BELOW). */
+    /** Slider tick positions for Danmaku Page 1 Row 1 gap (A5: +1.0° min/default floor for ABOVE/BELOW). */
     fun danmakuGapTicks(): FloatArray? = when (global.danmakuPosition) {
-        DanmakuPosition.ABOVE -> floatArrayOf(3.0f / 9.0f, 4.0f / 9.0f)
-        DanmakuPosition.BELOW -> floatArrayOf(0.5f / 5.5f)
+        DanmakuPosition.ABOVE, DanmakuPosition.BELOW -> floatArrayOf(0.0f)
         else -> null
     }
 
@@ -2136,9 +2135,9 @@ class PaletteController(
     private fun stepDanmakuGap(steps: Int): PaletteActionResult {
         val pos = global.danmakuPosition
         if (pos != DanmakuPosition.ABOVE && pos != DanmakuPosition.BELOW) return PaletteActionResult()
-        val minHalf = if (pos == DanmakuPosition.ABOVE) -6 else 1 // -3.0 deg or +0.5 deg
+        val minHalf = 2 // A5: +1.0 deg minimum gap (never overlap picture)
         val curHalf = (global.activeDanmakuGapDeg() * 2f).roundToInt()
-        val nextHalf = (curHalf + steps).coerceIn(minHalf, 12) // up to +6.0 deg
+        val nextHalf = (curHalf + steps).coerceIn(minHalf, 12) // +1.0..+6.0 deg
         if (nextHalf == curHalf) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
         return setDanmakuGap(nextHalf * 0.5f)
     }
@@ -2160,7 +2159,7 @@ class PaletteController(
         val clamped = ((gapDeg * 2f).roundToInt() * 0.5f).coerceIn(minG, DanmakuDepthMath.STRIP_MAX_GAP_DEG)
         if (abs(clamped - global.activeDanmakuGapDeg()) < 0.05f) return PaletteActionResult()
         global = global.withActiveDanmakuGap(clamped)
-        val detent = abs(clamped) < 0.05f || abs(clamped - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f
+        val detent = abs(clamped - DanmakuSettings.DEFAULT_STRIP_GAP_DEG) < 0.05f
         return PaletteActionResult(
             changed = true,
             danmakuChanged = true,
@@ -2521,7 +2520,17 @@ class PaletteController(
                 mixInt(global.danmakuSpeed.ordinal)
                 mixInt(global.danmakuBlockMask)
                 mixInt(global.screenFovDeg.roundToInt())
-                mixInt((screenCenterElevDeg * 10f).roundToInt())
+                // A9: Hash ONLY displayed zone layout values (effective position, clamp/fallback flags,
+                // displayed width/gap/rows) — NOT raw screenCenterElevDeg — so dragging the screen
+                // does not redraw the palette every frame unless displayed values actually change.
+                val lay = computeCurrentZoneLayout()
+                mixInt(lay.effectivePos.ordinal)
+                mixInt(lay.clampMask)
+                mixInt(lay.widthDeg.roundToInt())
+                mixInt((lay.gapDeg * 10f).roundToInt())
+                mixInt(lay.rows)
+                mixInt(lay.minWidthDeg.roundToInt())
+                mixInt(lay.maxWidthDeg.roundToInt())
                 mixInt(global.environment.ordinal)
                 mixInt((videoAspect * 100f).roundToInt())
                 mixInt(dmZoneDragAxis)

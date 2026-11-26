@@ -476,8 +476,10 @@ void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, XrPosef gri
                                  int64_t nowNs, int* outUnhid, int* outUntrackedToast);
 // F1 ≡ long press (0.8 s): toggles palette visibility (1 = shown, 0 = hidden completely)
 int paletteHandleMenuLongPress(PaletteState* st, int64_t nowNs);
-// F1 B button: pinned -> fly back to hand (or close in hand tracking); hand-mounted -> ignored (returns 0)
-int paletteHandleBButton(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
+// F1 / A10 B button: pinned -> fly back to hand if tracked (else toast & stay pinned, same as ≡);
+// hand-tracking / hidden -> close; hand-mounted -> ignored (returns 0)
+int paletteHandleBButton(PaletteState* st, Vec3 headPos, int gripTracked,
+                         int handTracking, int64_t nowNs, int* outUntrackedToast);
 
 // Dragging (grip detach/drag or hand-tracking tab-bar drag)
 void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGrip, int64_t nowNs);
@@ -665,9 +667,10 @@ void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsControll
                              float* outOpX, float* outOpY, int* outOpStickClick,
                              float* outPalX, float* outPalY);
 
-// Applies a local-playback B-button decision to the palette: pinned -> fly back to hand;
-// hand-mounted -> dismiss until lowered >= 1 s. Returns 1 if palette handled B.
+// Applies a local-playback B-button decision to the palette: pinned -> fly back to hand if tracked
+// (or stay pinned + toast if untracked, matching ≡); hand-mounted -> ignored. Returns 1 if handled.
 int paletteGlueApplyCloseOnB(PaletteState* st, int isClosePaletteB, Vec3 headPos,
-                             int handTracking, int64_t nowNs, int* outClearDrags);
+                             int gripTracked, int handTracking, int64_t nowNs,
+                             int* outClearDrags, int* outUntrackedToast);
 
 #endif

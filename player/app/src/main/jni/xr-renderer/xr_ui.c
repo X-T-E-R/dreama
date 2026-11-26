@@ -591,8 +591,12 @@ float cogSliderValue(XrCtx* ctx, int face, int slider) {
         t = (p.y - COG_HEIGHT_MIN) / (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
     }
     else if (slider == COG_SLIDER_TILT) {
-        // Level sits at the middle of the track
-        t = (screenPitch(ctx) + COG_TILT_MAX) / (2.0f * COG_TILT_MAX);
+        // Level (or zero offset when G2 auto-facing is active) sits at the middle of the track
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        float tilt = screenCogReadTiltRad(ctx->screenPose, screenPlacementOrigin(),
+                                          faceActive, COG_TILT_MAX);
+        t = (tilt + COG_TILT_MAX) / (2.0f * COG_TILT_MAX);
     }
     else if (slider == COG_SLIDER_ROTATE) {
         // Reversed against the others: the right hand end turns the picture
@@ -724,8 +728,14 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
     }
     else if (slider == COG_SLIDER_HEIGHT) {
         // Straight up and down, so raising the screen does not also bring it
-        // nearer the way an arc about the viewer would
-        ctx->screenPose.position.y = COG_HEIGHT_MIN + t * (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
+        // nearer the way an arc about the viewer would. When G2 auto-facing is active
+        // in local playback, re-tilt to face the canonical placement origin preserving
+        // both cog Tilt offset and Rotate roll (A1).
+        float newY = COG_HEIGHT_MIN + t * (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        screenCogApplyHeightY(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+                              newY, &ctx->screenTiltOffset);
     }
     else if (slider == COG_SLIDER_TILT) {
         float target = -COG_TILT_MAX + t * (2.0f * COG_TILT_MAX);
@@ -737,13 +747,11 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         // axis, which stops being horizontal once the picture has been rolled
         // and would swing it round instead of tipping it. Identical result on
         // a level screen, and it lands on the target in one step.
-        Vec3 back = { 0.0f, 0.0f, 1.0f };
-        Vec3 fwd = quatRotate(ctx->screenPose.orientation, back);
-        float yaw = atan2f(fwd.x, fwd.z);
-        float roll = screenRoll(ctx);
-        // Position untouched, so it tilts about its own centre rather than
-        // swinging around the viewer
-        ctx->screenPose.orientation = screenOrient(yaw, target, roll);
+        // A1: When G2 auto-facing is active in local playback, Tilt is an offset on autoPitch.
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        screenCogApplyTiltRad(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+                              target, &ctx->screenTiltOffset);
     }
     else if (slider == COG_SLIDER_ROTATE) {
         // Dragging right turns the picture clockwise as the viewer sees it,

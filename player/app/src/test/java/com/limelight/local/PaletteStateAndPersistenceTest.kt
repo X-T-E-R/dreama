@@ -352,8 +352,11 @@ class PaletteStateAndPersistenceTest {
         c.selectChip(0, PaletteController.danmakuPositionToChipIndex(DanmakuPosition.ABOVE))
         c.stepPage(-1) // Page 1
         assertEquals(10f, c.global.dmAboveOverhangDeg, 0.01f)
-        c.stepRow(1, -4) // gap +1.0 -> -1.0 deg (压住 1.0°)
-        assertEquals("压住 1.0°", c.formatDanmakuGapValue())
+        // A5: Minimum strip gap is +1.0 deg (never overlaps picture); stepping down hits LIMIT, stepping up raises gap
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(1, -4).hapticKind)
+        assertEquals("+1.0°", c.formatDanmakuGapValue())
+        c.stepRow(1, 3) // gap +1.0 -> +2.5 deg
+        assertEquals("+2.5°", c.formatDanmakuGapValue())
         c.stepRow(2, 1) // rows 3 -> 4
         assertEquals("4 行", c.formatDanmakuRowsValue())
 
@@ -384,21 +387,22 @@ class PaletteStateAndPersistenceTest {
         assertEquals(1.0f, reset.dmAboveGapDeg, 0.01f)
         assertEquals(3, reset.dmAboveRows)
 
-        // 6. Bidirectional fallback banners:
-        //    (a) Giant-screen BELOW -> ABOVE sets showDanmakuBelowFallbackBanner
+        // 6. Bidirectional fallback banners (A5/A6 world limits +55 / -50 deg):
+        //    (a) Low giant-screen (elev = -26 deg) BELOW -> ABOVE sets showDanmakuBelowFallbackBanner
         val giantBelow = PaletteController(
             initialGlobal = GlobalPaletteSettings(screenFovDeg = 80f, danmakuPosition = DanmakuPosition.BELOW),
         )
+        giantBelow.screenCenterElevDeg = -26.0f
         assertTrue(giantBelow.showDanmakuBelowFallbackBanner)
         assertFalse(giantBelow.showDanmakuAboveFallbackBanner)
         assertEquals(DanmakuPosition.ABOVE, giantBelow.computeCurrentZoneLayout().effectivePos)
 
-        //    (b) High-placed screen (elev = +10 deg) ABOVE -> BELOW sets showDanmakuAboveFallbackBanner
+        //    (b) High-placed screen (elev = +38 deg) ABOVE -> BELOW sets showDanmakuAboveFallbackBanner
         //        AND protects saved dmAboveGapDeg/dmAboveRows during direct drag!
         val highAbove = PaletteController(
             initialGlobal = GlobalPaletteSettings(screenFovDeg = 50f, danmakuPosition = DanmakuPosition.ABOVE),
         )
-        highAbove.screenCenterElevDeg = 10.0f
+        highAbove.screenCenterElevDeg = 38.0f
         assertTrue(highAbove.showDanmakuAboveFallbackBanner)
         assertFalse(highAbove.showDanmakuBelowFallbackBanner)
         assertEquals(DanmakuPosition.BELOW, highAbove.computeCurrentZoneLayout().effectivePos)
@@ -544,16 +548,35 @@ class PaletteStateAndPersistenceTest {
     }
 
     @Test
-    fun f1TransportBarRemovesAdjustButtonAndRepositionsDanmakuAndTrack() {
-        // F1: 「调整」 button removed; 「弹」 sits cleanly at the right edge (1434..1512 inside 1536x112 strip)
-        assertTrue(TransportBar.onDanmakuButton(1470f, true))
-        assertFalse(TransportBar.onDanmakuButton(1470f, false))
-        assertFalse(TransportBar.onDanmakuButton(1380f, true))
+    fun a3TransportBarAdjustButtonOnlyInHandTrackingAndLayoutCorrectBothStates() {
+        // Note TransportBar signatures: (x, showAdjustButton, showDanmakuToggle)
+        // Controller mode (showAdjustButton = false): 「调整」 removed; 「弹」 at right edge (1434..1512)
+        assertFalse(TransportBar.onAdjustButton(1450f, false))
+        assertTrue(TransportBar.onDanmakuButton(1470f, false, true))
+        assertFalse(TransportBar.onDanmakuButton(1470f, false, false))
+        assertFalse(TransportBar.onDanmakuButton(1380f, false, true))
 
-        // Track expands cleanly when 「弹」 is hidden (1244 -> 1322)
-        assertTrue(TransportBar.trackEnd(false) > TransportBar.trackEnd(true))
-        assertTrue(!TransportBar.trackFraction(1280f, false).isNaN())
-        assertTrue(TransportBar.trackFraction(1280f, true).isNaN())
+        // Controller track expands cleanly when 「弹」 is hidden (1244 -> 1322)
+        assertTrue(TransportBar.trackEnd(false, false) > TransportBar.trackEnd(false, true))
+        assertTrue(!TransportBar.trackFraction(1280f, false, false).isNaN())
+        assertTrue(TransportBar.trackFraction(1280f, false, true).isNaN())
+
+        // Hand-tracking mode (showAdjustButton = true): 「调整」 shown at right edge (1348..1512),
+        // 「弹」 shifts left to 1254..1332 without overlapping 「调整」, and track shrinks accordingly
+        assertTrue(TransportBar.onAdjustButton(1430f, true))
+        assertFalse(TransportBar.onDanmakuButton(1430f, true, true))
+        assertTrue(TransportBar.onDanmakuButton(1295f, true, true))
+        assertFalse(TransportBar.onAdjustButton(1295f, true))
+        assertFalse(TransportBar.onDanmakuButton(1295f, true, false))
+
+        assertTrue(TransportBar.trackEnd(true, false) > TransportBar.trackEnd(true, true))
+        assertTrue(TransportBar.trackEnd(false, true) > TransportBar.trackEnd(true, true))
+        assertTrue(TransportBar.trackEnd(false, false) > TransportBar.trackEnd(true, false))
+        // Inside controller-only track zone (1200 px) is off-track when both 「弹」 and 「调整」 show (end = 1064)
+        assertTrue(!TransportBar.trackFraction(1200f, false, true).isNaN())
+        assertTrue(TransportBar.trackFraction(1200f, true, true).isNaN())
+        // Without danmaku in hand-tracking mode (end = 1158), 1120 px is on-track
+        assertTrue(!TransportBar.trackFraction(1120f, true, false).isNaN())
     }
 
     @Test
@@ -995,6 +1018,7 @@ class PaletteStateAndPersistenceTest {
             danmakuSupported = true,
             cylinderSupported = true,
         )
+        c.screenCenterElevDeg = -26f
         assertTrue(c.showDanmakuBelowFallbackBanner)
 
         // Syncing / applying direct drag while native reports FALLBACK_ABOVE MUST NOT overwrite dmBelowGapDeg or dmBelowRows!
@@ -1282,5 +1306,85 @@ class PaletteStateAndPersistenceTest {
         val acceptedPlugin = LocalPlayerXR.classifyNewIntent(true, false, false, true, false, true)
         assertEquals(LocalPlayerXR.NewIntentAction.ACCEPT, acceptedPlugin)
         assertFalse(LocalPlayerXR.nextAwaitingAllFilesAfterNewIntent(true, acceptedPlugin))
+    }
+
+    @Test
+    fun a4MigrationResetsOldDefaultOverhangAndPreservesCustomOverhang() {
+        // Upgraded v1 install with stored old default overhang (40 = 4.0 deg) -> reset to 100 (10.0 deg)
+        val storeOldDefault = MapPrefsStore()
+        storeOldDefault.putBoolean(PaletteStore.KEY_DMZONE_MIGRATED_V1, true)
+        storeOldDefault.putInt(PaletteStore.KEY_DANMAKU_POSITION, com.limelight.local.danmaku.DanmakuPosition.CROSS.ordinal)
+        storeOldDefault.putInt(PaletteStore.KEY_DM_ABOVE_OVERHANG_TENTHS, 40)
+        storeOldDefault.putInt(PaletteStore.KEY_DM_BELOW_OVERHANG_TENTHS, 40)
+        PaletteStore.migrateDanmakuZoneIfNeeded(storeOldDefault)
+        val loadedDefault = PaletteStore.readGlobal(storeOldDefault)
+        assertEquals(com.limelight.local.danmaku.DanmakuPosition.ABOVE, loadedDefault.danmakuPosition)
+        assertEquals(10.0f, loadedDefault.dmAboveOverhangDeg, 1e-4f)
+        assertEquals(10.0f, loadedDefault.dmBelowOverhangDeg, 1e-4f)
+
+        // Upgraded v1 install where user customized overhang to 80 (8.0 deg) -> preserved!
+        val storeCustom = MapPrefsStore()
+        storeCustom.putBoolean(PaletteStore.KEY_DMZONE_MIGRATED_V1, true)
+        storeCustom.putInt(PaletteStore.KEY_DANMAKU_POSITION, com.limelight.local.danmaku.DanmakuPosition.CROSS.ordinal)
+        storeCustom.putInt(PaletteStore.KEY_DM_ABOVE_OVERHANG_TENTHS, 80)
+        storeCustom.putInt(PaletteStore.KEY_DM_BELOW_OVERHANG_TENTHS, 120)
+        PaletteStore.migrateDanmakuZoneIfNeeded(storeCustom)
+        val loadedCustom = PaletteStore.readGlobal(storeCustom)
+        assertEquals(8.0f, loadedCustom.dmAboveOverhangDeg, 1e-4f)
+        assertEquals(12.0f, loadedCustom.dmBelowOverhangDeg, 1e-4f)
+    }
+
+    @Test
+    fun a8NewPaletteHiddenPrefIgnoresLegacyRaiseToShowFalse() {
+        val store = MapPrefsStore()
+        // Simulate upgraded install that had the old raise-to-show pref set to false
+        store.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
+
+        // Must NOT hide the palette on upgrade!
+        assertFalse(PaletteStore.isPaletteHidden(store))
+        assertTrue(PaletteStore.isRaiseToShowEnabled(store))
+        assertTrue(PreferenceConfiguration.paletteRaiseToShowOn(store))
+        assertTrue(PreferenceConfiguration.readPreferences(store, false).vrPaletteRaiseToShow)
+        assertTrue(StreamSettingsMapper.read(store, false).paletteRaiseToShow)
+
+        // Hiding writes the new key checkbox_vr_palette_hidden = true
+        PaletteStore.setPaletteHidden(store, true)
+        assertTrue(PaletteStore.isPaletteHidden(store))
+        assertFalse(PaletteStore.isRaiseToShowEnabled(store))
+        assertTrue(store.getBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, false))
+        assertFalse(PreferenceConfiguration.readPreferences(store, false).vrPaletteRaiseToShow)
+
+        PaletteStore.setPaletteHidden(store, false)
+        assertFalse(PaletteStore.isPaletteHidden(store))
+        assertTrue(PaletteStore.isRaiseToShowEnabled(store))
+    }
+
+    @Test
+    fun a9PaletteDanmakuRenderHashDoesNotChurnOnScreenElevationDrag() {
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(
+                screenFovDeg = 50f,
+                danmakuOn = true,
+                danmakuPosition = com.limelight.local.danmaku.DanmakuPosition.ABOVE,
+                dmAboveOverhangDeg = 10f,
+                dmAboveGapDeg = 1.0f,
+                dmAboveRows = 3,
+            ),
+            danmakuSupported = true,
+            cylinderSupported = true,
+        )
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        c.screenCenterElevDeg = 0.0f
+        val h0 = c.renderHash()
+
+        // Dragging screen through elevations that don't change displayed zone values must produce identical hash!
+        for (elev in floatArrayOf(1.2f, 4.7f, 10.3f, 20.0f, -15.5f)) {
+            c.screenCenterElevDeg = elev
+            assertEquals("Drag elevation $elev with unchanged displayed values must not redraw palette", h0, c.renderHash())
+        }
+
+        // Raising screen to +38 deg triggers ABOVE -> BELOW fallback -> displayed banner changes -> hash MUST change!
+        c.screenCenterElevDeg = 38.0f
+        assertNotEquals("Fallback state change must invalidate palette renderHash", h0, c.renderHash())
     }
 }

@@ -538,10 +538,60 @@ static int computeTrackCountFromDeg(float usableDeg, float fontDeg) {
     return n < 1 ? 1 : n;
 }
 
+// A6: Computes the screen-plane relative elevation angle (deg) whose world elevation
+// from viewer origin hits worldLimitDeg (+55 deg above / -50 deg below), given screen
+// centre elevation elevDeg and screen plane pitchDeg (0 = vertical, -elevDeg = facing viewer).
+// Closed-form: tan(alpha) = sin(L - E) / cos(L + P).
+static float computeScreenPlaneRelLimitDeg(float elevDeg, float pitchDeg,
+                                           float worldLimitDeg, int isUpper) {
+    float eRad = degToRad(clampf(elevDeg, -85.0f, 85.0f));
+    float pRad = degToRad(clampf(pitchDeg, -85.0f, 85.0f));
+    float lRad = degToRad(worldLimitDeg);
+    float num = sinf(lRad - eRad);
+    float den = cosf(lRad + pRad);
+    if (den <= 0.05f) {
+        if (isUpper) {
+            return (worldLimitDeg > elevDeg) ? 85.0f : -85.0f;
+        }
+        return (worldLimitDeg < elevDeg) ? -85.0f : 85.0f;
+    }
+    float alphaDeg = atanf(num / den) * (180.0f / (float)M_PI);
+    return clampf(alphaDeg, -85.0f, 85.0f);
+}
+
+// A5: Fits a strip inside available angular headroom `availDeg` while NEVER overlapping
+// the picture (minimum gap = OVERLAY_STRIP_MIN_GAP_DEG = 1.0 deg):
+// reduces rows first (down to 1), then shrinks gap down to 1.0 deg if needed.
+static void fitStripRowsAndGap(float availDeg, float reqGap, int reqRows, float fontDeg,
+                               int* outRows, float* outGap, int* outClamped) {
+    int R = reqRows < OVERLAY_STRIP_MIN_ROWS ? OVERLAY_STRIP_MIN_ROWS
+            : (reqRows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : reqRows);
+    float g = clampf(reqGap, OVERLAY_STRIP_MIN_GAP_DEG, OVERLAY_STRIP_MAX_GAP_DEG);
+    int clamped = 0;
+    float h = stripHeightDeg(R, fontDeg);
+    if (g + h > availDeg + 1e-3f) {
+        clamped = 1;
+        // 1. Reduce rows first while preserving requested gap >= 1 deg
+        while (R > OVERLAY_STRIP_MIN_ROWS && g + h > availDeg + 1e-3f) {
+            R--;
+            h = stripHeightDeg(R, fontDeg);
+        }
+        // 2. If 1 row + requested gap still exceeds headroom, narrow gap down to 1 deg floor
+        if (g + h > availDeg + 1e-3f) {
+            float gFit = availDeg - h;
+            g = clampf(gFit, OVERLAY_STRIP_MIN_GAP_DEG, g);
+        }
+    }
+    *outRows = R;
+    *outGap = g;
+    *outClamped = clamped;
+}
+
 static void resolveAboveStrip(float S, float V, float picTop, float maxTopElev, float fontDeg,
                               float minW, float maxW, float reqOverhang,
                               float reqGap, int reqRows, int canCurve, int roomOn,
                               OverlayDanmakuZoneLayout* out) {
+    (void)V;
     float reqW = S + 2.0f * clampf(reqOverhang, OVERLAY_STRIP_MIN_OVERHANG_DEG,
                                    OVERLAY_CROSS_MAX_OVERHANG_DEG);
     float W = clampf(reqW, minW, maxW);
@@ -549,46 +599,16 @@ static void resolveAboveStrip(float S, float V, float picTop, float maxTopElev, 
         out->clampMask |= roomOn ? DANMAKU_CLAMP_ROOM_WIDTH
                 : (!canCurve ? DANMAKU_CLAMP_NO_CYL : 0);
     }
-    int R = reqRows < OVERLAY_STRIP_MIN_ROWS ? OVERLAY_STRIP_MIN_ROWS
-            : (reqRows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : reqRows);
-    float g = clampf(reqGap, OVERLAY_ABOVE_MIN_GAP_DEG, OVERLAY_STRIP_MAX_GAP_DEG);
-
-    float h = stripHeightDeg(R, fontDeg);
-    float top = picTop + g + h;
-    if (top > maxTopElev + 1e-3f) {
+    int R = OVERLAY_STRIP_MIN_ROWS;
+    float g = OVERLAY_STRIP_MIN_GAP_DEG;
+    int clamped = 0;
+    fitStripRowsAndGap(maxTopElev - picTop, reqGap, reqRows, fontDeg, &R, &g, &clamped);
+    if (clamped) {
         out->clampMask |= DANMAKU_CLAMP_TOP_LIMIT;
-        // §6.13 narrowing order:
-        // (1) width already narrowed to horizontal bounds
-        // (2) rows down to at most 2
-        if (R > 2) {
-            R = 2;
-            h = stripHeightDeg(R, fontDeg);
-            top = picTop + g + h;
-        }
-        // (3) gap down toward 0
-        if (top > maxTopElev + 1e-3f && g > 0.0f) {
-            float gFit = maxTopElev - picTop - h;
-            g = gFit < 0.0f ? 0.0f : gFit;
-            top = picTop + g + h;
-        }
-        // (4) overlap picture top up to -3.0 deg
-        if (top > maxTopElev + 1e-3f) {
-            float gFit = maxTopElev - picTop - h;
-            g = clampf(gFit, OVERLAY_ABOVE_MIN_GAP_DEG, g);
-            top = picTop + g + h;
-        }
-        // (5) drop to 1 row
-        if (top > maxTopElev + 1e-3f && R > 1) {
-            R = 1;
-            h = stripHeightDeg(R, fontDeg);
-            float gFit = maxTopElev - picTop - h;
-            g = clampf(gFit, OVERLAY_ABOVE_MIN_GAP_DEG, g);
-            top = picTop + g + h;
-        }
     }
 
     float bot = picTop + g;
-    top = bot + stripHeightDeg(R, fontDeg);
+    float top = bot + stripHeightDeg(R, fontDeg);
     float e = (W - S) * 0.5f;
 
     out->effectivePos = DANMAKU_POS_ABOVE;
@@ -603,23 +623,13 @@ static void resolveAboveStrip(float S, float V, float picTop, float maxTopElev, 
     out->rows = R;
     out->trackCount = R;
     out->featherDeg = OVERLAY_CROSS_FEATHER_DEG;
-
-    if (bot < picTop - 1e-3f && V > 1e-3f) {
-        out->picOverlapTopFrac = 0.0f;
-        out->picOverlapBotFrac = clampf((picTop - bot) / V, 0.0f, 1.0f);
-        out->picU0 = e / W;
-        out->picU1 = (e + S) / W;
-        out->picV0 = clampf((top - picTop) / (top - bot), 0.0f, 1.0f);
-        out->picV1 = 1.0f;
-    }
-    else {
-        out->picOverlapTopFrac = 0.0f;
-        out->picOverlapBotFrac = 0.0f;
-        out->picU0 = 1.0f;
-        out->picU1 = 0.0f;
-        out->picV0 = 1.0f;
-        out->picV1 = 0.0f;
-    }
+    // A5: Minimum 1 deg gap guarantees ABOVE strip NEVER overlaps the picture
+    out->picOverlapTopFrac = 0.0f;
+    out->picOverlapBotFrac = 0.0f;
+    out->picU0 = 1.0f;
+    out->picU1 = 0.0f;
+    out->picV0 = 1.0f;
+    out->picV1 = 0.0f;
 }
 
 static void resolveBelowStrip(float S, float picBot, float minBotElev, float fontDeg,
@@ -634,37 +644,16 @@ static void resolveBelowStrip(float S, float picBot, float minBotElev, float fon
         out->clampMask |= stripRoomCapped ? DANMAKU_CLAMP_ROOM_WIDTH
                 : (!canCurve ? DANMAKU_CLAMP_NO_CYL : 0);
     }
-    int R = reqRows < OVERLAY_STRIP_MIN_ROWS ? OVERLAY_STRIP_MIN_ROWS
-            : (reqRows > OVERLAY_STRIP_MAX_ROWS ? OVERLAY_STRIP_MAX_ROWS : reqRows);
-    float g = clampf(reqGap, OVERLAY_BELOW_MIN_GAP_DEG,
-                     OVERLAY_STRIP_MAX_GAP_DEG);
-
-    float h = stripHeightDeg(R, fontDeg);
-    float bot = picBot - g - h;
-    if (bot < minBotElev - 1e-3f) {
+    int R = OVERLAY_STRIP_MIN_ROWS;
+    float g = OVERLAY_STRIP_MIN_GAP_DEG;
+    int clamped = 0;
+    fitStripRowsAndGap(picBot - minBotElev, reqGap, reqRows, fontDeg, &R, &g, &clamped);
+    if (clamped) {
         out->clampMask |= DANMAKU_CLAMP_BOT_LIMIT;
-        // Narrowing order: (2) rows down to 2, (3) gap down to 0.5 deg, (5) rows down to 1
-        if (R > 2) {
-            R = 2;
-            h = stripHeightDeg(R, fontDeg);
-            bot = picBot - g - h;
-        }
-        if (bot < minBotElev - 1e-3f) {
-            float gFit = picBot - minBotElev - h;
-            g = clampf(gFit, OVERLAY_BELOW_MIN_GAP_DEG, g);
-            bot = picBot - g - h;
-        }
-        if (bot < minBotElev - 1e-3f && R > 1) {
-            R = 1;
-            h = stripHeightDeg(R, fontDeg);
-            float gFit = picBot - minBotElev - h;
-            g = clampf(gFit, OVERLAY_BELOW_MIN_GAP_DEG, g);
-            bot = picBot - g - h;
-        }
     }
 
     float top = picBot - g;
-    bot = top - stripHeightDeg(R, fontDeg);
+    float bot = top - stripHeightDeg(R, fontDeg);
     float e = (W - S) * 0.5f;
 
     out->effectivePos = DANMAKU_POS_BELOW;
@@ -1075,14 +1064,15 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
             : overlayVerticalFovDeg(S, 9.0f / 16.0f);
     float fontDeg = cfg->fontDeg > 0.5f ? cfg->fontDeg : 1.4f;
     float pitch = fontDeg * OVERLAY_TRACK_PITCH_RATIO;
-    // F3: Zone top/bottom output angles stay screen-relative (surface is placed in screenPose frame),
-    // while world elevation limits (+24 deg top, -23 deg bottom) shift by screenCenterElevDeg so
-    // placing the screen high/low triggers bidirectional ABOVE <-> BELOW fallback.
+    // A6: Zone top/bottom angles stay screen-relative (the strip is attached to the screen's
+    // top/bottom edge in screenPose's own plane orientation, facing the viewer like the screen),
+    // while "does it fit" uses world elevation limits (+55 deg above / -50 deg below).
     float picTop = V * 0.5f;
     float picBot = -V * 0.5f;
-    float elev = clampf(cfg->screenCenterElevDeg, -60.0f, 60.0f);
-    float maxTopRel = OVERLAY_ABOVE_MAX_TOP_DEG - elev;
-    float minBotRel = OVERLAY_BELOW_MIN_BOT_DEG - elev;
+    float elev = clampf(cfg->screenCenterElevDeg, -85.0f, 85.0f);
+    float pitchDeg = cfg->hasScreenPitch ? clampf(cfg->screenPitchDeg, -85.0f, 85.0f) : -elev;
+    float maxTopRel = computeScreenPlaneRelLimitDeg(elev, pitchDeg, OVERLAY_ABOVE_MAX_TOP_DEG, 1);
+    float minBotRel = computeScreenPlaneRelLimitDeg(elev, pitchDeg, OVERLAY_BELOW_MIN_BOT_DEG, 0);
 
     // B7 (§6.13): Cylinder layers remain available in 3D rooms; room wall width cap applies
     // only to widened ABOVE/BELOW strip ends, never collapsing CROSS to 60 deg / INSIDE.
@@ -1191,15 +1181,12 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
         out->picV1 = 1.0f;
     }
     else if (pos == DANMAKU_POS_ABOVE) {
-        float minNeededBelow = stripHeightDeg(1, fontDeg) + OVERLAY_BELOW_MIN_GAP_DEG;
-        float minGapAbove = cfg->requestedGapDeg < OVERLAY_BELOW_MIN_GAP_DEG
-                ? clampf(cfg->requestedGapDeg, OVERLAY_ABOVE_MIN_GAP_DEG, OVERLAY_BELOW_MIN_GAP_DEG)
-                : OVERLAY_BELOW_MIN_GAP_DEG;
-        float minNeededAbove = stripHeightDeg(1, fontDeg) + minGapAbove;
+        // A5: Strip NEVER overlaps picture (min gap 1 deg): reduce rows first, then fall back to
+        // BELOW if 1 row + 1 deg fits there; if neither fits, shrink to 1 row on ABOVE with 1 deg gap.
+        float minNeeded = stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG;
         float availAbove = maxTopRel - picTop;
         float availBelow = picBot - minBotRel;
-        if (availAbove < minNeededAbove - 1e-3f && availBelow >= minNeededBelow - 1e-3f) {
-            // F3: Not enough room above (e.g. screen placed high) -> automatically use BELOW
+        if (availAbove < minNeeded - 1e-3f && availBelow >= minNeeded - 1e-3f) {
             out->clampMask |= DANMAKU_CLAMP_FALLBACK_BELOW | DANMAKU_CLAMP_TOP_LIMIT;
             resolveBelowStrip(S, picBot, minBotRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, OVERLAY_STRIP_DEFAULT_GAP_DEG,
@@ -1212,11 +1199,12 @@ void overlayResolveDanmakuZone(const OverlayDanmakuZoneConfig* cfg,
         }
     }
     else {
-        // DANMAKU_POS_BELOW: cannot overlap picture (min gap = +0.5 deg), bottom >= -23 deg.
-        float minNeededH = stripHeightDeg(1, fontDeg) + OVERLAY_BELOW_MIN_GAP_DEG;
+        // DANMAKU_POS_BELOW: min gap 1 deg; reduce rows first, then fall back to ABOVE if 1 row
+        // + 1 deg fits there; if neither fits, shrink to 1 row on BELOW with 1 deg gap.
+        float minNeeded = stripHeightDeg(1, fontDeg) + OVERLAY_STRIP_MIN_GAP_DEG;
         float availBelow = picBot - minBotRel;
-        if (availBelow < minNeededH - 1e-3f) {
-            // §6.13 / F3 fallback: cannot fit even 1 row above -23 deg -> temporarily ABOVE!
+        float availAbove = maxTopRel - picTop;
+        if (availBelow < minNeeded - 1e-3f && availAbove >= minNeeded - 1e-3f) {
             out->clampMask |= DANMAKU_CLAMP_FALLBACK_ABOVE | DANMAKU_CLAMP_BOT_LIMIT;
             resolveAboveStrip(S, V, picTop, maxTopRel, fontDeg, minStripW, maxStripW,
                               cfg->requestedOverhangDeg, OVERLAY_STRIP_DEFAULT_GAP_DEG,

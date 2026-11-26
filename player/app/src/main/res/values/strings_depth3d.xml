@@ -638,6 +638,7 @@
     <string name="settings_palette_hand_left">左手</string>
     <string name="settings_palette_hand_right">右手</string>
 
+    <string name="vr_bar_adjust">调整</string>
     <string name="vr_bar_danmaku">弹</string>
 
     <string name="vr_palette_tab_3d">3D</string>

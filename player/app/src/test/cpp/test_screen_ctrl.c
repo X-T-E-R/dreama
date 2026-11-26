@@ -1768,9 +1768,9 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
     // 3. Save/restore round-trip:
     //    - Full saved pose restored with faceViewer ON preserves exact tilted orientation.
     //    - Legacy saved vertical elevated pose upgrades to face viewer when faceViewer ON.
-    //    - Saved tilted pose restored with faceViewer OFF becomes vertical.
+    //    - Saved pose restored with faceViewer OFF is a no-op (exact pre-G2 main behavior).
     XrPosef restored = dragged;
-    screenApplyFaceViewerPose(&restored, head, 1);
+    screenApplyFaceViewerPose(&restored, head, 0.0f, 1);
     Vec3 nSaved = quatRotate(dragged.orientation, zLocal);
     Vec3 nRest = quatRotate(restored.orientation, zLocal);
     CHECK_NEAR(nRest.x, nSaved.x, 1e-5f);
@@ -1778,25 +1778,31 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
     CHECK_NEAR(nRest.z, nSaved.z, 1e-5f);
 
     XrPosef legacyElevatedVertical = { { 0.0f, 0.0f, 0.0f, 1.0f }, dragged.position };
-    screenApplyFaceViewerPose(&legacyElevatedVertical, head, 1);
+    screenApplyFaceViewerPose(&legacyElevatedVertical, head, 0.0f, 1);
     Vec3 nUpgraded = quatRotate(legacyElevatedVertical.orientation, zLocal);
     CHECK_NEAR(nUpgraded.y, -sinf(40.0f * deg2rad), 1e-4f);
 
     XrPosef restoredOff = dragged;
-    screenApplyFaceViewerPose(&restoredOff, head, 0);
+    screenApplyFaceViewerPose(&restoredOff, head, 0.0f, 0);
     Vec3 nRestOff = quatRotate(restoredOff.orientation, zLocal);
-    CHECK_NEAR(nRestOff.y, 0.0f, 1e-5f);
+    CHECK_NEAR(nRestOff.x, nSaved.x, 1e-5f);
+    CHECK_NEAR(nRestOff.y, nSaved.y, 1e-5f);
+    CHECK_NEAR(nRestOff.z, nSaved.z, 1e-5f);
 
-    // 4. Recentre puts elevated tilted screen straight ahead, vertical, preserving 3D distance
+    // 4. A1: Recentre keeps main's height (out.position.y == dragged.position.y), zeroes x,
+    //    sets z = -hypot(x, z), and tilts to face viewer from canonical origin when faceActive == 1.
     XrPosef rec = screenRecentrePose(dragged, 1);
     CHECK_NEAR(rec.position.x, 0.0f, 1e-5f);
-    CHECK_NEAR(rec.position.y, 0.0f, 1e-5f);
-    CHECK_NEAR(rec.position.z, -3.0f, 1e-3f);
+    CHECK_NEAR(rec.position.y, dragged.position.y, 1e-5f);
+    float expectedZ = -hypotf(dragged.position.x, dragged.position.z);
+    CHECK_NEAR(rec.position.z, expectedZ, 1e-4f);
+    Vec3 recPos = { rec.position.x, rec.position.y, rec.position.z };
     Vec3 nRec = quatRotate(rec.orientation, zLocal);
     Vec3 rRec = quatRotate(rec.orientation, xLocal);
-    CHECK_NEAR(nRec.x, 0.0f, 1e-5f);
-    CHECK_NEAR(nRec.y, 0.0f, 1e-5f);
-    CHECK_NEAR(nRec.z, 1.0f, 1e-5f);
+    Vec3 expRecN = vecNorm(vecSub(head, recPos));
+    CHECK_NEAR(nRec.x, expRecN.x, 1e-4f);
+    CHECK_NEAR(nRec.y, expRecN.y, 1e-4f);
+    CHECK_NEAR(nRec.z, expRecN.z, 1e-4f);
     CHECK_NEAR(rRec.y, 0.0f, 1e-5f);
 
     // 5. Setting OFF: sphere drag & move-bar drag keep screen strictly vertical (old behavior)
@@ -1813,6 +1819,245 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
                              head, 0.0f, 0.0f, 0, &barMovedOff, &placedDist);
     Vec3 barNOff = quatRotate(barMovedOff.orientation, zLocal);
     CHECK_NEAR(barNOff.y, 0.0f, 1e-5f);
+}
+
+// Part A review fixes: A1 (cog Tilt offset, Rotate roll preservation, single reference point,
+// Height re-tilt, recentre height), A2 (local playback only / PC streaming byte-identical to main),
+// A7 (active holding hand owns stick + badge; whole-disc 2 cm occlusion hysteresis),
+// A12 (single haptic tick at FOV 30/90 limit until stick returns to centre + dimmed badge direction).
+static void testPartAReviewFixesA1A2A7A12(void) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    Vec3 origin = screenPlacementOrigin();
+
+    // --- A2: G2 active ONLY for localMedia && !inRoom && pref ---
+    CHECK(screenFaceViewerActive(1, 0, 1) == 1);
+    CHECK(screenFaceViewerActive(0, 0, 1) == 0); // PC streaming ignores pref!
+    CHECK(screenFaceViewerActive(1, 1, 1) == 0); // Room mode ignores pref!
+    CHECK(screenFaceViewerActive(1, 0, 0) == 0); // Setting OFF!
+    CHECK(screenFaceViewerActive(0, 1, 1) == 0);
+
+    // PC streaming (faceActive == 0) is byte-for-byte identical to pre-G2 main helpers:
+    // sphere drag, move-bar drag, restore, and recentre preserve arbitrary cog Tilt + Rotate roll.
+    float cogTilt = 18.0f * deg2rad;
+    float cogRoll = -25.0f * deg2rad;
+    XrQuaternionf tiltedRolledQ = quatNorm(quatMul(
+            axisAngleQuat(yLocal, 12.0f * deg2rad),
+            quatMul(axisAngleQuat(xLocal, cogTilt), axisAngleQuat(zLocal, cogRoll))));
+    XrPosef pcScreen = { tiltedRolledQ, { -0.6f, 0.9f, -2.8f } };
+    XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.1f, -0.2f, -0.3f } };
+    XrPosef curAim = grabAim;
+    curAim.orientation = axisAngleQuat(xLocal, 22.0f * deg2rad);
+    Vec3 shiftedHead = { 0.12f, 0.18f, -0.09f };
+
+    XrPosef pcSphereOld = screenSphereDrag(pcScreen, grabAim, curAim, shiftedHead, cogTilt, cogRoll);
+    XrPosef pcSphereNew = screenSphereDragFacing(pcScreen, grabAim, curAim, shiftedHead,
+                                                 cogTilt, cogRoll,
+                                                 screenFaceViewerActive(0, 0, 1));
+    CHECK(memcmp(&pcSphereOld, &pcSphereNew, sizeof(XrPosef)) == 0);
+
+    XrPosef pcMoveOld = pcScreen, pcMoveNew = pcScreen;
+    float dOld = 3.0f, dNew = 3.0f;
+    Vec3 carry = { 0.2f, 0.4f, -0.1f };
+    screenGrabMoveStep(1, pcScreen, grabAim, curAim, carry, 2.0f, shiftedHead, cogTilt, cogRoll,
+                       &pcMoveOld, &dOld);
+    screenGrabMoveStepFacing(1, pcScreen, grabAim, curAim, carry, 2.0f, shiftedHead, cogTilt, cogRoll,
+                             screenFaceViewerActive(0, 0, 1), &pcMoveNew, &dNew);
+    CHECK(memcmp(&pcMoveOld, &pcMoveNew, sizeof(XrPosef)) == 0);
+    CHECK_NEAR(dOld, dNew, 1e-6f);
+
+    XrPosef pcRecMain = poseRecentred(pcScreen);
+    XrPosef pcRecNew = screenRecentrePose(pcScreen, screenFaceViewerActive(0, 0, 1));
+    CHECK(memcmp(&pcRecMain, &pcRecNew, sizeof(XrPosef)) == 0);
+
+    XrPosef pcRestored = pcScreen;
+    screenApplyFaceViewerPose(&pcRestored, origin, 0.0f, screenFaceViewerActive(0, 0, 1));
+    CHECK(memcmp(&pcScreen, &pcRestored, sizeof(XrPosef)) == 0);
+
+    // --- A1: Setting ON preserves Rotate (roll), treats cog Tilt as offset on auto-pitch,
+    //         re-tilts on cog Height, uses ONE canonical reference point so restore == drag,
+    //         and keeps main's recentre height. ---
+    XrPosef localScreen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    float tiltOff = 0.0f;
+    // Set cog Rotate = +30 deg, then cog Tilt offset = +12 deg at eye level
+    localScreen.orientation = quatNorm(axisAngleQuat(zLocal, 30.0f * deg2rad));
+    screenCogApplyTiltRad(&localScreen, origin, 1, 12.0f * deg2rad, &tiltOff);
+    CHECK_NEAR(tiltOff, 12.0f * deg2rad, 1e-5f);
+    CHECK_NEAR(screenPoseRoll(localScreen.orientation), 30.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenCogReadTiltRad(localScreen, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+
+    // Cog Height slider moves Y up to +1.5 m -> auto-pitch tilts down by atan2(-1.5, 3) = -26.57 deg,
+    // while preserving the +12 deg Tilt offset and +30 deg Rotate roll!
+    screenCogApplyHeightY(&localScreen, origin, 1, 1.5f, &tiltOff);
+    float autoAt15 = screenAutoFacingPitch((Vec3){ 0.0f, 1.5f, -3.0f }, origin);
+    CHECK_NEAR(screenPosePitch(localScreen.orientation), autoAt15 + 12.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenPoseRoll(localScreen.orientation), 30.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenCogReadTiltRad(localScreen, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+
+    // Sphere drag with a shifted live headPos STILL orients from canonical screenPlacementOrigin(),
+    // preserves +12 deg tilt offset & +30 deg roll, and restores IDENTICALLY on save/restore!
+    float gPitch = screenPosePitch(localScreen.orientation);
+    float gRoll = screenPoseRoll(localScreen.orientation);
+    XrPosef draggedA1 = screenSphereDragFacing(localScreen, grabAim, curAim, shiftedHead,
+                                               gPitch, gRoll, 1);
+    CHECK_NEAR(screenPoseRoll(draggedA1.orientation), 30.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenCogReadTiltRad(draggedA1, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+
+    XrPosef restoredA1 = draggedA1;
+    float recTiltOff = screenCogReadTiltRad(restoredA1, origin, 1, 40.0f * deg2rad);
+    screenApplyFaceViewerPose(&restoredA1, origin, recTiltOff, 1);
+    Vec3 nDragA1 = quatRotate(draggedA1.orientation, zLocal);
+    Vec3 nRestA1 = quatRotate(restoredA1.orientation, zLocal);
+    Vec3 rDragA1 = quatRotate(draggedA1.orientation, xLocal);
+    Vec3 rRestA1 = quatRotate(restoredA1.orientation, xLocal);
+    CHECK_NEAR(nDragA1.x, nRestA1.x, 1e-5f);
+    CHECK_NEAR(nDragA1.y, nRestA1.y, 1e-5f);
+    CHECK_NEAR(nDragA1.z, nRestA1.z, 1e-5f);
+    CHECK_NEAR(rDragA1.x, rRestA1.x, 1e-5f);
+    CHECK_NEAR(rDragA1.y, rRestA1.y, 1e-5f);
+    CHECK_NEAR(rDragA1.z, rRestA1.z, 1e-5f);
+
+    // Move-bar drag with shifted live headPos also preserves tilt offset & roll and matches restore!
+    XrPosef barA1 = localScreen;
+    float barDist = 3.0f;
+    screenGrabMoveStepFacing(1, localScreen, grabAim, grabAim, (Vec3){ 0.5f, 0.3f, 0.0f }, 2.0f,
+                             shiftedHead, gPitch, gRoll, 1, &barA1, &barDist);
+    CHECK_NEAR(screenPoseRoll(barA1.orientation), 30.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenCogReadTiltRad(barA1, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+
+    // Recentre with Setting ON keeps main's height (barA1.position.y) AND preserves tilt offset + roll
+    XrPosef recA1 = screenRecentrePose(barA1, 1);
+    CHECK_NEAR(recA1.position.x, 0.0f, 1e-5f);
+    CHECK_NEAR(recA1.position.y, barA1.position.y, 1e-5f);
+    CHECK_NEAR(screenPoseRoll(recA1.orientation), 30.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenCogReadTiltRad(recA1, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+
+    // Live toggle OFF -> ON round-trip preserves tilt offset + roll
+    XrPosef toggled = barA1;
+    float capturedOff = screenCogReadTiltRad(toggled, origin, 1, 40.0f * deg2rad);
+    screenToggleFaceViewerPose(&toggled, origin, capturedOff, 0);
+    CHECK_NEAR(screenPosePitch(toggled.orientation), 12.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenPoseRoll(toggled.orientation), 30.0f * deg2rad, 1e-4f);
+    screenToggleFaceViewerPose(&toggled, origin, capturedOff, 1);
+    CHECK_NEAR(screenCogReadTiltRad(toggled, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+    CHECK_NEAR(screenPoseRoll(toggled.orientation), 30.0f * deg2rad, 1e-4f);
+
+    // --- A7: Active holding controller hand owns stick adjust & badge; whole-disc 2 cm hysteresis ---
+    int bothCtrl[2] = { 1, 1 };
+    int noSwallow[2] = { 0, 0 };
+    int leftTrig[2] = { 1, 0 };
+    int rightTrig[2] = { 0, 1 };
+    int noHold[2] = { 0, 0 };
+    int leftGrip[2] = { 1, 0 };
+    // Left trigger on screen -> left hand (0) owns stick & badge
+    int hL = screenResolveAdjustControllerHand(-1, 1, 0, 0, 0, SCREEN_GRIP_IDLE,
+                                               SCREEN_TARGET_SCREEN, bothCtrl,
+                                               leftTrig, noSwallow, noHold, 0);
+    CHECK(hL == 0);
+    // Right trigger on screen -> right hand (1) owns stick & badge
+    int hR = screenResolveAdjustControllerHand(-1, 1, 0, 0, 0, SCREEN_GRIP_IDLE,
+                                               SCREEN_TARGET_SCREEN, bothCtrl,
+                                               rightTrig, noSwallow, noHold, 1);
+    CHECK(hR == 1);
+    // While actively adjusting with left hand, stays latched to left even if right trigger also presses
+    int bothTrig[2] = { 1, 1 };
+    int hLatched = screenResolveAdjustControllerHand(0, 1, 1, 0, 0, SCREEN_GRIP_IDLE,
+                                                     SCREEN_TARGET_SCREEN, bothCtrl,
+                                                     bothTrig, noSwallow, noHold, 1);
+    CHECK(hLatched == 0);
+    // Left grip on screen -> left hand owns sphere drag / grip adjust
+    int hLGrip = screenResolveAdjustControllerHand(-1, 1, 0, 0, 0, SCREEN_GRIP_SPHERE,
+                                                   SCREEN_TARGET_SCREEN, bothCtrl,
+                                                   noHold, noSwallow, leftGrip, 0);
+    CHECK(hLGrip == 0);
+
+    // Whole-disc cover check with 2 cm hysteresis (enter radius = 5.0 cm, exit radius = 7.0 cm)
+    XrPosef aimBadge = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, -0.06f, -0.34f } };
+    // Unshifted badge sits at (0.0, 0.0, -0.50), facing +Z toward head (0,0,0), disc radius = 4.5 cm.
+    XrPosef bp;
+    int hystShifted = 0;
+    // Ray at x = 0.047 m on badge plane (< 5.0 cm enter radius) -> enters shifted!
+    Vec3 cEnter = { 0.047f * 6.0f, 0.0f, -0.50f * 6.0f };
+    screenComputeStickBadgePose(aimBadge, origin, cEnter, 1, 0, &bp, &hystShifted);
+    CHECK(hystShifted == 1);
+    // Move ray to x = 0.060 m (between 5.0 cm enter and 7.0 cm exit) -> STAYS shifted (no flicker)!
+    Vec3 cMid = { 0.060f * 6.0f, 0.0f, -0.50f * 6.0f };
+    screenComputeStickBadgePose(aimBadge, origin, cMid, 1, 0, &bp, &hystShifted);
+    CHECK(hystShifted == 1);
+    // Move ray to x = 0.072 m (> 7.0 cm exit radius) -> unshifts cleanly!
+    Vec3 cExit = { 0.072f * 6.0f, 0.0f, -0.50f * 6.0f };
+    screenComputeStickBadgePose(aimBadge, origin, cExit, 1, 0, &bp, &hystShifted);
+    CHECK(hystShifted == 0);
+    // Move ray back to x = 0.060 m (still > 5.0 cm enter radius) -> STAYS unshifted!
+    screenComputeStickBadgePose(aimBadge, origin, cMid, 1, 0, &bp, &hystShifted);
+    CHECK(hystShifted == 0);
+
+    // --- A12: One haptic tick at FOV 30/90 limit during distance push, silence until stick centres ---
+    ScreenInputState st;
+    screenInputInit(&st);
+    ScreenInputResult res;
+    ScreenInputFrame f = baseFrame(MS(1000), 0.016f);
+    f.curFovDeg = 30.2f; // just above 30 deg min FOV
+    f.curDistM = 3.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+
+    int limitTicks = 0;
+    for (int i = 1; i <= 25; i++) {
+        f.nowNs = MS(1000 + i * 16);
+        f.rStickY = 1.0f; // push farther -> shrinks FOV to 30 deg floor
+        f.rStickX = 0.0f;
+        screenInputStep(&st, &f, &res);
+        if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
+            limitTicks++;
+        }
+        if (i >= 5) {
+            // Badge MUST dim the FAR direction while blocked at FOV 30 deg
+            CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
+        }
+    }
+    CHECK(limitTicks == 1); // Exactly ONE tick, never buzzes repeatedly!
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-2f);
+
+    // Return stick Y to centre -> latch resets, pushing forward again emits ONE tick
+    f.nowNs = MS(1500);
+    f.rStickY = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
+
+    f.nowNs = MS(1516);
+    f.rStickY = 1.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.hapticEvent == SCREEN_HAPTIC_LIMIT);
+    f.nowNs = MS(1532);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
+
+    // Same for pulling nearer into FOV 90 deg ceiling
+    screenInputInit(&st);
+    f = baseFrame(MS(2000), 0.016f);
+    f.curFovDeg = 89.8f;
+    f.curDistM = 3.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+
+    int nearTicks = 0;
+    for (int i = 1; i <= 25; i++) {
+        f.nowNs = MS(2000 + i * 16);
+        f.rStickY = -1.0f; // pull nearer -> widens FOV to 90 deg ceiling
+        f.rStickX = 0.0f;
+        screenInputStep(&st, &f, &res);
+        if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
+            nearTicks++;
+        }
+        if (i >= 5) {
+            CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_NEAR) != 0);
+        }
+    }
+    CHECK(nearTicks == 1);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-2f);
 }
 
 // G1: Stick badge hold delay (120 ms), fade-in (100 ms), fade-out (150 ms), arming rules,
@@ -2036,6 +2281,7 @@ int main(void) {
     testM2ScreenAdjustFocusLossRestoresPlacedDist();
     testG2ScreenTiltsToFaceViewerPoseMath();
     testG2DragSequenceSaveRestoreRecentreAndSettingOff();
+    testPartAReviewFixesA1A2A7A12();
     testG1StickBadgeTimingArmingLimitsAndPose();
     return checksDone("xr_screen_ctrl");
 }

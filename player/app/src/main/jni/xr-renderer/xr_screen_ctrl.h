@@ -110,6 +110,7 @@
 #define STICK_BADGE_FWD_M            0.16f       // 16 cm in front along aim direction
 #define STICK_BADGE_DIAMETER_M       0.09f       // 9 cm diameter disc
 #define STICK_BADGE_OCCLUDE_MARGIN_M 0.005f      // 5 mm cursor clearance margin
+#define STICK_BADGE_OCCLUDE_HYST_M   0.020f      // 2 cm hysteresis against edge flicker (A7)
 
 // Diagonal inches constant for 16:9 picture: cos(atan(9/16)) = 0.8716 (§6.12)
 #define SCREEN_DIAG_WIDTH_RATIO    0.8716f
@@ -280,6 +281,8 @@ typedef struct {
     int limitHitDir;
     int sizeLimitDir;
     int distLimitDir;
+    int sizeAtLimitNow;
+    int distAtLimitNow;
 
     int stickPostAdjustLock;
     int stickXIntent;
@@ -341,6 +344,7 @@ typedef struct {
     float fadeStartAlpha;
     float fadeAlpha;
     int lastLimitMask;
+    int occludedShifted;
 } ScreenStickBadgeState;
 
 typedef struct {
@@ -442,21 +446,39 @@ float screenCurvedChordZ(float radius, float halfAngle);
 int screenTransportBarHit(float u, float v, float videoAspect);
 int screenTransportBarHitYielded(float u, float v, float videoAspect, float yieldVFrac);
 
-// G2: Screen facing orientations — full pitch+yaw with zero roll (top edge horizontal)
-// vs legacy vertical (yaw-only, zero pitch and roll).
+// G2 / A1 / A2: Screen facing gate, angle extraction, canonical placement reference point,
+// and single shared facing helper used by sphere drag, bar drag, restore, recentre & cog sliders.
+int screenFaceViewerActive(int localMedia, int inRoom, int faceViewerPref);
+Vec3 screenPlacementOrigin(void);
+float screenPoseYaw(XrQuaternionf q);
+float screenPosePitch(XrQuaternionf q);
+float screenPoseRoll(XrQuaternionf q);
+float screenAutoFacingYaw(Vec3 screenPos, Vec3 refPos, float fallbackYaw);
+float screenAutoFacingPitch(Vec3 screenPos, Vec3 refPos);
+XrQuaternionf screenComputeFacingOrientation(Vec3 screenPos, Vec3 refPos,
+                                             float tiltOffsetRad, float rollRad,
+                                             float fallbackYaw);
 XrQuaternionf screenOrientFaceViewer(Vec3 screenPos, Vec3 headPos, float fallbackYaw);
 XrQuaternionf screenOrientVertical(Vec3 screenPos, Vec3 headPos, float fallbackYaw);
-// G2: Applies screenFaceViewer orientation rule to a restored or toggled screen pose.
-void screenApplyFaceViewerPose(XrPosef* pose, Vec3 headPos, int faceViewer);
-// G2: Recentres screen straight ahead, vertical, preserving 3D distance when faceViewer is on.
-XrPosef screenRecentrePose(XrPosef screen, int faceViewer);
+// A1/A2: Applies facing rule on restore ONLY when faceActive != 0; setting OFF / PC streaming is a no-op.
+void screenApplyFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int faceActive);
+// A1/A2: Applies live toggle of screenFaceViewer in local playback outside a room, preserving tilt offset & roll.
+void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int enabled);
+// A1/A2: Recentre keeps main's poseRecentred height & roll/tilt; when faceActive != 0 re-orients via shared helper.
+XrPosef screenRecentrePose(XrPosef screen, int faceActive);
+// A1: Cog Tilt & Height helpers honoring screenFaceViewerActive (Tilt = offset on top of autoPitch; Height re-tilts).
+float screenCogReadTiltRad(XrPosef screenPose, Vec3 refPos, int faceActive, float maxTiltRad);
+void screenCogApplyTiltRad(XrPosef* screenPose, Vec3 refPos, int faceActive,
+                           float targetTiltRad, float* ioTiltOffsetRad);
+void screenCogApplyHeightY(XrPosef* screenPose, Vec3 refPos, int faceActive,
+                           float newY, float* ioTiltOffsetRad);
 
 // Grip-on-screen sphere drag preserving distance from headPos and facing viewer
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
 XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                                Vec3 headPos, float grabPitch, float grabRoll,
-                               int faceViewer);
+                               int faceActive);
 
 // Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
 // facing viewer) AND refreshes screenPlacedDistM from the canonical reference origin (0, 0, 0).
@@ -466,11 +488,21 @@ void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrP
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
 void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                               Vec3 carry, float grabScale, Vec3 headPos,
-                              float grabPitch, float grabRoll, int faceViewer,
+                              float grabPitch, float grabRoll, int faceActive,
                               XrPosef* ioScreenPose, float* ioPlacedDistM);
 void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
 
+// A7: Resolves which controller hand is holding trigger/grip on the picture so that
+// the same controller's stick adjusts the screen and hosts the stick badge (-1 if none).
+int screenResolveAdjustControllerHand(int prevHoldHand, int opHand,
+                                      int adjustActive, int adjustByGrip, int adjustByHand,
+                                      int gripState, int target,
+                                      const int isController[2],
+                                      const int triggerDown[2], const int triggerSwallowed[2],
+                                      const int gripDown[2], int rayHand);
+
 // G1: Stick badge 4-direction limit mask, fade/delay state machine, and controller-attached pose
+// (ioShifted carries 2 cm hysteresis state across frames when non-NULL).
 int screenComputeStickBadgeLimits(float fovDeg, float distM, int distLimitDir, int sizeLimitDir);
 void screenStickBadgeReset(ScreenStickBadgeState* st);
 void screenStickBadgeStep(ScreenStickBadgeState* st, int armed, float stickX, float stickY,
@@ -478,7 +510,7 @@ void screenStickBadgeStep(ScreenStickBadgeState* st, int armed, float stickX, fl
                           ScreenStickBadgeOut* out);
 void screenComputeStickBadgePose(XrPosef aimPose, Vec3 headPos,
                                  Vec3 cursorWorld, int cursorValid, int isLeftHand,
-                                 XrPosef* outPose, int* outShifted);
+                                 XrPosef* outPose, int* ioShifted);
 
 // Screen-adjust rollback snapshot shared by B-undo and focus-loss releaseInput (M2)
 typedef struct {

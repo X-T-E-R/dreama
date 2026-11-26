@@ -98,6 +98,21 @@ public final class ScreenReadout {
             float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
         float fov0 = clampFov(curFovDeg);
         float d0 = clampDist(curDistM);
+        // A12: Consistent FOV boundary check matching native xr_screen_ctrl.c
+        if (targetDistM > d0 + 1e-6f && fov0 <= FOV_MIN_DEG + 1e-4f) {
+            if (outFovAndDist != null && outFovAndDist.length >= 2) {
+                outFovAndDist[0] = FOV_MIN_DEG;
+                outFovAndDist[1] = d0;
+            }
+            return true;
+        }
+        if (targetDistM < d0 - 1e-6f && fov0 >= FOV_MAX_DEG - 1e-4f) {
+            if (outFovAndDist != null && outFovAndDist.length >= 2) {
+                outFovAndDist[0] = FOV_MAX_DEG;
+                outFovAndDist[1] = d0;
+            }
+            return true;
+        }
         float physW = flatWidthMeters(fov0, d0);
         float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(FOV_MAX_DEG * 0.5))));
         float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(FOV_MIN_DEG * 0.5))));
@@ -109,10 +124,10 @@ public final class ScreenReadout {
         }
         boolean hitLimit = false;
         float dNew = targetDistM;
-        if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-5f) {
+        if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-4f) {
             dNew = lo;
             hitLimit = true;
-        } else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-5f) {
+        } else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-4f) {
             dNew = hi;
             hitLimit = true;
         } else {
@@ -392,14 +407,10 @@ public final class ScreenReadout {
         int displayW = Math.round(effWidthDeg);
         if (axis == DMZONE_AXIS_GAP) {
             float gapDeg = gapTenths / 10.0f;
-            float minG = effPos == DANMAKU_POS_BELOW ? 0.5f : -3.0f;
+            float minG = 1.0f;
             float progress = Math.max(0.0f, Math.min(1.0f, (gapDeg - minG) / (6.0f - minG)));
-            float[] ticks = effPos == DANMAKU_POS_BELOW
-                    ? new float[] { 0.5f / 5.5f }
-                    : new float[] { 3.0f / 9.0f, 4.0f / 9.0f };
-            String[] tickLabels = effPos == DANMAKU_POS_BELOW
-                    ? new String[] { "+1°" }
-                    : new String[] { "0°", "+1°" };
+            float[] ticks = new float[] { 0.0f };
+            String[] tickLabels = new String[] { "+1°" };
             return new DanmakuZoneReadoutBar(displayW, progress, ticks, tickLabels);
         }
         if (axis == DMZONE_AXIS_ROWS) {

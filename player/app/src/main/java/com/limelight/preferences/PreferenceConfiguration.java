@@ -67,8 +67,11 @@ public class PreferenceConfiguration {
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
     // VR quick palette hand mount (false = left hand default, true = right hand mirrored, §3.8 & §6.3)
     public static final String VR_PALETTE_HAND_RIGHT_PREF_STRING = "checkbox_vr_palette_hand_right";
-    // VR quick palette raise-to-show (default ON; toggled in Settings › 手柄与手势 or long-press ≡, §6.3)
+    // Legacy raise-to-show preference key (pre-F1); no longer controls palette visibility so
+    // upgraded installs never start with a hidden palette (A8).
     public static final String VR_PALETTE_RAISE_TO_SHOW_PREF_STRING = "checkbox_vr_palette_raise_to_show";
+    // A8: New preference key for palette hidden state (default false = shown; toggled via long-press ≡).
+    public static final String VR_PALETTE_HIDDEN_PREF_STRING = "checkbox_vr_palette_hidden";
     // Debug-only controller poke interaction for palette (default OFF, §6.3)
     public static final String VR_PALETTE_DEBUG_POKE_PREF_STRING = "checkbox_vr_palette_debug_poke";
     // Debug-only hand-tracking palm-up raise-to-show (default OFF; default hand tracking stays always-pinned, P1)
@@ -236,6 +239,7 @@ public class PreferenceConfiguration {
     public static final boolean DEFAULT_VR_TRIGGER_SCREEN_ADJUST = true;
     public static final boolean DEFAULT_VR_PALETTE_HAND_RIGHT = false;
     public static final boolean DEFAULT_VR_PALETTE_RAISE_TO_SHOW = true;
+    public static final boolean DEFAULT_VR_PALETTE_HIDDEN = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_POKE = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_RAISE = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_POKE = false;
@@ -727,9 +731,13 @@ public class PreferenceConfiguration {
                 DEFAULT_VR_PALETTE_HAND_RIGHT);
     }
 
+    public static boolean paletteHidden(SharedPreferences prefs) {
+        return prefs.getBoolean(VR_PALETTE_HIDDEN_PREF_STRING,
+                DEFAULT_VR_PALETTE_HIDDEN);
+    }
+
     public static boolean paletteRaiseToShowOn(SharedPreferences prefs) {
-        return prefs.getBoolean(VR_PALETTE_RAISE_TO_SHOW_PREF_STRING,
-                DEFAULT_VR_PALETTE_RAISE_TO_SHOW);
+        return !paletteHidden(prefs);
     }
 
     public static boolean paletteDebugPokeOn(SharedPreferences prefs) {

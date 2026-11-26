@@ -407,6 +407,7 @@ object StreamSettingsMapper {
     const val KEY_TRIGGER_SCREEN_ADJUST = PreferenceConfiguration.VR_TRIGGER_SCREEN_ADJUST_PREF_STRING
     const val KEY_PALETTE_HAND_RIGHT = PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING
     const val KEY_PALETTE_RAISE_TO_SHOW = PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING
+    const val KEY_PALETTE_HIDDEN = PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING
     const val KEY_PALETTE_DEBUG_POKE = PreferenceConfiguration.VR_PALETTE_DEBUG_POKE_PREF_STRING
     const val KEY_PALETTE_DEBUG_HAND_RAISE = PreferenceConfiguration.VR_PALETTE_DEBUG_HAND_RAISE_PREF_STRING
     const val KEY_PALETTE_DEBUG_HAND_POKE = PreferenceConfiguration.VR_PALETTE_DEBUG_HAND_POKE_PREF_STRING
@@ -753,9 +754,14 @@ object StreamSettingsMapper {
         store.putBoolean(KEY_PALETTE_HAND_RIGHT, hand == PaletteHand.RIGHT)
     }
 
-    /** Setting: "抬手显示调色板" (§6.3, default ON, synced with long-press ≡). */
+    /** F1/A8: Palette visibility toggle backed by the new KEY_PALETTE_HIDDEN key (default shown). */
     fun setPaletteRaiseToShow(store: PrefsStore, enabled: Boolean) {
-        store.putBoolean(KEY_PALETTE_RAISE_TO_SHOW, enabled)
+        store.putBoolean(KEY_PALETTE_HIDDEN, !enabled)
+    }
+
+    /** A8: Directly writes the new palette hidden preference key (default false = shown). */
+    fun setPaletteHidden(store: PrefsStore, hidden: Boolean) {
+        store.putBoolean(KEY_PALETTE_HIDDEN, hidden)
     }
 
     /** Debug-only setting: controller poke interaction on hand palette (§6.3, default OFF). */

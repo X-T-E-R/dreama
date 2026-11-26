@@ -660,26 +660,37 @@ static void testPaletteGluePostAndStickMirror(void) {
     CHECK_NEAR(palX, 0.8f, 1e-5f);
     CHECK_NEAR(palY, -0.4f, 1e-5f);
 
-    // 6. F1 B-button glue: pinned palette returns to hand on B; unpinned hand palette ignores B!
+    // 6. F1 + A10 B-button glue: pinned palette returns to hand on B (when tracked);
+    //    untracked hand stays pinned with toast; unpinned hand palette ignores B!
     Vec3 headPos = { 0.0f, 0.0f, 0.0f };
     int clearDrags = 0;
-    CHECK(paletteGlueApplyCloseOnB(&st, 0, headPos, 0, MS(1900), &clearDrags) == 0);
+    int untrackedToast = 0;
+    CHECK(paletteGlueApplyCloseOnB(&st, 0, headPos, 1, 0, MS(1900), &clearDrags, &untrackedToast) == 0);
     CHECK(st.open == 1);
     CHECK(st.pinned == 1);
     CHECK(clearDrags == 0);
+    CHECK(untrackedToast == 0);
 
-    // Pinned -> B unpins and flies back to hand!
-    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 0, MS(1950), &clearDrags) == 1);
+    // A10: Pinned with untracked mount hand -> B stays pinned and emits untracked toast (same as ≡)
+    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 0, 0, MS(1920), &clearDrags, &untrackedToast) == 1);
+    CHECK(st.open == 1);
+    CHECK(st.pinned == 1);
+    CHECK(untrackedToast == 1);
+
+    // Pinned with tracked mount hand -> B unpins and flies back to hand!
+    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 1, 0, MS(1950), &clearDrags, &untrackedToast) == 1);
     CHECK(st.open == 1);
     CHECK(st.pinned == 0);
     CHECK(st.animMode == PALETTE_ANIM_TO_HAND);
     CHECK(clearDrags == 1);
+    CHECK(untrackedToast == 0);
 
     // F1: Hand-mounted -> B does NOT hide/dismiss palette (returns 0, leaves st.open == 1!)
-    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 0, MS(1960), &clearDrags) == 0);
+    CHECK(paletteGlueApplyCloseOnB(&st, 1, headPos, 1, 0, MS(1960), &clearDrags, &untrackedToast) == 0);
     CHECK(st.open == 1);
     CHECK(st.pinned == 0);
     CHECK(clearDrags == 0);
+    CHECK(untrackedToast == 0);
 
     // Closed palette: right stick always operates regardless of right-hand mount setting
     paletteClose(&st, MS(1970));

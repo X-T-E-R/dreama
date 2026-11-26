@@ -455,11 +455,18 @@ class StreamSettingsMapperTest {
         val updatedCfg = PreferenceConfiguration.readPreferences(store, false)
         assertFalse(updatedSnap.paletteRaiseToShow)
         assertFalse(updatedCfg.vrPaletteRaiseToShow)
+        assertTrue(store.getBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, false))
         assertTrue(updatedSnap.debugPalettePoke)
         assertTrue(updatedCfg.vrPaletteDebugPoke)
         assertTrue(updatedSnap.debugPaletteHandRaise)
         assertTrue(updatedCfg.vrPaletteDebugHandRaise)
         assertTrue(updatedSnap.debugPaletteHandPoke)
         assertTrue(updatedCfg.vrPaletteDebugHandPoke)
+
+        // A8: Legacy raise-to-show=false key on an upgraded install never leaves palette hidden
+        val upgraded = MapPrefsStore()
+        upgraded.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
+        assertTrue(StreamSettingsMapper.read(upgraded, isGen1Headset = false).paletteRaiseToShow)
+        assertTrue(PreferenceConfiguration.readPreferences(upgraded, false).vrPaletteRaiseToShow)
     }
 }

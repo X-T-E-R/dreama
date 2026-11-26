@@ -987,7 +987,12 @@ void recentreScreen(XrCtx* ctx) {
     int inRoom = ctx->roomHoldingScreen;
     XrPosef* pose = inRoom ? &ctx->savedScreenPose : &ctx->screenPose;
     XrPosef was = *pose;
-    *pose = screenRecentrePose(was, ctx->screenFaceViewer);
+    // A1/A2: G2 auto-facing applies to local playback outside rooms only; PC streaming and
+    // setting OFF run exact pre-G2 poseRecentred(was).
+    int faceActive = screenFaceViewerActive(ctx->localMedia,
+                                            inRoom || roomEffective(ctx) > 0,
+                                            ctx->screenFaceViewer);
+    *pose = screenRecentrePose(was, faceActive);
     if (inRoom) {
         // Written when the room hands it back, since what is saved from a
         // room's frames is the wall's placement rather than the user's
@@ -1254,15 +1259,15 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             Vec3 travel = vecSub(gazeHandPos(ctx, aims, h), ctx->grabHandStart);
             carry = gazeDragCarry(ctx, &ctx->grabRamp, travel, ctx->lastInputNs);
         }
-        // G2: Move screen (gaze-carry or rigid-attach), tilting to face viewer in pitch & yaw
-        // with zero roll when screenFaceViewer is on (vertical yaw-only when off), and refresh
-        // screenPlacedDistM from canonical origin every GRAB_MOVE frame.
+        // A1/A2: G2 auto-facing applies to local playback outside rooms only; setting OFF and
+        // PC streaming preserve grabPitch/grabRoll verbatim (exact pre-G2 main path).
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
         Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         screenGrabMoveStepFacing(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
                                  carry, ctx->grabScale, headNow,
-                                 ctx->screenFaceViewer ? ctx->grabPitch : 0.0f,
-                                 ctx->screenFaceViewer ? ctx->grabRoll : 0.0f,
-                                 ctx->screenFaceViewer,
+                                 ctx->grabPitch, ctx->grabRoll,
+                                 faceActive,
                                  &ctx->screenPose, &ctx->screenPlacedDistM);
         return;
     }
@@ -1613,6 +1618,7 @@ static void releaseInput(XrCtx* ctx, float* out) {
     ctx->uiHapticSecondAtNs = 0;
     screenInputReset(&ctx->screenCtrl);
     screenStickBadgeReset(&ctx->stickBadge);
+    ctx->screenAdjustHand = -1;
     ctx->stickBadgeVisible = 0;
     ctx->stickBadgeAlpha = 0.0f;
     danmakuZoneDragReset(&ctx->dmZoneDrag);
@@ -4034,6 +4040,18 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                             f->stick[HAND_RIGHT].x, f->stick[HAND_RIGHT].y, rClick,
                             &in.rStickX, &in.rStickY, &in.rStickClick,
                             &in.lStickX, &in.lStickY);
+    // A7: Whichever controller hand holds trigger/grip on the picture also drives the
+    // screen-adjust stick and carries the stick badge (and receives adjust haptics).
+    int adjustCtrlHand = screenResolveAdjustControllerHand(
+            ctx->screenAdjustHand, opH,
+            ctx->screenCtrl.adjustActive, ctx->screenCtrl.adjustByGrip,
+            ctx->screenCtrl.adjustByHand, ctx->screenCtrl.gripState, in.target,
+            isCtrl, ctx->triggerDown, ctx->triggerSwallowed, ctx->grabDown, f->hand);
+    ctx->screenAdjustHand = adjustCtrlHand;
+    if (adjustCtrlHand >= 0 && adjustCtrlHand < HAND_COUNT && isCtrl[adjustCtrlHand]) {
+        in.rStickX = f->stick[adjustCtrlHand].x;
+        in.rStickY = f->stick[adjustCtrlHand].y;
+    }
     // Physical face & system buttons remain on their native Quest/Pico controllers
     if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
         in.btnA = actionBool(ctx, ctx->rightClickAction, HAND_RIGHT);
@@ -4083,7 +4101,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
 
     ScreenInputResult res;
     screenInputStep(&ctx->screenCtrl, &in, &res);
-    applyUiHaptic(ctx, res.hapticEvent, opH, f->now);
+    int screenHapticHand = (adjustCtrlHand >= 0 && adjustCtrlHand < HAND_COUNT)
+            ? adjustCtrlHand : opH;
+    applyUiHaptic(ctx, res.hapticEvent, screenHapticHand, f->now);
     if (ctx->palettePendingHaptic != PALETTE_HAPTIC_NONE) {
         // Map distinct SCREEN_HAPTIC_* and PALETTE_HAPTIC_* enums onto one unified priority scale
         int screenPrio = res.hapticEvent == SCREEN_HAPTIC_LIMIT ? 4
@@ -4160,11 +4180,12 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                 ctx->grabPitch = screenPitch(ctx);
                 ctx->grabRoll = screenRoll(ctx);
             }
+            int faceActive = screenFaceViewerActive(ctx->localMedia, f->roomOn,
+                                                    ctx->screenFaceViewer);
             ctx->screenPose = screenSphereDragFacing(ctx->grabScreen, ctx->grabAim,
                                                      f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
-                                                     ctx->screenFaceViewer ? ctx->grabPitch : 0.0f,
-                                                     ctx->screenFaceViewer ? ctx->grabRoll : 0.0f,
-                                                     ctx->screenFaceViewer);
+                                                     ctx->grabPitch, ctx->grabRoll,
+                                                     faceActive);
             ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
             f->screenPose = ctx->screenPose;
             f->bar = barFrame(ctx);
@@ -4187,15 +4208,23 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->pickerOpen = 0;
         ctx->exitConfirmOpen = 0;
         int clearDrags = 0;
-        if (paletteGlueApplyCloseOnB(&ctx->palette, 1, head, handTracking, f->now, &clearDrags)) {
-            if (clearDrags) {
-                ctx->paletteSliderDragging = 0;
-                ctx->paletteSliderHand = -1;
-                ctx->paletteDragHand = -1;
+        int untrackedToast = 0;
+        if (paletteGlueApplyCloseOnB(&ctx->palette, 1, head,
+                                     (gripValid && gripTracked) ? 1 : 0,
+                                     handTracking, f->now, &clearDrags, &untrackedToast)) {
+            if (untrackedToast) {
+                ctx->paletteUntrackedToastOut = 1;
             }
-            paletteToggled = 1;
-            LOGEV("depth3d: palette B action (pinned=%d, open=%d)",
-                  ctx->palette.pinned, ctx->palette.open);
+            else {
+                if (clearDrags) {
+                    ctx->paletteSliderDragging = 0;
+                    ctx->paletteSliderHand = -1;
+                    ctx->paletteDragHand = -1;
+                }
+                paletteToggled = 1;
+            }
+            LOGEV("depth3d: palette B action (pinned=%d, open=%d, untracked=%d)",
+                  ctx->palette.pinned, ctx->palette.open, untrackedToast);
         }
         f->out[IN_LOCAL_B_ACTION] = 2.0f;
     }
@@ -4287,36 +4316,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     f->out[IN_ADJUST_INCHES] = (float)res.diagonalInches;
     f->out[IN_ADJUST_PRESET] = (float)res.sizePresetIdx;
 
-    // G1: Track which controller arms adjust and step stick badge timing/fade (120/100/150 ms)
+    // G1/A7: Put stick badge on the exact same controller whose stick adjusts the screen
     if (res.stickBadgeArmed) {
-        int bh = ctx->stickBadgeHand;
-        if (ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByHand) {
-            if (ctx->screenCtrl.adjustByGrip) {
-                bh = ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT
-                        : (ctx->grabDown[HAND_LEFT] ? HAND_LEFT : opH);
-            }
-            else {
-                bh = ctx->triggerDown[HAND_RIGHT] ? HAND_RIGHT
-                        : (ctx->triggerDown[HAND_LEFT] ? HAND_LEFT : opH);
-            }
-        }
-        else if (ctx->screenCtrl.gripState == SCREEN_GRIP_SPHERE) {
-            bh = ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT
-                    : (ctx->grabDown[HAND_LEFT] ? HAND_LEFT : opH);
-        }
-        else if (f->hand >= 0 && f->hand < HAND_COUNT && ctx->triggerDown[f->hand]) {
-            bh = f->hand;
-        }
-        else if (ctx->triggerDown[HAND_RIGHT]) {
-            bh = HAND_RIGHT;
-        }
-        else if (ctx->triggerDown[HAND_LEFT]) {
-            bh = HAND_LEFT;
-        }
-        else {
-            bh = opH;
-        }
-        ctx->stickBadgeHand = bh;
+        ctx->stickBadgeHand = (adjustCtrlHand >= 0 && adjustCtrlHand < HAND_COUNT)
+                ? adjustCtrlHand : opH;
     }
     ScreenStickBadgeOut badgeOut;
     screenStickBadgeStep(&ctx->stickBadge, res.stickBadgeArmed,
@@ -4334,8 +4337,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     *outSuppressLeft = screenShouldSuppressLeft(&ctx->screenCtrl, in.externalGrabActive);
 }
 
-// G1: Computes controller-attached stick badge world pose after final beam/cursor hit is known
-// so the badge shifts outward by its diameter whenever it would cover the ray hit point.
+// G1/A7: Computes controller-attached stick badge world pose after final beam/cursor hit is known
+// so the badge shifts outward by its diameter whenever its disc would cover the eye->cursor line
+// (with 2 cm hysteresis in ctx->stickBadge.occludedShifted).
 static void updateStickBadgePose(XrCtx* ctx, const InputFrame* f) {
     if (!ctx->localMedia || !ctx->stickBadgeVisible) {
         return;
@@ -4352,7 +4356,8 @@ static void updateStickBadgePose(XrCtx* ctx, const InputFrame* f) {
     Vec3 cursor = { ctx->beamEnd.x, ctx->beamEnd.y, ctx->beamEnd.z };
     int cursorValid = (ctx->beamVisible && !ctx->beamFree) ? 1 : 0;
     screenComputeStickBadgePose(f->rawAimPoses[h], head, cursor, cursorValid,
-                                h == HAND_LEFT ? 1 : 0, &ctx->stickBadgePose, NULL);
+                                h == HAND_LEFT ? 1 : 0, &ctx->stickBadgePose,
+                                &ctx->stickBadge.occludedShifted);
 }
 
 // The parts of a chord as the log names them
@@ -4552,10 +4557,12 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
                 ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat,
                 atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed)) ? 1.0f : 0.0f;
 
-        // depth3d G2/G5b: quick palette state & one-shot input events
+        // depth3d G2/G5b/A3: quick palette state & one-shot input events.
+        // Report live hand-tracking input mode even while palette is closed so TransportBar
+        // can show 「调整」 strictly when hand tracking is the active input (no controllers).
         out[IN_PALETTE_OPEN] = ctx->palette.open ? 1.0f : 0.0f;
         out[IN_PALETTE_PINNED] = ctx->palette.pinned ? 1.0f : 0.0f;
-        out[IN_PALETTE_HAND_MODE] = ctx->palette.handTrackingMode ? 1.0f : 0.0f;
+        out[IN_PALETTE_HAND_MODE] = isPaletteHandTracking(ctx) ? 1.0f : 0.0f;
         int palHoverValid = ctx->paletteHit.zone != PALETTE_HIT_NONE
                 && ctx->paletteHit.zone != PALETTE_HIT_DEADZONE;
         if (ctx->paletteClickState == 1 && ctx->paletteClickPxOut >= 0.0f && ctx->paletteClickPyOut >= 0.0f) {
@@ -4989,11 +4996,21 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation.w = p[6];
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
     {
-        // G2: Stored pose preserves full orientation quaternion; on restore enforce
-        // current screenFaceViewer preference (tilted toward viewer origin when ON,
-        // vertical yaw-only when OFF), upgrading legacy vertical elevated poses seamlessly.
-        Vec3 origin = { 0.0f, 0.0f, 0.0f };
-        screenApplyFaceViewerPose(&ctx->screenPose, origin, ctx->screenFaceViewer);
+        // A1/A2: Only re-derive orientation on restore when G2 auto-facing is active in local
+        // playback outside rooms; setting OFF and PC streaming restore the saved quaternion verbatim.
+        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+                                                ctx->screenFaceViewer);
+        if (faceActive) {
+            Vec3 refPos = screenPlacementOrigin();
+            float savedPitch = screenPosePitch(ctx->screenPose.orientation);
+            // Recover saved cog Tilt offset when the saved pose was tilted (preserves cog Tilt
+            // round-trip identically); legacy vertical elevated poses (savedPitch == 0) upgrade
+            // cleanly with tiltOffset = 0.
+            ctx->screenTiltOffset = (fabsf(savedPitch) > 1e-4f)
+                    ? screenCogReadTiltRad(ctx->screenPose, refPos, 1, COG_TILT_MAX)
+                    : 0.0f;
+            screenApplyFaceViewerPose(&ctx->screenPose, refPos, ctx->screenTiltOffset, 1);
+        }
     }
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
@@ -5033,7 +5050,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetTriggerScreenAdjust(JNIEnv*
     LOGI("depth3d: trigger screen adjust %s", enabled ? "on" : "off");
 }
 
-// G2: Whether the screen tilts in pitch + yaw to face the viewer (default ON; OFF = vertical).
+// G2/A1/A2: Whether the screen tilts in pitch + yaw to face the viewer (local playback only).
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* env, jobject thiz,
                                                                       jlong handle,
@@ -5042,10 +5059,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* en
     if (ctx == NULL) {
         return;
     }
-    ctx->screenFaceViewer = enabled ? 1 : 0;
-    if (ctx->placementValid && roomEffective(ctx) <= 0) {
-        Vec3 origin = { 0.0f, 0.0f, 0.0f };
-        screenApplyFaceViewerPose(&ctx->screenPose, origin, ctx->screenFaceViewer);
+    int next = enabled ? 1 : 0;
+    int prev = ctx->screenFaceViewer;
+    ctx->screenFaceViewer = next;
+    if (ctx->localMedia && ctx->placementValid && roomEffective(ctx) <= 0 && next != prev) {
+        Vec3 refPos = screenPlacementOrigin();
+        if (!next) {
+            // Turning OFF: capture current cog tilt offset (if any) before removing auto-pitch
+            ctx->screenTiltOffset = screenCogReadTiltRad(ctx->screenPose, refPos, 1, COG_TILT_MAX);
+        }
+        screenToggleFaceViewerPose(&ctx->screenPose, refPos, ctx->screenTiltOffset, next);
     }
     LOGI("depth3d: screen face viewer %s", enabled ? "on" : "off");
 }

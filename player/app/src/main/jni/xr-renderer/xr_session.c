@@ -973,6 +973,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     atomic_init(&ctx->subtitleSwapchainFailed, 0);
     atomic_init(&ctx->stickBadgeSwapchainFailed, 0);
     ctx->screenFaceViewer = 1;
+    ctx->screenTiltOffset = 0.0f;
+    ctx->screenAdjustHand = -1;
     ctx->stickBadgeHand = HAND_RIGHT;
     screenStickBadgeReset(&ctx->stickBadge);
     {

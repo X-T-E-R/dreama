@@ -1367,17 +1367,26 @@ int paletteHandleMenuLongPress(PaletteState* st, int64_t nowNs) {
     return st->raiseToShowEnabled;
 }
 
-int paletteHandleBButton(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs) {
+int paletteHandleBButton(PaletteState* st, Vec3 headPos, int gripTracked,
+                         int handTracking, int64_t nowNs, int* outUntrackedToast) {
+    if (outUntrackedToast != NULL) {
+        *outUntrackedToast = 0;
+    }
     if (!st->open) {
         return 0;
     }
     if (st->pinned) {
-        // B on pinned palette returns it to hand (or closes in hand-tracking / hidden mode)
+        // B on pinned palette returns it to hand (or closes in hand-tracking / hidden mode).
+        // A10: When hand-mounted palette is enabled with controllers and mount hand is untracked,
+        // keep palette pinned and emit the untracked toast — identical to ≡ short press.
         if (!st->raiseToShowEnabled || handTracking) {
             paletteClose(st, nowNs);
         }
-        else {
+        else if (gripTracked) {
             paletteTogglePin(st, headPos, handTracking, nowNs);
+        }
+        else if (outUntrackedToast != NULL) {
+            *outUntrackedToast = 1;
         }
         return 1;
     }
@@ -2771,17 +2780,25 @@ void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsControll
 }
 
 int paletteGlueApplyCloseOnB(PaletteState* st, int isClosePaletteB, Vec3 headPos,
-                             int handTracking, int64_t nowNs, int* outClearDrags) {
+                             int gripTracked, int handTracking, int64_t nowNs,
+                             int* outClearDrags, int* outUntrackedToast) {
     if (outClearDrags != NULL) {
         *outClearDrags = 0;
+    }
+    if (outUntrackedToast != NULL) {
+        *outUntrackedToast = 0;
     }
     if (!isClosePaletteB || !st->open) {
         return 0;
     }
-    if (!paletteHandleBButton(st, headPos, handTracking, nowNs)) {
+    int untracked = 0;
+    if (!paletteHandleBButton(st, headPos, gripTracked, handTracking, nowNs, &untracked)) {
         return 0;
     }
-    if (outClearDrags != NULL) {
+    if (outUntrackedToast != NULL) {
+        *outUntrackedToast = untracked;
+    }
+    if (outClearDrags != NULL && !untracked) {
         *outClearDrags = 1;
     }
     return 1;
