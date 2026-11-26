@@ -1837,12 +1837,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             && !depthGaveUpNow;
     int64_t alignNowNs = nowNs();
     syncDepthAlignState(ctx, stereoModelActive, alignNowNs);
-    int alignActive = depthAlignActive(&ctx->alignRing) && ctx->alignRingGlReady;
+    int alignUseRing = depthAlignUseRing(&ctx->alignRing) && ctx->alignRingGlReady;
 
     // A switch of the 3D redraws the frame already latched, since the decoder
     // sends nothing while the picture stands still
     int redraw = ctx->warpRedraw && ctx->everRendered;
-    if (alignActive && ctx->shouldRender) {
+    if (alignUseRing && ctx->shouldRender) {
         DepthAlignDecision dec;
         depthAlignSelectPresent(&ctx->alignRing, alignNowNs, &dec);
         int doPresent = dec.presentNow;
@@ -1892,7 +1892,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             float glowLevel;
             ambiEffective(ctx, &glowOn, &glowLevel);
             int sampled = glowOn || roomEffective(ctx) > 0;
-            stepLetterboxBarDetect(ctx, texMatrix, sampled, 0);
+            if (sampled && ctx->ambiBarDetect) {
+                finishAmbiBarDetect(ctx);
+                if (++ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
+                    ctx->ambiBarCounter = 0;
+                    runAmbiBarDetect(ctx, texMatrix);
+                }
+            }
+            stepDepthBarDetect(ctx, texMatrix, stereoModelActive && ctx->depthCropEnabled);
         }
     }
     else if ((newFrame || redraw) && ctx->shouldRender) {

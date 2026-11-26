@@ -305,8 +305,12 @@ void writeCapture(XrCtx* ctx, const char* what, const void* data, size_t bytes) 
 
 // Reads back the depth texture the warp actually sampled this frame, so the
 // captured warp can be reproduced exactly rather than approximately. Depth is
-// the alpha channel, the rgb alongside it is the guide.
-void writeCaptureDepthTexture(XrCtx* ctx) {
+// the alpha channel, the rgb alongside it is the guide. The caller has already
+// waited on whichever fence guards depthTex (both unaligned and aligned paths).
+void writeCaptureDepthTexture(XrCtx* ctx, GLuint depthTex, DepthCropRect crop) {
+    if (depthTex == 0) {
+        return;
+    }
     const int w = ctx->depthTexW;
     const int h = ctx->depthTexH;
     const int count = w * h;
@@ -318,12 +322,11 @@ void writeCaptureDepthTexture(XrCtx* ctx) {
         return;
     }
 
-    waitForDepthSlot(ctx);
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                           ctx->depthTextures[ctx->depthReadIndex], 0);
+                           depthTex, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         for (int i = 0; i < count; i++) {
@@ -334,9 +337,7 @@ void writeCaptureDepthTexture(XrCtx* ctx) {
         // The map's size, since it is no longer always square, then the active
         // picture rectangle it covers. tools/warp_lab.py reads this to shape
         // the other files.
-        DepthCropRect crop = ctx->localMedia ? ctx->depthSlotCrop[ctx->depthReadIndex]
-                                             : depthCropFull();
-        if (crop.w <= 1e-4f || crop.h <= 1e-4f) {
+        if (!ctx->localMedia || crop.w <= 1e-4f || crop.h <= 1e-4f) {
             crop = depthCropFull();
         }
         float shape[6] = { (float)w, (float)h, crop.x0, crop.y0, crop.w, crop.h };

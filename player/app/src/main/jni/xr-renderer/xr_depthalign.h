@@ -12,20 +12,28 @@
 
 #include "xr_depthmap.h"
 
-// Fixed ring capacity: up to 6 buffered frames at 60 fps + 1 currently presented
-// + 1 incoming write slot. Never reallocates on the render thread.
+// Maximum ring capacity (static array size) and minimum useful ring length
+// (2 buffered frames + 1 currently presented + 1 incoming write slot).
 #define DEPTH_ALIGN_RING_SLOTS 8
+#define DEPTH_ALIGN_MIN_SLOTS  4
+#define DEPTH_ALIGN_MIN_SLOTS_HIGH_FPS 6
+
+// Total VRAM budget (~300 MB) for native-resolution color ring + depth ring.
+// Ring slots are sized at full displayed source resolution (never downscaled);
+// if 8 slots exceed 300 MB, ring length is reduced first, and if even the minimum
+// ring length exceeds 300 MB, aligned mode is bypassed for that source and logged.
+#define DEPTH_ALIGN_VRAM_BUDGET_BYTES (300ULL * 1024ULL * 1024ULL)
+
+// Smooth lead ramp: move appliedDelayNs toward desiredDelayNs over ~1 s by at
+// most 1 ms per frame so toggling 3D on/off or degrading never skips or freezes.
+#define DEPTH_ALIGN_RAMP_MAX_STEP_NS 1000000LL
+#define DEPTH_ALIGN_RAMP_DIVISOR 10
 
 // Maximum allowed presentation delay (120 ms) and minimum useful delay (60 ms).
 #define DEPTH_ALIGN_MAX_DELAY_NS 120000000LL
 #define DEPTH_ALIGN_MIN_DELAY_NS 60000000LL
 // Default delay used before content frame rate is known (~3 frames at 30 fps).
 #define DEPTH_ALIGN_DEFAULT_DELAY_NS 100000000LL
-
-// Cap ring color textures to 1080p (aspect-preserving, even dimensions) so 8
-// RGBA8 slots stay <= 66.4 MB on PICO 4's 8 GB unified memory (vs 265 MB at 4K).
-#define DEPTH_ALIGN_MAX_W 1920
-#define DEPTH_ALIGN_MAX_H 1080
 
 // Lighter per-texel EMA time constant when depth is frame-exact (vs 30 ms
 // unaligned): at 24-30 fps alpha is 0.964-0.985, removing motion smear while
@@ -96,8 +104,11 @@ typedef struct {
 
     // Derived schedule
     int inferEvery;       // 1 for effective <= 35 fps, 2 for 50/60 fps
+    int ringCapacity;     // active slot count [DEPTH_ALIGN_MIN_SLOTS..DEPTH_ALIGN_RING_SLOTS]
     int64_t targetDelayNs;
-    int64_t appliedDelayNs; // 0 when inactive or degraded
+    int64_t desiredDelayNs; // targetDelayNs when active, 0 when inactive or degraded
+    int64_t appliedDelayNs; // smoothly ramped toward desiredDelayNs (<= 1 ms/frame)
+    int64_t lastRampNs;
 
     // Playback state
     int paused;
@@ -128,10 +139,24 @@ typedef struct {
 void depthAlignComputePlan(float contentFps, float playbackSpeed,
                            int* outInferEvery, int64_t* outDelayNs);
 
-// Aspect-preserving ring texture resolution capped at DEPTH_ALIGN_MAX_W x DEPTH_ALIGN_MAX_H
-// (even dimensions). Also reports total estimated VRAM bytes for color + depth rings.
-void depthAlignRingDimensions(int videoW, int videoH, int* outW, int* outH);
-size_t depthAlignRingVramBytes(int ringW, int ringH, int depthW, int depthH);
+// Plans full-resolution ring dimensions and slot count within the ~300 MB VRAM
+// budget. Never downscales below displayed source resolution: reduces ring length
+// first, and returns 0 (outSlots=0) if even the minimum useful ring does not fit
+// so the caller bypasses aligned mode for that source and logs it.
+int depthAlignPlanRingMemory(int displayW, int displayH, int depthW, int depthH,
+                             float contentFps, float playbackSpeed,
+                             int* outW, int* outH, int* outSlots, size_t* outBytes);
+size_t depthAlignRingVramBytes(int ringW, int ringH, int depthW, int depthH, int slots);
+
+// Sets active ring capacity [DEPTH_ALIGN_MIN_SLOTS..DEPTH_ALIGN_RING_SLOTS].
+void depthAlignSetCapacity(DepthAlignRing* r, int slots);
+
+// Advances appliedDelayNs smoothly toward desiredDelayNs over ~1 s (<= 1 ms/frame).
+int64_t depthAlignStepRamp(DepthAlignRing* r, int64_t nowNs);
+
+// Returns 1 while the ring should remain in use (either active or ramping down /
+// draining buffered frames to 0 so toggling 3D or degrading never skips or freezes).
+int depthAlignUseRing(const DepthAlignRing* r);
 
 // Selects lighter EMA tau in aligned mode and legacy tau in unaligned/degraded mode.
 int depthAlignActiveTauMs(int alignedActive, int unalignedTauMs, int alignedTauMs);

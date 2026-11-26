@@ -698,15 +698,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private boolean firstDepthCapturePending;
     private volatile boolean localMedia;
     private volatile boolean depthAlignedEligible;
-    // Zero-allocation primitive FIFO ring for ExoPlayer video frame metadata
-    // (ptsUs, releaseTimeNs) read on the render thread when SurfaceTexture latches.
-    private static final int FRAME_META_RING_CAP = 16;
-    private final Object frameMetaLock = new Object();
-    private final long[] frameMetaPtsUs = new long[FRAME_META_RING_CAP];
-    private final long[] frameMetaReleaseNs = new long[FRAME_META_RING_CAP];
-    private int frameMetaHead;
-    private int frameMetaTail;
-    private int frameMetaCount;
+    // Zero-allocation timestamp matcher pairing ExoPlayer's video frame metadata
+    // (ptsUs, releaseTimeNs) to SurfaceTexture.getTimestamp() on the render thread.
+    private final com.limelight.local.AlignedDepthRenderersFactory.FrameMetadataMatcher frameMetaMatcher =
+            new com.limelight.local.AlignedDepthRenderersFactory.FrameMetadataMatcher();
+    private final long[] matchedFrameMeta = new long[2];
     private volatile boolean cylinderSupportedCached = true;
     private volatile boolean initialStereoLive = true;
     private volatile int initialSourceFormat = STEREO_SRC_AUTO;
@@ -731,18 +727,29 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         depthAlignedEligible = eligible;
     }
 
+    /**
+     * Debug builds only: reads {@code debug.dreama.depth.aligned} (0/1, or -1 if unset)
+     * before constructing ExoPlayer so stock renderers stay in place when alignment is off.
+     */
+    public static int readDebugDepthAlignedOverride() {
+        if (!com.limelight.BuildConfig.DEBUG) {
+            return -1;
+        }
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String v = (String) sp.getMethod("get", String.class, String.class)
+                    .invoke(null, "debug.dreama.depth.aligned", "");
+            if (v != null && !v.isEmpty()) {
+                return v.charAt(0) != '0' ? 1 : 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
     /** Records decoded frame timing from ExoPlayer's VideoFrameMetadataListener (zero allocation). */
     public void onVideoFrameMetadata(long presentationTimeUs, long releaseTimeNs) {
-        synchronized (frameMetaLock) {
-            if (frameMetaCount == FRAME_META_RING_CAP) {
-                frameMetaHead = (frameMetaHead + 1) % FRAME_META_RING_CAP;
-                frameMetaCount--;
-            }
-            frameMetaPtsUs[frameMetaTail] = presentationTimeUs;
-            frameMetaReleaseNs[frameMetaTail] = releaseTimeNs;
-            frameMetaTail = (frameMetaTail + 1) % FRAME_META_RING_CAP;
-            frameMetaCount++;
-        }
+        frameMetaMatcher.record(presentationTimeUs, releaseTimeNs);
     }
 
     /** Updates playback state for frame-exact depth alignment (any thread). */
@@ -759,11 +766,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
     /** Flushes buffered frames in the alignment ring on seek / track switch / new item (any thread). */
     public void resetDepthAlignment() {
-        synchronized (frameMetaLock) {
-            frameMetaHead = 0;
-            frameMetaTail = 0;
-            frameMetaCount = 0;
-        }
+        frameMetaMatcher.clear();
         if (!depthAlignedEligible) {
             return;
         }
@@ -1729,31 +1732,31 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 surfaceTexture.updateTexImage();
                 surfaceTexture.getTransformMatrix(texMatrix);
 
-                long framePtsUs = 0L;
-                long frameReleaseNs = 0L;
-                synchronized (frameMetaLock) {
-                    if (frameMetaCount > 0) {
-                        framePtsUs = frameMetaPtsUs[frameMetaHead];
-                        frameReleaseNs = frameMetaReleaseNs[frameMetaHead];
-                        frameMetaHead = (frameMetaHead + 1) % FRAME_META_RING_CAP;
-                        frameMetaCount--;
-                    }
-                }
+                long surfaceTsNs = surfaceTexture.getTimestamp();
+                frameMetaMatcher.match(surfaceTsNs, matchedFrameMeta);
+                long framePtsUs = matchedFrameMeta[0];
+                long frameReleaseNs = matchedFrameMeta[1];
 
                 boolean handledAligned = false;
-                if (depthReady && stereoOn && depthAlignedEligible
-                        && nativeIsDepthAlignedActive(nativeCtx)) {
+                if (depthAlignedEligible && nativeIsDepthAlignedActive(nativeCtx)) {
                     long ingest = nativeAlignIngestFrame(
                             nativeCtx, texMatrix, framePtsUs, frameReleaseNs);
                     if (ingest >= 0L) {
                         handledAligned = true;
-                        int alignSlot = (int)((ingest >>> 1) & 0x7FL);
+                        int alignSlot = (int)((ingest >>> 1) & 0x3FL);
                         boolean needsDepth = (ingest & 1L) != 0L;
+                        boolean wantLegacyDepth = (ingest & 0x80L) != 0L;
                         long frameSeq = ingest >>> 8;
                         firstDepthCapturePending = false;
                         lastDepthAgeMs = 0.0f;
-                        if (needsDepth) {
+                        if (needsDepth && depthReady && stereoOn) {
                             startDepthCaptureForSlot(alignSlot, frameSeq);
+                        } else if (needsDepth) {
+                            nativeAlignMarkDepthSkipped(nativeCtx, alignSlot, frameSeq);
+                        } else if (wantLegacyDepth && depthReady && stereoOn) {
+                            if (nativeDepthDue(nativeCtx, false)) {
+                                startDepthCapture();
+                            }
                         }
                     }
                 }
@@ -1797,9 +1800,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 if (depthAlignedEligible && nativeIsDepthAlignedActive(nativeCtx)) {
                     long ingest = nativeAlignIngestFrame(nativeCtx, texMatrix, 0L, 0L);
                     if (ingest >= 0L) {
-                        int alignSlot = (int)((ingest >>> 1) & 0x7FL);
+                        int alignSlot = (int)((ingest >>> 1) & 0x3FL);
+                        boolean needsDepth = (ingest & 1L) != 0L;
                         long frameSeq = ingest >>> 8;
-                        startDepthCaptureForSlot(alignSlot, frameSeq);
+                        if (needsDepth) {
+                            startDepthCaptureForSlot(alignSlot, frameSeq);
+                        } else {
+                            nativeDepthDue(nativeCtx, true);
+                            startDepthCapture();
+                        }
                     } else {
                         nativeDepthDue(nativeCtx, true);
                         startDepthCapture();

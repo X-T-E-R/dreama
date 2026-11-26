@@ -344,11 +344,18 @@ public class LocalPlayerXR extends Activity
                 globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
         trackSelector = createTrackSelector(this, prefSubLang);
 
-        alignRenderersFactory = new AlignedDepthRenderersFactory(this);
+        boolean alignEligibleAtLaunch = AlignedDepthRenderersFactory.isEligibleAtLaunch(
+                uri != null ? uri.getScheme() : null,
+                PreferenceConfiguration.readPreferences(this).vrDepthAligned,
+                XrRenderer.readDebugDepthAlignedOverride());
+        alignRenderersFactory = alignEligibleAtLaunch ? new AlignedDepthRenderersFactory(this) : null;
+        ExoPlayer.Builder playerBuilder = alignRenderersFactory != null
+                ? new ExoPlayer.Builder(this, alignRenderersFactory)
+                : new ExoPlayer.Builder(this);
         if (pluginMode) {
             // Plugin sources NEVER use DefaultHttpDataSource: every manifest, segment,
             // backup URL, and subtitle goes strictly through PluginPlayback + NetworkPolicy.
-            player = new ExoPlayer.Builder(this, alignRenderersFactory)
+            player = playerBuilder
                     .setTrackSelector(trackSelector)
                     .build();
             pluginSession = PluginPlayerSession.create(this);
@@ -358,7 +365,7 @@ public class LocalPlayerXR extends Activity
             http = new DefaultHttpDataSource.Factory()
                     .setUserAgent("stagefright/1.2 (Linux;Android " + Build.VERSION.RELEASE + ")")
                     .setAllowCrossProtocolRedirects(true);
-            player = new ExoPlayer.Builder(this, alignRenderersFactory)
+            player = playerBuilder
                     .setTrackSelector(trackSelector)
                     .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http)))
                     .build();
@@ -696,7 +703,7 @@ public class LocalPlayerXR extends Activity
 
         XrRenderer r = new XrRenderer();
         r.setLocalMedia(true);
-        r.setDepthAlignedEligible(true);
+        r.setDepthAlignedEligible(alignRenderersFactory != null);
         r.setInitialStereoLive(startStereoLive);
         r.setInitialSourceFormat(activeSourceFormatUi.getNativeCode());
         r.setInputListener(this);
@@ -767,13 +774,13 @@ public class LocalPlayerXR extends Activity
             redrawPaletteOnWorker(r);
         });
         p.setVideoSurface(r.getInputSurface());
-        p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
-            r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
-            if (alignRenderersFactory != null && format != null && format.frameRate > 0f) {
-                alignRenderersFactory.setContentFps(format.frameRate);
-            }
-        });
         if (alignRenderersFactory != null) {
+            p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
+                r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
+                if (format != null && format.frameRate > 0f) {
+                    alignRenderersFactory.setContentFps(format.frameRate);
+                }
+            });
             alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
             alignRenderersFactory.attachRenderer(r);
         }

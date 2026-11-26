@@ -91,6 +91,31 @@ public class AlignedDepthRenderersFactory extends DefaultRenderersFactory {
         }
 
         /**
+         * Returns whether ExoPlayer should install {@link AlignedDepthRenderersFactory} at
+         * launch rather than keeping stock renderers: returns {@code false} for live-only
+         * URI schemes or when alignment is disabled (unless forced on by the debug override).
+         */
+        public static boolean isEligibleAtLaunch(@Nullable String uriScheme,
+                                                 boolean vrDepthAlignedPref,
+                                                 int debugAlignedOverride) {
+            if (uriScheme != null) {
+                String s = uriScheme.toLowerCase(java.util.Locale.ROOT);
+                if ("rtsp".equals(s) || "rtsps".equals(s) || "rtmp".equals(s)
+                        || "rtmps".equals(s) || "rtp".equals(s) || "udp".equals(s)
+                        || "mms".equals(s) || "srt".equals(s)) {
+                    return false;
+                }
+            }
+            if (debugAlignedOverride == 0) {
+                return false;
+            }
+            if (debugAlignedOverride == 1) {
+                return true;
+            }
+            return vrDepthAlignedPref;
+        }
+
+        /**
          * Computes the monotonic wall-clock presentation deadline for a frame ingested into
          * the ring, anchoring on ExoPlayer's scheduled {@code releaseTimeNs} (clamped safely)
          * to cancel SurfaceTexture early-queue jitter.
@@ -103,6 +128,104 @@ public class AlignedDepthRenderersFactory extends DefaultRenderersFactory {
             long clampedDelayNs = Math.max(0L, Math.min(MAX_APPLIED_DELAY_NS, appliedDelayNs));
             return anchorNs + clampedDelayNs;
         }
+    }
+
+    /**
+     * Zero-allocation timestamp matcher pairing ExoPlayer's
+     * {@code VideoFrameMetadataListener(presentationTimeUs, releaseTimeNs)} records to the
+     * frame actually latched by {@code SurfaceTexture.updateTexImage()} via
+     * {@code surfaceTexture.getTimestamp()}. Handles coalesced/dropped SurfaceTexture frames
+     * cleanly without count drift.
+     */
+    public static final class FrameMetadataMatcher {
+        private static final int CAP = 16;
+        private static final long MATCH_TOLERANCE_NS = 2_000_000L;
+
+        private final long[] ptsUs = new long[CAP];
+        private final long[] releaseNs = new long[CAP];
+        private int head;
+        private int count;
+
+        public synchronized void record(long presentationTimeUs, long releaseTimeNs) {
+            if (count == CAP) {
+                head = (head + 1) % CAP;
+                count--;
+            }
+            int tail = (head + count) % CAP;
+            ptsUs[tail] = presentationTimeUs;
+            releaseNs[tail] = releaseTimeNs;
+            count++;
+        }
+
+        public synchronized void clear() {
+            head = 0;
+            count = 0;
+        }
+
+        /**
+         * Matches {@code surfaceTexTimestampNs} against recorded ExoPlayer frames and writes
+         * {@code [ptsUs, releaseTimeNs]} into {@code outPtsAndRelease}. Returns {@code true}
+         * on a timestamp match; falls back to the newest recorded frame if unmatched and
+         * discards stale older entries so coalesced frames never cause drift.
+         */
+        public synchronized boolean match(long surfaceTexTimestampNs, long[] outPtsAndRelease) {
+            if (count == 0) {
+                outPtsAndRelease[0] = 0L;
+                outPtsAndRelease[1] = 0L;
+                return false;
+            }
+            int bestOffset = -1;
+            if (surfaceTexTimestampNs > 0L) {
+                long bestDiff = Long.MAX_VALUE;
+                // Pass 1: Media3 passes releaseTimeNs to codec.releaseOutputBuffer(index, releaseTimeNs),
+                // so SurfaceTexture.getTimestamp() equals releaseTimeNs on standard Android codecs.
+                for (int i = 0; i < count; i++) {
+                    int idx = (head + i) % CAP;
+                    long diff = Math.abs(releaseNs[idx] - surfaceTexTimestampNs);
+                    if (diff <= MATCH_TOLERANCE_NS && diff <= bestDiff) {
+                        bestDiff = diff;
+                        bestOffset = i;
+                    }
+                }
+                // Pass 2: fallback for codecs that stamp presentationTimeUs * 1000 instead of releaseTimeNs.
+                if (bestOffset < 0) {
+                    bestDiff = Long.MAX_VALUE;
+                    for (int i = 0; i < count; i++) {
+                        int idx = (head + i) % CAP;
+                        long diff = Math.abs(ptsUs[idx] * 1000L - surfaceTexTimestampNs);
+                        if (diff <= MATCH_TOLERANCE_NS && diff <= bestDiff) {
+                            bestDiff = diff;
+                            bestOffset = i;
+                        }
+                    }
+                }
+            }
+            if (bestOffset >= 0) {
+                int idx = (head + bestOffset) % CAP;
+                outPtsAndRelease[0] = ptsUs[idx];
+                outPtsAndRelease[1] = releaseNs[idx];
+                int drop = bestOffset + 1;
+                head = (head + drop) % CAP;
+                count -= drop;
+                return true;
+            }
+            // No timestamp match (e.g. timestamp 0 or distinct clock domain): adopt the newest
+            // metadata and drop stale older entries rather than lagging behind by count.
+            int newestIdx = (head + count - 1) % CAP;
+            outPtsAndRelease[0] = ptsUs[newestIdx];
+            outPtsAndRelease[1] = releaseNs[newestIdx];
+            head = (head + count) % CAP;
+            count = 0;
+            return false;
+        }
+    }
+
+    /** Convenience wrapper for {@link DepthAlignClockMath#isEligibleAtLaunch}. */
+    public static boolean isEligibleAtLaunch(@Nullable String uriScheme,
+                                             boolean vrDepthAlignedPref,
+                                             int debugAlignedOverride) {
+        return DepthAlignClockMath.isEligibleAtLaunch(
+                uriScheme, vrDepthAlignedPref, debugAlignedOverride);
     }
 
     private volatile XrRenderer attachedRenderer;

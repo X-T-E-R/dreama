@@ -589,6 +589,12 @@ typedef struct XrCtx {
     GLint downscaleCropUniform;
     GLuint downscaleTexture;
     GLuint downscaleFbo;
+    // Fine-resolution (model-input sized) bar detector dedicated to depth crop
+    // on localMedia, completely independent of ambilight's 32x32 sample pass.
+    GLuint depthBarTexture;
+    GLuint depthBarFbo;
+    GLuint depthBarPbo;
+    int depthBarPending;
     // One set per pair. The frame loop queues a readback into a pair's pixel
     // buffer and leaves a fence, the stage thread waits on it and maps the
     // buffer into the pair's model input, and the model writes the pair's
@@ -641,6 +647,9 @@ typedef struct XrCtx {
     GLint gpuEmaFallbackLoUniform;
     GLint gpuEmaRangeLoUniform;
     GLint gpuEmaRangeScaleUniform;
+    GLint gpuEmaPrevCropUniform;
+    GLint gpuEmaCurCropUniform;
+    GLint gpuEmaCropChangedUniform;
     GLuint gpuBlurProgram;
     GLint gpuBlurStepUniform;
     GLint gpuBlurRadiusUniform;
@@ -681,6 +690,8 @@ typedef struct XrCtx {
     int alignRingGlFailed;
     int alignRingW;
     int alignRingH;
+    int alignRingSlots;
+    int alignBudgetBypassLogged;
     GLuint alignColorTex[DEPTH_ALIGN_RING_SLOTS];
     GLuint alignCopyFbo[DEPTH_ALIGN_RING_SLOTS];
     GLuint alignDepthTex[DEPTH_ALIGN_RING_SLOTS];
@@ -765,9 +776,8 @@ typedef struct XrCtx {
     long depthCutChecks;
     int64_t depthCutLogNs;
     int depthCutUnlogged;
-    // Incremented on stage thread on confirmed scene cuts and by Java on new
-    // videos so the render thread's depth crop detector reacts immediately.
-    atomic_uint depthCutSeq;
+    // Incremented by Java on new videos so the render thread resets depth crop
+    // immediately to full frame (no immediate bar adoption on scene cuts).
     atomic_uint depthNewVideoSeq;
 
     // Edge aware upsample of the depth map, quarter of the video size
@@ -828,8 +838,6 @@ typedef struct XrCtx {
     // Its readback, also through a pixel buffer collected a frame later
     GLuint ambiDetectPbo;
     int ambiDetectPending;
-    int ambiDetectForAmbi;
-    int ambiDetectForDepth;
     // 1 detects and crops, 0 leaves the whole frame alone
     int ambiBarDetect;
     // 1 crops letterbox/pillarbox before the depth model (localMedia only)
@@ -837,9 +845,7 @@ typedef struct XrCtx {
     // Depth crop hysteresis state (render thread only)
     DepthCropState depthCrop;
     int64_t lastDepthBarDetectNs;
-    uint32_t depthCropCutSeen;
     uint32_t depthCropNewVideoSeen;
-    int depthBarForceNow;
     // Frames of the sample pass since the last readback
     int ambiBarCounter;
     // Per edge, in AMBI_EDGE_* order. The applied count is what the crop is
@@ -2020,13 +2026,14 @@ extern PFNDELETEQUERIESEXT pfnDeleteQueries;
 GLuint compileShader(GLenum type, const char* src);
 void setGradeUniforms(XrCtx* ctx, GLint onUniform, GLint gradeUniform, int on);
 int linkProgram(GLuint* out, const char* fragmentSrc, const char* what);
+int linkProgram2D(GLuint* out, const char* oesFragmentSrc, const char* what);
 int initGl(XrCtx* ctx);
 int ensureDepthModelGl(XrCtx* ctx);
 int ensureAlignRingGl(XrCtx* ctx);
 void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now);
 void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation);
 void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float separation);
-void stepLetterboxBarDetect(XrCtx* ctx, const float* texMatrix, int sampled, int nativeStereoSrc);
+void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive);
 void waitForAlignDepthSlot(XrCtx* ctx, int slot);
 void runFrameColorSample2D(XrCtx* ctx, GLuint colorTex2D);
 
@@ -2152,6 +2159,6 @@ int startFailKnob(const char* step);
 void propFlag(const char* name, int* target);
 void pollCaptureRequest(XrCtx* ctx);
 void writeCapture(XrCtx* ctx, const char* what, const void* data, size_t bytes);
-void writeCaptureDepthTexture(XrCtx* ctx);
+void writeCaptureDepthTexture(XrCtx* ctx, GLuint depthTex, DepthCropRect crop);
 
 #endif

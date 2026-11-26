@@ -772,8 +772,10 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
         }
     }
     if (ctx->alignRingGlReady) {
-        glDeleteFramebuffers(DEPTH_ALIGN_RING_SLOTS, ctx->alignCopyFbo);
-        glDeleteTextures(DEPTH_ALIGN_RING_SLOTS, ctx->alignColorTex);
+        if (ctx->alignRingSlots > 0) {
+            glDeleteFramebuffers(ctx->alignRingSlots, ctx->alignCopyFbo);
+            glDeleteTextures(ctx->alignRingSlots, ctx->alignColorTex);
+        }
         glDeleteFramebuffers(1, &ctx->alignBlendFbo);
         glDeleteTextures(1, &ctx->alignBlendDepthTex);
         if (ctx->copyOesProgram != 0) glDeleteProgram(ctx->copyOesProgram);
@@ -782,8 +784,17 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
         if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
         if (ctx->ambiProgram2d != 0) glDeleteProgram(ctx->ambiProgram2d);
     }
-    if (ctx->alignDepthTex[0] != 0) {
-        glDeleteTextures(DEPTH_ALIGN_RING_SLOTS, ctx->alignDepthTex);
+    if (ctx->alignDepthTex[0] != 0 && ctx->alignRingSlots > 0) {
+        glDeleteTextures(ctx->alignRingSlots, ctx->alignDepthTex);
+    }
+    if (ctx->depthBarFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->depthBarFbo);
+    }
+    if (ctx->depthBarTexture != 0) {
+        glDeleteTextures(1, &ctx->depthBarTexture);
+    }
+    if (ctx->depthBarPbo != 0) {
+        glDeleteBuffers(1, &ctx->depthBarPbo);
     }
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         if (ctx->captureFences[i] != NULL) {
@@ -1207,7 +1218,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->depthCropEnabled = 1;
     atomic_init(&ctx->depthGpuPostEnabled, 1);
     depthCropInit(&ctx->depthCrop);
-    atomic_init(&ctx->depthCutSeq, 0);
     atomic_init(&ctx->depthNewVideoSeq, 0);
     for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
         ctx->depthSlotCrop[i] = depthCropFull();

@@ -34,184 +34,213 @@ const char* const VERTEX_SRC =
 // zero in mono, which makes this exactly the old passthrough. The transform
 // matrix is applied after the shift since the shift is defined in frame
 // space, not in the video driver's transformed space.
-// Shared gather-warp body instantiated for both OES external video textures
-// (normal/streaming path) and GL_TEXTURE_2D ring textures (frame-aligned path).
-#define FRAGMENT_BODY \
-    "uniform sampler2D u_depth;\n" \
-    "uniform sampler2D u_offsets;\n" \
-    "uniform mat4 u_texmatrix;\n" \
-    "uniform float u_disparity;\n" \
-    "uniform float u_showDepth;\n" \
-    "uniform float u_barTest;\n" \
-    "uniform vec3 u_tint;\n" \
-    "uniform float u_occlusion;\n" \
-    "uniform float u_eyeIndex;\n" \
-    "uniform float u_convergence;\n" \
-    "uniform float u_dispTexels;\n" \
-    "uniform float u_lowResWidth;\n" \
-    "uniform float u_frameWidth;\n" \
-    "uniform float u_srcInset;\n" \
-    "uniform float u_edgeFade;\n" \
-    "uniform float u_depthCubic;\n" \
-    "uniform float u_sourceFormat;\n" \
-    "uniform vec4 u_crop;\n" \
-    "uniform float u_depthCropped;\n" \
-    GRADE_GLSL \
-    "out vec4 fragColor;\n" \
-    "vec2 depthSize;\n" \
-    "float depthTexelX;\n" \
-    "vec3 depthRow;\n" \
-    "vec2 actUvMin;\n" \
-    "vec2 actUvMax;\n" \
-    "vec3 splineAxis(float t) {\n" \
-    "    float base = floor(t);\n" \
-    "    float f = t - base;\n" \
-    "    float f2 = f * f;\n" \
-    "    float g0 = 5.0 + f * (-3.0 + f * (-3.0 + 2.0 * f));\n" \
-    "    float w1 = 4.0 + f2 * (-6.0 + 3.0 * f);\n" \
-    "    return vec3(base - 0.5 + w1 / g0, base + 1.5 + f2 * f / (6.0 - g0), g0 / 6.0);\n" \
-    "}\n" \
-    "vec2 depthUvFor(float x) {\n" \
-    "    if (u_depthCropped > 0.5) {\n" \
-    "        return clamp((vec2(x, v_plain.y) - u_crop.xy) / u_crop.zw, vec2(0.0), vec2(1.0));\n" \
-    "    }\n" \
-    "    return clamp(vec2(x, v_plain.y), actUvMin, actUvMax);\n" \
-    "}\n" \
-    "float depthAt(float x) {\n" \
-    "    if (u_depthCubic < 0.5) {\n" \
-    "        return texture(u_depth, depthUvFor(x)).a;\n" \
-    "    }\n" \
-    "    vec2 hx;\n" \
-    "    vec3 sx;\n" \
-    "    if (u_depthCropped > 0.5) {\n" \
-    "        float ux = clamp((x - u_crop.x) / u_crop.z, 0.0, 1.0);\n" \
-    "        sx = splineAxis(ux * depthSize.x - 0.5);\n" \
-    "        hx = sx.xy * depthTexelX;\n" \
-    "    }\n" \
-    "    else {\n" \
-    "        sx = splineAxis(x * depthSize.x - 0.5);\n" \
-    "        hx = clamp(sx.xy * depthTexelX, vec2(actUvMin.x), vec2(actUvMax.x));\n" \
-    "    }\n" \
-    "    float a00 = texture(u_depth, vec2(hx.x, depthRow.x)).a;\n" \
-    "    float a10 = texture(u_depth, vec2(hx.y, depthRow.x)).a;\n" \
-    "    float a01 = texture(u_depth, vec2(hx.x, depthRow.y)).a;\n" \
-    "    float a11 = texture(u_depth, vec2(hx.y, depthRow.y)).a;\n" \
-    "    return mix(mix(a11, a01, sx.z), mix(a10, a00, sx.z), depthRow.z);\n" \
-    "}\n" \
-    "void main() {\n" \
-    "    vec2 cMin = u_crop.xy;\n" \
-    "    vec2 cMax = u_crop.xy + u_crop.zw;\n" \
-    "    bool inBar = v_plain.x < cMin.x || v_plain.x > cMax.x\n" \
-    "              || v_plain.y < cMin.y || v_plain.y > cMax.y;\n" \
-    "    depthSize = vec2(textureSize(u_depth, 0));\n" \
-    "    depthTexelX = 1.0 / depthSize.x;\n" \
-    "    vec2 actMinIdx = clamp(ceil(cMin * depthSize - 0.5), vec2(0.0), depthSize - 1.0);\n" \
-    "    vec2 actMaxIdx = clamp(floor(cMax * depthSize - 0.5), actMinIdx, depthSize - 1.0);\n" \
-    "    actUvMin = (actMinIdx + 0.5) / depthSize;\n" \
-    "    actUvMax = (actMaxIdx + 0.5) / depthSize;\n" \
-    "    if (u_depthCubic > 0.5) {\n" \
-    "        float uy = u_depthCropped > 0.5\n" \
-    "                 ? clamp((v_plain.y - cMin.y) / u_crop.w, 0.0, 1.0)\n" \
-    "                 : v_plain.y;\n" \
-    "        vec3 sy = splineAxis(uy * depthSize.y - 0.5);\n" \
-    "        vec2 hy = sy.xy / depthSize.y;\n" \
-    "        if (u_depthCropped < 0.5) {\n" \
-    "            hy = clamp(hy, vec2(actUvMin.y), vec2(actUvMax.y));\n" \
-    "        }\n" \
-    "        depthRow = vec3(hy, sy.z);\n" \
-    "    }\n" \
-    "    if (u_showDepth > 0.5) {\n" \
-    "        float dd = inBar ? u_convergence : depthAt(v_plain.x);\n" \
-    "        fragColor = vec4(dd, dd, dd, 1.0);\n" \
-    "        return;\n" \
-    "    }\n" \
-    "    vec2 tc = v_plain;\n" \
-    "    if (u_sourceFormat > 0.5 && u_sourceFormat < 1.5) {\n" \
-    "        tc.x = tc.x * 0.5 + (u_eyeIndex > 0.5 ? 0.5 : 0.0);\n" \
-    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n" \
-    "        if (u_gradeOn > 0.5) {\n" \
-    "            fragColor.rgb = grade(fragColor.rgb);\n" \
-    "        }\n" \
-    "        fragColor.rgb *= u_tint;\n" \
-    "        return;\n" \
-    "    }\n" \
-    "    if (u_sourceFormat >= 1.5) {\n" \
-    "        tc.y = tc.y * 0.5 + (u_eyeIndex < 0.5 ? 0.5 : 0.0);\n" \
-    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n" \
-    "        if (u_gradeOn > 0.5) {\n" \
-    "            fragColor.rgb = grade(fragColor.rgb);\n" \
-    "        }\n" \
-    "        fragColor.rgb *= u_tint;\n" \
-    "        return;\n" \
-    "    }\n" \
-    "    if (inBar) {\n" \
-    "        if (u_barTest > 0.5) {\n" \
-    "            float b = 1.0 - step(0.004, abs(tc.x - 0.5));\n" \
-    "            fragColor = vec4(b, b, b, 1.0);\n" \
-    "            return;\n" \
-    "        }\n" \
-    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n" \
-    "        if (u_gradeOn > 0.5) {\n" \
-    "            fragColor.rgb = grade(fragColor.rgb);\n" \
-    "        }\n" \
-    "        fragColor.rgb *= u_tint;\n" \
-    "        return;\n" \
-    "    }\n" \
-    "    float edgeW = smoothstep(0.0, max(u_edgeFade, 1e-6),\n" \
-    "                             min(v_plain.x - cMin.x, cMax.x - v_plain.x));\n" \
-    "    float disp = edgeW * u_disparity;\n" \
-    "    if (u_occlusion > 0.5) {\n" \
-    "        int reach = int(ceil(abs(u_dispTexels)\n" \
-    "                        * max(u_convergence, 1.0 - u_convergence))) + 2;\n" \
-    "        vec2 enc = texture(u_offsets, clamp(v_plain, actUvMin, actUvMax)).rg;\n" \
-    "        float off = (u_eyeIndex < 0.5 ? enc.r : enc.g) - 0.5;\n" \
-    "        tc.x = clamp(v_plain.x + edgeW * off * 2.0 * float(reach) / u_lowResWidth,\n" \
-    "                     cMin.x, cMax.x);\n" \
-    "        float h = 1.0 / u_frameWidth;\n" \
-    "        for (int i = 0; i < 2; i++) {\n" \
-    "            float d0 = depthAt(tc.x);\n" \
-    "            float dm = texture(u_depth, depthUvFor(tc.x - h)).a;\n" \
-    "            float dp = texture(u_depth, depthUvFor(tc.x + h)).a;\n" \
-    "            float e = (tc.x - v_plain.x) + disp * (d0 - u_convergence);\n" \
-    "            float slope = 1.0 + disp * (dp - dm) / (2.0 * h);\n" \
-    "            if (abs(slope) < 0.25) {\n" \
-    "                slope = 0.25;\n" \
-    "            }\n" \
-    "            tc.x = clamp(tc.x - clamp(e / slope, -4.0 * h, 4.0 * h), cMin.x, cMax.x);\n" \
-    "        }\n" \
-    "    }\n" \
-    "    else {\n" \
-    "        tc.x -= disp * (depthAt(v_plain.x) - u_convergence);\n" \
-    "    }\n" \
-    "    if (u_barTest > 0.5) {\n" \
-    "        float b = 1.0 - step(0.004, abs(tc.x - 0.5));\n" \
-    "        fragColor = vec4(b, b, b, 1.0);\n" \
-    "        return;\n" \
-    "    }\n" \
-    "    float clampLo = u_srcInset >= 0.0 ? cMin.x + u_srcInset : u_srcInset;\n" \
-    "    float clampHi = u_srcInset >= 0.0 ? cMax.x - u_srcInset : 1.0 - u_srcInset;\n" \
-    "    tc.x = clamp(tc.x, clampLo, clampHi);\n" \
-    "    fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n" \
-    "    if (u_gradeOn > 0.5) {\n" \
-    "        fragColor.rgb = grade(fragColor.rgb);\n" \
-    "    }\n" \
-    "    fragColor.rgb *= u_tint;\n" \
-    "}\n"
-
 const char* const FRAGMENT_SRC =
     "#version 300 es\n"
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
     "precision highp float;\n"
     "in vec2 v_plain;\n"
     "uniform samplerExternalOES u_texture;\n"
-    FRAGMENT_BODY;
-
-const char* const FRAGMENT_SRC_2D =
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "in vec2 v_plain;\n"
-    "uniform sampler2D u_texture;\n"
-    FRAGMENT_BODY;
+    "uniform sampler2D u_depth;\n"
+    "uniform sampler2D u_offsets;\n"
+    "uniform mat4 u_texmatrix;\n"
+    "uniform float u_disparity;\n"
+    "uniform float u_showDepth;\n"
+    "uniform float u_barTest;\n"
+    "uniform vec3 u_tint;\n"
+    "uniform float u_occlusion;\n"
+    "uniform float u_eyeIndex;\n"
+    "uniform float u_convergence;\n"
+    "uniform float u_dispTexels;\n"
+    "uniform float u_lowResWidth;\n"
+    "uniform float u_frameWidth;\n"
+    // How far inside the frame the shifted sample is held, in frame uv. Half a
+    // texel as shipped; -1 is a whole frame outside, which no shift reaches.
+    "uniform float u_srcInset;\n"
+    // Width of the band at the left and right edges over which the shift
+    // falls to nothing, in frame uv. 0 is no band.
+    "uniform float u_edgeFade;\n"
+    "uniform float u_depthCubic;\n"
+    "uniform float u_sourceFormat;\n"
+    // Active picture rectangle (x0, y0, w, h) in plain quad UV space, and
+    // whether u_depth is the raw cropped model map (1) or the full-frame
+    // upsampled texture (0). Pixels outside u_crop stay at zero disparity.
+    "uniform vec4 u_crop;\n"
+    "uniform float u_depthCropped;\n"
+    GRADE_GLSL
+    "out vec4 fragColor;\n"
+    // The depth here is a quarter of the frame wide, so a texel of it spans
+    // four pixels, and a bilinear read joins texels with straight segments.
+    // Across a depth step the shift then changes inside a single texel, and a
+    // straight silhouette comes out as a staircase with four pixel treads. A
+    // cubic B spline is smooth across texel boundaries. It is done as four
+    // bilinear fetches placed between texel pairs, the way the glow does it,
+    // so it costs three more than the plain read.
+    //
+    // Every read of the depth in a pixel is on that pixel's row, so the
+    // vertical half of the spline is worked out once in main, into depthRow:
+    // the two fetch rows in uv and the share of the first.
+    "vec2 depthSize;\n"
+    "float depthTexelX;\n"
+    "vec3 depthRow;\n"
+    "vec2 actUvMin;\n"
+    "vec2 actUvMax;\n"
+    // The spline along one axis at t texels in: where its two fetches go, in
+    // texels, and how much of the first to take. The glow's four weights,
+    // multiplied through by six and folded, which is the same numbers for
+    // about half the arithmetic.
+    "vec3 splineAxis(float t) {\n"
+    "    float base = floor(t);\n"
+    "    float f = t - base;\n"
+    "    float f2 = f * f;\n"
+    "    float g0 = 5.0 + f * (-3.0 + f * (-3.0 + 2.0 * f));\n"
+    "    float w1 = 4.0 + f2 * (-6.0 + 3.0 * f);\n"
+    "    return vec3(base - 0.5 + w1 / g0, base + 1.5 + f2 * f / (6.0 - g0), g0 / 6.0);\n"
+    "}\n"
+    "vec2 depthUvFor(float x) {\n"
+    "    if (u_depthCropped > 0.5) {\n"
+    "        return clamp((vec2(x, v_plain.y) - u_crop.xy) / u_crop.zw, vec2(0.0), vec2(1.0));\n"
+    "    }\n"
+    "    return clamp(vec2(x, v_plain.y), actUvMin, actUvMax);\n"
+    "}\n"
+    "float depthAt(float x) {\n"
+    "    if (u_depthCubic < 0.5) {\n"
+    "        return texture(u_depth, depthUvFor(x)).a;\n"
+    "    }\n"
+    "    vec2 hx;\n"
+    "    vec3 sx;\n"
+    "    if (u_depthCropped > 0.5) {\n"
+    "        float ux = clamp((x - u_crop.x) / u_crop.z, 0.0, 1.0);\n"
+    "        sx = splineAxis(ux * depthSize.x - 0.5);\n"
+    "        hx = sx.xy * depthTexelX;\n"
+    "    }\n"
+    "    else {\n"
+    "        sx = splineAxis(x * depthSize.x - 0.5);\n"
+    "        hx = clamp(sx.xy * depthTexelX, vec2(actUvMin.x), vec2(actUvMax.x));\n"
+    "    }\n"
+    "    float a00 = texture(u_depth, vec2(hx.x, depthRow.x)).a;\n"
+    "    float a10 = texture(u_depth, vec2(hx.y, depthRow.x)).a;\n"
+    "    float a01 = texture(u_depth, vec2(hx.x, depthRow.y)).a;\n"
+    "    float a11 = texture(u_depth, vec2(hx.y, depthRow.y)).a;\n"
+    "    return mix(mix(a11, a01, sx.z), mix(a10, a00, sx.z), depthRow.z);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 cMin = u_crop.xy;\n"
+    "    vec2 cMax = u_crop.xy + u_crop.zw;\n"
+    "    bool inBar = v_plain.x < cMin.x || v_plain.x > cMax.x\n"
+    "              || v_plain.y < cMin.y || v_plain.y > cMax.y;\n"
+    "    depthSize = vec2(textureSize(u_depth, 0));\n"
+    "    depthTexelX = 1.0 / depthSize.x;\n"
+    "    vec2 actMinIdx = clamp(ceil(cMin * depthSize - 0.5), vec2(0.0), depthSize - 1.0);\n"
+    "    vec2 actMaxIdx = clamp(floor(cMax * depthSize - 0.5), actMinIdx, depthSize - 1.0);\n"
+    "    actUvMin = (actMinIdx + 0.5) / depthSize;\n"
+    "    actUvMax = (actMaxIdx + 0.5) / depthSize;\n"
+    "    if (u_depthCubic > 0.5) {\n"
+    "        float uy = u_depthCropped > 0.5\n"
+    "                 ? clamp((v_plain.y - cMin.y) / u_crop.w, 0.0, 1.0)\n"
+    "                 : v_plain.y;\n"
+    "        vec3 sy = splineAxis(uy * depthSize.y - 0.5);\n"
+    "        vec2 hy = sy.xy / depthSize.y;\n"
+    "        if (u_depthCropped < 0.5) {\n"
+    "            hy = clamp(hy, vec2(actUvMin.y), vec2(actUvMax.y));\n"
+    "        }\n"
+    "        depthRow = vec3(hy, sy.z);\n"
+    "    }\n"
+    "    if (u_showDepth > 0.5) {\n"
+    "        float dd = inBar ? u_convergence : depthAt(v_plain.x);\n"
+    "        fragColor = vec4(dd, dd, dd, 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec2 tc = v_plain;\n"
+    "    if (u_sourceFormat > 0.5 && u_sourceFormat < 1.5) {\n"
+    "        tc.x = tc.x * 0.5 + (u_eyeIndex > 0.5 ? 0.5 : 0.0);\n"
+    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "        if (u_gradeOn > 0.5) {\n"
+    "            fragColor.rgb = grade(fragColor.rgb);\n"
+    "        }\n"
+    "        fragColor.rgb *= u_tint;\n"
+    "        return;\n"
+    "    }\n"
+    "    if (u_sourceFormat >= 1.5) {\n"
+    "        tc.y = tc.y * 0.5 + (u_eyeIndex < 0.5 ? 0.5 : 0.0);\n"
+    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "        if (u_gradeOn > 0.5) {\n"
+    "            fragColor.rgb = grade(fragColor.rgb);\n"
+    "        }\n"
+    "        fragColor.rgb *= u_tint;\n"
+    "        return;\n"
+    "    }\n"
+    "    if (inBar) {\n"
+    "        if (u_barTest > 0.5) {\n"
+    "            float b = 1.0 - step(0.004, abs(tc.x - 0.5));\n"
+    "            fragColor = vec4(b, b, b, 1.0);\n"
+    "            return;\n"
+    "        }\n"
+    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "        if (u_gradeOn > 0.5) {\n"
+    "            fragColor.rgb = grade(fragColor.rgb);\n"
+    "        }\n"
+    "        fragColor.rgb *= u_tint;\n"
+    "        return;\n"
+    "    }\n"
+    // A pixel near a side edge whose shift points outward has nothing in the
+    // frame to read, and the clamp below hands it the edge column, so that
+    // column gets smeared across the width of the shift. Letting the shift die
+    // away over the last few pixels means nothing asks to leave the frame, and
+    // the picture's edge stays where it is in both eyes. Only across, since
+    // the shift is horizontal. Fades to zero at the active picture edges too.
+    "    float edgeW = smoothstep(0.0, max(u_edgeFade, 1e-6),\n"
+    "                             min(v_plain.x - cMin.x, cMax.x - v_plain.x));\n"
+    "    float disp = edgeW * u_disparity;\n"
+    "    if (u_occlusion > 0.5) {\n"
+    // The offset map already picked the right surface. All that is left is
+    // the exact position on it, which the low resolution search only knew to
+    // within a texel, and that quantization stair steps along a diagonal
+    // silhouette. Two Newton steps against the full resolution depth settle
+    // it to well under a pixel.
+    "        int reach = int(ceil(abs(u_dispTexels)\n"
+    "                        * max(u_convergence, 1.0 - u_convergence))) + 2;\n"
+    "        vec2 enc = texture(u_offsets, clamp(v_plain, actUvMin, actUvMax)).rg;\n"
+    "        float off = (u_eyeIndex < 0.5 ? enc.r : enc.g) - 0.5;\n"
+    "        tc.x = clamp(v_plain.x + edgeW * off * 2.0 * float(reach) / u_lowResWidth,\n"
+    "                     cMin.x, cMax.x);\n"
+    "        float h = 1.0 / u_frameWidth;\n"
+    "        for (int i = 0; i < 2; i++) {\n"
+    // Where the sample lands comes from d0 alone, so only it takes the cubic
+    // read. The pair either side only scales the step.
+    "            float d0 = depthAt(tc.x);\n"
+    "            float dm = texture(u_depth, depthUvFor(tc.x - h)).a;\n"
+    "            float dp = texture(u_depth, depthUvFor(tc.x + h)).a;\n"
+    "            float e = (tc.x - v_plain.x) + disp * (d0 - u_convergence);\n"
+    "            float slope = 1.0 + disp * (dp - dm) / (2.0 * h);\n"
+    "            if (abs(slope) < 0.25) {\n"
+    "                slope = 0.25;\n"
+    "            }\n"
+    "            tc.x = clamp(tc.x - clamp(e / slope, -4.0 * h, 4.0 * h), cMin.x, cMax.x);\n"
+    "        }\n"
+    "    }\n"
+    "    else {\n"
+    "        tc.x -= disp * (depthAt(v_plain.x) - u_convergence);\n"
+    "    }\n"
+    "    if (u_barTest > 0.5) {\n"
+    "        float b = 1.0 - step(0.004, abs(tc.x - 0.5));\n"
+    "        fragColor = vec4(b, b, b, 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    // Past 0 or 1 the read is left to however the driver treats an external
+    // texture off its edge, and the bilinear tap at the edge texel can reach
+    // round to the far side of the picture. Held half a texel inside the active
+    // picture, the sample stays on the picture and never pulls in black bars.
+    "    float clampLo = u_srcInset >= 0.0 ? cMin.x + u_srcInset : u_srcInset;\n"
+    "    float clampHi = u_srcInset >= 0.0 ? cMax.x - u_srcInset : 1.0 - u_srcInset;\n"
+    "    tc.x = clamp(tc.x, clampLo, clampHi);\n"
+    "    fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    // On the colour alone, after the shift, so where things sit in each eye
+    // is the same graded or not
+    "    if (u_gradeOn > 0.5) {\n"
+    "        fragColor.rgb = grade(fragColor.rgb);\n"
+    "    }\n"
+    "    fragColor.rgb *= u_tint;\n"
+    "}\n";
 
 // Joint bilateral upsample of the depth map. The model output is a few
 // hundred texels across against a 4K frame, so one depth texel covers a block
@@ -231,72 +260,67 @@ const char* const FRAGMENT_SRC_2D =
 // the same frame the depth was inferred from. u_sigmaR trades edge snapping
 // against depth detail invented out of colour texture: grass and carpet will
 // speckle if it is set too tight.
-#define UPSAMPLE_BODY \
-    "uniform sampler2D u_depth;\n" \
-    "uniform mat4 u_texmatrix;\n" \
-    "uniform float u_sigmaR;\n" \
-    "uniform float u_sharp;\n" \
-    "uniform vec2 u_depthSize;\n" \
-    "uniform vec4 u_crop;\n" \
-    "uniform float u_convergence;\n" \
-    "out vec4 fragColor;\n" \
-    "const float SIGMA_S = 1.5;\n" \
-    "const float FLAT = 0.05;\n" \
-    "void main() {\n" \
-    "    vec2 cMin = u_crop.xy;\n" \
-    "    vec2 cMax = u_crop.xy + u_crop.zw;\n" \
-    "    if (v_plain.x < cMin.x || v_plain.x > cMax.x\n" \
-    "            || v_plain.y < cMin.y || v_plain.y > cMax.y) {\n" \
-    "        fragColor = vec4(u_convergence);\n" \
-    "        return;\n" \
-    "    }\n" \
-    "    vec3 hi = texture(u_texture, (u_texmatrix * vec4(v_plain, 0.0, 1.0)).xy).rgb;\n" \
-    "    vec2 activeUv = clamp((v_plain - cMin) / u_crop.zw, vec2(0.0), vec2(1.0));\n" \
-    "    vec2 lp = activeUv * u_depthSize - 0.5;\n" \
-    "    ivec2 base = ivec2(floor(lp));\n" \
-    "    float num = 0.0;\n" \
-    "    float den = 0.0;\n" \
-    "    float dlo = 1.0;\n" \
-    "    float dhi = 0.0;\n" \
-    "    for (int dy = -2; dy <= 2; dy++) {\n" \
-    "        for (int dx = -2; dx <= 2; dx++) {\n" \
-    "            ivec2 q = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(u_depthSize) - 1);\n" \
-    "            vec4 s = texelFetch(u_depth, q, 0);\n" \
-    "            vec2 off = vec2(q) - lp;\n" \
-    "            float ws = exp(-dot(off, off) / (2.0 * SIGMA_S * SIGMA_S));\n" \
-    "            vec3 cd = hi - s.rgb;\n" \
-    "            float wr = exp(-dot(cd, cd) / (2.0 * u_sigmaR * u_sigmaR));\n" \
-    "            float w = ws * wr;\n" \
-    "            num += w * s.a;\n" \
-    "            den += w;\n" \
-    "            dlo = min(dlo, s.a);\n" \
-    "            dhi = max(dhi, s.a);\n" \
-    "        }\n" \
-    "    }\n" \
-    "    float d = num / max(den, 1e-6);\n" \
-    "    float span = dhi - dlo;\n" \
-    "    if (u_sharp > 0.0 && span >= FLAT) {\n" \
-    "        float u = clamp((d - dlo) / max(span, 1e-6), 0.0, 1.0);\n" \
-    "        float snapped = dlo + span / (1.0 + exp(-24.0 * (u - 0.5)));\n" \
-    "        d = mix(d, snapped, u_sharp);\n" \
-    "    }\n" \
-    "    fragColor = vec4(d);\n" \
-    "}\n"
-
 const char* const UPSAMPLE_FRAGMENT_SRC =
     "#version 300 es\n"
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
     "precision highp float;\n"
     "in vec2 v_plain;\n"
     "uniform samplerExternalOES u_texture;\n"
-    UPSAMPLE_BODY;
-
-const char* const UPSAMPLE_FRAGMENT_SRC_2D =
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "in vec2 v_plain;\n"
-    "uniform sampler2D u_texture;\n"
-    UPSAMPLE_BODY;
+    "uniform sampler2D u_depth;\n"
+    "uniform mat4 u_texmatrix;\n"
+    "uniform float u_sigmaR;\n"
+    "uniform float u_sharp;\n"
+    "uniform vec2 u_depthSize;\n"
+    "uniform vec4 u_crop;\n"
+    "uniform float u_convergence;\n"
+    "out vec4 fragColor;\n"
+    "const float SIGMA_S = 1.5;\n"
+    "const float FLAT = 0.05;\n"
+    "void main() {\n"
+    "    vec2 cMin = u_crop.xy;\n"
+    "    vec2 cMax = u_crop.xy + u_crop.zw;\n"
+    "    if (v_plain.x < cMin.x || v_plain.x > cMax.x\n"
+    "            || v_plain.y < cMin.y || v_plain.y > cMax.y) {\n"
+    "        fragColor = vec4(u_convergence);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec3 hi = texture(u_texture, (u_texmatrix * vec4(v_plain, 0.0, 1.0)).xy).rgb;\n"
+    "    vec2 activeUv = clamp((v_plain - cMin) / u_crop.zw, vec2(0.0), vec2(1.0));\n"
+    "    vec2 lp = activeUv * u_depthSize - 0.5;\n"
+    "    ivec2 base = ivec2(floor(lp));\n"
+    "    float num = 0.0;\n"
+    "    float den = 0.0;\n"
+    "    float dlo = 1.0;\n"
+    "    float dhi = 0.0;\n"
+    "    for (int dy = -2; dy <= 2; dy++) {\n"
+    "        for (int dx = -2; dx <= 2; dx++) {\n"
+    "            ivec2 q = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(u_depthSize) - 1);\n"
+    "            vec4 s = texelFetch(u_depth, q, 0);\n"
+    "            vec2 off = vec2(q) - lp;\n"
+    "            float ws = exp(-dot(off, off) / (2.0 * SIGMA_S * SIGMA_S));\n"
+    "            vec3 cd = hi - s.rgb;\n"
+    "            float wr = exp(-dot(cd, cd) / (2.0 * u_sigmaR * u_sigmaR));\n"
+    "            float w = ws * wr;\n"
+    "            num += w * s.a;\n"
+    "            den += w;\n"
+    "            dlo = min(dlo, s.a);\n"
+    "            dhi = max(dhi, s.a);\n"
+    "        }\n"
+    "    }\n"
+    "    float d = num / max(den, 1e-6);\n"
+    // A soft depth ramp across a silhouette spreads the disocclusion over the
+    // width of the ramp, and that band is the smear. Pushing each texel to
+    // whichever side of the local range it is nearer turns the ramp back into
+    // a step, using the min and max of taps already read. Flat neighbourhoods
+    // are left alone, so only boundaries move.
+    "    float span = dhi - dlo;\n"
+    "    if (u_sharp > 0.0 && span >= FLAT) {\n"
+    "        float u = clamp((d - dlo) / max(span, 1e-6), 0.0, 1.0);\n"
+    "        float snapped = dlo + span / (1.0 + exp(-24.0 * (u - 0.5)));\n"
+    "        d = mix(d, snapped, u_sharp);\n"
+    "    }\n"
+    "    fragColor = vec4(d);\n"
+    "}\n";
 
 // Inverts the warp properly, once per frame for both eyes, at the same
 // quarter resolution as the depth map.
@@ -426,9 +450,9 @@ const char* const DEPTH_BLEND_FRAGMENT_SRC =
     "}\n";
 
 // GPU depth post-processing Pass 1: flips raw top-down model output into GL
-// bottom-up order, updates the per-texel R32F temporal EMA (with non-finite
-// protection matching depthTauBlend/depthRead), and writes the normalised
-// [0..1] depth into a second R16F MRT attachment.
+// bottom-up order, remaps previous R32F EMA from u_prevCrop into u_curCrop on
+// crop changes (no hard reset), updates per-texel EMA (with non-finite guard),
+// and writes normalised [0..1] depth into a second R16F MRT attachment.
 const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -440,6 +464,9 @@ const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
     "uniform float u_fallbackLo;\n"
     "uniform float u_rangeLo;\n"
     "uniform float u_rangeScale;\n"
+    "uniform vec4 u_prevCrop;\n"
+    "uniform vec4 u_curCrop;\n"
+    "uniform float u_cropChanged;\n"
     "layout(location = 0) out vec4 outEma;\n"
     "layout(location = 1) out vec4 outNorm;\n"
     "void main() {\n"
@@ -449,6 +476,41 @@ const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
     "    float emaVal;\n"
     "    if (u_seed > 0.5) {\n"
     "        emaVal = rawVal;\n"
+    "    }\n"
+    "    else if (u_cropChanged > 0.5) {\n"
+    "        vec2 curUv = (vec2(p) + 0.5) / vec2(u_size);\n"
+    "        vec2 fullUv = u_curCrop.xy + curUv * u_curCrop.zw;\n"
+    "        vec2 prevUv = (fullUv - u_prevCrop.xy) / max(u_prevCrop.zw, vec2(1e-5));\n"
+    "        if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {\n"
+    "            emaVal = rawVal;\n"
+    "        }\n"
+    "        else {\n"
+    "            vec2 fp = prevUv * vec2(u_size) - 0.5;\n"
+    "            ivec2 p0 = ivec2(floor(fp));\n"
+    "            ivec2 q0 = clamp(p0, ivec2(0), u_size - 1);\n"
+    "            ivec2 q1 = clamp(p0 + ivec2(1), ivec2(0), u_size - 1);\n"
+    "            vec2 t = clamp(fp - floor(fp), 0.0, 1.0);\n"
+    "            float s00 = texelFetch(u_prevEma, q0, 0).r;\n"
+    "            float s10 = texelFetch(u_prevEma, ivec2(q1.x, q0.y), 0).r;\n"
+    "            float s01 = texelFetch(u_prevEma, ivec2(q0.x, q1.y), 0).r;\n"
+    "            float s11 = texelFetch(u_prevEma, q1, 0).r;\n"
+    "            float wSum = 0.0;\n"
+    "            float vSum = 0.0;\n"
+    "            float w00 = (1.0 - t.x) * (1.0 - t.y);\n"
+    "            float w10 = t.x * (1.0 - t.y);\n"
+    "            float w01 = (1.0 - t.x) * t.y;\n"
+    "            float w11 = t.x * t.y;\n"
+    "            if (!(isnan(s00) || isinf(s00))) { vSum += w00 * s00; wSum += w00; }\n"
+    "            if (!(isnan(s10) || isinf(s10))) { vSum += w10 * s10; wSum += w10; }\n"
+    "            if (!(isnan(s01) || isinf(s01))) { vSum += w01 * s01; wSum += w01; }\n"
+    "            if (!(isnan(s11) || isinf(s11))) { vSum += w11 * s11; wSum += w11; }\n"
+    "            if (rawFinite) {\n"
+    "                emaVal = wSum > 1e-6 ? ((vSum / wSum) + u_alpha * (rawVal - (vSum / wSum))) : rawVal;\n"
+    "            }\n"
+    "            else {\n"
+    "                emaVal = wSum > 1e-6 ? (vSum / wSum) : rawVal;\n"
+    "            }\n"
+    "        }\n"
     "    }\n"
     "    else {\n"
     "        float prevVal = texelFetch(u_prevEma, p, 0).r;\n"
@@ -529,42 +591,34 @@ const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
 // The picture grade goes on each tap rather than on their sum, so the sample
 // is the average of what the screen shows. The letterbox detector draws with
 // it off, so a lifted black bar is still found as a bar.
-#define AMBI_BODY \
-    "uniform mat4 u_texmatrix;\n" \
-    "uniform vec4 u_crop;\n" \
-    GRADE_GLSL \
-    "out vec4 fragColor;\n" \
-    "void main() {\n" \
-    "    vec2 base = u_crop.xy + v_plain * u_crop.zw;\n" \
-    "    vec3 sum = vec3(0.0);\n" \
-    "    for (int y = 0; y < 4; y++) {\n" \
-    "        for (int x = 0; x < 4; x++) {\n" \
-    "            vec2 off = (vec2(float(x), float(y)) - 1.5) * (0.25 / 32.0) * u_crop.zw;\n" \
-    "            vec2 tc = base + off;\n" \
-    "            vec3 c = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy).rgb;\n" \
-    "            if (u_gradeOn > 0.5) {\n" \
-    "                c = grade(c);\n" \
-    "            }\n" \
-    "            sum += c;\n" \
-    "        }\n" \
-    "    }\n" \
-    "    fragColor = vec4(sum * (1.0 / 16.0), 1.0);\n" \
-    "}\n"
-
 const char* const AMBI_FRAGMENT_SRC =
     "#version 300 es\n"
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
     "precision highp float;\n"
     "in vec2 v_plain;\n"
     "uniform samplerExternalOES u_texture;\n"
-    AMBI_BODY;
-
-const char* const AMBI_FRAGMENT_SRC_2D =
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "in vec2 v_plain;\n"
-    "uniform sampler2D u_texture;\n"
-    AMBI_BODY;
+    "uniform mat4 u_texmatrix;\n"
+    "uniform vec4 u_crop;\n"
+    GRADE_GLSL
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    vec2 base = u_crop.xy + v_plain * u_crop.zw;\n"
+    "    vec3 sum = vec3(0.0);\n"
+    "    for (int y = 0; y < 4; y++) {\n"
+    "        for (int x = 0; x < 4; x++) {\n"
+    // Shrunk with the crop, so the box stays inside the content it belongs to
+    // instead of reaching back over the bar
+    "            vec2 off = (vec2(float(x), float(y)) - 1.5) * (0.25 / 32.0) * u_crop.zw;\n"
+    "            vec2 tc = base + off;\n"
+    "            vec3 c = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy).rgb;\n"
+    "            if (u_gradeOn > 0.5) {\n"
+    "                c = grade(c);\n"
+    "            }\n"
+    "            sum += c;\n"
+    "        }\n"
+    "    }\n"
+    "    fragColor = vec4(sum * (1.0 / 16.0), 1.0);\n"
+    "}\n";
 
 // The glow's copy of the sample texture: every texel lifted to a steady luma,
 // so the glow takes its hue from the picture and its brightness from the glow

@@ -182,30 +182,61 @@ static void ambiBarEdge(XrCtx* ctx, int edge, int measured) {
 // Nothing here or downstream cares, because the crop is applied in the same
 // space it was measured in.
 static void detectAmbiBars(XrCtx* ctx, const unsigned char* rgba) {
-    _Static_assert(AMBI_SAMPLE_TEX == DEPTH_BAR_SAMPLE_TEX, "sample tex size mismatch");
-    _Static_assert(AMBI_EDGES == DEPTH_CROP_EDGES, "edge count mismatch");
-    _Static_assert(AMBI_EDGE_LEFT == DEPTH_CROP_EDGE_LEFT
-                   && AMBI_EDGE_RIGHT == DEPTH_CROP_EDGE_RIGHT
-                   && AMBI_EDGE_BOTTOM == DEPTH_CROP_EDGE_BOTTOM
-                   && AMBI_EDGE_TOP == DEPTH_CROP_EDGE_TOP, "edge order mismatch");
     const int n = AMBI_SAMPLE_TEX;
-    int measured[AMBI_EDGES];
-    int validFrame = depthBarMeasure(rgba, n, measured);
-
-    if (ctx->ambiDetectForDepth) {
-        if (depthCropStep(&ctx->depthCrop, measured, validFrame, nowNs())) {
-            LOGI("depth crop bars: top %d bottom %d left %d right %d (rect %.3f %.3f %.3f %.3f)",
-                 ctx->depthCrop.applied[DEPTH_CROP_EDGE_TOP],
-                 ctx->depthCrop.applied[DEPTH_CROP_EDGE_BOTTOM],
-                 ctx->depthCrop.applied[DEPTH_CROP_EDGE_LEFT],
-                 ctx->depthCrop.applied[DEPTH_CROP_EDGE_RIGHT],
-                 ctx->depthCrop.rect.x0, ctx->depthCrop.rect.y0,
-                 ctx->depthCrop.rect.w, ctx->depthCrop.rect.h);
+    float rowSum[AMBI_SAMPLE_TEX];
+    float colSum[AMBI_SAMPLE_TEX];
+    for (int i = 0; i < n; i++) {
+        rowSum[i] = 0.0f;
+        colSum[i] = 0.0f;
+    }
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            const unsigned char* p = rgba + ((size_t)y * n + x) * 4;
+            // The brightest channel rather than a weighted luma: a saturated
+            // blue at the edge of the picture is not a bar, and the weights
+            // would nearly call it one
+            int m = p[0] > p[1] ? p[0] : p[1];
+            if (p[2] > m) {
+                m = p[2];
+            }
+            float l = m * (1.0f / 255.0f);
+            rowSum[y] += l;
+            colSum[x] += l;
         }
     }
 
-    if (!ctx->ambiDetectForAmbi) {
-        return;
+    int rowBar[AMBI_SAMPLE_TEX];
+    int colBar[AMBI_SAMPLE_TEX];
+    int rowsBar = 0;
+    int colsBar = 0;
+    for (int i = 0; i < n; i++) {
+        rowBar[i] = rowSum[i] * (1.0f / n) < AMBI_BAR_LUMA;
+        colBar[i] = colSum[i] * (1.0f / n) < AMBI_BAR_LUMA;
+        rowsBar += rowBar[i];
+        colsBar += colBar[i];
+    }
+
+    // A frame that reads as bar end to end is a fade or a stall, not a
+    // letterbox. Cropping it would pick a content region out of nothing and
+    // then have to walk back out of it when the picture returns. Each axis
+    // gets the rule on its own, which also covers the frame being black.
+    int measured[AMBI_EDGES];
+    memset(measured, 0, sizeof(measured));
+    if (rowsBar < n) {
+        while (measured[AMBI_EDGE_BOTTOM] < n && rowBar[measured[AMBI_EDGE_BOTTOM]]) {
+            measured[AMBI_EDGE_BOTTOM]++;
+        }
+        while (measured[AMBI_EDGE_TOP] < n && rowBar[n - 1 - measured[AMBI_EDGE_TOP]]) {
+            measured[AMBI_EDGE_TOP]++;
+        }
+    }
+    if (colsBar < n) {
+        while (measured[AMBI_EDGE_LEFT] < n && colBar[measured[AMBI_EDGE_LEFT]]) {
+            measured[AMBI_EDGE_LEFT]++;
+        }
+        while (measured[AMBI_EDGE_RIGHT] < n && colBar[n - 1 - measured[AMBI_EDGE_RIGHT]]) {
+            measured[AMBI_EDGE_RIGHT]++;
+        }
     }
 
     int changed = 0;

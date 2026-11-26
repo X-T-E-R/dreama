@@ -197,22 +197,33 @@ int depthResetsTake(DepthResets* r, int pair);
 // This pair's capture made no map, so its resets go to the next one made
 void depthResetsDrop(DepthResets* r, int pair);
 
-// Black-bar cropping for the depth model: reuses the ambilight's 32x32
-// brightest-channel row/column detector with time-based hysteresis so the
-// active picture rectangle stays stable across dark scenes and only changes
-// after the new rectangle has been consistent for >= DEPTH_CROP_HOLD_NS
-// (0.5 s), or immediately on a confirmed scene cut or a new video.
+// Black-bar cropping for the depth model: conservative fine-resolution detector
+// (measured at model-input resolution, e.g. 512x288) completely independent of
+// ambilight. A bar edge must be near-black (max channel < 0.03), low variance
+// along its length, symmetric (top~bottom / left~right), and show a sharp luma
+// step into the active picture; dark frames (frame mean < 0.08) never adopt.
+// New bars adopt only after the minimum observed bar over >= 1.0 s of non-dark
+// frames remains positive, with ~200 ms smooth transition and EMA remapping (no
+// hard reset). Picture content appearing inside an adopted bar shrinks it
+// quickly (within 2 samples) using a Schmitt hysteresis band [0.03, 0.045].
 #define DEPTH_CROP_EDGE_LEFT 0
 #define DEPTH_CROP_EDGE_RIGHT 1
 #define DEPTH_CROP_EDGE_BOTTOM 2
 #define DEPTH_CROP_EDGE_TOP 3
 #define DEPTH_CROP_EDGES 4
 
-#define DEPTH_BAR_SAMPLE_TEX 32
-#define DEPTH_BAR_LUMA 0.09f
-#define DEPTH_BAR_MAX 10
-#define DEPTH_CROP_HOLD_NS 500000000LL
-#define DEPTH_BAR_DETECT_PERIOD_NS 100000000LL
+#define DEPTH_BAR_ENTER_MAX 0.03f
+#define DEPTH_BAR_HOLD_MAX 0.045f
+#define DEPTH_BAR_ENTER_VAR 0.0001f
+#define DEPTH_BAR_HOLD_VAR 0.00025f
+#define DEPTH_BAR_FRAME_LUMA_MIN 0.08f
+#define DEPTH_BAR_BOUNDARY_STEP 0.06f
+#define DEPTH_BAR_MAX_FRAC 0.30f
+
+#define DEPTH_CROP_CONFIRM_NS 1000000000LL
+#define DEPTH_CROP_SHRINK_SAMPLES 2
+#define DEPTH_CROP_FADE_NS 200000000LL
+#define DEPTH_BAR_DETECT_PERIOD_NS 125000000LL
 
 // Active picture rectangle in plain quad UV space (x0, y0, w, h), with
 // (0, 0, 1, 1) representing the uncropped full frame.
@@ -221,11 +232,31 @@ typedef struct {
 } DepthCropRect;
 
 typedef struct {
+    int enterBars[DEPTH_CROP_EDGES];
+    int holdBars[DEPTH_CROP_EDGES];
+    float frameMeanLuma;
+    int nonDark;
+    int gridW;
+    int gridH;
+} DepthBarSample;
+
+typedef struct {
     int applied[DEPTH_CROP_EDGES];
-    int candidate[DEPTH_CROP_EDGES];
-    int hasCandidate;
-    int64_t candidateSinceNs;
-    int immediateNext;
+    int gridW;
+    int gridH;
+    // Grow/adopt window: tracks minimum confirmed bar across >= 1.0 s of non-dark frames.
+    int growActive;
+    int growMin[DEPTH_CROP_EDGES];
+    int growSamples;
+    int64_t growStartNs;
+    // Fast shrink: tracks picture content reappearing inside an adopted bar (2 samples).
+    int shrinkStreak;
+    int shrinkMin[DEPTH_CROP_EDGES];
+    // Smooth ~200 ms crop cross-fade on growth so boundaries never pop.
+    DepthCropRect targetRect;
+    DepthCropRect fadeStartRect;
+    int64_t fadeStartNs;
+    int fading;
     DepthCropRect rect;
 } DepthCropState;
 
@@ -239,26 +270,37 @@ static inline int depthCropEqual(DepthCropRect a, DepthCropRect b) {
             && fabsf(a.w - b.w) < 1e-6f && fabsf(a.h - b.h) < 1e-6f;
 }
 
-// Measures black bars from an n x n RGBA8 readback (row 0 = v = 0, row n-1 = v = 1).
-// Writes clamped bar counts [0..DEPTH_BAR_MAX] in DEPTH_CROP_EDGE_* order and returns
-// 1 if the frame has active picture content, or 0 if the frame is all-black (fade/stall).
-int depthBarMeasure(const unsigned char* rgba, int n, int outBars[DEPTH_CROP_EDGES]);
+// Conservative fine-resolution bar detector on a w x h RGBA8 bottom-up frame
+// (row 0 = v = 0, row h-1 = v = 1).
+void depthBarMeasureFine(const unsigned char* rgba, int w, int h, DepthBarSample* out);
 
-// Converts bar counts on a sampleTex-sided grid into a normalised active rectangle.
-DepthCropRect depthCropRectFromBars(const int bars[DEPTH_CROP_EDGES], int sampleTex);
+// Converts bar counts on a gridW x gridH grid into a normalised active rectangle.
+DepthCropRect depthCropRectFromBarsWH(const int bars[DEPTH_CROP_EDGES], int gridW, int gridH);
 
-// Initialises crop state to full frame and arms immediate adoption of the first valid frame.
+// Initialises / resets crop state immediately to no-crop (0,0,1,1).
 void depthCropInit(DepthCropState* s);
-
-// Resets crop state for a new video: back to full frame, adopting the first valid frame at once.
 void depthCropReset(DepthCropState* s);
 
-// Marks a scene cut: keeps the current crop until the next valid measurement, then switches at once.
-void depthCropOnSceneCut(DepthCropState* s);
+// Feeds one conservative bar measurement at timestamp nowNs.
+// Returns 1 if the target adopted bar set changed.
+int depthCropStepFine(DepthCropState* s, const DepthBarSample* sample, int64_t nowNs);
 
-// Feeds one bar measurement at timestamp nowNs. Returns 1 if the active rectangle changed.
-int depthCropStep(DepthCropState* s, const int measured[DEPTH_CROP_EDGES], int validFrame,
-                  int64_t nowNs);
+// Advances any in-progress ~200 ms crop cross-fade to timestamp nowNs.
+void depthCropTickFade(DepthCropState* s, int64_t nowNs);
+
+// Remaps an EMA buffer from prevCrop into curCrop (bilinear overlap, NAN on
+// newly exposed border texels so they seed cleanly without hard-resetting the interior).
+void depthTauRemap(float* emaBuf, float* scratch, int w, int h, int bottomUp,
+                   DepthCropRect prevCrop, DepthCropRect curCrop);
+
+// Full-resolution 98th-percentile foreground disparity inside a vertical band of
+// a raw top-down model output map (restores full 512x288 sampling density on the
+// GPU post-processing path without touching xr_overlay.c).
+float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int h,
+                                             float vTopFrac, float vBotFrac,
+                                             float fallbackLo, float rangeLo, float rangeScale,
+                                             float convergence, float separation,
+                                             float screenFovDeg);
 
 // Returns 1 if full-frame UV (u, v) lies inside the active rectangle r.
 int depthCropContains(DepthCropRect r, float u, float v);

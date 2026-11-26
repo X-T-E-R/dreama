@@ -7,9 +7,7 @@
 
 extern const char* const VERTEX_SRC;
 extern const char* const FRAGMENT_SRC;
-extern const char* const FRAGMENT_SRC_2D;
 extern const char* const UPSAMPLE_FRAGMENT_SRC;
-extern const char* const UPSAMPLE_FRAGMENT_SRC_2D;
 extern const char* const OFFSET_FRAGMENT_SRC;
 extern const char* const DOWNSCALE_FRAGMENT_SRC;
 extern const char* const COPY_OES_FRAGMENT_SRC;
@@ -18,7 +16,6 @@ extern const char* const DEPTH_EMA_NORM_FRAGMENT_SRC;
 extern const char* const DEPTH_BLUR_FRAGMENT_SRC;
 extern const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC;
 extern const char* const AMBI_FRAGMENT_SRC;
-extern const char* const AMBI_FRAGMENT_SRC_2D;
 extern const char* const GLOW_EDGE_FRAGMENT_SRC;
 extern const char* const GLOW_FRAGMENT_SRC;
 extern const char* const ROOM_VERTEX_SRC;

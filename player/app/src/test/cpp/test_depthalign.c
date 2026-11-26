@@ -11,7 +11,19 @@
 
 static const int64_t MS = 1000000LL;
 
-// 1) Target delay & rate plan + ring memory cap calculation
+// Advances smooth lead ramp at 90 Hz until appliedDelayNs settles at desiredDelayNs.
+static void rampToSteady(DepthAlignRing* r, int64_t* tNs) {
+    const int64_t frame90 = 11111111LL;
+    for (int i = 0; i < 150; i++) {
+        *tNs += frame90;
+        depthAlignStepRamp(r, *tNs);
+        if (r->appliedDelayNs == r->desiredDelayNs) {
+            break;
+        }
+    }
+}
+
+// 1) Target delay & rate plan + native-resolution 300 MB ring memory planner
 static void testPlanAndMemoryBudget(void) {
     int every;
     int64_t delayNs;
@@ -50,22 +62,82 @@ static void testPlanAndMemoryBudget(void) {
     CHECK(every == 2);
     CHECK(delayNs <= DEPTH_ALIGN_MAX_DELAY_NS);
 
-    // Resolution cap: 4K 16:9 capped to 1920x1080; 1080p stays native; 4K 21:9 aspect preserved
-    int rw, rh;
-    depthAlignRingDimensions(3840, 2160, &rw, &rh);
-    CHECK(rw == 1920 && rh == 1080);
-    size_t vram4k = depthAlignRingVramBytes(rw, rh, 512, 288);
-    CHECK(vram4k < 72u * 1024u * 1024u); // <= 72 MB total color + depth ring
-
-    depthAlignRingDimensions(1920, 1080, &rw, &rh);
-    CHECK(rw == 1920 && rh == 1080);
-
-    depthAlignRingDimensions(3840, 1600, &rw, &rh);
-    CHECK(rw == 1920 && rh == 800);
+    // M2: Never downscale below displayed resolution; reduce ring length first,
+    // and bypass if even minimum ring length exceeds the ~300 MB VRAM cap.
+    int rw, rh, slots;
+    size_t vram;
+    // 1080p: native 1920x1080, 8 slots (~71.7 MB)
+    CHECK(depthAlignPlanRingMemory(1920, 1080, 512, 288, 30.0f, 1.0f, &rw, &rh, &slots, &vram) == 1);
+    CHECK(rw == 1920 && rh == 1080 && slots == 8 && vram <= DEPTH_ALIGN_VRAM_BUDGET_BYTES);
+    // 1440p: native 2560x1440, 8 slots (~123.3 MB)
+    CHECK(depthAlignPlanRingMemory(2560, 1440, 512, 288, 30.0f, 1.0f, &rw, &rh, &slots, &vram) == 1);
+    CHECK(rw == 2560 && rh == 1440 && slots == 8 && vram <= DEPTH_ALIGN_VRAM_BUDGET_BYTES);
+    // 4K UHD: native 3840x2160 (NOT capped to 1080p!), 8 slots (~270.7 MB <= 300 MB)
+    CHECK(depthAlignPlanRingMemory(3840, 2160, 512, 288, 60.0f, 1.0f, &rw, &rh, &slots, &vram) == 1);
+    CHECK(rw == 3840 && rh == 2160 && slots == 8 && vram <= DEPTH_ALIGN_VRAM_BUDGET_BYTES);
+    // 4K DCI: native 4096x2160, 8 slots (~288.4 MB <= 300 MB)
+    CHECK(depthAlignPlanRingMemory(4096, 2160, 512, 288, 30.0f, 1.0f, &rw, &rh, &slots, &vram) == 1);
+    CHECK(rw == 4096 && rh == 2160 && slots == 8 && vram <= DEPTH_ALIGN_VRAM_BUDGET_BYTES);
+    // 5K @ 30 fps: native 5120x2880, ring shortened from 8 -> 5 slots (~284.6 MiB <= 300 MiB)
+    CHECK(depthAlignPlanRingMemory(5120, 2880, 512, 288, 30.0f, 1.0f, &rw, &rh, &slots, &vram) == 1);
+    CHECK(rw == 5120 && rh == 2880 && slots == 5 && vram <= DEPTH_ALIGN_VRAM_BUDGET_BYTES);
+    // 5K @ 60 fps: needs >= 6 slots (> 300 MiB) -> bypassed cleanly (returns 0, slots == 0)
+    CHECK(depthAlignPlanRingMemory(5120, 2880, 512, 288, 60.0f, 1.0f, &rw, &rh, &slots, &vram) == 0);
+    CHECK(slots == 0 && vram > DEPTH_ALIGN_VRAM_BUDGET_BYTES);
+    // 8K @ 30 fps: even 4 slots (~533.8 MB) exceed 300 MB -> bypassed cleanly
+    CHECK(depthAlignPlanRingMemory(7680, 4320, 512, 288, 30.0f, 1.0f, &rw, &rh, &slots, &vram) == 0);
+    CHECK(slots == 0 && vram > DEPTH_ALIGN_VRAM_BUDGET_BYTES);
 
     // Lighter EMA tau in aligned mode (10 ms) vs unaligned/degraded (30 ms)
     CHECK(depthAlignActiveTauMs(1, DEPTH_TAU_DEFAULT_MS, DEPTH_TAU_ALIGNED_DEFAULT_MS) == 10);
     CHECK(depthAlignActiveTauMs(0, DEPTH_TAU_DEFAULT_MS, DEPTH_TAU_ALIGNED_DEFAULT_MS) == 30);
+}
+
+// 1b) S4: Smooth lead ramp (~1 s, <= 1 ms/frame) on 3D on/off and thermal degrade
+static void testSmoothLeadRamp(void) {
+    DepthAlignRing r;
+    depthAlignInit(&r);
+    depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+    // Starts at 0 and ramps up smoothly (never jumps directly to ~100 ms)
+    CHECK(r.appliedDelayNs == 0);
+    CHECK(r.desiredDelayNs == r.targetDelayNs);
+    CHECK(r.targetDelayNs >= 99 * MS && r.targetDelayNs <= 101 * MS);
+
+    const int64_t frame90 = 11111111LL;
+    int64_t t = 1000 * MS;
+    int steps = 0;
+    int64_t prev = 0;
+    while (r.appliedDelayNs < r.desiredDelayNs && steps < 200) {
+        t += frame90;
+        int64_t cur = depthAlignStepRamp(&r, t);
+        int64_t delta = cur - prev;
+        CHECK(delta > 0 && delta <= DEPTH_ALIGN_RAMP_MAX_STEP_NS);
+        prev = cur;
+        steps++;
+    }
+    CHECK(r.appliedDelayNs == r.targetDelayNs);
+    // ~100 ms at <= 1 ms per 90 Hz frame -> 100 frames (~1.11 s)
+    CHECK(steps >= 90 && steps <= 120);
+
+    // Turning 3D OFF mid-playback must NOT jump appliedDelayNs to 0: ramps down
+    // smoothly over ~1 s while depthAlignUseRing keeps frames flowing!
+    depthAlignConfigure(&r, 1, 1, -1, /*stereoActive*/0, 0, 30.0f, 1.0f);
+    CHECK(r.desiredDelayNs == 0);
+    CHECK(r.appliedDelayNs == r.targetDelayNs);
+    CHECK(depthAlignUseRing(&r) == 1);
+    int downSteps = 0;
+    prev = r.appliedDelayNs;
+    while (r.appliedDelayNs > 0 && downSteps < 200) {
+        t += frame90;
+        int64_t cur = depthAlignStepRamp(&r, t);
+        int64_t delta = prev - cur;
+        CHECK(delta > 0 && delta <= DEPTH_ALIGN_RAMP_MAX_STEP_NS);
+        prev = cur;
+        downSteps++;
+    }
+    CHECK(r.appliedDelayNs == 0);
+    CHECK(downSteps >= 90 && downSteps <= 120);
+    CHECK(depthAlignUseRing(&r) == 0);
 }
 
 // 2) Ring & timestamp matching at 24 fps and 30 fps, plus EOS draining
@@ -75,10 +147,12 @@ static void testRingTimestampMatchingAndEos(void) {
     depthAlignConfigure(&r, /*eligible*/1, /*setting*/1, /*override*/-1,
                         /*stereo*/1, /*live*/0, /*fps*/24.0f, /*speed*/1.0f);
     CHECK(depthAlignActive(&r) == 1);
+    int64_t t = 1000 * MS;
+    rampToSteady(&r, &t);
     const int64_t period = 41666667LL; // 24 fps
     const int64_t delay = r.appliedDelayNs; // ~83.3 ms
 
-    int64_t t = 1000 * MS;
+    int64_t t0 = t;
     int slots[12];
     uint64_t seqs[12];
     int presentedCount = 0;
@@ -95,7 +169,7 @@ static void testRingTimestampMatchingAndEos(void) {
         // Before targetPresentNs of frame 0, nothing presents yet
         DepthAlignDecision dec;
         depthAlignSelectPresent(&r, t, &dec);
-        if (t < 1000 * MS + delay) {
+        if (t < t0 + delay) {
             CHECK(dec.presentNow == 0);
         }
         else if (dec.presentNow) {
@@ -130,21 +204,25 @@ static void testRingTimestampMatchingAndEos(void) {
 static void testAvOffsetBookkeeping(void) {
     DepthAlignRing r;
     depthAlignInit(&r);
+    int64_t t = 5000 * MS;
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+    rampToSteady(&r, &t);
     // 30 fps @ 1.0x -> 100 ms wall delay -> 100,000 us media lead
     CHECK_NEAR((double)depthAlignLeadMediaUs(&r), 100000.0, 500.0);
 
     // Speed 2.0x -> media lead doubles to ~200,000 us (= 100 ms wall time at 2x)
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 2.0f);
+    rampToSteady(&r, &t);
     CHECK_NEAR((double)depthAlignLeadMediaUs(&r), 200000.0, 2000.0);
 
     // Speed 0.5x -> media lead halves (~50,000 us at 0.5x for 100 ms wall time)
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 0.5f);
+    rampToSteady(&r, &t);
     CHECK(depthAlignLeadMediaUs(&r) >= 40000 && depthAlignLeadMediaUs(&r) <= 60000);
 
     // Back to 1.0x
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
-    int64_t t = 5000 * MS;
+    rampToSteady(&r, &t);
     uint64_t seq0 = 0, seq1 = 0;
     int needs = 0;
     int s0 = depthAlignPushFrame(&r, 0, t, &seq0, &needs);
@@ -193,7 +271,9 @@ static void testAvOffsetBookkeeping(void) {
 static void test60fpsAlternationAndBlend(void) {
     DepthAlignRing r;
     depthAlignInit(&r);
+    int64_t t = 2000 * MS;
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 60.0f, 1.0f);
+    rampToSteady(&r, &t);
     CHECK(r.inferEvery == 2);
     CHECK(r.appliedDelayNs <= DEPTH_ALIGN_MAX_DELAY_NS);
 
@@ -201,7 +281,6 @@ static void test60fpsAlternationAndBlend(void) {
     // to test steady-state alternation cleanly.
     r.seekPreviewPending = 0;
     const int64_t period = 16666667LL; // 60 fps
-    int64_t t = 2000 * MS;
 
     int slots[6];
     uint64_t seqs[6];
@@ -256,14 +335,15 @@ static void test60fpsAlternationAndBlend(void) {
 }
 
 // 5) Late-depth fallback: never stalls video, falls back to nearest available map,
-// increments fallback counter, shrinks appliedDelayNs to 0 after sustained lateness,
-// and recovers once inference speed returns.
+// increments fallback counter, smoothly ramps appliedDelayNs to 0 after sustained
+// lateness, and ramps back up once inference speed returns.
 static void testLateDepthFallbackAndRecovery(void) {
     DepthAlignRing r;
     depthAlignInit(&r);
-    depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
-    const int64_t period = 33333333LL;
     int64_t t = 3000 * MS;
+    depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+    rampToSteady(&r, &t);
+    const int64_t period = 33333333LL;
 
     // Frame 0 finishes on time so there is a valid fallback map in the ring
     uint64_t seq0 = 0;
@@ -276,7 +356,7 @@ static void testLateDepthFallbackAndRecovery(void) {
 
     // Frames 1..4 arrive, but inference hangs (depth never marked ready):
     // video MUST present on schedule with nearest map s0, and after 4 consecutive
-    // late frames, ring degrades back to time-paced (appliedDelayNs == 0).
+    // late frames, ring degrades and starts ramping desiredDelayNs smoothly to 0.
     for (int f = 1; f <= DEPTH_ALIGN_DEGRADE_LATE_FRAMES; f++) {
         uint64_t seq = 0;
         int64_t arr = t + f * period;
@@ -290,8 +370,14 @@ static void testLateDepthFallbackAndRecovery(void) {
     }
     CHECK(r.stats.totalFallbacks == DEPTH_ALIGN_DEGRADE_LATE_FRAMES);
     CHECK(r.degraded == 1);
-    CHECK(r.appliedDelayNs == 0);
+    CHECK(r.desiredDelayNs == 0);
+    // S4: appliedDelayNs does NOT jump to 0 on degrade; ramps smoothly over ~1 s!
+    CHECK(r.appliedDelayNs == r.targetDelayNs);
     CHECK(depthAlignActive(&r) == 0);
+    CHECK(depthAlignUseRing(&r) == 1);
+    int64_t rampT = r.degradedSinceNs;
+    rampToSteady(&r, &rampT);
+    CHECK(r.appliedDelayNs == 0);
     CHECK(depthAlignLeadMediaUs(&r) == 0);
 
     // Before recovery cooldown (5 s), stays degraded even with fast inference
@@ -299,10 +385,15 @@ static void testLateDepthFallbackAndRecovery(void) {
     depthAlignNoteInferenceNs(&r, 25 * MS, degTime + 1000 * MS);
     CHECK(r.degraded == 1);
 
-    // After cooldown with inference well inside budget (25 ms <= 65% of 100 ms), recovers!
-    depthAlignNoteInferenceNs(&r, 25 * MS, degTime + DEPTH_ALIGN_RECOVER_COOLDOWN_NS + MS);
+    // After cooldown with inference well inside budget (25 ms <= 65% of 100 ms),
+    // recovers and ramps appliedDelayNs smoothly back up to targetDelayNs!
+    int64_t recT = degTime + DEPTH_ALIGN_RECOVER_COOLDOWN_NS + MS;
+    depthAlignNoteInferenceNs(&r, 25 * MS, recT);
     CHECK(r.degraded == 0);
     CHECK(depthAlignActive(&r) == 1);
+    CHECK(r.desiredDelayNs == r.targetDelayNs);
+    CHECK(r.appliedDelayNs == 0); // ramps smoothly back up rather than jumping
+    rampToSteady(&r, &recT);
     CHECK(r.appliedDelayNs == r.targetDelayNs);
 
     // 5 s telemetry window snapshot
@@ -384,23 +475,30 @@ static void testIneligibleSourcesUntouched(void) {
     CHECK(r.appliedDelayNs == 0);
 
     // Debug property override=1 forces ON for eligible non-live source even when setting=0
+    int64_t t = 9000 * MS;
     depthAlignConfigure(&r, 1, 0, 1, 1, 0, 24.0f, 1.0f);
     CHECK(depthAlignActive(&r) == 1);
+    CHECK(r.desiredDelayNs > 0);
+    rampToSteady(&r, &t);
     CHECK(r.appliedDelayNs > 0);
 
-    // Debug property override=0 forces OFF for A/B even when setting=1
+    // Debug property override=0 forces OFF for A/B even when setting=1 (ramps down smoothly)
     depthAlignConfigure(&r, 1, 1, 0, 1, 0, 24.0f, 1.0f);
     CHECK(depthAlignActive(&r) == 0);
+    CHECK(r.desiredDelayNs == 0);
+    rampToSteady(&r, &t);
     CHECK(r.appliedDelayNs == 0);
 
-    // 3D switched OFF -> inactive, 0 delay
+    // 3D switched OFF -> inactive, 0 desired delay
     depthAlignConfigure(&r, 1, 1, -1, 0, 0, 24.0f, 1.0f);
     CHECK(depthAlignActive(&r) == 0);
+    CHECK(r.desiredDelayNs == 0);
     CHECK(r.appliedDelayNs == 0);
 }
 
 int main(void) {
     testPlanAndMemoryBudget();
+    testSmoothLeadRamp();
     testRingTimestampMatchingAndEos();
     testAvOffsetBookkeeping();
     test60fpsAlternationAndBlend();
