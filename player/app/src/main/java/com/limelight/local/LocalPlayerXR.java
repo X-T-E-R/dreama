@@ -25,6 +25,7 @@ import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
+import androidx.media3.common.text.CueGroup;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
@@ -50,6 +51,10 @@ import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
 import com.limelight.local.stream.DepthStrength;
 import com.limelight.local.stream.PrefsStore;
+import com.limelight.local.subtitle.ExternalSubtitleDescriptor;
+import com.limelight.local.subtitle.LocalSubtitlePlaybackBridge;
+import com.limelight.local.subtitle.SubtitleDefaultLang;
+import com.limelight.local.subtitle.SubtitleSessionManager;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.io.File;
@@ -161,6 +166,12 @@ public class LocalPlayerXR extends Activity
     private volatile boolean danmakuMergeDuplicatesUi = true;
     private DanmakuSessionManager danmakuManager;
     private LocalDanmakuPlaybackBridge danmakuBridge;
+    private SubtitleSessionManager subtitleManager;
+    private LocalSubtitlePlaybackBridge subtitleBridge;
+    private List<ExternalSubtitleDescriptor> latestExternalSubtitles = Collections.emptyList();
+    private String activeSubtitleTrackIdOnWorker;
+    private boolean activeSubtitleIsExternalOnWorker;
+    private boolean activeSubtitleIsUnsupportedOnWorker;
     private boolean barScrubbing;
     private float barScrubFraction = Float.NaN;
     private int lastPaletteRowMask = -1;
@@ -267,9 +278,37 @@ public class LocalPlayerXR extends Activity
                     return kotlin.Unit.INSTANCE;
                 });
         danmakuBridge = new LocalDanmakuPlaybackBridge(danmakuManager);
+        subtitleManager = new SubtitleSessionManager(
+                this::openNonPluginSidecarSubtitle,
+                descriptors -> {
+                    main.post(() -> {
+                        latestExternalSubtitles = descriptors;
+                        updatePaletteTracksFromExo(latestTracks);
+                    });
+                    return kotlin.Unit.INSTANCE;
+                },
+                (trackId, failed) -> {
+                    postToPaletteWorker(() -> {
+                        if (palette != null) {
+                            PaletteSubtitleTrack sel = palette.getSelectedSubtitleTrack();
+                            boolean matches = !failed || (sel != null && sel.getId().equals(trackId));
+                            if (matches) {
+                                palette.setSubtitleLoadFailed(failed);
+                                XrRenderer xr = renderer;
+                                if (xr != null) {
+                                    redrawPaletteOnWorker(xr);
+                                }
+                            }
+                        }
+                    });
+                    return kotlin.Unit.INSTANCE;
+                });
+        subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
         initPaletteForIntent(getIntent(), false);
 
-        trackSelector = createTrackSelector(this);
+        SubtitleDefaultLang prefSubLang = PaletteStore.readGlobal(
+                globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
+        trackSelector = createTrackSelector(this, prefSubLang);
 
         if (pluginMode) {
             // Plugin sources NEVER use DefaultHttpDataSource: every manifest, segment,
@@ -313,11 +352,28 @@ public class LocalPlayerXR extends Activity
 
     /** Creates the shared track selector preferring Chinese subtitle tracks across all sources. */
     static DefaultTrackSelector createTrackSelector(Context context) {
+        return createTrackSelector(context, SubtitleDefaultLang.ZH_HANS);
+    }
+
+    /** Creates the shared track selector honoring the user's preferred subtitle language (§3.8). */
+    static DefaultTrackSelector createTrackSelector(Context context, SubtitleDefaultLang prefLang) {
         DefaultTrackSelector trackSelector = new DefaultTrackSelector(context);
-        trackSelector.setParameters(trackSelector.buildUponParameters()
-                .setPreferredTextLanguage("zh")
-                .setSelectUndeterminedTextLanguage(true));
+        applyPreferredSubtitleLanguage(trackSelector, prefLang);
         return trackSelector;
+    }
+
+    private static void applyPreferredSubtitleLanguage(DefaultTrackSelector ts, SubtitleDefaultLang prefLang) {
+        DefaultTrackSelector.Parameters.Builder b = ts.buildUponParameters();
+        if (prefLang == SubtitleDefaultLang.OFF) {
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .setPreferredTextLanguage(null);
+        } else {
+            String lang = prefLang != null ? prefLang.resolvedExoLanguage() : "zh";
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setPreferredTextLanguage(lang)
+                    .setSelectUndeterminedTextLanguage(true);
+        }
+        ts.setParameters(b);
     }
 
     /**
@@ -356,8 +412,12 @@ public class LocalPlayerXR extends Activity
         refreshInFlight = false;
         wantPlay = true;
         resetTrackSelectorForNewItem();
+        latestExternalSubtitles = Collections.emptyList();
         if (danmakuBridge != null) {
             danmakuBridge.onNewItemLoading();
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onNewItemLoading();
         }
         player.setRepeatMode(Player.REPEAT_MODE_OFF);
         player.setWakeMode(C.WAKE_MODE_NETWORK);
@@ -397,6 +457,10 @@ public class LocalPlayerXR extends Activity
                                     supportsDm,
                                     media.getResumePositionMs(),
                                     danmakuMergeDuplicatesUi);
+                        }
+                        SubtitleSessionManager sm = subtitleManager;
+                        if (sm != null) {
+                            sm.bindPluginExternalSubtitles(media.getExternalSubtitles(), false);
                         }
                         postToPaletteWorker(() -> {
                             if (palette != null) {
@@ -461,8 +525,12 @@ public class LocalPlayerXR extends Activity
         errorCanRetry = true;
         wantPlay = true;
         resetTrackSelectorForNewItem();
+        latestExternalSubtitles = Collections.emptyList();
         if (danmakuBridge != null) {
             danmakuBridge.onNewItemLoading();
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onNewItemLoading();
         }
         // A film of its own loops as it always did; a cast ends, for the phone to send the next
         player.setRepeatMode(castId != 0 ? Player.REPEAT_MODE_OFF : Player.REPEAT_MODE_ONE);
@@ -476,6 +544,14 @@ public class LocalPlayerXR extends Activity
                 dm.bindPluginSource(null, false, startMs, danmakuMergeDuplicatesUi);
             } else {
                 dm.bindSidecarXmlSource(uri, h, startMs, danmakuMergeDuplicatesUi);
+            }
+        }
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            if (castId != 0) {
+                sm.bindPluginExternalSubtitles(Collections.emptyList(), false);
+            } else {
+                sm.probeNonPluginSidecars(uri, h);
             }
         }
     }
@@ -605,6 +681,10 @@ public class LocalPlayerXR extends Activity
         if (dm != null) {
             dm.attachRenderer(r);
         }
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.attachRenderer(r);
+        }
         postToPaletteWorker(() -> {
             if (paletteRenderer == null) {
                 paletteRenderer = new PaletteRenderer();
@@ -617,6 +697,7 @@ public class LocalPlayerXR extends Activity
             lastPaletteRowMask = -1;
             applyPaletteStereoOnWorker(r);
             syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
             redrawPaletteOnWorker(r);
         });
         p.setVideoSurface(r.getInputSurface());
@@ -642,6 +723,11 @@ public class LocalPlayerXR extends Activity
             }
             if (danmakuBridge != null) {
                 danmakuBridge.onPlaybackUpdate(
+                        position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                        p.getPlaybackParameters().speed);
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onPlaybackUpdate(
                         position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                         p.getPlaybackParameters().speed);
             }
@@ -693,6 +779,9 @@ public class LocalPlayerXR extends Activity
         if (danmakuBridge != null) {
             danmakuBridge.onPluginRefreshStarted();
         }
+        if (subtitleBridge != null) {
+            subtitleBridge.onPluginRefreshStarted();
+        }
         notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
         pluginSession.refreshAsync(resumePos, httpCode, new PluginPlayerSession.RefreshCallback() {
             @Override
@@ -709,6 +798,10 @@ public class LocalPlayerXR extends Activity
                 errorReason = null;
                 ready = false;
                 startMs = media.getResumePositionMs();
+                SubtitleSessionManager sm = subtitleManager;
+                if (sm != null) {
+                    sm.bindPluginExternalSubtitles(media.getExternalSubtitles(), true);
+                }
                 p.setMediaSource(media.getMediaSource());
                 p.prepare();
                 tickBar();
@@ -790,6 +883,11 @@ public class LocalPlayerXR extends Activity
                     boolean actuallyPlaying = surfaceSet && wantPlay && !errored;
                     danmakuBridge.onPlayerReady(resolvedStartMs, actuallyPlaying, spd);
                 }
+                if (subtitleBridge != null) {
+                    float spd = p.getPlaybackParameters().speed;
+                    boolean actuallyPlaying = surfaceSet && wantPlay && !errored;
+                    subtitleBridge.onPlayerReady(resolvedStartMs, actuallyPlaying, spd);
+                }
             } else if (state == Player.STATE_BUFFERING && ready
                     && (PluginHostGuards.isPluginSource(sourceKind) || isHttp(getIntent().getData()))) {
                 notice(getString(com.limelight.R.string.player_buffering), null);
@@ -804,6 +902,10 @@ public class LocalPlayerXR extends Activity
                 danmakuBridge.onPlaybackUpdate(
                         position(), state, p.getPlayWhenReady(), errored, p.getPlaybackParameters().speed);
             }
+            if (subtitleBridge != null && ready) {
+                subtitleBridge.onPlaybackUpdate(
+                        position(), state, p.getPlayWhenReady(), errored, p.getPlaybackParameters().speed);
+            }
             tickBar();
         }
 
@@ -812,6 +914,11 @@ public class LocalPlayerXR extends Activity
             ExoPlayer p = player;
             if (danmakuBridge != null && p != null) {
                 danmakuBridge.onPlaybackUpdate(
+                        position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                        p.getPlaybackParameters().speed);
+            }
+            if (subtitleBridge != null && p != null) {
+                subtitleBridge.onPlaybackUpdate(
                         position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                         p.getPlaybackParameters().speed);
             }
@@ -825,6 +932,14 @@ public class LocalPlayerXR extends Activity
                 pluginSession.reportStartAsync(position(), duration());
             } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !refreshInFlight) {
                 pluginSession.reportPauseAsync(position(), duration());
+            }
+        }
+
+        @Override
+        public void onCues(CueGroup cueGroup) {
+            SubtitleSessionManager sm = subtitleManager;
+            if (sm != null) {
+                sm.onEmbeddedCues(cueGroup);
             }
         }
 
@@ -1084,6 +1199,9 @@ public class LocalPlayerXR extends Activity
             if (danmakuBridge != null) {
                 danmakuBridge.onUserSeek(0L);
             }
+            if (subtitleBridge != null) {
+                subtitleBridge.onUserSeek(0L);
+            }
         }
         if (ready && surfaceSet) {
             p.setPlayWhenReady(on);
@@ -1142,6 +1260,9 @@ public class LocalPlayerXR extends Activity
         if (danmakuBridge != null) {
             danmakuBridge.onUserSeek(clamped);
         }
+        if (subtitleBridge != null) {
+            subtitleBridge.onUserSeek(clamped);
+        }
         tickBar();
     }
 
@@ -1177,6 +1298,9 @@ public class LocalPlayerXR extends Activity
                         if (danmakuBridge != null) {
                             danmakuBridge.onScrubStart();
                         }
+                        if (subtitleBridge != null) {
+                            subtitleBridge.onScrubStart();
+                        }
                         tickBar();
                     }
                 }
@@ -1192,6 +1316,9 @@ public class LocalPlayerXR extends Activity
                     barScrubFraction = Float.NaN;
                     if (danmakuBridge != null) {
                         danmakuBridge.onScrubEnd(null);
+                    }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onScrubEnd(null);
                     }
                 }
                 return;
@@ -1213,8 +1340,16 @@ public class LocalPlayerXR extends Activity
                     if (danmakuBridge != null) {
                         danmakuBridge.onScrubEnd(targetMs);
                     }
-                } else if (danmakuBridge != null) {
-                    danmakuBridge.onScrubEnd(null);
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onScrubEnd(targetMs);
+                    }
+                } else {
+                    if (danmakuBridge != null) {
+                        danmakuBridge.onScrubEnd(null);
+                    }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onScrubEnd(null);
+                    }
                 }
                 tickBar();
                 return;
@@ -1259,6 +1394,9 @@ public class LocalPlayerXR extends Activity
                     if (danmakuBridge != null) {
                         danmakuBridge.onUserSeek(targetMs);
                     }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onUserSeek(targetMs);
+                    }
                 }
             } else {
                 setPlaying(!playing());
@@ -1286,6 +1424,11 @@ public class LocalPlayerXR extends Activity
         }
         if (danmakuBridge != null) {
             danmakuBridge.onPlaybackUpdate(
+                    position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                    p.getPlaybackParameters().speed);
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onPlaybackUpdate(
                     position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                     p.getPlaybackParameters().speed);
         }
@@ -1369,6 +1512,9 @@ public class LocalPlayerXR extends Activity
             if (danmakuBridge != null) {
                 danmakuBridge.onUserSeek(clamped);
             }
+            if (subtitleBridge != null) {
+                subtitleBridge.onUserSeek(clamped);
+            }
             pointerMovedMs = System.currentTimeMillis();
             tickBar();
         });
@@ -1414,6 +1560,9 @@ public class LocalPlayerXR extends Activity
             if (danmakuBridge != null) {
                 danmakuBridge.onUserSeek(clamped);
             }
+            if (subtitleBridge != null) {
+                subtitleBridge.onUserSeek(clamped);
+            }
             pointerMovedMs = System.currentTimeMillis();
             tickBar();
         });
@@ -1441,6 +1590,7 @@ public class LocalPlayerXR extends Activity
             if (palette != null) {
                 palette.syncExternalScreen(fovDeg, distM);
                 syncDanmakuContextOnWorker();
+                syncSubtitleContextOnWorker();
                 if (r != null) {
                     redrawPaletteOnWorker(r);
                 }
@@ -1584,12 +1734,25 @@ public class LocalPlayerXR extends Activity
                 dm.retryFetch();
             }
         }
+        if (res.getSubtitleRetryRequested()) {
+            SubtitleSessionManager sm = subtitleManager;
+            if (sm != null) {
+                sm.retryActiveExternalTrack();
+            }
+        }
         int curTab = palette.getActiveTab();
         boolean tabOrOpenChanged = (wasOpen != paletteOpenUi) || (curTab != lastPaletteTabOnWorker);
         lastPaletteTabOnWorker = curTab;
         if (tabOrOpenChanged || res.getDanmakuChanged() || res.getStereoChanged()
                 || res.getSourceFormatChanged() || res.getScreenChanged()) {
             syncDanmakuContextOnWorker();
+        }
+        if (res.getSubtitleTrackChanged()) {
+            syncActiveSubtitleSelectionOnWorker();
+        }
+        if (res.getSubtitleStyleChanged() || res.getStereoChanged()
+                || res.getScreenChanged() || res.getSubtitleTrackChanged()) {
+            syncSubtitleContextOnWorker();
         }
         if (res.getHapticKind() > XrShared.PALETTE_HAPTIC_NONE) {
             r.triggerPaletteHaptic(res.getHapticKind());
@@ -1772,7 +1935,16 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_depth_unavailable_reason),
                 getString(R.string.vr_palette_danmaku_gl_unavailable_title),
                 getString(R.string.vr_palette_danmaku_gl_unavailable_sub),
-                getString(R.string.vr_danmaku_unavailable_toast));
+                getString(R.string.vr_danmaku_unavailable_toast),
+                getString(R.string.vr_palette_sub_more),
+                getString(R.string.vr_palette_row_sub_bg),
+                getString(R.string.vr_palette_row_sub_offset),
+                getString(R.string.vr_palette_row_sub_depth),
+                getString(R.string.vr_palette_sub_bg_none),
+                getString(R.string.vr_palette_sub_bg_semi),
+                getString(R.string.vr_palette_sub_bg_bitmap_disabled),
+                getString(R.string.vr_palette_sub_failed_title),
+                getString(R.string.vr_palette_sub_unsupported_reason));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -1787,7 +1959,8 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_lang_fr),
                 getString(R.string.vr_lang_de),
                 getString(R.string.vr_lang_es),
-                getString(R.string.vr_lang_ru));
+                getString(R.string.vr_lang_ru),
+                getString(R.string.vr_track_unsupported_suffix));
     }
 
     private void initPaletteForIntent(Intent intent, boolean danmakuSupported) {
@@ -1825,6 +1998,9 @@ public class LocalPlayerXR extends Activity
             currentVideoKey = key;
             savedSubOverrideApplied = false;
             savedAudOverrideApplied = false;
+            activeSubtitleTrackIdOnWorker = null;
+            activeSubtitleIsExternalOnWorker = false;
+            activeSubtitleIsUnsupportedOnWorker = false;
             boolean cylOk = palette == null || palette.getCylinderSupported();
             palette = new PaletteController(
                     global, video, strings, cylOk, danmakuSupported, false,
@@ -1836,6 +2012,7 @@ public class LocalPlayerXR extends Activity
             lastPaletteTabOnWorker = -1;
             updateTransportBarAspect();
             syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
         });
     }
 
@@ -1905,6 +2082,85 @@ public class LocalPlayerXR extends Activity
             LimeLog.info("depth3d: sidecar danmaku XML unavailable (" + e.getClass().getSimpleName() + ")");
         }
         return null;
+    }
+
+    /**
+     * Opens a local or WebDAV sidecar subtitle stream strictly for non-plugin sources
+     * (guarded via [PluginHostGuards.isPluginSource] so plugin subtitles ALWAYS stay inside
+     * [PlaybackMediaSourceFactory.fetchSubtitleBytes] + [NetworkPolicy]).
+     */
+    private InputStream openNonPluginSidecarSubtitle(Uri videoUri, String subUrl, Map<String, String> reqHeaders) {
+        if (PluginHostGuards.isPluginSource(sourceKind) || videoUri == null || subUrl == null) {
+            return null;
+        }
+        String scheme = videoUri.getScheme() != null ? videoUri.getScheme().toLowerCase(Locale.US) : "";
+        try {
+            if ("file".equals(scheme)) {
+                String path = Uri.parse(subUrl).getPath();
+                if (path == null) return null;
+                File subFile = new File(path);
+                return (subFile.isFile() && subFile.canRead()) ? new FileInputStream(subFile) : null;
+            }
+            if ("http".equals(scheme) || "https".equals(scheme)) {
+                HttpURLConnection conn = (HttpURLConnection) new URL(subUrl).openConnection();
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(5000);
+                conn.setInstanceFollowRedirects(true);
+                if (reqHeaders != null) {
+                    for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+                        conn.setRequestProperty(e.getKey(), e.getValue());
+                    }
+                }
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    conn.disconnect();
+                    return null;
+                }
+                return new java.io.FilterInputStream(conn.getInputStream()) {
+                    @Override
+                    public void close() throws java.io.IOException {
+                        try {
+                            super.close();
+                        } finally {
+                            conn.disconnect();
+                        }
+                    }
+                };
+            }
+        } catch (Exception e) {
+            LimeLog.info("depth3d: sidecar subtitle unavailable (" + e.getClass().getSimpleName() + ")");
+        }
+        return null;
+    }
+
+    private void syncSubtitleContextOnWorker() {
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm == null || palette == null) {
+            return;
+        }
+        GlobalPaletteSettings g = palette.getGlobal();
+        VideoPaletteOverrides v = palette.getVideo();
+        sm.updateSettings(g, v.getSubtitleOffsetMs(), g.getScreenFovDeg());
+    }
+
+    private void syncActiveSubtitleSelectionOnWorker() {
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm == null || palette == null) {
+            return;
+        }
+        PaletteSubtitleTrack sel = palette.getSelectedSubtitleTrack();
+        String id = sel != null ? sel.getId() : null;
+        boolean ext = sel != null && sel.isExternal();
+        boolean unsup = sel != null && sel.isUnsupported();
+        boolean changed = (id == null ? activeSubtitleTrackIdOnWorker != null : !id.equals(activeSubtitleTrackIdOnWorker))
+                || ext != activeSubtitleIsExternalOnWorker
+                || unsup != activeSubtitleIsUnsupportedOnWorker;
+        if (changed) {
+            activeSubtitleTrackIdOnWorker = id;
+            activeSubtitleIsExternalOnWorker = ext;
+            activeSubtitleIsUnsupportedOnWorker = unsup;
+            sm.selectTrack(id, ext, unsup);
+        }
     }
 
     private void syncDanmakuContextOnWorker() {
@@ -1990,6 +2246,12 @@ public class LocalPlayerXR extends Activity
 
     private void resetTrackSelectorForNewItem() {
         applyExoTrackSelectionPlan(Tracks.EMPTY, PaletteTrackManager.planNewItemReset());
+        DefaultTrackSelector ts = trackSelector;
+        if (ts != null && globalPaletteStore != null) {
+            SubtitleDefaultLang prefLang = PaletteStore.readGlobal(
+                    globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
+            applyPreferredSubtitleLanguage(ts, prefLang);
+        }
     }
 
     private void updatePaletteTracksFromExo(Tracks tracks) {
@@ -2003,7 +2265,8 @@ public class LocalPlayerXR extends Activity
                 continue;
             }
             for (int tIdx = 0; tIdx < g.length; tIdx++) {
-                if (!g.isTrackSupported(tIdx)) {
+                boolean supported = g.isTrackSupported(tIdx);
+                if (type == C.TRACK_TYPE_AUDIO && !supported) {
                     continue;
                 }
                 Format fmt = g.getTrackFormat(tIdx);
@@ -2016,7 +2279,8 @@ public class LocalPlayerXR extends Activity
                         fmt.sampleMimeType,
                         fmt.channelCount,
                         g.isTrackSelected(tIdx),
-                        (fmt.selectionFlags & C.SELECTION_FLAG_DEFAULT) != 0);
+                        (fmt.selectionFlags & C.SELECTION_FLAG_DEFAULT) != 0,
+                        supported);
                 if (type == C.TRACK_TYPE_TEXT) {
                     rawSubs.add(info);
                 } else {
@@ -2024,32 +2288,40 @@ public class LocalPlayerXR extends Activity
                 }
             }
         }
-        final BuiltTrackSnapshot snap = PaletteTrackManager.buildTracks(
-                rawSubs, rawAuds, trackLabelStrings != null ? trackLabelStrings : buildTrackLabelStrings());
+        final TrackLabelStrings labels = trackLabelStrings != null ? trackLabelStrings : buildTrackLabelStrings();
+        final BuiltTrackSnapshot embeddedSnap = PaletteTrackManager.buildTracks(rawSubs, rawAuds, labels);
+        final List<ExternalSubtitleDescriptor> extSnap = new ArrayList<>(latestExternalSubtitles);
         postToPaletteWorker(() -> {
             if (palette == null) {
                 return;
             }
+            BuiltTrackSnapshot merged = PaletteTrackManager.mergeWithExternalSubtitles(
+                    embeddedSnap, extSnap, palette.getGlobal().getSubtitleDefaultLang(), labels);
             palette.setTracks(
-                    snap.getSubtitles(),
-                    snap.getAudios(),
-                    snap.getNaturalDefaultSubId(),
-                    snap.getNaturalDefaultAudId(),
+                    merged.getSubtitles(),
+                    merged.getAudios(),
+                    merged.getNaturalDefaultSubId(),
+                    merged.getNaturalDefaultAudId(),
                     false);
             VideoPaletteOverrides v = palette.getVideo();
+            PaletteSubtitleTrack selSub = palette.getSelectedSubtitleTrack();
             boolean applySubNow = !savedSubOverrideApplied && v.getSubtitleId() != null
-                    && !snap.getSubtitles().isEmpty();
+                    && !merged.getSubtitles().isEmpty();
             boolean applyAudNow = !savedAudOverrideApplied && v.getAudioId() != null
-                    && !snap.getAudios().isEmpty();
-            if (applySubNow || applyAudNow) {
+                    && !merged.getAudios().isEmpty();
+            boolean disableExoForExternalOrUnsupported = selSub != null
+                    && (selSub.isExternal() || selSub.isUnsupported());
+            if (applySubNow || applyAudNow || disableExoForExternalOrUnsupported) {
                 if (applySubNow) savedSubOverrideApplied = true;
                 if (applyAudNow) savedAudOverrideApplied = true;
                 final TrackSelectorPlan plan = PaletteTrackManager.planSelection(
                         !palette.getSubtitleTracks().isEmpty(),
-                        palette.getSelectedSubtitleTrack(),
+                        selSub,
                         palette.getSelectedAudioTrack());
                 main.post(() -> applyExoTrackSelectionPlan(latestTracks, plan));
             }
+            syncActiveSubtitleSelectionOnWorker();
+            syncSubtitleContextOnWorker();
             XrRenderer r = renderer;
             if (r != null) {
                 redrawPaletteOnWorker(r);
@@ -2195,6 +2467,11 @@ public class LocalPlayerXR extends Activity
         danmakuManager = null;
         if (dm != null) {
             dm.close();
+        }
+        SubtitleSessionManager sm = subtitleManager;
+        subtitleManager = null;
+        if (sm != null) {
+            sm.close();
         }
         HandlerThread pt = paletteThread;
         paletteThread = null;

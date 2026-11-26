@@ -815,6 +815,7 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
     destroyArtSwapchain(ctx, &ctx->paletteSwapchain, &ctx->paletteImages);
     destroyArtSwapchain(ctx, &ctx->dimmerSwapchain, &ctx->dimmerImages);
+    destroyArtSwapchain(ctx, &ctx->subtitleSwapchain, &ctx->subtitleImages);
     danmakuDestroy(ctx);
     destroyArtSwapchain(ctx, &ctx->pointerSwapchain, &ctx->pointerImages);
     destroyArtSwapchain(ctx, &ctx->barSwapchain, &ctx->barImages);
@@ -942,6 +943,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->localCmdLockReady = 1;
     danmakuInit(ctx);
     atomic_init(&ctx->depthContentPhiBits, 0);
+    atomic_init(&ctx->subtitleContentPhiBits, 0);
+    {
+        float defTop = 0.72f, defBot = 0.96f;
+        uint32_t topBits = 0, botBits = 0;
+        memcpy(&topBits, &defTop, sizeof(topBits));
+        memcpy(&botBits, &defBot, sizeof(botBits));
+        atomic_init(&ctx->subtitleBandTopBits, topBits);
+        atomic_init(&ctx->subtitleBandBotBits, botBits);
+    }
+    ctx->subtitlePosDeg = 2.0f;
+    ctx->subtitleFloatAuto = 1;
+    subtitleDepthReset(&ctx->subtitleDepth);
+    subtitleAvoidanceReset(&ctx->subtitleAvoid);
     ctx->lastScreenFovDeg = 50.0f;
     ctx->localMedia = localMedia ? 1 : 0;
     ctx->stereoSourceFormat = (initialSourceFormat >= STEREO_SRC_AUTO

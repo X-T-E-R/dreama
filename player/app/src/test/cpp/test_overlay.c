@@ -534,6 +534,145 @@ static void testAnchorClockUnderPublishLatencyS1(void) {
     CHECK(minBuggyRate < 0.90);
 }
 
+static void testSubtitleDropLadderHigherPriorityThanDanmaku(void) {
+    // 18-layer frame: 15 OTHER + 1 SUBTITLE + 2 DANMAKU -> drops BOTH DANMAKU first (16 left),
+    // keeping SUBTITLE intact!
+    int frame18[18];
+    for (int i = 0; i < 15; i++) frame18[i] = OVERLAY_SLOT_OTHER;
+    frame18[15] = OVERLAY_SLOT_DANMAKU;
+    frame18[16] = OVERLAY_SLOT_DANMAKU;
+    frame18[17] = OVERLAY_SLOT_SUBTITLE;
+    int keep[24];
+    int kept = overlayApplyLayerBudget(frame18, 18, 32, keep);
+    CHECK(kept == 16);
+    CHECK(keep[15] == 0 && keep[16] == 0); // danmaku dropped before subtitle
+    CHECK(keep[17] == 1);                  // subtitle preserved!
+
+    // 17-layer extreme frame: 16 OTHER + 1 SUBTITLE -> drops SUBTITLE only as last resort to hold <= 16
+    int frame17[17];
+    for (int i = 0; i < 16; i++) frame17[i] = OVERLAY_SLOT_OTHER;
+    frame17[16] = OVERLAY_SLOT_SUBTITLE;
+    kept = overlayApplyLayerBudget(frame17, 17, 32, keep);
+    CHECK(kept == 16);
+    CHECK(keep[16] == 0);
+}
+
+static void testSubtitleDepthTrackerMedianForwardOnlyAndCeilings(void) {
+    SubtitleDepthTracker tr;
+    subtitleDepthReset(&tr);
+
+    // 1. 2D mode: content = 0 -> floatAuto=1,k=0 sits at 0.10 deg (~23 cm in front, §6.10 table);
+    // floatAuto=0,k=0 (贴屏) sits flat on screen (phi = 0, popOut = 0).
+    float phi = -1.0f, pop = -1.0f;
+    float dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 1, 0, 0,
+                                   3.0f, 0, 0.016f, &phi, &pop);
+    CHECK_NEAR(phi, 0.10f, 1e-4f);
+    CHECK_NEAR(dist, 2.77f, 0.02f);
+    CHECK_NEAR(pop, 0.23f, 0.02f);
+
+    subtitleDepthReset(&tr);
+    dist = subtitleDepthStep(&tr, 1, 0, STEREO_SRC_AUTO, 0.40f, 0, 0, 0,
+                             3.0f, 0, 0.016f, &phi, &pop);
+    CHECK_NEAR(phi, 0.0f, 1e-4f);
+    CHECK_NEAR(dist, 3.0f, 1e-4f);
+    CHECK_NEAR(pop, 0.0f, 1e-4f);
+
+    // 2. AI-3D mode cue #1: 3-frame median rejects single-frame 0.80 deg outlier!
+    // Samples: {0.80, 0.20, 0.20} -> median = 0.20 -> + 0.10 safety margin = 0.30 deg
+    subtitleDepthReset(&tr);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.80f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.20f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    dist = subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.20f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK_NEAR(phi, 0.30f, 1e-3f);
+    CHECK_NEAR(dist, 2.40f, 0.03f);
+    CHECK_NEAR(pop, 3.0f - dist, 1e-3f);
+
+    // 3. Forward-only during same cue #1: sudden foreground jump 0.20 -> 0.45 advances immediately;
+    // subsequent retreat 0.45 -> 0.05 stays at 0.55 deg (zero backward bounce!)
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.45f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK_NEAR(phi, 0.55f, 1e-3f);
+    subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.05f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK_NEAR(phi, 0.55f, 1e-3f);
+
+    // 4. New cue #2 resets median & snaps cleanly to shallower 0.10 + 0.10 = 0.20 deg
+    subtitleDepthStep(&tr, 2, 1, STEREO_SRC_AUTO, 0.10f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK_NEAR(phi, 0.20f, 1e-3f);
+
+    // 5. Native SBS/OU mode uses 0.25 deg content depth floor -> 0.35 deg
+    subtitleDepthReset(&tr);
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 0, 0, 3.0f, 0, 0.011f, &phi, &pop);
+    CHECK_NEAR(phi, 0.35f, 1e-3f);
+
+    // 6. User drags Float slider (userFloatChanged=1 starts 200 ms ease, subsequent frames step it!)
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 6, 0, 3.0f, 1, 0.011f, &phi, &pop);
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 6, 0, 3.0f, 0, 0.05f, &phi, &pop);
+    CHECK(phi > 0.36f && phi < 0.64f); // mid-ease
+    subtitleDepthStep(&tr, 3, 1, STEREO_SRC_SBS, 0.0f, 1, 6, 0, 3.0f, 0, 0.25f, &phi, &pop);
+    CHECK_NEAR(phi, 0.65f, 1e-3f);     // settled at target
+
+    // 7. Comfort ceilings hold across 2 m / 3 m / 5 m even under extreme disparity + Float +6
+    float distances[3] = { 2.0f, 3.0f, 5.0f };
+    for (int i = 0; i < 3; i++) {
+        subtitleDepthReset(&tr);
+        dist = subtitleDepthStep(&tr, 10 + i, 1, STEREO_SRC_AUTO, 0.95f, 1, 6, 0,
+                                 distances[i], 0, 0.011f, &phi, &pop);
+        CHECK(phi <= 1.0f + 1e-4f);
+        CHECK(phi <= overlayMaxPhiAtDistDeg(distances[i]) + 1e-4f);
+        CHECK(dist >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
+        CHECK(pop >= 0.0f && pop <= distances[i] - OVERLAY_MIN_EYE_DIST_M + 1e-3f);
+    }
+}
+
+static void testSubtitlePlacementAndPinnedPaletteAvoidance(void) {
+    SubtitleAvoidanceState av;
+    subtitleAvoidanceReset(&av);
+
+    // 1. Standard placement: screen vertical span [-14, +14] (vFov=28, centerElev=0),
+    // userPosDeg = 2.0 deg -> baseBotElev = -14 + 2 = -12 deg (> -16 deg floor), effPos = 2.0 deg
+    float vTop = 0.0f, vBot = 0.0f, effPos = 0.0f;
+    overlayStepSubtitlePlacement(&av, 50.0f, 28.0f, 0.0f, 2.0f, 4.0f,
+                                 0, 0.0f, 0.0f, 0, 0.016f, &vTop, &vBot, &effPos);
+    CHECK_NEAR(effPos, 2.0f, 1e-3f);
+    CHECK(av.avoiding == 0);
+
+    // 2. Eye-level lower floor clamp (-16 deg): giant screen bottom at -28 deg (vFov=56, center=0)
+    // -> natural baseBotElev = -28 + 2 = -26 deg -> clamped UP to -16 deg (effPos = 12.0 deg)!
+    subtitleAvoidanceReset(&av);
+    overlayStepSubtitlePlacement(&av, 80.0f, 56.0f, 0.0f, 2.0f, 4.0f,
+                                 0, 0.0f, 0.0f, 0, 0.016f, &vTop, &vBot, &effPos);
+    CHECK_NEAR(effPos, 12.0f, 1e-3f);
+
+    // 3. Hand-mounted palette (occluderActive = 0) NEVER pushes subtitle up
+    subtitleAvoidanceReset(&av);
+    overlayStepSubtitlePlacement(&av, 50.0f, 28.0f, 0.0f, 2.0f, 4.0f,
+                                 0, -5.0f, -15.0f, 1, 0.016f, &vTop, &vBot, &effPos);
+    CHECK_NEAR(effPos, 2.0f, 1e-3f);
+    CHECK(av.avoiding == 0);
+
+    // 4. Pinned palette overlaps natural band [-12, -8] with occluder [-15, -7] and horiz overlap=1:
+    // target bottom = -7 + 1.0 (margin) = -6 deg (lift = +6 deg -> effPos = 8.0 deg); eases over 200 ms!
+    overlayStepSubtitlePlacement(&av, 50.0f, 28.0f, 0.0f, 2.0f, 4.0f,
+                                 1, -7.0f, -15.0f, 1, 0.05f, &vTop, &vBot, &effPos);
+    CHECK(av.avoiding == 1);
+    CHECK(effPos > 2.1f && effPos < 7.9f); // mid-ease
+    overlayStepSubtitlePlacement(&av, 50.0f, 28.0f, 0.0f, 2.0f, 4.0f,
+                                 1, -7.0f, -15.0f, 1, 0.25f, &vTop, &vBot, &effPos);
+    CHECK_NEAR(effPos, 8.0f, 1e-3f);       // settled at -6 deg (-14 + 8 = -6)
+
+    // 5. Hysteresis (1.0 deg): moving occluder top down to -12.5 deg (0.5 deg below baseBotElev -12.0,
+    // inside 1.0 deg hysteresis band) keeps avoiding without flapping!
+    overlayStepSubtitlePlacement(&av, 50.0f, 28.0f, 0.0f, 2.0f, 4.0f,
+                                 1, -12.5f, -20.0f, 1, 0.016f, &vTop, &vBot, &effPos);
+    CHECK(av.avoiding == 1);
+
+    // 6. Moving occluder top down to -13.5 deg (> 1.0 deg clear below baseBotElev -12.0 deg)
+    // releases avoidance and eases cleanly back to natural effPos = 2.0 deg!
+    overlayStepSubtitlePlacement(&av, 50.0f, 28.0f, 0.0f, 2.0f, 4.0f,
+                                 1, -13.5f, -20.0f, 1, 0.25f, &vTop, &vBot, &effPos);
+    CHECK(av.avoiding == 0);
+    CHECK_NEAR(effPos, 2.0f, 1e-3f);
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -544,5 +683,8 @@ int main(void) {
     testRealProductionLayerBudgetAndDropLadder();
     testDanmakuPipelineUploadBeforeSnapshotAndGenGating();
     testAnchorClockUnderPublishLatencyS1();
+    testSubtitleDropLadderHigherPriorityThanDanmaku();
+    testSubtitleDepthTrackerMedianForwardOnlyAndCeilings();
+    testSubtitlePlacementAndPinnedPaletteAvoidance();
     return checksDone("xr_overlay");
 }

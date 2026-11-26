@@ -1,0 +1,492 @@
+package com.limelight.local.subtitle
+
+import android.graphics.Bitmap
+import kotlin.math.max
+
+/**
+ * Abstract playback-state sink driven by [LocalSubtitlePlaybackBridge] and implemented by
+ * [SubtitleSessionManager] (or a deterministic fake in JVM integration tests).
+ */
+interface SubtitlePlaybackSink {
+    fun onNewItemLoading()
+    fun onPluginRefreshStarted()
+    fun onPlayerReady(resolvedStartMs: Long, actuallyPlaying: Boolean, playbackSpeed: Float)
+    fun onPlaybackUpdate(mediaTimeMs: Long, actuallyPlaying: Boolean, buffering: Boolean, playbackSpeed: Float)
+    fun onUserSeek(targetMs: Long)
+    fun onScrubbing(scrubbing: Boolean)
+}
+
+/**
+ * Pure-Kotlin ExoPlayer -> Subtitle wiring bridge mirroring [com.limelight.local.danmaku.LocalDanmakuPlaybackBridge]:
+ * - Suppresses `position = 0` ticks BEFORE `STATE_READY` and during plugin URL refresh so
+ *   0:00 subtitles never flash before resuming at e.g. 40:30.
+ * - Freezes media-clock extrapolation immediately during `STATE_BUFFERING` even when
+ *   `playWhenReady == true` so active subtitles stay cleanly on screen without drifting ahead.
+ * - Propagates pause, playback speed (0.5x–2.0x), seek, scrubbing, episode switch, and refresh.
+ */
+class LocalSubtitlePlaybackBridge(
+    private val sink: SubtitlePlaybackSink,
+) {
+    private var ready: Boolean = false
+    private var refreshInFlight: Boolean = false
+    private var scrubbing: Boolean = false
+
+    fun onNewItemLoading() {
+        ready = false
+        refreshInFlight = false
+        scrubbing = false
+        sink.onNewItemLoading()
+    }
+
+    fun onPluginRefreshStarted() {
+        ready = false
+        refreshInFlight = true
+        sink.onPluginRefreshStarted()
+    }
+
+    fun onPlayerReady(resolvedStartMs: Long, actuallyPlaying: Boolean, playbackSpeed: Float) {
+        ready = true
+        refreshInFlight = false
+        sink.onPlayerReady(resolvedStartMs.coerceAtLeast(0L), actuallyPlaying, playbackSpeed)
+    }
+
+    fun onPlaybackUpdate(
+        positionMs: Long,
+        playbackState: Int,
+        playWhenReady: Boolean,
+        errored: Boolean,
+        playbackSpeed: Float,
+    ) {
+        if (!ready || refreshInFlight) return
+        val isReady = playbackState == PLAYBACK_STATE_READY
+        val isBuffering = playbackState == PLAYBACK_STATE_BUFFERING
+        val actuallyPlaying = isReady && playWhenReady && !errored && !scrubbing
+        sink.onPlaybackUpdate(
+            mediaTimeMs = positionMs.coerceAtLeast(0L),
+            actuallyPlaying = actuallyPlaying,
+            buffering = isBuffering,
+            playbackSpeed = playbackSpeed,
+        )
+    }
+
+    fun onUserSeek(targetMs: Long) {
+        if (!ready) return
+        sink.onUserSeek(targetMs.coerceAtLeast(0L))
+    }
+
+    fun onScrubStart() {
+        scrubbing = true
+        sink.onScrubbing(true)
+    }
+
+    fun onScrubEnd(commitTargetMs: Long?) {
+        scrubbing = false
+        sink.onScrubbing(false)
+        if (commitTargetMs != null && ready) {
+            sink.onUserSeek(commitTargetMs.coerceAtLeast(0L))
+        }
+    }
+
+    companion object {
+        const val PLAYBACK_STATE_IDLE = 1
+        const val PLAYBACK_STATE_BUFFERING = 2
+        const val PLAYBACK_STATE_READY = 3
+        const val PLAYBACK_STATE_ENDED = 4
+    }
+}
+
+/** Active mode of the subtitle rendering controller. */
+enum class SubtitleActiveMode {
+    OFF,
+    EMBEDDED,
+    EXTERNAL_LOADING,
+    EXTERNAL_READY,
+    EXTERNAL_FAILED,
+    UNSUPPORTED,
+}
+
+/** Pure output produced by [SubtitleTimelineController.evaluate] telling the worker what to upload. */
+data class SubtitleRenderCommand(
+    val visible: Boolean,
+    val cueId: Int,
+    val needsTextureUpload: Boolean,
+    val lines: List<StyledSubtitleLine>,
+    val bitmap: Bitmap?,
+    val isBitmap: Boolean,
+    val bitmapSizeFraction: Float,
+    val settings: SubtitleSettings,
+    val animateDepth: Boolean,
+    val stateChanged: Boolean,
+)
+
+/**
+ * Pure-Kotlin deterministic subtitle timeline & track state machine (100% JVM-testable).
+ *
+ * Guarantees:
+ * - External subtitles query `SubtitleTimelineIndex` using media clock minus `settings.offsetMs`
+ *   (full `-10 s .. +10 s` offset support) and interpolate cleanly between 200 ms player ticks at
+ *   any playback speed while freezing immediately on pause, buffering, or stream refresh.
+ * - Embedded subtitles render immediately from `onCues` (or delayed by `+offsetMs` when offset > 0).
+ * - External load failures isolate strictly to that track (`EXTERNAL_FAILED`) with zero impact on
+ *   video playback and support instant Retry or switching to another track.
+ * - Emits `needsTextureUpload = true` ONLY when cue content or visual style changes (never per-frame).
+ */
+class SubtitleTimelineController(
+    private val wallClockMs: () -> Long,
+) {
+    private data class DelayedEmbeddedCue(
+        val deliverAtMediaMs: Long,
+        val snapshot: EmbeddedCueSnapshot,
+    )
+
+    var settings: SubtitleSettings = SubtitleSettings()
+        private set
+    var screenFovDeg: Float = 50.0f
+        private set
+
+    var mode: SubtitleActiveMode = SubtitleActiveMode.OFF
+        private set
+    var activeTrackId: String? = null
+        private set
+    var loadGeneration: Long = 0L
+        private set
+
+    private var externalIndex: SubtitleTimelineIndex? = null
+    private var embeddedActive: EmbeddedCueSnapshot = EmbeddedCueSnapshot()
+    private val delayedEmbedded = ArrayDeque<DelayedEmbeddedCue>()
+
+    // Media clock anchor (freezes on pause / buffering / refresh / !ready / scrubbing)
+    private var anchorMediaMs: Long = 0L
+    private var anchorWallMs: Long = wallClockMs()
+    private var playbackSpeed: Float = 1.0f
+    private var clockRunning: Boolean = false
+    private var ready: Boolean = false
+    private var scrubbing: Boolean = false
+
+    // Render deduplication state
+    private var currentCueId: Int = 0
+    private var lastContentKey: Long = 0L
+    private var lastVisualStyleKey: Long = 0L
+    private var lastVisible: Boolean = false
+    private var pendingDepthAnim: Boolean = false
+    private var stateDirty: Boolean = true
+    private var forceRedraw: Boolean = false
+
+    val isExternalTrackFailed: Boolean
+        get() = mode == SubtitleActiveMode.EXTERNAL_FAILED
+
+    val needsPeriodicTick: Boolean
+        get() = ready && !scrubbing && clockRunning && (
+            mode == SubtitleActiveMode.EXTERNAL_READY || delayedEmbedded.isNotEmpty()
+        )
+
+    fun currentMediaTimeMs(): Long {
+        if (!clockRunning || !ready || scrubbing) {
+            return anchorMediaMs
+        }
+        val elapsedWall = (wallClockMs() - anchorWallMs).coerceIn(0L, MAX_EXTRAPOLATE_MS)
+        return anchorMediaMs + (elapsedWall * playbackSpeed).toLong()
+    }
+
+    fun updateSettings(next: SubtitleSettings) {
+        val prev = this.settings
+        if (next == prev) return
+        this.settings = next
+        stateDirty = true
+
+        val visualChanged = next.sizeTier != prev.sizeTier
+            || next.bitmapScalePct != prev.bitmapScalePct
+            || next.background != prev.background
+        if (visualChanged) {
+            forceRedraw = true
+        }
+        val depthChanged = next.floatAuto != prev.floatAuto
+            || next.floatAutoOffsetSteps != prev.floatAutoOffsetSteps
+            || next.floatFixedSteps != prev.floatFixedSteps
+        if (depthChanged) {
+            pendingDepthAnim = true
+        }
+        if (next.offsetMs != prev.offsetMs && mode == SubtitleActiveMode.EMBEDDED) {
+            // If offset dropped back to <= 0, flush delayed queue immediately
+            if (next.offsetMs <= 0L && delayedEmbedded.isNotEmpty()) {
+                embeddedActive = delayedEmbedded.last().snapshot
+                delayedEmbedded.clear()
+            }
+        }
+    }
+
+    fun updateScreenFovDeg(fovDeg: Float) {
+        val clamped = fovDeg.coerceIn(30.0f, 90.0f)
+        if (kotlin.math.abs(clamped - screenFovDeg) >= 0.5f) {
+            screenFovDeg = clamped
+            forceRedraw = true
+        }
+    }
+
+    fun selectOff() {
+        loadGeneration++
+        mode = SubtitleActiveMode.OFF
+        activeTrackId = null
+        externalIndex = null
+        embeddedActive = EmbeddedCueSnapshot()
+        delayedEmbedded.clear()
+        stateDirty = true
+    }
+
+    fun selectUnsupported(trackId: String) {
+        loadGeneration++
+        mode = SubtitleActiveMode.UNSUPPORTED
+        activeTrackId = trackId
+        externalIndex = null
+        embeddedActive = EmbeddedCueSnapshot()
+        delayedEmbedded.clear()
+        stateDirty = true
+    }
+
+    fun selectEmbedded(trackId: String) {
+        loadGeneration++
+        val trackChanged = activeTrackId != trackId || mode != SubtitleActiveMode.EMBEDDED
+        mode = SubtitleActiveMode.EMBEDDED
+        activeTrackId = trackId
+        externalIndex = null
+        if (trackChanged) {
+            embeddedActive = EmbeddedCueSnapshot()
+            delayedEmbedded.clear()
+            forceRedraw = true
+        }
+        stateDirty = true
+    }
+
+    /** Begins loading an external track; returns the generation token to guard async callbacks. */
+    fun beginExternalLoad(trackId: String): Long {
+        val gen = ++loadGeneration
+        mode = SubtitleActiveMode.EXTERNAL_LOADING
+        activeTrackId = trackId
+        externalIndex = null
+        embeddedActive = EmbeddedCueSnapshot()
+        delayedEmbedded.clear()
+        stateDirty = true
+        return gen
+    }
+
+    /** Completes an external track load if [gen] matches the current generation; discards stale results. */
+    fun onExternalLoadSucceeded(gen: Long, trackId: String, cues: List<SubtitleCue>): Boolean {
+        if (gen != loadGeneration || activeTrackId != trackId) return false
+        externalIndex = SubtitleTimelineIndex(cues)
+        mode = SubtitleActiveMode.EXTERNAL_READY
+        forceRedraw = true
+        stateDirty = true
+        return true
+    }
+
+    /** Marks the active external track failed without affecting video playback or other tracks. */
+    fun onExternalLoadFailed(gen: Long, trackId: String): Boolean {
+        if (gen != loadGeneration || activeTrackId != trackId) return false
+        externalIndex = null
+        mode = SubtitleActiveMode.EXTERNAL_FAILED
+        stateDirty = true
+        return true
+    }
+
+    fun onEmbeddedCues(snapshot: EmbeddedCueSnapshot) {
+        if (mode != SubtitleActiveMode.EMBEDDED) return
+        val delayMs = settings.offsetMs
+        if (delayMs > 0L && ready) {
+            val deliverAt = currentMediaTimeMs() + delayMs
+            delayedEmbedded.addLast(DelayedEmbeddedCue(deliverAt, snapshot))
+            while (delayedEmbedded.size > MAX_DELAYED_EMBEDDED) {
+                delayedEmbedded.removeFirst()
+            }
+        } else {
+            delayedEmbedded.clear()
+            embeddedActive = snapshot
+        }
+        stateDirty = true
+    }
+
+    fun onNewItemLoading() {
+        loadGeneration++
+        ready = false
+        clockRunning = false
+        scrubbing = false
+        anchorMediaMs = 0L
+        anchorWallMs = wallClockMs()
+        mode = SubtitleActiveMode.OFF
+        activeTrackId = null
+        externalIndex = null
+        embeddedActive = EmbeddedCueSnapshot()
+        delayedEmbedded.clear()
+        lastVisible = false
+        lastContentKey = 0L
+        stateDirty = true
+    }
+
+    /** Preserves active external track & parsed cues across stream URL refresh while pausing output. */
+    fun onPluginRefreshStarted() {
+        ready = false
+        clockRunning = false
+        embeddedActive = EmbeddedCueSnapshot()
+        delayedEmbedded.clear()
+        stateDirty = true
+    }
+
+    fun onPlayerReady(resolvedStartMs: Long, actuallyPlaying: Boolean, speed: Float) {
+        ready = true
+        anchorMediaMs = resolvedStartMs.coerceAtLeast(0L)
+        anchorWallMs = wallClockMs()
+        playbackSpeed = if (speed.isFinite()) speed.coerceIn(0.25f, 4.0f) else 1.0f
+        clockRunning = actuallyPlaying && !scrubbing
+        delayedEmbedded.clear()
+        stateDirty = true
+    }
+
+    fun onPlaybackUpdate(mediaTimeMs: Long, actuallyPlaying: Boolean, buffering: Boolean, speed: Float) {
+        if (!ready) return
+        anchorMediaMs = mediaTimeMs.coerceAtLeast(0L)
+        anchorWallMs = wallClockMs()
+        playbackSpeed = if (speed.isFinite()) speed.coerceIn(0.25f, 4.0f) else 1.0f
+        clockRunning = actuallyPlaying && !buffering && !scrubbing
+    }
+
+    fun onUserSeek(targetMs: Long) {
+        anchorMediaMs = targetMs.coerceAtLeast(0L)
+        anchorWallMs = wallClockMs()
+        delayedEmbedded.clear()
+        if (mode == SubtitleActiveMode.EMBEDDED) {
+            embeddedActive = EmbeddedCueSnapshot()
+        }
+        stateDirty = true
+    }
+
+    fun onScrubbing(isScrubbing: Boolean) {
+        if (scrubbing == isScrubbing) return
+        scrubbing = isScrubbing
+        if (isScrubbing) {
+            clockRunning = false
+            delayedEmbedded.clear()
+        }
+        stateDirty = true
+    }
+
+    /** Evaluates current subtitle state and returns a render command (zero-upload if unchanged). */
+    fun evaluate(forceUpload: Boolean = false): SubtitleRenderCommand {
+        val nowMedia = currentMediaTimeMs()
+
+        // Drain any due delayed embedded cues
+        if (mode == SubtitleActiveMode.EMBEDDED && delayedEmbedded.isNotEmpty()) {
+            while (delayedEmbedded.isNotEmpty() && delayedEmbedded.first().deliverAtMediaMs <= nowMedia) {
+                embeddedActive = delayedEmbedded.removeFirst().snapshot
+            }
+        }
+
+        val lines: List<StyledSubtitleLine>
+        val bmp: Bitmap?
+        val bmpSizeFrac: Float
+        if (!ready || scrubbing) {
+            lines = emptyList()
+            bmp = null
+            bmpSizeFrac = 0f
+        } else {
+            when (mode) {
+                SubtitleActiveMode.EXTERNAL_READY -> {
+                    val idx = externalIndex
+                    val queryMs = nowMedia - settings.offsetMs
+                    lines = if (idx != null && queryMs >= 0L) idx.combinedLinesAt(queryMs) else emptyList()
+                    bmp = null
+                    bmpSizeFrac = 0f
+                }
+                SubtitleActiveMode.EMBEDDED -> {
+                    lines = embeddedActive.lines
+                    bmp = embeddedActive.bitmap
+                    bmpSizeFrac = embeddedActive.bitmapSizeFraction
+                }
+                else -> {
+                    lines = emptyList()
+                    bmp = null
+                    bmpSizeFrac = 0f
+                }
+            }
+        }
+
+        val visible = lines.isNotEmpty() || bmp != null
+        val contentKey = if (visible) computeContentKey(lines, bmp) else 0L
+        val styleKey = computeVisualStyleKey()
+
+        var needsUpload = false
+        if (visible) {
+            if (contentKey != lastContentKey) {
+                currentCueId = max(1, currentCueId + 1)
+                lastContentKey = contentKey
+                lastVisualStyleKey = styleKey
+                needsUpload = true
+            } else if (styleKey != lastVisualStyleKey || forceRedraw || forceUpload || !lastVisible) {
+                lastVisualStyleKey = styleKey
+                needsUpload = true
+            }
+        } else if (lastVisible) {
+            lastContentKey = 0L
+        }
+
+        val visChanged = visible != lastVisible
+        lastVisible = visible
+        val anim = pendingDepthAnim
+        val changed = stateDirty || visChanged || needsUpload || anim || forceUpload
+        stateDirty = false
+        pendingDepthAnim = false
+        forceRedraw = false
+
+        return SubtitleRenderCommand(
+            visible = visible,
+            cueId = if (visible) currentCueId else 0,
+            needsTextureUpload = needsUpload,
+            lines = lines,
+            bitmap = bmp,
+            isBitmap = bmp != null,
+            bitmapSizeFraction = bmpSizeFrac,
+            settings = settings,
+            animateDepth = anim,
+            stateChanged = changed,
+        )
+    }
+
+    private fun computeContentKey(lines: List<StyledSubtitleLine>, bmp: Bitmap?): Long {
+        var h = -3750763034362895579L
+        fun mix(v: Long) {
+            h = (h xor v) * 1099511628211L
+        }
+        if (bmp != null) {
+            mix(0xB17A4FL)
+            mix(System.identityHashCode(bmp).toLong())
+            mix(bmp.width.toLong())
+            mix(bmp.height.toLong())
+        }
+        mix(lines.size.toLong())
+        for (line in lines) {
+            mix(line.spans.size.toLong())
+            for (sp in line.spans) {
+                mix(sp.text.hashCode().toLong())
+                mix(if (sp.bold) 1L else 0L)
+                mix(if (sp.italic) 2L else 0L)
+                mix((sp.colorRgb ?: -1).toLong())
+            }
+        }
+        return if (h == 0L) 1L else h
+    }
+
+    private fun computeVisualStyleKey(): Long {
+        var h = 1469598103934665603L
+        fun mix(v: Long) {
+            h = (h xor v) * 1099511628211L
+        }
+        mix(settings.sizeTier.ordinal.toLong())
+        mix(settings.bitmapScalePct.toLong())
+        mix(settings.background.ordinal.toLong())
+        mix((screenFovDeg * 10f).toLong())
+        return h
+    }
+
+    companion object {
+        private const val MAX_EXTRAPOLATE_MS = 1_500L
+        private const val MAX_DELAYED_EMBEDDED = 32
+    }
+}

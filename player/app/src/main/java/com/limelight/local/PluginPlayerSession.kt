@@ -29,6 +29,7 @@ import com.limelight.local.plugin.PluginPlayback
 import com.limelight.local.plugin.ProgressEvent
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.StringLookup
+import com.limelight.local.subtitle.ExternalSubtitleSpec
 import com.limelight.local.wall.PluginHost
 import com.limelight.local.wall.SourceErrorDispatcher
 import kotlinx.coroutines.CancellationException
@@ -152,6 +153,7 @@ data class LoadedPluginMedia(
     val selectedQualityId: String?,
     val sessionId: String?,
     val sourceName: String,
+    val externalSubtitles: List<ExternalSubtitleSpec> = emptyList(),
 )
 
 /** Localized Chinese error text shown inside [LocalPlayerXR] / [TransportBar]. */
@@ -269,7 +271,8 @@ class PluginPlayerSession(
             resumePositionMs = resumePositionMs,
             fallbackDurationMs = fallbackDurationMs,
         )
-        val exoMediaSource = ctrl.createMediaSource(session)
+        val exoMediaSource = ctrl.createMediaSource(session, includeSidecarSubtitles = false)
+        val externalSubs = ctrl.buildExternalSubtitleSpecs(session)
 
         this.activeSource = pluginSource
         this.controller = ctrl
@@ -299,6 +302,7 @@ class PluginPlayerSession(
             selectedQualityId = session.selectedQualityId,
             sessionId = session.info.sessionId,
             sourceName = pluginSource.source.name,
+            externalSubtitles = externalSubs,
         )
     }
 
@@ -394,7 +398,8 @@ class PluginPlayerSession(
             proactiveRefreshExhausted.set(true)
         }
 
-        val exoMediaSource = ctrl.createMediaSource(refreshed)
+        val exoMediaSource = ctrl.createMediaSource(refreshed, includeSidecarSubtitles = false)
+        val externalSubs = ctrl.buildExternalSubtitleSpecs(refreshed)
         activeSessionId = refreshed.info.sessionId
         fallbackDurationMs = refreshed.info.durationMs ?: fallbackDurationMs
         return LoadedPluginMedia(
@@ -407,6 +412,7 @@ class PluginPlayerSession(
             selectedQualityId = refreshed.selectedQualityId,
             sessionId = refreshed.info.sessionId,
             sourceName = src.source.name,
+            externalSubtitles = externalSubs,
         )
     }
 

@@ -239,12 +239,61 @@ typedef enum {
     OVERLAY_SLOT_COG_HOVER = 3,
     OVERLAY_SLOT_COG_BUTTON = 4,
     OVERLAY_SLOT_COG_CLOCK = 5,
-    OVERLAY_SLOT_DANMAKU = 6
+    OVERLAY_SLOT_DANMAKU = 6,
+    OVERLAY_SLOT_SUBTITLE = 7
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).
 // Writes keepOut[i] = 1 (keep) or 0 (drop) for i in [0, count) and returns kept layer count.
-// Drop priority order: toast -> models -> cogHover -> cogButton -> cogClock -> danmaku.
+// Drop priority order: toast -> models -> cogHover -> cogButton -> cogClock -> danmaku -> subtitle
+// (subtitle sits at strictly higher priority than danmaku per G3 / §6.5).
 int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut);
+
+// ============================================================================
+// Pure-C G3 static subtitle stereoscopic depth tracker (3-frame median +
+// forward-only per cue + 200 ms float-drag ease) and pinned-palette avoidance
+// (+1 deg clearance, 1 deg hysteresis, 200 ms ease, -16 deg eye-level floor).
+// ============================================================================
+
+typedef struct {
+    int initialized;
+    uint32_t lastCueId;
+    int sampleCount;        // 0..3 samples collected at the start of a cue
+    float samples[3];
+    float latchedContentPhiDeg;
+    float currentFarPhiDeg;
+    float animFromPhiDeg;
+    float animToPhiDeg;
+    int animActive;
+    float animElapsedS;
+} SubtitleDepthTracker;
+
+void subtitleDepthReset(SubtitleDepthTracker* t);
+float subtitleDepthStep(SubtitleDepthTracker* t, uint32_t cueId,
+                        int stereoActive, int stereoSourceFormat,
+                        float measuredSubPhiDeg,
+                        int floatAuto, int floatAutoOffsetSteps, int floatFixedSteps,
+                        float screenDistM, int userFloatChanged, float dtSec,
+                        float* outFarPhiDeg, float* outPopOutM);
+
+typedef struct {
+    int avoiding;
+    float currentLiftDeg;
+    float animFromDeg;
+    float animToDeg;
+    int animActive;
+    float animElapsedS;
+} SubtitleAvoidanceState;
+
+void subtitleAvoidanceReset(SubtitleAvoidanceState* s);
+void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
+                                  float screenFovDeg, float screenVFovDeg,
+                                  float screenCenterElevDeg,
+                                  float userPosDeg, float boxHeightDeg,
+                                  int occluderActive, float occluderTopElevDeg,
+                                  float occluderBotElevDeg, int occluderHorizOverlap,
+                                  float dtSec,
+                                  float* outVTopFrac, float* outVBotFrac,
+                                  float* outEffectivePosDeg);
 
 #endif

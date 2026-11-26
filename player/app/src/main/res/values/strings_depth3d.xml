@@ -763,4 +763,33 @@
     <string name="settings_danmaku_curve_custom_sub">按 5%% 步进调整；曲面屏前会自动前移保持边缘安全距离</string>
     <string name="settings_sub_size_title">字幕字号</string>
     <string name="settings_sub_size_sub">文本字幕默认大小，可在看片调色板里随时调整</string>
+
+    <!-- G3: VR Subtitle Rendering (Palette Page 2, failure/unsupported, 2D Settings §3.8) -->
+    <string name="vr_palette_sub_more">更多：背景 · 偏移 · 深度</string>
+    <string name="vr_palette_row_sub_bg">背景</string>
+    <string name="vr_palette_row_sub_offset">偏移</string>
+    <string name="vr_palette_row_sub_depth">深度</string>
+    <string name="vr_palette_sub_bg_none">无底</string>
+    <string name="vr_palette_sub_bg_semi">半透明底</string>
+    <string name="vr_palette_sub_bg_bitmap_disabled">图形字幕自带样式</string>
+    <string name="vr_palette_sub_failed_title">字幕没加载出来</string>
+    <string name="vr_palette_sub_unsupported_reason">暂不支持该图形字幕</string>
+    <string name="vr_track_unsupported_suffix">不支持</string>
+
+    <string name="settings_sub_lang_title">默认字幕语言</string>
+    <string name="settings_sub_lang_sub">视频有多条字幕轨时优先选用的语言</string>
+    <string name="settings_sub_lang_system">跟随系统</string>
+    <string name="settings_sub_lang_zh_hans">简中</string>
+    <string name="settings_sub_lang_zh_hant">繁中</string>
+    <string name="settings_sub_lang_en">英语</string>
+    <string name="settings_sub_lang_ja">日语</string>
+    <string name="settings_sub_lang_off">关闭</string>
+    <string name="settings_sub_pos_title">字幕位置</string>
+    <string name="settings_sub_pos_sub">距离画面底边的视角高度，可随时在调色板里微调</string>
+    <string name="settings_sub_bg_title">字幕背景</string>
+    <string name="settings_sub_bg_sub">默认描边无底不挡画面；也可开启半透明底增强可读性</string>
+    <string name="settings_sub_curve_title">字幕曲度</string>
+    <string name="settings_sub_curve_sub">默认跟随屏幕曲度；也可设为平面或自定义更平缓的曲度</string>
+    <string name="settings_sub_curve_custom_title">字幕自定义曲度</string>
+    <string name="settings_sub_curve_custom_sub">按 5%% 步进调整；曲面屏前会自动前移保持边缘安全距离</string>
 </resources>

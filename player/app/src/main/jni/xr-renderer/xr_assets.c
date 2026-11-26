@@ -569,6 +569,8 @@ void freeArtSheets(XrCtx* ctx) {
     ctx->readoutFlipBuf = NULL;
     free(ctx->paletteFlipBuf);
     ctx->paletteFlipBuf = NULL;
+    free(ctx->subtitleFlipBuf);
+    ctx->subtitleFlipBuf = NULL;
 }
 
 // The thumbnail grid and the button that opens it, both drawn as Bitmaps in
@@ -1127,6 +1129,78 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadPalette(JNIEnv* env, job
                   ctx->paletteFlipBuf, PALETTE_TEX_W, PALETTE_TEX_H)) {
         ctx->paletteArtReady = 1;
     }
+}
+
+// depth3d G3: uploads the 1440x400 single-layer static subtitle sheet on the render thread.
+// Lazily allocates subtitleSwapchain strictly for localMedia on first actual subtitle display
+// (PC streaming and videos without subtitles allocate 0 bytes). Latches failure without retry spam.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadSubtitle(JNIEnv* env, jobject thiz,
+                                                                 jlong handle, jobject sheet,
+                                                                 jint cueId) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localMedia || sheet == NULL || ctx->subtitleSwapchainFailed) {
+        return;
+    }
+    const unsigned char* px = (*env)->GetDirectBufferAddress(env, sheet);
+    if (!artBufferFits(env, sheet, px, SUBTITLE_TEX_W, SUBTITLE_TEX_H)) {
+        return;
+    }
+    if (ctx->subtitleSwapchain == XR_NULL_HANDLE) {
+        if (!createArtSwapchain(ctx, SUBTITLE_TEX_W, SUBTITLE_TEX_H,
+                                "create subtitle swapchain",
+                                &ctx->subtitleSwapchain, &ctx->subtitleImages,
+                                &ctx->subtitleImageCount)) {
+            LOGW("depth3d: subtitle swapchain creation failed; latching unavailable for session");
+            ctx->subtitleSwapchainFailed = 1;
+            return;
+        }
+    }
+    size_t stride = (size_t)SUBTITLE_TEX_W * 4;
+    if (ctx->subtitleFlipBuf == NULL) {
+        ctx->subtitleFlipBuf = malloc(stride * SUBTITLE_TEX_H);
+        if (ctx->subtitleFlipBuf == NULL) {
+            LOGE("depth3d: no memory for subtitle flip buffer");
+            ctx->subtitleSwapchainFailed = 1;
+            return;
+        }
+    }
+    for (int y = 0; y < SUBTITLE_TEX_H; y++) {
+        memcpy(ctx->subtitleFlipBuf + stride * y,
+               px + stride * (SUBTITLE_TEX_H - 1 - y), stride);
+    }
+    if (uploadArt(ctx, ctx->subtitleSwapchain, ctx->subtitleImages,
+                  ctx->subtitleFlipBuf, SUBTITLE_TEX_W, SUBTITLE_TEX_H)) {
+        ctx->subtitleArtReady = (int)cueId;
+    }
+}
+
+// depth3d G3: updates subtitle visibility, cue id, position, curvature, and shared float depth
+// settings from any worker thread without blocking the XR render loop.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetSubtitleState(
+        JNIEnv* env, jobject thiz, jlong handle, jboolean visible, jint cueId,
+        jfloat posDeg, jint curveMode, jfloat customCurvePct,
+        jboolean floatAuto, jint floatAutoOffset, jint floatFixedSteps,
+        jboolean animateDepth) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localMedia || !ctx->localCmdLockReady) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasSubtitleState = 1;
+    ctx->localPending.subtitleVisible = visible ? 1 : 0;
+    ctx->localPending.subtitleCueId = cueId > 0 ? (uint32_t)cueId : 0u;
+    ctx->localPending.subtitlePosDeg = posDeg;
+    ctx->localPending.subtitleCurveMode = curveMode;
+    ctx->localPending.subtitleCustomCurvePct = customCurvePct;
+    ctx->localPending.subtitleFloatAuto = floatAuto ? 1 : 0;
+    ctx->localPending.subtitleFloatAutoOffset = floatAutoOffset;
+    ctx->localPending.subtitleFloatFixedSteps = floatFixedSteps;
+    if (animateDepth) {
+        ctx->localPending.subtitleAnimateDepth = 1;
+    }
+    pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
 JNIEXPORT void JNICALL

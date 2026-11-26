@@ -636,11 +636,21 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                                  int floatFixedSteps, float layerSpreadDeg,
                                                  boolean animateDepth,
                                                  float[] instances, int count);
+    // depth3d G3: single-layer static subtitle surface (1440x400 RGBA8) & placement state
+    private native void nativeUploadSubtitle(long ctx, ByteBuffer sheet, int cueId);
+    private native void nativeSetSubtitleState(long ctx, boolean visible, int cueId,
+                                               float posDeg, int curveMode, float customCurvePct,
+                                               boolean floatAuto, int floatAutoOffset,
+                                               int floatFixedSteps, boolean animateDepth);
 
     private final TransportBufferQueue transportQueue =
             new TransportBufferQueue(TRANSPORT_WIDTH * TRANSPORT_HEIGHT * 4);
     private final TransportBufferQueue paletteQueue =
             new TransportBufferQueue(PALETTE_TEX_W * PALETTE_TEX_H * 4);
+    private final TransportBufferQueue subtitleQueue =
+            new TransportBufferQueue(SUBTITLE_TEX_W * SUBTITLE_TEX_H * 4);
+    private final java.util.concurrent.atomic.AtomicInteger pendingSubtitleCueId =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private final Object localEnvLock = new Object();
     private int pendingLocalEnvCell = -1;
     private boolean pendingLocalEnvDim;
@@ -692,6 +702,26 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
     public boolean postPalette(ByteBuffer pixels) {
         return paletteQueue.post(pixels);
+    }
+
+    /** Posts a rasterized 1440x400 RGBA8 subtitle frame lock-free from the subtitle worker thread. */
+    public boolean postSubtitle(ByteBuffer pixels, int cueId) {
+        pendingSubtitleCueId.set(cueId);
+        return subtitleQueue.post(pixels);
+    }
+
+    /** Updates subtitle visibility, position, curvature, and shared float depth without blocking render. */
+    public void setSubtitleState(boolean visible, int cueId, float posDeg,
+                                 int curveMode, float customCurvePct,
+                                 boolean floatAuto, int floatAutoOffset,
+                                 int floatFixedSteps, boolean animateDepth) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetSubtitleState(nativeCtx, visible, cueId, posDeg,
+                        curveMode, customCurvePct, floatAuto, floatAutoOffset,
+                        floatFixedSteps, animateDepth);
+            }
+        }
     }
 
     public void setPaletteHand(boolean rightHand) {
@@ -1590,6 +1620,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
             ByteBuffer paletteSheet = paletteQueue.pollForUpload();
             if (paletteSheet != null) {
                 nativeUploadPalette(nativeCtx, paletteSheet);
+            }
+            ByteBuffer subtitleSheet = subtitleQueue.pollForUpload();
+            if (subtitleSheet != null) {
+                nativeUploadSubtitle(nativeCtx, subtitleSheet, pendingSubtitleCueId.get());
             }
 
             ByteBuffer grid = pendingPickerArt.getAndSet(null);

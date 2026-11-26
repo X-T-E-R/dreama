@@ -10,6 +10,9 @@ import com.limelight.local.stream.DepthStrength
 import com.limelight.local.stream.PrefsStore
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
+import com.limelight.local.subtitle.SubtitleBackgroundMode
+import com.limelight.local.subtitle.SubtitleDefaultLang
+import com.limelight.local.subtitle.SubtitleSettings
 import com.limelight.preferences.PreferenceConfiguration
 import kotlin.math.roundToInt
 
@@ -46,6 +49,10 @@ object PaletteStore {
     const val KEY_SUB_TEXT_SIZE = "vr_sub_text_size"
     const val KEY_SUB_BITMAP_SCALE = "vr_sub_bitmap_scale"
     const val KEY_SUB_POS_TENTHS = "vr_sub_pos_tenths"
+    const val KEY_SUB_BACKGROUND = "vr_sub_background"
+    const val KEY_SUB_CURVE_MODE = "vr_sub_curve_mode"
+    const val KEY_SUB_CUSTOM_CURVE_PCT = "vr_sub_custom_curve_pct"
+    const val KEY_SUB_DEFAULT_LANG = "vr_sub_default_lang"
 
     @JvmStatic
     fun defaultGlobalStore(context: Context): PrefsStore = AndroidPrefsStore.defaultPrefs(context)
@@ -115,6 +122,18 @@ object PaletteStore {
             paletteOnRightHand = store.getBoolean(
                 PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING,
                 PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
+            ),
+            subtitleBackground = SubtitleBackgroundMode.fromOrdinal(
+                store.getInt(KEY_SUB_BACKGROUND, SubtitleBackgroundMode.NONE.ordinal),
+            ),
+            subtitleCurvatureMode = DanmakuCurvatureMode.fromOrdinal(
+                store.getInt(KEY_SUB_CURVE_MODE, DanmakuCurvatureMode.FOLLOW_SCREEN.ordinal),
+            ),
+            subtitleCustomCurvaturePct = ScreenReadout.quantizeCurvature(
+                store.getInt(KEY_SUB_CUSTOM_CURVE_PCT, 0),
+            ),
+            subtitleDefaultLang = SubtitleDefaultLang.fromOrdinal(
+                store.getInt(KEY_SUB_DEFAULT_LANG, SubtitleDefaultLang.SYSTEM.ordinal),
             ),
         )
     }
@@ -190,6 +209,10 @@ object PaletteStore {
             b.putInt(KEY_SUB_TEXT_SIZE, settings.subtitleTextSize.ordinal)
             b.putInt(KEY_SUB_BITMAP_SCALE, settings.subtitleBitmapScalePct)
             b.putInt(KEY_SUB_POS_TENTHS, (settings.subtitlePosDeg * 10f).roundToInt())
+            b.putInt(KEY_SUB_BACKGROUND, settings.subtitleBackground.ordinal)
+            b.putInt(KEY_SUB_CURVE_MODE, settings.subtitleCurvatureMode.ordinal)
+            b.putInt(KEY_SUB_CUSTOM_CURVE_PCT, ScreenReadout.quantizeCurvature(settings.subtitleCustomCurvaturePct))
+            b.putInt(KEY_SUB_DEFAULT_LANG, settings.subtitleDefaultLang.ordinal)
         }
     }
 
@@ -229,6 +252,7 @@ object PaletteStore {
         val subKey = "${prefix}sub"
         val audioKey = "${prefix}audio"
         val noticeKey = "${prefix}strength_notice"
+        val subOffsetKey = "${prefix}sub_offset_ms"
 
         val strength = if (videoStore.contains(strengthKey)) {
             val ord = videoStore.getInt(strengthKey, -1)
@@ -240,12 +264,16 @@ object PaletteStore {
         val subId = videoStore.getString(subKey, null)
         val audioId = videoStore.getString(audioKey, null)
         val noticeShown = videoStore.getBoolean(noticeKey, false)
+        val subOffsetMs = if (videoStore.contains(subOffsetKey)) {
+            SubtitleSettings.clampOffsetMs(videoStore.getInt(subOffsetKey, 0).toLong())
+        } else 0L
         return VideoPaletteOverrides(
             strength = strength,
             sourceFormat = sourceFormat,
             subtitleId = subId,
             audioId = audioId,
             strengthNoticeShown = noticeShown,
+            subtitleOffsetMs = subOffsetMs,
         )
     }
 
@@ -257,6 +285,7 @@ object PaletteStore {
         val subKey = "${prefix}sub"
         val audioKey = "${prefix}audio"
         val noticeKey = "${prefix}strength_notice"
+        val subOffsetKey = "${prefix}sub_offset_ms"
 
         videoStore.batch { b ->
             if (overrides.strength != null) b.putInt(strengthKey, overrides.strength.ordinal)
@@ -273,6 +302,10 @@ object PaletteStore {
 
             if (overrides.strengthNoticeShown) b.putBoolean(noticeKey, true)
             else b.remove(noticeKey)
+
+            val clampedOffset = SubtitleSettings.clampOffsetMs(overrides.subtitleOffsetMs)
+            if (clampedOffset != 0L) b.putInt(subOffsetKey, clampedOffset.toInt())
+            else b.remove(subOffsetKey)
         }
     }
 }

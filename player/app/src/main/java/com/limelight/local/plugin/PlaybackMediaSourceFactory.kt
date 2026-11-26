@@ -27,6 +27,8 @@ import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleExtractor
+import com.limelight.local.PaletteTrackManager
+import com.limelight.local.RawTrackInfo
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.DashStream
 import com.limelight.local.media.Item
@@ -37,6 +39,9 @@ import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceUnsupportedException
 import com.limelight.local.media.SubtitleFormat
 import com.limelight.local.media.SubtitleTrack
+import com.limelight.local.subtitle.ExternalSubtitleSpec
+import com.limelight.local.subtitle.SubtitleParsers
+import com.limelight.local.subtitle.SubtitleTrackOrigin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -1110,10 +1115,17 @@ internal class PlaybackMediaSourceFactory(
         selectedQualityId: String? = null,
         selectedAudioId: String? = null,
         fallbackDurationMs: Long? = null,
-    ): ExoMediaSource = createMediaSource(plan(info, selectedQualityId, selectedAudioId, fallbackDurationMs))
+        includeSidecarSubtitles: Boolean = true,
+    ): ExoMediaSource = createMediaSource(
+        plan = plan(info, selectedQualityId, selectedAudioId, fallbackDurationMs),
+        includeSidecarSubtitles = includeSidecarSubtitles,
+    )
 
     @Suppress("DEPRECATION")
-    fun createMediaSource(plan: PlaybackPlan): ExoMediaSource {
+    fun createMediaSource(
+        plan: PlaybackPlan,
+        includeSidecarSubtitles: Boolean = true,
+    ): ExoMediaSource {
         val primarySource: ExoMediaSource = when (val s = plan.stream) {
             is ResolvedStreamPlan.DirectUrl -> buildDirectUrlSource(s)
             is ResolvedStreamPlan.SynthesizedDashMpd -> buildMpdSource(s.mpdXml, s.baseUrl, s.headers, s.trustedOrigins)
@@ -1121,7 +1133,7 @@ internal class PlaybackMediaSourceFactory(
             is ResolvedStreamPlan.MergedProgressiveTracks -> buildMergedTrackSource(s)
         }
 
-        if (plan.subtitles.isEmpty()) {
+        if (!includeSidecarSubtitles || plan.subtitles.isEmpty()) {
             return primarySource
         }
 
@@ -1141,6 +1153,86 @@ internal class PlaybackMediaSourceFactory(
             sources += buildSidecarSubtitleSource(sub, subDataSourceFactory)
         }
         return MergingMediaSource(*sources.toTypedArray())
+    }
+
+    /**
+     * Downloads an external plugin subtitle strictly through [SafePluginHttpExecutor]
+     * (enforcing §11.3 NetworkPolicy, DNS pinning, redirect-hop validation, HTTPS downgrade
+     * blocking, origin-scoped headers, and 10 MB size cap) completely decoupled from ExoPlayer
+     * so external subtitle failures can NEVER fail video playback.
+     */
+    suspend fun fetchSubtitleBytes(
+        sub: ResolvedSubtitlePlan,
+        maxBytes: Int = SubtitleParsers.MAX_SUBTITLE_BYTES,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        httpExecutor.openStream(
+            rawUrl = sub.track.url,
+            pluginHeaders = sub.effectiveHeaders,
+            trustedOrigins = sub.trustedOrigins,
+            totalTimeoutMs = SUBTITLE_FETCH_TIMEOUT_MS,
+        ).use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Subtitle fetch failed (HTTP ${resp.code})")
+            }
+            val len = resp.body.contentLength()
+            if (len > maxBytes) {
+                throw IOException("Subtitle exceeds max byte limit ($maxBytes)")
+            }
+            val out = ByteArrayOutputStream(8192)
+            val buf = ByteArray(8192)
+            var total = 0L
+            resp.body.byteStream().use { stream ->
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw IOException("Subtitle exceeds max byte limit ($maxBytes)")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            out.toByteArray()
+        }
+    }
+
+    /** Builds decoupled policy-enforced [ExternalSubtitleSpec] list for VR subtitle rendering. */
+    fun buildExternalSubtitleSpecs(plan: PlaybackPlan): List<ExternalSubtitleSpec> {
+        if (plan.subtitles.isEmpty()) return emptyList()
+        val seen = HashMap<String, Int>()
+        return plan.subtitles.mapIndexed { idx, sub ->
+            val raw = RawTrackInfo(
+                groupIndex = -1,
+                trackIndex = idx,
+                formatId = sub.track.id,
+                language = sub.track.lang,
+                label = sub.track.label,
+                sampleMimeType = sub.media3MimeType,
+                isDefaultFlag = sub.track.isDefault,
+            )
+            val baseKey = PaletteTrackManager.buildStableTrackId("sub", raw, 0)
+            val dup = seen[baseKey] ?: 0
+            seen[baseKey] = dup + 1
+            val stableId = if (dup == 0) baseKey else PaletteTrackManager.buildStableTrackId("sub", raw, dup)
+            val fmtHint = when (sub.track.format) {
+                SubtitleFormat.SRT -> "srt"
+                SubtitleFormat.VTT -> "vtt"
+                SubtitleFormat.ASS -> "ass"
+                SubtitleFormat.JSON -> "json"
+            }
+            val fileNameHint = sub.track.url.substringAfterLast('/').substringBefore('?')
+                .takeIf { it.isNotBlank() } ?: "subtitle.$fmtHint"
+            ExternalSubtitleSpec(
+                id = stableId,
+                label = sub.track.label,
+                language = sub.track.lang,
+                formatHint = fmtHint,
+                fileNameHint = fileNameHint,
+                isDefault = sub.track.isDefault,
+                origin = SubtitleTrackOrigin.EXTERNAL_PLUGIN,
+                loader = { fetchSubtitleBytes(sub) },
+            )
+        }
     }
 
     internal fun sidecarSubtitleFormat(sub: ResolvedSubtitlePlan): Format =
@@ -1343,6 +1435,7 @@ internal class PlaybackMediaSourceFactory(
 
     companion object {
         const val DEFAULT_USER_AGENT = "depth3d/1.0 (Android; OpenXR)"
+        private const val SUBTITLE_FETCH_TIMEOUT_MS = 15_000L
 
         private val MPD_BASE_URL_REGEX = Regex("<BaseURL\\b[^>]*>\\s*([^<]+?)\\s*</BaseURL>", RegexOption.IGNORE_CASE)
         private val MPD_ATTR_URL_REGEX = Regex("""\b(?:media|initialization|sourceURL)\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
@@ -1430,8 +1523,17 @@ class PlaybackSessionController internal constructor(
     )
 
     /** Builds a policy-enforced Media3 [ExoMediaSource] from a resolved session. */
-    fun createMediaSource(session: ResolvedPlaybackSession): ExoMediaSource =
-        factory.createMediaSource(session.plan)
+    fun createMediaSource(
+        session: ResolvedPlaybackSession,
+        includeSidecarSubtitles: Boolean = true,
+    ): ExoMediaSource = factory.createMediaSource(
+        plan = session.plan,
+        includeSidecarSubtitles = includeSidecarSubtitles,
+    )
+
+    /** Builds decoupled policy-enforced external subtitle specs for VR rendering (G3). */
+    fun buildExternalSubtitleSpecs(session: ResolvedPlaybackSession): List<ExternalSubtitleSpec> =
+        factory.buildExternalSubtitleSpecs(session.plan)
 
     @Volatile
     private var currentItemId: String? = null
