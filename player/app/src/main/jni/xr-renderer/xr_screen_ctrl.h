@@ -76,6 +76,8 @@
 #define SCREEN_SEEK_FAST_HOLD_NS  1000000000LL
 #define SCREEN_SEEK_REPEAT_NS     400000000LL
 #define SCREEN_B_EXIT_WINDOW_NS   2000000000LL
+// Left menu (≡) long-press threshold for toggling raise-to-show (§6.3, §6.4: 0.8 s)
+#define SCREEN_MENU_LONG_PRESS_NS 800000000LL
 
 // Palette row continuous stick repeat (§6.3, §6.5, 待头显验证): 400 ms delay -> 8 Hz (125 ms)
 #define SCREEN_PALETTE_REPEAT_DELAY_NS    400000000LL
@@ -219,6 +221,8 @@ typedef struct {
     int prevB;
     int prevY;
     int prevMenu;
+    int64_t menuDownNs;
+    int menuLongFired;
     int prevRStickClick;
 
     int trigState;
@@ -278,6 +282,7 @@ typedef struct {
     int bAction;
     int yToggleDanmaku;
     int menuTogglePalette;
+    int menuLongPress;
     int clickControl;
     int paletteRowStep;
     int paletteRowReset;

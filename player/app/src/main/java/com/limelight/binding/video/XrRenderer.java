@@ -16,6 +16,7 @@ import android.preference.PreferenceManager;
 import android.text.TextUtils;
 import android.view.Surface;
 
+import com.limelight.BuildConfig;
 import com.limelight.FileLog;
 import com.limelight.LimeLog;
 import com.limelight.R;
@@ -367,6 +368,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                       boolean dimFallback, float hoverX, float hoverY,
                                       int clickState, int rowStep, boolean rowReset,
                                       int tabStep, int pageStep) { }
+        default void onVrPaletteRaiseToggled(boolean enabled) { }
+        default void onVrPaletteShownByRaise() { }
+        default void onVrPaletteLeftHandHint() { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
@@ -623,6 +627,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
     private native void nativeSetPaletteHand(long ctx, boolean rightHand);
     private native void nativeSetPaletteRowMask(long ctx, int mask);
+    private native void nativeSetPaletteOptions(long ctx, boolean raiseToShow, boolean debugPoke);
+    private native void nativeMarkPaletteEdited(long ctx);
     private native void nativeOpenPaletteFromBar(long ctx);
     private native void nativeTogglePalettePin(long ctx);
     private native void nativeClosePalette(long ctx);
@@ -753,6 +759,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetPaletteRowMask(nativeCtx, mask);
+            }
+        }
+    }
+
+    public void setPaletteOptions(boolean raiseToShow, boolean debugPoke) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPaletteOptions(nativeCtx, raiseToShow, BuildConfig.DEBUG && debugPoke);
+            }
+        }
+    }
+
+    public void markPaletteEdited() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeMarkPaletteEdited(nativeCtx);
             }
         }
     }
@@ -1810,6 +1832,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
+        nativeSetPaletteOptions(nativeCtx, prefs.vrPaletteRaiseToShow,
+                BuildConfig.DEBUG && prefs.vrPaletteDebugPoke);
         nativeSetPassthroughDim(nativeCtx, localMedia && prefs.vrPassthroughDim && passthroughOn);
         if (localMedia && !initialStereoLive) {
             stereoLive = false;
@@ -2134,6 +2158,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         inputState[IN_PALETTE_ROW_RESET] != 0.0f,
                         (int)inputState[IN_PALETTE_TAB_STEP],
                         (int)inputState[IN_PALETTE_PAGE_STEP]);
+                if (inputState[IN_PALETTE_RAISE_TOGGLED] != 0.0f) {
+                    inputListener.onVrPaletteRaiseToggled(inputState[IN_PALETTE_RAISE_ENABLED] != 0.0f);
+                }
+                if (inputState[IN_PALETTE_SHOWN_BY_RAISE] != 0.0f) {
+                    inputListener.onVrPaletteShownByRaise();
+                }
+                if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
+                    inputListener.onVrPaletteLeftHandHint();
+                }
                 float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
                 if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {
                     lastReportedContentPhi = contentPhi;

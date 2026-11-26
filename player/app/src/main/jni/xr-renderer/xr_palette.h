@@ -1,8 +1,10 @@
-// Controller-mounted & pinnable VR Quick Palette spatial math, pose filter,
-// ray intersection with 1.5 cm edge deadzone, 20 px hover hysteresis,
-// grip/hand-tracking drag, and fade/dimming controller (ux-spec.md §6.3-§6.5).
+// Controller-mounted & pinnable VR Quick Palette spatial math, raise-to-show
+// state machine, near-ray 1-Euro filter / 60 ms lookback / 32 px release-lock /
+// 4 cm snap band / vertical centerline snap, pose filter, ray-hand-only haptics,
+// left-handed discovery, hand-tracking palm-up & poke, and fade/dimming controller
+// (ux-spec.md §6.3-§6.5, §8 #42-#47).
 // Pure C with zero GL, Android, or OpenXR runtime calls so host unit tests
-// verify every angle, offset, mirror, deadzone, and transition deterministically.
+// verify every angle, hysteresis, dwell, filter, lookback, and transition deterministically.
 
 #ifndef XR_PALETTE_H
 #define XR_PALETTE_H
@@ -12,57 +14,117 @@
 #include "xr_shared.h"
 
 // ============================================================================
-// Tunable spatial, ergonomic & interaction constants (待头显验证)
+// Tunable spatial, ergonomic, raise-to-show & near-ray constants (待头显验证)
 // Centralized here so headset tuning modifies a single header.
 // ============================================================================
 
 // Physical panel size (metres): 20 x 15 cm (51.2 texel/cm at 1024x768)
-#define PALETTE_W_M                 0.20f
-#define PALETTE_H_M                 0.15f
+#define PALETTE_W_M                         0.20f
+#define PALETTE_H_M                         0.15f
 
-// Hand-mount offset relative to controller grip space (待头显验证)
+// Hand-mount offset relative to controller grip space (§6.3, 待头显验证)
 // Bottom edge sits 8 cm above grip origin (clears controller tracking ring),
 // shifted 2 cm toward body midline (+X on left hand, -X on right hand).
-#define PALETTE_MOUNT_UP_M          0.08f
-#define PALETTE_MOUNT_IN_M          0.02f
+#define PALETTE_MOUNT_UP_M                  0.08f
+#define PALETTE_MOUNT_IN_M                  0.02f
+// Hand-tracking palm-up mount: 6 cm above palm center (§6.3, 待头显验证)
+#define PALETTE_HAND_MOUNT_UP_M             0.06f
 // Pitch back relative to grip so panel faces viewer (~40 deg, 待头显验证)
-#define PALETTE_MOUNT_PITCH_DEG     40.0f
+#define PALETTE_MOUNT_PITCH_DEG             40.0f
 // Eye-facing angular correction cap & low-pass filter time constant (待头显验证)
-#define PALETTE_EYE_CORRECT_MAX_DEG 20.0f
-#define PALETTE_EYE_LPF_TAU_S       0.100f
-// Normal-to-gaze angle beyond which hand-mounted palette fades out & stops input
-#define PALETTE_CULL_ANGLE_DEG      60.0f
+#define PALETTE_EYE_CORRECT_MAX_DEG         20.0f
+#define PALETTE_EYE_LPF_TAU_S               0.100f
+// Uncorrected normal-to-eye cull angle (§6.3: lowered from 60 deg to 50 deg)
+#define PALETTE_CULL_ANGLE_DEG              50.0f
 
-// Control Bar 「调整」 open / hand-tracking pinned placement (待头显验证)
-#define PALETTE_PIN_DIST_M          0.50f
-#define PALETTE_PIN_DROP_DEG        20.0f
-// Re-opening via ≡ keeps previous pinned pose if within ±60 deg of gaze
-#define PALETTE_REOPEN_PIN_MAX_DEG  60.0f
+// G5b Raise-to-show hysteresis thresholds (§6.3, §8 #42, 待头显验证)
+// Enter requires ALL conditions held for 250 ms (300 ms hand tracking);
+// Exit fires when ANY condition exceeds exit threshold for 400 ms (1000 ms while active).
+#define PALETTE_RAISE_GAZE_ENTER_DEG        30.0f
+#define PALETTE_RAISE_GAZE_EXIT_DEG         40.0f
+#define PALETTE_RAISE_NORM_ENTER_DEG        35.0f
+#define PALETTE_RAISE_NORM_EXIT_DEG         50.0f
+#define PALETTE_RAISE_DIST_MIN_ENTER_M      0.20f
+#define PALETTE_RAISE_DIST_MAX_ENTER_M      0.60f
+#define PALETTE_RAISE_DIST_MIN_EXIT_M       0.15f
+#define PALETTE_RAISE_DIST_MAX_EXIT_M       0.70f
+#define PALETTE_RAISE_HAND_VEL_MAX_MS       0.35f
+#define PALETTE_RAISE_HAND_ANG_MAX_DEGS     90.0f
+#define PALETTE_RAISE_HEAD_ANG_MAX_DEGS     60.0f
+#define PALETTE_RAISE_STEADY_WIN_NS         150000000LL
+#define PALETTE_RAISE_ENTER_DWELL_NS        250000000LL
+#define PALETTE_RAISE_HAND_ENTER_DWELL_NS   300000000LL
+#define PALETTE_RAISE_EXIT_DWELL_NS         400000000LL
+#define PALETTE_RAISE_ACTIVE_EXIT_DWELL_NS  1000000000LL
+#define PALETTE_RAISE_RECENT_EDIT_NS        1500000000LL
+#define PALETTE_RAISE_TRACK_LOSS_FREEZE_NS  300000000LL
+#define PALETTE_RAISE_POST_FADE_BLOCK_NS    300000000LL
+#define PALETTE_RAISE_OTHER_HAND_COOL_NS    500000000LL
+#define PALETTE_RAISE_STARTUP_COOL_NS       1000000000LL
+#define PALETTE_RAISE_B_DISMISS_DROP_NS     1000000000LL
+#define PALETTE_RAISE_SCALE_MIN             0.96f
 
-// Motion & fade timings (§5.6, §6.3, 待头显验证)
-#define PALETTE_FLY_NS              200000000LL
-#define PALETTE_OPEN_FADE_NS        160000000LL
-#define PALETTE_CLOSE_FADE_NS       120000000LL
+// Left-handed discovery: 3 presses of inactive mount-hand trigger within 3 s (§6.3)
+#define PALETTE_LEFTHAND_WINDOW_NS          3000000000LL
+#define PALETTE_LEFTHAND_PRESS_COUNT        3
+
+// Control Bar 「调整」 / ≡-when-lowered pinned placement (待头显验证)
+#define PALETTE_PIN_DIST_M                  0.50f
+#define PALETTE_PIN_DROP_DEG                20.0f
+// Re-opening keeps previous pinned pose if within ±60 deg of gaze
+#define PALETTE_REOPEN_PIN_MAX_DEG          60.0f
+
+// Motion & fade timings (§5.6, §6.3, 待头显验证): 150 ms fade-in, 250 ms fade-out, 200 ms fly
+#define PALETTE_FLY_NS                      200000000LL
+#define PALETTE_OPEN_FADE_NS                150000000LL
+#define PALETTE_CLOSE_FADE_NS               250000000LL
 // Opacity while adjusting screen (§6.3)
-#define PALETTE_DIM_ALPHA           0.40f
+#define PALETTE_DIM_ALPHA                   0.40f
 
-// Hit-test safety margins (§6.3, 待头显验证)
-// 1.5 cm deadzone outside edges stops trigger clicks from leaking to video
-#define PALETTE_DEADZONE_M          0.015f
+// Hit-test safety margins & Near-Ray constants (§6.3, §8 #43, 待头显验证)
+// 1.5 cm deadzone in far mode; 4 cm outer snap band in near-ray mode
+#define PALETTE_DEADZONE_M                  0.015f
+#define PALETTE_NEAR_ENTER_DIST_M           0.30f
+#define PALETTE_NEAR_EXIT_DIST_M            0.38f
+#define PALETTE_NEAR_SNAP_BAND_M            0.040f
+#define PALETTE_NEAR_EXIT_BAND_M            0.060f
 // 20 px (~0.39 cm) hitbox expansion on leave for stable hover
-#define PALETTE_HYSTERESIS_PX       20.0f
+#define PALETTE_HYSTERESIS_PX               20.0f
+// Near-ray 1-Euro filter in panel-local texel coordinates (minCutoff 1.0 Hz, beta 0.05)
+#define PALETTE_NEAR_1EURO_MIN_CUTOFF       1.0f
+#define PALETTE_NEAR_1EURO_BETA             0.05f
+// Press lookback ring (60 ms controller near ray, 80 ms hand-tracking poke)
+#define PALETTE_NEAR_LOOKBACK_NS            60000000LL
+#define PALETTE_HAND_POKE_LOOKBACK_NS       80000000LL
+#define PALETTE_LOOKBACK_CAP                16
+// Release-lock hitbox expansion: 32 texel (~0.6 cm)
+#define PALETTE_RELEASE_LOCK_PX             32.0f
+// Near-ray visual geometry: 0.6 cm (31 texel) cursor dot, half-width beam
+#define PALETTE_NEAR_CURSOR_M               0.006f
+#define PALETTE_NEAR_BEAM_WIDTH_SCALE       0.50f
+// Hand-tracking index-finger poke & debug-only controller poke thresholds (§6.3, §8 #43)
+#define PALETTE_POKE_HOVER_M                0.030f
+#define PALETTE_POKE_RELEASE_M              0.010f
+#define PALETTE_DEBUG_POKE_PUSH_M           0.015f
 
 // Hand-tracking horizontal row drag distance per discrete step (8 mm, 待头显验证)
-#define PALETTE_HAND_DRAG_STEP_M    0.008f
+#define PALETTE_HAND_DRAG_STEP_M            0.008f
 
-// Palette UI haptics on operating hand (§4.5, 待头显验证)
-#define PALETTE_HAPTIC_TICK_MS      8
-#define PALETTE_HAPTIC_TICK_AMP     0.22f
-#define PALETTE_HAPTIC_DETENT_MS    15
-#define PALETTE_HAPTIC_DETENT_AMP   0.50f
-#define PALETTE_HAPTIC_LIMIT_MS     10
-#define PALETTE_HAPTIC_LIMIT_AMP    0.40f
-#define PALETTE_HAPTIC_LIMIT_GAP_MS 60
+// Palette UI haptics strictly on ray/operating hand (§4.5, §6.3, 待头显验证)
+// Mount hand NEVER vibrates so the panel does not shake in the user's hand.
+#define PALETTE_HAPTIC_LAND_MS              5
+#define PALETTE_HAPTIC_LAND_AMP             0.15f
+#define PALETTE_HAPTIC_ROW_MS               5
+#define PALETTE_HAPTIC_ROW_AMP              0.20f
+#define PALETTE_HAPTIC_TICK_MS              8
+#define PALETTE_HAPTIC_TICK_AMP             0.22f
+#define PALETTE_HAPTIC_CLICK_MS             15
+#define PALETTE_HAPTIC_CLICK_AMP            0.50f
+#define PALETTE_HAPTIC_DETENT_MS            15
+#define PALETTE_HAPTIC_DETENT_AMP           0.50f
+#define PALETTE_HAPTIC_LIMIT_MS             10
+#define PALETTE_HAPTIC_LIMIT_AMP            0.40f
+#define PALETTE_HAPTIC_LIMIT_GAP_MS         60
 
 // Palette hit classification
 #define PALETTE_HIT_NONE      0
@@ -78,11 +140,31 @@
 #define PALETTE_ANIM_TO_PINNED     1
 #define PALETTE_ANIM_TO_HAND       2
 
+#define PALETTE_MOTION_CAP         16
+
+typedef struct {
+    int64_t timeNs;
+    Vec3 pos;
+    XrQuaternionf orient;
+} PaletteMotionSample;
+
+typedef struct {
+    int64_t timeNs;
+    float px;
+    float py;
+    int valid;
+} PaletteCursorSample;
+
 typedef struct {
     int open;
     int pinned;
     int onRightHand;      // 0 = left hand (default), 1 = right hand (mirrored)
-    int handTrackingMode; // 1 = opened/operating in hand tracking (always pinned, × close)
+    int handTrackingMode; // 1 = operating in hand tracking
+
+    // G5b raise-to-show & debug poke settings
+    int raiseToShowEnabled; // 1 by default (§3.8, §6.3)
+    int debugPokeEnabled;   // 0 by default (debug builds only, §8 #43)
+    int shownByRaise;       // 1 when currently raised by hand/palm gesture
 
     int hasLastPinned;
     XrPosef pinnedPose;
@@ -104,11 +186,60 @@ typedef struct {
     int64_t fadeStartNs;
     float fadeStartAlpha;
 
+    // G5b raise-to-show dwell, cooldown, tracking-loss freeze, and post-fade guard
+    int raiseEnterTracking;
+    int64_t raiseEnterSinceNs;
+    int raiseExitTracking;
+    int64_t raiseExitSinceNs;
+    int bDismissPending;
+    int64_t bDismissDropSinceNs;
+    int64_t suppressUntilNs;
+    int64_t otherHandBusyUntilNs;
+    int64_t lastEditNs;
+    int64_t trackLostSinceNs;
+    int64_t fadeOutStartNs;
+    int fadeOutPoseValid;
+    XrPosef fadeOutLastPose;
+
+    // Rolling 150 ms mount-hand pose ring for steadiness velocity checks
+    PaletteMotionSample motionRing[PALETTE_MOTION_CAP];
+    int motionHead;
+    int motionCount;
+
+    // Left-handed discovery (3 mount-hand trigger presses within 3 s while hand palette visible)
+    int prevMountRawTrigger;
+    int64_t mountTrigTimesNs[PALETTE_LEFTHAND_PRESS_COUNT];
+    int mountTrigCount;
+    int leftHandHintEmitted;
+
     // Hover hysteresis state (last interior hit zone)
     int hoverZone;
     int hoverIndex; // tab index 0..3 or row index 0..3
     float hoverPx;
     float hoverPy;
+
+    // G5b near-ray 1-Euro filter, 60 ms lookback ring, release-lock & ray-hand haptics
+    int nearRayActive;
+    EuroState nearFilterPx;
+    EuroState nearFilterPy;
+    PaletteCursorSample lookbackRing[PALETTE_LOOKBACK_CAP];
+    int lookbackHead;
+    int lookbackCount;
+    int prevHitOnPanel;
+    int prevTargetZone;
+    int prevTargetIndex;
+
+    // Discrete press-and-release lock (32 texel = 0.6 cm expansion, 60 ms lookback)
+    int pressLockActive;
+    int pressLockHand;
+    int pressLockZone;
+    int pressLockIndex;
+    float pressLockPx;
+    float pressLockPy;
+
+    // Fingertip / debug-controller direct poke state
+    int pokeActive;
+    int pokePressed;
 
     // Grip / hand-tracking reposition drag state
     int dragging;
@@ -124,25 +255,48 @@ typedef struct {
 } PaletteState;
 
 typedef struct {
-    int visible;       // 1 if layer should be submitted this frame
-    int inputAllowed;  // 1 if ray hit-testing & stick controls are active
+    int visible;           // 1 if layer should be submitted this frame
+    int inputAllowed;      // 1 if ray hit-testing & stick controls are active
     XrPosef pose;
-    float alpha;       // final colorScale alpha (includes 40% screen-adjust dimming)
-    int dimFallback;   // 1 if dimmed AND colorScaleSupported == 0 (Java redraws at 40%)
+    float alpha;           // final colorScale alpha (includes 40% screen-adjust dimming)
+    float scale;           // 0.96 -> 1.0 during 150 ms raise fade-in, else 1.0
+    int dimFallback;       // 1 if dimmed AND colorScaleSupported == 0 (Java redraws at 40%)
+    int justShownByRaise;  // 1-frame pulse when raise-to-show brings palette up
+    int postFadeClickGuard;// 1 while inside 300 ms post-fade-out click-through guard
 } PaletteRenderPose;
 
 typedef struct {
     int zone;          // PALETTE_HIT_*
     int index;         // tab 0..3 or row 0..3, else -1
     int rowAdjustable; // 1 if zone == PALETTE_HIT_ROW and row bit is set in activeRowMask
-    float u;           // normalized [0..1] (may be outside [0..1] in deadzone)
+    int nearRay;       // 1 when near-ray mode active
+    int isPoke;        // 1 when hit via fingertip or debug controller poke
+    float u;           // normalized [0..1] (may be outside [0..1] in deadzone/snap band)
     float v;           // normalized [0..1]
+    float cursorU;     // visual cursor U (clamped to [0..1] in 4 cm snap band)
+    float cursorV;     // visual cursor V (vertically snapped to target centerline when inside target)
     float px;          // texture pixel X [0..1024]
     float py;          // texture pixel Y [0..768]
 } PaletteHit;
 
+typedef struct {
+    XrPosef headPose;
+    XrPosef gripPose;          // controller grip OR palm pose in hand-tracking mode
+    int gripValid;             // 1 if position + orientation tracked
+    int handTracking;          // 1 if operating with hands (palm-up gesture)
+    int palmOpen;              // 1 if hand is open (not fist / not pinching) in hand-tracking mode
+    float headTurnRateDegS;    // head angular speed (deg/s)
+    int otherHandBusy;         // 1 if other hand trigger/grip held (screen adjust/drag/scrub)
+    int systemOverlayActive;   // 1 if session lost focus / system menu / guardian showing
+    int rayOnPalette;          // 1 if ray currently on palette (extends exit dwell to 1000 ms)
+    int sliderDragging;        // 1 if trigger dragging a slider on palette (freezes exit)
+    int64_t nowNs;
+} PaletteRaiseIn;
+
 void paletteInit(PaletteState* st);
 void paletteSetHand(PaletteState* st, int onRightHand);
+void paletteSetRaiseToShow(PaletteState* st, int enabled);
+void paletteSetDebugPoke(PaletteState* st, int enabled);
 int paletteMountHand(const PaletteState* st);
 int paletteOpHand(const PaletteState* st);
 
@@ -150,35 +304,79 @@ int paletteOpHand(const PaletteState* st);
 // controller mode (its ray, trigger, and grip are disabled per §6.3).
 int paletteShouldSuppressHand(const PaletteState* st, int hand, int handTracking);
 
+// Returns 1 when palette visibility requires both controller models & ray awake (§6.3).
+int paletteShouldShowControllers(const PaletteState* st, const PaletteRenderPose* rp);
+
 // Pure spatial pose calculators
+// Uncorrected base hand/palm pose (NO 20 deg eye correction) used for raise normal check (§6.3)
+XrPosef paletteComputeHandBasePose(XrPosef gripPose, int onRightHand, int handTracking);
 XrPosef paletteComputeHandPose(XrPosef gripPose, Vec3 headPos, int onRightHand,
                                XrQuaternionf* lpfOrient, int* lpfValid, float dt);
 XrPosef paletteComputeUprightPose(Vec3 position, Vec3 headPos);
 XrPosef paletteComputeBarOpenPose(XrPosef headPose);
 float paletteNormalAngleDeg(XrPosef palettePose, Vec3 headPos);
+float paletteGazeAngleDeg(XrPosef palettePose, XrPosef headPose);
 int paletteWithinReopenCone(XrPosef pinnedPose, XrPosef headPose);
 
-// State transitions
+// G5b raise-to-show & lifecycle hooks (§6.3)
+void paletteMarkEdited(PaletteState* st, int64_t nowNs);
+void paletteOnPlaybackStartOrRecenter(PaletteState* st, int64_t nowNs);
+void paletteOnSystemOverlay(PaletteState* st, int64_t nowNs);
+// Returns 1 on the frame raise-to-show newly reveals the hand palette
+int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in);
+// Tracks 3 presses of inactive mount-hand trigger within 3 s -> returns 1 once (§6.3)
+int paletteTrackMountTrigger(PaletteState* st, int handVisible, int rawMountTriggerDown,
+                             int handTracking, int64_t nowNs);
+
+// State transitions (§6.3)
 void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
                          int gripValid, int handTracking, int64_t nowNs);
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 void paletteClose(PaletteState* st, int64_t nowNs);
+// §6.3 ≡ short press: hand visible -> pin; pinned -> fly back to hand; lowered -> open pinned in front
+void paletteHandleMenuShortPress(PaletteState* st, XrPosef headPose, int handVisible,
+                                 int handTracking, int64_t nowNs);
+// §6.3 ≡ long press (0.8 s): toggles raiseToShowEnabled and returns new state (0 or 1)
+int paletteHandleMenuLongPress(PaletteState* st);
+// §6.3 B button: pinned -> fly back to hand; hand-mounted -> dismiss until hand drops 1 s
+int paletteHandleBButton(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 
 // Dragging (grip detach/drag or hand-tracking tab-bar drag)
 void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGrip, int64_t nowNs);
 void paletteStepDrag(PaletteState* st, XrPosef curAimPose, Vec3 headPos);
 void paletteEndDrag(PaletteState* st);
 
-// Per-frame pose, fly-back, 60-deg cull, fade & dimming step
+// Per-frame pose, fly-back, 50-deg cull (when not driven by raise), fade & dimming step
 void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose,
                             int gripValid, int handTracking, int screenAdjustActive,
                             float dt, int64_t nowNs, int colorScaleSupported,
                             PaletteRenderPose* out);
 
-// Ray hit-test with 1.5 cm edge deadzone and 20 px hover hysteresis
+// Far-ray hit-test with 1.5 cm edge deadzone and 20 px hover hysteresis
 void paletteRayHit(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
                    int activeRowMask, PaletteHit* out);
+
+// G5b near-ray hit-test: 30/38 cm hysteresis, 4/6 cm snap band, 1-Euro filter
+// (1.0 Hz, beta 0.05), 60 ms lookback ring, and vertical target-centerline snap.
+void paletteNearRayStep(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
+                        int activeRowMask, float dt, int64_t nowNs, PaletteHit* out);
+
+// Samples cursor position `lookbackNs` earlier from the lookback ring (fallback to current)
+void paletteLookbackSample(const PaletteState* st, int64_t nowNs, int64_t lookbackNs,
+                           float fallbackPx, float fallbackPy, float* outPx, float* outPy);
+
+// Checks whether a point (px, py) stays within the pressed target expanded by 32 texel (0.6 cm)
+int paletteInsideReleaseLock(int zone, int idx, float px, float py);
+
+// Checks whether a trigger click within 300 ms of fade-out start lands over the last palette pose
+int paletteFadeOutBlocksClick(const PaletteState* st, XrPosef aimPose, int64_t nowNs);
+
+// Hand-tracking index-finger poke (3 cm hover, plane crossing press, 1 cm retract release)
+// or debug-only controller poke (1.5 cm push or trigger = click)
+int palettePokeStep(PaletteState* st, XrPosef palettePose, Vec3 tipPos, int tipValid,
+                    int activeRowMask, int isDebugController, int triggerDown,
+                    int64_t nowNs, PaletteHit* outHit, int* outPressEdge, int* outReleaseEdge);
 
 // Hand-tracking horizontal row value drag (8 mm per discrete step)
 int paletteHandRowDragStep(PaletteState* st, int pinchingOnRow, int rowIdx,
@@ -196,13 +394,11 @@ int paletteNeedsDepthInference(int stereoMode, int stereoLive, int stereoSourceF
                                int depthGaveUp);
 
 // Whether the video eye-buffer swapchain needs double width (videoWidth * 2).
-// PC streaming keeps the legacy stereoMode != OFF rule; local playback starts
-// single-wide for 2D and upgrades to double-wide only when stereo is active or SBS/OU.
 int paletteNeedStereoSwapchain(int localMedia, int stereoMode, int stereoLive,
                                int stereoSourceFormat, int depthGaveUp);
 
 // Coalesces multiple palette haptic requests within one frame by priority
-// (LIMIT > DETENT > TICK > NONE) so a weaker tick never clobbers a stronger pulse.
+// (LIMIT > DETENT/CLICK > TICK/ROW > LAND > NONE).
 int paletteMergeHaptic(int currentKind, int incomingKind);
 
 // Aspect-ratio heuristic separating Half-SBS (<=2.55) from Full-SBS (>=2.67) and
@@ -234,6 +430,12 @@ typedef struct {
     XrPosef gripPose;
     int gripValid;
     int handTracking;
+    int palmOpen;
+    float headTurnRateDegS;
+    int otherHandBusy;
+    int systemOverlayActive;
+    int rayOnPaletteLastFrame;
+    int sliderDragging;
     int screenAdjustActive;
     int colorScaleSupported;
     float dt;
@@ -254,6 +456,9 @@ typedef struct {
     int suppressRay[2];
     int blockTrigger[2];
     int blockGrip[2];
+    int shownByRaisePulse;
+    int leftHandHintPulse;
+    int shouldShowControllers;
 } PalettePreGlueOut;
 
 void paletteGluePreStep(PaletteState* st, PaletteSuppressLatch* latch,
@@ -264,7 +469,8 @@ typedef struct {
     int handTracking;
     int screenAdjustActive;
     int grabMode;
-    int activeRowMask;
+    int activeRowMask; // bits 0..3: adjustable rows; bits 4..7: continuous slider rows
+    float dt;
     int64_t nowNs;
     float pressOn;
     float pressOff;
@@ -273,9 +479,12 @@ typedef struct {
     XrPosef aimPoses[3];
     int triggerDown[3];
     int triggerEdge[3];
+    int triggerRelease[3];
     float grabVal[2];
     int grabDown[2];
     Vec3 handDragPos[2];
+    int indexTipValid[2];
+    Vec3 indexTipPos[2];
     int dragHand;
     int sliderDragging;
     int sliderHand;
@@ -289,11 +498,16 @@ typedef struct {
     int claimedHover; // HOVER_PALETTE or HOVER_PALETTE_DEADZONE
     float claimedU;
     float claimedV;
-    int clickState;   // 0=none, 1=down edge, 2=slider hold
+    int clickState;   // 0=none, 1=committed click / slider start, 2=slider hold
+    float clickPx;    // exact lookback-resolved click px when clickState == 1
+    float clickPy;    // exact lookback-resolved click py when clickState == 1
     int rowStep;
     int hapticKind;
+    int hapticHand;   // ALWAYS operating/ray hand, NEVER mount hand (§6.3)
     int clickSound;
     int swallowHand;  // -1 if none, else src index
+    int nearRayActive;
+    int postFadeSwallowed;
     int nextDragHand;
     int nextSliderDragging;
     int nextSliderHand;
@@ -304,17 +518,15 @@ typedef struct {
 void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PalettePostGlueOut* out);
 
 // Mirrors operating vs palette-hand sticks when palette is open on right hand (§6.3).
-// `profileIsController[2]` indicates whether each physical hand is a controller.
 void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsController[2],
                              float leftX, float leftY, int leftStickClick,
                              float rightX, float rightY, int rightStickClick,
                              float* outOpX, float* outOpY, int* outOpStickClick,
                              float* outPalX, float* outPalY);
 
-// Applies a local-playback B-button decision to the palette: closes the palette and
-// signals drag clearing iff `isClosePaletteB` is set (higher-priority B actions such
-// as adjust-undo or card-close leave the palette open). Returns 1 if palette closed.
-int paletteGlueApplyCloseOnB(PaletteState* st, int isClosePaletteB, int64_t nowNs,
-                             int* outClearDrags);
+// Applies a local-playback B-button decision to the palette: pinned -> fly back to hand;
+// hand-mounted -> dismiss until lowered >= 1 s. Returns 1 if palette handled B.
+int paletteGlueApplyCloseOnB(PaletteState* st, int isClosePaletteB, Vec3 headPos,
+                             int handTracking, int64_t nowNs, int* outClearDrags);
 
 #endif

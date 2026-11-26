@@ -149,8 +149,11 @@ public class LocalPlayerXR extends Activity
     private final PaletteDrainedInput paletteDrained = new PaletteDrainedInput();
     private final PaletteSaveDebouncer paletteSaveDebouncer = new PaletteSaveDebouncer();
     private final PalettePendingSaveBuffer palettePendingSaves = new PalettePendingSaveBuffer();
+    private final PaletteHintTracker paletteHintTracker = new PaletteHintTracker();
     private final Runnable paletteDrainTask = this::drainPaletteOnWorker;
     private final Runnable paletteFlushSaveTask = this::flushPaletteSavesOnWorker;
+    private final Runnable paletteTiredHandTask = this::checkTiredHandHintOnWorker;
+    private volatile boolean paletteOnRightHandUi;
     private PaletteController palette;
     private PaletteRenderer paletteRenderer;
     private PrefsStore globalPaletteStore;
@@ -1465,12 +1468,15 @@ public class LocalPlayerXR extends Activity
             XrRenderer xr = renderer;
             if (!Float.isNaN(x) && TransportBar.onAdjustButton(x)) {
                 if (xr != null) {
-                    if (paletteOpenUi) {
-                        xr.closePalette();
-                    } else {
-                        xr.openPaletteFromBar();
-                    }
+                    boolean wasOpen = paletteOpenUi;
+                    xr.openPaletteFromBar();
                     xr.playClickSound();
+                    if (!wasOpen && globalPaletteStore != null
+                            && PaletteStore.consumeBarTryRaiseHint(globalPaletteStore)) {
+                        xr.showNotice(getString(paletteOnRightHandUi
+                                ? R.string.vr_hint_bar_try_raise_right
+                                : R.string.vr_hint_bar_try_raise_left), null);
+                    }
                 }
                 tickBar();
                 return;
@@ -1573,6 +1579,12 @@ public class LocalPlayerXR extends Activity
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
                 r.setTransportVisible(show);
+                if (ready && globalPaletteStore != null
+                        && paletteHintTracker.onBarVisibilityTick(show, on, globalPaletteStore)) {
+                    r.showNotice(getString(paletteOnRightHandUi
+                            ? R.string.vr_hint_raise_intro_right
+                            : R.string.vr_hint_raise_intro_left), null);
+                }
                 if (show) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
@@ -1850,6 +1862,45 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    @Override
+    public void onVrPaletteRaiseToggled(boolean enabled) {
+        final XrRenderer r = renderer;
+        if (r != null) {
+            r.showNotice(getString(enabled ? R.string.vr_toast_raise_on : R.string.vr_toast_raise_off), null);
+        }
+        postToPaletteWorker(() -> {
+            if (globalPaletteStore != null) {
+                PaletteStore.setRaiseToShowEnabled(globalPaletteStore, enabled);
+            }
+        });
+    }
+
+    @Override
+    public void onVrPaletteShownByRaise() {
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (globalPaletteStore != null
+                    && PaletteStore.consumeRaiseShownHint(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(R.string.vr_hint_raise_controls), null);
+            }
+        });
+    }
+
+    @Override
+    public void onVrPaletteLeftHandHint() {
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (globalPaletteStore != null
+                    && PaletteStore.consumeLeftHandDiscoveryHint(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(paletteOnRightHandUi
+                        ? R.string.vr_toast_right_hand_discovery
+                        : R.string.vr_toast_left_hand_discovery), null);
+            }
+        });
+    }
+
     // ---- G2 VR Quick Palette worker (single-thread confined: zero render-thread contention) ----
 
     private void postToPaletteWorker(Runnable r) {
@@ -1891,6 +1942,30 @@ public class LocalPlayerXR extends Activity
         activeSourceFormatUi = palette.getEffectiveSourceFormat();
 
         redrawPaletteOnWorker(r);
+
+        boolean editedNow = res.getStereoChanged() || res.getSourceFormatChanged()
+                || res.getScreenChanged() || res.getEnvironmentChanged()
+                || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
+                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged();
+        if (editedNow) {
+            r.markPaletteEdited();
+        }
+        long monoMs = android.os.SystemClock.elapsedRealtime();
+        boolean tiredNow = paletteHintTracker.onPaletteState(
+                palette.isOpen(), palette.isPinned(), editedNow, monoMs);
+        Handler ph = paletteHandler;
+        if (tiredNow) {
+            if (ph != null) {
+                ph.removeCallbacks(paletteTiredHandTask);
+            }
+            r.showNotice(getString(R.string.vr_hint_hand_tired_pin), null);
+        } else if (ph != null) {
+            ph.removeCallbacks(paletteTiredHandTask);
+            long remMs = paletteHintTracker.remainingTiredHandDelayMs(monoMs);
+            if (remMs >= 0L) {
+                ph.postDelayed(paletteTiredHandTask, remMs);
+            }
+        }
 
         if (res.getStereoChanged() || res.getSourceFormatChanged()) {
             applyPaletteStereoOnWorker(r);
@@ -1990,6 +2065,20 @@ public class LocalPlayerXR extends Activity
             });
         } else if (barRefresh) {
             main.post(this::tickBar);
+        }
+    }
+
+    private void checkTiredHandHintOnWorker() {
+        if (paletteWorkerClosed || palette == null) {
+            return;
+        }
+        XrRenderer r = renderer;
+        if (r == null) {
+            return;
+        }
+        if (paletteHintTracker.checkTiredHandDue(
+                palette.isOpen(), palette.isPinned(), android.os.SystemClock.elapsedRealtime())) {
+            r.showNotice(getString(R.string.vr_hint_hand_tired_pin), null);
         }
     }
 
@@ -2215,6 +2304,8 @@ public class LocalPlayerXR extends Activity
         activeSourceFormatUi = effSource;
         danmakuSupportedUi = danmakuSupported;
         danmakuOnUi = global.getDanmakuOn();
+        paletteOnRightHandUi = global.getPaletteOnRightHand();
+        paletteHintTracker.resetForNewVideo();
         danmakuMergeDuplicatesUi = global.getDanmakuMergeDuplicates();
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
@@ -2222,6 +2313,10 @@ public class LocalPlayerXR extends Activity
         }
 
         postToPaletteWorker(() -> {
+            Handler h = paletteHandler;
+            if (h != null) {
+                h.removeCallbacks(paletteTiredHandTask);
+            }
             handleSaveDirectiveOnWorker(paletteSaveDebouncer.onForceFlush());
             palettePendingSaves.clear();
             paletteSaveDebouncer.reset();
@@ -2621,7 +2716,7 @@ public class LocalPlayerXR extends Activity
         if (palette == null || paletteRenderer == null) {
             return;
         }
-        int mask = palette.activeRowMask();
+        int mask = palette.nativeRowMask();
         ByteBuffer sheet = paletteRenderer.drawIfChanged(palette);
         if (mask != lastPaletteRowMask) {
             lastPaletteRowMask = mask;

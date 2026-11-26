@@ -721,4 +721,112 @@ class PaletteStateAndPersistenceTest {
         assertEquals(DepthStrength.STRONG, drained.video!!.strength)
         assertNull(buf.drainForDestroy())
     }
+
+    @Test
+    fun g5bNativeRowMaskPacksSliderBitsAndHintCountersEnforceSpecLimits() {
+        // 1. nativeRowMask packs activeRowMask in bits 0..3 and sliderRowMask in bits 4..7
+        val c = PaletteController(danmakuSupported = true)
+        // Tab 0 (3D): rows 0..3 active, row 2 (float slider) is slider -> 0x4F
+        assertEquals(0x0F, c.activeRowMask())
+        assertEquals(0b0100, c.sliderRowMask())
+        assertEquals(0x4F, c.nativeRowMask())
+
+        // Tab 1 (Screen): rows 0..3 active, rows 0/1/2 (size/dist/curve) are sliders -> 0x7F
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertEquals(0x0F, c.activeRowMask())
+        assertEquals(0b0111, c.sliderRowMask())
+        assertEquals(0x7F, c.nativeRowMask())
+
+        // Tab 2 Page 0 (Danmaku): rows 0,1,2 active, row 2 (opacity) is slider -> 0x47
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        assertEquals(0b0111, c.activeRowMask())
+        assertEquals(0b0100, c.sliderRowMask())
+        assertEquals(0x47, c.nativeRowMask())
+
+        // Tab 3 Page 0 (Subtitle text vs bitmap): Row 2 is chips for text, slider for bitmap; Row 3 (pos) is slider
+        c.setTracks(
+            subtitles = listOf(
+                PaletteSubtitleTrack("sub_txt", "中文", isBitmap = false),
+                PaletteSubtitleTrack("sub_pgs", "PGS", isBitmap = true),
+            ),
+            audios = listOf(
+                PaletteAudioTrack("aud_1", "日语"),
+                PaletteAudioTrack("aud_2", "英语"),
+            ),
+            defaultSubId = "sub_txt",
+            defaultAudId = "aud_1",
+        )
+        c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        assertEquals(0b1000, c.sliderRowMask()) // text sub: only row 3 (position) is slider
+        assertEquals(0x8F, c.nativeRowMask())
+        // Step to bitmap subtitle -> rows 2 (scale) & 3 (pos) both sliders
+        c.stepRow(0, 1)
+        assertTrue(c.selectedSubtitleIsBitmap)
+        assertEquals(0b1100, c.sliderRowMask())
+        assertEquals(0xCF, c.nativeRowMask())
+
+        // 2. Raise-to-show persistence shares key with Settings & controls intro/Bar hint gating
+        val store = MapPrefsStore()
+        assertTrue(PaletteStore.isRaiseToShowEnabled(store))
+        PaletteStore.setRaiseToShowEnabled(store, false)
+        assertFalse(PaletteStore.isRaiseToShowEnabled(store))
+        assertFalse("Disabled raise-to-show suppresses intro hint", PaletteStore.consumeRaiseIntroHint(store))
+        assertFalse("Disabled raise-to-show suppresses bar try-raise hint", PaletteStore.consumeBarTryRaiseHint(store))
+
+        PaletteStore.setRaiseToShowEnabled(store, true)
+        assertTrue(PaletteStore.isRaiseToShowEnabled(store))
+
+        // 3. First-playback intro hint fires ONCE ever right after control bar first fades out (never while bar visible)
+        val tracker = PaletteHintTracker()
+        assertFalse(tracker.onBarVisibilityTick(barVisible = true, playing = true, store = store))
+        assertTrue(tracker.onBarVisibilityTick(barVisible = false, playing = true, store = store))
+        // Second fade-out or new video never repeats
+        assertFalse(tracker.onBarVisibilityTick(barVisible = true, playing = true, store = store))
+        assertFalse(tracker.onBarVisibilityTick(barVisible = false, playing = true, store = store))
+        tracker.resetForNewVideo()
+        assertFalse(tracker.onBarVisibilityTick(barVisible = true, playing = true, store = store))
+        assertFalse(tracker.onBarVisibilityTick(barVisible = false, playing = true, store = store))
+
+        // 4. Bar "调整" hint fires up to 3x, OR stops immediately once user raises hand even once
+        val storeA = MapPrefsStore()
+        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeA))
+        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeA))
+        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeA))
+        assertFalse("4th Bar open must not repeat hint", PaletteStore.consumeBarTryRaiseHint(storeA))
+
+        val storeB = MapPrefsStore()
+        assertTrue(PaletteStore.consumeBarTryRaiseHint(storeB)) // 1st bar open
+        // First 3 raise-to-show appearances show controls hint and permanently silence Bar hint
+        assertTrue(PaletteStore.consumeRaiseShownHint(storeB))
+        assertFalse("After first raise, Bar try-raise hint must stop immediately", PaletteStore.consumeBarTryRaiseHint(storeB))
+        assertTrue(PaletteStore.consumeRaiseShownHint(storeB))
+        assertTrue(PaletteStore.consumeRaiseShownHint(storeB))
+        assertFalse("4th raise must not repeat controls hint", PaletteStore.consumeRaiseShownHint(storeB))
+
+        // 5. Left-handed discovery hint fires once ever
+        assertTrue(PaletteStore.consumeLeftHandDiscoveryHint(storeB))
+        assertFalse(PaletteStore.consumeLeftHandDiscoveryHint(storeB))
+
+        // 6. 20 s tired-hand hint: requires continuous unpinned hold >= 20 s AND an edit; max once per session
+        val holdTracker = PaletteHintTracker()
+        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = false, nowMs = 1_000L))
+        // Held 25 s WITHOUT any edit -> must NOT trigger
+        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = false, nowMs = 26_000L))
+        assertEquals(-1L, holdTracker.remainingTiredHandDelayMs(26_000L))
+        // Close and reopen, edit at t=32 s -> armed for 18 s remaining (triggers at t=50 s)
+        assertFalse(holdTracker.onPaletteState(open = false, pinned = false, editedNow = false, nowMs = 29_000L))
+        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = false, nowMs = 30_000L))
+        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 32_000L))
+        assertEquals(18_000L, holdTracker.remainingTiredHandDelayMs(32_000L))
+        assertFalse(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 49_999L))
+        assertTrue(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 50_000L))
+        // Max once per playback session (even after closing and holding another 30 s)
+        assertFalse(holdTracker.onPaletteState(open = false, pinned = false, editedNow = false, nowMs = 51_000L))
+        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 52_000L))
+        assertFalse(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 80_000L))
+        // New video resets session limit
+        holdTracker.resetForNewVideo()
+        assertFalse(holdTracker.onPaletteState(open = true, pinned = false, editedNow = true, nowMs = 100_000L))
+        assertTrue(holdTracker.checkTiredHandDue(open = true, pinned = false, nowMs = 120_000L))
+    }
 }

@@ -987,17 +987,41 @@ static void testSection64MatrixButtonsAndLeftStick(void) {
     ScreenInputState st;
     ScreenInputResult res;
 
-    // 1. PLAYING: A=play/pause, Y=danmaku, Menu=palette, RStickClick=none, LStick=none
+    // 1. PLAYING: A=play/pause, Y=danmaku, Menu short press (<0.8s)=palette, RStickClick=none, LStick=none
     screenInputInit(&st);
     ScreenInputFrame f = baseFrame(MS(1000), 0.016f);
     f.btnA = 1; f.btnY = 1; f.btnMenu = 1; f.rStickClick = 1; f.lStickX = 0.9f; f.lStickY = 0.9f;
     screenInputStep(&st, &f, &res);
     CHECK(res.playPause == 1);
     CHECK(res.yToggleDanmaku == 1);
-    CHECK(res.menuTogglePalette == 1);
+    CHECK(res.menuTogglePalette == 0); // G5b: short press resolves on release < 800 ms
+    CHECK(res.menuLongPress == 0);
     CHECK(res.paletteRowReset == 0);
     CHECK(res.paletteTabStep == 0);
     CHECK(res.palettePageStep == 0);
+    f.nowNs = MS(1200);
+    f.btnA = 0; f.btnY = 0; f.btnMenu = 0; f.rStickClick = 0; f.lStickX = 0.0f; f.lStickY = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuTogglePalette == 1);
+    CHECK(res.menuLongPress == 0);
+
+    // G5b: ≡ long press (>= 800 ms) fires menuLongPress and suppresses short press on release
+    f.nowNs = MS(1300);
+    f.btnMenu = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 0);
+    f.nowNs = MS(2099);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 0);
+    f.nowNs = MS(2100);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 1);
+    CHECK(res.menuTogglePalette == 0);
+    f.nowNs = MS(2200);
+    f.btnMenu = 0;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.menuLongPress == 0);
+    CHECK(res.menuTogglePalette == 0);
 
     // 2. PALETTE_HOVER_ROW (Review #4): A=play/pause in EVERY non-adjust column!
     screenInputInit(&st);

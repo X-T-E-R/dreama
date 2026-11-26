@@ -428,4 +428,24 @@ class StreamSettingsMapperTest {
         assertEquals(BitratePreset.AUTO, BitratePreset.fromVrQuickCell(1))
         assertEquals(BitratePreset.SHARP, BitratePreset.fromVrQuickCell(2))
     }
+
+    @Test
+    fun g5bPaletteRaiseToShowAndDebugPokeRoundTripWithPreferenceConfiguration() {
+        val store = MapPrefsStore()
+        val defSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val defCfg = PreferenceConfiguration.readPreferences(store, false)
+        assertTrue("Raise-to-show defaults ON per §6.3", defSnap.paletteRaiseToShow)
+        assertTrue(defCfg.vrPaletteRaiseToShow)
+        assertFalse("Debug controller poke defaults OFF per §6.3", defSnap.debugPalettePoke)
+        assertFalse(defCfg.vrPaletteDebugPoke)
+
+        StreamSettingsMapper.setPaletteRaiseToShow(store, false)
+        StreamSettingsMapper.setDebugPalettePoke(store, true)
+        val updatedSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val updatedCfg = PreferenceConfiguration.readPreferences(store, false)
+        assertFalse(updatedSnap.paletteRaiseToShow)
+        assertFalse(updatedCfg.vrPaletteRaiseToShow)
+        assertTrue(updatedSnap.debugPalettePoke)
+        assertTrue(updatedCfg.vrPaletteDebugPoke)
+    }
 }

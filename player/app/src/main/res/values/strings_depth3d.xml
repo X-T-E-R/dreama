@@ -872,4 +872,20 @@
     <string name="settings_danmaku_reset_zone_btn">恢复默认</string>
     <string name="settings_debug_lift_inside_title">调试：放开屏内漂浮上限</string>
     <string name="settings_debug_lift_inside_sub">仅 Debug 构建可见：取消屏内 10%% 漂浮上限用于对比边缘窗口违和感</string>
+
+    <!-- G5b: Raise-to-show hand palette & near-ray interaction (§6.3) -->
+    <string name="settings_palette_raise_title">抬手显示调色板</string>
+    <string name="settings_palette_raise_sub">抬起手柄并将正面转向自己时自动显示；播放中长按 ≡ 可随时开关</string>
+    <string name="settings_palette_debug_poke_title">调试：手柄戳调色板</string>
+    <string name="settings_palette_debug_poke_sub">仅 Debug 构建可见：开启后可用另一只手柄前端轻触调色板测试近距离操作</string>
+    <string name="vr_toast_raise_off">抬手显示 已关 · 长按 ≡ 打开</string>
+    <string name="vr_toast_raise_on">抬手显示 已开</string>
+    <string name="vr_toast_left_hand_discovery">射线可以换到左手：设置 › 手柄与手势</string>
+    <string name="vr_toast_right_hand_discovery">射线可以换到右手：设置 › 手柄与手势</string>
+    <string name="vr_hint_raise_intro_left">抬起左手，看看手柄</string>
+    <string name="vr_hint_raise_intro_right">抬起右手，看看手柄</string>
+    <string name="vr_hint_raise_controls">放下手就收起 · 按 ≡ 可以钉在空中</string>
+    <string name="vr_hint_bar_try_raise_left">下次抬起左手就能看到</string>
+    <string name="vr_hint_bar_try_raise_right">下次抬起右手就能看到</string>
+    <string name="vr_hint_hand_tired_pin">手酸了可以按 ≡ 钉在空中</string>
 </resources>

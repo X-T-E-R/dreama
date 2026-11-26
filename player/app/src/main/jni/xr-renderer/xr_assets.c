@@ -1227,7 +1227,42 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteRowMask(JNIEnv* env,
     }
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.hasRowMask = 1;
-    ctx->localPending.rowMask = mask & 0xF;
+    // Bits 0..3: adjustable rows; bits 4..7: continuous slider rows (§6.3 near-ray drag vs release-lock)
+    ctx->localPending.rowMask = mask & 0xFF;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteOptions(JNIEnv* env, jobject thiz,
+                                                                    jlong handle,
+                                                                    jboolean raiseToShow,
+                                                                    jboolean debugPoke) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasRaiseToShow = 1;
+    ctx->localPending.raiseToShow = raiseToShow ? 1 : 0;
+    ctx->localPending.hasDebugPoke = 1;
+#ifdef XR_DEBUG_KNOBS
+    ctx->localPending.debugPoke = debugPoke ? 1 : 0;
+#else
+    (void)debugPoke;
+    ctx->localPending.debugPoke = 0;
+#endif
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeMarkPaletteEdited(JNIEnv* env, jobject thiz,
+                                                                    jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.markEdited = 1;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 

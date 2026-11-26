@@ -297,6 +297,11 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_DMZONE_EFF_OVERHANG_TENTHS + 1, XrShared.IN_DMZONE_EFF_GAP_TENTHS)
         assertEquals(XrShared.IN_DMZONE_EFF_GAP_TENTHS + 1, XrShared.IN_DMZONE_EFF_ROWS)
         assertEquals(XrShared.IN_DMZONE_EFF_ROWS + 1, XrShared.IN_TRANSPORT_YIELD_V)
-        assertEquals(XrShared.IN_TRANSPORT_YIELD_V + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_TRANSPORT_YIELD_V + 1, XrShared.IN_PALETTE_RAISE_ENABLED)
+        assertEquals(XrShared.IN_PALETTE_RAISE_ENABLED + 1, XrShared.IN_PALETTE_RAISE_TOGGLED)
+        assertEquals(XrShared.IN_PALETTE_RAISE_TOGGLED + 1, XrShared.IN_PALETTE_SHOWN_BY_RAISE)
+        assertEquals(XrShared.IN_PALETTE_SHOWN_BY_RAISE + 1, XrShared.IN_PALETTE_LEFT_HAND_HINT)
+        assertEquals(XrShared.IN_PALETTE_LEFT_HAND_HINT + 1, XrShared.IN_PALETTE_NEAR_RAY)
+        assertEquals(XrShared.IN_PALETTE_NEAR_RAY + 1, XrShared.IN_SLOTS)
     }
 }

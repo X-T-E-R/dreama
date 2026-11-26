@@ -118,11 +118,14 @@
 #define PALETTE_TAB_SUBTITLE 3
 #define PALETTE_TAB_COUNT 4
 
-// Palette haptic pulse kinds requested from Java or native
+// Palette haptic pulse kinds requested from Java or native (ray-hand only per §6.3)
 #define PALETTE_HAPTIC_NONE 0
-#define PALETTE_HAPTIC_TICK 1
-#define PALETTE_HAPTIC_DETENT 2
-#define PALETTE_HAPTIC_LIMIT 3
+#define PALETTE_HAPTIC_LAND 1
+#define PALETTE_HAPTIC_ROW 2
+#define PALETTE_HAPTIC_TICK 3
+#define PALETTE_HAPTIC_CLICK 4
+#define PALETTE_HAPTIC_DETENT 5
+#define PALETTE_HAPTIC_LIMIT 6
 
 // 3D source format modes (Tab 0 row 1)
 #define STEREO_SRC_AUTO 0
@@ -344,7 +347,13 @@
 #define IN_DMZONE_EFF_GAP_TENTHS (IN_DMZONE_EFF_OVERHANG_TENTHS + 1)
 #define IN_DMZONE_EFF_ROWS (IN_DMZONE_EFF_GAP_TENTHS + 1)
 #define IN_TRANSPORT_YIELD_V (IN_DMZONE_EFF_ROWS + 1)
-#define IN_SLOTS    (IN_TRANSPORT_YIELD_V + 1)
+// depth3d G5b: raise-to-show hand palette, near ray, ≡ long-press toggle & left-hand discovery
+#define IN_PALETTE_RAISE_ENABLED (IN_TRANSPORT_YIELD_V + 1)
+#define IN_PALETTE_RAISE_TOGGLED (IN_PALETTE_RAISE_ENABLED + 1)
+#define IN_PALETTE_SHOWN_BY_RAISE (IN_PALETTE_RAISE_TOGGLED + 1)
+#define IN_PALETTE_LEFT_HAND_HINT (IN_PALETTE_SHOWN_BY_RAISE + 1)
+#define IN_PALETTE_NEAR_RAY (IN_PALETTE_LEFT_HAND_HINT + 1)
+#define IN_SLOTS    (IN_PALETTE_NEAR_RAY + 1)
 
 #define STEREO_UNAVAIL_DEPTH     1
 #define STEREO_UNAVAIL_SWAPCHAIN 2

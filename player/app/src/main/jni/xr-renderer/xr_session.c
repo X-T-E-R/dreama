@@ -664,11 +664,23 @@ static void handleSessionStateChange(XrCtx* ctx, XrSessionState newState) {
         case XR_SESSION_STATE_FOCUSED:
             if (!ctx->everFocused) {
                 LOGEV("session focused for the first time");
+                if (ctx->localMedia) {
+                    paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
+                }
             }
             ctx->everFocused = 1;
             displayFocused(ctx);
             break;
+        case XR_SESSION_STATE_VISIBLE:
+        case XR_SESSION_STATE_SYNCHRONIZED:
+            if (ctx->localMedia) {
+                paletteOnSystemOverlay(&ctx->palette, nowNs());
+            }
+            break;
         case XR_SESSION_STATE_STOPPING:
+            if (ctx->localMedia) {
+                paletteOnSystemOverlay(&ctx->palette, nowNs());
+            }
             checkXr(xrEndSession(ctx->session), "xrEndSession");
             ctx->sessionRunning = 0;
             ctx->sessionEnds++;
@@ -707,6 +719,9 @@ static void pollEvents(XrCtx* ctx) {
                         (XrEventDataReferenceSpaceChangePending*)&event;
                 if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
                     recentreScreen(ctx);
+                    if (ctx->localMedia) {
+                        paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
+                    }
                     // The head jumps in the space when the change lands, which
                     // head aim must not read as a turn. The change time can
                     // come back as 0 or ahead of when it really lands, so a

@@ -1287,6 +1287,28 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
+                    item("palette-raise-to-show") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_palette_raise_title),
+                            sub = stringResource(R.string.settings_palette_raise_sub),
+                        ) {
+                            WallSwitch(snapshot.paletteRaiseToShow) {
+                                update { StreamSettingsMapper.setPaletteRaiseToShow(store, it) }
+                            }
+                        }
+                    }
+                    if (BuildConfig.DEBUG) {
+                        item("palette-debug-poke") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_palette_debug_poke_title),
+                                sub = stringResource(R.string.settings_palette_debug_poke_sub),
+                            ) {
+                                WallSwitch(snapshot.debugPalettePoke) {
+                                    update { StreamSettingsMapper.setDebugPalettePoke(store, it) }
+                                }
+                            }
+                        }
+                    }
                     item("hand-tracking") {
                         SettingRow(
                             title = stringResource(R.string.settings_hand_tracking_title),

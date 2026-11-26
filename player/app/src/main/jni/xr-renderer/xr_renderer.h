@@ -1438,6 +1438,20 @@ typedef struct XrCtx {
     int paletteDragHand;
     int paletteSliderDragging;
     int paletteSliderHand;
+    // depth3d G5b: raise-to-show, near ray, 60 ms lookback click, left-hand discovery & palm/poke joints
+    int paletteNearRayActive;
+    int paletteRayOnLastFrame;
+    int paletteShownByRaiseOut;
+    int paletteRaiseToggledOut;
+    int paletteLeftHandHintOut;
+    float paletteClickPxOut;
+    float paletteClickPyOut;
+    int paletteHapticHand;
+    XrPosef palmPose[HAND_COUNT];
+    int palmValid[HAND_COUNT];
+    int palmOpen[HAND_COUNT];
+    Vec3 indexTipPos[HAND_COUNT];
+    int indexTipValid[HAND_COUNT];
     XrSwapchain paletteSwapchain;
     uint32_t paletteImageCount;
     XrSwapchainImageOpenGLESKHR* paletteImages;
@@ -1464,6 +1478,11 @@ typedef struct XrCtx {
         int handRight;
         int hasRowMask;
         int rowMask;
+        int hasRaiseToShow;
+        int raiseToShow;
+        int hasDebugPoke;
+        int debugPoke;
+        int markEdited;
         int barOpen;
         int pinToggle;
         int close;

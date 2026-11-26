@@ -897,6 +897,27 @@ class PaletteController(
         return mask
     }
 
+    /** Bitmask of rows 0..3 on the active tab/page whose control is a continuous slider track (§6.3). */
+    fun sliderRowMask(): Int {
+        var mask = 0
+        val page = activePage
+        for (r in 0 until XrShared.PALETTE_MAX_ROWS) {
+            if (!isRowAdjustable(activeTab, page, r)) continue
+            val kind = rowKind(activeTab, page, r)
+            if (kind == RowControlKind.SLIDER || kind == RowControlKind.FLOAT_SLIDER) {
+                mask = mask or (1 shl r)
+            }
+        }
+        return mask
+    }
+
+    /**
+     * Packed 8-bit row mask passed to native `nativeSetPaletteRowMask`:
+     * bits 0..3 = adjustable rows (`activeRowMask`), bits 4..7 = continuous slider rows (`sliderRowMask`)
+     * so native §6.3 near-ray distinguishes immediate slider drag from 32 px release-lock discrete clicks.
+     */
+    fun nativeRowMask(): Int = (activeRowMask() and 0x0F) or ((sliderRowMask() and 0x0F) shl 4)
+
     fun isRowAdjustable(tab: Int, page: Int, row: Int): Boolean = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
             0 -> strengthDisabledMessage == null
@@ -2605,3 +2626,85 @@ data class StereoRenderParams(
     val depthLocal: Float,
     val sourceFormat: StereoSourceFormat,
 )
+
+/**
+ * Pure-Kotlin state tracker for §6.3 raise-to-show first-time hints and the 20 s tired-hand pin hint.
+ * Keeps all session-scoped timing logic deterministically testable on JVM without Android clocks.
+ */
+class PaletteHintTracker {
+    private var handHoldStartMs: Long = -1L
+    private var editedDuringHandHold: Boolean = false
+    private var tiredHandHintShownThisSession: Boolean = false
+    private var barSeenVisibleThisSession: Boolean = false
+    private var introCheckedThisSession: Boolean = false
+
+    @Synchronized
+    fun resetForNewVideo() {
+        handHoldStartMs = -1L
+        editedDuringHandHold = false
+        tiredHandHintShownThisSession = false
+        barSeenVisibleThisSession = false
+        introCheckedThisSession = false
+    }
+
+    /**
+     * Called on each control-bar visibility tick: returns true ONCE per install right after
+     * the control bar first fades out during normal playback (§6.3, §6.7: never while bar is visible).
+     */
+    @Synchronized
+    fun onBarVisibilityTick(barVisible: Boolean, playing: Boolean, store: com.limelight.local.stream.PrefsStore): Boolean {
+        if (barVisible) {
+            barSeenVisibleThisSession = true
+            return false
+        }
+        if (playing && barSeenVisibleThisSession && !introCheckedThisSession) {
+            introCheckedThisSession = true
+            return PaletteStore.consumeRaiseIntroHint(store)
+        }
+        return false
+    }
+
+    /** Updates continuous hand-mounted hold tracking; returns true if the 20 s tired-hand hint should fire now. */
+    @Synchronized
+    fun onPaletteState(open: Boolean, pinned: Boolean, editedNow: Boolean, nowMs: Long): Boolean {
+        if (!open || pinned) {
+            handHoldStartMs = -1L
+            editedDuringHandHold = false
+            return false
+        }
+        if (handHoldStartMs < 0L) {
+            handHoldStartMs = nowMs
+            editedDuringHandHold = false
+        }
+        if (editedNow) {
+            editedDuringHandHold = true
+        }
+        return checkTiredHandDue(open, pinned, nowMs)
+    }
+
+    /** Returns remaining ms until the 20 s tired-hand hint is due, or -1 if not currently armed. */
+    @Synchronized
+    fun remainingTiredHandDelayMs(nowMs: Long): Long {
+        if (tiredHandHintShownThisSession || handHoldStartMs < 0L || !editedDuringHandHold) {
+            return -1L
+        }
+        return (TIRED_HAND_THRESHOLD_MS - (nowMs - handHoldStartMs)).coerceAtLeast(0L)
+    }
+
+    /** Checks whether the 20 s tired-hand hint has reached its threshold and marks it shown for this session. */
+    @Synchronized
+    fun checkTiredHandDue(open: Boolean, pinned: Boolean, nowMs: Long): Boolean {
+        if (tiredHandHintShownThisSession || !open || pinned || handHoldStartMs < 0L || !editedDuringHandHold) {
+            return false
+        }
+        if (nowMs - handHoldStartMs >= TIRED_HAND_THRESHOLD_MS) {
+            tiredHandHintShownThisSession = true
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        const val TIRED_HAND_THRESHOLD_MS = 20_000L
+    }
+}

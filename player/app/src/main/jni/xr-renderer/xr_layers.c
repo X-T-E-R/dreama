@@ -411,17 +411,18 @@ static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     }
 }
 
-// depth3d G2: single-quad VR Quick Palette layer (1024x768 -> 20x15 cm, §6.3 & §6.5).
+// depth3d G2/G5b: single-quad VR Quick Palette layer (1024x768 -> 20x15 cm, 0.96->1.0 fade-in scale).
 static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
                           ctx->paletteArtReady, ctx->palettePose.alpha)
             || ctx->paletteSwapchain == XR_NULL_HANDLE) {
         return;
     }
+    float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
     const void* next = fadeNext(ctx, layers, FADE_SLOT_PALETTE, 1, ctx->palettePose.alpha);
     quadLayer(&layers->palette, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
               ctx->paletteSwapchain, PALETTE_TEX_W, PALETTE_TEX_H, view->space,
-              ctx->palettePose.pose, PALETTE_W_M, PALETTE_H_M);
+              ctx->palettePose.pose, PALETTE_W_M * s, PALETTE_H_M * s);
     pushLayer(ctx, layers, &layers->palette);
 }
 
@@ -1465,7 +1466,12 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             }
         }
 
-        if (length > 0.10f && beamShown) {
+        int nearPalette = ctx->localMedia && ctx->paletteNearRayActive
+                && (ctx->hoverKind == HOVER_PALETTE || ctx->hoverKind == HOVER_PALETTE_DEADZONE);
+        float minBeamLen = nearPalette ? 0.015f : 0.10f;
+        float drawBeamW = nearPalette ? (ctx->beamWidth * PALETTE_NEAR_BEAM_WIDTH_SCALE) : ctx->beamWidth;
+
+        if (length > minBeamLen && beamShown && !(nearPalette && ctx->paletteHit.isPoke)) {
             beamX = vecNorm(beamX);
             Vec3 beamZ = vecCross(beamX, beamY);
             XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
@@ -1473,30 +1479,43 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 
             quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                       ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
-                      ctx->beamWidth, length);
+                      drawBeamW, length);
             pushLayer(ctx, layers, &layers->beam);
         }
 
         // Cursor sits just off the surface facing the viewer, which works
-        // on the cylinder as well as the flat screen. Independent of the
-        // ribbon: a gaze has a cursor and no ray, a ray aimed at nothing
-        // has no cursor.
+        // on the cylinder as well as the flat screen. In G5b near-ray mode,
+        // the 0.6 cm dot sits flush on the palette plane on the same cursor layer.
         if (!ctx->beamFree) {
-            // As wide as the distance asks, so it looks the same size near or far
-            Vec3 toHead = vecSub(head, end);
-            float away = sqrtf(vecDot(toHead, toHead));
-            float dotSize = pointerDotSize(away);
-            if (fabsf(dotSize - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
-                LOGI("cursor dot %.1f cm across at %.2f m", dotSize * 100.0f, away);
-                ctx->dotSizeSaid = dotSize;
+            XrPosef dotPose;
+            float dotSize;
+            if (nearPalette && ctx->palettePose.visible) {
+                dotSize = PALETTE_NEAR_CURSOR_M;
+                Vec3 palNLocal = { 0.0f, 0.0f, 1.0f };
+                Vec3 palN = quatRotate(ctx->palettePose.pose.orientation, palNLocal);
+                dotPose.orientation = ctx->palettePose.pose.orientation;
+                dotPose.position.x = end.x + palN.x * 0.002f;
+                dotPose.position.y = end.y + palN.y * 0.002f;
+                dotPose.position.z = end.z + palN.z * 0.002f;
             }
-            Vec3 dotZ = vecNorm(toHead);
-            Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
-            Vec3 dotX = vecNorm(vecCross(worldUp, dotZ));
-            Vec3 dotY = vecCross(dotZ, dotX);
-            XrPosef dotPose = { quatFromBasis(dotX, dotY, dotZ),
-                                { end.x + dotZ.x * 0.012f, end.y + dotZ.y * 0.012f,
-                                  end.z + dotZ.z * 0.012f } };
+            else {
+                // As wide as the distance asks, so it looks the same size near or far
+                Vec3 toHeadDot = vecSub(head, end);
+                float away = sqrtf(vecDot(toHeadDot, toHeadDot));
+                dotSize = pointerDotSize(away);
+                if (fabsf(dotSize - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
+                    LOGI("cursor dot %.1f cm across at %.2f m", dotSize * 100.0f, away);
+                    ctx->dotSizeSaid = dotSize;
+                }
+                Vec3 dotZ = vecNorm(toHeadDot);
+                Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+                Vec3 dotX = vecNorm(vecCross(worldUp, dotZ));
+                Vec3 dotY = vecCross(dotZ, dotX);
+                dotPose.orientation = quatFromBasis(dotX, dotY, dotZ);
+                dotPose.position.x = end.x + dotZ.x * 0.012f;
+                dotPose.position.y = end.y + dotZ.y * 0.012f;
+                dotPose.position.z = end.z + dotZ.z * 0.012f;
+            }
 
             quadLayer(&layers->dot, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                       ctx->pointerSwapchain, PTR_TEX_W, PTR_DOT_H, view->space, dotPose,

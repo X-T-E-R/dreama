@@ -67,6 +67,15 @@ object PaletteStore {
     const val KEY_LEGACY_DANMAKU_MODE = "vr_danmaku_mode"
     const val MAX_DMZONE_HOVER_HINTS = 3
 
+    // G5b §6.3 raise-to-show first-time hints & left-handed discovery counters
+    const val KEY_HINT_RAISE_INTRO_SHOWN = "vr_palette_hint_raise_intro_shown"
+    const val KEY_HINT_RAISE_SHOWN_COUNT = "vr_palette_hint_raise_shown_count"
+    const val KEY_HINT_EVER_RAISED = "vr_palette_hint_ever_raised"
+    const val KEY_HINT_BAR_TRY_RAISE_COUNT = "vr_palette_hint_bar_try_raise_count"
+    const val KEY_HINT_LEFT_HAND_DISCOVERY_SHOWN = "vr_palette_hint_left_hand_discovery_shown"
+    const val MAX_RAISE_SHOWN_HINTS = 3
+    const val MAX_BAR_TRY_RAISE_HINTS = 3
+
     const val KEY_SUB_TEXT_SIZE = "vr_sub_text_size"
     const val KEY_SUB_BITMAP_SCALE = "vr_sub_bitmap_scale"
     const val KEY_SUB_POS_TENTHS = "vr_sub_pos_tenths"
@@ -136,6 +145,61 @@ object PaletteStore {
         val count = store.getInt(KEY_DMZONE_HOVER_HINT_COUNT, 0)
         if (count >= MAX_DMZONE_HOVER_HINTS) return false
         store.putInt(KEY_DMZONE_HOVER_HINT_COUNT, count + 1)
+        return true
+    }
+
+    /** §6.3: Reads raise-to-show toggle (shared with Settings › 手柄与手势). */
+    @JvmStatic
+    fun isRaiseToShowEnabled(store: PrefsStore): Boolean = store.getBoolean(
+        PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING,
+        PreferenceConfiguration.DEFAULT_VR_PALETTE_RAISE_TO_SHOW,
+    )
+
+    /** §6.3: Persists raise-to-show toggle when toggled via long-press ≡ in playback. */
+    @JvmStatic
+    fun setRaiseToShowEnabled(store: PrefsStore, enabled: Boolean) {
+        store.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, enabled)
+    }
+
+    /** §6.3: First-playback intro hint right after control bar first fades out (1x ever). */
+    @JvmStatic
+    fun consumeRaiseIntroHint(store: PrefsStore): Boolean {
+        if (!isRaiseToShowEnabled(store)) return false
+        if (store.getBoolean(KEY_HINT_RAISE_INTRO_SHOWN, false)) return false
+        store.putBoolean(KEY_HINT_RAISE_INTRO_SHOWN, true)
+        return true
+    }
+
+    /** §6.3: First 3x appearances via raise-to-show ("放下手就收起 · 按 ≡ 可以钉在空中"); also stops Bar hint forever. */
+    @JvmStatic
+    fun consumeRaiseShownHint(store: PrefsStore): Boolean {
+        val count = store.getInt(KEY_HINT_RAISE_SHOWN_COUNT, 0)
+        val allow = count < MAX_RAISE_SHOWN_HINTS
+        store.batch { b ->
+            b.putBoolean(KEY_HINT_EVER_RAISED, true)
+            if (allow) {
+                b.putInt(KEY_HINT_RAISE_SHOWN_COUNT, count + 1)
+            }
+        }
+        return allow
+    }
+
+    /** §6.3: Bar "调整" hint ("下次抬起左手就能看到"): max 3x AND stops permanently once user raises hand even once. */
+    @JvmStatic
+    fun consumeBarTryRaiseHint(store: PrefsStore): Boolean {
+        if (!isRaiseToShowEnabled(store)) return false
+        if (store.getBoolean(KEY_HINT_EVER_RAISED, false)) return false
+        val count = store.getInt(KEY_HINT_BAR_TRY_RAISE_COUNT, 0)
+        if (count >= MAX_BAR_TRY_RAISE_HINTS) return false
+        store.putInt(KEY_HINT_BAR_TRY_RAISE_COUNT, count + 1)
+        return true
+    }
+
+    /** §6.3: Left-handed discovery hint (1x ever after 3x mount-hand trigger in 3s). */
+    @JvmStatic
+    fun consumeLeftHandDiscoveryHint(store: PrefsStore): Boolean {
+        if (store.getBoolean(KEY_HINT_LEFT_HAND_DISCOVERY_SHOWN, false)) return false
+        store.putBoolean(KEY_HINT_LEFT_HAND_DISCOVERY_SHOWN, true)
         return true
     }
 

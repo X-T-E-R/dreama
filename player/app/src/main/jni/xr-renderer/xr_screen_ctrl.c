@@ -938,6 +938,8 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         }
         st->trigState = in->triggerDown ? SCREEN_HOLD_CANCELLED : SCREEN_HOLD_IDLE;
         st->gripState = in->gripDown ? SCREEN_GRIP_CANCELLED : SCREEN_GRIP_IDLE;
+        st->menuDownNs = 0;
+        st->menuLongFired = 0;
         out->fovDeg = st->adjustFovDeg;
         out->distM = st->adjustDistM;
         out->diagonalInches = screenDiagonalInches(out->fovDeg, out->distM);
@@ -960,6 +962,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     int bEdge = in->btnB && !st->prevB;
     int yEdge = in->btnY && !st->prevY;
     int menuEdge = in->btnMenu && !st->prevMenu;
+    int menuRelease = !in->btnMenu && st->prevMenu;
     int rClickEdge = in->rStickClick && !st->prevRStickClick;
 
     float rx = in->rStickX;
@@ -1119,6 +1122,8 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
 
     // 4. Step active screen adjust (stick or hand-tracking)
     if (st->adjustActive) {
+        st->menuDownNs = 0;
+        st->menuLongFired = 0;
         if (st->adjustByHand) {
             stepHandAdjust(st, in, out);
         }
@@ -1136,7 +1141,20 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             out->yToggleDanmaku = 1;
         }
         if (menuEdge) {
-            out->menuTogglePalette = 1;
+            st->menuDownNs = in->nowNs;
+            st->menuLongFired = 0;
+        }
+        if (in->btnMenu && !st->menuLongFired && st->menuDownNs != 0
+                && (in->nowNs - st->menuDownNs) >= SCREEN_MENU_LONG_PRESS_NS) {
+            st->menuLongFired = 1;
+            out->menuLongPress = 1;
+        }
+        if (menuRelease) {
+            if (!st->menuLongFired && st->menuDownNs != 0) {
+                out->menuTogglePalette = 1;
+            }
+            st->menuDownNs = 0;
+            st->menuLongFired = 0;
         }
         if (rClickEdge && in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_ROW) {
             out->paletteRowReset = 1;
