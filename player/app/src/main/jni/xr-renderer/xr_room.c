@@ -630,6 +630,39 @@ void worldEyeSize(XrCtx* ctx, int* outW, int* outH) {
     *outH = eyeH;
 }
 
+// Creates the side-by-side eye swapchain + FBO + depth buffer ONLY when a baked 3D room is entered.
+static int ensureRoomSwapchain(XrCtx* ctx) {
+    if (ctx->roomSwapchain != XR_NULL_HANDLE && ctx->roomFbo != 0) {
+        return 1;
+    }
+    if (ctx->session == XR_NULL_HANDLE) {
+        return 0;
+    }
+    int eyeW = 0;
+    int eyeH = 0;
+    worldEyeSize(ctx, &eyeW, &eyeH);
+    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create room swapchain",
+                            &ctx->roomSwapchain, &ctx->roomImages, &ctx->roomImageCount)) {
+        return 0;
+    }
+    LOGEV("swapchains alive %d with the room's", ctx->swapchainsAlive);
+
+    glGenRenderbuffers(1, &ctx->roomDepthBuffer);
+    glBindRenderbuffer(GL_RENDERBUFFER, ctx->roomDepthBuffer);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eyeW * ROOM_EYES, eyeH);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    glGenFramebuffers(1, &ctx->roomFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
+                              ctx->roomDepthBuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    ctx->roomEyeWidth = eyeW;
+    ctx->roomEyeHeight = eyeH;
+    return 1;
+}
+
 // Brings up everything the room draws with, the first frame that asks for it.
 // A swapchain made mid session, the way the panels' art arrives.
 static int initRoom(XrCtx* ctx) {
@@ -643,33 +676,13 @@ static int initRoom(XrCtx* ctx) {
 
     // The side by side colour swapchain and the depth buffer come to a couple
     // of hundred megabytes, which is the reason none of it exists until a room
-    // is picked
+    // is actually entered
     int tier = ctx->envResTier;
-    int eyeW;
-    int eyeH;
-    worldEyeSize(ctx, &eyeW, &eyeH);
-
-    // Side by side, the same arrangement the video swapchain uses in stereo
-    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create room swapchain",
-                            &ctx->roomSwapchain, &ctx->roomImages, &ctx->roomImageCount)) {
+    if (!ensureRoomSwapchain(ctx)) {
         return 0;
     }
-    LOGEV("swapchains alive %d with the room's", ctx->swapchainsAlive);
-
-    // The one pass in here that needs a depth buffer, since it is the only one
-    // drawing geometry that can be in front of other geometry
-    glGenRenderbuffers(1, &ctx->roomDepthBuffer);
-    glBindRenderbuffer(GL_RENDERBUFFER, ctx->roomDepthBuffer);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eyeW * ROOM_EYES, eyeH);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-
-    // Colour comes from whichever swapchain image the frame acquires, so only
-    // the depth attachment can be made once
-    glGenFramebuffers(1, &ctx->roomFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
-                              ctx->roomDepthBuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    int eyeW = ctx->roomEyeWidth;
+    int eyeH = ctx->roomEyeHeight;
 
     GLuint vs = compileShader(GL_VERTEX_SHADER, ROOM_VERTEX_SRC);
     GLuint fs = compileShader(GL_FRAGMENT_SHADER, ROOM_FRAGMENT_SRC);
@@ -739,13 +752,12 @@ static int initRoom(XrCtx* ctx) {
     return 1;
 }
 
-// Where both eyes are this frame. Only the room needs this, so it is only
-// asked for while a room is on.
-static int locateRoomViews(XrCtx* ctx) {
+// Where both eyes are this frame in the requested reference space.
+static int locateViewsInSpace(XrCtx* ctx, XrSpace space) {
     XrViewLocateInfo locateInfo = { XR_TYPE_VIEW_LOCATE_INFO };
     locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     locateInfo.displayTime = ctx->predictedDisplayTime;
-    locateInfo.space = ctx->localSpace;
+    locateInfo.space = space;
 
     XrViewState state = { XR_TYPE_VIEW_STATE };
     XrView views[ROOM_EYES];
@@ -771,6 +783,10 @@ static int locateRoomViews(XrCtx* ctx) {
     }
     ctx->roomViewsValid = 1;
     return 1;
+}
+
+static int locateRoomViews(XrCtx* ctx) {
+    return locateViewsInSpace(ctx, ctx->localSpace);
 }
 
 // Everything the room has to have built or rebuilt before it can be drawn.

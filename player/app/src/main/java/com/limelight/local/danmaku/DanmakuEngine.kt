@@ -177,7 +177,7 @@ class DanmakuEngine(
 
     /** Resolves current cross-screen / above / below / inside zone geometry matching `xr_overlay.c`. */
     fun computeZoneLayout(): DanmakuZoneLayout {
-        val fovW = screenFovDeg.coerceIn(30.0f, 90.0f)
+        val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
         return DanmakuDepthMath.resolveZoneLayout(
@@ -193,17 +193,20 @@ class DanmakuEngine(
             requestedOverhangDeg = settings.overhangDeg,
             requestedGapDeg = settings.gapDeg,
             requestedRows = settings.rows,
+            screenDistM = screenDistM,
         )
     }
 
     /** Computes current usable zone & track geometry matching §6.10 & §6.13 exactly. */
     fun computeLayoutMetrics(): TrackLayoutMetrics {
-        val fovW = screenFovDeg.coerceIn(30.0f, 90.0f)
+        val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
-        val fontDeg = settings.fontAngularDeg()
-        val pitchDeg = fontDeg * TRACK_PITCH_RATIO
         val zone = computeZoneLayout()
+        val isStrip = zone.effectivePos == DanmakuPosition.ABOVE || zone.effectivePos == DanmakuPosition.BELOW
+        val stripScale = if (isStrip) DanmakuDepthMath.stripDistanceScale(screenDistM) else 1.0f
+        val fontDeg = settings.fontAngularDeg() * stripScale
+        val pitchDeg = fontDeg * TRACK_PITCH_RATIO
 
         val topSkipDeg = max(0.0f, vFov * 0.5f - MAX_ELEVATION_DEG)
         val areaBotFrac = if (zone.effectivePos == DanmakuPosition.CROSS || zone.effectivePos == DanmakuPosition.INSIDE) {
@@ -212,10 +215,21 @@ class DanmakuEngine(
             0.5f
         }
 
-        // Preserve 0.9 : 1.0 : 1.1 ratio across depth bands while guaranteeing v_near <= 12 deg/s (§6.13)
+        // Preserve 0.9 : 1.0 : 1.1 ratio across depth bands while guaranteeing v_near <= 12 deg/s (§6.13).
+        // R5: Surround angular speed equals ABOVE strip's angular speed at the same speed setting
+        // (text drifts across the viewer's FOV at the same deg/s; comments simply stay longer on the 150° arc).
         val rawMidSpeed = fovW / settings.transitDurationSec()
         val scaleCap = min(1.0f, MAX_SCROLL_DEG_PER_SEC / max(0.01f, rawMidSpeed * 1.1f))
         val speedDegPerSec = rawMidSpeed * scaleCap
+
+        // R7: Pre-compensate horizontal glyph & gap scale on the lowered surround cylinder by
+        // 1 / cos(centerElev) so glyphs keep their natural 1:1 aspect ratio as seen by the viewer.
+        val centerElevDeg = (zone.topElevDeg + zone.botElevDeg) * 0.5f
+        val horizAspectScale = if (zone.effectivePos == DanmakuPosition.SURROUND) {
+            DanmakuDepthMath.surroundHorizScale(centerElevDeg)
+        } else {
+            1.0f
+        }
 
         // §6.13 density scaling: cap grows proportionally to W/S up to 2.0x (never exceeds DANMAKU_MAX_ITEMS)
         val widthRatio = (zone.widthDeg / fovW).coerceIn(1.0f, 2.0f)
@@ -230,6 +244,7 @@ class DanmakuEngine(
                 val topFixedRows = ceil(zone.rows / 2.0).toInt().coerceAtLeast(1)
                 max(1, zone.rows - topFixedRows)
             }
+            DanmakuPosition.SURROUND -> 1
             else -> min(MAX_BOTTOM_ROWS, scrollTracks)
         }
 
@@ -244,7 +259,7 @@ class DanmakuEngine(
             scrollTrackCount = scrollTracks,
             bottomTrackCount = bottomTracks,
             speedDegPerSec = speedDegPerSec,
-            gapDeg = settings.density.tailGapChars * fontDeg,
+            gapDeg = settings.density.tailGapChars * fontDeg * horizAspectScale,
             maxOnScreen = maxOnScreen,
             zoneWidthDeg = zone.widthDeg,
             overhangDeg = zone.overhangDeg,
@@ -253,11 +268,16 @@ class DanmakuEngine(
             texW = zone.texW,
             texH = zone.texH,
             zoneLayout = zone,
+            horizAspectScale = horizAspectScale,
+            stripScale = stripScale,
         )
     }
 
     /** Computes angular speed for a given depth band (`0.9 : 1.0 : 1.1` when layered, capped at 12°/s). */
     fun bandSpeedDegPerSec(m: TrackLayoutMetrics, band: DanmakuLayerBand, layered: Boolean): Float {
+        if (m.effectivePos == DanmakuPosition.SURROUND) {
+            return m.speedDegPerSec
+        }
         val mul = if (layered) band.speedScale() else 1.0f
         return min(MAX_SCROLL_DEG_PER_SEC, m.speedDegPerSec * mul)
     }
@@ -344,12 +364,13 @@ class DanmakuEngine(
         roomMaxWidthDeg: Float = this.roomMaxWidthDeg,
         screenCenterElevDeg: Float = this.screenCenterElevDeg,
     ) {
-        val f = fovDeg.coerceIn(30.0f, 90.0f)
+        val f = fovDeg.coerceIn(12.0f, 110.0f)
         val a = aspect.coerceIn(0.5f, 4.0f)
-        val d = distM.coerceIn(1.5f, 8.0f)
+        val d = distM.coerceIn(1.2f, 12.0f)
         val geomChanged = f != this.screenFovDeg || a != this.screenAspect || d != this.screenDistM
             || cylinderSupported != this.cylinderSupported || roomOn != this.roomOn
             || abs(roomMaxWidthDeg - this.roomMaxWidthDeg) > 0.25f
+            || abs(screenCenterElevDeg - this.screenCenterElevDeg) > 0.1f
         if (geomChanged || stereoActive != this.stereoActive || sourceFormat != this.sourceFormat) {
             dirtySnapshot = true
         }
@@ -972,9 +993,9 @@ class DanmakuEngine(
         val slot = atlas.allocate(patchW, patchH) ?: return null
 
         val fixedPhi = depthBands.phiFor(band)
-        val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
+        val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
         val itemHeightDeg = m.pitchDeg * fontScale
-        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * m.stripScale
         val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
         val yNormInArea = computeRowYNorm(raw.mode, trackIdx, m, itemHeightDeg, hNormInArea)
 
@@ -1037,15 +1058,17 @@ class DanmakuEngine(
         hNormInArea: Float,
     ): Float {
         val centerOffset = (m.pitchDeg - itemHeightDeg) * 0.5f
-        val topMarginDeg = DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * 0.5f
-        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        val texMarginDeg = DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * m.stripScale
+        val topMarginDeg = texMarginDeg * 0.5f
+        val padDeg = 0.25f * m.stripScale
+        val paddedHeightDeg = m.zoneHeightDeg + texMarginDeg
         val yDeg = topMarginDeg + when (mode) {
             DanmakuMode.BOTTOM -> {
                 val rowFromBottom = trackIdx + 1
-                m.zoneHeightDeg - 0.25f - rowFromBottom * m.pitchDeg + centerOffset
+                m.zoneHeightDeg - padDeg - rowFromBottom * m.pitchDeg + centerOffset
             }
             else -> {
-                0.25f + trackIdx * m.pitchDeg + centerOffset
+                padDeg + trackIdx * m.pitchDeg + centerOffset
             }
         }
         return (yDeg / paddedHeightDeg).coerceIn(0.0f, max(0.0f, 1.0f - hNormInArea))
@@ -1087,6 +1110,7 @@ class DanmakuEngine(
     private fun findFreeTopTrack(m: TrackLayoutMetrics): Int {
         val maxTopRows = when (m.effectivePos) {
             DanmakuPosition.ABOVE, DanmakuPosition.BELOW -> ceil(m.scrollTrackCount / 2.0).toInt().coerceAtLeast(1)
+            DanmakuPosition.SURROUND -> 1
             else -> m.scrollTrackCount
         }
         for (track in 0 until maxTopRows) {
@@ -1154,10 +1178,11 @@ class DanmakuEngine(
         depthBands: DanmakuDepthBands,
         newlySpawned: MutableList<ActiveDanmakuItem>,
     ) {
-        val isStrip = m.effectivePos == DanmakuPosition.ABOVE || m.effectivePos == DanmakuPosition.BELOW
+        val isStrip = m.effectivePos == DanmakuPosition.ABOVE || m.effectivePos == DanmakuPosition.BELOW ||
+            m.effectivePos == DanmakuPosition.SURROUND
         val scrollSlots = if (isStrip) m.scrollTrackCount.coerceIn(1, 5) else PREVIEW_BANDS.size
         val layered = depthBands.appliedSpreadPct > 0.1f
-        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * m.stripScale
         val spawnClockMs = if (paused) previewTimelineMs else timelineRealMs
         val flyInFromRight = previewSessionActive
         var spawnedAny = false
@@ -1190,7 +1215,7 @@ class DanmakuEngine(
             )
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH) ?: continue
-            val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
+            val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
             val itemHeightDeg = m.pitchDeg * fontScale
             val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
             val yNormInArea = computeRowYNorm(DanmakuMode.SCROLL, trackIdx, m, itemHeightDeg, hNormInArea)
@@ -1243,7 +1268,7 @@ class DanmakuEngine(
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH)
             if (slot != null) {
-                val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
+                val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
                 val itemHeightDeg = m.pitchDeg * fontScale
                 val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
                 val yNormInArea = computeRowYNorm(DanmakuMode.TOP, 0, m, itemHeightDeg, hNormInArea)
@@ -1481,8 +1506,10 @@ data class TrackLayoutMetrics(
     val zoneWidthDeg: Float = screenFovDeg,
     val overhangDeg: Float = 0.0f,
     val zoneHeightDeg: Float = areaBottomDeg,
-    val effectivePos: DanmakuPosition = DanmakuPosition.CROSS,
+    val effectivePos: DanmakuPosition = DanmakuPosition.ABOVE,
     val texW: Int = XrShared.DANMAKU_TEX_W,
     val texH: Int = XrShared.DANMAKU_TEX_H,
     val zoneLayout: DanmakuZoneLayout? = null,
+    val horizAspectScale: Float = 1.0f,
+    val stripScale: Float = 1.0f,
 )

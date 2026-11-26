@@ -846,3 +846,29 @@ const char* const DANMAKU_SHADOW_FRAGMENT_SRC =
     "    if (mask <= 0.003) discard;\n"
     "    fragColor = vec4(0.055, 0.059, 0.071, 1.0) * mask;\n"
     "}\n";
+
+// Part B surround danmaku !cylinderSupported fallback: renders N flat tangent segments (<= 6 deg
+// each) into a single stereo projection layer sampling the composited danmaku texture.
+const char* const DANMAKU_SURROUND_FALLBACK_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec3 a_pos;\n"
+    "layout(location = 1) in vec2 a_uv;\n"
+    "uniform mat4 u_viewProj;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    gl_Position = u_viewProj * vec4(a_pos, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "}\n";
+
+const char* const DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "in vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    vec4 c = texture(u_tex, v_uv);\n"
+    "    if (c.a <= 0.002) discard;\n"
+    "    fragColor = c;\n"
+    "}\n";

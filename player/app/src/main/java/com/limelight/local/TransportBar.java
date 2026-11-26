@@ -29,17 +29,18 @@ final class TransportBar {
     static final int TEX_H = XrShared.TRANSPORT_HEIGHT;
     private static final float MARGIN = XrShared.TRANSPORT_MARGIN_FRAC;
 
-    // Texture x of each part inside 1536x112 strip (matches vr-palette.html bar view)
+    // Texture x of each part inside 1536x112 strip:
+    // A3: 「调整」 is shown ONLY while hand tracking is the active input (no controllers).
     private static final float BTN_END = 120f;
     private static final float TRACK_START = 330f;
-    // Right-hand buttons: 「调整」 always shown; 「弹」 shown only when source supports danmaku
-    private static final float ADJUST_X0 = TEX_W - 188f;     // 1348
-    private static final float ADJUST_X1 = TEX_W - 24f;      // 1512
-    private static final float DANMAKU_X0 = ADJUST_X0 - 94f; // 1254
-    private static final float DANMAKU_X1 = ADJUST_X0 - 16f; // 1332
+    private static final float ADJUST_X0 = TEX_W - 188f;          // 1348 (hand-tracking only)
+    private static final float ADJUST_X1 = TEX_W - 24f;           // 1512
+    private static final float DANMAKU_W = 78f;
+    private static final float DANMAKU_X1_NO_ADJ = TEX_W - 24f;   // 1512
+    private static final float DANMAKU_X0_NO_ADJ = DANMAKU_X1_NO_ADJ - DANMAKU_W; // 1434
+    private static final float DANMAKU_X1_WITH_ADJ = ADJUST_X0 - 16f; // 1332
+    private static final float DANMAKU_X0_WITH_ADJ = DANMAKU_X1_WITH_ADJ - DANMAKU_W; // 1254
     private static final float TIME_RIGHT_W = 190f;
-    private static final float TRACK_END_PLAIN = ADJUST_X0 - TIME_RIGHT_W;    // 1158
-    private static final float TRACK_END_DANMAKU = DANMAKU_X0 - TIME_RIGHT_W; // 1064
 
     // Error state pill buttons on the right of the strip
     private static final float ERR_RETRY_X0 = TEX_W - 436f;
@@ -54,6 +55,7 @@ final class TransportBar {
     private int next;
     private volatile float aspect;  // effective display width over height
     private volatile float yieldVFrac; // downward shift fraction when BELOW danmaku zone is active
+    private volatile float barScale = 1.0f; // R9: physical scale >= 1.0 to hold >= 2.2 deg angular height
 
     TransportBar(int videoWidth, int videoHeight) {
         aspect = (float) videoWidth / Math.max(1, videoHeight);
@@ -70,6 +72,12 @@ final class TransportBar {
         }
     }
 
+    /** R9: Updates transport bar scale factor from current screen FOV & distance. */
+    void setScreenScaleFor(float screenFovDeg, float screenDistM) {
+        float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(screenFovDeg, screenDistM);
+        barScale = com.limelight.binding.video.ScreenReadout.transportScaleForDistance(flatW, screenDistM);
+    }
+
     /** Shared clamp matching native screenClampTransportYieldVFrac (A3). */
     static float clampYieldVFrac(float vFrac) {
         if (!(vFrac > 0f)) {
@@ -78,17 +86,28 @@ final class TransportBar {
         return Math.min(XrShared.TRANSPORT_YIELD_VFRAC_MAX, vFrac);
     }
 
-    /** Pure hit-test helper matching native screenTransportBarHitYielded & drawn bar geometry. */
-    static float computeTexX(float u, float v, float aspect, float yieldVFrac) {
+    /** Pure hit-test helper matching native screenTransportBarHitScaled & drawn bar geometry. */
+    static float computeTexX(float u, float v, float aspect, float yieldVFrac, float barScale) {
         float clampedYield = clampYieldVFrac(yieldVFrac);
-        float stripH = (1f - 2f * MARGIN) * TEX_H / TEX_W * aspect;
+        float scale = barScale > 1.0f
+                ? Math.min(com.limelight.binding.video.ScreenReadout.TRANSPORT_MAX_DIST_SCALE, barScale)
+                : 1.0f;
+        float barUWidth = (1f - 2f * MARGIN) * scale;
+        float uMin = 0.5f - barUWidth * 0.5f;
+        float uMax = 0.5f + barUWidth * 0.5f;
+        float stripH = barUWidth * TEX_H / TEX_W * aspect;
         float bottom = 1f - MARGIN * aspect + clampedYield;
         float top = bottom - stripH;
         float slack = stripH * 0.35f;
-        if (v < top - slack || v > bottom + slack || u < MARGIN || u > 1f - MARGIN) {
+        if (v < top - slack || v > bottom + slack || u < uMin || u > uMax) {
             return Float.NaN;
         }
-        return (u - MARGIN) / (1f - 2f * MARGIN) * TEX_W;
+        return (u - uMin) / barUWidth * TEX_W;
+    }
+
+    /** Pure hit-test helper matching native screenTransportBarHitYielded & drawn bar geometry. */
+    static float computeTexX(float u, float v, float aspect, float yieldVFrac) {
+        return computeTexX(u, v, aspect, yieldVFrac, 1.0f);
     }
 
     /** Shifts hit-testing downward to match native yielded transport bar placement (G5a §6.13). */
@@ -100,19 +119,33 @@ final class TransportBar {
 
     /** Texture x under picture u, or NaN when the point is off the strip. */
     float texX(float u, float v) {
-        return computeTexX(u, v, aspect, yieldVFrac);
+        return computeTexX(u, v, aspect, yieldVFrac, barScale);
     }
 
     static boolean onButton(float x) {
         return !Float.isNaN(x) && x <= BTN_END + 20f;
     }
 
-    static boolean onAdjustButton(float x) {
-        return !Float.isNaN(x) && x >= ADJUST_X0 - 8f && x <= ADJUST_X1 + 8f;
+    static float danmakuX0(boolean showAdjustButton) {
+        return showAdjustButton ? DANMAKU_X0_WITH_ADJ : DANMAKU_X0_NO_ADJ;
+    }
+
+    static float danmakuX1(boolean showAdjustButton) {
+        return showAdjustButton ? DANMAKU_X1_WITH_ADJ : DANMAKU_X1_NO_ADJ;
+    }
+
+    static boolean onAdjustButton(float x, boolean showAdjustButton) {
+        return showAdjustButton && !Float.isNaN(x) && x >= ADJUST_X0 - 8f && x <= ADJUST_X1 + 8f;
     }
 
     static boolean onDanmakuButton(float x, boolean showDanmakuToggle) {
-        return showDanmakuToggle && !Float.isNaN(x) && x >= DANMAKU_X0 - 8f && x <= DANMAKU_X1 + 8f;
+        return onDanmakuButton(x, false, showDanmakuToggle);
+    }
+
+    static boolean onDanmakuButton(float x, boolean showAdjustButton, boolean showDanmakuToggle) {
+        return showDanmakuToggle && !Float.isNaN(x)
+                && x >= danmakuX0(showAdjustButton) - 8f
+                && x <= danmakuX1(showAdjustButton) + 8f;
     }
 
     static boolean onErrorRetry(float x) {
@@ -124,17 +157,29 @@ final class TransportBar {
     }
 
     static float trackEnd(boolean showDanmakuToggle) {
-        return showDanmakuToggle ? TRACK_END_DANMAKU : TRACK_END_PLAIN;
+        return trackEnd(false, showDanmakuToggle);
+    }
+
+    static float trackEnd(boolean showAdjustButton, boolean showDanmakuToggle) {
+        if (showDanmakuToggle) {
+            return danmakuX0(showAdjustButton) - TIME_RIGHT_W;
+        }
+        return (showAdjustButton ? ADJUST_X0 : (TEX_W - 24f)) - TIME_RIGHT_W;
     }
 
     /** 0..1 along the track for texture x, or NaN when it is not on the track. */
     static float trackFraction(float x) {
-        return trackFraction(x, false);
+        return trackFraction(x, false, false);
     }
 
     /** 0..1 along the track for texture x, accounting for the optional 「弹」 button. */
     static float trackFraction(float x, boolean showDanmakuToggle) {
-        float end = trackEnd(showDanmakuToggle);
+        return trackFraction(x, false, showDanmakuToggle);
+    }
+
+    /** 0..1 along the track for texture x, accounting for optional 「调整」 (hand tracking) & 「弹」. */
+    static float trackFraction(float x, boolean showAdjustButton, boolean showDanmakuToggle) {
+        float end = trackEnd(showAdjustButton, showDanmakuToggle);
         if (Float.isNaN(x) || x < TRACK_START - 30f || x > end + 30f) {
             return Float.NaN;
         }
@@ -149,7 +194,8 @@ final class TransportBar {
      */
     ByteBuffer draw(boolean playing, int posMs, int durMs, float hover, boolean buttonHot,
                     String title, String adjustLabel, String danmakuLabel,
-                    boolean showDanmakuToggle, boolean danmakuOn, boolean paletteOpen,
+                    boolean showAdjustButton, boolean showDanmakuToggle,
+                    boolean danmakuOn, boolean paletteOpen,
                     boolean adjustHot, boolean danmakuHot) {
         canvas.drawColor(0, PorterDuff.Mode.SRC);
         canvas.save();
@@ -184,7 +230,7 @@ final class TransportBar {
 
         // Track
         float x0 = TRACK_START;
-        float x1 = trackEnd(showDanmakuToggle);
+        float x1 = trackEnd(showAdjustButton, showDanmakuToggle);
         float h = 10f;
         paint.setColor(0x50FFFFFF);
         canvas.drawRoundRect(new RectF(x0, cy - h / 2, x1, cy + h / 2), h / 2, h / 2, paint);
@@ -208,31 +254,35 @@ final class TransportBar {
 
         // Optional 「弹」 quick toggle pill (hidden when source has no danmaku capability)
         if (showDanmakuToggle) {
+            float dmX0 = danmakuX0(showAdjustButton);
+            float dmX1 = danmakuX1(showAdjustButton);
             int dmBg = danmakuOn
                     ? (danmakuHot ? 0x55F0A957 : 0x33F0A957)
                     : (danmakuHot ? 0x36FFFFFF : 0x1AFFFFFF);
             paint.setColor(dmBg);
-            canvas.drawRoundRect(new RectF(DANMAKU_X0, 18f, DANMAKU_X1, TEX_H - 18f), 20f, 20f, paint);
+            canvas.drawRoundRect(new RectF(dmX0, 18f, dmX1, TEX_H - 18f), 20f, 20f, paint);
             paint.setTextSize(32f);
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setColor(danmakuOn ? 0xFFF0A957 : 0x88ECECEE);
             paint.setStrikeThruText(!danmakuOn);
             canvas.drawText(danmakuLabel != null ? danmakuLabel : "",
-                    (DANMAKU_X0 + DANMAKU_X1) / 2f, cy + 11f, paint);
+                    (dmX0 + dmX1) / 2f, cy + 11f, paint);
             paint.setStrikeThruText(false);
         }
 
-        // 「调整」 pill button opening pinned VR Quick Palette (20 deg below gaze @ 0.5 m)
-        int adjBg = paletteOpen
-                ? 0xFFF0A957
-                : (adjustHot ? 0x3AFFFFFF : 0x22FFFFFF);
-        paint.setColor(adjBg);
-        canvas.drawRoundRect(new RectF(ADJUST_X0, 18f, ADJUST_X1, TEX_H - 18f), 20f, 20f, paint);
-        paint.setTextSize(32f);
-        paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(paletteOpen ? 0xFF0E0F12 : 0xFFECECEE);
-        canvas.drawText(adjustLabel != null ? adjustLabel : "",
-                (ADJUST_X0 + ADJUST_X1) / 2f, cy + 11f, paint);
+        // A3: 「调整」 pill button shown ONLY while hand tracking is the active input (no controllers)
+        if (showAdjustButton) {
+            int adjBg = paletteOpen
+                    ? 0xFFF0A957
+                    : (adjustHot ? 0x3AFFFFFF : 0x22FFFFFF);
+            paint.setColor(adjBg);
+            canvas.drawRoundRect(new RectF(ADJUST_X0, 18f, ADJUST_X1, TEX_H - 18f), 20f, 20f, paint);
+            paint.setTextSize(32f);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(paletteOpen ? 0xFF0E0F12 : 0xFFECECEE);
+            canvas.drawText(adjustLabel != null ? adjustLabel : "",
+                    (ADJUST_X0 + ADJUST_X1) / 2f, cy + 11f, paint);
+        }
 
         if (title != null && !playing) {
             paint.setTextSize(26f);

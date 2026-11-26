@@ -70,10 +70,41 @@ static void readFadeKnob(XrCtx* ctx) {
     }
 }
 
+// Live hand-palette mount tuning: "bottomY_cm,bottomZ_cm,tilt_deg,size_scale[,x_cm]".
+// Uses __system_property_get on the render thread at <= 1 Hz: on Android Bionic this
+// reads lock-free from the mmap'd prop_area into a stack buffer (allocation-free, ~1-3 us).
+static void readPaletteMountKnob(XrCtx* ctx, int64_t now) {
+    ctx->paletteMountPollNs = now;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_PALETTE_MOUNT, value) <= 0) {
+        value[0] = '\0';
+    }
+    if (ctx->paletteMountInitDone && strcmp(value, ctx->lastPaletteMountProp) == 0) {
+        return;
+    }
+    int firstCheck = !ctx->paletteMountInitDone;
+    ctx->paletteMountInitDone = 1;
+    strncpy(ctx->lastPaletteMountProp, value, sizeof(ctx->lastPaletteMountProp) - 1);
+    ctx->lastPaletteMountProp[sizeof(ctx->lastPaletteMountProp) - 1] = '\0';
+
+    PaletteMountParams params;
+    int custom = paletteParseMountParams(value, &params);
+    paletteSetMountParams(&ctx->palette, params);
+    if (!firstCheck || value[0] != '\0') {
+        ctx->gripInAimLogPending = 1;
+        LOGEV("depth3d: palette mount = y=%.2fcm z=%.2fcm tilt=%.1fdeg scale=%.2f x=%.2fcm%s",
+              params.bottomYCm, params.bottomZCm, params.tiltDeg,
+              params.sizeScale, params.xCm,
+              custom ? "" : " (default)");
+    }
+}
+
 // The knobs the session acts on as it starts, read once before it does
 void readStartKnobs(XrCtx* ctx) {
     // Before the first frame, so the splash fades at the length asked for
     readFadeKnob(ctx);
+    readPaletteMountKnob(ctx, nowNs());
     propInt(PROP_REFRESH, &ctx->refreshKnob, RATE_KNOB_MAX);
     if (ctx->refreshKnob > 0) {
         LOGEV("refresh knob %d Hz", ctx->refreshKnob);
@@ -193,6 +224,11 @@ void pollCaptureRequest(XrCtx* ctx) {
     // is not a knob to sit on a slider.
     propScaled(PROP_ROOM_SCALE, &ctx->roomScaleOverride, 0.01f, 400);
     propScaled(PROP_ROOM_DIM, &ctx->roomDimOverride, 0.01f, 200);
+
+    int64_t now = nowNs();
+    if (!ctx->paletteMountInitDone || (now - ctx->paletteMountPollNs) >= PALETTE_MOUNT_POLL_NS) {
+        readPaletteMountKnob(ctx, now);
+    }
 
     if (ctx->captureDir[0] == '\0') {
         return;

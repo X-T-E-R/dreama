@@ -1,6 +1,11 @@
 // The controllers as they are drawn, see xr_controller.h
 #include "xr_controller.h"
 #include "xr_gate.h"
+#include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 int raySwitchOn(int settingOn, int flipped) {
     return (settingOn != 0) != (flipped != 0);
@@ -17,6 +22,12 @@ int rayDrawn(int settingOn, int flipped, int panelOpen) {
 float pointerDotSize(float distance) {
     float size = distance * (PTR_DOT_SIZE_M / PTR_DOT_REF_M);
     return size < PTR_DOT_MIN_M ? PTR_DOT_MIN_M : (size > PTR_DOT_MAX_M ? PTR_DOT_MAX_M : size);
+}
+
+float pointerDotSizeAdjust(float distance) {
+    float d = distance > 0.05f ? distance : 0.05f;
+    float minAngularM = 2.0f * d * tanf(PTR_DOT_ADJUST_MIN_DEG * (float)M_PI / 360.0f);
+    return minAngularM > PTR_DOT_ADJUST_PHYS_M ? minAngularM : PTR_DOT_ADJUST_PHYS_M;
 }
 
 int controllerModelShown(int settingOn, int passthrough, int kind, int poseActive,

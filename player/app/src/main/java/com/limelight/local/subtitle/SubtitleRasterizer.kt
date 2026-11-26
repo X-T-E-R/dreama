@@ -64,6 +64,8 @@ object SubtitleBitmapLayout {
     private const val FALLBACK_REF_VIDEO_W = 1920.0f
     private const val UNSET_STACK_GAP_PX = 6.0f
     private const val BOTTOM_REGION_MIN_CENTER_FRAC = 0.60f
+    /** T5: Cap total bitmap magnification (userScale × legibilityScale AND native pixels) at 1.5×. */
+    const val MAX_NATIVE_UPSCALE = 1.5f
 
     private data class RawPlaneBox(
         val inputIndex: Int,
@@ -227,12 +229,16 @@ object SubtitleBitmapLayout {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun computePlacement(
         objects: List<BitmapCueGeometryInput>,
         sheetWidth: Int,
         sheetHeight: Int,
         bitmapScalePct: Int,
         videoAspectRatio: Float = 16.0f / 9.0f,
+        alignTop: Boolean = false,
+        includeAllRegions: Boolean = false,
+        distLegibilityScale: Float = 1.0f,
     ): List<PlacedBitmapRect> {
         if (objects.isEmpty() || sheetWidth <= HORIZ_MARGIN_PX * 2 || sheetHeight <= TOP_PAD_PX + BOTTOM_PAD_PX) {
             return emptyList()
@@ -308,16 +314,37 @@ object SubtitleBitmapLayout {
         }
         if (rawBoxes.isEmpty()) return emptyList()
 
-        // T5: if bottom-region dialogue objects exist, drop top-region signs so they NEVER
-        // stretch the bounding box and shrink bottom dialogue!
-        val bottomBoxes = rawBoxes.filter { it.isBottomRegion }
-        val activeBoxes = if (bottomBoxes.isNotEmpty()) bottomBoxes else rawBoxes
+        // In INSIDE mode (T5), drop top-region signs when bottom dialogue exists so they never
+        // stretch the bounding box. In BELOW mode (includeAllRegions), stack every cropped object
+        // cleanly inside the below-screen panel.
+        val activeBoxes = if (includeAllRegions) {
+            rawBoxes
+        } else {
+            val bottomBoxes = rawBoxes.filter { it.isBottomRegion }
+            if (bottomBoxes.isNotEmpty()) bottomBoxes else rawBoxes
+        }
+
+        val normalizedBoxes = if (includeAllRegions && activeBoxes.size > 1) {
+            // Stack disjoint regions tightly in top-to-bottom order so a top sign + bottom dialogue
+            // never leave a huge transparent gap inside the below-screen panel.
+            val sorted = activeBoxes.sortedBy { it.top }
+            val stacked = ArrayList<RawPlaneBox>(sorted.size)
+            var cursorY = 0.0f
+            for (b in sorted) {
+                val cx = (planeW - b.width) * 0.5f
+                stacked.add(b.copy(left = cx, top = cursorY))
+                cursorY += b.height + UNSET_STACK_GAP_PX
+            }
+            stacked
+        } else {
+            activeBoxes
+        }
 
         var minX = Float.POSITIVE_INFINITY
         var minY = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY
         var maxY = Float.NEGATIVE_INFINITY
-        for (b in activeBoxes) {
+        for (b in normalizedBoxes) {
             if (b.left < minX) minX = b.left
             if (b.top < minY) minY = b.top
             if (b.left + b.width > maxX) maxX = b.left + b.width
@@ -326,23 +353,39 @@ object SubtitleBitmapLayout {
         val groupW = max(1.0f, maxX - minX)
         val groupH = max(1.0f, maxY - minY)
 
-        val userScale = bitmapScalePct.coerceIn(70, 150) / 100.0f
+        val legibility = distLegibilityScale.coerceIn(1.0f, MAX_NATIVE_UPSCALE)
+        // T5: Cap combined legibility × user scale AND final magnification against native pixels at 1.5×.
+        val combinedScale = min(MAX_NATIVE_UPSCALE, (bitmapScalePct.coerceIn(70, 150) / 100.0f) * legibility)
+        var nativeScaleCap = Float.POSITIVE_INFINITY
+        for (b in normalizedBoxes) {
+            val obj = objects[b.inputIndex]
+            val maxW = obj.pixelWidth.toFloat() * MAX_NATIVE_UPSCALE
+            val maxH = obj.pixelHeight.toFloat() * MAX_NATIVE_UPSCALE
+            nativeScaleCap = min(nativeScaleCap, min(maxW / b.width, maxH / b.height))
+        }
         val availW = (sheetWidth - HORIZ_MARGIN_PX * 2).toFloat()
         val availH = (sheetHeight - TOP_PAD_PX - BOTTOM_PAD_PX).toFloat()
-        val fitClamp = min(1.0f, min(availW / (groupW * userScale), availH / (groupH * userScale)))
-        val effectiveScale = userScale * fitClamp
+        val fitCap = min(availW / groupW, availH / groupH)
+        val effectiveScale = min(combinedScale, min(fitCap, nativeScaleCap))
 
         val finalGroupW = groupW * effectiveScale
         val finalGroupH = groupH * effectiveScale
         val dstGroupLeft = (sheetWidth.toFloat() - finalGroupW) * 0.5f
-        val dstGroupTop = max(TOP_PAD_PX.toFloat(), (sheetHeight - BOTTOM_PAD_PX).toFloat() - finalGroupH)
+        val dstGroupTop = if (alignTop) {
+            TOP_PAD_PX.toFloat()
+        } else {
+            max(TOP_PAD_PX.toFloat(), (sheetHeight - BOTTOM_PAD_PX).toFloat() - finalGroupH)
+        }
 
-        val placed = ArrayList<PlacedBitmapRect>(activeBoxes.size)
-        for (b in activeBoxes) {
+        val placed = ArrayList<PlacedBitmapRect>(normalizedBoxes.size)
+        for (b in normalizedBoxes) {
+            val obj = objects[b.inputIndex]
+            val maxPixW = max(1, kotlin.math.floor(obj.pixelWidth * MAX_NATIVE_UPSCALE + 1e-4f).toInt())
+            val maxPixH = max(1, kotlin.math.floor(obj.pixelHeight * MAX_NATIVE_UPSCALE + 1e-4f).toInt())
             val l = (dstGroupLeft + (b.left - minX) * effectiveScale).roundToInt()
             val t = (dstGroupTop + (b.top - minY) * effectiveScale).roundToInt()
-            val w = max(1, (b.width * effectiveScale).roundToInt())
-            val h = max(1, (b.height * effectiveScale).roundToInt())
+            val w = max(1, min(maxPixW, (b.width * effectiveScale).roundToInt()))
+            val h = max(1, min(maxPixH, (b.height * effectiveScale).roundToInt()))
             val clampedL = l.coerceIn(0, max(0, sheetWidth - 1))
             val clampedT = t.coerceIn(0, max(0, sheetHeight - 1))
             val clampedR = (clampedL + w).coerceIn(clampedL + 1, sheetWidth)
@@ -350,6 +393,154 @@ object SubtitleBitmapLayout {
             placed.add(PlacedBitmapRect(clampedL, clampedT, clampedR, clampedB, b.inputIndex))
         }
         return placed
+    }
+}
+
+/**
+ * Pure-Kotlin subtitle text panel layout & R9 legibility math (JVM-testable without Android Paint):
+ * - In [SubtitlePosition.BELOW], text is ALWAYS top-aligned (line 0 nearest picture bottom edge,
+ *   extra lines grow downward, max 3 lines), gets a soft dark backing pill behind drawn text,
+ *   stays within `max width == screen width`, and enforces the R9 angular legibility floor
+ *   (`>= chosenFontDeg * 0.6`) by growing physically beyond ~6 m.
+ * - In [SubtitlePosition.INSIDE], respects `authoredTopAligned` and `settings.background`.
+ */
+data class SubtitleTextPanelMetrics(
+    val fontPx: Float,
+    val linePitchPx: Float,
+    val effectiveFontDeg: Float,
+    val alignTop: Boolean,
+    val drawBacking: Boolean,
+    val backingColorArgb: Int,
+    val contentBottomPx: Float,
+    val contentHeightFrac: Float,
+    val baselineYs: FloatArray,
+)
+
+object SubtitleTextPanelLayout {
+    const val LINE_HEIGHT_RATIO = 1.3f
+    const val HORIZ_MARGIN_PX = 48
+    const val TOP_PAD_PX = 16
+    const val BOTTOM_PAD_PX = 12
+    const val BG_PAD_H_PX = 22f
+    const val BG_PAD_V_PX = 6f
+    const val BG_CORNER_RADIUS_PX = 12f
+    const val BG_PILL_COLOR_ARGB = 0xA30E0F12.toInt() // #0E0F12 64% (§6.11)
+    const val BG_BELOW_SOFT_COLOR_ARGB = 0x940E0F12.toInt() // #0E0F12 58% soft dark backing behind text
+    const val R9_MIN_ANGULAR_FRAC = 0.6f
+    const val MAX_RENDER_LINES = 8
+
+    @JvmStatic
+    fun r9LegibilityScale(refScreenFovDeg: Float, actualScreenFovDeg: Float): Float {
+        val ref = refScreenFovDeg.coerceIn(12.0f, 110.0f)
+        val act = actualScreenFovDeg.coerceIn(12.0f, 110.0f)
+        val ratio = act / ref
+        return if (ratio >= R9_MIN_ANGULAR_FRAC) 1.0f else (R9_MIN_ANGULAR_FRAC / ratio).coerceIn(1.0f, 3.0f)
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun computeMetrics(
+        lineCount: Int,
+        settings: SubtitleSettings,
+        refScreenFovDeg: Float,
+        actualScreenFovDeg: Float = refScreenFovDeg,
+        authoredTopAligned: Boolean = false,
+        ascentRatio: Float = 0.85f,
+        descentRatio: Float = 0.22f,
+        sheetWidth: Int = XrShared.SUBTITLE_TEX_W,
+        sheetHeight: Int = XrShared.SUBTITLE_TEX_H,
+    ): SubtitleTextPanelMetrics {
+        // U4: Support 4+ line text cues cleanly (clamping fontPx inside maxBlockH if needed)
+        // so tall multi-line cues measure their true height fraction > 3-line slot.
+        val n = lineCount.coerceIn(1, MAX_RENDER_LINES)
+        val refFov = refScreenFovDeg.coerceIn(12.0f, 110.0f)
+        val actFov = actualScreenFovDeg.coerceIn(12.0f, 110.0f)
+        val chosenDeg = settings.fontAngularDeg()
+        val isBelow = settings.position == SubtitlePosition.BELOW
+
+        val pxPerDeg = sheetWidth.toFloat() / actFov
+        val rawFontPx = if (isBelow) {
+            val physDeg = chosenDeg * (actFov / refFov)
+            val effDeg = max(physDeg, chosenDeg * R9_MIN_ANGULAR_FRAC)
+            (effDeg * pxPerDeg).coerceIn(28f, 152f)
+        } else {
+            (chosenDeg * (sheetWidth.toFloat() / refFov)).coerceIn(28f, 96f)
+        }
+
+        val maxBlockH = (sheetHeight - BOTTOM_PAD_PX - TOP_PAD_PX).toFloat()
+        var fontPx = rawFontPx
+        if (n * fontPx * LINE_HEIGHT_RATIO > maxBlockH) {
+            fontPx = (maxBlockH / (n * LINE_HEIGHT_RATIO)).coerceAtLeast(24f)
+        }
+
+        val effFontDeg = (fontPx / sheetWidth.toFloat()) * actFov
+        val linePitch = fontPx * LINE_HEIGHT_RATIO
+        val ascent = fontPx * ascentRatio
+        val descent = fontPx * descentRatio
+        // T4: INSIDE mode always stays bottom-aligned matching main; BELOW mode is top-aligned.
+        @Suppress("UNUSED_VARIABLE")
+        val unusedAuthoredTop = authoredTopAligned
+        val alignTop = isBelow
+        // T6: BELOW mode must respect 字幕背景=无 (no backing pill; keep outline & shadow).
+        val drawBacking = settings.background == SubtitleBackgroundMode.SEMI_TRANSPARENT
+        val backingColor = BG_PILL_COLOR_ARGB
+
+        val baselines = FloatArray(n)
+        val contentBottomPx: Float
+        if (alignTop) {
+            val firstBaseline = TOP_PAD_PX.toFloat() + BG_PAD_V_PX + ascent
+            for (i in 0 until n) {
+                baselines[i] = firstBaseline + i * linePitch
+            }
+            contentBottomPx = (baselines[n - 1] + descent + BG_PAD_V_PX + 4f).coerceIn(64f, sheetHeight.toFloat())
+        } else {
+            val blockBottomY = (sheetHeight - BOTTOM_PAD_PX).toFloat()
+            for (i in 0 until n) {
+                val rowsFromBottom = (n - 1) - i
+                baselines[i] = blockBottomY - descent - BG_PAD_V_PX - rowsFromBottom * linePitch
+            }
+            contentBottomPx = (n * linePitch + TOP_PAD_PX + BOTTOM_PAD_PX).coerceIn(64f, sheetHeight.toFloat())
+        }
+        val contentFrac = (contentBottomPx / sheetHeight.toFloat()).coerceIn(0.16f, 1.0f)
+        return SubtitleTextPanelMetrics(
+            fontPx = fontPx,
+            linePitchPx = linePitch,
+            effectiveFontDeg = effFontDeg,
+            alignTop = alignTop,
+            drawBacking = drawBacking,
+            backingColorArgb = backingColor,
+            contentBottomPx = contentBottomPx,
+            contentHeightFrac = contentFrac,
+            baselineYs = baselines,
+        )
+    }
+
+    /**
+     * T1: Stable below-screen slot height fraction for an active subtitle track:
+     * 0 when subtitles are off (`slotLines <= 0`), otherwise 2 lines (or 3 lines once promoted)
+     * at the current font size and screen FOV/R9 legibility scale.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun computeStableReserveHeightFrac(
+        slotLines: Int,
+        settings: SubtitleSettings,
+        refScreenFovDeg: Float,
+        actualScreenFovDeg: Float = refScreenFovDeg,
+    ): Float {
+        if (slotLines <= 0) return 0.0f
+        val clampedLines = slotLines.coerceIn(2, 3)
+        val belowSettings = if (settings.position == SubtitlePosition.BELOW) {
+            settings
+        } else {
+            settings.copy(position = SubtitlePosition.BELOW)
+        }
+        return computeMetrics(
+            lineCount = clampedLines,
+            settings = belowSettings,
+            refScreenFovDeg = refScreenFovDeg,
+            actualScreenFovDeg = actualScreenFovDeg,
+        ).contentHeightFrac
     }
 }
 
@@ -410,31 +601,52 @@ class SubtitleRasterizer {
     private val dstRect = Rect()
     private var cropRowScratch: IntArray = IntArray(0)
 
+    /** Fraction of the 1440×400 sheet height occupied by the most recent rasterized cue (measured from top). */
+    var lastContentHeightFrac: Float = 0.38f
+        private set
+
+    /** Whether the most recent rasterizeText / rasterizeBitmaps call drew a background pill (T6). */
+    var lastDrewBacking: Boolean = false
+        private set
+
     /** Rasterizes styled text lines into premultiplied `GL_RGBA8` [ByteBuffer]. */
+    @JvmOverloads
     fun rasterizeText(
         lines: List<StyledSubtitleLine>,
         settings: SubtitleSettings,
         screenFovDeg: Float,
+        actualScreenFovDeg: Float = screenFovDeg,
+        authoredTopAligned: Boolean = false,
     ): ByteBuffer {
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        lastDrewBacking = false
         if (lines.isNotEmpty()) {
-            drawStyledLines(lines, settings, screenFovDeg)
+            drawStyledLines(lines, settings, screenFovDeg, actualScreenFovDeg, authoredTopAligned)
+        } else {
+            lastContentHeightFrac = 0.38f
         }
         return encodePremultipliedRgba()
     }
 
     /**
      * Composites graphic subtitle bitmap objects (PGS/VobSub/DVB) of a cue (M1 / T5):
-     * - Crops full-frame / padded bitmaps to their opaque pixel bounds first.
-     * - Keeps bottom-region dialogue at native scale (dropping top-region signs when bottom dialogue exists).
-     * - Scales by `settings.bitmapScalePct` (70–150%) with a uniform fit-to-box clamp.
+     * - In [SubtitlePosition.BELOW], crops EVERY bitmap to its opaque pixel bounds, scales to fit
+     *   top-aligned inside the below-screen panel (with R9 legibility floor), and draws a soft dark
+     *   backing tightly behind the placed bitmap(s).
+     * - In [SubtitlePosition.INSIDE], crops full-frame/padded bitmaps and keeps bottom-region dialogue
+     *   at native scale (old behavior).
      */
+    @JvmOverloads
     fun rasterizeBitmaps(
         cueBitmaps: List<BitmapCueObject>,
         settings: SubtitleSettings,
         videoAspectRatio: Float = 16.0f / 9.0f,
+        actualScreenFovDeg: Float = 50.0f,
+        refScreenFovDeg: Float = 50.0f,
     ): ByteBuffer {
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        lastDrewBacking = false
+        val isBelow = settings.position == SubtitlePosition.BELOW
         val valid = cueBitmaps.filter { !it.bitmap.isRecycled && it.bitmap.width > 0 && it.bitmap.height > 0 }
         if (valid.isNotEmpty()) {
             val drawBitmaps = ArrayList<Bitmap>(valid.size)
@@ -452,7 +664,7 @@ class SubtitleRasterizer {
                     positionAnchor = obj.positionAnchor,
                     lineAnchor = obj.lineAnchor,
                 )
-                if (SubtitleBitmapLayout.shouldCropTransparentPadding(baseInput)) {
+                if (isBelow || SubtitleBitmapLayout.shouldCropTransparentPadding(baseInput)) {
                     // F5: scan row-by-row with a single-row buffer (~7.5 KB for 1080p vs 8 MB full frame)
                     if (cropRowScratch.size < bmp.width) {
                         cropRowScratch = IntArray(bmp.width)
@@ -482,13 +694,47 @@ class SubtitleRasterizer {
                 }
             }
             if (inputs.isNotEmpty()) {
+                val r9Scale = if (isBelow) {
+                    SubtitleTextPanelLayout.r9LegibilityScale(refScreenFovDeg, actualScreenFovDeg)
+                } else {
+                    1.0f
+                }
                 val rects = SubtitleBitmapLayout.computePlacement(
                     objects = inputs,
                     sheetWidth = width,
                     sheetHeight = height,
                     bitmapScalePct = settings.bitmapScalePct,
                     videoAspectRatio = videoAspectRatio,
+                    alignTop = isBelow,
+                    includeAllRegions = isBelow,
+                    distLegibilityScale = r9Scale,
                 )
+                if (isBelow && rects.isNotEmpty()) {
+                    val drawBacking = settings.background == SubtitleBackgroundMode.SEMI_TRANSPARENT
+                    if (drawBacking) {
+                        bgPaint.color = BG_PILL_COLOR_ARGB
+                        lastDrewBacking = true
+                    }
+                    var maxBot = 64f
+                    for (r in rects) {
+                        if (drawBacking) {
+                            bgRect.set(
+                                (r.left - 14f).coerceAtLeast(4f),
+                                (r.top - 6f).coerceAtLeast(2f),
+                                (r.right + 14f).coerceAtMost(width - 4f),
+                                (r.bottom + 6f).coerceAtMost(height - 2f),
+                            )
+                            canvas.drawRoundRect(bgRect, BG_CORNER_RADIUS_PX, BG_CORNER_RADIUS_PX, bgPaint)
+                            if (bgRect.bottom > maxBot) maxBot = bgRect.bottom
+                        } else {
+                            val bot = (r.bottom + 4f).coerceAtMost(height - 2f)
+                            if (bot > maxBot) maxBot = bot
+                        }
+                    }
+                    lastContentHeightFrac = ((maxBot + 4f) / height.toFloat()).coerceIn(0.16f, 1.0f)
+                } else {
+                    lastContentHeightFrac = 0.38f
+                }
                 for (r in rects) {
                     val idx = r.inputIndex
                     if (idx !in drawBitmaps.indices) continue
@@ -501,7 +747,11 @@ class SubtitleRasterizer {
                         canvas.drawBitmap(drawBitmaps[idx], null, dstRect, bmpPaint)
                     }
                 }
+            } else {
+                lastContentHeightFrac = 0.38f
             }
+        } else {
+            lastContentHeightFrac = 0.38f
         }
         return encodePremultipliedRgba()
     }
@@ -510,28 +760,32 @@ class SubtitleRasterizer {
         lines: List<StyledSubtitleLine>,
         settings: SubtitleSettings,
         screenFovDeg: Float,
+        actualScreenFovDeg: Float,
+        authoredTopAligned: Boolean,
     ) {
-        val fov = screenFovDeg.coerceIn(30.0f, 90.0f)
-        val pxPerDeg = width.toFloat() / fov
-        val fontDeg = settings.fontAngularDeg()
-        var fontPx = (fontDeg * pxPerDeg).coerceIn(28f, 96f)
+        val lineCount = lines.size.coerceIn(1, SubtitleTextPanelLayout.MAX_RENDER_LINES)
+        val metrics = SubtitleTextPanelLayout.computeMetrics(
+            lineCount = lineCount,
+            settings = settings,
+            refScreenFovDeg = screenFovDeg,
+            actualScreenFovDeg = actualScreenFovDeg,
+            authoredTopAligned = authoredTopAligned,
+            sheetWidth = width,
+            sheetHeight = height,
+        )
+        var fontPx = metrics.fontPx
 
         val maxTextW = width - HORIZ_MARGIN_PX * 2f
-        val maxBlockH = height - BOTTOM_PAD_PX - TOP_PAD_PX
-
-        // Shrink uniformly if multi-line block exceeds texture height or widest line exceeds width
-        val lineCount = lines.size.coerceAtMost(3)
-        if (lineCount * fontPx * LINE_HEIGHT_RATIO > maxBlockH) {
-            fontPx = (maxBlockH / (lineCount * LINE_HEIGHT_RATIO)).coerceAtLeast(24f)
-        }
-        var widest = measureWidestLine(lines, lineCount, fontPx)
+        val widest = measureWidestLine(lines, lineCount, fontPx)
         if (widest > maxTextW && widest > 1f) {
             fontPx = (fontPx * (maxTextW / widest)).coerceAtLeast(24f)
         }
 
         val strokePx = (fontPx * 0.12f).coerceIn(2.4f, 8.0f) // 0.06 em radius (§6.11)
         val linePitch = fontPx * LINE_HEIGHT_RATIO
-        val drawBg = settings.background == SubtitleBackgroundMode.SEMI_TRANSPARENT
+        val drawBg = metrics.drawBacking
+        lastDrewBacking = drawBg
+        bgPaint.color = metrics.backingColorArgb
 
         fillPaint.textSize = fontPx
         fillPaint.typeface = baseTypeface
@@ -539,12 +793,18 @@ class SubtitleRasterizer {
         val ascent = -fm.ascent
         val descent = fm.descent
         val blockBottomY = height - BOTTOM_PAD_PX.toFloat()
+        val firstTopBaseline = TOP_PAD_PX.toFloat() + BG_PAD_V_PX + ascent
 
+        var maxDrawnBottom = 64f
         for (i in 0 until lineCount) {
             val line = lines[i]
             val lineW = measureLineWidth(line, fontPx)
-            val rowsFromBottom = (lineCount - 1) - i
-            val baselineY = blockBottomY - descent - BG_PAD_V_PX - rowsFromBottom * linePitch
+            val baselineY = if (metrics.alignTop) {
+                firstTopBaseline + i * linePitch
+            } else {
+                val rowsFromBottom = (lineCount - 1) - i
+                blockBottomY - descent - BG_PAD_V_PX - rowsFromBottom * linePitch
+            }
             val startX = (width - lineW) * 0.5f
 
             if (drawBg && lineW > 1f) {
@@ -555,6 +815,10 @@ class SubtitleRasterizer {
                     (baselineY + descent + BG_PAD_V_PX).coerceAtMost(height - 4f),
                 )
                 canvas.drawRoundRect(bgRect, BG_CORNER_RADIUS_PX, BG_CORNER_RADIUS_PX, bgPaint)
+                if (bgRect.bottom > maxDrawnBottom) maxDrawnBottom = bgRect.bottom
+            } else {
+                val lineBot = (baselineY + descent + BG_PAD_V_PX).coerceAtMost(height - 4f)
+                if (lineBot > maxDrawnBottom) maxDrawnBottom = lineBot
             }
 
             // Pass 1: Soft offset shadow (SRC_IN tinted)
@@ -593,6 +857,11 @@ class SubtitleRasterizer {
                 canvas.drawText(sp.text, x, baselineY, fillPaint)
                 x += fillPaint.measureText(sp.text)
             }
+        }
+        lastContentHeightFrac = if (metrics.alignTop) {
+            ((maxDrawnBottom + 4f) / height.toFloat()).coerceIn(0.16f, 1.0f)
+        } else {
+            0.38f
         }
     }
 
@@ -662,8 +931,9 @@ class SubtitleRasterizer {
         private const val DEFAULT_TEXT_COLOR_ARGB = 0xFFF3F3F1.toInt()
         private const val STROKE_COLOR_ARGB = 0xD90E0F12.toInt() // #0E0F12 85% (§6.11)
         private const val SHADOW_COLOR_ARGB = 0x990E0F12.toInt()
-        private const val BG_PILL_COLOR_ARGB = 0xA30E0F12.toInt() // #0E0F12 64% (§6.11)
-        private const val LINE_HEIGHT_RATIO = 1.3f
+        private const val BG_PILL_COLOR_ARGB = SubtitleTextPanelLayout.BG_PILL_COLOR_ARGB
+        private const val BG_BELOW_SOFT_COLOR_ARGB = SubtitleTextPanelLayout.BG_BELOW_SOFT_COLOR_ARGB
+        private const val LINE_HEIGHT_RATIO = SubtitleTextPanelLayout.LINE_HEIGHT_RATIO
         private const val HORIZ_MARGIN_PX = 48
         private const val TOP_PAD_PX = 16
         private const val BOTTOM_PAD_PX = 12

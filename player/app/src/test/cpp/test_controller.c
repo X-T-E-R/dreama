@@ -231,11 +231,29 @@ static void testDotSize(void) {
     CHECK(pointerDotSize(-1.0f) == PTR_DOT_MIN_M);
 }
 
+static void testDotSizeAdjustC5(void) {
+    // C5: Constant physical size 1.5 cm at 2 m (and nearer), floored at 0.35 deg angular diameter
+    CHECK_NEAR(pointerDotSizeAdjust(1.2f), 0.015, 1e-6);
+    CHECK_NEAR(pointerDotSizeAdjust(2.0f), 0.015, 1e-6);
+    // Apparent angular diameter shrinks as distance grows from 1.2 m to 2.0 m (real-object cue!)
+    double ang12 = 2.0 * atan(0.5 * pointerDotSizeAdjust(1.2f) / 1.2);
+    double ang20 = 2.0 * atan(0.5 * pointerDotSizeAdjust(2.0f) / 2.0);
+    CHECK(ang12 > ang20);
+    // Beyond ~2.455 m crossover, scales linearly to hold exact 0.35 deg floor out to 12 m
+    double minRad = PTR_DOT_ADJUST_MIN_DEG * M_PI / 180.0;
+    for (float d = 3.0f; d <= 12.0f; d += 3.0f) {
+        float s = pointerDotSizeAdjust(d);
+        double ang = 2.0 * atan(0.5 * s / d);
+        CHECK_NEAR(ang, minRad, 1e-5);
+    }
+}
+
 int main(void) {
     testRaySwitch();
     testRayDrawn();
     testModelShown();
     testModelMatrix();
     testDotSize();
+    testDotSizeAdjustC5();
     return checksDone("xr_controller");
 }

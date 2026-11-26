@@ -208,7 +208,18 @@ static inline int64_t nowNs(void) {
 #define FADE_SLOT_SPLASH FADE_PANELS
 #define FADE_SLOT_TOAST (FADE_PANELS + 1)
 #define FADE_SLOT_PALETTE (FADE_PANELS + 2)
-#define FADE_SLOTS (FADE_PANELS + 3)
+#define FADE_SLOT_STICK_BADGE (FADE_PANELS + 3)
+#define FADE_SLOT_GROUND_GRID (FADE_PANELS + 4)
+#define FADE_SLOT_GROUND_GLOW (FADE_PANELS + 5)
+#define FADE_SLOTS (FADE_PANELS + 6)
+
+// R3: Dedicated lightweight ground-reference texture atlas (local playback only, 1 swapchain,
+// 0 depth buffer): top 1024x1024 floor grid + bottom 512x256 under-screen line & contact glow.
+#define GROUND_GRID_TEX       1024
+#define GROUND_CONTACT_TEX_W  512
+#define GROUND_CONTACT_TEX_H  256
+#define GROUND_TEX_W          1024
+#define GROUND_TEX_H          (GROUND_GRID_TEX + GROUND_CONTACT_TEX_H)
 
 // Solid dark translucent backdrop texture for passthrough dimmer ("调暗", 待头显验证)
 #define DIMMER_TEX 16
@@ -425,6 +436,10 @@ typedef struct XrCompositionLayerSettingsFB {
 // EXIT_KNOB_DELAY_NS after it is first focused, as the system menu's quit does.
 #define PROP_START_FAIL "debug.moonlight.xrfail"
 #define EXIT_KNOB_DELAY_NS 5000000000LL
+// Live hand-palette mount tuning in aim space: "bottomY_cm,bottomZ_cm,tilt_deg,size_scale[,x_cm]"
+// Polled at <= 1 Hz in debug builds only (compiled out in release).
+#define PROP_PALETTE_MOUNT "debug.dreama.palette.mount"
+#define PALETTE_MOUNT_POLL_NS 1000000000LL
 
 // What the session asks the runtime's performance levels for
 #define PERF_LEVEL_NONE 0
@@ -472,6 +487,7 @@ typedef struct XrCtx {
     XrSession session;
     XrSpace localSpace;
     XrSpace viewSpace;
+    XrSpace stageSpace;
 
     XrSwapchain swapchain;
     uint32_t swapchainImageCount;
@@ -801,6 +817,19 @@ typedef struct XrCtx {
     // frame, and retrying every frame would only fill the log
     int roomFailed;
     int roomRendered;
+    // Part C / R3: Lightweight quad-layer ground reference (local playback only).
+    // Uses one dedicated 1024x1280 swapchain rendered once at startup — never allocates
+    // roomSwapchain or a depth buffer, and does zero per-frame eye projection passes.
+    ScreenGroundRefState groundRef;
+    ScreenGroundRefOut groundRefOut;
+    ScreenGroundCache groundCache;
+    XrSwapchain groundSwapchain;
+    uint32_t groundImageCount;
+    XrSwapchainImageOpenGLESKHR* groundImages;
+    int groundArtReady;
+    // Always located in localSpace even when head-locked, so the floor stays world-fixed.
+    XrPosef headWorldPose;
+    int headWorldPoseValid;
     float roomSpillGain;
     // How far the room in the buffers reaches, as the far plane it is drawn
     // with
@@ -862,6 +891,13 @@ typedef struct XrCtx {
     char lastCaptureTag[PROP_VALUE_MAX];
     int captureRequested;
     long capturePollCounter;
+    // Debug-only live hand-palette mount property polling state (<= 1 Hz, allocation-free)
+    int64_t paletteMountPollNs;
+    int paletteMountInitDone;
+    char lastPaletteMountProp[PROP_VALUE_MAX];
+    // Diagnostic aim->grip relative transform logging (once per session + on mount prop change)
+    int gripInAimLogged;
+    int gripInAimLogPending;
 
     XrSessionState sessionState;
     int sessionRunning;
@@ -1409,6 +1445,12 @@ typedef struct XrCtx {
 
     // depth3d G1: local-playback screen manipulation, continuous curvature & UI haptics
     int triggerScreenAdjustOn;
+    // G2: 1 = screen tilts in pitch + yaw to face viewer (default, localMedia only), 0 = pre-G2
+    int screenFaceViewer;
+    // A1: User's cog Tilt offset (rad) added on top of auto-facing pitch when screenFaceViewer is active
+    float screenTiltOffset;
+    // A7: Controller hand currently holding trigger/grip on picture for stick adjust & badge (-1 = none)
+    int screenAdjustHand;
     ScreenInputState screenCtrl;
     ScreenAdjustSnapshot adjustSnap;
     int screenAdjustActive;
@@ -1421,6 +1463,19 @@ typedef struct XrCtx {
     int64_t uiHapticSecondDurNs;
     float uiHapticSecondAmp;
     int uiHapticSecondHand;
+
+    // G1: Controller-attached stick badge (local playback only, lazy 256x256 swapchain)
+    ScreenStickBadgeState stickBadge;
+    int stickBadgeHand;
+    int stickBadgeVisible;
+    float stickBadgeAlpha;
+    XrPosef stickBadgePose;
+    XrSwapchain stickBadgeSwapchain;
+    uint32_t stickBadgeImageCount;
+    XrSwapchainImageOpenGLESKHR* stickBadgeImages;
+    int stickBadgeArtReady;
+    atomic_int stickBadgeSwapchainFailed;
+    unsigned char* stickBadgeFlipBuf;
 
     // depth3d G2: controller-mounted & pinnable VR quick palette (single quad layer)
     PaletteState palette;
@@ -1445,6 +1500,7 @@ typedef struct XrCtx {
     int paletteRayOnLastFrame;
     int paletteShownByRaiseOut;
     int paletteRaiseToggledOut;
+    int paletteUntrackedToastOut;
     int paletteLeftHandHintOut;
     float paletteClickPxOut;
     float paletteClickPyOut;
@@ -1517,6 +1573,11 @@ typedef struct XrCtx {
         int subtitleFloatAutoOffset;
         int subtitleFloatFixedSteps;
         int subtitleAnimateDepth;
+        int subtitlePosMode;
+        int subtitleTrackActive;
+        float subtitleContentFrac;
+        float subtitleReserveFrac;
+        int subtitleAuthoredTop;
     } localPending;
 
     // depth3d G2: passthrough dimmer layer ("调暗" environment, 1 quad layer)
@@ -1542,6 +1603,13 @@ typedef struct XrCtx {
     int subtitleFloatAutoOffset;
     int subtitleFloatFixedSteps;
     int subtitleDepthAnimFlag;
+    int subtitlePosMode;
+    int subtitleTrackActive;
+    float subtitleContentFrac;
+    float subtitleReserveFrac;
+    int subtitleAuthoredTop;
+    OverlaySubtitlePlacementLayout lastSubtitleLayout;
+    int lastSubtitleLayoutValid;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;
@@ -1559,6 +1627,8 @@ typedef struct XrCtx {
     atomic_uint danmakuBandBotBits;
     float danmakuContentPhiSmoothed;
     float lastScreenFovDeg;
+    float lastScreenVFovDeg;
+    OverlayToastPlacementState toastPlacement;
     int64_t lastDanmakuFrameNs;
     DanmakuZoneDragState dmZoneDrag;
     DanmakuZoneDragOutput dmZoneOut;
@@ -1629,6 +1699,11 @@ typedef struct XrCtx {
     Vec3 cogDragHandStart;
     float cogDragScale;
     float cogDragStartU;
+    // R4: Real FOV and track position captured on COG_SLIDER_SIZE drag start so touching an
+    // out-of-range (12..30 or 90..110 deg) local size slider moves relatively with zero jump.
+    float cogDragStartFov;
+    float cogDragStartT;
+    int cogDragSizeActive;
     DragRamp cogDragRamp;
     // The strip of percents beside the Room tab's tracks, and the values it
     // was last drawn with, so it only shows once it says what the rows do

@@ -35,6 +35,12 @@ int rayDrawn(int settingOn, int flipped, int panelOpen);
 // The dot's width in metres where the ray lands distance metres from the head
 float pointerDotSize(float distance);
 
+// C5: During screen adjust the cursor dot scales like a real physical object
+// (constant physical size 1.5 cm at 2 m, floored at 0.35 deg angular diameter).
+#define PTR_DOT_ADJUST_PHYS_M  0.015f
+#define PTR_DOT_ADJUST_MIN_DEG 0.35f
+float pointerDotSizeAdjust(float distance);
+
 // Whether one hand's controller model is drawn: the setting on, not in
 // passthrough, where the real controller is in view, a controller profile on
 // that hand rather than tracked hands or nothing, its grip pose live, and the
