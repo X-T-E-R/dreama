@@ -1151,6 +1151,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // Letterbox detection on, with nothing found yet, so the sample pass starts
     // on the whole frame
     ctx->ambiBarDetect = 1;
+    ctx->depthCropEnabled = 1;
+    depthCropInit(&ctx->depthCrop);
+    atomic_init(&ctx->depthCutSeq, 0);
+    atomic_init(&ctx->depthNewVideoSeq, 0);
+    for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
+        ctx->depthSlotCrop[i] = depthCropFull();
+    }
+    for (int i = 0; i < DEPTH_PAIRS; i++) {
+        ctx->pairCrop[i] = depthCropFull();
+    }
     ctx->ambiCrop[0] = 0.0f;
     ctx->ambiCrop[1] = 0.0f;
     ctx->ambiCrop[2] = 1.0f;

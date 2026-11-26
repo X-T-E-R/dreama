@@ -25,12 +25,14 @@ int initDepthModel(XrCtx* ctx) {
         return 0;
     }
     ctx->downscaleTexMatrixUniform = glGetUniformLocation(ctx->downscaleProgram, "u_texmatrix");
+    ctx->downscaleCropUniform = glGetUniformLocation(ctx->downscaleProgram, "u_crop");
     glUseProgram(ctx->downscaleProgram);
     glUniform1i(glGetUniformLocation(ctx->downscaleProgram, "u_texture"), 0);
     // One destination texel on each axis, so the box filter spans one texel
     // of the map at any size. Fixed for the session, so set once here.
     glUniform2f(glGetUniformLocation(ctx->downscaleProgram, "u_texel"),
                 1.0f / (float)w, 1.0f / (float)h);
+    glUniform4f(ctx->downscaleCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
 
     glGenTextures(1, &ctx->downscaleTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->downscaleTexture);
@@ -171,10 +173,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeCaptureDepthInput(JNIEnv* env,
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
 
+    // Snapshot the active crop rect for this pair (PC streaming stays uncropped)
+    DepthCropRect crop = (ctx->localMedia && ctx->depthCropEnabled && ctx->ambiBarDetect)
+            ? ctx->depthCrop.rect : depthCropFull();
+    ctx->pairCrop[pair] = crop;
+
     glUseProgram(ctx->downscaleProgram);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
     glUniformMatrix4fv(ctx->downscaleTexMatrixUniform, 1, GL_FALSE, texMatrix);
+    glUniform4f(ctx->downscaleCropUniform, crop.x0, crop.y0, crop.w, crop.h);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -252,6 +260,10 @@ static void depthCutCheck(XrCtx* ctx, int pair, int w, int h) {
     if (!(cut & DEPTH_CUT_CONFIRMED)) {
         return;
     }
+
+    // Signal the render thread's depth crop hysteresis to adopt the next bar
+    // measurement immediately after a confirmed scene cut.
+    atomic_fetch_add_explicit(&ctx->depthCutSeq, 1, memory_order_release);
 
     int64_t now = nowNs();
     if (ctx->depthCutLogNs != 0 && now - ctx->depthCutLogNs < DEPTH_CUT_LOG_NS) {
@@ -469,6 +481,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     // Whatever the cut check found on this map's capture, or on an earlier
     // one whose model run made no map
     int resets = depthResetsTake(&ctx->depthResets, pair);
+    DepthCropRect crop = ctx->localMedia ? ctx->pairCrop[pair] : depthCropFull();
+    if (!ctx->lastUploadedCropValid || !depthCropEqual(crop, ctx->lastUploadedCrop)) {
+        // Active crop rectangle changed: texel coordinates and range belong to
+        // a different frame region, so re-seed both temporal filters cleanly.
+        resets |= (DEPTH_RESET_TEXEL | DEPTH_RESET_RANGE);
+        ctx->lastUploadedCrop = crop;
+        ctx->lastUploadedCropValid = 1;
+    }
     if (resets & DEPTH_RESET_TEXEL) {
         ctx->depthTauValid = 0;
     }
@@ -553,9 +573,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     glFlush();
     ctx->depthFences[writeIndex] = fence;
+    ctx->depthSlotCrop[writeIndex] = crop;
 
-    // Index and fence go out together under one release store, so the frame
-    // loop can never see the new index without the fence that belongs to it
+    // Index, crop rect and fence go out together under one release store, so the
+    // frame loop can never see the new index without the fence and crop that belong to it
     atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
     atomic_store_explicit(&ctx->depthLastPair, pair, memory_order_relaxed);
     // Counted for the splash, which waits for the first
@@ -573,8 +594,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         memcpy(&dmTop, &dTopBits, sizeof(dmTop));
         memcpy(&dmBot, &dBotBits, sizeof(dmBot));
         float phiDeg = 0.0f;
-        if (dmBot > dmTop + 0.001f) {
-            phiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, dmTop, dmBot,
+        float dmActTop = 0.0f, dmActBot = 0.0f;
+        if (dmBot > dmTop + 0.001f
+                && depthCropMapOverlayBand(crop, dmTop, dmBot, &dmActTop, &dmActBot)) {
+            phiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, dmActTop, dmActBot,
                                                   conv, sep, fov);
         }
         uint32_t bits = 0;
@@ -591,8 +614,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             subTop = 0.72f;
             subBot = 0.96f;
         }
-        float subPhiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, subTop, subBot,
-                                                       conv, sep, fov);
+        float subPhiDeg = 0.0f;
+        float subActTop = 0.0f, subActBot = 0.0f;
+        if (depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
+            subPhiDeg = overlayHistogram98Percentile(ctx->depthNorm, w, h, subActTop, subActBot,
+                                                     conv, sep, fov);
+        }
         uint32_t subBits = 0;
         memcpy(&subBits, &subPhiDeg, sizeof(subBits));
         atomic_store_explicit(&ctx->subtitleContentPhiBits, subBits, memory_order_relaxed);
@@ -619,6 +646,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeDropDepth(JNIEnv* env, jobject
         return;
     }
     depthResetsDrop(&ctx->depthResets, pair);
+}
+
+// Signals that a new video item started in this session so the black-bar crop
+// resets to full frame and adopts the new video's bars immediately. Any thread.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeNotifyNewVideo(JNIEnv* env, jobject thiz,
+                                                                 jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL) {
+        atomic_fetch_add_explicit(&ctx->depthNewVideoSeq, 1, memory_order_release);
+    }
 }
 
 // Waits, once, for the fence guarding the slot the frame loop is about to

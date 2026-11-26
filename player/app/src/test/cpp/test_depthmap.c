@@ -781,6 +781,262 @@ static void testResetsInPipeline(void) {
     CHECK(got[5] == 0 && got[6] == 0);
 }
 
+// Fills a 32x32 RGBA sample buffer with active content inside the given bar
+// counts (left, right, bottom, top) and limited-range black (16/255) in bars.
+static void makeBarSample(unsigned char* rgba, int n, int left, int right,
+                          int bottom, int top, unsigned char activeR,
+                          unsigned char activeG, unsigned char activeB) {
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            int inBar = x < left || x >= n - right || y < bottom || y >= n - top;
+            unsigned char* p = rgba + ((size_t)y * n + x) * 4;
+            if (inBar) {
+                p[0] = 16; p[1] = 16; p[2] = 16; p[3] = 255;
+            }
+            else {
+                p[0] = activeR; p[1] = activeG; p[2] = activeB; p[3] = 255;
+            }
+        }
+    }
+}
+
+// Crop rectangle hysteresis: requires >= 0.5 s of consistent measurements
+// before switching, rejects dark transients and all-black frames, and switches
+// immediately on a scene cut or a new video.
+static void testCropHysteresis(void) {
+    DepthCropState s;
+    depthCropInit(&s);
+    CHECK(depthCropEqual(s.rect, depthCropFull()));
+
+    const int bars239[DEPTH_CROP_EDGES] = { 0, 0, 4, 4 };
+    const int bars43[DEPTH_CROP_EDGES] = { 4, 4, 0, 0 };
+    const int barsNone[DEPTH_CROP_EDGES] = { 0, 0, 0, 0 };
+    const int barsDarkFlicker[DEPTH_CROP_EDGES] = { 0, 0, 6, 6 };
+
+    // All-black frames at startup are ignored and keep immediate adoption armed
+    CHECK(depthCropStep(&s, barsNone, 0, 0) == 0);
+    CHECK(depthCropStep(&s, barsNone, 0, 100000000LL) == 0);
+    CHECK(depthCropEqual(s.rect, depthCropFull()));
+
+    // First valid frame of a new video adopts its crop immediately
+    CHECK(depthCropStep(&s, bars239, 1, 200000000LL) == 1);
+    CHECK_NEAR(s.rect.x0, 0.0f, 1e-6);
+    CHECK_NEAR(s.rect.y0, 4.0f / 32.0f, 1e-6);
+    CHECK_NEAR(s.rect.w, 1.0f, 1e-6);
+    CHECK_NEAR(s.rect.h, 24.0f / 32.0f, 1e-6);
+
+    // Transient dark flicker lasting 400 ms (< 0.5 s) does not change the crop
+    CHECK(depthCropStep(&s, barsDarkFlicker, 1, 300000000LL) == 0);
+    CHECK(depthCropStep(&s, barsDarkFlicker, 1, 500000000LL) == 0);
+    CHECK(depthCropStep(&s, barsDarkFlicker, 1, 700000000LL) == 0);
+    CHECK(depthCropStep(&s, bars239, 1, 800000000LL) == 0);
+    CHECK_NEAR(s.rect.h, 24.0f / 32.0f, 1e-6);
+
+    // Consistent change to 4:3 pillarbox: stays on 2.39:1 at 499 ms, switches at 500 ms
+    int64_t t0 = 1000000000LL;
+    CHECK(depthCropStep(&s, bars43, 1, t0) == 0);
+    CHECK(depthCropStep(&s, bars43, 1, t0 + 250000000LL) == 0);
+    CHECK(depthCropStep(&s, bars43, 1, t0 + DEPTH_CROP_HOLD_NS - 1) == 0);
+    CHECK_NEAR(s.rect.h, 24.0f / 32.0f, 1e-6);
+    CHECK(depthCropStep(&s, bars43, 1, t0 + DEPTH_CROP_HOLD_NS) == 1);
+    CHECK_NEAR(s.rect.x0, 4.0f / 32.0f, 1e-6);
+    CHECK_NEAR(s.rect.y0, 0.0f, 1e-6);
+    CHECK_NEAR(s.rect.w, 24.0f / 32.0f, 1e-6);
+    CHECK_NEAR(s.rect.h, 1.0f, 1e-6);
+
+    // All-black fade mid-playback preserves current crop and resets pending candidate
+    CHECK(depthCropStep(&s, barsNone, 1, t0 + 600000000LL) == 0);
+    CHECK(depthCropStep(&s, barsNone, 0, t0 + 800000000LL) == 0);
+    CHECK(depthCropStep(&s, barsNone, 1, t0 + 1100000000LL) == 0);
+    CHECK_NEAR(s.rect.w, 24.0f / 32.0f, 1e-6);
+
+    // Confirmed scene cut switches immediately on the next valid frame (ignores black fade)
+    depthCropOnSceneCut(&s);
+    CHECK(depthCropStep(&s, barsNone, 0, t0 + 1150000000LL) == 0);
+    CHECK(depthCropStep(&s, bars239, 1, t0 + 1200000000LL) == 1);
+    CHECK_NEAR(s.rect.x0, 0.0f, 1e-6);
+    CHECK_NEAR(s.rect.y0, 4.0f / 32.0f, 1e-6);
+    CHECK_NEAR(s.rect.w, 1.0f, 1e-6);
+    CHECK_NEAR(s.rect.h, 24.0f / 32.0f, 1e-6);
+
+    // New video resets immediately to full frame and adopts first valid frame at once
+    depthCropReset(&s);
+    CHECK(depthCropEqual(s.rect, depthCropFull()));
+    CHECK(depthCropStep(&s, bars43, 1, t0 + 1300000000LL) == 1);
+    CHECK_NEAR(s.rect.x0, 4.0f / 32.0f, 1e-6);
+    CHECK_NEAR(s.rect.w, 24.0f / 32.0f, 1e-6);
+}
+
+// Mapping round trip for 2.39:1 letterbox, 4:3-in-16:9 pillarbox, and no bars,
+// including bar detection on synthetic 32x32 readbacks.
+static void testCropMappingRoundTrip(void) {
+    const int n = DEPTH_BAR_SAMPLE_TEX;
+    unsigned char rgba[DEPTH_BAR_SAMPLE_TEX * DEPTH_BAR_SAMPLE_TEX * 4];
+    int bars[DEPTH_CROP_EDGES];
+
+    // 1) 2.39:1 in 16:9 (top/bottom bars = 4/32 each, active height 0.75)
+    makeBarSample(rgba, n, 0, 0, 4, 4, 180, 140, 100);
+    CHECK(depthBarMeasure(rgba, n, bars) == 1);
+    CHECK(bars[DEPTH_CROP_EDGE_LEFT] == 0 && bars[DEPTH_CROP_EDGE_RIGHT] == 0);
+    CHECK(bars[DEPTH_CROP_EDGE_BOTTOM] == 4 && bars[DEPTH_CROP_EDGE_TOP] == 4);
+    DepthCropRect r239 = depthCropRectFromBars(bars, n);
+
+    // 2) 4:3 in 16:9 (left/right bars = 4/32 each, saturated blue active picture)
+    makeBarSample(rgba, n, 4, 4, 0, 0, 0, 0, 200);
+    CHECK(depthBarMeasure(rgba, n, bars) == 1);
+    CHECK(bars[DEPTH_CROP_EDGE_LEFT] == 4 && bars[DEPTH_CROP_EDGE_RIGHT] == 4);
+    CHECK(bars[DEPTH_CROP_EDGE_BOTTOM] == 0 && bars[DEPTH_CROP_EDGE_TOP] == 0);
+    DepthCropRect r43 = depthCropRectFromBars(bars, n);
+
+    // 3) Full 16:9 with no bars
+    makeBarSample(rgba, n, 0, 0, 0, 0, 120, 120, 120);
+    CHECK(depthBarMeasure(rgba, n, bars) == 1);
+    CHECK(bars[0] == 0 && bars[1] == 0 && bars[2] == 0 && bars[3] == 0);
+    DepthCropRect rFull = depthCropRectFromBars(bars, n);
+
+    // All-black frame returns invalid (0)
+    memset(rgba, 12, sizeof(rgba));
+    CHECK(depthBarMeasure(rgba, n, bars) == 0);
+
+    const DepthCropRect rects[3] = { r239, r43, rFull };
+    const float samples[5] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+    for (int ri = 0; ri < 3; ri++) {
+        DepthCropRect r = rects[ri];
+        for (int yi = 0; yi < 5; yi++) {
+            for (int xi = 0; xi < 5; xi++) {
+                float au = samples[xi];
+                float av = samples[yi];
+                float fu, fv, ru, rv;
+                depthCropActiveToFull(r, au, av, &fu, &fv);
+                CHECK(depthCropContains(r, fu, fv));
+                depthCropFullToActive(r, fu, fv, &ru, &rv);
+                CHECK_NEAR(ru, au, 1e-6);
+                CHECK_NEAR(rv, av, 1e-6);
+            }
+        }
+        // Quarter-res 480x270 upsample texel bounds sit strictly inside r
+        int minX, maxX, minY, maxY;
+        depthCropTexelBounds(r, 480, 270, &minX, &maxX, &minY, &maxY);
+        CHECK((minX + 0.5f) / 480.0f >= r.x0 - 1e-6f);
+        CHECK((maxX + 0.5f) / 480.0f <= r.x0 + r.w + 1e-6f);
+        CHECK((minY + 0.5f) / 270.0f >= r.y0 - 1e-6f);
+        CHECK((maxY + 0.5f) / 270.0f <= r.y0 + r.h + 1e-6f);
+        if (minX > 0) CHECK(((minX - 1) + 0.5f) / 480.0f < r.x0);
+        if (maxX < 479) CHECK(((maxX + 1) + 0.5f) / 480.0f > r.x0 + r.w);
+        if (minY > 0) CHECK(((minY - 1) + 0.5f) / 270.0f < r.y0);
+        if (maxY < 269) CHECK(((maxY + 1) + 0.5f) / 270.0f > r.y0 + r.h);
+    }
+}
+
+// Bars get exact screen-plane neutral depth (zero disparity) with no bleeding
+// across the bar edge in either direction, and overlay bands map cleanly.
+static void testCropBarsZeroDisparity(void) {
+    const int dw = 64, dh = 36;
+    float* active = malloc((size_t)dw * dh * sizeof(float));
+    // Strong foreground depth right up to the active edge
+    for (int i = 0; i < dw * dh; i++) {
+        active[i] = 0.92f;
+    }
+    const float conv = 0.50f;
+    const float sep = 0.008f;
+
+    // 2.39:1 letterbox: active y in [0.125, 0.875]
+    const int lbBars[DEPTH_CROP_EDGES] = { 0, 0, 4, 4 };
+    DepthCropRect r239 = depthCropRectFromBars(lbBars, DEPTH_BAR_SAMPLE_TEX);
+    // Inside bottom bar (including burned-in subtitle area) and top bar: zero disparity
+    const float barYs[4] = { 0.01f, 0.08f, 0.1249f, 0.95f };
+    for (int i = 0; i < 4; i++) {
+        float d = depthCropEvalDepth(active, dw, dh, r239, 0.5f, barYs[i], conv);
+        CHECK_NEAR(d, conv, 1e-6);
+        CHECK_NEAR((d - conv) * sep, 0.0f, 1e-9);
+    }
+    // Just inside the active edge: full foreground depth, zero bleed from bar
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r239, 0.5f, 0.1251f, conv), 0.92f, 1e-5);
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r239, 0.5f, 0.8749f, conv), 0.92f, 1e-5);
+
+    // 4:3 pillarbox: active x in [0.125, 0.875]
+    const int pbBars[DEPTH_CROP_EDGES] = { 4, 4, 0, 0 };
+    DepthCropRect r43 = depthCropRectFromBars(pbBars, DEPTH_BAR_SAMPLE_TEX);
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r43, 0.05f, 0.5f, conv), conv, 1e-6);
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r43, 0.1249f, 0.5f, conv), conv, 1e-6);
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r43, 0.8751f, 0.5f, conv), conv, 1e-6);
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r43, 0.1251f, 0.5f, conv), 0.92f, 1e-5);
+    CHECK_NEAR(depthCropEvalDepth(active, dw, dh, r43, 0.8749f, 0.5f, conv), 0.92f, 1e-5);
+
+    // Overlay band mapping: band entirely in bottom bar has no active overlap
+    float mTop, mBot;
+    CHECK(depthCropMapOverlayBand(r239, 0.90f, 0.98f, &mTop, &mBot) == 0);
+    // Subtitle band [0.72, 0.96] intersects active [0.125, 0.875] -> [(0.72-0.125)/0.75, 1.0]
+    CHECK(depthCropMapOverlayBand(r239, 0.72f, 0.96f, &mTop, &mBot) == 1);
+    CHECK_NEAR(mTop, (0.72f - 0.125f) / 0.75f, 1e-5);
+    CHECK_NEAR(mBot, 1.0f, 1e-5);
+    // Uncropped frame leaves band unchanged
+    CHECK(depthCropMapOverlayBand(depthCropFull(), 0.72f, 0.96f, &mTop, &mBot) == 1);
+    CHECK_NEAR(mTop, 0.72f, 1e-6);
+    CHECK_NEAR(mBot, 0.96f, 1e-6);
+
+    free(active);
+}
+
+// Percentile normalisation and range EMA ignore black bar regions completely.
+static void testCropNormalisationIgnoresBars(void) {
+    const int w = 128, h = 72;
+    const int lbBars[DEPTH_CROP_EDGES] = { 0, 0, 4, 4 };
+    DepthCropRect r239 = depthCropRectFromBars(lbBars, DEPTH_BAR_SAMPLE_TEX);
+    int minX, maxX, minY, maxY;
+    depthCropTexelBounds(r239, w, h, &minX, &maxX, &minY, &maxY);
+
+    float* full = malloc((size_t)w * h * sizeof(float));
+    int activeW = maxX - minX + 1;
+    int activeH = maxY - minY + 1;
+    float* croppedOnly = malloc((size_t)activeW * activeH * sizeof(float));
+
+    // Active picture spans [10.0, 20.0]; black bars carry extreme bogus depth
+    int k = 0;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+                float t = (float)k / (float)(activeW * activeH - 1);
+                float val = 10.0f + 10.0f * t;
+                full[(size_t)y * w + x] = val;
+                croppedOnly[k++] = val;
+            }
+            else {
+                // Wild values in bars that would wreck uncropped 2/98 percentiles
+                full[(size_t)y * w + x] = (y < minY) ? -500.0f : 1000.0f;
+            }
+        }
+    }
+
+    // Uncropped robustRange gets severely skewed by the 25% bar pixels
+    float badLo, badHi;
+    robustRange(full, w * h, &badLo, &badHi);
+    CHECK(badLo < 0.0f && badHi > 100.0f);
+
+    // Cropped model output fed to robustRange ignores bars completely
+    float cropLo, cropHi;
+    robustRange(croppedOnly, activeW * activeH, &cropLo, &cropHi);
+    CHECK_NEAR(cropLo, 10.2f, 0.05);
+    CHECK_NEAR(cropHi, 19.8f, 0.05);
+
+    // Masked full-frame helper produces the exact same bounds
+    float maskLo, maskHi;
+    robustRangeCropped(full, w, h, r239, &maskLo, &maskHi);
+    CHECK_NEAR(maskLo, cropLo, 1e-5);
+    CHECK_NEAR(maskHi, cropHi, 1e-5);
+
+    // Range EMA seeded/stepped from cropped stats stays unaffected by bar values
+    DepthRange ema = { 0.0f, 0.0f, 0 };
+    for (int i = 0; i < 10; i++) {
+        depthRangeStep(&ema, cropLo, cropHi, 0.05f, 0.15f);
+    }
+    CHECK_NEAR(ema.lo, cropLo, 1e-4);
+    CHECK_NEAR(ema.hi, cropHi, 1e-4);
+
+    free(full);
+    free(croppedOnly);
+}
+
 int main(void) {
     testRobustRange();
     testLowPass();
@@ -799,5 +1055,9 @@ int main(void) {
     testCutPictures();
     testResets();
     testResetsInPipeline();
+    testCropHysteresis();
+    testCropMappingRoundTrip();
+    testCropBarsZeroDisparity();
+    testCropNormalisationIgnoresBars();
     return checksDone("xr_depthmap");
 }

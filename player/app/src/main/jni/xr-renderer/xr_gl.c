@@ -144,12 +144,16 @@ static int initUpsample(XrCtx* ctx) {
     ctx->upsampleTexMatrixUniform = glGetUniformLocation(ctx->upsampleProgram, "u_texmatrix");
     ctx->upsampleSigmaUniform = glGetUniformLocation(ctx->upsampleProgram, "u_sigmaR");
     ctx->upsampleSharpUniform = glGetUniformLocation(ctx->upsampleProgram, "u_sharp");
+    ctx->upsampleCropUniform = glGetUniformLocation(ctx->upsampleProgram, "u_crop");
+    ctx->upsampleConvUniform = glGetUniformLocation(ctx->upsampleProgram, "u_convergence");
     glUseProgram(ctx->upsampleProgram);
     glUniform1i(glGetUniformLocation(ctx->upsampleProgram, "u_texture"), 0);
     glUniform1i(glGetUniformLocation(ctx->upsampleProgram, "u_depth"), 1);
     // The map's size is the session's, so it is set once here
     glUniform2f(glGetUniformLocation(ctx->upsampleProgram, "u_depthSize"),
                 (float)ctx->depthTexW, (float)ctx->depthTexH);
+    glUniform4f(ctx->upsampleCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->upsampleConvUniform, ctx->convergence);
 
     glGenTextures(1, &ctx->upsampleTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->upsampleTexture);
@@ -176,8 +180,10 @@ static int initUpsample(XrCtx* ctx) {
     }
     ctx->offsetDispUniform = glGetUniformLocation(ctx->offsetProgram, "u_dispTexels");
     ctx->offsetConvUniform = glGetUniformLocation(ctx->offsetProgram, "u_convergence");
+    ctx->offsetCropUniform = glGetUniformLocation(ctx->offsetProgram, "u_crop");
     glUseProgram(ctx->offsetProgram);
     glUniform1i(glGetUniformLocation(ctx->offsetProgram, "u_depth"), 1);
+    glUniform4f(ctx->offsetCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
 
     glGenTextures(1, &ctx->offsetTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->offsetTexture);
@@ -244,6 +250,8 @@ int initGl(XrCtx* ctx) {
     ctx->gradeOnUniform = glGetUniformLocation(ctx->program, "u_gradeOn");
     ctx->gradeUniform = glGetUniformLocation(ctx->program, "u_grade");
     ctx->sourceFormatUniform = glGetUniformLocation(ctx->program, "u_sourceFormat");
+    ctx->cropUniform = glGetUniformLocation(ctx->program, "u_crop");
+    ctx->depthCroppedUniform = glGetUniformLocation(ctx->program, "u_depthCropped");
 
     // Sampler units are fixed: color on 0, depth on 1
     glUseProgram(ctx->program);
@@ -252,6 +260,8 @@ int initGl(XrCtx* ctx) {
     glUniform1i(glGetUniformLocation(ctx->program, "u_offsets"), 2);
     glUniform1f(glGetUniformLocation(ctx->program, "u_showDepth"),
                 ctx->depthDebug ? 1.0f : 0.0f);
+    glUniform4f(ctx->cropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->depthCroppedUniform, 0.0f);
 
     glGenTextures(DEPTH_TEX_COUNT, ctx->depthTextures);
     if (!fillSyntheticDepth(ctx)) {
@@ -363,7 +373,7 @@ int ensureDepthModelGl(XrCtx* ctx) {
 // Runs every video frame rather than only when new depth lands, which also
 // re-snaps a depth map that is a few frames old onto the colour edges of the
 // frame it is actually warping.
-static void runUpsample(XrCtx* ctx, const float* texMatrix) {
+static void runUpsample(XrCtx* ctx, const float* texMatrix, DepthCropRect crop) {
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->upsampleFbo);
     glViewport(0, 0, ctx->upsampleWidth, ctx->upsampleHeight);
     if (ctx->srgbWriteControl) {
@@ -379,6 +389,8 @@ static void runUpsample(XrCtx* ctx, const float* texMatrix) {
     glUniformMatrix4fv(ctx->upsampleTexMatrixUniform, 1, GL_FALSE, texMatrix);
     glUniform1f(ctx->upsampleSigmaUniform, ctx->upsampleSigmaR);
     glUniform1f(ctx->upsampleSharpUniform, ctx->depthSharp);
+    glUniform4f(ctx->upsampleCropUniform, crop.x0, crop.y0, crop.w, crop.h);
+    glUniform1f(ctx->upsampleConvUniform, ctx->convergence);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -390,7 +402,7 @@ static void runUpsample(XrCtx* ctx, const float* texMatrix) {
 }
 
 // Both eyes in one pass, since they search the same depth reads
-static void runOffsetSearch(XrCtx* ctx, float separation) {
+static void runOffsetSearch(XrCtx* ctx, float separation, DepthCropRect crop) {
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->offsetFbo);
     glViewport(0, 0, ctx->upsampleWidth, ctx->upsampleHeight);
     if (ctx->srgbWriteControl) {
@@ -402,6 +414,7 @@ static void runOffsetSearch(XrCtx* ctx, float separation) {
     glBindTexture(GL_TEXTURE_2D, ctx->upsampleTexture);
     glUniform1f(ctx->offsetDispUniform, separation * ctx->upsampleWidth);
     glUniform1f(ctx->offsetConvUniform, ctx->convergence);
+    glUniform4f(ctx->offsetCropUniform, crop.x0, crop.y0, crop.w, crop.h);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -438,6 +451,12 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
             && ctx->stereoMode == DEPTH_MODE_MODEL && ctx->depthModelGlReady
             && ctx->upsampleEnabled;
     int occluding = upsampling && ctx->occlusionEnabled && separation > 0.0f;
+    DepthCropRect slotCrop = (!nativeStereoSrc && ctx->localMedia
+            && ctx->stereoMode == DEPTH_MODE_MODEL && depthMapReady)
+            ? ctx->depthSlotCrop[ctx->depthReadIndex] : depthCropFull();
+    if (slotCrop.w <= 1e-4f || slotCrop.h <= 1e-4f) {
+        slotCrop = depthCropFull();
+    }
 
     // Capture frames do readbacks and file writes inside what would be the
     // query window, which both ruins the number and, on this driver, leaves a
@@ -457,10 +476,10 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
     }
 
     if (upsampling) {
-        runUpsample(ctx, texMatrix);
+        runUpsample(ctx, texMatrix, slotCrop);
     }
     if (occluding) {
-        runOffsetSearch(ctx, separation);
+        runOffsetSearch(ctx, separation, slotCrop);
     }
 
     // Inside the query window with the rest of them, so what the glow costs
@@ -563,6 +582,10 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
     // Mono never uses the depth it reads, so it keeps the single fetch
     glUniform1f(ctx->depthCubicUniform, ctx->depthCubic && eyes == 2 ? 1.0f : 0.0f);
     glUniform1f(ctx->sourceFormatUniform, (float)ctx->stereoSourceFormat);
+    glUniform4f(ctx->cropUniform, slotCrop.x0, slotCrop.y0, slotCrop.w, slotCrop.h);
+    glUniform1f(ctx->depthCroppedUniform,
+                (!upsampling && !nativeStereoSrc && ctx->localMedia
+                 && ctx->stereoMode == DEPTH_MODE_MODEL) ? 1.0f : 0.0f);
     setGradeUniforms(ctx, ctx->gradeOnUniform, ctx->gradeUniform, ctx->gradeOn);
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
@@ -745,19 +768,50 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
         }
     }
 
-    // Letterbox detection, once every so many frames the colour sample ran, so
-    // it stops with the sample rather than running on its own. Down here rather
-    // than beside the sample on purpose: this reads the result back, and a
-    // readback inside the query window can leave a query that never becomes
+    // Letterbox detection, shared by ambilight and depth cropping. Down here
+    // rather than beside the sample on purpose: this reads the result back, and
+    // a readback inside the query window can leave a query that never becomes
     // available on this driver, which is the same trap the capture path avoids
     // by not timing itself at all. The room's query has not opened yet either,
     // so the read sits between the two.
-    if (sampled && ctx->ambiBarDetect) {
+    int depthCropActive = ctx->localMedia && ctx->stereoMode == DEPTH_MODE_MODEL
+            && ctx->depthCropEnabled && ctx->ambiBarDetect && !nativeStereoSrc;
+    uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
+    if (newVidSeq != ctx->depthCropNewVideoSeen) {
+        ctx->depthCropNewVideoSeen = newVidSeq;
+        depthCropReset(&ctx->depthCrop);
+        ctx->depthBarForceNow = 1;
+    }
+    uint32_t cutSeq = atomic_load_explicit(&ctx->depthCutSeq, memory_order_acquire);
+    if (cutSeq != ctx->depthCropCutSeen) {
+        ctx->depthCropCutSeen = cutSeq;
+        depthCropOnSceneCut(&ctx->depthCrop);
+        ctx->depthBarForceNow = 1;
+    }
+    if ((sampled && ctx->ambiBarDetect) || depthCropActive) {
         // Last time's readback first, then this frame's request if it is due
         finishAmbiBarDetect(ctx);
-        ctx->ambiBarCounter++;
-        if (ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
-            ctx->ambiBarCounter = 0;
+        int wantAmbi = 0;
+        if (sampled && ctx->ambiBarDetect) {
+            ctx->ambiBarCounter++;
+            if (ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
+                ctx->ambiBarCounter = 0;
+                wantAmbi = 1;
+            }
+        }
+        int wantDepth = 0;
+        if (depthCropActive) {
+            int64_t tNow = nowNs();
+            if (ctx->depthBarForceNow || ctx->lastDepthBarDetectNs == 0
+                    || (tNow - ctx->lastDepthBarDetectNs >= DEPTH_BAR_DETECT_PERIOD_NS)) {
+                ctx->depthBarForceNow = 0;
+                ctx->lastDepthBarDetectNs = tNow;
+                wantDepth = 1;
+            }
+        }
+        if (wantAmbi || wantDepth) {
+            ctx->ambiDetectForAmbi = wantAmbi;
+            ctx->ambiDetectForDepth = wantDepth;
             runAmbiBarDetect(ctx, texMatrix);
         }
     }

@@ -531,6 +531,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native long nativeFinishDepthCapture(long ctx, int pair);
     private native long nativeUploadDepth(long ctx, int pair);
     private native void nativeDropDepth(long ctx, int pair);
+    private native void nativeNotifyNewVideo(long ctx);
     private native boolean nativeBindDepthContext(long ctx);
     private native void nativeUnbindDepthContext(long ctx);
     private native boolean nativeBindDepthStageContext(long ctx);
@@ -847,6 +848,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetStereoSourceFormat(nativeCtx, format);
+            }
+        }
+    }
+
+    /** Resets depth black-bar crop hysteresis when a new video starts in this session. */
+    public void notifyNewVideo() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeNotifyNewVideo(nativeCtx);
             }
         }
     }

@@ -1231,6 +1231,7 @@ public class LocalPlayerXR extends Activity
         if (curXr != null) {
             // Q4 (§6.3): Apply 1 s raise-to-show startup cooldown on every new item / next episode
             curXr.notifyPalettePlaybackStart();
+            curXr.notifyNewVideo();
             postToPaletteWorker(() -> {
                 applyPaletteStereoOnWorker(curXr);
                 redrawPaletteOnWorker(curXr);

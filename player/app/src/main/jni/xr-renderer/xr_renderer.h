@@ -382,6 +382,8 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_AMBILIGHT "debug.moonlight.ambilight"
 #define PROP_AMBI_SMOOTH "debug.moonlight.ambismooth"
 #define PROP_LETTERBOX "debug.moonlight.letterbox"
+// 1 crops letterbox/pillarbox before the depth model (default), 0 feeds full frame
+#define PROP_DEPTH_CROP "debug.dreama.depth.crop"
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
 // shipped, and 0 draws the glow straight from the sample the way it was before
 #define PROP_GLOW_NORM "debug.moonlight.glownorm"
@@ -554,6 +556,9 @@ typedef struct XrCtx {
     // One fence per slot, set right after the upload it guards and cleared by
     // whichever frame loop site first samples that slot
     GLsync depthFences[DEPTH_TEX_COUNT];
+    // Active picture crop rectangle that produced each depth slot, published
+    // alongside depthStagedIndex so upsample/offset/warp always match the slot.
+    DepthCropRect depthSlotCrop[DEPTH_TEX_COUNT];
 
     // Second context in the same share group for the depth thread. Inference
     // takes longer than a display frame, so it cannot run on the frame loop.
@@ -570,6 +575,7 @@ typedef struct XrCtx {
     // goes back up into the depth texture
     GLuint downscaleProgram;
     GLint downscaleTexMatrixUniform;
+    GLint downscaleCropUniform;
     GLuint downscaleTexture;
     GLuint downscaleFbo;
     // One set per pair. The frame loop queues a readback into a pair's pixel
@@ -578,8 +584,12 @@ typedef struct XrCtx {
     // output. Java hands the pairs out, so each has one owner at a time.
     GLuint depthPbos[DEPTH_PAIRS];
     GLsync captureFences[DEPTH_PAIRS];
+    DepthCropRect pairCrop[DEPTH_PAIRS];
     float* modelInput[DEPTH_PAIRS];
     float* modelOutput[DEPTH_PAIRS];
+    // Stage-thread copy of the last uploaded crop rect; a change resets temporal state
+    DepthCropRect lastUploadedCrop;
+    int lastUploadedCropValid;
     // The pair the live map was made from, for the frame capture only
     atomic_int depthLastPair;
     unsigned char* depthUploadBuf;
@@ -618,12 +628,18 @@ typedef struct XrCtx {
     long depthCutChecks;
     int64_t depthCutLogNs;
     int depthCutUnlogged;
+    // Incremented on stage thread on confirmed scene cuts and by Java on new
+    // videos so the render thread's depth crop detector reacts immediately.
+    atomic_uint depthCutSeq;
+    atomic_uint depthNewVideoSeq;
 
     // Edge aware upsample of the depth map, quarter of the video size
     GLuint upsampleProgram;
     GLint upsampleTexMatrixUniform;
     GLint upsampleSigmaUniform;
     GLint upsampleSharpUniform;
+    GLint upsampleCropUniform;
+    GLint upsampleConvUniform;
     float depthSharp;
     GLuint upsampleTexture;
     GLuint upsampleFbo;
@@ -636,6 +652,7 @@ typedef struct XrCtx {
     GLuint offsetProgram;
     GLint offsetDispUniform;
     GLint offsetConvUniform;
+    GLint offsetCropUniform;
     GLuint offsetTexture;
     GLuint offsetFbo;
     int occlusionEnabled;
@@ -674,8 +691,18 @@ typedef struct XrCtx {
     // Its readback, also through a pixel buffer collected a frame later
     GLuint ambiDetectPbo;
     int ambiDetectPending;
+    int ambiDetectForAmbi;
+    int ambiDetectForDepth;
     // 1 detects and crops, 0 leaves the whole frame alone
     int ambiBarDetect;
+    // 1 crops letterbox/pillarbox before the depth model (localMedia only)
+    int depthCropEnabled;
+    // Depth crop hysteresis state (render thread only)
+    DepthCropState depthCrop;
+    int64_t lastDepthBarDetectNs;
+    uint32_t depthCropCutSeen;
+    uint32_t depthCropNewVideoSeen;
+    int depthBarForceNow;
     // Frames of the sample pass since the last readback
     int ambiBarCounter;
     // Per edge, in AMBI_EDGE_* order. The applied count is what the crop is
@@ -851,6 +878,8 @@ typedef struct XrCtx {
     GLint gradeOnUniform;
     GLint gradeUniform;
     GLint sourceFormatUniform;
+    GLint cropUniform;
+    GLint depthCroppedUniform;
     GLuint fbo;
     int barTestFramesLogged;
     // depth3d G2: 0 = auto/depth-warp, 1 = SBS, 2 = OU

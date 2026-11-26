@@ -83,6 +83,7 @@ void readStartKnobs(XrCtx* ctx) {
     if (ctx->perfLevel != perf) {
         LOGEV("performance level knob %d", ctx->perfLevel);
     }
+    propFlag(PROP_DEPTH_CROP, &ctx->depthCropEnabled);
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -180,6 +181,7 @@ void pollCaptureRequest(XrCtx* ctx) {
     // sample to the picture inside them. Same trap again: one left at 0 from an
     // earlier session quietly turns the detection off.
     propFlag(PROP_LETTERBOX, &ctx->ambiBarDetect);
+    propFlag(PROP_DEPTH_CROP, &ctx->depthCropEnabled);
     // 1 lifts the glow to a steady luma and rolls a dark edge off, as shipped,
     // 0 draws it straight from the sample. Said in the log when it moves.
     propIntEvent(PROP_GLOW_NORM, &ctx->glowNorm, 1, "glow normalisation");
@@ -281,10 +283,15 @@ void writeCaptureDepthTexture(XrCtx* ctx) {
         }
         writeCapture(ctx, "depthtex", red, (size_t)count);
         writeCapture(ctx, "guidetex", rgba, (size_t)count * 4);
-        // The map's size, since it is no longer always square, then the part
-        // of the frame it covers, which is all of it. tools/warp_lab.py reads
-        // this to shape the other files.
-        float shape[6] = { (float)w, (float)h, 0.0f, 0.0f, 1.0f, 1.0f };
+        // The map's size, since it is no longer always square, then the active
+        // picture rectangle it covers. tools/warp_lab.py reads this to shape
+        // the other files.
+        DepthCropRect crop = ctx->localMedia ? ctx->depthSlotCrop[ctx->depthReadIndex]
+                                             : depthCropFull();
+        if (crop.w <= 1e-4f || crop.h <= 1e-4f) {
+            crop = depthCropFull();
+        }
+        float shape[6] = { (float)w, (float)h, crop.x0, crop.y0, crop.w, crop.h };
         writeCapture(ctx, "depthrect", shape, sizeof(shape));
     }
     else {

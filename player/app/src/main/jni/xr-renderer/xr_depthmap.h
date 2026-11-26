@@ -8,6 +8,7 @@
 #define XR_DEPTHMAP_H
 
 #include <math.h>
+#include <stdint.h>
 
 #include "xr_shared.h"
 
@@ -195,5 +196,98 @@ void depthResetsSet(DepthResets* r, int pair, int flags);
 int depthResetsTake(DepthResets* r, int pair);
 // This pair's capture made no map, so its resets go to the next one made
 void depthResetsDrop(DepthResets* r, int pair);
+
+// Black-bar cropping for the depth model: reuses the ambilight's 32x32
+// brightest-channel row/column detector with time-based hysteresis so the
+// active picture rectangle stays stable across dark scenes and only changes
+// after the new rectangle has been consistent for >= DEPTH_CROP_HOLD_NS
+// (0.5 s), or immediately on a confirmed scene cut or a new video.
+#define DEPTH_CROP_EDGE_LEFT 0
+#define DEPTH_CROP_EDGE_RIGHT 1
+#define DEPTH_CROP_EDGE_BOTTOM 2
+#define DEPTH_CROP_EDGE_TOP 3
+#define DEPTH_CROP_EDGES 4
+
+#define DEPTH_BAR_SAMPLE_TEX 32
+#define DEPTH_BAR_LUMA 0.09f
+#define DEPTH_BAR_MAX 10
+#define DEPTH_CROP_HOLD_NS 500000000LL
+#define DEPTH_BAR_DETECT_PERIOD_NS 100000000LL
+
+// Active picture rectangle in plain quad UV space (x0, y0, w, h), with
+// (0, 0, 1, 1) representing the uncropped full frame.
+typedef struct {
+    float x0, y0, w, h;
+} DepthCropRect;
+
+typedef struct {
+    int applied[DEPTH_CROP_EDGES];
+    int candidate[DEPTH_CROP_EDGES];
+    int hasCandidate;
+    int64_t candidateSinceNs;
+    int immediateNext;
+    DepthCropRect rect;
+} DepthCropState;
+
+static inline DepthCropRect depthCropFull(void) {
+    DepthCropRect r = { 0.0f, 0.0f, 1.0f, 1.0f };
+    return r;
+}
+
+static inline int depthCropEqual(DepthCropRect a, DepthCropRect b) {
+    return fabsf(a.x0 - b.x0) < 1e-6f && fabsf(a.y0 - b.y0) < 1e-6f
+            && fabsf(a.w - b.w) < 1e-6f && fabsf(a.h - b.h) < 1e-6f;
+}
+
+// Measures black bars from an n x n RGBA8 readback (row 0 = v = 0, row n-1 = v = 1).
+// Writes clamped bar counts [0..DEPTH_BAR_MAX] in DEPTH_CROP_EDGE_* order and returns
+// 1 if the frame has active picture content, or 0 if the frame is all-black (fade/stall).
+int depthBarMeasure(const unsigned char* rgba, int n, int outBars[DEPTH_CROP_EDGES]);
+
+// Converts bar counts on a sampleTex-sided grid into a normalised active rectangle.
+DepthCropRect depthCropRectFromBars(const int bars[DEPTH_CROP_EDGES], int sampleTex);
+
+// Initialises crop state to full frame and arms immediate adoption of the first valid frame.
+void depthCropInit(DepthCropState* s);
+
+// Resets crop state for a new video: back to full frame, adopting the first valid frame at once.
+void depthCropReset(DepthCropState* s);
+
+// Marks a scene cut: keeps the current crop until the next valid measurement, then switches at once.
+void depthCropOnSceneCut(DepthCropState* s);
+
+// Feeds one bar measurement at timestamp nowNs. Returns 1 if the active rectangle changed.
+int depthCropStep(DepthCropState* s, const int measured[DEPTH_CROP_EDGES], int validFrame,
+                  int64_t nowNs);
+
+// Returns 1 if full-frame UV (u, v) lies inside the active rectangle r.
+int depthCropContains(DepthCropRect r, float u, float v);
+
+// Maps full-frame UV to cropped active-picture UV [0..1]^2 and back.
+void depthCropFullToActive(DepthCropRect r, float fullU, float fullV, float* outU, float* outV);
+void depthCropActiveToFull(DepthCropRect r, float actU, float actV, float* outU, float* outV);
+
+// Maps a full-frame top-down vertical band [vTopFrac, vBotFrac] (0 = top, 1 = bottom)
+// onto the active cropped depth map's top-down vertical coordinates. Returns 0 if the
+// band lies completely inside black bars (no overlap with the active picture).
+int depthCropMapOverlayBand(DepthCropRect r, float vTopFrac, float vBotFrac,
+                            float* outTopFrac, float* outBotFrac);
+
+// Exact active texel index bounds [minX..maxX] x [minY..maxY] in a w x h full-frame
+// texture (upsample / offset map), matching the GPU shaders so active sampling never
+// touches bar texels.
+void depthCropTexelBounds(DepthCropRect r, int w, int h,
+                          int* outMinX, int* outMaxX, int* outMinY, int* outMaxY);
+
+// Host-side reference matching the warp/upsample cropped depth read: returns exact
+// convergence (zero disparity) outside r, and bilinearly samples activeDepth strictly
+// inside r with zero bar bleeding.
+float depthCropEvalDepth(const float* activeDepth, int dw, int dh, DepthCropRect r,
+                         float fullU, float fullV, float convergence);
+
+// 2nd/98th percentile over finite texels inside active rect r of a full-frame map,
+// ignoring black bar regions.
+void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
+                        float* outLo, float* outHi);
 
 #endif
