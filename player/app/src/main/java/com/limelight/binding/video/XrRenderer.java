@@ -628,7 +628,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
     private native void nativeSetPaletteHand(long ctx, boolean rightHand);
     private native void nativeSetPaletteRowMask(long ctx, int mask);
-    private native void nativeSetPaletteOptions(long ctx, boolean raiseToShow, boolean debugPoke);
+    private native void nativeSetPaletteOptions(long ctx, boolean raiseToShow, boolean debugPoke,
+                                                boolean debugHandRaise, boolean debugHandPoke);
+    private native void nativeNotifyPalettePlaybackStart(long ctx);
     private native void nativeMarkPaletteEdited(long ctx);
     private native void nativeOpenPaletteFromBar(long ctx);
     private native void nativeTogglePalettePin(long ctx);
@@ -764,10 +766,25 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
-    public void setPaletteOptions(boolean raiseToShow, boolean debugPoke) {
+    public void setPaletteOptions(boolean raiseToShow, boolean debugPoke,
+                                  boolean debugHandRaise, boolean debugHandPoke) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
-                nativeSetPaletteOptions(nativeCtx, raiseToShow, BuildConfig.DEBUG && debugPoke);
+                nativeSetPaletteOptions(nativeCtx, raiseToShow,
+                        BuildConfig.DEBUG && debugPoke,
+                        BuildConfig.DEBUG && debugHandRaise,
+                        BuildConfig.DEBUG && debugHandPoke);
+            }
+        }
+    }
+
+    public void notifyPalettePlaybackStart() {
+        if (!localMedia) {
+            return;
+        }
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeNotifyPalettePlaybackStart(nativeCtx);
             }
         }
     }
@@ -1843,7 +1860,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
         nativeSetPaletteOptions(nativeCtx, prefs.vrPaletteRaiseToShow,
-                BuildConfig.DEBUG && prefs.vrPaletteDebugPoke);
+                BuildConfig.DEBUG && prefs.vrPaletteDebugPoke,
+                BuildConfig.DEBUG && prefs.vrPaletteDebugHandRaise,
+                BuildConfig.DEBUG && prefs.vrPaletteDebugHandPoke);
         nativeSetPassthroughDim(nativeCtx, localMedia && prefs.vrPassthroughDim && passthroughOn);
         if (localMedia && !initialStereoLive) {
             stereoLive = false;

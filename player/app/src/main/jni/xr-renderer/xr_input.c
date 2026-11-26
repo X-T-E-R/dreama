@@ -668,6 +668,7 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
         ctx->pinchPointValid[hand] = 0;
         ctx->handRayValid[hand] = 0;
         ctx->palmValid[hand] = 0;
+        ctx->palmTracked[hand] = 0;
         ctx->palmOpen[hand] = 0;
         ctx->indexTipValid[hand] = 0;
         return;
@@ -701,16 +702,17 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
         ctx->pinchPointValid[hand] = 0;
         ctx->handRayValid[hand] = 0;
         ctx->palmValid[hand] = 0;
+        ctx->palmTracked[hand] = 0;
         ctx->palmOpen[hand] = 0;
         ctx->indexTipValid[hand] = 0;
         return;
     }
 
-    // depth3d G5b: capture palm pose, open-hand check, and index fingertip for palm-up raise & direct poke
+    // depth3d G5b: capture palm pose (VALID vs TRACKED per P4), open-hand check, and index fingertip
     const XrHandJointLocationEXT* palm = &joints[XR_HAND_JOINT_PALM_EXT];
-    const XrSpaceLocationFlags palmNeeded = XR_SPACE_LOCATION_POSITION_VALID_BIT
-            | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-    if ((palm->locationFlags & palmNeeded) == palmNeeded) {
+    int palmValid = 0, palmTracked = 0;
+    paletteClassifyLocationFlags((uint64_t)palm->locationFlags, &palmValid, &palmTracked);
+    if (palmValid) {
         // OpenXR palm joint: -Y points out of the palm, -Z points toward fingers, +X right/left.
         // Convert to palette-palm convention (+Z out of palm, +Y toward fingers) so base normal
         // faces eyes when the user holds their palm toward their face.
@@ -721,6 +723,7 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
         ctx->palmPose[hand].position = palm->pose.position;
         ctx->palmPose[hand].orientation = quatFromBasis(pX, pY, pOut);
         ctx->palmValid[hand] = 1;
+        ctx->palmTracked[hand] = palmTracked;
         // Open palm: middle & ring tips extended (>= 6.5 cm from palm) and not pinching
         const XrHandJointLocationEXT* midTip = &joints[XR_HAND_JOINT_MIDDLE_TIP_EXT];
         const XrHandJointLocationEXT* ringTip = &joints[XR_HAND_JOINT_RING_TIP_EXT];
@@ -741,6 +744,7 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
     }
     else {
         ctx->palmValid[hand] = 0;
+        ctx->palmTracked[hand] = 0;
         ctx->palmOpen[hand] = 0;
     }
 
@@ -859,6 +863,16 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     }
     if (cmd.hasDebugPoke) {
         paletteSetDebugPoke(&ctx->palette, cmd.debugPoke);
+    }
+    if (cmd.hasDebugHandRaise) {
+        paletteSetDebugHandRaise(&ctx->palette, cmd.debugHandRaise);
+    }
+    if (cmd.hasDebugHandPoke) {
+        paletteSetDebugHandPoke(&ctx->palette, cmd.debugHandPoke);
+    }
+    if (cmd.playbackStarted) {
+        paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
+        LOGI("depth3d: palette playback-start raise cooldown applied");
     }
     if (cmd.markEdited) {
         paletteMarkEdited(&ctx->palette, nowNs());
@@ -3533,14 +3547,18 @@ static void applyPaletteHaptic(XrCtx* ctx, int kind, int hand, int64_t now) {
 }
 
 static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, int handTracking,
-                             XrPosef* outGrip, int* outPalmOpen) {
+                             XrPosef* outGrip, int* outGripTracked, int* outPalmOpen) {
     memset(outGrip, 0, sizeof(*outGrip));
     outGrip->orientation.w = 1.0f;
+    *outGripTracked = 0;
     *outPalmOpen = 0;
     int palH = paletteMountHand(&ctx->palette);
     if (handTracking) {
-        if (ctx->palmValid[palH]) {
+        // P1: Hand-tracking palm-up mount is strictly behind debugHandRaiseEnabled (default OFF;
+        // default hand-tracking mode keeps palette always-pinned, opened from 「调整」).
+        if (ctx->palette.debugHandRaiseEnabled && ctx->palmValid[palH]) {
             *outGrip = ctx->palmPose[palH];
+            *outGripTracked = ctx->palmTracked[palH];
             *outPalmOpen = ctx->palmOpen[palH];
             return 1;
         }
@@ -3551,15 +3569,19 @@ static int locatePaletteGrip(XrCtx* ctx, const InputFrame* f, int handTracking,
         return 0;
     }
     XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
-    const XrSpaceLocationFlags needed = XR_SPACE_LOCATION_POSITION_VALID_BIT
-            | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     if (XR_FAILED(xrLocateSpace(ctx->gripSpaces[palH], ctx->localSpace,
-                                ctx->predictedDisplayTime, &loc))
-            || (loc.locationFlags & needed) != needed
-            || !intoFrame(&f->xform, &loc.pose)) {
+                                ctx->predictedDisplayTime, &loc))) {
+        return 0;
+    }
+    // P4: Separate VALID (renderable frozen pose) from TRACKED (optical tracking required so
+    // occluded IMU-extrapolated controllers trigger tracking-loss freeze instead of drifting).
+    int valid = 0, tracked = 0;
+    paletteClassifyLocationFlags((uint64_t)loc.locationFlags, &valid, &tracked);
+    if (!valid || !intoFrame(&f->xform, &loc.pose)) {
         return 0;
     }
     *outGrip = loc.pose;
+    *outGripTracked = tracked;
     return 1;
 }
 
@@ -3573,11 +3595,14 @@ static int isPaletteHandTracking(const XrCtx* ctx) {
 // pose & fade, wakes pointer/controllers while visible, and suppresses the palette
 // hand's ray/trigger/grip with per-hand release latches.
 static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
-                                  int* outGripValid, int* outHandTracking) {
+                                  int* outGripValid, int* outGripTracked,
+                                  int* outHandTracking) {
     int handTracking = isPaletteHandTracking(ctx);
+    int gripTracked = 0;
     int palmOpen = 0;
-    int gripValid = locatePaletteGrip(ctx, f, handTracking, outGrip, &palmOpen);
+    int gripValid = locatePaletteGrip(ctx, f, handTracking, outGrip, &gripTracked, &palmOpen);
     *outGripValid = gripValid;
+    *outGripTracked = gripTracked;
     *outHandTracking = handTracking;
 
     int opH = paletteOpHand(&ctx->palette);
@@ -3587,11 +3612,15 @@ static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
     PalettePreGlueIn in;
     memset(&in, 0, sizeof(in));
     in.headPose = f->headPose;
+    // Q7: Pass world head orientation so xr_palette smooths head angular speed over 150 ms
+    in.headWorldOrientValid = f->xform.ok ? 1 : 0;
+    in.headWorldOrient = f->xform.head.orientation;
     in.gripPose = *outGrip;
     in.gripValid = gripValid;
+    in.gripTracked = gripTracked;
     in.handTracking = handTracking;
     in.palmOpen = palmOpen;
-    in.headTurnRateDegS = ctx->headTurnRate;
+    in.headTurnRateDegS = 0.0f;
     in.otherHandBusy = otherHandBusy;
     in.systemOverlayActive = ctx->sessionState != XR_SESSION_STATE_FOCUSED ? 1 : 0;
     in.rayOnPaletteLastFrame = ctx->paletteRayOnLastFrame;
@@ -3712,7 +3741,9 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     ctx->paletteClickPyOut = out.clickPy;
     ctx->paletteRowStepOut = out.rowStep;
     ctx->paletteHapticHand = out.hapticHand;
-    if (out.clickState == 1 || out.clickState == 2 || out.rowStep != 0) {
+    // Q7: Only continuous value drags mark edited natively; discrete clicks mark edited from
+    // LocalPlayerXR.drainPaletteOnWorker strictly when a setting value changes (never tab/pin!).
+    if (out.valueEditHint) {
         paletteMarkEdited(&ctx->palette, f->now);
     }
     if (out.poseUpdated) {
@@ -3862,7 +3893,7 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
 // Applies local-playback screen manipulation, continuous curvature, and §6.4
 // input rules without disturbing PC streaming (!ctx->localMedia).
 static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, int gripValid,
-                                  int handTracking, int* outSuppressLeft) {
+                                  int gripTracked, int handTracking, int* outSuppressLeft) {
     *outSuppressLeft = 0;
 
     ScreenInputFrame in;
@@ -4115,7 +4146,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         LOGEV("depth3d: palette raise-to-show toggled %s by long-press menu", nowOn ? "on" : "off");
     }
     if (res.menuTogglePalette) {
-        int handVis = ctx->palette.open && !ctx->palette.pinned && ctx->palettePose.visible;
+        // Q6: Use logical hand-mounted shown state, NOT palettePose.visible (which includes fade-out alpha!)
+        int handVis = paletteIsHandLogicallyShown(&ctx->palette);
         paletteHandleMenuShortPress(&ctx->palette, f->headPose, handVis, handTracking, f->now);
         ctx->paletteSliderDragging = 0;
         ctx->paletteSliderHand = -1;
@@ -4131,16 +4163,13 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     ctx->paletteRowResetOut = res.paletteRowReset ? 1 : 0;
     ctx->paletteTabStepOut = res.paletteTabStep;
     ctx->palettePageStepOut = res.palettePageStep;
-    if (res.paletteRowStep != 0 || res.paletteRowReset) {
-        paletteMarkEdited(&ctx->palette, f->now);
-    }
 
     int prevAdjust = ctx->screenAdjustActive;
     ctx->screenAdjustActive = res.adjustActive;
     if (paletteToggled || prevAdjust != ctx->screenAdjustActive) {
         // Re-evaluate pose/dimming immediately on the same frame (zero 1-frame lag)
-        paletteStepPoseAndFade(&ctx->palette, f->headPose, gripPose, gripValid, handTracking,
-                               ctx->screenAdjustActive, 0.0f, f->now,
+        paletteStepPoseAndFade(&ctx->palette, f->headPose, gripPose, gripValid, gripTracked,
+                               handTracking, ctx->screenAdjustActive, 0.0f, f->now,
                                ctx->colorScaleSupported, &ctx->palettePose);
     }
     f->out[IN_ADJUST_ACTIVE] = res.adjustActive ? 1.0f : 0.0f;
@@ -4589,9 +4618,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     memset(&paletteGrip, 0, sizeof(paletteGrip));
     paletteGrip.orientation.w = 1.0f;
     int paletteGripValid = 0;
+    int paletteGripTracked = 0;
     int paletteHandTracking = 0;
     if (ctx->localMedia) {
-        updateLocalPalettePre(ctx, &f, &paletteGrip, &paletteGripValid, &paletteHandTracking);
+        updateLocalPalettePre(ctx, &f, &paletteGrip, &paletteGripValid, &paletteGripTracked,
+                              &paletteHandTracking);
     }
     pickPointingSource(ctx, &f);
     clearHotState(ctx);
@@ -4640,8 +4671,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
 
     int suppressLeftButton = 0;
     if (ctx->localMedia) {
-        updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteHandTracking,
-                              &suppressLeftButton);
+        updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteGripTracked,
+                              paletteHandTracking, &suppressLeftButton);
     }
 
     // A handle stays lit while it is being dragged, however far the ray has

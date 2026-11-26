@@ -381,6 +381,24 @@ int uploadPointerArt(XrCtx* ctx) {
         }
     }
 
+    // Q8 (§6.3): Near-ray beam strip below the dot — fades smoothly from hand origin (-Y, y=0)
+    // down to 10% opacity at the panel tip (+Y, y=PTR_NEAR_BEAM_H-1) where it meets the 0.6 cm dot.
+    for (int y = 0; y < PTR_NEAR_BEAM_H; y++) {
+        float along = (y + 0.5f) / (float)PTR_NEAR_BEAM_H;
+        float lengthFade = paletteNearBeamAlongAlpha(along);
+        for (int x = 0; x < PTR_TEX_W; x++) {
+            float r = fabsf((x + 0.5f) - half) / half;
+            float t = r * 3.2f;
+            float a = expf(-t * t) * lengthFade;
+            unsigned char* p = px + (((PTR_NEAR_BEAM_Y + y) * PTR_TEX_W) + x) * 4;
+            unsigned char lit = (unsigned char)(a * 255.0f + 0.5f);
+            p[0] = lit;
+            p[1] = lit;
+            p[2] = lit;
+            p[3] = lit;
+        }
+    }
+
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
     if (checkXr(xrAcquireSwapchainImage(ctx->pointerSwapchain, &acquire, &index),
@@ -1236,7 +1254,9 @@ JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteOptions(JNIEnv* env, jobject thiz,
                                                                     jlong handle,
                                                                     jboolean raiseToShow,
-                                                                    jboolean debugPoke) {
+                                                                    jboolean debugPoke,
+                                                                    jboolean debugHandRaise,
+                                                                    jboolean debugHandPoke) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL) {
         return;
@@ -1245,12 +1265,33 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteOptions(JNIEnv* env,
     ctx->localPending.hasRaiseToShow = 1;
     ctx->localPending.raiseToShow = raiseToShow ? 1 : 0;
     ctx->localPending.hasDebugPoke = 1;
+    ctx->localPending.hasDebugHandRaise = 1;
+    ctx->localPending.hasDebugHandPoke = 1;
 #ifdef XR_DEBUG_KNOBS
     ctx->localPending.debugPoke = debugPoke ? 1 : 0;
+    ctx->localPending.debugHandRaise = debugHandRaise ? 1 : 0;
+    ctx->localPending.debugHandPoke = debugHandPoke ? 1 : 0;
 #else
     (void)debugPoke;
+    (void)debugHandRaise;
+    (void)debugHandPoke;
     ctx->localPending.debugPoke = 0;
+    ctx->localPending.debugHandRaise = 0;
+    ctx->localPending.debugHandPoke = 0;
 #endif
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeNotifyPalettePlaybackStart(JNIEnv* env,
+                                                                             jobject thiz,
+                                                                             jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.playbackStarted = 1;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 

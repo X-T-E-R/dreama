@@ -87,11 +87,13 @@ static inline int64_t nowNs(void) {
 #define XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME "XR_BD_controller_interaction"
 #endif
 
-// Beam and cursor art share one small swapchain, beam on top, dot below
+// Beam, cursor dot, and Q8 near-ray beam (fading to 10% at tip) share one small swapchain
 #define PTR_TEX_W 64
 #define PTR_BEAM_H 256
 #define PTR_DOT_H 64
-#define PTR_TEX_H (PTR_BEAM_H + PTR_DOT_H)
+#define PTR_NEAR_BEAM_H 256
+#define PTR_NEAR_BEAM_Y (PTR_BEAM_H + PTR_DOT_H)
+#define PTR_TEX_H (PTR_BEAM_H + PTR_DOT_H + PTR_NEAR_BEAM_H)
 
 #define HAND_LEFT  0
 #define HAND_RIGHT 1
@@ -1453,6 +1455,7 @@ typedef struct XrCtx {
     int paletteHapticHand;
     XrPosef palmPose[HAND_COUNT];
     int palmValid[HAND_COUNT];
+    int palmTracked[HAND_COUNT];
     int palmOpen[HAND_COUNT];
     Vec3 indexTipPos[HAND_COUNT];
     int indexTipValid[HAND_COUNT];
@@ -1486,6 +1489,11 @@ typedef struct XrCtx {
         int raiseToShow;
         int hasDebugPoke;
         int debugPoke;
+        int hasDebugHandRaise;
+        int debugHandRaise;
+        int hasDebugHandPoke;
+        int debugHandPoke;
+        int playbackStarted;
         int markEdited;
         int barOpen;
         int pinToggle;

@@ -1478,9 +1478,12 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
                                  { mid.x, mid.y, mid.z } };
 
+            int beamTexH = nearPalette ? PTR_NEAR_BEAM_H : PTR_BEAM_H;
             quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                      ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
+                      ctx->pointerSwapchain, PTR_TEX_W, beamTexH, view->space, beamPose,
                       drawBeamW, length);
+            // Q8 (§6.3): Near-ray uses dedicated beam strip that fades to 10% at the panel tip
+            layers->beam.subImage.imageRect.offset.y = nearPalette ? PTR_NEAR_BEAM_Y : 0;
             pushLayer(ctx, layers, &layers->beam);
         }
 

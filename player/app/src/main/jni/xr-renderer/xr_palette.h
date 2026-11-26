@@ -58,6 +58,7 @@
 #define PALETTE_RAISE_ACTIVE_EXIT_DWELL_NS  1000000000LL
 #define PALETTE_RAISE_RECENT_EDIT_NS        1500000000LL
 #define PALETTE_RAISE_TRACK_LOSS_FREEZE_NS  300000000LL
+#define PALETTE_DRAG_TRACK_LOSS_CAP_NS      2000000000LL
 #define PALETTE_RAISE_POST_FADE_BLOCK_NS    300000000LL
 #define PALETTE_RAISE_OTHER_HAND_COOL_NS    500000000LL
 #define PALETTE_RAISE_STARTUP_COOL_NS       1000000000LL
@@ -93,15 +94,22 @@
 // Near-ray 1-Euro filter in panel-local texel coordinates (minCutoff 1.0 Hz, beta 0.05)
 #define PALETTE_NEAR_1EURO_MIN_CUTOFF       1.0f
 #define PALETTE_NEAR_1EURO_BETA             0.05f
-// Press lookback ring (60 ms controller near ray, 80 ms hand-tracking poke)
+// Press lookback ring (60 ms controller near ray, 80 ms hand-tracking poke, ~120 ms max age)
 #define PALETTE_NEAR_LOOKBACK_NS            60000000LL
 #define PALETTE_HAND_POKE_LOOKBACK_NS       80000000LL
+#define PALETTE_LOOKBACK_MAX_AGE_NS         120000000LL
 #define PALETTE_LOOKBACK_CAP                16
 // Release-lock hitbox expansion: 32 texel (~0.6 cm)
 #define PALETTE_RELEASE_LOCK_PX             32.0f
-// Near-ray visual geometry: 0.6 cm (31 texel) cursor dot, half-width beam
+// Near-ray visual geometry: 0.6 cm (31 texel) cursor dot, half-width beam, 10% tip fade (§6.3)
 #define PALETTE_NEAR_CURSOR_M               0.006f
 #define PALETTE_NEAR_BEAM_WIDTH_SCALE       0.50f
+#define PALETTE_NEAR_BEAM_TIP_ALPHA         0.10f
+// Portable XrSpaceLocationFlags bit constants matching OpenXR 1.0 (P4: VALID vs TRACKED)
+#define PALETTE_LOC_ORIENTATION_VALID_BIT   (1ULL << 0)
+#define PALETTE_LOC_POSITION_VALID_BIT      (1ULL << 1)
+#define PALETTE_LOC_ORIENTATION_TRACKED_BIT (1ULL << 2)
+#define PALETTE_LOC_POSITION_TRACKED_BIT    (1ULL << 3)
 // Hand-tracking index-finger poke & debug-only controller poke thresholds (§6.3, §8 #43)
 #define PALETTE_POKE_HOVER_M                0.030f
 #define PALETTE_POKE_RELEASE_M              0.010f
@@ -150,6 +158,12 @@ typedef struct {
 
 typedef struct {
     int64_t timeNs;
+    XrQuaternionf orient;
+    float scalarRateDegS;
+} PaletteHeadSample;
+
+typedef struct {
+    int64_t timeNs;
     float px;
     float py;
     int valid;
@@ -161,10 +175,14 @@ typedef struct {
     int onRightHand;      // 0 = left hand (default), 1 = right hand (mirrored)
     int handTrackingMode; // 1 = operating in hand tracking
 
-    // G5b raise-to-show & debug poke settings
-    int raiseToShowEnabled; // 1 by default (§3.8, §6.3)
-    int debugPokeEnabled;   // 0 by default (debug builds only, §8 #43)
-    int shownByRaise;       // 1 when currently raised by hand/palm gesture
+    // G5b raise-to-show & debug-only experimental flags
+    int raiseToShowEnabled;    // 1 by default (controllers, §3.8, §6.3)
+    int debugPokeEnabled;      // 0 by default (debug builds only: controller poke, §8 #43)
+    int debugHandRaiseEnabled; // 0 by default (debug builds only: hand-tracking palm-up raise, P1)
+    int debugHandPokeEnabled;  // 0 by default (debug builds only: hand-tracking index poke, P2)
+    int shownByRaise;          // 1 when currently raised by hand/palm gesture or landed raised
+    int sliderDraggingActive;  // 1 while controller slider drag is active (extends tracking-loss freeze cap to 2 s, P3)
+    int lastWantVisible;       // logical visibility from last pose/fade step (Q5/Q6)
 
     int hasLastPinned;
     XrPosef pinnedPose;
@@ -206,6 +224,11 @@ typedef struct {
     int motionHead;
     int motionCount;
 
+    // Rolling 150 ms head orientation/rate ring for smoothed headTurnRate (Q7)
+    PaletteHeadSample headMotionRing[PALETTE_MOTION_CAP];
+    int headMotionHead;
+    int headMotionCount;
+
     // Left-handed discovery (3 mount-hand trigger presses within 3 s while hand palette visible)
     int prevMountRawTrigger;
     int64_t mountTrigTimesNs[PALETTE_LEFTHAND_PRESS_COUNT];
@@ -219,6 +242,7 @@ typedef struct {
     float hoverPy;
 
     // G5b near-ray 1-Euro filter, 60 ms lookback ring, release-lock & ray-hand haptics
+    int activeRaySrc; // currently tracked pointing source (-1 if none, Q3)
     int nearRayActive;
     EuroState nearFilterPx;
     EuroState nearFilterPy;
@@ -237,9 +261,13 @@ typedef struct {
     float pressLockPx;
     float pressLockPy;
 
-    // Fingertip / debug-controller direct poke state
+    // Fingertip / debug-controller direct poke state & dedicated lookback ring (P2/Q2)
     int pokeActive;
     int pokePressed;
+    int pokeFrontArmed; // 1 only after hovering on +Z front side before crossing plane (P2)
+    PaletteCursorSample pokeLookbackRing[PALETTE_LOOKBACK_CAP];
+    int pokeLookbackHead;
+    int pokeLookbackCount;
 
     // Grip / hand-tracking reposition drag state
     int dragging;
@@ -281,15 +309,18 @@ typedef struct {
 
 typedef struct {
     XrPosef headPose;
+    int headWorldOrientValid;  // 1 if headWorldOrient holds world-space head orientation (Q7)
+    XrQuaternionf headWorldOrient;
     XrPosef gripPose;          // controller grip OR palm pose in hand-tracking mode
-    int gripValid;             // 1 if position + orientation tracked
-    int handTracking;          // 1 if operating with hands (palm-up gesture)
+    int gripValid;             // 1 if POSITION_VALID | ORIENTATION_VALID (renderable)
+    int gripTracked;           // 1 if POSITION_TRACKED | ORIENTATION_TRACKED (optically tracked, P4)
+    int handTracking;          // 1 if operating with hands
     int palmOpen;              // 1 if hand is open (not fist / not pinching) in hand-tracking mode
-    float headTurnRateDegS;    // head angular speed (deg/s)
+    float headTurnRateDegS;    // optional scalar head angular speed override (smoothed over 150 ms, Q7)
     int otherHandBusy;         // 1 if other hand trigger/grip held (screen adjust/drag/scrub)
     int systemOverlayActive;   // 1 if session lost focus / system menu / guardian showing
     int rayOnPalette;          // 1 if ray currently on palette (extends exit dwell to 1000 ms)
-    int sliderDragging;        // 1 if trigger dragging a slider on palette (freezes exit)
+    int sliderDragging;        // 1 if trigger dragging a slider on palette (freezes exit; 2 s cap on tracking loss)
     int64_t nowNs;
 } PaletteRaiseIn;
 
@@ -297,6 +328,14 @@ void paletteInit(PaletteState* st);
 void paletteSetHand(PaletteState* st, int onRightHand);
 void paletteSetRaiseToShow(PaletteState* st, int enabled);
 void paletteSetDebugPoke(PaletteState* st, int enabled);
+void paletteSetDebugHandRaise(PaletteState* st, int enabled);
+void paletteSetDebugHandPoke(PaletteState* st, int enabled);
+// P4: separates VALID (renderable frozen pose) from TRACKED (optical tracking required for freeze/hide)
+void paletteClassifyLocationFlags(uint64_t locationFlags, int* outValid, int* outTracked);
+// Q6: logical hand-mounted shown state (excludes fade-out alpha / angle-culled frames)
+int paletteIsHandLogicallyShown(const PaletteState* st);
+// Q8: longitudinal opacity along near-ray beam [0=hand .. 1=panel tip], fading smoothly to 10% at tip
+float paletteNearBeamAlongAlpha(float along01);
 int paletteMountHand(const PaletteState* st);
 int paletteOpHand(const PaletteState* st);
 
@@ -349,7 +388,7 @@ void paletteEndDrag(PaletteState* st);
 
 // Per-frame pose, fly-back, 50-deg cull (when not driven by raise), fade & dimming step
 void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose,
-                            int gripValid, int handTracking, int screenAdjustActive,
+                            int gripValid, int gripTracked, int handTracking, int screenAdjustActive,
                             float dt, int64_t nowNs, int colorScaleSupported,
                             PaletteRenderPose* out);
 
@@ -427,8 +466,11 @@ void paletteStepSuppressLatch(int suppressed, int rawTriggerDown, float rawTrigg
 
 typedef struct {
     XrPosef headPose;
+    int headWorldOrientValid;
+    XrQuaternionf headWorldOrient;
     XrPosef gripPose;
     int gripValid;
+    int gripTracked;
     int handTracking;
     int palmOpen;
     float headTurnRateDegS;
@@ -502,6 +544,7 @@ typedef struct {
     float clickPx;    // exact lookback-resolved click px when clickState == 1
     float clickPy;    // exact lookback-resolved click py when clickState == 1
     int rowStep;
+    int valueEditHint;// 1 only for continuous value drags (slider hold / hand row drag), NEVER tab/pin clicks (Q7)
     int hapticKind;
     int hapticHand;   // ALWAYS operating/ray hand, NEVER mount hand (§6.3)
     int clickSound;
