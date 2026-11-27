@@ -821,6 +821,7 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     free(ctx->depthTau);
     free(ctx->depthLow);
     free(ctx->depthScratch);
+    free(ctx->depthLogoFlat);
     free(ctx->depthColSums);
     free(ctx->depthSubRaw);
     free(ctx->depthSubTau);
@@ -1089,6 +1090,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     atomic_init(&ctx->depthGammaPct, DEPTH_GAMMA_DEFAULT_PCT);
     atomic_init(&ctx->depthLogoMaskEnabled, 1);
     atomic_init(&ctx->depthConeEnabled, 0);
+    atomic_init(&ctx->depthPlaybackPaused, 0);
+    atomic_init(&ctx->depthSeekSeq, 0);
     atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
     atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
     atomic_init(&ctx->depthAlignedOverride, -1);

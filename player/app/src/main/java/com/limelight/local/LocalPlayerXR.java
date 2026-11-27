@@ -36,6 +36,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.video.DepthPlaybackSignals;
 import com.limelight.binding.video.ScreenReadout;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
@@ -775,6 +776,7 @@ public class LocalPlayerXR extends Activity
             redrawPaletteOnWorker(r);
         });
         p.setVideoSurface(r.getInputSurface());
+        DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
         if (alignRenderersFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
@@ -1049,14 +1051,9 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             ExoPlayer p = player;
-            XrRenderer r = renderer;
-            if (r != null && alignRenderersFactory == null && p != null) {
-                // Keep native pause state accurate even when frame alignment is disabled so
-                // static-overlay (logo) protection freezes and fades out while paused.
-                float spd = p.getPlaybackParameters().speed;
-                float fps = probeFps > 0f ? probeFps : 30f;
-                r.setDepthAlignedPlayback(isPlaying, spd, p.isCurrentMediaItemLive(), fps);
-            }
+            // Always forward playback pause state to depth post-processing (static-overlay
+            // detector) regardless of whether per-frame depth alignment is enabled.
+            DepthPlaybackSignals.dispatchPlayingChanged(renderer, isPlaying);
             if (danmakuBridge != null && p != null) {
                 danmakuBridge.onPlaybackUpdate(
                         position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
@@ -1084,15 +1081,12 @@ public class LocalPlayerXR extends Activity
         public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
                                             Player.PositionInfo newPosition,
                                             int reason) {
-            if (reason == Player.DISCONTINUITY_REASON_SEEK
+            boolean isSeekOrTransition = reason == Player.DISCONTINUITY_REASON_SEEK
                     || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
-                    || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
-                XrRenderer r = renderer;
-                if (r != null && alignRenderersFactory == null) {
-                    // Reset static-overlay detector on seeks even when alignment is disabled.
-                    r.resetDepthAlignment();
-                }
-            }
+                    || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION;
+            // Always notify depth post-processing of seeks/transitions regardless of
+            // whether per-frame depth alignment is enabled.
+            DepthPlaybackSignals.dispatchDiscontinuity(renderer, isSeekOrTransition);
         }
 
         @Override

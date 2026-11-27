@@ -152,14 +152,51 @@ class PaletteStateAndPersistenceTest {
         assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
         assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
 
-        // Fresh store defaults to OFF, while a stored user choice is preserved
+        // Fresh store defaults to OFF, stamps migration flag, and preserves subsequent user choice
         val layerStore = MapPrefsStore()
         assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(layerStore).depthLayer)
+        assertTrue(layerStore.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
         PaletteStore.saveGlobal(
             layerStore,
             PaletteStore.readGlobal(layerStore).copy(depthLayer = DepthLayerLevel.MEDIUM),
         )
         assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(layerStore).depthLayer)
+    }
+
+    @Test
+    fun depthLayerOneTimeMigrationResetsLegacyMediumToOffAndPreservesOtherChoices() {
+        // 1. Existing install with stored MEDIUM and unset migration flag -> resets to OFF once
+        val legacyMedium = MapPrefsStore()
+        legacyMedium.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)
+        assertFalse(legacyMedium.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(legacyMedium).depthLayer)
+        assertTrue(legacyMedium.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        assertEquals(DepthLayerLevel.OFF.ordinal, legacyMedium.getInt(PaletteStore.KEY_DEPTH_LAYER, -1))
+
+        // After migration flag is set, an explicit user switch back to MEDIUM persists
+        PaletteStore.saveGlobal(
+            legacyMedium,
+            PaletteStore.readGlobal(legacyMedium).copy(depthLayer = DepthLayerLevel.MEDIUM),
+        )
+        assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(legacyMedium).depthLayer)
+
+        // 2. Existing installs with SHALLOW or DEEP are untouched, flag still stamped
+        val legacyShallow = MapPrefsStore()
+        legacyShallow.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.SHALLOW.ordinal)
+        assertEquals(DepthLayerLevel.SHALLOW, PaletteStore.readGlobal(legacyShallow).depthLayer)
+        assertTrue(legacyShallow.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+
+        val legacyDeep = MapPrefsStore()
+        legacyDeep.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.DEEP.ordinal)
+        assertEquals(DepthLayerLevel.DEEP, PaletteStore.readGlobal(legacyDeep).depthLayer)
+        assertTrue(legacyDeep.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+
+        // 3. Fresh install stamps the flag too, so a later MEDIUM selection is never reverted
+        val fresh = MapPrefsStore()
+        assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(fresh).depthLayer)
+        assertTrue(fresh.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        fresh.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)
+        assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(fresh).depthLayer)
     }
 
     @Test

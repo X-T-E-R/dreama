@@ -1,9 +1,14 @@
 package com.limelight.local;
 
+import com.limelight.binding.video.DepthPlaybackSignals;
 import com.limelight.local.AlignedDepthRenderersFactory.DepthAlignClockMath;
 import com.limelight.local.AlignedDepthRenderersFactory.FrameMetadataMatcher;
 
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -24,6 +29,85 @@ public class AlignedDepthClockTest {
         assertFalse("PC streaming and AirPlay must stay ineligible",
                 DepthAlignClockMath.isSourceEligible(false, false));
         assertFalse(DepthAlignClockMath.isSourceEligible(false, true));
+    }
+
+    @Test
+    public void depthPlaybackPauseAndSeekReachNativeStateWhenAlignedIsOnOrOff() {
+        final List<Boolean> pausedEvents = new ArrayList<>();
+        final AtomicInteger seekCount = new AtomicInteger();
+        final AtomicInteger alignedPlaybackCount = new AtomicInteger();
+        final AtomicInteger alignedResetCount = new AtomicInteger();
+
+        DepthPlaybackSignals.NativeCallbacks cb = new DepthPlaybackSignals.NativeCallbacks() {
+            @Override
+            public void setDepthAlignedPlayback(long ctx, boolean playing, float speed,
+                                                boolean isLive, float contentFps) {
+                alignedPlaybackCount.incrementAndGet();
+            }
+
+            @Override
+            public void resetDepthAlignment(long ctx) {
+                alignedResetCount.incrementAndGet();
+            }
+
+            @Override
+            public void setDepthPlaybackPaused(long ctx, boolean paused) {
+                pausedEvents.add(paused);
+            }
+
+            @Override
+            public void notifyDepthSeek(long ctx) {
+                seekCount.incrementAndGet();
+            }
+        };
+
+        final long liveCtx = 42L;
+
+        // Aligned depth OFF (depthAlignedEligible = false): aligned calls stay gated,
+        // while dedicated ungated pause/seek calls ALWAYS reach native logo state.
+        DepthPlaybackSignals.forwardAlignedPlayback(false, liveCtx, false, 1.0f, false, 30f, cb);
+        DepthPlaybackSignals.forwardResetAlignment(false, liveCtx, cb);
+        assertEquals(0, alignedPlaybackCount.get());
+        assertEquals(0, alignedResetCount.get());
+
+        DepthPlaybackSignals.Sink rendererAlignedOff = new DepthPlaybackSignals.Sink() {
+            @Override
+            public void setDepthPlaybackPaused(boolean paused) {
+                DepthPlaybackSignals.forwardPlaybackPaused(liveCtx, paused, cb);
+            }
+
+            @Override
+            public void notifyDepthSeek() {
+                DepthPlaybackSignals.forwardDepthSeek(liveCtx, cb);
+            }
+        };
+        DepthPlaybackSignals.dispatchPlayingChanged(rendererAlignedOff, false);
+        DepthPlaybackSignals.dispatchPlayingChanged(rendererAlignedOff, true);
+        DepthPlaybackSignals.dispatchDiscontinuity(rendererAlignedOff, false);
+        DepthPlaybackSignals.dispatchDiscontinuity(rendererAlignedOff, true);
+        assertEquals(2, pausedEvents.size());
+        assertTrue(pausedEvents.get(0));
+        assertFalse(pausedEvents.get(1));
+        assertEquals(1, seekCount.get());
+
+        // Aligned depth ON (depthAlignedEligible = true): aligned AND ungated calls both deliver.
+        DepthPlaybackSignals.forwardAlignedPlayback(true, liveCtx, true, 1.0f, false, 30f, cb);
+        DepthPlaybackSignals.forwardResetAlignment(true, liveCtx, cb);
+        DepthPlaybackSignals.forwardPlaybackPaused(liveCtx, true, cb);
+        DepthPlaybackSignals.forwardDepthSeek(liveCtx, cb);
+        assertEquals(1, alignedPlaybackCount.get());
+        assertEquals(1, alignedResetCount.get());
+        assertEquals(3, pausedEvents.size());
+        assertTrue(pausedEvents.get(2));
+        assertEquals(2, seekCount.get());
+
+        // Null/torn-down native context (0) safely drops all calls.
+        DepthPlaybackSignals.forwardPlaybackPaused(0L, false, cb);
+        DepthPlaybackSignals.forwardDepthSeek(0L, cb);
+        DepthPlaybackSignals.dispatchPlayingChanged(null, false);
+        DepthPlaybackSignals.dispatchDiscontinuity(null, true);
+        assertEquals(3, pausedEvents.size());
+        assertEquals(2, seekCount.get());
     }
 
     @Test

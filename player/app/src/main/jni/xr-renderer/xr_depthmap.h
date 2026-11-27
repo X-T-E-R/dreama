@@ -30,9 +30,14 @@ static inline float depthRead(float v, float lo) {
     return isfinite(v) ? v : lo;
 }
 
-// A w by h map, rx and ry the box radius across and down
+// A w by h map, rx and ry the box radius across and down (3 box passes ~ gaussian)
 void lowPass(const float* src, float* dst, float* scratch, float* colSums, int w, int h,
              int rx, int ry);
+
+// Single-pass separable box blur (width 2*rx+1, height 2*ry+1, clamp-to-edge).
+// src, dst and scratch must not alias.
+void depthBoxBlur(const float* src, float* dst, float* scratch, float* colSums,
+                  int w, int h, int rx, int ry);
 
 // Whether a depth map of w by h fits: 64 up to DEPTH_TEX_W_MAX by
 // DEPTH_TEX_H_MAX, both sides multiples of 8
@@ -399,23 +404,32 @@ void depthRgbaToLumaU8(const unsigned char* rgbaBottomUp, uint8_t* lumaBottomUp,
 // Static overlay (channel logo) detector & mask generator at depth-map resolution.
 // Runs once per map on the stage thread in active-picture coordinates with zero
 // per-map allocations: EMA (tau 8 s) of luma and per-texel |luma - mean|;
-// static = (dev < 0.35 * median_dev) && (max_pool_5(grad_mag(mean)) > 0.06);
-// dilate 5 high x 9 wide (ry=2, rx=4 per logo.py), 7x7 replicate box feather,
-// clamp(feather * 1.5, 0, 1). Disabled (faded over 1 s) when > 2% coverage,
-// during the first 20 s after seek/start/source change, or when paused.
+// static = (dev < min(0.35 * median_dev, DEPTH_LOGO_ABS_DEV_MAX))
+//          && (max_pool_5(grad_mag(mean)) > 0.06), zeroed within 3 texels of the
+// active-picture border; dilate 5 high x 9 wide (ry=2, rx=4 per logo.py), 7x7
+// replicate box feather, clamp(feather * 1.5, 0, 1). Disabled (faded over 1 s)
+// when raw coverage > 2% or feathered coverage > 5%, when median_dev is below
+// DEPTH_LOGO_MED_DEV_FLOOR (static/mostly-static camera), during the first 20 s
+// after seek/start/source change, or when paused. Masked texels blend toward a
+// wide 33x17 (rx=16, ry=8) separable box low-pass of the remapped depth.
 #define DEPTH_LOGO_TAU_SEC 8.0f
 #define DEPTH_LOGO_SEED_DEV 0.1f
 #define DEPTH_LOGO_DEV_MED_RATIO 0.35f
+#define DEPTH_LOGO_ABS_DEV_MAX 0.015f
 #define DEPTH_LOGO_EDGE_THRESH 0.06f
 #define DEPTH_LOGO_EDGE_POOL_R 2
+#define DEPTH_LOGO_BORDER_MARGIN 3
 #define DEPTH_LOGO_DILATE_RX 4
 #define DEPTH_LOGO_DILATE_RY 2
 #define DEPTH_LOGO_FEATHER_R 3
 #define DEPTH_LOGO_WEIGHT_GAIN 1.5f
 #define DEPTH_LOGO_MAX_COVERAGE 0.02f
+#define DEPTH_LOGO_MAX_FEATHER_COVERAGE 0.05f
 #define DEPTH_LOGO_WARMUP_SEC 20.0f
 #define DEPTH_LOGO_FADE_SEC 1.0f
-#define DEPTH_LOGO_MED_DEV_FLOOR 0.002f
+#define DEPTH_LOGO_MED_DEV_FLOOR 0.015f
+#define DEPTH_LOGO_FLAT_RX 16
+#define DEPTH_LOGO_FLAT_RY 8
 
 typedef struct {
     int w;

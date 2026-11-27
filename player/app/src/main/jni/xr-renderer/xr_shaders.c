@@ -558,11 +558,50 @@ const char* const DEPTH_BLUR_FRAGMENT_SRC =
     "    fragColor = vec4(sum / float(2 * u_radius + 1), 0.0, 0.0, 1.0);\n"
     "}\n";
 
+// GPU depth post-processing helper pass (only executed when the logo mask is
+// active AND remapping or cone is on): writes the remapped (+ optional cone)
+// scalar depth into an R16F target so the 33x17 logo low-pass blurs the exact
+// remapped depth.
+const char* const DEPTH_REMAP_ONLY_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D u_norm;\n"
+    "uniform sampler2D u_low;\n"
+    "uniform float u_remapping;\n"
+    "uniform float u_conv;\n"
+    "uniform float u_kg;\n"
+    "uniform float u_kl;\n"
+    "uniform float u_coneOn;\n"
+    "out vec4 fragColor;\n"
+    "float remappedAt(ivec2 q) {\n"
+    "    float n = texelFetch(u_norm, q, 0).r;\n"
+    "    if (u_remapping > 0.5) {\n"
+    "        float l = texelFetch(u_low, q, 0).r;\n"
+    "        return clamp(u_conv + u_kg * (l - u_conv) + u_kl * (n - l), 0.0, 1.0);\n"
+    "    }\n"
+    "    return n;\n"
+    "}\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    float v = remappedAt(p);\n"
+    "    if (u_coneOn > 0.5) {\n"
+    "        int maxX = textureSize(u_norm, 0).x - 1;\n"
+    "        for (int t = 1; t <= 8; t++) {\n"
+    "            float pen = 0.08 * float(t);\n"
+    "            v = max(v, remappedAt(ivec2(max(p.x - t, 0), p.y)) - pen);\n"
+    "            v = max(v, remappedAt(ivec2(min(p.x + t, maxX), p.y)) - pen);\n"
+    "        }\n"
+    "        v = clamp(v, 0.0, 1.0);\n"
+    "    }\n"
+    "    fragColor = vec4(v, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
 // GPU depth post-processing Final Pass: splits normalised depth into overall
 // shape (low) and local detail (norm - low), applies kg/kl remap, optionally
 // runs the horizontal one-sided slope limit (cone, radius 8, slope 0.08),
-// blends static overlays (logos) toward convergence via R8 u_logoMask, and packs
-// the RGBA8 guide colour + final depth directly into the target depth slot.
+// blends static overlays (logos) toward a wide 33x17 local low-pass of the
+// remapped depth (u_logoTarget) via R8 u_logoMask, and packs the RGBA8 guide
+// colour + final depth directly into the target depth slot.
 const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -570,6 +609,7 @@ const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
     "uniform sampler2D u_norm;\n"
     "uniform sampler2D u_low;\n"
     "uniform sampler2D u_logoMask;\n"
+    "uniform sampler2D u_logoTarget;\n"
     "uniform float u_remapping;\n"
     "uniform float u_conv;\n"
     "uniform float u_kg;\n"
@@ -600,7 +640,8 @@ const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
     "    }\n"
     "    if (u_logoOn > 0.5) {\n"
     "        float w = texelFetch(u_logoMask, p, 0).r;\n"
-    "        v = mix(v, u_conv, w);\n"
+    "        float flatTarget = texelFetch(u_logoTarget, p, 0).r;\n"
+    "        v = mix(v, flatTarget, w);\n"
     "    }\n"
     "    fragColor = vec4(guide, v);\n"
     "}\n";

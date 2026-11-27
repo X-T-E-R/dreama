@@ -139,6 +139,15 @@ void lowPass(const float* src, float* dst, float* scratch, float* colSums, int w
     boxBlurV(scratch, dst, w, h, ry, colSums);
 }
 
+void depthBoxBlur(const float* src, float* dst, float* scratch, float* colSums,
+                  int w, int h, int rx, int ry) {
+    if (src == NULL || dst == NULL || scratch == NULL || colSums == NULL || w <= 0 || h <= 0) {
+        return;
+    }
+    boxBlurH(src, scratch, w, h, rx);
+    boxBlurV(scratch, dst, w, h, ry, colSums);
+}
+
 int depthSizeOk(int w, int h) {
     return w >= 64 && h >= 64 && w <= DEPTH_TEX_W_MAX && h <= DEPTH_TEX_H_MAX
             && w % 8 == 0 && h % 8 == 0;
@@ -1621,8 +1630,14 @@ void depthLogoReset(DepthLogoState* st) {
     st->fade = 0.0f;
     st->hasLastValid = 0;
     st->weightNonZero = 0;
-    if (st->weight != NULL && st->w > 0 && st->h > 0) {
-        memset(st->weight, 0, (size_t)st->w * (size_t)st->h);
+    if (st->w > 0 && st->h > 0) {
+        const size_t count = (size_t)st->w * (size_t)st->h;
+        if (st->lastValid != NULL) {
+            memset(st->lastValid, 0, count);
+        }
+        if (st->weight != NULL) {
+            memset(st->weight, 0, count);
+        }
     }
 }
 
@@ -1634,31 +1649,69 @@ void depthLogoRemapCrop(DepthLogoState* st, float* scratch,
     }
     depthTauRemap(st->mean, scratch, st->w, st->h, 1, prevCrop, curCrop);
     depthTauRemap(st->dev, scratch, st->w, st->h, 1, prevCrop, curCrop);
+    // Active-picture coordinates just shifted: drop pre-crop mask immediately so
+    // it cannot fade out at stale screen coordinates.
+    st->hasLastValid = 0;
+    st->fade = 0.0f;
+    st->weightNonZero = 0;
+    const size_t count = (size_t)st->w * (size_t)st->h;
+    if (st->lastValid != NULL) {
+        memset(st->lastValid, 0, count);
+    }
+    if (st->weight != NULL) {
+        memset(st->weight, 0, count);
+    }
 }
 
-static void scaleLogoWeight(const uint8_t* src, uint8_t* dst, int count, int fadeQ) {
+// Scales src[0..count-1] by fadeQ/256 into dst and returns 1 iff any output byte is > 0.
+static int scaleLogoWeight(const uint8_t* src, uint8_t* dst, int count, int fadeQ) {
     if (fadeQ <= 0) {
         memset(dst, 0, (size_t)count);
-        return;
+        return 0;
     }
     if (fadeQ >= 256) {
         if (dst != src) {
             memcpy(dst, src, (size_t)count);
         }
-        return;
+        int i = 0;
+        uint8_t any = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint8x16_t acc = vdupq_n_u8(0);
+        for (; i + 16 <= count; i += 16) {
+            acc = vorrq_u8(acc, vld1q_u8(dst + i));
+        }
+        uint64x2_t acc64 = vreinterpretq_u64_u8(acc);
+        if ((vgetq_lane_u64(acc64, 0) | vgetq_lane_u64(acc64, 1)) != 0u) {
+            any = 1;
+        }
+#endif
+        for (; i < count; i++) {
+            any |= dst[i];
+        }
+        return any != 0 ? 1 : 0;
     }
     int i = 0;
+    uint8_t any = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
     const uint16x8_t fq = vdupq_n_u16((uint16_t)fadeQ);
+    uint8x8_t acc = vdup_n_u8(0);
     for (; i + 8 <= count; i += 8) {
         uint16x8_t v = vmovl_u8(vld1_u8(src + i));
         uint16x8_t prod = vmulq_u16(v, fq);
-        vst1_u8(dst + i, vrshrn_n_u16(prod, 8));
+        uint8x8_t out = vrshrn_n_u16(prod, 8);
+        vst1_u8(dst + i, out);
+        acc = vorr_u8(acc, out);
+    }
+    if (vget_lane_u64(vreinterpret_u64_u8(acc), 0) != 0u) {
+        any = 1;
     }
 #endif
     for (; i < count; i++) {
-        dst[i] = (uint8_t)(((unsigned)src[i] * (unsigned)fadeQ + 128u) >> 8);
+        uint8_t out = (uint8_t)(((unsigned)src[i] * (unsigned)fadeQ + 128u) >> 8);
+        dst[i] = out;
+        any |= out;
     }
+    return any != 0 ? 1 : 0;
 }
 
 // Lookup table for 7x7 box sum s in [0..49] -> clamp((s / 49) * 1.5, 0, 1) * 255.
@@ -1673,6 +1726,14 @@ static const uint8_t LOGO_FEATHER_LUT[50] = {
 int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                   float dtSec, int enabled, int paused) {
     if (st == NULL || lumaBottomUp == NULL || st->mean == NULL || st->w <= 0 || st->h <= 0) {
+        return 0;
+    }
+    // When disabled (e.g. debug.dreama.depth.logomask=0), skip the detector
+    // entirely including Pass 1 EMA/histogram work.
+    if (!enabled) {
+        if (st->seeded || st->weightNonZero || st->fade > 0.0f || st->hasLastValid) {
+            depthLogoReset(st);
+        }
         return 0;
     }
     const int w = st->w;
@@ -1712,8 +1773,7 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
         }
         if (st->fade > 0.0f && st->hasLastValid) {
             int fadeQ = (int)(st->fade * 256.0f + 0.5f);
-            scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
-            st->weightNonZero = fadeQ > 0 ? 1 : 0;
+            st->weightNonZero = scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
         }
         else {
             if (st->weightNonZero) {
@@ -1729,7 +1789,7 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
     // >= 64x64 -> 128x72 = 9,216 samples, matching DEPTH_STATS_STRIDE) when active.
     const float alpha = dt > 0.0f ? (1.0f - expf(-dt / DEPTH_LOGO_TAU_SEC)) : 0.0f;
     st->elapsedSec += dt;
-    const int needMask = enabled && (st->elapsedSec >= DEPTH_LOGO_WARMUP_SEC);
+    const int needMask = (st->elapsedSec >= DEPTH_LOGO_WARMUP_SEC);
     const int histStride = (w >= 64 && h >= 64) ? DEPTH_STATS_STRIDE : 1;
     const int histOff = histStride > 1 ? (histStride / 2) : 0;
 
@@ -1888,13 +1948,24 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                 }
             }
 
-            // Pass 3: vertical 5-high zero-padded max-pool of edgeH AND (dev < 0.35 * medDev)
-            // -> binary static mask in bufB, counting active texels and per-row flags.
-            const float devThresh = DEPTH_LOGO_DEV_MED_RATIO * medDev;
+            // Pass 3: vertical 5-high zero-padded max-pool of edgeH AND
+            // (dev < min(0.35 * medDev, DEPTH_LOGO_ABS_DEV_MAX)) -> binary static
+            // mask in bufB, zeroed within DEPTH_LOGO_BORDER_MARGIN texels of any
+            // active-picture border.
+            const float relDevThresh = DEPTH_LOGO_DEV_MED_RATIO * medDev;
+            const float devThresh = relDevThresh < DEPTH_LOGO_ABS_DEV_MAX
+                    ? relDevThresh : DEPTH_LOGO_ABS_DEV_MAX;
+            const int border = DEPTH_LOGO_BORDER_MARGIN;
             uint8_t* mask = st->bufB;
             uint8_t* rowFlags = st->rowFlags;
             int maskCount = 0;
             for (int y = 0; y < h; y++) {
+                uint8_t* mRow = mask + (size_t)y * (size_t)w;
+                if (y < border || y >= h - border || w <= 2 * border) {
+                    memset(mRow, 0, (size_t)w);
+                    rowFlags[y] = 0;
+                    continue;
+                }
                 int y0 = y - 2 < 0 ? 0 : y - 2;
                 int y1 = y + 2 >= h ? h - 1 : y + 2;
                 const uint8_t* r0 = edgeH + (size_t)y0 * (size_t)w;
@@ -1903,7 +1974,6 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                 const uint8_t* r3 = edgeH + (size_t)(y0 + 3 <= y1 ? y0 + 3 : y1) * (size_t)w;
                 const uint8_t* r4 = edgeH + (size_t)y1 * (size_t)w;
                 const float* dRow = dev + (size_t)y * (size_t)w;
-                uint8_t* mRow = mask + (size_t)y * (size_t)w;
                 int rowCnt = 0;
                 int x = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -1941,21 +2011,23 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                     mRow[x] = hit;
                     rowCnt += hit;
                 }
+                for (int bx = 0; bx < border; bx++) {
+                    rowCnt -= mRow[bx];
+                    mRow[bx] = 0;
+                    int rxCol = w - 1 - bx;
+                    rowCnt -= mRow[rxCol];
+                    mRow[rxCol] = 0;
+                }
                 rowFlags[y] = rowCnt > 0 ? 1u : 0u;
                 maskCount += rowCnt;
             }
 
-            // Valid mask covers > 0 and <= 2% of the active frame
+            // Raw mask must cover > 0 and <= 2% of the active frame
             maskValid = (maskCount > 0 && (int64_t)maskCount * 50 <= (int64_t)count);
         }
     }
 
     if (needMask && maskValid) {
-        if (st->fade < 1.0f) {
-            st->fade += dt > 0.0f ? (dt / DEPTH_LOGO_FADE_SEC) : 1.0f;
-            if (st->fade > 1.0f) st->fade = 1.0f;
-        }
-
         // Pass 4a: horizontal dilate rx=4 (9 wide, zero-padded) from mask (bufB) -> dilH (bufA).
         // Only touch rows where rowFlags[y] != 0.
         const uint8_t* mask = st->bufB;
@@ -2050,7 +2122,9 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
         }
 
         // Pass 5b: vertical 7-high replicate-padded sum (values 0..49) + LUT (*1.5 clamp 1)
-        // -> lastValid and fade-scaled weight.
+        // into candidate buffer (bufB, now free after Pass 5a) while counting feathered
+        // non-zero texels for the post-dilation+feather <= 5% coverage guard.
+        uint8_t* cand = st->bufB;
         uint8_t* colSum = st->rowScratch;
         memset(colSum, 0, (size_t)w);
         for (int k = -fr; k <= fr; k++) {
@@ -2063,10 +2137,9 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                 colSum[x] = (uint8_t)(colSum[x] + sr[x]);
             }
         }
-        const int fadeQ = (int)(st->fade * 256.0f + 0.5f);
+        int featheredNonZero = 0;
         for (int y = 0; y < h; y++) {
-            uint8_t* lvRow = st->lastValid + (size_t)y * (size_t)w;
-            uint8_t* wRow = st->weight + (size_t)y * (size_t)w;
+            uint8_t* cRow = cand + (size_t)y * (size_t)w;
             int y0 = y - fr < 0 ? 0 : y - fr;
             int y1 = y + fr >= h ? h - 1 : y + fr;
             int any = 0;
@@ -2077,21 +2150,15 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                 }
             }
             if (!any) {
-                memset(lvRow, 0, (size_t)w);
-                memset(wRow, 0, (size_t)w);
-            }
-            else if (fadeQ >= 256) {
-                for (int x = 0; x < w; x++) {
-                    uint8_t v = LOGO_FEATHER_LUT[colSum[x]];
-                    lvRow[x] = v;
-                    wRow[x] = v;
-                }
+                memset(cRow, 0, (size_t)w);
             }
             else {
                 for (int x = 0; x < w; x++) {
                     uint8_t v = LOGO_FEATHER_LUT[colSum[x]];
-                    lvRow[x] = v;
-                    wRow[x] = (uint8_t)(((unsigned)v * (unsigned)fadeQ + 128u) >> 8);
+                    cRow[x] = v;
+                    if (v > 0) {
+                        featheredNonZero++;
+                    }
                 }
             }
 
@@ -2116,20 +2183,29 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
                 }
             }
         }
-        st->hasLastValid = 1;
-        st->weightNonZero = fadeQ > 0 ? 1 : 0;
-        return st->weightNonZero;
+
+        // Post-dilation+feather coverage guard: <= 5% of texels with w > 0.
+        if (featheredNonZero > 0 && (int64_t)featheredNonZero * 20 <= (int64_t)count) {
+            if (st->fade < 1.0f) {
+                st->fade += dt > 0.0f ? (dt / DEPTH_LOGO_FADE_SEC) : 1.0f;
+                if (st->fade > 1.0f) st->fade = 1.0f;
+            }
+            memcpy(st->lastValid, cand, (size_t)count);
+            st->hasLastValid = 1;
+            const int fadeQ = (int)(st->fade * 256.0f + 0.5f);
+            st->weightNonZero = scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
+            return st->weightNonZero;
+        }
     }
 
-    // Disabled (warmup, knob off, >2% coverage, or static tripod scene): fade out over 1 s.
+    // Disabled (warmup, >2% raw or >5% feathered coverage, or static scene): fade out over 1 s.
     if (st->fade > 0.0f && dt > 0.0f) {
         st->fade -= dt / DEPTH_LOGO_FADE_SEC;
         if (st->fade < 0.0f) st->fade = 0.0f;
     }
     if (st->fade > 0.0f && st->hasLastValid) {
         int fadeQ = (int)(st->fade * 256.0f + 0.5f);
-        scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
-        st->weightNonZero = fadeQ > 0 ? 1 : 0;
+        st->weightNonZero = scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
     }
     else {
         if (st->weightNonZero) {
@@ -2415,13 +2491,72 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
         gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
     }
 
-    // 4) GPU Final Pass (DEPTH_REMAP_PACK_FRAGMENT_SRC): remap + optional cone + logo mask + pack
+    // 4) Optional wide 33x17 (rx=16, ry=8) separable box low-pass of the remapped
+    //    (+ optional cone) depth when the logo mask is active, so masked areas
+    //    flatten locally at their own depth instead of pulling toward convergence.
     const float* lowBuf = st->blurB;
+    float* logoFlat = NULL;
+    if (logoWeightBottomUp != NULL) {
+        logoFlat = malloc((size_t)w * (size_t)h * sizeof(float));
+        if (logoFlat != NULL) {
+            if (!remapping && !coneOn) {
+                gpuBlurPassRef(st->normR16f, st->blurA, w, h, DEPTH_LOGO_FLAT_RX, 1);
+                gpuBlurPassRef(st->blurA, logoFlat, w, h, DEPTH_LOGO_FLAT_RY, 0);
+            }
+            else {
+                for (int y = 0; y < h; y++) {
+                    const float* normRow = st->normR16f + (size_t)y * w;
+                    const float* lowRow = lowBuf + (size_t)y * w;
+                    float* outRow = logoFlat + (size_t)y * w;
+                    for (int x = 0; x < w; x++) {
+                        float v;
+                        if (coneOn) {
+                            float n0 = normRow[x];
+                            float best = remapping
+                                    ? (conv + kg * (lowRow[x] - conv) + kl * (n0 - lowRow[x])) : n0;
+                            if (best < 0.0f) best = 0.0f;
+                            if (best > 1.0f) best = 1.0f;
+                            for (int t = 1; t <= DEPTH_CONE_RADIUS; t++) {
+                                float pen = DEPTH_CONE_SLOPE * (float)t;
+                                int xl = x - t < 0 ? 0 : x - t;
+                                int xr = x + t >= w ? w - 1 : x + t;
+                                float nl = normRow[xl];
+                                float vl = remapping
+                                        ? (conv + kg * (lowRow[xl] - conv) + kl * (nl - lowRow[xl])) : nl;
+                                if (vl < 0.0f) vl = 0.0f;
+                                if (vl > 1.0f) vl = 1.0f;
+                                float nr = normRow[xr];
+                                float vr = remapping
+                                        ? (conv + kg * (lowRow[xr] - conv) + kl * (nr - lowRow[xr])) : nr;
+                                if (vr < 0.0f) vr = 0.0f;
+                                if (vr > 1.0f) vr = 1.0f;
+                                if (vl - pen > best) best = vl - pen;
+                                if (vr - pen > best) best = vr - pen;
+                            }
+                            v = best;
+                        }
+                        else {
+                            float n = normRow[x];
+                            v = conv + kg * (lowRow[x] - conv) + kl * (n - lowRow[x]);
+                        }
+                        if (v < 0.0f) v = 0.0f;
+                        if (v > 1.0f) v = 1.0f;
+                        outRow[x] = depthQuantizeFp16(v);
+                    }
+                }
+                gpuBlurPassRef(logoFlat, st->blurA, w, h, DEPTH_LOGO_FLAT_RX, 1);
+                gpuBlurPassRef(st->blurA, logoFlat, w, h, DEPTH_LOGO_FLAT_RY, 0);
+            }
+        }
+    }
+
+    // 5) GPU Final Pass (DEPTH_REMAP_PACK_FRAGMENT_SRC): remap + optional cone + logo mask + pack
     for (int y = 0; y < h; y++) {
         const float* normRow = st->normR16f + (size_t)y * w;
         const float* lowRow = lowBuf + (size_t)y * w;
+        const float* flatRow = logoFlat != NULL ? (logoFlat + (size_t)y * w) : NULL;
         const unsigned char* gRow = guideRgbaBottomUp + (size_t)y * w * 4;
-        const uint8_t* lwRow = logoWeightBottomUp != NULL
+        const uint8_t* lwRow = (logoWeightBottomUp != NULL && flatRow != NULL)
                 ? (logoWeightBottomUp + (size_t)y * w) : NULL;
         unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
         for (int x = 0; x < w; x++) {
@@ -2459,7 +2594,7 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
             if (v > 1.0f) v = 1.0f;
             if (lwRow != NULL) {
                 float lw = (float)lwRow[x] * (1.0f / 255.0f);
-                v = v + (conv - v) * lw;
+                v = v + (flatRow[x] - v) * lw;
             }
             dst[x * 4 + 0] = gRow[x * 4 + 0];
             dst[x * 4 + 1] = gRow[x * 4 + 1];
@@ -2467,4 +2602,5 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
             dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
         }
     }
+    free(logoFlat);
 }

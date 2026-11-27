@@ -639,7 +639,11 @@ typedef struct XrCtx {
     int64_t depthLogoNs;
     uint32_t depthLogoNewVideoSeen;
     uint32_t depthLogoAlignResetSeen;
-    int depthLogoUploadedNonZero;
+    uint32_t depthLogoSeekSeen;
+    // Ungated playback pause/seek signals for depth post-processing (always
+    // delivered regardless of whether per-frame depth alignment is enabled).
+    atomic_int depthPlaybackPaused;
+    atomic_uint depthSeekSeq;
     atomic_int depthGammaPct;
     atomic_int depthLogoMaskEnabled;
     atomic_int depthConeEnabled;
@@ -658,6 +662,7 @@ typedef struct XrCtx {
     float* depthNorm;
     float* depthLow;
     float* depthScratch;
+    float* depthLogoFlat;
     float* depthColSums;
     // Subsampled (stride 4) buffers for low-cost CPU percentile statistics and
     // overlay foreground histograms on the GPU post-processing path.
@@ -689,6 +694,12 @@ typedef struct XrCtx {
     GLuint gpuBlurProgram;
     GLint gpuBlurStepUniform;
     GLint gpuBlurRadiusUniform;
+    GLuint gpuRemapOnlyProgram;
+    GLint gpuRemapOnlyOnUniform;
+    GLint gpuRemapOnlyConvUniform;
+    GLint gpuRemapOnlyKgUniform;
+    GLint gpuRemapOnlyKlUniform;
+    GLint gpuRemapOnlyConeOnUniform;
     GLuint gpuRemapProgram;
     GLint gpuRemapOnUniform;
     GLint gpuRemapConvUniform;
@@ -698,12 +709,14 @@ typedef struct XrCtx {
     GLint gpuRemapLogoOnUniform;
     GLuint gpuRawTex;
     GLuint gpuLogoTex;
+    GLuint gpuLogoFlatTex;
     GLuint gpuGuideTex[DEPTH_PAIRS];
     GLuint gpuEmaTex[2];
     GLuint gpuNormTex;
     GLuint gpuBlurTex[2];
     GLuint gpuEmaFbos[2];
     GLuint gpuBlurFbos[2];
+    GLuint gpuLogoFlatFbo;
     GLuint gpuSlotFbos[DEPTH_TEX_COUNT];
     GLuint alignDepthSlotFbos[DEPTH_ALIGN_RING_SLOTS];
     int alignDepthSlotFbosReady;
@@ -784,6 +797,7 @@ typedef struct XrCtx {
     int64_t profInputConvNs;
     int64_t profInputCutNs;
     int profPostCount;
+    int64_t profLogoNs;
     int64_t profEmaNs;
     int64_t profStatsNs;
     int64_t profNormNs;

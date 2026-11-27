@@ -88,6 +88,31 @@ static void propAtomicFlagEvent(const char* name, atomic_int* target, const char
     }
 }
 
+// Reads depth range EMA widening time constant in ms. debug.dreama.depth.rangetau
+// takes precedence over legacy debug.moonlight.range_tau so the two never fight
+// or emit alternating log events when both are set.
+static void readRangeTauKnob(XrCtx* ctx) {
+    int next = ctx->rangeTauMs;
+    int hadDreama = 0;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_DEPTH_RANGE_TAU, value) > 0 && value[0] != '\0') {
+        char* end = NULL;
+        long v = strtol(value, &end, 10);
+        if (end != value && v >= 0 && v <= DEPTH_RANGE_TAU_MAX_MS) {
+            next = (int)v;
+            hadDreama = 1;
+        }
+    }
+    if (!hadDreama) {
+        propInt(PROP_RANGE_TAU, &next, DEPTH_RANGE_TAU_MAX_MS);
+    }
+    if (next != ctx->rangeTauMs) {
+        ctx->rangeTauMs = next;
+        LOGEV("depth range tau ms %d", ctx->rangeTauMs);
+    }
+}
+
 // Milliseconds a panel's fade takes, 0 for the shipped length
 static void readFadeKnob(XrCtx* ctx) {
     int ms = ctx->fadeKnobMs;
@@ -170,9 +195,7 @@ void readStartKnobs(XrCtx* ctx) {
                  "depth aligned tau ms");
     propAtomicIntRangeEvent(PROP_DEPTH_GAMMA, &ctx->depthGammaPct,
                             DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
-    propIntEvent(PROP_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS, "depth range tau ms");
-    propIntEvent(PROP_DEPTH_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS,
-                 "depth range tau ms");
+    readRangeTauKnob(ctx);
     propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
     propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
     char fail[PROP_VALUE_MAX];
@@ -228,9 +251,7 @@ void pollCaptureRequest(XrCtx* ctx) {
     readFadeKnob(ctx);
     // Milliseconds, 0 for none. The stage thread reads them at its next map.
     propIntEvent(PROP_DEPTH_TAU, &ctx->depthTauMs, DEPTH_TAU_MAX_MS, "depth tau ms");
-    propIntEvent(PROP_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS, "depth range tau ms");
-    propIntEvent(PROP_DEPTH_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS,
-                 "depth range tau ms");
+    readRangeTauKnob(ctx);
     propAtomicIntRangeEvent(PROP_DEPTH_GAMMA, &ctx->depthGammaPct,
                             DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
     propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");

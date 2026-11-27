@@ -1829,6 +1829,7 @@ static void cpuPostReference(float* tauBuf, int* tauValid, DepthRange* range,
     float* norm = malloc((size_t)w * h * sizeof(float));
     float* low = malloc((size_t)w * h * sizeof(float));
     float* scratch = malloc((size_t)w * h * sizeof(float));
+    float* logoFlat = logoWeightBottomUp != NULL ? malloc((size_t)w * h * sizeof(float)) : NULL;
     float* colSums = malloc((size_t)w * sizeof(float));
     for (int y = 0; y < h; y++) {
         const float* src = raw + (size_t)(h - 1 - y) * w;
@@ -1855,18 +1856,53 @@ static void cpuPostReference(float* tauBuf, int* tauValid, DepthRange* range,
             coneSrc = low;
         }
         depthConeH(coneSrc, scratch, w, h, DEPTH_CONE_RADIUS, DEPTH_CONE_SLOPE);
+        if (logoFlat != NULL) {
+            depthBoxBlur(scratch, logoFlat, low, colSums, w, h,
+                         DEPTH_LOGO_FLAT_RX, DEPTH_LOGO_FLAT_RY);
+        }
         for (int y = 0; y < h; y++) {
             const unsigned char* g = guideRgbaBottomUp + (size_t)y * w * 4;
             const float* cRow = scratch + (size_t)y * w;
+            const float* fRow = logoFlat != NULL ? (logoFlat + (size_t)y * w) : NULL;
             const uint8_t* lwRow = logoWeightBottomUp != NULL
                     ? (logoWeightBottomUp + (size_t)y * w) : NULL;
             unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
             for (int x = 0; x < w; x++) {
                 float v = cRow[x];
-                if (lwRow != NULL) {
+                if (lwRow != NULL && fRow != NULL) {
                     float lw = (float)lwRow[x] * (1.0f / 255.0f);
-                    v = v + (conv - v) * lw;
+                    v = v + (fRow[x] - v) * lw;
                 }
+                dst[x * 4 + 0] = g[x * 4 + 0];
+                dst[x * 4 + 1] = g[x * 4 + 1];
+                dst[x * 4 + 2] = g[x * 4 + 2];
+                dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+            }
+        }
+    }
+    else if (logoFlat != NULL) {
+        const float* flatSrc = norm;
+        if (remapping) {
+            for (int i = 0; i < w * h; i++) {
+                float v = conv + kg * (low[i] - conv) + kl * (norm[i] - low[i]);
+                if (v < 0.0f) v = 0.0f;
+                if (v > 1.0f) v = 1.0f;
+                low[i] = v;
+            }
+            flatSrc = low;
+        }
+        depthBoxBlur(flatSrc, logoFlat, scratch, colSums, w, h,
+                     DEPTH_LOGO_FLAT_RX, DEPTH_LOGO_FLAT_RY);
+        for (int y = 0; y < h; y++) {
+            const unsigned char* g = guideRgbaBottomUp + (size_t)y * w * 4;
+            const float* sRow = flatSrc + (size_t)y * w;
+            const float* fRow = logoFlat + (size_t)y * w;
+            const uint8_t* lwRow = logoWeightBottomUp + (size_t)y * w;
+            unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
+            for (int x = 0; x < w; x++) {
+                float v = sRow[x];
+                float lw = (float)lwRow[x] * (1.0f / 255.0f);
+                v = v + (fRow[x] - v) * lw;
                 dst[x * 4 + 0] = g[x * 4 + 0];
                 dst[x * 4 + 1] = g[x * 4 + 1];
                 dst[x * 4 + 2] = g[x * 4 + 2];
@@ -1879,18 +1915,12 @@ static void cpuPostReference(float* tauBuf, int* tauValid, DepthRange* range,
             const unsigned char* g = guideRgbaBottomUp + (size_t)y * w * 4;
             const float* nRow = norm + (size_t)y * w;
             const float* lRow = low + (size_t)y * w;
-            const uint8_t* lwRow = logoWeightBottomUp != NULL
-                    ? (logoWeightBottomUp + (size_t)y * w) : NULL;
             unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
             for (int x = 0; x < w; x++) {
                 float v = remapping ? (conv + kg * (lRow[x] - conv) + kl * (nRow[x] - lRow[x]))
                                     : nRow[x];
                 if (v < 0.0f) v = 0.0f;
                 if (v > 1.0f) v = 1.0f;
-                if (lwRow != NULL) {
-                    float lw = (float)lwRow[x] * (1.0f / 255.0f);
-                    v = v + (conv - v) * lw;
-                }
                 dst[x * 4 + 0] = g[x * 4 + 0];
                 dst[x * 4 + 1] = g[x * 4 + 1];
                 dst[x * 4 + 2] = g[x * 4 + 2];
@@ -1901,6 +1931,7 @@ static void cpuPostReference(float* tauBuf, int* tauValid, DepthRange* range,
     free(norm);
     free(low);
     free(scratch);
+    free(logoFlat);
     free(colSums);
 }
 
@@ -2129,6 +2160,7 @@ static void testStaticLogoProtection(void) {
     CHECK_NEAR(st.fade, 0.0f, 1e-6);
 
     // 4) Seek resets state completely and re-enforces 20 s warmup
+    depthLogoReset(&st);
     for (int step = 0; step < 120; step++) {
         fillLogoTestLuma(luma, w, h, (float)step * 0.65f, 1, gx0, gy0, gw, gh);
         depthLogoStep(&st, luma, 0.25f, 1, 0);
@@ -2157,7 +2189,53 @@ static void testStaticLogoProtection(void) {
     }
     CHECK(anyStatic == 0);
 
-    // 6) depthRgbaToLumaU8 parity against Rec.601 scalar formula
+    // 6) S4: enabled=0 skips detector entirely including Pass 1
+    depthLogoReset(&st);
+    fillLogoTestLuma(luma, w, h, 0.5f, 1, gx0, gy0, gw, gh);
+    CHECK(depthLogoStep(&st, luma, 0.25f, 0, 0) == 0);
+    CHECK(st.seeded == 0);
+    CHECK_NEAR(st.elapsedSec, 0.0f, 1e-6);
+    // Activate logo, then disable: resets cleanly and subsequent disabled steps skip Pass 1
+    for (int step = 0; step < 120; step++) {
+        fillLogoTestLuma(luma, w, h, (float)step * 0.65f, 1, gx0, gy0, gw, gh);
+        depthLogoStep(&st, luma, 0.25f, 1, 0);
+    }
+    CHECK(st.weightNonZero == 1);
+    CHECK(depthLogoStep(&st, luma, 0.25f, 0, 0) == 0);
+    CHECK(st.seeded == 0);
+    CHECK(st.weightNonZero == 0);
+    CHECK(st.hasLastValid == 0);
+    CHECK_NEAR(st.fade, 0.0f, 1e-6);
+    st.mean[0] = 0.42f;
+    st.dev[0] = 0.17f;
+    CHECK(depthLogoStep(&st, luma, 0.25f, 0, 0) == 0);
+    CHECK_NEAR(st.mean[0], 0.42f, 1e-6);
+    CHECK_NEAR(st.dev[0], 0.17f, 1e-6);
+    CHECK_NEAR(st.elapsedSec, 0.0f, 1e-6);
+
+    // 7) Nit: crop change resets lastValid and weight immediately
+    depthLogoReset(&st);
+    for (int step = 0; step < 120; step++) {
+        fillLogoTestLuma(luma, w, h, (float)step * 0.65f, 1, gx0, gy0, gw, gh);
+        depthLogoStep(&st, luma, 0.25f, 1, 0);
+    }
+    CHECK(st.weightNonZero == 1 && st.hasLastValid == 1 && st.fade > 0.99f);
+    {
+        float* cropScratch = malloc((size_t)count * sizeof(float));
+        DepthCropRect cropped = { 0.0f, 0.125f, 1.0f, 0.75f };
+        depthLogoRemapCrop(&st, cropScratch, depthCropFull(), cropped);
+        CHECK(st.hasLastValid == 0);
+        CHECK_NEAR(st.fade, 0.0f, 1e-6);
+        CHECK(st.weightNonZero == 0);
+        int staleBytes = 0;
+        for (int i = 0; i < count; i++) {
+            if (st.lastValid[i] != 0 || st.weight[i] != 0) staleBytes++;
+        }
+        CHECK(staleBytes == 0);
+        free(cropScratch);
+    }
+
+    // 8) depthRgbaToLumaU8 parity against Rec.601 scalar formula
     unsigned char rgbaSample[16 * 4];
     uint8_t lumaOut[16];
     for (int i = 0; i < 16; i++) {
@@ -2175,6 +2253,268 @@ static void testStaticLogoProtection(void) {
 
     depthLogoFree(&st);
     free(luma);
+}
+
+// Deterministic PRNG helper matching probe10 scenes for S1/S2 rejection tests.
+static uint32_t logoTestRngState = 12345u;
+static float logoTestUrand(void) {
+    logoTestRngState = logoTestRngState * 1664525u + 1013904223u;
+    return (float)(logoTestRngState >> 8) * (1.0f / 16777216.0f);
+}
+static float logoTestNrand(void) {
+    float u1 = logoTestUrand() + 1e-7f;
+    float u2 = logoTestUrand();
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
+}
+static uint8_t logoTestQuant(float v) {
+    int i = (int)lrintf(v * 255.0f);
+    if (i < 0) i = 0;
+    if (i > 255) i = 255;
+    return (uint8_t)i;
+}
+static float logoTestBookshelf(int x, int y) {
+    int c = (x / 9) * 7 + (y / 40) * 13;
+    float v = 0.25f + 0.5f * (float)((c * 37) % 11) / 10.0f;
+    if ((y % 40) < 3) v = 0.1f;
+    return v;
+}
+static float logoTestMoving(int x, int y, float t) {
+    return 0.5f + 0.35f * sinf(0.11f * (float)x + 1.7f * t)
+            * cosf(0.07f * (float)y - 1.1f * t);
+}
+
+// S1 + S2: real composited logo passes; talking-head static background with
+// 1-LSB noise + strong edges, noisy corner patch over moving content (abs dev
+// ceiling), residual 2-row top bar, residual 2-column left bar, 36-row
+// letterbox, 64-column pillarbox, and sparse >5% feathered dots ALL give no mask.
+static void testLogoReviewGuardsAndBars(void) {
+    const int w = 512, h = 288;
+    const int count = w * h;
+    const float dt = 1.0f / 15.0f;
+    uint8_t* luma = malloc((size_t)count);
+    DepthLogoState st;
+    CHECK(depthLogoAlloc(&st, w, h) == 1);
+
+    // 1) Real composited logo over moving content (0.8 LSB noise, 30 s): passes
+    logoTestRngState = 12345u;
+    depthLogoReset(&st);
+    for (int f = 0; f < 450; f++) {
+        float t = (float)f * dt;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                float v = logoTestMoving(x, y, t);
+                if (x > 440 && x < 500 && y > 250 && y < 275) {
+                    v = (((x / 3) + (y / 3)) & 1) ? 0.95f : 0.05f;
+                }
+                luma[(size_t)(h - 1 - y) * w + x] = logoTestQuant(v + 0.8f * logoTestNrand() / 255.0f);
+            }
+        }
+        depthLogoStep(&st, luma, f == 0 ? 0.0f : dt, 1, 0);
+    }
+    CHECK(st.weightNonZero == 1);
+    int logoInsideHi = 0, logoFarNZ = 0;
+    for (int y = 251; y < 275; y++) {
+        for (int x = 441; x < 500; x++) {
+            if (st.weight[(size_t)(h - 1 - y) * w + x] > 204) logoInsideHi++;
+        }
+        if (st.weight[(size_t)(h - 1 - y) * w + (500 + 12)] != 0) logoFarNZ++;
+    }
+    CHECK(logoInsideHi == 59 * 24);
+    CHECK(logoFarNZ == 0);
+
+    // 2) Talking-head static background with 1-LSB noise + strong edges (40 s): NO mask
+    logoTestRngState = 54321u;
+    depthLogoReset(&st);
+    int everNZ = 0;
+    for (int f = 0; f < 600; f++) {
+        float t = (float)f * dt;
+        float cx = 256.0f + 60.0f * sinf(0.7f * t);
+        float cy = 144.0f;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                float dx = ((float)x - cx) / 90.0f;
+                float dy = ((float)y - cy) / 120.0f;
+                float v = (dx * dx + dy * dy < 1.0f)
+                        ? logoTestMoving(x, y, t * 3.0f) : logoTestBookshelf(x, y);
+                luma[(size_t)(h - 1 - y) * w + x] = logoTestQuant(v + 1.0f * logoTestNrand() / 255.0f);
+            }
+        }
+        everNZ |= depthLogoStep(&st, luma, f == 0 ? 0.0f : dt, 1, 0);
+    }
+    CHECK(everNZ == 0);
+
+    // 3) Absolute deviation ceiling: small (<1%) patch with strong edges and
+    //    +/- 0.025 frame-to-frame shimmer (dev ~ 0.025 > DEPTH_LOGO_ABS_DEV_MAX = 0.015,
+    //    even though 0.025 < 0.35 * medDev ~ 0.05) -> NO mask
+    logoTestRngState = 99991u;
+    depthLogoReset(&st);
+    everNZ = 0;
+    for (int f = 0; f < 450; f++) {
+        float t = (float)f * dt;
+        float shimmer = (f & 1) ? 0.025f : -0.025f;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                float v = logoTestMoving(x, y, t);
+                if (x > 440 && x < 480 && y > 250 && y < 270) {
+                    v = ((((x / 3) + (y / 3)) & 1) ? 0.85f : 0.15f) + shimmer;
+                }
+                luma[(size_t)(h - 1 - y) * w + x] = logoTestQuant(v + 0.8f * logoTestNrand() / 255.0f);
+            }
+        }
+        everNZ |= depthLogoStep(&st, luma, f == 0 ? 0.0f : dt, 1, 0);
+    }
+    CHECK(everNZ == 0);
+
+    // 4) S2 bar scenarios: residual 2-row top bar, residual 2-col left bar,
+    //    36-row letterbox, and 64-col pillarbox ALL give NO mask (everNZ == 0).
+    for (int barCase = 0; barCase < 4; barCase++) {
+        logoTestRngState = 70000u + (uint32_t)barCase * 131u;
+        depthLogoReset(&st);
+        everNZ = 0;
+        for (int f = 0; f < 450; f++) {
+            float t = (float)f * dt;
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int inBar = 0;
+                    if (barCase == 0) inBar = (y < 2);                    // residual 2-row top bar
+                    else if (barCase == 1) inBar = (x < 2);               // residual 2-col left bar
+                    else if (barCase == 2) inBar = (y < 36 || y >= h - 36); // 36-row letterbox
+                    else inBar = (x < 64 || x >= w - 64);                 // 64-col pillarbox
+                    float v = inBar ? 0.06f : logoTestMoving(x, y, t);
+                    luma[(size_t)(h - 1 - y) * w + x] = logoTestQuant(v + 0.8f * logoTestNrand() / 255.0f);
+                }
+            }
+            everNZ |= depthLogoStep(&st, luma, f == 0 ? 0.0f : dt, 1, 0);
+        }
+        CHECK(everNZ == 0);
+    }
+
+    // 5) S2 post-feather >5% coverage guard when raw mask is <2%:
+    //    sparse 2x2 static high-contrast dots spaced every 20x16 texels (~0.9% raw,
+    //    but after 9x5 dilate + 7x7 feather each dot spans ~15x11 -> >25% feathered).
+    depthLogoReset(&st);
+    everNZ = 0;
+    for (int step = 0; step < 120; step++) {
+        float phase = (float)step * 0.65f;
+        fillLogoTestLuma(luma, w, h, phase, 0, 0, 0, 0, 0);
+        for (int dy = 20; dy < h - 20; dy += 20) {
+            for (int dx = 20; dx < w - 20; dx += 20) {
+                luma[(size_t)dy * w + dx] = 250;
+                luma[(size_t)dy * w + (dx + 1)] = 10;
+            }
+        }
+        everNZ |= depthLogoStep(&st, luma, 0.25f, 1, 0);
+    }
+    CHECK(everNZ == 0);
+
+    depthLogoFree(&st);
+    free(luma);
+}
+
+// S1: masked logo blends toward the wide 33x17 (rx=16, ry=8) local low-pass of
+// remapped depth instead of pulling far background patches forward to conv=0.5.
+static void testLogoLocalLowPassBlendTarget(void) {
+    const int w = 128, h = 64;
+    const int count = w * h;
+    const int subCap = ((w + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE)
+                     * ((h + DEPTH_STATS_STRIDE - 1) / DEPTH_STATS_STRIDE);
+
+    // Verify depthBoxBlur matches naive 33x17 box average exactly
+    {
+        float* src = malloc((size_t)count * sizeof(float));
+        float* fast = malloc((size_t)count * sizeof(float));
+        float* scratch = malloc((size_t)count * sizeof(float));
+        float* colSums = malloc((size_t)w * sizeof(float));
+        float* tmp = malloc((size_t)count * sizeof(float));
+        float* ref = malloc((size_t)count * sizeof(float));
+        for (int i = 0; i < count; i++) {
+            src[i] = (float)((i * 3571) % 97) / 96.0f;
+        }
+        depthBoxBlur(src, fast, scratch, colSums, w, h, DEPTH_LOGO_FLAT_RX, DEPTH_LOGO_FLAT_RY);
+        naiveBox(src, tmp, w, h, DEPTH_LOGO_FLAT_RX, 1);
+        naiveBox(tmp, ref, w, h, DEPTH_LOGO_FLAT_RY, 0);
+        float worst = 0.0f;
+        for (int i = 0; i < count; i++) {
+            float d = fabsf(fast[i] - ref[i]);
+            if (d > worst) worst = d;
+        }
+        CHECK(worst < 1e-5f);
+        free(src); free(fast); free(scratch); free(colSums); free(tmp); free(ref);
+    }
+
+    // Scene with full 0..1 depth span (so rangeLo=0, rangeHi=1) where the upper-left
+    // region is far background at depth 0.15 (below conv=0.5), containing:
+    //  (A) a flat far-background patch at (x=24, y=24) with a false-positive mask w=255
+    //  (B) a sharp logo depth spike (0.90 over 4x4) inside the far background at (x=96, y=24)
+    //      with w=255.
+    float* raw = malloc((size_t)count * sizeof(float));
+    unsigned char* guide = malloc((size_t)count * 4);
+    uint8_t* logoW = calloc((size_t)count, 1);
+    unsigned char* cpuOut = malloc((size_t)count * 4);
+    unsigned char* gpuOut = malloc((size_t)count * 4);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            // Put 0.0 and 1.0 anchors along the far top/bottom strips (>2% each) so
+            // robustRange yields lo=0, hi=1 while the middle band [8..55] is far 0.15.
+            float d = 0.15f;
+            if (y < 3) d = 0.0f;
+            else if (y >= h - 3) d = 1.0f;
+            raw[(size_t)(h - 1 - y) * w + x] = d;
+            unsigned char* g = guide + ((size_t)y * w + x) * 4;
+            g[0] = 100; g[1] = 100; g[2] = 100; g[3] = 255;
+        }
+    }
+    // Sharp 4x4 logo depth spike at bottom-up (x=94..97, y=22..25)
+    for (int y = 22; y < 26; y++) {
+        for (int x = 94; x < 98; x++) {
+            raw[(size_t)(h - 1 - y) * w + x] = 0.90f;
+        }
+    }
+    // Mask both patch (A) at (24,24) and spike (B) at (96,24)
+    logoW[(size_t)24 * w + 24] = 255;
+    for (int y = 20; y < 28; y++) {
+        for (int x = 92; x < 100; x++) {
+            logoW[(size_t)y * w + x] = 255;
+        }
+    }
+
+    float* cpuTau = malloc((size_t)count * sizeof(float));
+    int cpuTauValid = 0;
+    DepthRange cpuRange = { 0.0f, 0.0f, 0 };
+    DepthGpuRefState gpu;
+    memset(&gpu, 0, sizeof(gpu));
+    gpu.emaR32f = malloc((size_t)count * sizeof(float));
+    gpu.subRaw = malloc((size_t)subCap * sizeof(float));
+    gpu.subTau = malloc((size_t)subCap * sizeof(float));
+    gpu.normR16f = malloc((size_t)count * sizeof(float));
+    gpu.blurA = malloc((size_t)count * sizeof(float));
+    gpu.blurB = malloc((size_t)count * sizeof(float));
+
+    cpuPostReference(cpuTau, &cpuTauValid, &cpuRange,
+                     raw, guide, w, h, 0.05f, 0.0f, 0.0f,
+                     1, 1, 1.0f, 0, 5, 3, 0.5f, 1.0f, 1.0f, 0, logoW, cpuOut);
+    depthGpuRefStep(&gpu, raw, guide, w, h, 0.05f, 0.0f, 0.0f,
+                    1, 1, 1.0f, 0, 5, 3, 0.5f, 1.0f, 1.0f, 0, logoW, gpuOut);
+
+    // (A) False-positive masked far background stays at its own depth (~0.15), NOT conv=0.5!
+    float cpuA = cpuOut[((size_t)24 * w + 24) * 4 + 3] / 255.0f;
+    float gpuA = gpuOut[((size_t)24 * w + 24) * 4 + 3] / 255.0f;
+    CHECK_NEAR(cpuA, 0.15f, 0.02);
+    CHECK_NEAR(gpuA, 0.15f, 0.02);
+    CHECK(fabsf(cpuA - 0.5f) > 0.30f);
+
+    // (B) Masked logo depth spike flattens down to the 33x17 local neighbourhood (~0.17),
+    //     NOT pulling to conv=0.5 and NOT staying at spike 0.90!
+    //     16/561 texels at 0.90 + 545/561 at 0.15 = 0.1714.
+    float cpuB = cpuOut[((size_t)24 * w + 96) * 4 + 3] / 255.0f;
+    float gpuB = gpuOut[((size_t)24 * w + 96) * 4 + 3] / 255.0f;
+    CHECK_NEAR(cpuB, 0.171f, 0.025);
+    CHECK_NEAR(gpuB, 0.171f, 0.025);
+    CHECK(fabsf(cpuB - gpuB) <= 0.015f);
+
+    free(raw); free(guide); free(logoW); free(cpuOut); free(gpuOut); free(cpuTau);
+    free(gpu.emaR32f); free(gpu.subRaw); free(gpu.subTau);
+    free(gpu.normR16f); free(gpu.blurA); free(gpu.blurB);
 }
 
 // Item 5: optional one-sided horizontal slope limit (cone pass, R=8, slope=0.08).
@@ -2324,11 +2664,15 @@ static void testGpuPostParityWithCpu(void) {
         CHECK(maxDiff <= maxTol);
         CHECK(meanDiff <= 0.004f);
 
-        // When logo mask is active, interior logo pixels pin exactly to convergence (0.5 -> 128)
+        // When logo mask is active, interior logo pixels blend to the local 33x17
+        // low-pass of remapped depth (staying near local scene depth rather than
+        // pulling to convergence 0.5) and match tightly between CPU and GPU paths.
         if (logos[step] != NULL) {
             int logoIdx = 240 * w + 440;
-            CHECK(cpuOut[logoIdx * 4 + 3] == 128);
-            CHECK(gpuOut[logoIdx * 4 + 3] == 128);
+            CHECK(abs((int)cpuOut[logoIdx * 4 + 3] - (int)gpuOut[logoIdx * 4 + 3]) <= 4);
+            // At (440, 240) bottom-up -> top-down y=47, raw depth is near the far
+            // top of the ground plane (~0.25 -> curved ~0.43), well away from 0/1.
+            CHECK(cpuOut[logoIdx * 4 + 3] != 128 || fabsf(cpuOut[logoIdx * 4 + 3] / 255.0f - 0.5f) < 0.05f);
         }
     }
 
@@ -2384,6 +2728,8 @@ int main(void) {
     testCompressiveCurve();
     testAsymmetricRangePumping();
     testStaticLogoProtection();
+    testLogoReviewGuardsAndBars();
+    testLogoLocalLowPassBlendTarget();
     testConePass();
     testGpuPostParityWithCpu();
     return checksDone("xr_depthmap");
