@@ -296,16 +296,17 @@ Java_com_limelight_binding_video_XnnpackDelegate_nativeExcludeCpu(
                             allowed, minKeep);
         return JNI_FALSE;
     }
-    if (!hasSavedAffinity) {
-        savedAffinity = mask;
-        hasSavedAffinity = 1;
-    }
+    cpu_set_t prev = mask;
     CPU_CLR((size_t) avoidCpu, &mask);
     if (sched_setaffinity(0, sizeof(mask), &mask) != 0) {
         __android_log_print(ANDROID_LOG_WARN, TAG,
                             "sched_setaffinity(exclude cpu %d) failed: %s",
                             avoidCpu, strerror(errno));
         return JNI_FALSE;
+    }
+    if (!hasSavedAffinity) {
+        savedAffinity = prev;
+        hasSavedAffinity = 1;
     }
     __android_log_print(ANDROID_LOG_INFO, TAG,
                         "Depth inference affinity: excluded render CPU %d (%d -> %d CPUs for %d threads)",

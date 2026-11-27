@@ -18,6 +18,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
@@ -69,20 +70,42 @@ public class MidasDepthSource implements DepthSource {
         public final boolean gpu;
         // What a CPU interpreter gets on this route
         public final int threads;
-        // When CPU_FP16 fails at Interpreter build time (same-size asset),
-        // whether to fall back to GPU (true) or plain CPU XNNPACK (false)
+        // Depth worker Linux nice priority. Only customized for CPU_FP16
+        // (default +1, debug.dreama.depth.nice in -4..10); non-CPU_FP16 routes
+        // keep the historic THREAD_PRIORITY_MORE_FAVORABLE (-1).
+        public final int nice;
+        // CPU_FP16 opt-in (debug.dreama.depth.avoidrender=1, default false):
+        // exclude the XR render thread's sampled core from inference workers.
+        public final boolean avoidRenderCore;
+        // Session's normal default route (what unset properties select), used
+        // if CPU_FP16 fails at Interpreter build time. Null on static default
+        // Route templates.
+        public final Route fallbackRoute;
+        // Convenience flag: whether the normal fallback target is GPU.
         public final boolean fallbackToGpu;
 
         Route(String asset, DepthSize size, boolean gpu, int threads) {
-            this(asset, size, gpu ? Backend.GPU : Backend.CPU, threads, gpu);
+            this(asset, size, gpu ? Backend.GPU : Backend.CPU, threads,
+                    DEFAULT_DEPTH_THREAD_NICE, false, null, gpu);
         }
 
-        Route(String asset, DepthSize size, Backend backend, int threads, boolean fallbackToGpu) {
+        Route(String asset, DepthSize size, Backend backend, int threads,
+              int nice, boolean avoidRenderCore, Route fallbackRoute) {
+            this(asset, size, backend, threads, nice, avoidRenderCore, fallbackRoute,
+                    fallbackRoute != null ? fallbackRoute.gpu : (backend == Backend.GPU));
+        }
+
+        private Route(String asset, DepthSize size, Backend backend, int threads,
+                      int nice, boolean avoidRenderCore, Route fallbackRoute,
+                      boolean fallbackToGpu) {
             this.asset = asset;
             this.size = size;
             this.backend = backend;
             this.gpu = backend == Backend.GPU;
             this.threads = threads;
+            this.nice = nice;
+            this.avoidRenderCore = avoidRenderCore;
+            this.fallbackRoute = fallbackRoute;
             this.fallbackToGpu = fallbackToGpu;
         }
 
@@ -136,6 +159,11 @@ public class MidasDepthSource implements DepthSource {
         DepthSize read(String asset);
     }
 
+    /** Supplies the APK's bundled {@code *.tflite} whitelist only when needed. */
+    interface AssetWhitelistSupplier {
+        Collection<String> get();
+    }
+
     /** Probes CPU FP16 support; returns null if supported or an exact failure reason. */
     interface CpuFp16Probe {
         String probeFailureReason();
@@ -172,14 +200,21 @@ public class MidasDepthSource implements DepthSource {
             if (fellBackFromCpuFp16) {
                 return "cpu16->fallback (" + route.label() + ")";
             }
+            if (route.backend == Backend.CPU_FP16) {
+                return route.backend.propValue + " (" + route.label()
+                        + ", nice " + route.nice
+                        + (route.avoidRenderCore ? ", avoidrender 1" : "") + ")";
+            }
             return route.backend.propValue + " (" + route.label() + ")";
         }
     }
 
-    // Debug-build-only system properties for backend/thread/model A/B testing
+    // Debug-build-only system properties for backend/thread/model/scheduling A/B testing
     static final String PROP_DEPTH_BACKEND = "debug.dreama.depth.backend";
     static final String PROP_DEPTH_THREADS = "debug.dreama.depth.threads";
     static final String PROP_DEPTH_MODEL = "debug.dreama.depth.model";
+    static final String PROP_DEPTH_NICE = "debug.dreama.depth.nice";
+    static final String PROP_DEPTH_AVOID_RENDER = "debug.dreama.depth.avoidrender";
 
     // What a gen1 int8dr CPU route runs on. LiteRT's default XNNPACK path stays
     // on one thread whatever it is asked for, so the route brings its own
@@ -193,10 +228,19 @@ public class MidasDepthSource implements DepthSource {
     static final int CPU_FP16_DEFAULT_THREADS = 4;
     static final int DEBUG_THREADS_MIN = 2;
     static final int DEBUG_THREADS_MAX = 4;
+    // Historic depth-thread nice (Process.THREAD_PRIORITY_MORE_FAVORABLE = -1)
+    // kept byte-for-byte for GPU and default int8dr CPU routes.
+    static final int DEFAULT_DEPTH_THREAD_NICE = -1;
+    // CPU FP16 default nice (+1: strictly yields to URGENT_DISPLAY -8 and
+    // decoder 0 while staying out of Android's BACKGROUND +10 little-core cpuset).
+    // Configurable via debug.dreama.depth.nice in [-4, 10] on CPU_FP16 only.
+    static final int CPU_FP16_DEFAULT_NICE = 1;
+    static final int DEBUG_NICE_MIN = -4;
+    static final int DEBUG_NICE_MAX = 10;
     // What the default path is asked for when that delegate cannot be had,
     // which is what it runs anyway
     private static final int DEFAULT_PATH_THREADS = 1;
-    // What a GPU delegate (or CPU FP16 without GPU fallback) drops back to
+    // What a GPU delegate that will not load falls back to
     private static final int FALLBACK_CPU_THREADS = 2;
 
     // A step past MiDaS's pair. Its map holds up further apart: in a blind
@@ -247,8 +291,13 @@ public class MidasDepthSource implements DepthSource {
     private static final boolean BENCHMARK_CPU = false;
 
     private final Route route;
-    // Render thread CPU core to avoid for CPU inference workers, or -1 for none
+    // Render thread CPU core to avoid for CPU_FP16 workers (only when
+    // debug.dreama.depth.avoidrender=1), or -1 when disabled.
     private final int avoidCpu;
+    // The asset and dimensions actually loaded (differ from route only if
+    // CPU_FP16 fell back at interpreter build to a differently sized default route).
+    private String activeAsset;
+    private DepthSize activeSize;
     // The interpreter reads the model for as long as it lives
     private MappedByteBuffer model;
     private Interpreter interpreter;
@@ -260,6 +309,11 @@ public class MidasDepthSource implements DepthSource {
     private ByteBuffer[] outputs;
     private ByteBuffer input;
     private ByteBuffer output;
+    // Allocated only when runtime fallback loads a default route whose tensor
+    // dimensions differ from the already-allocated staging buffers.
+    private ByteBuffer fallbackInput;
+    private ByteBuffer fallbackOutput;
+    private boolean affinityModified;
     private boolean gpuAccelerated;
     private boolean cpuFp16Active;
     private boolean kernelCache;
@@ -274,6 +328,8 @@ public class MidasDepthSource implements DepthSource {
     public MidasDepthSource(Route route, int avoidCpu) {
         this.route = route;
         this.avoidCpu = avoidCpu;
+        this.activeAsset = route.asset;
+        this.activeSize = route.size;
     }
 
     /** The model a list_vr_depth_source value names, ZipDepth for anything but MiDaS. */
@@ -348,6 +404,52 @@ public class MidasDepthSource implements DepthSource {
         catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /** Clamps {@code debug.dreama.depth.nice} (CPU FP16 only) into [-4, 10]. */
+    static int clampDebugNice(int requested) {
+        if (requested < DEBUG_NICE_MIN) {
+            return DEBUG_NICE_MIN;
+        }
+        if (requested > DEBUG_NICE_MAX) {
+            return DEBUG_NICE_MAX;
+        }
+        return requested;
+    }
+
+    /** Parses and clamps {@code debug.dreama.depth.nice}, or null if unset/invalid. */
+    static Integer parseNiceProperty(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        try {
+            return clampDebugNice(Integer.parseInt(trimmed));
+        }
+        catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** Parses a boolean debug flag ("1"/"true" vs "0"/"false"), or null if unset/invalid. */
+    static Boolean parseFlagProperty(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.US);
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if ("1".equals(trimmed) || "true".equals(trimmed)) {
+            return Boolean.TRUE;
+        }
+        if ("0".equals(trimmed) || "false".equals(trimmed)) {
+            return Boolean.FALSE;
+        }
+        return null;
     }
 
     /**
@@ -427,8 +529,10 @@ public class MidasDepthSource implements DepthSource {
 
     /**
      * Resolves the depth route for a session using Android system properties
-     * (debug builds only), the APK's bundled {@code *.tflite} whitelist, the
-     * asset's FlatBuffer input tensor shape, and the runtime CPU FP16 probe.
+     * (debug builds only), the APK's bundled {@code *.tflite} whitelist (only
+     * enumerated when {@code debug.dreama.depth.model} is set), the asset's
+     * FlatBuffer input tensor shape, and the runtime CPU FP16 probe (only run
+     * when {@code cpu16} is requested).
      */
     public static ResolvedRoute resolveSessionRoute(final Context context, Spec spec,
                                                     boolean gen1, boolean localMedia) {
@@ -436,7 +540,15 @@ public class MidasDepthSource implements DepthSource {
         String backendProp = debug ? readDebugSystemProperty(PROP_DEPTH_BACKEND) : "";
         String threadsProp = debug ? readDebugSystemProperty(PROP_DEPTH_THREADS) : "";
         String modelProp = debug ? readDebugSystemProperty(PROP_DEPTH_MODEL) : "";
-        Collection<String> whitelist = debug ? bundledModelWhitelist(context) : DEFAULT_BUNDLED_ASSETS;
+        boolean askingCpu16 = debug && parseBackendProperty(backendProp) == Backend.CPU_FP16;
+        String niceProp = askingCpu16 ? readDebugSystemProperty(PROP_DEPTH_NICE) : "";
+        String avoidRenderProp = askingCpu16 ? readDebugSystemProperty(PROP_DEPTH_AVOID_RENDER) : "";
+        AssetWhitelistSupplier whitelistSupplier = new AssetWhitelistSupplier() {
+            @Override
+            public Collection<String> get() {
+                return bundledModelWhitelist(context);
+            }
+        };
         ModelSizeReader sizeReader = new ModelSizeReader() {
             @Override
             public DepthSize read(String asset) {
@@ -450,39 +562,58 @@ public class MidasDepthSource implements DepthSource {
                 return XnnpackDelegate.probeCpuFp16();
             }
         };
-        return resolveRoute(spec, gen1, localMedia, debug, backendProp, threadsProp, modelProp,
-                whitelist, sizeReader, probe);
+        return resolveRoute(spec, gen1, localMedia, debug,
+                backendProp, threadsProp, modelProp, niceProp, avoidRenderProp,
+                whitelistSupplier, sizeReader, probe);
+    }
+
+    /** Convenience overload for tests that do not exercise nice/avoidrender overrides. */
+    static ResolvedRoute resolveRoute(Spec spec, boolean gen1, boolean localMedia,
+                                      boolean debugBuild,
+                                      String backendProp, String threadsProp, String modelProp,
+                                      final Collection<String> bundledAssets,
+                                      ModelSizeReader sizeReader,
+                                      CpuFp16Probe cpuFp16Probe) {
+        return resolveRoute(spec, gen1, localMedia, debugBuild,
+                backendProp, threadsProp, modelProp, "", "",
+                new AssetWhitelistSupplier() {
+                    @Override
+                    public Collection<String> get() {
+                        return bundledAssets;
+                    }
+                }, sizeReader, cpuFp16Probe);
     }
 
     /**
      * Pure route selection, validation, fallback, and tensor-shape sizing
      * logic. When debug properties are unset (or in non-debug builds), keeps
-     * today's exact default routing behaviour.
+     * today's exact default routing, priority, and affinity behaviour.
      */
     static ResolvedRoute resolveRoute(Spec spec, boolean gen1, boolean localMedia,
                                       boolean debugBuild,
                                       String backendProp, String threadsProp, String modelProp,
-                                      Collection<String> bundledAssets,
+                                      String niceProp, String avoidRenderProp,
+                                      AssetWhitelistSupplier whitelistSupplier,
                                       ModelSizeReader sizeReader,
                                       CpuFp16Probe cpuFp16Probe) {
         List<String> warnings = new ArrayList<>();
         // Today's default route: a local film leaves Gen 1 GPU room for the
         // larger 512x288 map; a PC stream on Gen 1 takes the 256 int8dr CPU route.
         boolean defaultCpuRoute = gen1 && !localMedia;
-        Route defaultRoute = spec.route(defaultCpuRoute);
+        Route baseDefault = spec.route(defaultCpuRoute);
 
         if (!debugBuild) {
-            DepthSize size = probeValidSize(defaultRoute.asset, defaultRoute.size, sizeReader);
-            Route route = size.equals(defaultRoute.size)
-                    ? defaultRoute
-                    : new Route(defaultRoute.asset, size, defaultRoute.backend,
-                                defaultRoute.threads, defaultRoute.fallbackToGpu);
-            return new ResolvedRoute(route, defaultRoute, false, false, false, null, warnings);
+            DepthSize size = probeValidSize(baseDefault.asset, baseDefault.size, sizeReader);
+            Route route = size.equals(baseDefault.size)
+                    ? baseDefault
+                    : new Route(baseDefault.asset, size, baseDefault.backend,
+                                baseDefault.threads, DEFAULT_DEPTH_THREAD_NICE, false, null);
+            return new ResolvedRoute(route, route, false, false, false, null, warnings);
         }
 
         // 1. Backend selection
         String rawBackend = backendProp != null ? backendProp.trim() : "";
-        Backend backend = defaultRoute.backend;
+        Backend backend = baseDefault.backend;
         boolean backendOverridden = false;
         if (!rawBackend.isEmpty()) {
             Backend parsed = parseBackendProperty(rawBackend);
@@ -492,7 +623,7 @@ public class MidasDepthSource implements DepthSource {
             }
             else {
                 warnings.add("ignoring unknown " + PROP_DEPTH_BACKEND + "='" + rawBackend
-                        + "' (expected gpu|cpu16|cpu8), using default " + defaultRoute.label());
+                        + "' (expected gpu|cpu16|cpu8), using default " + baseDefault.label());
             }
         }
 
@@ -500,8 +631,8 @@ public class MidasDepthSource implements DepthSource {
         String baseAsset;
         DepthSize baseFallbackSize;
         if (!backendOverridden) {
-            baseAsset = defaultRoute.asset;
-            baseFallbackSize = defaultRoute.size;
+            baseAsset = baseDefault.asset;
+            baseFallbackSize = baseDefault.size;
         }
         else if (backend == Backend.GPU || backend == Backend.CPU_FP16) {
             Route fp16Route = spec.route(false);
@@ -517,7 +648,7 @@ public class MidasDepthSource implements DepthSource {
         // 3. Thread count selection and clamping (2..4)
         int defaultThreads = backend == Backend.CPU_FP16
                 ? CPU_FP16_DEFAULT_THREADS
-                : (backend == Backend.CPU ? CPU_THREADS : defaultRoute.threads);
+                : (backend == Backend.CPU ? CPU_THREADS : baseDefault.threads);
         int threads = defaultThreads;
         String rawThreads = threadsProp != null ? threadsProp.trim() : "";
         if (!rawThreads.isEmpty()) {
@@ -531,11 +662,14 @@ public class MidasDepthSource implements DepthSource {
             }
         }
 
-        // 4. Optional model override restricted to bundled .tflite assets
+        // 4. Optional model override restricted to bundled .tflite assets.
+        // Only enumerate APK assets when the override property is actually set.
         String asset = baseAsset;
         boolean modelOverridden = false;
         String rawModel = modelProp != null ? modelProp.trim() : "";
         if (!rawModel.isEmpty()) {
+            Collection<String> bundledAssets = whitelistSupplier != null
+                    ? whitelistSupplier.get() : null;
             if (isAllowedModelAsset(rawModel, bundledAssets)) {
                 asset = rawModel;
                 modelOverridden = true;
@@ -557,19 +691,47 @@ public class MidasDepthSource implements DepthSource {
                 fellBackFromCpuFp16 = true;
                 fallbackReason = reason;
                 warnings.add("CPU FP16 unavailable (" + reason
-                        + "), falling back to default route " + defaultRoute.label());
-                backend = defaultRoute.backend;
-                threads = defaultRoute.threads;
-                if (!modelOverridden || defaultRoute.backend != Backend.GPU) {
-                    asset = defaultRoute.asset;
-                    baseAsset = defaultRoute.asset;
-                    baseFallbackSize = defaultRoute.size;
-                    modelOverridden = false;
+                        + "), falling back to default route " + baseDefault.label());
+                backend = baseDefault.backend;
+                threads = baseDefault.threads;
+                asset = baseDefault.asset;
+                baseAsset = baseDefault.asset;
+                baseFallbackSize = baseDefault.size;
+                modelOverridden = false;
+            }
+        }
+
+        // 6. CPU FP16-only scheduling knobs (debug.dreama.depth.nice, debug.dreama.depth.avoidrender).
+        // Non-CPU_FP16 routes always keep the exact historic nice (-1) and no render-core exclusion.
+        int nice = DEFAULT_DEPTH_THREAD_NICE;
+        boolean avoidRenderCore = false;
+        if (backend == Backend.CPU_FP16) {
+            nice = CPU_FP16_DEFAULT_NICE;
+            String rawNice = niceProp != null ? niceProp.trim() : "";
+            if (!rawNice.isEmpty()) {
+                Integer parsedNice = parseNiceProperty(rawNice);
+                if (parsedNice != null) {
+                    nice = parsedNice;
+                }
+                else {
+                    warnings.add("ignoring invalid " + PROP_DEPTH_NICE + "='" + rawNice
+                            + "' (expected integer -4..10), using " + CPU_FP16_DEFAULT_NICE);
+                }
+            }
+            String rawAvoid = avoidRenderProp != null ? avoidRenderProp.trim() : "";
+            if (!rawAvoid.isEmpty()) {
+                Boolean parsedAvoid = parseFlagProperty(rawAvoid);
+                if (parsedAvoid != null) {
+                    avoidRenderCore = parsedAvoid;
+                }
+                else {
+                    warnings.add("ignoring invalid " + PROP_DEPTH_AVOID_RENDER + "='" + rawAvoid
+                            + "' (expected 0|1), using 0");
                 }
             }
         }
 
-        // 6. Derive input size from the model's tensor shape (not hardcoded constants)
+        // 7. Derive input size from the model's tensor shape (not hardcoded constants)
         DepthSize size = null;
         if (sizeReader != null) {
             DepthSize probed = sizeReader.read(asset);
@@ -595,9 +757,24 @@ public class MidasDepthSource implements DepthSource {
             size = baseFallbackSize;
         }
 
-        boolean fallbackToGpu = defaultRoute.backend == Backend.GPU;
-        Route resolved = new Route(asset, size, backend, threads, fallbackToGpu);
-        return new ResolvedRoute(resolved, defaultRoute, backendOverridden, modelOverridden,
+        // Build the fallback default Route only when CPU_FP16 is active so default
+        // paths never do extra work.
+        Route resolvedDefault = baseDefault;
+        Route runtimeFallback = null;
+        if (backend == Backend.CPU_FP16) {
+            DepthSize defaultSize = baseDefault.asset.equals(asset)
+                    ? size
+                    : probeValidSize(baseDefault.asset, baseDefault.size, sizeReader);
+            resolvedDefault = defaultSize.equals(baseDefault.size)
+                    ? baseDefault
+                    : new Route(baseDefault.asset, defaultSize, baseDefault.backend,
+                                baseDefault.threads, DEFAULT_DEPTH_THREAD_NICE, false, null);
+            runtimeFallback = resolvedDefault;
+        }
+
+        Route resolved = new Route(asset, size, backend, threads, nice, avoidRenderCore,
+                runtimeFallback);
+        return new ResolvedRoute(resolved, resolvedDefault, backendOverridden, modelOverridden,
                 fellBackFromCpuFp16, fallbackReason, warnings);
     }
 
@@ -650,11 +827,13 @@ public class MidasDepthSource implements DepthSource {
         }
         usePair(0);
 
+        activeAsset = route.asset;
+        activeSize = route.size;
         try {
-            model = loadModel(context, route.asset);
+            model = loadModel(context, activeAsset);
         }
         catch (IOException e) {
-            LimeLog.severe("Depth model asset unreadable: " + route.asset + ": " + e.getMessage());
+            LimeLog.severe("Depth model asset unreadable: " + activeAsset + ": " + e.getMessage());
             return false;
         }
         if (!buildInterpreter(context)) {
@@ -664,16 +843,25 @@ public class MidasDepthSource implements DepthSource {
 
         int[] inputShape = interpreter.getInputTensor(0).shape();
         int[] outputShape = interpreter.getOutputTensor(0).shape();
-        LimeLog.info("Depth model loaded in " + loadMs + " ms, " + route.asset + " on "
+        LimeLog.info("Depth model loaded in " + loadMs + " ms, " + activeAsset + " on "
                 + runtimeLabel() + ", kernel cache " + (kernelCache ? "on" : "off") + ", input "
                 + shapeToString(inputShape) + " output " + shapeToString(outputShape));
 
-        if (!inputFits(inputShape, route.size) || !outputFits(outputShape, route.size)) {
+        if (!inputFits(inputShape, activeSize) || !outputFits(outputShape, activeSize)) {
             LimeLog.severe("Depth model shape mismatch: input " + shapeToString(inputShape)
-                    + " and output " + shapeToString(outputShape) + " for a " + route.size
+                    + " and output " + shapeToString(outputShape) + " for a " + activeSize
                     + " map");
             release();
             return false;
+        }
+
+        if (!activeSize.equals(route.size)) {
+            fallbackInput = ByteBuffer.allocateDirect(activeSize.pixels() * 3 * 4)
+                    .order(ByteOrder.nativeOrder());
+            fallbackOutput = ByteBuffer.allocateDirect(activeSize.pixels() * 4)
+                    .order(ByteOrder.nativeOrder());
+            LimeLog.info("Depth fallback model runs at " + activeSize
+                    + " (resampling staging " + route.size + ")");
         }
 
         for (int i = 0; i < WARMUP_RUNS; i++) {
@@ -695,43 +883,62 @@ public class MidasDepthSource implements DepthSource {
     /**
      * Builds the interpreter on the route's runtime. For CPU FP16, attempts
      * XNNPACK with {@code TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16} first and
-     * falls back cleanly to GPU (when the session's normal route is GPU) or
-     * plain CPU XNNPACK, logging the exact reason.
+     * falls back cleanly to the session's normal default route (what an unset
+     * property would select — GPU 512x288 or gen1 CPU 256 int8dr, never
+     * 2-thread FP32 on the 512x288 asset), restoring affinity and logging why.
      */
     private boolean buildInterpreter(Context context) {
         if (route.backend == Backend.CPU_FP16) {
             if (buildOnCpuDelegate(route.threads, true)) {
                 return true;
             }
-            // CPU FP16 failed (delegate rejected, hardware lacks FP16, or graph
-            // could not rewrite to FP16). Restore render-core affinity before
-            // falling back to the session's normal route on this asset.
-            XnnpackDelegate.restoreAffinity();
-            if (route.fallbackToGpu) {
-                LimeLog.warning("Falling back from CPU FP16 to GPU for " + route.asset);
-                return buildOnGpuWithCpuFallback(context);
+            restoreAffinityIfModified();
+            Route fallback = runtimeFallbackRoute(route);
+            LimeLog.warning("CPU FP16 failed to build for " + route.asset
+                    + ", falling back to default route " + fallback.label());
+            if (!fallback.asset.equals(activeAsset)) {
+                try {
+                    model = loadModel(context, fallback.asset);
+                }
+                catch (IOException e) {
+                    LimeLog.severe("Fallback depth model asset unreadable: " + fallback.asset
+                            + ": " + e.getMessage());
+                    return false;
+                }
             }
-            LimeLog.warning("Falling back from CPU FP16 to CPU XNNPACK ("
-                    + threadCount(FALLBACK_CPU_THREADS) + ") for " + route.asset);
-            if (buildOnCpuDelegate(FALLBACK_CPU_THREADS, false)) {
+            activeAsset = fallback.asset;
+            activeSize = fallback.size;
+            return buildForRoute(context, fallback);
+        }
+
+        return buildForRoute(context, route);
+    }
+
+    private boolean buildForRoute(Context context, Route target) {
+        if (usesCpuDelegate(target)) {
+            if (buildOnCpuDelegate(target.threads, false)) {
                 return true;
             }
-            return buildOnDefaultCpu(DEFAULT_PATH_THREADS);
+            restoreAffinityIfModified();
         }
 
-        if (usesCpuDelegate(route) && buildOnCpuDelegate(route.threads, false)) {
-            return true;
-        }
-
-        if (route.gpu) {
-            return buildOnGpuWithCpuFallback(context);
+        if (target.gpu) {
+            return buildOnGpuWithCpuFallback(context, target);
         }
         return buildOnDefaultCpu(DEFAULT_PATH_THREADS);
     }
 
-    private boolean buildOnGpuWithCpuFallback(Context context) {
+    /** The session's normal default route used if CPU_FP16 fails at Interpreter build time. */
+    static Route runtimeFallbackRoute(Route route) {
+        if (route.fallbackRoute != null) {
+            return route.fallbackRoute;
+        }
+        return route.fallbackToGpu ? ZIPDEPTH.route(false) : ZIPDEPTH.route(true);
+    }
+
+    private boolean buildOnGpuWithCpuFallback(Context context, Route target) {
         Interpreter.Options options = new Interpreter.Options();
-        useGpu(context, options);
+        useGpu(context, options, target.asset);
         try {
             interpreter = new Interpreter(model, options);
             return true;
@@ -740,7 +947,7 @@ public class MidasDepthSource implements DepthSource {
             LimeLog.warning("Depth model failed to load on " + runtimeLabel() + ": "
                     + e.getMessage());
             releaseDelegate();
-            return buildOnDefaultCpu(fallbackThreads(route));
+            return buildOnDefaultCpu(fallbackThreads(target));
         }
     }
 
@@ -770,20 +977,23 @@ public class MidasDepthSource implements DepthSource {
 
     /**
      * Builds the interpreter on a custom XNNPACK delegate (with optional
-     * FORCE_FP16). Applies render-core affinity exclusion before creating the
-     * delegate so XNNPACK's pthreadpool workers inherit the mask. Returns
-     * false, with the exact reason logged and nothing held, on failure.
+     * FORCE_FP16). Applies render-core affinity exclusion only when explicitly
+     * requested for CPU FP16 ({@code debug.dreama.depth.avoidrender=1}), and
+     * restores affinity on any failure path.
      */
     private boolean buildOnCpuDelegate(int threads, boolean forceFp16) {
         String modeLabel = forceFp16 ? "XNNPACK FP16" : "XNNPACK";
-        if (avoidCpu >= 0) {
-            XnnpackDelegate.excludeCpu(avoidCpu, threads);
+        if (forceFp16 && route.avoidRenderCore && avoidCpu >= 0) {
+            if (XnnpackDelegate.excludeCpu(avoidCpu, threads)) {
+                affinityModified = true;
+            }
         }
         cpuDelegate = XnnpackDelegate.create(threads, forceFp16);
         if (cpuDelegate == null) {
             String why = XnnpackDelegate.lastError();
             LimeLog.warning("No " + modeLabel + " delegate on " + threadCount(threads)
                     + (why != null ? " (" + why + ")" : ""));
+            restoreAffinityIfModified();
             return false;
         }
         Interpreter.Options options = new Interpreter.Options();
@@ -799,6 +1009,7 @@ public class MidasDepthSource implements DepthSource {
             LimeLog.warning("Depth model failed to load on " + modeLabel + " delegate on "
                     + threadCount(threads) + ": " + e.getMessage());
             releaseDelegate();
+            restoreAffinityIfModified();
             return false;
         }
         gpuAccelerated = false;
@@ -808,7 +1019,14 @@ public class MidasDepthSource implements DepthSource {
         return true;
     }
 
-    private void useGpu(Context context, Interpreter.Options options) {
+    private void restoreAffinityIfModified() {
+        if (affinityModified) {
+            XnnpackDelegate.restoreAffinity();
+            affinityModified = false;
+        }
+    }
+
+    private void useGpu(Context context, Interpreter.Options options, String asset) {
         // The compatibility list is a shipped allowlist of known device and
         // driver strings, not a capability check, and headsets are not on it.
         // Log what it thinks but ignore it: the only real test is creating
@@ -826,7 +1044,7 @@ public class MidasDepthSource implements DepthSource {
             String cacheDir = kernelCacheDir(context);
             if (cacheDir != null) {
                 gpuOptions.setSerializationParams(cacheDir,
-                        kernelToken(route.asset, model.capacity()));
+                        kernelToken(asset, model.capacity()));
                 kernelCache = true;
             }
             gpuDelegate = new GpuDelegate(gpuOptions);
@@ -904,16 +1122,91 @@ public class MidasDepthSource implements DepthSource {
         return inputBytes == size.pixels() * 3 * 4 && outputBytes == size.pixels() * 4;
     }
 
+    /**
+     * Bilinear resample for RGB float32 images when a runtime CPU_FP16 fallback
+     * loads a differently sized default model (e.g. 256x256 int8dr behind 512x288
+     * staging).
+     */
+    static void resampleRgb(ByteBuffer srcBytes, int srcW, int srcH,
+                            ByteBuffer dstBytes, int dstW, int dstH) {
+        FloatBuffer src = srcBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+        FloatBuffer dst = dstBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+        float scaleX = srcW / (float) dstW;
+        float scaleY = srcH / (float) dstH;
+        for (int y = 0; y < dstH; y++) {
+            float fy = (y + 0.5f) * scaleY - 0.5f;
+            int y0 = Math.max(0, Math.min(srcH - 1, (int) Math.floor(fy)));
+            int y1 = Math.min(srcH - 1, y0 + 1);
+            float wy = Math.max(0.0f, Math.min(1.0f, fy - y0));
+            int row0 = y0 * srcW * 3;
+            int row1 = y1 * srcW * 3;
+            int dstRow = y * dstW * 3;
+            for (int x = 0; x < dstW; x++) {
+                float fx = (x + 0.5f) * scaleX - 0.5f;
+                int x0 = Math.max(0, Math.min(srcW - 1, (int) Math.floor(fx)));
+                int x1 = Math.min(srcW - 1, x0 + 1);
+                float wx = Math.max(0.0f, Math.min(1.0f, fx - x0));
+                int i00 = row0 + x0 * 3;
+                int i01 = row0 + x1 * 3;
+                int i10 = row1 + x0 * 3;
+                int i11 = row1 + x1 * 3;
+                int outIdx = dstRow + x * 3;
+                for (int c = 0; c < 3; c++) {
+                    float top = src.get(i00 + c) + wx * (src.get(i01 + c) - src.get(i00 + c));
+                    float bot = src.get(i10 + c) + wx * (src.get(i11 + c) - src.get(i10 + c));
+                    dst.put(outIdx + c, top + wy * (bot - top));
+                }
+            }
+        }
+    }
+
+    /** Bilinear resample for single-channel float32 depth maps on size-mismatched fallback. */
+    static void resampleDepth(ByteBuffer srcBytes, int srcW, int srcH,
+                              ByteBuffer dstBytes, int dstW, int dstH) {
+        FloatBuffer src = srcBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+        FloatBuffer dst = dstBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+        float scaleX = srcW / (float) dstW;
+        float scaleY = srcH / (float) dstH;
+        for (int y = 0; y < dstH; y++) {
+            float fy = (y + 0.5f) * scaleY - 0.5f;
+            int y0 = Math.max(0, Math.min(srcH - 1, (int) Math.floor(fy)));
+            int y1 = Math.min(srcH - 1, y0 + 1);
+            float wy = Math.max(0.0f, Math.min(1.0f, fy - y0));
+            int row0 = y0 * srcW;
+            int row1 = y1 * srcW;
+            int dstRow = y * dstW;
+            for (int x = 0; x < dstW; x++) {
+                float fx = (x + 0.5f) * scaleX - 0.5f;
+                int x0 = Math.max(0, Math.min(srcW - 1, (int) Math.floor(fx)));
+                int x1 = Math.min(srcW - 1, x0 + 1);
+                float wx = Math.max(0.0f, Math.min(1.0f, fx - x0));
+                float top = src.get(row0 + x0) + wx * (src.get(row0 + x1) - src.get(row0 + x0));
+                float bot = src.get(row1 + x0) + wx * (src.get(row1 + x1) - src.get(row1 + x0));
+                dst.put(dstRow + x, top + wy * (bot - top));
+            }
+        }
+    }
+
+    private ByteBuffer modelInputBuffer() {
+        return fallbackInput != null ? fallbackInput : input;
+    }
+
+    private ByteBuffer modelOutputBuffer() {
+        return fallbackOutput != null ? fallbackOutput : output;
+    }
+
     private void benchmarkCpuForComparison() {
         Interpreter cpu = null;
         try {
             Interpreter.Options options = new Interpreter.Options();
             options.setNumThreads(FALLBACK_CPU_THREADS);
             cpu = new Interpreter(model, options);
+            ByteBuffer inBuf = modelInputBuffer();
+            ByteBuffer outBuf = modelOutputBuffer();
             for (int i = 0; i < WARMUP_RUNS; i++) {
-                input.rewind();
-                output.rewind();
-                cpu.run(input, output);
+                inBuf.rewind();
+                outBuf.rewind();
+                cpu.run(inBuf, outBuf);
             }
             LimeLog.info("Depth model CPU reference: "
                     + String.format(Locale.US, "%.1f", benchmark(cpu, CPU_BENCHMARK_RUNS))
@@ -930,12 +1223,14 @@ public class MidasDepthSource implements DepthSource {
     }
 
     private float benchmark(Interpreter target, int runs) {
+        ByteBuffer inBuf = modelInputBuffer();
+        ByteBuffer outBuf = modelOutputBuffer();
         long total = 0;
         for (int i = 0; i < runs; i++) {
             long start = System.nanoTime();
-            input.rewind();
-            output.rewind();
-            target.run(input, output);
+            inBuf.rewind();
+            outBuf.rewind();
+            target.run(inBuf, outBuf);
             total += System.nanoTime() - start;
         }
         return total / (float) runs / 1000000.0f;
@@ -990,9 +1285,20 @@ public class MidasDepthSource implements DepthSource {
         }
         long start = System.nanoTime();
         try {
-            input.rewind();
-            output.rewind();
-            interpreter.run(input, output);
+            if (fallbackInput != null && fallbackOutput != null) {
+                resampleRgb(input, route.size.width, route.size.height,
+                        fallbackInput, activeSize.width, activeSize.height);
+                fallbackInput.rewind();
+                fallbackOutput.rewind();
+                interpreter.run(fallbackInput, fallbackOutput);
+                resampleDepth(fallbackOutput, activeSize.width, activeSize.height,
+                        output, route.size.width, route.size.height);
+            }
+            else {
+                input.rewind();
+                output.rewind();
+                interpreter.run(input, output);
+            }
         }
         catch (Exception e) {
             LimeLog.severe("Depth inference failed: " + e.getMessage());
@@ -1015,6 +1321,16 @@ public class MidasDepthSource implements DepthSource {
     /** Whether this source is actively running on the XNNPACK FORCE_FP16 delegate. */
     public boolean isCpuFp16Active() {
         return cpuFp16Active;
+    }
+
+    /** The asset file name actually running (may differ from route.asset after fallback). */
+    public String activeAsset() {
+        return activeAsset;
+    }
+
+    /** The model dimensions actually running (may differ from route.size after fallback). */
+    public DepthSize activeSize() {
+        return activeSize;
     }
 
     /** gpu, cpu fp16, or cpu with its thread count, whichever the model really runs on. */
@@ -1070,6 +1386,6 @@ public class MidasDepthSource implements DepthSource {
             interpreter = null;
         }
         releaseDelegate();
-        XnnpackDelegate.restoreAffinity();
+        restoreAffinityIfModified();
     }
 }

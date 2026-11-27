@@ -1358,28 +1358,27 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
      */
     private void startDepthThread(final Context context, final MidasDepthSource.Spec spec,
                                   final MidasDepthSource.Route route) {
-        // Sample the XR render thread's current CPU before launching the depth
-        // worker so CPU inference threads (including XNNPACK's pthreadpool) can
-        // stay off this core whenever enough other cores are allowed.
-        final int renderCpu = XnnpackDelegate.currentCpu();
+        // Only touch libdepth-xnnpack / sample the render CPU when the opt-in
+        // debug.dreama.depth.avoidrender=1 knob is set on CPU_FP16; default
+        // and non-FP16 routes never load depth-xnnpack on the render thread.
+        final int renderCpu = (route.backend == MidasDepthSource.Backend.CPU_FP16
+                && route.avoidRenderCore)
+                ? XnnpackDelegate.currentCpu() : -1;
         depthThread = new Thread() {
             @Override
             public void run() {
-                if (route.gpu) {
-                    // GPU dispatch thread: mostly waits on the GPU, so a touch
-                    // above default keeps completions prompt without starving
-                    // URGENT_DISPLAY (-8) rendering.
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                if (route.backend == MidasDepthSource.Backend.CPU_FP16) {
+                    // CPU FP16 runs 2-4 compute-bound threads. Do not raise
+                    // priority above default (default nice +1, or debug.dreama.depth.nice
+                    // in -4..10) so URGENT_DISPLAY (-8) and decoder (0) preempt it.
+                    Process.setThreadPriority(route.nice);
                 }
                 else {
-                    // CPU inference (XNNPACK FP16 / int8dr) burns multiple
-                    // compute threads. Do NOT raise priority: run at nice +1
-                    // (strictly below URGENT_DISPLAY -8 render thread and
-                    // DEFAULT 0 video decoder/ExoPlayer threads), while staying
-                    // well above THREAD_PRIORITY_BACKGROUND (+10) so Android
-                    // never moves inference into the little-core background cpuset.
-                    Process.setThreadPriority(
-                            Process.THREAD_PRIORITY_DEFAULT + Process.THREAD_PRIORITY_LESS_FAVORABLE);
+                    // Unchanged default priority for GPU and int8dr CPU routes:
+                    // a little above default so a busy system does not starve
+                    // inference behind everything else, and deliberately not
+                    // BACKGROUND (little cores only on this SoC).
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
                 }
 
                 if (!nativeBindDepthContext(nativeCtx)) {
@@ -1413,17 +1412,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                     }
                     if (route.backend == MidasDepthSource.Backend.CPU_FP16
                             && !model.isCpuFp16Active()) {
-                        if (model.isGpuAccelerated()) {
-                            // CPU FP16 fell back to GPU at interpreter init; restore
-                            // the GPU dispatch priority (affinity was already restored).
-                            Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                        }
+                        // CPU FP16 fell back to the session's normal default route
+                        // (GPU or gen1 CPU): restore the historic depth thread
+                        // priority (affinity was already restored on fallback).
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
                         FileLog.event("depth runtime fallback: " + route.label()
-                                + " -> " + model.runtimeLabel());
+                                + " -> " + model.activeAsset() + " on " + model.runtimeLabel());
                     }
-                    depthLabel = spec.name+" "+route.size+" "+model.runtimeLabel();
+                    depthLabel = spec.name+" "+model.activeSize()+" "+model.runtimeLabel();
 
-                    startDepthStage(source);
+                    startDepthStage(source, model.isCpuFp16Active());
                     depthReady = true;
                     runDepthModel(source);
                 } finally {
@@ -1448,16 +1446,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
      * each capture back into its pair's model input and uploads each map,
      * both while the model runs on the other pair.
      */
-    private void startDepthStage(final DepthSource source) {
+    private void startDepthStage(final DepthSource source, final boolean cpuFp16Active) {
         depthStageThread = new Thread() {
             @Override
             public void run() {
-                // On GPU routes, match the depth thread's priority; on CPU
-                // inference routes, stay at default priority so we never rise
-                // above the video decoder or compete with URGENT_DISPLAY.
-                Process.setThreadPriority(source.isGpuAccelerated()
-                        ? Process.THREAD_PRIORITY_MORE_FAVORABLE
-                        : Process.THREAD_PRIORITY_DEFAULT);
+                // Keep the historic MORE_FAVORABLE (-1) priority on GPU and
+                // default int8dr CPU routes; only lower to DEFAULT (0) on
+                // active CPU FP16 routes so it does not outrank the decoder.
+                Process.setThreadPriority(cpuFp16Active
+                        ? Process.THREAD_PRIORITY_DEFAULT
+                        : Process.THREAD_PRIORITY_MORE_FAVORABLE);
                 if (!nativeBindDepthStageContext(nativeCtx)) {
                     LimeLog.severe("Depth stage context would not bind, stereo will stay as it is");
                     markDepthModelUnavailable();
