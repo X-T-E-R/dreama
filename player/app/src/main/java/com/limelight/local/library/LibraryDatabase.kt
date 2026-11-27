@@ -1,0 +1,662 @@
+package com.limelight.local.library
+
+import androidx.room.Dao
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Transaction
+import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
+
+enum class MatchState {
+    PENDING,
+    MATCHED,
+    UNMATCHED,
+    OTHER,
+}
+
+enum class MatchSource {
+    NFO,
+    TMDB,
+    PLUGIN,
+    USER,
+    NONE,
+}
+
+enum class TitleKind {
+    MOVIE,
+    SERIES,
+}
+
+object HomeRowIds {
+    const val UP_NEXT = "upnext"
+    const val RECENT = "recent"
+    const val MOVIES = "movies"
+    const val SERIES = "series"
+    const val FAVORITES = "favorites"
+    const val OTHER = "other"
+
+    fun sourceShelf(sourceId: String, shelfId: String): String = "src:$sourceId:$shelfId"
+    fun sourcePrefix(sourceId: String): String = "src:$sourceId:"
+
+    /** Default home row order and enabled flags from `design-opus/ux-spec.md` §3.8.2. */
+    fun defaultBuiltInRows(): List<HomeRowEntity> = listOf(
+        HomeRowEntity(rowId = UP_NEXT, position = 0, enabled = true),
+        HomeRowEntity(rowId = RECENT, position = 1, enabled = true),
+        HomeRowEntity(rowId = MOVIES, position = 2, enabled = true),
+        HomeRowEntity(rowId = SERIES, position = 3, enabled = true),
+        HomeRowEntity(rowId = FAVORITES, position = 4, enabled = true),
+        HomeRowEntity(rowId = OTHER, position = 5, enabled = false),
+    )
+}
+
+/**
+ * One indexed media file discovered in a local folder, WebDAV share, or future library source.
+ * Keyed by `(sourceId, itemId)` matching `watch_progress`.
+ */
+@Entity(
+    tableName = "library_files",
+    primaryKeys = ["sourceId", "itemId"],
+    indices = [
+        Index(value = ["titleKey"]),
+        Index(value = ["sourceId", "folderPath"]),
+        Index(value = ["matchState"]),
+    ],
+)
+data class LibraryFileEntity(
+    val sourceId: String,
+    val itemId: String,
+    val folderPath: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val modifiedAt: Long,
+    val etag: String? = null,
+    val durationMs: Long? = null,
+    val height: Int? = null,
+    val hdr: String? = null,
+    val codec: String? = null,
+    val parsedTitle: String,
+    val parsedAltTitle: String? = null,
+    val parsedYear: Int? = null,
+    /** [GuessKind.name]: MOVIE / EPISODE / UNKNOWN / OTHER. */
+    val guessKind: String,
+    val edition: String? = null,
+    val part: Int? = null,
+    val titleKey: String? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val episodeEnd: Int? = null,
+    /** [MatchState.name]: PENDING / MATCHED / UNMATCHED / OTHER. */
+    val matchState: String,
+    /** [MatchSource.name]: NFO / TMDB / PLUGIN / USER / NONE. */
+    val matchSource: String,
+    val confidence: Float,
+    val locked: Boolean,
+    val firstSeenAt: Long,
+    val lastSeenAt: Long,
+    val missingSince: Long? = null,
+)
+
+/**
+ * One deduplicated movie or series work in the merged library.
+ */
+@Entity(
+    tableName = "titles",
+    indices = [
+        Index(value = ["kind"]),
+    ],
+)
+data class TitleEntity(
+    @PrimaryKey
+    val titleKey: String,
+    /** [TitleKind.name]: MOVIE / SERIES. */
+    val kind: String,
+    val tmdbId: String? = null,
+    val imdbId: String? = null,
+    val title: String,
+    val originalTitle: String? = null,
+    val year: Int? = null,
+    val overview: String? = null,
+    val rating: Float? = null,
+    val voteCount: Int? = null,
+    val runtimeMin: Int? = null,
+    /** JSON array of genre strings, e.g. `["科幻","冒险"]`. */
+    val genres: String = "[]",
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+    val status: String? = null,
+    val seasonCount: Int? = null,
+    val language: String,
+    val provider: String,
+    val fetchedAt: Long,
+    val addedAt: Long,
+    val lastAddedAt: Long,
+)
+
+/**
+ * Per-season metadata for a [TitleKind.SERIES] work.
+ */
+@Entity(
+    tableName = "title_seasons",
+    primaryKeys = ["titleKey", "season"],
+)
+data class TitleSeasonEntity(
+    val titleKey: String,
+    val season: Int,
+    val name: String? = null,
+    val posterUrl: String? = null,
+    val episodeCount: Int? = null,
+)
+
+/**
+ * Per-episode metadata for a [TitleKind.SERIES] work.
+ */
+@Entity(
+    tableName = "title_episodes",
+    primaryKeys = ["titleKey", "season", "episode"],
+)
+data class TitleEpisodeEntity(
+    val titleKey: String,
+    val season: Int,
+    val episode: Int,
+    val name: String? = null,
+    val overview: String? = null,
+    val stillUrl: String? = null,
+    val airDate: String? = null,
+    val runtimeMin: Int? = null,
+)
+
+/**
+ * Ordered cast and crew credits for a work.
+ */
+@Entity(
+    tableName = "title_people",
+    primaryKeys = ["titleKey", "ord"],
+)
+data class TitlePersonEntity(
+    val titleKey: String,
+    val ord: Int,
+    val name: String,
+    val role: String? = null,
+    val job: String? = null,
+    val profileUrl: String? = null,
+    val personId: String? = null,
+)
+
+/**
+ * Per-work user preferences that outlive individual files and survive titleKey merges.
+ */
+@Entity(tableName = "title_prefs")
+data class TitlePrefsEntity(
+    @PrimaryKey
+    val titleKey: String,
+    val favoriteAt: Long? = null,
+    /** `"<sourceId>/<itemId>"` for preferred movie version. */
+    val preferredFile: String? = null,
+    /** Preferred source id for multi-source series. */
+    val preferredSourceId: String? = null,
+    val upNextDismissedAt: Long? = null,
+)
+
+/**
+ * Ordered and toggleable home wall rows.
+ */
+@Entity(tableName = "home_rows")
+data class HomeRowEntity(
+    @PrimaryKey
+    val rowId: String,
+    val position: Int,
+    val enabled: Boolean,
+)
+
+data class LibraryFileStats(
+    val total: Int,
+    val matched: Int,
+    val unmatched: Int,
+    val pending: Int,
+)
+
+@Dao
+interface LibraryFileDao {
+
+    @Upsert
+    suspend fun upsert(file: LibraryFileEntity)
+
+    @Upsert
+    suspend fun upsertAll(files: List<LibraryFileEntity>)
+
+    @Query("SELECT * FROM library_files WHERE sourceId = :sourceId AND itemId = :itemId")
+    suspend fun get(sourceId: String, itemId: String): LibraryFileEntity?
+
+    @Query("SELECT * FROM library_files WHERE sourceId = :sourceId ORDER BY folderPath ASC, fileName ASC")
+    suspend fun listBySource(sourceId: String): List<LibraryFileEntity>
+
+    @Query("SELECT * FROM library_files WHERE sourceId = :sourceId AND folderPath = :folderPath ORDER BY fileName ASC")
+    suspend fun listByFolder(sourceId: String, folderPath: String): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey = :titleKey AND missingSince IS NULL " +
+            "ORDER BY season ASC, episode ASC, height DESC, sizeBytes DESC",
+    )
+    suspend fun listActiveByTitleKey(titleKey: String): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey = :titleKey AND missingSince IS NULL " +
+            "ORDER BY season ASC, episode ASC, height DESC, sizeBytes DESC",
+    )
+    fun observeActiveByTitleKey(titleKey: String): Flow<List<LibraryFileEntity>>
+
+    @Query("SELECT * FROM library_files WHERE missingSince IS NULL ORDER BY firstSeenAt DESC")
+    fun observeAllActive(): Flow<List<LibraryFileEntity>>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "ORDER BY firstSeenAt DESC",
+    )
+    fun observeOtherVideos(): Flow<List<LibraryFileEntity>>
+
+    @Query(
+        "SELECT * FROM library_files WHERE matchState = :matchState AND missingSince IS NULL " +
+            "ORDER BY firstSeenAt ASC",
+    )
+    suspend fun listActiveByMatchState(matchState: String): List<LibraryFileEntity>
+
+    @Query("SELECT COUNT(*) FROM library_files WHERE matchState = 'PENDING' AND missingSince IS NULL")
+    fun observePendingCount(): Flow<Int>
+
+    @Query(
+        "SELECT * FROM library_files WHERE missingSince IS NULL AND " +
+            "(matchState = 'UNMATCHED' OR (matchState = 'OTHER' AND NOT (locked = 1 AND matchSource = 'USER'))) " +
+            "ORDER BY firstSeenAt DESC",
+    )
+    fun observeUnmatchedForSettings(): Flow<List<LibraryFileEntity>>
+
+    @Query(
+        "SELECT * FROM library_files WHERE sourceId = :sourceId AND titleKey = :titleKey " +
+            "AND locked = 0 AND missingSince IS NULL ORDER BY fileName ASC",
+    )
+    suspend fun listSameSourceUnlockedByTitleKey(sourceId: String, titleKey: String): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT COUNT(*) AS total, " +
+            "COALESCE(SUM(CASE WHEN matchState = 'MATCHED' THEN 1 ELSE 0 END), 0) AS matched, " +
+            "COALESCE(SUM(CASE WHEN matchState = 'UNMATCHED' OR (matchState = 'OTHER' AND NOT (locked = 1 AND matchSource = 'USER')) THEN 1 ELSE 0 END), 0) AS unmatched, " +
+            "COALESCE(SUM(CASE WHEN matchState = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending " +
+            "FROM library_files WHERE missingSince IS NULL",
+    )
+    fun observeStats(): Flow<LibraryFileStats>
+
+    @Query(
+        "UPDATE library_files SET missingSince = :missingSince " +
+            "WHERE sourceId = :sourceId AND itemId = :itemId AND missingSince IS NULL",
+    )
+    suspend fun markMissing(sourceId: String, itemId: String, missingSince: Long)
+
+    @Query(
+        "UPDATE library_files SET missingSince = NULL, lastSeenAt = :lastSeenAt " +
+            "WHERE sourceId = :sourceId AND itemId = :itemId",
+    )
+    suspend fun clearMissing(sourceId: String, itemId: String, lastSeenAt: Long)
+
+    @Query("DELETE FROM library_files WHERE missingSince IS NOT NULL AND missingSince < :cutoffMs")
+    suspend fun deleteMissingOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM library_files WHERE sourceId = :sourceId")
+    suspend fun deleteBySource(sourceId: String): Int
+}
+
+@Dao
+interface TitleDao {
+
+    @Upsert
+    suspend fun upsert(title: TitleEntity)
+
+    @Upsert
+    suspend fun upsertAll(titles: List<TitleEntity>)
+
+    @Query("SELECT * FROM titles WHERE titleKey = :titleKey")
+    suspend fun get(titleKey: String): TitleEntity?
+
+    @Query("SELECT * FROM titles WHERE titleKey = :titleKey")
+    fun observe(titleKey: String): Flow<TitleEntity?>
+
+    @Query(
+        "SELECT t.* FROM titles t " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "ORDER BY t.lastAddedAt DESC",
+    )
+    fun observeAllActive(): Flow<List<TitleEntity>>
+
+    @Query(
+        "SELECT t.* FROM titles t " +
+            "WHERE t.kind = :kind AND " +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "ORDER BY t.lastAddedAt DESC",
+    )
+    fun observeActiveByKind(kind: String): Flow<List<TitleEntity>>
+
+    @Query(
+        "SELECT t.* FROM titles t " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "ORDER BY t.lastAddedAt DESC LIMIT :limit",
+    )
+    fun observeRecentActive(limit: Int): Flow<List<TitleEntity>>
+
+    @Query(
+        "SELECT t.* FROM titles t " +
+            "INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
+            "WHERE p.favoriteAt IS NOT NULL AND " +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "ORDER BY p.favoriteAt DESC LIMIT :limit",
+    )
+    fun observeFavoritesActive(limit: Int): Flow<List<TitleEntity>>
+
+    @Upsert
+    suspend fun upsertSeasons(seasons: List<TitleSeasonEntity>)
+
+    @Query("SELECT * FROM title_seasons WHERE titleKey = :titleKey ORDER BY season ASC")
+    fun observeSeasons(titleKey: String): Flow<List<TitleSeasonEntity>>
+
+    @Query("SELECT * FROM title_seasons WHERE titleKey = :titleKey ORDER BY season ASC")
+    suspend fun listSeasons(titleKey: String): List<TitleSeasonEntity>
+
+    @Upsert
+    suspend fun upsertEpisodes(episodes: List<TitleEpisodeEntity>)
+
+    @Query("SELECT * FROM title_episodes WHERE titleKey = :titleKey ORDER BY season ASC, episode ASC")
+    fun observeEpisodes(titleKey: String): Flow<List<TitleEpisodeEntity>>
+
+    @Query("SELECT * FROM title_episodes WHERE titleKey = :titleKey AND season = :season ORDER BY episode ASC")
+    fun observeSeasonEpisodes(titleKey: String, season: Int): Flow<List<TitleEpisodeEntity>>
+
+    @Query("SELECT * FROM title_episodes WHERE titleKey = :titleKey ORDER BY season ASC, episode ASC")
+    suspend fun listEpisodes(titleKey: String): List<TitleEpisodeEntity>
+
+    @Query("DELETE FROM title_people WHERE titleKey = :titleKey")
+    suspend fun deletePeopleForTitle(titleKey: String)
+
+    @Upsert
+    suspend fun upsertPeople(people: List<TitlePersonEntity>)
+
+    @Transaction
+    suspend fun replacePeople(titleKey: String, people: List<TitlePersonEntity>) {
+        deletePeopleForTitle(titleKey)
+        if (people.isNotEmpty()) {
+            upsertPeople(people)
+        }
+    }
+
+    @Query("SELECT * FROM title_people WHERE titleKey = :titleKey ORDER BY ord ASC")
+    fun observePeople(titleKey: String): Flow<List<TitlePersonEntity>>
+
+    @Query("SELECT * FROM title_people WHERE titleKey = :titleKey ORDER BY ord ASC")
+    suspend fun listPeople(titleKey: String): List<TitlePersonEntity>
+
+    @Query(
+        "DELETE FROM titles WHERE fetchedAt < :cutoffMs AND lastAddedAt < :cutoffMs " +
+            "AND NOT EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = titles.titleKey)",
+    )
+    suspend fun deleteOrphanTitleRowsOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM title_seasons WHERE NOT EXISTS (SELECT 1 FROM titles t WHERE t.titleKey = title_seasons.titleKey)")
+    suspend fun deleteOrphanSeasons()
+
+    @Query("DELETE FROM title_episodes WHERE NOT EXISTS (SELECT 1 FROM titles t WHERE t.titleKey = title_episodes.titleKey)")
+    suspend fun deleteOrphanEpisodes()
+
+    @Query("DELETE FROM title_people WHERE NOT EXISTS (SELECT 1 FROM titles t WHERE t.titleKey = title_people.titleKey)")
+    suspend fun deleteOrphanPeople()
+
+    /**
+     * Purges cached `titles` rows that have had no file references and are older than [cutoffMs],
+     * along with their seasons, episodes, and people rows. Never touches `title_prefs`.
+     */
+    @Transaction
+    suspend fun deleteOrphanTitlesOlderThan(cutoffMs: Long): Int {
+        val deleted = deleteOrphanTitleRowsOlderThan(cutoffMs)
+        if (deleted > 0) {
+            deleteOrphanSeasons()
+            deleteOrphanEpisodes()
+            deleteOrphanPeople()
+        }
+        return deleted
+    }
+}
+
+@Dao
+interface TitlePrefsDao {
+
+    @Query("SELECT * FROM title_prefs WHERE titleKey = :titleKey")
+    suspend fun get(titleKey: String): TitlePrefsEntity?
+
+    @Query("SELECT * FROM title_prefs WHERE titleKey = :titleKey")
+    fun observe(titleKey: String): Flow<TitlePrefsEntity?>
+
+    @Query("SELECT * FROM title_prefs")
+    fun observeAll(): Flow<List<TitlePrefsEntity>>
+
+    @Upsert
+    suspend fun upsert(prefs: TitlePrefsEntity)
+
+    @Query("DELETE FROM title_prefs WHERE titleKey = :titleKey")
+    suspend fun delete(titleKey: String)
+
+    /**
+     * Merges [oldKey] preferences into [newKey] when a file's `titleKey` changes (e.g.
+     * unmatched -> matched, or user Fix Match):
+     * - `favoriteAt`: favorited if either key was favorited (takes newer timestamp when both are set).
+     * - `preferredFile` / `preferredSourceId`: keeps [newKey]'s existing choice if present.
+     * - `upNextDismissedAt`: keeps the newer dismissal timestamp when set.
+     */
+    @Transaction
+    suspend fun mergeOnTitleKeyChange(oldKey: String, newKey: String) {
+        if (oldKey == newKey) return
+        val old = get(oldKey) ?: return
+        val current = get(newKey)
+        val mergedFavorite = maxOfNotNull(current?.favoriteAt, old.favoriteAt)
+        val mergedPreferredFile = current?.preferredFile ?: old.preferredFile
+        val mergedPreferredSource = current?.preferredSourceId ?: old.preferredSourceId
+        val mergedDismissed = maxOfNotNull(current?.upNextDismissedAt, old.upNextDismissedAt)
+        upsert(
+            TitlePrefsEntity(
+                titleKey = newKey,
+                favoriteAt = mergedFavorite,
+                preferredFile = mergedPreferredFile,
+                preferredSourceId = mergedPreferredSource,
+                upNextDismissedAt = mergedDismissed,
+            ),
+        )
+        delete(oldKey)
+    }
+
+    private fun maxOfNotNull(a: Long?, b: Long?): Long? = when {
+        a != null && b != null -> maxOf(a, b)
+        a != null -> a
+        else -> b
+    }
+}
+
+@Dao
+interface HomeRowDao {
+
+    @Query("SELECT * FROM home_rows ORDER BY position ASC")
+    fun observeAll(): Flow<List<HomeRowEntity>>
+
+    @Query("SELECT * FROM home_rows ORDER BY position ASC")
+    suspend fun listAll(): List<HomeRowEntity>
+
+    @Upsert
+    suspend fun upsert(row: HomeRowEntity)
+
+    @Upsert
+    suspend fun upsertAll(rows: List<HomeRowEntity>)
+
+    @Query("DELETE FROM home_rows WHERE rowId = :rowId")
+    suspend fun delete(rowId: String)
+
+    @Query("DELETE FROM home_rows WHERE SUBSTR(rowId, 1, LENGTH(:prefix)) = :prefix")
+    suspend fun deleteByPrefix(prefix: String): Int
+
+    @Query("DELETE FROM home_rows")
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun replaceAll(rows: List<HomeRowEntity>) {
+        deleteAll()
+        if (rows.isNotEmpty()) {
+            upsertAll(rows)
+        }
+    }
+}
+
+/**
+ * WallDatabase migration from v3 to v4: adds the 7 merged-library and home-row tables
+ * (`library_files`, `titles`, `title_seasons`, `title_episodes`, `title_people`,
+ * `title_prefs`, `home_rows`) and their indices. Never alters existing `watch_progress`
+ * or plugin tables.
+ */
+val WALL_DATABASE_MIGRATION_3_4: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `library_files` (
+                `sourceId` TEXT NOT NULL,
+                `itemId` TEXT NOT NULL,
+                `folderPath` TEXT NOT NULL,
+                `fileName` TEXT NOT NULL,
+                `sizeBytes` INTEGER NOT NULL,
+                `modifiedAt` INTEGER NOT NULL,
+                `etag` TEXT,
+                `durationMs` INTEGER,
+                `height` INTEGER,
+                `hdr` TEXT,
+                `codec` TEXT,
+                `parsedTitle` TEXT NOT NULL,
+                `parsedAltTitle` TEXT,
+                `parsedYear` INTEGER,
+                `guessKind` TEXT NOT NULL,
+                `edition` TEXT,
+                `part` INTEGER,
+                `titleKey` TEXT,
+                `season` INTEGER,
+                `episode` INTEGER,
+                `episodeEnd` INTEGER,
+                `matchState` TEXT NOT NULL,
+                `matchSource` TEXT NOT NULL,
+                `confidence` REAL NOT NULL,
+                `locked` INTEGER NOT NULL,
+                `firstSeenAt` INTEGER NOT NULL,
+                `lastSeenAt` INTEGER NOT NULL,
+                `missingSince` INTEGER,
+                PRIMARY KEY(`sourceId`, `itemId`)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_library_files_titleKey` ON `library_files` (`titleKey`)")
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_library_files_sourceId_folderPath` ON `library_files` (`sourceId`, `folderPath`)",
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_library_files_matchState` ON `library_files` (`matchState`)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `titles` (
+                `titleKey` TEXT NOT NULL,
+                `kind` TEXT NOT NULL,
+                `tmdbId` TEXT,
+                `imdbId` TEXT,
+                `title` TEXT NOT NULL,
+                `originalTitle` TEXT,
+                `year` INTEGER,
+                `overview` TEXT,
+                `rating` REAL,
+                `voteCount` INTEGER,
+                `runtimeMin` INTEGER,
+                `genres` TEXT NOT NULL,
+                `posterUrl` TEXT,
+                `backdropUrl` TEXT,
+                `status` TEXT,
+                `seasonCount` INTEGER,
+                `language` TEXT NOT NULL,
+                `provider` TEXT NOT NULL,
+                `fetchedAt` INTEGER NOT NULL,
+                `addedAt` INTEGER NOT NULL,
+                `lastAddedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`titleKey`)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_titles_kind` ON `titles` (`kind`)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `title_seasons` (
+                `titleKey` TEXT NOT NULL,
+                `season` INTEGER NOT NULL,
+                `name` TEXT,
+                `posterUrl` TEXT,
+                `episodeCount` INTEGER,
+                PRIMARY KEY(`titleKey`, `season`)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `title_episodes` (
+                `titleKey` TEXT NOT NULL,
+                `season` INTEGER NOT NULL,
+                `episode` INTEGER NOT NULL,
+                `name` TEXT,
+                `overview` TEXT,
+                `stillUrl` TEXT,
+                `airDate` TEXT,
+                `runtimeMin` INTEGER,
+                PRIMARY KEY(`titleKey`, `season`, `episode`)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `title_people` (
+                `titleKey` TEXT NOT NULL,
+                `ord` INTEGER NOT NULL,
+                `name` TEXT NOT NULL,
+                `role` TEXT,
+                `job` TEXT,
+                `profileUrl` TEXT,
+                `personId` TEXT,
+                PRIMARY KEY(`titleKey`, `ord`)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `title_prefs` (
+                `titleKey` TEXT NOT NULL,
+                `favoriteAt` INTEGER,
+                `preferredFile` TEXT,
+                `preferredSourceId` TEXT,
+                `upNextDismissedAt` INTEGER,
+                PRIMARY KEY(`titleKey`)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `home_rows` (
+                `rowId` TEXT NOT NULL,
+                `position` INTEGER NOT NULL,
+                `enabled` INTEGER NOT NULL,
+                PRIMARY KEY(`rowId`)
+            )
+            """.trimIndent(),
+        )
+    }
+}
