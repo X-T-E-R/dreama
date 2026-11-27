@@ -1103,7 +1103,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
 
     float kg = ctx->depthGlobal;
     float kl = ctx->depthLocal;
-    float conv = ctx->convergence;
+    float userConv = loadAtomicFloat(&ctx->userConvergenceBits, memory_order_relaxed);
+    float convOverride = loadAtomicFloat(&ctx->convergenceOverrideBits, memory_order_relaxed);
+    int autoConvOn = (convOverride < 0.0f)
+            && (atomic_load_explicit(&ctx->depthAutoConvEnabled, memory_order_relaxed) != 0);
+    float fixedConv = (convOverride >= 0.0f) ? convOverride : userConv;
     int gammaPct = atomic_load_explicit(&ctx->depthGammaPct, memory_order_relaxed);
     if (gammaPct < DEPTH_GAMMA_MIN_PCT) gammaPct = DEPTH_GAMMA_MIN_PCT;
     if (gammaPct > DEPTH_GAMMA_MAX_PCT) gammaPct = DEPTH_GAMMA_MAX_PCT;
@@ -1122,15 +1126,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
     uint32_t resetSeq = atomic_load_explicit(&ctx->depthAlignResetSeq, memory_order_acquire);
     uint32_t seekSeq = atomic_load_explicit(&ctx->depthSeekSeq, memory_order_acquire);
-    if (newVidSeq != ctx->depthLogoNewVideoSeen
+    int seqReset = (newVidSeq != ctx->depthLogoNewVideoSeen
             || resetSeq != ctx->depthLogoAlignResetSeen
-            || seekSeq != ctx->depthLogoSeekSeen) {
+            || seekSeq != ctx->depthLogoSeekSeen);
+    if (seqReset) {
         ctx->depthLogoNewVideoSeen = newVidSeq;
         ctx->depthLogoAlignResetSeen = resetSeq;
         ctx->depthLogoSeekSeen = seekSeq;
         depthLogoReset(&ctx->depthLogo);
         ctx->depthLogoNs = startNs;
     }
+    int convSnap = ((resets & DEPTH_RESET_RANGE) != 0 || seqReset) ? 1 : 0;
     if (logoEnabled && cropChanged && ctx->depthLogo.seeded) {
         depthLogoRemapCrop(&ctx->depthLogo, ctx->depthScratch, prevCrop, crop);
     }
@@ -1166,6 +1172,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         ctx->rangeNs = startNs;
         const float rangeLo = ctx->depthRange.lo;
         const float rangeScale = depthRangeScale(&ctx->depthRange);
+
+        // Subject-anchored auto-convergence: map the stride-4 stats grid through
+        // the exact same normalise + compressive curve as the picture (top-down
+        // active-picture coordinates) and take the Gaussian-weighted 85th pct.
+        for (int i = 0; i < subCount; i++) {
+            float nv = (depthRead(ctx->depthSubTau[i], lo) - rangeLo) * rangeScale;
+            if (nv < 0.0f) nv = 0.0f;
+            if (nv > 1.0f) nv = 1.0f;
+            ctx->depthSubNorm[i] = depthApplyGamma(nv, gamma);
+        }
+        float subjectPct = depthAutoConvSubjectPct(ctx->depthSubNorm, sw, sh);
+        float subjectBase = depthAutoConvBaseTarget(subjectPct);
+        float mapTargetConv = depthAutoConvApplyBias(subjectBase, userConv);
+        float remapConv = autoConvOn ? mapTargetConv : fixedConv;
         int64_t tStats1 = nowNs();
 
         // 2) GPU Pass 1: upload raw R32F output and run MRT EMA + Y-flip + normalise + gamma
@@ -1232,7 +1252,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, ctx->gpuBlurTex[1]);
                 glUniform1f(ctx->gpuRemapOnlyOnUniform, remapping ? 1.0f : 0.0f);
-                glUniform1f(ctx->gpuRemapOnlyConvUniform, conv);
+                glUniform1f(ctx->gpuRemapOnlyConvUniform, remapConv);
                 glUniform1f(ctx->gpuRemapOnlyKgUniform, kg);
                 glUniform1f(ctx->gpuRemapOnlyKlUniform, kl);
                 glUniform1f(ctx->gpuRemapOnlyConeOnUniform, coneOn ? 1.0f : 0.0f);
@@ -1277,7 +1297,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         glActiveTexture(GL_TEXTURE4);
         glBindTexture(GL_TEXTURE_2D, ctx->gpuLogoFlatTex);
         glUniform1f(ctx->gpuRemapOnUniform, remapping ? 1.0f : 0.0f);
-        glUniform1f(ctx->gpuRemapConvUniform, conv);
+        glUniform1f(ctx->gpuRemapConvUniform, remapConv);
         glUniform1f(ctx->gpuRemapKgUniform, kg);
         glUniform1f(ctx->gpuRemapKlUniform, kl);
         glUniform1f(ctx->gpuRemapConeOnUniform, coneOn ? 1.0f : 0.0f);
@@ -1287,6 +1307,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         int64_t tRemap1 = nowNs();
 
+        uint64_t mapSeq = ++ctx->depthStageMapSeq;
         if (isAligned) {
             if (ctx->alignDepthFences[alignSlot] != NULL) {
                 glDeleteSync(ctx->alignDepthFences[alignSlot]);
@@ -1296,6 +1317,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             ctx->alignDepthFences[alignSlot] = fence;
             ctx->alignDepthCrop[alignSlot] = crop;
             ctx->alignDepthIsCut[alignSlot] = (ctx->pairCutFlags[pair] & DEPTH_CUT_JUMP) != 0;
+            ctx->alignDepthConv[alignSlot] = subjectBase;
+            ctx->alignDepthConvSnap[alignSlot] = convSnap;
+            ctx->alignDepthMapSeq[alignSlot] = mapSeq;
             atomic_store_explicit(&ctx->alignDepthSeq[alignSlot], alignSeq, memory_order_release);
         }
         else {
@@ -1306,15 +1330,23 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             glFlush();
             ctx->depthFences[writeIndex] = fence;
             ctx->depthSlotCrop[writeIndex] = crop;
+            ctx->depthSlotConv[writeIndex] = subjectBase;
+            ctx->depthSlotConvSnap[writeIndex] = convSnap;
+            ctx->depthSlotMapSeq[writeIndex] = mapSeq;
             atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
         }
         atomic_store_explicit(&ctx->depthLastPair, pair, memory_order_relaxed);
         atomic_fetch_add_explicit(&ctx->depthMapsStaged, 1, memory_order_relaxed);
         int64_t tUpload1 = nowNs();
 
-        // Overlay foreground histogram at full w x h sampling density (no 1/16 subsampling)
+        // Overlay foreground histogram at full w x h sampling density, using the
+        // render thread's single published per-frame convergence value.
+        float overlayConv = atomic_load_explicit(&ctx->activeConvergencePublished,
+                                                 memory_order_acquire)
+                ? loadAtomicFloat(&ctx->activeConvergenceBits, memory_order_acquire)
+                : remapConv;
         updateOverlayForegroundPhiRaw(ctx, ctx->modelOutput[pair], w, h, crop,
-                                      lo, rangeLo, rangeScale, gamma, conv);
+                                      lo, rangeLo, rangeScale, gamma, overlayConv);
         int64_t endNs = nowNs();
 
         if (!isAligned) {
@@ -1349,6 +1381,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     ctx->rangeNs = startNs;
     const float rangeLo = ctx->depthRange.lo;
     const float scale = depthRangeScale(&ctx->depthRange);
+
+    int sw = 0, sh = 0;
+    depthSubsampleRaw(raw, w, h, DEPTH_STATS_STRIDE, ctx->depthSubRaw, &sw, &sh);
+    int subCount = sw * sh;
+    for (int i = 0; i < subCount; i++) {
+        float nv = (depthRead(ctx->depthSubRaw[i], lo) - rangeLo) * scale;
+        if (nv < 0.0f) nv = 0.0f;
+        if (nv > 1.0f) nv = 1.0f;
+        ctx->depthSubNorm[i] = depthApplyGamma(nv, gamma);
+    }
+    float subjectPct = depthAutoConvSubjectPct(ctx->depthSubNorm, sw, sh);
+    float subjectBase = depthAutoConvBaseTarget(subjectPct);
+    float mapTargetConv = depthAutoConvApplyBias(subjectBase, userConv);
+    float remapConv = autoConvOn ? mapTargetConv : fixedConv;
     int64_t tStats1 = nowNs();
 
     for (int y = 0; y < h; y++) {
@@ -1385,7 +1431,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         const float* coneSrc = ctx->depthNorm;
         if (remapping) {
             for (int i = 0; i < w * h; i++) {
-                float v = conv + kg * (ctx->depthLow[i] - conv)
+                float v = remapConv + kg * (ctx->depthLow[i] - remapConv)
                         + kl * (ctx->depthNorm[i] - ctx->depthLow[i]);
                 if (v < 0.0f) v = 0.0f;
                 if (v > 1.0f) v = 1.0f;
@@ -1424,7 +1470,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         const float* flatSrc = ctx->depthNorm;
         if (remapping) {
             for (int i = 0; i < w * h; i++) {
-                float v = conv + kg * (ctx->depthLow[i] - conv)
+                float v = remapConv + kg * (ctx->depthLow[i] - remapConv)
                         + kl * (ctx->depthNorm[i] - ctx->depthLow[i]);
                 if (v < 0.0f) v = 0.0f;
                 if (v > 1.0f) v = 1.0f;
@@ -1458,8 +1504,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             const float* low = ctx->depthLow + (size_t)y * w;
             unsigned char* dst = ctx->depthUploadBuf + (size_t)y * w * 4;
             for (int x = 0; x < w; x++) {
-                float v = remapping ? conv + kg * (low[x] - conv) + kl * (norm[x] - low[x])
-                                    : norm[x];
+                float v = remapping
+                        ? remapConv + kg * (low[x] - remapConv) + kl * (norm[x] - low[x])
+                        : norm[x];
                 if (v < 0.0f) v = 0.0f;
                 if (v > 1.0f) v = 1.0f;
 
@@ -1477,6 +1524,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
                   isAligned ? ctx->alignDepthTex[alignSlot] : ctx->depthTextures[writeIndex]);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, ctx->depthUploadBuf);
 
+    uint64_t mapSeq = ++ctx->depthStageMapSeq;
     if (isAligned) {
         if (ctx->alignDepthFences[alignSlot] != NULL) {
             glDeleteSync(ctx->alignDepthFences[alignSlot]);
@@ -1486,6 +1534,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         ctx->alignDepthFences[alignSlot] = fence;
         ctx->alignDepthCrop[alignSlot] = crop;
         ctx->alignDepthIsCut[alignSlot] = (ctx->pairCutFlags[pair] & DEPTH_CUT_JUMP) != 0;
+        ctx->alignDepthConv[alignSlot] = subjectBase;
+        ctx->alignDepthConvSnap[alignSlot] = convSnap;
+        ctx->alignDepthMapSeq[alignSlot] = mapSeq;
         atomic_store_explicit(&ctx->alignDepthSeq[alignSlot], alignSeq, memory_order_release);
     }
     else {
@@ -1504,9 +1555,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         glFlush();
         ctx->depthFences[writeIndex] = fence;
         ctx->depthSlotCrop[writeIndex] = crop;
+        ctx->depthSlotConv[writeIndex] = subjectBase;
+        ctx->depthSlotConvSnap[writeIndex] = convSnap;
+        ctx->depthSlotMapSeq[writeIndex] = mapSeq;
 
-        // Index, crop rect and fence go out together under one release store, so the
-        // frame loop can never see the new index without the fence and crop that belong to it
+        // Index, crop rect, convergence target and fence go out together under one
+        // release store, so the frame loop never sees the new index without its metadata.
         atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
     }
     atomic_store_explicit(&ctx->depthLastPair, pair, memory_order_relaxed);
@@ -1514,7 +1568,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     atomic_fetch_add_explicit(&ctx->depthMapsStaged, 1, memory_order_relaxed);
     int64_t tUpload1 = nowNs();
 
-    updateOverlayForegroundPhi(ctx, ctx->depthNorm, w, h, crop, conv);
+    float overlayConv = atomic_load_explicit(&ctx->activeConvergencePublished,
+                                             memory_order_acquire)
+            ? loadAtomicFloat(&ctx->activeConvergenceBits, memory_order_acquire)
+            : remapConv;
+    updateOverlayForegroundPhi(ctx, ctx->depthNorm, w, h, crop, overlayConv);
     int64_t endNs = nowNs();
 
     // Always the next slot in the rotation, never a function of where the

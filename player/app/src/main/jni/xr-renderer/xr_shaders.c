@@ -60,6 +60,7 @@ const char* const FRAGMENT_SRC =
     // falls to nothing, in frame uv. 0 is no band.
     "uniform float u_edgeFade;\n"
     "uniform float u_depthCubic;\n"
+    "uniform float u_warpCubic;\n"
     "uniform float u_sourceFormat;\n"
     // Active picture rectangle (x0, y0, w, h) in plain quad UV space, and
     // whether u_depth is the raw cropped model map (1) or the full-frame
@@ -122,6 +123,37 @@ const char* const FRAGMENT_SRC =
     "    float a01 = texture(u_depth, vec2(hx.x, depthRow.y)).a;\n"
     "    float a11 = texture(u_depth, vec2(hx.y, depthRow.y)).a;\n"
     "    return mix(mix(a11, a01, sx.z), mix(a10, a00, sx.z), depthRow.z);\n"
+    "}\n"
+    // Horizontal 4-tap Catmull-Rom read along the warped scanline with per-channel
+    // anti-ringing clamp to the two nearest texels [min(c1, c2), max(c1, c2)].
+    // At integer shifts f == 0, w = (0, 1, 0, 0) so the texel is reproduced exactly.
+    // All four tap X coordinates are clamped to [cLo, cHi] so bars are never read.
+    "vec4 sampleWarpColor(vec2 uv, float cLo, float cHi) {\n"
+    "    if (u_warpCubic < 0.5) {\n"
+    "        return texture(u_texture, (u_texmatrix * vec4(uv, 0.0, 1.0)).xy);\n"
+    "    }\n"
+    "    float fw = max(u_frameWidth, 1.0);\n"
+    "    float invFw = 1.0 / fw;\n"
+    "    float fx = uv.x * fw - 0.5;\n"
+    "    float i0 = floor(fx);\n"
+    "    float f = fx - i0;\n"
+    "    float f2 = f * f;\n"
+    "    float f3 = f2 * f;\n"
+    "    float w0 = 0.5 * (-f + 2.0 * f2 - f3);\n"
+    "    float w1 = 0.5 * (2.0 - 5.0 * f2 + 3.0 * f3);\n"
+    "    float w2 = 0.5 * (f + 4.0 * f2 - 3.0 * f3);\n"
+    "    float w3 = 0.5 * (-f2 + f3);\n"
+    "    float x0 = clamp((i0 - 1.0 + 0.5) * invFw, cLo, cHi);\n"
+    "    float x1 = clamp((i0 + 0.5) * invFw, cLo, cHi);\n"
+    "    float x2 = clamp((i0 + 1.0 + 0.5) * invFw, cLo, cHi);\n"
+    "    float x3 = clamp((i0 + 2.0 + 0.5) * invFw, cLo, cHi);\n"
+    "    vec3 c0 = texture(u_texture, (u_texmatrix * vec4(x0, uv.y, 0.0, 1.0)).xy).rgb;\n"
+    "    vec3 c1 = texture(u_texture, (u_texmatrix * vec4(x1, uv.y, 0.0, 1.0)).xy).rgb;\n"
+    "    vec3 c2 = texture(u_texture, (u_texmatrix * vec4(x2, uv.y, 0.0, 1.0)).xy).rgb;\n"
+    "    vec3 c3 = texture(u_texture, (u_texmatrix * vec4(x3, uv.y, 0.0, 1.0)).xy).rgb;\n"
+    "    vec3 res = w0 * c0 + w1 * c1 + w2 * c2 + w3 * c3;\n"
+    "    res = clamp(res, min(c1, c2), max(c1, c2));\n"
+    "    return vec4(res, 1.0);\n"
     "}\n"
     "void main() {\n"
     "    vec2 cMin = u_crop.xy;\n"
@@ -233,7 +265,7 @@ const char* const FRAGMENT_SRC =
     "    float clampLo = u_srcInset >= 0.0 ? cMin.x + u_srcInset : u_srcInset;\n"
     "    float clampHi = u_srcInset >= 0.0 ? cMax.x - u_srcInset : 1.0 - u_srcInset;\n"
     "    tc.x = clamp(tc.x, clampLo, clampHi);\n"
-    "    fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "    fragColor = sampleWarpColor(tc, clampLo, clampHi);\n"
     // On the colour alone, after the shift, so where things sit in each eye
     // is the same graded or not
     "    if (u_gradeOn > 0.5) {\n"

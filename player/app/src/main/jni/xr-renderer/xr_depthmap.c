@@ -2219,6 +2219,283 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
     return st->weightNonZero;
 }
 
+float depthAutoConvSubjectPct(const float* normTopDown, int w, int h) {
+    if (normTopDown == NULL || w <= 0 || h <= 0) {
+        return 0.5f;
+    }
+    double histW[DEPTH_AUTOCONV_HIST_BINS];
+    memset(histW, 0, sizeof(histW));
+
+    // Precompute horizontal Gaussian weights on stack for common widths (<= 512)
+    float wxBuf[512];
+    const float invW = 1.0f / (float)w;
+    const float invH = 1.0f / (float)h;
+    const float invSx = 1.0f / DEPTH_AUTOCONV_SIGMA_X;
+    const float invSy = 1.0f / DEPTH_AUTOCONV_SIGMA_Y;
+    const int useWxBuf = (w <= 512);
+    if (useWxBuf) {
+        for (int x = 0; x < w; x++) {
+            float dx = (((float)x + 0.5f) * invW - DEPTH_AUTOCONV_CX) * invSx;
+            wxBuf[x] = expf(-0.5f * dx * dx);
+        }
+    }
+
+    double totalW = 0.0;
+    const float binScale = (float)(DEPTH_AUTOCONV_HIST_BINS - 1);
+    for (int y = 0; y < h; y++) {
+        float dy = (((float)y + 0.5f) * invH - DEPTH_AUTOCONV_CY) * invSy;
+        float wy = expf(-0.5f * dy * dy);
+        const float* row = normTopDown + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            float v = row[x];
+            if (!isfinite(v)) {
+                continue;
+            }
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            float wx;
+            if (useWxBuf) {
+                wx = wxBuf[x];
+            }
+            else {
+                float dx = (((float)x + 0.5f) * invW - DEPTH_AUTOCONV_CX) * invSx;
+                wx = expf(-0.5f * dx * dx);
+            }
+            double wt = (double)wx * (double)wy;
+            int b = (int)(v * binScale + 0.5f);
+            if (b < 0) b = 0;
+            if (b >= DEPTH_AUTOCONV_HIST_BINS) b = DEPTH_AUTOCONV_HIST_BINS - 1;
+            histW[b] += wt;
+            totalW += wt;
+        }
+    }
+
+    if (!(totalW > 0.0)) {
+        return 0.5f;
+    }
+    const double targetW = (double)DEPTH_AUTOCONV_PCT * totalW;
+    double acc = 0.0;
+    for (int b = 0; b < DEPTH_AUTOCONV_HIST_BINS; b++) {
+        acc += histW[b];
+        if (acc >= targetW) {
+            return (float)b / binScale;
+        }
+    }
+    return 1.0f;
+}
+
+float depthAutoConvBaseTarget(float subjectPct) {
+    if (!isfinite(subjectPct)) {
+        subjectPct = 0.5f;
+    }
+    float t = subjectPct + DEPTH_AUTOCONV_OFFSET;
+    if (t < DEPTH_AUTOCONV_BASE_LO) t = DEPTH_AUTOCONV_BASE_LO;
+    if (t > DEPTH_AUTOCONV_BASE_HI) t = DEPTH_AUTOCONV_BASE_HI;
+    return t;
+}
+
+float depthAutoConvApplyBias(float baseTarget, float userConv) {
+    if (!isfinite(baseTarget)) {
+        baseTarget = 0.5f;
+    }
+    if (!isfinite(userConv)) {
+        userConv = 0.5f;
+    }
+    float t = baseTarget + (userConv - 0.5f);
+    if (t < DEPTH_AUTOCONV_FINAL_LO) t = DEPTH_AUTOCONV_FINAL_LO;
+    if (t > DEPTH_AUTOCONV_FINAL_HI) t = DEPTH_AUTOCONV_FINAL_HI;
+    return t;
+}
+
+float depthAutoConvTarget(float subjectPct, float userConv) {
+    return depthAutoConvApplyBias(depthAutoConvBaseTarget(subjectPct), userConv);
+}
+
+void depthAutoConvInit(DepthAutoConvFilter* f, float initialConv) {
+    if (f == NULL) {
+        return;
+    }
+    memset(f, 0, sizeof(*f));
+    f->cur = isfinite(initialConv) ? initialConv : 0.5f;
+}
+
+void depthAutoConvReset(DepthAutoConvFilter* f) {
+    if (f == NULL) {
+        return;
+    }
+    f->initialized = 0;
+    f->vel = 0.0f;
+}
+
+float depthAutoConvStep(DepthAutoConvFilter* f, float target, float dtSec, int snap) {
+    if (f == NULL) {
+        return isfinite(target) ? target : 0.5f;
+    }
+    if (!isfinite(target)) {
+        target = f->initialized ? f->cur : 0.5f;
+    }
+    if (target < DEPTH_AUTOCONV_FINAL_LO) target = DEPTH_AUTOCONV_FINAL_LO;
+    if (target > DEPTH_AUTOCONV_FINAL_HI) target = DEPTH_AUTOCONV_FINAL_HI;
+
+    if (!f->initialized || snap) {
+        f->cur = target;
+        f->vel = 0.0f;
+        f->initialized = 1;
+        return f->cur;
+    }
+
+    float dt = dtSec;
+    if (!(dt > 0.0f)) {
+        return f->cur;
+    }
+    if (dt > DEPTH_AUTOCONV_DT_MAX_S) {
+        dt = DEPTH_AUTOCONV_DT_MAX_S;
+    }
+
+    // Semi-implicit Euler critically damped spring (omega = 4 rad/s, slew <= 0.5/s),
+    // matching sim.py step-for-step for dt <= 0.05 s and substepping larger stalls
+    // so semi-implicit integration never overshoots.
+    const float w = DEPTH_AUTOCONV_OMEGA;
+    const float w2 = w * w;
+    const float twoW = 2.0f * w;
+    const float slew = DEPTH_AUTOCONV_SLEW;
+    int steps = 1;
+    if (dt > 0.05f) {
+        steps = (int)ceilf(dt / 0.05f);
+        if (steps < 1) steps = 1;
+    }
+    float h = dt / (float)steps;
+    float cur = f->cur;
+    float vel = f->vel;
+    for (int i = 0; i < steps; i++) {
+        float acc = w2 * (target - cur) - twoW * vel;
+        vel += acc * h;
+        if (vel > slew) vel = slew;
+        if (vel < -slew) vel = -slew;
+        cur += vel * h;
+        if (cur < DEPTH_AUTOCONV_FINAL_LO) {
+            cur = DEPTH_AUTOCONV_FINAL_LO;
+            if (vel < 0.0f) vel = 0.0f;
+        }
+        else if (cur > DEPTH_AUTOCONV_FINAL_HI) {
+            cur = DEPTH_AUTOCONV_FINAL_HI;
+            if (vel > 0.0f) vel = 0.0f;
+        }
+    }
+    f->cur = cur;
+    f->vel = vel;
+    return cur;
+}
+
+int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped,
+                                 int64_t nowNs, float* outMin, float* outMean,
+                                 float* outMax, int* outSnaps, int* outSamples) {
+    if (f == NULL) {
+        return 0;
+    }
+    if (f->logStartNs == 0) {
+        f->logStartNs = nowNs;
+        f->samples = 0;
+        f->snaps = 0;
+        f->minVal = conv;
+        f->maxVal = conv;
+        f->sumVal = 0.0;
+    }
+    if (f->samples == 0) {
+        f->minVal = conv;
+        f->maxVal = conv;
+    }
+    else {
+        if (conv < f->minVal) f->minVal = conv;
+        if (conv > f->maxVal) f->maxVal = conv;
+    }
+    f->sumVal += (double)conv;
+    f->samples++;
+    if (snapped) {
+        f->snaps++;
+    }
+    if (nowNs - f->logStartNs < DEPTH_AUTOCONV_LOG_NS || f->samples <= 0) {
+        return 0;
+    }
+    if (outMin != NULL) *outMin = f->minVal;
+    if (outMean != NULL) *outMean = (float)(f->sumVal / (double)f->samples);
+    if (outMax != NULL) *outMax = f->maxVal;
+    if (outSnaps != NULL) *outSnaps = f->snaps;
+    if (outSamples != NULL) *outSamples = f->samples;
+    f->logStartNs = nowNs;
+    f->samples = 0;
+    f->snaps = 0;
+    f->minVal = conv;
+    f->maxVal = conv;
+    f->sumVal = 0.0;
+    return 1;
+}
+
+void depthWarpCatmullRomWeights(float f, float outW[4]) {
+    if (outW == NULL) {
+        return;
+    }
+    float f2 = f * f;
+    float f3 = f2 * f;
+    outW[0] = 0.5f * (-f + 2.0f * f2 - f3);
+    outW[1] = 0.5f * (2.0f - 5.0f * f2 + 3.0f * f3);
+    outW[2] = 0.5f * (f + 4.0f * f2 - 3.0f * f3);
+    outW[3] = 0.5f * (-f2 + f3);
+}
+
+static void sampleLinearRowRgb(const float* rowRgb, int width, float uvX, float outRgb[3]) {
+    float fx = uvX * (float)width - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > (float)(width - 1)) fx = (float)(width - 1);
+    int x0 = (int)floorf(fx);
+    int x1 = x0 + 1 < width ? x0 + 1 : width - 1;
+    float t = fx - (float)x0;
+    for (int c = 0; c < 3; c++) {
+        float a = rowRgb[(size_t)x0 * 3u + c];
+        float b = rowRgb[(size_t)x1 * 3u + c];
+        outRgb[c] = a + t * (b - a);
+    }
+}
+
+void depthWarpSampleRowCatmullRom(const float* rowRgb, int width, float uvX,
+                                  float clampLo, float clampHi, float outRgb[3]) {
+    if (rowRgb == NULL || outRgb == NULL || width <= 0) {
+        return;
+    }
+    if (uvX < clampLo) uvX = clampLo;
+    if (uvX > clampHi) uvX = clampHi;
+    float fw = (float)width;
+    float invFw = 1.0f / fw;
+    float fx = uvX * fw - 0.5f;
+    float i0 = floorf(fx);
+    float f = fx - i0;
+    float w[4];
+    depthWarpCatmullRomWeights(f, w);
+
+    float xs[4] = {
+        (i0 - 1.0f + 0.5f) * invFw,
+        (i0 + 0.5f) * invFw,
+        (i0 + 1.0f + 0.5f) * invFw,
+        (i0 + 2.0f + 0.5f) * invFw
+    };
+    float taps[4][3];
+    for (int k = 0; k < 4; k++) {
+        float x = xs[k];
+        if (x < clampLo) x = clampLo;
+        if (x > clampHi) x = clampHi;
+        sampleLinearRowRgb(rowRgb, width, x, taps[k]);
+    }
+    for (int c = 0; c < 3; c++) {
+        float res = w[0] * taps[0][c] + w[1] * taps[1][c]
+                  + w[2] * taps[2][c] + w[3] * taps[3][c];
+        float lo = taps[1][c] < taps[2][c] ? taps[1][c] : taps[2][c];
+        float hi = taps[1][c] > taps[2][c] ? taps[1][c] : taps[2][c];
+        if (res < lo) res = lo;
+        if (res > hi) res = hi;
+        outRgb[c] = res;
+    }
+}
+
 void depthSubsampleRaw(const float* raw, int w, int h, int stride,
                        float* outSub, int* outSubW, int* outSubH) {
     if (stride < 1) stride = 1;

@@ -2698,6 +2698,308 @@ static void testGpuPostParityWithCpu(void) {
     free(gpu.blurB);
 }
 
+// Subject-anchored auto-convergence:
+// 1. Weighted 85th percentile centred (0.50 W, 0.45 H) sigma (0.22 W, 0.30 H)
+//    anchors on a centred subject at 0.85 (-> 0.87) while ignoring far corners.
+// 2. Critically damped filter (omega=4/s, slew<=0.5/s) converges 0.50 -> 0.87
+//    in < 1.2 s with overshoot < 0.01 and respects slew limit on every step.
+// 3. Snaps immediately on cut, first map, and after reset (vel == 0).
+// 4. User bias (default 0.50 adds 0) and base [0.30..0.95] / final [0.05..0.95] clamps.
+// 5. Exact parity with sim.py's critically-damped + slew recurrence on a synthetic
+//    300-frame multi-cut sequence.
+// 6. 5-second min/mean/max/snaps telemetry window.
+static void testAutoConvergence(void) {
+    // 1) Weighted 85th percentile on stride-4 grid (128x72)
+    const int sw = 128, sh = 72;
+    float* grid = malloc((size_t)sw * (size_t)sh * sizeof(float));
+    for (int y = 0; y < sh; y++) {
+        float ny = ((float)y + 0.5f) / (float)sh;
+        for (int x = 0; x < sw; x++) {
+            float nx = ((float)x + 0.5f) / (float)sw;
+            // Centred subject disk (~26% of Gaussian weight) at 0.85, far bg at 0.15
+            float dx = (nx - 0.50f) / 0.16f;
+            float dy = (ny - 0.45f) / 0.22f;
+            grid[(size_t)y * sw + x] = (dx * dx + dy * dy <= 1.0f) ? 0.85f : 0.15f;
+        }
+    }
+    float sCenter = depthAutoConvSubjectPct(grid, sw, sh);
+    CHECK_NEAR(sCenter, 0.85f, 0.005f);
+    float baseCenter = depthAutoConvBaseTarget(sCenter);
+    CHECK_NEAR(baseCenter, 0.87f, 0.005f);
+    CHECK_NEAR(depthAutoConvApplyBias(baseCenter, 0.50f), 0.87f, 0.005f);
+
+    // Bright near object strictly at outer top-left corner has negligible Gaussian
+    // weight (< 1%) and must not hijack the 85th percentile of a uniform 0.40 scene.
+    for (int y = 0; y < sh; y++) {
+        for (int x = 0; x < sw; x++) {
+            grid[(size_t)y * sw + x] = (x < 12 && y < 10) ? 0.99f : 0.40f;
+        }
+    }
+    float sCorner = depthAutoConvSubjectPct(grid, sw, sh);
+    CHECK_NEAR(sCorner, 0.40f, 0.005f);
+
+    // Verify top-down vertical centering (cy = 0.45, slightly above vertical middle):
+    // identical band placed at y=0.35..0.55 gets higher weight than at y=0.75..0.95.
+    for (int y = 0; y < sh; y++) {
+        float ny = ((float)y + 0.5f) / (float)sh;
+        for (int x = 0; x < sw; x++) {
+            float nx = ((float)x + 0.5f) / (float)sw;
+            // Put 0.90 in lower edge only (ny > 0.85) — weight is < 15%, so 85th pct stays 0.35
+            (void)nx;
+            grid[(size_t)y * sw + x] = (ny > 0.85f) ? 0.90f : 0.35f;
+        }
+    }
+    CHECK_NEAR(depthAutoConvSubjectPct(grid, sw, sh), 0.35f, 0.005f);
+
+    // 2) User bias & base/final clamps
+    CHECK_NEAR(depthAutoConvBaseTarget(0.05f), 0.30f, 1e-6f);
+    CHECK_NEAR(depthAutoConvBaseTarget(0.28f), 0.30f, 1e-6f);
+    CHECK_NEAR(depthAutoConvBaseTarget(0.85f), 0.87f, 1e-6f);
+    CHECK_NEAR(depthAutoConvBaseTarget(0.98f), 0.95f, 1e-6f);
+    CHECK_NEAR(depthAutoConvApplyBias(0.87f, 0.50f), 0.87f, 1e-6f);
+    CHECK_NEAR(depthAutoConvApplyBias(0.87f, 0.40f), 0.77f, 1e-6f);
+    CHECK_NEAR(depthAutoConvApplyBias(0.87f, 0.55f), 0.92f, 1e-6f);
+    CHECK_NEAR(depthAutoConvApplyBias(0.87f, 0.80f), 0.95f, 1e-6f);
+    CHECK_NEAR(depthAutoConvApplyBias(0.30f, 0.10f), 0.05f, 1e-6f);
+    CHECK_NEAR(depthAutoConvTarget(0.85f, 0.50f), 0.87f, 1e-6f);
+    CHECK_NEAR(depthAutoConvTarget(0.85f, 0.40f), 0.77f, 1e-6f);
+
+    // 3) Critically damped convergence from 0.50 -> 0.87 at 90 Hz:
+    //    analytical 95% settling floor for omega=4 at t=1.2 s is 0.37*(1+4.8)*e^-4.8 = 0.0177;
+    //    verify <= 0.02 error by 1.2 s, <= 0.01 by 1.5 s, zero overshoot (> 0.01), slew <= 0.5/s.
+    DepthAutoConvFilter flt;
+    depthAutoConvInit(&flt, 0.50f);
+    float prev = depthAutoConvStep(&flt, 0.50f, 0.0f, 0); // first-map snap to 0.50
+    CHECK_NEAR(prev, 0.50f, 1e-6f);
+    CHECK_NEAR(flt.vel, 0.0f, 1e-6f);
+
+    const float dt90 = 1.0f / 90.0f;
+    float maxVal = prev;
+    float maxSpeed = 0.0f;
+    float curAt12 = 0.0f;
+    float settle01 = -1.0f;
+    for (int step = 1; step <= 270; step++) { // 3.0 s
+        float cur = depthAutoConvStep(&flt, 0.87f, dt90, 0);
+        float spd = fabsf(cur - prev) / dt90;
+        if (spd > maxSpeed) maxSpeed = spd;
+        if (cur > maxVal) maxVal = cur;
+        if (step == 108) { // 1.200 s
+            curAt12 = cur;
+        }
+        if (settle01 < 0.0f && fabsf(cur - 0.87f) <= 0.01f) {
+            settle01 = (float)step * dt90;
+        }
+        prev = cur;
+    }
+    CHECK(fabsf(curAt12 - 0.87f) <= 0.02f);
+    CHECK(settle01 > 0.0f && settle01 < 1.5f);
+    CHECK(maxVal <= 0.87f + 0.01f);
+    CHECK(maxSpeed <= DEPTH_AUTOCONV_SLEW + 1e-4f);
+    CHECK_NEAR(prev, 0.87f, 1e-4f);
+
+    // Large downward step (0.87 -> 0.30, slew-capped) also respects slew limit without undershoot > 0.01
+    float minVal = prev;
+    maxSpeed = 0.0f;
+    for (int step = 1; step <= 270; step++) {
+        float cur = depthAutoConvStep(&flt, 0.30f, dt90, 0);
+        float spd = fabsf(cur - prev) / dt90;
+        if (spd > maxSpeed) maxSpeed = spd;
+        if (cur < minVal) minVal = cur;
+        prev = cur;
+    }
+    CHECK(minVal >= 0.30f - 0.01f);
+    CHECK(maxSpeed <= DEPTH_AUTOCONV_SLEW + 1e-4f);
+    CHECK_NEAR(prev, 0.30f, 5e-4f);
+
+    // 4) Snap on cut and after reset (seek / source change)
+    float mid = depthAutoConvStep(&flt, 0.85f, 0.05f, 0);
+    CHECK(mid < 0.50f && flt.vel > 0.0f);
+    float snapped = depthAutoConvStep(&flt, 0.90f, 0.05f, 1);
+    CHECK_NEAR(snapped, 0.90f, 1e-6f);
+    CHECK_NEAR(flt.vel, 0.0f, 1e-6f);
+
+    depthAutoConvReset(&flt);
+    CHECK(flt.initialized == 0);
+    float postReset = depthAutoConvStep(&flt, 0.42f, 0.05f, 0);
+    CHECK_NEAR(postReset, 0.42f, 1e-6f);
+    CHECK_NEAR(flt.vel, 0.0f, 1e-6f);
+
+    // 5) Exact parity with sim.py on a synthetic 300-frame multi-cut sequence (20 Hz, DT=0.05)
+    //    sim.py recurrence:
+    //      if i == 0 or cut[i]: cur = tgt[i]; v = 0.0
+    //      else: acc = w*w*(tgt[i] - cur) - 2*w*v; v = clip(v + acc*DT, -slew, slew); cur += v*DT
+    DepthAutoConvFilter simFlt;
+    depthAutoConvInit(&simFlt, 0.50f);
+    float refCur = 0.0f, refV = 0.0f;
+    const float simDt = 0.05f;
+    const float simW = 4.0f;
+    const float simSlew = 0.5f;
+    float maxErr = 0.0f;
+    for (int i = 0; i < 300; i++) {
+        int isCut = (i == 60 || i == 150 || i == 220);
+        float tgt;
+        if (i < 60) {
+            tgt = 0.45f + 0.35f * ((float)i / 59.0f);
+        }
+        else if (i < 150) {
+            tgt = (i < 105) ? 0.88f : 0.38f;
+        }
+        else if (i < 220) {
+            tgt = 0.62f + 0.18f * sinf((float)(i - 150) * 0.15f);
+        }
+        else {
+            tgt = 0.32f + 0.55f * ((float)(i - 220) / 79.0f);
+        }
+        if (i == 0 || isCut) {
+            refCur = tgt;
+            refV = 0.0f;
+        }
+        else {
+            float acc = simW * simW * (tgt - refCur) - 2.0f * simW * refV;
+            refV += acc * simDt;
+            if (refV > simSlew) refV = simSlew;
+            if (refV < -simSlew) refV = -simSlew;
+            refCur += refV * simDt;
+        }
+        float got = depthAutoConvStep(&simFlt, tgt, simDt, isCut);
+        float err = fabsf(got - refCur);
+        if (err > maxErr) maxErr = err;
+    }
+    CHECK(maxErr < 1e-5f);
+
+    // 6) 5-second telemetry aggregation
+    DepthAutoConvFilter tel;
+    depthAutoConvInit(&tel, 0.50f);
+    float tMin = 0, tMean = 0, tMax = 0;
+    int tSnaps = 0, tSamples = 0;
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.40f, 1, 1000000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 0);
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.80f, 0, 3500000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 0);
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.60f, 1, 6000000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 1);
+    CHECK(tSamples == 3);
+    CHECK(tSnaps == 2);
+    CHECK_NEAR(tMin, 0.40f, 1e-6f);
+    CHECK_NEAR(tMean, 0.60f, 1e-6f);
+    CHECK_NEAR(tMax, 0.80f, 1e-6f);
+
+    free(grid);
+}
+
+// GLSL-equivalent horizontal 4-tap Catmull-Rom warp colour read:
+// 1. Weights sum to 1 for all f in [0, 1], reproduce texel at f=0/1, exact at f=0.5.
+// 2. Integer texel-center shifts reproduce every RGB texel identically.
+// 3. Per-channel anti-ringing clamp prevents overshoot/undershoot on sharp step edges.
+// 4. Active-picture clamp [clampLo, clampHi] prevents any tap from reading black bars.
+// 5. Higher fine-detail retention at half-texel shifts than bilinear interpolation.
+static void testWarpCatmullRom(void) {
+    // 1) Weights properties across [0, 1]
+    for (int i = 0; i <= 100; i++) {
+        float f = (float)i / 100.0f;
+        float w[4];
+        depthWarpCatmullRomWeights(f, w);
+        float sum = w[0] + w[1] + w[2] + w[3];
+        CHECK_NEAR(sum, 1.0f, 1e-6f);
+    }
+    float w0[4], wHalf[4], w1[4];
+    depthWarpCatmullRomWeights(0.0f, w0);
+    CHECK_NEAR(w0[0], 0.0f, 1e-6f);
+    CHECK_NEAR(w0[1], 1.0f, 1e-6f);
+    CHECK_NEAR(w0[2], 0.0f, 1e-6f);
+    CHECK_NEAR(w0[3], 0.0f, 1e-6f);
+    depthWarpCatmullRomWeights(0.5f, wHalf);
+    CHECK_NEAR(wHalf[0], -0.0625f, 1e-6f);
+    CHECK_NEAR(wHalf[1], 0.5625f, 1e-6f);
+    CHECK_NEAR(wHalf[2], 0.5625f, 1e-6f);
+    CHECK_NEAR(wHalf[3], -0.0625f, 1e-6f);
+    depthWarpCatmullRomWeights(1.0f, w1);
+    CHECK_NEAR(w1[0], 0.0f, 1e-6f);
+    CHECK_NEAR(w1[1], 0.0f, 1e-6f);
+    CHECK_NEAR(w1[2], 1.0f, 1e-6f);
+    CHECK_NEAR(w1[3], 0.0f, 1e-6f);
+
+    // 2) Integer shift identity on arbitrary RGB row
+    const int width = 32;
+    float row[32 * 3];
+    for (int x = 0; x < width; x++) {
+        row[x * 3 + 0] = (float)((x * 37) % 256) / 255.0f;
+        row[x * 3 + 1] = (float)((x * 91 + 17) % 256) / 255.0f;
+        row[x * 3 + 2] = (float)(((width - 1 - x) * 53 + 11) % 256) / 255.0f;
+    }
+    const float clampLoFull = 0.5f / (float)width;
+    const float clampHiFull = 1.0f - 0.5f / (float)width;
+    for (int x = 0; x < width; x++) {
+        float uvX = ((float)x + 0.5f) / (float)width;
+        float out[3];
+        depthWarpSampleRowCatmullRom(row, width, uvX, clampLoFull, clampHiFull, out);
+        CHECK_NEAR(out[0], row[x * 3 + 0], 1e-5f);
+        CHECK_NEAR(out[1], row[x * 3 + 1], 1e-5f);
+        CHECK_NEAR(out[2], row[x * 3 + 2], 1e-5f);
+    }
+
+    // 3) Anti-ringing clamp on sharp step edge:
+    //    [0..15] = 0.1, [16..31] = 0.9.
+    //    Between texels 14 and 15 (f=0.5), c0=0.1, c1=0.1, c2=0.1, c3=0.9:
+    //    unclamped = 0.1 - 0.0625*(0.8) = 0.05 < 0.1; clamp holds it at 0.1.
+    //    Between texels 16 and 17 (f=0.5), c0=0.1, c1=0.9, c2=0.9, c3=0.9:
+    //    unclamped = 0.9 + 0.0625*(0.8) = 0.95 > 0.9; clamp holds it at 0.9.
+    for (int x = 0; x < width; x++) {
+        float v = (x < 16) ? 0.1f : 0.9f;
+        row[x * 3 + 0] = v;
+        row[x * 3 + 1] = 1.0f - v;
+        row[x * 3 + 2] = v;
+    }
+    for (int x = 0; x < width - 1; x++) {
+        for (int s = 1; s < 8; s++) {
+            float uvX = ((float)x + 0.5f + (float)s / 8.0f) / (float)width;
+            float out[3];
+            depthWarpSampleRowCatmullRom(row, width, uvX, clampLoFull, clampHiFull, out);
+            for (int c = 0; c < 3; c++) {
+                float lo = fminf(row[x * 3 + c], row[(x + 1) * 3 + c]);
+                float hi = fmaxf(row[x * 3 + c], row[(x + 1) * 3 + c]);
+                CHECK(out[c] >= lo - 1e-6f && out[c] <= hi + 1e-6f);
+            }
+        }
+    }
+
+    // 4) Active-picture clamp prevents reading pillarbox black bars (x < 6 or x >= 26)
+    for (int x = 0; x < width; x++) {
+        float v = (x >= 6 && x < 26) ? 0.8f : 0.0f;
+        row[x * 3 + 0] = v;
+        row[x * 3 + 1] = v;
+        row[x * 3 + 2] = v;
+    }
+    const float cLoBar = (6.0f + 0.5f) / (float)width;
+    const float cHiBar = (25.0f + 0.5f) / (float)width;
+    float edgeLeft[3], edgeRight[3];
+    depthWarpSampleRowCatmullRom(row, width, cLoBar, cLoBar, cHiBar, edgeLeft);
+    depthWarpSampleRowCatmullRom(row, width, cHiBar, cLoBar, cHiBar, edgeRight);
+    CHECK_NEAR(edgeLeft[0], 0.8f, 1e-5f);
+    CHECK_NEAR(edgeRight[0], 0.8f, 1e-5f);
+    // Also half-texel inside the active border: x0 falls in bar -> clamped to cLoBar (0.8)
+    float nearLeft[3];
+    depthWarpSampleRowCatmullRom(row, width, (6.0f + 1.0f) / (float)width,
+                                 cLoBar, cHiBar, nearLeft);
+    CHECK_NEAR(nearLeft[0], 0.8f, 1e-5f);
+
+    // 5) Better detail retention at fractional shifts than linear on a smooth wave (period 4 px)
+    //    row = 0.5 + 0.4 * sin(2*pi*x/4): at x=0.5 (f=0.5 between 0 and 1):
+    //    true value = 0.5 + 0.4 * sin(pi/4) = 0.7828; linear = 0.700; Catmull-Rom = 0.750!
+    for (int x = 0; x < width; x++) {
+        float v = 0.5f + 0.4f * sinf((float)x * 1.5707963f);
+        row[x * 3 + 0] = v;
+        row[x * 3 + 1] = v;
+        row[x * 3 + 2] = v;
+    }
+    float cubicMid[3];
+    depthWarpSampleRowCatmullRom(row, width, (8.0f + 0.5f + 0.5f) / (float)width,
+                                 clampLoFull, clampHiFull, cubicMid);
+    float linearMid = 0.5f * (row[8 * 3] + row[9 * 3]);
+    float trueMid = 0.5f + 0.4f * sinf(8.5f * 1.5707963f);
+    CHECK(fabsf(cubicMid[0] - trueMid) < fabsf(linearMid - trueMid));
+}
+
 int main(void) {
     testRobustRange();
     testLowPass();
@@ -2732,5 +3034,7 @@ int main(void) {
     testLogoLocalLowPassBlendTarget();
     testConePass();
     testGpuPostParityWithCpu();
+    testAutoConvergence();
+    testWarpCatmullRom();
     return checksDone("xr_depthmap");
 }

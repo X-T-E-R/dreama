@@ -464,6 +464,67 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
 // 16x fewer samples, zero GPU readback stall).
 #define DEPTH_STATS_STRIDE 4
 
+// Subject-anchored auto-convergence: centre-weighted 85th percentile of
+// normalised+curved depth on the stride-4 stats grid in active-picture
+// coordinates, filtered per frame on the render thread with a critically damped
+// second-order filter (omega = 4 rad/s, slew <= 0.5 depth units/s), snapping on
+// range-resetting cuts, first map, seek, and source change.
+#define DEPTH_AUTOCONV_CX 0.50f
+#define DEPTH_AUTOCONV_CY 0.45f
+#define DEPTH_AUTOCONV_SIGMA_X 0.22f
+#define DEPTH_AUTOCONV_SIGMA_Y 0.30f
+#define DEPTH_AUTOCONV_PCT 0.85f
+#define DEPTH_AUTOCONV_OFFSET 0.02f
+#define DEPTH_AUTOCONV_BASE_LO 0.30f
+#define DEPTH_AUTOCONV_BASE_HI 0.95f
+#define DEPTH_AUTOCONV_FINAL_LO 0.05f
+#define DEPTH_AUTOCONV_FINAL_HI 0.95f
+#define DEPTH_AUTOCONV_OMEGA 4.0f
+#define DEPTH_AUTOCONV_SLEW 0.5f
+#define DEPTH_AUTOCONV_DT_MAX_S 0.25f
+#define DEPTH_AUTOCONV_HIST_BINS 1024
+#define DEPTH_AUTOCONV_LOG_NS 5000000000LL
+
+typedef struct {
+    float cur;
+    float vel;
+    int initialized;
+    // 5-second telemetry window (render thread only)
+    int64_t logStartNs;
+    int samples;
+    int snaps;
+    float minVal;
+    float maxVal;
+    double sumVal;
+} DepthAutoConvFilter;
+
+// Gaussian centre-weighted 85th percentile of a top-down [0..1] normalised+curved
+// depth grid in active-picture coordinates (cx=0.50, cy=0.45, sx=0.22, sy=0.30).
+float depthAutoConvSubjectPct(const float* normTopDown, int w, int h);
+// Clamped subject base target before user bias: clamp(subjectPct + 0.02, 0.30, 0.95).
+float depthAutoConvBaseTarget(float subjectPct);
+// Applies user convergence setting bias (userConv - 0.5, so default 0.5 adds 0)
+// and clamps final target to [0.05, 0.95].
+float depthAutoConvApplyBias(float baseTarget, float userConv);
+// Convenience composition: depthAutoConvApplyBias(depthAutoConvBaseTarget(s), userConv).
+float depthAutoConvTarget(float subjectPct, float userConv);
+
+void depthAutoConvInit(DepthAutoConvFilter* f, float initialConv);
+void depthAutoConvReset(DepthAutoConvFilter* f);
+// Advances the critically damped filter (omega=4/s, slew<=0.5/s) toward target.
+// Snaps directly to target (vel=0) when !initialized or snap != 0.
+float depthAutoConvStep(DepthAutoConvFilter* f, float target, float dtSec, int snap);
+// Accumulates 5 s min/mean/max/snaps telemetry; returns 1 when a window closes.
+int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped,
+                                 int64_t nowNs, float* outMin, float* outMean,
+                                 float* outMax, int* outSnaps, int* outSamples);
+
+// GLSL-equivalent C reference for FRAGMENT_SRC's horizontal 4-tap Catmull-Rom
+// colour read with per-channel anti-ringing clamp to [min(c1, c2), max(c1, c2)].
+void depthWarpCatmullRomWeights(float f, float outW[4]);
+void depthWarpSampleRowCatmullRom(const float* rowRgb, int width, float uvX,
+                                  float clampLo, float clampHi, float outRgb[3]);
+
 // Extracts every stride-th texel on both axes (centred at stride/2) from a w x h
 // raw top-down depth map into outSub (dimensions outSubW x outSubH).
 void depthSubsampleRaw(const float* raw, int w, int h, int stride,

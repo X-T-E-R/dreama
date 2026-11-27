@@ -76,6 +76,19 @@ static inline int64_t nowNs(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+static inline void storeAtomicFloat(atomic_uint* dst, float v, memory_order order) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    atomic_store_explicit(dst, bits, order);
+}
+
+static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) {
+    uint32_t bits = atomic_load_explicit(src, order);
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 #ifndef GL_FRAMEBUFFER_SRGB_EXT
 #define GL_FRAMEBUFFER_SRGB_EXT 0x8DB9
 #endif
@@ -412,6 +425,10 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_DEPTH_LOGO_MASK "debug.dreama.depth.logomask"
 // 1 enables the optional horizontal foreground cone pass (R=8, slope=0.08), 0 off (default).
 #define PROP_DEPTH_CONE "debug.dreama.depth.cone"
+// 1 enables subject-anchored auto-convergence (default), 0 uses fixed user convergence.
+#define PROP_DEPTH_AUTOCONV "debug.dreama.depth.autoconv"
+// 1 enables 4-tap horizontal Catmull-Rom + anti-ringing warp colour read (default), 0 bilinear.
+#define PROP_WARP_CUBIC "debug.dreama.warp.cubic"
 // Interval between stage-thread per-stage timing log lines (5 s)
 #define DEPTH_PROF_LOG_NS 5000000000LL
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
@@ -477,8 +494,9 @@ typedef struct XrCompositionLayerSettingsFB {
 #define RATE_LOG_WINDOWS 5
 
 // Pixels of the frame the shift fades to nothing over at each side edge, and
-// the most the property can ask for
-#define EDGE_FADE_PX 8
+// the most the property can ask for. Raised to 24 px with auto-convergence so
+// ~11 px/eye background shifts fade cleanly without smearing the side edge.
+#define EDGE_FADE_PX 24
 #define EDGE_FADE_MAX_PX 64
 // Texels each eye's rectangle comes in by on the side by side axis
 #define SEAM_INSET_TEXELS 1
@@ -591,9 +609,14 @@ typedef struct XrCtx {
     // One fence per slot, set right after the upload it guards and cleared by
     // whichever frame loop site first samples that slot
     GLsync depthFences[DEPTH_TEX_COUNT];
-    // Active picture crop rectangle that produced each depth slot, published
-    // alongside depthStagedIndex so upsample/offset/warp always match the slot.
+    // Active picture crop rectangle and subject-anchored convergence target
+    // that produced each depth slot, published alongside depthStagedIndex so
+    // upsample/offset/warp/convergence stay aligned with the slot.
     DepthCropRect depthSlotCrop[DEPTH_TEX_COUNT];
+    float depthSlotConv[DEPTH_TEX_COUNT];
+    int depthSlotConvSnap[DEPTH_TEX_COUNT];
+    uint64_t depthSlotMapSeq[DEPTH_TEX_COUNT];
+    uint64_t depthStageMapSeq;
 
     // Second context in the same share group for the depth thread. Inference
     // takes longer than a display frame, so it cannot run on the frame loop.
@@ -647,6 +670,11 @@ typedef struct XrCtx {
     atomic_int depthGammaPct;
     atomic_int depthLogoMaskEnabled;
     atomic_int depthConeEnabled;
+    atomic_int depthAutoConvEnabled;
+    atomic_uint userConvergenceBits;
+    atomic_uint convergenceOverrideBits;
+    atomic_uint activeConvergenceBits;
+    atomic_int activeConvergencePublished;
     // Stage-thread copy of the last uploaded crop rect; a change resets temporal state
     DepthCropRect lastUploadedCrop;
     int lastUploadedCropValid;
@@ -752,6 +780,9 @@ typedef struct XrCtx {
     GLsync alignDepthFences[DEPTH_ALIGN_RING_SLOTS];
     DepthCropRect alignDepthCrop[DEPTH_ALIGN_RING_SLOTS];
     int alignDepthIsCut[DEPTH_ALIGN_RING_SLOTS];
+    float alignDepthConv[DEPTH_ALIGN_RING_SLOTS];
+    int alignDepthConvSnap[DEPTH_ALIGN_RING_SLOTS];
+    uint64_t alignDepthMapSeq[DEPTH_ALIGN_RING_SLOTS];
     _Atomic uint64_t alignDepthSeq[DEPTH_ALIGN_RING_SLOTS];
     GLuint alignBlendDepthTex;
     GLuint alignBlendFbo;
@@ -774,6 +805,7 @@ typedef struct XrCtx {
     GLint srcInset2dUniform;
     GLint edgeFade2dUniform;
     GLint depthCubic2dUniform;
+    GLint warpCubic2dUniform;
     GLint gradeOn2dUniform;
     GLint grade2dUniform;
     GLint sourceFormat2dUniform;
@@ -863,8 +895,20 @@ typedef struct XrCtx {
     int srcInsetOn;
     int edgeFadePx;
     int depthCubic;
+    int warpCubic;
     int seamInset;
+    // User convergence setting (0..1, default 0.5 -> userBias 0.0 under auto-conv).
     float convergence;
+    // Fixed debug override from debug.moonlight.convergence (-1 when unset).
+    float convergenceOverride;
+    // Single per-frame effective convergence published on the render thread.
+    float activeConvergence;
+    DepthAutoConvFilter autoConv;
+    int64_t autoConvLastNs;
+    uint64_t autoConvLastMapSeq;
+    uint32_t autoConvNewVideoSeen;
+    uint32_t autoConvAlignResetSeen;
+    uint32_t autoConvSeekSeen;
     float separationOverride;
     float distanceOverride;
     float screenOverride;
@@ -1086,6 +1130,7 @@ typedef struct XrCtx {
     GLint srcInsetUniform;
     GLint edgeFadeUniform;
     GLint depthCubicUniform;
+    GLint warpCubicUniform;
     GLint gradeOnUniform;
     GLint gradeUniform;
     GLint sourceFormatUniform;

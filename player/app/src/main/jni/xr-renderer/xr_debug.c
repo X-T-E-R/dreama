@@ -113,6 +113,32 @@ static void readRangeTauKnob(XrCtx* ctx) {
     }
 }
 
+// Reads debug.moonlight.convergence (0..100). When set, forces a fixed
+// convergence value (auto-convergence off) without clobbering the user setting.
+static void readConvergenceOverrideKnob(XrCtx* ctx) {
+    float next = -1.0f;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_CONVERGENCE, value) > 0 && value[0] != '\0') {
+        char* end = NULL;
+        long v = strtol(value, &end, 10);
+        if (end != value && v >= 0 && v <= 100) {
+            next = v * 0.01f;
+        }
+    }
+    if (fabsf(next - ctx->convergenceOverride) > 1e-5f) {
+        ctx->convergenceOverride = next;
+        storeAtomicFloat(&ctx->convergenceOverrideBits, next, memory_order_relaxed);
+        ctx->warpRedraw = 1;
+        if (next >= 0.0f) {
+            LOGEV("convergence override %.2f (auto off)", next);
+        }
+        else {
+            LOGEV("convergence override cleared");
+        }
+    }
+}
+
 // Milliseconds a panel's fade takes, 0 for the shipped length
 static void readFadeKnob(XrCtx* ctx) {
     int ms = ctx->fadeKnobMs;
@@ -198,6 +224,9 @@ void readStartKnobs(XrCtx* ctx) {
     readRangeTauKnob(ctx);
     propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
     propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
+    propAtomicFlagEvent(PROP_DEPTH_AUTOCONV, &ctx->depthAutoConvEnabled, "depth auto conv");
+    propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
+    readConvergenceOverrideKnob(ctx);
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -256,6 +285,9 @@ void pollCaptureRequest(XrCtx* ctx) {
                             DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
     propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
     propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
+    propAtomicFlagEvent(PROP_DEPTH_AUTOCONV, &ctx->depthAutoConvEnabled, "depth auto conv");
+    propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
+    readConvergenceOverrideKnob(ctx);
     // 0 off, 1 on, 2 on with a line per capture
     propIntEvent(PROP_DEPTH_CUT, &ctx->depthCutLevel, 2, "depth cut level");
     // The warp's edge fixes, on as shipped but the cubic read, pixels for
@@ -269,7 +301,6 @@ void pollCaptureRequest(XrCtx* ctx) {
     propFlag(PROP_OVERLAY, &ctx->overlayVisible);
     propFlag(PROP_UPSAMPLE, &ctx->upsampleEnabled);
     propFlag(PROP_OCCLUSION, &ctx->occlusionEnabled);
-    propPercent(PROP_CONVERGENCE, &ctx->convergence);
     // Same tenths of a percent of frame width the preference uses
     propScaled(PROP_SEPARATION, &ctx->separationOverride, 0.001f, 50);
     // Tenths of a metre, the same units the preferences use
