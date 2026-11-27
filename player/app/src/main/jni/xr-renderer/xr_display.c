@@ -323,23 +323,20 @@ static void sayDepthMove(XrCtx* ctx, int move, int was, int64_t recoverWas, int6
               hz, b->frameMs, b->gpuMs, b->cpuMs, b->paceMs, b->lastMissed,
               b->lastFrames + b->lastMissed, 1000.0f / ctx->displayRate, overS, was, g->target,
               hz, DEPTH_HOLD_NS / 1000000000LL);
-        LOGEV("depth rate: %d failed, so it climbs back no higher than %d maps/s this session "
-              "unless the setting changes", g->failedTarget, depthGovernorCeiling(g));
         if (g->recoverNs != recoverWas) {
-            LOGEV("depth rate: the step up before this failed, the next one waits for %lld s "
-                  "of held budget (was %lld s)", g->recoverNs / 1000000000LL,
+            LOGEV("depth rate: the step up failed within %lld s, the next recovery attempt "
+                  "waits for %lld s of held budget (was %lld s)",
+                  DEPTH_RAISE_FAIL_NS / 1000000000LL, g->recoverNs / 1000000000LL,
                   recoverWas / 1000000000LL);
         }
-    }
-    else if (move == DEPTH_MOVE_CAPPED) {
-        LOGEV("depth rate: %s Hz held for %lld s at %d maps/s, staying there: %d failed this "
-              "session, so %d is as high as it climbs back until the setting (%d) changes",
-              hz, g->recoverNs / 1000000000LL, g->target, g->failedTarget,
-              depthGovernorCeiling(g), g->cap);
+        else {
+            LOGEV("depth rate: recovery attempt after %lld s of held budget",
+                  g->recoverNs / 1000000000LL);
+        }
     }
     else if (move == DEPTH_MOVE_RAISE_HELD) {
-        LOGEV("depth rate: the step up to %d maps/s held for %lld s, the wait before the next "
-              "goes back to %lld s (was %lld s)", g->target, DEPTH_RAISE_HELD_NS / 1000000000LL,
+        LOGEV("depth rate: the step up to %d maps/s held, the wait before the next "
+              "goes back to %lld s (was %lld s)", g->target,
               g->recoverNs / 1000000000LL, recoverWas / 1000000000LL);
     }
     else if (move == DEPTH_MOVE_HOLDING) {
@@ -350,9 +347,9 @@ static void sayDepthMove(XrCtx* ctx, int move, int was, int64_t recoverWas, int6
     }
     else if (move == DEPTH_MOVE_RAISED) {
         LOGEV("depth rate: %s Hz held for %lld s, frame time %.2f ms, depth target %d to %d "
-              "maps/s (preference %d, ceiling %d), judged over the next %lld s",
+              "maps/s (preference %d), backoff window %lld s",
               hz, recoverWas / 1000000000LL, b->frameMs, was, g->target, g->cap,
-              depthGovernorCeiling(g), DEPTH_RAISE_HELD_NS / 1000000000LL);
+              DEPTH_RAISE_FAIL_NS / 1000000000LL);
     }
 }
 
@@ -361,6 +358,14 @@ void displayFrameEnded(XrCtx* ctx) {
     if (ctx->frameBeganNs > 0) {
         rateBudgetCpu(&ctx->rateBudget, now - ctx->frameBeganNs);
         ctx->frameBeganNs = 0;
+    }
+    uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
+    if (newVidSeq != ctx->depthGovNewVideoSeen) {
+        ctx->depthGovNewVideoSeen = newVidSeq;
+        int throttled = ctx->depthGov.throttled;
+        depthGovernorStart(&ctx->depthGov, ctx->depthGov.cap);
+        ctx->depthGov.throttled = throttled;
+        LOGEV("depth rate: new video, governor reset to %d maps/s", ctx->depthGov.target);
     }
     if (!ctx->rateSettled
             && rateSettled(0, ctx->sessionState == XR_SESSION_STATE_FOCUSED,
@@ -598,9 +603,8 @@ void perfNotice(XrCtx* ctx, const XrEventDataPerfSettingsEXT* notice) {
 void setDepthRate(XrCtx* ctx, int perSecond, const char* why) {
     int was = ctx->depthGov.cap;
     if (depthGovernorSetCap(&ctx->depthGov, perSecond)) {
-        LOGEV("depth rate: setting %d to %d maps/s (%s), the failed target and the recovery "
-              "wait forgotten, running at %d", was, ctx->depthGov.cap, why,
-              ctx->depthGov.target);
+        LOGEV("depth rate: setting %d to %d maps/s (%s), recovery wait reset, running at %d",
+              was, ctx->depthGov.cap, why, ctx->depthGov.target);
     }
     else {
         LOGEV("depth rate: setting %d maps/s (%s) unchanged, running at %d", ctx->depthGov.cap,

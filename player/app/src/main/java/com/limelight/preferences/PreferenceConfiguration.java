@@ -157,6 +157,11 @@ public class PreferenceConfiguration {
     static final String VR_DEPTH_RATE_PREF_STRING = "seekbar_vr_inference_cadence";
     // Frame-exact depth alignment for local / DLNA / plugin VOD playback (default ON).
     public static final String VR_DEPTH_ALIGNED_PREF_STRING = "checkbox_vr_depth_aligned";
+    // Depth compute backend preference for local playback: auto, cpu, or gpu.
+    public static final String VR_DEPTH_BACKEND_PREF_STRING = "list_vr_depth_backend";
+    public static final String VR_DEPTH_BACKEND_AUTO = "auto";
+    public static final String VR_DEPTH_BACKEND_CPU = "cpu";
+    public static final String VR_DEPTH_BACKEND_GPU = "gpu";
     public static final String VR_CONVERGENCE_PREF_STRING = "seekbar_vr_convergence";
     private static final String VR_DEPTH_SCALE_PREF_STRING = "seekbar_vr_depth_scale";
     public static final String VR_AMBILIGHT_PREF_STRING = "checkbox_vr_ambilight";
@@ -295,7 +300,8 @@ public class PreferenceConfiguration {
     // Maps a second, what a cadence of 3 gave a 60 fps stream. Gen 1 headsets
     // are seeded GEN1_DEPTH_RATE instead.
     static final int DEFAULT_VR_DEPTH_RATE = XrShared.DEPTH_RATE_DEFAULT;
-    public static final boolean DEFAULT_VR_DEPTH_ALIGNED = false;
+    public static final boolean DEFAULT_VR_DEPTH_ALIGNED = true;
+    public static final String DEFAULT_VR_DEPTH_BACKEND = VR_DEPTH_BACKEND_AUTO;
     // Neither of these is in the 2d settings. Measured on device, neither is
     // perceptible at a comfortable separation, so they would be sliders that
     // do nothing. Convergence is on the in headset panel instead, where it sits
@@ -444,6 +450,8 @@ public class PreferenceConfiguration {
     public int vrDepthRate;
     // Frame-exact depth alignment for local/DLNA/plugin VOD playback (default ON).
     public boolean vrDepthAligned;
+    // Depth compute backend preference for local playback: auto, cpu, or gpu.
+    public String vrDepthBackend;
     public int vrConvergence;
     public int vrDepthScale;
     // Colours from the frame bleeding into the space around the screen, and
@@ -652,6 +660,17 @@ public class PreferenceConfiguration {
     /** The value a headset runs for a stored one: ZipDepth for a MiDaS it does not offer. */
     public static String depthSourceForHeadset(String depthSource, boolean gen1) {
         return isDepthSourceOffered(depthSource, gen1) ? depthSource : VR_DEPTH_SOURCE_ZIPDEPTH;
+    }
+
+    /** Normalizes a stored {@code list_vr_depth_backend} value into auto / cpu / gpu. */
+    public static String depthBackendForPref(String value) {
+        if (VR_DEPTH_BACKEND_CPU.equals(value)) {
+            return VR_DEPTH_BACKEND_CPU;
+        }
+        if (VR_DEPTH_BACKEND_GPU.equals(value)) {
+            return VR_DEPTH_BACKEND_GPU;
+        }
+        return VR_DEPTH_BACKEND_AUTO;
     }
 
     /**
@@ -1697,6 +1716,8 @@ public class PreferenceConfiguration {
         config.vrDepthDebug = prefs.getBoolean(VR_DEPTH_DEBUG_PREF_STRING, DEFAULT_VR_DEPTH_DEBUG);
         config.vrDepthRate = storedDepthRate(prefs, isGen1);
         config.vrDepthAligned = prefs.getBoolean(VR_DEPTH_ALIGNED_PREF_STRING, DEFAULT_VR_DEPTH_ALIGNED);
+        config.vrDepthBackend = depthBackendForPref(
+                prefs.getString(VR_DEPTH_BACKEND_PREF_STRING, DEFAULT_VR_DEPTH_BACKEND));
         config.vrConvergence = storedConvergence(prefs, config.vrDepthModel);
         config.vrDepthScale = prefs.getInt(VR_DEPTH_SCALE_PREF_STRING, DEFAULT_VR_DEPTH_SCALE);
         config.vrAmbilight = prefs.getBoolean(VR_AMBILIGHT_PREF_STRING, DEFAULT_VR_AMBILIGHT);

@@ -384,6 +384,11 @@
     <string name="settings_depth_quality_sub">流畅优先减少发热与掉帧，画质优先提高深度刷新频率</string>
     <string name="settings_depth_smooth">流畅优先</string>
     <string name="settings_depth_quality">画质优先</string>
+    <string name="settings_depth_backend_title">深度计算</string>
+    <string name="settings_depth_backend_sub">自动会按头显选择更流畅的方式</string>
+    <string name="settings_depth_backend_auto">自动</string>
+    <string name="settings_depth_backend_cpu">处理器</string>
+    <string name="settings_depth_backend_gpu">图形处理器</string>
     <string name="settings_depth_aligned_title">深度逐帧对齐</string>
     <string name="settings_depth_aligned_sub">本地、网盘、DLNA 与插件点播时为每帧匹配对应深度图，减少运动重影（下次播放生效）</string>
     <string name="settings_sharpening_title">画面锐化</string>

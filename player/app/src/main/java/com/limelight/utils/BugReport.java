@@ -621,6 +621,7 @@ public final class BugReport {
                 + "vr " + prefs.enableVrMode + " depthMode " + prefs.vrDepthMode
                 + " stereo3d " + PreferenceConfiguration.stereoAtStartLabel(prefs.vrDepthMode)
                 + " depthModel " + prefs.vrDepthModel
+                + " depthBackend " + prefs.vrDepthBackend
                 + " depthRate " + prefs.vrDepthRate + " separation " + prefs.vrStereoSeparation
                 + " convergence " + prefs.vrConvergence
                 + " defaultPair " + PreferenceConfiguration.defaultPairLabel(prefs.vrDepthModel)

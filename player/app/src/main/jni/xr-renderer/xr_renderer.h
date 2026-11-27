@@ -1208,6 +1208,7 @@ typedef struct XrCtx {
     // throttles, and the gate that times the captures from it. Frame loop
     // only, bar the target the stats read.
     DepthGovernor depthGov;
+    uint32_t depthGovNewVideoSeen;
     DepthGate depthGate;
     // The preference as Java handed it over, and debug.moonlight.depthrate,
     // 0 for the preference

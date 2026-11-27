@@ -97,6 +97,7 @@ static void testPlanAndMemoryBudget(void) {
 static void testSmoothLeadRamp(void) {
     DepthAlignRing r;
     depthAlignInit(&r);
+    CHECK(r.settingEnabled == 1);
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
     // Starts at 0 and ramps up smoothly (never jumps directly to ~100 ms)
     CHECK(r.appliedDelayNs == 0);

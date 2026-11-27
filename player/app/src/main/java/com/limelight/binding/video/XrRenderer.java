@@ -1161,13 +1161,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 boolean gen1 = PreferenceConfiguration.isXr2Gen1Headset();
                 MidasDepthSource.ResolvedRoute resolvedDepth =
                         MidasDepthSource.resolveSessionRoute(
-                                activity.getApplicationContext(), depthSpec, gen1, localMedia);
+                                activity.getApplicationContext(), depthSpec, gen1, localMedia,
+                                prefs.vrDepthBackend);
                 for (String warning : resolvedDepth.warnings) {
                     LimeLog.warning("depth3d: " + warning);
-                }
-                if (resolvedDepth.fellBackFromCpuFp16) {
-                    FileLog.event("depth cpu16 fallback: " + resolvedDepth.fallbackReason
-                            + " -> " + resolvedDepth.route.label());
                 }
                 MidasDepthSource.Route depthRoute = resolvedDepth.route;
                 DepthSize mapSize = depthRoute.size;
@@ -1412,12 +1409,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                     }
                     if (route.backend == MidasDepthSource.Backend.CPU_FP16
                             && !model.isCpuFp16Active()) {
-                        // CPU FP16 fell back to the session's normal default route
-                        // (GPU or gen1 CPU): restore the historic depth thread
-                        // priority (affinity was already restored on fallback).
+                        // CPU FP16 fell back on the depth thread (warning and
+                        // FileLog event already recorded in MidasDepthSource):
+                        // restore the historic depth thread priority.
                         Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                        FileLog.event("depth runtime fallback: " + route.label()
-                                + " -> " + model.activeAsset() + " on " + model.runtimeLabel());
                     }
                     depthLabel = spec.name+" "+model.activeSize()+" "+model.runtimeLabel();
 

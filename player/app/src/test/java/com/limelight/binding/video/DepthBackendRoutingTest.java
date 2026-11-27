@@ -1,5 +1,7 @@
 package com.limelight.binding.video;
 
+import com.limelight.preferences.PreferenceConfiguration;
+
 import org.junit.Test;
 
 import java.io.File;
@@ -8,12 +10,17 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.channels.FileChannel;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -23,9 +30,10 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Unit tests for CPU FP16 depth backend selection, runtime fallback,
- * bundled-asset model whitelist, thread-count clamping, CPU FP16 scheduling
- * knobs (nice & avoidrender), and TFLite tensor-shape inspection.
+ * Unit tests for depth backend routing: Gen 1 local CPU FP16 default, big-core
+ * thread detection, the {@code list_vr_depth_backend} user setting, depth-thread
+ * GPU fallback, debug-property overrides, bundled-asset model whitelist,
+ * thread/nice/avoidrender knobs, and TFLite tensor-shape inspection.
  */
 public class DepthBackendRoutingTest {
 
@@ -47,48 +55,70 @@ public class DepthBackendRoutingTest {
         return sizes::get;
     }
 
-    private static MidasDepthSource.CpuFp16Probe fp16Supported() {
-        return () -> null;
+    private static Map<Integer, Long> pico4Freqs() {
+        // XR2 Gen 1 (kona) 4+3+1 layout: 4 little (1.80 GHz), 3 big (2.42 GHz), 1 prime (2.84 GHz)
+        Map<Integer, Long> freqs = new HashMap<>();
+        for (int i = 0; i < 4; i++) {
+            freqs.put(i, 1804800L);
+        }
+        for (int i = 4; i < 7; i++) {
+            freqs.put(i, 2419200L);
+        }
+        freqs.put(7, 2841600L);
+        return freqs;
     }
 
-    private static MidasDepthSource.CpuFp16Probe fp16Unsupported(final String reason) {
-        return () -> reason;
+    private static Set<Integer> cpuSet(int... cpus) {
+        Set<Integer> set = new LinkedHashSet<>();
+        for (int cpu : cpus) {
+            set.add(cpu);
+        }
+        return set;
     }
 
-    // --- F1 & F6: Default behavior (priority, affinity, zero extra work) preserved when unset ---
+    // --- Default routes & release-build guarantees ---
 
     @Test
     public void unsetPropertiesPreserveExactDefaultBehaviour() {
-        AtomicInteger probeCalls = new AtomicInteger();
         AtomicInteger whitelistCalls = new AtomicInteger();
-        MidasDepthSource.CpuFp16Probe countingProbe = () -> {
-            probeCalls.incrementAndGet();
-            return null;
-        };
+        AtomicInteger bigCoreCalls = new AtomicInteger();
         MidasDepthSource.AssetWhitelistSupplier countingWhitelist = () -> {
             whitelistCalls.incrementAndGet();
             return BUNDLED;
         };
+        MidasDepthSource.CpuFp16ThreadsSupplier countingBigCores = () -> {
+            bigCoreCalls.incrementAndGet();
+            return 4;
+        };
 
-        // Gen 1 local playback (PICO 4): GPU 512x288, historic nice -1, no render-core exclusion
+        // Gen 1 local playback (PICO 4): CPU FP16 512x288, 4 threads, nice +1,
+        // no core exclusion, runtime fallback = same-size GPU route
         MidasDepthSource.ResolvedRoute picoLocal = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "", "", "", "", "", countingWhitelist, fixedSizes(), countingProbe);
-        assertEquals(MidasDepthSource.Backend.GPU, picoLocal.route.backend);
-        assertTrue(picoLocal.route.gpu);
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "", "", countingWhitelist, fixedSizes(), countingBigCores);
+        assertEquals(MidasDepthSource.Backend.CPU_FP16, picoLocal.route.backend);
+        assertFalse(picoLocal.route.gpu);
+        assertTrue(picoLocal.route.fallbackToGpu);
         assertEquals("zipdepth_512x288_fp16.tflite", picoLocal.route.asset);
         assertEquals(new DepthSize(512, 288), picoLocal.route.size);
-        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, picoLocal.route.nice);
+        assertEquals(4, picoLocal.route.threads);
+        assertEquals(MidasDepthSource.CPU_FP16_DEFAULT_NICE, picoLocal.route.nice);
         assertFalse(picoLocal.route.avoidRenderCore);
-        assertEquals("gen2 (gpu)", picoLocal.routeSummary());
+        assertEquals("gen1 local (cpu16)", picoLocal.routeSummary());
         assertFalse(picoLocal.backendOverridden);
-        assertFalse(picoLocal.fellBackFromCpuFp16);
         assertTrue(picoLocal.warnings.isEmpty());
+        MidasDepthSource.Route localFb = MidasDepthSource.runtimeFallbackRoute(picoLocal.route);
+        assertEquals(MidasDepthSource.Backend.GPU, localFb.backend);
+        assertEquals(picoLocal.route.asset, localFb.asset);
+        assertEquals(picoLocal.route.size, localFb.size);
+        assertEquals(1, bigCoreCalls.get());
 
         // Gen 1 PC streaming: CPU int8dr 256x256 on 2 threads, historic nice -1, no render-core exclusion
         MidasDepthSource.ResolvedRoute picoStream = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, false, true,
-                null, null, null, null, null, countingWhitelist, fixedSizes(), countingProbe);
+                MidasDepthSource.ZIPDEPTH, true, false,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                null, null, null, null, null, countingWhitelist, fixedSizes(), countingBigCores);
         assertEquals(MidasDepthSource.Backend.CPU, picoStream.route.backend);
         assertFalse(picoStream.route.gpu);
         assertEquals("zipdepth_256_int8dr.tflite", picoStream.route.asset);
@@ -99,55 +129,422 @@ public class DepthBackendRoutingTest {
         assertEquals("gen1 (cpu)", picoStream.routeSummary());
         assertTrue(picoStream.warnings.isEmpty());
 
+        // Gen 2 local playback: GPU 512x288, historic nice -1
+        MidasDepthSource.ResolvedRoute gen2Local = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, false, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "", "", countingWhitelist, fixedSizes(), countingBigCores);
+        assertEquals(MidasDepthSource.Backend.GPU, gen2Local.route.backend);
+        assertEquals("zipdepth_512x288_fp16.tflite", gen2Local.route.asset);
+        assertEquals(new DepthSize(512, 288), gen2Local.route.size);
+        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, gen2Local.route.nice);
+        assertFalse(gen2Local.route.avoidRenderCore);
+        assertEquals("gen2 (gpu)", gen2Local.routeSummary());
+
         // Gen 2 PC streaming: GPU 512x288
         MidasDepthSource.ResolvedRoute gen2Stream = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, false, false, true,
-                "", "", "", "", "", countingWhitelist, fixedSizes(), countingProbe);
+                MidasDepthSource.ZIPDEPTH, false, false,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "", "", countingWhitelist, fixedSizes(), countingBigCores);
         assertEquals(MidasDepthSource.Backend.GPU, gen2Stream.route.backend);
         assertEquals("zipdepth_512x288_fp16.tflite", gen2Stream.route.asset);
         assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, gen2Stream.route.nice);
         assertFalse(gen2Stream.route.avoidRenderCore);
         assertEquals("gen2 (gpu)", gen2Stream.routeSummary());
 
-        // Default paths must never probe CPU FP16 or enumerate APK assets
-        assertEquals(0, probeCalls.get());
+        // MiDaS stays on GPU even when gen1 && localMedia
+        MidasDepthSource.ResolvedRoute midasLocal = MidasDepthSource.resolveRoute(
+                MidasDepthSource.MIDAS, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "", "", countingWhitelist, fixedSizes(), countingBigCores);
+        assertEquals(MidasDepthSource.Backend.GPU, midasLocal.route.backend);
+        assertEquals("midas_v21_small_256_fp16.tflite", midasLocal.route.asset);
+        assertEquals(DepthSize.square(256), midasLocal.route.size);
+        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, midasLocal.route.nice);
+        assertEquals("gen2 (gpu)", midasLocal.routeSummary());
+
+        // Non-CPU_FP16 routes never read CPU topology; unset model never enumerates APK assets
+        assertEquals(1, bigCoreCalls.get());
         assertEquals(0, whitelistCalls.get());
     }
 
     @Test
     public void releaseBuildIgnoresAllDebugProperties() {
-        AtomicInteger probeCalls = new AtomicInteger();
         AtomicInteger whitelistCalls = new AtomicInteger();
-        MidasDepthSource.ResolvedRoute res = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, false,
+        AtomicInteger sizeReaderCalls = new AtomicInteger();
+        MidasDepthSource.ModelSizeReader countingSizes = asset -> {
+            sizeReaderCalls.incrementAndGet();
+            return fixedSizes().read(asset);
+        };
+        MidasDepthSource.AssetWhitelistSupplier countingWhitelist = () -> {
+            whitelistCalls.incrementAndGet();
+            return BUNDLED;
+        };
+
+        // Gen 1 local release build: defaults to CPU FP16 (ignoring debug backend/threads/model/nice/avoidrender)
+        MidasDepthSource.ResolvedRoute gen1Local = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, false,
+                "gpu", "2", "base_448x256_fp16.tflite", "5", "1",
+                countingWhitelist, countingSizes, () -> 4);
+        assertEquals(MidasDepthSource.Backend.CPU_FP16, gen1Local.route.backend);
+        assertEquals("zipdepth_512x288_fp16.tflite", gen1Local.route.asset);
+        assertEquals(new DepthSize(512, 288), gen1Local.route.size);
+        assertEquals(4, gen1Local.route.threads);
+        assertEquals(MidasDepthSource.CPU_FP16_DEFAULT_NICE, gen1Local.route.nice);
+        assertFalse(gen1Local.route.avoidRenderCore);
+        assertFalse(gen1Local.backendOverridden);
+        assertFalse(gen1Local.modelOverridden);
+        assertEquals("gen1 local (cpu16)", gen1Local.routeSummary());
+        MidasDepthSource.Route fb = MidasDepthSource.runtimeFallbackRoute(gen1Local.route);
+        assertEquals(MidasDepthSource.Backend.GPU, fb.backend);
+        assertEquals("zipdepth_512x288_fp16.tflite", fb.asset);
+        assertEquals(new DepthSize(512, 288), fb.size);
+
+        // Gen 1 PC streaming release build: stays int8dr 256 on 2 threads
+        MidasDepthSource.ResolvedRoute gen1Stream = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, false,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, false,
                 "cpu16", "4", "base_448x256_fp16.tflite", "5", "1",
-                () -> {
-                    whitelistCalls.incrementAndGet();
-                    return BUNDLED;
-                },
-                fixedSizes(),
-                () -> {
-                    probeCalls.incrementAndGet();
-                    return null;
-                });
-        assertEquals(MidasDepthSource.Backend.GPU, res.route.backend);
-        assertEquals("zipdepth_512x288_fp16.tflite", res.route.asset);
-        assertEquals(new DepthSize(512, 288), res.route.size);
-        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, res.route.nice);
-        assertFalse(res.route.avoidRenderCore);
-        assertFalse(res.backendOverridden);
-        assertFalse(res.modelOverridden);
-        assertEquals(0, probeCalls.get());
+                countingWhitelist, countingSizes, () -> 4);
+        assertEquals(MidasDepthSource.Backend.CPU, gen1Stream.route.backend);
+        assertEquals("zipdepth_256_int8dr.tflite", gen1Stream.route.asset);
+        assertEquals(DepthSize.square(256), gen1Stream.route.size);
+        assertEquals(2, gen1Stream.route.threads);
+        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, gen1Stream.route.nice);
+        assertEquals("gen1 (cpu)", gen1Stream.routeSummary());
+
+        // Gen 2 local release build: stays GPU 512x288
+        MidasDepthSource.ResolvedRoute gen2Local = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, false, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, false,
+                "cpu16", "4", "base_448x256_fp16.tflite", "5", "1",
+                countingWhitelist, countingSizes, () -> 4);
+        assertEquals(MidasDepthSource.Backend.GPU, gen2Local.route.backend);
+        assertEquals("zipdepth_512x288_fp16.tflite", gen2Local.route.asset);
+        assertEquals(new DepthSize(512, 288), gen2Local.route.size);
+        assertEquals("gen2 (gpu)", gen2Local.routeSummary());
+
+        // Release builds never enumerate APK assets or map .tflite headers to read shapes
         assertEquals(0, whitelistCalls.get());
+        assertEquals(0, sizeReaderCalls.get());
     }
 
-    // --- Backend selection ---
+    // --- Big-core thread detection ---
+
+    @Test
+    public void bigCoreThreadCountMatchesTopologyAllowedSetAndFallbackRules() {
+        // PICO 4 layout 4+3+1 with all 8 CPUs allowed -> 4 big cores -> 4 threads
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(
+                pico4Freqs(), cpuSet(0, 1, 2, 3, 4, 5, 6, 7)));
+
+        // Device exposing only 3 big cores (prime core reserved out of allowed set) -> 3 threads
+        assertEquals(3, MidasDepthSource.computeCpuFp16Threads(
+                pico4Freqs(), cpuSet(0, 1, 2, 3, 4, 5, 6)));
+        // Device whose app cpuset exposes only the 3 big cores -> 3 threads
+        assertEquals(3, MidasDepthSource.computeCpuFp16Threads(
+                pico4Freqs(), cpuSet(4, 5, 6)));
+        // 4+3 topology (no prime core) -> 3 threads
+        Map<Integer, Long> fourPlusThree = new HashMap<>();
+        for (int i = 0; i < 4; i++) {
+            fourPlusThree.put(i, 1804800L);
+        }
+        for (int i = 4; i < 7; i++) {
+            fourPlusThree.put(i, 2419200L);
+        }
+        assertEquals(3, MidasDepthSource.computeCpuFp16Threads(
+                fourPlusThree, cpuSet(0, 1, 2, 3, 4, 5, 6)));
+
+        // Never below 2: only 1 big core or only little cores allowed -> 2 threads
+        assertEquals(2, MidasDepthSource.computeCpuFp16Threads(
+                pico4Freqs(), cpuSet(0, 1, 2, 3, 4)));
+        assertEquals(2, MidasDepthSource.computeCpuFp16Threads(
+                pico4Freqs(), cpuSet(0, 1, 2, 3)));
+
+        // Capped at 4: 6 big cores -> 4 threads
+        Map<Integer, Long> twoPlusSix = new HashMap<>();
+        twoPlusSix.put(0, 1800000L);
+        twoPlusSix.put(1, 1800000L);
+        for (int i = 2; i < 8; i++) {
+            twoPlusSix.put(i, 2600000L);
+        }
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(
+                twoPlusSix, cpuSet(0, 1, 2, 3, 4, 5, 6, 7)));
+
+        // Unreadable frequencies or allowed set or homogeneous clusters -> 4 threads
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(null, cpuSet(0, 1, 2, 3)));
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(Collections.emptyMap(), cpuSet(0, 1, 2, 3)));
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(pico4Freqs(), null));
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(pico4Freqs(), Collections.emptySet()));
+        Map<Integer, Long> uniform = new HashMap<>();
+        for (int i = 0; i < 8; i++) {
+            uniform.put(i, 2000000L);
+        }
+        assertEquals(4, MidasDepthSource.computeCpuFp16Threads(
+                uniform, cpuSet(0, 1, 2, 3, 4, 5, 6, 7)));
+
+        // Linux Cpus_allowed_list parser
+        assertEquals(cpuSet(0, 1, 2, 3, 4, 5, 6, 7), MidasDepthSource.parseCpuList("0-7"));
+        assertEquals(cpuSet(0, 1, 2, 3, 5, 6, 7), MidasDepthSource.parseCpuList("0-3,5-7"));
+        assertEquals(cpuSet(4, 5, 6), MidasDepthSource.parseCpuList(" 4-6 "));
+        assertNull(MidasDepthSource.parseCpuList(null));
+        assertNull(MidasDepthSource.parseCpuList(""));
+        assertNull(MidasDepthSource.parseCpuList("not-a-list"));
+
+        // Integrated into resolveRoute: 3-big-core device gets 3 threads in debug and release
+        MidasDepthSource.ResolvedRoute releaseThree = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, false,
+                "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 3);
+        assertEquals(3, releaseThree.route.threads);
+        assertEquals("gen1 local (cpu16)", releaseThree.routeSummary());
+
+        MidasDepthSource.ResolvedRoute debugThree = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 3);
+        assertEquals(3, debugThree.route.threads);
+        assertEquals("gen1 local (cpu16)", debugThree.routeSummary());
+    }
+
+    // --- User setting: 深度计算 (auto / cpu / gpu) & debug override ---
+
+    @Test
+    public void userSettingControlsLocalPlaybackOnAnyHeadsetWithoutAffectingPcStreaming() {
+        for (boolean debugBuild : new boolean[] { false, true }) {
+            // 1. AUTO -> route table default
+            MidasDepthSource.ResolvedRoute autoGen1Local = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, true, true,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.CPU_FP16, autoGen1Local.route.backend);
+            assertEquals("gen1 local (cpu16)", autoGen1Local.routeSummary());
+
+            MidasDepthSource.ResolvedRoute autoGen2Local = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, false, true,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.GPU, autoGen2Local.route.backend);
+            assertEquals("gen2 (gpu)", autoGen2Local.routeSummary());
+
+            // 2. CPU (处理器) -> forces CPU FP16 with GPU fallback for ZipDepth local playback on ANY headset
+            MidasDepthSource.ResolvedRoute cpuGen2Local = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, false, true,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.CPU_FP16, cpuGen2Local.route.backend);
+            assertEquals("zipdepth_512x288_fp16.tflite", cpuGen2Local.route.asset);
+            assertEquals(new DepthSize(512, 288), cpuGen2Local.route.size);
+            assertEquals(4, cpuGen2Local.route.threads);
+            assertEquals(MidasDepthSource.CPU_FP16_DEFAULT_NICE, cpuGen2Local.route.nice);
+            assertFalse(cpuGen2Local.route.avoidRenderCore);
+            assertTrue(cpuGen2Local.backendOverridden);
+            MidasDepthSource.Route cpuGen2Fb = MidasDepthSource.runtimeFallbackRoute(cpuGen2Local.route);
+            assertEquals(MidasDepthSource.Backend.GPU, cpuGen2Fb.backend);
+            assertEquals("zipdepth_512x288_fp16.tflite", cpuGen2Fb.asset);
+            assertEquals(new DepthSize(512, 288), cpuGen2Fb.size);
+
+            MidasDepthSource.ResolvedRoute cpuGen1Local = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, true, true,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 3);
+            assertEquals(MidasDepthSource.Backend.CPU_FP16, cpuGen1Local.route.backend);
+            assertEquals(3, cpuGen1Local.route.threads);
+            assertEquals(MidasDepthSource.Backend.GPU,
+                    MidasDepthSource.runtimeFallbackRoute(cpuGen1Local.route).backend);
+
+            // MiDaS stays on GPU even when setting is CPU
+            MidasDepthSource.ResolvedRoute cpuMidasLocal = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.MIDAS, false, true,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.GPU, cpuMidasLocal.route.backend);
+            assertEquals("midas_v21_small_256_fp16.tflite", cpuMidasLocal.route.asset);
+
+            // PC streaming unaffected by CPU setting
+            MidasDepthSource.ResolvedRoute cpuGen1Stream = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, true, false,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.CPU, cpuGen1Stream.route.backend);
+            assertEquals("zipdepth_256_int8dr.tflite", cpuGen1Stream.route.asset);
+            assertEquals(2, cpuGen1Stream.route.threads);
+
+            MidasDepthSource.ResolvedRoute cpuGen2Stream = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, false, false,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.GPU, cpuGen2Stream.route.backend);
+
+            // 3. GPU (图形处理器) -> forces GPU route on local playback (including Gen 1)
+            MidasDepthSource.ResolvedRoute gpuGen1Local = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, true, true,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_GPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.GPU, gpuGen1Local.route.backend);
+            assertTrue(gpuGen1Local.route.gpu);
+            assertEquals("zipdepth_512x288_fp16.tflite", gpuGen1Local.route.asset);
+            assertEquals(new DepthSize(512, 288), gpuGen1Local.route.size);
+            assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, gpuGen1Local.route.nice);
+            assertFalse(gpuGen1Local.route.avoidRenderCore);
+            assertTrue(gpuGen1Local.backendOverridden);
+
+            // PC streaming unaffected by GPU setting (Gen 1 stays int8dr 256 2 threads)
+            MidasDepthSource.ResolvedRoute gpuGen1Stream = MidasDepthSource.resolveRoute(
+                    MidasDepthSource.ZIPDEPTH, true, false,
+                    PreferenceConfiguration.VR_DEPTH_BACKEND_GPU, debugBuild,
+                    "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+            assertEquals(MidasDepthSource.Backend.CPU, gpuGen1Stream.route.backend);
+            assertEquals("zipdepth_256_int8dr.tflite", gpuGen1Stream.route.asset);
+            assertEquals(2, gpuGen1Stream.route.threads);
+        }
+    }
+
+    @Test
+    public void debugBackendPropertyOverridesUserSettingInDebugBuildsOnly() {
+        // Debug: prop=cpu16 overrides setting=gpu
+        MidasDepthSource.ResolvedRoute debugForceCpu = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_GPU, true,
+                "cpu16", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+        assertEquals(MidasDepthSource.Backend.CPU_FP16, debugForceCpu.route.backend);
+        assertTrue(debugForceCpu.backendOverridden);
+
+        // Debug: prop=gpu overrides setting=cpu
+        MidasDepthSource.ResolvedRoute debugForceGpu = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, false, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, true,
+                "gpu", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+        assertEquals(MidasDepthSource.Backend.GPU, debugForceGpu.route.backend);
+        assertTrue(debugForceGpu.backendOverridden);
+
+        // Debug: prop=gpu overrides Gen 1 local default (auto -> cpu16)
+        MidasDepthSource.ResolvedRoute debugGpuOnGen1Auto = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "gpu", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+        assertEquals(MidasDepthSource.Backend.GPU, debugGpuOnGen1Auto.route.backend);
+        assertTrue(debugGpuOnGen1Auto.backendOverridden);
+
+        // Release: debug property is ignored and the user setting still applies
+        MidasDepthSource.ResolvedRoute releaseGpuWins = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_GPU, false,
+                "cpu16", "2", "", "5", "1", () -> BUNDLED, fixedSizes(), () -> 4);
+        assertEquals(MidasDepthSource.Backend.GPU, releaseGpuWins.route.backend);
+
+        MidasDepthSource.ResolvedRoute releaseCpuWins = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, false, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_CPU, false,
+                "gpu", "2", "", "5", "1", () -> BUNDLED, fixedSizes(), () -> 4);
+        assertEquals(MidasDepthSource.Backend.CPU_FP16, releaseCpuWins.route.backend);
+        assertEquals(4, releaseCpuWins.route.threads);
+        assertEquals(MidasDepthSource.CPU_FP16_DEFAULT_NICE, releaseCpuWins.route.nice);
+        assertFalse(releaseCpuWins.route.avoidRenderCore);
+    }
+
+    // --- Depth-thread GPU fallback ---
+
+    @Test
+    public void cpuFp16BuildFailureLogsWarningAndFileLogEventAndContinuesOnGpu() {
+        MidasDepthSource.ResolvedRoute resolved = MidasDepthSource.resolveRoute(
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, false,
+                "", "", "", "", "", () -> BUNDLED, fixedSizes(), () -> 4);
+        assertEquals(MidasDepthSource.Backend.CPU_FP16, resolved.route.backend);
+
+        List<String> warnings = new ArrayList<>();
+        List<String> events = new ArrayList<>();
+        MidasDepthSource.FallbackLog log = new MidasDepthSource.FallbackLog() {
+            @Override
+            public void warning(String message) {
+                warnings.add(message);
+            }
+
+            @Override
+            public void event(String message) {
+                events.add(message);
+            }
+        };
+
+        AtomicReference<MidasDepthSource.Route> builtFallback = new AtomicReference<>();
+        String reason = "CPU lacks ARMv8.2 FP16 arithmetic";
+        boolean ok = MidasDepthSource.buildWithFallback(resolved.route,
+                new MidasDepthSource.RouteBuilder() {
+                    @Override
+                    public boolean buildCpuFp16(MidasDepthSource.Route route) {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean buildFallback(MidasDepthSource.Route fallback) {
+                        builtFallback.set(fallback);
+                        return true;
+                    }
+
+                    @Override
+                    public String lastCpuFp16Error() {
+                        return reason;
+                    }
+
+                    @Override
+                    public String activeRuntimeDescription() {
+                        return builtFallback.get().asset + " on gpu";
+                    }
+                }, log);
+
+        assertTrue(ok);
+        assertNotNull(builtFallback.get());
+        assertEquals(MidasDepthSource.Backend.GPU, builtFallback.get().backend);
+        assertEquals(resolved.route.asset, builtFallback.get().asset);
+        assertEquals(resolved.route.size, builtFallback.get().size);
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0).contains(reason));
+        assertTrue(warnings.get(0).contains("on gpu"));
+        assertEquals(1, events.size());
+        assertTrue(events.get(0).contains(reason));
+        assertTrue(events.get(0).contains("on gpu"));
+
+        // When CPU FP16 succeeds, fallback is not invoked and nothing is logged
+        warnings.clear();
+        events.clear();
+        AtomicBoolean fallbackCalled = new AtomicBoolean(false);
+        boolean okPrimary = MidasDepthSource.buildWithFallback(resolved.route,
+                new MidasDepthSource.RouteBuilder() {
+                    @Override
+                    public boolean buildCpuFp16(MidasDepthSource.Route route) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean buildFallback(MidasDepthSource.Route fallback) {
+                        fallbackCalled.set(true);
+                        return true;
+                    }
+
+                    @Override
+                    public String lastCpuFp16Error() {
+                        return null;
+                    }
+
+                    @Override
+                    public String activeRuntimeDescription() {
+                        return resolved.route.label();
+                    }
+                }, log);
+        assertTrue(okPrimary);
+        assertFalse(fallbackCalled.get());
+        assertTrue(warnings.isEmpty());
+        assertTrue(events.isEmpty());
+    }
+
+    // --- Backend selection & scheduling knobs ---
 
     @Test
     public void cpu16BackendUsesFp16ModelDefaultFourThreadsNicePlusOneAndNoRenderCoreExclude() {
         MidasDepthSource.ResolvedRoute res = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "", "", BUNDLED, fixedSizes());
         assertEquals(MidasDepthSource.Backend.CPU_FP16, res.route.backend);
         assertFalse(res.route.gpu);
         assertTrue(res.route.fallbackToGpu);
@@ -159,7 +556,6 @@ public class DepthBackendRoutingTest {
         assertEquals("zipdepth_512x288_fp16.tflite on cpu fp16 (4 threads)", res.route.label());
         assertTrue(MidasDepthSource.usesCpuDelegate(res.route));
         assertTrue(res.backendOverridden);
-        assertFalse(res.fellBackFromCpuFp16);
         assertTrue(res.warnings.isEmpty());
     }
 
@@ -167,8 +563,9 @@ public class DepthBackendRoutingTest {
     public void gpuAndCpu8OverridesForceRespectiveRoutesAndKeepHistoricScheduling() {
         // Force GPU on gen1 PC streaming (normally cpu8); nice & avoidrender must be ignored
         MidasDepthSource.ResolvedRoute forcedGpu = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, false, true,
-                " GPU ", "", "", "5", "1", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, false,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                " GPU ", "", "", "5", "1", () -> BUNDLED, fixedSizes(), null);
         assertEquals(MidasDepthSource.Backend.GPU, forcedGpu.route.backend);
         assertEquals("zipdepth_512x288_fp16.tflite", forcedGpu.route.asset);
         assertEquals(new DepthSize(512, 288), forcedGpu.route.size);
@@ -176,10 +573,11 @@ public class DepthBackendRoutingTest {
         assertFalse(forcedGpu.route.avoidRenderCore);
         assertTrue(forcedGpu.backendOverridden);
 
-        // Force cpu8 on gen1 local playback (normally gpu); nice & avoidrender must be ignored
+        // Force cpu8 on gen1 local playback (normally cpu16); nice & avoidrender must be ignored
         MidasDepthSource.ResolvedRoute forcedCpu8 = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "Cpu8", "", "", "5", "1", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "Cpu8", "", "", "5", "1", () -> BUNDLED, fixedSizes(), null);
         assertEquals(MidasDepthSource.Backend.CPU, forcedCpu8.route.backend);
         assertEquals("zipdepth_256_int8dr.tflite", forcedCpu8.route.asset);
         assertEquals(DepthSize.square(256), forcedCpu8.route.size);
@@ -193,47 +591,50 @@ public class DepthBackendRoutingTest {
     public void unknownBackendPropertyWarnsAndKeepsDefault() {
         MidasDepthSource.ResolvedRoute res = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "nnapi", "", "", BUNDLED, fixedSizes(), fp16Supported());
-        assertEquals(MidasDepthSource.Backend.GPU, res.route.backend);
-        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, res.route.nice);
+                "nnapi", "", "", BUNDLED, fixedSizes());
+        assertEquals(MidasDepthSource.Backend.CPU_FP16, res.route.backend);
+        assertEquals(MidasDepthSource.CPU_FP16_DEFAULT_NICE, res.route.nice);
         assertFalse(res.route.avoidRenderCore);
         assertFalse(res.backendOverridden);
         assertEquals(1, res.warnings.size());
         assertTrue(res.warnings.get(0).contains("nnapi"));
     }
 
-    // --- F2 & F5: cpu16-only avoidrender and nice knobs ---
-
     @Test
     public void avoidRenderCoreIsOptInForCpu16Only() {
         MidasDepthSource.ResolvedRoute offDefault = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "", "", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "", "", () -> BUNDLED, fixedSizes(), null);
         assertFalse(offDefault.route.avoidRenderCore);
 
         MidasDepthSource.ResolvedRoute offExplicit = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "", "0", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "", "0", () -> BUNDLED, fixedSizes(), null);
         assertFalse(offExplicit.route.avoidRenderCore);
         assertTrue(offExplicit.warnings.isEmpty());
 
         MidasDepthSource.ResolvedRoute on = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "", "1", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "", "1", () -> BUNDLED, fixedSizes(), null);
         assertTrue(on.route.avoidRenderCore);
         assertTrue(on.routeSummary().contains("avoidrender 1"));
         assertTrue(on.warnings.isEmpty());
 
         MidasDepthSource.ResolvedRoute bad = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "", "maybe", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "", "maybe", () -> BUNDLED, fixedSizes(), null);
         assertFalse(bad.route.avoidRenderCore);
         assertEquals(1, bad.warnings.size());
 
         // Ignored on default gen1 int8dr CPU route even if set
         MidasDepthSource.ResolvedRoute gen1Default = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, false, true,
-                "", "", "", "", "1", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, false,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "", "1", () -> BUNDLED, fixedSizes(), null);
         assertEquals(MidasDepthSource.Backend.CPU, gen1Default.route.backend);
         assertFalse(gen1Default.route.avoidRenderCore);
     }
@@ -255,77 +656,45 @@ public class DepthBackendRoutingTest {
         assertEquals(Integer.valueOf(10), MidasDepthSource.parseNiceProperty("15"));
 
         MidasDepthSource.ResolvedRoute clampedLow = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "-9", "", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "-9", "", () -> BUNDLED, fixedSizes(), null);
         assertEquals(-4, clampedLow.route.nice);
         assertTrue(clampedLow.warnings.isEmpty());
 
         MidasDepthSource.ResolvedRoute zero = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "0", "", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "0", "", () -> BUNDLED, fixedSizes(), null);
         assertEquals(0, zero.route.nice);
 
         MidasDepthSource.ResolvedRoute clampedHigh = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "15", "", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "15", "", () -> BUNDLED, fixedSizes(), null);
         assertEquals(10, clampedHigh.route.nice);
 
         MidasDepthSource.ResolvedRoute invalid = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "", "", "urgent", "", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, true,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "cpu16", "", "", "urgent", "", () -> BUNDLED, fixedSizes(), null);
         assertEquals(MidasDepthSource.CPU_FP16_DEFAULT_NICE, invalid.route.nice);
         assertEquals(1, invalid.warnings.size());
 
         // Ignored on default gen1 int8dr route (stays historic -1)
         MidasDepthSource.ResolvedRoute gen1Default = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, false, true,
-                "", "", "", "4", "", () -> BUNDLED, fixedSizes(), fp16Supported());
+                MidasDepthSource.ZIPDEPTH, true, false,
+                PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO, true,
+                "", "", "", "4", "", () -> BUNDLED, fixedSizes(), null);
         assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, gen1Default.route.nice);
     }
 
-    // --- F3: CPU FP16 probe & runtime fallback target the session's normal default route ---
-
     @Test
-    public void cpu16FallsBackToGpuOnLocalMediaWhenHardwareLacksFp16() {
-        String why = "CPU lacks ARMv8.2 FP16 arithmetic (AT_HWCAP=0x1, missing FPHP ASIMDHP)";
-        MidasDepthSource.ResolvedRoute res = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "4", "", "3", "1", () -> BUNDLED, fixedSizes(), fp16Unsupported(why));
-        assertTrue(res.fellBackFromCpuFp16);
-        assertEquals(why, res.fallbackReason);
-        assertEquals(MidasDepthSource.Backend.GPU, res.route.backend);
-        assertEquals("zipdepth_512x288_fp16.tflite", res.route.asset);
-        assertEquals(new DepthSize(512, 288), res.route.size);
-        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, res.route.nice);
-        assertFalse(res.route.avoidRenderCore);
-        assertTrue(res.routeSummary().startsWith("cpu16->fallback"));
-        assertFalse(res.warnings.isEmpty());
-        assertTrue(res.warnings.get(0).contains(why));
-    }
-
-    @Test
-    public void cpu16FallsBackToCpu8OnGen1StreamWhenDelegateFails() {
-        String why = "XNNPACK delegate FORCE_FP16 flag mismatch";
-        MidasDepthSource.ResolvedRoute res = MidasDepthSource.resolveRoute(
-                MidasDepthSource.ZIPDEPTH, true, false, true,
-                "cpu16", "4", "", "3", "1", () -> BUNDLED, fixedSizes(), fp16Unsupported(why));
-        assertTrue(res.fellBackFromCpuFp16);
-        assertEquals(why, res.fallbackReason);
-        assertEquals(MidasDepthSource.Backend.CPU, res.route.backend);
-        assertEquals("zipdepth_256_int8dr.tflite", res.route.asset);
-        assertEquals(DepthSize.square(256), res.route.size);
-        assertEquals(2, res.route.threads);
-        assertEquals(MidasDepthSource.DEFAULT_DEPTH_THREAD_NICE, res.route.nice);
-        assertFalse(res.route.avoidRenderCore);
-        assertFalse(res.route.fallbackToGpu);
-    }
-
-    @Test
-    public void cpu16RuntimeFallbackRouteMatchesNormalSessionDefault() {
+    public void cpu16RuntimeFallbackRouteMatchesNonFp16Route() {
         // Gen 1 local playback: runtime fallback is GPU 512x288 (even if model was overridden)
         MidasDepthSource.ResolvedRoute local = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "4", "base_448x256_fp16.tflite", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "4", "base_448x256_fp16.tflite", BUNDLED, fixedSizes());
         MidasDepthSource.Route localFb = MidasDepthSource.runtimeFallbackRoute(local.route);
         assertEquals(MidasDepthSource.Backend.GPU, localFb.backend);
         assertEquals("zipdepth_512x288_fp16.tflite", localFb.asset);
@@ -336,7 +705,7 @@ public class DepthBackendRoutingTest {
         // Gen 1 PC streaming: runtime fallback is 256 int8dr on 2 CPU threads, NOT 512x288 FP32
         MidasDepthSource.ResolvedRoute stream = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, false, true,
-                "cpu16", "4", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "4", "", BUNDLED, fixedSizes());
         MidasDepthSource.Route streamFb = MidasDepthSource.runtimeFallbackRoute(stream.route);
         assertEquals(MidasDepthSource.Backend.CPU, streamFb.backend);
         assertEquals("zipdepth_256_int8dr.tflite", streamFb.asset);
@@ -348,7 +717,7 @@ public class DepthBackendRoutingTest {
         // MiDaS on Gen 2: runtime fallback is MiDaS on GPU 256x256
         MidasDepthSource.ResolvedRoute midas = MidasDepthSource.resolveRoute(
                 MidasDepthSource.MIDAS, false, true, true,
-                "cpu16", "4", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "4", "", BUNDLED, fixedSizes());
         MidasDepthSource.Route midasFb = MidasDepthSource.runtimeFallbackRoute(midas.route);
         assertEquals(MidasDepthSource.Backend.GPU, midasFb.backend);
         assertEquals("midas_v21_small_256_fp16.tflite", midasFb.asset);
@@ -426,22 +795,22 @@ public class DepthBackendRoutingTest {
     public void cpu16RespectsClampedThreadsOverrideAndWarnsOnGarbage() {
         MidasDepthSource.ResolvedRoute low = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "1", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "1", "", BUNDLED, fixedSizes());
         assertEquals(2, low.route.threads);
 
         MidasDepthSource.ResolvedRoute mid = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "3", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "3", "", BUNDLED, fixedSizes());
         assertEquals(3, mid.route.threads);
 
         MidasDepthSource.ResolvedRoute high = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "8", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "8", "", BUNDLED, fixedSizes());
         assertEquals(4, high.route.threads);
 
         MidasDepthSource.ResolvedRoute bad = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
-                "cpu16", "fast", "", BUNDLED, fixedSizes(), fp16Supported());
+                "cpu16", "fast", "", BUNDLED, fixedSizes());
         assertEquals(4, bad.route.threads);
         assertEquals(1, bad.warnings.size());
     }
@@ -479,7 +848,7 @@ public class DepthBackendRoutingTest {
         MidasDepthSource.ResolvedRoute r448 = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
                 "cpu16", "4", "base_448x256_fp16.tflite",
-                BUNDLED, fixedSizes(), fp16Supported());
+                BUNDLED, fixedSizes());
         assertEquals("base_448x256_fp16.tflite", r448.route.asset);
         assertEquals(new DepthSize(448, 256), r448.route.size);
         assertTrue(r448.modelOverridden);
@@ -488,7 +857,7 @@ public class DepthBackendRoutingTest {
         MidasDepthSource.ResolvedRoute r384 = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
                 "cpu16", "3", "base_384x224_fp16.tflite",
-                BUNDLED, fixedSizes(), fp16Supported());
+                BUNDLED, fixedSizes());
         assertEquals("base_384x224_fp16.tflite", r384.route.asset);
         assertEquals(new DepthSize(384, 224), r384.route.size);
         assertEquals(3, r384.route.threads);
@@ -500,7 +869,7 @@ public class DepthBackendRoutingTest {
         MidasDepthSource.ResolvedRoute unbundled = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
                 "cpu16", "4", "../evil.tflite",
-                BUNDLED, fixedSizes(), fp16Supported());
+                BUNDLED, fixedSizes());
         assertEquals("zipdepth_512x288_fp16.tflite", unbundled.route.asset);
         assertEquals(new DepthSize(512, 288), unbundled.route.size);
         assertFalse(unbundled.modelOverridden);
@@ -514,7 +883,7 @@ public class DepthBackendRoutingTest {
         MidasDepthSource.ResolvedRoute oversized = MidasDepthSource.resolveRoute(
                 MidasDepthSource.ZIPDEPTH, true, true, true,
                 "cpu16", "4", "base_448x256_fp16.tflite",
-                BUNDLED, badShapeReader, fp16Supported());
+                BUNDLED, badShapeReader);
         assertEquals("zipdepth_512x288_fp16.tflite", oversized.route.asset);
         assertEquals(new DepthSize(512, 288), oversized.route.size);
         assertFalse(oversized.modelOverridden);

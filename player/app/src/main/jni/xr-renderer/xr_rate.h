@@ -123,11 +123,13 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz);
 // After a cut the budget is given this long to show it before the next move
 #define DEPTH_HOLD_NS 10000000000LL
 // The budget has to hold this long without a break before the rate climbs a
-// step. Each step up that the budget then fails doubles it, up to
-// DEPTH_RECOVER_MAX_NS, and a step up that holds DEPTH_RAISE_HELD_NS puts it
-// back.
+// step. A step up followed by a cut within DEPTH_RAISE_FAIL_NS doubles the
+// wait before the next raise attempt, up to DEPTH_RECOVER_MAX_NS (240 s), and
+// a step up that holds at the ceiling for at least DEPTH_RAISE_HELD_NS (and
+// the current wait) puts it back.
 #define DEPTH_RECOVER_NS 30000000000LL
-#define DEPTH_RECOVER_MAX_NS 300000000000LL
+#define DEPTH_RECOVER_MAX_NS 240000000000LL
+#define DEPTH_RAISE_FAIL_NS 10000000000LL
 #define DEPTH_RAISE_HELD_NS 120000000000LL
 
 // The preference's value in range
@@ -170,10 +172,11 @@ void depthGateTaken(DepthGate* g, int64_t nowNs, int perSecond);
 
 // The depth rate spent before the display rate. Over budget, the target is
 // halved first, down to DEPTH_RATE_MIN, each cut held DEPTH_HOLD_NS before
-// another; only past that does the display step down. After the recovery wait
-// of held budget it doubles again, a step at a time, up to the preference,
-// but never past half of the last target the budget failed at this session,
-// so a rate the headset cannot hold is not tried again and again.
+// another; only past that does the display step down. After recoverNs (30 s
+// initially) of uninterrupted held windows, the target climbs back one step
+// at a time (e.g. 5->10->20) up to the preference. If a raise is followed by
+// a cut within DEPTH_RAISE_FAIL_NS (10 s), the recovery wait doubles up to
+// DEPTH_RECOVER_MAX_NS (240 s). Reset on a new playback session.
 typedef struct {
     // The preference and what the gate runs at now, maps a second
     int cap;
@@ -185,26 +188,20 @@ typedef struct {
     // The runtime says a CPU or GPU domain is throttled, which keeps the
     // target from climbing
     int throttled;
-    // The last target the budget failed at, 0 for none. A throttle is the
-    // runtime's doing and does not count.
-    int failedTarget;
     // The held budget the next step up waits for, and when the last step up
     // was, 0 once it has been judged
     int64_t recoverNs;
     int64_t raisedNs;
-    // The failed target's ceiling has been said since the last cut
-    int cappedSaid;
 } DepthGovernor;
 
 void depthGovernorStart(DepthGovernor* g, int cap);
 
 // A new preference, mid session or at its start. A different one starts the
-// governor again at it, the failed target and the recovery wait forgotten,
-// and returns 1; the same one changes nothing and returns 0.
+// governor again at it, the recovery wait forgotten, and returns 1; the same
+// one changes nothing and returns 0.
 int depthGovernorSetCap(DepthGovernor* g, int cap);
 
-// The most the target climbs back to: the preference, or half the failed
-// target if there is one, though never under DEPTH_RATE_MIN
+// The most the target climbs back to: the preference cap.
 int depthGovernorCeiling(const DepthGovernor* g);
 
 // The recovery wait after a step up fails: doubled, up to DEPTH_RECOVER_MAX_NS

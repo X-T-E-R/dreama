@@ -227,6 +227,17 @@ enum class DepthQualityMode {
     QUALITY,
 }
 
+enum class DepthBackendMode(val prefValue: String) {
+    AUTO(PreferenceConfiguration.VR_DEPTH_BACKEND_AUTO),
+    CPU(PreferenceConfiguration.VR_DEPTH_BACKEND_CPU),
+    GPU(PreferenceConfiguration.VR_DEPTH_BACKEND_GPU);
+
+    companion object {
+        fun fromPref(value: String?): DepthBackendMode =
+            entries.firstOrNull { it.prefValue == value } ?: AUTO
+    }
+}
+
 enum class ScreenSizePreset(val decimeters: Int, val fovDeg: Float) {
     SMALL(22, 40f),
     MEDIUM(30, 50f),
@@ -323,6 +334,7 @@ data class Depth3dSettingsSnapshot(
     val depthStrength: DepthStrength,
     val depthQuality: DepthQualityMode,
     val actualDepthRate: Int,
+    val depthBackend: DepthBackendMode = DepthBackendMode.AUTO,
     val depthAligned: Boolean = PreferenceConfiguration.DEFAULT_VR_DEPTH_ALIGNED,
     val sharpening: Boolean,
     val supersampling: Boolean,
@@ -398,6 +410,7 @@ object StreamSettingsMapper {
     const val KEY_DEPTH_SOURCE = PreferenceConfiguration.VR_DEPTH_SOURCE_PREF_STRING
     const val KEY_SEPARATION = PreferenceConfiguration.VR_SEPARATION_PREF_STRING
     const val KEY_DEPTH_RATE = "seekbar_vr_inference_cadence"
+    const val KEY_DEPTH_BACKEND = PreferenceConfiguration.VR_DEPTH_BACKEND_PREF_STRING
     const val KEY_DEPTH_ALIGNED = PreferenceConfiguration.VR_DEPTH_ALIGNED_PREF_STRING
     const val KEY_SHARPENING = PreferenceConfiguration.VR_SHARPENING_PREF_STRING
     const val KEY_SUPERSAMPLING = PreferenceConfiguration.VR_SUPERSAMPLING_PREF_STRING
@@ -545,6 +558,7 @@ object StreamSettingsMapper {
             depthStrength = depthStrength,
             depthQuality = depthQuality,
             actualDepthRate = cfg.vrDepthRate,
+            depthBackend = DepthBackendMode.fromPref(cfg.vrDepthBackend),
             depthAligned = cfg.vrDepthAligned,
             sharpening = cfg.vrSharpening != 0,
             supersampling = cfg.vrSupersampling != 0,
@@ -692,6 +706,10 @@ object StreamSettingsMapper {
             DepthQualityMode.QUALITY -> XrShared.DEPTH_RATE_DEFAULT
         }
         store.putInt(KEY_DEPTH_RATE, rate)
+    }
+
+    fun setDepthBackend(store: PrefsStore, backend: DepthBackendMode) {
+        store.putString(KEY_DEPTH_BACKEND, backend.prefValue)
     }
 
     fun setDepthAligned(store: PrefsStore, enabled: Boolean) {
