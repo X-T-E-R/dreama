@@ -425,7 +425,8 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_DEPTH_LOGO_MASK "debug.dreama.depth.logomask"
 // 1 enables the optional horizontal foreground cone pass (R=8, slope=0.08), 0 off (default).
 #define PROP_DEPTH_CONE "debug.dreama.depth.cone"
-// 1 enables subject-anchored auto-convergence (default), 0 uses fixed user convergence.
+// 1 enables subject-anchored auto-convergence (local playback default on;
+// PC streaming default off unless explicitly set to 1), 0 forces fixed user convergence.
 #define PROP_DEPTH_AUTOCONV "debug.dreama.depth.autoconv"
 // 1 enables 4-tap horizontal Catmull-Rom + anti-ringing warp colour read (default), 0 bilinear.
 #define PROP_WARP_CUBIC "debug.dreama.warp.cubic"
@@ -494,9 +495,10 @@ typedef struct XrCompositionLayerSettingsFB {
 #define RATE_LOG_WINDOWS 5
 
 // Pixels of the frame the shift fades to nothing over at each side edge, and
-// the most the property can ask for. Raised to 24 px with auto-convergence so
-// ~11 px/eye background shifts fade cleanly without smearing the side edge.
-#define EDGE_FADE_PX 24
+// the most the property can ask for. Stays 8 px when auto-convergence is off,
+// rising to EDGE_FADE_AUTOCONV_PX (24 px) only while auto-convergence is active.
+#define EDGE_FADE_PX DEPTH_EDGE_FADE_DEFAULT_PX
+#define EDGE_FADE_AUTOCONV_PX DEPTH_EDGE_FADE_AUTOCONV_PX
 #define EDGE_FADE_MAX_PX 64
 // Texels each eye's rectangle comes in by on the side by side axis
 #define SEAM_INSET_TEXELS 1
@@ -564,6 +566,10 @@ typedef struct XrCtx {
 
     int videoWidth;
     int videoHeight;
+    // Actual current decoder video dimensions for OES warp texel-centre sampling
+    // (updated on ExoPlayer onVideoSizeChanged / MediaCodec output format change).
+    atomic_int sourceVideoWidth;
+    atomic_int sourceVideoHeight;
 
     // Stereo test path. When stereoMode is not OFF the swapchain is double
     // wide and each eye gets its own warped copy of the frame
@@ -614,9 +620,10 @@ typedef struct XrCtx {
     // upsample/offset/warp/convergence stay aligned with the slot.
     DepthCropRect depthSlotCrop[DEPTH_TEX_COUNT];
     float depthSlotConv[DEPTH_TEX_COUNT];
-    int depthSlotConvSnap[DEPTH_TEX_COUNT];
+    uint64_t depthSlotConvSnapSeq[DEPTH_TEX_COUNT];
     uint64_t depthSlotMapSeq[DEPTH_TEX_COUNT];
     uint64_t depthStageMapSeq;
+    DepthAutoConvSnapTracker depthStageSnapTracker;
 
     // Second context in the same share group for the depth thread. Inference
     // takes longer than a display frame, so it cannot run on the frame loop.
@@ -652,6 +659,9 @@ typedef struct XrCtx {
     DepthCropRect pairCrop[DEPTH_PAIRS];
     int pairAlignSlot[DEPTH_PAIRS];
     uint64_t pairAlignSeq[DEPTH_PAIRS];
+    uint32_t pairSeekSeq[DEPTH_PAIRS];
+    uint32_t pairNewVideoSeq[DEPTH_PAIRS];
+    uint32_t pairAlignResetSeq[DEPTH_PAIRS];
     int pairCutFlags[DEPTH_PAIRS];
     int pairReturnedToBefore[DEPTH_PAIRS];
     float* modelInput[DEPTH_PAIRS];
@@ -781,7 +791,7 @@ typedef struct XrCtx {
     DepthCropRect alignDepthCrop[DEPTH_ALIGN_RING_SLOTS];
     int alignDepthIsCut[DEPTH_ALIGN_RING_SLOTS];
     float alignDepthConv[DEPTH_ALIGN_RING_SLOTS];
-    int alignDepthConvSnap[DEPTH_ALIGN_RING_SLOTS];
+    uint64_t alignDepthConvSnapSeq[DEPTH_ALIGN_RING_SLOTS];
     uint64_t alignDepthMapSeq[DEPTH_ALIGN_RING_SLOTS];
     _Atomic uint64_t alignDepthSeq[DEPTH_ALIGN_RING_SLOTS];
     GLuint alignBlendDepthTex;
@@ -894,6 +904,7 @@ typedef struct XrCtx {
     // says otherwise. Pixels for the fade, 0 or 1 for the rest.
     int srcInsetOn;
     int edgeFadePx;
+    int edgeFadeOverride; // -1 unset (auto: 24 when auto-conv active, 8 otherwise)
     int depthCubic;
     int warpCubic;
     int seamInset;
@@ -905,10 +916,8 @@ typedef struct XrCtx {
     float activeConvergence;
     DepthAutoConvFilter autoConv;
     int64_t autoConvLastNs;
-    uint64_t autoConvLastMapSeq;
+    uint64_t autoConvLastSnapSeq;
     uint32_t autoConvNewVideoSeen;
-    uint32_t autoConvAlignResetSeen;
-    uint32_t autoConvSeekSeen;
     float separationOverride;
     float distanceOverride;
     float screenOverride;
@@ -2125,12 +2134,17 @@ typedef struct XrCtx {
     GLuint timerQueries[2];
     int timerSlot;
     int timerPending[2];
+    int timerWarpCubic[2];
     // A query whose result never lands would wedge the pair forever, since
     // the slot only flips once the outstanding one is collected
     int timerPendingFrames[2];
     int64_t gpuTotalNs;
     int64_t gpuMaxNs;
     long gpuSamples;
+    int64_t gpuCubicOnTotalNs;
+    long gpuCubicOnSamples;
+    int64_t gpuCubicOffTotalNs;
+    long gpuCubicOffSamples;
     // Samples the plausibility filter refused, and the last raw value it saw,
     // so a starved window can say what the driver was returning
     long gpuDropped;

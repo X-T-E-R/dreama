@@ -262,6 +262,12 @@ static jlong captureDepthInputImpl(XrCtx* ctx, const float* texMatrix, int pair,
     ctx->pairCrop[pair] = crop;
     ctx->pairAlignSlot[pair] = alignSlot;
     ctx->pairAlignSeq[pair] = alignSeq;
+    // Tag each captured source frame with the seek/reset/new-video generation
+    // active when it was captured so pre-seek in-flight frames never consume a
+    // post-seek convergence snap.
+    ctx->pairSeekSeq[pair] = atomic_load_explicit(&ctx->depthSeekSeq, memory_order_acquire);
+    ctx->pairNewVideoSeq[pair] = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
+    ctx->pairAlignResetSeq[pair] = atomic_load_explicit(&ctx->depthAlignResetSeq, memory_order_acquire);
 
     glUseProgram(ctx->downscaleProgram);
     glActiveTexture(GL_TEXTURE0);
@@ -1136,7 +1142,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         depthLogoReset(&ctx->depthLogo);
         ctx->depthLogoNs = startNs;
     }
-    int convSnap = ((resets & DEPTH_RESET_RANGE) != 0 || seqReset) ? 1 : 0;
+    // Monotonic snap counter tied to range-resetting cuts and to the captured
+    // frame's own seek/new-video/align-reset generation (not live global seq,
+    // so an in-flight pre-seek frame cannot steal the post-seek snap).
+    uint64_t convSnapSeq = depthAutoConvSnapTrackerStep(
+            &ctx->depthStageSnapTracker,
+            (resets & DEPTH_RESET_RANGE) != 0,
+            ctx->pairSeekSeq[pair],
+            ctx->pairNewVideoSeq[pair],
+            ctx->pairAlignResetSeq[pair]);
     if (logoEnabled && cropChanged && ctx->depthLogo.seeded) {
         depthLogoRemapCrop(&ctx->depthLogo, ctx->depthScratch, prevCrop, crop);
     }
@@ -1318,7 +1332,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             ctx->alignDepthCrop[alignSlot] = crop;
             ctx->alignDepthIsCut[alignSlot] = (ctx->pairCutFlags[pair] & DEPTH_CUT_JUMP) != 0;
             ctx->alignDepthConv[alignSlot] = subjectBase;
-            ctx->alignDepthConvSnap[alignSlot] = convSnap;
+            ctx->alignDepthConvSnapSeq[alignSlot] = convSnapSeq;
             ctx->alignDepthMapSeq[alignSlot] = mapSeq;
             atomic_store_explicit(&ctx->alignDepthSeq[alignSlot], alignSeq, memory_order_release);
         }
@@ -1331,7 +1345,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             ctx->depthFences[writeIndex] = fence;
             ctx->depthSlotCrop[writeIndex] = crop;
             ctx->depthSlotConv[writeIndex] = subjectBase;
-            ctx->depthSlotConvSnap[writeIndex] = convSnap;
+            ctx->depthSlotConvSnapSeq[writeIndex] = convSnapSeq;
             ctx->depthSlotMapSeq[writeIndex] = mapSeq;
             atomic_store_explicit(&ctx->depthStagedIndex, writeIndex, memory_order_release);
         }
@@ -1535,7 +1549,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         ctx->alignDepthCrop[alignSlot] = crop;
         ctx->alignDepthIsCut[alignSlot] = (ctx->pairCutFlags[pair] & DEPTH_CUT_JUMP) != 0;
         ctx->alignDepthConv[alignSlot] = subjectBase;
-        ctx->alignDepthConvSnap[alignSlot] = convSnap;
+        ctx->alignDepthConvSnapSeq[alignSlot] = convSnapSeq;
         ctx->alignDepthMapSeq[alignSlot] = mapSeq;
         atomic_store_explicit(&ctx->alignDepthSeq[alignSlot], alignSeq, memory_order_release);
     }
@@ -1556,7 +1570,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         ctx->depthFences[writeIndex] = fence;
         ctx->depthSlotCrop[writeIndex] = crop;
         ctx->depthSlotConv[writeIndex] = subjectBase;
-        ctx->depthSlotConvSnap[writeIndex] = convSnap;
+        ctx->depthSlotConvSnapSeq[writeIndex] = convSnapSeq;
         ctx->depthSlotMapSeq[writeIndex] = mapSeq;
 
         // Index, crop rect, convergence target and fence go out together under one
@@ -1644,6 +1658,21 @@ Java_com_limelight_binding_video_XrRenderer_nativeNotifyDepthSeek(
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx != NULL) {
         atomic_fetch_add_explicit(&ctx->depthSeekSeq, 1, memory_order_release);
+    }
+}
+
+// Updates the actual decoded OES texture dimensions whenever ExoPlayer
+// (adaptive HLS/DASH variant switch) or MediaCodec reports a new video size.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetSourceVideoSize(
+        JNIEnv* env, jobject thiz, jlong handle, jint width, jint height) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL && width > 0 && height > 0) {
+        int prevW = atomic_exchange_explicit(&ctx->sourceVideoWidth, width, memory_order_relaxed);
+        int prevH = atomic_exchange_explicit(&ctx->sourceVideoHeight, height, memory_order_relaxed);
+        if (prevW != width || prevH != height) {
+            LOGI("XR source video size updated: %dx%d -> %dx%d", prevW, prevH, width, height);
+        }
     }
 }
 

@@ -1055,6 +1055,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->envResTier = envResTier;
     ctx->videoWidth = width;
     ctx->videoHeight = height;
+    atomic_init(&ctx->sourceVideoWidth, width);
+    atomic_init(&ctx->sourceVideoHeight, height);
     // The display is asked for a rate to match
     ctx->streamFps = fps;
     ctx->perfLevel = PERF_LEVEL_SUSTAINED_HIGH;
@@ -1090,7 +1092,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     atomic_init(&ctx->depthGammaPct, DEPTH_GAMMA_DEFAULT_PCT);
     atomic_init(&ctx->depthLogoMaskEnabled, 1);
     atomic_init(&ctx->depthConeEnabled, 0);
-    atomic_init(&ctx->depthAutoConvEnabled, 1);
+    atomic_init(&ctx->depthAutoConvEnabled, depthAutoConvDefaultEnabled(ctx->localMedia));
+    depthAutoConvSnapTrackerInit(&ctx->depthStageSnapTracker);
     atomic_init(&ctx->depthPlaybackPaused, 0);
     atomic_init(&ctx->depthSeekSeq, 0);
     atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
@@ -1135,6 +1138,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // the comparison.
     ctx->srcInsetOn = 1;
     ctx->edgeFadePx = EDGE_FADE_PX;
+    ctx->edgeFadeOverride = -1;
     ctx->depthCubic = 0;
     ctx->warpCubic = 1;
     ctx->seamInset = 1;

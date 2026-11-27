@@ -777,6 +777,8 @@ public class LocalPlayerXR extends Activity
         });
         p.setVideoSurface(r.getInputSurface());
         DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
+        VideoSize curSize = p.getVideoSize();
+        DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
         if (alignRenderersFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
@@ -1117,6 +1119,7 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onVideoSizeChanged(VideoSize size) {
             if (size.width > 0 && size.height > 0) {
+                DepthPlaybackSignals.dispatchVideoSizeChanged(renderer, size.width, size.height);
                 if (sessionW <= 0 || sessionH <= 0) {
                     sessionW = size.width;
                     sessionH = size.height;

@@ -627,7 +627,8 @@ void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive)
 // the render thread so upsample (bar fill), offset search, warp, show-depth,
 // and overlay foreground depth (via activeConvergenceBits) stay consistent.
 static float stepFrameConvergence(XrCtx* ctx, int haveDepth, int nativeStereoSrc,
-                                  float slotConvBase, int slotConvSnap, uint64_t slotMapSeq) {
+                                  float slotConvBase, uint64_t slotConvSnapSeq,
+                                  uint64_t slotMapSeq, int* outAutoActive) {
     int64_t now = nowNs();
     int autoKnob = atomic_load_explicit(&ctx->depthAutoConvEnabled, memory_order_relaxed) != 0;
     float convOverride = ctx->convergenceOverride;
@@ -635,6 +636,9 @@ static float stepFrameConvergence(XrCtx* ctx, int haveDepth, int nativeStereoSrc
             && haveDepth && !nativeStereoSrc
             && ctx->stereoMode == DEPTH_MODE_MODEL
             && slotMapSeq > 0;
+    if (outAutoActive != NULL) {
+        *outAutoActive = autoActive;
+    }
 
     float frameConv;
     if (!autoActive) {
@@ -644,21 +648,12 @@ static float stepFrameConvergence(XrCtx* ctx, int haveDepth, int nativeStereoSrc
     }
     else {
         uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
-        uint32_t resetSeq = atomic_load_explicit(&ctx->depthAlignResetSeq, memory_order_acquire);
-        uint32_t seekSeq = atomic_load_explicit(&ctx->depthSeekSeq, memory_order_acquire);
-        if (newVidSeq != ctx->autoConvNewVideoSeen
-                || resetSeq != ctx->autoConvAlignResetSeen
-                || seekSeq != ctx->autoConvSeekSeen) {
+        if (newVidSeq != ctx->autoConvNewVideoSeen) {
             ctx->autoConvNewVideoSeen = newVidSeq;
-            ctx->autoConvAlignResetSeen = resetSeq;
-            ctx->autoConvSeekSeen = seekSeq;
             depthAutoConvReset(&ctx->autoConv);
         }
-        int mapChanged = (slotMapSeq != ctx->autoConvLastMapSeq);
-        if (mapChanged) {
-            ctx->autoConvLastMapSeq = slotMapSeq;
-        }
-        int snap = !ctx->autoConv.initialized || (mapChanged && slotConvSnap != 0);
+        int snap = depthAutoConvShouldSnap(&ctx->autoConv, slotConvSnapSeq,
+                                           &ctx->autoConvLastSnapSeq);
         float target = depthAutoConvApplyBias(slotConvBase, ctx->convergence);
         float dtSec = ctx->autoConvLastNs > 0 ? (float)(now - ctx->autoConvLastNs) / 1e9f : 0.0f;
         ctx->autoConvLastNs = now;
@@ -689,7 +684,7 @@ static float stepFrameConvergence(XrCtx* ctx, int haveDepth, int nativeStereoSrc
 static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
                                    const float* texMatrix, GLuint depthTex, int haveDepth,
                                    DepthCropRect slotCrop, float slotConvBase,
-                                   int slotConvSnap, uint64_t slotMapSeq,
+                                   uint64_t slotConvSnapSeq, uint64_t slotMapSeq,
                                    int nativeStereoSrc, float separation) {
     int depthGaveUp = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
     int warping = ctx->swapchainStereo && (nativeStereoSrc
@@ -700,8 +695,10 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
             && ctx->stereoMode == DEPTH_MODE_MODEL && ctx->depthModelGlReady
             && ctx->upsampleEnabled;
     int occluding = upsampling && ctx->occlusionEnabled && separation > 0.0f;
+    int autoConvActive = 0;
     float frameConv = stepFrameConvergence(ctx, haveDepth, nativeStereoSrc,
-                                           slotConvBase, slotConvSnap, slotMapSeq);
+                                           slotConvBase, slotConvSnapSeq, slotMapSeq,
+                                           &autoConvActive);
 
     // Capture frames do readbacks and file writes inside what would be the
     // query window, which both ruins the number and, on this driver, leaves a
@@ -842,7 +839,12 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     glUniform1f(uConvergence, frameConv);
     glUniform1f(uDispTexels, separation * ctx->upsampleWidth);
     glUniform1f(uLowResWidth, (float)ctx->upsampleWidth);
-    glUniform1f(uFrameWidth, (float)ctx->videoWidth);
+    int srcTexW = depthWarpSourceWidth(
+            use2D, ctx->alignRingW,
+            atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed),
+            ctx->videoWidth);
+    int edgeFadePx = depthEffectiveEdgeFadePx(autoConvActive, ctx->edgeFadeOverride);
+    glUniform1f(uFrameWidth, (float)srcTexW);
 
     // Mono is a single full width draw with zero disparity, which with the 3D
     // switched off lands in the left half of the double wide chain. Stereo
@@ -850,10 +852,10 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // half, with opposite disparity signs
     int eyes = warping ? 2 : 1;
 
-    // Half a texel of the frame, which the shifted sample is held inside, or
-    // with the clamp off a whole frame outside either edge, so nothing is held
-    glUniform1f(uSrcInset, ctx->srcInsetOn ? 0.5f / (float)ctx->videoWidth : -1.0f);
-    glUniform1f(uEdgeFade, (float)ctx->edgeFadePx / (float)ctx->videoWidth);
+    // Half a texel of the sampled source texture, which the shifted sample is
+    // held inside, or with the clamp off a whole frame outside either edge.
+    glUniform1f(uSrcInset, ctx->srcInsetOn ? 0.5f / (float)srcTexW : -1.0f);
+    glUniform1f(uEdgeFade, (float)edgeFadePx / (float)ctx->videoWidth);
     // Mono never uses the depth it reads, so it keeps the single fetch
     int warpCubicOn = ctx->warpCubic && eyes == 2 && !nativeStereoSrc
             && ctx->stereoMode != DEPTH_MODE_EYETEST;
@@ -1004,6 +1006,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
         if (!ctx->timerPending[ctx->timerSlot]) {
             pfnEndQuery(GL_TIME_ELAPSED_EXT);
             ctx->timerPending[ctx->timerSlot] = 1;
+            ctx->timerWarpCubic[ctx->timerSlot] = warpCubicOn;
             ctx->timerPendingFrames[ctx->timerSlot] = 0;
             ctx->timerSlot = 1 - ctx->timerSlot;
         }
@@ -1025,6 +1028,14 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
                 if (elapsed > 0 && elapsed < 50000000ull) {
                     ctx->gpuTotalNs += (int64_t)elapsed;
                     ctx->gpuSamples++;
+                    if (ctx->timerWarpCubic[other]) {
+                        ctx->gpuCubicOnTotalNs += (int64_t)elapsed;
+                        ctx->gpuCubicOnSamples++;
+                    }
+                    else {
+                        ctx->gpuCubicOffTotalNs += (int64_t)elapsed;
+                        ctx->gpuCubicOffSamples++;
+                    }
                     ctx->overlayGpuTotalNs += (int64_t)elapsed;
                     ctx->overlayGpuSamples++;
                     rateBudgetGpu(&ctx->rateBudget, (int64_t)elapsed);
@@ -1139,10 +1150,10 @@ void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation) {
     waitForDepthSlot(ctx);
     GLuint depthTex = ctx->depthTextures[ctx->depthReadIndex];
     float slotConvBase = ctx->depthSlotConv[ctx->depthReadIndex];
-    int slotConvSnap = ctx->depthSlotConvSnap[ctx->depthReadIndex];
+    uint64_t slotConvSnapSeq = ctx->depthSlotConvSnapSeq[ctx->depthReadIndex];
     uint64_t slotMapSeq = ctx->depthSlotMapSeq[ctx->depthReadIndex];
     renderVideoFrameCommon(ctx, 0, 0, texMatrix, depthTex, depthMapReady,
-                           slotCrop, slotConvBase, slotConvSnap, slotMapSeq,
+                           slotCrop, slotConvBase, slotConvSnapSeq, slotMapSeq,
                            nativeStereoSrc, separation);
 }
 
@@ -1450,14 +1461,14 @@ void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float se
     GLuint depthTex = 0;
     DepthCropRect slotCrop = depthCropFull();
     float slotConvBase = 0.5f;
-    int slotConvSnap = 0;
+    uint64_t slotConvSnapSeq = 0;
     uint64_t slotMapSeq = 0;
     int haveAlignDepth = 0;
     if (dec->depthSlotA >= 0 && dec->depthSlotA < ctx->alignRingSlots) {
         waitForAlignDepthSlot(ctx, dec->depthSlotA);
         slotCrop = ctx->alignDepthCrop[dec->depthSlotA];
         slotConvBase = ctx->alignDepthConv[dec->depthSlotA];
-        slotConvSnap = ctx->alignDepthConvSnap[dec->depthSlotA];
+        slotConvSnapSeq = ctx->alignDepthConvSnapSeq[dec->depthSlotA];
         slotMapSeq = ctx->alignDepthMapSeq[dec->depthSlotA];
         haveAlignDepth = 1;
         if (dec->depthSlotB >= 0 && dec->depthSlotB < ctx->alignRingSlots
@@ -1478,7 +1489,7 @@ void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float se
         depthTex = ctx->depthTextures[ctx->depthReadIndex];
         slotCrop = ctx->depthSlotCrop[ctx->depthReadIndex];
         slotConvBase = ctx->depthSlotConv[ctx->depthReadIndex];
-        slotConvSnap = ctx->depthSlotConvSnap[ctx->depthReadIndex];
+        slotConvSnapSeq = ctx->depthSlotConvSnapSeq[ctx->depthReadIndex];
         slotMapSeq = ctx->depthSlotMapSeq[ctx->depthReadIndex];
         haveAlignDepth = atomic_load_explicit(&ctx->depthMapsStaged, memory_order_acquire) > 0;
     }
@@ -1489,7 +1500,7 @@ void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float se
     int nativeStereoSrc = ctx->stereoSourceFormat == STEREO_SRC_SBS
             || ctx->stereoSourceFormat == STEREO_SRC_OU;
     renderVideoFrameCommon(ctx, 1, colorTex, IDENTITY, depthTex, haveAlignDepth,
-                           slotCrop, slotConvBase, slotConvSnap, slotMapSeq,
+                           slotCrop, slotConvBase, slotConvSnapSeq, slotMapSeq,
                            nativeStereoSrc, separation);
 }
 

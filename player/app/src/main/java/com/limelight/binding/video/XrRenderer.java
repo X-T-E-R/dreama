@@ -540,6 +540,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeNotifyNewVideo(long ctx);
     private native void nativeSetDepthPlaybackPaused(long ctx, boolean paused);
     private native void nativeNotifyDepthSeek(long ctx);
+    private native void nativeSetSourceVideoSize(long ctx, int width, int height);
     private native void nativeSetDepthAlignedPlayback(long ctx, boolean playing, float speed,
                                                       boolean isLive, float contentFps);
     private native void nativeResetDepthAlignment(long ctx);
@@ -786,6 +787,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 public void notifyDepthSeek(long ctx) {
                     nativeNotifyDepthSeek(ctx);
                 }
+
+                @Override
+                public void setSourceVideoSize(long ctx, int width, int height) {
+                    nativeSetSourceVideoSize(ctx, width, height);
+                }
             };
 
     /** Updates playback state for frame-exact depth alignment (any thread). */
@@ -819,6 +825,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     @Override
     public void notifyDepthSeek() {
         DepthPlaybackSignals.forwardDepthSeek(nativeCtx, depthSignalCallbacks);
+    }
+
+    /**
+     * Updates the decoder's actual current video dimensions so OES Catmull-Rom
+     * warp sampling hits true texel centres across adaptive HLS/DASH switches
+     * and MediaCodec output format changes (any thread).
+     */
+    @Override
+    public void setSourceVideoSize(int width, int height) {
+        DepthPlaybackSignals.forwardSourceVideoSize(nativeCtx, width, height, depthSignalCallbacks);
     }
 
     /** Returns the active wall-clock presentation delay held in the depth ring (0 when inactive). */

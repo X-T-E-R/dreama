@@ -23,6 +23,8 @@ public final class DepthPlaybackSignals {
         void setDepthPlaybackPaused(long ctx, boolean paused);
 
         void notifyDepthSeek(long ctx);
+
+        void setSourceVideoSize(long ctx, int width, int height);
     }
 
     /** Ungated playback-state sink implemented by {@link XrRenderer}. */
@@ -30,6 +32,8 @@ public final class DepthPlaybackSignals {
         void setDepthPlaybackPaused(boolean paused);
 
         void notifyDepthSeek();
+
+        void setSourceVideoSize(int width, int height);
     }
 
     /** Gated on {@code depthAlignedEligible}: updates alignment ring playback state. */
@@ -79,5 +83,40 @@ public final class DepthPlaybackSignals {
         if (sink != null && isSeekOrAutoTransition) {
             sink.notifyDepthSeek();
         }
+    }
+
+    /** Ungated: forwards live decoded video texture dimensions to the OES warp path. */
+    public static void forwardSourceVideoSize(long ctx, int width, int height, NativeCallbacks cb) {
+        if (ctx == 0L || width <= 0 || height <= 0 || cb == null) {
+            return;
+        }
+        cb.setSourceVideoSize(ctx, width, height);
+    }
+
+    /** Unconditional player/decoder-side video size dispatch (adaptive HLS/DASH & MediaCodec). */
+    public static void dispatchVideoSizeChanged(Sink sink, int width, int height) {
+        if (sink != null && width > 0 && height > 0) {
+            sink.setSourceVideoSize(width, height);
+        }
+    }
+
+    /**
+     * Resolves visible decoded texture dimensions from a MediaCodec output format's
+     * crop rectangle (when present, stripping macroblock padding such as 1088 -> 1080)
+     * or falls back to {@code KEY_WIDTH}/{@code KEY_HEIGHT}.
+     */
+    public static int[] resolveDecoderDimensions(boolean hasCrop, int cropLeft, int cropRight,
+                                                 int cropTop, int cropBottom,
+                                                 int keyWidth, int keyHeight) {
+        int w = keyWidth;
+        int h = keyHeight;
+        if (hasCrop && cropRight >= cropLeft && cropBottom >= cropTop) {
+            w = cropRight - cropLeft + 1;
+            h = cropBottom - cropTop + 1;
+        }
+        if (w <= 0 || h <= 0) {
+            return new int[]{0, 0};
+        }
+        return new int[]{w, h};
     }
 }

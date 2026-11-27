@@ -484,6 +484,8 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
 #define DEPTH_AUTOCONV_DT_MAX_S 0.25f
 #define DEPTH_AUTOCONV_HIST_BINS 1024
 #define DEPTH_AUTOCONV_LOG_NS 5000000000LL
+#define DEPTH_EDGE_FADE_DEFAULT_PX 8
+#define DEPTH_EDGE_FADE_AUTOCONV_PX 24
 
 typedef struct {
     float cur;
@@ -497,6 +499,41 @@ typedef struct {
     float maxVal;
     double sumVal;
 } DepthAutoConvFilter;
+
+// Stage-thread monotonic snap counter for auto-convergence. Carried with every
+// depth slot so a cut or seek snap is never lost when intermediate slots are
+// overwritten or skipped before presentation. Seek/reset snaps are tied to
+// pair-captured sequence numbers (never pre-seek in-flight frames) and fire on
+// the first captured post-seek map plus one extra map to cover a pre-seek OES
+// frame that was still latched when the seek fired.
+typedef struct {
+    uint64_t snapSeq;
+    uint32_t lastSeekSeq;
+    uint32_t lastNewVideoSeq;
+    uint32_t lastAlignResetSeq;
+    int postSeekSnapsRemaining;
+} DepthAutoConvSnapTracker;
+
+// Default auto-convergence enablement: ON for local playback, OFF for PC streaming
+// unless debug.dreama.depth.autoconv=1 is explicitly set.
+int depthAutoConvDefaultEnabled(int localMedia);
+// Effective side edge fade in pixels: explicit debug override if >= 0, otherwise
+// 24 px while auto-convergence is active and 8 px when off.
+int depthEffectiveEdgeFadePx(int autoActive, int edgeFadeOverridePx);
+// Texture width fed into u_frameWidth for Catmull-Rom warp sampling: aligned
+// 2D ring path uses the ring texture's own width; OES path uses the decoder's
+// live video width (falling back to startup width).
+int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW);
+
+void depthAutoConvSnapTrackerInit(DepthAutoConvSnapTracker* t);
+uint64_t depthAutoConvSnapTrackerStep(DepthAutoConvSnapTracker* t, int rangeReset,
+                                      uint32_t pairSeekSeq, uint32_t pairNewVideoSeq,
+                                      uint32_t pairAlignResetSeq);
+// Render-thread snap predicate: returns 1 on first map (!initialized) or whenever
+// the presented map's monotonic snap counter differs from *lastSeenSnapSeq,
+// updating *lastSeenSnapSeq to mapSnapSeq.
+int depthAutoConvShouldSnap(const DepthAutoConvFilter* f, uint64_t mapSnapSeq,
+                            uint64_t* lastSeenSnapSeq);
 
 // Gaussian centre-weighted 85th percentile of a top-down [0..1] normalised+curved
 // depth grid in active-picture coordinates (cx=0.50, cy=0.45, sx=0.22, sy=0.30).

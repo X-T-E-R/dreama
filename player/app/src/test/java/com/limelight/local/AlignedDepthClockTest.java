@@ -59,6 +59,10 @@ public class AlignedDepthClockTest {
             public void notifyDepthSeek(long ctx) {
                 seekCount.incrementAndGet();
             }
+
+            @Override
+            public void setSourceVideoSize(long ctx, int width, int height) {
+            }
         };
 
         final long liveCtx = 42L;
@@ -79,6 +83,11 @@ public class AlignedDepthClockTest {
             @Override
             public void notifyDepthSeek() {
                 DepthPlaybackSignals.forwardDepthSeek(liveCtx, cb);
+            }
+
+            @Override
+            public void setSourceVideoSize(int width, int height) {
+                DepthPlaybackSignals.forwardSourceVideoSize(liveCtx, width, height, cb);
             }
         };
         DepthPlaybackSignals.dispatchPlayingChanged(rendererAlignedOff, false);
@@ -108,6 +117,81 @@ public class AlignedDepthClockTest {
         DepthPlaybackSignals.dispatchDiscontinuity(null, true);
         assertEquals(3, pausedEvents.size());
         assertEquals(2, seekCount.get());
+    }
+
+    @Test
+    public void sourceVideoSizePlumbingTracksAdaptiveAndDecoderFormatChanges() {
+        final List<String> sizes = new ArrayList<>();
+        DepthPlaybackSignals.NativeCallbacks cb = new DepthPlaybackSignals.NativeCallbacks() {
+            @Override
+            public void setDepthAlignedPlayback(long ctx, boolean playing, float speed,
+                                                boolean isLive, float contentFps) {
+            }
+
+            @Override
+            public void resetDepthAlignment(long ctx) {
+            }
+
+            @Override
+            public void setDepthPlaybackPaused(long ctx, boolean paused) {
+            }
+
+            @Override
+            public void notifyDepthSeek(long ctx) {
+            }
+
+            @Override
+            public void setSourceVideoSize(long ctx, int width, int height) {
+                sizes.add(ctx + ":" + width + "x" + height);
+            }
+        };
+        DepthPlaybackSignals.Sink sink = new DepthPlaybackSignals.Sink() {
+            @Override
+            public void setDepthPlaybackPaused(boolean paused) {
+            }
+
+            @Override
+            public void notifyDepthSeek() {
+            }
+
+            @Override
+            public void setSourceVideoSize(int width, int height) {
+                DepthPlaybackSignals.forwardSourceVideoSize(99L, width, height, cb);
+            }
+        };
+
+        // Adaptive HLS/DASH variant switches forward live decoded sizes; invalid/null ignored
+        DepthPlaybackSignals.dispatchVideoSizeChanged(sink, 1920, 1080);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(sink, 1280, 720);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(sink, 3840, 2160);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(sink, 0, 1080);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(sink, 1920, -1);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(null, 1280, 720);
+        DepthPlaybackSignals.forwardSourceVideoSize(0L, 1280, 720, cb);
+        assertEquals(3, sizes.size());
+        assertEquals("99:1920x1080", sizes.get(0));
+        assertEquals("99:1280x720", sizes.get(1));
+        assertEquals("99:3840x2160", sizes.get(2));
+
+        // PC streaming MediaCodec output format: crop rect strips macroblock padding (1088 -> 1080)
+        int[] cropped = DepthPlaybackSignals.resolveDecoderDimensions(
+                true, 0, 1919, 0, 1079, 1920, 1088);
+        assertEquals(1920, cropped[0]);
+        assertEquals(1080, cropped[1]);
+
+        // Without crop keys, falls back to KEY_WIDTH x KEY_HEIGHT
+        int[] uncropped = DepthPlaybackSignals.resolveDecoderDimensions(
+                false, 0, 0, 0, 0, 2560, 1440);
+        assertEquals(2560, uncropped[0]);
+        assertEquals(1440, uncropped[1]);
+
+        // Invalid dimensions return 0x0 and are dropped by dispatchVideoSizeChanged
+        int[] invalid = DepthPlaybackSignals.resolveDecoderDimensions(
+                false, 0, 0, 0, 0, 0, 0);
+        assertEquals(0, invalid[0]);
+        assertEquals(0, invalid[1]);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(sink, invalid[0], invalid[1]);
+        assertEquals(3, sizes.size());
     }
 
     @Test

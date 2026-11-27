@@ -2219,6 +2219,69 @@ int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
     return st->weightNonZero;
 }
 
+int depthAutoConvDefaultEnabled(int localMedia) {
+    return localMedia ? 1 : 0;
+}
+
+int depthEffectiveEdgeFadePx(int autoActive, int edgeFadeOverridePx) {
+    if (edgeFadeOverridePx >= 0) {
+        return edgeFadeOverridePx;
+    }
+    return autoActive ? DEPTH_EDGE_FADE_AUTOCONV_PX : DEPTH_EDGE_FADE_DEFAULT_PX;
+}
+
+int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW) {
+    int fallback = startupVideoW > 0 ? startupVideoW : 1;
+    if (use2D) {
+        return alignRingW > 0 ? alignRingW : fallback;
+    }
+    return sourceVideoW > 0 ? sourceVideoW : fallback;
+}
+
+void depthAutoConvSnapTrackerInit(DepthAutoConvSnapTracker* t) {
+    if (t == NULL) {
+        return;
+    }
+    memset(t, 0, sizeof(*t));
+}
+
+uint64_t depthAutoConvSnapTrackerStep(DepthAutoConvSnapTracker* t, int rangeReset,
+                                      uint32_t pairSeekSeq, uint32_t pairNewVideoSeq,
+                                      uint32_t pairAlignResetSeq) {
+    if (t == NULL) {
+        return 0;
+    }
+    if (pairSeekSeq != t->lastSeekSeq
+            || pairNewVideoSeq != t->lastNewVideoSeq
+            || pairAlignResetSeq != t->lastAlignResetSeq) {
+        t->lastSeekSeq = pairSeekSeq;
+        t->lastNewVideoSeq = pairNewVideoSeq;
+        t->lastAlignResetSeq = pairAlignResetSeq;
+        // Snap on the first map captured after seek/reset plus one extra map so
+        // a pre-seek OES frame still latched right after seek cannot steal the snap.
+        t->postSeekSnapsRemaining = 2;
+    }
+    int bump = (rangeReset != 0);
+    if (t->postSeekSnapsRemaining > 0) {
+        bump = 1;
+        t->postSeekSnapsRemaining--;
+    }
+    if (bump) {
+        t->snapSeq++;
+    }
+    return t->snapSeq;
+}
+
+int depthAutoConvShouldSnap(const DepthAutoConvFilter* f, uint64_t mapSnapSeq,
+                            uint64_t* lastSeenSnapSeq) {
+    int snap = (f == NULL || !f->initialized) ? 1 : 0;
+    if (lastSeenSnapSeq != NULL && mapSnapSeq != *lastSeenSnapSeq) {
+        snap = 1;
+        *lastSeenSnapSeq = mapSnapSeq;
+    }
+    return snap;
+}
+
 float depthAutoConvSubjectPct(const float* normTopDown, int w, int h) {
     if (normTopDown == NULL || w <= 0 || h <= 0) {
         return 0.5f;
@@ -2397,8 +2460,8 @@ int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped
         f->logStartNs = nowNs;
         f->samples = 0;
         f->snaps = 0;
-        f->minVal = conv;
-        f->maxVal = conv;
+        f->minVal = 0.0f;
+        f->maxVal = 0.0f;
         f->sumVal = 0.0;
     }
     if (f->samples == 0) {
@@ -2425,8 +2488,8 @@ int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped
     f->logStartNs = nowNs;
     f->samples = 0;
     f->snaps = 0;
-    f->minVal = conv;
-    f->maxVal = conv;
+    f->minVal = 0.0f;
+    f->maxVal = 0.0f;
     f->sumVal = 0.0;
     return 1;
 }

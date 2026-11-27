@@ -2867,7 +2867,7 @@ static void testAutoConvergence(void) {
     }
     CHECK(maxErr < 1e-5f);
 
-    // 6) 5-second telemetry aggregation
+    // 6) 5-second telemetry aggregation + clean min/max re-seeding across windows
     DepthAutoConvFilter tel;
     depthAutoConvInit(&tel, 0.50f);
     float tMin = 0, tMean = 0, tMax = 0;
@@ -2883,6 +2883,117 @@ static void testAutoConvergence(void) {
     CHECK_NEAR(tMin, 0.40f, 1e-6f);
     CHECK_NEAR(tMean, 0.60f, 1e-6f);
     CHECK_NEAR(tMax, 0.80f, 1e-6f);
+    // Window 2 strictly above Window 1's last value (0.60) must seed fresh at 0.85..0.92
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.85f, 0, 8000000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 0);
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.92f, 0, 11000000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 1);
+    CHECK(tSamples == 2);
+    CHECK(tSnaps == 0);
+    CHECK_NEAR(tMin, 0.85f, 1e-6f);
+    CHECK_NEAR(tMax, 0.92f, 1e-6f);
+    // Window 3 strictly below Window 2's last value (0.92) must seed fresh at 0.20..0.26
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.20f, 1, 13000000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 0);
+    CHECK(depthAutoConvRecordTelemetry(&tel, 0.26f, 0, 16000000000LL,
+                                       &tMin, &tMean, &tMax, &tSnaps, &tSamples) == 1);
+    CHECK_NEAR(tMin, 0.20f, 1e-6f);
+    CHECK_NEAR(tMax, 0.26f, 1e-6f);
+
+    // 7) M1 + S4: local-only default and edge fade 24 only while auto-conv active (8 when off)
+    CHECK(depthAutoConvDefaultEnabled(1) == 1);
+    CHECK(depthAutoConvDefaultEnabled(0) == 0);
+    CHECK(depthEffectiveEdgeFadePx(1, -1) == 24);
+    CHECK(depthEffectiveEdgeFadePx(0, -1) == 8);
+    CHECK(depthEffectiveEdgeFadePx(1, 12) == 12);
+    CHECK(depthEffectiveEdgeFadePx(0, 0) == 0);
+
+    // 8) S1: monotonic snap counter survives an overwritten/skipped cut slot
+    DepthAutoConvSnapTracker st;
+    depthAutoConvSnapTrackerInit(&st);
+    DepthAutoConvFilter rFlt;
+    depthAutoConvInit(&rFlt, 0.50f);
+    uint64_t lastSeenSnap = 0;
+
+    // Shot 1: initial map (snapSeq=0) -> first map snaps
+    uint64_t seq0 = depthAutoConvSnapTrackerStep(&st, 0, 0, 0, 0);
+    CHECK(seq0 == 0);
+    int shouldSnap = depthAutoConvShouldSnap(&rFlt, seq0, &lastSeenSnap);
+    CHECK(shouldSnap == 1);
+    CHECK_NEAR(depthAutoConvStep(&rFlt, 0.42f, 0.011f, shouldSnap), 0.42f, 1e-6f);
+
+    // Subsequent map in Shot 1 (snapSeq=0) -> no snap
+    uint64_t seq1 = depthAutoConvSnapTrackerStep(&st, 0, 0, 0, 0);
+    CHECK(seq1 == 0);
+    CHECK(depthAutoConvShouldSnap(&rFlt, seq1, &lastSeenSnap) == 0);
+
+    // Cut map arrives on stage thread (rangeReset=1 -> snapSeq=1), then BEFORE
+    // render thread presents it, a second non-cut map in Shot 2 overwrites the
+    // staged slot (rangeReset=0 -> STILL carries snapSeq=1!).
+    uint64_t cutSeq = depthAutoConvSnapTrackerStep(&st, 1, 0, 0, 0);
+    uint64_t afterCutSeq = depthAutoConvSnapTrackerStep(&st, 0, 0, 0, 0);
+    CHECK(cutSeq == 1 && afterCutSeq == 1);
+    // Render thread skips cut map and presents afterCutSeq directly -> MUST still snap!
+    int skippedCutSnap = depthAutoConvShouldSnap(&rFlt, afterCutSeq, &lastSeenSnap);
+    CHECK(skippedCutSnap == 1);
+    CHECK(lastSeenSnap == 1);
+    CHECK_NEAR(depthAutoConvStep(&rFlt, 0.86f, 0.011f, skippedCutSnap), 0.86f, 1e-6f);
+    CHECK_NEAR(rFlt.vel, 0.0f, 1e-6f);
+    // Next map in Shot 2 (snapSeq=1) does not re-snap
+    CHECK(depthAutoConvShouldSnap(&rFlt, afterCutSeq, &lastSeenSnap) == 0);
+
+    // 9) S2: seek snap tied to pair-captured seek generation (never pre-seek in-flight
+    //    frame), firing on first post-seek captured map + 1 extra map for safety
+    DepthAutoConvSnapTracker seekSt;
+    depthAutoConvSnapTrackerInit(&seekSt);
+    DepthAutoConvFilter seekFlt;
+    depthAutoConvInit(&seekFlt, 0.50f);
+    uint64_t seekSeen = 0;
+
+    // Normal pre-seek map (captured with seekSeq=0)
+    uint64_t sPre1 = depthAutoConvSnapTrackerStep(&seekSt, 0, 0, 0, 0);
+    CHECK(sPre1 == 0);
+    int sn = depthAutoConvShouldSnap(&seekFlt, sPre1, &seekSeen);
+    depthAutoConvStep(&seekFlt, 0.40f, 0.011f, sn);
+
+    // Seek signalled (global depthSeekSeq becomes 1), while an already-captured
+    // pre-seek frame (pairSeekSeq=0) finishes inference and uploads -> must NOT bump!
+    uint64_t sInFlightPreSeek = depthAutoConvSnapTrackerStep(&seekSt, 0, 0, 0, 0);
+    CHECK(sInFlightPreSeek == 0);
+    CHECK(depthAutoConvShouldSnap(&seekFlt, sInFlightPreSeek, &seekSeen) == 0);
+
+    // First map captured AFTER seek (pairSeekSeq=1): bumps snapSeq (0 -> 1) -> snaps!
+    uint64_t sPost1 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 0, 0);
+    CHECK(sPost1 == 1);
+    sn = depthAutoConvShouldSnap(&seekFlt, sPost1, &seekSeen);
+    CHECK(sn == 1);
+    CHECK_NEAR(depthAutoConvStep(&seekFlt, 0.45f, 0.011f, sn), 0.45f, 1e-6f);
+
+    // Second map captured AFTER seek (pairSeekSeq=1): bumps snapSeq (1 -> 2) -> snaps
+    // again in case the first capture still sampled a latched pre-seek OES frame!
+    uint64_t sPost2 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 0, 0);
+    CHECK(sPost2 == 2);
+    sn = depthAutoConvShouldSnap(&seekFlt, sPost2, &seekSeen);
+    CHECK(sn == 1);
+    CHECK_NEAR(depthAutoConvStep(&seekFlt, 0.88f, 0.011f, sn), 0.88f, 1e-6f);
+
+    // Third map captured AFTER seek (pairSeekSeq=1): stays 2 -> smooth tracking, no snap!
+    uint64_t sPost3 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 0, 0);
+    CHECK(sPost3 == 2);
+    CHECK(depthAutoConvShouldSnap(&seekFlt, sPost3, &seekSeen) == 0);
+
+    // New video / align reset generations behave identically
+    uint64_t sNewVid1 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 1, 0);
+    uint64_t sNewVid2 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 1, 0);
+    uint64_t sNewVid3 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 1, 0);
+    CHECK(sNewVid1 == 3 && sNewVid2 == 4 && sNewVid3 == 4);
+
+    // 10) S3: warp source texture width (OES live adaptive width vs aligned ring width)
+    CHECK(depthWarpSourceWidth(0, 1920, 1280, 1920) == 1280);
+    CHECK(depthWarpSourceWidth(0, 1920, 3840, 1920) == 3840);
+    CHECK(depthWarpSourceWidth(0, 1920, 0, 1920) == 1920);
+    CHECK(depthWarpSourceWidth(1, 1920, 1280, 3840) == 1920);
+    CHECK(depthWarpSourceWidth(1, 0, 1280, 1920) == 1920);
 
     free(grid);
 }

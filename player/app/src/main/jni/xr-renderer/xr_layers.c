@@ -297,14 +297,33 @@ static void logWarpStats(XrCtx* ctx) {
                      ctx->modelGpuTotalNs / (double)ctx->modelGpuSamples / 1e6,
                      ctx->modelGpuSamples, ctx->modelGpuSamples + ctx->modelGpuDropped);
         }
+        char cubicLine[96];
+        cubicLine[0] = '\0';
+        if (ctx->gpuCubicOnSamples > 0 && ctx->gpuCubicOffSamples > 0) {
+            snprintf(cubicLine, sizeof(cubicLine), ", cubic on %.2f ms (%ld) / off %.2f ms (%ld)",
+                     ctx->gpuCubicOnTotalNs / (double)ctx->gpuCubicOnSamples / 1e6,
+                     ctx->gpuCubicOnSamples,
+                     ctx->gpuCubicOffTotalNs / (double)ctx->gpuCubicOffSamples / 1e6,
+                     ctx->gpuCubicOffSamples);
+        }
+        else if (ctx->gpuCubicOnSamples > 0) {
+            snprintf(cubicLine, sizeof(cubicLine), ", cubic on %.2f ms (%ld)",
+                     ctx->gpuCubicOnTotalNs / (double)ctx->gpuCubicOnSamples / 1e6,
+                     ctx->gpuCubicOnSamples);
+        }
+        else if (ctx->gpuCubicOffSamples > 0) {
+            snprintf(cubicLine, sizeof(cubicLine), ", cubic off %.2f ms (%ld)",
+                     ctx->gpuCubicOffTotalNs / (double)ctx->gpuCubicOffSamples / 1e6,
+                     ctx->gpuCubicOffSamples);
+        }
         // Submit is the wall clock around the draw calls, which is only
         // how long the driver took to queue them. GPU is the real cost.
         if (ctx->gpuSamples > 0) {
-            LOGI("XR warp: %ld frames, GPU avg %.2f ms, GPU max %.2f ms, submit avg %.2f ms, dropped %ld%s",
+            LOGI("XR warp: %ld frames, GPU avg %.2f ms, GPU max %.2f ms, submit avg %.2f ms, dropped %ld%s%s",
                  ctx->statFrames, ctx->gpuTotalNs / (double)ctx->gpuSamples / 1e6,
                  ctx->gpuMaxNs / 1e6,
                  ctx->statTotalNs / (double)ctx->statFrames / 1e6,
-                 ctx->gpuDropped, roomLine);
+                 ctx->gpuDropped, cubicLine, roomLine);
         }
         else {
             // The raw value says which way the driver failed: zeros and
@@ -320,6 +339,10 @@ static void logWarpStats(XrCtx* ctx) {
         ctx->gpuTotalNs = 0;
         ctx->gpuMaxNs = 0;
         ctx->gpuSamples = 0;
+        ctx->gpuCubicOnTotalNs = 0;
+        ctx->gpuCubicOnSamples = 0;
+        ctx->gpuCubicOffTotalNs = 0;
+        ctx->gpuCubicOffSamples = 0;
         ctx->gpuDropped = 0;
         ctx->roomGpuTotalNs = 0;
         ctx->roomGpuSamples = 0;

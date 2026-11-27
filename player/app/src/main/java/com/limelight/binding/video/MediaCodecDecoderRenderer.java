@@ -510,6 +510,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return xrRenderer;
     }
 
+    private void notifyXrSourceVideoSize(MediaFormat fmt) {
+        XrRenderer r = xrRenderer;
+        if (r == null || fmt == null) {
+            return;
+        }
+        boolean hasCrop = fmt.containsKey("crop-left") && fmt.containsKey("crop-right")
+                && fmt.containsKey("crop-top") && fmt.containsKey("crop-bottom");
+        int cropLeft = hasCrop ? fmt.getInteger("crop-left") : 0;
+        int cropRight = hasCrop ? fmt.getInteger("crop-right") : 0;
+        int cropTop = hasCrop ? fmt.getInteger("crop-top") : 0;
+        int cropBottom = hasCrop ? fmt.getInteger("crop-bottom") : 0;
+        int keyW = fmt.containsKey(MediaFormat.KEY_WIDTH) ? fmt.getInteger(MediaFormat.KEY_WIDTH) : 0;
+        int keyH = fmt.containsKey(MediaFormat.KEY_HEIGHT) ? fmt.getInteger(MediaFormat.KEY_HEIGHT) : 0;
+        int[] dims = DepthPlaybackSignals.resolveDecoderDimensions(
+                hasCrop, cropLeft, cropRight, cropTop, cropBottom, keyW, keyH);
+        DepthPlaybackSignals.dispatchVideoSizeChanged(r, dims[0], dims[1]);
+    }
+
     // The connection starts on its own thread, so the activity can be gone by
     // the time the codec asks for a surface. A session created for a dead
     // activity never leaves IDLE, and since nothing tears it down it wedges
@@ -1193,6 +1211,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     LimeLog.info("Output format changed");
                                     outputFormat = videoDecoder.getOutputFormat();
                                     LimeLog.info("New output format: " + outputFormat);
+                                    notifyXrSourceVideoSize(outputFormat);
                                     break;
                                 default:
                                     break;
