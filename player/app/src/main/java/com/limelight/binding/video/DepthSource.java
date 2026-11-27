@@ -32,5 +32,8 @@ public interface DepthSource {
 
     boolean isGpuAccelerated();
 
+    /** Backend and thread summary for the Depth stage log line (e.g. "GPU", "CPU FP16, 4 threads"). */
+    String stageLabel();
+
     void release();
 }
