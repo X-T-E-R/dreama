@@ -1154,22 +1154,28 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 nativeSetFileLog(FileLog.getLogPath(), FileLog.getLevel());
 
                 // The depth staging is allocated at the input size of the
-                // export this headset loads, so the route is settled here,
-                // before any of it is built. The test patterns run at the
-                // default model's size.
+                // model asset this session loads, so the route (and any debug
+                // backend/thread/model override) is settled here before any of
+                // it is built. The test patterns run at the default model's size.
                 MidasDepthSource.Spec depthSpec = MidasDepthSource.specFor(prefs.vrDepthModel);
-                // depth3d: a film leaves this GPU room for the larger map,
-                // 20 a second measured on a Pico 4. A stream does not: its
-                // maps fell to 5 a second, 150 ms behind the picture, so a
-                // stream on a Gen 1 headset takes the CPU route it was given.
                 boolean gen1 = PreferenceConfiguration.isXr2Gen1Headset();
-                boolean cpuRoute = gen1 && !localMedia;
-                LimeLog.info("depth3d: depth route "+(cpuRoute ? "gen1 (cpu)" : "gen2 (gpu)")
-                        +", gen1 headset "+gen1+", local media "+localMedia
-                        +" ("+android.os.Build.MANUFACTURER+" "+android.os.Build.MODEL
-                        +"/"+android.os.Build.DEVICE+")");
-                MidasDepthSource.Route depthRoute = depthSpec.route(cpuRoute);
+                MidasDepthSource.ResolvedRoute resolvedDepth =
+                        MidasDepthSource.resolveSessionRoute(
+                                activity.getApplicationContext(), depthSpec, gen1, localMedia);
+                for (String warning : resolvedDepth.warnings) {
+                    LimeLog.warning("depth3d: " + warning);
+                }
+                if (resolvedDepth.fellBackFromCpuFp16) {
+                    FileLog.event("depth cpu16 fallback: " + resolvedDepth.fallbackReason
+                            + " -> " + resolvedDepth.route.label());
+                }
+                MidasDepthSource.Route depthRoute = resolvedDepth.route;
                 DepthSize mapSize = depthRoute.size;
+                LimeLog.info("depth3d: depth route " + resolvedDepth.routeSummary()
+                        + ", gen1 headset " + gen1 + ", local media " + localMedia
+                        + ", map " + mapSize
+                        + " (" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                        + "/" + android.os.Build.DEVICE + ")");
                 lazyDepthSpec = depthSpec;
                 lazyDepthRoute = depthRoute;
                 depthThreadStarted = false;
@@ -1352,14 +1358,29 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
      */
     private void startDepthThread(final Context context, final MidasDepthSource.Spec spec,
                                   final MidasDepthSource.Route route) {
+        // Sample the XR render thread's current CPU before launching the depth
+        // worker so CPU inference threads (including XNNPACK's pthreadpool) can
+        // stay off this core whenever enough other cores are allowed.
+        final int renderCpu = XnnpackDelegate.currentCpu();
         depthThread = new Thread() {
             @Override
             public void run() {
-                // A little above the default so a busy system does not starve
-                // inference behind everything else, but deliberately not
-                // BACKGROUND: that cpuset is little cores only on this SoC and
-                // would make a model run slower in wall clock, not faster
-                Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                if (route.gpu) {
+                    // GPU dispatch thread: mostly waits on the GPU, so a touch
+                    // above default keeps completions prompt without starving
+                    // URGENT_DISPLAY (-8) rendering.
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                }
+                else {
+                    // CPU inference (XNNPACK FP16 / int8dr) burns multiple
+                    // compute threads. Do NOT raise priority: run at nice +1
+                    // (strictly below URGENT_DISPLAY -8 render thread and
+                    // DEFAULT 0 video decoder/ExoPlayer threads), while staying
+                    // well above THREAD_PRIORITY_BACKGROUND (+10) so Android
+                    // never moves inference into the little-core background cpuset.
+                    Process.setThreadPriority(
+                            Process.THREAD_PRIORITY_DEFAULT + Process.THREAD_PRIORITY_LESS_FAVORABLE);
+                }
 
                 if (!nativeBindDepthContext(nativeCtx)) {
                     markDepthModelUnavailable();
@@ -1380,7 +1401,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         }
                     }
 
-                    MidasDepthSource model = new MidasDepthSource(route);
+                    MidasDepthSource model = new MidasDepthSource(route, renderCpu);
                     source = model;
                     if (!source.initialize(context, inputs, outputs)) {
                         // The depth texture keeps the flat map it was
@@ -1389,6 +1410,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         LimeLog.severe("Depth source init failed, stereo will be flat");
                         markDepthModelUnavailable();
                         return;
+                    }
+                    if (route.backend == MidasDepthSource.Backend.CPU_FP16
+                            && !model.isCpuFp16Active()) {
+                        if (model.isGpuAccelerated()) {
+                            // CPU FP16 fell back to GPU at interpreter init; restore
+                            // the GPU dispatch priority (affinity was already restored).
+                            Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                        }
+                        FileLog.event("depth runtime fallback: " + route.label()
+                                + " -> " + model.runtimeLabel());
                     }
                     depthLabel = spec.name+" "+route.size+" "+model.runtimeLabel();
 
@@ -1421,9 +1452,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         depthStageThread = new Thread() {
             @Override
             public void run() {
-                // As the depth thread, for the same reason: a map that waits
-                // on this waits a turn of the model after it
-                Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                // On GPU routes, match the depth thread's priority; on CPU
+                // inference routes, stay at default priority so we never rise
+                // above the video decoder or compete with URGENT_DISPLAY.
+                Process.setThreadPriority(source.isGpuAccelerated()
+                        ? Process.THREAD_PRIORITY_MORE_FAVORABLE
+                        : Process.THREAD_PRIORITY_DEFAULT);
                 if (!nativeBindDepthStageContext(nativeCtx)) {
                     LimeLog.severe("Depth stage context would not bind, stereo will stay as it is");
                     markDepthModelUnavailable();
@@ -1601,15 +1635,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 periods++;
             }
             if (++runs == DEPTH_STATS_INTERVAL) {
-                LimeLog.info("Depth stage ("+(source.isGpuAccelerated() ? "GPU" : "CPU")
-                        +"): capture "+msPer(captureNs, runs)
-                        +" ms, inference "+msPer(inferenceNs, runs)
-                        +" ms, upload "+msPer(uploadNs, runs)
-                        +" ms, worst "+msPer(worstNs, 1)
-                        +" ms, period "+(periods == 0 ? "0" : msPer(periodNs, periods))
-                        +" ms, "+mapsPerSecond(periodNs, periods)
-                        +" maps/s (target "+nativeGetDepthTarget(nativeCtx)
-                        +"), frames skipped while busy "+skipped);
+                LimeLog.info("Depth stage (" + source.stageLabel()
+                        + "): capture " + msPer(captureNs, runs)
+                        + " ms, inference " + msPer(inferenceNs, runs)
+                        + " ms, upload " + msPer(uploadNs, runs)
+                        + " ms, worst " + msPer(worstNs, 1)
+                        + " ms, period " + (periods == 0 ? "0" : msPer(periodNs, periods))
+                        + " ms, " + mapsPerSecond(periodNs, periods)
+                        + " maps/s (target " + nativeGetDepthTarget(nativeCtx)
+                        + "), frames skipped while busy " + skipped);
                 lastDepthSkips = (int)skipped;
                 lastMapsPerSecond = periodNs <= 0 ? 0.0f : (float)(periods * 1e9 / periodNs);
                 runs = 0;
