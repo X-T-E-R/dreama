@@ -813,7 +813,9 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         free(ctx->modelInput[i]);
         free(ctx->modelOutput[i]);
+        free(ctx->pairLuma[i]);
     }
+    depthLogoFree(&ctx->depthLogo);
     free(ctx->depthUploadBuf);
     free(ctx->depthNorm);
     free(ctx->depthTau);
@@ -1077,12 +1079,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->depthDebug = depthDebug;
     ctx->sessionState = XR_SESSION_STATE_UNKNOWN;
     // The map is averaged per texel over 30 ms of real time, and the range it
-    // is normalised against over 150 ms, whatever rate the model runs at. A
-    // scene cut starts both again rather than smoothing across it.
+    // is normalised against over 800 ms widening / 1500 ms narrowing, whatever
+    // rate the model runs at. A scene cut starts both again rather than smoothing
+    // across it.
     ctx->depthTauMs = DEPTH_TAU_DEFAULT_MS;
     ctx->depthTauAlignedMs = DEPTH_TAU_ALIGNED_DEFAULT_MS;
     ctx->rangeTauMs = DEPTH_RANGE_TAU_DEFAULT_MS;
     ctx->depthCutLevel = 1;
+    atomic_init(&ctx->depthGammaPct, DEPTH_GAMMA_DEFAULT_PCT);
+    atomic_init(&ctx->depthLogoMaskEnabled, 1);
+    atomic_init(&ctx->depthConeEnabled, 0);
     atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
     atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
     atomic_init(&ctx->depthAlignedOverride, -1);

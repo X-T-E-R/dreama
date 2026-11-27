@@ -137,16 +137,29 @@ class PaletteStateAndPersistenceTest {
         assertEquals(35, c.global.floatPct)
         assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
 
-        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) with distance readout toast
-        assertEquals(DepthLayerLevel.MEDIUM, c.global.depthLayer)
-        val deepRes = c.stepRow(3, 1)
+        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) defaults to OFF (depthLocal 1.0)
+        assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
+        assertEquals(1.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
+        val deepRes = c.stepRow(3, 3)
         assertEquals(DepthLayerLevel.DEEP, c.global.depthLayer)
         assertTrue(deepRes.floatOrLayerChanged)
         assertTrue(deepRes.toastMessage!!.contains("层次 深"))
         assertEquals(2.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(3, 1).hapticKind)
         c.resetRow(3)
-        assertEquals(DepthLayerLevel.MEDIUM, c.global.depthLayer)
+        assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
+
+        // Fresh store defaults to OFF, while a stored user choice is preserved
+        val layerStore = MapPrefsStore()
+        assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(layerStore).depthLayer)
+        PaletteStore.saveGlobal(
+            layerStore,
+            PaletteStore.readGlobal(layerStore).copy(depthLayer = DepthLayerLevel.MEDIUM),
+        )
+        assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(layerStore).depthLayer)
     }
 
     @Test

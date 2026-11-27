@@ -47,12 +47,34 @@ int depthSizeOk(int w, int h);
 
 // Time constants in milliseconds. The per texel average takes the model's
 // flicker off without a lag the eye follows. The range is much slower on
-// purpose: it should follow the scene, not the frame. The maxima are only for
-// the debug knobs.
+// purpose: it should follow the scene, not the frame, and narrows slower than
+// it widens (800 ms widening / 1500 ms narrowing = 1.875x) so a near subject
+// entering does not pump the background. The maxima are only for the debug knobs.
 #define DEPTH_TAU_DEFAULT_MS 30
 #define DEPTH_TAU_MAX_MS 10000
-#define DEPTH_RANGE_TAU_DEFAULT_MS 150
+#define DEPTH_RANGE_TAU_DEFAULT_MS 800
+#define DEPTH_RANGE_TAU_NARROW_MULT 1.875f
 #define DEPTH_RANGE_TAU_MAX_MS 10000
+
+// Compressive depth curve applied after 0..1 normalisation and before quantising,
+// blur and remap: n' = pow(n, gamma). Percent knob in [30..100], default 60 (0.6).
+#define DEPTH_GAMMA_DEFAULT_PCT 60
+#define DEPTH_GAMMA_MIN_PCT 30
+#define DEPTH_GAMMA_MAX_PCT 100
+#define DEPTH_GAMMA_DEFAULT 0.6f
+
+static inline float depthApplyGamma(float n, float gamma) {
+    if (n <= 0.0f) return 0.0f;
+    if (n >= 1.0f) return 1.0f;
+    return fabsf(gamma - 1.0f) < 1e-4f ? n : powf(n, gamma);
+}
+
+// Optional one-sided horizontal slope limit on remapped depth (cone pass, off by
+// default behind debug.dreama.depth.cone): d'(x) = max_{|t|<=R} (d(x+t) - slope*|t|).
+#define DEPTH_CONE_RADIUS 8
+#define DEPTH_CONE_SLOPE 0.08f
+
+void depthConeH(const float* src, float* dst, int w, int h, int radius, float slope);
 
 // How far a texel moves towards the newest map: 1 - exp(-dt / tau) with dt
 // held to the limits above, and 1, no averaging, when tau is 0
@@ -327,10 +349,12 @@ void depthTauRemap(float* emaBuf, float* scratch, int w, int h, int bottomUp,
 
 // Full-resolution 98th-percentile foreground disparity inside a vertical band of
 // a raw top-down model output map (restores full 512x288 sampling density on the
-// GPU post-processing path without touching xr_overlay.c).
+// GPU post-processing path without touching xr_overlay.c), applying the same
+// compressive gamma curve as the warped picture.
 float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int h,
                                              float vTopFrac, float vBotFrac,
                                              float fallbackLo, float rangeLo, float rangeScale,
+                                             float gamma,
                                              float convergence, float separation,
                                              float screenFovDeg);
 
@@ -369,6 +393,57 @@ void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
 void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
 // Portable scalar reference for unit-test parity verification.
 void depthRgbaToRgbFloatScalar(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
+// Bottom-up RGBA8 guide pixels -> bottom-up uint8 luma [0..255] (Rec.601).
+void depthRgbaToLumaU8(const unsigned char* rgbaBottomUp, uint8_t* lumaBottomUp, int w, int h);
+
+// Static overlay (channel logo) detector & mask generator at depth-map resolution.
+// Runs once per map on the stage thread in active-picture coordinates with zero
+// per-map allocations: EMA (tau 8 s) of luma and per-texel |luma - mean|;
+// static = (dev < 0.35 * median_dev) && (max_pool_5(grad_mag(mean)) > 0.06);
+// dilate 5 high x 9 wide (ry=2, rx=4 per logo.py), 7x7 replicate box feather,
+// clamp(feather * 1.5, 0, 1). Disabled (faded over 1 s) when > 2% coverage,
+// during the first 20 s after seek/start/source change, or when paused.
+#define DEPTH_LOGO_TAU_SEC 8.0f
+#define DEPTH_LOGO_SEED_DEV 0.1f
+#define DEPTH_LOGO_DEV_MED_RATIO 0.35f
+#define DEPTH_LOGO_EDGE_THRESH 0.06f
+#define DEPTH_LOGO_EDGE_POOL_R 2
+#define DEPTH_LOGO_DILATE_RX 4
+#define DEPTH_LOGO_DILATE_RY 2
+#define DEPTH_LOGO_FEATHER_R 3
+#define DEPTH_LOGO_WEIGHT_GAIN 1.5f
+#define DEPTH_LOGO_MAX_COVERAGE 0.02f
+#define DEPTH_LOGO_WARMUP_SEC 20.0f
+#define DEPTH_LOGO_FADE_SEC 1.0f
+#define DEPTH_LOGO_MED_DEV_FLOOR 0.002f
+
+typedef struct {
+    int w;
+    int h;
+    int seeded;
+    float elapsedSec;
+    float fade;
+    int hasLastValid;
+    int weightNonZero;
+    float* mean;            // w * h, bottom-up GL order, [0..1]
+    float* dev;             // w * h, bottom-up GL order, [0..1]
+    uint8_t* bufA;          // w * h scratch (edgeH / dilH / featherH)
+    uint8_t* bufB;          // w * h scratch (mask / dil)
+    uint8_t* lastValid;     // w * h unscaled 0..255 last valid mask
+    uint8_t* weight;        // w * h final R8 output 0..255 (scaled by fade)
+    uint8_t* rowScratch;    // max(w, h) bytes
+    uint8_t* rowFlags;      // h bytes
+    uint8_t* dilRowFlags;   // h bytes
+} DepthLogoState;
+
+int depthLogoAlloc(DepthLogoState* st, int w, int h);
+void depthLogoFree(DepthLogoState* st);
+void depthLogoReset(DepthLogoState* st);
+void depthLogoRemapCrop(DepthLogoState* st, float* scratch,
+                        DepthCropRect prevCrop, DepthCropRect curCrop);
+// Steps the detector for one map. Returns 1 if st->weight has any non-zero texel.
+int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
+                  float dtSec, int enabled, int paused);
 
 // Subsampling stride used on CPU for 2nd/98th percentile statistics and overlay
 // foreground histograms on the GPU post-processing path (4 -> 128x72 at 512x288,
@@ -410,8 +485,11 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
                      const unsigned char* guideRgbaBottomUp,
                      int w, int h, float dtSec, float tauSec, float rangeTauSec,
                      int resetTexel, int resetRange,
+                     float gamma,
                      int remapping, int rx, int ry,
                      float conv, float kg, float kl,
+                     int coneOn,
+                     const uint8_t* logoWeightBottomUp,
                      unsigned char* outRgbaBottomUp);
 
 #endif

@@ -274,7 +274,7 @@ object PaletteStore {
                 .coerceIn(PaletteController.FLOAT_AUTO_MIN_STEPS, PaletteController.FLOAT_AUTO_MAX_STEPS),
             floatFixedSteps = store.getInt(KEY_FLOAT_FIXED_STEPS, 0)
                 .coerceIn(0, PaletteController.FLOAT_FIXED_MAX_STEPS),
-            depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)),
+            depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.OFF.ordinal)),
             screenFovDeg = localFovDeg,
             screenDistM = localDistM,
             screenCurvaturePct = snap.actualCurvature,

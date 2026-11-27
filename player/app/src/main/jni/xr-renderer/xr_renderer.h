@@ -404,6 +404,14 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_DEPTH_ALIGNED "debug.dreama.depth.aligned"
 // Per-texel EMA time constant (ms) used when frame-exact alignment is active.
 #define PROP_DEPTH_TAU_ALIGNED "debug.dreama.depth.tau_aligned"
+// Compressive depth curve exponent in percent (30..100, default 60 -> gamma 0.6; 100 = linear).
+#define PROP_DEPTH_GAMMA "debug.dreama.depth.gamma"
+// Asymmetric range EMA widening time constant in ms (default 800; narrowing = 1.875x = 1500 ms).
+#define PROP_DEPTH_RANGE_TAU "debug.dreama.depth.rangetau"
+// 1 enables static-overlay (channel logo) depth protection (default), 0 disables it.
+#define PROP_DEPTH_LOGO_MASK "debug.dreama.depth.logomask"
+// 1 enables the optional horizontal foreground cone pass (R=8, slope=0.08), 0 off (default).
+#define PROP_DEPTH_CONE "debug.dreama.depth.cone"
 // Interval between stage-thread per-stage timing log lines (5 s)
 #define DEPTH_PROF_LOG_NS 5000000000LL
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
@@ -625,6 +633,16 @@ typedef struct XrCtx {
     int pairReturnedToBefore[DEPTH_PAIRS];
     float* modelInput[DEPTH_PAIRS];
     float* modelOutput[DEPTH_PAIRS];
+    uint8_t* pairLuma[DEPTH_PAIRS];
+    // Static overlay (channel logo) detector state owned by the stage thread
+    DepthLogoState depthLogo;
+    int64_t depthLogoNs;
+    uint32_t depthLogoNewVideoSeen;
+    uint32_t depthLogoAlignResetSeen;
+    int depthLogoUploadedNonZero;
+    atomic_int depthGammaPct;
+    atomic_int depthLogoMaskEnabled;
+    atomic_int depthConeEnabled;
     // Stage-thread copy of the last uploaded crop rect; a change resets temporal state
     DepthCropRect lastUploadedCrop;
     int lastUploadedCropValid;
@@ -664,6 +682,7 @@ typedef struct XrCtx {
     GLint gpuEmaFallbackLoUniform;
     GLint gpuEmaRangeLoUniform;
     GLint gpuEmaRangeScaleUniform;
+    GLint gpuEmaGammaUniform;
     GLint gpuEmaPrevCropUniform;
     GLint gpuEmaCurCropUniform;
     GLint gpuEmaCropChangedUniform;
@@ -675,7 +694,10 @@ typedef struct XrCtx {
     GLint gpuRemapConvUniform;
     GLint gpuRemapKgUniform;
     GLint gpuRemapKlUniform;
+    GLint gpuRemapConeOnUniform;
+    GLint gpuRemapLogoOnUniform;
     GLuint gpuRawTex;
+    GLuint gpuLogoTex;
     GLuint gpuGuideTex[DEPTH_PAIRS];
     GLuint gpuEmaTex[2];
     GLuint gpuNormTex;

@@ -100,8 +100,11 @@ int initDepthModel(XrCtx* ctx) {
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         ctx->modelInput[i] = malloc(count * 3 * sizeof(float));
         ctx->modelOutput[i] = malloc(count * sizeof(float));
-        pairsOk = pairsOk && ctx->modelInput[i] != NULL && ctx->modelOutput[i] != NULL;
+        ctx->pairLuma[i] = calloc(count, 1);
+        pairsOk = pairsOk && ctx->modelInput[i] != NULL && ctx->modelOutput[i] != NULL
+                && ctx->pairLuma[i] != NULL;
     }
+    int logoOk = depthLogoAlloc(&ctx->depthLogo, w, h);
     ctx->depthUploadBuf = malloc(count * 4);
     ctx->depthNorm = malloc(count * sizeof(float));
     ctx->depthTau = malloc(count * sizeof(float));
@@ -114,7 +117,7 @@ int initDepthModel(XrCtx* ctx) {
     ctx->depthSubRaw = malloc((size_t)ctx->depthSubCap * sizeof(float));
     ctx->depthSubTau = malloc((size_t)ctx->depthSubCap * sizeof(float));
     ctx->depthSubNorm = malloc((size_t)ctx->depthSubCap * sizeof(float));
-    if (!pairsOk || ctx->depthUploadBuf == NULL || ctx->depthNorm == NULL ||
+    if (!pairsOk || !logoOk || ctx->depthUploadBuf == NULL || ctx->depthNorm == NULL ||
             ctx->depthTau == NULL || ctx->depthLow == NULL ||
             ctx->depthScratch == NULL || ctx->depthColSums == NULL ||
             ctx->depthSubRaw == NULL || ctx->depthSubTau == NULL ||
@@ -452,8 +455,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeFinishDepthCapture(JNIEnv* env
 
     // Bundled LiteRT 1.4.2 GPU delegate exports no GL texture/SSBO tensor binding
     // API, so input still passes through a CPU ByteBuffer; ARM NEON vectorisation
-    // converts 8 RGBA8 pixels per iteration into top-down float32 RGB.
+    // converts 8 RGBA8 pixels per iteration into top-down float32 RGB, and grabs
+    // bottom-up uint8 luma for static-overlay protection while pixels are hot.
     int64_t convStartNs = nowNs();
+    depthRgbaToLumaU8(pixels, ctx->pairLuma[pair], w, h);
     depthRgbaToRgbFloat(pixels, ctx->modelInput[pair], w, h);
     int64_t convDoneNs = nowNs();
 
@@ -567,6 +572,11 @@ static void destroyDepthGpuPost(XrCtx* ctx) {
         glDeleteTextures(1, &ctx->gpuRawTex);
         ctx->gpuRawTex = 0;
     }
+    if (ctx->gpuLogoTex != 0) {
+        glDeleteTextures(1, &ctx->gpuLogoTex);
+        ctx->gpuLogoTex = 0;
+    }
+    ctx->depthLogoUploadedNonZero = 0;
     if (ctx->gpuGuideTex[0] != 0) {
         glDeleteTextures(DEPTH_PAIRS, ctx->gpuGuideTex);
         memset(ctx->gpuGuideTex, 0, sizeof(ctx->gpuGuideTex));
@@ -634,6 +644,7 @@ static void initDepthGpuPost(XrCtx* ctx) {
     ctx->gpuEmaFallbackLoUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_fallbackLo");
     ctx->gpuEmaRangeLoUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_rangeLo");
     ctx->gpuEmaRangeScaleUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_rangeScale");
+    ctx->gpuEmaGammaUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_gamma");
     ctx->gpuEmaPrevCropUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_prevCrop");
     ctx->gpuEmaCurCropUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_curCrop");
     ctx->gpuEmaCropChangedUniform = glGetUniformLocation(ctx->gpuEmaNormProgram, "u_cropChanged");
@@ -641,6 +652,7 @@ static void initDepthGpuPost(XrCtx* ctx) {
     glUniform1i(glGetUniformLocation(ctx->gpuEmaNormProgram, "u_raw"), 0);
     glUniform1i(glGetUniformLocation(ctx->gpuEmaNormProgram, "u_prevEma"), 1);
     glUniform2i(ctx->gpuEmaSizeUniform, w, h);
+    glUniform1f(ctx->gpuEmaGammaUniform, DEPTH_GAMMA_DEFAULT);
     glUniform4f(ctx->gpuEmaPrevCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
     glUniform4f(ctx->gpuEmaCurCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
     glUniform1f(ctx->gpuEmaCropChangedUniform, 0.0f);
@@ -654,10 +666,15 @@ static void initDepthGpuPost(XrCtx* ctx) {
     ctx->gpuRemapConvUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_conv");
     ctx->gpuRemapKgUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_kg");
     ctx->gpuRemapKlUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_kl");
+    ctx->gpuRemapConeOnUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_coneOn");
+    ctx->gpuRemapLogoOnUniform = glGetUniformLocation(ctx->gpuRemapProgram, "u_logoOn");
     glUseProgram(ctx->gpuRemapProgram);
     glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_guide"), 0);
     glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_norm"), 1);
     glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_low"), 2);
+    glUniform1i(glGetUniformLocation(ctx->gpuRemapProgram, "u_logoMask"), 3);
+    glUniform1f(ctx->gpuRemapConeOnUniform, 0.0f);
+    glUniform1f(ctx->gpuRemapLogoOnUniform, 0.0f);
 
     glGenBuffers(1, &ctx->gpuPostVbo);
     glBindBuffer(GL_ARRAY_BUFFER, ctx->gpuPostVbo);
@@ -665,6 +682,15 @@ static void initDepthGpuPost(XrCtx* ctx) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     ctx->gpuRawTex = makeStageTex(w, h, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    ctx->gpuLogoTex = makeStageTex(w, h, GL_R8, GL_RED, GL_UNSIGNED_BYTE, GL_NEAREST);
+    if (ctx->depthLogo.weight != NULL) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuLogoTex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE,
+                        ctx->depthLogo.weight);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    }
+    ctx->depthLogoUploadedNonZero = 0;
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         ctx->gpuGuideTex[i] = makeStageTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
     }
@@ -924,7 +950,7 @@ static void updateOverlayForegroundPhi(XrCtx* ctx, const float* normBuf, int nw,
 
 static void updateOverlayForegroundPhiRaw(XrCtx* ctx, const float* rawTopDown, int w, int h,
                                           DepthCropRect crop, float fallbackLo, float rangeLo,
-                                          float rangeScale, float conv) {
+                                          float rangeScale, float gamma, float conv) {
     if (!ctx->localMedia) {
         return;
     }
@@ -940,7 +966,7 @@ static void updateOverlayForegroundPhiRaw(XrCtx* ctx, const float* rawTopDown, i
     if (dmBot > dmTop + 0.001f
             && depthCropMapOverlayBand(crop, dmTop, dmBot, &dmActTop, &dmActBot)) {
         phiDeg = overlayHistogram98PercentileRawTopDown(rawTopDown, w, h, dmActTop, dmActBot,
-                                                        fallbackLo, rangeLo, rangeScale,
+                                                        fallbackLo, rangeLo, rangeScale, gamma,
                                                         conv, sep, fov);
     }
     uint32_t bits = 0;
@@ -957,7 +983,7 @@ static void updateOverlayForegroundPhiRaw(XrCtx* ctx, const float* rawTopDown, i
     if (subBot > subTop + 0.001f
             && depthCropMapOverlayBand(crop, subTop, subBot, &subActTop, &subActBot)) {
         subPhiDeg = overlayHistogram98PercentileRawTopDown(rawTopDown, w, h, subActTop, subActBot,
-                                                           fallbackLo, rangeLo, rangeScale,
+                                                           fallbackLo, rangeLo, rangeScale, gamma,
                                                            conv, sep, fov);
     }
     uint32_t subBits = 0;
@@ -1038,10 +1064,35 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     float kg = ctx->depthGlobal;
     float kl = ctx->depthLocal;
     float conv = ctx->convergence;
+    int gammaPct = atomic_load_explicit(&ctx->depthGammaPct, memory_order_relaxed);
+    if (gammaPct < DEPTH_GAMMA_MIN_PCT) gammaPct = DEPTH_GAMMA_MIN_PCT;
+    if (gammaPct > DEPTH_GAMMA_MAX_PCT) gammaPct = DEPTH_GAMMA_MAX_PCT;
+    float gamma = (float)gammaPct * 0.01f;
+    int coneOn = atomic_load_explicit(&ctx->depthConeEnabled, memory_order_relaxed) != 0;
+    int logoEnabled = atomic_load_explicit(&ctx->depthLogoMaskEnabled, memory_order_relaxed) != 0;
+    int paused = atomic_load_explicit(&ctx->depthAlignedPaused, memory_order_relaxed) != 0;
     int remapping = kg < 0.995f || kg > 1.005f || kl < 0.995f || kl > 1.005f;
     int rx = DEPTH_LOWPASS_RADIUS * w / DEPTH_TEX_SIZE_DEFAULT;
     int ry = DEPTH_LOWPASS_RADIUS * h / DEPTH_TEX_SIZE_DEFAULT;
     int writeIndex = ctx->depthWriteIndex;
+
+    // Static overlay (channel logo) detector runs once per map on the stage thread
+    // in active-picture coordinates; resets on seek or source change.
+    uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
+    uint32_t resetSeq = atomic_load_explicit(&ctx->depthAlignResetSeq, memory_order_acquire);
+    if (newVidSeq != ctx->depthLogoNewVideoSeen || resetSeq != ctx->depthLogoAlignResetSeen) {
+        ctx->depthLogoNewVideoSeen = newVidSeq;
+        ctx->depthLogoAlignResetSeen = resetSeq;
+        depthLogoReset(&ctx->depthLogo);
+        ctx->depthLogoNs = startNs;
+    }
+    if (cropChanged && ctx->depthLogo.seeded) {
+        depthLogoRemapCrop(&ctx->depthLogo, ctx->depthScratch, prevCrop, crop);
+    }
+    float logoDtSec = ctx->depthLogoNs > 0 ? (float)(startNs - ctx->depthLogoNs) / 1e9f : 0.0f;
+    ctx->depthLogoNs = startNs;
+    int logoNonZero = depthLogoStep(&ctx->depthLogo, ctx->pairLuma[pair],
+                                    logoDtSec, logoEnabled, paused);
 
     if (wantGpu) {
         // 1) CPU subsampled stride-4 EMA + 2/98 percentile + range EMA (~0.06 ms,
@@ -1071,7 +1122,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         const float rangeScale = depthRangeScale(&ctx->depthRange);
         int64_t tStats1 = nowNs();
 
-        // 2) GPU Pass 1: upload raw R32F output and run MRT EMA + Y-flip + normalise
+        // 2) GPU Pass 1: upload raw R32F output and run MRT EMA + Y-flip + normalise + gamma
         int prevIdx = ctx->gpuEmaIndex;
         int nextIdx = 1 - prevIdx;
         glViewport(0, 0, w, h);
@@ -1088,6 +1139,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         glUniform1f(ctx->gpuEmaFallbackLoUniform, lo);
         glUniform1f(ctx->gpuEmaRangeLoUniform, rangeLo);
         glUniform1f(ctx->gpuEmaRangeScaleUniform, rangeScale);
+        glUniform1f(ctx->gpuEmaGammaUniform, gamma);
         glUniform4f(ctx->gpuEmaPrevCropUniform, prevCrop.x0, prevCrop.y0, prevCrop.w, prevCrop.h);
         glUniform4f(ctx->gpuEmaCurCropUniform, crop.x0, crop.y0, crop.w, crop.h);
         glUniform1f(ctx->gpuEmaCropChangedUniform, (cropChanged && !seed) ? 1.0f : 0.0f);
@@ -1120,7 +1172,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         }
         int64_t tBlur1 = nowNs();
 
-        // 4) GPU Final Pass: remap + pack RGBA8 directly into target depth slot FBO
+        // 4) GPU Final Pass: upload R8 logo mask (when active), remap + optional cone + logo + pack
+        if ((logoNonZero || ctx->depthLogoUploadedNonZero) && ctx->gpuLogoTex != 0
+                && ctx->depthLogo.weight != NULL) {
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, ctx->gpuLogoTex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE,
+                            ctx->depthLogo.weight);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            ctx->depthLogoUploadedNonZero = logoNonZero;
+        }
         glBindFramebuffer(GL_FRAMEBUFFER,
                           isAligned ? ctx->alignDepthSlotFbos[alignSlot]
                                     : ctx->gpuSlotFbos[writeIndex]);
@@ -1131,10 +1193,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
         glBindTexture(GL_TEXTURE_2D, ctx->gpuNormTex);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, ctx->gpuBlurTex[1]);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, ctx->gpuLogoTex);
         glUniform1f(ctx->gpuRemapOnUniform, remapping ? 1.0f : 0.0f);
         glUniform1f(ctx->gpuRemapConvUniform, conv);
         glUniform1f(ctx->gpuRemapKgUniform, kg);
         glUniform1f(ctx->gpuRemapKlUniform, kl);
+        glUniform1f(ctx->gpuRemapConeOnUniform, coneOn ? 1.0f : 0.0f);
+        glUniform1f(ctx->gpuRemapLogoOnUniform, logoNonZero ? 1.0f : 0.0f);
         drawStageQuad(ctx);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1167,7 +1233,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
 
         // Overlay foreground histogram at full w x h sampling density (no 1/16 subsampling)
         updateOverlayForegroundPhiRaw(ctx, ctx->modelOutput[pair], w, h, crop,
-                                      lo, rangeLo, rangeScale, conv);
+                                      lo, rangeLo, rangeScale, gamma, conv);
         int64_t endNs = nowNs();
 
         if (!isAligned) {
@@ -1212,7 +1278,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
             float v = (depthRead(src[x], lo) - rangeLo) * scale;
             if (v < 0.0f) v = 0.0f;
             if (v > 1.0f) v = 1.0f;
-            norm[x] = v;
+            norm[x] = depthApplyGamma(v, gamma);
         }
     }
     int64_t tNorm1 = nowNs();
@@ -1229,21 +1295,62 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDepth(JNIEnv* env, jobje
     }
     int64_t tBlur1 = nowNs();
 
-    for (int y = 0; y < h; y++) {
-        const float* guide = ctx->modelInput[pair] + (size_t)(h - 1 - y) * w * 3;
-        const float* norm = ctx->depthNorm + (size_t)y * w;
-        const float* low = ctx->depthLow + (size_t)y * w;
-        unsigned char* dst = ctx->depthUploadBuf + (size_t)y * w * 4;
-        for (int x = 0; x < w; x++) {
-            float v = remapping ? conv + kg * (low[x] - conv) + kl * (norm[x] - low[x])
-                                : norm[x];
-            if (v < 0.0f) v = 0.0f;
-            if (v > 1.0f) v = 1.0f;
+    const uint8_t* logoWeights = logoNonZero ? ctx->depthLogo.weight : NULL;
+    if (coneOn) {
+        // Stage remapped depth into depthLow (safe because depthLow is read per-texel
+        // once and overwritten), then run horizontal cone into depthScratch.
+        const float* coneSrc = ctx->depthNorm;
+        if (remapping) {
+            for (int i = 0; i < w * h; i++) {
+                float v = conv + kg * (ctx->depthLow[i] - conv)
+                        + kl * (ctx->depthNorm[i] - ctx->depthLow[i]);
+                if (v < 0.0f) v = 0.0f;
+                if (v > 1.0f) v = 1.0f;
+                ctx->depthLow[i] = v;
+            }
+            coneSrc = ctx->depthLow;
+        }
+        depthConeH(coneSrc, ctx->depthScratch, w, h, DEPTH_CONE_RADIUS, DEPTH_CONE_SLOPE);
+        for (int y = 0; y < h; y++) {
+            const float* guide = ctx->modelInput[pair] + (size_t)(h - 1 - y) * w * 3;
+            const float* coned = ctx->depthScratch + (size_t)y * w;
+            const uint8_t* lw = logoWeights != NULL ? (logoWeights + (size_t)y * w) : NULL;
+            unsigned char* dst = ctx->depthUploadBuf + (size_t)y * w * 4;
+            for (int x = 0; x < w; x++) {
+                float v = coned[x];
+                if (lw != NULL) {
+                    float wLogo = (float)lw[x] * (1.0f / 255.0f);
+                    v = v + (conv - v) * wLogo;
+                }
+                dst[x * 4 + 0] = (unsigned char)(guide[x * 3 + 0] * 255.0f + 0.5f);
+                dst[x * 4 + 1] = (unsigned char)(guide[x * 3 + 1] * 255.0f + 0.5f);
+                dst[x * 4 + 2] = (unsigned char)(guide[x * 3 + 2] * 255.0f + 0.5f);
+                dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+            }
+        }
+    }
+    else {
+        for (int y = 0; y < h; y++) {
+            const float* guide = ctx->modelInput[pair] + (size_t)(h - 1 - y) * w * 3;
+            const float* norm = ctx->depthNorm + (size_t)y * w;
+            const float* low = ctx->depthLow + (size_t)y * w;
+            const uint8_t* lw = logoWeights != NULL ? (logoWeights + (size_t)y * w) : NULL;
+            unsigned char* dst = ctx->depthUploadBuf + (size_t)y * w * 4;
+            for (int x = 0; x < w; x++) {
+                float v = remapping ? conv + kg * (low[x] - conv) + kl * (norm[x] - low[x])
+                                    : norm[x];
+                if (v < 0.0f) v = 0.0f;
+                if (v > 1.0f) v = 1.0f;
+                if (lw != NULL) {
+                    float wLogo = (float)lw[x] * (1.0f / 255.0f);
+                    v = v + (conv - v) * wLogo;
+                }
 
-            dst[x * 4 + 0] = (unsigned char)(guide[x * 3 + 0] * 255.0f + 0.5f);
-            dst[x * 4 + 1] = (unsigned char)(guide[x * 3 + 1] * 255.0f + 0.5f);
-            dst[x * 4 + 2] = (unsigned char)(guide[x * 3 + 2] * 255.0f + 0.5f);
-            dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+                dst[x * 4 + 0] = (unsigned char)(guide[x * 3 + 0] * 255.0f + 0.5f);
+                dst[x * 4 + 1] = (unsigned char)(guide[x * 3 + 1] * 255.0f + 0.5f);
+                dst[x * 4 + 2] = (unsigned char)(guide[x * 3 + 2] * 255.0f + 0.5f);
+                dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
+            }
         }
     }
     int64_t tRemap1 = nowNs();

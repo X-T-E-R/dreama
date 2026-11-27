@@ -59,6 +59,35 @@ static void propIntEvent(const char* name, int* target, long maxRaw, const char*
     }
 }
 
+// Clamped [minRaw..maxRaw] integer property for atomic fields, logging changes.
+static void propAtomicIntRangeEvent(const char* name, atomic_int* target,
+                                    long minRaw, long maxRaw, const char* label) {
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(name, value) <= 0 || value[0] == '\0') {
+        return;
+    }
+    char* end = NULL;
+    long v = strtol(value, &end, 10);
+    if (end != value && v >= minRaw && v <= maxRaw) {
+        int was = atomic_load_explicit(target, memory_order_relaxed);
+        if ((int)v != was) {
+            atomic_store_explicit(target, (int)v, memory_order_relaxed);
+            LOGEV("%s %d", label, (int)v);
+        }
+    }
+}
+
+static void propAtomicFlagEvent(const char* name, atomic_int* target, const char* label) {
+    int cur = atomic_load_explicit(target, memory_order_relaxed);
+    int was = cur;
+    propFlag(name, &cur);
+    if (cur != was) {
+        atomic_store_explicit(target, cur, memory_order_relaxed);
+        LOGEV("%s %d", label, cur);
+    }
+}
+
 // Milliseconds a panel's fade takes, 0 for the shipped length
 static void readFadeKnob(XrCtx* ctx) {
     int ms = ctx->fadeKnobMs;
@@ -139,6 +168,13 @@ void readStartKnobs(XrCtx* ctx) {
     }
     propIntEvent(PROP_DEPTH_TAU_ALIGNED, &ctx->depthTauAlignedMs, DEPTH_TAU_MAX_MS,
                  "depth aligned tau ms");
+    propAtomicIntRangeEvent(PROP_DEPTH_GAMMA, &ctx->depthGammaPct,
+                            DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
+    propIntEvent(PROP_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS, "depth range tau ms");
+    propIntEvent(PROP_DEPTH_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS,
+                 "depth range tau ms");
+    propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
+    propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -193,6 +229,12 @@ void pollCaptureRequest(XrCtx* ctx) {
     // Milliseconds, 0 for none. The stage thread reads them at its next map.
     propIntEvent(PROP_DEPTH_TAU, &ctx->depthTauMs, DEPTH_TAU_MAX_MS, "depth tau ms");
     propIntEvent(PROP_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS, "depth range tau ms");
+    propIntEvent(PROP_DEPTH_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS,
+                 "depth range tau ms");
+    propAtomicIntRangeEvent(PROP_DEPTH_GAMMA, &ctx->depthGammaPct,
+                            DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
+    propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
+    propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
     // 0 off, 1 on, 2 on with a line per capture
     propIntEvent(PROP_DEPTH_CUT, &ctx->depthCutLevel, 2, "depth cut level");
     // The warp's edge fixes, on as shipped but the cubic read, pixels for

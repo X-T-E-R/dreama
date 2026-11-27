@@ -1049,6 +1049,14 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             ExoPlayer p = player;
+            XrRenderer r = renderer;
+            if (r != null && alignRenderersFactory == null && p != null) {
+                // Keep native pause state accurate even when frame alignment is disabled so
+                // static-overlay (logo) protection freezes and fades out while paused.
+                float spd = p.getPlaybackParameters().speed;
+                float fps = probeFps > 0f ? probeFps : 30f;
+                r.setDepthAlignedPlayback(isPlaying, spd, p.isCurrentMediaItemLive(), fps);
+            }
             if (danmakuBridge != null && p != null) {
                 danmakuBridge.onPlaybackUpdate(
                         position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
@@ -1069,6 +1077,21 @@ public class LocalPlayerXR extends Activity
                 pluginSession.reportStartAsync(position(), duration());
             } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !isRefreshInFlight()) {
                 pluginSession.reportPauseAsync(position(), duration());
+            }
+        }
+
+        @Override
+        public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                                            Player.PositionInfo newPosition,
+                                            int reason) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK
+                    || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                    || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
+                XrRenderer r = renderer;
+                if (r != null && alignRenderersFactory == null) {
+                    // Reset static-overlay detector on seeks even when alignment is disabled.
+                    r.resetDepthAlignment();
+                }
             }
         }
 

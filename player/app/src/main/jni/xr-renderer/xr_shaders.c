@@ -452,7 +452,8 @@ const char* const DEPTH_BLEND_FRAGMENT_SRC =
 // GPU depth post-processing Pass 1: flips raw top-down model output into GL
 // bottom-up order, remaps previous R32F EMA from u_prevCrop into u_curCrop on
 // crop changes (no hard reset), updates per-texel EMA (with non-finite guard),
-// and writes normalised [0..1] depth into a second R16F MRT attachment.
+// applies the compressive depth curve pow(norm, u_gamma), and writes normalised
+// [0..1] depth into a second R16F MRT attachment.
 const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -464,6 +465,7 @@ const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
     "uniform float u_fallbackLo;\n"
     "uniform float u_rangeLo;\n"
     "uniform float u_rangeScale;\n"
+    "uniform float u_gamma;\n"
     "uniform vec4 u_prevCrop;\n"
     "uniform vec4 u_curCrop;\n"
     "uniform float u_cropChanged;\n"
@@ -525,6 +527,7 @@ const char* const DEPTH_EMA_NORM_FRAGMENT_SRC =
     "    bool emaFinite = !(isnan(emaVal) || isinf(emaVal));\n"
     "    float readVal = emaFinite ? emaVal : u_fallbackLo;\n"
     "    float normVal = clamp((readVal - u_rangeLo) * u_rangeScale, 0.0, 1.0);\n"
+    "    normVal = normVal > 0.0 ? pow(normVal, u_gamma) : 0.0;\n"
     "    outEma = vec4(emaVal, 0.0, 0.0, 1.0);\n"
     "    outNorm = vec4(normVal, 0.0, 0.0, 1.0);\n"
     "}\n";
@@ -556,7 +559,9 @@ const char* const DEPTH_BLUR_FRAGMENT_SRC =
     "}\n";
 
 // GPU depth post-processing Final Pass: splits normalised depth into overall
-// shape (low) and local detail (norm - low), applies kg/kl remap, and packs
+// shape (low) and local detail (norm - low), applies kg/kl remap, optionally
+// runs the horizontal one-sided slope limit (cone, radius 8, slope 0.08),
+// blends static overlays (logos) toward convergence via R8 u_logoMask, and packs
 // the RGBA8 guide colour + final depth directly into the target depth slot.
 const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
     "#version 300 es\n"
@@ -564,19 +569,38 @@ const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC =
     "uniform sampler2D u_guide;\n"
     "uniform sampler2D u_norm;\n"
     "uniform sampler2D u_low;\n"
+    "uniform sampler2D u_logoMask;\n"
     "uniform float u_remapping;\n"
     "uniform float u_conv;\n"
     "uniform float u_kg;\n"
     "uniform float u_kl;\n"
+    "uniform float u_coneOn;\n"
+    "uniform float u_logoOn;\n"
     "out vec4 fragColor;\n"
+    "float remappedAt(ivec2 q) {\n"
+    "    float n = texelFetch(u_norm, q, 0).r;\n"
+    "    if (u_remapping > 0.5) {\n"
+    "        float l = texelFetch(u_low, q, 0).r;\n"
+    "        return clamp(u_conv + u_kg * (l - u_conv) + u_kl * (n - l), 0.0, 1.0);\n"
+    "    }\n"
+    "    return n;\n"
+    "}\n"
     "void main() {\n"
     "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
     "    vec3 guide = texelFetch(u_guide, p, 0).rgb;\n"
-    "    float n = texelFetch(u_norm, p, 0).r;\n"
-    "    float v = n;\n"
-    "    if (u_remapping > 0.5) {\n"
-    "        float l = texelFetch(u_low, p, 0).r;\n"
-    "        v = clamp(u_conv + u_kg * (l - u_conv) + u_kl * (n - l), 0.0, 1.0);\n"
+    "    float v = remappedAt(p);\n"
+    "    if (u_coneOn > 0.5) {\n"
+    "        int maxX = textureSize(u_norm, 0).x - 1;\n"
+    "        for (int t = 1; t <= 8; t++) {\n"
+    "            float pen = 0.08 * float(t);\n"
+    "            v = max(v, remappedAt(ivec2(max(p.x - t, 0), p.y)) - pen);\n"
+    "            v = max(v, remappedAt(ivec2(min(p.x + t, maxX), p.y)) - pen);\n"
+    "        }\n"
+    "        v = clamp(v, 0.0, 1.0);\n"
+    "    }\n"
+    "    if (u_logoOn > 0.5) {\n"
+    "        float w = texelFetch(u_logoMask, p, 0).r;\n"
+    "        v = mix(v, u_conv, w);\n"
     "    }\n"
     "    fragColor = vec4(guide, v);\n"
     "}\n";
