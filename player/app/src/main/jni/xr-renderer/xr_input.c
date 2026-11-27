@@ -912,6 +912,8 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         }
         if (cmd.stereoConvergence >= 0.0f && cmd.stereoConvergence <= 1.0f) {
             ctx->convergence = cmd.stereoConvergence;
+            storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+            ctx->warpRedraw = 1;
         }
         if (cmd.stereoDepthLocal > 0.0f) {
             ctx->depthLocal = cmd.stereoDepthLocal;
@@ -2680,6 +2682,8 @@ static void updateCogPanel(XrCtx* ctx, InputFrame* f) {
             ctx->panelSeparation = ctx->defaultSeparation;
             ctx->separationCurrent = ctx->defaultSeparation;
             ctx->convergence = ctx->defaultConvergence;
+            storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+            ctx->warpRedraw = 1;
             f->out[IN_SETTING] = (float)SETTING_RESET_3D;
             f->out[IN_SETTING_VALUE] = 0.0f;
             LOGEV("3d settings reset from the panel to separation %d, convergence %d",

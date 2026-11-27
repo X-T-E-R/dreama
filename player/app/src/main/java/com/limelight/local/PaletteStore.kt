@@ -38,6 +38,7 @@ object PaletteStore {
     const val KEY_FLOAT_FIXED_STEPS = "vr_palette_float_fixed_steps"
     const val KEY_FLOAT_PCT = "vr_palette_float_pct"
     const val KEY_DEPTH_LAYER = "vr_palette_depth_layer"
+    const val KEY_DEPTH_LAYER_MIGRATED_V1 = "vr_depth_layer_migrated_v1"
     const val KEY_LAST_ROOM_ENV_ID = "vr_palette_last_room_env_id"
 
     const val KEY_DANMAKU_ON = "vr_danmaku_on"
@@ -225,10 +226,31 @@ object PaletteStore {
         }
     }
 
+    /**
+     * One-time migration for depth layer default (MEDIUM -> OFF):
+     * if a stored depth layer equals [DepthLayerLevel.MEDIUM] and the migration flag is unset,
+     * resets it to [DepthLayerLevel.OFF] and stamps the flag (stamped on fresh installs too).
+     * Existing SHALLOW/DEEP values and subsequent explicit user choices of MEDIUM are preserved.
+     */
+    @JvmStatic
+    fun migrateDepthLayerIfNeeded(store: PrefsStore) {
+        if (!store.getBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, false)) {
+            val resetMedium = store.contains(KEY_DEPTH_LAYER)
+                && store.getInt(KEY_DEPTH_LAYER, -1) == DepthLayerLevel.MEDIUM.ordinal
+            store.batch { b ->
+                b.putBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, true)
+                if (resetMedium) {
+                    b.putInt(KEY_DEPTH_LAYER, DepthLayerLevel.OFF.ordinal)
+                }
+            }
+        }
+    }
+
     @JvmStatic
     fun readGlobal(store: PrefsStore, isGen1: Boolean = false): GlobalPaletteSettings {
         migrateDanmakuZoneIfNeeded(store)
         migrateSubtitlePositionIfNeeded(store)
+        migrateDepthLayerIfNeeded(store)
         val snap = StreamSettingsMapper.read(store, isGen1)
         val passthroughDim = store.getBoolean(
             PreferenceConfiguration.VR_PASSTHROUGH_DIM_PREF_STRING,
@@ -274,7 +296,7 @@ object PaletteStore {
                 .coerceIn(PaletteController.FLOAT_AUTO_MIN_STEPS, PaletteController.FLOAT_AUTO_MAX_STEPS),
             floatFixedSteps = store.getInt(KEY_FLOAT_FIXED_STEPS, 0)
                 .coerceIn(0, PaletteController.FLOAT_FIXED_MAX_STEPS),
-            depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)),
+            depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.OFF.ordinal)),
             screenFovDeg = localFovDeg,
             screenDistM = localDistM,
             screenCurvaturePct = snap.actualCurvature,
@@ -361,6 +383,7 @@ object PaletteStore {
             b.putInt(KEY_FLOAT_AUTO_OFFSET, settings.floatAutoOffsetSteps)
             b.putInt(KEY_FLOAT_FIXED_STEPS, settings.floatFixedSteps)
             b.putInt(KEY_FLOAT_PCT, ((settings.floatPct / 5f).roundToInt() * 5).coerceIn(0, 50))
+            b.putBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, true)
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide

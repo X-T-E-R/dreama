@@ -59,6 +59,131 @@ static void propIntEvent(const char* name, int* target, long maxRaw, const char*
     }
 }
 
+// Clamped [minRaw..maxRaw] integer property for atomic fields, logging changes.
+static void propAtomicIntRangeEvent(const char* name, atomic_int* target,
+                                    long minRaw, long maxRaw, const char* label) {
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(name, value) <= 0 || value[0] == '\0') {
+        return;
+    }
+    char* end = NULL;
+    long v = strtol(value, &end, 10);
+    if (end != value && v >= minRaw && v <= maxRaw) {
+        int was = atomic_load_explicit(target, memory_order_relaxed);
+        if ((int)v != was) {
+            atomic_store_explicit(target, (int)v, memory_order_relaxed);
+            LOGEV("%s %d", label, (int)v);
+        }
+    }
+}
+
+static void propAtomicFlagEvent(const char* name, atomic_int* target, const char* label) {
+    int cur = atomic_load_explicit(target, memory_order_relaxed);
+    int was = cur;
+    propFlag(name, &cur);
+    if (cur != was) {
+        atomic_store_explicit(target, cur, memory_order_relaxed);
+        LOGEV("%s %d", label, cur);
+    }
+}
+
+// Reads depth range EMA widening time constant in ms. debug.dreama.depth.rangetau
+// takes precedence over legacy debug.moonlight.range_tau so the two never fight
+// or emit alternating log events when both are set.
+static void readRangeTauKnob(XrCtx* ctx) {
+    int next = ctx->rangeTauMs;
+    int hadDreama = 0;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_DEPTH_RANGE_TAU, value) > 0 && value[0] != '\0') {
+        char* end = NULL;
+        long v = strtol(value, &end, 10);
+        if (end != value && v >= 0 && v <= DEPTH_RANGE_TAU_MAX_MS) {
+            next = (int)v;
+            hadDreama = 1;
+        }
+    }
+    if (!hadDreama) {
+        propInt(PROP_RANGE_TAU, &next, DEPTH_RANGE_TAU_MAX_MS);
+    }
+    if (next != ctx->rangeTauMs) {
+        ctx->rangeTauMs = next;
+        LOGEV("depth range tau ms %d", ctx->rangeTauMs);
+    }
+}
+
+// Reads debug.dreama.depth.autoconv (0/1). When unset, defaults to local-playback
+// only (on for localMedia, off for PC streaming so the convergence slider stays
+// absolute unless explicitly enabled).
+static void readAutoConvKnob(XrCtx* ctx) {
+    int next = depthAutoConvDefaultEnabled(ctx->localMedia);
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_DEPTH_AUTOCONV, value) > 0 && value[0] != '\0') {
+        next = value[0] != '0' ? 1 : 0;
+    }
+    int was = atomic_load_explicit(&ctx->depthAutoConvEnabled, memory_order_relaxed);
+    if (next != was) {
+        atomic_store_explicit(&ctx->depthAutoConvEnabled, next, memory_order_relaxed);
+        ctx->warpRedraw = 1;
+        LOGEV("depth auto conv %d", next);
+    }
+}
+
+// Reads debug.moonlight.edgefade (0..EDGE_FADE_MAX_PX). When unset, leaves
+// edgeFadeOverride = -1 so edge fade automatically tracks auto-convergence
+// (24 px when active, 8 px when off).
+static void readEdgeFadeKnob(XrCtx* ctx) {
+    int next = -1;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_EDGE_FADE, value) > 0 && value[0] != '\0') {
+        char* end = NULL;
+        long v = strtol(value, &end, 10);
+        if (end != value && v >= 0 && v <= EDGE_FADE_MAX_PX) {
+            next = (int)v;
+        }
+    }
+    if (next != ctx->edgeFadeOverride) {
+        ctx->edgeFadeOverride = next;
+        ctx->edgeFadePx = next >= 0 ? next : EDGE_FADE_PX;
+        ctx->warpRedraw = 1;
+        if (next >= 0) {
+            LOGEV("warp edge fade px %d", next);
+        }
+        else {
+            LOGEV("warp edge fade px auto");
+        }
+    }
+}
+
+// Reads debug.moonlight.convergence (0..100). When set, forces a fixed
+// convergence value (auto-convergence off) without clobbering the user setting.
+static void readConvergenceOverrideKnob(XrCtx* ctx) {
+    float next = -1.0f;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_CONVERGENCE, value) > 0 && value[0] != '\0') {
+        char* end = NULL;
+        long v = strtol(value, &end, 10);
+        if (end != value && v >= 0 && v <= 100) {
+            next = v * 0.01f;
+        }
+    }
+    if (fabsf(next - ctx->convergenceOverride) > 1e-5f) {
+        ctx->convergenceOverride = next;
+        storeAtomicFloat(&ctx->convergenceOverrideBits, next, memory_order_relaxed);
+        ctx->warpRedraw = 1;
+        if (next >= 0.0f) {
+            LOGEV("convergence override %.2f (auto off)", next);
+        }
+        else {
+            LOGEV("convergence override cleared");
+        }
+    }
+}
+
 // Milliseconds a panel's fade takes, 0 for the shipped length
 static void readFadeKnob(XrCtx* ctx) {
     int ms = ctx->fadeKnobMs;
@@ -139,6 +264,15 @@ void readStartKnobs(XrCtx* ctx) {
     }
     propIntEvent(PROP_DEPTH_TAU_ALIGNED, &ctx->depthTauAlignedMs, DEPTH_TAU_MAX_MS,
                  "depth aligned tau ms");
+    propAtomicIntRangeEvent(PROP_DEPTH_GAMMA, &ctx->depthGammaPct,
+                            DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
+    readRangeTauKnob(ctx);
+    propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
+    propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
+    readAutoConvKnob(ctx);
+    readEdgeFadeKnob(ctx);
+    propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
+    readConvergenceOverrideKnob(ctx);
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
     if (__system_property_get(PROP_START_FAIL, fail) > 0 && strcmp(fail, "exit") == 0) {
@@ -192,13 +326,20 @@ void pollCaptureRequest(XrCtx* ctx) {
     readFadeKnob(ctx);
     // Milliseconds, 0 for none. The stage thread reads them at its next map.
     propIntEvent(PROP_DEPTH_TAU, &ctx->depthTauMs, DEPTH_TAU_MAX_MS, "depth tau ms");
-    propIntEvent(PROP_RANGE_TAU, &ctx->rangeTauMs, DEPTH_RANGE_TAU_MAX_MS, "depth range tau ms");
+    readRangeTauKnob(ctx);
+    propAtomicIntRangeEvent(PROP_DEPTH_GAMMA, &ctx->depthGammaPct,
+                            DEPTH_GAMMA_MIN_PCT, DEPTH_GAMMA_MAX_PCT, "depth gamma pct");
+    propAtomicFlagEvent(PROP_DEPTH_LOGO_MASK, &ctx->depthLogoMaskEnabled, "depth logo mask");
+    propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
+    readAutoConvKnob(ctx);
+    readEdgeFadeKnob(ctx);
+    propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
+    readConvergenceOverrideKnob(ctx);
     // 0 off, 1 on, 2 on with a line per capture
     propIntEvent(PROP_DEPTH_CUT, &ctx->depthCutLevel, 2, "depth cut level");
     // The warp's edge fixes, on as shipped but the cubic read, pixels for
     // the fade
     propIntEvent(PROP_SRC_INSET, &ctx->srcInsetOn, 1, "warp source inset");
-    propIntEvent(PROP_EDGE_FADE, &ctx->edgeFadePx, EDGE_FADE_MAX_PX, "warp edge fade px");
     propIntEvent(PROP_DEPTH_CUBIC, &ctx->depthCubic, 1, "warp cubic depth");
     propIntEvent(PROP_SEAM_INSET, &ctx->seamInset, 1, "eye seam inset");
     propPercent(PROP_UPSAMPLE_SIGMA, &ctx->upsampleSigmaR);
@@ -206,7 +347,6 @@ void pollCaptureRequest(XrCtx* ctx) {
     propFlag(PROP_OVERLAY, &ctx->overlayVisible);
     propFlag(PROP_UPSAMPLE, &ctx->upsampleEnabled);
     propFlag(PROP_OCCLUSION, &ctx->occlusionEnabled);
-    propPercent(PROP_CONVERGENCE, &ctx->convergence);
     // Same tenths of a percent of frame width the preference uses
     propScaled(PROP_SEPARATION, &ctx->separationOverride, 0.001f, 50);
     // Tenths of a metre, the same units the preferences use

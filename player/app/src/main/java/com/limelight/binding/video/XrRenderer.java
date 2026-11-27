@@ -50,7 +50,7 @@ import static com.limelight.binding.video.XrShared.*;
  * consume it from the frame loop thread. All OpenXR work happens in native
  * code, this class owns the thread and the SurfaceTexture plumbing.
  */
-public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
+public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, DepthPlaybackSignals.Sink {
 
     static {
         System.loadLibrary("xr-renderer");
@@ -538,6 +538,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native long nativeUploadDepth(long ctx, int pair);
     private native void nativeDropDepth(long ctx, int pair);
     private native void nativeNotifyNewVideo(long ctx);
+    private native void nativeSetDepthPlaybackPaused(long ctx, boolean paused);
+    private native void nativeNotifyDepthSeek(long ctx);
+    private native void nativeSetSourceVideoSize(long ctx, int width, int height);
     private native void nativeSetDepthAlignedPlayback(long ctx, boolean playing, float speed,
                                                       boolean isLive, float contentFps);
     private native void nativeResetDepthAlignment(long ctx);
@@ -762,28 +765,76 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         frameMetaMatcher.record(presentationTimeUs, releaseTimeNs);
     }
 
+    private final DepthPlaybackSignals.NativeCallbacks depthSignalCallbacks =
+            new DepthPlaybackSignals.NativeCallbacks() {
+                @Override
+                public void setDepthAlignedPlayback(long ctx, boolean playing, float speed,
+                                                    boolean isLive, float contentFps) {
+                    nativeSetDepthAlignedPlayback(ctx, playing, speed, isLive, contentFps);
+                }
+
+                @Override
+                public void resetDepthAlignment(long ctx) {
+                    nativeResetDepthAlignment(ctx);
+                }
+
+                @Override
+                public void setDepthPlaybackPaused(long ctx, boolean paused) {
+                    nativeSetDepthPlaybackPaused(ctx, paused);
+                }
+
+                @Override
+                public void notifyDepthSeek(long ctx) {
+                    nativeNotifyDepthSeek(ctx);
+                }
+
+                @Override
+                public void setSourceVideoSize(long ctx, int width, int height) {
+                    nativeSetSourceVideoSize(ctx, width, height);
+                }
+            };
+
     /** Updates playback state for frame-exact depth alignment (any thread). */
     public void setDepthAlignedPlayback(boolean playing, float speed, boolean isLive,
                                         float contentFps) {
-        if (!depthAlignedEligible) {
-            return;
-        }
-        long c = nativeCtx;
-        if (c != 0) {
-            nativeSetDepthAlignedPlayback(c, playing, speed, isLive, contentFps);
-        }
+        DepthPlaybackSignals.forwardAlignedPlayback(
+                depthAlignedEligible, nativeCtx, playing, speed, isLive, contentFps,
+                depthSignalCallbacks);
     }
 
     /** Flushes buffered frames in the alignment ring on seek / track switch / new item (any thread). */
     public void resetDepthAlignment() {
         frameMetaMatcher.clear();
-        if (!depthAlignedEligible) {
-            return;
-        }
-        long c = nativeCtx;
-        if (c != 0) {
-            nativeResetDepthAlignment(c);
-        }
+        DepthPlaybackSignals.forwardResetAlignment(
+                depthAlignedEligible, nativeCtx, depthSignalCallbacks);
+    }
+
+    /**
+     * Updates playback pause state for depth post-processing (e.g. static overlay
+     * detector), always reaching native state whether aligned depth is on or off.
+     */
+    @Override
+    public void setDepthPlaybackPaused(boolean paused) {
+        DepthPlaybackSignals.forwardPlaybackPaused(nativeCtx, paused, depthSignalCallbacks);
+    }
+
+    /**
+     * Notifies depth post-processing of a playback seek / discontinuity, always
+     * reaching native logo state whether aligned depth is on or off.
+     */
+    @Override
+    public void notifyDepthSeek() {
+        DepthPlaybackSignals.forwardDepthSeek(nativeCtx, depthSignalCallbacks);
+    }
+
+    /**
+     * Updates the decoder's actual current video dimensions so OES Catmull-Rom
+     * warp sampling hits true texel centres across adaptive HLS/DASH switches
+     * and MediaCodec output format changes (any thread).
+     */
+    @Override
+    public void setSourceVideoSize(int width, int height) {
+        DepthPlaybackSignals.forwardSourceVideoSize(nativeCtx, width, height, depthSignalCallbacks);
     }
 
     /** Returns the active wall-clock presentation delay held in the depth ring (0 when inactive). */
@@ -1161,13 +1212,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 boolean gen1 = PreferenceConfiguration.isXr2Gen1Headset();
                 MidasDepthSource.ResolvedRoute resolvedDepth =
                         MidasDepthSource.resolveSessionRoute(
-                                activity.getApplicationContext(), depthSpec, gen1, localMedia);
+                                activity.getApplicationContext(), depthSpec, gen1, localMedia,
+                                prefs.vrDepthBackend);
                 for (String warning : resolvedDepth.warnings) {
                     LimeLog.warning("depth3d: " + warning);
-                }
-                if (resolvedDepth.fellBackFromCpuFp16) {
-                    FileLog.event("depth cpu16 fallback: " + resolvedDepth.fallbackReason
-                            + " -> " + resolvedDepth.route.label());
                 }
                 MidasDepthSource.Route depthRoute = resolvedDepth.route;
                 DepthSize mapSize = depthRoute.size;
@@ -1412,12 +1460,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                     }
                     if (route.backend == MidasDepthSource.Backend.CPU_FP16
                             && !model.isCpuFp16Active()) {
-                        // CPU FP16 fell back to the session's normal default route
-                        // (GPU or gen1 CPU): restore the historic depth thread
-                        // priority (affinity was already restored on fallback).
+                        // CPU FP16 fell back on the depth thread (warning and
+                        // FileLog event already recorded in MidasDepthSource):
+                        // restore the historic depth thread priority.
                         Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                        FileLog.event("depth runtime fallback: " + route.label()
-                                + " -> " + model.activeAsset() + " on " + model.runtimeLabel());
                     }
                     depthLabel = spec.name+" "+model.activeSize()+" "+model.runtimeLabel();
 

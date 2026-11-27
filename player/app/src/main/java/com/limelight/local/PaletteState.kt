@@ -46,7 +46,7 @@ enum class DepthLayerLevel(val depthScale: Int) {
 
     companion object {
         fun fromOrdinal(ord: Int): DepthLayerLevel =
-            entries.getOrElse(ord) { MEDIUM }
+            entries.getOrElse(ord) { OFF }
     }
 }
 
@@ -277,7 +277,7 @@ data class GlobalPaletteSettings(
     val floatAuto: Boolean = true,
     val floatAutoOffsetSteps: Int = 0, // legacy compat
     val floatFixedSteps: Int = 0,      // legacy compat
-    val depthLayer: DepthLayerLevel = DepthLayerLevel.MEDIUM,
+    val depthLayer: DepthLayerLevel = DepthLayerLevel.OFF,
     val screenFovDeg: Float = 50f,
     val screenDistM: Float = 3.0f,
     val screenCurvaturePct: Int = 0,
@@ -1055,7 +1055,7 @@ class PaletteController(
             0 -> strengthDisabledMessage == null && effectiveStrength != global.defaultStrength
             1 -> effectiveSourceFormat != defaultSourceFormat
             2 -> !global.floatAuto || global.floatPct != DanmakuSettings.DEFAULT_FLOAT_PCT
-            3 -> global.depthLayer != DepthLayerLevel.MEDIUM
+            3 -> global.depthLayer != DepthLayerLevel.OFF
             else -> false
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
@@ -1804,7 +1804,7 @@ class PaletteController(
                         saveGlobalSettings = true,
                     )
                 }
-                3 -> setDepthLayer(DepthLayerLevel.MEDIUM)
+                3 -> setDepthLayer(DepthLayerLevel.OFF)
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SCREEN -> when (row) {

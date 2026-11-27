@@ -229,10 +229,19 @@ void depthGovernorStart(DepthGovernor* g, int cap) {
     g->cutNs = 0;
     g->heldSinceNs = 0;
     g->throttled = 0;
-    g->failedTarget = 0;
     g->recoverNs = DEPTH_RECOVER_NS;
     g->raisedNs = 0;
-    g->cappedSaid = 0;
+}
+
+void depthGovernorResetSession(DepthGovernor* g) {
+    int cap = g->cap;
+    int target = g->target;
+    int throttled = g->throttled;
+    depthGovernorStart(g, cap);
+    if (throttled) {
+        g->throttled = 1;
+        g->target = target < g->cap ? target : g->cap;
+    }
 }
 
 int depthGovernorSetCap(DepthGovernor* g, int cap) {
@@ -247,11 +256,7 @@ int depthGovernorSetCap(DepthGovernor* g, int cap) {
 }
 
 int depthGovernorCeiling(const DepthGovernor* g) {
-    if (g->failedTarget <= 0) {
-        return g->cap;
-    }
-    int half = g->failedTarget / 2 < DEPTH_RATE_MIN ? DEPTH_RATE_MIN : g->failedTarget / 2;
-    return half < g->cap ? half : g->cap;
+    return g->cap;
 }
 
 int64_t depthRecoverBackoff(int64_t waitNs) {
@@ -268,7 +273,6 @@ static int depthCut(DepthGovernor* g, int64_t nowNs) {
     }
     g->target = g->target / 2 < DEPTH_RATE_MIN ? DEPTH_RATE_MIN : g->target / 2;
     g->cutNs = nowNs;
-    g->cappedSaid = 0;
     return DEPTH_MOVE_CUT;
 }
 
@@ -281,28 +285,22 @@ static int depthHeld(DepthGovernor* g, int64_t nowNs, int live) {
     if (g->heldSinceNs == 0) {
         g->heldSinceNs = nowNs - RATE_WINDOW_NS;
     }
-    // A step up that has gone this long without a cut held, and the wait it
-    // may have built up goes
-    if (g->raisedNs != 0 && nowNs - g->raisedNs >= DEPTH_RAISE_HELD_NS) {
-        g->raisedNs = 0;
-        if (g->recoverNs != DEPTH_RECOVER_NS) {
-            g->recoverNs = DEPTH_RECOVER_NS;
-            return DEPTH_MOVE_RAISE_HELD;
-        }
-    }
-    if (nowNs - g->heldSinceNs < g->recoverNs) {
-        return DEPTH_MOVE_NONE;
-    }
     int ceiling = depthGovernorCeiling(g);
-    if (g->target < ceiling) {
+    if (nowNs - g->heldSinceNs >= g->recoverNs && g->target < ceiling) {
         g->target = g->target * 2 > ceiling ? ceiling : g->target * 2;
         g->heldSinceNs = nowNs;
         g->raisedNs = nowNs;
         return DEPTH_MOVE_RAISED;
     }
-    if (g->target < g->cap && !g->cappedSaid) {
-        g->cappedSaid = 1;
-        return DEPTH_MOVE_CAPPED;
+    // Once back at the ceiling, a step up that holds long enough without a cut
+    // clears any accumulated backoff wait.
+    int64_t holdNeed = g->recoverNs > DEPTH_RAISE_HELD_NS ? g->recoverNs : DEPTH_RAISE_HELD_NS;
+    if (g->target >= ceiling && g->raisedNs != 0 && nowNs - g->raisedNs >= holdNeed) {
+        g->raisedNs = 0;
+        if (g->recoverNs != DEPTH_RECOVER_NS) {
+            g->recoverNs = DEPTH_RECOVER_NS;
+            return DEPTH_MOVE_RAISE_HELD;
+        }
     }
     return DEPTH_MOVE_NONE;
 }
@@ -316,16 +314,13 @@ int depthGovernorWindow(DepthGovernor* g, int64_t nowNs, int verdict, int live) 
             if (!live) {
                 return DEPTH_MOVE_DISPLAY;
             }
-            int was = g->target;
             int move = depthCut(g, nowNs);
-            if (move == DEPTH_MOVE_CUT) {
-                // Remembered for the session, so the climb back stops short of it
-                g->failedTarget = was;
-                // and a step up that led here makes the next one wait longer
-                if (g->raisedNs != 0) {
-                    g->recoverNs = depthRecoverBackoff(g->recoverNs);
-                    g->raisedNs = 0;
-                }
+            if (move == DEPTH_MOVE_CUT && g->raisedNs != 0) {
+                // Any budget cut while the last raise has not yet held for
+                // DEPTH_RAISE_HELD_NS (which clears raisedNs in depthHeld)
+                // doubles the wait before the next recovery attempt (max 240 s).
+                g->recoverNs = depthRecoverBackoff(g->recoverNs);
+                g->raisedNs = 0;
             }
             return move;
         }

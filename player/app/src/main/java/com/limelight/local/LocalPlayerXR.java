@@ -36,6 +36,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.video.DepthPlaybackSignals;
 import com.limelight.binding.video.ScreenReadout;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
@@ -775,6 +776,9 @@ public class LocalPlayerXR extends Activity
             redrawPaletteOnWorker(r);
         });
         p.setVideoSurface(r.getInputSurface());
+        DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
+        VideoSize curSize = p.getVideoSize();
+        DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
         if (alignRenderersFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
@@ -1049,6 +1053,9 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             ExoPlayer p = player;
+            // Always forward playback pause state to depth post-processing (static-overlay
+            // detector) regardless of whether per-frame depth alignment is enabled.
+            DepthPlaybackSignals.dispatchPlayingChanged(renderer, isPlaying);
             if (danmakuBridge != null && p != null) {
                 danmakuBridge.onPlaybackUpdate(
                         position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
@@ -1070,6 +1077,18 @@ public class LocalPlayerXR extends Activity
             } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !isRefreshInFlight()) {
                 pluginSession.reportPauseAsync(position(), duration());
             }
+        }
+
+        @Override
+        public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                                            Player.PositionInfo newPosition,
+                                            int reason) {
+            boolean isSeekOrTransition = reason == Player.DISCONTINUITY_REASON_SEEK
+                    || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                    || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION;
+            // Always notify depth post-processing of seeks/transitions regardless of
+            // whether per-frame depth alignment is enabled.
+            DepthPlaybackSignals.dispatchDiscontinuity(renderer, isSeekOrTransition);
         }
 
         @Override
@@ -1100,6 +1119,7 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onVideoSizeChanged(VideoSize size) {
             if (size.width > 0 && size.height > 0) {
+                DepthPlaybackSignals.dispatchVideoSizeChanged(renderer, size.width, size.height);
                 if (sessionW <= 0 || sessionH <= 0) {
                     sessionW = size.width;
                     sessionH = size.height;

@@ -813,12 +813,15 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         free(ctx->modelInput[i]);
         free(ctx->modelOutput[i]);
+        free(ctx->pairLuma[i]);
     }
+    depthLogoFree(&ctx->depthLogo);
     free(ctx->depthUploadBuf);
     free(ctx->depthNorm);
     free(ctx->depthTau);
     free(ctx->depthLow);
     free(ctx->depthScratch);
+    free(ctx->depthLogoFlat);
     free(ctx->depthColSums);
     free(ctx->depthSubRaw);
     free(ctx->depthSubTau);
@@ -1052,6 +1055,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->envResTier = envResTier;
     ctx->videoWidth = width;
     ctx->videoHeight = height;
+    atomic_init(&ctx->sourceVideoWidth, width);
+    atomic_init(&ctx->sourceVideoHeight, height);
     // The display is asked for a rate to match
     ctx->streamFps = fps;
     ctx->perfLevel = PERF_LEVEL_SUSTAINED_HIGH;
@@ -1077,12 +1082,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->depthDebug = depthDebug;
     ctx->sessionState = XR_SESSION_STATE_UNKNOWN;
     // The map is averaged per texel over 30 ms of real time, and the range it
-    // is normalised against over 150 ms, whatever rate the model runs at. A
-    // scene cut starts both again rather than smoothing across it.
+    // is normalised against over 800 ms widening / 1500 ms narrowing, whatever
+    // rate the model runs at. A scene cut starts both again rather than smoothing
+    // across it.
     ctx->depthTauMs = DEPTH_TAU_DEFAULT_MS;
     ctx->depthTauAlignedMs = DEPTH_TAU_ALIGNED_DEFAULT_MS;
     ctx->rangeTauMs = DEPTH_RANGE_TAU_DEFAULT_MS;
     ctx->depthCutLevel = 1;
+    atomic_init(&ctx->depthGammaPct, DEPTH_GAMMA_DEFAULT_PCT);
+    atomic_init(&ctx->depthLogoMaskEnabled, 1);
+    atomic_init(&ctx->depthConeEnabled, 0);
+    atomic_init(&ctx->depthAutoConvEnabled, depthAutoConvDefaultEnabled(ctx->localMedia));
+    depthAutoConvSnapTrackerInit(&ctx->depthStageSnapTracker);
+    atomic_init(&ctx->depthPlaybackPaused, 0);
+    atomic_init(&ctx->depthSeekSeq, 0);
     atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
     atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
     atomic_init(&ctx->depthAlignedOverride, -1);
@@ -1109,6 +1122,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     }
     for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
         ctx->alignDepthCrop[i] = depthCropFull();
+        ctx->alignDepthConv[i] = 0.5f;
         atomic_init(&ctx->alignDepthSeq[i], 0);
     }
     // 0.25 measured best on a captured frame: same 5 px edge as tighter
@@ -1124,7 +1138,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // the comparison.
     ctx->srcInsetOn = 1;
     ctx->edgeFadePx = EDGE_FADE_PX;
+    ctx->edgeFadeOverride = -1;
     ctx->depthCubic = 0;
+    ctx->warpCubic = 1;
     ctx->seamInset = 1;
     // Off until it earns its place in a blind comparison on device
     ctx->depthSharp = 0.0f;
@@ -1208,6 +1224,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // 16 percent.
     ctx->depthGlobal = 1.0f;
     ctx->convergence = convergence / 100.0f;
+    ctx->convergenceOverride = -1.0f;
+    ctx->activeConvergence = ctx->convergence;
+    atomic_init(&ctx->userConvergenceBits, 0);
+    atomic_init(&ctx->convergenceOverrideBits, 0);
+    atomic_init(&ctx->activeConvergenceBits, 0);
+    atomic_init(&ctx->activeConvergencePublished, 0);
+    storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+    storeAtomicFloat(&ctx->convergenceOverrideBits, -1.0f, memory_order_relaxed);
+    storeAtomicFloat(&ctx->activeConvergenceBits, ctx->convergence, memory_order_relaxed);
+    depthAutoConvInit(&ctx->autoConv, ctx->convergence);
     ctx->depthLocal = depthScale / 100.0f;
     ctx->sharpenMode = sharpenMode >= 0 && sharpenMode <= 2 ? sharpenMode : 0;
     ctx->supersampleMode = supersampleMode >= 0 && supersampleMode <= 2 ? supersampleMode : 0;
@@ -1246,6 +1272,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     atomic_init(&ctx->depthNewVideoSeq, 0);
     for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
         ctx->depthSlotCrop[i] = depthCropFull();
+        ctx->depthSlotConv[i] = 0.5f;
     }
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         ctx->pairCrop[i] = depthCropFull();

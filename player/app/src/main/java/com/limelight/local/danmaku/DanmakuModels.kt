@@ -147,7 +147,7 @@ data class DanmakuSettings(
     val floatAuto: Boolean = true,
     val floatAutoOffsetSteps: Int = 0,
     val floatFixedSteps: Int = 0,
-    val depthLayer: DepthLayerLevel = DepthLayerLevel.MEDIUM,
+    val depthLayer: DepthLayerLevel = DepthLayerLevel.OFF,
     val floatPct: Int = DEFAULT_FLOAT_PCT,
     val position: DanmakuPosition = DanmakuPosition.ABOVE,
     val overhangDeg: Float = DEFAULT_STRIP_OVERHANG_DEG,

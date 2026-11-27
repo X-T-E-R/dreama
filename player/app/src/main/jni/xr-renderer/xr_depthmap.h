@@ -30,9 +30,14 @@ static inline float depthRead(float v, float lo) {
     return isfinite(v) ? v : lo;
 }
 
-// A w by h map, rx and ry the box radius across and down
+// A w by h map, rx and ry the box radius across and down (3 box passes ~ gaussian)
 void lowPass(const float* src, float* dst, float* scratch, float* colSums, int w, int h,
              int rx, int ry);
+
+// Single-pass separable box blur (width 2*rx+1, height 2*ry+1, clamp-to-edge).
+// src, dst and scratch must not alias.
+void depthBoxBlur(const float* src, float* dst, float* scratch, float* colSums,
+                  int w, int h, int rx, int ry);
 
 // Whether a depth map of w by h fits: 64 up to DEPTH_TEX_W_MAX by
 // DEPTH_TEX_H_MAX, both sides multiples of 8
@@ -47,12 +52,34 @@ int depthSizeOk(int w, int h);
 
 // Time constants in milliseconds. The per texel average takes the model's
 // flicker off without a lag the eye follows. The range is much slower on
-// purpose: it should follow the scene, not the frame. The maxima are only for
-// the debug knobs.
+// purpose: it should follow the scene, not the frame, and narrows slower than
+// it widens (800 ms widening / 1500 ms narrowing = 1.875x) so a near subject
+// entering does not pump the background. The maxima are only for the debug knobs.
 #define DEPTH_TAU_DEFAULT_MS 30
 #define DEPTH_TAU_MAX_MS 10000
-#define DEPTH_RANGE_TAU_DEFAULT_MS 150
+#define DEPTH_RANGE_TAU_DEFAULT_MS 800
+#define DEPTH_RANGE_TAU_NARROW_MULT 1.875f
 #define DEPTH_RANGE_TAU_MAX_MS 10000
+
+// Compressive depth curve applied after 0..1 normalisation and before quantising,
+// blur and remap: n' = pow(n, gamma). Percent knob in [30..100], default 60 (0.6).
+#define DEPTH_GAMMA_DEFAULT_PCT 60
+#define DEPTH_GAMMA_MIN_PCT 30
+#define DEPTH_GAMMA_MAX_PCT 100
+#define DEPTH_GAMMA_DEFAULT 0.6f
+
+static inline float depthApplyGamma(float n, float gamma) {
+    if (n <= 0.0f) return 0.0f;
+    if (n >= 1.0f) return 1.0f;
+    return fabsf(gamma - 1.0f) < 1e-4f ? n : powf(n, gamma);
+}
+
+// Optional one-sided horizontal slope limit on remapped depth (cone pass, off by
+// default behind debug.dreama.depth.cone): d'(x) = max_{|t|<=R} (d(x+t) - slope*|t|).
+#define DEPTH_CONE_RADIUS 8
+#define DEPTH_CONE_SLOPE 0.08f
+
+void depthConeH(const float* src, float* dst, int w, int h, int radius, float slope);
 
 // How far a texel moves towards the newest map: 1 - exp(-dt / tau) with dt
 // held to the limits above, and 1, no averaging, when tau is 0
@@ -327,10 +354,12 @@ void depthTauRemap(float* emaBuf, float* scratch, int w, int h, int bottomUp,
 
 // Full-resolution 98th-percentile foreground disparity inside a vertical band of
 // a raw top-down model output map (restores full 512x288 sampling density on the
-// GPU post-processing path without touching xr_overlay.c).
+// GPU post-processing path without touching xr_overlay.c), applying the same
+// compressive gamma curve as the warped picture.
 float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int h,
                                              float vTopFrac, float vBotFrac,
                                              float fallbackLo, float rangeLo, float rangeScale,
+                                             float gamma,
                                              float convergence, float separation,
                                              float screenFovDeg);
 
@@ -369,11 +398,169 @@ void robustRangeCropped(const float* fullMap, int w, int h, DepthCropRect r,
 void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
 // Portable scalar reference for unit-test parity verification.
 void depthRgbaToRgbFloatScalar(const unsigned char* rgbaBottomUp, float* rgbTopDown, int w, int h);
+// Bottom-up RGBA8 guide pixels -> bottom-up uint8 luma [0..255] (Rec.601).
+void depthRgbaToLumaU8(const unsigned char* rgbaBottomUp, uint8_t* lumaBottomUp, int w, int h);
+
+// Static overlay (channel logo) detector & mask generator at depth-map resolution.
+// Runs once per map on the stage thread in active-picture coordinates with zero
+// per-map allocations: EMA (tau 8 s) of luma and per-texel |luma - mean|;
+// static = (dev < min(0.35 * median_dev, DEPTH_LOGO_ABS_DEV_MAX))
+//          && (max_pool_5(grad_mag(mean)) > 0.06), zeroed within 3 texels of the
+// active-picture border; dilate 5 high x 9 wide (ry=2, rx=4 per logo.py), 7x7
+// replicate box feather, clamp(feather * 1.5, 0, 1). Disabled (faded over 1 s)
+// when raw coverage > 2% or feathered coverage > 5%, when median_dev is below
+// DEPTH_LOGO_MED_DEV_FLOOR (static/mostly-static camera), during the first 20 s
+// after seek/start/source change, or when paused. Masked texels blend toward a
+// wide 33x17 (rx=16, ry=8) separable box low-pass of the remapped depth.
+#define DEPTH_LOGO_TAU_SEC 8.0f
+#define DEPTH_LOGO_SEED_DEV 0.1f
+#define DEPTH_LOGO_DEV_MED_RATIO 0.35f
+#define DEPTH_LOGO_ABS_DEV_MAX 0.015f
+#define DEPTH_LOGO_EDGE_THRESH 0.06f
+#define DEPTH_LOGO_EDGE_POOL_R 2
+#define DEPTH_LOGO_BORDER_MARGIN 3
+#define DEPTH_LOGO_DILATE_RX 4
+#define DEPTH_LOGO_DILATE_RY 2
+#define DEPTH_LOGO_FEATHER_R 3
+#define DEPTH_LOGO_WEIGHT_GAIN 1.5f
+#define DEPTH_LOGO_MAX_COVERAGE 0.02f
+#define DEPTH_LOGO_MAX_FEATHER_COVERAGE 0.05f
+#define DEPTH_LOGO_WARMUP_SEC 20.0f
+#define DEPTH_LOGO_FADE_SEC 1.0f
+#define DEPTH_LOGO_MED_DEV_FLOOR 0.015f
+#define DEPTH_LOGO_FLAT_RX 16
+#define DEPTH_LOGO_FLAT_RY 8
+
+typedef struct {
+    int w;
+    int h;
+    int seeded;
+    float elapsedSec;
+    float fade;
+    int hasLastValid;
+    int weightNonZero;
+    float* mean;            // w * h, bottom-up GL order, [0..1]
+    float* dev;             // w * h, bottom-up GL order, [0..1]
+    uint8_t* bufA;          // w * h scratch (edgeH / dilH / featherH)
+    uint8_t* bufB;          // w * h scratch (mask / dil)
+    uint8_t* lastValid;     // w * h unscaled 0..255 last valid mask
+    uint8_t* weight;        // w * h final R8 output 0..255 (scaled by fade)
+    uint8_t* rowScratch;    // max(w, h) bytes
+    uint8_t* rowFlags;      // h bytes
+    uint8_t* dilRowFlags;   // h bytes
+} DepthLogoState;
+
+int depthLogoAlloc(DepthLogoState* st, int w, int h);
+void depthLogoFree(DepthLogoState* st);
+void depthLogoReset(DepthLogoState* st);
+void depthLogoRemapCrop(DepthLogoState* st, float* scratch,
+                        DepthCropRect prevCrop, DepthCropRect curCrop);
+// Steps the detector for one map. Returns 1 if st->weight has any non-zero texel.
+int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
+                  float dtSec, int enabled, int paused);
 
 // Subsampling stride used on CPU for 2nd/98th percentile statistics and overlay
 // foreground histograms on the GPU post-processing path (4 -> 128x72 at 512x288,
 // 16x fewer samples, zero GPU readback stall).
 #define DEPTH_STATS_STRIDE 4
+
+// Subject-anchored auto-convergence: centre-weighted 85th percentile of
+// normalised+curved depth on the stride-4 stats grid in active-picture
+// coordinates, filtered per frame on the render thread with a critically damped
+// second-order filter (omega = 4 rad/s, slew <= 0.5 depth units/s), snapping on
+// range-resetting cuts, first map, seek, and source change.
+#define DEPTH_AUTOCONV_CX 0.50f
+#define DEPTH_AUTOCONV_CY 0.45f
+#define DEPTH_AUTOCONV_SIGMA_X 0.22f
+#define DEPTH_AUTOCONV_SIGMA_Y 0.30f
+#define DEPTH_AUTOCONV_PCT 0.85f
+#define DEPTH_AUTOCONV_OFFSET 0.02f
+#define DEPTH_AUTOCONV_BASE_LO 0.30f
+#define DEPTH_AUTOCONV_BASE_HI 0.95f
+#define DEPTH_AUTOCONV_FINAL_LO 0.05f
+#define DEPTH_AUTOCONV_FINAL_HI 0.95f
+#define DEPTH_AUTOCONV_OMEGA 4.0f
+#define DEPTH_AUTOCONV_SLEW 0.5f
+#define DEPTH_AUTOCONV_DT_MAX_S 0.25f
+#define DEPTH_AUTOCONV_HIST_BINS 1024
+#define DEPTH_AUTOCONV_LOG_NS 5000000000LL
+#define DEPTH_EDGE_FADE_DEFAULT_PX 8
+#define DEPTH_EDGE_FADE_AUTOCONV_PX 24
+
+typedef struct {
+    float cur;
+    float vel;
+    int initialized;
+    // 5-second telemetry window (render thread only)
+    int64_t logStartNs;
+    int samples;
+    int snaps;
+    float minVal;
+    float maxVal;
+    double sumVal;
+} DepthAutoConvFilter;
+
+// Stage-thread monotonic snap counter for auto-convergence. Carried with every
+// depth slot so a cut or seek snap is never lost when intermediate slots are
+// overwritten or skipped before presentation. Seek/reset snaps are tied to
+// pair-captured sequence numbers (never pre-seek in-flight frames) and fire on
+// the first captured post-seek map plus one extra map to cover a pre-seek OES
+// frame that was still latched when the seek fired.
+typedef struct {
+    uint64_t snapSeq;
+    uint32_t lastSeekSeq;
+    uint32_t lastNewVideoSeq;
+    uint32_t lastAlignResetSeq;
+    int postSeekSnapsRemaining;
+} DepthAutoConvSnapTracker;
+
+// Default auto-convergence enablement: ON for local playback, OFF for PC streaming
+// unless debug.dreama.depth.autoconv=1 is explicitly set.
+int depthAutoConvDefaultEnabled(int localMedia);
+// Effective side edge fade in pixels: explicit debug override if >= 0, otherwise
+// 24 px while auto-convergence is active and 8 px when off.
+int depthEffectiveEdgeFadePx(int autoActive, int edgeFadeOverridePx);
+// Texture width fed into u_frameWidth for Catmull-Rom warp sampling: aligned
+// 2D ring path uses the ring texture's own width; OES path uses the decoder's
+// live video width (falling back to startup width).
+int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW);
+
+void depthAutoConvSnapTrackerInit(DepthAutoConvSnapTracker* t);
+uint64_t depthAutoConvSnapTrackerStep(DepthAutoConvSnapTracker* t, int rangeReset,
+                                      uint32_t pairSeekSeq, uint32_t pairNewVideoSeq,
+                                      uint32_t pairAlignResetSeq);
+// Render-thread snap predicate: returns 1 on first map (!initialized) or whenever
+// the presented map's monotonic snap counter differs from *lastSeenSnapSeq,
+// updating *lastSeenSnapSeq to mapSnapSeq.
+int depthAutoConvShouldSnap(const DepthAutoConvFilter* f, uint64_t mapSnapSeq,
+                            uint64_t* lastSeenSnapSeq);
+
+// Gaussian centre-weighted 85th percentile of a top-down [0..1] normalised+curved
+// depth grid in active-picture coordinates (cx=0.50, cy=0.45, sx=0.22, sy=0.30).
+float depthAutoConvSubjectPct(const float* normTopDown, int w, int h);
+// Clamped subject base target before user bias: clamp(subjectPct + 0.02, 0.30, 0.95).
+float depthAutoConvBaseTarget(float subjectPct);
+// Applies user convergence setting bias (userConv - 0.5, so default 0.5 adds 0)
+// and clamps final target to [0.05, 0.95].
+float depthAutoConvApplyBias(float baseTarget, float userConv);
+// Convenience composition: depthAutoConvApplyBias(depthAutoConvBaseTarget(s), userConv).
+float depthAutoConvTarget(float subjectPct, float userConv);
+
+void depthAutoConvInit(DepthAutoConvFilter* f, float initialConv);
+void depthAutoConvReset(DepthAutoConvFilter* f);
+// Advances the critically damped filter (omega=4/s, slew<=0.5/s) toward target.
+// Snaps directly to target (vel=0) when !initialized or snap != 0.
+float depthAutoConvStep(DepthAutoConvFilter* f, float target, float dtSec, int snap);
+// Accumulates 5 s min/mean/max/snaps telemetry; returns 1 when a window closes.
+int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped,
+                                 int64_t nowNs, float* outMin, float* outMean,
+                                 float* outMax, int* outSnaps, int* outSamples);
+
+// GLSL-equivalent C reference for FRAGMENT_SRC's horizontal 4-tap Catmull-Rom
+// colour read with per-channel anti-ringing clamp to [min(c1, c2), max(c1, c2)].
+void depthWarpCatmullRomWeights(float f, float outW[4]);
+void depthWarpSampleRowCatmullRom(const float* rowRgb, int width, float uvX,
+                                  float clampLo, float clampHi, float outRgb[3]);
 
 // Extracts every stride-th texel on both axes (centred at stride/2) from a w x h
 // raw top-down depth map into outSub (dimensions outSubW x outSubH).
@@ -410,8 +597,11 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
                      const unsigned char* guideRgbaBottomUp,
                      int w, int h, float dtSec, float tauSec, float rangeTauSec,
                      int resetTexel, int resetRange,
+                     float gamma,
                      int remapping, int rx, int ry,
                      float conv, float kg, float kl,
+                     int coneOn,
+                     const uint8_t* logoWeightBottomUp,
                      unsigned char* outRgbaBottomUp);
 
 #endif

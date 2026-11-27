@@ -609,6 +609,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 + " depthMode=" + prefConfig.vrDepthMode
                 + " stereo3d=" + PreferenceConfiguration.stereoAtStartLabel(prefConfig.vrDepthMode)
                 + " depthModel=" + prefConfig.vrDepthModel
+                + " depthBackend=" + prefConfig.vrDepthBackend
                 + " separation=" + prefConfig.vrStereoSeparation
                 + " convergence=" + prefConfig.vrConvergence
                 + " defaultPair=" + PreferenceConfiguration.defaultPairLabel(prefConfig.vrDepthModel)
