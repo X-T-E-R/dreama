@@ -123,13 +123,12 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz);
 // After a cut the budget is given this long to show it before the next move
 #define DEPTH_HOLD_NS 10000000000LL
 // The budget has to hold this long without a break before the rate climbs a
-// step. A step up followed by a cut within DEPTH_RAISE_FAIL_NS doubles the
-// wait before the next raise attempt, up to DEPTH_RECOVER_MAX_NS (240 s), and
-// a step up that holds at the ceiling for at least DEPTH_RAISE_HELD_NS (and
-// the current wait) puts it back.
+// step. Any cut that arrives before a step up has held for DEPTH_RAISE_HELD_NS
+// (120 s, or the current wait when longer) doubles the wait before the next
+// raise attempt, up to DEPTH_RECOVER_MAX_NS (240 s); once a step up holds at
+// the ceiling for that long, the wait goes back to DEPTH_RECOVER_NS.
 #define DEPTH_RECOVER_NS 30000000000LL
 #define DEPTH_RECOVER_MAX_NS 240000000000LL
-#define DEPTH_RAISE_FAIL_NS 10000000000LL
 #define DEPTH_RAISE_HELD_NS 120000000000LL
 
 // The preference's value in range
@@ -166,17 +165,15 @@ void depthGateTaken(DepthGate* g, int64_t nowNs, int perSecond);
 // The last step up held DEPTH_RAISE_HELD_NS, so the wait went back to
 // DEPTH_RECOVER_NS
 #define DEPTH_MOVE_RAISE_HELD 5
-// The budget held long enough to climb, but the session's failed target
-// keeps it where it is. Said once per failure.
-#define DEPTH_MOVE_CAPPED 6
 
 // The depth rate spent before the display rate. Over budget, the target is
 // halved first, down to DEPTH_RATE_MIN, each cut held DEPTH_HOLD_NS before
 // another; only past that does the display step down. After recoverNs (30 s
 // initially) of uninterrupted held windows, the target climbs back one step
-// at a time (e.g. 5->10->20) up to the preference. If a raise is followed by
-// a cut within DEPTH_RAISE_FAIL_NS (10 s), the recovery wait doubles up to
-// DEPTH_RECOVER_MAX_NS (240 s). Reset on a new playback session.
+// at a time (e.g. 5->10->20) up to the preference. Any budget cut while a
+// raise has not yet held for DEPTH_RAISE_HELD_NS doubles the recovery wait up
+// to DEPTH_RECOVER_MAX_NS (240 s). Reset on a new playback session (keeping
+// the current target while throttled).
 typedef struct {
     // The preference and what the gate runs at now, maps a second
     int cap;
@@ -195,6 +192,11 @@ typedef struct {
 } DepthGovernor;
 
 void depthGovernorStart(DepthGovernor* g, int cap);
+
+// Resets recovery backoff and timers for a new playback session. While the
+// runtime throttle flag is still set, keeps the current reduced target instead
+// of jumping back up to the cap.
+void depthGovernorResetSession(DepthGovernor* g);
 
 // A new preference, mid session or at its start. A different one starts the
 // governor again at it, the recovery wait forgotten, and returns 1; the same

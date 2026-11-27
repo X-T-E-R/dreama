@@ -715,8 +715,8 @@ static void testRecoverBackoff(void) {
     CHECK(depthRecoverBackoff(300 * SEC) == 240 * SEC);
 }
 
-// Each raise followed by a cut within 10 s doubles the wait: 30 -> 60 -> 120 -> 240 -> 240 s.
-// A cut more than 10 s after a raise does NOT double the wait.
+// Any cut before a raise has held for DEPTH_RAISE_HELD_NS doubles the wait:
+// 30 -> 60 -> 120 -> 240 -> 240 s, including cuts arriving 12 s, 20 s or 60 s later.
 static void testGovernorBacksOffAfterFailedSteps(void) {
     DepthGovernor g;
     depthGovernorStart(&g, 20);
@@ -727,32 +727,123 @@ static void testGovernorBacksOffAfterFailedSteps(void) {
 
     int64_t expectWait[] = { 30 * SEC, 60 * SEC, 120 * SEC, 240 * SEC, 240 * SEC };
     int64_t expectNext[] = { 60 * SEC, 120 * SEC, 240 * SEC, 240 * SEC, 240 * SEC };
+    int64_t failDelays[] = { 6 * SEC, 12 * SEC, 20 * SEC, 60 * SEC, DEPTH_RAISE_HELD_NS - 2 * SEC };
     for (int i = 0; i < 5; i++) {
         CHECK(g.recoverNs == expectWait[i]);
         int64_t from = now;
         CHECK(heldUntilMove(&g, &now, 200) == DEPTH_MOVE_RAISED);
         CHECK(now - from == expectWait[i]);
         CHECK(g.target == 20);
-        // Fails within 10 s (6 s = 3 over windows; boundary 10 s on last pass)
-        int64_t failDelay = (i == 4) ? DEPTH_RAISE_FAIL_NS : 6 * SEC;
-        now += failDelay;
+        now += failDelays[i];
         CHECK(depthGovernorWindow(&g, now, RATE_WINDOW_OVER, 1) == DEPTH_MOVE_CUT);
         CHECK(g.target == 10);
         CHECK(g.recoverNs == expectNext[i]);
     }
 
-    // Reset on new playback session restores target=cap and 30 s wait
-    depthGovernorStart(&g, 20);
+    // Reset on new playback session restores target=cap and 30 s wait when not throttled
+    depthGovernorResetSession(&g);
     CHECK(g.target == 20 && g.recoverNs == 30 * SEC && g.raisedNs == 0 && g.cutNs == 0);
+}
 
-    // Cut more than 10 s after a raise does NOT double the wait
-    now = 10 * SEC;
+// Failures arriving 12 s and 20 s after a raise still double the wait (30 -> 60 -> 120 -> 240 s),
+// keeping raises rare over 1200 s instead of re-raising every ~42-50 s forever.
+static void testGovernorDelayedFailureBacksOffOver1200s(void) {
+    const int failAfterSec[] = { 12, 20 };
+    const int64_t expectedWaits[] = { 30 * SEC, 60 * SEC, 120 * SEC, 240 * SEC, 240 * SEC, 240 * SEC };
+
+    for (int c = 0; c < 2; c++) {
+        const int failWindows = failAfterSec[c] / (int)(RATE_WINDOW_NS / SEC);
+        DepthGovernor g;
+        depthGovernorStart(&g, 20);
+        int64_t now = 0;
+        int64_t lastCutOrRaise = 0;
+        int windowsAtHigh = 0;
+        int raises = 0;
+
+        // 1200 s = 600 two-second windows. At target 20, the first (failWindows - 3)
+        // windows hold, then 2 slipping + 1 over window trigger the cut at failAfterSec.
+        for (int w = 0; w < 600; w++) {
+            now += RATE_WINDOW_NS;
+            int verdict;
+            if (g.target > 10) {
+                windowsAtHigh++;
+                if (windowsAtHigh < failWindows - 2) {
+                    verdict = RATE_WINDOW_HELD;
+                }
+                else if (windowsAtHigh < failWindows) {
+                    verdict = RATE_WINDOW_SLIPPING;
+                }
+                else {
+                    verdict = RATE_WINDOW_OVER;
+                    windowsAtHigh = 0;
+                }
+            }
+            else {
+                windowsAtHigh = 0;
+                verdict = RATE_WINDOW_HELD;
+            }
+            int64_t waitBefore = g.recoverNs;
+            int move = depthGovernorWindow(&g, now, verdict, 1);
+            if (move == DEPTH_MOVE_CUT) {
+                lastCutOrRaise = now;
+            }
+            else if (move == DEPTH_MOVE_RAISED) {
+                int64_t gap = now - lastCutOrRaise;
+                CHECK(gap >= waitBefore);
+                if (raises < 6) {
+                    CHECK(gap == expectedWaits[raises]);
+                }
+                lastCutOrRaise = now;
+                raises++;
+            }
+        }
+        // Wait grew all the way to 240 s and only 6 raises happened across 1200 s
+        CHECK(g.recoverNs == 240 * SEC);
+        CHECK(raises == 6);
+    }
+}
+
+// New-video session reset clears backoff timers, resets to cap when unthrottled,
+// and keeps the current reduced target while throttled instead of jumping to cap.
+static void testGovernorNewVideoResetRespectsThrottle(void) {
+    DepthGovernor g;
+    depthGovernorStart(&g, 20);
+    int64_t now = 10 * SEC;
+
+    // Back off wait to 60 s via a failed raise, then cut via runtime throttle
     CHECK(depthGovernorWindow(&g, now, RATE_WINDOW_OVER, 1) == DEPTH_MOVE_CUT);
     CHECK(heldUntilMove(&g, &now, 20) == DEPTH_MOVE_RAISED);
-    CHECK(g.target == 20);
-    now += DEPTH_RAISE_FAIL_NS + 2 * SEC;
+    now += 12 * SEC;
     CHECK(depthGovernorWindow(&g, now, RATE_WINDOW_OVER, 1) == DEPTH_MOVE_CUT);
-    CHECK(g.target == 10 && g.recoverNs == 30 * SEC);
+    CHECK(g.target == 10 && g.recoverNs == 60 * SEC);
+    now += DEPTH_HOLD_NS;
+    CHECK(depthGovernorThrottle(&g, now, 1, 1, 1) == DEPTH_MOVE_CUT);
+    CHECK(g.target == 5 && g.throttled == 1);
+
+    // New video while throttled: keeps target=5 and throttled=1, resets recoverNs to 30 s
+    depthGovernorResetSession(&g);
+    CHECK(g.throttled == 1);
+    CHECK(g.target == 5);
+    CHECK(g.cap == 20);
+    CHECK(g.recoverNs == DEPTH_RECOVER_NS);
+    CHECK(g.cutNs == 0 && g.raisedNs == 0 && g.heldSinceNs == 0);
+
+    // Still throttled -> held windows do not raise
+    for (int i = 0; i < 30; i++) {
+        now += RATE_WINDOW_NS;
+        CHECK(depthGovernorWindow(&g, now, RATE_WINDOW_HELD, 1) == DEPTH_MOVE_NONE);
+    }
+    CHECK(g.target == 5);
+
+    // Once throttle clears, climbs cleanly using the reset 30 s wait
+    CHECK(depthGovernorThrottle(&g, now, 0, 0, 1) == DEPTH_MOVE_NONE);
+    int64_t climbStart = now;
+    CHECK(heldUntilMove(&g, &now, 20) == DEPTH_MOVE_RAISED);
+    CHECK(now - climbStart == 30 * SEC && g.target == 10);
+
+    // New video when NOT throttled resets target all the way back to cap
+    depthGovernorResetSession(&g);
+    CHECK(g.throttled == 0 && g.target == 20 && g.recoverNs == DEPTH_RECOVER_NS);
 }
 
 // Under repeated failure at 20 maps/s (holding cleanly at 10 maps/s), raises
@@ -949,6 +1040,8 @@ int main(void) {
     testGovernorSettingChangeForgets();
     testRecoverBackoff();
     testGovernorBacksOffAfterFailedSteps();
+    testGovernorDelayedFailureBacksOffOver1200s();
+    testGovernorNewVideoResetRespectsThrottle();
     testGovernorNoOscillationFasterThanWait();
     testGovernorBackoffResetsWhenAStepHolds();
     testGovernorWithNoModelRunning();

@@ -233,6 +233,17 @@ void depthGovernorStart(DepthGovernor* g, int cap) {
     g->raisedNs = 0;
 }
 
+void depthGovernorResetSession(DepthGovernor* g) {
+    int cap = g->cap;
+    int target = g->target;
+    int throttled = g->throttled;
+    depthGovernorStart(g, cap);
+    if (throttled) {
+        g->throttled = 1;
+        g->target = target < g->cap ? target : g->cap;
+    }
+}
+
 int depthGovernorSetCap(DepthGovernor* g, int cap) {
     if (depthRateClamp(cap) == g->cap) {
         return 0;
@@ -305,11 +316,10 @@ int depthGovernorWindow(DepthGovernor* g, int64_t nowNs, int verdict, int live) 
             }
             int move = depthCut(g, nowNs);
             if (move == DEPTH_MOVE_CUT && g->raisedNs != 0) {
-                // A raise followed by a cut within DEPTH_RAISE_FAIL_NS (10 s)
+                // Any budget cut while the last raise has not yet held for
+                // DEPTH_RAISE_HELD_NS (which clears raisedNs in depthHeld)
                 // doubles the wait before the next recovery attempt (max 240 s).
-                if (nowNs - g->raisedNs <= DEPTH_RAISE_FAIL_NS) {
-                    g->recoverNs = depthRecoverBackoff(g->recoverNs);
-                }
+                g->recoverNs = depthRecoverBackoff(g->recoverNs);
                 g->raisedNs = 0;
             }
             return move;

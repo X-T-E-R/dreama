@@ -324,14 +324,10 @@ static void sayDepthMove(XrCtx* ctx, int move, int was, int64_t recoverWas, int6
               b->lastFrames + b->lastMissed, 1000.0f / ctx->displayRate, overS, was, g->target,
               hz, DEPTH_HOLD_NS / 1000000000LL);
         if (g->recoverNs != recoverWas) {
-            LOGEV("depth rate: the step up failed within %lld s, the next recovery attempt "
-                  "waits for %lld s of held budget (was %lld s)",
-                  DEPTH_RAISE_FAIL_NS / 1000000000LL, g->recoverNs / 1000000000LL,
+            LOGEV("depth rate: the step up failed before holding %lld s, the next recovery "
+                  "attempt waits for %lld s of held budget (was %lld s)",
+                  DEPTH_RAISE_HELD_NS / 1000000000LL, g->recoverNs / 1000000000LL,
                   recoverWas / 1000000000LL);
-        }
-        else {
-            LOGEV("depth rate: recovery attempt after %lld s of held budget",
-                  g->recoverNs / 1000000000LL);
         }
     }
     else if (move == DEPTH_MOVE_RAISE_HELD) {
@@ -347,9 +343,8 @@ static void sayDepthMove(XrCtx* ctx, int move, int was, int64_t recoverWas, int6
     }
     else if (move == DEPTH_MOVE_RAISED) {
         LOGEV("depth rate: %s Hz held for %lld s, frame time %.2f ms, depth target %d to %d "
-              "maps/s (preference %d), backoff window %lld s",
-              hz, recoverWas / 1000000000LL, b->frameMs, was, g->target, g->cap,
-              DEPTH_RAISE_FAIL_NS / 1000000000LL);
+              "maps/s (preference %d)",
+              hz, recoverWas / 1000000000LL, b->frameMs, was, g->target, g->cap);
     }
 }
 
@@ -362,10 +357,9 @@ void displayFrameEnded(XrCtx* ctx) {
     uint32_t newVidSeq = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
     if (newVidSeq != ctx->depthGovNewVideoSeen) {
         ctx->depthGovNewVideoSeen = newVidSeq;
-        int throttled = ctx->depthGov.throttled;
-        depthGovernorStart(&ctx->depthGov, ctx->depthGov.cap);
-        ctx->depthGov.throttled = throttled;
-        LOGEV("depth rate: new video, governor reset to %d maps/s", ctx->depthGov.target);
+        depthGovernorResetSession(&ctx->depthGov);
+        LOGEV("depth rate: new video, governor reset (%s, running at %d maps/s)",
+              ctx->depthGov.throttled ? "throttled" : "normal", ctx->depthGov.target);
     }
     if (!ctx->rateSettled
             && rateSettled(0, ctx->sessionState == XR_SESSION_STATE_FOCUSED,
@@ -599,7 +593,7 @@ void perfNotice(XrCtx* ctx, const XrEventDataPerfSettingsEXT* notice) {
 }
 
 // A new setting of the depth rate mid session, which starts the governor
-// again there, forgetting the failed target and the recovery wait. Frame loop.
+// again there, resetting the recovery wait. Frame loop.
 void setDepthRate(XrCtx* ctx, int perSecond, const char* why) {
     int was = ctx->depthGov.cap;
     if (depthGovernorSetCap(&ctx->depthGov, perSecond)) {
