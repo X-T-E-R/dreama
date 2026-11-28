@@ -722,6 +722,8 @@ internal fun FixMatchSheet(
                         )
                     }
 
+                    val pluginsSearching = !searching &&
+                        (searchResult as? FixMatchSearchResult.Success)?.pluginsPending == true
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -742,6 +744,8 @@ internal fun FixMatchSheet(
                         )
                         if (applying) {
                             FixMatchBusyNotice(stringResource(R.string.fix_match_applying))
+                        } else if (pluginsSearching) {
+                            FixMatchBusyNotice(stringResource(R.string.fix_match_searching_plugins))
                         }
                     }
 
@@ -786,8 +790,11 @@ internal fun FixMatchSheet(
                                 )
                             }
                             searchResult is FixMatchSearchResult.Success -> {
-                                val list = (searchResult as FixMatchSearchResult.Success).candidates
-                                if (list.isEmpty()) {
+                                val res = searchResult as FixMatchSearchResult.Success
+                                val list = res.candidates
+                                if (list.isEmpty() && res.pluginsPending) {
+                                    FixMatchSearchingState(showLabel = false)
+                                } else if (list.isEmpty()) {
                                     Column(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -875,12 +882,14 @@ internal fun FixMatchSheet(
 }
 
 @Composable
-private fun FixMatchSearchingState() {
+private fun FixMatchSearchingState(showLabel: Boolean = true) {
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().focusProperties { canFocus = false },
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        FixMatchBusyNotice(stringResource(R.string.fix_match_searching))
+        if (showLabel) {
+            FixMatchBusyNotice(stringResource(R.string.fix_match_searching))
+        }
         repeat(3) {
             Row(
                 modifier = Modifier
@@ -908,6 +917,7 @@ private fun FixMatchSearchingState() {
 @Composable
 private fun FixMatchBusyNotice(text: String) {
     Row(
+        modifier = Modifier.focusProperties { canFocus = false },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {

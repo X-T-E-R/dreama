@@ -206,6 +206,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             val currentDisabled = metadataPluginPrefs.getDisabledIds()
             val nextDisabled = if (enabled) currentDisabled - pluginId else currentDisabled + pluginId
             metadataPluginPrefs.setDisabledIds(nextDisabled)
+            if (enabled) {
+                pluginHost.invalidateMetadataLookupCacheForPlugin(pluginId)
+            }
         }
         pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
@@ -214,8 +217,13 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     suspend fun moveMetadataPluginUp(pluginId: String) {
         val current = metadataPlugins.value
         val nextEntries = MetadataPluginOrderMerger.moveUp(current, pluginId)
+        val movedIds = current.indices
+            .filter { i -> i < nextEntries.size && current[i].pluginId != nextEntries[i].pluginId }
+            .map { nextEntries[it].pluginId }
+            .ifEmpty { listOf(pluginId) }
         withContext(Dispatchers.IO) {
             metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
+            movedIds.forEach { pluginHost.invalidateMetadataLookupCacheForPlugin(it) }
         }
         pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
@@ -224,8 +232,13 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     suspend fun moveMetadataPluginDown(pluginId: String) {
         val current = metadataPlugins.value
         val nextEntries = MetadataPluginOrderMerger.moveDown(current, pluginId)
+        val movedIds = current.indices
+            .filter { i -> i < nextEntries.size && current[i].pluginId != nextEntries[i].pluginId }
+            .map { nextEntries[it].pluginId }
+            .ifEmpty { listOf(pluginId) }
         withContext(Dispatchers.IO) {
             metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
+            movedIds.forEach { pluginHost.invalidateMetadataLookupCacheForPlugin(it) }
         }
         pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
@@ -622,15 +635,20 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             ) { pkgs, insts, pendingIds, _ -> Triple(pkgs, insts, pendingIds) }
                 .collect { (pkgs, insts, pendingIds) ->
                     refreshPluginRepos()
-                    val playbackPluginIds = pkgs
-                        .asSequence()
-                        .filter { pkg ->
+                    val playbackPluginIds = withContext(Dispatchers.IO) {
+                        val ids = HashSet<String>()
+                        for (pkg in pkgs) {
                             val manifest = runCatching {
                                 com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson)
                             }.getOrNull()
-                            manifest?.isMetadataOnly != true
+                            val isMetaOnly = manifest != null &&
+                                com.limelight.local.plugin.PluginExportInspector.isMetadataOnly(pkg, manifest)
+                            if (!isMetaOnly) {
+                                ids += pkg.pluginId
+                            }
                         }
-                        .mapTo(HashSet()) { it.pluginId }
+                        ids
+                    }
                     knownPluginSourceIds.value = insts
                         .asSequence()
                         .filter { it.pluginId in playbackPluginIds }

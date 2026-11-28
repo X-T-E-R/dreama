@@ -620,36 +620,40 @@ class LibraryScanner(
         )
         var committedCount = 0
 
-        for (chunk in pendingFiles.chunked(BATCH_SIZE)) {
-            val writes = ArrayList<PreparedFileWrite>(chunk.size)
-            for (row in chunk) {
+        try {
+            for (chunk in pendingFiles.chunked(BATCH_SIZE)) {
+                val writes = ArrayList<PreparedFileWrite>(chunk.size)
+                for (row in chunk) {
+                    awaitActiveGate(gateTag)
+                    if (row.locked) continue
+                    val prepared = resolvePendingRowWithTmdb(row, provider, session, metaPluginSession, titleDao, gateTag)
+                        ?: continue
+                    writes += prepared
+                }
+                if (writes.isEmpty()) continue
                 awaitActiveGate(gateTag)
-                if (row.locked) continue
-                val prepared = resolvePendingRowWithTmdb(row, provider, session, metaPluginSession, titleDao, gateTag)
-                    ?: continue
-                writes += prepared
+                val commitTime = clock()
+                val committed = commitPendingBackfillChunk(
+                    sourceId = sourceId,
+                    pendingWrites = writes,
+                    now = commitTime,
+                    fileDao = fileDao,
+                    titleDao = titleDao,
+                    prefsDao = prefsDao,
+                )
+                committedCount += committed.size
+                if (committed.isNotEmpty()) {
+                    prefetchPostersForWrites(committed, session, gateTag)
+                }
             }
-            if (writes.isEmpty()) continue
-            awaitActiveGate(gateTag)
-            val commitTime = clock()
-            val committed = commitPendingBackfillChunk(
-                sourceId = sourceId,
-                pendingWrites = writes,
-                now = commitTime,
-                fileDao = fileDao,
-                titleDao = titleDao,
-                prefsDao = prefsDao,
-            )
-            committedCount += committed.size
-            if (committed.isNotEmpty()) {
-                prefetchPostersForWrites(committed, session, gateTag)
-            }
-        }
 
-        if (committedCount > 0) {
-            runCatching { onTrimMetaArtCache?.invoke() }
+            if (committedCount > 0) {
+                runCatching { onTrimMetaArtCache?.invoke() }
+            }
+            return committedCount
+        } finally {
+            runCatching { metadataPluginProvider?.lookupCache?.flush() }
         }
-        return committedCount
     }
 
     private suspend fun resolvePendingRowWithTmdb(
@@ -1753,6 +1757,7 @@ class LibraryScanner(
                 completed = true,
             )
         } finally {
+            runCatching { metadataPluginProvider?.lookupCache?.flush() }
             playbackCancelWatcher.cancel()
             _progress.update { map ->
                 val prev = map[sourceId] ?: return@update map

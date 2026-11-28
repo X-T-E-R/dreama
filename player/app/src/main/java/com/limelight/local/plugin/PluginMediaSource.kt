@@ -122,6 +122,12 @@ class PluginMediaSource(
     val capabilities: Set<PluginCapability> = manifest.capabilities
     internal val networkPolicy: NetworkPolicy get() = mapper.networkPolicy
 
+    /**
+     * True when this plugin declares `metadata` AND its loaded `main.js` does not export any
+     * playback/browse entry points (`home`, `browse`, `detail`, `playback`).
+     */
+    fun isMetadataOnly(): Boolean = manifest.isMetadataOnly(runtime.currentExportedMethods())
+
     // Bounded LRU caches so long sessions cannot grow memory unboundedly
     private val pageCursors = ConcurrentHashMap<String, ConcurrentHashMap<Int, String>>()
     private val knownTitles: MutableMap<String, String> = Collections.synchronizedMap(

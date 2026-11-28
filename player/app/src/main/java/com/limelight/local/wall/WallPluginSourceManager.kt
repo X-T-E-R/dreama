@@ -124,7 +124,8 @@ class WallPluginSourceManager(
             val pkg = pkgsById[inst.pluginId] ?: continue
             if (!pkg.enabled || !inst.enabled) continue
             val isMetadataOnly = runCatching {
-                com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson).isMetadataOnly
+                val manifest = com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson)
+                com.limelight.local.plugin.PluginExportInspector.isMetadataOnly(pkg, manifest)
             }.getOrDefault(false)
             if (isMetadataOnly) continue
             val sourceId = PluginMediaSource.sourceIdFor(inst.instanceId)

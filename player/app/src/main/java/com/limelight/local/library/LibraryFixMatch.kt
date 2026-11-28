@@ -121,7 +121,10 @@ data class FixMatchCandidate(
 }
 
 sealed interface FixMatchSearchResult {
-    data class Success(val candidates: List<FixMatchCandidate>) : FixMatchSearchResult
+    data class Success(
+        val candidates: List<FixMatchCandidate>,
+        val pluginsPending: Boolean = false,
+    ) : FixMatchSearchResult
     data object OfflineOrError : FixMatchSearchResult
     data object KeyMissing : FixMatchSearchResult
     data object KeyRejected : FixMatchSearchResult
@@ -331,12 +334,14 @@ class LibraryFixMatchManager(
             }
         }
 
-        // Start parallel plugin queries immediately and feed each arriving batch into an unbounded channel
-        val pluginChannel = Channel<List<FixMatchCandidate>>(Channel.UNLIMITED)
+        // Start parallel plugin queries immediately and feed each arriving batch (with plugin rank) into an unbounded channel
+        val activePluginProvider = pluginProvider?.takeIf { it.hasActivePlugins() }
+        val pluginChannel = Channel<IndexedValue<List<FixMatchCandidate>>>(Channel.UNLIMITED)
+        val pluginsDone = java.util.concurrent.atomic.AtomicBoolean(activePluginProvider == null)
         val pluginProducer = launch {
             try {
-                if (pluginProvider != null) {
-                    pluginProvider.searchForFixMatchFlow(
+                if (activePluginProvider != null) {
+                    activePluginProvider.searchForFixMatchIndexedFlow(
                         query = cleanTitle,
                         year = year,
                         kind = kind,
@@ -347,6 +352,7 @@ class LibraryFixMatchManager(
                     }
                 }
             } finally {
+                pluginsDone.set(true)
                 pluginChannel.close()
             }
         }
@@ -356,6 +362,7 @@ class LibraryFixMatchManager(
         val seenKeys = LinkedHashSet<String>()
         val merged = ArrayList<FixMatchCandidate>()
         var emittedSuccess = false
+        var lastEmittedPending = false
 
         if (tmdbResult is FixMatchSearchResult.Success) {
             for (c in tmdbResult.candidates) {
@@ -363,37 +370,60 @@ class LibraryFixMatchManager(
                     merged += c
                 }
             }
-            // Also drain any plugin batches that ALREADY arrived while TMDB was in flight
+            // Also drain any plugin batches that ALREADY arrived while TMDB was in flight,
+            // preserving Settings plugin order among simultaneously available batches.
+            val readyBatches = ArrayList<IndexedValue<List<FixMatchCandidate>>>()
             while (true) {
-                val readyBatch = pluginChannel.tryReceive().getOrNull() ?: break
-                for (pc in readyBatch) {
+                val ready = pluginChannel.tryReceive().getOrNull() ?: break
+                readyBatches += ready
+            }
+            readyBatches.sortBy { it.index }
+            for (batch in readyBatches) {
+                for (pc in batch.value) {
                     if (seenKeys.add(pc.titleKey)) {
                         merged += pc
                     }
                 }
             }
-            send(FixMatchSearchResult.Success(merged.toList()))
+            val pendingNow = !pluginsDone.get()
+            send(FixMatchSearchResult.Success(merged.toList(), pluginsPending = pendingNow))
             emittedSuccess = true
+            lastEmittedPending = pendingNow
         }
 
-        // Stream remaining plugin batches as they finish within the shared total budget
-        for (batch in pluginChannel) {
+        // Stream remaining plugin batches as they finish within the shared total budget;
+        // batches arriving together are ordered by Settings priority while previously shown rows never jump.
+        while (true) {
+            val first = pluginChannel.receiveCatching().getOrNull() ?: break
+            val wave = ArrayList<IndexedValue<List<FixMatchCandidate>>>()
+            wave += first
+            while (true) {
+                val extra = pluginChannel.tryReceive().getOrNull() ?: break
+                wave += extra
+            }
+            wave.sortBy { it.index }
             var addedAny = false
-            for (pc in batch) {
-                if (seenKeys.add(pc.titleKey)) {
-                    merged += pc
-                    addedAny = true
+            for (batch in wave) {
+                for (pc in batch.value) {
+                    if (seenKeys.add(pc.titleKey)) {
+                        merged += pc
+                        addedAny = true
+                    }
                 }
             }
             if (addedAny) {
-                send(FixMatchSearchResult.Success(merged.toList()))
+                val pendingNow = !pluginsDone.get()
+                send(FixMatchSearchResult.Success(merged.toList(), pluginsPending = pendingNow))
                 emittedSuccess = true
+                lastEmittedPending = pendingNow
             }
         }
         pluginProducer.join()
 
         if (!emittedSuccess) {
             send(tmdbResult)
+        } else if (lastEmittedPending) {
+            send(FixMatchSearchResult.Success(merged.toList(), pluginsPending = false))
         }
     }.flowOn(ioDispatcher)
 

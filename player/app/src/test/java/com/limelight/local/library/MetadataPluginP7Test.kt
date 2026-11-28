@@ -1,12 +1,15 @@
 package com.limelight.local.library
 
 import android.app.Application
+import android.content.Context
 import androidx.room.Room
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.plugin.InMemoryPluginStore
+import com.limelight.local.plugin.PackageManagerAndMigrationTest
 import com.limelight.local.plugin.PluginMetaCandidate
 import com.limelight.local.plugin.PluginMetaDetail
 import com.limelight.local.plugin.PluginMetaEpisode
@@ -14,6 +17,7 @@ import com.limelight.local.plugin.PluginMetaIds
 import com.limelight.local.plugin.PluginMetaPerson
 import com.limelight.local.plugin.PluginMetaRating
 import com.limelight.local.plugin.PluginMetaSeason
+import com.limelight.local.plugin.PluginPackageManager
 import com.limelight.local.plugin.PluginProtocolMapper
 import com.limelight.local.plugin.SoftwareAesSecretBox
 import com.limelight.local.wall.PluginHost
@@ -23,6 +27,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -1063,11 +1070,13 @@ class MetadataPluginP7Test {
         }
         val totalMs = (System.nanoTime() - t0) / 1_000_000L
 
-        assertEquals("Should emit TMDB immediately, then append fast plugin", 2, emissions.size)
-        val first = (emissions[0] as FixMatchSearchResult.Success).candidates
-        val second = (emissions[1] as FixMatchSearchResult.Success).candidates
-        assertEquals(listOf("tmdb:movie:157336"), first.map { it.titleKey })
-        assertEquals(listOf("tmdb:movie:157336", "meta:p.fast:movie:fast-1"), second.map { it.titleKey })
+        assertTrue("Should emit TMDB immediately, append fast plugin, then clear pluginsPending", emissions.size >= 2)
+        val firstRes = emissions[0] as FixMatchSearchResult.Success
+        val finalRes = emissions.last() as FixMatchSearchResult.Success
+        assertTrue("First emission should mark pluginsPending=true while plugins are still in flight", firstRes.pluginsPending)
+        assertFalse("Final emission must clear pluginsPending=false", finalRes.pluginsPending)
+        assertEquals(listOf("tmdb:movie:157336"), firstRes.candidates.map { it.titleKey })
+        assertEquals(listOf("tmdb:movie:157336", "meta:p.fast:movie:fast-1"), finalRes.candidates.map { it.titleKey })
         assertTrue(
             "First emission (TMDB) must arrive before slow plugin timeout (t0=${emissionTimesMs[0]}ms)",
             emissionTimesMs[0] < 200L,
@@ -1076,6 +1085,395 @@ class MetadataPluginP7Test {
             "Total search must respect 300ms plugin budget instead of waiting 5s for slow plugin (total=${totalMs}ms)",
             totalMs < 1_500L,
         )
+    }
+
+    @Test
+    fun sharedPrefsLookupCache_persistsAcrossInstances_andSafelyIgnoresCorruptedJson() {
+        val prefs = app.getSharedPreferences("test_meta_cache_persist_r2", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val now = 10_000_000L
+
+        val writer = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+        writer.recordMiss("com.plug.a", "fp-miss-1", now)
+        writer.recordFailure("com.plug.a", "fp-fail-1", now)
+        assertFalse(writer.recordPluginFailure("com.plug.b", now, tripThreshold = 2))
+        assertTrue(writer.recordPluginFailure("com.plug.b", now, tripThreshold = 2))
+        writer.flush()
+
+        // Reload in a brand-new instance simulating full process restart
+        val reloaded = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now + 1_000L })
+        assertTrue("Persisted miss must survive restart", reloaded.shouldSkip("com.plug.a", "fp-miss-1", now + 1_000L))
+        assertTrue("Persisted failure must survive restart", reloaded.shouldSkip("com.plug.a", "fp-fail-1", now + 1_000L))
+        assertTrue("Persisted cross-scan plugin backoff must survive restart", reloaded.isPluginBackedOff("com.plug.b", now + 1_000L))
+        assertFalse("Backoff must expire after 10 min", reloaded.isPluginBackedOff("com.plug.b", now + 10L * 60_000L + 1L))
+
+        // Corrupted JSON root is safely ignored without crashing
+        prefs.edit().putString(SharedPrefsMetadataPluginLookupCache.KEY_STATE, "{corrupt json!!!").commit()
+        val fromCorrupt = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+        assertFalse(fromCorrupt.shouldSkip("com.plug.a", "fp-miss-1", now))
+        assertFalse(fromCorrupt.isPluginBackedOff("com.plug.b", now))
+
+        // Partially malformed entries mixed with a valid entry: valid entry survives, malformed ignored
+        prefs.edit().putString(
+            SharedPrefsMetadataPluginLookupCache.KEY_STATE,
+            """{"v":2,"entries":{"bad-key-no-nul":[999999999,0],"com.plug.ok\u0000fp-good":[${now + 60_000L},0],"com.plug.bad\u0000fp-bad":"not-array"},"backoffs":{"bad":"nope"}}""",
+        ).commit()
+        val fromMixed = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+        assertTrue("Valid entry must still load despite malformed siblings", fromMixed.shouldSkip("com.plug.ok", "fp-good", now))
+    }
+
+    @Test
+    fun scannerCrossScanBackoff_skipsBrokenPluginWithZeroCallsOnScans2And3_escalates10m1h6h_andRecoversOnSuccess(): Unit = runBlocking {
+        val prefs = app.getSharedPreferences("test_meta_cache_cross_scan_r2", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val nowMs = AtomicLong(20_000_000L)
+        val broken = AtomicBoolean(true)
+        val calls = AtomicInteger(0)
+
+        val bridge = object : MetadataPluginBridge {
+            override suspend fun listActivePlugins() = listOf(ActiveMetadataPlugin("com.plug.flaky", "不稳定插件"))
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ): List<PluginMetaCandidate> {
+                calls.incrementAndGet()
+                if (broken.get()) throw RuntimeException("simulated persistent outage")
+                return listOf(PluginMetaCandidate(id = "ok-$query", kind = "movie", title = query, year = year))
+            }
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = PluginMetaDetail(id = id, kind = "movie", title = id.removePrefix("ok-"), year = 2025)
+        }
+
+        val videos = (1..5).map { i ->
+            DiscoveredVideo("v$i", "OutageMovie$i.2025.mkv", 1_000_000L + i, 1_000L)
+        }
+
+        fun newScanner(): LibraryScanner {
+            // Recreate SharedPrefsMetadataPluginLookupCache each scan to prove cross-process persistence too!
+            val cache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { nowMs.get() })
+            return LibraryScanner(
+                database = db,
+                prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+                tmdbProvider = newTmdbProvider(apiKey = ""),
+                metadataPluginProvider = MetadataPluginProvider(
+                    bridge = bridge,
+                    backgroundMinSpacingMs = 0L,
+                    clock = { nowMs.get() },
+                    lookupCache = cache,
+                    circuitBreakerThreshold = 3,
+                ),
+                clock = { nowMs.get() },
+            )
+        }
+
+        // Scan 1: hits threshold (3 failures), trips 10-min cross-scan backoff, skips files 4 & 5
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan 1 must trip after 3 consecutive failures", 3, calls.get())
+
+        // Scan 2 (+2 min): 0 calls (even for skipped files 4 & 5 and after recreating cache!)
+        nowMs.addAndGet(2L * 60_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan 2 inside 10m backoff must make 0 plugin calls", 0, calls.get())
+
+        // Scan 3 (+5 min): still 0 calls
+        nowMs.addAndGet(3L * 60_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan 3 inside 10m backoff must make 0 plugin calls", 0, calls.get())
+
+        // Scan 4 (+10 min total + 1s): backoff expired, probes once, fails -> escalates to 1h backoff!
+        nowMs.addAndGet(5L * 60_000L + 1_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan 4 after 10m expiry probes once then escalates to 1h", 1, calls.get())
+
+        // Scan 5 (+30 min): inside 1h backoff -> 0 calls
+        nowMs.addAndGet(30L * 60_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan 5 inside 1h backoff must make 0 calls", 0, calls.get())
+
+        // Scan 6 (+31 min -> > 1h): probes once, fails -> escalates to 6h backoff!
+        nowMs.addAndGet(31L * 60_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan 6 after 1h expiry probes once then escalates to 6h", 1, calls.get())
+
+        // Inside 6h backoff (+3h): 0 calls
+        nowMs.addAndGet(3L * 60L * 60_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertEquals("Scan inside 6h backoff must make 0 calls", 0, calls.get())
+
+        // Backoff expires (+3h + 1m -> > 6h) and plugin recovers -> all 5 files match and backoff resets!
+        broken.set(false)
+        nowMs.addAndGet(3L * 60L * 60_000L + 60_000L)
+        calls.set(0)
+        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        assertTrue("Recovered plugin should be called after 6h backoff expires", calls.get() >= 5)
+        for (i in 1..5) {
+            val row = db.libraryFiles().get(LocalVideoSource.ID, "v$i")!!
+            assertEquals(MatchState.MATCHED.name, row.matchState)
+            assertEquals(MatchSource.PLUGIN.name, row.matchSource)
+        }
+        val verifyCache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { nowMs.get() })
+        assertFalse("Successful call must clear cross-scan backoff", verifyCache.isPluginBackedOff("com.plug.flaky", nowMs.get()))
+    }
+
+    @Test
+    fun pluginLifecycleEvents_upgradeConfigEditReenableAndReorder_clearFailureCacheAndBackoff(): Unit = runBlocking {
+        val prefs = app.getSharedPreferences("test_meta_cache_invalidation_r2", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val now = 30_000_000L
+        val cache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+
+        val rootDir = Files.createTempDirectory("d3-p7-r2-invalidate").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+            onPluginStateInvalidated = { pid -> cache.invalidatePlugin(pid) },
+        )
+
+        fun seedFailureAndBackoff(pid: String) {
+            cache.recordFailure(pid, "fp-1", now)
+            cache.recordPluginFailure(pid, now, tripThreshold = 1)
+            assertTrue(cache.shouldSkip(pid, "fp-1", now))
+            assertTrue(cache.isPluginBackedOff(pid, now))
+        }
+
+        fun buildZip(version: String): ByteArray {
+            val manifest = """
+                {
+                  "api": 1,
+                  "id": "com.example.inval",
+                  "name": "Inval Meta",
+                  "version": "$version",
+                  "author": "Test",
+                  "description": "Tests invalidation",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "config": [{"key": "apiKey", "type": "text", "label": "API Key"}],
+                  "permissions": {"hosts": ["api.inval.example"], "lan": false, "userHosts": false}
+                }
+            """.trimIndent()
+            val js = """
+                export default {
+                  async matchMetadata() { return []; },
+                  async metadataDetail() { throw new Error('NotFound'); }
+                };
+            """.trimIndent()
+            return PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifest, mainJs = js)
+        }
+
+        try {
+            val pid = "com.example.inval"
+            mgr.installFromBytes(buildZip("1.0.0"), repoUrl = "https://repo.example/index.json")
+
+            // 1. Plugin upgrade clears failure cache & backoff
+            seedFailureAndBackoff(pid)
+            mgr.installFromBytes(buildZip("1.0.1"), repoUrl = "https://repo.example/index.json")
+            assertFalse("Upgrade must clear file failure cache", cache.shouldSkip(pid, "fp-1", now))
+            assertFalse("Upgrade must clear plugin backoff", cache.isPluginBackedOff(pid, now))
+
+            // 2. Instance config edit (e.g. adding API key) clears failure cache & backoff
+            val inst = mgr.createInstance(pid, "Inval", mapOf("apiKey" to JsonPrimitive("")))
+            seedFailureAndBackoff(pid)
+            mgr.updateInstanceConfig(inst.instanceId, config = mapOf("apiKey" to JsonPrimitive("real-key")))
+            assertFalse("Config edit must clear file failure cache", cache.shouldSkip(pid, "fp-1", now))
+            assertFalse("Config edit must clear plugin backoff", cache.isPluginBackedOff(pid, now))
+
+            // 3. Re-enabling package clears failure cache & backoff
+            mgr.setPluginEnabled(pid, false)
+            seedFailureAndBackoff(pid)
+            mgr.setPluginEnabled(pid, true)
+            assertFalse("Re-enable must clear file failure cache", cache.shouldSkip(pid, "fp-1", now))
+            assertFalse("Re-enable must clear plugin backoff", cache.isPluginBackedOff(pid, now))
+
+            // 4. Reorder / metadata toggle invalidation via LibraryScanner.invalidateMetadataPluginCache clears memory & persisted SharedPrefs cache
+            val scannerCache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+            val scanner = LibraryScanner(
+                database = db,
+                prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+                tmdbProvider = newTmdbProvider(apiKey = ""),
+                metadataPluginProvider = MetadataPluginProvider(
+                    bridge = object : MetadataPluginBridge {
+                        override suspend fun listActivePlugins() = emptyList<ActiveMetadataPlugin>()
+                        override suspend fun matchMetadata(pluginId: String, query: String, year: Int?, kind: TitleKind, language: String, timeoutMs: Long) = emptyList<PluginMetaCandidate>()
+                        override suspend fun metadataDetail(pluginId: String, id: String, kind: TitleKind, language: String, timeoutMs: Long) = throw UnsupportedOperationException()
+                    },
+                    lookupCache = scannerCache,
+                    clock = { now },
+                ),
+                clock = { now },
+            )
+            scannerCache.recordFailure(pid, "fp-reorder", now)
+            scannerCache.recordPluginFailure(pid, now, tripThreshold = 1)
+            scannerCache.flush()
+            scanner.invalidateMetadataPluginCache(pid)
+            val reloadedAfterReorder = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+            assertFalse(reloadedAfterReorder.shouldSkip(pid, "fp-reorder", now))
+            assertFalse(reloadedAfterReorder.isPluginBackedOff(pid, now))
+        } finally {
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sharedPrefsLookupCache_batchesWritesByTimeAndBatchSize_flushesOnScanEnd_andEvictsByExpiryOver20000Cap() {
+        assertTrue("Production cache capacity must be >= 20,000", MetadataPluginLookupCache.MAX_ENTRIES >= 20_000)
+
+        val prefs = app.getSharedPreferences("test_meta_cache_batch_r2", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val nowMs = AtomicLong(40_000_000L)
+
+        // 1. Batched/throttled writes: 80 rapid misses within < 2s -> only 1 initial write until explicit flush()
+        val cache = SharedPrefsMetadataPluginLookupCache(
+            prefs = prefs,
+            clock = { nowMs.get() },
+            flushIntervalMs = 2_000L,
+            flushBatchSize = 100,
+        )
+        for (i in 1..80) {
+            nowMs.addAndGet(5L)
+            cache.recordMiss("p.batch", "fp-$i", nowMs.get())
+        }
+        assertEquals("Writes #2..#80 within 2s/<100 batch must be throttled", 1, cache.diskWriteCountForTest)
+        cache.flush()
+        assertEquals("Explicit flush() at scan end must persist batched writes", 2, cache.diskWriteCountForTest)
+
+        // Advance >= 2s -> next write triggers timed flush
+        nowMs.addAndGet(2_500L)
+        cache.recordMiss("p.batch", "fp-81", nowMs.get())
+        assertEquals("Interval >= 2s must flush automatically", 3, cache.diskWriteCountForTest)
+
+        // Reload confirms all 81 entries survived
+        val reloaded = SharedPrefsMetadataPluginLookupCache(prefs, clock = { nowMs.get() })
+        for (i in 1..81) {
+            assertTrue("fp-$i should be persisted after flush", reloaded.shouldSkip("p.batch", "fp-$i", nowMs.get()))
+        }
+
+        // 2. Expiry-first eviction when exceeding maxEntries cap
+        val evictPrefs = app.getSharedPreferences("test_meta_cache_evict_r2", Context.MODE_PRIVATE)
+        evictPrefs.edit().clear().commit()
+        val t0 = 50_000_000L
+        val capped = SharedPrefsMetadataPluginLookupCache(
+            prefs = evictPrefs,
+            clock = { t0 },
+            maxEntries = 10,
+        )
+        // Insert 6 short-lived failures (1 min TTL) and 6 long-lived misses (24 h TTL) -> triggers cap eviction
+        for (i in 1..6) {
+            capped.recordFailure("p.evict", "short-$i", t0 + i)
+        }
+        for (i in 1..6) {
+            capped.recordMiss("p.evict", "long-$i", t0 + 100 + i)
+        }
+        // Earliest-expiring short entries must be evicted first while long-lived misses survive
+        for (i in 1..6) {
+            assertTrue("Long-lived entry long-$i must survive expiry-first eviction", capped.shouldSkip("p.evict", "long-$i", t0 + 500))
+        }
+        assertFalse("Earliest-expiring short-1 must be evicted first", capped.shouldSkip("p.evict", "short-1", t0 + 500))
+    }
+
+    @Test
+    fun fixMatchSearchFlow_simultaneousPluginArrivalsPreserveConfiguredSettingsOrder_withoutJumpingDisplayedRows(): Unit = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/3/configuration") -> MockResponse().setResponseCode(200)
+                        .setBody("""{"images":{"secure_base_url":"https://image.tmdb.org/t/p/"}}""")
+                    path.startsWith("/3/search/movie") -> {
+                        // Delay TMDB slightly so both p.first and p.second are ready simultaneously when TMDB finishes
+                        Thread.sleep(120L)
+                        MockResponse().setResponseCode(200)
+                            .setBody("""{"results":[{"id":157336,"title":"星际穿越","original_title":"Interstellar","release_date":"2014-11-05"}]}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val bridge = object : MetadataPluginBridge {
+            // Configured Settings order: p.first -> p.second -> p.third
+            override suspend fun listActivePlugins() = listOf(
+                ActiveMetadataPlugin("p.first", "豆瓣"),
+                ActiveMetadataPlugin("p.second", "Bangumi"),
+                ActiveMetadataPlugin("p.third", "慢插件"),
+            )
+
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ): List<PluginMetaCandidate> = when (pluginId) {
+                // p.second finishes slightly faster than p.first, but both are ready before TMDB responds
+                "p.second" -> {
+                    delay(10L)
+                    listOf(PluginMetaCandidate(id = "s2", kind = "movie", title = "Second", year = 2025))
+                }
+                "p.first" -> {
+                    delay(35L)
+                    listOf(PluginMetaCandidate(id = "s1", kind = "movie", title = "First", year = 2025))
+                }
+                else -> {
+                    delay(260L)
+                    listOf(PluginMetaCandidate(id = "s3", kind = "movie", title = "Third", year = 2025))
+                }
+            }
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = PluginMetaDetail(id = id, kind = "movie", title = id, year = 2025)
+        }
+
+        val manager = LibraryFixMatchManager(
+            database = db,
+            tmdbProvider = newTmdbProvider(apiKey = FAKE_TMDB_KEY),
+            metadataPluginProvider = MetadataPluginProvider(bridge = bridge, backgroundMinSpacingMs = 0L),
+            ioDispatcher = Dispatchers.IO,
+            clock = { 7_000_000L },
+        )
+
+        val emissions = manager.searchCandidatesFlow("星际穿越", TitleKind.MOVIE, totalPluginBudgetMs = 2_000L)
+            .toList()
+            .filterIsInstance<FixMatchSearchResult.Success>()
+
+        assertTrue("Expected at least 2 emissions (initial TMDB+ready plugins, then late plugin)", emissions.size >= 2)
+        // First emission: simultaneously ready p.first and p.second MUST appear in Settings order (p.first before p.second)
+        assertEquals(
+            listOf("tmdb:movie:157336", "meta:p.first:movie:s1", "meta:p.second:movie:s2"),
+            emissions.first().candidates.map { it.titleKey },
+        )
+        assertTrue(emissions.first().pluginsPending)
+        // Final emission: p.third appended at the bottom without moving earlier rows, and pluginsPending=false
+        assertEquals(
+            listOf("tmdb:movie:157336", "meta:p.first:movie:s1", "meta:p.second:movie:s2", "meta:p.third:movie:s3"),
+            emissions.last().candidates.map { it.titleKey },
+        )
+        assertFalse(emissions.last().pluginsPending)
     }
 
     @Test

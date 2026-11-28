@@ -234,7 +234,10 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                 // Plugin playback instances (exclude pure metadata-only plugins which are not playback sources)
                 val playbackPluginInstances = pluginInstances.filter { inst ->
                     val pkg = pluginsById[inst.pluginId] ?: return@filter true
-                    !model.localizedManifestFor(pkg).isMetadataOnly
+                    !com.limelight.local.plugin.PluginExportInspector.isMetadataOnlyCached(
+                        pkg,
+                        model.localizedManifestFor(pkg),
+                    )
                 }
                 items(playbackPluginInstances, key = { it.instanceId }) { inst ->
                     val pkg = pluginsById[inst.pluginId]
@@ -436,7 +439,9 @@ fun AddSourceScreen(model: WallModel, nav: WallNav) {
         installedPlugins
             .filter { it.enabled && !it.needsPermissionReconfirm }
             .map { it to model.localizedManifestFor(it) }
-            .filter { (_, manifest) -> !manifest.isMetadataOnly }
+            .filter { (pkg, manifest) ->
+                !com.limelight.local.plugin.PluginExportInspector.isMetadataOnlyCached(pkg, manifest)
+            }
     }
     val instanceCounts = remember(pluginInstances) {
         pluginInstances.groupingBy { it.pluginId }.eachCount()

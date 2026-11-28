@@ -1171,6 +1171,7 @@
     <string name="fix_match_kind_series">剧集</string>
     <string name="fix_match_current_badge">现在是这个</string>
     <string name="fix_match_searching">正在问 TMDB…</string>
+    <string name="fix_match_searching_plugins">还在问资料插件…</string>
     <string name="fix_match_applying">正在更新片库信息…</string>
     <string name="fix_match_empty_movie">没找到叫这个名字的电影</string>
     <string name="fix_match_empty_series">没找到叫这个名字的剧集</string>

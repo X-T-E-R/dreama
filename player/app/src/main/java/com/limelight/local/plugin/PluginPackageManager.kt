@@ -9,9 +9,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
@@ -22,6 +24,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
@@ -583,16 +586,59 @@ class PluginPackageManager(
     private val okHttpClient: OkHttpClient = OkHttpClient(),
     private val androidContext: Context? = null,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val onPluginStateInvalidated: ((String) -> Unit)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val packagesDir = File(rootDir, "packages")
     private val instancesDir = File(rootDir, "instances")
     private val activeSources = ConcurrentHashMap<String, PluginMediaSource>()
     private val activeMetadataSources = ConcurrentHashMap<String, PluginMediaSource>()
+    private val sharedStorages = ConcurrentHashMap<String, InstanceStorage>()
+    private val sharedCookieJars = ConcurrentHashMap<String, PluginCookieJar>()
     private val pluginLocks = ConcurrentHashMap<String, Mutex>()
     private val instanceLocks = ConcurrentHashMap<String, Mutex>()
     private val activeStagingDirs = ConcurrentHashMap.newKeySet<String>()
     private val activeProbeDirs = ConcurrentHashMap.newKeySet<String>()
+    private val pluginStateListeners = CopyOnWriteArrayList<(String) -> Unit>()
+
+    fun addPluginStateListener(listener: (String) -> Unit) {
+        pluginStateListeners.addIfAbsent(listener)
+    }
+
+    private fun notifyPluginStateInvalidated(pluginId: String) {
+        runCatching { onPluginStateInvalidated?.invoke(pluginId) }
+        for (listener in pluginStateListeners) {
+            runCatching { listener(pluginId) }
+        }
+    }
+
+    private fun sharedStorageFor(dirKey: String): InstanceStorage =
+        sharedStorages.computeIfAbsent(dirKey) {
+            InstanceStorage(File(File(instancesDir, dirKey), "storage.enc"), secretBox)
+        }
+
+    private fun sharedCookieJarFor(
+        dirKey: String,
+        pluginId: String,
+        instanceIdForLog: String,
+    ): PluginCookieJar = sharedCookieJars.computeIfAbsent(dirKey) {
+        val jarRef = arrayOfNulls<PluginCookieJar>(1)
+        val warnLogger = PluginLogger(
+            pluginId = pluginId,
+            instanceId = instanceIdForLog,
+            knownSecretsProvider = {
+                val out = LinkedHashSet<String>()
+                jarRef[0]?.allCookieValues()?.let { out += it }
+                sharedStorages[dirKey]?.allSecretLikeValues()?.let { out += it }
+                out
+            },
+        )
+        PluginCookieJar(
+            file = File(File(instancesDir, dirKey), "cookies.enc"),
+            secretBox = secretBox,
+            onWarning = { msg -> warnLogger.warn(msg) },
+        ).also { jarRef[0] = it }
+    }
 
     /** Deterministic cancellation-injection hooks used strictly by unit tests. */
     @Volatile
@@ -835,11 +881,17 @@ class PluginPackageManager(
                     baseDir
                 }
 
+                val probedExports: Set<String>? = if (manifest.hasCapability(PluginCapability.METADATA)) {
+                    runCatching { PluginRuntime.probeExportedMethodsNoCapabilities(archive.mainJs) }.getOrNull()
+                } else {
+                    null
+                }
+
                 val stagingName = ".staging-${UUID.randomUUID()}"
                 val stagingDir = File(pluginRootDir, stagingName)
                 activeStagingDirs.add(stagingName)
                 try {
-                    writeArchiveToDir(archive, stagingDir)
+                    writeArchiveToDir(archive, stagingDir, probedExports)
                     if (targetDir.exists() && targetDir.absolutePath != existingPath) {
                         targetDir.deleteRecursively()
                     }
@@ -873,6 +925,9 @@ class PluginPackageManager(
                     installedAt = if (shouldWipeInstances) now else (existing?.installedAt ?: now),
                     updatedAt = now,
                 )
+                if (probedExports != null) {
+                    PluginExportInspector.cacheExports(entity, probedExports)
+                }
 
                 if (shouldWipeInstances) {
                     // §11.4 (S1): Replacing a plugin from a different source (non dev<->dev) MUST wipe
@@ -884,8 +939,12 @@ class PluginPackageManager(
                     for (inst in oldInstances) {
                         lockFor(inst.instanceId).withLock {
                             activeSources.remove(inst.instanceId)?.shutdown()
+                            sharedStorages.remove(inst.instanceId)
+                            sharedCookieJars.remove(inst.instanceId)
                         }
                     }
+                    sharedStorages.remove("__meta__-${manifest.id}")
+                    sharedCookieJars.remove("__meta__-${manifest.id}")
                     afterWipeBeforeReplaceHookForTesting?.invoke()
                     store.replacePackageAtomic(manifest.id, entity)
                     runCatching { File(instancesDir, "__meta__-${manifest.id}").deleteRecursively() }
@@ -913,6 +972,8 @@ class PluginPackageManager(
                         runCatching { child.deleteRecursively() }
                     }
                 }
+
+                notifyPluginStateInvalidated(manifest.id)
 
                 InstallResult(
                     entity = entity,
@@ -1214,12 +1275,15 @@ class PluginPackageManager(
         }
         val manifest = ManifestParser.parseAndValidate(pkg.manifestJson)
         store.confirmPackagePermissions(pluginId, manifest.permissions.toJsonString(), clockMs())
+        notifyPluginStateInvalidated(pluginId)
     }
 
     suspend fun setPluginEnabled(pluginId: String, enabled: Boolean) = pluginLockFor(pluginId).withLock {
         store.setPackageEnabled(pluginId, enabled, clockMs())
         if (!enabled) {
             shutdownRuntimesForPlugin(pluginId)
+        } else {
+            notifyPluginStateInvalidated(pluginId)
         }
     }
 
@@ -1228,6 +1292,7 @@ class PluginPackageManager(
             wipeAllInstancesForPlugin(pluginId)
             store.deletePackage(pluginId)
             File(packagesDir, pluginId).deleteRecursively()
+            notifyPluginStateInvalidated(pluginId)
         }
     }
 
@@ -1258,6 +1323,10 @@ class PluginPackageManager(
             updatedAt = now,
         )
         store.upsertInstance(entity)
+        // Restart any existing synthetic metadata runtime so it binds to the newly created instance's
+        // config, shared storage, and shared cookie jar (P7 R2 #4).
+        activeMetadataSources.remove(pluginId)?.shutdown()
+        notifyPluginStateInvalidated(pluginId)
         entity
     }
 
@@ -1288,6 +1357,7 @@ class PluginPackageManager(
         pluginLockFor(updated.pluginId).withLock {
             activeMetadataSources.remove(updated.pluginId)?.shutdown()
         }
+        notifyPluginStateInvalidated(updated.pluginId)
         return updated
     }
 
@@ -1301,6 +1371,8 @@ class PluginPackageManager(
         val deletedPluginId = lockFor(instanceId).withLock {
             val pid = store.getInstance(instanceId)?.pluginId
             activeSources.remove(instanceId)?.shutdown()
+            sharedStorages.remove(instanceId)
+            sharedCookieJars.remove(instanceId)
             store.deleteInstance(instanceId)
             File(instancesDir, instanceId).deleteRecursively()
             pid
@@ -1310,6 +1382,7 @@ class PluginPackageManager(
             pluginLockFor(deletedPluginId).withLock {
                 activeMetadataSources.remove(deletedPluginId)?.shutdown()
             }
+            notifyPluginStateInvalidated(deletedPluginId)
         }
     }
 
@@ -1341,26 +1414,19 @@ class PluginPackageManager(
 
                 val passwordKeys = manifest.passwordConfigKeys()
                 val passwordValues = passwordKeys.mapNotNull { k -> (config[k] as? JsonPrimitive)?.content }
-                val instDir = File(instancesDir, instanceId)
-                val storage = InstanceStorage(File(instDir, "storage.enc"), secretBox)
-                var cookieJarRef: PluginCookieJar? = null
+                val storage = sharedStorageFor(instanceId)
+                val cookieJar = sharedCookieJarFor(instanceId, manifest.id, instanceId)
                 val logger = PluginLogger(
                     pluginId = manifest.id,
                     instanceId = instanceId,
                     knownSecretsProvider = {
                         val out = LinkedHashSet<String>()
                         out += passwordValues
-                        cookieJarRef?.allCookieValues()?.let { out += it }
+                        out += cookieJar.allCookieValues()
                         out += storage.allSecretLikeValues()
                         out
                     },
                 )
-                val cookieJar = PluginCookieJar(
-                    file = File(instDir, "cookies.enc"),
-                    secretBox = secretBox,
-                    onWarning = { msg -> logger.warn(msg) },
-                )
-                cookieJarRef = cookieJar
                 val userHosts = NetworkPolicy.extractUserHosts(manifest, config)
                 val policy = if (dnsResolver != null) {
                     NetworkPolicy(manifest.permissions, userHosts, dnsResolver)
@@ -1413,6 +1479,7 @@ class PluginPackageManager(
                             }.toString()
                         }
                         store.updateInstanceAuth(instanceId, "AUTHENTICATED", userJson, clockMs())
+                        notifyPluginStateInvalidated(manifest.id)
                     },
                     onLoggedOut = {
                         store.updateInstanceAuth(instanceId, "NEEDS_AUTH", null, clockMs())
@@ -1469,26 +1536,23 @@ class PluginPackageManager(
                 .mapNotNull { k -> (config[k] as? JsonPrimitive)?.content }
 
             val syntheticId = "$METADATA_SYNTHETIC_INSTANCE_PREFIX$pluginId"
-            val instDir = File(instancesDir, "__meta__-$pluginId")
-            val storage = InstanceStorage(File(instDir, "storage.enc"), secretBox)
-            var cookieJarRef: PluginCookieJar? = null
+            // P7 R2 #4: Share the thread-safe InstanceStorage & PluginCookieJar of the enabled
+            // instance (when present) so auth-requiring metadata plugins see live login tokens &
+            // cookies immediately while still executing on a separate QuickJS runtime/callMutex.
+            val stateDirKey = inheritedInstId ?: "__meta__-$pluginId"
+            val storage = sharedStorageFor(stateDirKey)
+            val cookieJar = sharedCookieJarFor(stateDirKey, manifest.id, inheritedInstId ?: syntheticId)
             val logger = PluginLogger(
                 pluginId = manifest.id,
                 instanceId = syntheticId,
                 knownSecretsProvider = {
                     val out = LinkedHashSet<String>()
                     out += passwordValues
-                    cookieJarRef?.allCookieValues()?.let { out += it }
+                    out += cookieJar.allCookieValues()
                     out += storage.allSecretLikeValues()
                     out
                 },
             )
-            val cookieJar = PluginCookieJar(
-                file = File(instDir, "cookies.enc"),
-                secretBox = secretBox,
-                onWarning = { msg -> logger.warn(msg) },
-            )
-            cookieJarRef = cookieJar
             val userHosts = NetworkPolicy.extractUserHosts(manifest, config)
             val policy = if (dnsResolver != null) {
                 NetworkPolicy(manifest.permissions, userHosts, dnsResolver)
@@ -1564,11 +1628,15 @@ class PluginPackageManager(
 
     private suspend fun wipeAllInstancesForPlugin(pluginId: String) {
         activeMetadataSources.remove(pluginId)?.shutdown()
+        sharedStorages.remove("__meta__-$pluginId")
+        sharedCookieJars.remove("__meta__-$pluginId")
         File(instancesDir, "__meta__-$pluginId").deleteRecursively()
         val instances = store.listInstancesForPlugin(pluginId)
         for (inst in instances) {
             lockFor(inst.instanceId).withLock {
                 activeSources.remove(inst.instanceId)?.shutdown()
+                sharedStorages.remove(inst.instanceId)
+                sharedCookieJars.remove(inst.instanceId)
                 store.deleteInstance(inst.instanceId)
                 File(instancesDir, inst.instanceId).deleteRecursively()
             }
@@ -1594,10 +1662,17 @@ class PluginPackageManager(
         return out
     }
 
-    private fun writeArchiveToDir(archive: PluginPackageArchive, dir: File) {
+    private fun writeArchiveToDir(
+        archive: PluginPackageArchive,
+        dir: File,
+        exportedMethods: Set<String>? = null,
+    ) {
         dir.mkdirs()
         File(dir, "manifest.json").writeText(archive.manifestJson, Charsets.UTF_8)
         File(dir, "main.js").writeText(archive.mainJs, Charsets.UTF_8)
+        if (exportedMethods != null) {
+            PluginExportInspector.writeExportsSidecar(dir, exportedMethods)
+        }
         archive.iconPng?.let { File(dir, "icon.png").writeBytes(it) }
         if (archive.locales.isNotEmpty()) {
             val locDir = File(dir, "locales").apply { mkdirs() }
@@ -1720,5 +1795,68 @@ class PluginPackageManager(
             val path = url.encodedPath.trimEnd('/').ifEmpty { "/" }
             return "${url.scheme.lowercase()}://$hostFormatted$portPart$path"
         }
+    }
+}
+
+/**
+ * Inspects & caches the exported JS method names (`home`, `browse`, `detail`, `playback`,
+ * `matchMetadata`, `metadataDetail`, etc.) of installed plugin packages so pure metadata-only
+ * plugins are identified accurately by actual exports rather than `capabilities.size == 1`
+ * (`P7 R2`).
+ */
+object PluginExportInspector {
+    const val EXPORTS_FILE_NAME = ".exports.json"
+    private val json = Json { ignoreUnknownKeys = true }
+    private val cache = ConcurrentHashMap<String, Set<String>>()
+
+    private fun cacheKey(pkg: InstalledPluginEntity): String =
+        "${pkg.pluginId}|${pkg.sha256}|${pkg.packagePath}"
+
+    fun writeExportsSidecar(dir: File, exportedMethods: Set<String>) {
+        val encoded = buildJsonArray {
+            exportedMethods.sorted().forEach { add(JsonPrimitive(it)) }
+        }.toString()
+        File(dir, EXPORTS_FILE_NAME).writeText(encoded, Charsets.UTF_8)
+    }
+
+    fun cacheExports(pkg: InstalledPluginEntity, exportedMethods: Set<String>) {
+        cache[cacheKey(pkg)] = exportedMethods
+    }
+
+    fun readExportsSidecarCached(pkg: InstalledPluginEntity): Set<String>? {
+        val key = cacheKey(pkg)
+        cache[key]?.let { return it }
+        if (pkg.packagePath.isBlank()) return null
+        val file = File(pkg.packagePath, EXPORTS_FILE_NAME)
+        if (!file.isFile) return null
+        val parsed = runCatching {
+            val arr = json.parseToJsonElement(file.readText(Charsets.UTF_8)) as? JsonArray
+            arr?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }?.toSet()
+        }.getOrNull() ?: return null
+        cache[key] = parsed
+        return parsed
+    }
+
+    suspend fun resolveExportedMethods(pkg: InstalledPluginEntity): Set<String>? {
+        readExportsSidecarCached(pkg)?.let { return it }
+        if (pkg.packagePath.isBlank()) return null
+        val mainFile = File(pkg.packagePath, "main.js")
+        if (!mainFile.isFile) return null
+        val probed = runCatching {
+            PluginRuntime.probeExportedMethodsNoCapabilities(mainFile.readText(Charsets.UTF_8))
+        }.getOrNull() ?: return null
+        cache[cacheKey(pkg)] = probed
+        runCatching { writeExportsSidecar(File(pkg.packagePath), probed) }
+        return probed
+    }
+
+    fun isMetadataOnlyCached(pkg: InstalledPluginEntity, manifest: PluginManifest): Boolean {
+        if (!manifest.hasCapability(PluginCapability.METADATA)) return false
+        return manifest.isMetadataOnly(readExportsSidecarCached(pkg))
+    }
+
+    suspend fun isMetadataOnly(pkg: InstalledPluginEntity, manifest: PluginManifest): Boolean {
+        if (!manifest.hasCapability(PluginCapability.METADATA)) return false
+        return manifest.isMetadataOnly(resolveExportedMethods(pkg))
     }
 }

@@ -4,10 +4,12 @@ import android.content.Context
 import com.limelight.LimeLog
 import com.limelight.local.library.ActiveMetadataPlugin
 import com.limelight.local.library.InstalledMetadataPluginInfo
+import com.limelight.local.library.LibraryScanner
 import com.limelight.local.library.MetadataPluginBridge
 import com.limelight.local.library.MetadataPluginOrderMerger
 import com.limelight.local.library.MetadataPluginPrefs
 import com.limelight.local.library.MetadataPluginProvider
+import com.limelight.local.library.SharedPrefsMetadataPluginLookupCache
 import com.limelight.local.library.TitleKind
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.Artworks
@@ -399,6 +401,10 @@ class PluginHost private constructor(
                     appVersion = PLUGIN_HOST_VERSION,
                     deviceInfo = deviceInfo,
                     androidContext = appContext,
+                    onPluginStateInvalidated = { pluginId ->
+                        invalidateMetadataPluginsCache()
+                        invalidateMetadataLookupCacheForPlugin(pluginId)
+                    },
                 )
             } catch (e: CancellationException) {
                 packageManagerDeferred.cancel(e)
@@ -465,6 +471,19 @@ class PluginHost private constructor(
         synchronized(activeMetaCacheLock) {
             cachedActiveMetaKey = null
             cachedActiveMetaPlugins = null
+        }
+    }
+
+    /**
+     * Clears persisted/in-memory failure cache & cross-scan backoff for [pluginId] after plugin
+     * upgrade, config edit, re-enable, reorder, or uninstall (`P7 R2 #3`).
+     */
+    fun invalidateMetadataLookupCacheForPlugin(pluginId: String) {
+        val scanner = LibraryScanner.getIfInitialized()
+        if (scanner != null) {
+            scanner.invalidateMetadataPluginCache(pluginId)
+        } else {
+            SharedPrefsMetadataPluginLookupCache.create(appContext).invalidatePlugin(pluginId)
         }
     }
 

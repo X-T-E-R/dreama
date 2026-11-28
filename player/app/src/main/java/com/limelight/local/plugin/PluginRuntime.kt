@@ -176,6 +176,8 @@ class PluginRuntime(
     private var initialized = false
     @Volatile
     private var cachedExportedMethods: Set<String>? = null
+
+    internal fun currentExportedMethods(): Set<String>? = cachedExportedMethods
     @Volatile
     private var closed = false
     @Volatile
@@ -1452,6 +1454,24 @@ class PluginRuntime(
             memoryLimitBytes: Long = DEFAULT_MEMORY_LIMIT_BYTES,
             timeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
         ) {
+            probeExportedMethodsNoCapabilities(
+                mainJsSource = mainJsSource,
+                memoryLimitBytes = memoryLimitBytes,
+                timeoutMs = timeoutMs,
+            )
+        }
+
+        /**
+         * Evaluates `main.js` in a **zero-capability** QuickJS sandbox (same guarantees as
+         * [probeModuleLoadNoCapabilities]) and returns the set of exported function names on the
+         * default export object (e.g. `home`, `browse`, `detail`, `playback`, `matchMetadata`,
+         * `metadataDetail`).
+         */
+        internal suspend fun probeExportedMethodsNoCapabilities(
+            mainJsSource: String,
+            memoryLimitBytes: Long = DEFAULT_MEMORY_LIMIT_BYTES,
+            timeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
+        ): Set<String> {
             val probeExecutor = Executors.newSingleThreadExecutor { runnable ->
                 Thread(runnable, "depth3d-qjs-probe").apply { isDaemon = true }
             }
@@ -1469,14 +1489,17 @@ class PluginRuntime(
             qjs.maxStackSize = MAX_STACK_BYTES
             qjs.evaluationTimeoutMillis = timeoutMs
             try {
-                withContext(probeDispatcher) {
+                return withContext(probeDispatcher) {
                     withTimeout(timeoutMs) {
                         qjs.evaluate<Unit>(
                             """
+                            globalThis.__d3_probe_exports = '[]';
                             globalThis.__d3_probe_register = function(mod) {
                               if (!mod || typeof mod !== 'object') {
                                 throw new TypeError('Plugin module must export a default object');
                               }
+                              const names = Object.keys(mod).filter(function(k) { return typeof mod[k] === 'function'; });
+                              globalThis.__d3_probe_exports = JSON.stringify(names);
                             };
                             undefined;
                             """.trimIndent(),
@@ -1490,6 +1513,14 @@ class PluginRuntime(
                             filename = "__d3_entry.js",
                             asModule = true,
                         )
+                        val raw = qjs.evaluate<String>(
+                            "globalThis.__d3_probe_exports || '[]'",
+                            filename = "__d3_probe_exports.js",
+                        )
+                        val arr = Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonArray
+                        arr?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                            ?.toSet()
+                            ?: emptySet()
                     }
                 }
             } finally {

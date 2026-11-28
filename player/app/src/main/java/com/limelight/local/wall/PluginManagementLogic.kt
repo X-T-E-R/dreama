@@ -284,7 +284,10 @@ object PluginInstanceAuthenticator {
             val source = packageManager.openSource(created.instanceId, dnsResolver = dnsResolver)
             when (manifest.auth) {
                 PluginAuthMode.FORM -> source.loginForm()
-                PluginAuthMode.NONE -> if (!manifest.isMetadataOnly) source.home()
+                PluginAuthMode.NONE -> {
+                    source.verifyInitialized()
+                    if (!source.isMetadataOnly()) source.home()
+                }
                 PluginAuthMode.QR, PluginAuthMode.DEVICE -> Unit
             }
             return created
@@ -370,7 +373,10 @@ object PluginInstanceAuthenticator {
             val source = packageManager.openSource(instanceId, dnsResolver = dnsResolver)
             when (manifest.auth) {
                 PluginAuthMode.FORM -> source.loginForm()
-                PluginAuthMode.NONE -> if (!manifest.isMetadataOnly) source.home()
+                PluginAuthMode.NONE -> {
+                    source.verifyInitialized()
+                    if (!source.isMetadataOnly()) source.home()
+                }
                 PluginAuthMode.QR, PluginAuthMode.DEVICE -> Unit
             }
             return updated

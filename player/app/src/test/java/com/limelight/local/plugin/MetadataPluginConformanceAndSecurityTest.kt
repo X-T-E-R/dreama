@@ -748,7 +748,10 @@ class MetadataPluginConformanceAndSecurityTest {
             """.trimIndent()
             val zip = PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifestJson, mainJs = mainJs)
             val installed = mgr.installFromBytes(zip)
-            assertTrue(installed.manifest.isMetadataOnly)
+            assertTrue(
+                "Plugin declaring metadata with no home/browse/detail/playback exports must be metadata-only",
+                PluginExportInspector.isMetadataOnly(installed.entity, installed.manifest),
+            )
 
             // Creating and updating an instance for a pure metadata plugin must NOT invoke home()
             val created = PluginInstanceAuthenticator.createAndAuthenticateFormOrNone(
@@ -767,23 +770,167 @@ class MetadataPluginConformanceAndSecurityTest {
             )
             assertEquals("Meta Only Updated", updated.displayName)
 
-            // WallPluginSourceManager must exclude pure metadata-only plugins from playback/home/search sources
-            var openedAnyPlaybackSource = false
+            // Also install a hybrid plugin whose manifest ONLY lists capabilities: ["metadata"]
+            // (capabilities.size == 1) YET exports home/browse/detail/playback -> MUST NOT be treated as metadata-only!
+            val hybridManifest = """
+                {
+                  "api": 1,
+                  "id": "com.example.hybridmeta",
+                  "name": "Hybrid Meta",
+                  "version": "1.0.0",
+                  "author": "Test",
+                  "description": "Exports home/browse/detail/playback plus metadata",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "permissions": { "hosts": ["img.hybrid.example"], "lan": false, "userHosts": false }
+                }
+            """.trimIndent()
+            val hybridJs = """
+                export default {
+                  async home(ctx) {
+                    await ctx.storage.set("homeCalled", true);
+                    return [{ id: "s1", title: "Home", items: [] }];
+                  },
+                  async browse() { return { items: [], next: null }; },
+                  async detail(ctx, id) { return { id, kind: "movie", title: "Demo" }; },
+                  async playback() { return { url: "https://img.hybrid.example/v.mp4" }; },
+                  async matchMetadata(ctx, req) {
+                    return [{ id: "hy-1", kind: req.kind, title: "Hybrid Movie", year: 2025 }];
+                  },
+                  async metadataDetail(ctx, req) {
+                    return { id: req.id, kind: req.kind, title: "Hybrid Movie", year: 2025 };
+                  }
+                };
+            """.trimIndent()
+            val hybridInstalled = mgr.installFromBytes(
+                PackageManagerAndMigrationTest.buildPluginZip(manifestJson = hybridManifest, mainJs = hybridJs),
+            )
+            assertFalse(
+                "Plugin with capabilities=[\"metadata\"] that exports home/browse/detail/playback must NOT be metadata-only",
+                PluginExportInspector.isMetadataOnly(hybridInstalled.entity, hybridInstalled.manifest),
+            )
+            val hybridInst = PluginInstanceAuthenticator.createAndAuthenticateFormOrNone(
+                packageManager = mgr,
+                manifest = hybridInstalled.manifest,
+                displayName = "Hybrid Instance",
+                config = emptyMap(),
+            )
+
+            // WallPluginSourceManager must exclude pure metadata-only plugin while keeping hybrid playback plugin
+            val openedInstanceIds = CopyOnWriteArrayList<String>()
             val wallMgr = WallPluginSourceManager(
                 scope = wallScope,
-                openSource = {
-                    openedAnyPlaybackSource = true
-                    mgr.openSource(it)
+                openSource = { id ->
+                    openedInstanceIds += id
+                    mgr.openSource(id)
                 },
             )
             val reconciled = wallMgr.reconcile(
                 packages = store.listPackages(),
-                instances = store.listInstancesForPlugin("com.example.metaonly"),
+                instances = store.listInstances(),
             )
-            assertTrue("Pure metadata-only plugin must not appear in Wall playback/home/search sources", reconciled.sources.isEmpty())
-            assertFalse("openSource must never be called for a pure metadata-only plugin", openedAnyPlaybackSource)
+            assertEquals(
+                "Only the hybrid playback plugin must appear in Wall playback/home/search sources",
+                listOf(PluginMediaSource.sourceIdFor(hybridInst.instanceId)),
+                reconciled.sources.map { it.source.id },
+            )
+            assertFalse(
+                "openSource must never be called for pure metadata-only plugin",
+                created.instanceId in openedInstanceIds,
+            )
         } finally {
             wallScope.cancel()
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun isolatedMetadataRuntime_sharesLiveStorageAndCookiesWithPlaybackInstance_withoutContendingOnPlaybackLock(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-shared-state").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        try {
+            val manifest = """
+                {
+                  "api": 1,
+                  "id": "com.example.authmeta",
+                  "name": "Auth Metadata",
+                  "version": "1.0.0",
+                  "author": "Test",
+                  "description": "Auth plugin sharing storage & cookies with isolated metadata runtime",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "auth": "form",
+                  "capabilities": ["metadata"],
+                  "permissions": {
+                    "hosts": ["meta.shared.example"],
+                    "lan": false,
+                    "userHosts": false
+                  }
+                }
+            """.trimIndent()
+            val mainJs = """
+                export default {
+                  async login(ctx) {
+                    await ctx.storage.set("sessionToken", "tok-live-99");
+                    await ctx.cookies.set("https://meta.shared.example/", "sid=cookie-live-88; Path=/");
+                    return { ok: true, user: { name: "LoggedUser" } };
+                  },
+                  async home(ctx) {
+                    await ctx.storage.set("sessionToken", "tok-updated-100");
+                    await new Promise(r => setTimeout(r, 1500));
+                    return [{ id: "h", title: "Home", items: [] }];
+                  },
+                  async matchMetadata(ctx, req) {
+                    const tok = await ctx.storage.get("sessionToken");
+                    const cookie = await ctx.cookies.get("https://meta.shared.example/");
+                    if (!tok || !cookie || cookie.indexOf("sid=cookie-live-88") < 0) {
+                      throw new ctx.Error("NeedsAuth", "missing login state");
+                    }
+                    return [{ id: "auth-" + tok, kind: req.kind, title: "Token " + tok, year: 2025 }];
+                  },
+                  async metadataDetail(ctx, req) {
+                    return { id: req.id, kind: req.kind, title: "Detail " + req.id, year: 2025 };
+                  }
+                };
+            """.trimIndent()
+            mgr.installFromBytes(PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifest, mainJs = mainJs))
+            val inst = mgr.createInstance("com.example.authmeta", "Auth Meta", emptyMap())
+
+            // Login on playback instance writes token to ctx.storage & cookie to ctx.cookies
+            val playback = mgr.openSource(inst.instanceId)
+            playback.loginForm()
+
+            // Isolated metadata runtime immediately sees shared storage token & cookies
+            val meta = mgr.openMetadataSource("com.example.authmeta")
+            val beforeHome = meta.matchMetadata("test", 2025, "movie", "zh-CN")
+            assertEquals(listOf("auth-tok-live-99"), beforeHome.map { it.id })
+
+            // Now hold playback's callMutex busy in a 1500ms home() call (which also updates sessionToken)
+            val slowHome = async(Dispatchers.IO) { playback.home() }
+            delay(150L)
+
+            val metaStart = System.nanoTime()
+            val duringHome = meta.matchMetadata("test", 2025, "movie", "zh-CN")
+            val metaElapsedMs = (System.nanoTime() - metaStart) / 1_000_000L
+
+            assertEquals(
+                "Metadata runtime must immediately observe live token updates written by playback instance",
+                listOf("auth-tok-updated-100"),
+                duringHome.map { it.id },
+            )
+            assertTrue(
+                "Metadata call must NOT wait for 1500ms blocked playback home() (took ${metaElapsedMs}ms)",
+                metaElapsedMs < 900L,
+            )
+            slowHome.await()
+        } finally {
             mgr.shutdownAll()
             rootDir.deleteRecursively()
         }

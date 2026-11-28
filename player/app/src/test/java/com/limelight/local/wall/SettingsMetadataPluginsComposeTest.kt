@@ -12,13 +12,21 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToKey
+import com.limelight.local.library.FixMatchApplyResult
+import com.limelight.local.library.FixMatchBatchScope
 import com.limelight.local.library.FixMatchCandidate
+import com.limelight.local.library.FixMatchEpisodePreview
+import com.limelight.local.library.FixMatchIdLookupResult
+import com.limelight.local.library.FixMatchSearchResult
 import com.limelight.local.library.InMemoryMetadataPluginPrefs
 import com.limelight.local.library.InstalledMetadataPluginInfo
+import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.MetadataPluginEntry
 import com.limelight.local.library.MetadataPluginOrderMerger
 import com.limelight.local.library.TitleKind
 import com.limelight.local.plugin.PluginMetaIds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -184,5 +192,94 @@ class SettingsMetadataPluginsComposeTest {
         composeRule.onNodeWithText("已开启 · 排在 TMDB 后第 1 位").assertIsDisplayed()
         composeRule.onNode(hasScrollAction()).performScrollToKey("meta-plugin:p.second")
         composeRule.onNodeWithText("已开启 · 排在 TMDB 后第 2 位").assertIsDisplayed()
+    }
+
+    @Test
+    fun fixMatchSheet_showsNonFocusableSearchingPluginsHintWhilePluginsPending_andHidesWhenDone() {
+        val gate = CompletableDeferred<Unit>()
+        val tmdbCand = FixMatchCandidate(
+            tmdbId = "157336",
+            kind = TitleKind.MOVIE,
+            title = "星际穿越",
+            originalTitle = "Interstellar",
+            year = 2014,
+            genres = listOf("科幻"),
+            overview = "TMDB 简介",
+            posterPath = null,
+        )
+        val pluginCand = FixMatchCandidate(
+            tmdbId = "",
+            kind = TitleKind.MOVIE,
+            title = "星际穿越（豆瓣）",
+            originalTitle = "Interstellar",
+            year = 2014,
+            genres = emptyList(),
+            overview = "豆瓣简介",
+            posterPath = null,
+            pluginId = "com.example.douban",
+            pluginName = "豆瓣资料",
+            pluginCandidateId = "db-157336",
+            pluginIds = PluginMetaIds(douban = "1889243"),
+        )
+        val file = LibraryFileEntity(
+            sourceId = "local",
+            itemId = "f1",
+            folderPath = "/",
+            fileName = "Interstellar.2014.mkv",
+            sizeBytes = 1024L,
+            modifiedAt = 1_000L,
+            parsedTitle = "Interstellar",
+            parsedYear = 2014,
+            guessKind = "MOVIE",
+            titleKey = null,
+            season = null,
+            episode = null,
+            matchState = "PENDING",
+            matchSource = "FILENAME",
+            confidence = 0f,
+            locked = false,
+            firstSeenAt = 1_000L,
+            lastSeenAt = 1_000L,
+        )
+
+        composeRule.setContent {
+            FixMatchSheet(
+                targetFile = file,
+                sourceName = "本机",
+                sourceNameFor = { "本机" },
+                onSearch = { _, _ -> FixMatchSearchResult.Success(listOf(tmdbCand)) },
+                onSearchStream = { _, _ ->
+                    flow {
+                        emit(FixMatchSearchResult.Success(listOf(tmdbCand), pluginsPending = true))
+                        gate.await()
+                        emit(FixMatchSearchResult.Success(listOf(tmdbCand, pluginCand), pluginsPending = false))
+                    }
+                },
+                onLookupById = { _, _ -> FixMatchIdLookupResult.NotFound },
+                onFindBatchScope = { FixMatchBatchScope(it, emptyList(), null) },
+                onApplyCandidate = { _, _, _ -> FixMatchApplyResult.NotFound },
+                onMarkOther = { _, _ -> FixMatchApplyResult.NotFound },
+                onPreviewEpisode = { _, s, e -> FixMatchEpisodePreview(s, e, null, emptyList()) },
+                onAdjustEpisode = { _, _, _ -> FixMatchApplyResult.NotFound },
+                onApplied = {},
+                onDismiss = {},
+            )
+        }
+
+        // First emission: TMDB candidate is already visible AND "还在问资料插件…" is displayed while plugins run
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("星际穿越").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("星际穿越").assertIsDisplayed()
+        composeRule.onNodeWithText("还在问资料插件…").assertIsDisplayed()
+
+        // Release plugins -> plugin candidate appends and hint disappears
+        gate.complete(Unit)
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithText("星际穿越（豆瓣）").fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText("还在问资料插件…").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("星际穿越（豆瓣）").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("还在问资料插件…").fetchSemanticsNodes().size)
     }
 }

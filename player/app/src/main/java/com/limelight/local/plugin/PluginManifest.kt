@@ -157,15 +157,21 @@ data class PluginManifest(
     fun hasCapability(cap: PluginCapability): Boolean = cap in capabilities
 
     /**
-     * True when this plugin ONLY provides `metadata` (`matchMetadata` / `metadataDetail`) and
-     * intentionally omits playback/browse capabilities (`home`/`browse`/`detail`/`playback`).
+     * True when this plugin declares `metadata` AND its `main.js` default export omits all
+     * playback/browse methods (`home`, `browse`, `detail`, `playback`).
      * Pure metadata plugins do not appear as playback sources, Home shelves, or Search sources.
      */
-    val isMetadataOnly: Boolean
-        get() = capabilities.size == 1 && PluginCapability.METADATA in capabilities
+    fun isMetadataOnly(exportedMethods: Set<String>?): Boolean =
+        hasCapability(PluginCapability.METADATA) &&
+            exportedMethods != null &&
+            PLAYBACK_EXPORT_METHODS.none { it in exportedMethods }
 
     fun passwordConfigKeys(): Set<String> = config.filter { it.type == ConfigFieldType.PASSWORD }.map { it.key }.toSet()
     fun urlConfigKeys(): Set<String> = config.filter { it.type == ConfigFieldType.URL }.map { it.key }.toSet()
+
+    companion object {
+        val PLAYBACK_EXPORT_METHODS: Set<String> = setOf("home", "browse", "detail", "playback")
+    }
 }
 
 data class SemVer(
