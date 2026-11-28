@@ -670,7 +670,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     }
     DanmakuState* dm = &ctx->danmaku;
     int eyeCount = dm->drawnEyes;
-    if (eyeCount <= 0 || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
+    int hasAnyLayer = (dm->drawnSurroundProj || eyeCount > 0) ? 1 : 0;
+    if (!hasAnyLayer || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
         return;
     }
     if (eyeCount > 2) eyeCount = 2;
@@ -719,8 +720,14 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
 
-    // 2. Part B !cylinderSupported surround fallback: 1 stereo projection layer of N flat <= 6 deg segments
-    if (dm->drawnSurroundProj && dm->surroundProjSwapchain != XR_NULL_HANDLE) {
+    // 2. Conical projection layer (conical SURROUND band & hinged curved ABOVE/BELOW strips):
+    //    1 stereo projection layer of watertight flat trapezoid segments with per-eye narrowed FOV
+    //    and native-density dynamic imageRects.
+    if (dm->drawnSurroundProj
+            && dm->surroundProjSwapchain[0] != XR_NULL_HANDLE
+            && dm->surroundProjSwapchain[1] != XR_NULL_HANDLE
+            && dm->surroundProjDrawW[0] > 0 && dm->surroundProjDrawH[0] > 0
+            && dm->surroundProjDrawW[1] > 0 && dm->surroundProjDrawH[1] > 0) {
         XrCompositionLayerProjection* proj = &layers->danmakuSurroundProj;
         memset(proj, 0, sizeof(*proj));
         proj->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
@@ -735,19 +742,23 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             pv->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
             pv->pose = dm->surroundProjViews[eye].pose;
             pv->fov = dm->surroundProjViews[eye].fov;
-            pv->subImage.swapchain = dm->surroundProjSwapchain;
-            pv->subImage.imageRect.offset.x = eye * dm->surroundProjEyeW;
+            pv->subImage.swapchain = dm->surroundProjSwapchain[eye];
+            pv->subImage.imageRect.offset.x = 0;
             pv->subImage.imageRect.offset.y = 0;
-            pv->subImage.imageRect.extent.width = dm->surroundProjEyeW;
-            pv->subImage.imageRect.extent.height = dm->surroundProjEyeH;
+            pv->subImage.imageRect.extent.width = dm->surroundProjDrawW[eye];
+            pv->subImage.imageRect.extent.height = dm->surroundProjDrawH[eye];
             pv->subImage.imageArrayIndex = 0;
         }
         pushLayer(ctx, layers, proj);
         return;
     }
 
-    // 2. Danmaku eye layer(s) physically positioned at d_mid with dynamic texW x texH sub-rect
+    // 3. Direct cylinder / quad eye layer(s) physically positioned at d_mid.
+    //    Never enter this branch when the surface uses conical projection (even if off-FOV culled).
     const OverlaySurfaceGeom* surf = &dm->lastSurface;
+    if (surf->useConicalProjection || eyeCount <= 0) {
+        return;
+    }
     for (int eye = 0; eye < eyeCount; eye++) {
         if (dm->eyeSwapchain[eye] == XR_NULL_HANDLE) {
             continue;
@@ -847,6 +858,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             || ctx->subtitleSwapchain == XR_NULL_HANDLE
             || ctx->subtitleCueId == 0u
             || ctx->subtitleArtReady != (int)ctx->subtitleCueId) {
+        ctx->lastSubtitleSurfaceValid = 0;
         return;
     }
 
@@ -893,9 +905,13 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             scfg.contentHeightFrac = ctx->subtitleContentFrac;
             scfg.reserveHeightFrac = ctx->subtitleReserveFrac;
             scfg.inPicturePosDeg = ctx->subtitlePosDeg;
-            scfg.aboveDanmakuActive = (ctx->danmaku.drawnEyes > 0
-                    && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
-            scfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
+            scfg.aboveDanmakuActive = (ctx->lastDanmakuAvoidance.active
+                    && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
+            scfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
+            scfg.belowDanmakuOccActive = ctx->lastDanmakuAvoidance.belowSubOccActive;
+            scfg.belowDanmakuOccTopRelDeg = ctx->lastDanmakuAvoidance.belowSubOccTopRelDeg;
+            scfg.belowDanmakuOccBotRelDeg = ctx->lastDanmakuAvoidance.belowSubOccBotRelDeg;
+            scfg.prevBelowDanmakuAvoid = ctx->subtitleBelowDanmakuAvoiding;
             overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
         }
         if (subLay.fallbackInside) {
@@ -918,6 +934,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                                 ctx->screenRadius, view->screenCurved,
                                                 ctx->cylinderSupported, view->roomOn,
                                                 screenDist, &subLay, &surf)) {
+            ctx->lastSubtitleSurfaceValid = 0;
             return;
         }
     }
@@ -929,6 +946,22 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         float occTopElev = -90.0f, occBotElev = -90.0f;
         computePinnedPaletteOccluder(ctx, view, head, curFov,
                                      &occActive, &occTopElev, &occBotElev, &occHoriz);
+        if (ctx->lastDanmakuAvoidance.inPicOccActive) {
+            if (!occActive || !occHoriz) {
+                occActive = 1;
+                occHoriz = 1;
+                occTopElev = ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg;
+                occBotElev = ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg;
+            }
+            else {
+                if (ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg > occTopElev) {
+                    occTopElev = ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg;
+                }
+                if (ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg < occBotElev) {
+                    occBotElev = ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg;
+                }
+            }
+        }
         if (isFallbackInside) {
             overlayComputeSubtitleFallbackInsideRect(ctx->subtitleContentFrac,
                                                      &subRectOffsetY, &subRectExtentH);
@@ -970,12 +1003,16 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                    ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
                                    view->roomOn, ctx->subtitleCurveMode, ctx->subtitleCustomCurvePct,
                                    screenDist, vTopFrac, vBotFrac, popOutM, &surf)) {
+            ctx->lastSubtitleSurfaceValid = 0;
             return;
         }
         // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m)
         float subScale = screenSubtitlePhysicalScale(curFov, screenDist);
         overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
     }
+
+    ctx->lastSubtitleSurface = surf;
+    ctx->lastSubtitleSurfaceValid = 1;
 
     if (surf.useCylinder) {
         XrCompositionLayerCylinderKHR* cyl = &layers->subtitleCyl;
@@ -1783,10 +1820,10 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // tests it: a press aimed through it lands on whatever is behind. It shows
 // while the notice it was drawn for is the one up, and fades out after.
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
-    int dmActive = ctx->localMedia && ctx->danmaku.drawnEyes > 0;
-    int dmEffPos = ctx->danmaku.lastLayout.effectivePos;
-    float dmTopElev = ctx->danmaku.lastLayout.topElevDeg;
-    float dmBotElev = ctx->danmaku.lastLayout.botElevDeg;
+    int dmActive = ctx->localMedia && ctx->lastDanmakuAvoidance.active;
+    int dmEffPos = ctx->lastDanmakuAvoidance.effectivePos;
+    float dmTopElev = ctx->lastDanmakuAvoidance.topElevDeg;
+    float dmBotElev = ctx->lastDanmakuAvoidance.botElevDeg;
     int subActive = ctx->localMedia && ctx->lastSubtitleLayoutValid
             && ctx->subtitlePosMode == SUBTITLE_POS_BELOW
             && (ctx->subtitleTrackActive || ctx->subtitleVisible);
@@ -2241,12 +2278,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
         ctx->lastScreenVFovDeg = curVFov;
-        // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0)
-        // when world-placed (head lean never shifts them; tilted screen plane determines world
-        // elevation limits +55 / -50 deg for ABOVE/BELOW strips).
+        // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0).
+        // In head-locked mode (viewSpace), screenPose is already head-relative, so level centered
+        // screens yield (0, 0) while any tilted head-locked screen still reports its real pitch.
         float scrCenterElevDeg = 0.0f;
         float scrPitchDeg = 0.0f;
-        if (!(view.headLocked && !view.roomOn)) {
+        {
             float sx = view.screenPose.position.x;
             float sy = view.screenPose.position.y;
             float sz = view.screenPose.position.z;
@@ -2302,31 +2339,68 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           dimmerAlpha, inRoomOrVoid, outlineOverride,
                           dmDt, frameNs, view.stereo);
 
-        // If subtitles fell back ABOVE (below hit -50 deg), place them cleanly ABOVE any ABOVE
-        // danmaku strip (and if that exceeds +55 deg, overlayResolveSubtitleBelowPlacement falls
-        // back to in-picture bottom, T8).
-        if (subBelowWanted && subLay.fallbackAbove
-                && ctx->danmaku.drawnEyes > 0
-                && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) {
-            subCfg.aboveDanmakuActive = 1;
-            subCfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
-            overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
+        // Compute unified avoidance inputs (including manual SURROUND projected into screen frame)
+        // BEFORE final subtitle placement so below-screen subtitles shift under / avoid the manual
+        // band cleanly, then compute control-bar yield after final subtitle placement.
+        overlayComputeDanmakuAvoidanceInputs(
+                ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
+                (subBelowWanted && subLay.placedBelow) ? 1 : 0, subLay.slotBotElevDeg,
+                curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
+                &ctx->lastDanmakuAvoidance);
+
+        if (subBelowWanted) {
+            int needResolve = 0;
+            if (ctx->lastDanmakuAvoidance.belowSubOccActive) {
+                subCfg.belowDanmakuOccActive = 1;
+                subCfg.belowDanmakuOccTopRelDeg = ctx->lastDanmakuAvoidance.belowSubOccTopRelDeg;
+                subCfg.belowDanmakuOccBotRelDeg = ctx->lastDanmakuAvoidance.belowSubOccBotRelDeg;
+                subCfg.prevBelowDanmakuAvoid = ctx->subtitleBelowDanmakuAvoiding;
+                needResolve = 1;
+            }
+            else {
+                ctx->subtitleBelowDanmakuAvoiding = 0;
+            }
+            if (ctx->lastDanmakuAvoidance.active
+                    && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) {
+                subCfg.aboveDanmakuActive = 1;
+                subCfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
+                if (subLay.fallbackAbove || subCfg.belowDanmakuOccActive) {
+                    needResolve = 1;
+                }
+            }
+            if (needResolve) {
+                overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
+                ctx->subtitleBelowDanmakuAvoiding = subLay.belowDanmakuAvoidState;
+                overlayComputeDanmakuAvoidanceInputs(
+                        ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
+                        subLay.placedBelow ? 1 : 0, subLay.slotBotElevDeg,
+                        curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
+                        &ctx->lastDanmakuAvoidance);
+            }
+        }
+        else {
+            ctx->subtitleBelowDanmakuAvoiding = 0;
         }
         ctx->lastSubtitleLayout = subLay;
         ctx->lastSubtitleLayoutValid = 1;
 
         ctx->transportYieldVFrac = overlayComputeControlBarYieldVFracWithSubtitle(
-                ctx->danmaku.drawnEyes > 0,
-                ctx->danmaku.lastLayout.effectivePos,
-                ctx->danmaku.lastLayout.botElevDeg,
+                ctx->lastDanmakuAvoidance.active,
+                ctx->lastDanmakuAvoidance.effectivePos,
+                ctx->lastDanmakuAvoidance.botElevDeg,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0,
                 subLay.slotBotElevDeg,
                 curFov, curVFov, scrCenterElevDeg);
     }
     else if (ctx->localMedia) {
+        ctx->danmaku.zoneActive = 0;
         ctx->danmaku.drawnEyes = 0;
+        ctx->danmaku.drawnSurroundProj = 0;
         ctx->danmaku.drawnShadow = 0;
         ctx->lastSubtitleLayoutValid = 0;
+        ctx->subtitleBelowDanmakuAvoiding = 0;
+        ctx->lastSubtitleSurfaceValid = 0;
+        memset(&ctx->lastDanmakuAvoidance, 0, sizeof(ctx->lastDanmakuAvoidance));
         ctx->transportYieldVFrac = 0.0f;
     }
     stepPanelFades(ctx, frameNs);

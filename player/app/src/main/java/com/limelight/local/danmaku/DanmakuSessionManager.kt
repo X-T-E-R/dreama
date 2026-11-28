@@ -533,6 +533,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 s.debugLiftInsideCap,
                 outlineForNative,
                 res.animateDepthTransition,
+                s.surroundManual,
+                s.surroundAzOffsetDeg,
+                s.surroundElevDeg,
+                s.surroundRadiusM,
                 packedInstances,
                 count,
             )

@@ -1879,6 +1879,9 @@ public class LocalPlayerXR extends Activity
      * non-fallback ABOVE/BELOW strip shows grip + stick hint.
      */
     public static int selectDanmakuHoverHintRes(int effectivePos, int clampMask) {
+        if (effectivePos == XrShared.DANMAKU_POS_SURROUND) {
+            return R.string.vr_toast_dmzone_hover_hint_surround;
+        }
         boolean fallback = (clampMask & (XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE
                 | XrShared.DANMAKU_CLAMP_FALLBACK_BELOW)) != 0;
         if (effectivePos == XrShared.DANMAKU_POS_CROSS || fallback) {
@@ -1929,6 +1932,72 @@ public class LocalPlayerXR extends Activity
                 }
             } else {
                 palette.syncDirectZoneDrag(active, axis, overhangDeg, gapDeg, rows, clampMask);
+                if (active) {
+                    syncDanmakuContextOnWorker();
+                }
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onVrSurroundDanmakuDrag(boolean active, int axis, boolean manual,
+                                        float azOffsetDeg, float elevDeg, float radiusM,
+                                        boolean saved, boolean undone, boolean hover,
+                                        boolean resetToAuto) {
+        boolean wasDragging = dmZoneDragging;
+        if (active || wasDragging) {
+            dmZoneDragging = active;
+        }
+        final XrRenderer r = renderer;
+        if (active && !wasDragging && r != null) {
+            r.setTransportVisible(false);
+            main.post(this::tickBar);
+        } else if (!active && wasDragging) {
+            main.post(this::tickBar);
+        }
+        postToPaletteWorker(() -> {
+            if (palette == null) {
+                return;
+            }
+            if (resetToAuto) {
+                palette.resetSurroundToAuto();
+                if (globalPaletteStore != null) {
+                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                }
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+                return;
+            }
+            if (hover && !lastDmZoneHoverOnWorker && !active
+                    && globalPaletteStore != null
+                    && PaletteStore.consumeDanmakuHoverHintAllowed(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(selectDanmakuHoverHintRes(XrShared.DANMAKU_POS_SURROUND, 0)), null);
+            }
+            lastDmZoneHoverOnWorker = hover;
+            if (saved) {
+                palette.applySurroundSphereResult(manual, azOffsetDeg, elevDeg, radiusM);
+                if (globalPaletteStore != null) {
+                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                }
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            } else if (undone) {
+                palette.applySurroundSphereResult(manual, azOffsetDeg, elevDeg, radiusM);
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    r.showNotice(getString(R.string.vr_toast_dmzone_undone), null);
+                    redrawPaletteOnWorker(r);
+                }
+            } else {
+                palette.syncSurroundSphereDrag(active, axis, manual, azOffsetDeg, elevDeg, radiusM);
                 if (active) {
                     syncDanmakuContextOnWorker();
                 }

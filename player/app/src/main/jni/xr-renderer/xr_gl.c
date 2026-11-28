@@ -333,8 +333,12 @@ int initGl(XrCtx* ctx) {
                                                                   : ROOM_ANISOTROPY_MAX;
         }
     }
-    LOGEV("room atlas support: ASTC LDR %s, anisotropy %.0f of %.0f",
-          ctx->astcSupported ? "yes" : "no", ctx->roomAnisotropy, anisoMost);
+    GLint maxTexSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+    ctx->glMaxTextureSize = maxTexSize > 0 ? (int)maxTexSize : 4096;
+    LOGEV("room atlas support: ASTC LDR %s, anisotropy %.0f of %.0f, maxTex %d",
+          ctx->astcSupported ? "yes" : "no", ctx->roomAnisotropy, anisoMost,
+          ctx->glMaxTextureSize);
 
     if (glExts != NULL && strstr(glExts, "GL_EXT_disjoint_timer_query") != NULL) {
         pfnGenQueries = (PFNGENQUERIESEXT)eglGetProcAddress("glGenQueriesEXT");
