@@ -1139,7 +1139,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->edgeFadePx = EDGE_FADE_PX;
     ctx->edgeFadeOverride = -1;
     ctx->depthCubicOverride = -1;
-    ctx->depthCubic = depthWarpDepthCubicDefault(ctx->videoWidth);
     ctx->warpCubic = 1;
     ctx->seamInset = 1;
     // Off until it earns its place in a blind comparison on device

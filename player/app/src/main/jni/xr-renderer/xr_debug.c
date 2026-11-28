@@ -199,13 +199,13 @@ static void readDepthCubicKnob(XrCtx* ctx) {
     }
     if (next != ctx->depthCubicOverride) {
         ctx->depthCubicOverride = next;
-        ctx->depthCubic = depthWarpDepthCubicEffective(next, ctx->videoWidth);
         ctx->warpRedraw = 1;
         if (next >= 0) {
             LOGEV("warp depth cubic %d", next);
         }
         else {
-            LOGEV("warp depth cubic auto (%d)", ctx->depthCubic);
+            LOGEV("warp depth cubic auto (%d)",
+                  depthWarpDepthCubicEffective(next, ctx->videoWidth));
         }
     }
 }

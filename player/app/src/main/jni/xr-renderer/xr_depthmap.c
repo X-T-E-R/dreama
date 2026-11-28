@@ -2268,6 +2268,14 @@ void depthUpsampleSrcTexel(int use2D, int alignRingW, int alignRingH,
     if (outTexelY != NULL) *outTexelY = 1.0f / (float)h;
 }
 
+void depthUpsampleBoxOffset(int upsampleW, int upsampleH,
+                            float* outOffX, float* outOffY) {
+    int w = upsampleW > 0 ? upsampleW : 1;
+    int h = upsampleH > 0 ? upsampleH : 1;
+    if (outOffX != NULL) *outOffX = 0.25f / (float)w;
+    if (outOffY != NULL) *outOffY = 0.25f / (float)h;
+}
+
 int depthWarpDepthCubicDefault(int videoWidth) {
     return (videoWidth > DEPTH_CUBIC_ALL_MAX_WIDTH) ? DEPTH_CUBIC_LAST : DEPTH_CUBIC_ALL;
 }
@@ -2716,6 +2724,8 @@ void depthJbuUpsampleRef(const float* colorRgb, int vidW, int vidH,
     const float inv2SigR2 = 1.0f / (2.0f * sigmaR * sigmaR);
     const float texelX = 1.0f / (float)vidW;
     const float texelY = 1.0f / (float)vidH;
+    float boxOffX = 0.0f, boxOffY = 0.0f;
+    depthUpsampleBoxOffset(upW, upH, &boxOffX, &boxOffY);
     const float tapLoX = 0.5f * texelX;
     const float tapLoY = 0.5f * texelY;
     const float tapHiX = fmaxf(1.0f - tapLoX, tapLoX);
@@ -2733,8 +2743,8 @@ void depthJbuUpsampleRef(const float* colorRgb, int vidW, int vidH,
             float hi[3] = { 0.0f, 0.0f, 0.0f };
             if (jbuBox) {
                 for (int k = 0; k < 4; k++) {
-                    float ox = ((k & 1) != 0 ? 1.0f : -1.0f) * texelX;
-                    float oy = ((k & 2) != 0 ? 1.0f : -1.0f) * texelY;
+                    float ox = ((k & 1) != 0 ? 1.0f : -1.0f) * boxOffX;
+                    float oy = ((k & 2) != 0 ? 1.0f : -1.0f) * boxOffY;
                     float tcx = clampfRef(vx + ox, tapLoX, tapHiX);
                     float tcy = clampfRef(vy + oy, tapLoY, tapHiY);
                     float tap[3];

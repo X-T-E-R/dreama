@@ -3144,15 +3144,16 @@ static void testDepthEdgeContourConfigAndShaders(void) {
     // 1) UPSAMPLE_FRAGMENT_SRC (shared by OES upsampleProgram and 2D upsampleProgram2d)
     CHECK(shaderBracesBalanced(UPSAMPLE_FRAGMENT_SRC));
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform vec2 u_srcTexel;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform vec2 u_jbuBoxOffset;") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform float u_jbuBox;") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "if (u_jbuBox > 0.5)") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "for (int k = 0; k < 4; k++)") != NULL);
-    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "* u_srcTexel;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "* u_jbuBoxOffset;") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "hi *= 0.25;") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "const float SIGMA_S = 1.5;") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform float u_sigmaR;") != NULL);
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform samplerExternalOES u_texture;") != NULL);
-    // Ensure OES -> 2D shader mirror transformation leaves no stray external sampler/extension
+    // UPSAMPLE_FRAGMENT_SRC carries the exact #extension directive line that linkProgram2D strips
     CHECK(strstr(UPSAMPLE_FRAGMENT_SRC,
                  "#extension GL_OES_EGL_image_external_essl3 : require\n") != NULL);
 
@@ -3219,6 +3220,68 @@ static void testDepthEdgeContourConfigAndShaders(void) {
     depthUpsampleSrcTexel(1, 0, 0, 1280, 720, 1920, 1080, &tx, &ty);
     CHECK_NEAR(tx, 1.0f / 1920.0f, 1e-8f);
     CHECK_NEAR(ty, 1.0f / 1080.0f, 1e-8f);
+
+    // 3b) Ratio-independent JBU box offset (+-0.25/upsampleW, +-0.25/upsampleH):
+    //     identical to +-1/srcSize at exact 4x, and tracks target quadrants at 8x / non-4x.
+    float ox = 0.0f, oy = 0.0f;
+    // Exact 4x: 1080p -> 480x270, 4K -> 960x540, cropped 1920x800 -> 480x200
+    depthUpsampleBoxOffset(480, 270, &ox, &oy);
+    CHECK_NEAR(ox, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(oy, 1.0f / 1080.0f, 1e-8f);
+    depthUpsampleBoxOffset(960, 540, &ox, &oy);
+    CHECK_NEAR(ox, 1.0f / 3840.0f, 1e-8f);
+    CHECK_NEAR(oy, 1.0f / 2160.0f, 1e-8f);
+    depthUpsampleBoxOffset(480, 200, &ox, &oy);
+    CHECK_NEAR(ox, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(oy, 1.0f / 800.0f, 1e-8f);
+    // 8x adaptive switch: source jumped to 3840x2160 while JBU target stayed 480x270
+    // Box offset is +-0.25/480 = +-2/3840 (quadrant centres of 8x8 footprint), while u_srcTexel = 1/3840.
+    depthUpsampleBoxOffset(480, 270, &ox, &oy);
+    depthUpsampleSrcTexel(0, 0, 0, 3840, 2160, 1920, 1080, &tx, &ty);
+    CHECK_NEAR(ox, 0.25f / 480.0f, 1e-8f);
+    CHECK_NEAR(oy, 0.25f / 270.0f, 1e-8f);
+    CHECK_NEAR(ox, 2.0f * tx, 1e-8f);
+    CHECK_NEAR(oy, 2.0f * ty, 1e-8f);
+
+    // End-to-end 8x JBU footprint check: 16x16 source over 2x2 JBU target (8x ratio).
+    // Place vertical fg/bg boundary at x = 3 ([0..2] fg, [3..7] bg) inside left
+    // target texel (center at x = 4.0):
+    //   - Single centre tap (jbuBox=0) samples x=4.0 -> 100% bg (snaps to bg depth).
+    //   - Old +-1/srcW taps sample x=3.0 (50/50) & x=5.0 (bg) -> only 25% fg.
+    //   - Ratio-independent +-0.25/upW taps sample x=2.0 (100% fg) & x=6.0 (100% bg)
+    //     -> 50/50 colour reference, strongly shifting JBU depth toward fg.
+    {
+        const int sW = 16, sH = 16, tW = 2, tH = 2;
+        float srcRgb[16 * 16 * 3];
+        for (int y = 0; y < sH; y++) {
+            for (int x = 0; x < sW; x++) {
+                float v = (x < 3) ? 0.15f : 0.75f;
+                srcRgb[(y * sW + x) * 3 + 0] = v;
+                srcRgb[(y * sW + x) * 3 + 1] = v;
+                srcRgb[(y * sW + x) * 3 + 2] = v;
+            }
+        }
+        // Low-res guide+depth (2x2): left column is fg (0.15, depth=0.90), right is bg (0.75, depth=0.10)
+        float gd[2 * 2 * 4];
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 2; x++) {
+                float c = (x == 0) ? 0.15f : 0.75f;
+                float d = (x == 0) ? 0.90f : 0.10f;
+                gd[(y * 2 + x) * 4 + 0] = c;
+                gd[(y * 2 + x) * 4 + 1] = c;
+                gd[(y * 2 + x) * 4 + 2] = c;
+                gd[(y * 2 + x) * 4 + 3] = d;
+            }
+        }
+        float outOff[4], outOn[4];
+        depthJbuUpsampleRef(srcRgb, sW, sH, gd, 2, 2, tW, tH, 0.25f, 0, outOff);
+        depthJbuUpsampleRef(srcRgb, sW, sH, gd, 2, 2, tW, tH, 0.25f, 1, outOn);
+        // At left target texel (0,0), jbuBox=1 must pick up the x<3 foreground strip
+        // via +-0.25/upW and produce a substantially higher (nearer) depth than jbuBox=0.
+        CHECK(outOn[0] > outOff[0] + 0.30f);
+        // At right target texel (1,0), all pixels [8..15] are pure bg -> both match closely.
+        CHECK_NEAR(outOn[1], outOff[1], 1e-5f);
+    }
 
     // 4) Knob parsing for debug.dreama.depth.jbubox and debug.dreama.warp.depthcubic
     CHECK(depthParseJbuBoxKnob(NULL, 1) == 1);

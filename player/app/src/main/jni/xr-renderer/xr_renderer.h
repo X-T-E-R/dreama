@@ -834,6 +834,7 @@ typedef struct XrCtx {
     GLint upsample2dCropUniform;
     GLint upsample2dConvUniform;
     GLint upsample2dSrcTexelUniform;
+    GLint upsample2dBoxOffsetUniform;
     GLint upsample2dJbuBoxUniform;
     GLuint ambiProgram2d;
     GLint ambi2dTexMatrixUniform;
@@ -893,6 +894,7 @@ typedef struct XrCtx {
     GLint upsampleCropUniform;
     GLint upsampleConvUniform;
     GLint upsampleSrcTexelUniform;
+    GLint upsampleBoxOffsetUniform;
     GLint upsampleJbuBoxUniform;
     float depthSharp;
     GLuint upsampleTexture;
@@ -912,11 +914,11 @@ typedef struct XrCtx {
     GLuint offsetFbo;
     int occlusionEnabled;
     // The edge fixes, on unless a debug property says otherwise. Pixels for
-    // the fade, 0/1/2 for depthCubic (auto: 2 <=1920 wide, 1 above), 0/1 for the rest.
+    // the fade, -1/0/1/2 for depthCubicOverride (auto: 2 <=1920 wide, 1 above),
+    // 0/1 for the rest.
     int srcInsetOn;
     int edgeFadePx;
     int edgeFadeOverride; // -1 unset (auto: 24 when auto-conv active, 8 otherwise)
-    int depthCubic;
     int depthCubicOverride; // -1 unset (auto: 2 when <=1920 wide, 1 above)
     int warpCubic;
     int seamInset;

@@ -538,12 +538,18 @@ void depthWarpSourceSize(int use2D, int alignRingW, int alignRingH,
                          int sourceVideoW, int sourceVideoH,
                          int startupVideoW, int startupVideoH,
                          int* outW, int* outH);
-// Computes u_srcTexel = (1/srcW, 1/srcH) for the JBU 4x4 colour reference box
-// (four bilinear taps at +-u_srcTexel cover the 4x4 footprint at quarter-res).
+// Computes u_srcTexel = (1/srcW, 1/srcH) for the half-source-texel active-picture
+// clamp inside the JBU colour reference pass.
 void depthUpsampleSrcTexel(int use2D, int alignRingW, int alignRingH,
                            int sourceVideoW, int sourceVideoH,
                            int startupVideoW, int startupVideoH,
                            float* outTexelX, float* outTexelY);
+// Ratio-independent quadrant tap offset for the JBU 4-tap colour box in plain
+// UV space: (+-0.25/upsampleW, +-0.25/upsampleH). Identical to +-1/srcSize at
+// exact 4x quarter-res, and stays centred on the target texel's quadrants when
+// the live source size changes (e.g. adaptive 8x switch).
+void depthUpsampleBoxOffset(int upsampleW, int upsampleH,
+                            float* outOffX, float* outOffY);
 // Auto cubic depth mode by video width: full cubic (2) when <= 1920 wide,
 // last-Newton-step cubic (1) for wider frames (e.g. 1440p / 4K).
 int depthWarpDepthCubicDefault(int videoWidth);
