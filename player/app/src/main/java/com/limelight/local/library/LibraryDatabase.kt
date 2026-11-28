@@ -380,9 +380,12 @@ interface LibraryFileDao {
         "UPDATE library_files SET " +
             "durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END, " +
             "height = CASE WHEN :height IS NOT NULL AND :height > 0 THEN :height ELSE height END " +
-            "WHERE sourceId = :sourceId AND itemId = :itemId",
+            "WHERE sourceId = :sourceId AND itemId = :itemId AND (" +
+            "(:durationMs > 0 AND (durationMs IS NULL OR durationMs != :durationMs)) OR " +
+            "(:height IS NOT NULL AND :height > 0 AND (height IS NULL OR height != :height))" +
+            ")",
     )
-    suspend fun updatePlaybackFacts(sourceId: String, itemId: String, durationMs: Long, height: Int?)
+    suspend fun updatePlaybackFacts(sourceId: String, itemId: String, durationMs: Long, height: Int?): Int
 
     @Query("SELECT DISTINCT folderPath FROM library_files WHERE sourceId = :sourceId AND missingSince IS NULL")
     suspend fun listDistinctActiveFolders(sourceId: String): List<String>
@@ -721,6 +724,30 @@ interface TitlePrefsDao {
 
     @Upsert
     suspend fun upsert(prefs: TitlePrefsEntity)
+
+    @Transaction
+    suspend fun setFavorite(titleKey: String, favoriteAt: Long?) {
+        val current = get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+        upsert(current.copy(favoriteAt = favoriteAt))
+    }
+
+    @Transaction
+    suspend fun setPreferredFile(titleKey: String, preferredFile: String?) {
+        val current = get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+        upsert(current.copy(preferredFile = preferredFile))
+    }
+
+    @Transaction
+    suspend fun setPreferredSourceId(titleKey: String, preferredSourceId: String?) {
+        val current = get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+        upsert(current.copy(preferredSourceId = preferredSourceId))
+    }
+
+    @Transaction
+    suspend fun setUpNextDismissedAt(titleKey: String, dismissedAt: Long?) {
+        val current = get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+        upsert(current.copy(upNextDismissedAt = dismissedAt))
+    }
 
     @Query("DELETE FROM title_prefs WHERE titleKey = :titleKey")
     suspend fun delete(titleKey: String)

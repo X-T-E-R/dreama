@@ -812,4 +812,39 @@ class FileNameParserTest {
             avgMs < 1.0,
         )
     }
+
+    @Test
+    fun bare1920ResolutionWidth_notParsedAsYear_whileBracketedAndReleaseYearPreserved() {
+        // Real headset samples: bare `1920` after underscore / at end of stem -> NOT year 1920
+        val tos = FileNameParser.parse("ToS_2D_1920.mp4")
+        assertNull("ToS_2D_1920.mp4 must not parse 1920 as year", tos.year)
+        assertEquals(GuessKind.UNKNOWN, tos.kind)
+
+        val csharp = FileNameParser.parse("C_sharp_1920.mp4")
+        assertNull("C_sharp_1920.mp4 must not parse 1920 as year", csharp.year)
+        assertEquals(GuessKind.UNKNOWN, csharp.kind)
+
+        val withFps = FileNameParser.parse("Demo_1920_60fps.mp4")
+        assertNull(withFps.year)
+
+        val dotStereo = FileNameParser.parse("Demo.2D.1920.SBS.mp4")
+        assertNull(dotStereo.year)
+
+        // Genuine 1920 movies MUST still parse year 1920
+        val bracketed = FileNameParser.parse("电影 (1920).mkv")
+        assertEquals(GuessKind.MOVIE, bracketed.kind)
+        assertEquals("电影", bracketed.title)
+        assertEquals(1920, bracketed.year)
+
+        val dotRelease = FileNameParser.parse("Movie.1920.1080p.mkv")
+        assertEquals(GuessKind.MOVIE, dotRelease.kind)
+        assertEquals("Movie", dotRelease.title)
+        assertEquals(1920, dotRelease.year)
+        assertEquals(1080, dotRelease.height)
+
+        val title1920 = FileNameParser.parse("1920.2008.1080p.mkv")
+        assertEquals(GuessKind.MOVIE, title1920.kind)
+        assertEquals("1920", title1920.title)
+        assertEquals(2008, title1920.year)
+    }
 }

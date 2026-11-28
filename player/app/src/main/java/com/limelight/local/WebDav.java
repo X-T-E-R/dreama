@@ -150,6 +150,14 @@ public final class WebDav {
             .callTimeout(10, TimeUnit.SECONDS)
             .build();
 
+    private static final OkHttpClient PROBE_HTTP = new OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .build();
+
+    private static final MediaType XML = MediaType.get("application/xml; charset=utf-8");
+
     private static final String PROPFIND_BODY =
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
             + "<d:propfind xmlns:d=\"DAV:\"><d:prop>"
@@ -193,6 +201,61 @@ public final class WebDav {
     /** Files and folders directly under path (which starts with "/"). Network, not on main. */
     public static List<Item> list(Server s, String path) throws IOException {
         return listInternal(s, path, false, HTTP);
+    }
+
+    /** Opaque cancellable handle for [enqueueProbe] so callers never touch raw OkHttp types. */
+    public interface ProbeHandle {
+        void cancel();
+    }
+
+    /** Callback for [enqueueProbe]. */
+    public interface ProbeCallback {
+        void onSuccess();
+        void onUnauthorized(int statusCode);
+        void onFailure(IOException error);
+    }
+
+    /**
+     * Enqueues a short-timeout reachability probe (`PROPFIND Depth: 0` on `/`) so callers can
+     * fail fast when a WebDAV server is offline and cancel the underlying socket immediately
+     * without leaking raw OkHttp types outside [WebDav].
+     */
+    public static ProbeHandle enqueueProbe(Server s, long timeoutMs, ProbeCallback callback) {
+        long clampedMs = Math.max(200L, timeoutMs);
+        OkHttpClient client = PROBE_HTTP.newBuilder()
+                .connectTimeout(Math.min(3_000L, clampedMs), TimeUnit.MILLISECONDS)
+                .readTimeout(clampedMs, TimeUnit.MILLISECONDS)
+                .callTimeout(clampedMs, TimeUnit.MILLISECONDS)
+                .build();
+        Request req = new Request.Builder()
+                .url(s.base + "/")
+                .method("PROPFIND", RequestBody.create(PROPFIND_BODY, XML))
+                .header("Depth", "0")
+                .header("Authorization", s.auth())
+                .build();
+        okhttp3.Call call = client.newCall(req);
+        call.enqueue(new okhttp3.Callback() {
+            @Override
+            public void onFailure(okhttp3.Call c, IOException e) {
+                callback.onFailure(e);
+            }
+
+            @Override
+            public void onResponse(okhttp3.Call c, Response r) {
+                try (Response resp = r) {
+                    int code = resp.code();
+                    if (code == 401 || code == 403) {
+                        callback.onUnauthorized(code);
+                    } else if (code >= 200 && code < 400) {
+                        callback.onSuccess();
+                    } else {
+                        callback.onFailure(new WebDavException(
+                                WebDavException.Reason.HTTP_ERROR, code, "HTTP " + code, null));
+                    }
+                }
+            }
+        });
+        return call::cancel;
     }
 
     /**
@@ -338,8 +401,7 @@ public final class WebDav {
                 .url(s.base + path)
                 .header("Authorization", s.auth())
                 .header("Depth", "1")
-                .method("PROPFIND", RequestBody.create(PROPFIND_BODY,
-                        MediaType.get("application/xml; charset=utf-8")))
+                .method("PROPFIND", RequestBody.create(PROPFIND_BODY, XML))
                 .build();
         try (Response r = client.newCall(req).execute()) {
             if (r.code() == 401) {

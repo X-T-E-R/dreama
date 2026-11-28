@@ -467,7 +467,12 @@ class LibraryScanner(
             val sourceIds = database.libraryFiles().listDistinctPendingSources()
             for (srcId in sourceIds) {
                 coroutineContext.ensureActive()
-                getOrLaunchPendingForSource(srcId, provider)
+                val job = getOrLaunchPendingForSource(srcId, provider) ?: continue
+                try {
+                    job.await()
+                } catch (ce: CancellationException) {
+                    coroutineContext.ensureActive()
+                }
             }
         }
         synchronized(activeLock) {

@@ -119,15 +119,18 @@ object LibraryWatchState {
 
     fun isResumable(progress: WatchProgress?): Boolean = progress != null && progress.resumable
 
+    /**
+     * Exact spec watched rule (`docs/specs/09-infuse-home.md` §3.11.2 & line 80):
+     * watched iff `positionMs >= durationMs` (100% / marked watched), OR
+     * `positionMs >= 30 s` AND `remaining < max(60 s, 5%)` (strictly `<`, mutually exclusive with `resumable`).
+     */
     fun isWatched(progress: WatchProgress?): Boolean {
         if (progress == null || progress.durationMs <= 0L || progress.positionMs <= 0L) return false
-        if (progress.resumable) return false
+        if (progress.positionMs >= progress.durationMs) return true
+        if (progress.positionMs < WatchProgress.MIN_RESUME_MS) return false
         val remaining = (progress.durationMs - progress.positionMs).coerceAtLeast(0L)
-        if (progress.durationMs < WatchProgress.MIN_LEFT_MS) {
-            return progress.positionMs * 100L >= progress.durationMs * 90L
-        }
         val tailThreshold = maxOf(WatchProgress.MIN_LEFT_MS, progress.durationMs / 20L)
-        return remaining <= tailThreshold
+        return remaining < tailThreshold
     }
 
     fun progressFraction(progress: WatchProgress?): Float {
@@ -152,10 +155,12 @@ object LibraryVersionSelector {
     fun sortVersions(
         files: List<LibraryFileEntity>,
         sourceOrder: List<String>,
+        unavailableSourceIds: Set<String> = emptySet(),
     ): List<LibraryFileEntity> {
         val rankBySource = sourceOrder.withIndex().associate { it.value to it.index }
         return files.sortedWith(
             compareBy<LibraryFileEntity>(
+                { if (it.sourceId in unavailableSourceIds) 1 else 0 },
                 { rankBySource[it.sourceId] ?: Int.MAX_VALUE },
                 { it.part ?: Int.MAX_VALUE },
                 { -(it.height ?: 0) },
@@ -167,8 +172,10 @@ object LibraryVersionSelector {
     }
 
     /**
-     * Picks the default movie version in strict spec priority:
-     * 1. User's last explicitly chosen version (`prefs.preferredFile`) if still active.
+     * Picks the default movie version in strict spec priority, excluding offline sources whenever
+     * at least one reachable version exists (falling back to all versions only when every source
+     * is offline so the user still sees the preferred version and gets an inline error on play):
+     * 1. User's last explicitly chosen version (`prefs.preferredFile`) if active (and reachable when online copies exist).
      * 2. Most recently watched file (`WatchProgress.updatedAt DESC`).
      * 3. Source order (`sourceOrder`).
      * 4. Highest resolution (`height DESC`, then `sizeBytes DESC`, `part ASC`).
@@ -178,14 +185,17 @@ object LibraryVersionSelector {
         prefs: TitlePrefsEntity?,
         progressByFile: Map<Pair<String, String>, WatchProgress>,
         sourceOrder: List<String>,
+        unavailableSourceIds: Set<String> = emptySet(),
     ): LibraryFileEntity? {
         if (files.isEmpty()) return null
+        val reachable = files.filter { it.sourceId !in unavailableSourceIds }
+        val pool = reachable.ifEmpty { files }
         val preferredPair = FileKeyCodec.decode(prefs?.preferredFile)
         if (preferredPair != null) {
-            files.firstOrNull { it.sourceId == preferredPair.first && it.itemId == preferredPair.second }
+            pool.firstOrNull { it.sourceId == preferredPair.first && it.itemId == preferredPair.second }
                 ?.let { return it }
         }
-        val mostRecentPlayed = files
+        val mostRecentPlayed = pool
             .mapNotNull { f -> progressByFile[f.sourceId to f.itemId]?.let { f to it } }
             .maxWithOrNull(
                 compareBy<Pair<LibraryFileEntity, WatchProgress>>(
@@ -196,7 +206,7 @@ object LibraryVersionSelector {
             )
             ?.first
         if (mostRecentPlayed != null) return mostRecentPlayed
-        return sortVersions(files, sourceOrder).first()
+        return sortVersions(pool, sourceOrder, unavailableSourceIds).first()
     }
 
     /**
@@ -278,8 +288,14 @@ data class ResolvedEpisode(
     val isWatched: Boolean,
     val isResumable: Boolean,
     val alternateFiles: List<LibraryFileEntity>,
+    val unnumberedIndex: Int? = null,
 ) {
-    val stableKey: String get() = "s${seasonNumber}e$episodeNumber:${file.sourceId}:${file.itemId}"
+    val stableKey: String
+        get() = if (unnumberedIndex != null) {
+            "s${seasonNumber}u$unnumberedIndex:${file.sourceId}:${file.itemId}"
+        } else {
+            "s${seasonNumber}e$episodeNumber:${file.sourceId}:${file.itemId}"
+        }
 }
 
 /** One season that has at least one owned episode. */
@@ -321,7 +337,7 @@ data class ResolvedSeriesState(
         val s = season(seasonNumber) ?: return 0
         if (s.episodes.isEmpty()) return 0
         val targetIdx = if (primaryTarget != null && primaryTarget.seasonNumber == seasonNumber) {
-            s.episodes.indexOfFirst { it.episodeNumber == primaryTarget.episode.episodeNumber }
+            s.episodes.indexOfFirst { it.stableKey == primaryTarget.episode.stableKey }
         } else {
             val resumableIdx = s.episodes.indexOfFirst { it.isResumable }
             if (resumableIdx >= 0) {
@@ -384,20 +400,27 @@ object LibrarySeriesResolver {
         val availableSources = sortedSourceIds.map { sid ->
             val srcFiles = bySource[sid].orEmpty()
             val seasonNums = srcFiles.map { it.season ?: 1 }.distinct().sortedWith(seasonComparator)
-            val uniqueSlots = srcFiles.map { (it.season ?: 1) to (it.episode ?: 0) }.distinct().size
+            val numberedSlots = srcFiles.filter { (it.episode ?: 0) > 0 }
+                .map { (it.season ?: 1) to it.episode!! }
+                .distinct()
+                .size
+            val unnumberedCount = srcFiles.count { (it.episode ?: 0) <= 0 }
             val maxHeight = srcFiles.mapNotNull { it.height?.takeIf { h -> h > 0 } }.maxOrNull()
             SeriesSourceSummary(
                 sourceId = sid,
                 seasonNumbers = seasonNums,
-                uniqueEpisodeCount = uniqueSlots,
+                uniqueEpisodeCount = numberedSlots + unnumberedCount,
                 maxHeight = maxHeight,
                 isReachable = sid !in unavailableSourceIds,
             )
         }
 
-        val effectivePreferredSourceId = prefs?.preferredSourceId
-            ?.takeIf { prefId -> availableSources.any { it.sourceId == prefId } }
+        // Prefer reachable preferred source -> any reachable source -> preferred offline -> first offline
+        val prefSourceId = prefs?.preferredSourceId
+        val effectivePreferredSourceId = availableSources
+            .firstOrNull { it.sourceId == prefSourceId && it.isReachable }?.sourceId
             ?: availableSources.firstOrNull { it.isReachable }?.sourceId
+            ?: availableSources.firstOrNull { it.sourceId == prefSourceId }?.sourceId
             ?: availableSources.firstOrNull()?.sourceId
 
         val seasonMetaByNum = seasonsMeta.associateBy { it.season }
@@ -408,19 +431,28 @@ object LibrarySeriesResolver {
 
         val resolvedSeasons = sortedSeasonNumbers.map { seasonNum ->
             val seasonFiles = groupedBySeason[seasonNum].orEmpty()
-            val byEp = seasonFiles.groupBy { it.episode ?: 0 }
+            val numberedFiles = seasonFiles.filter { (it.episode ?: 0) > 0 }
+            val unnumberedFiles = seasonFiles.filter { (it.episode ?: 0) <= 0 }
+                .sortedWith(
+                    compareBy<LibraryFileEntity>(
+                        { if (it.sourceId in unavailableSourceIds) 1 else 0 },
+                        { it.fileName.lowercase(Locale.ROOT) },
+                        { it.itemId },
+                    ),
+                )
+
+            val byEp = numberedFiles.groupBy { it.episode!! }
             val sortedEpNums = byEp.keys.sorted()
-            val episodes = sortedEpNums.map { epNum ->
+            val episodes = ArrayList<ResolvedEpisode>(sortedEpNums.size + unnumberedFiles.size)
+            for (epNum in sortedEpNums) {
                 val candidates = byEp[epNum].orEmpty()
-                val chosen = chooseEpisodeFile(candidates, effectivePreferredSourceId, rankBySource)
+                val chosen = chooseEpisodeFile(candidates, effectivePreferredSourceId, rankBySource, unavailableSourceIds)
                 val alternates = candidates.filter { it !== chosen }
                 val ownProgress = progressByFile[chosen.sourceId to chosen.itemId]
                 val effectiveProgress = ownProgress ?: candidates
                     .mapNotNull { f -> progressByFile[f.sourceId to f.itemId]?.let { f to it } }
                     .maxByOrNull { it.second.updatedAt }
                     ?.let { (altFile, altProg) ->
-                        // Carry resumable position across copies only if durations match within 2%;
-                        // watched completion carries across copies of the same episode cleanly.
                         if (LibraryWatchState.isWatched(altProg)) {
                             altProg
                         } else if (altProg.resumable &&
@@ -431,7 +463,7 @@ object LibrarySeriesResolver {
                             null
                         }
                     }
-                ResolvedEpisode(
+                episodes += ResolvedEpisode(
                     seasonNumber = seasonNum,
                     episodeNumber = epNum,
                     episodeEnd = chosen.episodeEnd,
@@ -441,6 +473,23 @@ object LibrarySeriesResolver {
                     isWatched = LibraryWatchState.isWatched(effectiveProgress),
                     isResumable = LibraryWatchState.isResumable(effectiveProgress),
                     alternateFiles = alternates,
+                    unnumberedIndex = null,
+                )
+            }
+            // Keep unnumbered files as distinct cards sorted by filename instead of collapsing them into ep 0.
+            unnumberedFiles.forEachIndexed { idx, file ->
+                val prog = progressByFile[file.sourceId to file.itemId]
+                episodes += ResolvedEpisode(
+                    seasonNumber = seasonNum,
+                    episodeNumber = 0,
+                    episodeEnd = null,
+                    file = file,
+                    meta = null,
+                    progress = prog,
+                    isWatched = LibraryWatchState.isWatched(prog),
+                    isResumable = LibraryWatchState.isResumable(prog),
+                    alternateFiles = emptyList(),
+                    unnumberedIndex = idx,
                 )
             }
             val meta = seasonMetaByNum[seasonNum]
@@ -472,9 +521,11 @@ object LibrarySeriesResolver {
         candidates: List<LibraryFileEntity>,
         preferredSourceId: String?,
         rankBySource: Map<String, Int>,
+        unavailableSourceIds: Set<String>,
     ): LibraryFileEntity {
         return candidates.sortedWith(
             compareBy<LibraryFileEntity>(
+                { if (it.sourceId in unavailableSourceIds) 1 else 0 },
                 { if (it.sourceId == preferredSourceId) 0 else 1 },
                 { rankBySource[it.sourceId] ?: Int.MAX_VALUE },
                 { -(it.height ?: 0) },
@@ -507,7 +558,7 @@ object LibrarySeriesResolver {
             }
             if (ep.isWatched) {
                 val idx = flat.indexOfFirst { (sn, e) ->
-                    sn == sNum && e.episodeNumber == ep.episodeNumber
+                    sn == sNum && e.stableKey == ep.stableKey
                 }
                 if (idx >= 0 && idx < flat.lastIndex) {
                     val (nextSeason, nextEp) = flat[idx + 1]
@@ -637,5 +688,168 @@ object LibraryFormatting {
         val regular = seasonNumbers.filter { it > 0 }.sorted()
         if (regular.isEmpty()) return null
         return regular.first() to regular.last()
+    }
+}
+
+/**
+ * Bounded live-refresh windowing & non-shuffling merge (`ux-spec.md` §3.11.4):
+ * - Limits live scan refreshes to at most `HEAD_REFRESH_LIMIT + VISIBLE_WINDOW_SIZE` (<= 120) rows
+ *   even when a 20,000-row library is scrolled deep into the grid.
+ * - Updates existing keys IN PLACE (poster/metadata changes never move cards).
+ * - Prepends newly discovered keys strictly at index 0 (never inserts mid-row or shuffles).
+ */
+data class LiveMergeResult<T>(
+    val inPlaceUpdated: List<T>,
+    val withHeadPrepended: List<T>,
+    val hasStructuralChange: Boolean,
+)
+
+object LibraryGridWindowMerger {
+    const val PAGE_SIZE = 120
+    const val OTHER_PAGE_SIZE = 80
+    const val HEAD_REFRESH_LIMIT = 60
+    const val VISIBLE_WINDOW_SIZE = 60
+    const val VISIBLE_BUFFER = 12
+    const val LIVE_REFRESH_THROTTLE_MS = 1_000L
+    const val RAY_LEAVE_COMMIT_DELAY_MS = 300L
+
+    fun computeRefreshWindows(
+        firstVisibleIndex: Int,
+        loadedCount: Int,
+        includeHead: Boolean,
+    ): List<IntRange> {
+        if (loadedCount <= 0) {
+            return listOf(0 until HEAD_REFRESH_LIMIT)
+        }
+        val visStart = (firstVisibleIndex - VISIBLE_BUFFER).coerceAtLeast(0)
+        val visEnd = visStart + VISIBLE_WINDOW_SIZE
+        if (!includeHead || visStart < HEAD_REFRESH_LIMIT) {
+            val start = if (includeHead) 0 else visStart
+            val end = maxOf(if (includeHead) HEAD_REFRESH_LIMIT else 0, visEnd)
+                .coerceAtMost(start + HEAD_REFRESH_LIMIT + VISIBLE_WINDOW_SIZE)
+            return listOf(start until end)
+        }
+        return listOf(0 until HEAD_REFRESH_LIMIT, visStart until visEnd)
+    }
+
+    fun <T> mergeLiveRefresh(
+        current: List<T>,
+        headRows: List<T>,
+        visibleRows: List<T>,
+        keyOf: (T) -> String,
+    ): LiveMergeResult<T> {
+        if (current.isEmpty()) {
+            val initial = (headRows + visibleRows).distinctBy(keyOf)
+            return LiveMergeResult(
+                inPlaceUpdated = initial,
+                withHeadPrepended = initial,
+                hasStructuralChange = initial.isNotEmpty(),
+            )
+        }
+        val updatesByKey = HashMap<String, T>(headRows.size + visibleRows.size)
+        for (row in visibleRows) updatesByKey[keyOf(row)] = row
+        for (row in headRows) updatesByKey[keyOf(row)] = row
+
+        val existingKeys = HashSet<String>(current.size * 2)
+        val inPlace = ArrayList<T>(current.size)
+        for (item in current) {
+            val k = keyOf(item)
+            existingKeys.add(k)
+            inPlace.add(updatesByKey[k] ?: item)
+        }
+
+        val prepended = ArrayList<T>()
+        val seenNew = HashSet<String>()
+        for (row in headRows) {
+            val k = keyOf(row)
+            if (k !in existingKeys && seenNew.add(k)) {
+                prepended.add(row)
+            }
+        }
+        val combined = if (prepended.isEmpty()) inPlace else prepended + inPlace
+        return LiveMergeResult(
+            inPlaceUpdated = inPlace,
+            withHeadPrepended = combined,
+            hasStructuralChange = prepended.isNotEmpty(),
+        )
+    }
+}
+
+/**
+ * Ray-hover stability controller for merged library grids (`ux-spec.md` §3.11.4):
+ * - While the controller ray hovers over the grid, in-place poster/title refreshes apply immediately
+ *   at the same index, while new head items are buffered so cards never shift under the pointer.
+ * - After the ray leaves for [LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS] (300 ms), calling
+ *   [flushPending] prepends buffered new items at index 0 in a single atomic batch.
+ */
+class RayBufferedGridController<T>(
+    private val keyOf: (T) -> String,
+) {
+    var displayed: List<T> = emptyList()
+        private set
+    private var bufferedHeadItems: List<T> = emptyList()
+    var isHovered: Boolean = false
+        private set
+
+    fun reset(items: List<T>): List<T> {
+        displayed = items.distinctBy(keyOf)
+        bufferedHeadItems = emptyList()
+        return displayed
+    }
+
+    fun appendPage(nextPage: List<T>): List<T> {
+        val existing = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
+        val extra = nextPage.filter { existing.add(keyOf(it)) }
+        if (extra.isNotEmpty()) {
+            displayed = displayed + extra
+        }
+        return displayed
+    }
+
+    fun onHoverChanged(hovered: Boolean) {
+        isHovered = hovered
+    }
+
+    fun applyLiveRefresh(headRows: List<T>, visibleRows: List<T>): List<T> {
+        val merged = LibraryGridWindowMerger.mergeLiveRefresh(
+            current = displayed,
+            headRows = headRows,
+            visibleRows = visibleRows,
+            keyOf = keyOf,
+        )
+        if (isHovered && displayed.isNotEmpty()) {
+            displayed = merged.inPlaceUpdated
+            if (merged.hasStructuralChange) {
+                val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
+                val nextBuffered = ArrayList<T>()
+                val seen = HashSet<String>()
+                for (r in headRows) {
+                    val k = keyOf(r)
+                    if (k !in existingKeys && seen.add(k)) nextBuffered.add(r)
+                }
+                for (r in bufferedHeadItems) {
+                    val k = keyOf(r)
+                    if (k !in existingKeys && seen.add(k)) nextBuffered.add(r)
+                }
+                bufferedHeadItems = nextBuffered
+            }
+        } else {
+            displayed = merged.withHeadPrepended
+            bufferedHeadItems = emptyList()
+        }
+        return displayed
+    }
+
+    fun hasPendingBuffer(): Boolean = bufferedHeadItems.isNotEmpty()
+
+    fun flushPending(): List<T> {
+        if (bufferedHeadItems.isEmpty() || isHovered) return displayed
+        val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
+        val toPrepend = bufferedHeadItems.filter { keyOf(it) !in existingKeys }
+        bufferedHeadItems = emptyList()
+        if (toPrepend.isNotEmpty()) {
+            displayed = toPrepend + displayed
+        }
+        return displayed
     }
 }

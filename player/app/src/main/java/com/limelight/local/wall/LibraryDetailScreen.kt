@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +47,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -81,6 +86,7 @@ import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.stream.DepthStrength
+import com.limelight.preferences.PreferenceConfiguration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -112,19 +118,23 @@ fun LibraryDetailScreen(model: WallModel, nav: WallNav, page: Page.LibraryTitle)
     val scope = rememberCoroutineScope()
 
     val sourceOrder = remember(sources) { sources.map { it.source.id } }
-    val unavailableSourceIds = remember(sources, librarySourcesMeta, model.shelves.size, bundle?.files) {
-        val allIds = LinkedHashSet<String>()
-        sources.forEach { allIds.add(it.source.id) }
-        bundle?.files?.forEach { allIds.add(it.sourceId) }
-        allIds.filter { model.isSourceUnavailable(it) }.toSet()
+    // derivedStateOf tracks live SnapshotStateMap transitions (e.g. Ready -> Failed on model.shelves)
+    val unavailableSourceIds by remember(sources, librarySourcesMeta, bundle?.files) {
+        derivedStateOf {
+            val allIds = LinkedHashSet<String>()
+            sources.forEach { allIds.add(it.source.id) }
+            bundle?.files?.forEach { allIds.add(it.sourceId) }
+            allIds.filter { model.isSourceUnavailable(it) }.toSet()
+        }
     }
 
     val currentBundle = bundle
+    var modalSheetOpen by remember(page.titleKey) { mutableStateOf(false) }
+
     Box(Modifier.fillMaxSize()) {
         when {
             currentBundle == null -> {
-                // Waiting for first Room emission (typically < 5ms)
-                Box(Modifier.fillMaxSize().background(Wall.Bg))
+                LibraryDetailLoadingSkeleton()
             }
             currentBundle.title == null || currentBundle.files.isEmpty() -> {
                 Column(
@@ -145,6 +155,7 @@ fun LibraryDetailScreen(model: WallModel, nav: WallNav, page: Page.LibraryTitle)
                     tmdbClient = tmdbClient,
                     model = model,
                     nav = nav,
+                    onModalOpenChanged = { modalSheetOpen = it },
                 )
             }
             else -> {
@@ -159,12 +170,45 @@ fun LibraryDetailScreen(model: WallModel, nav: WallNav, page: Page.LibraryTitle)
                     model = model,
                     nav = nav,
                     onSaveFavorite = { fav -> scope.launch { model.setTitleFavorite(page.titleKey, fav) } },
+                    onModalOpenChanged = { modalSheetOpen = it },
                 )
             }
         }
 
-        Box(Modifier.offset(64.dp, 32.dp)) {
+        Box(
+            Modifier
+                .offset(64.dp, 32.dp)
+                .focusProperties { canFocus = !modalSheetOpen },
+        ) {
             RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
+        }
+    }
+}
+
+/** Skeleton matching `movie.html#loading` while initial Room bundle emission completes. */
+@Composable
+internal fun LibraryDetailLoadingSkeleton() {
+    Box(Modifier.fillMaxSize().background(Wall.Bg)) {
+        Column(
+            modifier = Modifier.offset(64.dp, 140.dp).width(680.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Skeleton(Modifier.width(360.dp).height(64.dp), Wall.Radius)
+            Skeleton(Modifier.width(460.dp).height(28.dp), 10.dp)
+            Skeleton(Modifier.width(620.dp).height(34.dp), 10.dp)
+            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Skeleton(Modifier.width(200.dp).height(64.dp), Wall.Radius)
+                Skeleton(Modifier.width(160.dp).height(64.dp), Wall.Radius)
+                Skeleton(Modifier.size(64.dp), 32.dp)
+            }
+        }
+        Row(
+            modifier = Modifier.offset(64.dp, 584.dp).width(1152.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            repeat(4) {
+                Skeleton(Modifier.weight(1f).height(96.dp), Wall.Radius)
+            }
         }
     }
 }
@@ -181,17 +225,23 @@ private fun LibraryMovieDetailHost(
     model: WallModel,
     nav: WallNav,
     onSaveFavorite: (Boolean) -> Unit,
+    onModalOpenChanged: (Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val progressByFile = remember(bundle.progressList) {
         bundle.progressList.associateBy { it.sourceId to it.itemId }
     }
-    val sortedVersions = remember(bundle.files, sourceOrder) {
-        LibraryVersionSelector.sortVersions(bundle.files, sourceOrder)
+    val sortedVersions = remember(bundle.files, sourceOrder, unavailableSourceIds) {
+        LibraryVersionSelector.sortVersions(bundle.files, sourceOrder, unavailableSourceIds)
     }
-    val selectedFile = remember(sortedVersions, bundle.prefs, progressByFile, sourceOrder) {
-        LibraryVersionSelector.pickDefaultVersion(sortedVersions, bundle.prefs, progressByFile, sourceOrder)
-            ?: sortedVersions.first()
+    val selectedFile = remember(sortedVersions, bundle.prefs, progressByFile, sourceOrder, unavailableSourceIds) {
+        LibraryVersionSelector.pickDefaultVersion(
+            files = sortedVersions,
+            prefs = bundle.prefs,
+            progressByFile = progressByFile,
+            sourceOrder = sourceOrder,
+            unavailableSourceIds = unavailableSourceIds,
+        ) ?: sortedVersions.first()
     }
     val selectedProgress = progressByFile[selectedFile.sourceId to selectedFile.itemId]
 
@@ -208,15 +258,23 @@ private fun LibraryMovieDetailHost(
     var showVersionsSheet by remember { mutableStateOf(false) }
     var show3dSheet by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
+    val hasOpenSheet = showVersionsSheet || show3dSheet || showMoreSheet
+    LaunchedEffect(hasOpenSheet) { onModalOpenChanged(hasOpenSheet) }
 
     val videoKey = remember(selectedFile.sourceId, selectedFile.itemId) {
         PaletteStore.videoKey(selectedFile.sourceId, selectedFile.itemId, null)
     }
     var videoOverrides by remember(videoKey) { mutableStateOf(VideoPaletteOverrides()) }
+    var globalDefaultStrength by remember { mutableStateOf(DepthStrength.STANDARD) }
     LaunchedEffect(videoKey) {
-        videoOverrides = withContext(Dispatchers.IO) {
-            PaletteStore.readVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey)
+        val (loadedOverrides, globalStrength) = withContext(Dispatchers.IO) {
+            val isGen1 = PreferenceConfiguration.isXr2Gen1Headset()
+            val ov = PaletteStore.readVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey)
+            val gl = PaletteStore.readGlobal(PaletteStore.defaultGlobalStore(context), isGen1)
+            ov to gl.defaultStrength
         }
+        videoOverrides = loadedOverrides
+        globalDefaultStrength = globalStrength
     }
 
     fun launchFile(file: LibraryFileEntity, startMs: Long, forceProbe: Boolean = false) {
@@ -229,6 +287,7 @@ private fun LibraryMovieDetailHost(
             itemId = file.itemId,
             fallbackTitle = title.title,
             startMs = startMs,
+            parentId = null,
             forceProbe = forceProbe,
             onError = {
                 val fallback = LibraryVersionSelector.pickFallbackVersion(
@@ -249,53 +308,57 @@ private fun LibraryMovieDetailHost(
         )
     }
 
-    LibraryMovieDetailBody(
-        title = title,
-        files = sortedVersions,
-        selectedFile = selectedFile,
-        selectedProgress = selectedProgress,
-        effectiveResumeMs = effectiveResumeMs,
-        people = bundle.people,
-        isFavorited = bundle.prefs?.favoriteAt != null,
-        startingPlay = startingPlay,
-        playError = playError,
-        actionNotice = actionNotice,
-        videoOverrides = videoOverrides,
-        sourceNameFor = sourceNameFor,
-        tmdbClient = tmdbClient,
-        onPlayPrimary = { launchFile(selectedFile, effectiveResumeMs) },
-        onPlayRestart = {
-            carriedResume = null
-            launchFile(selectedFile, 0L)
-        },
-        onToggleFavorite = {
-            val next = bundle.prefs?.favoriteAt == null
-            onSaveFavorite(next)
-            actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
-        },
-        onOpenMore = { showMoreSheet = true },
-        onOpen3d = { show3dSheet = true },
-        onOpenVersions = { if (sortedVersions.size > 1) showVersionsSheet = true },
-        onRetryPlayError = { err -> launchFile(err.failedFile, err.resumeMs, forceProbe = true) },
-        onSwitchFallbackVersion = { err ->
-            val alt = err.fallbackFile ?: return@LibraryMovieDetailBody
-            val altProg = progressByFile[alt.sourceId to alt.itemId]
-            val switchPos = LibraryVersionSelector.computeSwitchResumePositionMs(
-                fromFile = err.failedFile,
-                fromProgress = progressByFile[err.failedFile.sourceId to err.failedFile.itemId],
-                toFile = alt,
-                toProgress = altProg,
-            )
-            scope.launch {
-                model.setPreferredMovieFile(title.titleKey, alt.sourceId, alt.itemId)
-            }
-            carriedResume = if (switchPos > 0L) (alt.sourceId to alt.itemId) to switchPos else null
-            launchFile(alt, switchPos)
-        },
-    )
+    Box(Modifier.fillMaxSize().focusProperties { canFocus = !hasOpenSheet }) {
+        LibraryMovieDetailBody(
+            title = title,
+            files = sortedVersions,
+            selectedFile = selectedFile,
+            selectedProgress = selectedProgress,
+            effectiveResumeMs = effectiveResumeMs,
+            people = bundle.people,
+            isFavorited = bundle.prefs?.favoriteAt != null,
+            startingPlay = startingPlay,
+            playError = playError,
+            actionNotice = actionNotice,
+            videoOverrides = videoOverrides,
+            globalDefaultStrength = globalDefaultStrength,
+            sourceNameFor = sourceNameFor,
+            tmdbClient = tmdbClient,
+            onPlayPrimary = { launchFile(selectedFile, effectiveResumeMs) },
+            onPlayRestart = {
+                carriedResume = null
+                launchFile(selectedFile, 0L)
+            },
+            onToggleFavorite = {
+                val next = bundle.prefs?.favoriteAt == null
+                onSaveFavorite(next)
+                actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
+            },
+            onOpenMore = { showMoreSheet = true },
+            onOpen3d = { show3dSheet = true },
+            onOpenVersions = { if (sortedVersions.size > 1) showVersionsSheet = true },
+            onRetryPlayError = { err -> launchFile(err.failedFile, err.resumeMs, forceProbe = true) },
+            onSwitchFallbackVersion = { err ->
+                val alt = err.fallbackFile ?: return@LibraryMovieDetailBody
+                val altProg = progressByFile[alt.sourceId to alt.itemId]
+                val switchPos = LibraryVersionSelector.computeSwitchResumePositionMs(
+                    fromFile = err.failedFile,
+                    fromProgress = progressByFile[err.failedFile.sourceId to err.failedFile.itemId],
+                    toFile = alt,
+                    toProgress = altProg,
+                )
+                scope.launch {
+                    model.setPreferredMovieFile(title.titleKey, alt.sourceId, alt.itemId)
+                }
+                carriedResume = if (switchPos > 0L) (alt.sourceId to alt.itemId) to switchPos else null
+                launchFile(alt, switchPos)
+            },
+        )
+    }
 
     if (showVersionsSheet) {
         MovieVersionsSheet(
+            movieTitle = title.title,
             versions = sortedVersions,
             currentFile = selectedFile,
             progressByFile = progressByFile,
@@ -326,7 +389,9 @@ private fun LibraryMovieDetailHost(
 
     if (show3dSheet) {
         PerVideo3dSheet(
+            movieTitle = title.title,
             overrides = videoOverrides,
+            globalDefaultStrength = globalDefaultStrength,
             onSave = { updated ->
                 videoOverrides = updated
                 scope.launch(Dispatchers.IO) {
@@ -382,6 +447,7 @@ internal fun LibraryMovieDetailBody(
     playError: LibraryPlayError?,
     actionNotice: String?,
     videoOverrides: VideoPaletteOverrides,
+    globalDefaultStrength: DepthStrength = DepthStrength.STANDARD,
     sourceNameFor: (String) -> String,
     tmdbClient: TmdbClient?,
     onPlayPrimary: () -> Unit,
@@ -513,16 +579,18 @@ internal fun LibraryMovieDetailBody(
                         )
                     }
 
-                    if (isResumable && selectedProgress != null && selectedProgress.durationMs > 0L) {
+                    val progressDurMs = selectedProgress?.durationMs?.takeIf { it > 0L } ?: durationMs
+                    if (isResumable && progressDurMs != null && progressDurMs > 0L) {
+                        val remainingMs = (progressDurMs - effectiveResumeMs).coerceAtLeast(0L)
                         Row(
-                            modifier = Modifier.padding(top = 14.dp),
+                            modifier = Modifier.padding(top = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            val frac = (effectiveResumeMs.toFloat() / selectedProgress.durationMs.toFloat()).coerceIn(0.02f, 1f)
+                            val frac = (effectiveResumeMs.toFloat() / progressDurMs.toFloat()).coerceIn(0.02f, 1f)
                             Box(
                                 Modifier
-                                    .width(240.dp)
+                                    .width(200.dp)
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(3.dp))
                                     .background(Wall.Fill),
@@ -536,10 +604,7 @@ internal fun LibraryMovieDetailBody(
                                 )
                             }
                             Text(
-                                text = stringResource(
-                                    R.string.lib_detail_version_watched_at,
-                                    LibraryFormatting.formatTimestampHms(effectiveResumeMs),
-                                ),
+                                text = stringResource(R.string.lib_detail_remaining_min, minutesLeft(remainingMs)),
                                 style = WallType.Caption,
                                 color = Wall.Text2,
                             )
@@ -560,7 +625,7 @@ internal fun LibraryMovieDetailBody(
                             Box(Modifier.padding(top = 16.dp)) {
                                 Notice(
                                     text = stringResource(R.string.lib_detail_low_confidence),
-                                    icon = WallIcons.Info,
+                                    icon = WallIcons.Alert,
                                     danger = false,
                                 )
                             }
@@ -573,16 +638,18 @@ internal fun LibraryMovieDetailBody(
                     }
                 }
 
-                // Bottom 4 setting blocks matching movie.html (.vbtn row)
+                // Bottom 4 setting blocks matching movie.html (.vbtn row):
+                // 3D & Versions (when >1) are interactive; Subtitle & Audio are non-focusable status readouts
+                // (probed track list deferred post-P4 per docs/specs/09-infuse-home.md P4).
                 Row(
                     modifier = Modifier
-                        .offset(64.dp, 580.dp)
+                        .offset(64.dp, 584.dp)
                         .width(1152.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     MovieSettingBlock(
                         label = stringResource(R.string.lib_detail_block_3d),
-                        value = format3dSummary(videoOverrides),
+                        value = format3dSummary(videoOverrides, globalDefaultStrength),
                         onClick = onOpen3d,
                         modifier = Modifier.weight(1f),
                     )
@@ -656,6 +723,7 @@ private fun LibrarySeriesDetailHost(
     tmdbClient: TmdbClient?,
     model: WallModel,
     nav: WallNav,
+    onModalOpenChanged: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -699,26 +767,41 @@ private fun LibrarySeriesDetailHost(
     var actionNotice by remember(title.titleKey) { mutableStateOf<String?>(null) }
     var showSourceSheet by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
+    val hasOpenSheet = showSourceSheet || showMoreSheet
+    LaunchedEffect(hasOpenSheet) { onModalOpenChanged(hasOpenSheet) }
 
-    fun playEpisode(ep: ResolvedEpisode, startMs: Long, forceProbe: Boolean = false) {
+    fun episodeDisplayTitle(ep: ResolvedEpisode): String =
+        ep.meta?.name?.takeIf { it.isNotBlank() }?.let { "${title.title} · $it" }
+            ?: if (ep.episodeNumber > 0) "${title.title} S${ep.seasonNumber}E${ep.episodeNumber}"
+            else "${title.title} · ${cleanedOtherTitle(ep.file)}"
+
+    fun launchSeriesFile(
+        file: LibraryFileEntity,
+        displayTitle: String,
+        alternates: List<LibraryFileEntity>,
+        startMs: Long,
+        forceProbe: Boolean = false,
+    ) {
         if (startingPlay) return
         startingPlay = true
         playError = null
         actionNotice = null
-        val epTitle = ep.meta?.name?.takeIf { it.isNotBlank() }?.let { "${title.title} · $it" }
-            ?: "${title.title} S${ep.seasonNumber}E${ep.episodeNumber}"
         nav.playLibraryFile(
-            sourceId = ep.file.sourceId,
-            itemId = ep.file.itemId,
-            fallbackTitle = epTitle,
+            sourceId = file.sourceId,
+            itemId = file.itemId,
+            fallbackTitle = displayTitle,
             startMs = startMs,
-            parentId = title.titleKey,
+            // Leave WatchProgress.parentId null for merged-library items so WatchProgress.parentId
+            // stays strictly for plugin series/season IDs; P6 UpNextResolver joins via library_files.
+            parentId = null,
             forceProbe = forceProbe,
             onError = {
-                val alt = ep.alternateFiles.firstOrNull { it.sourceId !in unavailableSourceIds && it.sourceId != ep.file.sourceId }
+                val alt = alternates.firstOrNull {
+                    it.sourceId !in unavailableSourceIds && it.sourceId != file.sourceId
+                }
                 playError = LibraryPlayError(
-                    failedFile = ep.file,
-                    failedSourceName = sourceNameFor(ep.file.sourceId),
+                    failedFile = file,
+                    failedSourceName = sourceNameFor(file.sourceId),
                     fallbackFile = alt,
                     fallbackSourceName = alt?.let { sourceNameFor(it.sourceId) },
                     resumeMs = startMs,
@@ -728,68 +811,87 @@ private fun LibrarySeriesDetailHost(
         )
     }
 
-    LibrarySeriesDetailBody(
-        title = title,
-        files = bundle.files,
-        resolved = resolved,
-        selectedSeasonNumber = selectedSeasonNumber,
-        people = bundle.people,
-        isFavorited = bundle.prefs?.favoriteAt != null,
-        startingPlay = startingPlay,
-        playError = playError,
-        actionNotice = actionNotice,
-        sourceNameFor = sourceNameFor,
-        tmdbClient = tmdbClient,
-        onSelectSeason = { sn ->
-            userPickedSeason = true
-            selectedSeasonNumber = sn
-        },
-        onPlayPrimary = {
-            val target = resolved.primaryTarget ?: return@LibrarySeriesDetailBody
-            playEpisode(target.episode, target.resumePositionMs)
-        },
-        onPlayEpisode = { ep ->
-            val startMs = if (ep.isResumable) ep.progress!!.positionMs else 0L
-            playEpisode(ep, startMs)
-        },
-        onOpenSourceSheet = { if (resolved.hasMultipleSources) showSourceSheet = true },
-        onToggleFavorite = {
-            val next = bundle.prefs?.favoriteAt == null
-            scope.launch { model.setTitleFavorite(title.titleKey, next) }
-            actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
-        },
-        onOpenMore = { showMoreSheet = true },
-        onRetryPlayError = { err ->
-            val targetEp = resolved.seasons
-                .flatMap { it.episodes }
-                .firstOrNull { it.file.sourceId == err.failedFile.sourceId && it.file.itemId == err.failedFile.itemId }
-            if (targetEp != null) {
-                playEpisode(targetEp, err.resumeMs, forceProbe = true)
-            }
-        },
-        onSwitchFallbackSource = { err ->
-            val alt = err.fallbackFile ?: return@LibrarySeriesDetailBody
-            scope.launch {
-                model.setPreferredSeriesSource(title.titleKey, alt.sourceId)
-            }
-            val startMs = LibraryVersionSelector.computeSwitchResumePositionMs(
-                fromFile = err.failedFile,
-                fromProgress = progressByFile[err.failedFile.sourceId to err.failedFile.itemId],
-                toFile = alt,
-                toProgress = progressByFile[alt.sourceId to alt.itemId],
-            )
-            startingPlay = true
-            playError = null
-            nav.playLibraryFile(
-                sourceId = alt.sourceId,
-                itemId = alt.itemId,
-                fallbackTitle = title.title,
-                startMs = startMs,
-                parentId = title.titleKey,
-                onComplete = { startingPlay = false },
-            )
-        },
-    )
+    fun playEpisode(ep: ResolvedEpisode, startMs: Long, forceProbe: Boolean = false) {
+        launchSeriesFile(
+            file = ep.file,
+            displayTitle = episodeDisplayTitle(ep),
+            alternates = ep.alternateFiles,
+            startMs = startMs,
+            forceProbe = forceProbe,
+        )
+    }
+
+    Box(Modifier.fillMaxSize().focusProperties { canFocus = !hasOpenSheet }) {
+        LibrarySeriesDetailBody(
+            title = title,
+            files = bundle.files,
+            resolved = resolved,
+            selectedSeasonNumber = selectedSeasonNumber,
+            people = bundle.people,
+            isFavorited = bundle.prefs?.favoriteAt != null,
+            startingPlay = startingPlay,
+            playError = playError,
+            actionNotice = actionNotice,
+            sourceNameFor = sourceNameFor,
+            tmdbClient = tmdbClient,
+            onSelectSeason = { sn ->
+                userPickedSeason = true
+                selectedSeasonNumber = sn
+            },
+            onPlayPrimary = {
+                val target = resolved.primaryTarget ?: return@LibrarySeriesDetailBody
+                playEpisode(target.episode, target.resumePositionMs)
+            },
+            onPlayEpisode = { ep ->
+                val startMs = if (ep.isResumable) ep.progress!!.positionMs else 0L
+                playEpisode(ep, startMs)
+            },
+            onOpenSourceSheet = { if (resolved.hasMultipleSources) showSourceSheet = true },
+            onToggleFavorite = {
+                val next = bundle.prefs?.favoriteAt == null
+                scope.launch { model.setTitleFavorite(title.titleKey, next) }
+                actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
+            },
+            onOpenMore = { showMoreSheet = true },
+            onRetryPlayError = { err ->
+                val targetEp = resolved.seasons
+                    .flatMap { it.episodes }
+                    .firstOrNull { it.file.sourceId == err.failedFile.sourceId && it.file.itemId == err.failedFile.itemId }
+                if (targetEp != null) {
+                    playEpisode(targetEp, err.resumeMs, forceProbe = true)
+                }
+            },
+            onSwitchFallbackSource = { err ->
+                val alt = err.fallbackFile ?: return@LibrarySeriesDetailBody
+                val owningEp = resolved.seasons
+                    .flatMap { it.episodes }
+                    .firstOrNull { ep ->
+                        (ep.file.sourceId == err.failedFile.sourceId && ep.file.itemId == err.failedFile.itemId) ||
+                            ep.alternateFiles.any { it.sourceId == alt.sourceId && it.itemId == alt.itemId }
+                    }
+                val epTitle = owningEp?.let(::episodeDisplayTitle) ?: title.title
+                val remainingAlternates = owningEp?.alternateFiles?.filter {
+                    it.sourceId != alt.sourceId && it.sourceId != err.failedFile.sourceId
+                }.orEmpty()
+                scope.launch {
+                    model.setPreferredSeriesSource(title.titleKey, alt.sourceId)
+                }
+                val startMs = LibraryVersionSelector.computeSwitchResumePositionMs(
+                    fromFile = err.failedFile,
+                    fromProgress = progressByFile[err.failedFile.sourceId to err.failedFile.itemId],
+                    toFile = alt,
+                    toProgress = progressByFile[alt.sourceId to alt.itemId],
+                )
+                launchSeriesFile(
+                    file = alt,
+                    displayTitle = epTitle,
+                    alternates = remainingAlternates,
+                    startMs = startMs,
+                    forceProbe = false,
+                )
+            },
+        )
+    }
 
     if (showSourceSheet) {
         SeriesSourceSheet(
@@ -820,7 +922,7 @@ private fun LibrarySeriesDetailHost(
                 val ep = targetEp ?: return@TitleMoreSheet
                 scope.launch {
                     if (markWatched) {
-                        model.markLibraryFileWatched(ep.file, title.title, ep.meta?.runtimeMin, parentId = title.titleKey)
+                        model.markLibraryFileWatched(ep.file, episodeDisplayTitle(ep), ep.meta?.runtimeMin, parentId = null)
                         actionNotice = context.getString(R.string.detail_played_marked)
                     } else {
                         model.markLibraryFileUnwatched(ep.file.sourceId, ep.file.itemId)
@@ -840,6 +942,7 @@ private fun LibrarySeriesDetailHost(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun LibrarySeriesDetailBody(
     title: TitleEntity,
@@ -877,6 +980,10 @@ internal fun LibrarySeriesDetailBody(
         displayRating?.let { stringResource(R.string.lib_detail_tmdb_rating, it) },
     ).joinToString(" · ")
 
+    val listState = rememberLazyListState()
+    val isSeasonHeaderPinned by remember(listState) {
+        derivedStateOf { listState.firstVisibleItemIndex >= 1 }
+    }
     val episodeRowState = rememberLazyListState()
     val scrolledSeasons = remember(title.titleKey) { HashSet<Int>() }
     LaunchedEffect(activeSeason?.seasonNumber, activeSeason?.episodes?.size) {
@@ -888,11 +995,12 @@ internal fun LibrarySeriesDetailBody(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(bottom = 72.dp),
     ) {
-        item("series-header") {
-            Box(Modifier.fillMaxWidth()) {
-                // 480dp backdrop matching series.html
+        item("series-hero") {
+            Box(Modifier.fillMaxWidth().heightIn(min = 396.dp)) {
+                // Backdrop matching series.html
                 MetaArtBox(
                     locator = title.backdropUrl ?: title.posterUrl,
                     kind = MetaArtKind.BACKDROP,
@@ -902,7 +1010,7 @@ internal fun LibrarySeriesDetailBody(
                     tmdbClient = tmdbClient,
                     isLandscape = true,
                     showGeneratedText = false,
-                    modifier = Modifier.fillMaxWidth().height(480.dp),
+                    modifier = Modifier.fillMaxWidth().height(420.dp),
                 ) {
                     Box(
                         Modifier
@@ -919,182 +1027,194 @@ internal fun LibrarySeriesDetailBody(
                         Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .fillMaxHeight(0.60f)
+                            .fillMaxHeight(0.62f)
                             .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
                     )
                 }
 
-                Column(Modifier.padding(top = 112.dp).fillMaxWidth()) {
-                    Column(Modifier.padding(start = 64.dp, end = 64.dp).width(920.dp)) {
+                Column(Modifier.padding(start = 64.dp, end = 64.dp, top = 112.dp, bottom = 12.dp).width(920.dp)) {
+                    Text(
+                        text = title.title,
+                        style = WallType.Display,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (metaLine.isNotEmpty()) {
                         Text(
-                            text = title.title,
-                            style = WallType.Display,
+                            text = metaLine,
+                            style = WallType.Caption,
+                            color = Wall.Text2,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 12.dp),
                         )
-                        if (metaLine.isNotEmpty()) {
-                            Text(
-                                text = metaLine,
-                                style = WallType.Caption,
-                                color = Wall.Text2,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 12.dp),
-                            )
-                        }
-                        title.overview?.takeIf { it.isNotBlank() }?.let { overview ->
-                            Text(
-                                text = overview,
-                                style = WallType.Body,
-                                color = Color(0xFFC4C6CB),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 12.dp),
-                            )
-                        }
+                    }
+                    title.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                        Text(
+                            text = overview,
+                            style = WallType.Body,
+                            color = Color(0xFFC4C6CB),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                    }
 
-                        Row(
-                            modifier = Modifier.padding(top = 26.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            val target = resolved.primaryTarget
-                            val primaryLabel = when {
-                                startingPlay -> stringResource(R.string.detail_preparing)
-                                target == null -> stringResource(R.string.home_action_play)
-                                target.seasonNumber == 0 && target.action == SeriesTargetAction.RESUME ->
-                                    stringResource(R.string.lib_detail_play_special_resume, target.episode.episodeNumber)
-                                target.seasonNumber == 0 ->
-                                    stringResource(R.string.lib_detail_play_special_start, target.episode.episodeNumber)
-                                target.action == SeriesTargetAction.RESUME ->
-                                    stringResource(
-                                        R.string.lib_detail_play_ep_resume,
-                                        target.seasonNumber,
-                                        target.episode.episodeNumber,
-                                    )
-                                else ->
-                                    stringResource(
-                                        R.string.lib_detail_play_ep_start,
-                                        target.seasonNumber,
-                                        target.episode.episodeNumber,
-                                    )
-                            }
+                    Row(
+                        modifier = Modifier.padding(top = 26.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val target = resolved.primaryTarget
+                        val primaryLabel = when {
+                            startingPlay -> stringResource(R.string.detail_preparing)
+                            target == null -> stringResource(R.string.home_action_play)
+                            target.episode.episodeNumber <= 0 -> stringResource(
+                                if (target.action == SeriesTargetAction.RESUME) R.string.home_action_resume
+                                else R.string.home_action_play,
+                            )
+                            target.seasonNumber == 0 && target.action == SeriesTargetAction.RESUME ->
+                                stringResource(R.string.lib_detail_play_special_resume, target.episode.episodeNumber)
+                            target.seasonNumber == 0 ->
+                                stringResource(R.string.lib_detail_play_special_start, target.episode.episodeNumber)
+                            target.action == SeriesTargetAction.RESUME ->
+                                stringResource(
+                                    R.string.lib_detail_play_ep_resume,
+                                    target.seasonNumber,
+                                    target.episode.episodeNumber,
+                                )
+                            else ->
+                                stringResource(
+                                    R.string.lib_detail_play_ep_start,
+                                    target.seasonNumber,
+                                    target.episode.episodeNumber,
+                                )
+                        }
+                        WallButton(
+                            text = primaryLabel,
+                            onClick = onPlayPrimary,
+                            icon = WallIcons.Play,
+                            kind = ButtonKind.Primary,
+                            enabled = target != null && !startingPlay,
+                        )
+
+                        // Multi-source series button ONLY when series spans > 1 source (`series.html`)
+                        if (resolved.hasMultipleSources && resolved.effectivePreferredSourceId != null) {
                             WallButton(
-                                text = primaryLabel,
-                                onClick = onPlayPrimary,
-                                icon = WallIcons.Play,
-                                kind = ButtonKind.Primary,
-                                enabled = target != null && !startingPlay,
-                            )
-
-                            // Multi-source series button ONLY when series spans > 1 source (`series.html`)
-                            if (resolved.hasMultipleSources && resolved.effectivePreferredSourceId != null) {
-                                WallButton(
-                                    text = stringResource(
-                                        R.string.lib_detail_series_source_btn,
-                                        sourceNameFor(resolved.effectivePreferredSourceId),
-                                    ),
-                                    onClick = onOpenSourceSheet,
-                                    trailing = WallIcons.ChevD,
-                                    kind = ButtonKind.Plain,
-                                )
-                            }
-
-                            LibraryFavoriteButton(
-                                favorited = isFavorited,
-                                onClick = onToggleFavorite,
-                            )
-                            RoundButton(
-                                icon = WallIcons.More,
-                                onClick = onOpenMore,
-                                filled = true,
+                                text = stringResource(
+                                    R.string.lib_detail_series_source_btn,
+                                    sourceNameFor(resolved.effectivePreferredSourceId),
+                                ),
+                                onClick = onOpenSourceSheet,
+                                trailing = WallIcons.ChevD,
+                                kind = ButtonKind.Plain,
                             )
                         }
 
-                        when {
-                            playError != null -> {
-                                PlayErrorInlineBar(
-                                    error = playError,
-                                    isSeries = true,
-                                    onRetry = { onRetryPlayError(playError) },
-                                    onSwitch = { onSwitchFallbackSource(playError) },
-                                    modifier = Modifier.padding(top = 16.dp),
+                        LibraryFavoriteButton(
+                            favorited = isFavorited,
+                            onClick = onToggleFavorite,
+                        )
+                        RoundButton(
+                            icon = WallIcons.More,
+                            onClick = onOpenMore,
+                            filled = true,
+                        )
+                    }
+
+                    when {
+                        playError != null -> {
+                            PlayErrorInlineBar(
+                                error = playError,
+                                isSeries = true,
+                                onRetry = { onRetryPlayError(playError) },
+                                onSwitch = { onSwitchFallbackSource(playError) },
+                                modifier = Modifier.padding(top = 16.dp),
+                            )
+                        }
+                        lowConfidence -> {
+                            Box(Modifier.padding(top = 16.dp)) {
+                                Notice(
+                                    text = stringResource(R.string.lib_detail_low_confidence),
+                                    icon = WallIcons.Alert,
+                                    danger = false,
                                 )
                             }
-                            lowConfidence -> {
-                                Box(Modifier.padding(top = 16.dp)) {
-                                    Notice(
-                                        text = stringResource(R.string.lib_detail_low_confidence),
-                                        icon = WallIcons.Info,
-                                        danger = false,
-                                    )
-                                }
-                            }
-                            actionNotice != null -> {
-                                Box(Modifier.padding(top = 16.dp)) {
-                                    Notice(actionNotice, icon = WallIcons.Check, danger = false)
-                                }
+                        }
+                        actionNotice != null -> {
+                            Box(Modifier.padding(top = 16.dp)) {
+                                Notice(actionNotice, icon = WallIcons.Check, danger = false)
                             }
                         }
                     }
+                }
+            }
+        }
 
-                    // Season tabs + "有 X / Y 集" (`series.html`)
-                    if (resolved.seasons.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = Wall.Margin, end = Wall.Margin, top = 32.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LazyRow(
-                                modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(resolved.seasons, key = { it.seasonNumber }) { season ->
-                                    val label = if (season.seasonNumber == 0) {
-                                        stringResource(R.string.lib_detail_season_specials)
-                                    } else {
-                                        stringResource(R.string.lib_detail_season_tab, season.seasonNumber)
-                                    }
-                                    TabChip(
-                                        label = label,
-                                        selected = season.seasonNumber == activeSeason?.seasonNumber,
-                                    ) { onSelectSeason(season.seasonNumber) }
-                                }
+        // Sticky season tabs bar matching `series.html#info` (clears back button when pinned at top)
+        if (resolved.seasons.isNotEmpty()) {
+            stickyHeader("series-season-tabs") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (isSeasonHeaderPinned) Wall.Bg else Color.Transparent)
+                        .padding(
+                            start = if (isSeasonHeaderPinned) 152.dp else Wall.Margin,
+                            end = Wall.Margin,
+                            top = if (isSeasonHeaderPinned) 32.dp else 8.dp,
+                            bottom = 12.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(resolved.seasons, key = { it.seasonNumber }) { season ->
+                            val label = if (season.seasonNumber == 0) {
+                                stringResource(R.string.lib_detail_season_specials)
+                            } else {
+                                stringResource(R.string.lib_detail_season_tab, season.seasonNumber)
                             }
-                            activeSeason?.let { s ->
-                                val countLabel = if (s.tmdbEpisodeCount != null) {
-                                    stringResource(R.string.lib_detail_season_owned_total, s.ownedCount, s.tmdbEpisodeCount)
-                                } else {
-                                    stringResource(R.string.lib_detail_season_owned_only, s.ownedCount)
-                                }
-                                Text(
-                                    text = countLabel,
-                                    style = WallType.Caption,
-                                    color = Wall.Text2,
-                                    modifier = Modifier.padding(start = 16.dp),
-                                )
-                            }
+                            TabChip(
+                                label = label,
+                                selected = season.seasonNumber == activeSeason?.seasonNumber,
+                            ) { onSelectSeason(season.seasonNumber) }
                         }
                     }
-
-                    // Owned-only horizontal episode strip (`series.html`)
-                    if (activeSeason != null && activeSeason.episodes.isNotEmpty()) {
-                        LazyRow(
-                            modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
-                            state = episodeRowState,
-                            flingBehavior = rememberSnapFlingBehavior(episodeRowState),
-                            contentPadding = PaddingValues(horizontal = Wall.Margin),
-                            horizontalArrangement = Arrangement.spacedBy(24.dp),
-                        ) {
-                            items(activeSeason.episodes, key = { it.stableKey }) { ep ->
-                                LibraryEpisodeCard(
-                                    episode = ep,
-                                    tmdbClient = tmdbClient,
-                                    onClick = { onPlayEpisode(ep) },
-                                )
-                            }
+                    activeSeason?.let { s ->
+                        val countLabel = if (s.tmdbEpisodeCount != null) {
+                            stringResource(R.string.lib_detail_season_owned_total, s.ownedCount, s.tmdbEpisodeCount)
+                        } else {
+                            stringResource(R.string.lib_detail_season_owned_only, s.ownedCount)
                         }
+                        Text(
+                            text = countLabel,
+                            style = WallType.Caption,
+                            color = Wall.Text2,
+                            modifier = Modifier.padding(start = 16.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Owned-only horizontal episode strip (`series.html`)
+        if (activeSeason != null && activeSeason.episodes.isNotEmpty()) {
+            item("series-episodes") {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    state = episodeRowState,
+                    flingBehavior = rememberSnapFlingBehavior(episodeRowState),
+                    contentPadding = PaddingValues(horizontal = Wall.Margin),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                ) {
+                    items(activeSeason.episodes, key = { it.stableKey }) { ep ->
+                        LibraryEpisodeCard(
+                            episode = ep,
+                            tmdbClient = tmdbClient,
+                            onClick = { onPlayEpisode(ep) },
+                        )
                     }
                 }
             }
@@ -1132,13 +1252,17 @@ private fun LibraryEpisodeCard(
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
     val scale by animateFloatAsState(if (hovered) 1.05f else 1f, tween(140, easing = Wall.Ease), label = "ep-scale")
-    val epCode = if (episode.episodeEnd != null && episode.episodeEnd > episode.episodeNumber) {
-        stringResource(R.string.lib_detail_ep_code_range, episode.episodeNumber, episode.episodeEnd)
-    } else {
-        stringResource(R.string.lib_detail_ep_code, episode.episodeNumber)
-    }
     val epName = episode.meta?.name?.takeIf { it.isNotBlank() }
-    val headline = if (epName != null) "$epCode · $epName" else epCode
+    val headline = if (episode.episodeNumber <= 0) {
+        epName ?: cleanedOtherTitle(episode.file)
+    } else {
+        val epCode = if (episode.episodeEnd != null && episode.episodeEnd > episode.episodeNumber) {
+            stringResource(R.string.lib_detail_ep_code_range, episode.episodeNumber, episode.episodeEnd)
+        } else {
+            stringResource(R.string.lib_detail_ep_code, episode.episodeNumber)
+        }
+        if (epName != null) "$epCode · $epName" else epCode
+    }
     val durMs = episode.file.durationMs?.takeIf { it > 0L }
         ?: episode.meta?.runtimeMin?.takeIf { it > 0 }?.let { it * 60_000L }
     val subLine = when {
@@ -1164,9 +1288,9 @@ private fun LibraryEpisodeCard(
         MetaArtBox(
             locator = episode.meta?.stillUrl,
             kind = MetaArtKind.STILL,
-            title = epName ?: epCode,
+            title = headline,
             year = null,
-            seedKey = "${episode.file.titleKey ?: ""}:s${episode.seasonNumber}e${episode.episodeNumber}",
+            seedKey = "${episode.file.titleKey ?: ""}:${episode.stableKey}",
             tmdbClient = tmdbClient,
             isLandscape = true,
             showGeneratedText = false,
@@ -1342,7 +1466,11 @@ private fun MovieSettingBlock(
     val hovered by rememberRayHover(source)
     val interactive = onClick != null
     val bg by animateColorAsState(
-        if (interactive && hovered) Wall.FillHi else Color.White.copy(alpha = 0.08f),
+        when {
+            interactive && hovered -> Wall.FillHi
+            interactive -> Color.White.copy(alpha = 0.08f)
+            else -> Wall.Surface.copy(alpha = 0.72f)
+        },
         tween(120),
         label = "vbtn",
     )
@@ -1351,7 +1479,10 @@ private fun MovieSettingBlock(
             .height(96.dp)
             .clip(RoundedCornerShape(Wall.Radius))
             .background(bg)
-            .then(if (onClick != null) Modifier.ray(source, onClick) else Modifier)
+            .then(
+                if (onClick != null) Modifier.ray(source, onClick)
+                else Modifier.focusProperties { canFocus = false },
+            )
             .padding(horizontal = 22.dp),
         verticalArrangement = Arrangement.Center,
     ) {
@@ -1374,7 +1505,7 @@ private fun MovieSettingBlock(
         Text(
             text = value,
             style = WallType.Label,
-            color = Wall.Text,
+            color = if (interactive) Wall.Text else Wall.Text2,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 2.dp),
@@ -1539,6 +1670,7 @@ private fun InfoKeyValueRow(key: String, value: String) {
 
 @Composable
 internal fun MovieVersionsSheet(
+    movieTitle: String,
     versions: List<LibraryFileEntity>,
     currentFile: LibraryFileEntity,
     progressByFile: Map<Pair<String, String>, WatchProgress>,
@@ -1548,64 +1680,83 @@ internal fun MovieVersionsSheet(
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
-    val currentProg = progressByFile[currentFile.sourceId to currentFile.itemId]
-    val otherReachable = versions.firstOrNull {
-        (it.sourceId != currentFile.sourceId || it.itemId != currentFile.itemId) && it.sourceId !in unavailableSourceIds
-    }
-    val subtitleNote = if (LibraryWatchState.isResumable(currentProg) && otherReachable != null) {
-        val otherProg = progressByFile[otherReachable.sourceId to otherReachable.itemId]
-        val carry = LibraryVersionSelector.areDurationsWithinTwoPercent(currentFile, currentProg, otherReachable, otherProg)
-        stringResource(if (carry) R.string.lib_detail_version_carry_note else R.string.lib_detail_version_no_carry_note)
+    val distinctSourceCount = remember(versions) { versions.map { it.sourceId }.distinct().size }
+    val subtitleText = if (distinctSourceCount > 1) {
+        stringResource(R.string.lib_detail_versions_sub_multi_source, movieTitle, distinctSourceCount)
     } else {
-        null
+        stringResource(R.string.lib_detail_versions_sub_same_source, movieTitle, versions.size)
+    }
+    val currentProg = progressByFile[currentFile.sourceId to currentFile.itemId]
+    val footerNote = if (LibraryWatchState.isResumable(currentProg)) {
+        stringResource(
+            R.string.lib_detail_version_carry_footer_at,
+            LibraryFormatting.formatTimestampHms(currentProg!!.positionMs),
+        )
+    } else {
+        stringResource(R.string.lib_detail_version_carry_footer_generic)
+    }
+    val firstReachableIdx = remember(versions, unavailableSourceIds) {
+        versions.indexOfFirst { it.sourceId !in unavailableSourceIds }
     }
 
     LibraryModalSheet(
         title = stringResource(R.string.lib_detail_versions_title),
-        subtitle = subtitleNote,
-        width = 760.dp,
+        subtitle = subtitleText,
+        width = 800.dp,
         onDismiss = onDismiss,
-    ) {
-        LazyColumn(
-            modifier = Modifier.heightIn(max = 420.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(versions, key = { "${it.sourceId}\u0000${it.itemId}" }) { file ->
-                val isSelected = file.sourceId == currentFile.sourceId && file.itemId == currentFile.itemId
-                val unreachable = file.sourceId in unavailableSourceIds
-                val prog = progressByFile[file.sourceId to file.itemId]
-                val labelParts = listOfNotNull(
-                    sourceNameFor(file.sourceId),
-                    formatFileTechCompact(file).takeIf { it.isNotBlank() },
-                    file.edition?.takeIf { it.isNotBlank() },
-                    file.part?.takeIf { it > 0 }?.let { stringResource(R.string.lib_detail_version_part, it) },
-                )
-                val progressText = when {
-                    unreachable -> stringResource(R.string.lib_detail_version_unavailable)
-                    LibraryWatchState.isResumable(prog) ->
-                        stringResource(R.string.lib_detail_version_watched_at, LibraryFormatting.formatTimestampHms(prog!!.positionMs))
-                    LibraryWatchState.isWatched(prog) -> stringResource(R.string.lib_detail_version_watched_done)
-                    else -> null
+    ) { firstItemFocus ->
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            LazyColumn(
+                modifier = Modifier.heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(versions, key = { _, f -> "${f.sourceId}\u0000${f.itemId}" }) { idx, file ->
+                    val isSelected = file.sourceId == currentFile.sourceId && file.itemId == currentFile.itemId
+                    val unreachable = file.sourceId in unavailableSourceIds
+                    val prog = progressByFile[file.sourceId to file.itemId]
+                    val labelParts = listOfNotNull(
+                        sourceNameFor(file.sourceId),
+                        file.edition?.takeIf { it.isNotBlank() },
+                        file.part?.takeIf { it > 0 }?.let { stringResource(R.string.lib_detail_version_part, it) },
+                    )
+                    val progressText = when {
+                        unreachable -> null
+                        LibraryWatchState.isResumable(prog) ->
+                            stringResource(
+                                R.string.lib_detail_version_watched_at,
+                                LibraryFormatting.formatTimestampHms(prog!!.positionMs),
+                            )
+                        LibraryWatchState.isWatched(prog) -> stringResource(R.string.lib_detail_version_watched_done)
+                        else -> null
+                    }
+                    val subParts = listOfNotNull(
+                        if (unreachable) stringResource(R.string.lib_detail_version_unavailable) else null,
+                        formatFileTechCompact(file).takeIf { it.isNotBlank() },
+                        file.codec?.takeIf { it.isNotBlank() },
+                        LibraryFormatting.fileSizeLabel(file.sizeBytes),
+                        progressText,
+                    )
+                    LibrarySheetCheckRow(
+                        label = labelParts.joinToString(" · "),
+                        sub = subParts.joinToString(" · ").ifEmpty { file.fileName },
+                        lead = when (file.sourceId) {
+                            LocalVideoSource.ID -> WallIcons.Headset
+                            WebDavSource.ID -> WallIcons.Cloud
+                            else -> WallIcons.Server
+                        },
+                        selected = isSelected,
+                        subDanger = unreachable,
+                        enabled = !unreachable,
+                        modifier = if (idx == firstReachableIdx) Modifier.focusRequester(firstItemFocus) else Modifier,
+                        onClick = { onSelect(file) },
+                    )
                 }
-                val subParts = listOfNotNull(
-                    LibraryFormatting.fileSizeLabel(file.sizeBytes),
-                    file.fileName,
-                    progressText,
-                )
-                LibrarySheetCheckRow(
-                    label = labelParts.joinToString(" · "),
-                    sub = subParts.joinToString(" · "),
-                    lead = when (file.sourceId) {
-                        LocalVideoSource.ID -> WallIcons.Headset
-                        WebDavSource.ID -> WallIcons.Cloud
-                        else -> WallIcons.Server
-                    },
-                    selected = isSelected,
-                    subDanger = unreachable,
-                    enabled = !unreachable,
-                    onClick = { onSelect(file) },
-                )
             }
+            Text(
+                text = footerNote,
+                style = WallType.Caption,
+                color = Wall.Text2,
+            )
         }
     }
 }
@@ -1619,17 +1770,18 @@ internal fun SeriesSourceSheet(
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
+    val firstReachableIdx = remember(sources) { sources.indexOfFirst { it.isReachable } }
     LibraryModalSheet(
         title = stringResource(R.string.lib_detail_series_source_title),
         subtitle = stringResource(R.string.lib_detail_series_source_sub),
-        width = 720.dp,
+        width = 760.dp,
         onDismiss = onDismiss,
-    ) {
+    ) { firstItemFocus ->
         LazyColumn(
             modifier = Modifier.heightIn(max = 420.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(sources, key = { it.sourceId }) { item ->
+            itemsIndexed(sources, key = { _, item -> item.sourceId }) { idx, item ->
                 val range = LibraryFormatting.seasonRangeCompact(item.seasonNumbers)?.let { (minS, maxS) ->
                     if (minS == maxS) stringResource(R.string.lib_detail_series_source_range_one, minS)
                     else stringResource(R.string.lib_detail_series_source_range, minS, maxS)
@@ -1651,6 +1803,7 @@ internal fun SeriesSourceSheet(
                     selected = item.sourceId == preferredSourceId,
                     subDanger = !item.isReachable,
                     enabled = item.isReachable,
+                    modifier = if (idx == firstReachableIdx) Modifier.focusRequester(firstItemFocus) else Modifier,
                     onClick = { onSelect(item.sourceId) },
                 )
             }
@@ -1658,20 +1811,19 @@ internal fun SeriesSourceSheet(
     }
 }
 
+/** 3D picker sheet matching `movie.html#picker` word-for-word. */
 @Composable
-private fun PerVideo3dSheet(
+internal fun PerVideo3dSheet(
+    movieTitle: String,
     overrides: VideoPaletteOverrides,
+    globalDefaultStrength: DepthStrength,
     onSave: (VideoPaletteOverrides) -> Unit,
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
-    val formatOptions = listOf(
-        StereoSourceFormat.AUTO to stringResource(R.string.lib_detail_3d_auto),
-        StereoSourceFormat.SBS to stringResource(R.string.lib_detail_3d_sbs),
-        StereoSourceFormat.OU to stringResource(R.string.lib_detail_3d_ou),
-    )
-    val strengthOptions = listOf<Pair<DepthStrength?, String>>(
-        null to stringResource(R.string.lib_detail_3d_follow_global),
+    val selectedFormat = overrides.sourceFormat ?: StereoSourceFormat.AUTO
+    val selectedStrength = overrides.strength ?: globalDefaultStrength
+    val strengthOptions = listOf(
         DepthStrength.OFF to stringResource(R.string.lib_detail_3d_off),
         DepthStrength.SOFT to stringResource(R.string.settings_depth_soft),
         DepthStrength.STANDARD to stringResource(R.string.settings_depth_standard),
@@ -1680,27 +1832,55 @@ private fun PerVideo3dSheet(
 
     LibraryModalSheet(
         title = stringResource(R.string.lib_detail_3d_sheet_title),
-        subtitle = stringResource(R.string.lib_detail_3d_sheet_sub),
-        width = 760.dp,
+        subtitle = stringResource(R.string.lib_detail_3d_sheet_sub, movieTitle),
+        width = 680.dp,
         onDismiss = onDismiss,
-    ) {
+    ) { firstItemFocus ->
         Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(stringResource(R.string.lib_detail_3d_source_label), style = WallType.Caption, color = Wall.Text2)
-                SegmentedControl(
-                    options = formatOptions,
-                    selected = overrides.sourceFormat ?: StereoSourceFormat.AUTO,
-                    onSelect = { fmt ->
-                        onSave(overrides.copy(sourceFormat = if (fmt == StereoSourceFormat.AUTO) null else fmt))
-                    },
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.lib_detail_3d_auto_recommended),
+                    sub = null,
+                    lead = null,
+                    selected = selectedFormat == StereoSourceFormat.AUTO,
+                    subDanger = false,
+                    modifier = Modifier.focusRequester(firstItemFocus),
+                    onClick = { onSave(overrides.copy(sourceFormat = null)) },
+                )
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.lib_detail_3d_sbs_option),
+                    sub = null,
+                    lead = null,
+                    selected = selectedFormat == StereoSourceFormat.SBS,
+                    subDanger = false,
+                    onClick = { onSave(overrides.copy(sourceFormat = StereoSourceFormat.SBS)) },
+                )
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.lib_detail_3d_ou_option),
+                    sub = null,
+                    lead = null,
+                    selected = selectedFormat == StereoSourceFormat.OU,
+                    subDanger = false,
+                    onClick = { onSave(overrides.copy(sourceFormat = StereoSourceFormat.OU)) },
                 )
             }
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(stringResource(R.string.lib_detail_3d_strength_label), style = WallType.Caption, color = Wall.Text2)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.lib_detail_3d_strength_short),
+                    style = WallType.Body.copy(fontWeight = FontWeight.Medium),
+                    color = Wall.Text,
+                )
                 SegmentedControl(
                     options = strengthOptions,
-                    selected = overrides.strength,
-                    onSelect = { str -> onSave(overrides.copy(strength = str)) },
+                    selected = selectedStrength,
+                    onSelect = { str ->
+                        val nextStrength = if (str == globalDefaultStrength && overrides.strength != null) null else str
+                        onSave(overrides.copy(strength = nextStrength))
+                    },
                 )
             }
         }
@@ -1719,7 +1899,7 @@ private fun TitleMoreSheet(
     LibraryModalSheet(
         title = stringResource(R.string.lib_detail_more_title),
         onDismiss = onDismiss,
-    ) {
+    ) { firstItemFocus ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             LibrarySheetCheckRow(
                 label = stringResource(if (isWatched) R.string.lib_detail_mark_unwatched else R.string.lib_detail_mark_watched),
@@ -1727,6 +1907,7 @@ private fun TitleMoreSheet(
                 lead = WallIcons.Check,
                 selected = false,
                 subDanger = false,
+                modifier = Modifier.focusRequester(firstItemFocus),
                 onClick = { onToggleWatched(!isWatched) },
             )
             if (canDismissUpNext) {
@@ -1757,21 +1938,20 @@ private fun formatFileTechCompact(file: LibraryFileEntity): String {
 }
 
 @Composable
-private fun format3dSummary(overrides: VideoPaletteOverrides): String {
-    val fmt = when (overrides.sourceFormat) {
+private fun format3dSummary(overrides: VideoPaletteOverrides, globalDefaultStrength: DepthStrength): String {
+    val modeLabel = when (overrides.sourceFormat) {
         StereoSourceFormat.SBS -> stringResource(R.string.lib_detail_3d_sbs)
         StereoSourceFormat.OU -> stringResource(R.string.lib_detail_3d_ou)
-        StereoSourceFormat.AUTO, null -> null
+        StereoSourceFormat.AUTO, null -> stringResource(R.string.lib_detail_3d_mode_auto_short)
     }
-    val strength = when (overrides.strength) {
+    val effectiveStrength = overrides.strength ?: globalDefaultStrength
+    val strengthLabel = when (effectiveStrength) {
         DepthStrength.OFF -> stringResource(R.string.lib_detail_3d_off)
         DepthStrength.SOFT -> stringResource(R.string.settings_depth_soft)
         DepthStrength.STANDARD -> stringResource(R.string.settings_depth_standard)
         DepthStrength.STRONG -> stringResource(R.string.settings_depth_strong)
-        null -> null
     }
-    val joined = listOfNotNull(fmt, strength).joinToString(" · ")
-    return joined.ifEmpty { stringResource(R.string.lib_detail_3d_auto) }
+    return "$modeLabel · $strengthLabel"
 }
 
 @Composable

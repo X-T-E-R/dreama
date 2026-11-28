@@ -1,11 +1,23 @@
 package com.limelight.local.wall
 
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.sp
 import com.limelight.local.VideoPaletteOverrides
@@ -21,9 +33,20 @@ import com.limelight.local.library.TitleEpisodeEntity
 import com.limelight.local.library.TitleKind
 import com.limelight.local.library.TitlePersonEntity
 import com.limelight.local.library.TitleSeasonEntity
+import com.limelight.local.media.Item
 import com.limelight.local.media.LocalVideoSource
+import com.limelight.local.media.MediaSource
+import com.limelight.local.media.Page
+import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.Shelf
+import com.limelight.local.media.Source
+import com.limelight.local.media.SourceKind
+import com.limelight.local.media.SourceUnavailableException
+import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.stream.DepthStrength
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -114,11 +137,67 @@ class LibraryP4ComposeTest {
         }
 
         composeRule.onNodeWithText("只看哪个播放源").assertIsDisplayed()
+        composeRule.onNodeWithText("在几个源里都有的片子，选哪个源都会出现").assertIsDisplayed()
         composeRule.onNodeWithText("Google Drive").assertIsDisplayed()
         composeRule.onNodeWithText("18 部 · 连不上").assertIsDisplayed()
         // Offline source MUST still be selectable to inspect its indexed titles
         composeRule.onNodeWithText("Google Drive").performClick()
         assertEquals(WebDavSource.ID, selectedSource)
+    }
+
+    @Test
+    fun shelvesReadyToFailed_updatesFilterOptionsWithoutChangingMapSize() {
+        val shelves = mutableStateMapOf<String, Load<List<Shelf>>>(
+            WebDavSource.ID to Load.Ready(emptyList()),
+        )
+        val fakeWebDav = object : MediaSource {
+            override val source = Source(WebDavSource.ID, "Google Drive", SourceKind.WEBDAV, "WebDAV")
+            override suspend fun home(): List<Shelf> = emptyList()
+            override suspend fun browse(categoryId: String, page: Int): Page<Item> = Page(emptyList(), null)
+            override suspend fun detail(itemId: String): Item = error("unused")
+            override suspend fun playback(itemId: String): PlaybackInfo = error("unused")
+        }
+
+        composeRule.setContent {
+            val options by remember {
+                derivedStateOf {
+                    buildSourceFilterOptions(
+                        sources = listOf(fakeWebDav),
+                        countsBySource = mapOf(WebDavSource.ID to 18),
+                        isUnavailable = { shelves[it] is Load.Failed },
+                        displayNameFor = { "Google Drive" },
+                    )
+                }
+            }
+            DesignCanvas {
+                LibrarySourceFilterSheet(
+                    options = options,
+                    selectedSourceId = null,
+                    isOtherTab = false,
+                    totalAllCount = 22,
+                    onSelect = {},
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("18 部").assertIsDisplayed()
+        // Flip Ready -> Failed WITHOUT changing shelves.size (still 1)
+        composeRule.runOnIdle {
+            shelves[WebDavSource.ID] = Load.Failed(SourceUnavailableException("offline"))
+        }
+        composeRule.onNodeWithText("18 部 · 连不上").assertIsDisplayed()
+        composeRule.onAllNodesWithText("18 部").assertCountEquals(0)
+    }
+
+    @Test
+    fun detailLoadingSkeleton_rendersPlaceholdersWithoutNotFoundNotice() {
+        composeRule.setContent {
+            DesignCanvas {
+                LibraryDetailLoadingSkeleton()
+            }
+        }
+        composeRule.onAllNodesWithText("没有找到这部作品").assertCountEquals(0)
     }
 
     @Test
@@ -187,6 +266,11 @@ class LibraryP4ComposeTest {
         composeRule.onNodeWithText("重试").assertIsDisplayed().performClick()
         assertTrue(retriedError)
         composeRule.onNodeWithText("版本 · 2 个").assertIsDisplayed()
+        // Subtitle & Audio blocks are non-focusable informational readouts (no OnClick semantics)
+        val subNode = composeRule.onNodeWithText("字幕").fetchSemanticsNode()
+        val audioNode = composeRule.onNodeWithText("音轨").fetchSemanticsNode()
+        assertFalse("Subtitle readout must not expose OnClick", SemanticsActions.OnClick in subNode.config)
+        assertFalse("Audio readout must not expose OnClick", SemanticsActions.OnClick in audioNode.config)
     }
 
     @Test
@@ -313,21 +397,28 @@ class LibraryP4ComposeTest {
         }
 
         composeRule.onNodeWithText("单源剧集").assertIsDisplayed()
+        composeRule.onNodeWithText("有 1 集").assertIsDisplayed()
         composeRule.onNodeWithText("来源 · 本机").assertDoesNotExist()
     }
 
     @Test
-    fun movieVersionsSheet_disablesOfflineVersionAndAllowsReachableSelection() {
+    fun movieVersionsSheet_and3dSheet_matchMockupCopyAndDisableOfflineVersion() {
         val webdav4k = movieFile(WebDavSource.ID, "/Movies/Dune.4K.mkv", height = 2160, confidence = 0.95f)
         val local1080 = movieFile(LocalVideoSource.ID, "v:1", height = 1080, confidence = 0.95f)
         var selectedItemId: String? = null
+        val progress = mapOf(
+            (LocalVideoSource.ID to "v:1") to WatchProgress(
+                LocalVideoSource.ID, "v:1", "沙丘", positionMs = 4_440_000L, durationMs = 9_300_000L, updatedAt = 100L,
+            ),
+        )
 
         composeRule.setContent {
             DesignCanvas {
                 MovieVersionsSheet(
-                    versions = listOf(webdav4k, local1080),
+                    movieTitle = "沙丘",
+                    versions = listOf(local1080, webdav4k),
                     currentFile = local1080,
-                    progressByFile = emptyMap(),
+                    progressByFile = progress,
                     unavailableSourceIds = setOf(WebDavSource.ID),
                     sourceNameFor = { if (it == LocalVideoSource.ID) "本机" else "Google Drive" },
                     onSelect = { selectedItemId = it.itemId },
@@ -336,10 +427,92 @@ class LibraryP4ComposeTest {
             }
         }
 
-        composeRule.onNodeWithText("选择播放版本").assertIsDisplayed()
-        composeRule.onNodeWithText("Google Drive · 4K HDR10").assertIsDisplayed()
-        composeRule.onNodeWithText("本机 · 1080p HDR10").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("版本").assertIsDisplayed()
+        composeRule.onNodeWithText("《沙丘》在 2 个播放源里有。选的版本记在这部片子上").assertIsDisplayed()
+        composeRule.onNodeWithText("两个版本时长相差不到 2% 时，换过去也从 1:14:00 接着看。").assertIsDisplayed()
+        composeRule.onNodeWithText("Google Drive").assertIsDisplayed()
+        composeRule.onNodeWithText("本机").assertIsDisplayed().performClick()
         assertEquals("v:1", selectedItemId)
+    }
+
+    @Test
+    fun perVideo3dSheet_matchesMockupCopy() {
+        var saved = VideoPaletteOverrides()
+        composeRule.setContent {
+            DesignCanvas {
+                PerVideo3dSheet(
+                    movieTitle = "雾港",
+                    overrides = saved,
+                    globalDefaultStrength = DepthStrength.STANDARD,
+                    onSave = { saved = it },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("3D").assertIsDisplayed()
+        composeRule.onNodeWithText("只对《雾港》生效。默认值在 设置 › 播放与 3D").assertIsDisplayed()
+        composeRule.onNodeWithText("自动转换（推荐）").assertIsDisplayed()
+        composeRule.onNodeWithText("原片是左右 3D").assertIsDisplayed()
+        composeRule.onNodeWithText("原片是上下 3D").assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").assertIsDisplayed().performClick()
+        assertEquals(DepthStrength.OFF, saved.strength)
+    }
+
+    @Test
+    fun libraryTitlesGrid_loadError_displaysRetryStateInsteadOfEmpty() {
+        var retried = false
+        composeRule.setContent {
+            DesignCanvas {
+                LibraryTitlesGridContent(
+                    items = emptyList(),
+                    loadingInitial = false,
+                    loadError = IllegalStateException("disk error"),
+                    filteredBySource = false,
+                    kind = TitleKind.MOVIE,
+                    tmdbClient = null,
+                    onOpenTitle = {},
+                    onClearFilter = {},
+                    onAddSource = {},
+                    onRetry = { retried = true },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("片库暂时没加载出来").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertIsDisplayed().performClick()
+        assertTrue(retried)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun modalSheet_dpadNavigation_movesFocusAndSelectsRow() {
+        var chosen: String? = "unset"
+        val options = listOf(
+            SourceFilterOption(LocalVideoSource.ID, "本机", WallIcons.Headset, count = 4, unavailable = false),
+            SourceFilterOption(WebDavSource.ID, "Google Drive", WallIcons.Cloud, count = 18, unavailable = false),
+        )
+
+        composeRule.setContent {
+            DesignCanvas {
+                LibrarySourceFilterSheet(
+                    options = options,
+                    selectedSourceId = null,
+                    isOtherTab = false,
+                    totalAllCount = 22,
+                    onSelect = { chosen = it },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        // Initial focus lands inside the sheet on row 0 ("全部播放源"); D-pad Down -> "本机", Enter -> selects "local"
+        composeRule.waitForIdle()
+        composeRule.onRoot().performKeyInput {
+            pressKey(Key.DirectionDown)
+            pressKey(Key.Enter)
+        }
+        assertEquals(LocalVideoSource.ID, chosen)
     }
 
     @Test

@@ -190,8 +190,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     private val _libraryScanProgress = MutableStateFlow<Map<String, ScanProgress>>(emptyMap())
     val libraryScanProgress: StateFlow<Map<String, ScanProgress>> get() = _libraryScanProgress
 
-    private val _lastLibraryTab = MutableStateFlow(LibraryTab.MOVIES)
-    val lastLibraryTab: StateFlow<LibraryTab> get() = _lastLibraryTab
+    private val _lastLibraryTab = MutableStateFlow<LibraryTab?>(cachedLastLibraryTab)
+    val lastLibraryTab: StateFlow<LibraryTab?> get() = _lastLibraryTab
+
+    @Volatile
+    private var lastKnownWebDavName: String? = webdav.value?.source?.name
 
     /** Live per-source scan metadata from Room (`library_sources`). */
     val librarySourcesMeta: StateFlow<Map<String, LibrarySourceEntity>> =
@@ -290,7 +293,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { MetaArtCache.trimDefault(app) }
             val uiPrefs = AndroidPrefsStore.namedPrefs(app, LIBRARY_UI_PREFS)
-            _lastLibraryTab.value = LibraryTab.fromPref(uiPrefs.getString(KEY_LAST_LIBRARY_TAB, null))
+            val restoredTab = LibraryTab.fromPref(uiPrefs.getString(KEY_LAST_LIBRARY_TAB, null))
+            cachedLastLibraryTab = restoredTab
+            if (_lastLibraryTab.value == null) {
+                _lastLibraryTab.value = restoredTab
+            }
             _tmdbClient.value = TmdbClient.get(app)
             val scanner = LibraryScanner.get(app)
             scanner.progress.collect { _libraryScanProgress.value = it }
@@ -313,7 +320,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     fun reloadSavedWebDav() {
         val loaded = WebDav.load(getApplication())
-        webdav.value = loaded?.let(::WebDavSource)
+        val nextSource = loaded?.let(::WebDavSource)
+        if (nextSource != null) {
+            lastKnownWebDavName = nextSource.source.name
+        }
+        webdav.value = nextSource
         if (loaded != null) {
             discovered.value = null
             refresh(WebDavSource.ID)
@@ -469,6 +480,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setLastLibraryTab(tab: LibraryTab) {
+        cachedLastLibraryTab = tab
         _lastLibraryTab.value = tab
         viewModelScope.launch(Dispatchers.IO) {
             AndroidPrefsStore.namedPrefs(getApplication(), LIBRARY_UI_PREFS)
@@ -579,33 +591,29 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun setTitleFavorite(titleKey: String, favorite: Boolean) {
         withContext(Dispatchers.IO) {
-            val dao = WallDatabase.get(getApplication()).titlePrefs()
-            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
-            dao.upsert(prev.copy(favoriteAt = if (favorite) System.currentTimeMillis() else null))
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setFavorite(titleKey, if (favorite) System.currentTimeMillis() else null)
         }
     }
 
     suspend fun setPreferredMovieFile(titleKey: String, sourceId: String, itemId: String) {
         withContext(Dispatchers.IO) {
-            val dao = WallDatabase.get(getApplication()).titlePrefs()
-            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
-            dao.upsert(prev.copy(preferredFile = FileKeyCodec.encode(sourceId, itemId)))
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setPreferredFile(titleKey, FileKeyCodec.encode(sourceId, itemId))
         }
     }
 
     suspend fun setPreferredSeriesSource(titleKey: String, sourceId: String) {
         withContext(Dispatchers.IO) {
-            val dao = WallDatabase.get(getApplication()).titlePrefs()
-            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
-            dao.upsert(prev.copy(preferredSourceId = sourceId))
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setPreferredSourceId(titleKey, sourceId)
         }
     }
 
     suspend fun dismissTitleFromUpNext(titleKey: String) {
         withContext(Dispatchers.IO) {
-            val dao = WallDatabase.get(getApplication()).titlePrefs()
-            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
-            dao.upsert(prev.copy(upNextDismissedAt = System.currentTimeMillis()))
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setUpNextDismissedAt(titleKey, System.currentTimeMillis())
         }
     }
 
@@ -661,7 +669,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         return when (sourceId) {
             LocalVideoSource.ID -> app.getString(R.string.source_local_name)
-            WebDavSource.ID -> "WebDAV"
+            WebDavSource.ID -> lastKnownWebDavName ?: app.getString(R.string.source_webdav_fallback_name)
             else -> sourceId
         }
     }
@@ -669,6 +677,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val LIBRARY_UI_PREFS = "depth3d_library_ui"
         private const val KEY_LAST_LIBRARY_TAB = "last_library_tab"
+
+        @Volatile
+        private var cachedLastLibraryTab: LibraryTab? = null
     }
 
     /**
@@ -681,7 +692,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             WebDav.list(server, "/")
             WebDav.save(getApplication(), server)
         }
-        webdav.value = WebDavSource(server)
+        val ws = WebDavSource(server)
+        lastKnownWebDavName = ws.source.name
+        webdav.value = ws
         discovered.value = null
         refresh(WebDavSource.ID)
         libraryMutationQueue.enqueue {

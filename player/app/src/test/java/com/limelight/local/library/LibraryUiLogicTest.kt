@@ -2,18 +2,25 @@ package com.limelight.local.library
 
 import android.app.Application
 import androidx.room.Room
+import com.limelight.local.WebDav
 import com.limelight.local.media.LocalVideoSource
+import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.wall.resolveLibraryPlaybackInfo
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -99,10 +106,24 @@ class LibraryUiLogicTest {
         assertFalse(LibraryWatchState.isResumable(nearEnd))
         assertTrue(LibraryWatchState.isWatched(nearEnd))
 
-        // Short clip (< 60s): 95% is watched, 10% is not watched
-        val shortDone = WatchProgress("local", "v:2", "Clip", positionMs = 19_000L, durationMs = 20_000L, updatedAt = 4L)
-        val shortEarly = WatchProgress("local", "v:2", "Clip", positionMs = 2_000L, durationMs = 20_000L, updatedAt = 5L)
-        assertTrue(LibraryWatchState.isWatched(shortDone))
+        // Exact spec boundary: remaining == max(60s, 5%) is STILL resumable (not watched); < max(60s, 5%) is watched
+        val exact5Pct = WatchProgress("local", "v:1", "Film", positionMs = 6_840_000L, durationMs = 7_200_000L, updatedAt = 4L)
+        assertTrue(LibraryWatchState.isResumable(exact5Pct))
+        assertFalse(LibraryWatchState.isWatched(exact5Pct))
+
+        val below5Pct = WatchProgress("local", "v:1", "Film", positionMs = 6_840_001L, durationMs = 7_200_000L, updatedAt = 5L)
+        assertFalse(LibraryWatchState.isResumable(below5Pct))
+        assertTrue(LibraryWatchState.isWatched(below5Pct))
+
+        // Must watch >= 30s to count as watched unless positionMs >= durationMs (100% / marked watched)
+        val under30sOf50s = WatchProgress("local", "v:2", "Clip", positionMs = 29_999L, durationMs = 50_000L, updatedAt = 6L)
+        val at30sOf50s = WatchProgress("local", "v:2", "Clip", positionMs = 30_000L, durationMs = 50_000L, updatedAt = 7L)
+        assertFalse(LibraryWatchState.isWatched(under30sOf50s))
+        assertTrue(LibraryWatchState.isWatched(at30sOf50s))
+
+        val shortMarkedWatched = WatchProgress("local", "v:3", "Short", positionMs = 20_000L, durationMs = 20_000L, updatedAt = 8L)
+        val shortEarly = WatchProgress("local", "v:3", "Short", positionMs = 2_000L, durationMs = 20_000L, updatedAt = 9L)
+        assertTrue(LibraryWatchState.isWatched(shortMarkedWatched))
         assertFalse(LibraryWatchState.isWatched(shortEarly))
     }
 
@@ -426,12 +447,27 @@ class LibraryUiLogicTest {
         assertEquals(0, fileDao.observeOtherVideoCount(WebDavSource.ID).first())
         assertEquals("v:99", fileDao.queryOtherVideosPageByRecent(null, 10, 0).single().itemId)
 
-        // updatePlaybackFacts writes real duration & height over filename guesses
-        fileDao.updatePlaybackFacts(LocalVideoSource.ID, "v:1", durationMs = 9_312_000L, height = 2160)
+        // updatePlaybackFacts writes real duration & height over filename guesses and skips no-op updates
+        val changedRows = fileDao.updatePlaybackFacts(LocalVideoSource.ID, "v:1", durationMs = 9_312_000L, height = 2160)
+        assertEquals(1, changedRows)
+        val noOpRows = fileDao.updatePlaybackFacts(LocalVideoSource.ID, "v:1", durationMs = 9_312_000L, height = 2160)
+        assertEquals("Unchanged playback facts must not trigger a redundant UPDATE", 0, noOpRows)
         val updated = fileDao.get(LocalVideoSource.ID, "v:1")!!
         assertEquals(9_312_000L, updated.durationMs)
         assertEquals(2160, updated.height)
         assertEquals("tmdb:movie:1", fileDao.getTitleKey(LocalVideoSource.ID, "v:1"))
+
+        // Transactional TitlePrefsDao mutations preserve sibling preference columns
+        val prefsDao = db.titlePrefs()
+        prefsDao.setFavorite("tmdb:movie:1", 1000L)
+        prefsDao.setPreferredFile("tmdb:movie:1", FileKeyCodec.encode(WebDavSource.ID, "/B.mkv"))
+        prefsDao.setPreferredSourceId("tmdb:movie:1", WebDavSource.ID)
+        prefsDao.setUpNextDismissedAt("tmdb:movie:1", 2000L)
+        val savedPrefs = prefsDao.get("tmdb:movie:1")!!
+        assertEquals(1000L, savedPrefs.favoriteAt)
+        assertEquals(FileKeyCodec.encode(WebDavSource.ID, "/B.mkv"), savedPrefs.preferredFile)
+        assertEquals(WebDavSource.ID, savedPrefs.preferredSourceId)
+        assertEquals(2000L, savedPrefs.upNextDismissedAt)
 
         // observeForTitle returns only progress for files belonging to that titleKey
         progressDao.upsert(WatchProgress(LocalVideoSource.ID, "v:1", "B Film", 120_000L, 9_312_000L, 1000L))
@@ -481,6 +517,226 @@ class LibraryUiLogicTest {
             if (page.size < pageSize) break
         }
         assertEquals(total, seen.size)
+    }
+
+    @Test
+    fun offlinePreferredSource_switchesToOnlineCopy_andFallsBackOnlyWhenAllOffline() {
+        val webdav4k = sampleMovieFile(WebDavSource.ID, "/Dune.4K.mkv", height = 2160)
+        val local1080 = sampleMovieFile(LocalVideoSource.ID, "v:1", height = 1080)
+        val moviePrefs = TitlePrefsEntity(
+            titleKey = "tmdb:movie:438631",
+            preferredFile = FileKeyCodec.encode(WebDavSource.ID, webdav4k.itemId),
+        )
+        val order = listOf(WebDavSource.ID, LocalVideoSource.ID)
+
+        // Preferred WebDAV offline -> automatically switches to reachable Local copy, sorts reachable first
+        val sorted = LibraryVersionSelector.sortVersions(listOf(webdav4k, local1080), order, setOf(WebDavSource.ID))
+        assertEquals(local1080, sorted.first())
+        assertEquals(
+            local1080,
+            LibraryVersionSelector.pickDefaultVersion(
+                listOf(webdav4k, local1080), moviePrefs, emptyMap(), order, setOf(WebDavSource.ID),
+            ),
+        )
+        // Both offline -> keeps preferred version so UI shows preferred and surfaces inline error on play
+        assertEquals(
+            webdav4k,
+            LibraryVersionSelector.pickDefaultVersion(
+                listOf(webdav4k, local1080), moviePrefs, emptyMap(), order, setOf(WebDavSource.ID, LocalVideoSource.ID),
+            ),
+        )
+
+        // Series: preferred WebDAV offline -> switches effectivePreferredSourceId & episode file to online Local
+        val epWebDav = sampleEpFile(WebDavSource.ID, "/Show/S01E01.4K.mkv", season = 1, episode = 1, height = 2160)
+        val epLocal = sampleEpFile(LocalVideoSource.ID, "v:101", season = 1, episode = 1, height = 1080)
+        val seriesPrefs = TitlePrefsEntity(titleKey = "tmdb:tv:100", preferredSourceId = WebDavSource.ID)
+        val onlineFallback = LibrarySeriesResolver.resolve(
+            files = listOf(epWebDav, epLocal),
+            seasonsMeta = emptyList(),
+            episodesMeta = emptyList(),
+            prefs = seriesPrefs,
+            progressByFile = emptyMap(),
+            sourceOrder = order,
+            unavailableSourceIds = setOf(WebDavSource.ID),
+        )
+        assertEquals(LocalVideoSource.ID, onlineFallback.effectivePreferredSourceId)
+        assertEquals(LocalVideoSource.ID, onlineFallback.season(1)!!.episodes.single().file.sourceId)
+
+        // All series sources offline -> keeps preferred source
+        val allOffline = LibrarySeriesResolver.resolve(
+            files = listOf(epWebDav, epLocal),
+            seasonsMeta = emptyList(),
+            episodesMeta = emptyList(),
+            prefs = seriesPrefs,
+            progressByFile = emptyMap(),
+            sourceOrder = order,
+            unavailableSourceIds = setOf(WebDavSource.ID, LocalVideoSource.ID),
+        )
+        assertEquals(WebDavSource.ID, allOffline.effectivePreferredSourceId)
+        assertEquals(WebDavSource.ID, allOffline.season(1)!!.episodes.single().file.sourceId)
+    }
+
+    @Test
+    fun seriesResolver_unnumberedFiles_occupyDistinctSlotsSortedByFileName() {
+        val ep1 = sampleEpFile(LocalVideoSource.ID, "v:1", season = 1, episode = 1)
+        val unnumB = sampleEpFile(LocalVideoSource.ID, "v:2", season = 1, episode = 0).copy(
+            episode = null,
+            fileName = "Extra_B.mkv",
+            parsedTitle = "Extra B",
+        )
+        val unnumA = sampleEpFile(LocalVideoSource.ID, "v:3", season = 1, episode = 0).copy(
+            episode = null,
+            fileName = "Extra_A.mkv",
+            parsedTitle = "Extra A",
+        )
+        val resolved = LibrarySeriesResolver.resolve(
+            files = listOf(unnumB, ep1, unnumA),
+            seasonsMeta = emptyList(),
+            episodesMeta = emptyList(),
+            prefs = null,
+            progressByFile = emptyMap(),
+            sourceOrder = listOf(LocalVideoSource.ID),
+        )
+        val eps = resolved.season(1)!!.episodes
+        assertEquals(3, eps.size)
+        assertEquals("v:1", eps[0].file.itemId)
+        assertEquals("v:3", eps[1].file.itemId)
+        assertEquals("v:2", eps[2].file.itemId)
+        assertEquals(3, eps.map { it.stableKey }.distinct().size)
+    }
+
+    @Test
+    fun webDavProbe_hangingServerFailsFastWithSourceUnavailable_notSilentCancellation() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val src = WebDavSource(WebDav.Server(base, "u", "p", "Test NAS"))
+            val startMs = System.currentTimeMillis()
+            try {
+                resolveLibraryPlaybackInfo(
+                    src = src,
+                    itemId = "/Movies/Dune.mkv",
+                    fallbackTitle = "Dune",
+                    startMs = 0L,
+                    shouldProbeWebDav = true,
+                    probeTimeoutMs = 400L,
+                )
+                fail("Expected SourceUnavailableException on hanging WebDAV probe")
+            } catch (e: SourceUnavailableException) {
+                val elapsedMs = System.currentTimeMillis() - startMs
+                assertTrue("Probe must fail fast (<= 3000 ms), took ${elapsedMs} ms", elapsedMs <= 3_000L)
+            }
+        } finally {
+            runCatching { server.shutdown() }
+        }
+    }
+
+    @Test
+    fun boundedLiveRefresh_20000RowsContinuousWrites_staysBoundedAndRespectsRayHover() = runBlocking {
+        val total = 20_000
+        val chunkSize = 1_000
+        for (start in 1..total step chunkSize) {
+            val end = minOf(total, start + chunkSize - 1)
+            val tChunk = ArrayList<TitleEntity>(end - start + 1)
+            val fChunk = ArrayList<LibraryFileEntity>(end - start + 1)
+            for (i in start..end) {
+                val key = "tmdb:movie:$i"
+                tChunk += TitleEntity(
+                    titleKey = key,
+                    kind = TitleKind.MOVIE.name,
+                    title = "Film $i",
+                    year = 2000 + (i % 25),
+                    rating = 7.5f,
+                    voteCount = 100,
+                    posterUrl = null,
+                    language = "zh-CN",
+                    provider = "tmdb",
+                    fetchedAt = i.toLong(),
+                    addedAt = i.toLong(),
+                    lastAddedAt = i.toLong(),
+                )
+                fChunk += sampleMovieFile(WebDavSource.ID, "/M/f_$i.mkv", titleKey = key)
+            }
+            db.titles().upsertAll(tChunk)
+            db.libraryFiles().upsertAll(fChunk)
+        }
+
+        // Simulate user scrolled deep to index 12,000 (having paginated 12,120 items)
+        val controller = RayBufferedGridController<LibraryTitleCardRow> { it.titleKey }
+        val initialLoaded = db.titles().queryActiveTitlePageByRecent(TitleKind.MOVIE.name, null, 240, 0)
+        controller.reset(initialLoaded)
+
+        // Hover on a row: continuous background writes arrive (new head rows + poster update on existing row)
+        controller.onHoverChanged(true)
+        val targetExistingKey = controller.displayed[5].titleKey
+        var maxRowsQueriedInAnyRefresh = 0
+        for (round in 1..10) {
+            val newId = total + round
+            val newKey = "tmdb:movie:$newId"
+            db.titles().upsert(
+                TitleEntity(
+                    titleKey = newKey,
+                    kind = TitleKind.MOVIE.name,
+                    title = "New Film $round",
+                    year = 2026,
+                    language = "zh-CN",
+                    provider = "tmdb",
+                    fetchedAt = 100_000L + round,
+                    addedAt = 100_000L + round,
+                    lastAddedAt = 100_000L + round,
+                ),
+            )
+            db.libraryFiles().upsert(sampleMovieFile(WebDavSource.ID, "/M/new_$round.mkv", titleKey = newKey))
+            if (round == 3) {
+                val cur = db.titles().get(targetExistingKey)!!
+                db.titles().upsert(cur.copy(posterUrl = "/updated-poster.jpg"))
+            }
+
+            // Compute bounded refresh windows at deep scroll offset 12,000
+            val windows = LibraryGridWindowMerger.computeRefreshWindows(
+                firstVisibleIndex = 12_000,
+                loadedCount = 12_120,
+                includeHead = true,
+            )
+            var rowsThisRefresh = 0
+            var headSlice: List<LibraryTitleCardRow> = emptyList()
+            val visibleSlice = ArrayList<LibraryTitleCardRow>()
+            for (win in windows) {
+                val slice = db.titles().queryActiveTitlePageByRecent(
+                    TitleKind.MOVIE.name,
+                    null,
+                    limit = win.last - win.first + 1,
+                    offset = win.first,
+                )
+                rowsThisRefresh += slice.size
+                if (win.first == 0) headSlice = slice else visibleSlice += slice
+            }
+            maxRowsQueriedInAnyRefresh = maxOf(maxRowsQueriedInAnyRefresh, rowsThisRefresh)
+
+            controller.applyLiveRefresh(headSlice, visibleSlice)
+            // While hovered, card at index 5 must NOT move even though 1..10 new items arrived!
+            assertEquals(targetExistingKey, controller.displayed[5].titleKey)
+            if (round >= 3) {
+                // In-place poster arrival updates immediately without shifting index!
+                assertEquals("/updated-poster.jpg", controller.displayed[5].posterUrl)
+            }
+            assertTrue(controller.hasPendingBuffer())
+        }
+
+        // Strict upper bound: NEVER reloads full 12,120 or 20,000 items during continuous writes
+        assertTrue(
+            "Live refresh must stay strictly bounded (<= 120 rows), saw $maxRowsQueriedInAnyRefresh",
+            maxRowsQueriedInAnyRefresh <= LibraryGridWindowMerger.HEAD_REFRESH_LIMIT + LibraryGridWindowMerger.VISIBLE_WINDOW_SIZE,
+        )
+
+        // Ray leaves -> flushPending prepends all 10 new items strictly at index 0 in one shot
+        controller.onHoverChanged(false)
+        val afterFlush = controller.flushPending()
+        assertFalse(controller.hasPendingBuffer())
+        assertEquals("tmdb:movie:${total + 10}", afterFlush[0].titleKey)
+        assertEquals(targetExistingKey, afterFlush[15].titleKey)
     }
 
     private fun sampleMovieFile(

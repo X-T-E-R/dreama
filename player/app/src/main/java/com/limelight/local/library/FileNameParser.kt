@@ -230,6 +230,12 @@ object FileNameParser {
     )
 
     private val YEAR_4_RE = Regex("""(?<![0-9])((?:19|20)\d{2})(?![0-9pPiIkK])""")
+    // Resolution / stereo / frame-rate tokens indicating a bare `1920` is pixel width, not the year 1920.
+    private val RESOLUTION_CONTEXT_RE = Regex(
+        """(?<![A-Za-z0-9])(?:2D|3D|H?SBS|H?OU|TAB|LR|TB|VR180|VR360|180|360|\d{2,3}fps|width|px)(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val UNDERSCORE_1920_RE = Regex("""(?:_1920(?=$|[^0-9])|(?<=^|[^0-9])1920_)""")
     private val PURE_DIGITS_1_3_RE = Regex("""^(\d{1,3})$""")
     private val PURE_DIGITS_1_4_RE = Regex("""^(\d{1,4})$""")
     private val PRESERVE_PAREN_PART_RE = Regex("""^(?:上|下|中|前篇|后篇|前編|後編)$""")
@@ -529,7 +535,13 @@ object FileNameParser {
             val yearMatches = YEAR_4_RE.findAll(beforeRelease)
                 .mapNotNull { m ->
                     val y = m.groupValues[1].toIntOrNull()
-                    if (y != null && y in 1900..maxYear) m to y else null
+                    if (y == null || y !in 1900..maxYear) {
+                        null
+                    } else if (y == 1920 && isBare1920ResolutionWidth(siteCleanedStem, outsideText, m)) {
+                        null
+                    } else {
+                        m to y
+                    }
                 }
                 .toList()
             if (yearMatches.isNotEmpty()) {
@@ -773,6 +785,26 @@ object FileNameParser {
             s = SITE_NAME_RE.replace(s, " ")
         }
         return s
+    }
+
+    /**
+     * Distinguishes unbracketed `1920` pixel-width suffixes (e.g. `ToS_2D_1920.mp4`, `C_sharp_1920.mp4`)
+     * from genuine 1920 release years (`电影 (1920).mkv` is already handled as `bracketYear`, and
+     * `Movie.1920.1080p.mkv` has dot separators plus a trailing release tag without resolution-width context).
+     */
+    private fun isBare1920ResolutionWidth(
+        rawStem: String,
+        outsideText: String,
+        match: MatchResult,
+    ): Boolean {
+        val trailingOutside = outsideText.substring(match.range.last + 1).trim()
+        // Bare `1920` at the very end of the stem (no release tags after it) -> pixel width, not year 1920
+        if (trailingOutside.isEmpty()) return true
+        // Bare `1920` directly attached to `_` in the original stem (e.g. `ToS_2D_1920_h264`) -> pixel width
+        if (UNDERSCORE_1920_RE.containsMatchIn(rawStem)) return true
+        // Accompanying 2D/3D/SBS/OU/VR/fps resolution/projection context in the same filename
+        if (RESOLUTION_CONTEXT_RE.containsMatchIn(rawStem)) return true
+        return false
     }
 
     /**

@@ -1019,13 +1019,15 @@
 
     <string name="lib_filter_all_sources">全部播放源</string>
     <string name="lib_filter_sheet_title">只看哪个播放源</string>
-    <string name="lib_filter_all_count">共 %1$d 部</string>
-    <string name="lib_filter_all_other_count">共 %1$d 个</string>
-    <string name="lib_filter_source_count">%1$d 部</string>
-    <string name="lib_filter_source_other_count">%1$d 个</string>
-    <string name="lib_filter_source_offline_count">%1$d 部 · 连不上</string>
-    <string name="lib_filter_source_offline_other_count">%1$d 个 · 连不上</string>
+    <string name="lib_filter_sheet_sub">在几个源里都有的片子，选哪个源都会出现</string>
+    <string name="lib_filter_all_count">%1$s 部</string>
+    <string name="lib_filter_all_other_count">%1$s 个</string>
+    <string name="lib_filter_source_count">%1$s 部</string>
+    <string name="lib_filter_source_other_count">%1$s 个</string>
+    <string name="lib_filter_source_offline_count">%1$s 部 · 连不上</string>
+    <string name="lib_filter_source_offline_other_count">%1$s 个 · 连不上</string>
     <string name="lib_source_offline_tag">连不上</string>
+    <string name="source_webdav_fallback_name">WebDAV 共享</string>
 
     <string name="lib_sort_sheet_title">排序方式</string>
     <string name="lib_sort_recent">最近添加</string>
@@ -1033,10 +1035,9 @@
     <string name="lib_sort_year">年份</string>
     <string name="lib_sort_rating">评分</string>
 
-    <string name="lib_count_movies">%1$d 部电影</string>
-    <string name="lib_count_series">%1$d 部剧集</string>
-    <string name="lib_count_other">%1$d 个视频</string>
-    <string name="lib_scanning_progress">正在整理 %1$s · %2$d / %3$d</string>
+    <string name="lib_count_works">%1$s 部</string>
+    <string name="lib_count_other_hint">%1$s 个 · 认不出是哪部电影或剧集的视频，和你标成「不是影视」的</string>
+    <string name="lib_scanning_progress">正在整理 %1$s · %2$s / %3$s</string>
     <string name="lib_scanning_starting">正在整理 %1$s…</string>
     <string name="lib_tmdb_unavailable_banner">连不上 TMDB，新加的 %1$d 部先用文件名显示</string>
     <string name="lib_tmdb_unavailable_banner_generic">连不上 TMDB，片库资料暂时无法在线补充</string>
@@ -1045,10 +1046,12 @@
     <string name="lib_tmdb_open_settings">资料来源设置</string>
     <string name="lib_empty_movies">还没有电影。连上播放源后会自动整理到这里。</string>
     <string name="lib_empty_series">还没有剧集。连上播放源后会自动整理到这里。</string>
-    <string name="lib_empty_other">没有其他视频。家庭录像、短片或暂未归类的视频会出现在这里。</string>
+    <string name="lib_empty_other">没有其他视频。认不出是哪部电影或剧集的视频，和你标成「不是影视」的会出现在这里。</string>
     <string name="lib_empty_filtered">这个播放源里还没有对应内容</string>
     <string name="lib_clear_source_filter">查看全部播放源</string>
-    <string name="lib_offline_indexed_hint">它的 %1$d 部影片还在「电影」和「剧集」里</string>
+    <string name="lib_load_error">片库暂时没加载出来</string>
+    <string name="lib_load_more_error">加载更多失败</string>
+    <string name="lib_offline_indexed_hint">它的 %1$s 部片子还在「电影」「剧集」里，播放时再连。</string>
 
     <string name="lib_detail_not_found">这部影片已经不在片库里了</string>
     <string name="lib_detail_series_kind">剧集</string>
@@ -1073,30 +1076,33 @@
     <string name="lib_detail_block_version">版本</string>
     <string name="lib_detail_block_versions_fmt">版本 · %1$d 个</string>
     <string name="lib_detail_block_source">来源</string>
-    <string name="lib_detail_3d_auto">自动</string>
-    <string name="lib_detail_3d_off">关</string>
+    <string name="lib_detail_3d_auto_recommended">自动转换（推荐）</string>
+    <string name="lib_detail_3d_mode_auto_short">自动转换</string>
+    <string name="lib_detail_3d_off">关闭</string>
+    <string name="lib_detail_3d_sbs_option">原片是左右 3D</string>
+    <string name="lib_detail_3d_ou_option">原片是上下 3D</string>
     <string name="lib_detail_3d_sbs">左右 3D</string>
     <string name="lib_detail_3d_ou">上下 3D</string>
-    <string name="lib_detail_3d_sheet_title">3D 设置</string>
-    <string name="lib_detail_3d_sheet_sub">仅对当前版本生效，开播后也会自动应用</string>
-    <string name="lib_detail_3d_source_label">3D 片源</string>
-    <string name="lib_detail_3d_strength_label">3D 强度</string>
-    <string name="lib_detail_3d_follow_global">跟随全局</string>
-    <string name="lib_detail_track_auto">开播后自动选</string>
-    <string name="lib_detail_track_auto_sub">开播后在调色板切换字幕和音轨</string>
+    <string name="lib_detail_3d_sheet_title">3D</string>
+    <string name="lib_detail_3d_sheet_sub">只对《%1$s》生效。默认值在 设置 › 播放与 3D</string>
+    <string name="lib_detail_3d_strength_short">强度</string>
+    <string name="lib_detail_track_auto">开播后在调色板选</string>
     <string name="lib_detail_track_saved">已记住上次选择</string>
+    <string name="lib_detail_remaining_min">剩余 %1$d 分钟</string>
 
-    <string name="lib_detail_versions_title">选择播放版本</string>
+    <string name="lib_detail_versions_title">版本</string>
+    <string name="lib_detail_versions_sub_multi_source">《%1$s》在 %2$d 个播放源里有。选的版本记在这部片子上</string>
+    <string name="lib_detail_versions_sub_same_source">《%1$s》有 %2$d 个版本。选的版本记在这部片子上</string>
     <string name="lib_detail_version_part">第 %1$d 段</string>
     <string name="lib_detail_version_watched_at">看到 %1$s</string>
     <string name="lib_detail_version_watched_done">已看完</string>
     <string name="lib_detail_version_unavailable">连不上</string>
-    <string name="lib_detail_version_carry_note">与当前版本时长接近，切换后会从同一时间点继续播</string>
-    <string name="lib_detail_version_no_carry_note">与当前版本时长不同，切换后会按该版本自己的进度播</string>
+    <string name="lib_detail_version_carry_footer_at">两个版本时长相差不到 2%% 时，换过去也从 %1$s 接着看。</string>
+    <string name="lib_detail_version_carry_footer_generic">两个版本时长相差不到 2%% 时，换过去会从同一时间点接着看。</string>
 
     <string name="lib_detail_series_source_btn">来源 · %1$s</string>
     <string name="lib_detail_series_source_title">这部剧先用哪个播放源</string>
-    <string name="lib_detail_series_source_sub">缺的集会自动用其他播放源补齐</string>
+    <string name="lib_detail_series_source_sub">某一集这里没有，就自动用别的源里的</string>
     <string name="lib_detail_series_source_range_one">第 %1$d 季</string>
     <string name="lib_detail_series_source_range">第 %1$d–%2$d 季</string>
     <string name="lib_detail_series_source_eps">%1$d 集</string>
@@ -1104,7 +1110,7 @@
     <string name="lib_detail_season_tab">第 %1$d 季</string>
     <string name="lib_detail_season_specials">特别篇</string>
     <string name="lib_detail_season_owned_total">有 %1$d / %2$d 集</string>
-    <string name="lib_detail_season_owned_only">共 %1$d 集</string>
+    <string name="lib_detail_season_owned_only">有 %1$d 集</string>
     <string name="lib_detail_ep_code">第 %1$d 集</string>
     <string name="lib_detail_ep_code_range">第 %1$d–%2$d 集</string>
     <string name="lib_detail_play_ep_resume">继续播放 · 第 %1$d 季第 %2$d 集</string>

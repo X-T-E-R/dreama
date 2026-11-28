@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -42,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,6 +56,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -67,11 +74,13 @@ import androidx.compose.ui.zIndex
 import com.limelight.R
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryGridDeduplicator
+import com.limelight.local.library.LibraryGridWindowMerger
 import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibraryTab
 import com.limelight.local.library.LibraryTitleCardRow
 import com.limelight.local.library.LibraryWatchState
 import com.limelight.local.library.MetaArtKind
+import com.limelight.local.library.RayBufferedGridController
 import com.limelight.local.library.ScanProgress
 import com.limelight.local.library.TitleKind
 import com.limelight.local.library.TmdbClient
@@ -88,11 +97,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
-
-private const val TITLE_PAGE_SIZE = 120
-private const val OTHER_PAGE_SIZE = 80
+import java.text.NumberFormat
 
 private fun MediaSource.icon() = when (source.kind) {
     SourceKind.LOCAL -> WallIcons.Headset
@@ -107,6 +115,9 @@ private fun sourceIconForId(sourceId: String, source: MediaSource?): ImageVector
     else -> WallIcons.Server
 }
 
+internal fun formatLibraryCount(count: Int): String =
+    NumberFormat.getIntegerInstance().format(count.coerceAtLeast(0))
+
 /** One row inside the "只看哪个播放源" source filter sheet (`library.html`). */
 internal data class SourceFilterOption(
     val sourceId: String,
@@ -115,6 +126,40 @@ internal data class SourceFilterOption(
     val count: Int,
     val unavailable: Boolean,
 )
+
+/** Reactive builder for source filter options tracking live [shelves] snapshot state changes. */
+internal fun buildSourceFilterOptions(
+    sources: List<MediaSource>,
+    countsBySource: Map<String, Int>,
+    isUnavailable: (String) -> Boolean,
+    displayNameFor: (String) -> String,
+): List<SourceFilterOption> {
+    val seen = LinkedHashSet<String>()
+    val out = ArrayList<SourceFilterOption>()
+    for (src in sources) {
+        val sid = src.source.id
+        seen.add(sid)
+        out += SourceFilterOption(
+            sourceId = sid,
+            displayName = src.source.name,
+            icon = src.icon(),
+            count = countsBySource[sid] ?: 0,
+            unavailable = isUnavailable(sid),
+        )
+    }
+    for ((sid, count) in countsBySource) {
+        if (sid !in seen && count > 0) {
+            out += SourceFilterOption(
+                sourceId = sid,
+                displayName = displayNameFor(sid),
+                icon = sourceIconForId(sid, null),
+                count = count,
+                unavailable = true,
+            )
+        }
+    }
+    return out
+}
 
 /** One page of a source's listing as it grows: items so far, what to ask for next. */
 private class Listing {
@@ -164,33 +209,28 @@ private fun retry(l: Listing) {
 
 /**
  * Merged 媒体库 (`design-opus/mockups/library.html`, `docs/specs/09-infuse-home.md` P4):
- * - 4 tabs: 电影 / 剧集 / 其他视频 / 按播放源 (remembers last tab off main thread).
- * - Source filter (`全部播放源 ▾`) & Sort (`最近添加 ▾`) sheets.
- * - TMDB unavailable banner, live scan progress, SQL-paginated 6-col Movies/Series grids,
- *   4-col Other Videos grid (direct play + `…` watched toggle), and 2-pane 按播放源 browser.
+ * - 4 tabs: 电影 / 剧集 / 其他视频 / 按播放源 (waits for persisted tab to avoid first-frame flash).
+ * - Collects ONLY the Room Flow(s) needed by the active tab (filter counts collected only while
+ *   the source filter sheet is open).
+ * - Live scan refreshes are throttled (`>= 1 s`), bounded to `<= 120` rows (head + visible window),
+ *   and respect `ux-spec §3.11.4` ray-hover freeze (300 ms commit on ray exit, head-only prepends).
  */
 @Composable
 fun LibraryScreen(model: WallModel, nav: WallNav) {
     val sources by model.sources.collectAsState()
     val found by model.discovered.collectAsState()
-    val activeTab by model.lastLibraryTab.collectAsState()
+    val loadedTab by model.lastLibraryTab.collectAsState()
     val scanProgress by model.libraryScanProgress.collectAsState()
     val libraryStats by model.libraryStats.collectAsState()
-    val librarySourcesMeta by model.librarySourcesMeta.collectAsState()
     val tmdbClient by model.tmdbClient.collectAsState()
     val fallbackTmdbStatus = remember { MutableStateFlow<TmdbStatus>(TmdbStatus.Idle) }
     val tmdbStatus by (tmdbClient?.status ?: fallbackTmdbStatus).collectAsState()
-    val otherProgressMap by model.otherVideosProgressMap.collectAsState()
     val scope = rememberCoroutineScope()
 
     var sourceFilterId by rememberSaveable { mutableStateOf<String?>(null) }
     var sortOrderName by rememberSaveable { mutableStateOf(LibrarySortOrder.RECENT_ADDED.name) }
     val rawSortOrder = remember(sortOrderName) {
         LibrarySortOrder.entries.firstOrNull { it.name == sortOrderName } ?: LibrarySortOrder.RECENT_ADDED
-    }
-    val effectiveSortOrder = remember(activeTab, rawSortOrder) {
-        if (rawSortOrder in LibrarySortOrder.supportedFor(activeTab)) rawSortOrder
-        else LibrarySortOrder.RECENT_ADDED
     }
 
     var selectedSourcePaneId by rememberSaveable { mutableStateOf(LocalVideoSource.ID) }
@@ -205,100 +245,47 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
         }
     }
 
+    // Wait for async prefs restore before rendering tab body to avoid flashing "电影" on frame 0
+    val activeTab = loadedTab
+    if (activeTab == null) {
+        Box(Modifier.fillMaxSize().background(Wall.Bg)) {
+            NavBar(Tab.Library, nav::tab, nav.settings, solid = true, onSearch = nav::openSearch)
+        }
+        return
+    }
+
+    val effectiveSortOrder = remember(activeTab, rawSortOrder) {
+        if (rawSortOrder in LibrarySortOrder.supportedFor(activeTab)) rawSortOrder
+        else LibrarySortOrder.RECENT_ADDED
+    }
+
     var showSourceFilterSheet by remember { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
     var activeOtherMenuFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
     var retryingTmdb by remember { mutableStateOf(false) }
-
-    // Counts per source for the active merged tab
-    val movieCountsBySource by remember(model) {
-        model.observeTitleCountsBySource(TitleKind.MOVIE)
-    }.collectAsState(emptyMap())
-    val seriesCountsBySource by remember(model) {
-        model.observeTitleCountsBySource(TitleKind.SERIES)
-    }.collectAsState(emptyMap())
-    val otherCountsBySource by remember(model) {
-        model.observeOtherCountsBySource()
-    }.collectAsState(emptyMap())
-
-    val activeCountsBySource = when (activeTab) {
-        LibraryTab.MOVIES -> movieCountsBySource
-        LibraryTab.SERIES -> seriesCountsBySource
-        LibraryTab.OTHER -> otherCountsBySource
-        LibraryTab.SOURCES -> emptyMap()
-    }
-
-    // Build source filter options (connected sources + any offline/disconnected sources with indexed rows)
-    val filterOptions = remember(sources, activeCountsBySource, librarySourcesMeta, model.shelves.size) {
-        val seen = LinkedHashSet<String>()
-        val out = ArrayList<SourceFilterOption>()
-        for (src in sources) {
-            val sid = src.source.id
-            seen.add(sid)
-            out += SourceFilterOption(
-                sourceId = sid,
-                displayName = src.source.name,
-                icon = src.icon(),
-                count = activeCountsBySource[sid] ?: 0,
-                unavailable = model.isSourceUnavailable(sid),
-            )
-        }
-        for ((sid, count) in activeCountsBySource) {
-            if (sid !in seen && count > 0) {
-                out += SourceFilterOption(
-                    sourceId = sid,
-                    displayName = model.sourceDisplayName(sid),
-                    icon = sourceIconForId(sid, null),
-                    count = count,
-                    unavailable = true,
-                )
-            }
-        }
-        out
-    }
-
-    // Reset filter if chosen source no longer exists in either connected sources or Room
-    LaunchedEffect(filterOptions, sourceFilterId) {
-        val cur = sourceFilterId ?: return@LaunchedEffect
-        if (filterOptions.none { it.sourceId == cur }) {
-            sourceFilterId = null
-        }
-    }
+    val hasOpenSheet = showSourceFilterSheet || showSortSheet || activeOtherMenuFile != null
 
     val activeScanEntry = remember(scanProgress) {
         scanProgress.entries.firstOrNull { it.value.running }
     }
 
-    // Total counts for merged tabs (non-distinct so Room table writes also drive paged refreshes)
-    val allMoviesTotalCount by remember(model) {
-        model.observeLibraryTitleCount(TitleKind.MOVIE, null)
-    }.collectAsState(0)
-    val allSeriesTotalCount by remember(model) {
-        model.observeLibraryTitleCount(TitleKind.SERIES, null)
-    }.collectAsState(0)
-    val allOtherTotalCount by remember(model) {
-        model.observeLibraryOtherCount(null)
-    }.collectAsState(0)
-
-    val moviesTotalCount by remember(model, sourceFilterId) {
-        model.observeLibraryTitleCount(TitleKind.MOVIE, sourceFilterId)
-    }.collectAsState(0)
-    val seriesTotalCount by remember(model, sourceFilterId) {
-        model.observeLibraryTitleCount(TitleKind.SERIES, sourceFilterId)
-    }.collectAsState(0)
-    val otherTotalCount by remember(model, sourceFilterId) {
-        model.observeLibraryOtherCount(sourceFilterId)
+    // Collect ONLY the single count Flow needed for the currently active tab
+    val activeTotalCount by remember(model, activeTab, sourceFilterId) {
+        when (activeTab) {
+            LibraryTab.MOVIES -> model.observeLibraryTitleCount(TitleKind.MOVIE, sourceFilterId)
+            LibraryTab.SERIES -> model.observeLibraryTitleCount(TitleKind.SERIES, sourceFilterId)
+            LibraryTab.OTHER -> model.observeLibraryOtherCount(sourceFilterId)
+            LibraryTab.SOURCES -> emptyFlow()
+        }
     }.collectAsState(0)
 
-    val activeTotalCount = when (activeTab) {
-        LibraryTab.MOVIES -> moviesTotalCount
-        LibraryTab.SERIES -> seriesTotalCount
-        LibraryTab.OTHER -> otherTotalCount
-        LibraryTab.SOURCES -> 0
-    }
+    // Collect Other-video progress map ONLY when on the 其他视频 tab
+    val otherProgressMap by remember(model, activeTab) {
+        if (activeTab == LibraryTab.OTHER) model.otherVideosProgressMap else emptyFlow()
+    }.collectAsState(emptyMap())
 
     val filterButtonLabel = sourceFilterId?.let { id ->
-        filterOptions.firstOrNull { it.sourceId == id }?.displayName ?: model.sourceDisplayName(id)
+        model.sourceDisplayName(id)
     } ?: stringResource(R.string.lib_filter_all_sources)
 
     val sortButtonLabel = sortOrderLabel(effectiveSortOrder)
@@ -313,6 +300,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .focusProperties { canFocus = !hasOpenSheet }
                 .padding(top = 96.dp),
         ) {
             // Sub-tab bar + right-aligned filter & sort pills (`library.html`)
@@ -348,7 +336,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
 
                 if (activeTab != LibraryTab.SOURCES) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         WallButton(
@@ -396,14 +384,22 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                         .fillMaxWidth()
                         .padding(start = Wall.Margin, end = Wall.Margin, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
+                    val formattedCount = remember(activeTotalCount) { formatLibraryCount(activeTotalCount) }
                     val countText = when (activeTab) {
-                        LibraryTab.MOVIES -> stringResource(R.string.lib_count_movies, activeTotalCount)
-                        LibraryTab.SERIES -> stringResource(R.string.lib_count_series, activeTotalCount)
-                        LibraryTab.OTHER -> stringResource(R.string.lib_count_other, activeTotalCount)
+                        LibraryTab.MOVIES, LibraryTab.SERIES -> stringResource(R.string.lib_count_works, formattedCount)
+                        LibraryTab.OTHER -> stringResource(R.string.lib_count_other_hint, formattedCount)
                         LibraryTab.SOURCES -> ""
                     }
-                    Text(countText, style = WallType.Caption, color = Wall.Text2)
+                    Text(
+                        text = countText,
+                        style = WallType.Caption,
+                        color = Wall.Text2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     Spacer(Modifier.weight(1f))
                     if (activeScanEntry != null) {
                         ScanProgressPill(
@@ -420,7 +416,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                         kind = TitleKind.MOVIE,
                         sourceFilterId = sourceFilterId,
                         sortOrder = effectiveSortOrder,
-                        totalCount = moviesTotalCount,
+                        totalCount = activeTotalCount,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         model = model,
@@ -431,7 +427,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                         kind = TitleKind.SERIES,
                         sourceFilterId = sourceFilterId,
                         sortOrder = effectiveSortOrder,
-                        totalCount = seriesTotalCount,
+                        totalCount = activeTotalCount,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         model = model,
@@ -441,7 +437,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                     LibraryTab.OTHER -> PaginatedOtherVideosTab(
                         sourceFilterId = sourceFilterId,
                         sortOrder = effectiveSortOrder,
-                        totalCount = otherTotalCount,
+                        totalCount = activeTotalCount,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         progressMap = otherProgressMap,
@@ -462,19 +458,16 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
             }
         }
 
-        NavBar(Tab.Library, nav::tab, nav.settings, solid = true, onSearch = nav::openSearch)
+        Box(Modifier.focusProperties { canFocus = !hasOpenSheet }) {
+            NavBar(Tab.Library, nav::tab, nav.settings, solid = true, onSearch = nav::openSearch)
+        }
 
         if (showSourceFilterSheet) {
-            LibrarySourceFilterSheet(
-                options = filterOptions,
+            SourceFilterSheetHost(
+                activeTab = activeTab,
+                sources = sources,
                 selectedSourceId = sourceFilterId,
-                isOtherTab = activeTab == LibraryTab.OTHER,
-                totalAllCount = when (activeTab) {
-                    LibraryTab.MOVIES -> allMoviesTotalCount
-                    LibraryTab.SERIES -> allSeriesTotalCount
-                    LibraryTab.OTHER -> allOtherTotalCount
-                    LibraryTab.SOURCES -> 0
-                },
+                model = model,
                 onSelect = { chosen ->
                     sourceFilterId = chosen
                     showSourceFilterSheet = false
@@ -526,6 +519,56 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     }
 }
 
+/** Collects per-source counts & unfiltered total ONLY while the source filter sheet is open. */
+@Composable
+private fun SourceFilterSheetHost(
+    activeTab: LibraryTab,
+    sources: List<MediaSource>,
+    selectedSourceId: String?,
+    model: WallModel,
+    onSelect: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val librarySourcesMeta by model.librarySourcesMeta.collectAsState()
+    val countsBySource by remember(model, activeTab) {
+        when (activeTab) {
+            LibraryTab.MOVIES -> model.observeTitleCountsBySource(TitleKind.MOVIE)
+            LibraryTab.SERIES -> model.observeTitleCountsBySource(TitleKind.SERIES)
+            LibraryTab.OTHER -> model.observeOtherCountsBySource()
+            LibraryTab.SOURCES -> emptyFlow()
+        }
+    }.collectAsState(emptyMap())
+    val totalAllCount by remember(model, activeTab) {
+        when (activeTab) {
+            LibraryTab.MOVIES -> model.observeLibraryTitleCount(TitleKind.MOVIE, null)
+            LibraryTab.SERIES -> model.observeLibraryTitleCount(TitleKind.SERIES, null)
+            LibraryTab.OTHER -> model.observeLibraryOtherCount(null)
+            LibraryTab.SOURCES -> emptyFlow()
+        }
+    }.collectAsState(0)
+
+    // derivedStateOf tracks model.shelves[sid] SnapshotStateMap transitions (Ready -> Failed) reactively
+    val filterOptions by remember(sources, countsBySource, librarySourcesMeta) {
+        derivedStateOf {
+            buildSourceFilterOptions(
+                sources = sources,
+                countsBySource = countsBySource,
+                isUnavailable = { model.isSourceUnavailable(it) },
+                displayNameFor = { model.sourceDisplayName(it) },
+            )
+        }
+    }
+
+    LibrarySourceFilterSheet(
+        options = filterOptions,
+        selectedSourceId = selectedSourceId,
+        isOtherTab = activeTab == LibraryTab.OTHER,
+        totalAllCount = totalAllCount,
+        onSelect = onSelect,
+        onDismiss = onDismiss,
+    )
+}
+
 @Composable
 private fun sortOrderLabel(order: LibrarySortOrder): String = when (order) {
     LibrarySortOrder.RECENT_ADDED -> stringResource(R.string.lib_sort_recent)
@@ -542,7 +585,12 @@ private fun ScanProgressPill(sourceName: String, progress: ScanProgress) {
     ) {
         BreathingDot(Wall.Text2)
         val text = if (progress.total > 0) {
-            stringResource(R.string.lib_scanning_progress, sourceName, progress.done, progress.total)
+            stringResource(
+                R.string.lib_scanning_progress,
+                sourceName,
+                formatLibraryCount(progress.done),
+                formatLibraryCount(progress.total),
+            )
         } else {
             stringResource(R.string.lib_scanning_starting, sourceName)
         }
@@ -616,34 +664,91 @@ private fun PaginatedTitlesTab(
 ) {
     val pageKey = "lib-grid:${kind.name}:${sourceFilterId.orEmpty()}:${sortOrder.name}"
     val gridState = nav.keep(Page.Tabs(Tab.Library), pageKey) { LazyGridState() }
+    val controller = remember(kind, sourceFilterId, sortOrder) {
+        RayBufferedGridController<LibraryTitleCardRow> { it.titleKey }
+    }
     var items by remember(kind, sourceFilterId, sortOrder) { mutableStateOf<List<LibraryTitleCardRow>>(emptyList()) }
     var loadedOnce by remember(kind, sourceFilterId, sortOrder) { mutableStateOf(false) }
+    var loadError by remember(kind, sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
+    var loadMoreError by remember(kind, sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
     var loadingMore by remember(kind, sourceFilterId, sortOrder) { mutableStateOf(false) }
     var hasMore by remember(kind, sourceFilterId, sortOrder) { mutableStateOf(true) }
+    var retryToken by remember(kind, sourceFilterId, sortOrder) { mutableIntStateOf(0) }
 
-    // Initial load + live Room refresh (debounced so live scanning refreshes visible pages smoothly)
-    LaunchedEffect(kind, sourceFilterId, sortOrder) {
-        var firstLoad = true
+    // Ray-hover tracking for ux-spec §3.11.4 (freeze structural shifts while hovering; commit 300ms after exit)
+    val hoveredKeys = remember(kind, sourceFilterId, sortOrder) { mutableStateMapOf<String, Boolean>() }
+    val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
+    LaunchedEffect(isGridHovered, controller) {
+        controller.onHoverChanged(isGridHovered)
+        if (!isGridHovered && controller.hasPendingBuffer()) {
+            delay(LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS)
+            items = controller.flushPending()
+        }
+    }
+
+    // Initial page load + throttled (>= 1s), bounded (<= 120 rows) live refresh on Room writes
+    LaunchedEffect(kind, sourceFilterId, sortOrder, retryToken) {
+        var isFirst = true
         model.observeLibraryTitleCount(kind, sourceFilterId).collectLatest {
-            if (!firstLoad) delay(150)
-            firstLoad = false
-            val targetWindow = maxOf(TITLE_PAGE_SIZE, items.size)
-            val page = try {
-                model.loadLibraryTitlePage(kind, sourceFilterId, sortOrder, limit = targetWindow, offset = 0)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                emptyList()
+            if (isFirst) {
+                isFirst = false
+                loadError = null
+                loadMoreError = null
+                try {
+                    val page = model.loadLibraryTitlePage(
+                        kind = kind,
+                        sourceId = sourceFilterId,
+                        sort = sortOrder,
+                        limit = LibraryGridWindowMerger.PAGE_SIZE,
+                        offset = 0,
+                    )
+                    items = controller.reset(page)
+                    hasMore = page.size >= LibraryGridWindowMerger.PAGE_SIZE
+                    loadedOnce = true
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    loadError = e
+                    loadedOnce = true
+                }
+            } else {
+                // Throttle live scan writes to >= 1 s and reload ONLY bounded head + visible window (<= 120 rows)
+                delay(LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS)
+                val windows = LibraryGridWindowMerger.computeRefreshWindows(
+                    firstVisibleIndex = gridState.firstVisibleItemIndex,
+                    loadedCount = controller.displayed.size,
+                    includeHead = sortOrder == LibrarySortOrder.RECENT_ADDED,
+                )
+                try {
+                    var headRows: List<LibraryTitleCardRow> = emptyList()
+                    val visibleRows = ArrayList<LibraryTitleCardRow>()
+                    for (win in windows) {
+                        val slice = model.loadLibraryTitlePage(
+                            kind = kind,
+                            sourceId = sourceFilterId,
+                            sort = sortOrder,
+                            limit = win.last - win.first + 1,
+                            offset = win.first,
+                        )
+                        if (win.first == 0 && sortOrder == LibrarySortOrder.RECENT_ADDED) {
+                            headRows = slice
+                        } else {
+                            visibleRows += slice
+                        }
+                    }
+                    items = controller.applyLiveRefresh(headRows, visibleRows)
+                    if (items.isNotEmpty()) loadError = null
+                    hasMore = items.size < totalCount
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (items.isEmpty()) loadError = e
+                }
             }
-            val dedup = LibraryGridDeduplicator.deduplicateTitles(page)
-            items = dedup
-            hasMore = page.size >= targetWindow
-            loadedOnce = true
         }
     }
 
     val currentTotalCount by rememberUpdatedState(totalCount)
-    // Incremental SQL pagination as user approaches end of loaded window
     val nearEnd by remember(gridState) {
         derivedStateOf {
             val totalLoaded = gridState.layoutInfo.totalItemsCount
@@ -651,9 +756,9 @@ private fun PaginatedTitlesTab(
             totalLoaded > 0 && lastVisible >= totalLoaded - 24
         }
     }
-    LaunchedEffect(kind, sourceFilterId, sortOrder) {
+    LaunchedEffect(kind, sourceFilterId, sortOrder, retryToken) {
         snapshotFlow {
-            if (nearEnd && hasMore && !loadingMore && items.isNotEmpty() && items.size < currentTotalCount) {
+            if (nearEnd && hasMore && !loadingMore && loadMoreError == null && items.isNotEmpty() && items.size < currentTotalCount) {
                 items.size
             } else {
                 -1
@@ -661,13 +766,24 @@ private fun PaginatedTitlesTab(
         }.filter { it >= 0 }.collect { offset ->
             loadingMore = true
             try {
-                val next = model.loadLibraryTitlePage(kind, sourceFilterId, sortOrder, limit = TITLE_PAGE_SIZE, offset = offset)
+                val next = model.loadLibraryTitlePage(
+                    kind = kind,
+                    sourceId = sourceFilterId,
+                    sort = sortOrder,
+                    limit = LibraryGridWindowMerger.PAGE_SIZE,
+                    offset = offset,
+                )
+                loadMoreError = null
                 if (next.isEmpty()) {
                     hasMore = false
                 } else {
-                    items = LibraryGridDeduplicator.deduplicateTitles(items + next)
-                    hasMore = next.size >= TITLE_PAGE_SIZE
+                    items = controller.appendPage(next)
+                    hasMore = next.size >= LibraryGridWindowMerger.PAGE_SIZE
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                loadMoreError = e
             } finally {
                 loadingMore = false
             }
@@ -676,7 +792,9 @@ private fun PaginatedTitlesTab(
 
     LibraryTitlesGridContent(
         items = items,
-        loadingInitial = !loadedOnce || (items.isEmpty() && scanning && totalCount > 0),
+        loadingInitial = !loadedOnce || (items.isEmpty() && scanning && totalCount > 0 && loadError == null),
+        loadError = loadError,
+        loadMoreError = loadMoreError,
         filteredBySource = sourceFilterId != null,
         kind = kind,
         tmdbClient = tmdbClient,
@@ -684,6 +802,14 @@ private fun PaginatedTitlesTab(
         onOpenTitle = { nav.openLibraryTitle(it) },
         onClearFilter = onClearFilter,
         onAddSource = { nav.openAddSource() },
+        onRetry = {
+            loadError = null
+            loadMoreError = null
+            retryToken++
+        },
+        onCardHoverChanged = { key, hovered ->
+            if (hovered) hoveredKeys[key] = true else hoveredKeys.remove(key)
+        },
     )
 }
 
@@ -695,12 +821,31 @@ internal fun LibraryTitlesGridContent(
     kind: TitleKind,
     tmdbClient: TmdbClient?,
     gridState: LazyGridState = remember { LazyGridState() },
+    loadError: Throwable? = null,
+    loadMoreError: Throwable? = null,
     onOpenTitle: (String) -> Unit,
     onClearFilter: () -> Unit,
     onAddSource: () -> Unit,
+    onRetry: () -> Unit = {},
+    onCardHoverChanged: ((String, Boolean) -> Unit)? = null,
 ) {
     val deduped = remember(items) { LibraryGridDeduplicator.deduplicateTitles(items) }
     when {
+        loadError != null && deduped.isEmpty() -> {
+            Column(
+                modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 32.dp).width(680.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                Notice(stringResource(R.string.lib_load_error), danger = true)
+                WallButton(
+                    text = stringResource(R.string.action_retry),
+                    onClick = onRetry,
+                    icon = WallIcons.Refresh,
+                    kind = ButtonKind.Primary,
+                    small = true,
+                )
+            }
+        }
         loadingInitial && deduped.isEmpty() -> {
             Row(
                 modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 8.dp),
@@ -762,7 +907,20 @@ internal fun LibraryTitlesGridContent(
                         onClick = { onOpenTitle(row.titleKey) },
                         width = 172.dp,
                         height = 258.dp,
+                        onHoverChanged = onCardHoverChanged?.let { cb -> { h -> cb(row.titleKey, h) } },
                     )
+                }
+                if (loadMoreError != null) {
+                    item(key = "load-more-err", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            Notice(stringResource(R.string.lib_load_more_error), danger = true)
+                            WallButton(stringResource(R.string.action_retry), onRetry, small = true)
+                        }
+                    }
                 }
             }
         }
@@ -784,28 +942,82 @@ private fun PaginatedOtherVideosTab(
 ) {
     val pageKey = "lib-other:${sourceFilterId.orEmpty()}:${sortOrder.name}"
     val gridState = nav.keep(Page.Tabs(Tab.Library), pageKey) { LazyGridState() }
+    val controller = remember(sourceFilterId, sortOrder) {
+        RayBufferedGridController<LibraryFileEntity> { "${it.sourceId}\u0000${it.itemId}" }
+    }
     var items by remember(sourceFilterId, sortOrder) { mutableStateOf<List<LibraryFileEntity>>(emptyList()) }
     var loadedOnce by remember(sourceFilterId, sortOrder) { mutableStateOf(false) }
+    var loadError by remember(sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
+    var loadMoreError by remember(sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
     var loadingMore by remember(sourceFilterId, sortOrder) { mutableStateOf(false) }
     var hasMore by remember(sourceFilterId, sortOrder) { mutableStateOf(true) }
+    var retryToken by remember(sourceFilterId, sortOrder) { mutableIntStateOf(0) }
 
-    LaunchedEffect(sourceFilterId, sortOrder) {
-        var firstLoad = true
+    val hoveredKeys = remember(sourceFilterId, sortOrder) { mutableStateMapOf<String, Boolean>() }
+    val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
+    LaunchedEffect(isGridHovered, controller) {
+        controller.onHoverChanged(isGridHovered)
+        if (!isGridHovered && controller.hasPendingBuffer()) {
+            delay(LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS)
+            items = controller.flushPending()
+        }
+    }
+
+    LaunchedEffect(sourceFilterId, sortOrder, retryToken) {
+        var isFirst = true
         model.observeLibraryOtherCount(sourceFilterId).collectLatest {
-            if (!firstLoad) delay(150)
-            firstLoad = false
-            val targetWindow = maxOf(OTHER_PAGE_SIZE, items.size)
-            val page = try {
-                model.loadLibraryOtherPage(sourceFilterId, sortOrder, limit = targetWindow, offset = 0)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                emptyList()
+            if (isFirst) {
+                isFirst = false
+                loadError = null
+                loadMoreError = null
+                try {
+                    val page = model.loadLibraryOtherPage(
+                        sourceId = sourceFilterId,
+                        sort = sortOrder,
+                        limit = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
+                        offset = 0,
+                    )
+                    items = controller.reset(page)
+                    hasMore = page.size >= LibraryGridWindowMerger.OTHER_PAGE_SIZE
+                    loadedOnce = true
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    loadError = e
+                    loadedOnce = true
+                }
+            } else {
+                delay(LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS)
+                val windows = LibraryGridWindowMerger.computeRefreshWindows(
+                    firstVisibleIndex = gridState.firstVisibleItemIndex,
+                    loadedCount = controller.displayed.size,
+                    includeHead = sortOrder == LibrarySortOrder.RECENT_ADDED,
+                )
+                try {
+                    var headRows: List<LibraryFileEntity> = emptyList()
+                    val visibleRows = ArrayList<LibraryFileEntity>()
+                    for (win in windows) {
+                        val slice = model.loadLibraryOtherPage(
+                            sourceId = sourceFilterId,
+                            sort = sortOrder,
+                            limit = win.last - win.first + 1,
+                            offset = win.first,
+                        )
+                        if (win.first == 0 && sortOrder == LibrarySortOrder.RECENT_ADDED) {
+                            headRows = slice
+                        } else {
+                            visibleRows += slice
+                        }
+                    }
+                    items = controller.applyLiveRefresh(headRows, visibleRows)
+                    if (items.isNotEmpty()) loadError = null
+                    hasMore = items.size < totalCount
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (items.isEmpty()) loadError = e
+                }
             }
-            val dedup = LibraryGridDeduplicator.deduplicateOtherVideos(page)
-            items = dedup
-            hasMore = page.size >= targetWindow
-            loadedOnce = true
         }
     }
 
@@ -817,9 +1029,9 @@ private fun PaginatedOtherVideosTab(
             totalLoaded > 0 && lastVisible >= totalLoaded - 16
         }
     }
-    LaunchedEffect(sourceFilterId, sortOrder) {
+    LaunchedEffect(sourceFilterId, sortOrder, retryToken) {
         snapshotFlow {
-            if (nearEnd && hasMore && !loadingMore && items.isNotEmpty() && items.size < currentTotalCount) {
+            if (nearEnd && hasMore && !loadingMore && loadMoreError == null && items.isNotEmpty() && items.size < currentTotalCount) {
                 items.size
             } else {
                 -1
@@ -827,13 +1039,23 @@ private fun PaginatedOtherVideosTab(
         }.filter { it >= 0 }.collect { offset ->
             loadingMore = true
             try {
-                val next = model.loadLibraryOtherPage(sourceFilterId, sortOrder, limit = OTHER_PAGE_SIZE, offset = offset)
+                val next = model.loadLibraryOtherPage(
+                    sourceId = sourceFilterId,
+                    sort = sortOrder,
+                    limit = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
+                    offset = offset,
+                )
+                loadMoreError = null
                 if (next.isEmpty()) {
                     hasMore = false
                 } else {
-                    items = LibraryGridDeduplicator.deduplicateOtherVideos(items + next)
-                    hasMore = next.size >= OTHER_PAGE_SIZE
+                    items = controller.appendPage(next)
+                    hasMore = next.size >= LibraryGridWindowMerger.OTHER_PAGE_SIZE
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                loadMoreError = e
             } finally {
                 loadingMore = false
             }
@@ -842,7 +1064,9 @@ private fun PaginatedOtherVideosTab(
 
     LibraryOtherVideosGridContent(
         items = items,
-        loadingInitial = !loadedOnce || (items.isEmpty() && scanning && totalCount > 0),
+        loadingInitial = !loadedOnce || (items.isEmpty() && scanning && totalCount > 0 && loadError == null),
+        loadError = loadError,
+        loadMoreError = loadMoreError,
         filteredBySource = sourceFilterId != null,
         progressMap = progressMap,
         sourceNameFor = { model.sourceDisplayName(it) },
@@ -859,6 +1083,14 @@ private fun PaginatedOtherVideosTab(
         },
         onOpenMenu = onOpenMenu,
         onClearFilter = onClearFilter,
+        onRetry = {
+            loadError = null
+            loadMoreError = null
+            retryToken++
+        },
+        onCardHoverChanged = { key, hovered ->
+            if (hovered) hoveredKeys[key] = true else hoveredKeys.remove(key)
+        },
     )
 }
 
@@ -874,12 +1106,31 @@ internal fun LibraryOtherVideosGridContent(
     sourceNameFor: (String) -> String,
     tmdbClient: TmdbClient?,
     gridState: LazyGridState = remember { LazyGridState() },
+    loadError: Throwable? = null,
+    loadMoreError: Throwable? = null,
     onPlay: (LibraryFileEntity, WatchProgress?) -> Unit,
     onOpenMenu: (LibraryFileEntity) -> Unit,
     onClearFilter: () -> Unit,
+    onRetry: () -> Unit = {},
+    onCardHoverChanged: ((String, Boolean) -> Unit)? = null,
 ) {
     val deduped = remember(items) { LibraryGridDeduplicator.deduplicateOtherVideos(items) }
     when {
+        loadError != null && deduped.isEmpty() -> {
+            Column(
+                modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 32.dp).width(680.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                Notice(stringResource(R.string.lib_load_error), danger = true)
+                WallButton(
+                    text = stringResource(R.string.action_retry),
+                    onClick = onRetry,
+                    icon = WallIcons.Refresh,
+                    kind = ButtonKind.Primary,
+                    small = true,
+                )
+            }
+        }
         loadingInitial && deduped.isEmpty() -> {
             Row(
                 modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 8.dp),
@@ -922,6 +1173,7 @@ internal fun LibraryOtherVideosGridContent(
                 verticalArrangement = Arrangement.spacedBy(28.dp),
             ) {
                 items(deduped, key = { "${it.sourceId}\u0000${it.itemId}" }) { file ->
+                    val fileKey = "${file.sourceId}\u0000${file.itemId}"
                     val progress = progressMap[file.sourceId to file.itemId]
                     OtherVideoCard(
                         file = file,
@@ -930,7 +1182,20 @@ internal fun LibraryOtherVideosGridContent(
                         tmdbClient = tmdbClient,
                         onPlay = { onPlay(file, progress) },
                         onOpenMenu = { onOpenMenu(file) },
+                        onHoverChanged = onCardHoverChanged?.let { cb -> { h -> cb(fileKey, h) } },
                     )
+                }
+                if (loadMoreError != null) {
+                    item(key = "other-load-more-err", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            Notice(stringResource(R.string.lib_load_more_error), danger = true)
+                            WallButton(stringResource(R.string.action_retry), onRetry, small = true)
+                        }
+                    }
                 }
             }
         }
@@ -945,12 +1210,16 @@ private fun OtherVideoCard(
     tmdbClient: TmdbClient?,
     onPlay: () -> Unit,
     onOpenMenu: () -> Unit,
+    onHoverChanged: ((Boolean) -> Unit)? = null,
 ) {
     val cardSource = remember { MutableInteractionSource() }
     val cardHovered by rememberRayHover(cardSource)
     val menuSource = remember { MutableInteractionSource() }
     val menuHovered by rememberRayHover(menuSource)
     val active = cardHovered || menuHovered
+    if (onHoverChanged != null) {
+        LaunchedEffect(active) { onHoverChanged(active) }
+    }
     val scale by animateFloatAsState(if (cardHovered) 1.05f else 1f, tween(140, easing = Wall.Ease), label = "ov-scale")
     val title = remember(file.parsedTitle, file.fileName) { cleanedOtherTitle(file) }
     val localArt = remember(file.sourceId, file.itemId, file.modifiedAt) { localVideoFrameArtwork(file) }
@@ -1266,7 +1535,7 @@ private fun SourceProblem(
         }
         if (indexedWorksCount > 0) {
             Text(
-                stringResource(R.string.lib_offline_indexed_hint, indexedWorksCount),
+                stringResource(R.string.lib_offline_indexed_hint, formatLibraryCount(indexedWorksCount)),
                 style = WallType.Body,
                 color = Wall.Text2,
                 modifier = Modifier.padding(top = 8.dp),
@@ -1296,37 +1565,42 @@ internal fun LibrarySourceFilterSheet(
     BackHandler(onBack = onDismiss)
     LibraryModalSheet(
         title = stringResource(R.string.lib_filter_sheet_title),
+        subtitle = stringResource(R.string.lib_filter_sheet_sub),
+        width = 620.dp,
         onDismiss = onDismiss,
-    ) {
+    ) { firstItemFocus ->
         LazyColumn(
             modifier = Modifier.heightIn(max = 420.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item("all") {
+                val formattedAll = formatLibraryCount(totalAllCount)
                 val allSub = if (isOtherTab) {
-                    stringResource(R.string.lib_filter_all_other_count, totalAllCount)
+                    stringResource(R.string.lib_filter_all_other_count, formattedAll)
                 } else {
-                    stringResource(R.string.lib_filter_all_count, totalAllCount)
+                    stringResource(R.string.lib_filter_all_count, formattedAll)
                 }
                 LibrarySheetCheckRow(
                     label = stringResource(R.string.lib_filter_all_sources),
                     sub = allSub,
-                    lead = WallIcons.Grid,
+                    lead = null,
                     selected = selectedSourceId == null,
                     subDanger = false,
+                    modifier = Modifier.focusRequester(firstItemFocus),
                     onClick = { onSelect(null) },
                 )
             }
             items(options, key = { it.sourceId }) { opt ->
+                val formatted = formatLibraryCount(opt.count)
                 val sub = when {
                     opt.unavailable && isOtherTab ->
-                        stringResource(R.string.lib_filter_source_offline_other_count, opt.count)
+                        stringResource(R.string.lib_filter_source_offline_other_count, formatted)
                     opt.unavailable ->
-                        stringResource(R.string.lib_filter_source_offline_count, opt.count)
+                        stringResource(R.string.lib_filter_source_offline_count, formatted)
                     isOtherTab ->
-                        stringResource(R.string.lib_filter_source_other_count, opt.count)
+                        stringResource(R.string.lib_filter_source_other_count, formatted)
                     else ->
-                        stringResource(R.string.lib_filter_source_count, opt.count)
+                        stringResource(R.string.lib_filter_source_count, formatted)
                 }
                 LibrarySheetCheckRow(
                     label = opt.displayName,
@@ -1352,15 +1626,16 @@ private fun LibrarySortSheet(
     LibraryModalSheet(
         title = stringResource(R.string.lib_sort_sheet_title),
         onDismiss = onDismiss,
-    ) {
+    ) { firstItemFocus ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (opt in options) {
+            options.forEachIndexed { idx, opt ->
                 LibrarySheetCheckRow(
                     label = sortOrderLabel(opt),
                     sub = null,
                     lead = null,
                     selected = opt == selected,
                     subDanger = false,
+                    modifier = if (idx == 0) Modifier.focusRequester(firstItemFocus) else Modifier,
                     onClick = { onSelect(opt) },
                 )
             }
@@ -1382,7 +1657,7 @@ private fun OtherVideoMenuSheet(
     LibraryModalSheet(
         title = cleanedOtherTitle(file),
         onDismiss = onDismiss,
-    ) {
+    ) { firstItemFocus ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             LibrarySheetCheckRow(
                 label = stringResource(if (isResumable) R.string.lib_other_resume_now else R.string.lib_other_play_now),
@@ -1390,6 +1665,7 @@ private fun OtherVideoMenuSheet(
                 lead = WallIcons.Play,
                 selected = false,
                 subDanger = false,
+                modifier = Modifier.focusRequester(firstItemFocus),
                 onClick = onPlay,
             )
             LibrarySheetCheckRow(
@@ -1404,15 +1680,27 @@ private fun OtherVideoMenuSheet(
     }
 }
 
-/** Shared modal container matching Dreama's dark sheet style (`Wall.Sheet`, `Wall.RadiusXl`, >= 24sp). */
+/**
+ * Shared modal container matching Dreama's dark sheet style (`Wall.Sheet`, `Wall.RadiusXl`, >= 24sp).
+ * Applies `focusRestorer` + `focusGroup` and moves initial D-pad/controller focus inside the sheet
+ * on open so remote/gamepad navigation stays contained within the modal.
+ */
 @Composable
 internal fun LibraryModalSheet(
     title: String,
     subtitle: String? = null,
     width: Dp = 640.dp,
     onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
+    content: @Composable (firstItemFocus: FocusRequester) -> Unit,
 ) {
+    val firstItemFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        val focusedFirst = runCatching { firstItemFocus.requestFocus() }.isSuccess
+        if (!focusedFirst) {
+            runCatching { closeFocus.requestFocus() }
+        }
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -1426,11 +1714,13 @@ internal fun LibraryModalSheet(
                 .shadow(40.dp, RoundedCornerShape(Wall.RadiusXl))
                 .clip(RoundedCornerShape(Wall.RadiusXl))
                 .background(Wall.Sheet)
+                .focusRestorer(firstItemFocus)
+                .focusGroup()
                 .clickable(remember { MutableInteractionSource() }, indication = null) {}
                 .padding(horizontal = 40.dp, vertical = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f)) {
                     Text(title, style = WallType.Head, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (!subtitle.isNullOrBlank()) {
@@ -1443,9 +1733,14 @@ internal fun LibraryModalSheet(
                     }
                 }
                 Spacer(Modifier.width(16.dp))
-                WallButton(stringResource(R.string.action_close), onDismiss, kind = ButtonKind.Plain, small = true)
+                RoundButton(
+                    icon = WallIcons.Close,
+                    onClick = onDismiss,
+                    modifier = Modifier.focusRequester(closeFocus),
+                    filled = true,
+                )
             }
-            content()
+            content(firstItemFocus)
         }
     }
 }
@@ -1457,6 +1752,7 @@ internal fun LibrarySheetCheckRow(
     lead: ImageVector?,
     selected: Boolean,
     subDanger: Boolean,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
@@ -1474,13 +1770,13 @@ internal fun LibrarySheetCheckRow(
         label = "sheet-row",
     )
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .heightIn(min = 88.dp)
             .graphicsLayer { alpha = if (enabled) 1f else 0.55f }
             .clip(RoundedCornerShape(Wall.Radius))
             .background(bg)
-            .then(if (enabled) Modifier.ray(source, onClick) else Modifier)
+            .then(if (enabled) Modifier.ray(source, onClick) else Modifier.focusProperties { canFocus = false })
             .padding(horizontal = 24.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(20.dp),

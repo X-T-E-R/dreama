@@ -1445,7 +1445,7 @@ class TmdbProviderTest {
             assertTrue(
                 "Local season01-poster.jpg sidecar must win over TMDB season poster: ${season1.posterUrl}",
                 season1.posterUrl?.startsWith("sidecar://") == true &&
-                    season1.posterUrl!!.contains("season01-poster.jpg"),
+                    season1.posterUrl.contains("season01-poster.jpg"),
             )
 
             val eps = db.titles().listEpisodes("tmdb:tv:5501").associateBy { it.episode }
@@ -1455,7 +1455,7 @@ class TmdbProviderTest {
             assertTrue(
                 "Local ep1 thumb sidecar must win over TMDB still: ${ep1.stillUrl}",
                 ep1.stillUrl?.startsWith("sidecar://") == true &&
-                    ep1.stillUrl!!.contains("thumb.jpg"),
+                    ep1.stillUrl.contains("thumb.jpg"),
             )
             // E02 had no NFO or sidecar -> TMDB fills everything cleanly
             val ep2 = eps[2]!!
@@ -1742,9 +1742,11 @@ class TmdbProviderTest {
 
     @Test
     fun processPendingWithTmdb_cancelledDuringDispatch_stopsLaunchingRemainingSources() = runBlocking {
-        // Seed PENDING files across 4 distinct sources
+        // Seed PENDING files across 6 distinct sources; TMDB rate limiter caps concurrent requests to 2,
+        // so blocking the first search and cancelling must leave the remaining sources unlaunched & PENDING.
         val fileDao = db.libraryFiles()
-        for (idx in 1..4) {
+        val totalSources = 6
+        for (idx in 1..totalSources) {
             fileDao.upsert(
                 LibraryFileEntity(
                     sourceId = "src-$idx",
@@ -1768,12 +1770,17 @@ class TmdbProviderTest {
 
         val hitLatch = CountDownLatch(1)
         val allowFinish = CountDownLatch(1)
-        val totalRequests = AtomicInteger(0)
+        val cancelledFlag = AtomicBoolean(false)
+        val searchQueries = CopyOnWriteArrayList<String>()
+        val postCancelSearchCount = AtomicInteger(0)
         primaryServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                totalRequests.incrementAndGet()
                 val path = request.path ?: return MockResponse().setResponseCode(404)
                 if (path.startsWith("/3/configuration")) return validConfigResponse()
+                if (cancelledFlag.get()) {
+                    postCancelSearchCount.incrementAndGet()
+                }
+                searchQueries.add(path)
                 hitLatch.countDown()
                 allowFinish.await(3, TimeUnit.SECONDS)
                 return MockResponse().setResponseCode(200).setBody("""{"results":[]}""")
@@ -1789,18 +1796,31 @@ class TmdbProviderTest {
         val scanner = LibraryScanner(
             database = db,
             prefs = InMemoryLibraryScanPrefs(),
-            ioDispatcher = Dispatchers.IO,
+            ioDispatcher = Dispatchers.IO.limitedParallelism(2),
             computeDispatcher = Dispatchers.Default,
             tmdbProvider = TmdbProvider(client),
         )
         try {
             val coordinator = scanner.processPendingWithTmdb()
             assertNotNull(coordinator)
-            hitLatch.await(3, TimeUnit.SECONDS)
+            assertTrue("Expected initial TMDB search request", hitLatch.await(3, TimeUnit.SECONDS))
+            cancelledFlag.set(true)
             scanner.cancelAll()
             allowFinish.countDown()
             coordinator!!.join()
+            delay(120)
             assertTrue("Coordinator should finish promptly after cancelAll()", !coordinator.isActive)
+            assertEquals(
+                "Only the first source should have been launched before cancelAll(); queries=$searchQueries",
+                1,
+                searchQueries.size,
+            )
+            assertEquals("No new search requests should start after cancelAll()", 0, postCancelSearchCount.get())
+            val remainingPending = fileDao.listDistinctPendingSources()
+            assertTrue(
+                "All remaining unlaunched sources must stay PENDING in Room (remaining=$remainingPending)",
+                remainingPending.size >= totalSources - 1,
+            )
         } finally {
             allowFinish.countDown()
             scanner.cancelAll()

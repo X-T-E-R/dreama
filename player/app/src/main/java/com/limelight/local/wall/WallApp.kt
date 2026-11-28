@@ -25,8 +25,8 @@ import com.limelight.R
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
-import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceUnavailableException
+import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.stream.RetryAction
@@ -36,6 +36,7 @@ import com.limelight.nvstream.http.NvApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -219,22 +220,22 @@ class WallNav(
         }
         scope.launch {
             try {
-                if (src.source.kind == SourceKind.WEBDAV && (forceProbe || model.isSourceUnavailable(sourceId))) {
-                    withContext(Dispatchers.IO) {
-                        withTimeout(5_000L) {
-                            src.browse(MediaSource.ROOT, 0)
-                        }
-                    }
-                    model.refresh(sourceId)
-                }
-                val info = withContext(Dispatchers.IO) {
-                    val base = src.playback(itemId)
-                    base.copy(
-                        title = fallbackTitle?.takeIf { it.isNotBlank() } ?: base.title,
-                        startPositionMs = startMs,
-                    )
-                }
+                val info = resolveLibraryPlaybackInfo(
+                    src = src,
+                    itemId = itemId,
+                    fallbackTitle = fallbackTitle,
+                    startMs = startMs,
+                    shouldProbeWebDav = src is WebDavSource && (forceProbe || model.isSourceUnavailable(sourceId)),
+                    onWebDavProbeSuccess = { model.refresh(sourceId) },
+                )
                 actions.launchPlayer(info, src.source.id, itemId, parentId)
+            } catch (te: TimeoutCancellationException) {
+                val wrapped = SourceUnavailableException("WebDAV probe timed out", te)
+                if (onError != null) {
+                    onError(wrapped)
+                } else {
+                    actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -502,6 +503,40 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                 )
             }
         }
+    }
+}
+
+/**
+ * Resolves [PlaybackInfo] for a merged-library file, running a short cancellable WebDAV reachability
+ * probe when [shouldProbeWebDav] is true so offline shares fail fast instead of waiting 60 s.
+ * Throws [SourceUnavailableException] on probe timeout so callers treat timeouts as recoverable errors
+ * rather than silent coroutine cancellation.
+ */
+internal suspend fun resolveLibraryPlaybackInfo(
+    src: MediaSource,
+    itemId: String,
+    fallbackTitle: String?,
+    startMs: Long,
+    shouldProbeWebDav: Boolean,
+    probeTimeoutMs: Long = WebDavSource.DEFAULT_PROBE_TIMEOUT_MS,
+    onWebDavProbeSuccess: () -> Unit = {},
+): PlaybackInfo {
+    if (shouldProbeWebDav && src is WebDavSource) {
+        try {
+            withTimeout(probeTimeoutMs + 500L) {
+                src.probeReachable(probeTimeoutMs)
+            }
+        } catch (te: TimeoutCancellationException) {
+            throw SourceUnavailableException("WebDAV probe timed out", te)
+        }
+        onWebDavProbeSuccess()
+    }
+    return withContext(Dispatchers.IO) {
+        val base = src.playback(itemId)
+        base.copy(
+            title = fallbackTitle?.takeIf { it.isNotBlank() } ?: base.title,
+            startPositionMs = startMs,
+        )
     }
 }
 

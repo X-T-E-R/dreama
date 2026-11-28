@@ -902,9 +902,13 @@ fun LibraryPosterCard(
     modifier: Modifier = Modifier,
     width: Dp = 172.dp,
     height: Dp = 258.dp,
+    onHoverChanged: ((Boolean) -> Unit)? = null,
 ) {
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
+    if (onHoverChanged != null) {
+        LaunchedEffect(hovered) { onHoverChanged(hovered) }
+    }
     val scale = hoverScale(hovered, 1.06f, 140)
     MetaArtBox(
         locator = posterUrl,
