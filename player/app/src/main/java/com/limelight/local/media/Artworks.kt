@@ -8,6 +8,12 @@ import android.net.Uri
 import android.os.Build
 import android.util.LruCache
 import com.limelight.LimeLog
+import com.limelight.local.WebDav
+import com.limelight.local.library.MetaArtCache
+import com.limelight.local.library.MetaArtKind
+import com.limelight.local.library.SidecarArtLocator
+import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.TmdbLogSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -47,6 +53,134 @@ object Artworks {
     fun putCachedByKey(cacheKey: String, bitmap: Bitmap) {
         memory.put(cacheKey, bitmap)
     }
+
+    /**
+     * Loads a library metadata artwork (TMDB relative path `/abc.jpg` or `sidecar://...` locator)
+     * backed by `cacheDir/meta-art/` (400 MB LRU) and in-memory LruCache.
+     *
+     * Never permanently poisons [failed] on transient download errors — TMDB image CDN failures
+     * obey [TmdbClient.imageBackoff] (1m -> 5m -> 30m -> 2h -> 6h) so the UI shows the generated
+     * poster until connectivity recovers.
+     */
+    suspend fun loadMetaArt(
+        context: Context,
+        locator: String?,
+        kind: MetaArtKind,
+        tmdbClient: TmdbClient = TmdbClient.get(context),
+    ): Bitmap? {
+        val key = MetaArtCache.cacheKey(locator, kind) ?: return null
+        memory.get(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val dir = MetaArtCache.cacheDir(context)
+            val cachedFile = MetaArtCache.getFileIfPresent(dir, key)
+            val fromDisk = cachedFile?.let { decodeFileScaled(it, kind.maxPx) }
+            if (fromDisk != null) {
+                memory.put(key, fromDisk)
+                return@withContext fromDisk
+            }
+            val bytes = decoders.withPermit {
+                fetchMetaArtBytes(context, locator!!, kind, tmdbClient)
+            } ?: return@withContext null
+            val saved = MetaArtCache.putBytes(dir, key, bytes)
+            val bmp = (saved?.let { decodeFileScaled(it, kind.maxPx) }
+                ?: decodeBytesScaled(bytes, kind.maxPx))
+            if (bmp != null) {
+                memory.put(key, bmp)
+            }
+            bmp
+        }
+    }
+
+    /**
+     * Prefetches ONLY poster (`w342`) raw bytes into `cacheDir/meta-art/` during library scan
+     * without decoding into the in-memory bitmap cache (spec: ~30 KB per poster, backdrop/profile/
+     * still are loaded on demand).
+     */
+    suspend fun prefetchMetaPoster(
+        context: Context,
+        locator: String?,
+        tmdbClient: TmdbClient = TmdbClient.get(context),
+    ): Boolean {
+        val key = MetaArtCache.cacheKey(locator, MetaArtKind.POSTER) ?: return false
+        return withContext(Dispatchers.IO) {
+            val dir = MetaArtCache.cacheDir(context)
+            if (MetaArtCache.getFileIfPresent(dir, key) != null) return@withContext true
+            val bytes = fetchMetaArtBytes(context, locator!!, MetaArtKind.POSTER, tmdbClient)
+                ?: return@withContext false
+            MetaArtCache.putBytes(dir, key, bytes) != null
+        }
+    }
+
+    private fun fetchMetaArtBytes(
+        context: Context,
+        locator: String,
+        kind: MetaArtKind,
+        tmdbClient: TmdbClient,
+    ): ByteArray? {
+        if (MetaArtCache.isTmdbRelativePath(locator)) {
+            if (tmdbClient.imageBackoff.isCoolingDown()) return null
+            val url = MetaArtCache.buildTmdbImageUrl(tmdbClient.imageBaseUrl(), locator, kind)
+            return try {
+                val req = Request.Builder().url(url).build()
+                http.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        tmdbClient.imageBackoff.reset()
+                        resp.body.bytes().takeIf { it.isNotEmpty() }
+                    } else {
+                        if (resp.code >= 500 || resp.code == 429) {
+                            tmdbClient.imageBackoff.recordFailure()
+                        }
+                        null
+                    }
+                }
+            } catch (e: Exception) {
+                tmdbClient.imageBackoff.recordFailure()
+                LimeLog.warning(
+                    TmdbLogSanitizer.redact("depth3d: meta-art fetch failed (${e.javaClass.simpleName})"),
+                )
+                null
+            }
+        }
+        val sidecar = SidecarArtLocator.decode(locator)
+        if (sidecar != null) {
+            return when (sidecar.sourceId) {
+                WebDavSource.ID -> {
+                    val server = WebDav.load(context) ?: return null
+                    runCatching { WebDav.readBytes(server, sidecar.path, MAX_META_ART_BYTES) }.getOrNull()
+                }
+                LocalVideoSource.ID -> {
+                    val f = File(sidecar.path)
+                    if (f.isFile && f.canRead() && f.length() in 1..MAX_META_ART_BYTES) {
+                        runCatching { f.readBytes() }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        }
+        return null
+    }
+
+    private fun decodeFileScaled(file: File, maxPx: Int): Bitmap? {
+        val bmp = decodeFile(file) ?: return null
+        return scaleDown(bmp, maxPx)
+    }
+
+    private fun decodeBytesScaled(bytes: ByteArray, maxPx: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        return scaleDown(bmp, maxPx)
+    }
+
+    private fun scaleDown(b: Bitmap, maxPx: Int): Bitmap {
+        val longSide = maxOf(b.width, b.height)
+        if (longSide <= maxPx) return b
+        val f = maxPx.toFloat() / longSide
+        return Bitmap.createScaledBitmap(b, (b.width * f).toInt().coerceAtLeast(1), (b.height * f).toInt().coerceAtLeast(1), true)
+    }
+
+    private const val MAX_META_ART_BYTES = 10 * 1024 * 1024
 
     suspend fun load(context: Context, art: Artwork, size: Size): Bitmap? {
         if (art.sourceKind == SourceKind.PLUGIN) {

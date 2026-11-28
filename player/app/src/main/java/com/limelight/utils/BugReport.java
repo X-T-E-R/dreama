@@ -6,6 +6,7 @@ import android.preference.PreferenceManager;
 
 import com.limelight.BuildConfig;
 import com.limelight.FileLog;
+import com.limelight.local.library.TmdbLogSanitizer;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.io.BufferedReader;
@@ -319,10 +320,17 @@ public final class BugReport {
         BufferedReader in = new BufferedReader(new InputStreamReader(
                 new FileInputStream(log), StandardCharsets.UTF_8));
         try {
-            char[] chunk = new char[16384];
-            int read;
-            while ((read = in.read(chunk)) > 0) {
-                out.write(chunk, 0, read);
+            StringBuilder lineBuf = new StringBuilder(256);
+            int ch;
+            while ((ch = in.read()) != -1) {
+                lineBuf.append((char) ch);
+                if (ch == '\n' || lineBuf.length() >= 16384) {
+                    out.write(TmdbLogSanitizer.redactLogText(lineBuf.toString()));
+                    lineBuf.setLength(0);
+                }
+            }
+            if (lineBuf.length() > 0) {
+                out.write(TmdbLogSanitizer.redactLogText(lineBuf.toString()));
             }
         } finally {
             in.close();
@@ -382,7 +390,7 @@ public final class BugReport {
             text.insert(0, "----- cut to the newest " + limit + " of the logs, the oldest "
                     + leftOut + " bytes left out -----\n");
         }
-        return text.toString();
+        return TmdbLogSanitizer.redactLogText(text.toString());
     }
 
     // Where the first whole line in a slice starts: after its first newline,

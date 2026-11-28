@@ -1,5 +1,7 @@
 package com.limelight.utils;
 
+import com.limelight.local.library.TmdbLogSanitizer;
+
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -600,5 +602,42 @@ public class BugReportTest {
                 BugReport.shortPath("/storage/emulated/0/Download/MoonlightXR/moonlight-xr-report-1.txt"));
         assertEquals("/data/user/0/x.txt", BugReport.shortPath("/data/user/0/x.txt"));
         assertNull(BugReport.shortPath(null));
+    }
+
+    @Test
+    public void redactsTmdbSecretsFromExportedLogsAndReportFile() throws IOException {
+        String fakeV3 = "test-bugreport-tmdb-v3-not-real-7711";
+        String fakeV4 = "eyJhbGciOiJIUzI1NiJ9.test-bugreport-tmdb-v4-not-real.sig7711";
+        TmdbLogSanitizer.registerSecret(fakeV3);
+        TmdbLogSanitizer.registerSecret(fakeV4);
+
+        File log = folder.newFile("moonlight.log");
+        String content = "line1 normal ok\n"
+                + "line2 https://api.tmdb.org/3/movie/1?api_key=" + fakeV3 + "\n"
+                + "line3 Authorization: Bearer " + fakeV4 + "\n";
+        try (FileOutputStream out = new FileOutputStream(log)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+
+        String collected = BugReport.logText(new File[] { log }, BugReport.LOG_MAX_BYTES);
+        assertTrue(collected.contains("line1 normal ok"));
+        assertFalse("v3 key leaked in BugReport.logText", collected.contains(fakeV3));
+        assertFalse("v4 token leaked in BugReport.logText", collected.contains(fakeV4));
+
+        File outDir = folder.newFolder("out-redacted");
+        File written = BugReport.write(outDir, NAME, "summary\n", new File[] { log });
+        byte[] bytes = new byte[(int) written.length()];
+        try (FileInputStream in = new FileInputStream(written)) {
+            int off = 0;
+            while (off < bytes.length) {
+                int n = in.read(bytes, off, bytes.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+        }
+        String fileText = new String(bytes, StandardCharsets.UTF_8);
+        assertTrue(fileText.contains("line1 normal ok"));
+        assertFalse("v3 key leaked in BugReport.write", fileText.contains(fakeV3));
+        assertFalse("v4 token leaked in BugReport.write", fileText.contains(fakeV4));
     }
 }
