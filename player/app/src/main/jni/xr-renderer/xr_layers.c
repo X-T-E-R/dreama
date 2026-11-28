@@ -316,22 +316,78 @@ static void logWarpStats(XrCtx* ctx) {
                      ctx->gpuCubicOffTotalNs / (double)ctx->gpuCubicOffSamples / 1e6,
                      ctx->gpuCubicOffSamples);
         }
+        char contourLine[192];
+        contourLine[0] = '\0';
+        {
+            size_t pos = 0;
+            size_t cap = sizeof(contourLine);
+            int n = 0;
+            if (ctx->gpuJbuBoxSamples[1] > 0 && ctx->gpuJbuBoxSamples[0] > 0) {
+                n = snprintf(contourLine + pos, cap - pos,
+                             ", jbubox 1 %.2f ms (%ld) / 0 %.2f ms (%ld)",
+                             ctx->gpuJbuBoxNs[1] / (double)ctx->gpuJbuBoxSamples[1] / 1e6,
+                             ctx->gpuJbuBoxSamples[1],
+                             ctx->gpuJbuBoxNs[0] / (double)ctx->gpuJbuBoxSamples[0] / 1e6,
+                             ctx->gpuJbuBoxSamples[0]);
+            }
+            else {
+                int jbVal = ctx->gpuJbuBoxSamples[1] > 0 ? 1
+                          : (ctx->gpuJbuBoxSamples[0] > 0 ? 0 : ctx->depthJbuBox);
+                n = snprintf(contourLine + pos, cap - pos, ", jbubox=%d", jbVal);
+            }
+            if (n > 0) {
+                pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1);
+            }
+            int dcModes = (ctx->gpuDepthCubicSamples[0] > 0 ? 1 : 0)
+                        + (ctx->gpuDepthCubicSamples[1] > 0 ? 1 : 0)
+                        + (ctx->gpuDepthCubicSamples[2] > 0 ? 1 : 0);
+            if (dcModes > 1 && pos + 1 < cap) {
+                n = snprintf(contourLine + pos, cap - pos, ", depthcubic");
+                if (n > 0) {
+                    pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1);
+                }
+                int first = 1;
+                for (int m = 0; m <= 2 && pos + 1 < cap; m++) {
+                    if (ctx->gpuDepthCubicSamples[m] > 0) {
+                        n = snprintf(contourLine + pos, cap - pos,
+                                     "%s %d %.2f ms (%ld)",
+                                     first ? "" : " /", m,
+                                     ctx->gpuDepthCubicNs[m] / (double)ctx->gpuDepthCubicSamples[m] / 1e6,
+                                     ctx->gpuDepthCubicSamples[m]);
+                        if (n > 0) {
+                            pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1);
+                        }
+                        first = 0;
+                    }
+                }
+            }
+            else if (pos + 1 < cap) {
+                int dcVal = depthWarpDepthCubicEffective(ctx->depthCubicOverride, ctx->videoWidth);
+                for (int m = 0; m <= 2; m++) {
+                    if (ctx->gpuDepthCubicSamples[m] > 0) {
+                        dcVal = m;
+                        break;
+                    }
+                }
+                snprintf(contourLine + pos, cap - pos, " depthcubic=%d", dcVal);
+            }
+        }
         // Submit is the wall clock around the draw calls, which is only
         // how long the driver took to queue them. GPU is the real cost.
         if (ctx->gpuSamples > 0) {
-            LOGI("XR warp: %ld frames, GPU avg %.2f ms, GPU max %.2f ms, submit avg %.2f ms, dropped %ld%s%s",
+            LOGI("XR warp: %ld frames, GPU avg %.2f ms, GPU max %.2f ms, submit avg %.2f ms, dropped %ld%s%s%s",
                  ctx->statFrames, ctx->gpuTotalNs / (double)ctx->gpuSamples / 1e6,
                  ctx->gpuMaxNs / 1e6,
                  ctx->statTotalNs / (double)ctx->statFrames / 1e6,
-                 ctx->gpuDropped, cubicLine, roomLine);
+                 ctx->gpuDropped, cubicLine, contourLine, roomLine);
         }
         else {
             // The raw value says which way the driver failed: zeros and
             // wrapped negatives are different diseases
-            LOGI("XR warp: %ld frames, submit avg %.2f ms, max %.2f ms (no GPU timer, dropped %ld, last raw %llu)%s",
+            LOGI("XR warp: %ld frames, submit avg %.2f ms, max %.2f ms (no GPU timer, dropped %ld, last raw %llu)%s%s",
                  ctx->statFrames, ctx->statTotalNs / (double)ctx->statFrames / 1e6,
                  ctx->statMaxNs / 1e6, ctx->gpuDropped,
-                 (unsigned long long)ctx->gpuLastDroppedNs, roomLine);
+                 (unsigned long long)ctx->gpuLastDroppedNs, contourLine, roomLine);
         }
         ctx->statFrames = 0;
         ctx->statTotalNs = 0;
@@ -343,6 +399,14 @@ static void logWarpStats(XrCtx* ctx) {
         ctx->gpuCubicOnSamples = 0;
         ctx->gpuCubicOffTotalNs = 0;
         ctx->gpuCubicOffSamples = 0;
+        for (int i = 0; i < 2; i++) {
+            ctx->gpuJbuBoxNs[i] = 0;
+            ctx->gpuJbuBoxSamples[i] = 0;
+        }
+        for (int i = 0; i < 3; i++) {
+            ctx->gpuDepthCubicNs[i] = 0;
+            ctx->gpuDepthCubicSamples[i] = 0;
+        }
         ctx->gpuDropped = 0;
         ctx->roomGpuTotalNs = 0;
         ctx->roomGpuSamples = 0;

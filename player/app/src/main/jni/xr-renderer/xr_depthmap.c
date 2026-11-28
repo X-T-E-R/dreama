@@ -2230,12 +2230,77 @@ int depthEffectiveEdgeFadePx(int autoActive, int edgeFadeOverridePx) {
     return autoActive ? DEPTH_EDGE_FADE_AUTOCONV_PX : DEPTH_EDGE_FADE_DEFAULT_PX;
 }
 
-int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW) {
-    int fallback = startupVideoW > 0 ? startupVideoW : 1;
+void depthWarpSourceSize(int use2D, int alignRingW, int alignRingH,
+                         int sourceVideoW, int sourceVideoH,
+                         int startupVideoW, int startupVideoH,
+                         int* outW, int* outH) {
+    int fallbackW = startupVideoW > 0 ? startupVideoW : 1;
+    int fallbackH = startupVideoH > 0 ? startupVideoH : 1;
+    int w, h;
     if (use2D) {
-        return alignRingW > 0 ? alignRingW : fallback;
+        w = alignRingW > 0 ? alignRingW : fallbackW;
+        h = alignRingH > 0 ? alignRingH : fallbackH;
     }
-    return sourceVideoW > 0 ? sourceVideoW : fallback;
+    else {
+        w = sourceVideoW > 0 ? sourceVideoW : fallbackW;
+        h = sourceVideoH > 0 ? sourceVideoH : fallbackH;
+    }
+    if (outW != NULL) *outW = w;
+    if (outH != NULL) *outH = h;
+}
+
+int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW) {
+    int w = 1;
+    depthWarpSourceSize(use2D, alignRingW, 1, sourceVideoW, 1, startupVideoW, 1, &w, NULL);
+    return w;
+}
+
+void depthUpsampleSrcTexel(int use2D, int alignRingW, int alignRingH,
+                           int sourceVideoW, int sourceVideoH,
+                           int startupVideoW, int startupVideoH,
+                           float* outTexelX, float* outTexelY) {
+    int w = 1, h = 1;
+    depthWarpSourceSize(use2D, alignRingW, alignRingH,
+                        sourceVideoW, sourceVideoH,
+                        startupVideoW, startupVideoH,
+                        &w, &h);
+    if (outTexelX != NULL) *outTexelX = 1.0f / (float)w;
+    if (outTexelY != NULL) *outTexelY = 1.0f / (float)h;
+}
+
+int depthWarpDepthCubicDefault(int videoWidth) {
+    return (videoWidth > DEPTH_CUBIC_ALL_MAX_WIDTH) ? DEPTH_CUBIC_LAST : DEPTH_CUBIC_ALL;
+}
+
+int depthWarpDepthCubicEffective(int overrideMode, int videoWidth) {
+    if (overrideMode >= DEPTH_CUBIC_OFF && overrideMode <= DEPTH_CUBIC_ALL) {
+        return overrideMode;
+    }
+    return depthWarpDepthCubicDefault(videoWidth);
+}
+
+int depthParseJbuBoxKnob(const char* value, int defaultVal) {
+    if (value == NULL || value[0] == '\0') {
+        return defaultVal;
+    }
+    char* end = NULL;
+    long v = strtol(value, &end, 10);
+    if (end != value && *end == '\0' && (v == 0 || v == 1)) {
+        return (int)v;
+    }
+    return defaultVal;
+}
+
+int depthParseDepthCubicKnob(const char* value) {
+    if (value == NULL || value[0] == '\0' || strcmp(value, "auto") == 0) {
+        return -1;
+    }
+    char* end = NULL;
+    long v = strtol(value, &end, 10);
+    if (end != value && *end == '\0' && v >= DEPTH_CUBIC_OFF && v <= DEPTH_CUBIC_ALL) {
+        return (int)v;
+    }
+    return -1;
 }
 
 void depthAutoConvSnapTrackerInit(DepthAutoConvSnapTracker* t) {
@@ -2275,7 +2340,7 @@ uint64_t depthAutoConvSnapTrackerStep(DepthAutoConvSnapTracker* t, int rangeRese
 int depthAutoConvShouldSnap(const DepthAutoConvFilter* f, uint64_t mapSnapSeq,
                             uint64_t* lastSeenSnapSeq) {
     int snap = (f == NULL || !f->initialized) ? 1 : 0;
-    if (lastSeenSnapSeq != NULL && mapSnapSeq != *lastSeenSnapSeq) {
+    if (lastSeenSnapSeq != NULL && mapSnapSeq > *lastSeenSnapSeq) {
         snap = 1;
         *lastSeenSnapSeq = mapSnapSeq;
     }
@@ -2556,6 +2621,301 @@ void depthWarpSampleRowCatmullRom(const float* rowRgb, int width, float uvX,
         if (res < lo) res = lo;
         if (res > hi) res = hi;
         outRgb[c] = res;
+    }
+}
+
+static float quantizeUnorm8(float v) {
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return floorf(v * 255.0f + 0.5f) / 255.0f;
+}
+
+static float clampfRef(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void sampleBilinearRgb(const float* imgRgb, int w, int h, float u, float v, float out[3]) {
+    float fx = clampfRef(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    float fy = clampfRef(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    const float* p00 = imgRgb + ((size_t)y0 * (size_t)w + (size_t)x0) * 3u;
+    const float* p10 = imgRgb + ((size_t)y0 * (size_t)w + (size_t)x1) * 3u;
+    const float* p01 = imgRgb + ((size_t)y1 * (size_t)w + (size_t)x0) * 3u;
+    const float* p11 = imgRgb + ((size_t)y1 * (size_t)w + (size_t)x1) * 3u;
+    for (int c = 0; c < 3; c++) {
+        float top = p00[c] + tx * (p10[c] - p00[c]);
+        float bot = p01[c] + tx * (p11[c] - p01[c]);
+        out[c] = top + ty * (bot - top);
+    }
+}
+
+static float sampleBilinearScalar(const float* img, int w, int h, float u, float v) {
+    float fx = clampfRef(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    float fy = clampfRef(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float a00 = img[(size_t)y0 * (size_t)w + (size_t)x0];
+    float a10 = img[(size_t)y0 * (size_t)w + (size_t)x1];
+    float a01 = img[(size_t)y1 * (size_t)w + (size_t)x0];
+    float a11 = img[(size_t)y1 * (size_t)w + (size_t)x1];
+    float r0 = a00 + tx * (a10 - a00);
+    float r1 = a01 + tx * (a11 - a01);
+    return r0 + ty * (r1 - r0);
+}
+
+static void sampleBilinearRg(const float* imgRg, int w, int h, float u, float v, float out[2]) {
+    float fx = clampfRef(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    float fy = clampfRef(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    const float* p00 = imgRg + ((size_t)y0 * (size_t)w + (size_t)x0) * 2u;
+    const float* p10 = imgRg + ((size_t)y0 * (size_t)w + (size_t)x1) * 2u;
+    const float* p01 = imgRg + ((size_t)y1 * (size_t)w + (size_t)x0) * 2u;
+    const float* p11 = imgRg + ((size_t)y1 * (size_t)w + (size_t)x1) * 2u;
+    for (int c = 0; c < 2; c++) {
+        float r0 = p00[c] + tx * (p10[c] - p00[c]);
+        float r1 = p01[c] + tx * (p11[c] - p01[c]);
+        out[c] = r0 + ty * (r1 - r0);
+    }
+}
+
+static void splineAxisRef(float t, float out[3]) {
+    float base = floorf(t);
+    float f = t - base;
+    float f2 = f * f;
+    float g0 = 5.0f + f * (-3.0f + f * (-3.0f + 2.0f * f));
+    float w1 = 4.0f + f2 * (-6.0f + 3.0f * f);
+    out[0] = base - 0.5f + w1 / g0;
+    out[1] = base + 1.5f + f2 * f / (6.0f - g0);
+    out[2] = g0 / 6.0f;
+}
+
+void depthJbuUpsampleRef(const float* colorRgb, int vidW, int vidH,
+                         const float* guideDepthRgba, int dw, int dh,
+                         int upW, int upH, float sigmaR, int jbuBox,
+                         float* outDepth) {
+    if (colorRgb == NULL || guideDepthRgba == NULL || outDepth == NULL
+            || vidW <= 0 || vidH <= 0 || dw <= 0 || dh <= 0 || upW <= 0 || upH <= 0) {
+        return;
+    }
+    const float sigmaS = 1.5f;
+    const float inv2SigS2 = 1.0f / (2.0f * sigmaS * sigmaS);
+    const float inv2SigR2 = 1.0f / (2.0f * sigmaR * sigmaR);
+    const float texelX = 1.0f / (float)vidW;
+    const float texelY = 1.0f / (float)vidH;
+    const float tapLoX = 0.5f * texelX;
+    const float tapLoY = 0.5f * texelY;
+    const float tapHiX = fmaxf(1.0f - tapLoX, tapLoX);
+    const float tapHiY = fmaxf(1.0f - tapLoY, tapLoY);
+
+    for (int y = 0; y < upH; y++) {
+        float vy = ((float)y + 0.5f) / (float)upH;
+        float lpy = vy * (float)dh - 0.5f;
+        int baseY = (int)floorf(lpy);
+        for (int x = 0; x < upW; x++) {
+            float vx = ((float)x + 0.5f) / (float)upW;
+            float lpx = vx * (float)dw - 0.5f;
+            int baseX = (int)floorf(lpx);
+
+            float hi[3] = { 0.0f, 0.0f, 0.0f };
+            if (jbuBox) {
+                for (int k = 0; k < 4; k++) {
+                    float ox = ((k & 1) != 0 ? 1.0f : -1.0f) * texelX;
+                    float oy = ((k & 2) != 0 ? 1.0f : -1.0f) * texelY;
+                    float tcx = clampfRef(vx + ox, tapLoX, tapHiX);
+                    float tcy = clampfRef(vy + oy, tapLoY, tapHiY);
+                    float tap[3];
+                    sampleBilinearRgb(colorRgb, vidW, vidH, tcx, tcy, tap);
+                    hi[0] += tap[0];
+                    hi[1] += tap[1];
+                    hi[2] += tap[2];
+                }
+                hi[0] *= 0.25f;
+                hi[1] *= 0.25f;
+                hi[2] *= 0.25f;
+            }
+            else {
+                sampleBilinearRgb(colorRgb, vidW, vidH, vx, vy, hi);
+            }
+
+            float num = 0.0f;
+            float den = 0.0f;
+            for (int dy = -2; dy <= 2; dy++) {
+                int qy = baseY + dy;
+                if (qy < 0) qy = 0;
+                if (qy >= dh) qy = dh - 1;
+                float offY = (float)qy - lpy;
+                for (int dx = -2; dx <= 2; dx++) {
+                    int qx = baseX + dx;
+                    if (qx < 0) qx = 0;
+                    if (qx >= dw) qx = dw - 1;
+                    float offX = (float)qx - lpx;
+                    const float* s = guideDepthRgba + ((size_t)qy * (size_t)dw + (size_t)qx) * 4u;
+                    float ws = expf(-(offX * offX + offY * offY) * inv2SigS2);
+                    float dr = hi[0] - s[0];
+                    float dg = hi[1] - s[1];
+                    float db = hi[2] - s[2];
+                    float wr = expf(-(dr * dr + dg * dg + db * db) * inv2SigR2);
+                    float w = ws * wr;
+                    num += w * s[3];
+                    den += w;
+                }
+            }
+            float d = num / (den > 1e-6f ? den : 1e-6f);
+            outDepth[(size_t)y * (size_t)upW + (size_t)x] = quantizeUnorm8(d);
+        }
+    }
+}
+
+void depthOffsetSearchRef(const float* upDepth, int upW, int upH,
+                          float dispTexels, float convergence,
+                          float* outOffsetsRg) {
+    if (upDepth == NULL || outOffsetsRg == NULL || upW <= 0 || upH <= 0) {
+        return;
+    }
+    int reach = (int)ceilf(fabsf(dispTexels)
+            * fmaxf(convergence, 1.0f - convergence)) + 2;
+    for (int y = 0; y < upH; y++) {
+        const float* row = upDepth + (size_t)y * (size_t)upW;
+        for (int x = 0; x < upW; x++) {
+            float here = row[x];
+            for (int eye = 0; eye < 2; eye++) {
+                float disp = (eye == 0) ? dispTexels : -dispTexels;
+                float bestD = -1.0f;
+                float bestOff = -disp * (here - convergence);
+                int xStart = x - reach;
+                if (xStart < 0) xStart = 0;
+                if (xStart >= upW) xStart = upW - 1;
+                float pd = row[xStart];
+                float pe = (float)(-reach) + disp * (pd - convergence);
+                for (int t = -reach + 1; t <= reach; t++) {
+                    int xt = x + t;
+                    if (xt < 0) xt = 0;
+                    if (xt >= upW) xt = upW - 1;
+                    float cd = row[xt];
+                    float ce = (float)t + disp * (cd - convergence);
+                    float span = ce - pe;
+                    if (pe * ce <= 0.0f && fabsf(span) > 1e-6f) {
+                        float f = clampfRef(-pe / span, 0.0f, 1.0f);
+                        float rd = pd + f * (cd - pd);
+                        if (rd > bestD) {
+                            bestD = rd;
+                            bestOff = (float)(t - 1) + f;
+                        }
+                    }
+                    pd = cd;
+                    pe = ce;
+                }
+                float enc = bestOff / (2.0f * (float)reach) + 0.5f;
+                outOffsetsRg[((size_t)y * (size_t)upW + (size_t)x) * 2u + (size_t)eye] =
+                        quantizeUnorm8(enc);
+            }
+        }
+    }
+}
+
+void depthWarpNewtonRef(const float* colorRgb, int vidW, int vidH,
+                        const float* upDepth, const float* offsetsRg,
+                        int upW, int upH, float separation, float convergence,
+                        int eyeIndex, int depthCubicMode, float* outRgb) {
+    if (colorRgb == NULL || upDepth == NULL || offsetsRg == NULL || outRgb == NULL
+            || vidW <= 0 || vidH <= 0 || upW <= 0 || upH <= 0) {
+        return;
+    }
+    const float dispTexels = separation * (float)upW;
+    const float uDisparity = (eyeIndex == 0) ? separation : -separation;
+    const int reach = (int)ceilf(fabsf(dispTexels)
+            * fmaxf(convergence, 1.0f - convergence)) + 2;
+    const float h = 1.0f / (float)vidW;
+    const float actUvMinX = 0.5f / (float)upW;
+    const float actUvMaxX = ((float)upW - 0.5f) / (float)upW;
+    const float actUvMinY = 0.5f / (float)upH;
+    const float actUvMaxY = ((float)upH - 0.5f) / (float)upH;
+    const float depthTexelX = 1.0f / (float)upW;
+    const float edgeFade = (float)DEPTH_EDGE_FADE_DEFAULT_PX / (float)vidW;
+    const float clampLo = 0.5f / (float)vidW;
+    const float clampHi = 1.0f - clampLo;
+
+    for (int y = 0; y < vidH; y++) {
+        float vy = ((float)y + 0.5f) / (float)vidH;
+        float depthRowY0 = 0.0f, depthRowY1 = 0.0f, depthRowW = 0.0f;
+        if (depthCubicMode > 0) {
+            float sy[3];
+            splineAxisRef(vy * (float)upH - 0.5f, sy);
+            depthRowY0 = clampfRef(sy[0] / (float)upH, actUvMinY, actUvMaxY);
+            depthRowY1 = clampfRef(sy[1] / (float)upH, actUvMinY, actUvMaxY);
+            depthRowW = sy[2];
+        }
+        const float* srcRow = colorRgb + (size_t)y * (size_t)vidW * 3u;
+        float* dstRow = outRgb + (size_t)y * (size_t)vidW * 3u;
+        for (int x = 0; x < vidW; x++) {
+            float vx = ((float)x + 0.5f) / (float)vidW;
+            float distEdge = fminf(vx, 1.0f - vx);
+            float tEdge = clampfRef(distEdge / fmaxf(edgeFade, 1e-6f), 0.0f, 1.0f);
+            float edgeW = tEdge * tEdge * (3.0f - 2.0f * tEdge);
+            float disp = edgeW * uDisparity;
+
+            float enc[2];
+            sampleBilinearRg(offsetsRg, upW, upH,
+                             clampfRef(vx, actUvMinX, actUvMaxX),
+                             clampfRef(vy, actUvMinY, actUvMaxY), enc);
+            float off = ((eyeIndex == 0) ? enc[0] : enc[1]) - 0.5f;
+            float tcx = clampfRef(vx + edgeW * off * 2.0f * (float)reach / (float)upW,
+                                  0.0f, 1.0f);
+
+            const int last = 1;
+            for (int i = 0; i < 2; i++) {
+                float d0;
+                if (depthCubicMode >= DEPTH_CUBIC_ALL
+                        || (depthCubicMode >= DEPTH_CUBIC_LAST && i == last)) {
+                    float sx[3];
+                    splineAxisRef(tcx * (float)upW - 0.5f, sx);
+                    float hx0 = clampfRef(sx[0] * depthTexelX, actUvMinX, actUvMaxX);
+                    float hx1 = clampfRef(sx[1] * depthTexelX, actUvMinX, actUvMaxX);
+                    float a00 = sampleBilinearScalar(upDepth, upW, upH, hx0, depthRowY0);
+                    float a10 = sampleBilinearScalar(upDepth, upW, upH, hx1, depthRowY0);
+                    float a01 = sampleBilinearScalar(upDepth, upW, upH, hx0, depthRowY1);
+                    float a11 = sampleBilinearScalar(upDepth, upW, upH, hx1, depthRowY1);
+                    float row1 = a11 + sx[2] * (a01 - a11);
+                    float row0 = a10 + sx[2] * (a00 - a10);
+                    d0 = row1 + depthRowW * (row0 - row1);
+                }
+                else {
+                    d0 = sampleBilinearScalar(upDepth, upW, upH,
+                                              clampfRef(tcx, actUvMinX, actUvMaxX),
+                                              clampfRef(vy, actUvMinY, actUvMaxY));
+                }
+                float dm = sampleBilinearScalar(upDepth, upW, upH,
+                                                clampfRef(tcx - h, actUvMinX, actUvMaxX),
+                                                clampfRef(vy, actUvMinY, actUvMaxY));
+                float dp = sampleBilinearScalar(upDepth, upW, upH,
+                                                clampfRef(tcx + h, actUvMinX, actUvMaxX),
+                                                clampfRef(vy, actUvMinY, actUvMaxY));
+                float e = (tcx - vx) + disp * (d0 - convergence);
+                float slope = 1.0f + disp * (dp - dm) / (2.0f * h);
+                if (fabsf(slope) < 0.25f) {
+                    slope = 0.25f;
+                }
+                tcx = clampfRef(tcx - clampfRef(e / slope, -4.0f * h, 4.0f * h), 0.0f, 1.0f);
+            }
+
+            tcx = clampfRef(tcx, clampLo, clampHi);
+            depthWarpSampleRowCatmullRom(srcRow, vidW, tcx, clampLo, clampHi,
+                                         dstRow + (size_t)x * 3u);
+        }
     }
 }
 

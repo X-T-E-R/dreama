@@ -8,6 +8,7 @@
 
 #include "check.h"
 #include "xr_depthmap.h"
+#include "xr_shaders.h"
 
 #define N 64
 
@@ -2988,6 +2989,20 @@ static void testAutoConvergence(void) {
     uint64_t sNewVid3 = depthAutoConvSnapTrackerStep(&seekSt, 0, 1, 1, 0);
     CHECK(sNewVid1 == 3 && sNewVid2 == 4 && sNewVid3 == 4);
 
+    // 9b) Aligned-depth fallback to an older map (mapSnapSeq < lastSeenSnapSeq)
+    //     must NOT trigger a spurious snap or roll back lastSeenSnapSeq.
+    CHECK(seekSeen == 2);
+    CHECK(depthAutoConvShouldSnap(&seekFlt, 1, &seekSeen) == 0);
+    CHECK(seekSeen == 2);
+    CHECK(depthAutoConvShouldSnap(&seekFlt, 0, &seekSeen) == 0);
+    CHECK(seekSeen == 2);
+    // Returning to current generation (2) still does not snap
+    CHECK(depthAutoConvShouldSnap(&seekFlt, 2, &seekSeen) == 0);
+    CHECK(seekSeen == 2);
+    // Strictly newer generation (3) snaps and advances lastSeenSnapSeq
+    CHECK(depthAutoConvShouldSnap(&seekFlt, sNewVid1, &seekSeen) == 1);
+    CHECK(seekSeen == 3);
+
     // 10) S3: warp source texture width (OES live adaptive width vs aligned ring width)
     CHECK(depthWarpSourceWidth(0, 1920, 1280, 1920) == 1280);
     CHECK(depthWarpSourceWidth(0, 1920, 3840, 1920) == 3840);
@@ -3111,6 +3126,307 @@ static void testWarpCatmullRom(void) {
     CHECK(fabsf(cubicMid[0] - trueMid) < fabsf(linearMid - trueMid));
 }
 
+static int shaderBracesBalanced(const char* src) {
+    int braces = 0, parens = 0;
+    for (const char* p = src; *p != '\0'; p++) {
+        if (*p == '{') braces++;
+        else if (*p == '}') { if (--braces < 0) return 0; }
+        else if (*p == '(') parens++;
+        else if (*p == ')') { if (--parens < 0) return 0; }
+    }
+    return braces == 0 && parens == 0;
+}
+
+// Verifies shader text for Change A (4x4 box JBU colour reference) and Change B
+// (last-step / all-steps cubic depth read), plus u_srcTexel computation, debug
+// knob parsing, and width-based auto selection.
+static void testDepthEdgeContourConfigAndShaders(void) {
+    // 1) UPSAMPLE_FRAGMENT_SRC (shared by OES upsampleProgram and 2D upsampleProgram2d)
+    CHECK(shaderBracesBalanced(UPSAMPLE_FRAGMENT_SRC));
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform vec2 u_srcTexel;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform float u_jbuBox;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "if (u_jbuBox > 0.5)") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "for (int k = 0; k < 4; k++)") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "* u_srcTexel;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "hi *= 0.25;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "const float SIGMA_S = 1.5;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform float u_sigmaR;") != NULL);
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC, "uniform samplerExternalOES u_texture;") != NULL);
+    // Ensure OES -> 2D shader mirror transformation leaves no stray external sampler/extension
+    CHECK(strstr(UPSAMPLE_FRAGMENT_SRC,
+                 "#extension GL_OES_EGL_image_external_essl3 : require\n") != NULL);
+
+    // 2) FRAGMENT_SRC (shared by OES program and 2D program2d)
+    CHECK(shaderBracesBalanced(FRAGMENT_SRC));
+    const char* cubicFn = strstr(FRAGMENT_SRC, "float depthAtCubic(float x)");
+    const char* depthAtFn = strstr(FRAGMENT_SRC, "float depthAt(float x)");
+    CHECK(cubicFn != NULL && depthAtFn != NULL && cubicFn < depthAtFn);
+    // depthAtCubic must always take the cubic path regardless of u_depthCubic
+    size_t cubicFnLen = (size_t)(depthAtFn - cubicFn);
+    char* cubicFnCopy = malloc(cubicFnLen + 1);
+    CHECK(cubicFnCopy != NULL);
+    memcpy(cubicFnCopy, cubicFn, cubicFnLen);
+    cubicFnCopy[cubicFnLen] = '\0';
+    CHECK(strstr(cubicFnCopy, "u_depthCubic") == NULL);
+    CHECK(strstr(cubicFnCopy, "splineAxis(") != NULL);
+    free(cubicFnCopy);
+    // Cubic row setup stays active whenever u_depthCubic > 0.5 (modes 1 and 2)
+    CHECK(strstr(FRAGMENT_SRC, "if (u_depthCubic > 0.5)") != NULL);
+    // Newton loop uses depthAtCubic on last step (mode 1) or all steps (mode 2),
+    // keeps dm/dp bilinear, and keeps slope floor 0.25 and +-4 px step clamp.
+    CHECK(strstr(FRAGMENT_SRC, "const int last = 1;") != NULL);
+    CHECK(strstr(FRAGMENT_SRC,
+                 "float d0 = (u_depthCubic > 1.5 || (u_depthCubic > 0.5 && i == last))") != NULL);
+    CHECK(strstr(FRAGMENT_SRC, "depthAtCubic(tc.x)") != NULL);
+    CHECK(strstr(FRAGMENT_SRC, "float dm = texture(u_depth, depthUvFor(tc.x - h)).a;") != NULL);
+    CHECK(strstr(FRAGMENT_SRC, "float dp = texture(u_depth, depthUvFor(tc.x + h)).a;") != NULL);
+    CHECK(strstr(FRAGMENT_SRC, "if (abs(slope) < 0.25)") != NULL);
+    CHECK(strstr(FRAGMENT_SRC, "clamp(e / slope, -4.0 * h, 4.0 * h)") != NULL);
+
+    // 3) u_srcTexel computation for 1080p, 4K, cropped cinema, macroblock-cropped OES, and 2D ring
+    float tx = 0.0f, ty = 0.0f;
+    // 1080p OES
+    depthUpsampleSrcTexel(0, 0, 0, 1920, 1080, 1920, 1080, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 1080.0f, 1e-8f);
+    // 4K OES
+    depthUpsampleSrcTexel(0, 0, 0, 3840, 2160, 3840, 2160, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 3840.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 2160.0f, 1e-8f);
+    // Cropped 2.40:1 cinema (1920x800) and 4K scope (3840x1600)
+    depthUpsampleSrcTexel(0, 0, 0, 1920, 800, 1920, 800, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 800.0f, 1e-8f);
+    depthUpsampleSrcTexel(0, 0, 0, 3840, 1600, 3840, 1600, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 3840.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 1600.0f, 1e-8f);
+    // Macroblock-padded startup (1920x1088) overridden by live MediaCodec crop (1920x1080)
+    depthUpsampleSrcTexel(0, 0, 0, 1920, 1080, 1920, 1088, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 1080.0f, 1e-8f);
+    // Adaptive HLS/DASH video size change on OES (1920x1080 -> 1280x720)
+    depthUpsampleSrcTexel(0, 1920, 1080, 1280, 720, 1920, 1080, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 1280.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 720.0f, 1e-8f);
+    // Aligned 2D ring path uses alignRingW x alignRingH (ignoring OES adaptive size)
+    depthUpsampleSrcTexel(1, 1920, 804, 1280, 720, 3840, 2160, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 804.0f, 1e-8f);
+    // Fallback to startup dimensions when live/ring dims are zero
+    depthUpsampleSrcTexel(0, 0, 0, 0, 0, 2560, 1440, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 2560.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 1440.0f, 1e-8f);
+    depthUpsampleSrcTexel(1, 0, 0, 1280, 720, 1920, 1080, &tx, &ty);
+    CHECK_NEAR(tx, 1.0f / 1920.0f, 1e-8f);
+    CHECK_NEAR(ty, 1.0f / 1080.0f, 1e-8f);
+
+    // 4) Knob parsing for debug.dreama.depth.jbubox and debug.dreama.warp.depthcubic
+    CHECK(depthParseJbuBoxKnob(NULL, 1) == 1);
+    CHECK(depthParseJbuBoxKnob("", 1) == 1);
+    CHECK(depthParseJbuBoxKnob("1", 1) == 1);
+    CHECK(depthParseJbuBoxKnob("0", 1) == 0);
+    CHECK(depthParseJbuBoxKnob("2", 1) == 1);
+    CHECK(depthParseJbuBoxKnob("-1", 1) == 1);
+    CHECK(depthParseJbuBoxKnob("abc", 1) == 1);
+    CHECK(depthParseJbuBoxKnob("0x", 1) == 1);
+
+    CHECK(depthParseDepthCubicKnob(NULL) == -1);
+    CHECK(depthParseDepthCubicKnob("") == -1);
+    CHECK(depthParseDepthCubicKnob("auto") == -1);
+    CHECK(depthParseDepthCubicKnob("0") == DEPTH_CUBIC_OFF);
+    CHECK(depthParseDepthCubicKnob("1") == DEPTH_CUBIC_LAST);
+    CHECK(depthParseDepthCubicKnob("2") == DEPTH_CUBIC_ALL);
+    CHECK(depthParseDepthCubicKnob("3") == -1);
+    CHECK(depthParseDepthCubicKnob("-1") == -1);
+    CHECK(depthParseDepthCubicKnob("1x") == -1);
+    CHECK(depthParseDepthCubicKnob("invalid") == -1);
+
+    // 5) Default cubic depth selection by video width (<=1920 -> all steps; >1920 -> last step)
+    CHECK(depthWarpDepthCubicDefault(720) == DEPTH_CUBIC_ALL);
+    CHECK(depthWarpDepthCubicDefault(1280) == DEPTH_CUBIC_ALL);
+    CHECK(depthWarpDepthCubicDefault(1920) == DEPTH_CUBIC_ALL);
+    CHECK(depthWarpDepthCubicDefault(1921) == DEPTH_CUBIC_LAST);
+    CHECK(depthWarpDepthCubicDefault(2560) == DEPTH_CUBIC_LAST);
+    CHECK(depthWarpDepthCubicDefault(3840) == DEPTH_CUBIC_LAST);
+    CHECK(depthWarpDepthCubicEffective(-1, 1920) == DEPTH_CUBIC_ALL);
+    CHECK(depthWarpDepthCubicEffective(-1, 3840) == DEPTH_CUBIC_LAST);
+    CHECK(depthWarpDepthCubicEffective(0, 1920) == DEPTH_CUBIC_OFF);
+    CHECK(depthWarpDepthCubicEffective(1, 1920) == DEPTH_CUBIC_LAST);
+    CHECK(depthWarpDepthCubicEffective(2, 3840) == DEPTH_CUBIC_ALL);
+    CHECK(depthWarpDepthCubicEffective(0, 3840) == DEPTH_CUBIC_OFF);
+}
+
+// Measures straightness (RMS residual from least-squares line fit, in video px)
+// of a warped foreground/background contour across interior scanlines [y0..y1].
+static float measureContourRms(const float* imgRgb, int w, int h,
+                               int y0, int y1, float midLuma) {
+    int count = y1 - y0 + 1;
+    float* xs = malloc((size_t)count * sizeof(float));
+    CHECK(xs != NULL);
+    double sumY = 0.0, sumX = 0.0, sumYY = 0.0, sumYX = 0.0;
+    int valid = 0;
+    for (int y = y0; y <= y1; y++) {
+        const float* row = imgRgb + (size_t)y * (size_t)w * 3u;
+        float found = -1.0f;
+        for (int x = 16; x < w - 16; x++) {
+            float l0 = row[(size_t)x * 3u];
+            float l1 = row[(size_t)(x + 1) * 3u];
+            if ((l0 <= midLuma && l1 >= midLuma) || (l0 >= midLuma && l1 <= midLuma)) {
+                float denom = l1 - l0;
+                float frac = fabsf(denom) > 1e-6f ? (midLuma - l0) / denom : 0.5f;
+                found = (float)x + frac;
+                break;
+            }
+        }
+        CHECK(found > 0.0f);
+        xs[valid] = found;
+        double yy = (double)y;
+        sumY += yy;
+        sumX += (double)found;
+        sumYY += yy * yy;
+        sumYX += yy * (double)found;
+        valid++;
+    }
+    double denom = (double)valid * sumYY - sumY * sumY;
+    double slope = ((double)valid * sumYX - sumY * sumX) / denom;
+    double intercept = (sumX - slope * sumY) / (double)valid;
+    double sqSum = 0.0;
+    for (int i = 0; i < valid; i++) {
+        double y = (double)(y0 + i);
+        double err = (double)xs[i] - (intercept + slope * y);
+        sqSum += err * err;
+    }
+    free(xs);
+    return (float)sqrt(sqSum / (double)valid);
+}
+
+// Synthetic 8-degree straight depth+colour edge matching our GPU shader pipeline:
+// compares old path (point-sampled JBU + bilinear warp depth) against the new
+// path (4x4 box JBU + last-step / all-steps cubic depth) across both stereo eyes
+// and asserts >= 40% contour RMS deviation reduction.
+static void testContour8DegDepthEdge(void) {
+    const int vidW = 320;
+    const int vidH = 256;
+    const int upW = vidW / 4;   // 80 (exact quarter-res)
+    const int upH = vidH / 4;   // 64
+    const int dw = 80;          // ~4 video px per depth model texel (like 512x288 at 1080p)
+    const int dh = 64;
+    const float fgCol[3] = { 0.20f, 0.20f, 0.22f };
+    const float bgCol[3] = { 0.80f, 0.80f, 0.78f };
+    const float fgDepth = 0.75f;
+    const float bgDepth = 0.35f;
+    const float convergence = 0.50f;
+    // 11.52 video px full disparity range (matches default 0.6% * 1920 at 1080p)
+    const float separation = 11.52f / (float)vidW;
+    const float slope8Deg = tanf(8.0f * 3.1415926535f / 180.0f);
+
+    float* colorRgb = malloc((size_t)vidW * (size_t)vidH * 3u * sizeof(float));
+    float* guideDepth = malloc((size_t)dw * (size_t)dh * 4u * sizeof(float));
+    float* upDepthOld = malloc((size_t)upW * (size_t)upH * sizeof(float));
+    float* upDepthNew = malloc((size_t)upW * (size_t)upH * sizeof(float));
+    float* offOld = malloc((size_t)upW * (size_t)upH * 2u * sizeof(float));
+    float* offNew = malloc((size_t)upW * (size_t)upH * 2u * sizeof(float));
+    float* warpOld = malloc((size_t)vidW * (size_t)vidH * 3u * sizeof(float));
+    float* warpNewLast = malloc((size_t)vidW * (size_t)vidH * 3u * sizeof(float));
+    float* warpNewAll = malloc((size_t)vidW * (size_t)vidH * 3u * sizeof(float));
+    CHECK(colorRgb && guideDepth && upDepthOld && upDepthNew && offOld && offNew
+          && warpOld && warpNewLast && warpNewAll);
+
+    // Build video-res frame with an anti-aliased 8-degree straight silhouette
+    for (int y = 0; y < vidH; y++) {
+        float edgeX = 140.0f + ((float)y - 128.0f) * slope8Deg;
+        for (int x = 0; x < vidW; x++) {
+            float signedDist = ((float)x + 0.5f) - edgeX;
+            float bgW = signedDist + 0.5f;
+            if (bgW < 0.0f) bgW = 0.0f;
+            if (bgW > 1.0f) bgW = 1.0f;
+            float* p = colorRgb + ((size_t)y * (size_t)vidW + (size_t)x) * 3u;
+            for (int c = 0; c < 3; c++) {
+                p[c] = fgCol[c] * (1.0f - bgW) + bgCol[c] * bgW;
+            }
+        }
+    }
+
+    // Build low-res guide (4x4 box downscale) and low-res depth map (slightly soft edge)
+    for (int gy = 0; gy < dh; gy++) {
+        float vy = ((float)gy + 0.5f) / (float)dh;
+        for (int gx = 0; gx < dw; gx++) {
+            float vx = ((float)gx + 0.5f) / (float)dw;
+            float cSum[3] = { 0.0f, 0.0f, 0.0f };
+            float dSum = 0.0f;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    float u = vx + ((float)sx - 1.5f) * (0.25f / (float)dw);
+                    float v = vy + ((float)sy - 1.5f) * (0.25f / (float)dh);
+                    int ix = (int)floorf(u * (float)vidW);
+                    int iy = (int)floorf(v * (float)vidH);
+                    if (ix < 0) ix = 0;
+                    if (ix >= vidW) ix = vidW - 1;
+                    if (iy < 0) iy = 0;
+                    if (iy >= vidH) iy = vidH - 1;
+                    const float* cp = colorRgb + ((size_t)iy * (size_t)vidW + (size_t)ix) * 3u;
+                    cSum[0] += cp[0];
+                    cSum[1] += cp[1];
+                    cSum[2] += cp[2];
+                    float edgeX = 140.0f + ((float)iy - 128.0f) * slope8Deg;
+                    float dist = (((float)ix + 0.5f) - edgeX) / 3.0f;
+                    float t = 1.0f / (1.0f + expf(-2.0f * dist));
+                    dSum += fgDepth * (1.0f - t) + bgDepth * t;
+                }
+            }
+            float* gd = guideDepth + ((size_t)gy * (size_t)dw + (size_t)gx) * 4u;
+            gd[0] = cSum[0] / 16.0f;
+            gd[1] = cSum[1] / 16.0f;
+            gd[2] = cSum[2] / 16.0f;
+            gd[3] = dSum / 16.0f;
+        }
+    }
+
+    // Old path: single-tap JBU + bilinear depth read in warp
+    depthJbuUpsampleRef(colorRgb, vidW, vidH, guideDepth, dw, dh, upW, upH,
+                        0.25f, 0, upDepthOld);
+    depthOffsetSearchRef(upDepthOld, upW, upH, separation * (float)upW, convergence, offOld);
+
+    // New path A+B: 4x4 box JBU + last-step cubic depth (4K default) and all-steps cubic (<=1080p)
+    depthJbuUpsampleRef(colorRgb, vidW, vidH, guideDepth, dw, dh, upW, upH,
+                        0.25f, 1, upDepthNew);
+    depthOffsetSearchRef(upDepthNew, upW, upH, separation * (float)upW, convergence, offNew);
+
+    float midRed = 0.5f * (fgCol[0] + bgCol[0]);
+    float rmsOldEyes[2], rmsLastEyes[2], rmsAllEyes[2];
+    for (int eye = 0; eye < 2; eye++) {
+        depthWarpNewtonRef(colorRgb, vidW, vidH, upDepthOld, offOld, upW, upH,
+                           separation, convergence, eye, DEPTH_CUBIC_OFF, warpOld);
+        depthWarpNewtonRef(colorRgb, vidW, vidH, upDepthNew, offNew, upW, upH,
+                           separation, convergence, eye, DEPTH_CUBIC_LAST, warpNewLast);
+        depthWarpNewtonRef(colorRgb, vidW, vidH, upDepthNew, offNew, upW, upH,
+                           separation, convergence, eye, DEPTH_CUBIC_ALL, warpNewAll);
+        rmsOldEyes[eye] = measureContourRms(warpOld, vidW, vidH, 32, vidH - 33, midRed);
+        rmsLastEyes[eye] = measureContourRms(warpNewLast, vidW, vidH, 32, vidH - 33, midRed);
+        rmsAllEyes[eye] = measureContourRms(warpNewAll, vidW, vidH, 32, vidH - 33, midRed);
+    }
+    float rmsOld = sqrtf(0.5f * (rmsOldEyes[0] * rmsOldEyes[0] + rmsOldEyes[1] * rmsOldEyes[1]));
+    float rmsLast = sqrtf(0.5f * (rmsLastEyes[0] * rmsLastEyes[0] + rmsLastEyes[1] * rmsLastEyes[1]));
+    float rmsAll = sqrtf(0.5f * (rmsAllEyes[0] * rmsAllEyes[0] + rmsAllEyes[1] * rmsAllEyes[1]));
+    printf("  8-deg contour RMS (both eyes): old=%.3f px, new(last)=%.3f px (-%.1f%%), new(all)=%.3f px (-%.1f%%)\n",
+           rmsOld, rmsLast, 100.0f * (1.0f - rmsLast / rmsOld),
+           rmsAll, 100.0f * (1.0f - rmsAll / rmsOld));
+    CHECK(rmsOld > 0.35f);
+    CHECK(rmsLast <= 0.60f * rmsOld);
+    CHECK(rmsAll <= 0.60f * rmsOld);
+    CHECK(rmsAll <= rmsLast + 0.01f);
+
+    free(colorRgb);
+    free(guideDepth);
+    free(upDepthOld);
+    free(upDepthNew);
+    free(offOld);
+    free(offNew);
+    free(warpOld);
+    free(warpNewLast);
+    free(warpNewAll);
+}
+
 int main(void) {
     testRobustRange();
     testLowPass();
@@ -3147,5 +3463,7 @@ int main(void) {
     testGpuPostParityWithCpu();
     testAutoConvergence();
     testWarpCatmullRom();
+    testDepthEdgeContourConfigAndShaders();
+    testContour8DegDepthEdge();
     return checksDone("xr_depthmap");
 }

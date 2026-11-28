@@ -185,6 +185,8 @@ static int initUpsample(XrCtx* ctx) {
     ctx->upsampleSharpUniform = glGetUniformLocation(ctx->upsampleProgram, "u_sharp");
     ctx->upsampleCropUniform = glGetUniformLocation(ctx->upsampleProgram, "u_crop");
     ctx->upsampleConvUniform = glGetUniformLocation(ctx->upsampleProgram, "u_convergence");
+    ctx->upsampleSrcTexelUniform = glGetUniformLocation(ctx->upsampleProgram, "u_srcTexel");
+    ctx->upsampleJbuBoxUniform = glGetUniformLocation(ctx->upsampleProgram, "u_jbuBox");
     glUseProgram(ctx->upsampleProgram);
     glUniform1i(glGetUniformLocation(ctx->upsampleProgram, "u_texture"), 0);
     glUniform1i(glGetUniformLocation(ctx->upsampleProgram, "u_depth"), 1);
@@ -193,6 +195,16 @@ static int initUpsample(XrCtx* ctx) {
                 (float)ctx->depthTexW, (float)ctx->depthTexH);
     glUniform4f(ctx->upsampleCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
     glUniform1f(ctx->upsampleConvUniform, ctx->convergence);
+    {
+        float tx = 0.0f, ty = 0.0f;
+        depthUpsampleSrcTexel(
+                0, ctx->alignRingW, ctx->alignRingH,
+                atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed),
+                atomic_load_explicit(&ctx->sourceVideoHeight, memory_order_relaxed),
+                ctx->videoWidth, ctx->videoHeight, &tx, &ty);
+        glUniform2f(ctx->upsampleSrcTexelUniform, tx, ty);
+        glUniform1f(ctx->upsampleJbuBoxUniform, ctx->depthJbuBox ? 1.0f : 0.0f);
+    }
 
     glGenTextures(1, &ctx->upsampleTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->upsampleTexture);
@@ -431,6 +443,16 @@ static void runUpsample(XrCtx* ctx, const float* texMatrix, DepthCropRect crop, 
     glUniform1f(ctx->upsampleSharpUniform, ctx->depthSharp);
     glUniform4f(ctx->upsampleCropUniform, crop.x0, crop.y0, crop.w, crop.h);
     glUniform1f(ctx->upsampleConvUniform, frameConv);
+    {
+        float tx = 0.0f, ty = 0.0f;
+        depthUpsampleSrcTexel(
+                0, ctx->alignRingW, ctx->alignRingH,
+                atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed),
+                atomic_load_explicit(&ctx->sourceVideoHeight, memory_order_relaxed),
+                ctx->videoWidth, ctx->videoHeight, &tx, &ty);
+        glUniform2f(ctx->upsampleSrcTexelUniform, tx, ty);
+        glUniform1f(ctx->upsampleJbuBoxUniform, ctx->depthJbuBox ? 1.0f : 0.0f);
+    }
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -488,6 +510,16 @@ static void runUpsample2D(XrCtx* ctx, GLuint colorTex, GLuint depthTex, DepthCro
     glUniform1f(ctx->upsample2dSharpUniform, ctx->depthSharp);
     glUniform4f(ctx->upsample2dCropUniform, crop.x0, crop.y0, crop.w, crop.h);
     glUniform1f(ctx->upsample2dConvUniform, frameConv);
+    {
+        float tx = 0.0f, ty = 0.0f;
+        depthUpsampleSrcTexel(
+                1, ctx->alignRingW, ctx->alignRingH,
+                atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed),
+                atomic_load_explicit(&ctx->sourceVideoHeight, memory_order_relaxed),
+                ctx->videoWidth, ctx->videoHeight, &tx, &ty);
+        glUniform2f(ctx->upsample2dSrcTexelUniform, tx, ty);
+        glUniform1f(ctx->upsample2dJbuBoxUniform, ctx->depthJbuBox ? 1.0f : 0.0f);
+    }
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
@@ -859,7 +891,12 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // Mono never uses the depth it reads, so it keeps the single fetch
     int warpCubicOn = ctx->warpCubic && eyes == 2 && !nativeStereoSrc
             && ctx->stereoMode != DEPTH_MODE_EYETEST;
-    glUniform1f(uDepthCubic, ctx->depthCubic && eyes == 2 ? 1.0f : 0.0f);
+    int depthCubicMode = (eyes == 2 && !nativeStereoSrc
+            && ctx->stereoMode != DEPTH_MODE_EYETEST)
+            ? depthWarpDepthCubicEffective(ctx->depthCubicOverride, ctx->videoWidth)
+            : DEPTH_CUBIC_OFF;
+    int jbuBoxActive = (upsampling && ctx->depthJbuBox) ? 1 : 0;
+    glUniform1f(uDepthCubic, (float)depthCubicMode);
     glUniform1f(uWarpCubic, warpCubicOn ? 1.0f : 0.0f);
     glUniform1f(uSourceFormat, (float)ctx->stereoSourceFormat);
     glUniform4f(uCrop, slotCrop.x0, slotCrop.y0, slotCrop.w, slotCrop.h);
@@ -1007,6 +1044,8 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
             pfnEndQuery(GL_TIME_ELAPSED_EXT);
             ctx->timerPending[ctx->timerSlot] = 1;
             ctx->timerWarpCubic[ctx->timerSlot] = warpCubicOn;
+            ctx->timerJbuBox[ctx->timerSlot] = jbuBoxActive;
+            ctx->timerDepthCubic[ctx->timerSlot] = depthCubicMode;
             ctx->timerPendingFrames[ctx->timerSlot] = 0;
             ctx->timerSlot = 1 - ctx->timerSlot;
         }
@@ -1036,6 +1075,15 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
                         ctx->gpuCubicOffTotalNs += (int64_t)elapsed;
                         ctx->gpuCubicOffSamples++;
                     }
+                    int jb = ctx->timerJbuBox[other] ? 1 : 0;
+                    ctx->gpuJbuBoxNs[jb] += (int64_t)elapsed;
+                    ctx->gpuJbuBoxSamples[jb]++;
+                    int dc = ctx->timerDepthCubic[other];
+                    if (dc < DEPTH_CUBIC_OFF || dc > DEPTH_CUBIC_ALL) {
+                        dc = DEPTH_CUBIC_OFF;
+                    }
+                    ctx->gpuDepthCubicNs[dc] += (int64_t)elapsed;
+                    ctx->gpuDepthCubicSamples[dc]++;
                     ctx->overlayGpuTotalNs += (int64_t)elapsed;
                     ctx->overlayGpuSamples++;
                     rateBudgetGpu(&ctx->rateBudget, (int64_t)elapsed);
@@ -1285,6 +1333,8 @@ int ensureAlignRingGl(XrCtx* ctx) {
         ctx->upsample2dSharpUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_sharp");
         ctx->upsample2dCropUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_crop");
         ctx->upsample2dConvUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_convergence");
+        ctx->upsample2dSrcTexelUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_srcTexel");
+        ctx->upsample2dJbuBoxUniform = glGetUniformLocation(ctx->upsampleProgram2d, "u_jbuBox");
         glUseProgram(ctx->upsampleProgram2d);
         glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_texture"), 0);
         glUniform1i(glGetUniformLocation(ctx->upsampleProgram2d, "u_depth"), 1);
@@ -1292,6 +1342,16 @@ int ensureAlignRingGl(XrCtx* ctx) {
                     (float)ctx->depthTexW, (float)ctx->depthTexH);
         glUniform4f(ctx->upsample2dCropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
         glUniform1f(ctx->upsample2dConvUniform, ctx->convergence);
+        {
+            float tx = 0.0f, ty = 0.0f;
+            depthUpsampleSrcTexel(
+                    1, ctx->alignRingW, ctx->alignRingH,
+                    atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed),
+                    atomic_load_explicit(&ctx->sourceVideoHeight, memory_order_relaxed),
+                    ctx->videoWidth, ctx->videoHeight, &tx, &ty);
+            glUniform2f(ctx->upsample2dSrcTexelUniform, tx, ty);
+            glUniform1f(ctx->upsample2dJbuBoxUniform, ctx->depthJbuBox ? 1.0f : 0.0f);
+        }
 
         ctx->ambi2dTexMatrixUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_texmatrix");
         ctx->ambi2dCropUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_crop");

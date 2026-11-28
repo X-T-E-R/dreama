@@ -514,6 +514,13 @@ typedef struct {
     int postSeekSnapsRemaining;
 } DepthAutoConvSnapTracker;
 
+// Cubic B-spline depth read modes in FRAGMENT_SRC (u_depthCubic):
+// 0 = off (bilinear), 1 = last Newton step only, 2 = all Newton steps.
+#define DEPTH_CUBIC_OFF  0
+#define DEPTH_CUBIC_LAST 1
+#define DEPTH_CUBIC_ALL  2
+#define DEPTH_CUBIC_ALL_MAX_WIDTH 1920
+
 // Default auto-convergence enablement: ON for local playback, OFF for PC streaming
 // unless debug.dreama.depth.autoconv=1 is explicitly set.
 int depthAutoConvDefaultEnabled(int localMedia);
@@ -524,14 +531,38 @@ int depthEffectiveEdgeFadePx(int autoActive, int edgeFadeOverridePx);
 // 2D ring path uses the ring texture's own width; OES path uses the decoder's
 // live video width (falling back to startup width).
 int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW);
+// Texture dimensions sampled by the warp and JBU upsample passes: aligned 2D
+// ring path uses the ring texture's own dimensions; OES path uses the decoder's
+// live cropped video dimensions (falling back to startup dimensions).
+void depthWarpSourceSize(int use2D, int alignRingW, int alignRingH,
+                         int sourceVideoW, int sourceVideoH,
+                         int startupVideoW, int startupVideoH,
+                         int* outW, int* outH);
+// Computes u_srcTexel = (1/srcW, 1/srcH) for the JBU 4x4 colour reference box
+// (four bilinear taps at +-u_srcTexel cover the 4x4 footprint at quarter-res).
+void depthUpsampleSrcTexel(int use2D, int alignRingW, int alignRingH,
+                           int sourceVideoW, int sourceVideoH,
+                           int startupVideoW, int startupVideoH,
+                           float* outTexelX, float* outTexelY);
+// Auto cubic depth mode by video width: full cubic (2) when <= 1920 wide,
+// last-Newton-step cubic (1) for wider frames (e.g. 1440p / 4K).
+int depthWarpDepthCubicDefault(int videoWidth);
+// Effective cubic depth mode (0/1/2) given explicit override (-1 = auto) and width.
+int depthWarpDepthCubicEffective(int overrideMode, int videoWidth);
+// Parses debug.dreama.depth.jbubox ("0" -> 0, "1" -> 1, unset/invalid -> defaultVal).
+int depthParseJbuBoxKnob(const char* value, int defaultVal);
+// Parses debug.dreama.warp.depthcubic ("0" -> 0, "1" -> 1, "2" -> 2,
+// unset/"auto"/invalid -> -1 for width-based auto).
+int depthParseDepthCubicKnob(const char* value);
 
 void depthAutoConvSnapTrackerInit(DepthAutoConvSnapTracker* t);
 uint64_t depthAutoConvSnapTrackerStep(DepthAutoConvSnapTracker* t, int rangeReset,
                                       uint32_t pairSeekSeq, uint32_t pairNewVideoSeq,
                                       uint32_t pairAlignResetSeq);
 // Render-thread snap predicate: returns 1 on first map (!initialized) or whenever
-// the presented map's monotonic snap counter differs from *lastSeenSnapSeq,
-// updating *lastSeenSnapSeq to mapSnapSeq.
+// the presented map's monotonic snap counter advances past *lastSeenSnapSeq
+// (mapSnapSeq > *lastSeenSnapSeq), updating *lastSeenSnapSeq to mapSnapSeq.
+// Falling back to an older map (mapSnapSeq < *lastSeenSnapSeq) never snaps.
 int depthAutoConvShouldSnap(const DepthAutoConvFilter* f, uint64_t mapSnapSeq,
                             uint64_t* lastSeenSnapSeq);
 
@@ -561,6 +592,22 @@ int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped
 void depthWarpCatmullRomWeights(float f, float outW[4]);
 void depthWarpSampleRowCatmullRom(const float* rowRgb, int width, float uvX,
                                   float clampLo, float clampHi, float outRgb[3]);
+
+// GLSL-equivalent host C references for UPSAMPLE_FRAGMENT_SRC (JBU with optional
+// 4x4 box colour reference), OFFSET_FRAGMENT_SRC (occlusion offset search), and
+// FRAGMENT_SRC (2-step Newton warp with bilinear / last-step cubic / all-steps
+// cubic B-spline depth reads), quantizing intermediate FBO textures to RGBA8.
+void depthJbuUpsampleRef(const float* colorRgb, int vidW, int vidH,
+                         const float* guideDepthRgba, int dw, int dh,
+                         int upW, int upH, float sigmaR, int jbuBox,
+                         float* outDepth);
+void depthOffsetSearchRef(const float* upDepth, int upW, int upH,
+                          float dispTexels, float convergence,
+                          float* outOffsetsRg);
+void depthWarpNewtonRef(const float* colorRgb, int vidW, int vidH,
+                        const float* upDepth, const float* offsetsRg,
+                        int upW, int upH, float separation, float convergence,
+                        int eyeIndex, int depthCubicMode, float* outRgb);
 
 // Extracts every stride-th texel on both axes (centred at stride/2) from a w x h
 // raw top-down depth map into outSub (dimensions outSubW x outSubH).
