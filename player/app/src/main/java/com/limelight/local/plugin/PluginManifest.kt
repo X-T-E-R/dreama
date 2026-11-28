@@ -23,7 +23,8 @@ enum class PluginCapability(val wireName: String) {
     SUBTITLES("subtitles"),
     DANMAKU("danmaku"),
     LIVE("live"),
-    CATEGORIES("categories");
+    CATEGORIES("categories"),
+    METADATA("metadata");
 
     companion object {
         fun fromWire(value: String): PluginCapability? = entries.firstOrNull { it.wireName == value }

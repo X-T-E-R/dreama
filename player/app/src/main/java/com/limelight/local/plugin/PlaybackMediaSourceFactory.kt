@@ -139,6 +139,24 @@ object PluginImages {
         return decodeBoundedBitmap(bytes, maxEdgePx = maxEdgePx, maxPixels = maxPixels)
     }
 
+    /**
+     * Fetches raw image bytes for an image returned by a plugin's `metadata` capability,
+     * enforcing strict `permissions.hosts` whitelist + DNS pinning + redirect-hop validation
+     * + HTTPS downgrade blocking via the plugin's [NetworkPolicy].
+     */
+    suspend fun fetchMetadataArt(
+        source: PluginMediaSource,
+        artwork: Artwork,
+        maxBytes: Int = 10 * 1024 * 1024,
+    ): ByteArray {
+        if (artwork.isVideoFrame) {
+            throw IllegalArgumentException(
+                "插件图片来源禁止使用 isVideoFrame / MediaMetadataRetriever 路径，请使用普通图片地址或占位图",
+            )
+        }
+        return source.createMetadataImageFetcher(maxBytes).fetchBytes(artwork)
+    }
+
     internal fun decodeBoundedBitmap(
         bytes: ByteArray,
         maxEdgePx: Int = DEFAULT_MAX_EDGE_PX,
@@ -504,6 +522,7 @@ internal class SafePluginHttpExecutor(
     baseClient: OkHttpClient = DEFAULT_CLIENT,
     private val userAgent: String = PlaybackMediaSourceFactory.DEFAULT_USER_AGENT,
     private val maxRedirects: Int = 10,
+    private val strictHostWhitelist: Boolean = false,
 ) {
     private val client: OkHttpClient = baseClient.newBuilder()
         .proxy(Proxy.NO_PROXY)
@@ -533,7 +552,11 @@ internal class SafePluginHttpExecutor(
                 rem
             }
             val validated = try {
-                networkPolicy.validateResourceUrl(currentUrl, previousScheme = prevScheme)
+                if (strictHostWhitelist) {
+                    networkPolicy.validateMetadataImageUrl(currentUrl, previousScheme = prevScheme)
+                } else {
+                    networkPolicy.validateResourceUrl(currentUrl, previousScheme = prevScheme)
+                }
             } catch (e: NetworkPolicyException) {
                 throw IOException(e.message, e)
             }
@@ -546,7 +569,12 @@ internal class SafePluginHttpExecutor(
                     if (NetworkPolicy.canonicalizeHost(hostname) == validated.canonicalHost) {
                         return validated.resolvedAddresses
                     }
-                    return networkPolicy.validateResourceUrl("https://$hostname/").resolvedAddresses
+                    val fallback = if (strictHostWhitelist) {
+                        networkPolicy.validateMetadataImageUrl("https://$hostname/")
+                    } else {
+                        networkPolicy.validateResourceUrl("https://$hostname/")
+                    }
+                    return fallback.resolvedAddresses
                 }
             }
             val hopClientBuilder = client.newBuilder().dns(pinnedDns)
@@ -746,8 +774,13 @@ internal class PluginImageFetcher(
     networkPolicy: NetworkPolicy,
     baseClient: OkHttpClient = OkHttpClient(),
     private val maxImageBytes: Int = MAX_IMAGE_BYTES,
+    strictHostWhitelist: Boolean = false,
 ) {
-    private val executor = SafePluginHttpExecutor(networkPolicy, baseClient)
+    private val executor = SafePluginHttpExecutor(
+        networkPolicy = networkPolicy,
+        baseClient = baseClient,
+        strictHostWhitelist = strictHostWhitelist,
+    )
 
     suspend fun fetchBytes(artwork: Artwork): ByteArray = withContext(Dispatchers.IO) {
         val parsed = artwork.url.trim().toHttpUrlOrNull()

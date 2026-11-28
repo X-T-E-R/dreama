@@ -114,6 +114,67 @@ data class LoginPollResult(
     val user: UserProfile? = null,
 )
 
+data class PluginMetaIds(
+    val tmdb: String? = null,
+    val imdb: String? = null,
+    val douban: String? = null,
+)
+
+data class PluginMetaCandidate(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val originalTitle: String? = null,
+    val year: Int? = null,
+    val overview: String? = null,
+    val poster: Artwork? = null,
+    val ids: PluginMetaIds = PluginMetaIds(),
+)
+
+data class PluginMetaRating(
+    val value: Float,
+    val source: String,
+)
+
+data class PluginMetaPerson(
+    val name: String,
+    val role: String? = null,
+    val job: String? = null,
+    val image: Artwork? = null,
+)
+
+data class PluginMetaEpisode(
+    val episode: Int,
+    val name: String? = null,
+    val overview: String? = null,
+    val still: Artwork? = null,
+    val airDate: String? = null,
+)
+
+data class PluginMetaSeason(
+    val season: Int,
+    val name: String? = null,
+    val poster: Artwork? = null,
+    val episodes: List<PluginMetaEpisode> = emptyList(),
+)
+
+data class PluginMetaDetail(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val originalTitle: String? = null,
+    val year: Int? = null,
+    val overview: String? = null,
+    val poster: Artwork? = null,
+    val ids: PluginMetaIds = PluginMetaIds(),
+    val backdrop: Artwork? = null,
+    val rating: PluginMetaRating? = null,
+    val genres: List<String> = emptyList(),
+    val runtimeMin: Int? = null,
+    val people: List<PluginMetaPerson> = emptyList(),
+    val seasons: List<PluginMetaSeason> = emptyList(),
+)
+
 /**
  * Validates raw JSON results against shared `protocol-types.schema.json` and
  * maps them to depth3d models following §11.2 forward-compatibility rules and
@@ -359,6 +420,120 @@ class PluginProtocolMapper(
         )
     }
 
+    fun mapMetaCandidates(element: JsonElement): List<PluginMetaCandidate> {
+        val arr = element as? JsonArray
+            ?: throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.INTERNAL),
+                context = androidContext,
+            )
+        val out = ArrayList<PluginMetaCandidate>(minOf(arr.size, MAX_META_CANDIDATES))
+        for (el in arr) {
+            if (out.size >= MAX_META_CANDIDATES) break
+            val obj = el as? JsonObject ?: continue
+            val mapped = mapMetaCandidateOrNull(obj) ?: continue
+            out += mapped
+        }
+        return out
+    }
+
+    fun mapMetaDetail(element: JsonElement): PluginMetaDetail {
+        val obj = element as? JsonObject
+            ?: throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.INTERNAL),
+                context = androidContext,
+            )
+        val base = mapMetaCandidateOrNull(obj)
+            ?: throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.INTERNAL),
+                context = androidContext,
+            )
+        val ratingObj = obj["rating"] as? JsonObject
+        val rating = if (ratingObj != null) {
+            val v = ratingObj.optFloat("value")?.takeIf { it.isFinite() && it in 0f..10f }
+            val src = ratingObj.optString("source")?.trim()?.takeIf { it.isNotEmpty() }
+            if (v != null && src != null) PluginMetaRating(value = v, source = src) else null
+        } else {
+            null
+        }
+        val genres = (obj["genres"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString && p.content.isNotBlank() }?.content?.trim() }
+            ?.distinct()
+            ?: emptyList()
+        val runtimeMin = obj.optInt("runtimeMin")?.takeIf { it in 1..2000 }
+        val people = (obj["people"] as? JsonArray)?.mapNotNull { pEl ->
+            val p = pEl as? JsonObject ?: return@mapNotNull null
+            val name = p.optString("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            PluginMetaPerson(
+                name = name,
+                role = p.optString("role")?.trim()?.takeIf { it.isNotEmpty() },
+                job = p.optString("job")?.trim()?.takeIf { it.isNotEmpty() },
+                image = p["image"]?.let(::mapMetadataImage),
+            )
+        } ?: emptyList()
+        val seasons = (obj["seasons"] as? JsonArray)?.mapNotNull { sEl ->
+            val s = sEl as? JsonObject ?: return@mapNotNull null
+            val seasonNum = s.optInt("season")?.takeIf { it >= 0 } ?: return@mapNotNull null
+            val episodes = (s["episodes"] as? JsonArray)?.mapNotNull { eEl ->
+                val e = eEl as? JsonObject ?: return@mapNotNull null
+                val epNum = e.optInt("episode")?.takeIf { it >= 0 } ?: return@mapNotNull null
+                PluginMetaEpisode(
+                    episode = epNum,
+                    name = e.optString("name")?.trim()?.takeIf { it.isNotEmpty() },
+                    overview = e.optString("overview")?.trim()?.takeIf { it.isNotEmpty() },
+                    still = e["still"]?.let(::mapMetadataImage),
+                    airDate = e.optString("airDate")?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            } ?: emptyList()
+            PluginMetaSeason(
+                season = seasonNum,
+                name = s.optString("name")?.trim()?.takeIf { it.isNotEmpty() },
+                poster = s["poster"]?.let(::mapMetadataImage),
+                episodes = episodes,
+            )
+        } ?: emptyList()
+
+        return PluginMetaDetail(
+            id = base.id,
+            kind = base.kind,
+            title = base.title,
+            originalTitle = base.originalTitle,
+            year = base.year,
+            overview = base.overview,
+            poster = base.poster,
+            ids = base.ids,
+            backdrop = obj["backdrop"]?.let(::mapMetadataImage),
+            rating = rating,
+            genres = genres,
+            runtimeMin = runtimeMin,
+            people = people,
+            seasons = seasons,
+        )
+    }
+
+    private fun mapMetaCandidateOrNull(obj: JsonObject): PluginMetaCandidate? {
+        val id = obj.optString("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val kind = obj.optString("kind")?.trim()?.lowercase(Locale.ROOT)
+        if (kind != "movie" && kind != "series") return null
+        val title = obj.optString("title")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val year = obj.optInt("year")?.takeIf { it in 1800..3000 }
+        val idsObj = obj["ids"] as? JsonObject
+        val ids = PluginMetaIds(
+            tmdb = idsObj?.optString("tmdb")?.trim()?.takeIf { it.isNotEmpty() },
+            imdb = idsObj?.optString("imdb")?.trim()?.takeIf { it.isNotEmpty() },
+            douban = idsObj?.optString("douban")?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        return PluginMetaCandidate(
+            id = id,
+            kind = kind,
+            title = title,
+            originalTitle = obj.optString("originalTitle")?.trim()?.takeIf { it.isNotEmpty() },
+            year = year,
+            overview = obj.optString("overview")?.trim()?.takeIf { it.isNotEmpty() },
+            poster = obj["poster"]?.let(::mapMetadataImage),
+            ids = ids,
+        )
+    }
+
     private fun mapShelf(obj: JsonObject): Shelf {
         val id = (obj["id"] as JsonPrimitive).content
         val title = (obj["title"] as JsonPrimitive).content
@@ -490,6 +665,33 @@ class PluginProtocolMapper(
         }
     }
 
+    /**
+     * Maps and validates an [Artwork] URL returned by the `metadata` capability strictly
+     * against `permissions.hosts` (and declared `userHosts`), rejecting any unlisted host,
+     * non-http(s) scheme, loopback/link-local/reserved IP, or plaintext public HTTP.
+     */
+    private fun mapMetadataImage(el: JsonElement): Artwork? {
+        if (el is JsonNull) return null
+        val (url, headers, blurhash) = when (el) {
+            is JsonPrimitive -> {
+                if (!el.isString || el.content.isBlank()) return null
+                Triple(el.content, emptyMap(), null)
+            }
+            is JsonObject -> {
+                val u = el.optString("url") ?: return null
+                Triple(u, mapHeaders(el["headers"] as? JsonObject), el.optString("blurhash"))
+            }
+            else -> return null
+        }
+        return try {
+            networkPolicy.validateMetadataImageUrlPrecheck(url)
+            Artwork(url = url, headers = headers, blurhash = blurhash, sourceKind = SourceKind.PLUGIN)
+        } catch (e: NetworkPolicyException) {
+            logger?.warn("Rejected disallowed metadata image URL: ${e.message}")
+            null
+        }
+    }
+
     private fun mapUserProfile(obj: JsonObject): UserProfile = UserProfile(
         name = (obj["name"] as JsonPrimitive).content,
         avatar = obj["avatar"]?.let(::mapImage),
@@ -604,6 +806,7 @@ class PluginProtocolMapper(
 
     companion object {
         const val MAX_DANMAKU_PER_WINDOW = 2_000
+        const val MAX_META_CANDIDATES = 10
         private const val MAX_DANMAKU_TIME_MS = 86_400_000.0 * 7.0
         private val RANGE_REGEX = Regex("\\A\\d+-\\d+\\z")
         private val HEX_COLOR_REGEX = Regex("\\A#?[0-9a-fA-F]{6}([0-9a-fA-F]{2})?\\z")

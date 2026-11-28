@@ -49,6 +49,10 @@ object MetaArtCache {
         if (sidecar != null) {
             return "sidecar:${sidecar.cacheKey()}:${kind.tmdbSize}"
         }
+        val pluginMeta = PluginMetaArtLocator.decode(clean)
+        if (pluginMeta != null) {
+            return "plugin-meta:${pluginMeta.pluginId}:${kind.tmdbSize}:${pluginMeta.url}"
+        }
         return "url:${kind.tmdbSize}:$clean"
     }
 

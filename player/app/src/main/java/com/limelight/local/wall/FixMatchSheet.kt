@@ -213,6 +213,7 @@ internal fun FixMatchSheet(
             currentTitle?.kind == TitleKind.SERIES.name ||
                 targetFile.titleKey.startsWith("tmdb:tv:") ||
                 targetFile.titleKey.startsWith("local:tv:") ||
+                targetFile.titleKey.contains(":tv:") ||
                 targetFile.season != null ||
                 targetFile.episode != null
             )
@@ -958,6 +959,7 @@ internal fun FixMatchCandidateRow(
         candidate.year?.toString(),
         kindLabel,
         candidate.genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
+        candidate.pluginName,
     ).joinToString(" · ")
 
     Row(

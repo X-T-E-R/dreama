@@ -74,6 +74,7 @@ import com.limelight.local.library.LibraryVersionSelector
 import com.limelight.local.library.LibraryWatchState
 import com.limelight.local.library.MatchSource
 import com.limelight.local.library.MetaArtKind
+import com.limelight.local.library.MetadataPluginProvider
 import com.limelight.local.library.ResolvedEpisode
 import com.limelight.local.library.ResolvedSeason
 import com.limelight.local.library.ResolvedSeriesState
@@ -538,7 +539,7 @@ internal fun LibraryMovieDetailBody(
     val durationMs = selectedFile.durationMs?.takeIf { it > 0L }
         ?: title.runtimeMin?.takeIf { it > 0 }?.let { it * 60_000L }
     val durationText = durationMs?.let { formatDuration(it) }
-    val ratingText = displayRating?.let { stringResource(R.string.lib_detail_tmdb_rating, it) }
+    val ratingText = displayRating?.let { formatLibraryRating(it, title.provider) }
     val metaLine = listOfNotNull(
         title.year?.toString(),
         genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
@@ -1174,7 +1175,7 @@ internal fun LibrarySeriesDetailBody(
         stringResource(R.string.lib_detail_series_kind),
         if (regularSeasonCount > 0) stringResource(R.string.lib_detail_seasons_count, regularSeasonCount) else null,
         title.year?.toString(),
-        displayRating?.let { stringResource(R.string.lib_detail_tmdb_rating, it) },
+        displayRating?.let { formatLibraryRating(it, title.provider) },
     ).joinToString(" · ")
 
     val listState = rememberLazyListState()
@@ -2326,9 +2327,28 @@ private fun localizePersonJob(job: String?): String? = when (job?.trim()) {
 }
 
 @Composable
-private fun localizeMetaSource(matchSource: String?, provider: String?): String = when {
-    matchSource == MatchSource.USER.name -> stringResource(R.string.lib_detail_meta_user)
-    matchSource == MatchSource.NFO.name || provider == "nfo" -> stringResource(R.string.lib_detail_meta_nfo)
-    matchSource == MatchSource.TMDB.name || provider == "tmdb" -> stringResource(R.string.lib_detail_meta_tmdb)
-    else -> stringResource(R.string.lib_detail_meta_filename)
+private fun formatLibraryRating(rating: Float, provider: String?): String {
+    val pluginName = MetadataPluginProvider.decodeProviderDisplayName(provider)
+    return if (pluginName != null) {
+        stringResource(R.string.lib_detail_plugin_rating, pluginName, rating)
+    } else {
+        stringResource(R.string.lib_detail_tmdb_rating, rating)
+    }
+}
+
+@Composable
+private fun localizeMetaSource(matchSource: String?, provider: String?): String {
+    val pluginName = MetadataPluginProvider.decodeProviderDisplayName(provider)
+    return when {
+        matchSource == MatchSource.USER.name && pluginName != null ->
+            stringResource(R.string.lib_detail_meta_user_plugin, pluginName)
+        matchSource == MatchSource.USER.name -> stringResource(R.string.lib_detail_meta_user)
+        matchSource == MatchSource.NFO.name || provider.equals("nfo", ignoreCase = true) ->
+            stringResource(R.string.lib_detail_meta_nfo)
+        matchSource == MatchSource.PLUGIN.name && pluginName != null -> pluginName
+        matchSource == MatchSource.TMDB.name || provider.equals("tmdb", ignoreCase = true) ->
+            stringResource(R.string.lib_detail_meta_tmdb)
+        pluginName != null -> pluginName
+        else -> stringResource(R.string.lib_detail_meta_filename)
+    }
 }

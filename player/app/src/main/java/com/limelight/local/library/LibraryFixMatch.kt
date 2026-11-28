@@ -2,8 +2,12 @@ package com.limelight.local.library
 
 import androidx.room.withTransaction
 import com.limelight.local.media.WallDatabase
+import com.limelight.local.plugin.PluginMetaDetail
+import com.limelight.local.plugin.PluginMetaIds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 /** Standard TMDB movie/TV genre IDs mapped to localized display names for search result cards. */
@@ -86,9 +90,28 @@ data class FixMatchCandidate(
     val overview: String?,
     val posterPath: String?,
     val detail: TmdbWorkDetail? = null,
+    val pluginId: String? = null,
+    val pluginName: String? = null,
+    val pluginCandidateId: String? = null,
+    val pluginIds: PluginMetaIds? = null,
+    val pluginDetail: PluginMetaDetail? = null,
 ) {
+    val isFromPlugin: Boolean
+        get() = pluginId != null && pluginCandidateId != null
+
     val titleKey: String
-        get() = if (kind == TitleKind.MOVIE) TitleKeys.tmdbMovie(tmdbId) else TitleKeys.tmdbTv(tmdbId)
+        get() {
+            val cleanTmdb = MetadataPluginProvider.sanitizeTmdbId(tmdbId)
+            return when {
+                cleanTmdb != null ->
+                    if (kind == TitleKind.MOVIE) TitleKeys.tmdbMovie(cleanTmdb) else TitleKeys.tmdbTv(cleanTmdb)
+                pluginId != null && pluginCandidateId != null ->
+                    if (kind == TitleKind.MOVIE) TitleKeys.pluginMovie(pluginId, pluginCandidateId)
+                    else TitleKeys.pluginTv(pluginId, pluginCandidateId)
+                else ->
+                    if (kind == TitleKind.MOVIE) TitleKeys.tmdbMovie(tmdbId) else TitleKeys.tmdbTv(tmdbId)
+            }
+        }
 }
 
 sealed interface FixMatchSearchResult {
@@ -187,7 +210,10 @@ object FixMatchQueryHelper {
     fun initialKindFor(file: LibraryFileEntity, currentTitle: TitleEntity? = null): TitleKind {
         if (currentTitle?.kind == TitleKind.SERIES.name) return TitleKind.SERIES
         if (currentTitle?.kind == TitleKind.MOVIE.name) return TitleKind.MOVIE
-        if (file.titleKey?.startsWith("tmdb:tv:") == true || file.titleKey?.startsWith("local:tv:") == true) {
+        if (file.titleKey?.startsWith("tmdb:tv:") == true ||
+            file.titleKey?.startsWith("local:tv:") == true ||
+            file.titleKey?.contains(":tv:") == true
+        ) {
             return TitleKind.SERIES
         }
         if (file.season != null || file.episode != null || file.guessKind == GuessKind.EPISODE.name) {
@@ -226,6 +252,7 @@ object FixMatchQueryHelper {
 class LibraryFixMatchManager(
     private val database: WallDatabase,
     private val tmdbProvider: TmdbProvider,
+    private val metadataPluginProvider: MetadataPluginProvider? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val onPrefetchPoster: (suspend (String) -> Unit)? = null,
@@ -235,46 +262,89 @@ class LibraryFixMatchManager(
         kind: TitleKind,
         maxResults: Int = MAX_SEARCH_CANDIDATES,
     ): FixMatchSearchResult = withContext(ioDispatcher) {
-        if (tmdbProvider.client.config.effectiveApiKey().isEmpty()) {
-            return@withContext FixMatchSearchResult.KeyMissing
-        }
         val (cleanTitle, year) = FixMatchQueryHelper.splitQueryAndYear(rawQuery)
         if (cleanTitle.isEmpty()) return@withContext FixMatchSearchResult.Success(emptyList())
         val lang = tmdbProvider.currentLanguage()
+        val hasTmdbKey = tmdbProvider.client.config.effectiveApiKey().isNotEmpty()
+        val pluginProvider = metadataPluginProvider
 
-        suspend fun runQuery(q: String, y: Int?): TmdbLookupOutcome<List<TmdbSearchCandidate>> =
-            if (kind == TitleKind.MOVIE) tmdbProvider.searchMovies(q, y, lang)
-            else tmdbProvider.searchTv(q, y, lang)
+        coroutineScope {
+            val tmdbDeferred = async {
+                if (!hasTmdbKey) {
+                    FixMatchSearchResult.KeyMissing
+                } else {
+                    suspend fun runQuery(q: String, y: Int?): TmdbLookupOutcome<List<TmdbSearchCandidate>> =
+                        if (kind == TitleKind.MOVIE) tmdbProvider.searchMovies(q, y, lang)
+                        else tmdbProvider.searchTv(q, y, lang)
 
-        var outcome = runQuery(cleanTitle, year)
-        if (year != null && outcome is TmdbLookupOutcome.Found && outcome.value.isEmpty()) {
-            val fallback = runQuery(cleanTitle, null)
-            if (fallback is TmdbLookupOutcome.Found) {
-                outcome = fallback
-            }
-        }
-        when (outcome) {
-            is TmdbLookupOutcome.Found -> {
-                val mapped = outcome.value.take(maxResults).map { c ->
-                    FixMatchCandidate(
-                        tmdbId = c.id,
-                        kind = c.kind,
-                        title = c.title,
-                        originalTitle = c.originalTitle,
-                        year = c.year,
-                        genres = TmdbGenreNames.localized(c.genreIds, lang),
-                        overview = c.overview,
-                        posterPath = c.posterPath,
-                    )
+                    var outcome = runQuery(cleanTitle, year)
+                    if (year != null && outcome is TmdbLookupOutcome.Found && outcome.value.isEmpty()) {
+                        val fallback = runQuery(cleanTitle, null)
+                        if (fallback is TmdbLookupOutcome.Found) {
+                            outcome = fallback
+                        }
+                    }
+                    when (outcome) {
+                        is TmdbLookupOutcome.Found -> {
+                            val mapped = outcome.value.take(maxResults).map { c ->
+                                FixMatchCandidate(
+                                    tmdbId = c.id,
+                                    kind = c.kind,
+                                    title = c.title,
+                                    originalTitle = c.originalTitle,
+                                    year = c.year,
+                                    genres = TmdbGenreNames.localized(c.genreIds, lang),
+                                    overview = c.overview,
+                                    posterPath = c.posterPath,
+                                )
+                            }
+                            FixMatchSearchResult.Success(mapped)
+                        }
+                        TmdbLookupOutcome.NotFound -> FixMatchSearchResult.Success(emptyList())
+                        TmdbLookupOutcome.Unavailable -> {
+                            when {
+                                tmdbProvider.client.config.effectiveApiKey().isEmpty() -> FixMatchSearchResult.KeyMissing
+                                tmdbProvider.client.status.value is TmdbStatus.KeyRejected -> FixMatchSearchResult.KeyRejected
+                                else -> FixMatchSearchResult.OfflineOrError
+                            }
+                        }
+                    }
                 }
-                FixMatchSearchResult.Success(mapped)
             }
-            TmdbLookupOutcome.NotFound -> FixMatchSearchResult.Success(emptyList())
-            TmdbLookupOutcome.Unavailable -> {
-                when {
-                    tmdbProvider.client.config.effectiveApiKey().isEmpty() -> FixMatchSearchResult.KeyMissing
-                    tmdbProvider.client.status.value is TmdbStatus.KeyRejected -> FixMatchSearchResult.KeyRejected
-                    else -> FixMatchSearchResult.OfflineOrError
+
+            val pluginDeferred = async {
+                pluginProvider?.searchForFixMatch(
+                    query = cleanTitle,
+                    year = year,
+                    kind = kind,
+                    language = lang.code,
+                ).orEmpty()
+            }
+
+            val tmdbResult = tmdbDeferred.await()
+            val pluginCandidates = pluginDeferred.await()
+
+            when (tmdbResult) {
+                is FixMatchSearchResult.Success -> {
+                    val seenKeys = tmdbResult.candidates.mapTo(HashSet()) { it.titleKey }
+                    val merged = ArrayList<FixMatchCandidate>(tmdbResult.candidates.size + pluginCandidates.size)
+                    // Spec: TMDB candidates ALWAYS appear first, followed by enabled metadata plugins in order.
+                    merged += tmdbResult.candidates
+                    for (pc in pluginCandidates) {
+                        if (seenKeys.add(pc.titleKey)) {
+                            merged += pc
+                        }
+                    }
+                    FixMatchSearchResult.Success(merged)
+                }
+                else -> {
+                    // When TMDB is offline/missing/rejected, still show enabled metadata plugin candidates if found.
+                    if (pluginCandidates.isNotEmpty()) {
+                        val seenKeys = HashSet<String>()
+                        FixMatchSearchResult.Success(pluginCandidates.filter { seenKeys.add(it.titleKey) })
+                    } else {
+                        tmdbResult
+                    }
                 }
             }
         }
@@ -379,6 +449,9 @@ class LibraryFixMatchManager(
         candidate: FixMatchCandidate,
         applyToSiblings: Boolean,
     ): FixMatchApplyResult = withContext(ioDispatcher) {
+        if (candidate.isFromPlugin) {
+            return@withContext applyPluginMatch(targetFile, candidate, applyToSiblings)
+        }
         val lang = tmdbProvider.currentLanguage()
         val detail: TmdbWorkDetail = candidate.detail ?: when (
             val out = if (candidate.kind == TitleKind.MOVIE) {
@@ -660,6 +733,271 @@ class LibraryFixMatchManager(
             runCatching { onPrefetchPoster?.invoke(poster) }
         }
         finalRes
+    }
+
+    private suspend fun applyPluginMatch(
+        targetFile: LibraryFileEntity,
+        candidate: FixMatchCandidate,
+        applyToSiblings: Boolean,
+    ): FixMatchApplyResult {
+        val pluginId = candidate.pluginId ?: return FixMatchApplyResult.NotFound
+        val pluginCandId = candidate.pluginCandidateId ?: return FixMatchApplyResult.NotFound
+        val pluginName = candidate.pluginName?.takeIf { it.isNotBlank() } ?: pluginId
+        val lang = tmdbProvider.currentLanguage().code
+
+        val detail: PluginMetaDetail = candidate.pluginDetail ?: metadataPluginProvider?.fetchDetailForFixMatch(
+            pluginId = pluginId,
+            candidateId = pluginCandId,
+            kind = candidate.kind,
+            language = lang,
+        ) ?: return FixMatchApplyResult.Unavailable
+
+        val fileDao = database.libraryFiles()
+        val titleDao = database.titles()
+        val prefsDao = database.titlePrefs()
+
+        val scope = if (applyToSiblings) {
+            findBatchScope(targetFile)
+        } else {
+            val fresh = fileDao.get(targetFile.sourceId, targetFile.itemId)
+                ?: return FixMatchApplyResult.NotFound
+            FixMatchBatchScope(fresh, emptyList(), null)
+        }
+
+        val plannedKeys = buildList {
+            add(scope.targetFile.sourceId to scope.targetFile.itemId)
+            if (applyToSiblings) {
+                for (sib in scope.siblingFiles) {
+                    add(sib.sourceId to sib.itemId)
+                }
+            }
+        }
+
+        val effectiveTmdb = MetadataPluginProvider.sanitizeTmdbId(detail.ids.tmdb)
+            ?: MetadataPluginProvider.sanitizeTmdbId(candidate.tmdbId)
+        val (newTitleKey, _) = MetadataPluginProvider.resolveTitleKey(
+            pluginId = pluginId,
+            candidateId = detail.id,
+            kind = candidate.kind,
+            tmdbIdRaw = effectiveTmdb,
+        )
+
+        val episodeAssignments = HashMap<Pair<String, String>, Triple<Int?, Int?, Int?>>()
+        if (candidate.kind == TitleKind.SERIES) {
+            val candidateRows = buildList {
+                add(scope.targetFile)
+                if (applyToSiblings) addAll(scope.siblingFiles)
+            }
+            for (row in candidateRows) {
+                episodeAssignments[row.sourceId to row.itemId] = resolveSeriesNumbersForFile(row)
+            }
+        }
+
+        val now = clock()
+        var appliedResult: FixMatchApplyResult.Applied? = null
+        var posterToPrefetch: String? = null
+
+        database.withTransaction {
+            val freshTarget = fileDao.get(scope.targetFile.sourceId, scope.targetFile.itemId)
+                ?: return@withTransaction
+            val lockedRowsToUpdate = ArrayList<LibraryFileEntity>(plannedKeys.size)
+            lockedRowsToUpdate += freshTarget
+            if (applyToSiblings) {
+                for ((sid, iid) in plannedKeys.drop(1)) {
+                    val row = fileDao.get(sid, iid) ?: continue
+                    if (row.sourceId == freshTarget.sourceId && !row.locked && row.missingSince == null) {
+                        lockedRowsToUpdate += row
+                    }
+                }
+            }
+
+            val previousFiles = lockedRowsToUpdate.toList()
+            val oldTitleKeys = previousFiles.mapNotNull { it.titleKey }.distinct()
+            val allPrefKeys = (oldTitleKeys + newTitleKey).distinct()
+            val previousPrefs = LinkedHashMap<String, TitlePrefsEntity?>(allPrefKeys.size)
+            for (k in allPrefKeys) {
+                previousPrefs[k] = prefsDao.get(k)
+            }
+
+            val updatedFiles = previousFiles.map { row ->
+                val (s, e, eEnd) = if (candidate.kind == TitleKind.SERIES) {
+                    episodeAssignments[row.sourceId to row.itemId] ?: resolveSeriesNumbersForFile(row)
+                } else {
+                    Triple(null, null, null)
+                }
+                row.copy(
+                    titleKey = newTitleKey,
+                    season = s,
+                    episode = e,
+                    episodeEnd = eEnd,
+                    matchState = MatchState.MATCHED.name,
+                    matchSource = MatchSource.USER.name,
+                    confidence = MatchScorer.CONFIDENCE_EXACT_ID,
+                    locked = true,
+                )
+            }
+
+            val existingTitle = titleDao.get(newTitleKey)
+            val existingPeople = titleDao.listPeople(newTitleKey)
+            val existingSeasons = titleDao.listSeasons(newTitleKey)
+            val existingEpisodes = titleDao.listEpisodes(newTitleKey)
+            val targetTitleSnapshot = FixMatchTitleSnapshot(
+                titleKey = newTitleKey,
+                title = existingTitle,
+                people = existingPeople,
+                seasons = existingSeasons,
+                episodes = existingEpisodes,
+            )
+
+            val preserveNfo = existingTitle != null && existingTitle.provider == NfoProvider.PROVIDER_NFO
+            val sidecarPoster = existingTitle?.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+            val sidecarBackdrop = existingTitle?.backdropUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+            val minFirstSeen = updatedFiles.minOf { it.firstSeenAt }
+            val maxFirstSeen = updatedFiles.maxOf { it.firstSeenAt }
+            val built = MetadataPluginProvider.buildMergedTitleEntity(
+                titleKey = newTitleKey,
+                kind = candidate.kind,
+                pluginId = pluginId,
+                pluginName = pluginName,
+                detail = detail,
+                language = lang,
+                nfo = null,
+                sidecarPosterUrl = sidecarPoster,
+                sidecarBackdropUrl = sidecarBackdrop,
+                fileAddedAt = minFirstSeen,
+                nowMs = now,
+                existing = existingTitle,
+            )
+            val mergedTitle = if (preserveNfo) {
+                built.copy(
+                    title = existingTitle.title.takeIf { it.isNotBlank() } ?: built.title,
+                    originalTitle = existingTitle.originalTitle ?: built.originalTitle,
+                    year = existingTitle.year ?: built.year,
+                    overview = existingTitle.overview?.takeIf { it.isNotBlank() } ?: built.overview,
+                    rating = existingTitle.rating ?: built.rating,
+                    voteCount = existingTitle.voteCount ?: built.voteCount,
+                    runtimeMin = existingTitle.runtimeMin ?: built.runtimeMin,
+                    genres = if (existingTitle.genres != "[]") existingTitle.genres else built.genres,
+                    posterUrl = sidecarPoster ?: existingTitle.posterUrl ?: built.posterUrl,
+                    backdropUrl = sidecarBackdrop ?: existingTitle.backdropUrl ?: built.backdropUrl,
+                    provider = NfoProvider.PROVIDER_NFO,
+                    addedAt = minOf(existingTitle.addedAt, minFirstSeen),
+                    lastAddedAt = maxOf(existingTitle.lastAddedAt, maxFirstSeen),
+                )
+            } else {
+                built.copy(
+                    addedAt = existingTitle?.let { minOf(it.addedAt, minFirstSeen) } ?: minFirstSeen,
+                    lastAddedAt = existingTitle?.let { maxOf(it.lastAddedAt, maxFirstSeen) } ?: maxFirstSeen,
+                )
+            }
+
+            titleDao.upsert(mergedTitle)
+            if (detail.people.isNotEmpty() && !(preserveNfo && existingPeople.isNotEmpty())) {
+                titleDao.replacePeople(
+                    newTitleKey,
+                    MetadataPluginProvider.buildPeopleEntities(newTitleKey, pluginId, detail, nfo = null),
+                )
+            }
+            if (candidate.kind == TitleKind.SERIES) {
+                val existingSeasonsByNum = existingSeasons.associateBy { it.season }
+                val existingSidecarSeasonPosters = existingSeasons
+                    .mapNotNull { s -> s.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }?.let { s.season to it } }
+                    .toMap()
+                val seasons = MetadataPluginProvider.buildSeasonEntities(
+                    titleKey = newTitleKey,
+                    pluginId = pluginId,
+                    detail = detail,
+                    sidecarSeasonPosters = existingSidecarSeasonPosters,
+                ).map { s ->
+                    val prev = existingSeasonsByNum[s.season]
+                    if (preserveNfo && prev != null) {
+                        s.copy(
+                            name = prev.name?.takeIf { it.isNotBlank() } ?: s.name,
+                            posterUrl = existingSidecarSeasonPosters[s.season] ?: prev.posterUrl ?: s.posterUrl,
+                            episodeCount = s.episodeCount ?: prev.episodeCount,
+                        )
+                    } else {
+                        s
+                    }
+                }
+                if (seasons.isNotEmpty()) {
+                    titleDao.upsertSeasons(seasons)
+                }
+
+                val existingEps = existingEpisodes.associateBy { it.season to it.episode }
+                val epsToUpsert = ArrayList<TitleEpisodeEntity>()
+                for (s in detail.seasons) {
+                    for (ep in s.episodes) {
+                        val prev = existingEps[s.season to ep.episode]
+                        val prevSidecarStill = prev?.stillUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+                        val builtEp = MetadataPluginProvider.buildEpisodeEntity(
+                            titleKey = newTitleKey,
+                            pluginId = pluginId,
+                            season = s.season,
+                            episode = ep.episode,
+                            pluginEpisode = ep,
+                            epNfo = null,
+                            sidecarStillUrl = prevSidecarStill,
+                        )
+                        if (builtEp != null && prev != null && preserveNfo) {
+                            epsToUpsert += builtEp.copy(
+                                name = prev.name?.takeIf { it.isNotBlank() } ?: builtEp.name,
+                                overview = prev.overview?.takeIf { it.isNotBlank() } ?: builtEp.overview,
+                                stillUrl = prevSidecarStill ?: prev.stillUrl ?: builtEp.stillUrl,
+                                airDate = prev.airDate?.takeIf { it.isNotBlank() } ?: builtEp.airDate,
+                                runtimeMin = prev.runtimeMin ?: builtEp.runtimeMin,
+                            )
+                        } else if (builtEp != null) {
+                            epsToUpsert += builtEp
+                        }
+                    }
+                }
+                if (epsToUpsert.isNotEmpty()) {
+                    titleDao.upsertEpisodes(epsToUpsert)
+                }
+            }
+
+            fileDao.upsertAll(updatedFiles)
+
+            for (oldKey in oldTitleKeys) {
+                if (oldKey == newTitleKey) continue
+                val oldPrefs = prefsDao.get(oldKey) ?: continue
+                val remainingOnOld = fileDao.listActiveByTitleKey(oldKey)
+                if (remainingOnOld.isEmpty()) {
+                    prefsDao.mergeOnTitleKeyChange(oldKey, newTitleKey)
+                } else if (oldPrefs.favoriteAt != null) {
+                    val currentNew = prefsDao.get(newTitleKey)
+                    prefsDao.upsert(
+                        (currentNew ?: TitlePrefsEntity(titleKey = newTitleKey)).copy(
+                            favoriteAt = maxOfNotNull(currentNew?.favoriteAt, oldPrefs.favoriteAt),
+                        ),
+                    )
+                }
+            }
+
+            posterToPrefetch = mergedTitle.posterUrl
+            appliedResult = FixMatchApplyResult.Applied(
+                newTitleKey = newTitleKey,
+                displayTitle = mergedTitle.title.ifBlank { candidate.title },
+                displayYear = mergedTitle.year ?: candidate.year,
+                affectedCount = updatedFiles.size,
+                kind = candidate.kind,
+                undoToken = FixMatchUndoToken(
+                    previousFiles = previousFiles,
+                    previousPrefs = previousPrefs,
+                    previousTitleKey = freshTarget.titleKey,
+                    newTitleKey = newTitleKey,
+                    isMarkedOther = false,
+                    previousTargetTitle = targetTitleSnapshot,
+                ),
+            )
+        }
+
+        val finalRes = appliedResult ?: return FixMatchApplyResult.NotFound
+        posterToPrefetch?.takeIf { it.isNotBlank() }?.let { poster ->
+            runCatching { onPrefetchPoster?.invoke(poster) }
+        }
+        return finalRes
     }
 
     /**

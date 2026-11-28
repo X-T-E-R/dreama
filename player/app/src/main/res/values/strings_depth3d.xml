@@ -1266,4 +1266,20 @@
     <string name="settings_home_move_down">下移</string>
     <string name="settings_home_move_done">完成</string>
     <string name="settings_home_reset_default">恢复默认</string>
+
+    <!-- Infuse P7: Metadata plugins (Settings › 资料来源 › 资料插件, Detail credit) -->
+    <string name="settings_meta_plugins_title">资料插件</string>
+    <string name="settings_meta_plugins_empty">还没有。装了豆瓣这类插件，会排在 TMDB 后面</string>
+    <string name="settings_meta_plugins_summary_one">%1$s · 排在 TMDB 后面</string>
+    <string name="settings_meta_plugins_summary_many">%1$s 等 %2$d 个已开启 · 排在 TMDB 后面</string>
+    <string name="settings_meta_plugins_summary_all_off">已安装 %1$d 个 · 全部已关闭</string>
+    <string name="settings_meta_plugins_sub">排在 TMDB 后面。TMDB 没认出或连不上时，按从上到下的顺序问这些插件</string>
+    <string name="settings_meta_plugins_tmdb_fixed_sub">固定排在最前 · 优先于资料插件</string>
+    <string name="settings_meta_plugins_tmdb_fixed_badge">最前</string>
+    <string name="settings_meta_plugins_row_on">已开启 · 排在 TMDB 后第 %1$d 位</string>
+    <string name="settings_meta_plugins_row_off">已关闭</string>
+    <string name="settings_meta_plugins_row_pkg_disabled">已在插件管理里停用</string>
+    <string name="settings_meta_plugins_row_need_confirm">需要在插件管理里确认权限</string>
+    <string name="lib_detail_plugin_rating">%1$s %2$.1f</string>
+    <string name="lib_detail_meta_user_plugin">手动指定 · %1$s</string>
 </resources>

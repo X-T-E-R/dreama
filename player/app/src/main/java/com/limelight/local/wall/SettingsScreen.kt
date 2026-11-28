@@ -81,6 +81,7 @@ import com.limelight.local.library.HomeRowEntity
 import com.limelight.local.library.HomeRowIds
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.MetadataPluginEntry
 import com.limelight.local.library.PluginShelfDescriptor
 import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.TmdbConfigStore
@@ -123,6 +124,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val METADATA_SUBPAGE_TMDB = "tmdb"
+private const val METADATA_SUBPAGE_PLUGINS = "plugins"
 private const val METADATA_SUBPAGE_UNMATCHED = "unmatched"
 internal const val SETTINGS_CATEGORY_METADATA = "metadata"
 internal const val SETTINGS_CATEGORY_HOME = "home"
@@ -177,6 +179,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, isGen1)) }
     val sourcesList by model.sources.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
+    val metadataPlugins by model.metadataPlugins.collectAsState()
     val libraryStats by model.libraryStats.collectAsState()
     val homeRows by model.homeRows.collectAsState()
     val homeLibraryState by model.homeLibraryState.collectAsState()
@@ -332,7 +335,8 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
 
         val shelfDescriptorsByRowId = remember(pluginShelves) { pluginShelves.associateBy { it.rowId } }
 
-        // Right options pane: Settings › 首页 uses the shared stateful SettingsHomeEditorPane
+        // Right options pane: Settings › 首页 and Settings › 资料来源 › 资料插件 use shared stateful
+        // pick-up + stationary bottom move bar panes.
         if (selectedCategory == SettingsCategory.HOME) {
             SettingsHomeEditorPane(
                 rows = homeRows,
@@ -350,6 +354,20 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 onResetDefault = {
                     coroutineScope.launch { model.resetHomeRowsToDefault() }
                 },
+            )
+        } else if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_PLUGINS) {
+            SettingsMetadataPluginsPane(
+                plugins = metadataPlugins,
+                onToggleEnabled = { pluginId, next ->
+                    coroutineScope.launch { model.setMetadataPluginEnabled(pluginId, next) }
+                },
+                onMoveUp = { pluginId ->
+                    coroutineScope.launch { model.moveMetadataPluginUp(pluginId) }
+                },
+                onMoveDown = { pluginId ->
+                    coroutineScope.launch { model.moveMetadataPluginDown(pluginId) }
+                },
+                onBack = { metadataSubpage = null },
             )
         } else {
         LazyColumn(
@@ -629,6 +647,12 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     },
                                 )
                             }
+                        }
+                        item("meta-plugins") {
+                            SettingsMetadataPluginsSummaryRow(
+                                plugins = metadataPlugins,
+                                onOpenSubpage = { metadataSubpage = METADATA_SUBPAGE_PLUGINS },
+                            )
                         }
                         item("meta-progress") {
                             val fmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
@@ -2405,6 +2429,182 @@ internal fun SettingsHomeEditorPane(
                 onMoveUp = { onMoveUp(entity.rowId, visibleRowIdSet) },
                 onMoveDown = { onMoveDown(entity.rowId, visibleRowIdSet) },
                 onDone = { movingRowId = null },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = 416.dp, y = (-16).dp),
+            )
+        }
+    }
+}
+
+/**
+ * Row in Settings › 资料来源 for `资料插件` (`ux-spec.md` §3.8.1):
+ * - When no metadata-capable plugins are installed: displays exact empty copy and is non-interactive.
+ * - When installed: summarizes active plugins and opens [SettingsMetadataPluginsPane].
+ */
+@Composable
+internal fun SettingsMetadataPluginsSummaryRow(
+    plugins: List<MetadataPluginEntry>,
+    onOpenSubpage: () -> Unit,
+) {
+    if (plugins.isEmpty()) {
+        SettingRow(
+            title = stringResource(R.string.settings_meta_plugins_title),
+            sub = stringResource(R.string.settings_meta_plugins_empty),
+        ) {}
+    } else {
+        val active = plugins.filter { it.isActive }
+        val summary = when {
+            active.isEmpty() -> stringResource(R.string.settings_meta_plugins_summary_all_off, plugins.size)
+            active.size == 1 -> stringResource(R.string.settings_meta_plugins_summary_one, active.first().displayName)
+            else -> stringResource(
+                R.string.settings_meta_plugins_summary_many,
+                active.first().displayName,
+                active.size,
+            )
+        }
+        SettingRow(
+            title = stringResource(R.string.settings_meta_plugins_title),
+            sub = summary,
+            onClick = onOpenSubpage,
+        ) {
+            Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+        }
+    }
+}
+
+/**
+ * Settings › 资料来源 › 资料插件 subpage (`ux-spec.md` §3.8.1):
+ * - Fixed TMDB priority anchor at top so users see metadata plugins run strictly after TMDB.
+ * - Installed `metadata`-capable plugins below with pick-up + stationary bottom Move Up / Move Down
+ *   / Done bar (matching Settings › 首页) and per-plugin enable toggle.
+ */
+@Composable
+internal fun SettingsMetadataPluginsPane(
+    plugins: List<MetadataPluginEntry>,
+    onToggleEnabled: (String, Boolean) -> Unit,
+    onMoveUp: (String) -> Unit,
+    onMoveDown: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    var movingPluginId by rememberSaveable { mutableStateOf<String?>(null) }
+    val activeMoving = remember(movingPluginId, plugins) {
+        movingPluginId?.let { id ->
+            val idx = plugins.indexOfFirst { it.pluginId == id }
+            if (idx >= 0) idx to plugins[idx] else null
+        }
+    }
+    BackHandler(enabled = activeMoving != null) { movingPluginId = null }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item("meta-plugins-heading") {
+                Column(Modifier.padding(bottom = 16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(
+                            icon = WallIcons.ChevL,
+                            onClick = {
+                                movingPluginId = null
+                                onBack()
+                            },
+                            filled = true,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_meta_plugins_title),
+                            style = WallType.Title,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.settings_meta_plugins_sub),
+                        style = WallType.Caption,
+                        color = Wall.Text2,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+            item("meta-plugins-tmdb-anchor") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 88.dp)
+                        .clip(RoundedCornerShape(Wall.Radius))
+                        .background(Wall.Surface.copy(alpha = 0.35f))
+                        .padding(horizontal = 24.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_meta_tmdb_title),
+                            style = WallType.Label,
+                            color = Wall.Text2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_meta_plugins_tmdb_fixed_sub),
+                            style = WallType.Caption,
+                            color = Wall.Text3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.settings_meta_plugins_tmdb_fixed_badge),
+                        style = WallType.Caption,
+                        color = Wall.Text3,
+                    )
+                }
+            }
+            if (plugins.isEmpty()) {
+                item("meta-plugins-empty") {
+                    Box(Modifier.padding(top = 12.dp)) {
+                        Notice(
+                            text = stringResource(R.string.settings_meta_plugins_empty),
+                            icon = WallIcons.Info,
+                            danger = false,
+                        )
+                    }
+                }
+            } else {
+                items(plugins, key = { "meta-plugin:${it.pluginId}" }) { entry ->
+                    val index = plugins.indexOfFirst { it.pluginId == entry.pluginId }
+                    val isMoving = movingPluginId == entry.pluginId
+                    val sub = when {
+                        !entry.packageEnabled -> stringResource(R.string.settings_meta_plugins_row_pkg_disabled)
+                        entry.needsPermissionReconfirm -> stringResource(R.string.settings_meta_plugins_row_need_confirm)
+                        entry.enabledInMetadata -> stringResource(R.string.settings_meta_plugins_row_on, index + 1)
+                        else -> stringResource(R.string.settings_meta_plugins_row_off)
+                    }
+                    SettingsHomeRowItem(
+                        title = entry.displayName,
+                        sub = sub,
+                        enabled = entry.enabledInMetadata,
+                        isMoving = isMoving,
+                        onTogglePick = { movingPluginId = if (isMoving) null else entry.pluginId },
+                        onToggleEnabled = { next -> onToggleEnabled(entry.pluginId, next) },
+                        modifier = Modifier.animateItem(placementSpec = tween(120, easing = Wall.Ease)),
+                    )
+                }
+            }
+        }
+        if (activeMoving != null) {
+            val (idx, entry) = activeMoving
+            SettingsHomeMoveBar(
+                rowTitle = entry.displayName,
+                positionOneBased = idx + 1,
+                canMoveUp = idx > 0,
+                canMoveDown = idx in 0 until plugins.lastIndex,
+                onMoveUp = { onMoveUp(entry.pluginId) },
+                onMoveDown = { onMoveDown(entry.pluginId) },
+                onDone = { movingPluginId = null },
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .offset(x = 416.dp, y = (-16).dp),

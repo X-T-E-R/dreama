@@ -24,6 +24,7 @@ import com.limelight.local.library.HomeRowConfigMerger
 import com.limelight.local.library.HomeRowEntity
 import com.limelight.local.library.HomeRowIds
 import com.limelight.local.library.HomeRowLimits
+import com.limelight.local.library.InstalledMetadataPluginInfo
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryFileStats
 import com.limelight.local.library.LibraryFixMatchManager
@@ -35,9 +36,14 @@ import com.limelight.local.library.LibraryTitleCardRow
 import com.limelight.local.library.LibraryWatchState
 import com.limelight.local.library.MediaStoreLocalLibraryDriver
 import com.limelight.local.library.MetaArtCache
+import com.limelight.local.library.MetadataPluginEntry
+import com.limelight.local.library.MetadataPluginOrderMerger
+import com.limelight.local.library.MetadataPluginPrefs
+import com.limelight.local.library.MetadataPluginProvider
 import com.limelight.local.library.PluginFavoriteKey
 import com.limelight.local.library.PluginShelfDescriptor
 import com.limelight.local.library.ScanProgress
+import com.limelight.local.library.SharedPrefsMetadataPluginPrefs
 import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleEpisodeEntity
 import com.limelight.local.library.TitleKind
@@ -164,6 +170,62 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     val installedPlugins: StateFlow<List<InstalledPluginEntity>> =
         pluginHost.database.pluginPackages().observeAll()
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val metadataPluginPrefs: MetadataPluginPrefs = SharedPrefsMetadataPluginPrefs.create(app)
+    private val metadataPluginPrefsVersion = MutableStateFlow(0)
+
+    /** Installed `metadata`-capable plugins ordered and toggleable for Settings › 资料来源 › 资料插件. */
+    val metadataPlugins: StateFlow<List<MetadataPluginEntry>> = combine(
+        installedPlugins,
+        metadataPluginPrefsVersion,
+    ) { pkgs, _ ->
+        withContext(Dispatchers.IO) {
+            val installedMeta = pkgs.mapNotNull { entity ->
+                val manifest = runCatching { pluginHost.localizeManifest(entity) }.getOrNull()
+                    ?: return@mapNotNull null
+                if (PluginCapability.METADATA !in manifest.capabilities) return@mapNotNull null
+                InstalledMetadataPluginInfo(
+                    pluginId = entity.pluginId,
+                    displayName = manifest.name.ifBlank { entity.name },
+                    packageEnabled = entity.enabled,
+                    needsPermissionReconfirm = entity.needsPermissionReconfirm,
+                    installedAt = entity.installedAt,
+                )
+            }
+            MetadataPluginOrderMerger.reconcile(
+                installed = installedMeta,
+                storedOrder = metadataPluginPrefs.getOrder(),
+                disabledIds = metadataPluginPrefs.getDisabledIds(),
+            )
+        }
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    suspend fun setMetadataPluginEnabled(pluginId: String, enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            val currentDisabled = metadataPluginPrefs.getDisabledIds()
+            val nextDisabled = if (enabled) currentDisabled - pluginId else currentDisabled + pluginId
+            metadataPluginPrefs.setDisabledIds(nextDisabled)
+        }
+        metadataPluginPrefsVersion.value++
+    }
+
+    suspend fun moveMetadataPluginUp(pluginId: String) {
+        val current = metadataPlugins.value
+        val nextEntries = MetadataPluginOrderMerger.moveUp(current, pluginId)
+        withContext(Dispatchers.IO) {
+            metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
+        }
+        metadataPluginPrefsVersion.value++
+    }
+
+    suspend fun moveMetadataPluginDown(pluginId: String) {
+        val current = metadataPlugins.value
+        val nextEntries = MetadataPluginOrderMerger.moveDown(current, pluginId)
+        withContext(Dispatchers.IO) {
+            metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
+        }
+        metadataPluginPrefsVersion.value++
+    }
 
     val pluginInstances: StateFlow<List<PluginInstanceEntity>> =
         pluginHost.database.pluginInstances().observeAll()
@@ -434,6 +496,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                     LibraryFixMatchManager(
                         database = WallDatabase.get(app),
                         tmdbProvider = TmdbProvider(client),
+                        metadataPluginProvider = MetadataPluginProvider(
+                            bridge = pluginHost.createMetadataPluginBridge(metadataPluginPrefs),
+                            languageProvider = { client.config.getLanguage() },
+                        ),
                         onPrefetchPoster = { posterUrl ->
                             Artworks.prefetchMetaPoster(app, posterUrl)
                         },
@@ -945,12 +1011,14 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
                 db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
             }
+            metadataPluginPrefs.removePlugin(entity.pluginId)
             instSourceIds
         }
         removedSourceIds.forEach { sid ->
             shelves.remove(sid)
             cachedPluginShelves.remove(sid)
         }
+        metadataPluginPrefsVersion.value++
         pluginHost.notifyChanged()
         reconcileHomeRowsAsync()
         homeLibraryFeed.requestImmediateRefresh()

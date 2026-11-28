@@ -1,0 +1,461 @@
+package com.limelight.local.plugin
+
+import com.limelight.local.media.Artwork
+import com.limelight.local.media.SourceKind
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.File
+import java.net.InetAddress
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * End-to-end QuickJS conformance and strict network-security tests for P7 `metadata` capability:
+ * - Real `plugins/reference` executed through [PluginPackageManager.openMetadataSource] (no playback instance)
+ * - Pure metadata-only plugins (omitting `home`/`browse`/`detail`/`playback`)
+ * - Malformed payloads and 10-candidate cap enforcement
+ * - Strict `permissions.hosts` image whitelist in [NetworkPolicy], [PluginProtocolMapper], and
+ *   [SafePluginHttpExecutor] (including blocking 302 redirect escapes to unlisted hosts).
+ */
+class MetadataPluginConformanceAndSecurityTest {
+
+    private val repoRoot = ManifestAndPermissionTest.locateRepoRoot()
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun referencePlugin_metadataConformance_movieAndSeries_withAndWithoutTmdbId(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-ref-meta").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        try {
+            val refDir = File(repoRoot, "plugins/reference")
+            val zip = PackageManagerAndMigrationTest.buildPluginZip(
+                manifestJson = File(refDir, "manifest.json").readText(),
+                mainJs = File(refDir, "main.js").readText(),
+                locales = mapOf("zh-CN" to File(refDir, "locales/zh-CN.json").readText()),
+            )
+            val installed = mgr.installFromBytes(zip)
+            assertTrue(
+                "plugins/reference must declare metadata capability",
+                PluginCapability.METADATA in installed.manifest.capabilities,
+            )
+
+            // Open metadata runtime directly WITHOUT creating any playback source instance
+            assertTrue(store.listInstancesForPlugin("dev.dreama.reference").isEmpty())
+            val meta = mgr.openMetadataSource("dev.dreama.reference")
+
+            // 1. Movie WITH ids.tmdb ("星际穿越" -> 157336) in zh-CN
+            val movieCands = meta.matchMetadata("星际穿越", 2014, "movie", "zh-CN")
+            assertEquals(1, movieCands.size)
+            val interstellar = movieCands.single()
+            assertEquals("ref-movie-interstellar", interstellar.id)
+            assertEquals("movie", interstellar.kind)
+            assertEquals("星际穿越", interstellar.title)
+            assertEquals("Interstellar", interstellar.originalTitle)
+            assertEquals(2014, interstellar.year)
+            assertEquals("157336", interstellar.ids.tmdb)
+            assertEquals("tt0816692", interstellar.ids.imdb)
+            assertEquals("1889243", interstellar.ids.douban)
+            assertEquals(
+                "https://img.cdn.reference.invalid/posters/meta-interstellar.jpg",
+                interstellar.poster?.url,
+            )
+
+            val interstellarDetail = meta.metadataDetail("ref-movie-interstellar", "movie", "zh-CN")
+            assertEquals("157336", interstellarDetail.ids.tmdb)
+            assertEquals(169, interstellarDetail.runtimeMin)
+            assertEquals(9.4f, interstellarDetail.rating?.value ?: 0f, 0.01f)
+            assertEquals("参考评分", interstellarDetail.rating?.source)
+            assertEquals(listOf("科幻", "冒险", "剧情"), interstellarDetail.genres)
+            assertEquals(
+                "https://img.cdn.reference.invalid/backdrops/meta-interstellar.jpg",
+                interstellarDetail.backdrop?.url,
+            )
+            assertTrue(interstellarDetail.people.any { it.job == "Director" })
+            assertTrue(interstellarDetail.people.any { it.role != null && it.image?.url?.startsWith("https://img.cdn.reference.invalid/") == true })
+
+            // 2. Movie WITHOUT ids.tmdb ("Fog Harbor") in en-US
+            val fogCands = meta.matchMetadata("Fog Harbor", 2025, "movie", "en-US")
+            assertEquals(1, fogCands.size)
+            assertEquals("ref-movie-fog-harbor", fogCands.single().id)
+            assertEquals("Fog Harbor", fogCands.single().title)
+            assertNull(fogCands.single().ids.tmdb)
+            assertEquals("99887766", fogCands.single().ids.douban)
+
+            // 3. Series WITHOUT ids.tmdb ("深空纪元") + seasons & episodes
+            val seriesCands = meta.matchMetadata("深空纪元", 2025, "series", "zh-CN")
+            assertEquals(1, seriesCands.size)
+            assertEquals("ref-series-deep-space", seriesCands.single().id)
+            assertNull(seriesCands.single().ids.tmdb)
+
+            val seriesDetail = meta.metadataDetail("ref-series-deep-space", "series", "zh-CN")
+            assertEquals("series", seriesDetail.kind)
+            assertEquals(1, seriesDetail.seasons.size)
+            assertEquals(2, seriesDetail.seasons[0].episodes.size)
+            assertEquals("启航", seriesDetail.seasons[0].episodes[0].name)
+            assertEquals(
+                "https://img.cdn.reference.invalid/thumbs/meta-deep-space-s1e1.jpg",
+                seriesDetail.seasons[0].episodes[0].still?.url,
+            )
+
+            // 4. Series WITH ids.tmdb ("Arcane" -> 94605)
+            val arcaneCands = meta.matchMetadata("Arcane", 2021, "series", "en-US")
+            assertEquals(1, arcaneCands.size)
+            assertEquals("94605", arcaneCands.single().ids.tmdb)
+            val arcaneDetail = meta.metadataDetail("ref-series-arcane", "series", "en-US")
+            assertEquals("94605", arcaneDetail.ids.tmdb)
+            assertEquals(1, arcaneDetail.seasons.size)
+            assertEquals(2, arcaneDetail.seasons[0].episodes.size)
+        } finally {
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pureMetadataOnlyPlugin_withoutMediaCapabilities_runsViaOpenMetadataSource(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-pure-meta").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        try {
+            val manifest = """
+                {
+                  "api": 1,
+                  "id": "com.example.puremeta",
+                  "name": "Pure Metadata Source",
+                  "version": "1.0.0",
+                  "author": "Test",
+                  "description": "Pure metadata-only test plugin",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "permissions": {
+                    "hosts": ["img.puremeta.example"],
+                    "lan": false,
+                    "userHosts": false
+                  }
+                }
+            """.trimIndent()
+            val mainJs = """
+                export default {
+                  async matchMetadata(ctx, req) {
+                    if (req.query.toLowerCase().indexOf('harbor') >= 0) {
+                      return [{
+                        id: 'pm-42',
+                        kind: req.kind,
+                        title: req.language === 'en-US' ? 'Fog Harbor' : '雾港',
+                        originalTitle: 'Fog Harbor',
+                        year: 2025,
+                        overview: 'Pure metadata plugin entry.',
+                        poster: { url: 'https://img.puremeta.example/pm42.jpg' },
+                        ids: { douban: '1234567' }
+                      }];
+                    }
+                    return [];
+                  },
+                  async metadataDetail(ctx, req) {
+                    return {
+                      id: req.id,
+                      kind: req.kind,
+                      title: '雾港',
+                      originalTitle: 'Fog Harbor',
+                      year: 2025,
+                      overview: 'Pure metadata plugin detail.',
+                      poster: { url: 'https://img.puremeta.example/pm42.jpg' },
+                      backdrop: { url: 'https://img.puremeta.example/pm42-bg.jpg' },
+                      rating: { value: 8.6, source: 'PureMeta' },
+                      genres: ['剧情'],
+                      runtimeMin: 112,
+                      ids: { douban: '1234567' }
+                    };
+                  }
+                };
+            """.trimIndent()
+
+            val zip = PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifest, mainJs = mainJs)
+            val installed = mgr.installFromBytes(zip)
+            assertEquals(setOf(PluginCapability.METADATA), installed.manifest.capabilities)
+
+            val meta = mgr.openMetadataSource("com.example.puremeta")
+            val cands = meta.matchMetadata("Fog Harbor", 2025, "movie", "zh-CN")
+            assertEquals(1, cands.size)
+            assertEquals("pm-42", cands[0].id)
+            assertEquals("雾港", cands[0].title)
+            assertEquals("https://img.puremeta.example/pm42.jpg", cands[0].poster?.url)
+
+            val detail = meta.metadataDetail("pm-42", "movie", "zh-CN")
+            assertEquals(112, detail.runtimeMin)
+            assertEquals(8.6f, detail.rating?.value ?: 0f, 0.01f)
+            assertEquals("PureMeta", detail.rating?.source)
+        } finally {
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun malformedMetadataPayloadsAndCandidateCap_areSafelyNormalized(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-malformed").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        try {
+            val manifest = """
+                {
+                  "api": 1,
+                  "id": "com.example.noisy",
+                  "name": "Noisy Metadata",
+                  "version": "1.0.0",
+                  "author": "Test",
+                  "description": "Malformed metadata payload test plugin",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "permissions": {
+                    "hosts": ["img.allowed.example"],
+                    "lan": false,
+                    "userHosts": false
+                  }
+                }
+            """.trimIndent()
+            val mainJs = """
+                export default {
+                  async matchMetadata(ctx, req) {
+                    if (req.query === 'bad-shape') {
+                      return { notAnArray: true };
+                    }
+                    var out = [
+                      null,
+                      { id: '', kind: 'movie', title: 'Missing Id' },
+                      { id: 'bad-kind', kind: 'podcast', title: 'Unknown Kind' },
+                      { id: 'bad-img', kind: 'movie', title: 'Evil Image Movie', year: 2024,
+                        poster: { url: 'https://evil.example.com/steal.jpg' } }
+                    ];
+                    for (var i = 1; i <= 15; i++) {
+                      out.push({
+                        id: 'cap-' + i,
+                        kind: 'movie',
+                        title: 'Movie ' + i,
+                        year: 2020,
+                        poster: { url: 'https://img.allowed.example/p' + i + '.jpg' }
+                      });
+                    }
+                    return out;
+                  },
+                  async metadataDetail(ctx, req) {
+                    return {
+                      id: req.id,
+                      kind: 'movie',
+                      title: 'Detail With Mixed Images',
+                      poster: { url: 'https://img.allowed.example/ok.jpg' },
+                      backdrop: { url: 'https://unlisted.cdn.example/bad.jpg' },
+                      people: [
+                        { name: 'Allowed Actor', image: { url: 'https://img.allowed.example/a1.jpg' } },
+                        { name: 'File Scheme Actor', image: { url: 'file:///etc/passwd' } },
+                        { name: 'Http Public Actor', image: { url: 'http://img.allowed.example/downgrade.jpg' } },
+                        { name: 'Loopback Actor', image: { url: 'https://127.0.0.1/local.jpg' } }
+                      ]
+                    };
+                  }
+                };
+            """.trimIndent()
+            val zip = PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifest, mainJs = mainJs)
+            mgr.installFromBytes(zip)
+            val meta = mgr.openMetadataSource("com.example.noisy")
+
+            // 1. Invalid elements skipped, evil-host poster stripped to null, total capped at 10
+            val cands = meta.matchMetadata("cap", 2020, "movie", "zh-CN")
+            assertEquals("Metadata candidates must be capped at 10", 10, cands.size)
+            assertEquals("bad-img", cands[0].id)
+            assertNull("Unlisted poster host must be stripped to null", cands[0].poster)
+            assertEquals("cap-1", cands[1].id)
+            assertEquals("https://img.allowed.example/p1.jpg", cands[1].poster?.url)
+
+            // 2. Non-array return raises protocol error (which MetadataPluginProvider isolates)
+            try {
+                meta.matchMetadata("bad-shape", null, "movie", "zh-CN")
+                fail("Non-array matchMetadata return must fail validation")
+            } catch (_: Exception) {
+                // Expected
+            }
+
+            // 3. Detail strips disallowed backdrop & people images while keeping whitelisted ones
+            val detail = meta.metadataDetail("cap-1", "movie", "zh-CN")
+            assertEquals("https://img.allowed.example/ok.jpg", detail.poster?.url)
+            assertNull("Unlisted backdrop host must be stripped", detail.backdrop)
+            assertEquals(4, detail.people.size)
+            assertEquals("https://img.allowed.example/a1.jpg", detail.people[0].image?.url)
+            assertNull("file:// person image must be stripped", detail.people[1].image)
+            assertNull("http:// public person image must be stripped", detail.people[2].image)
+            assertNull("loopback person image must be stripped", detail.people[3].image)
+        } finally {
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun metadataImageHostWhitelist_enforcedInPolicyAndRedirectExecutor(): Unit = runBlocking {
+        val publicIp = InetAddress.getByName("93.184.216.34")
+        val privateIp = InetAddress.getByName("192.168.1.50")
+        val loopbackIp = InetAddress.getByName("127.0.0.1")
+
+        val policy = NetworkPolicy(
+            permissions = PluginPermissions(
+                hosts = listOf("img.allowed.example", "*.trusted.example"),
+                lan = false,
+                userHosts = false,
+            ),
+            dnsResolver = { host ->
+                when (host) {
+                    "img.allowed.example", "cdn.trusted.example", "evil.example.com" -> listOf(publicIp)
+                    "nas.local" -> listOf(privateIp)
+                    "127.0.0.1", "localhost" -> listOf(loopbackIp)
+                    else -> listOf(publicIp)
+                }
+            },
+        )
+
+        // Direct NetworkPolicy.validateMetadataImageUrl checks
+        val ok = policy.validateMetadataImageUrl("https://img.allowed.example/poster.jpg")
+        assertEquals("img.allowed.example", ok.canonicalHost)
+        val okWildcard = policy.validateMetadataImageUrl("https://cdn.trusted.example/poster.jpg")
+        assertEquals("cdn.trusted.example", okWildcard.canonicalHost)
+
+        val blockedUrls = listOf(
+            "https://evil.example.com/poster.jpg",
+            "http://img.allowed.example/poster.jpg",
+            "file:///sdcard/poster.jpg",
+            "content://media/external/images/1",
+            "https://127.0.0.1/poster.jpg",
+            "https://192.168.1.50/poster.jpg",
+            "https://nas.local/poster.jpg",
+        )
+        for (bad in blockedUrls) {
+            try {
+                policy.validateMetadataImageUrl(bad)
+                fail("Expected NetworkPolicyException for disallowed metadata image URL: $bad")
+            } catch (_: NetworkPolicyException) {
+                // Expected
+            }
+        }
+
+        // SafePluginHttpExecutor(strictHostWhitelist = true) blocks initial unlisted host AND 302 redirect escape
+        val seenHosts = CopyOnWriteArrayList<String>()
+        val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            seenHosts += req.url.host
+            when {
+                req.url.encodedPath == "/ok.png" -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(fakePng.toResponseBody("image/png".toMediaType()))
+                    .build()
+                req.url.encodedPath == "/redirect-evil" -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "https://evil.example.com/escaped.png")
+                    .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                    .build()
+                else -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(404)
+                    .message("Not Found")
+                    .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+        }
+        val baseClient = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val strictFetcher = PluginImageFetcher(
+            networkPolicy = policy,
+            baseClient = baseClient,
+            strictHostWhitelist = true,
+        )
+
+        // Allowed host succeeds
+        val bytes = strictFetcher.fetchBytes(
+            Artwork(
+                url = "https://img.allowed.example/ok.png",
+                cacheKey = "meta-ok",
+                sourceKind = SourceKind.PLUGIN,
+            ),
+        )
+        assertArrayEquals(fakePng, bytes)
+
+        fun assertBlockedByNetworkPolicy(block: suspend () -> Unit) = runBlocking {
+            try {
+                block()
+                fail("Expected NetworkPolicyException rejection")
+            } catch (t: Throwable) {
+                var cur: Throwable? = t
+                var found = false
+                while (cur != null) {
+                    if (cur is NetworkPolicyException) {
+                        found = true
+                        break
+                    }
+                    cur = cur.cause
+                }
+                assertTrue("Expected NetworkPolicyException in cause chain, got: $t", found)
+            }
+        }
+
+        // Unlisted initial host blocked before hitting network
+        seenHosts.clear()
+        assertBlockedByNetworkPolicy {
+            strictFetcher.fetchBytes(
+                Artwork(
+                    url = "https://evil.example.com/ok.png",
+                    cacheKey = "meta-evil",
+                    sourceKind = SourceKind.PLUGIN,
+                ),
+            )
+        }
+        assertTrue("No network request may reach unlisted host", seenHosts.isEmpty())
+
+        // 302 redirect from whitelisted host to unlisted host blocked BEFORE hop 2
+        seenHosts.clear()
+        assertBlockedByNetworkPolicy {
+            strictFetcher.fetchBytes(
+                Artwork(
+                    url = "https://img.allowed.example/redirect-evil",
+                    cacheKey = "meta-redir-evil",
+                    sourceKind = SourceKind.PLUGIN,
+                ),
+            )
+        }
+        assertEquals(listOf("img.allowed.example"), seenHosts)
+        assertFalse("Redirect target host must never be contacted", "evil.example.com" in seenHosts)
+    }
+}

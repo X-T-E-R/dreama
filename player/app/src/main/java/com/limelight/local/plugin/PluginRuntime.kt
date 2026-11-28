@@ -402,7 +402,7 @@ class PluginRuntime(
     private class InternalCallTimeoutException(cause: Throwable) : Exception(cause)
 
     private fun extractSensitiveQueryTerms(method: String, arg: JsonElement?): List<String> {
-        if (method != "search" && method != "suggest") return emptyList()
+        if (method != "search" && method != "suggest" && method != "matchMetadata") return emptyList()
         val query = ((arg as? JsonObject)?.get("query") as? JsonPrimitive)
             ?.takeIf { it.isString }
             ?.content

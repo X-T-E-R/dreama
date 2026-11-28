@@ -11,6 +11,7 @@ import com.limelight.LimeLog
 import com.limelight.local.WebDav
 import com.limelight.local.library.MetaArtCache
 import com.limelight.local.library.MetaArtKind
+import com.limelight.local.library.PluginMetaArtLocator
 import com.limelight.local.library.SidecarArtLocator
 import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.TmdbLogSanitizer
@@ -57,6 +58,14 @@ object Artworks {
     }
 
     /**
+     * Sanctioned resolver registered by the plugin host for `plugin-meta://` artwork locators,
+     * delegating image bytes fetching to `PluginImages.fetchMetadataArt` under the plugin's
+     * strict `permissions.hosts` whitelist without exposing plugin internals to [Artworks].
+     */
+    @Volatile
+    var pluginMetaArtFetcher: (suspend (pluginId: String, url: String, headers: Map<String, String>) -> ByteArray?)? = null
+
+    /**
      * Loads a library metadata artwork (TMDB relative path `/abc.jpg` or `sidecar://...` locator)
      * backed by `cacheDir/meta-art/` (400 MB LRU) and in-memory LruCache.
      *
@@ -82,7 +91,14 @@ object Artworks {
                 return@withContext fromDisk
             }
             val bytes = decoders.withPermit {
-                fetchMetaArtBytes(context, locator!!, kind, tmdbClient, httpClient)
+                val pluginRef = PluginMetaArtLocator.decode(locator)
+                if (pluginRef != null) {
+                    runCatching {
+                        pluginMetaArtFetcher?.invoke(pluginRef.pluginId, pluginRef.url, pluginRef.headers)
+                    }.getOrNull()?.takeIf { it.isNotEmpty() && it.size <= MAX_META_ART_BYTES }
+                } else {
+                    fetchMetaArtBytes(context, locator!!, kind, tmdbClient, httpClient)
+                }
             } ?: return@withContext null
             val saved = MetaArtCache.putBytes(dir, key, bytes)
             val bmp = (saved?.let { decodeFileScaled(it, kind.maxPx) }
@@ -109,8 +125,14 @@ object Artworks {
         return withContext(Dispatchers.IO) {
             val dir = MetaArtCache.cacheDir(context)
             if (MetaArtCache.getFileIfPresent(dir, key) != null) return@withContext true
-            val bytes = fetchMetaArtBytes(context, locator!!, MetaArtKind.POSTER, tmdbClient, httpClient)
-                ?: return@withContext false
+            val pluginRef = PluginMetaArtLocator.decode(locator)
+            val bytes = if (pluginRef != null) {
+                runCatching {
+                    pluginMetaArtFetcher?.invoke(pluginRef.pluginId, pluginRef.url, pluginRef.headers)
+                }.getOrNull()?.takeIf { it.isNotEmpty() && it.size <= MAX_META_ART_BYTES }
+            } else {
+                fetchMetaArtBytes(context, locator!!, MetaArtKind.POSTER, tmdbClient, httpClient)
+            } ?: return@withContext false
             MetaArtCache.putBytes(dir, key, bytes) != null
         }
     }

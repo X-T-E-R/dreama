@@ -125,6 +125,7 @@ class LibraryScanner(
     private val suspiciousEmptyFolderThreshold: Int = SUSPICIOUS_EMPTY_FOLDER_THRESHOLD,
     private val suspiciousEmptyConfirmMs: Long = SUSPICIOUS_EMPTY_CONFIRM_MS,
     private val tmdbProvider: TmdbProvider? = null,
+    private val metadataPluginProvider: MetadataPluginProvider? = null,
     private val onPrefetchPoster: (suspend (String) -> Unit)? = null,
     private val onTrimMetaArtCache: (() -> Unit)? = null,
     private val onClose: (() -> Unit)? = null,
@@ -173,6 +174,48 @@ class LibraryScanner(
         val kind: TitleKind,
         val threshold: Float,
     )
+
+    private data class MetaPluginSearchKey(
+        val normTitle: String,
+        val normAltTitle: String,
+        val year: Int?,
+        val kind: TitleKind,
+        val threshold: Float,
+        val minToBeat: Float,
+    )
+
+    private inner class MetadataPluginSessionCache(private val gateTag: String) {
+        private val cache = HashMap<MetaPluginSearchKey, MetadataPluginMatchResult?>()
+        val seededSeasons = HashSet<Pair<String, Int>>()
+        private val gate: suspend () -> Unit = { awaitActiveGate(gateTag) }
+
+        suspend fun matchWork(
+            provider: MetadataPluginProvider,
+            query: MatchQuery,
+            kind: TitleKind,
+            minMatchThreshold: Float,
+            minConfidenceToBeat: Float = 0f,
+        ): MetadataPluginMatchResult? {
+            val key = MetaPluginSearchKey(
+                normTitle = TitleNormalizer.normalizeForMatch(query.title),
+                normAltTitle = query.altTitle?.let { TitleNormalizer.normalizeForMatch(it) }.orEmpty(),
+                year = query.year,
+                kind = kind,
+                threshold = minMatchThreshold,
+                minToBeat = minConfidenceToBeat,
+            )
+            if (key in cache) return cache[key]
+            val result = provider.matchWork(
+                query = query,
+                kind = kind,
+                minMatchThreshold = minMatchThreshold,
+                minConfidenceToBeat = minConfidenceToBeat,
+                beforeRequest = gate,
+            )
+            cache[key] = result
+            return result
+        }
+    }
 
     private inner class TmdbSessionCache(private val gateTag: String) {
         val searchCache = HashMap<SearchCacheKey, TmdbLookupOutcome<TmdbAutoMatchResult>>()
@@ -556,6 +599,7 @@ class LibraryScanner(
 
         val gateTag = "pending:$sourceId"
         val session = TmdbSessionCache(gateTag)
+        val metaPluginSession = MetadataPluginSessionCache(gateTag)
         var committedCount = 0
 
         for (chunk in pendingFiles.chunked(BATCH_SIZE)) {
@@ -563,7 +607,8 @@ class LibraryScanner(
             for (row in chunk) {
                 awaitActiveGate(gateTag)
                 if (row.locked) continue
-                val prepared = resolvePendingRowWithTmdb(row, provider, session, titleDao, gateTag) ?: continue
+                val prepared = resolvePendingRowWithTmdb(row, provider, session, metaPluginSession, titleDao, gateTag)
+                    ?: continue
                 writes += prepared
             }
             if (writes.isEmpty()) continue
@@ -593,6 +638,7 @@ class LibraryScanner(
         row: LibraryFileEntity,
         provider: TmdbProvider,
         session: TmdbSessionCache,
+        metaPluginSession: MetadataPluginSessionCache,
         titleDao: TitleDao,
         gateTag: String,
     ): PreparedFileWrite? {
@@ -610,6 +656,7 @@ class LibraryScanner(
         var matchSource = runCatching { MatchSource.valueOf(row.matchSource) }.getOrDefault(MatchSource.NONE)
         var confidence = row.confidence
         var finalState = MatchState.PENDING
+        var tmdbUnavailable = false
 
         if (resolvedTmdbId != null) {
             finalState = MatchState.MATCHED
@@ -623,22 +670,23 @@ class LibraryScanner(
                     confidence = MatchScorer.CONFIDENCE_EXACT_ID
                     if (matchSource == MatchSource.NONE) matchSource = MatchSource.NFO
                 }
-                TmdbLookupOutcome.Unavailable -> return null
+                TmdbLookupOutcome.Unavailable -> tmdbUnavailable = true
                 TmdbLookupOutcome.NotFound -> Unit
             }
         }
 
         val isUnknownWithoutNfo = guessKind == GuessKind.UNKNOWN && row.matchSource != MatchSource.NFO.name
-        if (resolvedTmdbId == null) {
-            val queryTitle = existingTitle?.title?.takeIf { it.isNotBlank() && existingTitle.provider == NfoProvider.PROVIDER_NFO }
-                ?: row.parsedTitle
-            val queryAlt = if (existingTitle?.provider == NfoProvider.PROVIDER_NFO) null else row.parsedAltTitle
-            val queryYear = existingTitle?.year ?: row.parsedYear
-            val minThreshold = if (isUnknownWithoutNfo) {
-                MatchScorer.THRESHOLD_CONFIDENT
-            } else {
-                MatchScorer.THRESHOLD_MATCH
-            }
+        val queryTitle = existingTitle?.title?.takeIf { it.isNotBlank() && existingTitle.provider == NfoProvider.PROVIDER_NFO }
+            ?: row.parsedTitle
+        val queryAlt = if (existingTitle?.provider == NfoProvider.PROVIDER_NFO) null else row.parsedAltTitle
+        val queryYear = existingTitle?.year ?: row.parsedYear
+        val minThreshold = if (isUnknownWithoutNfo) {
+            MatchScorer.THRESHOLD_CONFIDENT
+        } else {
+            MatchScorer.THRESHOLD_MATCH
+        }
+
+        if (resolvedTmdbId == null && !tmdbUnavailable) {
             awaitActiveGate(gateTag)
             when (val match = session.matchWork(provider, MatchQuery(queryTitle, queryAlt, queryYear), targetKind, minThreshold)) {
                 is TmdbLookupOutcome.Found -> {
@@ -651,9 +699,109 @@ class LibraryScanner(
                     finalState = MatchState.UNMATCHED
                     confidence = 0f
                 }
-                TmdbLookupOutcome.Unavailable -> return null
+                TmdbLookupOutcome.Unavailable -> {
+                    tmdbUnavailable = true
+                }
             }
         }
+
+        // Fall back to metadata plugins when TMDB was unavailable, not found, or confidence < 0.85
+        val pluginProvider = metadataPluginProvider
+        var pluginMatch: MetadataPluginMatchResult? = null
+        if (pluginProvider != null && existingTmdb == null &&
+            (resolvedTmdbId == null || confidence < MatchScorer.THRESHOLD_CONFIDENT)
+        ) {
+            pluginMatch = metaPluginSession.matchWork(
+                provider = pluginProvider,
+                query = MatchQuery(queryTitle, queryAlt, queryYear),
+                kind = targetKind,
+                minMatchThreshold = minThreshold,
+                minConfidenceToBeat = if (resolvedTmdbId != null) confidence else 0f,
+            )
+        }
+
+        if (pluginMatch != null) {
+            val newTitleKey = pluginMatch.titleKey
+            val preserveNfo = existingTitle != null && existingTitle.provider == NfoProvider.PROVIDER_NFO
+            val sidecarPoster = existingTitle?.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+            val sidecarBackdrop = existingTitle?.backdropUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+            val lang = pluginProvider?.currentLanguageTag() ?: ""
+            val titleEntity = MetadataPluginProvider.buildMergedTitleEntity(
+                titleKey = newTitleKey,
+                kind = targetKind,
+                pluginId = pluginMatch.pluginId,
+                pluginName = pluginMatch.pluginName,
+                detail = pluginMatch.detail,
+                language = lang,
+                nfo = null,
+                sidecarPosterUrl = sidecarPoster,
+                sidecarBackdropUrl = sidecarBackdrop,
+                fileAddedAt = row.firstSeenAt,
+                nowMs = now,
+                existing = existingTitle,
+            ).let { built ->
+                if (preserveNfo) {
+                    built.copy(
+                        title = existingTitle.title.takeIf { it.isNotBlank() } ?: built.title,
+                        originalTitle = existingTitle.originalTitle ?: built.originalTitle,
+                        year = existingTitle.year ?: built.year,
+                        overview = existingTitle.overview?.takeIf { it.isNotBlank() } ?: built.overview,
+                        rating = existingTitle.rating ?: built.rating,
+                        runtimeMin = existingTitle.runtimeMin ?: built.runtimeMin,
+                        genres = if (existingTitle.genres != "[]") existingTitle.genres else built.genres,
+                        provider = NfoProvider.PROVIDER_NFO,
+                    )
+                } else {
+                    built
+                }
+            }
+            val existingNfoPeople = if (preserveNfo) titleDao.listPeople(existingTitle.titleKey) else emptyList()
+            val people = when {
+                existingNfoPeople.isNotEmpty() -> newTitleKey to existingNfoPeople.map { it.copy(titleKey = newTitleKey) }
+                pluginMatch.detail.people.isNotEmpty() ->
+                    newTitleKey to MetadataPluginProvider.buildPeopleEntities(newTitleKey, pluginMatch.pluginId, pluginMatch.detail, nfo = null)
+                else -> null
+            }
+            val seasons = if (isEpisode) {
+                MetadataPluginProvider.buildSeasonEntities(newTitleKey, pluginMatch.pluginId, pluginMatch.detail)
+            } else {
+                emptyList()
+            }
+            val episodes = if (isEpisode) {
+                pluginMatch.detail.seasons.flatMap { s ->
+                    s.episodes.mapNotNull { ep ->
+                        MetadataPluginProvider.buildEpisodeEntity(
+                            titleKey = newTitleKey,
+                            pluginId = pluginMatch.pluginId,
+                            season = s.season,
+                            episode = ep.episode,
+                            pluginEpisode = ep,
+                            epNfo = null,
+                            sidecarStillUrl = null,
+                        )
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            val resolvedSource = if (matchSource == MatchSource.NFO) MatchSource.NFO else MatchSource.PLUGIN
+            val updatedFile = row.copy(
+                titleKey = newTitleKey,
+                matchState = MatchState.MATCHED.name,
+                matchSource = resolvedSource.name,
+                confidence = pluginMatch.confidence,
+            )
+            return PreparedFileWrite(
+                file = updatedFile,
+                previousTitleKey = oldTitleKey,
+                title = titleEntity,
+                seasons = seasons,
+                episodes = episodes,
+                people = people,
+            )
+        }
+
+        if (tmdbUnavailable && resolvedTmdbId == null) return null
 
         if (finalState != MatchState.MATCHED || resolvedTmdbId == null) {
             val resolvedUnmatchedTitleKey = when {
@@ -1047,6 +1195,8 @@ class LibraryScanner(
             val tvShowNfoCache = HashMap<String, CachedNfo>()
             val pendingSeasonChildren = HashMap<String, Int>()
             val tmdbSession = TmdbSessionCache(sourceId)
+            val metaPluginSession = MetadataPluginSessionCache(sourceId)
+            val hasEnabledMetaPlugins = metadataPluginProvider?.hasActivePlugins() == true
             val useSidecars = prefs.isSidecarEnabled()
 
             fun releaseParentSeasonCacheIfDone(seasonFolder: DiscoveredFolder) {
@@ -1328,12 +1478,17 @@ class LibraryScanner(
                         val canAttemptPendingTmdb = existing != null &&
                             existing.matchState == MatchState.PENDING.name &&
                             !existing.locked &&
-                            tmdbProvider != null &&
-                            tmdbProvider.client.config.effectiveApiKey().isNotEmpty() &&
-                            tmdbProvider.client.status.value !is TmdbStatus.KeyRejected &&
-                            !tmdbProvider.client.status.value.let { st ->
-                                st is TmdbStatus.Unreachable && clock() < st.nextRetryAtMs
-                            }
+                            (
+                                (
+                                    tmdbProvider != null &&
+                                        tmdbProvider.client.config.effectiveApiKey().isNotEmpty() &&
+                                        tmdbProvider.client.status.value !is TmdbStatus.KeyRejected &&
+                                        !tmdbProvider.client.status.value.let { st ->
+                                            st is TmdbStatus.Unreachable && clock() < st.nextRetryAtMs
+                                        }
+                                    ) ||
+                                    hasEnabledMetaPlugins
+                                )
                         if (!fullRescan &&
                             !sidecarsChanged &&
                             !canAttemptPendingTmdb &&
@@ -1384,6 +1539,7 @@ class LibraryScanner(
                             folderSidecarCache = folderSidecarCache,
                             tvShowNfoCache = tvShowNfoCache,
                             tmdbSession = tmdbSession,
+                            metaPluginSession = metaPluginSession,
                         )
                         pendingWrites += prepared.copy(existingSnapshot = existing)
                         processedVideos++
@@ -1671,6 +1827,7 @@ class LibraryScanner(
         folderSidecarCache: MutableMap<String, List<SidecarEntry>>,
         tvShowNfoCache: MutableMap<String, CachedNfo>,
         tmdbSession: TmdbSessionCache,
+        metaPluginSession: MetadataPluginSessionCache,
     ): PreparedFileWrite {
         val sourceId = driver.sourceId
         val effectiveHeight = video.height ?: existing?.height ?: parsed.height
@@ -1780,6 +1937,7 @@ class LibraryScanner(
                 folderSidecarCache = folderSidecarCache,
                 tvShowNfoCache = tvShowNfoCache,
                 tmdbSession = tmdbSession,
+                metaPluginSession = metaPluginSession,
             )
         }
 
@@ -1828,6 +1986,7 @@ class LibraryScanner(
                 return PreparedFileWrite(file, existing?.titleKey, null)
             }
 
+            var unknownTmdbDefinitiveNotFound = false
             if (activeProvider != null) {
                 awaitActiveGate(sourceId)
                 when (
@@ -1879,56 +2038,64 @@ class LibraryScanner(
                                 }
                                 return PreparedFileWrite(file, existing?.titleKey, titleEntity, people = people)
                             }
-                            TmdbLookupOutcome.NotFound -> {
-                                val file = buildFileEntity(
-                                    sourceId = sourceId,
-                                    folderPath = folder.folderPath,
-                                    video = video,
-                                    parsed = parsed,
-                                    height = effectiveHeight,
-                                    durationMs = effectiveDuration,
-                                    hdr = effectiveHdr,
-                                    codec = effectiveCodec,
-                                    titleKey = null,
-                                    season = null,
-                                    episode = null,
-                                    episodeEnd = null,
-                                    matchState = MatchState.UNMATCHED,
-                                    matchSource = MatchSource.NONE,
-                                    confidence = 0f,
-                                    locked = false,
-                                    firstSeenAt = firstSeenAt,
-                                    now = now,
-                                )
-                                return PreparedFileWrite(file, existing?.titleKey, null)
-                            }
+                            TmdbLookupOutcome.NotFound -> unknownTmdbDefinitiveNotFound = true
                             TmdbLookupOutcome.Unavailable -> Unit
                         }
                     }
-                    TmdbLookupOutcome.NotFound -> {
-                        val file = buildFileEntity(
-                            sourceId = sourceId,
-                            folderPath = folder.folderPath,
-                            video = video,
-                            parsed = parsed,
-                            height = effectiveHeight,
-                            durationMs = effectiveDuration,
-                            hdr = effectiveHdr,
-                            codec = effectiveCodec,
-                            titleKey = null,
-                            season = null,
-                            episode = null,
-                            episodeEnd = null,
-                            matchState = MatchState.UNMATCHED,
-                            matchSource = MatchSource.NONE,
-                            confidence = 0f,
-                            locked = false,
-                            firstSeenAt = firstSeenAt,
-                            now = now,
-                        )
-                        return PreparedFileWrite(file, existing?.titleKey, null)
-                    }
+                    TmdbLookupOutcome.NotFound -> unknownTmdbDefinitiveNotFound = true
                     TmdbLookupOutcome.Unavailable -> Unit
+                }
+            }
+
+            // Fallback to metadata plugins (requiring high confidence >= 0.85 for UNKNOWN files)
+            val pluginProvider = metadataPluginProvider
+            if (pluginProvider != null) {
+                val pluginMatch = metaPluginSession.matchWork(
+                    provider = pluginProvider,
+                    query = MatchQuery(parsed.title, parsed.altTitle, parsed.year),
+                    kind = TitleKind.MOVIE,
+                    minMatchThreshold = MatchScorer.THRESHOLD_CONFIDENT,
+                )
+                if (pluginMatch != null) {
+                    val tk = pluginMatch.titleKey
+                    val file = buildFileEntity(
+                        sourceId = sourceId,
+                        folderPath = folder.folderPath,
+                        video = video,
+                        parsed = parsed,
+                        height = effectiveHeight,
+                        durationMs = effectiveDuration,
+                        hdr = effectiveHdr,
+                        codec = effectiveCodec,
+                        titleKey = tk,
+                        season = null,
+                        episode = null,
+                        episodeEnd = null,
+                        matchState = MatchState.MATCHED,
+                        matchSource = MatchSource.PLUGIN,
+                        confidence = pluginMatch.confidence,
+                        locked = false,
+                        firstSeenAt = firstSeenAt,
+                        now = now,
+                    )
+                    val titleEntity = MetadataPluginProvider.buildMergedTitleEntity(
+                        titleKey = tk,
+                        kind = TitleKind.MOVIE,
+                        pluginId = pluginMatch.pluginId,
+                        pluginName = pluginMatch.pluginName,
+                        detail = pluginMatch.detail,
+                        language = pluginProvider.currentLanguageTag(),
+                        nfo = null,
+                        sidecarPosterUrl = posterUrl,
+                        sidecarBackdropUrl = backdropUrl,
+                        fileAddedAt = firstSeenAt,
+                        nowMs = now,
+                        existing = null,
+                    )
+                    val people = pluginMatch.detail.people.takeIf { it.isNotEmpty() }?.let {
+                        tk to MetadataPluginProvider.buildPeopleEntities(tk, pluginMatch.pluginId, pluginMatch.detail, nfo = null)
+                    }
+                    return PreparedFileWrite(file, existing?.titleKey, titleEntity, people = people)
                 }
             }
 
@@ -1945,7 +2112,7 @@ class LibraryScanner(
                 season = null,
                 episode = null,
                 episodeEnd = null,
-                matchState = MatchState.PENDING,
+                matchState = if (unknownTmdbDefinitiveNotFound) MatchState.UNMATCHED else MatchState.PENDING,
                 matchSource = MatchSource.NONE,
                 confidence = 0f,
                 locked = false,
@@ -2027,10 +2194,36 @@ class LibraryScanner(
             }
         }
 
-        val titleKey = if (resolvedTmdbId != null) {
-            TitleKeys.tmdbMovie(resolvedTmdbId)
-        } else {
-            TitleKeys.unmatchedMovie(sourceId, video.itemId)
+        // Order: NFO -> TMDB -> Metadata plugins (only when NFO has no TMDB ID AND TMDB didn't match with >= 0.85) -> Filename
+        val pluginProvider = metadataPluginProvider
+        var pluginMatch: MetadataPluginMatchResult? = null
+        val tmdbConfident = resolvedTmdbId != null && tmdbDetail != null && confidence >= MatchScorer.THRESHOLD_CONFIDENT
+        if (pluginProvider != null && nfoTmdbId == null && !tmdbConfident) {
+            val query = MatchQuery(
+                title = effectiveParsedTitle,
+                altTitle = if (!movieNfo?.title.isNullOrBlank()) null else parsed.altTitle,
+                year = effectiveParsedYear,
+            )
+            pluginMatch = metaPluginSession.matchWork(
+                provider = pluginProvider,
+                query = query,
+                kind = TitleKind.MOVIE,
+                minMatchThreshold = MatchScorer.THRESHOLD_MATCH,
+                minConfidenceToBeat = if (tmdbDetail != null) confidence else 0f,
+            )
+            if (pluginMatch != null) {
+                matchState = MatchState.MATCHED
+                confidence = pluginMatch.confidence
+                if (matchSource != MatchSource.NFO) {
+                    matchSource = MatchSource.PLUGIN
+                }
+            }
+        }
+
+        val titleKey = when {
+            pluginMatch != null -> pluginMatch.titleKey
+            resolvedTmdbId != null -> TitleKeys.tmdbMovie(resolvedTmdbId)
+            else -> TitleKeys.unmatchedMovie(sourceId, video.itemId)
         }
 
         val file = buildFileEntity(
@@ -2054,8 +2247,22 @@ class LibraryScanner(
             now = now,
         )
         val detailSnapshot = tmdbDetail
-        val titleEntity = if (detailSnapshot != null) {
-            TmdbProvider.buildMergedTitleEntity(
+        val titleEntity = when {
+            pluginMatch != null -> MetadataPluginProvider.buildMergedTitleEntity(
+                titleKey = titleKey,
+                kind = TitleKind.MOVIE,
+                pluginId = pluginMatch.pluginId,
+                pluginName = pluginMatch.pluginName,
+                detail = pluginMatch.detail,
+                language = pluginProvider?.currentLanguageTag() ?: "",
+                nfo = movieNfo,
+                sidecarPosterUrl = posterUrl,
+                sidecarBackdropUrl = backdropUrl,
+                fileAddedAt = firstSeenAt,
+                nowMs = now,
+                existing = null,
+            )
+            detailSnapshot != null -> TmdbProvider.buildMergedTitleEntity(
                 titleKey = titleKey,
                 detail = detailSnapshot,
                 nfo = movieNfo,
@@ -2065,8 +2272,7 @@ class LibraryScanner(
                 nowMs = now,
                 existing = null,
             )
-        } else {
-            NfoProvider.buildTitleEntity(
+            else -> NfoProvider.buildTitleEntity(
                 titleKey = titleKey,
                 kind = TitleKind.MOVIE,
                 nfo = movieNfo,
@@ -2080,6 +2286,10 @@ class LibraryScanner(
             )
         }
         val people = when {
+            pluginMatch != null -> {
+                val list = MetadataPluginProvider.buildPeopleEntities(titleKey, pluginMatch.pluginId, pluginMatch.detail, movieNfo)
+                list.takeIf { it.isNotEmpty() }?.let { titleKey to it }
+            }
             detailSnapshot != null -> {
                 val list = TmdbProvider.buildPeopleEntities(titleKey, detailSnapshot, movieNfo)
                 list.takeIf { it.isNotEmpty() }?.let { titleKey to it }
@@ -2116,6 +2326,7 @@ class LibraryScanner(
         folderSidecarCache: MutableMap<String, List<SidecarEntry>>,
         tvShowNfoCache: MutableMap<String, CachedNfo>,
         tmdbSession: TmdbSessionCache,
+        metaPluginSession: MetadataPluginSessionCache,
     ): PreparedFileWrite {
         val sourceId = driver.sourceId
         val isSeasonSubfolder = folder.name.isNotEmpty() && FileNameParser.parseSeasonFolder(folder.name) != null
@@ -2227,10 +2438,36 @@ class LibraryScanner(
             }
         }
 
-        val titleKey = if (resolvedShowTmdbId != null) {
-            TitleKeys.tmdbTv(resolvedShowTmdbId)
-        } else {
-            TitleKeys.unmatchedSeries(sourceId, showFolderPath, showFallbackTitle)
+        // Order: NFO -> TMDB -> Metadata plugins (only when NFO has no TMDB ID AND TMDB didn't match with >= 0.85) -> Filename
+        val pluginProvider = metadataPluginProvider
+        var pluginMatch: MetadataPluginMatchResult? = null
+        val tmdbConfident = resolvedShowTmdbId != null && tvDetail != null && confidence >= MatchScorer.THRESHOLD_CONFIDENT
+        if (pluginProvider != null && nfoShowTmdbId == null && !tmdbConfident) {
+            val query = MatchQuery(
+                title = showFallbackTitle,
+                altTitle = if (!tvShowNfo?.title.isNullOrBlank()) null else parsed.altTitle,
+                year = tvShowNfo?.year ?: parsed.year,
+            )
+            pluginMatch = metaPluginSession.matchWork(
+                provider = pluginProvider,
+                query = query,
+                kind = TitleKind.SERIES,
+                minMatchThreshold = MatchScorer.THRESHOLD_MATCH,
+                minConfidenceToBeat = if (tvDetail != null) confidence else 0f,
+            )
+            if (pluginMatch != null) {
+                matchState = MatchState.MATCHED
+                confidence = pluginMatch.confidence
+                if (matchSource != MatchSource.NFO) {
+                    matchSource = MatchSource.PLUGIN
+                }
+            }
+        }
+
+        val titleKey = when {
+            pluginMatch != null -> pluginMatch.titleKey
+            resolvedShowTmdbId != null -> TitleKeys.tmdbTv(resolvedShowTmdbId)
+            else -> TitleKeys.unmatchedSeries(sourceId, showFolderPath, showFallbackTitle)
         }
 
         val showPosterUrl = showSidecars.poster?.let { SidecarArtLocator.encode(sourceId, it) }
@@ -2261,8 +2498,22 @@ class LibraryScanner(
             now = now,
         )
         val detailSnapshot = tvDetail
-        val titleEntity = if (detailSnapshot != null) {
-            TmdbProvider.buildMergedTitleEntity(
+        val titleEntity = when {
+            pluginMatch != null -> MetadataPluginProvider.buildMergedTitleEntity(
+                titleKey = titleKey,
+                kind = TitleKind.SERIES,
+                pluginId = pluginMatch.pluginId,
+                pluginName = pluginMatch.pluginName,
+                detail = pluginMatch.detail,
+                language = pluginProvider?.currentLanguageTag() ?: "",
+                nfo = tvShowNfo,
+                sidecarPosterUrl = showPosterUrl,
+                sidecarBackdropUrl = showBackdropUrl,
+                fileAddedAt = firstSeenAt,
+                nowMs = now,
+                existing = null,
+            )
+            detailSnapshot != null -> TmdbProvider.buildMergedTitleEntity(
                 titleKey = titleKey,
                 detail = detailSnapshot,
                 nfo = tvShowNfo,
@@ -2272,8 +2523,7 @@ class LibraryScanner(
                 nowMs = now,
                 existing = null,
             )
-        } else {
-            NfoProvider.buildTitleEntity(
+            else -> NfoProvider.buildTitleEntity(
                 titleKey = titleKey,
                 kind = TitleKind.SERIES,
                 nfo = tvShowNfo,
@@ -2287,74 +2537,146 @@ class LibraryScanner(
             )
         }
 
-        val seasons = if (detailSnapshot != null) {
-            val sidecarSeasonMap = HashMap<Int, String>()
-            for ((sn, entry) in showSidecars.seasonPosters) {
-                sidecarSeasonMap[sn] = SidecarArtLocator.encode(sourceId, entry)
+        val seasons = when {
+            pluginMatch != null -> {
+                val sidecarSeasonMap = HashMap<Int, String>()
+                for ((sn, entry) in showSidecars.seasonPosters) {
+                    sidecarSeasonMap[sn] = SidecarArtLocator.encode(sourceId, entry)
+                }
+                if (seasonPosterUrl != null) {
+                    sidecarSeasonMap[seasonNum] = seasonPosterUrl
+                }
+                val built = MetadataPluginProvider.buildSeasonEntities(
+                    titleKey = titleKey,
+                    pluginId = pluginMatch.pluginId,
+                    detail = pluginMatch.detail,
+                    sidecarSeasonPosters = sidecarSeasonMap,
+                ).toMutableList()
+                if (seasonPosterUrl != null && built.none { it.season == seasonNum }) {
+                    built += TitleSeasonEntity(titleKey = titleKey, season = seasonNum, posterUrl = seasonPosterUrl)
+                }
+                built
             }
-            if (seasonPosterUrl != null) {
-                sidecarSeasonMap[seasonNum] = seasonPosterUrl
+            detailSnapshot != null -> {
+                val sidecarSeasonMap = HashMap<Int, String>()
+                for ((sn, entry) in showSidecars.seasonPosters) {
+                    sidecarSeasonMap[sn] = SidecarArtLocator.encode(sourceId, entry)
+                }
+                if (seasonPosterUrl != null) {
+                    sidecarSeasonMap[seasonNum] = seasonPosterUrl
+                }
+                val built = TmdbProvider.buildSeasonEntities(titleKey, detailSnapshot, sidecarSeasonMap).toMutableList()
+                if (seasonPosterUrl != null && built.none { it.season == seasonNum }) {
+                    built += TitleSeasonEntity(titleKey = titleKey, season = seasonNum, posterUrl = seasonPosterUrl)
+                }
+                built
             }
-            val built = TmdbProvider.buildSeasonEntities(titleKey, detailSnapshot, sidecarSeasonMap).toMutableList()
-            if (seasonPosterUrl != null && built.none { it.season == seasonNum }) {
-                built += TitleSeasonEntity(titleKey = titleKey, season = seasonNum, posterUrl = seasonPosterUrl)
-            }
-            built
-        } else {
-            listOfNotNull(
+            else -> listOfNotNull(
                 seasonPosterUrl?.let { TitleSeasonEntity(titleKey = titleKey, season = seasonNum, posterUrl = it) },
             )
         }
 
         val episodes = ArrayList<TitleEpisodeEntity>()
-        val sDetail = seasonDetail
-        val matchedTmdbEp = if (sDetail != null && episodeNum != null) {
-            sDetail.episodes.firstOrNull { it.episode == episodeNum }
-        } else {
-            null
-        }
-        // Seed all other episodes in this season once per scan so per-episode NFO/thumbs on sibling
-        // files are never overwritten by generic TMDB episode rows.
-        val showIdForSeed = resolvedShowTmdbId
-        if (sDetail != null && showIdForSeed != null && tmdbSession.seededSeasons.add(showIdForSeed to seasonNum)) {
-            for (ep in sDetail.episodes) {
-                if (episodeNum != null && ep.episode == episodeNum) continue
-                TmdbProvider.buildEpisodeEntity(
-                    titleKey = titleKey,
-                    season = ep.season,
-                    episode = ep.episode,
-                    tmdbEpisode = ep,
-                    epNfo = null,
-                    sidecarStillUrl = null,
-                )?.let { episodes += it }
-            }
-        }
-        if (episodeNum != null) {
-            val builtEp = if (matchedTmdbEp != null) {
-                TmdbProvider.buildEpisodeEntity(
-                    titleKey = titleKey,
-                    season = seasonNum,
-                    episode = episodeNum,
-                    tmdbEpisode = matchedTmdbEp,
-                    epNfo = epNfo,
-                    sidecarStillUrl = epStillUrl,
-                )
+        if (pluginMatch != null) {
+            val matchedSeason = pluginMatch.detail.seasons.firstOrNull { it.season == seasonNum }
+            val matchedPluginEp = if (matchedSeason != null && episodeNum != null) {
+                matchedSeason.episodes.firstOrNull { it.episode == episodeNum }
             } else {
-                NfoProvider.buildEpisodeEntity(
-                    titleKey = titleKey,
-                    season = seasonNum,
-                    episode = episodeNum,
-                    nfo = epNfo,
-                    stillUrl = epStillUrl,
-                    existing = null,
-                )
+                null
             }
-            if (builtEp != null) {
-                episodes += builtEp
+            if (matchedSeason != null && metaPluginSession.seededSeasons.add(titleKey to seasonNum)) {
+                for (ep in matchedSeason.episodes) {
+                    if (episodeNum != null && ep.episode == episodeNum) continue
+                    MetadataPluginProvider.buildEpisodeEntity(
+                        titleKey = titleKey,
+                        pluginId = pluginMatch.pluginId,
+                        season = seasonNum,
+                        episode = ep.episode,
+                        pluginEpisode = ep,
+                        epNfo = null,
+                        sidecarStillUrl = null,
+                    )?.let { episodes += it }
+                }
+            }
+            if (episodeNum != null) {
+                val builtEp = if (matchedPluginEp != null) {
+                    MetadataPluginProvider.buildEpisodeEntity(
+                        titleKey = titleKey,
+                        pluginId = pluginMatch.pluginId,
+                        season = seasonNum,
+                        episode = episodeNum,
+                        pluginEpisode = matchedPluginEp,
+                        epNfo = epNfo,
+                        sidecarStillUrl = epStillUrl,
+                    )
+                } else {
+                    NfoProvider.buildEpisodeEntity(
+                        titleKey = titleKey,
+                        season = seasonNum,
+                        episode = episodeNum,
+                        nfo = epNfo,
+                        stillUrl = epStillUrl,
+                        existing = null,
+                    )
+                }
+                if (builtEp != null) {
+                    episodes += builtEp
+                }
+            }
+        } else {
+            val sDetail = seasonDetail
+            val matchedTmdbEp = if (sDetail != null && episodeNum != null) {
+                sDetail.episodes.firstOrNull { it.episode == episodeNum }
+            } else {
+                null
+            }
+            // Seed all other episodes in this season once per scan so per-episode NFO/thumbs on sibling
+            // files are never overwritten by generic TMDB episode rows.
+            val showIdForSeed = resolvedShowTmdbId
+            if (sDetail != null && showIdForSeed != null && tmdbSession.seededSeasons.add(showIdForSeed to seasonNum)) {
+                for (ep in sDetail.episodes) {
+                    if (episodeNum != null && ep.episode == episodeNum) continue
+                    TmdbProvider.buildEpisodeEntity(
+                        titleKey = titleKey,
+                        season = ep.season,
+                        episode = ep.episode,
+                        tmdbEpisode = ep,
+                        epNfo = null,
+                        sidecarStillUrl = null,
+                    )?.let { episodes += it }
+                }
+            }
+            if (episodeNum != null) {
+                val builtEp = if (matchedTmdbEp != null) {
+                    TmdbProvider.buildEpisodeEntity(
+                        titleKey = titleKey,
+                        season = seasonNum,
+                        episode = episodeNum,
+                        tmdbEpisode = matchedTmdbEp,
+                        epNfo = epNfo,
+                        sidecarStillUrl = epStillUrl,
+                    )
+                } else {
+                    NfoProvider.buildEpisodeEntity(
+                        titleKey = titleKey,
+                        season = seasonNum,
+                        episode = episodeNum,
+                        nfo = epNfo,
+                        stillUrl = epStillUrl,
+                        existing = null,
+                    )
+                }
+                if (builtEp != null) {
+                    episodes += builtEp
+                }
             }
         }
 
         val people = when {
+            pluginMatch != null -> {
+                val list = MetadataPluginProvider.buildPeopleEntities(titleKey, pluginMatch.pluginId, pluginMatch.detail, tvShowNfo)
+                list.takeIf { it.isNotEmpty() }?.let { titleKey to it }
+            }
             detailSnapshot != null -> {
                 val list = TmdbProvider.buildPeopleEntities(titleKey, detailSnapshot, tvShowNfo)
                 list.takeIf { it.isNotEmpty() }?.let { titleKey to it }
@@ -2652,8 +2974,8 @@ class LibraryScanner(
         val incomingIsNfo = incoming.provider == NfoProvider.PROVIDER_NFO
         val existingIsNfo = existing.provider == NfoProvider.PROVIDER_NFO
         val existingIsRich = existing.provider != NfoProvider.PROVIDER_FILENAME
-        val incomingIsTmdbRefresh = incoming.provider == TmdbProvider.PROVIDER_TMDB &&
-            existing.provider == TmdbProvider.PROVIDER_TMDB &&
+        val incomingIsTmdbRefresh = incoming.provider != NfoProvider.PROVIDER_FILENAME &&
+            incoming.provider == existing.provider &&
             incoming.fetchedAt >= existing.fetchedAt
 
         val mergedPoster = when {
@@ -3092,6 +3414,11 @@ class LibraryScanner(
             val thermalCleanup = registerThermalListener(app, thermalFlow)
             val tmdbClient = TmdbClient.get(app)
             val tmdbProvider = TmdbProvider(tmdbClient)
+            val metaPluginPrefs = SharedPrefsMetadataPluginPrefs.create(app)
+            val metadataPluginProvider = MetadataPluginProvider(
+                bridge = com.limelight.local.wall.PluginHost.get(app).createMetadataPluginBridge(metaPluginPrefs),
+                languageProvider = { tmdbClient.config.getLanguage() },
+            )
             lateinit var scanner: LibraryScanner
             val availListener: () -> Unit = {
                 scanner.processPendingWithTmdb()
@@ -3103,6 +3430,7 @@ class LibraryScanner(
                 thermalPausedFlow = thermalFlow,
                 imagePrefetchAllowedProvider = { isBatteryOkForArtworkPrefetch(app) },
                 tmdbProvider = tmdbProvider,
+                metadataPluginProvider = metadataPluginProvider,
                 onPrefetchPoster = { posterUrl ->
                     Artworks.prefetchMetaPoster(app, posterUrl)
                 },

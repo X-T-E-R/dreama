@@ -588,6 +588,7 @@ class PluginPackageManager(
     private val packagesDir = File(rootDir, "packages")
     private val instancesDir = File(rootDir, "instances")
     private val activeSources = ConcurrentHashMap<String, PluginMediaSource>()
+    private val activeMetadataSources = ConcurrentHashMap<String, PluginMediaSource>()
     private val pluginLocks = ConcurrentHashMap<String, Mutex>()
     private val instanceLocks = ConcurrentHashMap<String, Mutex>()
     private val activeStagingDirs = ConcurrentHashMap.newKeySet<String>()
@@ -878,6 +879,7 @@ class PluginPackageManager(
                     // all existing instances' runtimes, configs/passwords, storage, and cookies.
                     // Shutdown active runtimes first, then execute delete (CASCADE instances) + upsert
                     // atomically inside ONE Room transaction, then delete old instance directories.
+                    activeMetadataSources.remove(manifest.id)?.shutdown()
                     val oldInstances = store.listInstancesForPlugin(manifest.id)
                     for (inst in oldInstances) {
                         lockFor(inst.instanceId).withLock {
@@ -886,6 +888,7 @@ class PluginPackageManager(
                     }
                     afterWipeBeforeReplaceHookForTesting?.invoke()
                     store.replacePackageAtomic(manifest.id, entity)
+                    runCatching { File(instancesDir, "__meta__-${manifest.id}").deleteRecursively() }
                     for (inst in oldInstances) {
                         lockFor(inst.instanceId).withLock {
                             runCatching { File(instancesDir, inst.instanceId).deleteRecursively() }
@@ -1408,6 +1411,112 @@ class PluginPackageManager(
         }
     }
 
+    /**
+     * Opens a live [PluginMediaSource] for a `metadata`-capable plugin package.
+     * - If the user already configured an enabled playback instance of [pluginId], reuses that
+     *   instance via [openSource] so any user config/credentials apply.
+     * - Otherwise lazily instantiates an isolated package-level metadata runtime using default
+     *   config so pure metadata plugins work immediately without creating a playback source.
+     */
+    suspend fun openMetadataSource(
+        pluginId: String,
+        dnsResolver: ((String) -> List<java.net.InetAddress>)? = null,
+    ): PluginMediaSource {
+        val existingInstId = store.listInstancesForPlugin(pluginId)
+            .firstOrNull { it.enabled }
+            ?.instanceId
+        if (existingInstId != null) {
+            return openSource(existingInstId, dnsResolver)
+        }
+        activeMetadataSources[pluginId]?.takeIf { !it.isClosed }?.let { return it }
+        return pluginLockFor(pluginId).withLock {
+            activeMetadataSources[pluginId]?.takeIf { !it.isClosed }?.let { return@withLock it }
+            val pkg = store.getPackage(pluginId)
+                ?: throw SourceNeedsSetupException("找不到已安装的资料插件：$pluginId")
+            if (!pkg.enabled) {
+                throw SourceNeedsSetupException("这个插件已停用，请先在插件管理中启用。")
+            }
+            if (pkg.needsPermissionReconfirm) {
+                throw SourceNeedsSetupException("插件更新后申请了更多权限，请先重新确认后再使用。")
+            }
+            val manifest = ManifestParser.parseAndValidate(pkg.manifestJson)
+            if (!manifest.hasCapability(PluginCapability.METADATA)) {
+                throw com.limelight.local.media.SourceUnsupportedException("该插件未声明资料（metadata）能力。")
+            }
+            val pkgDir = File(pkg.packagePath)
+            val mainJs = File(pkgDir, "main.js").readText(Charsets.UTF_8)
+            val locale = PluginLocale.fromPackageDir(pkgDir, deviceInfo.locale)
+            val localizedManifest = locale.localizeManifest(manifest)
+            val config = applyConfigDefaults(manifest, emptyMap())
+
+            val syntheticId = "$METADATA_SYNTHETIC_INSTANCE_PREFIX$pluginId"
+            val instDir = File(instancesDir, "__meta__-$pluginId")
+            val storage = InstanceStorage(File(instDir, "storage.enc"), secretBox)
+            var cookieJarRef: PluginCookieJar? = null
+            val logger = PluginLogger(
+                pluginId = manifest.id,
+                instanceId = syntheticId,
+                knownSecretsProvider = {
+                    val out = LinkedHashSet<String>()
+                    cookieJarRef?.allCookieValues()?.let { out += it }
+                    out += storage.allSecretLikeValues()
+                    out
+                },
+            )
+            val cookieJar = PluginCookieJar(
+                file = File(instDir, "cookies.enc"),
+                secretBox = secretBox,
+                onWarning = { msg -> logger.warn(msg) },
+            )
+            cookieJarRef = cookieJar
+            val userHosts = NetworkPolicy.extractUserHosts(manifest, config)
+            val policy = if (dnsResolver != null) {
+                NetworkPolicy(manifest.permissions, userHosts, dnsResolver)
+            } else {
+                NetworkPolicy(manifest.permissions, userHosts)
+            }
+            val fetchGateway = PluginFetchGateway(
+                policy = policy,
+                cookieJar = cookieJar,
+                baseClient = okHttpClient,
+            )
+            val runtime = PluginRuntime(
+                manifest = localizedManifest,
+                instanceId = syntheticId,
+                mainJsSource = mainJs,
+                config = config,
+                fetchGateway = fetchGateway,
+                storage = storage,
+                cookieJar = cookieJar,
+                logger = logger,
+                locale = locale,
+                deviceInfo = deviceInfo,
+                androidContext = androidContext,
+            )
+            val mapper = PluginProtocolMapper(policy, logger, androidContext)
+            val source = PluginMediaSource(
+                instanceId = syntheticId,
+                displayName = localizedManifest.name,
+                manifest = localizedManifest,
+                runtime = runtime,
+                mapper = mapper,
+                okHttpClient = okHttpClient,
+                stateGuard = {
+                    val latestPkg = store.getPackage(manifest.id)
+                    if (latestPkg == null || !latestPkg.enabled) {
+                        throw SourceNeedsSetupException("这个插件已停用，请先在插件管理中启用。")
+                    }
+                    if (latestPkg.needsPermissionReconfirm) {
+                        throw SourceNeedsSetupException("插件更新后申请了更多权限，请先重新确认后再使用。")
+                    }
+                },
+                androidContext = androidContext,
+            )
+            activeMetadataSources[pluginId] = source
+            source
+        }
+    }
+
     suspend fun shutdownAll() {
         val ids = activeSources.keys.toList()
         for (id in ids) {
@@ -1415,9 +1524,16 @@ class PluginPackageManager(
                 activeSources.remove(id)?.shutdown()
             }
         }
+        val metaIds = activeMetadataSources.keys.toList()
+        for (pid in metaIds) {
+            pluginLockFor(pid).withLock {
+                activeMetadataSources.remove(pid)?.shutdown()
+            }
+        }
     }
 
     private suspend fun shutdownRuntimesForPlugin(pluginId: String) {
+        activeMetadataSources.remove(pluginId)?.shutdown()
         val instances = store.listInstancesForPlugin(pluginId)
         for (inst in instances) {
             lockFor(inst.instanceId).withLock {
@@ -1427,6 +1543,8 @@ class PluginPackageManager(
     }
 
     private suspend fun wipeAllInstancesForPlugin(pluginId: String) {
+        activeMetadataSources.remove(pluginId)?.shutdown()
+        File(instancesDir, "__meta__-$pluginId").deleteRecursively()
         val instances = store.listInstancesForPlugin(pluginId)
         for (inst in instances) {
             lockFor(inst.instanceId).withLock {
@@ -1472,6 +1590,7 @@ class PluginPackageManager(
     companion object {
         const val LOCAL_FILE_ORIGIN = "local-file"
         const val DEV_ORIGIN_PREFIX = "dev:"
+        const val METADATA_SYNTHETIC_INSTANCE_PREFIX = "__meta__:"
         const val WILDCARD_LAN_WARNING = "可访问你局域网里的任意设备"
 
         fun isDevOrigin(sourceOrigin: String): Boolean =
