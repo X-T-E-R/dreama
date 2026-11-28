@@ -628,12 +628,13 @@ class LibraryScanner(
             }
         }
 
+        val isUnknownWithoutNfo = guessKind == GuessKind.UNKNOWN && row.matchSource != MatchSource.NFO.name
         if (resolvedTmdbId == null) {
             val queryTitle = existingTitle?.title?.takeIf { it.isNotBlank() && existingTitle.provider == NfoProvider.PROVIDER_NFO }
                 ?: row.parsedTitle
             val queryAlt = if (existingTitle?.provider == NfoProvider.PROVIDER_NFO) null else row.parsedAltTitle
             val queryYear = existingTitle?.year ?: row.parsedYear
-            val minThreshold = if (guessKind == GuessKind.UNKNOWN) {
+            val minThreshold = if (isUnknownWithoutNfo) {
                 MatchScorer.THRESHOLD_CONFIDENT
             } else {
                 MatchScorer.THRESHOLD_MATCH
@@ -655,12 +656,33 @@ class LibraryScanner(
         }
 
         if (finalState != MatchState.MATCHED || resolvedTmdbId == null) {
+            val resolvedUnmatchedTitleKey = when {
+                isUnknownWithoutNfo -> null
+                isEpisode -> row.titleKey
+                else -> row.titleKey ?: TitleKeys.unmatchedMovie(row.sourceId, row.itemId)
+            }
+            val fallbackTitleEntity = if (resolvedUnmatchedTitleKey != null && existingTitle == null && !isEpisode) {
+                NfoProvider.buildTitleEntity(
+                    titleKey = resolvedUnmatchedTitleKey,
+                    kind = TitleKind.MOVIE,
+                    nfo = null,
+                    fallbackTitle = row.parsedTitle.ifBlank { SidecarMatcher.stemOf(row.fileName) },
+                    fallbackYear = row.parsedYear,
+                    posterUrl = null,
+                    backdropUrl = null,
+                    fileAddedAt = row.firstSeenAt,
+                    nowMs = now,
+                    existing = null,
+                )
+            } else {
+                null
+            }
             val updated = row.copy(
-                titleKey = if (guessKind == GuessKind.UNKNOWN) null else row.titleKey,
+                titleKey = resolvedUnmatchedTitleKey,
                 matchState = finalState.name,
                 confidence = confidence,
             )
-            return PreparedFileWrite(file = updated, previousTitleKey = oldTitleKey, title = null)
+            return PreparedFileWrite(file = updated, previousTitleKey = oldTitleKey, title = fallbackTitleEntity)
         }
 
         val newTitleKey = if (isEpisode) TitleKeys.tmdbTv(resolvedTmdbId) else TitleKeys.tmdbMovie(resolvedTmdbId)
@@ -3040,6 +3062,10 @@ class LibraryScanner(
 
         @JvmStatic
         fun isPlaybackActive(): Boolean = globalPlaybackActive.value
+
+        /** Read-only stream of active playback holds so Home pauses recomputation during playback (§3.11.4). */
+        val playbackActive: StateFlow<Boolean>
+            get() = globalPlaybackActive.asStateFlow()
 
         internal fun clearPlaybackHoldsForTest() {
             synchronized(playbackHoldLock) {

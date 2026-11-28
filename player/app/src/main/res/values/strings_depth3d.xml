@@ -1228,4 +1228,42 @@
     <string name="settings_meta_unmatched_title_empty">没认出的文件</string>
     <string name="settings_meta_unmatched_sub">按文件名没在 TMDB 里找到。点任意一条可以手动认一下，或者标记为普通视频。</string>
     <string name="settings_meta_unmatched_empty">当前所有片库文件都已认出</string>
+
+    <!-- Infuse P6: Home rows, Up Next, and Settings › Home -->
+    <string name="home_section_upnext">接下来看</string>
+    <string name="home_section_recent">最近添加</string>
+    <string name="home_section_movies">电影</string>
+    <string name="home_section_series">剧集</string>
+    <string name="home_section_favorites">收藏</string>
+    <string name="home_section_other">其他视频</string>
+    <string name="home_upnext_badge_next">下一集</string>
+    <string name="home_upnext_ep_same_season">第 %1$d 集</string>
+    <string name="home_upnext_ep_cross_season">第 %1$d 季第 %2$d 集</string>
+    <string name="home_hero_last_seen_from">上次看到 %1$s · %2$s</string>
+    <string name="home_hero_next_ep_from">下一集 · %1$s · %2$s</string>
+    <string name="home_hero_play_ep">播放 · %1$s</string>
+    <string name="home_edit_btn">编辑首页</string>
+    <string name="home_edit_sub">选哪些行出现、按什么顺序</string>
+    <string name="home_all_rows_hidden">首页的行已全部关闭</string>
+    <string name="home_source_cached_min">连不上 %1$s，下面是 %2$d 分钟前的内容</string>
+    <string name="home_source_cached_hour">连不上 %1$s，下面是 %2$d 小时前的内容</string>
+    <string name="home_source_cached_just_now">连不上 %1$s，下面是刚才的内容</string>
+
+    <string name="settings_cat_home">首页</string>
+    <string name="settings_cat_home_sub">选哪些行出现、调整顺序</string>
+    <string name="settings_home_sub">从上到下就是首页的顺序。关掉的行，媒体库里照样有</string>
+    <string name="settings_home_row_upnext_sub">没看完的，和在追的剧的下一集</string>
+    <string name="settings_home_row_recent_sub">所有播放源里新加的</string>
+    <string name="settings_home_row_movies_sub">合并后的全部电影</string>
+    <string name="settings_home_row_series_sub">合并后的全部剧集</string>
+    <string name="settings_home_row_other_sub">认不出的视频</string>
+    <string name="settings_home_row_source_sub">%1$s 自己的行</string>
+    <string name="settings_home_row_empty">现在是空的</string>
+    <string name="settings_home_row_sub_with_empty">%1$s · 现在是空的</string>
+    <string name="settings_home_move_desc">移动「%1$s」</string>
+    <string name="settings_home_moving_bar">正在移动「%1$s」· 第 %2$d 行</string>
+    <string name="settings_home_move_up">上移</string>
+    <string name="settings_home_move_down">下移</string>
+    <string name="settings_home_move_done">完成</string>
+    <string name="settings_home_reset_default">恢复默认</string>
 </resources>

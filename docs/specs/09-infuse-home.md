@@ -61,6 +61,7 @@
 | 其他视频 | 没有作品，`titleKey = null` |
 
 - **只按编号合并**，不按片名加年份（§3.10.2）。`.nfo` 里只有 IMDb 编号时，用 TMDB `/3/find/{imdb}` 换成 TMDB 编号。
+- **未命中 TMDB（`matchState = UNMATCHED`）的 `titleKey` 统一规则**：首次在线扫描与离线后回补（`PENDING -> UNMATCHED`）一致——`guessKind = MOVIE` 或带 `.nfo` 的电影保留 `file:<sourceId>:<itemId>`（进「电影」并用生成海报显示）；`guessKind = EPISODE` 保留 `local:tv:…`（进「剧集」）；无 `.nfo` 的 `guessKind = UNKNOWN` 写 `titleKey = null`（进「其他视频」）。三类未命中文件均出现在「设置 › 资料来源 › 没认出的」。
 - 键变了（没认出 → 认出、用户改了）时，`title_prefs` 里旧键的那一行合并到新键（收藏取「有一个收藏就算」，首选版本保留新键已有的）。
 
 ### 表

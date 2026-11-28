@@ -1033,6 +1033,57 @@ class LibraryFixMatchTest {
     }
 
     @Test
+    fun keyRejected_retryNowForcesFreshProbeAndRecoversInSearchAndById() = runBlocking {
+        val reject = AtomicBoolean(true)
+        val configHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                if (reject.get()) {
+                    if (p.startsWith("/3/configuration")) configHits.incrementAndGet()
+                    return MockResponse().setResponseCode(401).setBody("""{"status_code":7,"status_message":"Invalid API key"}""")
+                }
+                return when {
+                    p.startsWith("/3/configuration") -> {
+                        configHits.incrementAndGet()
+                        configJson()
+                    }
+                    p.startsWith("/3/search/movie") -> MockResponse().setResponseCode(200)
+                        .setBody("""{"results":[{"id":101,"title":"雾港","release_date":"1998-05-12","overview":"老码头","genre_ids":[18],"poster_path":"/p.jpg"}]}""")
+                    p.startsWith("/3/movie/101") -> MockResponse().setResponseCode(200)
+                        .setBody(movieDetailJson("101", "雾港", 1998))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val provider = newProvider()
+        val mgr = newManager(provider)
+
+        // First search hits 401 -> latches KeyRejected
+        assertEquals(FixMatchSearchResult.KeyRejected, mgr.searchCandidates("雾港", TitleKind.MOVIE))
+        assertTrue(provider.client.status.value is TmdbStatus.KeyRejected)
+        val hitsAfterReject = configHits.get()
+
+        // Without retryNow(), cached KeyRejected short-circuits without hitting network again
+        reject.set(false)
+        assertEquals(FixMatchSearchResult.KeyRejected, mgr.searchCandidates("雾港", TitleKind.MOVIE))
+        assertEquals(hitsAfterReject, configHits.get())
+
+        // Calling retryNow() (wired to FixMatchSheet's 「重试」) forces fresh /3/configuration probe and recovers!
+        provider.client.retryNow()
+        assertTrue(configHits.get() > hitsAfterReject)
+        assertTrue(provider.client.status.value is TmdbStatus.Ok)
+
+        val recoveredSearch = mgr.searchCandidates("雾港", TitleKind.MOVIE)
+        assertTrue(recoveredSearch is FixMatchSearchResult.Success)
+        assertEquals("雾港", (recoveredSearch as FixMatchSearchResult.Success).candidates.single().title)
+
+        val recoveredById = mgr.lookupByTmdbId("101", TitleKind.MOVIE)
+        assertTrue(recoveredById is FixMatchIdLookupResult.Found)
+        assertEquals("雾港", (recoveredById as FixMatchIdLookupResult.Found).candidate.title)
+    }
+
+    @Test
     fun phoneInputServer_prefillsInitialQueryForNonSecret_andNeverPrefillsSecret() {
         val copy = PhoneInputCopy.from(XmlStringLookup, PhoneInputServer.Mode.FIX_MATCH_QUERY)
         PhoneInputServer(

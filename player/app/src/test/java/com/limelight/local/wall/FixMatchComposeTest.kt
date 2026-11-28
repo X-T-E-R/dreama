@@ -570,6 +570,7 @@ class FixMatchComposeTest {
     @Test
     fun fixMatchSheet_rendersDedicatedKeyRejectedAndKeyMissingCopy() {
         var returnRejected by mutableStateOf(true)
+        val events = mutableListOf<String>()
         val file = sampleFile()
 
         composeRule.setContent {
@@ -578,11 +579,20 @@ class FixMatchComposeTest {
                     targetFile = file,
                     sourceName = "本机",
                     sourceNameFor = { "本机" },
+                    idLookupDebounceMs = 0L,
+                    onRetryProbe = { events += "probe" },
                     onSearch = { _, _ ->
+                        events += "search"
                         if (returnRejected) FixMatchSearchResult.KeyRejected
                         else FixMatchSearchResult.KeyMissing
                     },
-                    onLookupById = { _, _ -> FixMatchIdLookupResult.NotFound },
+                    onLookupById = { _, _ ->
+                        events += "byid"
+                        if (returnRejected) FixMatchIdLookupResult.KeyRejected
+                        else FixMatchIdLookupResult.Found(
+                            FixMatchCandidate("101", TitleKind.MOVIE, "雾港", null, 1998, listOf("剧情"), "老码头", null),
+                        )
+                    },
                     onFindBatchScope = { FixMatchBatchScope(it, emptyList(), null) },
                     onApplyCandidate = { _, _, _ -> FixMatchApplyResult.NotFound },
                     onMarkOther = { _, _ -> FixMatchApplyResult.NotFound },
@@ -596,11 +606,33 @@ class FixMatchComposeTest {
 
         composeRule.waitForIdle()
         composeRule.onNodeWithText("TMDB 密钥无效，请去设置检查或更换").assertIsDisplayed()
+        assertEquals(listOf("search"), events)
 
+        // Clicking 「重试」 on KeyRejected in #default forces onRetryProbe BEFORE re-searching
         returnRejected = false
         composeRule.onNodeWithText("重试").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("这个版本没有内置密钥，可以填自己的").assertIsDisplayed()
+        assertEquals(listOf("search", "probe", "search"), events)
+
+        // Same forced probe on KeyRejected in #byid mode
+        returnRejected = true
+        events.clear()
+        composeRule.onNodeWithText("按 TMDB 编号找").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("1").performClick()
+        composeRule.onNodeWithText("0").performClick()
+        composeRule.onNodeWithText("1").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("TMDB 密钥无效，请去设置检查或更换").assertIsDisplayed()
+        assertTrue(events.isNotEmpty() && events.all { it == "byid" })
+
+        events.clear()
+        returnRejected = false
+        composeRule.onNodeWithText("重试").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("雾港").assertIsDisplayed()
+        assertEquals(listOf("probe", "byid"), events)
     }
 
     @Test

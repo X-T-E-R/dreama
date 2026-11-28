@@ -200,8 +200,15 @@ fun WallButton(
 
 /** The 64 px round button of the nav bar and the back arrow. */
 @Composable
-fun RoundButton(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier,
-                filled: Boolean = false, selected: Boolean = false, enabled: Boolean = true) {
+fun RoundButton(
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    filled: Boolean = false,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    contentDescription: String? = null,
+) {
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
     val scale = hoverScale(enabled && hovered, 1.06f, 120)
@@ -219,6 +226,10 @@ fun RoundButton(icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Mod
             .size(64.dp)
             .clip(CircleShape)
             .background(bg)
+            .then(
+                if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription }
+                else Modifier,
+            )
             .then(interactiveMod),
         contentAlignment = Alignment.Center,
     ) {
@@ -475,10 +486,23 @@ private val PosterShape = RoundedCornerShape(Wall.RadiusPoster)
  * frame cropped to the middle, with a shade under the title so it reads.
  */
 @Composable
-fun Poster(title: String, art: Artwork?, onClick: () -> Unit, modifier: Modifier = Modifier,
-           width: Dp = 168.dp, height: Dp = 252.dp, dim: Boolean = false) {
+fun Poster(
+    title: String,
+    art: Artwork?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    width: Dp = 168.dp,
+    height: Dp = 252.dp,
+    dim: Boolean = false,
+    onHoverChanged: ((Boolean) -> Unit)? = null,
+) {
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
+    if (onHoverChanged != null) {
+        val currentOnHover by rememberUpdatedState(onHoverChanged)
+        LaunchedEffect(hovered) { currentOnHover(hovered) }
+        DisposableEffect(Unit) { onDispose { currentOnHover(false) } }
+    }
     val scale = hoverScale(hovered, 1.06f, 140)
     ArtBox(art, title, Artworks.Size.CARD,
         modifier.width(width).height(height).lift(scale, PosterShape)

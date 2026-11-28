@@ -253,6 +253,16 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
             }
         }
     }
+    val pendingTab = nav.pendingLibraryTab
+    LaunchedEffect(pendingTab) {
+        if (pendingTab != null) {
+            val targetTab = nav.consumePendingLibraryTab()
+            if (targetTab != null) {
+                sourceFilterId = null
+                model.setLastLibraryTab(targetTab)
+            }
+        }
+    }
 
     // Wait for async prefs restore before rendering tab body to avoid flashing "电影" on frame 0
     val activeTab = loadedTab

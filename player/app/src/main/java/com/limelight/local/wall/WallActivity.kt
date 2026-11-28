@@ -154,8 +154,9 @@ class WallActivity : ComponentActivity(), WallActions {
     override fun onRestart() {
         super.onRestart()
         // Back from the player, streaming session or system settings: files may have
-        // been added and a server may have come up
+        // been added and a server may have come up; recompute Home once on return (§3.11.4).
         model.refreshAll()
+        model.refreshHomeImmediate()
     }
 
     private fun applyInitialTab(intent: Intent?) {

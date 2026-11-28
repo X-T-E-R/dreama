@@ -203,6 +203,7 @@ class WallPluginSourceManager(
         source: MediaSource,
         shelves: MutableMap<String, Load<List<Shelf>>>,
         forceLoadingState: Boolean = false,
+        onReady: ((sourceId: String, shelves: List<Shelf>) -> Unit)? = null,
     ): Job {
         val sourceId = source.source.id
         refreshJobs.remove(sourceId)?.cancel()
@@ -220,6 +221,9 @@ class WallPluginSourceManager(
                 Load.Failed(e)
             }
             shelves[sourceId] = outcome
+            if (outcome is Load.Ready) {
+                onReady?.invoke(sourceId, outcome.value)
+            }
         }
         refreshJobs[sourceId] = job
         return job

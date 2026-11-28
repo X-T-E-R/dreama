@@ -83,6 +83,7 @@ import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleKind
 import com.limelight.local.library.TitlePersonEntity
 import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.UpNextResolver
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
@@ -416,7 +417,17 @@ private fun LibraryMovieDetailHost(
 
             if (showMoreSheet) {
                 val isWatched = LibraryWatchState.isWatched(selectedProgress)
-                val canDismissUpNext = effectiveResumeMs > 0L
+                val canDismissUpNext = UpNextResolver.isTitleEligibleForUpNext(
+                    titleKey = title.titleKey,
+                    title = title,
+                    files = sortedVersions,
+                    episodesMeta = bundle.episodes,
+                    prefs = bundle.prefs,
+                    progressList = bundle.progressList,
+                    sourceOrder = sourceOrder,
+                    unavailableSourceIds = unavailableSourceIds,
+                    nowMs = System.currentTimeMillis(),
+                )
                 TitleMoreSheet(
                     isWatched = isWatched,
                     canDismissUpNext = canDismissUpNext,
@@ -998,8 +1009,17 @@ private fun LibrarySeriesDetailHost(
             if (showMoreSheet) {
                 val targetEp = resolved.primaryTarget?.episode
                 val isWatched = targetEp?.isWatched == true
-                val canDismissUpNext = resolved.primaryTarget?.action == SeriesTargetAction.RESUME ||
-                    bundle.progressList.any { LibraryWatchState.isResumable(it) || LibraryWatchState.isWatched(it) }
+                val canDismissUpNext = UpNextResolver.isTitleEligibleForUpNext(
+                    titleKey = title.titleKey,
+                    title = title,
+                    files = bundle.files,
+                    episodesMeta = bundle.episodes,
+                    prefs = bundle.prefs,
+                    progressList = bundle.progressList,
+                    sourceOrder = sourceOrder,
+                    unavailableSourceIds = unavailableSourceIds,
+                    nowMs = System.currentTimeMillis(),
+                )
                 TitleMoreSheet(
                     isWatched = isWatched,
                     canDismissUpNext = canDismissUpNext,

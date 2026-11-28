@@ -171,6 +171,7 @@ fun FixMatchSheetHost(
         onMarkOther = { file, all -> model.fixMatchMarkOther(file, all) },
         onPreviewEpisode = { file, s, e -> model.fixMatchPreviewEpisode(file, s, e, seasonCache) },
         onAdjustEpisode = { file, s, e -> model.fixMatchAdjustEpisode(file, s, e, seasonCache) },
+        onRetryProbe = { model.retryTmdbNow() },
         onOpenTmdbSettings = onOpenTmdbSettings,
         onApplied = onApplied,
         onDismiss = onDismiss,
@@ -199,6 +200,7 @@ internal fun FixMatchSheet(
     onMarkOther: suspend (LibraryFileEntity, Boolean) -> FixMatchApplyResult,
     onPreviewEpisode: suspend (LibraryFileEntity, Int, Int) -> FixMatchEpisodePreview,
     onAdjustEpisode: suspend (LibraryFileEntity, Int, Int) -> FixMatchApplyResult,
+    onRetryProbe: (suspend () -> Unit)? = null,
     onOpenTmdbSettings: (() -> Unit)? = null,
     onApplied: (FixMatchApplyResult.Applied) -> Unit,
     onDismiss: () -> Unit,
@@ -238,6 +240,7 @@ internal fun FixMatchSheet(
     var submittedQuery by remember(initialQuery) { mutableStateOf(initialQuery) }
     var searchKind by remember(initialKind) { mutableStateOf(initialKind) }
     var searchAttempt by remember { mutableIntStateOf(0) }
+    var pendingSearchRetryProbe by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     var searchResult by remember { mutableStateOf<FixMatchSearchResult?>(null) }
     var lastSearchedKey by remember { mutableStateOf<Triple<String, TitleKind, Int>?>(null) }
@@ -247,6 +250,7 @@ internal fun FixMatchSheet(
     var idDigits by remember { mutableStateOf("") }
     var idKind by remember(initialKind) { mutableStateOf(initialKind) }
     var idRetryAttempt by remember { mutableIntStateOf(0) }
+    var pendingIdRetryProbe by remember { mutableStateOf(false) }
     var idSearching by remember { mutableStateOf(false) }
     var idResult by remember { mutableStateOf<FixMatchIdLookupResult?>(null) }
 
@@ -268,6 +272,14 @@ internal fun FixMatchSheet(
     var applying by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
 
+    suspend fun forceTmdbReprobe() {
+        if (onRetryProbe != null) {
+            onRetryProbe()
+        } else {
+            tmdbClient?.retryNow()
+        }
+    }
+
     // Execute candidate search whenever query / kind / retry triggers while on SEARCH step;
     // reuse cached result when returning to SEARCH without changing query, kind, or retry attempt.
     LaunchedEffect(step, submittedQuery, searchKind, searchAttempt) {
@@ -275,6 +287,8 @@ internal fun FixMatchSheet(
         val q = submittedQuery.trim()
         val reqKey = Triple(q, searchKind, searchAttempt)
         if (reqKey == lastSearchedKey && searchResult != null) return@LaunchedEffect
+        val shouldProbe = pendingSearchRetryProbe
+        pendingSearchRetryProbe = false
         if (q.isEmpty()) {
             searching = false
             searchResult = FixMatchSearchResult.Success(emptyList())
@@ -284,6 +298,9 @@ internal fun FixMatchSheet(
         searching = true
         actionError = null
         try {
+            if (shouldProbe) {
+                forceTmdbReprobe()
+            }
             searchResult = onSearch(q, searchKind)
             lastSearchedKey = reqKey
         } catch (ce: CancellationException) {
@@ -304,14 +321,19 @@ internal fun FixMatchSheet(
             idResult = null
             return@LaunchedEffect
         }
+        val shouldProbe = pendingIdRetryProbe
+        pendingIdRetryProbe = false
         idSearching = false
         idResult = null
-        if (idLookupDebounceMs > 0L) {
+        if (!shouldProbe && idLookupDebounceMs > 0L) {
             delay(idLookupDebounceMs)
         }
         idSearching = true
         actionError = null
         try {
+            if (shouldProbe) {
+                forceTmdbReprobe()
+            }
             idResult = onLookupById(idDigits, idKind)
         } catch (ce: CancellationException) {
             throw ce
@@ -546,7 +568,10 @@ internal fun FixMatchSheet(
                         }
                     },
                     onClear = { idDigits = "" },
-                    onRetry = { idRetryAttempt++ },
+                    onRetry = {
+                        pendingIdRetryProbe = true
+                        idRetryAttempt++
+                    },
                     onSelectCandidate = { cand ->
                         requestActionWithScopeCheck(PendingBatchAction.ApplyCandidate(cand))
                     },
@@ -716,21 +741,30 @@ internal fun FixMatchSheet(
                             searchResult is FixMatchSearchResult.KeyMissing -> {
                                 FixMatchErrorState(
                                     message = stringResource(R.string.fix_match_key_missing),
-                                    onRetry = { searchAttempt++ },
+                                    onRetry = {
+                                        pendingSearchRetryProbe = true
+                                        searchAttempt++
+                                    },
                                     onOpenSettings = onOpenTmdbSettings,
                                 )
                             }
                             searchResult is FixMatchSearchResult.KeyRejected -> {
                                 FixMatchErrorState(
                                     message = stringResource(R.string.fix_match_key_rejected),
-                                    onRetry = { searchAttempt++ },
+                                    onRetry = {
+                                        pendingSearchRetryProbe = true
+                                        searchAttempt++
+                                    },
                                     onOpenSettings = onOpenTmdbSettings,
                                 )
                             }
                             searchResult is FixMatchSearchResult.OfflineOrError -> {
                                 FixMatchErrorState(
                                     message = stringResource(R.string.fix_match_offline),
-                                    onRetry = { searchAttempt++ },
+                                    onRetry = {
+                                        pendingSearchRetryProbe = true
+                                        searchAttempt++
+                                    },
                                     onOpenSettings = onOpenTmdbSettings,
                                 )
                             }

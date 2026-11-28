@@ -291,6 +291,21 @@ data class SourceItemKey(
     val itemId: String,
 )
 
+/** Slim projection for Home 「收藏」 row (covers both merged library works and local plugin favorites). */
+data class HomeFavoriteRow(
+    val titleKey: String,
+    val kind: String,
+    val title: String,
+    val year: Int?,
+    val rating: Float?,
+    val voteCount: Int?,
+    val posterUrl: String?,
+    val backdropUrl: String?,
+    val provider: String,
+    val lastAddedAt: Long,
+    val favoriteAt: Long,
+)
+
 @Dao
 interface LibraryFileDao {
 
@@ -320,6 +335,23 @@ interface LibraryFileDao {
             "ORDER BY season ASC, episode ASC, height DESC, sizeBytes DESC",
     )
     fun observeActiveByTitleKey(titleKey: String): Flow<List<LibraryFileEntity>>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey IN (:titleKeys) AND missingSince IS NULL " +
+            "ORDER BY season ASC, episode ASC, height DESC, sizeBytes DESC",
+    )
+    suspend fun listActiveByTitleKeys(titleKeys: List<String>): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT * FROM library_files WHERE itemId IN (:itemIds) AND missingSince IS NULL",
+    )
+    suspend fun listActiveByItemIds(itemIds: List<String>): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "ORDER BY firstSeenAt DESC, fileName COLLATE NOCASE ASC, itemId ASC LIMIT :limit",
+    )
+    suspend fun queryHomeOtherVideos(limit: Int): List<LibraryFileEntity>
 
     /**
      * Observes active file summaries (slim column projection, bounded by [limit]).
@@ -507,6 +539,141 @@ interface TitleDao {
     @Query("SELECT * FROM titles WHERE titleKey = :titleKey")
     fun observe(titleKey: String): Flow<TitleEntity?>
 
+    @Query("SELECT * FROM titles WHERE titleKey IN (:titleKeys)")
+    suspend fun listByKeys(titleKeys: List<String>): List<TitleEntity>
+
+    @Query(
+        "SELECT COUNT(*) FROM titles t " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL)",
+    )
+    fun observeActiveWorkTotalCount(): Flow<Int>
+
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
+    )
+    suspend fun queryHomeRecentTitles(limit: Int): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey FROM titles t WHERE t.titleKey IN (:titleKeys) " +
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL)",
+    )
+    suspend fun listExistingRecentTitleKeys(titleKeys: List<String>): List<String>
+
+    /** Home 「电影」 row (§3.11.1): merged movies excluding watched movies, newest added first. */
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t WHERE t.kind = 'MOVIE' " +
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "AND (" +
+            "NOT EXISTS (" +
+            "SELECT 1 FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
+            ") OR EXISTS (" +
+            "SELECT 1 FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND wp.durationMs > 0 AND wp.positionMs >= 30000 " +
+            "AND (wp.durationMs - wp.positionMs) >= MAX(60000, wp.durationMs / 20)" +
+            ")) " +
+            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
+    )
+    suspend fun queryHomeUnwatchedMovies(limit: Int): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey FROM titles t WHERE t.kind = 'MOVIE' AND t.titleKey IN (:titleKeys) " +
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "AND (" +
+            "NOT EXISTS (" +
+            "SELECT 1 FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
+            ") OR EXISTS (" +
+            "SELECT 1 FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND wp.durationMs > 0 AND wp.positionMs >= 30000 " +
+            "AND (wp.durationMs - wp.positionMs) >= MAX(60000, wp.durationMs / 20)" +
+            "))",
+    )
+    suspend fun listExistingUnwatchedMovieKeys(titleKeys: List<String>): List<String>
+
+    /** Home 「剧集」 row (§3.11.1): merged series with at least one unwatched episode slot, newest episode added first. */
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t WHERE t.kind = 'SERIES' " +
+            "AND EXISTS (" +
+            "SELECT 1 FROM library_files f " +
+            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (" +
+            "COALESCE(f.season, 1) > 0 " +
+            "OR NOT EXISTS (SELECT 1 FROM library_files fr WHERE fr.titleKey = t.titleKey AND fr.missingSince IS NULL AND COALESCE(fr.season, 1) > 0)" +
+            ") " +
+            "AND NOT EXISTS (" +
+            "SELECT 1 FROM library_files f2 " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f2.sourceId AND wp.itemId = f2.itemId " +
+            "WHERE f2.titleKey = t.titleKey AND f2.missingSince IS NULL " +
+            "AND (" +
+            "(f.episode IS NOT NULL AND f.episode > 0 AND COALESCE(f2.season, 1) = COALESCE(f.season, 1) AND f2.episode = f.episode) " +
+            "OR ((f.episode IS NULL OR f.episode <= 0) AND f2.sourceId = f.sourceId AND f2.itemId = f.itemId)" +
+            ") " +
+            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
+            ")) " +
+            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
+    )
+    suspend fun queryHomeUnwatchedSeries(limit: Int): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey FROM titles t WHERE t.kind = 'SERIES' AND t.titleKey IN (:titleKeys) " +
+            "AND EXISTS (" +
+            "SELECT 1 FROM library_files f " +
+            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (" +
+            "COALESCE(f.season, 1) > 0 " +
+            "OR NOT EXISTS (SELECT 1 FROM library_files fr WHERE fr.titleKey = t.titleKey AND fr.missingSince IS NULL AND COALESCE(fr.season, 1) > 0)" +
+            ") " +
+            "AND NOT EXISTS (" +
+            "SELECT 1 FROM library_files f2 " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f2.sourceId AND wp.itemId = f2.itemId " +
+            "WHERE f2.titleKey = t.titleKey AND f2.missingSince IS NULL " +
+            "AND (" +
+            "(f.episode IS NOT NULL AND f.episode > 0 AND COALESCE(f2.season, 1) = COALESCE(f.season, 1) AND f2.episode = f.episode) " +
+            "OR ((f.episode IS NULL OR f.episode <= 0) AND f2.sourceId = f.sourceId AND f2.itemId = f.itemId)" +
+            ") " +
+            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
+            "))",
+    )
+    suspend fun listExistingUnwatchedSeriesKeys(titleKeys: List<String>): List<String>
+
+    /** Home 「收藏」 row (§3.11.1): favorited active library works + local plugin favorites ordered by favoriteAt DESC. */
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.backdropUrl, t.provider, t.lastAddedAt, p.favoriteAt " +
+            "FROM titles t INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
+            "WHERE p.favoriteAt IS NOT NULL AND (" +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "OR SUBSTR(t.titleKey, 1, 7) = 'plugin:'" +
+            ") ORDER BY p.favoriteAt DESC, t.titleKey ASC LIMIT :limit",
+    )
+    suspend fun queryHomeFavorites(limit: Int): List<HomeFavoriteRow>
+
+    @Query(
+        "SELECT t.titleKey FROM titles t INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
+            "WHERE t.titleKey IN (:titleKeys) AND p.favoriteAt IS NOT NULL AND (" +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "OR SUBSTR(t.titleKey, 1, 7) = 'plugin:'" +
+            ")",
+    )
+    suspend fun listExistingFavoriteTitleKeys(titleKeys: List<String>): List<String>
+
     /**
      * Observes active works (at least one non-missing file in `library_files`), bounded by [limit].
      * Room re-triggers this query whenever `library_files` changes, so P4+ UI consumers MUST apply
@@ -669,6 +836,9 @@ interface TitleDao {
     @Query("SELECT * FROM title_episodes WHERE titleKey = :titleKey ORDER BY season ASC, episode ASC")
     suspend fun listEpisodes(titleKey: String): List<TitleEpisodeEntity>
 
+    @Query("SELECT * FROM title_episodes WHERE titleKey IN (:titleKeys) ORDER BY season ASC, episode ASC")
+    suspend fun listEpisodesByTitleKeys(titleKeys: List<String>): List<TitleEpisodeEntity>
+
     @Query("DELETE FROM title_people WHERE titleKey = :titleKey")
     suspend fun deletePeopleForTitle(titleKey: String)
 
@@ -734,9 +904,14 @@ interface TitleDao {
      */
     @Query(
         "DELETE FROM titles WHERE fetchedAt < :cutoffMs AND lastAddedAt < :cutoffMs " +
-            "AND NOT EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = titles.titleKey)",
+            "AND NOT EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = titles.titleKey) " +
+            "AND NOT (SUBSTR(titles.titleKey, 1, 7) = 'plugin:' " +
+            "AND EXISTS (SELECT 1 FROM title_prefs p WHERE p.titleKey = titles.titleKey AND p.favoriteAt IS NOT NULL))",
     )
     suspend fun deleteOrphanTitleRowsOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM titles WHERE SUBSTR(titleKey, 1, LENGTH(:prefix)) = :prefix")
+    suspend fun deleteByTitleKeyPrefix(prefix: String): Int
 
     @Query("DELETE FROM title_seasons WHERE NOT EXISTS (SELECT 1 FROM titles t WHERE t.titleKey = title_seasons.titleKey)")
     suspend fun deleteOrphanSeasons()
@@ -779,6 +954,12 @@ interface TitlePrefsDao {
 
     @Query("SELECT * FROM title_prefs")
     fun observeAll(): Flow<List<TitlePrefsEntity>>
+
+    @Query("SELECT * FROM title_prefs WHERE titleKey IN (:titleKeys)")
+    suspend fun listByKeys(titleKeys: List<String>): List<TitlePrefsEntity>
+
+    @Query("SELECT COUNT(*) FROM title_prefs")
+    fun observeRevisionCount(): Flow<Int>
 
     @Upsert
     suspend fun upsert(prefs: TitlePrefsEntity)

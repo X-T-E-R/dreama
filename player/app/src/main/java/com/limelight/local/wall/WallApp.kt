@@ -26,6 +26,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.limelight.R
 import com.limelight.local.library.FixMatchUndoToken
+import com.limelight.local.library.LibraryTab
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
@@ -111,6 +112,8 @@ class WallNav(
         private set
     var pendingLibrarySourceId by mutableStateOf<String?>(null)
         private set
+    var pendingLibraryTab by mutableStateOf<LibraryTab?>(null)
+        private set
     var pendingSettingsCategory by mutableStateOf<String?>(null)
         private set
     private var fixMatchToastSeq = 0
@@ -175,8 +178,24 @@ class WallNav(
         return v
     }
 
+    fun openLibraryTab(targetTab: LibraryTab) {
+        pendingLibraryTab = targetTab
+        tab(Tab.Library)
+    }
+
+    fun consumePendingLibraryTab(): LibraryTab? {
+        val v = pendingLibraryTab
+        pendingLibraryTab = null
+        return v
+    }
+
     fun openSettingsMetadata() {
         pendingSettingsCategory = SETTINGS_CATEGORY_METADATA
+        open(Page.Settings)
+    }
+
+    fun openSettingsHome() {
+        pendingSettingsCategory = SETTINGS_CATEGORY_HOME
         open(Page.Settings)
     }
 

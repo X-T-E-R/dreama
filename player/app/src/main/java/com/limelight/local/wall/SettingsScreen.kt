@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,8 +76,12 @@ import com.limelight.local.danmaku.DanmakuDensity
 import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.dlna.CastReceiver
+import com.limelight.local.library.HomeRowConfigMerger
+import com.limelight.local.library.HomeRowEntity
+import com.limelight.local.library.HomeRowIds
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.PluginShelfDescriptor
 import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.TmdbConfigStore
 import com.limelight.local.library.TmdbLanguage
@@ -120,6 +125,7 @@ import kotlin.math.roundToInt
 private const val METADATA_SUBPAGE_TMDB = "tmdb"
 private const val METADATA_SUBPAGE_UNMATCHED = "unmatched"
 internal const val SETTINGS_CATEGORY_METADATA = "metadata"
+internal const val SETTINGS_CATEGORY_HOME = "home"
 
 private enum class SettingsCategory(
     val titleRes: Int,
@@ -128,6 +134,7 @@ private enum class SettingsCategory(
 ) {
     SOURCES(R.string.settings_cat_sources, R.string.settings_cat_sources_sub, WallIcons.Server),
     METADATA(R.string.settings_cat_metadata, R.string.settings_cat_metadata_sub, WallIcons.Metadata),
+    HOME(R.string.settings_cat_home, R.string.settings_cat_home_sub, WallIcons.Sliders),
     STREAM(R.string.settings_cat_stream, R.string.settings_cat_stream_sub, WallIcons.Computer),
     PLAYBACK_3D(R.string.settings_cat_3d, R.string.settings_cat_3d_sub, WallIcons.Eye),
     SCREEN_ENV(R.string.settings_cat_screen, R.string.settings_cat_screen_sub, WallIcons.Headset),
@@ -151,12 +158,21 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
     var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
+    var movingHomeRowId by rememberSaveable { mutableStateOf<String?>(null) }
     val pendingCategory = nav.pendingSettingsCategory
     LaunchedEffect(pendingCategory) {
         if (pendingCategory != null) {
-            if (nav.consumePendingSettingsCategory() == SETTINGS_CATEGORY_METADATA) {
-                selectedCategory = SettingsCategory.METADATA
-                metadataSubpage = null
+            when (nav.consumePendingSettingsCategory()) {
+                SETTINGS_CATEGORY_METADATA -> {
+                    selectedCategory = SettingsCategory.METADATA
+                    metadataSubpage = null
+                    movingHomeRowId = null
+                }
+                SETTINGS_CATEGORY_HOME -> {
+                    selectedCategory = SettingsCategory.HOME
+                    metadataSubpage = null
+                    movingHomeRowId = null
+                }
             }
         }
     }
@@ -165,6 +181,17 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     val sourcesList by model.sources.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
     val libraryStats by model.libraryStats.collectAsState()
+    val homeRows by model.homeRows.collectAsState()
+    val homeLibraryState by model.homeLibraryState.collectAsState()
+    val pluginShelves by remember(sourcesList) {
+        derivedStateOf { model.buildPluginShelfDescriptors() }
+    }
+    var emptyBuiltInHomeRowIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(selectedCategory, homeLibraryState) {
+        if (selectedCategory == SettingsCategory.HOME) {
+            emptyBuiltInHomeRowIds = model.loadEmptyBuiltInHomeRowIds()
+        }
+    }
     val tmdbClient by model.tmdbClient.collectAsState()
     val fallbackTmdbStatus = remember { MutableStateFlow<TmdbStatus>(TmdbStatus.Idle) }
     val tmdbStatus by (tmdbClient?.status ?: fallbackTmdbStatus).collectAsState()
@@ -263,6 +290,9 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     BackHandler(enabled = selectedCategory == SettingsCategory.METADATA && metadataSubpage != null && fixMatchFile == null) {
         metadataSubpage = null
     }
+    BackHandler(enabled = selectedCategory == SettingsCategory.HOME && movingHomeRowId != null) {
+        movingHomeRowId = null
+    }
 
     fun update(block: () -> Unit) {
         block()
@@ -299,6 +329,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 ) {
                     selectedCategory = cat
                     metadataSubpage = null
+                    movingHomeRowId = null
                     resetPoseConfirmed = false
                     resetDmZoneConfirmed = false
                     resetPairingResult = null
@@ -306,10 +337,30 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             }
         }
 
+        // Visible rows for Settings › 首页 (built-ins + currently active plugin shelves)
+        val shelfDescriptorsByRowId = remember(pluginShelves) { pluginShelves.associateBy { it.rowId } }
+        val visibleHomeSettingsRows = remember(homeRows, shelfDescriptorsByRowId) {
+            homeRows
+                .sortedBy { it.position }
+                .filter { row -> HomeRowConfigMerger.isBuiltIn(row.rowId) || row.rowId in shelfDescriptorsByRowId }
+        }
+        val visibleHomeRowIdSet = remember(visibleHomeSettingsRows) {
+            visibleHomeSettingsRows.mapTo(HashSet()) { it.rowId }
+        }
+        val activeMovingHomeRow = remember(movingHomeRowId, visibleHomeSettingsRows) {
+            movingHomeRowId?.let { id ->
+                val idx = visibleHomeSettingsRows.indexOfFirst { it.rowId == id }
+                if (idx >= 0) idx to visibleHomeSettingsRows[idx] else null
+            }
+        }
+
         // Right options pane
         LazyColumn(
             Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 72.dp),
+            contentPadding = PaddingValues(
+                top = 8.dp,
+                bottom = if (selectedCategory == SettingsCategory.HOME && activeMovingHomeRow != null) 128.dp else 72.dp,
+            ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item("cat-heading") {
@@ -351,6 +402,19 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         Text(
                             headingText,
                             style = WallType.Title,
+                        )
+                    }
+                } else if (selectedCategory == SettingsCategory.HOME) {
+                    Column(modifier = Modifier.padding(bottom = 16.dp)) {
+                        Text(
+                            stringResource(selectedCategory.titleRes),
+                            style = WallType.Title,
+                        )
+                        Text(
+                            stringResource(R.string.settings_home_sub),
+                            style = WallType.Caption,
+                            color = Wall.Text2,
+                            modifier = Modifier.padding(top = 4.dp),
                         )
                     }
                 } else {
@@ -610,6 +674,51 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             ) {
                                 Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
                             }
+                        }
+                    }
+                }
+
+                SettingsCategory.HOME -> {
+                    items(
+                        items = visibleHomeSettingsRows,
+                        key = { "home-row:${it.rowId}" },
+                    ) { row ->
+                        val desc = shelfDescriptorsByRowId[row.rowId]
+                        val isEmpty = if (HomeRowConfigMerger.isBuiltIn(row.rowId)) {
+                            row.rowId in emptyBuiltInHomeRowIds
+                        } else {
+                            desc?.shelf?.items?.isEmpty() != false
+                        }
+                        val label = homeRowDisplayTitle(context, row.rowId, desc)
+                        val sub = homeRowSettingsSubtitle(context, row.rowId, desc, isEmpty)
+                        val isMoving = movingHomeRowId == row.rowId
+                        SettingsHomeRowItem(
+                            title = label,
+                            sub = sub,
+                            enabled = row.enabled,
+                            isMoving = isMoving,
+                            onTogglePick = {
+                                movingHomeRowId = if (isMoving) null else row.rowId
+                            },
+                            onToggleEnabled = { next ->
+                                coroutineScope.launch { model.setHomeRowEnabled(row.rowId, next) }
+                            },
+                            modifier = Modifier.animateItem(
+                                placementSpec = tween(120, easing = Wall.Ease),
+                            ),
+                        )
+                    }
+                    item("home-reset-default") {
+                        Box(Modifier.padding(top = 12.dp)) {
+                            WallButton(
+                                text = stringResource(R.string.settings_home_reset_default),
+                                onClick = {
+                                    movingHomeRowId = null
+                                    coroutineScope.launch { model.resetHomeRowsToDefault() }
+                                },
+                                kind = ButtonKind.Ghost,
+                                small = true,
+                            )
                         }
                     }
                 }
@@ -1984,6 +2093,33 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             onSearch = nav::openSearch,
         )
 
+        // Fixed bottom move bar for Settings › 首页 (`settings.html#homemove`, §3.11.3, §7):
+        // lives OUTSIDE the LazyColumn so buttons stay completely stationary while rows swap.
+        if (selectedCategory == SettingsCategory.HOME && activeMovingHomeRow != null) {
+            val (movingIdx, movingEntity) = activeMovingHomeRow
+            val movingLabel = homeRowDisplayTitle(
+                context = context,
+                rowId = movingEntity.rowId,
+                descriptor = shelfDescriptorsByRowId[movingEntity.rowId],
+            )
+            SettingsHomeMoveBar(
+                rowTitle = movingLabel,
+                positionOneBased = movingIdx + 1,
+                canMoveUp = movingIdx > 0,
+                canMoveDown = movingIdx in 0 until visibleHomeSettingsRows.lastIndex,
+                onMoveUp = {
+                    coroutineScope.launch { model.moveHomeRowUp(movingEntity.rowId, visibleHomeRowIdSet) }
+                },
+                onMoveDown = {
+                    coroutineScope.launch { model.moveHomeRowDown(movingEntity.rowId, visibleHomeRowIdSet) }
+                },
+                onDone = { movingHomeRowId = null },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = 416.dp, y = (-16).dp),
+            )
+        }
+
         if (showRenameSheet) {
             PhoneInputSheet(
                 mode = PhoneInputServer.Mode.DEVICE_NAME,
@@ -2107,6 +2243,256 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             }
         },
     )
+}
+
+internal fun homeRowDisplayTitle(
+    context: Context,
+    rowId: String,
+    descriptor: PluginShelfDescriptor?,
+): String = when (rowId) {
+    HomeRowIds.UP_NEXT -> context.getString(R.string.home_section_upnext)
+    HomeRowIds.RECENT -> context.getString(R.string.home_section_recent)
+    HomeRowIds.MOVIES -> context.getString(R.string.home_section_movies)
+    HomeRowIds.SERIES -> context.getString(R.string.home_section_series)
+    HomeRowIds.FAVORITES -> context.getString(R.string.home_section_favorites)
+    HomeRowIds.OTHER -> context.getString(R.string.home_section_other)
+    else -> descriptor?.displayTitle ?: rowId
+}
+
+internal fun homeRowSettingsSubtitle(
+    context: Context,
+    rowId: String,
+    descriptor: PluginShelfDescriptor?,
+    isEmpty: Boolean,
+): String? {
+    val base = when (rowId) {
+        HomeRowIds.UP_NEXT -> context.getString(R.string.settings_home_row_upnext_sub)
+        HomeRowIds.RECENT -> context.getString(R.string.settings_home_row_recent_sub)
+        HomeRowIds.MOVIES -> context.getString(R.string.settings_home_row_movies_sub)
+        HomeRowIds.SERIES -> context.getString(R.string.settings_home_row_series_sub)
+        HomeRowIds.FAVORITES -> null
+        HomeRowIds.OTHER -> context.getString(R.string.settings_home_row_other_sub)
+        else -> descriptor?.let { context.getString(R.string.settings_home_row_source_sub, it.sourceName) }
+    }
+    return when {
+        isEmpty && base != null -> context.getString(R.string.settings_home_row_sub_with_empty, base)
+        isEmpty -> context.getString(R.string.settings_home_row_empty)
+        else -> base
+    }
+}
+
+/**
+ * Single row inside Settings › 首页 (`settings.html#home` / `#homemove`):
+ * - Row title + description (with `现在是空的` suffix when empty)
+ * - Trailing pick-up move button (`UpDown`, 64dp) and amber `WallSwitch`
+ * - Elevated `.row.pick` surface + shadow when currently picked up for moving.
+ */
+@Composable
+internal fun SettingsHomeRowItem(
+    title: String,
+    sub: String?,
+    enabled: Boolean,
+    isMoving: Boolean,
+    onTogglePick: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg by animateColorAsState(
+        if (isMoving) Wall.Sel else Wall.Surface.copy(alpha = 0.55f),
+        tween(120),
+        label = "home-row-bg",
+    )
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 88.dp)
+            .then(
+                if (isMoving) Modifier.shadow(20.dp, RoundedCornerShape(Wall.Radius))
+                else Modifier,
+            )
+            .clip(RoundedCornerShape(Wall.Radius))
+            .background(bg)
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = WallType.Label,
+                color = Wall.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!sub.isNullOrBlank()) {
+                Text(
+                    text = sub,
+                    style = WallType.Caption,
+                    color = Wall.Text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        RoundButton(
+            icon = WallIcons.UpDown,
+            onClick = onTogglePick,
+            selected = isMoving,
+            contentDescription = stringResource(R.string.settings_home_move_desc, title),
+        )
+        WallSwitch(
+            checked = enabled,
+            onToggle = onToggleEnabled,
+        )
+    }
+}
+
+/**
+ * Fixed bottom move bar for Settings › 首页 (`settings.html#homemove`, `.bar-fixed`):
+ * stationary buttons (`上移`, `下移`, white `完成`) while the picked row animates above.
+ */
+@Composable
+internal fun SettingsHomeMoveBar(
+    rowTitle: String,
+    positionOneBased: Int,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .width(800.dp)
+            .height(88.dp)
+            .shadow(28.dp, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(Wall.Sheet)
+            .padding(start = 28.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.settings_home_moving_bar, rowTitle, positionOneBased),
+            style = WallType.Label,
+            color = Wall.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        WallButton(
+            text = stringResource(R.string.settings_home_move_up),
+            onClick = onMoveUp,
+            icon = WallIcons.ChevU,
+            small = true,
+            enabled = canMoveUp,
+        )
+        WallButton(
+            text = stringResource(R.string.settings_home_move_down),
+            onClick = onMoveDown,
+            icon = WallIcons.ChevD,
+            small = true,
+            enabled = canMoveDown,
+        )
+        WallButton(
+            text = stringResource(R.string.settings_home_move_done),
+            onClick = onDone,
+            kind = ButtonKind.Primary,
+            small = true,
+        )
+    }
+}
+
+/** Self-contained Settings › 首页 pane used for deterministic Robolectric Compose tests. */
+@Composable
+internal fun SettingsHomeEditorPane(
+    rows: List<HomeRowEntity>,
+    pluginDescriptors: Map<String, PluginShelfDescriptor>,
+    emptyRowIds: Set<String>,
+    onToggleEnabled: (String, Boolean) -> Unit,
+    onMoveUp: (String) -> Unit,
+    onMoveDown: (String) -> Unit,
+    onResetDefault: () -> Unit,
+) {
+    val context = LocalContext.current
+    var movingRowId by rememberSaveable { mutableStateOf<String?>(null) }
+    val visibleRows = remember(rows, pluginDescriptors) {
+        rows.sortedBy { it.position }.filter { HomeRowConfigMerger.isBuiltIn(it.rowId) || it.rowId in pluginDescriptors }
+    }
+    val activeMoving = remember(movingRowId, visibleRows) {
+        movingRowId?.let { id ->
+            val idx = visibleRows.indexOfFirst { it.rowId == id }
+            if (idx >= 0) idx to visibleRows[idx] else null
+        }
+    }
+    BackHandler(enabled = activeMoving != null) { movingRowId = null }
+    Box(Modifier.fillMaxSize().background(Wall.Bg)) {
+        LazyColumn(
+            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item("heading") {
+                Column(Modifier.padding(bottom = 16.dp)) {
+                    Text(stringResource(R.string.settings_cat_home), style = WallType.Title)
+                    Text(
+                        stringResource(R.string.settings_home_sub),
+                        style = WallType.Caption,
+                        color = Wall.Text2,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+            items(visibleRows, key = { it.rowId }) { row ->
+                val desc = pluginDescriptors[row.rowId]
+                val isEmpty = if (HomeRowConfigMerger.isBuiltIn(row.rowId)) {
+                    row.rowId in emptyRowIds
+                } else {
+                    desc?.shelf?.items?.isEmpty() != false
+                }
+                val isMoving = movingRowId == row.rowId
+                SettingsHomeRowItem(
+                    title = homeRowDisplayTitle(context, row.rowId, desc),
+                    sub = homeRowSettingsSubtitle(context, row.rowId, desc, isEmpty),
+                    enabled = row.enabled,
+                    isMoving = isMoving,
+                    onTogglePick = { movingRowId = if (isMoving) null else row.rowId },
+                    onToggleEnabled = { next -> onToggleEnabled(row.rowId, next) },
+                    modifier = Modifier.animateItem(placementSpec = tween(120, easing = Wall.Ease)),
+                )
+            }
+            item("reset") {
+                Box(Modifier.padding(top = 12.dp)) {
+                    WallButton(
+                        text = stringResource(R.string.settings_home_reset_default),
+                        onClick = {
+                            movingRowId = null
+                            onResetDefault()
+                        },
+                        kind = ButtonKind.Ghost,
+                        small = true,
+                    )
+                }
+            }
+        }
+        if (activeMoving != null) {
+            val (idx, entity) = activeMoving
+            SettingsHomeMoveBar(
+                rowTitle = homeRowDisplayTitle(context, entity.rowId, pluginDescriptors[entity.rowId]),
+                positionOneBased = idx + 1,
+                canMoveUp = idx > 0,
+                canMoveDown = idx in 0 until visibleRows.lastIndex,
+                onMoveUp = { onMoveUp(entity.rowId) },
+                onMoveDown = { onMoveDown(entity.rowId) },
+                onDone = { movingRowId = null },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = 416.dp, y = (-16).dp),
+            )
+        }
+    }
 }
 
 @Composable

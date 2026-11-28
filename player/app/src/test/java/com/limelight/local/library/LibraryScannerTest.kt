@@ -3,9 +3,12 @@ package com.limelight.local.library
 import android.app.Application
 import androidx.room.Room
 import com.limelight.local.WebDav
+import com.limelight.local.media.LocalVideoSource
+import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.plugin.SoftwareAesSecretBox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -1763,6 +1766,168 @@ class LibraryScannerTest {
             assertEquals("Season folders must hit cached empty parent sidecars with 0 fallback calls", 0, listSidecarCalls.get())
         } finally {
             dbParentCache.close()
+        }
+    }
+
+    /**
+     * P5 residual #2: when TMDB returns NotFound, initial online scan (`prepareFileWrite`) and
+     * offline→online backfill (`resolvePendingRowWithTmdb`) must produce identical `titleKey` and
+     * `matchState = UNMATCHED` across all 4 file categories:
+     * - MOVIE -> `file:<sourceId>:<itemId>`
+     * - EPISODE -> `local:tv:...`
+     * - UNKNOWN without `.nfo` -> `titleKey = null`
+     * - UNKNOWN with `movie.nfo` (no TMDB id) -> `file:<sourceId>:<itemId>`
+     */
+    @Test
+    fun tmdbNotFound_unmatchedTitleKeyMatchesAcrossOnlineScanAndOfflineBackfill() = runBlocking {
+        val tmdbServer = MockWebServer().apply { start() }
+        val dbOnline = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        val dbBackfill = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val tmdbReachable = AtomicBoolean(true)
+            tmdbServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (!tmdbReachable.get()) return MockResponse().setResponseCode(503)
+                    val p = request.path.orEmpty()
+                    return when {
+                        p.startsWith("/3/configuration") -> MockResponse().setResponseCode(200)
+                            .setBody("""{"images":{"base_url":"http://image.tmdb.org/t/p/","secure_base_url":"https://image.tmdb.org/t/p/"}}""")
+                        p.startsWith("/3/search/") -> MockResponse().setResponseCode(200)
+                            .setBody("""{"results":[]}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            fun newTmdbProvider(clockRef: AtomicLong): TmdbProvider {
+                val cfg = TmdbConfigStore(
+                    kv = InMemoryTmdbKeyValueStore(),
+                    secretBox = SoftwareAesSecretBox(ByteArray(32) { (it + 7).toByte() }),
+                    builtInApiKey = "test_fake_tmdb_key_notfound",
+                )
+                val base = tmdbServer.url("").toString().trimEnd('/')
+                val client = TmdbClient(
+                    config = cfg,
+                    httpClient = testHttp,
+                    officialApiBases = listOf(base),
+                    ioDispatcher = Dispatchers.IO,
+                    clock = { clockRef.get() },
+                    sleeper = { ms -> clockRef.addAndGet(ms) },
+                )
+                return TmdbProvider(client)
+            }
+
+            val nfoXml = """<movie><title>独立短片</title><plot>没有 TMDB ID 的本地电影 NFO。</plot></movie>"""
+                .toByteArray(StandardCharsets.UTF_8)
+            val driver = object : LibrarySourceDriver {
+                override val sourceId = LocalVideoSource.ID
+                override val sourceKind = SourceKind.LOCAL
+                override fun rootFolder() = DiscoveredFolder("/", "/", "", 0)
+                override suspend fun listFolder(folder: DiscoveredFolder): FolderListing = when (folder.folderPath) {
+                    "/" -> FolderListing(
+                        folderPath = "/",
+                        subfolders = listOf(
+                            DiscoveredFolder("/Movies", "/Movies", "Movies", 1),
+                            DiscoveredFolder("/TV", "/TV", "TV", 1),
+                            DiscoveredFolder("/Clips", "/Clips", "Clips", 1),
+                            DiscoveredFolder("/NfoOnly", "/NfoOnly", "NfoOnly", 1),
+                        ),
+                        videos = emptyList(),
+                        sidecars = emptyList(),
+                    )
+                    "/Movies" -> FolderListing(
+                        "/Movies",
+                        emptyList(),
+                        listOf(DiscoveredVideo("m1", "NoSuchMovie.2024.1080p.mkv", 2_000_000L, 1000L)),
+                        emptyList(),
+                    )
+                    "/TV" -> FolderListing(
+                        "/TV",
+                        emptyList(),
+                        listOf(DiscoveredVideo("e1", "NoSuchShow.S01E01.1080p.mkv", 1_000_000L, 1000L)),
+                        emptyList(),
+                    )
+                    "/Clips" -> FolderListing(
+                        "/Clips",
+                        emptyList(),
+                        listOf(DiscoveredVideo("u_plain", "vacation_clip.mp4", 500_000L, 1000L)),
+                        emptyList(),
+                    )
+                    "/NfoOnly" -> FolderListing(
+                        "/NfoOnly",
+                        emptyList(),
+                        listOf(DiscoveredVideo("u_nfo", "indie_film.mp4", 900_000L, 1000L)),
+                        listOf(SidecarEntry("movie.nfo", "/NfoOnly/movie.nfo", nfoXml.size.toLong(), 1000L)),
+                    )
+                    else -> FolderListing(folder.folderPath, emptyList(), emptyList(), emptyList())
+                }
+                override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray = nfoXml
+                override fun cancelInFlight() {}
+            }
+
+            // Path A: Online initial scan (TMDB returns NotFound immediately)
+            val clockA = AtomicLong(100_000L)
+            val scannerOnline = LibraryScanner(
+                database = dbOnline,
+                prefs = InMemoryLibraryScanPrefs(sidecarEnabled = true),
+                ioDispatcher = Dispatchers.IO,
+                computeDispatcher = Dispatchers.Default,
+                clock = { clockA.get() },
+                tmdbProvider = newTmdbProvider(clockA),
+            )
+            assertTrue(scannerOnline.scanSourceAndAwait(driver).completed)
+            scannerOnline.close()
+
+            // Path B: Offline initial scan -> TMDB comes online -> processPendingWithTmdbAndAwait()
+            val clockB = AtomicLong(100_000L)
+            tmdbReachable.set(false)
+            val backfillProvider = newTmdbProvider(clockB)
+            val scannerBackfill = LibraryScanner(
+                database = dbBackfill,
+                prefs = InMemoryLibraryScanPrefs(sidecarEnabled = true),
+                ioDispatcher = Dispatchers.IO,
+                computeDispatcher = Dispatchers.Default,
+                clock = { clockB.get() },
+                tmdbProvider = backfillProvider,
+            )
+            assertTrue(scannerBackfill.scanSourceAndAwait(driver).completed)
+            assertTrue(dbBackfill.libraryFiles().listBySource(LocalVideoSource.ID).all { it.matchState == MatchState.PENDING.name })
+
+            tmdbReachable.set(true)
+            clockB.addAndGet(10_000L)
+            backfillProvider.client.retryNow()
+            val committed = scannerBackfill.processPendingWithTmdbAndAwait()
+            assertEquals(4, committed)
+            scannerBackfill.close()
+
+            // Verify EXACT parity between online scan and offline→online backfill across all 4 files!
+            for (itemId in listOf("m1", "e1", "u_plain", "u_nfo")) {
+                val rOnline = dbOnline.libraryFiles().get(LocalVideoSource.ID, itemId)!!
+                val rBackfill = dbBackfill.libraryFiles().get(LocalVideoSource.ID, itemId)!!
+                assertEquals("matchState mismatch for $itemId", MatchState.UNMATCHED.name, rOnline.matchState)
+                assertEquals("matchState parity failed for $itemId", rOnline.matchState, rBackfill.matchState)
+                assertEquals("titleKey parity failed for $itemId", rOnline.titleKey, rBackfill.titleKey)
+            }
+
+            // Verify exact expected titleKey contract per spec
+            assertEquals("file:local:m1", dbOnline.libraryFiles().get(LocalVideoSource.ID, "m1")!!.titleKey)
+            assertNotNull(dbOnline.titles().get("file:local:m1"))
+            assertNotNull(dbBackfill.titles().get("file:local:m1"))
+
+            val epKey = dbOnline.libraryFiles().get(LocalVideoSource.ID, "e1")!!.titleKey!!
+            assertTrue(epKey.startsWith("local:tv:"))
+            assertNotNull(dbOnline.titles().get(epKey))
+            assertNotNull(dbBackfill.titles().get(epKey))
+
+            assertNull(dbOnline.libraryFiles().get(LocalVideoSource.ID, "u_plain")!!.titleKey)
+            assertNull(dbBackfill.libraryFiles().get(LocalVideoSource.ID, "u_plain")!!.titleKey)
+
+            assertEquals("file:local:u_nfo", dbOnline.libraryFiles().get(LocalVideoSource.ID, "u_nfo")!!.titleKey)
+            assertEquals("独立短片", dbOnline.titles().get("file:local:u_nfo")!!.title)
+            assertEquals("独立短片", dbBackfill.titles().get("file:local:u_nfo")!!.title)
+        } finally {
+            runCatching { tmdbServer.shutdown() }
+            runCatching { dbOnline.close() }
+            runCatching { dbBackfill.close() }
         }
     }
 }
