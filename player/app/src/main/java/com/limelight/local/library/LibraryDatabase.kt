@@ -285,6 +285,12 @@ data class SourceItemCount(
     val itemCount: Int,
 )
 
+/** Lightweight (sourceId, itemId) projection for batch key existence queries. */
+data class SourceItemKey(
+    val sourceId: String,
+    val itemId: String,
+)
+
 @Dao
 interface LibraryFileDao {
 
@@ -369,6 +375,14 @@ interface LibraryFileDao {
             "LIMIT :limit OFFSET :offset",
     )
     suspend fun queryOtherVideosPageByYear(sourceId: String?, limit: Int, offset: Int): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT sourceId, itemId FROM library_files " +
+            "WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
+            "AND itemId IN (:itemIds)",
+    )
+    suspend fun listExistingOtherVideoKeys(sourceId: String?, itemIds: List<String>): List<SourceItemKey>
 
     @Query(
         "SELECT titleKey FROM library_files " +
@@ -598,6 +612,17 @@ interface TitleDao {
         limit: Int,
         offset: Int,
     ): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey FROM titles t WHERE t.kind = :kind AND t.titleKey IN (:titleKeys) AND EXISTS (" +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR f.sourceId = :sourceId))",
+    )
+    suspend fun listExistingActiveTitleKeys(
+        kind: String,
+        sourceId: String?,
+        titleKeys: List<String>,
+    ): List<String>
 
     /**
      * Observes recently added active works (`LIMIT :limit`).

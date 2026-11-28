@@ -801,6 +801,10 @@ class LibraryUiLogicTest {
                 val end = minOf(backing.size, offset + limit)
                 if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
             },
+            findExistingKeys = { keys ->
+                val active = backing.mapTo(HashSet()) { it.titleKey }
+                keys.filterTo(HashSet()) { it in active }
+            },
             throttleMs = 1_000L,
             clockMs = { testScheduler.currentTime },
         )
@@ -984,6 +988,10 @@ class LibraryUiLogicTest {
                 val end = minOf(backing.size, offset + limit)
                 if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
             },
+            findExistingKeys = { keys ->
+                val active = backing.mapTo(HashSet()) { it.titleKey }
+                keys.filterTo(HashSet()) { it in active }
+            },
             throttleMs = 1_000L,
             clockMs = { testScheduler.currentTime },
         )
@@ -1053,6 +1061,9 @@ class LibraryUiLogicTest {
             keyOf = { it.titleKey },
             loadPage = { limit, offset ->
                 db.titles().queryActiveTitlePageByRecent(TitleKind.MOVIE.name, null, limit, offset)
+            },
+            findExistingKeys = { keys ->
+                db.titles().listExistingActiveTitleKeys(TitleKind.MOVIE.name, null, keys.toList()).toSet()
             },
             throttleMs = 50L,
         )
@@ -1166,6 +1177,118 @@ class LibraryUiLogicTest {
         cappedFeed.loadMore()
         assertEquals(5, dupCalls.get())
         job2.cancel()
+    }
+
+    @Test
+    fun daoBatchExistenceQueries_returnOnlyActiveMatchingTitleAndOtherKeys() = runBlocking {
+        db.titles().upsertAll(
+            listOf(
+                TitleEntity(titleKey = "tmdb:movie:1", kind = TitleKind.MOVIE.name, title = "M1", year = 2020, language = "zh-CN", provider = "tmdb", fetchedAt = 1L, addedAt = 1L, lastAddedAt = 1L),
+                TitleEntity(titleKey = "tmdb:movie:2", kind = TitleKind.MOVIE.name, title = "M2", year = 2021, language = "zh-CN", provider = "tmdb", fetchedAt = 1L, addedAt = 1L, lastAddedAt = 1L),
+                TitleEntity(titleKey = "tmdb:movie:missing", kind = TitleKind.MOVIE.name, title = "Missing", year = 2022, language = "zh-CN", provider = "tmdb", fetchedAt = 1L, addedAt = 1L, lastAddedAt = 1L),
+            ),
+        )
+        db.libraryFiles().upsertAll(
+            listOf(
+                sampleMovieFile(LocalVideoSource.ID, "v:1", titleKey = "tmdb:movie:1"),
+                sampleMovieFile(WebDavSource.ID, "/M/2.mkv", titleKey = "tmdb:movie:2"),
+                sampleMovieFile(WebDavSource.ID, "/M/gone.mkv", titleKey = "tmdb:movie:missing").copy(missingSince = 500L),
+                // Other videos (titleKey == null)
+                sampleMovieFile(LocalVideoSource.ID, "v:other1").copy(titleKey = null, matchState = MatchState.OTHER.name, guessKind = GuessKind.OTHER.name),
+                sampleMovieFile(WebDavSource.ID, "/Clips/other2.mp4").copy(titleKey = null, matchState = MatchState.OTHER.name, guessKind = GuessKind.OTHER.name, missingSince = 500L),
+            ),
+        )
+
+        val allExisting = db.titles().listExistingActiveTitleKeys(
+            TitleKind.MOVIE.name,
+            null,
+            listOf("tmdb:movie:1", "tmdb:movie:2", "tmdb:movie:missing", "file:deleted"),
+        ).toSet()
+        assertEquals(setOf("tmdb:movie:1", "tmdb:movie:2"), allExisting)
+
+        val localOnly = db.titles().listExistingActiveTitleKeys(
+            TitleKind.MOVIE.name,
+            LocalVideoSource.ID,
+            listOf("tmdb:movie:1", "tmdb:movie:2"),
+        ).toSet()
+        assertEquals(setOf("tmdb:movie:1"), localOnly)
+
+        val existingOthers = db.libraryFiles().listExistingOtherVideoKeys(
+            null,
+            listOf("v:other1", "/Clips/other2.mp4", "v:deleted"),
+        )
+        assertEquals(listOf(SourceItemKey(LocalVideoSource.ID, "v:other1")), existingOthers)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paginatedFeed_midScrollInPlaceKeyMigration_appliesImmediatelyWhenNotHoveredAndDefersWhenHovered() = runTest {
+        val backing = MutableList(300) { i ->
+            LibraryTitleCardRow(
+                titleKey = if (i == 105) "file:local:mid" else "tmdb:movie:${i + 1}",
+                kind = TitleKind.MOVIE.name,
+                title = if (i == 105) "旧中段片" else "电影 ${i + 1}",
+                year = 2024,
+                rating = 8.0f,
+                voteCount = 100,
+                posterUrl = null,
+                lastAddedAt = (1000 - i).toLong(),
+            )
+        }
+        val countFlow = MutableSharedFlow<Int>(replay = 1)
+        countFlow.tryEmit(300)
+        var firstVisible = 100
+
+        val feed = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                val end = minOf(backing.size, offset + limit)
+                if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+            },
+            findExistingKeys = { keys ->
+                val active = backing.mapTo(HashSet()) { it.titleKey }
+                keys.filterTo(HashSet()) { it in active }
+            },
+            firstVisibleIndexProvider = { firstVisible },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+
+        val job = launch { feed.run(countFlow) }
+        runCurrent()
+        // Scrolled to middle (not at top), NOT hovering
+        feed.updateHoverAndScroll(hovered = false, atTop = false)
+
+        // 1. Key migrates at index 105 while scrolled to middle & NOT hovered -> MUST swap immediately (zero shift!)
+        backing[105] = backing[105].copy(titleKey = "tmdb:movie:999999", title = "新中段片", posterUrl = "/mid.jpg")
+        countFlow.emit(300)
+        advanceTimeBy(1_050L)
+        runCurrent()
+
+        assertEquals("tmdb:movie:999999", feed.state.value.items[105].titleKey)
+        assertEquals("新中段片", feed.state.value.items[105].title)
+        assertFalse(feed.state.value.items.any { it.titleKey == "file:local:mid" })
+
+        // 2. While HOVERING at middle: key migration at index 106 MUST defer until ray leaves, then flush even while still scrolled!
+        feed.updateHoverAndScroll(hovered = true, atTop = false)
+        backing[106] = backing[106].copy(titleKey = "tmdb:movie:888888", title = "悬停中段新片")
+        countFlow.emit(300)
+        advanceTimeBy(1_050L)
+        runCurrent()
+
+        assertEquals("tmdb:movie:107", feed.state.value.items[106].titleKey)
+        assertFalse(feed.hasFlushablePending())
+
+        // Ray leaves (still scrolled mid-page, atTop == false) -> non-shifting replacement becomes flushable immediately!
+        feed.updateHoverAndScroll(hovered = false, atTop = false)
+        assertTrue(feed.hasFlushablePending())
+        feed.flushPendingIfEligible()
+        assertEquals("tmdb:movie:888888", feed.state.value.items[106].titleKey)
+        assertEquals("悬停中段新片", feed.state.value.items[106].title)
+
+        job.cancel()
     }
 
     private fun sampleMovieFile(

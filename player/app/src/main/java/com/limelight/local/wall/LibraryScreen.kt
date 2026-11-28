@@ -689,6 +689,13 @@ private fun PaginatedTitlesTab(
                 offset = offset,
             )
         },
+        findExistingKeys = { keys ->
+            model.findExistingLibraryTitleKeys(
+                kind = kind,
+                sourceId = sourceFilterId,
+                keys = keys,
+            )
+        },
         onOpenTitle = { nav.openLibraryTitle(it) },
         onClearFilter = onClearFilter,
         onAddSource = { nav.openAddSource() },
@@ -708,18 +715,21 @@ internal fun PaginatedTitlesTabCore(
     onOpenTitle: (String) -> Unit,
     onClearFilter: () -> Unit,
     onAddSource: () -> Unit,
+    findExistingKeys: (suspend (Collection<String>) -> Set<String>)? = null,
     throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
     rayLeaveCommitDelayMs: Long = LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS,
     clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     var retryToken by remember(kind, sourceFilterId, sortOrder) { mutableIntStateOf(0) }
     val currentLoadPage by rememberUpdatedState(loadPage)
+    val currentFindExistingKeys by rememberUpdatedState(findExistingKeys)
     val feed = remember(kind, sourceFilterId, sortOrder, retryToken) {
         LibraryPaginatedFeed(
             pageSize = LibraryGridWindowMerger.PAGE_SIZE,
             includeHeadOnRefresh = sortOrder == LibrarySortOrder.RECENT_ADDED,
             keyOf = { it.titleKey },
             loadPage = { limit, offset -> currentLoadPage(limit, offset) },
+            findExistingKeys = currentFindExistingKeys?.let { fn -> { keys -> fn(keys) } },
             firstVisibleIndexProvider = { gridState.firstVisibleItemIndex },
             throttleMs = throttleMs,
             clockMs = clockMs,
@@ -728,7 +738,9 @@ internal fun PaginatedTitlesTabCore(
     val snap by feed.state.collectAsState()
     val currentSnap by rememberUpdatedState(snap)
 
-    // Hover & scroll-top tracking for ux-spec §3.11.4: freeze head insertions while hovering OR scrolled down
+    // Hover & scroll-top tracking for ux-spec §3.11.4:
+    // - Hover freezes all key changes/removals/prepends; ray-exit flushes eligible updates after delay.
+    // - Mid-scroll (not hovering) applies non-shifting key migrations immediately while buffering shifts.
     val hoveredKeys = remember(kind, sourceFilterId, sortOrder) { mutableStateMapOf<String, Boolean>() }
     val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
     val isAtTop by remember(gridState) {
@@ -736,7 +748,7 @@ internal fun PaginatedTitlesTabCore(
     }
     LaunchedEffect(isGridHovered, isAtTop, feed) {
         feed.updateHoverAndScroll(hovered = isGridHovered, atTop = isAtTop)
-        if (!isGridHovered && isAtTop && feed.hasPendingBuffer()) {
+        if (feed.hasFlushablePending()) {
             delay(rayLeaveCommitDelayMs)
             feed.flushPendingIfEligible()
         }
@@ -938,6 +950,12 @@ private fun PaginatedOtherVideosTab(
                     offset = offset,
                 )
             },
+            findExistingKeys = { keys ->
+                model.findExistingLibraryOtherKeys(
+                    sourceId = sourceFilterId,
+                    keys = keys,
+                )
+            },
             firstVisibleIndexProvider = { gridState.firstVisibleItemIndex },
         )
     }
@@ -951,7 +969,7 @@ private fun PaginatedOtherVideosTab(
     }
     LaunchedEffect(isGridHovered, isAtTop, feed) {
         feed.updateHoverAndScroll(hovered = isGridHovered, atTop = isAtTop)
-        if (!isGridHovered && isAtTop && feed.hasPendingBuffer()) {
+        if (feed.hasFlushablePending()) {
             delay(LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS)
             feed.flushPendingIfEligible()
         }

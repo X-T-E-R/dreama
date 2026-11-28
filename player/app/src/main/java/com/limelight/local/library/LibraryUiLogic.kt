@@ -712,6 +712,7 @@ object LibraryFormatting {
  */
 data class LiveMergeResult<T>(
     val inPlaceUpdated: List<T>,
+    val nonShiftingUpdated: List<T>,
     val withHeadPrepended: List<T>,
     val removedKeys: Set<String> = emptySet(),
     val newHeadItems: List<T> = emptyList(),
@@ -748,17 +749,30 @@ object LibraryGridWindowMerger {
         return listOf(0 until HEAD_REFRESH_LIMIT, visStart until visEnd)
     }
 
+    /**
+     * Merges fresh bounded DB slices into [current] WITHOUT inferring deletions from slice margins:
+     * - Deletions are ONLY accepted from [confirmedRemovedKeys] (confirmed absent by a batch DB
+     *   existence query); any loaded key outside the fetched slices is retained by default.
+     * - Confirmed-deleted keys that sit inside a fetched window with an unclaimed new key in the
+     *   same window are paired as non-shifting 1-for-1 [slotReplacements] (e.g. `file:...` ->
+     *   `tmdb:movie:N`), producing [nonShiftingUpdated] (zero index shift for visible cards).
+     * - Remaining pure removals and new [headRows] (when [includeHead] is true) form
+     *   [withHeadPrepended] for structural commits at the top of the grid.
+     */
     fun <T> mergeLiveRefresh(
         current: List<T>,
         headRows: List<T>,
         visibleRows: List<T>,
         keyOf: (T) -> String,
         windowSlices: List<Pair<IntRange, List<T>>> = emptyList(),
+        confirmedRemovedKeys: Set<String> = emptySet(),
+        includeHead: Boolean = true,
     ): LiveMergeResult<T> {
         if (current.isEmpty()) {
             val initial = (headRows + visibleRows).distinctBy(keyOf)
             return LiveMergeResult(
                 inPlaceUpdated = initial,
+                nonShiftingUpdated = initial,
                 withHeadPrepended = initial,
                 newHeadItems = initial,
                 hasStructuralChange = initial.isNotEmpty(),
@@ -779,78 +793,115 @@ object LibraryGridWindowMerger {
             inPlace.add(updatesByKey[k] ?: item)
         }
 
-        val newFromHead = ArrayList<T>()
-        val seenNew = HashSet<String>()
-        for (row in headRows) {
-            val k = keyOf(row)
-            if (k !in existingKeys && seenNew.add(k)) {
-                newFromHead.add(row)
-            }
-        }
-        val newFromVisible = ArrayList<T>()
-        for (row in visibleRows) {
-            val k = keyOf(row)
-            if (k !in existingKeys && seenNew.add(k)) {
-                newFromVisible.add(row)
+        // Only keys explicitly confirmed absent by the DB (and not present in any fresh slice) are removed.
+        val confirmedPresentRemoved = LinkedHashSet<String>()
+        for (k in confirmedRemovedKeys) {
+            if (k in existingKeys && k !in updatesByKey) {
+                confirmedPresentRemoved.add(k)
             }
         }
 
-        // Detect keys that genuinely disappeared / migrated (e.g. `file:...` -> `tmdb:movie:N`) inside
-        // queried windows, leaving a shift margin so existing rows pushed past a window boundary are kept.
-        val removedKeys = LinkedHashSet<String>()
+        // Pair confirmed-deleted keys inside each queried window with unclaimed new keys in the SAME
+        // slice as 1-for-1 in-place replacements (zero index shift, e.g. `file:...` -> `tmdb:movie:N`).
         val slotReplacements = LinkedHashMap<String, T>()
         val claimedReplacementKeys = HashSet<String>()
         for ((win, slice) in windowSlices) {
-            val winCapacity = win.last - win.first + 1
-            val sliceReachedEnd = slice.size < winCapacity
-            val newInSlice = slice.count { keyOf(it) !in existingKeys }
-            val shiftMargin = maxOf(newFromHead.size, newInSlice)
             val endIdx = minOf(win.last, current.lastIndex)
+            if (win.first > endIdx) continue
+            val removedInWin = ArrayList<Pair<Int, String>>()
             for (idx in win.first..endIdx) {
                 val oldKey = keyOf(current[idx])
-                if (oldKey !in updatesByKey && (sliceReachedEnd || idx + shiftMargin <= win.last)) {
-                    removedKeys.add(oldKey)
-                    val rel = idx - win.first
-                    if (rel in slice.indices) {
-                        val candidate = slice[rel]
-                        val ck = keyOf(candidate)
-                        if (ck !in existingKeys && claimedReplacementKeys.add(ck)) {
-                            slotReplacements[oldKey] = candidate
-                        }
+                if (oldKey in confirmedPresentRemoved && oldKey !in slotReplacements) {
+                    removedInWin += idx to oldKey
+                }
+            }
+            if (removedInWin.isEmpty()) continue
+
+            // Pass 1: exact index match (`slice[idx - win.first]`)
+            val unmatchedRemoved = ArrayList<Pair<Int, String>>()
+            for ((idx, oldKey) in removedInWin) {
+                val rel = idx - win.first
+                val exactCandidate = if (rel in slice.indices) slice[rel] else null
+                val exactKey = exactCandidate?.let(keyOf)
+                if (exactCandidate != null && exactKey != null &&
+                    exactKey !in existingKeys && claimedReplacementKeys.add(exactKey)
+                ) {
+                    slotReplacements[oldKey] = exactCandidate
+                } else {
+                    unmatchedRemoved += idx to oldKey
+                }
+            }
+
+            // Pass 2: match remaining confirmed-deleted keys in this window against unclaimed new keys
+            // inside the SAME slice (handles slight ±shift or re-sort within the window without pulling
+            // in unrelated tail items because pairing is strictly bounded by `unmatchedRemoved.size`).
+            if (unmatchedRemoved.isNotEmpty()) {
+                val unclaimedInSlice = ArrayList<T>()
+                for (row in slice) {
+                    val rk = keyOf(row)
+                    if (rk !in existingKeys && rk !in claimedReplacementKeys) {
+                        unclaimedInSlice += row
+                    }
+                }
+                val pairCount = minOf(unmatchedRemoved.size, unclaimedInSlice.size)
+                for (p in 0 until pairCount) {
+                    val (_, oldKey) = unmatchedRemoved[p]
+                    val candidate = unclaimedInSlice[p]
+                    if (claimedReplacementKeys.add(keyOf(candidate))) {
+                        slotReplacements[oldKey] = candidate
                     }
                 }
             }
         }
 
-        val placedKeys = HashSet<String>(inPlace.size * 2)
-        val body = ArrayList<T>(inPlace.size)
+        // Pure removals = confirmed-deleted keys that were NOT replaced 1-for-1 in place.
+        val pureRemovedKeys = LinkedHashSet<String>()
+        for (k in confirmedPresentRemoved) {
+            if (k !in slotReplacements) pureRemovedKeys.add(k)
+        }
+
+        // Non-shifting list: same length & indices as `current`, with both metadata updates AND
+        // 1-for-1 key migrations applied in place.
+        val nonShiftingPlaced = HashSet<String>(inPlace.size * 2)
+        val nonShifting = ArrayList<T>(inPlace.size)
         for (item in inPlace) {
             val k = keyOf(item)
             val repl = slotReplacements[k]
             if (repl != null) {
                 val rk = keyOf(repl)
-                if (placedKeys.add(rk)) body.add(repl)
-            } else if (k !in removedKeys) {
-                if (placedKeys.add(k)) body.add(item)
+                if (nonShiftingPlaced.add(rk)) nonShifting.add(repl)
+            } else {
+                if (nonShiftingPlaced.add(k)) nonShifting.add(item)
+            }
+        }
+
+        // Full structural list: drops pure removals and prepends newly added head rows (for RECENT_ADDED).
+        val placedKeys = HashSet<String>(nonShifting.size * 2)
+        val body = ArrayList<T>(nonShifting.size)
+        for (item in nonShifting) {
+            val k = keyOf(item)
+            if (k !in pureRemovedKeys && placedKeys.add(k)) {
+                body.add(item)
             }
         }
 
         val prepended = ArrayList<T>()
-        for (row in newFromHead) {
-            if (placedKeys.add(keyOf(row))) prepended.add(row)
-        }
-        if (removedKeys.isNotEmpty() || newFromHead.isEmpty()) {
-            for (row in newFromVisible) {
-                if (placedKeys.add(keyOf(row))) prepended.add(row)
+        if (includeHead) {
+            for (row in headRows) {
+                val k = keyOf(row)
+                if (k !in existingKeys && placedKeys.add(k)) {
+                    prepended.add(row)
+                }
             }
         }
 
         val combined = if (prepended.isEmpty()) body else prepended + body
-        val hasStructuralChange = prepended.isNotEmpty() || removedKeys.isNotEmpty() || slotReplacements.isNotEmpty()
+        val hasStructuralChange = prepended.isNotEmpty() || pureRemovedKeys.isNotEmpty() || slotReplacements.isNotEmpty()
         return LiveMergeResult(
             inPlaceUpdated = inPlace,
+            nonShiftingUpdated = nonShifting,
             withHeadPrepended = combined,
-            removedKeys = removedKeys,
+            removedKeys = pureRemovedKeys,
             newHeadItems = prepended,
             slotReplacements = slotReplacements,
             hasStructuralChange = hasStructuralChange,
@@ -860,13 +911,12 @@ object LibraryGridWindowMerger {
 
 /**
  * Ray-hover and scroll-position stability controller for merged library grids (`ux-spec.md` §3.11.4):
- * - While the controller ray hovers over the grid OR the user has scrolled away from the top
- *   (`isAtTop == false`), in-place poster/title refreshes apply immediately at the same index,
- *   while structural changes (new head items, removed/migrated keys) are buffered so cards never
- *   shift or vanish under the user's pointer.
- * - Once the ray leaves (after [LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS]) AND the user
- *   is back at the top (`isAtTop == true`), calling [flushPending] commits all buffered structural
- *   updates atomically.
+ * - While the controller ray hovers over the grid (`isHovered == true`), only same-key metadata/poster
+ *   refreshes apply; key migrations (`slotReplacements`), removals, and head prepends are deferred.
+ * - When NOT hovering but scrolled away from the top (`!isHovered && !isAtTop`), non-shifting 1-for-1
+ *   key migrations (`file:...` -> `tmdb:movie:N`) apply IMMEDIATELY so cards never become dead links,
+ *   while index-shifting pure removals and head prepends stay buffered until scrolled back to the top.
+ * - When NOT hovering and at the top (`!isHovered && isAtTop`), all updates commit atomically.
  */
 class RayBufferedGridController<T>(
     private val keyOf: (T) -> String,
@@ -884,7 +934,7 @@ class RayBufferedGridController<T>(
     val bufferedCount: Int
         get() = bufferedHeadItems.size
 
-    private fun canCommitHeadPrepends(): Boolean = !isHovered && isAtTop
+    private fun canCommitShiftingChanges(): Boolean = !isHovered && isAtTop
 
     fun reset(items: List<T>): List<T> {
         displayed = items.distinctBy(keyOf)
@@ -915,6 +965,8 @@ class RayBufferedGridController<T>(
         headRows: List<T>,
         visibleRows: List<T>,
         windowSlices: List<Pair<IntRange, List<T>>> = emptyList(),
+        confirmedRemovedKeys: Set<String> = emptySet(),
+        includeHead: Boolean = true,
     ): List<T> {
         val merged = LibraryGridWindowMerger.mergeLiveRefresh(
             current = displayed,
@@ -922,16 +974,42 @@ class RayBufferedGridController<T>(
             visibleRows = visibleRows,
             keyOf = keyOf,
             windowSlices = windowSlices,
+            confirmedRemovedKeys = confirmedRemovedKeys,
+            includeHead = includeHead,
         )
-        if (!canCommitHeadPrepends() && displayed.isNotEmpty()) {
+        val presentNow = HashSet<String>(headRows.size + visibleRows.size)
+        for (r in headRows) presentNow.add(keyOf(r))
+        for (r in visibleRows) presentNow.add(keyOf(r))
+
+        if (displayed.isEmpty() || canCommitShiftingChanges()) {
+            // Apply everything (in-place updates, slot replacements, pure removals, head prepends)
+            val existingKeys = merged.withHeadPrepended.mapTo(HashSet(merged.withHeadPrepended.size * 2), keyOf)
+            val carryBuffered = bufferedHeadItems.filter {
+                val k = keyOf(it)
+                k !in existingKeys && k !in confirmedRemovedKeys
+            }
+            displayed = if (carryBuffered.isEmpty()) {
+                merged.withHeadPrepended
+            } else {
+                val bodyKeys = merged.nonShiftingUpdated.mapTo(HashSet(merged.nonShiftingUpdated.size * 2), keyOf)
+                val freshHead = merged.withHeadPrepended.filter { keyOf(it) !in bodyKeys }
+                val body = merged.withHeadPrepended.filter { keyOf(it) in bodyKeys }
+                freshHead + carryBuffered + body
+            }
+            bufferedHeadItems = emptyList()
+            pendingRemovedKeys.clear()
+            pendingSlotReplacements.clear()
+            return displayed
+        }
+
+        if (isHovered) {
+            // Hovering (§3.11.4): freeze ALL key changes, removals, and head prepends; same-key art updates only
             displayed = merged.inPlaceUpdated
-            if (merged.hasStructuralChange) {
-                val presentNow = HashSet<String>(headRows.size + visibleRows.size)
-                for (r in headRows) presentNow.add(keyOf(r))
-                for (r in visibleRows) presentNow.add(keyOf(r))
+            if (merged.hasStructuralChange || confirmedRemovedKeys.isNotEmpty()) {
                 pendingRemovedKeys.removeAll(presentNow)
                 pendingRemovedKeys.addAll(merged.removedKeys)
                 for ((oldKey, repl) in merged.slotReplacements) {
+                    pendingRemovedKeys.remove(oldKey)
                     pendingSlotReplacements[oldKey] = repl
                 }
                 val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
@@ -944,38 +1022,72 @@ class RayBufferedGridController<T>(
                 }
                 for (r in bufferedHeadItems) {
                     val k = keyOf(r)
-                    if (k !in existingKeys && k !in replacementKeys && k !in pendingRemovedKeys && seen.add(k)) {
+                    if (k !in existingKeys && k !in replacementKeys && k !in confirmedRemovedKeys && seen.add(k)) {
                         nextBuffered.add(r)
                     }
                 }
                 bufferedHeadItems = nextBuffered
             }
-        } else {
-            val existingKeys = merged.withHeadPrepended.mapTo(HashSet(merged.withHeadPrepended.size * 2), keyOf)
-            val carryBuffered = bufferedHeadItems.filter {
-                val k = keyOf(it)
-                k !in existingKeys && k !in merged.removedKeys
-            }
-            displayed = if (carryBuffered.isEmpty()) {
-                merged.withHeadPrepended
-            } else {
-                val bodyKeys = merged.inPlaceUpdated.mapTo(HashSet(merged.inPlaceUpdated.size * 2), keyOf)
-                val freshHead = merged.withHeadPrepended.filter { keyOf(it) !in bodyKeys }
-                val body = merged.withHeadPrepended.filter { keyOf(it) in bodyKeys }
-                freshHead + carryBuffered + body
-            }
-            bufferedHeadItems = emptyList()
-            pendingRemovedKeys.clear()
-            pendingSlotReplacements.clear()
+            return displayed
         }
+
+        // Not hovering, scrolled away from top (!isHovered && !isAtTop):
+        // Apply non-shifting in-place key migrations immediately (zero card jump, no dead links),
+        // while buffering index-shifting pure removals and head prepends until scrolled back to top.
+        displayed = merged.nonShiftingUpdated
+        pendingSlotReplacements.clear()
+        pendingRemovedKeys.removeAll(presentNow)
+        pendingRemovedKeys.removeAll(merged.slotReplacements.keys)
+        pendingRemovedKeys.addAll(merged.removedKeys)
+
+        val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
+        val nextBuffered = ArrayList<T>()
+        val seen = HashSet<String>()
+        for (r in merged.newHeadItems) {
+            val k = keyOf(r)
+            if (k !in existingKeys && seen.add(k)) nextBuffered.add(r)
+        }
+        for (r in bufferedHeadItems) {
+            val k = keyOf(r)
+            if (k !in existingKeys && k !in confirmedRemovedKeys && seen.add(k)) nextBuffered.add(r)
+        }
+        bufferedHeadItems = nextBuffered
         return displayed
     }
 
     fun hasPendingBuffer(): Boolean =
         bufferedHeadItems.isNotEmpty() || pendingRemovedKeys.isNotEmpty() || pendingSlotReplacements.isNotEmpty()
 
+    /** True when the current hover/scroll state allows flushing at least part of the pending buffer. */
+    fun hasFlushablePending(): Boolean = when {
+        isHovered -> false
+        isAtTop -> hasPendingBuffer()
+        else -> pendingSlotReplacements.isNotEmpty()
+    }
+
     fun flushPending(): List<T> {
-        if (!hasPendingBuffer() || !canCommitHeadPrepends()) return displayed
+        if (isHovered || !hasPendingBuffer()) return displayed
+        if (!isAtTop) {
+            // Only flush non-shifting 1-for-1 key replacements while still scrolled mid-page
+            if (pendingSlotReplacements.isEmpty()) return displayed
+            val placedKeys = HashSet<String>(displayed.size * 2)
+            val updated = ArrayList<T>(displayed.size)
+            for (item in displayed) {
+                val k = keyOf(item)
+                val repl = pendingSlotReplacements[k]
+                if (repl != null) {
+                    val rk = keyOf(repl)
+                    if (placedKeys.add(rk)) updated.add(repl)
+                } else if (placedKeys.add(k)) {
+                    updated.add(item)
+                }
+            }
+            pendingSlotReplacements.clear()
+            displayed = updated
+            return displayed
+        }
+
+        // At top and not hovering: commit slot replacements, pure removals, and buffered head prepends
         val placedKeys = HashSet<String>(displayed.size * 2)
         val body = ArrayList<T>(displayed.size)
         for (item in displayed) {
@@ -1018,16 +1130,17 @@ data class PaginatedFeedSnapshot<T>(
  * - Marks a throttled refresh dirty on EVERY Room invalidation (including same-count key migrations
  *   like `file:...` -> `tmdb:movie:N` and poster/title updates), while deduplicating count changes
  *   strictly for `hasMore` recalculation.
- * - Throttles live scan writes with a true leading+trailing interval (`>= throttleMs`) coalescing
- *   bursts via a `CONFLATED` channel (never debounce-starved during continuous writes).
- * - Reloads ONLY bounded windows (`<= 120` rows), coordinates hover / scroll-top structural buffering,
- *   and advances past duplicate-only pages on non-recent sorts with a hard cap to avoid spin loops.
+ * - Confirms deletions strictly via [findExistingKeys] (`WHERE key IN (...)`) instead of guessing
+ *   from window slice offsets, eliminating false removals when rows above the viewport merge/delete.
+ * - Applies non-shifting in-place key migrations immediately when not hovered (even while scrolled),
+ *   buffers index-shifting removals/prepends until back at top, and caps duplicate-page skips.
  */
 class LibraryPaginatedFeed<T>(
     private val pageSize: Int,
     private val includeHeadOnRefresh: Boolean,
     private val keyOf: (T) -> String,
     private val loadPage: suspend (limit: Int, offset: Int) -> List<T>,
+    private val findExistingKeys: (suspend (Collection<String>) -> Set<String>)? = null,
     private val firstVisibleIndexProvider: () -> Int = { 0 },
     private val throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -1145,16 +1258,41 @@ class LibraryPaginatedFeed<T>(
                 var headRows: List<T> = emptyList()
                 val visibleRows = ArrayList<T>()
                 val windowSlices = ArrayList<Pair<IntRange, List<T>>>(windows.size)
+                val presentInSlices = HashSet<String>(LibraryGridWindowMerger.HEAD_REFRESH_LIMIT * 2)
                 for (win in windows) {
                     val slice = loadPage(win.last - win.first + 1, win.first)
                     windowSlices += win to slice
+                    for (r in slice) presentInSlices.add(keyOf(r))
                     if (win.first == 0 && includeHeadOnRefresh) {
                         headRows = slice
                     } else {
                         visibleRows += slice
                     }
                 }
-                val displayed = controller.applyLiveRefresh(headRows, visibleRows, windowSlices)
+                // Authoritative DB existence check for loaded keys not seen in the fetched slices.
+                // Never guess deletions from slice offset margins.
+                val confirmedRemovedKeys = if (findExistingKeys != null && controller.displayed.isNotEmpty()) {
+                    val candidates = ArrayList<String>()
+                    for (item in controller.displayed) {
+                        val k = keyOf(item)
+                        if (k !in presentInSlices) candidates += k
+                    }
+                    if (candidates.isEmpty()) {
+                        emptySet()
+                    } else {
+                        val existingInDb = findExistingKeys.invoke(candidates)
+                        candidates.filterTo(LinkedHashSet()) { it !in existingInDb }
+                    }
+                } else {
+                    emptySet()
+                }
+                val displayed = controller.applyLiveRefresh(
+                    headRows = headRows,
+                    visibleRows = visibleRows,
+                    windowSlices = windowSlices,
+                    confirmedRemovedKeys = confirmedRemovedKeys,
+                    includeHead = includeHeadOnRefresh,
+                )
                 nextQueryOffset = maxOf(nextQueryOffset, displayed.size + controller.bufferedCount)
                 lastRefreshAtMs = clockMs()
                 _state.update { s ->
@@ -1260,9 +1398,11 @@ class LibraryPaginatedFeed<T>(
 
     suspend fun hasPendingBuffer(): Boolean = loadMutex.withLock { controller.hasPendingBuffer() }
 
+    suspend fun hasFlushablePending(): Boolean = loadMutex.withLock { controller.hasFlushablePending() }
+
     suspend fun flushPendingIfEligible() {
         loadMutex.withLock {
-            if (!controller.hasPendingBuffer()) return
+            if (!controller.hasFlushablePending()) return
             val flushed = controller.flushPending()
             nextQueryOffset = maxOf(nextQueryOffset, flushed.size + controller.bufferedCount)
             _state.update { s ->

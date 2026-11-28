@@ -541,6 +541,44 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Authoritative DB existence check for loaded title keys (chunks at 500 to stay below SQLite bind limits). */
+    suspend fun findExistingLibraryTitleKeys(
+        kind: TitleKind,
+        sourceId: String?,
+        keys: Collection<String>,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        if (keys.isEmpty()) return@withContext emptySet()
+        val dao = WallDatabase.get(getApplication()).titles()
+        val existing = HashSet<String>(keys.size)
+        for (chunk in keys.distinct().chunked(500)) {
+            existing.addAll(dao.listExistingActiveTitleKeys(kind.name, sourceId, chunk))
+        }
+        existing
+    }
+
+    /** Authoritative DB existence check for loaded other-video composite keys (`"$sourceId\u0000$itemId"`). */
+    suspend fun findExistingLibraryOtherKeys(
+        sourceId: String?,
+        keys: Collection<String>,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        if (keys.isEmpty()) return@withContext emptySet()
+        val requested = keys.toHashSet()
+        val itemIds = keys.mapNotNull { k ->
+            val sep = k.indexOf('\u0000')
+            if (sep >= 0 && sep + 1 < k.length) k.substring(sep + 1) else null
+        }.distinct()
+        if (itemIds.isEmpty()) return@withContext emptySet()
+        val dao = WallDatabase.get(getApplication()).libraryFiles()
+        val existing = HashSet<String>(keys.size)
+        for (chunk in itemIds.chunked(500)) {
+            for (row in dao.listExistingOtherVideoKeys(sourceId, chunk)) {
+                val encoded = "${row.sourceId}\u0000${row.itemId}"
+                if (encoded in requested) existing.add(encoded)
+            }
+        }
+        existing
+    }
+
     fun observeLibraryTitleBundle(titleKey: String): Flow<LibraryTitleBundle> {
         val db = WallDatabase.get(getApplication())
         val workFlow = combine(

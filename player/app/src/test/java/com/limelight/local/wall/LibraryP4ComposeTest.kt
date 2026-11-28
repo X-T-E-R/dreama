@@ -788,6 +788,10 @@ class LibraryP4ComposeTest {
                             val end = minOf(backing.size, offset + limit)
                             if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
                         },
+                        findExistingKeys = { keys ->
+                            val active = backing.mapTo(HashSet()) { it.titleKey }
+                            keys.filterTo(HashSet()) { it in active }
+                        },
                         onOpenTitle = {},
                         onClearFilter = {},
                         onAddSource = {},
@@ -824,6 +828,245 @@ class LibraryP4ComposeTest {
 
         composeRule.onNodeWithContentDescription("旧本地片").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("沙丘正式版").assertIsDisplayed()
+    }
+
+    /**
+     * Adopted R4 probe (f_mergeShiftFalseRemoval): RECENT_ADDED sort, 6 columns, scrolled to 100.
+     * Two `file:` entries at head merge into one `tmdb:` title (300 -> 299), shifting rows up by 1.
+     * DB-confirmed deletion removes ONLY the merged `file:` keys; live "电影 85" MUST NOT vanish.
+     */
+    @Test
+    fun paginatedTitlesTabCore_f_mergeShiftBeforeWindow_neverDropsLiveRows() {
+        val backing = MutableList(300) { i ->
+            LibraryTitleCardRow(
+                titleKey = if (i < 2) "file:local:$i" else "tmdb:movie:${i + 1}",
+                kind = TitleKind.MOVIE.name,
+                title = if (i < 2) "Dune.v$i" else "电影 ${i + 1}",
+                year = 2024,
+                rating = 8.0f,
+                voteCount = 100,
+                posterUrl = null,
+                lastAddedAt = (1000 - i).toLong(),
+            )
+        }
+        val countFlow = MutableSharedFlow<Int>(replay = 1)
+        countFlow.tryEmit(backing.size)
+        val gridState = LazyGridState()
+
+        composeRule.setContent {
+            DesignCanvas {
+                PaginatedTitlesTabCore(
+                    kind = TitleKind.MOVIE,
+                    sourceFilterId = null,
+                    sortOrder = LibrarySortOrder.RECENT_ADDED,
+                    scanning = true,
+                    tmdbClient = null,
+                    gridState = gridState,
+                    countFlow = countFlow,
+                    loadPage = { limit, offset ->
+                        if (offset >= backing.size) emptyList()
+                        else backing.subList(offset, minOf(backing.size, offset + limit)).toList()
+                    },
+                    findExistingKeys = { keys ->
+                        val active = backing.mapTo(HashSet()) { it.titleKey }
+                        keys.filterTo(HashSet()) { it in active }
+                    },
+                    onOpenTitle = {},
+                    onClearFilter = {},
+                    onAddSource = {},
+                    clockMs = { composeRule.mainClock.currentTime },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        fun tick(ms: Long) {
+            composeRule.mainClock.advanceTimeBy(ms)
+            composeRule.waitForIdle()
+        }
+        fun scrollTo(index: Int) {
+            composeRule.runOnIdle { gridState.requestScrollToItem(index) }
+            tick(300)
+        }
+
+        scrollTo(100)
+        val before = gridState.layoutInfo.totalItemsCount
+
+        // Merge two head `file:` rows into one `tmdb:` title (300 -> 299)
+        backing.removeAt(0)
+        backing[0] = LibraryTitleCardRow("tmdb:movie:438631", TitleKind.MOVIE.name, "沙丘", 2024, 8.0f, 100, null, 1000L)
+        countFlow.tryEmit(299)
+        tick(3000)
+
+        // Return to top so buffered structural removal commits
+        scrollTo(0)
+        tick(1500)
+        val after = gridState.layoutInfo.totalItemsCount
+        assertEquals("Exactly 1 merged card should be removed (before=$before, after=$after)", before - 1, after)
+
+        composeRule.onNodeWithContentDescription("沙丘").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Dune.v0").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("Dune.v1").assertDoesNotExist()
+
+        scrollTo(78)
+        composeRule.onNodeWithContentDescription("电影 84").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("电影 85").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("电影 86").assertIsDisplayed()
+
+        scrollTo(84)
+        composeRule.onNodeWithContentDescription("电影 89").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("电影 90").assertIsDisplayed()
+    }
+
+    /**
+     * Adopted R4 probe (f2_nameSortDeletionBeforeWindow): NAME sort, scrolled to 100.
+     * Deleting index 10 ("T010") before the visible window MUST remove T010 on flush
+     * and MUST NOT falsely drop live T084.
+     */
+    @Test
+    fun paginatedTitlesTabCore_f2_nameSortDeletionBeforeWindow_removesDeletedAndKeepsLiveBoundary() {
+        val backing = MutableList(300) { i ->
+            LibraryTitleCardRow(
+                titleKey = "tmdb:movie:${i + 1}",
+                kind = TitleKind.MOVIE.name,
+                title = "T%03d".format(i),
+                year = 2024,
+                rating = 8.0f,
+                voteCount = 100,
+                posterUrl = null,
+                lastAddedAt = (1000 - i).toLong(),
+            )
+        }
+        val countFlow = MutableSharedFlow<Int>(replay = 1)
+        countFlow.tryEmit(backing.size)
+        val gridState = LazyGridState()
+
+        composeRule.setContent {
+            DesignCanvas {
+                PaginatedTitlesTabCore(
+                    kind = TitleKind.MOVIE,
+                    sourceFilterId = null,
+                    sortOrder = LibrarySortOrder.NAME,
+                    scanning = true,
+                    tmdbClient = null,
+                    gridState = gridState,
+                    countFlow = countFlow,
+                    loadPage = { limit, offset ->
+                        if (offset >= backing.size) emptyList()
+                        else backing.subList(offset, minOf(backing.size, offset + limit)).toList()
+                    },
+                    findExistingKeys = { keys ->
+                        val active = backing.mapTo(HashSet()) { it.titleKey }
+                        keys.filterTo(HashSet()) { it in active }
+                    },
+                    onOpenTitle = {},
+                    onClearFilter = {},
+                    onAddSource = {},
+                    clockMs = { composeRule.mainClock.currentTime },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        fun tick(ms: Long) {
+            composeRule.mainClock.advanceTimeBy(ms)
+            composeRule.waitForIdle()
+        }
+        fun scrollTo(index: Int) {
+            composeRule.runOnIdle { gridState.requestScrollToItem(index) }
+            tick(300)
+        }
+
+        scrollTo(100)
+        val before = gridState.layoutInfo.totalItemsCount
+
+        // Delete T010 (before the visible window)
+        backing.removeAt(10)
+        countFlow.tryEmit(299)
+        tick(3000)
+
+        scrollTo(0)
+        tick(1500)
+        val after = gridState.layoutInfo.totalItemsCount
+        assertEquals("Exactly 1 deleted card should be removed (before=$before, after=$after)", before - 1, after)
+
+        composeRule.onNodeWithContentDescription("T009").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("T010").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("T011").assertIsDisplayed()
+
+        scrollTo(78)
+        composeRule.onNodeWithContentDescription("T083").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("T084").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("T085").assertIsDisplayed()
+
+        scrollTo(84)
+        composeRule.onNodeWithContentDescription("T088").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("T089").assertIsDisplayed()
+    }
+
+    /**
+     * Adopted R4 probe (e2_migrationWhileScrolledMid): Scrolled to middle of 300-row RECENT grid (not hovered).
+     * In-place key migration at index 105 MUST take effect immediately without waiting to scroll back to top.
+     */
+    @Test
+    fun paginatedTitlesTabCore_e2_midScrollInPlaceKeyMigration_updatesImmediatelyWithoutScrollingToTop() {
+        val backing = MutableList(300) { i ->
+            LibraryTitleCardRow(
+                titleKey = if (i == 105) "file:local:mid" else "tmdb:movie:${i + 1}",
+                kind = TitleKind.MOVIE.name,
+                title = if (i == 105) "旧中段片" else "电影 ${i + 1}",
+                year = 2024,
+                rating = 8.0f,
+                voteCount = 100,
+                posterUrl = null,
+                lastAddedAt = (1000 - i).toLong(),
+            )
+        }
+        val countFlow = MutableSharedFlow<Int>(replay = 1)
+        countFlow.tryEmit(backing.size)
+        val gridState = LazyGridState()
+
+        composeRule.setContent {
+            DesignCanvas {
+                PaginatedTitlesTabCore(
+                    kind = TitleKind.MOVIE,
+                    sourceFilterId = null,
+                    sortOrder = LibrarySortOrder.RECENT_ADDED,
+                    scanning = true,
+                    tmdbClient = null,
+                    gridState = gridState,
+                    countFlow = countFlow,
+                    loadPage = { limit, offset ->
+                        if (offset >= backing.size) emptyList()
+                        else backing.subList(offset, minOf(backing.size, offset + limit)).toList()
+                    },
+                    findExistingKeys = { keys ->
+                        val active = backing.mapTo(HashSet()) { it.titleKey }
+                        keys.filterTo(HashSet()) { it in active }
+                    },
+                    onOpenTitle = {},
+                    onClearFilter = {},
+                    onAddSource = {},
+                    clockMs = { composeRule.mainClock.currentTime },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.runOnIdle { gridState.requestScrollToItem(100) }
+        composeRule.mainClock.advanceTimeBy(300)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("旧中段片").assertIsDisplayed()
+
+        // Migrate index 105 while still scrolled at 100 (NOT hovering)
+        backing[105] = LibraryTitleCardRow("tmdb:movie:999999", TitleKind.MOVIE.name, "新中段片", 2024, 8.0f, 100, null, (1000 - 105).toLong())
+        countFlow.tryEmit(300)
+        composeRule.mainClock.advanceTimeBy(3000)
+        composeRule.waitForIdle()
+
+        // Must replace immediately while still scrolled at 100 (no dead card clickable!)
+        composeRule.onNodeWithContentDescription("新中段片").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("旧中段片").assertDoesNotExist()
     }
 
     @Test
