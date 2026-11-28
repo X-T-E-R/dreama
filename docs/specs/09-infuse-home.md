@@ -108,7 +108,7 @@
    - `\bE[Pp]?\.?\s?(\d{1,4})\b`（`EP02`、`E02`、`Ep.02`、`EP 02`）。
    - 字幕组风格 ` - 05 `、`One Piece - 1080`、`[05]`（第 2 条已经认出的）。
    - 汉字片名后跟 `-`/`_` 再跟 1–3 位数字（`繁花-01.mp4`、`繁花_05.mkv`）→ 集号。
-   - 汉字片名 + 空格/点 + 1–3 位数字结尾（`甄嬛传 01.mp4`、`甄嬛传.01.mp4`）：解析器保留原片名和类型，同时输出 `episodeCandidate` 候选；整理队列若见同一文件夹内 ≥ 2 个同前缀文件则升格为剧集，否则按原逻辑。
+   - 汉字片名 + 空格/点 + 1–3 位数字结尾（`甄嬛传 01.mp4`、`甄嬛传.01.mp4`、`甄嬛传 01 1080p.mp4`）或汉字片名 + 年份 + 1–3 位数字（`甄嬛传 2011 01.mp4`）：解析器保留原片名和类型，同时输出 `episodeCandidate` 候选；整理队列在同文件夹内按同前缀分组升格为剧集，但**父文件夹带年份不升级**、**文件带年份（除年份后补零集号如 `甄嬛传 2011 01` 外）不升级**，且须满足「至少 2 个不同号码，并且至少一个号码是补零两位数（`01`、`02`）或至少 3 个不同号码且最小号 ≤ 2」（防止把 `碟中谍 4/5/6`、`流浪地球 1/2`、`雾港 (2025)/雾港 1/2` 误升成剧集）。
    - 季的其他写法：`Season 1`、`S1`、`S01`、`第一季`、`第1季`；`SP`、`OVA`、`特别篇`、`Specials` → 第 0 季。没有季时默认第 1 季。
    - 中文数字：一到九十九、`两`、`零` / `〇`、`百`（上限 9999）。
 4. **年份**：1900 到今年 + 1 的四位数。多个时取**最后一个出现在发布标记前面的**；在最前面的年份如果后面还有一个年份，前一个算片名的一部分（`2001 A Space Odyssey 1968`、`1917 2019`）。
@@ -124,7 +124,7 @@
    - 分段 `CD1`、`CD2`、`Part1`、`pt2`、`Disc1`（记进 `part`，不进片名，也不单独触发 MOVIE）；带空格/点的 `Part N` 只在年份或发布标记之后才算分段（`Harry Potter ... Part 2 2011` 保留 `Part 2`）
 6. **双语片名**：去掉标记后，如果是「汉字段 + 拉丁字母段」（或反过来），拆成 `title`（汉字段）和 `altTitle`（拉丁段）。汉字段可以带数字、罗马数字和中文标点（`流浪地球2`、`赤壁(上)`）。只有拉丁字母时 `title` 就是它。
 7. **文件夹补全**：
-   - 文件名里去掉季集号以后没有片名（`EP05.mkv`、`05.mkv`、`S01E05.mkv`），片名取父文件夹；父文件夹是季文件夹（`Season 1`、`S01`、`第一季`、`第1季`、`Specials`、`SP`）时，季取它，片名取再上一级。父文件夹是「片名 (年份)」时，文件名的纯数字不按集号算（`电影/雾港 (2025)/1.mkv` 不是剧集）。
+   - 文件名里去掉季集号以后没有片名（`EP05.mkv`、`05.mkv`、`S01E05.mkv`），片名取父文件夹；父文件夹是季文件夹（`Season 1`、`S01`、`第一季`、`第1季`、`Specials`、`SP`）时，季取它，片名取再上一级。父文件夹是「片名 (年份)」时，文件名的纯数字不按集号算，且片名和年份退回父文件夹（`电影/雾港 (2025)/1.mkv` → MOVIE，`雾港`，2025）。
    - 文件名是通用名（`movie`、`video`、`film`、`main`、`正片`，或者 16 位以上的十六进制串），或者只有分段号且父文件夹是「片名 (年份)」（`电影/让子弹飞 (2010)/CD1.avi`），片名和年份取父文件夹（`雾港 (2025)`）。
    - 文件名有片名但没有年份，父文件夹是「同一个片名 + 年份」，年份取文件夹的。
 8. **跳过**：文件夹 `extras`、`featurettes`、`behind the scenes`、`deleted scenes`、`trailers`、`sample`、`.actors`、`@eaDir`、`#recycle`、`.@__thumb`、`$RECYCLE.BIN` 以及点开头的文件夹整个不看；文件名含 `-trailer`、`-sample`、`sample.` 的跳过。
@@ -169,8 +169,8 @@
 | 29 | `Lecture 07 - Fourier.mp4` | UNKNOWN，像片名（之后搜不到才进其他视频；搜索那一步不在解析器里测） |
 | 30 | `Extras/Behind the Scenes.mkv`、`movie-trailer.mkv`、`sample.mkv` | 跳过 |
 | 31 | `繁花-01.mp4` | EPISODE，`繁花`，S1E1 |
-| 32 | `甄嬛传 01.mp4`、`甄嬛传.01.mp4` | UNKNOWN，`甄嬛传 01`，episodeCandidate 1（P2 同文件夹 ≥2 个同前缀文件升格为剧集） |
-| 33 | `电影/雾港 (2025)/1.mkv` | 不是剧集（父文件夹带年份，纯数字不按集号算） |
+| 32 | `甄嬛传 01.mp4`、`甄嬛传.01.mp4`、`甄嬛传 01 1080p.mp4`、`甄嬛传 2011 01.mp4` | 输出 `episodeCandidate=1`（P2 同文件夹满足补零或 ≥3 且最小号 ≤2 时升格剧集；不误升 `碟中谍 4/5/6`、`流浪地球 1/2`） |
+| 33 | `电影/雾港 (2025)/1.mkv` | MOVIE，`雾港`，2025（父文件夹带年份，纯数字不按集号算并退回文件夹名） |
 | 34 | `Spider-Man (2002).mkv`、`WALL-E (2008).mkv`、`X-Men [1080p].mkv` | MOVIE，保留连字符片名 |
 | 35 | `[漫长的季节][05][1080P][GB_MP4].mp4`、`[桜都字幕组][Kimetsu no Yaiba][鬼灭之刃][01].mkv` | EPISODE，`漫长的季节` S1E5；`鬼灭之刃`（alt `Kimetsu no Yaiba`）S1E1 |
 | 36 | `[字幕组][重案六组][05].mkv`、`[Sub][Strawberry Panic][05].mkv` | EPISODE，`重案六组` S1E5；`Strawberry Panic` S1E5 |
@@ -183,7 +183,7 @@
 ## 片子旁边的资料（`NfoProvider`）
 
 - **找哪些文件**（同一个文件夹，名字比较时忽略大小写）：
-  - 电影：`<视频名>.nfo`，没有时 `movie.nfo`（只在这个文件夹里只有一个正片时用）；海报 `<视频名>-poster`、`poster`、`folder`、`cover`、`<视频名>`；背景 `<视频名>-fanart`、`fanart`、`backdrop`。图片认 `.jpg` `.jpeg` `.png` `.webp`。
+  - 电影：`<视频名>.nfo`，没有时 `movie.nfo`（只在这个文件夹里只有一个正片，或全为同一部电影的多版本/分段如 `CD1`/`CD2` 时用）；海报 `<视频名>-poster`、`poster`、`folder`、`cover`、`<视频名>`；背景 `<视频名>-fanart`、`fanart`、`backdrop`。图片认 `.jpg` `.jpeg` `.png` `.webp`。
   - 剧：剧文件夹的 `tvshow.nfo`、`poster`、`fanart`；季海报 `season01-poster`（在剧文件夹）或季文件夹里的 `poster` / `folder`；`season-specials-poster` 是第 0 季；每集 `<视频名>.nfo`（`<episodedetails>`）、`<视频名>-thumb`。
 - **解析**：XML，用 `XmlPullParser` 或 jsoup 的 XML 模式；**关掉 DTD 和外部实体**；单个文件上限 1 MB，超了跳过。编码：先 UTF-8（去 BOM），解码出错再试 GB18030。字段：`title`、`originaltitle`、`year`、`premiered` / `aired`、`plot` / `outline`、`runtime`、`rating` 或 `ratings/rating[@name=themoviedb]/value`、`uniqueid[@type=tmdb|imdb|tvdb]`、旧写法 `tmdbid` / `imdbid` / `id`、`genre`、`actor/name|role|order`、`director`、`season`、`episode`。只有一行网址的 `.nfo`（`https://www.themoviedb.org/movie/12345`、`imdb.com/title/tt…`）从网址取编号。
 - **不下载 `.nfo` 里的远程图片地址**（`<thumb>` 里的 URL）：图片只用片子旁边的文件，或者按编号向 TMDB 要。

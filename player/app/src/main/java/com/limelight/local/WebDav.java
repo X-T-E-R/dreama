@@ -16,15 +16,18 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.text.ParseException;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Date;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
-import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
 import javax.jmdns.JmDNS;
@@ -346,7 +349,7 @@ public final class WebDav {
                 throw new WebDavException(WebDavException.Reason.HTTP_ERROR, r.code(), "HTTP " + r.code(), null);
             }
             if (r.body() == null) {
-                return Collections.emptyList();
+                throw new WebDavException(WebDavException.Reason.PARSE_ERROR, r.code(), "Empty PROPFIND response body", null);
             }
             List<Item> items = parse(r.body().byteStream(), path, includeSidecars);
             Collections.sort(items);
@@ -365,12 +368,17 @@ public final class WebDav {
         String href = null, name = null, etag = null, field = null;
         StringBuilder textBuf = new StringBuilder();
         boolean dir = false;
+        boolean sawMultistatusStart = false;
+        boolean sawMultistatusEnd = false;
         long size = -1;
         long modifiedAt = 0L;
         String selfDecoded = decode(self).replaceAll("/+$", "");
         for (int ev = x.getEventType(); ev != XmlPullParser.END_DOCUMENT; ev = x.next()) {
             if (ev == XmlPullParser.START_TAG && "DAV:".equals(x.getNamespace())) {
                 switch (x.getName()) {
+                    case "multistatus":
+                        sawMultistatusStart = true;
+                        break;
                     case "response":
                         href = null; name = null; etag = null; dir = false; size = -1; modifiedAt = 0L;
                         break;
@@ -389,6 +397,9 @@ public final class WebDav {
             } else if (ev == XmlPullParser.TEXT && field != null) {
                 textBuf.append(x.getText());
             } else if (ev == XmlPullParser.END_TAG) {
+                if ("multistatus".equals(x.getName()) && "DAV:".equals(x.getNamespace())) {
+                    sawMultistatusEnd = true;
+                }
                 if (field != null && field.equals(x.getName()) && "DAV:".equals(x.getNamespace())) {
                     String t = textBuf.toString().trim();
                     if (!t.isEmpty()) {
@@ -430,34 +441,70 @@ public final class WebDav {
                 }
             }
         }
+        if (!sawMultistatusStart || !sawMultistatusEnd) {
+            throw new WebDavException(
+                    WebDavException.Reason.PARSE_ERROR,
+                    0,
+                    "Incomplete PROPFIND response (missing DAV:multistatus)",
+                    null);
+        }
         return out;
     }
 
-    private static final String[] HTTP_DATE_PATTERNS = {
-            "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "EEE, dd-MMM-yy HH:mm:ss zzz",
-            "EEE MMM d HH:mm:ss yyyy",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
-    };
+    // Thread-safe reusable formatters for WebDAV getlastmodified HTTP & ISO-8601 dates
+    private static final DateTimeFormatter RFC_1123_FMT = DateTimeFormatter.RFC_1123_DATE_TIME;
+    private static final DateTimeFormatter RFC_850_FMT = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("EEEE, dd-MMM-yy HH:mm:ss zzz")
+            .toFormatter(Locale.US);
+    private static final DateTimeFormatter RFC_850_SHORT_FMT = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("EEE, dd-MMM-yy HH:mm:ss zzz")
+            .toFormatter(Locale.US);
+    private static final DateTimeFormatter ASCTIME_FMT = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("EEE MMM ")
+            .padNext(2)
+            .appendPattern("d HH:mm:ss yyyy")
+            .toFormatter(Locale.US);
+    private static final DateTimeFormatter ASCTIME_COMPACT_FMT = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("EEE MMM d HH:mm:ss yyyy")
+            .toFormatter(Locale.US);
+    private static final DateTimeFormatter ISO_OFFSET_FMT = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
 
     public static long parseHttpDate(String raw) {
         if (raw == null || raw.isEmpty()) {
             return 0L;
         }
         String trimmed = raw.trim();
-        for (String pattern : HTTP_DATE_PATTERNS) {
-            try {
-                SimpleDateFormat fmt = new SimpleDateFormat(pattern, Locale.US);
-                fmt.setTimeZone(TimeZone.getTimeZone("GMT"));
-                fmt.setLenient(false);
-                Date d = fmt.parse(trimmed);
-                if (d != null) {
-                    return d.getTime();
-                }
-            } catch (ParseException | IllegalArgumentException ignored) {
-            }
+        try {
+            return ZonedDateTime.parse(trimmed, RFC_1123_FMT).toInstant().toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return Instant.parse(trimmed).toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return ZonedDateTime.parse(trimmed, ISO_OFFSET_FMT).toInstant().toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return ZonedDateTime.parse(trimmed, RFC_850_SHORT_FMT).toInstant().toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return ZonedDateTime.parse(trimmed, RFC_850_FMT).toInstant().toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return LocalDateTime.parse(trimmed, ASCTIME_COMPACT_FMT).toInstant(ZoneOffset.UTC).toEpochMilli();
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return LocalDateTime.parse(trimmed, ASCTIME_FMT).toInstant(ZoneOffset.UTC).toEpochMilli();
+        } catch (DateTimeParseException ignored) {
         }
         return 0L;
     }

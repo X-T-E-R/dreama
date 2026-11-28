@@ -260,6 +260,7 @@ public class LocalPlayerXR extends Activity
         // The cast receiver stays up while a film plays, for a phone to cast to
         CastReceiver.hold(this);
         held = true;
+        LibraryScanner.acquirePlaybackHold(this);
 
         globalPaletteStore = PaletteStore.defaultGlobalStore(this);
         videoPaletteStore = PaletteStore.defaultVideoStore(this);
@@ -3033,17 +3034,10 @@ public class LocalPlayerXR extends Activity
     @Override
     protected void onResume() {
         super.onResume();
-        LibraryScanner.setPlaybackActive(true);
         if (awaitingAllFilesSettingsReturn) {
             awaitingAllFilesSettingsReturn = false;
             reprobeLocalSidecarsIfAllFilesGranted();
         }
-    }
-
-    @Override
-    protected void onPause() {
-        LibraryScanner.setPlaybackActive(false);
-        super.onPause();
     }
 
     /**
@@ -3099,6 +3093,7 @@ public class LocalPlayerXR extends Activity
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        LibraryScanner.releasePlaybackHold(this);
         XrRenderer r;
         boolean gate;
         synchronized (life) {

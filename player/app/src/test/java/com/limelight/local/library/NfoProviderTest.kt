@@ -82,9 +82,42 @@ class NfoProviderTest {
             videoCountInFolder = 2,
             allowFolderArt = false,
         )
-        assertNull("movie.nfo must not apply when folder has multiple videos", multiNoExact.nfo)
+        assertNull("movie.nfo must not apply when folder has multiple distinct movies", multiNoExact.nfo)
         assertNull(multiNoExact.poster)
         assertNull(multiNoExact.backdrop)
+
+        // Multi-part / multi-version of the SAME movie (allowFolderArt=true) DOES use movie.nfo & folder art
+        val sameMovieMultiPart = SidecarMatcher.findMovieSidecars(
+            videoFileName = "CD1.avi",
+            siblings = siblings,
+            videoCountInFolder = 2,
+            allowFolderArt = true,
+        )
+        assertEquals("/m/movie.nfo", sameMovieMultiPart.nfo?.path)
+        assertEquals("/m/POSTER.PNG", sameMovieMultiPart.poster?.path)
+        assertEquals("/m/backdrop.webp", sameMovieMultiPart.backdrop?.path)
+    }
+
+    @Test
+    fun webDavParseHttpDateSupportsAllFormatsThreadSafely() {
+        val rfc1123 = com.limelight.local.WebDav.parseHttpDate("Mon, 20 Jan 2025 12:00:00 GMT")
+        assertTrue(rfc1123 > 0L)
+        assertEquals(rfc1123, com.limelight.local.WebDav.parseHttpDate("2025-01-20T12:00:00Z"))
+        assertEquals(rfc1123, com.limelight.local.WebDav.parseHttpDate("2025-01-20T12:00:00+00:00"))
+        assertEquals(rfc1123, com.limelight.local.WebDav.parseHttpDate("Mon Jan 20 12:00:00 2025"))
+        assertTrue(com.limelight.local.WebDav.parseHttpDate("Monday, 20-Jan-25 12:00:00 GMT") > 0L)
+        assertEquals(0L, com.limelight.local.WebDav.parseHttpDate("not-a-date"))
+        assertEquals(0L, com.limelight.local.WebDav.parseHttpDate(null))
+
+        // Verify thread-safe concurrent parsing across threads
+        val threads = (1..8).map {
+            Thread {
+                repeat(200) {
+                    assertEquals(rfc1123, com.limelight.local.WebDav.parseHttpDate("Mon, 20 Jan 2025 12:00:00 GMT"))
+                }
+            }.apply { start() }
+        }
+        threads.forEach { it.join() }
     }
 
     @Test

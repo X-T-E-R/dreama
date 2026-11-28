@@ -29,13 +29,17 @@ data class ParsedName(
     /** True when the file or an ancestor folder matches skip rules (Extras, Sample, Trailer, hidden). */
     val skipped: Boolean = false,
     /**
-     * Candidate episode number for CJK title + space/dot + 1-3 trailing digits (e.g. `甄嬛传 01.mp4`).
-     * The scanner promotes files sharing [episodeCandidateTitle] to [GuessKind.EPISODE] when
-     * at least 2 siblings share the same prefix in the same folder.
+     * Candidate episode number for CJK title + space/dot + 1-3 trailing digits (e.g. `甄嬛传 01.mp4`,
+     * `甄嬛传 01 1080p.mp4`, `甄嬛传 2011 01.mp4`). The scanner promotes siblings sharing
+     * [episodeCandidateTitle] to [GuessKind.EPISODE] when sibling promotion criteria match.
      */
     val episodeCandidate: Int? = null,
     /** Prefix title paired with [episodeCandidate] (e.g. `"甄嬛传"`). */
     val episodeCandidateTitle: String? = null,
+    /** True when the raw candidate digit token was zero-padded (e.g. `01`, `02`, `001`). */
+    val episodeCandidateZeroPadded: Boolean = false,
+    /** True when [episodeCandidate] appeared immediately after a 4-digit year (e.g. `甄嬛传 2011 01.mp4`). */
+    val episodeCandidateAfterYear: Boolean = false,
 )
 
 /**
@@ -226,6 +230,7 @@ object FileNameParser {
     )
 
     private val YEAR_4_RE = Regex("""(?<![0-9])((?:19|20)\d{2})(?![0-9pPiIkK])""")
+    private val PURE_DIGITS_1_3_RE = Regex("""^(\d{1,3})$""")
     private val PURE_DIGITS_1_4_RE = Regex("""^(\d{1,4})$""")
     private val PRESERVE_PAREN_PART_RE = Regex("""^(?:上|下|中|前篇|后篇|前編|後編)$""")
     private val BOOK_TITLE_MARKS_RE = Regex("""[《》]""")
@@ -603,8 +608,9 @@ object FileNameParser {
                 titleLower in GENERIC_MOVIE_NAMES ||
                 HEX_16_PLUS_RE.matches(stemLower)
             val isPartOnlyInMovieFolder = title.isBlank() && tech.part != null && parent1HasTitleAndYear
+            val isBareDigitInMovieFolder = bareDigitsMatch != null && brackets.isEmpty() && parent1HasTitleAndYear
 
-            if ((isGenericName || isPartOnlyInMovieFolder) && parent1Parsed != null) {
+            if ((isGenericName || isPartOnlyInMovieFolder || isBareDigitInMovieFolder) && parent1Parsed != null) {
                 if (parent1Parsed.first.isNotBlank()) {
                     title = parent1Parsed.first
                     altTitle = parent1Parsed.second
@@ -631,15 +637,42 @@ object FileNameParser {
         val finalEpisodeEnd = if (finalKind == GuessKind.EPISODE) ep.episodeEnd else null
 
         // Rule 3b: CJK title + space/dot + 1-3 trailing digits -> episodeCandidate (for P2 sibling promotion)
+        // Also catches `甄嬛传 2011 01.mp4` where a bare 1-3 digit episode token sits right after the 4-digit year.
         var epCandidate: Int? = null
         var epCandidateTitle: String? = null
+        var epCandidateZeroPadded = false
+        var epCandidateAfterYear = false
         if (finalKind != GuessKind.EPISODE && title.isNotBlank()) {
             CJK_SPACE_EP_CANDIDATE_RE.matchEntire(title)?.let { m ->
                 val prefix = m.groupValues[1].trim()
-                val num = m.groupValues[2].toIntOrNull()
+                val rawNum = m.groupValues[2]
+                val num = rawNum.toIntOrNull()
                 if (prefix.isNotEmpty() && num != null && num !in RESOLUTION_NUMBERS) {
                     epCandidate = num
                     epCandidateTitle = prefix
+                    epCandidateZeroPadded = rawNum.length >= 2 && rawNum[0] == '0'
+                }
+            }
+            if (epCandidate == null &&
+                resolvedYear != null &&
+                yearCutIdx < outsideText.length &&
+                TitleNormalizer.containsCjk(title)
+            ) {
+                val afterStart = minOf(yearCutIdx + 4, outsideText.length)
+                val afterEnd = minOf(outsideText.length, tech.firstReleaseTagIdx)
+                if (afterStart < afterEnd) {
+                    val afterYear = outsideText.substring(afterStart, afterEnd)
+                        .trim { it.isWhitespace() || it == '-' || it == '.' || it == '_' }
+                    PURE_DIGITS_1_3_RE.matchEntire(afterYear)?.let { m ->
+                        val rawNum = m.groupValues[1]
+                        val num = rawNum.toIntOrNull()
+                        if (num != null && num !in RESOLUTION_NUMBERS) {
+                            epCandidate = num
+                            epCandidateTitle = title
+                            epCandidateZeroPadded = rawNum.length >= 2 && rawNum[0] == '0'
+                            epCandidateAfterYear = true
+                        }
+                    }
                 }
             }
         }
@@ -663,6 +696,8 @@ object FileNameParser {
             skipped = false,
             episodeCandidate = epCandidate,
             episodeCandidateTitle = epCandidateTitle,
+            episodeCandidateZeroPadded = epCandidateZeroPadded,
+            episodeCandidateAfterYear = epCandidateAfterYear,
         )
     }
 
@@ -1505,6 +1540,16 @@ object FileNameParser {
         FOLDER_SEASON_CN_RE.matchEntire(norm)?.let { return parseChineseOrArabicInt(it.groupValues[1]) }
         if (FOLDER_SPECIAL_RE.matches(norm)) return 0
         return null
+    }
+
+    /**
+     * Returns true when a folder name carries a 4-digit release year (e.g. `雾港 (2025)` or
+     * `G_yearfolder (2025)`), used by [LibraryScanner] to suppress sibling-file episode promotion
+     * inside movie-year folders.
+     */
+    internal fun folderHasYear(folderName: String, currentYear: Int = defaultCurrentYear()): Boolean {
+        if (folderName.isBlank()) return false
+        return parseFolderName(folderName, currentYear + 1).third != null
     }
 
     private fun parseFolderName(folderName: String, maxYear: Int): Triple<String, String?, Int?> {

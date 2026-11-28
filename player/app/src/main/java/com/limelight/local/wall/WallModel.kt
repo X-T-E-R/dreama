@@ -250,16 +250,17 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Triggers background incremental scans when the wall comes to foreground for sources whose
-     * last successful scan is older than 6 hours (no UI changes in P2).
+     * last successful scan is older than 6 hours (no UI changes in P2). Uses lazy driver creation
+     * so no OkHttpClient / LibrarySession is allocated when within the 6-hour cooldown.
      */
     fun triggerStaleLibraryScans() {
         val app = getApplication<Application>()
         val scanner = LibraryScanner.get(app)
         if (LocalVideoSource.hasPermission(app)) {
-            scanner.scanIfStale(MediaStoreLocalLibraryDriver(app))
+            scanner.scanIfStale(LocalVideoSource.ID) { MediaStoreLocalLibraryDriver(app) }
         }
         WebDav.load(app)?.let { server ->
-            scanner.scanIfStale(WebDavLibraryDriver(server))
+            scanner.scanIfStale(WebDavSource.ID) { WebDavLibraryDriver(server) }
         }
     }
 

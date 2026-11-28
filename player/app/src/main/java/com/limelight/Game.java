@@ -134,6 +134,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private boolean displayedFailureDialog = false;
     private boolean connecting = false;
     private boolean connected = false;
+    private final Object libraryPlaybackToken = new Object();
     private boolean autoEnterPip = false;
     private boolean surfaceCreated = false;
     private boolean attemptedConnection = false;
@@ -1330,17 +1331,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Destroy the capture provider
         inputCaptureProvider.destroy();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        LibraryScanner.setPlaybackActive(true);
+        LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
     }
 
     @Override
     protected void onPause() {
-        LibraryScanner.setPlaybackActive(false);
         if (isFinishing()) {
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
@@ -2534,6 +2529,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
             // Update GameManager state to indicate we're no longer in game
             UiHelper.notifyStreamEnded(this);
+            LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
 
             // Stop may take a few hundred ms to do some network I/O to tell
             // the server we're going away and clean up. Let it run in a separate
@@ -2690,6 +2686,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
             // Update GameManager state to indicate we're "loading" while connecting
             UiHelper.notifyStreamConnecting(Game.this);
+            LibraryScanner.acquirePlaybackHold(libraryPlaybackToken);
 
             decoderRenderer.setRenderTarget(holder);
             audioRenderer = new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx,

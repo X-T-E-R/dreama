@@ -311,6 +311,15 @@ interface LibraryFileDao {
     @Query("SELECT COUNT(*) FROM library_files WHERE sourceId = :sourceId")
     suspend fun countBySource(sourceId: String): Int
 
+    @Query("SELECT COUNT(*) FROM library_files WHERE sourceId = :sourceId AND missingSince IS NULL")
+    suspend fun countActiveBySource(sourceId: String): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM library_files " +
+            "WHERE sourceId = :sourceId AND folderPath = :folderPath AND missingSince IS NULL",
+    )
+    suspend fun countActiveByFolder(sourceId: String, folderPath: String): Int
+
     @Query(
         "SELECT * FROM library_files WHERE matchState = :matchState AND missingSince IS NULL " +
             "ORDER BY firstSeenAt ASC",

@@ -111,7 +111,8 @@ object SidecarMatcher {
 
     /**
      * Locates movie sidecars in a folder:
-     * - `.nfo`: `<stem>.nfo`; falls back to `movie.nfo` ONLY when [videoCountInFolder] == 1.
+     * - `.nfo`: `<stem>.nfo`; falls back to `movie.nfo` when [allowFolderArt] is true (single video
+     *   in folder, or multiple versions / CD1+CD2 of the same movie).
      * - poster: `<stem>-poster`, (folder-level `poster`, `folder`, `cover` when [allowFolderArt]), `<stem>`.
      * - backdrop: `<stem>-fanart`, (folder-level `fanart`, `backdrop` when [allowFolderArt]).
      */
@@ -124,7 +125,7 @@ object SidecarMatcher {
         if (siblings.isEmpty()) return MovieSidecars()
         val stem = stemOf(videoFileName)
         val nfo = findExact(siblings, "$stem.nfo")
-            ?: if (videoCountInFolder == 1) findExact(siblings, "movie.nfo") else null
+            ?: if (allowFolderArt) findExact(siblings, "movie.nfo") else null
 
         val posterCandidates = buildList {
             if (stem.isNotEmpty()) add("$stem-poster")

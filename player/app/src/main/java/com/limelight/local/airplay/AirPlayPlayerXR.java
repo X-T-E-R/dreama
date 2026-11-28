@@ -65,6 +65,7 @@ public class AirPlayPlayerXR extends Activity
             return;
         }
         session = now.getSession();
+        LibraryScanner.acquirePlaybackHold(this);
         AirPlayState.addListener(this);
         new Thread(this::startSession, "airplay-start").start();
     }
@@ -161,6 +162,7 @@ public class AirPlayPlayerXR extends Activity
     public void onStatus(AirPlayState.Status status) {
         if (status.getPhase() != AirPlayState.Phase.MIRRORING) {
             ended = true;
+            LibraryScanner.releasePlaybackHold(this);
             main.post(this::finish);
         } else if (!ended) {
             // Another device took over within the grace: same screen
@@ -204,18 +206,6 @@ public class AirPlayPlayerXR extends Activity
     // ---- lifecycle ----
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        LibraryScanner.setPlaybackActive(true);
-    }
-
-    @Override
-    protected void onPause() {
-        LibraryScanner.setPlaybackActive(false);
-        super.onPause();
-    }
-
-    @Override
     protected void onStop() {
         super.onStop();
         XrRenderer r;
@@ -232,6 +222,7 @@ public class AirPlayPlayerXR extends Activity
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        LibraryScanner.releasePlaybackHold(this);
         AirPlayState.removeListener(this);
         XrRenderer r;
         MirrorVideo v;

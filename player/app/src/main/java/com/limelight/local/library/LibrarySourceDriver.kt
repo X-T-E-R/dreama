@@ -12,8 +12,6 @@ import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.media.WebDavSource
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -45,6 +43,8 @@ data class FolderListing(
     val subfolders: List<DiscoveredFolder>,
     val videos: List<DiscoveredVideo>,
     val sidecars: List<SidecarEntry>,
+    /** True when the driver truncated results due to the per-source video cap (skips missing detection). */
+    val truncatedByCap: Boolean = false,
 )
 
 /**
@@ -98,7 +98,7 @@ class WebDavLibraryDriver(
     override fun rootFolder(): DiscoveredFolder =
         DiscoveredFolder(folderPath = "/", transportPath = "/", name = "", depth = 0)
 
-    override suspend fun listFolder(folder: DiscoveredFolder): FolderListing = withContext(Dispatchers.IO) {
+    override suspend fun listFolder(folder: DiscoveredFolder): FolderListing {
         val rawItems = session.listForLibrary(server, folder.transportPath)
         val subfolders = ArrayList<DiscoveredFolder>()
         val videos = ArrayList<DiscoveredVideo>()
@@ -136,7 +136,7 @@ class WebDavLibraryDriver(
                 }
             }
         }
-        FolderListing(
+        return FolderListing(
             folderPath = folder.folderPath,
             subfolders = subfolders,
             videos = videos,
@@ -144,8 +144,8 @@ class WebDavLibraryDriver(
         )
     }
 
-    override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray? = withContext(Dispatchers.IO) {
-        try {
+    override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray? {
+        return try {
             session.readBytes(server, path, maxBytes)
         } catch (ce: CancellationException) {
             throw ce
@@ -193,7 +193,7 @@ class LocalDirectoryLibraryDriver(
         depth = 0,
     )
 
-    override suspend fun listFolder(folder: DiscoveredFolder): FolderListing = withContext(Dispatchers.IO) {
+    override suspend fun listFolder(folder: DiscoveredFolder): FolderListing {
         val dir = File(folder.transportPath)
         if (!dir.isDirectory || !dir.canRead()) {
             throw IOException("Directory unreadable: ${folder.folderPath}")
@@ -239,7 +239,7 @@ class LocalDirectoryLibraryDriver(
                 }
             }
         }
-        FolderListing(
+        return FolderListing(
             folderPath = folder.folderPath,
             subfolders = subfolders,
             videos = videos,
@@ -247,14 +247,14 @@ class LocalDirectoryLibraryDriver(
         )
     }
 
-    override suspend fun listSidecarsInFolder(folderPath: String): List<SidecarEntry>? = withContext(Dispatchers.IO) {
-        if (!hasAllFilesAccess()) return@withContext emptyList()
-        readLocalSidecarsInDir(File(folderPath))
+    override suspend fun listSidecarsInFolder(folderPath: String): List<SidecarEntry>? {
+        if (!hasAllFilesAccess()) return emptyList()
+        return readLocalSidecarsInDir(File(folderPath))
     }
 
-    override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray? = withContext(Dispatchers.IO) {
-        if (!hasAllFilesAccess()) return@withContext null
-        readLocalFileBounded(File(path), maxBytes)
+    override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray? {
+        if (!hasAllFilesAccess()) return null
+        return readLocalFileBounded(File(path), maxBytes)
     }
 }
 
@@ -268,6 +268,7 @@ class MediaStoreLocalLibraryDriver(
     context: Context,
     private val hasAllFilesAccess: () -> Boolean = { defaultHasAllFilesAccess(context) },
     private val maxDepth: Int = LibraryScanner.MAX_FOLDER_DEPTH,
+    private val maxVideosPerSource: Int = LibraryScanner.MAX_VIDEOS_PER_SOURCE,
 ) : LibrarySourceDriver {
 
     private val app = context.applicationContext
@@ -280,12 +281,12 @@ class MediaStoreLocalLibraryDriver(
     override fun rootFolder(): DiscoveredFolder =
         DiscoveredFolder(folderPath = ROOT_SENTINEL, transportPath = ROOT_SENTINEL, name = "", depth = 0)
 
-    override suspend fun listFolder(folder: DiscoveredFolder): FolderListing = withContext(Dispatchers.IO) {
+    override suspend fun listFolder(folder: DiscoveredFolder): FolderListing {
         if (folder.folderPath == ROOT_SENTINEL) {
             if (!LocalVideoSource.hasPermission(app)) {
                 throw SourceNeedsSetupException("Missing local video permission")
             }
-            val grouped = queryMediaStoreVideosGroupedByFolder()
+            val (grouped, truncated) = queryMediaStoreVideosGroupedByFolder()
             snapshotByFolder = grouped
             val subfolders = grouped.keys.sorted().map { dirPath ->
                 val baseName = dirPath.trimEnd('/').substringAfterLast('/')
@@ -296,11 +297,12 @@ class MediaStoreLocalLibraryDriver(
                     depth = 1,
                 )
             }
-            return@withContext FolderListing(
+            return FolderListing(
                 folderPath = ROOT_SENTINEL,
                 subfolders = subfolders,
                 videos = emptyList(),
                 sidecars = emptyList(),
+                truncatedByCap = truncated,
             )
         }
 
@@ -310,7 +312,7 @@ class MediaStoreLocalLibraryDriver(
         } else {
             emptyList()
         }
-        FolderListing(
+        return FolderListing(
             folderPath = folder.folderPath,
             subfolders = emptyList(),
             videos = videos,
@@ -318,17 +320,17 @@ class MediaStoreLocalLibraryDriver(
         )
     }
 
-    override suspend fun listSidecarsInFolder(folderPath: String): List<SidecarEntry>? = withContext(Dispatchers.IO) {
-        if (!hasAllFilesAccess()) return@withContext emptyList()
-        readLocalSidecarsInDir(File(folderPath))
+    override suspend fun listSidecarsInFolder(folderPath: String): List<SidecarEntry>? {
+        if (!hasAllFilesAccess()) return emptyList()
+        return readLocalSidecarsInDir(File(folderPath))
     }
 
-    override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray? = withContext(Dispatchers.IO) {
-        if (!hasAllFilesAccess()) return@withContext null
-        readLocalFileBounded(File(path), maxBytes)
+    override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray? {
+        if (!hasAllFilesAccess()) return null
+        return readLocalFileBounded(File(path), maxBytes)
     }
 
-    private fun queryMediaStoreVideosGroupedByFolder(): Map<String, List<DiscoveredVideo>> {
+    private fun queryMediaStoreVideosGroupedByFolder(): Pair<Map<String, List<DiscoveredVideo>>, Boolean> {
         val cols = buildList {
             add(MediaStore.Video.Media._ID)
             add(MediaStore.Video.Media.DISPLAY_NAME)
@@ -348,6 +350,7 @@ class MediaStoreLocalLibraryDriver(
         }.getOrDefault("/storage/emulated/0")
 
         val grouped = LinkedHashMap<String, MutableList<DiscoveredVideo>>()
+        var truncated = false
         app.contentResolver.query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
             cols,
@@ -366,7 +369,7 @@ class MediaStoreLocalLibraryDriver(
             val relIdx = if (Build.VERSION.SDK_INT >= 29) c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
 
             var discovered = 0
-            while (c.moveToNext() && discovered < LibraryScanner.MAX_VIDEOS_PER_SOURCE) {
+            while (c.moveToNext()) {
                 val id = if (idIdx >= 0) c.getLong(idIdx) else continue
                 val name = if (nameIdx >= 0) c.getString(nameIdx) else null
                 if (name.isNullOrBlank()) continue
@@ -381,6 +384,10 @@ class MediaStoreLocalLibraryDriver(
                 }
                 if (FileNameParser.shouldSkip(name, folderPath)) {
                     continue
+                }
+                if (discovered >= maxVideosPerSource) {
+                    truncated = true
+                    break
                 }
 
                 val sizeBytes = if (sizeIdx >= 0) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
@@ -404,7 +411,7 @@ class MediaStoreLocalLibraryDriver(
                 discovered++
             }
         }
-        return grouped
+        return grouped to truncated
     }
 
     private fun resolveFolderPath(

@@ -513,6 +513,7 @@ class FileNameParserTest {
         assertNull(zhenHuanSpace.episode)
         assertEquals(1, zhenHuanSpace.episodeCandidate)
         assertEquals("甄嬛传", zhenHuanSpace.episodeCandidateTitle)
+        assertTrue(zhenHuanSpace.episodeCandidateZeroPadded)
 
         val zhenHuanDot = FileNameParser.parsePath("甄嬛传.01.mp4", currentYear = 2026)
         assertEquals(GuessKind.UNKNOWN, zhenHuanDot.kind)
@@ -520,11 +521,37 @@ class FileNameParserTest {
         assertNull(zhenHuanDot.episode)
         assertEquals(1, zhenHuanDot.episodeCandidate)
         assertEquals("甄嬛传", zhenHuanDot.episodeCandidateTitle)
+        assertTrue(zhenHuanDot.episodeCandidateZeroPadded)
+
+        // P2 review S6 & small #2: MOVIE with candidate (`甄嬛传 01 1080p.mp4`), post-year candidate (`甄嬛传 2011 01.mp4`),
+        // non-zero-padded franchise (`碟中谍 4.mkv`), and `雾港 (2025)/1.mkv` falling back to folder title/year
+        val zhenHuan1080p = FileNameParser.parsePath("甄嬛传 01 1080p.mp4", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, zhenHuan1080p.kind)
+        assertEquals("甄嬛传 01", zhenHuan1080p.title)
+        assertEquals(1080, zhenHuan1080p.height)
+        assertEquals(1, zhenHuan1080p.episodeCandidate)
+        assertEquals("甄嬛传", zhenHuan1080p.episodeCandidateTitle)
+        assertTrue(zhenHuan1080p.episodeCandidateZeroPadded)
+
+        val zhenHuanYearEp = FileNameParser.parsePath("甄嬛传 2011 01.mp4", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, zhenHuanYearEp.kind)
+        assertEquals("甄嬛传", zhenHuanYearEp.title)
+        assertEquals(2011, zhenHuanYearEp.year)
+        assertEquals(1, zhenHuanYearEp.episodeCandidate)
+        assertEquals("甄嬛传", zhenHuanYearEp.episodeCandidateTitle)
+        assertTrue(zhenHuanYearEp.episodeCandidateZeroPadded)
+        assertTrue(zhenHuanYearEp.episodeCandidateAfterYear)
+
+        val mi4 = FileNameParser.parsePath("碟中谍 4.mkv", currentYear = 2026)
+        assertEquals(GuessKind.UNKNOWN, mi4.kind)
+        assertEquals(4, mi4.episodeCandidate)
+        assertFalse(mi4.episodeCandidateZeroPadded)
 
         val movieFolderDigit = FileNameParser.parsePath("电影/雾港 (2025)/1.mkv", currentYear = 2026)
-        assertEquals(GuessKind.UNKNOWN, movieFolderDigit.kind)
+        assertEquals(GuessKind.MOVIE, movieFolderDigit.kind)
+        assertEquals("雾港", movieFolderDigit.title)
+        assertEquals(2025, movieFolderDigit.year)
         assertNull(movieFolderDigit.episode)
-        assertFalse(movieFolderDigit.looksLikeTitle)
 
         // Review #4: First-bracket drop & noise tokens & CJK-preferred title + Latin altTitle
         val longSeasonGb = FileNameParser.parsePath("[漫长的季节][05][1080P][GB_MP4].mp4", currentYear = 2026)
@@ -707,6 +734,10 @@ class FileNameParserTest {
             "a.".repeat(250) + "com.mkv",
             "a/".repeat(200) + "EP01.mkv",
             "【".repeat(200) + "】".repeat(200) + ".mp4",
+            "[a]".repeat(170) + ".mkv",
+            "甄".repeat(500) + " 01.mkv",
+            "www.a.com.".repeat(50) + ".mkv",
+            "第一二三四五六七八九十".repeat(40) + "集.mkv",
             "1920x1080x720x480x2160.mkv",
             "2001.2002.2003.2004.2005.2006.mkv",
         )
