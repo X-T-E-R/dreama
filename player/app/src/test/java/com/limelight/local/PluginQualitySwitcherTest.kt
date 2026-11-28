@@ -14,8 +14,10 @@ import java.io.IOException
 
 /**
  * [PluginQualitySwitcher] against a fake host with a manual clock: success, failure
- * before the swap (old stream untouched), failure after the swap (rollback at the same
- * position), latest-choice-wins, waiting for READY / URL refresh, and the memory rule.
+ * before the swap (old stream untouched), failure after the swap (rollback where the
+ * player was when it failed), latest-choice-wins, waiting for READY / URL refresh, the
+ * end of the item, choosing on the error screen, releasing unused streams, and the
+ * per-item memory rule.
  */
 class PluginQualitySwitcherTest {
 
@@ -46,6 +48,8 @@ class PluginQualitySwitcherTest {
         val commits = ArrayList<Prepared>()
         val rollbacks = ArrayList<PendingRollback>()
         val failures = ArrayList<Throwable>()
+        val abandoned = ArrayList<Pair<Prepared, Long>>()
+        val reloads = ArrayList<String>()
         val notices = ArrayList<Pair<String, String?>>()
         val events = ArrayList<String>()
         val timers = ArrayList<Pair<Runnable, Long>>()
@@ -68,6 +72,12 @@ class PluginQualitySwitcherTest {
             commits.add(prepared)
             return commitResult
         }
+        override fun abandon(prepared: Prepared, positionMs: Long) {
+            abandoned.add(prepared to positionMs)
+        }
+        override fun reloadWith(qualityId: String) {
+            reloads.add(qualityId)
+        }
         override fun rollBack(positionMs: Long, callback: PluginQualitySwitcher.RollbackCallback) {
             rollbacks.add(PendingRollback(positionMs, callback))
         }
@@ -83,6 +93,12 @@ class PluginQualitySwitcherTest {
         }
         override fun publishLoading() {
             events.add("loading")
+        }
+        override fun publishUnavailable() {
+            events.add("unavailable")
+        }
+        override fun publishApplying(qualityId: String) {
+            events.add("applying:$qualityId")
         }
         override fun publishOptions(options: List<PaletteQualityOption>, activeId: String?, defaultId: String?) {
             events.add("options:${options.size}:$activeId:$defaultId")
@@ -118,8 +134,8 @@ class PluginQualitySwitcherTest {
         sw = PluginQualitySwitcher(host, PaletteStrings())
     }
 
-    private fun openItem(qualities: List<QualityOption> = reference, selected: String = "1080p") {
-        sw.onLoading(keepDefault = false)
+    private fun openItem(qualities: List<QualityOption> = reference, selected: String = "1080p", item: String = "ep1") {
+        sw.onLoading(item)
         sw.onLoaded(qualities, selected, null)
         host.events.clear()
     }
@@ -148,6 +164,7 @@ class PluginQualitySwitcherTest {
         assertEquals(PluginQualitySwitcher.Phase.FETCHING, sw.phase)
         assertTrue(sw.isBusy)
         assertEquals("正在切换到 720P 流畅…" to null, host.notices.last())
+        assertEquals("applying:720p", host.events.last())
         val p = host.prepares.single()
         assertEquals("720p", p.id)
         assertEquals(60_000L, p.positionMs)
@@ -170,19 +187,30 @@ class PluginQualitySwitcherTest {
         assertEquals("settled:720p:720p:3", host.events.last())
         // Reset still means the plugin's own choice for this item.
         assertEquals("1080p", sw.defaultId)
+        assertTrue(host.abandoned.isEmpty())
     }
 
     @Test
-    fun commitRefusedForAReplacedItemDropsSilently() {
+    fun settleDelayIsLongEnoughToStepPastAnOption() {
+        assertEquals(900L, PluginQualitySwitcher.SETTLE_DELAY_MS)
+    }
+
+    @Test
+    fun commitRefusedForAReplacedItemSettlesTheRowAndReleasesTheStream() {
         openItem()
         startFetch("720p")
-        host.prepares.single().done.onResult(prepared("720p"), null)
+        val p = prepared("720p")
+        host.prepares.single().done.onResult(p, null)
         host.commitResult = false
         host.notices.clear()
+        host.position = 64_000L
         sw.onPlayerReady()
         assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
         assertEquals("1080p", sw.committedId)
         assertTrue(host.notices.isEmpty())
+        assertEquals("settled:720p:1080p:null", host.events.last())
+        assertEquals(p to 64_000L, host.abandoned.single())
+        assertNull(sw.targetId)
     }
 
     // ---------------------------------------------------------------- failure before the swap
@@ -212,14 +240,16 @@ class PluginQualitySwitcherTest {
     fun pluginAnsweringWithThePlayingQualityIsReportedAsNotOffered() {
         openItem()
         startFetch("720p")
-        host.prepares.single().done.onResult(prepared("1080p"), null)
+        val same = prepared("1080p")
+        host.prepares.single().done.onResult(same, null)
         assertTrue(host.swaps.isEmpty())
         assertEquals("没能切换到 720P 流畅，继续播放 1080P 高码率" to "片源没有给出这个清晰度。", host.notices.last())
+        assertSame(same, host.abandoned.single().first)
     }
 
     @Test
     fun failureTextIsGenericWhenThePlayingQualityHasNoLabel() {
-        sw.onLoading(false)
+        sw.onLoading("ep1")
         sw.onLoaded(reference, null, null)
         startFetch("720p")
         host.prepares.single().done.onResult(null, SourceUnavailableException("服务器暂时不可用。"))
@@ -229,18 +259,21 @@ class PluginQualitySwitcherTest {
     // ---------------------------------------------------------------- failure after the swap
 
     @Test
-    fun newStreamFailingBeforeReadyRollsBackAtTheSamePosition() {
+    fun newStreamFailingBeforeReadyRollsBackWhereThePlayerWas() {
         openItem()
         startFetch("720p")
         host.position = 75_000L
-        host.prepares.single().done.onResult(prepared("720p"), null)
+        val failed = prepared("720p")
+        host.prepares.single().done.onResult(failed, null)
         host.position = 75_400L
 
         assertTrue(sw.onPlayerError(IOException("403 on segment")))
         assertEquals(PluginQualitySwitcher.Phase.ROLLING_BACK, sw.phase)
         assertTrue(sw.isBusy)
         val rb = host.rollbacks.single()
-        assertEquals(75_000L, rb.positionMs)
+        assertEquals(75_400L, rb.positionMs)
+        // The stream that failed will never play: the plugin may release it.
+        assertEquals(failed to 75_400L, host.abandoned.single())
         assertTrue(rb.callback.isCurrent())
         assertTrue(host.commits.isEmpty())
         assertEquals("1080p", sw.committedId)
@@ -251,6 +284,28 @@ class PluginQualitySwitcherTest {
         assertEquals("settled:720p:1080p:null", host.events.last())
         assertTrue(host.commits.isEmpty())
         assertFalse(rb.callback.isCurrent())
+    }
+
+    @Test
+    fun aSeekWhileTheNewStreamLoadsCountsWhenItFails() {
+        openItem()
+        startFetch("720p")
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        assertEquals(1, host.swaps.size)
+        host.position = 1_200_000L // the viewer scrubbed ahead while the new stream loaded
+        assertTrue(sw.onPlayerError(IOException("boom")))
+        assertEquals(1_200_000L, host.rollbacks.single().positionMs)
+    }
+
+    @Test
+    fun rollbackFallsBackToTheSwapPositionWhenThePlayerHasNone() {
+        openItem()
+        startFetch("720p")
+        host.position = 42_000L
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        host.position = 0L
+        sw.onPlayerError(IOException("boom"))
+        assertEquals(42_000L, host.rollbacks.single().positionMs)
     }
 
     @Test
@@ -284,10 +339,23 @@ class PluginQualitySwitcherTest {
         host.prepares.single().done.onResult(prepared("720p"), null)
         sw.onPlayerError(IOException("boom"))
         val cb = host.rollbacks.single().callback
-        sw.onLoading(keepDefault = false) // another episode opened
+        sw.onLoading("ep2") // another episode opened
         assertFalse(cb.isCurrent())
         cb.onFailed(IOException("late"))
         assertTrue(host.failures.isEmpty())
+    }
+
+    @Test
+    fun rollbackFailingAfterThePlayerWentAwayOnlySettles() {
+        openItem()
+        startFetch("720p")
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        sw.onPlayerError(IOException("boom"))
+        host.gone = true
+        host.rollbacks.single().callback.onFailed(IOException("no session"))
+        assertTrue(host.failures.isEmpty())
+        assertEquals("settled:720p:1080p:null", host.events.last())
+        assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
     }
 
     // ---------------------------------------------------------------- latest wins
@@ -314,8 +382,10 @@ class PluginQualitySwitcherTest {
         host.advance(PluginQualitySwitcher.SETTLE_DELAY_MS)
         assertEquals(2, host.prepares.size)
 
-        first.done.onResult(prepared("720p", threeOpen), null)
+        val stale = prepared("720p", threeOpen)
+        first.done.onResult(stale, null)
         assertTrue(host.swaps.isEmpty())
+        assertSame(stale, host.abandoned.single().first)
 
         host.prepares[1].done.onResult(prepared("480p", threeOpen), null)
         assertEquals("480p", host.swaps.single().qualityId)
@@ -329,6 +399,7 @@ class PluginQualitySwitcherTest {
         assertEquals("settled:720p:1080p:null", host.events.last())
         host.prepares.single().done.onResult(prepared("720p"), null)
         assertTrue(host.swaps.isEmpty())
+        assertEquals("720p", host.abandoned.single().first.qualityId)
     }
 
     @Test
@@ -368,6 +439,7 @@ class PluginQualitySwitcherTest {
         host.canSwap = false
         host.prepares.single().done.onResult(prepared("720p"), null)
         assertTrue(host.swaps.isEmpty())
+        assertEquals(1, host.abandoned.size)
         assertEquals(PluginQualitySwitcher.Phase.WAITING, sw.phase)
         host.canSwap = true
         host.advance(PluginQualitySwitcher.WAIT_POLL_MS)
@@ -388,13 +460,50 @@ class PluginQualitySwitcherTest {
     }
 
     @Test
-    fun requestWhilePlaybackShowsAnErrorIsRefused() {
+    fun choosingOnTheErrorScreenReloadsTheItemWithThatQuality() {
         openItem()
         host.errored = true
         sw.request("720p")
-        assertEquals("现在不能切换清晰度" to null, host.notices.single())
-        assertEquals("settled:720p:1080p:null", host.events.last())
-        assertTrue(host.timers.isEmpty())
+        assertEquals(PluginQualitySwitcher.Phase.SETTLING, sw.phase)
+        host.advance(PluginQualitySwitcher.SETTLE_DELAY_MS)
+        assertEquals("720p", host.reloads.single())
+        assertTrue(host.prepares.isEmpty())
+        assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
+
+        // The player reloads the same item asking for 720P and it plays.
+        host.errored = false
+        sw.onLoading("ep1")
+        sw.onLoaded(reference.map { it.copy(selected = it.id == "720p") }, "720p", "720p")
+        assertEquals("已切换到 720P 流畅" to null, host.notices.last())
+        assertEquals("720p", sw.committedId)
+        assertEquals("1080p", sw.defaultId)
+        assertEquals("720p", sw.qualityForRetry("ep1"))
+    }
+
+    @Test
+    fun aQualityRefusedOnTheErrorScreenReloadSaysSo() {
+        openItem()
+        host.errored = true
+        startFetch("720p")
+        sw.onLoading("ep1")
+        // The plugin refused 720P on reload and the session fell back to its default.
+        sw.onLoaded(reference, "1080p", "720p")
+        assertEquals("没能切换到 720P 流畅，继续播放 1080P 高码率" to "片源没有给出这个清晰度。", host.notices.last())
+    }
+
+    @Test
+    fun aFailedReloadFromTheErrorScreenShowsTheItemsQualitiesAgain() {
+        openItem()
+        host.errored = true
+        startFetch("720p")
+        sw.onLoading("ep1")
+        host.events.clear()
+        sw.onLoadFailed()
+        assertEquals("options:3:1080p:1080p", host.events.single())
+        assertTrue(sw.hasOtherChoice())
+        // Another choice there reloads again.
+        startFetch("720p")
+        assertEquals(listOf("720p", "720p"), host.reloads)
     }
 
     @Test
@@ -406,6 +515,27 @@ class PluginQualitySwitcherTest {
         assertTrue(host.prepares.isEmpty())
         assertTrue(host.notices.isEmpty())
         assertEquals("settled:720p:1080p:null", host.events.last())
+    }
+
+    @Test
+    fun theStepperOnTheErrorScreenStillCancelsOnThePlayingQuality() {
+        openItem()
+        host.errored = true
+        sw.request("720p")
+        sw.request("1080p")
+        host.advance(PluginQualitySwitcher.SETTLE_DELAY_MS)
+        assertTrue(host.reloads.isEmpty())
+        assertEquals("settled:1080p:1080p:null", host.events.last())
+    }
+
+    @Test
+    fun hasOtherChoiceNeedsAnUnlockedQualityThatIsNotPlaying() {
+        openItem()
+        assertTrue(sw.hasOtherChoice())
+        openItem(listOf(QualityOption("4k", "4K", locked = "需要会员"), QualityOption("1080p", "1080P", selected = true)))
+        assertFalse(sw.hasOtherChoice())
+        sw.onLoading("ep9")
+        assertFalse(sw.hasOtherChoice())
     }
 
     @Test
@@ -424,11 +554,94 @@ class PluginQualitySwitcherTest {
         openItem()
         startFetch("720p")
         val p = host.prepares.single()
-        sw.onLoading(keepDefault = false)
+        sw.onLoading("ep2")
         assertEquals("loading", host.events.last())
         p.done.onResult(prepared("720p"), null)
         assertTrue(host.swaps.isEmpty())
+        assertEquals(1, host.abandoned.size)
         assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
+    }
+
+    @Test
+    fun newItemDuringTheSwapReleasesTheStreamThatWasLoading() {
+        openItem()
+        startFetch("720p")
+        val p = prepared("720p")
+        host.prepares.single().done.onResult(p, null)
+        sw.onLoading("ep2")
+        assertSame(p, host.abandoned.single().first)
+        sw.onPlayerReady()
+        assertTrue(host.commits.isEmpty())
+    }
+
+    // ---------------------------------------------------------------- terminal states
+
+    @Test
+    fun endOfTheItemDuringTheSwapLandsIt() {
+        openItem()
+        startFetch("720p")
+        val p = prepared("720p")
+        host.prepares.single().done.onResult(p, null)
+        sw.onPlaybackEnded() // swapped in at the very end: ENDED without READY
+        assertSame(p, host.commits.single())
+        assertEquals("720p", sw.committedId)
+        assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
+        assertEquals("settled:720p:720p:3", host.events.last())
+        assertTrue(host.abandoned.isEmpty())
+    }
+
+    @Test
+    fun endOfTheItemDropsAChoiceThatHadNotSwapped() {
+        openItem()
+        startFetch("720p")
+        sw.onPlaybackEnded()
+        assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
+        assertEquals("settled:720p:1080p:null", host.events.last())
+        assertNull(sw.targetId)
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        assertTrue(host.swaps.isEmpty())
+        assertEquals(1, host.abandoned.size)
+
+        sw.request("720p")
+        sw.onPlaybackEnded()
+        host.advance(PluginQualitySwitcher.SETTLE_DELAY_MS)
+        assertEquals(1, host.prepares.size)
+        assertEquals("settled:720p:1080p:null", host.events.last())
+    }
+
+    @Test
+    fun endOfTheItemDuringARollbackFinishesIt() {
+        openItem()
+        startFetch("720p")
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        sw.onPlayerError(IOException("boom"))
+        sw.onPlaybackEnded()
+        assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
+        assertEquals("没能切换到 720P 流畅，已回到 1080P 高码率" to "网络连接失败，请检查网络后重试。", host.notices.last())
+    }
+
+    @Test
+    fun releaseDropsEverythingAndReleasesAStreamThatWasSwappingIn() {
+        openItem()
+        startFetch("720p")
+        val p = prepared("720p")
+        host.prepares.single().done.onResult(p, null)
+        sw.release()
+        assertSame(p, host.abandoned.single().first)
+        assertEquals(PluginQualitySwitcher.Phase.IDLE, sw.phase)
+        assertTrue(host.timers.isEmpty())
+        sw.onPlayerReady()
+        assertTrue(host.commits.isEmpty())
+    }
+
+    @Test
+    fun releaseDuringTheFetchReleasesTheLateAnswer() {
+        openItem()
+        startFetch("720p")
+        sw.release()
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        assertTrue(host.swaps.isEmpty())
+        assertEquals(1, host.abandoned.size)
     }
 
     // ---------------------------------------------------------------- memory rule
@@ -436,7 +649,7 @@ class PluginQualitySwitcherTest {
     @Test
     fun theChoiceIsPerItemAndThePluginDefaultWinsOnANewItem() {
         // First open: the plugin's answer (its default-quality setting) is the reset target.
-        sw.onLoading(keepDefault = false)
+        sw.onLoading("ep1")
         sw.onLoaded(reference, "1080p", null)
         assertEquals("options:3:1080p:1080p", host.events.last())
 
@@ -453,12 +666,14 @@ class PluginQualitySwitcherTest {
         assertEquals("720p", sw.committedId)
 
         // Retry of the same item asks for 720P; reset still points at the plugin default.
-        sw.onLoading(keepDefault = true)
+        assertEquals("720p", sw.qualityForRetry("ep1"))
+        sw.onLoading("ep1")
         sw.onLoaded(reference.map { it.copy(selected = it.id == "720p") }, "720p", "720p")
         assertEquals("options:3:720p:1080p", host.events.last())
 
         // Next episode: nothing carried over, the plugin chooses again.
-        sw.onLoading(keepDefault = false)
+        sw.onLoading("ep2")
+        assertNull(sw.qualityForRetry("ep2"))
         assertNull(sw.defaultId)
         assertNull(sw.committedId)
         sw.onLoaded(reference, "1080p", null)
@@ -468,14 +683,57 @@ class PluginQualitySwitcherTest {
 
     @Test
     fun retryWithoutAKnownDefaultTakesThePluginAnswer() {
-        sw.onLoading(keepDefault = true)
+        sw.onLoading("ep1")
         sw.onLoaded(reference, "720p", "720p")
         assertEquals("720p", sw.defaultId)
     }
 
     @Test
+    fun aRetryAfterTheNextEpisodeFailedToLoadAsksForThePluginsChoice() {
+        // Episode 1 played in 720P.
+        openItem()
+        startFetch("720p")
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        sw.onPlayerReady()
+        assertEquals("720p", sw.qualityForRetry("ep1"))
+
+        // Episode 2 failed to load: retrying it must not carry episode 1's 720P.
+        sw.onLoading("ep2")
+        host.events.clear()
+        sw.onLoadFailed()
+        assertEquals("unavailable", host.events.single())
+        assertNull(sw.qualityForRetry("ep2"))
+        assertNull(sw.qualityForRetry("ep1"))
+        assertFalse(sw.hasOtherChoice())
+    }
+
+    @Test
+    fun aRetryOfTheSameItemAfterAFailedReloadKeepsItsQuality() {
+        openItem()
+        startFetch("720p")
+        host.prepares.single().done.onResult(prepared("720p"), null)
+        sw.onPlayerReady()
+        sw.onLoading("ep1") // auto-recovery or 重试 reload
+        sw.onLoadFailed()
+        assertEquals("720p", sw.qualityForRetry("ep1"))
+        assertEquals("720p", sw.committedId)
+    }
+
+    @Test
+    fun pluginTextInToastsIsCleanedAndCapped() {
+        val long = "超".repeat(100)
+        openItem(listOf(QualityOption("1080p", "1080P", selected = true), QualityOption("x", "720P\u202E\u0007 流畅")))
+        startFetch("x")
+        assertEquals("正在切换到 720P 流畅…" to null, host.notices.last())
+        host.prepares.single().done.onResult(null, SourceForbiddenException(long))
+        val reason = host.notices.last().second!!
+        assertEquals(PaletteQualityOption.MAX_TEXT_CODE_POINTS, reason.codePointCount(0, reason.length))
+        assertTrue(reason.endsWith("…"))
+    }
+
+    @Test
     fun lockedLabelsAndFallbackComeThroughTheMapper() {
-        sw.onLoading(false)
+        sw.onLoading("ep1")
         sw.onLoaded(listOf(QualityOption("a", "A", selected = true), QualityOption("b", "B", locked = "")), "a", null)
         assertEquals("暂不可选", sw.options[1].lockedReason)
     }

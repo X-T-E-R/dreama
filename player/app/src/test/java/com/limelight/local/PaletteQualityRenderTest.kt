@@ -1,9 +1,12 @@
 package com.limelight.local
 
 import android.graphics.Bitmap
+import com.limelight.R
 import com.limelight.binding.video.XrShared
 import com.limelight.local.media.QualityOption
+import com.limelight.local.stream.XmlStringLookup
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -35,16 +38,21 @@ class PaletteQualityRenderTest {
         QualityOption("720p", "720P 流畅"),
     )
 
-    private fun pluginController(): PaletteController {
+    private fun pluginController(): PaletteController = subtitleTab(qualityLayout = true)
+
+    private fun subtitleTab(
+        qualityLayout: Boolean,
+        audios: List<PaletteAudioTrack> = listOf(PaletteAudioTrack("aud:0", "国语 AAC")),
+    ): PaletteController {
         val c = PaletteController()
-        c.setQualityRowEnabled(true)
+        c.setQualityRowEnabled(qualityLayout)
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
         c.setTracks(
             subtitles = listOf(
                 PaletteSubtitleTrack("sub:zh", "中文（AI 字幕 JSON）", isExternal = true),
                 PaletteSubtitleTrack("sub:en", "English"),
             ),
-            audios = listOf(PaletteAudioTrack("aud:0", "国语 AAC")),
+            audios = audios,
             defaultSubId = "sub:zh",
             defaultAudId = "aud:0",
             forceResetDefaults = true,
@@ -65,6 +73,30 @@ class PaletteQualityRenderTest {
     }
 
     private fun rowTop(row: Int) = XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H
+
+    /** The pixels of one row band of the sheet (full width, a few px in from the band's edges). */
+    private fun rowPixels(bmp: Bitmap, row: Int): IntArray {
+        val y0 = rowTop(row) + 4
+        val h = XrShared.PALETTE_ROW_H - 8
+        val out = IntArray(XrShared.PALETTE_TEX_W * h)
+        bmp.getPixels(out, 0, XrShared.PALETTE_TEX_W, 0, y0, XrShared.PALETTE_TEX_W, h)
+        return out
+    }
+
+    private fun sameRow(what: String, a: Bitmap, aRow: Int, b: Bitmap, bRow: Int) {
+        val pa = rowPixels(a, aRow)
+        val pb = rowPixels(b, bRow)
+        val diff = pa.indices.count { pa[it] != pb[it] }
+        assertEquals("$what: pixels that differ", 0, diff)
+    }
+
+    /** Pixels bright enough to be an enabled ‹ or › glyph (a greyed one is much darker). */
+    private fun arrowPixels(bmp: Bitmap, row: Int, left: Boolean): Int {
+        val ctrlL = XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X
+        val btn = PaletteController.STEPPER_BTN_W.toInt()
+        val x0 = if (left) ctrlL else ctrlL + XrShared.PALETTE_CTRL_W - btn
+        return brightPixels(bmp, x0, rowTop(row) + 20, x0 + btn, rowTop(row) + XrShared.PALETTE_ROW_H - 20, minLuma = 130)
+    }
 
     /** Bright (text-like) pixels in the given box of the sheet. */
     private fun brightPixels(bmp: Bitmap, x0: Int, y0: Int, x1: Int, y1: Int, minLuma: Int = 120): Int {
@@ -118,8 +150,31 @@ class PaletteQualityRenderTest {
 
         val pending = c.stepRow(2, 2)
         assertEquals("720p", pending.qualityRequestId)
+        assertEquals("即将切换", c.qualityValueSuffix)
+        assertCentreTextInsideStepper(render(c, "p0-pending"), 2)
+
+        c.onQualityApplying("720p")
         assertEquals("切换中", c.qualityValueSuffix)
         assertCentreTextInsideStepper(render(c, "p0-switching"), 2)
+    }
+
+    @Test
+    fun theEndsOfTheListGreyTheirArrow() {
+        val c = pluginController()
+        c.setQualityOptions(options(referenceQualities), "1080p", "1080p")
+        val middle = render(c, "p0-arrows-middle")
+        assertTrue(arrowPixels(middle, 2, left = true) > 20)
+        assertTrue(arrowPixels(middle, 2, left = false) > 20)
+
+        c.stepRow(2, -1) // the first option (locked 4K)
+        val first = render(c, "p0-arrows-first")
+        assertEquals(0, arrowPixels(first, 2, left = true))
+        assertTrue(arrowPixels(first, 2, left = false) > 20)
+
+        c.stepRow(2, 2) // the last option (720P, pending)
+        val last = render(c, "p0-arrows-last")
+        assertTrue(arrowPixels(last, 2, left = true) > 20)
+        assertEquals(0, arrowPixels(last, 2, left = false))
     }
 
     @Test
@@ -140,8 +195,20 @@ class PaletteQualityRenderTest {
             "1080p-hfr",
         )
         assertCentreTextInsideStepper(render(c, "p0-long-label"), 2)
-        c.stepRow(2, 1)
-        assertCentreTextInsideStepper(render(c, "p0-long-locked"), 2)
+        // ‹ onto the locked 8K: label over its reason, two lines inside the stepper.
+        c.stepRow(2, -1)
+        assertEquals("8k", c.quality.shownOption?.id)
+        assertTrue(c.quality.shownOption!!.locked)
+        val bmp = render(c, "p0-long-locked")
+        assertCentreTextInsideStepper(bmp, 2)
+        // Both lines have text: the upper and the lower half of the stepper's centre field.
+        val ctrlL = XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X
+        val btn = PaletteController.STEPPER_BTN_W.toInt()
+        val x0 = ctrlL + btn + 12
+        val x1 = ctrlL + XrShared.PALETTE_CTRL_W - btn - 12
+        val mid = rowTop(2) + XrShared.PALETTE_ROW_H / 2
+        assertTrue(brightPixels(bmp, x0, mid - 34, x1, mid - 2, minLuma = 90) > 100)
+        assertTrue(brightPixels(bmp, x0, mid + 4, x1, mid + 34, minLuma = 70) > 100)
     }
 
     @Test
@@ -172,20 +239,98 @@ class PaletteQualityRenderTest {
         render(c, "p2-offset")
     }
 
+    /** The error strip's primary pill fits 「切换其他清晰度」 (seven characters) inside its 200 px. */
+    @Test
+    fun errorStripPillFitsTheSwitchQualityLabel() {
+        val bar = TransportBar(1920, 1080)
+        val w = TransportBar.TEX_W
+        val h = TransportBar.TEX_H
+        val label = XmlStringLookup.get(R.string.plugin_action_switch_quality)
+        assertEquals("切换其他清晰度", label)
+        for ((name, primary) in listOf("retry" to "重试", "switch-quality" to label)) {
+            val buf = bar.drawError("4K 超清画质需要会员账号。", primary, "返回", true, false, false)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(buf)
+            FileOutputStream(File(outDir, "error-strip-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            // Dark label pixels on the white pill: present in the middle, absent next to its ends.
+            val x0 = w - 436
+            val x1 = w - 236
+            val y0 = h / 2 - 12
+            val y1 = h / 2 + 12
+            fun dark(xa: Int, xb: Int): Int {
+                var n = 0
+                for (y in y0 until y1) for (x in xa until xb) {
+                    val p = bmp.getPixel(x, y)
+                    val luma = (((p shr 16) and 0xFF) * 3 + ((p shr 8) and 0xFF) * 6 + (p and 0xFF)) / 10
+                    if (luma < 128 && (p ushr 24) > 0x80) n++
+                }
+                return n
+            }
+            assertTrue("$name: label missing", dark(x0 + 12, x1 - 12) > 40)
+            assertEquals("$name: label touches the pill's left end", 0, dark(x0 + 3, x0 + 9))
+            assertEquals("$name: label touches the pill's right end", 0, dark(x1 - 9, x1 - 3))
+        }
+    }
+
+    /**
+     * Local playback keeps the original two pages. Checked against the plugin layout drawn
+     * by the same renderer: every legacy row must be pixel-identical to the plugin row that
+     * holds the same control (see the table in [SubtitleTabLayout]), so the legacy pages
+     * still hold 字幕 · 音轨 · 字号 · 字幕位置 / 背景 · 偏移 · 画面内高度 in that order, and
+     * quality calls on a legacy controller change no pixel of either page. 字幕位置 is the
+     * one row without a twin: on legacy page 0 it is the compact row above the 更多 footer.
+     */
     @Test
     fun localPlaybackKeepsTheTwoPageLayout() {
-        val c = PaletteController()
-        c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
-        c.setTracks(
-            subtitles = listOf(PaletteSubtitleTrack("sub:zh", "简体中文")),
-            audios = listOf(PaletteAudioTrack("aud:0", "国语 · 5.1"), PaletteAudioTrack("aud:1", "英语 · 5.1")),
-            defaultSubId = "sub:zh",
-            defaultAudId = "aud:0",
-            forceResetDefaults = true,
-        )
-        val bmp = render(c, "legacy-p0")
-        // Legacy page 0 still has the 更多 footer link under the rows.
-        assertTrue(c.canShowSubtitleMoreFooter)
-        assertTrue(brightPixels(bmp, 40, 724, XrShared.PALETTE_TEX_W - 40, 760, minLuma = 90) > 50)
+        val audios = listOf(PaletteAudioTrack("aud:0", "国语 · 5.1"), PaletteAudioTrack("aud:1", "英语 · 5.1"))
+        val legacy = subtitleTab(qualityLayout = false, audios = audios)
+        val plugin = subtitleTab(qualityLayout = true, audios = audios)
+        plugin.setQualityOptions(options(referenceQualities), "1080p", "1080p")
+        assertFalse(legacy.qualityLayout)
+
+        val legacyP0 = render(legacy, "legacy-p0")
+        assertTrue(legacy.canShowSubtitleMoreFooter)
+        assertFalse(plugin.canShowSubtitleMoreFooter)
+        val pluginP0 = render(plugin, "compare-plugin-p0")
+        legacy.stepPage(-1)
+        plugin.stepPage(-1)
+        assertEquals(1, legacy.subtitlePage)
+        val legacyP1 = render(legacy, "legacy-p1")
+        val pluginP1 = render(plugin, "compare-plugin-p1")
+        plugin.stepPage(-1)
+        val pluginP2 = render(plugin, "compare-plugin-p2")
+
+        sameRow("字幕", legacyP0, 0, pluginP0, 0)
+        sameRow("音轨", legacyP0, 1, pluginP0, 1)
+        sameRow("字号", legacyP0, 2, pluginP1, 0)
+        assertTrue(brightPixels(legacyP0, 240, rowTop(3) + 10, 840, rowTop(3) + XrShared.PALETTE_ROW_H - 10, minLuma = 90) > 300)
+        sameRow("背景", legacyP1, 0, pluginP1, 2)
+        sameRow("偏移", legacyP1, 1, pluginP2, 0)
+        sameRow("画面内高度", legacyP1, 2, pluginP2, 1)
+        sameRow("‹ 返回", legacyP1, 3, pluginP2, 3)
+        // Legacy page 0 still has the 更多 footer link under the rows; the plugin layout does not.
+        assertTrue(brightPixels(legacyP0, 40, 724, XrShared.PALETTE_TEX_W - 40, 760, minLuma = 90) > 50)
+        assertEquals(0, brightPixels(pluginP0, 40, 724, XrShared.PALETTE_TEX_W - 40, 760, minLuma = 90))
+
+        // Quality calls reach a legacy controller only by mistake; they must not show.
+        legacy.stepPage(1)
+        assertEquals(0, legacy.subtitlePage)
+        legacy.setQualityOptions(options(referenceQualities), "1080p", "1080p")
+        legacy.onQualityApplying("720p")
+        legacy.setQualityUnavailable()
+        assertFalse(legacy.showQualityRow().changed)
+        assertNull(legacy.stepRow(2, 1).qualityRequestId) // row 2 is 字号 here
+        legacy.stepRow(2, -1) // back to 中
+        assertSameSheet("legacy page 0 after quality calls", legacyP0, render(legacy, "legacy-p0-after-quality-calls"))
+        legacy.stepPage(-1)
+        assertSameSheet("legacy page 1 after quality calls", legacyP1, render(legacy, "legacy-p1-after-quality-calls"))
+    }
+
+    private fun assertSameSheet(what: String, a: Bitmap, b: Bitmap) {
+        val w = XrShared.PALETTE_TEX_W
+        val h = XrShared.PALETTE_TEX_H
+        val pa = IntArray(w * h).also { a.getPixels(it, 0, w, 0, 0, w, h) }
+        val pb = IntArray(w * h).also { b.getPixels(it, 0, w, 0, 0, w, h) }
+        assertEquals("$what: pixels that differ", 0, pa.indices.count { pa[it] != pb[it] })
     }
 }

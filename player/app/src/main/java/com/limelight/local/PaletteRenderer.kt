@@ -589,6 +589,9 @@ class PaletteRenderer {
                         c, 2, s.rowQuality, c.qualityValueLabel,
                         suffix = c.qualityValueSuffix,
                         suffixIsReason = shown?.locked == true,
+                        prevEnabled = !c.quality.atStart,
+                        nextEnabled = !c.quality.atEnd,
+                        changing = c.qualityRowPending,
                     )
                 }
                 val unsupMsg = c.subtitleUnsupportedMessage
@@ -674,6 +677,8 @@ class PaletteRenderer {
      * one unit. When both do not fit, the shorter part keeps its full width if it is under
      * half, and otherwise each part gets half; each part is ellipsized on its own so a
      * long label never hides the lock reason and a long reason never hides the label.
+     * A lock reason that does not fit beside its label goes on a second, smaller line
+     * instead (see [drawLabelOverReason]).
      */
     private fun drawLabelWithSuffix(
         label: String,
@@ -688,6 +693,11 @@ class PaletteRenderer {
         val avail = maxWidth - sepW
         val fullLabelW = textPaint.measureText(label)
         val fullSuffixW = textPaint.measureText(suffix)
+        if (suffixIsReason && fullLabelW + fullSuffixW > avail) {
+            textPaint.textAlign = Paint.Align.CENTER
+            drawLabelOverReason(label, suffix, centerX, baseline, maxWidth)
+            return
+        }
         val half = avail * 0.5f
         val suffixBudget = when {
             fullLabelW + fullSuffixW <= avail -> fullSuffixW
@@ -710,6 +720,21 @@ class PaletteRenderer {
         textPaint.color = if (suffixIsReason) COLOR_TEXT3 else COLOR_TEXT2
         canvas.drawText(shownSuffix, x, baseline, textPaint)
         textPaint.textAlign = Paint.Align.CENTER
+    }
+
+    /**
+     * A locked option whose label and reason do not share one line: the label (one step
+     * dimmer, as for every locked option) above, the reason in a smaller grey line below,
+     * each ellipsized to the full width. [baseline] is the single-line baseline.
+     */
+    private fun drawLabelOverReason(label: String, reason: String, centerX: Float, baseline: Float, maxWidth: Float) {
+        val size = textPaint.textSize
+        textPaint.color = COLOR_TEXT2
+        canvas.drawText(ellipsize(label, maxWidth), centerX, baseline - 15f, textPaint)
+        textPaint.textSize = size * 0.78f
+        textPaint.color = COLOR_TEXT3
+        canvas.drawText(ellipsize(reason, maxWidth), centerX, baseline + 17f, textPaint)
+        textPaint.textSize = size
     }
 
     /** Compact Row 3 (字幕位置: 屏幕下方 / 画面内) + clickable footer link to Subtitle Page 2. */
@@ -955,12 +980,19 @@ class PaletteRenderer {
         return if (h is PaletteHover.Row && h.index == row) h else null
     }
 
-    private fun drawRowFrameAndLabel(c: PaletteController, row: Int, label: String, enabled: Boolean) {
+    /** [changing] draws the row as one whose value is being changed (also used for a pending 清晰度 switch). */
+    private fun drawRowFrameAndLabel(
+        c: PaletteController,
+        row: Int,
+        label: String,
+        enabled: Boolean,
+        changing: Boolean = false,
+    ) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
         val rw = XrShared.PALETTE_ROW_W.toFloat()
         val rh = XrShared.PALETTE_ROW_H.toFloat()
-        val changing = c.dmZoneChangingRow == row
+        val changing = changing || c.dmZoneChangingRow == row
         val hovered = (rowHover(c, row) != null && enabled) || changing
         if (hovered) {
             paint.style = Paint.Style.FILL
@@ -1213,8 +1245,11 @@ class PaletteRenderer {
         valueLabel: String,
         suffix: String? = null,
         suffixIsReason: Boolean = false,
+        prevEnabled: Boolean = true,
+        nextEnabled: Boolean = true,
+        changing: Boolean = false,
     ) {
-        drawRowFrameAndLabel(c, row, label, enabled = true)
+        drawRowFrameAndLabel(c, row, label, enabled = true, changing = changing)
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
         val rh = XrShared.PALETTE_ROW_H.toFloat()
@@ -1222,7 +1257,10 @@ class PaletteRenderer {
         val sw = XrShared.PALETTE_CTRL_W.toFloat()
         val sh = 80f
         val sy = ry + (rh - sh) * 0.5f
-        val hoverDir = rowHover(c, row)?.stepperDir ?: 0
+        // An end of a list that does not wrap: that arrow is greyed and never lights up.
+        val hoverDir = (rowHover(c, row)?.stepperDir ?: 0).let {
+            if ((it < 0 && !prevEnabled) || (it > 0 && !nextEnabled)) 0 else it
+        }
 
         paint.style = Paint.Style.FILL
         paint.color = COLOR_CHIP_BG
@@ -1244,9 +1282,9 @@ class PaletteRenderer {
         textPaint.typeface = boldTypeface
         textPaint.textSize = 36f
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.color = if (hoverDir < 0) COLOR_TEXT else COLOR_TEXT2
+        textPaint.color = if (!prevEnabled) COLOR_DISABLED else if (hoverDir < 0) COLOR_TEXT else COLOR_TEXT2
         canvas.drawText("‹", sx + PaletteController.STEPPER_BTN_W * 0.5f, cy, textPaint)
-        textPaint.color = if (hoverDir > 0) COLOR_TEXT else COLOR_TEXT2
+        textPaint.color = if (!nextEnabled) COLOR_DISABLED else if (hoverDir > 0) COLOR_TEXT else COLOR_TEXT2
         canvas.drawText("›", sx + sw - PaletteController.STEPPER_BTN_W * 0.5f, cy, textPaint)
 
         // Center ellipsized label
@@ -1501,7 +1539,13 @@ class PaletteRenderer {
 
     private fun ellipsize(text: String, maxWidth: Float): String {
         if (textPaint.measureText(text) <= maxWidth) return text
-        val count = textPaint.breakText(text, true, maxWidth - 28f, null)
+        var count = textPaint.breakText(text, true, maxWidth - 28f, null)
+        // Never cut a character in half (an emoji or a rare CJK character is two chars).
+        if (count in 1 until text.length && Character.isLowSurrogate(text[count]) &&
+            Character.isHighSurrogate(text[count - 1])
+        ) {
+            count--
+        }
         return if (count > 0 && count < text.length) text.substring(0, count) + "…" else text
     }
 

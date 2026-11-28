@@ -50,6 +50,7 @@ import com.limelight.local.dlna.PlayerLink;
 import com.limelight.local.dlna.PlayerState;
 import com.limelight.local.media.QualityOption;
 import com.limelight.local.media.SourceKind;
+import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
@@ -198,6 +199,10 @@ public class LocalPlayerXR extends Activity
     private long fallbackDurationMs;
     private PluginRefreshCoordinator refreshCoordinator;
     private PluginQualitySwitcher<PreparedQualitySwitch> qualitySwitcher;
+    // The error strip's primary pill opens the 清晰度 row instead of retrying the same quality
+    private boolean errorSwitchQuality;
+    // The next READY lands a quality swap (or its rollback), not a new item
+    private boolean qualitySwapPending;
     private boolean held;
     private long castId;
     private long startMs;
@@ -448,8 +453,9 @@ public class LocalPlayerXR extends Activity
     }
 
     /**
-     * @param keepQuality the palette's 清晰度 choice to keep when retrying the same item,
-     *                    or null to let the plugin pick (new item, next episode)
+     * @param keepQuality the 清晰度 to ask for: the one kept for this item on retry, or the
+     *                    one chosen on the error screen; null lets the plugin pick (new
+     *                    item, next episode, an item that never loaded)
      */
     private void loadPlugin(PluginLaunchArgs args, String keepQuality) {
         if (args == null || pluginSession == null || player == null) {
@@ -457,8 +463,9 @@ public class LocalPlayerXR extends Activity
             return;
         }
         if (qualitySwitcher != null) {
-            qualitySwitcher.onLoading(keepQuality != null);
+            qualitySwitcher.onLoading(args.getItemId());
         }
+        qualitySwapPending = false;
         castId = 0;
         startMs = args.getStartMs();
         lastKnownPositionMs = startMs;
@@ -562,6 +569,9 @@ public class LocalPlayerXR extends Activity
                             return;
                         }
                         LimeLog.warning("depth3d: plugin load failed: " + error.getClass().getSimpleName());
+                        if (qualitySwitcher != null) {
+                            qualitySwitcher.onLoadFailed();
+                        }
                         handlePlaybackFailure(error);
                     }
                 });
@@ -871,6 +881,8 @@ public class LocalPlayerXR extends Activity
         errored = true;
         errorReason = ui.getReason();
         errorCanRetry = ui.getCanRetry();
+        // Retrying a quality the source refuses is pointless when another one is on offer
+        errorSwitchQuality = ui.getSwitchQuality() && qualitySwitcher != null && qualitySwitcher.hasOtherChoice();
         notice(errorReason, null);
         probed.countDown();
         tickBar();
@@ -1040,13 +1052,27 @@ public class LocalPlayerXR extends Activity
             @Override
             public boolean commit(PreparedQualitySwitch prepared) {
                 PluginPlayerSession s = pluginSession;
-                return s != null && s.commitQualitySwitch(prepared);
+                return s != null && s.commitQualitySwitch(prepared, position(), duration(), playing());
+            }
+
+            @Override
+            public void abandon(PreparedQualitySwitch prepared, long positionMs) {
+                PluginPlayerSession s = pluginSession;
+                if (s != null) {
+                    s.abandonQualitySwitch(prepared, positionMs);
+                }
+            }
+
+            @Override
+            public void reloadWith(String qualityId) {
+                reloadPlugin(qualityId);
             }
 
             @Override
             public void rollBack(long positionMs, PluginQualitySwitcher.RollbackCallback callback) {
                 PluginPlayerSession s = pluginSession;
                 if (s == null) {
+                    callback.onFailed(new SourceUnsupportedException("当前没有正在播放的内容。"));
                     return;
                 }
                 s.rebuildCommittedAsync(positionMs, new PluginPlayerSession.LoadCallback() {
@@ -1086,6 +1112,26 @@ public class LocalPlayerXR extends Activity
                 postToPaletteWorker(() -> {
                     if (palette != null) {
                         palette.clearQualityOptions();
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void publishUnavailable() {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.setQualityUnavailable();
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void publishApplying(String qualityId) {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.onQualityApplying(qualityId);
                         redrawPaletteIfAttachedOnWorker();
                     }
                 });
@@ -1153,6 +1199,10 @@ public class LocalPlayerXR extends Activity
         errored = false;
         errorReason = null;
         ready = false;
+        // Not a new item: READY skips the start-of-playback cues, and the session keeps
+        // its shape (a relaunch would lose the in-memory choice)
+        qualitySwapPending = true;
+        checkShape = false;
         startMs = 0;
         if (positionMs > 0) {
             lastKnownPositionMs = positionMs;
@@ -1181,9 +1231,10 @@ public class LocalPlayerXR extends Activity
         }
         long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
         if (PluginHostGuards.isPluginSource(sourceKind)) {
+            // The quality kept for the item being retried: none when that item never loaded
             PluginLaunchArgs parsed = PluginPlayerLaunch.parseIntent(getIntent());
-            loadPlugin(parsed != null ? PluginPlayerLaunch.withResumePosition(parsed, resumePos) : null,
-                    pluginSession != null ? pluginSession.getCommittedQualityId() : null);
+            reloadPlugin(qualitySwitcher != null && parsed != null
+                    ? qualitySwitcher.qualityForRetry(parsed.getItemId()) : null);
         } else {
             startMs = resumePos;
             lastKnownPositionMs = resumePos;
@@ -1199,6 +1250,31 @@ public class LocalPlayerXR extends Activity
             }
         }
         tickBar();
+    }
+
+    /** Loads the plugin item of the current intent again at the live position, asking for [quality] (null: the plugin's choice). */
+    private void reloadPlugin(String quality) {
+        long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
+        PluginLaunchArgs parsed = PluginPlayerLaunch.parseIntent(getIntent());
+        loadPlugin(parsed != null ? PluginPlayerLaunch.withResumePosition(parsed, resumePos) : null, quality);
+    }
+
+    /** Error strip, source refused this quality: open the palette on the 清晰度 row (a choice there reloads). */
+    private void openQualityRow() {
+        XrRenderer xr = renderer;
+        if (xr == null) {
+            return;
+        }
+        postToPaletteWorker(() -> {
+            if (palette != null && palette.showQualityRow().getChanged()) {
+                redrawPaletteIfAttachedOnWorker();
+            }
+        });
+        if (!paletteOpenUi) {
+            // Opens only: the bar's own palette button toggles a palette pinned in front
+            xr.openPaletteFromBar();
+        }
+        xr.playClickSound();
     }
 
     private final Player.Listener events = new Player.Listener() {
@@ -1221,6 +1297,8 @@ public class LocalPlayerXR extends Activity
             }
             if (state == Player.STATE_READY && !ready) {
                 ready = true;
+                final boolean afterSwap = qualitySwapPending;
+                qualitySwapPending = false;
                 if (pluginSession != null) {
                     pluginSession.markPlaybackReady();
                 }
@@ -1233,10 +1311,12 @@ public class LocalPlayerXR extends Activity
                 }
                 if (surfaceSet) {
                     XrRenderer xrReady = renderer;
-                    if (xrReady != null) {
+                    if (xrReady != null && !afterSwap) {
                         xrReady.notifyPalettePlaybackStart();
                     }
-                    tryShowFirstTimeGestureHint(renderer);
+                    if (!afterSwap) {
+                        tryShowFirstTimeGestureHint(renderer);
+                    }
                     p.setPlayWhenReady(wantPlay);
                     if (wantPlay && PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
                         pluginSession.reportStartAsync(position(), duration());
@@ -1260,6 +1340,10 @@ public class LocalPlayerXR extends Activity
                 notice(getString(com.limelight.R.string.player_buffering), null);
             } else if (state == Player.STATE_ENDED) {
                 saveProgress();
+                qualitySwapPending = false;
+                if (qualitySwitcher != null) {
+                    qualitySwitcher.onPlaybackEnded();
+                }
                 if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
                     long d = duration();
                     pluginSession.reportFinishAsync(d > 0 ? d : position(), d);
@@ -1798,7 +1882,9 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             if (errored) {
-                if (errorCanRetry && TransportBar.onErrorRetry(x)) {
+                if (errorSwitchQuality && TransportBar.onErrorRetry(x)) {
+                    openQualityRow();
+                } else if (errorCanRetry && TransportBar.onErrorRetry(x)) {
                     retryCurrentPlayback();
                 } else if (TransportBar.onErrorBack(x)) {
                     finish();
@@ -1896,16 +1982,19 @@ public class LocalPlayerXR extends Activity
             if (errored) {
                 r.setTransportVisible(true);
                 float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
-                boolean retryHot = errorCanRetry && TransportBar.onErrorRetry(x);
+                boolean primary = errorSwitchQuality || errorCanRetry;
+                boolean retryHot = primary && TransportBar.onErrorRetry(x);
                 boolean backHot = TransportBar.onErrorBack(x);
                 String msg = errorReason != null
                         ? errorReason
                         : getString(com.limelight.R.string.plugin_player_error_generic);
                 r.postTransport(b.drawError(
                         msg,
-                        getString(com.limelight.R.string.action_retry),
+                        getString(errorSwitchQuality
+                                ? com.limelight.R.string.plugin_action_switch_quality
+                                : com.limelight.R.string.action_retry),
                         getString(com.limelight.R.string.player_action_back),
-                        errorCanRetry,
+                        primary,
                         retryHot,
                         backHot));
             } else if (screenAdjusting || dmZoneDragging) {
@@ -2700,7 +2789,8 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_quality_rolled_back),
                 getString(R.string.vr_toast_quality_failed_generic),
                 getString(R.string.vr_quality_not_offered_reason),
-                getString(R.string.vr_toast_quality_unavailable_now));
+                getString(R.string.vr_toast_quality_unavailable_now),
+                getString(R.string.vr_palette_quality_pending));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -3485,6 +3575,10 @@ public class LocalPlayerXR extends Activity
         main.removeCallbacks(barTick);
         ExoPlayer p = player;
         long pos = position(), dur = duration();
+        if (qualitySwitcher != null) {
+            qualitySwitcher.release();
+            qualitySwitcher = null;
+        }
         if (pluginSession != null) {
             if (relaunch == null) {
                 pluginSession.reportStopFireAndForget(pos, dur);

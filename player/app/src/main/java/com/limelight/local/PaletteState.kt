@@ -277,6 +277,7 @@ data class PaletteStrings(
     val toastQualityFailedGeneric: String = "没能切换到 %1\$s，清晰度没有变",
     val qualityNotOfferedReason: String = "片源没有给出这个清晰度。",
     val toastQualityUnavailableNow: String = "现在不能切换清晰度",
+    val qualityPendingSuffix: String = "即将切换",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -829,6 +830,29 @@ class PaletteController(
         quality.clear()
     }
 
+    /** The item failed to load and its qualities are unknown: the row shows 「现在不能切换清晰度」. */
+    fun setQualityUnavailable() {
+        quality.setUnavailable()
+    }
+
+    /** The player started fetching [id]: its pending suffix turns from 「即将切换」 to 「切换中」. */
+    fun onQualityApplying(id: String) {
+        quality.markApplying(id)
+    }
+
+    /**
+     * Shows the 清晰度 row (字幕音轨 tab, page 0) with the stepper on the playing quality,
+     * for the error strip's 「切换其他清晰度」 button.
+     */
+    fun showQualityRow(): PaletteActionResult {
+        if (!qualityLayout) return PaletteActionResult()
+        if (activeTab == XrShared.PALETTE_TAB_DANMAKU) danmakuPage = 0
+        activeTab = XrShared.PALETTE_TAB_SUBTITLE
+        subtitlePage = 0
+        quality.resetCursor()
+        return PaletteActionResult(changed = true)
+    }
+
     /** A switch to [requestedId] ended with [activeId] playing; see [PaletteQualityState.settle]. */
     fun onQualitySettled(requestedId: String?, activeId: String?, options: List<PaletteQualityOption>?) {
         quality.settle(requestedId, activeId, options)
@@ -838,12 +862,20 @@ class PaletteController(
     val qualityValueLabel: String
         get() = quality.shownOption?.label ?: strings.qualityDefaultLabel
 
-    /** Dim suffix after the label: the lock reason, 「切换中」, or null. */
+    /** Dim suffix after the label: the lock reason, 「即将切换」 / 「切换中」, or null. */
     val qualityValueSuffix: String?
         get() {
             val o = quality.shownOption ?: return null
-            return o.lockedReason ?: if (quality.shownIsPending) strings.qualitySwitchingSuffix else null
+            return o.lockedReason ?: when {
+                quality.shownIsApplying -> strings.qualitySwitchingSuffix
+                quality.shownIsPending -> strings.qualityPendingSuffix
+                else -> null
+            }
         }
+
+    /** A switch is pending on the 清晰度 row: it is drawn like a row being changed. */
+    val qualityRowPending: Boolean
+        get() = quality.isSwitching
 
     /** Reason text when the row is greyed out, or null when it is a stepper. */
     val qualityDisabledReason: String?
@@ -851,6 +883,7 @@ class PaletteController(
             QualityRowMode.LOADING -> strings.qualityLoadingReason
             QualityRowMode.NONE -> strings.qualityNoneReason
             QualityRowMode.SINGLE -> strings.qualitySingleReason
+            QualityRowMode.UNAVAILABLE -> strings.toastQualityUnavailableNow
             QualityRowMode.STEPPER -> null
         }
 
@@ -860,6 +893,7 @@ class PaletteController(
 
     private fun qualityResult(step: PaletteQualityState.Step): PaletteActionResult = when (step) {
         PaletteQualityState.Step.None -> PaletteActionResult()
+        PaletteQualityState.Step.Limit -> PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
         PaletteQualityState.Step.Cursor -> PaletteActionResult(
             changed = true,
             hapticKind = XrShared.PALETTE_HAPTIC_TICK,

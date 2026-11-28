@@ -1,6 +1,8 @@
 package com.limelight.local
 
 import com.limelight.local.media.QualityOption
+import java.text.BreakIterator
+import java.util.Locale
 
 /**
  * Row layout of the palette's 字幕音轨 tab.
@@ -66,30 +68,80 @@ data class PaletteQualityOption(
     val locked: Boolean get() = lockedReason != null
 
     companion object {
-        private val WHITESPACE = Regex("\\s+")
+        /** More than this many options from a plugin are dropped (a stepper is no place for a list). */
+        const val MAX_OPTIONS = 32
+        /** Labels and lock reasons longer than this are cut (at a character boundary) and end in 「…」. */
+        const val MAX_TEXT_CODE_POINTS = 64
 
         /**
          * Maps the plugin's `qualities` to palette options, keeping the plugin's order.
          * Options with a blank id are dropped (they could never be requested), as are
-         * repeated ids after the first. A blank label falls back to the id, line breaks
-         * and runs of spaces collapse to one space, and a blank `locked` reason becomes
-         * [lockedFallback] so a locked option always says something.
+         * repeated ids after the first and everything after the first [MAX_OPTIONS].
+         * Labels and reasons go through [cleanText]. A blank label falls back to the id
+         * and a blank `locked` reason becomes [lockedFallback] so a locked option always
+         * says something.
          */
         fun fromSource(options: List<QualityOption>, lockedFallback: String): List<PaletteQualityOption> {
             if (options.isEmpty()) return emptyList()
-            val out = ArrayList<PaletteQualityOption>(options.size)
+            val out = ArrayList<PaletteQualityOption>(minOf(options.size, MAX_OPTIONS))
             val seen = HashSet<String>()
             for (o in options) {
+                if (out.size >= MAX_OPTIONS) break
                 val id = o.id
                 if (id.isBlank() || !seen.add(id)) continue
-                val label = clean(o.label).ifEmpty { clean(id) }
-                val reason = o.locked?.let { clean(it).ifEmpty { lockedFallback } }
+                val label = cleanText(o.label).ifEmpty { cleanText(id) }
+                val reason = o.locked?.let { cleanText(it).ifEmpty { lockedFallback } }
                 out.add(PaletteQualityOption(id, label, reason))
             }
             return out
         }
 
-        private fun clean(s: String): String = s.trim().replace(WHITESPACE, " ")
+        /**
+         * Plugin text made safe to draw: control and format characters (line breaks,
+         * bidi overrides, zero-width marks) and broken surrogates are removed, whitespace
+         * collapses to single spaces, and anything past [maxCodePoints] is cut on a
+         * character (grapheme) boundary and ends in 「…」.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun cleanText(s: String, maxCodePoints: Int = MAX_TEXT_CODE_POINTS): String {
+            val sb = StringBuilder(s.length)
+            var i = 0
+            var lastSpace = true
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                i += Character.charCount(cp)
+                if (Character.isWhitespace(cp) || Character.isSpaceChar(cp)) {
+                    if (!lastSpace) sb.append(' ')
+                    lastSpace = true
+                    continue
+                }
+                when (Character.getType(cp).toByte()) {
+                    Character.CONTROL, Character.FORMAT, Character.SURROGATE, Character.UNASSIGNED -> continue
+                }
+                sb.appendCodePoint(cp)
+                lastSpace = false
+            }
+            val text = sb.toString().trim()
+            return truncate(text, maxCodePoints)
+        }
+
+        /** Cuts [text] to at most [maxCodePoints] code points (「…」 included), never inside a character. */
+        private fun truncate(text: String, maxCodePoints: Int): String {
+            if (text.codePointCount(0, text.length) <= maxCodePoints) return text
+            if (maxCodePoints <= 1) return ELLIPSIS
+            val it = BreakIterator.getCharacterInstance(Locale.ROOT)
+            it.setText(text)
+            var end = 0
+            var next = it.next()
+            while (next != BreakIterator.DONE && text.codePointCount(0, next) <= maxCodePoints - 1) {
+                end = next
+                next = it.next()
+            }
+            return text.substring(0, end).trimEnd() + ELLIPSIS
+        }
+
+        private const val ELLIPSIS = "…"
     }
 }
 
@@ -103,6 +155,8 @@ enum class QualityRowMode {
     SINGLE,
     /** Two or more qualities: a stepper. */
     STEPPER,
+    /** The item could not be loaded, so nothing is known to choose from (「现在不能切换清晰度」). */
+    UNAVAILABLE,
 }
 
 /**
@@ -110,7 +164,9 @@ enum class QualityRowMode {
  * [PaletteController]; the main thread only sees it through posted updates.
  *
  * - [activeId] is the quality that is playing (as the plugin reported it).
- * - [pendingId] is a quality the viewer asked for that is not playing yet.
+ * - [pendingId] is a quality the viewer asked for that is not playing yet. It shows
+ *   「即将切换」 while the choice settles and 「切换中」 once [applyingId] says the
+ *   player started fetching it.
  * - [cursor] is a browse position used only for locked options: stepping onto a
  *   locked option shows it and its reason but requests nothing. It is dropped when
  *   the palette closes or the page changes, so the row always settles back on the
@@ -127,8 +183,12 @@ class PaletteQualityState {
         private set
     var pendingId: String? = null
         private set
+    /** The pending quality the player is already fetching or swapping to, or null. */
+    var applyingId: String? = null
+        private set
     var cursor: Int = -1
         private set
+    private var unavailable: Boolean = false
 
     /** Bumped on every change; [PaletteController.computeRenderHash] mixes it instead of walking the list. */
     var revision: Int = 0
@@ -136,7 +196,7 @@ class PaletteQualityState {
 
     val mode: QualityRowMode
         get() = when {
-            !known -> QualityRowMode.LOADING
+            !known -> if (unavailable) QualityRowMode.UNAVAILABLE else QualityRowMode.LOADING
             options.isEmpty() -> QualityRowMode.NONE
             options.size == 1 -> QualityRowMode.SINGLE
             else -> QualityRowMode.STEPPER
@@ -155,12 +215,22 @@ class PaletteQualityState {
 
     val shownOption: PaletteQualityOption? get() = options.getOrNull(shownIndex)
 
+    /** The stepper shows the first option: ‹ is greyed out (no wrap-around). */
+    val atStart: Boolean get() = selectable && shownIndex == 0
+
+    /** The stepper shows the last option: › is greyed out (no wrap-around). */
+    val atEnd: Boolean get() = selectable && shownIndex == options.lastIndex
+
     /** True while the stepper shows the option being switched to. */
     val shownIsPending: Boolean
         get() {
             val p = pendingId ?: return false
             return shownOption?.id == p
         }
+
+    /** True while the shown pending option is being fetched or swapped to (「切换中」 rather than 「即将切换」). */
+    val shownIsApplying: Boolean
+        get() = shownIsPending && applyingId == pendingId
 
     /**
      * Reset goes back to the plugin's own default for this item. It is offered only
@@ -188,7 +258,15 @@ class PaletteQualityState {
         activeId = null
         defaultId = null
         pendingId = null
+        applyingId = null
         cursor = -1
+        unavailable = false
+    }
+
+    /** The item failed to load and nothing is known about its qualities: 「现在不能切换清晰度」. */
+    fun setUnavailable() {
+        clear()
+        unavailable = true
     }
 
     /** New options from a load or URL refresh. A pending choice survives if it is still offered. */
@@ -196,6 +274,7 @@ class PaletteQualityState {
         revision++
         this.options = options
         this.known = true
+        this.unavailable = false
         this.activeId = activeId
         this.defaultId = defaultId
         val p = pendingId
@@ -203,7 +282,25 @@ class PaletteQualityState {
             val o = options.firstOrNull { it.id == p }
             if (o == null || o.locked || p == activeId) pendingId = null
         }
+        if (pendingId == null) applyingId = null
         cursor = -1
+    }
+
+    /**
+     * The player started fetching [id]. Ignored when the viewer has since picked
+     * something else (that newer choice is on its way to the player and replaces this
+     * one); with no pending choice on the row, [id] becomes the pending one, as when a
+     * choice made during a swap runs after the swap lands.
+     */
+    fun markApplying(id: String): Boolean {
+        if (!known || id == activeId) return false
+        val p = pendingId
+        if (p != null && p != id) return false
+        if (p == id && applyingId == id) return false
+        revision++
+        pendingId = id
+        applyingId = id
+        return true
     }
 
     /**
@@ -221,6 +318,7 @@ class PaletteQualityState {
         if (requestedId == null || pendingId == requestedId || pendingId == activeId) {
             pendingId = null
         }
+        if (pendingId == null || applyingId == requestedId) applyingId = null
         if (cursor !in options.indices) cursor = -1
     }
 
@@ -233,25 +331,31 @@ class PaletteQualityState {
 
     /** Outcome of a step or reset on the row. */
     sealed class Step {
-        /** Nothing changed (not selectable, or the step landed where it started). */
+        /** Nothing changed (the row is not selectable). */
         data object None : Step()
+        /** Already at the first / last option; the list does not wrap. */
+        data object Limit : Step()
         /** Only the browse cursor moved (onto a locked option or back to the target). */
         data object Cursor : Step()
         /** Ask the player for [id]; [id] equal to the playing quality cancels a pending switch. */
         data class Request(val id: String) : Step()
     }
 
-    /** Wrap-around step like the 音轨 row. */
+    /**
+     * Steps through the options in the plugin's order and stops at both ends (no
+     * wrap-around, so the order reads as a scale). From an unknown position (the
+     * playing quality is not in the list) › starts at the first option and ‹ at the last.
+     */
     fun step(steps: Int): Step {
         if (steps == 0 || !selectable) return Step.None
         val n = options.size
         val cur = shownIndex
         val next = if (cur < 0) {
-            if (steps > 0) (steps - 1).mod(n) else steps.mod(n)
+            if (steps > 0) (steps - 1).coerceAtMost(n - 1) else (n + steps).coerceAtLeast(0)
         } else {
-            (cur + steps).mod(n)
+            (cur + steps).coerceIn(0, n - 1)
         }
-        if (next == cur) return Step.None
+        if (next == cur) return Step.Limit
         val o = options[next]
         revision++
         if (o.locked) {
@@ -273,6 +377,7 @@ class PaletteQualityState {
 
     private fun choose(id: String): Step {
         pendingId = if (id == activeId) null else id
+        applyingId = null
         return Step.Request(id)
     }
 }

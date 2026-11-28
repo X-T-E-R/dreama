@@ -802,6 +802,7 @@
     <string name="vr_palette_quality_loading">读取中…</string>
     <string name="vr_palette_quality_default">片源默认</string>
     <string name="vr_palette_quality_switching">切换中</string>
+    <string name="vr_palette_quality_pending">即将切换</string>
     <string name="vr_palette_quality_locked_fallback">暂不可选</string>
     <string name="vr_palette_sub_more_style">更多：字号 · 位置 · 背景</string>
     <string name="vr_palette_sub_more_offset_depth">偏移 · 深度</string>

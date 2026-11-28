@@ -37,6 +37,8 @@ class PlaybackQualitySwitchTest {
         var defaultQuality = "1080p"
         /** When set, the plugin ignores the request and serves this quality. */
         var forceServe: String? = null
+        /** When set, the response no longer offers 720P (for example the account lost it). */
+        var drop720 = false
         var brokenUrl = false
 
         fun info(itemId: String, quality: String?): PlaybackInfo {
@@ -45,10 +47,10 @@ class PlaybackQualitySwitchTest {
                 url = if (brokenUrl) "http://127.0.0.1/x.m3u8" else "https://cdn.example.com/$itemId/$served.m3u8?n=${fetches.size}",
                 title = itemId,
                 expiresAtMs = now + 600_000L,
-                qualities = listOf(
+                qualities = listOfNotNull(
                     QualityOption("4k", "4K", locked = "需要大会员"),
                     QualityOption("1080p", "1080P", selected = served == "1080p"),
-                    QualityOption("720p", "720P", selected = served == "720p"),
+                    QualityOption("720p", "720P", selected = served == "720p").takeUnless { drop720 },
                 ),
             )
         }
@@ -64,7 +66,7 @@ class PlaybackQualitySwitchTest {
     )
 
     @Test
-    fun effectiveQualityFollowsWhatThePluginMarkedSelected() {
+    fun effectiveQualityTrustsAnOfferedRequestAndOtherwiseWhatThePluginMarked() {
         val list = listOf(
             QualityOption("4k", "4K", locked = "需要大会员", selected = true),
             QualityOption("1080p", "1080P", selected = true),
@@ -72,11 +74,15 @@ class PlaybackQualitySwitchTest {
         )
         // No request: the plugin's own (unlocked) choice.
         assertEquals("1080p", PlaybackSessionController.effectiveQualityId(null, list))
-        // Request confirmed, or nothing unlocked marked: the request.
+        // The request is offered and unlocked: the request, whatever `selected` says
+        // (a plugin that marks its default setting instead of what it served).
         assertEquals("1080p", PlaybackSessionController.effectiveQualityId("1080p", list))
+        assertEquals("720p", PlaybackSessionController.effectiveQualityId("720p", list))
         assertEquals("720p", PlaybackSessionController.effectiveQualityId("720p", list.map { it.copy(selected = false) }))
-        // The plugin served something else than asked: what it served.
-        assertEquals("1080p", PlaybackSessionController.effectiveQualityId("720p", list))
+        // The request is locked now, or no longer offered: what the plugin marked.
+        assertEquals("1080p", PlaybackSessionController.effectiveQualityId("4k", list))
+        assertEquals("1080p", PlaybackSessionController.effectiveQualityId("8k", list))
+        assertNull(PlaybackSessionController.effectiveQualityId("8k", list.map { it.copy(selected = false) }))
         // Nothing to go on.
         assertNull(PlaybackSessionController.effectiveQualityId(null, emptyList()))
         assertEquals("x", PlaybackSessionController.effectiveQualityId("x", emptyList()))
@@ -173,9 +179,22 @@ class PlaybackQualitySwitchTest {
         val p = FakePlugin()
         val c = controller(p)
         c.load("ep1")
+        // The plugin no longer offers 720P and serves (and marks) 1080P instead.
         p.forceServe = "1080p"
+        p.drop720 = true
         val prepared = c.prepareQuality("720p", 0L)
         assertEquals("1080p", prepared.selectedQualityId)
+    }
+
+    @Test
+    fun pluginThatMarksItsDefaultSettingStillRecordsTheOfferedRequest() = runTest {
+        val p = FakePlugin()
+        val c = controller(p)
+        c.load("ep1")
+        // Serves 720P but marks its "default quality" setting (1080P) as selected.
+        p.forceServe = "1080p"
+        val prepared = c.prepareQuality("720p", 0L)
+        assertEquals("720p", prepared.selectedQualityId)
     }
 
     @Test

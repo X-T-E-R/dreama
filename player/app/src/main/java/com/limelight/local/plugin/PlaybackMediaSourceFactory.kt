@@ -1730,19 +1730,20 @@ class PlaybackSessionController internal constructor(
         const val DEFAULT_REFRESH_LEAD_MS = 60_000L
 
         /**
-         * The quality the returned stream actually is. `selected` in the plugin's
-         * `qualities` marks the returned stream (protocol §3), so:
+         * The quality the returned stream is taken to be (protocol §11.5):
          * - no request: the plugin's selected, unlocked option (its own default);
-         * - a request the plugin confirms, or a response that marks nothing: the request;
-         * - a response that marks a *different* unlocked option: that option, because the
-         *   plugin served something else (for example it fell back for this account).
+         * - a request that the returned `qualities` still offer, unlocked: the request,
+         *   whatever `selected` says (plugins often mark their default setting there);
+         * - a request the response no longer offers or now locks: the selected, unlocked
+         *   option, because the plugin must have served something else;
+         * - a response without `qualities`: the request (nothing to check it against).
          */
         internal fun effectiveQualityId(requested: String?, returned: List<QualityOption>): String? {
             val marked = returned.firstOrNull { it.selected && it.locked == null }?.id
             if (requested == null) return marked
-            if (marked == null || marked == requested) return requested
-            if (returned.any { it.id == requested && it.selected }) return requested
-            return marked
+            if (returned.isEmpty()) return requested
+            val asked = returned.firstOrNull { it.id == requested }
+            return if (asked != null && asked.locked == null) requested else marked
         }
     }
 }

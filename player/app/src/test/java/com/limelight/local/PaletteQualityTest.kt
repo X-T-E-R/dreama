@@ -65,11 +65,50 @@ class PaletteQualityTest {
     }
 
     @Test
-    fun longLabelsAreKeptWholeForTheRendererToEllipsize() {
+    fun longPluginTextIsCutAtSixtyFourCodePointsOnACharacterBoundary() {
+        val max = PaletteQualityOption.MAX_TEXT_CODE_POINTS
+        assertEquals(64, max)
         val long = "1080P 60帧 高码率 HDR10+ 杜比全景声 ".repeat(6).trim()
         val out = PaletteQualityOption.fromSource(listOf(QualityOption("x", long, locked = long)), fallback)
-        assertEquals(long, out[0].label)
-        assertEquals(long, out[0].lockedReason)
+        for (text in listOf(out[0].label, out[0].lockedReason!!)) {
+            assertEquals(max, text.codePointCount(0, text.length))
+            assertTrue(text.endsWith("…"))
+            assertTrue(long.startsWith(text.dropLast(1)))
+        }
+        // Exactly the limit stays whole; the renderer still ellipsizes to the stepper's width.
+        val exact = "清".repeat(max)
+        assertEquals(exact, PaletteQualityOption.cleanText(exact))
+
+        // Never inside a character: astral code points stay whole …
+        val emoji = PaletteQualityOption.cleanText("😀".repeat(70))
+        assertEquals("😀".repeat(max - 1) + "…", emoji)
+        // … and so do letters with combining marks (e + U+0301).
+        val accents = PaletteQualityOption.cleanText("e\u0301".repeat(40))
+        assertEquals("e\u0301".repeat((max - 1) / 2) + "…", accents)
+    }
+
+    @Test
+    fun pluginTextLosesControlAndFormatCharactersAndBrokenSurrogates() {
+        // Bidi override, bell, zero-width space and joiner, BOM, a lone surrogate.
+        assertEquals("720P 流畅", PaletteQualityOption.cleanText("\u202E720P\u0007 流\u200B畅\u200D\uFEFF\uD800"))
+        assertEquals("需要 大会员", PaletteQualityOption.cleanText("需要\r\n\u2028大会员\u0000"))
+        assertEquals("", PaletteQualityOption.cleanText("\u202A\u202C\u0008"))
+        // A label that is only control characters falls back to the id, which is cleaned too.
+        val out = PaletteQualityOption.fromSource(listOf(QualityOption("hd\u202E", "\u200B\u0007")), fallback)
+        assertEquals("hd\u202E", out[0].id)
+        assertEquals("hd", out[0].label)
+    }
+
+    @Test
+    fun onlyTheFirstThirtyTwoOptionsAreKeptInThePluginsOrder() {
+        val many = (1..40).map { QualityOption("q$it", "Q$it") }
+        val out = mapped(many)
+        assertEquals(PaletteQualityOption.MAX_OPTIONS, out.size)
+        assertEquals(32, out.size)
+        assertEquals((1..32).map { "q$it" }, out.map { it.id })
+        // Dropped blanks and repeats do not count against the limit.
+        val withJunk = listOf(QualityOption("", "x"), QualityOption("q1", "dup")) + many
+        assertEquals((1..32).map { "q$it" }, mapped(withJunk).map { it.id })
     }
 
     // ---------------------------------------------------------------- state
@@ -94,31 +133,109 @@ class PaletteQualityTest {
     }
 
     @Test
-    fun steppingWrapsBrowsesLockedOptionsAndRequestsOnlyUnlockedOnes() {
+    fun steppingStopsAtTheEndsBrowsesLockedOptionsAndRequestsOnlyUnlockedOnes() {
         val s = PaletteQualityState()
         s.set(mapped(), "1080p", "1080p")
         assertEquals(1, s.shownIndex)
+        assertFalse(s.atStart)
+        assertFalse(s.atEnd)
 
         // ‹ lands on the locked 4K option: shown, nothing requested.
         assertEquals(PaletteQualityState.Step.Cursor, s.step(-1))
         assertEquals("4k-vip", s.shownOption?.id)
         assertNull(s.pendingId)
         assertEquals("1080p", s.targetId)
+        assertTrue(s.atStart)
 
-        // ‹ again wraps to 720P and asks for it.
-        assertEquals(PaletteQualityState.Step.Request("720p"), s.step(-1))
+        // ‹ again: the first option is the end of the list, no wrap-around.
+        val r = s.revision
+        assertEquals(PaletteQualityState.Step.Limit, s.step(-1))
+        assertEquals("4k-vip", s.shownOption?.id)
+        assertEquals(r, s.revision)
+
+        // › back to the playing 1080P only moves the cursor; › again asks for 720P.
+        assertEquals(PaletteQualityState.Step.Cursor, s.step(1))
+        assertEquals(-1, s.cursor)
+        assertEquals(PaletteQualityState.Step.Request("720p"), s.step(1))
         assertEquals("720p", s.pendingId)
         assertTrue(s.isSwitching)
         assertTrue(s.shownIsPending)
-        assertEquals(-1, s.cursor)
+        assertTrue(s.atEnd)
+        assertEquals(PaletteQualityState.Step.Limit, s.step(1))
+        assertEquals("720p", s.pendingId)
 
-        // › wraps to the locked option, › again back to the playing 1080P: that cancels.
-        assertEquals(PaletteQualityState.Step.Cursor, s.step(1))
-        assertEquals("4k-vip", s.shownOption?.id)
-        assertFalse(s.shownIsPending)
-        assertEquals(PaletteQualityState.Step.Request("1080p"), s.step(1))
+        // ‹ from the pending 720P back onto the playing 1080P cancels the switch.
+        assertEquals(PaletteQualityState.Step.Request("1080p"), s.step(-1))
         assertNull(s.pendingId)
         assertFalse(s.isSwitching)
+        assertEquals("1080p", s.shownOption?.id)
+    }
+
+    @Test
+    fun aBigStepStopsAtTheEndInsteadOfWrapping() {
+        val s = PaletteQualityState()
+        s.set(mapped(), "1080p", "1080p")
+        assertEquals(PaletteQualityState.Step.Request("720p"), s.step(5))
+        assertEquals(PaletteQualityState.Step.Cursor, s.step(-5))
+        assertEquals("4k-vip", s.shownOption?.id)
+        // Stepping never changes the plugin's order.
+        assertEquals(listOf("4k-vip", "1080p", "720p"), s.options.map { it.id })
+        // Ends are only reported for a stepper.
+        s.set(mapped(listOf(QualityOption("1080p", "1080P", selected = true))), "1080p", "1080p")
+        assertFalse(s.atStart)
+        assertFalse(s.atEnd)
+    }
+
+    @Test
+    fun theSuffixTurnsFromSoonToSwitchingOnceThePlayerFetches() {
+        val three = mapped(
+            listOf(QualityOption("1080p", "1080P", selected = true), QualityOption("720p", "720P"), QualityOption("480p", "480P")),
+        )
+        val s = PaletteQualityState()
+        s.set(three, "1080p", "1080p")
+        s.step(1)
+        assertTrue(s.shownIsPending)
+        assertFalse(s.shownIsApplying)
+        s.step(1) // the viewer moved on to 480P before 720P started
+        assertEquals("480p", s.pendingId)
+        // The player reports the older choice: ignored, the newer one is on its way.
+        assertFalse(s.markApplying("720p"))
+        assertFalse(s.shownIsApplying)
+        assertTrue(s.markApplying("480p"))
+        assertTrue(s.shownIsApplying)
+        assertFalse(s.markApplying("480p"))
+        assertFalse(s.markApplying("1080p")) // already playing
+        // A swap landing for another request keeps the applying choice.
+        s.settle("720p", "720p", null)
+        assertEquals("480p", s.pendingId)
+        assertTrue(s.shownIsApplying)
+        s.settle("480p", "480p", null)
+        assertNull(s.pendingId)
+        assertNull(s.applyingId)
+
+        // A choice made during a swap starts after it lands: it becomes the pending one.
+        assertTrue(s.markApplying("1080p"))
+        assertEquals("1080p", s.pendingId)
+        assertTrue(s.shownIsApplying)
+        // Stepping to a new choice drops 「切换中」 until the player starts that one.
+        s.step(1)
+        assertEquals("720p", s.pendingId)
+        assertFalse(s.shownIsApplying)
+    }
+
+    @Test
+    fun aFailedLoadMakesTheRowUnavailableUntilTheNextAnswer() {
+        val s = PaletteQualityState()
+        s.setUnavailable()
+        assertEquals(QualityRowMode.UNAVAILABLE, s.mode)
+        assertFalse(s.selectable)
+        assertEquals(PaletteQualityState.Step.None, s.step(1))
+        assertFalse(s.markApplying("720p"))
+        s.set(mapped(), "1080p", "1080p")
+        assertEquals(QualityRowMode.STEPPER, s.mode)
+        s.setUnavailable()
+        s.clear()
+        assertEquals(QualityRowMode.LOADING, s.mode)
     }
 
     @Test
@@ -282,6 +399,7 @@ class PaletteQualityTest {
         c.setQualityOptions(mapped(), "1080p", "1080p")
         assertEquals("1080P 高码率", c.qualityValueLabel)
         assertNull(c.qualityValueSuffix)
+        assertFalse(c.qualityRowPending)
 
         val onLocked = c.stepRow(2, -1)
         assertTrue(onLocked.changed)
@@ -289,19 +407,72 @@ class PaletteQualityTest {
         assertEquals("4K 超清", c.qualityValueLabel)
         assertEquals("需要会员", c.qualityValueSuffix)
 
-        val req = c.stepRow(2, -1)
+        // The first option is the end: a limit buzz, nothing changes.
+        val limit = c.stepRow(2, -1)
+        assertFalse(limit.changed)
+        assertNull(limit.qualityRequestId)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, limit.hapticKind)
+        assertEquals("4K 超清", c.qualityValueLabel)
+
+        assertNull(c.stepRow(2, 1).qualityRequestId) // back on the playing 1080P
+        val req = c.stepRow(2, 1)
         assertEquals("720p", req.qualityRequestId)
         assertTrue(req.clickSound)
         assertEquals("720P 流畅", c.qualityValueLabel)
+        // Waiting out the settle delay, then fetching.
+        assertEquals("即将切换", c.qualityValueSuffix)
+        assertTrue(c.qualityRowPending)
+        c.onQualityApplying("720p")
         assertEquals("切换中", c.qualityValueSuffix)
         assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
 
         c.onQualitySettled("720p", "720p", null)
         assertEquals("720P 流畅", c.qualityValueLabel)
         assertNull(c.qualityValueSuffix)
+        assertFalse(c.qualityRowPending)
 
         val reset = c.resetRow(2)
         assertEquals("1080p", reset.qualityRequestId)
+    }
+
+    @Test
+    fun theErrorStripOpensTheQualityRowOnPageZero() {
+        val c = pluginController()
+        c.setQualityOptions(mapped(), "1080p", "1080p")
+        c.stepRow(2, -1) // browsing the locked 4K
+        assertEquals("4K 超清", c.qualityValueLabel)
+        assertTrue(c.showQualityRow().changed)
+        // The stepper starts on the playing quality.
+        assertEquals("1080P 高码率", c.qualityValueLabel)
+
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        assertTrue(c.showQualityRow().changed)
+        assertEquals(XrShared.PALETTE_TAB_SUBTITLE, c.activeTab)
+        assertEquals(0, c.subtitlePage)
+        assertEquals(0, c.danmakuPage)
+        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+
+        c.stepPage(-1)
+        assertTrue(c.showQualityRow().changed)
+        assertEquals(0, c.subtitlePage)
+
+        // Local playback has no 清晰度 row: nothing happens.
+        val legacy = PaletteController()
+        legacy.selectTab(XrShared.PALETTE_TAB_3D)
+        assertFalse(legacy.showQualityRow().changed)
+        assertEquals(XrShared.PALETTE_TAB_3D, legacy.activeTab)
+    }
+
+    @Test
+    fun aFailedLoadGreysTheRowWithItsReason() {
+        val c = pluginController()
+        c.setQualityOptions(mapped(), "1080p", "1080p")
+        c.setQualityUnavailable()
+        assertEquals("现在不能切换清晰度", c.qualityDisabledReason)
+        assertEquals(0, c.activeRowMask() and 0b0100)
+        assertEquals(PaletteActionResult(), c.stepRow(2, 1))
+        c.clearQualityOptions()
+        assertEquals("读取中…", c.qualityDisabledReason)
     }
 
     @Test
@@ -309,13 +480,19 @@ class PaletteQualityTest {
         val c = pluginController()
         c.setQualityOptions(mapped(), "1080p", "1080p")
         assertEquals("720p", click(c, stepperRightX, rowY(2)).qualityRequestId)
-        assertNull(click(c, stepperRightX, rowY(2)).qualityRequestId) // locked 4K
-        assertEquals("4K 超清", c.qualityValueLabel)
-        // Stick step on the hovered row, from the locked cursor back to 1080P: cancels 720P.
-        assertEquals("1080p", hover(c, stepperLeftX + 200, rowY(2), rowStep = 1).qualityRequestId)
+        // › on the last option: stays on 720P (no wrap to the locked 4K).
+        assertNull(click(c, stepperRightX, rowY(2)).qualityRequestId)
+        assertEquals("720P 流畅", c.qualityValueLabel)
+        assertEquals("720p", c.quality.pendingId)
+        // Stick step on the hovered row, back onto the playing 1080P: cancels 720P.
+        assertEquals("1080p", hover(c, stepperLeftX + 200, rowY(2), rowStep = -1).qualityRequestId)
         assertNull(c.quality.pendingId)
-        assertNull(click(c, stepperLeftX, rowY(2)).qualityRequestId) // locked 4K again
-        assertEquals("720p", click(c, stepperLeftX, rowY(2)).qualityRequestId)
+        assertNull(click(c, stepperLeftX, rowY(2)).qualityRequestId) // locked 4K
+        assertEquals("4K 超清", c.qualityValueLabel)
+        assertNull(click(c, stepperLeftX, rowY(2)).qualityRequestId) // first option: stays
+        assertEquals("4K 超清", c.qualityValueLabel)
+        assertNull(click(c, stepperRightX, rowY(2)).qualityRequestId) // back on 1080P
+        assertEquals("720p", click(c, stepperRightX, rowY(2)).qualityRequestId)
         c.onQualitySettled("720p", "720p", null)
         assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
         assertEquals("1080p", click(c, resetX, rowY(2)).qualityRequestId)
@@ -464,6 +641,7 @@ class PaletteQualityTest {
             R.string.vr_palette_quality_loading to d.qualityLoadingReason,
             R.string.vr_palette_quality_default to d.qualityDefaultLabel,
             R.string.vr_palette_quality_switching to d.qualitySwitchingSuffix,
+            R.string.vr_palette_quality_pending to d.qualityPendingSuffix,
             R.string.vr_palette_quality_locked_fallback to d.qualityLockedFallback,
             R.string.vr_palette_sub_more_style to d.subtitleMoreStyle,
             R.string.vr_palette_sub_more_offset_depth to d.subtitleMoreOffsetDepth,
