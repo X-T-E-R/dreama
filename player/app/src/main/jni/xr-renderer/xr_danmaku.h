@@ -184,7 +184,7 @@ typedef struct {
     int surroundProjFailed;
     int drawnSurroundProj;
     XrView surroundProjViews[2];
-    float surroundVerts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 5];
+    float surroundVerts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 6];
 } DanmakuState;
 
 struct XrCtx;

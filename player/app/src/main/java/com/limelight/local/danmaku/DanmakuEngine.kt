@@ -222,7 +222,7 @@ class DanmakuEngine(
         val scaleCap = min(1.0f, MAX_SCROLL_DEG_PER_SEC / max(0.01f, rawMidSpeed * 1.1f))
         val speedDegPerSec = rawMidSpeed * scaleCap
 
-        // Horizontal glyph scale for surround band (1.0f now that the band pitches up to face the eyes).
+        // Compensate the conical surround band's cos(centerElev) midline radius so glyphs keep 1:1 visual aspect.
         val centerElevDeg = (zone.topElevDeg + zone.botElevDeg) * 0.5f
         val horizAspectScale = if (zone.effectivePos == DanmakuPosition.SURROUND) {
             DanmakuDepthMath.surroundHorizScale(centerElevDeg)

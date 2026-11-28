@@ -57,8 +57,11 @@
 #define OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG 4.0f
 #define OVERLAY_SURROUND_STACK_CLEARANCE_DEG  2.0f
 #define OVERLAY_SURROUND_REANCHOR_DIST_M  0.5f
-#define OVERLAY_SURROUND_FLAT_SEG_MAX_DEG 6.0f
-#define OVERLAY_SURROUND_MAX_SEGMENTS     32
+#define OVERLAY_SURROUND_FLAT_SEG_MAX_DEG 1.875f
+#define OVERLAY_SURROUND_MAX_SEGMENTS     96
+// Hinged ABOVE/BELOW strip facing tilt cap (deg relative to screen) & rigid-cylinder hinge deviation limit (m)
+#define OVERLAY_STRIP_MAX_HINGE_TILT_DEG  35.0f
+#define OVERLAY_STRIP_CYL_HINGE_DEV_MAX_M 0.002f
 // Off-picture soft dark backing (#0E0F12, 2 deg soft edges, max 40%, 300 ms ease, §6.13)
 #define OVERLAY_BACKING_MAX_ALPHA         0.40f
 #define OVERLAY_BACKING_FEATHER_DEG       2.0f
@@ -152,16 +155,25 @@ typedef struct {
 
 // Computed OpenXR layer placement for a screen-anchored or viewer-centred overlay surface.
 typedef struct {
-    int useCylinder;     // 1 -> submit XrCompositionLayerCylinderKHR, 0 -> XrCompositionLayerQuad
-    // Cylinder fields (when useCylinder == 1)
+    int useCylinder;     // 1 -> submit XrCompositionLayerCylinderKHR, 0 -> Quad or conical projection
+    // Cylinder / frustum axis fields (used when useCylinder == 1 or useConicalProjection == 1)
     XrPosef axisPose;
     float radius;
     float centralAngle;
     float aspectRatio;   // width / height of the active overlay region
-    // Quad fields (when useCylinder == 0)
+    // Quad / centre-pose fields (quad when !useCylinder && !useConicalProjection; band centre pose when conical)
     XrPosef quadPose;
     float quadWidth;
     float quadHeight;
+    // Conical-frustum projection metadata (used when useConicalProjection == 1:
+    // constant-elevation conical SURROUND band and hinged curved ABOVE/BELOW strips)
+    int useConicalProjection;
+    float conicalTiltRad;      // pitch about each segment's local +X axis (rad)
+    float conicalBaseRadius;   // horizontal circle radius at hinge / midline t=0 (m)
+    float conicalHingeOffsetY; // y offset of hinge / midline circle in axisPose local frame (m)
+    float conicalHingeOffsetS; // signed distance from hinge circle to segment centre along segment +Y (m)
+    float conicalBandHeight;   // physical height along the cone generator (m)
+    float conicalChordTolM;    // >0 caps chord-to-arc deviation (m) for adaptive segment density
 } OverlaySurfaceGeom;
 
 // Inputs to the G5a danmaku zone geometry & narrowing solver (§6.13).
@@ -424,10 +436,12 @@ typedef struct {
     Vec3 pos;
 } OverlaySurroundAnchor;
 
-// One flat tangent segment (<= 6 deg) for the !cylinderSupported surround band fallback.
+// One flat trapezoid segment of a conical frustum (conical SURROUND band or hinged curved strip).
 typedef struct {
     XrPosef pose;
-    float width;
+    float width;     // midline width (m)
+    float topWidth;  // top-rim width (m) for watertight conical frustum
+    float botWidth;  // bottom-rim width (m) for watertight conical frustum
     float height;
     float u0;
     float u1;
@@ -435,10 +449,22 @@ typedef struct {
 
 // Surround danmaku band pure-C geometry helpers (S1/R6/R7).
 float overlaySurroundRadiusM(float screenDistM);
-// Horizontal glyph scale for the surround band. Since the surround cylinder pitches upward by
-// centerElevDeg to face the viewer's eyes perpendicularly at radius R, glyphs already render
-// at 1:1 natural visual aspect (returns 1.0f).
+// Mirrors DanmakuDepthMath.surroundHorizScale (Kotlin): compensates the conical surround band's
+// r * cos(centerElev) midline radius so glyphs keep exact 1:1 visual aspect ratio.
 float overlaySurroundHorizScale(float centerElevDeg);
+// Computes the minimum world elevation (deg) of the screen's bottom edge across its full width
+// relative to anchorPos (prevents wide curved/tilted/rolled screen corners from clipping surround).
+float overlayComputeScreenBottomWorldElevDeg(Vec3 anchorPos, XrPosef screenPose,
+                                             float screenWidth, float screenHeight,
+                                             float screenRadius, int screenCurved,
+                                             float fallbackElevDeg);
+// Computes the minimum world elevation (deg) of the under-screen stack bottom (subtitles + bar)
+// across the screen's full width relative to anchorPos.
+float overlayComputeUnderScreenStackBottomWorldElevDeg(Vec3 anchorPos, XrPosef screenPose,
+                                                       float screenWidth, float screenRadius,
+                                                       int screenCurved, float screenDistM,
+                                                       float stackBotRelDeg,
+                                                       float fallbackElevDeg);
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos, int headValid, int forceReanchor);
 void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
                                           float* outCenterElevDeg, float* outTopElevDeg,

@@ -3974,7 +3974,7 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
         Vec3 aimDir = quatRotate(f->aimPoses[src].orientation, fwdLocal);
         // Measure aim elevation in the screen's own frame so gap drags follow tilted/rolled
-        // screens 1:1 (bit-for-bit identical to world elevation when screen pitch == 0 & roll == 0).
+        // screens 1:1 (numerically matches world elevation when screen pitch == 0 & roll == 0).
         Vec3 aimInScreen = quatRotate(quatConj(ctx->screenPose.orientation), aimDir);
         float horiz = sqrtf(aimInScreen.x * aimInScreen.x + aimInScreen.z * aimInScreen.z);
         in.aimElevDeg = atan2f(aimInScreen.y, horiz > 1e-4f ? horiz : 1e-4f)

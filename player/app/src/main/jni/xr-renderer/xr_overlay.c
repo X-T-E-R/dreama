@@ -1537,9 +1537,81 @@ float overlaySurroundRadiusM(float screenDistM) {
     return r;
 }
 
+// Mirrors DanmakuDepthMath.surroundHorizScale (Kotlin): compensates the conical surround band's
+// r * cos(centerElev) midline radius so glyphs keep exact 1:1 visual aspect ratio.
 float overlaySurroundHorizScale(float centerElevDeg) {
-    (void)centerElevDeg;
-    return 1.0f;
+    float e = clampf(centerElevDeg, -65.0f, 65.0f);
+    float c = cosf(degToRad(e));
+    if (c < 0.35f) {
+        c = 0.35f;
+    }
+    return 1.0f / c;
+}
+
+float overlayComputeScreenBottomWorldElevDeg(Vec3 anchorPos, XrPosef screenPose,
+                                             float screenWidth, float screenHeight,
+                                             float screenRadius, int screenCurved,
+                                             float fallbackElevDeg) {
+    static const float SAMPLE_U[5] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+    float minElev = 90.0f;
+    int any = 0;
+    for (int i = 0; i < 5; i++) {
+        Vec3 pt = screenPoint(SAMPLE_U[i], 1.0f, screenPose, screenWidth, screenHeight,
+                              screenRadius, screenCurved);
+        Vec3 toPt = vecSub(pt, anchorPos);
+        float horiz = sqrtf(toPt.x * toPt.x + toPt.z * toPt.z);
+        if (horiz > 1e-4f || fabsf(toPt.y) > 1e-4f) {
+            float elev = atan2f(toPt.y, horiz) * (180.0f / (float)M_PI);
+            if (!any || elev < minElev) {
+                minElev = elev;
+                any = 1;
+            }
+        }
+    }
+    return any ? minElev : fallbackElevDeg;
+}
+
+float overlayComputeUnderScreenStackBottomWorldElevDeg(Vec3 anchorPos, XrPosef screenPose,
+                                                       float screenWidth, float screenRadius,
+                                                       int screenCurved, float screenDistM,
+                                                       float stackBotRelDeg,
+                                                       float fallbackElevDeg) {
+    static const float SAMPLE_U[5] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+    float clampedRel = clampf(stackBotRelDeg, -82.0f, 82.0f);
+    float dRef = screenDistM > 0.25f ? screenDistM : SCREEN_DIST_DEFAULT_M;
+    float yLocal = dRef * tanf(degToRad(clampedRel));
+    float minElev = 90.0f;
+    int any = 0;
+    for (int i = 0; i < 5; i++) {
+        float u = SAMPLE_U[i];
+        Vec3 local;
+        local.y = yLocal;
+        if (screenCurved && screenRadius > 1e-4f) {
+            float angle = (u - 0.5f) * cylinderAngle(screenWidth, screenRadius);
+            local.x = screenRadius * sinf(angle);
+            local.z = screenRadius * (1.0f - cosf(angle));
+        }
+        else {
+            local.x = (u - 0.5f) * screenWidth;
+            local.z = 0.0f;
+        }
+        Vec3 off = quatRotate(screenPose.orientation, local);
+        Vec3 pt = {
+            screenPose.position.x + off.x,
+            screenPose.position.y + off.y,
+            screenPose.position.z + off.z
+        };
+        Vec3 toPt = vecSub(pt, anchorPos);
+        float horiz = sqrtf(toPt.x * toPt.x + toPt.z * toPt.z);
+        if (horiz > 1e-4f || fabsf(toPt.y) > 1e-4f) {
+            float elev = atan2f(toPt.y, horiz) * (180.0f / (float)M_PI);
+            if (!any || elev < minElev) {
+                minElev = elev;
+                any = 1;
+            }
+        }
+    }
+    return any ? minElev : fallbackElevDeg;
 }
 
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos,
@@ -1609,6 +1681,7 @@ void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows,
 int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
                                   int cylinderSupported, const OverlayDanmakuZoneLayout* layout,
                                   OverlaySurfaceGeom* out) {
+    (void)cylinderSupported;
     if (out == NULL || layout == NULL || layout->widthDeg <= 1.0f || layout->heightDeg <= 0.1f) {
         return 0;
     }
@@ -1621,37 +1694,54 @@ int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float scre
         return 0;
     }
     float centerElevDeg = 0.5f * (topElevDeg + botElevDeg);
+    float centerRad = degToRad(centerElevDeg);
     float halfSpanRad = degToRad(0.5f * (topElevDeg - botElevDeg));
-    float cylH = 2.0f * r * tanf(halfSpanRad);
-    if (cylH <= 1e-4f) {
+    float bandH = 2.0f * r * tanf(halfSpanRad);
+    if (bandH <= 1e-4f) {
         return 0;
     }
     float centralAngle = clampf(degToRad(layout->widthDeg), 1e-3f, CYLINDER_MAX_ANGLE);
-    float arcW = r * centralAngle;
+    float baseRadius = r * cosf(centerRad);
+    if (baseRadius < 0.05f) baseRadius = 0.05f;
+    float arcW = baseRadius * centralAngle;
 
     // Screen azimuth relative to viewer anchor around world up (+Y):
-    // OpenXR cylinder u=0.5 sits along local -Z, and rotating (0,0,-1) by yaw around +Y gives
+    // Cone u=0.5 sits along local -Z, and rotating (0,0,-1) by yaw around +Y gives
     // (-sin(yaw), 0, -cos(yaw)), so yaw = atan2(-dx, -dz) aligns u=0.5 straight with the screen.
     float dx = screenPose.position.x - anchorPos.x;
     float dz = screenPose.position.z - anchorPos.z;
     float yaw = (dx * dx + dz * dz > 1e-6f)
             ? atan2f(-dx, -dz) : screenPoseYaw(screenPose.orientation);
-    // Pitch the surround cylinder by centerElevDeg around its local +X axis so the band centre
-    // (u=0.5, v=0.5 at local (0, 0, -r)) sits at exact elevation centerElevDeg and distance r
-    // from anchorPos, with its inward surface normal (+Z) pointing directly at the viewer's eyes.
     Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
     Vec3 localRight = { 1.0f, 0.0f, 0.0f };
     XrQuaternionf yawQ = axisAngleQuat(worldUp, yaw);
-    XrQuaternionf pitchQ = axisAngleQuat(localRight, degToRad(centerElevDeg));
+    XrQuaternionf centerOri = quatNorm(quatMul(yawQ, axisAngleQuat(localRight, centerRad)));
+    Vec3 centerOff = quatRotate(centerOri, (Vec3){ 0.0f, 0.0f, -r });
 
-    out->useCylinder = cylinderSupported ? 1 : 0;
-    out->axisPose.orientation = quatNorm(quatMul(yawQ, pitchQ));
+    // Constant-elevation conical band rendered through the stereo projection-layer path
+    // (also when cylinderSupported == 1) so every azimuth keeps constant elevation centerElevDeg,
+    // distance r from anchorPos, zero text roll, and inward surface normal pointing at anchorPos.
+    out->useCylinder = 0;
+    out->useConicalProjection = 1;
+    out->axisPose.orientation = yawQ;
     out->axisPose.position.x = anchorPos.x;
     out->axisPose.position.y = anchorPos.y;
     out->axisPose.position.z = anchorPos.z;
     out->radius = r;
     out->centralAngle = centralAngle;
-    out->aspectRatio = arcW / cylH;
+    out->aspectRatio = arcW / bandH;
+    out->quadPose.orientation = centerOri;
+    out->quadPose.position.x = anchorPos.x + centerOff.x;
+    out->quadPose.position.y = anchorPos.y + centerOff.y;
+    out->quadPose.position.z = anchorPos.z + centerOff.z;
+    out->quadWidth = arcW;
+    out->quadHeight = bandH;
+    out->conicalTiltRad = centerRad;
+    out->conicalBaseRadius = baseRadius;
+    out->conicalHingeOffsetY = r * sinf(centerRad);
+    out->conicalHingeOffsetS = 0.0f;
+    out->conicalBandHeight = bandH;
+    out->conicalChordTolM = 0.0f;
     return 1;
 }
 
@@ -1663,25 +1753,92 @@ int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
         return 0;
     }
     float spanDeg = cylSurf->centralAngle * (180.0f / (float)M_PI);
-    int n = (int)ceilf((spanDeg / OVERLAY_SURROUND_FLAT_SEG_MAX_DEG) - 1e-4f);
+    float maxSegDeg = OVERLAY_SURROUND_FLAT_SEG_MAX_DEG;
+    if (cylSurf->useConicalProjection && cylSurf->conicalChordTolM > 1e-5f
+            && cylSurf->conicalBaseRadius > 0.05f) {
+        // Bound tangent-to-arc deviation r * (1 / cos(halfA) - 1) <= conicalChordTolM
+        float cosMax = 1.0f / (1.0f + cylSurf->conicalChordTolM / cylSurf->conicalBaseRadius);
+        if (cosMax < 1.0f && cosMax > 0.5f) {
+            float adaptiveDeg = 2.0f * acosf(cosMax) * (180.0f / (float)M_PI);
+            if (adaptiveDeg < maxSegDeg) {
+                maxSegDeg = adaptiveDeg;
+            }
+        }
+    }
+    int n = (int)ceilf((spanDeg / maxSegDeg) - 1e-4f);
     if (n < 1) n = 1;
     if (n > maxSegs) n = maxSegs;
     if (n > OVERLAY_SURROUND_MAX_SEGMENTS) n = OVERLAY_SURROUND_MAX_SEGMENTS;
 
-    float r = cylSurf->radius;
     float segAngle = cylSurf->centralAngle / (float)n;
-    float segW = 2.0f * r * tanf(segAngle * 0.5f);
-    float segH = (r * cylSurf->centralAngle) / cylSurf->aspectRatio;
-    // Right-multiplying around local +Y rotates around the pitched cylinder's own axis, so every
-    // projection fallback segment lies at distance r from axisPose.position and faces it head-on.
+    float tanHalfSeg = tanf(segAngle * 0.5f);
     Vec3 localUp = { 0.0f, 1.0f, 0.0f };
+    Vec3 localRight = { 1.0f, 0.0f, 0.0f };
+
+    if (cylSurf->useConicalProjection && cylSurf->conicalBandHeight > 1e-4f
+            && cylSurf->conicalBaseRadius > 1e-4f) {
+        // Unified watertight conical frustum around axisPose's +Y axis:
+        // Each segment yaws by localYaw about axisPose +Y, then pitches by conicalTiltRad
+        // about its own local +X (zero roll relative to axisPose!). Horizontal circle radius at
+        // signed distance t from hinge circle along segment +Y is R(t) = baseR - t * sin(tilt).
+        float tilt = cylSurf->conicalTiltRad;
+        float ct = cosf(tilt);
+        float st = sinf(tilt);
+        float baseR = cylSurf->conicalBaseRadius;
+        float s = cylSurf->conicalHingeOffsetS;
+        float segH = cylSurf->conicalBandHeight;
+        float tTop = s + segH * 0.5f;
+        float tBot = s - segH * 0.5f;
+        float rMid = baseR - s * st;
+        float rTop = baseR - tTop * st;
+        float rBot = baseR - tBot * st;
+        if (rMid < 0.05f) rMid = 0.05f;
+        if (rTop < 0.05f) rTop = 0.05f;
+        if (rBot < 0.05f) rBot = 0.05f;
+        float yMidLocal = cylSurf->conicalHingeOffsetY + s * ct;
+        float segW = 2.0f * rMid * tanHalfSeg;
+        float topW = 2.0f * rTop * tanHalfSeg;
+        float botW = 2.0f * rBot * tanHalfSeg;
+        XrQuaternionf pitchQ = axisAngleQuat(localRight, tilt);
+
+        for (int i = 0; i < n; i++) {
+            float u0 = (float)i / (float)n;
+            float u1 = (float)(i + 1) / (float)n;
+            float uMid = 0.5f * (u0 + u1);
+            // u=0 is left (+centralAngle/2 around axis +Y), u=1 is right (-centralAngle/2)
+            float localYaw = (0.5f - uMid) * cylSurf->centralAngle;
+            XrQuaternionf azQ = quatNorm(quatMul(cylSurf->axisPose.orientation,
+                                                 axisAngleQuat(localUp, localYaw)));
+            XrQuaternionf segOri = quatNorm(quatMul(azQ, pitchQ));
+            Vec3 localPos = {
+                -rMid * sinf(localYaw),
+                yMidLocal,
+                -rMid * cosf(localYaw)
+            };
+            Vec3 worldOff = quatRotate(cylSurf->axisPose.orientation, localPos);
+            outSegs[i].pose.orientation = segOri;
+            outSegs[i].pose.position.x = cylSurf->axisPose.position.x + worldOff.x;
+            outSegs[i].pose.position.y = cylSurf->axisPose.position.y + worldOff.y;
+            outSegs[i].pose.position.z = cylSurf->axisPose.position.z + worldOff.z;
+            outSegs[i].width = segW;
+            outSegs[i].topWidth = topW;
+            outSegs[i].botWidth = botW;
+            outSegs[i].height = segH;
+            outSegs[i].u0 = u0;
+            outSegs[i].u1 = u1;
+        }
+        return n;
+    }
+
+    float r = cylSurf->radius;
+    float segW = 2.0f * r * tanHalfSeg;
+    float segH = (r * cylSurf->centralAngle) / cylSurf->aspectRatio;
     Vec3 forwardAtR = { 0.0f, 0.0f, -r };
 
     for (int i = 0; i < n; i++) {
         float u0 = (float)i / (float)n;
         float u1 = (float)(i + 1) / (float)n;
         float uMid = 0.5f * (u0 + u1);
-        // u=0 is left (+centralAngle/2 around local +Y), u=1 is right (-centralAngle/2 around local +Y)
         float localYaw = (0.5f - uMid) * cylSurf->centralAngle;
         XrQuaternionf segOri = quatNorm(quatMul(cylSurf->axisPose.orientation,
                                                 axisAngleQuat(localUp, localYaw)));
@@ -1691,11 +1848,109 @@ int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
         outSegs[i].pose.position.y = cylSurf->axisPose.position.y + off.y;
         outSegs[i].pose.position.z = cylSurf->axisPose.position.z + off.z;
         outSegs[i].width = segW;
+        outSegs[i].topWidth = segW;
+        outSegs[i].botWidth = segW;
         outSegs[i].height = segH;
         outSegs[i].u0 = u0;
         outSegs[i].u1 = u1;
     }
     return n;
+}
+
+// Computes the hinged pitch angle around screenPose's local +X axis for an ABOVE or BELOW strip,
+// keeping the hinge edge nearest the screen unchanged while aiming the strip's centre normal at
+// the canonical viewer reference point (screenPlacementOrigin()), clamped to +/- 35 deg.
+static void computeStripHingeGeometry(XrPosef screenPose, float dEff, float zFront,
+                                      float tanTop, float tanBot, float spanRad,
+                                      int isAbove,
+                                      float* outTiltRad, float* outHeight,
+                                      float* outHingeY, float* outCenterOffsetS) {
+    float yHinge = isAbove ? (dEff * tanBot) : (dEff * tanTop);
+    Vec3 refWorld = screenPlacementOrigin();
+    Vec3 screenPos = { screenPose.position.x, screenPose.position.y, screenPose.position.z };
+    Vec3 refLocal = quatRotate(quatConj(screenPose.orientation), vecSub(refWorld, screenPos));
+    float ry = refLocal.y;
+    float rz = refLocal.z;
+    if (rz - zFront <= 0.05f) {
+        ry = 0.0f;
+        rz = zFront + dEff;
+    }
+    float dy = ry - yHinge;
+    float dz = rz - zFront;
+    float distHinge = sqrtf(dy * dy + dz * dz);
+    float halfSpan = 0.5f * spanRad;
+    float height = 2.0f * distHinge * sinf(halfSpan);
+    // Exact closed-form facing angle: s = +/- distHinge * sin(halfSpan) =>
+    // dot(R - C(phi), T(phi)) == 0 solves to phi = atan2(-dy, dz) +/- halfSpan.
+    float hingeElev = atan2f(-dy, dz);
+    float rawTilt = isAbove ? (hingeElev + halfSpan) : (hingeElev - halfSpan);
+    float maxTilt = degToRad(OVERLAY_STRIP_MAX_HINGE_TILT_DEG);
+    float tilt = clampf(rawTilt, -maxTilt, maxTilt);
+
+    *outTiltRad = tilt;
+    *outHeight = height;
+    *outHingeY = yHinge;
+    *outCenterOffsetS = isAbove ? (height * 0.5f) : (-height * 0.5f);
+}
+
+static int buildHingedCurvedStrip(XrPosef screenPose, float dEff, float zCenter,
+                                  float r, float ovAngle, float tanTop, float tanBot,
+                                  float spanRad, int isAbove, OverlaySurfaceGeom* out) {
+    float tiltRad = 0.0f, stripH = 0.0f, yHinge = 0.0f, offsetS = 0.0f;
+    computeStripHingeGeometry(screenPose, dEff, zCenter, tanTop, tanBot, spanRad,
+                              isAbove, &tiltRad, &stripH, &yHinge, &offsetS);
+    if (stripH <= 1e-4f || r * ovAngle <= 1e-4f) {
+        return 0;
+    }
+    float ct = cosf(tiltRad);
+    float st = sinf(tiltRad);
+    XrQuaternionf tiltQ = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, tiltRad);
+    XrQuaternionf centerOri = quatNorm(quatMul(screenPose.orientation, tiltQ));
+
+    // Check whether a rigidly tilted circular cylinder keeps the curved hinge edge within 2 mm
+    // of the unpitched screen-edge circle across the full width: max dev = 2 * sagitta * sin(|tilt|/2).
+    float sagitta = r * (1.0f - cosf(ovAngle * 0.5f));
+    float maxHingeDevM = 2.0f * sagitta * sinf(fabsf(tiltRad) * 0.5f);
+    if (maxHingeDevM <= OVERLAY_STRIP_CYL_HINGE_DEV_MAX_M) {
+        Vec3 axisLocal = {
+            0.0f,
+            yHinge + offsetS * ct - r * st,
+            zCenter + offsetS * st + r * ct
+        };
+        out->useCylinder = 1;
+        out->useConicalProjection = 0;
+        out->axisPose = localOffset(screenPose, axisLocal);
+        out->axisPose.orientation = centerOri;
+        out->radius = r;
+        out->centralAngle = ovAngle;
+        out->aspectRatio = (r * ovAngle) / stripH;
+        return 1;
+    }
+
+    // Rigid tilted cylinder would deviate > 2 mm along the curved hinge edge: use a watertight
+    // conical frustum around screenPose's +Y axis hinged along the exact curved hinge arc.
+    float rMid = r - offsetS * st;
+    if (rMid < 0.05f) rMid = 0.05f;
+    Vec3 axisLocal = { 0.0f, yHinge, zCenter + r };
+    Vec3 centerLocal = { 0.0f, yHinge + offsetS * ct, zCenter + offsetS * st };
+
+    out->useCylinder = 0;
+    out->useConicalProjection = 1;
+    out->axisPose = localOffset(screenPose, axisLocal);
+    out->radius = r;
+    out->centralAngle = ovAngle;
+    out->aspectRatio = (rMid * ovAngle) / stripH;
+    out->quadPose = localOffset(screenPose, centerLocal);
+    out->quadPose.orientation = centerOri;
+    out->quadWidth = rMid * ovAngle;
+    out->quadHeight = stripH;
+    out->conicalTiltRad = tiltRad;
+    out->conicalBaseRadius = r;
+    out->conicalHingeOffsetY = 0.0f;
+    out->conicalHingeOffsetS = offsetS;
+    out->conicalBandHeight = stripH;
+    out->conicalChordTolM = 0.001f;
+    return 1;
 }
 
 int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
@@ -1731,18 +1986,26 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
     }
 
     int canCurve = cylinderSupported ? 1 : 0;
+    int isStrip = (layout->effectivePos == DANMAKU_POS_ABOVE
+                   || layout->effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
+    int isAbove = (layout->effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
+    float spanRad = topRelRad - botRelRad;
 
-    // Case 1 (§6.13): Viewer-centred cylinder of radius d_mid when W > S + 10 deg
+    // Case 1 (§6.13): Viewer-centred curved surface of radius d_mid when W > S + 10 deg
     if (layout->isViewerCylinder && canCurve) {
         float r = dMid;
         float centralAngle = clampf(degToRad(layout->widthDeg), 1e-3f, CYLINDER_MAX_ANGLE);
+        if (isStrip) {
+            return buildHingedCurvedStrip(screenPose, dMid, d - dMid, r, centralAngle,
+                                          tanTop, tanBot, spanRad, isAbove, out);
+        }
         float yCenter = 0.5f * r * (tanTop + tanBot);
         float cylH = r * (tanTop - tanBot);
         float arcW = r * centralAngle;
         if (cylH <= 1e-4f || arcW <= 1e-4f) {
             return 0;
         }
-        // Axis passes through viewer eye (screenPose + normal * D), shifted vertically by yCenter
+        // CROSS stays coplanar with screenPose; axis passes through viewer eye (screenPose + normal * D)
         Vec3 axisLocal = { 0.0f, yCenter, d };
         out->useCylinder = 1;
         out->axisPose = localOffset(screenPose, axisLocal);
@@ -1752,7 +2015,7 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
         return 1;
     }
 
-    // Case 2: Screen-matching coaxial cylinder when W <= S + 10 deg and screen is curved
+    // Case 2: Screen-matching coaxial curved surface when W <= S + 10 deg and screen is curved
     if (canCurve && screenCurved && screenRadius > 1e-4f) {
         float screenAngle = cylinderAngle(screenWidth, screenRadius);
         float sFov = screenFovFromPlacement(screenWidth, d, screenRadius, 1);
@@ -1761,8 +2024,11 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
         float distRatio = dMid / d;
         float r = screenRadius * distRatio;
         if (r < 0.10f) r = 0.10f;
-        // Center of cylinder surface sits at zCenter = D - dMid in front of screenPose
         float zCenter = d - dMid;
+        if (isStrip) {
+            return buildHingedCurvedStrip(screenPose, dMid, zCenter, r, ovAngle,
+                                          tanTop, tanBot, spanRad, isAbove, out);
+        }
         float yCenter = 0.5f * dMid * (tanTop + tanBot);
         float cylH = dMid * (tanTop - tanBot);
         float arcW = r * ovAngle;
@@ -1794,6 +2060,28 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
         zFront = d - dQuad;
     }
     float quadW = 2.0f * dQuad * tanf(degToRad(layout->widthDeg * 0.5f));
+    if (isStrip) {
+        float tiltRad = 0.0f, quadH = 0.0f, yHinge = 0.0f, offsetS = 0.0f;
+        computeStripHingeGeometry(screenPose, dQuad, zFront, tanTop, tanBot, spanRad,
+                                  isAbove, &tiltRad, &quadH, &yHinge, &offsetS);
+        if (quadW <= 1e-4f || quadH <= 1e-4f) {
+            return 0;
+        }
+        Vec3 quadLocal = {
+            0.0f,
+            yHinge + offsetS * cosf(tiltRad),
+            zFront + offsetS * sinf(tiltRad)
+        };
+        XrQuaternionf tiltQ = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, tiltRad);
+        out->useCylinder = 0;
+        out->quadPose = localOffset(screenPose, quadLocal);
+        out->quadPose.orientation = quatNorm(quatMul(screenPose.orientation, tiltQ));
+        out->quadWidth = quadW;
+        out->quadHeight = quadH;
+        out->aspectRatio = quadW / quadH;
+        return 1;
+    }
+
     float quadH = dQuad * (tanTop - tanBot);
     float quadY = 0.5f * dQuad * (tanTop + tanBot);
     if (quadW <= 1e-4f || quadH <= 1e-4f) {
@@ -2204,7 +2492,52 @@ int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
     float u = -1.0f, v = -1.0f;
     float tHit = -1.0f;
 
-    if (!surf->useCylinder) {
+    if (surf->useConicalProjection) {
+        OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
+        int nSeg = overlayBuildSurroundFlatSegments(surf, segs, OVERLAY_SURROUND_MAX_SEGMENTS);
+        if (nSeg <= 0) {
+            return 0;
+        }
+        float bestT = 1e9f;
+        float bestU = -1.0f;
+        float bestV = -1.0f;
+        int found = 0;
+        for (int i = 0; i < nSeg; i++) {
+            const OverlaySurroundSegment* s = &segs[i];
+            if (s->height <= 1e-4f) continue;
+            float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
+            float botW = s->botWidth > 1e-4f ? s->botWidth : s->width;
+            if (topW <= 1e-4f && botW <= 1e-4f) continue;
+            XrQuaternionf invQ = quatConj(s->pose.orientation);
+            Vec3 pPos = { s->pose.position.x, s->pose.position.y, s->pose.position.z };
+            Vec3 oLoc = quatRotate(invQ, vecSub(rayO, pPos));
+            Vec3 dLoc = quatRotate(invQ, rayD);
+            if (fabsf(dLoc.z) < 1e-5f) continue;
+            float t = -oLoc.z / dLoc.z;
+            if (t <= 0.05f || t > 30.0f || t >= bestT) continue;
+            float hx = oLoc.x + t * dLoc.x;
+            float hy = oLoc.y + t * dLoc.y;
+            float sv = 0.5f - hy / s->height;
+            if (sv < -1e-4f || sv > 1.0f + 1e-4f) continue;
+            float svClamped = clampf(sv, 0.0f, 1.0f);
+            float wAtV = topW + svClamped * (botW - topW);
+            if (wAtV <= 1e-4f) continue;
+            float uFrac = hx / wAtV + 0.5f;
+            if (uFrac < -1e-4f || uFrac > 1.0f + 1e-4f) continue;
+            float uClamped = clampf(uFrac, 0.0f, 1.0f);
+            bestT = t;
+            bestU = s->u0 + uClamped * (s->u1 - s->u0);
+            bestV = svClamped;
+            found = 1;
+        }
+        if (!found) {
+            return 0;
+        }
+        u = bestU;
+        v = bestV;
+        tHit = bestT;
+    }
+    else if (!surf->useCylinder) {
         if (surf->quadWidth <= 1e-4f || surf->quadHeight <= 1e-4f) {
             return 0;
         }
@@ -2249,20 +2582,35 @@ int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
             return 0;
         }
         float sqrtD = sqrtf(disc);
-        // Always pick the concave inner-wall exit root t2 = (-b + sqrtD) / (2a), matching
-        // screenProject() in xr_math.c: for rays inside the cylinder t1 < 0 < t2, and for
-        // off-axis/tilted rays starting outside the cylinder t1 hits the convex back-face
-        // while t2 hits the visible front concave wall.
-        float t = (-b + sqrtD) / (2.0f * a);
-        if (t <= 0.05f || t > 30.0f) {
-            return 0;
+        float t1 = (-b - sqrtD) / (2.0f * a);
+        float t2 = (-b + sqrtD) / (2.0f * a);
+        // Select cylinder root by ray origin:
+        // - Inside cylinder (c < 0): far root t2 is the unique forward concave-wall intersection.
+        // - Outside cylinder (c >= 0): try near root t1 first (hits front z < 0 arc from outside),
+        //   falling back to far root t2 when t1 lands on the unused back half (z >= 0).
+        float t = -1.0f;
+        if (c < 0.0f) {
+            if (t2 > 0.05f && t2 <= 30.0f && (oLoc.z + t2 * dLoc.z) < 0.0f) {
+                t = t2;
+            }
         }
-        float hz = oLoc.z + t * dLoc.z;
-        if (hz >= 0.0f) {
+        else {
+            float candidates[2] = { t1, t2 };
+            for (int i = 0; i < 2; i++) {
+                float tc = candidates[i];
+                if (tc <= 0.05f || tc > 30.0f) continue;
+                if ((oLoc.z + tc * dLoc.z) < 0.0f) {
+                    t = tc;
+                    break;
+                }
+            }
+        }
+        if (t < 0.0f) {
             return 0;
         }
         float hx = oLoc.x + t * dLoc.x;
         float hy = oLoc.y + t * dLoc.y;
+        float hz = oLoc.z + t * dLoc.z;
         float theta = atan2f(hx, -hz);
         u = theta / surf->centralAngle + 0.5f;
         v = 0.5f - hy / cylH;

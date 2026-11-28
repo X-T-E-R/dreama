@@ -397,15 +397,15 @@ object DanmakuDepthMath {
     }
 
     /**
-     * Horizontal glyph scale for the surround band. Since the surround cylinder pitches upward by
-     * `centerElevDeg` to face the viewer's eyes perpendicularly at radius R, glyphs already render
-     * at their true 1:1 visual aspect ratio (returns `1.0f`).
+     * Horizontal glyph scale (`1 / cos(centerElevRad)`) for the constant-elevation conical surround
+     * band whose midline circle radius is `r * cos(centerElevRad)`. Compensates the `cos(elev)`
+     * azimuth circumference reduction so glyphs keep their true 1:1 visual aspect ratio.
      */
     @JvmStatic
     fun surroundHorizScale(centerElevDeg: Float): Float {
-        @Suppress("UNUSED_EXPRESSION")
-        centerElevDeg
-        return 1.0f
+        val e = centerElevDeg.coerceIn(-65.0f, 65.0f)
+        val c = kotlin.math.cos(Math.toRadians(e.toDouble())).toFloat().coerceAtLeast(0.35f)
+        return 1.0f / c
     }
 
     /**

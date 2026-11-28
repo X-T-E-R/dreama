@@ -719,7 +719,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
 
-    // 2. Part B !cylinderSupported surround fallback: 1 stereo projection layer of N flat <= 6 deg segments
+    // 2. Conical projection layer (conical SURROUND band & hinged curved ABOVE/BELOW strips):
+    //    1 stereo projection layer of watertight flat trapezoid segments
     if (dm->drawnSurroundProj && dm->surroundProjSwapchain != XR_NULL_HANDLE) {
         XrCompositionLayerProjection* proj = &layers->danmakuSurroundProj;
         memset(proj, 0, sizeof(*proj));

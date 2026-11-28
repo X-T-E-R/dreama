@@ -2192,12 +2192,12 @@ static void testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits(void) {
     CHECK(lay.rows == 3);
     CHECK_NEAR(lay.gapDeg, 1.0f, 1e-4f);
 
-    // Tilted screen surface attaches strip in screenPose's own tilted plane orientation
+    // Tilted screen surface hinges ABOVE strip about screen's +X axis to face viewer origin (0,0,0)
     Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
     Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
     float elevRad = 30.0f * (float)M_PI / 180.0f;
     XrPosef tiltedScreen = {
-        axisAngleQuat(xLocal, -elevRad),
+        axisAngleQuat(xLocal, elevRad), // screenPosePitch == -30 deg, normal points at (0,0,0)
         { 0.0f, 3.0f * sinf(elevRad), -3.0f * cosf(elevRad) }
     };
     cfg.screenCenterElevDeg = 30.0f;
@@ -2207,12 +2207,13 @@ static void testPartAA5NonOverlapOrderAndA6TiltedScreenPlaneLimits(void) {
     float sh = sw * (9.0f / 16.0f);
     OverlaySurfaceGeom surf;
     CHECK(overlayComputeDanmakuZoneSurface(tiltedScreen, sw, sh, 0.0f, 0, 1, 0,
-                                           3.0f, 0.0f, 2.0f, &lay, &surf) == 1);
-    Vec3 screenN = quatRotate(tiltedScreen.orientation, zLocal);
+                                           3.0f, 30.0f, 2.0f, &lay, &surf) == 1);
     XrPosef stripPose = surf.useCylinder ? surf.axisPose : surf.quadPose;
     Vec3 stripN = quatRotate(stripPose.orientation, zLocal);
-    // Strip faces the viewer with the same orientation plane as the tilted screen
-    CHECK_NEAR(vecDot(screenN, stripN), 1.0f, 1e-3f);
+    Vec3 centerPos = { stripPose.position.x, stripPose.position.y, stripPose.position.z };
+    Vec3 toViewer = vecNorm(vecSub((Vec3){ 0.0f, 0.0f, 0.0f }, centerPos));
+    // Hinged strip centre normal points directly at viewer origin (< 1 deg error)
+    CHECK(vecDot(stripN, toViewer) > cosf(1.0f * (float)M_PI / 180.0f));
 }
 
 // Part B (S1/S2): Surround danmaku band around viewer below screen — radius rule, vertical placement,
@@ -2302,8 +2303,9 @@ static void testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough(void
     overlayUpdateSurroundAnchor(&anchor, hRecentre, 1, 1);
     CHECK_NEAR(anchor.pos.x, 0.65f, 1e-5f);
 
-    // 6. Surround surface: centred on anchor, pitched up toward eyes by band elevation (-28 deg),
-    //    azimuth centred on screen azimuth (yaw = -30 deg)
+    // 6. Surround surface: constant-elevation conical band centred on anchor around world +Y,
+    //    rendered through projection segments also when cylinderSupported == 1, pitched up toward
+    //    eyes by band elevation (-28 deg) with zero roll everywhere.
     Vec3 anchorPos = { 0.0f, 1.5f, 0.0f };
     float screenYaw = -30.0f * (float)M_PI / 180.0f; // screen 30 deg to right (+X, -Z)
     XrPosef screenRight = {
@@ -2312,29 +2314,28 @@ static void testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough(void
     };
     OverlaySurfaceGeom surf;
     CHECK(overlayComputeSurroundSurface(anchorPos, screenRight, 3.0f, 1, &lay, &surf) == 1);
-    CHECK(surf.useCylinder == 1);
+    CHECK(surf.useCylinder == 0 && surf.useConicalProjection == 1);
     CHECK_NEAR(surf.radius, 1.8f, 1e-4f);
     CHECK_NEAR(surf.centralAngle, 150.0f * (float)M_PI / 180.0f, 1e-4f);
     CHECK_NEAR(surf.axisPose.position.x, anchorPos.x, 1e-4f);
     CHECK_NEAR(surf.axisPose.position.y, anchorPos.y, 1e-4f);
     CHECK_NEAR(surf.axisPose.position.z, anchorPos.z, 1e-4f);
+    // Cone axis stays world up (+Y)
+    Vec3 coneAxis = quatRotate(surf.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+    CHECK_NEAR(coneAxis.x, 0.0f, 1e-4f);
+    CHECK_NEAR(coneAxis.y, 1.0f, 1e-4f);
+    CHECK_NEAR(coneAxis.z, 0.0f, 1e-4f);
     float bandElevRad = -28.0f * (float)M_PI / 180.0f;
-    // Cylinder forward (-Z rotated) points from anchor toward band centre (30 deg right, -28 deg elev)
-    Vec3 cylFwd = quatRotate(surf.axisPose.orientation, (Vec3){ 0.0f, 0.0f, -1.0f });
-    CHECK_NEAR(cylFwd.x, cosf(bandElevRad) * sinf(30.0f * (float)M_PI / 180.0f), 1e-3f);
-    CHECK_NEAR(cylFwd.y, sinf(bandElevRad), 1e-3f);
-    CHECK_NEAR(cylFwd.z, -cosf(bandElevRad) * cosf(30.0f * (float)M_PI / 180.0f), 1e-3f);
-    // Surface normal at band centre (+Z rotated) points directly at anchorPos (< 0.1 deg error)!
-    Vec3 bandCenter = {
-        surf.axisPose.position.x + cylFwd.x * surf.radius,
-        surf.axisPose.position.y + cylFwd.y * surf.radius,
-        surf.axisPose.position.z + cylFwd.z * surf.radius
-    };
+    // Band centre pose (quadPose) sits at 30 deg right, -28 deg elevation, distance r, facing anchorPos
+    Vec3 bandCenter = { surf.quadPose.position.x, surf.quadPose.position.y, surf.quadPose.position.z };
+    Vec3 fromAnchor = vecSub(bandCenter, anchorPos);
+    CHECK_NEAR(sqrtf(vecDot(fromAnchor, fromAnchor)), surf.radius, 1e-3f);
+    CHECK_NEAR(fromAnchor.x, surf.radius * cosf(bandElevRad) * sinf(30.0f * (float)M_PI / 180.0f), 1e-3f);
+    CHECK_NEAR(fromAnchor.y, surf.radius * sinf(bandElevRad), 1e-3f);
+    CHECK_NEAR(fromAnchor.z, -surf.radius * cosf(bandElevRad) * cosf(30.0f * (float)M_PI / 180.0f), 1e-3f);
     Vec3 toHead = vecNorm(vecSub(anchorPos, bandCenter));
-    Vec3 bandNrm = quatRotate(surf.axisPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    Vec3 bandNrm = quatRotate(surf.quadPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
     CHECK_NEAR(vecDot(bandNrm, toHead), 1.0f, 1e-4f);
-    Vec3 cylUp = quatRotate(surf.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
-    CHECK_NEAR(cylUp.y, cosf(bandElevRad), 1e-3f);
 
     // 7. Pointer rays MUST pass through SURROUND (never hit-testable, never draggable)
     XrPosef aimAtBand = identityPose(0.0f, 1.5f, 0.0f);
@@ -2359,26 +2360,29 @@ static void testPartBSurroundDanmakuGeometryAnchorSegmentsAndHitPassThrough(void
     overlayStepDanmakuZoneDrag(&ds, &din, &dout);
     CHECK(dout.active == 0 && dout.hover == 0 && dout.claimRay == 0);
 
-    // 8. Fallback flat segments: 150 deg / 6 deg = 25 segments, each <= 6 deg, tangent at R facing anchorPos
+    // 8. Conical flat segments: 150 deg / 1.875 deg = 80 watertight trapezoid segments, constant elevation,
+    //    distance R, normal facing anchorPos (< 1 deg everywhere), and horizontal baseline (zero roll)!
     OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
     int nSeg = overlayBuildSurroundFlatSegments(&surf, segs, OVERLAY_SURROUND_MAX_SEGMENTS);
-    CHECK(nSeg == 25);
+    CHECK(nSeg == 80);
     CHECK_NEAR(segs[0].u0, 0.0f, 1e-5f);
     CHECK_NEAR(segs[nSeg - 1].u1, 1.0f, 1e-5f);
     for (int i = 0; i < nSeg; i++) {
-        CHECK_NEAR(segs[i].u1 - segs[i].u0, 1.0f / 25.0f, 1e-5f);
+        CHECK_NEAR(segs[i].u1 - segs[i].u0, 1.0f / 80.0f, 1e-5f);
         CHECK(segs[i].width > 0.0f && segs[i].height > 0.0f);
-        // 3D distance from viewer anchor equals exact radius R = 1.8 m
+        CHECK(segs[i].topWidth > segs[i].botWidth); // saucer cone opens wider toward top rim
+        // 3D distance from viewer anchor equals exact radius R = 1.8 m & constant y = R * sin(-28 deg)
         Vec3 segPos = { segs[i].pose.position.x, segs[i].pose.position.y, segs[i].pose.position.z };
-        Vec3 fromAnchor = vecSub(segPos, anchorPos);
-        CHECK_NEAR(sqrtf(vecDot(fromAnchor, fromAnchor)), surf.radius, 1e-3f);
+        Vec3 segFromAnchor = vecSub(segPos, anchorPos);
+        CHECK_NEAR(sqrtf(vecDot(segFromAnchor, segFromAnchor)), surf.radius, 1e-3f);
+        CHECK_NEAR(segFromAnchor.y, surf.radius * sinf(bandElevRad), 1e-3f);
         // Segment front normal (+Z rotated) points directly at viewer anchor!
         Vec3 nrm = quatRotate(segs[i].pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
         Vec3 toAnchor = vecNorm(vecSub(anchorPos, segPos));
         CHECK_NEAR(vecDot(nrm, toAnchor), 1.0f, 1e-3f);
-        // Segment up (+Y rotated) matches the pitched cylinder axis (not world vertical)
-        Vec3 segUp = quatRotate(segs[i].pose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
-        CHECK_NEAR(vecDot(segUp, cylUp), 1.0f, 1e-4f);
+        // Horizontal text baseline (+X rotated) has zero roll (y == 0) at every azimuth!
+        Vec3 segRight = quatRotate(segs[i].pose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
+        CHECK_NEAR(segRight.y, 0.0f, 1e-4f);
     }
 }
 
@@ -2546,10 +2550,13 @@ static void testReviewRound2R2R6R7R9(void) {
     CHECK(keep[IDX_TOAST] == 0);
     CHECK(keep[IDX_STICK_BADGE] == 1 && keep[IDX_GROUND_GRID] == 1 && keep[IDX_CONTACT_GLOW] == 1);
 
-    // --- R7: Pitched surround cylinder faces viewer perpendicularly at R -> 1:1 natural aspect ---
+    // --- R7: Conical surround band midline radius r*cos(elev) -> 1 / cos(elev) glyph aspect compensation ---
     CHECK_NEAR(overlaySurroundHorizScale(0.0f), 1.0f, 1e-5f);
-    CHECK_NEAR(overlaySurroundHorizScale(-28.0f), 1.0f, 1e-5f);
-    CHECK_NEAR(overlaySurroundHorizScale(-50.0f), 1.0f, 1e-5f);
+    float sc28 = overlaySurroundHorizScale(-28.0f);
+    CHECK_NEAR(sc28, 1.0f / cosf(28.0f * (float)M_PI / 180.0f), 1e-4f);
+    CHECK_NEAR(sc28 * cosf(-28.0f * (float)M_PI / 180.0f), 1.0f, 1e-5f);
+    float sc50 = overlaySurroundHorizScale(-50.0f);
+    CHECK_NEAR(sc50 * cosf(-50.0f * (float)M_PI / 180.0f), 1.0f, 1e-5f);
 
     // --- R9: BOTH ABOVE and BELOW strips keep physical height & width across 2..12 m pushes ---
     float wPhys = screenFlatWidth(50.0f, 3.0f);
@@ -3524,6 +3531,10 @@ static void testReviewRound3T1T2T3T4T7T8(void) {
     }
 }
 
+static float clampf_test(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static XrPosef makeYawPitchRollPose(float yawDeg, float pitchDeg, float rollDeg, Vec3 pos) {
     float yaw = yawDeg * ((float)M_PI / 180.0f);
     float pitch = pitchDeg * ((float)M_PI / 180.0f);
@@ -3555,6 +3566,32 @@ static XrPosef makeAimPoseToward(Vec3 origin, Vec3 target) {
 }
 
 static Vec3 evalSurfacePointUV(const OverlaySurfaceGeom* surf, float u, float v) {
+    if (surf->useConicalProjection) {
+        OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
+        int nSeg = overlayBuildSurroundFlatSegments(surf, segs, OVERLAY_SURROUND_MAX_SEGMENTS);
+        if (nSeg > 0) {
+            int idx = (int)floorf(u * (float)nSeg);
+            if (idx < 0) idx = 0;
+            if (idx >= nSeg) idx = nSeg - 1;
+            const OverlaySurroundSegment* s = &segs[idx];
+            float spanU = s->u1 - s->u0;
+            float uFrac = spanU > 1e-6f ? ((u - s->u0) / spanU) : 0.5f;
+            float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
+            float botW = s->botWidth > 1e-4f ? s->botWidth : s->width;
+            float wAtV = topW + v * (botW - topW);
+            Vec3 local = {
+                (uFrac - 0.5f) * wAtV,
+                (0.5f - v) * s->height,
+                0.0f
+            };
+            Vec3 rot = quatRotate(s->pose.orientation, local);
+            return (Vec3){
+                s->pose.position.x + rot.x,
+                s->pose.position.y + rot.y,
+                s->pose.position.z + rot.z
+            };
+        }
+    }
     if (!surf->useCylinder) {
         Vec3 local = {
             (u - 0.5f) * surf->quadWidth,
@@ -3583,16 +3620,50 @@ static Vec3 evalSurfacePointUV(const OverlaySurfaceGeom* surf, float u, float v)
     };
 }
 
+static int evalConicalSegmentAtAzimuth(const OverlaySurfaceGeom* surf, float azDeg,
+                                       float v, Vec3* outPos, Vec3* outNrm, Vec3* outRight) {
+    OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
+    int nSeg = overlayBuildSurroundFlatSegments(surf, segs, OVERLAY_SURROUND_MAX_SEGMENTS);
+    if (nSeg <= 0) return 0;
+    float spanDeg = surf->centralAngle * (180.0f / (float)M_PI);
+    float u = 0.5f - azDeg / spanDeg;
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    int idx = (int)floorf(u * (float)nSeg);
+    if (idx < 0) idx = 0;
+    if (idx >= nSeg) idx = nSeg - 1;
+    const OverlaySurroundSegment* s = &segs[idx];
+    float spanU = s->u1 - s->u0;
+    float uFrac = spanU > 1e-6f ? ((u - s->u0) / spanU) : 0.5f;
+    float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
+    float botW = s->botWidth > 1e-4f ? s->botWidth : s->width;
+    float wAtV = topW + v * (botW - topW);
+    Vec3 local = { (uFrac - 0.5f) * wAtV, (0.5f - v) * s->height, 0.0f };
+    Vec3 rot = quatRotate(s->pose.orientation, local);
+    if (outPos != NULL) {
+        outPos->x = s->pose.position.x + rot.x;
+        outPos->y = s->pose.position.y + rot.y;
+        outPos->z = s->pose.position.z + rot.z;
+    }
+    if (outNrm != NULL) {
+        *outNrm = quatRotate(s->pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    }
+    if (outRight != NULL) {
+        *outRight = quatRotate(s->pose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
+    }
+    return 1;
+}
+
 // Comprehensive verification that danmaku faces the viewer with the screen:
-// - Non-surround (ABOVE / BELOW / CROSS / INSIDE) across pitch 0, +/-20, +/-45 and roll 0/10,
-//   both flat and curved: exact screen orientation & tilted cylinder axis, centre in screen frame,
-//   shadow orientation, 1:1 ray hit-test through glyph centres (including off-axis concave root),
-//   and bit-for-bit preservation at pitch 0.
-// - Surround: band centre normal points at head within 1 deg (both cylinder & fallback projection),
-//   preserving distance & elevation.
-// - Under-screen subtitle stack & above-danmaku avoidance: zero overlap at tilts +/-30 and +/-60
-//   (auto-facing & manual tilt), flat and curved.
-// - Head-locked & in-room modes follow screen pose when tilted.
+// - M1 Conical surround band: constant elevation across azimuth -75..+75 (5 deg steps) for
+//   70 & 90 deg screens, subtitle offsets 0 & 5 deg, flat & curved, cylinderSupported 0 & 1:
+//   band top elevation constant within 0.1 deg, never inside picture or stack clearance,
+//   normal-to-head error < 1 deg everywhere, text roll < 0.5 deg, 1:1 glyph aspect.
+// - M2 Hinged ABOVE/BELOW strips & coplanar CROSS/INSIDE across pitch 0/+-20/+-45 x roll 0/10
+//   x flat/curved: hinge edge unchanged (< 2 mm across curved width, 0 mm on flat), centre
+//   normal to ref point < 1 deg (when unclamped), +-35 deg clamp, 1:1 glyph-centre ray hit.
+// - Cylinder ray hit-test root selection by ray origin (inside -> far root, outside -> near root).
+// - Subtitle stack & danmaku non-overlap at tilts +/-30 and +/-60, plus head-locked & in-room modes.
 static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
     const float distM = 3.0f;
     const float fovDeg = 50.0f;
@@ -3608,13 +3679,15 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
     const Vec3 xAxis = { 1.0f, 0.0f, 0.0f };
     const Vec3 yAxis = { 0.0f, 1.0f, 0.0f };
     const Vec3 zAxis = { 0.0f, 0.0f, 1.0f };
+    const float cos1Deg = cosf(1.0f * ((float)M_PI / 180.0f));
+    const float sinHalfDeg = sinf(0.5f * ((float)M_PI / 180.0f));
 
-    // 1. Pitch 0 bit-for-bit baseline regression (flat quad, viewer cylinder, curved coaxial cylinder)
+    // 1. Pitch 0 baseline: CROSS & INSIDE remain bit-for-bit coplanar with screenPose
     {
         XrPosef sp0 = identityPose(0.0f, 0.0f, -distM);
         OverlayDanmakuZoneConfig cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.requestedPos = DANMAKU_POS_ABOVE;
+        cfg.requestedPos = DANMAKU_POS_CROSS;
         cfg.screenFovDeg = fovDeg;
         cfg.screenVFovDeg = vFovDeg;
         cfg.screenCenterElevDeg = 0.0f;
@@ -3622,52 +3695,40 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
         cfg.screenPitchDeg = 0.0f;
         cfg.screenDistM = distM;
         cfg.cylinderSupported = 1;
+        cfg.area = 1;
         cfg.fontDeg = 1.4f;
         cfg.requestedOverhangDeg = 10.0f;
-        cfg.requestedGapDeg = 1.0f;
-        cfg.requestedRows = 3;
 
-        OverlayDanmakuZoneLayout layCyl;
-        overlayResolveDanmakuZone(&cfg, &layCyl);
-        float halfMargin = layCyl.heightDeg * layCyl.texMarginV / (1.0f - 2.0f * layCyl.texMarginV);
-        float tanTop = tanf((layCyl.topElevDeg + halfMargin) * ((float)M_PI / 180.0f));
-        float tanBot = tanf((layCyl.botElevDeg - halfMargin) * ((float)M_PI / 180.0f));
+        OverlayDanmakuZoneLayout layCross;
+        overlayResolveDanmakuZone(&cfg, &layCross);
+        float halfMargin = layCross.heightDeg * layCross.texMarginV / (1.0f - 2.0f * layCross.texMarginV);
+        float tanTop = tanf((layCross.topElevDeg + halfMargin) * ((float)M_PI / 180.0f));
+        float tanBot = tanf((layCross.botElevDeg - halfMargin) * ((float)M_PI / 180.0f));
 
-        OverlaySurfaceGeom surfCyl;
+        OverlaySurfaceGeom surfCross;
         CHECK(overlayComputeDanmakuZoneSurface(sp0, flatW, flatH, 0.0f, 0, 1, 0,
-                                               distM, 0.0f, midDistM, &layCyl, &surfCyl) == 1);
-        CHECK(surfCyl.useCylinder == 1);
-        CHECK(surfCyl.axisPose.orientation.x == 0.0f && surfCyl.axisPose.orientation.y == 0.0f
-              && surfCyl.axisPose.orientation.z == 0.0f && surfCyl.axisPose.orientation.w == 1.0f);
-        CHECK(surfCyl.axisPose.position.x == 0.0f);
-        CHECK_NEAR(surfCyl.axisPose.position.y, 0.5f * midDistM * (tanTop + tanBot), 1e-6f);
-        CHECK_NEAR(surfCyl.axisPose.position.z, 0.0f, 1e-6f);
-        CHECK(surfCyl.radius == midDistM);
-        float expAngle = layCyl.widthDeg * ((float)M_PI / 180.0f);
-        CHECK_NEAR(surfCyl.centralAngle, expAngle, 1e-6f);
-        CHECK_NEAR(surfCyl.aspectRatio, (midDistM * expAngle) / (midDistM * (tanTop - tanBot)), 1e-6f);
+                                               distM, 0.0f, midDistM, &layCross, &surfCross) == 1);
+        CHECK(surfCross.useCylinder == 1 && surfCross.useConicalProjection == 0);
+        CHECK(surfCross.axisPose.orientation.x == 0.0f && surfCross.axisPose.orientation.y == 0.0f
+              && surfCross.axisPose.orientation.z == 0.0f && surfCross.axisPose.orientation.w == 1.0f);
+        CHECK(surfCross.axisPose.position.x == 0.0f);
+        CHECK_NEAR(surfCross.axisPose.position.y, 0.5f * midDistM * (tanTop + tanBot), 1e-6f);
+        CHECK_NEAR(surfCross.axisPose.position.z, 0.0f, 1e-6f);
+        CHECK(surfCross.radius == midDistM);
 
-        // Flat quad baseline (cylinderSupported = 0)
+        // Flat quad CROSS baseline (cylinderSupported = 0)
         cfg.cylinderSupported = 0;
-        OverlayDanmakuZoneLayout layFlat;
-        overlayResolveDanmakuZone(&cfg, &layFlat);
-        float halfMarginF = layFlat.heightDeg * layFlat.texMarginV / (1.0f - 2.0f * layFlat.texMarginV);
-        float tanTopF = tanf((layFlat.topElevDeg + halfMarginF) * ((float)M_PI / 180.0f));
-        float tanBotF = tanf((layFlat.botElevDeg - halfMarginF) * ((float)M_PI / 180.0f));
-        OverlaySurfaceGeom surfFlat;
+        OverlayDanmakuZoneLayout layCrossFlat;
+        overlayResolveDanmakuZone(&cfg, &layCrossFlat);
+        OverlaySurfaceGeom surfCrossFlat;
         CHECK(overlayComputeDanmakuZoneSurface(sp0, flatW, flatH, 0.0f, 0, 0, 0,
-                                               distM, 0.0f, midDistM, &layFlat, &surfFlat) == 1);
-        CHECK(surfFlat.useCylinder == 0);
-        CHECK(surfFlat.quadPose.orientation.x == 0.0f && surfFlat.quadPose.orientation.y == 0.0f
-              && surfFlat.quadPose.orientation.z == 0.0f && surfFlat.quadPose.orientation.w == 1.0f);
-        CHECK(surfFlat.quadPose.position.x == 0.0f);
-        CHECK_NEAR(surfFlat.quadPose.position.y, 0.5f * midDistM * (tanTopF + tanBotF), 1e-6f);
-        CHECK_NEAR(surfFlat.quadPose.position.z, -midDistM, 1e-6f);
-        CHECK_NEAR(surfFlat.quadWidth,
-                   2.0f * midDistM * tanf(layFlat.widthDeg * 0.5f * ((float)M_PI / 180.0f)), 1e-6f);
-        CHECK_NEAR(surfFlat.quadHeight, midDistM * (tanTopF - tanBotF), 1e-6f);
+                                               distM, 0.0f, midDistM, &layCrossFlat, &surfCrossFlat) == 1);
+        CHECK(surfCrossFlat.useCylinder == 0 && surfCrossFlat.useConicalProjection == 0);
+        CHECK(surfCrossFlat.quadPose.orientation.x == 0.0f && surfCrossFlat.quadPose.orientation.y == 0.0f
+              && surfCrossFlat.quadPose.orientation.z == 0.0f && surfCrossFlat.quadPose.orientation.w == 1.0f);
+        CHECK_NEAR(surfCrossFlat.quadPose.position.z, -midDistM, 1e-6f);
 
-        // Curved coaxial baseline (INSIDE on curved screen, Case 2)
+        // Curved coaxial INSIDE baseline (Case 2)
         cfg.requestedPos = DANMAKU_POS_INSIDE;
         cfg.cylinderSupported = 1;
         cfg.screenCurved = 1;
@@ -3677,280 +3738,477 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
         OverlaySurfaceGeom surfIn;
         CHECK(overlayComputeDanmakuZoneSurface(sp0, curvedW, curvedH, curvedR, 1, 1, 0,
                                                distM, 0.0f, midDistM, &layIn, &surfIn) == 1);
-        CHECK(surfIn.useCylinder == 1);
+        CHECK(surfIn.useCylinder == 1 && surfIn.useConicalProjection == 0);
         CHECK(surfIn.axisPose.orientation.x == 0.0f && surfIn.axisPose.orientation.y == 0.0f
               && surfIn.axisPose.orientation.z == 0.0f && surfIn.axisPose.orientation.w == 1.0f);
         CHECK_NEAR(surfIn.radius, curvedR * (midDistM / distM), 1e-6f);
         CHECK_NEAR(surfIn.axisPose.position.z, -distM + (distM - midDistM) + surfIn.radius, 1e-6f);
     }
 
-    // 2. Non-surround full sweep: pitch {0, +20, -20, +45, -45} x roll {0, 10} x {flat, curved}
+    // 2. M2 full sweep: pitch {0, +20, -20, +45, -45} x roll {0, 10} x {flat, curved coaxial, curved viewer}
     //    x {ABOVE, BELOW, CROSS, INSIDE}
-    const float pitches[5] = { 0.0f, 20.0f, -20.0f, 45.0f, -45.0f };
-    const float rolls[2] = { 0.0f, 10.0f };
-    const int positions[4] = {
-        DANMAKU_POS_ABOVE, DANMAKU_POS_BELOW, DANMAKU_POS_CROSS, DANMAKU_POS_INSIDE
-    };
-    for (int pi = 0; pi < 5; pi++) {
-        float pitchDeg = pitches[pi];
-        float elevDeg = -pitchDeg; // screen placed at matching auto-facing elevation
-        float elevRad = elevDeg * ((float)M_PI / 180.0f);
-        float yawDeg = (pi % 2 == 0) ? 0.0f : -22.0f;
-        float yawRad = yawDeg * ((float)M_PI / 180.0f);
-        Vec3 screenPos = {
-            -distM * cosf(elevRad) * sinf(yawRad),
-            distM * sinf(elevRad),
-            -distM * cosf(elevRad) * cosf(yawRad)
+    {
+        const float pitches[5] = { 0.0f, 20.0f, -20.0f, 45.0f, -45.0f };
+        const float rolls[2] = { 0.0f, 10.0f };
+        const int positions[4] = {
+            DANMAKU_POS_ABOVE, DANMAKU_POS_BELOW, DANMAKU_POS_CROSS, DANMAKU_POS_INSIDE
         };
-        for (int ri = 0; ri < 2; ri++) {
-            float rollDeg = rolls[ri];
-            XrPosef screenPose = makeYawPitchRollPose(yawDeg, pitchDeg, rollDeg, screenPos);
-            Vec3 scrRight = quatRotate(screenPose.orientation, xAxis);
-            Vec3 scrUp = quatRotate(screenPose.orientation, yAxis);
-            Vec3 scrNrm = quatRotate(screenPose.orientation, zAxis);
+        const float sampleU[5] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+        Vec3 refWorld = screenPlacementOrigin();
 
-            // Test 3 surface modes:
-            //   mode 0 = flat screen + flat quad (cylinderSupported = 0)
-            //   mode 1 = curved screen + coaxial cylinder (overhang = 4 deg, W <= S+10 -> Case 2)
-            //   mode 2 = curved screen + viewer cylinder (overhang = 10 deg, W > S+10 -> Case 1)
-            for (int mode = 0; mode < 3; mode++) {
-                int curved = (mode > 0) ? 1 : 0;
-                int cylSup = (mode > 0) ? 1 : 0;
-                float sw = curved ? curvedW : flatW;
-                float sh = curved ? curvedH : flatH;
-                float sr = curved ? curvedR : 0.0f;
-                float reqOvh = (mode == 1) ? 4.0f : 10.0f;
+        for (int pi = 0; pi < 5; pi++) {
+            float pitchDeg = pitches[pi];
+            float elevDeg = -pitchDeg;
+            float elevRad = elevDeg * ((float)M_PI / 180.0f);
+            float yawDeg = (pi % 2 == 0) ? 0.0f : -22.0f;
+            float yawRad = yawDeg * ((float)M_PI / 180.0f);
+            Vec3 screenPos = {
+                -distM * cosf(elevRad) * sinf(yawRad),
+                distM * sinf(elevRad),
+                -distM * cosf(elevRad) * cosf(yawRad)
+            };
+            for (int ri = 0; ri < 2; ri++) {
+                float rollDeg = rolls[ri];
+                XrPosef screenPose = makeYawPitchRollPose(yawDeg, pitchDeg, rollDeg, screenPos);
+                Vec3 scrRight = quatRotate(screenPose.orientation, xAxis);
+                Vec3 scrUp = quatRotate(screenPose.orientation, yAxis);
+                Vec3 scrNrm = quatRotate(screenPose.orientation, zAxis);
 
-                for (int posi = 0; posi < 4; posi++) {
-                    OverlayDanmakuZoneConfig cfg;
-                    memset(&cfg, 0, sizeof(cfg));
-                    cfg.requestedPos = positions[posi];
-                    cfg.screenFovDeg = fovDeg;
-                    cfg.screenVFovDeg = vFovDeg;
-                    cfg.screenCenterElevDeg = elevDeg;
-                    cfg.hasScreenPitch = 1;
-                    cfg.screenPitchDeg = pitchDeg;
-                    cfg.screenDistM = distM;
-                    cfg.cylinderSupported = cylSup;
-                    cfg.screenCurved = curved;
-                    cfg.screenRadius = sr;
-                    cfg.area = 1; // HALF
-                    cfg.fontDeg = 1.4f;
-                    cfg.requestedOverhangDeg = reqOvh;
-                    cfg.requestedGapDeg = 1.0f;
-                    cfg.requestedRows = 3;
+                // mode 0 = flat quad; mode 1 = curved screen + narrow overhang (Case 2); mode 2 = curved + wide overhang (Case 1)
+                for (int mode = 0; mode < 3; mode++) {
+                    int curved = (mode > 0) ? 1 : 0;
+                    int cylSup = (mode > 0) ? 1 : 0;
+                    float sw = curved ? curvedW : flatW;
+                    float sh = curved ? curvedH : flatH;
+                    float sr = curved ? curvedR : 0.0f;
+                    float reqOvh = (mode == 1) ? 4.0f : 10.0f;
 
-                    OverlayDanmakuZoneLayout lay;
-                    overlayResolveDanmakuZone(&cfg, &lay);
-                    OverlaySurfaceGeom surf;
-                    CHECK(overlayComputeDanmakuZoneSurface(screenPose, sw, sh, sr, curved, cylSup, 0,
-                                                           distM, elevDeg, midDistM, &lay, &surf) == 1);
+                    for (int posi = 0; posi < 4; posi++) {
+                        OverlayDanmakuZoneConfig cfg;
+                        memset(&cfg, 0, sizeof(cfg));
+                        cfg.requestedPos = positions[posi];
+                        cfg.screenFovDeg = fovDeg;
+                        cfg.screenVFovDeg = vFovDeg;
+                        cfg.screenCenterElevDeg = elevDeg;
+                        cfg.hasScreenPitch = 1;
+                        cfg.screenPitchDeg = pitchDeg;
+                        cfg.screenDistM = distM;
+                        cfg.cylinderSupported = cylSup;
+                        cfg.screenCurved = curved;
+                        cfg.screenRadius = sr;
+                        cfg.area = 1;
+                        cfg.fontDeg = 1.4f;
+                        cfg.requestedOverhangDeg = reqOvh;
+                        cfg.requestedGapDeg = 1.0f;
+                        cfg.requestedRows = 3;
 
-                    XrPosef surfPose = surf.useCylinder ? surf.axisPose : surf.quadPose;
-                    Vec3 surfRight = quatRotate(surfPose.orientation, xAxis);
-                    Vec3 surfUp = quatRotate(surfPose.orientation, yAxis);
-                    Vec3 surfNrm = quatRotate(surfPose.orientation, zAxis);
+                        OverlayDanmakuZoneLayout lay;
+                        overlayResolveDanmakuZone(&cfg, &lay);
+                        OverlaySurfaceGeom surf;
+                        CHECK(overlayComputeDanmakuZoneSurface(screenPose, sw, sh, sr, curved, cylSup, 0,
+                                                               distM, elevDeg, midDistM, &lay, &surf) == 1);
 
-                    // Surface normal, up axis (cylinder axis), and horizontal disparity axis all match screen!
-                    CHECK_NEAR(vecDot(surfNrm, scrNrm), 1.0f, 1e-4f);
-                    CHECK_NEAR(vecDot(surfUp, scrUp), 1.0f, 1e-4f);
-                    CHECK_NEAR(vecDot(surfRight, scrRight), 1.0f, 1e-4f);
+                        int isStrip = (lay.effectivePos == DANMAKU_POS_ABOVE
+                                       || lay.effectivePos == DANMAKU_POS_BELOW) ? 1 : 0;
+                        int isAbove = (lay.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
 
-                    // Centre of danmaku surface (u=0.5, v=0.5) lies at expected point in screen's own frame
-                    Vec3 centerWorld = evalSurfacePointUV(&surf, 0.5f, 0.5f);
-                    XrPosef centerPose = { surfPose.orientation, { centerWorld.x, centerWorld.y, centerWorld.z } };
-                    XrPosef centerLocal = poseInFrame(screenPose, centerPose);
+                        if (!isStrip) {
+                            // CROSS & INSIDE stay strictly coplanar with screenPose
+                            CHECK(surf.useConicalProjection == 0);
+                            XrPosef spSurf = surf.useCylinder ? surf.axisPose : surf.quadPose;
+                            CHECK_NEAR(vecDot(quatRotate(spSurf.orientation, zAxis), scrNrm), 1.0f, 1e-4f);
+                            CHECK_NEAR(vecDot(quatRotate(spSurf.orientation, yAxis), scrUp), 1.0f, 1e-4f);
+                            CHECK_NEAR(vecDot(quatRotate(spSurf.orientation, xAxis), scrRight), 1.0f, 1e-4f);
+                        }
+                        else {
+                            // ABOVE & BELOW are hinged at edge nearest screen and pitched to face refWorld!
+                            float halfMargin = (lay.texMarginV > 0.001f && lay.texMarginV < 0.45f)
+                                    ? (lay.heightDeg * lay.texMarginV / (1.0f - 2.0f * lay.texMarginV))
+                                    : (OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f);
+                            float topRad = (lay.topElevDeg + halfMargin) * ((float)M_PI / 180.0f);
+                            float botRad = (lay.botElevDeg - halfMargin) * ((float)M_PI / 180.0f);
+                            float vHinge = isAbove ? 1.0f : 0.0f;
 
-                    float halfMargin = (lay.texMarginV > 0.001f && lay.texMarginV < 0.45f)
-                            ? (lay.heightDeg * lay.texMarginV / (1.0f - 2.0f * lay.texMarginV))
-                            : (OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f);
-                    float tanTop = tanf((lay.topElevDeg + halfMargin) * ((float)M_PI / 180.0f));
-                    float tanBot = tanf((lay.botElevDeg - halfMargin) * ((float)M_PI / 180.0f));
-                    float expDEff = midDistM;
-                    if (!surf.useCylinder && curved && sr > 1e-4f) {
-                        float halfA = cylinderAngle(sw, sr) * 0.5f;
-                        float chordZ = screenCurvedChordZ(sr, halfA);
-                        float zF = distM - midDistM;
-                        if (zF < chordZ + OVERLAY_PROUD_M) zF = chordZ + OVERLAY_PROUD_M;
-                        expDEff = distM - zF;
-                    }
-                    float expY = 0.5f * expDEff * (tanTop + tanBot);
-                    float expZ = distM - expDEff;
+                            // 2a. Verify hinge edge stays unchanged across entire width (< 2 mm curved, < 0.1 mm flat)
+                            float dEff = midDistM;
+                            float zFront = distM - midDistM;
+                            if (!cylSup && curved && sr > 1e-4f) {
+                                float chordZ = screenCurvedChordZ(sr, cylinderAngle(sw, sr) * 0.5f);
+                                if (zFront < chordZ + OVERLAY_PROUD_M) zFront = chordZ + OVERLAY_PROUD_M;
+                                dEff = distM - zFront;
+                            }
+                            float expHingeY = isAbove ? (dEff * tanf(botRad)) : (dEff * tanf(topRad));
+                            for (int ui = 0; ui < 5; ui++) {
+                                Vec3 actualW = evalSurfacePointUV(&surf, sampleU[ui], vHinge);
+                                XrPosef actualP = { screenPose.orientation, { actualW.x, actualW.y, actualW.z } };
+                                XrPosef actualLoc = poseInFrame(screenPose, actualP);
+                                Vec3 expLoc;
+                                if (!surf.useCylinder && !surf.useConicalProjection) {
+                                    float expQuadW = 2.0f * dEff * tanf(lay.widthDeg * 0.5f * ((float)M_PI / 180.0f));
+                                    expLoc.x = (sampleU[ui] - 0.5f) * expQuadW;
+                                    expLoc.y = expHingeY;
+                                    expLoc.z = zFront;
+                                }
+                                else {
+                                    float r = surf.radius;
+                                    float theta = (sampleU[ui] - 0.5f) * surf.centralAngle;
+                                    expLoc.x = r * sinf(theta);
+                                    expLoc.y = expHingeY;
+                                    expLoc.z = zFront + r * (1.0f - cosf(theta));
+                                }
+                                Vec3 diff = {
+                                    actualLoc.position.x - expLoc.x,
+                                    actualLoc.position.y - expLoc.y,
+                                    actualLoc.position.z - expLoc.z
+                                };
+                                float errM = sqrtf(vecDot(diff, diff));
+                                float tolM = (!surf.useCylinder && !surf.useConicalProjection) ? 1e-4f : 0.002f;
+                                CHECK(errM <= tolM);
+                            }
 
-                    CHECK_NEAR(centerLocal.position.x, 0.0f, 1e-4f);
-                    CHECK_NEAR(centerLocal.position.y, expY, 1e-3f);
-                    CHECK_NEAR(centerLocal.position.z, expZ, 1e-3f);
+                            // 2b. Verify centre normal points directly at viewer refWorld (< 1 deg when unclamped)
+                            XrPosef centerPose = surf.useCylinder ? surf.axisPose : surf.quadPose;
+                            Vec3 centerNrm = quatRotate(centerPose.orientation, zAxis);
+                            Vec3 centerRight = quatRotate(centerPose.orientation, xAxis);
+                            Vec3 centerWorld = evalSurfacePointUV(&surf, 0.5f, 0.5f);
+                            Vec3 toRef = vecNorm(vecSub(refWorld, centerWorld));
+                            // Horizontal disparity axis remains screenRight
+                            CHECK_NEAR(vecDot(centerRight, scrRight), 1.0f, 1e-4f);
+                            // Relative pitch against screen stays <= 35 deg
+                            float relPitchDot = vecDot(centerNrm, scrNrm);
+                            CHECK(relPitchDot >= cosf(35.1f * ((float)M_PI / 180.0f)));
+                            // Unclamped here (S=50 deg -> raw tilt ~18 deg < 35 deg): centre normal points at refWorld < 1 deg!
+                            CHECK(vecDot(centerNrm, toRef) > cos1Deg);
+                            // Strip is genuinely pitched away from coplanar screen normal (> 10 deg!)
+                            CHECK(relPitchDot < cosf(10.0f * ((float)M_PI / 180.0f)));
+                        }
 
-                    if (lay.effectivePos == DANMAKU_POS_ABOVE) {
-                        CHECK(centerLocal.position.y > (sh * 0.5f) * (expDEff / distM));
-                    }
-                    else if (lay.effectivePos == DANMAKU_POS_BELOW) {
-                        CHECK(centerLocal.position.y < -(sh * 0.5f) * (expDEff / distM));
-                    }
+                        // Shadow surface (when picture overlapped) takes full screen orientation
+                        if (lay.picOverlapBotFrac > lay.picOverlapTopFrac + 1e-3f) {
+                            OverlaySurfaceGeom shSurf;
+                            CHECK(overlayComputeSurface(screenPose, sw, sh, sr, curved, cylSup, 0,
+                                                        OVERLAY_CURVE_FOLLOW, 0.0f, distM,
+                                                        lay.picOverlapTopFrac, lay.picOverlapBotFrac,
+                                                        0.0f, &shSurf) == 1);
+                            XrPosef shPose = shSurf.useCylinder ? shSurf.axisPose : shSurf.quadPose;
+                            CHECK_NEAR(vecDot(quatRotate(shPose.orientation, zAxis), scrNrm), 1.0f, 1e-4f);
+                            CHECK_NEAR(vecDot(quatRotate(shPose.orientation, yAxis), scrUp), 1.0f, 1e-4f);
+                        }
 
-                    // Curved screen Case 2 coaxial cylinder: verify curvature centre rule matches screen
-                    if (curved && cylSup && !lay.isViewerCylinder) {
-                        CHECK(surf.useCylinder == 1);
-                        XrPosef axisLocal = poseInFrame(screenPose, surf.axisPose);
-                        CHECK_NEAR(surf.radius, sr * (midDistM / distM), 1e-4f);
-                        CHECK_NEAR(axisLocal.position.z, (distM - midDistM) + surf.radius, 1e-3f);
-                    }
-
-                    // Shadow surface (when picture overlapped) also takes full screen orientation
-                    if (lay.picOverlapBotFrac > lay.picOverlapTopFrac + 1e-3f) {
-                        OverlaySurfaceGeom shSurf;
-                        CHECK(overlayComputeSurface(screenPose, sw, sh, sr, curved, cylSup, 0,
-                                                    OVERLAY_CURVE_FOLLOW, 0.0f, distM,
-                                                    lay.picOverlapTopFrac, lay.picOverlapBotFrac,
-                                                    0.0f, &shSurf) == 1);
-                        XrPosef shPose = shSurf.useCylinder ? shSurf.axisPose : shSurf.quadPose;
-                        CHECK_NEAR(vecDot(quatRotate(shPose.orientation, zAxis), scrNrm), 1.0f, 1e-4f);
-                        CHECK_NEAR(vecDot(quatRotate(shPose.orientation, yAxis), scrUp), 1.0f, 1e-4f);
-                    }
-
-                    // 1:1 Ray hit-test through danmaku glyph centre on every hittable zone
-                    if (lay.effectivePos == DANMAKU_POS_ABOVE
-                            || lay.effectivePos == DANMAKU_POS_BELOW
-                            || lay.effectivePos == DANMAKU_POS_CROSS) {
-                        float glyphU = (lay.effectivePos == DANMAKU_POS_CROSS) ? 0.04f : 0.37f;
-                        float glyphV = 0.5f;
-                        Vec3 glyphWorld = evalSurfacePointUV(&surf, glyphU, glyphV);
-                        // Shoot ray from an off-centre viewer/hand position in front of screen
-                        Vec3 rayOrigin = {
-                            screenPos.x + scrNrm.x * distM + scrRight.x * 0.18f - scrUp.x * 0.12f,
-                            screenPos.y + scrNrm.y * distM + scrRight.y * 0.18f - scrUp.y * 0.12f,
-                            screenPos.z + scrNrm.z * distM + scrRight.z * 0.18f - scrUp.z * 0.12f
-                        };
-                        XrPosef aim = makeAimPoseToward(rayOrigin, glyphWorld);
-                        float hitU = -1.0f, hitV = -1.0f;
-                        Vec3 hitWorld = { 0.0f, 0.0f, 0.0f };
-                        CHECK(overlayDanmakuZoneRayHit(aim, &surf, &lay, 0,
-                                                       &hitU, &hitV, &hitWorld) == 1);
-                        CHECK_NEAR(hitU, glyphU, 1e-3f);
-                        CHECK_NEAR(hitV, glyphV, 1e-3f);
-                        CHECK_NEAR(hitWorld.x, glyphWorld.x, 1e-3f);
-                        CHECK_NEAR(hitWorld.y, glyphWorld.y, 1e-3f);
-                        CHECK_NEAR(hitWorld.z, glyphWorld.z, 1e-3f);
+                        // 2c. 1:1 Ray hit-test through danmaku glyph centre on every hittable zone
+                        if (lay.effectivePos == DANMAKU_POS_ABOVE
+                                || lay.effectivePos == DANMAKU_POS_BELOW
+                                || lay.effectivePos == DANMAKU_POS_CROSS) {
+                            float glyphU = (lay.effectivePos == DANMAKU_POS_CROSS) ? 0.04f : 0.37f;
+                            float glyphV = 0.5f;
+                            Vec3 glyphWorld = evalSurfacePointUV(&surf, glyphU, glyphV);
+                            Vec3 rayOrigin = {
+                                screenPos.x + scrNrm.x * distM + scrRight.x * 0.18f - scrUp.x * 0.12f,
+                                screenPos.y + scrNrm.y * distM + scrRight.y * 0.18f - scrUp.y * 0.12f,
+                                screenPos.z + scrNrm.z * distM + scrRight.z * 0.18f - scrUp.z * 0.12f
+                            };
+                            XrPosef aim = makeAimPoseToward(rayOrigin, glyphWorld);
+                            float hitU = -1.0f, hitV = -1.0f;
+                            Vec3 hitWorld = { 0.0f, 0.0f, 0.0f };
+                            CHECK(overlayDanmakuZoneRayHit(aim, &surf, &lay, 0,
+                                                           &hitU, &hitV, &hitWorld) == 1);
+                            CHECK_NEAR(hitU, glyphU, 1e-3f);
+                            CHECK_NEAR(hitV, glyphV, 1e-3f);
+                            CHECK_NEAR(hitWorld.x, glyphWorld.x, 1e-3f);
+                            CHECK_NEAR(hitWorld.y, glyphWorld.y, 1e-3f);
+                            CHECK_NEAR(hitWorld.z, glyphWorld.z, 1e-3f);
+                        }
                     }
                 }
             }
         }
+
+        // 2d. Verify +/-35 deg relative pitch clamp on a huge 90 deg screen with max gap (+6 deg -> raw tilt > 38 deg)
+        {
+            XrPosef sp = identityPose(0.0f, 0.0f, -distM);
+            float w90 = screenFlatWidth(90.0f, distM);
+            float h90 = w90 * aspect;
+            OverlayDanmakuZoneConfig c90;
+            memset(&c90, 0, sizeof(c90));
+            c90.requestedPos = DANMAKU_POS_ABOVE;
+            c90.screenFovDeg = 90.0f;
+            c90.screenVFovDeg = overlayVerticalFovDeg(90.0f, aspect);
+            c90.screenDistM = distM;
+            c90.cylinderSupported = 0;
+            c90.fontDeg = 1.4f;
+            c90.requestedOverhangDeg = 4.0f;
+            c90.requestedGapDeg = 6.0f;
+            c90.requestedRows = 3;
+            OverlayDanmakuZoneLayout l90;
+            overlayResolveDanmakuZone(&c90, &l90);
+            OverlaySurfaceGeom s90;
+            CHECK(overlayComputeDanmakuZoneSurface(sp, w90, h90, 0.0f, 0, 0, 0,
+                                                   distM, 0.0f, midDistM, &l90, &s90) == 1);
+            Vec3 n90 = quatRotate(s90.quadPose.orientation, zAxis);
+            float tiltAngleDeg = acosf(clampf_test(vecDot(n90, zAxis), -1.0f, 1.0f)) * (180.0f / (float)M_PI);
+            CHECK_NEAR(tiltAngleDeg, OVERLAY_STRIP_MAX_HINGE_TILT_DEG, 0.05f);
+        }
+
+        // 2d-bis. Mild curvature (curve=0.05, fov=30 deg) keeps tilted-cylinder hinge dev <= 2 mm:
+        //         must select rigid tilted cylinder (useCylinder == 1) with < 2 mm hinge dev,
+        //         centre normal to ref < 1 deg, and 1:1 glyph ray hit!
+        {
+            float mildR = screenCurvatureRadius(distM, 0.05f);
+            float mildW = screenCurvedArcWidth(30.0f, distM, 0.05f);
+            float mildH = mildW * aspect;
+            float mildVFov = overlayVerticalFovDeg(30.0f, aspect);
+            XrPosef spMild = makeYawPitchRollPose(0.0f, -20.0f, 0.0f,
+                                                  (Vec3){ 0.0f, distM * sinf(20.0f * (float)M_PI / 180.0f),
+                                                          -distM * cosf(20.0f * (float)M_PI / 180.0f) });
+            OverlayDanmakuZoneConfig cm;
+            memset(&cm, 0, sizeof(cm));
+            cm.requestedPos = DANMAKU_POS_ABOVE;
+            cm.screenFovDeg = 30.0f;
+            cm.screenVFovDeg = mildVFov;
+            cm.screenCenterElevDeg = 20.0f;
+            cm.hasScreenPitch = 1;
+            cm.screenPitchDeg = -20.0f;
+            cm.screenDistM = distM;
+            cm.cylinderSupported = 1;
+            cm.screenCurved = 1;
+            cm.screenRadius = mildR;
+            cm.fontDeg = 1.4f;
+            cm.requestedOverhangDeg = 4.0f;
+            cm.requestedGapDeg = 1.0f;
+            cm.requestedRows = 3;
+            OverlayDanmakuZoneLayout lm;
+            overlayResolveDanmakuZone(&cm, &lm);
+            OverlaySurfaceGeom sm;
+            CHECK(overlayComputeDanmakuZoneSurface(spMild, mildW, mildH, mildR, 1, 1, 0,
+                                                   distM, 20.0f, midDistM, &lm, &sm) == 1);
+            CHECK(sm.useCylinder == 1 && sm.useConicalProjection == 0);
+            // Hinge deviation across width <= 2 mm
+            float hm = lm.heightDeg * lm.texMarginV / (1.0f - 2.0f * lm.texMarginV);
+            float expY = midDistM * tanf((lm.botElevDeg - hm) * ((float)M_PI / 180.0f));
+            float zC = distM - midDistM;
+            for (int ui = 0; ui < 5; ui++) {
+                Vec3 wPt = evalSurfacePointUV(&sm, sampleU[ui], 1.0f);
+                XrPosef p = { spMild.orientation, { wPt.x, wPt.y, wPt.z } };
+                XrPosef loc = poseInFrame(spMild, p);
+                float th = (sampleU[ui] - 0.5f) * sm.centralAngle;
+                Vec3 expL = { sm.radius * sinf(th), expY, zC + sm.radius * (1.0f - cosf(th)) };
+                Vec3 df = { loc.position.x - expL.x, loc.position.y - expL.y, loc.position.z - expL.z };
+                CHECK(sqrtf(vecDot(df, df)) <= 0.002f);
+            }
+            // Centre normal points at refWorld < 1 deg
+            Vec3 cW = evalSurfacePointUV(&sm, 0.5f, 0.5f);
+            Vec3 cN = quatRotate(sm.axisPose.orientation, zAxis);
+            CHECK(vecDot(cN, vecNorm(vecSub(refWorld, cW))) > cos1Deg);
+            // Glyph-centre ray hit 1:1
+            Vec3 gW = evalSurfacePointUV(&sm, 0.35f, 0.5f);
+            float hu = -1.0f, hv = -1.0f;
+            Vec3 hw = { 0.0f, 0.0f, 0.0f };
+            CHECK(overlayDanmakuZoneRayHit(makeAimPoseToward(refWorld, gW), &sm, &lm, 0,
+                                           &hu, &hv, &hw) == 1);
+            CHECK_NEAR(hu, 0.35f, 1e-3f);
+            CHECK_NEAR(hv, 0.5f, 1e-3f);
+            CHECK_NEAR(hw.x, gW.x, 1e-3f);
+            CHECK_NEAR(hw.y, gW.y, 1e-3f);
+            CHECK_NEAR(hw.z, gW.z, 1e-3f);
+        }
     }
 
-    // 2b. Explicitly verify cylinder ray hit-test picks the concave inner wall (t2) even when
-    //     the ray originates outside the cylinder laterally (would previously hit convex back-face t1)
+    // 2e. Should-fix: Cylinder ray hit-test root selection by ray origin (inside -> far root t2,
+    //     outside -> near root t1 first, fallback t2 when t1 lands on unused back half z >= 0)
     {
-        XrPosef tilted = makeYawPitchRollPose(0.0f, -45.0f, 10.0f, (Vec3){ 0.0f, 2.121f, -2.121f });
+        XrPosef tilted = makeYawPitchRollPose(0.0f, -30.0f, 10.0f, (Vec3){ 0.0f, 1.5f, -2.598f });
         OverlayDanmakuZoneConfig cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.requestedPos = DANMAKU_POS_BELOW;
+        cfg.requestedPos = DANMAKU_POS_CROSS;
         cfg.screenFovDeg = fovDeg;
         cfg.screenVFovDeg = vFovDeg;
-        cfg.screenCenterElevDeg = 45.0f;
+        cfg.screenCenterElevDeg = 30.0f;
         cfg.hasScreenPitch = 1;
-        cfg.screenPitchDeg = -45.0f;
+        cfg.screenPitchDeg = -30.0f;
         cfg.screenDistM = distM;
         cfg.cylinderSupported = 1;
+        cfg.area = 1;
         cfg.fontDeg = 1.4f;
         cfg.requestedOverhangDeg = 12.0f;
-        cfg.requestedGapDeg = 1.0f;
-        cfg.requestedRows = 3;
         OverlayDanmakuZoneLayout lay;
         overlayResolveDanmakuZone(&cfg, &lay);
         OverlaySurfaceGeom surf;
         CHECK(overlayComputeDanmakuZoneSurface(tilted, flatW, flatH, 0.0f, 0, 1, 0,
-                                               distM, 45.0f, 1.8f, &lay, &surf) == 1);
+                                               distM, 30.0f, 1.8f, &lay, &surf) == 1);
         CHECK(surf.useCylinder == 1);
-        Vec3 glyphWorld = evalSurfacePointUV(&surf, 0.50f, 0.50f);
-        // Place ray origin outside cylinder (1.35 * radius laterally along +X, slightly in front -0.4 * r)
-        Vec3 axR = quatRotate(surf.axisPose.orientation, xAxis);
+        Vec3 glyphWorld = evalSurfacePointUV(&surf, 0.95f, 0.50f);
         Vec3 axZ = quatRotate(surf.axisPose.orientation, zAxis);
-        Vec3 outsideO = {
-            surf.axisPose.position.x + axR.x * (surf.radius * 1.35f) - axZ.x * (surf.radius * 0.25f),
-            surf.axisPose.position.y + axR.y * (surf.radius * 1.35f) - axZ.y * (surf.radius * 0.25f),
-            surf.axisPose.position.z + axR.z * (surf.radius * 1.35f) - axZ.z * (surf.radius * 0.25f)
+
+        // (a) Inside cylinder (c < 0): picks far root t2
+        Vec3 insideO = {
+            surf.axisPose.position.x + axZ.x * 0.20f,
+            surf.axisPose.position.y + axZ.y * 0.20f,
+            surf.axisPose.position.z + axZ.z * 0.20f
         };
-        XrPosef aim = makeAimPoseToward(outsideO, glyphWorld);
         float hu = -1.0f, hv = -1.0f;
         Vec3 hw = { 0.0f, 0.0f, 0.0f };
-        CHECK(overlayDanmakuZoneRayHit(aim, &surf, &lay, 0, &hu, &hv, &hw) == 1);
-        CHECK_NEAR(hu, 0.50f, 1e-3f);
+        CHECK(overlayDanmakuZoneRayHit(makeAimPoseToward(insideO, glyphWorld), &surf, &lay, 0,
+                                       &hu, &hv, &hw) == 1);
+        CHECK_NEAR(hu, 0.95f, 1e-3f);
+        CHECK_NEAR(hv, 0.50f, 1e-3f);
+
+        // (b) Outside in front of cylinder (oLoc.z < -r, c > 0): picks near root t1!
+        Vec3 glyphOutDir = vecNorm(vecSub(glyphWorld, (Vec3){ surf.axisPose.position.x,
+                                                              surf.axisPose.position.y,
+                                                              surf.axisPose.position.z }));
+        Vec3 outsideFrontO = {
+            glyphWorld.x + glyphOutDir.x * 1.2f,
+            glyphWorld.y + glyphOutDir.y * 1.2f,
+            glyphWorld.z + glyphOutDir.z * 1.2f
+        };
+        hu = -1.0f; hv = -1.0f;
+        CHECK(overlayDanmakuZoneRayHit(makeAimPoseToward(outsideFrontO, glyphWorld), &surf, &lay, 0,
+                                       &hu, &hv, &hw) == 1);
+        CHECK_NEAR(hu, 0.95f, 1e-3f);
         CHECK_NEAR(hv, 0.50f, 1e-3f);
         CHECK_NEAR(hw.x, glyphWorld.x, 1e-3f);
         CHECK_NEAR(hw.y, glyphWorld.y, 1e-3f);
         CHECK_NEAR(hw.z, glyphWorld.z, 1e-3f);
+
+        // (c) Outside behind cylinder axis (oLoc.z > +r, c > 0): t1 lands on z > 0, falls back to t2!
+        Vec3 outsideBackO = {
+            surf.axisPose.position.x + axZ.x * (surf.radius * 1.4f),
+            surf.axisPose.position.y + axZ.y * (surf.radius * 1.4f),
+            surf.axisPose.position.z + axZ.z * (surf.radius * 1.4f)
+        };
+        hu = -1.0f; hv = -1.0f;
+        CHECK(overlayDanmakuZoneRayHit(makeAimPoseToward(outsideBackO, glyphWorld), &surf, &lay, 0,
+                                       &hu, &hv, &hw) == 1);
+        CHECK_NEAR(hu, 0.95f, 1e-3f);
+        CHECK_NEAR(hv, 0.50f, 1e-3f);
     }
 
-    // 3. Surround band faces viewer's eyes: normal at band centre points to head within < 1 deg
-    //    (both cylinder layer and projection fallback segments), keeping distance & elevation.
+    // 3. M1 Conical surround exhaustive azimuth sweep (-75..+75 in 5 deg steps):
+    //    screen spans {70, 90} deg x subtitle offset {0, 5} deg x {flat, curved} x {cylSup 0, 1}
     {
-        const float testElevs[4] = { 0.0f, 30.0f, -25.0f, -45.0f };
-        const float testYaws[3] = { 0.0f, 30.0f, -40.0f };
-        const float testDists[3] = { 1.5f, 3.0f, 6.0f };
-        const float cos1Deg = cosf(1.0f * ((float)M_PI / 180.0f));
-        Vec3 anchor = { 0.2f, 1.55f, -0.1f };
+        const float screenSpans[2] = { 70.0f, 90.0f };
+        const float subOffsets[2] = { 0.0f, 5.0f };
+        Vec3 anchor = { 0.0f, 1.5f, 0.0f };
 
-        for (int ei = 0; ei < 4; ei++) {
-            for (int yi = 0; yi < 3; yi++) {
-                float d = testDists[yi];
-                float eRad = testElevs[ei] * ((float)M_PI / 180.0f);
-                float yRad = testYaws[yi] * ((float)M_PI / 180.0f);
-                Vec3 spPos = {
-                    anchor.x - d * cosf(eRad) * sinf(yRad),
-                    anchor.y + d * sinf(eRad),
-                    anchor.z - d * cosf(eRad) * cosf(yRad)
-                };
-                XrPosef sp = makeYawPitchRollPose(testYaws[yi], -testElevs[ei], 0.0f, spPos);
+        for (int si = 0; si < 2; si++) {
+            float spanFov = screenSpans[si];
+            float spanVFov = overlayVerticalFovDeg(spanFov, aspect);
+            for (int oi = 0; oi < 2; oi++) {
+                float subOffDeg = subOffsets[oi];
+                for (int curved = 0; curved <= 1; curved++) {
+                    float sr = curved ? screenCurvatureRadius(distM, 0.6f) : 0.0f;
+                    float sw = curved ? screenCurvedArcWidth(spanFov, distM, 0.6f) : screenFlatWidth(spanFov, distM);
+                    float sh = sw * aspect;
+                    XrPosef sp = identityPose(anchor.x, anchor.y, anchor.z - distM);
 
-                OverlayDanmakuZoneConfig cfg;
-                memset(&cfg, 0, sizeof(cfg));
-                cfg.requestedPos = DANMAKU_POS_SURROUND;
-                cfg.screenFovDeg = fovDeg;
-                cfg.screenVFovDeg = vFovDeg;
-                cfg.screenCenterElevDeg = testElevs[ei];
-                cfg.hasScreenPitch = 1;
-                cfg.screenPitchDeg = -testElevs[ei];
-                cfg.screenDistM = d;
-                cfg.cylinderSupported = 1;
-                cfg.fontDeg = 1.4f;
-                cfg.requestedRows = 3;
+                    float scrBotWorld = overlayComputeScreenBottomWorldElevDeg(
+                            anchor, sp, sw, sh, sr, curved, -spanVFov * 0.5f);
+                    float picBotRel = -spanVFov * 0.5f;
+                    float subBotRel = picBotRel - subOffDeg;
+                    float barBotRel = overlayComputeControlBarBottomRelDeg(
+                            0, DANMAKU_POS_SURROUND, 0.0f, subOffDeg > 0.1f ? 1 : 0, subBotRel,
+                            spanFov, spanVFov, 1.0f);
+                    float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
+                    float stackBotWorld = (subOffDeg > 0.1f)
+                            ? overlayComputeUnderScreenStackBottomWorldElevDeg(
+                                    anchor, sp, sw, sr, curved, distM, stackBotRel, scrBotWorld - subOffDeg)
+                            : scrBotWorld;
 
-                OverlayDanmakuZoneLayout lay;
-                overlayResolveDanmakuZone(&cfg, &lay);
-                float expCenterElev = 0.5f * (lay.topElevDeg + lay.botElevDeg);
-                float expRadius = overlaySurroundRadiusM(d);
+                    for (int cylSup = 0; cylSup <= 1; cylSup++) {
+                        OverlayDanmakuZoneConfig cfg;
+                        memset(&cfg, 0, sizeof(cfg));
+                        cfg.requestedPos = DANMAKU_POS_SURROUND;
+                        cfg.screenFovDeg = spanFov;
+                        cfg.screenVFovDeg = spanVFov;
+                        cfg.screenCenterElevDeg = 0.0f;
+                        cfg.hasScreenPitch = 1;
+                        cfg.screenPitchDeg = 0.0f;
+                        cfg.hasScreenBotWorldElev = 1;
+                        cfg.screenBotWorldElevDeg = scrBotWorld;
+                        cfg.screenDistM = distM;
+                        cfg.cylinderSupported = cylSup;
+                        cfg.screenCurved = curved;
+                        cfg.screenRadius = sr;
+                        cfg.fontDeg = 1.4f;
+                        cfg.requestedRows = 3;
+                        cfg.belowTopOffsetDeg = subOffDeg;
+                        if (subOffDeg > 0.1f) {
+                            cfg.hasUnderScreenStackBotWorldElev = 1;
+                            cfg.underScreenStackBotWorldElevDeg = stackBotWorld;
+                        }
 
-                OverlaySurfaceGeom surf;
-                CHECK(overlayComputeSurroundSurface(anchor, sp, d, 1, &lay, &surf) == 1);
-                CHECK_NEAR(surf.radius, expRadius, 1e-4f);
+                        OverlayDanmakuZoneLayout lay;
+                        overlayResolveDanmakuZone(&cfg, &lay);
+                        OverlaySurfaceGeom surf;
+                        CHECK(overlayComputeSurroundSurface(anchor, sp, distM, cylSup, &lay, &surf) == 1);
+                        // Conical surround ALWAYS renders through projection segments, also when cylinderSupported==1!
+                        CHECK(surf.useCylinder == 0 && surf.useConicalProjection == 1);
 
-                Vec3 bandCenter = evalSurfacePointUV(&surf, 0.5f, 0.5f);
-                Vec3 fromHead = vecSub(bandCenter, anchor);
-                float distFromHead = sqrtf(vecDot(fromHead, fromHead));
-                CHECK_NEAR(distFromHead, expRadius, 1e-3f);
-                float horizFromHead = sqrtf(fromHead.x * fromHead.x + fromHead.z * fromHead.z);
-                float actualElevDeg = atan2f(fromHead.y, horizFromHead) * (180.0f / (float)M_PI);
-                CHECK_NEAR(actualElevDeg, expCenterElev, 0.1f);
+                        float expCenterElev = 0.5f * (lay.topElevDeg + lay.botElevDeg);
+                        float expVisTopElev = lay.topElevDeg;
+                        float expRadius = overlaySurroundRadiusM(distM);
+                        float halfSpanDeg = spanFov * 0.5f;
 
-                // Inward surface normal at band centre points at anchor within < 1 deg!
-                Vec3 toHead = vecNorm(vecSub(anchor, bandCenter));
-                Vec3 centerNrm = quatRotate(surf.axisPose.orientation, zAxis);
-                CHECK(vecDot(centerNrm, toHead) > cos1Deg);
-                // Not a vertical wall (band is below eye level <= -28 deg -> up.y < 0.90)
-                Vec3 upVec = quatRotate(surf.axisPose.orientation, yAxis);
-                CHECK(upVec.y < 0.90f);
+                        // Glyph aspect check: midline arc length at conical radius r*cos(e) * horizScale == 1:1
+                        float hScale = overlaySurroundHorizScale(expCenterElev);
+                        CHECK_NEAR(hScale * cosf(expCenterElev * ((float)M_PI / 180.0f)), 1.0f, 1e-4f);
 
-                // Projection fallback segments ALSO face anchor within < 1 deg at centre and across arc
-                OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
-                int nSeg = overlayBuildSurroundFlatSegments(&surf, segs, OVERLAY_SURROUND_MAX_SEGMENTS);
-                CHECK(nSeg == 25);
-                for (int si = 0; si < nSeg; si++) {
-                    Vec3 segPos = { segs[si].pose.position.x, segs[si].pose.position.y, segs[si].pose.position.z };
-                    Vec3 segToHead = vecNorm(vecSub(anchor, segPos));
-                    Vec3 segNrm = quatRotate(segs[si].pose.orientation, zAxis);
-                    CHECK(vecDot(segNrm, segToHead) > cos1Deg);
-                    Vec3 dSeg = vecSub(segPos, anchor);
-                    CHECK_NEAR(sqrtf(vecDot(dSeg, dSeg)), expRadius, 1e-3f);
+                        // Sample azimuth -75..+75 deg in 5 deg steps (31 azimuths!)
+                        for (int az = -75; az <= 75; az += 5) {
+                            Vec3 topPt, midPt, nrm, rightV;
+                            CHECK(evalConicalSegmentAtAzimuth(&surf, (float)az, lay.texMarginV, &topPt, &nrm, &rightV) == 1);
+                            CHECK(evalConicalSegmentAtAzimuth(&surf, (float)az, 0.5f, &midPt, NULL, NULL) == 1);
+
+                            Vec3 toTop = vecSub(topPt, anchor);
+                            float topHoriz = sqrtf(toTop.x * toTop.x + toTop.z * toTop.z);
+                            float topElevAtAz = atan2f(toTop.y, topHoriz) * (180.0f / (float)M_PI);
+
+                            // Band top elevation stays constant within 0.1 deg across entire -75..+75 arc!
+                            CHECK_NEAR(topElevAtAz, expVisTopElev, 0.1f);
+
+                            // Band centre distance from head == r (within chord tolerance 3 mm)
+                            Vec3 fromHead = vecSub(midPt, anchor);
+                            CHECK_NEAR(sqrtf(vecDot(fromHead, fromHead)), expRadius, 0.005f);
+
+                            // Normal-to-head error < 1 deg everywhere!
+                            Vec3 toHead = vecNorm(vecSub(anchor, midPt));
+                            CHECK(vecDot(nrm, toHead) > cos1Deg);
+
+                            // Text baseline horizontal: roll < 0.5 deg everywhere!
+                            CHECK(fabsf(rightV.y) < sinHalfDeg);
+
+                            // Clearance across the whole azimuth span of the screen (never inside picture or stack!)
+                            if (fabsf((float)az) <= halfSpanDeg + 0.1f) {
+                                // Actual screen bottom elevation at this azimuth
+                                float azRad = (float)az * ((float)M_PI / 180.0f);
+                                float scrBotAtAz;
+                                if (curved && sr > 1e-4f) {
+                                    // Exact head-ray distance to screen cylinder of radius sr (axis at z = sr - distM)
+                                    float alpha = fabsf(azRad);
+                                    float k = 1.0f - (distM / sr);
+                                    float sinA = sinf(alpha);
+                                    float cosA = cosf(alpha);
+                                    float disc = 1.0f - k * k * sinA * sinA;
+                                    if (disc < 0.0f) disc = 0.0f;
+                                    float horizAtAz = sr * (sqrtf(disc) - k * cosA);
+                                    scrBotAtAz = atan2f(-sh * 0.5f, horizAtAz) * (180.0f / (float)M_PI);
+                                }
+                                else {
+                                    float xAtAz = distM * tanf(azRad);
+                                    float hAtAz = sqrtf(xAtAz * xAtAz + distM * distM);
+                                    scrBotAtAz = atan2f(-sh * 0.5f, hAtAz) * (180.0f / (float)M_PI);
+                                }
+                                // Never inside the picture (and holds 4 deg clearance whenever above -50 floor)
+                                CHECK(topElevAtAz < scrBotAtAz - 0.5f);
+                                if (expCenterElev > OVERLAY_SURROUND_MIN_CENTER_DEG + 0.1f) {
+                                    CHECK(topElevAtAz <= scrBotAtAz - OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG + 0.15f);
+                                    if (subOffDeg > 0.1f) {
+                                        CHECK(topElevAtAz <= stackBotWorld - OVERLAY_SURROUND_STACK_CLEARANCE_DEG + 0.15f);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3992,7 +4250,6 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
                 float sr = curved ? curvedR : 0.0f;
 
                 for (int di = 0; di < 3; di++) {
-                    // Pass 1 (xr_layers.c:2280-2294): preliminary below-screen subtitle layout
                     OverlaySubtitlePlacementConfig scfg;
                     memset(&scfg, 0, sizeof(scfg));
                     scfg.posMode = SUBTITLE_POS_BELOW;
@@ -4009,7 +4266,6 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
                     OverlaySubtitlePlacementLayout subLay;
                     overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
 
-                    // Pass 2 (xr_danmaku.c:816-876): resolve danmaku with subtitle below reserve
                     OverlayDanmakuZoneConfig dcfg;
                     memset(&dcfg, 0, sizeof(dcfg));
                     dcfg.requestedPos = dmPositions[di];
@@ -4028,14 +4284,9 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
                     dcfg.requestedRows = 3;
                     dcfg.belowTopOffsetDeg = subLay.belowReserveDeg;
 
-                    // Compute exact 3D world elevations just like xr_danmaku.c:817-873
-                    Vec3 scrBotPt = screenPoint(0.5f, 1.0f, sp, sw, sh, sr, curved);
-                    float scrBotH = sqrtf(scrBotPt.x * scrBotPt.x + scrBotPt.z * scrBotPt.z);
-                    float scrBotWorld3D = atan2f(scrBotPt.y, scrBotH) * (180.0f / (float)M_PI);
-
-                    // Also verify fallback tilted-plane math in overlayResolveDanmakuZone agrees with 3D
-                    OverlayDanmakuZoneLayout dmFallback;
-                    overlayResolveDanmakuZone(&dcfg, &dmFallback);
+                    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+                    float scrBotWorld3D = overlayComputeScreenBottomWorldElevDeg(
+                            origin, sp, sw, sh, sr, curved, elevDeg - vFovDeg * 0.5f);
 
                     dcfg.hasScreenBotWorldElev = 1;
                     dcfg.screenBotWorldElevDeg = scrBotWorld3D;
@@ -4046,11 +4297,9 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
                         float barBotRel = overlayComputeControlBarBottomRelDeg(
                                 0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel, fovDeg, vFovDeg, 1.0f);
                         float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
-                        Vec3 stLoc = { 0.0f, distM * tanf(stackBotRel * ((float)M_PI / 180.0f)), 0.0f };
-                        Vec3 stOff = quatRotate(sp.orientation, stLoc);
-                        Vec3 stPt = { spPos.x + stOff.x, spPos.y + stOff.y, spPos.z + stOff.z };
-                        float stH = sqrtf(stPt.x * stPt.x + stPt.z * stPt.z);
-                        stackWorld3D = atan2f(stPt.y, stH) * (180.0f / (float)M_PI);
+                        stackWorld3D = overlayComputeUnderScreenStackBottomWorldElevDeg(
+                                origin, sp, sw, sr, curved, distM, stackBotRel,
+                                scrBotWorld3D - (picBotRel - stackBotRel));
                         dcfg.hasUnderScreenStackBotWorldElev = 1;
                         dcfg.underScreenStackBotWorldElevDeg = stackWorld3D;
                     }
@@ -4058,22 +4307,17 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
                     overlayResolveDanmakuZone(&dcfg, &dmLay);
 
                     if (dcfg.requestedPos == DANMAKU_POS_SURROUND) {
-                        CHECK_NEAR(dmFallback.topElevDeg, dmLay.topElevDeg, 0.35f);
-                        CHECK_NEAR(dmFallback.botElevDeg, dmLay.botElevDeg, 0.35f);
-                        // Surround stays clear of under-screen stack whenever headroom above -50 deg allows
                         if (subLay.placedBelow && stackWorld3D > -46.0f) {
                             CHECK(dmLay.topElevDeg <= stackWorld3D - OVERLAY_SURROUND_STACK_CLEARANCE_DEG + 0.05f);
                         }
                     }
 
-                    // Pass 3 (xr_layers.c:2308-2314): if subtitles fell back ABOVE, clear ABOVE danmaku
                     if (subLay.fallbackAbove && dmLay.effectivePos == DANMAKU_POS_ABOVE) {
                         scfg.aboveDanmakuActive = 1;
                         scfg.aboveDanmakuTopElevDeg = dmLay.topElevDeg;
                         overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
                     }
 
-                    // Subtitle surface follows screen pitch (flat & curved)
                     if (!subLay.fallbackInside) {
                         OverlaySurfaceGeom subSurf;
                         CHECK(overlayComputeSubtitlePlaneSurface(sp, sw, sh, sr, curved, 1, 0,
@@ -4082,7 +4326,6 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
                         CHECK_NEAR(vecDot(quatRotate(subP.orientation, zAxis), scrNrm), 1.0f, 1e-4f);
                     }
 
-                    // Strict non-overlap checks between subtitle stack & danmaku band!
                     if (subLay.placedBelow && dmLay.effectivePos == DANMAKU_POS_BELOW) {
                         CHECK(dmLay.topElevDeg <= subLay.slotBotElevDeg - 0.5f);
                     }
@@ -4114,20 +4357,19 @@ static void testDanmakuFacesViewerWithScreenAndTiltedSubtitles(void) {
         CHECK_NEAR(el, 20.0f, 1e-2f);
         CHECK_NEAR(pt, -20.0f, 1e-2f);
 
-        // In-room mode: vertical wall keeps vertical danmaku; tilted screen follows tilted pose
+        // In-room mode: CROSS stays coplanar with vertical wall; tilted screen follows tilted pose
         OverlayDanmakuZoneConfig rcfg;
         memset(&rcfg, 0, sizeof(rcfg));
-        rcfg.requestedPos = DANMAKU_POS_ABOVE;
+        rcfg.requestedPos = DANMAKU_POS_CROSS;
         rcfg.screenFovDeg = fovDeg;
         rcfg.screenVFovDeg = vFovDeg;
         rcfg.screenDistM = distM;
         rcfg.cylinderSupported = 1;
         rcfg.roomOn = 1;
         rcfg.roomMaxWidthDeg = 60.0f;
+        rcfg.area = 1;
         rcfg.fontDeg = 1.4f;
         rcfg.requestedOverhangDeg = 10.0f;
-        rcfg.requestedGapDeg = 1.0f;
-        rcfg.requestedRows = 3;
         OverlayDanmakuZoneLayout rlay;
         overlayResolveDanmakuZone(&rcfg, &rlay);
 

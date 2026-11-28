@@ -608,9 +608,9 @@ static int ensureSurroundFallbackResources(XrCtx* ctx) {
         glBindBuffer(GL_ARRAY_BUFFER, dm->surroundProjVbo);
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(dm->surroundVerts), NULL, GL_STREAM_DRAW);
         glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
         glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
         glGenBuffers(1, &dm->surroundProjIbo);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dm->surroundProjIbo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)sizeof(indices), indices, GL_STATIC_DRAW);
@@ -638,7 +638,8 @@ static int ensureSurroundFallbackResources(XrCtx* ctx) {
 }
 
 static int renderSurroundFallbackProjection(XrCtx* ctx, DanmakuState* dm,
-                                            GLuint srcTex, int texW, int texH,
+                                            const GLuint srcTex[2], int eyeSrcCount,
+                                            int texW, int texH,
                                             XrSpace viewSpace, int64_t frameMonoNs) {
     if (!ensureSurroundFallbackResources(ctx)) {
         return 0;
@@ -671,39 +672,43 @@ static int renderSurroundFallbackProjection(XrCtx* ctx, DanmakuState* dm,
         return 0;
     }
 
-    // Build N flat tangent quad vertices (<= 6 deg each) into preallocated staging buffer
+    // Build N watertight flat trapezoid vertices (with projective u*q, v*q, q) into staging buffer
     float uScale = dm->allocTexW > 0 ? ((float)texW / (float)dm->allocTexW) : 1.0f;
     float vScale = dm->allocTexH > 0 ? ((float)texH / (float)dm->allocTexH) : 1.0f;
     for (int i = 0; i < segCount; i++) {
         const OverlaySurroundSegment* s = &segs[i];
-        float hw = s->width * 0.5f;
+        float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
+        float botW = s->botWidth > 1e-4f ? s->botWidth : s->width;
+        float hwt = topW * 0.5f;
+        float hwb = botW * 0.5f;
         float hh = s->height * 0.5f;
         Vec3 localCorners[4] = {
-            { -hw,  hh, 0.0f }, // top-left
-            {  hw,  hh, 0.0f }, // top-right
-            { -hw, -hh, 0.0f }, // bottom-left
-            {  hw, -hh, 0.0f }  // bottom-right
+            { -hwt,  hh, 0.0f }, // top-left
+            {  hwt,  hh, 0.0f }, // top-right
+            { -hwb, -hh, 0.0f }, // bottom-left
+            {  hwb, -hh, 0.0f }  // bottom-right
         };
-        float uvCorners[4][2] = {
-            { s->u0 * uScale, vScale },
-            { s->u1 * uScale, vScale },
-            { s->u0 * uScale, 0.0f   },
-            { s->u1 * uScale, 0.0f   }
+        float uvqCorners[4][3] = {
+            { s->u0 * uScale * topW, vScale * topW, topW },
+            { s->u1 * uScale * topW, vScale * topW, topW },
+            { s->u0 * uScale * botW, 0.0f,          botW },
+            { s->u1 * uScale * botW, 0.0f,          botW }
         };
-        float* vDst = dm->surroundVerts + i * 4 * 5;
+        float* vDst = dm->surroundVerts + i * 4 * 6;
         for (int c = 0; c < 4; c++) {
             Vec3 rot = quatRotate(s->pose.orientation, localCorners[c]);
-            vDst[c * 5 + 0] = s->pose.position.x + rot.x;
-            vDst[c * 5 + 1] = s->pose.position.y + rot.y;
-            vDst[c * 5 + 2] = s->pose.position.z + rot.z;
-            vDst[c * 5 + 3] = uvCorners[c][0];
-            vDst[c * 5 + 4] = uvCorners[c][1];
+            vDst[c * 6 + 0] = s->pose.position.x + rot.x;
+            vDst[c * 6 + 1] = s->pose.position.y + rot.y;
+            vDst[c * 6 + 2] = s->pose.position.z + rot.z;
+            vDst[c * 6 + 3] = uvqCorners[c][0];
+            vDst[c * 6 + 4] = uvqCorners[c][1];
+            vDst[c * 6 + 5] = uvqCorners[c][2];
         }
     }
 
     uint32_t imgIdx = 0;
     if (!acquireAndWaitDanmakuChain(dm, dm->surroundProjSwapchain, frameMonoNs,
-                                    &imgIdx, "danmaku surround fallback")) {
+                                    &imgIdx, "danmaku conical projection")) {
         return 0;
     }
 
@@ -717,14 +722,14 @@ static int renderSurroundFallbackProjection(XrCtx* ctx, DanmakuState* dm,
     glBindVertexArray(dm->surroundProjVao);
     glBindBuffer(GL_ARRAY_BUFFER, dm->surroundProjVbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0,
-                    (GLsizeiptr)((size_t)segCount * 4 * 5 * sizeof(float)),
+                    (GLsizeiptr)((size_t)segCount * 4 * 6 * sizeof(float)),
                     dm->surroundVerts);
     glUseProgram(dm->surroundProjProg);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, srcTex);
     glUniform1i(dm->surroundProjTexUniform, 0);
 
     for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glBindTexture(GL_TEXTURE_2D, srcTex[eyeSrcCount == 2 ? eye : 0]);
         glViewport(eye * dm->surroundProjEyeW, 0, dm->surroundProjEyeW, dm->surroundProjEyeH);
         float proj[16], view[16], viewProj[16];
         projectionFromFov(proj, dm->surroundProjViews[eye].fov, ROOM_NEAR_M, ROOM_FAR_MIN_M);
@@ -813,14 +818,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         surroundAnchorPos = dm->surroundAnchor.pos;
     }
 
-    // Actual world elevation of screen's bottom-centre edge relative to surround anchor
-    Vec3 scrBotPt = screenPoint(0.5f, 1.0f, screenPose, screenWidth, screenHeight,
-                                screenRadius, screenCurved);
-    Vec3 toScrBot = vecSub(scrBotPt, surroundAnchorPos);
-    float scrBotHoriz = sqrtf(toScrBot.x * toScrBot.x + toScrBot.z * toScrBot.z);
-    float scrBotWorldElevDeg = (scrBotHoriz > 1e-4f || fabsf(toScrBot.y) > 1e-4f)
-            ? (atan2f(toScrBot.y, scrBotHoriz) * (180.0f / (float)M_PI))
-            : (screenCenterElevDeg - screenVFovDeg * 0.5f);
+    // Minimum world elevation of screen's bottom edge across its full azimuth span relative to surround anchor
+    float scrBotWorldElevDeg = overlayComputeScreenBottomWorldElevDeg(
+            surroundAnchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+            screenCenterElevDeg - screenVFovDeg * 0.5f);
 
     // 3. Resolve G5a + surround danmaku zone geometry & narrowing order
     OverlayDanmakuZoneConfig zcfg;
@@ -846,28 +847,17 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.requestedRows = effRows;
     zcfg.belowTopOffsetDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
     if (zcfg.requestedPos == DANMAKU_POS_SURROUND && zcfg.belowTopOffsetDeg > 1e-4f) {
-        // T3: Compute exact world elevation of the bottom of the under-screen stack
-        // (stable subtitle slot + yielded transport bar position) relative to surroundAnchorPos.
+        // T3: Minimum world elevation of the under-screen stack bottom (subtitles + bar)
+        // across the screen's full azimuth span relative to surroundAnchorPos.
         float picBotRel = -screenVFovDeg * 0.5f;
         float subBotRel = picBotRel - zcfg.belowTopOffsetDeg;
         float barBotRel = overlayComputeControlBarBottomRelDeg(
                 0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel,
                 screenFovDeg, screenVFovDeg, 1.0f);
         float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
-        float clampedRel = stackBotRel < -82.0f ? -82.0f : (stackBotRel > 82.0f ? 82.0f : stackBotRel);
-        float dRef = screenDistM > 0.25f ? screenDistM : SCREEN_DIST_DEFAULT_M;
-        Vec3 stackLocal = { 0.0f, dRef * tanf(clampedRel * ((float)M_PI / 180.0f)), 0.0f };
-        Vec3 stackOff = quatRotate(screenPose.orientation, stackLocal);
-        Vec3 stackPt = {
-            screenPose.position.x + stackOff.x,
-            screenPose.position.y + stackOff.y,
-            screenPose.position.z + stackOff.z
-        };
-        Vec3 toStack = vecSub(stackPt, surroundAnchorPos);
-        float stackHoriz = sqrtf(toStack.x * toStack.x + toStack.z * toStack.z);
-        float stackWorldElev = (stackHoriz > 1e-4f || fabsf(toStack.y) > 1e-4f)
-                ? (atan2f(toStack.y, stackHoriz) * (180.0f / (float)M_PI))
-                : (scrBotWorldElevDeg - (picBotRel - stackBotRel));
+        float stackWorldElev = overlayComputeUnderScreenStackBottomWorldElevDeg(
+                surroundAnchorPos, screenPose, screenWidth, screenRadius, screenCurved,
+                screenDistM, stackBotRel, scrBotWorldElevDeg - (picBotRel - stackBotRel));
         zcfg.hasUnderScreenStackBotWorldElev = 1;
         zcfg.underScreenStackBotWorldElevDeg = stackWorldElev;
     }
@@ -1023,8 +1013,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     if (dm->allocTexW > 0 && texW > dm->allocTexW) texW = dm->allocTexW;
     if (dm->allocTexH > 0 && texH > dm->allocTexH) texH = dm->allocTexH;
     int eyeCount = anyParallax ? 2 : 1;
-    int needSurroundFallback = (renderLayout->effectivePos == DANMAKU_POS_SURROUND
-            && !ctx->cylinderSupported) ? 1 : 0;
+    // Conical SURROUND band (always, even when cylinderSupported == 1) and hinged curved strips
+    // (when a rigid tilted cylinder would pull the hinge edge > 2 mm off the screen edge) render
+    // into a single stereo projection layer of watertight trapezoid segments.
+    int needConicalProj = dm->lastSurface.useConicalProjection ? 1 : 0;
     int drawnSurroundProj = 0;
 
     if (visible > 0) {
@@ -1056,6 +1048,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float zoneVMax = 1.0f - renderLayout->texMarginV;
 
     int drawn = 0;
+    int heldAcquired[2] = { 0, 0 };
+    GLuint projEyeTex[2] = { 0, 0 };
     for (int eye = 0; eye < eyeCount; eye++) {
         uint32_t imgIdx = 0;
         if (!acquireAndWaitDanmakuChain(dm, dm->eyeSwapchain[eye], frameMonoNs,
@@ -1118,21 +1112,34 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
 
-        if (needSurroundFallback && eye == 0) {
-            drawnSurroundProj = renderSurroundFallbackProjection(
-                    ctx, dm, dm->eyeImages[0][imgIdx].image, texW, texH,
-                    viewSpace, frameMonoNs);
+        if (needConicalProj) {
+            heldAcquired[eye] = 1;
+            projEyeTex[eye] = dm->eyeImages[eye][imgIdx].image;
         }
-
-        XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-        xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel);
+        else {
+            XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+            xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel);
+        }
         drawn++;
+    }
+
+    if (needConicalProj) {
+        if (drawn == eyeCount) {
+            drawnSurroundProj = renderSurroundFallbackProjection(
+                    ctx, dm, projEyeTex, eyeCount, texW, texH, viewSpace, frameMonoNs);
+        }
+        for (int eye = 0; eye < eyeCount; eye++) {
+            if (heldAcquired[eye]) {
+                XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel);
+            }
+        }
     }
 
     // B5: Submit danmaku layers ONLY when ALL requested eyes succeeded; never submit eye 0 as mono
     // if stereo eye 1 failed acquire!
     int submittedEyes = overlayResolveSubmittedDanmakuEyes(eyeCount, drawn);
-    if (needSurroundFallback && !drawnSurroundProj) {
+    if (needConicalProj && !drawnSurroundProj) {
         submittedEyes = 0;
     }
 

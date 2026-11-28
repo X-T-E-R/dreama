@@ -2037,7 +2037,7 @@ class DanmakuEngineAndFetcherTest {
             assertTrue("150 deg surround arc must stay longer than narrower ABOVE strip", surroundTravelSec > aboveTravelSec * 1.5f)
             assertEquals("Angular text size must equal ABOVE strip", aboveMetrics.fontDeg, surroundMetrics.fontDeg, 1e-4f)
             assertEquals(1.0f, aboveMetrics.horizAspectScale, 1e-5f)
-            assertEquals(1.0f, surroundMetrics.horizAspectScale, 1e-5f)
+            assertEquals(1.0f / kotlin.math.cos(Math.toRadians(-28.0)).toFloat(), surroundMetrics.horizAspectScale, 1e-4f)
             assertEquals(3, surroundMetrics.scrollTrackCount)
             assertEquals(1, surroundMetrics.bottomTrackCount)
         }
@@ -2092,13 +2092,14 @@ class DanmakuEngineAndFetcherTest {
         assertTrue(scrollItem.velNormPerSec < 0.0f)
         assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
 
-        // Pitched surround band faces the viewer perpendicularly at radius R, so glyphs keep exact
-        // 1:1 natural aspect ratio without horizontal pre-stretch (wNorm * 150 == widthDeg).
-        assertEquals(scrollItem.widthDeg, scrollItem.wNorm * 150.0f, 1e-3f)
-        assertEquals(topItem.widthDeg, topItem.wNorm * 150.0f, 1e-3f)
-        assertEquals(botItem.widthDeg, botItem.wNorm * 150.0f, 1e-3f)
+        // Conical surround band has midline arc radius r * cos(centerElev), so glyphs pre-scale
+        // horizontally by 1 / cos(centerElev) to maintain exact 1:1 visual aspect ratio.
+        val cos28 = kotlin.math.cos(Math.toRadians(-28.0)).toFloat()
+        assertEquals(scrollItem.widthDeg, scrollItem.wNorm * 150.0f * cos28, 1e-3f)
+        assertEquals(topItem.widthDeg, topItem.wNorm * 150.0f * cos28, 1e-3f)
+        assertEquals(botItem.widthDeg, botItem.wNorm * 150.0f * cos28, 1e-3f)
 
-        // Lowered screen pushes surround band down below -28 deg while keeping 1.0 horizontal scale
+        // Lowered screen pushes conical surround band down below -28 deg -> larger cos compensation keeps 1:1 aspect
         val lowClock = VirtualClock(0L)
         val lowEngine = DanmakuEngine(lowClock)
         lowEngine.updateScreenContext(
@@ -2110,7 +2111,7 @@ class DanmakuEngineAndFetcherTest {
         val lowMetrics = lowEngine.computeLayoutMetrics()
         val lowCenter = (lowMetrics.zoneLayout!!.topElevDeg + lowMetrics.zoneLayout!!.botElevDeg) * 0.5f
         assertTrue("Lowered screen must lower surround band center below -28 deg", lowCenter < -34.0f)
-        assertEquals(1.0f, lowMetrics.horizAspectScale, 1e-5f)
+        assertEquals(1.0f / kotlin.math.cos(Math.toRadians(lowCenter.toDouble())).toFloat(), lowMetrics.horizAspectScale, 1e-4f)
     }
 
     @Test
