@@ -441,7 +441,10 @@ typedef struct XrCompositionLayerSettingsFB {
 // angular disparity <= 1.0 deg (default), 0 disables clamping.
 #define PROP_WARP_SEP_CLAMP "debug.dreama.warp.sepclamp"
 // Danmaku cost controls (S3):
-// debug.dreama.dm.proj: 1 allows conical projection path (default), 0 forces cylinder/quad fallback.
+// debug.dreama.dm.proj: 0 disables segmented projection (cylinder/quad fallback everywhere),
+//                       1 auto (default: native pitched cylinder for SURROUND when supported;
+//                         segmented projection for hinged curved ABOVE/BELOW & cylinderless SURROUND),
+//                       2 forces segmented projection for SURROUND too (headset A/B testing).
 // debug.dreama.dm.projmip: 1 generates mipmaps on projSrcTex (default), 0 uses GL_LINEAR without mipgen.
 #define PROP_DM_PROJ "debug.dreama.dm.proj"
 #define PROP_DM_PROJMIP "debug.dreama.dm.projmip"
@@ -1241,7 +1244,7 @@ typedef struct XrCtx {
     // hands it back
     int recentredInRoom;
     // What the runtime asks for per eye, and the most it will accept, read once
-    // at startup (used by baked rooms and conical danmaku projection sizing).
+    // at startup (used by baked rooms and segmented danmaku projection sizing).
     int recommendedEyeWidth;
     int recommendedEyeHeight;
     int maxEyeWidth;

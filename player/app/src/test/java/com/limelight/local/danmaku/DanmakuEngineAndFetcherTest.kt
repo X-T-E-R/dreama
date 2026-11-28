@@ -2036,8 +2036,7 @@ class DanmakuEngineAndFetcherTest {
             assertEquals("Surround speedDegPerSec must equal ABOVE speedDegPerSec", aboveMetrics.speedDegPerSec, surroundMetrics.speedDegPerSec, 1e-4f)
             assertTrue("150 deg surround arc must stay longer than narrower ABOVE strip", surroundTravelSec > aboveTravelSec * 1.5f)
             assertEquals("Angular text size must equal ABOVE strip", aboveMetrics.fontDeg, surroundMetrics.fontDeg, 1e-4f)
-            assertEquals(1.0f, aboveMetrics.horizAspectScale, 1e-5f)
-            assertEquals(1.0f / kotlin.math.cos(Math.toRadians(-28.0)).toFloat(), surroundMetrics.horizAspectScale, 1e-4f)
+            assertEquals("Great-circle surround gap matches ABOVE strip without 1/cos(e) scaling", aboveMetrics.gapDeg, surroundMetrics.gapDeg, 1e-4f)
             assertEquals(3, surroundMetrics.scrollTrackCount)
             assertEquals(1, surroundMetrics.bottomTrackCount)
         }
@@ -2092,14 +2091,13 @@ class DanmakuEngineAndFetcherTest {
         assertTrue(scrollItem.velNormPerSec < 0.0f)
         assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
 
-        // Conical surround band has midline arc radius r * cos(centerElev), so glyphs pre-scale
-        // horizontally by 1 / cos(centerElev) to maintain exact 1:1 visual aspect ratio.
-        val cos28 = kotlin.math.cos(Math.toRadians(-28.0)).toFloat()
-        assertEquals(scrollItem.widthDeg, scrollItem.wNorm * 150.0f * cos28, 1e-3f)
-        assertEquals(topItem.widthDeg, topItem.wNorm * 150.0f * cos28, 1e-3f)
-        assertEquals(botItem.widthDeg, botItem.wNorm * 150.0f * cos28, 1e-3f)
+        // Great-circle surround band keeps constant radius r along the midline at any elevation,
+        // so glyphs keep exact 1:1 visual aspect ratio directly (wNorm == widthDeg / 150) with no 1/cos(e) scale.
+        assertEquals(scrollItem.widthDeg, scrollItem.wNorm * 150.0f, 1e-3f)
+        assertEquals(topItem.widthDeg, topItem.wNorm * 150.0f, 1e-3f)
+        assertEquals(botItem.widthDeg, botItem.wNorm * 150.0f, 1e-3f)
 
-        // Lowered screen pushes conical surround band down below -28 deg -> larger cos compensation keeps 1:1 aspect
+        // Lowered screen pushes great-circle surround band down below -28 deg; glyph aspect & speed stay invariant
         val lowClock = VirtualClock(0L)
         val lowEngine = DanmakuEngine(lowClock)
         lowEngine.updateScreenContext(
@@ -2111,7 +2109,8 @@ class DanmakuEngineAndFetcherTest {
         val lowMetrics = lowEngine.computeLayoutMetrics()
         val lowCenter = (lowMetrics.zoneLayout!!.topElevDeg + lowMetrics.zoneLayout!!.botElevDeg) * 0.5f
         assertTrue("Lowered screen must lower surround band center below -28 deg", lowCenter < -34.0f)
-        assertEquals(1.0f / kotlin.math.cos(Math.toRadians(lowCenter.toDouble())).toFloat(), lowMetrics.horizAspectScale, 1e-4f)
+        assertEquals(engine.computeLayoutMetrics().gapDeg, lowMetrics.gapDeg, 1e-4f)
+        assertEquals(engine.computeLayoutMetrics().speedDegPerSec, lowMetrics.speedDegPerSec, 1e-4f)
     }
 
     @Test
@@ -2173,7 +2172,6 @@ class DanmakuEngineAndFetcherTest {
         // texW/texH, and angular scroll speed stay bit-for-bit constant.
         var refFontDeg = -1.0f
         var refZoneH = -1.0f
-        var refHorizScale = -1.0f
         var refItemWNorm = -1.0f
         var refItemHNorm = -1.0f
         for (r in floatArrayOf(0.8f, 1.8f, 3.5f, 6.0f)) {
@@ -2210,23 +2208,90 @@ class DanmakuEngineAndFetcherTest {
             eng.step(100L)
             val item = eng.activeItems.firstOrNull { !it.isPreview }
             assertNotNull(item)
+            assertEquals(item!!.widthDeg / 150.0f, item.wNorm, 1e-5f)
             if (refFontDeg < 0.0f) {
                 refFontDeg = m.fontDeg
                 refZoneH = m.zoneHeightDeg
-                refHorizScale = m.horizAspectScale
-                refItemWNorm = item!!.wNorm
+                refItemWNorm = item.wNorm
                 refItemHNorm = item.hNormInArea
             } else {
                 assertEquals(refFontDeg, m.fontDeg, 1e-5f)
                 assertEquals(refZoneH, m.zoneHeightDeg, 1e-5f)
-                assertEquals(refHorizScale, m.horizAspectScale, 1e-5f)
-                assertEquals(refItemWNorm, item!!.wNorm, 1e-5f)
+                assertEquals(refItemWNorm, item.wNorm, 1e-5f)
                 assertEquals(refItemHNorm, item.hNormInArea, 1e-5f)
             }
         }
-        // Horizontal compensation stays exact all the way to ±70° (widened from ±65°)
-        val expected70 = 1.0f / kotlin.math.cos(Math.toRadians(70.0)).toFloat()
-        assertEquals(expected70, DanmakuDepthMath.surroundHorizScale(70.0f), 1e-4f)
-        assertEquals(expected70, DanmakuDepthMath.surroundHorizScale(-70.0f), 1e-4f)
+    }
+
+    @Test
+    fun surroundGreatCircleBandKeepsAspectAndSpeedInvariantAcrossElevationsAndClearsWideScreens() {
+        // 1. On the great-circle band, wNorm, gapDeg, fontDeg, and angular scroll speed do NOT vary with elevation (-70..+70 deg).
+        var refWNorm = -1.0f
+        var refVelNorm = -1.0f
+        var refGapDeg = -1.0f
+        for (elev in floatArrayOf(-70.0f, -28.0f, 0.0f, 40.0f, 70.0f)) {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            eng.updateScreenContext(
+                fovDeg = 50.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+            )
+            eng.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.SURROUND,
+                    rows = 3,
+                    sizeTier = TextSizeTier.MEDIUM,
+                    surroundManual = true,
+                    surroundAzOffsetDeg = 0.0f,
+                    surroundElevDeg = elev,
+                    surroundRadiusM = 1.8f,
+                ),
+            )
+            val m = eng.computeLayoutMetrics()
+            eng.ingestWindowItems(listOf(DanmakuRawItem(1L, 100L, "大圆环绕字形不变形", mode = DanmakuMode.SCROLL)), 0)
+            eng.step(0L)
+            clock.advance(100L)
+            eng.step(100L)
+            val item = eng.activeItems.firstOrNull { !it.isPreview }
+            assertNotNull(item)
+            assertEquals("1:1 aspect ratio at elev=$elev", item!!.widthDeg / 150.0f, item.wNorm, 1e-5f)
+            if (refWNorm < 0.0f) {
+                refWNorm = item.wNorm
+                refVelNorm = item.velNormPerSec
+                refGapDeg = m.gapDeg
+            } else {
+                assertEquals("wNorm must not depend on elev=$elev", refWNorm, item.wNorm, 1e-5f)
+                assertEquals("velNormPerSec must not depend on elev=$elev", refVelNorm, item.velNormPerSec, 1e-5f)
+                assertEquals("gapDeg must not depend on elev=$elev", refGapDeg, m.gapDeg, 1e-5f)
+            }
+        }
+
+        // 2. Full-width great-circle automatic placement clears wide screen bottom by >= 4 deg across [-S/2, +S/2]
+        for (fov in floatArrayOf(50.0f, 70.0f, 90.0f)) {
+            val vFov = DanmakuDepthMath.verticalFovDeg(fov, 16.0f / 9.0f)
+            val lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = fov,
+                screenVFovDeg = vFov,
+                screenCenterElevDeg = 0.0f,
+                screenPitchDeg = 0.0f,
+                requestedRows = 3,
+                fontDeg = 1.4f,
+            )
+            val center = 0.5f * (lay.topElevDeg + lay.botElevDeg)
+            val halfH = 0.5f * (lay.topElevDeg - lay.botElevDeg)
+            val tanHalfV = kotlin.math.tan(Math.toRadians(vFov * 0.5)).toFloat()
+            val halfS = fov * 0.5f
+            for (step in 0..8) {
+                val az = -halfS + fov * (step / 8.0f)
+                val bandTopAtAz = DanmakuDepthMath.surroundWorldElevAtAzimuth(center, halfH, az)
+                val x = kotlin.math.tan(Math.toRadians(az.toDouble())).toFloat()
+                val scrBotAtAz = Math.toDegrees(kotlin.math.atan2(-tanHalfV.toDouble(), kotlin.math.sqrt((x * x + 1.0f).toDouble()))).toFloat()
+                assertTrue(
+                    "Great-circle band top ($bandTopAtAz) must clear wide ${fov}deg screen bottom ($scrBotAtAz) by 4 deg at az=$az",
+                    bandTopAtAz <= scrBotAtAz - DanmakuDepthMath.SURROUND_SCREEN_CLEARANCE_DEG + 0.1f,
+                )
+            }
+        }
     }
 }

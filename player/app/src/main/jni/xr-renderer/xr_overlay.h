@@ -47,7 +47,7 @@
 #define OVERLAY_EDGE_FEATHER_DEG          1.5f
 #define OVERLAY_CROSS_FEATHER_DEG         4.0f
 #define OVERLAY_SURROUND_FEATHER_DEG      12.0f
-// Surround cylindrical band geometry (S1/R6): 150 deg arc around viewer below screen, real depth only
+// Surround great-circle band geometry (S1/R6): 150 deg great-circle arc around viewer, real depth only
 #define OVERLAY_SURROUND_RADIUS_MAX_M     1.8f
 #define OVERLAY_SURROUND_RADIUS_MIN_M     0.8f
 #define OVERLAY_SURROUND_DRAG_MIN_RADIUS_M 0.8f
@@ -65,10 +65,11 @@
 #define OVERLAY_SURROUND_REANCHOR_DIST_M  0.5f
 #define OVERLAY_SURROUND_FLAT_SEG_MAX_DEG 1.875f
 #define OVERLAY_SURROUND_MAX_SEGMENTS     96
+#define OVERLAY_SURROUND_EDGE_SAMPLES     9
 // Hinged ABOVE/BELOW strip facing tilt cap (deg relative to screen) & rigid-cylinder hinge deviation limit (m)
 #define OVERLAY_STRIP_MAX_HINGE_TILT_DEG  35.0f
 #define OVERLAY_STRIP_CYL_HINGE_DEV_MAX_M 0.002f
-// Narrowed per-eye conical projection FOV margin (deg), texture size bounds, area cap & shrink hysteresis
+// Narrowed per-eye projection FOV margin (deg), texture size bounds, area cap & shrink hysteresis
 #define OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG  0.75f
 #define OVERLAY_DANMAKU_PROJ_MAX_DIM         4096
 #define OVERLAY_DANMAKU_PROJ_MIN_DIM         64
@@ -179,16 +180,24 @@ typedef struct {
     XrPosef quadPose;
     float quadWidth;
     float quadHeight;
-    // Conical-frustum projection metadata (used when useConicalProjection == 1:
-    // constant-elevation conical SURROUND band and hinged curved ABOVE/BELOW strips)
+    // Projection-layer metadata (used when useConicalProjection == 1:
+    // hinged curved ABOVE/BELOW strips, and cylinderless SURROUND with conicalTiltRad == 0)
     int useConicalProjection;
-    float conicalTiltRad;      // pitch about each segment's local +X axis (rad)
-    float conicalBaseRadius;   // horizontal circle radius at hinge / midline t=0 (m)
+    float conicalTiltRad;      // pitch about each segment's local +X axis (rad; 0 for great-circle SURROUND)
+    float conicalBaseRadius;   // circle radius at hinge / great-circle midline t=0 (m)
     float conicalHingeOffsetY; // y offset of hinge / midline circle in axisPose local frame (m)
     float conicalHingeOffsetS; // signed distance from hinge circle to segment centre along segment +Y (m)
-    float conicalBandHeight;   // physical height along the cone generator (m)
+    float conicalBandHeight;   // physical height along the band / cone generator (m)
     float conicalChordTolM;    // >0 caps chord-to-arc deviation (m) for adaptive segment density
 } OverlaySurfaceGeom;
+
+// Sampled world-space edge profile (azimuth offset from screen direction, world elevation in deg)
+// for full-width great-circle SURROUND clearance against wide, curved, tilted, or rolled screens.
+typedef struct {
+    int count;
+    float azOffsetDeg[OVERLAY_SURROUND_EDGE_SAMPLES];
+    float worldElevDeg[OVERLAY_SURROUND_EDGE_SAMPLES];
+} OverlaySurroundEdgeProfile;
 
 // Inputs to the G5a danmaku zone geometry & narrowing solver (§6.13).
 typedef struct {
@@ -218,6 +227,10 @@ typedef struct {
     float surroundAzOffsetDeg;             // manual azimuth offset relative to screen direction (deg)
     float surroundElevDeg;                 // manual band centre elevation on sphere (-70..+70 deg)
     float surroundRadiusM;                 // manual sphere radius around surround anchor (0.8..6.0 m)
+    int hasScreenBotProfile;               // 1 when 3D screen bottom edge profile is supplied
+    OverlaySurroundEdgeProfile screenBotProfile;
+    int hasUnderScreenStackBotProfile;     // 1 when 3D under-screen stack bottom edge profile is supplied
+    OverlaySurroundEdgeProfile underScreenStackBotProfile;
 } OverlayDanmakuZoneConfig;
 
 // Resolved danmaku zone bounds, effective position after narrowing/fallback, dynamic viewport,
@@ -458,28 +471,41 @@ typedef struct {
     Vec3 pos;
 } OverlaySurroundAnchor;
 
-// One flat trapezoid segment of a conical frustum (conical SURROUND band or hinged curved strip).
+// One flat segment of a great-circle SURROUND band (rectangular) or hinged curved strip (trapezoid).
 typedef struct {
     XrPosef pose;
     float width;     // midline width (m)
-    float topWidth;  // top-rim width (m) for watertight conical frustum
-    float botWidth;  // bottom-rim width (m) for watertight conical frustum
+    float topWidth;  // top-rim width (m)
+    float botWidth;  // bottom-rim width (m)
     float height;
     float u0;
     float u1;
 } OverlaySurroundSegment;
 
-// Surround danmaku band pure-C geometry helpers (S1/R6/R7).
+// Surround great-circle danmaku band pure-C geometry helpers (S1/R6).
 float overlaySurroundRadiusM(float screenDistM);
-// Mirrors DanmakuDepthMath.surroundHorizScale (Kotlin): compensates the conical surround band's
-// r * cos(centerElev) midline radius so glyphs keep exact 1:1 visual aspect ratio.
-float overlaySurroundHorizScale(float centerElevDeg);
+// Maximum great-circle band centre elevation (deg) such that the band top edge (angular
+// half-height `halfHeightDeg`) stays at or below `maxTopWorldElevDeg` at azimuth offset `azOffsetDeg`.
+float overlaySurroundMaxCenterElevForAzimuth(float maxTopWorldElevDeg,
+                                             float azOffsetDeg,
+                                             float halfHeightDeg);
+// World elevation (deg) of a great-circle band (centre elevation `centerElevDeg`, band latitude
+// `phiDeg`: 0 = midline, +h/2 = top, -h/2 = bottom) at world azimuth offset `azRelDeg` from band
+// centre (left-positive). Optionally outputs the corresponding band angle `thetaDeg` (+right).
+float overlaySurroundWorldElevAtAzimuth(float centerElevDeg, float phiDeg,
+                                        float azRelDeg, float* outThetaDeg);
 // Computes the minimum world elevation (deg) of the screen's bottom edge across its full width
-// relative to anchorPos (prevents wide curved/tilted/rolled screen corners from clipping surround).
+// relative to anchorPos.
 float overlayComputeScreenBottomWorldElevDeg(Vec3 anchorPos, XrPosef screenPose,
                                              float screenWidth, float screenHeight,
                                              float screenRadius, int screenCurved,
                                              float fallbackElevDeg);
+// Samples the screen's bottom edge across its full width relative to anchorPos, returning
+// (azimuth offset from screen direction, world elevation) in degrees for great-circle clearance.
+void overlayComputeScreenBottomEdgeProfile(Vec3 anchorPos, XrPosef screenPose,
+                                           float screenWidth, float screenHeight,
+                                           float screenRadius, int screenCurved,
+                                           OverlaySurroundEdgeProfile* out);
 // Computes the minimum world elevation (deg) of the under-screen stack bottom (subtitles + bar)
 // across the screen's full width relative to anchorPos.
 float overlayComputeUnderScreenStackBottomWorldElevDeg(Vec3 anchorPos, XrPosef screenPose,
@@ -487,6 +513,13 @@ float overlayComputeUnderScreenStackBottomWorldElevDeg(Vec3 anchorPos, XrPosef s
                                                        int screenCurved, float screenDistM,
                                                        float stackBotRelDeg,
                                                        float fallbackElevDeg);
+// Samples the under-screen stack bottom (subtitles + bar) across the screen's full width relative
+// to anchorPos for great-circle clearance.
+void overlayComputeUnderScreenStackBottomEdgeProfile(Vec3 anchorPos, XrPosef screenPose,
+                                                     float screenWidth, float screenRadius,
+                                                     int screenCurved, float screenDistM,
+                                                     float stackBotRelDeg,
+                                                     OverlaySurroundEdgeProfile* out);
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos, int headValid, int forceReanchor);
 void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
                                           float* outCenterElevDeg, float* outTopElevDeg,
@@ -501,6 +534,21 @@ void overlayComputeSurroundVerticalBoundsWithStack(float screenBotWorldElevDeg,
                                                    float* outCenterElevDeg,
                                                    float* outTopElevDeg,
                                                    float* outBotElevDeg);
+// Full-width great-circle surround vertical bounds clearing every sample in screenBotProfile
+// (-4 deg) and optional stackBotProfile (-2 deg), keeping default -28 deg and limit -50 deg.
+void overlayComputeSurroundVerticalBoundsFromProfiles(
+        const OverlaySurroundEdgeProfile* screenBotProfile,
+        const OverlaySurroundEdgeProfile* stackBotProfile,
+        int requestedRows, float fontDeg,
+        int* outEffectiveRows,
+        float* outCenterElevDeg,
+        float* outTopElevDeg,
+        float* outBotElevDeg);
+// Computes the great-circle SURROUND danmaku surface centred on `anchorPos`, aligned to
+// `screenPose`'s yaw (+ manual azimuth offset) and pitched by the band's centre elevation.
+// When `cylinderSupported` is non-zero, returns a native pitched XrCompositionLayerCylinderKHR
+// surface (`useCylinder = 1, useConicalProjection = 0`); when the cylinder extension is missing,
+// returns a segmented projection surface (`useCylinder = 0, useConicalProjection = 1`).
 int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
                                   int cylinderSupported, const OverlayDanmakuZoneLayout* layout,
                                   OverlaySurfaceGeom* out);
@@ -508,7 +556,7 @@ int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
                                      OverlaySurroundSegment* outSegs, int maxSegs);
 
 // Per-eye narrowed asymmetric projection frustum and native-density viewport sizing
-// for conical SURROUND and hinged curved ABOVE/BELOW strips.
+// for great-circle SURROUND and hinged curved ABOVE/BELOW strips.
 typedef struct {
     int visible;           // 1 if any part of the surface intersects eyeFullFov
     XrFovf fov;            // narrowed asymmetric FOV (eye pose stays unchanged)
@@ -576,8 +624,8 @@ int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, floa
                                      float midDistM, const OverlayDanmakuZoneLayout* layout,
                                      OverlaySurfaceGeom* out);
 
-// Computes the non-projection fallback surface (coplanar strip cylinder/quad or old vertical
-// surround cylinder/quad) when conical projection GL or swapchain setup fails (surroundProjFailed).
+// Computes the non-projection fallback surface (coplanar strip cylinder/quad or pitched
+// great-circle surround cylinder/quad) when projection GL/swapchain setup fails or is disabled.
 int overlayComputeDanmakuFallbackSurface(Vec3 surroundAnchorPos, XrPosef screenPose,
                                          float screenWidth, float screenHeight,
                                          float screenRadius, int screenCurved,
@@ -709,8 +757,9 @@ typedef struct {
     float curSurroundAzOffsetDeg;
     float curSurroundElevDeg;
     float curSurroundRadiusM;
-    float surroundGrabOffsetYawDeg;
-    float surroundGrabOffsetElevDeg;
+    Vec3 surroundGrabLocalDir;
+    int hasSurroundGrabLocalDir;
+    float surroundZenithYawBiasDeg;
     float surroundHandOriginRadiusM;
     XrPosef lastSurroundAimPose;
     int hasLastSurroundAim;
@@ -814,7 +863,16 @@ int overlaySurroundRayBlockedByHigherPriority(int hoverKind, int onTransportBar,
 int overlaySurroundRaySphereAngles(XrPosef aimPose, Vec3 sphereCenter, float radius,
                                    float* outYawDeg, float* outElevDeg, Vec3* outHitWorld);
 
-// Ray hit-test against the danmaku zone surface (including 1:1 conical SURROUND band segments)
+// Intersects pointer ray with the surround sphere centred on `sphereCenter` of radius `radius`
+// and expresses the hit direction in the great-circle band frame B = yaw(bandYawDeg) * pitch(bandElevDeg):
+//   outThetaDeg: band angle along midline (-180..+180 deg, +right, -left)
+//   outPhiDeg:   band latitude perpendicular to midline (-90..+90 deg, +band up)
+int overlaySurroundRayBandAngles(XrPosef aimPose, Vec3 sphereCenter, float radius,
+                                 float bandYawDeg, float bandElevDeg,
+                                 float* outThetaDeg, float* outPhiDeg,
+                                 Vec3* outHitWorld);
+
+// Ray hit-test against the danmaku zone surface (including 1:1 great-circle SURROUND band segments)
 // with strict band bounds (v in [texMarginV, 1 - texMarginV]) and strict picture-overlap exclusion.
 int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
                              const OverlayDanmakuZoneLayout* layout, int wasHovered,

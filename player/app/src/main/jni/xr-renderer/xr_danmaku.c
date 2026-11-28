@@ -1008,7 +1008,7 @@ static int danmakuProjSwapUnchanged(const DanmakuState* dm,
     return 1;
 }
 
-// Renders conical SURROUND or hinged curved ABOVE/BELOW strips into per-eye narrowed-FOV
+// Renders great-circle SURROUND or hinged curved ABOVE/BELOW strips into per-eye narrowed-FOV
 // projection swapchains with mipmapped/trilinear+aniso source sampling.
 // Returns +1 on success, 0 on transient skip (outside FOV / pose invalid) or permanent failure
 // (which sets dm->surroundProjFailed = 1 so caller immediately falls back to cylinder/quad).
@@ -1415,7 +1415,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         surroundAnchorPos = dm->surroundAnchor.pos;
     }
 
-    // Minimum world elevation of screen's bottom edge across its full azimuth span relative to surround anchor
+    // Screen bottom-edge elevation profile across its full azimuth span relative to surround anchor
+    OverlaySurroundEdgeProfile scrBotProfile;
+    overlayComputeScreenBottomEdgeProfile(
+            surroundAnchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+            &scrBotProfile);
     float scrBotWorldElevDeg = overlayComputeScreenBottomWorldElevDeg(
             surroundAnchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
             screenCenterElevDeg - screenVFovDeg * 0.5f);
@@ -1431,6 +1435,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.screenPitchDeg = screenPitchDeg;
     zcfg.hasScreenBotWorldElev = 1;
     zcfg.screenBotWorldElevDeg = scrBotWorldElevDeg;
+    if (scrBotProfile.count > 0) {
+        zcfg.hasScreenBotProfile = 1;
+        zcfg.screenBotProfile = scrBotProfile;
+    }
     zcfg.screenDistM = screenDistM;
     zcfg.cylinderSupported = ctx->cylinderSupported;
     zcfg.screenCurved = screenCurved;
@@ -1448,14 +1456,22 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.surroundElevDeg = effSurroundElev;
     zcfg.surroundRadiusM = effSurroundRadius;
     if (zcfg.requestedPos == DANMAKU_POS_SURROUND && !zcfg.surroundManual && zcfg.belowTopOffsetDeg > 1e-4f) {
-        // T3: Minimum world elevation of the under-screen stack bottom (subtitles + bar)
-        // across the screen's full azimuth span relative to surroundAnchorPos.
+        // T3: Full-width world elevation profile of the under-screen stack bottom (subtitles + bar)
+        // across the screen's horizontal span relative to surroundAnchorPos.
         float picBotRel = -screenVFovDeg * 0.5f;
         float subBotRel = picBotRel - zcfg.belowTopOffsetDeg;
         float barBotRel = overlayComputeControlBarBottomRelDeg(
                 0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel,
                 screenFovDeg, screenVFovDeg, 1.0f);
         float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
+        OverlaySurroundEdgeProfile stackBotProfile;
+        overlayComputeUnderScreenStackBottomEdgeProfile(
+                surroundAnchorPos, screenPose, screenWidth, screenRadius, screenCurved,
+                screenDistM, stackBotRel, &stackBotProfile);
+        if (stackBotProfile.count > 0) {
+            zcfg.hasUnderScreenStackBotProfile = 1;
+            zcfg.underScreenStackBotProfile = stackBotProfile;
+        }
         float stackWorldElev = overlayComputeUnderScreenStackBottomWorldElevDeg(
                 surroundAnchorPos, screenPose, screenWidth, screenRadius, screenCurved,
                 screenDistM, stackBotRel, scrBotWorldElevDeg - (picBotRel - stackBotRel));
@@ -1518,11 +1534,15 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                 &snap.nextDepth, &dm->lastLayout);
     dm->lastDepth = snap.nextDepth;
 
-    // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!)
+    // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!).
+    // Great-circle SURROUND submits directly as a native pitched cylinder layer whenever
+    // XR_KHR_composition_layer_cylinder is supported (debug.dreama.dm.proj=2 forces segmented
+    // projection for headset A/B comparison).
     if (dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND) {
+        int surCylSup = (ctx->dmProjEnabled == 2) ? 0 : ctx->cylinderSupported;
         dm->lastSurfaceValid = overlayComputeSurroundSurface(
                 surroundAnchorPos, screenPose, screenDistM,
-                ctx->cylinderSupported, &dm->lastLayout, &dm->lastSurface);
+                surCylSup, &dm->lastLayout, &dm->lastSurface);
     }
     else {
         dm->lastSurfaceValid = overlayComputeDanmakuZoneSurface(
@@ -1606,7 +1626,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         return;
     }
 
-    // S1: Surround band uses real cylindrical depth only (no extra stereo pop-out -> 1 eye texture).
+    // S1: Surround band uses real spherical depth only (no extra stereo pop-out -> 1 eye texture).
     if (renderLayout->effectivePos == DANMAKU_POS_SURROUND) {
         anyParallax = 0;
     }
@@ -1622,12 +1642,13 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     if (dm->allocTexW > 0 && texW > dm->allocTexW) texW = dm->allocTexW;
     if (dm->allocTexH > 0 && texH > dm->allocTexH) texH = dm->allocTexH;
     int eyeCount = anyParallax ? 2 : 1;
-    // Conical SURROUND band (always, even when cylinderSupported == 1) and hinged curved strips
-    // (when a rigid tilted cylinder would pull the hinge edge > 2 mm off the screen edge) render
-    // into a single stereo projection layer of watertight trapezoid segments.
+    // Hinged curved ABOVE/BELOW strips (when a rigid tilted cylinder would pull the hinge edge
+    // > 2 mm off the screen edge) and cylinderless SURROUND (or debug.dreama.dm.proj=2) render
+    // into a single stereo projection layer of watertight flat segments; cylinder-capable SURROUND
+    // submits directly as a native pitched XrCompositionLayerCylinderKHR without a projection pass.
     int needConicalProj = dm->lastSurface.useConicalProjection ? 1 : 0;
-    // S3: debug.dreama.dm.proj=0 forces the existing cylinder/quad fallback path for A/B testing
-    // without latching surroundProjFailed so flipping back to 1 works live.
+    // S3: debug.dreama.dm.proj=0 forces the non-projection cylinder/quad fallback path for A/B
+    // testing without latching surroundProjFailed so flipping back to 1/2 works live.
     if (needConicalProj && !ctx->dmProjEnabled) {
         dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
                 surroundAnchorPos, screenPose, screenWidth, screenHeight,
@@ -1689,13 +1710,13 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             }
         }
         if (dm->surroundProjFailed) {
-            // Fall back to coplanar strip or previous vertical surround cylinder/quad so danmaku
-            // never disappears for the session when conical projection GL/swapchain setup fails.
+            // Fall back to coplanar strip or pitched great-circle surround cylinder/quad so danmaku
+            // never disappears for the session when projection GL/swapchain setup fails.
             if (!dm->surroundProjFallbackLogged) {
                 dm->surroundProjFallbackLogged = 1;
-                LOGW("depth3d: danmaku conical projection failed; falling back to %s layer",
+                LOGW("depth3d: danmaku projection pass failed; falling back to %s layer",
                      dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND
-                             ? "vertical surround cylinder/quad" : "coplanar strip cylinder/quad");
+                             ? "pitched surround cylinder/quad" : "coplanar strip cylinder/quad");
             }
             dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
                     surroundAnchorPos, screenPose, screenWidth, screenHeight,
@@ -1708,6 +1729,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     }
 
     if (!needConicalProj && dm->lastSurfaceValid) {
+        dm->projSwapCacheValid = 0;
         int canReuseDirect = !contentDirty && dm->directCacheValid
                 && dm->directCacheEyeCount == eyeCount
                 && dm->directCacheTexW == texW

@@ -814,8 +814,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
 
-    // 2. Conical projection layer (conical SURROUND band & hinged curved ABOVE/BELOW strips):
-    //    1 stereo projection layer of watertight flat trapezoid segments with per-eye narrowed FOV
+    // 2. Segmented projection layer (hinged curved ABOVE/BELOW strips, and cylinderless SURROUND):
+    //    1 stereo projection layer of watertight flat segments with per-eye narrowed FOV
     //    and native-density dynamic imageRects.
     if (dm->drawnSurroundProj
             && dm->surroundProjSwapchain[0] != XR_NULL_HANDLE

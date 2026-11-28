@@ -12,11 +12,17 @@ import com.limelight.local.plugin.DanmakuMode
 import java.text.BreakIterator
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.asin
 import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tan
 
 /** Density presets from ux-spec.md §6.10. */
@@ -420,20 +426,154 @@ object DanmakuDepthMath {
     }
 
     /**
-     * Horizontal glyph scale (`1 / cos(centerElevRad)`) for the constant-elevation conical surround
-     * band whose midline circle radius is `r * cos(centerElevRad)`. Compensates the `cos(elev)`
-     * azimuth circumference reduction so glyphs keep their true 1:1 visual aspect ratio across -70..+70°.
+     * Maximum centre elevation (deg) of a great-circle surround band of angular half-height
+     * [halfHeightDeg] so that its top edge (`phi = +halfHeightDeg`) at azimuth offset
+     * [azOffsetDeg] stays at or below [maxTopWorldElevDeg]. Mirrors C `overlaySurroundMaxCenterElevForAzimuth`.
      */
     @JvmStatic
-    fun surroundHorizScale(centerElevDeg: Float): Float {
-        val e = centerElevDeg.coerceIn(SURROUND_DRAG_MIN_ELEV_DEG, SURROUND_DRAG_MAX_ELEV_DEG)
-        val c = kotlin.math.cos(Math.toRadians(e.toDouble())).toFloat().coerceAtLeast(0.30f)
-        return 1.0f / c
+    fun surroundMaxCenterElevForAzimuth(
+        maxTopWorldElevDeg: Float,
+        azOffsetDeg: Float,
+        halfHeightDeg: Float,
+    ): Float {
+        val eLim = maxTopWorldElevDeg.coerceIn(-89.0f, 89.0f) * (PI / 180.0)
+        val azAbsDeg = abs(wrapAngleDeg180(azOffsetDeg))
+        if (azAbsDeg >= 89.0f) return 90.0f
+        val cosA = cos(azAbsDeg * (PI / 180.0))
+        val sinE = sin(eLim)
+        val cosECosA = cos(eLim) * cosA
+        val r = sqrt(sinE * sinE + cosECosA * cosECosA)
+        val psi = atan2(sinE, cosECosA)
+        val sinH = sin(halfHeightDeg.coerceIn(0.0f, 45.0f) * (PI / 180.0))
+        if (r <= sinH + 1e-6) return -90.0f
+        val delta = asin((sinH / r).coerceIn(-1.0, 1.0))
+        return ((psi - delta) * (180.0 / PI)).toFloat()
+    }
+
+    /**
+     * World elevation (deg) of a great-circle band (centre elevation [centerElevDeg], band latitude
+     * [phiDeg]) at azimuth offset [azRelDeg] from the band centre. Mirrors C `overlaySurroundWorldElevAtAzimuth`.
+     */
+    @JvmStatic
+    fun surroundWorldElevAtAzimuth(
+        centerElevDeg: Float,
+        phiDeg: Float,
+        azRelDeg: Float,
+    ): Float {
+        val eRad = centerElevDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
+        val phiRad = phiDeg.coerceIn(-45.0f, 45.0f) * (PI / 180.0)
+        val azRad = wrapAngleDeg180(azRelDeg) * (PI / 180.0)
+        val ce = cos(eRad)
+        val se = sin(eRad) * cos(azRad)
+        val re = sqrt(ce * ce + se * se)
+        val eMid = atan2(se, ce)
+        val ratio = if (re > 1e-5) (sin(phiRad) / re).coerceIn(-1.0, 1.0) else 0.0
+        return ((eMid + asin(ratio)) * (180.0 / PI)).toFloat()
+    }
+
+    private const val SURROUND_EDGE_SAMPLES = 9
+
+    private fun buildSyntheticFlatEdgeProfile(
+        screenFovDeg: Float,
+        elevDeg: Float,
+        pitchDeg: Float,
+        relAngleDeg: Float,
+    ): Pair<FloatArray, FloatArray> {
+        val azArr = FloatArray(SURROUND_EDGE_SAMPLES)
+        val elevArr = FloatArray(SURROUND_EDGE_SAMPLES)
+        val eRad = elevDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
+        val pRad = pitchDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
+        val tanHalfS = tan(screenFovDeg.coerceIn(1.0f, 170.0f) * (PI / 360.0))
+        val tanRel = tan(relAngleDeg.coerceIn(-82.0f, 82.0f) * (PI / 180.0))
+        val y = sin(eRad) + tanRel * cos(pRad)
+        val zFront = cos(eRad) + tanRel * sin(pRad)
+        for (i in 0 until SURROUND_EDGE_SAMPLES) {
+            val u = i.toDouble() / (SURROUND_EDGE_SAMPLES - 1).toDouble()
+            val x = (2.0 * u - 1.0) * tanHalfS
+            val horiz = sqrt(x * x + zFront * zFront)
+            azArr[i] = if (horiz > 1e-4) {
+                wrapAngleDeg180((atan2(-x, zFront) * (180.0 / PI)).toFloat())
+            } else {
+                0.0f
+            }
+            elevArr[i] = (atan2(y, horiz) * (180.0 / PI)).toFloat()
+        }
+        return azArr to elevArr
+    }
+
+    private fun shiftProfileElev(elevArr: FloatArray, targetMinDeg: Float) {
+        if (elevArr.isEmpty()) return
+        var curMin = elevArr[0]
+        for (i in 1 until elevArr.size) {
+            if (elevArr[i] < curMin) curMin = elevArr[i]
+        }
+        val delta = targetMinDeg - curMin
+        if (abs(delta) <= 1e-4f) return
+        for (i in elevArr.indices) {
+            elevArr[i] = (elevArr[i] + delta).coerceIn(-89.0f, 89.0f)
+        }
+    }
+
+    private fun maxSurroundCenterForProfiles(
+        screenAzDeg: FloatArray,
+        screenElevDeg: FloatArray,
+        stackAzDeg: FloatArray?,
+        stackElevDeg: FloatArray?,
+        halfHeightDeg: Float,
+    ): Float {
+        var bestCenter = SURROUND_DEFAULT_CENTER_DEG
+        for (i in screenAzDeg.indices) {
+            val c = surroundMaxCenterElevForAzimuth(
+                screenElevDeg[i] - SURROUND_SCREEN_CLEARANCE_DEG,
+                screenAzDeg[i],
+                halfHeightDeg,
+            )
+            if (c < bestCenter) bestCenter = c
+        }
+        if (stackAzDeg != null && stackElevDeg != null) {
+            for (i in stackAzDeg.indices) {
+                val c = surroundMaxCenterElevForAzimuth(
+                    stackElevDeg[i] - SURROUND_STACK_CLEARANCE_DEG,
+                    stackAzDeg[i],
+                    halfHeightDeg,
+                )
+                if (c < bestCenter) bestCenter = c
+            }
+        }
+        return bestCenter
+    }
+
+    @JvmStatic
+    fun computeSurroundVerticalBoundsFromProfiles(
+        screenAzDeg: FloatArray,
+        screenElevDeg: FloatArray,
+        stackAzDeg: FloatArray?,
+        stackElevDeg: FloatArray?,
+        requestedRows: Int,
+        fontDeg: Float,
+    ): FloatArray {
+        var r = requestedRows.coerceIn(1, 5)
+        val f = if (fontDeg > 0.5f) fontDeg else 1.4f
+        var h = stripHeightDeg(r, f)
+        var center = maxSurroundCenterForProfiles(screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, h * 0.5f)
+        if (center < SURROUND_MIN_CENTER_DEG) {
+            while (r > 1 && maxSurroundCenterForProfiles(
+                    screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, stripHeightDeg(r, f) * 0.5f,
+                ) < SURROUND_MIN_CENTER_DEG - 1e-3f
+            ) {
+                r--
+            }
+            h = stripHeightDeg(r, f)
+            center = SURROUND_MIN_CENTER_DEG
+        }
+        return floatArrayOf(center, center + h * 0.5f, center - h * 0.5f, r.toFloat())
     }
 
     /**
      * T3: Surround vertical bounds clearing BOTH screen bottom (-4°) and under-screen stack bottom
      * (subtitles + bar position, -2°), staying within -50° and dropping rows down to 1 before overlapping.
+     * Single-azimuth (centre) convenience wrapper; full-width screen/stack clearance uses
+     * [computeSurroundVerticalBoundsFromProfiles].
      * Returns `[centerElevDeg, topElevDeg, botElevDeg, effectiveRows]`.
      */
     @JvmStatic
@@ -443,24 +583,14 @@ object DanmakuDepthMath {
         stackBotWorldElevDeg: Float,
         requestedRows: Int,
         fontDeg: Float,
-    ): FloatArray {
-        var r = requestedRows.coerceIn(1, 5)
-        val f = if (fontDeg > 0.5f) fontDeg else 1.4f
-        var maxTop = screenBotWorldElevDeg - SURROUND_SCREEN_CLEARANCE_DEG
-        if (hasStackBotWorldElev) {
-            maxTop = min(maxTop, stackBotWorldElevDeg - SURROUND_STACK_CLEARANCE_DEG)
-        }
-        var h = stripHeightDeg(r, f)
-        var center = min(SURROUND_DEFAULT_CENTER_DEG, maxTop - h * 0.5f)
-        if (center < SURROUND_MIN_CENTER_DEG) {
-            while (r > 1 && (SURROUND_MIN_CENTER_DEG + stripHeightDeg(r, f) * 0.5f) > maxTop + 1e-3f) {
-                r--
-            }
-            h = stripHeightDeg(r, f)
-            center = SURROUND_MIN_CENTER_DEG
-        }
-        return floatArrayOf(center, center + h * 0.5f, center - h * 0.5f, r.toFloat())
-    }
+    ): FloatArray = computeSurroundVerticalBoundsFromProfiles(
+        screenAzDeg = floatArrayOf(0.0f),
+        screenElevDeg = floatArrayOf(screenBotWorldElevDeg),
+        stackAzDeg = if (hasStackBotWorldElev) floatArrayOf(0.0f) else null,
+        stackElevDeg = if (hasStackBotWorldElev) floatArrayOf(stackBotWorldElevDeg) else null,
+        requestedRows = requestedRows,
+        fontDeg = fontDeg,
+    )
 
     @JvmStatic
     fun computeSurroundVerticalBounds(
@@ -842,25 +972,35 @@ object DanmakuDepthMath {
             } else {
                 val picBot = -vFov * 0.5f
                 val computedPicBotWorld = computeScreenPlanePointWorldElevDeg(elev, effPitch, picBot)
-                val scrBot = screenBotWorldElevDeg ?: computedPicBotWorld
-                val hasStack: Boolean
-                val stackBotWorld: Float
-                if (underScreenStackBotWorldElevDeg != null) {
-                    hasStack = true
-                    stackBotWorld = underScreenStackBotWorldElevDeg
-                } else if (belowTopOffsetDeg > 1e-4f) {
-                    val subBotRel = picBot - belowTopOffsetDeg
-                    val barBotRel = computeControlBarBottomRelDegForSubtitle(subBotRel, sFov, vFov)
-                    val stackBotRel = min(subBotRel, barBotRel)
-                    val computedStackBotWorld = computeScreenPlanePointWorldElevDeg(elev, effPitch, stackBotRel)
-                    val extraDrop = max(0.0f, computedPicBotWorld - computedStackBotWorld)
-                    hasStack = true
-                    stackBotWorld = scrBot - extraDrop
-                } else {
-                    hasStack = false
-                    stackBotWorld = scrBot
+                val (scrAz, scrElev) = buildSyntheticFlatEdgeProfile(sFov, elev, effPitch, picBot)
+                if (screenBotWorldElevDeg != null) {
+                    shiftProfileElev(scrElev, screenBotWorldElevDeg)
                 }
-                val bounds = computeSurroundVerticalBoundsWithStack(scrBot, hasStack, stackBotWorld, r, fDeg)
+                val scrBot = screenBotWorldElevDeg ?: computedPicBotWorld
+                var stackAz: FloatArray? = null
+                var stackElev: FloatArray? = null
+                if (underScreenStackBotWorldElevDeg != null || belowTopOffsetDeg > 1e-4f) {
+                    val stackBotRel = if (belowTopOffsetDeg > 1e-4f) {
+                        val subBotRel = picBot - belowTopOffsetDeg
+                        val barBotRel = computeControlBarBottomRelDegForSubtitle(subBotRel, sFov, vFov)
+                        min(subBotRel, barBotRel)
+                    } else {
+                        computeScreenPlaneRelLimitDeg(elev, effPitch, underScreenStackBotWorldElevDeg!!, isUpper = false)
+                    }
+                    val (sAz, sElev) = buildSyntheticFlatEdgeProfile(sFov, elev, effPitch, stackBotRel)
+                    if (underScreenStackBotWorldElevDeg != null) {
+                        shiftProfileElev(sElev, underScreenStackBotWorldElevDeg)
+                    } else if (screenBotWorldElevDeg != null) {
+                        val computedStackBotWorld = computeScreenPlanePointWorldElevDeg(elev, effPitch, stackBotRel)
+                        val extraDrop = max(0.0f, computedPicBotWorld - computedStackBotWorld)
+                        shiftProfileElev(sElev, scrBot - extraDrop)
+                    }
+                    stackAz = sAz
+                    stackElev = sElev
+                }
+                val bounds = computeSurroundVerticalBoundsFromProfiles(
+                    scrAz, scrElev, stackAz, stackElev, r, fDeg,
+                )
                 center = bounds[0]
                 top = bounds[1]
                 bot = bounds[2]

@@ -226,14 +226,6 @@ class DanmakuEngine(
         val scaleCap = min(1.0f, MAX_SCROLL_DEG_PER_SEC / max(0.01f, rawMidSpeed * 1.1f))
         val speedDegPerSec = rawMidSpeed * scaleCap
 
-        // Compensate the conical surround band's cos(centerElev) midline radius so glyphs keep 1:1 visual aspect.
-        val centerElevDeg = (zone.topElevDeg + zone.botElevDeg) * 0.5f
-        val horizAspectScale = if (zone.effectivePos == DanmakuPosition.SURROUND) {
-            DanmakuDepthMath.surroundHorizScale(centerElevDeg)
-        } else {
-            1.0f
-        }
-
         // §6.13 density scaling: cap grows proportionally to W/S up to 2.0x (never exceeds DANMAKU_MAX_ITEMS)
         val widthRatio = (zone.widthDeg / fovW).coerceIn(1.0f, 2.0f)
         val maxOnScreen = min(
@@ -262,7 +254,7 @@ class DanmakuEngine(
             scrollTrackCount = scrollTracks,
             bottomTrackCount = bottomTracks,
             speedDegPerSec = speedDegPerSec,
-            gapDeg = settings.density.tailGapChars * fontDeg * horizAspectScale,
+            gapDeg = settings.density.tailGapChars * fontDeg,
             maxOnScreen = maxOnScreen,
             zoneWidthDeg = zone.widthDeg,
             overhangDeg = zone.overhangDeg,
@@ -271,7 +263,6 @@ class DanmakuEngine(
             texW = zone.texW,
             texH = zone.texH,
             zoneLayout = zone,
-            horizAspectScale = horizAspectScale,
             stripScale = stripScale,
         )
     }
@@ -996,7 +987,7 @@ class DanmakuEngine(
         val slot = atlas.allocate(patchW, patchH) ?: return null
 
         val fixedPhi = depthBands.phiFor(band)
-        val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
+        val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
         val itemHeightDeg = m.pitchDeg * fontScale
         val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * m.stripScale
         val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
@@ -1218,7 +1209,7 @@ class DanmakuEngine(
             )
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH) ?: continue
-            val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
+            val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
             val itemHeightDeg = m.pitchDeg * fontScale
             val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
             val yNormInArea = computeRowYNorm(DanmakuMode.SCROLL, trackIdx, m, itemHeightDeg, hNormInArea)
@@ -1271,7 +1262,7 @@ class DanmakuEngine(
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH)
             if (slot != null) {
-                val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
+                val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
                 val itemHeightDeg = m.pitchDeg * fontScale
                 val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
                 val yNormInArea = computeRowYNorm(DanmakuMode.TOP, 0, m, itemHeightDeg, hNormInArea)
@@ -1513,6 +1504,5 @@ data class TrackLayoutMetrics(
     val texW: Int = XrShared.DANMAKU_TEX_W,
     val texH: Int = XrShared.DANMAKU_TEX_H,
     val zoneLayout: DanmakuZoneLayout? = null,
-    val horizAspectScale: Float = 1.0f,
     val stripScale: Float = 1.0f,
 )

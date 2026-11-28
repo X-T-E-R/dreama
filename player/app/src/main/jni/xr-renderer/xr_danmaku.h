@@ -180,9 +180,9 @@ typedef struct {
     OverlaySurfaceGeom lastSurface;
     int lastSurfaceValid;
 
-    // Conical projection pass (conical SURROUND & hinged curved ABOVE/BELOW strips):
+    // Segmented projection pass (hinged curved ABOVE/BELOW strips, and cylinderless SURROUND):
     // renders into private mipmapped source textures (projSrcTex[2]) with trilinear/aniso
-    // filtering, then draws watertight trapezoid segments into per-eye narrowed-FOV projection
+    // filtering, then draws watertight flat segments into per-eye narrowed-FOV projection
     // swapchains sized for >= headset native px/deg. Falls back to cylinder/quad on GL/XR failure.
     OverlaySurroundAnchor surroundAnchor;
     int surroundReanchorPending;
