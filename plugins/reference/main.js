@@ -196,6 +196,165 @@ const CATALOG = {
   },
 };
 
+// Deterministic fixed-data fixtures for protocol v1 `metadata` capability conformance tests.
+const META_CATALOG = [
+  {
+    id: 'ref-movie-interstellar',
+    kind: 'movie',
+    title: '星际穿越',
+    titleEn: 'Interstellar',
+    originalTitle: 'Interstellar',
+    year: 2014,
+    overview: '一队探险家利用新发现的虫洞穿越星际，为人类寻找新的宜居星球。',
+    overviewEn: 'A team of explorers travel through a wormhole in space in an attempt to ensure humanity\'s survival.',
+    poster: {
+      url: `${IMG}/posters/meta-interstellar.jpg`,
+      headers: { Referer: 'https://api.reference.invalid/' },
+    },
+    backdrop: `${IMG}/backdrops/meta-interstellar.jpg`,
+    ids: { tmdb: '157336', imdb: 'tt0816692', douban: '1889243' },
+    rating: { value: 9.4, source: '参考评分' },
+    genres: ['科幻', '冒险', '剧情'],
+    runtimeMin: 169,
+    people: [
+      { name: '克里斯托弗·诺兰', job: 'Director', image: `${IMG}/people/nolan.jpg` },
+      { name: '马修·麦康纳', role: '库珀', image: `${IMG}/people/mcconaughey.jpg` },
+    ],
+  },
+  {
+    id: 'ref-movie-fog-harbor',
+    kind: 'movie',
+    title: '雾港记忆',
+    titleEn: 'Fog Harbor',
+    originalTitle: 'Fog Harbor',
+    year: 2025,
+    overview: '仅存在于资料插件（不含 TMDB 编号）的测试电影，用于验证 meta:<pluginId>: 键隔离。',
+    overviewEn: 'A reference-only movie fixture without a TMDB ID to verify meta:<pluginId>: key isolation.',
+    poster: `${IMG}/posters/meta-fog-harbor.jpg`,
+    backdrop: `${IMG}/backdrops/meta-fog-harbor.jpg`,
+    ids: { douban: '99887766' },
+    rating: { value: 8.6, source: '参考评分' },
+    genres: ['剧情', '悬疑'],
+    runtimeMin: 118,
+    people: [
+      { name: '林岚', job: 'Director' },
+      { name: '陈屿', role: '阿海', image: `${IMG}/people/chenyu.jpg` },
+    ],
+  },
+  {
+    id: 'ref-series-deep-space',
+    kind: 'series',
+    title: '深空纪元',
+    titleEn: 'Deep Space Era',
+    originalTitle: 'Deep Space Era',
+    year: 2025,
+    overview: '不含 TMDB 编号的参考剧集资料，包含季、单集名称与剧照。',
+    overviewEn: 'Reference series metadata without a TMDB ID, including season and episode fixtures.',
+    poster: `${IMG}/posters/meta-deep-space.jpg`,
+    backdrop: `${IMG}/backdrops/meta-deep-space.jpg`,
+    ids: { douban: '55443322' },
+    rating: { value: 8.8, source: '参考评分' },
+    genres: ['科幻', '剧情'],
+    runtimeMin: 48,
+    people: [
+      { name: '周远', job: 'Director' },
+      { name: '沈星', role: '舰长', image: `${IMG}/people/shenxing.jpg` },
+    ],
+    seasons: [
+      {
+        season: 1,
+        name: '第一季',
+        poster: `${IMG}/posters/meta-deep-space-s1.jpg`,
+        episodes: [
+          {
+            episode: 1,
+            name: '启航',
+            overview: '远征舰队首次跃迁进入未知星域。',
+            still: `${IMG}/thumbs/meta-deep-space-s1e1.jpg`,
+            airDate: '2025-03-01',
+          },
+          {
+            episode: 2,
+            name: '跃迁',
+            overview: '星际信号中断，船员发现异常重力波。',
+            still: `${IMG}/thumbs/meta-deep-space-s1e2.jpg`,
+            airDate: '2025-03-08',
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'ref-series-arcane',
+    kind: 'series',
+    title: '双城之战',
+    titleEn: 'Arcane',
+    originalTitle: 'Arcane',
+    year: 2021,
+    overview: '带有 TMDB 编号的参考剧集资料，用于验证按 ids.tmdb 合并。',
+    overviewEn: 'Reference series metadata carrying ids.tmdb to verify cross-provider TMDB merging.',
+    poster: `${IMG}/posters/meta-arcane.jpg`,
+    backdrop: `${IMG}/backdrops/meta-arcane.jpg`,
+    ids: { tmdb: '94605', douban: '34867847' },
+    rating: { value: 9.0, source: '参考评分' },
+    genres: ['动画', '科幻', '动作'],
+    runtimeMin: 42,
+    people: [{ name: '海莉·斯坦菲尔德', role: '蔚' }],
+    seasons: [
+      {
+        season: 1,
+        name: '第一季',
+        poster: `${IMG}/posters/meta-arcane-s1.jpg`,
+        episodes: [
+          {
+            episode: 1,
+            name: '欢迎来到游乐场',
+            overview: '皮尔特沃夫与祖安的矛盾悄然升温。',
+            still: `${IMG}/thumbs/meta-arcane-s1e1.jpg`,
+            airDate: '2021-11-06',
+          },
+          {
+            episode: 2,
+            name: '有些秘密最好不要揭开',
+            overview: '海克斯科技实验引起议会警觉。',
+            still: `${IMG}/thumbs/meta-arcane-s1e2.jpg`,
+            airDate: '2021-11-06',
+          },
+        ],
+      },
+    ],
+  },
+];
+
+function formatMetaCandidate(entry, language) {
+  const useEn = typeof language === 'string' && language.toLowerCase().startsWith('en');
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    title: useEn && entry.titleEn ? entry.titleEn : entry.title,
+    originalTitle: entry.originalTitle,
+    year: entry.year,
+    overview: useEn && entry.overviewEn ? entry.overviewEn : entry.overview,
+    poster: entry.poster,
+    ids: entry.ids,
+  };
+}
+
+function formatMetaDetail(entry, language) {
+  const base = formatMetaCandidate(entry, language);
+  const out = Object.assign({}, base, {
+    backdrop: entry.backdrop,
+    rating: entry.rating,
+    genres: entry.genres,
+    runtimeMin: entry.runtimeMin,
+    people: entry.people,
+  });
+  if (entry.seasons) {
+    out.seasons = entry.seasons;
+  }
+  return out;
+}
+
 function throwIfErrorTrigger(ctx, id) {
   if (!id || !id.startsWith('err-')) return;
   const code = id.slice(4);
@@ -758,5 +917,36 @@ export default {
   async logout(ctx) {
     await ctx.storage.remove('authToken');
     await ctx.cookies.clear();
+  },
+
+  // Protocol v1 `metadata` capability: deterministic matchMetadata + metadataDetail
+  async matchMetadata(ctx, { query = '', year = null, kind = 'movie', language = 'zh-CN' } = {}) {
+    const q = String(query ?? '').trim().toLowerCase();
+    if (!q) return [];
+    const reqKind = kind === 'series' ? 'series' : 'movie';
+    const matches = META_CATALOG.filter((entry) => {
+      if (entry.kind !== reqKind) return false;
+      const hay = [entry.title, entry.titleEn || '', entry.originalTitle || ''].join(' ').toLowerCase();
+      return hay.includes(q) || q.includes(entry.title.toLowerCase()) ||
+        (entry.originalTitle && q.includes(entry.originalTitle.toLowerCase()));
+    });
+    const sorted = matches.slice().sort((a, b) => {
+      if (typeof year === 'number') {
+        const da = Math.abs((a.year || 0) - year);
+        const db = Math.abs((b.year || 0) - year);
+        if (da !== db) return da - db;
+      }
+      return a.id.localeCompare(b.id);
+    });
+    return sorted.slice(0, 10).map((entry) => formatMetaCandidate(entry, language));
+  },
+
+  async metadataDetail(ctx, { id, kind = 'movie', language = 'zh-CN' } = {}) {
+    throwIfErrorTrigger(ctx, id);
+    const entry = META_CATALOG.find((e) => e.id === id && (!kind || e.kind === kind));
+    if (!entry) {
+      throw new ctx.Error('NotFound', `未找到资料条目 ${id}`);
+    }
+    return formatMetaDetail(entry, language);
   },
 };

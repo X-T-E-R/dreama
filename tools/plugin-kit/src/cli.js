@@ -72,15 +72,18 @@ Usage:
   d3plugin run <method> [pluginDir] [options]
     Methods: home, browse, detail, playback, search, suggest, filters,
              danmaku, categories, login, loginStart, loginPoll, logout,
-             reportProgress, setFavorite, setPlayed
+             reportProgress, setFavorite, setPlayed, matchMetadata, metadataDetail
     Options:
       --item <id>          itemId for detail / playback / danmaku / favorites / played / progress
+      --id <id>            metadata id for metadataDetail (alias: --item)
       --category <id>      categoryId for browse / filters (default "")
       --cursor <cursor>    pagination cursor for browse / search
       --sort <value>       sort option for browse
       --filter <k=v>       repeatable filter pair for browse
-      --query <text>       query for search / suggest
-      --kind <kind>        kind filter for search
+      --query <text>       query for search / suggest / matchMetadata
+      --year <yyyy>        optional release year for matchMetadata
+      --kind <kind>        kind filter for search / matchMetadata / metadataDetail
+      --language <tag>     language tag for matchMetadata / metadataDetail (default "zh-CN")
       --quality <id>       quality id for playback
       --audio <id>         audio track id for playback
       --from <ms>          fromMs for danmaku (default 0)
@@ -172,6 +175,28 @@ function buildMethodArg(method, flags) {
     case 'setPlayed':
       if (!flags.item) throw new Error('setPlayed requires --item <id>');
       return { itemId: String(flags.item), played: flags.value !== 'false' };
+    case 'matchMetadata': {
+      if (flags.query === undefined) throw new Error('matchMetadata requires --query <text>');
+      const arg = {
+        query: String(flags.query),
+        kind: String(flags.kind ?? 'movie'),
+        language: String(flags.language ?? flags.lang ?? 'zh-CN'),
+      };
+      if (flags.year !== undefined) {
+        const y = Number(flags.year);
+        if (Number.isInteger(y)) arg.year = y;
+      }
+      return arg;
+    }
+    case 'metadataDetail': {
+      const id = flags.id ?? flags.item;
+      if (!id) throw new Error('metadataDetail requires --id <id> (or --item <id>)');
+      return {
+        id: String(id),
+        kind: String(flags.kind ?? 'movie'),
+        language: String(flags.language ?? flags.lang ?? 'zh-CN'),
+      };
+    }
     default:
       return flags.arg ? JSON.parse(String(flags.arg)) : undefined;
   }

@@ -2556,3 +2556,180 @@ test('Task H: jellyfin search handles empty query before login without HTTP, ser
     await host.dispose();
   }
 });
+
+test('P7: metadata capability check, run CLI, pure metadata-only plugin, >10 candidates cap, and strict image host whitelist', async () => {
+  // 1. Reference plugin passes full check including matchMetadata + metadataDetail
+  const refCheck = await checkPlugin(REF_PLUGIN_DIR);
+  assert.equal(refCheck.ok, true, `reference check failed: ${refCheck.errors.join('; ')}`);
+  assert.ok(refCheck.checks.some((c) => c.includes('matchMetadata()')));
+  assert.ok(refCheck.checks.some((c) => c.includes('metadataDetail(')));
+
+  // 2. CLI `d3plugin run matchMetadata` and `d3plugin run metadataDetail` work and validate schema
+  const origLog = console.log;
+  const origErr = console.error;
+  const logs = [];
+  const errs = [];
+  console.log = (...a) => logs.push(a.join(' '));
+  console.error = (...a) => errs.push(a.join(' '));
+  try {
+    const rc1 = await cliMain(['run', 'matchMetadata', REF_PLUGIN_DIR, '--query', '星际穿越', '--year', '2014', '--kind', 'movie', '--language', 'zh-CN']);
+    assert.equal(rc1, 0, `run matchMetadata failed: ${errs.join('\n')}`);
+    const cands = JSON.parse(logs[logs.length - 1]);
+    assert.equal(cands.length, 1);
+    assert.equal(cands[0].id, 'ref-movie-interstellar');
+    assert.equal(cands[0].ids.tmdb, '157336');
+
+    logs.length = 0;
+    errs.length = 0;
+    const rc2 = await cliMain(['run', 'metadataDetail', REF_PLUGIN_DIR, '--id', 'ref-series-deep-space', '--kind', 'series', '--language', 'zh-CN']);
+    assert.equal(rc2, 0, `run metadataDetail failed: ${errs.join('\n')}`);
+    const det = JSON.parse(logs[logs.length - 1]);
+    assert.equal(det.id, 'ref-series-deep-space');
+    assert.equal(det.seasons.length, 1);
+    assert.equal(det.seasons[0].episodes.length, 2);
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
+
+  // 3. Synthetic metadata plugin edge cases
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'd3-meta-check-'));
+  try {
+    const writeMetaPlugin = (name, mainJs, hosts = ['img.meta.invalid']) => {
+      const dir = path.join(tmpBase, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'manifest.json'),
+        JSON.stringify({
+          api: 1,
+          id: `dev.dreama.meta.${name}`,
+          name: `Meta ${name}`,
+          version: '1.0.0',
+          capabilities: ['metadata'],
+          permissions: { hosts, userHosts: false, lan: false },
+        }),
+      );
+      fs.writeFileSync(path.join(dir, 'main.js'), mainJs);
+      return dir;
+    };
+
+    // 3a. Pure metadata-only plugin (no home/browse/detail/playback) passes check!
+    const pureDir = writeMetaPlugin(
+      'pure',
+      `export default {
+        matchMetadata(ctx, { query = '', kind = 'movie' } = {}) {
+          if (!String(query).trim()) return [];
+          if (kind !== 'movie') return [];
+          return [{
+            id: 'm1',
+            kind: 'movie',
+            title: '星际穿越',
+            year: 2014,
+            poster: 'https://img.meta.invalid/p1.jpg',
+            ids: { douban: '1889243' },
+          }];
+        },
+        metadataDetail(ctx, { id }) {
+          return {
+            id,
+            kind: 'movie',
+            title: '星际穿越',
+            year: 2014,
+            poster: 'https://img.meta.invalid/p1.jpg',
+            backdrop: 'https://img.meta.invalid/b1.jpg',
+            rating: { value: 9.4, source: '豆瓣' },
+            genres: ['科幻'],
+            runtimeMin: 169,
+            people: [{ name: '诺兰', job: 'Director', image: 'https://img.meta.invalid/nolan.jpg' }],
+          };
+        },
+      };`,
+    );
+    const pureRes = await checkPlugin(pureDir);
+    assert.equal(pureRes.ok, true, `pure metadata plugin should pass: ${pureRes.errors.join('; ')}`);
+
+    // 3b. Missing metadataDetail export fails check
+    const missingDetailDir = writeMetaPlugin(
+      'missingdetail',
+      `export default {
+        matchMetadata() { return []; },
+      };`,
+    );
+    const missingRes = await checkPlugin(missingDetailDir);
+    assert.equal(missingRes.ok, false);
+    assert.ok(missingRes.errors.some((e) => e.includes('metadataDetail')));
+
+    // 3c. Out-of-whitelist poster host fails strict metadata image host check!
+    const badHostDir = writeMetaPlugin(
+      'badhost',
+      `export default {
+        matchMetadata(ctx, { query = '' } = {}) {
+          if (!String(query).trim()) return [];
+          return [{ id: 'm1', kind: 'movie', title: 'Bad', poster: 'https://evil.example.com/steal.jpg' }];
+        },
+        metadataDetail() {
+          return { id: 'm1', kind: 'movie', title: 'Bad', poster: 'https://evil.example.com/steal.jpg' };
+        },
+      };`,
+    );
+    const badHostRes = await checkPlugin(badHostDir);
+    assert.equal(badHostRes.ok, false);
+    assert.ok(badHostRes.errors.some((e) => e.includes('metadata host whitelist')));
+
+    // 3d. > 10 candidates violates MetaCandidateList maxItems: 10
+    const tooManyDir = writeMetaPlugin(
+      'toomany',
+      `export default {
+        matchMetadata(ctx, { query = '' } = {}) {
+          if (!String(query).trim()) return [];
+          const out = [];
+          for (let i = 0; i < 11; i++) out.push({ id: 'm' + i, kind: 'movie', title: 'M' + i });
+          return out;
+        },
+        metadataDetail(ctx, { id }) { return { id, kind: 'movie', title: 'M' }; },
+      };`,
+    );
+    const tooManyRes = await checkPlugin(tooManyDir);
+    assert.equal(tooManyRes.ok, false);
+    assert.ok(tooManyRes.errors.some((e) => e.includes('matchMetadata')));
+
+    // 3e. Non-empty response on empty query fails check
+    const nonEmptyEmptyDir = writeMetaPlugin(
+      'nonempty',
+      `export default {
+        matchMetadata() { return [{ id: 'm1', kind: 'movie', title: 'Leak' }]; },
+        metadataDetail() { return { id: 'm1', kind: 'movie', title: 'Leak' }; },
+      };`,
+    );
+    const nonEmptyRes = await checkPlugin(nonEmptyEmptyDir);
+    assert.equal(nonEmptyRes.ok, false);
+    assert.ok(nonEmptyRes.errors.some((e) => e.includes('must return an empty array')));
+
+    // 3f. Out-of-whitelist episode still in metadataDetail fails strict host whitelist
+    const badStillDir = writeMetaPlugin(
+      'badstill',
+      `export default {
+        matchMetadata(ctx, { query = '', kind = 'movie' } = {}) {
+          if (!String(query).trim() || kind !== 'series') return [];
+          return [{ id: 's1', kind: 'series', title: 'Show' }];
+        },
+        metadataDetail() {
+          return {
+            id: 's1',
+            kind: 'series',
+            title: 'Show',
+            seasons: [{
+              season: 1,
+              episodes: [{ episode: 1, name: 'Ep1', still: 'https://unlisted.example.org/ep1.jpg' }],
+            }],
+          };
+        },
+      };`,
+    );
+    const badStillRes = await checkPlugin(badStillDir);
+    assert.equal(badStillRes.ok, false);
+    assert.ok(badStillRes.errors.some((e) => e.includes('episodes[0].still') && e.includes('metadata host whitelist')));
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});

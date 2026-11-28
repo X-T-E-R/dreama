@@ -320,6 +320,29 @@ d3plugin pack ./my-media-plugin -o dist/my-media-plugin-1.0.0.d3plugin
 
 ---
 
+## 5.5 实现影视资料插件（`metadata` 能力）
+
+如果插件要为本机与 WebDAV 片库补充影片资料（海报、简介、演职员、分集信息等，例如豆瓣等第三方资料站），在 `manifest.json` 的 `capabilities` 中加入 `"metadata"`，并导出 `matchMetadata` 与 `metadataDetail`。纯资料插件可以不实现 `home`/`browse`/`detail`/`playback`。
+
+- **`matchMetadata(ctx, { query, year?, kind, language }): MetaCandidate[]`**：
+  - `kind` 为 `'movie'` 或 `'series'`，`language` 如 `'zh-CN'` / `'en-US'`；
+  - 最多返回 **10** 条候选；当 `query` 为空字符串或纯空白时直接返回 `[]`；
+  - 若插件能提供对应的纯数字 TMDB 编号，填入 `ids.tmdb`，宿主会按 `tmdb:movie:<id>` / `tmdb:tv:<id>` 与 TMDB 作品自动合并；没有 `ids.tmdb` 时宿主按 `meta:<pluginId>:<movie|tv>:<id>` 单独建项（绝不按片名加年份合并）。
+- **`metadataDetail(ctx, { id, kind, language }): MetaDetail`**：
+  - 返回完整资料（可包含 `backdrop`、`rating: { value, source }`、`genres`、`runtimeMin`、`people`、`seasons[].episodes[]`）；找不到条目时抛 `new ctx.Error('NotFound', ...)`。
+- **调用顺序、超时与图片白名单**：
+  - 宿主在自动整理时按 **片子旁边的资料（.nfo）→ TMDB → 资料插件（按「设置 › 资料来源 › 资料插件」里的顺序）→ 文件名** 的顺序查询；TMDB 已高把握认出（≥ 0.85）时不调用资料插件；在「认错了，改一下」手动搜索时会同时询问 TMDB 与启用的资料插件（TMDB 排在前面）；
+  - 每次 `matchMetadata` / `metadataDetail` 调用超时均为 **10 秒**；单个插件失败、超时或返回畸形数据不会影响 TMDB 或其他插件；
+  - 资料插件返回的所有图片地址（`poster`、`backdrop`、`people[].image`、`seasons[].poster`、`episodes[].still`）均**必须落在 `manifest.permissions.hosts` 白名单内**（初始地址与重定向均校验），越界地址会被宿主拒绝。
+- **命令行调试与校验**：
+  ```bash
+  d3plugin run matchMetadata ./plugins/reference --query 星际穿越 --year 2014 --kind movie --language zh-CN
+  d3plugin run metadataDetail ./plugins/reference --id ref-movie-interstellar --kind movie --language zh-CN
+  d3plugin check ./plugins/reference
+  ```
+
+---
+
 ## 6. 错误处理与运行时约束
 
 - **不要抛出原始技术异常给用户看**：业务可预期错误请抛出 `new ctx.Error(code, '给用户看的简体中文短句')`，可选的 `code` 为：`NeedsAuth`、`AuthFailed`、`NeedsSetup`、`Unavailable`、`NotFound`、`Forbidden`、`RateLimited`、`Unsupported`、`Internal`。普通 `Error`（哪怕消息里包含 `timeout`）一律归类为 `Internal`，只有宿主真实超时或中断才映射为 `Unavailable`。
