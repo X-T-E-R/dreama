@@ -397,15 +397,15 @@ object DanmakuDepthMath {
     }
 
     /**
-     * R7: Pre-compensates horizontal glyph scale on a vertical cylinder at elevation
-     * `centerElevDeg` (`1 / cos(centerElevRad)`) so glyphs keep their true 1:1 visual aspect
-     * as seen by the viewer (compensating ~12% horizontal squeeze at -28 deg).
+     * Horizontal glyph scale for the surround band. Since the surround cylinder pitches upward by
+     * `centerElevDeg` to face the viewer's eyes perpendicularly at radius R, glyphs already render
+     * at their true 1:1 visual aspect ratio (returns `1.0f`).
      */
     @JvmStatic
     fun surroundHorizScale(centerElevDeg: Float): Float {
-        val e = centerElevDeg.coerceIn(-65.0f, 65.0f)
-        val c = kotlin.math.cos(Math.toRadians(e.toDouble())).toFloat().coerceAtLeast(0.35f)
-        return 1.0f / c
+        @Suppress("UNUSED_EXPRESSION")
+        centerElevDeg
+        return 1.0f
     }
 
     /**
@@ -737,6 +737,20 @@ object DanmakuDepthMath {
         return (atan(num / den) * (180.0 / PI)).toFloat().coerceIn(-85.0f, 85.0f)
     }
 
+    /** Forward mirror of C `computeScreenPlanePointWorldElevDeg` for tilted screen planes. */
+    private fun computeScreenPlanePointWorldElevDeg(
+        elevDeg: Float,
+        pitchDeg: Float,
+        relAngleDeg: Float,
+    ): Float {
+        val eRad = elevDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
+        val pRad = pitchDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
+        val tanA = tan(relAngleDeg.coerceIn(-82.0f, 82.0f) * (PI / 180.0))
+        val y = kotlin.math.sin(eRad) + tanA * kotlin.math.cos(pRad)
+        val zFront = kotlin.math.cos(eRad) + tanA * kotlin.math.sin(pRad)
+        return (kotlin.math.atan2(y, zFront) * (180.0 / PI)).toFloat().coerceIn(-85.0f, 85.0f)
+    }
+
     /** C4: Reference distance (3.0 m) scale for ABOVE/BELOW strips so physical size stays constant on distance push. */
     @JvmStatic
     fun stripDistanceScale(screenDistM: Float): Float {
@@ -772,20 +786,23 @@ object DanmakuDepthMath {
         // A6: Zone top/bot stay screen-relative (attached to screenPose's plane), while "does it fit"
         // uses world elevation limits (+55 deg above / -50 deg below) against the possibly tilted screen.
         val elev = screenCenterElevDeg.coerceIn(-85.0f, 85.0f)
+        val effPitch = (screenPitchDeg ?: -elev).coerceIn(-85.0f, 85.0f)
         if (requestedPos == DanmakuPosition.SURROUND) {
             val r = requestedRows.coerceIn(1, 5)
-            val scrBot = screenBotWorldElevDeg ?: (elev - vFov * 0.5f)
+            val picBot = -vFov * 0.5f
+            val computedPicBotWorld = computeScreenPlanePointWorldElevDeg(elev, effPitch, picBot)
+            val scrBot = screenBotWorldElevDeg ?: computedPicBotWorld
             val hasStack: Boolean
             val stackBotWorld: Float
             if (underScreenStackBotWorldElevDeg != null) {
                 hasStack = true
                 stackBotWorld = underScreenStackBotWorldElevDeg
             } else if (belowTopOffsetDeg > 1e-4f) {
-                val picBot = -vFov * 0.5f
                 val subBotRel = picBot - belowTopOffsetDeg
                 val barBotRel = computeControlBarBottomRelDegForSubtitle(subBotRel, sFov, vFov)
                 val stackBotRel = min(subBotRel, barBotRel)
-                val extraDrop = max(0.0f, picBot - stackBotRel)
+                val computedStackBotWorld = computeScreenPlanePointWorldElevDeg(elev, effPitch, stackBotRel)
+                val extraDrop = max(0.0f, computedPicBotWorld - computedStackBotWorld)
                 hasStack = true
                 stackBotWorld = scrBot - extraDrop
             } else {
@@ -831,7 +848,6 @@ object DanmakuDepthMath {
                 texH = texH,
             )
         }
-        val effPitch = (screenPitchDeg ?: -elev).coerceIn(-85.0f, 85.0f)
         val maxTopRel = computeScreenPlaneRelLimitDeg(elev, effPitch, ABOVE_MAX_TOP_DEG, isUpper = true)
         val minBotRel = computeScreenPlaneRelLimitDeg(elev, effPitch, BELOW_MIN_BOT_DEG, isUpper = false)
         val picTop = vFov * 0.5f

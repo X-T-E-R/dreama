@@ -2241,12 +2241,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
         ctx->lastScreenVFovDeg = curVFov;
-        // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0)
-        // when world-placed (head lean never shifts them; tilted screen plane determines world
-        // elevation limits +55 / -50 deg for ABOVE/BELOW strips).
+        // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0).
+        // In head-locked mode (viewSpace), screenPose is already head-relative, so level centered
+        // screens yield (0, 0) while any tilted head-locked screen still reports its real pitch.
         float scrCenterElevDeg = 0.0f;
         float scrPitchDeg = 0.0f;
-        if (!(view.headLocked && !view.roomOn)) {
+        {
             float sx = view.screenPose.position.x;
             float sy = view.screenPose.position.y;
             float sz = view.screenPose.position.z;

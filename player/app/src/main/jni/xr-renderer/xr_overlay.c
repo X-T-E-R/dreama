@@ -626,6 +626,20 @@ static float computeScreenPlaneRelLimitDeg(float elevDeg, float pitchDeg,
     return clampf(alphaDeg, -85.0f, 85.0f);
 }
 
+// Forward counterpart of computeScreenPlaneRelLimitDeg: world elevation (deg) from viewer
+// origin of a point on the screen plane at screen-relative angle relAngleDeg (deg), given
+// screen centre elevation elevDeg and plane pitch pitchDeg (0 = vertical, -elevDeg = facing).
+static float computeScreenPlanePointWorldElevDeg(float elevDeg, float pitchDeg,
+                                                 float relAngleDeg) {
+    float eRad = degToRad(clampf(elevDeg, -85.0f, 85.0f));
+    float pRad = degToRad(clampf(pitchDeg, -85.0f, 85.0f));
+    float tanA = tanf(degToRad(clampf(relAngleDeg, -82.0f, 82.0f)));
+    float y = sinf(eRad) + tanA * cosf(pRad);
+    float zFront = cosf(eRad) + tanA * sinf(pRad);
+    float worldDeg = atan2f(y, zFront) * (180.0f / (float)M_PI);
+    return clampf(worldDeg, -85.0f, 85.0f);
+}
+
 // A5 + C4: Fits a strip inside available angular headroom `availDeg` while NEVER overlapping
 // the picture (minimum gap = OVERLAY_STRIP_MIN_GAP_DEG * scale):
 // reduces rows first (down to 1), then shrinks gap down to the non-overlap floor if needed.
@@ -1196,8 +1210,9 @@ void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
         int r = cfg->requestedRows;
         if (r < OVERLAY_STRIP_MIN_ROWS) r = OVERLAY_STRIP_MIN_ROWS;
         if (r > OVERLAY_STRIP_MAX_ROWS) r = OVERLAY_STRIP_MAX_ROWS;
+        float computedPicBotWorld = computeScreenPlanePointWorldElevDeg(elev, pitchDeg, picBot);
         float scrBotElev = cfg->hasScreenBotWorldElev
-                ? cfg->screenBotWorldElevDeg : (elev - V * 0.5f);
+                ? cfg->screenBotWorldElevDeg : computedPicBotWorld;
         int hasStackBot = 0;
         float stackBotWorldElev = scrBotElev;
         if (cfg->hasUnderScreenStackBotWorldElev) {
@@ -1209,7 +1224,9 @@ void overlayResolveDanmakuZoneWithSideLatch(const OverlayDanmakuZoneConfig* cfg,
             float barBotRel = overlayComputeControlBarBottomRelDeg(
                     0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel, S, V, 1.0f);
             float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
-            float extraDrop = picBot - stackBotRel;
+            float computedStackBotWorld = computeScreenPlanePointWorldElevDeg(
+                    elev, pitchDeg, stackBotRel);
+            float extraDrop = computedPicBotWorld - computedStackBotWorld;
             if (extraDrop < 0.0f) extraDrop = 0.0f;
             hasStackBot = 1;
             stackBotWorldElev = scrBotElev - extraDrop;
@@ -1521,12 +1538,8 @@ float overlaySurroundRadiusM(float screenDistM) {
 }
 
 float overlaySurroundHorizScale(float centerElevDeg) {
-    float e = clampf(centerElevDeg, -65.0f, 65.0f);
-    float c = cosf(degToRad(e));
-    if (c < 0.35f) {
-        c = 0.35f;
-    }
-    return 1.0f / c;
+    (void)centerElevDeg;
+    return 1.0f;
 }
 
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos,
@@ -1602,15 +1615,17 @@ int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float scre
     memset(out, 0, sizeof(*out));
     float r = overlaySurroundRadiusM(screenDistM);
     float halfMarginDeg = OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f;
-    float topRad = degToRad(clampf(layout->topElevDeg + halfMarginDeg, -80.0f, 80.0f));
-    float botRad = degToRad(clampf(layout->botElevDeg - halfMarginDeg, -80.0f, 80.0f));
-    float yTop = r * tanf(topRad);
-    float yBot = r * tanf(botRad);
-    float cylH = yTop - yBot;
+    float topElevDeg = clampf(layout->topElevDeg + halfMarginDeg, -80.0f, 80.0f);
+    float botElevDeg = clampf(layout->botElevDeg - halfMarginDeg, -80.0f, 80.0f);
+    if (topElevDeg <= botElevDeg + 1e-3f) {
+        return 0;
+    }
+    float centerElevDeg = 0.5f * (topElevDeg + botElevDeg);
+    float halfSpanRad = degToRad(0.5f * (topElevDeg - botElevDeg));
+    float cylH = 2.0f * r * tanf(halfSpanRad);
     if (cylH <= 1e-4f) {
         return 0;
     }
-    float yCenter = 0.5f * (yTop + yBot);
     float centralAngle = clampf(degToRad(layout->widthDeg), 1e-3f, CYLINDER_MAX_ANGLE);
     float arcW = r * centralAngle;
 
@@ -1621,12 +1636,18 @@ int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float scre
     float dz = screenPose.position.z - anchorPos.z;
     float yaw = (dx * dx + dz * dz > 1e-6f)
             ? atan2f(-dx, -dz) : screenPoseYaw(screenPose.orientation);
+    // Pitch the surround cylinder by centerElevDeg around its local +X axis so the band centre
+    // (u=0.5, v=0.5 at local (0, 0, -r)) sits at exact elevation centerElevDeg and distance r
+    // from anchorPos, with its inward surface normal (+Z) pointing directly at the viewer's eyes.
     Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    Vec3 localRight = { 1.0f, 0.0f, 0.0f };
+    XrQuaternionf yawQ = axisAngleQuat(worldUp, yaw);
+    XrQuaternionf pitchQ = axisAngleQuat(localRight, degToRad(centerElevDeg));
 
     out->useCylinder = cylinderSupported ? 1 : 0;
-    out->axisPose.orientation = axisAngleQuat(worldUp, yaw);
+    out->axisPose.orientation = quatNorm(quatMul(yawQ, pitchQ));
     out->axisPose.position.x = anchorPos.x;
-    out->axisPose.position.y = anchorPos.y + yCenter;
+    out->axisPose.position.y = anchorPos.y;
     out->axisPose.position.z = anchorPos.z;
     out->radius = r;
     out->centralAngle = centralAngle;
@@ -1651,17 +1672,19 @@ int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
     float segAngle = cylSurf->centralAngle / (float)n;
     float segW = 2.0f * r * tanf(segAngle * 0.5f);
     float segH = (r * cylSurf->centralAngle) / cylSurf->aspectRatio;
-    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
+    // Right-multiplying around local +Y rotates around the pitched cylinder's own axis, so every
+    // projection fallback segment lies at distance r from axisPose.position and faces it head-on.
+    Vec3 localUp = { 0.0f, 1.0f, 0.0f };
     Vec3 forwardAtR = { 0.0f, 0.0f, -r };
 
     for (int i = 0; i < n; i++) {
         float u0 = (float)i / (float)n;
         float u1 = (float)(i + 1) / (float)n;
         float uMid = 0.5f * (u0 + u1);
-        // u=0 is left (+centralAngle/2 around +Y), u=1 is right (-centralAngle/2 around +Y)
+        // u=0 is left (+centralAngle/2 around local +Y), u=1 is right (-centralAngle/2 around local +Y)
         float localYaw = (0.5f - uMid) * cylSurf->centralAngle;
         XrQuaternionf segOri = quatNorm(quatMul(cylSurf->axisPose.orientation,
-                                                axisAngleQuat(worldUp, localYaw)));
+                                                axisAngleQuat(localUp, localYaw)));
         Vec3 off = quatRotate(segOri, forwardAtR);
         outSegs[i].pose.orientation = segOri;
         outSegs[i].pose.position.x = cylSurf->axisPose.position.x + off.x;
@@ -2226,26 +2249,20 @@ int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
             return 0;
         }
         float sqrtD = sqrtf(disc);
-        float t1 = (-b - sqrtD) / (2.0f * a);
-        float t2 = (-b + sqrtD) / (2.0f * a);
-        // Pick the front concave wall hit (z < 0 in axis frame, t > 0.05)
-        float t = -1.0f;
-        float candidates[2] = { t1, t2 };
-        for (int i = 0; i < 2; i++) {
-            float tc = candidates[i];
-            if (tc <= 0.05f || tc > 30.0f) continue;
-            float hz = oLoc.z + tc * dLoc.z;
-            if (hz < 0.0f) {
-                t = tc;
-                break;
-            }
+        // Always pick the concave inner-wall exit root t2 = (-b + sqrtD) / (2a), matching
+        // screenProject() in xr_math.c: for rays inside the cylinder t1 < 0 < t2, and for
+        // off-axis/tilted rays starting outside the cylinder t1 hits the convex back-face
+        // while t2 hits the visible front concave wall.
+        float t = (-b + sqrtD) / (2.0f * a);
+        if (t <= 0.05f || t > 30.0f) {
+            return 0;
         }
-        if (t < 0.0f) {
+        float hz = oLoc.z + t * dLoc.z;
+        if (hz >= 0.0f) {
             return 0;
         }
         float hx = oLoc.x + t * dLoc.x;
         float hy = oLoc.y + t * dLoc.y;
-        float hz = oLoc.z + t * dLoc.z;
         float theta = atan2f(hx, -hz);
         u = theta / surf->centralAngle + 0.5f;
         v = 0.5f - hy / cylH;
@@ -3313,10 +3330,13 @@ void overlayComputeSubtitleScreenContext(XrPosef screenPose, int headLocked, int
                                          float* outDistM, float* outCurFovDeg,
                                          float* outVFovDeg, float* outCenterElevDeg,
                                          float* outPitchDeg) {
+    (void)headLocked;
+    (void)roomOn;
     (void)headPos;
     // Regression fix for centre-of-screen subtitles:
     // 1. In head-locked mode (viewSpace), screenPose is already head-relative, so NEVER
-    //    subtract localSpace headPos from it (which created a bogus negative elevation).
+    //    subtract localSpace headPos from it (which created a bogus negative elevation);
+    //    a level centered head-locked screen yields (0, 0), while a tilted one reports its real pitch.
     // 2. In world-locked mode, use canonical placement origin (0, 0, 0) matching danmakuRenderEyes
     //    so standing/sitting taller never shifts screenCenterElevDeg negative and hoists subtitles.
     // 3. Use exact overlayVerticalFovDeg instead of linear curFov * aspect.
@@ -3326,7 +3346,7 @@ void overlayComputeSubtitleScreenContext(XrPosef screenPose, int headLocked, int
     float vFov = overlayVerticalFovDeg(curFov, effAspect);
     float centerElev = 0.0f;
     float pitchDeg = 0.0f;
-    if (!(headLocked && !roomOn)) {
+    {
         float sx = screenPose.position.x;
         float sy = screenPose.position.y;
         float sz = screenPose.position.z;

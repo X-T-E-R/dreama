@@ -435,8 +435,9 @@ typedef struct {
 
 // Surround danmaku band pure-C geometry helpers (S1/R6/R7).
 float overlaySurroundRadiusM(float screenDistM);
-// R7: Pre-compensates horizontal glyph scale on a vertical cylinder at elevation centerElevDeg
-// (1 / cos(centerElevRad)) so glyphs keep their true 1:1 visual aspect as seen by the viewer.
+// Horizontal glyph scale for the surround band. Since the surround cylinder pitches upward by
+// centerElevDeg to face the viewer's eyes perpendicularly at radius R, glyphs already render
+// at 1:1 natural visual aspect (returns 1.0f).
 float overlaySurroundHorizScale(float centerElevDeg);
 void overlayUpdateSurroundAnchor(OverlaySurroundAnchor* st, Vec3 headPos, int headValid, int forceReanchor);
 void overlayComputeSurroundVerticalBounds(float screenBotWorldElevDeg, int rows, float fontDeg,
