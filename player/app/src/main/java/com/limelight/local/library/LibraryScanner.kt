@@ -464,7 +464,14 @@ class LibraryScanner(
         if (provider.client.config.effectiveApiKey().isEmpty()) return null
         lateinit var coordinator: Job
         coordinator = scope.launch(start = CoroutineStart.LAZY) {
-            val sourceIds = database.libraryFiles().listDistinctPendingSources()
+            val sourceIds = try {
+                database.libraryFiles().listDistinctPendingSources()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                LimeLog.warning("depth3d: pending TMDB backfill source listing failed: ${e.javaClass.simpleName}")
+                return@launch
+            }
             for (srcId in sourceIds) {
                 coroutineContext.ensureActive()
                 val job = getOrLaunchPendingForSource(srcId, provider) ?: continue
@@ -472,6 +479,8 @@ class LibraryScanner(
                     job.await()
                 } catch (ce: CancellationException) {
                     coroutineContext.ensureActive()
+                } catch (e: Exception) {
+                    LimeLog.warning("depth3d: pending TMDB backfill failed for $srcId: ${e.javaClass.simpleName}")
                 }
             }
         }

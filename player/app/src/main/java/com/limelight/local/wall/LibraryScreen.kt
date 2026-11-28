@@ -9,9 +9,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -39,7 +41,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -52,6 +56,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,9 +65,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -75,12 +82,12 @@ import com.limelight.R
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryGridDeduplicator
 import com.limelight.local.library.LibraryGridWindowMerger
+import com.limelight.local.library.LibraryPaginatedFeed
 import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibraryTab
 import com.limelight.local.library.LibraryTitleCardRow
 import com.limelight.local.library.LibraryWatchState
 import com.limelight.local.library.MetaArtKind
-import com.limelight.local.library.RayBufferedGridController
 import com.limelight.local.library.ScanProgress
 import com.limelight.local.library.TitleKind
 import com.limelight.local.library.TmdbClient
@@ -93,10 +100,10 @@ import com.limelight.local.media.SourceNeedsAuthException
 import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -296,13 +303,15 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
             tmdbStatus is TmdbStatus.KeyRejected
         )
 
-    Box(Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .focusProperties { canFocus = !hasOpenSheet }
-                .padding(top = 96.dp),
-        ) {
+    LibraryModalFocusHost(
+        hasOpenSheet = hasOpenSheet,
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 96.dp),
+            ) {
             // Sub-tab bar + right-aligned filter & sort pills (`library.html`)
             Row(
                 modifier = Modifier
@@ -416,7 +425,6 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                         kind = TitleKind.MOVIE,
                         sourceFilterId = sourceFilterId,
                         sortOrder = effectiveSortOrder,
-                        totalCount = activeTotalCount,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         model = model,
@@ -427,7 +435,6 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                         kind = TitleKind.SERIES,
                         sourceFilterId = sourceFilterId,
                         sortOrder = effectiveSortOrder,
-                        totalCount = activeTotalCount,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         model = model,
@@ -437,7 +444,6 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                     LibraryTab.OTHER -> PaginatedOtherVideosTab(
                         sourceFilterId = sourceFilterId,
                         sortOrder = effectiveSortOrder,
-                        totalCount = activeTotalCount,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         progressMap = otherProgressMap,
@@ -458,65 +464,65 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
             }
         }
 
-        Box(Modifier.focusProperties { canFocus = !hasOpenSheet }) {
             NavBar(Tab.Library, nav::tab, nav.settings, solid = true, onSearch = nav::openSearch)
-        }
+        },
+        modal = {
+            if (showSourceFilterSheet) {
+                SourceFilterSheetHost(
+                    activeTab = activeTab,
+                    sources = sources,
+                    selectedSourceId = sourceFilterId,
+                    model = model,
+                    onSelect = { chosen ->
+                        sourceFilterId = chosen
+                        showSourceFilterSheet = false
+                    },
+                    onDismiss = { showSourceFilterSheet = false },
+                )
+            }
 
-        if (showSourceFilterSheet) {
-            SourceFilterSheetHost(
-                activeTab = activeTab,
-                sources = sources,
-                selectedSourceId = sourceFilterId,
-                model = model,
-                onSelect = { chosen ->
-                    sourceFilterId = chosen
-                    showSourceFilterSheet = false
-                },
-                onDismiss = { showSourceFilterSheet = false },
-            )
-        }
+            if (showSortSheet) {
+                LibrarySortSheet(
+                    options = LibrarySortOrder.supportedFor(activeTab),
+                    selected = effectiveSortOrder,
+                    onSelect = { chosen ->
+                        sortOrderName = chosen.name
+                        showSortSheet = false
+                    },
+                    onDismiss = { showSortSheet = false },
+                )
+            }
 
-        if (showSortSheet) {
-            LibrarySortSheet(
-                options = LibrarySortOrder.supportedFor(activeTab),
-                selected = effectiveSortOrder,
-                onSelect = { chosen ->
-                    sortOrderName = chosen.name
-                    showSortSheet = false
-                },
-                onDismiss = { showSortSheet = false },
-            )
-        }
-
-        activeOtherMenuFile?.let { file ->
-            val progress = otherProgressMap[file.sourceId to file.itemId]
-            OtherVideoMenuSheet(
-                file = file,
-                progress = progress,
-                onPlay = {
-                    activeOtherMenuFile = null
-                    val startMs = if (LibraryWatchState.isResumable(progress)) progress!!.positionMs else 0L
-                    nav.playLibraryFile(
-                        sourceId = file.sourceId,
-                        itemId = file.itemId,
-                        fallbackTitle = cleanedOtherTitle(file),
-                        startMs = startMs,
-                    )
-                },
-                onToggleWatched = { markWatched ->
-                    activeOtherMenuFile = null
-                    scope.launch {
-                        if (markWatched) {
-                            model.markLibraryFileWatched(file, cleanedOtherTitle(file))
-                        } else {
-                            model.markLibraryFileUnwatched(file.sourceId, file.itemId)
+            activeOtherMenuFile?.let { file ->
+                val progress = otherProgressMap[file.sourceId to file.itemId]
+                OtherVideoMenuSheet(
+                    file = file,
+                    progress = progress,
+                    onPlay = {
+                        activeOtherMenuFile = null
+                        val startMs = if (LibraryWatchState.isResumable(progress)) progress!!.positionMs else 0L
+                        nav.playLibraryFile(
+                            sourceId = file.sourceId,
+                            itemId = file.itemId,
+                            fallbackTitle = cleanedOtherTitle(file),
+                            startMs = startMs,
+                        )
+                    },
+                    onToggleWatched = { markWatched ->
+                        activeOtherMenuFile = null
+                        scope.launch {
+                            if (markWatched) {
+                                model.markLibraryFileWatched(file, cleanedOtherTitle(file))
+                            } else {
+                                model.markLibraryFileUnwatched(file.sourceId, file.itemId)
+                            }
                         }
-                    }
-                },
-                onDismiss = { activeOtherMenuFile = null },
-            )
-        }
-    }
+                    },
+                    onDismiss = { activeOtherMenuFile = null },
+                )
+            }
+        },
+    )
 }
 
 /** Collects per-source counts & unfiltered total ONLY while the source filter sheet is open. */
@@ -655,7 +661,6 @@ private fun PaginatedTitlesTab(
     kind: TitleKind,
     sourceFilterId: String?,
     sortOrder: LibrarySortOrder,
-    totalCount: Int,
     scanning: Boolean,
     tmdbClient: TmdbClient?,
     model: WallModel,
@@ -664,91 +669,84 @@ private fun PaginatedTitlesTab(
 ) {
     val pageKey = "lib-grid:${kind.name}:${sourceFilterId.orEmpty()}:${sortOrder.name}"
     val gridState = nav.keep(Page.Tabs(Tab.Library), pageKey) { LazyGridState() }
-    val controller = remember(kind, sourceFilterId, sortOrder) {
-        RayBufferedGridController<LibraryTitleCardRow> { it.titleKey }
+    val countFlow = remember(model, kind, sourceFilterId) {
+        model.observeLibraryTitleCount(kind, sourceFilterId)
     }
-    var items by remember(kind, sourceFilterId, sortOrder) { mutableStateOf<List<LibraryTitleCardRow>>(emptyList()) }
-    var loadedOnce by remember(kind, sourceFilterId, sortOrder) { mutableStateOf(false) }
-    var loadError by remember(kind, sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
-    var loadMoreError by remember(kind, sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
-    var loadingMore by remember(kind, sourceFilterId, sortOrder) { mutableStateOf(false) }
-    var hasMore by remember(kind, sourceFilterId, sortOrder) { mutableStateOf(true) }
-    var retryToken by remember(kind, sourceFilterId, sortOrder) { mutableIntStateOf(0) }
+    PaginatedTitlesTabCore(
+        kind = kind,
+        sourceFilterId = sourceFilterId,
+        sortOrder = sortOrder,
+        scanning = scanning,
+        tmdbClient = tmdbClient,
+        gridState = gridState,
+        countFlow = countFlow,
+        loadPage = { limit, offset ->
+            model.loadLibraryTitlePage(
+                kind = kind,
+                sourceId = sourceFilterId,
+                sort = sortOrder,
+                limit = limit,
+                offset = offset,
+            )
+        },
+        onOpenTitle = { nav.openLibraryTitle(it) },
+        onClearFilter = onClearFilter,
+        onAddSource = { nav.openAddSource() },
+    )
+}
 
-    // Ray-hover tracking for ux-spec §3.11.4 (freeze structural shifts while hovering; commit 300ms after exit)
+@Composable
+internal fun PaginatedTitlesTabCore(
+    kind: TitleKind,
+    sourceFilterId: String?,
+    sortOrder: LibrarySortOrder,
+    scanning: Boolean,
+    tmdbClient: TmdbClient?,
+    gridState: LazyGridState,
+    countFlow: Flow<Int>,
+    loadPage: suspend (limit: Int, offset: Int) -> List<LibraryTitleCardRow>,
+    onOpenTitle: (String) -> Unit,
+    onClearFilter: () -> Unit,
+    onAddSource: () -> Unit,
+    throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
+    rayLeaveCommitDelayMs: Long = LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS,
+    clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    var retryToken by remember(kind, sourceFilterId, sortOrder) { mutableIntStateOf(0) }
+    val currentLoadPage by rememberUpdatedState(loadPage)
+    val feed = remember(kind, sourceFilterId, sortOrder, retryToken) {
+        LibraryPaginatedFeed(
+            pageSize = LibraryGridWindowMerger.PAGE_SIZE,
+            includeHeadOnRefresh = sortOrder == LibrarySortOrder.RECENT_ADDED,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset -> currentLoadPage(limit, offset) },
+            firstVisibleIndexProvider = { gridState.firstVisibleItemIndex },
+            throttleMs = throttleMs,
+            clockMs = clockMs,
+        )
+    }
+    val snap by feed.state.collectAsState()
+    val currentSnap by rememberUpdatedState(snap)
+
+    // Hover & scroll-top tracking for ux-spec §3.11.4: freeze head insertions while hovering OR scrolled down
     val hoveredKeys = remember(kind, sourceFilterId, sortOrder) { mutableStateMapOf<String, Boolean>() }
     val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
-    LaunchedEffect(isGridHovered, controller) {
-        controller.onHoverChanged(isGridHovered)
-        if (!isGridHovered && controller.hasPendingBuffer()) {
-            delay(LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS)
-            items = controller.flushPending()
+    val isAtTop by remember(gridState) {
+        derivedStateOf { gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0 }
+    }
+    LaunchedEffect(isGridHovered, isAtTop, feed) {
+        feed.updateHoverAndScroll(hovered = isGridHovered, atTop = isAtTop)
+        if (!isGridHovered && isAtTop && feed.hasPendingBuffer()) {
+            delay(rayLeaveCommitDelayMs)
+            feed.flushPendingIfEligible()
         }
     }
 
-    // Initial page load + throttled (>= 1s), bounded (<= 120 rows) live refresh on Room writes
-    LaunchedEffect(kind, sourceFilterId, sortOrder, retryToken) {
-        var isFirst = true
-        model.observeLibraryTitleCount(kind, sourceFilterId).collectLatest {
-            if (isFirst) {
-                isFirst = false
-                loadError = null
-                loadMoreError = null
-                try {
-                    val page = model.loadLibraryTitlePage(
-                        kind = kind,
-                        sourceId = sourceFilterId,
-                        sort = sortOrder,
-                        limit = LibraryGridWindowMerger.PAGE_SIZE,
-                        offset = 0,
-                    )
-                    items = controller.reset(page)
-                    hasMore = page.size >= LibraryGridWindowMerger.PAGE_SIZE
-                    loadedOnce = true
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    loadError = e
-                    loadedOnce = true
-                }
-            } else {
-                // Throttle live scan writes to >= 1 s and reload ONLY bounded head + visible window (<= 120 rows)
-                delay(LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS)
-                val windows = LibraryGridWindowMerger.computeRefreshWindows(
-                    firstVisibleIndex = gridState.firstVisibleItemIndex,
-                    loadedCount = controller.displayed.size,
-                    includeHead = sortOrder == LibrarySortOrder.RECENT_ADDED,
-                )
-                try {
-                    var headRows: List<LibraryTitleCardRow> = emptyList()
-                    val visibleRows = ArrayList<LibraryTitleCardRow>()
-                    for (win in windows) {
-                        val slice = model.loadLibraryTitlePage(
-                            kind = kind,
-                            sourceId = sourceFilterId,
-                            sort = sortOrder,
-                            limit = win.last - win.first + 1,
-                            offset = win.first,
-                        )
-                        if (win.first == 0 && sortOrder == LibrarySortOrder.RECENT_ADDED) {
-                            headRows = slice
-                        } else {
-                            visibleRows += slice
-                        }
-                    }
-                    items = controller.applyLiveRefresh(headRows, visibleRows)
-                    if (items.isNotEmpty()) loadError = null
-                    hasMore = items.size < totalCount
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    if (items.isEmpty()) loadError = e
-                }
-            }
-        }
+    // Initial page load (uncancellable by count emissions) + true-throttled bounded live refresh
+    LaunchedEffect(feed, countFlow) {
+        feed.run(countFlow)
     }
 
-    val currentTotalCount by rememberUpdatedState(totalCount)
     val nearEnd by remember(gridState) {
         derivedStateOf {
             val totalLoaded = gridState.layoutInfo.totalItemsCount
@@ -756,56 +754,38 @@ private fun PaginatedTitlesTab(
             totalLoaded > 0 && lastVisible >= totalLoaded - 24
         }
     }
-    LaunchedEffect(kind, sourceFilterId, sortOrder, retryToken) {
+    LaunchedEffect(feed) {
         snapshotFlow {
-            if (nearEnd && hasMore && !loadingMore && loadMoreError == null && items.isNotEmpty() && items.size < currentTotalCount) {
-                items.size
+            val s = currentSnap
+            if (nearEnd && s.hasMore && !s.loadingMore && s.loadMoreError == null && s.items.isNotEmpty()) {
+                s.items.size
             } else {
                 -1
             }
-        }.filter { it >= 0 }.collect { offset ->
-            loadingMore = true
-            try {
-                val next = model.loadLibraryTitlePage(
-                    kind = kind,
-                    sourceId = sourceFilterId,
-                    sort = sortOrder,
-                    limit = LibraryGridWindowMerger.PAGE_SIZE,
-                    offset = offset,
-                )
-                loadMoreError = null
-                if (next.isEmpty()) {
-                    hasMore = false
-                } else {
-                    items = controller.appendPage(next)
-                    hasMore = next.size >= LibraryGridWindowMerger.PAGE_SIZE
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                loadMoreError = e
-            } finally {
-                loadingMore = false
-            }
+        }.distinctUntilChanged().filter { it >= 0 }.collect {
+            feed.loadMore()
         }
     }
 
+    val latestTotal = snap.latestTotalCount ?: 0
     LibraryTitlesGridContent(
-        items = items,
-        loadingInitial = !loadedOnce || (items.isEmpty() && scanning && totalCount > 0 && loadError == null),
-        loadError = loadError,
-        loadMoreError = loadMoreError,
+        items = snap.items,
+        loadingInitial = !snap.loadedOnce || (snap.items.isEmpty() && scanning && latestTotal > 0 && snap.loadError == null),
+        loadError = snap.loadError,
+        loadMoreError = snap.loadMoreError,
         filteredBySource = sourceFilterId != null,
         kind = kind,
         tmdbClient = tmdbClient,
         gridState = gridState,
-        onOpenTitle = { nav.openLibraryTitle(it) },
+        onOpenTitle = onOpenTitle,
         onClearFilter = onClearFilter,
-        onAddSource = { nav.openAddSource() },
+        onAddSource = onAddSource,
         onRetry = {
-            loadError = null
-            loadMoreError = null
-            retryToken++
+            if (snap.items.isNotEmpty() && snap.loadMoreError != null) {
+                feed.clearLoadMoreError()
+            } else {
+                retryToken++
+            }
         },
         onCardHoverChanged = { key, hovered ->
             if (hovered) hoveredKeys[key] = true else hoveredKeys.remove(key)
@@ -891,7 +871,7 @@ internal fun LibraryTitlesGridContent(
         else -> {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(6),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().focusRestorer(),
                 state = gridState,
                 contentPadding = PaddingValues(start = Wall.Margin, end = Wall.Margin, top = 8.dp, bottom = 64.dp),
                 horizontalArrangement = Arrangement.spacedBy(24.dp),
@@ -931,7 +911,6 @@ internal fun LibraryTitlesGridContent(
 private fun PaginatedOtherVideosTab(
     sourceFilterId: String?,
     sortOrder: LibrarySortOrder,
-    totalCount: Int,
     scanning: Boolean,
     tmdbClient: TmdbClient?,
     progressMap: Map<Pair<String, String>, WatchProgress>,
@@ -942,86 +921,46 @@ private fun PaginatedOtherVideosTab(
 ) {
     val pageKey = "lib-other:${sourceFilterId.orEmpty()}:${sortOrder.name}"
     val gridState = nav.keep(Page.Tabs(Tab.Library), pageKey) { LazyGridState() }
-    val controller = remember(sourceFilterId, sortOrder) {
-        RayBufferedGridController<LibraryFileEntity> { "${it.sourceId}\u0000${it.itemId}" }
+    val countFlow = remember(model, sourceFilterId) {
+        model.observeLibraryOtherCount(sourceFilterId)
     }
-    var items by remember(sourceFilterId, sortOrder) { mutableStateOf<List<LibraryFileEntity>>(emptyList()) }
-    var loadedOnce by remember(sourceFilterId, sortOrder) { mutableStateOf(false) }
-    var loadError by remember(sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
-    var loadMoreError by remember(sourceFilterId, sortOrder) { mutableStateOf<Throwable?>(null) }
-    var loadingMore by remember(sourceFilterId, sortOrder) { mutableStateOf(false) }
-    var hasMore by remember(sourceFilterId, sortOrder) { mutableStateOf(true) }
     var retryToken by remember(sourceFilterId, sortOrder) { mutableIntStateOf(0) }
+    val feed = remember(sourceFilterId, sortOrder, retryToken) {
+        LibraryPaginatedFeed(
+            pageSize = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
+            includeHeadOnRefresh = sortOrder == LibrarySortOrder.RECENT_ADDED,
+            keyOf = { "${it.sourceId}\u0000${it.itemId}" },
+            loadPage = { limit, offset ->
+                model.loadLibraryOtherPage(
+                    sourceId = sourceFilterId,
+                    sort = sortOrder,
+                    limit = limit,
+                    offset = offset,
+                )
+            },
+            firstVisibleIndexProvider = { gridState.firstVisibleItemIndex },
+        )
+    }
+    val snap by feed.state.collectAsState()
+    val currentSnap by rememberUpdatedState(snap)
 
     val hoveredKeys = remember(sourceFilterId, sortOrder) { mutableStateMapOf<String, Boolean>() }
     val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
-    LaunchedEffect(isGridHovered, controller) {
-        controller.onHoverChanged(isGridHovered)
-        if (!isGridHovered && controller.hasPendingBuffer()) {
+    val isAtTop by remember(gridState) {
+        derivedStateOf { gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0 }
+    }
+    LaunchedEffect(isGridHovered, isAtTop, feed) {
+        feed.updateHoverAndScroll(hovered = isGridHovered, atTop = isAtTop)
+        if (!isGridHovered && isAtTop && feed.hasPendingBuffer()) {
             delay(LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS)
-            items = controller.flushPending()
+            feed.flushPendingIfEligible()
         }
     }
 
-    LaunchedEffect(sourceFilterId, sortOrder, retryToken) {
-        var isFirst = true
-        model.observeLibraryOtherCount(sourceFilterId).collectLatest {
-            if (isFirst) {
-                isFirst = false
-                loadError = null
-                loadMoreError = null
-                try {
-                    val page = model.loadLibraryOtherPage(
-                        sourceId = sourceFilterId,
-                        sort = sortOrder,
-                        limit = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
-                        offset = 0,
-                    )
-                    items = controller.reset(page)
-                    hasMore = page.size >= LibraryGridWindowMerger.OTHER_PAGE_SIZE
-                    loadedOnce = true
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    loadError = e
-                    loadedOnce = true
-                }
-            } else {
-                delay(LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS)
-                val windows = LibraryGridWindowMerger.computeRefreshWindows(
-                    firstVisibleIndex = gridState.firstVisibleItemIndex,
-                    loadedCount = controller.displayed.size,
-                    includeHead = sortOrder == LibrarySortOrder.RECENT_ADDED,
-                )
-                try {
-                    var headRows: List<LibraryFileEntity> = emptyList()
-                    val visibleRows = ArrayList<LibraryFileEntity>()
-                    for (win in windows) {
-                        val slice = model.loadLibraryOtherPage(
-                            sourceId = sourceFilterId,
-                            sort = sortOrder,
-                            limit = win.last - win.first + 1,
-                            offset = win.first,
-                        )
-                        if (win.first == 0 && sortOrder == LibrarySortOrder.RECENT_ADDED) {
-                            headRows = slice
-                        } else {
-                            visibleRows += slice
-                        }
-                    }
-                    items = controller.applyLiveRefresh(headRows, visibleRows)
-                    if (items.isNotEmpty()) loadError = null
-                    hasMore = items.size < totalCount
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    if (items.isEmpty()) loadError = e
-                }
-            }
-        }
+    LaunchedEffect(feed, countFlow) {
+        feed.run(countFlow)
     }
 
-    val currentTotalCount by rememberUpdatedState(totalCount)
     val nearEnd by remember(gridState) {
         derivedStateOf {
             val totalLoaded = gridState.layoutInfo.totalItemsCount
@@ -1029,44 +968,25 @@ private fun PaginatedOtherVideosTab(
             totalLoaded > 0 && lastVisible >= totalLoaded - 16
         }
     }
-    LaunchedEffect(sourceFilterId, sortOrder, retryToken) {
+    LaunchedEffect(feed) {
         snapshotFlow {
-            if (nearEnd && hasMore && !loadingMore && loadMoreError == null && items.isNotEmpty() && items.size < currentTotalCount) {
-                items.size
+            val s = currentSnap
+            if (nearEnd && s.hasMore && !s.loadingMore && s.loadMoreError == null && s.items.isNotEmpty()) {
+                s.items.size
             } else {
                 -1
             }
-        }.filter { it >= 0 }.collect { offset ->
-            loadingMore = true
-            try {
-                val next = model.loadLibraryOtherPage(
-                    sourceId = sourceFilterId,
-                    sort = sortOrder,
-                    limit = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
-                    offset = offset,
-                )
-                loadMoreError = null
-                if (next.isEmpty()) {
-                    hasMore = false
-                } else {
-                    items = controller.appendPage(next)
-                    hasMore = next.size >= LibraryGridWindowMerger.OTHER_PAGE_SIZE
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                loadMoreError = e
-            } finally {
-                loadingMore = false
-            }
+        }.distinctUntilChanged().filter { it >= 0 }.collect {
+            feed.loadMore()
         }
     }
 
+    val latestTotal = snap.latestTotalCount ?: 0
     LibraryOtherVideosGridContent(
-        items = items,
-        loadingInitial = !loadedOnce || (items.isEmpty() && scanning && totalCount > 0 && loadError == null),
-        loadError = loadError,
-        loadMoreError = loadMoreError,
+        items = snap.items,
+        loadingInitial = !snap.loadedOnce || (snap.items.isEmpty() && scanning && latestTotal > 0 && snap.loadError == null),
+        loadError = snap.loadError,
+        loadMoreError = snap.loadMoreError,
         filteredBySource = sourceFilterId != null,
         progressMap = progressMap,
         sourceNameFor = { model.sourceDisplayName(it) },
@@ -1084,9 +1004,11 @@ private fun PaginatedOtherVideosTab(
         onOpenMenu = onOpenMenu,
         onClearFilter = onClearFilter,
         onRetry = {
-            loadError = null
-            loadMoreError = null
-            retryToken++
+            if (snap.items.isNotEmpty() && snap.loadMoreError != null) {
+                feed.clearLoadMoreError()
+            } else {
+                retryToken++
+            }
         },
         onCardHoverChanged = { key, hovered ->
             if (hovered) hoveredKeys[key] = true else hoveredKeys.remove(key)
@@ -1166,7 +1088,7 @@ internal fun LibraryOtherVideosGridContent(
         else -> {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().focusRestorer(),
                 state = gridState,
                 contentPadding = PaddingValues(start = Wall.Margin, end = Wall.Margin, top = 8.dp, bottom = 64.dp),
                 horizontalArrangement = Arrangement.spacedBy(32.dp),
@@ -1218,7 +1140,11 @@ private fun OtherVideoCard(
     val menuHovered by rememberRayHover(menuSource)
     val active = cardHovered || menuHovered
     if (onHoverChanged != null) {
-        LaunchedEffect(active) { onHoverChanged(active) }
+        val currentOnHoverChanged by rememberUpdatedState(onHoverChanged)
+        LaunchedEffect(active) { currentOnHoverChanged(active) }
+        DisposableEffect(file.sourceId, file.itemId) {
+            onDispose { currentOnHoverChanged(false) }
+        }
     }
     val scale by animateFloatAsState(if (cardHovered) 1.05f else 1f, tween(140, easing = Wall.Ease), label = "ov-scale")
     val title = remember(file.parsedTitle, file.fileName) { cleanedOtherTitle(file) }
@@ -1681,31 +1607,106 @@ private fun OtherVideoMenuSheet(
 }
 
 /**
+ * Focus-trapping & focus-restoring host for screens presenting [LibraryModalSheet].
+ * Blocks focus from entering background children (including `LazyVerticalGrid` cards) while
+ * [hasOpenSheet] is true, and restores focus to the previously focused background element once
+ * the sheet closes.
+ */
+@Composable
+internal fun LibraryModalFocusHost(
+    hasOpenSheet: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+    modal: @Composable BoxScope.() -> Unit,
+) {
+    val backgroundFocus = remember { FocusRequester() }
+    var wasOpen by remember { mutableStateOf(false) }
+
+    // Capture the active descendant focus target synchronously during the open frame,
+    // before LibraryModalSheet steals focus after layout.
+    if (hasOpenSheet && !wasOpen) {
+        SideEffect {
+            runCatching { backgroundFocus.saveFocusedChild() }
+        }
+    }
+
+    LaunchedEffect(hasOpenSheet) {
+        if (wasOpen && !hasOpenSheet) {
+            withFrameNanos { }
+            val restored = runCatching { backgroundFocus.restoreFocusedChild() }.getOrDefault(false)
+            if (!restored) {
+                runCatching { backgroundFocus.requestFocus() }
+            }
+        }
+        wasOpen = hasOpenSheet
+    }
+
+    Box(modifier) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(backgroundFocus)
+                .focusProperties {
+                    if (hasOpenSheet) {
+                        onEnter = { cancelFocusChange() }
+                    }
+                }
+                .focusGroup(),
+            content = content,
+        )
+        if (hasOpenSheet) {
+            modal()
+        }
+    }
+}
+
+/**
  * Shared modal container matching Dreama's dark sheet style (`Wall.Sheet`, `Wall.RadiusXl`, >= 24sp).
- * Applies `focusRestorer` + `focusGroup` and moves initial D-pad/controller focus inside the sheet
- * on open so remote/gamepad navigation stays contained within the modal.
+ * Waits for first-frame layout before requesting focus into [firstItemFocus], traps D-pad/gamepad
+ * exit via `focusProperties { onExit = { cancelFocusChange() } }`, and avoids placing focusable
+ * click handlers on the scrim/card containers.
  */
 @Composable
 internal fun LibraryModalSheet(
     title: String,
     subtitle: String? = null,
     width: Dp = 640.dp,
+    restoreFocusOnDismiss: FocusRequester? = null,
     onDismiss: () -> Unit,
     content: @Composable (firstItemFocus: FocusRequester) -> Unit,
 ) {
     val firstItemFocus = remember { FocusRequester() }
     val closeFocus = remember { FocusRequester() }
+    var hasSheetFocus by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
-        val focusedFirst = runCatching { firstItemFocus.requestFocus() }.isSuccess
-        if (!focusedFirst) {
+        // Wait for first-frame layout so lazy rows inside the sheet are placed and focusable
+        withFrameNanos { }
+        runCatching { firstItemFocus.requestFocus() }
+        if (!hasSheetFocus) {
+            withFrameNanos { }
+            runCatching { firstItemFocus.requestFocus() }
+        }
+        if (!hasSheetFocus) {
             runCatching { closeFocus.requestFocus() }
         }
     }
+
+    if (restoreFocusOnDismiss != null) {
+        DisposableEffect(restoreFocusOnDismiss) {
+            onDispose {
+                runCatching { restoreFocusOnDismiss.requestFocus() }
+            }
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
             .background(Wall.Scrim)
-            .clickable(remember { MutableInteractionSource() }, indication = null) { onDismiss() },
+            .pointerInput(onDismiss) {
+                detectTapGestures { onDismiss() }
+            },
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -1714,9 +1715,15 @@ internal fun LibraryModalSheet(
                 .shadow(40.dp, RoundedCornerShape(Wall.RadiusXl))
                 .clip(RoundedCornerShape(Wall.RadiusXl))
                 .background(Wall.Sheet)
+                .pointerInput(Unit) {
+                    detectTapGestures {}
+                }
+                .onFocusChanged { hasSheetFocus = it.hasFocus }
+                .focusProperties {
+                    onExit = { cancelFocusChange() }
+                }
                 .focusRestorer(firstItemFocus)
                 .focusGroup()
-                .clickable(remember { MutableInteractionSource() }, indication = null) {}
                 .padding(horizontal = 40.dp, vertical = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {

@@ -1827,6 +1827,101 @@ class TmdbProviderTest {
         }
     }
 
+    @Test
+    fun processPendingWithTmdb_exceptionInFirstSource_isCaughtAndContinuesToNextSource() = runBlocking {
+        val fileDao = db.libraryFiles()
+        fileDao.upsert(
+            LibraryFileEntity(
+                sourceId = "src-1-fault",
+                itemId = "/Movies/FaultFilm.mkv",
+                folderPath = "/Movies",
+                fileName = "FaultFilm (2022).mkv",
+                sizeBytes = 1_000_000_000L,
+                modifiedAt = 1_000L,
+                parsedTitle = "FaultFilm",
+                parsedYear = 2022,
+                guessKind = GuessKind.MOVIE.name,
+                matchState = MatchState.PENDING.name,
+                matchSource = MatchSource.NONE.name,
+                confidence = 0f,
+                locked = false,
+                firstSeenAt = 1_000L,
+                lastSeenAt = 1_000L,
+            ),
+        )
+        fileDao.upsert(
+            LibraryFileEntity(
+                sourceId = "src-2-ok",
+                itemId = "/Movies/GoodFilm.mkv",
+                folderPath = "/Movies",
+                fileName = "GoodFilm (2022).mkv",
+                sizeBytes = 1_000_000_000L,
+                modifiedAt = 1_000L,
+                parsedTitle = "GoodFilm",
+                parsedYear = 2022,
+                guessKind = GuessKind.MOVIE.name,
+                matchState = MatchState.PENDING.name,
+                matchSource = MatchSource.NONE.name,
+                confidence = 0f,
+                locked = false,
+                firstSeenAt = 1_000L,
+                lastSeenAt = 1_000L,
+            ),
+        )
+
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: return MockResponse().setResponseCode(404)
+                return when {
+                    path.startsWith("/3/configuration") -> validConfigResponse()
+                    path.startsWith("/3/search/movie") && path.contains("FaultFilm") ->
+                        MockResponse().setResponseCode(500).setBody("boom")
+                    path.startsWith("/3/search/movie") && path.contains("GoodFilm") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"results":[{"id":777,"title":"GoodFilm","release_date":"2022-01-01"}]}""",
+                        )
+                    path.startsWith("/3/movie/777") ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"id":777,"title":"GoodFilm","release_date":"2022-01-01","overview":"Recovered"}""",
+                        )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val failedOnce = AtomicBoolean(false)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            sleeper = {
+                // Simulate an unexpected non-cancellation runtime/SQLite exception inside source 1's backfill job
+                if (failedOnce.compareAndSet(false, true)) {
+                    throw IllegalStateException("simulated storage fault in src-1")
+                }
+            },
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val coordinator = scanner.processPendingWithTmdb()
+            assertNotNull(coordinator)
+            coordinator!!.join()
+            // Coordinator must NOT crash and MUST continue processing src-2-ok
+            val okRow = fileDao.get("src-2-ok", "/Movies/GoodFilm.mkv")
+            assertEquals(MatchState.MATCHED.name, okRow?.matchState)
+            assertEquals("tmdb:movie:777", okRow?.titleKey)
+        } finally {
+            scanner.close()
+        }
+    }
+
     private class FakeDriver(
         override val sourceId: String,
         private val listings: Map<String, FolderListing>,

@@ -815,7 +815,7 @@ class FileNameParserTest {
 
     @Test
     fun bare1920ResolutionWidth_notParsedAsYear_whileBracketedAndReleaseYearPreserved() {
-        // Real headset samples: bare `1920` after underscore / at end of stem -> NOT year 1920
+        // Real headset samples: underscore-attached `1920`, `1920x1080`, or resolution-context `1920` -> NOT year
         val tos = FileNameParser.parse("ToS_2D_1920.mp4")
         assertNull("ToS_2D_1920.mp4 must not parse 1920 as year", tos.year)
         assertEquals(GuessKind.UNKNOWN, tos.kind)
@@ -824,13 +824,36 @@ class FileNameParserTest {
         assertNull("C_sharp_1920.mp4 must not parse 1920 as year", csharp.year)
         assertEquals(GuessKind.UNKNOWN, csharp.kind)
 
+        val videoDim = FileNameParser.parse("Video_1920x1080.mp4")
+        assertNull("Video_1920x1080.mp4 must not parse 1920 as year", videoDim.year)
+        assertEquals(1080, videoDim.height)
+
         val withFps = FileNameParser.parse("Demo_1920_60fps.mp4")
         assertNull(withFps.year)
 
         val dotStereo = FileNameParser.parse("Demo.2D.1920.SBS.mp4")
         assertNull(dotStereo.year)
 
-        // Genuine 1920 movies MUST still parse year 1920
+        // Genuine 1920 silent/classic movies (including bare trailing 1920 without `_`) MUST parse year 1920
+        val caligari = FileNameParser.parse("The.Cabinet.of.Dr.Caligari.1920.mkv")
+        assertEquals(GuessKind.MOVIE, caligari.kind)
+        assertEquals(1920, caligari.year)
+
+        val dotMovie1920 = FileNameParser.parse("Movie.1920.mkv")
+        assertEquals(GuessKind.MOVIE, dotMovie1920.kind)
+        assertEquals("Movie", dotMovie1920.title)
+        assertEquals(1920, dotMovie1920.year)
+
+        val cnDot1920 = FileNameParser.parse("电影.1920.mkv")
+        assertEquals(GuessKind.MOVIE, cnDot1920.kind)
+        assertEquals("电影", cnDot1920.title)
+        assertEquals(1920, cnDot1920.year)
+
+        val space1920 = FileNameParser.parse("Way Down East 1920.mkv")
+        assertEquals(GuessKind.MOVIE, space1920.kind)
+        assertEquals("Way Down East", space1920.title)
+        assertEquals(1920, space1920.year)
+
         val bracketed = FileNameParser.parse("电影 (1920).mkv")
         assertEquals(GuessKind.MOVIE, bracketed.kind)
         assertEquals("电影", bracketed.title)

@@ -1,6 +1,19 @@
 package com.limelight.local.library
 
 import com.limelight.local.media.WatchProgress
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import java.util.Locale
 import kotlin.math.abs
@@ -776,11 +789,13 @@ object LibraryGridWindowMerger {
 }
 
 /**
- * Ray-hover stability controller for merged library grids (`ux-spec.md` §3.11.4):
- * - While the controller ray hovers over the grid, in-place poster/title refreshes apply immediately
- *   at the same index, while new head items are buffered so cards never shift under the pointer.
- * - After the ray leaves for [LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS] (300 ms), calling
- *   [flushPending] prepends buffered new items at index 0 in a single atomic batch.
+ * Ray-hover and scroll-position stability controller for merged library grids (`ux-spec.md` §3.11.4):
+ * - While the controller ray hovers over the grid OR the user has scrolled away from the top
+ *   (`isAtTop == false`), in-place poster/title refreshes apply immediately at the same index,
+ *   while new head items are buffered so cards never shift or jump under the user's eyes.
+ * - Once the ray leaves (after [LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS]) AND the user
+ *   is back at the top (`isAtTop == true`), calling [flushPending] prepends buffered new items at
+ *   index 0 in a single atomic batch.
  */
 class RayBufferedGridController<T>(
     private val keyOf: (T) -> String,
@@ -790,6 +805,13 @@ class RayBufferedGridController<T>(
     private var bufferedHeadItems: List<T> = emptyList()
     var isHovered: Boolean = false
         private set
+    var isAtTop: Boolean = true
+        private set
+
+    val bufferedCount: Int
+        get() = bufferedHeadItems.size
+
+    private fun canCommitHeadPrepends(): Boolean = !isHovered && isAtTop
 
     fun reset(items: List<T>): List<T> {
         displayed = items.distinctBy(keyOf)
@@ -810,6 +832,10 @@ class RayBufferedGridController<T>(
         isHovered = hovered
     }
 
+    fun onScrollTopChanged(atTop: Boolean) {
+        isAtTop = atTop
+    }
+
     fun applyLiveRefresh(headRows: List<T>, visibleRows: List<T>): List<T> {
         val merged = LibraryGridWindowMerger.mergeLiveRefresh(
             current = displayed,
@@ -817,7 +843,7 @@ class RayBufferedGridController<T>(
             visibleRows = visibleRows,
             keyOf = keyOf,
         )
-        if (isHovered && displayed.isNotEmpty()) {
+        if (!canCommitHeadPrepends() && displayed.isNotEmpty()) {
             displayed = merged.inPlaceUpdated
             if (merged.hasStructuralChange) {
                 val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
@@ -834,7 +860,16 @@ class RayBufferedGridController<T>(
                 bufferedHeadItems = nextBuffered
             }
         } else {
-            displayed = merged.withHeadPrepended
+            val existingKeys = merged.withHeadPrepended.mapTo(HashSet(merged.withHeadPrepended.size * 2), keyOf)
+            val carryBuffered = bufferedHeadItems.filter { keyOf(it) !in existingKeys }
+            displayed = if (carryBuffered.isEmpty()) {
+                merged.withHeadPrepended
+            } else {
+                // Keep newly fetched head rows first, then any still-unseen buffered rows, then in-place items
+                val headSet = merged.inPlaceUpdated.mapTo(HashSet(merged.inPlaceUpdated.size * 2), keyOf)
+                val freshHead = merged.withHeadPrepended.filter { keyOf(it) !in headSet }
+                freshHead + carryBuffered + merged.inPlaceUpdated
+            }
             bufferedHeadItems = emptyList()
         }
         return displayed
@@ -843,7 +878,7 @@ class RayBufferedGridController<T>(
     fun hasPendingBuffer(): Boolean = bufferedHeadItems.isNotEmpty()
 
     fun flushPending(): List<T> {
-        if (bufferedHeadItems.isEmpty() || isHovered) return displayed
+        if (bufferedHeadItems.isEmpty() || !canCommitHeadPrepends()) return displayed
         val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
         val toPrepend = bufferedHeadItems.filter { keyOf(it) !in existingKeys }
         bufferedHeadItems = emptyList()
@@ -851,5 +886,248 @@ class RayBufferedGridController<T>(
             displayed = toPrepend + displayed
         }
         return displayed
+    }
+}
+
+/** Immutable UI snapshot produced by [LibraryPaginatedFeed]. */
+data class PaginatedFeedSnapshot<T>(
+    val items: List<T> = emptyList(),
+    val loadedOnce: Boolean = false,
+    val loadError: Throwable? = null,
+    val loadMoreError: Throwable? = null,
+    val loadingMore: Boolean = false,
+    val hasMore: Boolean = true,
+    val latestTotalCount: Int? = null,
+)
+
+/**
+ * State machine backing `PaginatedTitlesTab` and `PaginatedOtherVideosTab`:
+ * - Initial page load runs to completion and is NEVER cancelled by incoming Room count emissions
+ *   (preventing stuck skeletons); failures transition `loadedOnce = true` with retryable `loadError`.
+ * - Tracks live `latestTotalCount` from `countFlow.distinctUntilChanged()` so `hasMore` NEVER reads
+ *   a stale frame-0 `totalCount = 0`.
+ * - Throttles live scan writes with a true leading+trailing interval (`>= throttleMs`) coalescing
+ *   bursts via a `CONFLATED` channel (never debounce-starved during continuous writes).
+ * - Reloads ONLY bounded windows (`<= 120` rows) and coordinates hover / scroll-top head buffering.
+ */
+class LibraryPaginatedFeed<T>(
+    private val pageSize: Int,
+    private val includeHeadOnRefresh: Boolean,
+    private val keyOf: (T) -> String,
+    private val loadPage: suspend (limit: Int, offset: Int) -> List<T>,
+    private val firstVisibleIndexProvider: () -> Int = { 0 },
+    private val throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private val controller = RayBufferedGridController(keyOf)
+    private val loadMutex = Mutex()
+    private val _state = MutableStateFlow(PaginatedFeedSnapshot<T>())
+    val state: StateFlow<PaginatedFeedSnapshot<T>> = _state.asStateFlow()
+
+    private var lastRefreshAtMs: Long = Long.MIN_VALUE / 4
+
+    /**
+     * Runs the initial page load and the throttled live-refresh loop for the lifetime of the
+     * caller's coroutine scope (e.g., `LaunchedEffect(kind, sourceFilterId, sortOrder, retryToken)`).
+     */
+    suspend fun run(countFlow: Flow<Int>) = coroutineScope {
+        val dirtyChannel = Channel<Unit>(Channel.CONFLATED)
+
+        val countObserver = launch {
+            var seenFirst = false
+            countFlow.distinctUntilChanged().collect { newCount ->
+                val prevCount = _state.value.latestTotalCount
+                _state.update { s ->
+                    val more = if (!s.loadedOnce) {
+                        s.hasMore
+                    } else {
+                        (s.items.size + controller.bufferedCount) < newCount
+                    }
+                    s.copy(latestTotalCount = newCount, hasMore = more)
+                }
+                if (!seenFirst) {
+                    seenFirst = true
+                    val snap = _state.value
+                    if (snap.loadedOnce && snap.loadError == null &&
+                        (snap.items.size + controller.bufferedCount) < minOf(pageSize, newCount)
+                    ) {
+                        dirtyChannel.trySend(Unit)
+                    }
+                } else if (prevCount != newCount) {
+                    dirtyChannel.trySend(Unit)
+                }
+            }
+        }
+
+        try {
+            performInitialLoad()
+            val afterInit = _state.value
+            val latestCount = afterInit.latestTotalCount
+            if (afterInit.loadError == null && latestCount != null &&
+                (afterInit.items.size + controller.bufferedCount) < minOf(pageSize, latestCount)
+            ) {
+                dirtyChannel.trySend(Unit)
+            }
+
+            for (ignored in dirtyChannel) {
+                val elapsed = clockMs() - lastRefreshAtMs
+                if (elapsed < throttleMs) {
+                    delay(throttleMs - elapsed)
+                }
+                // Coalesce any count bursts that arrived during the throttle sleep into this refresh
+                dirtyChannel.tryReceive()
+                performBoundedLiveRefresh()
+            }
+        } finally {
+            countObserver.cancel()
+            dirtyChannel.close()
+        }
+    }
+
+    private suspend fun performInitialLoad() {
+        loadMutex.withLock {
+            _state.update { it.copy(loadError = null, loadMoreError = null) }
+            try {
+                val page = loadPage(pageSize, 0)
+                val displayed = controller.reset(page)
+                lastRefreshAtMs = clockMs()
+                _state.update { s ->
+                    val total = s.latestTotalCount
+                    val more = if (total != null) {
+                        displayed.size < total
+                    } else {
+                        page.size >= pageSize
+                    }
+                    s.copy(
+                        items = displayed,
+                        loadedOnce = true,
+                        loadError = null,
+                        loadMoreError = null,
+                        hasMore = more,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _state.update { it.copy(loadError = e, loadedOnce = true) }
+            }
+        }
+    }
+
+    private suspend fun performBoundedLiveRefresh() {
+        loadMutex.withLock {
+            val windows = LibraryGridWindowMerger.computeRefreshWindows(
+                firstVisibleIndex = firstVisibleIndexProvider(),
+                loadedCount = controller.displayed.size,
+                includeHead = includeHeadOnRefresh,
+            )
+            try {
+                var headRows: List<T> = emptyList()
+                val visibleRows = ArrayList<T>()
+                for (win in windows) {
+                    val slice = loadPage(win.last - win.first + 1, win.first)
+                    if (win.first == 0 && includeHeadOnRefresh) {
+                        headRows = slice
+                    } else {
+                        visibleRows += slice
+                    }
+                }
+                val displayed = controller.applyLiveRefresh(headRows, visibleRows)
+                lastRefreshAtMs = clockMs()
+                _state.update { s ->
+                    val total = s.latestTotalCount
+                    val effectiveLoaded = displayed.size + controller.bufferedCount
+                    val more = if (total != null) {
+                        effectiveLoaded < total
+                    } else {
+                        s.hasMore
+                    }
+                    s.copy(
+                        items = displayed,
+                        loadedOnce = true,
+                        loadError = if (displayed.isNotEmpty()) null else s.loadError,
+                        hasMore = more,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastRefreshAtMs = clockMs()
+                _state.update { s ->
+                    if (s.items.isEmpty()) s.copy(loadError = e, loadedOnce = true) else s
+                }
+            }
+        }
+    }
+
+    suspend fun loadMore() {
+        loadMutex.withLock {
+            val s = _state.value
+            if (!s.hasMore || s.loadingMore || s.loadMoreError != null || s.items.isEmpty()) return
+            val effectiveLoaded = s.items.size + controller.bufferedCount
+            val total = s.latestTotalCount
+            if (total != null && effectiveLoaded >= total) {
+                _state.update { it.copy(hasMore = false) }
+                return
+            }
+            _state.update { it.copy(loadingMore = true) }
+            try {
+                val next = loadPage(pageSize, effectiveLoaded)
+                if (next.isEmpty()) {
+                    _state.update { it.copy(loadingMore = false, loadMoreError = null, hasMore = false) }
+                } else {
+                    val updated = controller.appendPage(next)
+                    _state.update { cur ->
+                        val latestTotal = cur.latestTotalCount
+                        val loadedNow = updated.size + controller.bufferedCount
+                        val more = if (latestTotal != null) {
+                            loadedNow < latestTotal
+                        } else {
+                            next.size >= pageSize
+                        }
+                        cur.copy(
+                            items = updated,
+                            loadingMore = false,
+                            loadMoreError = null,
+                            hasMore = more,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _state.update { it.copy(loadingMore = false) }
+                throw ce
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingMore = false, loadMoreError = e) }
+            }
+        }
+    }
+
+    fun clearLoadMoreError() {
+        _state.update { it.copy(loadMoreError = null) }
+    }
+
+    suspend fun updateHoverAndScroll(hovered: Boolean, atTop: Boolean) {
+        loadMutex.withLock {
+            controller.onHoverChanged(hovered)
+            controller.onScrollTopChanged(atTop)
+        }
+    }
+
+    suspend fun hasPendingBuffer(): Boolean = loadMutex.withLock { controller.hasPendingBuffer() }
+
+    suspend fun flushPendingIfEligible() {
+        loadMutex.withLock {
+            if (!controller.hasPendingBuffer()) return
+            val flushed = controller.flushPending()
+            _state.update { s ->
+                val total = s.latestTotalCount
+                val more = if (total != null) {
+                    (flushed.size + controller.bufferedCount) < total
+                } else {
+                    s.hasMore
+                }
+                s.copy(items = flushed, hasMore = more)
+            }
+        }
     }
 }

@@ -537,7 +537,7 @@ object FileNameParser {
                     val y = m.groupValues[1].toIntOrNull()
                     if (y == null || y !in 1900..maxYear) {
                         null
-                    } else if (y == 1920 && isBare1920ResolutionWidth(siteCleanedStem, outsideText, m)) {
+                    } else if (y == 1920 && isBare1920ResolutionWidth(siteCleanedStem)) {
                         null
                     } else {
                         m to y
@@ -788,19 +788,13 @@ object FileNameParser {
     }
 
     /**
-     * Distinguishes unbracketed `1920` pixel-width suffixes (e.g. `ToS_2D_1920.mp4`, `C_sharp_1920.mp4`)
-     * from genuine 1920 release years (`电影 (1920).mkv` is already handled as `bracketYear`, and
-     * `Movie.1920.1080p.mkv` has dot separators plus a trailing release tag without resolution-width context).
+     * Distinguishes unbracketed `1920` pixel-width suffixes (e.g. `ToS_2D_1920.mp4`,
+     * `C_sharp_1920.mp4`, `Video_1920x1080.mp4`) from genuine 1920 release years such as
+     * `The.Cabinet.of.Dr.Caligari.1920.mkv`, `Movie.1920.mkv`, `电影.1920.mkv`,
+     * `Way Down East 1920.mkv`, `电影 (1920).mkv`, and `Movie.1920.1080p.mkv`.
      */
-    private fun isBare1920ResolutionWidth(
-        rawStem: String,
-        outsideText: String,
-        match: MatchResult,
-    ): Boolean {
-        val trailingOutside = outsideText.substring(match.range.last + 1).trim()
-        // Bare `1920` at the very end of the stem (no release tags after it) -> pixel width, not year 1920
-        if (trailingOutside.isEmpty()) return true
-        // Bare `1920` directly attached to `_` in the original stem (e.g. `ToS_2D_1920_h264`) -> pixel width
+    private fun isBare1920ResolutionWidth(rawStem: String): Boolean {
+        // Bare `1920` directly attached to `_` in the original stem (e.g. `ToS_2D_1920`, `C_sharp_1920`) -> pixel width
         if (UNDERSCORE_1920_RE.containsMatchIn(rawStem)) return true
         // Accompanying 2D/3D/SBS/OU/VR/fps resolution/projection context in the same filename
         if (RESOLUTION_CONTEXT_RE.containsMatchIn(rawStem)) return true

@@ -1,15 +1,29 @@
 package com.limelight.local.wall
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -18,14 +32,18 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.limelight.local.VideoPaletteOverrides
 import com.limelight.local.library.GeneratedPosterSpec
 import com.limelight.local.library.GuessKind
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibrarySeriesResolver
+import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibraryTitleCardRow
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.limelight.local.library.MatchSource
 import com.limelight.local.library.MatchState
 import com.limelight.local.library.TitleEntity
@@ -488,31 +506,307 @@ class LibraryP4ComposeTest {
     @Test
     fun modalSheet_dpadNavigation_movesFocusAndSelectsRow() {
         var chosen: String? = "unset"
+        var showSheet by mutableStateOf(false)
         val options = listOf(
             SourceFilterOption(LocalVideoSource.ID, "本机", WallIcons.Headset, count = 4, unavailable = false),
             SourceFilterOption(WebDavSource.ID, "Google Drive", WallIcons.Cloud, count = 18, unavailable = false),
         )
+        val bgCards = (1..12).map { i ->
+            LibraryTitleCardRow("tmdb:movie:$i", TitleKind.MOVIE.name, "背景影片 $i", 2024, 8.0f, 100, null, i.toLong())
+        }
+        val triggerFocus = FocusRequester()
 
         composeRule.setContent {
             DesignCanvas {
-                LibrarySourceFilterSheet(
-                    options = options,
-                    selectedSourceId = null,
-                    isOtherTab = false,
-                    totalAllCount = 22,
-                    onSelect = { chosen = it },
-                    onDismiss = {},
+                LibraryModalFocusHost(
+                    hasOpenSheet = showSheet,
+                    modifier = Modifier.fillMaxSize(),
+                    content = {
+                        Column(Modifier.fillMaxSize()) {
+                            WallButton(
+                                text = "打开源筛选",
+                                onClick = { showSheet = true },
+                                modifier = Modifier.focusRequester(triggerFocus),
+                                small = true,
+                            )
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(6),
+                                modifier = Modifier.fillMaxSize().focusRestorer(),
+                            ) {
+                                items(bgCards, key = { it.titleKey }) { row ->
+                                    LibraryPosterCard(
+                                        title = row.title,
+                                        year = row.year,
+                                        titleKey = row.titleKey,
+                                        posterUrl = null,
+                                        tmdbClient = null,
+                                        onClick = {},
+                                        width = 172.dp,
+                                        height = 258.dp,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    modal = {
+                        LibrarySourceFilterSheet(
+                            options = options,
+                            selectedSourceId = null,
+                            isOtherTab = false,
+                            totalAllCount = 22,
+                            onSelect = {
+                                chosen = it
+                                showSheet = false
+                            },
+                            onDismiss = { showSheet = false },
+                        )
+                    },
                 )
             }
         }
 
-        // Initial focus lands inside the sheet on row 0 ("全部播放源"); D-pad Down -> "本机", Enter -> selects "local"
+        // 1. Focus starts on background trigger button before opening modal
+        composeRule.runOnIdle { triggerFocus.requestFocus() }
+        composeRule.onNodeWithText("打开源筛选").assertIsFocused()
+
+        // 2. Open modal -> after first-frame layout, initial focus lands inside modal on row 0 ("全部播放源")
+        composeRule.onNodeWithText("打开源筛选").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("全部播放源").assertIsFocused()
+        composeRule.onNodeWithContentDescription("背景影片 1").assertIsNotFocused()
+
+        // 3. Repeated D-pad Up / Left / Right MUST stay trapped inside the sheet (never leaks into background grid)
+        composeRule.onRoot().performKeyInput {
+            pressKey(Key.DirectionUp)
+            pressKey(Key.DirectionLeft)
+            pressKey(Key.DirectionRight)
+            pressKey(Key.DirectionUp)
+        }
+        composeRule.waitForIdle()
+        for (i in 1..6) {
+            composeRule.onNodeWithContentDescription("背景影片 $i").assertIsNotFocused()
+        }
+
+        // 4. D-pad Down -> "本机", Enter -> selects "local" and closes modal
+        composeRule.onNodeWithText("全部播放源").requestFocus()
         composeRule.waitForIdle()
         composeRule.onRoot().performKeyInput {
             pressKey(Key.DirectionDown)
             pressKey(Key.Enter)
         }
+        composeRule.waitForIdle()
         assertEquals(LocalVideoSource.ID, chosen)
+        assertFalse(showSheet)
+
+        // 5. After closing modal, focus MUST return to the element that had focus before opening
+        composeRule.onNodeWithText("打开源筛选").assertIsFocused()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun modalSheet_openedFromBackgroundLazyGridCard_trapsDownOverflowAndRestoresGridCardFocus() {
+        var showSheet by mutableStateOf(false)
+        val bgCards = (1..12).map { i ->
+            LibraryTitleCardRow("tmdb:movie:$i", TitleKind.MOVIE.name, "网格影片 $i", 2024, 8.0f, 100, null, i.toLong())
+        }
+        val card2Focus = FocusRequester()
+        val options = listOf(
+            SourceFilterOption(LocalVideoSource.ID, "本机", WallIcons.Headset, count = 4, unavailable = false),
+        )
+
+        composeRule.setContent {
+            DesignCanvas {
+                LibraryModalFocusHost(
+                    hasOpenSheet = showSheet,
+                    modifier = Modifier.fillMaxSize(),
+                    content = {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(6),
+                            modifier = Modifier.fillMaxSize().focusRestorer(),
+                        ) {
+                            items(bgCards, key = { it.titleKey }) { row ->
+                                LibraryPosterCard(
+                                    title = row.title,
+                                    year = row.year,
+                                    titleKey = row.titleKey,
+                                    posterUrl = null,
+                                    tmdbClient = null,
+                                    onClick = { showSheet = true },
+                                    modifier = if (row.titleKey == "tmdb:movie:2") {
+                                        Modifier.focusRequester(card2Focus)
+                                    } else {
+                                        Modifier
+                                    },
+                                    width = 172.dp,
+                                    height = 258.dp,
+                                )
+                            }
+                        }
+                    },
+                    modal = {
+                        LibrarySourceFilterSheet(
+                            options = options,
+                            selectedSourceId = null,
+                            isOtherTab = false,
+                            totalAllCount = 4,
+                            onSelect = { showSheet = false },
+                            onDismiss = { showSheet = false },
+                        )
+                    },
+                )
+            }
+        }
+
+        // Start focus directly on Card #2 inside the background LazyVerticalGrid
+        composeRule.runOnIdle { card2Focus.requestFocus() }
+        composeRule.onNodeWithContentDescription("网格影片 2").assertIsFocused()
+
+        // Open sheet from Card #2 -> focus moves into sheet row 0
+        composeRule.onNodeWithContentDescription("网格影片 2").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("全部播放源").assertIsFocused()
+        composeRule.onNodeWithContentDescription("网格影片 2").assertIsNotFocused()
+
+        // Press D-pad Down past the last sheet row -> MUST remain trapped inside sheet, never enter grid
+        composeRule.onRoot().performKeyInput {
+            repeat(6) { pressKey(Key.DirectionDown) }
+            repeat(4) { pressKey(Key.DirectionRight) }
+            repeat(4) { pressKey(Key.DirectionLeft) }
+        }
+        composeRule.waitForIdle()
+        for (i in 1..6) {
+            composeRule.onNodeWithContentDescription("网格影片 $i").assertIsNotFocused()
+        }
+
+        // Dismiss sheet -> focus MUST return to Card #2 inside the LazyVerticalGrid
+        showSheet = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("网格影片 2").assertIsFocused()
+    }
+
+    @Test
+    fun paginatedTitlesTabCore_liveWriteDoesNotBreakLoadMore_andHoverDisposalUnfreezesFlush() {
+        val backing = MutableList(150) { i ->
+            LibraryTitleCardRow(
+                titleKey = "tmdb:movie:${i + 1}",
+                kind = TitleKind.MOVIE.name,
+                title = "片库电影 ${i + 1}",
+                year = 2024,
+                rating = 8.0f,
+                voteCount = 100,
+                posterUrl = null,
+                lastAddedAt = (150 - i).toLong(),
+            )
+        }
+        val countFlow = MutableStateFlow(0)
+        val gridState = LazyGridState()
+        var nowMs = 0L
+
+        composeRule.setContent {
+            DesignCanvas {
+                PaginatedTitlesTabCore(
+                    kind = TitleKind.MOVIE,
+                    sourceFilterId = null,
+                    sortOrder = LibrarySortOrder.RECENT_ADDED,
+                    scanning = false,
+                    tmdbClient = null,
+                    gridState = gridState,
+                    countFlow = countFlow,
+                    loadPage = { limit, offset ->
+                        val end = minOf(backing.size, offset + limit)
+                        if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+                    },
+                    onOpenTitle = {},
+                    onClearFilter = {},
+                    onAddSource = {},
+                    throttleMs = 50L,
+                    rayLeaveCommitDelayMs = 50L,
+                    clockMs = { nowMs },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("片库电影 1").assertIsDisplayed()
+
+        // Trigger a live write after countFlow started at 0
+        countFlow.value = 150
+        composeRule.waitForIdle()
+        backing.add(
+            0,
+            LibraryTitleCardRow("tmdb:movie:901", TitleKind.MOVIE.name, "刚入库新片", 2026, 9.0f, 88, null, 999L),
+        )
+        nowMs = 200L
+        countFlow.value = 151
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("刚入库新片").assertIsDisplayed()
+
+        // Scroll near the end of page 1 (item 115) -> must still load page 2 (items 121..150) instead of freezing hasMore=false!
+        composeRule.runOnIdle {
+            gridState.requestScrollToItem(115)
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            gridState.requestScrollToItem(145)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("片库电影 150").assertIsDisplayed()
+    }
+
+    @Test
+    fun libraryPosterCard_disposingWhileHoveredClearsHoverCallback() {
+        var showCard by mutableStateOf(true)
+        var lastHoverState: Boolean? = null
+        val cardFocus = FocusRequester()
+
+        composeRule.setContent {
+            DesignCanvas {
+                if (showCard) {
+                    LibraryPosterCard(
+                        title = "悬停销毁测试",
+                        year = 2025,
+                        titleKey = "tmdb:movie:hover-dispose",
+                        posterUrl = null,
+                        tmdbClient = null,
+                        onClick = {},
+                        modifier = Modifier.focusRequester(cardFocus),
+                        onHoverChanged = { lastHoverState = it },
+                    )
+                }
+            }
+        }
+
+        // Focus card (rememberRayHover treats focus as active hover)
+        composeRule.runOnIdle { cardFocus.requestFocus() }
+        composeRule.waitForIdle()
+        assertEquals(true, lastHoverState)
+
+        // Remove card while hovered -> DisposableEffect MUST report false so hoveredKeys never freezes the grid
+        showCard = false
+        composeRule.waitForIdle()
+        assertEquals(false, lastHoverState)
+    }
+
+    @Test
+    fun movieVersionsSheet_withoutProgress_rendersSinglePercentFooter() {
+        val local1080 = movieFile(LocalVideoSource.ID, "v:1", height = 1080, confidence = 0.95f)
+        val webdav4k = movieFile(WebDavSource.ID, "/Movies/Dune.4K.mkv", height = 2160, confidence = 0.95f)
+        composeRule.setContent {
+            DesignCanvas {
+                MovieVersionsSheet(
+                    movieTitle = "沙丘",
+                    versions = listOf(webdav4k, local1080),
+                    currentFile = webdav4k,
+                    progressByFile = emptyMap(),
+                    unavailableSourceIds = emptySet(),
+                    sourceNameFor = { if (it == LocalVideoSource.ID) "本机" else "Google Drive" },
+                    onSelect = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        composeRule.onNodeWithText("两个版本时长相差不到 2% 时，换过去会从同一时间点接着看。").assertIsDisplayed()
     }
 
     @Test

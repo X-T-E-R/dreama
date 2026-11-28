@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -178,7 +179,13 @@ fun LibraryDetailScreen(model: WallModel, nav: WallNav, page: Page.LibraryTitle)
         Box(
             Modifier
                 .offset(64.dp, 32.dp)
-                .focusProperties { canFocus = !modalSheetOpen },
+                .focusProperties {
+                    canFocus = !modalSheetOpen
+                    if (modalSheetOpen) {
+                        onEnter = { cancelFocusChange() }
+                    }
+                }
+                .focusGroup(),
         ) {
             RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
         }
@@ -308,8 +315,11 @@ private fun LibraryMovieDetailHost(
         )
     }
 
-    Box(Modifier.fillMaxSize().focusProperties { canFocus = !hasOpenSheet }) {
-        LibraryMovieDetailBody(
+    LibraryModalFocusHost(
+        hasOpenSheet = hasOpenSheet,
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            LibraryMovieDetailBody(
             title = title,
             files = sortedVersions,
             selectedFile = selectedFile,
@@ -354,84 +364,86 @@ private fun LibraryMovieDetailHost(
                 launchFile(alt, switchPos)
             },
         )
-    }
-
-    if (showVersionsSheet) {
-        MovieVersionsSheet(
-            movieTitle = title.title,
-            versions = sortedVersions,
-            currentFile = selectedFile,
-            progressByFile = progressByFile,
-            unavailableSourceIds = unavailableSourceIds,
-            sourceNameFor = sourceNameFor,
-            onSelect = { chosen ->
-                val chosenProg = progressByFile[chosen.sourceId to chosen.itemId]
-                val switchPos = LibraryVersionSelector.computeSwitchResumePositionMs(
-                    fromFile = selectedFile,
-                    fromProgress = selectedProgress,
-                    toFile = chosen,
-                    toProgress = chosenProg,
+        },
+        modal = {
+            if (showVersionsSheet) {
+                MovieVersionsSheet(
+                    movieTitle = title.title,
+                    versions = sortedVersions,
+                    currentFile = selectedFile,
+                    progressByFile = progressByFile,
+                    unavailableSourceIds = unavailableSourceIds,
+                    sourceNameFor = sourceNameFor,
+                    onSelect = { chosen ->
+                        val chosenProg = progressByFile[chosen.sourceId to chosen.itemId]
+                        val switchPos = LibraryVersionSelector.computeSwitchResumePositionMs(
+                            fromFile = selectedFile,
+                            fromProgress = selectedProgress,
+                            toFile = chosen,
+                            toProgress = chosenProg,
+                        )
+                        carriedResume = if (switchPos > 0L && switchPos != (chosenProg?.positionMs ?: 0L)) {
+                            (chosen.sourceId to chosen.itemId) to switchPos
+                        } else {
+                            null
+                        }
+                        playError = null
+                        showVersionsSheet = false
+                        scope.launch {
+                            model.setPreferredMovieFile(title.titleKey, chosen.sourceId, chosen.itemId)
+                        }
+                    },
+                    onDismiss = { showVersionsSheet = false },
                 )
-                carriedResume = if (switchPos > 0L && switchPos != (chosenProg?.positionMs ?: 0L)) {
-                    (chosen.sourceId to chosen.itemId) to switchPos
-                } else {
-                    null
-                }
-                playError = null
-                showVersionsSheet = false
-                scope.launch {
-                    model.setPreferredMovieFile(title.titleKey, chosen.sourceId, chosen.itemId)
-                }
-            },
-            onDismiss = { showVersionsSheet = false },
-        )
-    }
+            }
 
-    if (show3dSheet) {
-        PerVideo3dSheet(
-            movieTitle = title.title,
-            overrides = videoOverrides,
-            globalDefaultStrength = globalDefaultStrength,
-            onSave = { updated ->
-                videoOverrides = updated
-                scope.launch(Dispatchers.IO) {
-                    PaletteStore.saveVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey, updated)
-                }
-            },
-            onDismiss = { show3dSheet = false },
-        )
-    }
+            if (show3dSheet) {
+                PerVideo3dSheet(
+                    movieTitle = title.title,
+                    overrides = videoOverrides,
+                    globalDefaultStrength = globalDefaultStrength,
+                    onSave = { updated ->
+                        videoOverrides = updated
+                        scope.launch(Dispatchers.IO) {
+                            PaletteStore.saveVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey, updated)
+                        }
+                    },
+                    onDismiss = { show3dSheet = false },
+                )
+            }
 
-    if (showMoreSheet) {
-        val isWatched = LibraryWatchState.isWatched(selectedProgress)
-        val canDismissUpNext = effectiveResumeMs > 0L
-        TitleMoreSheet(
-            isWatched = isWatched,
-            canDismissUpNext = canDismissUpNext,
-            onToggleWatched = { markWatched ->
-                showMoreSheet = false
-                carriedResume = null
-                scope.launch {
-                    if (markWatched) {
-                        model.markLibraryFileWatched(selectedFile, title.title, title.runtimeMin)
-                        actionNotice = context.getString(R.string.detail_played_marked)
-                    } else {
-                        model.markLibraryFileUnwatched(selectedFile.sourceId, selectedFile.itemId)
-                        actionNotice = context.getString(R.string.detail_played_unmarked)
-                    }
-                }
-            },
-            onDismissUpNext = {
-                showMoreSheet = false
-                carriedResume = null
-                scope.launch {
-                    model.dismissTitleFromUpNext(title.titleKey)
-                    actionNotice = context.getString(R.string.lib_detail_removed_upnext)
-                }
-            },
-            onDismiss = { showMoreSheet = false },
-        )
-    }
+            if (showMoreSheet) {
+                val isWatched = LibraryWatchState.isWatched(selectedProgress)
+                val canDismissUpNext = effectiveResumeMs > 0L
+                TitleMoreSheet(
+                    isWatched = isWatched,
+                    canDismissUpNext = canDismissUpNext,
+                    onToggleWatched = { markWatched ->
+                        showMoreSheet = false
+                        carriedResume = null
+                        scope.launch {
+                            if (markWatched) {
+                                model.markLibraryFileWatched(selectedFile, title.title, title.runtimeMin)
+                                actionNotice = context.getString(R.string.detail_played_marked)
+                            } else {
+                                model.markLibraryFileUnwatched(selectedFile.sourceId, selectedFile.itemId)
+                                actionNotice = context.getString(R.string.detail_played_unmarked)
+                            }
+                        }
+                    },
+                    onDismissUpNext = {
+                        showMoreSheet = false
+                        carriedResume = null
+                        scope.launch {
+                            model.dismissTitleFromUpNext(title.titleKey)
+                            actionNotice = context.getString(R.string.lib_detail_removed_upnext)
+                        }
+                    },
+                    onDismiss = { showMoreSheet = false },
+                )
+            }
+        },
+    )
 }
 
 @Composable
@@ -821,8 +833,11 @@ private fun LibrarySeriesDetailHost(
         )
     }
 
-    Box(Modifier.fillMaxSize().focusProperties { canFocus = !hasOpenSheet }) {
-        LibrarySeriesDetailBody(
+    LibraryModalFocusHost(
+        hasOpenSheet = hasOpenSheet,
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            LibrarySeriesDetailBody(
             title = title,
             files = bundle.files,
             resolved = resolved,
@@ -891,55 +906,57 @@ private fun LibrarySeriesDetailHost(
                 )
             },
         )
-    }
+        },
+        modal = {
+            if (showSourceSheet) {
+                SeriesSourceSheet(
+                    sources = resolved.availableSources,
+                    preferredSourceId = resolved.effectivePreferredSourceId,
+                    sourceNameFor = sourceNameFor,
+                    onSelect = { sourceId ->
+                        showSourceSheet = false
+                        playError = null
+                        scope.launch {
+                            model.setPreferredSeriesSource(title.titleKey, sourceId)
+                        }
+                    },
+                    onDismiss = { showSourceSheet = false },
+                )
+            }
 
-    if (showSourceSheet) {
-        SeriesSourceSheet(
-            sources = resolved.availableSources,
-            preferredSourceId = resolved.effectivePreferredSourceId,
-            sourceNameFor = sourceNameFor,
-            onSelect = { sourceId ->
-                showSourceSheet = false
-                playError = null
-                scope.launch {
-                    model.setPreferredSeriesSource(title.titleKey, sourceId)
-                }
-            },
-            onDismiss = { showSourceSheet = false },
-        )
-    }
-
-    if (showMoreSheet) {
-        val targetEp = resolved.primaryTarget?.episode
-        val isWatched = targetEp?.isWatched == true
-        val canDismissUpNext = resolved.primaryTarget?.action == SeriesTargetAction.RESUME ||
-            bundle.progressList.any { LibraryWatchState.isResumable(it) || LibraryWatchState.isWatched(it) }
-        TitleMoreSheet(
-            isWatched = isWatched,
-            canDismissUpNext = canDismissUpNext,
-            onToggleWatched = { markWatched ->
-                showMoreSheet = false
-                val ep = targetEp ?: return@TitleMoreSheet
-                scope.launch {
-                    if (markWatched) {
-                        model.markLibraryFileWatched(ep.file, episodeDisplayTitle(ep), ep.meta?.runtimeMin, parentId = null)
-                        actionNotice = context.getString(R.string.detail_played_marked)
-                    } else {
-                        model.markLibraryFileUnwatched(ep.file.sourceId, ep.file.itemId)
-                        actionNotice = context.getString(R.string.detail_played_unmarked)
-                    }
-                }
-            },
-            onDismissUpNext = {
-                showMoreSheet = false
-                scope.launch {
-                    model.dismissTitleFromUpNext(title.titleKey)
-                    actionNotice = context.getString(R.string.lib_detail_removed_upnext)
-                }
-            },
-            onDismiss = { showMoreSheet = false },
-        )
-    }
+            if (showMoreSheet) {
+                val targetEp = resolved.primaryTarget?.episode
+                val isWatched = targetEp?.isWatched == true
+                val canDismissUpNext = resolved.primaryTarget?.action == SeriesTargetAction.RESUME ||
+                    bundle.progressList.any { LibraryWatchState.isResumable(it) || LibraryWatchState.isWatched(it) }
+                TitleMoreSheet(
+                    isWatched = isWatched,
+                    canDismissUpNext = canDismissUpNext,
+                    onToggleWatched = { markWatched ->
+                        showMoreSheet = false
+                        val ep = targetEp ?: return@TitleMoreSheet
+                        scope.launch {
+                            if (markWatched) {
+                                model.markLibraryFileWatched(ep.file, episodeDisplayTitle(ep), ep.meta?.runtimeMin, parentId = null)
+                                actionNotice = context.getString(R.string.detail_played_marked)
+                            } else {
+                                model.markLibraryFileUnwatched(ep.file.sourceId, ep.file.itemId)
+                                actionNotice = context.getString(R.string.detail_played_unmarked)
+                            }
+                        }
+                    },
+                    onDismissUpNext = {
+                        showMoreSheet = false
+                        scope.launch {
+                            model.dismissTitleFromUpNext(title.titleKey)
+                            actionNotice = context.getString(R.string.lib_detail_removed_upnext)
+                        }
+                    },
+                    onDismiss = { showMoreSheet = false },
+                )
+            }
+        },
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)

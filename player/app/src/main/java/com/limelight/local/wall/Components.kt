@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
@@ -50,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -907,7 +909,11 @@ fun LibraryPosterCard(
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
     if (onHoverChanged != null) {
-        LaunchedEffect(hovered) { onHoverChanged(hovered) }
+        val currentOnHoverChanged by rememberUpdatedState(onHoverChanged)
+        LaunchedEffect(hovered) { currentOnHoverChanged(hovered) }
+        DisposableEffect(titleKey) {
+            onDispose { currentOnHoverChanged(false) }
+        }
     }
     val scale = hoverScale(hovered, 1.06f, 140)
     MetaArtBox(

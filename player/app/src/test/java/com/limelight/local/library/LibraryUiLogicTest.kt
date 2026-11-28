@@ -2,6 +2,7 @@ package com.limelight.local.library
 
 import android.app.Application
 import androidx.room.Room
+import com.limelight.R
 import com.limelight.local.WebDav
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.SourceUnavailableException
@@ -9,8 +10,17 @@ import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.wall.resolveLibraryPlaybackInfo
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -737,6 +747,221 @@ class LibraryUiLogicTest {
         assertFalse(controller.hasPendingBuffer())
         assertEquals("tmdb:movie:${total + 10}", afterFlush[0].titleKey)
         assertEquals(targetExistingKey, afterFlush[15].titleKey)
+    }
+
+    @Test
+    fun rayBufferedController_scrolledDownNotHovered_buffersHeadPrependsUntilBackAtTop() {
+        val controller = RayBufferedGridController<LibraryTitleCardRow> { it.titleKey }
+        val initial = (1..30).map { i ->
+            LibraryTitleCardRow("tmdb:movie:$i", TitleKind.MOVIE.name, "Film $i", 2020, 8.0f, 100, null, i.toLong())
+        }
+        controller.reset(initial)
+
+        // User is NOT hovering, but scrolled away from the top -> already-seen cards MUST NOT jump
+        controller.onHoverChanged(false)
+        controller.onScrollTopChanged(false)
+        val newHead = listOf(
+            LibraryTitleCardRow("tmdb:movie:999", TitleKind.MOVIE.name, "Brand New", 2026, 9.0f, 50, null, 999L),
+        )
+        val updatedExisting = listOf(
+            initial[10].copy(posterUrl = "/updated.jpg"),
+        )
+        val whileScrolled = controller.applyLiveRefresh(newHead, updatedExisting)
+        assertEquals(30, whileScrolled.size)
+        assertEquals("tmdb:movie:1", whileScrolled[0].titleKey)
+        assertEquals("/updated.jpg", whileScrolled[10].posterUrl)
+        assertTrue(controller.hasPendingBuffer())
+        assertEquals(1, controller.bufferedCount)
+
+        // Still scrolled down -> flushPending is a no-op
+        assertEquals(30, controller.flushPending().size)
+
+        // User scrolls back to top -> buffered card prepends cleanly at index 0
+        controller.onScrollTopChanged(true)
+        val afterTop = controller.flushPending()
+        assertFalse(controller.hasPendingBuffer())
+        assertEquals(31, afterTop.size)
+        assertEquals("tmdb:movie:999", afterTop[0].titleKey)
+        assertEquals("tmdb:movie:1", afterTop[1].titleKey)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paginatedFeed_liveWriteAfterInitialZeroCount_keepsHasMoreTrueAndLoadsNextPages() = runTest {
+        val backing = MutableList(250) { i ->
+            LibraryTitleCardRow("tmdb:movie:${i + 1}", TitleKind.MOVIE.name, "Film ${i + 1}", 2024, 8.0f, 100, null, (250 - i).toLong())
+        }
+        val countFlow = MutableStateFlow(0)
+        val feed = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                val end = minOf(backing.size, offset + limit)
+                if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+
+        val job = launch { feed.run(countFlow) }
+        runCurrent()
+        assertTrue(feed.state.value.loadedOnce)
+        assertEquals(120, feed.state.value.items.size)
+
+        // Emit real count then simulate live scan write while feed already started with frame-0 count=0
+        countFlow.value = 250
+        runCurrent()
+        backing.add(
+            0,
+            LibraryTitleCardRow("tmdb:movie:999", TitleKind.MOVIE.name, "New Live", 2026, 9.0f, 200, null, 999L),
+        )
+        countFlow.value = 251
+        advanceTimeBy(1_050L)
+        runCurrent()
+
+        // Must NOT freeze hasMore=false after live refresh!
+        assertTrue("hasMore must remain true when loaded (${feed.state.value.items.size}) < 251", feed.state.value.hasMore)
+        assertEquals(121, feed.state.value.items.size)
+        assertEquals("tmdb:movie:999", feed.state.value.items[0].titleKey)
+
+        // Load page 2 & page 3 cleanly
+        feed.loadMore()
+        assertEquals(241, feed.state.value.items.size)
+        assertTrue(feed.state.value.hasMore)
+
+        feed.loadMore()
+        assertEquals(251, feed.state.value.items.size)
+        assertFalse(feed.state.value.hasMore)
+
+        job.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paginatedFeed_continuousWrites_trueThrottleRefreshesPeriodicallyWithoutStarvation() = runTest {
+        val backing = mutableListOf(
+            LibraryTitleCardRow("tmdb:movie:0", TitleKind.MOVIE.name, "Seed", 2024, 8.0f, 100, null, 1L),
+        )
+        val countFlow = MutableStateFlow(1)
+        val refreshTimestamps = mutableListOf<Long>()
+        val loadCalls = AtomicInteger(0)
+
+        val feed = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                val callIdx = loadCalls.incrementAndGet()
+                if (callIdx > 1) refreshTimestamps += testScheduler.currentTime
+                val end = minOf(backing.size, offset + limit)
+                if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+
+        val job = launch { feed.run(countFlow) }
+        runCurrent()
+        assertEquals(1, feed.state.value.items.size)
+
+        // Continuous writes every 100ms for 2.6 seconds (debounce would starve to 0 refreshes!)
+        for (i in 1..26) {
+            advanceTimeBy(100L)
+            backing.add(
+                0,
+                LibraryTitleCardRow("tmdb:movie:$i", TitleKind.MOVIE.name, "Burst $i", 2026, 8.0f, 10, null, 100L + i),
+            )
+            countFlow.value = backing.size
+            runCurrent()
+        }
+        // Let any trailing throttled tick flush
+        advanceTimeBy(1_050L)
+        runCurrent()
+
+        assertTrue(
+            "True throttle must execute >= 2 refreshes during a 2.6s write burst (got ${refreshTimestamps.size}: $refreshTimestamps)",
+            refreshTimestamps.size >= 2,
+        )
+        for (idx in 1 until refreshTimestamps.size) {
+            val gap = refreshTimestamps[idx] - refreshTimestamps[idx - 1]
+            assertTrue("Consecutive live refreshes must stay >= 1000ms apart (gap=$gap)", gap >= 1_000L)
+        }
+        assertEquals(backing.size, feed.state.value.items.size)
+
+        job.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paginatedFeed_initialLoadNotCancelledByCountEmissions_andFailureIsRetryable() = runTest {
+        val countFlow = MutableStateFlow(0)
+        var failInitial = true
+        val feed = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { _, _ ->
+                // Slow initial load while Room emits count updates mid-flight
+                delay(300L)
+                if (failInitial) throw IOException("simulated read failure")
+                listOf(LibraryTitleCardRow("tmdb:movie:1", TitleKind.MOVIE.name, "Recovered", 2025, 8.2f, 50, null, 10L))
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+
+        // Attempt 1: initial load fails despite mid-flight count bursts -> loadedOnce MUST become true with loadError
+        val job1 = launch { feed.run(countFlow) }
+        runCurrent()
+        for (c in 1..5) {
+            advanceTimeBy(40L)
+            countFlow.value = c
+            runCurrent()
+        }
+        advanceTimeBy(200L)
+        runCurrent()
+        assertTrue("Initial load must not be cancelled into permanent skeleton", feed.state.value.loadedOnce)
+        assertNotNull("Failed initial load must expose retryable loadError", feed.state.value.loadError)
+        job1.cancel()
+
+        // Attempt 2: retry succeeds even while countFlow emits during the 300ms initial load
+        failInitial = false
+        val feedRetry = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { _, _ ->
+                delay(300L)
+                listOf(LibraryTitleCardRow("tmdb:movie:1", TitleKind.MOVIE.name, "Recovered", 2025, 8.2f, 50, null, 10L))
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+        val job2 = launch { feedRetry.run(countFlow) }
+        runCurrent()
+        countFlow.value = 6
+        advanceTimeBy(100L)
+        countFlow.value = 7
+        advanceTimeBy(250L)
+        runCurrent()
+        assertTrue(feedRetry.state.value.loadedOnce)
+        assertNull(feedRetry.state.value.loadError)
+        assertEquals(1, feedRetry.state.value.items.size)
+        assertEquals("Recovered", feedRetry.state.value.items[0].title)
+        job2.cancel()
+    }
+
+    @Test
+    fun versionCarryFooterStrings_singlePercentNoLiteralDoublePercent() {
+        val generic = app.getString(R.string.lib_detail_version_carry_footer_generic)
+        assertTrue("Generic footer must display single 2%: $generic", generic.contains("2%"))
+        assertFalse("Generic footer must not display literal 2%%: $generic", generic.contains("%%"))
+
+        val withTime = app.getString(R.string.lib_detail_version_carry_footer_at, "1:04:12")
+        assertTrue("Timed footer must display single 2%: $withTime", withTime.contains("2%"))
+        assertTrue("Timed footer must format timestamp: $withTime", withTime.contains("1:04:12"))
+        assertFalse("Timed footer must not display literal 2%%: $withTime", withTime.contains("%%"))
     }
 
     private fun sampleMovieFile(

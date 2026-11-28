@@ -1098,7 +1098,7 @@
     <string name="lib_detail_version_watched_done">已看完</string>
     <string name="lib_detail_version_unavailable">连不上</string>
     <string name="lib_detail_version_carry_footer_at">两个版本时长相差不到 2%% 时，换过去也从 %1$s 接着看。</string>
-    <string name="lib_detail_version_carry_footer_generic">两个版本时长相差不到 2%% 时，换过去会从同一时间点接着看。</string>
+    <string name="lib_detail_version_carry_footer_generic">两个版本时长相差不到 2% 时，换过去会从同一时间点接着看。</string>
 
     <string name="lib_detail_series_source_btn">来源 · %1$s</string>
     <string name="lib_detail_series_source_title">这部剧先用哪个播放源</string>
