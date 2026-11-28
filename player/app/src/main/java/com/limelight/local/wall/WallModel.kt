@@ -6,6 +6,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.limelight.LimeLog
 import com.limelight.local.WebDav
+import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.MediaStoreLocalLibraryDriver
+import com.limelight.local.library.WebDavLibraryDriver
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.ItemNotFoundException
@@ -235,9 +238,28 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         if (loaded != null) {
             discovered.value = null
             refresh(WebDavSource.ID)
+            LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(loaded))
         } else {
             pluginManager.cancelSource(WebDavSource.ID)
             shelves.remove(WebDavSource.ID)
+            viewModelScope.launch {
+                LibraryScanner.get(getApplication()).removeSource(WebDavSource.ID)
+            }
+        }
+    }
+
+    /**
+     * Triggers background incremental scans when the wall comes to foreground for sources whose
+     * last successful scan is older than 6 hours (no UI changes in P2).
+     */
+    fun triggerStaleLibraryScans() {
+        val app = getApplication<Application>()
+        val scanner = LibraryScanner.get(app)
+        if (LocalVideoSource.hasPermission(app)) {
+            scanner.scanIfStale(MediaStoreLocalLibraryDriver(app))
+        }
+        WebDav.load(app)?.let { server ->
+            scanner.scanIfStale(WebDavLibraryDriver(server))
         }
     }
 
@@ -375,6 +397,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         webdav.value = WebDavSource(server)
         discovered.value = null
         refresh(WebDavSource.ID)
+        LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(server))
     }
 
     fun savedWebDav(): WebDav.Server? = WebDav.load(getApplication())

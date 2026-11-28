@@ -8,6 +8,7 @@ import android.util.Xml;
 
 import org.xmlpull.v1.XmlPullParser;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.Inet4Address;
@@ -15,11 +16,15 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
 import javax.jmdns.JmDNS;
@@ -68,12 +73,20 @@ public final class WebDav {
         public final String name;
         public final boolean dir;
         public final long size;
+        public final long modifiedAt; // epoch millis, 0 when server omitted or date unparseable
+        public final String etag;     // nullable, trimmed raw getetag value
 
         Item(String href, String name, boolean dir, long size) {
+            this(href, name, dir, size, 0L, null);
+        }
+
+        public Item(String href, String name, boolean dir, long size, long modifiedAt, String etag) {
             this.href = href;
             this.name = name;
             this.dir = dir;
             this.size = size;
+            this.modifiedAt = modifiedAt;
+            this.etag = etag;
         }
 
         @Override
@@ -89,9 +102,27 @@ public final class WebDav {
             ".mp4", ".m4v", ".mkv", ".mov", ".webm", ".ts", ".m2ts", ".3gp", ".avi"
     };
 
-    static boolean isVideo(String name) {
+    private static final String[] IMAGE_EXT = {
+            ".jpg", ".jpeg", ".png", ".webp"
+    };
+
+    public static boolean isVideo(String name) {
         String n = name.toLowerCase(Locale.ROOT);
         for (String e : VIDEO_EXT) {
+            if (n.endsWith(e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isNfo(String name) {
+        return name.toLowerCase(Locale.ROOT).endsWith(".nfo");
+    }
+
+    public static boolean isSidecarImage(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        for (String e : IMAGE_EXT) {
             if (n.endsWith(e)) {
                 return true;
             }
@@ -104,10 +135,23 @@ public final class WebDav {
             .readTimeout(60, TimeUnit.SECONDS)
             .build();
 
+    private static final OkHttpClient LIBRARY_LIST_HTTP = new OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build();
+
+    private static final OkHttpClient LIBRARY_FILE_HTTP = new OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build();
+
     private static final String PROPFIND_BODY =
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
             + "<d:propfind xmlns:d=\"DAV:\"><d:prop>"
             + "<d:resourcetype/><d:getcontentlength/><d:displayname/>"
+            + "<d:getlastmodified/><d:getetag/>"
             + "</d:prop></d:propfind>";
 
     public static Server load(Context c) {
@@ -145,6 +189,148 @@ public final class WebDav {
 
     /** Files and folders directly under path (which starts with "/"). Network, not on main. */
     public static List<Item> list(Server s, String path) throws IOException {
+        return listInternal(s, path, false, HTTP);
+    }
+
+    /**
+     * Folder listing for library scanning: retains directories, videos, `.nfo` sidecars,
+     * and sidecar artwork images (`.jpg`/`.jpeg`/`.png`/`.webp`), with a 15 s call timeout.
+     * Does not affect [list], which continues returning only folders and videos for browsing.
+     */
+    public static List<Item> listForLibrary(Server s, String path) throws IOException {
+        return listInternal(s, path, true, LIBRARY_LIST_HTTP);
+    }
+
+    /**
+     * Per-scan cancellable HTTP session owned by WebDAV so callers outside `WebDav` never touch
+     * raw [OkHttpClient] instances directly (preserving the plugin HTTP boundary).
+     */
+    public static final class LibrarySession {
+        private final okhttp3.Dispatcher listDispatcher = new okhttp3.Dispatcher();
+        private final okhttp3.Dispatcher fileDispatcher = new okhttp3.Dispatcher();
+        private final OkHttpClient listClient;
+        private final OkHttpClient fileClient;
+
+        public LibrarySession(long folderTimeoutMs, long fileTimeoutMs) {
+            this(null, folderTimeoutMs, fileTimeoutMs);
+        }
+
+        public LibrarySession(OkHttpClient baseClient, long folderTimeoutMs, long fileTimeoutMs) {
+            long listConnect = Math.min(5_000L, folderTimeoutMs);
+            long fileConnect = Math.min(5_000L, fileTimeoutMs);
+            this.listClient = (baseClient != null ? baseClient.newBuilder() : new OkHttpClient.Builder())
+                    .dispatcher(listDispatcher)
+                    .connectTimeout(listConnect, TimeUnit.MILLISECONDS)
+                    .readTimeout(folderTimeoutMs, TimeUnit.MILLISECONDS)
+                    .callTimeout(folderTimeoutMs, TimeUnit.MILLISECONDS)
+                    .build();
+            this.fileClient = (baseClient != null ? baseClient.newBuilder() : new OkHttpClient.Builder())
+                    .dispatcher(fileDispatcher)
+                    .connectTimeout(fileConnect, TimeUnit.MILLISECONDS)
+                    .readTimeout(fileTimeoutMs, TimeUnit.MILLISECONDS)
+                    .callTimeout(fileTimeoutMs, TimeUnit.MILLISECONDS)
+                    .build();
+        }
+
+        public List<Item> listForLibrary(Server s, String path) throws IOException {
+            return WebDav.listForLibrary(s, path, listClient);
+        }
+
+        public byte[] readBytes(Server s, String href, int maxBytes) throws IOException {
+            return WebDav.readBytes(s, href, maxBytes, fileClient);
+        }
+
+        public void cancelAll() {
+            try {
+                listDispatcher.cancelAll();
+            } catch (Throwable ignored) {
+            }
+            try {
+                fileDispatcher.cancelAll();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Variant of [listForLibrary] allowing callers/tests to inject an [OkHttpClient]. */
+    public static List<Item> listForLibrary(Server s, String path, OkHttpClient client) throws IOException {
+        return listInternal(s, path, true, client != null ? client : LIBRARY_LIST_HTTP);
+    }
+
+    /**
+     * Fetches up to [maxBytes] bytes of a sidecar file (e.g. `.nfo`) via HTTP GET with
+     * `Range: bytes=0-<maxBytes-1>`. Returns `null` if the server returns 404/non-2xx or
+     * if the response body exceeds [maxBytes].
+     */
+    public static byte[] readBytes(Server s, String href, int maxBytes) throws IOException {
+        return readBytes(s, href, maxBytes, LIBRARY_FILE_HTTP);
+    }
+
+    /** Variant of [readBytes] allowing callers/tests to inject an [OkHttpClient]. */
+    public static byte[] readBytes(Server s, String href, int maxBytes, OkHttpClient client) throws IOException {
+        if (maxBytes <= 0 || href == null || href.isEmpty()) {
+            return null;
+        }
+        OkHttpClient http = client != null ? client : LIBRARY_FILE_HTTP;
+        String rangeHeader = "bytes=0-" + (maxBytes - 1);
+        Request req = new Request.Builder()
+                .url(s.base + href)
+                .header("Authorization", s.auth())
+                .header("Range", rangeHeader)
+                .get()
+                .build();
+        try (Response r = http.newCall(req).execute()) {
+            int code = r.code();
+            if (code == 404 || code == 416) {
+                return null;
+            }
+            if (code == 401) {
+                throw new WebDavException(WebDavException.Reason.UNAUTHORIZED, 401, "HTTP 401", null);
+            }
+            if (code != 200 && code != 206) {
+                throw new WebDavException(WebDavException.Reason.HTTP_ERROR, code, "HTTP " + code, null);
+            }
+            if (r.body() == null) {
+                return null;
+            }
+            // If server honors Range (206) for an oversized file (> maxBytes), Content-Range
+            // reports the total length (e.g. `bytes 0-1048575/5242880`); skip immediately.
+            String contentRange = r.header("Content-Range");
+            if (contentRange != null) {
+                int slash = contentRange.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < contentRange.length()) {
+                    try {
+                        long totalLen = Long.parseLong(contentRange.substring(slash + 1).trim());
+                        if (totalLen > maxBytes) {
+                            return null;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            // Enforce strict cap even if server ignores Range and streams > maxBytes on 200 OK
+            InputStream in = r.body().byteStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 8192));
+            byte[] buf = new byte[8192];
+            int total = 0;
+            while (true) {
+                int toRead = Math.min(buf.length, (maxBytes + 1) - total);
+                int n = in.read(buf, 0, toRead);
+                if (n < 0) {
+                    break;
+                }
+                total += n;
+                if (total > maxBytes) {
+                    return null;
+                }
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static List<Item> listInternal(Server s, String path, boolean includeSidecars, OkHttpClient client)
+            throws IOException {
         Request req = new Request.Builder()
                 .url(s.base + path)
                 .header("Authorization", s.auth())
@@ -152,14 +338,17 @@ public final class WebDav {
                 .method("PROPFIND", RequestBody.create(PROPFIND_BODY,
                         MediaType.get("application/xml; charset=utf-8")))
                 .build();
-        try (Response r = HTTP.newCall(req).execute()) {
+        try (Response r = client.newCall(req).execute()) {
             if (r.code() == 401) {
                 throw new WebDavException(WebDavException.Reason.UNAUTHORIZED, 401, "HTTP 401", null);
             }
             if (r.code() != 207) {
                 throw new WebDavException(WebDavException.Reason.HTTP_ERROR, r.code(), "HTTP " + r.code(), null);
             }
-            List<Item> items = parse(r.body().byteStream(), path);
+            if (r.body() == null) {
+                return Collections.emptyList();
+            }
+            List<Item> items = parse(r.body().byteStream(), path, includeSidecars);
             Collections.sort(items);
             return items;
         } catch (org.xmlpull.v1.XmlPullParserException e) {
@@ -167,38 +356,60 @@ public final class WebDav {
         }
     }
 
-    private static List<Item> parse(InputStream in, String self)
+    private static List<Item> parse(InputStream in, String self, boolean includeSidecars)
             throws org.xmlpull.v1.XmlPullParserException, IOException {
         XmlPullParser x = Xml.newPullParser();
         x.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);
         x.setInput(in, "UTF-8");
         List<Item> out = new ArrayList<>();
-        String href = null, name = null, field = null;
+        String href = null, name = null, etag = null, field = null;
+        StringBuilder textBuf = new StringBuilder();
         boolean dir = false;
         long size = -1;
+        long modifiedAt = 0L;
         String selfDecoded = decode(self).replaceAll("/+$", "");
         for (int ev = x.getEventType(); ev != XmlPullParser.END_DOCUMENT; ev = x.next()) {
             if (ev == XmlPullParser.START_TAG && "DAV:".equals(x.getNamespace())) {
                 switch (x.getName()) {
                     case "response":
-                        href = null; name = null; dir = false; size = -1;
+                        href = null; name = null; etag = null; dir = false; size = -1; modifiedAt = 0L;
                         break;
                     case "collection":
                         dir = true;
                         break;
-                    case "href": case "displayname": case "getcontentlength":
+                    case "href":
+                    case "displayname":
+                    case "getcontentlength":
+                    case "getlastmodified":
+                    case "getetag":
                         field = x.getName();
+                        textBuf.setLength(0);
                         break;
                 }
             } else if (ev == XmlPullParser.TEXT && field != null) {
-                String t = x.getText().trim();
-                if ("href".equals(field)) href = t;
-                else if ("displayname".equals(field)) name = t;
-                else if ("getcontentlength".equals(field)) {
-                    try { size = Long.parseLong(t); } catch (NumberFormatException ignored) { }
-                }
+                textBuf.append(x.getText());
             } else if (ev == XmlPullParser.END_TAG) {
-                field = null;
+                if (field != null && field.equals(x.getName()) && "DAV:".equals(x.getNamespace())) {
+                    String t = textBuf.toString().trim();
+                    if (!t.isEmpty()) {
+                        if ("href".equals(field)) {
+                            href = t;
+                        } else if ("displayname".equals(field)) {
+                            name = t;
+                        } else if ("getcontentlength".equals(field)) {
+                            try { size = Long.parseLong(t); } catch (NumberFormatException ignored) { }
+                        } else if ("getlastmodified".equals(field)) {
+                            long parsed = parseHttpDate(t);
+                            if (parsed > 0L) {
+                                modifiedAt = parsed;
+                            }
+                        } else if ("getetag".equals(field)) {
+                            etag = t;
+                        }
+                    }
+                    field = null;
+                    textBuf.setLength(0);
+                }
                 if ("response".equals(x.getName()) && "DAV:".equals(x.getNamespace()) && href != null) {
                     String path = pathOf(href);
                     if (decode(path).replaceAll("/+$", "").equals(selfDecoded)) {
@@ -211,13 +422,44 @@ public final class WebDav {
                     if (name.startsWith(".")) {
                         continue;
                     }
-                    if (dir || isVideo(name)) {
-                        out.add(new Item(path, name, dir, size));
+                    boolean keep = dir || isVideo(name)
+                            || (includeSidecars && (isNfo(name) || isSidecarImage(name)));
+                    if (keep) {
+                        out.add(new Item(path, name, dir, size, modifiedAt, etag));
                     }
                 }
             }
         }
         return out;
+    }
+
+    private static final String[] HTTP_DATE_PATTERNS = {
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+    };
+
+    public static long parseHttpDate(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return 0L;
+        }
+        String trimmed = raw.trim();
+        for (String pattern : HTTP_DATE_PATTERNS) {
+            try {
+                SimpleDateFormat fmt = new SimpleDateFormat(pattern, Locale.US);
+                fmt.setTimeZone(TimeZone.getTimeZone("GMT"));
+                fmt.setLenient(false);
+                Date d = fmt.parse(trimmed);
+                if (d != null) {
+                    return d.getTime();
+                }
+            } catch (ParseException | IllegalArgumentException ignored) {
+            }
+        }
+        return 0L;
     }
 
     // Some servers send a full URL in href, some only the path

@@ -9,6 +9,7 @@ import android.view.WindowManager;
 import android.widget.Toast;
 
 import com.limelight.LimeLog;
+import com.limelight.local.library.LibraryScanner;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
 import com.limelight.binding.video.XrStartFailure;
@@ -201,6 +202,18 @@ public class AirPlayPlayerXR extends Activity
     }
 
     // ---- lifecycle ----
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        LibraryScanner.setPlaybackActive(true);
+    }
+
+    @Override
+    protected void onPause() {
+        LibraryScanner.setPlaybackActive(false);
+        super.onPause();
+    }
 
     @Override
     protected void onStop() {

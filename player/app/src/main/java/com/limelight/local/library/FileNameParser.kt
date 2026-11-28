@@ -1203,7 +1203,9 @@ object FileNameParser {
         }
 
         // 6. Fansub style ` - 05 ` / `One Piece - 1080`
-        if (ep.episode == null && chars.hasDigit) {
+        if (ep.episode == null && chars.hasDigit &&
+            (text.indexOf('-') >= 0 || text.indexOf('\u2013') >= 0 || text.indexOf('\u2014') >= 0)
+        ) {
             for (m in FANSUB_DASH_EP_RE.findAll(text)) {
                 val n = m.groupValues[1].toIntOrNull() ?: continue
                 if (n in 1900..2099) continue

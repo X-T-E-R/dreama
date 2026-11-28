@@ -47,6 +47,7 @@ import com.limelight.local.danmaku.LocalDanmakuPlaybackBridge;
 import com.limelight.local.dlna.CastReceiver;
 import com.limelight.local.dlna.PlayerLink;
 import com.limelight.local.dlna.PlayerState;
+import com.limelight.local.library.LibraryScanner;
 import com.limelight.local.media.SourceKind;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
@@ -3032,10 +3033,17 @@ public class LocalPlayerXR extends Activity
     @Override
     protected void onResume() {
         super.onResume();
+        LibraryScanner.setPlaybackActive(true);
         if (awaitingAllFilesSettingsReturn) {
             awaitingAllFilesSettingsReturn = false;
             reprobeLocalSidecarsIfAllFilesGranted();
         }
+    }
+
+    @Override
+    protected void onPause() {
+        LibraryScanner.setPlaybackActive(false);
+        super.onPause();
     }
 
     /**

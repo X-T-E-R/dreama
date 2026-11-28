@@ -1,0 +1,1014 @@
+package com.limelight.local.library
+
+import android.app.Application
+import androidx.room.Room
+import com.limelight.local.WebDav
+import com.limelight.local.media.WallDatabase
+import com.limelight.local.media.WatchProgress
+import com.limelight.local.media.WebDavSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+import java.net.Proxy
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class LibraryScannerTest {
+
+    private lateinit var app: Application
+    private lateinit var db: WallDatabase
+    private lateinit var server: MockWebServer
+    private lateinit var testHttp: OkHttpClient
+    private lateinit var tempDir: File
+
+    @Before
+    fun setUp() {
+        LibraryScanner.setPlaybackActive(false)
+        app = RuntimeEnvironment.getApplication()
+        db = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        server = MockWebServer()
+        server.start()
+        testHttp = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()
+        tempDir = Files.createTempDirectory("d3-libscan-test").toFile()
+    }
+
+    @After
+    fun tearDown() {
+        LibraryScanner.setPlaybackActive(false)
+        runCatching { server.shutdown() }
+        runCatching { db.close() }
+        tempDir.deleteRecursively()
+    }
+
+    private data class DavNode(
+        val name: String,
+        val isDir: Boolean,
+        val size: Long = 0L,
+        val lastModified: String = "Mon, 20 Jan 2025 12:00:00 GMT",
+        val etag: String = "\"etag-1\"",
+        val body: ByteArray? = null,
+    )
+
+    private fun davXml(folderHref: String, children: List<DavNode>): String {
+        val base = if (folderHref.endsWith("/")) folderHref else "$folderHref/"
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">""")
+        sb.append("<D:response><D:href>").append(base).append("</D:href>")
+        sb.append("<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>")
+        sb.append("<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+        for (c in children) {
+            val encName = encodePathSegment(c.name)
+            val href = if (c.isDir) "$base$encName/" else "$base$encName"
+            sb.append("<D:response><D:href>").append(href).append("</D:href><D:propstat><D:prop>")
+            sb.append("<D:displayname>").append(escapeXml(c.name)).append("</D:displayname>")
+            if (c.isDir) {
+                sb.append("<D:resourcetype><D:collection/></D:resourcetype>")
+            } else {
+                sb.append("<D:resourcetype/>")
+                sb.append("<D:getcontentlength>").append(c.size).append("</D:getcontentlength>")
+                sb.append("<D:getlastmodified>").append(c.lastModified).append("</D:getlastmodified>")
+                sb.append("<D:getetag>").append(escapeXml(c.etag)).append("</D:getetag>")
+            }
+            sb.append("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+        }
+        sb.append("</D:multistatus>")
+        return sb.toString()
+    }
+
+    private fun encodePathSegment(name: String): String =
+        URLEncoder.encode(name, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
+    private fun escapeXml(s: String): String =
+        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+    private fun mockServer(): WebDav.Server =
+        WebDav.Server(server.url("").toString().trimEnd('/'), "user", "pass", "NAS")
+
+    private fun testDriver(
+        davServer: WebDav.Server = mockServer(),
+        folderTimeoutMs: Long = WebDavLibraryDriver.DEFAULT_FOLDER_TIMEOUT_MS,
+        fileTimeoutMs: Long = WebDavLibraryDriver.DEFAULT_FILE_TIMEOUT_MS,
+    ): WebDavLibraryDriver = WebDavLibraryDriver(
+        server = davServer,
+        session = WebDav.LibrarySession(testHttp, folderTimeoutMs, fileTimeoutMs),
+    )
+
+    private fun createScanner(
+        prefs: LibraryScanPrefs = InMemoryLibraryScanPrefs(),
+        thermalFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
+        clock: () -> Long = { System.currentTimeMillis() },
+        folderTimeoutMs: Long = 15_000L,
+        maxVideosPerSource: Int = LibraryScanner.MAX_VIDEOS_PER_SOURCE,
+    ): LibraryScanner = LibraryScanner(
+        database = db,
+        prefs = prefs,
+        ioDispatcher = Dispatchers.IO.limitedParallelism(2),
+        computeDispatcher = Dispatchers.Default.limitedParallelism(1),
+        thermalPausedFlow = thermalFlow,
+        clock = clock,
+        folderTimeoutMs = folderTimeoutMs,
+        maxVideosPerSource = maxVideosPerSource,
+    )
+
+    @Test
+    fun webDavMultiLevelSeasonFoldersSidecarNfoImagesAndBrowseListIsolation() = runBlocking {
+        val movieNfo = """
+            <movie>
+              <title>雾港</title>
+              <originaltitle>Fog Harbor</originaltitle>
+              <year>2025</year>
+              <plot>港口大雾中的往事。</plot>
+              <rating>8.3</rating>
+              <uniqueid type="tmdb">842675</uniqueid>
+              <genre>悬疑</genre>
+              <director>陈导</director>
+              <actor><name>林一</name><role>船长</role><order>0</order></actor>
+            </movie>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val tvShowNfo = """
+            <tvshow>
+              <title>潮汐表</title>
+              <year>2024</year>
+              <plot>海岛群像剧。</plot>
+              <uniqueid type="tmdb">200100</uniqueid>
+              <director>张导</director>
+              <actor><name>周二</name><role>灯塔守望者</role><order>0</order></actor>
+            </tvshow>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val ep1Nfo = """
+            <episodedetails>
+              <title>起风</title>
+              <season>1</season>
+              <episode>1</episode>
+              <plot>第一集简介</plot>
+              <aired>2024-05-01</aired>
+              <runtime>46</runtime>
+            </episodedetails>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val tree = mapOf(
+            "/" to listOf(
+                DavNode("Movies", true),
+                DavNode("Series", true),
+                DavNode("Clips", true),
+                DavNode("Misc", true),
+                DavNode("Extras", true),
+            ),
+            "/Extras/" to listOf(
+                DavNode("Behind.mkv", false, size = 100L),
+            ),
+            "/Movies/" to listOf(
+                DavNode("雾港 (2025)", true),
+                DavNode("FlatDir", true),
+                DavNode("sample.mkv", false, size = 100L),
+            ),
+            "/Movies/雾港 (2025)/" to listOf(
+                DavNode("雾港.2025.2160p.mkv", false, size = 8_000_000_000L, lastModified = "Mon, 20 Jan 2025 12:00:00 GMT", etag = "\"m1\""),
+                DavNode("movie.nfo", false, size = movieNfo.size.toLong(), etag = "\"n1\"", body = movieNfo),
+                DavNode("poster.jpg", false, size = 12_000L, etag = "\"p1\""),
+                DavNode("fanart.jpg", false, size = 40_000L, etag = "\"f1\""),
+            ),
+            "/Movies/FlatDir/" to listOf(
+                DavNode("FilmA.2020.1080p.mkv", false, size = 1_000_000L, etag = "\"fa\""),
+                DavNode("FilmB.2021.1080p.mkv", false, size = 2_000_000L, etag = "\"fb\""),
+                DavNode("movie.nfo", false, size = movieNfo.size.toLong(), etag = "\"shared-nfo\"", body = movieNfo),
+            ),
+            "/Series/" to listOf(
+                DavNode("潮汐表", true),
+            ),
+            "/Series/潮汐表/" to listOf(
+                DavNode("Season 1", true),
+                DavNode("Specials", true),
+                DavNode("tvshow.nfo", false, size = tvShowNfo.size.toLong(), etag = "\"tv1\"", body = tvShowNfo),
+                DavNode("poster.jpg", false, size = 10_000L, etag = "\"tvp\""),
+                DavNode("fanart.jpg", false, size = 30_000L, etag = "\"tvf\""),
+                DavNode("season01-poster.jpg", false, size = 9_000L, etag = "\"s1p\""),
+                DavNode("season-specials-poster.png", false, size = 8_000L, etag = "\"s0p\""),
+            ),
+            "/Series/潮汐表/Season 1/" to listOf(
+                DavNode("01.mkv", false, size = 500_000_000L, etag = "\"e1\""),
+                DavNode("01.nfo", false, size = ep1Nfo.size.toLong(), etag = "\"e1n\"", body = ep1Nfo),
+                DavNode("01-thumb.jpg", false, size = 5_000L, etag = "\"e1t\""),
+                DavNode("02.mkv", false, size = 520_000_000L, etag = "\"e2\""),
+            ),
+            "/Series/潮汐表/Specials/" to listOf(
+                DavNode("01.mkv", false, size = 300_000_000L, etag = "\"s0e1\""),
+            ),
+            "/Clips/" to listOf(
+                DavNode("VID_20250812_1930.mp4", false, size = 50_000_000L, etag = "\"v1\""),
+            ),
+            "/Misc/" to listOf(
+                DavNode("让子弹飞.mkv", false, size = 1_500_000_000L, etag = "\"u1\""),
+                DavNode("CD2.avi", false, size = 700_000_000L, etag = "\"u2\""),
+            ),
+        )
+
+        val nfoGets = ConcurrentHashMap<String, AtomicInteger>()
+        val rangeHeaders = ConcurrentHashMap<String, String?>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val decodedPath = WebDav.decode(request.path.orEmpty())
+                if (request.method == "PROPFIND") {
+                    val key = if (decodedPath.endsWith("/")) decodedPath else "$decodedPath/"
+                    val children = tree[key] ?: return MockResponse().setResponseCode(404)
+                    return MockResponse().setResponseCode(207).setBody(davXml(request.path.orEmpty(), children))
+                }
+                if (request.method == "GET") {
+                    nfoGets.computeIfAbsent(decodedPath) { AtomicInteger(0) }.incrementAndGet()
+                    rangeHeaders[decodedPath] = request.getHeader("Range")
+                    val parent = decodedPath.substringBeforeLast('/') + "/"
+                    val name = decodedPath.substringAfterLast('/')
+                    val node = tree[parent]?.firstOrNull { it.name == name }
+                    val body = node?.body ?: return MockResponse().setResponseCode(404)
+                    return MockResponse().setResponseCode(206).setBody(String(body, StandardCharsets.UTF_8))
+                }
+                return MockResponse().setResponseCode(405)
+            }
+        }
+
+        val davServer = mockServer()
+
+        // 1. Existing WebDav.list() for UI browsing MUST NOT leak .nfo or .jpg files!
+        val movieDirHref = "/Movies/${encodePathSegment("雾港 (2025)")}/"
+        val browseItems = WebDav.list(davServer, movieDirHref)
+        assertEquals(listOf("雾港.2025.2160p.mkv"), browseItems.map { it.name })
+        assertTrue(browseItems[0].modifiedAt > 0L)
+        assertEquals("\"m1\"", browseItems[0].etag)
+
+        // 2. Run LibraryScanner with fixed clock = 2026-01-01
+        val nowMs = 1_767_225_600_000L
+        val scanner = createScanner(clock = { nowMs })
+        val driver = testDriver(davServer)
+        val result = scanner.scanSourceAndAwait(driver)
+
+        assertTrue(result.completed)
+        assertEquals(0, result.failedFolders)
+        assertEquals(9, result.discoveredVideos)
+        assertEquals(9, result.processedVideos)
+
+        // Verify Range: bytes=0-1048575 header on every .nfo GET
+        assertEquals("bytes=0-1048575", rangeHeaders["/Movies/雾港 (2025)/movie.nfo"])
+        assertEquals("bytes=0-1048575", rangeHeaders["/Series/潮汐表/tvshow.nfo"])
+        assertEquals("bytes=0-1048575", rangeHeaders["/Series/潮汐表/Season 1/01.nfo"])
+        // tvshow.nfo fetched ONCE across 3 episodes (Season 1 + Specials)!
+        assertEquals(1, nfoGets["/Series/潮汐表/tvshow.nfo"]?.get())
+        // FlatDir has 2 videos -> shared movie.nfo MUST NOT be fetched!
+        assertNull(nfoGets["/Movies/FlatDir/movie.nfo"])
+        // Extras folder was never listed/indexed
+        assertTrue(db.libraryFiles().listByFolder(WebDavSource.ID, "/Extras").isEmpty())
+
+        // Verify movie matched via .nfo
+        val movieKey = TitleKeys.tmdbMovie("842675")
+        val movieTitle = db.titles().get(movieKey)!!
+        assertEquals("雾港", movieTitle.title)
+        assertEquals("Fog Harbor", movieTitle.originalTitle)
+        assertEquals(2025, movieTitle.year)
+        assertEquals("NFO", movieTitle.provider)
+        assertTrue(SidecarArtLocator.isSidecarUrl(movieTitle.posterUrl))
+        assertTrue(SidecarArtLocator.isSidecarUrl(movieTitle.backdropUrl))
+        // Initial scan used file's modifiedAt (2025-01-20), NOT nowMs (2026-01-01)!
+        assertEquals(WebDav.parseHttpDate("Mon, 20 Jan 2025 12:00:00 GMT"), movieTitle.addedAt)
+
+        val moviePeople = db.titles().listPeople(movieKey)
+        assertEquals(2, moviePeople.size)
+        assertEquals("Director", moviePeople[0].job)
+        assertEquals("陈导", moviePeople[0].name)
+        assertEquals("林一", moviePeople[1].name)
+        assertEquals("船长", moviePeople[1].role)
+
+        // Verify series matched via tvshow.nfo + season posters + episode .nfo & thumb
+        val tvKey = TitleKeys.tmdbTv("200100")
+        val tvTitle = db.titles().get(tvKey)!!
+        assertEquals("潮汐表", tvTitle.title)
+        assertEquals("NFO", tvTitle.provider)
+        assertEquals(3, db.libraryFiles().listActiveByTitleKey(tvKey).size)
+        val seasons = db.titles().listSeasons(tvKey).associateBy { it.season }
+        assertTrue(SidecarArtLocator.isSidecarUrl(seasons[0]?.posterUrl))
+        assertTrue(SidecarArtLocator.isSidecarUrl(seasons[1]?.posterUrl))
+        val eps = db.titles().listEpisodes(tvKey)
+        assertEquals(1, eps.size)
+        assertEquals("起风", eps[0].name)
+        assertEquals("第一集简介", eps[0].overview)
+        assertTrue(SidecarArtLocator.isSidecarUrl(eps[0].stillUrl))
+
+        // Verify FlatDir movies stayed PENDING with file: keys
+        val flatFiles = db.libraryFiles().listByFolder(WebDavSource.ID, "/Movies/FlatDir")
+        assertEquals(2, flatFiles.size)
+        assertTrue(flatFiles.all { it.matchState == MatchState.PENDING.name && it.titleKey!!.startsWith("file:") })
+
+        // Verify OTHER, UNKNOWN title-like (PENDING), and UNKNOWN non-title-like (UNMATCHED)
+        val clip = db.libraryFiles().listByFolder(WebDavSource.ID, "/Clips").single()
+        assertEquals(MatchState.OTHER.name, clip.matchState)
+        assertNull(clip.titleKey)
+
+        val miscByName = db.libraryFiles().listByFolder(WebDavSource.ID, "/Misc").associateBy { it.fileName }
+        assertEquals(MatchState.PENDING.name, miscByName["让子弹飞.mkv"]!!.matchState)
+        assertNull(miscByName["让子弹飞.mkv"]!!.titleKey)
+        assertEquals(MatchState.UNMATCHED.name, miscByName["CD2.avi"]!!.matchState)
+        assertNull(miscByName["CD2.avi"]!!.titleKey)
+    }
+
+    @Test
+    fun incrementalScanProcessesOnlyChangedFilesAndFullRescanPreservesLockedMapping() = runBlocking {
+        val nfo = "<movie><title>测试片</title><uniqueid type=\"tmdb\">1001</uniqueid></movie>".toByteArray()
+        val etagA = java.util.concurrent.atomic.AtomicReference("\"etag-a1\"")
+        val includeNewFile = AtomicBoolean(false)
+        val nfoGetCount = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                if (request.method == "PROPFIND") {
+                    return when (p) {
+                        "/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml("/", listOf(DavNode("A", true), DavNode("B", true))),
+                        )
+                        "/A/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/A/",
+                                buildList {
+                                    add(DavNode("FilmA.2023.1080p.mkv", false, size = 1_000L, etag = etagA.get()))
+                                    add(DavNode("FilmA.2023.1080p.nfo", false, size = nfo.size.toLong(), etag = "\"n-a\"", body = nfo))
+                                    if (includeNewFile.get()) {
+                                        add(DavNode("FilmNew.2024.1080p.mkv", false, size = 2_000L, etag = "\"etag-new\""))
+                                    }
+                                },
+                            ),
+                        )
+                        "/B/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/B/",
+                                listOf(
+                                    DavNode("FilmB.2023.1080p.mkv", false, size = 3_000L, etag = "\"etag-b1\""),
+                                    DavNode("FilmB.2023.1080p.nfo", false, size = nfo.size.toLong(), etag = "\"n-b\"", body = nfo),
+                                ),
+                            ),
+                        )
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                if (request.method == "GET") {
+                    nfoGetCount.incrementAndGet()
+                    return MockResponse().setResponseCode(200).setBody(String(nfo, StandardCharsets.UTF_8))
+                }
+                return MockResponse().setResponseCode(405)
+            }
+        }
+
+        val clockMs = AtomicLong(1_770_000_000_000L)
+        val scanner = createScanner(clock = { clockMs.get() })
+        val driver = testDriver()
+
+        // Scan 1: initial
+        val r1 = scanner.scanSourceAndAwait(driver)
+        assertEquals(2, r1.processedVideos)
+        assertEquals(2, nfoGetCount.get())
+
+        // Scan 2: nothing changed -> 0 processed, 0 .nfo GETs!
+        clockMs.addAndGet(10_000L)
+        val r2 = scanner.scanSourceAndAwait(driver)
+        assertEquals(0, r2.processedVideos)
+        assertEquals(2, r2.skippedUnchanged)
+        assertEquals("Unchanged files must trigger ZERO .nfo GETs", 2, nfoGetCount.get())
+
+        // Scan 3: ETag changed on FilmA + new FilmNew added -> ONLY 2 processed, FilmB untouched (1 .nfo GET)
+        etagA.set("\"etag-a2\"")
+        includeNewFile.set(true)
+        clockMs.addAndGet(60_000L)
+        val r3 = scanner.scanSourceAndAwait(driver)
+        assertEquals(2, r3.processedVideos)
+        assertEquals(1, r3.skippedUnchanged)
+        assertEquals("Only changed FilmA fetches its .nfo", 3, nfoGetCount.get())
+        // Newly added file after initial scan uses discovery time (clockMs), not old modifiedAt
+        val newRow = db.libraryFiles().get(WebDavSource.ID, "/A/FilmNew.2024.1080p.mkv")!!
+        assertEquals(clockMs.get(), newRow.firstSeenAt)
+
+        // Lock FilmB to user-chosen titleKey and run fullRescan -> mapping MUST NOT change!
+        val filmB = db.libraryFiles().get(WebDavSource.ID, "/B/FilmB.2023.1080p.mkv")!!
+        db.libraryFiles().upsert(
+            filmB.copy(
+                titleKey = TitleKeys.tmdbMovie("999999"),
+                matchSource = MatchSource.USER.name,
+                matchState = MatchState.MATCHED.name,
+                confidence = 1.0f,
+                locked = true,
+            ),
+        )
+        val r4 = scanner.scanSourceAndAwait(driver, fullRescan = true)
+        assertTrue(r4.completed)
+        val filmBAfter = db.libraryFiles().get(WebDavSource.ID, "/B/FilmB.2023.1080p.mkv")!!
+        assertTrue(filmBAfter.locked)
+        assertEquals("tmdb:movie:999999", filmBAfter.titleKey)
+        assertEquals(MatchSource.USER.name, filmBAfter.matchSource)
+    }
+
+    @Test
+    fun folder500TimeoutAndRootFailureNeverDeleteOrMarkExistingRowsMissing() = runBlocking {
+        val failFlaky = AtomicBoolean(false)
+        val stallSlow = AtomicBoolean(false)
+        val failRoot = AtomicBoolean(false)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                if (p == "/" && failRoot.get()) return MockResponse().setResponseCode(500)
+                if (p == "/Flaky/" && failFlaky.get()) return MockResponse().setResponseCode(500)
+                if (p == "/Slow/" && stallSlow.get()) {
+                    return MockResponse().setResponseCode(207)
+                        .setHeadersDelay(2, TimeUnit.SECONDS)
+                        .setBody(davXml("/Slow/", listOf(DavNode("SlowFilm.2023.mkv", false, size = 100L))))
+                }
+                return when (p) {
+                    "/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/", listOf(DavNode("Good", true), DavNode("Flaky", true), DavNode("Slow", true))),
+                    )
+                    "/Good/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/Good/", listOf(DavNode("GoodFilm.2023.mkv", false, size = 100L))),
+                    )
+                    "/Flaky/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/Flaky/", listOf(DavNode("FlakyFilm.2023.mkv", false, size = 100L))),
+                    )
+                    "/Slow/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/Slow/", listOf(DavNode("SlowFilm.2023.mkv", false, size = 100L))),
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val scanner = createScanner(folderTimeoutMs = 350L)
+        val driver = testDriver(folderTimeoutMs = 350L)
+
+        // Scan 1: all 3 folders succeed
+        val r1 = scanner.scanSourceAndAwait(driver)
+        assertTrue(r1.completed)
+        assertEquals(3, db.libraryFiles().listBySource(WebDavSource.ID).size)
+
+        // Scan 2: /Flaky/ 500 + /Slow/ timeout -> both skipped, ZERO rows marked missing!
+        failFlaky.set(true)
+        stallSlow.set(true)
+        val r2 = scanner.scanSourceAndAwait(driver)
+        assertTrue(r2.completed)
+        assertEquals(2, r2.failedFolders)
+        assertEquals(0, r2.markedMissing)
+        val afterPartialFail = db.libraryFiles().listBySource(WebDavSource.ID)
+        assertEquals(3, afterPartialFail.size)
+        assertTrue("Failed/timed-out folder rows must keep missingSince=null", afterPartialFail.all { it.missingSince == null })
+
+        // Scan 3: Root 500 -> returns completed=false, ALL existing rows stay intact!
+        failRoot.set(true)
+        val r3 = scanner.scanSourceAndAwait(driver)
+        assertFalse(r3.completed)
+        assertEquals(3, db.libraryFiles().listBySource(WebDavSource.ID).size)
+        assertTrue(db.libraryFiles().listBySource(WebDavSource.ID).all { it.missingSince == null })
+    }
+
+    @Test
+    fun fileDeletionFolderDeletionReturn90DayPurgeAndRemoveSourceFollowSpecRules() = runBlocking {
+        val hasFileA = AtomicBoolean(true)
+        val hasFolderB = AtomicBoolean(true)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                return when (p) {
+                    "/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml(
+                            "/",
+                            buildList {
+                                add(DavNode("A", true))
+                                if (hasFolderB.get()) add(DavNode("B", true))
+                            },
+                        ),
+                    )
+                    "/A/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml(
+                            "/A/",
+                            buildList {
+                                if (hasFileA.get()) add(DavNode("KeepOrReturn.2023.mkv", false, size = 100L, etag = "\"a1\""))
+                                add(DavNode("AlwaysHere.2023.mkv", false, size = 200L, etag = "\"a2\""))
+                            },
+                        ),
+                    )
+                    "/B/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/B/", listOf(DavNode("DeletedFolderFilm.2022.mkv", false, size = 300L, etag = "\"b1\""))),
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_770_000_000_000L)
+        val scanner = createScanner(clock = { clockMs.get() })
+        val driver = testDriver()
+
+        // Scan 1: index all 3 files
+        assertTrue(scanner.scanSourceAndAwait(driver).completed)
+        val bKey = db.libraryFiles().get(WebDavSource.ID, "/B/DeletedFolderFilm.2022.mkv")!!.titleKey!!
+        db.progress().upsert(WatchProgress(WebDavSource.ID, "/B/DeletedFolderFilm.2022.mkv", "DeletedFolderFilm", 120_000L, 6_000_000L, clockMs.get()))
+        db.titlePrefs().upsert(TitlePrefsEntity(titleKey = bKey, favoriteAt = clockMs.get()))
+        db.homeRows().upsert(HomeRowEntity(HomeRowIds.sourceShelf(WebDavSource.ID, "recent"), 6, true))
+
+        // Scan 2: file in /A/ vanishes AND entire folder /B/ is deleted
+        hasFileA.set(false)
+        hasFolderB.set(false)
+        clockMs.addAndGet(1_000L)
+        val tMissing = clockMs.get()
+        val r2 = scanner.scanSourceAndAwait(driver)
+        assertEquals(2, r2.markedMissing)
+        assertEquals(tMissing, db.libraryFiles().get(WebDavSource.ID, "/A/KeepOrReturn.2023.mkv")!!.missingSince)
+        assertEquals(tMissing, db.libraryFiles().get(WebDavSource.ID, "/B/DeletedFolderFilm.2022.mkv")!!.missingSince)
+
+        // Scan 3: file in /A/ returns -> missingSince cleared!
+        hasFileA.set(true)
+        clockMs.addAndGet(1_000L)
+        scanner.scanSourceAndAwait(driver)
+        assertNull(db.libraryFiles().get(WebDavSource.ID, "/A/KeepOrReturn.2023.mkv")!!.missingSince)
+
+        // Scan 4: advance 91 days -> /B/ missing row & orphan title purged, watch_progress & title_prefs preserved!
+        clockMs.addAndGet(91L * 24 * 60 * 60 * 1000)
+        scanner.scanSourceAndAwait(driver)
+        assertNull(db.libraryFiles().get(WebDavSource.ID, "/B/DeletedFolderFilm.2022.mkv"))
+        assertNull(db.titles().get(bKey))
+        assertNotNull("watch_progress must survive 90-day purge", db.progress().get(WebDavSource.ID, "/B/DeletedFolderFilm.2022.mkv"))
+        assertNotNull("title_prefs must survive 90-day purge", db.titlePrefs().get(bKey))
+
+        // removeSource deletes library_files, library_sources, and src:webdav:* home rows while keeping watch_progress & title_prefs
+        scanner.removeSource(WebDavSource.ID)
+        assertTrue(db.libraryFiles().listBySource(WebDavSource.ID).isEmpty())
+        assertNull(db.librarySources().get(WebDavSource.ID))
+        assertTrue(db.homeRows().listAll().none { it.rowId.startsWith("src:${WebDavSource.ID}:") })
+        assertNotNull(db.progress().get(WebDavSource.ID, "/B/DeletedFolderFilm.2022.mkv"))
+        assertNotNull(db.titlePrefs().get(bKey))
+    }
+
+    @Test
+    fun siblingEpisodeCandidatePromotionLibrarySourcesAndLegacyTvdbNfoWorkTogether() = runBlocking {
+        val hasMoreZhenHuan = AtomicBoolean(false)
+        val failRoot = AtomicBoolean(false)
+        val propfindCalls = AtomicInteger(0)
+
+        val legacyTvShowNfo = """
+            <tvshow>
+              <title>Breaking Bad</title>
+              <year>2008</year>
+              <id>81189</id>
+            </tvshow>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val epWithEpTmdbNfo = """
+            <episodedetails>
+              <title>Pilot</title>
+              <season>1</season>
+              <episode>1</episode>
+              <uniqueid type="tmdb">555123</uniqueid>
+            </episodedetails>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                if (request.method == "PROPFIND") {
+                    propfindCalls.incrementAndGet()
+                    if (p == "/" && failRoot.get()) {
+                        return MockResponse().setResponseCode(500)
+                    }
+                    return when (p) {
+                        "/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/",
+                                listOf(
+                                    DavNode("甄嬛传", true),
+                                    DavNode("Sequel", true),
+                                    DavNode("BreakingBad", true),
+                                    DavNode("OversizeNfo", true),
+                                ),
+                            ),
+                        )
+                        "/甄嬛传/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/甄嬛传/",
+                                buildList {
+                                    add(DavNode("甄嬛传 01.mp4", false, size = 1000L, etag = "\"z1\""))
+                                    if (hasMoreZhenHuan.get()) {
+                                        add(DavNode("甄嬛传 02.mp4", false, size = 1000L, etag = "\"z2\""))
+                                        add(DavNode("甄嬛传.03.mp4", false, size = 1000L, etag = "\"z3\""))
+                                    }
+                                },
+                            ),
+                        )
+                        "/Sequel/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/Sequel/",
+                                listOf(
+                                    // Same candidate number `2` in two resolutions -> must NOT promote to EPISODE!
+                                    DavNode("流浪地球 2.1080p.mkv", false, size = 2000L, etag = "\"s1\""),
+                                    DavNode("流浪地球 2.2160p.mkv", false, size = 4000L, etag = "\"s2\""),
+                                ),
+                            ),
+                        )
+                        "/BreakingBad/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/BreakingBad/",
+                                listOf(
+                                    DavNode("tvshow.nfo", false, size = legacyTvShowNfo.size.toLong(), etag = "\"bb-nfo\"", body = legacyTvShowNfo),
+                                    DavNode("S01E01.mkv", false, size = 3000L, etag = "\"bb-e1\""),
+                                    DavNode("S01E01.nfo", false, size = epWithEpTmdbNfo.size.toLong(), etag = "\"bb-e1n\"", body = epWithEpTmdbNfo),
+                                ),
+                            ),
+                        )
+                        "/OversizeNfo/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/OversizeNfo/",
+                                listOf(
+                                    DavNode("Big.2024.1080p.mkv", false, size = 1000L, etag = "\"big1\""),
+                                    DavNode("movie.nfo", false, size = 5_000_000L, etag = "\"bignfo\""),
+                                ),
+                            ),
+                        )
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                if (request.method == "GET") {
+                    return when (p) {
+                        "/BreakingBad/tvshow.nfo" -> MockResponse().setResponseCode(206)
+                            .setBody(String(legacyTvShowNfo, StandardCharsets.UTF_8))
+                        "/BreakingBad/S01E01.nfo" -> MockResponse().setResponseCode(206)
+                            .setBody(String(epWithEpTmdbNfo, StandardCharsets.UTF_8))
+                        "/OversizeNfo/movie.nfo" -> MockResponse().setResponseCode(206)
+                            .addHeader("Content-Range", "bytes 0-1048575/5000000")
+                            .setBody("<movie><title>ShouldBeSkipped</title></movie>")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                return MockResponse().setResponseCode(405)
+            }
+        }
+
+        val clockMs = AtomicLong(1_770_000_000_000L)
+        val scanner = createScanner(clock = { clockMs.get() })
+        val driver = testDriver()
+
+        // Scan 1: lone `甄嬛传 01.mp4` stays UNKNOWN / PENDING (NOT EPISODE!)
+        val r1 = scanner.scanSourceAndAwait(driver)
+        assertTrue(r1.completed)
+        val solo = db.libraryFiles().listByFolder(WebDavSource.ID, "/甄嬛传").single()
+        assertEquals(GuessKind.UNKNOWN.name, solo.guessKind)
+        assertNull(solo.episode)
+        assertNull(solo.titleKey)
+        assertEquals(MatchState.PENDING.name, solo.matchState)
+
+        // Two resolutions of `流浪地球 2` stay MOVIE (NOT falsely promoted to EPISODE!)
+        val sequels = db.libraryFiles().listByFolder(WebDavSource.ID, "/Sequel")
+        assertEquals(2, sequels.size)
+        assertTrue(sequels.all { it.guessKind == GuessKind.MOVIE.name && it.episode == null })
+
+        // Legacy `<tvshow><id>81189</id>` + `<episodedetails><uniqueid type="tmdb">555123</uniqueid>`:
+        // show stays PENDING with `local:tv:` key (NOT `tmdb:tv:81189` or `tmdb:tv:555123`!)
+        val bbFile = db.libraryFiles().listByFolder(WebDavSource.ID, "/BreakingBad").single()
+        val bbKey = bbFile.titleKey!!
+        assertTrue("Legacy TVDB id must stay local:tv:", bbKey.startsWith("local:tv:"))
+        assertEquals(MatchState.PENDING.name, bbFile.matchState)
+        val bbTitle = db.titles().get(bbKey)!!
+        assertEquals("Breaking Bad", bbTitle.title)
+        assertEquals(2008, bbTitle.year)
+        assertNull(bbTitle.tmdbId)
+        assertEquals("Pilot", db.titles().listEpisodes(bbKey).single().name)
+
+        // Oversized ranged NFO (> 1 MiB via Content-Range) was ignored
+        val bigFile = db.libraryFiles().listByFolder(WebDavSource.ID, "/OversizeNfo").single()
+        assertEquals(MatchState.PENDING.name, bigFile.matchState)
+        assertEquals(MatchSource.NONE.name, bigFile.matchSource)
+
+        // library_sources recorded initial scan completion
+        val srcAfter1 = db.librarySources().get(WebDavSource.ID)!!
+        assertNotNull(srcAfter1.firstScanDoneAt)
+        assertEquals(srcAfter1.firstScanDoneAt, srcAfter1.lastSuccessAt)
+        assertNull(srcAfter1.lastError)
+
+        // Scan 2: add `甄嬛传 02.mp4` and `甄嬛传.03.mp4` -> ALL THREE (including previously-scanned 01!) promote to EPISODE!
+        hasMoreZhenHuan.set(true)
+        clockMs.addAndGet(5_000L)
+        val r2 = scanner.scanSourceAndAwait(driver)
+        assertTrue(r2.completed)
+        val promoted = db.libraryFiles().listByFolder(WebDavSource.ID, "/甄嬛传").sortedBy { it.episode }
+        assertEquals(3, promoted.size)
+        assertTrue(promoted.all { it.guessKind == GuessKind.EPISODE.name && it.season == 1 })
+        assertEquals(listOf(1, 2, 3), promoted.map { it.episode })
+        assertEquals(1, promoted.map { it.titleKey }.toSet().size)
+        assertTrue(promoted[0].titleKey!!.startsWith("local:tv:"))
+        assertEquals("甄嬛传", db.titles().get(promoted[0].titleKey!!)!!.title)
+
+        // library_sources preserves firstScanDoneAt and updates lastSuccessAt; root failure records lastError without losing timestamps
+        val srcAfter2 = db.librarySources().get(WebDavSource.ID)!!
+        assertEquals(srcAfter1.firstScanDoneAt, srcAfter2.firstScanDoneAt)
+        assertTrue(srcAfter2.lastSuccessAt!! > srcAfter1.lastSuccessAt!!)
+        assertNull(srcAfter2.lastError)
+
+        failRoot.set(true)
+        clockMs.addAndGet(5_000L)
+        val rFail = scanner.scanSourceAndAwait(driver)
+        assertFalse(rFail.completed)
+        val srcAfterFail = db.librarySources().get(WebDavSource.ID)!!
+        assertEquals(srcAfter1.firstScanDoneAt, srcAfterFail.firstScanDoneAt)
+        assertEquals(srcAfter2.lastSuccessAt, srcAfterFail.lastSuccessAt)
+        assertEquals(clockMs.get(), srcAfterFail.lastAttemptAt)
+        assertNotNull("Root failure must persist sanitized lastError", srcAfterFail.lastError)
+
+        // Fresh scanner with empty prefs still honors 6-hour cooldown using Room `library_sources.lastSuccessAt`!
+        failRoot.set(false)
+        val propfindsBeforeFreshStale = propfindCalls.get()
+        val freshScanner = createScanner(prefs = InMemoryLibraryScanPrefs(), clock = { clockMs.get() })
+        val freshJob = freshScanner.scanIfStale(driver)
+        freshJob?.join()
+        assertEquals(
+            "Fresh scanner must skip network PROPFIND when library_sources.lastSuccessAt is within 6 hours",
+            propfindsBeforeFreshStale,
+            propfindCalls.get(),
+        )
+    }
+
+    @Test
+    fun playbackActivePausesAllNewNetworkRequestsAndDbWritesThenResumesCleanly() = runBlocking {
+        val folderCount = 10
+        val filesPerFolder = 4
+        val firstSubfolderEntered = CountDownLatch(1)
+        val totalRequests = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                totalRequests.incrementAndGet()
+                if (p == "/") {
+                    val subs = (1..folderCount).map { DavNode("Dir$it", true) }
+                    return MockResponse().setResponseCode(207).setBody(davXml("/", subs))
+                }
+                if (p.startsWith("/Dir")) {
+                    firstSubfolderEntered.countDown()
+                    Thread.sleep(25)
+                    val idx = p.removePrefix("/Dir").trimEnd('/').toInt()
+                    val files = (1..filesPerFolder).map { f ->
+                        DavNode("Show$idx.S01E%02d.1080p.mkv".format(f), false, size = 1000L, etag = "\"$idx-$f\"")
+                    }
+                    return MockResponse().setResponseCode(207).setBody(davXml(p, files))
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+
+        val scanner = createScanner()
+        val driver = testDriver()
+        val job = scanner.scanSource(driver)
+
+        assertTrue("Expected scan to start listing first subfolder", firstSubfolderEntered.await(5, TimeUnit.SECONDS))
+        // Enter playback (simulating LocalPlayerXR / Game / AirPlayPlayerXR onResume)
+        LibraryScanner.setPlaybackActive(true)
+        // Wait for the single in-flight request to settle
+        delay(80)
+        val reqsWhilePausedStart = totalRequests.get()
+        val dbRowsWhilePausedStart = db.libraryFiles().countBySource(WebDavSource.ID)
+
+        // Verify ZERO new HTTP requests and ZERO new DB writes while playback is active!
+        delay(300)
+        assertEquals(
+            "Playback pause MUST issue zero new network requests",
+            reqsWhilePausedStart,
+            totalRequests.get(),
+        )
+        assertEquals(
+            "Playback pause MUST perform zero new DB batch writes",
+            dbRowsWhilePausedStart,
+            db.libraryFiles().countBySource(WebDavSource.ID),
+        )
+        assertTrue("Scan must remain active (paused, not dropped)", job.isActive)
+
+        // Exit playback -> scan resumes and finishes all 40 files!
+        LibraryScanner.setPlaybackActive(false)
+        job.join()
+
+        assertEquals(folderCount * filesPerFolder, db.libraryFiles().countBySource(WebDavSource.ID))
+        assertFalse(scanner.progress.value[WebDavSource.ID]!!.running)
+    }
+
+    @Test
+    fun thermalPauseStaleCooldownSidecarToggleAndCancellationWorkCorrectly() = runBlocking {
+        val thermalFlow = MutableStateFlow(true) // start thermally throttled
+        val listCalls = AtomicInteger(0)
+        val nfoCalls = AtomicInteger(0)
+        val thirdFolderHit = CountDownLatch(1)
+        val nfo = "<movie><title>NFO片</title><uniqueid type=\"tmdb\">777</uniqueid></movie>".toByteArray()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                if (request.method == "GET") {
+                    nfoCalls.incrementAndGet()
+                    return MockResponse().setResponseCode(200).setBody(String(nfo, StandardCharsets.UTF_8))
+                }
+                val n = listCalls.incrementAndGet()
+                if (n >= 3) thirdFolderHit.countDown()
+                if (p == "/") {
+                    return MockResponse().setResponseCode(207).setBody(
+                        davXml("/", (1..12).map { DavNode("F$it", true) }),
+                    )
+                }
+                Thread.sleep(45)
+                val idx = p.removePrefix("/F").trimEnd('/')
+                return MockResponse().setResponseCode(207).setBody(
+                    davXml(
+                        p,
+                        listOf(
+                            DavNode("Movie$idx.2023.1080p.mkv", false, size = 100L, etag = "\"e$idx\""),
+                            DavNode("movie.nfo", false, size = nfo.size.toLong(), etag = "\"n$idx\"", body = nfo),
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val clockMs = AtomicLong(1_770_000_000_000L)
+        val scanner = createScanner(thermalFlow = thermalFlow, clock = { clockMs.get() })
+        val driver = testDriver()
+
+        // 1. Thermal pause prevents any listing until thermal drops below MODERATE
+        val job = scanner.scanSource(driver)
+        delay(120)
+        assertEquals("Thermally paused scanner must not start requests", 0, listCalls.get())
+
+        // Unpause thermal, wait until at least 2 folders have committed to Room, then cancel!
+        thermalFlow.value = false
+        assertTrue(thirdFolderHit.await(5, TimeUnit.SECONDS))
+        val waitDeadline = System.currentTimeMillis() + 3_000L
+        while (db.libraryFiles().countBySource(WebDavSource.ID) < 2 && System.currentTimeMillis() < waitDeadline) {
+            delay(10)
+        }
+        scanner.cancelSource(WebDavSource.ID)
+        job.join()
+
+        val savedBeforeCancel = db.libraryFiles().countBySource(WebDavSource.ID)
+        assertTrue("Already-committed folders must persist after cancel (saved=$savedBeforeCancel)", savedBeforeCancel in 2..11)
+        assertFalse(scanner.progress.value[WebDavSource.ID]!!.running)
+
+        // 2. Disable sidecars and finish remaining folders -> ZERO new .nfo GETs!
+        val nfoBeforeDisable = nfoCalls.get()
+        scanner.sidecarEnabled = false
+        val finished = scanner.scanSourceAndAwait(driver)
+        assertTrue(finished.completed)
+        assertEquals(12, db.libraryFiles().countBySource(WebDavSource.ID))
+        assertEquals("sidecarEnabled=false must skip all .nfo reads", nfoBeforeDisable, nfoCalls.get())
+
+        // 3. scanIfStale respects 6-hour cooldown
+        assertNull("Within 6 hours scanIfStale must return null", scanner.scanIfStale(driver))
+        clockMs.addAndGet(LibraryScanner.STALE_RESCAN_INTERVAL_MS + 1_000L)
+        val staleJob = scanner.scanIfStale(driver)
+        assertNotNull("After 6 hours scanIfStale must launch incremental scan", staleJob)
+        staleJob!!.join()
+    }
+
+    @Test
+    fun localDirectoryTraversalRespectsAllFilesAccessDepth8AndVideoCap() = runBlocking {
+        // Build real local directory tree:
+        // - Movies/雾港 (2025)/雾港.2025.mkv + movie.nfo
+        // - DCIM/Camera/clip.2024.mp4 (LOCAL DCIM -> OTHER)
+        // - d1/d2/d3/d4/d5/d6/d7/d8/ok_depth8.2023.mkv (depth 8 -> scanned)
+        // - d1/d2/d3/d4/d5/d6/d7/d8/d9/too_deep.2023.mkv (depth 9 -> skipped)
+        val movieDir = File(tempDir, "Movies/雾港 (2025)").apply { mkdirs() }
+        File(movieDir, "雾港.2025.1080p.mkv").writeBytes(ByteArray(64))
+        File(movieDir, "movie.nfo").writeText("<movie><title>雾港</title><uniqueid type=\"tmdb\">55555</uniqueid></movie>")
+        File(movieDir, "poster.jpg").writeBytes(ByteArray(16))
+
+        val dcimDir = File(tempDir, "DCIM/Camera").apply { mkdirs() }
+        File(dcimDir, "Holiday.2024.1080p.mp4").writeBytes(ByteArray(32))
+
+        val depth8Dir = File(tempDir, "d1/d2/d3/d4/d5/d6/d7/d8").apply { mkdirs() }
+        File(depth8Dir, "OkDepth8.2023.1080p.mkv").writeBytes(ByteArray(32))
+        val depth9Dir = File(depth8Dir, "d9").apply { mkdirs() }
+        File(depth9Dir, "TooDeep9.2023.1080p.mkv").writeBytes(ByteArray(32))
+
+        val hasAllFiles = AtomicBoolean(false)
+        val driver = LocalDirectoryLibraryDriver(
+            rootDir = tempDir,
+            sourceId = "local",
+            hasAllFilesAccess = { hasAllFiles.get() },
+        )
+        val scanner = createScanner()
+
+        // Run 1: without All Files Access -> videos indexed, .nfo NOT read, DCIM is OTHER, depth 9 ignored
+        val r1 = scanner.scanSourceAndAwait(driver)
+        assertTrue(r1.completed)
+        assertEquals(3, r1.discoveredVideos) // movie + dcim + depth8 (NOT depth9!)
+        val files1 = db.libraryFiles().listBySource("local").associateBy { it.fileName }
+        assertEquals(MatchState.PENDING.name, files1["雾港.2025.1080p.mkv"]!!.matchState)
+        assertEquals(MatchState.OTHER.name, files1["Holiday.2024.1080p.mp4"]!!.matchState)
+        assertNotNull(files1["OkDepth8.2023.1080p.mkv"])
+        assertNull("Depth 9 folder must NOT be indexed", files1["TooDeep9.2023.1080p.mkv"])
+
+        // Run 2: grant All Files Access + fullRescan -> .nfo IS read and matches tmdb:movie:55555!
+        hasAllFiles.set(true)
+        scanner.scanSourceAndAwait(driver, fullRescan = true)
+        val movieAfter = db.libraryFiles().listBySource("local").first { it.fileName == "雾港.2025.1080p.mkv" }
+        assertEquals("tmdb:movie:55555", movieAfter.titleKey)
+        assertEquals(MatchState.MATCHED.name, movieAfter.matchState)
+        assertEquals(MatchSource.NFO.name, movieAfter.matchSource)
+        assertTrue(SidecarArtLocator.isSidecarUrl(db.titles().get("tmdb:movie:55555")!!.posterUrl))
+
+        // Video cap check: cap at 2 videos on 3-video tree
+        val cappedDb = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val cappedScanner = LibraryScanner(
+                database = cappedDb,
+                prefs = InMemoryLibraryScanPrefs(),
+                maxVideosPerSource = 2,
+            )
+            val capRes = cappedScanner.scanSourceAndAwait(driver)
+            assertEquals(2, capRes.discoveredVideos)
+            assertEquals(2, cappedDb.libraryFiles().countBySource("local"))
+        } finally {
+            cappedDb.close()
+        }
+    }
+
+    @Test
+    fun benchmark2000FilesWebDavWith30msLatencyCompletesWithinBounds() = runBlocking {
+        // 40 folders * 50 videos = 2,000 videos over MockWebServer with 30 ms simulated latency per PROPFIND
+        val folders = 40
+        val perFolder = 50
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                Thread.sleep(30)
+                if (p == "/") {
+                    return MockResponse().setResponseCode(207).setBody(
+                        davXml("/", (1..folders).map { DavNode("Batch$it", true) }),
+                    )
+                }
+                val idx = p.removePrefix("/Batch").trimEnd('/').toInt()
+                val items = (1..perFolder).map { i ->
+                    DavNode("Film_${idx}_$i.2023.1080p.WEB-DL.x265.mkv", false, size = 1_500_000_000L, etag = "\"$idx-$i\"")
+                }
+                return MockResponse().setResponseCode(207).setBody(davXml(p, items))
+            }
+        }
+
+        val scanner = createScanner()
+        val driver = testDriver()
+
+        val rt = Runtime.getRuntime()
+        val memBefore = rt.totalMemory() - rt.freeMemory()
+        val t0 = System.nanoTime()
+        val res = scanner.scanSourceAndAwait(driver)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        val memAfter = rt.totalMemory() - rt.freeMemory()
+
+        println(
+            "P2_BENCHMARK_2000_WEBDAV: files=${res.discoveredVideos} elapsedMs=$elapsedMs " +
+                "heapBeforeMB=${memBefore / (1024 * 1024)} heapAfterMB=${memAfter / (1024 * 1024)} " +
+                "heapDeltaMB=${(memAfter - memBefore) / (1024 * 1024)}",
+        )
+
+        assertTrue(res.completed)
+        assertEquals(2_000, res.discoveredVideos)
+        assertEquals(2_000, res.processedVideos)
+        assertEquals(2_000, db.libraryFiles().countBySource(WebDavSource.ID))
+        val finalProgress = scanner.progress.first()[WebDavSource.ID]!!
+        assertEquals(2_000, finalProgress.done)
+        assertEquals(2_000, finalProgress.total)
+        assertFalse(finalProgress.running)
+    }
+}

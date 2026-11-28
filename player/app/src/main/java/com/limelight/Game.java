@@ -35,6 +35,7 @@ import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.local.library.LibraryScanner;
 import com.limelight.local.stream.StreamControlBar;
 import com.limelight.local.stream.StreamErrorMapper;
 import com.limelight.local.stream.StreamSessionBridge;
@@ -1332,7 +1333,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        LibraryScanner.setPlaybackActive(true);
+    }
+
+    @Override
     protected void onPause() {
+        LibraryScanner.setPlaybackActive(false);
         if (isFinishing()) {
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
