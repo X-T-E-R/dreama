@@ -154,7 +154,8 @@ typedef struct {
     int64_t lastAcquireFailLogNs;
 
     // Output state read by addDanmakuLayers() in xr_layers.c & direct drag in xr_input.c
-    int drawnEyes;       // 0 = hidden (submit 0 layers), 1 = single plane at d_mid, 2 = stereo at d_mid
+    int zoneActive;      // 1 whenever danmaku is enabled & laid out (independent of off-FOV culling)
+    int drawnEyes;       // 0 = no direct eye layers submitted this frame; 1/2 = direct cylinder/quad layers
     int drawnShadow;     // 1 when optional shadow layer rendered this frame
     int drawnTexW;       // dynamic viewport width in [256..DANMAKU_TEX_W]
     int drawnTexH;       // dynamic viewport height in [64..DANMAKU_TEX_H]
@@ -175,6 +176,7 @@ typedef struct {
     GLuint surroundProjProg;
     GLint surroundProjVpUniform;
     GLint surroundProjTexUniform;
+    GLint surroundProjUvClampUniform;
     GLuint surroundProjVao;
     GLuint surroundProjVbo;
     GLuint surroundProjIbo;
@@ -184,6 +186,7 @@ typedef struct {
     XrSwapchain surroundProjSwapchain[2];
     XrSwapchainImageOpenGLESKHR* surroundProjImages[2];
     uint32_t surroundProjImageCount[2];
+    OverlayDanmakuProjPoolState projPool;
     int surroundProjAllocW;
     int surroundProjAllocH;
     int surroundProjDrawW[2];

@@ -62,10 +62,13 @@
 // Hinged ABOVE/BELOW strip facing tilt cap (deg relative to screen) & rigid-cylinder hinge deviation limit (m)
 #define OVERLAY_STRIP_MAX_HINGE_TILT_DEG  35.0f
 #define OVERLAY_STRIP_CYL_HINGE_DEV_MAX_M 0.002f
-// Narrowed per-eye conical projection FOV margin (deg) and per-eye texture size bounds
-#define OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG 0.75f
-#define OVERLAY_DANMAKU_PROJ_MAX_DIM        4096
-#define OVERLAY_DANMAKU_PROJ_MIN_DIM        64
+// Narrowed per-eye conical projection FOV margin (deg), texture size bounds, area cap & shrink hysteresis
+#define OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG  0.75f
+#define OVERLAY_DANMAKU_PROJ_MAX_DIM         4096
+#define OVERLAY_DANMAKU_PROJ_MIN_DIM         64
+#define OVERLAY_DANMAKU_PROJ_MAX_PIXELS      2500000
+#define OVERLAY_DANMAKU_PROJ_SHRINK_DELAY_NS 10000000000LL
+#define OVERLAY_DANMAKU_PROJ_SRC_MAX_MIP_LVL 3
 // Off-picture soft dark backing (#0E0F12, 2 deg soft edges, max 40%, 300 ms ease, §6.13)
 #define OVERLAY_BACKING_MAX_ALPHA         0.40f
 #define OVERLAY_BACKING_FEATHER_DEG       2.0f
@@ -508,13 +511,44 @@ typedef struct {
 
 // Computes a per-eye narrowed asymmetric projection FOV tightly covering all visible segments
 // of `surf` inside `eyeFullFov` (+ `marginDeg` guard band) and the pixel viewport achieving
-// >= headset native density in both axes (capped at 4096, glMaxTexSize, and runtime maxEye).
+// >= headset native density in both axes (capped at 4096, glMaxTexSize, runtime maxEye, and
+// OVERLAY_DANMAKU_PROJ_MAX_PIXELS total area per eye by lowering density uniformly).
 int overlayComputeDanmakuProjView(const OverlaySurfaceGeom* surf,
                                   XrPosef eyePose, XrFovf eyeFullFov,
                                   int recommendedEyeW, int recommendedEyeH,
                                   int maxEyeW, int maxEyeH, int glMaxTexSize,
                                   float marginDeg,
                                   OverlayDanmakuProjView* out);
+
+// Per-eye projection swapchain grow/shrink pool state (caps total area <= 2.5 MP and shrinks
+// back down after OVERLAY_DANMAKU_PROJ_SHRINK_DELAY_NS continuously below half allocated area).
+typedef struct {
+    int allocW;
+    int allocH;
+    int64_t underHalfSinceNs;
+} OverlayDanmakuProjPoolState;
+
+void overlayDanmakuProjPoolInit(OverlayDanmakuProjPoolState* st);
+int overlayStepDanmakuProjPool(OverlayDanmakuProjPoolState* st,
+                               int wantW, int wantH,
+                               int maxCapW, int maxCapH,
+                               int dragging, int64_t nowNs,
+                               int* outNewW, int* outNewH);
+
+// Separates layout/input zone-active state from per-frame layer submission so off-FOV conical
+// projection culling never disturbs subtitles, control bar yield, toasts, or zone drags, and
+// never falls through to the direct cylinder/quad branch when a conical projection was culled.
+typedef struct {
+    int zoneActive;       // 1 whenever danmaku is enabled, laid out, and has content or outline
+    int submitProjLayer;  // 1 -> submit conical XrCompositionLayerProjection this frame
+    int submitDirectEyes; // 0/1/2 -> direct cylinder/quad eye layers; always 0 when useConicalProj
+} OverlayDanmakuFrameState;
+
+void overlayResolveDanmakuFrameState(int glReady, int surfaceValid,
+                                     int visibleItems, int showOutline,
+                                     int useConicalProj, int projRendered,
+                                     int requestedEyes, int directDrawnEyes,
+                                     OverlayDanmakuFrameState* out);
 
 // Places the danmaku zone physically at real mid distance `midDistM` (§6.13):
 // - ABOVE/BELOW strips hinge on the edge nearest the screen and pitch toward screenPlacementOrigin()

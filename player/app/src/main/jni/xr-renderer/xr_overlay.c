@@ -2090,6 +2090,19 @@ int overlayComputeDanmakuProjView(const OverlaySurfaceGeom* surf,
     if (w < OVERLAY_DANMAKU_PROJ_MIN_DIM) w = OVERLAY_DANMAKU_PROJ_MIN_DIM;
     if (h < OVERLAY_DANMAKU_PROJ_MIN_DIM) h = OVERLAY_DANMAKU_PROJ_MIN_DIM;
 
+    // Cap total per-eye pixel area (<= 2.5 MP) so extreme head roll lowers density uniformly
+    // rather than ballooning swapchain VRAM.
+    int64_t area = (int64_t)w * (int64_t)h;
+    if (area > (int64_t)OVERLAY_DANMAKU_PROJ_MAX_PIXELS) {
+        float scale = sqrtf((float)OVERLAY_DANMAKU_PROJ_MAX_PIXELS / (float)area);
+        w = ((int)floorf((float)w * scale)) & ~3;
+        h = ((int)floorf((float)h * scale)) & ~3;
+        if (w < OVERLAY_DANMAKU_PROJ_MIN_DIM) w = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+        if (h < OVERLAY_DANMAKU_PROJ_MIN_DIM) h = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+        cappedX = 1;
+        cappedY = 1;
+    }
+
     out->visible = 1;
     out->fov.angleLeft = angleLeft;
     out->fov.angleRight = angleRight;
@@ -2106,6 +2119,145 @@ int overlayComputeDanmakuProjView(const OverlaySurfaceGeom* surf,
     out->cappedX = cappedX;
     out->cappedY = cappedY;
     return 1;
+}
+
+static void computeProjPoolBucket(int wantW, int wantH, int maxCapW, int maxCapH,
+                                  int* outW, int* outH) {
+    int bw = ((wantW + 128) + 255) & ~255;
+    int bh = ((wantH + 128) + 127) & ~127;
+    if (bw > maxCapW) bw = maxCapW;
+    if (bh > maxCapH) bh = maxCapH;
+    if (bw < 256) bw = 256 < maxCapW ? 256 : maxCapW;
+    if (bh < 128) bh = 128 < maxCapH ? 128 : maxCapH;
+
+    if ((int64_t)bw * (int64_t)bh > (int64_t)OVERLAY_DANMAKU_PROJ_MAX_PIXELS) {
+        bw = (wantW + 63) & ~63;
+        bh = (wantH + 63) & ~63;
+        if (bw > maxCapW) bw = maxCapW;
+        if (bh > maxCapH) bh = maxCapH;
+        if (bw < OVERLAY_DANMAKU_PROJ_MIN_DIM) bw = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+        if (bh < OVERLAY_DANMAKU_PROJ_MIN_DIM) bh = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+    }
+    int64_t area = (int64_t)bw * (int64_t)bh;
+    if (area > (int64_t)OVERLAY_DANMAKU_PROJ_MAX_PIXELS) {
+        float scale = sqrtf((float)OVERLAY_DANMAKU_PROJ_MAX_PIXELS / (float)area);
+        bw = ((int)floorf((float)bw * scale)) & ~3;
+        bh = ((int)floorf((float)bh * scale)) & ~3;
+        if (bw < OVERLAY_DANMAKU_PROJ_MIN_DIM) bw = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+        if (bh < OVERLAY_DANMAKU_PROJ_MIN_DIM) bh = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+    }
+    *outW = bw;
+    *outH = bh;
+}
+
+void overlayDanmakuProjPoolInit(OverlayDanmakuProjPoolState* st) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+int overlayStepDanmakuProjPool(OverlayDanmakuProjPoolState* st,
+                               int wantW, int wantH,
+                               int maxCapW, int maxCapH,
+                               int dragging, int64_t nowNs,
+                               int* outNewW, int* outNewH) {
+    if (st == NULL) {
+        return 0;
+    }
+    int capW = maxCapW > OVERLAY_DANMAKU_PROJ_MIN_DIM ? maxCapW : OVERLAY_DANMAKU_PROJ_MAX_DIM;
+    int capH = maxCapH > OVERLAY_DANMAKU_PROJ_MIN_DIM ? maxCapH : OVERLAY_DANMAKU_PROJ_MAX_DIM;
+    if (capW > OVERLAY_DANMAKU_PROJ_MAX_DIM) capW = OVERLAY_DANMAKU_PROJ_MAX_DIM;
+    if (capH > OVERLAY_DANMAKU_PROJ_MAX_DIM) capH = OVERLAY_DANMAKU_PROJ_MAX_DIM;
+
+    int ww = wantW < OVERLAY_DANMAKU_PROJ_MIN_DIM ? OVERLAY_DANMAKU_PROJ_MIN_DIM : (wantW > capW ? capW : wantW);
+    int wh = wantH < OVERLAY_DANMAKU_PROJ_MIN_DIM ? OVERLAY_DANMAKU_PROJ_MIN_DIM : (wantH > capH ? capH : wantH);
+    int64_t wantArea = (int64_t)ww * (int64_t)wh;
+    if (wantArea > (int64_t)OVERLAY_DANMAKU_PROJ_MAX_PIXELS) {
+        float s = sqrtf((float)OVERLAY_DANMAKU_PROJ_MAX_PIXELS / (float)wantArea);
+        ww = ((int)floorf((float)ww * s)) & ~3;
+        wh = ((int)floorf((float)wh * s)) & ~3;
+        if (ww < OVERLAY_DANMAKU_PROJ_MIN_DIM) ww = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+        if (wh < OVERLAY_DANMAKU_PROJ_MIN_DIM) wh = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+        wantArea = (int64_t)ww * (int64_t)wh;
+    }
+
+    int bw = 0, bh = 0;
+    computeProjPoolBucket(ww, wh, capW, capH, &bw, &bh);
+
+    if (st->allocW <= 0 || st->allocH <= 0) {
+        st->allocW = bw;
+        st->allocH = bh;
+        st->underHalfSinceNs = 0;
+        if (outNewW != NULL) *outNewW = bw;
+        if (outNewH != NULL) *outNewH = bh;
+        return 1;
+    }
+
+    if (ww > st->allocW || wh > st->allocH) {
+        st->underHalfSinceNs = 0;
+        // Combine axes only if the resulting bounding box stays within the 2.5 MP area cap;
+        // otherwise adopt the tight orientation bucket directly (prevents head-roll VRAM bloat).
+        int combW = st->allocW > bw ? st->allocW : bw;
+        int combH = st->allocH > bh ? st->allocH : bh;
+        int targetW = bw;
+        int targetH = bh;
+        if ((int64_t)combW * (int64_t)combH <= (int64_t)OVERLAY_DANMAKU_PROJ_MAX_PIXELS) {
+            targetW = combW;
+            targetH = combH;
+        }
+        st->allocW = targetW;
+        st->allocH = targetH;
+        if (outNewW != NULL) *outNewW = targetW;
+        if (outNewH != NULL) *outNewH = targetH;
+        return 1;
+    }
+
+    int64_t allocArea = (int64_t)st->allocW * (int64_t)st->allocH;
+    int64_t bucketArea = (int64_t)bw * (int64_t)bh;
+    if (wantArea * 2 < allocArea && bucketArea < allocArea) {
+        if (st->underHalfSinceNs == 0) {
+            st->underHalfSinceNs = nowNs;
+        }
+        else if (!dragging && nowNs - st->underHalfSinceNs >= OVERLAY_DANMAKU_PROJ_SHRINK_DELAY_NS) {
+            st->allocW = bw;
+            st->allocH = bh;
+            st->underHalfSinceNs = 0;
+            if (outNewW != NULL) *outNewW = bw;
+            if (outNewH != NULL) *outNewH = bh;
+            return 1;
+        }
+    }
+    else {
+        st->underHalfSinceNs = 0;
+    }
+
+    if (outNewW != NULL) *outNewW = st->allocW;
+    if (outNewH != NULL) *outNewH = st->allocH;
+    return 0;
+}
+
+void overlayResolveDanmakuFrameState(int glReady, int surfaceValid,
+                                     int visibleItems, int showOutline,
+                                     int useConicalProj, int projRendered,
+                                     int requestedEyes, int directDrawnEyes,
+                                     OverlayDanmakuFrameState* out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!glReady || !surfaceValid || (visibleItems <= 0 && !showOutline)) {
+        return;
+    }
+    out->zoneActive = 1;
+    if (useConicalProj) {
+        out->submitProjLayer = projRendered ? 1 : 0;
+        out->submitDirectEyes = 0;
+    }
+    else {
+        out->submitProjLayer = 0;
+        out->submitDirectEyes = overlayResolveSubmittedDanmakuEyes(requestedEyes, directDrawnEyes);
+    }
 }
 
 // Computes the hinged pitch angle around screenPose's local +X axis for an ABOVE or BELOW strip,

@@ -3906,7 +3906,7 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     int paletteBusy = ctx->palette.dragging || ctx->paletteSliderDragging
             || f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE;
     int dmReady = ctx->danmaku.pipe.enabled && ctx->danmaku.lastSurfaceValid
-            && ctx->danmaku.drawnEyes > 0
+            && ctx->danmaku.zoneActive
             && (ctx->dmZoneDrag.active || ctx->danmaku.outlineRequested > DANMAKU_OUTLINE_NONE);
     int eligible = dmReady && !modalOpen && !ctx->screenCtrl.adjustActive
             && (ctx->dmZoneDrag.active || (ctx->grabMode == GRAB_NONE && !paletteBusy));

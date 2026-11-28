@@ -89,6 +89,7 @@ static void cleanupDanmakuGlResources(XrCtx* ctx) {
     }
     dm->projSrcW = 0;
     dm->projSrcH = 0;
+    overlayDanmakuProjPoolInit(&dm->projPool);
     dm->surroundProjAllocW = 0;
     dm->surroundProjAllocH = 0;
     dm->surroundProjReady = 0;
@@ -100,6 +101,7 @@ static void cleanupDanmakuGlResources(XrCtx* ctx) {
     dm->lastProjLogAllocW = 0;
     dm->lastProjLogAllocH = 0;
     dm->drawnSurroundProj = 0;
+    dm->zoneActive = 0;
     if (dm->vao != 0) {
         glDeleteVertexArrays(1, &dm->vao);
         dm->vao = 0;
@@ -403,6 +405,7 @@ void danmakuInit(XrCtx* ctx) {
     dm->backingMode = DANMAKU_BACKING_AUTO;
     dm->shadowOn = 0;
     dm->lastProjLogPos = -1;
+    overlayDanmakuProjPoolInit(&dm->projPool);
     overlayPosFadeInit(&dm->posFade);
     overlayStripSideInit(&dm->stripSide);
     dm->drawnTexW = 2800;
@@ -665,6 +668,7 @@ static int ensureDanmakuProjGl(XrCtx* ctx) {
         }
         dm->surroundProjVpUniform = glGetUniformLocation(dm->surroundProjProg, "u_viewProj");
         dm->surroundProjTexUniform = glGetUniformLocation(dm->surroundProjProg, "u_tex");
+        dm->surroundProjUvClampUniform = glGetUniformLocation(dm->surroundProjProg, "u_uvClamp");
     }
     if (dm->surroundProjVao == 0) {
         uint16_t indices[OVERLAY_SURROUND_MAX_SEGMENTS * 6];
@@ -696,13 +700,16 @@ static int ensureDanmakuProjGl(XrCtx* ctx) {
     return 1;
 }
 
-// Ensures private GL_RGBA8 mipmapped source textures sized to exact (texW x texH) so
-// glGenerateMipmap + trilinear/aniso filtering eliminates scrolling shimmer without edge bleed.
-static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCount) {
+// Ensures private GL_RGBA8 mipmapped source textures allocated in bucketed size steps
+// (never reallocating while dragging) with capped mip level (<= 3) and trilinear/aniso filtering.
+static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCount, int dragging) {
     DanmakuState* dm = &ctx->danmaku;
     int needCount = eyeSrcCount == 2 ? 2 : 1;
-    int sizeChanged = (dm->projSrcW != texW || dm->projSrcH != texH);
-    if (!sizeChanged) {
+    int targetW = dm->projSrcW;
+    int targetH = dm->projSrcH;
+    int needResize = overlaySelectDanmakuSwapchainBucket(texW, texH, dm->projSrcW, dm->projSrcH,
+                                                        dragging, &targetW, &targetH);
+    if (!needResize && dm->projSrcW > 0 && dm->projSrcH > 0) {
         int allPresent = 1;
         for (int e = 0; e < needCount; e++) {
             if (dm->projSrcTex[e] == 0) {
@@ -714,7 +721,7 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
             return 1;
         }
     }
-    if (sizeChanged) {
+    if (needResize) {
         for (int e = 0; e < 2; e++) {
             if (dm->projSrcTex[e] != 0) {
                 glDeleteTextures(1, &dm->projSrcTex[e]);
@@ -736,14 +743,15 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, OVERLAY_DANMAKU_PROJ_SRC_MAX_MIP_LVL);
         if (ctx->roomAnisotropy > 1.0f) {
             glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, ctx->roomAnisotropy);
         }
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texW, texH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, targetW, targetH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glGenerateMipmap(GL_TEXTURE_2D);
         GLenum err = glGetError();
         if (dm->projSrcTex[e] == 0 || err != GL_NO_ERROR) {
-            LOGW("depth3d: danmaku projSrcTex[%d] %dx%d alloc failed (glErr=0x%x)", e, texW, texH, err);
+            LOGW("depth3d: danmaku projSrcTex[%d] %dx%d alloc failed (glErr=0x%x)", e, targetW, targetH, err);
             for (int k = 0; k < 2; k++) {
                 if (dm->projSrcTex[k] != 0) {
                     glDeleteTextures(1, &dm->projSrcTex[k]);
@@ -756,12 +764,13 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
             return 0;
         }
     }
-    dm->projSrcW = texW;
-    dm->projSrcH = texH;
+    dm->projSrcW = targetW;
+    dm->projSrcH = targetH;
     return 1;
 }
 
-static int ensureDanmakuProjSwapchains(XrCtx* ctx, int wantW, int wantH) {
+static int ensureDanmakuProjSwapchains(XrCtx* ctx, int wantW, int wantH,
+                                       int dragging, int64_t frameMonoNs) {
     DanmakuState* dm = &ctx->danmaku;
     if (dm->surroundProjFailed) {
         return 0;
@@ -775,24 +784,21 @@ static int ensureDanmakuProjSwapchains(XrCtx* ctx, int wantW, int wantH) {
     if (maxCapW < OVERLAY_DANMAKU_PROJ_MIN_DIM) maxCapW = OVERLAY_DANMAKU_PROJ_MIN_DIM;
     if (maxCapH < OVERLAY_DANMAKU_PROJ_MIN_DIM) maxCapH = OVERLAY_DANMAKU_PROJ_MIN_DIM;
 
-    int clampedW = wantW > maxCapW ? maxCapW : wantW;
-    int clampedH = wantH > maxCapH ? maxCapH : wantH;
-    if (dm->surroundProjSwapchain[0] != XR_NULL_HANDLE
-            && dm->surroundProjSwapchain[1] != XR_NULL_HANDLE
-            && clampedW <= dm->surroundProjAllocW
-            && clampedH <= dm->surroundProjAllocH) {
-        return 1;
+    if (dm->surroundProjSwapchain[0] == XR_NULL_HANDLE
+            || dm->surroundProjSwapchain[1] == XR_NULL_HANDLE) {
+        overlayDanmakuProjPoolInit(&dm->projPool);
     }
 
-    // Grow-only bucketed allocation with modest headroom so head movement does not thrash swapchains
-    int bucketW = ((clampedW + 128) + 255) & ~255;
-    int bucketH = ((clampedH + 128) + 127) & ~127;
-    if (bucketW < dm->surroundProjAllocW) bucketW = dm->surroundProjAllocW;
-    if (bucketH < dm->surroundProjAllocH) bucketH = dm->surroundProjAllocH;
-    if (bucketW > maxCapW) bucketW = maxCapW;
-    if (bucketH > maxCapH) bucketH = maxCapH;
-    if (bucketW < 256) bucketW = 256;
-    if (bucketH < 128) bucketH = 128;
+    int bucketW = dm->surroundProjAllocW;
+    int bucketH = dm->surroundProjAllocH;
+    int needRealloc = overlayStepDanmakuProjPool(&dm->projPool, wantW, wantH,
+                                                 maxCapW, maxCapH, dragging, frameMonoNs,
+                                                 &bucketW, &bucketH);
+    if (!needRealloc
+            && dm->surroundProjSwapchain[0] != XR_NULL_HANDLE
+            && dm->surroundProjSwapchain[1] != XR_NULL_HANDLE) {
+        return 1;
+    }
 
     for (int eye = 0; eye < 2; eye++) {
         destroyArtSwapchain(ctx, &dm->surroundProjSwapchain[eye], &dm->surroundProjImages[eye]);
@@ -811,6 +817,7 @@ static int ensureDanmakuProjSwapchains(XrCtx* ctx, int wantW, int wantH) {
                 destroyArtSwapchain(ctx, &dm->surroundProjSwapchain[k], &dm->surroundProjImages[k]);
                 dm->surroundProjImageCount[k] = 0;
             }
+            overlayDanmakuProjPoolInit(&dm->projPool);
             dm->surroundProjFailed = 1;
             return 0;
         }
@@ -829,7 +836,7 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
                                           const OverlayDanmakuZoneLayout* renderLayout,
                                           float midPhiDeg, float farRelPhi,
                                           int visible, int showOutline, int outlineMode,
-                                          int texW, int texH, int eyeSrcCount,
+                                          int texW, int texH, int eyeSrcCount, int dragging,
                                           float backingFeatherU, float backingFeatherV,
                                           float posFadeAlpha, float effOpacity,
                                           float zoneVMin, float zoneVMax,
@@ -888,44 +895,52 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
         return 0;
     }
 
-    if (!ensureDanmakuProjSrcTex(ctx, texW, texH, eyeSrcCount)
-            || !ensureDanmakuProjSwapchains(ctx, maxWantW, maxWantH)) {
+    if (!ensureDanmakuProjSrcTex(ctx, texW, texH, eyeSrcCount, dragging)
+            || !ensureDanmakuProjSwapchains(ctx, maxWantW, maxWantH, dragging, frameMonoNs)) {
         return 0;
     }
+
+    // Clamp active draw sub-rect inside current bucketed projSrcTex (drag may temporarily exceed)
+    int drawTexW = texW > dm->projSrcW ? dm->projSrcW : texW;
+    int drawTexH = texH > dm->projSrcH ? dm->projSrcH : texH;
 
     // Log resulting angular density once per configuration
     int logEye = pv[0].visible ? 0 : 1;
     if (dm->lastProjLogPos != renderLayout->effectivePos
-            || dm->lastProjLogTexW != texW || dm->lastProjLogTexH != texH
+            || dm->lastProjLogTexW != drawTexW || dm->lastProjLogTexH != drawTexH
             || dm->lastProjLogAllocW != dm->surroundProjAllocW
             || dm->lastProjLogAllocH != dm->surroundProjAllocH) {
         dm->lastProjLogPos = renderLayout->effectivePos;
-        dm->lastProjLogTexW = texW;
-        dm->lastProjLogTexH = texH;
+        dm->lastProjLogTexW = drawTexW;
+        dm->lastProjLogTexH = drawTexH;
         dm->lastProjLogAllocW = dm->surroundProjAllocW;
         dm->lastProjLogAllocH = dm->surroundProjAllocH;
         LOGI("depth3d: danmaku proj cfg pos=%d fov=%.1fx%.1f deg vp=%dx%d (alloc %dx%d) "
-             "density=%.1fx%.1f px/deg (native %.1fx%.1f, src %dx%d)%s",
+             "density=%.1fx%.1f px/deg (native %.1fx%.1f, src %dx%d in %dx%d)%s",
              renderLayout->effectivePos,
              pv[logEye].fovWDeg, pv[logEye].fovHDeg,
              pv[logEye].width, pv[logEye].height,
              dm->surroundProjAllocW, dm->surroundProjAllocH,
              pv[logEye].pxPerDegX, pv[logEye].pxPerDegY,
              pv[logEye].nativePxPerDegX, pv[logEye].nativePxPerDegY,
-             texW, texH,
+             drawTexW, drawTexH, dm->projSrcW, dm->projSrcH,
              (pv[logEye].cappedX || pv[logEye].cappedY) ? " [capped]" : "");
     }
 
-    // 1. Render danmaku eye texture(s) into exact-sized private GL_RGBA8 texture(s) & build mipmaps
+    // 1. Render danmaku eye texture(s) into bucketed GL_RGBA8 projSrcTex sub-rect & build mips:
+    //    clear the full bucket to transparent (0,0,0,0) first so unused area never bleeds into mips.
     int srcCount = eyeSrcCount == 2 ? 2 : 1;
     for (int e = 0; e < srcCount; e++) {
         glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                dm->projSrcTex[e], 0);
+        glViewport(0, 0, dm->projSrcW, dm->projSrcH);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
         float eyeSign = srcCount == 1 ? 0.0f : (e == 0 ? 1.0f : -1.0f);
         renderDanmakuEyePasses(dm, renderLayout, midPhiDeg, farRelPhi,
                                visible, showOutline, outlineMode,
-                               texW, texH, eyeSign,
+                               drawTexW, drawTexH, eyeSign,
                                backingFeatherU, backingFeatherV,
                                posFadeAlpha, effOpacity, zoneVMin, zoneVMax);
         // Detach before glGenerateMipmap to avoid FBO feedback hazards on mobile GPUs
@@ -935,7 +950,9 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
         glGenerateMipmap(GL_TEXTURE_2D);
     }
 
-    // 2. Build N watertight flat trapezoid vertices (projective u*w, v*w, w with exact [0..1] UV)
+    // 2. Build N watertight flat trapezoid vertices with sub-rect UV scale inside projSrcTex
+    float uScale = dm->projSrcW > 0 ? ((float)drawTexW / (float)dm->projSrcW) : 1.0f;
+    float vScale = dm->projSrcH > 0 ? ((float)drawTexH / (float)dm->projSrcH) : 1.0f;
     for (int i = 0; i < segCount; i++) {
         const OverlaySurroundSegment* s = &segs[i];
         float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
@@ -950,10 +967,10 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
             {  hwb, -hh, 0.0f }  // bottom-right
         };
         float uvqCorners[4][3] = {
-            { s->u0 * topW, topW, topW },
-            { s->u1 * topW, topW, topW },
-            { s->u0 * botW, 0.0f, botW },
-            { s->u1 * botW, 0.0f, botW }
+            { s->u0 * uScale * topW, vScale * topW, topW },
+            { s->u1 * uScale * topW, vScale * topW, topW },
+            { s->u0 * uScale * botW, 0.0f,          botW },
+            { s->u1 * uScale * botW, 0.0f,          botW }
         };
         float* vDst = dm->surroundVerts + i * 4 * 6;
         for (int c = 0; c < 4; c++) {
@@ -975,6 +992,14 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
     glUseProgram(dm->surroundProjProg);
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(dm->surroundProjTexUniform, 0);
+    // Clamp UVs half a texel inside the active sub-rect to prevent sub-rect border bleed
+    float halfU = dm->projSrcW > 0 ? (0.5f / (float)dm->projSrcW) : 0.0f;
+    float halfV = dm->projSrcH > 0 ? (0.5f / (float)dm->projSrcH) : 0.0f;
+    float maxU = uScale - halfU;
+    float maxV = vScale - halfV;
+    if (maxU < halfU) maxU = halfU;
+    if (maxV < halfV) maxV = halfV;
+    glUniform4f(dm->surroundProjUvClampUniform, halfU, halfV, maxU, maxV);
 
     // 3. Render each eye into its own narrowed-FOV projection swapchain
     int acquired[ROOM_EYES] = { 0, 0 };
@@ -1297,6 +1322,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     int showOutline = (wantEnabled && outlineMode > DANMAKU_OUTLINE_NONE
             && renderLayout->effectivePos != DANMAKU_POS_SURROUND) ? 1 : 0;
     if (!dm->glReady || !dm->lastSurfaceValid || (visible == 0 && !showOutline)) {
+        dm->zoneActive = 0;
         dm->drawnEyes = 0;
         dm->drawnShadow = 0;
         dm->drawnSurroundProj = 0;
@@ -1323,7 +1349,6 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     // (when a rigid tilted cylinder would pull the hinge edge > 2 mm off the screen edge) render
     // into a single stereo projection layer of watertight trapezoid segments.
     int needConicalProj = dm->lastSurface.useConicalProjection ? 1 : 0;
-    int drawnSurroundProj = 0;
 
     if (visible > 0) {
         glBindBuffer(GL_ARRAY_BUFFER, dm->instVbo);
@@ -1353,20 +1378,17 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float zoneVMin = renderLayout->texMarginV;
     float zoneVMax = 1.0f - renderLayout->texMarginV;
 
-    int submittedEyes = 0;
+    int projRendered = 0;
+    int directDrawn = 0;
     if (needConicalProj) {
         if (!dm->surroundProjFailed) {
-            int ok = renderConicalDanmakuProjection(
+            projRendered = renderConicalDanmakuProjection(
                     ctx, dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
                     visible, showOutline, outlineMode,
-                    texW, texH, eyeCount,
+                    texW, texH, eyeCount, dragging,
                     backingFeatherU, backingFeatherV,
                     posFadeAlpha, effOpacity, zoneVMin, zoneVMax,
                     viewSpace, frameMonoNs);
-            if (ok) {
-                drawnSurroundProj = 1;
-                submittedEyes = eyeCount;
-            }
         }
         if (dm->surroundProjFailed) {
             // Fall back to coplanar strip or previous vertical surround cylinder/quad so danmaku
@@ -1387,7 +1409,6 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     }
 
     if (!needConicalProj && dm->lastSurfaceValid) {
-        int drawn = 0;
         for (int eye = 0; eye < eyeCount; eye++) {
             uint32_t imgIdx = 0;
             if (!acquireAndWaitDanmakuChain(dm, dm->eyeSwapchain[eye], frameMonoNs,
@@ -1405,16 +1426,20 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                    posFadeAlpha, effOpacity, zoneVMin, zoneVMax);
             XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
             xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel);
-            drawn++;
+            directDrawn++;
         }
-        // B5: Submit danmaku layers ONLY when ALL requested eyes succeeded; never submit eye 0 as mono
-        // if stereo eye 1 failed acquire!
-        submittedEyes = overlayResolveSubmittedDanmakuEyes(eyeCount, drawn);
     }
+
+    OverlayDanmakuFrameState frameState;
+    overlayResolveDanmakuFrameState(dm->glReady, dm->lastSurfaceValid,
+                                    visible, showOutline,
+                                    needConicalProj, projRendered,
+                                    eyeCount, directDrawn, &frameState);
+    int anyLayerSubmitted = (frameState.submitProjLayer || frameState.submitDirectEyes > 0) ? 1 : 0;
 
     // Optional screen-plane drop shadow (default OFF, 1 lazily-allocated layer when enabled & overlapping picture)
     int drawnShadow = 0;
-    if (submittedEyes > 0 && dm->shadowOn && visible > 0 && overlapsPicture
+    if (anyLayerSubmitted && dm->shadowOn && visible > 0 && overlapsPicture
             && renderLayout->picU0 < renderLayout->picU1
             && renderLayout->picV0 < renderLayout->picV1
             && ensureDanmakuShadowResources(ctx)) {
@@ -1453,9 +1478,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     glBindVertexArray(0);
     glDisable(GL_BLEND);
 
-    dm->drawnEyes = submittedEyes;
+    dm->zoneActive = frameState.zoneActive;
+    dm->drawnEyes = frameState.submitDirectEyes;
     dm->drawnShadow = drawnShadow;
-    dm->drawnSurroundProj = (submittedEyes > 0 && drawnSurroundProj) ? 1 : 0;
+    dm->drawnSurroundProj = frameState.submitProjLayer;
     dm->drawnTexW = texW;
     dm->drawnTexH = texH;
     dm->drawnAreaBotFrac = dm->areaBotFrac;

@@ -1184,15 +1184,16 @@ const char* const DANMAKU_SHADOW_FRAGMENT_SRC =
 
 // Segmented conical-frustum danmaku projection pass (used by conical SURROUND and hinged curved
 // ABOVE/BELOW strips): renders N watertight flat trapezoid segments into a single stereo
-// projection layer using projective (u*q, v*q, q) coordinates so trapezoids map cleanly without
-// diagonal shear.
+// projection layer using highp projective (u*q, v*q, q) coordinates so trapezoids map cleanly
+// without diagonal shear or FP16 UV shimmer on 3072-wide source textures, clamped half a texel
+// inside the active sub-rect (u_uvClamp) to prevent mipmap border bleed.
 const char* const DANMAKU_SURROUND_FALLBACK_VERTEX_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
     "layout(location = 0) in vec3 a_pos;\n"
     "layout(location = 1) in vec3 a_uvq;\n"
     "uniform mat4 u_viewProj;\n"
-    "out vec3 v_uvq;\n"
+    "out highp vec3 v_uvq;\n"
     "void main() {\n"
     "    gl_Position = u_viewProj * vec4(a_pos, 1.0);\n"
     "    v_uvq = a_uvq;\n"
@@ -1200,12 +1201,14 @@ const char* const DANMAKU_SURROUND_FALLBACK_VERTEX_SRC =
 
 const char* const DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC =
     "#version 300 es\n"
-    "precision mediump float;\n"
-    "in vec3 v_uvq;\n"
+    "precision highp float;\n"
+    "in highp vec3 v_uvq;\n"
     "uniform sampler2D u_tex;\n"
+    "uniform highp vec4 u_uvClamp;\n"
     "out vec4 fragColor;\n"
     "void main() {\n"
-    "    vec2 uv = v_uvq.xy / max(v_uvq.z, 1e-5);\n"
+    "    highp vec2 uv = v_uvq.xy / max(v_uvq.z, 1e-5);\n"
+    "    uv = clamp(uv, u_uvClamp.xy, u_uvClamp.zw);\n"
     "    vec4 c = texture(u_tex, uv);\n"
     "    if (c.a <= 0.002) discard;\n"
     "    fragColor = c;\n"

@@ -670,7 +670,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     }
     DanmakuState* dm = &ctx->danmaku;
     int eyeCount = dm->drawnEyes;
-    if (eyeCount <= 0 || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
+    int hasAnyLayer = (dm->drawnSurroundProj || eyeCount > 0) ? 1 : 0;
+    if (!hasAnyLayer || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
         return;
     }
     if (eyeCount > 2) eyeCount = 2;
@@ -752,8 +753,12 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         return;
     }
 
-    // 2. Danmaku eye layer(s) physically positioned at d_mid with dynamic texW x texH sub-rect
+    // 3. Direct cylinder / quad eye layer(s) physically positioned at d_mid.
+    //    Never enter this branch when the surface uses conical projection (even if off-FOV culled).
     const OverlaySurfaceGeom* surf = &dm->lastSurface;
+    if (surf->useConicalProjection || eyeCount <= 0) {
+        return;
+    }
     for (int eye = 0; eye < eyeCount; eye++) {
         if (dm->eyeSwapchain[eye] == XR_NULL_HANDLE) {
             continue;
@@ -899,7 +904,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             scfg.contentHeightFrac = ctx->subtitleContentFrac;
             scfg.reserveHeightFrac = ctx->subtitleReserveFrac;
             scfg.inPicturePosDeg = ctx->subtitlePosDeg;
-            scfg.aboveDanmakuActive = (ctx->danmaku.drawnEyes > 0
+            scfg.aboveDanmakuActive = (ctx->danmaku.zoneActive
                     && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
             scfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
             overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
@@ -1789,7 +1794,7 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // tests it: a press aimed through it lands on whatever is behind. It shows
 // while the notice it was drawn for is the one up, and fades out after.
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
-    int dmActive = ctx->localMedia && ctx->danmaku.drawnEyes > 0;
+    int dmActive = ctx->localMedia && ctx->danmaku.zoneActive;
     int dmEffPos = ctx->danmaku.lastLayout.effectivePos;
     float dmTopElev = ctx->danmaku.lastLayout.topElevDeg;
     float dmBotElev = ctx->danmaku.lastLayout.botElevDeg;
@@ -2312,7 +2317,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // danmaku strip (and if that exceeds +55 deg, overlayResolveSubtitleBelowPlacement falls
         // back to in-picture bottom, T8).
         if (subBelowWanted && subLay.fallbackAbove
-                && ctx->danmaku.drawnEyes > 0
+                && ctx->danmaku.zoneActive
                 && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) {
             subCfg.aboveDanmakuActive = 1;
             subCfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
@@ -2322,7 +2327,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ctx->lastSubtitleLayoutValid = 1;
 
         ctx->transportYieldVFrac = overlayComputeControlBarYieldVFracWithSubtitle(
-                ctx->danmaku.drawnEyes > 0,
+                ctx->danmaku.zoneActive,
                 ctx->danmaku.lastLayout.effectivePos,
                 ctx->danmaku.lastLayout.botElevDeg,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0,
@@ -2330,7 +2335,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                 curFov, curVFov, scrCenterElevDeg);
     }
     else if (ctx->localMedia) {
+        ctx->danmaku.zoneActive = 0;
         ctx->danmaku.drawnEyes = 0;
+        ctx->danmaku.drawnSurroundProj = 0;
         ctx->danmaku.drawnShadow = 0;
         ctx->lastSubtitleLayoutValid = 0;
         ctx->transportYieldVFrac = 0.0f;
