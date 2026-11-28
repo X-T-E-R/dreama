@@ -720,8 +720,13 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     }
 
     // 2. Conical projection layer (conical SURROUND band & hinged curved ABOVE/BELOW strips):
-    //    1 stereo projection layer of watertight flat trapezoid segments
-    if (dm->drawnSurroundProj && dm->surroundProjSwapchain != XR_NULL_HANDLE) {
+    //    1 stereo projection layer of watertight flat trapezoid segments with per-eye narrowed FOV
+    //    and native-density dynamic imageRects.
+    if (dm->drawnSurroundProj
+            && dm->surroundProjSwapchain[0] != XR_NULL_HANDLE
+            && dm->surroundProjSwapchain[1] != XR_NULL_HANDLE
+            && dm->surroundProjDrawW[0] > 0 && dm->surroundProjDrawH[0] > 0
+            && dm->surroundProjDrawW[1] > 0 && dm->surroundProjDrawH[1] > 0) {
         XrCompositionLayerProjection* proj = &layers->danmakuSurroundProj;
         memset(proj, 0, sizeof(*proj));
         proj->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
@@ -736,11 +741,11 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             pv->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
             pv->pose = dm->surroundProjViews[eye].pose;
             pv->fov = dm->surroundProjViews[eye].fov;
-            pv->subImage.swapchain = dm->surroundProjSwapchain;
-            pv->subImage.imageRect.offset.x = eye * dm->surroundProjEyeW;
+            pv->subImage.swapchain = dm->surroundProjSwapchain[eye];
+            pv->subImage.imageRect.offset.x = 0;
             pv->subImage.imageRect.offset.y = 0;
-            pv->subImage.imageRect.extent.width = dm->surroundProjEyeW;
-            pv->subImage.imageRect.extent.height = dm->surroundProjEyeH;
+            pv->subImage.imageRect.extent.width = dm->surroundProjDrawW[eye];
+            pv->subImage.imageRect.extent.height = dm->surroundProjDrawH[eye];
             pv->subImage.imageArrayIndex = 0;
         }
         pushLayer(ctx, layers, proj);

@@ -1116,11 +1116,12 @@ typedef struct XrCtx {
     // hands it back
     int recentredInRoom;
     // What the runtime asks for per eye, and the most it will accept, read once
-    // at startup. Only the room has any use for either.
+    // at startup (used by baked rooms and conical danmaku projection sizing).
     int recommendedEyeWidth;
     int recommendedEyeHeight;
     int maxEyeWidth;
     int maxEyeHeight;
+    int glMaxTextureSize;
     // Which Environment Res tier the room draws at, chosen on the Java side
     int envResTier;
 

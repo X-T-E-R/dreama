@@ -62,6 +62,10 @@
 // Hinged ABOVE/BELOW strip facing tilt cap (deg relative to screen) & rigid-cylinder hinge deviation limit (m)
 #define OVERLAY_STRIP_MAX_HINGE_TILT_DEG  35.0f
 #define OVERLAY_STRIP_CYL_HINGE_DEV_MAX_M 0.002f
+// Narrowed per-eye conical projection FOV margin (deg) and per-eye texture size bounds
+#define OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG 0.75f
+#define OVERLAY_DANMAKU_PROJ_MAX_DIM        4096
+#define OVERLAY_DANMAKU_PROJ_MIN_DIM        64
 // Off-picture soft dark backing (#0E0F12, 2 deg soft edges, max 40%, 300 ms ease, §6.13)
 #define OVERLAY_BACKING_MAX_ALPHA         0.40f
 #define OVERLAY_BACKING_FEATHER_DEG       2.0f
@@ -485,15 +489,53 @@ int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float scre
 int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
                                      OverlaySurroundSegment* outSegs, int maxSegs);
 
-// Places the 2 danmaku eye layers physically at real mid distance `midDistM` (§6.13):
-// - Viewer-centred cylinder of radius `midDistM` when `layout->isViewerCylinder != 0`.
-// - Screen-matching coaxial cylinder or flat quad at `midDistM` otherwise, always guaranteed
-//   strictly in front of flat or curved video screens.
+// Per-eye narrowed asymmetric projection frustum and native-density viewport sizing
+// for conical SURROUND and hinged curved ABOVE/BELOW strips.
+typedef struct {
+    int visible;           // 1 if any part of the surface intersects eyeFullFov
+    XrFovf fov;            // narrowed asymmetric FOV (eye pose stays unchanged)
+    int width;             // per-eye render viewport width (px)
+    int height;            // per-eye render viewport height (px)
+    float fovWDeg;         // narrowed horizontal FOV span (deg)
+    float fovHDeg;         // narrowed vertical FOV span (deg)
+    float pxPerDegX;       // resulting horizontal angular density (width / fovWDeg)
+    float pxPerDegY;       // resulting vertical angular density (height / fovHDeg)
+    float nativePxPerDegX; // headset native horizontal density (recommendedEyeW / eyeFullHFovDeg)
+    float nativePxPerDegY; // headset native vertical density (recommendedEyeH / eyeFullVFovDeg)
+    int cappedX;           // 1 if horizontal viewport hit the max-texture / 4096 cap
+    int cappedY;           // 1 if vertical viewport hit the max-texture / 4096 cap
+} OverlayDanmakuProjView;
+
+// Computes a per-eye narrowed asymmetric projection FOV tightly covering all visible segments
+// of `surf` inside `eyeFullFov` (+ `marginDeg` guard band) and the pixel viewport achieving
+// >= headset native density in both axes (capped at 4096, glMaxTexSize, and runtime maxEye).
+int overlayComputeDanmakuProjView(const OverlaySurfaceGeom* surf,
+                                  XrPosef eyePose, XrFovf eyeFullFov,
+                                  int recommendedEyeW, int recommendedEyeH,
+                                  int maxEyeW, int maxEyeH, int glMaxTexSize,
+                                  float marginDeg,
+                                  OverlayDanmakuProjView* out);
+
+// Places the danmaku zone physically at real mid distance `midDistM` (§6.13):
+// - ABOVE/BELOW strips hinge on the edge nearest the screen and pitch toward screenPlacementOrigin()
+//   in all modes (including in-room mode, where strips tilt toward the theater seat), clamped to +/-35 deg.
+// - CROSS and INSIDE stay strictly coplanar with screenPose (pitch-0 bit-exactness holds for
+//   CROSS/INSIDE only).
 int overlayComputeDanmakuZoneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
                                      float screenRadius, int screenCurved, int cylinderSupported,
                                      int roomOn, float screenDistM, float screenCenterElevDeg,
                                      float midDistM, const OverlayDanmakuZoneLayout* layout,
                                      OverlaySurfaceGeom* out);
+
+// Computes the non-projection fallback surface (coplanar strip cylinder/quad or old vertical
+// surround cylinder/quad) when conical projection GL or swapchain setup fails (surroundProjFailed).
+int overlayComputeDanmakuFallbackSurface(Vec3 surroundAnchorPos, XrPosef screenPose,
+                                         float screenWidth, float screenHeight,
+                                         float screenRadius, int screenCurved,
+                                         int cylinderSupported, int roomOn,
+                                         float screenDistM, float screenCenterElevDeg,
+                                         float midDistM, const OverlayDanmakuZoneLayout* layout,
+                                         OverlaySurfaceGeom* out);
 
 // Off-picture soft dark backing auto opacity (§6.13):
 // AUTO: 0.40 * (1 - dimmerAlpha / 0.58) (0 in theater/void), OFF: 0, ON: 0.40; 300 ms ease.
