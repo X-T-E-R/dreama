@@ -16,6 +16,7 @@ import com.limelight.local.media.WebDavSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -58,58 +59,24 @@ data class ScanResult(
 )
 
 /**
- * Lightweight preference store for per-source scan timestamps, per-folder sidecar digests
- * (so adding/editing `.nfo` or artwork triggers incremental re-processing), and the sidecar toggle.
+ * Lightweight preference store for the global sidecar reading toggle.
+ * Per-source timestamps live in Room `library_sources`; per-folder sidecar digests and
+ * suspicious-empty timestamps live in Room `library_folders`.
  */
 interface LibraryScanPrefs {
-    fun getLastSuccessfulScanAt(sourceId: String): Long
-    fun setLastSuccessfulScanAt(sourceId: String, timestampMs: Long)
-    fun getFolderSidecarDigest(sourceId: String, folderPath: String): String? = null
-    fun setFolderSidecarDigest(sourceId: String, folderPath: String, digest: String) {}
-    fun clearSource(sourceId: String)
     fun isSidecarEnabled(): Boolean
     fun setSidecarEnabled(enabled: Boolean)
 }
 
 class SharedPrefsLibraryScanPrefs(private val prefs: SharedPreferences) : LibraryScanPrefs {
-    override fun getLastSuccessfulScanAt(sourceId: String): Long =
-        prefs.getLong("$KEY_LAST_SCAN_PREFIX$sourceId", 0L)
-
-    override fun setLastSuccessfulScanAt(sourceId: String, timestampMs: Long) {
-        prefs.edit().putLong("$KEY_LAST_SCAN_PREFIX$sourceId", timestampMs).apply()
-    }
-
-    override fun getFolderSidecarDigest(sourceId: String, folderPath: String): String? =
-        prefs.getString(digestKey(sourceId, folderPath), null)
-
-    override fun setFolderSidecarDigest(sourceId: String, folderPath: String, digest: String) {
-        prefs.edit().putString(digestKey(sourceId, folderPath), digest).apply()
-    }
-
-    override fun clearSource(sourceId: String) {
-        val digestPrefix = "$KEY_DIGEST_PREFIX$sourceId:"
-        val editor = prefs.edit().remove("$KEY_LAST_SCAN_PREFIX$sourceId")
-        for (k in prefs.all.keys) {
-            if (k.startsWith(digestPrefix)) {
-                editor.remove(k)
-            }
-        }
-        editor.apply()
-    }
-
     override fun isSidecarEnabled(): Boolean = prefs.getBoolean(KEY_SIDECAR_ENABLED, true)
 
     override fun setSidecarEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SIDECAR_ENABLED, enabled).apply()
     }
 
-    private fun digestKey(sourceId: String, folderPath: String): String =
-        "$KEY_DIGEST_PREFIX$sourceId:${TitleNormalizer.sha1Hex(folderPath).take(16)}"
-
     companion object {
         const val PREFS_NAME = "depth3d_library_scan"
-        private const val KEY_LAST_SCAN_PREFIX = "last_scan_at:"
-        private const val KEY_DIGEST_PREFIX = "sidecar_digest:"
         private const val KEY_SIDECAR_ENABLED = "sidecar_enabled"
     }
 }
@@ -117,28 +84,6 @@ class SharedPrefsLibraryScanPrefs(private val prefs: SharedPreferences) : Librar
 class InMemoryLibraryScanPrefs(
     private var sidecarEnabled: Boolean = true,
 ) : LibraryScanPrefs {
-    private val lastScan = ConcurrentHashMap<String, Long>()
-    private val folderDigests = ConcurrentHashMap<String, String>()
-
-    override fun getLastSuccessfulScanAt(sourceId: String): Long = lastScan[sourceId] ?: 0L
-
-    override fun setLastSuccessfulScanAt(sourceId: String, timestampMs: Long) {
-        lastScan[sourceId] = timestampMs
-    }
-
-    override fun getFolderSidecarDigest(sourceId: String, folderPath: String): String? =
-        folderDigests["$sourceId\n$folderPath"]
-
-    override fun setFolderSidecarDigest(sourceId: String, folderPath: String, digest: String) {
-        folderDigests["$sourceId\n$folderPath"] = digest
-    }
-
-    override fun clearSource(sourceId: String) {
-        lastScan.remove(sourceId)
-        val prefix = "$sourceId\n"
-        folderDigests.keys.removeIf { it.startsWith(prefix) }
-    }
-
     override fun isSidecarEnabled(): Boolean = sidecarEnabled
 
     override fun setSidecarEnabled(enabled: Boolean) {
@@ -152,8 +97,9 @@ class InMemoryLibraryScanPrefs(
  * Key guarantees:
  * - IO concurrency limited to 2 (`Dispatchers.IO.limitedParallelism(2)`); CPU parsing/scoring
  *   concurrency limited to 1 (`Dispatchers.Default.limitedParallelism(1)`).
- * - Cooperatively pauses while playback is active (`setPlaybackActive(true)`) or device thermal
- *   status >= `THERMAL_STATUS_MODERATE` (API 29+), issuing zero new network calls or batch DB writes.
+ * - Cooperatively pauses while playback is active (`acquirePlaybackHold` / `setPlaybackActive(true)`)
+ *   or device thermal status >= `THERMAL_STATUS_MODERATE` (API 29+), issuing zero new network calls
+ *   or batch DB writes.
  * - Writes per folder in transactions of at most [BATCH_SIZE] (50) rows; never loads an entire
  *   source's file table into memory at once.
  * - Enforces [MAX_VIDEOS_PER_SOURCE] (20,000) and [MAX_FOLDER_DEPTH] (8).
@@ -174,11 +120,15 @@ class LibraryScanner(
     private val maxFolderDepth: Int = MAX_FOLDER_DEPTH,
     private val maxPlaybackPauseMs: Long = DEFAULT_MAX_PLAYBACK_PAUSE_MS,
     private val suspiciousEmptyFolderThreshold: Int = SUSPICIOUS_EMPTY_FOLDER_THRESHOLD,
+    private val suspiciousEmptyConfirmMs: Long = SUSPICIOUS_EMPTY_CONFIRM_MS,
     private val onClose: (() -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val activeLock = Any()
     private val activeJobs = HashMap<String, ActiveScan>()
+    // Pure in-memory cooldown mirror (epoch ms of last successful scan OR last suspicious-empty
+    // attempt) so `scanIfStale` does zero disk/Room/SharedPreferences IO on the caller thread.
+    private val lastCooldownAtMemory = ConcurrentHashMap<String, Long>()
     private val _progress = MutableStateFlow<Map<String, ScanProgress>>(emptyMap())
 
     val progress: StateFlow<Map<String, ScanProgress>> = _progress.asStateFlow()
@@ -193,10 +143,13 @@ class LibraryScanner(
      */
     fun isImagePrefetchAllowed(): Boolean = imagePrefetchAllowedProvider()
 
-    private class ActiveScan(
-        val deferred: Deferred<ScanResult>,
-        val driver: LibrarySourceDriver,
-    )
+    private class ActiveScan {
+        lateinit var deferred: Deferred<ScanResult>
+        @Volatile
+        var driver: LibrarySourceDriver? = null
+        @Volatile
+        var cancelled: Boolean = false
+    }
 
     private data class CachedNfo(val data: NfoData?)
 
@@ -216,14 +169,19 @@ class LibraryScanner(
      *   before starting the fresh scan.
      */
     fun scanSource(driver: LibrarySourceDriver, fullRescan: Boolean = false): Job =
-        getOrLaunchScan(driver, fullRescan = fullRescan, onlyIfStale = false).deferred
+        getOrLaunchScan(
+            sourceId = driver.sourceId,
+            driverFactory = { driver },
+            fullRescan = fullRescan,
+            onlyIfStale = false,
+        ).deferred
 
     private fun getOrLaunchScan(
-        driver: LibrarySourceDriver,
+        sourceId: String,
+        driverFactory: () -> LibrarySourceDriver,
         fullRescan: Boolean,
         onlyIfStale: Boolean,
     ): ActiveScan {
-        val sourceId = driver.sourceId
         var previousToCancel: ActiveScan? = null
         val entry = synchronized(activeLock) {
             val existing = activeJobs[sourceId]
@@ -235,13 +193,29 @@ class LibraryScanner(
                 activeJobs.remove(sourceId)
             }
             val prev = previousToCancel
-            val deferred = scope.async {
+            val created = ActiveScan()
+            val deferred = scope.async(start = CoroutineStart.LAZY) {
                 if (prev != null) {
                     runCatching { prev.deferred.join() }
                 }
-                runScan(driver, fullRescan = fullRescan, onlyIfStale = onlyIfStale)
+                if (onlyIfStale) {
+                    val existingSource = database.librarySources().get(sourceId)
+                    val cooldownAt = computeCooldownTimestamp(existingSource)
+                    if (cooldownAt > 0L && clock() - cooldownAt < STALE_RESCAN_INTERVAL_MS) {
+                        lastCooldownAtMemory[sourceId] = cooldownAt
+                        return@async ScanResult(sourceId, 0, 0, 0, 0, 0, completed = true)
+                    }
+                }
+                coroutineContext.ensureActive()
+                val driver = driverFactory()
+                created.driver = driver
+                if (created.cancelled || !isActive) {
+                    driver.cancelInFlight()
+                    coroutineContext.ensureActive()
+                }
+                runScan(driver, fullRescan = fullRescan)
             }
-            val created = ActiveScan(deferred, driver)
+            created.deferred = deferred
             activeJobs[sourceId] = created
             deferred.invokeOnCompletion {
                 synchronized(activeLock) {
@@ -250,10 +224,12 @@ class LibraryScanner(
                     }
                 }
             }
+            deferred.start()
             created
         }
         previousToCancel?.let { prev ->
-            prev.driver.cancelInFlight()
+            prev.cancelled = true
+            prev.driver?.cancelInFlight()
             prev.deferred.cancel()
         }
         return entry
@@ -268,7 +244,12 @@ class LibraryScanner(
         if (fullRescan) {
             cancelSourceAndJoin(sourceId)
         }
-        val active = getOrLaunchScan(driver, fullRescan = fullRescan, onlyIfStale = false)
+        val active = getOrLaunchScan(
+            sourceId = sourceId,
+            driverFactory = { driver },
+            fullRescan = fullRescan,
+            onlyIfStale = false,
+        )
         return try {
             active.deferred.await()
         } catch (ce: CancellationException) {
@@ -280,22 +261,22 @@ class LibraryScanner(
     }
 
     /**
-     * Triggers an incremental scan only when this source has not completed a scan within the
-     * last [STALE_RESCAN_INTERVAL_MS] (6 hours). Checks both the fast prefs mirror and Room's
-     * `library_sources.lastSuccessAt`.
+     * Triggers an incremental scan only when this source has not completed a scan (or recorded a
+     * suspicious-empty attempt) within the last [STALE_RESCAN_INTERVAL_MS] (6 hours).
      */
     fun scanIfStale(driver: LibrarySourceDriver): Job? =
         scanIfStale(driver.sourceId) { driver }
 
     /**
-     * Lazy-driver variant of [scanIfStale]: checks the 6-hour prefs cooldown BEFORE invoking
-     * [driverFactory] so callers like `WallModel.onStart` never allocate `OkHttpClient`/sessions
-     * when the source is fresh.
+     * Lazy-driver variant of [scanIfStale]: performs zero disk/Room IO on the caller thread,
+     * checks the in-memory cooldown cache first, and otherwise checks Room `library_sources` on
+     * [ioDispatcher] BEFORE invoking [driverFactory] so callers like `WallModel.onStart` never
+     * allocate `OkHttpClient`/sessions or touch disk on the main thread when the source is fresh.
      */
     fun scanIfStale(sourceId: String, driverFactory: () -> LibrarySourceDriver): Job? {
-        val last = prefs.getLastSuccessfulScanAt(sourceId)
+        val cachedCooldownAt = lastCooldownAtMemory[sourceId]
         val now = clock()
-        if (last > 0L && now - last < STALE_RESCAN_INTERVAL_MS) {
+        if (cachedCooldownAt != null && cachedCooldownAt > 0L && now - cachedCooldownAt < STALE_RESCAN_INTERVAL_MS) {
             return null
         }
         synchronized(activeLock) {
@@ -304,14 +285,19 @@ class LibraryScanner(
                 return existing.deferred
             }
         }
-        val driver = driverFactory()
-        return getOrLaunchScan(driver, fullRescan = false, onlyIfStale = true).deferred
+        return getOrLaunchScan(
+            sourceId = sourceId,
+            driverFactory = driverFactory,
+            fullRescan = false,
+            onlyIfStale = true,
+        ).deferred
     }
 
     fun cancelSource(sourceId: String) {
         val active = synchronized(activeLock) { activeJobs.remove(sourceId) }
         if (active != null) {
-            active.driver.cancelInFlight()
+            active.cancelled = true
+            active.driver?.cancelInFlight()
             active.deferred.cancel()
         }
         _progress.update { map ->
@@ -327,7 +313,8 @@ class LibraryScanner(
     suspend fun cancelSourceAndJoin(sourceId: String) {
         val active = synchronized(activeLock) { activeJobs.remove(sourceId) }
         if (active != null) {
-            active.driver.cancelInFlight()
+            active.cancelled = true
+            active.driver?.cancelInFlight()
             active.deferred.cancelAndJoin()
         }
         _progress.update { map ->
@@ -345,7 +332,7 @@ class LibraryScanner(
 
     /**
      * Cancels and joins any active scan for [sourceId], then removes its `library_files`,
-     * `library_sources`, and `src:<sourceId>:*` `home_rows`.
+     * `library_folders`, `library_sources`, and `src:<sourceId>:*` `home_rows`.
      * Leaves `titles` (for 90-day cache purge), `watch_progress`, and `title_prefs` intact.
      */
     suspend fun removeSource(sourceId: String) {
@@ -353,10 +340,11 @@ class LibraryScanner(
         withContext(ioDispatcher) {
             database.withTransaction {
                 database.libraryFiles().deleteBySource(sourceId)
+                database.libraryFolders().deleteBySource(sourceId)
                 database.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sourceId))
                 database.librarySources().delete(sourceId)
             }
-            prefs.clearSource(sourceId)
+            lastCooldownAtMemory.remove(sourceId)
             _progress.update { it - sourceId }
         }
     }
@@ -364,6 +352,17 @@ class LibraryScanner(
     fun close() {
         cancelAll()
         onClose?.invoke()
+    }
+
+    private fun computeCooldownTimestamp(source: LibrarySourceEntity?): Long {
+        if (source == null) return 0L
+        val lastSuccess = source.lastSuccessAt ?: 0L
+        val suspiciousAttempt = if (source.lastError?.startsWith(SUSPICIOUS_EMPTY_ERROR_PREFIX) == true) {
+            source.lastAttemptAt ?: 0L
+        } else {
+            0L
+        }
+        return maxOf(lastSuccess, suspiciousAttempt)
     }
 
     /**
@@ -396,10 +395,10 @@ class LibraryScanner(
     private suspend fun runScan(
         driver: LibrarySourceDriver,
         fullRescan: Boolean,
-        onlyIfStale: Boolean = false,
     ): ScanResult {
         val sourceId = driver.sourceId
         val fileDao = database.libraryFiles()
+        val folderDao = database.libraryFolders()
         val titleDao = database.titles()
         val prefsDao = database.titlePrefs()
         val sourceDao = database.librarySources()
@@ -417,13 +416,6 @@ class LibraryScanner(
         val scanStartedAt = clock()
 
         val existingSource = sourceDao.get(sourceId)
-        if (onlyIfStale) {
-            val lastDbSuccess = existingSource?.lastSuccessAt
-            if (lastDbSuccess != null && lastDbSuccess > 0L && scanStartedAt - lastDbSuccess < STALE_RESCAN_INTERVAL_MS) {
-                prefs.setLastSuccessfulScanAt(sourceId, lastDbSuccess)
-                return ScanResult(sourceId, 0, 0, 0, 0, 0, completed = true)
-            }
-        }
 
         _progress.update { it + (sourceId to ScanProgress(done = 0, total = 0, running = true)) }
 
@@ -446,7 +438,6 @@ class LibraryScanner(
             val existingActiveCount = fileDao.countActiveBySource(sourceId)
             val isInitialScan = existingSource?.firstScanDoneAt == null &&
                 existingSource?.lastSuccessAt == null &&
-                prefs.getLastSuccessfulScanAt(sourceId) == 0L &&
                 fileDao.countBySource(sourceId) == 0
             val previouslyKnownActiveFolders = fileDao.listDistinctActiveFolders(sourceId).toSet()
 
@@ -467,7 +458,13 @@ class LibraryScanner(
             fun releaseParentSeasonCacheIfDone(seasonFolder: DiscoveredFolder) {
                 if (seasonFolder.name.isEmpty() || FileNameParser.parseSeasonFolder(seasonFolder.name) == null) return
                 val parentPath = parentFolderOf(seasonFolder.folderPath)
-                val remaining = (pendingSeasonChildren[parentPath] ?: return) - 1
+                val prevCount = pendingSeasonChildren[parentPath]
+                if (prevCount == null) {
+                    folderSidecarCache.remove(parentPath)
+                    tvShowNfoCache.remove(parentPath)
+                    return
+                }
+                val remaining = prevCount - 1
                 if (remaining <= 0) {
                     pendingSeasonChildren.remove(parentPath)
                     folderSidecarCache.remove(parentPath)
@@ -536,36 +533,87 @@ class LibraryScanner(
                     driverTruncatedByCap = true
                 }
 
-                // S1: Guard against suspicious empty root listing (e.g. unmounted NAS volume or
-                // temporarily empty MediaStore) when the source previously had active files.
+                // S1 (R2 #1): Guard against suspicious empty root listing (e.g. unmounted NAS volume
+                // or temporarily empty MediaStore) during background scans. User-initiated `fullRescan`
+                // bypasses this guard immediately; background scans confirm real deletion once two
+                // successful empty listings span >= 24h (`emptySince` persisted in `library_folders`).
                 if (folder.depth == 0 &&
                     listing.subfolders.isEmpty() &&
                     listing.videos.isEmpty() &&
-                    existingActiveCount > 0
+                    existingActiveCount > 0 &&
+                    !fullRescan
                 ) {
-                    failedFolders++
-                    failedFolderPaths += folder.folderPath
-                    rootFailed = true
-                    rootError = "Suspicious empty root listing (had $existingActiveCount active files)"
-                    LimeLog.warning("depth3d: library scan aborted ($sourceId): $rootError")
-                    break
+                    val existingFolder = folderDao.get(sourceId, folder.folderPath)
+                    val firstEmptyAt = existingFolder?.emptySince
+                    val confirmedEmpty = firstEmptyAt != null &&
+                        scanStartedAt >= firstEmptyAt &&
+                        scanStartedAt - firstEmptyAt >= suspiciousEmptyConfirmMs
+                    if (!confirmedEmpty) {
+                        if (firstEmptyAt == null || scanStartedAt < firstEmptyAt) {
+                            folderDao.upsert(
+                                LibraryFolderEntity(
+                                    sourceId = sourceId,
+                                    folderPath = folder.folderPath,
+                                    sidecarDigest = existingFolder?.sidecarDigest,
+                                    emptySince = scanStartedAt,
+                                ),
+                            )
+                        }
+                        failedFolders++
+                        failedFolderPaths += folder.folderPath
+                        rootFailed = true
+                        rootError = "$SUSPICIOUS_EMPTY_ERROR_PREFIX root listing (had $existingActiveCount active files)"
+                        LimeLog.warning("depth3d: library scan aborted ($sourceId): $rootError")
+                        break
+                    }
+                    LimeLog.info(
+                        "depth3d: confirmed empty root listing after >= ${suspiciousEmptyConfirmMs}ms ($sourceId)",
+                    )
                 }
 
-                // S1: Guard against a previously large folder suddenly returning 0 items (likely mount/permission glitch)
+                // S1 (R2 #1): Guard against a previously large folder suddenly returning 0 items
+                // (likely mount/permission glitch). `fullRescan` bypasses immediately; background scans
+                // confirm deletion after `emptySince` persists >= 24h in `library_folders`.
                 if (folder.depth > 0 &&
                     listing.subfolders.isEmpty() &&
                     listing.videos.isEmpty() &&
-                    listing.sidecars.isEmpty()
+                    listing.sidecars.isEmpty() &&
+                    !fullRescan
                 ) {
-                    val prevActiveInFolder = fileDao.countActiveByFolder(sourceId, folder.folderPath)
-                    if (prevActiveInFolder >= suspiciousEmptyFolderThreshold) {
-                        failedFolders++
-                        failedFolderPaths += folder.folderPath
-                        val msg = "Suspicious empty folder ($prevActiveInFolder active files previously)"
-                        suspiciousFolderError = msg
-                        LimeLog.warning("depth3d: library scan skipped suspicious folder ($sourceId depth=${folder.depth}): $msg")
-                        releaseParentSeasonCacheIfDone(folder)
-                        continue
+                    val folderPrefix = if (folder.folderPath.endsWith("/")) {
+                        folder.folderPath
+                    } else {
+                        "${folder.folderPath}/"
+                    }
+                    val prevActiveInSubtree = fileDao.countActiveInSubtree(sourceId, folder.folderPath, folderPrefix)
+                    if (prevActiveInSubtree >= suspiciousEmptyFolderThreshold) {
+                        val existingFolder = folderDao.get(sourceId, folder.folderPath)
+                        val firstEmptyAt = existingFolder?.emptySince
+                        val confirmedEmpty = firstEmptyAt != null &&
+                            scanStartedAt >= firstEmptyAt &&
+                            scanStartedAt - firstEmptyAt >= suspiciousEmptyConfirmMs
+                        if (!confirmedEmpty) {
+                            if (firstEmptyAt == null || scanStartedAt < firstEmptyAt) {
+                                folderDao.upsert(
+                                    LibraryFolderEntity(
+                                        sourceId = sourceId,
+                                        folderPath = folder.folderPath,
+                                        sidecarDigest = existingFolder?.sidecarDigest,
+                                        emptySince = scanStartedAt,
+                                    ),
+                                )
+                            }
+                            failedFolders++
+                            failedFolderPaths += folder.folderPath
+                            val msg = "$SUSPICIOUS_EMPTY_ERROR_PREFIX folder ($prevActiveInSubtree active files previously)"
+                            suspiciousFolderError = msg
+                            LimeLog.warning("depth3d: library scan skipped suspicious folder ($sourceId depth=${folder.depth}): $msg")
+                            releaseParentSeasonCacheIfDone(folder)
+                            continue
+                        }
+                        LimeLog.info(
+                            "depth3d: confirmed empty folder after >= ${suspiciousEmptyConfirmMs}ms ($sourceId depth=${folder.depth})",
+                        )
                     }
                 }
 
@@ -579,12 +627,10 @@ class LibraryScanner(
                 val seasonChildrenCount = validSubfolders.count { sub ->
                     FileNameParser.parseSeasonFolder(sub.name) != null
                 }
-                if (useSidecars && seasonChildrenCount > 0 && listing.sidecars.isNotEmpty()) {
-                    // Retain ONLY show-level sidecars for parent folders that actually have season children
-                    val showOnlySidecars = filterShowLevelSidecars(listing.sidecars)
-                    if (showOnlySidecars.isNotEmpty()) {
-                        folderSidecarCache[folder.folderPath] = showOnlySidecars
-                    }
+                if (useSidecars && seasonChildrenCount > 0) {
+                    // Always cache show-level sidecars (even emptyList()) so season children never
+                    // issue a redundant parent PROPFIND when the show folder has no sidecars.
+                    folderSidecarCache[folder.folderPath] = filterShowLevelSidecars(listing.sidecars)
                     pendingSeasonChildren[folder.folderPath] = seasonChildrenCount
                 }
                 if (!hitVideoCap) {
@@ -600,7 +646,9 @@ class LibraryScanner(
                     FileNameParser.shouldSkip(v.fileName, folder.folderPath)
                 }
                 if (nonSkippedVideos.isEmpty()) {
-                    // Folder listed cleanly with zero videos -> mark any previously active files in this folder missing
+                    // Folder listed cleanly with zero direct videos -> clear any stale folder state
+                    // (emptySince / sidecarDigest) and mark previously active direct videos missing.
+                    folderDao.delete(sourceId, folder.folderPath)
                     if (!hitVideoCap && !driverTruncatedByCap && folder.folderPath in previouslyKnownActiveFolders) {
                         awaitActiveGate(sourceId)
                         markedMissing += fileDao.markFolderMissing(sourceId, folder.folderPath, clock())
@@ -644,8 +692,9 @@ class LibraryScanner(
                 val folderVideoCount = nonSkippedVideos.size
                 val allowFolderArt = computeAllowFolderArt(folderVideos, parsedByItemId)
 
-                // S7: Compute sidecar digest (including parent show folder sidecars for season subfolders)
-                // so adding/modifying `.nfo` or artwork invalidates incremental skip for this folder.
+                // S7 / R2 #2: Compute sidecar digest (including parent show folder sidecars for season
+                // subfolders) persisted in Room `library_folders` so adding/modifying `.nfo` or artwork
+                // invalidates incremental skip for this folder.
                 val isSeasonSubfolder = folder.name.isNotEmpty() && FileNameParser.parseSeasonFolder(folder.name) != null
                 val parentShowSidecars = if (useSidecars && isSeasonSubfolder) {
                     val showDir = parentFolderOf(folder.folderPath)
@@ -654,7 +703,8 @@ class LibraryScanner(
                     emptyList()
                 }
                 val currentSidecarDigest = computeSidecarDigest(useSidecars, listing.sidecars, parentShowSidecars)
-                val previousSidecarDigest = prefs.getFolderSidecarDigest(sourceId, folder.folderPath)
+                val existingFolderState = folderDao.get(sourceId, folder.folderPath)
+                val previousSidecarDigest = existingFolderState?.sidecarDigest
                 // Spec: disabling sidecars leaves previously indexed rows untouched until fullRescan.
                 // When sidecars are enabled, any digest change (or newly present sidecars after an
                 // earlier sidecar-disabled scan) invalidates the unchanged-video skip.
@@ -739,8 +789,27 @@ class LibraryScanner(
                     }
                 }
 
+                // Persist updated sidecarDigest & clear emptySince now that this folder listed non-empty
                 if (useSidecars) {
-                    prefs.setFolderSidecarDigest(sourceId, folder.folderPath, currentSidecarDigest)
+                    if (existingFolderState == null ||
+                        existingFolderState.sidecarDigest != currentSidecarDigest ||
+                        existingFolderState.emptySince != null
+                    ) {
+                        folderDao.upsert(
+                            LibraryFolderEntity(
+                                sourceId = sourceId,
+                                folderPath = folder.folderPath,
+                                sidecarDigest = currentSidecarDigest,
+                                emptySince = null,
+                            ),
+                        )
+                    }
+                } else if (existingFolderState?.emptySince != null) {
+                    if (existingFolderState.sidecarDigest != null) {
+                        folderDao.upsert(existingFolderState.copy(emptySince = null))
+                    } else {
+                        folderDao.delete(sourceId, folder.folderPath)
+                    }
                 }
 
                 // Release per-folder NFO/sidecar caches immediately after folder completes (S4)
@@ -775,12 +844,16 @@ class LibraryScanner(
             }
 
             if (rootFailed) {
+                val effectiveError = rootError ?: "Root listing failed"
                 sourceDao.upsert(
                     (existingSource ?: LibrarySourceEntity(sourceId = sourceId)).copy(
                         lastAttemptAt = scanStartedAt,
-                        lastError = rootError ?: "Root listing failed",
+                        lastError = effectiveError,
                     ),
                 )
+                if (effectiveError.startsWith(SUSPICIOUS_EMPTY_ERROR_PREFIX)) {
+                    lastCooldownAtMemory[sourceId] = scanStartedAt
+                }
                 return ScanResult(
                     sourceId = sourceId,
                     discoveredVideos = discoveredVideos,
@@ -804,6 +877,18 @@ class LibraryScanner(
                 for (vanishedFolder in vanishedFolders) {
                     awaitActiveGate(sourceId)
                     markedMissing += fileDao.markFolderMissing(sourceId, vanishedFolder, clock())
+                    folderDao.delete(sourceId, vanishedFolder)
+                }
+                // Also purge any remaining `library_folders` rows for vanished directories that
+                // had no active files directly inside them.
+                for (folderRow in folderDao.listBySource(sourceId)) {
+                    val p = folderRow.folderPath
+                    if (p !in succeededFolders &&
+                        !isUnderAnyFailedFolder(p, failedFolderPaths) &&
+                        wasDeletedUnderSucceededParent(p, rootPath, succeededFolders, discoveredSubfoldersByParent)
+                    ) {
+                        folderDao.delete(sourceId, p)
+                    }
                 }
             }
 
@@ -827,7 +912,7 @@ class LibraryScanner(
                     lastError = suspiciousFolderError,
                 ),
             )
-            prefs.setLastSuccessfulScanAt(sourceId, finishedAt)
+            lastCooldownAtMemory[sourceId] = finishedAt
             LimeLog.info(
                 "depth3d: library scan finished ($sourceId): discovered=$discoveredVideos " +
                     "processed=$processedVideos unchanged=$skippedUnchanged failedFolders=$failedFolders " +
@@ -1490,12 +1575,14 @@ class LibraryScanner(
 
     /**
      * Parses all videos in a single folder and promotes CJK sibling `episodeCandidate` groups
-     * (spec Rule 3b / S6):
-     * - Never promotes when the parent folder name carries a release year (e.g. `雾港 (2025)`).
-     * - Files with a filename year do not promote UNLESS every dated file carries a post-year
-     *   zero-padded candidate (e.g. `甄嬛传 2011 01.mp4`, `甄嬛传 2011 02.mp4`) with the same year.
-     * - Group must have >= 2 distinct candidate episode numbers AND either at least one zero-padded
-     *   number (`01`, `02`) OR (>= 3 distinct numbers with minimum number <= 2).
+     * (spec Rule 3b / S6 / R2 #3):
+     * - Zero-padded 2-digit numbers (`01`, `02`): promote with >= 2 distinct numbers, even when
+     *   the parent folder carries a release year (e.g. `甄嬛传 (2011)/甄嬛传 01..03`) or the file
+     *   carries a matching post-year zero-padded candidate (`甄嬛传 2011 01/02`).
+     * - Non-zero-padded numbers (`1`, `2`, `3`, `4`): NEVER promote when the parent folder or
+     *   filename carries a year (e.g. `雾港 (2025)/雾港 1/2`), AND require >= 4 distinct numbers
+     *   with minimum number <= 2 (blocks trilogies `无间道 1/2/3`, `碟中谍 4/5/6`, `流浪地球 1/2`;
+     *   promotes `甄嬛传 1/2/3/4`).
      * - Files with `kind = MOVIE` that carry a candidate (e.g. `甄嬛传 01 1080p.mp4`) participate.
      */
     private fun parseAndPromoteFolderVideos(
@@ -1505,12 +1592,13 @@ class LibraryScanner(
         sourceKind: com.limelight.local.media.SourceKind,
     ): Map<String, ParsedName> {
         val parsed = LinkedHashMap<String, ParsedName>(videos.size * 2)
-        val folderHasYear = FileNameParser.folderHasYear(folderName)
+        val folderInfo = if (folderName.isNotEmpty()) FileNameParser.parseFolderTitleAndYear(folderName) else null
+        val folderYear = folderInfo?.third
+        val folderHasYear = folderYear != null
         val candidateGroups = LinkedHashMap<String, MutableList<Pair<String, ParsedName>>>()
         for (v in videos) {
             val p = FileNameParser.parse(v.fileName, folderPath, sourceKind)
             parsed[v.itemId] = p
-            if (folderHasYear) continue
             val candEp = p.episodeCandidate
             val candTitle = p.episodeCandidateTitle
             if (!p.skipped && p.kind != GuessKind.EPISODE && candEp != null && !candTitle.isNullOrBlank()) {
@@ -1520,9 +1608,11 @@ class LibraryScanner(
                 }
             }
         }
-        if (folderHasYear || candidateGroups.isEmpty()) return parsed
+        if (candidateGroups.isEmpty()) return parsed
 
         val folderSeason = folderName.takeIf { it.isNotEmpty() }?.let { FileNameParser.parseSeasonFolder(it) }
+        val folderTitle = folderInfo?.first.orEmpty()
+        val folderAltTitle = folderInfo?.second
         for ((_, group) in candidateGroups) {
             if (group.size < 2) continue
             val distinctEpNums = group.mapNotNull { it.second.episodeCandidate }.toSet()
@@ -1540,8 +1630,11 @@ class LibraryScanner(
             }
 
             val anyZeroPadded = group.any { it.second.episodeCandidateZeroPadded }
+            if (folderHasYear && !anyZeroPadded) {
+                continue
+            }
             val minEp = distinctEpNums.minOrNull() ?: Int.MAX_VALUE
-            if (!anyZeroPadded && !(distinctEpNums.size >= 3 && minEp <= 2)) {
+            if (!anyZeroPadded && !(distinctEpNums.size >= 4 && minEp <= 2)) {
                 continue
             }
 
@@ -1549,8 +1642,18 @@ class LibraryScanner(
             for ((itemId, p) in group) {
                 val candEp = p.episodeCandidate ?: continue
                 val candTitle = p.episodeCandidateTitle ?: continue
+                val inheritedYear = p.year ?: if (
+                    folderYear != null &&
+                    folderTitle.isNotEmpty() &&
+                    FileNameParser.titlesMatchNormalized(candTitle, null, folderTitle, folderAltTitle)
+                ) {
+                    folderYear
+                } else {
+                    null
+                }
                 parsed[itemId] = p.copy(
                     title = candTitle,
+                    year = inheritedYear,
                     season = seasonNum,
                     episode = candEp,
                     kind = GuessKind.EPISODE,
@@ -1682,8 +1785,11 @@ class LibraryScanner(
         const val LOW_BATTERY_THRESHOLD_PCT = 15
         const val DEFAULT_MAX_PLAYBACK_PAUSE_MS = 2L * 60 * 1000 // 2 minutes
         const val SUSPICIOUS_EMPTY_FOLDER_THRESHOLD = 10
+        const val SUSPICIOUS_EMPTY_CONFIRM_MS = 24L * 60 * 60 * 1000 // 24 hours
+        private const val SUSPICIOUS_EMPTY_ERROR_PREFIX = "Suspicious empty"
 
-        private val playbackHoldTokens: MutableSet<Any> = ConcurrentHashMap.newKeySet()
+        private val playbackHoldLock = Any()
+        private val playbackHoldTokens: MutableSet<Any> = HashSet()
         private val LEGACY_BOOL_TOKEN = Any()
         private val globalPlaybackActive = MutableStateFlow(false)
 
@@ -1694,8 +1800,10 @@ class LibraryScanner(
          */
         @JvmStatic
         fun acquirePlaybackHold(token: Any) {
-            playbackHoldTokens.add(token)
-            globalPlaybackActive.value = playbackHoldTokens.isNotEmpty()
+            synchronized(playbackHoldLock) {
+                playbackHoldTokens.add(token)
+                globalPlaybackActive.value = playbackHoldTokens.isNotEmpty()
+            }
         }
 
         /**
@@ -1704,12 +1812,14 @@ class LibraryScanner(
          */
         @JvmStatic
         fun releasePlaybackHold(token: Any) {
-            playbackHoldTokens.remove(token)
-            globalPlaybackActive.value = playbackHoldTokens.isNotEmpty()
+            synchronized(playbackHoldLock) {
+                playbackHoldTokens.remove(token)
+                globalPlaybackActive.value = playbackHoldTokens.isNotEmpty()
+            }
         }
 
         @JvmStatic
-        fun activePlaybackHoldCount(): Int = playbackHoldTokens.size
+        fun activePlaybackHoldCount(): Int = synchronized(playbackHoldLock) { playbackHoldTokens.size }
 
         /**
          * Compatibility toggle backed by a dedicated token in [playbackHoldTokens] so it
@@ -1728,12 +1838,16 @@ class LibraryScanner(
         fun isPlaybackActive(): Boolean = globalPlaybackActive.value
 
         internal fun clearPlaybackHoldsForTest() {
-            playbackHoldTokens.clear()
-            globalPlaybackActive.value = false
+            synchronized(playbackHoldLock) {
+                playbackHoldTokens.clear()
+                globalPlaybackActive.value = false
+            }
         }
 
         @Volatile
         private var instance: LibraryScanner? = null
+
+        fun getIfInitialized(): LibraryScanner? = instance
 
         fun get(context: Context): LibraryScanner = instance ?: synchronized(this) {
             instance ?: createAppSingleton(context.applicationContext).also { instance = it }

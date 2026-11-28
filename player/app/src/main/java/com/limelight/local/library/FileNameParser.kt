@@ -1544,13 +1544,24 @@ object FileNameParser {
 
     /**
      * Returns true when a folder name carries a 4-digit release year (e.g. `雾港 (2025)` or
-     * `G_yearfolder (2025)`), used by [LibraryScanner] to suppress sibling-file episode promotion
-     * inside movie-year folders.
+     * `G_yearfolder (2025)`), used by [LibraryScanner] to suppress non-zero-padded sibling-file
+     * episode promotion inside movie-year folders.
      */
     internal fun folderHasYear(folderName: String, currentYear: Int = defaultCurrentYear()): Boolean {
         if (folderName.isBlank()) return false
         return parseFolderName(folderName, currentYear + 1).third != null
     }
+
+    internal fun parseFolderTitleAndYear(
+        folderName: String,
+        currentYear: Int = defaultCurrentYear(),
+    ): Triple<String, String?, Int?> {
+        if (folderName.isBlank()) return Triple("", null, null)
+        return parseFolderName(folderName, currentYear + 1)
+    }
+
+    internal fun titlesMatchNormalized(t1: String, alt1: String?, t2: String, alt2: String?): Boolean =
+        sameNormalizedTitle(t1, alt1, t2, alt2)
 
     private fun parseFolderName(folderName: String, maxYear: Int): Triple<String, String?, Int?> {
         val norm = normalizeDelimiters(stripSiteNoise(TitleNormalizer.toHalfWidth(folderName).trim()))

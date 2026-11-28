@@ -238,11 +238,13 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         if (loaded != null) {
             discovered.value = null
             refresh(WebDavSource.ID)
-            LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(loaded))
+            viewModelScope.launch(Dispatchers.IO) {
+                LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(loaded))
+            }
         } else {
             pluginManager.cancelSource(WebDavSource.ID)
             shelves.remove(WebDavSource.ID)
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
                 LibraryScanner.get(getApplication()).removeSource(WebDavSource.ID)
             }
         }
@@ -250,17 +252,19 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Triggers background incremental scans when the wall comes to foreground for sources whose
-     * last successful scan is older than 6 hours (no UI changes in P2). Uses lazy driver creation
-     * so no OkHttpClient / LibrarySession is allocated when within the 6-hour cooldown.
+     * last successful scan is older than 6 hours (no UI changes in P2). Dispatches off the main
+     * thread so SharedPreferences / Room / driver construction never perform main-thread IO.
      */
     fun triggerStaleLibraryScans() {
-        val app = getApplication<Application>()
-        val scanner = LibraryScanner.get(app)
-        if (LocalVideoSource.hasPermission(app)) {
-            scanner.scanIfStale(LocalVideoSource.ID) { MediaStoreLocalLibraryDriver(app) }
-        }
-        WebDav.load(app)?.let { server ->
-            scanner.scanIfStale(WebDavSource.ID) { WebDavLibraryDriver(server) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val scanner = LibraryScanner.get(app)
+            if (LocalVideoSource.hasPermission(app)) {
+                scanner.scanIfStale(LocalVideoSource.ID) { MediaStoreLocalLibraryDriver(app) }
+            }
+            WebDav.load(app)?.let { server ->
+                scanner.scanIfStale(WebDavSource.ID) { WebDavLibraryDriver(server) }
+            }
         }
     }
 
@@ -398,7 +402,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         webdav.value = WebDavSource(server)
         discovered.value = null
         refresh(WebDavSource.ID)
-        LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(server))
+        viewModelScope.launch(Dispatchers.IO) {
+            LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(server))
+        }
     }
 
     fun savedWebDav(): WebDav.Server? = WebDav.load(getApplication())

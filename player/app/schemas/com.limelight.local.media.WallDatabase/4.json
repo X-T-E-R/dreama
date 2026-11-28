@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 4,
-    "identityHash": "f1e496100452e10ab1174e97eb35f568",
+    "identityHash": "5edb1bc092f010f3adcb877fa018978e",
     "entities": [
       {
         "tableName": "watch_progress",
@@ -875,11 +875,46 @@
             "sourceId"
           ]
         }
+      },
+      {
+        "tableName": "library_folders",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sourceId` TEXT NOT NULL, `folderPath` TEXT NOT NULL, `sidecarDigest` TEXT, `emptySince` INTEGER, PRIMARY KEY(`sourceId`, `folderPath`))",
+        "fields": [
+          {
+            "fieldPath": "sourceId",
+            "columnName": "sourceId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "folderPath",
+            "columnName": "folderPath",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sidecarDigest",
+            "columnName": "sidecarDigest",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "emptySince",
+            "columnName": "emptySince",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "sourceId",
+            "folderPath"
+          ]
+        }
       }
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'f1e496100452e10ab1174e97eb35f568')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '5edb1bc092f010f3adcb877fa018978e')"
     ]
   }
 }

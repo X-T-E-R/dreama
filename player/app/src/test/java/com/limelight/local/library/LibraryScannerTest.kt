@@ -1377,11 +1377,16 @@ class LibraryScannerTest {
         mk("D_franchise", "碟中谍 4.mkv", "碟中谍 5.mkv", "碟中谍 6.mkv")
         mk("E_franchise2", "流浪地球 1.mkv", "流浪地球 2.mkv")
         mk("F_dupe", "甄嬛传 01.mp4", "甄嬛传 01.mkv")
-        mk("G_yearfolder (2025)", "雾港 1.mkv", "雾港 2.mkv", "雾港 3.mkv")
+        mk("G_yearfolder (2025)", "雾港 1.mkv", "雾港 2.mkv", "雾港 3.mkv", "雾港 4.mkv")
+        mk("雾港双片 (2025)", "雾港双片 1.mkv", "雾港双片 2.mkv")
         mk("雾港 (2025)", "1.mkv", "2.mkv")
         mk("H_movie_cand", "甄嬛传 01 1080p.mp4", "甄嬛传 02 1080p.mp4")
         mk("I_year_post", "甄嬛传 2011 01.mp4", "甄嬛传 2011 02.mp4")
-        mk("J_three_from_one", "繁花 1.mp4", "繁花 2.mp4", "繁花 3.mp4")
+        mk("J_trilogy_wujian", "无间道 1.mkv", "无间道 2.mkv", "无间道 3.mkv")
+        mk("K_three_unpadded", "甄嬛传 1.mp4", "甄嬛传 2.mp4", "甄嬛传 3.mp4")
+        mk("L_four_unpadded", "甄嬛传 1.mp4", "甄嬛传 2.mp4", "甄嬛传 3.mp4", "甄嬛传 4.mp4")
+        mk("M_dash_ep", "繁花-01.mp4", "繁花-02.mp4")
+        mk("甄嬛传 (2011)", "甄嬛传 01.mp4", "甄嬛传 02.mp4", "甄嬛传 03.mp4")
         val bulletsDir = mk("让子弹飞 (2010)", "CD1.avi", "CD2.avi")
         File(bulletsDir, "movie.nfo").writeText("<movie><title>让子弹飞</title><year>2010</year><uniqueid type=\"tmdb\">48167</uniqueid></movie>")
 
@@ -1393,14 +1398,28 @@ class LibraryScannerTest {
         assertTrue("A_zhenhuan -> EPISODE", byFolder["A_zhenhuan"]!!.all { it.guessKind == GuessKind.EPISODE.name })
         assertTrue("H_movie_cand (MOVIE + 01/02) -> EPISODE", byFolder["H_movie_cand"]!!.all { it.guessKind == GuessKind.EPISODE.name })
         assertTrue("I_year_post (2011 01/02) -> EPISODE with year 2011", byFolder["I_year_post"]!!.all { it.guessKind == GuessKind.EPISODE.name && it.parsedYear == 2011 })
-        assertTrue("J_three_from_one (1/2/3) -> EPISODE", byFolder["J_three_from_one"]!!.all { it.guessKind == GuessKind.EPISODE.name })
+        assertTrue(
+            "L_four_unpadded (1/2/3/4) -> EPISODE",
+            byFolder["L_four_unpadded"]!!.all { it.guessKind == GuessKind.EPISODE.name } &&
+                byFolder["L_four_unpadded"]!!.map { it.episode }.sortedBy { it } == listOf(1, 2, 3, 4),
+        )
+        assertTrue("M_dash_ep (繁花-01/02) -> EPISODE", byFolder["M_dash_ep"]!!.all { it.guessKind == GuessKind.EPISODE.name })
+        assertTrue(
+            "甄嬛传 (2011)/甄嬛传 01..03 -> EPISODE with inherited year 2011",
+            byFolder["甄嬛传 (2011)"]!!.all {
+                it.guessKind == GuessKind.EPISODE.name && it.parsedTitle == "甄嬛传" && it.parsedYear == 2011
+            } && byFolder["甄嬛传 (2011)"]!!.map { it.episode }.sortedBy { it } == listOf(1, 2, 3),
+        )
 
         assertTrue("B_single -> UNKNOWN", byFolder["B_single"]!!.all { it.guessKind == GuessKind.UNKNOWN.name })
         assertTrue("C_multires -> MOVIE", byFolder["C_multires"]!!.all { it.guessKind == GuessKind.MOVIE.name })
         assertTrue("D_franchise (4/5/6) -> NOT EPISODE", byFolder["D_franchise"]!!.all { it.guessKind == GuessKind.UNKNOWN.name && it.episode == null })
         assertTrue("E_franchise2 (1/2) -> NOT EPISODE", byFolder["E_franchise2"]!!.all { it.guessKind == GuessKind.UNKNOWN.name && it.episode == null })
+        assertTrue("J_trilogy_wujian (无间道 1/2/3) -> NOT EPISODE", byFolder["J_trilogy_wujian"]!!.all { it.guessKind == GuessKind.UNKNOWN.name && it.episode == null })
+        assertTrue("K_three_unpadded (甄嬛传 1/2/3) -> NOT EPISODE", byFolder["K_three_unpadded"]!!.all { it.guessKind == GuessKind.UNKNOWN.name && it.episode == null })
         assertTrue("F_dupe -> NOT EPISODE", byFolder["F_dupe"]!!.all { it.guessKind == GuessKind.UNKNOWN.name })
-        assertTrue("G_yearfolder (2025) -> NOT EPISODE", byFolder["G_yearfolder (2025)"]!!.none { it.guessKind == GuessKind.EPISODE.name })
+        assertTrue("G_yearfolder (2025) unpadded 1..4 -> NOT EPISODE", byFolder["G_yearfolder (2025)"]!!.none { it.guessKind == GuessKind.EPISODE.name })
+        assertTrue("雾港双片 (2025)/雾港双片 1/2 -> NOT EPISODE", byFolder["雾港双片 (2025)"]!!.all { it.guessKind != GuessKind.EPISODE.name && it.episode == null })
         assertTrue("雾港 (2025)/1.mkv,2.mkv -> MOVIE with folder title 雾港", byFolder["雾港 (2025)"]!!.all {
             it.guessKind == GuessKind.MOVIE.name && it.parsedTitle == "雾港" && it.parsedYear == 2025 && it.episode == null
         })
@@ -1408,7 +1427,7 @@ class LibraryScannerTest {
             it.titleKey == "tmdb:movie:48167" && it.matchState == MatchState.MATCHED.name
         })
 
-        // S7: Adding or modifying `.nfo` triggers incremental re-processing even when video is unchanged!
+        // S7 + R2 #2: Adding or modifying `.nfo` triggers incremental re-processing via Room `library_folders.sidecarDigest`!
         val nfoStage = AtomicInteger(0) // 0=no nfo, 1=nfo v1, 2=nfo v2
         val nfoGets = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
@@ -1441,18 +1460,22 @@ class LibraryScannerTest {
             }
         }
         val webDriver = testDriver()
-        // Scan 1: no .nfo -> PENDING
+        // Scan 1: no .nfo -> PENDING, Room library_folders records digest "empty"
         scanner.scanSourceAndAwait(webDriver)
         assertEquals(MatchState.PENDING.name, db.libraryFiles().get(WebDavSource.ID, "/M/Film.2024.1080p.mkv")!!.matchState)
+        assertEquals("empty", db.libraryFolders().get(WebDavSource.ID, "/M")?.sidecarDigest)
         assertEquals(0, nfoGets.get())
 
-        // Scan 2: add movie.nfo (video unchanged!) -> sidecar digest changes -> upgrades to MATCHED!
+        // Scan 2: add movie.nfo (video unchanged!) -> sidecar digest in Room changes -> upgrades to MATCHED!
         nfoStage.set(1)
         scanner.scanSourceAndAwait(webDriver)
         val afterAdd = db.libraryFiles().get(WebDavSource.ID, "/M/Film.2024.1080p.mkv")!!
         assertEquals("tmdb:movie:778899", afterAdd.titleKey)
         assertEquals(MatchState.MATCHED.name, afterAdd.matchState)
         assertEquals("初版片名", db.titles().get("tmdb:movie:778899")!!.title)
+        val digestV1 = db.libraryFolders().get(WebDavSource.ID, "/M")?.sidecarDigest
+        assertNotNull(digestV1)
+        assertTrue(digestV1 != "empty")
         assertEquals(1, nfoGets.get())
 
         // Scan 3: nothing changed -> 0 new .nfo GETs!
@@ -1460,10 +1483,286 @@ class LibraryScannerTest {
         assertEquals(1, rUnchanged.skippedUnchanged)
         assertEquals(1, nfoGets.get())
 
-        // Scan 4: movie.nfo etag changes -> re-reads .nfo and updates title!
+        // Scan 4: movie.nfo etag changes -> re-reads .nfo and updates title & Room digest!
         nfoStage.set(2)
         scanner.scanSourceAndAwait(webDriver)
         assertEquals("新版片名", db.titles().get("tmdb:movie:778899")!!.title)
+        val digestV2 = db.libraryFolders().get(WebDavSource.ID, "/M")?.sidecarDigest
+        assertTrue(digestV2 != null && digestV2 != digestV1)
         assertEquals(2, nfoGets.get())
+    }
+
+    @Test
+    fun r2SuspiciousEmpty24hConfirmFullRescanFolderCleanupAtomicHoldsAndEmptyParentSidecarCache() = runBlocking {
+        // 1. Suspicious empty root:
+        //    - 1st background empty -> NOT marked missing, records emptySince & updates cooldown
+        //    - scanIfStale within 6h (same & fresh scanner) -> skipped, driverFactory NOT invoked!
+        //    - 12h later -> STILL not marked missing, original emptySince kept
+        //    - 25h later -> confirmed real deletion -> all rows marked missing, library_folders cleaned!
+        //    - Recovery before 24h clears emptySince; fullRescan bypasses 24h guard immediately!
+        val rootEmpty = AtomicBoolean(false)
+        val hasVanishFolder = AtomicBoolean(true)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                if (rootEmpty.get()) {
+                    return MockResponse().setResponseCode(207).setBody(davXml("/", emptyList()))
+                }
+                return when (p) {
+                    "/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml(
+                            "/",
+                            buildList {
+                                add(DavNode("RootFilm.2020.mkv", false, size = 100L, etag = "\"r1\""))
+                                add(DavNode("KeepDir", true))
+                                if (hasVanishFolder.get()) add(DavNode("VanishDir", true))
+                            },
+                        ),
+                    )
+                    "/KeepDir/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/KeepDir/", listOf(DavNode("Keep.2021.mkv", false, size = 100L, etag = "\"k1\""))),
+                    )
+                    "/VanishDir/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/VanishDir/", listOf(DavNode("Gone.2022.mkv", false, size = 100L, etag = "\"g1\""))),
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_800_000_000_000L)
+        val scanner = createScanner(clock = { clockMs.get() })
+        val driver = testDriver()
+
+        assertTrue(scanner.scanSourceAndAwait(driver).completed)
+        assertEquals(3, db.libraryFiles().countActiveBySource(WebDavSource.ID))
+        assertNotNull(db.libraryFolders().get(WebDavSource.ID, "/VanishDir"))
+
+        // Deleting a subfolder cleans up its library_folders row
+        hasVanishFolder.set(false)
+        clockMs.addAndGet(10_000L)
+        assertTrue(scanner.scanSourceAndAwait(driver).completed)
+        assertEquals(2, db.libraryFiles().countActiveBySource(WebDavSource.ID))
+        assertNull("Vanished folder must be removed from library_folders", db.libraryFolders().get(WebDavSource.ID, "/VanishDir"))
+
+        // Now root becomes empty at T1 (7h after last success)
+        rootEmpty.set(true)
+        clockMs.addAndGet(7L * 60 * 60 * 1000)
+        val tFirstEmpty = clockMs.get()
+        val rEmpty1 = scanner.scanSourceAndAwait(driver)
+        assertFalse(rEmpty1.completed)
+        assertEquals(0, rEmpty1.markedMissing)
+        assertEquals(2, db.libraryFiles().countActiveBySource(WebDavSource.ID))
+        assertEquals(tFirstEmpty, db.libraryFolders().get(WebDavSource.ID, "/")?.emptySince)
+        val srcSuspicious = db.librarySources().get(WebDavSource.ID)!!
+        assertEquals(tFirstEmpty, srcSuspicious.lastAttemptAt)
+        assertTrue(srcSuspicious.lastError?.startsWith("Suspicious empty") == true)
+
+        // Cooldown during suspicious period: 1h later both same scanner AND fresh scanner skip without calling factory!
+        clockMs.addAndGet(1L * 60 * 60 * 1000)
+        val factoryCallsSame = AtomicInteger(0)
+        assertNull(scanner.scanIfStale(WebDavSource.ID) { factoryCallsSame.incrementAndGet(); driver })
+        assertEquals(0, factoryCallsSame.get())
+
+        val factoryCallsFresh = AtomicInteger(0)
+        val freshScanner = createScanner(prefs = InMemoryLibraryScanPrefs(), clock = { clockMs.get() })
+        freshScanner.scanIfStale(WebDavSource.ID) { factoryCallsFresh.incrementAndGet(); driver }?.join()
+        assertEquals(
+            "Cold-start scanIfStale must respect suspicious-empty cooldown from Room without constructing driver",
+            0,
+            factoryCallsFresh.get(),
+        )
+
+        // 12h after first empty (< 24h) -> still NOT marked missing, original emptySince preserved
+        clockMs.set(tFirstEmpty + 12L * 60 * 60 * 1000)
+        val rEmpty12h = scanner.scanSourceAndAwait(driver)
+        assertFalse(rEmpty12h.completed)
+        assertEquals(2, db.libraryFiles().countActiveBySource(WebDavSource.ID))
+        assertEquals(tFirstEmpty, db.libraryFolders().get(WebDavSource.ID, "/")?.emptySince)
+
+        // If root comes back non-empty before 24h, emptySince is cleared!
+        rootEmpty.set(false)
+        clockMs.set(tFirstEmpty + 14L * 60 * 60 * 1000)
+        assertTrue(scanner.scanSourceAndAwait(driver).completed)
+        assertNull(db.libraryFolders().get(WebDavSource.ID, "/")?.emptySince)
+        assertNull(db.librarySources().get(WebDavSource.ID)?.lastError)
+
+        // Root goes empty again -> 1st scan sets new emptySince -> 25h later confirms real deletion!
+        rootEmpty.set(true)
+        val tSecondEmpty = tFirstEmpty + 20L * 60 * 60 * 1000
+        clockMs.set(tSecondEmpty)
+        assertFalse(scanner.scanSourceAndAwait(driver).completed)
+        assertEquals(2, db.libraryFiles().countActiveBySource(WebDavSource.ID))
+        assertEquals(tSecondEmpty, db.libraryFolders().get(WebDavSource.ID, "/")?.emptySince)
+
+        clockMs.set(tSecondEmpty + 25L * 60 * 60 * 1000)
+        val rConfirmed = scanner.scanSourceAndAwait(driver)
+        assertTrue("Empty root persisting >= 24h must confirm real deletion", rConfirmed.completed)
+        assertEquals(2, rConfirmed.markedMissing)
+        assertEquals(0, db.libraryFiles().countActiveBySource(WebDavSource.ID))
+        assertTrue("Confirmed empty root must clean up all library_folders rows", db.libraryFolders().listBySource(WebDavSource.ID).isEmpty())
+        assertNull(db.librarySources().get(WebDavSource.ID)?.lastError)
+
+        // 2. fullRescan on empty root immediately marks missing (skips 24h guard)
+        val dbFullRoot = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            rootEmpty.set(false)
+            val sFull = LibraryScanner(dbFullRoot, InMemoryLibraryScanPrefs(), clock = { clockMs.get() })
+            assertTrue(sFull.scanSourceAndAwait(driver).completed)
+            assertEquals(2, dbFullRoot.libraryFiles().countActiveBySource(WebDavSource.ID))
+            rootEmpty.set(true)
+            val rFull = sFull.scanSourceAndAwait(driver, fullRescan = true)
+            assertTrue("fullRescan must bypass suspicious empty root guard immediately", rFull.completed)
+            assertEquals(2, rFull.markedMissing)
+            assertEquals(0, dbFullRoot.libraryFiles().countActiveBySource(WebDavSource.ID))
+            assertTrue(dbFullRoot.libraryFolders().listBySource(WebDavSource.ID).isEmpty())
+        } finally {
+            dbFullRoot.close()
+        }
+
+        // 3. Suspicious empty large subfolder (>= 10 files): 24h confirm AND fullRescan bypass + removeSource cleanup
+        val bigEmpty = AtomicBoolean(false)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                return when (p) {
+                    "/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml("/", listOf(DavNode("Keep.2020.mkv", false, size = 100L), DavNode("BigShow", true))),
+                    )
+                    "/BigShow/" -> MockResponse().setResponseCode(207).setBody(
+                        davXml(
+                            "/BigShow/",
+                            if (bigEmpty.get()) emptyList() else (1..12).map { DavNode("Show S01E%02d.mkv".format(it), false, size = 100L) },
+                        ),
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val dbSub = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        val dbSubFull = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val subClock = AtomicLong(1_900_000_000_000L)
+            val sSub = LibraryScanner(dbSub, InMemoryLibraryScanPrefs(), clock = { subClock.get() })
+            val sSubFull = LibraryScanner(dbSubFull, InMemoryLibraryScanPrefs(), clock = { subClock.get() })
+            assertTrue(sSub.scanSourceAndAwait(driver).completed)
+            assertTrue(sSubFull.scanSourceAndAwait(driver).completed)
+            assertEquals(12, dbSub.libraryFiles().countActiveByFolder(WebDavSource.ID, "/BigShow"))
+
+            bigEmpty.set(true)
+            subClock.addAndGet(1_000L)
+            val tSubEmpty = subClock.get()
+            // Background scan #1: guarded, 0 marked missing, emptySince persisted
+            val rSub1 = sSub.scanSourceAndAwait(driver)
+            assertTrue(rSub1.completed)
+            assertEquals(1, rSub1.failedFolders)
+            assertEquals(0, rSub1.markedMissing)
+            assertEquals(12, dbSub.libraryFiles().countActiveByFolder(WebDavSource.ID, "/BigShow"))
+            assertEquals(tSubEmpty, dbSub.libraryFolders().get(WebDavSource.ID, "/BigShow")?.emptySince)
+
+            // 25h later: background scan confirms deletion & cleans up /BigShow row in library_folders
+            subClock.set(tSubEmpty + 25L * 60 * 60 * 1000)
+            val rSub25h = sSub.scanSourceAndAwait(driver)
+            assertTrue(rSub25h.completed)
+            assertEquals(0, rSub25h.failedFolders)
+            assertEquals(12, rSub25h.markedMissing)
+            assertEquals(0, dbSub.libraryFiles().countActiveByFolder(WebDavSource.ID, "/BigShow"))
+            assertNull(dbSub.libraryFolders().get(WebDavSource.ID, "/BigShow"))
+            assertNull(dbSub.librarySources().get(WebDavSource.ID)?.lastError)
+
+            // removeSource deletes remaining library_folders rows too
+            assertTrue(dbSub.libraryFolders().listBySource(WebDavSource.ID).isNotEmpty())
+            sSub.removeSource(WebDavSource.ID)
+            assertTrue(dbSub.libraryFolders().listBySource(WebDavSource.ID).isEmpty())
+
+            // fullRescan on large empty subfolder bypasses 24h guard immediately
+            val rSubFull = sSubFull.scanSourceAndAwait(driver, fullRescan = true)
+            assertTrue(rSubFull.completed)
+            assertEquals(12, rSubFull.markedMissing)
+            assertEquals(0, dbSubFull.libraryFiles().countActiveByFolder(WebDavSource.ID, "/BigShow"))
+            assertNull(dbSubFull.libraryFolders().get(WebDavSource.ID, "/BigShow"))
+        } finally {
+            dbSub.close()
+            dbSubFull.close()
+        }
+
+        // 4. Item #4: Atomic acquirePlaybackHold / releasePlaybackHold under concurrent threads
+        LibraryScanner.clearPlaybackHoldsForTest()
+        val anchorToken = Any()
+        LibraryScanner.acquirePlaybackHold(anchorToken)
+        val sawFalseWhileAnchored = AtomicBoolean(false)
+        val startGate = CountDownLatch(1)
+        val threads = (1..8).map {
+            Thread {
+                startGate.await()
+                repeat(500) {
+                    val tok = Any()
+                    LibraryScanner.acquirePlaybackHold(tok)
+                    if (!LibraryScanner.isPlaybackActive()) sawFalseWhileAnchored.set(true)
+                    LibraryScanner.releasePlaybackHold(tok)
+                    if (!LibraryScanner.isPlaybackActive()) sawFalseWhileAnchored.set(true)
+                }
+            }.also { it.start() }
+        }
+        startGate.countDown()
+        threads.forEach { it.join() }
+        assertFalse("isPlaybackActive must never flicker false while anchor hold exists", sawFalseWhileAnchored.get())
+        assertEquals(1, LibraryScanner.activePlaybackHoldCount())
+        LibraryScanner.releasePlaybackHold(anchorToken)
+        assertEquals(0, LibraryScanner.activePlaybackHoldCount())
+        assertFalse(LibraryScanner.isPlaybackActive())
+
+        // 5. Item #5: Show folder without sidecars must NOT trigger redundant parent PROPFIND per season
+        val propfindCounts = ConcurrentHashMap<String, AtomicInteger>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = WebDav.decode(request.path.orEmpty())
+                if (request.method == "PROPFIND") {
+                    propfindCounts.computeIfAbsent(p) { AtomicInteger(0) }.incrementAndGet()
+                    return when (p) {
+                        "/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml("/", listOf(DavNode("NoSidecarShow", true))),
+                        )
+                        "/NoSidecarShow/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml("/NoSidecarShow/", listOf(DavNode("Season 1", true), DavNode("Season 2", true))),
+                        )
+                        "/NoSidecarShow/Season 1/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml(
+                                "/NoSidecarShow/Season 1/",
+                                listOf(DavNode("01.mkv", false, size = 100L), DavNode("02.mkv", false, size = 100L)),
+                            ),
+                        )
+                        "/NoSidecarShow/Season 2/" -> MockResponse().setResponseCode(207).setBody(
+                            davXml("/NoSidecarShow/Season 2/", listOf(DavNode("01.mkv", false, size = 100L))),
+                        )
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        val listSidecarCalls = AtomicInteger(0)
+        val baseDriver = testDriver()
+        val spyDriver = object : LibrarySourceDriver by baseDriver {
+            override suspend fun listSidecarsInFolder(folderPath: String): List<SidecarEntry>? {
+                listSidecarCalls.incrementAndGet()
+                return baseDriver.listSidecarsInFolder(folderPath)
+            }
+        }
+        val dbParentCache = Room.inMemoryDatabaseBuilder(app, WallDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val sCache = LibraryScanner(dbParentCache, InMemoryLibraryScanPrefs())
+            val rCache = sCache.scanSourceAndAwait(spyDriver)
+            assertTrue(rCache.completed)
+            assertEquals(3, rCache.discoveredVideos)
+            assertEquals(
+                "Parent show folder without sidecars must be PROPFINDed only ONCE (initial traversal)",
+                1,
+                propfindCounts["/NoSidecarShow/"]?.get(),
+            )
+            assertEquals("Season folders must hit cached empty parent sidecars with 0 fallback calls", 0, listSidecarCalls.get())
+        } finally {
+            dbParentCache.close()
+        }
     }
 }

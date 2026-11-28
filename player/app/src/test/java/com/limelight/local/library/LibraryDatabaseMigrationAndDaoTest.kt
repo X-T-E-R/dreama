@@ -168,6 +168,18 @@ class LibraryDatabaseMigrationAndDaoTest {
                 assertEquals(1730000200000L, c.getLong(2))
                 assertTrue(c.isNull(3))
             }
+            mdb.execSQL(
+                "INSERT INTO library_folders (sourceId, folderPath, sidecarDigest, emptySince) " +
+                    "VALUES ('webdav', '/Movies', 'digest123', NULL)",
+            )
+            mdb.query("SELECT sourceId, folderPath, sidecarDigest, emptySince FROM library_folders").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("webdav", c.getString(0))
+                assertEquals("/Movies", c.getString(1))
+                assertEquals("digest123", c.getString(2))
+                assertTrue(c.isNull(3))
+            }
         }
     }
 
@@ -215,6 +227,18 @@ class LibraryDatabaseMigrationAndDaoTest {
                 assertTrue(c.moveToFirst())
                 assertEquals("local", c.getString(0))
                 assertEquals("timeout", c.getString(1))
+            }
+            // Verify v1 -> v4 created library_folders as well
+            mdb.execSQL(
+                "INSERT INTO library_folders (sourceId, folderPath, sidecarDigest, emptySince) " +
+                    "VALUES ('local', '/Movies', 'empty', 1730000000000)",
+            )
+            mdb.query("SELECT sourceId, folderPath, emptySince FROM library_folders").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("local", c.getString(0))
+                assertEquals("/Movies", c.getString(1))
+                assertEquals(1730000000000L, c.getLong(2))
             }
         }
     }
@@ -402,6 +426,18 @@ class LibraryDatabaseMigrationAndDaoTest {
         assertEquals(1, sourceDao.observeAll().first().size)
         sourceDao.delete("webdav")
         assertNull(sourceDao.get("webdav"))
+
+        // LibraryFolderDao CRUD
+        val folderDao = db.libraryFolders()
+        folderDao.upsert(LibraryFolderEntity("webdav", "/Movies", sidecarDigest = "abc", emptySince = null))
+        folderDao.upsert(LibraryFolderEntity("webdav", "/Show", sidecarDigest = "def", emptySince = 99_000L))
+        assertEquals("abc", folderDao.get("webdav", "/Movies")?.sidecarDigest)
+        assertEquals(99_000L, folderDao.get("webdav", "/Show")?.emptySince)
+        assertEquals(2, folderDao.listBySource("webdav").size)
+        folderDao.delete("webdav", "/Movies")
+        assertNull(folderDao.get("webdav", "/Movies"))
+        folderDao.deleteBySource("webdav")
+        assertTrue(folderDao.listBySource("webdav").isEmpty())
     }
 
     private fun sampleFile(

@@ -230,6 +230,25 @@ data class LibrarySourceEntity(
     val lastError: String? = null,
 )
 
+/**
+ * Per-folder scan metadata persisted in Room:
+ * - `sidecarDigest`: SHA-1 digest of sidecars in this folder (and parent show folder for season
+ *   subfolders) so adding/modifying `.nfo` or artwork invalidates incremental skip.
+ * - `emptySince`: epoch ms when a previously-populated root or large folder first returned an
+ *   empty listing; background scans confirm real deletion after 24 hours (while `fullRescan`
+ *   bypasses the guard immediately).
+ */
+@Entity(
+    tableName = "library_folders",
+    primaryKeys = ["sourceId", "folderPath"],
+)
+data class LibraryFolderEntity(
+    val sourceId: String,
+    val folderPath: String,
+    val sidecarDigest: String? = null,
+    val emptySince: Long? = null,
+)
+
 /** Lightweight projection of active library files for list/index consumers without pulling every column. */
 data class ActiveFileSummary(
     val sourceId: String,
@@ -319,6 +338,13 @@ interface LibraryFileDao {
             "WHERE sourceId = :sourceId AND folderPath = :folderPath AND missingSince IS NULL",
     )
     suspend fun countActiveByFolder(sourceId: String, folderPath: String): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM library_files " +
+            "WHERE sourceId = :sourceId AND missingSince IS NULL " +
+            "AND (folderPath = :folderPath OR SUBSTR(folderPath, 1, LENGTH(:folderPrefix)) = :folderPrefix)",
+    )
+    suspend fun countActiveInSubtree(sourceId: String, folderPath: String, folderPrefix: String): Int
 
     @Query(
         "SELECT * FROM library_files WHERE matchState = :matchState AND missingSince IS NULL " +
@@ -629,11 +655,30 @@ interface LibrarySourceDao {
     suspend fun delete(sourceId: String)
 }
 
+@Dao
+interface LibraryFolderDao {
+
+    @Query("SELECT * FROM library_folders WHERE sourceId = :sourceId AND folderPath = :folderPath")
+    suspend fun get(sourceId: String, folderPath: String): LibraryFolderEntity?
+
+    @Query("SELECT * FROM library_folders WHERE sourceId = :sourceId ORDER BY folderPath ASC")
+    suspend fun listBySource(sourceId: String): List<LibraryFolderEntity>
+
+    @Upsert
+    suspend fun upsert(folder: LibraryFolderEntity)
+
+    @Query("DELETE FROM library_folders WHERE sourceId = :sourceId AND folderPath = :folderPath")
+    suspend fun delete(sourceId: String, folderPath: String)
+
+    @Query("DELETE FROM library_folders WHERE sourceId = :sourceId")
+    suspend fun deleteBySource(sourceId: String)
+}
+
 /**
- * WallDatabase migration from v3 to v4: adds the 8 merged-library, scan-state, and home-row tables
- * (`library_files`, `titles`, `title_seasons`, `title_episodes`, `title_people`,
- * `title_prefs`, `home_rows`, `library_sources`) and their indices. Never alters existing
- * `watch_progress` or plugin tables.
+ * WallDatabase migration from v3 to v4: adds the 9 merged-library, scan-state, folder-state, and
+ * home-row tables (`library_files`, `titles`, `title_seasons`, `title_episodes`, `title_people`,
+ * `title_prefs`, `home_rows`, `library_sources`, `library_folders`) and their indices. Never alters
+ * existing `watch_progress` or plugin tables.
  */
 val WALL_DATABASE_MIGRATION_3_4: Migration = object : Migration(3, 4) {
     override fun migrate(db: SupportSQLiteDatabase) {
@@ -785,6 +830,18 @@ val WALL_DATABASE_MIGRATION_3_4: Migration = object : Migration(3, 4) {
                 `lastAttemptAt` INTEGER,
                 `lastError` TEXT,
                 PRIMARY KEY(`sourceId`)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `library_folders` (
+                `sourceId` TEXT NOT NULL,
+                `folderPath` TEXT NOT NULL,
+                `sidecarDigest` TEXT,
+                `emptySince` INTEGER,
+                PRIMARY KEY(`sourceId`, `folderPath`)
             )
             """.trimIndent(),
         )

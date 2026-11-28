@@ -145,7 +145,7 @@ class WallActivity : ComponentActivity(), WallActions {
 
     override fun onDestroy() {
         if (isFinishing) {
-            LibraryScanner.get(this).cancelAll()
+            LibraryScanner.getIfInitialized()?.cancelAll()
             AirPlayService.stop(this)
         }
         super.onDestroy()
