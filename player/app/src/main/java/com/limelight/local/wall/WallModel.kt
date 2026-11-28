@@ -6,8 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.limelight.LimeLog
 import com.limelight.local.WebDav
+import com.limelight.local.library.LibraryFileStats
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.library.MediaStoreLocalLibraryDriver
+import com.limelight.local.library.MetaArtCache
+import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.WebDavLibraryDriver
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
@@ -35,9 +38,13 @@ import com.limelight.local.search.SearchSourceClassifier
 import com.limelight.local.search.SearchableSource
 import com.limelight.local.stream.AndroidPrefsStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -147,6 +154,22 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     val searchAggregator = SearchAggregator(scope = viewModelScope)
 
+    /** Serial FIFO queue for LibraryScanner scan/remove mutations so save -> remove never races. */
+    private val libraryMutationQueue = LibrarySourceMutationQueue(viewModelScope, Dispatchers.IO)
+
+    private val _tmdbClient = MutableStateFlow<TmdbClient?>(null)
+    val tmdbClient: StateFlow<TmdbClient?> get() = _tmdbClient
+
+    /** Live library scan counts for Settings › 资料来源. */
+    val libraryStats: StateFlow<LibraryFileStats> =
+        WallDatabase.get(app).libraryFiles().observeStats()
+            .distinctUntilChanged()
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5000),
+                LibraryFileStats(total = 0, matched = 0, unmatched = 0, pending = 0),
+            )
+
     /** Local-only recent watch history (both in-progress and finished) for Search idle screen. */
     val recentWatchProgress: StateFlow<List<WatchProgress>> =
         WallDatabase.get(app).progress().recent(SearchConfig.MAX_IDLE_RECENT_WATCHED * 2)
@@ -217,6 +240,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { MetaArtCache.trimDefault(app) }
+            _tmdbClient.value = TmdbClient.get(app)
+        }
         if (webdav.value == null) {
             viewModelScope.launch(Dispatchers.IO) {
                 discovered.value = WebDav.discover(app, 4000)
@@ -226,6 +253,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        libraryMutationQueue.close()
         searchAggregator.cancelActive()
         pluginManager.cancelAll()
         streaming.onDestroy()
@@ -238,13 +266,13 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         if (loaded != null) {
             discovered.value = null
             refresh(WebDavSource.ID)
-            viewModelScope.launch(Dispatchers.IO) {
+            libraryMutationQueue.enqueue {
                 LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(loaded))
             }
         } else {
             pluginManager.cancelSource(WebDavSource.ID)
             shelves.remove(WebDavSource.ID)
-            viewModelScope.launch(Dispatchers.IO) {
+            libraryMutationQueue.enqueue {
                 LibraryScanner.get(getApplication()).removeSource(WebDavSource.ID)
             }
         }
@@ -252,11 +280,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Triggers background incremental scans when the wall comes to foreground for sources whose
-     * last successful scan is older than 6 hours (no UI changes in P2). Dispatches off the main
-     * thread so SharedPreferences / Room / driver construction never perform main-thread IO.
+     * last successful scan is older than 6 hours. Serialized through [libraryMutationQueue] so
+     * concurrent WebDAV save/remove mutations execute in strict FIFO order.
      */
     fun triggerStaleLibraryScans() {
-        viewModelScope.launch(Dispatchers.IO) {
+        libraryMutationQueue.enqueue {
             val app = getApplication<Application>()
             val scanner = LibraryScanner.get(app)
             if (LocalVideoSource.hasPermission(app)) {
@@ -402,7 +430,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         webdav.value = WebDavSource(server)
         discovered.value = null
         refresh(WebDavSource.ID)
-        viewModelScope.launch(Dispatchers.IO) {
+        libraryMutationQueue.enqueue {
             LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(server))
         }
     }
@@ -420,6 +448,45 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             }
         }
         return out
+    }
+}
+
+/**
+ * Strictly FIFO serial queue for [LibraryScanner] source mutations (`scanSource`, `scanIfStale`,
+ * `removeSource`). Prevents rapid WebDAV save -> remove or remove -> save sequences dispatched
+ * from different coroutines from reordering and resurrecting deleted source rows.
+ */
+internal class LibrarySourceMutationQueue(
+    scope: CoroutineScope,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private val channel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val worker: Job = scope.launch(dispatcher) {
+        for (action in channel) {
+            try {
+                action()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                LimeLog.warning("depth3d: library source mutation failed: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun enqueue(action: suspend () -> Unit) {
+        channel.trySend(action)
+    }
+
+    /** Suspends until all actions enqueued before this call have completed. */
+    suspend fun drain() {
+        val marker = CompletableDeferred<Unit>()
+        channel.send { marker.complete(Unit) }
+        marker.await()
+    }
+
+    fun close() {
+        channel.close()
+        worker.cancel()
     }
 }
 

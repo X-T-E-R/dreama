@@ -36,6 +36,8 @@ data class PhoneInputCopy(
     val errEmptyOrLong: String,
     val doneTitle: String,
     val doneSubtitle: String,
+    val doneCleared: String = "",
+    val doneSecretSaved: String = "",
 ) {
     companion object {
         fun from(context: Context, mode: PhoneInputServer.Mode): PhoneInputCopy =
@@ -117,6 +119,55 @@ data class PhoneInputCopy(
                 doneTitle = s.get(R.string.phone_html_done_title),
                 doneSubtitle = s.get(R.string.phone_html_done_subtitle),
             )
+            PhoneInputServer.Mode.TMDB_API_BASE -> PhoneInputCopy(
+                pageTitle = s.get(R.string.phone_html_tmdb_api_page_title),
+                heading = s.get(R.string.phone_html_tmdb_api_heading),
+                hint = s.get(R.string.phone_html_tmdb_api_hint),
+                codeLabel = s.get(R.string.phone_html_code_label),
+                codePlaceholder = s.get(R.string.phone_html_code_placeholder),
+                valueLabel = s.get(R.string.phone_input_tmdb_api_label),
+                valuePlaceholder = s.get(R.string.phone_html_tmdb_api_placeholder),
+                submitLabel = s.get(R.string.phone_html_tmdb_api_submit),
+                errWrongCode = s.get(R.string.phone_html_err_wrong_code),
+                errLockedOut = s.get(R.string.phone_html_err_locked),
+                errEmptyOrLong = s.get(R.string.phone_html_err_empty_or_long),
+                doneTitle = s.get(R.string.phone_html_done_title),
+                doneSubtitle = s.get(R.string.phone_html_done_subtitle),
+                doneCleared = s.get(R.string.phone_html_done_cleared_auto),
+            )
+            PhoneInputServer.Mode.TMDB_IMAGE_BASE -> PhoneInputCopy(
+                pageTitle = s.get(R.string.phone_html_tmdb_image_page_title),
+                heading = s.get(R.string.phone_html_tmdb_image_heading),
+                hint = s.get(R.string.phone_html_tmdb_image_hint),
+                codeLabel = s.get(R.string.phone_html_code_label),
+                codePlaceholder = s.get(R.string.phone_html_code_placeholder),
+                valueLabel = s.get(R.string.phone_input_tmdb_image_label),
+                valuePlaceholder = s.get(R.string.phone_html_tmdb_image_placeholder),
+                submitLabel = s.get(R.string.phone_html_tmdb_image_submit),
+                errWrongCode = s.get(R.string.phone_html_err_wrong_code),
+                errLockedOut = s.get(R.string.phone_html_err_locked),
+                errEmptyOrLong = s.get(R.string.phone_html_err_empty_or_long),
+                doneTitle = s.get(R.string.phone_html_done_title),
+                doneSubtitle = s.get(R.string.phone_html_done_subtitle),
+                doneCleared = s.get(R.string.phone_html_done_cleared_auto),
+            )
+            PhoneInputServer.Mode.TMDB_API_KEY -> PhoneInputCopy(
+                pageTitle = s.get(R.string.phone_html_tmdb_key_page_title),
+                heading = s.get(R.string.phone_html_tmdb_key_heading),
+                hint = s.get(R.string.phone_html_tmdb_key_hint),
+                codeLabel = s.get(R.string.phone_html_code_label),
+                codePlaceholder = s.get(R.string.phone_html_code_placeholder),
+                valueLabel = s.get(R.string.phone_input_tmdb_key_label),
+                valuePlaceholder = s.get(R.string.phone_html_tmdb_key_placeholder),
+                submitLabel = s.get(R.string.phone_html_tmdb_key_submit),
+                errWrongCode = s.get(R.string.phone_html_err_wrong_code),
+                errLockedOut = s.get(R.string.phone_html_err_locked),
+                errEmptyOrLong = s.get(R.string.phone_html_err_empty_or_long),
+                doneTitle = s.get(R.string.phone_html_done_title),
+                doneSubtitle = s.get(R.string.phone_html_done_subtitle),
+                doneCleared = s.get(R.string.phone_html_done_cleared_key),
+                doneSecretSaved = s.get(R.string.phone_html_done_secret_saved),
+            )
         }
     }
 }
@@ -129,6 +180,9 @@ object PhoneInputErrorHelper {
         PhoneInputServer.Mode.PLUGIN_REPO -> s.get(R.string.phone_action_add_repo)
         PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> s.get(R.string.phone_action_dev_server)
         PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> s.get(R.string.phone_action_direct_url)
+        PhoneInputServer.Mode.TMDB_API_BASE -> s.get(R.string.phone_action_tmdb_api)
+        PhoneInputServer.Mode.TMDB_IMAGE_BASE -> s.get(R.string.phone_action_tmdb_image)
+        PhoneInputServer.Mode.TMDB_API_KEY -> s.get(R.string.phone_action_tmdb_key)
     }
 
     fun timeoutError(s: StringLookup, mode: PhoneInputServer.Mode): UserFacingError = UserFacingError(
@@ -175,6 +229,8 @@ class PhoneInputServer(
     private val port: Int = 0,
     private val socketTimeoutMs: Int = DEFAULT_SOCKET_TIMEOUT_MS,
     private val requestDeadlineMs: Long = DEFAULT_REQUEST_DEADLINE_MS,
+    private val allowEmpty: Boolean = false,
+    private val isSecret: Boolean = false,
     private val onLockedOut: () -> Unit = {},
     private val onSubmitted: (String) -> PhoneSubmitResult,
 ) : Closeable {
@@ -185,6 +241,9 @@ class PhoneInputServer(
         PLUGIN_REPO,
         PLUGIN_DEV_SERVER,
         PLUGIN_DIRECT_URL,
+        TMDB_API_BASE,
+        TMDB_IMAGE_BASE,
+        TMDB_API_KEY,
     }
 
     private val closed = AtomicBoolean(false)
@@ -411,7 +470,7 @@ class PhoneInputServer(
 
                 val keepToken = if (isQrPath) submittedToken else null
 
-                if (submittedValue.isEmpty() || submittedValue.length > MAX_VALUE_LEN) {
+                if ((!allowEmpty && submittedValue.isEmpty()) || submittedValue.length > MAX_VALUE_LEN) {
                     writeHtml(out, 400, "Bad Request", renderFormHtml(hiddenToken = keepToken, error = copy.errEmptyOrLong))
                     return
                 }
@@ -475,6 +534,8 @@ class PhoneInputServer(
             "<label>${escapeHtml(copy.codeLabel)}</label>" +
                 "<input name=\"code\" inputmode=\"numeric\" maxlength=\"4\" placeholder=\"${escapeHtml(copy.codePlaceholder)}\" required/>"
         }
+        val inputType = if (isSecret) "password" else "text"
+        val requiredAttr = if (allowEmpty) "" else " required"
         return """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -494,13 +555,19 @@ button{width:100%;margin-top:22px;background:#ECECEE;color:#0E0F12;border:none;b
 <form method="post" action="$actionPath">
 $authField
 <label>${escapeHtml(copy.valueLabel)}</label>
-<input name="value" placeholder="${escapeHtml(copy.valuePlaceholder)}" autocomplete="off" autocorrect="off" autocapitalize="off" required autofocus/>
+<input type="$inputType" name="value" placeholder="${escapeHtml(copy.valuePlaceholder)}" autocomplete="off" autocorrect="off" autocapitalize="off"$requiredAttr autofocus/>
 $errorBlock
 <button type="submit">${escapeHtml(copy.submitLabel)}</button>
 </form></div></body></html>"""
     }
 
-    private fun renderDoneHtml(value: String): String = """<!doctype html>
+    private fun renderDoneHtml(value: String): String {
+        val displayedValue = when {
+            value.isEmpty() -> copy.doneCleared.ifEmpty { copy.doneTitle }
+            isSecret -> if (value.length > 4) "••••${value.takeLast(4)}" else copy.doneSecretSaved.ifEmpty { "••••" }
+            else -> value
+        }
+        return """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>${escapeHtml(copy.pageTitle)}</title>
@@ -512,8 +579,9 @@ h1{font-size:22px;margin:0 0 10px}p{color:#A6A9B0;font-size:15px;margin:0}
 </style></head><body><div class="card">
 <h1>${escapeHtml(copy.doneTitle)}</h1>
 <p>${escapeHtml(copy.doneSubtitle)}</p>
-<div class="val">${escapeHtml(value)}</div>
+<div class="val">${escapeHtml(displayedValue)}</div>
 </div></body></html>"""
+    }
 
     companion object {
         const val MAX_FAILED_ATTEMPTS = 5

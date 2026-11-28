@@ -1,5 +1,11 @@
 package com.limelight.local.wall
 
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -15,31 +21,41 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.limelight.BuildConfig
 import com.limelight.R
 import com.limelight.binding.video.ScreenReadout
@@ -47,6 +63,7 @@ import com.limelight.local.DanmakuArea
 import com.limelight.local.DanmakuSpeed
 import com.limelight.local.DepthLayerLevel
 import com.limelight.local.GlobalPaletteSettings
+import com.limelight.local.LocalSidecarResolver
 import com.limelight.local.PaletteStore
 import com.limelight.local.TextSizeTier
 import com.limelight.local.danmaku.DanmakuBackingMode
@@ -54,10 +71,14 @@ import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
 import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
-import com.limelight.local.danmaku.DanmakuSettings
-import kotlin.math.abs
-import kotlin.math.roundToInt
 import com.limelight.local.dlna.CastReceiver
+import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.TmdbConfigStore
+import com.limelight.local.library.TmdbLanguage
+import com.limelight.local.library.TmdbSaveBaseResult
+import com.limelight.local.library.TmdbStatus
+import com.limelight.local.library.TmdbUrlValidator
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.BitratePreset
 import com.limelight.local.stream.CurvatureDisabledReason
@@ -80,6 +101,17 @@ import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
 import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.preferences.PreferenceConfiguration
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val METADATA_SUBPAGE_TMDB = "tmdb"
 
 private enum class SettingsCategory(
     val titleRes: Int,
@@ -87,6 +119,7 @@ private enum class SettingsCategory(
     val icon: ImageVector,
 ) {
     SOURCES(R.string.settings_cat_sources, R.string.settings_cat_sources_sub, WallIcons.Server),
+    METADATA(R.string.settings_cat_metadata, R.string.settings_cat_metadata_sub, WallIcons.Metadata),
     STREAM(R.string.settings_cat_stream, R.string.settings_cat_stream_sub, WallIcons.Computer),
     PLAYBACK_3D(R.string.settings_cat_3d, R.string.settings_cat_3d_sub, WallIcons.Eye),
     SCREEN_ENV(R.string.settings_cat_screen, R.string.settings_cat_screen_sub, WallIcons.Headset),
@@ -109,19 +142,99 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     val isGen1 = remember { PreferenceConfiguration.isXr2Gen1Headset() }
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
+    var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
     var snapshot by remember { mutableStateOf(StreamSettingsMapper.read(store, isGen1)) }
     var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, isGen1)) }
     val sourcesList by model.sources.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
+    val libraryStats by model.libraryStats.collectAsState()
+    val tmdbClient by model.tmdbClient.collectAsState()
+    val fallbackTmdbStatus = remember { MutableStateFlow<TmdbStatus>(TmdbStatus.Idle) }
+    val tmdbStatus by (tmdbClient?.status ?: fallbackTmdbStatus).collectAsState()
     val dlna by CastReceiver.status.collectAsState()
     var showRenameSheet by remember { mutableStateOf(false) }
     var showLicenseSheet by remember { mutableStateOf(false) }
+    var showTmdbAttributionSheet by remember { mutableStateOf(false) }
+    var tmdbPhoneSheetMode by remember { mutableStateOf<PhoneInputServer.Mode?>(null) }
     var resetPoseConfirmed by remember { mutableStateOf(false) }
     var resetDmZoneConfirmed by remember { mutableStateOf(false) }
     var showResetPairingConfirm by remember { mutableStateOf(false) }
     var resettingPairing by remember { mutableStateOf(false) }
     var resetPairingResult by remember { mutableStateOf<Boolean?>(null) }
+    var sidecarEnabled by remember { mutableStateOf(true) }
+    var tmdbLang by remember { mutableStateOf(TmdbLanguage.defaultForLocale()) }
+    var customApiBase by remember { mutableStateOf<String?>(null) }
+    var customImageBase by remember { mutableStateOf<String?>(null) }
+    var userKeyTail4 by remember { mutableStateOf<String?>(null) }
+    var builtInKeyPresent by remember { mutableStateOf(BuildConfig.TMDB_API_KEY.isNotBlank()) }
+    var retryingTmdb by remember { mutableStateOf(false) }
+    var tmdbClockMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val coroutineScope = rememberCoroutineScope()
+
+    val needsAllFilesCheck = remember(context) {
+        Build.VERSION.SDK_INT >= 30 && LocalSidecarResolver.isManageExternalStorageDeclared(context)
+    }
+    var hasAllFilesAccess by remember {
+        mutableStateOf(!needsAllFilesCheck || runCatching { Environment.isExternalStorageManager() }.getOrDefault(true))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, needsAllFilesCheck) {
+        if (!needsAllFilesCheck) {
+            onDispose { }
+        } else {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    hasAllFilesAccess = runCatching { Environment.isExternalStorageManager() }.getOrDefault(true)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+    }
+
+    suspend fun refreshMetadataConfig(client: TmdbClient?) {
+        withContext(Dispatchers.IO) {
+            val sidecar = LibraryScanner.get(context).sidecarEnabled
+            val resolvedClient = client ?: TmdbClient.get(context)
+            val cfg = resolvedClient.config
+            val lang = cfg.getLanguage()
+            val apiBase = cfg.getCustomApiBaseUrl()
+            val imgBase = cfg.getCustomImageBaseUrl()
+            val tail4 = cfg.userApiKeyTail4()
+            val hasBuiltIn = cfg.builtInKeyPresent()
+            withContext(Dispatchers.Main.immediate) {
+                sidecarEnabled = sidecar
+                tmdbLang = lang
+                customApiBase = apiBase
+                customImageBase = imgBase
+                userKeyTail4 = tail4
+                builtInKeyPresent = hasBuiltIn
+            }
+        }
+    }
+
+    LaunchedEffect(tmdbClient) {
+        refreshMetadataConfig(tmdbClient)
+    }
+
+    LaunchedEffect(selectedCategory, metadataSubpage, tmdbClient) {
+        if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_TMDB) {
+            val client = tmdbClient
+            if (client != null && client.status.value is TmdbStatus.Idle) {
+                retryingTmdb = true
+                client.ensureReady(forceProbe = false)
+                retryingTmdb = false
+            }
+            while (true) {
+                tmdbClockMs = System.currentTimeMillis()
+                delay(30_000L)
+            }
+        }
+    }
+
+    BackHandler(enabled = selectedCategory == SettingsCategory.METADATA && metadataSubpage != null) {
+        metadataSubpage = null
+    }
 
     fun update(block: () -> Unit) {
         block()
@@ -153,6 +266,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     selected = selectedCategory == cat,
                 ) {
                     selectedCategory = cat
+                    metadataSubpage = null
                     resetPoseConfirmed = false
                     resetDmZoneConfirmed = false
                     resetPairingResult = null
@@ -167,11 +281,29 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item("cat-heading") {
-                Text(
-                    stringResource(selectedCategory.titleRes),
-                    style = WallType.Title,
-                    modifier = Modifier.padding(bottom = 16.dp),
-                )
+                if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_TMDB) {
+                    Row(
+                        modifier = Modifier.padding(bottom = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(
+                            icon = WallIcons.ChevL,
+                            onClick = { metadataSubpage = null },
+                            filled = true,
+                        )
+                        Text(
+                            stringResource(R.string.settings_meta_tmdb_title),
+                            style = WallType.Title,
+                        )
+                    }
+                } else {
+                    Text(
+                        stringResource(selectedCategory.titleRes),
+                        style = WallType.Title,
+                        modifier = Modifier.padding(bottom = 16.dp),
+                    )
+                }
             }
 
             when (selectedCategory) {
@@ -208,6 +340,189 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 icon = WallIcons.Cube,
                                 small = true,
                             )
+                        }
+                    }
+                }
+
+                SettingsCategory.METADATA -> {
+                    val (tmdbStatusText, tmdbStatusDanger) = formatTmdbStatusCopy(
+                        context = context,
+                        status = tmdbStatus,
+                        probing = retryingTmdb,
+                        nowMs = tmdbClockMs,
+                    )
+                    if (metadataSubpage == METADATA_SUBPAGE_TMDB) {
+                        item("tmdb-connection") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_conn_title),
+                                sub = tmdbStatusText,
+                                subDanger = tmdbStatusDanger,
+                            ) {
+                                WallButton(
+                                    text = stringResource(R.string.action_retry),
+                                    onClick = {
+                                        if (retryingTmdb) return@WallButton
+                                        retryingTmdb = true
+                                        coroutineScope.launch {
+                                            val client = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
+                                            client.retryNow()
+                                            tmdbClockMs = System.currentTimeMillis()
+                                            retryingTmdb = false
+                                        }
+                                    },
+                                    small = true,
+                                    enabled = !retryingTmdb,
+                                )
+                            }
+                        }
+                        item("tmdb-api-base") {
+                            val displayApi = customApiBase?.let { TmdbUrlValidator.displayHost(it) }
+                                ?: stringResource(R.string.settings_tmdb_auto)
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_api_base_title),
+                                sub = stringResource(R.string.settings_tmdb_api_base_sub),
+                                onClick = { tmdbPhoneSheetMode = PhoneInputServer.Mode.TMDB_API_BASE },
+                            ) {
+                                SettingRowValueChevron(displayApi)
+                            }
+                        }
+                        item("tmdb-image-base") {
+                            val displayImg = customImageBase?.let { TmdbUrlValidator.displayHost(it) }
+                                ?: stringResource(R.string.settings_tmdb_auto)
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_image_base_title),
+                                sub = stringResource(R.string.settings_tmdb_image_base_sub),
+                                onClick = { tmdbPhoneSheetMode = PhoneInputServer.Mode.TMDB_IMAGE_BASE },
+                            ) {
+                                SettingRowValueChevron(displayImg)
+                            }
+                        }
+                        item("tmdb-api-key") {
+                            val tail = userKeyTail4
+                            val keyValue = when {
+                                tail != null -> stringResource(R.string.settings_tmdb_key_filled_tail, tail)
+                                builtInKeyPresent -> stringResource(R.string.settings_tmdb_key_builtin)
+                                else -> stringResource(R.string.settings_tmdb_key_unset)
+                            }
+                            val keySub = if (builtInKeyPresent || tail != null) {
+                                stringResource(R.string.settings_tmdb_key_sub)
+                            } else {
+                                stringResource(R.string.settings_tmdb_key_sub_no_builtin)
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_key_title),
+                                sub = keySub,
+                                onClick = { tmdbPhoneSheetMode = PhoneInputServer.Mode.TMDB_API_KEY },
+                            ) {
+                                SettingRowValueChevron(keyValue)
+                            }
+                        }
+                        item("tmdb-attribution") {
+                            Text(
+                                text = stringResource(R.string.settings_tmdb_attribution_footer),
+                                style = WallType.Caption,
+                                color = Wall.Text2,
+                                modifier = Modifier.padding(top = 24.dp, start = 8.dp, end = 8.dp),
+                            )
+                        }
+                    } else {
+                        item("meta-sidecar") {
+                            val missingPerm = needsAllFilesCheck && !hasAllFilesAccess
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_sidecar_title),
+                                sub = if (missingPerm) {
+                                    stringResource(R.string.settings_meta_sidecar_need_perm)
+                                } else {
+                                    stringResource(R.string.settings_meta_sidecar_sub)
+                                },
+                                subDanger = missingPerm,
+                                onClick = if (missingPerm) {
+                                    {
+                                        runCatching {
+                                            context.startActivity(LocalSidecarResolver.createAllFilesAccessIntent(context))
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    if (missingPerm) {
+                                        WallButton(
+                                            text = stringResource(R.string.settings_meta_sidecar_grant_btn),
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(LocalSidecarResolver.createAllFilesAccessIntent(context))
+                                                }
+                                            },
+                                            small = true,
+                                        )
+                                    }
+                                    WallSwitch(sidecarEnabled) { enabled ->
+                                        sidecarEnabled = enabled
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            LibraryScanner.get(context).sidecarEnabled = enabled
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item("meta-tmdb") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_tmdb_title),
+                                sub = tmdbStatusText,
+                                subDanger = tmdbStatusDanger,
+                                onClick = { metadataSubpage = METADATA_SUBPAGE_TMDB },
+                            ) {
+                                Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+                            }
+                        }
+                        item("meta-lang") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_lang_title),
+                                sub = stringResource(R.string.settings_meta_lang_sub),
+                            ) {
+                                SegmentedControl(
+                                    options = listOf(
+                                        TmdbLanguage.ZH_CN to stringResource(R.string.settings_meta_lang_zh),
+                                        TmdbLanguage.EN_US to stringResource(R.string.settings_meta_lang_en),
+                                    ),
+                                    selected = tmdbLang,
+                                    onSelect = { lang ->
+                                        tmdbLang = lang
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            val client = tmdbClient ?: TmdbClient.get(context)
+                                            client.config.setLanguage(lang)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        item("meta-progress") {
+                            val fmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
+                            val progressSub = when {
+                                libraryStats.total == 0 -> stringResource(R.string.settings_meta_progress_empty)
+                                libraryStats.pending > 0 -> stringResource(
+                                    R.string.settings_meta_progress_summary_pending,
+                                    fmt.format(libraryStats.total),
+                                    fmt.format(libraryStats.matched),
+                                    fmt.format(libraryStats.pending),
+                                    fmt.format(libraryStats.unmatched),
+                                )
+                                else -> stringResource(
+                                    R.string.settings_meta_progress_summary,
+                                    fmt.format(libraryStats.total),
+                                    fmt.format(libraryStats.matched),
+                                    fmt.format(libraryStats.unmatched),
+                                )
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_progress_title),
+                                sub = progressSub,
+                            ) { }
                         }
                     }
                 }
@@ -1528,6 +1843,15 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
+                    item("about-metadata") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_about_metadata_title),
+                            sub = stringResource(R.string.settings_about_metadata_sub),
+                            onClick = { showTmdbAttributionSheet = true },
+                        ) {
+                            Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+                        }
+                    }
                     item("about-third-party") {
                         Column(
                             Modifier
@@ -1598,6 +1922,65 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             GplLicenseSheet { showLicenseSheet = false }
         }
 
+        if (showTmdbAttributionSheet) {
+            TmdbAttributionSheet { showTmdbAttributionSheet = false }
+        }
+
+        tmdbPhoneSheetMode?.let { mode ->
+            val initialVal = when (mode) {
+                PhoneInputServer.Mode.TMDB_API_BASE -> customApiBase.orEmpty()
+                PhoneInputServer.Mode.TMDB_IMAGE_BASE -> customImageBase.orEmpty()
+                else -> ""
+            }
+            val clearLabel = when (mode) {
+                PhoneInputServer.Mode.TMDB_API_BASE ->
+                    if (customApiBase != null) stringResource(R.string.phone_input_tmdb_clear_auto) else null
+                PhoneInputServer.Mode.TMDB_IMAGE_BASE ->
+                    if (customImageBase != null) stringResource(R.string.phone_input_tmdb_clear_auto) else null
+                PhoneInputServer.Mode.TMDB_API_KEY ->
+                    if (userKeyTail4 != null) stringResource(R.string.phone_input_tmdb_clear_key) else null
+                else -> null
+            }
+            PhoneInputSheet(
+                mode = mode,
+                lanIp = model.streaming.localLanIp(),
+                initialValue = initialVal,
+                clearActionLabel = clearLabel,
+                onSubmit = { entered ->
+                    val client = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
+                    when (mode) {
+                        PhoneInputServer.Mode.TMDB_API_BASE -> {
+                            when (val res = client.validateAndSaveCustomApiBase(entered)) {
+                                TmdbSaveBaseResult.Saved -> {
+                                    refreshMetadataConfig(client)
+                                    tmdbClockMs = System.currentTimeMillis()
+                                    null
+                                }
+                                is TmdbSaveBaseResult.Rejected -> mapTmdbSaveError(context, res.reason, isImage = false)
+                            }
+                        }
+                        PhoneInputServer.Mode.TMDB_IMAGE_BASE -> {
+                            when (val res = client.validateAndSaveCustomImageBase(entered)) {
+                                TmdbSaveBaseResult.Saved -> {
+                                    refreshMetadataConfig(client)
+                                    null
+                                }
+                                is TmdbSaveBaseResult.Rejected -> mapTmdbSaveError(context, res.reason, isImage = true)
+                            }
+                        }
+                        PhoneInputServer.Mode.TMDB_API_KEY -> {
+                            client.saveUserApiKey(entered)
+                            refreshMetadataConfig(client)
+                            tmdbClockMs = System.currentTimeMillis()
+                            null
+                        }
+                        else -> null
+                    }
+                },
+                onDismiss = { tmdbPhoneSheetMode = null },
+            )
+        }
+
         if (showResetPairingConfirm) {
             ResetPairingConfirmSheet(
                 onConfirm = {
@@ -1652,25 +2035,121 @@ private fun ResetPairingConfirmSheet(
 }
 
 @Composable
+private fun SettingRowValueChevron(value: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(value, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
+        Icon(WallIcons.ChevR, null, Modifier.size(26.dp), tint = Wall.Text2)
+    }
+}
+
+private fun formatTmdbStatusCopy(
+    context: Context,
+    status: TmdbStatus,
+    probing: Boolean,
+    nowMs: Long,
+): Pair<String, Boolean> {
+    if (probing) {
+        return context.getString(R.string.settings_meta_tmdb_probing) to false
+    }
+    return when (status) {
+        is TmdbStatus.Ok ->
+            context.getString(R.string.settings_meta_tmdb_ok, TmdbUrlValidator.displayHost(status.baseUrl)) to false
+        TmdbStatus.Idle ->
+            context.getString(R.string.settings_meta_tmdb_idle) to false
+        TmdbStatus.KeyMissing ->
+            context.getString(R.string.settings_meta_tmdb_key_missing) to true
+        is TmdbStatus.KeyRejected -> if (status.usingUserKey) {
+            context.getString(R.string.settings_meta_tmdb_key_rejected_user) to true
+        } else {
+            context.getString(R.string.settings_meta_tmdb_key_rejected_builtin) to true
+        }
+        is TmdbStatus.Unreachable -> {
+            val remMin = (((status.nextRetryAtMs - nowMs).coerceAtLeast(60_000L) + 59_999L) / 60_000L).toInt()
+            val waitText = if (remMin >= 60) {
+                context.getString(R.string.settings_meta_retry_hours, (remMin + 30) / 60)
+            } else {
+                context.getString(R.string.settings_meta_retry_minutes, remMin)
+            }
+            val officialOnly = status.triedBases.size == 2 &&
+                status.triedBases.contains(TmdbConfigStore.DEFAULT_API_BASE_PRIMARY) &&
+                status.triedBases.contains(TmdbConfigStore.DEFAULT_API_BASE_FALLBACK)
+            val text = when {
+                officialOnly -> context.getString(R.string.settings_meta_tmdb_unreachable_official, waitText)
+                status.triedBases.isNotEmpty() ->
+                    context.getString(R.string.settings_meta_tmdb_unreachable_many, status.triedBases.size, waitText)
+                else -> context.getString(R.string.settings_meta_tmdb_unreachable_short, waitText)
+            }
+            text to true
+        }
+    }
+}
+
+private fun mapTmdbSaveError(
+    context: Context,
+    reason: TmdbSaveBaseResult.RejectReason,
+    isImage: Boolean,
+): UserFacingError = when (reason) {
+    TmdbSaveBaseResult.RejectReason.HTTPS_REQUIRED -> UserFacingError(
+        title = context.getString(R.string.err_tmdb_https_required_title),
+        detail = context.getString(R.string.err_tmdb_https_required_detail),
+    )
+    TmdbSaveBaseResult.RejectReason.INVALID_URL -> UserFacingError(
+        title = context.getString(R.string.err_tmdb_invalid_url_title),
+        detail = context.getString(R.string.err_tmdb_invalid_url_detail),
+    )
+    TmdbSaveBaseResult.RejectReason.UNREACHABLE -> UserFacingError(
+        title = context.getString(
+            if (isImage) R.string.err_tmdb_image_unreachable_title else R.string.err_tmdb_not_endpoint_title,
+        ),
+        detail = context.getString(
+            if (isImage) R.string.err_tmdb_image_unreachable_detail else R.string.err_tmdb_not_endpoint_detail,
+        ),
+    )
+    TmdbSaveBaseResult.RejectReason.NOT_TMDB_ENDPOINT -> UserFacingError(
+        title = context.getString(R.string.err_tmdb_not_endpoint_title),
+        detail = context.getString(R.string.err_tmdb_not_endpoint_detail),
+    )
+}
+
+@Composable
 private fun SettingRow(
     title: String,
     sub: String,
     vertical: Boolean = false,
+    subDanger: Boolean = false,
+    onClick: (() -> Unit)? = null,
     control: @Composable () -> Unit,
 ) {
+    val subColor = if (subDanger) Wall.Danger else Wall.Text2
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(interaction)
+    val bg by animateColorAsState(
+        if (onClick != null && hovered) Wall.SurfaceHi else Wall.Surface.copy(alpha = 0.55f),
+        tween(120),
+        label = "setting-row",
+    )
+    val clickMod = if (onClick != null) Modifier.ray(interaction, onClick) else Modifier
     if (vertical) {
         Column(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(Wall.Radius))
-                .background(Wall.Surface.copy(alpha = 0.55f))
+                .background(bg)
+                .then(clickMod)
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Column {
                 Text(title, style = WallType.Label)
-                Text(sub, style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp), color = Wall.Text2,
-                    modifier = Modifier.padding(top = 4.dp))
+                Text(
+                    sub,
+                    style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                    color = subColor,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
             control()
         }
@@ -1680,18 +2159,118 @@ private fun SettingRow(
                 .fillMaxWidth()
                 .heightIn(min = 88.dp)
                 .clip(RoundedCornerShape(Wall.Radius))
-                .background(Wall.Surface.copy(alpha = 0.55f))
+                .background(bg)
+                .then(clickMod)
                 .padding(horizontal = 24.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(24.dp),
         ) {
             Column(Modifier.weight(1f)) {
                 Text(title, style = WallType.Label)
-                Text(sub, style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp), color = Wall.Text2,
-                    modifier = Modifier.padding(top = 4.dp))
+                Text(
+                    sub,
+                    style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                    color = subColor,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
             control()
         }
+    }
+}
+
+@Composable
+private fun TmdbAttributionSheet(onDismiss: () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Wall.Scrim)
+            .clickable(remember { MutableInteractionSource() }, indication = null) { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .width(720.dp)
+                .shadow(40.dp, RoundedCornerShape(Wall.RadiusXl))
+                .clip(RoundedCornerShape(Wall.RadiusXl))
+                .background(Wall.Sheet)
+                .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                .padding(horizontal = 44.dp, vertical = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.settings_about_metadata_title),
+                    style = WallType.Head,
+                    modifier = Modifier.weight(1f),
+                )
+                WallButton(stringResource(R.string.action_close), onDismiss, kind = ButtonKind.Plain, small = true)
+            }
+            // TMDB brand guidelines require TMDB logo to be smaller than the app's own logo/wordmark.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Wall.Radius))
+                    .background(Wall.Surface)
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                TmdbShortLogoMark()
+                Text(
+                    stringResource(R.string.settings_about_tmdb_sheet_desc),
+                    style = WallType.Body,
+                    color = Wall.Text,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                stringResource(R.string.settings_about_tmdb_sheet_notice_zh),
+                style = WallType.Body,
+                color = Wall.Text2,
+            )
+            Text(
+                stringResource(R.string.settings_about_tmdb_sheet_notice_en),
+                style = WallType.Caption,
+                color = Wall.Text3,
+            )
+        }
+    }
+}
+
+/**
+ * Compact TMDB short logo mark rendered in TMDB's official brand palette (`#90CEA1` -> `#01B4E4`),
+ * intentionally sized smaller than the Dreama app wordmark per TMDB API Terms of Use.
+ */
+@Composable
+private fun TmdbShortLogoMark() {
+    val tmdbBrush = remember {
+        Brush.horizontalGradient(listOf(Color(0xFF90CEA1), Color(0xFF01B4E4)))
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF0D253F))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "TMDB",
+            style = WallType.Label.copy(
+                fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.5.sp,
+            ),
+            color = Color(0xFF90CEA1),
+        )
+        Box(
+            Modifier
+                .width(34.dp)
+                .height(12.dp)
+                .clip(CircleShape)
+                .background(tmdbBrush),
+        )
     }
 }
 
