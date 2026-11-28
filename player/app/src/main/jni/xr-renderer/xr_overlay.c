@@ -2231,6 +2231,11 @@ int overlayStepDanmakuProjPool(OverlayDanmakuProjPoolState* st,
     int bw = 0, bh = 0;
     computeProjPoolBucket(ww, wh, capW, capH, &bw, &bh);
 
+    int minCap = capW < capH ? capW : capH;
+    int sqSide = ((int)floorf(sqrtf((float)OVERLAY_DANMAKU_PROJ_MAX_PIXELS))) & ~3;
+    if (sqSide > (minCap & ~3)) sqSide = minCap & ~3;
+    if (sqSide < OVERLAY_DANMAKU_PROJ_MIN_DIM) sqSide = OVERLAY_DANMAKU_PROJ_MIN_DIM;
+
     if (st->allocW <= 0 || st->allocH <= 0) {
         st->allocW = bw;
         st->allocH = bh;
@@ -2240,17 +2245,24 @@ int overlayStepDanmakuProjPool(OverlayDanmakuProjPoolState* st,
         return 1;
     }
 
-    if (ww > st->allocW || wh > st->allocH) {
+    int isSquareCap = (st->allocW == sqSide && st->allocH == sqSide) ? 1 : 0;
+    if (!isSquareCap && (ww > st->allocW || wh > st->allocH)) {
         st->underHalfSinceNs = 0;
-        // Combine axes only if the resulting bounding box stays within the 2.5 MP area cap;
-        // otherwise adopt the tight orientation bucket directly (prevents head-roll VRAM bloat).
+        // Combine axes monotonically while staying <= 2.5 MP; once growing both axes would
+        // exceed the cap (e.g. head roll trading W/H around 45 deg), promote to a ~sqrt(cap)
+        // square that covers all roll angles without per-frame grow thrash.
         int combW = st->allocW > bw ? st->allocW : bw;
         int combH = st->allocH > bh ? st->allocH : bh;
-        int targetW = bw;
-        int targetH = bh;
+        int targetW = sqSide;
+        int targetH = sqSide;
         if ((int64_t)combW * (int64_t)combH <= (int64_t)OVERLAY_DANMAKU_PROJ_MAX_PIXELS) {
             targetW = combW;
             targetH = combH;
+        }
+        if (targetW == st->allocW && targetH == st->allocH) {
+            if (outNewW != NULL) *outNewW = st->allocW;
+            if (outNewH != NULL) *outNewH = st->allocH;
+            return 0;
         }
         st->allocW = targetW;
         st->allocH = targetH;
@@ -2261,7 +2273,14 @@ int overlayStepDanmakuProjPool(OverlayDanmakuProjPoolState* st,
 
     int64_t allocArea = (int64_t)st->allocW * (int64_t)st->allocH;
     int64_t bucketArea = (int64_t)bw * (int64_t)bh;
-    if (wantArea * 2 < allocArea && bucketArea < allocArea) {
+    int underShrinkThreshold = (wantArea * 2 < allocArea && bucketArea < allocArea) ? 1 : 0;
+    // Also allow leaving the square roll cap after 10 s once sustained level-head demand
+    // fits cleanly into a smaller landscape/portrait bucket (< 75% of cap area).
+    if (!underShrinkThreshold && isSquareCap && (ww > st->allocW || wh > st->allocH)
+            && wantArea * 4 < allocArea * 3 && bucketArea < allocArea) {
+        underShrinkThreshold = 1;
+    }
+    if (underShrinkThreshold) {
         if (st->underHalfSinceNs == 0) {
             st->underHalfSinceNs = nowNs;
         }
@@ -3039,6 +3058,14 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
     float picTop = V * 0.5f;
     float picBot = -V * 0.5f;
 
+    // Always export manual band's screen-relative top & bottom so below-screen subtitles
+    // can test overlap against their normal slot and avoid the band before control-bar yield.
+    out->topElevDeg = relTop;
+    out->botElevDeg = relBot;
+    out->belowSubOccActive = 1;
+    out->belowSubOccTopRelDeg = relTop;
+    out->belowSubOccBotRelDeg = relBot;
+
     // In-picture overlap feeds overlayStepSubtitlePlacement's occluder input (world elevation).
     if (relTop > picBot + 1e-3f && relBot < picTop - 1e-3f) {
         out->inPicOccActive = 1;
@@ -3050,8 +3077,6 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
     if (relTop > picTop - 0.5f && relCenter >= 0.0f) {
         out->active = 1;
         out->effectivePos = DANMAKU_POS_ABOVE;
-        out->topElevDeg = relTop;
-        out->botElevDeg = relBot;
         return;
     }
 
@@ -3065,16 +3090,12 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
         if (relTop > barBotNoDm - OVERLAY_BAR_YIELD_GAP_DEG) {
             out->active = 1;
             out->effectivePos = DANMAKU_POS_BELOW;
-            out->topElevDeg = relTop;
-            out->botElevDeg = relBot;
             return;
         }
     }
 
     out->active = 1;
     out->effectivePos = DANMAKU_POS_SURROUND;
-    out->topElevDeg = relTop;
-    out->botElevDeg = relBot;
 }
 
 int overlayCountLocalLayers(const OverlayLayerFlags* f) {
@@ -3432,6 +3453,14 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
         st->hover = in->rayHitsOffPictureZone ? 1 : 0;
         out->hover = st->hover;
         out->hoverEntered = (st->hover && !st->prevHover) ? 1 : 0;
+        if (out->hoverEntered && !in->otherTargetHovered
+                && (!st->hasSurroundHoverHaptic
+                    || in->nowNs - st->lastSurroundHoverHapticNs
+                       >= OVERLAY_SURROUND_HOVER_HAPTIC_COOLDOWN_NS)) {
+            out->hoverHaptic = 1;
+            st->hasSurroundHoverHaptic = 1;
+            st->lastSurroundHoverHapticNs = in->nowNs;
+        }
         out->claimRay = st->hover;
         st->prevHover = st->hover;
 
@@ -3451,6 +3480,9 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
             st->curSurroundRadiusM = curR;
             st->handOrigin = in->handPos;
             st->surroundHandOriginRadiusM = curR;
+            st->lastSurroundAimPose = in->aimPose;
+            st->hasLastSurroundAim = in->aimPoseValid ? 1 : 0;
+            st->surroundZenithHold = 0;
             st->limitHitAxis = DMZONE_AXIS_NONE;
             st->limitHitDir = 0;
             st->hasLastSurroundDistDetent = 0;
@@ -3459,8 +3491,14 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
             Vec3 hitPt = { 0.0f, 0.0f, 0.0f };
             if (in->aimPoseValid && overlaySurroundRaySphereAngles(
                     in->aimPose, in->surroundAnchorPos, curR, &rayYawDeg, &rayElevDeg, &hitPt)) {
-                float bandYawDeg = wrapAngleDeg180(in->screenYawDeg + curAz);
-                st->surroundGrabOffsetYawDeg = wrapAngleDeg180(bandYawDeg - rayYawDeg);
+                if (fabsf(rayElevDeg) > OVERLAY_SURROUND_ZENITH_HOLD_DEG) {
+                    st->surroundGrabOffsetYawDeg = 0.0f;
+                    st->surroundZenithHold = 1;
+                }
+                else {
+                    float bandYawDeg = wrapAngleDeg180(in->screenYawDeg + curAz);
+                    st->surroundGrabOffsetYawDeg = wrapAngleDeg180(bandYawDeg - rayYawDeg);
+                }
                 st->surroundGrabOffsetElevDeg = curElev - rayElevDeg;
                 out->hasSurroundHitWorld = 1;
                 out->surroundHitWorld = hitPt;
@@ -3491,6 +3529,10 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
         st->hover = 0;
         st->prevHover = 0;
         st->dragHand = -1;
+        st->hasLastSurroundAim = 0;
+        st->surroundZenithHold = 0;
+        st->hasSurroundHoverHaptic = 1;
+        st->lastSurroundHoverHapticNs = in->nowNs;
         out->undone = 1;
         out->consumeB = 1;
         out->surroundManual = st->preSurroundManual;
@@ -3507,6 +3549,10 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
         st->hover = 0;
         st->prevHover = 0;
         st->dragHand = -1;
+        st->hasLastSurroundAim = 0;
+        st->surroundZenithHold = 0;
+        st->hasSurroundHoverHaptic = 1;
+        st->lastSurroundHoverHapticNs = in->nowNs;
         out->saved = 1;
         out->axis = st->axis;
         out->surroundManual = 1;
@@ -3520,6 +3566,7 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
     if (dt > 0.1f) dt = 0.1f;
 
     st->axis = DMZONE_AXIS_SURROUND_POS;
+    float prevRadiusM = st->curSurroundRadiusM;
 
     // 1. Sphere radius adjustment (0.8..6.0 m):
     //    - Controller: thumbstick Y uses exact screen distance curve (stickResponseSquared +
@@ -3592,16 +3639,53 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
         }
     }
 
+    // 1b. Whenever sphere radius changed this frame (controller stick or hand push/pull),
+    //     recompute both grab offsets as (current band angle - ray angle at the new radius)
+    //     before applying ray follow so controller-vs-anchor parallax never slides az/elev.
+    //     Use the prior aim orientation with the current origin so pure radius change or hand
+    //     push/pull produces zero az/elev drift while simultaneous aim rotation still tracks.
+    if (fabsf(st->curSurroundRadiusM - prevRadiusM) > 1e-6f && in->aimPoseValid) {
+        XrPosef refAim = in->aimPose;
+        if (st->hasLastSurroundAim) {
+            refAim.orientation = st->lastSurroundAimPose.orientation;
+        }
+        float newRayYawDeg = 0.0f, newRayElevDeg = 0.0f;
+        if (overlaySurroundRaySphereAngles(refAim, in->surroundAnchorPos,
+                                           st->curSurroundRadiusM,
+                                           &newRayYawDeg, &newRayElevDeg, NULL)) {
+            if (fabsf(newRayElevDeg) > OVERLAY_SURROUND_ZENITH_HOLD_DEG) {
+                st->surroundZenithHold = 1;
+            }
+            else {
+                float curBandYawDeg = wrapAngleDeg180(in->screenYawDeg + st->curSurroundAzOffsetDeg);
+                st->surroundGrabOffsetYawDeg = wrapAngleDeg180(curBandYawDeg - newRayYawDeg);
+                st->surroundZenithHold = 0;
+            }
+            st->surroundGrabOffsetElevDeg = st->curSurroundElevDeg - newRayElevDeg;
+        }
+    }
+
     // 2. Band centre follows the ray's intersection with the sphere of radius curSurroundRadiusM,
-    //    preserving the initial grab offset (zero jump on press), azimuth free, elevation -70..+70 deg.
+    //    preserving the grab offset (zero jump on press/radius change), azimuth free (held near
+    //    zenith/nadir |rayElev| > 80 deg to avoid pole spin), elevation -70..+70 deg.
     if (in->aimPoseValid) {
         float rayYawDeg = 0.0f, rayElevDeg = 0.0f;
         Vec3 hitPt = { 0.0f, 0.0f, 0.0f };
         if (overlaySurroundRaySphereAngles(in->aimPose, in->surroundAnchorPos,
                                            st->curSurroundRadiusM,
                                            &rayYawDeg, &rayElevDeg, &hitPt)) {
-            float newBandYawDeg = wrapAngleDeg180(rayYawDeg + st->surroundGrabOffsetYawDeg);
-            st->curSurroundAzOffsetDeg = wrapAngleDeg180(newBandYawDeg - in->screenYawDeg);
+            if (fabsf(rayElevDeg) > OVERLAY_SURROUND_ZENITH_HOLD_DEG) {
+                st->surroundZenithHold = 1;
+            }
+            else {
+                if (st->surroundZenithHold) {
+                    float curBandYawDeg = wrapAngleDeg180(in->screenYawDeg + st->curSurroundAzOffsetDeg);
+                    st->surroundGrabOffsetYawDeg = wrapAngleDeg180(curBandYawDeg - rayYawDeg);
+                    st->surroundZenithHold = 0;
+                }
+                float newBandYawDeg = wrapAngleDeg180(rayYawDeg + st->surroundGrabOffsetYawDeg);
+                st->curSurroundAzOffsetDeg = wrapAngleDeg180(newBandYawDeg - in->screenYawDeg);
+            }
             float rawElev = rayElevDeg + st->surroundGrabOffsetElevDeg;
             float clampedElev = clampf(rawElev,
                                        OVERLAY_SURROUND_DRAG_MIN_ELEV_DEG,
@@ -3625,6 +3709,8 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
             out->hasSurroundHitWorld = 1;
             out->surroundHitWorld = hitPt;
         }
+        st->lastSurroundAimPose = in->aimPose;
+        st->hasLastSurroundAim = 1;
     }
 
     st->hover = 1;
@@ -3669,6 +3755,8 @@ void overlayStepDanmakuZoneDrag(DanmakuZoneDragState* st,
         st->dragHand = -1;
         st->handHolding = 0;
         st->trigCandidate = 0;
+        st->hasLastSurroundAim = 0;
+        st->surroundZenithHold = 0;
         return;
     }
 
@@ -4749,17 +4837,58 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
     out->slotHeightFrac = slotFrac;
     out->slotHeightDeg = slotH;
 
-    if (availBelow >= gapDeg + slotH - 1e-3f) {
+    float normalTop = picBot - gapDeg;
+    float normalBot = normalTop - slotH;
+    int canPlaceBelow = (availBelow >= gapDeg + slotH - 1e-3f) ? 1 : 0;
+    float placedTop = normalTop;
+    int avoidState = 0;
+    float occTop = cfg->belowDanmakuOccTopRelDeg;
+    float occBot = cfg->belowDanmakuOccBotRelDeg;
+    if (occTop < occBot) {
+        float tmp = occTop;
+        occTop = occBot;
+        occBot = tmp;
+    }
+
+    if (canPlaceBelow && cfg->belowDanmakuOccActive) {
+        int prevState = cfg->prevBelowDanmakuAvoid;
+        float hyst = (prevState != 0) ? OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG : 0.0f;
+        // Test against the NORMAL below slot (never the displaced placement) to avoid flip-flop.
+        int overlapsNormal = (occTop > normalBot - gapDeg - hyst
+                              && occBot < normalTop + gapDeg + hyst) ? 1 : 0;
+        if (overlapsNormal) {
+            float underTop = occBot - gapDeg;
+            if (underTop > normalTop) {
+                underTop = normalTop;
+            }
+            float underSlotBot = underTop - slotH;
+            float minAllowBot = (prevState == 2)
+                    ? (minBotRel + OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG)
+                    : (minBotRel - 1e-3f);
+            if (underSlotBot >= minAllowBot) {
+                placedTop = underTop;
+                avoidState = 1;
+            }
+            else {
+                canPlaceBelow = 0;
+                avoidState = 2;
+            }
+        }
+    }
+
+    out->belowDanmakuAvoidState = avoidState;
+
+    if (canPlaceBelow) {
         out->placedBelow = 1;
         out->fallbackAbove = 0;
         out->fallbackInside = 0;
         out->aboveDanmakuAnchored = 0;
-        out->contentTopElevDeg = picBot - gapDeg;
+        out->contentTopElevDeg = placedTop;
         out->contentBotElevDeg = out->contentTopElevDeg - contentH;
         out->slotBotElevDeg = out->contentTopElevDeg - slotH;
         out->topElevDeg = out->contentTopElevDeg;
         out->botElevDeg = out->topElevDeg - panelH;
-        out->belowReserveDeg = cfg->active ? (gapDeg + slotH) : 0.0f;
+        out->belowReserveDeg = cfg->active ? (picBot - out->slotBotElevDeg) : 0.0f;
     }
     else {
         // No room below (-50 deg world limit) -> try ABOVE screen (and above ABOVE danmaku strip
@@ -4789,6 +4918,13 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
             float inPicPos = basePosDeg * stripScale;
             float inPicBot = picBot + inPicPos;
             float maxInPicBot = picTop - contentH;
+            if (cfg->belowDanmakuOccActive
+                    && inPicBot < occTop + gapDeg && inPicBot + contentH > occBot - gapDeg) {
+                float lifted = occTop + gapDeg;
+                if (lifted <= maxInPicBot) {
+                    inPicBot = lifted;
+                }
+            }
             if (inPicBot > maxInPicBot) {
                 inPicBot = maxInPicBot;
             }

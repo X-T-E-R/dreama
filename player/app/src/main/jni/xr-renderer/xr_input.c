@@ -994,6 +994,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
 void recentreScreen(XrCtx* ctx) {
     ctx->grabMode = GRAB_NONE;
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
+    ctx->subtitleBelowDanmakuAvoiding = 0;
     if (!ctx->placementValid) {
         // Nothing placed yet, and the first frame places it ahead anyway
         LOGI("recentred before the screen was placed");
@@ -3996,6 +3997,20 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
             || (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byHand);
     in.isHandTracking = pointingHands ? 1 : 0;
     in.rayHitsOffPictureZone = rayHitsZone;
+    int otherTargetHovered = (f->hover != HOVER_NONE && f->hover != HOVER_DANMAKU_ZONE)
+            || onTransportBar || paletteBusy;
+    for (int ci = 0; ci < SRC_COUNT; ci++) {
+        if (f->hovers[ci] != HOVER_NONE && f->hovers[ci] != HOVER_DANMAKU_ZONE) {
+            otherTargetHovered = 1;
+        }
+        if (!otherTargetHovered && ctx->subtitleVisible && ctx->lastSubtitleSurfaceValid
+                && canPoint(ctx, f, ci) && f->aimValid[ci]
+                && overlaySurfaceRayHit(f->aimPoses[ci], &ctx->lastSubtitleSurface,
+                                        NULL, NULL, NULL, NULL)) {
+            otherTargetHovered = 1;
+        }
+    }
+    in.otherTargetHovered = otherTargetHovered ? 1 : 0;
 
     in.gripDown = ctx->grabDown[opH]
             || (src >= 0 && src < HAND_COUNT && ctx->grabDown[src]);
@@ -4119,7 +4134,7 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     if (ctx->dmZoneOut.hapticEvent != SCREEN_HAPTIC_NONE) {
         applyUiHaptic(ctx, ctx->dmZoneOut.hapticEvent, hapticHand, f->now);
     }
-    else if (ctx->dmZoneOut.hoverEntered && isSurround) {
+    else if (ctx->dmZoneOut.hoverHaptic && isSurround) {
         applyPaletteHaptic(ctx, PALETTE_HAPTIC_LAND, hapticHand, f->now);
     }
 }

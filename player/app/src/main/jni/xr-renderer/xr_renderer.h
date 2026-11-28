@@ -1877,6 +1877,7 @@ typedef struct XrCtx {
     int subtitleAuthoredTop;
     OverlaySubtitlePlacementLayout lastSubtitleLayout;
     int lastSubtitleLayoutValid;
+    int subtitleBelowDanmakuAvoiding;
     OverlaySurfaceGeom lastSubtitleSurface;
     int lastSubtitleSurfaceValid;
     SubtitleDepthTracker subtitleDepth;

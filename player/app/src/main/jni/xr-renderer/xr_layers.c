@@ -908,6 +908,10 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             scfg.aboveDanmakuActive = (ctx->lastDanmakuAvoidance.active
                     && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
             scfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
+            scfg.belowDanmakuOccActive = ctx->lastDanmakuAvoidance.belowSubOccActive;
+            scfg.belowDanmakuOccTopRelDeg = ctx->lastDanmakuAvoidance.belowSubOccTopRelDeg;
+            scfg.belowDanmakuOccBotRelDeg = ctx->lastDanmakuAvoidance.belowSubOccBotRelDeg;
+            scfg.prevBelowDanmakuAvoid = ctx->subtitleBelowDanmakuAvoiding;
             overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
         }
         if (subLay.fallbackInside) {
@@ -2336,21 +2340,46 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           dmDt, frameNs, view.stereo);
 
         // Compute unified avoidance inputs (including manual SURROUND projected into screen frame)
-        // so fallback-above subtitles, in-picture subtitles, control bar yield, and toasts avoid it.
+        // BEFORE final subtitle placement so below-screen subtitles shift under / avoid the manual
+        // band cleanly, then compute control-bar yield after final subtitle placement.
         overlayComputeDanmakuAvoidanceInputs(
                 ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0, subLay.slotBotElevDeg,
                 curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
                 &ctx->lastDanmakuAvoidance);
 
-        // If subtitles fell back ABOVE (below hit -50 deg), place them cleanly ABOVE any ABOVE
-        // danmaku strip or manual above-screen SURROUND band (falling back to in-picture bottom on +55 deg, T8).
-        if (subBelowWanted && subLay.fallbackAbove
-                && ctx->lastDanmakuAvoidance.active
-                && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) {
-            subCfg.aboveDanmakuActive = 1;
-            subCfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
-            overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
+        if (subBelowWanted) {
+            int needResolve = 0;
+            if (ctx->lastDanmakuAvoidance.belowSubOccActive) {
+                subCfg.belowDanmakuOccActive = 1;
+                subCfg.belowDanmakuOccTopRelDeg = ctx->lastDanmakuAvoidance.belowSubOccTopRelDeg;
+                subCfg.belowDanmakuOccBotRelDeg = ctx->lastDanmakuAvoidance.belowSubOccBotRelDeg;
+                subCfg.prevBelowDanmakuAvoid = ctx->subtitleBelowDanmakuAvoiding;
+                needResolve = 1;
+            }
+            else {
+                ctx->subtitleBelowDanmakuAvoiding = 0;
+            }
+            if (ctx->lastDanmakuAvoidance.active
+                    && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) {
+                subCfg.aboveDanmakuActive = 1;
+                subCfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
+                if (subLay.fallbackAbove || subCfg.belowDanmakuOccActive) {
+                    needResolve = 1;
+                }
+            }
+            if (needResolve) {
+                overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
+                ctx->subtitleBelowDanmakuAvoiding = subLay.belowDanmakuAvoidState;
+                overlayComputeDanmakuAvoidanceInputs(
+                        ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
+                        subLay.placedBelow ? 1 : 0, subLay.slotBotElevDeg,
+                        curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
+                        &ctx->lastDanmakuAvoidance);
+            }
+        }
+        else {
+            ctx->subtitleBelowDanmakuAvoiding = 0;
         }
         ctx->lastSubtitleLayout = subLay;
         ctx->lastSubtitleLayoutValid = 1;
@@ -2369,6 +2398,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ctx->danmaku.drawnSurroundProj = 0;
         ctx->danmaku.drawnShadow = 0;
         ctx->lastSubtitleLayoutValid = 0;
+        ctx->subtitleBelowDanmakuAvoiding = 0;
         ctx->lastSubtitleSurfaceValid = 0;
         memset(&ctx->lastDanmakuAvoidance, 0, sizeof(ctx->lastDanmakuAvoidance));
         ctx->transportYieldVFrac = 0.0f;

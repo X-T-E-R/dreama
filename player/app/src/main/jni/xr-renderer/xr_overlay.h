@@ -54,6 +54,8 @@
 #define OVERLAY_SURROUND_DRAG_MAX_RADIUS_M 6.0f
 #define OVERLAY_SURROUND_DRAG_MIN_ELEV_DEG (-70.0f)
 #define OVERLAY_SURROUND_DRAG_MAX_ELEV_DEG 70.0f
+#define OVERLAY_SURROUND_ZENITH_HOLD_DEG  80.0f
+#define OVERLAY_SURROUND_HOVER_HAPTIC_COOLDOWN_NS 600000000LL
 #define OVERLAY_SURROUND_SCREEN_MARGIN_M  0.4f
 #define OVERLAY_SURROUND_SPAN_DEG         150.0f
 #define OVERLAY_SURROUND_DEFAULT_CENTER_DEG (-28.0f)
@@ -126,6 +128,7 @@
 #define OVERLAY_SUBTITLE_BELOW_GAP_DEG    0.6f
 #define OVERLAY_SUBTITLE_BELOW_MIN_BOT    (-50.0f)
 #define OVERLAY_SUBTITLE_ABOVE_MAX_TOP    55.0f
+#define OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG 1.0f
 // Direct danmaku-zone manipulation hitbox, rates & hand-tracking thresholds (§6.13)
 #define OVERLAY_DMZONE_HIT_PAD_DEG        1.0f
 #define OVERLAY_DMZONE_HIT_HYST_DEG       0.5f
@@ -660,6 +663,9 @@ typedef struct {
     int effectivePos;              // effective DANMAKU_POS_* for bar yield, above-sub, toast
     float topElevDeg;              // screen-relative top elevation (deg)
     float botElevDeg;              // screen-relative bottom elevation (deg)
+    int belowSubOccActive;         // 1 when manual SURROUND overlaps screen horizontally (below-sub occluder)
+    float belowSubOccTopRelDeg;    // manual band screen-relative top elevation (deg)
+    float belowSubOccBotRelDeg;    // manual band screen-relative bottom elevation (deg)
     int inPicOccActive;            // 1 when manual SURROUND overlaps in-picture subtitle zone
     float inPicOccTopWorldElevDeg; // world top elevation (deg) for overlayStepSubtitlePlacement
     float inPicOccBotWorldElevDeg; // world bottom elevation (deg) for overlayStepSubtitlePlacement
@@ -706,6 +712,11 @@ typedef struct {
     float surroundGrabOffsetYawDeg;
     float surroundGrabOffsetElevDeg;
     float surroundHandOriginRadiusM;
+    XrPosef lastSurroundAimPose;
+    int hasLastSurroundAim;
+    int surroundZenithHold;
+    int hasSurroundHoverHaptic;
+    int64_t lastSurroundHoverHapticNs;
     int hasLastSurroundDistDetent;
     float lastSurroundDistDetentM;
     float startAimElevDeg;
@@ -739,6 +750,7 @@ typedef struct {
     int triggerAdjustEnabled;  // user's "按住扳机调整屏幕" setting also allows trigger+stickX on zone
     int isHandTracking;
     int rayHitsOffPictureZone; // from overlayDanmakuZoneRayHit (excludes picture overlap!)
+    int otherTargetHovered;    // 1 if any ray currently hovers another target (screen/bar/palette/subtitles)
     int gripDown;
     int triggerDown;
     int btnB;
@@ -766,6 +778,7 @@ typedef struct {
 typedef struct {
     int hover;
     int hoverEntered;
+    int hoverHaptic;           // 1 -> emit single rate-limited (600 ms) surround hover tick
     int active;
     int started;
     int saved;
@@ -1012,6 +1025,10 @@ typedef struct {
     float inPicturePosDeg;      // T8: fallback-inside bottom offset (deg; <= 0 defaults to 2.0 deg)
     int aboveDanmakuActive;     // 1 when danmaku is rendered in DANMAKU_POS_ABOVE
     float aboveDanmakuTopElevDeg; // top elevation of ABOVE danmaku strip (screen-relative deg)
+    int belowDanmakuOccActive;  // 1 when a manual SURROUND band may overlap the below-screen subtitle slot
+    float belowDanmakuOccTopRelDeg; // manual band screen-relative top elevation (deg)
+    float belowDanmakuOccBotRelDeg; // manual band screen-relative bottom elevation (deg)
+    int prevBelowDanmakuAvoid;  // previous frame's belowDanmakuAvoidState (0=normal, 1=under-band, 2=fallback)
 } OverlaySubtitlePlacementConfig;
 
 typedef struct {
@@ -1019,6 +1036,7 @@ typedef struct {
     int fallbackAbove;          // 1 if BELOW had no room above -50 deg and fell back ABOVE (within +55 deg)
     int fallbackInside;         // 1 if BOTH below (-50 deg) and above (+55 deg) had no room -> in-picture bottom (T8)
     int aboveDanmakuAnchored;   // 1 if fallbackAbove is stacked above an active ABOVE danmaku strip
+    int belowDanmakuAvoidState; // hysteresis latch for next frame (0=normal, 1=under-band, 2=fallback)
     float gapDeg;               // gap between screen (or ABOVE danmaku) and visible text
     float panelHeightDeg;       // full 1440x400 panel angular height at width == screen width
     float contentHeightFrac;    // fraction of SUBTITLE_TEX_H occupied by visible content [0.12..1.0]
