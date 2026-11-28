@@ -469,7 +469,9 @@ static void recordStats(DepthAlignRing* r, const DepthAlignDecision* d, int64_t 
     }
 }
 
-void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecision* out) {
+void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
+                               int64_t displayTimeNs, int64_t displayPeriodNs,
+                               DepthAlignDecision* out) {
     memset(out, 0, sizeof(*out));
     out->colorSlot = r != NULL ? r->presentedSlot : -1;
     out->depthSlotA = -1;
@@ -508,7 +510,16 @@ void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecisio
     }
     else {
         // Wait until targetPresentNs so A/V stays locked to ExoPlayer's audio clock.
-        if (nowNs < s->targetPresentNs) {
+        // Use predictedDisplayTime (+ half display period for nearest-vsync
+        // selection) when available so wake-time jitter never perturbs cadence;
+        // fall back to CPU nowNs when predicted display timestamps are unavailable.
+        if (displayTimeNs > 0) {
+            int64_t halfPeriod = displayPeriodNs > 0 ? displayPeriodNs / 2 : 0;
+            if (displayTimeNs + halfPeriod < s->targetPresentNs) {
+                return;
+            }
+        }
+        else if (nowNs < s->targetPresentNs) {
             return;
         }
     }
@@ -635,6 +646,10 @@ void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecisio
         r->consecutiveLate = 0;
         r->consecutiveOnTime++;
     }
+}
+
+void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecision* out) {
+    depthAlignSelectPresentAt(r, nowNs, 0, 0, out);
 }
 
 int depthAlignTakeLogWindow(DepthAlignRing* r, int64_t nowNs, DepthAlignStats* outStats) {

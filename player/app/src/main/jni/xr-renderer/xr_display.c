@@ -463,12 +463,16 @@ void displayFrameEnded(XrCtx* ctx) {
         askRate(ctx, next);
     }
     else if (!sameRate(ctx->rateFloorSaid, ctx->rateAsked)) {
-        // Said once a rate: the floor, or a stream already under it
+        // Said once a rate: holding an integer multiple of the stream rate,
+        // the floor, or a stream already under it
         ctx->rateFloorSaid = ctx->rateAsked;
+        int multipleHeld = rateIsMultiple(ctx->rateAsked, (float)ctx->streamFps);
         LOGEV("display rate: %s Hz frame time %.2f ms over its %.2f ms period for %ld s with "
-              "the 3D on, as low as the budget goes",
+              "the 3D on, %s",
               hzText(ctx->rateAsked, asked, sizeof(asked)), b->frameMs,
-              1000.0f / ctx->rateAsked, overS);
+              1000.0f / ctx->rateAsked, overS,
+              multipleHeld ? "staying on integer multiple of stream rate"
+                           : "as low as the budget goes");
     }
 }
 

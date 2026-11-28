@@ -3490,6 +3490,98 @@ static void testContour8DegDepthEdge(void) {
     free(warpNewAll);
 }
 
+static void testSafeDisparityClamp(void) {
+    const float sep6 = 0.006f; // slider 6 in 0.001*W units
+    const float ipd = DEPTH_DEFAULT_IPD_M; // 0.063 m
+    const float dist = 3.0f;
+
+    // 1) Default screen: 50 deg wide at 3 m -> W = 2 * 3 * tan(25 deg) ~= 2.798 m
+    // At sep 6 (both c=0.5 and c=0.95) must NOT be clamped.
+    float w50 = 2.0f * dist * tanf(25.0f * (float)M_PI / 180.0f);
+    int clamped = -1;
+    float pFar = 0.0f, pNear = 0.0f;
+    float eff50 = depthComputeSafeSeparation(sep6, 0.5f, w50, dist, ipd,
+                                             &clamped, &pFar, &pNear);
+    CHECK(clamped == 0);
+    CHECK_NEAR(eff50, sep6, 1e-7);
+    float eff50HighC = depthComputeSafeSeparation(sep6, 0.95f, w50, dist, ipd,
+                                                  &clamped, &pFar, &pNear);
+    CHECK(clamped == 0);
+    CHECK_NEAR(eff50HighC, sep6, 1e-7);
+
+    // 2) Wide screen: 90 deg wide at 3 m -> W = 2 * 3 * tan(45 deg) = 6.0 m, c = 0.95
+    // Unclamped pFar = 2 * 0.006 * 0.95 * 6.0 = 68.4 mm > 63 mm (diverges!).
+    // Must be clamped strictly below 63 mm * 0.85 (= 53.55 mm) and <= 1 deg angular disparity.
+    float w90 = 2.0f * dist * tanf(45.0f * (float)M_PI / 180.0f);
+    float eff90 = depthComputeSafeSeparation(sep6, 0.95f, w90, dist, ipd,
+                                             &clamped, &pFar, &pNear);
+    CHECK(clamped == 1);
+    CHECK(eff90 < sep6);
+    CHECK(pFar <= ipd * DEPTH_DIVERGENCE_IPD_FRAC + 1e-6f);
+    CHECK(pFar < 0.063f * 0.85f); // angular 1 deg cap at 3 m gives ~52.36 mm < 53.55 mm
+    CHECK(pFar / dist <= (float)M_PI / 180.0f + 1e-5f);
+    CHECK(pNear / dist <= (float)M_PI / 180.0f + 1e-5f);
+
+    // Also verify divergence cap alone on a far wide screen (e.g. 90 deg at 6 m -> W = 12 m)
+    // where 1 deg angular budget is ~104.7 mm, so 0.85 * 63 mm = 53.55 mm is the active cap!
+    float w90Far = 2.0f * 6.0f * tanf(45.0f * (float)M_PI / 180.0f);
+    float effFar = depthComputeSafeSeparation(sep6, 0.95f, w90Far, 6.0f, ipd,
+                                              &clamped, &pFar, &pNear);
+    CHECK(clamped == 1);
+    CHECK(effFar < sep6);
+    CHECK_NEAR(pFar, ipd * DEPTH_DIVERGENCE_IPD_FRAC, 1e-5);
+
+    // Runtime IPD (e.g. 58 mm narrow user) tightens the divergence limit accordingly
+    float effNarrowIpd = depthComputeSafeSeparation(sep6, 0.95f, w90Far, 6.0f, 0.058f,
+                                                    &clamped, &pFar, &pNear);
+    CHECK(clamped == 1);
+    CHECK(effNarrowIpd < effFar);
+    CHECK_NEAR(pFar, 0.058f * DEPTH_DIVERGENCE_IPD_FRAC, 1e-5);
+
+    // 3) Tiny screen (e.g. 15 deg wide at 3 m, or 0.5 m wide) at sep 6 is unclamped
+    float wTiny = 2.0f * dist * tanf(7.5f * (float)M_PI / 180.0f);
+    float effTiny = depthComputeSafeSeparation(sep6, 0.95f, wTiny, dist, ipd,
+                                               &clamped, &pFar, &pNear);
+    CHECK(clamped == 0);
+    CHECK_NEAR(effTiny, sep6, 1e-7);
+
+    // 4) ~300 ms smoothing on screen resize (no instantaneous pop) + knob disable bypass
+    DepthSepClamp smooth;
+    depthSepClampInit(&smooth);
+    float target = 0.0f;
+    float s0 = depthSepClampStep(&smooth, sep6, 0.95f, w50, dist, ipd, 0.011f, 1,
+                                 &clamped, &target, NULL, NULL);
+    CHECK_NEAR(s0, sep6, 1e-7);
+    // Sudden jump to 90 deg wide: first 11 ms step moves smoothly, nowhere near instant pop
+    float s1 = depthSepClampStep(&smooth, sep6, 0.95f, w90, dist, ipd, 0.011f, 1,
+                                 &clamped, &target, NULL, NULL);
+    CHECK(clamped == 1);
+    CHECK(s1 < sep6 && s1 > target);
+    // After ~300 ms (27 steps of 11.1 ms), > 94% of the way to target
+    float sCur = s1;
+    for (int i = 1; i < 27; i++) {
+        sCur = depthSepClampStep(&smooth, sep6, 0.95f, w90, dist, ipd, 1.0f / 90.0f, 1,
+                                 &clamped, &target, NULL, NULL);
+    }
+    CHECK(fabsf(sCur - target) < 0.08f * (sep6 - target));
+    // Knob off (enabled = 0) immediately returns user requested separation
+    float sOff = depthSepClampStep(&smooth, sep6, 0.95f, w90, dist, ipd, 0.011f, 0,
+                                   &clamped, &target, NULL, NULL);
+    CHECK(clamped == 0);
+    CHECK_NEAR(sOff, sep6, 1e-7);
+
+    // 5) Layer sampling knob parser (S5)
+    CHECK(depthParseLayerSamplingKnob(NULL) == LAYER_SAMPLING_AUTO);
+    CHECK(depthParseLayerSamplingKnob("") == LAYER_SAMPLING_AUTO);
+    CHECK(depthParseLayerSamplingKnob("auto") == LAYER_SAMPLING_AUTO);
+    CHECK(depthParseLayerSamplingKnob("super") == LAYER_SAMPLING_SUPER);
+    CHECK(depthParseLayerSamplingKnob("sharp") == LAYER_SAMPLING_SHARP);
+    CHECK(depthParseLayerSamplingKnob("none") == LAYER_SAMPLING_NONE);
+    CHECK(depthParseLayerSamplingKnob("bogus") == LAYER_SAMPLING_AUTO);
+    CHECK(strcmp(depthLayerSamplingName(LAYER_SAMPLING_SUPER), "super") == 0);
+    CHECK(strcmp(depthLayerSamplingName(LAYER_SAMPLING_NONE), "none") == 0);
+}
+
 int main(void) {
     testRobustRange();
     testLowPass();
@@ -3528,5 +3620,6 @@ int main(void) {
     testWarpCatmullRom();
     testDepthEdgeContourConfigAndShaders();
     testContour8DegDepthEdge();
+    testSafeDisparityClamp();
     return checksDone("xr_depthmap");
 }

@@ -102,6 +102,7 @@ static int locateModelViews(XrCtx* ctx) {
     for (int eye = 0; eye < ROOM_EYES; eye++) {
         ctx->modelViews[eye] = views[eye];
     }
+    updateEyeSeparationFromViews(ctx, views);
     return 1;
 }
 
@@ -122,6 +123,12 @@ static void collectModelTimer(XrCtx* ctx) {
         if (elapsed > 0 && elapsed < 50000000ull) {
             ctx->modelGpuTotalNs += (int64_t)elapsed;
             ctx->modelGpuSamples++;
+            int newOtherRate = (ctx->renderFrameSeq != ctx->gpuOtherRateLastSeq);
+            if (newOtherRate) {
+                ctx->gpuOtherRateLastSeq = ctx->renderFrameSeq;
+            }
+            rateBudgetOtherGpu(&ctx->rateBudget, (int64_t)elapsed, newOtherRate);
+            frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, ctx->renderFrameSeq);
         }
         else {
             ctx->modelGpuDropped++;
@@ -222,10 +229,11 @@ void renderControllerModels(XrCtx* ctx) {
     xrWaitSwapchainImage(ctx->modelSwapchain, &wait);
 
     // Opened with the image in hand, as the room's is
-    int timing = ctx->timerSupported && !ctx->captureRequested
+    int timing = ctx->timerSupported && !ctx->captureRequested && !ctx->gpuTimerActive
             && !ctx->modelTimerPending[ctx->modelTimerSlot];
     if (timing) {
         pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->modelTimerQueries[ctx->modelTimerSlot]);
+        ctx->gpuTimerActive = 1;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->modelFbo);
@@ -289,6 +297,7 @@ void renderControllerModels(XrCtx* ctx) {
 
     if (timing) {
         pfnEndQuery(GL_TIME_ELAPSED_EXT);
+        ctx->gpuTimerActive = 0;
         ctx->modelTimerPending[ctx->modelTimerSlot] = 1;
         ctx->modelTimerPendingFrames[ctx->modelTimerSlot] = 0;
         ctx->modelTimerSlot = 1 - ctx->modelTimerSlot;

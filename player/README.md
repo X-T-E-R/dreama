@@ -329,9 +329,19 @@ as `com.gilleece.moonlightxr` and a debug build as `com.gilleece.moonlightxr.deb
 install side by side and pair with your host separately. Worth knowing while developing: they are
 separate apps with separate settings, so a change tested on one is not on the other.
 
-Debug builds also read the `debug.moonlight.*` system properties, so the warp, pointer and glow
-tuning can be changed over `adb shell setprop` mid session, and `setprop debug.moonlight.capture 1`
-dumps a frame's warp inputs for `tools/warp_lab.py`. Release builds leave all of that out.
+Debug builds also read the `debug.moonlight.*` and `debug.dreama.*` system properties, so the warp,
+pointer, danmaku, compositor sampling and glow tuning can be changed over `adb shell setprop` mid
+session, and `setprop debug.moonlight.capture 1` dumps a frame's warp inputs for `tools/warp_lab.py`.
+Release builds leave all of that out.
+
+#### Frame pacing & stereo debug knobs (`debug.dreama.*`)
+
+- `xr: frame stages: ...` — logged once every 5 s in debug builds to the file log (`Download/depth3d/moonlight.log`) and logcat. Reports per-refresh wall-clock `mean/max` ms (`wait`, `w2b`, `latch`, `warp`, `dm`, `ui`, `end`), summed render-context GPU timer queries (`gpu(warp=.. depth=.. dm=.. other=.. sum=..)` — fed as a sum into the frame-rate governor), submitted layer count (`mean/max`), layer pixel areas in MP (`vid`, `dm`, `ui`), warp `rendered/reused` refresh counts, danmaku swapchain `dm_reuse` count, and video frame cadence histogram (`cadence=1:..,2:..,3:..,4:..,5+:..`; ideal for 30 fps @ 90 Hz and 24 fps @ 72 Hz is all `3`).
+- Refresh-rate policy with 3D on: when an integer multiple of the stream rate is offered (e.g. 30 fps → 90 Hz, 24 fps → 72 Hz, 60 fps → 120 Hz on headsets that offer 120 Hz), the governor degrades depth maps/s and holds the integer-multiple display rate rather than stepping down to an uneven cadence. For streams without an offered integer multiple (e.g. 25/50/60 fps on `{72, 90}` Hz headsets), `rateForStream` selects the nearest offered rate above the stream rate.
+- `debug.dreama.dm.proj` (default `1`): `0` forces the cylinder/quad danmaku fallback path instead of conical projection swapchains for A/B testing.
+- `debug.dreama.dm.projmip` (default `1`): `0` skips `glGenerateMipmap` on danmaku `projSrcTex` and uses `GL_LINEAR`.
+- `debug.dreama.warp.sepclamp` (default `1`): `1` clamps rendered warp separation (`sepEff`) per frame to prevent uncrossed divergence past `0.85 × IPD` and angular disparity past `1.0°` (smoothed over ~300 ms; palette slider/readout stays at the user's requested separation); `0` disables clamping.
+- `debug.dreama.layer.sampling` (default `auto`): `auto | super | sharp | none`, applied to the video composition layer only and logged at session start (`super` enables `XR_FB_composition_layer_settings` normal super-sampling with sharpening off).
 
 The APK is about 98 MB. Most of it is the depth models (ZipDepth for the GPU, its int8 copy for the
 CPU, and MiDaS, which alone is about a third of the APK), the three rooms with their textures at

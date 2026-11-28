@@ -113,6 +113,29 @@ static void readRangeTauKnob(XrCtx* ctx) {
     }
 }
 
+static void readLayerSamplingKnob(XrCtx* ctx, int logInitial) {
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    int next = LAYER_SAMPLING_AUTO;
+    if (__system_property_get(PROP_LAYER_SAMPLING, value) > 0 && value[0] != '\0') {
+        next = depthParseLayerSamplingKnob(value);
+    }
+    if (next != ctx->layerSamplingMode || (logInitial && ctx->layerSamplingLogged != next)) {
+        ctx->layerSamplingMode = next;
+        ctx->layerSamplingLogged = next;
+        LOGEV("layer sampling: %s", depthLayerSamplingName(next));
+    }
+}
+
+static void readWarpSepClampKnob(XrCtx* ctx) {
+    int was = ctx->warpSepClampEnabled;
+    propInt(PROP_WARP_SEP_CLAMP, &ctx->warpSepClampEnabled, 1);
+    if (ctx->warpSepClampEnabled != was) {
+        ctx->warpRedraw = 1;
+        LOGEV("warp sep clamp %d", ctx->warpSepClampEnabled);
+    }
+}
+
 // Reads debug.dreama.depth.autoconv (0/1). When unset, defaults to local-playback
 // only (on for localMedia, off for PC streaming so the convergence slider stays
 // absolute unless explicitly enabled).
@@ -326,6 +349,10 @@ void readStartKnobs(XrCtx* ctx) {
     readJbuBoxKnob(ctx);
     readDepthCubicKnob(ctx);
     propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
+    readWarpSepClampKnob(ctx);
+    propIntEvent(PROP_DM_PROJ, &ctx->dmProjEnabled, 1, "danmaku proj");
+    propIntEvent(PROP_DM_PROJMIP, &ctx->dmProjMipEnabled, 1, "danmaku proj mip");
+    readLayerSamplingKnob(ctx, 1);
     readConvergenceOverrideKnob(ctx);
     char fail[PROP_VALUE_MAX];
     fail[0] = '\0';
@@ -390,6 +417,10 @@ void pollCaptureRequest(XrCtx* ctx) {
     readJbuBoxKnob(ctx);
     readDepthCubicKnob(ctx);
     propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
+    readWarpSepClampKnob(ctx);
+    propIntEvent(PROP_DM_PROJ, &ctx->dmProjEnabled, 1, "danmaku proj");
+    propIntEvent(PROP_DM_PROJMIP, &ctx->dmProjMipEnabled, 1, "danmaku proj mip");
+    readLayerSamplingKnob(ctx, 1);
     readConvergenceOverrideKnob(ctx);
     // 0 off, 1 on, 2 on with a line per capture
     propIntEvent(PROP_DEPTH_CUT, &ctx->depthCutLevel, 2, "depth cut level");

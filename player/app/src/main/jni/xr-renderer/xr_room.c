@@ -782,6 +782,7 @@ static int locateViewsInSpace(XrCtx* ctx, XrSpace space) {
         ctx->roomViews[eye] = views[eye];
     }
     ctx->roomViewsValid = 1;
+    updateEyeSeparationFromViews(ctx, views);
     return 1;
 }
 
@@ -919,10 +920,11 @@ void renderRoom(XrCtx* ctx) {
 
     // Opened only now, with the image in hand: this driver hands back wrapped
     // nonsense for a query that spans the compositor wait above
-    int roomTiming = ctx->timerSupported && !ctx->captureRequested
+    int roomTiming = ctx->timerSupported && !ctx->captureRequested && !ctx->gpuTimerActive
             && !ctx->roomTimerPending[ctx->roomTimerSlot];
     if (roomTiming) {
         pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->roomTimerQueries[ctx->roomTimerSlot]);
+        ctx->gpuTimerActive = 1;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);
@@ -956,6 +958,7 @@ void renderRoom(XrCtx* ctx) {
 
     if (roomTiming) {
         pfnEndQuery(GL_TIME_ELAPSED_EXT);
+        ctx->gpuTimerActive = 0;
         ctx->roomTimerPending[ctx->roomTimerSlot] = 1;
         ctx->roomTimerPendingFrames[ctx->roomTimerSlot] = 0;
         ctx->roomTimerSlot = 1 - ctx->roomTimerSlot;

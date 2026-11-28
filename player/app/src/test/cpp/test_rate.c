@@ -134,27 +134,92 @@ static void testWarpNeverClimbsBackPastTheHeldRate(void) {
     CHECK_NEAR(rateChoose(120, QUEST3, N(QUEST3), 1, 85, 0), 120, 0);
 }
 
-static void testTheMultipleUnlessASteppedDownRateIsHeld(void) {
-    // A 60 fps stream lands on 120 with the 3D off, or on with nothing held
+static void testMultipleRateNeverStepsToUnevenCadence(void) {
+    // 30 fps on Pico {72, 90} and Quest 3 {72, 80, 90, 120}: 90 is 3x30,
+    // 72 and 80 are not integer multiples -> stay on 90 even when over budget
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 0, 0, 0), 90, 0);
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 1, 0, 0), 90, 0);
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 1, 90, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 1, 72, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(30, QUEST3, N(QUEST3), 1, 90, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(30, QUEST3, N(QUEST3), 1, 72, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(29.97f, PICO, N(PICO), 1, 90, 20.0f), 90, 0);
+
+    // 24 fps -> 72 (3x24) on Pico and Quest 3, stays on 72
+    CHECK_NEAR(rateChoose(24, PICO, N(PICO), 1, 72, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(24, QUEST3, N(QUEST3), 1, 72, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(23.976f, PICO, N(PICO), 1, 72, 20.0f), 72, 0);
+
+    // 60 fps on Quest 3 {72, 80, 90, 120}: 120 is 2x60, 90/80/72 are not
+    // integer multiples -> stay on 120 even over budget or with stale heldHz
     CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 0, 0, 0), 120, 0);
     CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 0, 0), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 120, 12.0f), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 0, 12.0f), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 90, 0), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 72, 0), 120, 0);
+
+    // 45 fps on Quest 3 -> 90 (2x45), stays on 90
     CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 0, 0), 90, 0);
-    CHECK_NEAR(rateChoose(90, QUEST3, N(QUEST3), 1, 0, 0), 90, 0);
-    CHECK_NEAR(rateChoose(24, QUEST3, N(QUEST3), 1, 0, 0), 72, 0);
-    // A step down held below the multiple rules it out while the 3D is on
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 90, 0), 72, 0);
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 72, 0), 72, 0);
-    CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 80, 0), 72, 0);
-    // and with it off the multiple is back
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 0, 90, 30), 120, 0);
-    // A held rate at the multiple is not a step down
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 120, 0), 120, 0);
-    // The step down still applies from the multiple, one offered rate at a
-    // time, the way the budget asks with the rate in force as the held one
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 120, 9.0f), 90, 0);
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 0, 9.0f), 90, 0);
-    // and from there the nearest above, which already fits
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 90, 12.0f), 72, 0);
+    CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 90, 15.0f), 90, 0);
+    CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 80, 0), 90, 0);
+
+    // 25/50/60 fps on Pico {72, 90}: no integer multiple offered -> rateForStream
+    // picks nearest above (72) and holds at floor
+    CHECK_NEAR(rateChoose(25, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(50, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(60, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
+
+    // When a headset offers a lower integer multiple >= floor (e.g. 25 fps on
+    // {72, 75, 100} or 30 fps on {72, 90, 120}), rateForStream already picks the
+    // lowest multiple, and rateStepDownMultiple only ever lands on multiples.
+    const float multiRates[] = { 72, 75, 90, 100, 120 };
+    CHECK_NEAR(rateChoose(25, multiRates, N(multiRates), 1, 75, 20.0f), 75, 0);
+    CHECK_NEAR(rateChoose(50, multiRates, N(multiRates), 1, 100, 20.0f), 100, 0);
+    CHECK_NEAR(rateStepDownMultiple(120, 30, multiRates, N(multiRates), RATE_FLOOR_HZ), 90, 0);
+    CHECK(rateStepDownMultiple(90, 30, multiRates, N(multiRates), RATE_FLOOR_HZ) == 0.0f);
+    CHECK(rateStepDownMultiple(120, 60, QUEST3, N(QUEST3), RATE_FLOOR_HZ) == 0.0f);
+}
+
+static void testBudgetSumsAllGpuStages(void) {
+    RateBudget b;
+    int64_t now = 0;
+    rateBudgetStart(&b, now, 0);
+    // 60 warps @ 4 ms + 180 refreshes of danmaku (split into 2 sub-queries: 2 ms + 4 ms = 6 ms/refresh)
+    // + 60 depth render passes @ 0.8 ms + 180 other (models/misc) @ 0.5 ms = 11.3 ms total GPU,
+    // which exceeds 90 Hz period (11.11 ms) even though warp alone is only 4 ms!
+    int64_t period = (int64_t)(1e9 / 90.0);
+    int frames = (int)(RATE_WINDOW_NS / period);
+    int verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++) {
+        rateBudgetCpu(&b, 1900000L);
+        if (f % 3 == 0) {
+            rateBudgetGpu(&b, 4000000L);
+            rateBudgetDepthGpu(&b, 800000L, 1);
+        }
+        // Two sub-queries in the same refresh must sum, not average!
+        rateBudgetDanmakuGpu(&b, 2000000L, 1);
+        rateBudgetDanmakuGpu(&b, 4000000L, 0);
+        rateBudgetOtherGpu(&b, 500000L, 1);
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
+    CHECK(verdict == RATE_WINDOW_SLIPPING);
+    CHECK_NEAR(b.gpuMs, 11.3f, 0.05);
+    CHECK_NEAR(b.frameMs, 11.3f, 0.05);
+
+    // Danmaku alone (0 warps, e.g. paused video) still reports GPU load once >= 30 refreshes
+    verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++) {
+        rateBudgetCpu(&b, 1500000L);
+        rateBudgetDanmakuGpu(&b, 12000000L, 1);
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
+    CHECK(verdict == RATE_WINDOW_SLIPPING);
+    CHECK_NEAR(b.gpuMs, 12.0f, 0.05);
 }
 
 static void testFloorHolds(void) {
@@ -1015,13 +1080,14 @@ int main(void) {
     testWarpOnStartsAtTheStreamRate();
     testWarpOverBudgetStepsDownOne();
     testWarpNeverClimbsBackPastTheHeldRate();
-    testTheMultipleUnlessASteppedDownRateIsHeld();
+    testMultipleRateNeverStepsToUnevenCadence();
     testFloorHolds();
     testBudgetSettlesThenHolds();
     testBudgetNeedsWindowsInARow();
     testBudgetTakesTheSlowerSide();
     testBudgetIgnoresAFewWarps();
     testBudgetAddsTheRoom();
+    testBudgetSumsAllGpuStages();
     testBudgetCountsMissedRefreshes();
     testBudgetCountsABusyGpuByItsPace();
     testBudgetWithNothingMeasured();

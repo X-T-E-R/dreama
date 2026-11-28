@@ -206,6 +206,13 @@ void depthAlignMarkDepthSkipped(DepthAlignRing* r, int slot, uint64_t frameSeq);
 // arrives before depth is ready, falls back to the nearest available depth map,
 // increments fallback counters, and shrinks appliedDelayNs to 0 after sustained
 // lateness.
+// When displayTimeNs > 0 (xrFrameState.predictedDisplayTime in monotonic ns),
+// compares targetPresentNs against displayTimeNs (with half-period nearest-vsync
+// rounding when displayPeriodNs > 0) so each video frame maps to a stable set of
+// refreshes regardless of CPU wakeup jitter; falls back to nowNs when <= 0.
+void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
+                               int64_t displayTimeNs, int64_t displayPeriodNs,
+                               DepthAlignDecision* out);
 void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecision* out);
 
 // Returns 1 if the 5 s telemetry window has elapsed, fills outStats with a

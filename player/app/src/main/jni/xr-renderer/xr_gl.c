@@ -370,6 +370,9 @@ int initGl(XrCtx* ctx) {
                 pfnDeleteQueries != NULL) {
             pfnGenQueries(2, ctx->timerQueries);
             pfnGenQueries(2, ctx->roomTimerQueries);
+            for (int s = 0; s < GPU_STAGE_RING_COUNT; s++) {
+                pfnGenQueries(GPU_TIMER_RING_SLOTS, ctx->gpuStageRings[s].queries);
+            }
             ctx->timerSupported = 1;
         }
     }
@@ -544,6 +547,7 @@ static void runUpsample2D(XrCtx* ctx, GLuint colorTex, GLuint depthTex, DepthCro
 }
 
 static void runDepthBlend(XrCtx* ctx, GLuint depthTexA, GLuint depthTexB, float mixFactor) {
+    int gpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DEPTH);
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignBlendFbo);
     glViewport(0, 0, ctx->depthTexW, ctx->depthTexH);
     if (ctx->srgbWriteControl) {
@@ -564,6 +568,7 @@ static void runDepthBlend(XrCtx* ctx, GLuint depthTexA, GLuint depthTexB, float 
     glEnableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gpuTimerStageEnd(ctx, GPU_STAGE_DEPTH, gpuSlot);
 }
 
 // Returns 1 if idle or finished reading back; returns 0 if the GPU fence has
@@ -608,6 +613,7 @@ static int finishDepthBarDetect(XrCtx* ctx, int64_t now) {
 static void runDepthBarDetect(XrCtx* ctx, const float* texMatrix) {
     const int w = ctx->depthTexW;
     const int h = ctx->depthTexH;
+    int gpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DEPTH);
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->depthBarFbo);
     glViewport(0, 0, w, h);
     if (ctx->srgbWriteControl) {
@@ -635,6 +641,7 @@ static void runDepthBarDetect(XrCtx* ctx, const float* texMatrix) {
         glDeleteSync(ctx->depthBarFence);
     }
     ctx->depthBarFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gpuTimerStageEnd(ctx, GPU_STAGE_DEPTH, gpuSlot);
     glFlush();
     ctx->depthBarPending = 1;
 }
@@ -758,8 +765,11 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
         prepareRoom(ctx);
     }
 
-    if (timing && !ctx->timerPending[ctx->timerSlot]) {
+    int warpTimingOpened = 0;
+    if (timing && !ctx->gpuTimerActive && !ctx->timerPending[ctx->timerSlot]) {
         pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->timerQueries[ctx->timerSlot]);
+        ctx->gpuTimerActive = 1;
+        warpTimingOpened = 1;
     }
 
     if (upsampling) {
@@ -824,8 +834,9 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
         ctx->warpRedraw = 1;
         // The query opened above must not be left standing on this early out,
         // or the next frame's begin would nest inside it
-        if (timing && !ctx->timerPending[ctx->timerSlot]) {
+        if (warpTimingOpened) {
             pfnEndQuery(GL_TIME_ELAPSED_EXT);
+            ctx->gpuTimerActive = 0;
             ctx->timerPending[ctx->timerSlot] = 1;
             ctx->timerJbuBox[ctx->timerSlot] = -1;
             ctx->timerDepthCubic[ctx->timerSlot] = -1;
@@ -1057,74 +1068,15 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
 
     // Close this frame's query and collect whichever earlier one has landed.
     // Never blocks: an unfinished query is simply left for a later frame.
-    if (timing) {
-        if (!ctx->timerPending[ctx->timerSlot]) {
-            pfnEndQuery(GL_TIME_ELAPSED_EXT);
-            ctx->timerPending[ctx->timerSlot] = 1;
-            ctx->timerWarpCubic[ctx->timerSlot] = warpCubicOn;
-            ctx->timerJbuBox[ctx->timerSlot] = jbuBoxTimerBucket;
-            ctx->timerDepthCubic[ctx->timerSlot] = depthCubicTimerBucket;
-            ctx->timerPendingFrames[ctx->timerSlot] = 0;
-            ctx->timerSlot = 1 - ctx->timerSlot;
-        }
-        int other = ctx->timerSlot;
-        if (ctx->timerPending[other]) {
-            GLuint ready = 0;
-            pfnGetQueryObjectuiv(ctx->timerQueries[other], GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
-            if (ready) {
-                GLuint64 elapsed = 0;
-                pfnGetQueryObjectui64v(ctx->timerQueries[other], GL_QUERY_RESULT_EXT, &elapsed);
-                ctx->timerPending[other] = 0;
-                ctx->timerPendingFrames[other] = 0;
-                // Only a plausible sample is kept: zero and anything past 50 ms
-                // is the driver rather than a frame, and the wrapped negatives
-                // land far past the cap. The disjoint flag is deliberately not
-                // consulted: this driver raises it on every GPU clock change,
-                // which the room render provokes constantly, and gating on it
-                // starved the stats to nothing while the values stayed sane.
-                if (elapsed > 0 && elapsed < 50000000ull) {
-                    ctx->gpuTotalNs += (int64_t)elapsed;
-                    ctx->gpuSamples++;
-                    if (ctx->timerWarpCubic[other]) {
-                        ctx->gpuCubicOnTotalNs += (int64_t)elapsed;
-                        ctx->gpuCubicOnSamples++;
-                    }
-                    else {
-                        ctx->gpuCubicOffTotalNs += (int64_t)elapsed;
-                        ctx->gpuCubicOffSamples++;
-                    }
-                    int jb = ctx->timerJbuBox[other];
-                    if (jb == 0 || jb == 1) {
-                        ctx->gpuJbuBoxNs[jb] += (int64_t)elapsed;
-                        ctx->gpuJbuBoxSamples[jb]++;
-                    }
-                    int dc = ctx->timerDepthCubic[other];
-                    if (dc >= DEPTH_CUBIC_OFF && dc <= DEPTH_CUBIC_ALL) {
-                        ctx->gpuDepthCubicNs[dc] += (int64_t)elapsed;
-                        ctx->gpuDepthCubicSamples[dc]++;
-                    }
-                    ctx->overlayGpuTotalNs += (int64_t)elapsed;
-                    ctx->overlayGpuSamples++;
-                    rateBudgetGpu(&ctx->rateBudget, (int64_t)elapsed);
-                    if ((int64_t)elapsed > ctx->gpuMaxNs) {
-                        ctx->gpuMaxNs = (int64_t)elapsed;
-                    }
-                }
-                else {
-                    // Counted and kept so the stats line can say what the
-                    // driver was actually handing back on a starved window
-                    ctx->gpuDropped++;
-                    ctx->gpuLastDroppedNs = elapsed;
-                }
-            }
-            else if (++ctx->timerPendingFrames[other] > 90) {
-                // Abandon it. Waiting forever costs every later measurement,
-                // and one missed sample costs nothing.
-                ctx->timerPending[other] = 0;
-                ctx->timerPendingFrames[other] = 0;
-                LOGW("XR warp: gave up on a GPU timer query that never landed");
-            }
-        }
+    if (warpTimingOpened) {
+        pfnEndQuery(GL_TIME_ELAPSED_EXT);
+        ctx->gpuTimerActive = 0;
+        ctx->timerPending[ctx->timerSlot] = 1;
+        ctx->timerWarpCubic[ctx->timerSlot] = warpCubicOn;
+        ctx->timerJbuBox[ctx->timerSlot] = jbuBoxTimerBucket;
+        ctx->timerDepthCubic[ctx->timerSlot] = depthCubicTimerBucket;
+        ctx->timerPendingFrames[ctx->timerSlot] = 0;
+        ctx->timerSlot = 1 - ctx->timerSlot;
     }
 
     // Letterbox detection on live OES frames: ambilight runs strictly on its
@@ -1137,7 +1089,9 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
             finishAmbiBarDetect(ctx);
             if (++ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
                 ctx->ambiBarCounter = 0;
+                int ambiSlot = gpuTimerStageBegin(ctx, GPU_STAGE_OTHER);
                 runAmbiBarDetect(ctx, texMatrix);
+                gpuTimerStageEnd(ctx, GPU_STAGE_OTHER, ambiSlot);
             }
         }
         int depthCropActive = ctx->localMedia && ctx->stereoMode == DEPTH_MODE_MODEL
@@ -1155,40 +1109,9 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // The two timer pairs stay disjoint: the main one is ended just above, and
     // renderRoom opens its own once it has its swapchain image.
     if (roomOn) {
+        int64_t roomStartNs = nowNs();
         renderRoom(ctx);
-    }
-
-    // The room's pair is opened just above, but collected down here, on every
-    // frame rather than only the ones it drew: a query from the last frame it
-    // rendered still has to be picked up after it goes away.
-    if (timing) {
-        int roomOther = ctx->roomTimerSlot;
-        if (ctx->roomTimerPending[roomOther]) {
-            GLuint ready = 0;
-            pfnGetQueryObjectuiv(ctx->roomTimerQueries[roomOther], GL_QUERY_RESULT_AVAILABLE_EXT,
-                                 &ready);
-            if (ready) {
-                GLuint64 elapsed = 0;
-                pfnGetQueryObjectui64v(ctx->roomTimerQueries[roomOther], GL_QUERY_RESULT_EXT,
-                                       &elapsed);
-                ctx->roomTimerPending[roomOther] = 0;
-                ctx->roomTimerPendingFrames[roomOther] = 0;
-                // Same plausibility filter as the warp's, for the same reason
-                if (elapsed > 0 && elapsed < 50000000ull) {
-                    ctx->roomGpuTotalNs += (int64_t)elapsed;
-                    ctx->roomGpuSamples++;
-                    rateBudgetRoom(&ctx->rateBudget, (int64_t)elapsed);
-                }
-                else {
-                    ctx->roomGpuDropped++;
-                }
-            }
-            else if (++ctx->roomTimerPendingFrames[roomOther] > 90) {
-                ctx->roomTimerPending[roomOther] = 0;
-                ctx->roomTimerPendingFrames[roomOther] = 0;
-                LOGW("room: gave up on a GPU timer query that never landed");
-            }
-        }
+        ctx->frameProf.curRoomWallNs += (nowNs() - roomStartNs);
     }
 
     ctx->everRendered = 1;
@@ -1599,4 +1522,227 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetWarpGpuMs(JNIEnv* env, jobj
     ctx->overlayGpuTotalNs = 0;
     ctx->overlayGpuSamples = 0;
     return ms;
+}
+
+void updateEyeSeparationFromViews(XrCtx* ctx, const XrView views[ROOM_EYES]) {
+    if (ctx == NULL || views == NULL) {
+        return;
+    }
+    Vec3 p0 = { views[0].pose.position.x, views[0].pose.position.y, views[0].pose.position.z };
+    Vec3 p1 = { views[1].pose.position.x, views[1].pose.position.y, views[1].pose.position.z };
+    Vec3 d = vecSub(p1, p0);
+    float ipd = sqrtf(vecDot(d, d));
+    if (isfinite(ipd) && ipd >= DEPTH_IPD_MIN_M && ipd <= DEPTH_IPD_MAX_M) {
+        ctx->eyeSeparationM = ipd;
+        ctx->eyeSeparationValid = 1;
+    }
+}
+
+void frameProfRecordGpu(XrCtx* ctx, int stage, int64_t elapsedNs, uint64_t seq) {
+    if (ctx == NULL || elapsedNs <= 0) {
+        return;
+    }
+    FrameStageProf* p = &ctx->frameProf;
+    switch (stage) {
+        case GPU_STAGE_WARP:
+            p->gpuWarpNs += elapsedNs;
+            p->gpuWarpFrames++;
+            break;
+        case GPU_STAGE_DEPTH:
+            p->gpuDepthNs += elapsedNs;
+            p->gpuDepthFrames++;
+            break;
+        case GPU_STAGE_DANMAKU:
+            p->gpuDanmakuNs += elapsedNs;
+            p->gpuDanmakuFrames++;
+            break;
+        case GPU_STAGE_OTHER:
+            p->gpuOtherNs += elapsedNs;
+            if (seq != p->lastOtherProfSeq || p->gpuOtherFrames == 0) {
+                p->lastOtherProfSeq = seq;
+                p->gpuOtherFrames++;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+int gpuTimerStageBegin(XrCtx* ctx, int stage) {
+    if (ctx == NULL || !ctx->timerSupported || ctx->captureRequested || ctx->gpuTimerActive
+            || stage < 0 || stage >= GPU_STAGE_RING_COUNT) {
+        return -1;
+    }
+    GpuStageTimerRing* ring = &ctx->gpuStageRings[stage];
+    int slot = -1;
+    for (int i = 0; i < GPU_TIMER_RING_SLOTS; i++) {
+        int cand = (ring->nextSlot + i) % GPU_TIMER_RING_SLOTS;
+        if (!ring->pending[cand] && ring->queries[cand] != 0) {
+            slot = cand;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return -1;
+    }
+    pfnBeginQuery(GL_TIME_ELAPSED_EXT, ring->queries[slot]);
+    ctx->gpuTimerActive = 1;
+    ring->frameSeq[slot] = ctx->renderFrameSeq;
+    ring->nextSlot = (slot + 1) % GPU_TIMER_RING_SLOTS;
+    return slot;
+}
+
+void gpuTimerStageEnd(XrCtx* ctx, int stage, int slot) {
+    if (ctx == NULL || slot < 0 || slot >= GPU_TIMER_RING_SLOTS
+            || stage < 0 || stage >= GPU_STAGE_RING_COUNT) {
+        return;
+    }
+    GpuStageTimerRing* ring = &ctx->gpuStageRings[stage];
+    pfnEndQuery(GL_TIME_ELAPSED_EXT);
+    ctx->gpuTimerActive = 0;
+    ring->pending[slot] = 1;
+    ring->pendingFrames[slot] = 0;
+}
+
+// Non-blocking drain of every render-context GPU timer query (warp, room,
+// depth post, danmaku, other). Called once per display refresh so queries from
+// previous refreshes land promptly even when a stage skipped the current refresh.
+void gpuTimerDrainAll(XrCtx* ctx) {
+    if (ctx == NULL || !ctx->timerSupported) {
+        return;
+    }
+    // 1. Warp timer pair (checks both slots, non-blocking)
+    for (int i = 0; i < 2; i++) {
+        int s = (ctx->timerSlot + i) & 1;
+        if (!ctx->timerPending[s]) {
+            continue;
+        }
+        GLuint ready = 0;
+        pfnGetQueryObjectuiv(ctx->timerQueries[s], GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
+        if (ready) {
+            GLuint64 elapsed = 0;
+            pfnGetQueryObjectui64v(ctx->timerQueries[s], GL_QUERY_RESULT_EXT, &elapsed);
+            ctx->timerPending[s] = 0;
+            ctx->timerPendingFrames[s] = 0;
+            if (elapsed > 0 && elapsed < 50000000ull) {
+                ctx->gpuTotalNs += (int64_t)elapsed;
+                ctx->gpuSamples++;
+                if (ctx->timerWarpCubic[s]) {
+                    ctx->gpuCubicOnTotalNs += (int64_t)elapsed;
+                    ctx->gpuCubicOnSamples++;
+                }
+                else {
+                    ctx->gpuCubicOffTotalNs += (int64_t)elapsed;
+                    ctx->gpuCubicOffSamples++;
+                }
+                int jb = ctx->timerJbuBox[s];
+                if (jb == 0 || jb == 1) {
+                    ctx->gpuJbuBoxNs[jb] += (int64_t)elapsed;
+                    ctx->gpuJbuBoxSamples[jb]++;
+                }
+                int dc = ctx->timerDepthCubic[s];
+                if (dc >= DEPTH_CUBIC_OFF && dc <= DEPTH_CUBIC_ALL) {
+                    ctx->gpuDepthCubicNs[dc] += (int64_t)elapsed;
+                    ctx->gpuDepthCubicSamples[dc]++;
+                }
+                ctx->overlayGpuTotalNs += (int64_t)elapsed;
+                ctx->overlayGpuSamples++;
+                rateBudgetGpu(&ctx->rateBudget, (int64_t)elapsed);
+                frameProfRecordGpu(ctx, GPU_STAGE_WARP, (int64_t)elapsed, ctx->renderFrameSeq);
+                if ((int64_t)elapsed > ctx->gpuMaxNs) {
+                    ctx->gpuMaxNs = (int64_t)elapsed;
+                }
+            }
+            else {
+                ctx->gpuDropped++;
+                ctx->gpuLastDroppedNs = elapsed;
+            }
+        }
+        else if (++ctx->timerPendingFrames[s] > 90) {
+            ctx->timerPending[s] = 0;
+            ctx->timerPendingFrames[s] = 0;
+            LOGW("XR warp: gave up on a GPU timer query that never landed");
+        }
+    }
+
+    // 2. Room timer pair
+    for (int i = 0; i < 2; i++) {
+        int s = (ctx->roomTimerSlot + i) & 1;
+        if (!ctx->roomTimerPending[s]) {
+            continue;
+        }
+        GLuint ready = 0;
+        pfnGetQueryObjectuiv(ctx->roomTimerQueries[s], GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
+        if (ready) {
+            GLuint64 elapsed = 0;
+            pfnGetQueryObjectui64v(ctx->roomTimerQueries[s], GL_QUERY_RESULT_EXT, &elapsed);
+            ctx->roomTimerPending[s] = 0;
+            ctx->roomTimerPendingFrames[s] = 0;
+            if (elapsed > 0 && elapsed < 50000000ull) {
+                ctx->roomGpuTotalNs += (int64_t)elapsed;
+                ctx->roomGpuSamples++;
+                rateBudgetRoom(&ctx->rateBudget, (int64_t)elapsed);
+                frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, ctx->renderFrameSeq);
+            }
+            else {
+                ctx->roomGpuDropped++;
+            }
+        }
+        else if (++ctx->roomTimerPendingFrames[s] > 90) {
+            ctx->roomTimerPending[s] = 0;
+            ctx->roomTimerPendingFrames[s] = 0;
+            LOGW("room: gave up on a GPU timer query that never landed");
+        }
+    }
+
+    // 3. Stage rings: depth render passes, danmaku, other
+    for (int stage = 0; stage < GPU_STAGE_RING_COUNT; stage++) {
+        GpuStageTimerRing* ring = &ctx->gpuStageRings[stage];
+        for (int i = 0; i < GPU_TIMER_RING_SLOTS; i++) {
+            if (!ring->pending[i]) {
+                continue;
+            }
+            GLuint ready = 0;
+            pfnGetQueryObjectuiv(ring->queries[i], GL_QUERY_RESULT_AVAILABLE_EXT, &ready);
+            if (ready) {
+                GLuint64 elapsed = 0;
+                pfnGetQueryObjectui64v(ring->queries[i], GL_QUERY_RESULT_EXT, &elapsed);
+                ring->pending[i] = 0;
+                ring->pendingFrames[i] = 0;
+                if (elapsed > 0 && elapsed < 50000000ull) {
+                    uint64_t seq = ring->frameSeq[i];
+                    int newRefresh = (seq != ring->lastCountedSeq);
+                    if (newRefresh) {
+                        ring->lastCountedSeq = seq;
+                    }
+                    if (stage == GPU_STAGE_DEPTH) {
+                        rateBudgetDepthGpu(&ctx->rateBudget, (int64_t)elapsed, newRefresh);
+                        ctx->frameProf.gpuDepthNs += (int64_t)elapsed;
+                        if (newRefresh || ctx->frameProf.gpuDepthFrames == 0) {
+                            ctx->frameProf.gpuDepthFrames++;
+                        }
+                    }
+                    else if (stage == GPU_STAGE_DANMAKU) {
+                        rateBudgetDanmakuGpu(&ctx->rateBudget, (int64_t)elapsed, newRefresh);
+                        ctx->frameProf.gpuDanmakuNs += (int64_t)elapsed;
+                        if (newRefresh || ctx->frameProf.gpuDanmakuFrames == 0) {
+                            ctx->frameProf.gpuDanmakuFrames++;
+                        }
+                    }
+                    else {
+                        int newOtherRate = (seq != ctx->gpuOtherRateLastSeq);
+                        if (newOtherRate) {
+                            ctx->gpuOtherRateLastSeq = seq;
+                        }
+                        rateBudgetOtherGpu(&ctx->rateBudget, (int64_t)elapsed, newOtherRate);
+                        frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, seq);
+                    }
+                }
+            }
+            else if (++ring->pendingFrames[i] > 90) {
+                ring->pending[i] = 0;
+                ring->pendingFrames[i] = 0;
+            }
+        }
+    }
 }
