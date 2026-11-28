@@ -340,9 +340,10 @@ public final class BugReport {
     }
 
     /**
-     * Streaming fallback for unusually large log files: redacts in overlapping windows so any
-     * secret straddling a read boundary stays inside the retained overlap tail and is redacted
-     * completely on the next window without duplicating already-emitted text.
+     * Streaming fallback for unusually large log files: redacts complete lines strictly up to the
+     * last newline in the window so a line containing a secret (e.g. {@code api_key=...}) is never
+     * split mid-line before redaction. Falls back to an overlapping sliding window only when a
+     * single line without newlines exceeds {@code chunkChars}.
      */
     static void redactReaderSlidingWindow(BufferedReader in, Writer out, int chunkChars, int overlapChars)
             throws IOException {
@@ -352,15 +353,22 @@ public final class BugReport {
         while ((n = in.read(readBuf)) != -1) {
             window.append(readBuf, 0, n);
             if (window.length() >= chunkChars) {
-                String redacted = TmdbLogSanitizer.redactLogText(window.toString());
-                int emitLen = redacted.length() - overlapChars;
-                if (emitLen > 0) {
-                    out.write(redacted, 0, emitLen);
-                    window.setLength(0);
-                    window.append(redacted, emitLen, redacted.length());
+                int lastNewline = window.lastIndexOf("\n");
+                if (lastNewline >= 0) {
+                    String completeLines = window.substring(0, lastNewline + 1);
+                    out.write(TmdbLogSanitizer.redactLogText(completeLines));
+                    window.delete(0, lastNewline + 1);
                 } else {
-                    window.setLength(0);
-                    window.append(redacted);
+                    String redacted = TmdbLogSanitizer.redactLogText(window.toString());
+                    int emitLen = redacted.length() - overlapChars;
+                    if (emitLen > 0) {
+                        out.write(redacted, 0, emitLen);
+                        window.setLength(0);
+                        window.append(redacted, emitLen, redacted.length());
+                    } else {
+                        window.setLength(0);
+                        window.append(redacted);
+                    }
                 }
             }
         }

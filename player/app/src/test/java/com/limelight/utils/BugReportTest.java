@@ -693,4 +693,37 @@ public class BugReportTest {
         assertTrue(streamed.endsWith("YYYYYYYYYY"));
         assertTrue(streamed.contains("&lang=zh"));
     }
+
+    @Test
+    public void slidingWindowCutsAtNewlineSoUnregisteredApiKeyNeverSplitsAcrossChunks() throws IOException {
+        // Deliberately do NOT register this value in TmdbLogSanitizer: only the `api_key=...`
+        // query-parameter redactor can catch it, and only if the line is never cut mid-token.
+        String unregisteredSecret = "UNREG_PREFIX_9911_MID_8822_TAIL_7733";
+        StringBuilder logText = new StringBuilder();
+        for (int i = 0; i < 12; i++) {
+            logText.append("2026-04-12 10:00:0").append(i)
+                    .append(" I normal diagnostic line padding 0123456789\n");
+        }
+        // Position the `api_key=...` line right across a 512-char chunk boundary (note readBuf is 512).
+        while (logText.length() < 496) {
+            logText.append('p');
+        }
+        logText.append('\n');
+        logText.append("GET https://api.themoviedb.org/3/movie/42?api_key=")
+                .append(unregisteredSecret)
+                .append("&language=zh-CN\n");
+        logText.append("after line ok\n");
+
+        StringWriter sw = new StringWriter();
+        BugReport.redactReaderSlidingWindow(
+                new BufferedReader(new StringReader(logText.toString())),
+                sw,
+                512,
+                64);
+        String out = sw.toString();
+        assertFalse("Unregistered api_key tail leaked across newline boundary: " + out,
+                out.contains("UNREG_PREFIX") || out.contains("TAIL_7733") || out.contains(unregisteredSecret));
+        assertTrue(out.contains("language=zh-CN"));
+        assertTrue(out.contains("after line ok"));
+    }
 }

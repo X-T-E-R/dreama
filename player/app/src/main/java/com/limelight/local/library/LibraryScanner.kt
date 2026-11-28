@@ -466,6 +466,7 @@ class LibraryScanner(
         coordinator = scope.launch(start = CoroutineStart.LAZY) {
             val sourceIds = database.libraryFiles().listDistinctPendingSources()
             for (srcId in sourceIds) {
+                coroutineContext.ensureActive()
                 getOrLaunchPendingForSource(srcId, provider)
             }
         }
@@ -489,6 +490,7 @@ class LibraryScanner(
         }
         if (sourceIds.isEmpty()) return 0
         val jobs = sourceIds.mapNotNull { srcId ->
+            coroutineContext.ensureActive()
             getOrLaunchPendingForSource(srcId, provider)
         }
         var total = 0

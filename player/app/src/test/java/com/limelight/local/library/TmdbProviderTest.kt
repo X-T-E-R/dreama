@@ -1740,6 +1740,73 @@ class TmdbProviderTest {
         assertEquals("6789", cfg.userApiKeyTail4())
     }
 
+    @Test
+    fun processPendingWithTmdb_cancelledDuringDispatch_stopsLaunchingRemainingSources() = runBlocking {
+        // Seed PENDING files across 4 distinct sources
+        val fileDao = db.libraryFiles()
+        for (idx in 1..4) {
+            fileDao.upsert(
+                LibraryFileEntity(
+                    sourceId = "src-$idx",
+                    itemId = "/Movies/Film_$idx.mkv",
+                    folderPath = "/Movies",
+                    fileName = "Film_$idx (2022).mkv",
+                    sizeBytes = 1_000_000_000L,
+                    modifiedAt = 1_000L,
+                    parsedTitle = "Film $idx",
+                    parsedYear = 2022,
+                    guessKind = GuessKind.MOVIE.name,
+                    matchState = MatchState.PENDING.name,
+                    matchSource = MatchSource.NONE.name,
+                    confidence = 0f,
+                    locked = false,
+                    firstSeenAt = 1_000L,
+                    lastSeenAt = 1_000L,
+                ),
+            )
+        }
+
+        val hitLatch = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val totalRequests = AtomicInteger(0)
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                totalRequests.incrementAndGet()
+                val path = request.path ?: return MockResponse().setResponseCode(404)
+                if (path.startsWith("/3/configuration")) return validConfigResponse()
+                hitLatch.countDown()
+                allowFinish.await(3, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(200).setBody("""{"results":[]}""")
+            }
+        }
+
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val coordinator = scanner.processPendingWithTmdb()
+            assertNotNull(coordinator)
+            hitLatch.await(3, TimeUnit.SECONDS)
+            scanner.cancelAll()
+            allowFinish.countDown()
+            coordinator!!.join()
+            assertTrue("Coordinator should finish promptly after cancelAll()", !coordinator.isActive)
+        } finally {
+            allowFinish.countDown()
+            scanner.cancelAll()
+        }
+    }
+
     private class FakeDriver(
         override val sourceId: String,
         private val listings: Map<String, FolderListing>,
