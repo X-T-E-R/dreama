@@ -564,7 +564,7 @@ $errorBlock
     private fun renderDoneHtml(value: String): String {
         val displayedValue = when {
             value.isEmpty() -> copy.doneCleared.ifEmpty { copy.doneTitle }
-            isSecret -> if (value.length > 4) "••••${value.takeLast(4)}" else copy.doneSecretSaved.ifEmpty { "••••" }
+            isSecret -> if (value.length > 8) "••••${value.takeLast(4)}" else copy.doneSecretSaved.ifEmpty { "••••" }
             else -> value
         }
         return """<!doctype html>

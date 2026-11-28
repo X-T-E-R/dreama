@@ -111,9 +111,11 @@ class TmdbProvider(
         query: String,
         year: Int? = null,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<List<TmdbSearchCandidate>> {
         val clean = query.trim()
         if (clean.isEmpty()) return TmdbLookupOutcome.Found(emptyList())
+        beforeRequest?.invoke()
         val params = LinkedHashMap<String, String>().apply {
             put("query", clean)
             if (year != null) put("year", year.toString())
@@ -131,9 +133,11 @@ class TmdbProvider(
         query: String,
         year: Int? = null,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<List<TmdbSearchCandidate>> {
         val clean = query.trim()
         if (clean.isEmpty()) return TmdbLookupOutcome.Found(emptyList())
+        beforeRequest?.invoke()
         val params = LinkedHashMap<String, String>().apply {
             put("query", clean)
             if (year != null) put("first_air_date_year", year.toString())
@@ -156,14 +160,15 @@ class TmdbProvider(
         kind: TitleKind,
         minMatchThreshold: Float = MatchScorer.THRESHOLD_MATCH,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbAutoMatchResult> {
         val merged = LinkedHashMap<String, TmdbSearchCandidate>()
 
         suspend fun searchOnce(term: String, y: Int?): Boolean {
             val out = if (kind == TitleKind.MOVIE) {
-                searchMovies(term, y, language)
+                searchMovies(term, y, language, beforeRequest)
             } else {
-                searchTv(term, y, language)
+                searchTv(term, y, language, beforeRequest)
             }
             return when (out) {
                 is TmdbLookupOutcome.Found -> {
@@ -212,9 +217,11 @@ class TmdbProvider(
         imdbId: String,
         preferredKind: TitleKind,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<Pair<TitleKind, String>> {
         val clean = imdbId.trim()
         if (clean.isEmpty()) return TmdbLookupOutcome.NotFound
+        beforeRequest?.invoke()
         val params = mapOf(
             "external_source" to "imdb_id",
             "language" to language.code,
@@ -241,12 +248,13 @@ class TmdbProvider(
     suspend fun getMovieDetail(
         tmdbId: String,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbWorkDetail> {
-        val primary = fetchMovieDetailOnce(tmdbId, language)
+        val primary = fetchMovieDetailOnce(tmdbId, language, beforeRequest)
         if (primary !is TmdbLookupOutcome.Found) return primary
         var detail = primary.value
         if (language == TmdbLanguage.ZH_CN && needsDetailFallback(detail)) {
-            val en = fetchMovieDetailOnce(tmdbId, TmdbLanguage.EN_US)
+            val en = fetchMovieDetailOnce(tmdbId, TmdbLanguage.EN_US, beforeRequest)
             if (en is TmdbLookupOutcome.Found) {
                 detail = mergeDetailFallback(detail, en.value)
             }
@@ -257,12 +265,13 @@ class TmdbProvider(
     suspend fun getTvDetail(
         tmdbId: String,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbWorkDetail> {
-        val primary = fetchTvDetailOnce(tmdbId, language)
+        val primary = fetchTvDetailOnce(tmdbId, language, beforeRequest)
         if (primary !is TmdbLookupOutcome.Found) return primary
         var detail = primary.value
         if (language == TmdbLanguage.ZH_CN && needsDetailFallback(detail)) {
-            val en = fetchTvDetailOnce(tmdbId, TmdbLanguage.EN_US)
+            val en = fetchTvDetailOnce(tmdbId, TmdbLanguage.EN_US, beforeRequest)
             if (en is TmdbLookupOutcome.Found) {
                 detail = mergeDetailFallback(detail, en.value)
             }
@@ -274,12 +283,13 @@ class TmdbProvider(
         tvId: String,
         seasonNumber: Int,
         language: TmdbLanguage = currentLanguage(),
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbSeasonDetail> {
-        val primary = fetchTvSeasonOnce(tvId, seasonNumber, language)
+        val primary = fetchTvSeasonOnce(tvId, seasonNumber, language, beforeRequest)
         if (primary !is TmdbLookupOutcome.Found) return primary
         var season = primary.value
         if (language == TmdbLanguage.ZH_CN && needsSeasonFallback(season)) {
-            val en = fetchTvSeasonOnce(tvId, seasonNumber, TmdbLanguage.EN_US)
+            val en = fetchTvSeasonOnce(tvId, seasonNumber, TmdbLanguage.EN_US, beforeRequest)
             if (en is TmdbLookupOutcome.Found) {
                 season = mergeSeasonFallback(season, en.value)
             }
@@ -290,7 +300,9 @@ class TmdbProvider(
     private suspend fun fetchMovieDetailOnce(
         tmdbId: String,
         language: TmdbLanguage,
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbWorkDetail> {
+        beforeRequest?.invoke()
         val params = mapOf(
             "append_to_response" to "credits,images",
             "include_image_language" to "zh,en,null",
@@ -309,7 +321,9 @@ class TmdbProvider(
     private suspend fun fetchTvDetailOnce(
         tmdbId: String,
         language: TmdbLanguage,
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbWorkDetail> {
+        beforeRequest?.invoke()
         val params = mapOf(
             "append_to_response" to "credits,images,external_ids",
             "include_image_language" to "zh,en,null",
@@ -329,7 +343,9 @@ class TmdbProvider(
         tvId: String,
         seasonNumber: Int,
         language: TmdbLanguage,
+        beforeRequest: (suspend () -> Unit)? = null,
     ): TmdbLookupOutcome<TmdbSeasonDetail> {
+        beforeRequest?.invoke()
         val params = mapOf("language" to language.code)
         return when (val res = client.getJson("/3/tv/$tvId/season/$seasonNumber", params)) {
             is TmdbHttpResult.Success -> {
@@ -559,7 +575,6 @@ class TmdbProvider(
     private fun needsDetailFallback(detail: TmdbWorkDetail): Boolean {
         if (detail.overview.isNullOrBlank()) return true
         if (detail.title.isBlank() || isPlaceholderName(detail.title)) return true
-        if (detail.posterPath.isNullOrBlank() || detail.backdropPath.isNullOrBlank()) return true
         return false
     }
 

@@ -956,6 +956,7 @@
     <string name="settings_tmdb_key_sub_no_builtin">当前版本未内置密钥，可填入自己的密钥或读取令牌</string>
     <string name="settings_tmdb_key_builtin">用内置的</string>
     <string name="settings_tmdb_key_unset">未填写</string>
+    <string name="settings_tmdb_key_filled_masked">已设置</string>
     <string name="settings_tmdb_key_filled_tail">已填 · 尾号 %1$s</string>
     <string name="settings_tmdb_attribution_footer">影片资料和图片来自 TMDB。本产品使用 TMDB API，但未获 TMDB 认可或认证。</string>
 

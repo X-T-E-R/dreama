@@ -251,10 +251,14 @@ class TmdbConfigStore(
 
     fun hasUserApiKey(): Boolean = getUserApiKey() != null
 
-    /** Returns only the last 4 characters of the user's key for UI display (`已填 · 尾号 xxxx`). */
+    /**
+     * Returns only the last 4 characters of the user's key for UI display (`已填 · 尾号 xxxx`),
+     * or `null` when unset or length `<= 8` (so short keys display only `"已设置"` without exposing
+     * half or more of the secret).
+     */
     fun userApiKeyTail4(): String? {
         val k = getUserApiKey() ?: return null
-        return if (k.length <= 4) k else k.takeLast(4)
+        return if (k.length <= 8) null else k.takeLast(4)
     }
 
     /** Active key: user's key when set (ignoring built-in), otherwise built-in `BuildConfig.TMDB_API_KEY`. */

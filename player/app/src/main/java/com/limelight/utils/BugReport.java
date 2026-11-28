@@ -312,28 +312,60 @@ public final class BugReport {
         return "\n----- " + log.getName() + " -----\n";
     }
 
+    private static final long WHOLE_LOG_REDACT_MAX_BYTES = 8L * 1024 * 1024;
+    private static final int STREAM_REDACT_CHUNK_CHARS = 65536;
+    private static final int STREAM_REDACT_OVERLAP_CHARS = 2048;
+
     private static void appendLog(Writer out, File log) throws IOException {
         if (log == null || !log.isFile()) {
             return;
         }
         out.write(logTitle(log));
+        long length = log.length();
+        if (length <= WHOLE_LOG_REDACT_MAX_BYTES) {
+            // Normal log files (FileLog caps at 5 MB) are redacted as a single string so no
+            // secret or query parameter can ever straddle a chunk boundary.
+            byte[] bytes = readRange(log, 0, length);
+            String fullText = new String(bytes, StandardCharsets.UTF_8);
+            out.write(TmdbLogSanitizer.redactLogText(fullText));
+            return;
+        }
         BufferedReader in = new BufferedReader(new InputStreamReader(
                 new FileInputStream(log), StandardCharsets.UTF_8));
         try {
-            StringBuilder lineBuf = new StringBuilder(256);
-            int ch;
-            while ((ch = in.read()) != -1) {
-                lineBuf.append((char) ch);
-                if (ch == '\n' || lineBuf.length() >= 16384) {
-                    out.write(TmdbLogSanitizer.redactLogText(lineBuf.toString()));
-                    lineBuf.setLength(0);
-                }
-            }
-            if (lineBuf.length() > 0) {
-                out.write(TmdbLogSanitizer.redactLogText(lineBuf.toString()));
-            }
+            redactReaderSlidingWindow(in, out, STREAM_REDACT_CHUNK_CHARS, STREAM_REDACT_OVERLAP_CHARS);
         } finally {
             in.close();
+        }
+    }
+
+    /**
+     * Streaming fallback for unusually large log files: redacts in overlapping windows so any
+     * secret straddling a read boundary stays inside the retained overlap tail and is redacted
+     * completely on the next window without duplicating already-emitted text.
+     */
+    static void redactReaderSlidingWindow(BufferedReader in, Writer out, int chunkChars, int overlapChars)
+            throws IOException {
+        StringBuilder window = new StringBuilder(chunkChars + overlapChars);
+        char[] readBuf = new char[Math.min(8192, Math.max(256, chunkChars))];
+        int n;
+        while ((n = in.read(readBuf)) != -1) {
+            window.append(readBuf, 0, n);
+            if (window.length() >= chunkChars) {
+                String redacted = TmdbLogSanitizer.redactLogText(window.toString());
+                int emitLen = redacted.length() - overlapChars;
+                if (emitLen > 0) {
+                    out.write(redacted, 0, emitLen);
+                    window.setLength(0);
+                    window.append(redacted, emitLen, redacted.length());
+                } else {
+                    window.setLength(0);
+                    window.append(redacted);
+                }
+            }
+        }
+        if (window.length() > 0) {
+            out.write(TmdbLogSanitizer.redactLogText(window.toString()));
         }
     }
 

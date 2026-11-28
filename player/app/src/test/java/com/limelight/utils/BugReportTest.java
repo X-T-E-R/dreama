@@ -6,12 +6,15 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -639,5 +642,55 @@ public class BugReportTest {
         assertTrue(fileText.contains("line1 normal ok"));
         assertFalse("v3 key leaked in BugReport.write", fileText.contains(fakeV3));
         assertFalse("v4 token leaked in BugReport.write", fileText.contains(fakeV4));
+    }
+
+    @Test
+    public void redactsSecretStraddling16KbBoundaryInBugReportWriteAndSlidingWindow() throws IOException {
+        String straddleV3 = "test-straddle-boundary-secret-7799";
+        TmdbLogSanitizer.registerSecret(straddleV3);
+
+        // Place secret directly across byte/char index 16384 in a single unbroken line without '\n'
+        StringBuilder singleLine = new StringBuilder(24000);
+        while (singleLine.length() < 16370) {
+            singleLine.append('A');
+        }
+        singleLine.append("https://api.tmdb.org/3/movie/1?api_key=").append(straddleV3);
+        while (singleLine.length() < 22000) {
+            singleLine.append('B');
+        }
+
+        File log = folder.newFile("longline.log");
+        try (FileOutputStream out = new FileOutputStream(log)) {
+            out.write(singleLine.toString().getBytes(StandardCharsets.UTF_8));
+        }
+
+        File outDir = folder.newFolder("out-straddle");
+        File written = BugReport.write(outDir, NAME, "summary\n", new File[] { log });
+        String fileText = new String(read(new FileInputStream(written)), StandardCharsets.UTF_8);
+        assertFalse("Secret straddling 16 KB boundary leaked in BugReport.write", fileText.contains(straddleV3));
+        assertTrue(fileText.contains("AAAA"));
+        assertTrue(fileText.contains("BBBB"));
+
+        // Also directly exercise the sliding-window streaming path with a small chunk size where
+        // the secret straddles the chunk boundary AND verify no surrounding text is dropped/duplicated.
+        StringBuilder streamInput = new StringBuilder();
+        for (int i = 0; i < 490; i++) {
+            streamInput.append('X');
+        }
+        streamInput.append("api_key=").append(straddleV3).append("&lang=zh");
+        for (int i = 0; i < 600; i++) {
+            streamInput.append('Y');
+        }
+        StringWriter sw = new StringWriter();
+        BugReport.redactReaderSlidingWindow(
+                new BufferedReader(new StringReader(streamInput.toString())),
+                sw,
+                512,
+                128);
+        String streamed = sw.toString();
+        assertFalse("Secret straddling streaming chunk boundary leaked", streamed.contains(straddleV3));
+        assertTrue(streamed.startsWith("XXXXXXXXXX"));
+        assertTrue(streamed.endsWith("YYYYYYYYYY"));
+        assertTrue(streamed.contains("&lang=zh"));
     }
 }

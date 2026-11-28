@@ -20,7 +20,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.TimeUnit
@@ -67,6 +69,7 @@ object Artworks {
         locator: String?,
         kind: MetaArtKind,
         tmdbClient: TmdbClient = TmdbClient.get(context),
+        httpClient: OkHttpClient = http,
     ): Bitmap? {
         val key = MetaArtCache.cacheKey(locator, kind) ?: return null
         memory.get(key)?.let { return it }
@@ -79,7 +82,7 @@ object Artworks {
                 return@withContext fromDisk
             }
             val bytes = decoders.withPermit {
-                fetchMetaArtBytes(context, locator!!, kind, tmdbClient)
+                fetchMetaArtBytes(context, locator!!, kind, tmdbClient, httpClient)
             } ?: return@withContext null
             val saved = MetaArtCache.putBytes(dir, key, bytes)
             val bmp = (saved?.let { decodeFileScaled(it, kind.maxPx) }
@@ -100,32 +103,48 @@ object Artworks {
         context: Context,
         locator: String?,
         tmdbClient: TmdbClient = TmdbClient.get(context),
+        httpClient: OkHttpClient = http,
     ): Boolean {
         val key = MetaArtCache.cacheKey(locator, MetaArtKind.POSTER) ?: return false
         return withContext(Dispatchers.IO) {
             val dir = MetaArtCache.cacheDir(context)
             if (MetaArtCache.getFileIfPresent(dir, key) != null) return@withContext true
-            val bytes = fetchMetaArtBytes(context, locator!!, MetaArtKind.POSTER, tmdbClient)
+            val bytes = fetchMetaArtBytes(context, locator!!, MetaArtKind.POSTER, tmdbClient, httpClient)
                 ?: return@withContext false
             MetaArtCache.putBytes(dir, key, bytes) != null
         }
     }
 
-    private fun fetchMetaArtBytes(
+    internal fun fetchMetaArtBytes(
         context: Context,
         locator: String,
         kind: MetaArtKind,
         tmdbClient: TmdbClient,
+        httpClient: OkHttpClient = http,
     ): ByteArray? {
         if (MetaArtCache.isTmdbRelativePath(locator)) {
             if (tmdbClient.imageBackoff.isCoolingDown()) return null
             val url = MetaArtCache.buildTmdbImageUrl(tmdbClient.imageBaseUrl(), locator, kind)
             return try {
                 val req = Request.Builder().url(url).build()
-                http.newCall(req).execute().use { resp ->
+                httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
+                        val contentLen = resp.body.contentLength()
+                        if (contentLen > MAX_META_ART_BYTES) {
+                            LimeLog.warning(
+                                "depth3d: meta-art exceeds size cap ($contentLen > $MAX_META_ART_BYTES bytes), discarded",
+                            )
+                            return@use null
+                        }
+                        val bytes = readBoundedBytes(resp.body.byteStream(), MAX_META_ART_BYTES)
+                        if (bytes == null) {
+                            LimeLog.warning(
+                                "depth3d: meta-art stream exceeded $MAX_META_ART_BYTES bytes, discarded",
+                            )
+                            return@use null
+                        }
                         tmdbClient.imageBackoff.reset()
-                        resp.body.bytes().takeIf { it.isNotEmpty() }
+                        bytes.takeIf { it.isNotEmpty() }
                     } else {
                         if (resp.code >= 500 || resp.code == 429) {
                             tmdbClient.imageBackoff.recordFailure()
@@ -160,6 +179,20 @@ object Artworks {
             }
         }
         return null
+    }
+
+    internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun decodeFileScaled(file: File, maxPx: Int): Bitmap? {

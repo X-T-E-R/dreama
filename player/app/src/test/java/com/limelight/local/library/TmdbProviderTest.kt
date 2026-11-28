@@ -1,13 +1,20 @@
 package com.limelight.local.library
 
 import android.app.Application
+import androidx.core.content.ContextCompat
 import androidx.room.Room
 import com.limelight.LimeLog
+import com.limelight.R
+import com.limelight.local.media.Artworks
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.plugin.SoftwareAesSecretBox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -15,6 +22,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +41,7 @@ import java.net.Proxy
 import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -944,6 +953,791 @@ class TmdbProviderTest {
         val matchedAfterRecovery = db.libraryFiles().get("local", "p1")!!
         assertEquals(MatchState.MATCHED.name, matchedAfterRecovery.matchState)
         assertEquals("tmdb:movie:4001", matchedAfterRecovery.titleKey)
+    }
+
+    // -------------------------------------------------------------------------
+    // P3 R1 review regression tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pendingBackfill_removeSourceDuringInFlightTmdb_neverResurrectsRows() = runBlocking {
+        val searchEntered = CountDownLatch(1)
+        val allowSearchFinish = CountDownLatch(1)
+        val online = AtomicBoolean(false)
+
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!online.get()) return MockResponse().setResponseCode(503)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    "/3/configuration" -> validConfigResponse()
+                    "/3/search/movie" -> {
+                        searchEntered.countDown()
+                        allowSearchFinish.await(5, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"results":[{"id":4001,"title":"让子弹飞","release_date":"2010-12-16"}]}""",
+                        )
+                    }
+                    "/3/movie/4001" -> MockResponse().setResponseCode(200).setBody(
+                        """{"id":4001,"title":"让子弹飞","release_date":"2010-12-16","overview":"民国年间","poster_path":"/b.jpg"}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_700_000_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(true),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            clock = { clockMs.get() },
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val driver = FakeDriver(
+                sourceId = "webdav",
+                listings = mapOf(
+                    "/" to FolderListing(
+                        folderPath = "/",
+                        subfolders = emptyList(),
+                        videos = listOf(DiscoveredVideo("m1", "让子弹飞.2010.1080p.mkv", 500, 1000)),
+                        sidecars = emptyList(),
+                    ),
+                ),
+                sidecarBodies = emptyMap(),
+            )
+            assertTrue(scanner.scanSourceAndAwait(driver).completed)
+            assertEquals(MatchState.PENDING.name, db.libraryFiles().get("webdav", "m1")?.matchState)
+
+            online.set(true)
+            assertTrue(client.retryNow() is TmdbStatus.Ok)
+
+            val backfillJob = launch(Dispatchers.IO) {
+                scanner.processPendingWithTmdbAndAwait()
+            }
+            assertTrue("Expected TMDB search to start", searchEntered.await(5, TimeUnit.SECONDS))
+
+            // Start removeSource while TMDB request is in-flight; release HTTP shortly after so
+            // cancellation + sourceMutex serialization + transactional re-read all guard writes.
+            val removeJob = launch(Dispatchers.IO) {
+                scanner.removeSource("webdav")
+            }
+            delay(50)
+            allowSearchFinish.countDown()
+
+            removeJob.join()
+            backfillJob.join()
+
+            assertTrue(
+                "Deleted source rows must never be resurrected by in-flight PENDING backfill",
+                db.libraryFiles().listBySource("webdav").isEmpty(),
+            )
+            assertNull(db.librarySources().get("webdav"))
+        } finally {
+            allowSearchFinish.countDown()
+            scanner.close()
+        }
+    }
+
+    @Test
+    fun pendingBackfill_userLocksRowDuringInFlightTmdb_doesNotOverwriteLockedRow() = runBlocking {
+        val searchEntered = CountDownLatch(1)
+        val allowSearchFinish = CountDownLatch(1)
+        val online = AtomicBoolean(false)
+
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!online.get()) return MockResponse().setResponseCode(503)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    "/3/configuration" -> validConfigResponse()
+                    "/3/search/movie" -> {
+                        searchEntered.countDown()
+                        allowSearchFinish.await(5, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"results":[{"id":4001,"title":"让子弹飞","release_date":"2010-12-16"}]}""",
+                        )
+                    }
+                    "/3/movie/4001" -> MockResponse().setResponseCode(200).setBody(
+                        """{"id":4001,"title":"让子弹飞","release_date":"2010-12-16","overview":"民国年间","poster_path":"/b.jpg"}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_700_000_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(true),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            clock = { clockMs.get() },
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val driver = FakeDriver(
+                sourceId = "webdav",
+                listings = mapOf(
+                    "/" to FolderListing(
+                        folderPath = "/",
+                        subfolders = emptyList(),
+                        videos = listOf(DiscoveredVideo("m1", "让子弹飞.2010.1080p.mkv", 500, 1000)),
+                        sidecars = emptyList(),
+                    ),
+                ),
+                sidecarBodies = emptyMap(),
+            )
+            assertTrue(scanner.scanSourceAndAwait(driver).completed)
+            val initial = db.libraryFiles().get("webdav", "m1")!!
+            assertEquals(MatchState.PENDING.name, initial.matchState)
+
+            online.set(true)
+            assertTrue(client.retryNow() is TmdbStatus.Ok)
+
+            val backfillDeferred = async(Dispatchers.IO) {
+                scanner.processPendingWithTmdbAndAwait()
+            }
+            assertTrue("Expected TMDB search to start", searchEntered.await(5, TimeUnit.SECONDS))
+
+            // Simulate user manually identifying & locking the row while TMDB lookup is in-flight
+            db.libraryFiles().upsert(
+                initial.copy(
+                    titleKey = "tmdb:movie:777777",
+                    matchState = MatchState.MATCHED.name,
+                    matchSource = MatchSource.USER.name,
+                    confidence = 1.0f,
+                    locked = true,
+                ),
+            )
+            allowSearchFinish.countDown()
+
+            val committed = backfillDeferred.await()
+            assertEquals(0, committed)
+            val after = db.libraryFiles().get("webdav", "m1")!!
+            assertTrue(after.locked)
+            assertEquals("tmdb:movie:777777", after.titleKey)
+            assertEquals(MatchSource.USER.name, after.matchSource)
+        } finally {
+            allowSearchFinish.countDown()
+            scanner.close()
+        }
+    }
+
+    @Test
+    fun pendingBackfill_concurrentWithIncrementalScan_requestsEachRowOnce() = runBlocking {
+        val searchRequests = AtomicInteger(0)
+        val detailRequests = AtomicInteger(0)
+        val online = AtomicBoolean(false)
+
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!online.get()) return MockResponse().setResponseCode(503)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    "/3/configuration" -> validConfigResponse()
+                    "/3/search/movie" -> {
+                        searchRequests.incrementAndGet()
+                        Thread.sleep(60)
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"results":[{"id":4001,"title":"让子弹飞","release_date":"2010-12-16"}]}""",
+                        )
+                    }
+                    "/3/movie/4001" -> {
+                        detailRequests.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"id":4001,"title":"让子弹飞","release_date":"2010-12-16","overview":"民国年间","poster_path":"/b.jpg"}""",
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_700_000_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(true),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            clock = { clockMs.get() },
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val driver = FakeDriver(
+                sourceId = "webdav",
+                listings = mapOf(
+                    "/" to FolderListing(
+                        folderPath = "/",
+                        subfolders = emptyList(),
+                        videos = listOf(DiscoveredVideo("m1", "让子弹飞.2010.1080p.mkv", 500, 1000)),
+                        sidecars = emptyList(),
+                    ),
+                ),
+                sidecarBodies = emptyMap(),
+            )
+            assertTrue(scanner.scanSourceAndAwait(driver).completed)
+            assertEquals(MatchState.PENDING.name, db.libraryFiles().get("webdav", "m1")?.matchState)
+
+            online.set(true)
+            assertTrue(client.retryNow() is TmdbStatus.Ok)
+
+            // Fire incremental scan AND PENDING backfill concurrently on the same source
+            val scanDeferred = async(Dispatchers.IO) { scanner.scanSourceAndAwait(driver) }
+            val backfillDeferred = async(Dispatchers.IO) { scanner.processPendingWithTmdbAndAwait() }
+            assertTrue(scanDeferred.await().completed)
+            backfillDeferred.await()
+
+            assertEquals("Each PENDING row must be searched exactly once", 1, searchRequests.get())
+            assertEquals("Each PENDING row detail must be fetched exactly once", 1, detailRequests.get())
+            val row = db.libraryFiles().get("webdav", "m1")!!
+            assertEquals(MatchState.MATCHED.name, row.matchState)
+            assertEquals("tmdb:movie:4001", row.titleKey)
+        } finally {
+            scanner.close()
+        }
+    }
+
+    @Test
+    fun defaultHttpClient_disablesRedirects_andTreats3xxAsError() = runBlocking {
+        val defaultClient = TmdbClient.defaultHttpClient()
+        assertFalse("followRedirects must be false", defaultClient.followRedirects)
+        assertFalse("followSslRedirects must be false", defaultClient.followSslRedirects)
+
+        val noRedirectTestHttp = defaultClient.newBuilder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .build()
+
+        // 1) Probe returns 302 redirecting to fallbackServer -> must NOT follow redirect!
+        primaryServer.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .setHeader("Location", "${fallbackBase()}/stolen"),
+        )
+        val probeClient = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = noRedirectTestHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            sleeper = {},
+        )
+        assertNull(probeClient.ensureReady())
+        assertEquals("Redirect target must receive zero requests during probe", 0, fallbackServer.requestCount)
+
+        // 2) getJson returns 302 redirecting to fallbackServer -> must treat as Unavailable & NOT forward api_key!
+        primaryServer.enqueue(validConfigResponse())
+        primaryServer.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .setHeader("Location", "${fallbackBase()}/leak"),
+        )
+        val apiClient = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = noRedirectTestHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            sleeper = {},
+        )
+        val result = apiClient.getJson("/3/search/movie", mapOf("query" to "test"))
+        assertTrue("Expected Unavailable on 302 redirect, got $result", result is TmdbHttpResult.Unavailable)
+        assertEquals("Redirect target must receive zero requests during getJson", 0, fallbackServer.requestCount)
+    }
+
+    @Test
+    fun ioExceptionFailover_doesNotResetBackoff_escalatesSchedule() = runBlocking {
+        val clockMs = AtomicLong(1_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+
+        // Initial probe succeeds -> cached good base
+        primaryServer.enqueue(validConfigResponse())
+        assertEquals(primaryBase(), client.ensureReady())
+
+        // Request hits IOException -> failover force-probes -> fails -> failure #1 (1 min)
+        primaryServer.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        primaryServer.enqueue(MockResponse().setResponseCode(503))
+        val res1 = client.getJson("/3/search/movie", mapOf("query" to "flaky"))
+        assertTrue("Expected Unavailable after IO failover, got $res1", res1 is TmdbHttpResult.Unavailable)
+        val s1 = client.status.value as TmdbStatus.Unreachable
+        assertEquals(1L * 60 * 1000, s1.nextRetryAtMs - clockMs.get())
+
+        // Another forceProbe (resetBackoff = false) while failing must escalate to 5 min (NOT reset to 1 min!)
+        primaryServer.enqueue(MockResponse().setResponseCode(503))
+        assertNull(client.ensureReady(forceProbe = true, resetBackoff = false))
+        val s2 = client.status.value as TmdbStatus.Unreachable
+        assertEquals(5L * 60 * 1000, s2.nextRetryAtMs - clockMs.get())
+
+        // Next failure after 5 min cooldown escalates to 30 min
+        clockMs.addAndGet(5L * 60 * 1000 + 1L)
+        primaryServer.enqueue(MockResponse().setResponseCode(503))
+        assertNull(client.ensureReady(forceProbe = false))
+        val s3 = client.status.value as TmdbStatus.Unreachable
+        assertEquals(30L * 60 * 1000, s3.nextRetryAtMs - clockMs.get())
+
+        // Once a probe succeeds, backoff resets back to 1 min on subsequent failure
+        clockMs.addAndGet(30L * 60 * 1000 + 1L)
+        primaryServer.enqueue(validConfigResponse())
+        assertEquals(primaryBase(), client.ensureReady(forceProbe = false))
+        primaryServer.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        primaryServer.enqueue(MockResponse().setResponseCode(503))
+        val res2 = client.getJson("/3/search/movie", mapOf("query" to "again"))
+        assertTrue("Expected Unavailable after post-recovery IO failover, got $res2", res2 is TmdbHttpResult.Unavailable)
+        val sReset = client.status.value as TmdbStatus.Unreachable
+        assertEquals(1L * 60 * 1000, sReset.nextRetryAtMs - clockMs.get())
+    }
+
+    @Test
+    fun pendingBackfill_preservesNfoPeopleSidecarSeasonPosterAndEpisodeNfoThumb() = runBlocking {
+        val online = AtomicBoolean(false)
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!online.get()) return MockResponse().setResponseCode(503)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    "/3/configuration" -> validConfigResponse()
+                    "/3/find/tt8888888" -> MockResponse().setResponseCode(200).setBody(
+                        """{"movie_results":[],"tv_results":[{"id":5501,"name":"三体"}]}""",
+                    )
+                    "/3/tv/5501" -> MockResponse().setResponseCode(200).setBody(
+                        """{
+                          "id":5501,"name":"TMDB三体","original_name":"Three-Body","first_air_date":"2023-01-15",
+                          "overview":"TMDB剧集简介","vote_average":8.4,"vote_count":700,"status":"Returning Series",
+                          "number_of_seasons":1,"poster_path":"/tmdb_show.jpg","backdrop_path":"/tmdb_bg.jpg",
+                          "seasons":[{"season_number":1,"name":"第 1 季","poster_path":"/tmdb_s1.jpg","episode_count":2}],
+                          "credits":{
+                            "crew":[{"id":90,"name":"TMDB导演","job":"Director"}],
+                            "cast":[{"id":91,"name":"TMDB演员","character":"角色","order":0}]
+                          }
+                        }""",
+                    )
+                    "/3/tv/5501/season/1" -> MockResponse().setResponseCode(200).setBody(
+                        """{
+                          "season_number":1,"name":"第 1 季","poster_path":"/tmdb_s1.jpg",
+                          "episodes":[
+                            {"season_number":1,"episode_number":1,"name":"TMDB第1集","overview":"TMDB第1集简介","still_path":"/tmdb_e1.jpg"},
+                            {"season_number":1,"episode_number":2,"name":"TMDB第2集","overview":"TMDB第2集简介","still_path":"/tmdb_e2.jpg"}
+                          ]
+                        }""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_700_000_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(true),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            clock = { clockMs.get() },
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val driver = FakeDriver(
+                sourceId = "webdav",
+                listings = mapOf(
+                    "/" to FolderListing(
+                        folderPath = "/",
+                        subfolders = listOf(DiscoveredFolder("/三体", "/三体", "三体", depth = 1)),
+                        videos = emptyList(),
+                        sidecars = emptyList(),
+                    ),
+                    "/三体" to FolderListing(
+                        folderPath = "/三体",
+                        subfolders = emptyList(),
+                        videos = listOf(
+                            DiscoveredVideo("ep1", "三体.S01E01.1080p.mkv", 500, 1000),
+                            DiscoveredVideo("ep2", "三体.S01E02.1080p.mkv", 500, 1000),
+                        ),
+                        sidecars = listOf(
+                            SidecarEntry("tvshow.nfo", "/三体/tvshow.nfo", 300, 1000, null),
+                            SidecarEntry("poster.jpg", "/三体/poster.jpg", 100, 1000, null),
+                            SidecarEntry("season01-poster.jpg", "/三体/season01-poster.jpg", 100, 1000, null),
+                            SidecarEntry("三体.S01E01.1080p.nfo", "/三体/三体.S01E01.1080p.nfo", 200, 1000, null),
+                            SidecarEntry("三体.S01E01.1080p-thumb.jpg", "/三体/三体.S01E01.1080p-thumb.jpg", 100, 1000, null),
+                        ),
+                    ),
+                ),
+                sidecarBodies = mapOf(
+                    "/三体/tvshow.nfo" to """
+                        <tvshow>
+                          <title>本地自定义三体</title>
+                          <uniqueid type="imdb">tt8888888</uniqueid>
+                          <director>本地导演</director>
+                          <actor><name>本地主演</name><role>汪淼</role></actor>
+                        </tvshow>
+                    """.trimIndent().toByteArray(),
+                    "/三体/三体.S01E01.1080p.nfo" to """
+                        <episodedetails>
+                          <title>本地第1集标题</title>
+                          <plot>本地第1集简介</plot>
+                        </episodedetails>
+                    """.trimIndent().toByteArray(),
+                ),
+            )
+
+            // 1) Offline scan: NFO has IMDb id only (no TMDB id) -> rows land in PENDING with local NFO/sidecars
+            assertTrue(scanner.scanSourceAndAwait(driver).completed)
+            assertEquals(MatchState.PENDING.name, db.libraryFiles().get("webdav", "ep1")?.matchState)
+            assertEquals(MatchState.PENDING.name, db.libraryFiles().get("webdav", "ep2")?.matchState)
+
+            // 2) Online PENDING backfill migrates to tmdb:tv:5501 while preserving NFO + sidecars
+            online.set(true)
+            assertTrue(client.retryNow() is TmdbStatus.Ok)
+            val resolved = scanner.processPendingWithTmdbAndAwait()
+            assertEquals(2, resolved)
+
+            val show = db.titles().get("tmdb:tv:5501")!!
+            assertEquals("本地自定义三体", show.title)
+            assertEquals("TMDB剧集简介", show.overview) // missing in NFO -> backfilled from TMDB
+            assertTrue("Local show poster must win", show.posterUrl?.startsWith("sidecar://") == true)
+            assertEquals("/tmdb_bg.jpg", show.backdropUrl) // missing locally -> backfilled from TMDB
+
+            val people = db.titles().listPeople("tmdb:tv:5501")
+            assertTrue("NFO director must be preserved: $people", people.any { it.name == "本地导演" && it.job == "Director" })
+            assertTrue("NFO actor must be preserved: $people", people.any { it.name == "本地主演" && it.role == "汪淼" })
+            assertFalse("TMDB people must not overwrite NFO people", people.any { it.name == "TMDB导演" })
+
+            val season1 = db.titles().listSeasons("tmdb:tv:5501").single { it.season == 1 }
+            assertTrue(
+                "Local season01-poster.jpg sidecar must win over TMDB season poster: ${season1.posterUrl}",
+                season1.posterUrl?.startsWith("sidecar://") == true &&
+                    season1.posterUrl!!.contains("season01-poster.jpg"),
+            )
+
+            val eps = db.titles().listEpisodes("tmdb:tv:5501").associateBy { it.episode }
+            val ep1 = eps[1]!!
+            assertEquals("本地第1集标题", ep1.name)
+            assertEquals("本地第1集简介", ep1.overview)
+            assertTrue(
+                "Local ep1 thumb sidecar must win over TMDB still: ${ep1.stillUrl}",
+                ep1.stillUrl?.startsWith("sidecar://") == true &&
+                    ep1.stillUrl!!.contains("thumb.jpg"),
+            )
+            // E02 had no NFO or sidecar -> TMDB fills everything cleanly
+            val ep2 = eps[2]!!
+            assertEquals("TMDB第2集", ep2.name)
+            assertEquals("TMDB第2集简介", ep2.overview)
+            assertEquals("/tmdb_e2.jpg", ep2.stillUrl)
+        } finally {
+            scanner.close()
+        }
+    }
+
+    @Test
+    fun pendingBackfill_checksPlaybackGateBeforeEachTmdbRequest() = runBlocking {
+        val playbackActive = MutableStateFlow(false)
+        val searchDone = CountDownLatch(1)
+        val detailRequested = AtomicBoolean(false)
+        val online = AtomicBoolean(false)
+
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (!online.get()) return MockResponse().setResponseCode(503)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    "/3/configuration" -> validConfigResponse()
+                    "/3/search/movie" -> {
+                        // Flip playback active right as search returns so the detail request for the
+                        // SAME row must pause on the playback gate before hitting the network!
+                        playbackActive.value = true
+                        searchDone.countDown()
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"results":[{"id":4001,"title":"让子弹飞","release_date":"2010-12-16"}]}""",
+                        )
+                    }
+                    "/3/movie/4001" -> {
+                        detailRequested.set(true)
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"id":4001,"title":"让子弹飞","release_date":"2010-12-16","overview":"民国年间","poster_path":"/b.jpg"}""",
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_700_000_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+        val scanner = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(true),
+            ioDispatcher = Dispatchers.IO,
+            computeDispatcher = Dispatchers.Default,
+            playbackActiveFlow = playbackActive,
+            maxPlaybackPauseMs = 30_000L,
+            clock = { clockMs.get() },
+            tmdbProvider = TmdbProvider(client),
+        )
+        try {
+            val driver = FakeDriver(
+                sourceId = "webdav",
+                listings = mapOf(
+                    "/" to FolderListing(
+                        folderPath = "/",
+                        subfolders = emptyList(),
+                        videos = listOf(DiscoveredVideo("m1", "让子弹飞.2010.1080p.mkv", 500, 1000)),
+                        sidecars = emptyList(),
+                    ),
+                ),
+                sidecarBodies = emptyMap(),
+            )
+            assertTrue(scanner.scanSourceAndAwait(driver).completed)
+
+            online.set(true)
+            assertTrue(client.retryNow() is TmdbStatus.Ok)
+
+            val backfillDeferred = async(Dispatchers.IO) {
+                scanner.processPendingWithTmdbAndAwait()
+            }
+            assertTrue("Expected search request to run", searchDone.await(5, TimeUnit.SECONDS))
+
+            // While playback is active, the follow-up /3/movie/4001 call for the SAME row must stay gated
+            delay(200)
+            assertFalse("Detail request must NOT run while playback is active", detailRequested.get())
+
+            // Stop playback -> gate opens -> detail request completes and row commits
+            playbackActive.value = false
+            assertEquals(1, backfillDeferred.await())
+            assertTrue("Detail request must run once playback stops", detailRequested.get())
+            assertEquals("tmdb:movie:4001", db.libraryFiles().get("webdav", "m1")?.titleKey)
+        } finally {
+            playbackActive.value = false
+            scanner.close()
+        }
+    }
+
+    @Test
+    fun officialTmdbLogoDrawable_loadsCleanlyWithHorizontalAspect() {
+        val drawable = ContextCompat.getDrawable(app, R.drawable.ic_tmdb_logo_short)
+        assertNotNull("Official TMDB VectorDrawable must inflate cleanly", drawable)
+        assertTrue(drawable!!.intrinsicWidth > 0)
+        assertTrue(drawable.intrinsicHeight > 0)
+        assertTrue(
+            "Official blue_short logo must be wider than tall (${drawable.intrinsicWidth}x${drawable.intrinsicHeight})",
+            drawable.intrinsicWidth > drawable.intrinsicHeight,
+        )
+        assertEquals(
+            "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+            app.getString(R.string.settings_about_tmdb_sheet_notice_en),
+        )
+    }
+
+    @Test
+    fun artworks_tmdbImageDownload_enforces10MbCapAndDiscardsOversized() = runBlocking {
+        val overCapBytes = ByteArray(10 * 1024 * 1024 + 1024) { 0x5A.toByte() }
+        val okBytes = ByteArray(1024) { 0x42.toByte() }
+
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    "/t/p/w342/huge_fixed.jpg" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(Buffer().write(overCapBytes))
+                    "/t/p/w342/huge_chunked.jpg" -> MockResponse()
+                        .setResponseCode(200)
+                        .setChunkedBody(Buffer().write(overCapBytes), 65536)
+                    "/t/p/w342/ok.jpg" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(Buffer().write(okBytes))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val cfg = newConfig(FAKE_V3_KEY).apply {
+            setCustomImageBaseUrl(primaryBase())
+        }
+        val client = TmdbClient(
+            config = cfg,
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            sleeper = {},
+        )
+        val cacheDir = MetaArtCache.cacheDir(app)
+        cacheDir.deleteRecursively()
+
+        assertFalse(
+            "Oversized fixed-length TMDB image must be discarded",
+            Artworks.prefetchMetaPoster(app, "/huge_fixed.jpg", client, testHttp),
+        )
+        assertNull(MetaArtCache.getFileIfPresent(cacheDir, MetaArtCache.cacheKey("/huge_fixed.jpg", MetaArtKind.POSTER)!!))
+
+        assertFalse(
+            "Oversized chunked TMDB image must be discarded",
+            Artworks.prefetchMetaPoster(app, "/huge_chunked.jpg", client, testHttp),
+        )
+        assertNull(MetaArtCache.getFileIfPresent(cacheDir, MetaArtCache.cacheKey("/huge_chunked.jpg", MetaArtKind.POSTER)!!))
+
+        assertTrue(
+            "Normal TMDB poster under 10 MB must succeed",
+            Artworks.prefetchMetaPoster(app, "/ok.jpg", client, testHttp),
+        )
+        val saved = MetaArtCache.getFileIfPresent(cacheDir, MetaArtCache.cacheKey("/ok.jpg", MetaArtKind.POSTER)!!)
+        assertNotNull(saved)
+        assertEquals(okBytes.size.toLong(), saved!!.length())
+    }
+
+    @Test
+    fun imageBaseProbe_accepts2xxAnd304Only_rejects4xxAnd3xxRedirect() = runBlocking {
+        val noRedirectHttp = TmdbClient.defaultHttpClient().newBuilder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .build()
+        val cfg = newConfig(FAKE_V3_KEY)
+        val client = TmdbClient(
+            config = cfg,
+            httpClient = noRedirectHttp,
+            officialApiBases = listOf(fallbackBase()),
+            ioDispatcher = Dispatchers.IO,
+            sleeper = {},
+            allowLoopbackCustomUrlsForTest = true,
+        )
+
+        for (badCode in listOf(404, 403, 401, 301, 302, 500)) {
+            val resp = MockResponse().setResponseCode(badCode)
+            if (badCode in 300..399) {
+                resp.setHeader("Location", "${fallbackBase()}/elsewhere")
+            }
+            primaryServer.enqueue(resp)
+            val res = client.validateAndSaveCustomImageBase(primaryBase())
+            assertEquals(
+                "HTTP $badCode on image base probe must be rejected",
+                TmdbSaveBaseResult.Rejected(TmdbSaveBaseResult.RejectReason.UNREACHABLE),
+                res,
+            )
+            assertNull("HTTP $badCode must not persist custom image base", cfg.getCustomImageBaseUrl())
+        }
+
+        primaryServer.enqueue(MockResponse().setResponseCode(200))
+        assertEquals(TmdbSaveBaseResult.Saved, client.validateAndSaveCustomImageBase(primaryBase()))
+        assertEquals(primaryBase(), cfg.getCustomImageBaseUrl())
+
+        cfg.setCustomImageBaseUrl(null)
+        primaryServer.enqueue(MockResponse().setResponseCode(304))
+        assertEquals(TmdbSaveBaseResult.Saved, client.validateAndSaveCustomImageBase(primaryBase()))
+        assertEquals(primaryBase(), cfg.getCustomImageBaseUrl())
+    }
+
+    @Test
+    fun detailFallback_missingPosterOnly_doesNotRequestEnUs() = runBlocking {
+        val requestedLangs = CopyOnWriteArrayList<String>()
+        primaryServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                val lang = request.requestUrl?.queryParameter("language").orEmpty()
+                return when {
+                    path == "/3/configuration" -> validConfigResponse()
+                    path == "/3/movie/808" -> {
+                        requestedLangs += lang
+                        MockResponse().setResponseCode(200).setBody(
+                            """{
+                              "id": 808,
+                              "title": "完整中文片名",
+                              "original_title": "Complete Title",
+                              "release_date": "2024-05-01",
+                              "overview": "已有完整的中文简介，只是没有海报和背景图。",
+                              "vote_average": 7.5,
+                              "vote_count": 42,
+                              "poster_path": null,
+                              "backdrop_path": null
+                            }""",
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val clockMs = AtomicLong(1_000_000L)
+        val client = TmdbClient(
+            config = newConfig(FAKE_V3_KEY, locale = Locale.SIMPLIFIED_CHINESE),
+            httpClient = testHttp,
+            officialApiBases = listOf(primaryBase()),
+            ioDispatcher = Dispatchers.IO,
+            clock = { clockMs.get() },
+            sleeper = { ms -> clockMs.addAndGet(ms) },
+        )
+        val provider = TmdbProvider(client)
+
+        val detail = (provider.getMovieDetail("808") as TmdbLookupOutcome.Found).value
+        assertEquals("完整中文片名", detail.title)
+        assertNull(detail.posterPath)
+        assertNull(detail.backdropPath)
+        assertEquals(
+            "Missing poster/backdrop alone must NOT trigger an en-US fallback request",
+            listOf("zh-CN"),
+            requestedLangs.toList(),
+        )
+    }
+
+    @Test
+    fun userApiKeyTail4_shortKeyLengthLe8_returnsNull_longKeyReturnsLast4() {
+        val cfg = newConfig(builtInKey = "")
+        cfg.setUserApiKey("1234")
+        assertTrue(cfg.hasUserApiKey())
+        assertNull("Length 4 key must not expose tail4", cfg.userApiKeyTail4())
+
+        cfg.setUserApiKey("12345678")
+        assertTrue(cfg.hasUserApiKey())
+        assertNull("Length 8 key must not expose tail4", cfg.userApiKeyTail4())
+
+        cfg.setUserApiKey("123456789")
+        assertTrue(cfg.hasUserApiKey())
+        assertEquals("6789", cfg.userApiKeyTail4())
     }
 
     private class FakeDriver(

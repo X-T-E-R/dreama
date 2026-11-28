@@ -352,6 +352,15 @@ interface LibraryFileDao {
     )
     suspend fun listActiveByMatchState(matchState: String): List<LibraryFileEntity>
 
+    @Query("SELECT DISTINCT sourceId FROM library_files WHERE matchState = 'PENDING' AND missingSince IS NULL")
+    suspend fun listDistinctPendingSources(): List<String>
+
+    @Query(
+        "SELECT * FROM library_files WHERE sourceId = :sourceId AND matchState = 'PENDING' AND missingSince IS NULL " +
+            "ORDER BY firstSeenAt ASC",
+    )
+    suspend fun listActivePendingBySource(sourceId: String): List<LibraryFileEntity>
+
     @Query("SELECT COUNT(*) FROM library_files WHERE matchState = 'PENDING' AND missingSince IS NULL")
     fun observePendingCount(): Flow<Int>
 

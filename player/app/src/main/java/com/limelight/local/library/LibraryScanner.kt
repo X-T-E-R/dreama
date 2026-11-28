@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -130,11 +132,17 @@ class LibraryScanner(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val activeLock = Any()
     private val activeJobs = HashMap<String, ActiveScan>()
-    private var pendingTmdbJob: Deferred<Int>? = null
+    private val activePendingJobs = HashMap<String, Deferred<Int>>()
+    private val pendingCoordinators = HashSet<Job>()
+    private val removingSources = HashSet<String>()
+    private val sourceMutexes = ConcurrentHashMap<String, Mutex>()
     // Pure in-memory cooldown mirror (epoch ms of last successful scan OR last suspicious-empty
     // attempt) so `scanIfStale` does zero disk/Room/SharedPreferences IO on the caller thread.
     private val lastCooldownAtMemory = ConcurrentHashMap<String, Long>()
     private val _progress = MutableStateFlow<Map<String, ScanProgress>>(emptyMap())
+
+    private fun sourceMutex(sourceId: String): Mutex =
+        sourceMutexes.computeIfAbsent(sourceId) { Mutex() }
 
     val progress: StateFlow<Map<String, ScanProgress>> = _progress.asStateFlow()
 
@@ -166,7 +174,7 @@ class LibraryScanner(
         val threshold: Float,
     )
 
-    private inner class TmdbSessionCache {
+    private inner class TmdbSessionCache(private val gateTag: String) {
         val searchCache = HashMap<SearchCacheKey, TmdbLookupOutcome<TmdbAutoMatchResult>>()
         val imdbCache = HashMap<Pair<String, TitleKind>, TmdbLookupOutcome<Pair<TitleKind, String>>>()
         val detailCache = HashMap<Pair<TitleKind, String>, TmdbLookupOutcome<TmdbWorkDetail>>()
@@ -174,6 +182,7 @@ class LibraryScanner(
         val seededSeasons = HashSet<Pair<String, Int>>()
         val checkedRefreshKeys = HashSet<String>()
         val prefetchedPosters = HashSet<String>()
+        private val gate: suspend () -> Unit = { awaitActiveGate(gateTag) }
 
         suspend fun matchWork(
             provider: TmdbProvider,
@@ -189,7 +198,7 @@ class LibraryScanner(
                 threshold = minMatchThreshold,
             )
             searchCache[key]?.let { return it }
-            val result = provider.matchWork(query, kind, minMatchThreshold)
+            val result = provider.matchWork(query, kind, minMatchThreshold, beforeRequest = gate)
             searchCache[key] = result
             return result
         }
@@ -201,7 +210,7 @@ class LibraryScanner(
         ): TmdbLookupOutcome<Pair<TitleKind, String>> {
             val key = imdbId.trim().lowercase(Locale.ROOT) to preferredKind
             imdbCache[key]?.let { return it }
-            val result = provider.findByImdbId(imdbId, preferredKind)
+            val result = provider.findByImdbId(imdbId, preferredKind, beforeRequest = gate)
             imdbCache[key] = result
             return result
         }
@@ -214,9 +223,9 @@ class LibraryScanner(
             val key = kind to tmdbId
             detailCache[key]?.let { return it }
             val result = if (kind == TitleKind.MOVIE) {
-                provider.getMovieDetail(tmdbId)
+                provider.getMovieDetail(tmdbId, beforeRequest = gate)
             } else {
-                provider.getTvDetail(tmdbId)
+                provider.getTvDetail(tmdbId, beforeRequest = gate)
             }
             detailCache[key] = result
             return result
@@ -229,7 +238,7 @@ class LibraryScanner(
         ): TmdbLookupOutcome<TmdbSeasonDetail> {
             val key = tvId to seasonNumber
             seasonCache[key]?.let { return it }
-            val result = provider.getTvSeason(tvId, seasonNumber)
+            val result = provider.getTvSeason(tvId, seasonNumber, beforeRequest = gate)
             seasonCache[key] = result
             return result
         }
@@ -265,6 +274,7 @@ class LibraryScanner(
         onlyIfStale: Boolean,
     ): ActiveScan {
         var previousToCancel: ActiveScan? = null
+        var pendingToCancel: Deferred<Int>? = null
         val entry = synchronized(activeLock) {
             val existing = activeJobs[sourceId]
             if (existing != null && existing.deferred.isActive) {
@@ -274,28 +284,37 @@ class LibraryScanner(
                 previousToCancel = existing
                 activeJobs.remove(sourceId)
             }
+            if (fullRescan) {
+                pendingToCancel = activePendingJobs.remove(sourceId)
+            }
             val prev = previousToCancel
+            val prevPending = pendingToCancel
             val created = ActiveScan()
             val deferred = scope.async(start = CoroutineStart.LAZY) {
                 if (prev != null) {
                     runCatching { prev.deferred.join() }
                 }
-                if (onlyIfStale) {
-                    val existingSource = database.librarySources().get(sourceId)
-                    val cooldownAt = computeCooldownTimestamp(existingSource)
-                    if (cooldownAt > 0L && clock() - cooldownAt < STALE_RESCAN_INTERVAL_MS) {
-                        lastCooldownAtMemory[sourceId] = cooldownAt
-                        return@async ScanResult(sourceId, 0, 0, 0, 0, 0, completed = true)
+                if (prevPending != null) {
+                    runCatching { prevPending.join() }
+                }
+                sourceMutex(sourceId).withLock {
+                    if (onlyIfStale) {
+                        val existingSource = database.librarySources().get(sourceId)
+                        val cooldownAt = computeCooldownTimestamp(existingSource)
+                        if (cooldownAt > 0L && clock() - cooldownAt < STALE_RESCAN_INTERVAL_MS) {
+                            lastCooldownAtMemory[sourceId] = cooldownAt
+                            return@withLock ScanResult(sourceId, 0, 0, 0, 0, 0, completed = true)
+                        }
                     }
-                }
-                coroutineContext.ensureActive()
-                val driver = driverFactory()
-                created.driver = driver
-                if (created.cancelled || !isActive) {
-                    driver.cancelInFlight()
                     coroutineContext.ensureActive()
+                    val driver = driverFactory()
+                    created.driver = driver
+                    if (created.cancelled || !isActive) {
+                        driver.cancelInFlight()
+                        coroutineContext.ensureActive()
+                    }
+                    runScan(driver, fullRescan = fullRescan)
                 }
-                runScan(driver, fullRescan = fullRescan)
             }
             created.deferred = deferred
             activeJobs[sourceId] = created
@@ -314,6 +333,7 @@ class LibraryScanner(
             prev.driver?.cancelInFlight()
             prev.deferred.cancel()
         }
+        pendingToCancel?.cancel()
         return entry
     }
 
@@ -376,12 +396,15 @@ class LibraryScanner(
     }
 
     fun cancelSource(sourceId: String) {
-        val active = synchronized(activeLock) { activeJobs.remove(sourceId) }
+        val (active, pending) = synchronized(activeLock) {
+            activeJobs.remove(sourceId) to activePendingJobs.remove(sourceId)
+        }
         if (active != null) {
             active.cancelled = true
             active.driver?.cancelInFlight()
             active.deferred.cancel()
         }
+        pending?.cancel()
         _progress.update { map ->
             val prev = map[sourceId] ?: return@update map
             map + (sourceId to prev.copy(running = false))
@@ -389,16 +412,20 @@ class LibraryScanner(
     }
 
     /**
-     * Cancels any in-flight scan for [sourceId] and suspends until its coroutine has completely
-     * exited (preventing DB commit races during [removeSource] or [fullRescan]).
+     * Cancels any in-flight scan AND any in-flight PENDING TMDB backfill for [sourceId],
+     * suspending until both coroutines have completely exited (preventing DB commit races
+     * during [removeSource] or [fullRescan]).
      */
     suspend fun cancelSourceAndJoin(sourceId: String) {
-        val active = synchronized(activeLock) { activeJobs.remove(sourceId) }
+        val (active, pending) = synchronized(activeLock) {
+            activeJobs.remove(sourceId) to activePendingJobs.remove(sourceId)
+        }
         if (active != null) {
             active.cancelled = true
             active.driver?.cancelInFlight()
             active.deferred.cancelAndJoin()
         }
+        pending?.cancelAndJoin()
         _progress.update { map ->
             val prev = map[sourceId] ?: return@update map
             map + (sourceId to prev.copy(running = false))
@@ -406,10 +433,18 @@ class LibraryScanner(
     }
 
     fun cancelAll() {
-        val ids = synchronized(activeLock) {
-            pendingTmdbJob?.cancel()
-            pendingTmdbJob = null
-            activeJobs.keys.toList()
+        val (ids, coordinators, pendingJobs) = synchronized(activeLock) {
+            val coords = pendingCoordinators.toList()
+            pendingCoordinators.clear()
+            val pJobs = activePendingJobs.values.toList()
+            activePendingJobs.clear()
+            Triple(activeJobs.keys.toList(), coords, pJobs)
+        }
+        for (c in coordinators) {
+            c.cancel()
+        }
+        for (p in pendingJobs) {
+            p.cancel()
         }
         for (id in ids) {
             cancelSource(id)
@@ -419,99 +454,122 @@ class LibraryScanner(
     /**
      * Processes ONLY `PENDING` library files via TMDB without re-listing any folders
      * (`docs/specs/09-infuse-home.md`: triggered automatically on network recovery / TMDB probe success).
+     *
+     * Runs per-source on the SAME per-source serial mutex as [scanSource], is cancelled & awaited
+     * by [removeSource] / [cancelAll], and re-verifies row existence / `locked == false` /
+     * `matchState == PENDING` inside the Room transaction before every write.
      */
     fun processPendingWithTmdb(): Job? {
         val provider = tmdbProvider ?: return null
         if (provider.client.config.effectiveApiKey().isEmpty()) return null
-        return synchronized(activeLock) {
-            val existing = pendingTmdbJob
-            if (existing != null && existing.isActive) {
-                existing
-            } else {
-                val created = scope.async(start = CoroutineStart.LAZY) {
-                    runPendingWithTmdb(provider)
-                }
-                pendingTmdbJob = created
-                created.invokeOnCompletion {
-                    synchronized(activeLock) {
-                        if (pendingTmdbJob === created) pendingTmdbJob = null
-                    }
-                }
-                created.start()
-                created
+        lateinit var coordinator: Job
+        coordinator = scope.launch(start = CoroutineStart.LAZY) {
+            val sourceIds = database.libraryFiles().listDistinctPendingSources()
+            for (srcId in sourceIds) {
+                getOrLaunchPendingForSource(srcId, provider)
             }
         }
+        synchronized(activeLock) {
+            pendingCoordinators += coordinator
+        }
+        coordinator.invokeOnCompletion {
+            synchronized(activeLock) {
+                pendingCoordinators -= coordinator
+            }
+        }
+        coordinator.start()
+        return coordinator
     }
 
     suspend fun processPendingWithTmdbAndAwait(): Int {
         val provider = tmdbProvider ?: return 0
         if (provider.client.config.effectiveApiKey().isEmpty()) return 0
-        val job = synchronized(activeLock) {
-            val existing = pendingTmdbJob
-            if (existing != null && existing.isActive) {
-                existing
-            } else {
-                val created = scope.async(start = CoroutineStart.LAZY) {
-                    runPendingWithTmdb(provider)
-                }
-                pendingTmdbJob = created
-                created.invokeOnCompletion {
-                    synchronized(activeLock) {
-                        if (pendingTmdbJob === created) pendingTmdbJob = null
-                    }
-                }
-                created.start()
-                created
+        val sourceIds = withContext(ioDispatcher) {
+            database.libraryFiles().listDistinctPendingSources()
+        }
+        if (sourceIds.isEmpty()) return 0
+        val jobs = sourceIds.mapNotNull { srcId ->
+            getOrLaunchPendingForSource(srcId, provider)
+        }
+        var total = 0
+        for (job in jobs) {
+            total += try {
+                job.await()
+            } catch (ce: CancellationException) {
+                coroutineContext.ensureActive()
+                0
             }
         }
-        return try {
-            job.await()
-        } catch (ce: CancellationException) {
-            coroutineContext.ensureActive()
-            0
-        }
+        return total
     }
 
-    private suspend fun runPendingWithTmdb(provider: TmdbProvider): Int {
+    private fun getOrLaunchPendingForSource(
+        sourceId: String,
+        provider: TmdbProvider,
+    ): Deferred<Int>? = synchronized(activeLock) {
+        if (sourceId in removingSources) return@synchronized null
+        val existing = activePendingJobs[sourceId]
+        if (existing != null && existing.isActive) {
+            return@synchronized existing
+        }
+        val created = scope.async(start = CoroutineStart.LAZY) {
+            sourceMutex(sourceId).withLock {
+                coroutineContext.ensureActive()
+                runPendingForSource(sourceId, provider)
+            }
+        }
+        activePendingJobs[sourceId] = created
+        created.invokeOnCompletion {
+            synchronized(activeLock) {
+                if (activePendingJobs[sourceId] === created) {
+                    activePendingJobs.remove(sourceId)
+                }
+            }
+        }
+        created.start()
+        created
+    }
+
+    private suspend fun runPendingForSource(sourceId: String, provider: TmdbProvider): Int {
         val fileDao = database.libraryFiles()
         val titleDao = database.titles()
         val prefsDao = database.titlePrefs()
-        val pendingFiles = fileDao.listActiveByMatchState(MatchState.PENDING.name)
+        val pendingFiles = fileDao.listActivePendingBySource(sourceId)
         if (pendingFiles.isEmpty()) return 0
 
-        val session = TmdbSessionCache()
-        var updatedCount = 0
+        val gateTag = "pending:$sourceId"
+        val session = TmdbSessionCache(gateTag)
+        var committedCount = 0
 
         for (chunk in pendingFiles.chunked(BATCH_SIZE)) {
-            val writesBySource = LinkedHashMap<String, MutableList<PreparedFileWrite>>()
+            val writes = ArrayList<PreparedFileWrite>(chunk.size)
             for (row in chunk) {
-                awaitActiveGate("pending:${row.sourceId}")
+                awaitActiveGate(gateTag)
                 if (row.locked) continue
-                val prepared = resolvePendingRowWithTmdb(row, provider, session, titleDao) ?: continue
-                writesBySource.getOrPut(row.sourceId) { ArrayList() }.add(prepared)
-                updatedCount++
+                val prepared = resolvePendingRowWithTmdb(row, provider, session, titleDao, gateTag) ?: continue
+                writes += prepared
             }
-            for ((srcId, writes) in writesBySource) {
-                if (writes.isEmpty()) continue
-                awaitActiveGate("pending:$srcId")
-                val commitTime = clock()
-                commitFolderChunk(
-                    sourceId = srcId,
-                    pendingWrites = writes,
-                    restoredIds = emptyList(),
-                    now = commitTime,
-                    fileDao = fileDao,
-                    titleDao = titleDao,
-                    prefsDao = prefsDao,
-                )
-                prefetchPostersForWrites(writes, session, "pending:$srcId")
+            if (writes.isEmpty()) continue
+            awaitActiveGate(gateTag)
+            val commitTime = clock()
+            val committed = commitPendingBackfillChunk(
+                sourceId = sourceId,
+                pendingWrites = writes,
+                now = commitTime,
+                fileDao = fileDao,
+                titleDao = titleDao,
+                prefsDao = prefsDao,
+            )
+            committedCount += committed.size
+            if (committed.isNotEmpty()) {
+                prefetchPostersForWrites(committed, session, gateTag)
             }
         }
 
-        if (updatedCount > 0) {
+        if (committedCount > 0) {
             runCatching { onTrimMetaArtCache?.invoke() }
         }
-        return updatedCount
+        return committedCount
     }
 
     private suspend fun resolvePendingRowWithTmdb(
@@ -519,10 +577,12 @@ class LibraryScanner(
         provider: TmdbProvider,
         session: TmdbSessionCache,
         titleDao: TitleDao,
+        gateTag: String,
     ): PreparedFileWrite? {
         val guessKind = runCatching { GuessKind.valueOf(row.guessKind) }.getOrDefault(GuessKind.UNKNOWN)
         if (guessKind == GuessKind.OTHER) return null
-        val existingTitle = row.titleKey?.let { titleDao.get(it) }
+        val oldTitleKey = row.titleKey
+        val existingTitle = oldTitleKey?.let { titleDao.get(it) }
         val existingImdb = existingTitle?.imdbId?.takeIf { it.isNotBlank() }
         val existingTmdb = existingTitle?.tmdbId?.takeIf { it.isNotBlank() }
         val isEpisode = guessKind == GuessKind.EPISODE
@@ -538,6 +598,7 @@ class LibraryScanner(
             finalState = MatchState.MATCHED
             confidence = MatchScorer.CONFIDENCE_EXACT_ID
         } else if (existingImdb != null) {
+            awaitActiveGate(gateTag)
             when (val found = session.findByImdb(provider, existingImdb, targetKind)) {
                 is TmdbLookupOutcome.Found -> {
                     resolvedTmdbId = found.value.second
@@ -560,6 +621,7 @@ class LibraryScanner(
             } else {
                 MatchScorer.THRESHOLD_MATCH
             }
+            awaitActiveGate(gateTag)
             when (val match = session.matchWork(provider, MatchQuery(queryTitle, queryAlt, queryYear), targetKind, minThreshold)) {
                 is TmdbLookupOutcome.Found -> {
                     resolvedTmdbId = match.value.tmdbId
@@ -581,50 +643,118 @@ class LibraryScanner(
                 matchState = finalState.name,
                 confidence = confidence,
             )
-            return PreparedFileWrite(file = updated, previousTitleKey = row.titleKey, title = null)
+            return PreparedFileWrite(file = updated, previousTitleKey = oldTitleKey, title = null)
         }
 
         val newTitleKey = if (isEpisode) TitleKeys.tmdbTv(resolvedTmdbId) else TitleKeys.tmdbMovie(resolvedTmdbId)
+        awaitActiveGate(gateTag)
         val detail = (session.getDetail(provider, targetKind, resolvedTmdbId) as? TmdbLookupOutcome.Found)?.value
             ?: return null
+
         val preserveNfo = existingTitle != null && existingTitle.provider == NfoProvider.PROVIDER_NFO
-        val sidecarPoster = existingTitle?.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
-        val sidecarBackdrop = existingTitle?.backdropUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
-        val titleEntity = TitleEntity(
+        val titleEntity = buildBackfilledTitleEntity(
             titleKey = newTitleKey,
-            kind = detail.kind.name,
-            tmdbId = detail.id,
-            imdbId = existingTitle?.imdbId ?: detail.imdbId,
-            title = if (preserveNfo && existingTitle.title.isNotBlank()) existingTitle.title else detail.title.ifBlank { row.parsedTitle },
-            originalTitle = if (preserveNfo) existingTitle.originalTitle ?: detail.originalTitle else detail.originalTitle,
-            year = if (preserveNfo) existingTitle.year ?: detail.year else detail.year ?: row.parsedYear,
-            overview = if (preserveNfo && !existingTitle.overview.isNullOrBlank()) existingTitle.overview else detail.overview,
-            rating = if (preserveNfo && existingTitle.rating != null) existingTitle.rating else detail.rating,
-            voteCount = if (preserveNfo && existingTitle.voteCount != null) existingTitle.voteCount else detail.voteCount,
-            runtimeMin = if (preserveNfo && existingTitle.runtimeMin != null) existingTitle.runtimeMin else detail.runtimeMin,
-            genres = if (preserveNfo && existingTitle.genres != "[]") existingTitle.genres else NfoProvider.encodeGenresJson(detail.genres),
-            posterUrl = sidecarPoster ?: detail.posterPath,
-            backdropUrl = sidecarBackdrop ?: detail.backdropPath,
-            status = detail.status,
-            seasonCount = detail.seasonCount,
-            language = detail.language,
-            provider = if (preserveNfo) NfoProvider.PROVIDER_NFO else TmdbProvider.PROVIDER_TMDB,
-            fetchedAt = now,
-            addedAt = existingTitle?.addedAt ?: row.firstSeenAt,
-            lastAddedAt = existingTitle?.lastAddedAt ?: row.firstSeenAt,
+            detail = detail,
+            existing = existingTitle,
+            fallbackTitle = row.parsedTitle,
+            fallbackYear = row.parsedYear,
+            fallbackAddedAt = row.firstSeenAt,
+            nowMs = now,
         )
-        val people = detail.people.takeIf { it.isNotEmpty() }?.let {
-            newTitleKey to TmdbProvider.buildPeopleEntities(newTitleKey, detail, nfo = null)
-        }
-        val seasons = if (isEpisode) TmdbProvider.buildSeasonEntities(newTitleKey, detail) else emptyList()
-        val episodes = if (isEpisode && row.season != null) {
-            val sDetail = (session.getSeason(provider, resolvedTmdbId, row.season) as? TmdbLookupOutcome.Found)?.value
-            sDetail?.episodes?.mapNotNull { ep ->
-                TmdbProvider.buildEpisodeEntity(newTitleKey, ep.season, ep.episode, ep, epNfo = null, sidecarStillUrl = null)
-            }.orEmpty()
+
+        // Preserve NFO people if present under the previous/current titleKey; otherwise backfill from TMDB.
+        val existingNfoPeople = if (preserveNfo) {
+            titleDao.listPeople(existingTitle.titleKey)
         } else {
             emptyList()
         }
+        val people = when {
+            existingNfoPeople.isNotEmpty() ->
+                newTitleKey to existingNfoPeople.map { it.copy(titleKey = newTitleKey) }
+            detail.people.isNotEmpty() ->
+                newTitleKey to TmdbProvider.buildPeopleEntities(newTitleKey, detail, nfo = null)
+            else -> null
+        }
+
+        // Preserve local/WebDAV sidecar season posters from both oldTitleKey and newTitleKey.
+        val seasons = if (isEpisode) {
+            val existingSeasons = ArrayList<TitleSeasonEntity>()
+            if (oldTitleKey != null) existingSeasons += titleDao.listSeasons(oldTitleKey)
+            if (newTitleKey != oldTitleKey) existingSeasons += titleDao.listSeasons(newTitleKey)
+            val sidecarSeasonPosters = LinkedHashMap<Int, String>()
+            for (s in existingSeasons) {
+                val url = s.posterUrl
+                if (SidecarArtLocator.isSidecarUrl(url)) {
+                    sidecarSeasonPosters.putIfAbsent(s.season, url!!)
+                }
+            }
+            val built = TmdbProvider.buildSeasonEntities(newTitleKey, detail, sidecarSeasonPosters).toMutableList()
+            val builtSeasonNums = built.mapTo(HashSet()) { it.season }
+            for ((sn, posterUrl) in sidecarSeasonPosters) {
+                if (sn !in builtSeasonNums) {
+                    built += TitleSeasonEntity(titleKey = newTitleKey, season = sn, posterUrl = posterUrl)
+                }
+            }
+            built
+        } else {
+            emptyList()
+        }
+
+        // Preserve per-episode NFO fields & sidecar stills from oldTitleKey / newTitleKey.
+        val episodes = if (isEpisode && row.season != null) {
+            awaitActiveGate(gateTag)
+            val sDetail = (session.getSeason(provider, resolvedTmdbId, row.season) as? TmdbLookupOutcome.Found)?.value
+            val existingEps = LinkedHashMap<Pair<Int, Int>, TitleEpisodeEntity>()
+            if (oldTitleKey != null) {
+                for (e in titleDao.listEpisodes(oldTitleKey)) {
+                    existingEps[e.season to e.episode] = e
+                }
+            }
+            if (newTitleKey != oldTitleKey) {
+                for (e in titleDao.listEpisodes(newTitleKey)) {
+                    existingEps.putIfAbsent(e.season to e.episode, e)
+                }
+            }
+            val builtEps = ArrayList<TitleEpisodeEntity>()
+            val seenEpKeys = HashSet<Pair<Int, Int>>()
+            if (sDetail != null) {
+                for (ep in sDetail.episodes) {
+                    val key = ep.season to ep.episode
+                    seenEpKeys += key
+                    val prev = existingEps[key]
+                    val prevSidecarStill = prev?.stillUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+                    val merged = TmdbProvider.buildEpisodeEntity(
+                        titleKey = newTitleKey,
+                        season = ep.season,
+                        episode = ep.episode,
+                        tmdbEpisode = ep,
+                        epNfo = null,
+                        sidecarStillUrl = prevSidecarStill,
+                    )
+                    if (merged != null && prev != null) {
+                        builtEps += merged.copy(
+                            name = prev.name?.takeIf { it.isNotBlank() } ?: merged.name,
+                            overview = prev.overview?.takeIf { it.isNotBlank() } ?: merged.overview,
+                            stillUrl = prevSidecarStill ?: merged.stillUrl ?: prev.stillUrl,
+                            airDate = prev.airDate?.takeIf { it.isNotBlank() } ?: merged.airDate,
+                            runtimeMin = prev.runtimeMin ?: merged.runtimeMin,
+                        )
+                    } else if (merged != null) {
+                        builtEps += merged
+                    }
+                }
+            }
+            // Carry over any sidecar/NFO episode under oldTitleKey for this season that TMDB did not list.
+            for ((key, prev) in existingEps) {
+                if (key.first == row.season && key !in seenEpKeys) {
+                    builtEps += prev.copy(titleKey = newTitleKey)
+                }
+            }
+            builtEps
+        } else {
+            emptyList()
+        }
+
         val updatedFile = row.copy(
             titleKey = newTitleKey,
             matchState = MatchState.MATCHED.name,
@@ -633,12 +763,98 @@ class LibraryScanner(
         )
         return PreparedFileWrite(
             file = updatedFile,
-            previousTitleKey = row.titleKey,
+            previousTitleKey = oldTitleKey,
             title = titleEntity,
             seasons = seasons,
             episodes = episodes,
             people = people,
         )
+    }
+
+    private fun buildBackfilledTitleEntity(
+        titleKey: String,
+        detail: TmdbWorkDetail,
+        existing: TitleEntity?,
+        fallbackTitle: String,
+        fallbackYear: Int?,
+        fallbackAddedAt: Long,
+        nowMs: Long,
+    ): TitleEntity {
+        val preserveNfo = existing != null && existing.provider == NfoProvider.PROVIDER_NFO
+        val sidecarPoster = existing?.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+        val sidecarBackdrop = existing?.backdropUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+        return TitleEntity(
+            titleKey = titleKey,
+            kind = detail.kind.name,
+            tmdbId = detail.id,
+            imdbId = existing?.imdbId ?: detail.imdbId,
+            title = if (preserveNfo && existing.title.isNotBlank()) existing.title else detail.title.ifBlank { existing?.title?.ifBlank { fallbackTitle } ?: fallbackTitle },
+            originalTitle = if (preserveNfo) existing.originalTitle ?: detail.originalTitle else detail.originalTitle ?: existing?.originalTitle,
+            year = if (preserveNfo) existing.year ?: detail.year else detail.year ?: existing?.year ?: fallbackYear,
+            overview = if (preserveNfo && !existing.overview.isNullOrBlank()) existing.overview else detail.overview ?: existing?.overview,
+            rating = if (preserveNfo && existing.rating != null) existing.rating else detail.rating ?: existing?.rating,
+            voteCount = if (preserveNfo && existing.voteCount != null) existing.voteCount else detail.voteCount ?: existing?.voteCount,
+            runtimeMin = if (preserveNfo && existing.runtimeMin != null) existing.runtimeMin else detail.runtimeMin ?: existing?.runtimeMin,
+            genres = when {
+                preserveNfo && existing.genres != "[]" -> existing.genres
+                detail.genres.isNotEmpty() -> NfoProvider.encodeGenresJson(detail.genres)
+                else -> existing?.genres ?: "[]"
+            },
+            posterUrl = sidecarPoster ?: detail.posterPath ?: existing?.posterUrl,
+            backdropUrl = sidecarBackdrop ?: detail.backdropPath ?: existing?.backdropUrl,
+            status = detail.status ?: existing?.status,
+            seasonCount = detail.seasonCount ?: existing?.seasonCount,
+            language = detail.language,
+            provider = if (preserveNfo) NfoProvider.PROVIDER_NFO else TmdbProvider.PROVIDER_TMDB,
+            fetchedAt = nowMs,
+            addedAt = existing?.addedAt ?: fallbackAddedAt,
+            lastAddedAt = existing?.lastAddedAt ?: fallbackAddedAt,
+        )
+    }
+
+    /**
+     * Transactional guarded commit for background PENDING backfill: re-reads every target row
+     * inside the transaction and ONLY commits rows that still exist, are not missing, are still
+     * unlocked, and are still `PENDING`.
+     */
+    private suspend fun commitPendingBackfillChunk(
+        sourceId: String,
+        pendingWrites: List<PreparedFileWrite>,
+        now: Long,
+        fileDao: LibraryFileDao,
+        titleDao: TitleDao,
+        prefsDao: TitlePrefsDao,
+    ): List<PreparedFileWrite> {
+        if (pendingWrites.isEmpty()) return emptyList()
+        val committed = ArrayList<PreparedFileWrite>(pendingWrites.size)
+        database.withTransaction {
+            val validWrites = ArrayList<PreparedFileWrite>(pendingWrites.size)
+            for (w in pendingWrites) {
+                val latest = fileDao.get(w.file.sourceId, w.file.itemId) ?: continue
+                if (latest.missingSince != null || latest.locked || latest.matchState != MatchState.PENDING.name) {
+                    continue
+                }
+                val mergedFile = latest.copy(
+                    titleKey = w.file.titleKey,
+                    matchState = w.file.matchState,
+                    matchSource = w.file.matchSource,
+                    confidence = w.file.confidence,
+                )
+                validWrites += w.copy(file = mergedFile, previousTitleKey = latest.titleKey)
+            }
+            if (validWrites.isEmpty()) return@withTransaction
+            writePreparedBatchInTransaction(
+                sourceId = sourceId,
+                pendingWrites = validWrites,
+                restoredIds = emptyList(),
+                now = now,
+                fileDao = fileDao,
+                titleDao = titleDao,
+                prefsDao = prefsDao,
+            )
+            committed += validWrites
+        }
+        return committed
     }
 
     private suspend fun prefetchPostersForWrites(
@@ -658,21 +874,32 @@ class LibraryScanner(
     }
 
     /**
-     * Cancels and joins any active scan for [sourceId], then removes its `library_files`,
-     * `library_folders`, `library_sources`, and `src:<sourceId>:*` `home_rows`.
+     * Cancels and joins any active scan AND PENDING backfill for [sourceId], then removes its
+     * `library_files`, `library_folders`, `library_sources`, and `src:<sourceId>:*` `home_rows`.
      * Leaves `titles` (for 90-day cache purge), `watch_progress`, and `title_prefs` intact.
      */
     suspend fun removeSource(sourceId: String) {
-        cancelSourceAndJoin(sourceId)
-        withContext(ioDispatcher) {
-            database.withTransaction {
-                database.libraryFiles().deleteBySource(sourceId)
-                database.libraryFolders().deleteBySource(sourceId)
-                database.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sourceId))
-                database.librarySources().delete(sourceId)
+        synchronized(activeLock) {
+            removingSources += sourceId
+        }
+        try {
+            cancelSourceAndJoin(sourceId)
+            withContext(ioDispatcher) {
+                sourceMutex(sourceId).withLock {
+                    database.withTransaction {
+                        database.libraryFiles().deleteBySource(sourceId)
+                        database.libraryFolders().deleteBySource(sourceId)
+                        database.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sourceId))
+                        database.librarySources().delete(sourceId)
+                    }
+                    lastCooldownAtMemory.remove(sourceId)
+                    _progress.update { it - sourceId }
+                }
             }
-            lastCooldownAtMemory.remove(sourceId)
-            _progress.update { it - sourceId }
+        } finally {
+            synchronized(activeLock) {
+                removingSources -= sourceId
+            }
         }
     }
 
@@ -780,7 +1007,7 @@ class LibraryScanner(
             val folderSidecarCache = HashMap<String, List<SidecarEntry>>()
             val tvShowNfoCache = HashMap<String, CachedNfo>()
             val pendingSeasonChildren = HashMap<String, Int>()
-            val tmdbSession = TmdbSessionCache()
+            val tmdbSession = TmdbSessionCache(sourceId)
             val useSidecars = prefs.isSidecarEnabled()
 
             fun releaseParentSeasonCacheIfDone(seasonFolder: DiscoveredFolder) {
@@ -1311,34 +1538,14 @@ class LibraryScanner(
         awaitActiveGate(sourceId)
         val detail = (session.getDetail(provider, kind, tmdbId) as? TmdbLookupOutcome.Found)?.value ?: return
         val preserveNfo = existing.provider == NfoProvider.PROVIDER_NFO
-        val sidecarPoster = existing.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
-        val sidecarBackdrop = existing.backdropUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
-        val refreshedTitle = TitleEntity(
+        val refreshedTitle = buildBackfilledTitleEntity(
             titleKey = titleKey,
-            kind = detail.kind.name,
-            tmdbId = detail.id,
-            imdbId = existing.imdbId ?: detail.imdbId,
-            title = if (preserveNfo && existing.title.isNotBlank()) existing.title else detail.title.ifBlank { existing.title },
-            originalTitle = if (preserveNfo) existing.originalTitle ?: detail.originalTitle else detail.originalTitle ?: existing.originalTitle,
-            year = if (preserveNfo) existing.year ?: detail.year else detail.year ?: existing.year,
-            overview = if (preserveNfo && !existing.overview.isNullOrBlank()) existing.overview else detail.overview ?: existing.overview,
-            rating = if (preserveNfo && existing.rating != null) existing.rating else detail.rating ?: existing.rating,
-            voteCount = if (preserveNfo && existing.voteCount != null) existing.voteCount else detail.voteCount ?: existing.voteCount,
-            runtimeMin = if (preserveNfo && existing.runtimeMin != null) existing.runtimeMin else detail.runtimeMin ?: existing.runtimeMin,
-            genres = when {
-                preserveNfo && existing.genres != "[]" -> existing.genres
-                detail.genres.isNotEmpty() -> NfoProvider.encodeGenresJson(detail.genres)
-                else -> existing.genres
-            },
-            posterUrl = sidecarPoster ?: detail.posterPath ?: existing.posterUrl,
-            backdropUrl = sidecarBackdrop ?: detail.backdropPath ?: existing.backdropUrl,
-            status = detail.status ?: existing.status,
-            seasonCount = detail.seasonCount ?: existing.seasonCount,
-            language = detail.language,
-            provider = existing.provider,
-            fetchedAt = now,
-            addedAt = existing.addedAt,
-            lastAddedAt = existing.lastAddedAt,
+            detail = detail,
+            existing = existing,
+            fallbackTitle = existing.title,
+            fallbackYear = existing.year,
+            fallbackAddedAt = existing.addedAt,
+            nowMs = now,
         )
 
         val updatedSeasons = if (kind == TitleKind.SERIES) {
@@ -2225,84 +2432,104 @@ class LibraryScanner(
         prefsDao: TitlePrefsDao,
     ) {
         database.withTransaction {
-            for (itemId in restoredIds) {
-                fileDao.clearMissing(sourceId, itemId, now)
+            writePreparedBatchInTransaction(
+                sourceId = sourceId,
+                pendingWrites = pendingWrites,
+                restoredIds = restoredIds,
+                now = now,
+                fileDao = fileDao,
+                titleDao = titleDao,
+                prefsDao = prefsDao,
+            )
+        }
+    }
+
+    private suspend fun writePreparedBatchInTransaction(
+        sourceId: String,
+        pendingWrites: List<PreparedFileWrite>,
+        restoredIds: List<String>,
+        now: Long,
+        fileDao: LibraryFileDao,
+        titleDao: TitleDao,
+        prefsDao: TitlePrefsDao,
+    ) {
+        for (itemId in restoredIds) {
+            fileDao.clearMissing(sourceId, itemId, now)
+        }
+        if (pendingWrites.isEmpty()) return
+
+        // Merge titles in-memory within the batch against existing DB rows so multiple files
+        // for the same work preserve min(addedAt), max(lastAddedAt), and non-null fields.
+        val mergedTitles = LinkedHashMap<String, TitleEntity>()
+        val mergedSeasons = LinkedHashMap<Pair<String, Int>, TitleSeasonEntity>()
+        val mergedEpisodes = LinkedHashMap<Triple<String, Int, Int>, TitleEpisodeEntity>()
+        val peopleByTitle = LinkedHashMap<String, List<TitlePersonEntity>>()
+
+        for (w in pendingWrites) {
+            val incomingTitle = w.title
+            if (incomingTitle != null) {
+                val prev = mergedTitles[incomingTitle.titleKey] ?: titleDao.get(incomingTitle.titleKey)
+                mergedTitles[incomingTitle.titleKey] = mergeTitleEntities(prev, incomingTitle)
             }
-            if (pendingWrites.isEmpty()) return@withTransaction
-
-            // Merge titles in-memory within the batch against existing DB rows so multiple files
-            // for the same work preserve min(addedAt), max(lastAddedAt), and non-null fields.
-            val mergedTitles = LinkedHashMap<String, TitleEntity>()
-            val mergedSeasons = LinkedHashMap<Pair<String, Int>, TitleSeasonEntity>()
-            val mergedEpisodes = LinkedHashMap<Triple<String, Int, Int>, TitleEpisodeEntity>()
-            val peopleByTitle = LinkedHashMap<String, List<TitlePersonEntity>>()
-
-            for (w in pendingWrites) {
-                val incomingTitle = w.title
-                if (incomingTitle != null) {
-                    val prev = mergedTitles[incomingTitle.titleKey] ?: titleDao.get(incomingTitle.titleKey)
-                    mergedTitles[incomingTitle.titleKey] = mergeTitleEntities(prev, incomingTitle)
-                }
-                for (incomingSeason in w.seasons) {
-                    val key = incomingSeason.titleKey to incomingSeason.season
-                    val prev = mergedSeasons[key]
-                    mergedSeasons[key] = if (prev == null) {
-                        incomingSeason
-                    } else {
-                        val mergedPoster = when {
-                            SidecarArtLocator.isSidecarUrl(incomingSeason.posterUrl) -> incomingSeason.posterUrl
-                            SidecarArtLocator.isSidecarUrl(prev.posterUrl) -> prev.posterUrl
-                            else -> incomingSeason.posterUrl ?: prev.posterUrl
-                        }
-                        prev.copy(
-                            name = incomingSeason.name ?: prev.name,
-                            posterUrl = mergedPoster,
-                            episodeCount = incomingSeason.episodeCount ?: prev.episodeCount,
-                        )
+            for (incomingSeason in w.seasons) {
+                val key = incomingSeason.titleKey to incomingSeason.season
+                val prev = mergedSeasons[key]
+                mergedSeasons[key] = if (prev == null) {
+                    incomingSeason
+                } else {
+                    val mergedPoster = when {
+                        SidecarArtLocator.isSidecarUrl(incomingSeason.posterUrl) -> incomingSeason.posterUrl
+                        SidecarArtLocator.isSidecarUrl(prev.posterUrl) -> prev.posterUrl
+                        else -> incomingSeason.posterUrl ?: prev.posterUrl
                     }
+                    prev.copy(
+                        name = incomingSeason.name ?: prev.name,
+                        posterUrl = mergedPoster,
+                        episodeCount = incomingSeason.episodeCount ?: prev.episodeCount,
+                    )
                 }
-                for (incomingEp in w.episodes) {
-                    val key = Triple(incomingEp.titleKey, incomingEp.season, incomingEp.episode)
-                    val prev = mergedEpisodes[key]
-                    mergedEpisodes[key] = if (prev == null) {
-                        incomingEp
-                    } else {
-                        val mergedStill = when {
-                            SidecarArtLocator.isSidecarUrl(incomingEp.stillUrl) -> incomingEp.stillUrl
-                            SidecarArtLocator.isSidecarUrl(prev.stillUrl) -> prev.stillUrl
-                            else -> incomingEp.stillUrl ?: prev.stillUrl
-                        }
-                        prev.copy(
-                            name = incomingEp.name ?: prev.name,
-                            overview = incomingEp.overview ?: prev.overview,
-                            stillUrl = mergedStill,
-                            airDate = incomingEp.airDate ?: prev.airDate,
-                            runtimeMin = incomingEp.runtimeMin ?: prev.runtimeMin,
-                        )
+            }
+            for (incomingEp in w.episodes) {
+                val key = Triple(incomingEp.titleKey, incomingEp.season, incomingEp.episode)
+                val prev = mergedEpisodes[key]
+                mergedEpisodes[key] = if (prev == null) {
+                    incomingEp
+                } else {
+                    val mergedStill = when {
+                        SidecarArtLocator.isSidecarUrl(incomingEp.stillUrl) -> incomingEp.stillUrl
+                        SidecarArtLocator.isSidecarUrl(prev.stillUrl) -> prev.stillUrl
+                        else -> incomingEp.stillUrl ?: prev.stillUrl
                     }
+                    prev.copy(
+                        name = incomingEp.name ?: prev.name,
+                        overview = incomingEp.overview ?: prev.overview,
+                        stillUrl = mergedStill,
+                        airDate = incomingEp.airDate ?: prev.airDate,
+                        runtimeMin = incomingEp.runtimeMin ?: prev.runtimeMin,
+                    )
                 }
-                w.people?.let { (tk, list) -> peopleByTitle[tk] = list }
+            }
+            w.people?.let { (tk, list) -> peopleByTitle[tk] = list }
 
-                val oldKey = w.previousTitleKey
-                val newKey = w.file.titleKey
-                if (oldKey != null && newKey != null && oldKey != newKey) {
-                    prefsDao.mergeOnTitleKeyChange(oldKey, newKey)
-                }
+            val oldKey = w.previousTitleKey
+            val newKey = w.file.titleKey
+            if (oldKey != null && newKey != null && oldKey != newKey) {
+                prefsDao.mergeOnTitleKeyChange(oldKey, newKey)
             }
+        }
 
-            fileDao.upsertAll(pendingWrites.map { it.file })
-            if (mergedTitles.isNotEmpty()) {
-                titleDao.upsertAll(mergedTitles.values.toList())
-            }
-            if (mergedSeasons.isNotEmpty()) {
-                titleDao.upsertSeasons(mergedSeasons.values.toList())
-            }
-            if (mergedEpisodes.isNotEmpty()) {
-                titleDao.upsertEpisodes(mergedEpisodes.values.toList())
-            }
-            for ((tk, list) in peopleByTitle) {
-                titleDao.replacePeople(tk, list)
-            }
+        fileDao.upsertAll(pendingWrites.map { it.file })
+        if (mergedTitles.isNotEmpty()) {
+            titleDao.upsertAll(mergedTitles.values.toList())
+        }
+        if (mergedSeasons.isNotEmpty()) {
+            titleDao.upsertSeasons(mergedSeasons.values.toList())
+        }
+        if (mergedEpisodes.isNotEmpty()) {
+            titleDao.upsertEpisodes(mergedEpisodes.values.toList())
+        }
+        for ((tk, list) in peopleByTitle) {
+            titleDao.replacePeople(tk, list)
         }
     }
 

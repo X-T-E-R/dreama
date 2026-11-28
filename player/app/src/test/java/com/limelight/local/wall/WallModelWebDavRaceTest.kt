@@ -15,12 +15,14 @@ import com.limelight.local.media.WebDavSource
 import com.limelight.local.stream.PhoneInputCopy
 import com.limelight.local.stream.PhoneInputServer
 import com.limelight.local.stream.PhoneSubmitResult
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -193,6 +195,17 @@ class WallModelWebDavRaceTest {
             assertTrue("Expected masked tail 9988 in done page", postSecretBody.contains("••••9988"))
             assertFalse("Raw secret must never be echoed in done HTML", postSecretBody.contains(fakeSecret))
 
+            // POST short secret (<= 8 chars) must NOT expose tail4, only doneSecretSaved copy
+            val shortSecret = "12345678"
+            val (postShortStatus, postShortBody) = httpPost(
+                "${server.shortUrl}${PhoneInputServer.PATH_SUBMIT_QR}",
+                "token=${URLEncoder.encode(server.token, "UTF-8")}&value=${URLEncoder.encode(shortSecret, "UTF-8")}",
+            )
+            assertEquals(200, postShortStatus)
+            assertTrue("Short secret (<=8) must render doneSecretSaved", postShortBody.contains("Saved securely"))
+            assertFalse("Short secret must not expose last 4 digits", postShortBody.contains("5678"))
+            assertFalse("Raw short secret must never be echoed", postShortBody.contains(shortSecret))
+
             // POST blank value must be accepted and display doneCleared copy
             val (postEmptyStatus, postEmptyBody) = httpPost(
                 "${server.shortUrl}${PhoneInputServer.PATH_SUBMIT_QR}",
@@ -201,14 +214,48 @@ class WallModelWebDavRaceTest {
             assertEquals(200, postEmptyStatus)
             assertTrue(postEmptyBody.contains("Cleared to built-in"))
 
-            assertEquals(listOf(fakeSecret, ""), received)
+            assertEquals(listOf(fakeSecret, shortSecret, ""), received)
             for (line in capturedLogs) {
                 assertFalse("Raw secret leaked in LimeLog: $line", line.contains(fakeSecret))
+                assertFalse("Raw short secret leaked in LimeLog: $line", line.contains(shortSecret))
             }
         } finally {
             server.close()
             logger.removeHandler(handler)
         }
+    }
+
+    @Test
+    fun runTmdbProbeAction_resetsProbingFlagOnCancellationAndError() = runBlocking {
+        var probing = false
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+
+        // 1) Cancellation mid-probe must reset probing back to false via try/finally
+        val job = launch(Dispatchers.Default) {
+            runTmdbProbeAction({ probing = it }) {
+                started.complete(Unit)
+                gate.await()
+            }
+        }
+        started.await()
+        assertTrue("Probing flag must be true while probe is running", probing)
+        job.cancel()
+        job.join()
+        assertFalse("Probing flag must reset to false after cancellation", probing)
+
+        // 2) Exception mid-probe must also reset probing back to false
+        var threw = false
+        try {
+            runTmdbProbeAction({ probing = it }) {
+                assertTrue(probing)
+                error("boom")
+            }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertFalse("Probing flag must reset to false after exception", probing)
     }
 
     private fun httpGet(url: String): Pair<Int, String> {

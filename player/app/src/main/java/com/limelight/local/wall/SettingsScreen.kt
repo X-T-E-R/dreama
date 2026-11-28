@@ -6,6 +6,7 @@ import android.os.Environment
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -45,10 +45,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -101,6 +102,7 @@ import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
 import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.preferences.PreferenceConfiguration
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -165,6 +167,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     var tmdbLang by remember { mutableStateOf(TmdbLanguage.defaultForLocale()) }
     var customApiBase by remember { mutableStateOf<String?>(null) }
     var customImageBase by remember { mutableStateOf<String?>(null) }
+    var hasUserApiKey by remember { mutableStateOf(false) }
     var userKeyTail4 by remember { mutableStateOf<String?>(null) }
     var builtInKeyPresent by remember { mutableStateOf(BuildConfig.TMDB_API_KEY.isNotBlank()) }
     var retryingTmdb by remember { mutableStateOf(false) }
@@ -200,6 +203,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             val lang = cfg.getLanguage()
             val apiBase = cfg.getCustomApiBaseUrl()
             val imgBase = cfg.getCustomImageBaseUrl()
+            val hasUserKey = cfg.hasUserApiKey()
             val tail4 = cfg.userApiKeyTail4()
             val hasBuiltIn = cfg.builtInKeyPresent()
             withContext(Dispatchers.Main.immediate) {
@@ -207,6 +211,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 tmdbLang = lang
                 customApiBase = apiBase
                 customImageBase = imgBase
+                hasUserApiKey = hasUserKey
                 userKeyTail4 = tail4
                 builtInKeyPresent = hasBuiltIn
             }
@@ -221,9 +226,9 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_TMDB) {
             val client = tmdbClient
             if (client != null && client.status.value is TmdbStatus.Idle) {
-                retryingTmdb = true
-                client.ensureReady(forceProbe = false)
-                retryingTmdb = false
+                runTmdbProbeAction({ retryingTmdb = it }) {
+                    client.ensureReady(forceProbe = false)
+                }
             }
             while (true) {
                 tmdbClockMs = System.currentTimeMillis()
@@ -362,12 +367,12 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     text = stringResource(R.string.action_retry),
                                     onClick = {
                                         if (retryingTmdb) return@WallButton
-                                        retryingTmdb = true
-                                        coroutineScope.launch {
-                                            val client = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
-                                            client.retryNow()
-                                            tmdbClockMs = System.currentTimeMillis()
-                                            retryingTmdb = false
+                                        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                            runTmdbProbeAction({ retryingTmdb = it }) {
+                                                val client = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
+                                                client.retryNow()
+                                                tmdbClockMs = System.currentTimeMillis()
+                                            }
                                         }
                                     },
                                     small = true,
@@ -401,10 +406,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             val tail = userKeyTail4
                             val keyValue = when {
                                 tail != null -> stringResource(R.string.settings_tmdb_key_filled_tail, tail)
+                                hasUserApiKey -> stringResource(R.string.settings_tmdb_key_filled_masked)
                                 builtInKeyPresent -> stringResource(R.string.settings_tmdb_key_builtin)
                                 else -> stringResource(R.string.settings_tmdb_key_unset)
                             }
-                            val keySub = if (builtInKeyPresent || tail != null) {
+                            val keySub = if (builtInKeyPresent || hasUserApiKey) {
                                 stringResource(R.string.settings_tmdb_key_sub)
                             } else {
                                 stringResource(R.string.settings_tmdb_key_sub_no_builtin)
@@ -418,12 +424,30 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                         item("tmdb-attribution") {
-                            Text(
-                                text = stringResource(R.string.settings_tmdb_attribution_footer),
-                                style = WallType.Caption,
-                                color = Wall.Text2,
-                                modifier = Modifier.padding(top = 24.dp, start = 8.dp, end = 8.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 24.dp, start = 8.dp, end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                TmdbOfficialLogoMark(logoHeightDp = 14)
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.settings_tmdb_attribution_footer),
+                                        style = WallType.Caption,
+                                        color = Wall.Text2,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.settings_about_tmdb_sheet_notice_en),
+                                        style = WallType.Caption.copy(fontSize = 16.sp),
+                                        color = Wall.Text3,
+                                    )
+                                }
+                            }
                         }
                     } else {
                         item("meta-sidecar") {
@@ -1938,7 +1962,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 PhoneInputServer.Mode.TMDB_IMAGE_BASE ->
                     if (customImageBase != null) stringResource(R.string.phone_input_tmdb_clear_auto) else null
                 PhoneInputServer.Mode.TMDB_API_KEY ->
-                    if (userKeyTail4 != null) stringResource(R.string.phone_input_tmdb_clear_key) else null
+                    if (hasUserApiKey) stringResource(R.string.phone_input_tmdb_clear_key) else null
                 else -> null
             }
             PhoneInputSheet(
@@ -2042,6 +2066,18 @@ private fun SettingRowValueChevron(value: String) {
     ) {
         Text(value, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
         Icon(WallIcons.ChevR, null, Modifier.size(26.dp), tint = Wall.Text2)
+    }
+}
+
+internal suspend fun runTmdbProbeAction(
+    setProbing: (Boolean) -> Unit,
+    action: suspend () -> Unit,
+) {
+    setProbing(true)
+    try {
+        action()
+    } finally {
+        setProbing(false)
     }
 }
 
@@ -2206,7 +2242,7 @@ private fun TmdbAttributionSheet(onDismiss: () -> Unit) {
                 )
                 WallButton(stringResource(R.string.action_close), onDismiss, kind = ButtonKind.Plain, small = true)
             }
-            // TMDB brand guidelines require TMDB logo to be smaller than the app's own logo/wordmark.
+            // TMDB brand guidelines require official logo smaller than the app's own logo/wordmark.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2216,7 +2252,7 @@ private fun TmdbAttributionSheet(onDismiss: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                TmdbShortLogoMark()
+                TmdbOfficialLogoMark(logoHeightDp = 18)
                 Text(
                     stringResource(R.string.settings_about_tmdb_sheet_desc),
                     style = WallType.Body,
@@ -2239,37 +2275,24 @@ private fun TmdbAttributionSheet(onDismiss: () -> Unit) {
 }
 
 /**
- * Compact TMDB short logo mark rendered in TMDB's official brand palette (`#90CEA1` -> `#01B4E4`),
- * intentionally sized smaller than the Dreama app wordmark per TMDB API Terms of Use.
+ * Official TMDB `blue_short` logo (`res/drawable/ic_tmdb_logo_short.xml`) placed on TMDB's
+ * recommended dark-blue backdrop (`#0D253F`) and sized smaller than Dreama's own brand mark
+ * per https://www.themoviedb.org/about/logos-attribution.
  */
 @Composable
-private fun TmdbShortLogoMark() {
-    val tmdbBrush = remember {
-        Brush.horizontalGradient(listOf(Color(0xFF90CEA1), Color(0xFF01B4E4)))
-    }
-    Row(
+private fun TmdbOfficialLogoMark(logoHeightDp: Int = 18) {
+    Box(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0xFF0D253F))
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = "TMDB",
-            style = WallType.Label.copy(
-                fontSize = 20.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 1.5.sp,
-            ),
-            color = Color(0xFF90CEA1),
-        )
-        Box(
-            Modifier
-                .width(34.dp)
-                .height(12.dp)
-                .clip(CircleShape)
-                .background(tmdbBrush),
+        Image(
+            painter = painterResource(R.drawable.ic_tmdb_logo_short),
+            contentDescription = "TMDB",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.height(logoHeightDp.dp),
         )
     }
 }

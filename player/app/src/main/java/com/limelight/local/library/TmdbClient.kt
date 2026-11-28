@@ -271,8 +271,15 @@ class TmdbClient(
     /**
      * Resolves an active TMDB API base URL using the 24h cache or a `/3/configuration` probe.
      * Returns `null` when key is missing, rejected (401), or all bases are unreachable/backing off.
+     *
+     * When [forceProbe] is `true` and [resetBackoff] is `false` (e.g. IO failover inside [getJson]),
+     * a failed probe continues escalating [apiBackoff] instead of resetting back to 1 minute; only
+     * a successful probe or an explicit user/network reset ([resetBackoff] = `true`) clears backoff.
      */
-    suspend fun ensureReady(forceProbe: Boolean = false): String? = withContext(ioDispatcher) {
+    suspend fun ensureReady(
+        forceProbe: Boolean = false,
+        resetBackoff: Boolean = false,
+    ): String? = withContext(ioDispatcher) {
         everRequested = true
         val key = config.effectiveApiKey()
         if (key.isEmpty()) {
@@ -319,8 +326,10 @@ class TmdbClient(
                     return@withLock null
                 }
             } else {
-                apiBackoff.reset()
-                imageBackoff.reset()
+                if (resetBackoff) {
+                    apiBackoff.reset()
+                    imageBackoff.reset()
+                }
                 config.clearCachedGoodApiBase()
             }
 
@@ -364,7 +373,7 @@ class TmdbClient(
 
     /** Clears backoff and probes immediately (used by user "重试" button and network recovery). */
     suspend fun retryNow(): TmdbStatus {
-        ensureReady(forceProbe = true)
+        ensureReady(forceProbe = true, resetBackoff = true)
         return _status.value
     }
 
@@ -380,7 +389,7 @@ class TmdbClient(
             return
         }
         scope.launch {
-            ensureReady(forceProbe = true)
+            ensureReady(forceProbe = true, resetBackoff = true)
         }
     }
 
@@ -397,7 +406,7 @@ class TmdbClient(
             config.clearCachedGoodApiBase()
             apiBackoff.reset()
             if (config.effectiveApiKey().isNotEmpty()) {
-                ensureReady(forceProbe = true)
+                ensureReady(forceProbe = true, resetBackoff = true)
             } else {
                 _status.value = TmdbStatus.KeyMissing
             }
@@ -498,7 +507,7 @@ class TmdbClient(
             _status.value = TmdbStatus.KeyMissing
             return@withContext _status.value
         }
-        ensureReady(forceProbe = true)
+        ensureReady(forceProbe = true, resetBackoff = true)
         _status.value
     }
 
@@ -551,7 +560,7 @@ class TmdbClient(
                 if (!failedOver) {
                     failedOver = true
                     config.clearCachedGoodApiBase()
-                    val fallbackBase = ensureReady(forceProbe = true)
+                    val fallbackBase = ensureReady(forceProbe = true, resetBackoff = false)
                     if (fallbackBase != null) {
                         currentBase = fallbackBase
                         continue
@@ -659,10 +668,8 @@ class TmdbClient(
             .build()
         return try {
             httpClient.newCall(req).execute().use { resp ->
-                // TMDB image CDN and typical nginx image proxies respond with 2xx/3xx/403/404
-                // to bare `/t/p/` without an image filename, whereas unreachable / broken proxies
-                // throw IOException or return 5xx.
-                resp.code in 200..499
+                // Accept only 2xx or 304 Not Modified on HEAD /t/p/; 4xx, 5xx, and 3xx redirects fail.
+                resp.code in 200..299 || resp.code == 304
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -750,6 +757,8 @@ class TmdbClient(
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(PROBE_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .readTimeout(PROBE_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .build()
 
