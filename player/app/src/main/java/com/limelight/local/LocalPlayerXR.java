@@ -1336,6 +1336,19 @@ public class LocalPlayerXR extends Activity
                 MediaFormat f = ex.getTrackFormat(i);
                 String mime = f.getString(MediaFormat.KEY_MIME);
                 if (mime != null && mime.startsWith("video/") && f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    // Read as float first (MediaFormat may store 29.97 / 23.976 as FLOAT on API 29+,
+                    // where getInteger() would throw or truncate 29.97 -> 29).
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        Number n = f.getNumber(MediaFormat.KEY_FRAME_RATE);
+                        if (n != null && n.floatValue() > 0f) {
+                            return n.floatValue();
+                        }
+                    }
+                    try {
+                        float ff = f.getFloat(MediaFormat.KEY_FRAME_RATE);
+                        if (ff > 0f) return ff;
+                    } catch (ClassCastException ignored) {
+                    }
                     return f.getInteger(MediaFormat.KEY_FRAME_RATE);
                 }
             }

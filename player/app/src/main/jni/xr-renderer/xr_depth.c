@@ -247,6 +247,7 @@ static jlong captureDepthInputImpl(XrCtx* ctx, const float* texMatrix, int pair,
     const int w = ctx->depthTexW;
     const int h = ctx->depthTexH;
     int64_t startNs = nowNs();
+    int gpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DEPTH);
 
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->downscaleFbo);
     glViewport(0, 0, w, h);
@@ -298,10 +299,13 @@ static jlong captureDepthInputImpl(XrCtx* ctx, const float* texMatrix, int pair,
     // one on our behalf, so it would block until this thread happened to
     // flush for some unrelated reason.
     ctx->captureFences[pair] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gpuTimerStageEnd(ctx, GPU_STAGE_DEPTH, gpuSlot);
     glFlush();
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 
-    return nowNs() - startNs;
+    int64_t elapsed = nowNs() - startNs;
+    ctx->frameProf.curDepthCapNs += elapsed;
+    return elapsed;
 }
 
 JNIEXPORT jlong JNICALL
@@ -955,7 +959,10 @@ static void updateOverlayForegroundPhi(XrCtx* ctx, const float* normBuf, int nw,
     if (!ctx->localMedia) {
         return;
     }
-    float sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
+    float sep = loadAtomicFloat(&ctx->separationEffBits, memory_order_relaxed);
+    if (!(sep > 0.0f)) {
+        sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
+    }
     float fov = ctx->lastScreenFovDeg > 1.0f ? ctx->lastScreenFovDeg : 50.0f;
     uint32_t dTopBits = atomic_load_explicit(&ctx->danmakuBandTopBits, memory_order_relaxed);
     uint32_t dBotBits = atomic_load_explicit(&ctx->danmakuBandBotBits, memory_order_relaxed);
@@ -1000,7 +1007,10 @@ static void updateOverlayForegroundPhiRaw(XrCtx* ctx, const float* rawTopDown, i
     if (!ctx->localMedia) {
         return;
     }
-    float sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
+    float sep = loadAtomicFloat(&ctx->separationEffBits, memory_order_relaxed);
+    if (!(sep > 0.0f)) {
+        sep = ctx->panelSeparation >= 0.0f ? ctx->panelSeparation : ctx->separationCurrent;
+    }
     float fov = ctx->lastScreenFovDeg > 1.0f ? ctx->lastScreenFovDeg : 50.0f;
     uint32_t dTopBits = atomic_load_explicit(&ctx->danmakuBandTopBits, memory_order_relaxed);
     uint32_t dBotBits = atomic_load_explicit(&ctx->danmakuBandBotBits, memory_order_relaxed);
@@ -1771,6 +1781,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeAlignIngestFrame(
     float texMatrix[16];
     (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
 
+    int gpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DEPTH);
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->alignCopyFbo[slot]);
     glViewport(0, 0, ctx->alignRingW, ctx->alignRingH);
     if (ctx->srgbWriteControl) {
@@ -1789,7 +1800,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeAlignIngestFrame(
     glEnableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gpuTimerStageEnd(ctx, GPU_STAGE_DEPTH, gpuSlot);
 
+    ctx->frameProf.curAlignIngestNs += (nowNs() - now);
     int wantLegacyDepth = (ctx->alignRing.degraded && ctx->alignRing.stereoActive) ? 1 : 0;
     return (jlong)((seq << 8) | ((uint64_t)wantLegacyDepth << 7)
             | ((uint64_t)(slot & 0x3F) << 1) | (uint64_t)(needsDepth & 1));

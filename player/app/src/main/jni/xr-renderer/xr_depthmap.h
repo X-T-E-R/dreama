@@ -657,4 +657,62 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
                      const uint8_t* logoWeightBottomUp,
                      unsigned char* outRgbaBottomUp);
 
+// Safe disparity clamping (S4): prevent uncrossed divergence past 0.85 * IPD
+// and bound total angular disparity (crossed or uncrossed) to <= 1.0 deg.
+// sep is in screen-width fraction units (e.g. 0.006 for slider value 6).
+#define DEPTH_DEFAULT_IPD_M         0.063f
+#define DEPTH_IPD_MIN_M             0.045f
+#define DEPTH_IPD_MAX_M             0.085f
+#define DEPTH_DIVERGENCE_IPD_FRAC   0.85f
+#define DEPTH_MAX_DISPARITY_DEG     1.0f
+// One-pole smoothing time constant (0.10 s -> ~95% settled in 300 ms) so
+// resizing the screen never causes a sudden disparity pop.
+#define DEPTH_SEP_CLAMP_TAU_S       0.10f
+
+// Limiting reason when safe separation clamp is active
+#define DEPTH_SEP_CLAMP_NONE       0
+#define DEPTH_SEP_CLAMP_DIVERGENCE 1
+#define DEPTH_SEP_CLAMP_ANGLE      2
+#define DEPTH_SEP_CLAMP_BOTH       3
+
+typedef struct {
+    float current;
+    int initialized;
+    int easing; // 1 only while smoothing transitions of the clamp limit (never unclamped slider drags)
+} DepthSepClamp;
+
+void depthSepClampInit(DepthSepClamp* s);
+const char* depthSepClampReasonName(int reason);
+
+// Returns 1 iff the total stereo disparity delta at eyeWidthPx exceeds 0.25 px.
+int depthSepChangeVisible(float prevSep, float newSep, int eyeWidthPx);
+
+// Computes instantaneous safe separation:
+//   sepEff = min(sep, 0.85*e/(2*c*W), thetaMax*D/(2*max(c,1-c)*W))
+// Optionally reports whether clamping engaged, which limit bound it, and the
+// resulting max uncrossed (pFar) and crossed (pNear) screen parallax in metres.
+float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
+                                 float distM, float ipdM,
+                                 int* outClamped, int* outReason,
+                                 float* outPFarM, float* outPNearM);
+
+// Steps effective separation with ~300 ms smoothing ONLY on clamp-limit
+// transitions. When unclamped (and not releasing from a prior clamp), snaps
+// immediately to reqSep so slider drags never lag. When enabled == 0, bypasses
+// clamping and tracks reqSep immediately.
+float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
+                        float widthM, float distM, float ipdM,
+                        float dtSec, int enabled,
+                        int* outClamped, int* outReason, float* outTarget,
+                        float* outPFarM, float* outPNearM);
+
+// Video layer compositor sampling mode (S5: debug.dreama.layer.sampling).
+#define LAYER_SAMPLING_AUTO   0
+#define LAYER_SAMPLING_SUPER  1
+#define LAYER_SAMPLING_SHARP  2
+#define LAYER_SAMPLING_NONE   3
+
+int depthParseLayerSamplingKnob(const char* value);
+const char* depthLayerSamplingName(int mode);
+
 #endif

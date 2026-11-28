@@ -55,17 +55,27 @@ float rateOffered(float hz, const float* rates, int count);
 // it, else the highest offered. 0 with nothing offered or no fps.
 float rateForStream(float fps, const float* rates, int count, int multiples);
 
+// Whether hz is an integer multiple >= 2 of fps (e.g. 90 for 30, 72 for 24)
+int rateIsMultiple(float hz, float fps);
+
+// Resolves effective stream fps: uses floatFps (e.g. 29.97 / 23.976 / 59.94)
+// only when round(floatFps) == intFps so a defaulted aligned fps (e.g. 30.0
+// when ExoPlayer reports no frame rate) never overrides the real stream fps.
+float rateEffectiveStreamFps(int intFps, float floatFps);
+
 // The next offered rate below hz that is still at least floorHz, or 0 when
 // there is none
 float rateStepDown(float hz, const float* rates, int count, float floorHz);
 
 // The rate to ask for. The stream's rate with the 3D warp off, a whole
-// multiple of it where the stream's own is not offered. With it on, never
-// above heldHz, the rate the warp has been stepped down to (0 for none), and
-// one offered step lower when frameMs, the frame time measured at that rate
-// (0 for nothing measured), does not fit its period, though never below
-// RATE_FLOOR_HZ. A held rate below the multiple rules the multiple out, so
-// the stream goes to the nearest rate above it instead.
+// multiple of it where the stream's own is not offered. With 3D on, when an
+// integer multiple of the stream rate is offered (e.g. 90 Hz for 30 fps,
+// 72 Hz for 24 fps, 120 Hz for 60 fps when offered), rateForStream already
+// chooses the lowest offered multiple so rateChoose holds it even when over
+// budget (degrading depth maps/s instead of stepping down to an uneven cadence).
+// When no integer multiple is offered (e.g. 25/50/60 fps on {72,90}) or the
+// stream runs at an exact high rate (90/120 fps), steps down one offered rate
+// at a time down to RATE_FLOOR_HZ.
 float rateChoose(float fps, const float* rates, int count, int warpOn, float heldHz,
                  float frameMs);
 
@@ -76,6 +86,17 @@ float rateChoose(float fps, const float* rates, int count, int warpOn, float hel
 // is enough. Once settled it stays so, whatever is asked for later.
 int rateSettled(int settled, int focusedFrame, float asked, int confirmed);
 
+// Per-refresh GPU accumulator slots for sequence-keyed stage queries. Queries
+// complete asynchronously within a few refreshes of submission, so 32 slots
+// comfortably keep every in-flight refresh open until all its stages land.
+#define RATE_BUDGET_SEQ_SLOTS 32
+
+typedef struct {
+    uint64_t seq;
+    int64_t totalNs;
+    int hasWarp;
+} RateGpuRefresh;
+
 typedef struct {
     int64_t startNs;
     int settle;
@@ -83,11 +104,20 @@ typedef struct {
     // The frame loop's own time from xrBeginFrame to xrEndFrame
     int64_t cpuTotalNs;
     long cpuFrames;
-    // The warp's GPU time and the room's, per frame that drew them
+    // Legacy non-sequenced GPU accumulators (warp + room, kept for callers/tests
+    // that do not supply a per-refresh sequence number)
     int64_t gpuTotalNs;
     long gpuFrames;
     int64_t roomTotalNs;
     long roomFrames;
+    // Per-refresh sequence-keyed GPU accumulators: sums all stages that ran on
+    // each refresh, then averages over warp refreshes (or all refreshes with any
+    // GPU stage when no warp ran in the window).
+    RateGpuRefresh seqSlots[RATE_BUDGET_SEQ_SLOTS];
+    int64_t seqWarpTotalNs;
+    long seqWarpCount;
+    int64_t seqAnyTotalNs;
+    long seqAnyCount;
     // Display refreshes the frame loop was not there for
     long missed;
     // What the last full window measured, for the log line. The frame time
@@ -106,6 +136,7 @@ void rateBudgetStart(RateBudget* b, int64_t nowNs, int settle);
 void rateBudgetCpu(RateBudget* b, int64_t frameNs);
 void rateBudgetGpu(RateBudget* b, int64_t gpuNs);
 void rateBudgetRoom(RateBudget* b, int64_t gpuNs);
+void rateBudgetGpuStage(RateBudget* b, uint64_t frameSeq, int64_t gpuNs, int isWarp);
 void rateBudgetMissed(RateBudget* b, long refreshes);
 
 // Called once a frame. Says RATE_WINDOW_FILLING until a window is full, then

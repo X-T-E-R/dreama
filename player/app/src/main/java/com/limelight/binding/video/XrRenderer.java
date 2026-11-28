@@ -563,6 +563,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native boolean nativeBindDepthStageContext(long ctx);
     private native void nativeUnbindDepthStageContext(long ctx);
     private native int nativeWaitBeginFrame(long ctx);
+    private native void nativeRecordVideoLatchNs(long ctx, long latchNs);
     private native void nativeEndFrame(long ctx, boolean newFrame, float[] texMatrix,
                                        float distance, float quadWidth, float curvature,
                                        boolean headLocked, float separation, boolean eyeSwap,
@@ -1869,11 +1870,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
             boolean newFrame = pendingFrames.getAndSet(0) > 0;
             if (newFrame) {
+                long latchStartNs = System.nanoTime();
                 surfaceTexture.updateTexImage();
                 surfaceTexture.getTransformMatrix(texMatrix);
 
                 long surfaceTsNs = surfaceTexture.getTimestamp();
                 frameMetaMatcher.match(surfaceTsNs, matchedFrameMeta);
+                nativeRecordVideoLatchNs(nativeCtx, System.nanoTime() - latchStartNs);
                 long framePtsUs = matchedFrameMeta[0];
                 long frameReleaseNs = matchedFrameMeta[1];
 

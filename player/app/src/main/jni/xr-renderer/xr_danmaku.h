@@ -215,6 +215,38 @@ typedef struct {
     int drawnSurroundProj;
     XrView surroundProjViews[2];
     float surroundVerts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 6];
+
+    // S3: Cost-control & redundant-render reuse caches (texel-quantized content + pose)
+    uint64_t atlasRevision;
+    int projSrcMipState; // -1 unset, 0 GL_LINEAR, 1 GL_LINEAR_MIPMAP_LINEAR
+    uint64_t lastContentHash;
+    int lastContentVisible;
+    int lastContentTexW;
+    int lastContentTexH;
+    int lastContentEyeCount;
+    int lastContentOutlineMode;
+    int lastContentShowOutline;
+    uint64_t lastContentAtlasRev;
+    int directCacheValid;
+    int directCacheEyeCount;
+    int directCacheTexW;
+    int directCacheTexH;
+    int projSrcCacheValid;
+    int projSrcCacheCount;
+    int projSrcCacheDrawW;
+    int projSrcCacheDrawH;
+    int projSrcCacheAllocW;
+    int projSrcCacheAllocH;
+    int projSwapCacheValid;
+    int projSwapCacheAllocW;
+    int projSwapCacheAllocH;
+    OverlaySurfaceGeom projSwapCacheSurface;
+    XrView projSwapCacheViews[2];
+    int projSwapCachePvVis[2];
+    int projSwapCachePvW[2];
+    int projSwapCachePvH[2];
+    int shadowCacheValid;
+    int shadowCacheVisible;
 } DanmakuState;
 
 struct XrCtx;

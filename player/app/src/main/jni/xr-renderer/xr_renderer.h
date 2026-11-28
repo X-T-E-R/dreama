@@ -32,6 +32,7 @@
 
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
+#define XR_USE_TIMESPEC
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -436,8 +437,90 @@ typedef struct XrCompositionLayerSettingsFB {
 // Cubic B-spline depth read mode in the warp shader: 0 = off (bilinear),
 // 1 = last Newton step only, 2 = all steps; unset/auto = 2 for <=1920 wide, 1 above.
 #define PROP_WARP_DEPTH_CUBIC "debug.dreama.warp.depthcubic"
+// Safe disparity clamping (S4): 1 clamps uncrossed divergence <= 0.85*IPD and
+// angular disparity <= 1.0 deg (default), 0 disables clamping.
+#define PROP_WARP_SEP_CLAMP "debug.dreama.warp.sepclamp"
+// Danmaku cost controls (S3):
+// debug.dreama.dm.proj: 1 allows conical projection path (default), 0 forces cylinder/quad fallback.
+// debug.dreama.dm.projmip: 1 generates mipmaps on projSrcTex (default), 0 uses GL_LINEAR without mipgen.
+#define PROP_DM_PROJ "debug.dreama.dm.proj"
+#define PROP_DM_PROJMIP "debug.dreama.dm.projmip"
+// Video layer compositor sampling knob (S5): auto | super | sharp | none (video layer only).
+#define PROP_LAYER_SAMPLING "debug.dreama.layer.sampling"
 // Interval between stage-thread per-stage timing log lines (5 s)
 #define DEPTH_PROF_LOG_NS 5000000000LL
+// Interval between render-thread per-stage frame instrumentation log lines (5 s)
+#define FRAME_PROF_LOG_NS 5000000000LL
+
+// Render-context GPU timer ring stages (never nested, non-blocking).
+// Warp uses timerQueries, room uses roomTimerQueries, models use modelTimerQueries;
+// these rings cover render-context depth passes, danmaku, and misc "other" GL work.
+#define GPU_STAGE_DEPTH   0
+#define GPU_STAGE_DANMAKU 1
+#define GPU_STAGE_OTHER   2
+#define GPU_STAGE_RING_COUNT 3
+#define GPU_STAGE_WARP    3
+#define GPU_TIMER_RING_SLOTS 8
+#define FRAME_CADENCE_BINS 5
+
+typedef struct {
+    GLuint queries[GPU_TIMER_RING_SLOTS];
+    int pending[GPU_TIMER_RING_SLOTS];
+    int pendingFrames[GPU_TIMER_RING_SLOTS];
+    uint64_t frameSeq[GPU_TIMER_RING_SLOTS];
+    int nextSlot;
+    uint64_t countedSeqs[GPU_TIMER_RING_SLOTS];
+    int countedPos;
+} GpuStageTimerRing;
+
+typedef struct {
+    int64_t sumNs;
+    int64_t maxNs;
+} FrameStageStatNs;
+
+typedef struct {
+    int64_t windowStartNs;
+    long frames;
+    // Current refresh scratchpad
+    int64_t curWaitNs;
+    int64_t curWaitToBeginNs;
+    int64_t curBeginDoneNs;
+    int64_t curLatchJavaNs;
+    int64_t curAlignIngestNs;
+    int64_t curDepthCapNs;
+    int64_t curRoomWallNs;
+    // 5 s window wall-clock stats (mean/max per display refresh)
+    FrameStageStatNs wait;
+    FrameStageStatNs waitToBegin;
+    FrameStageStatNs latch;
+    FrameStageStatNs warp;
+    FrameStageStatNs danmaku;
+    FrameStageStatNs rest;
+    FrameStageStatNs endFrame;
+    // 5 s window GPU stats (per-stage total ns and active refresh counts)
+    int64_t gpuWarpNs;
+    long gpuWarpFrames;
+    int64_t gpuDepthNs;
+    long gpuDepthFrames;
+    int64_t gpuDanmakuNs;
+    long gpuDanmakuFrames;
+    int64_t gpuOtherNs;
+    long gpuOtherFrames;
+    uint64_t otherProfSeqs[GPU_TIMER_RING_SLOTS];
+    int otherProfSeqPos;
+    // Per-window layer counts, pixel areas, warp render vs reuse, cadence histogram
+    long layerCountSum;
+    long layerCountMax;
+    int64_t videoAreaSumPx;
+    int64_t danmakuAreaSumPx;
+    int64_t panelAreaSumPx;
+    long warpRendered;
+    long warpReused;
+    long dmReused;
+    long cadenceHist[FRAME_CADENCE_BINS];
+    int curVideoHoldRefreshes;
+    int haveVideoFrame;
+} FrameStageProf;
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
 // shipped, and 0 draws the glow straight from the sample the way it was before
 #define PROP_GLOW_NORM "debug.moonlight.glownorm"
@@ -569,6 +652,34 @@ typedef struct XrCtx {
     int supersampleMode;
     // The pair last logged, plus one so zero means nothing logged yet
     int layerFlagsLogged;
+    // S5: debug.dreama.layer.sampling (video layer only): LAYER_SAMPLING_*
+    int layerSamplingMode;
+    int layerSamplingLogged;
+
+    // S2: XR_KHR_convert_timespec_time + verified clock-domain mapping for predictedDisplayTime
+    int convertTimespecSupported;
+    PFN_xrConvertTimeToTimespecTimeKHR pfnConvertTimeToTimespecTime;
+    int64_t predictedDisplayMonoNs;
+    int xrTimeSource;
+    int xrTimeProbeCand;
+    int xrTimeProbeStable;
+    int xrTimeProbeAttempts;
+    int64_t xrTimeCandLeadNs;
+
+    // S3: Danmaku cost-control knobs (debug.dreama.dm.proj, debug.dreama.dm.projmip)
+    int dmProjEnabled;
+    int dmProjMipEnabled;
+
+    // S4: Safe disparity clamp (divergence <= 0.85*IPD, angle <= 1 deg, 300 ms smooth on clamp transitions)
+    int warpSepClampEnabled;
+    DepthSepClamp sepClamp;
+    float eyeSeparationM;
+    int eyeSeparationValid;
+    int64_t lastIpdLocateNs;
+    int64_t lastSepClampNs;
+    int sepClampLoggedActive;
+    float lastWarpedSepEff;
+    atomic_uint separationEffBits;
 
     int videoWidth;
     int videoHeight;
@@ -1648,6 +1759,7 @@ typedef struct XrCtx {
     int modelTimerSlot;
     int modelTimerPending[2];
     int modelTimerPendingFrames[2];
+    uint64_t modelTimerFrameSeq[2];
     int64_t modelGpuTotalNs;
     long modelGpuSamples;
     long modelGpuDropped;
@@ -2160,6 +2272,7 @@ typedef struct XrCtx {
     // A query whose result never lands would wedge the pair forever, since
     // the slot only flips once the outstanding one is collected
     int timerPendingFrames[2];
+    uint64_t timerFrameSeq[2];
     int64_t gpuTotalNs;
     int64_t gpuMaxNs;
     long gpuSamples;
@@ -2183,6 +2296,7 @@ typedef struct XrCtx {
     int roomTimerSlot;
     int roomTimerPending[2];
     int roomTimerPendingFrames[2];
+    uint64_t roomTimerFrameSeq[2];
     int64_t roomGpuTotalNs;
     long roomGpuSamples;
     long roomGpuDropped;
@@ -2191,6 +2305,12 @@ typedef struct XrCtx {
     // disturb the logcat cadence
     int64_t overlayGpuTotalNs;
     long overlayGpuSamples;
+
+    // S1: Per-stage frame instrumentation & non-blocking render-context GPU rings
+    uint64_t renderFrameSeq;
+    int gpuTimerActive;
+    GpuStageTimerRing gpuStageRings[GPU_STAGE_RING_COUNT];
+    FrameStageProf frameProf;
 } XrCtx;
 
 typedef void (*PFNGENQUERIESEXT)(GLsizei, GLuint*);
@@ -2236,6 +2356,12 @@ void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float se
 void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive);
 void waitForAlignDepthSlot(XrCtx* ctx, int slot);
 void runFrameColorSample2D(XrCtx* ctx, GLuint colorTex2D);
+int gpuTimerStageBegin(XrCtx* ctx, int stage);
+void gpuTimerStageEnd(XrCtx* ctx, int stage, int slot);
+void gpuTimerDrainAll(XrCtx* ctx);
+int gpuSeqMarkIfNew(uint64_t seqs[GPU_TIMER_RING_SLOTS], int* pos, uint64_t seq);
+void frameProfRecordGpu(XrCtx* ctx, int stage, int64_t elapsedNs, uint64_t seq);
+void updateEyeSeparationFromViews(XrCtx* ctx, const XrView views[ROOM_EYES]);
 
 // xr_depth.c: the depth model staging and the stage thread's uploads
 int initDepthModel(XrCtx* ctx);

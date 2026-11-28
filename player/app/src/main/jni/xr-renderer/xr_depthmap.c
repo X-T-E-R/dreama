@@ -3314,3 +3314,203 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
     }
     free(logoFlat);
 }
+
+void depthSepClampInit(DepthSepClamp* s) {
+    if (s == NULL) {
+        return;
+    }
+    s->current = 0.0f;
+    s->initialized = 0;
+    s->easing = 0;
+}
+
+const char* depthSepClampReasonName(int reason) {
+    switch (reason) {
+        case DEPTH_SEP_CLAMP_DIVERGENCE: return "divergence";
+        case DEPTH_SEP_CLAMP_ANGLE:      return "angle";
+        case DEPTH_SEP_CLAMP_BOTH:       return "divergence+angle";
+        default:                         return "none";
+    }
+}
+
+int depthSepChangeVisible(float prevSep, float newSep, int eyeWidthPx) {
+    if (!isfinite(prevSep) || !isfinite(newSep) || eyeWidthPx <= 0) {
+        return 0;
+    }
+    return fabsf(newSep - prevSep) * 2.0f * (float)eyeWidthPx > 0.25f ? 1 : 0;
+}
+
+float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
+                                 float distM, float ipdM,
+                                 int* outClamped, int* outReason,
+                                 float* outPFarM, float* outPNearM) {
+    if (outClamped != NULL) *outClamped = 0;
+    if (outReason != NULL) *outReason = DEPTH_SEP_CLAMP_NONE;
+    if (outPFarM != NULL) *outPFarM = 0.0f;
+    if (outPNearM != NULL) *outPNearM = 0.0f;
+    if (!isfinite(reqSep) || reqSep <= 0.0f) {
+        return 0.0f;
+    }
+    float c = isfinite(conv) ? conv : 0.5f;
+    if (c < 0.0f) c = 0.0f;
+    if (c > 1.0f) c = 1.0f;
+
+    if (!isfinite(widthM) || widthM <= 1e-4f || !isfinite(distM) || distM <= 1e-4f) {
+        return reqSep;
+    }
+    float ipd = (isfinite(ipdM) && ipdM >= DEPTH_IPD_MIN_M && ipdM <= DEPTH_IPD_MAX_M)
+            ? ipdM : DEPTH_DEFAULT_IPD_M;
+
+    float cap = reqSep;
+    int hasDivCap = 0;
+    float divCap = reqSep;
+    // Divergence guard: uncrossed far parallax pFar = 2 * sep * c * W <= 0.85 * e
+    if (c > 1e-4f) {
+        divCap = (DEPTH_DIVERGENCE_IPD_FRAC * ipd) / (2.0f * c * widthM);
+        hasDivCap = 1;
+        if (divCap < cap) {
+            cap = divCap;
+        }
+    }
+    // Angular disparity budget: max(pFar, pNear) / D <= thetaMax (1.0 deg)
+    int hasAngCap = 0;
+    float angCap = reqSep;
+    float maxC = c > (1.0f - c) ? c : (1.0f - c);
+    if (maxC > 1e-4f) {
+        const float thetaMaxRad = DEPTH_MAX_DISPARITY_DEG * ((float)M_PI / 180.0f);
+        angCap = (thetaMaxRad * distM) / (2.0f * maxC * widthM);
+        hasAngCap = 1;
+        if (angCap < cap) {
+            cap = angCap;
+        }
+    }
+    if (cap < 0.0f) {
+        cap = 0.0f;
+    }
+    int isClamped = (cap < reqSep - 1e-6f) ? 1 : 0;
+    int reason = DEPTH_SEP_CLAMP_NONE;
+    if (isClamped) {
+        int divHit = hasDivCap && (divCap <= cap + 1e-5f);
+        int angHit = hasAngCap && (angCap <= cap + 1e-5f);
+        if (divHit && angHit) {
+            reason = DEPTH_SEP_CLAMP_BOTH;
+        }
+        else if (divHit) {
+            reason = DEPTH_SEP_CLAMP_DIVERGENCE;
+        }
+        else if (angHit) {
+            reason = DEPTH_SEP_CLAMP_ANGLE;
+        }
+    }
+    if (outClamped != NULL) {
+        *outClamped = isClamped;
+    }
+    if (outReason != NULL) {
+        *outReason = reason;
+    }
+    if (outPFarM != NULL) {
+        *outPFarM = 2.0f * cap * c * widthM;
+    }
+    if (outPNearM != NULL) {
+        *outPNearM = 2.0f * cap * (1.0f - c) * widthM;
+    }
+    return cap;
+}
+
+float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
+                        float widthM, float distM, float ipdM,
+                        float dtSec, int enabled,
+                        int* outClamped, int* outReason, float* outTarget,
+                        float* outPFarM, float* outPNearM) {
+    float req = (isfinite(reqSep) && reqSep > 0.0f) ? reqSep : 0.0f;
+    int clamped = 0;
+    int reason = DEPTH_SEP_CLAMP_NONE;
+    float pFar = 0.0f, pNear = 0.0f;
+    float target = req;
+    if (enabled) {
+        target = depthComputeSafeSeparation(req, conv, widthM, distM, ipdM,
+                                            &clamped, &reason, &pFar, &pNear);
+    }
+    else {
+        float c = isfinite(conv) ? conv : 0.5f;
+        if (c < 0.0f) c = 0.0f;
+        if (c > 1.0f) c = 1.0f;
+        if (isfinite(widthM) && widthM > 0.0f) {
+            pFar = 2.0f * req * c * widthM;
+            pNear = 2.0f * req * (1.0f - c) * widthM;
+        }
+    }
+    if (outClamped != NULL) *outClamped = clamped;
+    if (outReason != NULL) *outReason = reason;
+    if (outTarget != NULL) *outTarget = target;
+    if (outPFarM != NULL) *outPFarM = pFar;
+    if (outPNearM != NULL) *outPNearM = pNear;
+
+    if (s == NULL) {
+        return target;
+    }
+    if (!enabled || !s->initialized) {
+        s->current = target;
+        s->initialized = 1;
+        s->easing = clamped ? 1 : 0;
+        return s->current;
+    }
+    if (!clamped) {
+        // S3(a): No smoothing when the clamp is inactive (or when the user drags
+        // the slider down below the current clamped value) so slider drags never lag.
+        // Only ease upward when releasing from an active clamp.
+        if (!s->easing || target <= s->current) {
+            s->current = target;
+            s->easing = 0;
+            return s->current;
+        }
+    }
+    else {
+        // If previously unclamped and user dragged the slider up into the cap,
+        // snap crisply to the cap rather than lagging behind the slider; smooth
+        // only when the clamp limit itself drops below current or moves while active.
+        if (!s->easing && target >= s->current) {
+            s->current = target;
+            s->easing = 1;
+            return s->current;
+        }
+        s->easing = 1;
+    }
+    if (isfinite(dtSec) && dtSec > 0.0f) {
+        float dt = dtSec > 0.5f ? 0.5f : dtSec;
+        float alpha = 1.0f - expf(-dt / DEPTH_SEP_CLAMP_TAU_S);
+        s->current += alpha * (target - s->current);
+        if (fabsf(target - s->current) <= 1e-5f) {
+            s->current = target;
+            if (!clamped) {
+                s->easing = 0;
+            }
+        }
+    }
+    return s->current;
+}
+
+int depthParseLayerSamplingKnob(const char* value) {
+    if (value == NULL || value[0] == '\0' || strcmp(value, "auto") == 0) {
+        return LAYER_SAMPLING_AUTO;
+    }
+    if (strcmp(value, "super") == 0) {
+        return LAYER_SAMPLING_SUPER;
+    }
+    if (strcmp(value, "sharp") == 0) {
+        return LAYER_SAMPLING_SHARP;
+    }
+    if (strcmp(value, "none") == 0) {
+        return LAYER_SAMPLING_NONE;
+    }
+    return LAYER_SAMPLING_AUTO;
+}
+
+const char* depthLayerSamplingName(int mode) {
+    switch (mode) {
+        case LAYER_SAMPLING_SUPER: return "super";
+        case LAYER_SAMPLING_SHARP: return "sharp";
+        case LAYER_SAMPLING_NONE:  return "none";
+        default:                   return "auto";
+    }
+}

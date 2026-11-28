@@ -141,6 +141,11 @@ static void cleanupDanmakuGlResources(XrCtx* ctx) {
     dm->allocTexH = 0;
     dm->drawnEyes = 0;
     dm->drawnShadow = 0;
+    dm->projSrcMipState = -1;
+    dm->directCacheValid = 0;
+    dm->projSrcCacheValid = 0;
+    dm->projSwapCacheValid = 0;
+    dm->shadowCacheValid = 0;
 }
 
 static void latchDanmakuGlFailed(XrCtx* ctx, const char* reason) {
@@ -409,6 +414,7 @@ void danmakuInit(XrCtx* ctx) {
     dm->surroundElevDeg = OVERLAY_SURROUND_DEFAULT_CENTER_DEG;
     dm->surroundRadiusM = OVERLAY_SURROUND_RADIUS_MAX_M;
     dm->lastProjLogPos = -1;
+    dm->projSrcMipState = -1;
     overlayDanmakuProjPoolInit(&dm->projPool);
     overlayPosFadeInit(&dm->posFade);
     overlayStripSideInit(&dm->stripSide);
@@ -432,7 +438,7 @@ void danmakuDestroy(XrCtx* ctx) {
     }
 }
 
-static int drainAtlasUploads(DanmakuState* dm, DanmakuUploadSlotEvent* events, int maxEvents) {
+static int drainAtlasUploads(XrCtx* ctx, DanmakuState* dm, DanmakuUploadSlotEvent* events, int maxEvents) {
     if (!dm->glReady || dm->uploadScratch == NULL) {
         return 0;
     }
@@ -440,6 +446,7 @@ static int drainAtlasUploads(DanmakuState* dm, DanmakuUploadSlotEvent* events, i
     int uploadedPatches = 0;
     int uploadedBytes = 0;
     int eventCount = 0;
+    int gpuSlot = -1;
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, dm->atlasTex);
@@ -482,6 +489,9 @@ static int drainAtlasUploads(DanmakuState* dm, DanmakuUploadSlotEvent* events, i
         pthread_mutex_unlock(&dm->lock);
 
         if (wantClear) {
+            if (gpuSlot < 0) {
+                gpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DANMAKU);
+            }
             didClear = 1;
             GLint prevViewport[4] = { 0, 0, 0, 0 };
             GLint prevFbo = 0;
@@ -508,6 +518,9 @@ static int drainAtlasUploads(DanmakuState* dm, DanmakuUploadSlotEvent* events, i
         }
         if (pw > 0 && ph > 0 && px >= 0 && py >= 0
                 && px + pw <= DANMAKU_ATLAS_W && py + ph <= DANMAKU_ATLAS_H) {
+            if (gpuSlot < 0) {
+                gpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DANMAKU);
+            }
             glTexSubImage2D(GL_TEXTURE_2D, 0, px, py, pw, ph,
                             GL_RGBA, GL_UNSIGNED_BYTE, dm->uploadScratch);
             if (eventCount < maxEvents) {
@@ -519,6 +532,12 @@ static int drainAtlasUploads(DanmakuState* dm, DanmakuUploadSlotEvent* events, i
             uploadedBytes += pbytes;
         }
         uploadedPatches++;
+    }
+    if (gpuSlot >= 0) {
+        gpuTimerStageEnd(ctx, GPU_STAGE_DANMAKU, gpuSlot);
+    }
+    if (didClear || uploadedPatches > 0) {
+        dm->atlasRevision++;
     }
     return eventCount;
 }
@@ -757,6 +776,7 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
         dm->projSrcH = 0;
     }
 
+    int useMip = ctx->dmProjMipEnabled ? 1 : 0;
     while (glGetError() != GL_NO_ERROR) {}
     glActiveTexture(GL_TEXTURE0);
     for (int e = 0; e < needCount; e++) {
@@ -764,7 +784,8 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
             glGenTextures(1, &dm->projSrcTex[e]);
         }
         glBindTexture(GL_TEXTURE_2D, dm->projSrcTex[e]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        useMip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -773,7 +794,9 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
             glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, ctx->roomAnisotropy);
         }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, targetW, targetH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glGenerateMipmap(GL_TEXTURE_2D);
+        if (useMip) {
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
         GLenum err = glGetError();
         if (dm->projSrcTex[e] == 0 || err != GL_NO_ERROR) {
             LOGW("depth3d: danmaku projSrcTex[%d] %dx%d alloc failed (glErr=0x%x)", e, targetW, targetH, err);
@@ -785,12 +808,17 @@ static int ensureDanmakuProjSrcTex(XrCtx* ctx, int texW, int texH, int eyeSrcCou
             }
             dm->projSrcW = 0;
             dm->projSrcH = 0;
+            dm->projSrcCacheValid = 0;
+            dm->projSwapCacheValid = 0;
             dm->surroundProjFailed = 1;
             return 0;
         }
     }
     dm->projSrcW = targetW;
     dm->projSrcH = targetH;
+    dm->projSrcMipState = useMip;
+    dm->projSrcCacheValid = 0;
+    dm->projSwapCacheValid = 0;
     return 1;
 }
 
@@ -850,6 +878,133 @@ static int ensureDanmakuProjSwapchains(XrCtx* ctx, int wantW, int wantH,
     dm->surroundProjAllocW = bucketW;
     dm->surroundProjAllocH = bucketH;
     dm->surroundProjReady = 1;
+    dm->projSwapCacheValid = 0;
+    return 1;
+}
+
+static inline uint64_t fnvMixU32(uint64_t h, uint32_t v) {
+    h ^= (uint64_t)v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static inline uint32_t floatBitsU32(float f) {
+    uint32_t b = 0;
+    memcpy(&b, &f, sizeof(b));
+    return b;
+}
+
+// Quantized (to-the-texel) content/layout fingerprint for S3 redundant-render avoidance.
+static uint64_t computeDanmakuContentHash(const DanmakuState* dm,
+                                          const OverlayDanmakuZoneLayout* renderLayout,
+                                          float midPhiDeg, float farRelPhi,
+                                          int visible, int showOutline, int outlineMode,
+                                          int texW, int texH, int eyeCount, int dragging,
+                                          float backingFeatherU, float backingFeatherV,
+                                          float posFadeAlpha, float effOpacity) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnvMixU32(h, (uint32_t)texW);
+    h = fnvMixU32(h, (uint32_t)texH);
+    h = fnvMixU32(h, (uint32_t)eyeCount);
+    h = fnvMixU32(h, (uint32_t)visible);
+    h = fnvMixU32(h, (uint32_t)showOutline);
+    h = fnvMixU32(h, (uint32_t)outlineMode);
+    h = fnvMixU32(h, (uint32_t)dragging);
+    h = fnvMixU32(h, (uint32_t)(dm->atlasRevision & 0xFFFFFFFFu));
+    h = fnvMixU32(h, (uint32_t)(dm->atlasRevision >> 32));
+    h = fnvMixU32(h, (uint32_t)renderLayout->effectivePos);
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->widthDeg * 100.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->heightDeg * 100.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->featherDeg * 100.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->texMarginV * 10000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picU0 * 10000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picV0 * 10000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picU1 * 10000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picV1 * 10000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(midPhiDeg * 100.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(farRelPhi * 100.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(dm->backingAlphaCurrent * 1000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(posFadeAlpha * 1000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(effOpacity * 1000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(backingFeatherU * 10000.0f));
+    h = fnvMixU32(h, (uint32_t)lrintf(backingFeatherV * 10000.0f));
+    float fw = (float)texW;
+    float fh = (float)texH;
+    for (int i = 0; i < visible; i++) {
+        const DanmakuGpuInstance* inst = &dm->gpuInst[i];
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[0] * fw));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[1] * fh));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[2] * fw));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[3] * fh));
+        h = fnvMixU32(h, floatBitsU32(inst->uv[0]));
+        h = fnvMixU32(h, floatBitsU32(inst->uv[1]));
+        h = fnvMixU32(h, floatBitsU32(inst->uv[2]));
+        h = fnvMixU32(h, floatBitsU32(inst->uv[3]));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[0] * 255.0f));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[1] * 255.0f));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[2] * 255.0f));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[3] * 255.0f));
+        h = fnvMixU32(h, (uint32_t)lrintf(inst->phiDeg * 100.0f));
+    }
+    return h;
+}
+
+static int poseNearEqual(XrPosef a, XrPosef b, float posEps) {
+    if (fabsf(a.position.x - b.position.x) > posEps
+            || fabsf(a.position.y - b.position.y) > posEps
+            || fabsf(a.position.z - b.position.z) > posEps) {
+        return 0;
+    }
+    float dot = a.orientation.x * b.orientation.x
+            + a.orientation.y * b.orientation.y
+            + a.orientation.z * b.orientation.z
+            + a.orientation.w * b.orientation.w;
+    return fabsf(dot) > 0.9999998f;
+}
+
+static int danmakuProjSwapUnchanged(const DanmakuState* dm,
+                                    const XrView locatedViews[ROOM_EYES],
+                                    const OverlayDanmakuProjView pv[ROOM_EYES]) {
+    if (!dm->projSwapCacheValid
+            || dm->surroundProjAllocW != dm->projSwapCacheAllocW
+            || dm->surroundProjAllocH != dm->projSwapCacheAllocH) {
+        return 0;
+    }
+    const OverlaySurfaceGeom* a = &dm->lastSurface;
+    const OverlaySurfaceGeom* b = &dm->projSwapCacheSurface;
+    if (a->useCylinder != b->useCylinder
+            || a->useConicalProjection != b->useConicalProjection
+            || !poseNearEqual(a->axisPose, b->axisPose, 1e-4f)
+            || !poseNearEqual(a->quadPose, b->quadPose, 1e-4f)
+            || fabsf(a->radius - b->radius) > 1e-4f
+            || fabsf(a->centralAngle - b->centralAngle) > 1e-4f
+            || fabsf(a->aspectRatio - b->aspectRatio) > 1e-4f
+            || fabsf(a->quadWidth - b->quadWidth) > 1e-4f
+            || fabsf(a->quadHeight - b->quadHeight) > 1e-4f
+            || fabsf(a->conicalTiltRad - b->conicalTiltRad) > 1e-4f
+            || fabsf(a->conicalBaseRadius - b->conicalBaseRadius) > 1e-4f
+            || fabsf(a->conicalHingeOffsetY - b->conicalHingeOffsetY) > 1e-4f
+            || fabsf(a->conicalHingeOffsetS - b->conicalHingeOffsetS) > 1e-4f
+            || fabsf(a->conicalBandHeight - b->conicalBandHeight) > 1e-4f
+            || fabsf(a->conicalChordTolM - b->conicalChordTolM) > 1e-5f) {
+        return 0;
+    }
+    for (int e = 0; e < ROOM_EYES; e++) {
+        if (pv[e].visible != dm->projSwapCachePvVis[e]
+                || pv[e].width != dm->projSwapCachePvW[e]
+                || pv[e].height != dm->projSwapCachePvH[e]) {
+            return 0;
+        }
+        if (!poseNearEqual(locatedViews[e].pose, dm->projSwapCacheViews[e].pose, 1e-4f)) {
+            return 0;
+        }
+        if (fabsf(locatedViews[e].fov.angleLeft - dm->projSwapCacheViews[e].fov.angleLeft) > 1e-4f
+                || fabsf(locatedViews[e].fov.angleRight - dm->projSwapCacheViews[e].fov.angleRight) > 1e-4f
+                || fabsf(locatedViews[e].fov.angleUp - dm->projSwapCacheViews[e].fov.angleUp) > 1e-4f
+                || fabsf(locatedViews[e].fov.angleDown - dm->projSwapCacheViews[e].fov.angleDown) > 1e-4f) {
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -865,8 +1020,10 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
                                           float backingFeatherU, float backingFeatherV,
                                           float posFadeAlpha, float effOpacity,
                                           float zoneVMin, float zoneVMax,
-                                          XrSpace viewSpace, int64_t frameMonoNs) {
+                                          XrSpace viewSpace, int64_t frameMonoNs,
+                                          int contentDirty) {
     if (!ensureDanmakuProjGl(ctx)) {
+        dm->projSwapCacheValid = 0;
         return 0;
     }
 
@@ -884,13 +1041,16 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
     if (XR_FAILED(xrLocateViews(ctx->session, &locateInfo, &state, ROOM_EYES,
                                 &viewCount, locatedViews))
             || viewCount < ROOM_EYES) {
+        dm->projSwapCacheValid = 0;
         return 0;
     }
     XrViewStateFlags needed = XR_VIEW_STATE_ORIENTATION_VALID_BIT
             | XR_VIEW_STATE_POSITION_VALID_BIT;
     if ((state.viewStateFlags & needed) != needed) {
+        dm->projSwapCacheValid = 0;
         return 0;
     }
+    updateEyeSeparationFromViews(ctx, locatedViews);
 
     // Compute tight per-eye asymmetric FOV and native-density viewport from predicted eye poses
     OverlayDanmakuProjView pv[ROOM_EYES];
@@ -910,6 +1070,7 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
         }
     }
     if (!anyEyeVisible) {
+        dm->projSwapCacheValid = 0;
         return 0;
     }
 
@@ -917,11 +1078,13 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
     int segCount = overlayBuildSurroundFlatSegments(&dm->lastSurface, segs,
                                                     OVERLAY_SURROUND_MAX_SEGMENTS);
     if (segCount <= 0) {
+        dm->projSwapCacheValid = 0;
         return 0;
     }
 
     if (!ensureDanmakuProjSrcTex(ctx, texW, texH, eyeSrcCount, dragging)
             || !ensureDanmakuProjSwapchains(ctx, maxWantW, maxWantH, dragging, frameMonoNs)) {
+        dm->projSwapCacheValid = 0;
         return 0;
     }
 
@@ -954,25 +1117,75 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
 
     // 1. Render danmaku eye texture(s) into bucketed GL_RGBA8 projSrcTex sub-rect & build mips:
     //    clear the full bucket to transparent (0,0,0,0) first so unused area never bleeds into mips.
+    //    S3: skip projSrcTex + mipgen whenever content/layout (to the texel) did not change;
+    //    also obey debug.dreama.dm.projmip (0 = GL_LINEAR without glGenerateMipmap).
     int srcCount = eyeSrcCount == 2 ? 2 : 1;
-    for (int e = 0; e < srcCount; e++) {
-        glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                               dm->projSrcTex[e], 0);
-        glViewport(0, 0, dm->projSrcW, dm->projSrcH);
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        float eyeSign = srcCount == 1 ? 0.0f : (e == 0 ? 1.0f : -1.0f);
-        renderDanmakuEyePasses(dm, renderLayout, midPhiDeg, farRelPhi,
-                               visible, showOutline, outlineMode,
-                               drawTexW, drawTexH, eyeSign,
-                               backingFeatherU, backingFeatherV,
-                               posFadeAlpha, effOpacity, zoneVMin, zoneVMax);
-        // Detach before glGenerateMipmap to avoid FBO feedback hazards on mobile GPUs
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    int useMip = ctx->dmProjMipEnabled ? 1 : 0;
+    int mipToggled = (dm->projSrcMipState != useMip);
+    if (mipToggled) {
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, dm->projSrcTex[e]);
-        glGenerateMipmap(GL_TEXTURE_2D);
+        for (int e = 0; e < srcCount; e++) {
+            if (dm->projSrcTex[e] != 0) {
+                glBindTexture(GL_TEXTURE_2D, dm->projSrcTex[e]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                                useMip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+            }
+        }
+        dm->projSrcMipState = useMip;
+        dm->projSrcCacheValid = 0;
+        dm->projSwapCacheValid = 0;
+    }
+
+    int needProjSrc = contentDirty || !dm->projSrcCacheValid
+            || dm->projSrcCacheCount != srcCount
+            || dm->projSrcCacheDrawW != drawTexW || dm->projSrcCacheDrawH != drawTexH
+            || dm->projSrcCacheAllocW != dm->projSrcW || dm->projSrcCacheAllocH != dm->projSrcH;
+
+    if (!needProjSrc && danmakuProjSwapUnchanged(dm, locatedViews, pv)) {
+        ctx->frameProf.dmReused++;
+        return 1;
+    }
+
+    if (needProjSrc) {
+        // Source texture is changing, so the projection swapchain images are now
+        // stale until both eyes are re-rendered and released below.
+        dm->projSwapCacheValid = 0;
+        if (visible > 0) {
+            glBindBuffer(GL_ARRAY_BUFFER, dm->instVbo);
+            glBufferSubData(GL_ARRAY_BUFFER, 0,
+                            (GLsizeiptr)((size_t)visible * sizeof(DanmakuGpuInstance)),
+                            dm->gpuInst);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+        }
+        int srcGpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DANMAKU);
+        for (int e = 0; e < srcCount; e++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                   dm->projSrcTex[e], 0);
+            glViewport(0, 0, dm->projSrcW, dm->projSrcH);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            float eyeSign = srcCount == 1 ? 0.0f : (e == 0 ? 1.0f : -1.0f);
+            renderDanmakuEyePasses(dm, renderLayout, midPhiDeg, farRelPhi,
+                                   visible, showOutline, outlineMode,
+                                   drawTexW, drawTexH, eyeSign,
+                                   backingFeatherU, backingFeatherV,
+                                   posFadeAlpha, effOpacity, zoneVMin, zoneVMax);
+            // Detach before glGenerateMipmap to avoid FBO feedback hazards on mobile GPUs
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            if (useMip) {
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, dm->projSrcTex[e]);
+                glGenerateMipmap(GL_TEXTURE_2D);
+            }
+        }
+        gpuTimerStageEnd(ctx, GPU_STAGE_DANMAKU, srcGpuSlot);
+        dm->projSrcCacheValid = 1;
+        dm->projSrcCacheCount = srcCount;
+        dm->projSrcCacheDrawW = drawTexW;
+        dm->projSrcCacheDrawH = drawTexH;
+        dm->projSrcCacheAllocW = dm->projSrcW;
+        dm->projSrcCacheAllocH = dm->projSrcH;
     }
 
     // 2. Build N watertight flat trapezoid vertices with sub-rect UV scale inside projSrcTex
@@ -1009,6 +1222,26 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
         }
     }
 
+    // 3. Acquire per-eye narrowed-FOV projection swapchains BEFORE opening GPU timer
+    dm->projSwapCacheValid = 0;
+    int acquired[ROOM_EYES] = { 0, 0 };
+    uint32_t imgIdx[ROOM_EYES] = { 0, 0 };
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        if (!acquireAndWaitDanmakuChain(dm, dm->surroundProjSwapchain[eye], frameMonoNs,
+                                        &imgIdx[eye], "danmaku conical projection")) {
+            for (int k = 0; k < eye; k++) {
+                if (acquired[k]) {
+                    XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                    xrReleaseSwapchainImage(dm->surroundProjSwapchain[k], &rel);
+                }
+            }
+            dm->projSwapCacheValid = 0;
+            return 0;
+        }
+        acquired[eye] = 1;
+    }
+
+    int projGpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DANMAKU);
     glBindVertexArray(dm->surroundProjVao);
     glBindBuffer(GL_ARRAY_BUFFER, dm->surroundProjVbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0,
@@ -1025,25 +1258,6 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
     if (maxU < halfU) maxU = halfU;
     if (maxV < halfV) maxV = halfV;
     glUniform4f(dm->surroundProjUvClampUniform, halfU, halfV, maxU, maxV);
-
-    // 3. Render each eye into its own narrowed-FOV projection swapchain
-    int acquired[ROOM_EYES] = { 0, 0 };
-    uint32_t imgIdx[ROOM_EYES] = { 0, 0 };
-    for (int eye = 0; eye < ROOM_EYES; eye++) {
-        if (!acquireAndWaitDanmakuChain(dm, dm->surroundProjSwapchain[eye], frameMonoNs,
-                                        &imgIdx[eye], "danmaku conical projection")) {
-            for (int k = 0; k < eye; k++) {
-                if (acquired[k]) {
-                    XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-                    xrReleaseSwapchainImage(dm->surroundProjSwapchain[k], &rel);
-                }
-            }
-            glBindVertexArray(0);
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
-            return 0;
-        }
-        acquired[eye] = 1;
-    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
     for (int eye = 0; eye < ROOM_EYES; eye++) {
@@ -1093,12 +1307,31 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
             dm->surroundProjViews[eye].fov.angleDown = cy - half;
             dm->surroundProjViews[eye].fov.angleUp = cy + half;
         }
-
-        XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-        xrReleaseSwapchainImage(dm->surroundProjSwapchain[eye], &rel);
     }
+    gpuTimerStageEnd(ctx, GPU_STAGE_DANMAKU, projGpuSlot);
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    int releaseOk = 1;
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        if (XR_FAILED(xrReleaseSwapchainImage(dm->surroundProjSwapchain[eye], &rel))) {
+            releaseOk = 0;
+        }
+        dm->projSwapCacheViews[eye] = locatedViews[eye];
+        dm->projSwapCachePvVis[eye] = pv[eye].visible;
+        dm->projSwapCachePvW[eye] = pv[eye].width;
+        dm->projSwapCachePvH[eye] = pv[eye].height;
+    }
+    if (releaseOk) {
+        dm->projSwapCacheSurface = dm->lastSurface;
+        dm->projSwapCacheAllocW = dm->surroundProjAllocW;
+        dm->projSwapCacheAllocH = dm->surroundProjAllocH;
+        dm->projSwapCacheValid = 1;
+    }
+    else {
+        dm->projSwapCacheValid = 0;
+    }
     return 1;
 }
 
@@ -1145,7 +1378,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     //    generations are recorded BEFORE the incoming snapshot is absorbed.
     DanmakuUploadSlotEvent uploadEvents[DANMAKU_MAX_UPLOADS_PER_FRAME + 2];
     int uploadEventCount = (adoptNow && dm->glReady)
-            ? drainAtlasUploads(dm, uploadEvents, DANMAKU_MAX_UPLOADS_PER_FRAME + 2)
+            ? drainAtlasUploads(ctx, dm, uploadEvents, DANMAKU_MAX_UPLOADS_PER_FRAME + 2)
             : 0;
 
     // 2. Pop pending snapshot metadata
@@ -1324,6 +1557,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             dm->allocTexH = dm->bucket.curH;
             dm->glReady = 0;
             dm->glInitStage = 2;
+            dm->directCacheValid = 0;
         }
         else if (!dm->glReady && dm->bucket.curW <= 0) {
             overlayDanmakuBucketBeginResize(&dm->bucket, nextAllocW, nextAllocH);
@@ -1332,7 +1566,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         }
         if (!dm->glReady) {
             if (danmakuStepInitGl(ctx, frameMonoNs) && adoptNow) {
-                uploadEventCount = drainAtlasUploads(dm, uploadEvents,
+                uploadEventCount = drainAtlasUploads(ctx, dm, uploadEvents,
                                                      DANMAKU_MAX_UPLOADS_PER_FRAME + 2);
             }
         }
@@ -1365,6 +1599,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         dm->drawnEyes = 0;
         dm->drawnShadow = 0;
         dm->drawnSurroundProj = 0;
+        dm->directCacheValid = 0;
+        dm->projSrcCacheValid = 0;
+        dm->projSwapCacheValid = 0;
+        dm->shadowCacheValid = 0;
         return;
     }
 
@@ -1388,13 +1626,16 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     // (when a rigid tilted cylinder would pull the hinge edge > 2 mm off the screen edge) render
     // into a single stereo projection layer of watertight trapezoid segments.
     int needConicalProj = dm->lastSurface.useConicalProjection ? 1 : 0;
-
-    if (visible > 0) {
-        glBindBuffer(GL_ARRAY_BUFFER, dm->instVbo);
-        glBufferSubData(GL_ARRAY_BUFFER, 0,
-                        (GLsizeiptr)((size_t)visible * sizeof(DanmakuGpuInstance)),
-                        dm->gpuInst);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    // S3: debug.dreama.dm.proj=0 forces the existing cylinder/quad fallback path for A/B testing
+    // without latching surroundProjFailed so flipping back to 1 works live.
+    if (needConicalProj && !ctx->dmProjEnabled) {
+        dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
+                surroundAnchorPos, screenPose, screenWidth, screenHeight,
+                screenRadius, screenCurved, ctx->cylinderSupported, roomOn,
+                screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
+                &dm->lastLayout, &dm->lastSurface);
+        needConicalProj = 0;
+        dm->projSwapCacheValid = 0;
     }
 
     if (ctx->srgbWriteControl) {
@@ -1417,8 +1658,22 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float zoneVMin = renderLayout->texMarginV;
     float zoneVMax = 1.0f - renderLayout->texMarginV;
 
+    uint64_t contentHash = computeDanmakuContentHash(
+            dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
+            visible, showOutline, outlineMode, texW, texH, eyeCount, dragging,
+            backingFeatherU, backingFeatherV, posFadeAlpha, effOpacity);
+    int contentDirty = (contentHash != dm->lastContentHash
+            || visible != dm->lastContentVisible
+            || texW != dm->lastContentTexW
+            || texH != dm->lastContentTexH
+            || eyeCount != dm->lastContentEyeCount
+            || showOutline != dm->lastContentShowOutline
+            || outlineMode != dm->lastContentOutlineMode
+            || dm->atlasRevision != dm->lastContentAtlasRev);
+
     int projRendered = 0;
     int directDrawn = 0;
+    int instUploaded = 0;
     if (needConicalProj) {
         if (!dm->surroundProjFailed) {
             projRendered = renderConicalDanmakuProjection(
@@ -1427,7 +1682,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                     texW, texH, eyeCount, dragging,
                     backingFeatherU, backingFeatherV,
                     posFadeAlpha, effOpacity, zoneVMin, zoneVMax,
-                    viewSpace, frameMonoNs);
+                    viewSpace, frameMonoNs, contentDirty);
+            if (projRendered) {
+                dm->directCacheValid = 0;
+                instUploaded = 1;
+            }
         }
         if (dm->surroundProjFailed) {
             // Fall back to coplanar strip or previous vertical surround cylinder/quad so danmaku
@@ -1444,28 +1703,62 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                     screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
                     &dm->lastLayout, &dm->lastSurface);
             needConicalProj = 0;
+            dm->projSwapCacheValid = 0;
         }
     }
 
     if (!needConicalProj && dm->lastSurfaceValid) {
-        for (int eye = 0; eye < eyeCount; eye++) {
-            uint32_t imgIdx = 0;
-            if (!acquireAndWaitDanmakuChain(dm, dm->eyeSwapchain[eye], frameMonoNs,
-                                            &imgIdx, "danmaku eye")) {
-                break;
+        int canReuseDirect = !contentDirty && dm->directCacheValid
+                && dm->directCacheEyeCount == eyeCount
+                && dm->directCacheTexW == texW
+                && dm->directCacheTexH == texH;
+        if (canReuseDirect) {
+            directDrawn = eyeCount;
+            ctx->frameProf.dmReused++;
+        }
+        else {
+            // Invalidate before acquire/draw so any failure never reuses stale images.
+            dm->directCacheValid = 0;
+            dm->projSwapCacheValid = 0;
+            if (visible > 0) {
+                glBindBuffer(GL_ARRAY_BUFFER, dm->instVbo);
+                glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                (GLsizeiptr)((size_t)visible * sizeof(DanmakuGpuInstance)),
+                                dm->gpuInst);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                instUploaded = 1;
             }
-            glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                                   dm->eyeImages[eye][imgIdx].image, 0);
-            float eyeSign = eyeCount == 1 ? 0.0f : (eye == 0 ? 1.0f : -1.0f);
-            renderDanmakuEyePasses(dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
-                                   visible, showOutline, outlineMode,
-                                   texW, texH, eyeSign,
-                                   backingFeatherU, backingFeatherV,
-                                   posFadeAlpha, effOpacity, zoneVMin, zoneVMax);
-            XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-            xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel);
-            directDrawn++;
+            int allReleased = 1;
+            for (int eye = 0; eye < eyeCount; eye++) {
+                uint32_t imgIdx = 0;
+                if (!acquireAndWaitDanmakuChain(dm, dm->eyeSwapchain[eye], frameMonoNs,
+                                                &imgIdx, "danmaku eye")) {
+                    allReleased = 0;
+                    break;
+                }
+                int eyeGpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DANMAKU);
+                glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                       dm->eyeImages[eye][imgIdx].image, 0);
+                float eyeSign = eyeCount == 1 ? 0.0f : (eye == 0 ? 1.0f : -1.0f);
+                renderDanmakuEyePasses(dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
+                                       visible, showOutline, outlineMode,
+                                       texW, texH, eyeSign,
+                                       backingFeatherU, backingFeatherV,
+                                       posFadeAlpha, effOpacity, zoneVMin, zoneVMax);
+                gpuTimerStageEnd(ctx, GPU_STAGE_DANMAKU, eyeGpuSlot);
+                XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                if (XR_FAILED(xrReleaseSwapchainImage(dm->eyeSwapchain[eye], &rel))) {
+                    allReleased = 0;
+                }
+                directDrawn++;
+            }
+            if (allReleased && directDrawn == eyeCount) {
+                dm->directCacheValid = 1;
+                dm->directCacheEyeCount = eyeCount;
+                dm->directCacheTexW = texW;
+                dm->directCacheTexH = texH;
+            }
         }
     }
 
@@ -1482,35 +1775,68 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             && renderLayout->picU0 < renderLayout->picU1
             && renderLayout->picV0 < renderLayout->picV1
             && ensureDanmakuShadowResources(ctx)) {
-        uint32_t shIdx = 0;
-        if (acquireAndWaitDanmakuChain(dm, dm->shadowSwapchain, frameMonoNs,
-                                       &shIdx, "danmaku shadow")) {
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                                   dm->shadowImages[shIdx].image, 0);
-            glViewport(0, 0, DANMAKU_SHADOW_TEX_W, DANMAKU_SHADOW_TEX_H);
-            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-
-            glUseProgram(dm->shadowProgram);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, dm->atlasTex);
-            glUniform1i(dm->shAtlasUniform, 0);
-            glUniform4f(dm->shPicRectUniform, renderLayout->picU0, renderLayout->picV0,
-                        renderLayout->picU1, renderLayout->picV1);
-            glUniform2f(dm->shOffsetUVUniform,
-                        OVERLAY_SHADOW_OFFSET_DEG / (renderLayout->widthDeg > 1.0f ? renderLayout->widthDeg : 50.0f),
-                        OVERLAY_SHADOW_OFFSET_DEG / (paddedH > 0.5f ? paddedH : 10.0f));
-            glUniform1f(dm->shGlobalOpacityUniform, effOpacity);
-            // ~0.3 deg half-kernel step in atlas UV space -> ~0.6 deg soft blur
-            glUniform2f(dm->shBlurStepUVUniform, 6.0f / (float)DANMAKU_ATLAS_W,
-                        6.0f / (float)DANMAKU_ATLAS_H);
-            glBindVertexArray(dm->vao);
-            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, visible);
-
-            XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-            xrReleaseSwapchainImage(dm->shadowSwapchain, &rel);
+        if (!contentDirty && dm->shadowCacheValid && dm->shadowCacheVisible == visible) {
             drawnShadow = 1;
         }
+        else {
+            dm->shadowCacheValid = 0;
+            if (!instUploaded && visible > 0) {
+                glBindBuffer(GL_ARRAY_BUFFER, dm->instVbo);
+                glBufferSubData(GL_ARRAY_BUFFER, 0,
+                                (GLsizeiptr)((size_t)visible * sizeof(DanmakuGpuInstance)),
+                                dm->gpuInst);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            }
+            uint32_t shIdx = 0;
+            if (acquireAndWaitDanmakuChain(dm, dm->shadowSwapchain, frameMonoNs,
+                                           &shIdx, "danmaku shadow")) {
+                int shGpuSlot = gpuTimerStageBegin(ctx, GPU_STAGE_DANMAKU);
+                glBindFramebuffer(GL_FRAMEBUFFER, dm->fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                       dm->shadowImages[shIdx].image, 0);
+                glViewport(0, 0, DANMAKU_SHADOW_TEX_W, DANMAKU_SHADOW_TEX_H);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+
+                glUseProgram(dm->shadowProgram);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, dm->atlasTex);
+                glUniform1i(dm->shAtlasUniform, 0);
+                glUniform4f(dm->shPicRectUniform, renderLayout->picU0, renderLayout->picV0,
+                            renderLayout->picU1, renderLayout->picV1);
+                glUniform2f(dm->shOffsetUVUniform,
+                            OVERLAY_SHADOW_OFFSET_DEG / (renderLayout->widthDeg > 1.0f ? renderLayout->widthDeg : 50.0f),
+                            OVERLAY_SHADOW_OFFSET_DEG / (paddedH > 0.5f ? paddedH : 10.0f));
+                glUniform1f(dm->shGlobalOpacityUniform, effOpacity);
+                // ~0.3 deg half-kernel step in atlas UV space -> ~0.6 deg soft blur
+                glUniform2f(dm->shBlurStepUVUniform, 6.0f / (float)DANMAKU_ATLAS_W,
+                            6.0f / (float)DANMAKU_ATLAS_H);
+                glBindVertexArray(dm->vao);
+                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, visible);
+                gpuTimerStageEnd(ctx, GPU_STAGE_DANMAKU, shGpuSlot);
+
+                XrSwapchainImageReleaseInfo rel = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+                if (XR_SUCCEEDED(xrReleaseSwapchainImage(dm->shadowSwapchain, &rel))) {
+                    dm->shadowCacheValid = 1;
+                    dm->shadowCacheVisible = visible;
+                }
+                drawnShadow = 1;
+            }
+        }
+    }
+    else {
+        dm->shadowCacheValid = 0;
+    }
+
+    if (anyLayerSubmitted) {
+        dm->lastContentHash = contentHash;
+        dm->lastContentVisible = visible;
+        dm->lastContentTexW = texW;
+        dm->lastContentTexH = texH;
+        dm->lastContentEyeCount = eyeCount;
+        dm->lastContentShowOutline = showOutline;
+        dm->lastContentOutlineMode = outlineMode;
+        dm->lastContentAtlasRev = dm->atlasRevision;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);

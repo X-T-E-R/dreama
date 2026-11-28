@@ -134,27 +134,158 @@ static void testWarpNeverClimbsBackPastTheHeldRate(void) {
     CHECK_NEAR(rateChoose(120, QUEST3, N(QUEST3), 1, 85, 0), 120, 0);
 }
 
-static void testTheMultipleUnlessASteppedDownRateIsHeld(void) {
-    // A 60 fps stream lands on 120 with the 3D off, or on with nothing held
+static void testMultipleRateNeverStepsToUnevenCadence(void) {
+    // 30 fps on Pico {72, 90} and Quest 3 {72, 80, 90, 120}: 90 is 3x30,
+    // 72 and 80 are not integer multiples -> stay on 90 even when over budget
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 0, 0, 0), 90, 0);
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 1, 0, 0), 90, 0);
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 1, 90, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(30, PICO, N(PICO), 1, 72, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(30, QUEST3, N(QUEST3), 1, 90, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(30, QUEST3, N(QUEST3), 1, 72, 20.0f), 90, 0);
+    CHECK_NEAR(rateChoose(29.97f, PICO, N(PICO), 1, 90, 20.0f), 90, 0);
+
+    // 24 fps -> 72 (3x24) on Pico and Quest 3, stays on 72
+    CHECK_NEAR(rateChoose(24, PICO, N(PICO), 1, 72, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(24, QUEST3, N(QUEST3), 1, 72, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(23.976f, PICO, N(PICO), 1, 72, 20.0f), 72, 0);
+
+    // 60 fps on Quest 3 {72, 80, 90, 120}: 120 is 2x60, 90/80/72 are not
+    // integer multiples -> stay on 120 even over budget or with stale heldHz
     CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 0, 0, 0), 120, 0);
     CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 0, 0), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 120, 12.0f), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 0, 12.0f), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 90, 0), 120, 0);
+    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 72, 0), 120, 0);
+
+    // 45 fps on Quest 3 -> 90 (2x45), stays on 90
     CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 0, 0), 90, 0);
-    CHECK_NEAR(rateChoose(90, QUEST3, N(QUEST3), 1, 0, 0), 90, 0);
-    CHECK_NEAR(rateChoose(24, QUEST3, N(QUEST3), 1, 0, 0), 72, 0);
-    // A step down held below the multiple rules it out while the 3D is on
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 90, 0), 72, 0);
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 72, 0), 72, 0);
-    CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 80, 0), 72, 0);
-    // and with it off the multiple is back
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 0, 90, 30), 120, 0);
-    // A held rate at the multiple is not a step down
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 120, 0), 120, 0);
-    // The step down still applies from the multiple, one offered rate at a
-    // time, the way the budget asks with the rate in force as the held one
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 120, 9.0f), 90, 0);
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 0, 9.0f), 90, 0);
-    // and from there the nearest above, which already fits
-    CHECK_NEAR(rateChoose(60, QUEST3, N(QUEST3), 1, 90, 12.0f), 72, 0);
+    CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 90, 15.0f), 90, 0);
+    CHECK_NEAR(rateChoose(45, QUEST3, N(QUEST3), 1, 80, 0), 90, 0);
+
+    // 25/50/60 fps on Pico {72, 90}: no integer multiple offered -> rateForStream
+    // picks nearest above (72) and holds at floor
+    CHECK_NEAR(rateChoose(25, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(50, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(60, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
+
+    // When a headset offers multiple integer multiples (e.g. {72, 75, 90, 100, 120}),
+    // rateForStream already picks the lowest offered multiple and holds it.
+    const float multiRates[] = { 72, 75, 90, 100, 120 };
+    CHECK_NEAR(rateChoose(25, multiRates, N(multiRates), 1, 75, 20.0f), 75, 0);
+    CHECK_NEAR(rateChoose(50, multiRates, N(multiRates), 1, 100, 20.0f), 100, 0);
+
+    // Fractional float fps (29.97 / 23.976 / 59.94) is used ONLY when round(floatFps)
+    // matches streamFps so a defaulted aligned fps (e.g. 30.0 when ExoPlayer has no
+    // frame rate) can never override a real 24/25/60 fps stream.
+    CHECK_NEAR(rateEffectiveStreamFps(30, 29.97f), 29.97f, 1e-4);
+    CHECK(rateIsMultiple(90.0f, rateEffectiveStreamFps(30, 29.97f)));
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(30, 29.97f), PICO, N(PICO), 1, 90, 20.0f), 90, 0);
+    CHECK_NEAR(rateEffectiveStreamFps(24, 23.976f), 23.976f, 1e-4);
+    CHECK(rateIsMultiple(72.0f, rateEffectiveStreamFps(24, 23.976f)));
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(24, 23.976f), PICO, N(PICO), 1, 72, 20.0f), 72, 0);
+    CHECK_NEAR(rateEffectiveStreamFps(60, 59.94f), 59.94f, 1e-4);
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(60, 59.94f), QUEST3, N(QUEST3), 1, 120, 20.0f), 120, 0);
+    // Defaulted aligned fps (30.0f) must NOT override 24 / 25 / 60 fps or unknown (0)
+    CHECK_NEAR(rateEffectiveStreamFps(24, 30.0f), 24.0f, 1e-6);
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(24, 30.0f), PICO, N(PICO), 1, 0, 0), 72, 0);
+    CHECK_NEAR(rateEffectiveStreamFps(60, 30.0f), 60.0f, 1e-6);
+    CHECK_NEAR(rateEffectiveStreamFps(25, 30.0f), 25.0f, 1e-6);
+    CHECK_NEAR(rateEffectiveStreamFps(0, 30.0f), 0.0f, 1e-6);
+    // Fallback to integer streamFps when float fps is unavailable (0 / NaN)
+    CHECK_NEAR(rateEffectiveStreamFps(30, 0.0f), 30.0f, 1e-6);
+    CHECK_NEAR(rateEffectiveStreamFps(24, NAN), 24.0f, 1e-6);
+}
+
+static void testBudgetSumsAllGpuStages(void) {
+    RateBudget b;
+    int64_t now = 0;
+    uint64_t seq = 1;
+    rateBudgetStart(&b, now, 0);
+    int64_t period = (int64_t)(1e9 / 90.0);
+    int frames = (int)(RATE_WINDOW_NS / period);
+
+    // 1) 30 fps on 90 Hz (60 warp refreshes in 2 s):
+    //    warp 5 ms on every 3rd refresh, depth 4 ms on ONE of those warp refreshes ->
+    //    mean over warp refreshes is 5 + 4/60 ~= 5.067 ms (slightly above 5 ms, HELD).
+    int verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++, seq++) {
+        rateBudgetCpu(&b, 1900000L);
+        if (f % 3 == 0) {
+            rateBudgetGpuStage(&b, seq, 5000000L, 1);
+            if (f == 9) {
+                rateBudgetGpuStage(&b, seq, 4000000L, 0);
+            }
+        }
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
+    CHECK(verdict == RATE_WINDOW_HELD);
+    CHECK(b.gpuMs > 5.02f && b.gpuMs < 5.15f);
+    CHECK(b.lastGpuFrames >= 59 && b.lastGpuFrames <= 61);
+
+    // 2) 30 fps on 90 Hz with warp 5 ms on every 3rd refresh, depth 4 ms on 1 of every
+    //    9 refreshes (1/3 of warp refreshes -> +1.333 ms), danmaku 2 sub-queries
+    //    (1.0 + 1.5 ms = 2.5 ms) on every refresh, other 0.5 ms on every refresh ->
+    //    mean over warp refreshes = 5.0 + 1.333 + 2.5 + 0.5 = 9.333 ms (HELD at 90 Hz).
+    //    Also exercise out-of-order stage draining across adjacent sequence numbers.
+    verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++, seq++) {
+        rateBudgetCpu(&b, 1900000L);
+        if (f % 3 == 0) {
+            rateBudgetGpuStage(&b, seq, 5000000L, 1);
+        }
+        if (f % 9 == 0) {
+            rateBudgetGpuStage(&b, seq, 4000000L, 0);
+        }
+        // Two danmaku sub-queries + other on the same refresh (with 1-frame stagger on prev seq)
+        rateBudgetGpuStage(&b, seq, 1000000L, 0);
+        if (f > 0) {
+            rateBudgetGpuStage(&b, seq - 1, 1500000L, 0);
+        }
+        else {
+            rateBudgetGpuStage(&b, seq, 1500000L, 0);
+        }
+        rateBudgetGpuStage(&b, seq, 500000L, 0);
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
+    CHECK(verdict == RATE_WINDOW_HELD);
+    CHECK_NEAR(b.gpuMs, 9.333f, 0.15);
+
+    // 3) 30 fps on 90 Hz where warp refreshes cost 9 ms warp + 3 ms room = 12 ms ->
+    //    MUST report ~12 ms (SLIPPING at 90 Hz, NOT diluted to 4 ms across all 180 refreshes!).
+    verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++, seq++) {
+        rateBudgetCpu(&b, 1900000L);
+        if (f % 3 == 0) {
+            rateBudgetGpuStage(&b, seq, 9000000L, 1);
+            rateBudgetGpuStage(&b, seq, 3000000L, 0);
+        }
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
+    CHECK(verdict == RATE_WINDOW_SLIPPING);
+    CHECK_NEAR(b.gpuMs, 12.0f, 0.05);
+    CHECK_NEAR(b.frameMs, 12.0f, 0.05);
+
+    // 4) No warp in window (e.g. paused video with danmaku): falls back to mean
+    //    over refreshes with any GPU stage -> 12 ms -> SLIPPING.
+    verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++, seq++) {
+        rateBudgetCpu(&b, 1500000L);
+        rateBudgetGpuStage(&b, seq, 7000000L, 0);
+        rateBudgetGpuStage(&b, seq, 5000000L, 0);
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
+    CHECK(verdict == RATE_WINDOW_SLIPPING);
+    CHECK_NEAR(b.gpuMs, 12.0f, 0.05);
 }
 
 static void testFloorHolds(void) {
@@ -1015,13 +1146,14 @@ int main(void) {
     testWarpOnStartsAtTheStreamRate();
     testWarpOverBudgetStepsDownOne();
     testWarpNeverClimbsBackPastTheHeldRate();
-    testTheMultipleUnlessASteppedDownRateIsHeld();
+    testMultipleRateNeverStepsToUnevenCadence();
     testFloorHolds();
     testBudgetSettlesThenHolds();
     testBudgetNeedsWindowsInARow();
     testBudgetTakesTheSlowerSide();
     testBudgetIgnoresAFewWarps();
     testBudgetAddsTheRoom();
+    testBudgetSumsAllGpuStages();
     testBudgetCountsMissedRefreshes();
     testBudgetCountsABusyGpuByItsPace();
     testBudgetWithNothingMeasured();
