@@ -1650,6 +1650,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeNotifyNewVideo(JNIEnv* env, jo
     if (ctx != NULL) {
         atomic_fetch_add_explicit(&ctx->depthNewVideoSeq, 1, memory_order_release);
         atomic_fetch_add_explicit(&ctx->depthAlignResetSeq, 1, memory_order_release);
+        danmakuInvalidatePublishedLayout(ctx);
     }
 }
 

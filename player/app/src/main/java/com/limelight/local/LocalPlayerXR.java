@@ -226,6 +226,15 @@ public class LocalPlayerXR extends Activity
     private volatile boolean dmZoneDragging;
     private volatile float latestContentPhiUi;
     private volatile float latestScreenCenterElevUi;
+    private volatile float latestScreenPitchUi = Float.NaN;
+    private volatile float latestSubtitleBelowReserveUi;
+    // Worker-thread-only scratch buffers for zero-alloc native layout reads
+    private final float[] paletteNativeLayoutScratch =
+            new float[com.limelight.local.danmaku.NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT];
+    private final float[] paletteLastNativeLayoutRaw =
+            new float[com.limelight.local.danmaku.NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT];
+    private boolean paletteHasLastNativeLayout;
+    private com.limelight.local.danmaku.NativeDanmakuResolvedLayout paletteCachedNativeLayout;
     private boolean lastDmZoneHoverOnWorker;
     private boolean migrationToastChecked;
     private float lastU, lastV;
@@ -2072,12 +2081,17 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
-    public void onVrScreenCenterElevChanged(float elevDeg) {
+    public void onVrScreenGeometryChanged(float elevDeg, float pitchDeg,
+                                          float belowSubtitleReserveDeg) {
         latestScreenCenterElevUi = elevDeg;
+        latestScreenPitchUi = pitchDeg;
+        latestSubtitleBelowReserveUi = Math.max(0.0f, belowSubtitleReserveDeg);
         final XrRenderer r = renderer;
         postToPaletteWorker(() -> {
             if (palette != null) {
                 palette.setScreenCenterElevDeg(elevDeg);
+                palette.setScreenPitchDeg(pitchDeg);
+                palette.setBelowSubtitleReserveDeg(latestSubtitleBelowReserveUi);
                 syncDanmakuContextOnWorker();
                 // A9: Only attempt redraw while palette is open; PaletteRenderer.drawIfChanged
                 // hashes displayed layout values (not raw elevation) so dragging stays 0-redraw
@@ -2509,6 +2523,10 @@ public class LocalPlayerXR extends Activity
                     global, video, strings, cylOk, danmakuSupported, false,
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
             palette.setScreenCenterElevDeg(latestScreenCenterElevUi);
+            palette.setScreenPitchDeg(Float.isNaN(latestScreenPitchUi) ? null : latestScreenPitchUi);
+            palette.setBelowSubtitleReserveDeg(latestSubtitleBelowReserveUi);
+            paletteHasLastNativeLayout = false;
+            paletteCachedNativeLayout = null;
             palette.setSubtitleGlUnavailable(subtitleGlUnavailableUi);
             palette.setLocalSidecarPermissionNeeded(localSidecarPermissionNeededUi);
             palette.setCanOpenAllFilesSettings(canOpenAllFilesSettingsUi);
@@ -2844,6 +2862,26 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    private com.limelight.local.danmaku.NativeDanmakuResolvedLayout readPaletteNativeLayoutOnWorker(XrRenderer r) {
+        if (r == null) {
+            return null;
+        }
+        if (r.readDanmakuResolvedLayout(paletteNativeLayoutScratch)) {
+            if (!paletteHasLastNativeLayout
+                    || !java.util.Arrays.equals(paletteNativeLayoutScratch, paletteLastNativeLayoutRaw)) {
+                System.arraycopy(paletteNativeLayoutScratch, 0,
+                        paletteLastNativeLayoutRaw, 0, paletteNativeLayoutScratch.length);
+                paletteHasLastNativeLayout = true;
+                paletteCachedNativeLayout = com.limelight.local.danmaku.NativeDanmakuResolvedLayout
+                        .fromNativeArray(paletteNativeLayoutScratch);
+            }
+            return paletteCachedNativeLayout;
+        }
+        paletteHasLastNativeLayout = false;
+        paletteCachedNativeLayout = null;
+        return null;
+    }
+
     private void syncDanmakuContextOnWorker() {
         DanmakuSessionManager dm = danmakuManager;
         if (dm == null || palette == null) {
@@ -2851,31 +2889,17 @@ public class LocalPlayerXR extends Activity
         }
         GlobalPaletteSettings g = palette.getGlobal();
         danmakuMergeDuplicatesUi = g.getDanmakuMergeDuplicates();
-        dm.updateSettings(g);
-        int w = sessionW > 0 ? sessionW : 1920;
-        int h = sessionH > 0 ? sessionH : 1080;
-        StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
-        float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
-        palette.setVideoAspect(aspect);
-        palette.setContentPhiDeg(latestContentPhiUi);
-        palette.setScreenCenterElevDeg(latestScreenCenterElevUi);
-        XrRenderer r = renderer;
-        if (r != null) {
-            palette.setNativeDanmakuLayout(r.getDanmakuResolvedLayout());
-        }
-        boolean stereoOn = palette.getEffectiveStrength() != DepthStrength.OFF
-                || fmt != StereoSourceFormat.AUTO;
-        boolean inRoom = g.getEnvironment() == PaletteEnvironment.THEATER;
-        float curve = g.getScreenCurvaturePct() / 100.0f;
-        boolean screenCurved = palette.getCylinderSupported() && !inRoom
-                && curve > com.limelight.local.danmaku.DanmakuDepthMath.SCREEN_CURVE_EPS;
-        float screenRadiusM = screenCurved
-                ? com.limelight.local.danmaku.DanmakuDepthMath.screenCurvatureRadius(g.getScreenDistM(), curve)
-                : 0.0f;
-        dm.updateScreenAndStereo(
-                g.getScreenFovDeg(), aspect, g.getScreenDistM(), stereoOn, fmt,
-                palette.getCylinderSupported(), inRoom, latestScreenCenterElevUi,
-                screenCurved, screenRadiusM, null, 0.0f);
+        Float screenPitch = Float.isNaN(latestScreenPitchUi) ? null : latestScreenPitchUi;
+        com.limelight.local.danmaku.DanmakuContextSync.syncFromPalette(
+                palette,
+                dm,
+                sessionW,
+                sessionH,
+                latestContentPhiUi,
+                latestScreenCenterElevUi,
+                screenPitch,
+                latestSubtitleBelowReserveUi,
+                readPaletteNativeLayoutOnWorker(renderer));
         syncDanmakuPreviewOnWorker();
 
         if (!migrationToastChecked && globalPaletteStore != null) {
@@ -2918,7 +2942,7 @@ public class LocalPlayerXR extends Activity
         if (palette == null || paletteRenderer == null) {
             return;
         }
-        palette.setNativeDanmakuLayout(r.getDanmakuResolvedLayout());
+        palette.setNativeDanmakuLayout(readPaletteNativeLayoutOnWorker(r));
         int mask = palette.nativeRowMask();
         ByteBuffer sheet = paletteRenderer.drawIfChanged(palette);
         if (mask != lastPaletteRowMask) {

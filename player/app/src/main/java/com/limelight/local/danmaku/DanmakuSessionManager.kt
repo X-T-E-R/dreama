@@ -11,9 +11,12 @@ import com.limelight.binding.video.XrShared
 import com.limelight.local.DiagnosticLogSanitizer
 import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.LocalSidecarResolver
+import com.limelight.local.PaletteController
+import com.limelight.local.PaletteEnvironment
 import com.limelight.local.PluginPlayerSession
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.plugin.DanmakuItem
+import com.limelight.local.stream.DepthStrength
 import java.io.Closeable
 import java.io.InputStream
 import java.util.Locale
@@ -24,6 +27,81 @@ import java.util.concurrent.atomic.AtomicLong
 /** Opens a non-plugin local or WebDAV sidecar `.xml` stream (implemented in audited host layer). */
 fun interface SidecarXmlStreamOpener {
     fun open(videoUri: Uri?, xmlUrl: String, headers: Map<String, String>): InputStream?
+}
+
+/** Sink updated by [DanmakuContextSync.syncFromPalette]; implemented by [DanmakuSessionManager] and [DanmakuEngine]. */
+interface DanmakuContextSink {
+    fun applySyncedDanmakuContext(
+        global: GlobalPaletteSettings,
+        fovDeg: Float,
+        aspect: Float,
+        distM: Float,
+        stereoActive: Boolean,
+        sourceFormat: StereoSourceFormat,
+        cylinderSupported: Boolean,
+        roomOn: Boolean,
+        screenCenterElevDeg: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        screenPitchDeg: Float?,
+        belowTopOffsetDeg: Float,
+    )
+}
+
+/**
+ * Production bridge syncing [PaletteController] and [DanmakuContextSink] from live screen
+ * curvature, elevation, pitch, and under-screen subtitle reserve (called by `LocalPlayerXR`).
+ */
+object DanmakuContextSync {
+    @JvmStatic
+    fun syncFromPalette(
+        palette: PaletteController,
+        sink: DanmakuContextSink,
+        videoWidth: Int,
+        videoHeight: Int,
+        contentPhiDeg: Float,
+        screenCenterElevDeg: Float,
+        screenPitchDeg: Float?,
+        belowSubtitleReserveDeg: Float,
+        nativeLayout: NativeDanmakuResolvedLayout?,
+    ) {
+        val g = palette.global
+        val w = if (videoWidth > 0) videoWidth else 1920
+        val h = if (videoHeight > 0) videoHeight else 1080
+        val fmt = palette.effectiveSourceFormat
+        val aspect = PaletteController.effectiveVideoAspect(w, h, fmt)
+        val effReserve = if (belowSubtitleReserveDeg > 0.0f) belowSubtitleReserveDeg else 0.0f
+        palette.videoAspect = aspect
+        palette.contentPhiDeg = contentPhiDeg
+        palette.screenCenterElevDeg = screenCenterElevDeg
+        palette.screenPitchDeg = screenPitchDeg
+        palette.belowSubtitleReserveDeg = effReserve
+        palette.nativeDanmakuLayout = nativeLayout
+        val stereoOn = palette.effectiveStrength != DepthStrength.OFF || fmt != StereoSourceFormat.AUTO
+        val inRoom = g.environment == PaletteEnvironment.THEATER
+        val curve = g.screenCurvaturePct / 100.0f
+        val screenCurved = palette.cylinderSupported && !inRoom && curve > DanmakuDepthMath.SCREEN_CURVE_EPS
+        val screenRadiusM = if (screenCurved) {
+            DanmakuDepthMath.screenCurvatureRadius(g.screenDistM, curve)
+        } else {
+            0.0f
+        }
+        sink.applySyncedDanmakuContext(
+            global = g,
+            fovDeg = g.screenFovDeg,
+            aspect = aspect,
+            distM = g.screenDistM,
+            stereoActive = stereoOn,
+            sourceFormat = fmt,
+            cylinderSupported = palette.cylinderSupported,
+            roomOn = inRoom,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenCurved = screenCurved,
+            screenRadiusM = screenRadiusM,
+            screenPitchDeg = screenPitchDeg,
+            belowTopOffsetDeg = effReserve,
+        )
+    }
 }
 
 /**
@@ -49,7 +127,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
     private val onSupportChanged: (supported: Boolean) -> Unit,
     private val onLoadFailedChanged: (failed: Boolean) -> Unit,
     private val onWindowEmptyChanged: (empty: Boolean) -> Unit = {},
-) : DanmakuPlaybackSink, Closeable {
+) : DanmakuPlaybackSink, DanmakuContextSink, Closeable {
     private val appContext = context.applicationContext
     private val thread = HandlerThread("depth3d-danmaku").apply { start() }
     private val handler = Handler(thread.looper)
@@ -83,8 +161,11 @@ class DanmakuSessionManager @JvmOverloads constructor(
         },
     )
 
-    // Pre-allocated JNI instance transfer buffer (used exclusively on danmaku thread)
+    // Pre-allocated JNI transfer & native-layout polling buffers (worker thread only; zero per-tick alloc)
     private val packedInstances = FloatArray(XrShared.DANMAKU_MAX_ITEMS * XrShared.DANMAKU_INSTANCE_FLOATS)
+    private val nativeLayoutScratch = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+    private val lastNativeLayoutRaw = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+    private var hasLastNativeLayoutRaw: Boolean = false
 
     // Latest playback position & renderer published lock-free from main / render threads
     @Volatile private var rendererRef: XrRenderer? = null
@@ -113,6 +194,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
     fun attachRenderer(renderer: XrRenderer?) {
         rendererRef = renderer
         post {
+            hasLastNativeLayoutRaw = false
             if (renderer != null) {
                 renderer.clearDanmakuAtlas()
                 engine.onSeek(latestMediaMs)
@@ -170,6 +252,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
         post {
+            hasLastNativeLayoutRaw = false
             firstItemLoggedForItem = false
             lastZeroVisibleReason = null
             engine.resetForNewItem(startMediaMs)
@@ -214,6 +297,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
         post {
+            hasLastNativeLayoutRaw = false
             firstItemLoggedForItem = false
             lastZeroVisibleReason = null
             engine.resetForNewItem(startMediaMs)
@@ -282,6 +366,38 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 scheduleNextTickIfNeeded()
             }
         }
+    }
+
+    override fun applySyncedDanmakuContext(
+        global: GlobalPaletteSettings,
+        fovDeg: Float,
+        aspect: Float,
+        distM: Float,
+        stereoActive: Boolean,
+        sourceFormat: StereoSourceFormat,
+        cylinderSupported: Boolean,
+        roomOn: Boolean,
+        screenCenterElevDeg: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        screenPitchDeg: Float?,
+        belowTopOffsetDeg: Float,
+    ) {
+        updateSettings(global)
+        updateScreenAndStereo(
+            fovDeg = fovDeg,
+            aspect = aspect,
+            distM = distM,
+            stereoActive = stereoActive,
+            sourceFormat = sourceFormat,
+            cylinderSupported = cylinderSupported,
+            roomOn = roomOn,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenCurved = screenCurved,
+            screenRadiusM = screenRadiusM,
+            screenPitchDeg = screenPitchDeg,
+            belowTopOffsetDeg = belowTopOffsetDeg,
+        )
     }
 
     fun updateSettings(global: GlobalPaletteSettings) {
@@ -444,10 +560,25 @@ class DanmakuSessionManager @JvmOverloads constructor(
         val xr = rendererRef
         engine.updateContentPhi(latestContentPhiDeg)
 
-        // Single source of truth: pull native's resolved zone layout (including real 3D screen
-        // curvature/pitch/roll, subtitle+bar stack, and live drag) before sizing rasterizer/lanes.
+        // Single source of truth: read native's resolved zone layout into a reused scratch buffer,
+        // compare in place, and allocate/adopt only when the raw layout payload actually changed.
         val nativeLayoutChanged = if (xr != null) {
-            engine.applyNativeResolvedLayout(xr.getDanmakuResolvedLayout())
+            if (xr.readDanmakuResolvedLayout(nativeLayoutScratch)) {
+                if (!hasLastNativeLayoutRaw || !nativeLayoutScratch.contentEquals(lastNativeLayoutRaw)) {
+                    nativeLayoutScratch.copyInto(lastNativeLayoutRaw)
+                    hasLastNativeLayoutRaw = true
+                    engine.applyNativeResolvedLayout(
+                        NativeDanmakuResolvedLayout.fromNativeArray(nativeLayoutScratch),
+                    )
+                } else {
+                    false
+                }
+            } else if (hasLastNativeLayoutRaw) {
+                hasLastNativeLayoutRaw = false
+                engine.applyNativeResolvedLayout(null)
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -560,7 +691,6 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 s.surroundElevDeg,
                 s.surroundRadiusM,
                 snapZone.effectivePos.nativeCode,
-                snapZone.rows,
                 snapZone.widthDeg,
                 snapZone.heightDeg,
                 snapTexMarginDeg,

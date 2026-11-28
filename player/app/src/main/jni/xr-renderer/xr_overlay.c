@@ -3288,6 +3288,27 @@ static int projectDirOntoScreenRelDeg(Vec3 anchorPos, XrPosef screenPose,
     return 1;
 }
 
+static int evalBandEdgeOnScreen(Vec3 anchorPos, XrPosef screenPose,
+                                float effScreenW, float effRadius, int effCurved, float dRef,
+                                XrQuaternionf bandOri, float thRad, float phRad,
+                                float* outRelDeg, float* outWorldElevDeg) {
+    float cPh = cosf(phRad);
+    Vec3 uB = { cPh * sinf(thRad), sinf(phRad), -cPh * cosf(thRad) };
+    Vec3 wDir = vecNorm(quatRotate(bandOri, uB));
+    return projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW, effRadius, effCurved,
+                                      dRef, wDir, outRelDeg, outWorldElevDeg);
+}
+
+static void accumAvoidSample(float rel, float wElev, int* ioAny,
+                             float* ioRelTop, float* ioRelBot,
+                             float* ioWorldTop, float* ioWorldBot) {
+    if (!(*ioAny) || rel > *ioRelTop) *ioRelTop = rel;
+    if (!(*ioAny) || rel < *ioRelBot) *ioRelBot = rel;
+    if (!(*ioAny) || wElev > *ioWorldTop) *ioWorldTop = wElev;
+    if (!(*ioAny) || wElev < *ioWorldBot) *ioWorldBot = wElev;
+    *ioAny = 1;
+}
+
 void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
                                                    const OverlayDanmakuZoneLayout* layout,
                                                    int subtitleBelowActive,
@@ -3345,40 +3366,65 @@ void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
     XrQuaternionf bandOri = surroundBandOrientation(bandYawRad, degToRad(bandCenterElev));
 
     // Project the true great-circle band top & bottom edges directly onto the 3D screen surface
-    // (flat plane or coaxial cylinder in screenPose's frame) per column: exact for flat, curved,
-    // tilted, and rolled screens. Sample both uniform band angles theta AND every screen column
-    // azimuth so narrow or extreme off-centre overlaps are never missed.
+    // (flat plane or coaxial cylinder in screenPose's frame):
+    // 1. Sample 65 uniform band angles theta across [-bandHalfSpan, +bandHalfSpan]; wherever
+    //    consecutive samples cross between inside and outside the screen, bisect 20 iterations
+    //    (~2 micro-deg) to pin the exact crossing against slanted pitched/rolled screen sides.
+    // 2. Also sample 17 screen-column azimuths for exact vertical unrolled screen edge hits.
+    // Together these match dense 3D plane/cylinder truth within < 0.05 deg across flat, curved,
+    // pitched, and rolled screens.
     int anyOverlap = 0;
     float relTop = -90.0f;
     float relBot = 90.0f;
     float footTopWorld = -90.0f;
     float footBotWorld = 90.0f;
+    float effRadius = effCurved ? screenRadius : 0.0f;
 
     const float edgePhis[2] = { bandHalfH, -bandHalfH };
-    // 1. 65 uniform samples along theta in [-bandHalfSpan, +bandHalfSpan] (includes exact corners & centre)
-    for (int i = 0; i <= 64; i++) {
-        float th = degToRad(-bandHalfSpan + (2.0f * bandHalfSpan * (float)i) / 64.0f);
-        float sTh = sinf(th);
-        float cTh = cosf(th);
-        for (int pi = 0; pi < 2; pi++) {
-            float ph = degToRad(edgePhis[pi]);
-            float cPh = cosf(ph);
-            Vec3 uB = { cPh * sTh, sinf(ph), -cPh * cTh };
-            Vec3 wDir = vecNorm(quatRotate(bandOri, uB));
+    // 1. 65 uniform samples along theta in [-bandHalfSpan, +bandHalfSpan] + 20-step crossing bisection
+    for (int pi = 0; pi < 2; pi++) {
+        float ph = degToRad(edgePhis[pi]);
+        float prevTh = 0.0f;
+        int prevInside = 0;
+        for (int i = 0; i <= 64; i++) {
+            float th = degToRad(-bandHalfSpan + (2.0f * bandHalfSpan * (float)i) / 64.0f);
             float rel = 0.0f, wElev = 0.0f;
-            if (projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW,
-                                           effCurved ? screenRadius : 0.0f, effCurved,
-                                           dRef, wDir, &rel, &wElev)) {
-                if (!anyOverlap || rel > relTop) relTop = rel;
-                if (!anyOverlap || rel < relBot) relBot = rel;
-                if (!anyOverlap || wElev > footTopWorld) footTopWorld = wElev;
-                if (!anyOverlap || wElev < footBotWorld) footBotWorld = wElev;
-                anyOverlap = 1;
+            int curInside = evalBandEdgeOnScreen(anchorPos, screenPose, effScreenW, effRadius,
+                                                 effCurved, dRef, bandOri, th, ph, &rel, &wElev);
+            if (curInside) {
+                accumAvoidSample(rel, wElev, &anyOverlap, &relTop, &relBot,
+                                 &footTopWorld, &footBotWorld);
             }
+            if (i > 0 && curInside != prevInside) {
+                float thIn = prevInside ? prevTh : th;
+                float thOut = prevInside ? th : prevTh;
+                float bestRel = 0.0f, bestW = 0.0f;
+                int haveBest = 0;
+                for (int bi = 0; bi < 20; bi++) {
+                    float mid = 0.5f * (thIn + thOut);
+                    float mRel = 0.0f, mW = 0.0f;
+                    if (evalBandEdgeOnScreen(anchorPos, screenPose, effScreenW, effRadius,
+                                             effCurved, dRef, bandOri, mid, ph, &mRel, &mW)) {
+                        thIn = mid;
+                        bestRel = mRel;
+                        bestW = mW;
+                        haveBest = 1;
+                    }
+                    else {
+                        thOut = mid;
+                    }
+                }
+                if (haveBest) {
+                    accumAvoidSample(bestRel, bestW, &anyOverlap, &relTop, &relBot,
+                                     &footTopWorld, &footBotWorld);
+                }
+            }
+            prevTh = th;
+            prevInside = curInside;
         }
     }
 
-    // 2. 17 samples aligned to the screen's own columns (u in [0..1]) so left/right screen edges are exact
+    // 2. 17 samples aligned to the screen's own columns (u in [0..1])
     float halfCurvAngle = effCurved ? (0.5f * cylinderAngle(effScreenW, screenRadius)) : 0.0f;
     for (int i = 0; i <= 16; i++) {
         float u = (float)i / 16.0f;
@@ -3415,13 +3461,10 @@ void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
             Vec3 wDir = { -cE * sinf(yRad), sinf(eRad), -cE * cosf(yRad) };
             float rel = 0.0f, wElev = 0.0f;
             if (projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW,
-                                           effCurved ? screenRadius : 0.0f, effCurved,
+                                           effRadius, effCurved,
                                            dRef, wDir, &rel, &wElev)) {
-                if (!anyOverlap || rel > relTop) relTop = rel;
-                if (!anyOverlap || rel < relBot) relBot = rel;
-                if (!anyOverlap || wElev > footTopWorld) footTopWorld = wElev;
-                if (!anyOverlap || wElev < footBotWorld) footBotWorld = wElev;
-                anyOverlap = 1;
+                accumAvoidSample(rel, wElev, &anyOverlap, &relTop, &relBot,
+                                 &footTopWorld, &footBotWorld);
             }
         }
     }
@@ -4744,12 +4787,11 @@ void danmakuPipelineInit(DanmakuFramePipeline* pipe) {
 }
 
 int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
-                                    int snapEffectivePos, int snapRows,
+                                    int snapEffectivePos,
                                     float snapWidthDeg, float snapHeightDeg,
                                     float snapTexMarginDeg,
                                     const OverlayDanmakuZoneLayout* renderLayout,
                                     float* ioX, float* ioY, float* ioW, float* ioH) {
-    (void)snapRows;
     if (it == NULL || renderLayout == NULL || ioX == NULL || ioY == NULL
             || ioW == NULL || ioH == NULL) {
         return 1;
@@ -4770,7 +4812,9 @@ int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
             if (maxBot < 1) maxBot = 1;
         }
         else if (effPos == DANMAKU_POS_SURROUND) {
-            maxBot = 1;
+            // At 1 effective SURROUND row, fixed comments are skipped so scrolling row 0 never
+            // runs over a centered fixed comment on the lone row.
+            maxBot = effRows <= 1 ? 0 : 1;
         }
         if (it->trackIndex >= maxBot) {
             return 0;
@@ -4783,7 +4827,7 @@ int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
             if (maxTop < 1) maxTop = 1;
         }
         else if (effPos == DANMAKU_POS_SURROUND) {
-            maxTop = 1;
+            maxTop = effRows <= 1 ? 0 : 1;
         }
         if (it->trackIndex >= maxTop) {
             return 0;
@@ -4872,7 +4916,6 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         pipe->paused = snapshot->paused ? 1 : 0;
         pipe->hasLayoutMeta = snapshot->hasLayoutMeta ? 1 : 0;
         pipe->layoutEffectivePos = snapshot->layoutEffectivePos;
-        pipe->layoutRows = snapshot->layoutRows;
         pipe->layoutWidthDeg = snapshot->layoutWidthDeg;
         pipe->layoutHeightDeg = snapshot->layoutHeightDeg;
         pipe->layoutTexMarginDeg = snapshot->layoutTexMarginDeg;
@@ -4953,7 +4996,7 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         float w = it->w;
         float h = it->h;
         if (pipe->hasLayoutMeta && snapshot != NULL && snapshot->renderLayout != NULL) {
-            if (!overlayRemapDanmakuItemToLayout(it, pipe->layoutEffectivePos, pipe->layoutRows,
+            if (!overlayRemapDanmakuItemToLayout(it, pipe->layoutEffectivePos,
                                                  pipe->layoutWidthDeg, pipe->layoutHeightDeg,
                                                  pipe->layoutTexMarginDeg, snapshot->renderLayout,
                                                  &x, &y, &w, &h)) {

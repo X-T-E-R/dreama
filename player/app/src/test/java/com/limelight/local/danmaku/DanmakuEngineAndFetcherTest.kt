@@ -2470,11 +2470,13 @@ class DanmakuEngineAndFetcherTest {
         assertNotNull(decoded)
         assertTrue(decoded!!.matches(s5))
 
-        // Hand off to engine while 5 comments are live -> disappeared lanes 1..4 dropped cleanly,
-        // surviving lane 0 & bottom lane 0 re-projected to 1-row paddedH with exact 1:1 glyph height!
+        // Hand off to engine while 5 comments are live -> disappeared lanes 1..4 AND fixed BOTTOM
+        // are dropped cleanly at 1 SURROUND row (scrolling row 0 never runs over a fixed comment),
+        // and surviving lane 0 re-projects to 1-row paddedH with exact 1:1 glyph height!
         assertTrue(eng.applyNativeResolvedLayout(decoded))
         val mAfter1 = eng.computeLayoutMetrics()
         assertEquals(1, mAfter1.scrollTrackCount)
+        assertEquals(0, mAfter1.bottomTrackCount)
         assertEquals(88, mAfter1.texH)
         val survivingScroll = eng.activeItems.filter { it.mode == DanmakuMode.SCROLL }
         assertEquals(listOf(0), survivingScroll.map { it.trackIndex })
@@ -2482,9 +2484,7 @@ class DanmakuEngineAndFetcherTest {
         val paddedH1 = nativeLay1.heightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
         assertEquals(mAfter1.pitchDeg, survivingScroll[0].hNormInArea * paddedH1, 1e-4f)
         assertEquals((1.0f + 0.25f) / paddedH1, survivingScroll[0].yNormInArea, 1e-5f)
-        val survivingBot = eng.activeItems.first { it.mode == DanmakuMode.BOTTOM }
-        assertEquals(mAfter1.pitchDeg, survivingBot.hNormInArea * paddedH1, 1e-4f)
-        assertEquals((1.0f + nativeLay1.heightDeg - 0.25f - mAfter1.pitchDeg) / paddedH1, survivingBot.yNormInArea, 1e-5f)
+        assertTrue("Fixed BOTTOM comment must be dropped at 1 SURROUND row", eng.activeItems.none { it.mode == DanmakuMode.BOTTOM })
         eng.commitPublishedSnapshot()
 
         // Stale request-tag guard: if user switches to ABOVE (3 rows) before native ticks,
@@ -2555,5 +2555,228 @@ class DanmakuEngineAndFetcherTest {
         val palLay = palette.computeCurrentZoneLayout()
         assertEquals(1, palLay.rows)
         assertEquals(88, palLay.texH)
+    }
+
+    @Test
+    fun round2ProductionContextSyncFallbackRowCapAndSingleRowSurroundRule() {
+        // 1. Production entry point (DanmakuContextSync.syncFromPalette — called by LocalPlayerXR):
+        //    real screen curvature, elevation, pitch, and belowSubtitleReserveDeg flow into BOTH
+        //    PaletteController AND DanmakuEngine without injecting values directly into the engine!
+        run {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            val palette90 = com.limelight.local.PaletteController(
+                initialGlobal = com.limelight.local.GlobalPaletteSettings(
+                    danmakuPosition = DanmakuPosition.SURROUND,
+                    dmAboveRows = 5,
+                    danmakuSize = TextSizeTier.MEDIUM,
+                    screenFovDeg = 90.0f,
+                    screenDistM = 3.0f,
+                    screenCurvaturePct = 60,
+                ),
+                cylinderSupported = true,
+            )
+            // Offline/fallback sync (nativeLayout = null) through the production call path:
+            DanmakuContextSync.syncFromPalette(
+                palette = palette90,
+                sink = eng,
+                videoWidth = 1920,
+                videoHeight = 1080,
+                contentPhiDeg = 0.0f,
+                screenCenterElevDeg = 0.0f,
+                screenPitchDeg = 0.0f,
+                belowSubtitleReserveDeg = 5.2f,
+                nativeLayout = null,
+            )
+            val pLay90 = palette90.computeCurrentZoneLayout()
+            val eLay90 = eng.computeZoneLayout()
+            assertEquals("Production sync: 90 deg curved 3 m sub palette rows", 1, pLay90.rows)
+            assertEquals("Production sync: 90 deg curved 3 m sub palette texH", 88, pLay90.texH)
+            assertEquals("Production sync: 90 deg curved 3 m sub engine rows", 1, eLay90.rows)
+            assertEquals("Production sync: 90 deg curved 3 m sub engine texH", 88, eLay90.texH)
+
+            // Pitched 70 deg curved 4.5 m with pitch 10 deg and subtitles through production sync:
+            val palette70 = com.limelight.local.PaletteController(
+                initialGlobal = com.limelight.local.GlobalPaletteSettings(
+                    danmakuPosition = DanmakuPosition.SURROUND,
+                    dmAboveRows = 5,
+                    danmakuSize = TextSizeTier.MEDIUM,
+                    screenFovDeg = 70.0f,
+                    screenDistM = 4.5f,
+                    screenCurvaturePct = 60,
+                ),
+                cylinderSupported = true,
+            )
+            DanmakuContextSync.syncFromPalette(
+                palette = palette70,
+                sink = eng,
+                videoWidth = 1920,
+                videoHeight = 1080,
+                contentPhiDeg = 0.0f,
+                screenCenterElevDeg = -10.0f,
+                screenPitchDeg = 10.0f,
+                belowSubtitleReserveDeg = 4.5f,
+                nativeLayout = null,
+            )
+            val pLay70 = palette70.computeCurrentZoneLayout()
+            val eLay70 = eng.computeZoneLayout()
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette rows", 3, pLay70.rows)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette texH", 164, pLay70.texH)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine rows", 3, eLay70.rows)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine texH", 164, eLay70.texH)
+        }
+
+        // 2. Drag-release transition window: 5-row SURROUND, 90 deg curved 3 m with subtitles.
+        //    Even when fallback alone would compute 5 rows (e.g. rolled screen or pre-reserve frame),
+        //    after drag release while native still echoes reqSurroundManual=true (request mismatch),
+        //    engine caps fallback at the last adopted native row count (1 row) -> ZERO comments
+        //    assigned to lanes 1..4 that native would drop, and ZERO comments lost on re-adoption!
+        run {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock, deferSlotRelease = true)
+            val palette = com.limelight.local.PaletteController(
+                initialGlobal = com.limelight.local.GlobalPaletteSettings(
+                    danmakuPosition = DanmakuPosition.SURROUND,
+                    dmAboveRows = 5,
+                    danmakuSize = TextSizeTier.MEDIUM,
+                    screenFovDeg = 90.0f,
+                    screenDistM = 3.0f,
+                    screenCurvaturePct = 60,
+                    dmSurroundManual = false,
+                ),
+                cylinderSupported = true,
+            )
+            // Deliberately omit subtitle reserve in fallback (simulating a rolled-screen reduction
+            // that only native's real 3D edge profile knows about: fallback alone wants 5 rows!).
+            DanmakuContextSync.syncFromPalette(
+                palette = palette,
+                sink = eng,
+                videoWidth = 1920,
+                videoHeight = 1080,
+                contentPhiDeg = 0.0f,
+                screenCenterElevDeg = 0.0f,
+                screenPitchDeg = 0.0f,
+                belowSubtitleReserveDeg = 0.0f,
+                nativeLayout = null,
+            )
+            assertEquals("Baseline fallback without subtitle/roll info wants 5 rows", 5, eng.computeZoneLayout().rows)
+
+            // Native adopts 1 row / 88 px (auto SURROUND)
+            val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+            val lay1 = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 90.0f,
+                screenVFovDeg = vFov90,
+                requestedRows = 5,
+                fontDeg = 1.4f,
+                screenDistM = 3.0f,
+                belowTopOffsetDeg = 5.2f,
+                screenCurved = true,
+                screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
+            )
+            assertEquals(1, lay1.rows)
+            val nativeAuto1 = NativeDanmakuResolvedLayout(
+                layout = lay1,
+                liveDrag = false,
+                reqPos = DanmakuPosition.SURROUND,
+                reqArea = DanmakuArea.HALF,
+                reqRows = 5,
+                reqFontDeg = 1.4f,
+                reqOverhangDeg = 0.0f,
+                reqGapDeg = 0.0f,
+                reqSurroundManual = false,
+            )
+            assertTrue(eng.applyNativeResolvedLayout(nativeAuto1))
+            assertEquals(1, eng.computeZoneLayout().rows)
+            // Identical layout on subsequent worker tick returns false (zero redundant work)
+            assertFalse(eng.applyNativeResolvedLayout(nativeAuto1.copy()))
+
+            // Now simulate drag-release window: native echoes reqSurroundManual=true (liveDrag=false)
+            // while Kotlin has settings.surroundManual=false -> request tag does NOT match!
+            val nativeEchoManual = nativeAuto1.copy(reqSurroundManual = true)
+            assertFalse(nativeEchoManual.matches(eng.currentSettings))
+            assertFalse(eng.applyNativeResolvedLayout(nativeEchoManual))
+            val duringMismatch = eng.computeZoneLayout()
+            assertEquals("Mismatch window must cap fallback at last adopted native rows (1)", 1, duringMismatch.rows)
+            assertEquals("Mismatch window texH must stay 88", 88, duringMismatch.texH)
+
+            // Ingest 5 simultaneous comments during the mismatch window: ONLY lane 0 may spawn!
+            eng.ingestWindowItems(
+                listOf(
+                    DanmakuRawItem(101L, 100L, "c0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                    DanmakuRawItem(102L, 100L, "c1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                    DanmakuRawItem(103L, 100L, "c2", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                    DanmakuRawItem(104L, 100L, "c3", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                    DanmakuRawItem(105L, 100L, "c4", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                ),
+                windowIndex = 0,
+            )
+            eng.step(0L)
+            clock.advance(100L)
+            val stepRes = eng.step(100L)
+            stepRes.newlySpawned.forEach { it.rasterized = true }
+            assertEquals("Only row 0 may be assigned during mismatch window", 1, eng.activeItems.size)
+            assertTrue("Zero comments assigned to rows >= 1", eng.activeItems.all { it.trackIndex == 0 })
+
+            // Native catches up and echoes matching reqSurroundManual=false, rows=1 -> ZERO comments deleted!
+            val survivingId = eng.activeItems[0].runtimeId
+            assertFalse(eng.applyNativeResolvedLayout(nativeAuto1))
+            assertEquals(1, eng.activeItems.size)
+            assertEquals(survivingId, eng.activeItems[0].runtimeId)
+        }
+
+        // 3. Single-row SURROUND collision rule: at 1 effective row, fixed TOP & BOTTOM comments are
+        //    skipped cleanly so scrolling row 0 never runs over a centered fixed comment; once rows >= 2,
+        //    fixed TOP & BOTTOM resume normally.
+        run {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            eng.updateScreenContext(
+                fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+                screenCurved = true, screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
+                belowTopOffsetDeg = 5.2f,
+            )
+            eng.updateSettings(DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5))
+            val m1 = eng.computeLayoutMetrics()
+            assertEquals(1, m1.scrollTrackCount)
+            assertEquals(0, m1.bottomTrackCount)
+
+            eng.ingestWindowItems(
+                listOf(
+                    DanmakuRawItem(201L, 100L, "scroll-row0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                    DanmakuRawItem(202L, 100L, "top-skipped", mode = DanmakuMode.TOP, windowIndex = 0),
+                    DanmakuRawItem(203L, 100L, "bot-skipped", mode = DanmakuMode.BOTTOM, windowIndex = 0),
+                ),
+                windowIndex = 0,
+            )
+            eng.step(0L)
+            clock.advance(100L)
+            eng.step(100L)
+            assertEquals(listOf(DanmakuMode.SCROLL), eng.activeItems.map { it.mode })
+            assertEquals(0, eng.totalDroppedCount)
+
+            // Expand back to 3 rows (subtitles off) -> fixed TOP & BOTTOM resume cleanly!
+            eng.updateScreenContext(
+                fovDeg = 50.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+                screenCurved = false, screenRadiusM = 0.0f, belowTopOffsetDeg = 0.0f,
+            )
+            eng.updateSettings(DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 3))
+            val m3 = eng.computeLayoutMetrics()
+            assertEquals(3, m3.scrollTrackCount)
+            assertEquals(1, m3.bottomTrackCount)
+            eng.ingestWindowItems(
+                listOf(
+                    DanmakuRawItem(204L, 300L, "top-ok", mode = DanmakuMode.TOP, windowIndex = 0),
+                    DanmakuRawItem(205L, 300L, "bot-ok", mode = DanmakuMode.BOTTOM, windowIndex = 0),
+                ),
+                windowIndex = 0,
+            )
+            clock.advance(200L)
+            eng.step(300L)
+            assertTrue(eng.activeItems.any { it.mode == DanmakuMode.TOP && it.displayText == "top-ok" })
+            assertTrue(eng.activeItems.any { it.mode == DanmakuMode.BOTTOM && it.displayText == "bot-ok" })
+        }
     }
 }

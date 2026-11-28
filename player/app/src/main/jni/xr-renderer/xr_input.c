@@ -4797,6 +4797,8 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         out[IN_PALETTE_NEAR_RAY] = ctx->paletteNearRayActive ? 1.0f : 0.0f;
         out[IN_PALETTE_UNTRACKED_TOAST] = ctx->paletteUntrackedToastOut ? 1.0f : 0.0f;
         out[IN_SCREEN_CENTER_ELEV_TENTHS] = roundf(ctx->danmaku.drawnScreenCenterElevDeg * 10.0f);
+        out[IN_SCREEN_PITCH_TENTHS] = roundf(ctx->danmaku.drawnScreenPitchDeg * 10.0f);
+        out[IN_SUBTITLE_BELOW_RESERVE_TENTHS] = roundf(ctx->danmaku.drawnSubtitleBelowReserveDeg * 10.0f);
         ctx->paletteRaiseToggledOut = 0;
         ctx->paletteShownByRaiseOut = 0;
         ctx->paletteLeftHandHintOut = 0;

@@ -971,7 +971,6 @@ typedef struct {
     // Layout the active snapshot's normalized rects were computed against (0 when unspecified)
     int hasLayoutMeta;
     int layoutEffectivePos;
-    int layoutRows;
     float layoutWidthDeg;
     float layoutHeightDeg;
     float layoutTexMarginDeg;
@@ -991,7 +990,6 @@ typedef struct {
     // Snapshot source layout metadata + current frame's resolved render layout for zero-squash remap
     int hasLayoutMeta;
     int layoutEffectivePos;
-    int layoutRows;
     float layoutWidthDeg;
     float layoutHeightDeg;
     float layoutTexMarginDeg;
@@ -1003,7 +1001,7 @@ typedef struct {
 // Returns 1 to draw (with updated *ioX/*ioY/*ioW/*ioH keeping 1:1 glyph aspect), or 0 to drop
 // items whose lane disappeared or whose effective position switched.
 int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
-                                    int snapEffectivePos, int snapRows,
+                                    int snapEffectivePos,
                                     float snapWidthDeg, float snapHeightDeg,
                                     float snapTexMarginDeg,
                                     const OverlayDanmakuZoneLayout* renderLayout,

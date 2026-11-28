@@ -424,9 +424,20 @@ void danmakuInit(XrCtx* ctx) {
     dm->drawnMidDistM = 1.95f;
 }
 
+void danmakuInvalidatePublishedLayout(XrCtx* ctx) {
+    if (ctx == NULL || !ctx->danmaku.lockReady) {
+        return;
+    }
+    DanmakuState* dm = &ctx->danmaku;
+    pthread_mutex_lock(&dm->lock);
+    dm->publishedLayoutValid = 0;
+    pthread_mutex_unlock(&dm->lock);
+}
+
 void danmakuDestroy(XrCtx* ctx) {
     if (ctx == NULL) return;
     DanmakuState* dm = &ctx->danmaku;
+    dm->publishedLayoutValid = 0;
     cleanupDanmakuGlResources(ctx);
     for (int i = 0; i < DANMAKU_UPLOAD_QUEUE_CAP; i++) {
         free(dm->uploadQueue[i].data);
@@ -603,7 +614,6 @@ static void takePendingSnapshot(DanmakuState* dm, DanmakuSnapshotInput* outSnap)
 
     outSnap->hasLayoutMeta = dm->pendingSnapHasLayoutMeta;
     outSnap->layoutEffectivePos = dm->pendingSnapEffectivePos;
-    outSnap->layoutRows = dm->pendingSnapRows;
     outSnap->layoutWidthDeg = dm->pendingSnapZoneWidthDeg;
     outSnap->layoutHeightDeg = dm->pendingSnapZoneHeightDeg;
     outSnap->layoutTexMarginDeg = dm->pendingSnapTexMarginDeg;
@@ -1359,6 +1369,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     }
     DanmakuState* dm = &ctx->danmaku;
     dm->drawnScreenCenterElevDeg = screenCenterElevDeg;
+    dm->drawnScreenPitchDeg = screenPitchDeg;
+    dm->drawnSubtitleBelowReserveDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
 
     // 0. Check for position-switch 200 ms fade-out (§6.13, B6d):
     //    when switching position with flying items on screen, hold incoming snapshot & atlas
@@ -1897,6 +1909,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     dm->drawnAreaBotFrac = dm->areaBotFrac;
     dm->drawnMidDistM = snap.nextDepth.midDistM;
     dm->drawnScreenCenterElevDeg = screenCenterElevDeg;
+    dm->drawnScreenPitchDeg = screenPitchDeg;
+    dm->drawnSubtitleBelowReserveDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
 }
 
 // ---- JNI bridge called strictly off render thread (from dedicated danmaku worker) ----
@@ -1981,6 +1995,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeClearDanmakuAtlas(
     dm->uploadHead = 0;
     dm->uploadTail = 0;
     dm->uploadCount = 0;
+    dm->publishedLayoutValid = 0;
     pthread_mutex_unlock(&dm->lock);
 }
 
@@ -2050,7 +2065,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         jboolean animateDepth,
         jboolean surroundManual, jfloat surroundAzOffsetDeg,
         jfloat surroundElevDeg, jfloat surroundRadiusM,
-        jint snapEffectivePos, jint snapRows,
+        jint snapEffectivePos,
         jfloat snapZoneWidthDeg, jfloat snapZoneHeightDeg, jfloat snapTexMarginDeg,
         jfloatArray instancesArr, jint count) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
@@ -2108,7 +2123,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
     dm->pendingSurroundRadiusM = surroundRadiusM;
     dm->pendingSnapHasLayoutMeta = (snapZoneWidthDeg > 1.0f && snapZoneHeightDeg > 0.1f) ? 1 : 0;
     dm->pendingSnapEffectivePos = snapEffectivePos;
-    dm->pendingSnapRows = snapRows;
     dm->pendingSnapZoneWidthDeg = snapZoneWidthDeg;
     dm->pendingSnapZoneHeightDeg = snapZoneHeightDeg;
     dm->pendingSnapTexMarginDeg = snapTexMarginDeg;

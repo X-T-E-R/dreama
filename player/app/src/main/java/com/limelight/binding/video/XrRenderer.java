@@ -245,6 +245,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private float lastReportedContentPhi = -1.0f;
     private float lastReportedTransportYieldV = -1.0f;
     private float lastReportedScreenCenterElev = Float.NaN;
+    private float lastReportedScreenPitch = Float.NaN;
+    private float lastReportedSubtitleBelowReserve = Float.NaN;
     private boolean lastDmZoneActive;
     private boolean lastDmZoneHover;
     private int lastDmZoneAxis = DMZONE_AXIS_NONE;
@@ -379,6 +381,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrPaletteUntrackedToast() { }
         default void onVrPaletteLeftHandHint() { }
         default void onVrScreenCenterElevChanged(float elevDeg) { }
+        default void onVrScreenGeometryChanged(float elevDeg, float pitchDeg,
+                                               float belowSubtitleReserveDeg) { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
@@ -696,7 +700,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                  boolean animateDepth,
                                                  boolean surroundManual, float surroundAzOffsetDeg,
                                                  float surroundElevDeg, float surroundRadiusM,
-                                                 int snapEffectivePos, int snapRows,
+                                                 int snapEffectivePos,
                                                  float snapZoneWidthDeg, float snapZoneHeightDeg,
                                                  float snapTexMarginDeg,
                                                  float[] instances, int count);
@@ -1123,17 +1127,24 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 ctx, axis, totalW, gapTenths, rows, effPos, areaOrd, clampMask);
     }
 
+    /**
+     * Copies native `xr_danmaku.c`'s authoritative resolved zone layout into a caller-owned buffer
+     * (length >= NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT) without allocating.
+     */
+    public boolean readDanmakuResolvedLayout(float[] outBuf) {
+        if (!localMedia || outBuf == null
+                || outBuf.length < com.limelight.local.danmaku.NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT) {
+            return false;
+        }
+        synchronized (nativeLock) {
+            return nativeCtx != 0 && nativeGetDanmakuResolvedLayout(nativeCtx, outBuf);
+        }
+    }
+
     /** Reads native `xr_danmaku.c`'s authoritative resolved zone layout (single source of truth). */
     public com.limelight.local.danmaku.NativeDanmakuResolvedLayout getDanmakuResolvedLayout() {
-        if (!localMedia) {
-            return null;
-        }
         float[] buf = new float[com.limelight.local.danmaku.NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT];
-        boolean ok;
-        synchronized (nativeLock) {
-            ok = nativeCtx != 0 && nativeGetDanmakuResolvedLayout(nativeCtx, buf);
-        }
-        if (!ok) {
+        if (!readDanmakuResolvedLayout(buf)) {
             return null;
         }
         return com.limelight.local.danmaku.NativeDanmakuResolvedLayout.fromNativeArray(buf);
@@ -1151,7 +1162,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                    boolean animateDepth,
                                    boolean surroundManual, float surroundAzOffsetDeg,
                                    float surroundElevDeg, float surroundRadiusM,
-                                   int snapEffectivePos, int snapRows,
+                                   int snapEffectivePos,
                                    float snapZoneWidthDeg, float snapZoneHeightDeg,
                                    float snapTexMarginDeg,
                                    float[] instances, int count) {
@@ -1169,7 +1180,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         backingMode, shadowOn, debugLiftInsideCap, outlineMode,
                         animateDepth,
                         surroundManual, surroundAzOffsetDeg, surroundElevDeg, surroundRadiusM,
-                        snapEffectivePos, snapRows, snapZoneWidthDeg, snapZoneHeightDeg,
+                        snapEffectivePos, snapZoneWidthDeg, snapZoneHeightDeg,
                         snapTexMarginDeg,
                         instances, count);
             }
@@ -2526,10 +2537,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     inputListener.onVrPaletteLeftHandHint();
                 }
                 float screenElev = inputState[IN_SCREEN_CENTER_ELEV_TENTHS] / 10.0f;
-                if (Float.isNaN(lastReportedScreenCenterElev)
-                        || Math.abs(screenElev - lastReportedScreenCenterElev) >= 0.1f) {
+                float screenPitch = inputState[IN_SCREEN_PITCH_TENTHS] / 10.0f;
+                float subBelowReserve = Math.max(0.0f, inputState[IN_SUBTITLE_BELOW_RESERVE_TENTHS] / 10.0f);
+                boolean elevChanged = Float.isNaN(lastReportedScreenCenterElev)
+                        || Math.abs(screenElev - lastReportedScreenCenterElev) >= 0.1f;
+                boolean pitchChanged = Float.isNaN(lastReportedScreenPitch)
+                        || Math.abs(screenPitch - lastReportedScreenPitch) >= 0.1f;
+                boolean reserveChanged = Float.isNaN(lastReportedSubtitleBelowReserve)
+                        || Math.abs(subBelowReserve - lastReportedSubtitleBelowReserve) >= 0.1f;
+                if (elevChanged || pitchChanged || reserveChanged) {
                     lastReportedScreenCenterElev = screenElev;
-                    inputListener.onVrScreenCenterElevChanged(screenElev);
+                    lastReportedScreenPitch = screenPitch;
+                    lastReportedSubtitleBelowReserve = subBelowReserve;
+                    if (elevChanged) {
+                        inputListener.onVrScreenCenterElevChanged(screenElev);
+                    }
+                    inputListener.onVrScreenGeometryChanged(screenElev, screenPitch, subBelowReserve);
                 }
                 float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
                 if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {

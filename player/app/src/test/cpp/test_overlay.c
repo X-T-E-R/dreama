@@ -6971,26 +6971,125 @@ static void testSurroundGreatCircleBandGeometryPlacementHitAndDrag(void) {
             CHECK_NEAR(avCurved06.belowSubOccTopRelDeg, expCurved06Top, 0.08f);
         }
 
-        // 6d. 15 deg rolled flat screen (70 deg, 3.0 m): band projects higher on the dipped side
-        //     and lower on the raised side in the rolled screen's local frame!
+        // 6d. Independent 20,001-sample dense 3D plane/cylinder reference check across rolled,
+        //     pitched, and curved+pitched+rolled screens (tolerance 0.05 deg on BOTH top & bottom),
+        //     including reviewer worst cases: roll 15 deg S=70 e=15 az=50 (truth top ~31.799 deg),
+        //     pitch 20 deg flat, and curve 0.6 + roll 10 deg + pitch 15 deg!
         {
-            float rollS = 70.0f;
-            float rollV = overlayVerticalFovDeg(rollS, aspect);
-            float swR = screenFlatWidth(rollS, dRef);
-            float shR = swR * aspect;
-            XrPosef spRoll = identityPose(0.0f, 0.0f, -dRef);
-            spRoll.orientation = axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, 15.0f * deg2rad);
-            OverlayDanmakuAvoidance avUnrolled, avRolled;
-            overlayComputeDanmakuAvoidanceInputsForScreen(
-                    1, &lay, 0, 0.0f, (Vec3){ 0.0f, 0.0f, 0.0f }, identityPose(0.0f, 0.0f, -dRef),
-                    swR, shR, 0.0f, 0, dRef, rollS, rollV, 0.0f, 0.0f, &avUnrolled);
-            overlayComputeDanmakuAvoidanceInputsForScreen(
-                    1, &lay, 0, 0.0f, (Vec3){ 0.0f, 0.0f, 0.0f }, spRoll,
-                    swR, shR, 0.0f, 0, dRef, rollS, rollV, 0.0f, 0.0f, &avRolled);
-            CHECK(avRolled.belowSubOccActive == 1);
-            // Rolling by 15 deg tilts the horizontal band across screen-local Y by +-0.5*swR*sin(15 deg) (~+10 deg!)
-            CHECK(avRolled.belowSubOccTopRelDeg > avUnrolled.belowSubOccTopRelDeg + 6.0f);
-            CHECK(avRolled.belowSubOccBotRelDeg < avUnrolled.belowSubOccBotRelDeg - 6.0f);
+            struct DenseAvoidCase {
+                float fovDeg;
+                float curve;
+                float scrElevDeg;
+                float scrPitchDeg;
+                float scrRollDeg;
+                float bandElevDeg;
+                float bandAzOffDeg;
+            };
+            const struct DenseAvoidCase dcases[4] = {
+                { 70.0f, 0.0f,   0.0f,  0.0f, 15.0f,  15.0f, 50.0f }, // reviewer worst case: roll 15, S=70, e=15, az=50
+                { 70.0f, 0.0f, -20.0f, 20.0f,  0.0f, -26.0f,  0.0f }, // 20 deg pitched flat screen
+                { 70.0f, 0.6f, -15.0f, 15.0f, 10.0f, -15.0f, 25.0f }, // curve 0.6 + pitch 15 + roll 10
+                { 70.0f, 0.0f,   0.0f,  0.0f, 15.0f, -26.0f,  0.0f }, // 15 deg rolled flat screen centred
+            };
+            for (int ci = 0; ci < 4; ci++) {
+                const struct DenseAvoidCase* dc = &dcases[ci];
+                float cS = dc->fovDeg;
+                float cV = overlayVerticalFovDeg(cS, aspect);
+                int cCurved = dc->curve > SCREEN_CURVE_EPS ? 1 : 0;
+                float cR = cCurved ? screenCurvatureRadius(dRef, dc->curve) : 0.0f;
+                float cW = cCurved ? screenCurvedArcWidth(cS, dRef, dc->curve)
+                                   : screenFlatWidth(cS, dRef);
+                float cH = cW * aspect;
+                XrPosef cPose;
+                cPose.orientation = quatNorm(quatMul(
+                        axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, -dc->scrPitchDeg * deg2rad),
+                        axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, dc->scrRollDeg * deg2rad)));
+                cPose.position.x = 0.0f;
+                cPose.position.y = dRef * sinf(dc->scrElevDeg * deg2rad);
+                cPose.position.z = -dRef * cosf(dc->scrElevDeg * deg2rad);
+
+                OverlayDanmakuZoneConfig dcfg = cfg;
+                dcfg.screenFovDeg = cS;
+                dcfg.screenVFovDeg = cV;
+                dcfg.surroundElevDeg = dc->bandElevDeg;
+                dcfg.surroundAzOffsetDeg = dc->bandAzOffDeg;
+                OverlayDanmakuZoneLayout dlay;
+                overlayResolveDanmakuZone(&dcfg, &dlay);
+
+                OverlayDanmakuAvoidance av;
+                overlayComputeDanmakuAvoidanceInputsForScreen(
+                        1, &dlay, 0, 0.0f, (Vec3){ 0.0f, 0.0f, 0.0f }, cPose,
+                        cW, cH, cR, cCurved, dRef, cS, cV, dc->scrElevDeg, dc->scrPitchDeg, &av);
+                CHECK(av.belowSubOccActive == 1);
+
+                // Independent 20,001-sample dense reference along both band edges (+halfH, -halfH)
+                float dHalfH = 0.5f * (dlay.topElevDeg - dlay.botElevDeg);
+                float dHalfSpan = 0.5f * dlay.widthDeg;
+                XrQuaternionf bOri = quatNorm(quatMul(
+                        axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, dc->bandAzOffDeg * deg2rad),
+                        axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, dc->bandElevDeg * deg2rad)));
+                XrQuaternionf invScr = quatConj(cPose.orientation);
+                Vec3 oLoc = quatRotate(invScr, (Vec3){ -cPose.position.x, -cPose.position.y, -cPose.position.z });
+                float cHalfAng = cCurved ? 0.5f * cylinderAngle(cW, cR) : 0.0f;
+
+                int refAny = 0;
+                float refTop = -90.0f, refBot = 90.0f;
+                const float phis[2] = { dHalfH, -dHalfH };
+                for (int pi = 0; pi < 2; pi++) {
+                    float ph = phis[pi] * deg2rad;
+                    float cPh = cosf(ph);
+                    float sPh = sinf(ph);
+                    for (int si = 0; si <= 20000; si++) {
+                        float th = (-dHalfSpan + (2.0f * dHalfSpan * (float)si) / 20000.0f) * deg2rad;
+                        Vec3 uB = { cPh * sinf(th), sPh, -cPh * cosf(th) };
+                        Vec3 wDir = vecNorm(quatRotate(bOri, uB));
+                        Vec3 dLoc = quatRotate(invScr, wDir);
+                        float hy = 0.0f;
+                        int hit = 0;
+                        if (cCurved) {
+                            float oz = oLoc.z - cR;
+                            float a = dLoc.x * dLoc.x + dLoc.z * dLoc.z;
+                            float b = 2.0f * (oLoc.x * dLoc.x + oz * dLoc.z);
+                            float c = oLoc.x * oLoc.x + oz * oz - cR * cR;
+                            float disc = b * b - 4.0f * a * c;
+                            if (a >= 1e-6f && disc >= 0.0f) {
+                                float sd = sqrtf(disc);
+                                float t = (c < 0.0f) ? ((-b + sd) / (2.0f * a))
+                                                     : ((-b - sd) / (2.0f * a));
+                                if (t <= 0.05f || (cR - (oLoc.z + t * dLoc.z)) <= 0.0f) {
+                                    t = (-b + sd) / (2.0f * a);
+                                }
+                                if (t > 0.05f && (cR - (oLoc.z + t * dLoc.z)) > 0.0f) {
+                                    float hx = oLoc.x + t * dLoc.x;
+                                    float hz = oLoc.z + t * dLoc.z;
+                                    if (fabsf(atan2f(hx, cR - hz)) <= cHalfAng + 1e-3f) {
+                                        hy = oLoc.y + t * dLoc.y;
+                                        hit = 1;
+                                    }
+                                }
+                            }
+                        }
+                        else if (dLoc.z < -1e-3f) {
+                            float t = -oLoc.z / dLoc.z;
+                            if (t > 0.05f && fabsf(oLoc.x + t * dLoc.x) <= cW * 0.5f + 1e-3f) {
+                                hy = oLoc.y + t * dLoc.y;
+                                hit = 1;
+                            }
+                        }
+                        if (hit) {
+                            float rel = atan2f(hy, dRef) * rad2deg;
+                            if (rel < -85.0f) rel = -85.0f;
+                            if (rel > 85.0f) rel = 85.0f;
+                            if (!refAny || rel > refTop) refTop = rel;
+                            if (!refAny || rel < refBot) refBot = rel;
+                            refAny = 1;
+                        }
+                    }
+                }
+                CHECK(refAny == 1);
+                CHECK_NEAR(av.belowSubOccTopRelDeg, refTop, 0.05f);
+                CHECK_NEAR(av.belowSubOccBotRelDeg, refBot, 0.05f);
+            }
         }
     }
 
@@ -7449,14 +7548,14 @@ static void testGreatCircleReviewRound1Fixes(void) {
         overlayResolveDanmakuZone(&cfg3, &lay3);
         CHECK(lay3.rows == 3 && lay3.texH == 164);
 
-        // Snapshot laid out by Kotlin for 5 rows: 5 SCROLL items (lanes 0..4) + 1 BOTTOM fixed item (lane 0)
+        // Snapshot laid out by Kotlin for 5 rows: 5 SCROLL items (lanes 0..4) + 1 TOP + 1 BOTTOM fixed item
         float pitchDeg = 1.4f * OVERLAY_TRACK_PITCH_RATIO; // 1.82 deg
         float paddedH5 = lay5.heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG; // 11.60 deg
         float hNorm5 = pitchDeg / paddedH5;
         float topMargin5 = OVERLAY_ZONE_TEX_MARGIN_DEG * 0.5f;
-        DanmakuNativeItem items[6];
+        DanmakuNativeItem items[7];
         memset(items, 0, sizeof(items));
-        DanmakuUploadSlotEvent uploads[6];
+        DanmakuUploadSlotEvent uploads[7];
         for (int i = 0; i < 5; i++) {
             items[i].x0 = 0.5f;
             items[i].y0 = (topMargin5 + 0.25f + (float)i * pitchDeg) / paddedH5;
@@ -7487,6 +7586,17 @@ static void testGreatCircleReviewRound1Fixes(void) {
         uploads[5].isClear = 0;
         uploads[5].slotIndex = 5;
         uploads[5].slotGen = 1;
+        // Top-fixed item anchored to top row (track 0 from top)
+        items[6] = items[0];
+        items[6].mode = DANMAKU_MODE_TOP;
+        items[6].trackIndex = 0;
+        items[6].velXPerSec = 0.0f;
+        items[6].y0 = (topMargin5 + 0.25f) / paddedH5;
+        items[6].slotIndex = 6;
+        items[6].slotGen = 1;
+        uploads[6].isClear = 0;
+        uploads[6].slotIndex = 6;
+        uploads[6].slotGen = 1;
 
         DanmakuFramePipeline pipe;
         danmakuPipelineInit(&pipe);
@@ -7498,20 +7608,20 @@ static void testGreatCircleReviewRound1Fixes(void) {
         snap.anchorMonoNs = 1000000000LL;
         snap.clockReset = 1;
         snap.items = items;
-        snap.itemCount = 6;
+        snap.itemCount = 7;
         snap.hasLayoutMeta = 1;
         snap.layoutEffectivePos = DANMAKU_POS_SURROUND;
-        snap.layoutRows = 5;
         snap.layoutWidthDeg = lay5.widthDeg;
         snap.layoutHeightDeg = lay5.heightDeg;
         snap.layoutTexMarginDeg = OVERLAY_ZONE_TEX_MARGIN_DEG;
         snap.renderLayout = &lay1; // Native dropped 5 -> 1 BEFORE Kotlin ticked!
 
         DanmakuGpuInstance gpuOut[16];
-        int nVis1 = danmakuPipelineStepFrame(&pipe, uploads, 6, &snap,
+        int nVis1 = danmakuPipelineStepFrame(&pipe, uploads, 7, &snap,
                                              1000000000LL, 0.016f, gpuOut, 16, NULL);
-        // Lanes 1..4 dropped cleanly; only SCROLL lane 0 + BOTTOM lane 0 survive (2 items)
-        CHECK(nVis1 == 2);
+        // Lanes 1..4 AND fixed TOP/BOTTOM items are dropped cleanly at 1 SURROUND row so scrolling
+        // row 0 never runs over a fixed comment -> only SCROLL lane 0 survives (1 item)!
+        CHECK(nVis1 == 1);
         float paddedH1 = lay1.heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG; // 4.32 deg
         float expH1 = pitchDeg / paddedH1;
         float expY1 = (1.0f + 0.25f) / paddedH1;
@@ -7519,17 +7629,14 @@ static void testGreatCircleReviewRound1Fixes(void) {
         CHECK_NEAR(gpuOut[0].rect[3], expH1, 1e-5f);
         CHECK_NEAR(gpuOut[0].rect[3] * paddedH1, pitchDeg, 1e-4f);
         CHECK_NEAR(gpuOut[0].rect[1], expY1, 1e-5f);
-        // BOTTOM item re-anchored cleanly into the 1-row band without going out of bounds
-        CHECK_NEAR(gpuOut[1].rect[3], expH1, 1e-5f);
-        CHECK_NEAR(gpuOut[1].rect[1], (1.0f + lay1.heightDeg - 0.25f - pitchDeg) / paddedH1, 1e-5f);
 
         // Now render the SAME held 5-row snapshot into 3-row lay3 (no new snapshot needed)
         snap.hasSnapshot = 0;
         snap.renderLayout = &lay3;
         int nVis3 = danmakuPipelineStepFrame(&pipe, NULL, 0, &snap,
                                              1016000000LL, 0.016f, gpuOut, 16, NULL);
-        // SCROLL lanes 0, 1, 2 + BOTTOM lane 0 survive (4 items); lanes 3, 4 dropped!
-        CHECK(nVis3 == 4);
+        // At >= 2 rows: SCROLL lanes 0, 1, 2 + BOTTOM lane 0 + TOP lane 0 survive (5 items); lanes 3, 4 dropped!
+        CHECK(nVis3 == 5);
         float paddedH3 = lay3.heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG; // 7.96 deg
         float expH3 = pitchDeg / paddedH3;
         for (int k = 0; k < 3; k++) {
@@ -7539,8 +7646,9 @@ static void testGreatCircleReviewRound1Fixes(void) {
         // Zero vertical overlap between adjacent surviving rows!
         CHECK(gpuOut[1].rect[1] >= gpuOut[0].rect[1] + gpuOut[0].rect[3] - 1e-5f);
         CHECK(gpuOut[2].rect[1] >= gpuOut[1].rect[1] + gpuOut[1].rect[3] - 1e-5f);
-        // BOTTOM item sits cleanly on row 2 (bottom of 3-row band)
+        // BOTTOM item sits cleanly on row 2 (bottom of 3-row band), TOP item on row 0
         CHECK_NEAR(gpuOut[3].rect[1], (1.0f + lay3.heightDeg - 0.25f - pitchDeg) / paddedH3, 1e-5f);
+        CHECK_NEAR(gpuOut[4].rect[1], (1.0f + 0.25f) / paddedH3, 1e-5f);
 
         // Also test ABOVE strip shrink (5 -> 2 rows, e.g. user moves screen upward toward +55 deg)
         OverlayDanmakuZoneConfig above5, above2;
@@ -7566,7 +7674,7 @@ static void testGreatCircleReviewRound1Fixes(void) {
         aItem.h = pitchDeg / (alay5.heightDeg + 2.0f);
         aItem.trackIndex = 1;
         float ax = 0.4f, ay = aItem.y0, aw = 0.2f, ah = aItem.h;
-        CHECK(overlayRemapDanmakuItemToLayout(&aItem, DANMAKU_POS_ABOVE, 5,
+        CHECK(overlayRemapDanmakuItemToLayout(&aItem, DANMAKU_POS_ABOVE,
                                               alay5.widthDeg, alay5.heightDeg, 2.0f,
                                               &alay2, &ax, &ay, &aw, &ah) == 1);
         float aPad2 = alay2.heightDeg + 2.0f;
@@ -7574,7 +7682,7 @@ static void testGreatCircleReviewRound1Fixes(void) {
         CHECK_NEAR(ay, (1.0f + 0.25f + pitchDeg) / aPad2, 1e-5f);
         // Lane 2 (trackIndex=2 >= 2) is cleanly dropped
         aItem.trackIndex = 2;
-        CHECK(overlayRemapDanmakuItemToLayout(&aItem, DANMAKU_POS_ABOVE, 5,
+        CHECK(overlayRemapDanmakuItemToLayout(&aItem, DANMAKU_POS_ABOVE,
                                               alay5.widthDeg, alay5.heightDeg, 2.0f,
                                               &alay2, &ax, &ay, &aw, &ah) == 0);
     }

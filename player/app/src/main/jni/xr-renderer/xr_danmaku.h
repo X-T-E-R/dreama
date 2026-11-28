@@ -75,7 +75,6 @@ typedef struct {
     float pendingSurroundRadiusM;
     int pendingSnapHasLayoutMeta;
     int pendingSnapEffectivePos;
-    int pendingSnapRows;
     float pendingSnapZoneWidthDeg;
     float pendingSnapZoneHeightDeg;
     float pendingSnapTexMarginDeg;
@@ -193,6 +192,8 @@ typedef struct {
     float drawnAreaBotFrac;
     float drawnMidDistM;
     float drawnScreenCenterElevDeg;
+    float drawnScreenPitchDeg;
+    float drawnSubtitleBelowReserveDeg;
     OverlayDanmakuZoneLayout lastLayout;
     OverlayDepthLayers lastDepth;
     OverlaySurfaceGeom lastSurface;
@@ -271,6 +272,7 @@ struct XrCtx;
 
 void danmakuInit(struct XrCtx* ctx);
 void danmakuDestroy(struct XrCtx* ctx);
+void danmakuInvalidatePublishedLayout(struct XrCtx* ctx);
 void danmakuRenderEyes(struct XrCtx* ctx, XrPosef screenPose,
                        float screenWidth, float screenHeight,
                        float screenRadius, int screenCurved,

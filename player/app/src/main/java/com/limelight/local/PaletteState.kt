@@ -459,6 +459,7 @@ class PaletteController(
     /** G5a §6.13 / F3: current effective display aspect ratio, screen center elevation, measured depth, and active direct-drag axis. */
     var videoAspect: Float = 16f / 9f
     var screenCenterElevDeg: Float = 0.0f
+    var screenPitchDeg: Float? = null
     var contentPhiDeg: Float = 0.0f
     var dmZoneDragAxis: Int = XrShared.DMZONE_AXIS_NONE
     var belowSubtitleReserveDeg: Float = 0.0f
@@ -592,6 +593,7 @@ class PaletteController(
             requestedOverhangDeg = global.activeDanmakuOverhangDeg(),
             requestedGapDeg = global.activeDanmakuGapDeg(),
             requestedRows = global.activeDanmakuRows(),
+            screenPitchDeg = screenPitchDeg,
             screenDistM = global.screenDistM,
             belowTopOffsetDeg = belowSubtitleReserveDeg,
             surroundManual = global.dmSurroundManual,
