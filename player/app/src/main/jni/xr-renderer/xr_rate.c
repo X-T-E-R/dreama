@@ -28,12 +28,11 @@ int rateIsMultiple(float hz, float fps) {
     return n >= 2.0f && fabsf(hz - n * fps) <= RATE_TOLERANCE;
 }
 
-int rateIsIntegerMultiple(float hz, float fps) {
-    if (hz <= 0.0f || fps <= 0.0f) {
-        return 0;
+float rateEffectiveStreamFps(int intFps, float floatFps) {
+    if (isfinite(floatFps) && floatFps >= 5.0f && floatFps <= 240.0f) {
+        return floatFps;
     }
-    float n = roundf(hz / fps);
-    return n >= 1.0f && fabsf(hz - n * fps) <= RATE_TOLERANCE;
+    return intFps > 0 ? (float)intFps : 0.0f;
 }
 
 static int wholeMultiple(float hz, float fps) {
@@ -88,46 +87,17 @@ float rateStepDown(float hz, const float* rates, int count, float floorHz) {
     return best;
 }
 
-float rateStepDownMultiple(float hz, float fps, const float* rates, int count, float floorHz) {
-    if (rates == NULL || fps <= 0.0f) {
-        return 0.0f;
-    }
-    float best = 0.0f;
-    for (int i = 0; i < count; i++) {
-        float r = rates[i];
-        if (r < hz - RATE_TOLERANCE && r >= floorHz - RATE_TOLERANCE
-                && rateIsIntegerMultiple(r, fps) && r > best) {
-            best = r;
-        }
-    }
-    return best;
-}
-
 float rateChoose(float fps, const float* rates, int count, int warpOn, float heldHz,
                  float frameMs) {
     float want = rateForStream(fps, rates, count, 1);
     if (want <= 0.0f || !warpOn) {
         return want;
     }
-    // When an integer multiple of the stream rate is offered (e.g. 90 Hz for
-    // 30 fps, 72 Hz for 24 fps, 120 Hz for 60 fps on Quest 3), never step down
-    // to a non-multiple rate: uneven 2/3 cadence judders worse than reducing
-    // depth maps/s and holding the multiple rate.
-    int multipleLocked = rateIsMultiple(want, fps);
-    if (multipleLocked) {
-        if (heldHz > 0.0f && heldHz < want - RATE_TOLERANCE
-                && rateIsIntegerMultiple(heldHz, fps)) {
-            float held = rateOffered(heldHz, rates, count);
-            if (held > 0.0f) {
-                want = held;
-            }
-        }
-        if (frameMs > 0.0f && frameMs > 1000.0f / want) {
-            float lower = rateStepDownMultiple(want, fps, rates, count, RATE_FLOOR_HZ);
-            if (lower > 0.0f) {
-                return lower;
-            }
-        }
+    // rateForStream already picked the lowest offered integer multiple (n >= 2)
+    // when no exact match exists, so no lower offered integer multiple exists.
+    // Hold it even when over budget (degrading depth maps/s instead of going to
+    // an uneven cadence).
+    if (rateIsMultiple(want, fps)) {
         return want;
     }
     // A rate the warp was measured not to hold is not tried again while it
@@ -228,31 +198,20 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz) {
     }
 
     // The frame time is whichever side is slower: the frame loop on the CPU,
-    // or the sum of all active render-context GPU stages (warp + room + depth
-    // post + danmaku + other) on the GPU.
+    // or the true per-refresh average GPU cost across all render-context stages
+    // (total GPU ns divided by refreshes in the window) behind one consistent
+    // minimum-sample gate.
     b->cpuMs = b->cpuFrames > 0 ? (float)(b->cpuTotalNs / (double)b->cpuFrames / 1e6) : 0.0f;
     b->gpuMs = 0.0f;
-    int haveGpu = b->gpuFrames >= RATE_MIN_GPU_SAMPLES
-            || b->roomFrames >= RATE_MIN_GPU_SAMPLES
-            || b->depthGpuFrames >= RATE_MIN_GPU_SAMPLES
-            || b->danmakuGpuFrames >= RATE_MIN_GPU_SAMPLES
-            || b->otherGpuFrames >= RATE_MIN_GPU_SAMPLES;
-    if (haveGpu) {
-        if (b->gpuFrames >= RATE_MIN_GPU_SAMPLES) {
-            b->gpuMs += (float)(b->gpuTotalNs / (double)b->gpuFrames / 1e6);
-        }
-        if (b->roomFrames > 0) {
-            b->gpuMs += (float)(b->roomTotalNs / (double)b->roomFrames / 1e6);
-        }
-        if (b->depthGpuFrames > 0) {
-            b->gpuMs += (float)(b->depthGpuTotalNs / (double)b->depthGpuFrames / 1e6);
-        }
-        if (b->danmakuGpuFrames > 0) {
-            b->gpuMs += (float)(b->danmakuGpuTotalNs / (double)b->danmakuGpuFrames / 1e6);
-        }
-        if (b->otherGpuFrames > 0) {
-            b->gpuMs += (float)(b->otherGpuTotalNs / (double)b->otherGpuFrames / 1e6);
-        }
+    long maxStageSamples = b->gpuFrames;
+    if (b->roomFrames > maxStageSamples) maxStageSamples = b->roomFrames;
+    if (b->depthGpuFrames > maxStageSamples) maxStageSamples = b->depthGpuFrames;
+    if (b->danmakuGpuFrames > maxStageSamples) maxStageSamples = b->danmakuGpuFrames;
+    if (b->otherGpuFrames > maxStageSamples) maxStageSamples = b->otherGpuFrames;
+    if (b->cpuFrames > 0 && maxStageSamples >= RATE_MIN_GPU_SAMPLES) {
+        int64_t totalGpuNs = b->gpuTotalNs + b->roomTotalNs + b->depthGpuTotalNs
+                + b->danmakuGpuTotalNs + b->otherGpuTotalNs;
+        b->gpuMs = (float)(totalGpuNs / (double)b->cpuFrames / 1e6);
     }
     b->frameMs = b->cpuMs > b->gpuMs ? b->cpuMs : b->gpuMs;
     // And the loop's own pace, once it misses refreshes often enough that

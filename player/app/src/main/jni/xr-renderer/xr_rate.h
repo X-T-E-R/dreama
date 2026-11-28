@@ -58,26 +58,24 @@ float rateForStream(float fps, const float* rates, int count, int multiples);
 // Whether hz is an integer multiple >= 2 of fps (e.g. 90 for 30, 72 for 24)
 int rateIsMultiple(float hz, float fps);
 
-// Whether hz is any integer multiple >= 1 of fps (exact or 2x/3x/...)
-int rateIsIntegerMultiple(float hz, float fps);
+// Resolves effective stream fps: prefers finite floatFps in [5..240] (e.g.
+// 29.97 / 23.976 from ExoPlayer) over integer intFps so fractional rates are
+// never truncated to 29 / 23 and break the integer-multiple lock.
+float rateEffectiveStreamFps(int intFps, float floatFps);
 
 // The next offered rate below hz that is still at least floorHz, or 0 when
 // there is none
 float rateStepDown(float hz, const float* rates, int count, float floorHz);
 
-// The next offered rate below hz that is at least floorHz and an integer
-// multiple of fps, or 0 when there is none
-float rateStepDownMultiple(float hz, float fps, const float* rates, int count, float floorHz);
-
 // The rate to ask for. The stream's rate with the 3D warp off, a whole
 // multiple of it where the stream's own is not offered. With 3D on, when an
 // integer multiple of the stream rate is offered (e.g. 90 Hz for 30 fps,
-// 72 Hz for 24 fps, 120 Hz for 60 fps when offered), never steps down to a
-// non-multiple rate: stays on the multiple (degrading depth maps/s first)
-// unless a lower offered integer multiple >= RATE_FLOOR_HZ exists. When no
-// integer multiple is offered (e.g. 25/50/60 fps on {72,90}) or the stream
-// runs at an exact high rate (90/120 fps), uses rateForStream and steps down
-// one offered rate at a time down to RATE_FLOOR_HZ.
+// 72 Hz for 24 fps, 120 Hz for 60 fps when offered), rateForStream already
+// chooses the lowest offered multiple so rateChoose holds it even when over
+// budget (degrading depth maps/s instead of stepping down to an uneven cadence).
+// When no integer multiple is offered (e.g. 25/50/60 fps on {72,90}) or the
+// stream runs at an exact high rate (90/120 fps), steps down one offered rate
+// at a time down to RATE_FLOOR_HZ.
 float rateChoose(float fps, const float* rates, int count, int warpOn, float heldHz,
                  float frameMs);
 

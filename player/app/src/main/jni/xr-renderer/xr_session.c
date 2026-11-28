@@ -1368,9 +1368,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetTexId(JNIEnv* env, jobject 
     return ctx != NULL ? (jint)ctx->oesTexture : 0;
 }
 
+#define XR_TIME_SRC_PROBING   0
+#define XR_TIME_SRC_TIMESPEC  1
+#define XR_TIME_SRC_MONOTONIC 2
+#define XR_TIME_SRC_BOOTTIME  3
+#define XR_TIME_SRC_FALLBACK  4
+#define XR_TIME_PROBE_REQUIRED 6
+#define XR_TIME_PROBE_MAX_ATTEMPTS 20
+
 // Converts OpenXR XrTime (predictedDisplayTime) to CLOCK_MONOTONIC nanoseconds
-// without introducing CPU wakeup jitter. Returns 0 when unavailable/unmappable
-// so frame selection falls back identically to CPU nowNs.
+// without introducing CPU wakeup jitter. Without XR_KHR_convert_timespec_time,
+// requires the candidate clock domain's lead offset to stay stable across
+// XR_TIME_PROBE_REQUIRED consecutive frames before locking, else falls back to
+// returning 0 (CPU nowNs behaviour). Logs once which path is used.
 static int64_t displayTimeToMonoNs(XrCtx* ctx, XrTime displayTime, int64_t monoRefNs) {
     if (displayTime <= 0) {
         return 0;
@@ -1378,28 +1388,92 @@ static int64_t displayTimeToMonoNs(XrCtx* ctx, XrTime displayTime, int64_t monoR
     if (ctx->convertTimespecSupported && ctx->pfnConvertTimeToTimespecTime != NULL) {
         struct timespec ts;
         if (XR_SUCCEEDED(ctx->pfnConvertTimeToTimespecTime(ctx->instance, displayTime, &ts))) {
+            if (ctx->xrTimeSource != XR_TIME_SRC_TIMESPEC) {
+                ctx->xrTimeSource = XR_TIME_SRC_TIMESPEC;
+                LOGEV("predictedDisplayTime clock: XR_KHR_convert_timespec_time");
+            }
             return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
         }
     }
-    // Many Android OpenXR runtimes (Quest, Pico, Monado) report XrTime directly
-    // in CLOCK_MONOTONIC or CLOCK_BOOTTIME nanoseconds.
+
     int64_t raw = (int64_t)displayTime;
+    if (ctx->xrTimeSource == XR_TIME_SRC_MONOTONIC) {
+        int64_t diff = raw - monoRefNs;
+        return (diff >= -100000000LL && diff <= 300000000LL) ? raw : 0;
+    }
+    if (ctx->xrTimeSource == XR_TIME_SRC_BOOTTIME) {
+#ifdef CLOCK_BOOTTIME
+        struct timespec tsBoot, tsMono;
+        if (clock_gettime(CLOCK_BOOTTIME, &tsBoot) == 0
+                && clock_gettime(CLOCK_MONOTONIC, &tsMono) == 0) {
+            int64_t bootNs = (int64_t)tsBoot.tv_sec * 1000000000LL + (int64_t)tsBoot.tv_nsec;
+            int64_t monoNs = (int64_t)tsMono.tv_sec * 1000000000LL + (int64_t)tsMono.tv_nsec;
+            int64_t diffBoot = raw - bootNs;
+            if (diffBoot >= -100000000LL && diffBoot <= 300000000LL) {
+                return raw - (bootNs - monoNs);
+            }
+        }
+#endif
+        return 0;
+    }
+    if (ctx->xrTimeSource == XR_TIME_SRC_FALLBACK) {
+        return 0;
+    }
+
+    // Probing phase: verify candidate MONOTONIC vs BOOTTIME stability over several frames.
+    int cand = 0;
+    int64_t candLead = 0;
+    int64_t candMapped = 0;
     int64_t diffMono = raw - monoRefNs;
     if (diffMono >= -50000000LL && diffMono <= 250000000LL) {
-        return raw;
+        cand = XR_TIME_SRC_MONOTONIC;
+        candLead = diffMono;
+        candMapped = raw;
     }
 #ifdef CLOCK_BOOTTIME
-    struct timespec tsBoot, tsMono;
-    if (clock_gettime(CLOCK_BOOTTIME, &tsBoot) == 0
-            && clock_gettime(CLOCK_MONOTONIC, &tsMono) == 0) {
-        int64_t bootNs = (int64_t)tsBoot.tv_sec * 1000000000LL + (int64_t)tsBoot.tv_nsec;
-        int64_t monoNs = (int64_t)tsMono.tv_sec * 1000000000LL + (int64_t)tsMono.tv_nsec;
-        int64_t diffBoot = raw - bootNs;
-        if (diffBoot >= -50000000LL && diffBoot <= 250000000LL) {
-            return raw - (bootNs - monoNs);
+    if (cand == 0) {
+        struct timespec tsBoot, tsMono;
+        if (clock_gettime(CLOCK_BOOTTIME, &tsBoot) == 0
+                && clock_gettime(CLOCK_MONOTONIC, &tsMono) == 0) {
+            int64_t bootNs = (int64_t)tsBoot.tv_sec * 1000000000LL + (int64_t)tsBoot.tv_nsec;
+            int64_t monoNs = (int64_t)tsMono.tv_sec * 1000000000LL + (int64_t)tsMono.tv_nsec;
+            int64_t diffBoot = raw - bootNs;
+            if (diffBoot >= -50000000LL && diffBoot <= 250000000LL) {
+                cand = XR_TIME_SRC_BOOTTIME;
+                candLead = diffBoot;
+                candMapped = raw - (bootNs - monoNs);
+            }
         }
     }
 #endif
+
+    if (cand != 0 && cand == ctx->xrTimeProbeCand
+            && llabs(candLead - ctx->xrTimeCandLeadNs) <= 20000000LL) {
+        ctx->xrTimeProbeStable++;
+        ctx->xrTimeCandLeadNs = (ctx->xrTimeCandLeadNs * 3 + candLead) / 4;
+        if (ctx->xrTimeProbeStable >= XR_TIME_PROBE_REQUIRED) {
+            ctx->xrTimeSource = cand;
+            LOGEV("predictedDisplayTime clock: %s (verified over %d frames, lead %.1f ms)",
+                  cand == XR_TIME_SRC_MONOTONIC ? "CLOCK_MONOTONIC" : "CLOCK_BOOTTIME",
+                  ctx->xrTimeProbeStable, ctx->xrTimeCandLeadNs / 1e6);
+            return candMapped;
+        }
+    }
+    else if (cand != 0) {
+        ctx->xrTimeProbeCand = cand;
+        ctx->xrTimeCandLeadNs = candLead;
+        ctx->xrTimeProbeStable = 1;
+    }
+    else {
+        ctx->xrTimeProbeCand = 0;
+        ctx->xrTimeProbeStable = 0;
+    }
+
+    if (++ctx->xrTimeProbeAttempts >= XR_TIME_PROBE_MAX_ATTEMPTS
+            && ctx->xrTimeSource == XR_TIME_SRC_PROBING) {
+        ctx->xrTimeSource = XR_TIME_SRC_FALLBACK;
+        LOGEV("predictedDisplayTime clock: fallback to CPU nowNs (no stable clock match)");
+    }
     return 0;
 }
 

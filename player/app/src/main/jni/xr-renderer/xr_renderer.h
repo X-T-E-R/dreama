@@ -469,7 +469,8 @@ typedef struct {
     int pendingFrames[GPU_TIMER_RING_SLOTS];
     uint64_t frameSeq[GPU_TIMER_RING_SLOTS];
     int nextSlot;
-    uint64_t lastCountedSeq;
+    uint64_t countedSeqs[GPU_TIMER_RING_SLOTS];
+    int countedPos;
 } GpuStageTimerRing;
 
 typedef struct {
@@ -494,7 +495,7 @@ typedef struct {
     FrameStageStatNs latch;
     FrameStageStatNs warp;
     FrameStageStatNs danmaku;
-    FrameStageStatNs ui;
+    FrameStageStatNs rest;
     FrameStageStatNs endFrame;
     // 5 s window GPU stats (per-stage total ns and active refresh counts)
     int64_t gpuWarpNs;
@@ -505,7 +506,8 @@ typedef struct {
     long gpuDanmakuFrames;
     int64_t gpuOtherNs;
     long gpuOtherFrames;
-    uint64_t lastOtherProfSeq;
+    uint64_t otherProfSeqs[GPU_TIMER_RING_SLOTS];
+    int otherProfSeqPos;
     // Per-window layer counts, pixel areas, warp render vs reuse, cadence histogram
     long layerCountSum;
     long layerCountMax;
@@ -654,16 +656,21 @@ typedef struct XrCtx {
     int layerSamplingMode;
     int layerSamplingLogged;
 
-    // S2: XR_KHR_convert_timespec_time for converting predictedDisplayTime to CLOCK_MONOTONIC
+    // S2: XR_KHR_convert_timespec_time + verified clock-domain mapping for predictedDisplayTime
     int convertTimespecSupported;
     PFN_xrConvertTimeToTimespecTimeKHR pfnConvertTimeToTimespecTime;
     int64_t predictedDisplayMonoNs;
+    int xrTimeSource;
+    int xrTimeProbeCand;
+    int xrTimeProbeStable;
+    int xrTimeProbeAttempts;
+    int64_t xrTimeCandLeadNs;
 
     // S3: Danmaku cost-control knobs (debug.dreama.dm.proj, debug.dreama.dm.projmip)
     int dmProjEnabled;
     int dmProjMipEnabled;
 
-    // S4: Safe disparity clamp (divergence <= 0.85*IPD, angle <= 1 deg, 300 ms smooth)
+    // S4: Safe disparity clamp (divergence <= 0.85*IPD, angle <= 1 deg, 300 ms smooth on clamp transitions)
     int warpSepClampEnabled;
     DepthSepClamp sepClamp;
     float eyeSeparationM;
@@ -671,8 +678,6 @@ typedef struct XrCtx {
     int64_t lastIpdLocateNs;
     int64_t lastSepClampNs;
     int sepClampLoggedActive;
-    float sepClampLoggedTarget;
-    int64_t sepClampLastLogNs;
     float lastWarpedSepEff;
     atomic_uint separationEffBits;
 
@@ -2302,7 +2307,8 @@ typedef struct XrCtx {
     uint64_t renderFrameSeq;
     int gpuTimerActive;
     GpuStageTimerRing gpuStageRings[GPU_STAGE_RING_COUNT];
-    uint64_t gpuOtherRateLastSeq;
+    uint64_t gpuOtherRateSeqs[GPU_TIMER_RING_SLOTS];
+    int gpuOtherRateSeqPos;
     FrameStageProf frameProf;
 } XrCtx;
 
@@ -2352,6 +2358,7 @@ void runFrameColorSample2D(XrCtx* ctx, GLuint colorTex2D);
 int gpuTimerStageBegin(XrCtx* ctx, int stage);
 void gpuTimerStageEnd(XrCtx* ctx, int stage, int slot);
 void gpuTimerDrainAll(XrCtx* ctx);
+int gpuSeqMarkIfNew(uint64_t seqs[GPU_TIMER_RING_SLOTS], int* pos, uint64_t seq);
 void frameProfRecordGpu(XrCtx* ctx, int stage, int64_t elapsedNs, uint64_t seq);
 void updateEyeSeparationFromViews(XrCtx* ctx, const XrView views[ROOM_EYES]);
 

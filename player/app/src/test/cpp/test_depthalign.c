@@ -497,78 +497,196 @@ static void testIneligibleSourcesUntouched(void) {
     CHECK(r.appliedDelayNs == 0);
 }
 
-// 8) PredictedDisplayTime frame selection: 30 fps on 90 Hz yields exact 3-3-3
-// cadence even with +-3 ms wake-time jitter, and falls back identically to CPU
-// nowNs when predicted display timestamps are unavailable.
+// 8) PredictedDisplayTime frame selection (M2):
+// - Jitters BOTH frame release/anchor times (+-3 ms) AND CPU wake times (+-3 ms)
+// - Includes release grid sitting right at P/2 from vsync (worst flapping case)
+// - Asserts exact all-3 cadence (no 2/4 flapping) AND mean selection time within
+//   < P/2 of main's CPU nowNs rule (A/V sync and depth delay budget unchanged)
+// - Verifies sustained phase drift re-locks, seek/pause/rate reset phase lock,
+//   and displayTimeNs == 0 falls back identically to main.
 static void testPredictedDisplayTimeCadence30On90(void) {
     const int64_t period90 = 11111111LL; // 1/90 s
     const int64_t frame30 = 33333333LL;  // 1/30 s
-    // Deterministic +-3 ms CPU wake-time jitter pattern
-    const int64_t jitterNs[12] = {
-        -3000000LL, +2800000LL, -2500000LL, +3000000LL,
-        -1800000LL, +2900000LL, -3000000LL, +1500000LL,
-        +2700000LL, -2900000LL, +2200000LL, -2600000LL
+    // Zero-mean deterministic +-3 ms jitter tables with lengths coprime to 3
+    // (13 and 11) so 30 fps @ 90 Hz refreshes sample the full distribution evenly.
+    const int64_t wakeJitterNs[13] = {
+        -3000000LL, +2800000LL, -2500000LL, +3000000LL, -1800000LL,
+        +2900000LL, -3000000LL, +1500000LL, +2700000LL, -2900000LL,
+        +2200000LL, -1900000LL,        0LL
+    };
+    const int64_t anchorJitterNs[11] = {
+        -2900000LL, +3000000LL, -2600000LL, +2800000LL, -1700000LL,
+        +2500000LL, -3000000LL, +2100000LL, -2200000LL, +2000000LL,
+               0LL
     };
 
-    // Test multiple phase offsets between video PTS grid and display vsync grid
-    const int64_t phases[] = { 0LL, 2500000LL, 5500000LL, 8500000LL };
-    for (int p = 0; p < 4; p++) {
-        DepthAlignRing r;
-        depthAlignInit(&r);
-        depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
-        int64_t t = 1000 * MS;
-        rampToSteady(&r, &t);
-        int64_t delay = r.appliedDelayNs;
+    // Test realistic display leads (1.5 P, 1.8 P, 2.0 P, 2.2 P)
+    const int64_t leads[] = { 16666667LL, 20000000LL, 22222222LL, 24444444LL };
+    // Include explicit P/2 from vsync alongside 0, P/4, 3P/4
+    const int64_t phases[] = { 0LL, period90 / 4, period90 / 2, (period90 * 3) / 4 };
 
-        // Seed base display vsync time after ramp
-        int64_t vsyncBase = t + 200 * MS;
-        int64_t videoBase = vsyncBase + phases[p];
+    for (int l = 0; l < 4; l++) {
+        int64_t trueLead = leads[l];
+        double totalMeanDiffNs = 0.0;
+        int totalComparedFrames = 0;
 
-        int nextVideoFrame = 0;
-        int refreshesHeld = 0;
-        int prevPresented = -1;
-        int cadenceChecks = 0;
+        for (int p = 0; p < 4; p++) {
+            DepthAlignRing rNew, rMain;
+            depthAlignInit(&rNew);
+            depthAlignInit(&rMain);
+            depthAlignConfigure(&rNew, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+            depthAlignConfigure(&rMain, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+            int64_t t = 1000 * MS;
+            rampToSteady(&rNew, &t);
+            int64_t tMain = 1000 * MS;
+            rampToSteady(&rMain, &tMain);
+            int64_t delay = rNew.appliedDelayNs;
 
-        for (int rf = 0; rf < 90; rf++) {
-            int64_t displayTime = vsyncBase + rf * period90;
-            // Wake time jitters +-3 ms around (displayTime - 2 ms)
-            int64_t wakeNow = displayTime - 2000000LL + jitterNs[rf % 12];
-
-            // Push any video frames whose anchor time (before appliedDelay) arrived
-            while (nextVideoFrame < 35) {
-                int64_t anchor = videoBase + nextVideoFrame * frame30 - delay;
-                if (anchor > wakeNow) {
-                    break;
-                }
-                uint64_t seq = 0;
-                int needs = 0;
-                int slot = depthAlignPushFrame(&r, nextVideoFrame * 33333LL, anchor, &seq, &needs);
-                if (slot >= 0) {
-                    depthAlignMarkDepthReady(&r, slot, seq, 0);
-                }
-                nextVideoFrame++;
+            int64_t vsyncBase = t + 400 * MS;
+            // Warm up the lead EMA with ~39 refreshes (3 full jitter periods) before video starts
+            for (int w = -39; w < 0; w++) {
+                int64_t dt = vsyncBase + w * period90;
+                int64_t wn = dt - trueLead + wakeJitterNs[(w + 39) % 13];
+                DepthAlignDecision tmp;
+                depthAlignSelectPresentAt(&rNew, wn, dt, period90, &tmp);
             }
 
-            DepthAlignDecision dec;
-            depthAlignSelectPresentAt(&r, wakeNow, displayTime, period90, &dec);
-            if (dec.presentNow) {
-                if (prevPresented >= 0) {
-                    // Every video frame must stay on screen for exactly 3 refreshes!
-                    CHECK(refreshesHeld == 3);
-                    cadenceChecks++;
+            // Place the release grid at exact offset `phases[p]` from the vsync grid
+            // (so p == 2 sits right at P/2 from vsync, and l==0/p==2 sits on the
+            // exact E[now] == target boundary where main flaps 50/50).
+            int64_t videoBase = vsyncBase + phases[p];
+
+            int nextVideoFrame = 0;
+            int refreshesHeld = 0;
+            int prevPresented = -1;
+            int cadenceChecks = 0;
+            int64_t newSelectNs[60];
+            int64_t mainSelectNs[60];
+            int newGot[60], mainGot[60];
+            memset(newGot, 0, sizeof(newGot));
+            memset(mainGot, 0, sizeof(mainGot));
+            int newPresentedIdx = 0, mainPresentedIdx = 0;
+
+            for (int rf = 0; rf < 165; rf++) {
+                int64_t displayTime = vsyncBase + rf * period90;
+                int64_t wakeNow = displayTime - trueLead + wakeJitterNs[rf % 13];
+
+                // Push identical jittered video frames into both rings
+                while (nextVideoFrame < 52) {
+                    int64_t anchor = videoBase + nextVideoFrame * frame30 - delay
+                            + anchorJitterNs[nextVideoFrame % 11];
+                    if (anchor > wakeNow) {
+                        break;
+                    }
+                    uint64_t seqA = 0, seqB = 0;
+                    int needsA = 0, needsB = 0;
+                    int sA = depthAlignPushFrame(&rNew, nextVideoFrame * 33333LL, anchor, &seqA, &needsA);
+                    int sB = depthAlignPushFrame(&rMain, nextVideoFrame * 33333LL, anchor, &seqB, &needsB);
+                    if (sA >= 0) depthAlignMarkDepthReady(&rNew, sA, seqA, 0);
+                    if (sB >= 0) depthAlignMarkDepthReady(&rMain, sB, seqB, 0);
+                    nextVideoFrame++;
                 }
-                prevPresented = dec.colorSlot;
-                refreshesHeld = 1;
+
+                DepthAlignDecision decNew, decMain;
+                depthAlignSelectPresentAt(&rNew, wakeNow, displayTime, period90, &decNew);
+                depthAlignSelectPresent(&rMain, wakeNow, &decMain);
+
+                if (decNew.presentNow) {
+                    if (newPresentedIdx < 60) {
+                        newSelectNs[newPresentedIdx] = wakeNow;
+                        newGot[newPresentedIdx] = 1;
+                        newPresentedIdx++;
+                    }
+                    if (prevPresented >= 0) {
+                        // Every video frame must stay on screen for exactly 3 refreshes
+                        // even when BOTH release anchors and wake times jitter +-3 ms
+                        // and the release grid sits right at P/2 from vsync!
+                        CHECK(refreshesHeld == 3);
+                        cadenceChecks++;
+                    }
+                    prevPresented = decNew.colorSlot;
+                    refreshesHeld = 1;
+                }
+                else if (prevPresented >= 0) {
+                    refreshesHeld++;
+                }
+
+                if (decMain.presentNow && mainPresentedIdx < 60) {
+                    mainSelectNs[mainPresentedIdx] = wakeNow;
+                    mainGot[mainPresentedIdx] = 1;
+                    mainPresentedIdx++;
+                }
             }
-            else if (prevPresented >= 0) {
-                refreshesHeld++;
+            CHECK(cadenceChecks >= 45);
+
+            double caseDiffSum = 0.0;
+            int caseCompared = 0;
+            for (int k = 0; k < 60; k++) {
+                if (newGot[k] && mainGot[k]) {
+                    double d = (double)(newSelectNs[k] - mainSelectNs[k]);
+                    caseDiffSum += d;
+                    caseCompared++;
+                    totalMeanDiffNs += d;
+                    totalComparedFrames++;
+                }
             }
+            CHECK(caseCompared >= 45);
+            double caseMeanDiff = caseDiffSum / (double)caseCompared;
+            // Every lead and phase (including P/2 from vsync and E[now]==target)
+            // must match main's now-based mean selection time strictly within < P/2.
+            CHECK(fabs(caseMeanDiff) < (double)(period90 / 2));
         }
-        CHECK(cadenceChecks >= 20);
+        CHECK(totalComparedFrames >= 100);
+        double meanDiffNs = totalMeanDiffNs / (double)totalComparedFrames;
+        // Mean CPU selection time across phases matches main's now-based rule within < P/2
+        CHECK(fabs(meanDiffNs) < (double)(period90 / 2));
     }
 
-    // When predictedDisplayTime is unavailable (0), behaviour is identical to
-    // depthAlignSelectPresent (strict nowNs >= targetPresentNs).
+    // Verify sustained phase drift (> 0.75 P for >= 5 frames) shifts phase by 1 period
+    {
+        DepthAlignRing rd;
+        depthAlignInit(&rd);
+        depthAlignConfigure(&rd, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+        int64_t t = 2000 * MS;
+        rampToSteady(&rd, &t);
+        int64_t delay = rd.appliedDelayNs;
+        int64_t vsyncBase = t + 400 * MS;
+        int64_t lead = 20000000LL;
+        for (int w = -20; w < 0; w++) {
+            int64_t dt = vsyncBase + w * period90;
+            DepthAlignDecision tmp;
+            depthAlignSelectPresentAt(&rd, dt - lead, dt, period90, &tmp);
+        }
+        int nextF = 0, held = 0, prevP = -1, sawShiftTo4 = 0;
+        for (int rf = 0; rf < 90; rf++) {
+            int64_t dt = vsyncBase + rf * period90;
+            int64_t wn = dt - lead;
+            while (nextF < 28) {
+                // After frame 5, introduce a sustained +1.0 P late offset in release times
+                int64_t driftOffset = (nextF >= 5) ? period90 : 0;
+                int64_t anchor = vsyncBase + (period90 / 2) + nextF * frame30 - delay + driftOffset;
+                if (anchor > wn) break;
+                uint64_t sq = 0;
+                int nd = 0;
+                int sl = depthAlignPushFrame(&rd, nextF * 33333LL, anchor, &sq, &nd);
+                if (sl >= 0) depthAlignMarkDepthReady(&rd, sl, sq, 0);
+                nextF++;
+            }
+            DepthAlignDecision dec;
+            depthAlignSelectPresentAt(&rd, wn, dt, period90, &dec);
+            if (dec.presentNow) {
+                if (prevP >= 0 && held == 4) sawShiftTo4 = 1;
+                prevP = dec.colorSlot;
+                held = 1;
+            }
+            else if (prevP >= 0) {
+                held++;
+            }
+        }
+        CHECK(sawShiftTo4 == 1);
+    }
+
+    // Verify phase lock resets cleanly on pause/resume, seek (reset), and rate change
     DepthAlignRing r;
     depthAlignInit(&r);
     depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
@@ -579,7 +697,27 @@ static void testPredictedDisplayTimeCadence30On90(void) {
     int slot = depthAlignPushFrame(&r, 0, t, &seq, &needs);
     depthAlignMarkDepthReady(&r, slot, seq, 0);
     int64_t target = r.slots[slot].targetPresentNs;
+    DepthAlignDecision dec;
+    depthAlignSelectPresentAt(&r, target + period90 / 2,
+                              target + period90 / 2 + 16666667LL, period90, &dec);
+    CHECK(r.phaseLocked == 1);
+    depthAlignSetPaused(&r, 1, target + 50 * MS);
+    CHECK(r.phaseLocked == 0);
+    depthAlignSetPaused(&r, 0, target + 100 * MS);
+    CHECK(r.phaseLocked == 0);
+    r.phaseLocked = 1;
+    depthAlignConfigure(&r, 1, 1, -1, 1, 0, 24.0f, 1.0f);
+    CHECK(r.phaseLocked == 0);
+    r.phaseLocked = 1;
+    depthAlignReset(&r);
+    CHECK(r.phaseLocked == 0);
 
+    // When predictedDisplayTime is unavailable (0), behaviour is identical to
+    // depthAlignSelectPresent (strict nowNs >= targetPresentNs).
+    depthAlignConfigure(&r, 1, 1, -1, 1, 0, 30.0f, 1.0f);
+    slot = depthAlignPushFrame(&r, 0, t + 200 * MS, &seq, &needs);
+    depthAlignMarkDepthReady(&r, slot, seq, 0);
+    target = r.slots[slot].targetPresentNs;
     DepthAlignDecision d0, d1;
     depthAlignSelectPresentAt(&r, target - 1, 0, period90, &d0);
     CHECK(d0.presentNow == 0);

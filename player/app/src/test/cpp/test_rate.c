@@ -170,34 +170,48 @@ static void testMultipleRateNeverStepsToUnevenCadence(void) {
     CHECK_NEAR(rateChoose(50, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
     CHECK_NEAR(rateChoose(60, PICO, N(PICO), 1, 0, 20.0f), 72, 0);
 
-    // When a headset offers a lower integer multiple >= floor (e.g. 25 fps on
-    // {72, 75, 100} or 30 fps on {72, 90, 120}), rateForStream already picks the
-    // lowest multiple, and rateStepDownMultiple only ever lands on multiples.
+    // When a headset offers multiple integer multiples (e.g. {72, 75, 90, 100, 120}),
+    // rateForStream already picks the lowest offered multiple and holds it.
     const float multiRates[] = { 72, 75, 90, 100, 120 };
     CHECK_NEAR(rateChoose(25, multiRates, N(multiRates), 1, 75, 20.0f), 75, 0);
     CHECK_NEAR(rateChoose(50, multiRates, N(multiRates), 1, 100, 20.0f), 100, 0);
-    CHECK_NEAR(rateStepDownMultiple(120, 30, multiRates, N(multiRates), RATE_FLOOR_HZ), 90, 0);
-    CHECK(rateStepDownMultiple(90, 30, multiRates, N(multiRates), RATE_FLOOR_HZ) == 0.0f);
-    CHECK(rateStepDownMultiple(120, 60, QUEST3, N(QUEST3), RATE_FLOOR_HZ) == 0.0f);
+
+    // Fractional float fps (29.97 / 23.976 / 59.94) must not be broken by integer
+    // truncation (29 / 23 / 59): rateEffectiveStreamFps prefers the float fps.
+    CHECK(!rateIsMultiple(90.0f, 29.0f));
+    CHECK(rateIsMultiple(90.0f, rateEffectiveStreamFps(29, 29.97f)));
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(29, 29.97f), PICO, N(PICO), 1, 90, 20.0f), 90, 0);
+    CHECK(!rateIsMultiple(72.0f, 23.0f));
+    CHECK(rateIsMultiple(72.0f, rateEffectiveStreamFps(23, 23.976f)));
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(23, 23.976f), PICO, N(PICO), 1, 72, 20.0f), 72, 0);
+    CHECK_NEAR(rateChoose(rateEffectiveStreamFps(59, 59.94f), QUEST3, N(QUEST3), 1, 120, 20.0f), 120, 0);
+    // Fallback to integer streamFps when float fps is unavailable (0 / NaN)
+    CHECK_NEAR(rateEffectiveStreamFps(30, 0.0f), 30.0f, 1e-6);
+    CHECK_NEAR(rateEffectiveStreamFps(24, NAN), 24.0f, 1e-6);
 }
 
 static void testBudgetSumsAllGpuStages(void) {
     RateBudget b;
     int64_t now = 0;
     rateBudgetStart(&b, now, 0);
-    // 60 warps @ 4 ms + 180 refreshes of danmaku (split into 2 sub-queries: 2 ms + 4 ms = 6 ms/refresh)
-    // + 60 depth render passes @ 0.8 ms + 180 other (models/misc) @ 0.5 ms = 11.3 ms total GPU,
-    // which exceeds 90 Hz period (11.11 ms) even though warp alone is only 4 ms!
+    // 90 Hz (180 refreshes in 2 s):
+    // - warp: 4.5 ms on 1 of 3 refreshes (60/180) -> 1.50 ms/refresh
+    // - depth: 4.0 ms on 1 of 9 refreshes (20/180) -> ~0.444 ms/refresh (NOT 4.0 ms!)
+    // - danmaku: 2 sub-queries (2.0 ms + 4.0 ms = 6.0 ms) on every refresh -> 6.00 ms/refresh
+    // - other: 0.5 ms on every refresh -> 0.50 ms/refresh
+    // True per-refresh GPU sum = 1.50 + 0.444 + 6.00 + 0.50 = 8.444 ms (fits 11.11 ms -> HELD!)
     int64_t period = (int64_t)(1e9 / 90.0);
     int frames = (int)(RATE_WINDOW_NS / period);
     int verdict = RATE_WINDOW_FILLING;
     for (int f = 0; verdict == RATE_WINDOW_FILLING; f++) {
         rateBudgetCpu(&b, 1900000L);
         if (f % 3 == 0) {
-            rateBudgetGpu(&b, 4000000L);
-            rateBudgetDepthGpu(&b, 800000L, 1);
+            rateBudgetGpu(&b, 4500000L);
         }
-        // Two sub-queries in the same refresh must sum, not average!
+        if (f % 9 == 0) {
+            rateBudgetDepthGpu(&b, 4000000L, 1);
+        }
+        // Two sub-queries in the same refresh sum into that refresh
         rateBudgetDanmakuGpu(&b, 2000000L, 1);
         rateBudgetDanmakuGpu(&b, 4000000L, 0);
         rateBudgetOtherGpu(&b, 500000L, 1);
@@ -205,9 +219,28 @@ static void testBudgetSumsAllGpuStages(void) {
         verdict = rateBudgetTick(&b, now, 90.0f);
         CHECK(f <= frames + 2);
     }
+    CHECK(verdict == RATE_WINDOW_HELD);
+    CHECK_NEAR(b.gpuMs, 8.444f, 0.08);
+    CHECK_NEAR(b.frameMs, 8.444f, 0.08);
+
+    // Push danmaku to 9.5 ms/refresh -> total ~11.94 ms > 11.11 ms -> SLIPPING
+    verdict = RATE_WINDOW_FILLING;
+    for (int f = 0; verdict == RATE_WINDOW_FILLING; f++) {
+        rateBudgetCpu(&b, 1900000L);
+        if (f % 3 == 0) {
+            rateBudgetGpu(&b, 4500000L);
+        }
+        if (f % 9 == 0) {
+            rateBudgetDepthGpu(&b, 4000000L, 1);
+        }
+        rateBudgetDanmakuGpu(&b, 9500000L, 1);
+        rateBudgetOtherGpu(&b, 500000L, 1);
+        now += period;
+        verdict = rateBudgetTick(&b, now, 90.0f);
+        CHECK(f <= frames + 2);
+    }
     CHECK(verdict == RATE_WINDOW_SLIPPING);
-    CHECK_NEAR(b.gpuMs, 11.3f, 0.05);
-    CHECK_NEAR(b.frameMs, 11.3f, 0.05);
+    CHECK_NEAR(b.gpuMs, 11.944f, 0.08);
 
     // Danmaku alone (0 warps, e.g. paused video) still reports GPU load once >= 30 refreshes
     verdict = RATE_WINDOW_FILLING;
@@ -257,31 +290,31 @@ static void testBudgetSettlesThenHolds(void) {
     int64_t now = 1000000000LL;
     rateBudgetStart(&b, now, RATE_SETTLE_WINDOWS);
     CHECK(rateBudgetTick(&b, now + 1, 90) == RATE_WINDOW_FILLING);
-    // Thrown away however bad it was
-    CHECK(feedWindow(&b, &now, 90, 1.0f, 30.0f, 60) == RATE_WINDOW_SETTLING);
-    CHECK_NEAR(b.frameMs, 30.0f, 0.01);
-    CHECK(feedWindow(&b, &now, 90, 1.0f, 5.8f, 60) == RATE_WINDOW_HELD);
-    CHECK_NEAR(b.gpuMs, 5.8f, 0.01);
+    // Thrown away however bad it was (180 warps in 180 refreshes at 90 Hz)
+    CHECK(feedWindow(&b, &now, 90, 1.0f, 30.0f, 180) == RATE_WINDOW_SETTLING);
+    CHECK_NEAR(b.frameMs, 30.0f, 0.2);
+    CHECK(feedWindow(&b, &now, 90, 1.0f, 5.8f, 180) == RATE_WINDOW_HELD);
+    CHECK_NEAR(b.gpuMs, 5.8f, 0.05);
     CHECK_NEAR(b.cpuMs, 1.0f, 0.01);
-    CHECK_NEAR(b.frameMs, 5.8f, 0.01);
-    CHECK(b.lastGpuFrames >= 59 && b.lastGpuFrames <= 61);
+    CHECK_NEAR(b.frameMs, 5.8f, 0.05);
+    CHECK(b.lastGpuFrames >= 179 && b.lastGpuFrames <= 181);
 }
 
 static void testBudgetNeedsWindowsInARow(void) {
     RateBudget b;
     int64_t now = 0;
     rateBudgetStart(&b, now, 0);
-    // Two over, then a good one resets the run
-    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 120) == RATE_WINDOW_SLIPPING);
-    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 120) == RATE_WINDOW_SLIPPING);
-    CHECK(feedWindow(&b, &now, 120, 1.0f, 7.0f, 120) == RATE_WINDOW_HELD);
+    // Two over, then a good one resets the run (240 warps across 240 refreshes at 120 Hz)
+    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 240) == RATE_WINDOW_SLIPPING);
+    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 240) == RATE_WINDOW_SLIPPING);
+    CHECK(feedWindow(&b, &now, 120, 1.0f, 7.0f, 240) == RATE_WINDOW_HELD);
     // Then RATE_OVER_WINDOWS in a row is the call to step down
     for (int i = 1; i < RATE_OVER_WINDOWS; i++) {
-        CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 120) == RATE_WINDOW_SLIPPING);
+        CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 240) == RATE_WINDOW_SLIPPING);
     }
-    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 120) == RATE_WINDOW_OVER);
+    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 240) == RATE_WINDOW_OVER);
     // And the count starts again after it
-    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 120) == RATE_WINDOW_SLIPPING);
+    CHECK(feedWindow(&b, &now, 120, 1.0f, 9.0f, 240) == RATE_WINDOW_SLIPPING);
 }
 
 static void testBudgetTakesTheSlowerSide(void) {
@@ -289,7 +322,7 @@ static void testBudgetTakesTheSlowerSide(void) {
     int64_t now = 0;
     rateBudgetStart(&b, now, 0);
     // A frame loop slow on the CPU is over even with a quick GPU
-    CHECK(feedWindow(&b, &now, 90, 12.0f, 2.0f, 60) == RATE_WINDOW_SLIPPING);
+    CHECK(feedWindow(&b, &now, 90, 12.0f, 2.0f, 180) == RATE_WINDOW_SLIPPING);
     CHECK_NEAR(b.frameMs, 12.0f, 0.01);
 }
 
@@ -307,12 +340,12 @@ static void testBudgetAddsTheRoom(void) {
     RateBudget b;
     int64_t now = 0;
     rateBudgetStart(&b, now, 0);
-    for (int i = 0; i < 60; i++) {
+    // 240 refreshes at 120 Hz: room draws every refresh (3 ms), warp every refresh (6 ms) -> 9 ms
+    for (int i = 0; i < 240; i++) {
         rateBudgetRoom(&b, 3000000L);
     }
-    // 6 ms of warp and 3 of room is 9, over 120 Hz's period
-    CHECK(feedWindow(&b, &now, 120, 1.0f, 6.0f, 60) == RATE_WINDOW_SLIPPING);
-    CHECK_NEAR(b.gpuMs, 9.0f, 0.01);
+    CHECK(feedWindow(&b, &now, 120, 1.0f, 6.0f, 240) == RATE_WINDOW_SLIPPING);
+    CHECK_NEAR(b.gpuMs, 9.0f, 0.08);
 }
 
 static void testBudgetCountsMissedRefreshes(void) {

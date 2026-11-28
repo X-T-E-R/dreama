@@ -47,6 +47,9 @@
 #define DEPTH_ALIGN_RECOVER_GOOD_FRAMES 30
 #define DEPTH_ALIGN_RECOVER_COOLDOWN_NS 5000000000LL
 #define DEPTH_ALIGN_LOG_NS 5000000000LL
+// Phase-lock hysteresis (M2): consecutive frames with signed error > 0.75 * P
+// required before shifting the locked vsync phase by one refresh period.
+#define DEPTH_ALIGN_PHASE_DRIFT_FRAMES 5
 
 // Ring slot depth status
 #define DEPTH_ALIGN_DEPTH_NONE    0  // In-between frame at 50/60 fps (not inferred)
@@ -129,6 +132,24 @@ typedef struct {
     int presentedSlot;    // slot currently shown on screen (-1 if none)
     int lastReadyDepthSlot; // most recent slot with DEPTH_ALIGN_DEPTH_READY (-1 if none)
     uint64_t lastReadyDepthSeq;
+
+    // Vsync-locked presentation timing (M2): preserves main's average CPU timing
+    // and depth delay budget via a slow (~1 s) EMA of (displayTimeNs - nowNs)
+    // while locking frame cadence to the vsync grid with +-0.75 P hysteresis so
+    // frames near P/2 from vsync never flap 2/4.
+    double leadEmaNs;
+    int leadValid;
+    int leadSamples;
+    int64_t lastSelectDisplayNs;
+    int64_t lastSelectPeriodNs;
+    int phaseLocked;
+    int64_t phaseGridNs;
+    uint64_t phaseLastSeq;
+    int64_t phaseLastPtsUs;
+    double phaseErrEmaNs;
+    int phaseErrValid;
+    int phaseDriftStreak;
+    int phaseDriftSign;
 
     // 5 s telemetry window
     DepthAlignStats stats;

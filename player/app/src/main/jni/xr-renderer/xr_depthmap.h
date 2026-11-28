@@ -669,27 +669,41 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
 // resizing the screen never causes a sudden disparity pop.
 #define DEPTH_SEP_CLAMP_TAU_S       0.10f
 
+// Limiting reason when safe separation clamp is active
+#define DEPTH_SEP_CLAMP_NONE       0
+#define DEPTH_SEP_CLAMP_DIVERGENCE 1
+#define DEPTH_SEP_CLAMP_ANGLE      2
+#define DEPTH_SEP_CLAMP_BOTH       3
+
 typedef struct {
     float current;
     int initialized;
+    int easing; // 1 only while smoothing transitions of the clamp limit (never unclamped slider drags)
 } DepthSepClamp;
 
 void depthSepClampInit(DepthSepClamp* s);
+const char* depthSepClampReasonName(int reason);
+
+// Returns 1 iff the total stereo disparity delta at eyeWidthPx exceeds 0.25 px.
+int depthSepChangeVisible(float prevSep, float newSep, int eyeWidthPx);
 
 // Computes instantaneous safe separation:
 //   sepEff = min(sep, 0.85*e/(2*c*W), thetaMax*D/(2*max(c,1-c)*W))
-// Optionally reports whether clamping engaged and the resulting max uncrossed
-// (pFar) and crossed (pNear) screen parallax in metres.
+// Optionally reports whether clamping engaged, which limit bound it, and the
+// resulting max uncrossed (pFar) and crossed (pNear) screen parallax in metres.
 float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
                                  float distM, float ipdM,
-                                 int* outClamped, float* outPFarM, float* outPNearM);
+                                 int* outClamped, int* outReason,
+                                 float* outPFarM, float* outPNearM);
 
-// Steps the ~300 ms smoothed effective separation. When enabled == 0, bypasses
+// Steps effective separation with ~300 ms smoothing ONLY on clamp-limit
+// transitions. When unclamped (and not releasing from a prior clamp), snaps
+// immediately to reqSep so slider drags never lag. When enabled == 0, bypasses
 // clamping and tracks reqSep immediately.
 float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
                         float widthM, float distM, float ipdM,
                         float dtSec, int enabled,
-                        int* outClamped, float* outTarget,
+                        int* outClamped, int* outReason, float* outTarget,
                         float* outPFarM, float* outPNearM);
 
 // Video layer compositor sampling mode (S5: debug.dreama.layer.sampling).

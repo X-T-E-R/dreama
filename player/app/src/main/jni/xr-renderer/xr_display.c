@@ -129,6 +129,16 @@ static int askRate(XrCtx* ctx, float hz) {
     return 1;
 }
 
+// Uses ExoPlayer's float contentFps when available in local playback so
+// fractional rates like 29.97 / 23.976 / 59.94 are never truncated to 29/23/59.
+static float displayStreamFps(const XrCtx* ctx) {
+    float floatFps = 0.0f;
+    if (ctx->localMedia) {
+        floatFps = loadAtomicFloat(&ctx->depthAlignedFpsBits, memory_order_relaxed);
+    }
+    return rateEffectiveStreamFps(ctx->streamFps, floatFps);
+}
+
 // Works out the rate for how things stand now, and asks for it unless the
 // display is already there. why is what changed, for the log.
 static void applyRate(XrCtx* ctx, const char* why) {
@@ -139,6 +149,7 @@ static void applyRate(XrCtx* ctx, const char* why) {
 
     char hz[16], fromHz[16], extra[64];
     float want;
+    float streamFps = displayStreamFps(ctx);
     extra[0] = '\0';
     if (ctx->refreshKnob > 0) {
         want = rateOffered((float)ctx->refreshKnob, ctx->displayRates, ctx->displayRateCount);
@@ -150,13 +161,13 @@ static void applyRate(XrCtx* ctx, const char* why) {
         }
     }
     else {
-        want = rateChoose((float)ctx->streamFps, ctx->displayRates, ctx->displayRateCount,
+        want = rateChoose(streamFps, ctx->displayRates, ctx->displayRateCount,
                           ctx->rateWarpOn, ctx->warpRateHeld, 0.0f);
-        float times = ctx->streamFps > 0 ? roundf(want / (float)ctx->streamFps) : 0.0f;
+        float times = streamFps > 0.0f ? roundf(want / streamFps) : 0.0f;
         if (ctx->rateWarpOn && ctx->warpRateHeld > 0.0f && sameRate(want, ctx->warpRateHeld)) {
             snprintf(extra, sizeof(extra), ", held there while the 3D is on");
         }
-        else if (times >= 2.0f && sameRate(want, times * (float)ctx->streamFps)) {
+        else if (times >= 2.0f && sameRate(want, times * streamFps)) {
             snprintf(extra, sizeof(extra), ", each frame shown %.0f times", times);
         }
     }
@@ -447,7 +458,8 @@ void displayFrameEnded(XrCtx* ctx) {
     }
 
     const RateBudget* b = &ctx->rateBudget;
-    float next = rateChoose((float)ctx->streamFps, ctx->displayRates, ctx->displayRateCount, 1,
+    float streamFps = displayStreamFps(ctx);
+    float next = rateChoose(streamFps, ctx->displayRates, ctx->displayRateCount, 1,
                             ctx->rateAsked, b->frameMs);
     long overS = (long)RATE_OVER_WINDOWS * (RATE_WINDOW_NS / 1000000000L);
     if (next > 0.0f && next < ctx->rateAsked - RATE_TOLERANCE) {
@@ -466,7 +478,7 @@ void displayFrameEnded(XrCtx* ctx) {
         // Said once a rate: holding an integer multiple of the stream rate,
         // the floor, or a stream already under it
         ctx->rateFloorSaid = ctx->rateAsked;
-        int multipleHeld = rateIsMultiple(ctx->rateAsked, (float)ctx->streamFps);
+        int multipleHeld = rateIsMultiple(ctx->rateAsked, streamFps);
         LOGEV("display rate: %s Hz frame time %.2f ms over its %.2f ms period for %ld s with "
               "the 3D on, %s",
               hzText(ctx->rateAsked, asked, sizeof(asked)), b->frameMs,

@@ -3321,12 +3321,31 @@ void depthSepClampInit(DepthSepClamp* s) {
     }
     s->current = 0.0f;
     s->initialized = 0;
+    s->easing = 0;
+}
+
+const char* depthSepClampReasonName(int reason) {
+    switch (reason) {
+        case DEPTH_SEP_CLAMP_DIVERGENCE: return "divergence";
+        case DEPTH_SEP_CLAMP_ANGLE:      return "angle";
+        case DEPTH_SEP_CLAMP_BOTH:       return "divergence+angle";
+        default:                         return "none";
+    }
+}
+
+int depthSepChangeVisible(float prevSep, float newSep, int eyeWidthPx) {
+    if (!isfinite(prevSep) || !isfinite(newSep) || eyeWidthPx <= 0) {
+        return 0;
+    }
+    return fabsf(newSep - prevSep) * 2.0f * (float)eyeWidthPx > 0.25f ? 1 : 0;
 }
 
 float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
                                  float distM, float ipdM,
-                                 int* outClamped, float* outPFarM, float* outPNearM) {
+                                 int* outClamped, int* outReason,
+                                 float* outPFarM, float* outPNearM) {
     if (outClamped != NULL) *outClamped = 0;
+    if (outReason != NULL) *outReason = DEPTH_SEP_CLAMP_NONE;
     if (outPFarM != NULL) *outPFarM = 0.0f;
     if (outPNearM != NULL) *outPNearM = 0.0f;
     if (!isfinite(reqSep) || reqSep <= 0.0f) {
@@ -3343,18 +3362,24 @@ float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
             ? ipdM : DEPTH_DEFAULT_IPD_M;
 
     float cap = reqSep;
+    int hasDivCap = 0;
+    float divCap = reqSep;
     // Divergence guard: uncrossed far parallax pFar = 2 * sep * c * W <= 0.85 * e
     if (c > 1e-4f) {
-        float divCap = (DEPTH_DIVERGENCE_IPD_FRAC * ipd) / (2.0f * c * widthM);
+        divCap = (DEPTH_DIVERGENCE_IPD_FRAC * ipd) / (2.0f * c * widthM);
+        hasDivCap = 1;
         if (divCap < cap) {
             cap = divCap;
         }
     }
     // Angular disparity budget: max(pFar, pNear) / D <= thetaMax (1.0 deg)
+    int hasAngCap = 0;
+    float angCap = reqSep;
     float maxC = c > (1.0f - c) ? c : (1.0f - c);
     if (maxC > 1e-4f) {
         const float thetaMaxRad = DEPTH_MAX_DISPARITY_DEG * ((float)M_PI / 180.0f);
-        float angCap = (thetaMaxRad * distM) / (2.0f * maxC * widthM);
+        angCap = (thetaMaxRad * distM) / (2.0f * maxC * widthM);
+        hasAngCap = 1;
         if (angCap < cap) {
             cap = angCap;
         }
@@ -3362,8 +3387,26 @@ float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
     if (cap < 0.0f) {
         cap = 0.0f;
     }
+    int isClamped = (cap < reqSep - 1e-6f) ? 1 : 0;
+    int reason = DEPTH_SEP_CLAMP_NONE;
+    if (isClamped) {
+        int divHit = hasDivCap && (divCap <= cap + 1e-5f);
+        int angHit = hasAngCap && (angCap <= cap + 1e-5f);
+        if (divHit && angHit) {
+            reason = DEPTH_SEP_CLAMP_BOTH;
+        }
+        else if (divHit) {
+            reason = DEPTH_SEP_CLAMP_DIVERGENCE;
+        }
+        else if (angHit) {
+            reason = DEPTH_SEP_CLAMP_ANGLE;
+        }
+    }
     if (outClamped != NULL) {
-        *outClamped = (cap < reqSep - 1e-6f) ? 1 : 0;
+        *outClamped = isClamped;
+    }
+    if (outReason != NULL) {
+        *outReason = reason;
     }
     if (outPFarM != NULL) {
         *outPFarM = 2.0f * cap * c * widthM;
@@ -3377,15 +3420,16 @@ float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
 float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
                         float widthM, float distM, float ipdM,
                         float dtSec, int enabled,
-                        int* outClamped, float* outTarget,
+                        int* outClamped, int* outReason, float* outTarget,
                         float* outPFarM, float* outPNearM) {
     float req = (isfinite(reqSep) && reqSep > 0.0f) ? reqSep : 0.0f;
     int clamped = 0;
+    int reason = DEPTH_SEP_CLAMP_NONE;
     float pFar = 0.0f, pNear = 0.0f;
     float target = req;
     if (enabled) {
         target = depthComputeSafeSeparation(req, conv, widthM, distM, ipdM,
-                                            &clamped, &pFar, &pNear);
+                                            &clamped, &reason, &pFar, &pNear);
     }
     else {
         float c = isfinite(conv) ? conv : 0.5f;
@@ -3397,6 +3441,7 @@ float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
         }
     }
     if (outClamped != NULL) *outClamped = clamped;
+    if (outReason != NULL) *outReason = reason;
     if (outTarget != NULL) *outTarget = target;
     if (outPFarM != NULL) *outPFarM = pFar;
     if (outPNearM != NULL) *outPNearM = pNear;
@@ -3407,14 +3452,39 @@ float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
     if (!enabled || !s->initialized) {
         s->current = target;
         s->initialized = 1;
+        s->easing = clamped ? 1 : 0;
         return s->current;
+    }
+    if (!clamped) {
+        // S3(a): No smoothing when the clamp is inactive (or when the user drags
+        // the slider down below the current clamped value) so slider drags never lag.
+        // Only ease upward when releasing from an active clamp.
+        if (!s->easing || target <= s->current) {
+            s->current = target;
+            s->easing = 0;
+            return s->current;
+        }
+    }
+    else {
+        // If previously unclamped and user dragged the slider up into the cap,
+        // snap crisply to the cap rather than lagging behind the slider; smooth
+        // only when the clamp limit itself drops below current or moves while active.
+        if (!s->easing && target >= s->current) {
+            s->current = target;
+            s->easing = 1;
+            return s->current;
+        }
+        s->easing = 1;
     }
     if (isfinite(dtSec) && dtSec > 0.0f) {
         float dt = dtSec > 0.5f ? 0.5f : dtSec;
         float alpha = 1.0f - expf(-dt / DEPTH_SEP_CLAMP_TAU_S);
         s->current += alpha * (target - s->current);
-        if (fabsf(target - s->current) < 1e-6f) {
+        if (fabsf(target - s->current) <= 1e-5f) {
             s->current = target;
+            if (!clamped) {
+                s->easing = 0;
+            }
         }
     }
     return s->current;

@@ -1538,6 +1538,22 @@ void updateEyeSeparationFromViews(XrCtx* ctx, const XrView views[ROOM_EYES]) {
     }
 }
 
+// Tracks a bounded set of recently counted frame sequence numbers so
+// per-refresh dedup stays exact across ring wrap and out-of-order completion.
+int gpuSeqMarkIfNew(uint64_t seqs[GPU_TIMER_RING_SLOTS], int* pos, uint64_t seq) {
+    if (seq == 0) {
+        return 1;
+    }
+    for (int i = 0; i < GPU_TIMER_RING_SLOTS; i++) {
+        if (seqs[i] == seq) {
+            return 0;
+        }
+    }
+    seqs[*pos] = seq;
+    *pos = (*pos + 1) % GPU_TIMER_RING_SLOTS;
+    return 1;
+}
+
 void frameProfRecordGpu(XrCtx* ctx, int stage, int64_t elapsedNs, uint64_t seq) {
     if (ctx == NULL || elapsedNs <= 0) {
         return;
@@ -1558,8 +1574,8 @@ void frameProfRecordGpu(XrCtx* ctx, int stage, int64_t elapsedNs, uint64_t seq) 
             break;
         case GPU_STAGE_OTHER:
             p->gpuOtherNs += elapsedNs;
-            if (seq != p->lastOtherProfSeq || p->gpuOtherFrames == 0) {
-                p->lastOtherProfSeq = seq;
+            if (gpuSeqMarkIfNew(p->otherProfSeqs, &p->otherProfSeqPos, seq)
+                    || p->gpuOtherFrames == 0) {
                 p->gpuOtherFrames++;
             }
             break;
@@ -1695,10 +1711,15 @@ void gpuTimerDrainAll(XrCtx* ctx) {
         }
     }
 
-    // 3. Stage rings: depth render passes, danmaku, other
+    // 3. Stage rings: depth render passes, danmaku, other.
+    // Drain in FIFO submission order starting at ring->nextSlot (oldest slot)
+    // and deduplicate per-refresh counts via a ring set of recent frameSeqs so
+    // ring wrap and out-of-order completion never miscount refreshes.
     for (int stage = 0; stage < GPU_STAGE_RING_COUNT; stage++) {
         GpuStageTimerRing* ring = &ctx->gpuStageRings[stage];
-        for (int i = 0; i < GPU_TIMER_RING_SLOTS; i++) {
+        int start = ring->nextSlot;
+        for (int k = 0; k < GPU_TIMER_RING_SLOTS; k++) {
+            int i = (start + k) % GPU_TIMER_RING_SLOTS;
             if (!ring->pending[i]) {
                 continue;
             }
@@ -1711,10 +1732,7 @@ void gpuTimerDrainAll(XrCtx* ctx) {
                 ring->pendingFrames[i] = 0;
                 if (elapsed > 0 && elapsed < 50000000ull) {
                     uint64_t seq = ring->frameSeq[i];
-                    int newRefresh = (seq != ring->lastCountedSeq);
-                    if (newRefresh) {
-                        ring->lastCountedSeq = seq;
-                    }
+                    int newRefresh = gpuSeqMarkIfNew(ring->countedSeqs, &ring->countedPos, seq);
                     if (stage == GPU_STAGE_DEPTH) {
                         rateBudgetDepthGpu(&ctx->rateBudget, (int64_t)elapsed, newRefresh);
                         ctx->frameProf.gpuDepthNs += (int64_t)elapsed;
@@ -1730,10 +1748,8 @@ void gpuTimerDrainAll(XrCtx* ctx) {
                         }
                     }
                     else {
-                        int newOtherRate = (seq != ctx->gpuOtherRateLastSeq);
-                        if (newOtherRate) {
-                            ctx->gpuOtherRateLastSeq = seq;
-                        }
+                        int newOtherRate = gpuSeqMarkIfNew(ctx->gpuOtherRateSeqs,
+                                                           &ctx->gpuOtherRateSeqPos, seq);
                         rateBudgetOtherGpu(&ctx->rateBudget, (int64_t)elapsed, newOtherRate);
                         frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, seq);
                     }

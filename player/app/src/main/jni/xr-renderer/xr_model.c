@@ -123,10 +123,8 @@ static void collectModelTimer(XrCtx* ctx) {
         if (elapsed > 0 && elapsed < 50000000ull) {
             ctx->modelGpuTotalNs += (int64_t)elapsed;
             ctx->modelGpuSamples++;
-            int newOtherRate = (ctx->renderFrameSeq != ctx->gpuOtherRateLastSeq);
-            if (newOtherRate) {
-                ctx->gpuOtherRateLastSeq = ctx->renderFrameSeq;
-            }
+            int newOtherRate = gpuSeqMarkIfNew(ctx->gpuOtherRateSeqs,
+                                               &ctx->gpuOtherRateSeqPos, ctx->renderFrameSeq);
             rateBudgetOtherGpu(&ctx->rateBudget, (int64_t)elapsed, newOtherRate);
             frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, ctx->renderFrameSeq);
         }

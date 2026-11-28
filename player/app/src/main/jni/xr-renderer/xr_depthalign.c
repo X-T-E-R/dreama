@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "xr_depthalign.h"
@@ -202,6 +203,20 @@ int64_t depthAlignStepRamp(DepthAlignRing* r, int64_t nowNs) {
     return r->appliedDelayNs;
 }
 
+static void resetPhaseLock(DepthAlignRing* r) {
+    if (r == NULL) {
+        return;
+    }
+    r->phaseLocked = 0;
+    r->phaseGridNs = 0;
+    r->phaseLastSeq = 0;
+    r->phaseLastPtsUs = -1;
+    r->phaseErrEmaNs = 0.0;
+    r->phaseErrValid = 0;
+    r->phaseDriftStreak = 0;
+    r->phaseDriftSign = 0;
+}
+
 void depthAlignInit(DepthAlignRing* r) {
     memset(r, 0, sizeof(*r));
     r->settingEnabled = 1;
@@ -211,6 +226,7 @@ void depthAlignInit(DepthAlignRing* r) {
     r->ringCapacity = DEPTH_ALIGN_RING_SLOTS;
     r->presentedSlot = -1;
     r->lastReadyDepthSlot = -1;
+    resetPhaseLock(r);
     refreshSchedule(r);
 }
 
@@ -226,6 +242,7 @@ void depthAlignReset(DepthAlignRing* r) {
     r->consecutiveLate = 0;
     r->consecutiveOnTime = 0;
     r->seekPreviewPending = 1;
+    resetPhaseLock(r);
     if (!depthAlignActive(r)) {
         r->appliedDelayNs = 0;
     }
@@ -242,6 +259,8 @@ void depthAlignConfigure(DepthAlignRing* r, int eligible, int settingEnabled,
     }
     int prevEligible = r->eligible;
     int prevLive = r->isLive;
+    float prevFps = r->contentFps;
+    float prevSpeed = r->playbackSpeed;
     r->eligible = eligible ? 1 : 0;
     r->settingEnabled = settingEnabled ? 1 : 0;
     r->debugOverride = debugOverride < 0 ? -1 : (debugOverride ? 1 : 0);
@@ -252,6 +271,10 @@ void depthAlignConfigure(DepthAlignRing* r, int eligible, int settingEnabled,
     }
     if (isfinite(playbackSpeed) && playbackSpeed >= 0.25f && playbackSpeed <= 4.0f) {
         r->playbackSpeed = playbackSpeed;
+    }
+    if (fabsf(r->contentFps - prevFps) > 0.01f
+            || fabsf(r->playbackSpeed - prevSpeed) > 0.01f) {
+        resetPhaseLock(r);
     }
     if (!depthAlignWanted(r)) {
         r->degraded = 0;
@@ -278,6 +301,7 @@ void depthAlignSetPaused(DepthAlignRing* r, int paused, int64_t nowNs) {
         return;
     }
     r->paused = p;
+    resetPhaseLock(r);
     if (p) {
         r->pauseStartedNs = nowNs;
     }
@@ -469,6 +493,51 @@ static void recordStats(DepthAlignRing* r, const DepthAlignDecision* d, int64_t 
     }
 }
 
+static void updateDisplayLeadEstimate(DepthAlignRing* r, int64_t nowNs,
+                                      int64_t displayTimeNs, int64_t displayPeriodNs) {
+    if (displayTimeNs <= 0 || displayPeriodNs <= 0) {
+        return;
+    }
+    // Reset phase lock on display rate change or timeline discontinuity.
+    if (r->lastSelectPeriodNs > 0
+            && llabs(displayPeriodNs - r->lastSelectPeriodNs) > displayPeriodNs / 20) {
+        resetPhaseLock(r);
+        r->leadValid = 0;
+        r->leadSamples = 0;
+    }
+    else if (r->lastSelectDisplayNs > 0
+            && (displayTimeNs <= r->lastSelectDisplayNs
+                || displayTimeNs - r->lastSelectDisplayNs > 500000000LL)) {
+        resetPhaseLock(r);
+    }
+
+    // Slow (~1 s) EMA of (displayTimeNs - nowNs), with a short running-mean
+    // warmup over the first 16 refreshes so initial wake jitter averages out
+    // before locking a stream's phase.
+    double obsLead = (double)(displayTimeNs - nowNs);
+    if (!r->leadValid) {
+        r->leadEmaNs = obsLead;
+        r->leadValid = 1;
+        r->leadSamples = 1;
+    }
+    else if (displayTimeNs > r->lastSelectDisplayNs) {
+        double dt = (double)(displayTimeNs - r->lastSelectDisplayNs) / 1e9;
+        if (dt < 0.001) dt = 0.001;
+        if (dt > 0.2) dt = 0.2;
+        double alpha = 1.0 - exp(-dt / 1.0);
+        if (r->leadSamples < 16) {
+            r->leadSamples++;
+            double warmAlpha = 1.0 / (double)r->leadSamples;
+            if (warmAlpha > alpha) {
+                alpha = warmAlpha;
+            }
+        }
+        r->leadEmaNs += alpha * (obsLead - r->leadEmaNs);
+    }
+    r->lastSelectDisplayNs = displayTimeNs;
+    r->lastSelectPeriodNs = displayPeriodNs;
+}
+
 void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
                                int64_t displayTimeNs, int64_t displayPeriodNs,
                                DepthAlignDecision* out) {
@@ -478,6 +547,14 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
     out->depthSlotB = -1;
     if (r == NULL) {
         return;
+    }
+
+    int useDisplayClock = (displayTimeNs > 0 && displayPeriodNs > 0) ? 1 : 0;
+    if (useDisplayClock) {
+        updateDisplayLeadEstimate(r, nowNs, displayTimeNs, displayPeriodNs);
+    }
+    else if (r->phaseLocked) {
+        resetPhaseLock(r);
     }
 
     // Find the oldest unpresented slot in FIFO frameSeq order.
@@ -508,18 +585,134 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
             return;
         }
     }
-    else {
-        // Wait until targetPresentNs so A/V stays locked to ExoPlayer's audio clock.
-        // Use predictedDisplayTime (+ half display period for nearest-vsync
-        // selection) when available so wake-time jitter never perturbs cadence;
-        // fall back to CPU nowNs when predicted display timestamps are unavailable.
-        if (displayTimeNs > 0) {
-            int64_t halfPeriod = displayPeriodNs > 0 ? displayPeriodNs / 2 : 0;
-            if (displayTimeNs + halfPeriod < s->targetPresentNs) {
-                return;
+    else if (useDisplayClock && r->leadValid) {
+        // Wait until targetPresentNs so A/V sync and depth delay budget match
+        // main's nowNs >= targetPresentNs rule on average (E[now] = target + P/2),
+        // while locking frame selection strictly to OpenXR's vsync grid so wake
+        // jitter and release-time jitter near P/2 from vsync never flap 2/4.
+        int64_t halfPeriod = displayPeriodNs / 2;
+        int64_t leadNs = (int64_t)llround(r->leadEmaNs);
+        if (r->phaseLocked) {
+            if (s->frameSeq <= r->phaseLastSeq) {
+                resetPhaseLock(r);
+            }
+            else {
+                double fps = (r->contentFps >= 5.0f && r->contentFps <= 240.0f)
+                        ? (double)r->contentFps : 30.0;
+                double spd = (r->playbackSpeed >= 0.25f && r->playbackSpeed <= 4.0f)
+                        ? (double)r->playbackSpeed : 1.0;
+                uint64_t seqDelta = s->frameSeq - r->phaseLastSeq;
+                int64_t stepNs = (int64_t)llround((double)seqDelta * 1e9 / (fps * spd));
+                if (s->mediaPtsUs > r->phaseLastPtsUs && r->phaseLastPtsUs >= 0) {
+                    int64_t ptsStepNs = (int64_t)llround(
+                            (double)(s->mediaPtsUs - r->phaseLastPtsUs) * 1000.0 / spd);
+                    if (ptsStepNs >= (stepNs * 3) / 4 && ptsStepNs <= (stepNs * 5) / 4) {
+                        stepNs = ptsStepNs;
+                    }
+                }
+                int64_t expectedDisplayNs = r->phaseGridNs + stepNs;
+                // Ideal display time corresponding to main's mean selection time
+                // E[now] = targetPresentNs + P/2 -> E[display] = target + lead + P/2.
+                int64_t idealDisplayNs = s->targetPresentNs + leadNs + halfPeriod;
+                int64_t errNs = idealDisplayNs - expectedDisplayNs;
+                if (llabs(errNs) > displayPeriodNs * 3) {
+                    // Discontinuity / large ramp jump: re-lock immediately.
+                    resetPhaseLock(r);
+                }
+                else {
+                    if (displayTimeNs + halfPeriod < expectedDisplayNs) {
+                        return;
+                    }
+                    // Frame is due on the locked vsync phase. Filter errNs across frames
+                    // so +-3 ms per-frame jitter neither masks real drift nor triggers
+                    // false shifts at the P/2 boundary; shift only on sustained > 0.75 P.
+                    if (!r->phaseErrValid) {
+                        r->phaseErrEmaNs = (double)errNs;
+                        r->phaseErrValid = 1;
+                    }
+                    else {
+                        r->phaseErrEmaNs += 0.25 * ((double)errNs - r->phaseErrEmaNs);
+                    }
+                    int64_t nextGridNs = llabs(displayTimeNs - expectedDisplayNs) > displayPeriodNs
+                            ? displayTimeNs : expectedDisplayNs;
+                    double driftThresh = 0.75 * (double)displayPeriodNs;
+                    if (fabs(r->phaseErrEmaNs) > driftThresh) {
+                        int sign = r->phaseErrEmaNs > 0.0 ? 1 : -1;
+                        if (sign == r->phaseDriftSign) {
+                            r->phaseDriftStreak++;
+                        }
+                        else {
+                            r->phaseDriftSign = sign;
+                            r->phaseDriftStreak = 1;
+                        }
+                        if (r->phaseDriftStreak >= DEPTH_ALIGN_PHASE_DRIFT_FRAMES) {
+                            nextGridNs += (int64_t)sign * displayPeriodNs;
+                            r->phaseErrEmaNs -= (double)sign * (double)displayPeriodNs;
+                            r->phaseDriftStreak = 0;
+                            r->phaseDriftSign = 0;
+                        }
+                    }
+                    else {
+                        r->phaseDriftStreak = 0;
+                        r->phaseDriftSign = 0;
+                    }
+                    r->phaseGridNs = nextGridNs;
+                    r->phaseLastSeq = s->frameSeq;
+                    r->phaseLastPtsUs = s->mediaPtsUs;
+                }
             }
         }
-        else if (nowNs < s->targetPresentNs) {
+        if (!r->phaseLocked) {
+            // Average implied targetPresentNs across any already-buffered unpresented
+            // frames in the ring so a single +-3 ms release outlier on frame 0 does
+            // not lock the whole stream onto an off-by-one refresh.
+            double fps = (r->contentFps >= 5.0f && r->contentFps <= 240.0f)
+                    ? (double)r->contentFps : 30.0;
+            double spd = (r->playbackSpeed >= 0.25f && r->playbackSpeed <= 4.0f)
+                    ? (double)r->playbackSpeed : 1.0;
+            double sumDelta = 0.0;
+            int estCount = 1;
+            for (int i = 0; i < cap; i++) {
+                if (i == nextSlot || !r->slots[i].occupied || r->slots[i].presented
+                        || r->slots[i].frameSeq <= s->frameSeq) {
+                    continue;
+                }
+                uint64_t dq = r->slots[i].frameSeq - s->frameSeq;
+                int64_t stepNs = (int64_t)llround((double)dq * 1e9 / (fps * spd));
+                if (r->slots[i].mediaPtsUs > s->mediaPtsUs && s->mediaPtsUs >= 0) {
+                    int64_t ptsStepNs = (int64_t)llround(
+                            (double)(r->slots[i].mediaPtsUs - s->mediaPtsUs) * 1000.0 / spd);
+                    if (ptsStepNs >= (stepNs * 3) / 4 && ptsStepNs <= (stepNs * 5) / 4) {
+                        stepNs = ptsStepNs;
+                    }
+                }
+                int64_t projectedTarget = r->slots[i].targetPresentNs - stepNs;
+                int64_t delta = projectedTarget - s->targetPresentNs;
+                if (llabs(delta) <= displayPeriodNs * 2) {
+                    sumDelta += (double)delta;
+                    estCount++;
+                }
+            }
+            int64_t estTargetNs = s->targetPresentNs
+                    + (int64_t)llround(sumDelta / (double)estCount);
+            // Small +P/12 guard on initial acquisition prevents locking onto a
+            // refresh slightly before estTargetNs (which would cut into the depth
+            // delay budget and fall > P/2 earlier than main's now>=target mean).
+            if (displayTimeNs - leadNs < estTargetNs + displayPeriodNs / 12) {
+                return;
+            }
+            r->phaseLocked = 1;
+            r->phaseGridNs = displayTimeNs;
+            r->phaseLastSeq = s->frameSeq;
+            r->phaseLastPtsUs = s->mediaPtsUs;
+            r->phaseErrEmaNs = (double)((estTargetNs + leadNs + halfPeriod) - displayTimeNs);
+            r->phaseErrValid = 1;
+            r->phaseDriftStreak = 0;
+            r->phaseDriftSign = 0;
+        }
+    }
+    else {
+        if (nowNs < s->targetPresentNs) {
             return;
         }
     }

@@ -2237,7 +2237,7 @@ static inline void stageStatAdd(FrameStageStatNs* s, int64_t ns) {
 
 static void recordFrameStageProf(XrCtx* ctx, int64_t now,
                                  int64_t latchNs, int64_t warpNs,
-                                 int64_t dmNs, int64_t uiNs, int64_t endNs,
+                                 int64_t dmNs, int64_t restNs, int64_t endNs,
                                  const FrameLayers* layers,
                                  int didWarp, int didNewVideoFrame) {
     FrameStageProf* p = &ctx->frameProf;
@@ -2250,7 +2250,7 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
     stageStatAdd(&p->latch, latchNs);
     stageStatAdd(&p->warp, warpNs);
     stageStatAdd(&p->danmaku, dmNs);
-    stageStatAdd(&p->ui, uiNs);
+    stageStatAdd(&p->rest, restNs);
     stageStatAdd(&p->endFrame, endNs);
 
     long lc = (long)layers->count;
@@ -2290,16 +2290,20 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
 #ifdef XR_DEBUG_KNOBS
     if (now - p->windowStartNs >= FRAME_PROF_LOG_NS && p->frames > 0) {
         double nf = (double)p->frames;
-        double gWarp = p->gpuWarpFrames > 0 ? (p->gpuWarpNs / (double)p->gpuWarpFrames / 1e6) : 0.0;
-        double gDepth = p->gpuDepthFrames > 0 ? (p->gpuDepthNs / (double)p->gpuDepthFrames / 1e6) : 0.0;
-        double gDm = p->gpuDanmakuFrames > 0 ? (p->gpuDanmakuNs / (double)p->gpuDanmakuFrames / 1e6) : 0.0;
-        double gOther = p->gpuOtherFrames > 0 ? (p->gpuOtherNs / (double)p->gpuOtherFrames / 1e6) : 0.0;
-        double gSum = gWarp + gDepth + gDm + gOther;
+        double gWarpRf = p->gpuWarpNs / nf / 1e6;
+        double gDepthRf = p->gpuDepthNs / nf / 1e6;
+        double gDmRf = p->gpuDanmakuNs / nf / 1e6;
+        double gOtherRf = p->gpuOtherNs / nf / 1e6;
+        double gSumRf = gWarpRf + gDepthRf + gDmRf + gOtherRf;
+        double gWarpRun = p->gpuWarpFrames > 0 ? (p->gpuWarpNs / (double)p->gpuWarpFrames / 1e6) : 0.0;
+        double gDepthRun = p->gpuDepthFrames > 0 ? (p->gpuDepthNs / (double)p->gpuDepthFrames / 1e6) : 0.0;
+        double gDmRun = p->gpuDanmakuFrames > 0 ? (p->gpuDanmakuNs / (double)p->gpuDanmakuFrames / 1e6) : 0.0;
+        double gOtherRun = p->gpuOtherFrames > 0 ? (p->gpuOtherNs / (double)p->gpuOtherFrames / 1e6) : 0.0;
 
         LOGEV("frame stages: frames=%ld wait=%.2f/%.2f w2b=%.2f/%.2f latch=%.2f/%.2f "
-              "warp=%.2f/%.2f dm=%.2f/%.2f ui=%.2f/%.2f end=%.2f/%.2f ms "
-              "gpu(warp=%.2f depth=%.2f dm=%.2f other=%.2f sum=%.2f) ms "
-              "layers=%.1f/%ld area_mp(vid=%.2f dm=%.2f ui=%.2f) "
+              "warp=%.2f/%.2f dm=%.2f/%.2f rest=%.2f/%.2f end=%.2f/%.2f ms "
+              "gpu(warp=%.2f/%.2f depth=%.2f/%.2f dm=%.2f/%.2f other=%.2f/%.2f sum=%.2f) ms "
+              "layers=%.1f/%ld area_mp(vid=%.2f dm=%.2f rest=%.2f) "
               "warp=%ld/%ld dm_reuse=%ld cadence=1:%ld,2:%ld,3:%ld,4:%ld,5+:%ld",
               p->frames,
               p->wait.sumNs / nf / 1e6, p->wait.maxNs / 1e6,
@@ -2307,9 +2311,10 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
               p->latch.sumNs / nf / 1e6, p->latch.maxNs / 1e6,
               p->warp.sumNs / nf / 1e6, p->warp.maxNs / 1e6,
               p->danmaku.sumNs / nf / 1e6, p->danmaku.maxNs / 1e6,
-              p->ui.sumNs / nf / 1e6, p->ui.maxNs / 1e6,
+              p->rest.sumNs / nf / 1e6, p->rest.maxNs / 1e6,
               p->endFrame.sumNs / nf / 1e6, p->endFrame.maxNs / 1e6,
-              gWarp, gDepth, gDm, gOther, gSum,
+              gWarpRf, gWarpRun, gDepthRf, gDepthRun,
+              gDmRf, gDmRun, gOtherRf, gOtherRun, gSumRf,
               p->layerCountSum / nf, p->layerCountMax,
               p->videoAreaSumPx / nf / 1e6,
               p->danmakuAreaSumPx / nf / 1e6,
@@ -2320,23 +2325,29 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
 
         int hold = p->curVideoHoldRefreshes;
         int have = p->haveVideoFrame;
-        uint64_t lastOtherSeq = p->lastOtherProfSeq;
+        uint64_t savedOtherSeqs[GPU_TIMER_RING_SLOTS];
+        memcpy(savedOtherSeqs, p->otherProfSeqs, sizeof(savedOtherSeqs));
+        int savedOtherPos = p->otherProfSeqPos;
         memset(p, 0, sizeof(*p));
         p->windowStartNs = now;
         p->curVideoHoldRefreshes = hold;
         p->haveVideoFrame = have;
-        p->lastOtherProfSeq = lastOtherSeq;
+        memcpy(p->otherProfSeqs, savedOtherSeqs, sizeof(savedOtherSeqs));
+        p->otherProfSeqPos = savedOtherPos;
     }
 #else
     if (now - p->windowStartNs >= FRAME_PROF_LOG_NS) {
         int hold = p->curVideoHoldRefreshes;
         int have = p->haveVideoFrame;
-        uint64_t lastOtherSeq = p->lastOtherProfSeq;
+        uint64_t savedOtherSeqs[GPU_TIMER_RING_SLOTS];
+        memcpy(savedOtherSeqs, p->otherProfSeqs, sizeof(savedOtherSeqs));
+        int savedOtherPos = p->otherProfSeqPos;
         memset(p, 0, sizeof(*p));
         p->windowStartNs = now;
         p->curVideoHoldRefreshes = hold;
         p->haveVideoFrame = have;
-        p->lastOtherProfSeq = lastOtherSeq;
+        memcpy(p->otherProfSeqs, savedOtherSeqs, sizeof(savedOtherSeqs));
+        p->otherProfSeqPos = savedOtherPos;
     }
 #endif
 }
@@ -2459,10 +2470,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // is pinned to the picture sits on whichever surface actually goes up
     view.screenCurved = view.curve > SCREEN_CURVE_EPS && ctx->cylinderSupported;
 
-    // S4: Compute effective separation bounded by uncrossed divergence <= 0.85*IPD
-    // and visual angular disparity <= 1.0 deg, smoothed over ~300 ms.
+    // S4 / S3: Compute effective separation bounded by uncrossed divergence <= 0.85*IPD
+    // and visual angular disparity <= 1.0 deg for depth-warp 3D ONLY (never native
+    // SBS/OU passthrough-stereo sources). Smoothing (~300 ms) applies only to clamp
+    // limit transitions, never unclamped slider drags.
     int64_t alignNowNs = nowNs();
-    refreshEyeSeparationIfNeeded(ctx, alignNowNs);
+    int nativeStereoSrc = (ctx->stereoSourceFormat == STEREO_SRC_SBS
+            || ctx->stereoSourceFormat == STEREO_SRC_OU);
+    int depthWarp3D = view.stereo && !nativeStereoSrc
+            && ctx->stereoMode != DEPTH_MODE_OFF
+            && ctx->stereoMode != DEPTH_MODE_EYETEST;
+    int sepClampOn = depthWarp3D && ctx->warpSepClampEnabled;
+    if (sepClampOn) {
+        refreshEyeSeparationIfNeeded(ctx, alignNowNs);
+    }
     Vec3 origin = { 0.0f, 0.0f, 0.0f };
     Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     Vec3 viewerPos = (view.headLocked && !view.roomOn) ? origin : headNow;
@@ -2481,33 +2502,39 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     }
     ctx->lastSepClampNs = alignNowNs;
     int sepClamped = 0;
+    int sepReason = DEPTH_SEP_CLAMP_NONE;
     float sepTarget = separation;
     float pFarM = 0.0f, pNearM = 0.0f;
     float sepEff = depthSepClampStep(
             &ctx->sepClamp, separation, convForClamp, effScreenWidthM, viewerDistForClamp,
-            ctx->eyeSeparationM, sepDt, ctx->warpSepClampEnabled,
-            &sepClamped, &sepTarget, &pFarM, &pNearM);
+            ctx->eyeSeparationM, sepDt, sepClampOn,
+            &sepClamped, &sepReason, &sepTarget, &pFarM, &pNearM);
     storeAtomicFloat(&ctx->separationEffBits, sepEff, memory_order_relaxed);
-    if (ctx->everRendered && ctx->warpSepClampEnabled && view.stereo
-            && fabsf(sepEff - ctx->lastWarpedSepEff) > 5e-5f) {
+    // S3(b): Only force a warp redraw when the disparity delta exceeds 0.25 px at
+    // swapchain eye width, and never drive redraws from clamp smoothing while paused
+    // once the smoothed value has already reached target.
+    int playbackPaused = ctx->alignRing.paused
+            || (atomic_load_explicit(&ctx->depthPlaybackPaused, memory_order_relaxed) != 0);
+    int sepReachedTarget = fabsf(sepEff - sepTarget) <= 1e-5f;
+    if (ctx->everRendered && sepClampOn
+            && depthSepChangeVisible(ctx->lastWarpedSepEff, sepEff, ctx->videoWidth)
+            && !(playbackPaused && sepReachedTarget
+                 && !depthSepChangeVisible(ctx->lastWarpedSepEff, sepTarget, ctx->videoWidth))) {
         ctx->warpRedraw = 1;
     }
-    if (view.stereo && ctx->warpSepClampEnabled) {
-        if (sepClamped && (!ctx->sepClampLoggedActive
-                || (fabsf(sepTarget - ctx->sepClampLoggedTarget) > 0.0005f
-                    && alignNowNs - ctx->sepClampLastLogNs >= 500000000LL))) {
+    // S3(d): Log at most once per clamp on/off transition (plus limiting term),
+    // never per target change and never for native SBS/OU sources.
+    if (sepClampOn) {
+        if (sepClamped && !ctx->sepClampLoggedActive) {
             ctx->sepClampLoggedActive = 1;
-            ctx->sepClampLoggedTarget = sepTarget;
-            ctx->sepClampLastLogNs = alignNowNs;
-            LOGEV("warp sep clamp active: req=%.4f eff=%.4f (W=%.2fm D=%.2fm c=%.2f ipd=%.1fmm "
+            LOGEV("warp sep clamp active (%s): req=%.4f eff=%.4f (W=%.2fm D=%.2fm c=%.2f ipd=%.1fmm "
                   "pFar=%.1fmm pNear=%.1fmm)",
+                  depthSepClampReasonName(sepReason),
                   separation, sepTarget, effScreenWidthM, viewerDistForClamp, convForClamp,
                   ctx->eyeSeparationM * 1000.0f, pFarM * 1000.0f, pNearM * 1000.0f);
         }
         else if (!sepClamped && ctx->sepClampLoggedActive) {
             ctx->sepClampLoggedActive = 0;
-            ctx->sepClampLoggedTarget = separation;
-            ctx->sepClampLastLogNs = alignNowNs;
             LOGEV("warp sep clamp released: req=%.4f (W=%.2fm D=%.2fm c=%.2f)",
                   separation, effScreenWidthM, viewerDistForClamp, convForClamp);
         }
@@ -2930,11 +2957,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     int64_t totalFrameSpanNs = ctx->frameProf.curBeginDoneNs > 0
             ? (xrEndStartNs - ctx->frameProf.curBeginDoneNs)
             : (xrEndStartNs - endFrameEnterNs);
-    int64_t uiWallNs = totalFrameSpanNs - latchWallNs - warpWallNs - dmWallNs;
-    if (uiWallNs < 0) {
-        uiWallNs = 0;
+    int64_t restWallNs = totalFrameSpanNs - latchWallNs - warpWallNs - dmWallNs;
+    if (restWallNs < 0) {
+        restWallNs = 0;
     }
     recordFrameStageProf(ctx, xrEndDoneNs, latchWallNs, warpWallNs, dmWallNs,
-                         uiWallNs, xrEndDoneNs - xrEndStartNs, &layers,
+                         restWallNs, xrEndDoneNs - xrEndStartNs, &layers,
                          didWarp, didNewVideoFrame);
 }
