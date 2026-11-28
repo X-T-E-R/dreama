@@ -247,6 +247,7 @@ class PhoneInputServer(
     private val requestDeadlineMs: Long = DEFAULT_REQUEST_DEADLINE_MS,
     private val allowEmpty: Boolean = false,
     private val isSecret: Boolean = false,
+    private val initialValue: String = "",
     private val onLockedOut: () -> Unit = {},
     private val onSubmitted: (String) -> PhoneSubmitResult,
 ) : Closeable {
@@ -553,6 +554,7 @@ class PhoneInputServer(
         }
         val inputType = if (isSecret) "password" else "text"
         val requiredAttr = if (allowEmpty) "" else " required"
+        val valueAttr = if (!isSecret && initialValue.isNotEmpty()) " value=\"${escapeHtml(initialValue)}\"" else ""
         return """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -572,7 +574,7 @@ button{width:100%;margin-top:22px;background:#ECECEE;color:#0E0F12;border:none;b
 <form method="post" action="$actionPath">
 $authField
 <label>${escapeHtml(copy.valueLabel)}</label>
-<input type="$inputType" name="value" placeholder="${escapeHtml(copy.valuePlaceholder)}" autocomplete="off" autocorrect="off" autocapitalize="off"$requiredAttr autofocus/>
+<input type="$inputType" name="value"$valueAttr placeholder="${escapeHtml(copy.valuePlaceholder)}" autocomplete="off" autocorrect="off" autocapitalize="off"$requiredAttr autofocus/>
 $errorBlock
 <button type="submit">${escapeHtml(copy.submitLabel)}</button>
 </form></div></body></html>"""

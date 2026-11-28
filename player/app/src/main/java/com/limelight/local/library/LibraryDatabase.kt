@@ -683,6 +683,39 @@ interface TitleDao {
         }
     }
 
+    @Query("DELETE FROM titles WHERE titleKey = :titleKey")
+    suspend fun deleteTitle(titleKey: String)
+
+    @Query("DELETE FROM title_seasons WHERE titleKey = :titleKey")
+    suspend fun deleteSeasonsForTitle(titleKey: String)
+
+    @Query("DELETE FROM title_episodes WHERE titleKey = :titleKey")
+    suspend fun deleteEpisodesForTitle(titleKey: String)
+
+    @Transaction
+    suspend fun replaceSeasons(titleKey: String, seasons: List<TitleSeasonEntity>) {
+        deleteSeasonsForTitle(titleKey)
+        if (seasons.isNotEmpty()) {
+            upsertSeasons(seasons)
+        }
+    }
+
+    @Transaction
+    suspend fun replaceEpisodes(titleKey: String, episodes: List<TitleEpisodeEntity>) {
+        deleteEpisodesForTitle(titleKey)
+        if (episodes.isNotEmpty()) {
+            upsertEpisodes(episodes)
+        }
+    }
+
+    @Transaction
+    suspend fun deleteTitleAndChildren(titleKey: String) {
+        deletePeopleForTitle(titleKey)
+        deleteEpisodesForTitle(titleKey)
+        deleteSeasonsForTitle(titleKey)
+        deleteTitle(titleKey)
+    }
+
     @Query("SELECT * FROM title_people WHERE titleKey = :titleKey ORDER BY ord ASC")
     fun observePeople(titleKey: String): Flow<List<TitlePersonEntity>>
 

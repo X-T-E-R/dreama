@@ -2156,12 +2156,21 @@ internal fun SettingsUnmatchedFileRow(
                 )
             }
         }
-        WallButton(
-            text = stringResource(R.string.fix_match_identify),
-            onClick = onFixMatch,
-            kind = ButtonKind.Plain,
-            small = true,
-        )
+        Box(
+            modifier = Modifier
+                .height(60.dp)
+                .clip(RoundedCornerShape(Wall.Radius))
+                .background(if (hovered) Wall.FillHi else Wall.Fill)
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = stringResource(R.string.fix_match_identify),
+                style = WallType.ButtonSmall,
+                color = Wall.Text,
+                maxLines = 1,
+            )
+        }
     }
 }
 

@@ -240,6 +240,7 @@ internal fun FixMatchSheet(
     var searchAttempt by remember { mutableIntStateOf(0) }
     var searching by remember { mutableStateOf(false) }
     var searchResult by remember { mutableStateOf<FixMatchSearchResult?>(null) }
+    var lastSearchedKey by remember { mutableStateOf<Triple<String, TitleKind, Int>?>(null) }
     var showPhoneInput by remember { mutableStateOf(false) }
 
     // #byid state
@@ -267,23 +268,29 @@ internal fun FixMatchSheet(
     var applying by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
 
-    // Execute candidate search whenever query / kind / retry triggers while on SEARCH step
+    // Execute candidate search whenever query / kind / retry triggers while on SEARCH step;
+    // reuse cached result when returning to SEARCH without changing query, kind, or retry attempt.
     LaunchedEffect(step, submittedQuery, searchKind, searchAttempt) {
         if (step != FixMatchStep.SEARCH) return@LaunchedEffect
         val q = submittedQuery.trim()
+        val reqKey = Triple(q, searchKind, searchAttempt)
+        if (reqKey == lastSearchedKey && searchResult != null) return@LaunchedEffect
         if (q.isEmpty()) {
             searching = false
             searchResult = FixMatchSearchResult.Success(emptyList())
+            lastSearchedKey = reqKey
             return@LaunchedEffect
         }
         searching = true
         actionError = null
         try {
             searchResult = onSearch(q, searchKind)
+            lastSearchedKey = reqKey
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
             searchResult = FixMatchSearchResult.OfflineOrError
+            lastSearchedKey = reqKey
         } finally {
             searching = false
         }
@@ -453,10 +460,17 @@ internal fun FixMatchSheet(
                     activeScope.totalCount,
                 )
             }
-            val scopeSub = if (activeScope.commonFolderPath != null) {
-                stringResource(R.string.fix_match_scope_sub_folder, activeScope.commonFolderPath)
-            } else {
-                stringResource(R.string.fix_match_scope_sub_source, sourceName)
+            val scopeSub = when {
+                activeScope.commonFolderPath != null && activeScope.commonSeason != null -> stringResource(
+                    R.string.fix_match_scope_sub_folder_season,
+                    activeScope.commonFolderPath,
+                    activeScope.commonSeason,
+                )
+                activeScope.commonFolderPath != null -> stringResource(
+                    R.string.fix_match_scope_sub_folder,
+                    activeScope.commonFolderPath,
+                )
+                else -> stringResource(R.string.fix_match_scope_sub_source, sourceName)
             }
             LibraryModalSheet(
                 title = scopeTitle,
@@ -702,6 +716,13 @@ internal fun FixMatchSheet(
                             searchResult is FixMatchSearchResult.KeyMissing -> {
                                 FixMatchErrorState(
                                     message = stringResource(R.string.fix_match_key_missing),
+                                    onRetry = { searchAttempt++ },
+                                    onOpenSettings = onOpenTmdbSettings,
+                                )
+                            }
+                            searchResult is FixMatchSearchResult.KeyRejected -> {
+                                FixMatchErrorState(
+                                    message = stringResource(R.string.fix_match_key_rejected),
                                     onRetry = { searchAttempt++ },
                                     onOpenSettings = onOpenTmdbSettings,
                                 )
@@ -1167,6 +1188,13 @@ private fun FixMatchByIdContent(
                             onOpenSettings = onOpenTmdbSettings,
                         )
                     }
+                    result is FixMatchIdLookupResult.KeyRejected -> {
+                        FixMatchErrorState(
+                            message = stringResource(R.string.fix_match_key_rejected),
+                            onRetry = onRetry,
+                            onOpenSettings = onOpenTmdbSettings,
+                        )
+                    }
                     result is FixMatchIdLookupResult.OfflineOrError -> {
                         FixMatchErrorState(
                             message = stringResource(R.string.fix_match_offline),
@@ -1191,9 +1219,8 @@ private fun FixMatchByIdContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             WallButton(
-                text = stringResource(R.string.action_back),
+                text = stringResource(R.string.action_cancel),
                 onClick = onBackToSearch,
-                icon = WallIcons.ChevL,
                 kind = ButtonKind.Ghost,
                 small = true,
                 enabled = !applying,

@@ -8,11 +8,16 @@ import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.SoftwareAesSecretBox
+import com.limelight.local.stream.PhoneInputCopy
+import com.limelight.local.stream.PhoneInputServer
+import com.limelight.local.stream.PhoneSubmitResult
+import com.limelight.local.stream.XmlStringLookup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -30,9 +35,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.Proxy
+import java.net.URL
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -735,6 +745,319 @@ class LibraryFixMatchTest {
             assertEquals(listOf("tmdb:movie:500"), feed.state.value.items.map { it.titleKey })
         } finally {
             runner.cancel()
+        }
+    }
+
+    /** Probe 1 + Should-Fix #3: merging into an NFO work preserves NFO/sidecar fields, and Undo restores target metadata & people. */
+    @Test
+    fun undoAfterMergeIntoExistingNfoWork_preservesNfoOnApply_andRestoresExactTargetOnUndo() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/3/configuration") -> configJson()
+                    p.startsWith("/3/movie/500") -> MockResponse().setResponseCode(200).setBody(movieDetailJson("500", "沙丘TMDB"))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val key = "tmdb:movie:500"
+        db.libraryFiles().upsertAll(
+            listOf(
+                sampleFile(itemId = "m1", titleKey = "file:local:m1", matchState = MatchState.UNMATCHED, matchSource = MatchSource.NONE),
+                sampleFile(itemId = "m2", titleKey = key, matchState = MatchState.MATCHED, matchSource = MatchSource.NFO),
+            ),
+        )
+        val nfoTitle = TitleEntity(
+            titleKey = key,
+            kind = TitleKind.MOVIE.name,
+            tmdbId = "500",
+            title = "沙丘（NFO）",
+            overview = "NFO 简介",
+            rating = null,
+            posterUrl = "sidecar://local/poster.jpg@1",
+            backdropUrl = null,
+            language = "zh-CN",
+            provider = NfoProvider.PROVIDER_NFO,
+            fetchedAt = 49_000_000L,
+            addedAt = 1_000L,
+            lastAddedAt = 1_000L,
+        )
+        db.titles().upsert(nfoTitle)
+        val nfoPeople = listOf(TitlePersonEntity(key, 0, "NFO 演员"))
+        db.titles().replacePeople(key, nfoPeople)
+
+        val mgr = newManager(clockMs = { 50_000_000L })
+        val cand = FixMatchCandidate("500", TitleKind.MOVIE, "沙丘TMDB", null, 1998, emptyList(), null, null)
+        val applied = mgr.applyMatch(db.libraryFiles().get(LocalVideoSource.ID, "m1")!!, cand, false) as FixMatchApplyResult.Applied
+
+        // After apply: NFO fields & sidecar art & NFO people preserved; missing fields backfilled from TMDB
+        val afterApply = db.titles().get(key)!!
+        assertEquals("沙丘（NFO）", afterApply.title)
+        assertEquals("NFO 简介", afterApply.overview)
+        assertEquals("sidecar://local/poster.jpg@1", afterApply.posterUrl)
+        assertEquals(NfoProvider.PROVIDER_NFO, afterApply.provider)
+        assertEquals(8.4f, afterApply.rating)
+        assertEquals("/backdrop_500.jpg", afterApply.backdropUrl)
+        assertEquals(listOf("NFO 演员"), db.titles().listPeople(key).map { it.name })
+
+        // After undo: exact pre-apply target title (including null rating/backdrop & timestamps) and people restored
+        mgr.undo(applied.undoToken)
+        val afterUndo = db.titles().get(key)!!
+        assertEquals(nfoTitle, afterUndo)
+        assertEquals(nfoPeople, db.titles().listPeople(key))
+    }
+
+    /** Must-Fix #2: undoing a match to a brand-new target work deletes the newly inserted title/seasons/episodes/people. */
+    @Test
+    fun undoAfterApplyToBrandNewWork_deletesNewlyCreatedTitleAndChildren() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/3/configuration") -> configJson()
+                    p.startsWith("/3/tv/901/season/") -> MockResponse().setResponseCode(200).setBody(tvSeasonJson(1))
+                    p.startsWith("/3/tv/901") -> MockResponse().setResponseCode(200).setBody(tvDetailJson("901", "新剧"))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val f = sampleFile(itemId = "ep1", guessKind = GuessKind.EPISODE, titleKey = null, season = 1, episode = 1, matchState = MatchState.UNMATCHED)
+        db.libraryFiles().upsert(f)
+
+        val mgr = newManager()
+        val cand = FixMatchCandidate("901", TitleKind.SERIES, "新剧", null, 2022, emptyList(), null, null)
+        val applied = mgr.applyMatch(f, cand, false) as FixMatchApplyResult.Applied
+
+        val newKey = "tmdb:tv:901"
+        assertNotNull(db.titles().get(newKey))
+        assertTrue(db.titles().listSeasons(newKey).isNotEmpty())
+        assertTrue(db.titles().listEpisodes(newKey).isNotEmpty())
+        assertTrue(db.titles().listPeople(newKey).isNotEmpty())
+
+        mgr.undo(applied.undoToken)
+        assertNull(db.titles().get(newKey))
+        assertTrue(db.titles().listSeasons(newKey).isEmpty())
+        assertTrue(db.titles().listEpisodes(newKey).isEmpty())
+        assertTrue(db.titles().listPeople(newKey).isEmpty())
+    }
+
+    /** Probe 2a: in-flight fullRescan that snapshotted a LOCKED row must NOT revert user Undo. */
+    @Test
+    fun inFlightFullRescanWithLockedSnapshot_doesNotRevertUserUndo() = runBlocking {
+        val blockRefresh = AtomicBoolean(false)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/3/configuration") -> configJson()
+                    p.startsWith("/3/movie/777") -> {
+                        if (blockRefresh.get()) {
+                            entered.countDown()
+                            release.await(15, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setResponseCode(200).setBody(movieDetailJson("777", "雾港"))
+                    }
+                    p.startsWith("/3/movie/111") -> MockResponse().setResponseCode(200).setBody(movieDetailJson("111", "错误电影"))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val prov = newProvider(clockMs = { 50_000_000L })
+        val autoRow = sampleFile(itemId = "m1", folderPath = "/", fileName = "m1.mkv", titleKey = "tmdb:movie:111", matchState = MatchState.MATCHED, matchSource = MatchSource.TMDB)
+        db.libraryFiles().upsert(autoRow)
+        db.titles().upsert(
+            TitleEntity(
+                titleKey = "tmdb:movie:111", kind = TitleKind.MOVIE.name, tmdbId = "111", title = "错误电影",
+                language = "zh-CN", provider = TmdbProvider.PROVIDER_TMDB, fetchedAt = 50_000_000L,
+                addedAt = 1_000L, lastAddedAt = 1_000L,
+            ),
+        )
+        val mgr = newManager(prov, clockMs = { 50_000_000L })
+        val cand = FixMatchCandidate("777", TitleKind.MOVIE, "雾港", null, 1998, emptyList(), null, null)
+        val applied = mgr.applyMatch(autoRow, cand, false) as FixMatchApplyResult.Applied
+        assertTrue(db.libraryFiles().get(LocalVideoSource.ID, "m1")!!.locked)
+
+        val driver = object : LibrarySourceDriver {
+            override val sourceId = LocalVideoSource.ID
+            override val sourceKind = SourceKind.LOCAL
+            override fun rootFolder() = DiscoveredFolder(folderPath = "/", transportPath = "/", name = "", depth = 0)
+            override suspend fun listFolder(folder: DiscoveredFolder) = FolderListing(
+                folderPath = folder.folderPath, subfolders = emptyList(),
+                videos = listOf(DiscoveredVideo(itemId = "m1", fileName = "m1.mkv", sizeBytes = 1_000L, modifiedAt = 2_000L)),
+                sidecars = emptyList(),
+            )
+            override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray = ByteArray(0)
+            override fun cancelInFlight() {}
+        }
+        val scanner = LibraryScanner(
+            database = db, prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+            ioDispatcher = Dispatchers.IO, computeDispatcher = Dispatchers.Default,
+            clock = { 50_000_000L }, tmdbProvider = prov,
+        )
+        blockRefresh.set(true)
+        val scan = async(Dispatchers.IO) { scanner.scanSourceAndAwait(driver, fullRescan = true) }
+        assertTrue(entered.await(20, TimeUnit.SECONDS))
+        // User taps Undo while scan is in flight
+        mgr.undo(applied.undoToken)
+        release.countDown()
+        withTimeout(30_000) { scan.await() }
+
+        val finalRow = db.libraryFiles().get(LocalVideoSource.ID, "m1")!!
+        scanner.close()
+        assertEquals("tmdb:movie:111", finalRow.titleKey)
+        assertFalse(finalRow.locked)
+        assertEquals(MatchSource.TMDB.name, finalRow.matchSource)
+        // Newly created & undone title 777 must not have been resurrected by the in-flight refresh
+        assertNull(db.titles().get("tmdb:movie:777"))
+    }
+
+    /** Probe 2b: in-flight fullRescan on a locked row must NOT revert a SECOND user Fix Match. */
+    @Test
+    fun inFlightFullRescanWithLockedSnapshot_doesNotRevertSecondFixMatch() = runBlocking {
+        val blockRefresh = AtomicBoolean(false)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/3/configuration") -> configJson()
+                    p.startsWith("/3/movie/777") -> {
+                        if (blockRefresh.get()) {
+                            entered.countDown()
+                            release.await(15, TimeUnit.SECONDS)
+                        }
+                        MockResponse().setResponseCode(200).setBody(movieDetailJson("777", "第一次改"))
+                    }
+                    p.startsWith("/3/movie/888") -> MockResponse().setResponseCode(200).setBody(movieDetailJson("888", "第二次改"))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val prov = newProvider(clockMs = { 50_000_000L })
+        val row = sampleFile(itemId = "m1", folderPath = "/", fileName = "m1.mkv", titleKey = "file:local:m1", matchState = MatchState.UNMATCHED)
+        db.libraryFiles().upsert(row)
+        val mgr = newManager(prov, clockMs = { 50_000_000L })
+        mgr.applyMatch(row, FixMatchCandidate("777", TitleKind.MOVIE, "第一次改", null, 1998, emptyList(), null, null), false)
+
+        val driver = object : LibrarySourceDriver {
+            override val sourceId = LocalVideoSource.ID
+            override val sourceKind = SourceKind.LOCAL
+            override fun rootFolder() = DiscoveredFolder(folderPath = "/", transportPath = "/", name = "", depth = 0)
+            override suspend fun listFolder(folder: DiscoveredFolder) = FolderListing(
+                folderPath = folder.folderPath, subfolders = emptyList(),
+                videos = listOf(DiscoveredVideo(itemId = "m1", fileName = "m1.mkv", sizeBytes = 3_000L, modifiedAt = 4_000L)),
+                sidecars = emptyList(),
+            )
+            override suspend fun readSidecarBytes(path: String, maxBytes: Int): ByteArray = ByteArray(0)
+            override fun cancelInFlight() {}
+        }
+        val scanner = LibraryScanner(
+            database = db, prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+            ioDispatcher = Dispatchers.IO, computeDispatcher = Dispatchers.Default,
+            clock = { 50_000_000L }, tmdbProvider = prov,
+        )
+        blockRefresh.set(true)
+        val scan = async(Dispatchers.IO) { scanner.scanSourceAndAwait(driver, fullRescan = true) }
+        assertTrue(entered.await(20, TimeUnit.SECONDS))
+        // User fixes match a second time to 888 while scan is still blocked on 777
+        mgr.applyMatch(
+            db.libraryFiles().get(LocalVideoSource.ID, "m1")!!,
+            FixMatchCandidate("888", TitleKind.MOVIE, "第二次改", null, 2020, emptyList(), null, null),
+            false,
+        )
+        release.countDown()
+        withTimeout(30_000) { scan.await() }
+
+        val finalRow = db.libraryFiles().get(LocalVideoSource.ID, "m1")!!
+        scanner.close()
+        assertEquals("tmdb:movie:888", finalRow.titleKey)
+        assertTrue(finalRow.locked)
+        assertEquals(3_000L, finalRow.sizeBytes)
+    }
+
+    /** Should-Fix #4: Undo restores only mapping fields without reverting concurrent file-fact updates. */
+    @Test
+    fun undo_preservesConcurrentFileFactsLikeLastSeenAtSizeAndDuration() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p.startsWith("/3/configuration") -> configJson()
+                    p.startsWith("/3/movie/42") -> MockResponse().setResponseCode(200).setBody(movieDetailJson("42", "银河"))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val orig = sampleFile(itemId = "m1", titleKey = "file:local:m1", matchState = MatchState.UNMATCHED, firstSeenAt = 1000L)
+        db.libraryFiles().upsert(orig)
+        val mgr = newManager()
+        val applied = mgr.applyMatch(orig, FixMatchCandidate("42", TitleKind.MOVIE, "银河", null, 2005, emptyList(), null, null), false)
+            as FixMatchApplyResult.Applied
+
+        // Simulate concurrent scan/playback updating file facts while Undo toast is visible
+        val midRow = db.libraryFiles().get(LocalVideoSource.ID, "m1")!!
+        db.libraryFiles().upsert(
+            midRow.copy(
+                lastSeenAt = 9_999_999L,
+                sizeBytes = 4_500_000_000L,
+                durationMs = 7_200_000L,
+                height = 2160,
+            ),
+        )
+
+        mgr.undo(applied.undoToken)
+        val restored = db.libraryFiles().get(LocalVideoSource.ID, "m1")!!
+        assertEquals("file:local:m1", restored.titleKey)
+        assertFalse(restored.locked)
+        assertEquals(MatchState.UNMATCHED.name, restored.matchState)
+        // Concurrent file facts preserved!
+        assertEquals(9_999_999L, restored.lastSeenAt)
+        assertEquals(4_500_000_000L, restored.sizeBytes)
+        assertEquals(7_200_000L, restored.durationMs)
+        assertEquals(2160, restored.height)
+    }
+
+    @Test
+    fun searchAndLookupById_returnKeyRejectedOn401() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(401).setBody("""{"status_code":7,"status_message":"Invalid API key"}""")
+        }
+        val mgr = newManager()
+        assertEquals(FixMatchSearchResult.KeyRejected, mgr.searchCandidates("雾港", TitleKind.MOVIE))
+        assertEquals(FixMatchIdLookupResult.KeyRejected, mgr.lookupByTmdbId("12345", TitleKind.MOVIE))
+    }
+
+    @Test
+    fun phoneInputServer_prefillsInitialQueryForNonSecret_andNeverPrefillsSecret() {
+        val copy = PhoneInputCopy.from(XmlStringLookup, PhoneInputServer.Mode.FIX_MATCH_QUERY)
+        PhoneInputServer(
+            copy = copy,
+            displayHost = "127.0.0.1",
+            bindAddress = InetAddress.getLoopbackAddress(),
+            initialValue = "雾港 1998",
+            isSecret = false,
+            onSubmitted = { PhoneSubmitResult.Accepted },
+        ).start().use { srv ->
+            val html = (URL(srv.qrUrl).openConnection() as HttpURLConnection).inputStream.bufferedReader().readText()
+            assertTrue("Expected prefilled search value in HTML", html.contains("""value="雾港 1998""""))
+        }
+
+        val secretCopy = PhoneInputCopy.from(XmlStringLookup, PhoneInputServer.Mode.TMDB_API_KEY)
+        PhoneInputServer(
+            copy = secretCopy,
+            displayHost = "127.0.0.1",
+            bindAddress = InetAddress.getLoopbackAddress(),
+            initialValue = "fake_secret_never_echo",
+            isSecret = true,
+            onSubmitted = { PhoneSubmitResult.Accepted },
+        ).start().use { srv ->
+            val html = (URL(srv.qrUrl).openConnection() as HttpURLConnection).inputStream.bufferedReader().readText()
+            assertFalse("Secret mode must never prefill HTML input", html.contains("fake_secret_never_echo"))
         }
     }
 

@@ -1176,7 +1176,8 @@
     <string name="fix_match_empty_series">没找到叫这个名字的剧集</string>
     <string name="fix_match_empty_hint">换个名字试试，或者按 TMDB 编号找</string>
     <string name="fix_match_offline">现在连不上 TMDB，等连上网络或改完接口地址再试</string>
-    <string name="fix_match_key_missing">还没有配置 TMDB 密钥，先去「设置 › 资料来源 › TMDB」填写</string>
+    <string name="fix_match_key_missing">这个版本没有内置密钥，可以填自己的</string>
+    <string name="fix_match_key_rejected">TMDB 密钥无效，请去设置检查或更换</string>
     <string name="fix_match_apply_failed">没能拉到这部影片的资料，请重试</string>
     <string name="fix_match_open_settings">去设置</string>
     <string name="fix_match_by_id_btn">按 TMDB 编号找</string>
@@ -1196,8 +1197,9 @@
 
     <string name="fix_match_scope_title">把这 %1$d 个文件都认成《%2$s》？</string>
     <string name="fix_match_scope_other_title">把这 %1$d 个文件都改成普通视频？</string>
-    <string name="fix_match_scope_sub_folder">它们在同一个文件夹「%1$s」里，原本都按同一个名字认出来。手动改过的文件不会被改动。</string>
-    <string name="fix_match_scope_sub_source">它们在「%1$s」里原本都按同一个名字认出来。手动改过的文件不会被改动。</string>
+    <string name="fix_match_scope_sub_folder_season">它们在同一个文件夹「%1$s」里，文件名都按第 %2$d 季编号。</string>
+    <string name="fix_match_scope_sub_folder">它们在同一个文件夹「%1$s」里，按同一个名字认出来。</string>
+    <string name="fix_match_scope_sub_source">它们在「%1$s」里，按同一个名字认出来。</string>
     <string name="fix_match_scope_all">都改</string>
     <string name="fix_match_scope_one">只改这一个</string>
 

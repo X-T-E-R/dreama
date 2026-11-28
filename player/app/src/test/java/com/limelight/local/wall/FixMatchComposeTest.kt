@@ -12,9 +12,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -249,7 +251,7 @@ class FixMatchComposeTest {
                         )
                     },
                     onLookupById = { _, _ -> FixMatchIdLookupResult.NotFound },
-                    onFindBatchScope = { FixMatchBatchScope(target, siblings, "剧集/潮汐 S02") },
+                    onFindBatchScope = { FixMatchBatchScope(target, siblings, "剧集/潮汐 S02", commonSeason = 2) },
                     onApplyCandidate = { _, c, all ->
                         appliedAllFlag = all
                         FixMatchApplyResult.Applied(c.titleKey, c.title, c.year, if (all) 6 else 1, c.kind, undoToken = dummyUndoToken())
@@ -268,6 +270,7 @@ class FixMatchComposeTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("把这 6 个文件都认成《潮汐》？").assertIsDisplayed()
+        composeRule.onNodeWithText("它们在同一个文件夹「剧集/潮汐 S02」里，文件名都按第 2 季编号。").assertIsDisplayed()
         composeRule.onNodeWithText("都改").assertIsDisplayed()
         composeRule.onNodeWithText("只改这一个").assertIsDisplayed()
         composeRule.onNodeWithText("都改").performClick()
@@ -515,8 +518,89 @@ class FixMatchComposeTest {
         }
         composeRule.onNodeWithText("Mystery.Clip.mkv").assertIsDisplayed()
         composeRule.onNodeWithText("NAS · /下载").assertIsDisplayed()
+        // Row + trailing pill must expose a SINGLE clickable target (no nested clickable button)
+        composeRule.onAllNodes(hasClickAction()).assertCountEquals(1)
         composeRule.onNodeWithText("认一下").performClick()
         assertEquals(1, settingsFixClicks)
+    }
+
+    @Test
+    fun fixMatchSheet_returningFromByIdToSearch_reusesCachedResultsWithoutRequerying() {
+        var searchCalls = 0
+        val file = sampleFile()
+
+        composeRule.setContent {
+            DesignCanvas {
+                FixMatchSheet(
+                    targetFile = file,
+                    sourceName = "本机",
+                    sourceNameFor = { "本机" },
+                    onSearch = { _, _ ->
+                        searchCalls++
+                        FixMatchSearchResult.Success(
+                            listOf(FixMatchCandidate("100", TitleKind.MOVIE, "雾港", null, 1998, listOf("剧情"), "老码头", null)),
+                        )
+                    },
+                    onLookupById = { _, _ -> FixMatchIdLookupResult.NotFound },
+                    onFindBatchScope = { FixMatchBatchScope(it, emptyList(), null) },
+                    onApplyCandidate = { _, _, _ -> FixMatchApplyResult.NotFound },
+                    onMarkOther = { _, _ -> FixMatchApplyResult.NotFound },
+                    onPreviewEpisode = { _, s, e -> FixMatchEpisodePreview(s, e, null, emptyList()) },
+                    onAdjustEpisode = { _, _, _ -> FixMatchApplyResult.NotFound },
+                    onApplied = {},
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertEquals(1, searchCalls)
+        composeRule.onNodeWithText("雾港").assertIsDisplayed()
+
+        // Navigate to #byid and click "取消" to return to SEARCH -> must NOT re-query TMDB
+        composeRule.onNodeWithText("按 TMDB 编号找").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("取消").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, searchCalls)
+        composeRule.onNodeWithText("雾港").assertIsDisplayed()
+    }
+
+    @Test
+    fun fixMatchSheet_rendersDedicatedKeyRejectedAndKeyMissingCopy() {
+        var returnRejected by mutableStateOf(true)
+        val file = sampleFile()
+
+        composeRule.setContent {
+            DesignCanvas {
+                FixMatchSheet(
+                    targetFile = file,
+                    sourceName = "本机",
+                    sourceNameFor = { "本机" },
+                    onSearch = { _, _ ->
+                        if (returnRejected) FixMatchSearchResult.KeyRejected
+                        else FixMatchSearchResult.KeyMissing
+                    },
+                    onLookupById = { _, _ -> FixMatchIdLookupResult.NotFound },
+                    onFindBatchScope = { FixMatchBatchScope(it, emptyList(), null) },
+                    onApplyCandidate = { _, _, _ -> FixMatchApplyResult.NotFound },
+                    onMarkOther = { _, _ -> FixMatchApplyResult.NotFound },
+                    onPreviewEpisode = { _, s, e -> FixMatchEpisodePreview(s, e, null, emptyList()) },
+                    onAdjustEpisode = { _, _, _ -> FixMatchApplyResult.NotFound },
+                    onApplied = {},
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("TMDB 密钥无效，请去设置检查或更换").assertIsDisplayed()
+
+        returnRejected = false
+        composeRule.onNodeWithText("重试").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("这个版本没有内置密钥，可以填自己的").assertIsDisplayed()
     }
 
     @Test

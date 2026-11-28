@@ -114,6 +114,7 @@ fun PhoneInputSheet(
                     displayHost = lanIp,
                     allowEmpty = allowEmpty,
                     isSecret = isSecret,
+                    initialValue = if (isSecret) "" else initialValue,
                     onSubmitted = { submitted ->
                         // Invoked on PhoneInputServer's worker thread: wait for the headset to
                         // actually accept or reject the submitted value before replying to the phone.

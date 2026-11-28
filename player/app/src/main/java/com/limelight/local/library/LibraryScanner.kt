@@ -251,6 +251,7 @@ class LibraryScanner(
         val seasons: List<TitleSeasonEntity> = emptyList(),
         val episodes: List<TitleEpisodeEntity> = emptyList(),
         val people: Pair<String, List<TitlePersonEntity>>? = null,
+        val existingSnapshot: LibraryFileEntity? = null,
     )
 
     /**
@@ -1362,7 +1363,7 @@ class LibraryScanner(
                             tvShowNfoCache = tvShowNfoCache,
                             tmdbSession = tmdbSession,
                         )
-                        pendingWrites += prepared
+                        pendingWrites += prepared.copy(existingSnapshot = existing)
                         processedVideos++
                         incrementProgressDone(sourceId)
                     }
@@ -1609,6 +1610,10 @@ class LibraryScanner(
 
         awaitActiveGate(sourceId)
         database.withTransaction {
+            // Do not resurrect a title row that was undone/deleted while TMDB fetch was in flight.
+            if (titleDao.get(titleKey) == null || database.libraryFiles().listActiveByTitleKey(titleKey).isEmpty()) {
+                return@withTransaction
+            }
             titleDao.upsert(refreshedTitle)
             if (updatedSeasons.isNotEmpty()) {
                 titleDao.upsertSeasons(updatedSeasons)
@@ -2469,37 +2474,54 @@ class LibraryScanner(
         prefsDao: TitlePrefsDao,
     ) {
         database.withTransaction {
-            // Re-check locked status inside transaction so a concurrent user Fix Match is never
-            // clobbered by an in-flight background scan batch that read the row while unlocked.
+            // Always re-read latest row inside the transaction: if either the snapshot or latest
+            // row is locked, or the row's mapping (`titleKey`, `matchSource`, `locked`, `season`,
+            // `episode`) changed mid-scan (e.g. user clicked Undo or Fix Match while the scan was
+            // in flight), preserve latest's mapping and update ONLY file-fact metadata fields.
             val guardedWrites = pendingWrites.map { w ->
-                if (w.file.locked) {
-                    w
-                } else {
-                    val latest = fileDao.get(w.file.sourceId, w.file.itemId)
-                    if (latest != null && latest.locked) {
-                        val preserved = latest.copy(
-                            folderPath = w.file.folderPath,
-                            fileName = w.file.fileName,
-                            sizeBytes = w.file.sizeBytes,
-                            modifiedAt = w.file.modifiedAt,
-                            etag = w.file.etag,
-                            durationMs = w.file.durationMs ?: latest.durationMs,
-                            height = w.file.height ?: latest.height,
-                            hdr = w.file.hdr ?: latest.hdr,
-                            codec = w.file.codec ?: latest.codec,
-                            parsedTitle = w.file.parsedTitle,
-                            parsedAltTitle = w.file.parsedAltTitle,
-                            parsedYear = w.file.parsedYear,
-                            guessKind = w.file.guessKind,
-                            edition = w.file.edition,
-                            part = w.file.part,
-                            lastSeenAt = w.file.lastSeenAt,
-                            missingSince = null,
-                        )
-                        PreparedFileWrite(file = preserved, previousTitleKey = null, title = null)
+                val latest = fileDao.get(w.file.sourceId, w.file.itemId)
+                val snap = w.existingSnapshot
+                val mappingChangedConcurrently = latest != null && snap != null && (
+                    latest.locked != snap.locked ||
+                        latest.titleKey != snap.titleKey ||
+                        latest.matchSource != snap.matchSource ||
+                        latest.season != snap.season ||
+                        latest.episode != snap.episode ||
+                        latest.episodeEnd != snap.episodeEnd
+                    )
+                val mustPreserveLatestMapping = latest != null && (
+                    w.file.locked ||
+                        latest.locked ||
+                        (snap == null && (latest.locked || latest.titleKey != null)) ||
+                        mappingChangedConcurrently
+                    )
+                if (latest != null && mustPreserveLatestMapping) {
+                    val preserved = latest.copy(
+                        folderPath = w.file.folderPath,
+                        fileName = w.file.fileName,
+                        sizeBytes = w.file.sizeBytes,
+                        modifiedAt = w.file.modifiedAt,
+                        etag = w.file.etag,
+                        durationMs = w.file.durationMs ?: latest.durationMs,
+                        height = w.file.height ?: latest.height,
+                        hdr = w.file.hdr ?: latest.hdr,
+                        codec = w.file.codec ?: latest.codec,
+                        parsedTitle = w.file.parsedTitle,
+                        parsedAltTitle = w.file.parsedAltTitle,
+                        parsedYear = w.file.parsedYear,
+                        guessKind = w.file.guessKind,
+                        edition = w.file.edition,
+                        part = w.file.part,
+                        lastSeenAt = w.file.lastSeenAt,
+                        missingSince = null,
+                    )
+                    if (w.file.locked && latest.locked && !mappingChangedConcurrently) {
+                        w.copy(file = preserved, previousTitleKey = null)
                     } else {
-                        w
+                        PreparedFileWrite(file = preserved, previousTitleKey = null, title = null)
                     }
+                } else {
+                    w
                 }
             }
             writePreparedBatchInTransaction(

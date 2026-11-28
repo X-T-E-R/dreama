@@ -95,6 +95,7 @@ sealed interface FixMatchSearchResult {
     data class Success(val candidates: List<FixMatchCandidate>) : FixMatchSearchResult
     data object OfflineOrError : FixMatchSearchResult
     data object KeyMissing : FixMatchSearchResult
+    data object KeyRejected : FixMatchSearchResult
 }
 
 sealed interface FixMatchIdLookupResult {
@@ -102,6 +103,7 @@ sealed interface FixMatchIdLookupResult {
     data object NotFound : FixMatchIdLookupResult
     data object OfflineOrError : FixMatchIdLookupResult
     data object KeyMissing : FixMatchIdLookupResult
+    data object KeyRejected : FixMatchIdLookupResult
 }
 
 /**
@@ -112,6 +114,7 @@ data class FixMatchBatchScope(
     val targetFile: LibraryFileEntity,
     val siblingFiles: List<LibraryFileEntity>,
     val commonFolderPath: String?,
+    val commonSeason: Int? = null,
 ) {
     val totalCount: Int get() = 1 + siblingFiles.size
     val hasSiblings: Boolean get() = siblingFiles.isNotEmpty()
@@ -125,6 +128,15 @@ data class FixMatchEpisodePreview(
     val existingFiles: List<LibraryFileEntity>,
 )
 
+/** Pre-apply snapshot of the target work's metadata tables so Undo restores them atomically. */
+data class FixMatchTitleSnapshot(
+    val titleKey: String,
+    val title: TitleEntity?,
+    val people: List<TitlePersonEntity>,
+    val seasons: List<TitleSeasonEntity>,
+    val episodes: List<TitleEpisodeEntity>,
+)
+
 /**
  * Atomic rollback snapshot captured before every Fix Match write (single, batch, mark-other, or
  * episode-number change) so the 5-second Undo toast restores every modified row identically.
@@ -136,6 +148,7 @@ data class FixMatchUndoToken(
     val newTitleKey: String?,
     val isMarkedOther: Boolean,
     val isEpisodeAdjust: Boolean = false,
+    val previousTargetTitle: FixMatchTitleSnapshot? = null,
 )
 
 sealed interface FixMatchApplyResult {
@@ -258,10 +271,10 @@ class LibraryFixMatchManager(
             }
             TmdbLookupOutcome.NotFound -> FixMatchSearchResult.Success(emptyList())
             TmdbLookupOutcome.Unavailable -> {
-                if (tmdbProvider.client.config.effectiveApiKey().isEmpty()) {
-                    FixMatchSearchResult.KeyMissing
-                } else {
-                    FixMatchSearchResult.OfflineOrError
+                when {
+                    tmdbProvider.client.config.effectiveApiKey().isEmpty() -> FixMatchSearchResult.KeyMissing
+                    tmdbProvider.client.status.value is TmdbStatus.KeyRejected -> FixMatchSearchResult.KeyRejected
+                    else -> FixMatchSearchResult.OfflineOrError
                 }
             }
         }
@@ -301,10 +314,10 @@ class LibraryFixMatchManager(
             }
             TmdbLookupOutcome.NotFound -> FixMatchIdLookupResult.NotFound
             TmdbLookupOutcome.Unavailable -> {
-                if (tmdbProvider.client.config.effectiveApiKey().isEmpty()) {
-                    FixMatchIdLookupResult.KeyMissing
-                } else {
-                    FixMatchIdLookupResult.OfflineOrError
+                when {
+                    tmdbProvider.client.config.effectiveApiKey().isEmpty() -> FixMatchIdLookupResult.KeyMissing
+                    tmdbProvider.client.status.value is TmdbStatus.KeyRejected -> FixMatchIdLookupResult.KeyRejected
+                    else -> FixMatchIdLookupResult.OfflineOrError
                 }
             }
         }
@@ -343,10 +356,14 @@ class LibraryFixMatchManager(
         } else {
             null
         }
+        val commonSeason = freshTarget.season?.takeIf { s ->
+            s > 0 && siblings.isNotEmpty() && siblings.all { it.season == s }
+        }
         FixMatchBatchScope(
             targetFile = freshTarget,
             siblingFiles = siblings,
             commonFolderPath = commonFolder,
+            commonSeason = commonSeason,
         )
     }
 
@@ -472,58 +489,125 @@ class LibraryFixMatchManager(
             }
 
             val existingTitle = titleDao.get(newTitleKey)
-            val minFirstSeen = updatedFiles.minOf { it.firstSeenAt }
-            val maxFirstSeen = updatedFiles.maxOf { it.firstSeenAt }
-            val mergedTitle = TmdbProvider.buildMergedTitleEntity(
+            val existingPeople = titleDao.listPeople(newTitleKey)
+            val existingSeasons = titleDao.listSeasons(newTitleKey)
+            val existingEpisodes = titleDao.listEpisodes(newTitleKey)
+            val targetTitleSnapshot = FixMatchTitleSnapshot(
                 titleKey = newTitleKey,
-                detail = detail,
-                nfo = null,
-                sidecarPosterUrl = null,
-                sidecarBackdropUrl = null,
-                fileAddedAt = minFirstSeen,
-                nowMs = now,
-                existing = existingTitle,
-            ).copy(
-                // User explicitly chose this TMDB work, so TMDB metadata takes precedence over any
-                // stale filename/NFO title cached previously on this key.
-                title = detail.title.ifBlank { existingTitle?.title.orEmpty() },
-                originalTitle = detail.originalTitle ?: existingTitle?.originalTitle,
-                year = detail.year ?: existingTitle?.year,
-                overview = detail.overview?.takeIf { it.isNotBlank() } ?: existingTitle?.overview,
-                posterUrl = detail.posterPath ?: existingTitle?.posterUrl,
-                backdropUrl = detail.backdropPath ?: existingTitle?.backdropUrl,
-                provider = TmdbProvider.PROVIDER_TMDB,
-                addedAt = existingTitle?.let { minOf(it.addedAt, minFirstSeen) } ?: minFirstSeen,
-                lastAddedAt = existingTitle?.let { maxOf(it.lastAddedAt, maxFirstSeen) } ?: maxFirstSeen,
+                title = existingTitle,
+                people = existingPeople,
+                seasons = existingSeasons,
+                episodes = existingEpisodes,
             )
 
+            // When merging into an existing NFO-curated work, preserve its NFO & sidecar fields
+            // and only backfill missing fields from TMDB (matching LibraryScanner's preserveNfo rule).
+            val preserveNfo = existingTitle != null && existingTitle.provider == NfoProvider.PROVIDER_NFO
+            val sidecarPoster = existingTitle?.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+            val sidecarBackdrop = existingTitle?.backdropUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
+            val minFirstSeen = updatedFiles.minOf { it.firstSeenAt }
+            val maxFirstSeen = updatedFiles.maxOf { it.firstSeenAt }
+            val mergedTitle = if (preserveNfo) {
+                TitleEntity(
+                    titleKey = newTitleKey,
+                    kind = detail.kind.name,
+                    tmdbId = detail.id,
+                    imdbId = existingTitle.imdbId ?: detail.imdbId,
+                    title = existingTitle.title.takeIf { it.isNotBlank() } ?: detail.title,
+                    originalTitle = existingTitle.originalTitle ?: detail.originalTitle,
+                    year = existingTitle.year ?: detail.year,
+                    overview = existingTitle.overview?.takeIf { it.isNotBlank() } ?: detail.overview,
+                    rating = existingTitle.rating ?: detail.rating,
+                    voteCount = existingTitle.voteCount ?: detail.voteCount,
+                    runtimeMin = existingTitle.runtimeMin ?: detail.runtimeMin,
+                    genres = when {
+                        existingTitle.genres != "[]" -> existingTitle.genres
+                        detail.genres.isNotEmpty() -> NfoProvider.encodeGenresJson(detail.genres)
+                        else -> "[]"
+                    },
+                    posterUrl = sidecarPoster ?: existingTitle.posterUrl ?: detail.posterPath,
+                    backdropUrl = sidecarBackdrop ?: existingTitle.backdropUrl ?: detail.backdropPath,
+                    status = detail.status ?: existingTitle.status,
+                    seasonCount = detail.seasonCount ?: existingTitle.seasonCount,
+                    language = detail.language,
+                    provider = NfoProvider.PROVIDER_NFO,
+                    fetchedAt = now,
+                    addedAt = minOf(existingTitle.addedAt, minFirstSeen),
+                    lastAddedAt = maxOf(existingTitle.lastAddedAt, maxFirstSeen),
+                )
+            } else {
+                TmdbProvider.buildMergedTitleEntity(
+                    titleKey = newTitleKey,
+                    detail = detail,
+                    nfo = null,
+                    sidecarPosterUrl = sidecarPoster,
+                    sidecarBackdropUrl = sidecarBackdrop,
+                    fileAddedAt = minFirstSeen,
+                    nowMs = now,
+                    existing = existingTitle,
+                ).copy(
+                    title = detail.title.ifBlank { existingTitle?.title.orEmpty() },
+                    originalTitle = detail.originalTitle ?: existingTitle?.originalTitle,
+                    year = detail.year ?: existingTitle?.year,
+                    overview = detail.overview?.takeIf { it.isNotBlank() } ?: existingTitle?.overview,
+                    posterUrl = sidecarPoster ?: detail.posterPath ?: existingTitle?.posterUrl,
+                    backdropUrl = sidecarBackdrop ?: detail.backdropPath ?: existingTitle?.backdropUrl,
+                    provider = TmdbProvider.PROVIDER_TMDB,
+                    addedAt = existingTitle?.let { minOf(it.addedAt, minFirstSeen) } ?: minFirstSeen,
+                    lastAddedAt = existingTitle?.let { maxOf(it.lastAddedAt, maxFirstSeen) } ?: maxFirstSeen,
+                )
+            }
+
             titleDao.upsert(mergedTitle)
-            if (detail.people.isNotEmpty()) {
+            if (detail.people.isNotEmpty() && !(preserveNfo && existingPeople.isNotEmpty())) {
                 titleDao.replacePeople(newTitleKey, TmdbProvider.buildPeopleEntities(newTitleKey, detail, nfo = null))
             }
             if (detail.kind == TitleKind.SERIES) {
-                val existingSidecarSeasonPosters = titleDao.listSeasons(newTitleKey)
+                val existingSeasonsByNum = existingSeasons.associateBy { it.season }
+                val existingSidecarSeasonPosters = existingSeasons
                     .mapNotNull { s -> s.posterUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }?.let { s.season to it } }
                     .toMap()
-                val seasons = TmdbProvider.buildSeasonEntities(newTitleKey, detail, existingSidecarSeasonPosters)
+                val seasons = TmdbProvider.buildSeasonEntities(newTitleKey, detail, existingSidecarSeasonPosters).map { built ->
+                    val prev = existingSeasonsByNum[built.season]
+                    if (preserveNfo && prev != null) {
+                        built.copy(
+                            name = prev.name?.takeIf { it.isNotBlank() } ?: built.name,
+                            posterUrl = existingSidecarSeasonPosters[built.season] ?: prev.posterUrl ?: built.posterUrl,
+                            episodeCount = built.episodeCount ?: prev.episodeCount,
+                        )
+                    } else {
+                        built
+                    }
+                }
                 if (seasons.isNotEmpty()) {
                     titleDao.upsertSeasons(seasons)
                 }
                 if (fetchedSeasons.isNotEmpty()) {
-                    val existingEps = titleDao.listEpisodes(newTitleKey).associateBy { it.season to it.episode }
+                    val existingEps = existingEpisodes.associateBy { it.season to it.episode }
                     val epsToUpsert = ArrayList<TitleEpisodeEntity>()
                     for (sDetail in fetchedSeasons.values) {
                         for (ep in sDetail.episodes) {
                             val prev = existingEps[ep.season to ep.episode]
                             val prevSidecarStill = prev?.stillUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
-                            TmdbProvider.buildEpisodeEntity(
+                            val builtEp = TmdbProvider.buildEpisodeEntity(
                                 titleKey = newTitleKey,
                                 season = ep.season,
                                 episode = ep.episode,
                                 tmdbEpisode = ep,
                                 epNfo = null,
                                 sidecarStillUrl = prevSidecarStill,
-                            )?.let { epsToUpsert += it }
+                            )
+                            if (builtEp != null && prev != null && preserveNfo) {
+                                epsToUpsert += builtEp.copy(
+                                    name = prev.name?.takeIf { it.isNotBlank() } ?: builtEp.name,
+                                    overview = prev.overview?.takeIf { it.isNotBlank() } ?: builtEp.overview,
+                                    stillUrl = prevSidecarStill ?: prev.stillUrl ?: builtEp.stillUrl,
+                                    airDate = prev.airDate?.takeIf { it.isNotBlank() } ?: builtEp.airDate,
+                                    runtimeMin = prev.runtimeMin ?: builtEp.runtimeMin,
+                                )
+                            } else if (builtEp != null) {
+                                epsToUpsert += builtEp
+                            }
                         }
                     }
                     if (epsToUpsert.isNotEmpty()) {
@@ -566,6 +650,7 @@ class LibraryFixMatchManager(
                     previousTitleKey = freshTarget.titleKey,
                     newTitleKey = newTitleKey,
                     isMarkedOther = false,
+                    previousTargetTitle = targetTitleSnapshot,
                 ),
             )
         }
@@ -724,6 +809,20 @@ class LibraryFixMatchManager(
         database.withTransaction {
             val latest = fileDao.get(file.sourceId, file.itemId) ?: return@withTransaction
             val previousFiles = listOf(latest)
+            val existingTitle = titleDao.get(titleKey)
+            val existingEpisodes = titleDao.listEpisodes(titleKey)
+            val targetTitleSnapshot = if (fetchedSeason != null) {
+                FixMatchTitleSnapshot(
+                    titleKey = titleKey,
+                    title = existingTitle,
+                    people = titleDao.listPeople(titleKey),
+                    seasons = titleDao.listSeasons(titleKey),
+                    episodes = existingEpisodes,
+                )
+            } else {
+                null
+            }
+            val preserveNfo = existingTitle != null && existingTitle.provider == NfoProvider.PROVIDER_NFO
             val updated = latest.copy(
                 season = newSeason,
                 episode = newEpisode,
@@ -736,11 +835,11 @@ class LibraryFixMatchManager(
 
             val sDetail = fetchedSeason
             if (sDetail != null) {
-                val existingEps = titleDao.listEpisodes(titleKey).associateBy { it.season to it.episode }
+                val existingEps = existingEpisodes.associateBy { it.season to it.episode }
                 val toUpsert = sDetail.episodes.mapNotNull { ep ->
                     val prev = existingEps[ep.season to ep.episode]
                     val prevSidecarStill = prev?.stillUrl?.takeIf { SidecarArtLocator.isSidecarUrl(it) }
-                    TmdbProvider.buildEpisodeEntity(
+                    val built = TmdbProvider.buildEpisodeEntity(
                         titleKey = titleKey,
                         season = ep.season,
                         episode = ep.episode,
@@ -748,13 +847,24 @@ class LibraryFixMatchManager(
                         epNfo = null,
                         sidecarStillUrl = prevSidecarStill,
                     )
+                    if (built != null && prev != null && preserveNfo) {
+                        built.copy(
+                            name = prev.name?.takeIf { it.isNotBlank() } ?: built.name,
+                            overview = prev.overview?.takeIf { it.isNotBlank() } ?: built.overview,
+                            stillUrl = prevSidecarStill ?: prev.stillUrl ?: built.stillUrl,
+                            airDate = prev.airDate?.takeIf { it.isNotBlank() } ?: built.airDate,
+                            runtimeMin = prev.runtimeMin ?: built.runtimeMin,
+                        )
+                    } else {
+                        built
+                    }
                 }
                 if (toUpsert.isNotEmpty()) {
                     titleDao.upsertEpisodes(toUpsert)
                 }
             }
 
-            val workTitle = titleDao.get(titleKey)?.title ?: latest.parsedTitle
+            val workTitle = existingTitle?.title ?: latest.parsedTitle
             applied = FixMatchApplyResult.Applied(
                 newTitleKey = titleKey,
                 displayTitle = workTitle,
@@ -770,25 +880,56 @@ class LibraryFixMatchManager(
                     newTitleKey = titleKey,
                     isMarkedOther = false,
                     isEpisodeAdjust = true,
+                    previousTargetTitle = targetTitleSnapshot,
                 ),
             )
         }
         applied ?: FixMatchApplyResult.NotFound
     }
 
-    /** Atomically restores ALL snapshotted `library_files` and `title_prefs` rows from [token]. */
+    /**
+     * Atomically restores ONLY the mapping fields on all snapshotted `library_files` (preserving
+     * any concurrent scan/playback updates to `lastSeenAt`, `sizeBytes`, `durationMs`, etc.),
+     * restores `title_prefs`, and restores (or deletes if newly created) the target work's
+     * `titles` / `title_people` / `title_seasons` / `title_episodes`.
+     */
     suspend fun undo(token: FixMatchUndoToken) = withContext(ioDispatcher) {
         val fileDao = database.libraryFiles()
+        val titleDao = database.titles()
         val prefsDao = database.titlePrefs()
         database.withTransaction {
-            if (token.previousFiles.isNotEmpty()) {
-                fileDao.upsertAll(token.previousFiles)
+            for (prev in token.previousFiles) {
+                val current = fileDao.get(prev.sourceId, prev.itemId) ?: continue
+                fileDao.upsert(
+                    current.copy(
+                        titleKey = prev.titleKey,
+                        season = prev.season,
+                        episode = prev.episode,
+                        episodeEnd = prev.episodeEnd,
+                        matchState = prev.matchState,
+                        matchSource = prev.matchSource,
+                        confidence = prev.confidence,
+                        locked = prev.locked,
+                    ),
+                )
             }
             for ((key, prevPref) in token.previousPrefs) {
                 if (prevPref != null) {
                     prefsDao.upsert(prevPref)
                 } else {
                     prefsDao.delete(key)
+                }
+            }
+            token.previousTargetTitle?.let { snap ->
+                if (snap.title == null) {
+                    if (fileDao.listActiveByTitleKey(snap.titleKey).isEmpty()) {
+                        titleDao.deleteTitleAndChildren(snap.titleKey)
+                    }
+                } else {
+                    titleDao.upsert(snap.title)
+                    titleDao.replacePeople(snap.titleKey, snap.people)
+                    titleDao.replaceSeasons(snap.titleKey, snap.seasons)
+                    titleDao.replaceEpisodes(snap.titleKey, snap.episodes)
                 }
             }
         }
