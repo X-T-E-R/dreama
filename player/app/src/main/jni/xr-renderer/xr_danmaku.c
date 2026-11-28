@@ -404,6 +404,10 @@ void danmakuInit(XrCtx* ctx) {
     dm->fontDeg = 1.4f;
     dm->backingMode = DANMAKU_BACKING_AUTO;
     dm->shadowOn = 0;
+    dm->surroundManual = 0;
+    dm->surroundAzOffsetDeg = 0.0f;
+    dm->surroundElevDeg = OVERLAY_SURROUND_DEFAULT_CENTER_DEG;
+    dm->surroundRadiusM = OVERLAY_SURROUND_RADIUS_MAX_M;
     dm->lastProjLogPos = -1;
     overlayDanmakuProjPoolInit(&dm->projPool);
     overlayPosFadeInit(&dm->posFade);
@@ -556,6 +560,27 @@ static void takePendingSnapshot(DanmakuState* dm, DanmakuSnapshotInput* outSnap)
     dm->shadowOn = dm->pendingShadowOn;
     dm->debugLiftInsideCap = dm->pendingDebugLiftInsideCap;
     dm->outlineRequested = dm->pendingOutlineRequested;
+    int surChanged = !dm->snapSurroundInit
+            || dm->pendingSurroundManual != dm->snapSurroundManual
+            || fabsf(dm->pendingSurroundAzOffsetDeg - dm->snapSurroundAzOffsetDeg) > 0.05f
+            || fabsf(dm->pendingSurroundElevDeg - dm->snapSurroundElevDeg) > 0.05f
+            || fabsf(dm->pendingSurroundRadiusM - dm->snapSurroundRadiusM) > 0.005f;
+    if (surChanged) {
+        dm->surroundManual = dm->pendingSurroundManual ? 1 : 0;
+        dm->surroundAzOffsetDeg = dm->pendingSurroundAzOffsetDeg;
+        dm->surroundElevDeg = clampf(dm->pendingSurroundElevDeg,
+                                     OVERLAY_SURROUND_DRAG_MIN_ELEV_DEG,
+                                     OVERLAY_SURROUND_DRAG_MAX_ELEV_DEG);
+        dm->surroundRadiusM = clampf(
+                dm->pendingSurroundRadiusM > 0.1f ? dm->pendingSurroundRadiusM : OVERLAY_SURROUND_RADIUS_MAX_M,
+                OVERLAY_SURROUND_DRAG_MIN_RADIUS_M,
+                OVERLAY_SURROUND_DRAG_MAX_RADIUS_M);
+    }
+    dm->snapSurroundInit = 1;
+    dm->snapSurroundManual = dm->pendingSurroundManual ? 1 : 0;
+    dm->snapSurroundAzOffsetDeg = dm->pendingSurroundAzOffsetDeg;
+    dm->snapSurroundElevDeg = dm->pendingSurroundElevDeg;
+    dm->snapSurroundRadiusM = dm->pendingSurroundRadiusM;
 
     int count = dm->pendingCount;
     if (count < 0) count = 0;
@@ -1130,10 +1155,18 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         takePendingSnapshot(dm, &snap);
     }
 
-    // Effective zone live values (direct drag overrides stored overhang/gap/rows smoothly!)
-    float effOverhang = ctx->dmZoneDrag.active ? ctx->dmZoneDrag.curOverhangDeg : dm->overhangDeg;
-    float effGap = ctx->dmZoneDrag.active ? ctx->dmZoneDrag.curGapDeg : dm->gapDeg;
-    int effRows = ctx->dmZoneDrag.active ? ctx->dmZoneDrag.curRows : dm->rows;
+    // Effective zone live values (direct drag overrides stored overhang/gap/rows or surround sphere smoothly!)
+    int liveSurroundDrag = (ctx->dmZoneDrag.active && ctx->dmZoneDrag.isSurroundDrag) ? 1 : 0;
+    float effOverhang = (ctx->dmZoneDrag.active && !liveSurroundDrag)
+            ? ctx->dmZoneDrag.curOverhangDeg : dm->overhangDeg;
+    float effGap = (ctx->dmZoneDrag.active && !liveSurroundDrag)
+            ? ctx->dmZoneDrag.curGapDeg : dm->gapDeg;
+    int effRows = (ctx->dmZoneDrag.active && !liveSurroundDrag)
+            ? ctx->dmZoneDrag.curRows : dm->rows;
+    int effSurroundManual = liveSurroundDrag ? 1 : dm->surroundManual;
+    float effSurroundAz = liveSurroundDrag ? ctx->dmZoneDrag.curSurroundAzOffsetDeg : dm->surroundAzOffsetDeg;
+    float effSurroundElev = liveSurroundDrag ? ctx->dmZoneDrag.curSurroundElevDeg : dm->surroundElevDeg;
+    float effSurroundRadius = liveSurroundDrag ? ctx->dmZoneDrag.curSurroundRadiusM : dm->surroundRadiusM;
 
     // Update surround anchor (head position at placement/recentre; re-anchors on > 0.5 m head move)
     Vec3 surroundAnchorPos = { 0.0f, 0.0f, 0.0f };
@@ -1177,7 +1210,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.requestedGapDeg = effGap;
     zcfg.requestedRows = effRows;
     zcfg.belowTopOffsetDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
-    if (zcfg.requestedPos == DANMAKU_POS_SURROUND && zcfg.belowTopOffsetDeg > 1e-4f) {
+    zcfg.surroundManual = effSurroundManual;
+    zcfg.surroundAzOffsetDeg = effSurroundAz;
+    zcfg.surroundElevDeg = effSurroundElev;
+    zcfg.surroundRadiusM = effSurroundRadius;
+    if (zcfg.requestedPos == DANMAKU_POS_SURROUND && !zcfg.surroundManual && zcfg.belowTopOffsetDeg > 1e-4f) {
         // T3: Minimum world elevation of the under-screen stack bottom (subtitles + bar)
         // across the screen's full azimuth span relative to surroundAnchorPos.
         float picBotRel = -screenVFovDeg * 0.5f;
@@ -1320,7 +1357,9 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     dm->backingAlphaCurrent = overlayStepBackingAlpha(dm->backingAlphaCurrent, backingTarget, dt);
 
     int showOutline = (wantEnabled && outlineMode > DANMAKU_OUTLINE_NONE
-            && renderLayout->effectivePos != DANMAKU_POS_SURROUND) ? 1 : 0;
+            && (renderLayout->effectivePos != DANMAKU_POS_SURROUND
+                || outlineMode == DANMAKU_OUTLINE_HOVER
+                || outlineMode == DANMAKU_OUTLINE_GRAB)) ? 1 : 0;
     if (!dm->glReady || !dm->lastSurfaceValid || (visible == 0 && !showOutline)) {
         dm->zoneActive = 0;
         dm->drawnEyes = 0;
@@ -1584,7 +1623,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         jint position, jint area, jfloat overhangDeg, jfloat gapDeg, jint rows,
         jfloat fontDeg, jint backingMode, jboolean shadowOn,
         jboolean debugLiftInsideCap, jint outlineMode,
-        jboolean animateDepth, jfloatArray instancesArr, jint count) {
+        jboolean animateDepth,
+        jboolean surroundManual, jfloat surroundAzOffsetDeg,
+        jfloat surroundElevDeg, jfloat surroundRadiusM,
+        jfloatArray instancesArr, jint count) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || !ctx->localMedia || !ctx->danmaku.lockReady) {
         return;
@@ -1634,6 +1676,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
     dm->pendingDebugLiftInsideCap = debugLiftInsideCap ? 1 : 0;
     dm->pendingOutlineRequested = outlineMode;
     dm->pendingAnimateDepth = animateDepth ? 1 : 0;
+    dm->pendingSurroundManual = surroundManual ? 1 : 0;
+    dm->pendingSurroundAzOffsetDeg = surroundAzOffsetDeg;
+    dm->pendingSurroundElevDeg = surroundElevDeg;
+    dm->pendingSurroundRadiusM = surroundRadiusM;
     dm->pendingCount = n;
     for (int i = 0; i < n; i++) {
         const float* f = raw + i * DANMAKU_INSTANCE_FLOATS;

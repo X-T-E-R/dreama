@@ -69,6 +69,10 @@ typedef struct {
     int pendingDebugLiftInsideCap;
     int pendingOutlineRequested;
     int pendingAnimateDepth;
+    int pendingSurroundManual;
+    float pendingSurroundAzOffsetDeg;
+    float pendingSurroundElevDeg;
+    float pendingSurroundRadiusM;
     int pendingCount;
     DanmakuNativeItem pendingItems[DANMAKU_MAX_ITEMS];
 
@@ -91,6 +95,15 @@ typedef struct {
     int shadowOn;
     int debugLiftInsideCap;
     int outlineRequested;
+    int surroundManual;
+    float surroundAzOffsetDeg;
+    float surroundElevDeg;
+    float surroundRadiusM;
+    int snapSurroundInit;
+    int snapSurroundManual;
+    float snapSurroundAzOffsetDeg;
+    float snapSurroundElevDeg;
+    float snapSurroundRadiusM;
     float backingAlphaCurrent;
     DanmakuPosFadeState posFade;
     DanmakuStripSideState stripSide;

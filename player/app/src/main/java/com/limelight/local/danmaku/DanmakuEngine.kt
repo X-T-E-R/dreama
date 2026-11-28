@@ -194,6 +194,10 @@ class DanmakuEngine(
             requestedGapDeg = settings.gapDeg,
             requestedRows = settings.rows,
             screenDistM = screenDistM,
+            surroundManual = settings.surroundManual,
+            surroundAzOffsetDeg = settings.surroundAzOffsetDeg,
+            surroundElevDeg = settings.surroundElevDeg,
+            surroundRadiusM = settings.surroundRadiusM,
         )
     }
 

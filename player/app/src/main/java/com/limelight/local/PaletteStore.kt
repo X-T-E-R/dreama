@@ -6,6 +6,7 @@ import com.limelight.binding.video.ScreenReadout
 import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
+import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.stream.AndroidPrefsStore
@@ -60,6 +61,10 @@ object PaletteStore {
     const val KEY_DM_BELOW_OVERHANG_TENTHS = "vr_dm_below_overhang_tenths"
     const val KEY_DM_BELOW_GAP_TENTHS = "vr_dm_below_gap_tenths"
     const val KEY_DM_BELOW_ROWS = "vr_dm_below_rows"
+    const val KEY_DM_SURROUND_MANUAL = "vr_dm_surround_manual"
+    const val KEY_DM_SURROUND_AZ_OFFSET_TENTHS = "vr_dm_surround_az_offset_tenths"
+    const val KEY_DM_SURROUND_ELEV_TENTHS = "vr_dm_surround_elev_tenths"
+    const val KEY_DM_SURROUND_RADIUS_CM = "vr_dm_surround_radius_cm"
     const val KEY_DANMAKU_BACKING_MODE = "vr_danmaku_backing_mode"
     const val KEY_DANMAKU_SHADOW_ON = "vr_danmaku_shadow_on"
     const val KEY_DEBUG_LIFT_INSIDE_CAP = "vr_debug_lift_inside_cap"
@@ -210,6 +215,10 @@ object PaletteStore {
         dmBelowOverhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
         dmBelowGapDeg = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
         dmBelowRows = DanmakuSettings.DEFAULT_STRIP_ROWS,
+        dmSurroundManual = false,
+        dmSurroundAzOffsetDeg = 0.0f,
+        dmSurroundElevDeg = DanmakuDepthMath.SURROUND_DEFAULT_CENTER_DEG,
+        dmSurroundRadiusM = DanmakuDepthMath.SURROUND_RADIUS_MAX_M,
     )
 
     /**
@@ -350,6 +359,10 @@ object PaletteStore {
             dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
             dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(10, 60)) / 10f,
             dmBelowRows = store.getInt(KEY_DM_BELOW_ROWS, 3).coerceIn(1, 5),
+            dmSurroundManual = store.getBoolean(KEY_DM_SURROUND_MANUAL, false),
+            dmSurroundAzOffsetDeg = (store.getInt(KEY_DM_SURROUND_AZ_OFFSET_TENTHS, 0).coerceIn(-1800, 1800)) / 10f,
+            dmSurroundElevDeg = (store.getInt(KEY_DM_SURROUND_ELEV_TENTHS, -280).coerceIn(-700, 700)) / 10f,
+            dmSurroundRadiusM = (store.getInt(KEY_DM_SURROUND_RADIUS_CM, 180).coerceIn(80, 600)) / 100f,
             danmakuBackingMode = DanmakuBackingMode.fromOrdinal(
                 store.getInt(KEY_DANMAKU_BACKING_MODE, DanmakuBackingMode.AUTO.ordinal),
             ),
@@ -438,6 +451,13 @@ object PaletteStore {
             b.putInt(KEY_DM_BELOW_OVERHANG_TENTHS, (settings.dmBelowOverhangDeg * 10f).roundToInt().coerceIn(0, 250))
             b.putInt(KEY_DM_BELOW_GAP_TENTHS, (settings.dmBelowGapDeg * 10f).roundToInt().coerceIn(5, 60))
             b.putInt(KEY_DM_BELOW_ROWS, settings.dmBelowRows.coerceIn(1, 5))
+            var wrappedAz = settings.dmSurroundAzOffsetDeg
+            while (wrappedAz > 180f) wrappedAz -= 360f
+            while (wrappedAz <= -180f) wrappedAz += 360f
+            b.putBoolean(KEY_DM_SURROUND_MANUAL, settings.dmSurroundManual)
+            b.putInt(KEY_DM_SURROUND_AZ_OFFSET_TENTHS, (wrappedAz * 10f).roundToInt().coerceIn(-1800, 1800))
+            b.putInt(KEY_DM_SURROUND_ELEV_TENTHS, (settings.dmSurroundElevDeg * 10f).roundToInt().coerceIn(-700, 700))
+            b.putInt(KEY_DM_SURROUND_RADIUS_CM, (settings.dmSurroundRadiusM * 100f).roundToInt().coerceIn(80, 600))
             b.putInt(KEY_DANMAKU_BACKING_MODE, settings.danmakuBackingMode.ordinal)
             b.putBoolean(KEY_DANMAKU_SHADOW_ON, settings.danmakuShadowOn)
             b.putBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, settings.debugLiftInsideCap)

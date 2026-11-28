@@ -311,6 +311,10 @@ data class GlobalPaletteSettings(
     val dmBelowOverhangDeg: Float = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
     val dmBelowGapDeg: Float = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
     val dmBelowRows: Int = DanmakuSettings.DEFAULT_STRIP_ROWS,
+    val dmSurroundManual: Boolean = false,
+    val dmSurroundAzOffsetDeg: Float = 0.0f,
+    val dmSurroundElevDeg: Float = DanmakuDepthMath.SURROUND_DEFAULT_CENTER_DEG,
+    val dmSurroundRadiusM: Float = DanmakuDepthMath.SURROUND_RADIUS_MAX_M,
     val danmakuBackingMode: DanmakuBackingMode = DanmakuBackingMode.AUTO,
     val danmakuShadowOn: Boolean = false,
     val debugLiftInsideCap: Boolean = false,
@@ -574,6 +578,10 @@ class PaletteController(
             requestedGapDeg = global.activeDanmakuGapDeg(),
             requestedRows = global.activeDanmakuRows(),
             screenDistM = global.screenDistM,
+            surroundManual = global.dmSurroundManual,
+            surroundAzOffsetDeg = global.dmSurroundAzOffsetDeg,
+            surroundElevDeg = global.dmSurroundElevDeg,
+            surroundRadiusM = global.dmSurroundRadiusM,
         )
     }
 
@@ -650,6 +658,65 @@ class PaletteController(
             updated = updated.withActiveDanmakuGap(gapDeg).withActiveDanmakuRows(rows)
         }
         global = updated
+    }
+
+    /** Syncs live surround sphere-drag placement from native `IN_DMZONE_SURROUND_*`. */
+    fun syncSurroundSphereDrag(
+        active: Boolean,
+        axis: Int,
+        manual: Boolean,
+        azOffsetDeg: Float,
+        elevDeg: Float,
+        radiusM: Float,
+    ) {
+        dmZoneDragAxis = if (active) axis else XrShared.DMZONE_AXIS_NONE
+        if (active) {
+            global = global.copy(
+                dmSurroundManual = manual,
+                dmSurroundAzOffsetDeg = DanmakuDepthMath.wrapAngleDeg180(azOffsetDeg),
+                dmSurroundElevDeg = elevDeg.coerceIn(
+                    DanmakuDepthMath.SURROUND_DRAG_MIN_ELEV_DEG,
+                    DanmakuDepthMath.SURROUND_DRAG_MAX_ELEV_DEG,
+                ),
+                dmSurroundRadiusM = radiusM.coerceIn(
+                    DanmakuDepthMath.SURROUND_DRAG_MIN_RADIUS_M,
+                    DanmakuDepthMath.SURROUND_DRAG_MAX_RADIUS_M,
+                ),
+            )
+        }
+    }
+
+    /** Commits or restores surround sphere-drag placement on release or B-undo. */
+    fun applySurroundSphereResult(
+        manual: Boolean,
+        azOffsetDeg: Float,
+        elevDeg: Float,
+        radiusM: Float,
+    ) {
+        dmZoneDragAxis = XrShared.DMZONE_AXIS_NONE
+        global = global.copy(
+            dmSurroundManual = manual,
+            dmSurroundAzOffsetDeg = if (manual) DanmakuDepthMath.wrapAngleDeg180(azOffsetDeg) else 0.0f,
+            dmSurroundElevDeg = elevDeg.coerceIn(
+                DanmakuDepthMath.SURROUND_DRAG_MIN_ELEV_DEG,
+                DanmakuDepthMath.SURROUND_DRAG_MAX_ELEV_DEG,
+            ),
+            dmSurroundRadiusM = radiusM.coerceIn(
+                DanmakuDepthMath.SURROUND_DRAG_MIN_RADIUS_M,
+                DanmakuDepthMath.SURROUND_DRAG_MAX_RADIUS_M,
+            ),
+        )
+    }
+
+    /** Returns manually placed surround band back to automatic placement (on recenter or reset). */
+    fun resetSurroundToAuto() {
+        dmZoneDragAxis = XrShared.DMZONE_AXIS_NONE
+        global = global.copy(
+            dmSurroundManual = false,
+            dmSurroundAzOffsetDeg = 0.0f,
+            dmSurroundElevDeg = DanmakuDepthMath.SURROUND_DEFAULT_CENTER_DEG,
+            dmSurroundRadiusM = DanmakuDepthMath.SURROUND_RADIUS_MAX_M,
+        )
     }
 
     /** D2: true when danmaku is enabled & healthy but the current 60s window returned 0 items. */

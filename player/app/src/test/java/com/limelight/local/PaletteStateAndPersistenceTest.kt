@@ -1648,4 +1648,95 @@ class PaletteStateAndPersistenceTest {
         assertTrue(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, 1.0f).isNaN())
         assertFalse(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, sc12).isNaN())
     }
+
+    @Test
+    fun surroundSpherePersistenceRoundTripMigrationDefaultAndResetToAuto() {
+        // 1. Migration default: legacy store without vr_dm_surround_* keys defaults to automatic placement
+        val legacyStore = MapPrefsStore()
+        legacyStore.putInt(PaletteStore.KEY_DANMAKU_POSITION, DanmakuPosition.SURROUND.ordinal)
+        val migrated = PaletteStore.readGlobal(legacyStore)
+        assertEquals(DanmakuPosition.SURROUND, migrated.danmakuPosition)
+        assertFalse(migrated.dmSurroundManual)
+        assertEquals(0.0f, migrated.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(-28.0f, migrated.dmSurroundElevDeg, 1e-3f)
+        assertEquals(1.8f, migrated.dmSurroundRadiusM, 1e-3f)
+
+        // 2. Round-trip persistence of manual azimuth offset, elevation (above eye level), and radius
+        val manual = migrated.copy(
+            dmSurroundManual = true,
+            dmSurroundAzOffsetDeg = -47.5f,
+            dmSurroundElevDeg = 32.5f,
+            dmSurroundRadiusM = 4.25f,
+        )
+        PaletteStore.saveGlobal(legacyStore, manual)
+        val reloaded = PaletteStore.readGlobal(legacyStore)
+        assertTrue(reloaded.dmSurroundManual)
+        assertEquals(-47.5f, reloaded.dmSurroundAzOffsetDeg, 0.1f)
+        assertEquals(32.5f, reloaded.dmSurroundElevDeg, 0.1f)
+        assertEquals(4.25f, reloaded.dmSurroundRadiusM, 0.01f)
+
+        // 3. Clamps out-of-range values on save/read (-70..+70 deg, 0.8..6.0 m, wrapped az -180..+180)
+        val extreme = manual.copy(
+            dmSurroundAzOffsetDeg = 225.0f, // wraps to -135 deg
+            dmSurroundElevDeg = 88.0f,      // clamps to +70 deg
+            dmSurroundRadiusM = 9.5f,       // clamps to 6.0 m
+        )
+        PaletteStore.saveGlobal(legacyStore, extreme)
+        val clamped = PaletteStore.readGlobal(legacyStore)
+        assertEquals(-135.0f, clamped.dmSurroundAzOffsetDeg, 0.1f)
+        assertEquals(70.0f, clamped.dmSurroundElevDeg, 0.1f)
+        assertEquals(6.0f, clamped.dmSurroundRadiusM, 0.01f)
+
+        // 4. PaletteStore.resetDanmakuZoneDefaults returns surround to automatic
+        val resetDefaults = PaletteStore.resetDanmakuZoneDefaults(clamped)
+        assertFalse(resetDefaults.dmSurroundManual)
+        assertEquals(0.0f, resetDefaults.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(-28.0f, resetDefaults.dmSurroundElevDeg, 1e-3f)
+        assertEquals(1.8f, resetDefaults.dmSurroundRadiusM, 1e-3f)
+
+        // 5. PaletteController sync / apply / resetSurroundToAuto (screen recenter)
+        val ctrl = PaletteController(initialGlobal = migrated)
+        ctrl.syncSurroundSphereDrag(
+            active = true,
+            axis = XrShared.DMZONE_AXIS_SURROUND_DIST,
+            manual = true,
+            azOffsetDeg = 60.0f,
+            elevDeg = 25.0f,
+            radiusM = 3.2f,
+        )
+        assertTrue(ctrl.global.dmSurroundManual)
+        assertEquals(60.0f, ctrl.global.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(25.0f, ctrl.global.dmSurroundElevDeg, 1e-3f)
+        assertEquals(3.2f, ctrl.global.dmSurroundRadiusM, 1e-3f)
+
+        ctrl.resetSurroundToAuto()
+        assertFalse(ctrl.global.dmSurroundManual)
+        assertEquals(0.0f, ctrl.global.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(-28.0f, ctrl.global.dmSurroundElevDeg, 1e-3f)
+        assertEquals(1.8f, ctrl.global.dmSurroundRadiusM, 1e-3f)
+
+        // 6. Readout formatting & bar progress for elevation deg and distance m
+        val posText = com.limelight.binding.video.ScreenReadout.formatSurroundReadoutDisplay(
+            XrShared.DMZONE_AXIS_SURROUND_POS, 250, 240,
+        )
+        assertTrue("Expected +25° in $posText", posText.contains("+25°"))
+        assertTrue("Expected 2.4 m in $posText", posText.contains("2.4 m"))
+        val distText = com.limelight.binding.video.ScreenReadout.formatSurroundReadoutDisplay(
+            XrShared.DMZONE_AXIS_SURROUND_DIST, -180, 480,
+        )
+        assertTrue("Expected 4.8 m in $distText", distText.contains("4.8 m"))
+        assertTrue("Expected -18° in $distText", distText.contains("-18°"))
+        val posBar = com.limelight.binding.video.ScreenReadout.computeSurroundReadoutBar(
+            XrShared.DMZONE_AXIS_SURROUND_POS, 0, 180,
+        )
+        assertEquals(0.5f, posBar.progress, 1e-3f)
+        val distBarMin = com.limelight.binding.video.ScreenReadout.computeSurroundReadoutBar(
+            XrShared.DMZONE_AXIS_SURROUND_DIST, 0, 80,
+        )
+        val distBarMax = com.limelight.binding.video.ScreenReadout.computeSurroundReadoutBar(
+            XrShared.DMZONE_AXIS_SURROUND_DIST, 0, 600,
+        )
+        assertEquals(0.0f, distBarMin.progress, 1e-3f)
+        assertEquals(1.0f, distBarMax.progress, 1e-3f)
+    }
 }

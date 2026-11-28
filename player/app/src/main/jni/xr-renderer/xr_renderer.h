@@ -1877,6 +1877,8 @@ typedef struct XrCtx {
     int subtitleAuthoredTop;
     OverlaySubtitlePlacementLayout lastSubtitleLayout;
     int lastSubtitleLayoutValid;
+    OverlaySurfaceGeom lastSubtitleSurface;
+    int lastSubtitleSurfaceValid;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;
@@ -1889,6 +1891,7 @@ typedef struct XrCtx {
     // zone direct drag, and 64-bin 98th-percentile foreground content depth published
     // atomically from stage thread
     DanmakuState danmaku;
+    OverlayDanmakuAvoidance lastDanmakuAvoidance;
     _Atomic uint32_t depthContentPhiBits;
     atomic_uint danmakuBandTopBits;
     atomic_uint danmakuBandBotBits;
@@ -1900,6 +1903,7 @@ typedef struct XrCtx {
     DanmakuZoneDragState dmZoneDrag;
     DanmakuZoneDragOutput dmZoneOut;
     Vec3 dmZoneHitWorld;
+    int dmSurroundResetOut;
     float transportYieldVFrac;
 
     // Hover state, read by the frame loop to decide which handle to draw

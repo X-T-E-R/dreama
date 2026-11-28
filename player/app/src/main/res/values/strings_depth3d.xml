@@ -858,9 +858,12 @@
     <string name="vr_dmzone_readout_gap_overlap">↕ 压住画面 %1$s° · 宽 %2$d° · %3$d 行</string>
     <string name="vr_dmzone_readout_rows">☰ %1$d 行 · 宽 %2$d° · 离画面 %3$s°</string>
     <string name="vr_dmzone_readout_rows_overlap">☰ %1$d 行 · 宽 %2$d° · 压住画面 %3$s°</string>
+    <string name="vr_dmzone_readout_surround_pos">◎ 仰角 %1$s° · 距离 %2$s m</string>
+    <string name="vr_dmzone_readout_surround_dist">↕ 距离 %1$s m · 仰角 %2$s°</string>
     <string name="vr_toast_dmzone_hover_hint">按住握把拖动 · 推摇杆改宽度和行数</string>
     <string name="vr_toast_dmzone_hover_hint_cross">推摇杆改宽度</string>
     <string name="vr_toast_dmzone_hover_hint_strip">按住握把拖动 · 推摇杆改宽度和行数</string>
+    <string name="vr_toast_dmzone_hover_hint_surround">按住扳机拖动位置 · 推摇杆调远近</string>
     <string name="vr_toast_dmzone_undone">已恢复弹幕区位置</string>
     <string name="vr_toast_dmzone_migrated">弹幕现在从屏幕外飞过来 · 在调色板弹幕页可以改回屏内</string>
 
