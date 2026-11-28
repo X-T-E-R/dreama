@@ -158,6 +158,58 @@ static void readEdgeFadeKnob(XrCtx* ctx) {
     }
 }
 
+// Reads debug.dreama.depth.jbubox (0 = legacy centre tap, 1 = 4x4 box average, default 1).
+static void readJbuBoxKnob(XrCtx* ctx) {
+    int next = 1;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_DEPTH_JBU_BOX, value) > 0 && value[0] != '\0') {
+        next = depthParseJbuBoxKnob(value, 1);
+    }
+    if (next != ctx->depthJbuBox) {
+        ctx->depthJbuBox = next;
+        ctx->warpRedraw = 1;
+        LOGEV("depth jbu box %d", next);
+    }
+}
+
+// Reads debug.dreama.warp.depthcubic (0 = off, 1 = last Newton step, 2 = all steps,
+// unset/auto = width-based default: 2 for <=1920 wide, 1 above). Takes precedence
+// over legacy debug.moonlight.depthcubic (0 = off, 1 = all steps).
+static void readDepthCubicKnob(XrCtx* ctx) {
+    int next = -1;
+    int hadDreama = 0;
+    char value[PROP_VALUE_MAX];
+    value[0] = '\0';
+    if (__system_property_get(PROP_WARP_DEPTH_CUBIC, value) > 0 && value[0] != '\0') {
+        next = depthParseDepthCubicKnob(value);
+        hadDreama = 1;
+    }
+    if (!hadDreama) {
+        value[0] = '\0';
+        if (__system_property_get(PROP_DEPTH_CUBIC, value) > 0 && value[0] != '\0') {
+            int legacy = depthParseDepthCubicKnob(value);
+            if (legacy == DEPTH_CUBIC_OFF) {
+                next = DEPTH_CUBIC_OFF;
+            }
+            else if (legacy == DEPTH_CUBIC_LAST || legacy == DEPTH_CUBIC_ALL) {
+                next = DEPTH_CUBIC_ALL;
+            }
+        }
+    }
+    if (next != ctx->depthCubicOverride) {
+        ctx->depthCubicOverride = next;
+        ctx->warpRedraw = 1;
+        if (next >= 0) {
+            LOGEV("warp depth cubic %d", next);
+        }
+        else {
+            LOGEV("warp depth cubic auto (%d)",
+                  depthWarpDepthCubicEffective(next, ctx->videoWidth));
+        }
+    }
+}
+
 // Reads debug.moonlight.convergence (0..100). When set, forces a fixed
 // convergence value (auto-convergence off) without clobbering the user setting.
 static void readConvergenceOverrideKnob(XrCtx* ctx) {
@@ -271,6 +323,8 @@ void readStartKnobs(XrCtx* ctx) {
     propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
     readAutoConvKnob(ctx);
     readEdgeFadeKnob(ctx);
+    readJbuBoxKnob(ctx);
+    readDepthCubicKnob(ctx);
     propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
     readConvergenceOverrideKnob(ctx);
     char fail[PROP_VALUE_MAX];
@@ -333,14 +387,14 @@ void pollCaptureRequest(XrCtx* ctx) {
     propAtomicFlagEvent(PROP_DEPTH_CONE, &ctx->depthConeEnabled, "depth cone");
     readAutoConvKnob(ctx);
     readEdgeFadeKnob(ctx);
+    readJbuBoxKnob(ctx);
+    readDepthCubicKnob(ctx);
     propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
     readConvergenceOverrideKnob(ctx);
     // 0 off, 1 on, 2 on with a line per capture
     propIntEvent(PROP_DEPTH_CUT, &ctx->depthCutLevel, 2, "depth cut level");
-    // The warp's edge fixes, on as shipped but the cubic read, pixels for
-    // the fade
+    // The warp's edge fixes, pixels for the fade
     propIntEvent(PROP_SRC_INSET, &ctx->srcInsetOn, 1, "warp source inset");
-    propIntEvent(PROP_DEPTH_CUBIC, &ctx->depthCubic, 1, "warp cubic depth");
     propIntEvent(PROP_SEAM_INSET, &ctx->seamInset, 1, "eye seam inset");
     propPercent(PROP_UPSAMPLE_SIGMA, &ctx->upsampleSigmaR);
     propPercent(PROP_DEPTH_SHARP, &ctx->depthSharp);

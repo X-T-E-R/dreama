@@ -430,6 +430,12 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_DEPTH_AUTOCONV "debug.dreama.depth.autoconv"
 // 1 enables 4-tap horizontal Catmull-Rom + anti-ringing warp colour read (default), 0 bilinear.
 #define PROP_WARP_CUBIC "debug.dreama.warp.cubic"
+// 1 averages the JBU colour reference over the quarter-res texel's 4x4 video-pixel
+// footprint (default), 0 uses the legacy single centre tap.
+#define PROP_DEPTH_JBU_BOX "debug.dreama.depth.jbubox"
+// Cubic B-spline depth read mode in the warp shader: 0 = off (bilinear),
+// 1 = last Newton step only, 2 = all steps; unset/auto = 2 for <=1920 wide, 1 above.
+#define PROP_WARP_DEPTH_CUBIC "debug.dreama.warp.depthcubic"
 // Interval between stage-thread per-stage timing log lines (5 s)
 #define DEPTH_PROF_LOG_NS 5000000000LL
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
@@ -827,6 +833,9 @@ typedef struct XrCtx {
     GLint upsample2dSharpUniform;
     GLint upsample2dCropUniform;
     GLint upsample2dConvUniform;
+    GLint upsample2dSrcTexelUniform;
+    GLint upsample2dBoxOffsetUniform;
+    GLint upsample2dJbuBoxUniform;
     GLuint ambiProgram2d;
     GLint ambi2dTexMatrixUniform;
     GLint ambi2dCropUniform;
@@ -884,12 +893,16 @@ typedef struct XrCtx {
     GLint upsampleSharpUniform;
     GLint upsampleCropUniform;
     GLint upsampleConvUniform;
+    GLint upsampleSrcTexelUniform;
+    GLint upsampleBoxOffsetUniform;
+    GLint upsampleJbuBoxUniform;
     float depthSharp;
     GLuint upsampleTexture;
     GLuint upsampleFbo;
     int upsampleWidth;
     int upsampleHeight;
     int upsampleEnabled;
+    int depthJbuBox;
     float upsampleSigmaR;
 
     // Occlusion aware offset map, both eyes packed into rg
@@ -900,12 +913,13 @@ typedef struct XrCtx {
     GLuint offsetTexture;
     GLuint offsetFbo;
     int occlusionEnabled;
-    // The edge fixes, on apart from the cubic read unless a debug property
-    // says otherwise. Pixels for the fade, 0 or 1 for the rest.
+    // The edge fixes, on unless a debug property says otherwise. Pixels for
+    // the fade, -1/0/1/2 for depthCubicOverride (auto: 2 <=1920 wide, 1 above),
+    // 0/1 for the rest.
     int srcInsetOn;
     int edgeFadePx;
     int edgeFadeOverride; // -1 unset (auto: 24 when auto-conv active, 8 otherwise)
-    int depthCubic;
+    int depthCubicOverride; // -1 unset (auto: 2 when <=1920 wide, 1 above)
     int warpCubic;
     int seamInset;
     // User convergence setting (0..1, default 0.5 -> userBias 0.0 under auto-conv).
@@ -2141,6 +2155,8 @@ typedef struct XrCtx {
     int timerSlot;
     int timerPending[2];
     int timerWarpCubic[2];
+    int timerJbuBox[2];
+    int timerDepthCubic[2];
     // A query whose result never lands would wedge the pair forever, since
     // the slot only flips once the outstanding one is collected
     int timerPendingFrames[2];
@@ -2151,6 +2167,10 @@ typedef struct XrCtx {
     long gpuCubicOnSamples;
     int64_t gpuCubicOffTotalNs;
     long gpuCubicOffSamples;
+    int64_t gpuJbuBoxNs[2];
+    long gpuJbuBoxSamples[2];
+    int64_t gpuDepthCubicNs[3];
+    long gpuDepthCubicSamples[3];
     // Samples the plausibility filter refused, and the last raw value it saw,
     // so a starved window can say what the driver was returning
     long gpuDropped;
