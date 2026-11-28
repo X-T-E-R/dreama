@@ -28,10 +28,10 @@ class DanmakuRasterizer : DanmakuTextMeasurer {
     private val maxPatchW = 1280
     private val maxPatchH = 108
 
-    private val bitmap = Bitmap.createBitmap(maxPatchW, maxPatchH, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(bitmap)
-    private val pixels = IntArray(maxPatchW * maxPatchH)
-    private val rgbaBuffer: ByteBuffer = ByteBuffer
+    private var bitmap: Bitmap? = Bitmap.createBitmap(maxPatchW, maxPatchH, Bitmap.Config.ARGB_8888)
+    private var canvas: Canvas? = bitmap?.let { Canvas(it) }
+    private var pixels: IntArray? = IntArray(maxPatchW * maxPatchH)
+    private var rgbaBuffer: ByteBuffer? = ByteBuffer
         .allocateDirect(maxPatchW * maxPatchH * 4)
         .order(ByteOrder.nativeOrder())
 
@@ -90,6 +90,13 @@ class DanmakuRasterizer : DanmakuTextMeasurer {
      * atlas regions carry zero stale pixels.
      */
     fun rasterizeToRgbaBuffer(text: String, colorRgb: Int, slot: DanmakuAtlasSlot): ByteBuffer {
+        val bmp = bitmap
+        val c = canvas
+        val px = pixels
+        val out = rgbaBuffer
+        if (bmp == null || c == null || px == null || out == null || bmp.isRecycled) {
+            return ByteBuffer.allocate(0)
+        }
         val w = slot.width.coerceIn(1, maxPatchW)
         val h = slot.height.coerceIn(1, maxPatchH)
 
@@ -118,51 +125,56 @@ class DanmakuRasterizer : DanmakuTextMeasurer {
         val baselineY = (h - (fm.descent - fm.ascent)) * 0.5f - fm.ascent
         val drawX = (strokePaint.strokeWidth * 0.5f) + 3.0f
 
-        canvas.save()
-        canvas.clipRect(0, 0, w, h)
-        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        c.save()
+        c.clipRect(0, 0, w, h)
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         // 1. Soft 1-px offset drop shadow
-        canvas.drawText(text, drawX + 1.0f, baselineY + 1.5f, shadowPaint)
+        c.drawText(text, drawX + 1.0f, baselineY + 1.5f, shadowPaint)
         // 2. Crisp 0.08 em dark outline (#0E0F12)
-        canvas.drawText(text, drawX, baselineY, strokePaint)
+        c.drawText(text, drawX, baselineY, strokePaint)
         // 3. Colored text fill (Android NotoColorEmoji automatically draws in full color!)
-        canvas.drawText(text, drawX, baselineY, fillPaint)
-        canvas.restore()
+        c.drawText(text, drawX, baselineY, fillPaint)
+        c.restore()
 
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
 
-        rgbaBuffer.clear()
+        out.clear()
         val total = w * h
         for (i in 0 until total) {
-            val argb = pixels[i]
+            val argb = px[i]
             val a = (argb ushr 24) and 0xFF
             if (a == 0) {
-                rgbaBuffer.put(0)
-                rgbaBuffer.put(0)
-                rgbaBuffer.put(0)
-                rgbaBuffer.put(0)
+                out.put(0)
+                out.put(0)
+                out.put(0)
+                out.put(0)
             } else if (a == 255) {
-                rgbaBuffer.put(((argb ushr 16) and 0xFF).toByte())
-                rgbaBuffer.put(((argb ushr 8) and 0xFF).toByte())
-                rgbaBuffer.put((argb and 0xFF).toByte())
-                rgbaBuffer.put(0xFF.toByte())
+                out.put(((argb ushr 16) and 0xFF).toByte())
+                out.put(((argb ushr 8) and 0xFF).toByte())
+                out.put((argb and 0xFF).toByte())
+                out.put(0xFF.toByte())
             } else {
                 // Premultiply RGB by alpha to match glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
                 val r = (((argb ushr 16) and 0xFF) * a + 127) / 255
                 val g = (((argb ushr 8) and 0xFF) * a + 127) / 255
                 val b = ((argb and 0xFF) * a + 127) / 255
-                rgbaBuffer.put(r.toByte())
-                rgbaBuffer.put(g.toByte())
-                rgbaBuffer.put(b.toByte())
-                rgbaBuffer.put(a.toByte())
+                out.put(r.toByte())
+                out.put(g.toByte())
+                out.put(b.toByte())
+                out.put(a.toByte())
             }
         }
-        rgbaBuffer.flip()
-        return rgbaBuffer
+        out.flip()
+        return out
     }
 
     fun release() {
-        if (!bitmap.isRecycled) bitmap.recycle()
+        val bmp = bitmap
+        bitmap = null
+        canvas = null
+        pixels = null
+        rgbaBuffer = null
+        if (bmp != null && !bmp.isRecycled) bmp.recycle()
     }
 
     companion object {

@@ -21,6 +21,7 @@ import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.binding.video.XrDoffHold;
+import com.limelight.binding.video.XrLeakDiagnostics;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrStartFailure;
 import com.limelight.nvstream.NvConnection;
@@ -926,7 +927,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // With Android native pointer capture, capture is lost when focus is lost,
         // so it must be requested again when focus is regained.
-        inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        if (inputCaptureProvider != null) {
+            inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        }
     }
 
     private boolean isRefreshRateEqualMatch(float refreshRate) {
@@ -1284,12 +1287,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         FileLog.event("session ended");
 
-        streamBarHandler.removeCallbacks(streamBarTick);
+        streamBarHandler.removeCallbacksAndMessages(null);
         if (streamControlBar != null) {
             streamControlBar.release();
             streamControlBar = null;
         }
         StreamSessionBridge.resetTelemetry();
+
+        if (getWindow() != null && getWindow().getDecorView() != null) {
+            Handler decorHandler = getWindow().getDecorView().getHandler();
+            if (decorHandler != null) {
+                decorHandler.removeCallbacks(hideSystemUi);
+            }
+        }
 
         // The stream may still have been starting up when this activity went
         // away, in which case the normal decoder teardown never runs and the
@@ -1299,10 +1309,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
         // And one held through a stop for the headset never met the stop that
         // ends it, at the launch or after a doff
-        headsetHoldHandler.removeCallbacks(headsetHoldOver);
+        headsetHoldHandler.removeCallbacksAndMessages(null);
         boolean doffHeld = doffHold != null && doffHold.holding();
         if (doffHold != null) {
             doffHold.cancel();
+            doffHold = null;
         }
         if (stoppedForHeadset || doffHeld) {
             stopConnection();
@@ -1310,26 +1321,46 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         if (controllerHandler != null) {
             controllerHandler.destroy();
+            controllerHandler = null;
         }
         if (keyboardTranslator != null) {
             InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
             inputManager.unregisterInputDeviceListener(keyboardTranslator);
+            keyboardTranslator = null;
         }
 
         if (lowLatencyWifiLock != null) {
             lowLatencyWifiLock.release();
+            lowLatencyWifiLock = null;
         }
         if (highPerfWifiLock != null) {
             highPerfWifiLock.release();
+            highPerfWifiLock = null;
         }
 
         if (connectedToUsbDriverService) {
             // Unbind from the discovery service
             unbindService(usbDriverServiceConnection);
+            connectedToUsbDriverService = false;
         }
 
         // Destroy the capture provider
-        inputCaptureProvider.destroy();
+        if (inputCaptureProvider != null) {
+            inputCaptureProvider.destroy();
+            inputCaptureProvider = null;
+        }
+
+        decoderRenderer = null;
+        audioRenderer = null;
+        conn = null;
+        vrKeyboard = null;
+        virtualController = null;
+        streamView = null;
+        vrClickAnchor = null;
+        notificationOverlayView = null;
+        performanceOverlayView = null;
+
+        XrLeakDiagnostics.onOtherXrPlayerDestroyed(getClass().getSimpleName(), this);
     }
 
     @Override
@@ -1443,6 +1474,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void setInputGrabState(boolean grab) {
+        if (inputCaptureProvider == null) {
+            return;
+        }
         // Grab/ungrab the mouse cursor
         if (grab) {
             inputCaptureProvider.enableCapture();
@@ -2518,7 +2552,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             connecting = connected = false;
             updatePipAutoEnter();
 
-            controllerHandler.stop();
+            if (controllerHandler != null) {
+                controllerHandler.stop();
+            }
             // A Ctrl or Alt still lit on the in world keyboard is held on the
             // host, and would stay held there
             if (vrKeyboard != null) {
@@ -2533,12 +2569,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // thread to keep things smooth for the UI. Inside moonlight-common,
             // we prevent another thread from starting a connection before and
             // during the process of stopping this one.
-            new Thread() {
-                public void run() {
-                    conn.stop();
-                }
-            }.start();
+            stopConnectionAsync(conn);
         }
+    }
+
+    // Static so the background stop thread does not retain Game.this or race with onDestroy nulling conn
+    private static void stopConnectionAsync(final NvConnection connection) {
+        if (connection == null) {
+            return;
+        }
+        new Thread() {
+            public void run() {
+                connection.stop();
+            }
+        }.start();
     }
 
     @Override
@@ -2548,6 +2592,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (isDestroyed()) {
+                    return;
+                }
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
                     LimeLog.severe("depth3d: stream stage failed: " + stage + " (" + errorCode + ")");
@@ -2566,8 +2613,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (isDestroyed()) {
+                    return;
+                }
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                controllerHandler.stop();
+                if (controllerHandler != null) {
+                    controllerHandler.stop();
+                }
                 setInputGrabState(false);
 
                 if (!displayedFailureDialog) {

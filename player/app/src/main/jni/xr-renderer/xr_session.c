@@ -61,6 +61,14 @@ static struct StartReport failedStart;
 static int failedStartSet;
 static pthread_mutex_t failedStartLock = PTHREAD_MUTEX_INITIALIZER;
 
+// Process-wide OpenXR loader initialization. On Android the Khronos loader
+// stores the context passed to xrInitializeLoaderKHR in a process singleton
+// and forwards the call to the runtime; initializing once with a single
+// global ref to the Application context avoids pinning Activity instances.
+static pthread_mutex_t loaderInitLock = PTHREAD_MUTEX_INITIALIZER;
+static int loaderInitialized;
+static jobject loaderAppContext;
+
 // Notes the step a start stopped at, the call there and its answer. The first
 // stop is the one that counts: anything after it is the start unwinding.
 static void startStopped(XrCtx* ctx, const char* step, const char* call, XrResult result) {
@@ -215,19 +223,53 @@ static const char* xrResultMeaning(XrResult res) {
     }
 }
 
-static int initXrInstance(XrCtx* ctx) {
-    forgetLastFailure();
+static XrResult initXrLoaderOnce(JNIEnv* env, JavaVM* vm, jobject appContext,
+                                 int* outHasInitLoader) {
+    pthread_mutex_lock(&loaderInitLock);
+    if (loaderInitialized) {
+        if (outHasInitLoader != NULL) {
+            *outHasInitLoader = 1;
+        }
+        pthread_mutex_unlock(&loaderInitLock);
+        return XR_SUCCESS;
+    }
+
     PFN_xrInitializeLoaderKHR initLoader = NULL;
     xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
                           (PFN_xrVoidFunction*)&initLoader);
-    XrResult loaderResult = XR_SUCCESS;
-    if (initLoader != NULL) {
-        XrLoaderInitInfoAndroidKHR loaderInfo = { XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR };
-        loaderInfo.applicationVM = ctx->vm;
-        loaderInfo.applicationContext = ctx->activity;
-        loaderResult = initLoader((XrLoaderInitInfoBaseHeaderKHR*)&loaderInfo);
-        checkXr(loaderResult, "xrInitializeLoaderKHR");
+    if (outHasInitLoader != NULL) {
+        *outHasInitLoader = initLoader != NULL;
     }
+    if (initLoader == NULL) {
+        pthread_mutex_unlock(&loaderInitLock);
+        return XR_SUCCESS;
+    }
+
+    if (loaderAppContext == NULL && appContext != NULL) {
+        loaderAppContext = (*env)->NewGlobalRef(env, appContext);
+    }
+    if (loaderAppContext == NULL) {
+        LOGE("xrInitializeLoaderKHR: missing Application context");
+        pthread_mutex_unlock(&loaderInitLock);
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    XrLoaderInitInfoAndroidKHR loaderInfo = { XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR };
+    loaderInfo.applicationVM = vm;
+    loaderInfo.applicationContext = loaderAppContext;
+    XrResult loaderResult = initLoader((XrLoaderInitInfoBaseHeaderKHR*)&loaderInfo);
+    if (checkXr(loaderResult, "xrInitializeLoaderKHR")) {
+        loaderInitialized = 1;
+        LOGEV("OpenXR loader initialized once with Application context");
+    }
+    pthread_mutex_unlock(&loaderInitLock);
+    return loaderResult;
+}
+
+static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
+    forgetLastFailure();
+    int hasInitLoader = 0;
+    XrResult loaderResult = initXrLoaderOnce(env, ctx->vm, appContext, &hasInitLoader);
 
     // The failure a user is most likely to meet is here: on Android the loader
     // finds the runtime through the OS's OpenXR runtime broker, and a headset
@@ -239,7 +281,7 @@ static int initXrInstance(XrCtx* ctx) {
         LOGE("xrEnumerateInstanceExtensionProperties failed: %d %s, %s", listed,
              xrResultName(listed), xrResultMeaning(listed));
         // A loader that could not start itself is the more likely cause
-        if (initLoader == NULL) {
+        if (!hasInitLoader) {
             startStopped(ctx, "loader", "xrInitializeLoaderKHR", XR_SUCCESS);
             startDetail(ctx, "the loader has no xrInitializeLoaderKHR");
         }
@@ -958,6 +1000,7 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
 
     if (ctx->activity != NULL) {
         (*env)->DeleteGlobalRef(env, ctx->activity);
+        ctx->activity = NULL;
     }
     if (ctx->localCmdLockReady) {
         pthread_mutex_destroy(&ctx->localCmdLock);
@@ -1005,7 +1048,8 @@ int ensureVideoSwapchainStereo(XrCtx* ctx) {
 
 JNIEXPORT jlong JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz,
-                                                       jobject activity, jint width, jint height,
+                                                       jobject activity, jobject appContext,
+                                                       jint width, jint height,
                                                        jint fps, jint stereoMode, jint depthWidth,
                                                        jint depthHeight, jboolean depthDebug,
                                                        jint convergence, jint depthScale,
@@ -1317,7 +1361,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     pthread_mutex_unlock(&failedStartLock);
     ctx->start = calloc(1, sizeof(struct StartReport));
 
-    int started = initXrInstance(ctx) && initEgl(ctx) && initXrSession(ctx) &&
+    int started = initXrInstance(env, ctx, appContext) && initEgl(ctx) && initXrSession(ctx) &&
                   initSwapchain(ctx);
     if (started && !initGl(ctx)) {
         startStopped(ctx, "gl", "initGl", XR_SUCCESS);

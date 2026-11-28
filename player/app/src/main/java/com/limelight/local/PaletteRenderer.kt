@@ -26,18 +26,21 @@ class PaletteRenderer {
     private val width = XrShared.PALETTE_TEX_W
     private val height = XrShared.PALETTE_TEX_H
 
-    private val bitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    private val canvas: Canvas = Canvas(bitmap)
+    private var bitmap: Bitmap? = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private var canvasRef: Canvas? = bitmap?.let { Canvas(it) }
+    private val canvas: Canvas get() = canvasRef!!
     private val paint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint: Paint = createTextPaint(bold = false, textSizePx = 30f, align = Paint.Align.LEFT)
     private val strokePaint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect: RectF = RectF()
     private val iconPath: Path = Path()
-    private val buffers: Array<ByteBuffer> = Array(2) {
-        ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
-    }
+    private val buffers: Array<ByteBuffer?> = arrayOf(
+        ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder()),
+        ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder()),
+    )
     private var nextBuf = 0
     private var hasDrawn = false
+    private var released = false
     private var lastHashLo = 0L
     private var lastHashHi = 0L
     private val hashScratch = LongArray(2)
@@ -51,6 +54,7 @@ class PaletteRenderer {
      * Returns the ready-to-upload top-down RGBA [ByteBuffer], or `null` if unchanged.
      */
     fun drawIfChanged(controller: PaletteController): ByteBuffer? {
+        if (released || bitmap == null || canvasRef == null) return null
         controller.computeRenderHash(hashScratch)
         if (hasDrawn && hashScratch[0] == lastHashLo && hashScratch[1] == lastHashHi) return null
         hasDrawn = true
@@ -64,7 +68,24 @@ class PaletteRenderer {
         hasDrawn = false
     }
 
-    private fun drawNow(c: PaletteController): ByteBuffer {
+    /** Releases bitmap and both direct staging buffers once the palette worker is shutting down. */
+    fun release() {
+        released = true
+        hasDrawn = false
+        val bmp = bitmap
+        bitmap = null
+        canvasRef = null
+        for (i in buffers.indices) {
+            buffers[i] = null
+        }
+        if (bmp != null && !bmp.isRecycled) {
+            bmp.recycle()
+        }
+    }
+
+    private fun drawNow(c: PaletteController): ByteBuffer? {
+        val bmp = bitmap ?: return null
+        if (canvasRef == null || bmp.isRecycled) return null
         canvas.drawColor(0, PorterDuff.Mode.SRC)
         val dimAlpha = if (c.isDimFallback) 102 else 255 // 40% software fallback when colorScale unsupported
         val saveCount = if (dimAlpha < 255) {
@@ -90,10 +111,10 @@ class PaletteRenderer {
 
         canvas.restoreToCount(saveCount)
 
-        val buf = buffers[nextBuf]
+        val buf = buffers[nextBuf] ?: return null
         nextBuf = (nextBuf + 1) % buffers.size
         buf.rewind()
-        bitmap.copyPixelsToBuffer(buf)
+        bmp.copyPixelsToBuffer(buf)
         buf.rewind()
         return buf
     }

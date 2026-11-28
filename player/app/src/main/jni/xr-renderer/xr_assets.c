@@ -701,39 +701,40 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadPicker(JNIEnv* env, jobj
          ctx->envButtonReady ? "ready" : "missing", ctx->pickerCells, PICKER_CELLS);
 }
 
-// The settings panel and the cog that opens it, drawn in Java for the same
-// reason the grid is: the labels are text. Every sheet arrives together, in
-// COG_ART_ order, and is kept, so changing tab later is one upload out of
-// memory. The ones after the tabs are what a room shows in their place.
+// One settings panel sheet, handed over individually in COG_ART_ order so Java
+// can reuse a single staging buffer instead of holding all 13 sheets (~25.6 MB)
+// on the Java heap at once.
 JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeUploadCog(JNIEnv* env, jobject thiz,
-                                                            jlong handle, jobjectArray sheets,
-                                                            jobject button) {
+Java_com_limelight_binding_video_XrRenderer_nativeUploadCogSheet(JNIEnv* env, jobject thiz,
+                                                                 jlong handle, jint art,
+                                                                 jobject sheet) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || sheet == NULL || art < 0 || art >= COG_ART_COUNT) {
+        return;
+    }
+    if (keepSheet(env, sheet, &ctx->cogPanelPixels[art], COG_TEX_W, COG_TEX_H)) {
+        ctx->cogPanelReady[art] = ctx->cogPanelSwapchain != XR_NULL_HANDLE;
+        if (art == ctx->cogArtShown) {
+            ctx->cogArtShown = -1;
+            showCogArt(ctx, art);
+        }
+    }
+}
+
+// The cog button that opens the settings panel, uploaded once the cog sheets
+// have been streamed across.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadCogButton(JNIEnv* env, jobject thiz,
+                                                                  jlong handle, jobject button) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL) {
         return;
     }
-    int count = sheets != NULL ? (*env)->GetArrayLength(env, sheets) : 0;
+    uploadButton(env, ctx, button, BTN_CELL_COG, &ctx->cogButtonReady);
     int ready = 0;
-    int shownAgain = 0;
-    for (int art = 0; art < COG_ART_COUNT && art < count; art++) {
-        jobject sheet = (*env)->GetObjectArrayElement(env, sheets, art);
-        if (keepSheet(env, sheet, &ctx->cogPanelPixels[art], COG_TEX_W, COG_TEX_H)) {
-            ctx->cogPanelReady[art] = ctx->cogPanelSwapchain != XR_NULL_HANDLE;
-            shownAgain |= art == ctx->cogArtShown;
-        }
-        if (sheet != NULL) {
-            (*env)->DeleteLocalRef(env, sheet);
-        }
+    for (int art = 0; art < COG_ART_COUNT; art++) {
         ready += ctx->cogPanelReady[art] ? 1 : 0;
     }
-    // The sheet up now goes up again at once, the rest when they are shown
-    if (shownAgain) {
-        int art = ctx->cogArtShown;
-        ctx->cogArtShown = -1;
-        showCogArt(ctx, art);
-    }
-    uploadButton(env, ctx, button, BTN_CELL_COG, &ctx->cogButtonReady);
     LOGI("cog sheets %d of %d ready, button %s", ready, COG_ART_COUNT,
          ctx->cogButtonReady ? "ready" : "missing");
 }
@@ -784,38 +785,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadCogClock(JNIEnv* env, jo
                 COG_CLOCK_TEX_H, &ctx->cogClockReady);
 }
 
-// The keyboard: a sheet of art per state, the button that opens it, and the
-// layout itself. Drawing and layout both live in Java so they cannot disagree,
-// and this side keeps only the rectangles and the codes behind them. The
-// sheets and the code tables arrive in KB_STATE_ order.
+// Keyboard button and key layout (rectangles and codes per state). The four
+// keyboard art sheets themselves arrive one at a time via nativeUploadKeyboardSheet
+// so Java only keeps one staging buffer alive at a time.
 JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeUploadKeyboard(JNIEnv* env, jobject thiz,
-                                                                  jlong handle, jobjectArray sheets,
-                                                                  jobject buttonIcon,
-                                                                  jfloatArray keyRects,
-                                                                  jobjectArray codes) {
+Java_com_limelight_binding_video_XrRenderer_nativeUploadKeyboardMeta(JNIEnv* env, jobject thiz,
+                                                                     jlong handle,
+                                                                     jobject buttonIcon,
+                                                                     jfloatArray keyRects,
+                                                                     jobjectArray codes) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL) {
         return;
     }
 
-    int sheetCount = sheets != NULL ? (*env)->GetArrayLength(env, sheets) : 0;
-    int shownAgain = 0;
-    for (int state = 0; state < KB_STATE_COUNT && state < sheetCount; state++) {
-        jobject sheet = (*env)->GetObjectArrayElement(env, sheets, state);
-        if (keepSheet(env, sheet, &ctx->kbPanelPixels[state], KB_TEX_W, KB_TEX_H)) {
-            ctx->kbPanelReady[state] = ctx->kbPanelSwapchain != XR_NULL_HANDLE;
-            shownAgain |= state == ctx->kbStateShown;
-        }
-        if (sheet != NULL) {
-            (*env)->DeleteLocalRef(env, sheet);
-        }
-    }
-    if (shownAgain) {
-        int state = ctx->kbStateShown;
-        ctx->kbStateShown = -1;
-        showKbSheet(ctx, state);
-    }
     uploadButton(env, ctx, buttonIcon, BTN_CELL_KB, &ctx->kbButtonReady);
 
     if (keyRects != NULL && codes != NULL
@@ -860,9 +843,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadKeyboard(JNIEnv* env, jo
          ctx->kbButtonReady ? "ready" : "missing", ctx->kbKeyCount);
 }
 
-// One keyboard sheet drawn again, with the modifiers lit as they are now. Only
-// ever the sheet showing, the frame after the lit ones changed, so it goes up
-// at once.
+// One keyboard sheet drawn (initial load or redrawn with lit modifiers).
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadKeyboardSheet(JNIEnv* env, jobject thiz,
                                                                        jlong handle, jint state,
@@ -880,44 +861,44 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadKeyboardSheet(JNIEnv* en
     }
 }
 
-// The exit button and the prompt behind it. One sheet per lit button, handed
-// over in zone order and kept, so lighting one is a small upload out of
-// memory.
+// One sheet of the exit prompt, handed over in EXIT_ZONE_ order.
 JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeUploadExit(JNIEnv* env, jobject thiz,
-                                                              jlong handle, jobject button,
-                                                              jobject promptPlain,
-                                                              jobject promptExitHot,
-                                                              jobject promptCancelHot) {
+Java_com_limelight_binding_video_XrRenderer_nativeUploadExitSheet(JNIEnv* env, jobject thiz,
+                                                                  jlong handle, jint sheet,
+                                                                  jobject pixels) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || pixels == NULL || sheet < 0 || sheet >= EXIT_ART_COUNT) {
+        return;
+    }
+    if (keepSheet(env, pixels, &ctx->exitPromptPixels[sheet], EXIT_TEX_W, EXIT_TEX_H)) {
+        ctx->exitPromptReady[sheet] = ctx->exitPromptSwapchain != XR_NULL_HANDLE;
+        if (sheet == ctx->exitArtShown) {
+            ctx->exitArtShown = -1;
+            showExitSheet(ctx, sheet);
+        }
+    }
+}
+
+// The exit button and completion marker for the streamed panel art pipeline.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadExitButton(JNIEnv* env, jobject thiz,
+                                                                   jlong handle, jobject button,
+                                                                   jboolean markComplete) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL) {
         return;
     }
     uploadButton(env, ctx, button, BTN_CELL_EXIT, &ctx->exitButtonReady);
-
-    jobject sheets[EXIT_ART_COUNT] = { promptPlain, promptExitHot, promptCancelHot };
-    int shownAgain = 0;
-    for (int sheet = 0; sheet < EXIT_ART_COUNT; sheet++) {
-        if (keepSheet(env, sheets[sheet], &ctx->exitPromptPixels[sheet], EXIT_TEX_W,
-                      EXIT_TEX_H)) {
-            ctx->exitPromptReady[sheet] = ctx->exitPromptSwapchain != XR_NULL_HANDLE;
-            shownAgain |= sheet == ctx->exitArtShown;
-        }
+    if (markComplete) {
+        // The last of the panels' art to arrive, so the splash has stopped waiting
+        // on them whatever made it up
+        ctx->panelArtArrived = 1;
+        LOGI("exit button %s, prompt %s, %s and %s",
+             ctx->exitButtonReady ? "ready" : "missing",
+             ctx->exitPromptReady[EXIT_ZONE_NONE] ? "ready" : "missing",
+             ctx->exitPromptReady[EXIT_ZONE_EXIT] ? "ready" : "missing",
+             ctx->exitPromptReady[EXIT_ZONE_CANCEL] ? "ready" : "missing");
     }
-    if (shownAgain) {
-        int sheet = ctx->exitArtShown;
-        ctx->exitArtShown = -1;
-        showExitSheet(ctx, sheet);
-    }
-
-    // The last of the panels' art to arrive, so the splash has stopped waiting
-    // on them whatever made it up
-    ctx->panelArtArrived = 1;
-    LOGI("exit button %s, prompt %s, %s and %s",
-         ctx->exitButtonReady ? "ready" : "missing",
-         ctx->exitPromptReady[EXIT_ZONE_NONE] ? "ready" : "missing",
-         ctx->exitPromptReady[EXIT_ZONE_EXIT] ? "ready" : "missing",
-         ctx->exitPromptReady[EXIT_ZONE_CANCEL] ? "ready" : "missing");
 }
 
 // The report sheet drawn again, with what is in its fields now. Java only

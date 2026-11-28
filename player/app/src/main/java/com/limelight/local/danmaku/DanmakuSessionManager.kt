@@ -110,10 +110,16 @@ class DanmakuSessionManager @JvmOverloads constructor(
         }
     }
 
+    internal fun currentRendererForTest(): XrRenderer? = rendererRef
+
     fun attachRenderer(renderer: XrRenderer?) {
+        if (closed.get()) {
+            rendererRef = null
+            return
+        }
         rendererRef = renderer
         post {
-            if (renderer != null) {
+            if (renderer != null && !closed.get()) {
                 renderer.clearDanmakuAtlas()
                 engine.onSeek(latestMediaMs)
                 engine.commitPublishedSnapshot()
@@ -614,11 +620,16 @@ class DanmakuSessionManager @JvmOverloads constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        rendererRef = null
         sidecarLoadGen.incrementAndGet()
         fetcher.close()
         ioExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
-        handler.post { rasterizer.release() }
+        handler.post {
+            rendererRef = null
+            engine.clearAll()
+            rasterizer.release()
+        }
         thread.quitSafely()
     }
 

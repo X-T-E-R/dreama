@@ -559,10 +559,11 @@ class SubtitleRasterizer {
     private val width = XrShared.SUBTITLE_TEX_W
     private val height = XrShared.SUBTITLE_TEX_H
 
-    private val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(bitmap)
-    private val pixels = IntArray(width * height)
-    private val rgbaBuffer: ByteBuffer = ByteBuffer
+    private var bitmap: Bitmap? = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private var canvasRef: Canvas? = bitmap?.let { Canvas(it) }
+    private val canvas: Canvas get() = canvasRef!!
+    private var pixels: IntArray? = IntArray(width * height)
+    private var rgbaBuffer: ByteBuffer? = ByteBuffer
         .allocateDirect(width * height * 4)
         .order(ByteOrder.nativeOrder())
 
@@ -618,6 +619,9 @@ class SubtitleRasterizer {
         actualScreenFovDeg: Float = screenFovDeg,
         authoredTopAligned: Boolean = false,
     ): ByteBuffer {
+        if (bitmap == null || canvasRef == null || bitmap?.isRecycled == true) {
+            return ByteBuffer.allocate(0)
+        }
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         lastDrewBacking = false
         if (lines.isNotEmpty()) {
@@ -644,6 +648,9 @@ class SubtitleRasterizer {
         actualScreenFovDeg: Float = 50.0f,
         refScreenFovDeg: Float = 50.0f,
     ): ByteBuffer {
+        if (bitmap == null || canvasRef == null || bitmap?.isRecycled == true) {
+            return ByteBuffer.allocate(0)
+        }
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         lastDrewBacking = false
         val isBelow = settings.position == SubtitlePosition.BELOW
@@ -892,39 +899,50 @@ class SubtitleRasterizer {
     }
 
     private fun encodePremultipliedRgba(): ByteBuffer {
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        rgbaBuffer.clear()
+        val bmp = bitmap
+        val px = pixels
+        val out = rgbaBuffer
+        if (bmp == null || px == null || out == null || bmp.isRecycled) {
+            return ByteBuffer.allocate(0)
+        }
+        bmp.getPixels(px, 0, width, 0, 0, width, height)
+        out.clear()
         val total = width * height
         for (i in 0 until total) {
-            val argb = pixels[i]
+            val argb = px[i]
             val a = (argb ushr 24) and 0xFF
             if (a == 0) {
-                rgbaBuffer.put(0)
-                rgbaBuffer.put(0)
-                rgbaBuffer.put(0)
-                rgbaBuffer.put(0)
+                out.put(0)
+                out.put(0)
+                out.put(0)
+                out.put(0)
             } else if (a == 255) {
-                rgbaBuffer.put(((argb ushr 16) and 0xFF).toByte())
-                rgbaBuffer.put(((argb ushr 8) and 0xFF).toByte())
-                rgbaBuffer.put((argb and 0xFF).toByte())
-                rgbaBuffer.put(0xFF.toByte())
+                out.put(((argb ushr 16) and 0xFF).toByte())
+                out.put(((argb ushr 8) and 0xFF).toByte())
+                out.put((argb and 0xFF).toByte())
+                out.put(0xFF.toByte())
             } else {
                 val r = (((argb ushr 16) and 0xFF) * a + 127) / 255
                 val g = (((argb ushr 8) and 0xFF) * a + 127) / 255
                 val b = ((argb and 0xFF) * a + 127) / 255
-                rgbaBuffer.put(r.toByte())
-                rgbaBuffer.put(g.toByte())
-                rgbaBuffer.put(b.toByte())
-                rgbaBuffer.put(a.toByte())
+                out.put(r.toByte())
+                out.put(g.toByte())
+                out.put(b.toByte())
+                out.put(a.toByte())
             }
         }
-        rgbaBuffer.flip()
-        return rgbaBuffer
+        out.flip()
+        return out
     }
 
     fun release() {
         cropRowScratch = IntArray(0)
-        if (!bitmap.isRecycled) bitmap.recycle()
+        val bmp = bitmap
+        bitmap = null
+        canvasRef = null
+        pixels = null
+        rgbaBuffer = null
+        if (bmp != null && !bmp.isRecycled) bmp.recycle()
     }
 
     companion object {

@@ -9,6 +9,7 @@ import android.view.WindowManager;
 import android.widget.Toast;
 
 import com.limelight.LimeLog;
+import com.limelight.binding.video.XrLeakDiagnostics;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
 import com.limelight.binding.video.XrStartFailure;
@@ -81,7 +82,7 @@ public class AirPlayPlayerXR extends Activity
         int w = canvas[0];
         int h = canvas[1];
 
-        PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(this);
+        PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(getApplicationContext());
         prefs.enableVrMode = true;
         prefs.width = w;
         prefs.height = h;
@@ -98,6 +99,7 @@ public class AirPlayPlayerXR extends Activity
         r.setSessionListener(this);
         synchronized (lock) {
             if (destroyed) {
+                r.cleanup();
                 return;
             }
         }
@@ -220,6 +222,7 @@ public class AirPlayPlayerXR extends Activity
     protected void onDestroy() {
         super.onDestroy();
         AirPlayState.removeListener(this);
+        main.removeCallbacksAndMessages(null);
         XrRenderer r;
         MirrorVideo v;
         synchronized (lock) {
@@ -242,5 +245,6 @@ public class AirPlayPlayerXR extends Activity
         if (!ended && now.getPhase() == AirPlayState.Phase.MIRRORING && now.getSession() == session) {
             AirPlayService.disconnect();
         }
+        XrLeakDiagnostics.onOtherXrPlayerDestroyed("AirPlayPlayerXR", this);
     }
 }

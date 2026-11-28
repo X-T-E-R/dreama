@@ -175,6 +175,22 @@ class DanmakuEngine(
         deferredSlotReleases.clear()
     }
 
+    /** Drops all scheduled, queued, active, and atlas state when the session closes. */
+    fun clearAll() {
+        scheduled.clear()
+        scheduledIds.clear()
+        emittedItemIds.clear()
+        loadedWindowIndices.clear()
+        pendingScroll.clear()
+        waitQueue.clear()
+        active.clear()
+        deferredSlotReleases.clear()
+        atlas.clear()
+        scheduledCursor = 0
+        fixedCursor = 0
+        dirtySnapshot = true
+    }
+
     /** Resolves current cross-screen / above / below / inside zone geometry matching `xr_overlay.c`. */
     fun computeZoneLayout(): DanmakuZoneLayout {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)

@@ -534,11 +534,27 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // every later attempt with the shell stuck on its loading screen.
     public void stopXrRenderer() {
         xrRendererStopped = true;
-        if (xrRenderer != null) {
-            // Ends the frame loop, which destroys the session on its way out.
-            // The codec facing surface is left to the normal cleanup path,
-            // since the codec may still be holding it.
-            xrRenderer.prepareForStop();
+        XrRenderer r = xrRenderer;
+        if (r != null) {
+            // Ends the frame loop, which destroys the session and drops all
+            // retained art/buffers/listeners on its way out. If no decoder is
+            // holding the input surface, clean up the renderer right away so an
+            // abandoned startup never leaks it.
+            r.prepareForStop();
+            if (videoDecoder == null) {
+                r.cleanup();
+                xrRenderer = null;
+            }
+        }
+        // Drop back-references to the destroyed Activity once the session is
+        // stopping so a retained decoder wrapper cannot pin the Activity graph.
+        if (videoDecoder == null) {
+            activity = null;
+            context = null;
+            renderTarget = null;
+            crashListener = null;
+            perfListener = null;
+            streamStatsListener = null;
         }
     }
 
@@ -1376,7 +1392,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public void cleanup() {
-        videoDecoder.release();
+        if (videoDecoder != null) {
+            videoDecoder.release();
+            videoDecoder = null;
+        }
 
         if (glPassthrough != null) {
             glPassthrough.cleanup();
@@ -1386,6 +1405,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             xrRenderer.cleanup();
             xrRenderer = null;
         }
+        activity = null;
+        context = null;
+        renderTarget = null;
+        crashListener = null;
+        perfListener = null;
+        streamStatsListener = null;
     }
 
     @Override
