@@ -2747,9 +2747,18 @@ final class XrPanels {
 
     static ByteBuffer copyToBuffer(Bitmap bitmap, ByteBuffer staging) {
         int needed = bitmap.getWidth() * bitmap.getHeight() * 4;
-        ByteBuffer pixels = (staging != null && staging.capacity() >= needed)
-                ? staging
-                : ByteBuffer.allocateDirect(needed);
+        ByteBuffer pixels;
+        if (staging != null) {
+            if (staging.capacity() < needed) {
+                throw new IllegalArgumentException(
+                        "Staging buffer too small for " + bitmap.getWidth() + "x"
+                                + bitmap.getHeight() + " bitmap: capacity="
+                                + staging.capacity() + ", needed=" + needed);
+            }
+            pixels = staging;
+        } else {
+            pixels = ByteBuffer.allocateDirect(needed);
+        }
         pixels.clear();
         pixels.limit(needed);
         bitmap.copyPixelsToBuffer(pixels);

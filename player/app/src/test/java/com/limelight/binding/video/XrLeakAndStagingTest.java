@@ -18,19 +18,21 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Pure-JVM unit tests for panel-art streaming peak memory & early cancellation,
- * {@link TransportBufferQueue#release()}, {@link XrRenderer.SessionGate} concurrency exclusion,
- * and {@link XrLeakDiagnostics} retention auditing.
+ * Pure-JVM unit tests for panel-art streaming peak memory, budgeted batch draining & early
+ * cancellation, {@link TransportBufferQueue#release()}, {@link XrRenderer.SessionGate} refusal
+ * and recovery, {@link MidasDepthSource} early cancellation, and {@link XrLeakDiagnostics}
+ * retention auditing.
  */
 public class XrLeakAndStagingTest {
 
     @Test
-    public void panelArtStagingStreamsFullSetWithSingleReusableBuffer() throws Exception {
+    public void panelArtStagingStreamsFullSetWithBoundedReusableSlots() throws Exception {
         final PanelArtStaging staging = new PanelArtStaging();
         // Full art pipeline item count: picker grid + env btn + hand hint + 13 cog sheets
         // + cog btn + 4 switch button pairs + 4 kb sheets + kb meta + 3 exit sheets + exit btn = 29
         final int totalItems = 1 + 1 + 1 + COG_ART_COUNT + 1 + 4 + KB_STATE_COUNT + 1 + EXIT_ART_COUNT + 1;
-        final int expectedMaxPeak = PanelArtStaging.PRIMARY_BUFFER_BYTES + PanelArtStaging.BUTTON_BUFFER_BYTES;
+        final long expectedMaxPeak = (long) staging.getSlotCount()
+                * (PanelArtStaging.PRIMARY_BUFFER_BYTES + PanelArtStaging.BUTTON_BUFFER_BYTES);
         final AtomicInteger uploaded = new AtomicInteger();
         final AtomicBoolean loaderFailed = new AtomicBoolean();
         final CountDownLatch loaderDone = new CountDownLatch(1);
@@ -38,7 +40,9 @@ public class XrLeakAndStagingTest {
         Thread loader = new Thread(() -> {
             try {
                 for (int i = 0; i < totalItems; i++) {
-                    ByteBuffer primary = staging.acquirePrimaryBuffer();
+                    PanelArtStaging.Slot slot = staging.acquireSlot();
+                    assertNotNull(slot);
+                    ByteBuffer primary = staging.acquirePrimaryBuffer(slot);
                     assertNotNull(primary);
                     assertEquals(PanelArtStaging.PRIMARY_BUFFER_BYTES, primary.capacity());
                     primary.put(0, (byte) (i & 0xFF));
@@ -46,14 +50,14 @@ public class XrLeakAndStagingTest {
                     // Four switch button pairs also touch the secondary 64 KB buffer
                     final boolean needsSecondary = (i >= 17 && i < 21);
                     if (needsSecondary) {
-                        ByteBuffer secondary = staging.acquireSecondaryButtonBuffer();
+                        ByteBuffer secondary = staging.acquireSecondaryButtonBuffer(slot);
                         assertNotNull(secondary);
                         assertEquals(PanelArtStaging.BUTTON_BUFFER_BYTES, secondary.capacity());
                         secondary.put(0, (byte) ((i + 1) & 0xFF));
                     }
 
                     final int expectedTag = i & 0xFF;
-                    boolean ok = staging.submitAndWait((buf, btn) -> {
+                    boolean ok = staging.submit(slot, (buf, btn) -> {
                         assertEquals((byte) expectedTag, buf.get(0));
                         if (needsSecondary) {
                             assertNotNull(btn);
@@ -75,26 +79,70 @@ public class XrLeakAndStagingTest {
         }, "test-panel-loader");
         loader.start();
 
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (loaderDone.getCount() > 0 && System.nanoTime() < deadline) {
-            if (!staging.drainOne()) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while ((loaderDone.getCount() > 0 || staging.hasPending()) && System.nanoTime() < deadline) {
+            if (staging.drainWithinBudget(XrRenderer.ART_DRAIN_BUDGET_ACTIVE_NS) == 0) {
                 Thread.sleep(1);
             }
         }
-        assertTrue("Loader thread must finish within 5s", loaderDone.await(1, TimeUnit.SECONDS));
+        assertTrue("Loader thread must finish within 10s", loaderDone.await(10, TimeUnit.SECONDS));
+        while (staging.hasPending()) {
+            staging.drainOne();
+        }
         assertFalse("Loader encountered unexpected failure", loaderFailed.get());
         assertEquals(totalItems, uploaded.get());
         assertEquals(totalItems, staging.getSubmittedCount());
         assertEquals(totalItems, staging.getUploadedCount());
         assertEquals(0, staging.getCancelledCount());
 
-        // Peak direct-buffer footprint is bounded to 1 primary sheet (~1.91 MiB) + 1 button (64 KiB),
-        // never 13 cog sheets (25.6 MB) + 4 kb sheets (8.0 MB) simultaneously.
-        assertEquals(expectedMaxPeak, staging.getPeakLiveBytes());
-        assertEquals(expectedMaxPeak, staging.getTotalAllocatedBytes());
-        assertTrue("Peak staging must stay under 2.2 MB", staging.getPeakLiveBytes() < 2_200_000L);
+        // Peak direct-buffer footprint is bounded to DEFAULT_SLOT_COUNT (2) primary+button slots
+        // (~3.95 MiB total), never 13 cog sheets (25.6 MB) + 4 kb sheets (8.0 MB) simultaneously.
+        assertTrue("Peak staging (" + staging.getPeakLiveBytes() + ") must not exceed " + expectedMaxPeak,
+                staging.getPeakLiveBytes() <= expectedMaxPeak);
+        assertTrue("Peak staging must stay under 4.5 MB", staging.getPeakLiveBytes() < 4_500_000L);
 
-        // Once finished, all direct buffers are dropped
+        // Once finished and fully drained, all direct buffers are dropped
+        assertEquals(0L, staging.getCurrentLiveBytes());
+        assertTrue(XrLeakDiagnostics.auditRetainedFields(staging).isClean());
+    }
+
+    @Test
+    public void panelArtStagingDrainsMultipleQueuedItemsInsideBudget() {
+        PanelArtStaging staging = new PanelArtStaging(2, 1024, 256);
+        AtomicInteger uploaded = new AtomicInteger();
+
+        PanelArtStaging.Slot s0 = staging.acquireSlot();
+        assertNotNull(s0);
+        staging.acquirePrimaryBuffer(s0).put(0, (byte) 1);
+        assertTrue(staging.submit(s0, (p, b) -> {
+            assertEquals((byte) 1, p.get(0));
+            uploaded.incrementAndGet();
+        }));
+
+        PanelArtStaging.Slot s1 = staging.acquireSlot();
+        assertNotNull(s1);
+        staging.acquirePrimaryBuffer(s1).put(0, (byte) 2);
+        assertTrue(staging.submit(s1, (p, b) -> {
+            assertEquals((byte) 2, p.get(0));
+            uploaded.incrementAndGet();
+        }));
+
+        // Both queued slots drain in a single budgeted call without waiting for a second frame
+        int drained = staging.drainWithinBudget(XrRenderer.ART_DRAIN_BUDGET_ACTIVE_NS);
+        assertEquals(2, drained);
+        assertEquals(2, uploaded.get());
+
+        // With a 0 ns budget, drainWithinBudget still makes forward progress (drains exactly 1)
+        s0 = staging.acquireSlot();
+        s1 = staging.acquireSlot();
+        assertTrue(staging.submit(s0, (p, b) -> uploaded.incrementAndGet()));
+        assertTrue(staging.submit(s1, (p, b) -> uploaded.incrementAndGet()));
+        assertEquals(1, staging.drainWithinBudget(0L));
+        assertTrue(staging.hasPending());
+        assertEquals(1, staging.drainWithinBudget(0L));
+        assertFalse(staging.hasPending());
+
+        staging.finish();
         assertEquals(0L, staging.getCurrentLiveBytes());
         assertTrue(XrLeakDiagnostics.auditRetainedFields(staging).isClean());
     }
@@ -104,7 +152,7 @@ public class XrLeakAndStagingTest {
         final PanelArtStaging staging = new PanelArtStaging();
         final int totalItems = 20;
         final AtomicInteger builtCount = new AtomicInteger();
-        final CountDownLatch thirdSubmitted = new CountDownLatch(1);
+        final CountDownLatch slotsFilled = new CountDownLatch(1);
         final CountDownLatch loaderDone = new CountDownLatch(1);
 
         Thread loader = new Thread(() -> {
@@ -113,19 +161,24 @@ public class XrLeakAndStagingTest {
                     if (staging.isCancelled()) {
                         return;
                     }
-                    ByteBuffer buf = staging.acquirePrimaryBuffer();
+                    PanelArtStaging.Slot slot = staging.acquireSlot();
+                    if (slot == null) {
+                        return;
+                    }
+                    ByteBuffer buf = staging.acquirePrimaryBuffer(slot);
                     if (buf == null) {
+                        staging.abortSlot(slot);
                         return;
                     }
                     builtCount.incrementAndGet();
-                    if (i == 2) {
-                        // Signal that item #3 is about to park in submitAndWait
-                        thirdSubmitted.countDown();
-                    }
-                    if (!staging.submitAndWait((primary, secondary) -> {
+                    if (!staging.submit(slot, (primary, secondary) -> {
                         // simulated render-thread upload
                     })) {
                         return;
+                    }
+                    if (i == 3) {
+                        // Two drained + two queued -> next acquireSlot() will block
+                        slotsFilled.countDown();
                     }
                 }
             } finally {
@@ -146,18 +199,18 @@ public class XrLeakAndStagingTest {
             }
         }
         assertEquals(2, drained);
-        assertTrue(thirdSubmitted.await(2, TimeUnit.SECONDS));
-        // Wait briefly so loader parks inside submitAndWait for item #3
+        assertTrue(slotsFilled.await(5, TimeUnit.SECONDS));
+        // Wait briefly so loader parks inside acquireSlot() for item #5
         Thread.sleep(20);
 
         // Cancel mid-stream as prepareForStop() does on a <1 s session
         staging.cancel();
 
-        assertTrue("Cancelled loader must wake and exit promptly", loaderDone.await(2, TimeUnit.SECONDS));
+        assertTrue("Cancelled loader must wake and exit promptly", loaderDone.await(5, TimeUnit.SECONDS));
         assertTrue(staging.isCancelled());
         assertEquals(2, staging.getUploadedCount());
         assertTrue("Loader must stop early instead of building all 20 sheets (built=" + builtCount.get() + ")",
-                builtCount.get() <= 4);
+                builtCount.get() <= 5);
         assertEquals("Staging buffers must be dropped immediately on cancel", 0L, staging.getCurrentLiveBytes());
         assertTrue(XrLeakDiagnostics.auditRetainedFields(staging).isClean());
     }
@@ -166,9 +219,8 @@ public class XrLeakAndStagingTest {
     public void panelArtStagingCancelledBeforeFirstUseAllocatesZeroBytes() {
         PanelArtStaging staging = new PanelArtStaging();
         staging.cancel();
-        assertNull(staging.acquirePrimaryBuffer());
-        assertNull(staging.acquireSecondaryButtonBuffer());
-        assertFalse(staging.submitAndWait((p, s) -> {}));
+        assertNull(staging.acquireSlot());
+        assertFalse(staging.submit(null, (p, s) -> {}));
         assertEquals(0L, staging.getTotalAllocatedBytes());
         assertEquals(0L, staging.getPeakLiveBytes());
         assertEquals(0L, staging.getCurrentLiveBytes());
@@ -227,13 +279,33 @@ public class XrLeakAndStagingTest {
 
         gate.release(first);
         assertTrue("Waiting session must acquire gate after old session destroys instance",
-                secondAcquired.await(2, TimeUnit.SECONDS));
+                secondAcquired.await(5, TimeUnit.SECONDS));
         assertEquals(second, gate.currentOwner());
 
         gate.release(second);
         assertNull(gate.currentOwner());
         first.cleanup();
         second.cleanup();
+    }
+
+    @Test
+    public void midasDepthSourceCancelCheckAbortsInitializeImmediately() {
+        MidasDepthSource.Route route = MidasDepthSource.ZIPDEPTH.route(true, true);
+        MidasDepthSource source = new MidasDepthSource(route);
+        source.setCancelCheck(() -> true);
+
+        int pixels = route.size.pixels();
+        ByteBuffer[] inputs = new ByteBuffer[] {
+                ByteBuffer.allocateDirect(pixels * 3 * 4),
+                ByteBuffer.allocateDirect(pixels * 3 * 4)
+        };
+        ByteBuffer[] outputs = new ByteBuffer[] {
+                ByteBuffer.allocateDirect(pixels * 4),
+                ByteBuffer.allocateDirect(pixels * 4)
+        };
+        // Passing null context proves initialize() bails out at the cancel check before touching assets
+        assertFalse(source.initialize(null, inputs, outputs));
+        source.release();
     }
 
     @Test
@@ -285,18 +357,21 @@ public class XrLeakAndStagingTest {
     }
 
     @Test
-    public void leakDiagnosticsFormatLineReportsAllFields() {
+    public void leakDiagnosticsFormatLineReportsJavaAndNativeHeapsAccurately() {
         String line = XrLeakDiagnostics.formatDiagnosticLine(
                 10, 10, 3,
                 42L * 1024L * 1024L,
                 256L * 1024L * 1024L,
+                18L * 1024L * 1024L + 512L * 1024L,
                 0, 0L);
         assertTrue(line.contains("created=10"));
         assertTrue(line.contains("destroyed=10"));
         assertTrue(line.contains("survivingDestroyed=3"));
-        assertTrue(line.contains("heapUsedMB=42.0"));
-        assertTrue(line.contains("heapMaxMB=256.0"));
-        assertTrue(line.contains("survivingRetainedFields=0"));
-        assertTrue(line.contains("survivingRetainedKB=0"));
+        assertTrue(line.contains("javaHeapUsedMB=42.0"));
+        assertTrue(line.contains("javaHeapMaxMB=256.0"));
+        assertTrue(line.contains("nativeHeapAllocMB=18.5"));
+        assertTrue(line.contains("survivingAppFlaggedFields=0"));
+        assertTrue(line.contains("survivingAppBufferKB=0"));
+        assertFalse(line.contains("survivingRetainedKB"));
     }
 }

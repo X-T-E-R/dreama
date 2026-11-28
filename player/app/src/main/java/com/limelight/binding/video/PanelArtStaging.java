@@ -5,19 +5,22 @@ import java.nio.ByteBuffer;
 import static com.limelight.binding.video.XrShared.*;
 
 /**
- * Single-slot synchronous staging handoff for streaming XR panel art from the background
- * {@code "Video - XR Environment"} loader thread to the GL render thread one sheet at a time.
+ * Bounded pipelined staging ring for streaming XR panel art from the background
+ * {@code "Video - XR Environment"} loader thread to the GL render thread.
  *
  * <p>Why this exists: on ART, {@link ByteBuffer#allocateDirect(int)} allocates a non-movable
  * {@code byte[]} counted against the 256 MB Dalvik growth limit. Previously, building all
  * 13 cog sheets (25.6 MB), 4 keyboard sheets (8.0 MB), 3 exit sheets, picker grid, and hand hint
  * up front kept ~43 MB parked on the Java heap simultaneously (and ~86 MB if a fast restart
- * overlapped two loaders). Reusing one primary staging buffer sized to the largest single sheet
- * ({@link #PRIMARY_BUFFER_BYTES}, ~2.0 MB) plus one secondary 64 KB button buffer drops the
- * peak direct-buffer footprint by >95%, while {@link #cancel()} wakes and aborts the loader
+ * overlapped two loaders). Reusing {@link #DEFAULT_SLOT_COUNT} (2) lazily allocated staging slots
+ * (~4.0 MiB peak total, >90% reduction) lets the loader draw sheet N+1 while sheet N awaits GL
+ * upload, allows the render thread to drain multiple queued sheets per frame inside a time budget
+ * (and during {@code FRAME_IDLE}), and lets {@link #cancel()} wake and abort the loader
  * immediately on session stop.
  */
 final class PanelArtStaging {
+
+    static final int DEFAULT_SLOT_COUNT = 2;
 
     static final int PRIMARY_BUFFER_BYTES = Math.max(
             Math.max(COG_TEX_W * COG_TEX_H * 4, KB_TEX_W * KB_TEX_H * 4),
@@ -30,14 +33,32 @@ final class PanelArtStaging {
         void upload(ByteBuffer primary, ByteBuffer secondaryButton);
     }
 
+    private static final int SLOT_FREE = 0;
+    private static final int SLOT_BUILDING = 1;
+    private static final int SLOT_QUEUED = 2;
+    private static final int SLOT_UPLOADING = 3;
+
+    static final class Slot {
+        final int index;
+        ByteBuffer primaryBuffer;
+        ByteBuffer secondaryButtonBuffer;
+        UploadAction pendingAction;
+        int state = SLOT_FREE;
+
+        Slot(int index) {
+            this.index = index;
+        }
+    }
+
+    private final int slotCount;
     private final int primaryCapacity;
     private final int buttonCapacity;
     private final Object lock = new Object();
+    private final Slot[] slots;
+    private final int[] queue;
+    private int qHead;
+    private int qSize;
 
-    private ByteBuffer primaryBuffer;
-    private ByteBuffer secondaryButtonBuffer;
-    private UploadAction pendingAction;
-    private boolean pendingInFlight;
     private boolean cancelled;
     private boolean finished;
 
@@ -50,15 +71,29 @@ final class PanelArtStaging {
     private int cancelledCount;
 
     PanelArtStaging() {
-        this(PRIMARY_BUFFER_BYTES, BUTTON_BUFFER_BYTES);
+        this(DEFAULT_SLOT_COUNT, PRIMARY_BUFFER_BYTES, BUTTON_BUFFER_BYTES);
     }
 
-    PanelArtStaging(int primaryCapacity, int buttonCapacity) {
-        if (primaryCapacity <= 0 || buttonCapacity <= 0) {
-            throw new IllegalArgumentException("Capacities must be positive");
+    PanelArtStaging(int slotCount) {
+        this(slotCount, PRIMARY_BUFFER_BYTES, BUTTON_BUFFER_BYTES);
+    }
+
+    PanelArtStaging(int slotCount, int primaryCapacity, int buttonCapacity) {
+        if (slotCount <= 0 || primaryCapacity <= 0 || buttonCapacity <= 0) {
+            throw new IllegalArgumentException("Slot count and capacities must be positive");
         }
+        this.slotCount = slotCount;
         this.primaryCapacity = primaryCapacity;
         this.buttonCapacity = buttonCapacity;
+        this.slots = new Slot[slotCount];
+        for (int i = 0; i < slotCount; i++) {
+            this.slots[i] = new Slot(i);
+        }
+        this.queue = new int[slotCount];
+    }
+
+    int getSlotCount() {
+        return slotCount;
     }
 
     boolean isCancelled() {
@@ -67,106 +102,156 @@ final class PanelArtStaging {
         }
     }
 
-    /**
-     * Returns the single reusable primary staging buffer, allocating it lazily on first use,
-     * or {@code null} if this pipeline has already been cancelled or finished.
-     * Loader thread only.
-     */
-    ByteBuffer acquirePrimaryBuffer() {
+    boolean hasPending() {
         synchronized (lock) {
-            if (cancelled || finished) {
-                return null;
-            }
-            if (primaryBuffer == null) {
-                primaryBuffer = ByteBuffer.allocateDirect(primaryCapacity);
-                recordAllocLocked(primaryCapacity);
-            }
-            primaryBuffer.clear();
-            return primaryBuffer;
+            return qSize > 0;
         }
     }
 
     /**
-     * Returns the single reusable secondary 128x128 button buffer (used for two-face switch
-     * buttons), allocating it lazily on first use, or {@code null} if cancelled/finished.
-     * Loader thread only.
+     * Acquires a free staging slot on the loader thread, blocking only when all {@link #slotCount}
+     * slots are currently queued or uploading. Returns {@code null} immediately if cancelled,
+     * finished, or interrupted.
      */
-    ByteBuffer acquireSecondaryButtonBuffer() {
+    Slot acquireSlot() {
         synchronized (lock) {
-            if (cancelled || finished) {
-                return null;
-            }
-            if (secondaryButtonBuffer == null) {
-                secondaryButtonBuffer = ByteBuffer.allocateDirect(buttonCapacity);
-                recordAllocLocked(buttonCapacity);
-            }
-            secondaryButtonBuffer.clear();
-            return secondaryButtonBuffer;
-        }
-    }
-
-    /**
-     * Hands the populated staging buffer(s) to the render thread and blocks until either
-     * {@link #drainOne()} finishes running {@code action} or {@link #cancel()} aborts the session.
-     *
-     * @return {@code true} if the render thread consumed the item; {@code false} if cancelled or interrupted.
-     */
-    boolean submitAndWait(UploadAction action) {
-        if (action == null) {
-            return false;
-        }
-        synchronized (lock) {
-            if (cancelled || finished) {
-                cancelledCount++;
-                return false;
-            }
-            pendingAction = action;
-            submittedCount++;
-            while ((pendingAction != null || pendingInFlight) && !cancelled && !finished) {
+            while (!cancelled && !finished) {
+                Slot free = findFreeSlotLocked();
+                if (free != null) {
+                    free.state = SLOT_BUILDING;
+                    return free;
+                }
                 try {
                     lock.wait();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    pendingAction = null;
-                    cancelled = true;
-                    cancelledCount++;
-                    releaseBuffersLocked();
-                    lock.notifyAll();
-                    return false;
+                    cancelLocked();
+                    return null;
                 }
             }
-            return !cancelled && !finished;
+            return null;
         }
     }
 
     /**
-     * Called on the GL render thread to upload at most one queued art item and release the slot
+     * Returns this slot's reusable primary staging buffer, allocating it lazily on first use,
+     * or {@code null} if the pipeline has been cancelled or finished.
+     */
+    ByteBuffer acquirePrimaryBuffer(Slot slot) {
+        synchronized (lock) {
+            if (slot == null || slot.state != SLOT_BUILDING || cancelled || finished) {
+                return null;
+            }
+            if (slot.primaryBuffer == null) {
+                slot.primaryBuffer = ByteBuffer.allocateDirect(primaryCapacity);
+                recordAllocLocked(primaryCapacity);
+            }
+            slot.primaryBuffer.clear();
+            return slot.primaryBuffer;
+        }
+    }
+
+    /**
+     * Returns this slot's reusable secondary 128x128 button buffer, allocating it lazily on
+     * first use, or {@code null} if cancelled or finished.
+     */
+    ByteBuffer acquireSecondaryButtonBuffer(Slot slot) {
+        synchronized (lock) {
+            if (slot == null || slot.state != SLOT_BUILDING || cancelled || finished) {
+                return null;
+            }
+            if (slot.secondaryButtonBuffer == null) {
+                slot.secondaryButtonBuffer = ByteBuffer.allocateDirect(buttonCapacity);
+                recordAllocLocked(buttonCapacity);
+            }
+            slot.secondaryButtonBuffer.clear();
+            return slot.secondaryButtonBuffer;
+        }
+    }
+
+    /**
+     * Enqueues a populated slot for render-thread upload without blocking the loader thread.
+     * The loader can immediately acquire the next slot and overlap CPU drawing with GL upload.
+     *
+     * @return {@code true} if enqueued; {@code false} if cancelled or finished.
+     */
+    boolean submit(Slot slot, UploadAction action) {
+        if (slot == null || action == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (slot.state != SLOT_BUILDING) {
+                return false;
+            }
+            if (cancelled || finished) {
+                slot.state = SLOT_FREE;
+                releaseSlotBuffersLocked(slot);
+                cancelledCount++;
+                lock.notifyAll();
+                return false;
+            }
+            slot.pendingAction = action;
+            slot.state = SLOT_QUEUED;
+            queue[(qHead + qSize) % slotCount] = slot.index;
+            qSize++;
+            submittedCount++;
+            lock.notifyAll();
+            return true;
+        }
+    }
+
+    /**
+     * Returns an acquired slot that was not submitted (e.g. loader aborted mid-draw).
+     */
+    void abortSlot(Slot slot) {
+        if (slot == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (slot.state == SLOT_BUILDING) {
+                slot.pendingAction = null;
+                slot.state = SLOT_FREE;
+                if (cancelled || finished) {
+                    releaseSlotBuffersLocked(slot);
+                }
+                lock.notifyAll();
+            }
+        }
+    }
+
+    /**
+     * Called on the GL render thread to upload at most one queued art item and release its slot
      * back to the loader thread. Never blocks waiting for the loader.
      *
      * @return {@code true} if an item was uploaded.
      */
     boolean drainOne() {
+        final Slot slot;
         final UploadAction action;
         final ByteBuffer primary;
         final ByteBuffer secondary;
         synchronized (lock) {
-            if (cancelled || pendingAction == null) {
+            if (cancelled || qSize == 0) {
                 return false;
             }
-            action = pendingAction;
-            pendingAction = null;
-            pendingInFlight = true;
-            primary = primaryBuffer;
-            secondary = secondaryButtonBuffer;
+            int idx = queue[qHead];
+            qHead = (qHead + 1) % slotCount;
+            qSize--;
+            slot = slots[idx];
+            action = slot.pendingAction;
+            slot.pendingAction = null;
+            slot.state = SLOT_UPLOADING;
+            primary = slot.primaryBuffer;
+            secondary = slot.secondaryButtonBuffer;
         }
         try {
             action.upload(primary, secondary);
         } finally {
             synchronized (lock) {
-                pendingInFlight = false;
+                slot.state = SLOT_FREE;
                 uploadedCount++;
                 if (cancelled || finished) {
-                    releaseBuffersLocked();
+                    releaseSlotBuffersLocked(slot);
                 }
                 lock.notifyAll();
             }
@@ -175,35 +260,72 @@ final class PanelArtStaging {
     }
 
     /**
-     * Marks normal completion of the loader thread and drops the staging buffers once no
-     * render-thread upload is actively reading them.
+     * Drains queued art items on the GL render thread until the queue is empty or
+     * {@code budgetNs} has elapsed (always draining at least one item if one is ready).
+     * Never blocks waiting for the loader thread.
+     *
+     * @return number of items uploaded in this call.
+     */
+    int drainWithinBudget(long budgetNs) {
+        long startNs = System.nanoTime();
+        int drained = 0;
+        while (true) {
+            if (drained > 0 && (budgetNs <= 0L || (System.nanoTime() - startNs) >= budgetNs)) {
+                break;
+            }
+            if (!drainOne()) {
+                break;
+            }
+            drained++;
+        }
+        return drained;
+    }
+
+    /**
+     * Marks normal completion of the loader thread. Idle slots drop their staging buffers
+     * immediately; any remaining queued/in-flight slots drop theirs as soon as they finish
+     * draining on the render thread.
      */
     void finish() {
         synchronized (lock) {
             finished = true;
-            if (!pendingInFlight) {
-                releaseBuffersLocked();
+            for (Slot s : slots) {
+                if (s.state == SLOT_FREE) {
+                    releaseSlotBuffersLocked(s);
+                }
             }
             lock.notifyAll();
         }
     }
 
     /**
-     * Aborts the pipeline immediately, wakes any blocked loader thread, drops any unconsumed
-     * slot, and releases staging buffers once no in-flight upload is reading them.
+     * Aborts the pipeline immediately, wakes any blocked loader thread, drops all unconsumed
+     * queued slots, and releases staging buffers for all non-in-flight slots.
      */
     void cancel() {
         synchronized (lock) {
-            cancelled = true;
-            if (pendingAction != null) {
-                pendingAction = null;
-                cancelledCount++;
-            }
-            if (!pendingInFlight) {
-                releaseBuffersLocked();
-            }
-            lock.notifyAll();
+            cancelLocked();
         }
+    }
+
+    private void cancelLocked() {
+        cancelled = true;
+        while (qSize > 0) {
+            int idx = queue[qHead];
+            qHead = (qHead + 1) % slotCount;
+            qSize--;
+            Slot s = slots[idx];
+            s.pendingAction = null;
+            s.state = SLOT_FREE;
+            cancelledCount++;
+            releaseSlotBuffersLocked(s);
+        }
+        for (Slot s : slots) {
+            if (s.state == SLOT_FREE) {
+                releaseSlotBuffersLocked(s);
+            }
+        }
+        lock.notifyAll();
     }
 
     long getTotalAllocatedBytes() {
@@ -242,6 +364,15 @@ final class PanelArtStaging {
         }
     }
 
+    private Slot findFreeSlotLocked() {
+        for (Slot s : slots) {
+            if (s.state == SLOT_FREE) {
+                return s;
+            }
+        }
+        return null;
+    }
+
     private void recordAllocLocked(int bytes) {
         totalAllocatedBytes += bytes;
         currentLiveBytes += bytes;
@@ -250,13 +381,13 @@ final class PanelArtStaging {
         }
     }
 
-    private void releaseBuffersLocked() {
-        if (primaryBuffer != null) {
-            primaryBuffer = null;
+    private void releaseSlotBuffersLocked(Slot slot) {
+        if (slot.primaryBuffer != null) {
+            slot.primaryBuffer = null;
             currentLiveBytes = Math.max(0L, currentLiveBytes - primaryCapacity);
         }
-        if (secondaryButtonBuffer != null) {
-            secondaryButtonBuffer = null;
+        if (slot.secondaryButtonBuffer != null) {
+            slot.secondaryButtonBuffer = null;
             currentLiveBytes = Math.max(0L, currentLiveBytes - buttonCapacity);
         }
     }

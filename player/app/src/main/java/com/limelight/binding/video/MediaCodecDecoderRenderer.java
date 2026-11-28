@@ -534,6 +534,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // every later attempt with the shell stuck on its loading screen.
     public void stopXrRenderer() {
         xrRendererStopped = true;
+        stopping = true;
         XrRenderer r = xrRenderer;
         if (r != null) {
             // Ends the frame loop, which destroys the session and drops all
@@ -546,16 +547,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 xrRenderer = null;
             }
         }
-        // Drop back-references to the destroyed Activity once the session is
-        // stopping so a retained decoder wrapper cannot pin the Activity graph.
-        if (videoDecoder == null) {
-            activity = null;
-            context = null;
-            renderTarget = null;
-            crashListener = null;
-            perfListener = null;
-            streamStatsListener = null;
-        }
+        // Keep activity, context, renderTarget, and callback listeners intact until
+        // cleanup() runs after moonlight's start/stop threads finish, so a concurrent
+        // setup() or decoder callback cannot hit a null dereference.
     }
 
     // Picks the surface the codec renders into. With the GL path enabled the
@@ -563,21 +557,22 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // ourselves. The renderer is created once and reused across codec
     // recovery, which re-runs configure with the same surface.
     private Surface getRenderSurface() {
-        if (prefs.enableVrMode && !xrRendererStopped
-                && !activity.isFinishing() && !activity.isDestroyed()) {
+        Activity act = activity;
+        if (prefs.enableVrMode && !xrRendererStopped && !stopping
+                && act != null && !act.isFinishing() && !act.isDestroyed()) {
             if (xrRenderer == null) {
                 XrRenderer renderer = new XrRenderer();
                 renderer.setStreamHostName(streamHostName);
-                if (activity instanceof XrRenderer.InputListener) {
+                if (act instanceof XrRenderer.InputListener) {
                     // The activity owns the connection, so controller events
                     // go back out through it
-                    renderer.setInputListener((XrRenderer.InputListener) activity);
+                    renderer.setInputListener((XrRenderer.InputListener) act);
                 }
-                if (activity instanceof XrRenderer.SessionListener) {
+                if (act instanceof XrRenderer.SessionListener) {
                     // And is told when the runtime ends the session under it
-                    renderer.setSessionListener((XrRenderer.SessionListener) activity);
+                    renderer.setSessionListener((XrRenderer.SessionListener) act);
                 }
-                if (renderer.start(activity, initialWidth, initialHeight, prefs)) {
+                if (renderer.start(act, initialWidth, initialHeight, prefs)) {
                     xrRenderer = renderer;
                 }
                 else {
@@ -585,9 +580,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     // Once only, since configure can be re-run for codec
                     // recovery and the answer will not have changed
                     xrRendererStopped = true;
-                    if (activity instanceof XrRenderer.SessionListener) {
+                    if (act instanceof XrRenderer.SessionListener) {
                         XrStartFailure failure = renderer.getStartFailure();
-                        ((XrRenderer.SessionListener) activity).onVrUnavailable(
+                        ((XrRenderer.SessionListener) act).onVrUnavailable(
                                 failure != null ? failure : XrStartFailure.unknown());
                     }
                 }
@@ -597,18 +592,27 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
+        SurfaceHolder target = renderTarget;
+        if (target == null) {
+            return null;
+        }
+        Surface targetSurface = target.getSurface();
+        if (targetSurface == null) {
+            return null;
+        }
+
         if (!prefs.enableGlRenderPath) {
-            return renderTarget.getSurface();
+            return targetSurface;
         }
 
         if (glPassthrough == null) {
             GlPassthroughRenderer renderer = new GlPassthroughRenderer();
-            if (renderer.start(renderTarget.getSurface(), initialWidth, initialHeight)) {
+            if (renderer.start(targetSurface, initialWidth, initialHeight)) {
                 glPassthrough = renderer;
             }
             else {
                 LimeLog.warning("GL render path unavailable, falling back to direct rendering");
-                return renderTarget.getSurface();
+                return targetSurface;
             }
         }
 
@@ -651,7 +655,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         // at the quiet level too
         FileLog.event("decoder: " + videoDecoder.getName() + ", " + format);
 
-        videoDecoder.configure(format, getRenderSurface(), null, 0);
+        Surface surface = getRenderSurface();
+        if (surface == null) {
+            throw new IllegalStateException("No render surface available (stopping=" + stopping + ")");
+        }
+        videoDecoder.configure(format, surface, null, 0);
 
         configuredFormat = format;
 
@@ -811,6 +819,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public int setup(int format, int width, int height, int redrawRate) {
+        if (stopping || xrRendererStopped) {
+            LimeLog.info("Refusing decoder setup because renderer is already stopping");
+            return -6;
+        }
         this.initialWidth = width;
         this.initialHeight = height;
         this.videoFormat = format;
@@ -931,7 +943,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         // If we failed to recover after all of these attempts, just crash
                         if (!reportedCrash) {
                             reportedCrash = true;
-                            crashListener.notifyCrash(e);
+                            CrashListener cl = crashListener;
+                            if (cl != null) {
+                                cl.notifyCrash(e);
+                            }
                         }
                         throw new RendererException(this, e);
                     }
@@ -1063,7 +1078,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     // It's been over 3 seconds and we're still getting exceptions. Throw the original now.
                     if (!reportedCrash) {
                         reportedCrash = true;
-                        crashListener.notifyCrash(initialException);
+                        CrashListener cl = crashListener;
+                        if (cl != null) {
+                            cl.notifyCrash(initialException);
+                        }
                     }
                     throw initialException;
                 }
@@ -1086,7 +1104,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return;
         }
 
-        frameTimeNanos -= activity.getWindowManager().getDefaultDisplay().getAppVsyncOffsetNanos();
+        Activity act = activity;
+        if (act != null) {
+            frameTimeNanos -= act.getWindowManager().getDefaultDisplay().getAppVsyncOffsetNanos();
+        }
 
         // Don't render unless a new frame is due. This prevents microstutter when streaming
         // at a frame rate that doesn't match the display (such as 60 FPS on 120 Hz).
@@ -1301,7 +1322,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 DecoderHungException decoderHungException = new DecoderHungException(deltaMs);
                 if (!reportedCrash) {
                     reportedCrash = true;
-                    crashListener.notifyCrash(decoderHungException);
+                    CrashListener cl = crashListener;
+                    if (cl != null) {
+                        cl.notifyCrash(decoderHungException);
+                    }
                 }
                 throw new RendererException(this, decoderHungException);
             }
@@ -1546,7 +1570,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         ? (float)combined.framesLost / combined.totalFrames * 100.0f : 0.0f;
                 statsCb.onStreamStats(rttMs, lossPct);
             }
-            if (prefs.enablePerfOverlay) {
+            Context ctx = context;
+            PerfOverlayListener perfCb = perfListener;
+            if (prefs.enablePerfOverlay && ctx != null && perfCb != null) {
                 VideoStats lastTwo = new VideoStats();
                 lastTwo.add(lastWindowVideoStats);
                 lastTwo.add(activeWindowVideoStats);
@@ -1566,22 +1592,22 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
                 long rttInfo = MoonBridge.getEstimatedRttInfo();
                 StringBuilder sb = new StringBuilder();
-                sb.append(context.getString(R.string.perf_overlay_streamdetails, initialWidth + "x" + initialHeight, fps.totalFps)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_netdrops,
+                sb.append(ctx.getString(R.string.perf_overlay_streamdetails, initialWidth + "x" + initialHeight, fps.totalFps)).append('\n');
+                sb.append(ctx.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
+                sb.append(ctx.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
+                sb.append(ctx.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
+                sb.append(ctx.getString(R.string.perf_overlay_netdrops,
                         (float)lastTwo.framesLost / lastTwo.totalFrames * 100)).append('\n');
-                sb.append(context.getString(R.string.perf_overlay_netlatency,
+                sb.append(ctx.getString(R.string.perf_overlay_netlatency,
                         (int)(rttInfo >> 32), (int)rttInfo)).append('\n');
                 if (lastTwo.framesWithHostProcessingLatency > 0) {
-                    sb.append(context.getString(R.string.perf_overlay_hostprocessinglatency,
+                    sb.append(ctx.getString(R.string.perf_overlay_hostprocessinglatency,
                             (float)lastTwo.minHostProcessingLatency / 10,
                             (float)lastTwo.maxHostProcessingLatency / 10,
                             (float)lastTwo.totalHostProcessingLatency / 10 / lastTwo.framesWithHostProcessingLatency)).append('\n');
                 }
-                sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
-                perfListener.onPerfUpdate(sb.toString());
+                sb.append(ctx.getString(R.string.perf_overlay_dectime, decodeTimeMs));
+                perfCb.onPerfUpdate(sb.toString());
             }
 
             globalVideoStats.add(activeWindowVideoStats);
@@ -1864,7 +1890,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     "Decode unit length "+decodeUnitLength+" too large for input buffer "+nextInputBuffer.limit());
             if (!reportedCrash) {
                 reportedCrash = true;
-                crashListener.notifyCrash(exception);
+                CrashListener cl = crashListener;
+                if (cl != null) {
+                    cl.notifyCrash(exception);
+                }
             }
             throw new RendererException(this, exception);
         }

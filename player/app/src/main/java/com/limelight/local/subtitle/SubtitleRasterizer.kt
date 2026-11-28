@@ -561,7 +561,6 @@ class SubtitleRasterizer {
 
     private var bitmap: Bitmap? = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     private var canvasRef: Canvas? = bitmap?.let { Canvas(it) }
-    private val canvas: Canvas get() = canvasRef!!
     private var pixels: IntArray? = IntArray(width * height)
     private var rgbaBuffer: ByteBuffer? = ByteBuffer
         .allocateDirect(width * height * 4)
@@ -619,13 +618,15 @@ class SubtitleRasterizer {
         actualScreenFovDeg: Float = screenFovDeg,
         authoredTopAligned: Boolean = false,
     ): ByteBuffer {
-        if (bitmap == null || canvasRef == null || bitmap?.isRecycled == true) {
+        val bmp = bitmap
+        val c = canvasRef
+        if (bmp == null || c == null || bmp.isRecycled) {
             return ByteBuffer.allocate(0)
         }
-        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         lastDrewBacking = false
         if (lines.isNotEmpty()) {
-            drawStyledLines(lines, settings, screenFovDeg, actualScreenFovDeg, authoredTopAligned)
+            drawStyledLines(c, lines, settings, screenFovDeg, actualScreenFovDeg, authoredTopAligned)
         } else {
             lastContentHeightFrac = 0.38f
         }
@@ -648,10 +649,12 @@ class SubtitleRasterizer {
         actualScreenFovDeg: Float = 50.0f,
         refScreenFovDeg: Float = 50.0f,
     ): ByteBuffer {
-        if (bitmap == null || canvasRef == null || bitmap?.isRecycled == true) {
+        val bmpTarget = bitmap
+        val c = canvasRef
+        if (bmpTarget == null || c == null || bmpTarget.isRecycled) {
             return ByteBuffer.allocate(0)
         }
-        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         lastDrewBacking = false
         val isBelow = settings.position == SubtitlePosition.BELOW
         val valid = cueBitmaps.filter { !it.bitmap.isRecycled && it.bitmap.width > 0 && it.bitmap.height > 0 }
@@ -731,7 +734,7 @@ class SubtitleRasterizer {
                                 (r.right + 14f).coerceAtMost(width - 4f),
                                 (r.bottom + 6f).coerceAtMost(height - 2f),
                             )
-                            canvas.drawRoundRect(bgRect, BG_CORNER_RADIUS_PX, BG_CORNER_RADIUS_PX, bgPaint)
+                            c.drawRoundRect(bgRect, BG_CORNER_RADIUS_PX, BG_CORNER_RADIUS_PX, bgPaint)
                             if (bgRect.bottom > maxBot) maxBot = bgRect.bottom
                         } else {
                             val bot = (r.bottom + 4f).coerceAtMost(height - 2f)
@@ -749,9 +752,9 @@ class SubtitleRasterizer {
                     val crop = drawSrcRects[idx]
                     if (crop != null) {
                         srcRect.set(crop)
-                        canvas.drawBitmap(drawBitmaps[idx], srcRect, dstRect, bmpPaint)
+                        c.drawBitmap(drawBitmaps[idx], srcRect, dstRect, bmpPaint)
                     } else {
-                        canvas.drawBitmap(drawBitmaps[idx], null, dstRect, bmpPaint)
+                        c.drawBitmap(drawBitmaps[idx], null, dstRect, bmpPaint)
                     }
                 }
             } else {
@@ -764,6 +767,7 @@ class SubtitleRasterizer {
     }
 
     private fun drawStyledLines(
+        c: Canvas,
         lines: List<StyledSubtitleLine>,
         settings: SubtitleSettings,
         screenFovDeg: Float,
@@ -821,7 +825,7 @@ class SubtitleRasterizer {
                     (startX + lineW + BG_PAD_H_PX).coerceAtMost(width - 8f),
                     (baselineY + descent + BG_PAD_V_PX).coerceAtMost(height - 4f),
                 )
-                canvas.drawRoundRect(bgRect, BG_CORNER_RADIUS_PX, BG_CORNER_RADIUS_PX, bgPaint)
+                c.drawRoundRect(bgRect, BG_CORNER_RADIUS_PX, BG_CORNER_RADIUS_PX, bgPaint)
                 if (bgRect.bottom > maxDrawnBottom) maxDrawnBottom = bgRect.bottom
             } else {
                 val lineBot = (baselineY + descent + BG_PAD_V_PX).coerceAtMost(height - 4f)
@@ -835,7 +839,7 @@ class SubtitleRasterizer {
                 shadowPaint.typeface = tf
                 shadowPaint.textSize = fontPx
                 shadowPaint.strokeWidth = strokePx * 0.9f
-                canvas.drawText(sp.text, x + 1.2f, baselineY + 2.0f, shadowPaint)
+                c.drawText(sp.text, x + 1.2f, baselineY + 2.0f, shadowPaint)
                 x += shadowPaint.measureText(sp.text)
             }
 
@@ -846,7 +850,7 @@ class SubtitleRasterizer {
                 strokePaint.typeface = tf
                 strokePaint.textSize = fontPx
                 strokePaint.strokeWidth = strokePx
-                canvas.drawText(sp.text, x, baselineY, strokePaint)
+                c.drawText(sp.text, x, baselineY, strokePaint)
                 x += strokePaint.measureText(sp.text)
             }
 
@@ -861,7 +865,7 @@ class SubtitleRasterizer {
                 } else {
                     DEFAULT_TEXT_COLOR_ARGB
                 }
-                canvas.drawText(sp.text, x, baselineY, fillPaint)
+                c.drawText(sp.text, x, baselineY, fillPaint)
                 x += fillPaint.measureText(sp.text)
             }
         }

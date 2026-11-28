@@ -2,6 +2,7 @@ package com.limelight.binding.video;
 
 import android.app.Activity;
 import android.graphics.Bitmap;
+import android.os.Debug;
 
 import com.limelight.BuildConfig;
 import com.limelight.FileLog;
@@ -56,7 +57,6 @@ public final class XrLeakDiagnostics {
         s.add("com.limelight.binding.video.XrPanels$Toast");
         s.add("com.limelight.binding.video.XrPanels$ReportSheet");
         s.add("com.limelight.binding.video.MidasDepthSource");
-        s.add("com.limelight.binding.video.MediaCodecDecoderRenderer");
         s.add("com.limelight.binding.video.GlPassthroughRenderer");
         s.add("com.limelight.local.TransportBar");
         s.add("com.limelight.local.PaletteRenderer");
@@ -143,7 +143,7 @@ public final class XrLeakDiagnostics {
         AuditReport report = auditRetainedFields(target);
         if (!report.isClean()) {
             String msg = String.format(Locale.US,
-                    "leak-selfcheck: %s retained %d field(s) (~%d KB): %s",
+                    "leak-selfcheck: %s flagged %d app field(s) (~%d KB app buffers): %s",
                     label, report.retainedFields.size(), report.estimatedBytes / 1024L,
                     report.retainedFields);
             LimeLog.warning(msg);
@@ -203,31 +203,51 @@ public final class XrLeakDiagnostics {
         }
         long usedBytes = Math.max(0L, rt.totalMemory() - rt.freeMemory());
         long maxBytes = rt.maxMemory();
+        long nativeHeapBytes = safeNativeHeapAllocatedSize();
         String line = formatDiagnosticLine(
                 localPlayerCreated.get(),
                 localPlayerDestroyed.get(),
                 survivingCount,
                 usedBytes,
                 maxBytes,
+                nativeHeapBytes,
                 retainedFieldsSum,
                 retainedBytesSum);
         FileLog.event(line);
     }
 
-    /** Formats the single session-end diagnostic line written to {@code depth3d.log}. */
+    private static long safeNativeHeapAllocatedSize() {
+        try {
+            return Math.max(0L, Debug.getNativeHeapAllocatedSize());
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    /**
+     * Formats the single session-end diagnostic line written to {@code depth3d.log}.
+     * Note: {@code survivingAppFlaggedFields} and {@code survivingAppBufferKB} count only
+     * {@code com.limelight.*}-declared fields (not Android framework Activity/Window/View trees),
+     * while {@code nativeHeapAllocMB} reports process-wide native heap allocations (including
+     * native Bitmap pixel storage on Android 8+).
+     */
     public static String formatDiagnosticLine(int created, int destroyed, int survivingDestroyed,
-                                              long heapUsedBytes, long heapMaxBytes,
-                                              int survivingRetainedFields,
-                                              long survivingRetainedBytes) {
-        double usedMb = heapUsedBytes / (1024.0 * 1024.0);
-        double maxMb = heapMaxBytes / (1024.0 * 1024.0);
-        long retainedKb = (survivingRetainedBytes + 1023L) / 1024L;
+                                              long javaHeapUsedBytes, long javaHeapMaxBytes,
+                                              long nativeHeapAllocBytes,
+                                              int survivingAppFlaggedFields,
+                                              long survivingAppBufferBytes) {
+        double usedMb = javaHeapUsedBytes / (1024.0 * 1024.0);
+        double maxMb = javaHeapMaxBytes / (1024.0 * 1024.0);
+        double nativeMb = nativeHeapAllocBytes >= 0L
+                ? nativeHeapAllocBytes / (1024.0 * 1024.0)
+                : -1.0;
+        long appBufKb = (survivingAppBufferBytes + 1023L) / 1024L;
         return String.format(Locale.US,
                 "leak-diag: localPlayer created=%d destroyed=%d survivingDestroyed=%d "
-                        + "heapUsedMB=%.1f heapMaxMB=%.1f survivingRetainedFields=%d "
-                        + "survivingRetainedKB=%d",
-                created, destroyed, survivingDestroyed, usedMb, maxMb,
-                survivingRetainedFields, retainedKb);
+                        + "javaHeapUsedMB=%.1f javaHeapMaxMB=%.1f nativeHeapAllocMB=%.1f "
+                        + "survivingAppFlaggedFields=%d survivingAppBufferKB=%d",
+                created, destroyed, survivingDestroyed, usedMb, maxMb, nativeMb,
+                survivingAppFlaggedFields, appBufKb);
     }
 
     /**
@@ -296,6 +316,14 @@ public final class XrLeakDiagnostics {
             }
             return;
         }
+        if (val instanceof MediaCodecDecoderRenderer) {
+            // Game keeps decoderRenderer non-null across onDestroy so late moonlight callbacks
+            // cannot NPE while conn.stop() runs; only flag if it still holds heavy sub-objects.
+            inspectNamedField(path, val, "xrRenderer", targetIsActivity, flagged, bytesOut);
+            inspectNamedField(path, val, "glPassthrough", targetIsActivity, flagged, bytesOut);
+            inspectNamedField(path, val, "videoDecoder", targetIsActivity, flagged, bytesOut);
+            return;
+        }
         if (val instanceof ByteBuffer) {
             int cap = ((ByteBuffer) val).capacity();
             flagged.add(path + "(ByteBuffer:" + cap + "B)");
@@ -328,6 +356,31 @@ public final class XrLeakDiagnostics {
         if (isForbiddenType(val.getClass())) {
             flagged.add(path + "(" + val.getClass().getSimpleName() + ")");
             bytesOut[0] += shallowBufferEstimate(val);
+        }
+    }
+
+    private static void inspectNamedField(String parentPath, Object owner, String fieldName,
+                                          boolean targetIsActivity, List<String> flagged,
+                                          long[] bytesOut) {
+        try {
+            Field f = owner.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            Object v = f.get(owner);
+            if (v == null) {
+                return;
+            }
+            if (v instanceof XrRenderer) {
+                AuditReport sub = auditRetainedFields(v);
+                if (!sub.isClean()) {
+                    flagged.add(parentPath + "." + fieldName + "(unreleased XrRenderer)");
+                    bytesOut[0] += sub.estimatedBytes;
+                }
+            } else if ("videoDecoder".equals(fieldName)) {
+                flagged.add(parentPath + "." + fieldName + "(" + v.getClass().getSimpleName() + ")");
+            } else {
+                inspectValue(parentPath + "." + fieldName, v, targetIsActivity, flagged, bytesOut);
+            }
+        } catch (Throwable ignored) {
         }
     }
 

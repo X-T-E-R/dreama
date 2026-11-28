@@ -37,6 +37,7 @@
     <string name="vr_fail_graphics">图形环境初始化失败（%1$s）</string>
     <string name="vr_fail_egl">头显图形驱动异常（%1$s）</string>
     <string name="vr_fail_session">沉浸式会话创建失败（%1$s）</string>
+    <string name="vr_fail_session_busy">上一个会话还在收尾，请稍后再试</string>
     <string name="vr_fail_space">追踪空间创建失败（%1$s）</string>
     <string name="vr_fail_swapchain">视频画面通道创建失败（%1$s）</string>
     <string name="vr_fail_gl">画面渲染组件准备失败</string>

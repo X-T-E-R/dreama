@@ -754,15 +754,16 @@ public class LocalPlayerXR extends Activity
         DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
         VideoSize curSize = p.getVideoSize();
         DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
-        if (alignRenderersFactory != null) {
+        final AlignedDepthRenderersFactory alignFactory = alignRenderersFactory;
+        if (alignFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
                 if (format != null && format.frameRate > 0f) {
-                    alignRenderersFactory.setContentFps(format.frameRate);
+                    alignFactory.setContentFps(format.frameRate);
                 }
             });
-            alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
-            alignRenderersFactory.attachRenderer(r);
+            alignFactory.setLiveStream(p.isCurrentMediaItemLive());
+            alignFactory.attachRenderer(r);
         }
         surfaceSet = true;
         if (pendingNotice != null) {
@@ -3062,8 +3063,11 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrUnavailable(XrStartFailure failure) {
         LimeLog.warning("depth3d: VR unavailable: " + failure);
+        final int msgRes = (failure != null && failure.isSessionBusy())
+                ? com.limelight.R.string.vr_fail_session_busy
+                : com.limelight.R.string.player_vr_unavailable;
         main.post(() -> {
-            Toast.makeText(this, getString(com.limelight.R.string.player_vr_unavailable), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_LONG).show();
             finish();
         });
     }
@@ -3197,17 +3201,19 @@ public class LocalPlayerXR extends Activity
             pluginSession = null;
         }
         refreshCoordinator = null;
-        if (alignRenderersFactory != null) {
-            alignRenderersFactory.attachRenderer(null);
-            alignRenderersFactory = null;
-        }
+        AlignedDepthRenderersFactory alignFactory = alignRenderersFactory;
+        alignRenderersFactory = null;
         if (p != null) {
             saveProgress();
-            // Before the renderer lets the surface go, which the codec draws into
+            // Stop ExoPlayer completely (including its playback thread & frame-metadata
+            // callbacks) before detaching alignFactory or releasing the XR surface.
             p.removeListener(events);
             p.setVideoSurface(null);
             p.release();
             player = null;
+        }
+        if (alignFactory != null) {
+            alignFactory.attachRenderer(null);
         }
         trackSelector = null;
         http = null;
@@ -3299,6 +3305,7 @@ public class LocalPlayerXR extends Activity
 
     // Static so the posted Runnable never captures LocalPlayerXR.this
     private static void postRelaunch(Handler handler, final Context app, final Intent again) {
+        again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         handler.post(() -> {
             try {
                 app.startActivity(again);

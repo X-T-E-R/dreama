@@ -190,8 +190,11 @@ public class AirPlayPlayerXR extends Activity
     @Override
     public void onVrUnavailable(XrStartFailure failure) {
         LimeLog.warning("AirPlay: VR unavailable: " + failure);
+        final int msgRes = (failure != null && failure.isSessionBusy())
+                ? com.limelight.R.string.vr_fail_session_busy
+                : com.limelight.R.string.player_vr_unavailable;
         main.post(() -> {
-            Toast.makeText(this, getString(com.limelight.R.string.player_vr_unavailable), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_LONG).show();
             finish();
         });
     }

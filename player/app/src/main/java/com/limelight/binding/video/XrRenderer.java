@@ -76,6 +76,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private static final float OVERLAY_TEXT_SIZE = 22.0f;
     private static final float OVERLAY_LINE_HEIGHT = 28.0f;
     private static final long SESSION_GATE_WAIT_MS = 5000L;
+    static final long DEPTH_STOP_WARN_MS = 2000L;
+    static final long DEPTH_STOP_MAX_MS = 3000L;
+    static final long DEPTH_STAGE_STOP_MAX_MS = 1000L;
+    // Drain budgets per render-loop iteration:
+    // - 3 ms on active 90 Hz frames (11.1 ms period) keeps frame submission well inside deadline
+    //   (during splash only the 2-quad splash renders in <1 ms; afterward warp + room take ~4-6 ms).
+    // - 8 ms during FRAME_IDLE (no frame submitted while waiting for xrBeginSession) lets startup
+    //   panel art and room assets finish uploading before the first visible frame while still
+    //   polling OpenXR session events every ~10-18 ms.
+    static final long ART_DRAIN_BUDGET_ACTIVE_NS = 3_000_000L;
+    static final long ART_DRAIN_BUDGET_IDLE_NS = 8_000_000L;
 
     /**
      * Process-wide serialization gate guaranteeing at most one active OpenXR instance across
@@ -1228,24 +1239,33 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native int nativeGetDepthTarget(long ctx);
     // Every rate the display offers, empty where the runtime does not say
     private native float[] nativeGetOfferedRates(long ctx);
-    private native void nativeDestroy(long ctx);
+    private native void nativeDestroy(long ctx, boolean depthStillRunning);
+
+    boolean acquireSessionGateOrFail(SessionGate gate, long waitMs, Context appContext) {
+        if (gate.acquire(this, waitMs)) {
+            return true;
+        }
+        XrRenderer prev = gate.currentOwner();
+        String detail = "previous OpenXR session has not destroyed its instance after "
+                + waitMs + " ms"
+                + (prev != null ? " (" + prev.describeSessionStateForLog() + ")" : "");
+        String gateMsg = "XR session gate timed out after " + waitMs + " ms: " + detail;
+        LimeLog.severe(gateMsg);
+        FileLog.event(gateMsg);
+        XrStartFailure failure = XrStartFailure.sessionBusy(waitMs, detail);
+        if (appContext != null) {
+            keepStartFailure(appContext, failure);
+        }
+        startFailure = failure;
+        cleanup();
+        return false;
+    }
 
     public boolean start(final Activity activity, final int videoWidth, final int videoHeight,
                          final PreferenceConfiguration prefs) {
         ensureNativeLibraryLoaded();
         final Context appContext = activity.getApplicationContext();
-        if (!SESSION_GATE.acquire(this, SESSION_GATE_WAIT_MS)) {
-            XrRenderer prev = SESSION_GATE.currentOwner();
-            String detail = "previous OpenXR session has not destroyed its instance after "
-                    + SESSION_GATE_WAIT_MS + " ms"
-                    + (prev != null ? " (" + prev.describeSessionStateForLog() + ")" : "");
-            LimeLog.severe("XR renderer refusing concurrent start: " + detail);
-            FileLog.event("XR renderer refusing concurrent start: " + detail);
-            XrStartFailure failure = new XrStartFailure("session", "acquireSessionGate", 0, "",
-                    detail, null, null, null);
-            keepStartFailure(appContext, failure);
-            startFailure = failure;
-            cleanup();
+        if (!acquireSessionGateOrFail(SESSION_GATE, SESSION_GATE_WAIT_MS, appContext)) {
             return false;
         }
 
@@ -1403,7 +1423,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 // The session is over, so the pad comes out with it
                 unplugPad();
 
-                stopDepthThread();
+                boolean depthStopped = stopDepthThread();
                 XrClickSound click;
                 synchronized (clickLock) {
                     clickSessionOver = true;
@@ -1421,7 +1441,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 synchronized (nativeLock) {
                     long ctx = nativeCtx;
                     nativeCtx = 0;
-                    nativeDestroy(ctx);
+                    nativeDestroy(ctx, !depthStopped);
                 }
 
                 // With the session gone, so the activity's stop finds this
@@ -1518,6 +1538,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
                 }
 
+                if (depthExit || stopping) {
+                    return;
+                }
                 if (!nativeBindDepthContext(nativeCtx)) {
                     markDepthModelUnavailable();
                     return;
@@ -1538,13 +1561,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     }
 
                     MidasDepthSource model = new MidasDepthSource(route, renderCpu);
+                    model.setCancelCheck(() -> depthExit || stopping);
                     source = model;
+                    if (depthExit || stopping) {
+                        return;
+                    }
                     if (!source.initialize(context, inputs, outputs)) {
-                        // The depth texture keeps the flat map it was
-                        // initialized with, so zero disparity, and the
-                        // stream stays watchable
-                        LimeLog.severe("Depth source init failed, stereo will be flat");
-                        markDepthModelUnavailable();
+                        if (!depthExit && !stopping) {
+                            // The depth texture keeps the flat map it was
+                            // initialized with, so zero disparity, and the
+                            // stream stays watchable
+                            LimeLog.severe("Depth source init failed, stereo will be flat");
+                            markDepthModelUnavailable();
+                        }
+                        return;
+                    }
+                    if (depthExit || stopping) {
                         return;
                     }
                     if (route.backend == MidasDepthSource.Backend.CPU_FP16
@@ -1607,20 +1639,28 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         depthStageThread.start();
     }
 
-    /** Ends the stage thread and waits for it, whatever it is part way through. */
-    private void stopDepthStage() {
+    /**
+     * Ends the stage thread and waits up to {@link #DEPTH_STAGE_STOP_MAX_MS} (2x the 500 ms
+     * readback fence timeout). Returns true if the stage thread exited within the bound.
+     */
+    private boolean stopDepthStage() {
         Thread stage = depthStageThread;
         if (stage == null) {
-            return;
+            return true;
         }
         synchronized (depthLock) {
             depthExit = true;
             depthLock.notifyAll();
         }
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEPTH_STAGE_STOP_MAX_MS);
         boolean interrupted = false;
         while (stage.isAlive()) {
+            long remMs = (deadlineNs - System.nanoTime() + 999_999L) / 1_000_000L;
+            if (remMs <= 0L) {
+                break;
+            }
             try {
-                stage.join();
+                stage.join(remMs);
             } catch (InterruptedException e) {
                 interrupted = true;
             }
@@ -1628,7 +1668,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
+        if (stage.isAlive()) {
+            String diag = "XR depth stage thread did not stop after " + DEPTH_STAGE_STOP_MAX_MS
+                    + " ms (" + describeThreadForLog(stage) + ")";
+            LimeLog.warning(diag);
+            FileLog.event(diag);
+            return false;
+        }
         depthStageThread = null;
+        return true;
     }
 
     /** The depth thread's loop: the model, on whichever pair is staged. */
@@ -1792,51 +1840,75 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         return periodNs <= 0 ? "0" : String.format("%.1f", periods * 1e9 / periodNs);
     }
 
-    private void stopDepthThread() {
+    /**
+     * Signals both depth threads to exit and waits up to {@link #DEPTH_STOP_MAX_MS} (logging a
+     * diagnostic warning at {@link #DEPTH_STOP_WARN_MS}). Returns {@code true} if both threads
+     * exited cleanly so native teardown can free depth staging buffers and {@code XrCtx}, or
+     * {@code false} if a worker remained stuck past the cap so native teardown destroys the
+     * OpenXR session/instance without freeing buffers the stuck thread could still read.
+     */
+    private boolean stopDepthThread() {
         Thread dt = depthThread;
         if (dt == null) {
-            return;
+            Thread st = depthStageThread;
+            return st == null || !st.isAlive();
         }
         long stopStartNs = System.nanoTime();
         synchronized (depthLock) {
             depthExit = true;
             depthLock.notifyAll();
         }
-        // The context is freed the moment this returns, and the thread uses
-        // it, so a slow inference is waited out however long it takes rather
-        // than left running on memory that is about to go. The stage thread
-        // uses it too, and the depth thread waits that out before it ends.
         boolean interrupted = false;
         try {
-            dt.join(2000);
+            dt.join(DEPTH_STOP_WARN_MS);
         } catch (InterruptedException e) {
             interrupted = true;
         }
         if (dt.isAlive()) {
             Thread st = depthStageThread;
-            String diag = "XR depth thread did not stop in time after 2000 ms, waiting for it"
+            String diag = "XR depth thread did not stop in time after " + DEPTH_STOP_WARN_MS
+                    + " ms, waiting up to " + DEPTH_STOP_MAX_MS + " ms"
                     + " (depthReady=" + depthReady
                     + ", depth=" + describeThreadForLog(dt)
                     + ", stage=" + describeThreadForLog(st) + ")";
             LimeLog.warning(diag);
             FileLog.event(diag);
+            long deadlineNs = stopStartNs + TimeUnit.MILLISECONDS.toNanos(DEPTH_STOP_MAX_MS);
             while (dt.isAlive()) {
+                long remMs = (deadlineNs - System.nanoTime() + 999_999L) / 1_000_000L;
+                if (remMs <= 0L) {
+                    break;
+                }
                 try {
-                    dt.join();
+                    dt.join(remMs);
                 } catch (InterruptedException e) {
                     interrupted = true;
                 }
             }
             long totalMs = (System.nanoTime() - stopStartNs) / 1_000_000L;
-            String doneMsg = "XR depth thread finally stopped after " + totalMs + " ms";
-            LimeLog.warning(doneMsg);
-            FileLog.event(doneMsg);
+            if (!dt.isAlive()) {
+                String doneMsg = "XR depth thread finally stopped after " + totalMs + " ms";
+                LimeLog.warning(doneMsg);
+                FileLog.event(doneMsg);
+            } else {
+                String giveUp = "XR depth thread still running after " + totalMs
+                        + " ms; proceeding with OpenXR session teardown and deferring depth staging free"
+                        + " (depth=" + describeThreadForLog(dt)
+                        + ", stage=" + describeThreadForLog(depthStageThread) + ")";
+                LimeLog.severe(giveUp);
+                FileLog.event(giveUp);
+            }
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
-        depthThread = null;
-        depthStageThread = null;
+        Thread st = depthStageThread;
+        boolean stoppedCleanly = !dt.isAlive() && (st == null || !st.isAlive());
+        if (stoppedCleanly) {
+            depthThread = null;
+            depthStageThread = null;
+        }
+        return stoppedCleanly;
     }
 
     // True where the runtime ended the loop, false where a stop asked for here did
@@ -1873,8 +1945,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             trackPresence();
             if (r == FRAME_IDLE) {
                 // Native side slept already while the session is not running.
-                // The click's track is kept fed regardless, so it is playing
-                // when the session comes back.
+                // Drain staged panel art and room assets here too (EGL context
+                // is already current) so startup loaders never block waiting
+                // for session focus. Keep the click track fed as well.
+                drainStartupArt(ART_DRAIN_BUDGET_IDLE_NS, true);
                 XrClickSound click = clickSound;
                 if (click != null) {
                     click.feed();
@@ -2048,11 +2122,6 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     startDepthCapture();
                 }
             }
-            ByteBuffer splash = pendingSplash.getAndSet(null);
-            if (splash != null) {
-                nativeUploadSplash(nativeCtx, splash);
-            }
-
             // Upload here rather than from the reporting thread, since this is
             // the thread that owns the GL context
             ByteBuffer overlay = pendingOverlay.getAndSet(null);
@@ -2072,15 +2141,31 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 nativeUploadSubtitle(nativeCtx, subtitleSheet, polledSubtitleCueId[0]);
             }
 
-            // Drain one staged panel-art sheet/button per frame from the single
-            // reusable staging buffer so initial upload never spikes ART heap.
-            panelArtStaging.drainOne();
+            // Drain staged panel art, splash, controller model, and room assets
+            // inside the active-frame budget so 90 Hz frames stay on deadline.
+            drainStartupArt(ART_DRAIN_BUDGET_ACTIVE_NS, false);
 
-            ByteBuffer controller = pendingControllerModel.getAndSet(null);
-            if (controller != null) {
-                nativeUploadControllerModel(nativeCtx, controller, controller.remaining());
-            }
+            nativeEndFrame(nativeCtx, newFrame, texMatrix, distance, quadWidth, curvature,
+                    headLocked, separation, eyeSwap, passthroughOn);
+        }
+        return false;
+    }
 
+    private void drainStartupArt(long budgetNs, boolean isIdle) {
+        long startNs = System.nanoTime();
+        ByteBuffer splash = pendingSplash.getAndSet(null);
+        if (splash != null) {
+            nativeUploadSplash(nativeCtx, splash);
+        }
+
+        int drained = panelArtStaging.drainWithinBudget(budgetNs);
+
+        ByteBuffer controller = pendingControllerModel.getAndSet(null);
+        if (controller != null) {
+            nativeUploadControllerModel(nativeCtx, controller, controller.remaining());
+        }
+
+        if (isIdle || drained == 0 || (System.nanoTime() - startNs) < budgetNs) {
             RoomAssets room = pendingRoom.getAndSet(null);
             if (room != null) {
                 nativeUploadRoomModel(nativeCtx, room.mesh, room.meshBytes, room.cell);
@@ -2088,11 +2173,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     nativeUploadRoomAtlas(nativeCtx, room.atlases[slot], room.cell, slot);
                 }
             }
-
-            nativeEndFrame(nativeCtx, newFrame, texMatrix, distance, quadWidth, curvature,
-                    headLocked, separation, eyeSwap, passthroughOn);
         }
-        return false;
     }
 
     /**
@@ -2222,6 +2303,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         final XrPanels artPanels = panels;
         final Context artContext = prefsContext;
         final PreferenceConfiguration artConfig = prefConfig;
+        if (roomMeshFile(startRoom) != null) {
+            Thread roomLoader = new Thread() {
+                @Override
+                public void run() {
+                    loadRoomAssets(artContext, startRoom, roomTicketAtStart);
+                }
+            };
+            roomLoader.setName("Video - XR Room");
+            roomLoader.start();
+        }
         Thread loader = new Thread() {
             @Override
             public void run() {
@@ -2246,10 +2337,6 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                             pendingControllerModel.set(null);
                         }
                     }
-                    if (stopping) {
-                        return;
-                    }
-                    loadRoomAssets(artContext, startRoom, roomTicketAtStart);
                 } finally {
                     panelArtStaging.finish();
                     if (stopping) {
@@ -2262,43 +2349,157 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         loader.start();
     }
 
-    // Streams every panel sheet and button through panelArtStaging one at a time
-    // (reusing a single ~2 MB direct buffer) and stops early if stopping is set.
+    /** Upload sink for streamed startup panel art; overridden in tests to verify full delivery. */
+    interface PanelArtSink {
+        void uploadPickerGrid(ByteBuffer grid, int cellCount);
+        void uploadEnvButton(ByteBuffer button, int cellCount);
+        void uploadHandHint(ByteBuffer pixels);
+        void uploadCogSheet(int art, ByteBuffer sheet);
+        void uploadCogButton(ByteBuffer button);
+        void uploadStereoButtons(ByteBuffer off, ByteBuffer on);
+        void uploadRayButtons(ByteBuffer off, ByteBuffer on);
+        void uploadAimButtons(ByteBuffer off, ByteBuffer on);
+        void uploadPadButtons(ByteBuffer off, ByteBuffer on);
+        void uploadKeyboardSheet(int state, ByteBuffer sheet);
+        void uploadKeyboardMeta(ByteBuffer button, float[] keyRects, int[][] keyCodes);
+        void uploadExitSheet(int zone, ByteBuffer sheet);
+        void uploadExitButton(ByteBuffer button, boolean markComplete);
+    }
+
+    private interface SingleBufferFill {
+        void fill(ByteBuffer primary);
+    }
+
+    private interface ButtonPairFill {
+        void fill(ByteBuffer off, ByteBuffer on);
+    }
+
+    private PanelArtSink nativePanelArtSink() {
+        return new PanelArtSink() {
+            @Override
+            public void uploadPickerGrid(ByteBuffer grid, int cellCount) {
+                nativeUploadPicker(nativeCtx, grid, null, cellCount);
+            }
+
+            @Override
+            public void uploadEnvButton(ByteBuffer button, int cellCount) {
+                nativeUploadPicker(nativeCtx, null, button, cellCount);
+            }
+
+            @Override
+            public void uploadHandHint(ByteBuffer pixels) {
+                nativeUploadHandHint(nativeCtx, pixels);
+            }
+
+            @Override
+            public void uploadCogSheet(int art, ByteBuffer sheet) {
+                nativeUploadCogSheet(nativeCtx, art, sheet);
+            }
+
+            @Override
+            public void uploadCogButton(ByteBuffer button) {
+                nativeUploadCogButton(nativeCtx, button);
+            }
+
+            @Override
+            public void uploadStereoButtons(ByteBuffer off, ByteBuffer on) {
+                nativeUploadStereoButton(nativeCtx, off, on);
+            }
+
+            @Override
+            public void uploadRayButtons(ByteBuffer off, ByteBuffer on) {
+                nativeUploadRayButton(nativeCtx, off, on);
+            }
+
+            @Override
+            public void uploadAimButtons(ByteBuffer off, ByteBuffer on) {
+                nativeUploadAimButton(nativeCtx, off, on);
+            }
+
+            @Override
+            public void uploadPadButtons(ByteBuffer off, ByteBuffer on) {
+                nativeUploadPadButton(nativeCtx, off, on);
+            }
+
+            @Override
+            public void uploadKeyboardSheet(int state, ByteBuffer sheet) {
+                nativeUploadKeyboardSheet(nativeCtx, state, sheet);
+            }
+
+            @Override
+            public void uploadKeyboardMeta(ByteBuffer button, float[] keyRects, int[][] keyCodes) {
+                nativeUploadKeyboardMeta(nativeCtx, button, keyRects, keyCodes);
+                kbArtUp = true;
+            }
+
+            @Override
+            public void uploadExitSheet(int zone, ByteBuffer sheet) {
+                nativeUploadExitSheet(nativeCtx, zone, sheet);
+            }
+
+            @Override
+            public void uploadExitButton(ByteBuffer button, boolean markComplete) {
+                nativeUploadExitButton(nativeCtx, button, markComplete);
+            }
+        };
+    }
+
+    private boolean stageSheet(PanelArtStaging staging, SingleBufferFill filler,
+                               PanelArtStaging.UploadAction upload) {
+        if (stopping || staging.isCancelled()) {
+            return false;
+        }
+        PanelArtStaging.Slot slot = staging.acquireSlot();
+        if (slot == null) {
+            return false;
+        }
+        boolean submitted = false;
+        try {
+            ByteBuffer primary = staging.acquirePrimaryBuffer(slot);
+            if (stopping || primary == null) {
+                return false;
+            }
+            filler.fill(primary);
+            submitted = staging.submit(slot, upload);
+            return submitted;
+        } finally {
+            if (!submitted) {
+                staging.abortSlot(slot);
+            }
+        }
+    }
+
+    private boolean stageButtonPair(PanelArtStaging staging, ButtonPairFill filler,
+                                    PanelArtStaging.UploadAction upload) {
+        if (stopping || staging.isCancelled()) {
+            return false;
+        }
+        PanelArtStaging.Slot slot = staging.acquireSlot();
+        if (slot == null) {
+            return false;
+        }
+        boolean submitted = false;
+        try {
+            ByteBuffer primary = staging.acquirePrimaryBuffer(slot);
+            ByteBuffer secondary = staging.acquireSecondaryButtonBuffer(slot);
+            if (stopping || primary == null || secondary == null) {
+                return false;
+            }
+            filler.fill(primary, secondary);
+            submitted = staging.submit(slot, upload);
+            return submitted;
+        } finally {
+            if (!submitted) {
+                staging.abortSlot(slot);
+            }
+        }
+    }
+
+    // Streams every panel sheet and button through panelArtStaging (reusing bounded
+    // direct staging slots) and stops early if stopping is set.
     private void buildPanelArt(XrPanels artPanels, Context artContext,
                                PreferenceConfiguration artConfig, boolean handHint) {
         if (artPanels == null || stopping || panelArtStaging.isCancelled()) {
-            return;
-        }
-        ByteBuffer primary = panelArtStaging.acquirePrimaryBuffer();
-        if (primary == null || stopping) {
-            return;
-        }
-        artPanels.buildPickerGridInto(primary);
-        if (!panelArtStaging.submitAndWait((buf, btn) ->
-                nativeUploadPicker(nativeCtx, buf, null, ENV_CELL_COUNT))) {
-            return;
-        }
-
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-            return;
-        }
-        artPanels.buildEnvButtonInto(primary);
-        if (!panelArtStaging.submitAndWait((buf, btn) ->
-                nativeUploadPicker(nativeCtx, null, buf, ENV_CELL_COUNT))) {
-            return;
-        }
-
-        if (handHint) {
-            if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-                return;
-            }
-            artPanels.buildHandHintInto(primary);
-            if (!panelArtStaging.submitAndWait((buf, btn) -> nativeUploadHandHint(nativeCtx, buf))) {
-                return;
-            }
-        }
-
-        if (stopping) {
             return;
         }
         // Curvature needs a layer type the runtime may not offer, and a slider
@@ -2314,118 +2515,98 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         // Same for the 3D rows with stereo turned off in settings. Their ticks
         // mark the running model's own pair.
         boolean stereoOk = artConfig != null && artConfig.vrDepthMode != DEPTH_MODE_OFF;
+        buildPanelArt(artPanels, artConfig, handHint, curveOk, stereoOk,
+                panelArtStaging, nativePanelArtSink());
+    }
+
+    void buildPanelArt(XrPanels artPanels, PreferenceConfiguration artConfig,
+                       boolean handHint, boolean curveOk, boolean stereoOk,
+                       PanelArtStaging staging, PanelArtSink sink) {
+        if (artPanels == null || staging == null || sink == null
+                || stopping || staging.isCancelled()) {
+            return;
+        }
+        if (!stageSheet(staging, artPanels::buildPickerGridInto,
+                (buf, btn) -> sink.uploadPickerGrid(buf, ENV_CELL_COUNT))) {
+            return;
+        }
+        if (!stageSheet(staging, artPanels::buildEnvButtonInto,
+                (buf, btn) -> sink.uploadEnvButton(buf, ENV_CELL_COUNT))) {
+            return;
+        }
+        if (handHint) {
+            if (!stageSheet(staging, artPanels::buildHandHintInto,
+                    (buf, btn) -> sink.uploadHandHint(buf))) {
+                return;
+            }
+        }
+
         MidasDepthSource.Spec spec = MidasDepthSource.specFor(
                 artConfig != null ? artConfig.vrDepthModel : null);
 
         for (int art = 0; art < COG_ART_COUNT; art++) {
-            if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-                return;
-            }
-            artPanels.buildCogSheetInto(art, curveOk, stereoOk, spec.defaultSeparation,
-                    spec.defaultConvergence, primary);
             final int artIndex = art;
-            if (!panelArtStaging.submitAndWait((buf, btn) ->
-                    nativeUploadCogSheet(nativeCtx, artIndex, buf))) {
+            if (!stageSheet(staging,
+                    primary -> artPanels.buildCogSheetInto(artIndex, curveOk, stereoOk,
+                            spec.defaultSeparation, spec.defaultConvergence, primary),
+                    (buf, btn) -> sink.uploadCogSheet(artIndex, buf))) {
                 return;
             }
         }
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-            return;
-        }
-        artPanels.buildCogButtonInto(primary);
-        if (!panelArtStaging.submitAndWait((buf, btn) -> nativeUploadCogButton(nativeCtx, buf))) {
+        if (!stageSheet(staging, artPanels::buildCogButtonInto,
+                (buf, btn) -> sink.uploadCogButton(buf))) {
             return;
         }
 
         // The 3D switch on the bar is left out altogether without stereo:
         // there is nothing for it to switch, and the 3D tab already says why
         if (stereoOk) {
-            ByteBuffer secondary = panelArtStaging.acquireSecondaryButtonBuffer();
-            if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null
-                    || secondary == null) {
-                return;
-            }
-            artPanels.buildStereoButtonsInto(primary, secondary);
-            if (!panelArtStaging.submitAndWait((off, on) ->
-                    nativeUploadStereoButton(nativeCtx, off, on))) {
+            if (!stageButtonPair(staging, artPanels::buildStereoButtonsInto,
+                    sink::uploadStereoButtons)) {
                 return;
             }
         }
 
-        ByteBuffer secondary = panelArtStaging.acquireSecondaryButtonBuffer();
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null
-                || secondary == null) {
+        if (!stageButtonPair(staging, artPanels::buildRayButtonsInto,
+                sink::uploadRayButtons)) {
             return;
         }
-        artPanels.buildRayButtonsInto(primary, secondary);
-        if (!panelArtStaging.submitAndWait((off, on) ->
-                nativeUploadRayButton(nativeCtx, off, on))) {
+        if (!stageButtonPair(staging, artPanels::buildAimButtonsInto,
+                sink::uploadAimButtons)) {
             return;
         }
-
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null
-                || (secondary = panelArtStaging.acquireSecondaryButtonBuffer()) == null) {
-            return;
-        }
-        artPanels.buildAimButtonsInto(primary, secondary);
-        if (!panelArtStaging.submitAndWait((off, on) ->
-                nativeUploadAimButton(nativeCtx, off, on))) {
-            return;
-        }
-
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null
-                || (secondary = panelArtStaging.acquireSecondaryButtonBuffer()) == null) {
-            return;
-        }
-        artPanels.buildPadButtonsInto(primary, secondary);
-        if (!panelArtStaging.submitAndWait((off, on) ->
-                nativeUploadPadButton(nativeCtx, off, on))) {
+        if (!stageButtonPair(staging, artPanels::buildPadButtonsInto,
+                sink::uploadPadButtons)) {
             return;
         }
 
         // Keyboard sheets one at a time, followed by the button + key layout
         for (int state = 0; state < KB_STATE_COUNT; state++) {
-            if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-                return;
-            }
-            artPanels.buildKeyboardSheetInto(state, 0, primary);
             final int kbState = state;
-            if (!panelArtStaging.submitAndWait((buf, btn) ->
-                    nativeUploadKeyboardSheet(nativeCtx, kbState, buf))) {
+            if (!stageSheet(staging,
+                    primary -> artPanels.buildKeyboardSheetInto(kbState, 0, primary),
+                    (buf, btn) -> sink.uploadKeyboardSheet(kbState, buf))) {
                 return;
             }
         }
         final float[] keyRects = artPanels.buildKeyboardKeyRects();
         final int[][] keyCodes = artPanels.buildKeyboardCodes();
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-            return;
-        }
-        artPanels.buildKeyboardButtonInto(primary);
-        if (!panelArtStaging.submitAndWait((buf, btn) -> {
-            nativeUploadKeyboardMeta(nativeCtx, buf, keyRects, keyCodes);
-            kbArtUp = true;
-        })) {
+        if (!stageSheet(staging, artPanels::buildKeyboardButtonInto,
+                (buf, btn) -> sink.uploadKeyboardMeta(buf, keyRects, keyCodes))) {
             return;
         }
 
         // Exit prompt sheets one at a time, then exit button + panelArtArrived completion flag
         for (int zone = 0; zone < EXIT_ART_COUNT; zone++) {
-            if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-                return;
-            }
-            artPanels.buildExitPromptInto(zone, primary);
             final int exitZone = zone;
-            if (!panelArtStaging.submitAndWait((buf, btn) ->
-                    nativeUploadExitSheet(nativeCtx, exitZone, buf))) {
+            if (!stageSheet(staging,
+                    primary -> artPanels.buildExitPromptInto(exitZone, primary),
+                    (buf, btn) -> sink.uploadExitSheet(exitZone, buf))) {
                 return;
             }
         }
-        if (stopping || (primary = panelArtStaging.acquirePrimaryBuffer()) == null) {
-            return;
-        }
-        artPanels.buildExitButtonInto(primary);
-        panelArtStaging.submitAndWait((buf, btn) ->
-                nativeUploadExitButton(nativeCtx, buf, true));
+        stageSheet(staging, artPanels::buildExitButtonInto,
+                (buf, btn) -> sink.uploadExitButton(buf, true));
     }
 
     // A cell is worth switching to if it is one of the grid's real ones. Past
