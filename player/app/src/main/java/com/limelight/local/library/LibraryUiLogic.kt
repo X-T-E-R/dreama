@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -714,6 +713,9 @@ object LibraryFormatting {
 data class LiveMergeResult<T>(
     val inPlaceUpdated: List<T>,
     val withHeadPrepended: List<T>,
+    val removedKeys: Set<String> = emptySet(),
+    val newHeadItems: List<T> = emptyList(),
+    val slotReplacements: Map<String, T> = emptyMap(),
     val hasStructuralChange: Boolean,
 )
 
@@ -725,6 +727,7 @@ object LibraryGridWindowMerger {
     const val VISIBLE_BUFFER = 12
     const val LIVE_REFRESH_THROTTLE_MS = 1_000L
     const val RAY_LEAVE_COMMIT_DELAY_MS = 300L
+    const val MAX_DUPLICATE_SKIP_PAGES = 5
 
     fun computeRefreshWindows(
         firstVisibleIndex: Int,
@@ -750,18 +753,23 @@ object LibraryGridWindowMerger {
         headRows: List<T>,
         visibleRows: List<T>,
         keyOf: (T) -> String,
+        windowSlices: List<Pair<IntRange, List<T>>> = emptyList(),
     ): LiveMergeResult<T> {
         if (current.isEmpty()) {
             val initial = (headRows + visibleRows).distinctBy(keyOf)
             return LiveMergeResult(
                 inPlaceUpdated = initial,
                 withHeadPrepended = initial,
+                newHeadItems = initial,
                 hasStructuralChange = initial.isNotEmpty(),
             )
         }
         val updatesByKey = HashMap<String, T>(headRows.size + visibleRows.size)
         for (row in visibleRows) updatesByKey[keyOf(row)] = row
         for (row in headRows) updatesByKey[keyOf(row)] = row
+        for ((_, slice) in windowSlices) {
+            for (row in slice) updatesByKey.putIfAbsent(keyOf(row), row)
+        }
 
         val existingKeys = HashSet<String>(current.size * 2)
         val inPlace = ArrayList<T>(current.size)
@@ -771,19 +779,81 @@ object LibraryGridWindowMerger {
             inPlace.add(updatesByKey[k] ?: item)
         }
 
-        val prepended = ArrayList<T>()
+        val newFromHead = ArrayList<T>()
         val seenNew = HashSet<String>()
         for (row in headRows) {
             val k = keyOf(row)
             if (k !in existingKeys && seenNew.add(k)) {
-                prepended.add(row)
+                newFromHead.add(row)
             }
         }
-        val combined = if (prepended.isEmpty()) inPlace else prepended + inPlace
+        val newFromVisible = ArrayList<T>()
+        for (row in visibleRows) {
+            val k = keyOf(row)
+            if (k !in existingKeys && seenNew.add(k)) {
+                newFromVisible.add(row)
+            }
+        }
+
+        // Detect keys that genuinely disappeared / migrated (e.g. `file:...` -> `tmdb:movie:N`) inside
+        // queried windows, leaving a shift margin so existing rows pushed past a window boundary are kept.
+        val removedKeys = LinkedHashSet<String>()
+        val slotReplacements = LinkedHashMap<String, T>()
+        val claimedReplacementKeys = HashSet<String>()
+        for ((win, slice) in windowSlices) {
+            val winCapacity = win.last - win.first + 1
+            val sliceReachedEnd = slice.size < winCapacity
+            val newInSlice = slice.count { keyOf(it) !in existingKeys }
+            val shiftMargin = maxOf(newFromHead.size, newInSlice)
+            val endIdx = minOf(win.last, current.lastIndex)
+            for (idx in win.first..endIdx) {
+                val oldKey = keyOf(current[idx])
+                if (oldKey !in updatesByKey && (sliceReachedEnd || idx + shiftMargin <= win.last)) {
+                    removedKeys.add(oldKey)
+                    val rel = idx - win.first
+                    if (rel in slice.indices) {
+                        val candidate = slice[rel]
+                        val ck = keyOf(candidate)
+                        if (ck !in existingKeys && claimedReplacementKeys.add(ck)) {
+                            slotReplacements[oldKey] = candidate
+                        }
+                    }
+                }
+            }
+        }
+
+        val placedKeys = HashSet<String>(inPlace.size * 2)
+        val body = ArrayList<T>(inPlace.size)
+        for (item in inPlace) {
+            val k = keyOf(item)
+            val repl = slotReplacements[k]
+            if (repl != null) {
+                val rk = keyOf(repl)
+                if (placedKeys.add(rk)) body.add(repl)
+            } else if (k !in removedKeys) {
+                if (placedKeys.add(k)) body.add(item)
+            }
+        }
+
+        val prepended = ArrayList<T>()
+        for (row in newFromHead) {
+            if (placedKeys.add(keyOf(row))) prepended.add(row)
+        }
+        if (removedKeys.isNotEmpty() || newFromHead.isEmpty()) {
+            for (row in newFromVisible) {
+                if (placedKeys.add(keyOf(row))) prepended.add(row)
+            }
+        }
+
+        val combined = if (prepended.isEmpty()) body else prepended + body
+        val hasStructuralChange = prepended.isNotEmpty() || removedKeys.isNotEmpty() || slotReplacements.isNotEmpty()
         return LiveMergeResult(
             inPlaceUpdated = inPlace,
             withHeadPrepended = combined,
-            hasStructuralChange = prepended.isNotEmpty(),
+            removedKeys = removedKeys,
+            newHeadItems = prepended,
+            slotReplacements = slotReplacements,
+            hasStructuralChange = hasStructuralChange,
         )
     }
 }
@@ -792,10 +862,11 @@ object LibraryGridWindowMerger {
  * Ray-hover and scroll-position stability controller for merged library grids (`ux-spec.md` §3.11.4):
  * - While the controller ray hovers over the grid OR the user has scrolled away from the top
  *   (`isAtTop == false`), in-place poster/title refreshes apply immediately at the same index,
- *   while new head items are buffered so cards never shift or jump under the user's eyes.
+ *   while structural changes (new head items, removed/migrated keys) are buffered so cards never
+ *   shift or vanish under the user's pointer.
  * - Once the ray leaves (after [LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS]) AND the user
- *   is back at the top (`isAtTop == true`), calling [flushPending] prepends buffered new items at
- *   index 0 in a single atomic batch.
+ *   is back at the top (`isAtTop == true`), calling [flushPending] commits all buffered structural
+ *   updates atomically.
  */
 class RayBufferedGridController<T>(
     private val keyOf: (T) -> String,
@@ -803,6 +874,8 @@ class RayBufferedGridController<T>(
     var displayed: List<T> = emptyList()
         private set
     private var bufferedHeadItems: List<T> = emptyList()
+    private val pendingRemovedKeys = LinkedHashSet<String>()
+    private val pendingSlotReplacements = LinkedHashMap<String, T>()
     var isHovered: Boolean = false
         private set
     var isAtTop: Boolean = true
@@ -816,6 +889,8 @@ class RayBufferedGridController<T>(
     fun reset(items: List<T>): List<T> {
         displayed = items.distinctBy(keyOf)
         bufferedHeadItems = emptyList()
+        pendingRemovedKeys.clear()
+        pendingSlotReplacements.clear()
         return displayed
     }
 
@@ -836,55 +911,91 @@ class RayBufferedGridController<T>(
         isAtTop = atTop
     }
 
-    fun applyLiveRefresh(headRows: List<T>, visibleRows: List<T>): List<T> {
+    fun applyLiveRefresh(
+        headRows: List<T>,
+        visibleRows: List<T>,
+        windowSlices: List<Pair<IntRange, List<T>>> = emptyList(),
+    ): List<T> {
         val merged = LibraryGridWindowMerger.mergeLiveRefresh(
             current = displayed,
             headRows = headRows,
             visibleRows = visibleRows,
             keyOf = keyOf,
+            windowSlices = windowSlices,
         )
         if (!canCommitHeadPrepends() && displayed.isNotEmpty()) {
             displayed = merged.inPlaceUpdated
             if (merged.hasStructuralChange) {
+                val presentNow = HashSet<String>(headRows.size + visibleRows.size)
+                for (r in headRows) presentNow.add(keyOf(r))
+                for (r in visibleRows) presentNow.add(keyOf(r))
+                pendingRemovedKeys.removeAll(presentNow)
+                pendingRemovedKeys.addAll(merged.removedKeys)
+                for ((oldKey, repl) in merged.slotReplacements) {
+                    pendingSlotReplacements[oldKey] = repl
+                }
                 val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
+                val replacementKeys = pendingSlotReplacements.values.mapTo(HashSet(), keyOf)
                 val nextBuffered = ArrayList<T>()
                 val seen = HashSet<String>()
-                for (r in headRows) {
+                for (r in merged.newHeadItems) {
                     val k = keyOf(r)
-                    if (k !in existingKeys && seen.add(k)) nextBuffered.add(r)
+                    if (k !in existingKeys && k !in replacementKeys && seen.add(k)) nextBuffered.add(r)
                 }
                 for (r in bufferedHeadItems) {
                     val k = keyOf(r)
-                    if (k !in existingKeys && seen.add(k)) nextBuffered.add(r)
+                    if (k !in existingKeys && k !in replacementKeys && k !in pendingRemovedKeys && seen.add(k)) {
+                        nextBuffered.add(r)
+                    }
                 }
                 bufferedHeadItems = nextBuffered
             }
         } else {
             val existingKeys = merged.withHeadPrepended.mapTo(HashSet(merged.withHeadPrepended.size * 2), keyOf)
-            val carryBuffered = bufferedHeadItems.filter { keyOf(it) !in existingKeys }
+            val carryBuffered = bufferedHeadItems.filter {
+                val k = keyOf(it)
+                k !in existingKeys && k !in merged.removedKeys
+            }
             displayed = if (carryBuffered.isEmpty()) {
                 merged.withHeadPrepended
             } else {
-                // Keep newly fetched head rows first, then any still-unseen buffered rows, then in-place items
-                val headSet = merged.inPlaceUpdated.mapTo(HashSet(merged.inPlaceUpdated.size * 2), keyOf)
-                val freshHead = merged.withHeadPrepended.filter { keyOf(it) !in headSet }
-                freshHead + carryBuffered + merged.inPlaceUpdated
+                val bodyKeys = merged.inPlaceUpdated.mapTo(HashSet(merged.inPlaceUpdated.size * 2), keyOf)
+                val freshHead = merged.withHeadPrepended.filter { keyOf(it) !in bodyKeys }
+                val body = merged.withHeadPrepended.filter { keyOf(it) in bodyKeys }
+                freshHead + carryBuffered + body
             }
             bufferedHeadItems = emptyList()
+            pendingRemovedKeys.clear()
+            pendingSlotReplacements.clear()
         }
         return displayed
     }
 
-    fun hasPendingBuffer(): Boolean = bufferedHeadItems.isNotEmpty()
+    fun hasPendingBuffer(): Boolean =
+        bufferedHeadItems.isNotEmpty() || pendingRemovedKeys.isNotEmpty() || pendingSlotReplacements.isNotEmpty()
 
     fun flushPending(): List<T> {
-        if (bufferedHeadItems.isEmpty() || !canCommitHeadPrepends()) return displayed
-        val existingKeys = displayed.mapTo(HashSet(displayed.size * 2), keyOf)
-        val toPrepend = bufferedHeadItems.filter { keyOf(it) !in existingKeys }
-        bufferedHeadItems = emptyList()
-        if (toPrepend.isNotEmpty()) {
-            displayed = toPrepend + displayed
+        if (!hasPendingBuffer() || !canCommitHeadPrepends()) return displayed
+        val placedKeys = HashSet<String>(displayed.size * 2)
+        val body = ArrayList<T>(displayed.size)
+        for (item in displayed) {
+            val k = keyOf(item)
+            val repl = pendingSlotReplacements[k]
+            if (repl != null) {
+                val rk = keyOf(repl)
+                if (placedKeys.add(rk)) body.add(repl)
+            } else if (k !in pendingRemovedKeys) {
+                if (placedKeys.add(k)) body.add(item)
+            }
         }
+        val toPrepend = ArrayList<T>()
+        for (r in bufferedHeadItems) {
+            if (placedKeys.add(keyOf(r))) toPrepend.add(r)
+        }
+        bufferedHeadItems = emptyList()
+        pendingRemovedKeys.clear()
+        pendingSlotReplacements.clear()
+        displayed = if (toPrepend.isEmpty()) body else toPrepend + body
         return displayed
     }
 }
@@ -904,11 +1015,13 @@ data class PaginatedFeedSnapshot<T>(
  * State machine backing `PaginatedTitlesTab` and `PaginatedOtherVideosTab`:
  * - Initial page load runs to completion and is NEVER cancelled by incoming Room count emissions
  *   (preventing stuck skeletons); failures transition `loadedOnce = true` with retryable `loadError`.
- * - Tracks live `latestTotalCount` from `countFlow.distinctUntilChanged()` so `hasMore` NEVER reads
- *   a stale frame-0 `totalCount = 0`.
+ * - Marks a throttled refresh dirty on EVERY Room invalidation (including same-count key migrations
+ *   like `file:...` -> `tmdb:movie:N` and poster/title updates), while deduplicating count changes
+ *   strictly for `hasMore` recalculation.
  * - Throttles live scan writes with a true leading+trailing interval (`>= throttleMs`) coalescing
  *   bursts via a `CONFLATED` channel (never debounce-starved during continuous writes).
- * - Reloads ONLY bounded windows (`<= 120` rows) and coordinates hover / scroll-top head buffering.
+ * - Reloads ONLY bounded windows (`<= 120` rows), coordinates hover / scroll-top structural buffering,
+ *   and advances past duplicate-only pages on non-recent sorts with a hard cap to avoid spin loops.
  */
 class LibraryPaginatedFeed<T>(
     private val pageSize: Int,
@@ -918,6 +1031,7 @@ class LibraryPaginatedFeed<T>(
     private val firstVisibleIndexProvider: () -> Int = { 0 },
     private val throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val maxDuplicateSkipPages: Int = LibraryGridWindowMerger.MAX_DUPLICATE_SKIP_PAGES,
 ) {
     private val controller = RayBufferedGridController(keyOf)
     private val loadMutex = Mutex()
@@ -925,6 +1039,7 @@ class LibraryPaginatedFeed<T>(
     val state: StateFlow<PaginatedFeedSnapshot<T>> = _state.asStateFlow()
 
     private var lastRefreshAtMs: Long = Long.MIN_VALUE / 4
+    private var nextQueryOffset: Int = 0
 
     /**
      * Runs the initial page load and the throttled live-refresh loop for the lifetime of the
@@ -935,15 +1050,17 @@ class LibraryPaginatedFeed<T>(
 
         val countObserver = launch {
             var seenFirst = false
-            countFlow.distinctUntilChanged().collect { newCount ->
+            countFlow.collect { newCount ->
                 val prevCount = _state.value.latestTotalCount
-                _state.update { s ->
-                    val more = if (!s.loadedOnce) {
-                        s.hasMore
-                    } else {
-                        (s.items.size + controller.bufferedCount) < newCount
+                if (prevCount != newCount) {
+                    _state.update { s ->
+                        val more = if (!s.loadedOnce) {
+                            s.hasMore
+                        } else {
+                            (s.items.size + controller.bufferedCount) < newCount
+                        }
+                        s.copy(latestTotalCount = newCount, hasMore = more)
                     }
-                    s.copy(latestTotalCount = newCount, hasMore = more)
                 }
                 if (!seenFirst) {
                     seenFirst = true
@@ -953,7 +1070,9 @@ class LibraryPaginatedFeed<T>(
                     ) {
                         dirtyChannel.trySend(Unit)
                     }
-                } else if (prevCount != newCount) {
+                } else {
+                    // Every subsequent Room invalidation triggers a throttled refresh, even when totalCount
+                    // is unchanged (e.g. TMDB backfill migrated `file:...` -> `tmdb:movie:N` or updated art).
                     dirtyChannel.trySend(Unit)
                 }
             }
@@ -974,7 +1093,7 @@ class LibraryPaginatedFeed<T>(
                 if (elapsed < throttleMs) {
                     delay(throttleMs - elapsed)
                 }
-                // Coalesce any count bursts that arrived during the throttle sleep into this refresh
+                // Coalesce any invalidations that arrived during the throttle sleep into this refresh
                 dirtyChannel.tryReceive()
                 performBoundedLiveRefresh()
             }
@@ -990,6 +1109,7 @@ class LibraryPaginatedFeed<T>(
             try {
                 val page = loadPage(pageSize, 0)
                 val displayed = controller.reset(page)
+                nextQueryOffset = page.size
                 lastRefreshAtMs = clockMs()
                 _state.update { s ->
                     val total = s.latestTotalCount
@@ -1024,15 +1144,18 @@ class LibraryPaginatedFeed<T>(
             try {
                 var headRows: List<T> = emptyList()
                 val visibleRows = ArrayList<T>()
+                val windowSlices = ArrayList<Pair<IntRange, List<T>>>(windows.size)
                 for (win in windows) {
                     val slice = loadPage(win.last - win.first + 1, win.first)
+                    windowSlices += win to slice
                     if (win.first == 0 && includeHeadOnRefresh) {
                         headRows = slice
                     } else {
                         visibleRows += slice
                     }
                 }
-                val displayed = controller.applyLiveRefresh(headRows, visibleRows)
+                val displayed = controller.applyLiveRefresh(headRows, visibleRows, windowSlices)
+                nextQueryOffset = maxOf(nextQueryOffset, displayed.size + controller.bufferedCount)
                 lastRefreshAtMs = clockMs()
                 _state.update { s ->
                     val total = s.latestTotalCount
@@ -1066,32 +1189,54 @@ class LibraryPaginatedFeed<T>(
             if (!s.hasMore || s.loadingMore || s.loadMoreError != null || s.items.isEmpty()) return
             val effectiveLoaded = s.items.size + controller.bufferedCount
             val total = s.latestTotalCount
-            if (total != null && effectiveLoaded >= total) {
+            if (total != null && effectiveLoaded >= total && nextQueryOffset >= total) {
                 _state.update { it.copy(hasMore = false) }
                 return
             }
             _state.update { it.copy(loadingMore = true) }
             try {
-                val next = loadPage(pageSize, effectiveLoaded)
-                if (next.isEmpty()) {
-                    _state.update { it.copy(loadingMore = false, loadMoreError = null, hasMore = false) }
-                } else {
-                    val updated = controller.appendPage(next)
-                    _state.update { cur ->
-                        val latestTotal = cur.latestTotalCount
-                        val loadedNow = updated.size + controller.bufferedCount
-                        val more = if (latestTotal != null) {
-                            loadedNow < latestTotal
-                        } else {
-                            next.size >= pageSize
-                        }
-                        cur.copy(
-                            items = updated,
-                            loadingMore = false,
-                            loadMoreError = null,
-                            hasMore = more,
-                        )
+                var offset = maxOf(nextQueryOffset, effectiveLoaded)
+                var attempts = 0
+                var addedNew = false
+                var reachedEnd = false
+                var updated = controller.displayed
+                val maxAttempts = maxDuplicateSkipPages.coerceAtLeast(1)
+                while (attempts < maxAttempts) {
+                    attempts++
+                    val next = loadPage(pageSize, offset)
+                    offset += next.size
+                    if (next.isEmpty()) {
+                        reachedEnd = true
+                        break
                     }
+                    val beforeSize = controller.displayed.size
+                    updated = controller.appendPage(next)
+                    if (updated.size > beforeSize) {
+                        addedNew = true
+                        if (next.size < pageSize) reachedEnd = true
+                        break
+                    }
+                    if (next.size < pageSize) {
+                        reachedEnd = true
+                        break
+                    }
+                }
+                nextQueryOffset = offset
+                _state.update { cur ->
+                    val latestTotal = cur.latestTotalCount
+                    val loadedNow = updated.size + controller.bufferedCount
+                    val more = when {
+                        reachedEnd -> false
+                        !addedNew -> false // Hit maxDuplicateSkipPages without finding unseen rows: stop spinning
+                        latestTotal != null -> loadedNow < latestTotal && nextQueryOffset < latestTotal
+                        else -> true
+                    }
+                    cur.copy(
+                        items = updated,
+                        loadingMore = false,
+                        loadMoreError = null,
+                        hasMore = more,
+                    )
                 }
             } catch (ce: CancellationException) {
                 _state.update { it.copy(loadingMore = false) }
@@ -1119,6 +1264,7 @@ class LibraryPaginatedFeed<T>(
         loadMutex.withLock {
             if (!controller.hasPendingBuffer()) return
             val flushed = controller.flushPending()
+            nextQueryOffset = maxOf(nextQueryOffset, flushed.size + controller.bufferedCount)
             _state.update { s ->
                 val total = s.latestTotalCount
                 val more = if (total != null) {

@@ -12,6 +12,7 @@ import com.limelight.local.media.WebDavSource
 import com.limelight.local.wall.resolveLibraryPlaybackInfo
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -962,6 +963,209 @@ class LibraryUiLogicTest {
         assertTrue("Timed footer must display single 2%: $withTime", withTime.contains("2%"))
         assertTrue("Timed footer must format timestamp: $withTime", withTime.contains("1:04:12"))
         assertFalse("Timed footer must not display literal 2%%: $withTime", withTime.contains("%%"))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paginatedFeed_sameCountKeyMigrationAndPosterUpdate_replacesOldCardAndDefersWhileHovered() = runTest {
+        val backing = mutableListOf(
+            LibraryTitleCardRow("file:webdav:/M/Dune.mkv", TitleKind.MOVIE.name, "Dune", 2021, null, null, null, 300L),
+            LibraryTitleCardRow("tmdb:movie:2", TitleKind.MOVIE.name, "Film 2", 2022, 8.0f, 100, null, 200L),
+            LibraryTitleCardRow("tmdb:movie:3", TitleKind.MOVIE.name, "Film 3", 2023, 7.5f, 100, null, 100L),
+        )
+        val countFlow = MutableSharedFlow<Int>(replay = 1)
+        countFlow.tryEmit(3)
+
+        val feed = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                val end = minOf(backing.size, offset + limit)
+                if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+
+        val job = launch { feed.run(countFlow) }
+        runCurrent()
+        assertEquals(listOf("file:webdav:/M/Dune.mkv", "tmdb:movie:2", "tmdb:movie:3"), feed.state.value.items.map { it.titleKey })
+
+        // 1. While hovering (§3.11.4): TMDB backfill migrates `file:...` -> `tmdb:movie:438631` + poster,
+        //    totalCount stays 3 -> Room re-emits 3 -> structural replacement MUST defer while hovered!
+        feed.updateHoverAndScroll(hovered = true, atTop = true)
+        backing[0] = LibraryTitleCardRow("tmdb:movie:438631", TitleKind.MOVIE.name, "沙丘", 2021, 8.1f, 12_000, "/dune.jpg", 300L)
+        countFlow.emit(3)
+        advanceTimeBy(1_050L)
+        runCurrent()
+
+        assertTrue("Hovered grid must defer key replacement until ray leaves", feed.hasPendingBuffer())
+        assertEquals(
+            "Old card must stay stationary under hovering ray",
+            listOf("file:webdav:/M/Dune.mkv", "tmdb:movie:2", "tmdb:movie:3"),
+            feed.state.value.items.map { it.titleKey },
+        )
+
+        // Ray leaves -> flushPending commits key replacement atomically: new card in, old card gone!
+        feed.updateHoverAndScroll(hovered = false, atTop = true)
+        feed.flushPendingIfEligible()
+        assertFalse(feed.hasPendingBuffer())
+        assertEquals(listOf("tmdb:movie:438631", "tmdb:movie:2", "tmdb:movie:3"), feed.state.value.items.map { it.titleKey })
+        assertEquals("/dune.jpg", feed.state.value.items[0].posterUrl)
+        assertEquals("沙丘", feed.state.value.items[0].title)
+
+        // 2. When NOT hovering: same-count key migration + poster update on another card applies after throttle
+        backing[1] = LibraryTitleCardRow("tmdb:movie:999", TitleKind.MOVIE.name, "新识别片", 2022, 8.4f, 500, "/999.jpg", 200L)
+        backing[2] = backing[2].copy(posterUrl = "/updated-3.jpg")
+        countFlow.emit(3)
+        advanceTimeBy(1_050L)
+        runCurrent()
+
+        assertEquals(listOf("tmdb:movie:438631", "tmdb:movie:999", "tmdb:movie:3"), feed.state.value.items.map { it.titleKey })
+        assertEquals("/999.jpg", feed.state.value.items[1].posterUrl)
+        assertEquals("/updated-3.jpg", feed.state.value.items[2].posterUrl)
+        assertFalse("Old migrated key must be gone", feed.state.value.items.any { it.titleKey == "tmdb:movie:2" })
+
+        job.cancel()
+    }
+
+    @Test
+    fun paginatedFeed_realRoomSameCountKeyMigration_replacesStaleCardAfterThrottle() = runBlocking {
+        val oldKey = "file:webdav:/Movies/Dune.mkv"
+        val newKey = "tmdb:movie:438631"
+        db.titles().upsertAll(
+            listOf(
+                TitleEntity(titleKey = oldKey, kind = TitleKind.MOVIE.name, title = "Dune", year = 2021, language = "zh-CN", provider = "filename", fetchedAt = 100L, addedAt = 100L, lastAddedAt = 200L),
+                TitleEntity(titleKey = "tmdb:movie:2", kind = TitleKind.MOVIE.name, title = "Film 2", year = 2022, language = "zh-CN", provider = "tmdb", fetchedAt = 100L, addedAt = 100L, lastAddedAt = 100L),
+            ),
+        )
+        db.libraryFiles().upsertAll(
+            listOf(
+                sampleMovieFile(WebDavSource.ID, "/Movies/Dune.mkv", titleKey = oldKey),
+                sampleMovieFile(WebDavSource.ID, "/Movies/Film2.mkv", titleKey = "tmdb:movie:2"),
+            ),
+        )
+
+        val feed = LibraryPaginatedFeed(
+            pageSize = 120,
+            includeHeadOnRefresh = true,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                db.titles().queryActiveTitlePageByRecent(TitleKind.MOVIE.name, null, limit, offset)
+            },
+            throttleMs = 50L,
+        )
+
+        val job = launch { feed.run(db.titles().observeActiveTitleCount(TitleKind.MOVIE.name, null)) }
+        try {
+            // Wait for initial Room load
+            var waited = 0
+            while (!feed.state.value.loadedOnce && waited < 40) {
+                delay(25L)
+                waited++
+            }
+            assertEquals(listOf(oldKey, "tmdb:movie:2"), feed.state.value.items.map { it.titleKey })
+
+            // Simulate TMDB backfill migrating `file:...` -> `tmdb:movie:438631` (total count stays 2 -> 2!)
+            db.titles().upsert(
+                TitleEntity(titleKey = newKey, kind = TitleKind.MOVIE.name, title = "沙丘", year = 2021, posterUrl = "/dune.jpg", language = "zh-CN", provider = "tmdb", fetchedAt = 300L, addedAt = 100L, lastAddedAt = 200L),
+            )
+            db.libraryFiles().upsert(sampleMovieFile(WebDavSource.ID, "/Movies/Dune.mkv", titleKey = newKey))
+            db.titles().deleteOrphanTitlesOlderThan(Long.MAX_VALUE)
+
+            // Wait for Room invalidation + throttle window -> wall must drop oldKey and show newKey with poster
+            waited = 0
+            while (feed.state.value.items.none { it.titleKey == newKey } && waited < 60) {
+                delay(25L)
+                waited++
+            }
+            val keys = feed.state.value.items.map { it.titleKey }
+            assertTrue("New TMDB card must replace old file card: $keys", newKey in keys)
+            assertFalse("Stale file:... card must disappear: $keys", oldKey in keys)
+            assertEquals("/dune.jpg", feed.state.value.items.first { it.titleKey == newKey }.posterUrl)
+        } finally {
+            job.cancel()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun paginatedFeed_nonRecentSortDuplicatePageShift_advancesOffsetAndCapsInfiniteDuplicates() = runTest {
+        // 1. NAME sort (includeHeadOnRefresh = false): concurrent insert shifts entire page 1 into duplicates
+        val backing = MutableList(200) { i ->
+            val idx = (i + 1).toString().padStart(3, '0')
+            LibraryTitleCardRow("tmdb:movie:B$idx", TitleKind.MOVIE.name, "B$idx", 2024, 8.0f, 100, null, 100L)
+        }
+        val countFlow = MutableStateFlow(200)
+        val queriedOffsets = mutableListOf<Int>()
+
+        val feed = LibraryPaginatedFeed(
+            pageSize = 50,
+            includeHeadOnRefresh = false,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                queriedOffsets += offset
+                val end = minOf(backing.size, offset + limit)
+                if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+        )
+
+        val job = launch { feed.run(countFlow) }
+        runCurrent()
+        assertEquals(50, feed.state.value.items.size)
+        assertEquals(listOf(0), queriedOffsets)
+
+        // Insert 50 items sorted BEFORE B001 -> offset 50..99 now returns B001..B050 (100% already loaded!)
+        val insertedAhead = (1..50).map { i ->
+            val idx = i.toString().padStart(3, '0')
+            LibraryTitleCardRow("tmdb:movie:A$idx", TitleKind.MOVIE.name, "A$idx", 2024, 8.0f, 100, null, 200L)
+        }
+        backing.addAll(0, insertedAhead)
+        countFlow.value = backing.size
+        runCurrent()
+
+        // loadMore() MUST detect duplicate page at offset 50, advance to offset 100, and append B051..B100!
+        feed.loadMore()
+        assertEquals(listOf(0, 50, 100), queriedOffsets)
+        assertEquals(100, feed.state.value.items.size)
+        assertTrue(feed.state.value.items.any { it.titleKey == "tmdb:movie:B051" })
+        assertTrue(feed.state.value.items.any { it.titleKey == "tmdb:movie:B100" })
+        assertTrue(feed.state.value.hasMore)
+        job.cancel()
+
+        // 2. Pathological endless duplicates: MUST stop at maxDuplicateSkipPages cap without infinite spinning
+        val alwaysDuplicatePage = (1..50).map { i ->
+            LibraryTitleCardRow("tmdb:movie:DUP$i", TitleKind.MOVIE.name, "Dup $i", 2024, 8.0f, 100, null, 100L)
+        }
+        val dupCalls = AtomicInteger(0)
+        val capCountFlow = MutableStateFlow(10_000)
+        val cappedFeed = LibraryPaginatedFeed(
+            pageSize = 50,
+            includeHeadOnRefresh = false,
+            keyOf = { it.titleKey },
+            loadPage = { _, _ ->
+                dupCalls.incrementAndGet()
+                alwaysDuplicatePage
+            },
+            throttleMs = 1_000L,
+            clockMs = { testScheduler.currentTime },
+            maxDuplicateSkipPages = 4,
+        )
+        val job2 = launch { cappedFeed.run(capCountFlow) }
+        runCurrent()
+        assertEquals(1, dupCalls.get())
+
+        cappedFeed.loadMore()
+        assertEquals("loadMore must stop after maxDuplicateSkipPages (4) duplicate pages", 1 + 4, dupCalls.get())
+        assertFalse("hasMore must flip false after hitting duplicate-skip cap to prevent spin", cappedFeed.state.value.hasMore)
+
+        // Calling loadMore() again is a no-op (zero spin)
+        cappedFeed.loadMore()
+        assertEquals(5, dupCalls.get())
+        job2.cancel()
     }
 
     private fun sampleMovieFile(

@@ -43,6 +43,7 @@ import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibrarySeriesResolver
 import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibraryTitleCardRow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import com.limelight.local.library.MatchSource
 import com.limelight.local.library.MatchState
@@ -752,6 +753,77 @@ class LibraryP4ComposeTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("片库电影 150").assertIsDisplayed()
+    }
+
+    @Test
+    fun paginatedTitlesTabCore_sameCountKeyMigration_replacesOldCardAndRespectsHover() {
+        val backing = mutableListOf(
+            LibraryTitleCardRow("file:local:1", TitleKind.MOVIE.name, "旧本地片", 2021, null, null, null, 200L),
+            LibraryTitleCardRow("tmdb:movie:2", TitleKind.MOVIE.name, "稳定影片", 2022, 8.0f, 100, null, 100L),
+        )
+        val countFlow = MutableSharedFlow<Int>(replay = 1)
+        countFlow.tryEmit(2)
+        val gridState = LazyGridState()
+        var nowMs = 0L
+        val outsideFocus = FocusRequester()
+
+        composeRule.setContent {
+            DesignCanvas {
+                Column(Modifier.fillMaxSize()) {
+                    WallButton(
+                        text = "顶部标签",
+                        onClick = {},
+                        modifier = Modifier.focusRequester(outsideFocus),
+                        small = true,
+                    )
+                    PaginatedTitlesTabCore(
+                        kind = TitleKind.MOVIE,
+                        sourceFilterId = null,
+                        sortOrder = LibrarySortOrder.RECENT_ADDED,
+                        scanning = false,
+                        tmdbClient = null,
+                        gridState = gridState,
+                        countFlow = countFlow,
+                        loadPage = { limit, offset ->
+                            val end = minOf(backing.size, offset + limit)
+                            if (offset >= backing.size) emptyList() else backing.subList(offset, end).toList()
+                        },
+                        onOpenTitle = {},
+                        onClearFilter = {},
+                        onAddSource = {},
+                        throttleMs = 50L,
+                        rayLeaveCommitDelayMs = 50L,
+                        clockMs = { nowMs },
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("旧本地片").assertIsDisplayed()
+
+        // 1. Focus (hover) the old card, then migrate its key at the SAME total count (2 -> 2)
+        composeRule.onNodeWithContentDescription("旧本地片").requestFocus()
+        composeRule.waitForIdle()
+
+        backing[0] = LibraryTitleCardRow("tmdb:movie:438631", TitleKind.MOVIE.name, "沙丘正式版", 2021, 8.1f, 999, "/dune.jpg", 200L)
+        nowMs = 200L
+        countFlow.tryEmit(2)
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+
+        // While hovered, the card under the ray MUST NOT vanish (§3.11.4)
+        composeRule.onNodeWithContentDescription("旧本地片").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("沙丘正式版").assertDoesNotExist()
+
+        // 2. Ray/focus leaves the grid (moves to top bar button) -> after 80ms hover hold + 50ms
+        //    ray-leave commit delay, old card disappears and the new TMDB card replaces it!
+        composeRule.runOnIdle { outsideFocus.requestFocus() }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithContentDescription("旧本地片").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("沙丘正式版").assertIsDisplayed()
     }
 
     @Test
