@@ -1265,23 +1265,30 @@ class PluginPackageManager(
         instanceId: String,
         displayName: String? = null,
         config: Map<String, JsonElement>,
-    ): PluginInstanceEntity = lockFor(instanceId).withLock {
-        val existing = store.getInstance(instanceId)
-            ?: throw PackageInstallException("找不到插件实例：$instanceId")
-        val pkg = store.getPackage(existing.pluginId)
-            ?: throw PackageInstallException("找不到对应插件：${existing.pluginId}")
-        val manifest = ManifestParser.parseAndValidate(pkg.manifestJson)
-        val mergedConfig = applyConfigDefaults(manifest, config)
-        val encryptedConfig = secretBox.encryptToBase64(JsonObject(mergedConfig).toString())
-        val updated = existing.copy(
-            displayName = displayName?.takeIf { it.isNotBlank() } ?: existing.displayName,
-            encryptedConfig = encryptedConfig,
-            updatedAt = clockMs(),
-        )
-        store.upsertInstance(updated)
-        // Restart runtime so new frozen ctx.config takes effect
-        activeSources.remove(instanceId)?.shutdown()
-        updated
+    ): PluginInstanceEntity {
+        val updated = lockFor(instanceId).withLock {
+            val existing = store.getInstance(instanceId)
+                ?: throw PackageInstallException("找不到插件实例：$instanceId")
+            val pkg = store.getPackage(existing.pluginId)
+                ?: throw PackageInstallException("找不到对应插件：${existing.pluginId}")
+            val manifest = ManifestParser.parseAndValidate(pkg.manifestJson)
+            val mergedConfig = applyConfigDefaults(manifest, config)
+            val encryptedConfig = secretBox.encryptToBase64(JsonObject(mergedConfig).toString())
+            val next = existing.copy(
+                displayName = displayName?.takeIf { it.isNotBlank() } ?: existing.displayName,
+                encryptedConfig = encryptedConfig,
+                updatedAt = clockMs(),
+            )
+            store.upsertInstance(next)
+            // Restart playback runtime so new frozen ctx.config takes effect
+            activeSources.remove(instanceId)?.shutdown()
+            next
+        }
+        // Invalidate isolated metadata runtime (if any) outside instance lock to preserve lock order
+        pluginLockFor(updated.pluginId).withLock {
+            activeMetadataSources.remove(updated.pluginId)?.shutdown()
+        }
+        return updated
     }
 
     suspend fun getInstanceConfig(instanceId: String): Map<String, JsonElement> {
@@ -1291,12 +1298,19 @@ class PluginPackageManager(
     }
 
     suspend fun deleteInstance(instanceId: String) {
-        lockFor(instanceId).withLock {
+        val deletedPluginId = lockFor(instanceId).withLock {
+            val pid = store.getInstance(instanceId)?.pluginId
             activeSources.remove(instanceId)?.shutdown()
             store.deleteInstance(instanceId)
             File(instancesDir, instanceId).deleteRecursively()
+            pid
         }
         instanceLocks.remove(instanceId)
+        if (deletedPluginId != null) {
+            pluginLockFor(deletedPluginId).withLock {
+                activeMetadataSources.remove(deletedPluginId)?.shutdown()
+            }
+        }
     }
 
     /**
@@ -1412,22 +1426,17 @@ class PluginPackageManager(
     }
 
     /**
-     * Opens a live [PluginMediaSource] for a `metadata`-capable plugin package.
-     * - If the user already configured an enabled playback instance of [pluginId], reuses that
-     *   instance via [openSource] so any user config/credentials apply.
-     * - Otherwise lazily instantiates an isolated package-level metadata runtime using default
-     *   config so pure metadata plugins work immediately without creating a playback source.
+     * Opens a dedicated, isolated [PluginMediaSource] for a `metadata`-capable plugin package.
+     *
+     * P7 R1 #9: ALWAYS instantiates a separate QuickJS runtime (`__meta__:<pluginId>`) rather
+     * than reusing an active playback instance's runtime so background metadata calls NEVER block
+     * or contend on a live playback instance's `evalMutex`. If the user has an enabled configured
+     * instance for [pluginId], its saved config is inherited for the isolated metadata runtime.
      */
     suspend fun openMetadataSource(
         pluginId: String,
         dnsResolver: ((String) -> List<java.net.InetAddress>)? = null,
     ): PluginMediaSource {
-        val existingInstId = store.listInstancesForPlugin(pluginId)
-            .firstOrNull { it.enabled }
-            ?.instanceId
-        if (existingInstId != null) {
-            return openSource(existingInstId, dnsResolver)
-        }
         activeMetadataSources[pluginId]?.takeIf { !it.isClosed }?.let { return it }
         return pluginLockFor(pluginId).withLock {
             activeMetadataSources[pluginId]?.takeIf { !it.isClosed }?.let { return@withLock it }
@@ -1447,7 +1456,17 @@ class PluginPackageManager(
             val mainJs = File(pkgDir, "main.js").readText(Charsets.UTF_8)
             val locale = PluginLocale.fromPackageDir(pkgDir, deviceInfo.locale)
             val localizedManifest = locale.localizeManifest(manifest)
-            val config = applyConfigDefaults(manifest, emptyMap())
+            val inheritedInstId = store.listInstancesForPlugin(pluginId)
+                .firstOrNull { it.enabled }
+                ?.instanceId
+            val config = if (inheritedInstId != null) {
+                runCatching { applyConfigDefaults(manifest, getInstanceConfig(inheritedInstId)) }
+                    .getOrElse { applyConfigDefaults(manifest, emptyMap()) }
+            } else {
+                applyConfigDefaults(manifest, emptyMap())
+            }
+            val passwordValues = manifest.passwordConfigKeys()
+                .mapNotNull { k -> (config[k] as? JsonPrimitive)?.content }
 
             val syntheticId = "$METADATA_SYNTHETIC_INSTANCE_PREFIX$pluginId"
             val instDir = File(instancesDir, "__meta__-$pluginId")
@@ -1458,6 +1477,7 @@ class PluginPackageManager(
                 instanceId = syntheticId,
                 knownSecretsProvider = {
                     val out = LinkedHashSet<String>()
+                    out += passwordValues
                     cookieJarRef?.allCookieValues()?.let { out += it }
                     out += storage.allSecretLikeValues()
                     out

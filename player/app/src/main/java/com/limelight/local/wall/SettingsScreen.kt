@@ -2495,6 +2495,17 @@ internal fun SettingsMetadataPluginsPane(
         }
     }
     BackHandler(enabled = activeMoving != null) { movingPluginId = null }
+    val activeRankById = remember(plugins) {
+        var rank = 0
+        buildMap(plugins.size) {
+            for (p in plugins) {
+                if (p.isActive) {
+                    rank += 1
+                    put(p.pluginId, rank)
+                }
+            }
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
@@ -2575,12 +2586,14 @@ internal fun SettingsMetadataPluginsPane(
                 }
             } else {
                 items(plugins, key = { "meta-plugin:${it.pluginId}" }) { entry ->
-                    val index = plugins.indexOfFirst { it.pluginId == entry.pluginId }
                     val isMoving = movingPluginId == entry.pluginId
                     val sub = when {
                         !entry.packageEnabled -> stringResource(R.string.settings_meta_plugins_row_pkg_disabled)
                         entry.needsPermissionReconfirm -> stringResource(R.string.settings_meta_plugins_row_need_confirm)
-                        entry.enabledInMetadata -> stringResource(R.string.settings_meta_plugins_row_on, index + 1)
+                        entry.enabledInMetadata -> {
+                            val activeRank = activeRankById[entry.pluginId] ?: 1
+                            stringResource(R.string.settings_meta_plugins_row_on, activeRank)
+                        }
                         else -> stringResource(R.string.settings_meta_plugins_row_off)
                     }
                     SettingsHomeRowItem(

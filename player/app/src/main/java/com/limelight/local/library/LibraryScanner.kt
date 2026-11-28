@@ -151,6 +151,11 @@ class LibraryScanner(
         get() = prefs.isSidecarEnabled()
         set(value) = prefs.setSidecarEnabled(value)
 
+    /** Invalidates persisted/in-memory metadata plugin miss/failure cache entries for [pluginId]. */
+    fun invalidateMetadataPluginCache(pluginId: String) {
+        metadataPluginProvider?.lookupCache?.invalidatePlugin(pluginId)
+    }
+
     /**
      * False when battery < 15% and not charging (spec: pause artwork prefetch while still
      * allowing directory listing and filename/NFO parsing).
@@ -184,9 +189,13 @@ class LibraryScanner(
         val minToBeat: Float,
     )
 
-    private inner class MetadataPluginSessionCache(private val gateTag: String) {
+    private inner class MetadataPluginSessionCache(
+        private val gateTag: String,
+        circuitBreakerThreshold: Int = MetadataPluginProvider.DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+    ) {
         private val cache = HashMap<MetaPluginSearchKey, MetadataPluginMatchResult?>()
         val seededSeasons = HashSet<Pair<String, Int>>()
+        val circuitBreaker = MetadataPluginScanCircuitBreaker(circuitBreakerThreshold)
         private val gate: suspend () -> Unit = { awaitActiveGate(gateTag) }
 
         suspend fun matchWork(
@@ -195,6 +204,8 @@ class LibraryScanner(
             kind: TitleKind,
             minMatchThreshold: Float,
             minConfidenceToBeat: Float = 0f,
+            fileFingerprint: String? = null,
+            bypassLookupCache: Boolean = false,
         ): MetadataPluginMatchResult? {
             val key = MetaPluginSearchKey(
                 normTitle = TitleNormalizer.normalizeForMatch(query.title),
@@ -211,6 +222,9 @@ class LibraryScanner(
                 minMatchThreshold = minMatchThreshold,
                 minConfidenceToBeat = minConfidenceToBeat,
                 beforeRequest = gate,
+                circuitBreaker = circuitBreaker,
+                fileFingerprint = fileFingerprint,
+                bypassLookupCache = bypassLookupCache,
             )
             cache[key] = result
             return result
@@ -599,7 +613,11 @@ class LibraryScanner(
 
         val gateTag = "pending:$sourceId"
         val session = TmdbSessionCache(gateTag)
-        val metaPluginSession = MetadataPluginSessionCache(gateTag)
+        val metaPluginSession = MetadataPluginSessionCache(
+            gateTag = gateTag,
+            circuitBreakerThreshold = metadataPluginProvider?.circuitBreakerThreshold
+                ?: MetadataPluginProvider.DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+        )
         var committedCount = 0
 
         for (chunk in pendingFiles.chunked(BATCH_SIZE)) {
@@ -711,12 +729,24 @@ class LibraryScanner(
         if (pluginProvider != null && existingTmdb == null &&
             (resolvedTmdbId == null || confidence < MatchScorer.THRESHOLD_CONFIDENT)
         ) {
+            val pendingFp = MetadataPluginProvider.fileFingerprint(
+                sourceId = row.sourceId,
+                itemId = row.itemId,
+                sizeBytes = row.sizeBytes,
+                modifiedAt = row.modifiedAt,
+                etag = row.etag,
+                kind = row.guessKind,
+                normalizedTitle = TitleNormalizer.normalizeForMatch(queryTitle),
+                year = queryYear,
+            )
             pluginMatch = metaPluginSession.matchWork(
                 provider = pluginProvider,
                 query = MatchQuery(queryTitle, queryAlt, queryYear),
                 kind = targetKind,
                 minMatchThreshold = minThreshold,
                 minConfidenceToBeat = if (resolvedTmdbId != null) confidence else 0f,
+                fileFingerprint = pendingFp,
+                bypassLookupCache = false,
             )
         }
 
@@ -1195,8 +1225,12 @@ class LibraryScanner(
             val tvShowNfoCache = HashMap<String, CachedNfo>()
             val pendingSeasonChildren = HashMap<String, Int>()
             val tmdbSession = TmdbSessionCache(sourceId)
-            val metaPluginSession = MetadataPluginSessionCache(sourceId)
-            val hasEnabledMetaPlugins = metadataPluginProvider?.hasActivePlugins() == true
+            val metaPluginSession = MetadataPluginSessionCache(
+                gateTag = sourceId,
+                circuitBreakerThreshold = metadataPluginProvider?.circuitBreakerThreshold
+                    ?: MetadataPluginProvider.DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+            )
+            val activeMetaProviderForScan = metadataPluginProvider?.takeIf { it.hasActivePlugins() }
             val useSidecars = prefs.isSidecarEnabled()
 
             fun releaseParentSeasonCacheIfDone(seasonFolder: DiscoveredFolder) {
@@ -1475,6 +1509,22 @@ class LibraryScanner(
 
                         val existing = existingById[video.itemId]
                         val kindUnchangedOrLocked = existing == null || existing.locked || existing.guessKind == parsed.kind.name
+                        val canAttemptPendingMetaPlugin = existing != null &&
+                            existing.matchState == MatchState.PENDING.name &&
+                            !existing.locked &&
+                            activeMetaProviderForScan != null &&
+                            activeMetaProviderForScan.hasUncachedActivePlugin(
+                                MetadataPluginProvider.fileFingerprint(
+                                    sourceId = sourceId,
+                                    itemId = video.itemId,
+                                    sizeBytes = video.sizeBytes,
+                                    modifiedAt = video.modifiedAt,
+                                    etag = video.etag,
+                                    kind = parsed.kind.name,
+                                    normalizedTitle = TitleNormalizer.normalizeForMatch(parsed.title),
+                                    year = parsed.year,
+                                ),
+                            )
                         val canAttemptPendingTmdb = existing != null &&
                             existing.matchState == MatchState.PENDING.name &&
                             !existing.locked &&
@@ -1487,7 +1537,7 @@ class LibraryScanner(
                                             st is TmdbStatus.Unreachable && clock() < st.nextRetryAtMs
                                         }
                                     ) ||
-                                    hasEnabledMetaPlugins
+                                    canAttemptPendingMetaPlugin
                                 )
                         if (!fullRescan &&
                             !sidecarsChanged &&
@@ -1933,6 +1983,7 @@ class LibraryScanner(
                 codec = effectiveCodec,
                 firstSeenAt = firstSeenAt,
                 now = now,
+                fullRescan = fullRescan,
                 useSidecars = useSidecars,
                 folderSidecarCache = folderSidecarCache,
                 tvShowNfoCache = tvShowNfoCache,
@@ -2050,11 +2101,23 @@ class LibraryScanner(
             // Fallback to metadata plugins (requiring high confidence >= 0.85 for UNKNOWN files)
             val pluginProvider = metadataPluginProvider
             if (pluginProvider != null) {
+                val fp = MetadataPluginProvider.fileFingerprint(
+                    sourceId = sourceId,
+                    itemId = video.itemId,
+                    sizeBytes = video.sizeBytes,
+                    modifiedAt = video.modifiedAt,
+                    etag = video.etag,
+                    kind = parsed.kind.name,
+                    normalizedTitle = TitleNormalizer.normalizeForMatch(parsed.title),
+                    year = parsed.year,
+                )
                 val pluginMatch = metaPluginSession.matchWork(
                     provider = pluginProvider,
                     query = MatchQuery(parsed.title, parsed.altTitle, parsed.year),
                     kind = TitleKind.MOVIE,
                     minMatchThreshold = MatchScorer.THRESHOLD_CONFIDENT,
+                    fileFingerprint = fp,
+                    bypassLookupCache = fullRescan,
                 )
                 if (pluginMatch != null) {
                     val tk = pluginMatch.titleKey
@@ -2204,12 +2267,24 @@ class LibraryScanner(
                 altTitle = if (!movieNfo?.title.isNullOrBlank()) null else parsed.altTitle,
                 year = effectiveParsedYear,
             )
+            val fp = MetadataPluginProvider.fileFingerprint(
+                sourceId = sourceId,
+                itemId = video.itemId,
+                sizeBytes = video.sizeBytes,
+                modifiedAt = video.modifiedAt,
+                etag = video.etag,
+                kind = parsed.kind.name,
+                normalizedTitle = TitleNormalizer.normalizeForMatch(effectiveParsedTitle),
+                year = effectiveParsedYear,
+            )
             pluginMatch = metaPluginSession.matchWork(
                 provider = pluginProvider,
                 query = query,
                 kind = TitleKind.MOVIE,
                 minMatchThreshold = MatchScorer.THRESHOLD_MATCH,
                 minConfidenceToBeat = if (tmdbDetail != null) confidence else 0f,
+                fileFingerprint = fp,
+                bypassLookupCache = fullRescan,
             )
             if (pluginMatch != null) {
                 matchState = MatchState.MATCHED
@@ -2322,6 +2397,7 @@ class LibraryScanner(
         codec: String?,
         firstSeenAt: Long,
         now: Long,
+        fullRescan: Boolean,
         useSidecars: Boolean,
         folderSidecarCache: MutableMap<String, List<SidecarEntry>>,
         tvShowNfoCache: MutableMap<String, CachedNfo>,
@@ -2448,12 +2524,24 @@ class LibraryScanner(
                 altTitle = if (!tvShowNfo?.title.isNullOrBlank()) null else parsed.altTitle,
                 year = tvShowNfo?.year ?: parsed.year,
             )
+            val fp = MetadataPluginProvider.fileFingerprint(
+                sourceId = sourceId,
+                itemId = video.itemId,
+                sizeBytes = video.sizeBytes,
+                modifiedAt = video.modifiedAt,
+                etag = video.etag,
+                kind = parsed.kind.name,
+                normalizedTitle = TitleNormalizer.normalizeForMatch(showFallbackTitle),
+                year = tvShowNfo?.year ?: parsed.year,
+            )
             pluginMatch = metaPluginSession.matchWork(
                 provider = pluginProvider,
                 query = query,
                 kind = TitleKind.SERIES,
                 minMatchThreshold = MatchScorer.THRESHOLD_MATCH,
                 minConfidenceToBeat = if (tvDetail != null) confidence else 0f,
+                fileFingerprint = fp,
+                bypassLookupCache = fullRescan,
             )
             if (pluginMatch != null) {
                 matchState = MatchState.MATCHED
@@ -2896,12 +2984,18 @@ class LibraryScanner(
 
         // Merge titles in-memory within the batch against existing DB rows so multiple files
         // for the same work preserve min(addedAt), max(lastAddedAt), and non-null fields.
+        // P7 R1 #1: plugin-supplied metadata only fills missing fields on existing NFO/TMDB rows
+        // and never overwrites authoritative title/season/episode/people data.
         val mergedTitles = LinkedHashMap<String, TitleEntity>()
         val mergedSeasons = LinkedHashMap<Pair<String, Int>, TitleSeasonEntity>()
         val mergedEpisodes = LinkedHashMap<Triple<String, Int, Int>, TitleEpisodeEntity>()
-        val peopleByTitle = LinkedHashMap<String, List<TitlePersonEntity>>()
+        val existingSeasonsByTitle = HashMap<String, Map<Int, TitleSeasonEntity>>()
+        val existingEpisodesByTitle = HashMap<String, Map<Pair<Int, Int>, TitleEpisodeEntity>>()
+        // Value = Pair(peopleList, isPluginOnly)
+        val peopleByTitle = LinkedHashMap<String, Pair<List<TitlePersonEntity>, Boolean>>()
 
         for (w in pendingWrites) {
+            val isPluginWrite = w.file.matchSource == MatchSource.PLUGIN.name
             val incomingTitle = w.title
             if (incomingTitle != null) {
                 val prev = mergedTitles[incomingTitle.titleKey] ?: titleDao.get(incomingTitle.titleKey)
@@ -2909,9 +3003,27 @@ class LibraryScanner(
             }
             for (incomingSeason in w.seasons) {
                 val key = incomingSeason.titleKey to incomingSeason.season
-                val prev = mergedSeasons[key]
+                val prev = mergedSeasons[key] ?: if (isPluginWrite) {
+                    existingSeasonsByTitle
+                        .getOrPut(incomingSeason.titleKey) {
+                            titleDao.listSeasons(incomingSeason.titleKey).associateBy { it.season }
+                        }[incomingSeason.season]
+                } else {
+                    null
+                }
                 mergedSeasons[key] = if (prev == null) {
                     incomingSeason
+                } else if (isPluginWrite) {
+                    val mergedPoster = when {
+                        SidecarArtLocator.isSidecarUrl(incomingSeason.posterUrl) -> incomingSeason.posterUrl
+                        SidecarArtLocator.isSidecarUrl(prev.posterUrl) -> prev.posterUrl
+                        else -> prev.posterUrl ?: incomingSeason.posterUrl
+                    }
+                    prev.copy(
+                        name = prev.name?.takeIf { it.isNotBlank() } ?: incomingSeason.name,
+                        posterUrl = mergedPoster,
+                        episodeCount = prev.episodeCount ?: incomingSeason.episodeCount,
+                    )
                 } else {
                     val mergedPoster = when {
                         SidecarArtLocator.isSidecarUrl(incomingSeason.posterUrl) -> incomingSeason.posterUrl
@@ -2927,9 +3039,29 @@ class LibraryScanner(
             }
             for (incomingEp in w.episodes) {
                 val key = Triple(incomingEp.titleKey, incomingEp.season, incomingEp.episode)
-                val prev = mergedEpisodes[key]
+                val prev = mergedEpisodes[key] ?: if (isPluginWrite) {
+                    existingEpisodesByTitle
+                        .getOrPut(incomingEp.titleKey) {
+                            titleDao.listEpisodes(incomingEp.titleKey).associateBy { it.season to it.episode }
+                        }[incomingEp.season to incomingEp.episode]
+                } else {
+                    null
+                }
                 mergedEpisodes[key] = if (prev == null) {
                     incomingEp
+                } else if (isPluginWrite) {
+                    val mergedStill = when {
+                        SidecarArtLocator.isSidecarUrl(incomingEp.stillUrl) -> incomingEp.stillUrl
+                        SidecarArtLocator.isSidecarUrl(prev.stillUrl) -> prev.stillUrl
+                        else -> prev.stillUrl ?: incomingEp.stillUrl
+                    }
+                    prev.copy(
+                        name = prev.name?.takeIf { it.isNotBlank() } ?: incomingEp.name,
+                        overview = prev.overview?.takeIf { it.isNotBlank() } ?: incomingEp.overview,
+                        stillUrl = mergedStill,
+                        airDate = prev.airDate?.takeIf { it.isNotBlank() } ?: incomingEp.airDate,
+                        runtimeMin = prev.runtimeMin ?: incomingEp.runtimeMin,
+                    )
                 } else {
                     val mergedStill = when {
                         SidecarArtLocator.isSidecarUrl(incomingEp.stillUrl) -> incomingEp.stillUrl
@@ -2945,7 +3077,14 @@ class LibraryScanner(
                     )
                 }
             }
-            w.people?.let { (tk, list) -> peopleByTitle[tk] = list }
+            w.people?.let { (tk, list) ->
+                val prevEntry = peopleByTitle[tk]
+                if (!isPluginWrite) {
+                    peopleByTitle[tk] = list to false
+                } else if (prevEntry == null) {
+                    peopleByTitle[tk] = list to true
+                }
+            }
 
             val oldKey = w.previousTitleKey
             val newKey = w.file.titleKey
@@ -2964,16 +3103,61 @@ class LibraryScanner(
         if (mergedEpisodes.isNotEmpty()) {
             titleDao.upsertEpisodes(mergedEpisodes.values.toList())
         }
-        for ((tk, list) in peopleByTitle) {
-            titleDao.replacePeople(tk, list)
+        for ((tk, entry) in peopleByTitle) {
+            val (list, isPluginOnly) = entry
+            if (!isPluginOnly || titleDao.listPeople(tk).isEmpty()) {
+                titleDao.replacePeople(tk, list)
+            }
         }
     }
 
     private fun mergeTitleEntities(existing: TitleEntity?, incoming: TitleEntity): TitleEntity {
         if (existing == null) return incoming
         val incomingIsNfo = incoming.provider == NfoProvider.PROVIDER_NFO
+        val incomingIsPlugin = MetadataPluginProvider.isPluginProvider(incoming.provider)
         val existingIsNfo = existing.provider == NfoProvider.PROVIDER_NFO
+        val existingIsTmdb = existing.provider == TmdbProvider.PROVIDER_TMDB
+        val existingIsAuthoritative = existingIsNfo || existingIsTmdb
         val existingIsRich = existing.provider != NfoProvider.PROVIDER_FILENAME
+
+        // P7 R1 #1: in scanner merge, a metadata plugin matching an existing NFO/TMDB title
+        // (via ids.tmdb) may ONLY backfill missing fields — never overwrite existing NFO/TMDB data.
+        if (incomingIsPlugin && existingIsAuthoritative) {
+            val mergedPoster = when {
+                SidecarArtLocator.isSidecarUrl(incoming.posterUrl) -> incoming.posterUrl
+                SidecarArtLocator.isSidecarUrl(existing.posterUrl) -> existing.posterUrl
+                else -> existing.posterUrl ?: incoming.posterUrl
+            }
+            val mergedBackdrop = when {
+                SidecarArtLocator.isSidecarUrl(incoming.backdropUrl) -> incoming.backdropUrl
+                SidecarArtLocator.isSidecarUrl(existing.backdropUrl) -> existing.backdropUrl
+                else -> existing.backdropUrl ?: incoming.backdropUrl
+            }
+            return TitleEntity(
+                titleKey = existing.titleKey,
+                kind = existing.kind,
+                tmdbId = existing.tmdbId ?: incoming.tmdbId,
+                imdbId = existing.imdbId ?: incoming.imdbId,
+                title = existing.title.ifBlank { incoming.title },
+                originalTitle = existing.originalTitle?.takeIf { it.isNotBlank() } ?: incoming.originalTitle,
+                year = existing.year ?: incoming.year,
+                overview = existing.overview?.takeIf { it.isNotBlank() } ?: incoming.overview,
+                rating = existing.rating ?: incoming.rating,
+                voteCount = existing.voteCount ?: incoming.voteCount,
+                runtimeMin = existing.runtimeMin ?: incoming.runtimeMin,
+                genres = if (existing.genres != "[]" && existing.genres.isNotBlank()) existing.genres else incoming.genres,
+                posterUrl = mergedPoster,
+                backdropUrl = mergedBackdrop,
+                status = existing.status ?: incoming.status,
+                seasonCount = existing.seasonCount ?: incoming.seasonCount,
+                language = existing.language.ifBlank { incoming.language },
+                provider = existing.provider,
+                fetchedAt = existing.fetchedAt,
+                addedAt = minOf(existing.addedAt, incoming.addedAt),
+                lastAddedAt = maxOf(existing.lastAddedAt, incoming.lastAddedAt),
+            )
+        }
+
         val incomingIsTmdbRefresh = incoming.provider != NfoProvider.PROVIDER_FILENAME &&
             incoming.provider == existing.provider &&
             incoming.fetchedAt >= existing.fetchedAt
@@ -3418,6 +3602,7 @@ class LibraryScanner(
             val metadataPluginProvider = MetadataPluginProvider(
                 bridge = com.limelight.local.wall.PluginHost.get(app).createMetadataPluginBridge(metaPluginPrefs),
                 languageProvider = { tmdbClient.config.getLanguage() },
+                lookupCache = SharedPrefsMetadataPluginLookupCache.create(app),
             )
             lateinit var scanner: LibraryScanner
             val availListener: () -> Unit = {

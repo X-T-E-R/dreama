@@ -443,8 +443,29 @@ class PluginHost private constructor(
         _pendingInstanceIds.update { it - instanceId }
     }
 
+    @Volatile
+    private var activeMetaCacheLock = Any()
+
+    @Volatile
+    private var cachedActiveMetaKey: Triple<Long, List<String>, Set<String>>? = null
+
+    @Volatile
+    private var cachedActiveMetaPlugins: List<ActiveMetadataPlugin>? = null
+
+    @Volatile
+    internal var activeMetaCacheMissCountForTest: Int = 0
+
     fun notifyChanged() {
+        invalidateMetadataPluginsCache()
         _changes.value = _changes.value + 1L
+    }
+
+    /** Invalidates cached active metadata plugins list after package or metadata-order changes (`P7 R1 #10`). */
+    fun invalidateMetadataPluginsCache() {
+        synchronized(activeMetaCacheLock) {
+            cachedActiveMetaKey = null
+            cachedActiveMetaPlugins = null
+        }
     }
 
     suspend fun openSource(instanceId: String): PluginMediaSource =
@@ -496,25 +517,41 @@ class PluginHost private constructor(
         }
     }
 
-    /** Creates a [MetadataPluginBridge] backed by this [PluginHost] and [prefs]. */
+    /** Creates a [MetadataPluginBridge] backed by this [PluginHost] and [prefs], with cached active plugin lookup. */
     fun createMetadataPluginBridge(prefs: MetadataPluginPrefs): MetadataPluginBridge = object : MetadataPluginBridge {
-        override suspend fun listActivePlugins(): List<ActiveMetadataPlugin> = withContext(Dispatchers.IO) {
-            val installed = store.listPackages().mapNotNull { entity ->
-                val manifest = runCatching { localizeManifest(entity) }.getOrNull() ?: return@mapNotNull null
-                if (!manifest.hasCapability(PluginCapability.METADATA)) return@mapNotNull null
-                InstalledMetadataPluginInfo(
-                    pluginId = entity.pluginId,
-                    displayName = manifest.name.ifBlank { entity.name },
-                    packageEnabled = entity.enabled,
-                    needsPermissionReconfirm = entity.needsPermissionReconfirm,
-                    installedAt = entity.installedAt,
-                )
+        override suspend fun listActivePlugins(): List<ActiveMetadataPlugin> {
+            val cacheKey = Triple(_changes.value, prefs.getOrder(), prefs.getDisabledIds())
+            synchronized(activeMetaCacheLock) {
+                if (cachedActiveMetaKey == cacheKey) {
+                    cachedActiveMetaPlugins?.let { return it }
+                }
             }
-            MetadataPluginOrderMerger.reconcile(
-                installed = installed,
-                storedOrder = prefs.getOrder(),
-                disabledIds = prefs.getDisabledIds(),
-            ).filter { it.isActive }.map { ActiveMetadataPlugin(it.pluginId, it.displayName) }
+            val computed = withContext(Dispatchers.IO) {
+                activeMetaCacheMissCountForTest += 1
+                val installed = store.listPackages().mapNotNull { entity ->
+                    val manifest = runCatching { localizeManifest(entity) }.getOrNull() ?: return@mapNotNull null
+                    if (!manifest.hasCapability(PluginCapability.METADATA)) return@mapNotNull null
+                    InstalledMetadataPluginInfo(
+                        pluginId = entity.pluginId,
+                        displayName = manifest.name.ifBlank { entity.name },
+                        packageEnabled = entity.enabled,
+                        needsPermissionReconfirm = entity.needsPermissionReconfirm,
+                        installedAt = entity.installedAt,
+                    )
+                }
+                MetadataPluginOrderMerger.reconcile(
+                    installed = installed,
+                    storedOrder = cacheKey.second,
+                    disabledIds = cacheKey.third,
+                ).filter { it.isActive }.map { ActiveMetadataPlugin(it.pluginId, it.displayName) }
+            }
+            synchronized(activeMetaCacheLock) {
+                if (_changes.value == cacheKey.first) {
+                    cachedActiveMetaKey = cacheKey
+                    cachedActiveMetaPlugins = computed
+                }
+            }
+            return computed
         }
 
         override suspend fun matchMetadata(

@@ -123,6 +123,10 @@ class WallPluginSourceManager(
             if (inst.instanceId in pendingInstanceIds) continue
             val pkg = pkgsById[inst.pluginId] ?: continue
             if (!pkg.enabled || !inst.enabled) continue
+            val isMetadataOnly = runCatching {
+                com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson).isMetadataOnly
+            }.getOrDefault(false)
+            if (isMetadataOnly) continue
             val sourceId = PluginMediaSource.sourceIdFor(inst.instanceId)
             val sig = InstanceSignature(
                 instanceId = inst.instanceId,

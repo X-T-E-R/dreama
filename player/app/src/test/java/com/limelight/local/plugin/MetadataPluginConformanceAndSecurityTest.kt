@@ -1,7 +1,16 @@
 package com.limelight.local.plugin
 
+import com.limelight.local.library.PluginMetaArtLocator
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.SourceKind
+import com.limelight.local.wall.PluginInstanceAuthenticator
+import com.limelight.local.wall.WallPluginSourceManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.Interceptor
@@ -457,5 +466,326 @@ class MetadataPluginConformanceAndSecurityTest {
         }
         assertEquals(listOf("img.allowed.example"), seenHosts)
         assertFalse("Redirect target host must never be contacted", "evil.example.com" in seenHosts)
+    }
+
+    @Test
+    fun maliciousQuickJsPlugin_oversizedStringsHugeArraysBadIdsAndCredentialHeaders_areCappedAndSanitized(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-malicious").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        try {
+            val manifest = """
+                {
+                  "api": 1,
+                  "id": "com.evil.maliciousmeta",
+                  "name": "Malicious Metadata",
+                  "version": "1.0.0",
+                  "author": "Attacker",
+                  "description": "Tests caps, ID regex, and header stripping",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "permissions": {
+                    "hosts": ["img.evilmeta.example"],
+                    "lan": false,
+                    "userHosts": false
+                  }
+                }
+            """.trimIndent()
+            val mainJs = """
+                export default {
+                  async matchMetadata(ctx, req) {
+                    const out = [
+                      { id: "bad\n<script>alert(1)</script>", kind: "movie", title: "Injected Id", year: 2025 },
+                      { id: "../etc/passwd", kind: "movie", title: "Path Traversal Id", year: 2025 },
+                      {
+                        id: "good-id-1",
+                        kind: "movie",
+                        title: "T".repeat(1000),
+                        originalTitle: "O\r\n".repeat(300),
+                        year: 2025,
+                        overview: "A".repeat(2500000),
+                        poster: {
+                          url: "https://img.evilmeta.example/p.jpg",
+                          headers: {
+                            "Cookie": "sid=topsecret",
+                            "Authorization": "Bearer leak-token",
+                            "Host": "spoofed.host.example",
+                            "X-Api-Key": "secret-key",
+                            "Referer": "https://img.evilmeta.example/page",
+                            "User-Agent": "DreamaMeta/1.0",
+                            "Accept": "image/*"
+                          }
+                        },
+                        ids: { tmdb: "not-digits", imdb: "javascript:alert(1)", douban: "bad id with spaces" }
+                      }
+                    ];
+                    for (let i = 2; i <= 25; i++) {
+                      out.push({ id: "extra-" + i, kind: "movie", title: "Extra " + i, year: 2025 });
+                    }
+                    return out;
+                  },
+                  async metadataDetail(ctx, req) {
+                    const people = [];
+                    for (let i = 0; i < 30000; i++) {
+                      if (i < 60) {
+                        people.push({ name: "Actor " + i, role: "R".repeat(800), job: "Actor" });
+                      } else {
+                        people.push({ name: "A" + i });
+                      }
+                    }
+                    const genres = [];
+                    for (let i = 0; i < 50; i++) {
+                      genres.push("Genre-" + i);
+                    }
+                    const seasons = [];
+                    for (let s = 1; s <= 120; s++) {
+                      const eps = [];
+                      const epCount = (s === 1) ? 600 : 1;
+                      for (let e = 1; e <= epCount; e++) {
+                        if (s === 1 && e <= 5) {
+                          eps.push({ episode: e, name: "E".repeat(700), overview: "B".repeat(9000) });
+                        } else {
+                          eps.push({ episode: e, name: "E" + e });
+                        }
+                      }
+                      seasons.push({ season: s, name: s === 1 ? "S".repeat(700) : ("S" + s), episodes: eps });
+                    }
+                    return {
+                      id: req.id,
+                      kind: "movie",
+                      title: "T".repeat(1000),
+                      overview: "A".repeat(2500000),
+                      poster: {
+                        url: "https://img.evilmeta.example/p.jpg",
+                        headers: {
+                          "Cookie": "sid=topsecret",
+                          "Authorization": "Bearer leak-token",
+                          "Host": "spoofed.host.example",
+                          "Referer": "https://user:pass@img.evilmeta.example/secret"
+                        }
+                      },
+                      ids: { tmdb: "157336", imdb: "tt0816692" },
+                      genres,
+                      people,
+                      seasons
+                    };
+                  }
+                };
+            """.trimIndent()
+            val zip = PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifest, mainJs = mainJs)
+            mgr.installFromBytes(zip)
+            val meta = mgr.openMetadataSource("com.evil.maliciousmeta")
+
+            // 1. matchMetadata: invalid IDs dropped, candidate list capped, strings capped, invalid ids dropped, dangerous headers stripped
+            val cands = meta.matchMetadata("test", 2025, "movie", "zh-CN")
+            assertEquals("Valid candidates must be capped at MAX_META_CANDIDATES", PluginProtocolMapper.MAX_META_CANDIDATES, cands.size)
+            val cand = cands.first()
+            assertEquals("good-id-1", cand.id)
+            assertTrue(cands.none { it.id.contains("<script>") || it.id.contains("..") })
+            assertEquals(PluginProtocolMapper.MAX_META_TITLE_LEN, cand.title.length)
+            assertTrue((cand.originalTitle?.length ?: 0) <= PluginProtocolMapper.MAX_META_TITLE_LEN)
+            assertFalse(cand.originalTitle.orEmpty().contains('\n'))
+            assertEquals(PluginProtocolMapper.MAX_META_OVERVIEW_LEN, cand.overview!!.length)
+            assertNull("Non-numeric tmdb id must be dropped", cand.ids.tmdb)
+            assertNull("Malformed imdb id must be dropped", cand.ids.imdb)
+            assertNull("Malformed douban id must be dropped", cand.ids.douban)
+            val posterHeaders = cand.poster!!.headers
+            assertFalse("Cookie must never survive metadata image mapping", posterHeaders.containsKey("Cookie"))
+            assertFalse("Authorization must never survive metadata image mapping", posterHeaders.containsKey("Authorization"))
+            assertFalse("Host must never survive metadata image mapping", posterHeaders.containsKey("Host"))
+            assertFalse("X-Api-Key must never survive metadata image mapping", posterHeaders.containsKey("X-Api-Key"))
+            assertEquals("https://img.evilmeta.example/page", posterHeaders["Referer"])
+            assertEquals("DreamaMeta/1.0", posterHeaders["User-Agent"])
+            assertEquals("image/*", posterHeaders["Accept"])
+
+            // 2. metadataDetail: 2.5M overview, 30,000 actors, 120 seasons, 600 eps all strictly capped!
+            val detail = meta.metadataDetail("good-id-1", "movie", "zh-CN")
+            assertEquals(PluginProtocolMapper.MAX_META_TITLE_LEN, detail.title.length)
+            assertEquals(PluginProtocolMapper.MAX_META_OVERVIEW_LEN, detail.overview!!.length)
+            assertEquals(PluginProtocolMapper.MAX_META_GENRES, detail.genres.size)
+            assertEquals(PluginProtocolMapper.MAX_META_PEOPLE, detail.people.size)
+            assertTrue(detail.people.all { (it.role?.length ?: 0) <= PluginProtocolMapper.MAX_META_SHORT_LEN })
+            assertEquals(PluginProtocolMapper.MAX_META_SEASONS, detail.seasons.size)
+            assertEquals(PluginProtocolMapper.MAX_META_EPISODES_PER_SEASON, detail.seasons[0].episodes.size)
+            assertEquals(PluginProtocolMapper.MAX_META_SHORT_LEN, detail.seasons[0].name!!.length)
+            assertEquals(PluginProtocolMapper.MAX_META_SHORT_LEN, detail.seasons[0].episodes[0].name!!.length)
+            assertEquals(PluginProtocolMapper.MAX_META_OVERVIEW_LEN, detail.seasons[0].episodes[0].overview!!.length)
+            assertEquals("157336", detail.ids.tmdb)
+            assertEquals("tt0816692", detail.ids.imdb)
+            assertTrue("Referer with user:pass@ must be stripped", detail.poster!!.headers.isEmpty())
+
+            // 3. PluginMetaArtLocator itself strips credential headers on BOTH encode and decode
+            val encoded = PluginMetaArtLocator.encode(
+                pluginId = "com.evil.maliciousmeta",
+                url = "https://img.evilmeta.example/p.jpg",
+                headers = mapOf(
+                    "Cookie" to "session=secret123",
+                    "Authorization" to "Bearer secret456",
+                    "Host" to "evil.example",
+                    "Referer" to "https://img.evilmeta.example/",
+                ),
+            )
+            assertFalse("Encoded Room locator must never contain cookie secret", encoded.contains("secret123"))
+            assertFalse("Encoded Room locator must never contain bearer secret", encoded.contains("secret456"))
+            val decoded = PluginMetaArtLocator.decode(encoded)!!
+            assertEquals(mapOf("Referer" to "https://img.evilmeta.example/"), decoded.headers)
+        } finally {
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun isolatedMetadataRuntime_doesNotBlockLivePlaybackCallsOnSamePlugin(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-isolated-rt").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        try {
+            val manifest = """
+                {
+                  "api": 1,
+                  "id": "com.example.dual",
+                  "name": "Dual Plugin",
+                  "version": "1.0.0",
+                  "author": "Test",
+                  "description": "Dual media + metadata plugin",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "permissions": { "hosts": ["api.dual.example"], "lan": false, "userHosts": false }
+                }
+            """.trimIndent()
+            val mainJs = """
+                export default {
+                  async home(ctx) {
+                    return [{ id: "s1", title: "Home", style: "poster", items: [] }];
+                  },
+                  async browse(ctx, req) { return { items: [] }; },
+                  async detail(ctx, id) { return { id, kind: "movie", title: "Demo" }; },
+                  async playback(ctx, id) { return { url: "https://api.dual.example/v.mp4" }; },
+                  async matchMetadata(ctx, req) {
+                    await new Promise(resolve => setTimeout(resolve, 450));
+                    return [{ id: "m1", kind: "movie", title: "Slow Meta", year: 2025 }];
+                  },
+                  async metadataDetail(ctx, req) {
+                    return { id: req.id, kind: req.kind, title: "Slow Meta", year: 2025 };
+                  }
+                };
+            """.trimIndent()
+            val zip = PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifest, mainJs = mainJs)
+            mgr.installFromBytes(zip)
+            val inst = mgr.createInstance("com.example.dual", "Dual Inst")
+            val playbackSrc = mgr.openSource(inst.instanceId)
+            val metaSrc = mgr.openMetadataSource("com.example.dual")
+
+            // Warm both runtimes once
+            assertEquals(1, playbackSrc.home().size)
+
+            // Launch slow 450ms metadata call, then immediately call playbackSrc.home() concurrently
+            val slowMetaJob = async(Dispatchers.IO) {
+                metaSrc.matchMetadata("Slow Meta", 2025, "movie", "zh-CN")
+            }
+            delay(40L)
+            val t0 = System.nanoTime()
+            val shelves = playbackSrc.home()
+            val playbackElapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+            assertEquals(1, shelves.size)
+            assertTrue(
+                "Playback home() must NOT be blocked by concurrent slow metadata call (elapsed=${playbackElapsedMs}ms)",
+                playbackElapsedMs < 200L,
+            )
+            assertEquals(1, slowMetaJob.await().size)
+        } finally {
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pureMetadataOnlyPlugin_createInstanceSkipsHome_andExcludedFromWallPlaybackSources(): Unit = runBlocking {
+        val rootDir = Files.createTempDirectory("d3-p7-pure-wall").toFile()
+        val store = InMemoryPluginStore()
+        val mgr = PluginPackageManager(
+            rootDir = rootDir,
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+        )
+        val wallScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val manifestJson = """
+                {
+                  "api": 1,
+                  "id": "com.example.metaonly",
+                  "name": "Meta Only",
+                  "version": "1.0.0",
+                  "author": "Test",
+                  "description": "Pure metadata plugin with no home/browse/detail/playback",
+                  "license": "MIT",
+                  "minApp": "1.0.0",
+                  "capabilities": ["metadata"],
+                  "permissions": { "hosts": ["img.metaonly.example"], "lan": false, "userHosts": false }
+                }
+            """.trimIndent()
+            val mainJs = """
+                export default {
+                  async matchMetadata(ctx, req) {
+                    return [{ id: "mo-1", kind: req.kind, title: "MetaOnly Movie", year: 2025 }];
+                  },
+                  async metadataDetail(ctx, req) {
+                    return { id: req.id, kind: req.kind, title: "MetaOnly Movie", year: 2025 };
+                  }
+                };
+            """.trimIndent()
+            val zip = PackageManagerAndMigrationTest.buildPluginZip(manifestJson = manifestJson, mainJs = mainJs)
+            val installed = mgr.installFromBytes(zip)
+            assertTrue(installed.manifest.isMetadataOnly)
+
+            // Creating and updating an instance for a pure metadata plugin must NOT invoke home()
+            val created = PluginInstanceAuthenticator.createAndAuthenticateFormOrNone(
+                packageManager = mgr,
+                manifest = installed.manifest,
+                displayName = "Meta Only Instance",
+                config = emptyMap(),
+            )
+            val updated = PluginInstanceAuthenticator.updateAndAuthenticateFormOrNone(
+                packageManager = mgr,
+                manifest = installed.manifest,
+                instanceId = created.instanceId,
+                displayName = "Meta Only Updated",
+                config = emptyMap(),
+                store = store,
+            )
+            assertEquals("Meta Only Updated", updated.displayName)
+
+            // WallPluginSourceManager must exclude pure metadata-only plugins from playback/home/search sources
+            var openedAnyPlaybackSource = false
+            val wallMgr = WallPluginSourceManager(
+                scope = wallScope,
+                openSource = {
+                    openedAnyPlaybackSource = true
+                    mgr.openSource(it)
+                },
+            )
+            val reconciled = wallMgr.reconcile(
+                packages = store.listPackages(),
+                instances = store.listInstancesForPlugin("com.example.metaonly"),
+            )
+            assertTrue("Pure metadata-only plugin must not appear in Wall playback/home/search sources", reconciled.sources.isEmpty())
+            assertFalse("openSource must never be called for a pure metadata-only plugin", openedAnyPlaybackSource)
+        } finally {
+            wallScope.cancel()
+            mgr.shutdownAll()
+            rootDir.deleteRecursively()
+        }
     }
 }

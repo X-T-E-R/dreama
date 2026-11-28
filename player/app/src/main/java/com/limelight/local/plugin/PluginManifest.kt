@@ -155,6 +155,15 @@ data class PluginManifest(
     val auth: PluginAuthMode = PluginAuthMode.NONE,
 ) {
     fun hasCapability(cap: PluginCapability): Boolean = cap in capabilities
+
+    /**
+     * True when this plugin ONLY provides `metadata` (`matchMetadata` / `metadataDetail`) and
+     * intentionally omits playback/browse capabilities (`home`/`browse`/`detail`/`playback`).
+     * Pure metadata plugins do not appear as playback sources, Home shelves, or Search sources.
+     */
+    val isMetadataOnly: Boolean
+        get() = capabilities.size == 1 && PluginCapability.METADATA in capabilities
+
     fun passwordConfigKeys(): Set<String> = config.filter { it.type == ConfigFieldType.PASSWORD }.map { it.key }.toSet()
     fun urlConfigKeys(): Set<String> = config.filter { it.type == ConfigFieldType.URL }.map { it.key }.toSet()
 }

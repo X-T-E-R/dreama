@@ -8,12 +8,20 @@ import com.limelight.local.media.Artwork
 import com.limelight.local.plugin.PluginMetaCandidate
 import com.limelight.local.plugin.PluginMetaDetail
 import com.limelight.local.plugin.PluginMetaEpisode
+import com.limelight.local.plugin.PluginProtocolMapper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -22,6 +30,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -43,19 +52,57 @@ data class PluginMetaArtRef(
  */
 object PluginMetaArtLocator {
     const val SCHEME_PREFIX = "plugin-meta://"
+    private const val MAX_HEADER_VALUE_LEN = 512
     private val json = Json { ignoreUnknownKeys = true }
+    private val SAFE_PERSISTED_HEADERS = mapOf(
+        "referer" to "Referer",
+        "user-agent" to "User-Agent",
+        "accept" to "Accept",
+        "accept-language" to "Accept-Language",
+    )
+
+    /**
+     * Strictly whitelists ONLY non-credential presentation/anti-hotlink headers (`Referer`,
+     * `User-Agent`, `Accept`, `Accept-Language`) and strips `Cookie`, `Authorization`, `Host`,
+     * and any credential/control-character values before persisting to Room or replaying on fetch.
+     */
+    fun sanitizeSafeHeaders(headers: Map<String, String>): Map<String, String> {
+        if (headers.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in headers) {
+            val canonical = SAFE_PERSISTED_HEADERS[k.trim().lowercase(Locale.ROOT)] ?: continue
+            val cleanVal = v.trim()
+            if (cleanVal.isEmpty() || cleanVal.length > MAX_HEADER_VALUE_LEN) continue
+            if (cleanVal.any { ch -> ch == '\r' || ch == '\n' || ch == '\u0000' || (ch.code < 0x20 && ch != '\t') || ch.code == 0x7F }) {
+                continue
+            }
+            if (canonical == "Referer" && hasUrlUserInfo(cleanVal)) continue
+            out[canonical] = cleanVal
+        }
+        return out
+    }
+
+    private fun hasUrlUserInfo(raw: String): Boolean {
+        val schemeIdx = raw.indexOf("://")
+        if (schemeIdx < 0) return raw.contains('@')
+        val start = schemeIdx + 3
+        val end = raw.indexOfAny(charArrayOf('/', '?', '#'), start).let { if (it < 0) raw.length else it }
+        return raw.substring(start, end).contains('@')
+    }
 
     fun encode(pluginId: String, artwork: Artwork?): String? {
-        val url = artwork?.url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val url = artwork?.url?.trim()?.takeIf { it.isNotEmpty() && it.length <= PluginProtocolMapper.MAX_META_URL_LEN }
+            ?: return null
         return encode(pluginId, url, artwork.headers)
     }
 
     fun encode(pluginId: String, url: String, headers: Map<String, String> = emptyMap()): String {
         val encPlugin = URLEncoder.encode(pluginId.trim(), StandardCharsets.UTF_8.name())
-        val hdrToken = if (headers.isEmpty()) {
+        val safeHeaders = sanitizeSafeHeaders(headers)
+        val hdrToken = if (safeHeaders.isEmpty()) {
             "_"
         } else {
-            val rawJson = json.encodeToString(headers)
+            val rawJson = json.encodeToString(safeHeaders)
             Base64.getUrlEncoder().withoutPadding().encodeToString(rawJson.toByteArray(StandardCharsets.UTF_8))
         }
         return "$SCHEME_PREFIX$encPlugin/$hdrToken/$url"
@@ -86,10 +133,10 @@ object PluginMetaArtLocator {
                     k to prim.content
                 }?.toMap().orEmpty()
             }.getOrNull() ?: return null
-            decoded
+            sanitizeSafeHeaders(decoded)
         }
         val url = rest.substring(secondSlash + 1).trim()
-        if (url.isEmpty()) return null
+        if (url.isEmpty() || url.length > PluginProtocolMapper.MAX_META_URL_LEN) return null
         return PluginMetaArtRef(pluginId = pluginId, url = url, headers = headers)
     }
 }
@@ -291,9 +338,238 @@ data class MetadataPluginMatchResult(
 )
 
 /**
+ * Per-scan circuit breaker (`P7 R1 #3`): if a metadata plugin suffers [failureThreshold]
+ * consecutive timeouts or exceptions during a scan, it is tripped and skipped for the remainder
+ * of that scan so a broken plugin never stalls large libraries.
+ */
+class MetadataPluginScanCircuitBreaker(
+    private val failureThreshold: Int = MetadataPluginProvider.DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+) {
+    private val lock = Any()
+    private val consecutiveFailures = HashMap<String, Int>()
+    private val tripped = HashSet<String>()
+
+    fun isTripped(pluginId: String): Boolean = synchronized(lock) {
+        pluginId in tripped
+    }
+
+    fun recordSuccess(pluginId: String) = synchronized(lock) {
+        consecutiveFailures.remove(pluginId)
+    }
+
+    fun recordFailure(pluginId: String): Boolean = synchronized(lock) {
+        if (pluginId in tripped) return true
+        val count = (consecutiveFailures[pluginId] ?: 0) + 1
+        consecutiveFailures[pluginId] = count
+        if (count >= failureThreshold.coerceAtLeast(1)) {
+            tripped += pluginId
+            LimeLog.warning(
+                "depth3d: metadata plugin '$pluginId' tripped circuit breaker after $count consecutive failures; skipping for rest of scan",
+            )
+            return true
+        }
+        false
+    }
+}
+
+/**
+ * Persistent/in-memory cache of metadata-plugin misses (24h TTL) and failures (exponential backoff)
+ * keyed by `(pluginId, fileFingerprint)` so incremental scans never repeatedly hammer plugins for
+ * unchanged files that already missed or failed (`P7 R1 #3`).
+ */
+interface MetadataPluginLookupCache {
+    fun shouldSkip(pluginId: String, fileFingerprint: String, nowMs: Long): Boolean
+    fun recordMiss(pluginId: String, fileFingerprint: String, nowMs: Long)
+    fun recordFailure(pluginId: String, fileFingerprint: String, nowMs: Long)
+    fun clear(pluginId: String, fileFingerprint: String)
+    fun invalidatePlugin(pluginId: String)
+    fun clearAll()
+
+    companion object {
+        const val MISS_TTL_MS = 24L * 60L * 60L * 1000L
+        val FAILURE_BACKOFF_SCHEDULE_MS: LongArray = longArrayOf(
+            60_000L, // 1 min
+            5L * 60_000L, // 5 min
+            30L * 60_000L, // 30 min
+            2L * 60L * 60_000L, // 2 h
+            6L * 60L * 60_000L, // 6 h
+        )
+        const val MAX_ENTRIES = 4_000
+
+        fun backoffForFailureCount(failureCount: Int): Long {
+            val idx = (failureCount - 1).coerceIn(0, FAILURE_BACKOFF_SCHEDULE_MS.lastIndex)
+            return FAILURE_BACKOFF_SCHEDULE_MS[idx]
+        }
+    }
+}
+
+@Serializable
+private data class CachedMetaLookupEntry(
+    val expiresAtMs: Long,
+    val failureCount: Int = 0,
+)
+
+class InMemoryMetadataPluginLookupCache : MetadataPluginLookupCache {
+    private val entries = ConcurrentHashMap<String, CachedMetaLookupEntry>()
+
+    private fun key(pluginId: String, fp: String): String = "$pluginId\u0000$fp"
+
+    override fun shouldSkip(pluginId: String, fileFingerprint: String, nowMs: Long): Boolean {
+        val k = key(pluginId, fileFingerprint)
+        val entry = entries[k] ?: return false
+        if (nowMs >= entry.expiresAtMs) {
+            entries.remove(k, entry)
+            return false
+        }
+        return true
+    }
+
+    override fun recordMiss(pluginId: String, fileFingerprint: String, nowMs: Long) {
+        trimIfNeeded(nowMs)
+        entries[key(pluginId, fileFingerprint)] = CachedMetaLookupEntry(
+            expiresAtMs = nowMs + MetadataPluginLookupCache.MISS_TTL_MS,
+            failureCount = 0,
+        )
+    }
+
+    override fun recordFailure(pluginId: String, fileFingerprint: String, nowMs: Long) {
+        trimIfNeeded(nowMs)
+        val k = key(pluginId, fileFingerprint)
+        val prevCount = entries[k]?.failureCount ?: 0
+        val nextCount = prevCount + 1
+        val backoff = MetadataPluginLookupCache.backoffForFailureCount(nextCount)
+        entries[k] = CachedMetaLookupEntry(
+            expiresAtMs = nowMs + backoff,
+            failureCount = nextCount,
+        )
+    }
+
+    override fun clear(pluginId: String, fileFingerprint: String) {
+        entries.remove(key(pluginId, fileFingerprint))
+    }
+
+    override fun invalidatePlugin(pluginId: String) {
+        val prefix = "$pluginId\u0000"
+        entries.keys.removeIf { it.startsWith(prefix) }
+    }
+
+    override fun clearAll() {
+        entries.clear()
+    }
+
+    private fun trimIfNeeded(nowMs: Long) {
+        if (entries.size < MetadataPluginLookupCache.MAX_ENTRIES) return
+        entries.entries.removeIf { nowMs >= it.value.expiresAtMs }
+        if (entries.size >= MetadataPluginLookupCache.MAX_ENTRIES) {
+            val toDrop = entries.entries
+                .sortedBy { it.value.expiresAtMs }
+                .take(entries.size - (MetadataPluginLookupCache.MAX_ENTRIES * 3 / 4))
+            for (e in toDrop) entries.remove(e.key)
+        }
+    }
+}
+
+class SharedPrefsMetadataPluginLookupCache(
+    private val prefs: SharedPreferences,
+) : MetadataPluginLookupCache {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val lock = Any()
+    private val entries: MutableMap<String, CachedMetaLookupEntry> = LinkedHashMap()
+
+    init {
+        val raw = prefs.getString(KEY_ENTRIES, null)
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val decoded = json.decodeFromString<Map<String, CachedMetaLookupEntry>>(raw)
+                entries.putAll(decoded)
+            }
+        }
+    }
+
+    private fun key(pluginId: String, fp: String): String = "$pluginId\u0000$fp"
+
+    override fun shouldSkip(pluginId: String, fileFingerprint: String, nowMs: Long): Boolean = synchronized(lock) {
+        val k = key(pluginId, fileFingerprint)
+        val entry = entries[k] ?: return false
+        if (nowMs >= entry.expiresAtMs) {
+            entries.remove(k)
+            persistLocked()
+            return false
+        }
+        true
+    }
+
+    override fun recordMiss(pluginId: String, fileFingerprint: String, nowMs: Long) = synchronized(lock) {
+        pruneLocked(nowMs)
+        entries[key(pluginId, fileFingerprint)] = CachedMetaLookupEntry(
+            expiresAtMs = nowMs + MetadataPluginLookupCache.MISS_TTL_MS,
+            failureCount = 0,
+        )
+        persistLocked()
+    }
+
+    override fun recordFailure(pluginId: String, fileFingerprint: String, nowMs: Long) = synchronized(lock) {
+        pruneLocked(nowMs)
+        val k = key(pluginId, fileFingerprint)
+        val nextCount = (entries[k]?.failureCount ?: 0) + 1
+        entries[k] = CachedMetaLookupEntry(
+            expiresAtMs = nowMs + MetadataPluginLookupCache.backoffForFailureCount(nextCount),
+            failureCount = nextCount,
+        )
+        persistLocked()
+    }
+
+    override fun clear(pluginId: String, fileFingerprint: String) = synchronized(lock) {
+        if (entries.remove(key(pluginId, fileFingerprint)) != null) {
+            persistLocked()
+        }
+    }
+
+    override fun invalidatePlugin(pluginId: String) = synchronized(lock) {
+        val prefix = "$pluginId\u0000"
+        val changed = entries.keys.removeIf { it.startsWith(prefix) }
+        if (changed) persistLocked()
+    }
+
+    override fun clearAll() = synchronized(lock) {
+        if (entries.isNotEmpty()) {
+            entries.clear()
+            persistLocked()
+        }
+    }
+
+    private fun pruneLocked(nowMs: Long) {
+        entries.entries.removeIf { nowMs >= it.value.expiresAtMs }
+        if (entries.size >= MetadataPluginLookupCache.MAX_ENTRIES) {
+            val drop = entries.entries
+                .sortedBy { it.value.expiresAtMs }
+                .take(entries.size - (MetadataPluginLookupCache.MAX_ENTRIES * 3 / 4))
+            for (d in drop) entries.remove(d.key)
+        }
+    }
+
+    private fun persistLocked() {
+        runCatching {
+            prefs.edit().putString(KEY_ENTRIES, json.encodeToString(entries)).apply()
+        }
+    }
+
+    companion object {
+        const val PREFS_NAME = "depth3d_metadata_plugin_cache"
+        private const val KEY_ENTRIES = "entries_v1"
+
+        fun create(context: Context): SharedPrefsMetadataPluginLookupCache =
+            SharedPrefsMetadataPluginLookupCache(
+                context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            )
+    }
+}
+
+/**
  * Host-side coordinator for `metadata`-capable plugins (`docs/specs/09-infuse-home.md` P7):
  * - Calls enabled metadata plugins strictly in the Settings › 资料来源 › 资料插件 order.
- * - Enforces a 10-second per-call timeout and per-plugin pacing during background scans.
+ * - Enforces a 10-second per-call timeout, per-plugin pacing during background scans, per-scan
+ *   circuit breaking after consecutive failures, and miss/failure caching across incremental scans.
  * - Isolates failures, timeouts, and malformed payloads so one broken plugin never disrupts
  *   TMDB or subsequent plugins.
  * - Enforces the hard merge rule: ONLY a valid numeric `ids.tmdb` merges into `tmdb:movie:<id>`
@@ -306,7 +582,14 @@ class MetadataPluginProvider(
     private val backgroundMinSpacingMs: Long = DEFAULT_BACKGROUND_SPACING_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val sleeper: suspend (Long) -> Unit = { ms -> delay(ms) },
+    val lookupCache: MetadataPluginLookupCache = InMemoryMetadataPluginLookupCache(),
+    val circuitBreakerThreshold: Int = DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
 ) {
+    private sealed interface CallOutcome<out T> {
+        data class Success<T>(val value: T) : CallOutcome<T>
+        data object Failed : CallOutcome<Nothing>
+    }
+
     private val pluginMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastCallEndByPlugin = ConcurrentHashMap<String, Long>()
 
@@ -315,12 +598,27 @@ class MetadataPluginProvider(
 
     fun currentLanguageTag(): String = languageProvider().code
 
+    fun newScanCircuitBreaker(): MetadataPluginScanCircuitBreaker =
+        MetadataPluginScanCircuitBreaker(circuitBreakerThreshold)
+
     suspend fun hasActivePlugins(): Boolean = try {
         bridge.listActivePlugins().isNotEmpty()
     } catch (ce: CancellationException) {
         throw ce
     } catch (_: Throwable) {
         false
+    }
+
+    /**
+     * Returns true when at least one active metadata plugin does NOT currently have a valid
+     * miss/failure cache entry for [fileFingerprint]. Used by incremental scans to avoid
+     * re-querying unchanged `PENDING` files that already missed/failed.
+     */
+    suspend fun hasUncachedActivePlugin(fileFingerprint: String): Boolean {
+        val plugins = safeListActivePlugins()
+        if (plugins.isEmpty()) return false
+        val now = clock()
+        return plugins.any { !lookupCache.shouldSkip(it.pluginId, fileFingerprint, now) }
     }
 
     /**
@@ -335,6 +633,9 @@ class MetadataPluginProvider(
         minConfidenceToBeat: Float = 0f,
         language: String = currentLanguageTag(),
         beforeRequest: suspend () -> Unit = {},
+        circuitBreaker: MetadataPluginScanCircuitBreaker? = null,
+        fileFingerprint: String? = null,
+        bypassLookupCache: Boolean = false,
     ): MetadataPluginMatchResult? {
         val cleanTitle = query.title.trim()
         if (cleanTitle.isEmpty()) return null
@@ -343,8 +644,15 @@ class MetadataPluginProvider(
         val reqKindWire = kindToWire(kind)
 
         for (plugin in plugins) {
+            if (circuitBreaker?.isTripped(plugin.pluginId) == true) continue
+            if (!bypassLookupCache && fileFingerprint != null &&
+                lookupCache.shouldSkip(plugin.pluginId, fileFingerprint, clock())
+            ) {
+                continue
+            }
+
             beforeRequest()
-            val candidates = safeMatchMetadata(
+            val matchOutcome = safeMatchMetadataOutcome(
                 pluginId = plugin.pluginId,
                 query = cleanTitle,
                 year = query.year,
@@ -352,10 +660,27 @@ class MetadataPluginProvider(
                 language = language,
                 applyBackgroundPacing = true,
             )
-            if (candidates.isEmpty()) continue
+            if (matchOutcome !is CallOutcome.Success) {
+                circuitBreaker?.recordFailure(plugin.pluginId)
+                if (fileFingerprint != null) {
+                    lookupCache.recordFailure(plugin.pluginId, fileFingerprint, clock())
+                }
+                continue
+            }
+            circuitBreaker?.recordSuccess(plugin.pluginId)
 
-            val sameKind = candidates.filter { it.kind == reqKindWire }
-            if (sameKind.isEmpty()) continue
+            val sameKind = matchOutcome.value
+                .asSequence()
+                .mapNotNull(::sanitizeCandidate)
+                .filter { it.kind == reqKindWire }
+                .take(MAX_CANDIDATES_PER_PLUGIN)
+                .toList()
+            if (sameKind.isEmpty()) {
+                if (fileFingerprint != null) {
+                    lookupCache.recordMiss(plugin.pluginId, fileFingerprint, clock())
+                }
+                continue
+            }
 
             val scorerCandidates = sameKind.map { c ->
                 MatchCandidate(
@@ -366,19 +691,49 @@ class MetadataPluginProvider(
                 )
             }
             val best = MatchScorer.pickBest(query, scorerCandidates, minMatchThreshold = minMatchThreshold)
-                ?: continue
-            if (best.level == MatchLevel.UNMATCHED) continue
-            if (best.score <= minConfidenceToBeat) continue
+            if (best == null || best.level == MatchLevel.UNMATCHED || best.score <= minConfidenceToBeat) {
+                if (fileFingerprint != null) {
+                    lookupCache.recordMiss(plugin.pluginId, fileFingerprint, clock())
+                }
+                continue
+            }
 
             val matchedCandidate = sameKind.firstOrNull { it.id == best.candidate.id } ?: continue
             beforeRequest()
-            val detail = safeMetadataDetail(
+            val detailOutcome = safeMetadataDetailOutcome(
                 pluginId = plugin.pluginId,
                 id = matchedCandidate.id,
                 kind = kind,
                 language = language,
                 applyBackgroundPacing = true,
-            ) ?: continue
+            )
+            if (detailOutcome !is CallOutcome.Success) {
+                circuitBreaker?.recordFailure(plugin.pluginId)
+                if (fileFingerprint != null) {
+                    lookupCache.recordFailure(plugin.pluginId, fileFingerprint, clock())
+                }
+                continue
+            }
+            circuitBreaker?.recordSuccess(plugin.pluginId)
+
+            val rawDetail = detailOutcome.value
+            // P7 R1 #7: reject detail whose id or kind disagrees with the requested candidate
+            if (rawDetail.id != matchedCandidate.id || rawDetail.kind != reqKindWire) {
+                LimeLog.warning(
+                    "depth3d: metadata plugin '${plugin.pluginId}' returned mismatched detail " +
+                        "(expected id='${matchedCandidate.id}' kind='$reqKindWire', " +
+                        "got id='${rawDetail.id}' kind='${rawDetail.kind}'); discarding",
+                )
+                if (fileFingerprint != null) {
+                    lookupCache.recordMiss(plugin.pluginId, fileFingerprint, clock())
+                }
+                continue
+            }
+
+            val detail = sanitizeDetail(rawDetail) ?: continue
+            if (fileFingerprint != null) {
+                lookupCache.clear(plugin.pluginId, fileFingerprint)
+            }
 
             val effectiveTmdb = sanitizeTmdbId(detail.ids.tmdb) ?: sanitizeTmdbId(matchedCandidate.ids.tmdb)
             val (titleKey, resolvedTmdb) = resolveTitleKey(
@@ -400,8 +755,58 @@ class MetadataPluginProvider(
     }
 
     /**
-     * Queries all enabled metadata plugins in configured order for Fix Match search UI.
-     * Failures/timeouts in individual plugins are swallowed cleanly so remaining plugins still appear.
+     * Queries all enabled metadata plugins **in parallel** for Fix Match UI within [totalBudgetMs]
+     * (default 10 s total budget across all plugins), emitting each plugin's candidates as soon as
+     * it finishes so the UI can append plugin results progressively without blocking TMDB (`P7 R1 #4`).
+     */
+    fun searchForFixMatchFlow(
+        query: String,
+        year: Int?,
+        kind: TitleKind,
+        language: String = currentLanguageTag(),
+        maxPerPlugin: Int = MAX_CANDIDATES_PER_PLUGIN,
+        totalBudgetMs: Long = FIX_MATCH_TOTAL_BUDGET_MS,
+    ): Flow<List<FixMatchCandidate>> = channelFlow {
+        val clean = query.trim()
+        if (clean.isEmpty()) return@channelFlow
+        val plugins = safeListActivePlugins()
+        if (plugins.isEmpty()) return@channelFlow
+        val reqKindWire = kindToWire(kind)
+        val perCallBudget = minOf(callTimeoutMs, totalBudgetMs.coerceAtLeast(1L))
+
+        withTimeoutOrNull(totalBudgetMs.coerceAtLeast(1L)) {
+            val jobs = plugins.map { plugin ->
+                launch {
+                    val outcome = safeMatchMetadataOutcome(
+                        pluginId = plugin.pluginId,
+                        query = clean,
+                        year = year,
+                        kind = kind,
+                        language = language,
+                        applyBackgroundPacing = false,
+                        timeoutOverrideMs = perCallBudget,
+                    )
+                    if (outcome is CallOutcome.Success) {
+                        val mapped = outcome.value
+                            .asSequence()
+                            .mapNotNull(::sanitizeCandidate)
+                            .filter { it.kind == reqKindWire }
+                            .take(maxPerPlugin)
+                            .map { cand -> toFixMatchCandidate(plugin.pluginId, plugin.displayName, kind, cand) }
+                            .toList()
+                        if (mapped.isNotEmpty()) {
+                            send(mapped)
+                        }
+                    }
+                }
+            }
+            for (j in jobs) j.join()
+        }
+    }
+
+    /**
+     * Queries all enabled metadata plugins in parallel (bounded by [totalBudgetMs]) and returns
+     * their merged candidates preserving configured plugin order.
      */
     suspend fun searchForFixMatch(
         query: String,
@@ -409,43 +814,70 @@ class MetadataPluginProvider(
         kind: TitleKind,
         language: String = currentLanguageTag(),
         maxPerPlugin: Int = MAX_CANDIDATES_PER_PLUGIN,
+        totalBudgetMs: Long = FIX_MATCH_TOTAL_BUDGET_MS,
     ): List<FixMatchCandidate> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
         val plugins = safeListActivePlugins()
         if (plugins.isEmpty()) return emptyList()
         val reqKindWire = kindToWire(kind)
-        val out = ArrayList<FixMatchCandidate>()
+        val perCallBudget = minOf(callTimeoutMs, totalBudgetMs.coerceAtLeast(1L))
+        val resultsByIndex = Array<List<FixMatchCandidate>>(plugins.size) { emptyList() }
 
-        for (plugin in plugins) {
-            val candidates = safeMatchMetadata(
-                pluginId = plugin.pluginId,
-                query = clean,
-                year = year,
-                kind = kind,
-                language = language,
-                applyBackgroundPacing = false,
-            )
-            for (cand in candidates.asSequence().filter { it.kind == reqKindWire }.take(maxPerPlugin)) {
-                out += toFixMatchCandidate(plugin.pluginId, plugin.displayName, kind, cand)
+        withTimeoutOrNull(totalBudgetMs.coerceAtLeast(1L)) {
+            kotlinx.coroutines.coroutineScope {
+                plugins.mapIndexed { idx, plugin ->
+                    async {
+                        val outcome = safeMatchMetadataOutcome(
+                            pluginId = plugin.pluginId,
+                            query = clean,
+                            year = year,
+                            kind = kind,
+                            language = language,
+                            applyBackgroundPacing = false,
+                            timeoutOverrideMs = perCallBudget,
+                        )
+                        if (outcome is CallOutcome.Success) {
+                            resultsByIndex[idx] = outcome.value
+                                .asSequence()
+                                .mapNotNull(::sanitizeCandidate)
+                                .filter { it.kind == reqKindWire }
+                                .take(maxPerPlugin)
+                                .map { cand -> toFixMatchCandidate(plugin.pluginId, plugin.displayName, kind, cand) }
+                                .toList()
+                        }
+                    }
+                }.awaitAll()
             }
         }
-        return out
+        return resultsByIndex.flatMap { it }
     }
 
-    /** Fetches full [PluginMetaDetail] for a Fix Match plugin candidate with strict 10s timeout. */
+    /** Fetches full [PluginMetaDetail] for a Fix Match plugin candidate with strict 10s timeout & id/kind check. */
     suspend fun fetchDetailForFixMatch(
         pluginId: String,
         candidateId: String,
         kind: TitleKind,
         language: String = currentLanguageTag(),
-    ): PluginMetaDetail? = safeMetadataDetail(
-        pluginId = pluginId,
-        id = candidateId,
-        kind = kind,
-        language = language,
-        applyBackgroundPacing = false,
-    )
+    ): PluginMetaDetail? {
+        val outcome = safeMetadataDetailOutcome(
+            pluginId = pluginId,
+            id = candidateId,
+            kind = kind,
+            language = language,
+            applyBackgroundPacing = false,
+        )
+        val raw = (outcome as? CallOutcome.Success)?.value ?: return null
+        val reqKindWire = kindToWire(kind)
+        if (raw.id != candidateId || raw.kind != reqKindWire) {
+            LimeLog.warning(
+                "depth3d: metadata plugin '$pluginId' returned mismatched Fix Match detail " +
+                    "(expected id='$candidateId' kind='$reqKindWire', got id='${raw.id}' kind='${raw.kind}'); discarding",
+            )
+            return null
+        }
+        return sanitizeDetail(raw)
+    }
 
     private suspend fun safeListActivePlugins(): List<ActiveMetadataPlugin> = try {
         bridge.listActivePlugins()
@@ -459,31 +891,33 @@ class MetadataPluginProvider(
         emptyList()
     }
 
-    private suspend fun safeMatchMetadata(
+    private suspend fun safeMatchMetadataOutcome(
         pluginId: String,
         query: String,
         year: Int?,
         kind: TitleKind,
         language: String,
         applyBackgroundPacing: Boolean,
-    ): List<PluginMetaCandidate> = mutexFor(pluginId).withLock {
+        timeoutOverrideMs: Long = callTimeoutMs,
+    ): CallOutcome<List<PluginMetaCandidate>> = mutexFor(pluginId).withLock {
         if (applyBackgroundPacing) {
             pacePlugin(pluginId)
         }
         try {
-            withTimeout(callTimeoutMs) {
+            val list = withTimeout(timeoutOverrideMs) {
                 bridge.matchMetadata(
                     pluginId = pluginId,
                     query = query,
                     year = year,
                     kind = kind,
                     language = language,
-                    timeoutMs = callTimeoutMs,
+                    timeoutMs = timeoutOverrideMs,
                 )
             }.take(MAX_CANDIDATES_PER_PLUGIN)
-        } catch (te: TimeoutCancellationException) {
-            LimeLog.warning("depth3d: metadata plugin '$pluginId' matchMetadata timed out after ${callTimeoutMs}ms")
-            emptyList()
+            CallOutcome.Success(list)
+        } catch (_: TimeoutCancellationException) {
+            LimeLog.warning("depth3d: metadata plugin '$pluginId' matchMetadata timed out after ${timeoutOverrideMs}ms")
+            CallOutcome.Failed
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -491,7 +925,7 @@ class MetadataPluginProvider(
                 "depth3d: metadata plugin '$pluginId' matchMetadata failed: ${t.javaClass.simpleName}: " +
                     DiagnosticLogSanitizer.sanitizeMessageHead(t.message),
             )
-            emptyList()
+            CallOutcome.Failed
         } finally {
             if (applyBackgroundPacing) {
                 lastCallEndByPlugin[pluginId] = clock()
@@ -499,29 +933,31 @@ class MetadataPluginProvider(
         }
     }
 
-    private suspend fun safeMetadataDetail(
+    private suspend fun safeMetadataDetailOutcome(
         pluginId: String,
         id: String,
         kind: TitleKind,
         language: String,
         applyBackgroundPacing: Boolean,
-    ): PluginMetaDetail? = mutexFor(pluginId).withLock {
+        timeoutOverrideMs: Long = callTimeoutMs,
+    ): CallOutcome<PluginMetaDetail> = mutexFor(pluginId).withLock {
         if (applyBackgroundPacing) {
             pacePlugin(pluginId)
         }
         try {
-            withTimeout(callTimeoutMs) {
+            val detail = withTimeout(timeoutOverrideMs) {
                 bridge.metadataDetail(
                     pluginId = pluginId,
                     id = id,
                     kind = kind,
                     language = language,
-                    timeoutMs = callTimeoutMs,
+                    timeoutMs = timeoutOverrideMs,
                 )
             }
-        } catch (te: TimeoutCancellationException) {
-            LimeLog.warning("depth3d: metadata plugin '$pluginId' metadataDetail timed out after ${callTimeoutMs}ms")
-            null
+            CallOutcome.Success(detail)
+        } catch (_: TimeoutCancellationException) {
+            LimeLog.warning("depth3d: metadata plugin '$pluginId' metadataDetail timed out after ${timeoutOverrideMs}ms")
+            CallOutcome.Failed
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -529,7 +965,7 @@ class MetadataPluginProvider(
                 "depth3d: metadata plugin '$pluginId' metadataDetail failed: ${t.javaClass.simpleName}: " +
                     DiagnosticLogSanitizer.sanitizeMessageHead(t.message),
             )
-            null
+            CallOutcome.Failed
         } finally {
             if (applyBackgroundPacing) {
                 lastCallEndByPlugin[pluginId] = clock()
@@ -549,15 +985,146 @@ class MetadataPluginProvider(
 
     companion object {
         const val CALL_TIMEOUT_MS = 10_000L
+        const val FIX_MATCH_TOTAL_BUDGET_MS = 10_000L
         const val DEFAULT_BACKGROUND_SPACING_MS = 250L
+        const val DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3
         const val MAX_CANDIDATES_PER_PLUGIN = 10
         private const val PROVIDER_PREFIX = "meta-plugin:"
 
         fun kindToWire(kind: TitleKind): String =
             if (kind == TitleKind.SERIES) "series" else "movie"
 
+        fun fileFingerprint(
+            sourceId: String,
+            itemId: String,
+            sizeBytes: Long,
+            modifiedAt: Long,
+            etag: String?,
+            kind: String,
+            normalizedTitle: String,
+            year: Int?,
+        ): String = "$sourceId|$itemId|$sizeBytes|$modifiedAt|${etag.orEmpty()}|$kind|$normalizedTitle|${year ?: ""}"
+
+        fun sanitizeId(raw: String?): String? =
+            raw?.trim()?.takeIf { PluginProtocolMapper.META_ID_REGEX.matches(it) }
+
         fun sanitizeTmdbId(raw: String?): String? =
-            raw?.trim()?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            raw?.trim()?.takeIf { PluginProtocolMapper.TMDB_ID_REGEX.matches(it) }
+
+        fun sanitizeImdbId(raw: String?): String? =
+            raw?.trim()?.takeIf { PluginProtocolMapper.IMDB_ID_REGEX.matches(it) }
+
+        fun sanitizeDoubanId(raw: String?): String? =
+            raw?.trim()?.takeIf { PluginProtocolMapper.DOUBAN_ID_REGEX.matches(it) }
+
+        private fun sanitizeShort(raw: String?, maxLen: Int): String? =
+            raw?.replace('\r', ' ')
+                ?.replace('\n', ' ')
+                ?.replace('\u0000', ' ')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { if (it.length > maxLen) it.take(maxLen).trimEnd() else it }
+
+        private fun sanitizeOverview(raw: String?): String? =
+            raw?.replace('\u0000', ' ')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let {
+                    if (it.length > PluginProtocolMapper.MAX_META_OVERVIEW_LEN) {
+                        it.take(PluginProtocolMapper.MAX_META_OVERVIEW_LEN).trimEnd()
+                    } else {
+                        it
+                    }
+                }
+
+        fun sanitizeCandidate(cand: PluginMetaCandidate): PluginMetaCandidate? {
+            val cleanId = sanitizeId(cand.id) ?: return null
+            val cleanKind = cand.kind.trim().lowercase(Locale.ROOT)
+            if (cleanKind != "movie" && cleanKind != "series") return null
+            val cleanTitle = sanitizeShort(cand.title, PluginProtocolMapper.MAX_META_TITLE_LEN) ?: return null
+            return cand.copy(
+                id = cleanId,
+                kind = cleanKind,
+                title = cleanTitle,
+                originalTitle = sanitizeShort(cand.originalTitle, PluginProtocolMapper.MAX_META_TITLE_LEN),
+                year = cand.year?.takeIf { it in 1800..3000 },
+                overview = sanitizeOverview(cand.overview),
+                ids = cand.ids.copy(
+                    tmdb = sanitizeTmdbId(cand.ids.tmdb),
+                    imdb = sanitizeImdbId(cand.ids.imdb),
+                    douban = sanitizeDoubanId(cand.ids.douban),
+                ),
+            )
+        }
+
+        fun sanitizeDetail(detail: PluginMetaDetail): PluginMetaDetail? {
+            val cleanId = sanitizeId(detail.id) ?: return null
+            val cleanKind = detail.kind.trim().lowercase(Locale.ROOT)
+            if (cleanKind != "movie" && cleanKind != "series") return null
+            val cleanTitle = sanitizeShort(detail.title, PluginProtocolMapper.MAX_META_TITLE_LEN) ?: return null
+            val cleanGenres = detail.genres
+                .asSequence()
+                .mapNotNull { sanitizeShort(it, PluginProtocolMapper.MAX_META_SHORT_LEN) }
+                .distinct()
+                .take(PluginProtocolMapper.MAX_META_GENRES)
+                .toList()
+            val cleanPeople = detail.people
+                .asSequence()
+                .mapNotNull { p ->
+                    val name = sanitizeShort(p.name, PluginProtocolMapper.MAX_META_SHORT_LEN) ?: return@mapNotNull null
+                    p.copy(
+                        name = name,
+                        role = sanitizeShort(p.role, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                        job = sanitizeShort(p.job, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                    )
+                }
+                .take(PluginProtocolMapper.MAX_META_PEOPLE)
+                .toList()
+            val cleanSeasons = detail.seasons
+                .asSequence()
+                .filter { it.season in 0..9999 }
+                .take(PluginProtocolMapper.MAX_META_SEASONS)
+                .map { s ->
+                    s.copy(
+                        name = sanitizeShort(s.name, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                        episodes = s.episodes
+                            .asSequence()
+                            .filter { it.episode in 0..99999 }
+                            .take(PluginProtocolMapper.MAX_META_EPISODES_PER_SEASON)
+                            .map { e ->
+                                e.copy(
+                                    name = sanitizeShort(e.name, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                                    overview = sanitizeOverview(e.overview),
+                                    airDate = sanitizeShort(e.airDate, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                                )
+                            }
+                            .toList(),
+                    )
+                }
+                .toList()
+            val cleanRating = detail.rating?.let { r ->
+                val src = sanitizeShort(r.source, PluginProtocolMapper.MAX_META_SHORT_LEN)
+                if (src != null && r.value.isFinite() && r.value in 0f..10f) r.copy(source = src) else null
+            }
+            return detail.copy(
+                id = cleanId,
+                kind = cleanKind,
+                title = cleanTitle,
+                originalTitle = sanitizeShort(detail.originalTitle, PluginProtocolMapper.MAX_META_TITLE_LEN),
+                year = detail.year?.takeIf { it in 1800..3000 },
+                overview = sanitizeOverview(detail.overview),
+                ids = detail.ids.copy(
+                    tmdb = sanitizeTmdbId(detail.ids.tmdb),
+                    imdb = sanitizeImdbId(detail.ids.imdb),
+                    douban = sanitizeDoubanId(detail.ids.douban),
+                ),
+                rating = cleanRating,
+                genres = cleanGenres,
+                runtimeMin = detail.runtimeMin?.takeIf { it in 1..2000 },
+                people = cleanPeople,
+                seasons = cleanSeasons,
+            )
+        }
 
         /**
          * Enforces the hard merge rule (`docs/specs/09-infuse-home.md` §资料插件):
@@ -636,7 +1203,8 @@ class MetadataPluginProvider(
         }
 
         /**
-         * Builds a [TitleEntity] merging NFO fields (when present) > sidecar artwork > metadata plugin detail.
+         * Builds a [TitleEntity] merging NFO fields (when present) > sidecar artwork > metadata plugin detail,
+         * while defensively enforcing all field length/count caps (`P7 R1 #2`).
          */
         fun buildMergedTitleEntity(
             titleKey: String,
@@ -652,18 +1220,19 @@ class MetadataPluginProvider(
             nowMs: Long,
             existing: TitleEntity?,
         ): TitleEntity {
+            val safe = sanitizeDetail(detail) ?: detail
             val hasNfo = nfo != null && nfo.hasAnyData()
-            val pluginPoster = PluginMetaArtLocator.encode(pluginId, detail.poster)
-            val pluginBackdrop = PluginMetaArtLocator.encode(pluginId, detail.backdrop)
+            val pluginPoster = PluginMetaArtLocator.encode(pluginId, safe.poster)
+            val pluginBackdrop = PluginMetaArtLocator.encode(pluginId, safe.backdrop)
             val resolvedGenres = when {
                 hasNfo && nfo.genres.isNotEmpty() -> NfoProvider.encodeGenresJson(nfo.genres)
-                detail.genres.isNotEmpty() -> NfoProvider.encodeGenresJson(detail.genres)
+                safe.genres.isNotEmpty() -> NfoProvider.encodeGenresJson(safe.genres.take(PluginProtocolMapper.MAX_META_GENRES))
                 else -> existing?.genres ?: "[]"
             }
-            val cleanTmdb = sanitizeTmdbId(detail.ids.tmdb) ?: nfo?.tmdbId ?: existing?.tmdbId
-            val cleanImdb = nfo?.imdbId ?: detail.ids.imdb?.takeIf { it.isNotBlank() } ?: existing?.imdbId
+            val cleanTmdb = sanitizeTmdbId(safe.ids.tmdb) ?: nfo?.tmdbId ?: existing?.tmdbId
+            val cleanImdb = nfo?.imdbId ?: sanitizeImdbId(safe.ids.imdb) ?: existing?.imdbId
             val seasonCount = if (kind == TitleKind.SERIES) {
-                detail.seasons.count { it.season > 0 }.takeIf { it > 0 } ?: existing?.seasonCount
+                safe.seasons.count { it.season > 0 }.takeIf { it > 0 } ?: existing?.seasonCount
             } else {
                 existing?.seasonCount
             }
@@ -673,16 +1242,18 @@ class MetadataPluginProvider(
                 tmdbId = cleanTmdb,
                 imdbId = cleanImdb,
                 title = nfo?.title?.takeIf { it.isNotBlank() }
-                    ?: detail.title.takeIf { it.isNotBlank() }
+                    ?: sanitizeShort(safe.title, PluginProtocolMapper.MAX_META_TITLE_LEN)
                     ?: existing?.title.orEmpty(),
-                originalTitle = nfo?.originalTitle ?: detail.originalTitle ?: existing?.originalTitle,
-                year = nfo?.year ?: detail.year ?: existing?.year,
+                originalTitle = nfo?.originalTitle
+                    ?: sanitizeShort(safe.originalTitle, PluginProtocolMapper.MAX_META_TITLE_LEN)
+                    ?: existing?.originalTitle,
+                year = nfo?.year ?: safe.year ?: existing?.year,
                 overview = nfo?.plot?.takeIf { it.isNotBlank() }
-                    ?: detail.overview?.takeIf { it.isNotBlank() }
+                    ?: sanitizeOverview(safe.overview)
                     ?: existing?.overview,
-                rating = nfo?.rating ?: detail.rating?.value ?: existing?.rating,
+                rating = nfo?.rating ?: safe.rating?.value ?: existing?.rating,
                 voteCount = nfo?.voteCount ?: existing?.voteCount,
-                runtimeMin = nfo?.runtimeMin ?: detail.runtimeMin ?: existing?.runtimeMin,
+                runtimeMin = nfo?.runtimeMin ?: safe.runtimeMin ?: existing?.runtimeMin,
                 genres = resolvedGenres,
                 posterUrl = sidecarPosterUrl ?: pluginPoster ?: existing?.posterUrl,
                 backdropUrl = sidecarBackdropUrl ?: pluginBackdrop ?: existing?.backdropUrl,
@@ -705,13 +1276,15 @@ class MetadataPluginProvider(
             if (nfo != null && (nfo.actors.isNotEmpty() || nfo.directors.isNotEmpty())) {
                 return NfoProvider.buildPeopleEntities(titleKey, nfo)
             }
-            return detail.people.mapIndexed { idx, p ->
+            val safePeople = (sanitizeDetail(detail) ?: detail).people.take(PluginProtocolMapper.MAX_META_PEOPLE)
+            return safePeople.mapIndexedNotNull { idx, p ->
+                val name = sanitizeShort(p.name, PluginProtocolMapper.MAX_META_SHORT_LEN) ?: return@mapIndexedNotNull null
                 TitlePersonEntity(
                     titleKey = titleKey,
                     ord = idx,
-                    name = p.name,
-                    role = p.role,
-                    job = p.job,
+                    name = name,
+                    role = sanitizeShort(p.role, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                    job = sanitizeShort(p.job, PluginProtocolMapper.MAX_META_SHORT_LEN),
                     profileUrl = PluginMetaArtLocator.encode(pluginId, p.image),
                     personId = null,
                 )
@@ -723,15 +1296,17 @@ class MetadataPluginProvider(
             pluginId: String,
             detail: PluginMetaDetail,
             sidecarSeasonPosters: Map<Int, String> = emptyMap(),
-        ): List<TitleSeasonEntity> = detail.seasons.map { s ->
-            TitleSeasonEntity(
-                titleKey = titleKey,
-                season = s.season,
-                name = s.name,
-                posterUrl = sidecarSeasonPosters[s.season] ?: PluginMetaArtLocator.encode(pluginId, s.poster),
-                episodeCount = s.episodes.size.takeIf { it > 0 },
-            )
-        }
+        ): List<TitleSeasonEntity> = (sanitizeDetail(detail) ?: detail).seasons
+            .take(PluginProtocolMapper.MAX_META_SEASONS)
+            .map { s ->
+                TitleSeasonEntity(
+                    titleKey = titleKey,
+                    season = s.season,
+                    name = sanitizeShort(s.name, PluginProtocolMapper.MAX_META_SHORT_LEN),
+                    posterUrl = sidecarSeasonPosters[s.season] ?: PluginMetaArtLocator.encode(pluginId, s.poster),
+                    episodeCount = s.episodes.size.takeIf { it > 0 },
+                )
+            }
 
         fun buildEpisodeEntity(
             titleKey: String,
@@ -743,10 +1318,13 @@ class MetadataPluginProvider(
             sidecarStillUrl: String?,
         ): TitleEpisodeEntity? {
             val nfo = epNfo?.takeIf { it.kind == NfoKind.EPISODE || it.hasAnyData() }
-            val name = nfo?.title?.takeIf { it.isNotBlank() } ?: pluginEpisode?.name?.takeIf { it.isNotBlank() }
-            val overview = nfo?.plot?.takeIf { it.isNotBlank() } ?: pluginEpisode?.overview?.takeIf { it.isNotBlank() }
+            val name = nfo?.title?.takeIf { it.isNotBlank() }
+                ?: sanitizeShort(pluginEpisode?.name, PluginProtocolMapper.MAX_META_SHORT_LEN)
+            val overview = nfo?.plot?.takeIf { it.isNotBlank() }
+                ?: sanitizeOverview(pluginEpisode?.overview)
             val still = sidecarStillUrl ?: PluginMetaArtLocator.encode(pluginId, pluginEpisode?.still)
-            val airDate = nfo?.premiered?.takeIf { it.isNotBlank() } ?: pluginEpisode?.airDate?.takeIf { it.isNotBlank() }
+            val airDate = nfo?.premiered?.takeIf { it.isNotBlank() }
+                ?: sanitizeShort(pluginEpisode?.airDate, PluginProtocolMapper.MAX_META_SHORT_LEN)
             val runtime = nfo?.runtimeMin
             if (name == null && overview == null && still == null && airDate == null && runtime == null) {
                 return null

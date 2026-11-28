@@ -165,6 +165,7 @@ fun FixMatchSheetHost(
         tmdbClient = tmdbClient,
         initialMode = initialMode,
         onSearch = { q, kind -> model.fixMatchSearch(q, kind) },
+        onSearchStream = { q, kind -> model.fixMatchSearchFlow(q, kind) },
         onLookupById = { digits, kind -> model.fixMatchLookupById(digits, kind) },
         onFindBatchScope = { file -> model.fixMatchFindBatchScope(file) },
         onApplyCandidate = { file, cand, all -> model.fixMatchApply(file, cand, all) },
@@ -194,6 +195,7 @@ internal fun FixMatchSheet(
     initialMode: FixMatchInitialMode = FixMatchInitialMode.SEARCH,
     idLookupDebounceMs: Long = FIX_MATCH_ID_DEBOUNCE_MS,
     onSearch: suspend (String, TitleKind) -> FixMatchSearchResult,
+    onSearchStream: ((String, TitleKind) -> kotlinx.coroutines.flow.Flow<FixMatchSearchResult>)? = null,
     onLookupById: suspend (String, TitleKind) -> FixMatchIdLookupResult,
     onFindBatchScope: suspend (LibraryFileEntity) -> FixMatchBatchScope,
     onApplyCandidate: suspend (LibraryFileEntity, FixMatchCandidate, Boolean) -> FixMatchApplyResult,
@@ -302,8 +304,22 @@ internal fun FixMatchSheet(
             if (shouldProbe) {
                 forceTmdbReprobe()
             }
-            searchResult = onSearch(q, searchKind)
-            lastSearchedKey = reqKey
+            if (onSearchStream != null) {
+                var gotAny = false
+                onSearchStream(q, searchKind).collect { emission ->
+                    searchResult = emission
+                    lastSearchedKey = reqKey
+                    searching = false
+                    gotAny = true
+                }
+                if (!gotAny) {
+                    searchResult = FixMatchSearchResult.Success(emptyList())
+                    lastSearchedKey = reqKey
+                }
+            } else {
+                searchResult = onSearch(q, searchKind)
+                lastSearchedKey = reqKey
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {

@@ -14,12 +14,16 @@ import com.limelight.local.plugin.PluginMetaIds
 import com.limelight.local.plugin.PluginMetaPerson
 import com.limelight.local.plugin.PluginMetaRating
 import com.limelight.local.plugin.PluginMetaSeason
+import com.limelight.local.plugin.PluginProtocolMapper
 import com.limelight.local.plugin.SoftwareAesSecretBox
+import com.limelight.local.wall.PluginHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -684,6 +688,421 @@ class MetadataPluginP7Test {
         assertNull(db.titles().get("meta:com.example.douban:movie:db-fog"))
         assertEquals(3_000L, db.titlePrefs().get("file:local:v-fix")?.favoriteAt)
         assertEquals(420_000L, db.progress().get(LocalVideoSource.ID, "v-fix")?.positionMs)
+    }
+
+    @Test
+    fun scannerMerge_pluginWithIdsTmdb_onlyBackfillsMissingFields_neverOverwritesTmdbOrPeople(): Unit = runBlocking {
+        // TMDB populates Interstellar (157336) with TMDB overview, rating, runtime, genres, people (imdbId intentionally null to verify backfill!)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/3/configuration") -> MockResponse().setResponseCode(200)
+                        .setBody("""{"images":{"secure_base_url":"https://image.tmdb.org/t/p/"}}""")
+                    path.startsWith("/3/search/movie") -> MockResponse().setResponseCode(200)
+                        .setBody("""{"results":[{"id":157336,"title":"星际穿越","original_title":"Interstellar","release_date":"2014-11-05","overview":"TMDB官方简介","vote_average":8.4,"vote_count":35000}]}""")
+                    path.startsWith("/3/movie/157336") -> MockResponse().setResponseCode(200)
+                        .setBody(
+                            """
+                            {
+                              "id": 157336,
+                              "title": "星际穿越",
+                              "original_title": "Interstellar",
+                              "release_date": "2014-11-05",
+                              "overview": "TMDB官方简介",
+                              "vote_average": 8.4,
+                              "vote_count": 35000,
+                              "runtime": 169,
+                              "genres": [{"id": 878, "name": "科幻"}],
+                              "poster_path": "/tmdb_poster.jpg",
+                              "backdrop_path": "/tmdb_bg.jpg",
+                              "credits": {
+                                "crew": [{"id": 1, "name": "克里斯托弗·诺兰", "job": "Director"}],
+                                "cast": [{"id": 2, "name": "马修·麦康纳", "character": "库珀", "order": 0}]
+                              }
+                            }
+                            """.trimIndent(),
+                        )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val bridge = object : MetadataPluginBridge {
+            override suspend fun listActivePlugins() = listOf(ActiveMetadataPlugin("com.example.plug", "插件A"))
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = listOf(
+                PluginMetaCandidate(
+                    id = "plug-157336",
+                    kind = "movie",
+                    title = "插件标题",
+                    originalTitle = "Interstellar",
+                    year = 2014,
+                    ids = PluginMetaIds(tmdb = "157336", imdb = "tt0816692"),
+                ),
+            )
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = PluginMetaDetail(
+                id = id,
+                kind = "movie",
+                title = "插件篡改标题",
+                originalTitle = "Interstellar",
+                year = 2014,
+                overview = "插件篡改简介",
+                rating = PluginMetaRating(9.9f, "插件A"),
+                genres = listOf("喜剧", "动画"),
+                runtimeMin = 999,
+                people = listOf(PluginMetaPerson(name = "冒名演员", role = "反派")),
+                ids = PluginMetaIds(tmdb = "157336", imdb = "tt0816692"),
+            )
+        }
+
+        // Step 1: Online TMDB scan creates authoritative TMDB row + people
+        val scannerOnline = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+            tmdbProvider = newTmdbProvider(apiKey = FAKE_TMDB_KEY),
+            metadataPluginProvider = MetadataPluginProvider(bridge = bridge, backgroundMinSpacingMs = 0L),
+            clock = { 5_000_000L },
+        )
+        scannerOnline.scanSourceAndAwait(
+            fakeDriver(
+                LocalVideoSource.ID,
+                SourceKind.LOCAL,
+                listOf(DiscoveredVideo("v1", "Interstellar.2014.1080p.mkv", 2_000_000L, 1_000L)),
+            ),
+            fullRescan = true,
+        )
+
+        // Step 2: Offline TMDB scan on WebDAV matches same movie via plugin ids.tmdb=157336
+        val scannerOffline = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+            tmdbProvider = newTmdbProvider(apiKey = ""),
+            metadataPluginProvider = MetadataPluginProvider(bridge = bridge, backgroundMinSpacingMs = 0L),
+            clock = { 5_500_000L },
+        )
+        scannerOffline.scanSourceAndAwait(
+            fakeDriver(
+                WebDavSource.ID,
+                SourceKind.WEBDAV,
+                listOf(DiscoveredVideo("w1", "Interstellar.2014.2160p.mkv", 8_000_000L, 2_000L)),
+            ),
+            fullRescan = true,
+        )
+
+        // Assert merged into ONE work, TMDB fields & people untouched, missing imdbId backfilled!
+        assertEquals(2, db.libraryFiles().listActiveByTitleKey("tmdb:movie:157336").size)
+        val title = db.titles().get("tmdb:movie:157336")!!
+        assertEquals(TmdbProvider.PROVIDER_TMDB, title.provider)
+        assertEquals("星际穿越", title.title)
+        assertEquals("TMDB官方简介", title.overview)
+        assertEquals(8.4f, title.rating ?: 0f, 0.01f)
+        assertEquals(169, title.runtimeMin)
+        assertEquals("""["科幻"]""", title.genres)
+        assertEquals("tt0816692", title.imdbId)
+
+        val people = db.titles().listPeople("tmdb:movie:157336")
+        assertEquals(
+            "Existing TMDB people must NOT be overwritten by plugin merge",
+            listOf("克里斯托弗·诺兰", "马修·麦康纳"),
+            people.map { it.name },
+        )
+
+        // Step 3: Verify oversized payload written defensively through buildMergedTitleEntity + Room stays queryable
+        val hugeDetail = PluginMetaDetail(
+            id = "huge-1",
+            kind = "movie",
+            title = "X".repeat(1_000),
+            overview = "Z".repeat(2_500_000),
+            genres = (1..50).map { "G$it" },
+            people = (1..3_000).map { PluginMetaPerson(name = "P$it", role = "R".repeat(900)) },
+        )
+        val safeTitle = MetadataPluginProvider.buildMergedTitleEntity(
+            titleKey = "meta:p:movie:huge-1",
+            kind = TitleKind.MOVIE,
+            pluginId = "p",
+            pluginName = "P",
+            detail = hugeDetail,
+            language = "zh-CN",
+            nfo = null,
+            sidecarPosterUrl = null,
+            sidecarBackdropUrl = null,
+            fileAddedAt = 1_000L,
+            nowMs = 1_000L,
+            existing = null,
+        )
+        val safePeople = MetadataPluginProvider.buildPeopleEntities("meta:p:movie:huge-1", "p", hugeDetail, null)
+        db.titles().upsertAll(listOf(safeTitle))
+        db.titles().replacePeople("meta:p:movie:huge-1", safePeople)
+        val queried = db.titles().get("meta:p:movie:huge-1")!!
+        assertEquals(PluginProtocolMapper.MAX_META_TITLE_LEN, queried.title.length)
+        assertEquals(PluginProtocolMapper.MAX_META_OVERVIEW_LEN, queried.overview!!.length)
+        assertEquals(PluginProtocolMapper.MAX_META_PEOPLE, db.titles().listPeople("meta:p:movie:huge-1").size)
+    }
+
+    @Test
+    fun scannerCircuitBreaker_andMissFailureCache_skipBrokenOrMissedPluginsOnIncrementalScans(): Unit = runBlocking {
+        val nowMs = AtomicLong(10_000_000L)
+        val brokenCalls = AtomicInteger(0)
+        val goodCalls = AtomicInteger(0)
+        val missCalls = AtomicInteger(0)
+        val lookupCache = InMemoryMetadataPluginLookupCache()
+
+        // Part A: Circuit breaker trips broken.plugin after 3 consecutive failures in one scan
+        val breakerBridge = object : MetadataPluginBridge {
+            override suspend fun listActivePlugins() = listOf(
+                ActiveMetadataPlugin("broken.plugin", "Broken"),
+                ActiveMetadataPlugin("good.plugin", "Good"),
+            )
+
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ): List<PluginMetaCandidate> {
+                if (pluginId == "broken.plugin") {
+                    brokenCalls.incrementAndGet()
+                    throw RuntimeException("timeout/500")
+                }
+                goodCalls.incrementAndGet()
+                return listOf(PluginMetaCandidate(id = "ok-${query.hashCode()}", kind = "movie", title = query, year = year))
+            }
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = PluginMetaDetail(id = id, kind = "movie", title = "Matched $id", year = 2025)
+        }
+
+        val scannerA = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+            tmdbProvider = newTmdbProvider(apiKey = ""),
+            metadataPluginProvider = MetadataPluginProvider(
+                bridge = breakerBridge,
+                backgroundMinSpacingMs = 0L,
+                clock = { nowMs.get() },
+                lookupCache = lookupCache,
+                circuitBreakerThreshold = 3,
+            ),
+            clock = { nowMs.get() },
+        )
+        val fiveMovies = (1..5).map { i ->
+            DiscoveredVideo("cb-$i", "BreakerFilm$i.2025.1080p.mkv", 1_000_000L, 1_000L)
+        }
+        scannerA.scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, fiveMovies), fullRescan = true)
+        assertEquals("Broken plugin must trip circuit breaker after 3 consecutive failures", 3, brokenCalls.get())
+        assertEquals("Healthy fallback plugin must still match all 5 movies", 5, goodCalls.get())
+
+        // Part B: 24h miss cache skips unchanged PENDING file on subsequent incremental scans until TTL expires or file changes
+        val missBridge = object : MetadataPluginBridge {
+            override suspend fun listActivePlugins() = listOf(ActiveMetadataPlugin("miss.plugin", "Miss"))
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ): List<PluginMetaCandidate> {
+                missCalls.incrementAndGet()
+                return emptyList()
+            }
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = throw UnsupportedOperationException()
+        }
+        val scannerB = LibraryScanner(
+            database = db,
+            prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+            tmdbProvider = newTmdbProvider(apiKey = ""),
+            metadataPluginProvider = MetadataPluginProvider(
+                bridge = missBridge,
+                backgroundMinSpacingMs = 0L,
+                clock = { nowMs.get() },
+                lookupCache = lookupCache,
+            ),
+            clock = { nowMs.get() },
+        )
+        val missVideo = listOf(DiscoveredVideo("m1", "UnknownIndieFilm.2025.1080p.mkv", 500_000L, 1_000L, etag = "e1"))
+        scannerB.scanSourceAndAwait(fakeDriver(WebDavSource.ID, SourceKind.WEBDAV, missVideo), fullRescan = false)
+        assertEquals(1, missCalls.get())
+
+        // 1 hour later, unchanged file -> incremental scan MUST NOT call plugin again
+        nowMs.addAndGet(60L * 60L * 1000L)
+        scannerB.scanSourceAndAwait(fakeDriver(WebDavSource.ID, SourceKind.WEBDAV, missVideo), fullRescan = false)
+        assertEquals("24h miss cache must prevent duplicate incremental plugin call", 1, missCalls.get())
+
+        // 24 hours later -> TTL expired -> incremental scan retries plugin
+        nowMs.addAndGet(24L * 60L * 60L * 1000L)
+        scannerB.scanSourceAndAwait(fakeDriver(WebDavSource.ID, SourceKind.WEBDAV, missVideo), fullRescan = false)
+        assertEquals("Expired 24h miss cache must allow retry", 2, missCalls.get())
+    }
+
+    @Test
+    fun metadataPluginProvider_discardsDetailWithMismatchedIdOrKind(): Unit = runBlocking {
+        var returnWrongKind = false
+        val bridge = object : MetadataPluginBridge {
+            override suspend fun listActivePlugins() = listOf(ActiveMetadataPlugin("com.bad.mismatch", "Mismatch"))
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = listOf(PluginMetaCandidate(id = "expected-id", kind = "movie", title = "雾港", year = 2025))
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = if (returnWrongKind) {
+                PluginMetaDetail(id = "expected-id", kind = "series", title = "雾港", year = 2025)
+            } else {
+                PluginMetaDetail(id = "other-id", kind = "movie", title = "雾港", year = 2025)
+            }
+        }
+        val provider = MetadataPluginProvider(bridge = bridge, backgroundMinSpacingMs = 0L)
+
+        // Wrong ID discarded in both matchWork and fetchDetailForFixMatch
+        assertNull(provider.matchWork(MatchQuery("雾港", null, 2025), TitleKind.MOVIE, bypassLookupCache = true))
+        assertNull(provider.fetchDetailForFixMatch("com.bad.mismatch", "expected-id", TitleKind.MOVIE))
+
+        // Wrong kind discarded in both matchWork and fetchDetailForFixMatch
+        returnWrongKind = true
+        assertNull(provider.matchWork(MatchQuery("雾港", null, 2025), TitleKind.MOVIE, bypassLookupCache = true))
+        assertNull(provider.fetchDetailForFixMatch("com.bad.mismatch", "expected-id", TitleKind.MOVIE))
+    }
+
+    @Test
+    fun fixMatchSearchFlow_emitsTmdbImmediately_andAppendsParallelPluginsWithinBudget(): Unit = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/3/configuration") -> MockResponse().setResponseCode(200)
+                        .setBody("""{"images":{"secure_base_url":"https://image.tmdb.org/t/p/"}}""")
+                    path.startsWith("/3/search/movie") -> MockResponse().setResponseCode(200)
+                        .setBody("""{"results":[{"id":157336,"title":"星际穿越","original_title":"Interstellar","release_date":"2014-11-05"}]}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val bridge = object : MetadataPluginBridge {
+            override suspend fun listActivePlugins() = listOf(
+                ActiveMetadataPlugin("p.slow", "Slow Plugin"),
+                ActiveMetadataPlugin("p.fast", "Fast Plugin"),
+            )
+
+            override suspend fun matchMetadata(
+                pluginId: String,
+                query: String,
+                year: Int?,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ): List<PluginMetaCandidate> = if (pluginId == "p.slow") {
+                delay(5_000L) // Exceeds 300ms total budget
+                listOf(PluginMetaCandidate(id = "slow-1", kind = "movie", title = "Too Late", year = 2025))
+            } else {
+                delay(80L) // Arrives AFTER TMDB, well within 300ms budget
+                listOf(PluginMetaCandidate(id = "fast-1", kind = "movie", title = "Fast Plugin Result", year = 2025))
+            }
+
+            override suspend fun metadataDetail(
+                pluginId: String,
+                id: String,
+                kind: TitleKind,
+                language: String,
+                timeoutMs: Long,
+            ) = PluginMetaDetail(id = id, kind = "movie", title = "Detail", year = 2025)
+        }
+
+        val manager = LibraryFixMatchManager(
+            database = db,
+            tmdbProvider = newTmdbProvider(apiKey = FAKE_TMDB_KEY),
+            metadataPluginProvider = MetadataPluginProvider(bridge = bridge, backgroundMinSpacingMs = 0L),
+            ioDispatcher = Dispatchers.IO,
+            clock = { 6_000_000L },
+        )
+
+        val t0 = System.nanoTime()
+        val emissionTimesMs = ArrayList<Long>()
+        val emissions = ArrayList<FixMatchSearchResult>()
+        manager.searchCandidatesFlow("星际穿越", TitleKind.MOVIE, totalPluginBudgetMs = 300L).collect { res ->
+            emissionTimesMs += (System.nanoTime() - t0) / 1_000_000L
+            emissions += res
+        }
+        val totalMs = (System.nanoTime() - t0) / 1_000_000L
+
+        assertEquals("Should emit TMDB immediately, then append fast plugin", 2, emissions.size)
+        val first = (emissions[0] as FixMatchSearchResult.Success).candidates
+        val second = (emissions[1] as FixMatchSearchResult.Success).candidates
+        assertEquals(listOf("tmdb:movie:157336"), first.map { it.titleKey })
+        assertEquals(listOf("tmdb:movie:157336", "meta:p.fast:movie:fast-1"), second.map { it.titleKey })
+        assertTrue(
+            "First emission (TMDB) must arrive before slow plugin timeout (t0=${emissionTimesMs[0]}ms)",
+            emissionTimesMs[0] < 200L,
+        )
+        assertTrue(
+            "Total search must respect 300ms plugin budget instead of waiting 5s for slow plugin (total=${totalMs}ms)",
+            totalMs < 1_500L,
+        )
+    }
+
+    @Test
+    fun pluginHostActiveMetadataCache_cachesUntilInvalidated(): Unit = runBlocking {
+        val host = PluginHost.get(app)
+        val prefs = InMemoryMetadataPluginPrefs()
+        val bridge = host.createMetadataPluginBridge(prefs)
+
+        host.invalidateMetadataPluginsCache()
+        val baseMisses = host.activeMetaCacheMissCountForTest
+
+        // First call computes once; repeated calls hit cache with zero DB/disk recomputation
+        val first = bridge.listActivePlugins()
+        assertEquals(baseMisses + 1, host.activeMetaCacheMissCountForTest)
+        val second = bridge.listActivePlugins()
+        assertEquals(first, second)
+        assertEquals(baseMisses + 1, host.activeMetaCacheMissCountForTest)
+
+        // Package change notification invalidates cache
+        host.notifyChanged()
+        bridge.listActivePlugins()
+        assertEquals(baseMisses + 2, host.activeMetaCacheMissCountForTest)
+
+        // Prefs reorder/toggle also invalidates cache automatically
+        prefs.setOrder(listOf("com.example.a"))
+        bridge.listActivePlugins()
+        assertEquals(baseMisses + 3, host.activeMetaCacheMissCountForTest)
     }
 
     companion object {

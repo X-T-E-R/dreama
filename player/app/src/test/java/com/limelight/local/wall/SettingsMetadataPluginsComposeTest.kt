@@ -5,11 +5,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import com.limelight.local.library.FixMatchCandidate
 import com.limelight.local.library.InMemoryMetadataPluginPrefs
 import com.limelight.local.library.InstalledMetadataPluginInfo
@@ -158,5 +160,29 @@ class SettingsMetadataPluginsComposeTest {
         composeRule.onNodeWithText("雾港").performClick()
         assertEquals("meta:com.example.douban:movie:db-fog", clickedKey)
         assertTrue(pluginCand.isFromPlugin)
+    }
+
+    @Test
+    fun settingsMetadataPluginsPane_activeOrdinalCountsOnlyActiveEnabledPlugins() {
+        val entries = listOf(
+            MetadataPluginEntry("p.off", "已关闭插件", enabledInMetadata = false, packageEnabled = true),
+            MetadataPluginEntry("p.first", "豆瓣资料", enabledInMetadata = true, packageEnabled = true),
+            MetadataPluginEntry("p.pkgOff", "停用包插件", enabledInMetadata = true, packageEnabled = false),
+            MetadataPluginEntry("p.second", "Bangumi", enabledInMetadata = true, packageEnabled = true),
+        )
+        composeRule.setContent {
+            SettingsMetadataPluginsPane(
+                plugins = entries,
+                onToggleEnabled = { _, _ -> },
+                onMoveUp = {},
+                onMoveDown = {},
+                onBack = {},
+            )
+        }
+        composeRule.onNodeWithText("已关闭").assertIsDisplayed()
+        composeRule.onNodeWithText("已在插件管理里停用").assertIsDisplayed()
+        composeRule.onNodeWithText("已开启 · 排在 TMDB 后第 1 位").assertIsDisplayed()
+        composeRule.onNode(hasScrollAction()).performScrollToKey("meta-plugin:p.second")
+        composeRule.onNodeWithText("已开启 · 排在 TMDB 后第 2 位").assertIsDisplayed()
     }
 }

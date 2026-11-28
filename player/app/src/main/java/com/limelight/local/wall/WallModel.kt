@@ -43,6 +43,7 @@ import com.limelight.local.library.MetadataPluginProvider
 import com.limelight.local.library.PluginFavoriteKey
 import com.limelight.local.library.PluginShelfDescriptor
 import com.limelight.local.library.ScanProgress
+import com.limelight.local.library.SharedPrefsMetadataPluginLookupCache
 import com.limelight.local.library.SharedPrefsMetadataPluginPrefs
 import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleEpisodeEntity
@@ -206,6 +207,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             val nextDisabled = if (enabled) currentDisabled - pluginId else currentDisabled + pluginId
             metadataPluginPrefs.setDisabledIds(nextDisabled)
         }
+        pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
     }
 
@@ -215,6 +217,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
         }
+        pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
     }
 
@@ -224,6 +227,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
         }
+        pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
     }
 
@@ -512,6 +516,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     suspend fun fixMatchSearch(query: String, kind: TitleKind): FixMatchSearchResult =
         getOrCreateFixMatchManager().searchCandidates(query, kind)
 
+    fun fixMatchSearchFlow(query: String, kind: TitleKind): Flow<FixMatchSearchResult> = kotlinx.coroutines.flow.flow {
+        getOrCreateFixMatchManager().searchCandidatesFlow(query, kind).collect { emit(it) }
+    }
+
     suspend fun fixMatchLookupById(digits: String, kind: TitleKind): FixMatchIdLookupResult =
         getOrCreateFixMatchManager().lookupByTmdbId(digits, kind)
 
@@ -614,10 +622,18 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             ) { pkgs, insts, pendingIds, _ -> Triple(pkgs, insts, pendingIds) }
                 .collect { (pkgs, insts, pendingIds) ->
                     refreshPluginRepos()
-                    val installedPluginIds = pkgs.mapTo(HashSet()) { it.pluginId }
+                    val playbackPluginIds = pkgs
+                        .asSequence()
+                        .filter { pkg ->
+                            val manifest = runCatching {
+                                com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson)
+                            }.getOrNull()
+                            manifest?.isMetadataOnly != true
+                        }
+                        .mapTo(HashSet()) { it.pluginId }
                     knownPluginSourceIds.value = insts
                         .asSequence()
-                        .filter { it.pluginId in installedPluginIds }
+                        .filter { it.pluginId in playbackPluginIds }
                         .mapTo(HashSet()) { PluginMediaSource.sourceIdFor(it.instanceId) }
                     val reconciled = pluginManager.reconcile(pkgs, insts, pendingIds)
                     // Clear transient in-memory runtime caches only; disabled plugins keep their
@@ -1012,12 +1028,15 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
             }
             metadataPluginPrefs.removePlugin(entity.pluginId)
+            LibraryScanner.getIfInitialized()?.invalidateMetadataPluginCache(entity.pluginId)
+                ?: SharedPrefsMetadataPluginLookupCache.create(getApplication()).invalidatePlugin(entity.pluginId)
             instSourceIds
         }
         removedSourceIds.forEach { sid ->
             shelves.remove(sid)
             cachedPluginShelves.remove(sid)
         }
+        pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
         pluginHost.notifyChanged()
         reconcileHomeRowsAsync()

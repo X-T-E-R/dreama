@@ -7,7 +7,13 @@ import com.limelight.local.plugin.PluginMetaIds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Standard TMDB movie/TV genre IDs mapped to localized display names for search result cards. */
@@ -257,98 +263,151 @@ class LibraryFixMatchManager(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val onPrefetchPoster: (suspend (String) -> Unit)? = null,
 ) {
-    suspend fun searchCandidates(
+    /**
+     * Progressive Fix Match search (`P7 R1 #4`):
+     * - Queries TMDB and all enabled metadata plugins **in parallel** (plugins share a total wall-clock
+     *   budget of [totalPluginBudgetMs], default 10 s).
+     * - Emits TMDB candidates **immediately** as soon as TMDB responds without waiting for slow plugins.
+     * - Appends each plugin's deduplicated candidates below TMDB as they arrive (never reordering
+     *   already-emitted rows under the ray).
+     * - When TMDB is offline/key-missing/rejected, emits plugin candidates as soon as the first
+     *   non-empty plugin responds; only emits the TMDB error if all plugins also return nothing.
+     */
+    fun searchCandidatesFlow(
         rawQuery: String,
         kind: TitleKind,
         maxResults: Int = MAX_SEARCH_CANDIDATES,
-    ): FixMatchSearchResult = withContext(ioDispatcher) {
+        totalPluginBudgetMs: Long = MetadataPluginProvider.FIX_MATCH_TOTAL_BUDGET_MS,
+    ): Flow<FixMatchSearchResult> = channelFlow {
         val (cleanTitle, year) = FixMatchQueryHelper.splitQueryAndYear(rawQuery)
-        if (cleanTitle.isEmpty()) return@withContext FixMatchSearchResult.Success(emptyList())
+        if (cleanTitle.isEmpty()) {
+            send(FixMatchSearchResult.Success(emptyList()))
+            return@channelFlow
+        }
         val lang = tmdbProvider.currentLanguage()
         val hasTmdbKey = tmdbProvider.client.config.effectiveApiKey().isNotEmpty()
         val pluginProvider = metadataPluginProvider
 
-        coroutineScope {
-            val tmdbDeferred = async {
-                if (!hasTmdbKey) {
-                    FixMatchSearchResult.KeyMissing
-                } else {
-                    suspend fun runQuery(q: String, y: Int?): TmdbLookupOutcome<List<TmdbSearchCandidate>> =
-                        if (kind == TitleKind.MOVIE) tmdbProvider.searchMovies(q, y, lang)
-                        else tmdbProvider.searchTv(q, y, lang)
+        val tmdbDeferred = async {
+            if (!hasTmdbKey) {
+                FixMatchSearchResult.KeyMissing
+            } else {
+                suspend fun runQuery(q: String, y: Int?): TmdbLookupOutcome<List<TmdbSearchCandidate>> =
+                    if (kind == TitleKind.MOVIE) tmdbProvider.searchMovies(q, y, lang)
+                    else tmdbProvider.searchTv(q, y, lang)
 
-                    var outcome = runQuery(cleanTitle, year)
-                    if (year != null && outcome is TmdbLookupOutcome.Found && outcome.value.isEmpty()) {
-                        val fallback = runQuery(cleanTitle, null)
-                        if (fallback is TmdbLookupOutcome.Found) {
-                            outcome = fallback
-                        }
-                    }
-                    when (outcome) {
-                        is TmdbLookupOutcome.Found -> {
-                            val mapped = outcome.value.take(maxResults).map { c ->
-                                FixMatchCandidate(
-                                    tmdbId = c.id,
-                                    kind = c.kind,
-                                    title = c.title,
-                                    originalTitle = c.originalTitle,
-                                    year = c.year,
-                                    genres = TmdbGenreNames.localized(c.genreIds, lang),
-                                    overview = c.overview,
-                                    posterPath = c.posterPath,
-                                )
-                            }
-                            FixMatchSearchResult.Success(mapped)
-                        }
-                        TmdbLookupOutcome.NotFound -> FixMatchSearchResult.Success(emptyList())
-                        TmdbLookupOutcome.Unavailable -> {
-                            when {
-                                tmdbProvider.client.config.effectiveApiKey().isEmpty() -> FixMatchSearchResult.KeyMissing
-                                tmdbProvider.client.status.value is TmdbStatus.KeyRejected -> FixMatchSearchResult.KeyRejected
-                                else -> FixMatchSearchResult.OfflineOrError
-                            }
-                        }
+                var outcome = runQuery(cleanTitle, year)
+                if (year != null && outcome is TmdbLookupOutcome.Found && outcome.value.isEmpty()) {
+                    val fallback = runQuery(cleanTitle, null)
+                    if (fallback is TmdbLookupOutcome.Found) {
+                        outcome = fallback
                     }
                 }
-            }
-
-            val pluginDeferred = async {
-                pluginProvider?.searchForFixMatch(
-                    query = cleanTitle,
-                    year = year,
-                    kind = kind,
-                    language = lang.code,
-                ).orEmpty()
-            }
-
-            val tmdbResult = tmdbDeferred.await()
-            val pluginCandidates = pluginDeferred.await()
-
-            when (tmdbResult) {
-                is FixMatchSearchResult.Success -> {
-                    val seenKeys = tmdbResult.candidates.mapTo(HashSet()) { it.titleKey }
-                    val merged = ArrayList<FixMatchCandidate>(tmdbResult.candidates.size + pluginCandidates.size)
-                    // Spec: TMDB candidates ALWAYS appear first, followed by enabled metadata plugins in order.
-                    merged += tmdbResult.candidates
-                    for (pc in pluginCandidates) {
-                        if (seenKeys.add(pc.titleKey)) {
-                            merged += pc
+                when (outcome) {
+                    is TmdbLookupOutcome.Found -> {
+                        val mapped = outcome.value.take(maxResults).map { c ->
+                            FixMatchCandidate(
+                                tmdbId = c.id,
+                                kind = c.kind,
+                                title = c.title,
+                                originalTitle = c.originalTitle,
+                                year = c.year,
+                                genres = TmdbGenreNames.localized(c.genreIds, lang),
+                                overview = c.overview,
+                                posterPath = c.posterPath,
+                            )
                         }
+                        FixMatchSearchResult.Success(mapped)
                     }
-                    FixMatchSearchResult.Success(merged)
-                }
-                else -> {
-                    // When TMDB is offline/missing/rejected, still show enabled metadata plugin candidates if found.
-                    if (pluginCandidates.isNotEmpty()) {
-                        val seenKeys = HashSet<String>()
-                        FixMatchSearchResult.Success(pluginCandidates.filter { seenKeys.add(it.titleKey) })
-                    } else {
-                        tmdbResult
+                    TmdbLookupOutcome.NotFound -> FixMatchSearchResult.Success(emptyList())
+                    TmdbLookupOutcome.Unavailable -> {
+                        when {
+                            tmdbProvider.client.config.effectiveApiKey().isEmpty() -> FixMatchSearchResult.KeyMissing
+                            tmdbProvider.client.status.value is TmdbStatus.KeyRejected -> FixMatchSearchResult.KeyRejected
+                            else -> FixMatchSearchResult.OfflineOrError
+                        }
                     }
                 }
             }
         }
-    }
+
+        // Start parallel plugin queries immediately and feed each arriving batch into an unbounded channel
+        val pluginChannel = Channel<List<FixMatchCandidate>>(Channel.UNLIMITED)
+        val pluginProducer = launch {
+            try {
+                if (pluginProvider != null) {
+                    pluginProvider.searchForFixMatchFlow(
+                        query = cleanTitle,
+                        year = year,
+                        kind = kind,
+                        language = lang.code,
+                        totalBudgetMs = totalPluginBudgetMs,
+                    ).collect { batch ->
+                        pluginChannel.trySend(batch)
+                    }
+                }
+            } finally {
+                pluginChannel.close()
+            }
+        }
+
+        // Wait for TMDB first so TMDB results ALWAYS lead and appear immediately upon arrival
+        val tmdbResult = tmdbDeferred.await()
+        val seenKeys = LinkedHashSet<String>()
+        val merged = ArrayList<FixMatchCandidate>()
+        var emittedSuccess = false
+
+        if (tmdbResult is FixMatchSearchResult.Success) {
+            for (c in tmdbResult.candidates) {
+                if (seenKeys.add(c.titleKey)) {
+                    merged += c
+                }
+            }
+            // Also drain any plugin batches that ALREADY arrived while TMDB was in flight
+            while (true) {
+                val readyBatch = pluginChannel.tryReceive().getOrNull() ?: break
+                for (pc in readyBatch) {
+                    if (seenKeys.add(pc.titleKey)) {
+                        merged += pc
+                    }
+                }
+            }
+            send(FixMatchSearchResult.Success(merged.toList()))
+            emittedSuccess = true
+        }
+
+        // Stream remaining plugin batches as they finish within the shared total budget
+        for (batch in pluginChannel) {
+            var addedAny = false
+            for (pc in batch) {
+                if (seenKeys.add(pc.titleKey)) {
+                    merged += pc
+                    addedAny = true
+                }
+            }
+            if (addedAny) {
+                send(FixMatchSearchResult.Success(merged.toList()))
+                emittedSuccess = true
+            }
+        }
+        pluginProducer.join()
+
+        if (!emittedSuccess) {
+            send(tmdbResult)
+        }
+    }.flowOn(ioDispatcher)
+
+    suspend fun searchCandidates(
+        rawQuery: String,
+        kind: TitleKind,
+        maxResults: Int = MAX_SEARCH_CANDIDATES,
+        totalPluginBudgetMs: Long = MetadataPluginProvider.FIX_MATCH_TOTAL_BUDGET_MS,
+    ): FixMatchSearchResult = searchCandidatesFlow(
+        rawQuery = rawQuery,
+        kind = kind,
+        maxResults = maxResults,
+        totalPluginBudgetMs = totalPluginBudgetMs,
+    ).last()
 
     suspend fun lookupByTmdbId(
         rawDigits: String,
