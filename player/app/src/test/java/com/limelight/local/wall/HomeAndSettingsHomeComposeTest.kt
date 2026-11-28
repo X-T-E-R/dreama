@@ -503,4 +503,88 @@ class HomeAndSettingsHomeComposeTest {
         composeRule.waitForIdle()
         assertTrue(HomeRowIds.RECENT in disposedRowIds)
     }
+
+    /** P6 R2 residual #3: loading plugin skeleton renders at its configured position in home_rows and is suppressed when all rows of that plugin are disabled. */
+    @Test
+    fun homeScreenContent_placesLoadingSkeletonAtConfiguredPosition_andSuppressesWhenDisabled() {
+        val enabledPlugin = fakePluginSource("plugin:jf", "Jellyfin")
+        val disabledPlugin = fakePluginSource("plugin:plex", "Plex")
+        val jfRowId = HomeRowIds.sourceShelf("plugin:jf", "latest")
+        val plexRowId = HomeRowIds.sourceShelf("plugin:plex", "movies")
+        // Put Jellyfin ABOVE Movies (pos 1) and disable Plex completely (pos 3)
+        val configuredRows = listOf(
+            HomeRowEntity(HomeRowIds.RECENT, 0, enabled = true),
+            HomeRowEntity(jfRowId, 1, enabled = true),
+            HomeRowEntity(HomeRowIds.MOVIES, 2, enabled = true),
+            HomeRowEntity(plexRowId, 3, enabled = false),
+        )
+        val snap = HomeLibrarySnapshot(
+            loadedOnce = true,
+            recent = listOf(LibraryTitleCardRow("m1", TitleKind.MOVIE.name, "沙丘", 2021, 8.2f, 5000, null, 100L)),
+            movies = listOf(LibraryTitleCardRow("m2", TitleKind.MOVIE.name, "星际穿越", 2014, 8.6f, 9000, null, 200L)),
+            nonEmptyRowIds = setOf(HomeRowIds.RECENT, HomeRowIds.MOVIES),
+        )
+        val listState = androidx.compose.foundation.lazy.LazyListState()
+
+        composeRule.setContent {
+            DesignCanvas {
+                HomeScreenContent(
+                    homeRows = configuredRows,
+                    libraryState = snap,
+                    pluginShelves = emptyList(),
+                    loadingPluginSources = listOf(enabledPlugin, disabledPlugin),
+                    uncachedFailedPluginSources = emptyList(),
+                    pluginSourcesSettled = false,
+                    activeScanSourceName = null,
+                    activeScanProgress = null,
+                    homeComputers = emptyList(),
+                    discoveredWebDav = null,
+                    tmdbClient = null,
+                    listState = listState,
+                    sourceById = {
+                        when (it) {
+                            "plugin:jf" -> enabledPlugin
+                            "plugin:plex" -> disabledPlugin
+                            else -> null
+                        }
+                    },
+                    sourceNameFor = { "本机" },
+                    onPlayUpNext = {},
+                    onOpenUpNextDetail = {},
+                    onOpenLibraryTitle = {},
+                    onPlayOtherVideo = {},
+                    onOpenLibraryTab = {},
+                    onOpenPluginItem = { _, _ -> },
+                    onOpenPluginShelfCategory = {},
+                    onConnectComputer = {},
+                    onOpenCastTab = {},
+                    onOpenEditHome = {},
+                    onEditWebDav = {},
+                    onRequestStorage = {},
+                    navBar = {},
+                )
+            }
+        }
+
+        val verticalList = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+        // Disabled plugin must NOT emit any loading skeleton row!
+        assertEquals(0, composeRule.onAllNodesWithText("Plex").fetchSemanticsNodes().size)
+
+        // Verify Jellyfin loading skeleton sits strictly between RECENT and MOVIES in LazyColumn layout order
+        composeRule.onNode(verticalList).performScrollToKey("plugin:jf/loading")
+        composeRule.onNodeWithText("Jellyfin").assertIsDisplayed()
+        val visibleKeys = listState.layoutInfo.visibleItemsInfo.map { it.key.toString() }
+        val jfIndex = visibleKeys.indexOf("plugin:jf/loading")
+        val moviesIndex = visibleKeys.indexOf(HomeRowIds.MOVIES)
+        assertTrue("Expected plugin:jf/loading in visible items: $visibleKeys", jfIndex >= 0)
+        if (moviesIndex >= 0) {
+            assertTrue("Expected Jellyfin loading skeleton ($jfIndex) BEFORE Movies ($moviesIndex)", jfIndex < moviesIndex)
+        } else {
+            // Scroll to MOVIES and verify its index > jf's absolute item index
+            val jfAbsoluteIndex = listState.layoutInfo.visibleItemsInfo[jfIndex].index
+            composeRule.onNode(verticalList).performScrollToKey(HomeRowIds.MOVIES)
+            val moviesAbsIndex = listState.layoutInfo.visibleItemsInfo.first { it.key == HomeRowIds.MOVIES }.index
+            assertTrue("Expected Jellyfin ($jfAbsoluteIndex) BEFORE Movies ($moviesAbsIndex)", jfAbsoluteIndex < moviesAbsIndex)
+        }
+    }
 }

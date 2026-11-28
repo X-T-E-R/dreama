@@ -622,4 +622,143 @@ class HomeRowsLogicAndRoomTest {
 
         assertTrue("Revision signals must differ: sig1=$sig1 sig2=$sig2", sig1 != sig2)
     }
+
+    /** P6 R2 residual #1: deleting a plugin instance/package deletes its title_prefs prefix cleanly without touching other keys. */
+    @Test
+    fun titlePrefsDeleteByPrefix_removesPluginPrefsOnly() = runBlocking {
+        val jf1 = PluginFavoriteKey.encode("plugin:jf", "item1")
+        val jf2 = PluginFavoriteKey.encode("plugin:jf", "item2")
+        val otherPlugin = PluginFavoriteKey.encode("plugin:emby", "item1")
+        val libMovie = "tmdb:movie:100"
+
+        db.titlePrefs().setFavorite(jf1, 100L)
+        db.titlePrefs().setFavorite(jf2, 200L)
+        db.titlePrefs().setFavorite(otherPlugin, 300L)
+        db.titlePrefs().setFavorite(libMovie, 400L)
+
+        val deleted = db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix("plugin:jf"))
+        assertEquals(2, deleted)
+        assertNull(db.titlePrefs().get(jf1))
+        assertNull(db.titlePrefs().get(jf2))
+        assertEquals(300L, db.titlePrefs().get(otherPlugin)?.favoriteAt)
+        assertEquals(400L, db.titlePrefs().get(libMovie)?.favoriteAt)
+    }
+
+    /**
+     * P6 R2 residual #4 (adopted from P6R2ReviewProbeTest): 16-case series SQL semantics edge cases
+     * verifying specials-only, unnumbered per-file, multi-version latest progress, missing watched
+     * version, zero-duration progress, season=null == 1, episode=0, span E1-E2, tie updatedAt, and
+     * newer resumable overriding older watched.
+     */
+    @Test
+    fun seriesSqlEdgeCases_16CasesMatchLatestProgressSemantics() = runBlocking {
+        val localSrc = LocalVideoSource.ID
+        val webdavSrc = WebDavSource.ID
+        fun series(key: String, added: Long) = TitleEntity(
+            titleKey = key,
+            kind = TitleKind.SERIES.name,
+            title = key,
+            language = "zh-CN",
+            provider = "TMDB",
+            fetchedAt = 1,
+            addedAt = 1,
+            lastAddedAt = added,
+        )
+        fun f(src: String, id: String, key: String, s: Int?, e: Int?, end: Int? = null, missing: Long? = null) =
+            LibraryFileEntity(
+                sourceId = src,
+                itemId = id,
+                folderPath = "/TV",
+                fileName = "$id.mkv",
+                sizeBytes = 100,
+                modifiedAt = 1,
+                parsedTitle = key,
+                guessKind = GuessKind.EPISODE.name,
+                titleKey = key,
+                season = s,
+                episode = e,
+                episodeEnd = end,
+                matchState = MatchState.MATCHED.name,
+                matchSource = MatchSource.TMDB.name,
+                confidence = 1f,
+                locked = false,
+                firstSeenAt = 1,
+                lastSeenAt = 1,
+                missingSince = missing,
+            )
+        fun watched(src: String, id: String, at: Long) = WatchProgress(src, id, id, 3_000_000L, 3_000_000L, at)
+        fun resumable(src: String, id: String, at: Long) = WatchProgress(src, id, id, 600_000L, 3_000_000L, at)
+
+        val keys = (1..16).map { "tv:e$it" }
+        db.titles().upsertAll(keys.mapIndexed { i, k -> series(k, 1000L - i) })
+        val files = listOf(
+            f(localSrc, "e1a", "tv:e1", 0, 1),                                        // only specials, unwatched -> include
+            f(localSrc, "e2a", "tv:e2", 0, 1),                                        // only specials, watched -> exclude
+            f(localSrc, "e3a", "tv:e3", 1, 1), f(localSrc, "e3b", "tv:e3", 0, 1),     // regular watched + special unwatched -> exclude
+            f(localSrc, "e4a", "tv:e4", 1, null), f(localSrc, "e4b", "tv:e4", 1, null), // unnumbered, one watched -> include
+            f(localSrc, "e5a", "tv:e5", 1, null), f(localSrc, "e5b", "tv:e5", 1, null), // unnumbered both watched -> exclude
+            f(localSrc, "e6a", "tv:e6", 1, 1), f(webdavSrc, "e6b", "tv:e6", 1, 1),    // multi-version, one watched other untouched -> exclude
+            f(localSrc, "e7a", "tv:e7", 1, 1, missing = 5), f(webdavSrc, "e7b", "tv:e7", 1, 1), // watched version missing -> include
+            f(localSrc, "e8a", "tv:e8", 1, 1),                                        // zero-duration progress -> include
+            f(localSrc, "e9a", "tv:e9", null, 1), f(webdavSrc, "e9b", "tv:e9", 1, 1), // season null == season 1 slot -> exclude
+            f(localSrc, "e10a", "tv:e10", 1, 1, missing = 5),                         // all missing -> exclude
+            f(localSrc, "e11a", "tv:e11", 1, 0), f(localSrc, "e11b", "tv:e11", 1, 0), // episode 0 treated per-file -> include
+            f(localSrc, "e12a", "tv:e12", 1, 1, end = 2),                             // span E1-E2 watched -> exclude
+            f(localSrc, "e13a", "tv:e13", 1, 1), f(webdavSrc, "e13b", "tv:e13", 1, 1), // older watched, newer resumable -> include
+            f(localSrc, "e14a", "tv:e14", 1, 1), f(webdavSrc, "e14b", "tv:e14", 1, 1), // tie updatedAt watched vs resumable -> exclude
+            f(localSrc, "e15a", "tv:e15", 1, 1, missing = 5), f(localSrc, "e15b", "tv:e15", 0, 1), // regular missing, special present -> include
+            f(localSrc, "e16a", "tv:e16", 1, 1), f(webdavSrc, "e16b", "tv:e16", 1, 1), // newer watched, older resumable -> exclude
+        )
+        db.libraryFiles().upsertAll(files)
+        listOf(
+            watched(localSrc, "e2a", 10), watched(localSrc, "e3a", 10), watched(localSrc, "e4a", 10),
+            watched(localSrc, "e5a", 10), watched(localSrc, "e5b", 10), watched(localSrc, "e6a", 10),
+            watched(localSrc, "e7a", 10), WatchProgress(localSrc, "e8a", "x", 0, 0, 10),
+            watched(localSrc, "e9a", 10), watched(localSrc, "e10a", 10), watched(localSrc, "e11a", 10),
+            watched(localSrc, "e12a", 10), watched(localSrc, "e13a", 10), resumable(webdavSrc, "e13b", 20),
+            watched(localSrc, "e14a", 10), resumable(webdavSrc, "e14b", 10),
+            watched(localSrc, "e16a", 20), resumable(webdavSrc, "e16b", 10),
+        ).forEach { db.progress().upsert(it) }
+
+        val expected = setOf("tv:e1", "tv:e4", "tv:e7", "tv:e8", "tv:e11", "tv:e13", "tv:e15")
+        assertEquals(expected, db.titles().queryHomeUnwatchedSeries(100).map { it.titleKey }.toSet())
+        assertEquals(expected, db.titles().listExistingUnwatchedSeriesKeys(keys).toSet())
+    }
+
+    /** P6 R2 residual #4: 20,000-file timing upper-bound with 3x1000-ep fully watched multi-version series. */
+    @Test
+    fun seriesSqlTiming_20kFilesWith3FullyWatched1000EpSeries_staysFast() = runBlocking {
+        val titles = ArrayList<TitleEntity>()
+        val files = ArrayList<LibraryFileEntity>(20_000)
+        val prog = ArrayList<WatchProgress>(3_000)
+        for (m in 1..3) {
+            val k = "tv:mega$m"
+            titles += TitleEntity(k, TitleKind.SERIES.name, title = k, language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = 1_000_000L + m)
+            for (ep in 1..1000) {
+                val s = (ep - 1) / 100 + 1
+                val e = (ep - 1) % 100 + 1
+                files += LibraryFileEntity(LocalVideoSource.ID, "${k}_l$ep", "/TV", "${k}_l$ep.mkv", 100, 1, parsedTitle = k, guessKind = GuessKind.EPISODE.name, titleKey = k, season = s, episode = e, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1)
+                files += LibraryFileEntity(WebDavSource.ID, "${k}_w$ep", "/TV", "${k}_w$ep.mkv", 100, 1, parsedTitle = k, guessKind = GuessKind.EPISODE.name, titleKey = k, season = s, episode = e, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1)
+                prog += WatchProgress(LocalVideoSource.ID, "${k}_l$ep", "${k}_l$ep", 3_000_000L, 3_000_000L, 10_000L + ep)
+            }
+        }
+        for (i in 1..280) {
+            val k = "tv:s$i"
+            titles += TitleEntity(k, TitleKind.SERIES.name, title = k, language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = i.toLong())
+            for (ep in 1..50) {
+                files += LibraryFileEntity(LocalVideoSource.ID, "${k}_$ep", "/TV", "${k}_$ep.mkv", 100, 1, parsedTitle = k, guessKind = GuessKind.EPISODE.name, titleKey = k, season = 1, episode = ep, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1)
+            }
+        }
+        assertEquals(20_000, files.size)
+        db.titles().upsertAll(titles)
+        for (c in files.chunked(2000)) db.libraryFiles().upsertAll(c)
+        prog.forEach { db.progress().upsert(it) }
+
+        repeat(2) { db.titles().queryHomeUnwatchedSeries(30) } // warm
+        val t0 = System.nanoTime()
+        val top30 = db.titles().queryHomeUnwatchedSeries(30).map { it.titleKey }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertEquals((280 downTo 251).map { "tv:s$it" }, top30)
+        assertTrue("queryHomeUnwatchedSeries on 20k files took ${elapsedMs}ms (> 3000ms)", elapsedMs < 3000L)
+    }
 }

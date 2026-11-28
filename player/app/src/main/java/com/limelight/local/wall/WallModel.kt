@@ -943,6 +943,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             instSourceIds.forEach { sid ->
                 db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sid))
                 db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
+                db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
             }
             instSourceIds
         }
@@ -962,6 +963,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             val db = WallDatabase.get(getApplication())
             db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sourceId))
             db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sourceId))
+            db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sourceId))
         }
         shelves.remove(sourceId)
         cachedPluginShelves.remove(sourceId)

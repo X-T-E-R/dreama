@@ -1046,6 +1046,9 @@ interface TitlePrefsDao {
     @Query("DELETE FROM title_prefs WHERE titleKey = :titleKey")
     suspend fun delete(titleKey: String)
 
+    @Query("DELETE FROM title_prefs WHERE SUBSTR(titleKey, 1, LENGTH(:prefix)) = :prefix")
+    suspend fun deleteByTitleKeyPrefix(prefix: String): Int
+
     /**
      * Merges [oldKey] preferences into [newKey] when a file's `titleKey` changes (e.g.
      * unmatched -> matched, or user Fix Match):

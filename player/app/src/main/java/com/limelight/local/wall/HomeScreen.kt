@@ -309,6 +309,27 @@ internal fun HomeScreenContent(
     val shelfByRowId = remember(pluginShelves) { pluginShelves.associateBy { it.rowId } }
     val orderedRows = remember(homeRows) { homeRows.sortedBy { it.position } }
 
+    // Place each loading plugin's skeleton at its first enabled configured row in `home_rows`,
+    // append at the bottom only when no rows for that plugin exist yet, and suppress completely
+    // when all stored rows for that plugin are disabled.
+    val (loadingByFirstEnabledRowId, unplacedLoadingSources) = remember(orderedRows, loadingPluginSources) {
+        val placed = LinkedHashMap<String, MediaSource>()
+        val unplaced = ArrayList<MediaSource>()
+        for (src in loadingPluginSources) {
+            val prefix = HomeRowIds.sourcePrefix(src.source.id)
+            val storedForSource = orderedRows.filter { it.rowId.startsWith(prefix) }
+            if (storedForSource.isEmpty()) {
+                unplaced += src
+            } else {
+                val firstEnabled = storedForSource.firstOrNull { it.enabled }
+                if (firstEnabled != null) {
+                    placed[firstEnabled.rowId] = src
+                }
+            }
+        }
+        placed to unplaced
+    }
+
     // Determine which enabled rows are actually non-empty and visible right now
     val visibleEnabledRows = remember(orderedRows, libraryState, shelfByRowId) {
         orderedRows.filter { row ->
@@ -351,7 +372,9 @@ internal fun HomeScreenContent(
     val hasAnyContent = visibleEnabledRows.isNotEmpty() || homeComputers.isNotEmpty()
     val hasAnyDisabledRows = orderedRows.any { !it.enabled }
     val isScanning = activeScanProgress?.running == true
-    val settled = libraryState.loadedOnce && pluginSourcesSettled
+    val effectivePluginSourcesSettled = pluginSourcesSettled ||
+        (loadingPluginSources.isNotEmpty() && loadingByFirstEnabledRowId.isEmpty() && unplacedLoadingSources.isEmpty())
+    val settled = libraryState.loadedOnce && effectivePluginSourcesSettled
     val hasActionableFailures = uncachedFailedPluginSources.any { (src, err) ->
         err !is SourceNeedsSetupException || src.source.kind != SourceKind.LOCAL
     }
@@ -426,100 +449,113 @@ internal fun HomeScreenContent(
                         }
                     }
 
-                    for (row in visibleEnabledRows) {
+                    for (row in orderedRows) {
+                        if (!row.enabled) continue
                         if (row.rowId == HomeRowIds.UP_NEXT && upNextMergedIntoHero) continue
                         when (row.rowId) {
-                            HomeRowIds.UP_NEXT -> item(HomeRowIds.UP_NEXT) {
-                                HomeUpNextStandaloneRow(
-                                    entries = libraryState.upNext,
-                                    tmdbClient = tmdbClient,
-                                    sourceById = sourceById,
-                                    rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
-                                    onRowHoverChanged = onRowHoverChanged,
-                                    onFlushRow = onFlushRow,
-                                    onRowDispose = onRowDispose,
-                                    onPlay = onPlayUpNext,
-                                )
+                            HomeRowIds.UP_NEXT -> if (libraryState.upNext.isNotEmpty()) {
+                                item(HomeRowIds.UP_NEXT) {
+                                    HomeUpNextStandaloneRow(
+                                        entries = libraryState.upNext,
+                                        tmdbClient = tmdbClient,
+                                        sourceById = sourceById,
+                                        rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
+                                        onRowHoverChanged = onRowHoverChanged,
+                                        onFlushRow = onFlushRow,
+                                        onRowDispose = onRowDispose,
+                                        onPlay = onPlayUpNext,
+                                    )
+                                }
                             }
-                            HomeRowIds.RECENT -> item(HomeRowIds.RECENT) {
-                                val scanProg = activeScanProgress
-                                HomeMergedPosterRow(
-                                    rowId = HomeRowIds.RECENT,
-                                    title = stringResource(R.string.home_section_recent),
-                                    items = libraryState.recent,
-                                    tmdbClient = tmdbClient,
-                                    onTitleClick = null,
-                                    trailingHeader = if (isScanning && activeScanSourceName != null) {
-                                        {
-                                            HomeScanProgressBadge(
-                                                sourceName = activeScanSourceName,
-                                                progress = scanProg,
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
-                                    onRowHoverChanged = onRowHoverChanged,
-                                    onFlushRow = onFlushRow,
-                                    onRowDispose = onRowDispose,
-                                    onClickTitle = onOpenLibraryTitle,
-                                )
+                            HomeRowIds.RECENT -> if (libraryState.recent.isNotEmpty()) {
+                                item(HomeRowIds.RECENT) {
+                                    val scanProg = activeScanProgress
+                                    HomeMergedPosterRow(
+                                        rowId = HomeRowIds.RECENT,
+                                        title = stringResource(R.string.home_section_recent),
+                                        items = libraryState.recent,
+                                        tmdbClient = tmdbClient,
+                                        onTitleClick = null,
+                                        trailingHeader = if (isScanning && activeScanSourceName != null) {
+                                            {
+                                                HomeScanProgressBadge(
+                                                    sourceName = activeScanSourceName,
+                                                    progress = scanProg,
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
+                                        onRowHoverChanged = onRowHoverChanged,
+                                        onFlushRow = onFlushRow,
+                                        onRowDispose = onRowDispose,
+                                        onClickTitle = onOpenLibraryTitle,
+                                    )
+                                }
                             }
-                            HomeRowIds.MOVIES -> item(HomeRowIds.MOVIES) {
-                                HomeMergedPosterRow(
-                                    rowId = HomeRowIds.MOVIES,
-                                    title = stringResource(R.string.home_section_movies),
-                                    items = libraryState.movies,
-                                    tmdbClient = tmdbClient,
-                                    onTitleClick = { onOpenLibraryTab(LibraryTab.MOVIES) },
-                                    rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
-                                    onRowHoverChanged = onRowHoverChanged,
-                                    onFlushRow = onFlushRow,
-                                    onRowDispose = onRowDispose,
-                                    onClickTitle = onOpenLibraryTitle,
-                                )
+                            HomeRowIds.MOVIES -> if (libraryState.movies.isNotEmpty()) {
+                                item(HomeRowIds.MOVIES) {
+                                    HomeMergedPosterRow(
+                                        rowId = HomeRowIds.MOVIES,
+                                        title = stringResource(R.string.home_section_movies),
+                                        items = libraryState.movies,
+                                        tmdbClient = tmdbClient,
+                                        onTitleClick = { onOpenLibraryTab(LibraryTab.MOVIES) },
+                                        rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
+                                        onRowHoverChanged = onRowHoverChanged,
+                                        onFlushRow = onFlushRow,
+                                        onRowDispose = onRowDispose,
+                                        onClickTitle = onOpenLibraryTitle,
+                                    )
+                                }
                             }
-                            HomeRowIds.SERIES -> item(HomeRowIds.SERIES) {
-                                HomeMergedPosterRow(
-                                    rowId = HomeRowIds.SERIES,
-                                    title = stringResource(R.string.home_section_series),
-                                    items = libraryState.series,
-                                    tmdbClient = tmdbClient,
-                                    onTitleClick = { onOpenLibraryTab(LibraryTab.SERIES) },
-                                    rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
-                                    onRowHoverChanged = onRowHoverChanged,
-                                    onFlushRow = onFlushRow,
-                                    onRowDispose = onRowDispose,
-                                    onClickTitle = onOpenLibraryTitle,
-                                )
+                            HomeRowIds.SERIES -> if (libraryState.series.isNotEmpty()) {
+                                item(HomeRowIds.SERIES) {
+                                    HomeMergedPosterRow(
+                                        rowId = HomeRowIds.SERIES,
+                                        title = stringResource(R.string.home_section_series),
+                                        items = libraryState.series,
+                                        tmdbClient = tmdbClient,
+                                        onTitleClick = { onOpenLibraryTab(LibraryTab.SERIES) },
+                                        rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
+                                        onRowHoverChanged = onRowHoverChanged,
+                                        onFlushRow = onFlushRow,
+                                        onRowDispose = onRowDispose,
+                                        onClickTitle = onOpenLibraryTitle,
+                                    )
+                                }
                             }
-                            HomeRowIds.FAVORITES -> item(HomeRowIds.FAVORITES) {
-                                HomeFavoritesRow(
-                                    items = libraryState.favorites,
-                                    tmdbClient = tmdbClient,
-                                    sourceById = sourceById,
-                                    lookupCachedPluginItem = lookupCachedPluginItem,
-                                    rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
-                                    onRowHoverChanged = onRowHoverChanged,
-                                    onFlushRow = onFlushRow,
-                                    onRowDispose = onRowDispose,
-                                    onOpenLibraryTitle = onOpenLibraryTitle,
-                                    onOpenPluginItem = onOpenPluginItem,
-                                )
+                            HomeRowIds.FAVORITES -> if (libraryState.favorites.isNotEmpty()) {
+                                item(HomeRowIds.FAVORITES) {
+                                    HomeFavoritesRow(
+                                        items = libraryState.favorites,
+                                        tmdbClient = tmdbClient,
+                                        sourceById = sourceById,
+                                        lookupCachedPluginItem = lookupCachedPluginItem,
+                                        rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
+                                        onRowHoverChanged = onRowHoverChanged,
+                                        onFlushRow = onFlushRow,
+                                        onRowDispose = onRowDispose,
+                                        onOpenLibraryTitle = onOpenLibraryTitle,
+                                        onOpenPluginItem = onOpenPluginItem,
+                                    )
+                                }
                             }
-                            HomeRowIds.OTHER -> item(HomeRowIds.OTHER) {
-                                HomeOtherVideosRow(
-                                    files = libraryState.otherVideos,
-                                    tmdbClient = tmdbClient,
-                                    sourceNameFor = sourceNameFor,
-                                    rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
-                                    onRowHoverChanged = onRowHoverChanged,
-                                    onFlushRow = onFlushRow,
-                                    onRowDispose = onRowDispose,
-                                    onTitleClick = { onOpenLibraryTab(LibraryTab.OTHER) },
-                                    onPlay = onPlayOtherVideo,
-                                )
+                            HomeRowIds.OTHER -> if (libraryState.otherVideos.isNotEmpty()) {
+                                item(HomeRowIds.OTHER) {
+                                    HomeOtherVideosRow(
+                                        files = libraryState.otherVideos,
+                                        tmdbClient = tmdbClient,
+                                        sourceNameFor = sourceNameFor,
+                                        rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
+                                        onRowHoverChanged = onRowHoverChanged,
+                                        onFlushRow = onFlushRow,
+                                        onRowDispose = onRowDispose,
+                                        onTitleClick = { onOpenLibraryTab(LibraryTab.OTHER) },
+                                        onPlay = onPlayOtherVideo,
+                                    )
+                                }
                             }
                             else -> {
                                 val desc = shelfByRowId[row.rowId]
@@ -537,13 +573,19 @@ internal fun HomeScreenContent(
                                             errorActionButtons = errorActionButtons,
                                         )
                                     }
+                                } else {
+                                    loadingByFirstEnabledRowId[row.rowId]?.let { loadingSrc ->
+                                        item("${loadingSrc.source.id}/loading") {
+                                            HomePluginLoadingRow(sourceName = loadingSrc.source.name)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Show skeleton rows for uncached plugin sources still fetching their shelves
-                    for (src in loadingPluginSources) {
+                    // Show skeleton rows at the bottom only for newly added plugin sources not yet in `home_rows`
+                    for (src in unplacedLoadingSources) {
                         item("${src.source.id}/loading") {
                             HomePluginLoadingRow(sourceName = src.source.name)
                         }

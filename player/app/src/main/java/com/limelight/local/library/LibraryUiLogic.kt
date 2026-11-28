@@ -460,21 +460,26 @@ object LibrarySeriesResolver {
                 val candidates = byEp[epNum].orEmpty()
                 val chosen = chooseEpisodeFile(candidates, effectivePreferredSourceId, rankBySource, unavailableSourceIds)
                 val alternates = candidates.filter { it !== chosen }
-                val ownProgress = progressByFile[chosen.sourceId to chosen.itemId]
-                val effectiveProgress = ownProgress ?: candidates
+                // Judge watched/resumable state by the single latest WatchProgress across ALL versions
+                // of this episode slot (matching Home SQL & UpNextResolver; tie on updatedAt favors watched).
+                val latestEntry = candidates
                     .mapNotNull { f -> progressByFile[f.sourceId to f.itemId]?.let { f to it } }
-                    .maxByOrNull { it.second.updatedAt }
-                    ?.let { (altFile, altProg) ->
-                        if (LibraryWatchState.isWatched(altProg)) {
-                            altProg
-                        } else if (altProg.resumable &&
-                            LibraryVersionSelector.areDurationsWithinTwoPercent(altFile, altProg, chosen, null)
-                        ) {
-                            altProg
-                        } else {
-                            null
-                        }
+                    .maxWithOrNull(
+                        compareBy<Pair<LibraryFileEntity, WatchProgress>>(
+                            { it.second.updatedAt },
+                            { if (LibraryWatchState.isWatched(it.second)) 1 else 0 },
+                            { if (it.first === chosen) 1 else 0 },
+                        ),
+                    )
+                val effectiveProgress = latestEntry?.let { (progFile, prog) ->
+                    when {
+                        progFile === chosen -> prog
+                        LibraryWatchState.isWatched(prog) -> prog
+                        LibraryWatchState.isResumable(prog) &&
+                            LibraryVersionSelector.areDurationsWithinTwoPercent(progFile, prog, chosen, null) -> prog
+                        else -> null
                     }
+                }
                 episodes += ResolvedEpisode(
                     seasonNumber = seasonNum,
                     episodeNumber = epNum,

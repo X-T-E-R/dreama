@@ -1291,6 +1291,68 @@ class LibraryUiLogicTest {
         job.cancel()
     }
 
+    /** P6 R2 residual #2: Series Detail judges episode watched/resumable state by the single latest WatchProgress across ALL versions of that episode slot. */
+    @Test
+    fun seriesResolver_usesLatestProgressAcrossAllVersionsForWatchedAndResumableState() {
+        val localEp1 = sampleEpFile(LocalVideoSource.ID, "ep1_local", season = 1, episode = 1, height = 2160)
+        val webdavEp1 = sampleEpFile(WebDavSource.ID, "ep1_wd", season = 1, episode = 1, height = 1080)
+        val localEp2 = sampleEpFile(LocalVideoSource.ID, "ep2_local", season = 1, episode = 2, height = 1080)
+        val sourceOrder = listOf(LocalVideoSource.ID, WebDavSource.ID)
+
+        // Case 1: chosen (local) has older resumable (t=100), alternate (webdav) has newer watched (t=200) -> MUST be watched!
+        val watchedByAlt = LibrarySeriesResolver.resolve(
+            files = listOf(localEp1, webdavEp1, localEp2),
+            seasonsMeta = emptyList(),
+            episodesMeta = emptyList(),
+            progressByFile = mapOf(
+                (LocalVideoSource.ID to "ep1_local") to WatchProgress(LocalVideoSource.ID, "ep1_local", "S01E01", 600_000L, 2_700_000L, 100L),
+                (WebDavSource.ID to "ep1_wd") to WatchProgress(WebDavSource.ID, "ep1_wd", "S01E01", 2_700_000L, 2_700_000L, 200L),
+            ),
+            prefs = null,
+            sourceOrder = sourceOrder,
+            unavailableSourceIds = emptySet(),
+        )
+        val ep1Watched = watchedByAlt.seasons.single().episodes.first { it.episodeNumber == 1 }
+        assertTrue("Newer watched alternate version must mark episode watched", ep1Watched.isWatched)
+        assertFalse(ep1Watched.isResumable)
+        assertEquals(2, watchedByAlt.primaryTarget?.episode?.episodeNumber)
+
+        // Case 2: chosen (local) has older watched (t=100), alternate (webdav) has newer resumable (t=200) -> MUST be unwatched/resumable!
+        val rewatchedByAlt = LibrarySeriesResolver.resolve(
+            files = listOf(localEp1, webdavEp1, localEp2),
+            seasonsMeta = emptyList(),
+            episodesMeta = emptyList(),
+            progressByFile = mapOf(
+                (LocalVideoSource.ID to "ep1_local") to WatchProgress(LocalVideoSource.ID, "ep1_local", "S01E01", 2_700_000L, 2_700_000L, 100L),
+                (WebDavSource.ID to "ep1_wd") to WatchProgress(WebDavSource.ID, "ep1_wd", "S01E01", 600_000L, 2_700_000L, 200L),
+            ),
+            prefs = null,
+            sourceOrder = sourceOrder,
+            unavailableSourceIds = emptySet(),
+        )
+        val ep1Resumable = rewatchedByAlt.seasons.single().episodes.first { it.episodeNumber == 1 }
+        assertFalse("Newer resumable alternate version must override older watched state", ep1Resumable.isWatched)
+        assertTrue(ep1Resumable.isResumable)
+        assertEquals(600_000L, ep1Resumable.progress?.positionMs)
+        assertEquals(1, rewatchedByAlt.primaryTarget?.episode?.episodeNumber)
+
+        // Case 3: tie on updatedAt (both t=100) between watched and resumable -> watched wins (matching Home SQL).
+        val tied = LibrarySeriesResolver.resolve(
+            files = listOf(localEp1, webdavEp1, localEp2),
+            seasonsMeta = emptyList(),
+            episodesMeta = emptyList(),
+            progressByFile = mapOf(
+                (LocalVideoSource.ID to "ep1_local") to WatchProgress(LocalVideoSource.ID, "ep1_local", "S01E01", 600_000L, 2_700_000L, 100L),
+                (WebDavSource.ID to "ep1_wd") to WatchProgress(WebDavSource.ID, "ep1_wd", "S01E01", 2_700_000L, 2_700_000L, 100L),
+            ),
+            prefs = null,
+            sourceOrder = sourceOrder,
+            unavailableSourceIds = emptySet(),
+        )
+        val ep1Tied = tied.seasons.single().episodes.first { it.episodeNumber == 1 }
+        assertTrue("Tie on updatedAt must favor watched state", ep1Tied.isWatched)
+    }
+
     private fun sampleMovieFile(
         sourceId: String,
         itemId: String,
