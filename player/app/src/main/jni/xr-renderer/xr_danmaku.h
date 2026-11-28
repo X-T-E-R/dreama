@@ -73,8 +73,25 @@ typedef struct {
     float pendingSurroundAzOffsetDeg;
     float pendingSurroundElevDeg;
     float pendingSurroundRadiusM;
+    int pendingSnapHasLayoutMeta;
+    int pendingSnapEffectivePos;
+    float pendingSnapZoneWidthDeg;
+    float pendingSnapZoneHeightDeg;
+    float pendingSnapTexMarginDeg;
     int pendingCount;
     DanmakuNativeItem pendingItems[DANMAKU_MAX_ITEMS];
+
+    // Authoritative resolved zone layout published from render thread -> Kotlin (under dm->lock)
+    int publishedLayoutValid;
+    int publishedLayoutLiveDrag;
+    int publishedLayoutReqPos;
+    int publishedLayoutReqArea;
+    int publishedLayoutReqRows;
+    float publishedLayoutReqFontDeg;
+    float publishedLayoutReqOverhangDeg;
+    float publishedLayoutReqGapDeg;
+    int publishedLayoutReqSurroundManual;
+    OverlayDanmakuZoneLayout publishedLayout;
 
     // Render-thread-only active playback state & shared pure-C frame pipeline
     DanmakuFramePipeline pipe;
@@ -175,14 +192,16 @@ typedef struct {
     float drawnAreaBotFrac;
     float drawnMidDistM;
     float drawnScreenCenterElevDeg;
+    float drawnScreenPitchDeg;
+    float drawnSubtitleBelowReserveDeg;
     OverlayDanmakuZoneLayout lastLayout;
     OverlayDepthLayers lastDepth;
     OverlaySurfaceGeom lastSurface;
     int lastSurfaceValid;
 
-    // Conical projection pass (conical SURROUND & hinged curved ABOVE/BELOW strips):
+    // Segmented projection pass (hinged curved ABOVE/BELOW strips, and cylinderless SURROUND):
     // renders into private mipmapped source textures (projSrcTex[2]) with trilinear/aniso
-    // filtering, then draws watertight trapezoid segments into per-eye narrowed-FOV projection
+    // filtering, then draws watertight flat segments into per-eye narrowed-FOV projection
     // swapchains sized for >= headset native px/deg. Falls back to cylinder/quad on GL/XR failure.
     OverlaySurroundAnchor surroundAnchor;
     int surroundReanchorPending;
@@ -253,6 +272,7 @@ struct XrCtx;
 
 void danmakuInit(struct XrCtx* ctx);
 void danmakuDestroy(struct XrCtx* ctx);
+void danmakuInvalidatePublishedLayout(struct XrCtx* ctx);
 void danmakuRenderEyes(struct XrCtx* ctx, XrPosef screenPose,
                        float screenWidth, float screenHeight,
                        float screenRadius, int screenCurved,

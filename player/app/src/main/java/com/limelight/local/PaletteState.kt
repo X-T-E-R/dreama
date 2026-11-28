@@ -11,6 +11,7 @@ import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.danmaku.DanmakuZoneLayout
+import com.limelight.local.danmaku.NativeDanmakuResolvedLayout
 import com.limelight.local.stream.DepthStrength
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
@@ -458,8 +459,11 @@ class PaletteController(
     /** G5a §6.13 / F3: current effective display aspect ratio, screen center elevation, measured depth, and active direct-drag axis. */
     var videoAspect: Float = 16f / 9f
     var screenCenterElevDeg: Float = 0.0f
+    var screenPitchDeg: Float? = null
     var contentPhiDeg: Float = 0.0f
     var dmZoneDragAxis: Int = XrShared.DMZONE_AXIS_NONE
+    var belowSubtitleReserveDeg: Float = 0.0f
+    var nativeDanmakuLayout: NativeDanmakuResolvedLayout? = null
     var isOpen: Boolean = false
         private set
 
@@ -560,28 +564,44 @@ class PaletteController(
     val danmakuControlsEnabled: Boolean
         get() = !danmakuGlUnavailable && !danmakuLoadFailed && (!danmakuSupported || global.danmakuOn)
 
-    /** Resolves current danmaku zone geometry matching native `xr_overlay.c` bit-for-bit. */
+    /** Resolves current danmaku zone geometry matching native `xr_overlay.c` (preferring native's live layout). */
     fun computeCurrentZoneLayout(): DanmakuZoneLayout {
+        val dm = DanmakuSettings.fromGlobalPalette(global)
+        val nativeLay = nativeDanmakuLayout
+        if (nativeLay != null && (nativeLay.liveDrag || nativeLay.matches(dm))) {
+            return nativeLay.layout
+        }
         val aspect = videoAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(global.screenFovDeg, aspect)
-        val dm = DanmakuSettings.fromGlobalPalette(global)
+        val roomOn = global.environment == PaletteEnvironment.THEATER
+        val curve = global.screenCurvaturePct / 100.0f
+        val effCurved = cylinderSupported && !roomOn && curve > DanmakuDepthMath.SCREEN_CURVE_EPS
+        val screenRadiusM = if (effCurved) {
+            DanmakuDepthMath.screenCurvatureRadius(global.screenDistM, curve)
+        } else {
+            0.0f
+        }
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = global.danmakuPosition,
             screenFovDeg = global.screenFovDeg,
             screenVFovDeg = vFov,
             screenCenterElevDeg = screenCenterElevDeg,
             cylinderSupported = cylinderSupported,
-            roomOn = global.environment == PaletteEnvironment.THEATER,
+            roomOn = roomOn,
             area = global.danmakuArea,
             fontDeg = dm.fontAngularDeg(),
             requestedOverhangDeg = global.activeDanmakuOverhangDeg(),
             requestedGapDeg = global.activeDanmakuGapDeg(),
             requestedRows = global.activeDanmakuRows(),
+            screenPitchDeg = screenPitchDeg,
             screenDistM = global.screenDistM,
+            belowTopOffsetDeg = belowSubtitleReserveDeg,
             surroundManual = global.dmSurroundManual,
             surroundAzOffsetDeg = global.dmSurroundAzOffsetDeg,
             surroundElevDeg = global.dmSurroundElevDeg,
             surroundRadiusM = global.dmSurroundRadiusM,
+            screenCurved = effCurved,
+            screenRadiusM = screenRadiusM,
         )
     }
 

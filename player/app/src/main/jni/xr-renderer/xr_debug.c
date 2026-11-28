@@ -350,7 +350,7 @@ void readStartKnobs(XrCtx* ctx) {
     readDepthCubicKnob(ctx);
     propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
     readWarpSepClampKnob(ctx);
-    propIntEvent(PROP_DM_PROJ, &ctx->dmProjEnabled, 1, "danmaku proj");
+    propIntEvent(PROP_DM_PROJ, &ctx->dmProjEnabled, 2, "danmaku proj");
     propIntEvent(PROP_DM_PROJMIP, &ctx->dmProjMipEnabled, 1, "danmaku proj mip");
     readLayerSamplingKnob(ctx, 1);
     readConvergenceOverrideKnob(ctx);
@@ -418,7 +418,7 @@ void pollCaptureRequest(XrCtx* ctx) {
     readDepthCubicKnob(ctx);
     propIntEvent(PROP_WARP_CUBIC, &ctx->warpCubic, 1, "warp cubic colour");
     readWarpSepClampKnob(ctx);
-    propIntEvent(PROP_DM_PROJ, &ctx->dmProjEnabled, 1, "danmaku proj");
+    propIntEvent(PROP_DM_PROJ, &ctx->dmProjEnabled, 2, "danmaku proj");
     propIntEvent(PROP_DM_PROJMIP, &ctx->dmProjMipEnabled, 1, "danmaku proj mip");
     readLayerSamplingKnob(ctx, 1);
     readConvergenceOverrideKnob(ctx);

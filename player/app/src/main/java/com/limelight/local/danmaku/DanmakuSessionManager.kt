@@ -11,9 +11,12 @@ import com.limelight.binding.video.XrShared
 import com.limelight.local.DiagnosticLogSanitizer
 import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.LocalSidecarResolver
+import com.limelight.local.PaletteController
+import com.limelight.local.PaletteEnvironment
 import com.limelight.local.PluginPlayerSession
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.plugin.DanmakuItem
+import com.limelight.local.stream.DepthStrength
 import java.io.Closeable
 import java.io.InputStream
 import java.util.Locale
@@ -24,6 +27,172 @@ import java.util.concurrent.atomic.AtomicLong
 /** Opens a non-plugin local or WebDAV sidecar `.xml` stream (implemented in audited host layer). */
 fun interface SidecarXmlStreamOpener {
     fun open(videoUri: Uri?, xmlUrl: String, headers: Map<String, String>): InputStream?
+}
+
+/** Sink updated by [DanmakuContextSync.syncFromPalette]; implemented by [DanmakuSessionManager] and [DanmakuEngine]. */
+interface DanmakuContextSink {
+    fun applySyncedDanmakuContext(
+        global: GlobalPaletteSettings,
+        fovDeg: Float,
+        aspect: Float,
+        distM: Float,
+        stereoActive: Boolean,
+        sourceFormat: StereoSourceFormat,
+        cylinderSupported: Boolean,
+        roomOn: Boolean,
+        screenCenterElevDeg: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        screenPitchDeg: Float?,
+        belowTopOffsetDeg: Float,
+    )
+}
+
+/**
+ * Production bridge syncing [PaletteController] and [DanmakuContextSink] from live screen
+ * curvature, elevation, pitch, and under-screen subtitle reserve (called by `LocalPlayerXR`).
+ */
+object DanmakuContextSync {
+    @JvmStatic
+    fun syncFromPalette(
+        palette: PaletteController,
+        sink: DanmakuContextSink,
+        videoWidth: Int,
+        videoHeight: Int,
+        contentPhiDeg: Float,
+        screenCenterElevDeg: Float,
+        screenPitchDeg: Float?,
+        belowSubtitleReserveDeg: Float,
+        nativeLayout: NativeDanmakuResolvedLayout?,
+    ) {
+        val g = palette.global
+        val w = if (videoWidth > 0) videoWidth else 1920
+        val h = if (videoHeight > 0) videoHeight else 1080
+        val fmt = palette.effectiveSourceFormat
+        val aspect = PaletteController.effectiveVideoAspect(w, h, fmt)
+        val effReserve = if (belowSubtitleReserveDeg > 0.0f) belowSubtitleReserveDeg else 0.0f
+        palette.videoAspect = aspect
+        palette.contentPhiDeg = contentPhiDeg
+        palette.screenCenterElevDeg = screenCenterElevDeg
+        palette.screenPitchDeg = screenPitchDeg
+        palette.belowSubtitleReserveDeg = effReserve
+        palette.nativeDanmakuLayout = nativeLayout
+        val stereoOn = palette.effectiveStrength != DepthStrength.OFF || fmt != StereoSourceFormat.AUTO
+        val inRoom = g.environment == PaletteEnvironment.THEATER
+        val curve = g.screenCurvaturePct / 100.0f
+        val screenCurved = palette.cylinderSupported && !inRoom && curve > DanmakuDepthMath.SCREEN_CURVE_EPS
+        val screenRadiusM = if (screenCurved) {
+            DanmakuDepthMath.screenCurvatureRadius(g.screenDistM, curve)
+        } else {
+            0.0f
+        }
+        sink.applySyncedDanmakuContext(
+            global = g,
+            fovDeg = g.screenFovDeg,
+            aspect = aspect,
+            distM = g.screenDistM,
+            stereoActive = stereoOn,
+            sourceFormat = fmt,
+            cylinderSupported = palette.cylinderSupported,
+            roomOn = inRoom,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenCurved = screenCurved,
+            screenRadiusM = screenRadiusM,
+            screenPitchDeg = screenPitchDeg,
+            belowTopOffsetDeg = effReserve,
+        )
+    }
+}
+
+/**
+ * Thread-safe holder and native-telemetry dispatcher for live screen geometry flowing from
+ * `inputState` (`IN_SCREEN_CENTER_ELEV_TENTHS`, `IN_SCREEN_PITCH_TENTHS`,
+ * `IN_SUBTITLE_BELOW_RESERVE_TENTHS`) through `XrRenderer` -> `LocalPlayerXR` ->
+ * [DanmakuContextSync].
+ */
+class DanmakuLiveScreenGeometry {
+    @Volatile var screenCenterElevDeg: Float = 0.0f
+        private set
+    @Volatile var screenPitchDeg: Float = Float.NaN
+        private set
+    @Volatile var belowSubtitleReserveDeg: Float = 0.0f
+        private set
+
+    fun updateFromRenderer(elevDeg: Float, pitchDeg: Float, belowReserveDeg: Float) {
+        screenCenterElevDeg = elevDeg
+        screenPitchDeg = pitchDeg
+        belowSubtitleReserveDeg = if (belowReserveDeg > 0.0f) belowReserveDeg else 0.0f
+    }
+
+    fun resolvedPitchOrNull(): Float? =
+        if (screenPitchDeg.isNaN()) null else screenPitchDeg
+
+    fun applyToPalette(palette: PaletteController) {
+        palette.screenCenterElevDeg = screenCenterElevDeg
+        palette.screenPitchDeg = resolvedPitchOrNull()
+        palette.belowSubtitleReserveDeg = belowSubtitleReserveDeg
+    }
+
+    fun syncDanmakuContext(
+        palette: PaletteController,
+        sink: DanmakuContextSink,
+        videoWidth: Int,
+        videoHeight: Int,
+        contentPhiDeg: Float,
+        nativeLayout: NativeDanmakuResolvedLayout?,
+    ) {
+        DanmakuContextSync.syncFromPalette(
+            palette = palette,
+            sink = sink,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            contentPhiDeg = contentPhiDeg,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenPitchDeg = resolvedPitchOrNull(),
+            belowSubtitleReserveDeg = belowSubtitleReserveDeg,
+            nativeLayout = nativeLayout,
+        )
+    }
+
+    companion object {
+        /**
+         * Production telemetry dispatcher called from `XrRenderer`'s frame loop. Decodes
+         * `IN_SCREEN_CENTER_ELEV_TENTHS`, `IN_SCREEN_PITCH_TENTHS`, and
+         * `IN_SUBTITLE_BELOW_RESERVE_TENTHS` and forwards any >= 0.1 deg change to [listener].
+         */
+        @JvmStatic
+        fun dispatchInputState(
+            inputState: FloatArray?,
+            lastReported3: FloatArray?,
+            listener: XrRenderer.InputListener?,
+        ): Boolean {
+            if (inputState == null || lastReported3 == null || listener == null
+                || inputState.size < XrShared.IN_SLOTS || lastReported3.size < 3
+            ) {
+                return false
+            }
+            val screenElev = inputState[XrShared.IN_SCREEN_CENTER_ELEV_TENTHS] / 10.0f
+            val screenPitch = inputState[XrShared.IN_SCREEN_PITCH_TENTHS] / 10.0f
+            val subBelowReserve = maxOf(0.0f, inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] / 10.0f)
+            val elevChanged = lastReported3[0].isNaN()
+                || kotlin.math.abs(screenElev - lastReported3[0]) >= 0.1f
+            val pitchChanged = lastReported3[1].isNaN()
+                || kotlin.math.abs(screenPitch - lastReported3[1]) >= 0.1f
+            val reserveChanged = lastReported3[2].isNaN()
+                || kotlin.math.abs(subBelowReserve - lastReported3[2]) >= 0.1f
+            if (!elevChanged && !pitchChanged && !reserveChanged) {
+                return false
+            }
+            lastReported3[0] = screenElev
+            lastReported3[1] = screenPitch
+            lastReported3[2] = subBelowReserve
+            if (elevChanged) {
+                listener.onVrScreenCenterElevChanged(screenElev)
+            }
+            listener.onVrScreenGeometryChanged(screenElev, screenPitch, subBelowReserve)
+            return true
+        }
+    }
 }
 
 /**
@@ -49,7 +218,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
     private val onSupportChanged: (supported: Boolean) -> Unit,
     private val onLoadFailedChanged: (failed: Boolean) -> Unit,
     private val onWindowEmptyChanged: (empty: Boolean) -> Unit = {},
-) : DanmakuPlaybackSink, Closeable {
+) : DanmakuPlaybackSink, DanmakuContextSink, Closeable {
     private val appContext = context.applicationContext
     private val thread = HandlerThread("depth3d-danmaku").apply { start() }
     private val handler = Handler(thread.looper)
@@ -83,8 +252,11 @@ class DanmakuSessionManager @JvmOverloads constructor(
         },
     )
 
-    // Pre-allocated JNI instance transfer buffer (used exclusively on danmaku thread)
+    // Pre-allocated JNI transfer & native-layout polling buffers (worker thread only; zero per-tick alloc)
     private val packedInstances = FloatArray(XrShared.DANMAKU_MAX_ITEMS * XrShared.DANMAKU_INSTANCE_FLOATS)
+    private val nativeLayoutScratch = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+    private val lastNativeLayoutRaw = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+    private var hasLastNativeLayoutRaw: Boolean = false
 
     // Latest playback position & renderer published lock-free from main / render threads
     @Volatile private var rendererRef: XrRenderer? = null
@@ -113,6 +285,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
     fun attachRenderer(renderer: XrRenderer?) {
         rendererRef = renderer
         post {
+            hasLastNativeLayoutRaw = false
             if (renderer != null) {
                 renderer.clearDanmakuAtlas()
                 engine.onSeek(latestMediaMs)
@@ -170,6 +343,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
         post {
+            hasLastNativeLayoutRaw = false
             firstItemLoggedForItem = false
             lastZeroVisibleReason = null
             engine.resetForNewItem(startMediaMs)
@@ -214,6 +388,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
         post {
+            hasLastNativeLayoutRaw = false
             firstItemLoggedForItem = false
             lastZeroVisibleReason = null
             engine.resetForNewItem(startMediaMs)
@@ -284,6 +459,38 @@ class DanmakuSessionManager @JvmOverloads constructor(
         }
     }
 
+    override fun applySyncedDanmakuContext(
+        global: GlobalPaletteSettings,
+        fovDeg: Float,
+        aspect: Float,
+        distM: Float,
+        stereoActive: Boolean,
+        sourceFormat: StereoSourceFormat,
+        cylinderSupported: Boolean,
+        roomOn: Boolean,
+        screenCenterElevDeg: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        screenPitchDeg: Float?,
+        belowTopOffsetDeg: Float,
+    ) {
+        updateSettings(global)
+        updateScreenAndStereo(
+            fovDeg = fovDeg,
+            aspect = aspect,
+            distM = distM,
+            stereoActive = stereoActive,
+            sourceFormat = sourceFormat,
+            cylinderSupported = cylinderSupported,
+            roomOn = roomOn,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenCurved = screenCurved,
+            screenRadiusM = screenRadiusM,
+            screenPitchDeg = screenPitchDeg,
+            belowTopOffsetDeg = belowTopOffsetDeg,
+        )
+    }
+
     fun updateSettings(global: GlobalPaletteSettings) {
         val dm = DanmakuSettings.fromGlobalPalette(global)
         post {
@@ -315,6 +522,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
         cylinderSupported: Boolean = true,
         roomOn: Boolean = false,
         screenCenterElevDeg: Float = 0.0f,
+        screenCurved: Boolean = false,
+        screenRadiusM: Float = 0.0f,
+        screenPitchDeg: Float? = null,
+        belowTopOffsetDeg: Float = 0.0f,
     ) {
         post {
             rasterizer.setScreenFovDeg(fovDeg)
@@ -328,6 +539,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 cylinderSupported = cylinderSupported,
                 roomOn = roomOn,
                 screenCenterElevDeg = screenCenterElevDeg,
+                screenCurved = screenCurved,
+                screenRadiusM = screenRadiusM,
+                screenPitchDeg = screenPitchDeg,
+                belowTopOffsetDeg = belowTopOffsetDeg,
             )
             rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
             tickOnWorker(forcePush = false)
@@ -436,6 +651,29 @@ class DanmakuSessionManager @JvmOverloads constructor(
         val xr = rendererRef
         engine.updateContentPhi(latestContentPhiDeg)
 
+        // Single source of truth: read native's resolved zone layout into a reused scratch buffer,
+        // compare in place, and allocate/adopt only when the raw layout payload actually changed.
+        val nativeLayoutChanged = if (xr != null) {
+            if (xr.readDanmakuResolvedLayout(nativeLayoutScratch)) {
+                if (!hasLastNativeLayoutRaw || !nativeLayoutScratch.contentEquals(lastNativeLayoutRaw)) {
+                    nativeLayoutScratch.copyInto(lastNativeLayoutRaw)
+                    hasLastNativeLayoutRaw = true
+                    engine.applyNativeResolvedLayout(
+                        NativeDanmakuResolvedLayout.fromNativeArray(nativeLayoutScratch),
+                    )
+                } else {
+                    false
+                }
+            } else if (hasLastNativeLayoutRaw) {
+                hasLastNativeLayoutRaw = false
+                engine.applyNativeResolvedLayout(null)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+
         // Expire temporary 3D-tab depth preview cleanly once its 3 s pulse finishes
         if (previewUntilWallMs > 0L && SystemClock.elapsedRealtime() >= previewUntilWallMs) {
             previewUntilWallMs = 0L
@@ -490,9 +728,15 @@ class DanmakuSessionManager @JvmOverloads constructor(
             }
         }
 
-        if (res.snapshotChanged || anyUploaded || forcePush) {
+        if (res.snapshotChanged || anyUploaded || nativeLayoutChanged || forcePush) {
             val count = engine.packInstances(packedInstances)
             val s = engine.currentSettings
+            val snapZone = res.zoneLayout ?: engine.computeZoneLayout()
+            val snapTexMarginDeg = if (snapZone.texMarginV > 0.001f && snapZone.texMarginV < 0.45f) {
+                snapZone.heightDeg * (2.0f * snapZone.texMarginV) / (1.0f - 2.0f * snapZone.texMarginV)
+            } else {
+                DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+            }
             // B4 + B8 + S1 (§6.13): Kotlin owns policy (glUnavailable, settings.on, active source /
             // preview / outline); native overlayShouldInitDanmakuGl enforces the render-thread guard
             // (never initializes GL or renders outline when wantEnabled == 0).
@@ -537,6 +781,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 s.surroundAzOffsetDeg,
                 s.surroundElevDeg,
                 s.surroundRadiusM,
+                snapZone.effectivePos.nativeCode,
+                snapZone.widthDeg,
+                snapZone.heightDeg,
+                snapTexMarginDeg,
                 packedInstances,
                 count,
             )

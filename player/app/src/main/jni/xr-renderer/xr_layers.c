@@ -814,8 +814,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
 
-    // 2. Conical projection layer (conical SURROUND band & hinged curved ABOVE/BELOW strips):
-    //    1 stereo projection layer of watertight flat trapezoid segments with per-eye narrowed FOV
+    // 2. Segmented projection layer (hinged curved ABOVE/BELOW strips, and cylinderless SURROUND):
+    //    1 stereo projection layer of watertight flat segments with per-eye narrowed FOV
     //    and native-density dynamic imageRects.
     if (dm->drawnSurroundProj
             && dm->surroundProjSwapchain[0] != XR_NULL_HANDLE
@@ -2762,12 +2762,18 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           dmDt, frameNs, view.stereo);
         dmWallNs = nowNs() - dmStartNs;
 
-        // Compute unified avoidance inputs (including manual SURROUND projected into screen frame)
-        // BEFORE final subtitle placement so below-screen subtitles shift under / avoid the manual
-        // band cleanly, then compute control-bar yield after final subtitle placement.
-        overlayComputeDanmakuAvoidanceInputs(
+        // Compute unified avoidance inputs (including manual SURROUND projected per column onto
+        // the real 3D flat/curved/tilted/rolled screen) BEFORE final subtitle placement so
+        // below-screen subtitles shift under / avoid the manual band cleanly, then compute
+        // control-bar yield after final subtitle placement.
+        Vec3 dmSurroundAnchor = (ctx->danmaku.surroundAnchor.valid && !(view.headLocked && !view.roomOn))
+                ? ctx->danmaku.surroundAnchor.pos : (Vec3){ 0.0f, 0.0f, 0.0f };
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &ctx->danmakuAvoidCache,
                 ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0, subLay.slotBotElevDeg,
+                dmSurroundAnchor, view.screenPose, view.screenWidth, view.screenHeight,
+                ctx->screenRadius, view.screenCurved, refDist,
                 curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
                 &ctx->lastDanmakuAvoidance);
 
@@ -2794,9 +2800,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             if (needResolve) {
                 overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
                 ctx->subtitleBelowDanmakuAvoiding = subLay.belowDanmakuAvoidState;
-                overlayComputeDanmakuAvoidanceInputs(
+                overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                        &ctx->danmakuAvoidCache,
                         ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                         subLay.placedBelow ? 1 : 0, subLay.slotBotElevDeg,
+                        dmSurroundAnchor, view.screenPose, view.screenWidth, view.screenHeight,
+                        ctx->screenRadius, view.screenCurved, refDist,
                         curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
                         &ctx->lastDanmakuAvoidance);
             }
