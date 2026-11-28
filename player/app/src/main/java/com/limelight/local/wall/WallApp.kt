@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -19,9 +20,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import com.limelight.R
+import com.limelight.local.library.FixMatchUndoToken
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
@@ -109,6 +113,9 @@ class WallNav(
         private set
     var pendingSettingsCategory by mutableStateOf<String?>(null)
         private set
+    private var fixMatchToastSeq = 0
+    var fixMatchUndoToast by mutableStateOf<FixMatchUndoToastState?>(null)
+        private set
     private var authReturnSeq = 0
     var lastAuthenticatedSource by mutableStateOf<Pair<String, Int>?>(null)
         private set
@@ -180,6 +187,61 @@ class WallNav(
     }
 
     fun openLibraryTitle(titleKey: String) = open(Page.LibraryTitle(titleKey))
+
+    /** Replaces the active detail page's `titleKey` in place when Fix Match changes a title's key. */
+    fun replaceTopLibraryTitle(newTitleKey: String) {
+        val lastIdx = stack.lastIndex
+        if (lastIdx >= 0 && stack[lastIdx] is Page.LibraryTitle) {
+            val prev = stack[lastIdx]
+            val next = Page.LibraryTitle(newTitleKey)
+            if (prev != next) {
+                stack[lastIdx] = next
+                if (prev !in stack) {
+                    closeAndEvictKept(prev)
+                }
+            }
+        }
+    }
+
+    /** Shows the 5-second floating Fix Match Undo toast (`fixmatch.html#done`) above any screen. */
+    fun showFixMatchUndoToast(
+        message: String,
+        undoToken: FixMatchUndoToken,
+        switchedToTitleKey: String? = null,
+        backedOutFromDetail: Boolean = false,
+    ) {
+        fixMatchUndoToast = FixMatchUndoToastState(
+            id = ++fixMatchToastSeq,
+            message = message,
+            undoToken = undoToken,
+            switchedToTitleKey = switchedToTitleKey,
+            backedOutFromDetail = backedOutFromDetail,
+        )
+    }
+
+    fun dismissFixMatchUndoToast(toastId: Int) {
+        if (fixMatchUndoToast?.id == toastId) {
+            fixMatchUndoToast = null
+        }
+    }
+
+    fun performFixMatchUndo(toast: FixMatchUndoToastState) {
+        if (fixMatchUndoToast?.id != toast.id) return
+        fixMatchUndoToast = null
+        scope.launch {
+            model.fixMatchUndo(toast.undoToken)
+            val prevKey = toast.undoToken.previousTitleKey
+            if (prevKey != null) {
+                val curTop = top
+                if (curTop is Page.LibraryTitle && toast.switchedToTitleKey != null && curTop.titleKey == toast.switchedToTitleKey) {
+                    replaceTopLibraryTitle(prevKey)
+                } else if (toast.backedOutFromDetail && curTop !is Page.LibraryTitle) {
+                    openLibraryTitle(prevKey)
+                }
+            }
+            actions.toast(actions.hostActivity.getString(R.string.fix_match_undone))
+        }
+    }
 
     /**
      * Plays a file from the merged library (Movies, Series, Other Videos).
@@ -500,6 +562,16 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     model = model,
                     onDismiss = { nav.closePluginLogs() },
                     onCleared = { actions.toast(actions.hostActivity.getString(R.string.plugin_logs_cleared)) },
+                )
+            }
+            nav.fixMatchUndoToast?.let { toast ->
+                FixMatchUndoBanner(
+                    toast = toast,
+                    onUndo = { nav.performFixMatchUndo(toast) },
+                    onTimeout = { nav.dismissFixMatchUndoToast(toast.id) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 36.dp),
                 )
             }
         }

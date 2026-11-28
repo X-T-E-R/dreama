@@ -265,7 +265,8 @@ private fun LibraryMovieDetailHost(
     var showVersionsSheet by remember { mutableStateOf(false) }
     var show3dSheet by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
-    val hasOpenSheet = showVersionsSheet || show3dSheet || showMoreSheet
+    var showFixMatchSheet by remember(title.titleKey) { mutableStateOf(false) }
+    val hasOpenSheet = showVersionsSheet || show3dSheet || showMoreSheet || showFixMatchSheet
     LaunchedEffect(hasOpenSheet) { onModalOpenChanged(hasOpenSheet) }
 
     val videoKey = remember(selectedFile.sourceId, selectedFile.itemId) {
@@ -345,6 +346,7 @@ private fun LibraryMovieDetailHost(
                 actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
             },
             onOpenMore = { showMoreSheet = true },
+            onOpenFixMatch = { showFixMatchSheet = true },
             onOpen3d = { show3dSheet = true },
             onOpenVersions = { if (sortedVersions.size > 1) showVersionsSheet = true },
             onRetryPlayError = { err -> launchFile(err.failedFile, err.resumeMs, forceProbe = true) },
@@ -439,7 +441,54 @@ private fun LibraryMovieDetailHost(
                             actionNotice = context.getString(R.string.lib_detail_removed_upnext)
                         }
                     },
+                    onFixMatch = {
+                        showMoreSheet = false
+                        showFixMatchSheet = true
+                    },
                     onDismiss = { showMoreSheet = false },
+                )
+            }
+
+            if (showFixMatchSheet) {
+                FixMatchSheetHost(
+                    model = model,
+                    targetFile = selectedFile,
+                    currentTitle = title,
+                    initialMode = FixMatchInitialMode.SEARCH,
+                    onOpenTmdbSettings = {
+                        showFixMatchSheet = false
+                        nav.openSettingsMetadata()
+                    },
+                    onApplied = { applied ->
+                        showFixMatchSheet = false
+                        val msg = formatFixMatchDoneMessage(context, applied)
+                        when {
+                            applied.undoToken.isMarkedOther -> {
+                                val backedOut = bundle.files.size <= applied.affectedCount
+                                if (backedOut) nav.back()
+                                nav.showFixMatchUndoToast(
+                                    message = msg,
+                                    undoToken = applied.undoToken,
+                                    backedOutFromDetail = backedOut,
+                                )
+                            }
+                            applied.newTitleKey != null && applied.newTitleKey != title.titleKey -> {
+                                nav.replaceTopLibraryTitle(applied.newTitleKey)
+                                nav.showFixMatchUndoToast(
+                                    message = msg,
+                                    undoToken = applied.undoToken,
+                                    switchedToTitleKey = applied.newTitleKey,
+                                )
+                            }
+                            else -> {
+                                nav.showFixMatchUndoToast(
+                                    message = msg,
+                                    undoToken = applied.undoToken,
+                                )
+                            }
+                        }
+                    },
+                    onDismiss = { showFixMatchSheet = false },
                 )
             }
         },
@@ -466,6 +515,7 @@ internal fun LibraryMovieDetailBody(
     onPlayRestart: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenMore: () -> Unit,
+    onOpenFixMatch: () -> Unit = {},
     onOpen3d: () -> Unit,
     onOpenVersions: () -> Unit,
     onRetryPlayError: (LibraryPlayError) -> Unit,
@@ -634,11 +684,21 @@ internal fun LibraryMovieDetailBody(
                             )
                         }
                         lowConfidence -> {
-                            Box(Modifier.padding(top = 16.dp)) {
+                            Row(
+                                modifier = Modifier.padding(top = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
                                 Notice(
                                     text = stringResource(R.string.lib_detail_low_confidence),
                                     icon = WallIcons.Alert,
                                     danger = false,
+                                )
+                                WallButton(
+                                    text = stringResource(R.string.fix_match_action_short),
+                                    onClick = onOpenFixMatch,
+                                    kind = ButtonKind.Plain,
+                                    small = true,
                                 )
                             }
                         }
@@ -719,6 +779,7 @@ internal fun LibraryMovieDetailBody(
                 people = people,
                 genres = genres,
                 sourceName = selectedSourceName,
+                onOpenFixMatch = onOpenFixMatch,
                 modifier = Modifier.padding(top = 44.dp),
             )
         }
@@ -779,8 +840,16 @@ private fun LibrarySeriesDetailHost(
     var actionNotice by remember(title.titleKey) { mutableStateOf<String?>(null) }
     var showSourceSheet by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
-    val hasOpenSheet = showSourceSheet || showMoreSheet
+    var activeEpisodeMenu by remember(title.titleKey) { mutableStateOf<ResolvedEpisode?>(null) }
+    var fixMatchRequest by remember(title.titleKey) { mutableStateOf<Pair<LibraryFileEntity, FixMatchInitialMode>?>(null) }
+    val hasOpenSheet = showSourceSheet || showMoreSheet || activeEpisodeMenu != null || fixMatchRequest != null
     LaunchedEffect(hasOpenSheet) { onModalOpenChanged(hasOpenSheet) }
+
+    val representativeFile = remember(resolved, selectedSeasonNumber, bundle.files) {
+        resolved.primaryTarget?.episode?.file
+            ?: resolved.season(selectedSeasonNumber)?.episodes?.firstOrNull()?.file
+            ?: bundle.files.first()
+    }
 
     fun episodeDisplayTitle(ep: ResolvedEpisode): String =
         ep.meta?.name?.takeIf { it.isNotBlank() }?.let { "${title.title} · $it" }
@@ -861,6 +930,7 @@ private fun LibrarySeriesDetailHost(
                 val startMs = if (ep.isResumable) ep.progress!!.positionMs else 0L
                 playEpisode(ep, startMs)
             },
+            onOpenEpisodeMenu = { ep -> activeEpisodeMenu = ep },
             onOpenSourceSheet = { if (resolved.hasMultipleSources) showSourceSheet = true },
             onToggleFavorite = {
                 val next = bundle.prefs?.favoriteAt == null
@@ -868,6 +938,7 @@ private fun LibrarySeriesDetailHost(
                 actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
             },
             onOpenMore = { showMoreSheet = true },
+            onOpenFixMatch = { fixMatchRequest = representativeFile to FixMatchInitialMode.SEARCH },
             onRetryPlayError = { err ->
                 val targetEp = resolved.seasons
                     .flatMap { it.episodes }
@@ -952,7 +1023,94 @@ private fun LibrarySeriesDetailHost(
                             actionNotice = context.getString(R.string.lib_detail_removed_upnext)
                         }
                     },
+                    onFixMatch = {
+                        showMoreSheet = false
+                        fixMatchRequest = representativeFile to FixMatchInitialMode.SEARCH
+                    },
+                    onAdjustEpisode = {
+                        showMoreSheet = false
+                        fixMatchRequest = representativeFile to FixMatchInitialMode.EPISODE_NUMBER
+                    },
                     onDismiss = { showMoreSheet = false },
+                )
+            }
+
+            activeEpisodeMenu?.let { ep ->
+                EpisodeMoreSheet(
+                    episode = ep,
+                    onPlay = {
+                        activeEpisodeMenu = null
+                        val startMs = if (ep.isResumable) ep.progress!!.positionMs else 0L
+                        playEpisode(ep, startMs)
+                    },
+                    onToggleWatched = { markWatched ->
+                        activeEpisodeMenu = null
+                        scope.launch {
+                            if (markWatched) {
+                                model.markLibraryFileWatched(ep.file, episodeDisplayTitle(ep), ep.meta?.runtimeMin, parentId = null)
+                                actionNotice = context.getString(R.string.detail_played_marked)
+                            } else {
+                                model.markLibraryFileUnwatched(ep.file.sourceId, ep.file.itemId)
+                                actionNotice = context.getString(R.string.detail_played_unmarked)
+                            }
+                        }
+                    },
+                    onAdjustEpisode = {
+                        activeEpisodeMenu = null
+                        fixMatchRequest = ep.file to FixMatchInitialMode.EPISODE_NUMBER
+                    },
+                    onFixMatch = {
+                        activeEpisodeMenu = null
+                        fixMatchRequest = ep.file to FixMatchInitialMode.SEARCH
+                    },
+                    onDismiss = { activeEpisodeMenu = null },
+                )
+            }
+
+            fixMatchRequest?.let { (targetFile, initMode) ->
+                FixMatchSheetHost(
+                    model = model,
+                    targetFile = targetFile,
+                    currentTitle = title,
+                    initialMode = initMode,
+                    onOpenTmdbSettings = {
+                        fixMatchRequest = null
+                        nav.openSettingsMetadata()
+                    },
+                    onApplied = { applied ->
+                        fixMatchRequest = null
+                        val msg = formatFixMatchDoneMessage(context, applied)
+                        when {
+                            applied.undoToken.isMarkedOther -> {
+                                val backedOut = bundle.files.size <= applied.affectedCount
+                                if (backedOut) nav.back()
+                                nav.showFixMatchUndoToast(
+                                    message = msg,
+                                    undoToken = applied.undoToken,
+                                    backedOutFromDetail = backedOut,
+                                )
+                            }
+                            applied.newTitleKey != null && applied.newTitleKey != title.titleKey -> {
+                                nav.replaceTopLibraryTitle(applied.newTitleKey)
+                                nav.showFixMatchUndoToast(
+                                    message = msg,
+                                    undoToken = applied.undoToken,
+                                    switchedToTitleKey = applied.newTitleKey,
+                                )
+                            }
+                            else -> {
+                                applied.adjustedSeason?.let { sn ->
+                                    userPickedSeason = true
+                                    selectedSeasonNumber = sn
+                                }
+                                nav.showFixMatchUndoToast(
+                                    message = msg,
+                                    undoToken = applied.undoToken,
+                                )
+                            }
+                        }
+                    },
+                    onDismiss = { fixMatchRequest = null },
                 )
             }
         },
@@ -976,9 +1134,11 @@ internal fun LibrarySeriesDetailBody(
     onSelectSeason: (Int) -> Unit,
     onPlayPrimary: () -> Unit,
     onPlayEpisode: (ResolvedEpisode) -> Unit,
+    onOpenEpisodeMenu: ((ResolvedEpisode) -> Unit)? = null,
     onOpenSourceSheet: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenMore: () -> Unit,
+    onOpenFixMatch: () -> Unit = {},
     onRetryPlayError: (LibraryPlayError) -> Unit,
     onSwitchFallbackSource: (LibraryPlayError) -> Unit,
 ) {
@@ -1150,11 +1310,21 @@ internal fun LibrarySeriesDetailBody(
                             )
                         }
                         lowConfidence -> {
-                            Box(Modifier.padding(top = 16.dp)) {
+                            Row(
+                                modifier = Modifier.padding(top = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
                                 Notice(
                                     text = stringResource(R.string.lib_detail_low_confidence),
                                     icon = WallIcons.Alert,
                                     danger = false,
+                                )
+                                WallButton(
+                                    text = stringResource(R.string.fix_match_action_short),
+                                    onClick = onOpenFixMatch,
+                                    kind = ButtonKind.Plain,
+                                    small = true,
                                 )
                             }
                         }
@@ -1231,6 +1401,7 @@ internal fun LibrarySeriesDetailBody(
                             episode = ep,
                             tmdbClient = tmdbClient,
                             onClick = { onPlayEpisode(ep) },
+                            onOpenMenu = onOpenEpisodeMenu?.let { cb -> { cb(ep) } },
                         )
                     }
                 }
@@ -1254,6 +1425,7 @@ internal fun LibrarySeriesDetailBody(
                 people = people,
                 genres = genres,
                 sourceNameFor = sourceNameFor,
+                onOpenFixMatch = onOpenFixMatch,
                 modifier = Modifier.padding(top = 44.dp),
             )
         }
@@ -1265,9 +1437,13 @@ private fun LibraryEpisodeCard(
     episode: ResolvedEpisode,
     tmdbClient: TmdbClient?,
     onClick: () -> Unit,
+    onOpenMenu: (() -> Unit)? = null,
 ) {
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
+    val menuSource = remember { MutableInteractionSource() }
+    val menuHovered by rememberRayHover(menuSource)
+    val active = hovered || menuHovered
     val scale by animateFloatAsState(if (hovered) 1.05f else 1f, tween(140, easing = Wall.Ease), label = "ep-scale")
     val epName = episode.meta?.name?.takeIf { it.isNotBlank() }
     val headline = if (episode.episodeNumber <= 0) {
@@ -1295,23 +1471,10 @@ private fun LibraryEpisodeCard(
     val localArt = remember(episode.file.sourceId, episode.file.itemId, episode.file.modifiedAt) {
         localVideoFrameArtwork(episode.file)
     }
+    val epMenuDesc = stringResource(R.string.lib_ep_menu_title)
 
-    Column(
-        modifier = Modifier
-            .width(264.dp)
-            .semantics { contentDescription = headline }
-            .ray(source, onClick),
-    ) {
-        MetaArtBox(
-            locator = episode.meta?.stillUrl,
-            kind = MetaArtKind.STILL,
-            title = headline,
-            year = null,
-            seedKey = "${episode.file.titleKey ?: ""}:${episode.stableKey}",
-            tmdbClient = tmdbClient,
-            isLandscape = true,
-            showGeneratedText = false,
-            fallbackArtwork = localArt,
+    Column(modifier = Modifier.width(264.dp)) {
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
@@ -1324,53 +1487,86 @@ private fun LibraryEpisodeCard(
                     clip = true
                 },
         ) {
-            if (episode.isResumable && episode.progress != null) {
-                val frac = LibraryWatchState.progressFraction(episode.progress).coerceIn(0.02f, 1f)
-                Box(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(Color(0x990E0F12)),
+            MetaArtBox(
+                locator = episode.meta?.stillUrl,
+                kind = MetaArtKind.STILL,
+                title = headline,
+                year = null,
+                seedKey = "${episode.file.titleKey ?: ""}:${episode.stableKey}",
+                tmdbClient = tmdbClient,
+                isLandscape = true,
+                showGeneratedText = false,
+                fallbackArtwork = localArt,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = headline }
+                    .ray(source, onClick),
+            ) {
+                if (episode.isResumable && episode.progress != null) {
+                    val frac = LibraryWatchState.progressFraction(episode.progress).coerceIn(0.02f, 1f)
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color(0x990E0F12)),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(frac)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(Wall.Accent),
+                        )
+                    }
+                } else if (episode.isWatched) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xB80E0F12)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(WallIcons.Check, null, Modifier.size(18.dp), tint = Wall.Accent)
+                    }
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = hovered,
+                    modifier = Modifier.align(Alignment.Center),
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(140)),
                 ) {
                     Box(
                         Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(frac)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Wall.Accent),
-                    )
-                }
-            } else if (episode.isWatched) {
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xB80E0F12)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(WallIcons.Check, null, Modifier.size(18.dp), tint = Wall.Accent)
+                            .size(60.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xEBECECEE)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(WallIcons.Play, null, Modifier.size(26.dp).offset(x = 2.dp), tint = Wall.Bg)
+                    }
                 }
             }
 
-            androidx.compose.animation.AnimatedVisibility(
-                visible = hovered,
-                modifier = Modifier.align(Alignment.Center),
-                enter = fadeIn(tween(140)),
-                exit = fadeOut(tween(140)),
-            ) {
+            if (onOpenMenu != null) {
                 Box(
                     Modifier
-                        .size(60.dp)
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .size(44.dp)
+                        .graphicsLayer { alpha = if (active) 1f else 0.45f }
                         .clip(CircleShape)
-                        .background(Color(0xEBECECEE)),
+                        .background(if (menuHovered) Wall.FillHi else Color(0xA80E0F12))
+                        .semantics { contentDescription = epMenuDesc }
+                        .ray(menuSource, onOpenMenu),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(WallIcons.Play, null, Modifier.size(26.dp).offset(x = 2.dp), tint = Wall.Bg)
+                    Icon(WallIcons.More, null, Modifier.size(22.dp), tint = Wall.Text)
                 }
             }
         }
@@ -1571,6 +1767,7 @@ private fun MovieInfoSection(
     people: List<TitlePersonEntity>,
     genres: List<String>,
     sourceName: String,
+    onOpenFixMatch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val directors = remember(people) {
@@ -1608,7 +1805,11 @@ private fun MovieInfoSection(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 InfoKeyValueRow(stringResource(R.string.lib_detail_info_file), fileLine)
                 InfoKeyValueRow(stringResource(R.string.lib_detail_info_location), locationLine)
-                InfoKeyValueRow(stringResource(R.string.lib_detail_info_meta_source), metaSourceLabel)
+                InfoMetaSourceRow(
+                    key = stringResource(R.string.lib_detail_info_meta_source),
+                    value = metaSourceLabel,
+                    onFixMatch = onOpenFixMatch,
+                )
             }
         }
     }
@@ -1621,6 +1822,7 @@ private fun SeriesInfoSection(
     people: List<TitlePersonEntity>,
     genres: List<String>,
     sourceNameFor: (String) -> String,
+    onOpenFixMatch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val creators = remember(people) {
@@ -1657,9 +1859,45 @@ private fun SeriesInfoSection(
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 InfoKeyValueRow(stringResource(R.string.lib_detail_info_folder), foldersSummary)
-                InfoKeyValueRow(stringResource(R.string.lib_detail_info_meta_source), metaSourceLabel)
+                InfoMetaSourceRow(
+                    key = stringResource(R.string.lib_detail_info_meta_source),
+                    value = metaSourceLabel,
+                    onFixMatch = onOpenFixMatch,
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun InfoMetaSourceRow(
+    key: String,
+    value: String,
+    onFixMatch: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = key,
+            style = WallType.Caption,
+            color = Wall.Text2,
+            modifier = Modifier.width(104.dp),
+        )
+        Text(
+            text = value,
+            style = WallType.Caption,
+            color = Wall.Text,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        WallButton(
+            text = stringResource(R.string.fix_match_action),
+            onClick = onFixMatch,
+            kind = ButtonKind.Plain,
+            small = true,
+        )
     }
 }
 
@@ -1910,6 +2148,8 @@ private fun TitleMoreSheet(
     canDismissUpNext: Boolean,
     onToggleWatched: (Boolean) -> Unit,
     onDismissUpNext: () -> Unit,
+    onFixMatch: () -> Unit,
+    onAdjustEpisode: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
@@ -1937,6 +2177,87 @@ private fun TitleMoreSheet(
                     onClick = onDismissUpNext,
                 )
             }
+            LibrarySheetCheckRow(
+                label = stringResource(R.string.fix_match_action),
+                sub = null,
+                lead = WallIcons.Search,
+                selected = false,
+                subDanger = false,
+                onClick = onFixMatch,
+            )
+            if (onAdjustEpisode != null) {
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.fix_match_ep_action),
+                    sub = null,
+                    lead = WallIcons.Metadata,
+                    selected = false,
+                    subDanger = false,
+                    onClick = onAdjustEpisode,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeMoreSheet(
+    episode: ResolvedEpisode,
+    onPlay: () -> Unit,
+    onToggleWatched: (Boolean) -> Unit,
+    onAdjustEpisode: () -> Unit,
+    onFixMatch: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+    val sheetTitle = if (episode.episodeNumber > 0) {
+        val code = if (episode.seasonNumber == 0) {
+            stringResource(R.string.fix_match_ep_preview_special, episode.episodeNumber)
+        } else {
+            stringResource(R.string.fix_match_ep_preview, episode.seasonNumber, episode.episodeNumber)
+        }
+        episode.meta?.name?.takeIf { it.isNotBlank() }?.let { "$code · $it" } ?: code
+    } else {
+        cleanedOtherTitle(episode.file)
+    }
+    LibraryModalSheet(
+        title = sheetTitle,
+        subtitle = episode.file.fileName,
+        onDismiss = onDismiss,
+    ) { firstItemFocus ->
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LibrarySheetCheckRow(
+                label = stringResource(if (episode.isResumable) R.string.lib_other_resume_now else R.string.lib_other_play_now),
+                sub = null,
+                lead = WallIcons.Play,
+                selected = false,
+                subDanger = false,
+                modifier = Modifier.focusRequester(firstItemFocus),
+                onClick = onPlay,
+            )
+            LibrarySheetCheckRow(
+                label = stringResource(if (episode.isWatched) R.string.lib_detail_mark_unwatched else R.string.lib_detail_mark_watched),
+                sub = null,
+                lead = WallIcons.Check,
+                selected = false,
+                subDanger = false,
+                onClick = { onToggleWatched(!episode.isWatched) },
+            )
+            LibrarySheetCheckRow(
+                label = stringResource(R.string.fix_match_ep_action),
+                sub = null,
+                lead = WallIcons.Metadata,
+                selected = false,
+                subDanger = false,
+                onClick = onAdjustEpisode,
+            )
+            LibrarySheetCheckRow(
+                label = stringResource(R.string.fix_match_action),
+                sub = null,
+                lead = WallIcons.Search,
+                selected = false,
+                subDanger = false,
+                onClick = onFixMatch,
+            )
         }
     }
 }

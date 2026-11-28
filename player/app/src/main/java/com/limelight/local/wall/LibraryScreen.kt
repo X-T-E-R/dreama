@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -232,6 +233,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     val tmdbClient by model.tmdbClient.collectAsState()
     val fallbackTmdbStatus = remember { MutableStateFlow<TmdbStatus>(TmdbStatus.Idle) }
     val tmdbStatus by (tmdbClient?.status ?: fallbackTmdbStatus).collectAsState()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var sourceFilterId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -269,8 +271,9 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     var showSourceFilterSheet by remember { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
     var activeOtherMenuFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
+    var fixMatchOtherFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
     var retryingTmdb by remember { mutableStateOf(false) }
-    val hasOpenSheet = showSourceFilterSheet || showSortSheet || activeOtherMenuFile != null
+    val hasOpenSheet = showSourceFilterSheet || showSortSheet || activeOtherMenuFile != null || fixMatchOtherFile != null
 
     val activeScanEntry = remember(scanProgress) {
         scanProgress.entries.firstOrNull { it.value.running }
@@ -518,7 +521,32 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     },
+                    onFixMatch = {
+                        activeOtherMenuFile = null
+                        fixMatchOtherFile = file
+                    },
                     onDismiss = { activeOtherMenuFile = null },
+                )
+            }
+
+            fixMatchOtherFile?.let { file ->
+                FixMatchSheetHost(
+                    model = model,
+                    targetFile = file,
+                    currentTitle = null,
+                    initialMode = FixMatchInitialMode.SEARCH,
+                    onOpenTmdbSettings = {
+                        fixMatchOtherFile = null
+                        nav.openSettingsMetadata()
+                    },
+                    onApplied = { applied ->
+                        fixMatchOtherFile = null
+                        nav.showFixMatchUndoToast(
+                            message = formatFixMatchDoneMessage(context, applied),
+                            undoToken = applied.undoToken,
+                        )
+                    },
+                    onDismiss = { fixMatchOtherFile = null },
                 )
             }
         },
@@ -1588,11 +1616,12 @@ private fun LibrarySortSheet(
 }
 
 @Composable
-private fun OtherVideoMenuSheet(
+internal fun OtherVideoMenuSheet(
     file: LibraryFileEntity,
     progress: WatchProgress?,
     onPlay: () -> Unit,
     onToggleWatched: (Boolean) -> Unit,
+    onFixMatch: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
@@ -1619,6 +1648,14 @@ private fun OtherVideoMenuSheet(
                 selected = false,
                 subDanger = false,
                 onClick = { onToggleWatched(!isWatched) },
+            )
+            LibrarySheetCheckRow(
+                label = stringResource(R.string.fix_match_identify),
+                sub = null,
+                lead = WallIcons.Search,
+                selected = false,
+                subDanger = false,
+                onClick = onFixMatch,
             )
         }
     }

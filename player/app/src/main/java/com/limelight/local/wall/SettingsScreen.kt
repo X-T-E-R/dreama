@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -52,6 +53,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -73,6 +75,7 @@ import com.limelight.local.danmaku.DanmakuDensity
 import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.dlna.CastReceiver
+import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.TmdbConfigStore
@@ -106,6 +109,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.NumberFormat
@@ -114,6 +118,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val METADATA_SUBPAGE_TMDB = "tmdb"
+private const val METADATA_SUBPAGE_UNMATCHED = "unmatched"
 internal const val SETTINGS_CATEGORY_METADATA = "metadata"
 
 private enum class SettingsCategory(
@@ -168,6 +173,14 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     var showLicenseSheet by remember { mutableStateOf(false) }
     var showTmdbAttributionSheet by remember { mutableStateOf(false) }
     var tmdbPhoneSheetMode by remember { mutableStateOf<PhoneInputServer.Mode?>(null) }
+    var fixMatchFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
+    val unmatchedFiles by remember(model, selectedCategory, metadataSubpage) {
+        if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_UNMATCHED) {
+            model.observeUnmatchedFilesForSettings()
+        } else {
+            emptyFlow()
+        }
+    }.collectAsState(emptyList())
     var resetPoseConfirmed by remember { mutableStateOf(false) }
     var resetDmZoneConfirmed by remember { mutableStateOf(false) }
     var showResetPairingConfirm by remember { mutableStateOf(false) }
@@ -247,7 +260,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         }
     }
 
-    BackHandler(enabled = selectedCategory == SettingsCategory.METADATA && metadataSubpage != null) {
+    BackHandler(enabled = selectedCategory == SettingsCategory.METADATA && metadataSubpage != null && fixMatchFile == null) {
         metadataSubpage = null
     }
 
@@ -265,7 +278,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         snapshot = StreamSettingsMapper.read(store, isGen1)
     }
 
-    Box(Modifier.fillMaxSize()) {
+    LibraryModalFocusHost(
+        hasOpenSheet = fixMatchFile != null,
+        modifier = Modifier.fillMaxSize(),
+        content = {
+        Box(Modifier.fillMaxSize()) {
         // Left category list (matching design-opus/mockups/settings.html)
         LazyColumn(
             Modifier.offset(40.dp, 112.dp).width(344.dp).height(580.dp),
@@ -309,6 +326,30 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         )
                         Text(
                             stringResource(R.string.settings_meta_tmdb_title),
+                            style = WallType.Title,
+                        )
+                    }
+                } else if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_UNMATCHED) {
+                    val headingText = if (unmatchedFiles.isNotEmpty()) {
+                        stringResource(
+                            R.string.settings_meta_unmatched_title,
+                            formatLibraryCount(unmatchedFiles.size),
+                        )
+                    } else {
+                        stringResource(R.string.settings_meta_unmatched_title_empty)
+                    }
+                    Row(
+                        modifier = Modifier.padding(bottom = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(
+                            icon = WallIcons.ChevL,
+                            onClick = { metadataSubpage = null },
+                            filled = true,
+                        )
+                        Text(
+                            headingText,
                             style = WallType.Title,
                         )
                     }
@@ -440,6 +481,34 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     .padding(top = 24.dp, start = 8.dp, end = 8.dp),
                             )
                         }
+                    } else if (metadataSubpage == METADATA_SUBPAGE_UNMATCHED) {
+                        item("unmatched-sub") {
+                            Text(
+                                text = stringResource(R.string.settings_meta_unmatched_sub),
+                                style = WallType.Caption,
+                                color = Wall.Text2,
+                                modifier = Modifier.padding(bottom = 8.dp),
+                            )
+                        }
+                        if (unmatchedFiles.isEmpty()) {
+                            item("unmatched-empty") {
+                                Box(Modifier.padding(top = 12.dp)) {
+                                    Notice(
+                                        text = stringResource(R.string.settings_meta_unmatched_empty),
+                                        icon = WallIcons.Check,
+                                        danger = false,
+                                    )
+                                }
+                            }
+                        } else {
+                            items(unmatchedFiles, key = { "${it.sourceId}\u0000${it.itemId}" }) { file ->
+                                SettingsUnmatchedFileRow(
+                                    file = file,
+                                    sourceName = model.sourceDisplayName(file.sourceId),
+                                    onFixMatch = { fixMatchFile = file },
+                                )
+                            }
+                        }
                     } else {
                         item("meta-sidecar") {
                             val missingPerm = needsAllFilesCheck && !hasAllFilesAccess
@@ -537,7 +606,10 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             SettingRow(
                                 title = stringResource(R.string.settings_meta_progress_title),
                                 sub = progressSub,
-                            ) { }
+                                onClick = { metadataSubpage = METADATA_SUBPAGE_UNMATCHED },
+                            ) {
+                                Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+                            }
                         }
                     }
                 }
@@ -2009,6 +2081,87 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 onDismiss = { showResetPairingConfirm = false },
             )
         }
+        }
+        },
+        modal = {
+            fixMatchFile?.let { target ->
+                FixMatchSheetHost(
+                    model = model,
+                    targetFile = target,
+                    currentTitle = null,
+                    initialMode = FixMatchInitialMode.SEARCH,
+                    onOpenTmdbSettings = {
+                        fixMatchFile = null
+                        selectedCategory = SettingsCategory.METADATA
+                        metadataSubpage = METADATA_SUBPAGE_TMDB
+                    },
+                    onApplied = { applied ->
+                        fixMatchFile = null
+                        nav.showFixMatchUndoToast(
+                            message = formatFixMatchDoneMessage(context, applied),
+                            undoToken = applied.undoToken,
+                        )
+                    },
+                    onDismiss = { fixMatchFile = null },
+                )
+            }
+        },
+    )
+}
+
+@Composable
+internal fun SettingsUnmatchedFileRow(
+    file: LibraryFileEntity,
+    sourceName: String,
+    onFixMatch: () -> Unit,
+) {
+    val subLine = listOfNotNull(
+        sourceName,
+        file.folderPath.takeIf { it.isNotBlank() && it != "/" },
+    ).joinToString(" · ")
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(interaction)
+    val bg by animateColorAsState(
+        if (hovered) Wall.SurfaceHi else Wall.Surface.copy(alpha = 0.55f),
+        tween(120),
+        label = "unmatched-row",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 88.dp)
+            .clip(RoundedCornerShape(Wall.Radius))
+            .background(bg)
+            .ray(interaction, onFixMatch)
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = file.fileName,
+                style = WallType.Label,
+                color = Wall.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subLine.isNotEmpty()) {
+                Text(
+                    text = subLine,
+                    style = WallType.Caption,
+                    color = Wall.Text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        WallButton(
+            text = stringResource(R.string.fix_match_identify),
+            onClick = onFixMatch,
+            kind = ButtonKind.Plain,
+            small = true,
+        )
     }
 }
 
