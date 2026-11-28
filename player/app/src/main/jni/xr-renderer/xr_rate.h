@@ -58,9 +58,9 @@ float rateForStream(float fps, const float* rates, int count, int multiples);
 // Whether hz is an integer multiple >= 2 of fps (e.g. 90 for 30, 72 for 24)
 int rateIsMultiple(float hz, float fps);
 
-// Resolves effective stream fps: prefers finite floatFps in [5..240] (e.g.
-// 29.97 / 23.976 from ExoPlayer) over integer intFps so fractional rates are
-// never truncated to 29 / 23 and break the integer-multiple lock.
+// Resolves effective stream fps: uses floatFps (e.g. 29.97 / 23.976 / 59.94)
+// only when round(floatFps) == intFps so a defaulted aligned fps (e.g. 30.0
+// when ExoPlayer reports no frame rate) never overrides the real stream fps.
 float rateEffectiveStreamFps(int intFps, float floatFps);
 
 // The next offered rate below hz that is still at least floorHz, or 0 when
@@ -86,6 +86,17 @@ float rateChoose(float fps, const float* rates, int count, int warpOn, float hel
 // is enough. Once settled it stays so, whatever is asked for later.
 int rateSettled(int settled, int focusedFrame, float asked, int confirmed);
 
+// Per-refresh GPU accumulator slots for sequence-keyed stage queries. Queries
+// complete asynchronously within a few refreshes of submission, so 32 slots
+// comfortably keep every in-flight refresh open until all its stages land.
+#define RATE_BUDGET_SEQ_SLOTS 32
+
+typedef struct {
+    uint64_t seq;
+    int64_t totalNs;
+    int hasWarp;
+} RateGpuRefresh;
+
 typedef struct {
     int64_t startNs;
     int settle;
@@ -93,17 +104,20 @@ typedef struct {
     // The frame loop's own time from xrBeginFrame to xrEndFrame
     int64_t cpuTotalNs;
     long cpuFrames;
-    // GPU time per active refresh for each render-context stage
+    // Legacy non-sequenced GPU accumulators (warp + room, kept for callers/tests
+    // that do not supply a per-refresh sequence number)
     int64_t gpuTotalNs;
     long gpuFrames;
     int64_t roomTotalNs;
     long roomFrames;
-    int64_t depthGpuTotalNs;
-    long depthGpuFrames;
-    int64_t danmakuGpuTotalNs;
-    long danmakuGpuFrames;
-    int64_t otherGpuTotalNs;
-    long otherGpuFrames;
+    // Per-refresh sequence-keyed GPU accumulators: sums all stages that ran on
+    // each refresh, then averages over warp refreshes (or all refreshes with any
+    // GPU stage when no warp ran in the window).
+    RateGpuRefresh seqSlots[RATE_BUDGET_SEQ_SLOTS];
+    int64_t seqWarpTotalNs;
+    long seqWarpCount;
+    int64_t seqAnyTotalNs;
+    long seqAnyCount;
     // Display refreshes the frame loop was not there for
     long missed;
     // What the last full window measured, for the log line. The frame time
@@ -122,9 +136,7 @@ void rateBudgetStart(RateBudget* b, int64_t nowNs, int settle);
 void rateBudgetCpu(RateBudget* b, int64_t frameNs);
 void rateBudgetGpu(RateBudget* b, int64_t gpuNs);
 void rateBudgetRoom(RateBudget* b, int64_t gpuNs);
-void rateBudgetDepthGpu(RateBudget* b, int64_t gpuNs, int newRefresh);
-void rateBudgetDanmakuGpu(RateBudget* b, int64_t gpuNs, int newRefresh);
-void rateBudgetOtherGpu(RateBudget* b, int64_t gpuNs, int newRefresh);
+void rateBudgetGpuStage(RateBudget* b, uint64_t frameSeq, int64_t gpuNs, int isWarp);
 void rateBudgetMissed(RateBudget* b, long refreshes);
 
 // Called once a frame. Says RATE_WINDOW_FILLING until a window is full, then

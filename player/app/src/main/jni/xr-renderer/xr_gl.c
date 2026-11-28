@@ -769,6 +769,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     if (timing && !ctx->gpuTimerActive && !ctx->timerPending[ctx->timerSlot]) {
         pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->timerQueries[ctx->timerSlot]);
         ctx->gpuTimerActive = 1;
+        ctx->timerFrameSeq[ctx->timerSlot] = ctx->renderFrameSeq;
         warpTimingOpened = 1;
     }
 
@@ -1663,8 +1664,9 @@ void gpuTimerDrainAll(XrCtx* ctx) {
                 }
                 ctx->overlayGpuTotalNs += (int64_t)elapsed;
                 ctx->overlayGpuSamples++;
-                rateBudgetGpu(&ctx->rateBudget, (int64_t)elapsed);
-                frameProfRecordGpu(ctx, GPU_STAGE_WARP, (int64_t)elapsed, ctx->renderFrameSeq);
+                uint64_t warpSeq = ctx->timerFrameSeq[s];
+                rateBudgetGpuStage(&ctx->rateBudget, warpSeq, (int64_t)elapsed, 1);
+                frameProfRecordGpu(ctx, GPU_STAGE_WARP, (int64_t)elapsed, warpSeq);
                 if ((int64_t)elapsed > ctx->gpuMaxNs) {
                     ctx->gpuMaxNs = (int64_t)elapsed;
                 }
@@ -1697,8 +1699,9 @@ void gpuTimerDrainAll(XrCtx* ctx) {
             if (elapsed > 0 && elapsed < 50000000ull) {
                 ctx->roomGpuTotalNs += (int64_t)elapsed;
                 ctx->roomGpuSamples++;
-                rateBudgetRoom(&ctx->rateBudget, (int64_t)elapsed);
-                frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, ctx->renderFrameSeq);
+                uint64_t roomSeq = ctx->roomTimerFrameSeq[s];
+                rateBudgetGpuStage(&ctx->rateBudget, roomSeq, (int64_t)elapsed, 0);
+                frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, roomSeq);
             }
             else {
                 ctx->roomGpuDropped++;
@@ -1733,24 +1736,20 @@ void gpuTimerDrainAll(XrCtx* ctx) {
                 if (elapsed > 0 && elapsed < 50000000ull) {
                     uint64_t seq = ring->frameSeq[i];
                     int newRefresh = gpuSeqMarkIfNew(ring->countedSeqs, &ring->countedPos, seq);
+                    rateBudgetGpuStage(&ctx->rateBudget, seq, (int64_t)elapsed, 0);
                     if (stage == GPU_STAGE_DEPTH) {
-                        rateBudgetDepthGpu(&ctx->rateBudget, (int64_t)elapsed, newRefresh);
                         ctx->frameProf.gpuDepthNs += (int64_t)elapsed;
                         if (newRefresh || ctx->frameProf.gpuDepthFrames == 0) {
                             ctx->frameProf.gpuDepthFrames++;
                         }
                     }
                     else if (stage == GPU_STAGE_DANMAKU) {
-                        rateBudgetDanmakuGpu(&ctx->rateBudget, (int64_t)elapsed, newRefresh);
                         ctx->frameProf.gpuDanmakuNs += (int64_t)elapsed;
                         if (newRefresh || ctx->frameProf.gpuDanmakuFrames == 0) {
                             ctx->frameProf.gpuDanmakuFrames++;
                         }
                     }
                     else {
-                        int newOtherRate = gpuSeqMarkIfNew(ctx->gpuOtherRateSeqs,
-                                                           &ctx->gpuOtherRateSeqPos, seq);
-                        rateBudgetOtherGpu(&ctx->rateBudget, (int64_t)elapsed, newOtherRate);
                         frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, seq);
                     }
                 }

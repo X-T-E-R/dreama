@@ -3,6 +3,7 @@
 // reach all of it.
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "xr_rate.h"
 
@@ -29,10 +30,14 @@ int rateIsMultiple(float hz, float fps) {
 }
 
 float rateEffectiveStreamFps(int intFps, float floatFps) {
-    if (isfinite(floatFps) && floatFps >= 5.0f && floatFps <= 240.0f) {
+    if (intFps <= 0) {
+        return 0.0f;
+    }
+    if (isfinite(floatFps) && floatFps >= 5.0f && floatFps <= 240.0f
+            && (int)lroundf(floatFps) == intFps) {
         return floatFps;
     }
-    return intFps > 0 ? (float)intFps : 0.0f;
+    return (float)intFps;
 }
 
 static int wholeMultiple(float hz, float fps) {
@@ -115,6 +120,24 @@ float rateChoose(float fps, const float* rates, int count, int warpOn, float hel
     return want;
 }
 
+static void retireSeqSlot(RateBudget* b, int idx) {
+    RateGpuRefresh* slot = &b->seqSlots[idx];
+    if (slot->seq == 0) {
+        return;
+    }
+    if (slot->totalNs > 0) {
+        b->seqAnyTotalNs += slot->totalNs;
+        b->seqAnyCount++;
+        if (slot->hasWarp) {
+            b->seqWarpTotalNs += slot->totalNs;
+            b->seqWarpCount++;
+        }
+    }
+    slot->seq = 0;
+    slot->totalNs = 0;
+    slot->hasWarp = 0;
+}
+
 static void clearWindow(RateBudget* b, int64_t nowNs) {
     b->startNs = nowNs;
     b->cpuTotalNs = 0;
@@ -123,12 +146,11 @@ static void clearWindow(RateBudget* b, int64_t nowNs) {
     b->gpuFrames = 0;
     b->roomTotalNs = 0;
     b->roomFrames = 0;
-    b->depthGpuTotalNs = 0;
-    b->depthGpuFrames = 0;
-    b->danmakuGpuTotalNs = 0;
-    b->danmakuGpuFrames = 0;
-    b->otherGpuTotalNs = 0;
-    b->otherGpuFrames = 0;
+    memset(b->seqSlots, 0, sizeof(b->seqSlots));
+    b->seqWarpTotalNs = 0;
+    b->seqWarpCount = 0;
+    b->seqAnyTotalNs = 0;
+    b->seqAnyCount = 0;
     b->missed = 0;
 }
 
@@ -159,31 +181,42 @@ void rateBudgetRoom(RateBudget* b, int64_t gpuNs) {
     }
 }
 
-void rateBudgetDepthGpu(RateBudget* b, int64_t gpuNs, int newRefresh) {
-    if (gpuNs > 0) {
-        b->depthGpuTotalNs += gpuNs;
-        if (newRefresh || b->depthGpuFrames == 0) {
-            b->depthGpuFrames++;
+void rateBudgetGpuStage(RateBudget* b, uint64_t frameSeq, int64_t gpuNs, int isWarp) {
+    if (b == NULL || gpuNs <= 0) {
+        return;
+    }
+    if (frameSeq == 0) {
+        if (isWarp) {
+            rateBudgetGpu(b, gpuNs);
+        }
+        return;
+    }
+    int emptyIdx = -1;
+    int oldestIdx = 0;
+    for (int i = 0; i < RATE_BUDGET_SEQ_SLOTS; i++) {
+        if (b->seqSlots[i].seq == frameSeq) {
+            b->seqSlots[i].totalNs += gpuNs;
+            if (isWarp) {
+                b->seqSlots[i].hasWarp = 1;
+            }
+            return;
+        }
+        if (b->seqSlots[i].seq == 0 && emptyIdx < 0) {
+            emptyIdx = i;
+        }
+        if (b->seqSlots[i].seq != 0
+                && (b->seqSlots[oldestIdx].seq == 0
+                    || b->seqSlots[i].seq < b->seqSlots[oldestIdx].seq)) {
+            oldestIdx = i;
         }
     }
-}
-
-void rateBudgetDanmakuGpu(RateBudget* b, int64_t gpuNs, int newRefresh) {
-    if (gpuNs > 0) {
-        b->danmakuGpuTotalNs += gpuNs;
-        if (newRefresh || b->danmakuGpuFrames == 0) {
-            b->danmakuGpuFrames++;
-        }
+    int idx = emptyIdx >= 0 ? emptyIdx : oldestIdx;
+    if (emptyIdx < 0) {
+        retireSeqSlot(b, idx);
     }
-}
-
-void rateBudgetOtherGpu(RateBudget* b, int64_t gpuNs, int newRefresh) {
-    if (gpuNs > 0) {
-        b->otherGpuTotalNs += gpuNs;
-        if (newRefresh || b->otherGpuFrames == 0) {
-            b->otherGpuFrames++;
-        }
-    }
+    b->seqSlots[idx].seq = frameSeq;
+    b->seqSlots[idx].totalNs = gpuNs;
+    b->seqSlots[idx].hasWarp = isWarp ? 1 : 0;
 }
 
 void rateBudgetMissed(RateBudget* b, long refreshes) {
@@ -197,21 +230,39 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz) {
         return RATE_WINDOW_FILLING;
     }
 
+    // Flush all open per-refresh GPU buckets before computing window stats.
+    for (int i = 0; i < RATE_BUDGET_SEQ_SLOTS; i++) {
+        retireSeqSlot(b, i);
+    }
+
     // The frame time is whichever side is slower: the frame loop on the CPU,
-    // or the true per-refresh average GPU cost across all render-context stages
-    // (total GPU ns divided by refreshes in the window) behind one consistent
-    // minimum-sample gate.
+    // or the per-refresh summed GPU cost averaged over refreshes on which a
+    // warp ran (or over refreshes with any GPU stage when no warp ran).
     b->cpuMs = b->cpuFrames > 0 ? (float)(b->cpuTotalNs / (double)b->cpuFrames / 1e6) : 0.0f;
     b->gpuMs = 0.0f;
-    long maxStageSamples = b->gpuFrames;
-    if (b->roomFrames > maxStageSamples) maxStageSamples = b->roomFrames;
-    if (b->depthGpuFrames > maxStageSamples) maxStageSamples = b->depthGpuFrames;
-    if (b->danmakuGpuFrames > maxStageSamples) maxStageSamples = b->danmakuGpuFrames;
-    if (b->otherGpuFrames > maxStageSamples) maxStageSamples = b->otherGpuFrames;
-    if (b->cpuFrames > 0 && maxStageSamples >= RATE_MIN_GPU_SAMPLES) {
-        int64_t totalGpuNs = b->gpuTotalNs + b->roomTotalNs + b->depthGpuTotalNs
-                + b->danmakuGpuTotalNs + b->otherGpuTotalNs;
-        b->gpuMs = (float)(totalGpuNs / (double)b->cpuFrames / 1e6);
+    long gpuSampleFrames = 0;
+    if (b->seqWarpCount > 0 || b->seqAnyCount > 0) {
+        if (b->seqWarpCount > 0) {
+            gpuSampleFrames = b->seqWarpCount;
+            if (b->seqWarpCount >= RATE_MIN_GPU_SAMPLES) {
+                b->gpuMs = (float)(b->seqWarpTotalNs / (double)b->seqWarpCount / 1e6);
+            }
+        }
+        else {
+            gpuSampleFrames = b->seqAnyCount;
+            if (b->seqAnyCount >= RATE_MIN_GPU_SAMPLES) {
+                b->gpuMs = (float)(b->seqAnyTotalNs / (double)b->seqAnyCount / 1e6);
+            }
+        }
+    }
+    else {
+        gpuSampleFrames = b->gpuFrames;
+        if (b->gpuFrames >= RATE_MIN_GPU_SAMPLES) {
+            b->gpuMs = (float)(b->gpuTotalNs / (double)b->gpuFrames / 1e6);
+            if (b->roomFrames >= RATE_MIN_GPU_SAMPLES) {
+                b->gpuMs += (float)(b->roomTotalNs / (double)b->roomFrames / 1e6);
+            }
+        }
     }
     b->frameMs = b->cpuMs > b->gpuMs ? b->cpuMs : b->gpuMs;
     // And the loop's own pace, once it misses refreshes often enough that
@@ -224,7 +275,7 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz) {
     }
     b->lastMissed = b->missed;
     b->lastFrames = b->cpuFrames;
-    b->lastGpuFrames = b->gpuFrames;
+    b->lastGpuFrames = gpuSampleFrames;
     clearWindow(b, nowNs);
 
     if (b->settle > 0) {

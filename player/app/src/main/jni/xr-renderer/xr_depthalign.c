@@ -601,13 +601,22 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
                         ? (double)r->contentFps : 30.0;
                 double spd = (r->playbackSpeed >= 0.25f && r->playbackSpeed <= 4.0f)
                         ? (double)r->playbackSpeed : 1.0;
+                double nomStepNs = 1e9 / (fps * spd);
                 uint64_t seqDelta = s->frameSeq - r->phaseLastSeq;
-                int64_t stepNs = (int64_t)llround((double)seqDelta * 1e9 / (fps * spd));
+                int64_t stepNs = (int64_t)llround((double)seqDelta * nomStepNs);
+                int ptsJumpReset = 0;
                 if (s->mediaPtsUs > r->phaseLastPtsUs && r->phaseLastPtsUs >= 0) {
-                    int64_t ptsStepNs = (int64_t)llround(
-                            (double)(s->mediaPtsUs - r->phaseLastPtsUs) * 1000.0 / spd);
-                    if (ptsStepNs >= (stepNs * 3) / 4 && ptsStepNs <= (stepNs * 5) / 4) {
-                        stepNs = ptsStepNs;
+                    double ptsStepD = (double)(s->mediaPtsUs - r->phaseLastPtsUs) * 1000.0 / spd;
+                    // Accept timestamp gaps near k * nomStepNs (k = 1..16) so 1+
+                    // dropped frames advance the schedule by k steps instead of
+                    // running early.
+                    double kNearest = round(ptsStepD / nomStepNs);
+                    if (kNearest >= 1.0 && kNearest <= 16.0
+                            && fabs(ptsStepD - kNearest * nomStepNs) <= 0.30 * nomStepNs) {
+                        stepNs = (int64_t)llround(ptsStepD);
+                    }
+                    else if (ptsStepD > 16.5 * nomStepNs) {
+                        ptsJumpReset = 1;
                     }
                 }
                 int64_t expectedDisplayNs = r->phaseGridNs + stepNs;
@@ -615,12 +624,17 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
                 // E[now] = targetPresentNs + P/2 -> E[display] = target + lead + P/2.
                 int64_t idealDisplayNs = s->targetPresentNs + leadNs + halfPeriod;
                 int64_t errNs = idealDisplayNs - expectedDisplayNs;
-                if (llabs(errNs) > displayPeriodNs * 3) {
-                    // Discontinuity / large ramp jump: re-lock immediately.
+                int64_t relockThresh = (displayPeriodNs * 3) / 2;
+                if (ptsJumpReset || llabs(errNs) >= relockThresh) {
+                    // Discontinuity / dropped-frame mismatch / large ramp jump:
+                    // re-lock immediately (multi-frame hysteresis guards only +-P).
                     resetPhaseLock(r);
                 }
                 else {
-                    if (displayTimeNs + halfPeriod < expectedDisplayNs) {
+                    // Hard invariant: never select a frame more than P/2 before
+                    // main's nowNs >= targetPresentNs rule would select it.
+                    if (displayTimeNs + halfPeriod < expectedDisplayNs
+                            || nowNs + halfPeriod < s->targetPresentNs) {
                         return;
                     }
                     // Frame is due on the locked vsync phase. Filter errNs across frames
@@ -670,6 +684,7 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
                     ? (double)r->contentFps : 30.0;
             double spd = (r->playbackSpeed >= 0.25f && r->playbackSpeed <= 4.0f)
                     ? (double)r->playbackSpeed : 1.0;
+            double nomStepNs = 1e9 / (fps * spd);
             double sumDelta = 0.0;
             int estCount = 1;
             for (int i = 0; i < cap; i++) {
@@ -678,12 +693,13 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
                     continue;
                 }
                 uint64_t dq = r->slots[i].frameSeq - s->frameSeq;
-                int64_t stepNs = (int64_t)llround((double)dq * 1e9 / (fps * spd));
+                int64_t stepNs = (int64_t)llround((double)dq * nomStepNs);
                 if (r->slots[i].mediaPtsUs > s->mediaPtsUs && s->mediaPtsUs >= 0) {
-                    int64_t ptsStepNs = (int64_t)llround(
-                            (double)(r->slots[i].mediaPtsUs - s->mediaPtsUs) * 1000.0 / spd);
-                    if (ptsStepNs >= (stepNs * 3) / 4 && ptsStepNs <= (stepNs * 5) / 4) {
-                        stepNs = ptsStepNs;
+                    double ptsStepD = (double)(r->slots[i].mediaPtsUs - s->mediaPtsUs) * 1000.0 / spd;
+                    double kNearest = round(ptsStepD / nomStepNs);
+                    if (kNearest >= 1.0 && kNearest <= 16.0
+                            && fabs(ptsStepD - kNearest * nomStepNs) <= 0.30 * nomStepNs) {
+                        stepNs = (int64_t)llround(ptsStepD);
                     }
                 }
                 int64_t projectedTarget = r->slots[i].targetPresentNs - stepNs;
@@ -698,14 +714,25 @@ void depthAlignSelectPresentAt(DepthAlignRing* r, int64_t nowNs,
             // Small +P/12 guard on initial acquisition prevents locking onto a
             // refresh slightly before estTargetNs (which would cut into the depth
             // delay budget and fall > P/2 earlier than main's now>=target mean).
-            if (displayTimeNs - leadNs < estTargetNs + displayPeriodNs / 12) {
+            // Also enforce the hard >= target - P/2 invariant on nowNs.
+            if (displayTimeNs - leadNs < estTargetNs + displayPeriodNs / 12
+                    || nowNs + halfPeriod < s->targetPresentNs) {
                 return;
             }
             r->phaseLocked = 1;
-            r->phaseGridNs = displayTimeNs;
+            // For integer-multiple ratios (30@90, 24@72, 29.97@90), anchor phaseGridNs
+            // onto the exact vsync timestamp for full +-0.5 P jitter immunity. For
+            // fractional ratios (60@72, 30@72, 24@90), anchor at main's ideal center
+            // (estTarget + lead + P/2) so displayTimeNs stays in [target, target+P)
+            // instead of riding up to +1.4 P late and overflowing the 8-slot ring.
+            double ratio = nomStepNs / (double)displayPeriodNs;
+            int nearIntRatio = fabs(ratio - round(ratio)) < 0.05;
+            r->phaseGridNs = nearIntRatio
+                    ? displayTimeNs
+                    : (estTargetNs + leadNs + halfPeriod);
             r->phaseLastSeq = s->frameSeq;
             r->phaseLastPtsUs = s->mediaPtsUs;
-            r->phaseErrEmaNs = (double)((estTargetNs + leadNs + halfPeriod) - displayTimeNs);
+            r->phaseErrEmaNs = (double)((estTargetNs + leadNs + halfPeriod) - r->phaseGridNs);
             r->phaseErrValid = 1;
             r->phaseDriftStreak = 0;
             r->phaseDriftSign = 0;

@@ -1759,6 +1759,7 @@ typedef struct XrCtx {
     int modelTimerSlot;
     int modelTimerPending[2];
     int modelTimerPendingFrames[2];
+    uint64_t modelTimerFrameSeq[2];
     int64_t modelGpuTotalNs;
     long modelGpuSamples;
     long modelGpuDropped;
@@ -2271,6 +2272,7 @@ typedef struct XrCtx {
     // A query whose result never lands would wedge the pair forever, since
     // the slot only flips once the outstanding one is collected
     int timerPendingFrames[2];
+    uint64_t timerFrameSeq[2];
     int64_t gpuTotalNs;
     int64_t gpuMaxNs;
     long gpuSamples;
@@ -2294,6 +2296,7 @@ typedef struct XrCtx {
     int roomTimerSlot;
     int roomTimerPending[2];
     int roomTimerPendingFrames[2];
+    uint64_t roomTimerFrameSeq[2];
     int64_t roomGpuTotalNs;
     long roomGpuSamples;
     long roomGpuDropped;
@@ -2307,8 +2310,6 @@ typedef struct XrCtx {
     uint64_t renderFrameSeq;
     int gpuTimerActive;
     GpuStageTimerRing gpuStageRings[GPU_STAGE_RING_COUNT];
-    uint64_t gpuOtherRateSeqs[GPU_TIMER_RING_SLOTS];
-    int gpuOtherRateSeqPos;
     FrameStageProf frameProf;
 } XrCtx;
 

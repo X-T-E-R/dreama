@@ -1421,31 +1421,47 @@ static int64_t displayTimeToMonoNs(XrCtx* ctx, XrTime displayTime, int64_t monoR
     }
 
     // Probing phase: verify candidate MONOTONIC vs BOOTTIME stability over several frames.
-    int cand = 0;
-    int64_t candLead = 0;
-    int64_t candMapped = 0;
+    // Evaluate BOTH domains; if both fall in the plausible window and differ by > 1 ms,
+    // the domain is ambiguous so fall back to CPU nowNs (log once).
     int64_t diffMono = raw - monoRefNs;
-    if (diffMono >= -50000000LL && diffMono <= 250000000LL) {
-        cand = XR_TIME_SRC_MONOTONIC;
-        candLead = diffMono;
-        candMapped = raw;
-    }
+    int monoOk = (diffMono >= -50000000LL && diffMono <= 250000000LL) ? 1 : 0;
+    int bootOk = 0;
+    int64_t diffBoot = 0;
+    int64_t bootToMonoOffset = 0;
 #ifdef CLOCK_BOOTTIME
-    if (cand == 0) {
+    {
         struct timespec tsBoot, tsMono;
         if (clock_gettime(CLOCK_BOOTTIME, &tsBoot) == 0
                 && clock_gettime(CLOCK_MONOTONIC, &tsMono) == 0) {
             int64_t bootNs = (int64_t)tsBoot.tv_sec * 1000000000LL + (int64_t)tsBoot.tv_nsec;
             int64_t monoNs = (int64_t)tsMono.tv_sec * 1000000000LL + (int64_t)tsMono.tv_nsec;
-            int64_t diffBoot = raw - bootNs;
-            if (diffBoot >= -50000000LL && diffBoot <= 250000000LL) {
-                cand = XR_TIME_SRC_BOOTTIME;
-                candLead = diffBoot;
-                candMapped = raw - (bootNs - monoNs);
-            }
+            bootToMonoOffset = bootNs - monoNs;
+            diffBoot = raw - bootNs;
+            bootOk = (diffBoot >= -50000000LL && diffBoot <= 250000000LL) ? 1 : 0;
         }
     }
 #endif
+    if (monoOk && bootOk && llabs(bootToMonoOffset) > 1000000LL) {
+        ctx->xrTimeSource = XR_TIME_SRC_FALLBACK;
+        LOGEV("predictedDisplayTime clock: fallback to CPU nowNs "
+              "(ambiguous MONOTONIC vs BOOTTIME, offset %.1f ms)",
+              bootToMonoOffset / 1e6);
+        return 0;
+    }
+
+    int cand = 0;
+    int64_t candLead = 0;
+    int64_t candMapped = 0;
+    if (monoOk) {
+        cand = XR_TIME_SRC_MONOTONIC;
+        candLead = diffMono;
+        candMapped = raw;
+    }
+    else if (bootOk) {
+        cand = XR_TIME_SRC_BOOTTIME;
+        candLead = diffBoot;
+        candMapped = raw - bootToMonoOffset;
+    }
 
     if (cand != 0 && cand == ctx->xrTimeProbeCand
             && llabs(candLead - ctx->xrTimeCandLeadNs) <= 20000000LL) {

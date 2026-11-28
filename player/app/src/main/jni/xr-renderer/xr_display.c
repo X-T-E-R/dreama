@@ -129,8 +129,9 @@ static int askRate(XrCtx* ctx, float hz) {
     return 1;
 }
 
-// Uses ExoPlayer's float contentFps when available in local playback so
-// fractional rates like 29.97 / 23.976 / 59.94 are never truncated to 29/23/59.
+// Uses ExoPlayer's float contentFps only when round(floatFps) == ctx->streamFps
+// so fractional rates (29.97 / 23.976 / 59.94) are preserved without letting a
+// defaulted aligned fps (30.0 when ExoPlayer has no frame rate) override streamFps.
 static float displayStreamFps(const XrCtx* ctx) {
     float floatFps = 0.0f;
     if (ctx->localMedia) {

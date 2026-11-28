@@ -123,10 +123,9 @@ static void collectModelTimer(XrCtx* ctx) {
         if (elapsed > 0 && elapsed < 50000000ull) {
             ctx->modelGpuTotalNs += (int64_t)elapsed;
             ctx->modelGpuSamples++;
-            int newOtherRate = gpuSeqMarkIfNew(ctx->gpuOtherRateSeqs,
-                                               &ctx->gpuOtherRateSeqPos, ctx->renderFrameSeq);
-            rateBudgetOtherGpu(&ctx->rateBudget, (int64_t)elapsed, newOtherRate);
-            frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, ctx->renderFrameSeq);
+            uint64_t modelSeq = ctx->modelTimerFrameSeq[other];
+            rateBudgetGpuStage(&ctx->rateBudget, modelSeq, (int64_t)elapsed, 0);
+            frameProfRecordGpu(ctx, GPU_STAGE_OTHER, (int64_t)elapsed, modelSeq);
         }
         else {
             ctx->modelGpuDropped++;
@@ -232,6 +231,7 @@ void renderControllerModels(XrCtx* ctx) {
     if (timing) {
         pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->modelTimerQueries[ctx->modelTimerSlot]);
         ctx->gpuTimerActive = 1;
+        ctx->modelTimerFrameSeq[ctx->modelTimerSlot] = ctx->renderFrameSeq;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->modelFbo);

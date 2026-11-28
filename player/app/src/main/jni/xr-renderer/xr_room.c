@@ -925,6 +925,7 @@ void renderRoom(XrCtx* ctx) {
     if (roomTiming) {
         pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->roomTimerQueries[ctx->roomTimerSlot]);
         ctx->gpuTimerActive = 1;
+        ctx->roomTimerFrameSeq[ctx->roomTimerSlot] = ctx->renderFrameSeq;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->roomFbo);

@@ -241,7 +241,7 @@ host/scripts/build.sh --arch arm64 --config Release
 
 ### 调试日志与帧调度参数（Debug 构建）
 
-- **每阶段耗时日志**：Debug 构建每 5 秒在文件日志（`Download/depth3d/moonlight.log`）和 logcat 输出一行 `xr: frame stages: ...`，可按关键字直接 `grep`，包含每刷新壁钟耗时（`mean/max` ms：`wait`、`w2b`、`latch`、`warp`、`dm`、`rest`、`end`）、渲染上下文各阶段 GPU timer（`gpu(warp/depth/dm/other)` 以 `每刷新均值/每运行均值` ms 列出，`sum` 为每刷新总均值并同步送入帧率预算调节器）、提交层数与像素面积（MP：`vid`/`dm`/`rest`）、warp 重绘/复用计数、弹幕复用计数及视频帧停留刷新次数直方图（`cadence=1:..,2:..,3:..,4:..,5+:..`，30 fps @ 90 Hz 与 24 fps @ 72 Hz 理想值全落在 `3`）。
+- **每阶段耗时日志**：Debug 构建每 5 秒在文件日志（`Download/depth3d/moonlight.log`）和 logcat 输出一行 `xr: frame stages: ...`，可按关键字直接 `grep`，包含每刷新壁钟耗时（`mean/max` ms：`wait`、`w2b`、`latch`、`warp`、`dm`、`rest`、`end`）、渲染上下文各阶段 GPU timer（`gpu(warp/depth/dm/other)` 以 `每刷新均值/每运行均值` ms 列出，`sum` 为每刷新总均值；帧率预算调节器按刷新序列号汇总同刷新全部阶段后取 warp 刷新均值，无 warp 时取有 GPU 阶段的刷新均值）、提交层数与像素面积（MP：`vid`/`dm`/`rest`）、warp 重绘/复用计数、弹幕复用计数及视频帧停留刷新次数直方图（`cadence=1:..,2:..,3:..,4:..,5+:..`，30 fps @ 90 Hz 与 24 fps @ 72 Hz 理想值全落在 `3`）。
 - **刷新率整数倍策略**：3D 开启时若头显提供片源帧率的整数倍刷新率（如 30 fps → 90 Hz、24 fps → 72 Hz），超预算时只降深度图频率并保持在整数倍刷新率，不退化到 2/3 不均匀节拍；25/50/60 fps 在 `{72, 90}` Hz 下按既有 `rateForStream` 选最接近的更高刷新率。
 - `debug.dreama.dm.proj`（默认 `1`）：设 `0` 强制弹幕走柱面/平面回退路径以便 A/B 对比。
 - `debug.dreama.dm.projmip`（默认 `1`）：设 `0` 跳过弹幕 `projSrcTex` 的 `glGenerateMipmap` 并改用 `GL_LINEAR`。

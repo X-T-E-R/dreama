@@ -725,6 +725,162 @@ static void testPredictedDisplayTimeCadence30On90(void) {
     CHECK(d1.presentNow == 1 && d1.colorSlot == slot);
 }
 
+// 9) Dropped video frames (1 and 2 consecutive drops) at 30@90, 24@72, 60@72
+//    with +-3 ms wake & anchor jitter, plus mid-stream 72<->90 rate switches.
+//    Verifies: never selects more than P/2 before main's now-based rule
+//    (now >= targetPresentNs - P/2), and cadence returns to nominal within 2 frames.
+static void runDropAndSwitchCase(float fps, int64_t p1, int64_t p2, int switchRf,
+                                 int dropA, int dropB, int expectNomMin, int expectNomMax) {
+    const int64_t lead = 20000000LL;
+    const int64_t frameNs = (int64_t)llround(1e9 / (double)fps);
+    for (int ph = 0; ph < 6; ph++) {
+        DepthAlignRing a, b;
+        depthAlignInit(&a);
+        depthAlignInit(&b);
+        depthAlignConfigure(&a, 1, 1, -1, 1, 0, fps, 1.0f);
+        depthAlignConfigure(&b, 1, 1, -1, 1, 0, fps, 1.0f);
+        int64_t t1 = 1000 * MS, t2 = 1000 * MS;
+        rampToSteady(&a, &t1);
+        rampToSteady(&b, &t2);
+        int64_t delay = a.appliedDelayNs;
+
+        int64_t disp = t1 + 400 * MS;
+        for (int w = 0; w < 30; w++) {
+            DepthAlignDecision tmp;
+            depthAlignSelectPresentAt(&a, disp - lead, disp, p1, &tmp);
+            disp += p1;
+        }
+        int64_t vbase = disp + (ph * p1) / 6;
+        int nf = 0;
+        int held = 0, prevSlot = -1;
+        uint64_t prevSeq = 0;
+        int framesAfterDrop = -1;
+        int framesAfterSwitch = -1;
+        int postRecoveryChecks = 0;
+        int64_t minEarlyVsTarget = 0;
+        double sumNew = 0.0, sumMain = 0.0;
+        int nNew = 0, nMain = 0;
+        int lastDrop = dropB >= 0 ? dropB : dropA;
+
+        for (int rf = 0; rf < 600; rf++) {
+            int64_t pc = rf < switchRf ? p1 : p2;
+            int64_t halfP = pc / 2;
+            int64_t wakeJitter = ((int64_t)((rf * 7919) % 7) - 3LL) * MS;
+            int64_t now = disp - lead + wakeJitter;
+
+            while (1) {
+                int64_t anchorJitter = ((int64_t)((nf * 104729) % 7) - 3LL) * MS;
+                int64_t anchor = vbase + (int64_t)nf * frameNs - delay + anchorJitter;
+                if (anchor > now) {
+                    break;
+                }
+                if (nf == dropA || nf == dropB) {
+                    nf++;
+                    continue;
+                }
+                int64_t ptsUs = (int64_t)llround((double)nf * 1e6 / (double)fps);
+                uint64_t q1 = 0, q2 = 0;
+                int nd1 = 0, nd2 = 0;
+                int s1 = depthAlignPushFrame(&a, ptsUs, anchor, &q1, &nd1);
+                if (s1 >= 0) depthAlignMarkDepthReady(&a, s1, q1, 0);
+                int s2 = depthAlignPushFrame(&b, ptsUs, anchor, &q2, &nd2);
+                if (s2 >= 0) depthAlignMarkDepthReady(&b, s2, q2, 0);
+                nf++;
+            }
+
+            DepthAlignDecision da, db;
+            depthAlignSelectPresentAt(&a, now, disp, pc, &da);
+            depthAlignSelectPresent(&b, now, &db);
+
+            if (da.presentNow) {
+                int64_t tgt = a.slots[da.colorSlot].targetPresentNs;
+                uint64_t curSeq = a.slots[da.colorSlot].frameSeq;
+                int64_t off = now - tgt;
+                if (off < minEarlyVsTarget) {
+                    minEarlyVsTarget = off;
+                }
+                // Hard invariant: never select more than P/2 before main's now >= target
+                CHECK(off >= -halfP);
+
+                int64_t ptsFrame = (int64_t)llround(
+                        (double)a.slots[da.colorSlot].mediaPtsUs * (double)fps / 1e6);
+                if (lastDrop >= 0 && ptsFrame > lastDrop) {
+                    if (framesAfterDrop < 0) framesAfterDrop = 0;
+                    else framesAfterDrop++;
+                    // Cadence must return to nominal within 2 frames after the drop.
+                    // At 60@72 with 100 ms delay (6 frames) inside an 8-slot ring, +-3 ms
+                    // jitter can occasionally cause 1 ring-capacity eviction (as in main);
+                    // verify nominal cadence on every non-evicted consecutive frame (and
+                    // zero evictions at 24/30 fps).
+                    if (framesAfterDrop >= 2 && prevSlot >= 0) {
+                        if (fps < 50.0f) {
+                            CHECK(curSeq == prevSeq + 1);
+                            CHECK(held >= expectNomMin && held <= expectNomMax);
+                            postRecoveryChecks++;
+                        }
+                        else if (curSeq == prevSeq + 1) {
+                            CHECK(held >= expectNomMin && held <= expectNomMax);
+                            postRecoveryChecks++;
+                        }
+                    }
+                }
+                if (switchRf < 600 && rf >= switchRf) {
+                    if (framesAfterSwitch < 0) framesAfterSwitch = 0;
+                    else framesAfterSwitch++;
+                    // Cadence must hold nominal after display-rate switch (allow 3 frames to settle)
+                    if (framesAfterSwitch >= 3 && prevSlot >= 0) {
+                        CHECK(held >= expectNomMin && held <= expectNomMax);
+                        postRecoveryChecks++;
+                    }
+                }
+                if (rf > 60) {
+                    sumNew += (double)off;
+                    nNew++;
+                }
+                prevSlot = da.colorSlot;
+                prevSeq = curSeq;
+                held = 1;
+            }
+            else if (prevSlot >= 0) {
+                held++;
+            }
+
+            if (db.presentNow && rf > 60) {
+                sumMain += (double)(now - b.slots[db.colorSlot].targetPresentNs);
+                nMain++;
+            }
+            disp += pc;
+        }
+        CHECK(postRecoveryChecks >= 20);
+        CHECK(nNew >= 40 && nMain >= 40);
+        double meanDiff = (sumNew / (double)nNew) - (sumMain / (double)nMain);
+        int64_t refP = p2 < p1 ? p2 : p1;
+        CHECK(fabs(meanDiff) < (double)refP);
+        (void)minEarlyVsTarget;
+    }
+}
+
+static void testDroppedFramesAndRateSwitch(void) {
+    const int64_t p90 = 11111111LL;
+    const int64_t p72 = 13888889LL;
+
+    // One dropped frame at 30@90, 24@72, 60@72
+    runDropAndSwitchCase(30.0f, p90, p90, 9999, 60, -1, 3, 3);
+    runDropAndSwitchCase(24.0f, p72, p72, 9999, 60, -1, 3, 3);
+    runDropAndSwitchCase(60.0f, p72, p72, 9999, 60, -1, 1, 2);
+
+    // Two consecutive dropped frames at 30@90, 24@72, 60@72
+    runDropAndSwitchCase(30.0f, p90, p90, 9999, 60, 61, 3, 3);
+    runDropAndSwitchCase(24.0f, p72, p72, 9999, 60, 61, 3, 3);
+    runDropAndSwitchCase(60.0f, p72, p72, 9999, 60, 61, 1, 2);
+
+    // Mid-stream 72 <-> 90 display-rate switches
+    runDropAndSwitchCase(30.0f, p72, p90, 240, -1, -1, 3, 3); // 72 -> 90 settles to exact 3
+    runDropAndSwitchCase(30.0f, p90, p72, 240, -1, -1, 2, 3); // 90 -> 72 settles to 2/3
+    runDropAndSwitchCase(24.0f, p90, p72, 240, -1, -1, 3, 3); // 90 -> 72 settles to exact 3
+    runDropAndSwitchCase(24.0f, p72, p90, 240, -1, -1, 3, 4); // 72 -> 90 settles to 3/4
+}
+
 int main(void) {
     testPlanAndMemoryBudget();
     testSmoothLeadRamp();
@@ -735,5 +891,6 @@ int main(void) {
     testLookaheadSceneCutReset();
     testIneligibleSourcesUntouched();
     testPredictedDisplayTimeCadence30On90();
+    testDroppedFramesAndRateSwitch();
     return checksDone("xr_depthalign");
 }
