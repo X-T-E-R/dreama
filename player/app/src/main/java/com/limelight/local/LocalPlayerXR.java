@@ -49,7 +49,9 @@ import com.limelight.local.danmaku.LocalDanmakuPlaybackBridge;
 import com.limelight.local.dlna.CastReceiver;
 import com.limelight.local.dlna.PlayerLink;
 import com.limelight.local.dlna.PlayerState;
+import com.limelight.local.media.QualityOption;
 import com.limelight.local.media.SourceKind;
+import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
@@ -192,6 +194,11 @@ public class LocalPlayerXR extends Activity
     private Tracks latestTracks = Tracks.EMPTY;
     private long fallbackDurationMs;
     private PluginRefreshCoordinator refreshCoordinator;
+    private PluginQualitySwitcher<PreparedQualitySwitch> qualitySwitcher;
+    // The error strip's primary pill opens the 清晰度 row instead of retrying the same quality
+    private boolean errorSwitchQuality;
+    // The next READY lands a quality swap (or its rollback), not a new item
+    private boolean qualitySwapPending;
     private boolean held;
     private long castId;
     private long startMs;
@@ -200,6 +207,8 @@ public class LocalPlayerXR extends Activity
     private boolean ready;
     private boolean surfaceSet;
     private boolean wantPlay = true;
+    /** A plugin load is running: the player holds only the stopped stream of what it replaces. */
+    private boolean pluginLoadPending;
     private boolean errored;
     private String errorReason;
     private boolean errorCanRetry = true;
@@ -346,6 +355,7 @@ public class LocalPlayerXR extends Activity
                 videoUri -> LocalSidecarResolver.discoverSiblingSubtitles(appContext, videoUri));
         subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
         refreshCoordinator = createPluginRefreshCoordinator();
+        qualitySwitcher = createQualitySwitcher();
         initPaletteForIntent(getIntent(), false);
 
         SubtitleDefaultLang prefSubLang = PaletteStore.readGlobal(
@@ -447,10 +457,23 @@ public class LocalPlayerXR extends Activity
     }
 
     private void loadPlugin(PluginLaunchArgs args) {
+        loadPlugin(args, null);
+    }
+
+    /**
+     * @param keepQuality the 清晰度 to ask for: the one kept for this item on retry, or the
+     *                    one chosen on the error screen; null lets the plugin pick (new
+     *                    item, next episode, an item that never loaded)
+     */
+    private void loadPlugin(PluginLaunchArgs args, String keepQuality) {
         if (args == null || pluginSession == null || player == null) {
             finish();
             return;
         }
+        if (qualitySwitcher != null) {
+            qualitySwitcher.onLoading(args.getItemId());
+        }
+        qualitySwapPending = false;
         castId = 0;
         startMs = args.getStartMs();
         lastKnownPositionMs = startMs;
@@ -482,6 +505,10 @@ public class LocalPlayerXR extends Activity
         player.setRepeatMode(Player.REPEAT_MODE_OFF);
         player.setWakeMode(C.WAKE_MODE_NETWORK);
         player.setPlayWhenReady(false);
+        // The stream being replaced stops here, so a late error of it (an expired URL, say)
+        // cannot start a URL refresh or put an error over the item that is loading.
+        player.stop();
+        pluginLoadPending = true;
         notice(getString(com.limelight.R.string.plugin_player_opening), title());
 
         pluginSession.loadAsync(
@@ -489,9 +516,11 @@ public class LocalPlayerXR extends Activity
                 args.getItemId(),
                 startMs,
                 args.getDurationMs(),
+                keepQuality,
                 new PluginPlayerSession.LoadCallback() {
                     @Override
                     public void onLoaded(LoadedPluginMedia media) {
+                        pluginLoadPending = false;
                         ExoPlayer p = player;
                         if (p == null || isDestroyedOrFinishing()) {
                             return;
@@ -537,6 +566,10 @@ public class LocalPlayerXR extends Activity
                                 }
                             }
                         });
+                        if (qualitySwitcher != null) {
+                            qualitySwitcher.onLoaded(
+                                    media.getQualities(), media.getSelectedQualityId(), keepQuality);
+                        }
                         startMs = media.getResumePositionMs();
                         p.setMediaSource(media.getMediaSource());
                         p.prepare();
@@ -545,11 +578,20 @@ public class LocalPlayerXR extends Activity
 
                     @Override
                     public void onFailed(Throwable error) {
+                        pluginLoadPending = false;
                         if (isDestroyedOrFinishing()) {
                             return;
                         }
                         LimeLog.warning("depth3d: plugin load failed: " + error.getClass().getSimpleName());
+                        if (qualitySwitcher != null) {
+                            qualitySwitcher.onLoadFailed();
+                        }
                         handlePlaybackFailure(error);
+                    }
+
+                    @Override
+                    public void onDiscarded() {
+                        // A newer load owns the player now (or the player is closing).
                     }
                 });
     }
@@ -836,6 +878,8 @@ public class LocalPlayerXR extends Activity
         errored = true;
         errorReason = ui.getReason();
         errorCanRetry = ui.getCanRetry();
+        // Retrying a quality the source refuses is pointless when another one is on offer
+        errorSwitchQuality = ui.getSwitchQuality() && qualitySwitcher != null && qualitySwitcher.hasOtherChoice();
         notice(errorReason, null);
         probed.countDown();
         tickBar();
@@ -874,7 +918,9 @@ public class LocalPlayerXR extends Activity
 
             @Override
             public boolean shouldProactiveRefresh() {
-                return pluginSession != null && pluginSession.shouldProactiveRefresh();
+                // A quality switch replaces the stream anyway; refresh once it has settled.
+                return pluginSession != null && pluginSession.shouldProactiveRefresh()
+                        && (qualitySwitcher == null || !qualitySwitcher.isBusy());
             }
 
             @Override
@@ -886,7 +932,7 @@ public class LocalPlayerXR extends Activity
             public void requestRefreshAsync(
                     long resumePosMs, Integer httpCode, PluginPlayerSession.RefreshCallback callback) {
                 if (pluginSession != null) {
-                    pluginSession.refreshAsync(resumePosMs, httpCode, callback);
+                    pluginSession.refreshAsync(resumePosMs, httpCode, wantPlay, callback);
                 } else {
                     callback.onNoRefreshNeeded();
                 }
@@ -924,6 +970,9 @@ public class LocalPlayerXR extends Activity
                 if (sm != null) {
                     sm.bindPluginExternalSubtitles(media.getExternalSubtitles(), true);
                 }
+                if (qualitySwitcher != null) {
+                    qualitySwitcher.onRefreshed(media.getQualities(), media.getSelectedQualityId());
+                }
                 p.setMediaSource(media.getMediaSource());
                 p.prepare();
                 tickBar();
@@ -936,6 +985,252 @@ public class LocalPlayerXR extends Activity
         });
     }
 
+    /** Drives the palette's 清晰度 row during plugin playback; see {@link PluginQualitySwitcher}. */
+    private PluginQualitySwitcher<PreparedQualitySwitch> createQualitySwitcher() {
+        return new PluginQualitySwitcher<>(new PluginQualitySwitcher.Host<PreparedQualitySwitch>() {
+            @Override
+            public boolean isGone() {
+                return LocalPlayerXR.this.isDestroyedOrFinishing() || pluginSession == null || player == null;
+            }
+
+            @Override
+            public boolean isPlaybackErrored() {
+                return errored;
+            }
+
+            @Override
+            public boolean canSwapNow() {
+                return ready && !errored && !isRefreshInFlight();
+            }
+
+            @Override
+            public long positionMs() {
+                return position();
+            }
+
+            @Override
+            public void prepare(String qualityId, long positionMs,
+                                PluginQualitySwitcher.Prepared<PreparedQualitySwitch> done) {
+                PluginPlayerSession s = pluginSession;
+                if (s == null) {
+                    done.onResult(null, null);
+                    return;
+                }
+                s.prepareQualitySwitchAsync(qualityId, positionMs, new PluginPlayerSession.QualitySwitchCallback() {
+                    @Override
+                    public void onPrepared(PreparedQualitySwitch prepared) {
+                        done.onResult(prepared, null);
+                    }
+
+                    @Override
+                    public void onFailed(Throwable error) {
+                        done.onResult(null, error);
+                    }
+
+                    @Override
+                    public void onDiscarded() {
+                        // A newer load reset the switcher; the session released the stream.
+                    }
+                });
+            }
+
+            @Override
+            public String qualityIdOf(PreparedQualitySwitch prepared) {
+                return prepared.getQualityId();
+            }
+
+            @Override
+            public List<QualityOption> qualitiesOf(PreparedQualitySwitch prepared) {
+                return prepared.getMedia().getQualities();
+            }
+
+            @Override
+            public long swapTo(PreparedQualitySwitch prepared) {
+                long pos = position();
+                swapPluginMedia(prepared.getMedia(), pos);
+                return pos;
+            }
+
+            @Override
+            public boolean commit(PreparedQualitySwitch prepared) {
+                PluginPlayerSession s = pluginSession;
+                return s != null && s.commitQualitySwitch(prepared, position(), duration(), playing());
+            }
+
+            @Override
+            public void abandon(PreparedQualitySwitch prepared, long positionMs) {
+                PluginPlayerSession s = pluginSession;
+                if (s != null) {
+                    s.abandonQualitySwitch(prepared, positionMs);
+                }
+            }
+
+            @Override
+            public void reloadWith(String qualityId) {
+                reloadPlugin(qualityId);
+            }
+
+            @Override
+            public void rollBack(long positionMs, PluginQualitySwitcher.RollbackCallback callback) {
+                PluginPlayerSession s = pluginSession;
+                if (s == null) {
+                    callback.onFailed(new SourceUnsupportedException("当前没有正在播放的内容。"));
+                    return;
+                }
+                s.rebuildCommittedAsync(positionMs, wantPlay, new PluginPlayerSession.LoadCallback() {
+                    @Override
+                    public void onLoaded(LoadedPluginMedia media) {
+                        if (callback.isCurrent()) {
+                            swapPluginMedia(media, positionMs);
+                        }
+                    }
+
+                    @Override
+                    public void onFailed(Throwable error) {
+                        callback.onFailed(error);
+                    }
+
+                    @Override
+                    public void onDiscarded() {
+                        // A newer load replaced the item; the rollback is no longer current.
+                    }
+                });
+            }
+
+            @Override
+            public void failPlayback(Throwable error) {
+                handlePlaybackFailure(error);
+            }
+
+            @Override
+            public String describeError(Throwable error) {
+                String srcName = pluginSession != null ? pluginSession.getSourceName() : "";
+                return PluginPlayerSession.formatPlayerError(
+                        LocalPlayerXR.this, error, sourceKind, srcName, false).getReason();
+            }
+
+            @Override
+            public void showNotice(String text, String more) {
+                notice(text, more);
+            }
+
+            @Override
+            public void publishLoading() {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.clearQualityOptions();
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void publishUnavailable() {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.setQualityUnavailable();
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void publishApplying(String qualityId) {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.onQualityApplying(qualityId);
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void publishOptions(List<PaletteQualityOption> options, String activeId, String defaultId) {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.setQualityOptions(options, activeId, defaultId);
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void publishSettled(String requestedId, String activeId, List<PaletteQualityOption> options) {
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.onQualitySettled(requestedId, activeId, options);
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                });
+            }
+
+            @Override
+            public void postDelayed(Runnable task, long delayMs) {
+                main.postDelayed(task, delayMs);
+            }
+
+            @Override
+            public void removeCallbacks(Runnable task) {
+                main.removeCallbacks(task);
+            }
+        }, buildPaletteStrings());
+    }
+
+    private void redrawPaletteIfAttachedOnWorker() {
+        XrRenderer xr = renderer;
+        if (xr != null) {
+            redrawPaletteOnWorker(xr);
+        }
+    }
+
+    /**
+     * Replaces the playing plugin stream with another quality of the same item (or the
+     * previous quality after a failed switch). Position, play/pause, subtitles, danmaku
+     * and 3D settings carry over; the saved subtitle/audio choice is applied again once
+     * the new stream's tracks are known.
+     */
+    private void swapPluginMedia(LoadedPluginMedia media, long positionMs) {
+        ExoPlayer p = player;
+        if (p == null || isDestroyedOrFinishing()) {
+            return;
+        }
+        if (media.getDurationMs() != null && media.getDurationMs() > 0L) {
+            fallbackDurationMs = media.getDurationMs();
+        }
+        if (danmakuBridge != null) {
+            danmakuBridge.onPluginRefreshStarted();
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onPluginRefreshStarted();
+        }
+        errored = false;
+        errorReason = null;
+        ready = false;
+        // Not a new item: READY skips the start-of-playback cues, and the session keeps
+        // its shape (a relaunch would lose the in-memory choice)
+        qualitySwapPending = true;
+        checkShape = false;
+        startMs = 0;
+        if (positionMs > 0) {
+            lastKnownPositionMs = positionMs;
+        }
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.bindPluginExternalSubtitles(media.getExternalSubtitles(), true);
+        }
+        postToPaletteWorker(() -> {
+            savedSubOverrideApplied = false;
+            savedAudOverrideApplied = false;
+        });
+        if (media.isLive()) {
+            p.setMediaSource(media.getMediaSource());
+        } else {
+            p.setMediaSource(media.getMediaSource(), positionMs);
+        }
+        p.prepare();
+        tickBar();
+    }
+
     private void retryCurrentPlayback() {
         ExoPlayer p = player;
         if (p == null) {
@@ -943,8 +1238,10 @@ public class LocalPlayerXR extends Activity
         }
         long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
         if (PluginHostGuards.isPluginSource(sourceKind)) {
+            // The quality kept for the item being retried: none when that item never loaded
             PluginLaunchArgs parsed = PluginPlayerLaunch.parseIntent(getIntent());
-            loadPlugin(parsed != null ? PluginPlayerLaunch.withResumePosition(parsed, resumePos) : null);
+            reloadPlugin(qualitySwitcher != null && parsed != null
+                    ? qualitySwitcher.qualityForRetry(parsed.getItemId()) : null);
         } else {
             startMs = resumePos;
             lastKnownPositionMs = resumePos;
@@ -960,6 +1257,38 @@ public class LocalPlayerXR extends Activity
             }
         }
         tickBar();
+    }
+
+    /** Loads the plugin item of the current intent again at the live position, asking for [quality] (null: the plugin's choice). */
+    private void reloadPlugin(String quality) {
+        long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
+        PluginLaunchArgs parsed = PluginPlayerLaunch.parseIntent(getIntent());
+        loadPlugin(parsed != null ? PluginPlayerLaunch.withResumePosition(parsed, resumePos) : null, quality);
+    }
+
+    /** Error strip, source refused this quality: open the palette on the 清晰度 row (a choice there reloads). */
+    private void openQualityRow() {
+        XrRenderer xr = renderer;
+        if (xr == null) {
+            // No palette to choose in: load the item again with the next quality on offer.
+            String next = qualitySwitcher != null ? qualitySwitcher.nextChoice() : null;
+            if (next != null) {
+                qualitySwitcher.request(next);
+            } else {
+                retryCurrentPlayback();
+            }
+            return;
+        }
+        postToPaletteWorker(() -> {
+            if (palette != null && palette.showQualityRow().getChanged()) {
+                redrawPaletteIfAttachedOnWorker();
+            }
+        });
+        if (!paletteOpenUi) {
+            // Opens only: the bar's own palette button toggles a palette pinned in front
+            xr.openPaletteFromBar();
+        }
+        xr.playClickSound();
     }
 
     private final Player.Listener events = new Player.Listener() {
@@ -982,6 +1311,8 @@ public class LocalPlayerXR extends Activity
             }
             if (state == Player.STATE_READY && !ready) {
                 ready = true;
+                final boolean afterSwap = qualitySwapPending;
+                qualitySwapPending = false;
                 if (pluginSession != null) {
                     pluginSession.markPlaybackReady();
                 }
@@ -994,10 +1325,12 @@ public class LocalPlayerXR extends Activity
                 }
                 if (surfaceSet) {
                     XrRenderer xrReady = renderer;
-                    if (xrReady != null) {
+                    if (xrReady != null && !afterSwap) {
                         xrReady.notifyPalettePlaybackStart();
                     }
-                    tryShowFirstTimeGestureHint(renderer);
+                    if (!afterSwap) {
+                        tryShowFirstTimeGestureHint(renderer);
+                    }
                     p.setPlayWhenReady(wantPlay);
                     if (wantPlay && PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
                         pluginSession.reportStartAsync(position(), duration());
@@ -1013,11 +1346,18 @@ public class LocalPlayerXR extends Activity
                     boolean actuallyPlaying = surfaceSet && wantPlay && !errored;
                     subtitleBridge.onPlayerReady(resolvedStartMs, actuallyPlaying, spd);
                 }
+                if (qualitySwitcher != null) {
+                    qualitySwitcher.onPlayerReady();
+                }
             } else if (state == Player.STATE_BUFFERING && ready
                     && (PluginHostGuards.isPluginSource(sourceKind) || isHttp(getIntent().getData()))) {
                 notice(getString(com.limelight.R.string.player_buffering), null);
             } else if (state == Player.STATE_ENDED) {
                 saveProgress();
+                qualitySwapPending = false;
+                if (qualitySwitcher != null) {
+                    qualitySwitcher.onPlaybackEnded();
+                }
                 if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
                     long d = duration();
                     pluginSession.reportFinishAsync(d > 0 ? d : position(), d);
@@ -1122,11 +1462,19 @@ public class LocalPlayerXR extends Activity
 
         @Override
         public void onPlayerError(PlaybackException e) {
+            if (pluginLoadPending) {
+                // The stopped stream of the item being replaced: nothing of it is shown any more.
+                LimeLog.info("depth3d: ignored a player error of the stream a plugin load replaces");
+                return;
+            }
             long curPos = position();
             if (curPos > 0) {
                 lastKnownPositionMs = curPos;
             }
             if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
+                if (qualitySwitcher != null && qualitySwitcher.onPlayerError(e)) {
+                    return;
+                }
                 Integer httpCode = PluginPlayerSession.extractHttpStatusCode(e);
                 if (refreshCoordinator != null && refreshCoordinator.tryTriggerReactiveRefresh(httpCode, e)) {
                     return;
@@ -1380,6 +1728,18 @@ public class LocalPlayerXR extends Activity
         return p != null && p.getPlayWhenReady() && p.getPlaybackState() != Player.STATE_ENDED;
     }
 
+    /**
+     * The error strip's white pill, also what the play key does while it shows: switch
+     * quality, else retry; nothing when the strip offers only 返回.
+     */
+    private void onErrorPrimary() {
+        if (errorSwitchQuality) {
+            openQualityRow();
+        } else if (errorCanRetry) {
+            retryCurrentPlayback();
+        }
+    }
+
     private void setPlaying(boolean on) {
         ExoPlayer p = player;
         if (p == null) {
@@ -1387,7 +1747,7 @@ public class LocalPlayerXR extends Activity
         }
         wantPlay = on;
         if (on && errored) {
-            retryCurrentPlayback();
+            onErrorPrimary();
             return;
         }
         if (on && p.getPlaybackState() == Player.STATE_ENDED) {
@@ -1553,8 +1913,8 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             if (errored) {
-                if (errorCanRetry && TransportBar.onErrorRetry(x)) {
-                    retryCurrentPlayback();
+                if ((errorSwitchQuality || errorCanRetry) && TransportBar.onErrorRetry(x)) {
+                    onErrorPrimary();
                 } else if (TransportBar.onErrorBack(x)) {
                     finish();
                 }
@@ -1651,16 +2011,19 @@ public class LocalPlayerXR extends Activity
             if (errored) {
                 r.setTransportVisible(true);
                 float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
-                boolean retryHot = errorCanRetry && TransportBar.onErrorRetry(x);
+                boolean primary = errorSwitchQuality || errorCanRetry;
+                boolean retryHot = primary && TransportBar.onErrorRetry(x);
                 boolean backHot = TransportBar.onErrorBack(x);
                 String msg = errorReason != null
                         ? errorReason
                         : getString(com.limelight.R.string.plugin_player_error_generic);
                 r.postTransport(b.drawError(
                         msg,
-                        getString(com.limelight.R.string.action_retry),
+                        getString(errorSwitchQuality
+                                ? com.limelight.R.string.plugin_action_switch_quality
+                                : com.limelight.R.string.action_retry),
                         getString(com.limelight.R.string.player_action_back),
-                        errorCanRetry,
+                        primary,
                         retryHot,
                         backHot));
             } else if (screenAdjusting || dmZoneDragging) {
@@ -2166,6 +2529,14 @@ public class LocalPlayerXR extends Activity
                 sm.retryActiveExternalTrack();
             }
         }
+        final String qualityRequest = res.getQualityRequestId();
+        if (qualityRequest != null) {
+            main.post(() -> {
+                if (qualitySwitcher != null) {
+                    qualitySwitcher.request(qualityRequest);
+                }
+            });
+        }
         if (res.getOpenAllFilesSettingsRequested()) {
             main.post(() -> {
                 try {
@@ -2431,7 +2802,25 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_float_flat),
                 getString(R.string.vr_toast_layer_readout),
                 getString(R.string.vr_palette_row_sub_height),
-                getString(R.string.vr_palette_sub_more_inside));
+                getString(R.string.vr_palette_sub_more_inside),
+                getString(R.string.vr_palette_row_quality),
+                getString(R.string.vr_palette_quality_single),
+                getString(R.string.vr_palette_quality_none),
+                getString(R.string.vr_palette_quality_loading),
+                getString(R.string.vr_palette_quality_default),
+                getString(R.string.vr_palette_quality_switching),
+                getString(R.string.vr_palette_quality_locked_fallback),
+                getString(R.string.vr_palette_sub_more_style),
+                getString(R.string.vr_palette_sub_more_offset_depth),
+                getString(R.string.vr_palette_sub_more_offset_height),
+                getString(R.string.vr_toast_quality_switching),
+                getString(R.string.vr_toast_quality_switched),
+                getString(R.string.vr_toast_quality_failed),
+                getString(R.string.vr_toast_quality_rolled_back),
+                getString(R.string.vr_toast_quality_failed_generic),
+                getString(R.string.vr_quality_not_offered_reason),
+                getString(R.string.vr_toast_quality_unavailable_now),
+                getString(R.string.vr_palette_quality_pending));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -2459,6 +2848,7 @@ public class LocalPlayerXR extends Activity
                 globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset());
         final VideoPaletteOverrides video = PaletteStore.readVideoOverrides(videoPaletteStore, key);
         final PaletteStrings strings = buildPaletteStrings();
+        final boolean qualityRow = PluginHostGuards.isPluginSource(sourceKind);
 
         DepthStrength effStrength = video.getStrength() != null
                 ? video.getStrength() : global.getDefaultStrength();
@@ -2499,6 +2889,7 @@ public class LocalPlayerXR extends Activity
             palette.setSubtitleGlUnavailable(subtitleGlUnavailableUi);
             palette.setLocalSidecarPermissionNeeded(localSidecarPermissionNeededUi);
             palette.setCanOpenAllFilesSettings(canOpenAllFilesSettingsUi);
+            palette.setQualityRowEnabled(qualityRow);
             if (paletteRenderer != null) {
                 paletteRenderer.invalidate();
             }
@@ -3218,6 +3609,10 @@ public class LocalPlayerXR extends Activity
 
         ExoPlayer p = player;
         long pos = position(), dur = duration();
+        if (qualitySwitcher != null) {
+            qualitySwitcher.release();
+            qualitySwitcher = null;
+        }
         if (pluginSession != null) {
             if (again == null) {
                 pluginSession.reportStopFireAndForget(pos, dur);

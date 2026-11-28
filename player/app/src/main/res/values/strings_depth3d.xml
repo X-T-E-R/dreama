@@ -797,6 +797,26 @@
     <string name="vr_palette_danmaku_storage_perm_hint">同名弹幕文件需要「所有文件访问」权限</string>
     <string name="vr_palette_action_open_storage_perm">去授权</string>
 
+    <!-- Plugin playback: 清晰度 row on the first 字幕音轨 page and the three-page tab (order matches PaletteStrings) -->
+    <string name="vr_palette_row_quality">清晰度</string>
+    <string name="vr_palette_quality_single">只有一种清晰度</string>
+    <string name="vr_palette_quality_none">片源没有提供清晰度选项</string>
+    <string name="vr_palette_quality_loading">读取中…</string>
+    <string name="vr_palette_quality_default">片源默认</string>
+    <string name="vr_palette_quality_switching">切换中</string>
+    <string name="vr_palette_quality_pending">即将切换</string>
+    <string name="vr_palette_quality_locked_fallback">暂不可选</string>
+    <string name="vr_palette_sub_more_style">更多：字号 · 位置 · 背景</string>
+    <string name="vr_palette_sub_more_offset_depth">偏移 · 深度</string>
+    <string name="vr_palette_sub_more_offset_height">偏移 · 高度</string>
+    <string name="vr_toast_quality_switching">正在切换到 %1$s…</string>
+    <string name="vr_toast_quality_switched">已切换到 %1$s</string>
+    <string name="vr_toast_quality_failed">没能切换到 %1$s，继续播放 %2$s</string>
+    <string name="vr_toast_quality_rolled_back">没能切换到 %1$s，已回到 %2$s</string>
+    <string name="vr_toast_quality_failed_generic">没能切换到 %1$s，清晰度没有变</string>
+    <string name="vr_quality_not_offered_reason">片源没有给出这个清晰度。</string>
+    <string name="vr_toast_quality_unavailable_now">现在不能切换清晰度</string>
+
     <string name="settings_sub_lang_title">默认字幕语言</string>
     <string name="settings_sub_lang_sub">视频有多条字幕轨时优先选用的语言</string>
     <string name="settings_sub_lang_system">跟随系统</string>

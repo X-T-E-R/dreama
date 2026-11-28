@@ -317,6 +317,18 @@ class PluginPlaybackStage2Test {
         assertEquals(150_000L, refreshedExpired!!.resumePositionMs)
         assertEquals("sess-3", refreshedExpired.sessionId)
 
+        // Both refreshes replaced a stream that had not started yet: each is released with one
+        // `stop` where it was replaced (protocol §11.5), from the process-wide report scope.
+        // Waited for here so they cannot hold the instance while the periodic report below is
+        // tried (a busy instance drops periodic reports, §11.1).
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (progressCalls.size < 2 && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        assertEquals(2, progressCalls.size)
+        assertTrue(progressCalls.all { it.contains("\"event\":\"stop\"") })
+        assertTrue(progressCalls.any { it.contains("\"session\":\"sess-1\"") && it.contains("\"positionMs\":92000") })
+        assertTrue(progressCalls.any { it.contains("\"session\":\"sess-2\"") && it.contains("\"positionMs\":150000") })
+        progressCalls.clear()
+
         // Progress reporting lifecycle: start -> periodic (throttled <10s, fires >=10s) -> pause -> stop
         assertTrue(session.reportStart(45_000L, 3_600_000L))
         assertFalse("Duplicate start must be ignored", session.reportStart(46_000L, 3_600_000L))
@@ -329,6 +341,7 @@ class PluginPlaybackStage2Test {
         assertFalse("Duplicate stop must be ignored", session.reportStop(56_000L, 3_600_000L))
 
         assertEquals(4, progressCalls.size)
+        assertTrue(progressCalls.all { it.contains("\"session\":\"sess-3\"") })
         assertTrue(progressCalls[0].contains("\"event\":\"start\""))
         assertTrue(progressCalls[1].contains("\"event\":\"progress\""))
         assertTrue(progressCalls[2].contains("\"event\":\"pause\""))

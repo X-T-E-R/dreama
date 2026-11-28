@@ -53,6 +53,9 @@ final class TransportBar {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final ByteBuffer[] buffers = new ByteBuffer[2];
     private int next;
+    /** Last retry-pill label measured and its fitted size. */
+    private String fitLabel;
+    private float fitLabelSize;
     private volatile float aspect;  // effective display width over height
     private volatile float yieldVFrac; // downward shift fraction when BELOW danmaku zone is active
     private volatile float barScale = 1.0f; // R9: physical scale >= 1.0 to hold >= 2.2 deg angular height
@@ -339,8 +342,11 @@ final class TransportBar {
         String text = reason != null ? reason : "";
         float maxTextW = (showRetry ? ERR_RETRY_X0 : ERR_BACK_X0) - 128f;
         if (paint.measureText(text) > maxTextW && text.length() > 8) {
-            int cut = paint.breakText(text, true, maxTextW - 36f, null);
-            text = text.substring(0, Math.max(1, cut)) + "…";
+            int cut = Math.max(1, paint.breakText(text, true, maxTextW - 36f, null));
+            if (cut < text.length() && Character.isLowSurrogate(text.charAt(cut)) && cut > 1) {
+                cut--; // never split a surrogate pair (emoji, rare CJK) from a plugin's text
+            }
+            text = text.substring(0, cut) + "…";
         }
         canvas.drawText(text, 108f, cy + 12f, paint);
 
@@ -349,9 +355,10 @@ final class TransportBar {
             paint.setColor(retryHot ? Color.WHITE : 0xFFECECEE);
             canvas.drawRoundRect(new RectF(ERR_RETRY_X0, 18f, ERR_RETRY_X1, TEX_H - 18f), 20f, 20f, paint);
             paint.setColor(0xFF0E0F12);
-            paint.setTextSize(32f);
+            String label = retryLabel != null ? retryLabel : "";
+            paint.setTextSize(retryLabelSize(label));
             paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText(retryLabel != null ? retryLabel : "", (ERR_RETRY_X0 + ERR_RETRY_X1) / 2f, cy + 11f, paint);
+            canvas.drawText(label, (ERR_RETRY_X0 + ERR_RETRY_X1) / 2f, cy + 11f, paint);
         }
 
         // Back pill (translucent plain)
@@ -389,5 +396,25 @@ final class TransportBar {
         int h = s / 3600;
         return h > 0 ? String.format(Locale.US, "%d:%02d:%02d", h, (s / 60) % 60, s % 60)
                 : String.format(Locale.US, "%d:%02d", s / 60, s % 60);
+    }
+
+    /** Text size of the retry pill's label, measured once per label (the strip redraws every tick). */
+    private float retryLabelSize(String label) {
+        if (!label.equals(fitLabel)) {
+            fitLabelSize = fitTextSize(label, 32f, 22f, ERR_RETRY_X1 - ERR_RETRY_X0 - 24f);
+            fitLabel = label;
+        }
+        return fitLabelSize;
+    }
+
+    /** Largest text size from max down to min at which the label fits (a longer one such as 切换其他清晰度). */
+    private float fitTextSize(String text, float max, float min, float width) {
+        float size = max;
+        paint.setTextSize(size);
+        while (size > min && paint.measureText(text) > width) {
+            size -= 1f;
+            paint.setTextSize(size);
+        }
+        return size;
     }
 }
