@@ -3209,33 +3209,104 @@ float overlayStepNoticeToastElevDeg(OverlayToastPlacementState* st,
     return st->noticeElevDeg;
 }
 
-static void evalGreatCirclePointWorld(float az0Deg, float centerElevDeg,
-                                      float thetaDeg, float phiDeg,
-                                      float* outYawDeg, float* outElevDeg) {
-    float th = degToRad(thetaDeg);
-    float ph = degToRad(phiDeg);
-    float cPh = cosf(ph);
-    Vec3 uB = { cPh * sinf(th), sinf(ph), -cPh * cosf(th) };
-    XrQuaternionf bandOri = surroundBandOrientation(degToRad(az0Deg), degToRad(centerElevDeg));
-    Vec3 world = quatRotate(bandOri, uB);
-    float horiz = sqrtf(world.x * world.x + world.z * world.z);
-    if (outYawDeg != NULL) {
-        *outYawDeg = horiz > 1e-5f ? wrapAngleDeg180(radToDeg(atan2f(-world.x, -world.z))) : 0.0f;
+static int projectDirOntoScreenRelDeg(Vec3 anchorPos, XrPosef screenPose,
+                                      float screenWidth, float screenRadius, int screenCurved,
+                                      float screenDistM, Vec3 worldDir,
+                                      float* outRelDeg, float* outWorldElevDeg) {
+    XrQuaternionf invScreenQ = quatConj(screenPose.orientation);
+    Vec3 scrPos = { screenPose.position.x, screenPose.position.y, screenPose.position.z };
+    Vec3 oLoc = quatRotate(invScreenQ, vecSub(anchorPos, scrPos));
+    Vec3 dLoc = quatRotate(invScreenQ, worldDir);
+    float dRef = screenDistM > 0.25f ? screenDistM : SCREEN_DIST_DEFAULT_M;
+
+    float hy = 0.0f;
+    if (screenCurved && screenRadius > 1e-4f) {
+        float R = screenRadius;
+        float halfAngle = 0.5f * cylinderAngle(screenWidth, R);
+        float oz = oLoc.z - R;
+        float a = dLoc.x * dLoc.x + dLoc.z * dLoc.z;
+        if (a < 1e-6f) {
+            return 0;
+        }
+        float b = 2.0f * (oLoc.x * dLoc.x + oz * dLoc.z);
+        float c = oLoc.x * oLoc.x + oz * oz - R * R;
+        float disc = b * b - 4.0f * a * c;
+        if (disc < 0.0f) {
+            return 0;
+        }
+        float sd = sqrtf(disc);
+        float t1 = (-b - sd) / (2.0f * a);
+        float t2 = (-b + sd) / (2.0f * a);
+        float t = -1.0f;
+        if (c < 0.0f) {
+            if (t2 > 0.05f && (R - (oLoc.z + t2 * dLoc.z)) > 0.0f) {
+                t = t2;
+            }
+        }
+        else {
+            float cands[2] = { t1, t2 };
+            for (int i = 0; i < 2; i++) {
+                if (cands[i] > 0.05f && (R - (oLoc.z + cands[i] * dLoc.z)) > 0.0f) {
+                    t = cands[i];
+                    break;
+                }
+            }
+        }
+        if (t <= 0.05f) {
+            return 0;
+        }
+        float hx = oLoc.x + t * dLoc.x;
+        float hz = oLoc.z + t * dLoc.z;
+        float beta = atan2f(hx, R - hz);
+        if (fabsf(beta) > halfAngle + 1e-3f) {
+            return 0;
+        }
+        hy = oLoc.y + t * dLoc.y;
     }
-    if (outElevDeg != NULL) {
-        *outElevDeg = radToDeg(atan2f(world.y, horiz));
+    else {
+        if (dLoc.z >= -1e-3f) {
+            return 0;
+        }
+        float t = -oLoc.z / dLoc.z;
+        if (t <= 0.05f) {
+            return 0;
+        }
+        float hx = oLoc.x + t * dLoc.x;
+        if (fabsf(hx) > screenWidth * 0.5f + 1e-3f) {
+            return 0;
+        }
+        hy = oLoc.y + t * dLoc.y;
     }
+
+    float horizW = sqrtf(worldDir.x * worldDir.x + worldDir.z * worldDir.z);
+    if (outRelDeg != NULL) {
+        *outRelDeg = clampf(radToDeg(atan2f(hy, dRef)), -85.0f, 85.0f);
+    }
+    if (outWorldElevDeg != NULL) {
+        *outWorldElevDeg = radToDeg(atan2f(worldDir.y, horizW));
+    }
+    return 1;
 }
 
-void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
-                                          const OverlayDanmakuZoneLayout* layout,
-                                          int subtitleBelowActive,
-                                          float subtitleSlotBotElevDeg,
-                                          float screenFovDeg,
-                                          float screenVFovDeg,
-                                          float screenCenterElevDeg,
-                                          float screenPitchDeg,
-                                          OverlayDanmakuAvoidance* out) {
+void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
+                                                   const OverlayDanmakuZoneLayout* layout,
+                                                   int subtitleBelowActive,
+                                                   float subtitleSlotBotElevDeg,
+                                                   Vec3 anchorPos,
+                                                   XrPosef screenPose,
+                                                   float screenWidth,
+                                                   float screenHeight,
+                                                   float screenRadius,
+                                                   int screenCurved,
+                                                   float screenDistM,
+                                                   float screenFovDeg,
+                                                   float screenVFovDeg,
+                                                   float screenCenterElevDeg,
+                                                   float screenPitchDeg,
+                                                   OverlayDanmakuAvoidance* out) {
+    (void)screenHeight;
+    (void)screenCenterElevDeg;
+    (void)screenPitchDeg;
     if (out == NULL) {
         return;
     }
@@ -3262,57 +3333,99 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
     float S = clampf(screenFovDeg > 1.0f ? screenFovDeg : 50.0f,
                      SCREEN_DIST_FOV_MIN_DEG, SCREEN_DIST_FOV_MAX_DEG);
     float V = clampf(screenVFovDeg > 1.0f ? screenVFovDeg : 28.125f, 1.0f, 170.0f);
-    float az0 = wrapAngleDeg180(layout->surroundAzOffsetDeg);
+    float dRef = screenDistM > 0.25f ? screenDistM : SCREEN_DIST_DEFAULT_M;
+    float effScreenW = screenWidth > 1e-4f ? screenWidth : screenFlatWidth(S, dRef);
+    int effCurved = (screenCurved && screenRadius > 1e-4f) ? 1 : 0;
+
+    float bandYawRad = surroundEffectiveYawRad(anchorPos, screenPose, layout);
+    float bandYawDeg = wrapAngleDeg180(radToDeg(bandYawRad));
     float bandCenterElev = clampf(0.5f * (layout->topElevDeg + layout->botElevDeg), -80.0f, 80.0f);
     float bandHalfH = clampf(0.5f * (layout->topElevDeg - layout->botElevDeg), 0.05f, 45.0f);
     float bandHalfSpan = clampf(0.5f * layout->widthDeg, 1.0f, 179.0f);
-    float halfS = 0.5f * S;
+    XrQuaternionf bandOri = surroundBandOrientation(bandYawRad, degToRad(bandCenterElev));
 
-    // Evaluate the true great-circle band's vertical world-elevation footprint restricted to
-    // the screen's horizontal span [-S/2, +S/2] (sampling across [-S/2, +S/2], including the
-    // band's centre azimuth if inside the screen, plus all 4 band corner endpoints).
+    // Project the true great-circle band top & bottom edges directly onto the 3D screen surface
+    // (flat plane or coaxial cylinder in screenPose's frame) per column: exact for flat, curved,
+    // tilted, and rolled screens. Sample both uniform band angles theta AND every screen column
+    // azimuth so narrow or extreme off-centre overlaps are never missed.
     int anyOverlap = 0;
+    float relTop = -90.0f;
+    float relBot = 90.0f;
     float footTopWorld = -90.0f;
     float footBotWorld = 90.0f;
 
-    float sampleYaws[18];
-    int sampleCount = 0;
-    for (int i = 0; i < 17; i++) {
-        sampleYaws[sampleCount++] = -halfS + (S * (float)i) / 16.0f;
-    }
-    if (fabsf(az0) <= halfS + 1e-3f) {
-        sampleYaws[sampleCount++] = az0;
-    }
-    for (int i = 0; i < sampleCount; i++) {
-        float azRel = wrapAngleDeg180(sampleYaws[i] - az0);
-        float thTop = 0.0f, thBot = 0.0f;
-        float eTop = overlaySurroundWorldElevAtAzimuth(bandCenterElev, bandHalfH, azRel, &thTop);
-        float eBot = overlaySurroundWorldElevAtAzimuth(bandCenterElev, -bandHalfH, azRel, &thBot);
-        if (fabsf(thTop) <= bandHalfSpan + 1e-3f) {
-            if (!anyOverlap || eTop > footTopWorld) footTopWorld = eTop;
-            if (!anyOverlap || eTop < footBotWorld) footBotWorld = eTop;
-            anyOverlap = 1;
-        }
-        if (fabsf(thBot) <= bandHalfSpan + 1e-3f) {
-            if (!anyOverlap || eBot > footTopWorld) footTopWorld = eBot;
-            if (!anyOverlap || eBot < footBotWorld) footBotWorld = eBot;
-            anyOverlap = 1;
-        }
-    }
-    const float endThetas[2] = { -bandHalfSpan, bandHalfSpan };
-    const float endPhis[2] = { -bandHalfH, bandHalfH };
-    for (int ti = 0; ti < 2; ti++) {
+    const float edgePhis[2] = { bandHalfH, -bandHalfH };
+    // 1. 65 uniform samples along theta in [-bandHalfSpan, +bandHalfSpan] (includes exact corners & centre)
+    for (int i = 0; i <= 64; i++) {
+        float th = degToRad(-bandHalfSpan + (2.0f * bandHalfSpan * (float)i) / 64.0f);
+        float sTh = sinf(th);
+        float cTh = cosf(th);
         for (int pi = 0; pi < 2; pi++) {
-            float ptYaw = 0.0f, ptElev = 0.0f;
-            evalGreatCirclePointWorld(az0, bandCenterElev, endThetas[ti], endPhis[pi],
-                                      &ptYaw, &ptElev);
-            if (fabsf(ptYaw) <= halfS + 1e-3f) {
-                if (!anyOverlap || ptElev > footTopWorld) footTopWorld = ptElev;
-                if (!anyOverlap || ptElev < footBotWorld) footBotWorld = ptElev;
+            float ph = degToRad(edgePhis[pi]);
+            float cPh = cosf(ph);
+            Vec3 uB = { cPh * sTh, sinf(ph), -cPh * cTh };
+            Vec3 wDir = vecNorm(quatRotate(bandOri, uB));
+            float rel = 0.0f, wElev = 0.0f;
+            if (projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW,
+                                           effCurved ? screenRadius : 0.0f, effCurved,
+                                           dRef, wDir, &rel, &wElev)) {
+                if (!anyOverlap || rel > relTop) relTop = rel;
+                if (!anyOverlap || rel < relBot) relBot = rel;
+                if (!anyOverlap || wElev > footTopWorld) footTopWorld = wElev;
+                if (!anyOverlap || wElev < footBotWorld) footBotWorld = wElev;
                 anyOverlap = 1;
             }
         }
     }
+
+    // 2. 17 samples aligned to the screen's own columns (u in [0..1]) so left/right screen edges are exact
+    float halfCurvAngle = effCurved ? (0.5f * cylinderAngle(effScreenW, screenRadius)) : 0.0f;
+    for (int i = 0; i <= 16; i++) {
+        float u = (float)i / 16.0f;
+        Vec3 colLocal = { 0.0f, 0.0f, 0.0f };
+        if (effCurved) {
+            float beta = (u - 0.5f) * 2.0f * halfCurvAngle;
+            colLocal.x = screenRadius * sinf(beta);
+            colLocal.z = screenRadius * (1.0f - cosf(beta));
+        }
+        else {
+            colLocal.x = (u - 0.5f) * effScreenW;
+        }
+        Vec3 colOff = quatRotate(screenPose.orientation, colLocal);
+        Vec3 toCol = {
+            screenPose.position.x + colOff.x - anchorPos.x,
+            screenPose.position.y + colOff.y - anchorPos.y,
+            screenPose.position.z + colOff.z - anchorPos.z
+        };
+        float colHoriz = sqrtf(toCol.x * toCol.x + toCol.z * toCol.z);
+        if (colHoriz <= 1e-4f) {
+            continue;
+        }
+        float colYawDeg = radToDeg(atan2f(-toCol.x, -toCol.z));
+        float azRel = wrapAngleDeg180(colYawDeg - bandYawDeg);
+        for (int pi = 0; pi < 2; pi++) {
+            float thDeg = 0.0f;
+            float eWorld = overlaySurroundWorldElevAtAzimuth(bandCenterElev, edgePhis[pi], azRel, &thDeg);
+            if (fabsf(thDeg) > bandHalfSpan + 1e-3f) {
+                continue;
+            }
+            float yRad = degToRad(colYawDeg);
+            float eRad = degToRad(eWorld);
+            float cE = cosf(eRad);
+            Vec3 wDir = { -cE * sinf(yRad), sinf(eRad), -cE * cosf(yRad) };
+            float rel = 0.0f, wElev = 0.0f;
+            if (projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW,
+                                           effCurved ? screenRadius : 0.0f, effCurved,
+                                           dRef, wDir, &rel, &wElev)) {
+                if (!anyOverlap || rel > relTop) relTop = rel;
+                if (!anyOverlap || rel < relBot) relBot = rel;
+                if (!anyOverlap || wElev > footTopWorld) footTopWorld = wElev;
+                if (!anyOverlap || wElev < footBotWorld) footBotWorld = wElev;
+                anyOverlap = 1;
+            }
+        }
+    }
+
     if (!anyOverlap) {
         // Great-circle band lies completely outside the screen's horizontal span: no conflict.
         out->active = 0;
@@ -3320,10 +3433,6 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
         return;
     }
 
-    float elev = clampf(screenCenterElevDeg, -85.0f, 85.0f);
-    float pitch = clampf(screenPitchDeg, -85.0f, 85.0f);
-    float relTop = computeScreenPlaneRelLimitDeg(elev, pitch, footTopWorld, 1);
-    float relBot = computeScreenPlaneRelLimitDeg(elev, pitch, footBotWorld, 0);
     if (relTop < relBot) {
         float tmp = relTop;
         relTop = relBot;
@@ -3371,6 +3480,34 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
 
     out->active = 1;
     out->effectivePos = DANMAKU_POS_SURROUND;
+}
+
+void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
+                                          const OverlayDanmakuZoneLayout* layout,
+                                          int subtitleBelowActive,
+                                          float subtitleSlotBotElevDeg,
+                                          float screenFovDeg,
+                                          float screenVFovDeg,
+                                          float screenCenterElevDeg,
+                                          float screenPitchDeg,
+                                          OverlayDanmakuAvoidance* out) {
+    float S = clampf(screenFovDeg > 1.0f ? screenFovDeg : 50.0f,
+                     SCREEN_DIST_FOV_MIN_DEG, SCREEN_DIST_FOV_MAX_DEG);
+    float V = clampf(screenVFovDeg > 1.0f ? screenVFovDeg : 28.125f, 1.0f, 170.0f);
+    float elevRad = degToRad(clampf(screenCenterElevDeg, -85.0f, 85.0f));
+    float pitchRad = degToRad(clampf(screenPitchDeg, -85.0f, 85.0f));
+    float d = SCREEN_DIST_DEFAULT_M;
+    Vec3 anchor = { 0.0f, 0.0f, 0.0f };
+    XrPosef sp;
+    sp.orientation = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, -pitchRad);
+    sp.position.x = 0.0f;
+    sp.position.y = d * sinf(elevRad);
+    sp.position.z = -d * cosf(elevRad);
+    float sw = 2.0f * d * tanf(degToRad(S * 0.5f));
+    float sh = 2.0f * d * tanf(degToRad(V * 0.5f));
+    overlayComputeDanmakuAvoidanceInputsForScreen(
+            zoneActive, layout, subtitleBelowActive, subtitleSlotBotElevDeg,
+            anchor, sp, sw, sh, 0.0f, 0, d, S, V, screenCenterElevDeg, screenPitchDeg, out);
 }
 
 int overlayCountLocalLayers(const OverlayLayerFlags* f) {
@@ -3637,25 +3774,6 @@ int overlaySurroundRaySphereAngles(XrPosef aimPose, Vec3 sphereCenter, float rad
     return 1;
 }
 
-int overlaySurroundRayBandAngles(XrPosef aimPose, Vec3 sphereCenter, float radius,
-                                 float bandYawDeg, float bandElevDeg,
-                                 float* outThetaDeg, float* outPhiDeg,
-                                 Vec3* outHitWorld) {
-    Vec3 dir = { 0.0f, 0.0f, -1.0f };
-    if (!intersectSurroundRaySphere(aimPose, sphereCenter, radius, &dir, outHitWorld)) {
-        return 0;
-    }
-    XrQuaternionf bandOri = surroundBandOrientation(degToRad(wrapAngleDeg180(bandYawDeg)),
-                                                    degToRad(clampf(bandElevDeg, -85.0f, 85.0f)));
-    Vec3 dB = quatRotate(quatConj(bandOri), dir);
-    float horizB = sqrtf(dB.x * dB.x + dB.z * dB.z);
-    float phiDeg = radToDeg(atan2f(dB.y, horizB));
-    float thetaDeg = horizB > 1e-5f ? radToDeg(atan2f(dB.x, -dB.z)) : 0.0f;
-    if (outThetaDeg != NULL) *outThetaDeg = wrapAngleDeg180(thetaDeg);
-    if (outPhiDeg != NULL) *outPhiDeg = phiDeg;
-    return 1;
-}
-
 int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
                              const OverlayDanmakuZoneLayout* layout, int wasHovered,
                              float* outU, float* outV, Vec3* outHitWorld) {
@@ -3834,6 +3952,7 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
             st->lastSurroundAimPose = in->aimPose;
             st->hasLastSurroundAim = in->aimPoseValid ? 1 : 0;
             st->surroundZenithHold = 0;
+            st->surroundRadiusDirtyInZenith = 0;
             st->surroundZenithYawBiasDeg = 0.0f;
             st->hasSurroundGrabLocalDir = 0;
             st->surroundGrabLocalDir = (Vec3){ 0.0f, 0.0f, -1.0f };
@@ -3882,6 +4001,7 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
         st->dragHand = -1;
         st->hasLastSurroundAim = 0;
         st->surroundZenithHold = 0;
+        st->surroundRadiusDirtyInZenith = 0;
         st->surroundZenithYawBiasDeg = 0.0f;
         st->hasSurroundGrabLocalDir = 0;
         st->hasSurroundHoverHaptic = 1;
@@ -3904,6 +4024,7 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
         st->dragHand = -1;
         st->hasLastSurroundAim = 0;
         st->surroundZenithHold = 0;
+        st->surroundRadiusDirtyInZenith = 0;
         st->surroundZenithYawBiasDeg = 0.0f;
         st->hasSurroundGrabLocalDir = 0;
         st->hasSurroundHoverHaptic = 1;
@@ -4011,14 +4132,18 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
             float curBandYawDeg = wrapAngleDeg180(in->screenYawDeg + st->curSurroundAzOffsetDeg);
             if (fabsf(newRayElevDeg) > OVERLAY_SURROUND_ZENITH_HOLD_DEG) {
                 st->surroundZenithHold = 1;
+                st->surroundRadiusDirtyInZenith = 1;
             }
-            else if (st->surroundZenithHold && st->hasSurroundGrabLocalDir) {
-                float tmpYaw = 0.0f, tmpRaw = 0.0f, tmpClamped = 0.0f;
-                solveSurroundGreatCircleDrag(st->surroundGrabLocalDir, dRef,
-                                             st->curSurroundElevDeg, 0.0f,
-                                             &tmpYaw, &tmpRaw, &tmpClamped);
-                st->surroundZenithYawBiasDeg = wrapAngleDeg180(curBandYawDeg - tmpYaw);
+            else if (st->surroundZenithHold) {
+                // Recompute the band-frame grab direction at the NEW radius before clearing bias
+                // so exiting zenith hold via a radius change never slips az or elev.
+                XrQuaternionf bCur = surroundBandOrientation(
+                        degToRad(curBandYawDeg), degToRad(st->curSurroundElevDeg));
+                st->surroundGrabLocalDir = vecNorm(quatRotate(quatConj(bCur), dRef));
+                st->hasSurroundGrabLocalDir = 1;
+                st->surroundZenithYawBiasDeg = 0.0f;
                 st->surroundZenithHold = 0;
+                st->surroundRadiusDirtyInZenith = 0;
             }
             else {
                 XrQuaternionf bEff = surroundBandOrientation(
@@ -4027,6 +4152,7 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
                 st->surroundGrabLocalDir = vecNorm(quatRotate(quatConj(bEff), dRef));
                 st->hasSurroundGrabLocalDir = 1;
                 st->surroundZenithHold = 0;
+                st->surroundRadiusDirtyInZenith = 0;
             }
         }
     }
@@ -4051,14 +4177,34 @@ static void stepSurroundSphereDrag(DanmakuZoneDragState* st,
             float solvedBandYawDeg = 0.0f;
             float rawElev = st->curSurroundElevDeg;
             float clampedElev = st->curSurroundElevDeg;
-            solveSurroundGreatCircleDrag(st->surroundGrabLocalDir, rayDir,
-                                         st->curSurroundElevDeg, st->surroundZenithYawBiasDeg,
-                                         &solvedBandYawDeg, &rawElev, &clampedElev);
 
             if (fabsf(rayElevDeg) > OVERLAY_SURROUND_ZENITH_HOLD_DEG) {
+                solveSurroundGreatCircleDrag(st->surroundGrabLocalDir, rayDir,
+                                             st->curSurroundElevDeg, st->surroundZenithYawBiasDeg,
+                                             &solvedBandYawDeg, &rawElev, &clampedElev);
                 st->surroundZenithHold = 1;
             }
+            else if (st->surroundZenithHold && st->surroundRadiusDirtyInZenith) {
+                // Radius changed while ray stayed inside zenith hold: re-anchor grabLocalDir at
+                // the new radius first so exiting below 80 deg keeps the grabbed point locked
+                // without slipping to the old radius's parallax direction.
+                float curBandYawDeg = wrapAngleDeg180(in->screenYawDeg + st->curSurroundAzOffsetDeg);
+                XrQuaternionf bCur = surroundBandOrientation(degToRad(curBandYawDeg),
+                                                             degToRad(st->curSurroundElevDeg));
+                st->surroundGrabLocalDir = vecNorm(quatRotate(quatConj(bCur), rayDir));
+                st->hasSurroundGrabLocalDir = 1;
+                st->surroundZenithYawBiasDeg = 0.0f;
+                st->surroundZenithHold = 0;
+                st->surroundRadiusDirtyInZenith = 0;
+                solvedBandYawDeg = curBandYawDeg;
+                rawElev = st->curSurroundElevDeg;
+                clampedElev = st->curSurroundElevDeg;
+                st->curSurroundAzOffsetDeg = wrapAngleDeg180(solvedBandYawDeg - in->screenYawDeg);
+            }
             else {
+                solveSurroundGreatCircleDrag(st->surroundGrabLocalDir, rayDir,
+                                             st->curSurroundElevDeg, st->surroundZenithYawBiasDeg,
+                                             &solvedBandYawDeg, &rawElev, &clampedElev);
                 if (st->surroundZenithHold) {
                     float curBandYawDeg = wrapAngleDeg180(in->screenYawDeg + st->curSurroundAzOffsetDeg);
                     float unbiasedYaw = wrapAngleDeg180(solvedBandYawDeg - st->surroundZenithYawBiasDeg);
@@ -4597,6 +4743,101 @@ void danmakuPipelineInit(DanmakuFramePipeline* pipe) {
     danmakuClockReset(&pipe->clockTracker);
 }
 
+int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
+                                    int snapEffectivePos, int snapRows,
+                                    float snapWidthDeg, float snapHeightDeg,
+                                    float snapTexMarginDeg,
+                                    const OverlayDanmakuZoneLayout* renderLayout,
+                                    float* ioX, float* ioY, float* ioW, float* ioH) {
+    (void)snapRows;
+    if (it == NULL || renderLayout == NULL || ioX == NULL || ioY == NULL
+            || ioW == NULL || ioH == NULL) {
+        return 1;
+    }
+    if (renderLayout->effectivePos != snapEffectivePos) {
+        return 0;
+    }
+    int effPos = renderLayout->effectivePos;
+    int effTracks = renderLayout->trackCount > 0 ? renderLayout->trackCount : renderLayout->rows;
+    if (effTracks < 1) effTracks = 1;
+    int effRows = renderLayout->rows > 0 ? renderLayout->rows : effTracks;
+    if (it->mode == DANMAKU_MODE_BOTTOM) {
+        int maxBot = effTracks < 3 ? effTracks : 3;
+        if (effPos == DANMAKU_POS_ABOVE || effPos == DANMAKU_POS_BELOW) {
+            int topFixed = (effRows + 1) / 2;
+            if (topFixed < 1) topFixed = 1;
+            maxBot = effRows - topFixed;
+            if (maxBot < 1) maxBot = 1;
+        }
+        else if (effPos == DANMAKU_POS_SURROUND) {
+            maxBot = 1;
+        }
+        if (it->trackIndex >= maxBot) {
+            return 0;
+        }
+    }
+    else if (it->mode == DANMAKU_MODE_TOP) {
+        int maxTop = effTracks;
+        if (effPos == DANMAKU_POS_ABOVE || effPos == DANMAKU_POS_BELOW) {
+            maxTop = (effRows + 1) / 2;
+            if (maxTop < 1) maxTop = 1;
+        }
+        else if (effPos == DANMAKU_POS_SURROUND) {
+            maxTop = 1;
+        }
+        if (it->trackIndex >= maxTop) {
+            return 0;
+        }
+    }
+    else {
+        if (it->trackIndex >= effTracks) {
+            return 0;
+        }
+    }
+
+    if (snapHeightDeg > 0.1f && renderLayout->heightDeg > 0.1f) {
+        float sMargin = snapTexMarginDeg > 0.0f ? snapTexMarginDeg : OVERLAY_ZONE_TEX_MARGIN_DEG;
+        float snapPaddedH = snapHeightDeg + sMargin;
+        float snapTopMargin = sMargin * 0.5f;
+        float renderPaddedH = (renderLayout->texMarginV > 0.001f && renderLayout->texMarginV < 0.45f)
+                ? (renderLayout->heightDeg / (1.0f - 2.0f * renderLayout->texMarginV))
+                : (renderLayout->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG);
+        float renderTopMargin = renderPaddedH * renderLayout->texMarginV;
+        float renderMargin = renderTopMargin * 2.0f;
+        if (fabsf(renderPaddedH - snapPaddedH) > 1e-3f
+                || fabsf(renderTopMargin - snapTopMargin) > 1e-3f) {
+            float scaleRatio = ((effPos == DANMAKU_POS_ABOVE || effPos == DANMAKU_POS_BELOW)
+                    && sMargin > 1e-4f && renderMargin > 1e-4f)
+                    ? (renderMargin / sMargin) : 1.0f;
+            float itemHDeg = (*ioH) * snapPaddedH * scaleRatio;
+            float yFromTopDeg = ((*ioY) * snapPaddedH - snapTopMargin) * scaleRatio;
+            float newYDeg;
+            if (it->mode == DANMAKU_MODE_BOTTOM) {
+                float distFromBotDeg = (snapHeightDeg - (((*ioY) * snapPaddedH - snapTopMargin)
+                        + (*ioH) * snapPaddedH)) * scaleRatio;
+                newYDeg = renderTopMargin + renderLayout->heightDeg - distFromBotDeg - itemHDeg;
+            }
+            else {
+                newYDeg = renderTopMargin + yFromTopDeg;
+            }
+            float newH = clampf(itemHDeg / renderPaddedH, 0.01f, 0.98f);
+            float newY = clampf(newYDeg / renderPaddedH, 0.0f, 1.0f - newH);
+            *ioH = newH;
+            *ioY = newY;
+        }
+    }
+
+    if (snapWidthDeg > 1.0f && renderLayout->widthDeg > 1.0f
+            && fabsf(renderLayout->widthDeg - snapWidthDeg) > 0.05f) {
+        float newW = clampf(((*ioW) * snapWidthDeg) / renderLayout->widthDeg, 0.01f, 0.96f);
+        if (it->mode != DANMAKU_MODE_SCROLL) {
+            *ioX = clampf(0.5f * (1.0f - newW), 0.0f, 1.0f - newW);
+        }
+        *ioW = newW;
+    }
+    return 1;
+}
+
 int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
                              const DanmakuUploadSlotEvent* uploads, int uploadCount,
                              const DanmakuSnapshotInput* snapshot,
@@ -4629,6 +4870,12 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
 
         pipe->enabled = snapshot->enabled ? 1 : 0;
         pipe->paused = snapshot->paused ? 1 : 0;
+        pipe->hasLayoutMeta = snapshot->hasLayoutMeta ? 1 : 0;
+        pipe->layoutEffectivePos = snapshot->layoutEffectivePos;
+        pipe->layoutRows = snapshot->layoutRows;
+        pipe->layoutWidthDeg = snapshot->layoutWidthDeg;
+        pipe->layoutHeightDeg = snapshot->layoutHeightDeg;
+        pipe->layoutTexMarginDeg = snapshot->layoutTexMarginDeg;
         int count = snapshot->itemCount;
         if (count < 0) count = 0;
         if (count > DANMAKU_MAX_ITEMS) count = DANMAKU_MAX_ITEMS;
@@ -4702,7 +4949,18 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         }
 
         float x = it->x0 + it->velXPerSec * elapsed;
-        if (x + it->w < -0.05f || x > 1.05f) {
+        float y = it->y0;
+        float w = it->w;
+        float h = it->h;
+        if (pipe->hasLayoutMeta && snapshot != NULL && snapshot->renderLayout != NULL) {
+            if (!overlayRemapDanmakuItemToLayout(it, pipe->layoutEffectivePos, pipe->layoutRows,
+                                                 pipe->layoutWidthDeg, pipe->layoutHeightDeg,
+                                                 pipe->layoutTexMarginDeg, snapshot->renderLayout,
+                                                 &x, &y, &w, &h)) {
+                continue;
+            }
+        }
+        if (x + w < -0.05f || x > 1.05f) {
             continue;
         }
 
@@ -4734,9 +4992,9 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
 
         DanmakuGpuInstance* dst = &outInst[visible++];
         dst->rect[0] = x;
-        dst->rect[1] = it->y0;
-        dst->rect[2] = it->w;
-        dst->rect[3] = it->h;
+        dst->rect[1] = y;
+        dst->rect[2] = w;
+        dst->rect[3] = h;
         dst->uv[0] = it->u0;
         dst->uv[1] = it->v0;
         dst->uv[2] = it->du;

@@ -2762,12 +2762,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           dmDt, frameNs, view.stereo);
         dmWallNs = nowNs() - dmStartNs;
 
-        // Compute unified avoidance inputs (including manual SURROUND projected into screen frame)
-        // BEFORE final subtitle placement so below-screen subtitles shift under / avoid the manual
-        // band cleanly, then compute control-bar yield after final subtitle placement.
-        overlayComputeDanmakuAvoidanceInputs(
+        // Compute unified avoidance inputs (including manual SURROUND projected per column onto
+        // the real 3D flat/curved/tilted/rolled screen) BEFORE final subtitle placement so
+        // below-screen subtitles shift under / avoid the manual band cleanly, then compute
+        // control-bar yield after final subtitle placement.
+        Vec3 dmSurroundAnchor = (ctx->danmaku.surroundAnchor.valid && !(view.headLocked && !view.roomOn))
+                ? ctx->danmaku.surroundAnchor.pos : (Vec3){ 0.0f, 0.0f, 0.0f };
+        overlayComputeDanmakuAvoidanceInputsForScreen(
                 ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0, subLay.slotBotElevDeg,
+                dmSurroundAnchor, view.screenPose, view.screenWidth, view.screenHeight,
+                ctx->screenRadius, view.screenCurved, refDist,
                 curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
                 &ctx->lastDanmakuAvoidance);
 
@@ -2794,9 +2799,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             if (needResolve) {
                 overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
                 ctx->subtitleBelowDanmakuAvoiding = subLay.belowDanmakuAvoidState;
-                overlayComputeDanmakuAvoidanceInputs(
+                overlayComputeDanmakuAvoidanceInputsForScreen(
                         ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                         subLay.placedBelow ? 1 : 0, subLay.slotBotElevDeg,
+                        dmSurroundAnchor, view.screenPose, view.screenWidth, view.screenHeight,
+                        ctx->screenRadius, view.screenCurved, refDist,
                         curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
                         &ctx->lastDanmakuAvoidance);
             }

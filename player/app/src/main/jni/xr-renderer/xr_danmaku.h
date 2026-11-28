@@ -73,8 +73,26 @@ typedef struct {
     float pendingSurroundAzOffsetDeg;
     float pendingSurroundElevDeg;
     float pendingSurroundRadiusM;
+    int pendingSnapHasLayoutMeta;
+    int pendingSnapEffectivePos;
+    int pendingSnapRows;
+    float pendingSnapZoneWidthDeg;
+    float pendingSnapZoneHeightDeg;
+    float pendingSnapTexMarginDeg;
     int pendingCount;
     DanmakuNativeItem pendingItems[DANMAKU_MAX_ITEMS];
+
+    // Authoritative resolved zone layout published from render thread -> Kotlin (under dm->lock)
+    int publishedLayoutValid;
+    int publishedLayoutLiveDrag;
+    int publishedLayoutReqPos;
+    int publishedLayoutReqArea;
+    int publishedLayoutReqRows;
+    float publishedLayoutReqFontDeg;
+    float publishedLayoutReqOverhangDeg;
+    float publishedLayoutReqGapDeg;
+    int publishedLayoutReqSurroundManual;
+    OverlayDanmakuZoneLayout publishedLayout;
 
     // Render-thread-only active playback state & shared pure-C frame pipeline
     DanmakuFramePipeline pipe;

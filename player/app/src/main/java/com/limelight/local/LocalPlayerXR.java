@@ -2859,12 +2859,23 @@ public class LocalPlayerXR extends Activity
         palette.setVideoAspect(aspect);
         palette.setContentPhiDeg(latestContentPhiUi);
         palette.setScreenCenterElevDeg(latestScreenCenterElevUi);
+        XrRenderer r = renderer;
+        if (r != null) {
+            palette.setNativeDanmakuLayout(r.getDanmakuResolvedLayout());
+        }
         boolean stereoOn = palette.getEffectiveStrength() != DepthStrength.OFF
                 || fmt != StereoSourceFormat.AUTO;
         boolean inRoom = g.getEnvironment() == PaletteEnvironment.THEATER;
+        float curve = g.getScreenCurvaturePct() / 100.0f;
+        boolean screenCurved = palette.getCylinderSupported() && !inRoom
+                && curve > com.limelight.local.danmaku.DanmakuDepthMath.SCREEN_CURVE_EPS;
+        float screenRadiusM = screenCurved
+                ? com.limelight.local.danmaku.DanmakuDepthMath.screenCurvatureRadius(g.getScreenDistM(), curve)
+                : 0.0f;
         dm.updateScreenAndStereo(
                 g.getScreenFovDeg(), aspect, g.getScreenDistM(), stereoOn, fmt,
-                palette.getCylinderSupported(), inRoom, latestScreenCenterElevUi);
+                palette.getCylinderSupported(), inRoom, latestScreenCenterElevUi,
+                screenCurved, screenRadiusM, null, 0.0f);
         syncDanmakuPreviewOnWorker();
 
         if (!migrationToastChecked && globalPaletteStore != null) {
@@ -2907,6 +2918,7 @@ public class LocalPlayerXR extends Activity
         if (palette == null || paletteRenderer == null) {
             return;
         }
+        palette.setNativeDanmakuLayout(r.getDanmakuResolvedLayout());
         int mask = palette.nativeRowMask();
         ByteBuffer sheet = paletteRenderer.drawIfChanged(palette);
         if (mask != lastPaletteRowMask) {

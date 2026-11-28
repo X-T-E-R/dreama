@@ -681,6 +681,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                          int slotIndex, int slotGen,
                                                          ByteBuffer rgbaPixels);
     private native void nativeClearDanmakuAtlas(long ctx);
+    private native boolean nativeGetDanmakuResolvedLayout(long ctx, float[] out);
     private native void nativeSetDanmakuSnapshot(long ctx, boolean enabled, boolean paused,
                                                  long anchorTimelineMs, long anchorMonoNs,
                                                  boolean clockReset,
@@ -695,6 +696,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                  boolean animateDepth,
                                                  boolean surroundManual, float surroundAzOffsetDeg,
                                                  float surroundElevDeg, float surroundRadiusM,
+                                                 int snapEffectivePos, int snapRows,
+                                                 float snapZoneWidthDeg, float snapZoneHeightDeg,
+                                                 float snapTexMarginDeg,
                                                  float[] instances, int count);
     // depth3d G3: single-layer static subtitle surface (1440x400 RGBA8) & placement state
     private native void nativeUploadSubtitle(long ctx, ByteBuffer sheet, int cueId);
@@ -1119,6 +1123,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 ctx, axis, totalW, gapTenths, rows, effPos, areaOrd, clampMask);
     }
 
+    /** Reads native `xr_danmaku.c`'s authoritative resolved zone layout (single source of truth). */
+    public com.limelight.local.danmaku.NativeDanmakuResolvedLayout getDanmakuResolvedLayout() {
+        if (!localMedia) {
+            return null;
+        }
+        float[] buf = new float[com.limelight.local.danmaku.NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT];
+        boolean ok;
+        synchronized (nativeLock) {
+            ok = nativeCtx != 0 && nativeGetDanmakuResolvedLayout(nativeCtx, buf);
+        }
+        if (!ok) {
+            return null;
+        }
+        return com.limelight.local.danmaku.NativeDanmakuResolvedLayout.fromNativeArray(buf);
+    }
+
     /** Publishes the latest active danmaku instance snapshot & §6.13 zone parameters to native GL. */
     public void setDanmakuSnapshot(boolean enabled, boolean paused,
                                    long anchorTimelineMs, long anchorMonoNs, boolean clockReset,
@@ -1131,6 +1151,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                    boolean animateDepth,
                                    boolean surroundManual, float surroundAzOffsetDeg,
                                    float surroundElevDeg, float surroundRadiusM,
+                                   int snapEffectivePos, int snapRows,
+                                   float snapZoneWidthDeg, float snapZoneHeightDeg,
+                                   float snapTexMarginDeg,
                                    float[] instances, int count) {
         if (!localMedia) {
             return;
@@ -1146,6 +1169,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         backingMode, shadowOn, debugLiftInsideCap, outlineMode,
                         animateDepth,
                         surroundManual, surroundAzOffsetDeg, surroundElevDeg, surroundRadiusM,
+                        snapEffectivePos, snapRows, snapZoneWidthDeg, snapZoneHeightDeg,
+                        snapTexMarginDeg,
                         instances, count);
             }
         }

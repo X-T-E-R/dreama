@@ -141,6 +141,106 @@ data class DanmakuZoneLayout(
         get() = if (widthDeg > 1.0f) texW.toFloat() / widthDeg else 40.0f
 }
 
+/**
+ * Snapshot of native `xr_danmaku.c`'s resolved `OverlayDanmakuZoneLayout` plus the request tag
+ * it was resolved for. Read across JNI so Kotlin (`DanmakuEngine` + `PaletteController`) shares
+ * native's single-source-of-truth row count, zone height, and texture size across curved, tilted,
+ * and rolled screens, subtitle/control-bar stacks, and live direct drag.
+ */
+data class NativeDanmakuResolvedLayout(
+    val layout: DanmakuZoneLayout,
+    val liveDrag: Boolean,
+    val reqPos: DanmakuPosition,
+    val reqArea: DanmakuArea,
+    val reqRows: Int,
+    val reqFontDeg: Float,
+    val reqOverhangDeg: Float,
+    val reqGapDeg: Float,
+    val reqSurroundManual: Boolean,
+) {
+    fun matchesRequest(
+        pos: DanmakuPosition,
+        area: DanmakuArea,
+        rows: Int,
+        fontDeg: Float,
+        overhangDeg: Float,
+        gapDeg: Float,
+        surroundManual: Boolean,
+    ): Boolean {
+        if (reqPos != pos) return false
+        if (abs(reqFontDeg - fontDeg) > 0.02f) return false
+        return when (pos) {
+            DanmakuPosition.SURROUND ->
+                reqRows == rows && reqSurroundManual == surroundManual
+            DanmakuPosition.ABOVE, DanmakuPosition.BELOW ->
+                reqRows == rows
+                    && abs(reqOverhangDeg - overhangDeg) <= 0.1f
+                    && abs(reqGapDeg - gapDeg) <= 0.1f
+            DanmakuPosition.CROSS ->
+                reqArea == area && abs(reqOverhangDeg - overhangDeg) <= 0.1f
+            DanmakuPosition.INSIDE ->
+                reqArea == area
+        }
+    }
+
+    fun matches(settings: DanmakuSettings): Boolean = matchesRequest(
+        pos = settings.position,
+        area = settings.area,
+        rows = settings.rows,
+        fontDeg = settings.fontAngularDeg(),
+        overhangDeg = settings.overhangDeg,
+        gapDeg = settings.gapDeg,
+        surroundManual = settings.surroundManual,
+    )
+
+    companion object {
+        const val NATIVE_FLOAT_COUNT = 30
+
+        @JvmStatic
+        fun fromNativeArray(buf: FloatArray): NativeDanmakuResolvedLayout? {
+            if (buf.size < NATIVE_FLOAT_COUNT) return null
+            val effPos = DanmakuPosition.fromNativeCode(buf[0].roundToInt())
+            val reqPos = DanmakuPosition.fromNativeCode(buf[23].roundToInt())
+            val reqArea = DanmakuArea.fromOrdinal(buf[24].roundToInt())
+            val layout = DanmakuZoneLayout(
+                effectivePos = effPos,
+                rows = buf[1].roundToInt().coerceAtLeast(1),
+                trackCount = buf[2].roundToInt().coerceAtLeast(1),
+                widthDeg = buf[3],
+                overhangDeg = buf[4],
+                minWidthDeg = buf[5],
+                maxWidthDeg = buf[6],
+                topElevDeg = buf[7],
+                botElevDeg = buf[8],
+                heightDeg = buf[9],
+                gapDeg = buf[10],
+                featherDeg = buf[11],
+                isViewerCylinder = buf[12] >= 0.5f,
+                clampMask = buf[13].roundToInt(),
+                picOverlapTopFrac = buf[14],
+                picOverlapBotFrac = buf[15],
+                texW = buf[16].roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_W),
+                texH = buf[17].roundToInt().coerceIn(64, XrShared.DANMAKU_TEX_H),
+                texMarginV = buf[18],
+                surroundManual = buf[19] >= 0.5f,
+                surroundAzOffsetDeg = buf[20],
+                surroundRadiusM = buf[21],
+            )
+            return NativeDanmakuResolvedLayout(
+                layout = layout,
+                liveDrag = buf[22] >= 0.5f,
+                reqPos = reqPos,
+                reqArea = reqArea,
+                reqRows = buf[25].roundToInt().coerceIn(1, 5),
+                reqFontDeg = buf[26],
+                reqOverhangDeg = buf[27],
+                reqGapDeg = buf[28],
+                reqSurroundManual = buf[29] >= 0.5f,
+            )
+        }
+    }
+}
+
 /** Unified danmaku & depth-float settings consumed by [DanmakuEngine] and native GPU compositor. */
 data class DanmakuSettings(
     val on: Boolean = true,
@@ -410,6 +510,45 @@ object DanmakuDepthMath {
     const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
     const val SURROUND_STACK_CLEARANCE_DEG = 2.0f
     const val STRIP_SIDE_HYST_DEG = 2.0f
+    const val SCREEN_CURVE_EPS = 0.005f
+    private const val CYLINDER_MAX_ANGLE = (2.0 * PI - 0.01).toFloat()
+
+    @JvmStatic
+    fun screenCurvatureRadius(distM: Float, curve: Float): Float {
+        if (curve <= SCREEN_CURVE_EPS) return 0.0f
+        val c = curve.coerceIn(SCREEN_CURVE_EPS, 1.0f)
+        val d = if (distM > 0.05f) distM else 0.05f
+        return d / c
+    }
+
+    @JvmStatic
+    fun screenCurvedArcWidth(fovDeg: Float, distM: Float, curve: Float): Float {
+        val fov = fovDeg.coerceIn(1.0f, 170.0f)
+        val d = if (distM > 0.05f) distM else 0.05f
+        if (curve <= SCREEN_CURVE_EPS) {
+            return (2.0 * d * tan(fov * PI / 360.0)).toFloat()
+        }
+        val c = curve.coerceIn(SCREEN_CURVE_EPS, 1.0f)
+        val r = d / c
+        val alpha = fov * PI / 360.0
+        val sinA = sin(alpha)
+        val cosA = cos(alpha)
+        val k = 1.0 - c
+        val disc = max(0.0, 1.0 - k * k * sinA * sinA)
+        val sOverR = sqrt(disc) - k * cosA
+        val beta = atan2(sOverR * sinA, k + sOverR * cosA)
+        return (2.0 * r * beta).toFloat()
+    }
+
+    private fun cylinderAngle(width: Float, radius: Float): Float {
+        if (radius <= 1e-6f) return CYLINDER_MAX_ANGLE
+        return min(width / radius, CYLINDER_MAX_ANGLE)
+    }
+
+    private fun cylinderFit(width: Float, radius: Float): Float {
+        if (width <= 0.0f || radius * CYLINDER_MAX_ANGLE >= width) return 1.0f
+        return (radius * CYLINDER_MAX_ANGLE) / width
+    }
 
     @JvmStatic
     fun wrapAngleDeg180(deg: Float): Float {
@@ -473,30 +612,78 @@ object DanmakuDepthMath {
 
     private const val SURROUND_EDGE_SAMPLES = 9
 
-    private fun buildSyntheticFlatEdgeProfile(
+    /**
+     * Exact Kotlin mirror of C `buildSyntheticSurroundEdgeProfiles` in `xr_overlay.c` (supporting
+     * both flat and curved coaxial-cylinder screens, screen elevation, and screen pitch).
+     */
+    private fun buildSyntheticEdgeProfile(
         screenFovDeg: Float,
+        screenVFovDeg: Float,
         elevDeg: Float,
         pitchDeg: Float,
+        screenDistM: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
         relAngleDeg: Float,
+        isScreenEdge: Boolean,
     ): Pair<FloatArray, FloatArray> {
         val azArr = FloatArray(SURROUND_EDGE_SAMPLES)
         val elevArr = FloatArray(SURROUND_EDGE_SAMPLES)
+        val d = if (screenDistM > 0.25f) screenDistM else 3.0f
         val eRad = elevDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
         val pRad = pitchDeg.coerceIn(-85.0f, 85.0f) * (PI / 180.0)
+        val cosP = cos(pRad)
+        val sinP = sin(pRad)
+        val spY = d * sin(eRad)
+        val spZ = -d * cos(eRad)
+
         val tanHalfS = tan(screenFovDeg.coerceIn(1.0f, 170.0f) * (PI / 360.0))
-        val tanRel = tan(relAngleDeg.coerceIn(-82.0f, 82.0f) * (PI / 180.0))
-        val y = sin(eRad) + tanRel * cos(pRad)
-        val zFront = cos(eRad) + tanRel * sin(pRad)
+        val tanHalfV = tan(screenVFovDeg.coerceIn(1.0f, 170.0f) * (PI / 360.0))
+        val aspectHOverW = if (tanHalfS > 1e-4) (tanHalfV / tanHalfS) else (9.0 / 16.0)
+        val effCurved = screenCurved && screenRadiusM > 1e-4f
+        val sw: Float
+        val sh: Float
+        if (effCurved) {
+            val curve = (d / screenRadiusM).coerceIn(SCREEN_CURVE_EPS, 1.0f)
+            sw = screenCurvedArcWidth(screenFovDeg, d, curve)
+            sh = (sw * aspectHOverW).toFloat()
+        } else {
+            sw = (2.0 * d * tanHalfS).toFloat()
+            sh = (2.0 * d * tanHalfV).toFloat()
+        }
+
+        val ly: Double = if (isScreenEdge) {
+            -0.5 * sh * (if (effCurved) cylinderFit(sw, screenRadiusM).toDouble() else 1.0)
+        } else {
+            d * tan(relAngleDeg.coerceIn(-82.0f, 82.0f) * (PI / 180.0))
+        }
+        val cylAng = if (effCurved) cylinderAngle(sw, screenRadiusM).toDouble() else 0.0
+
         for (i in 0 until SURROUND_EDGE_SAMPLES) {
             val u = i.toDouble() / (SURROUND_EDGE_SAMPLES - 1).toDouble()
-            val x = (2.0 * u - 1.0) * tanHalfS
-            val horiz = sqrt(x * x + zFront * zFront)
+            val lx: Double
+            val lz: Double
+            if (effCurved) {
+                val angle = (u - 0.5) * cylAng
+                lx = screenRadiusM * sin(angle)
+                lz = screenRadiusM * (1.0 - cos(angle))
+            } else {
+                lx = (u - 0.5) * sw
+                lz = 0.0
+            }
+            // Rotate local by axisAngleQuat(+X, -pRad) matching C buildSyntheticSurroundEdgeProfiles
+            val ry = ly * cosP + lz * sinP
+            val rz = -ly * sinP + lz * cosP
+            val px = lx
+            val py = spY + ry
+            val pz = spZ + rz
+            val horiz = sqrt(px * px + pz * pz)
             azArr[i] = if (horiz > 1e-4) {
-                wrapAngleDeg180((atan2(-x, zFront) * (180.0 / PI)).toFloat())
+                wrapAngleDeg180((atan2(-px, -pz) * (180.0 / PI)).toFloat())
             } else {
                 0.0f
             }
-            elevArr[i] = (atan2(y, horiz) * (180.0 / PI)).toFloat()
+            elevArr[i] = (atan2(py, horiz) * (180.0 / PI)).toFloat()
         }
         return azArr to elevArr
     }
@@ -942,6 +1129,8 @@ object DanmakuDepthMath {
         surroundAzOffsetDeg: Float = 0.0f,
         surroundElevDeg: Float = SURROUND_DEFAULT_CENTER_DEG,
         surroundRadiusM: Float = SURROUND_RADIUS_MAX_M,
+        screenCurved: Boolean = false,
+        screenRadiusM: Float = 0.0f,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(12.0f, 110.0f)
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
@@ -972,7 +1161,10 @@ object DanmakuDepthMath {
             } else {
                 val picBot = -vFov * 0.5f
                 val computedPicBotWorld = computeScreenPlanePointWorldElevDeg(elev, effPitch, picBot)
-                val (scrAz, scrElev) = buildSyntheticFlatEdgeProfile(sFov, elev, effPitch, picBot)
+                val (scrAz, scrElev) = buildSyntheticEdgeProfile(
+                    sFov, vFov, elev, effPitch, screenDistM, screenCurved, screenRadiusM,
+                    picBot, isScreenEdge = true,
+                )
                 if (screenBotWorldElevDeg != null) {
                     shiftProfileElev(scrElev, screenBotWorldElevDeg)
                 }
@@ -987,7 +1179,10 @@ object DanmakuDepthMath {
                     } else {
                         computeScreenPlaneRelLimitDeg(elev, effPitch, underScreenStackBotWorldElevDeg!!, isUpper = false)
                     }
-                    val (sAz, sElev) = buildSyntheticFlatEdgeProfile(sFov, elev, effPitch, stackBotRel)
+                    val (sAz, sElev) = buildSyntheticEdgeProfile(
+                        sFov, vFov, elev, effPitch, screenDistM, screenCurved, screenRadiusM,
+                        stackBotRel, isScreenEdge = false,
+                    )
                     if (underScreenStackBotWorldElevDeg != null) {
                         shiftProfileElev(sElev, underScreenStackBotWorldElevDeg)
                     } else if (screenBotWorldElevDeg != null) {

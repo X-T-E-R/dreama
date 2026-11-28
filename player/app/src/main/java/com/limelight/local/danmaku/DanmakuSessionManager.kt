@@ -315,6 +315,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
         cylinderSupported: Boolean = true,
         roomOn: Boolean = false,
         screenCenterElevDeg: Float = 0.0f,
+        screenCurved: Boolean = false,
+        screenRadiusM: Float = 0.0f,
+        screenPitchDeg: Float? = null,
+        belowTopOffsetDeg: Float = 0.0f,
     ) {
         post {
             rasterizer.setScreenFovDeg(fovDeg)
@@ -328,6 +332,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 cylinderSupported = cylinderSupported,
                 roomOn = roomOn,
                 screenCenterElevDeg = screenCenterElevDeg,
+                screenCurved = screenCurved,
+                screenRadiusM = screenRadiusM,
+                screenPitchDeg = screenPitchDeg,
+                belowTopOffsetDeg = belowTopOffsetDeg,
             )
             rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
             tickOnWorker(forcePush = false)
@@ -436,6 +444,14 @@ class DanmakuSessionManager @JvmOverloads constructor(
         val xr = rendererRef
         engine.updateContentPhi(latestContentPhiDeg)
 
+        // Single source of truth: pull native's resolved zone layout (including real 3D screen
+        // curvature/pitch/roll, subtitle+bar stack, and live drag) before sizing rasterizer/lanes.
+        val nativeLayoutChanged = if (xr != null) {
+            engine.applyNativeResolvedLayout(xr.getDanmakuResolvedLayout())
+        } else {
+            false
+        }
+
         // Expire temporary 3D-tab depth preview cleanly once its 3 s pulse finishes
         if (previewUntilWallMs > 0L && SystemClock.elapsedRealtime() >= previewUntilWallMs) {
             previewUntilWallMs = 0L
@@ -490,9 +506,15 @@ class DanmakuSessionManager @JvmOverloads constructor(
             }
         }
 
-        if (res.snapshotChanged || anyUploaded || forcePush) {
+        if (res.snapshotChanged || anyUploaded || nativeLayoutChanged || forcePush) {
             val count = engine.packInstances(packedInstances)
             val s = engine.currentSettings
+            val snapZone = res.zoneLayout ?: engine.computeZoneLayout()
+            val snapTexMarginDeg = if (snapZone.texMarginV > 0.001f && snapZone.texMarginV < 0.45f) {
+                snapZone.heightDeg * (2.0f * snapZone.texMarginV) / (1.0f - 2.0f * snapZone.texMarginV)
+            } else {
+                DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+            }
             // B4 + B8 + S1 (§6.13): Kotlin owns policy (glUnavailable, settings.on, active source /
             // preview / outline); native overlayShouldInitDanmakuGl enforces the render-thread guard
             // (never initializes GL or renders outline when wantEnabled == 0).
@@ -537,6 +559,11 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 s.surroundAzOffsetDeg,
                 s.surroundElevDeg,
                 s.surroundRadiusM,
+                snapZone.effectivePos.nativeCode,
+                snapZone.rows,
+                snapZone.widthDeg,
+                snapZone.heightDeg,
+                snapTexMarginDeg,
                 packedInstances,
                 count,
             )

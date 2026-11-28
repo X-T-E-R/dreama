@@ -2294,4 +2294,266 @@ class DanmakuEngineAndFetcherTest {
             }
         }
     }
+
+    @Test
+    fun must1ProbeConfigsMatchNativeRowsTexHAndKeepGlyphAspect1To1() {
+        // Exact reviewer probe configs (requestedRows = 5, fontDeg = 1.4, 16:9) + flat 16:9 with/without subtitles.
+        // Verifies BOTH offline Kotlin resolution (curved + pitched + stack profiles) AND native JNI layout hand-off
+        // produce the exact same (rows, texH) as native xr_overlay.c, with 1:1 rendered glyph cell aspect.
+        data class Probe(
+            val label: String,
+            val fovDeg: Float,
+            val distM: Float,
+            val curved: Boolean,
+            val curve: Float,
+            val elevDeg: Float,
+            val pitchDeg: Float,
+            val subReserveDeg: Float,
+            val expRows: Int,
+            val expTexH: Int,
+        )
+        val probes = listOf(
+            Probe("90deg curved 3m sub", 90.0f, 3.0f, true, 0.6f, 0.0f, 0.0f, 5.2f, 1, 88),
+            Probe("70deg curved 4.5m pitch10 sub", 70.0f, 4.5f, true, 0.6f, -10.0f, 10.0f, 4.5f, 3, 164),
+            Probe("110deg curved 2m no-sub", 110.0f, 2.0f, true, 0.6f, 0.0f, 0.0f, 0.0f, 3, 164),
+            Probe("110deg curved 1.5m sub", 110.0f, 1.5f, true, 0.6f, 0.0f, 0.0f, 6.2f, 1, 88),
+            Probe("flat 16:9 50deg 3m no-sub", 50.0f, 3.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 5, 240),
+            Probe("flat 16:9 50deg 3m sub", 50.0f, 3.0f, false, 0.0f, 0.0f, 0.0f, 5.2f, 5, 240),
+        )
+        for (p in probes) {
+            val vFov = DanmakuDepthMath.verticalFovDeg(p.fovDeg, 16.0f / 9.0f)
+            val radiusM = if (p.curved) DanmakuDepthMath.screenCurvatureRadius(p.distM, p.curve) else 0.0f
+            val lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = p.fovDeg,
+                screenVFovDeg = vFov,
+                screenCenterElevDeg = p.elevDeg,
+                cylinderSupported = true,
+                fontDeg = 1.4f,
+                requestedRows = 5,
+                screenPitchDeg = p.pitchDeg,
+                screenDistM = p.distM,
+                belowTopOffsetDeg = p.subReserveDeg,
+                screenCurved = p.curved,
+                screenRadiusM = radiusM,
+            )
+            assertEquals("${p.label}: rows must match native", p.expRows, lay.rows)
+            assertEquals("${p.label}: texH must match native", p.expTexH, lay.texH)
+
+            // Drive full DanmakuEngine on the same config and verify rendered glyph cell keeps exact 1:1 aspect
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            eng.updateScreenContext(
+                fovDeg = p.fovDeg,
+                aspect = 16.0f / 9.0f,
+                distM = p.distM,
+                stereoActive = false,
+                sourceFormat = StereoSourceFormat.AUTO,
+                contentPhiDeg = 0.0f,
+                cylinderSupported = true,
+                screenCenterElevDeg = p.elevDeg,
+                screenCurved = p.curved,
+                screenRadiusM = radiusM,
+                screenPitchDeg = p.pitchDeg,
+                belowTopOffsetDeg = p.subReserveDeg,
+            )
+            eng.updateSettings(DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5, sizeTier = TextSizeTier.MEDIUM))
+            val m = eng.computeLayoutMetrics()
+            assertEquals("${p.label}: engine scrollTrackCount", p.expRows, m.scrollTrackCount)
+            assertEquals("${p.label}: engine texH", p.expTexH, m.texH)
+
+            eng.ingestWindowItems(listOf(DanmakuRawItem(1L, 100L, "测试弹幕一比一", mode = DanmakuMode.SCROLL)), 0)
+            eng.step(0L)
+            clock.advance(100L)
+            eng.step(100L)
+            val item = eng.activeItems.firstOrNull { !it.isPreview }
+            assertNotNull("${p.label}: expected spawned item", item)
+            val paddedH = lay.heightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+            val renderedW = item!!.wNorm * lay.widthDeg
+            val renderedH = item.hNormInArea * paddedH
+            assertEquals("${p.label}: horizontal angular width 1:1", item.widthDeg, renderedW, 1e-4f)
+            assertEquals("${p.label}: vertical angular row height 1:1", m.pitchDeg, renderedH, 1e-4f)
+            // Pixel aspect inside the texture matches 1:1 within 4-px texH alignment
+            val pxPerDegX = lay.texW.toFloat() / lay.widthDeg
+            val pxPerDegY = lay.texH.toFloat() / paddedH
+            assertEquals("${p.label}: texture px/deg X == Y", pxPerDegX, pxPerDegY, 4.0f / paddedH + 0.05f)
+        }
+    }
+
+    @Test
+    fun must1NativeResolvedLayoutHandOffAndZeroSquashTransitionsAcrossZones() {
+        val clock = VirtualClock(0L)
+        val eng = DanmakuEngine(clock, deferSlotRelease = true)
+        eng.updateScreenContext(90.0f, 16.0f / 9.0f, 3.0f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        val s5 = DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5, sizeTier = TextSizeTier.MEDIUM)
+        eng.updateSettings(s5)
+
+        // Start with 5 active scrolling comments filling all 5 lanes (0..4) + 1 BOTTOM fixed comment
+        eng.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 100L, "lane-0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(2L, 100L, "lane-1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(3L, 100L, "lane-2", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(4L, 100L, "lane-3", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(5L, 100L, "lane-4", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(6L, 100L, "bot-0", mode = DanmakuMode.BOTTOM, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        eng.step(0L)
+        clock.advance(100L)
+        val initialStep = eng.step(100L)
+        initialStep.newlySpawned.forEach { it.rasterized = true }
+        assertEquals(5, eng.activeItems.count { it.mode == DanmakuMode.SCROLL })
+        assertEquals(1, eng.activeItems.count { it.mode == DanmakuMode.BOTTOM })
+
+        // Verify packInstances packs trackIndex into bits 16..23 of slot 16 cleanly
+        val packed = FloatArray(16 * XrShared.DANMAKU_INSTANCE_FLOATS)
+        val nPacked = eng.packInstances(packed)
+        assertEquals(6, nPacked)
+        for (idx in 0 until nPacked) {
+            val rawPacked = packed[idx * XrShared.DANMAKU_INSTANCE_FLOATS + 16].toInt()
+            val unpackedTrack = (rawPacked ushr 16) and 0xFF
+            assertEquals(eng.activeItems[idx].trackIndex, unpackedTrack)
+        }
+
+        // Simulate native publishing a 1-row / 88px layout (e.g. subtitles appeared on 90 deg curved 3 m screen)
+        val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+        val nativeLay1 = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 90.0f,
+            screenVFovDeg = vFov90,
+            requestedRows = 5,
+            fontDeg = 1.4f,
+            screenDistM = 3.0f,
+            belowTopOffsetDeg = 5.2f,
+            screenCurved = true,
+            screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
+        )
+        assertEquals(1, nativeLay1.rows)
+        assertEquals(88, nativeLay1.texH)
+
+        // Round-trip through NativeDanmakuResolvedLayout.fromNativeArray (exact 30-float JNI contract!)
+        val jniBuf = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+        jniBuf[0] = nativeLay1.effectivePos.nativeCode.toFloat()
+        jniBuf[1] = nativeLay1.rows.toFloat()
+        jniBuf[2] = nativeLay1.trackCount.toFloat()
+        jniBuf[3] = nativeLay1.widthDeg
+        jniBuf[4] = nativeLay1.overhangDeg
+        jniBuf[5] = nativeLay1.minWidthDeg
+        jniBuf[6] = nativeLay1.maxWidthDeg
+        jniBuf[7] = nativeLay1.topElevDeg
+        jniBuf[8] = nativeLay1.botElevDeg
+        jniBuf[9] = nativeLay1.heightDeg
+        jniBuf[10] = nativeLay1.gapDeg
+        jniBuf[11] = nativeLay1.featherDeg
+        jniBuf[12] = if (nativeLay1.isViewerCylinder) 1.0f else 0.0f
+        jniBuf[13] = nativeLay1.clampMask.toFloat()
+        jniBuf[14] = nativeLay1.picOverlapTopFrac
+        jniBuf[15] = nativeLay1.picOverlapBotFrac
+        jniBuf[16] = nativeLay1.texW.toFloat()
+        jniBuf[17] = nativeLay1.texH.toFloat()
+        jniBuf[18] = nativeLay1.texMarginV
+        jniBuf[19] = if (nativeLay1.surroundManual) 1.0f else 0.0f
+        jniBuf[20] = nativeLay1.surroundAzOffsetDeg
+        jniBuf[21] = nativeLay1.surroundRadiusM
+        jniBuf[22] = 0.0f // liveDrag
+        jniBuf[23] = DanmakuPosition.SURROUND.nativeCode.toFloat()
+        jniBuf[24] = s5.area.ordinal.toFloat()
+        jniBuf[25] = s5.rows.toFloat()
+        jniBuf[26] = s5.fontAngularDeg()
+        jniBuf[27] = s5.overhangDeg
+        jniBuf[28] = s5.gapDeg
+        jniBuf[29] = 0.0f // reqSurroundManual
+
+        val decoded = NativeDanmakuResolvedLayout.fromNativeArray(jniBuf)
+        assertNotNull(decoded)
+        assertTrue(decoded!!.matches(s5))
+
+        // Hand off to engine while 5 comments are live -> disappeared lanes 1..4 dropped cleanly,
+        // surviving lane 0 & bottom lane 0 re-projected to 1-row paddedH with exact 1:1 glyph height!
+        assertTrue(eng.applyNativeResolvedLayout(decoded))
+        val mAfter1 = eng.computeLayoutMetrics()
+        assertEquals(1, mAfter1.scrollTrackCount)
+        assertEquals(88, mAfter1.texH)
+        val survivingScroll = eng.activeItems.filter { it.mode == DanmakuMode.SCROLL }
+        assertEquals(listOf(0), survivingScroll.map { it.trackIndex })
+        assertEquals("lane-0", survivingScroll[0].displayText)
+        val paddedH1 = nativeLay1.heightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        assertEquals(mAfter1.pitchDeg, survivingScroll[0].hNormInArea * paddedH1, 1e-4f)
+        assertEquals((1.0f + 0.25f) / paddedH1, survivingScroll[0].yNormInArea, 1e-5f)
+        val survivingBot = eng.activeItems.first { it.mode == DanmakuMode.BOTTOM }
+        assertEquals(mAfter1.pitchDeg, survivingBot.hNormInArea * paddedH1, 1e-4f)
+        assertEquals((1.0f + nativeLay1.heightDeg - 0.25f - mAfter1.pitchDeg) / paddedH1, survivingBot.yNormInArea, 1e-5f)
+        eng.commitPublishedSnapshot()
+
+        // Stale request-tag guard: if user switches to ABOVE (3 rows) before native ticks,
+        // engine does NOT stay stuck on stale SURROUND native layout!
+        val sAbove = DanmakuSettings(position = DanmakuPosition.ABOVE, rows = 3, overhangDeg = 10.0f, gapDeg = 1.0f)
+        assertFalse(decoded.matches(sAbove))
+        eng.updateSettings(sAbove)
+        val mAbove = eng.computeLayoutMetrics()
+        assertEquals(DanmakuPosition.ABOVE, mAbove.effectivePos)
+        assertEquals(3, mAbove.scrollTrackCount)
+
+        // Native layout hand-off ALSO works for non-SURROUND zones (e.g. ABOVE strip clamped 3 -> 1 row near +55 deg)!
+        eng.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(10L, 200L, "above-0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(11L, 200L, "above-1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(12L, 200L, "above-2", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        clock.advance(100L)
+        eng.step(200L).newlySpawned.forEach { it.rasterized = true }
+        assertEquals(3, eng.activeItems.size)
+
+        val clampedAbove = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.ABOVE,
+            screenFovDeg = 90.0f,
+            screenVFovDeg = vFov90,
+            screenCenterElevDeg = 22.0f,
+            screenPitchDeg = -22.0f,
+            requestedOverhangDeg = 10.0f,
+            requestedGapDeg = 1.0f,
+            requestedRows = 3,
+            fontDeg = 1.4f,
+        )
+        assertTrue("High screen should clamp ABOVE strip below 3 rows", clampedAbove.rows < 3)
+        val aboveNative = NativeDanmakuResolvedLayout(
+            layout = clampedAbove,
+            liveDrag = false,
+            reqPos = DanmakuPosition.ABOVE,
+            reqArea = sAbove.area,
+            reqRows = sAbove.rows,
+            reqFontDeg = sAbove.fontAngularDeg(),
+            reqOverhangDeg = sAbove.overhangDeg,
+            reqGapDeg = sAbove.gapDeg,
+            reqSurroundManual = false,
+        )
+        assertTrue(eng.applyNativeResolvedLayout(aboveNative))
+        assertEquals(clampedAbove.rows, eng.computeLayoutMetrics().scrollTrackCount)
+        assertEquals(clampedAbove.texH, eng.computeLayoutMetrics().texH)
+        assertTrue(eng.activeItems.all { it.trackIndex < clampedAbove.rows })
+        val paddedAbove = clampedAbove.heightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG
+        for (it in eng.activeItems) {
+            assertEquals(eng.computeLayoutMetrics().pitchDeg, it.hNormInArea * paddedAbove, 1e-4f)
+        }
+
+        // PaletteController also honors nativeDanmakuLayout (displaying exact native row count in UI)
+        val palette = com.limelight.local.PaletteController(
+            initialGlobal = com.limelight.local.GlobalPaletteSettings(
+                danmakuPosition = DanmakuPosition.SURROUND,
+                dmAboveRows = 5,
+                screenFovDeg = 90.0f,
+                screenDistM = 3.0f,
+                screenCurvaturePct = 60,
+            ),
+        )
+        palette.nativeDanmakuLayout = decoded
+        val palLay = palette.computeCurrentZoneLayout()
+        assertEquals(1, palLay.rows)
+        assertEquals(88, palLay.texH)
+    }
 }

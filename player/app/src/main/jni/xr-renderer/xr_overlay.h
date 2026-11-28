@@ -719,6 +719,26 @@ typedef struct {
     float inPicOccBotWorldElevDeg; // world bottom elevation (deg) for overlayStepSubtitlePlacement
 } OverlayDanmakuAvoidance;
 
+// Projects the manual SURROUND great-circle band's true 3D top/bottom edges directly onto
+// the actual screen surface (flat plane or coaxial cylinder in `screenPose`'s local frame),
+// yielding exact per-column screen-relative bounds for flat, curved, tilted, and rolled screens.
+void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
+                                                   const OverlayDanmakuZoneLayout* layout,
+                                                   int subtitleBelowActive,
+                                                   float subtitleSlotBotElevDeg,
+                                                   Vec3 anchorPos,
+                                                   XrPosef screenPose,
+                                                   float screenWidth,
+                                                   float screenHeight,
+                                                   float screenRadius,
+                                                   int screenCurved,
+                                                   float screenDistM,
+                                                   float screenFovDeg,
+                                                   float screenVFovDeg,
+                                                   float screenCenterElevDeg,
+                                                   float screenPitchDeg,
+                                                   OverlayDanmakuAvoidance* out);
+
 void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
                                           const OverlayDanmakuZoneLayout* layout,
                                           int subtitleBelowActive,
@@ -764,6 +784,7 @@ typedef struct {
     XrPosef lastSurroundAimPose;
     int hasLastSurroundAim;
     int surroundZenithHold;
+    int surroundRadiusDirtyInZenith;
     int hasSurroundHoverHaptic;
     int64_t lastSurroundHoverHapticNs;
     int hasLastSurroundDistDetent;
@@ -863,17 +884,9 @@ int overlaySurroundRayBlockedByHigherPriority(int hoverKind, int onTransportBar,
 int overlaySurroundRaySphereAngles(XrPosef aimPose, Vec3 sphereCenter, float radius,
                                    float* outYawDeg, float* outElevDeg, Vec3* outHitWorld);
 
-// Intersects pointer ray with the surround sphere centred on `sphereCenter` of radius `radius`
-// and expresses the hit direction in the great-circle band frame B = yaw(bandYawDeg) * pitch(bandElevDeg):
-//   outThetaDeg: band angle along midline (-180..+180 deg, +right, -left)
-//   outPhiDeg:   band latitude perpendicular to midline (-90..+90 deg, +band up)
-int overlaySurroundRayBandAngles(XrPosef aimPose, Vec3 sphereCenter, float radius,
-                                 float bandYawDeg, float bandElevDeg,
-                                 float* outThetaDeg, float* outPhiDeg,
-                                 Vec3* outHitWorld);
-
-// Ray hit-test against the danmaku zone surface (including 1:1 great-circle SURROUND band segments)
-// with strict band bounds (v in [texMarginV, 1 - texMarginV]) and strict picture-overlap exclusion.
+// Ray hit-test against the danmaku zone surface (native pitched cylinder or segmented projection
+// for great-circle SURROUND; cylinder/quad/segments for strips) with strict band bounds
+// (v in [texMarginV, 1 - texMarginV]) and strict picture-overlap exclusion.
 int overlayDanmakuZoneRayHit(XrPosef aimPose, const OverlaySurfaceGeom* surf,
                              const OverlayDanmakuZoneLayout* layout, int wasHovered,
                              float* outU, float* outV, Vec3* outHitWorld);
@@ -923,6 +936,7 @@ typedef struct {
     float fadeSec;      // linear fade-in/fade-out duration (0.15s for top/bottom, 0 for scroll)
     int mode;           // DANMAKU_MODE_SCROLL / TOP / BOTTOM
     int layerBand;      // DANMAKU_LAYER_FAR / MID / NEAR
+    int trackIndex;     // lane index within mode (0-based; used to cull disappeared lanes on layout shrink)
     float fixedPhiDeg;  // item's disparity at spawn (frozen unless user drags Float/Layer)
     float animFromPhi;  // start disparity for 200 ms user-drag transition
     float animToPhi;    // target disparity for 200 ms user-drag transition
@@ -954,6 +968,13 @@ typedef struct {
     int itemCount;
     DanmakuNativeItem items[DANMAKU_MAX_ITEMS];
     OverlayDepthLayers currentDepth;
+    // Layout the active snapshot's normalized rects were computed against (0 when unspecified)
+    int hasLayoutMeta;
+    int layoutEffectivePos;
+    int layoutRows;
+    float layoutWidthDeg;
+    float layoutHeightDeg;
+    float layoutTexMarginDeg;
 } DanmakuFramePipeline;
 
 typedef struct {
@@ -967,7 +988,26 @@ typedef struct {
     int itemCount;
     const DanmakuNativeItem* items;
     OverlayDepthLayers nextDepth;
+    // Snapshot source layout metadata + current frame's resolved render layout for zero-squash remap
+    int hasLayoutMeta;
+    int layoutEffectivePos;
+    int layoutRows;
+    float layoutWidthDeg;
+    float layoutHeightDeg;
+    float layoutTexMarginDeg;
+    const OverlayDanmakuZoneLayout* renderLayout;
 } DanmakuSnapshotInput;
+
+// Remaps one item's normalized rect from its snapshot layout into `renderLayout` on the render
+// thread when native changes effective row count / height / width before Kotlin's next tick arrives.
+// Returns 1 to draw (with updated *ioX/*ioY/*ioW/*ioH keeping 1:1 glyph aspect), or 0 to drop
+// items whose lane disappeared or whose effective position switched.
+int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
+                                    int snapEffectivePos, int snapRows,
+                                    float snapWidthDeg, float snapHeightDeg,
+                                    float snapTexMarginDeg,
+                                    const OverlayDanmakuZoneLayout* renderLayout,
+                                    float* ioX, float* ioY, float* ioW, float* ioH);
 
 void danmakuPipelineInit(DanmakuFramePipeline* pipe);
 int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,

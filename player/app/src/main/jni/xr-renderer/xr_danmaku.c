@@ -601,6 +601,13 @@ static void takePendingSnapshot(DanmakuState* dm, DanmakuSnapshotInput* outSnap)
     dm->snapSurroundElevDeg = dm->pendingSurroundElevDeg;
     dm->snapSurroundRadiusM = dm->pendingSurroundRadiusM;
 
+    outSnap->hasLayoutMeta = dm->pendingSnapHasLayoutMeta;
+    outSnap->layoutEffectivePos = dm->pendingSnapEffectivePos;
+    outSnap->layoutRows = dm->pendingSnapRows;
+    outSnap->layoutWidthDeg = dm->pendingSnapZoneWidthDeg;
+    outSnap->layoutHeightDeg = dm->pendingSnapZoneHeightDeg;
+    outSnap->layoutTexMarginDeg = dm->pendingSnapTexMarginDeg;
+
     int count = dm->pendingCount;
     if (count < 0) count = 0;
     if (count > DANMAKU_MAX_ITEMS) count = DANMAKU_MAX_ITEMS;
@@ -1528,11 +1535,25 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                           renderLayout->effectivePos, dm->debugLiftInsideCap,
                                           &snap.nextDepth);
     // T3: Publish the active (held during fade, else resolved) layout so control-bar yield,
-    // toast/readout drop, zone hit test, shadow clip, and readout stay aligned with drawing.
+    // toast/readout drop, zone hit test, shadow clip, readout, and Kotlin lane layout stay aligned.
     overlayPublishDanmakuLayout(&layout, &dm->heldFadeLayout,
                                 useHeldFadeLayout, dm->hasHeldFadeLayout,
                                 &snap.nextDepth, &dm->lastLayout);
     dm->lastDepth = snap.nextDepth;
+    if (dm->lockReady) {
+        pthread_mutex_lock(&dm->lock);
+        dm->publishedLayout = dm->lastLayout;
+        dm->publishedLayoutLiveDrag = ctx->dmZoneDrag.active ? 1 : 0;
+        dm->publishedLayoutReqPos = dm->position;
+        dm->publishedLayoutReqArea = dm->area;
+        dm->publishedLayoutReqRows = dm->rows;
+        dm->publishedLayoutReqFontDeg = dm->fontDeg;
+        dm->publishedLayoutReqOverhangDeg = dm->overhangDeg;
+        dm->publishedLayoutReqGapDeg = dm->gapDeg;
+        dm->publishedLayoutReqSurroundManual = dm->surroundManual;
+        dm->publishedLayoutValid = 1;
+        pthread_mutex_unlock(&dm->lock);
+    }
 
     // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!).
     // Great-circle SURROUND submits directly as a native pitched cylinder layer whenever
@@ -1592,8 +1613,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         }
     }
 
-    // 6. Execute shared pure-C render-frame pipeline
+    // 6. Execute shared pure-C render-frame pipeline (passing renderLayout so any transient
+    //    row-count/height change before Kotlin's next tick remaps surviving lanes at 1:1 aspect)
     int anyParallax = 0;
+    snap.renderLayout = renderLayout;
     int visible = danmakuPipelineStepFrame(&dm->pipe,
                                            uploadEvents, uploadEventCount,
                                            &snap,
@@ -1961,6 +1984,59 @@ Java_com_limelight_binding_video_XrRenderer_nativeClearDanmakuAtlas(
     pthread_mutex_unlock(&dm->lock);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetDanmakuResolvedLayout(
+        JNIEnv* env, jobject thiz, jlong handle, jfloatArray outArr) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localMedia || !ctx->danmaku.lockReady || outArr == NULL) {
+        return JNI_FALSE;
+    }
+    if ((*env)->GetArrayLength(env, outArr) < 30) {
+        return JNI_FALSE;
+    }
+    DanmakuState* dm = &ctx->danmaku;
+    pthread_mutex_lock(&dm->lock);
+    if (!dm->publishedLayoutValid) {
+        pthread_mutex_unlock(&dm->lock);
+        return JNI_FALSE;
+    }
+    const OverlayDanmakuZoneLayout lay = dm->publishedLayout;
+    float buf[30];
+    buf[0]  = (float)lay.effectivePos;
+    buf[1]  = (float)lay.rows;
+    buf[2]  = (float)lay.trackCount;
+    buf[3]  = lay.widthDeg;
+    buf[4]  = lay.overhangDeg;
+    buf[5]  = lay.minWidthDeg;
+    buf[6]  = lay.maxWidthDeg;
+    buf[7]  = lay.topElevDeg;
+    buf[8]  = lay.botElevDeg;
+    buf[9]  = lay.heightDeg;
+    buf[10] = lay.gapDeg;
+    buf[11] = lay.featherDeg;
+    buf[12] = (float)lay.isViewerCylinder;
+    buf[13] = (float)lay.clampMask;
+    buf[14] = lay.picOverlapTopFrac;
+    buf[15] = lay.picOverlapBotFrac;
+    buf[16] = (float)lay.texW;
+    buf[17] = (float)lay.texH;
+    buf[18] = lay.texMarginV;
+    buf[19] = (float)lay.surroundManual;
+    buf[20] = lay.surroundAzOffsetDeg;
+    buf[21] = lay.surroundRadiusM;
+    buf[22] = (float)dm->publishedLayoutLiveDrag;
+    buf[23] = (float)dm->publishedLayoutReqPos;
+    buf[24] = (float)dm->publishedLayoutReqArea;
+    buf[25] = (float)dm->publishedLayoutReqRows;
+    buf[26] = dm->publishedLayoutReqFontDeg;
+    buf[27] = dm->publishedLayoutReqOverhangDeg;
+    buf[28] = dm->publishedLayoutReqGapDeg;
+    buf[29] = (float)dm->publishedLayoutReqSurroundManual;
+    pthread_mutex_unlock(&dm->lock);
+    (*env)->SetFloatArrayRegion(env, outArr, 0, 30, buf);
+    return JNI_TRUE;
+}
+
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         JNIEnv* env, jobject thiz, jlong handle, jboolean enabled, jboolean paused,
@@ -1974,6 +2050,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         jboolean animateDepth,
         jboolean surroundManual, jfloat surroundAzOffsetDeg,
         jfloat surroundElevDeg, jfloat surroundRadiusM,
+        jint snapEffectivePos, jint snapRows,
+        jfloat snapZoneWidthDeg, jfloat snapZoneHeightDeg, jfloat snapTexMarginDeg,
         jfloatArray instancesArr, jint count) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || !ctx->localMedia || !ctx->danmaku.lockReady) {
@@ -2028,6 +2106,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
     dm->pendingSurroundAzOffsetDeg = surroundAzOffsetDeg;
     dm->pendingSurroundElevDeg = surroundElevDeg;
     dm->pendingSurroundRadiusM = surroundRadiusM;
+    dm->pendingSnapHasLayoutMeta = (snapZoneWidthDeg > 1.0f && snapZoneHeightDeg > 0.1f) ? 1 : 0;
+    dm->pendingSnapEffectivePos = snapEffectivePos;
+    dm->pendingSnapRows = snapRows;
+    dm->pendingSnapZoneWidthDeg = snapZoneWidthDeg;
+    dm->pendingSnapZoneHeightDeg = snapZoneHeightDeg;
+    dm->pendingSnapTexMarginDeg = snapTexMarginDeg;
     dm->pendingCount = n;
     for (int i = 0; i < n; i++) {
         const float* f = raw + i * DANMAKU_INSTANCE_FLOATS;
@@ -2051,6 +2135,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         int packedModeLayer = (int)f[16];
         dst->mode = packedModeLayer & 0xFF;
         dst->layerBand = (packedModeLayer >> 8) & 0xFF;
+        dst->trackIndex = (packedModeLayer >> 16) & 0xFF;
         dst->fixedPhiDeg = f[17];
         dst->animFromPhi = dst->fixedPhiDeg;
         dst->animToPhi = dst->fixedPhiDeg;
