@@ -35,6 +35,7 @@ import com.limelight.local.media.DashStream
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaTrack
 import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.QualityOption
 import com.limelight.local.media.SourceForbiddenException
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceUnsupportedException
@@ -1515,6 +1516,10 @@ data class ResolvedPlaybackSession internal constructor(
     val resumePositionMs: Long,
     val selectedQualityId: String?,
     val selectedAudioId: String?,
+    /** Item this session was resolved for; used by [PlaybackSessionController.commit]. */
+    internal val itemId: String? = null,
+    /** When this session's URLs should be re-fetched (§11.2 lead time already applied). */
+    internal val refreshAtMs: Long? = null,
 )
 
 /**
@@ -1524,6 +1529,13 @@ data class ResolvedPlaybackSession internal constructor(
  *
  * Obtain instances via [PluginPlayback.createSessionController] and build
  * Media3 sources via [createMediaSource].
+ *
+ * Quality switching comes in two forms:
+ * - [switchQuality] fetches, plans and commits in one step.
+ * - [prepareQuality] fetches and plans **without touching the controller's
+ *   state**, so the caller can try the new stream and only [commit] it once it
+ *   actually plays. If the new stream fails, the controller still describes the
+ *   previous quality and [refreshIfExpiredOrFailed] keeps refreshing that one.
  */
 @OptIn(UnstableApi::class)
 class PlaybackSessionController internal constructor(
@@ -1568,6 +1580,12 @@ class PlaybackSessionController internal constructor(
     @Volatile
     private var nextRefreshAtMs: Long? = null
 
+    /** Quality id of the committed session (the one that is playing), or null before the first load. */
+    val committedQualityId: String? get() = currentQuality
+
+    /** Audio id the committed session was requested with (null = plugin default). */
+    val committedAudioId: String? get() = currentAudio
+
     fun isExpired(nowMs: Long = clockMs()): Boolean {
         val threshold = nextRefreshAtMs ?: return false
         return nowMs >= threshold
@@ -1581,47 +1599,46 @@ class PlaybackSessionController internal constructor(
         fallbackDurationMs: Long? = null,
         forceRefresh: Boolean = false,
     ): ResolvedPlaybackSession {
+        val cached = currentInfo
         val sameRequest = !forceRefresh &&
-            currentInfo != null &&
+            cached != null &&
             currentItemId == itemId &&
             currentQuality == quality &&
             currentAudio == audio &&
             !isExpired()
 
-        val info = if (sameRequest) {
-            currentInfo!!
-        } else {
-            val now = clockMs()
-            val fresh = fetchPlayback(itemId, quality, audio)
-            currentItemId = itemId
-            currentQuality = quality ?: fresh.qualities.firstOrNull { it.selected && it.locked == null }?.id
-            currentAudio = audio
-            currentInfo = fresh
-            // §11.2: refresh 60s before expiry; if freshly returned URL is ALREADY < 60s
-            // from expiry, use it directly until actual expiresAt instead of loop-refetching.
-            nextRefreshAtMs = fresh.expiresAtMs?.let { exp ->
-                val remaining = exp - now
-                if (remaining <= refreshLeadMs) exp else exp - refreshLeadMs
-            }
-            fresh
+        if (sameRequest && cached != null) {
+            val plan = factory.plan(
+                info = cached,
+                selectedQualityId = currentQuality,
+                selectedAudioId = currentAudio,
+                fallbackDurationMs = fallbackDurationMs,
+            )
+            return ResolvedPlaybackSession(
+                info = cached,
+                plan = plan,
+                resumePositionMs = resumePositionMs ?: cached.startPositionMs,
+                selectedQualityId = currentQuality,
+                selectedAudioId = currentAudio,
+                itemId = itemId,
+                refreshAtMs = nextRefreshAtMs,
+            )
         }
 
-        val plan = factory.plan(
-            info = info,
-            selectedQualityId = currentQuality,
-            selectedAudioId = currentAudio,
-            fallbackDurationMs = fallbackDurationMs,
-        )
-        return ResolvedPlaybackSession(
-            info = info,
-            plan = plan,
-            resumePositionMs = resumePositionMs ?: info.startPositionMs,
-            selectedQualityId = currentQuality,
-            selectedAudioId = currentAudio,
-        )
+        // Fetch and plan first; only a session that planned successfully replaces the current one.
+        val resolved = fetchAndPlan(itemId, quality, audio, resumePositionMs, fallbackDurationMs)
+        commit(resolved)
+        return resolved
     }
 
-    suspend fun switchQuality(
+    /**
+     * Fetches and plans [qualityId] for the current item without changing this
+     * controller's state. Throws [SourceForbiddenException] with the plugin's
+     * reason for a locked option before any network call, and whatever the
+     * plugin or planner throws otherwise. The caller [commit]s the result once
+     * the new stream is playing.
+     */
+    suspend fun prepareQuality(
         qualityId: String,
         currentPositionMs: Long,
         fallbackDurationMs: Long? = null,
@@ -1631,14 +1648,30 @@ class PlaybackSessionController internal constructor(
         if (option?.locked != null) {
             throw SourceForbiddenException(option.locked)
         }
-        return load(
-            itemId = itemId,
-            quality = qualityId,
-            audio = currentAudio,
-            resumePositionMs = currentPositionMs,
-            fallbackDurationMs = fallbackDurationMs,
-            forceRefresh = true,
-        )
+        return fetchAndPlan(itemId, qualityId, currentAudio, currentPositionMs, fallbackDurationMs)
+    }
+
+    /**
+     * Makes [session] the controller's current session: later refreshes fetch
+     * its quality and audio, and its expiry drives [isExpired].
+     */
+    fun commit(session: ResolvedPlaybackSession) {
+        val itemId = session.itemId ?: return
+        currentItemId = itemId
+        currentQuality = session.selectedQualityId
+        currentAudio = session.selectedAudioId
+        currentInfo = session.info
+        nextRefreshAtMs = session.refreshAtMs
+    }
+
+    suspend fun switchQuality(
+        qualityId: String,
+        currentPositionMs: Long,
+        fallbackDurationMs: Long? = null,
+    ): ResolvedPlaybackSession {
+        val prepared = prepareQuality(qualityId, currentPositionMs, fallbackDurationMs)
+        commit(prepared)
+        return prepared
     }
 
     suspend fun refreshIfExpiredOrFailed(
@@ -1659,8 +1692,57 @@ class PlaybackSessionController internal constructor(
         )
     }
 
+    private suspend fun fetchAndPlan(
+        itemId: String,
+        quality: String?,
+        audio: String?,
+        resumePositionMs: Long?,
+        fallbackDurationMs: Long?,
+    ): ResolvedPlaybackSession {
+        val now = clockMs()
+        val fresh = fetchPlayback(itemId, quality, audio)
+        val effectiveQuality = effectiveQualityId(quality, fresh.qualities)
+        val plan = factory.plan(
+            info = fresh,
+            selectedQualityId = effectiveQuality,
+            selectedAudioId = audio,
+            fallbackDurationMs = fallbackDurationMs,
+        )
+        // §11.2: refresh 60s before expiry; if freshly returned URL is ALREADY < 60s
+        // from expiry, use it directly until actual expiresAt instead of loop-refetching.
+        val refreshAt = fresh.expiresAtMs?.let { exp ->
+            val remaining = exp - now
+            if (remaining <= refreshLeadMs) exp else exp - refreshLeadMs
+        }
+        return ResolvedPlaybackSession(
+            info = fresh,
+            plan = plan,
+            resumePositionMs = resumePositionMs ?: fresh.startPositionMs,
+            selectedQualityId = effectiveQuality,
+            selectedAudioId = audio,
+            itemId = itemId,
+            refreshAtMs = refreshAt,
+        )
+    }
+
     companion object {
         /** §11.2: re-fetch 60 seconds before expiry. */
         const val DEFAULT_REFRESH_LEAD_MS = 60_000L
+
+        /**
+         * The quality the returned stream actually is. `selected` in the plugin's
+         * `qualities` marks the returned stream (protocol §3), so:
+         * - no request: the plugin's selected, unlocked option (its own default);
+         * - a request the plugin confirms, or a response that marks nothing: the request;
+         * - a response that marks a *different* unlocked option: that option, because the
+         *   plugin served something else (for example it fell back for this account).
+         */
+        internal fun effectiveQualityId(requested: String?, returned: List<QualityOption>): String? {
+            val marked = returned.firstOrNull { it.selected && it.locked == null }?.id
+            if (requested == null) return marked
+            if (marked == null || marked == requested) return requested
+            if (returned.any { it.id == requested && it.selected }) return requested
+            return marked
+        }
     }
 }

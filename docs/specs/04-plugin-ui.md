@@ -29,7 +29,7 @@
 1. `WallActivity.launchPlayer`：插件源只把 `(instanceId, itemId, 可选起播位置)` 传给播放器，不传 URL 和头。
 2. `LocalPlayerXR`：插件源用 `PluginPlayback.createSessionController` 建会话和 `MediaSource`；失败（401/403/410）或临近过期时按集成文档 §1.1 刷新并从当前位置续播；取帧/探测用 `PluginHostGuards` 跳过 `MediaMetadataRetriever` / `MediaExtractor`，视频尺寸和帧率从 ExoPlayer 回调取。
 3. 进度：实现了 `PluginProgressCapability` 的源，开始、每 10 秒、暂停、退出时回写；同时照常写本地 `WatchHistory`，首页「继续观看」对插件条目可用，点了能从断点播。
-4. 字幕和音轨：`PlaybackInfo` 里的外挂字幕能加载；清晰度按配置项默认值选，播放中切换清晰度这一轮不做界面。
+4. 字幕、音轨和清晰度：`PlaybackInfo` 里的外挂字幕能加载；起播的清晰度由插件决定（一般是它配置项里的默认清晰度）。播放中在手持画板「字幕音轨」页的「清晰度」行切换（`design-opus/ux-spec.md` §6.3「清晰度」）：按 `qualities` 的顺序列出，`locked` 的项看得到、选不了，并显示原因；切换保留位置、暂停状态、字幕、弹幕、3D 设置和所选音轨，失败时回到原来的清晰度和位置并说明原因。选择只对当前这一集有效：地址过期刷新、自动恢复和「重试」都沿用；换集、换片或重开 App 回到插件自己的选择，不改插件的配置。`audios` 里的音频版本这一轮仍不做界面，音轨行只列流里实际有的音轨。
 5. 投屏和外部打开入口对插件源隐藏，并在入口调用 `PluginHostGuards.requireNonPluginCast`。
 6. 播放失败时在播放器里给中文原因和「重试 / 返回」，不能黑屏卡住。
 

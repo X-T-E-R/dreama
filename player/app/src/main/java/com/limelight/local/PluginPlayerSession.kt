@@ -11,6 +11,7 @@ import com.limelight.LimeLog
 import com.limelight.R
 import com.limelight.local.media.ItemNotFoundException
 import com.limelight.local.media.PluginInternalException
+import com.limelight.local.media.QualityOption
 import com.limelight.local.media.SourceAuthFailedException
 import com.limelight.local.media.SourceForbiddenException
 import com.limelight.local.media.SourceKind
@@ -22,6 +23,7 @@ import com.limelight.local.media.SourceUnsupportedException
 import com.limelight.local.media.StereoHint
 import com.limelight.local.plugin.DanmakuItem
 import com.limelight.local.plugin.PlaybackSessionController
+import com.limelight.local.plugin.ResolvedPlaybackSession
 import com.limelight.local.plugin.PluginCapability
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
@@ -154,7 +156,24 @@ data class LoadedPluginMedia(
     val sessionId: String?,
     val sourceName: String,
     val externalSubtitles: List<ExternalSubtitleSpec> = emptyList(),
+    /** The plugin's `qualities` for this stream, in the plugin's order (may be empty). */
+    val qualities: List<QualityOption> = emptyList(),
 )
+
+/**
+ * A quality the plugin has resolved and the host has planned, but that is not
+ * playing yet. Hand it back to [PluginPlayerSession.commitQualitySwitch] once
+ * the player reports READY on [media]; drop it to keep the previous quality.
+ */
+@OptIn(UnstableApi::class)
+class PreparedQualitySwitch internal constructor(
+    internal val controller: PlaybackSessionController,
+    internal val session: ResolvedPlaybackSession,
+    val media: LoadedPluginMedia,
+) {
+    /** The quality the plugin says this stream is (may differ from the one asked for). */
+    val qualityId: String? get() = session.selectedQualityId
+}
 
 /** Localized Chinese error text shown inside [LocalPlayerXR] / [TransportBar]. */
 data class PlayerErrorUi(
@@ -258,20 +277,41 @@ class PluginPlayerSession(
         return src.danmakuIfIdle(itemId = id, fromMs = fromMs, toMs = toMs)
     }
 
+    /**
+     * Opens [itemId] on a fresh session controller. [quality] is null for a new item
+     * (the plugin picks, usually from its own "default quality" setting). Retry and
+     * auto-recovery of the same item pass the quality the viewer chose in the palette;
+     * if the plugin now refuses that quality (locked, forbidden, unsupported) the load
+     * falls back to the plugin's own choice instead of failing the whole retry.
+     */
     suspend fun load(
         instanceId: String,
         itemId: String,
         resumePositionMs: Long,
         fallbackDurationMs: Long?,
+        quality: String? = null,
     ): LoadedPluginMedia {
         this.permissionReconfirmNeeded = runCatching { checkNeedsPermissionReconfirm(instanceId) }.getOrDefault(false)
         val pluginSource = openPluginSource(instanceId)
         val ctrl = PluginPlayback.createSessionController(pluginSource, clockMs = clockMs)
-        val session = ctrl.load(
-            itemId = itemId,
-            resumePositionMs = resumePositionMs,
-            fallbackDurationMs = fallbackDurationMs,
-        )
+        val session = try {
+            ctrl.load(
+                itemId = itemId,
+                quality = quality,
+                resumePositionMs = resumePositionMs,
+                fallbackDurationMs = fallbackDurationMs,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (quality == null || !isQualityRefusal(e)) throw e
+            LimeLog.warning("depth3d: plugin refused the kept quality on reload (${e.javaClass.simpleName}); using the plugin default")
+            ctrl.load(
+                itemId = itemId,
+                resumePositionMs = resumePositionMs,
+                fallbackDurationMs = fallbackDurationMs,
+            )
+        }
         val exoMediaSource = ctrl.createMediaSource(session, includeSidecarSubtitles = false)
         val externalSubs = ctrl.buildExternalSubtitleSpecs(session)
 
@@ -305,6 +345,7 @@ class PluginPlayerSession(
             sessionId = session.info.sessionId,
             sourceName = pluginSource.source.name,
             externalSubtitles = externalSubs,
+            qualities = session.info.qualities,
         )
     }
 
@@ -314,10 +355,19 @@ class PluginPlayerSession(
         resumePositionMs: Long,
         fallbackDurationMs: Long?,
         callback: LoadCallback,
+    ) = loadAsync(instanceId, itemId, resumePositionMs, fallbackDurationMs, null, callback)
+
+    fun loadAsync(
+        instanceId: String,
+        itemId: String,
+        resumePositionMs: Long,
+        fallbackDurationMs: Long?,
+        quality: String?,
+        callback: LoadCallback,
     ) {
         scope.launch {
             try {
-                val loaded = load(instanceId, itemId, resumePositionMs, fallbackDurationMs)
+                val loaded = load(instanceId, itemId, resumePositionMs, fallbackDurationMs, quality)
                 if (!closed.get()) {
                     withContext(callbackDispatcher) { callback.onLoaded(loaded) }
                 }
@@ -420,6 +470,7 @@ class PluginPlayerSession(
             sessionId = refreshed.info.sessionId,
             sourceName = src.source.name,
             externalSubtitles = externalSubs,
+            qualities = refreshed.info.qualities,
         )
     }
 
@@ -445,6 +496,123 @@ class PluginPlayerSession(
             }
         }
     }
+
+    // ---- Quality switching (palette 清晰度 row) ----
+
+    interface QualitySwitchCallback {
+        fun onPrepared(prepared: PreparedQualitySwitch)
+        fun onFailed(error: Throwable)
+    }
+
+    /** Quality of the stream that is playing now, as the plugin reported it. */
+    val committedQualityId: String?
+        get() = controller?.committedQualityId
+
+    /**
+     * Resolves [qualityId] for the current item without changing what is playing or
+     * what later refreshes fetch. Locked options throw [SourceForbiddenException]
+     * with the plugin's reason before any plugin call.
+     */
+    suspend fun prepareQualitySwitch(qualityId: String, positionMs: Long): PreparedQualitySwitch {
+        val ctrl = controller ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val src = activeSource ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val prepared = ctrl.prepareQuality(
+            qualityId = qualityId,
+            currentPositionMs = positionMs.coerceAtLeast(0L),
+            fallbackDurationMs = fallbackDurationMs,
+        )
+        val exp = prepared.info.expiresAtMs
+        if (exp != null && exp <= clockMs()) {
+            throw SourceUnavailableException("播放地址刷新后仍已过期，请稍后重试。")
+        }
+        return PreparedQualitySwitch(ctrl, prepared, toLoadedMedia(ctrl, prepared, src))
+    }
+
+    fun prepareQualitySwitchAsync(qualityId: String, positionMs: Long, callback: QualitySwitchCallback) {
+        scope.launch {
+            try {
+                val prepared = prepareQualitySwitch(qualityId, positionMs)
+                if (!closed.get()) withContext(callbackDispatcher) { callback.onPrepared(prepared) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!closed.get()) withContext(callbackDispatcher) { callback.onFailed(e) }
+            }
+        }
+    }
+
+    /**
+     * Makes [prepared] the playing quality: later URL refreshes and auto-recovery fetch
+     * this quality. Returns false (and changes nothing) when [prepared] belongs to an
+     * item or controller that has since been replaced.
+     */
+    fun commitQualitySwitch(prepared: PreparedQualitySwitch): Boolean {
+        val ctrl = controller ?: return false
+        if (prepared.controller !== ctrl || prepared.session.itemId != activeItemId) return false
+        ctrl.commit(prepared.session)
+        val info = prepared.session.info
+        activeSessionId = info.sessionId
+        fallbackDurationMs = info.durationMs ?: fallbackDurationMs
+        currentExpiresAtMs = info.expiresAtMs
+        consecutiveProactiveRefreshes.set(0)
+        consecutiveReactiveRefreshes.set(0)
+        val exp = info.expiresAtMs
+        val now = clockMs()
+        proactiveRefreshExhausted.set(exp != null && (exp - now) <= PROACTIVE_REFRESH_LEAD_MS)
+        return true
+    }
+
+    /**
+     * Rebuilds the committed (previous) quality at [positionMs] after a switch failed
+     * mid-swap. Reuses the committed URLs while they are valid and re-fetches the same
+     * quality once they have expired.
+     */
+    suspend fun rebuildCommitted(positionMs: Long): LoadedPluginMedia {
+        val ctrl = controller ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val src = activeSource ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val itemId = activeItemId ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val session = ctrl.load(
+            itemId = itemId,
+            quality = ctrl.committedQualityId,
+            audio = ctrl.committedAudioId,
+            resumePositionMs = positionMs.coerceAtLeast(0L),
+            fallbackDurationMs = fallbackDurationMs,
+        )
+        currentExpiresAtMs = session.info.expiresAtMs
+        activeSessionId = session.info.sessionId
+        return toLoadedMedia(ctrl, session, src)
+    }
+
+    fun rebuildCommittedAsync(positionMs: Long, callback: LoadCallback) {
+        scope.launch {
+            try {
+                val media = rebuildCommitted(positionMs)
+                if (!closed.get()) withContext(callbackDispatcher) { callback.onLoaded(media) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!closed.get()) withContext(callbackDispatcher) { callback.onFailed(e) }
+            }
+        }
+    }
+
+    private fun toLoadedMedia(
+        ctrl: PlaybackSessionController,
+        session: ResolvedPlaybackSession,
+        src: PluginMediaSource,
+    ): LoadedPluginMedia = LoadedPluginMedia(
+        mediaSource = ctrl.createMediaSource(session, includeSidecarSubtitles = false),
+        resumePositionMs = session.resumePositionMs,
+        durationMs = session.info.durationMs ?: fallbackDurationMs,
+        isLive = session.info.isLive,
+        subtitleCount = session.info.subtitles.size,
+        stereoHint = session.info.stereoHint,
+        selectedQualityId = session.selectedQualityId,
+        sessionId = session.info.sessionId,
+        sourceName = src.source.name,
+        externalSubtitles = ctrl.buildExternalSubtitleSpecs(session),
+        qualities = session.info.qualities,
+    )
 
     suspend fun reportStart(positionMs: Long, durationMs: Long): Boolean {
         if (!startReported.compareAndSet(false, true)) return false
@@ -587,6 +755,10 @@ class PluginPlayerSession(
                 },
             )
         }
+
+        /** Errors that mean "not this quality" rather than "not this item / no network". */
+        internal fun isQualityRefusal(error: Throwable): Boolean =
+            error is SourceForbiddenException || error is SourceUnsupportedException
 
         @JvmStatic
         fun extractHttpStatusCode(error: Throwable?): Int? {

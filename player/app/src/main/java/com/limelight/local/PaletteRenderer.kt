@@ -458,6 +458,10 @@ class PaletteRenderer {
     }
 
     private fun drawTabSubAudio(c: PaletteController) {
+        if (c.qualityLayout) {
+            drawTabSubAudioWithQuality(c)
+            return
+        }
         val s = c.strings
         if (c.subtitlePage == 0) {
             if (c.subtitleGlUnavailable) {
@@ -551,6 +555,161 @@ class PaletteRenderer {
                 drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
             }
         }
+    }
+
+    /**
+     * 字幕音轨 tab for plugin playback: three pages with a 清晰度 row on page 0
+     * (layout table in [SubtitleTabLayout]). Page 0 keeps the rows people reach for
+     * mid-film (字幕, 音轨, 清晰度); the subtitle styling rows move one page down.
+     */
+    private fun drawTabSubAudioWithQuality(c: PaletteController) {
+        val s = c.strings
+        val subStyleEnabled = c.subtitleTracks.isNotEmpty() && c.selectedSubtitleIndex > 0 &&
+            !c.subtitleLoadFailed && !c.selectedSubtitleIsUnsupported && !c.subtitleGlUnavailable
+        when (c.subtitlePage) {
+            0 -> {
+                if (c.subtitleGlUnavailable) {
+                    drawDisabledRow(c, 0, s.rowSubtitle, s.subGlUnavailableReason)
+                } else if (c.subtitleTracks.isEmpty()) {
+                    drawDisabledRow(c, 0, s.rowSubtitle, s.subtitleNoneReason)
+                } else {
+                    drawStepperRow(c, 0, s.rowSubtitle, c.selectedSubtitleTrack?.label ?: s.subtitleOff)
+                }
+                if (c.audioTracks.size <= 1) {
+                    drawDisabledRow(c, 1, s.rowAudio, s.audioSingleReason)
+                } else {
+                    drawStepperRow(c, 1, s.rowAudio, c.selectedAudioTrack?.label.orEmpty())
+                }
+                val qualityReason = c.qualityDisabledReason
+                if (qualityReason != null) {
+                    drawDisabledRow(c, 2, s.rowQuality, qualityReason)
+                } else {
+                    val shown = c.quality.shownOption
+                    drawStepperRow(
+                        c, 2, s.rowQuality, c.qualityValueLabel,
+                        suffix = c.qualityValueSuffix,
+                        suffixIsReason = shown?.locked == true,
+                    )
+                }
+                val unsupMsg = c.subtitleUnsupportedMessage
+                if (c.subtitleGlUnavailable) {
+                    drawDisabledRow(c, 3, s.rowSubSize, s.subGlUnavailableReason)
+                } else if (c.subtitleLoadFailed && c.selectedSubtitleIndex > 0) {
+                    drawSubtitleFailedRow(c, 3)
+                } else if (unsupMsg != null) {
+                    drawDisabledRow(c, 3, s.rowSubSize, unsupMsg)
+                } else {
+                    drawNavRow(c, 3, s.subtitleMoreStyle, forward = true, enabled = subStyleEnabled)
+                }
+            }
+            1 -> {
+                if (c.selectedSubtitleIsBitmap) {
+                    drawSliderRow(
+                        c, 0, s.rowSubScale,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 0),
+                        valueText = "${c.global.subtitleBitmapScalePct}%",
+                        onDetent = c.global.subtitleBitmapScalePct == PaletteController.DEFAULT_SUB_BITMAP_SCALE,
+                        ticks = null,
+                        enabled = subStyleEnabled,
+                    )
+                } else {
+                    drawChipsRow(
+                        c, 0, s.rowSubSize,
+                        arrayOf(s.sizeSmall, s.sizeMedium, s.sizeLarge),
+                        c.global.subtitleTextSize.ordinal,
+                        enabled = subStyleEnabled,
+                    )
+                }
+                drawChipsRow(
+                    c, 1, s.rowSubPos,
+                    arrayOf(s.subPosBelow, s.subPosInside),
+                    c.global.subtitlePosition.ordinal,
+                    enabled = subStyleEnabled,
+                )
+                if (c.selectedSubtitleIsBitmap) {
+                    drawDisabledRow(c, 2, s.rowSubBg, s.subBgBitmapDisabled)
+                } else {
+                    drawChipsRow(
+                        c, 2, s.rowSubBg,
+                        arrayOf(s.subBgNone, s.subBgSemi),
+                        c.global.subtitleBackground.ordinal,
+                        enabled = subStyleEnabled,
+                    )
+                }
+                val more = if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+                    s.subtitleMoreOffsetHeight
+                } else {
+                    s.subtitleMoreOffsetDepth
+                }
+                drawSplitNavRow(c, 3, s.danmakuBack, more, enabled = true, statusText = null)
+            }
+            else -> {
+                drawSliderRow(
+                    c, 0, s.rowSubOffset,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 2, 0),
+                    valueText = c.formatSubOffsetValue(),
+                    onDetent = c.video.subtitleOffsetMs == 0L,
+                    ticks = floatArrayOf(0.5f),
+                    enabled = subStyleEnabled,
+                )
+                if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+                    drawSliderRow(
+                        c, 1, s.rowSubHeight,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 2, 1),
+                        valueText = c.formatSubPosValue(),
+                        onDetent = abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.05f,
+                        ticks = floatArrayOf((PaletteController.DEFAULT_SUB_POS_DEG - 1.0f) / 11.0f),
+                        enabled = subStyleEnabled,
+                    )
+                } else {
+                    drawDisabledRow(c, 1, s.rowSubDepth, s.subDepthBelowFlat)
+                }
+                drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            }
+        }
+    }
+
+    /**
+     * Stepper value with a dim suffix (`720P 流畅 · 切换中`, `4K 超清 · 需要会员`), centred as
+     * one unit. When both do not fit, the shorter part keeps its full width if it is under
+     * half, and otherwise each part gets half; each part is ellipsized on its own so a
+     * long label never hides the lock reason and a long reason never hides the label.
+     */
+    private fun drawLabelWithSuffix(
+        label: String,
+        suffix: String,
+        suffixIsReason: Boolean,
+        centerX: Float,
+        baseline: Float,
+        maxWidth: Float,
+    ) {
+        textPaint.textAlign = Paint.Align.LEFT
+        val sepW = textPaint.measureText(SUFFIX_SEPARATOR)
+        val avail = maxWidth - sepW
+        val fullLabelW = textPaint.measureText(label)
+        val fullSuffixW = textPaint.measureText(suffix)
+        val half = avail * 0.5f
+        val suffixBudget = when {
+            fullLabelW + fullSuffixW <= avail -> fullSuffixW
+            fullLabelW <= half -> avail - fullLabelW
+            fullSuffixW <= half -> fullSuffixW
+            else -> half
+        }
+        val shownSuffix = ellipsize(suffix, suffixBudget)
+        val suffixW = textPaint.measureText(shownSuffix)
+        val shownLabel = ellipsize(label, avail - suffixW)
+        val labelW = textPaint.measureText(shownLabel)
+        var x = centerX - (labelW + sepW + suffixW) * 0.5f
+        // A locked option is shown but not selectable: label one step dimmer, reason in disabled grey.
+        textPaint.color = if (suffixIsReason) COLOR_TEXT2 else COLOR_TEXT
+        canvas.drawText(shownLabel, x, baseline, textPaint)
+        x += labelW
+        textPaint.color = COLOR_TEXT3
+        canvas.drawText(SUFFIX_SEPARATOR, x, baseline, textPaint)
+        x += sepW
+        textPaint.color = if (suffixIsReason) COLOR_TEXT3 else COLOR_TEXT2
+        canvas.drawText(shownSuffix, x, baseline, textPaint)
+        textPaint.textAlign = Paint.Align.CENTER
     }
 
     /** Compact Row 3 (字幕位置: 屏幕下方 / 画面内) + clickable footer link to Subtitle Page 2. */
@@ -1047,7 +1206,14 @@ class PaletteRenderer {
         canvas.drawCircle(thumbX, cy, thumbR, paint)
     }
 
-    private fun drawStepperRow(c: PaletteController, row: Int, label: String, valueLabel: String) {
+    private fun drawStepperRow(
+        c: PaletteController,
+        row: Int,
+        label: String,
+        valueLabel: String,
+        suffix: String? = null,
+        suffixIsReason: Boolean = false,
+    ) {
         drawRowFrameAndLabel(c, row, label, enabled = true)
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
@@ -1088,8 +1254,12 @@ class PaletteRenderer {
         textPaint.textSize = 28f
         textPaint.color = COLOR_TEXT
         val maxCenterW = sw - 2f * PaletteController.STEPPER_BTN_W - 24f
-        val shown = ellipsize(valueLabel, maxCenterW)
-        canvas.drawText(shown, sx + sw * 0.5f, sy + sh * 0.5f + 10f, textPaint)
+        if (suffix != null) {
+            drawLabelWithSuffix(valueLabel, suffix, suffixIsReason, sx + sw * 0.5f, sy + sh * 0.5f + 10f, maxCenterW)
+        } else {
+            val shown = ellipsize(valueLabel, maxCenterW)
+            canvas.drawText(shown, sx + sw * 0.5f, sy + sh * 0.5f + 10f, textPaint)
+        }
         drawResetButton(c, row)
     }
 
@@ -1360,6 +1530,7 @@ class PaletteRenderer {
         private const val CHIP_RADIUS = 18f
 
         // Design tokens from design-opus/ux-spec.md §5.1 & vr-palette.html
+        private const val SUFFIX_SEPARATOR = "  ·  "
         private const val COLOR_BG = 0xF0121317.toInt()
         private const val COLOR_BORDER = 0x1AFFFFFF
         private const val COLOR_DIVIDER = 0x14FFFFFF
