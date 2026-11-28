@@ -20,6 +20,7 @@ data class TmdbSearchCandidate(
     val year: Int?,
     val overview: String?,
     val posterPath: String?,
+    val genreIds: List<Int> = emptyList(),
 ) {
     fun toMatchCandidate(): MatchCandidate = MatchCandidate(
         id = id,
@@ -368,6 +369,9 @@ class TmdbProvider(
             if (title.isNullOrBlank()) continue
             val orig = if (kind == TitleKind.MOVIE) o.str("original_title") else o.str("original_name")
             val dateStr = if (kind == TitleKind.MOVIE) o.str("release_date") else o.str("first_air_date")
+            val genreIds = (o["genre_ids"] as? JsonArray)
+                ?.mapNotNull { runCatching { it.jsonPrimitive.intOrNull }.getOrNull() }
+                .orEmpty()
             out += TmdbSearchCandidate(
                 id = id,
                 kind = kind,
@@ -376,6 +380,7 @@ class TmdbProvider(
                 year = extractYear(dateStr),
                 overview = o.str("overview"),
                 posterPath = o.str("poster_path"),
+                genreIds = genreIds,
             )
         }
         return out

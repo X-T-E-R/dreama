@@ -168,6 +168,21 @@ data class PhoneInputCopy(
                 doneCleared = s.get(R.string.phone_html_done_cleared_key),
                 doneSecretSaved = s.get(R.string.phone_html_done_secret_saved),
             )
+            PhoneInputServer.Mode.FIX_MATCH_QUERY -> PhoneInputCopy(
+                pageTitle = s.get(R.string.phone_html_fix_match_page_title),
+                heading = s.get(R.string.phone_html_fix_match_heading),
+                hint = s.get(R.string.phone_html_fix_match_hint),
+                codeLabel = s.get(R.string.phone_html_code_label),
+                codePlaceholder = s.get(R.string.phone_html_code_placeholder),
+                valueLabel = s.get(R.string.phone_input_fix_match_label),
+                valuePlaceholder = s.get(R.string.phone_html_fix_match_placeholder),
+                submitLabel = s.get(R.string.phone_html_fix_match_submit),
+                errWrongCode = s.get(R.string.phone_html_err_wrong_code),
+                errLockedOut = s.get(R.string.phone_html_err_locked),
+                errEmptyOrLong = s.get(R.string.phone_html_err_empty_or_long),
+                doneTitle = s.get(R.string.phone_html_done_title),
+                doneSubtitle = s.get(R.string.phone_html_done_subtitle),
+            )
         }
     }
 }
@@ -183,6 +198,7 @@ object PhoneInputErrorHelper {
         PhoneInputServer.Mode.TMDB_API_BASE -> s.get(R.string.phone_action_tmdb_api)
         PhoneInputServer.Mode.TMDB_IMAGE_BASE -> s.get(R.string.phone_action_tmdb_image)
         PhoneInputServer.Mode.TMDB_API_KEY -> s.get(R.string.phone_action_tmdb_key)
+        PhoneInputServer.Mode.FIX_MATCH_QUERY -> s.get(R.string.phone_action_fix_match)
     }
 
     fun timeoutError(s: StringLookup, mode: PhoneInputServer.Mode): UserFacingError = UserFacingError(
@@ -244,6 +260,7 @@ class PhoneInputServer(
         TMDB_API_BASE,
         TMDB_IMAGE_BASE,
         TMDB_API_KEY,
+        FIX_MATCH_QUERY,
     }
 
     private val closed = AtomicBoolean(false)

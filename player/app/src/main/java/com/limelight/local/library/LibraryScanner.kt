@@ -1354,6 +1354,7 @@ class LibraryScanner(
                             existing = existing,
                             firstSeenAt = firstSeenAt,
                             now = now,
+                            fullRescan = fullRescan,
                             useSidecars = useSidecars,
                             folderVideoCount = folderVideoCount,
                             allowFolderArt = allowFolderArt,
@@ -1538,6 +1539,7 @@ class LibraryScanner(
         session: TmdbSessionCache,
         titleDao: TitleDao,
         sourceId: String,
+        forceRefresh: Boolean = false,
     ) {
         if (!session.checkedRefreshKeys.add(titleKey)) return
         if (provider.client.config.effectiveApiKey().isEmpty()) return
@@ -1547,7 +1549,7 @@ class LibraryScanner(
 
         val existing = titleDao.get(titleKey) ?: return
         val now = clock()
-        if (!TmdbProvider.needsRefresh(existing, now, provider.currentLanguage())) return
+        if (!forceRefresh && !TmdbProvider.needsRefresh(existing, now, provider.currentLanguage())) return
         val tmdbId = existing.tmdbId?.takeIf { it.isNotBlank() } ?: return
         val kind = runCatching { TitleKind.valueOf(existing.kind) }.getOrDefault(TitleKind.MOVIE)
 
@@ -1635,6 +1637,7 @@ class LibraryScanner(
         existing: LibraryFileEntity?,
         firstSeenAt: Long,
         now: Long,
+        fullRescan: Boolean,
         useSidecars: Boolean,
         folderVideoCount: Int,
         allowFolderArt: Boolean,
@@ -1669,8 +1672,26 @@ class LibraryScanner(
                 lastSeenAt = now,
                 missingSince = null,
             )
-            // Refresh sidecar metadata for the locked titleKey without altering the mapping
-            if (!useSidecars || existing.titleKey == null) {
+            // Refresh TMDB metadata for locked TMDB titles on full rescan / TTL without altering
+            // titleKey or season/episode (`docs/specs/09-infuse-home.md` P5).
+            if (tmdbProvider != null &&
+                updatedFile.titleKey != null &&
+                updatedFile.matchState == MatchState.MATCHED.name &&
+                TitleKeys.isTmdbKey(updatedFile.titleKey)
+            ) {
+                maybeRefreshStaleTmdbTitle(
+                    titleKey = updatedFile.titleKey,
+                    seasonHint = updatedFile.season,
+                    provider = tmdbProvider,
+                    session = tmdbSession,
+                    titleDao = database.titles(),
+                    sourceId = sourceId,
+                    forceRefresh = fullRescan,
+                )
+            }
+            // User-fixed matches (`MatchSource.USER`) explicitly overrode local sidecar `.nfo`,
+            // so never overwrite their TMDB metadata with sidecars from the folder.
+            if (!useSidecars || updatedFile.titleKey == null || updatedFile.matchSource == MatchSource.USER.name) {
                 return PreparedFileWrite(updatedFile, null, null)
             }
             return refreshLockedMetadata(
@@ -2448,9 +2469,42 @@ class LibraryScanner(
         prefsDao: TitlePrefsDao,
     ) {
         database.withTransaction {
+            // Re-check locked status inside transaction so a concurrent user Fix Match is never
+            // clobbered by an in-flight background scan batch that read the row while unlocked.
+            val guardedWrites = pendingWrites.map { w ->
+                if (w.file.locked) {
+                    w
+                } else {
+                    val latest = fileDao.get(w.file.sourceId, w.file.itemId)
+                    if (latest != null && latest.locked) {
+                        val preserved = latest.copy(
+                            folderPath = w.file.folderPath,
+                            fileName = w.file.fileName,
+                            sizeBytes = w.file.sizeBytes,
+                            modifiedAt = w.file.modifiedAt,
+                            etag = w.file.etag,
+                            durationMs = w.file.durationMs ?: latest.durationMs,
+                            height = w.file.height ?: latest.height,
+                            hdr = w.file.hdr ?: latest.hdr,
+                            codec = w.file.codec ?: latest.codec,
+                            parsedTitle = w.file.parsedTitle,
+                            parsedAltTitle = w.file.parsedAltTitle,
+                            parsedYear = w.file.parsedYear,
+                            guessKind = w.file.guessKind,
+                            edition = w.file.edition,
+                            part = w.file.part,
+                            lastSeenAt = w.file.lastSeenAt,
+                            missingSince = null,
+                        )
+                        PreparedFileWrite(file = preserved, previousTitleKey = null, title = null)
+                    } else {
+                        w
+                    }
+                }
+            }
             writePreparedBatchInTransaction(
                 sourceId = sourceId,
-                pendingWrites = pendingWrites,
+                pendingWrites = guardedWrites,
                 restoredIds = restoredIds,
                 now = now,
                 fileDao = fileDao,

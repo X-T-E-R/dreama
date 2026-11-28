@@ -8,8 +8,16 @@ import com.limelight.LimeLog
 import com.limelight.R
 import com.limelight.local.WebDav
 import com.limelight.local.library.FileKeyCodec
+import com.limelight.local.library.FixMatchApplyResult
+import com.limelight.local.library.FixMatchBatchScope
+import com.limelight.local.library.FixMatchCandidate
+import com.limelight.local.library.FixMatchEpisodePreview
+import com.limelight.local.library.FixMatchIdLookupResult
+import com.limelight.local.library.FixMatchSearchResult
+import com.limelight.local.library.FixMatchUndoToken
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryFileStats
+import com.limelight.local.library.LibraryFixMatchManager
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibrarySourceEntity
@@ -26,8 +34,11 @@ import com.limelight.local.library.TitlePersonEntity
 import com.limelight.local.library.TitlePrefsEntity
 import com.limelight.local.library.TitleSeasonEntity
 import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.TmdbProvider
+import com.limelight.local.library.TmdbSeasonDetail
 import com.limelight.local.library.TmdbStatus
 import com.limelight.local.library.WebDavLibraryDriver
+import com.limelight.local.media.Artworks
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.ItemNotFoundException
@@ -219,6 +230,75 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 SharingStarted.WhileSubscribed(5000),
                 LibraryFileStats(total = 0, matched = 0, unmatched = 0, pending = 0),
             )
+
+    /** Live list of unmatched files for Settings › 资料来源 › 没认出的 (collected lazily only when opened). */
+    fun observeUnmatchedFilesForSettings(): Flow<List<LibraryFileEntity>> =
+        WallDatabase.get(getApplication()).libraryFiles().observeUnmatchedForSettings()
+            .distinctUntilChanged()
+
+    @Volatile
+    private var fixMatchManagerCache: LibraryFixMatchManager? = null
+
+    private suspend fun getOrCreateFixMatchManager(): LibraryFixMatchManager {
+        fixMatchManagerCache?.let { return it }
+        return withContext(Dispatchers.IO) {
+            fixMatchManagerCache ?: synchronized(this@WallModel) {
+                fixMatchManagerCache ?: run {
+                    val app = getApplication<Application>()
+                    val client = _tmdbClient.value ?: TmdbClient.get(app).also { _tmdbClient.value = it }
+                    LibraryFixMatchManager(
+                        database = WallDatabase.get(app),
+                        tmdbProvider = TmdbProvider(client),
+                        onPrefetchPoster = { posterUrl ->
+                            Artworks.prefetchMetaPoster(app, posterUrl)
+                        },
+                    ).also { fixMatchManagerCache = it }
+                }
+            }
+        }
+    }
+
+    suspend fun fixMatchSearch(query: String, kind: TitleKind): FixMatchSearchResult =
+        getOrCreateFixMatchManager().searchCandidates(query, kind)
+
+    suspend fun fixMatchLookupById(digits: String, kind: TitleKind): FixMatchIdLookupResult =
+        getOrCreateFixMatchManager().lookupByTmdbId(digits, kind)
+
+    suspend fun fixMatchFindBatchScope(targetFile: LibraryFileEntity): FixMatchBatchScope =
+        getOrCreateFixMatchManager().findBatchScope(targetFile)
+
+    suspend fun fixMatchApply(
+        targetFile: LibraryFileEntity,
+        candidate: FixMatchCandidate,
+        applyToSiblings: Boolean,
+    ): FixMatchApplyResult =
+        getOrCreateFixMatchManager().applyMatch(targetFile, candidate, applyToSiblings)
+
+    suspend fun fixMatchMarkOther(
+        targetFile: LibraryFileEntity,
+        applyToSiblings: Boolean,
+    ): FixMatchApplyResult =
+        getOrCreateFixMatchManager().markAsOther(targetFile, applyToSiblings)
+
+    suspend fun fixMatchPreviewEpisode(
+        file: LibraryFileEntity,
+        season: Int,
+        episode: Int,
+        seasonCache: MutableMap<Int, TmdbSeasonDetail?>? = null,
+    ): FixMatchEpisodePreview =
+        getOrCreateFixMatchManager().previewEpisodeAdjustment(file, season, episode, seasonCache)
+
+    suspend fun fixMatchAdjustEpisode(
+        file: LibraryFileEntity,
+        season: Int,
+        episode: Int,
+        seasonCache: MutableMap<Int, TmdbSeasonDetail?>? = null,
+    ): FixMatchApplyResult =
+        getOrCreateFixMatchManager().adjustEpisodeNumber(file, season, episode, seasonCache)
+
+    suspend fun fixMatchUndo(token: FixMatchUndoToken) {
+        getOrCreateFixMatchManager().undo(token)
+    }
 
     /** Local-only recent watch history (both in-progress and finished) for Search idle screen. */
     val recentWatchProgress: StateFlow<List<WatchProgress>> =

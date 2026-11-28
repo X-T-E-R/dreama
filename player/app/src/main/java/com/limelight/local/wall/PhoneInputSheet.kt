@@ -199,6 +199,7 @@ fun PhoneInputSheet(
             PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_title
             PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_title
             PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_title
+            PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_title
         },
     )
     val sub = stringResource(
@@ -211,6 +212,7 @@ fun PhoneInputSheet(
             PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_sub
             PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_sub
             PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_sub
+            PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_sub
         },
     )
 
@@ -328,6 +330,7 @@ fun PhoneInputSheet(
                         PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_label
                         PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_label
                         PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_label
+                        PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_label
                     },
                 )
                 val placeholder = stringResource(
@@ -340,6 +343,7 @@ fun PhoneInputSheet(
                         PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_placeholder
                         PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_placeholder
                         PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_placeholder
+                        PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_placeholder
                     },
                 )
                 val fieldDecorator = TextFieldDecorator { inner ->
@@ -380,9 +384,13 @@ fun PhoneInputSheet(
                             modifier = Modifier.padding(top = 8.dp).fillMaxWidth(),
                             textStyle = WallType.Body,
                             keyboardOptions = KeyboardOptions(
-                                keyboardType = if (mode == PhoneInputServer.Mode.DEVICE_NAME) KeyboardType.Text else KeyboardType.Uri,
+                                keyboardType = if (mode == PhoneInputServer.Mode.DEVICE_NAME || mode == PhoneInputServer.Mode.FIX_MATCH_QUERY) {
+                                    KeyboardType.Text
+                                } else {
+                                    KeyboardType.Uri
+                                },
                                 autoCorrectEnabled = false,
-                                imeAction = ImeAction.Done,
+                                imeAction = if (mode == PhoneInputServer.Mode.FIX_MATCH_QUERY) ImeAction.Search else ImeAction.Done,
                             ),
                             lineLimits = TextFieldLineLimits.SingleLine,
                             cursorBrush = SolidColor(Wall.Accent),
@@ -420,6 +428,7 @@ fun PhoneInputSheet(
                                 PhoneInputServer.Mode.TMDB_API_KEY -> R.string.action_save
                                 PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> R.string.plugins_action_load
                                 PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> R.string.plugins_action_download
+                                PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.action_search
                                 else -> R.string.action_add
                             },
                         ),
