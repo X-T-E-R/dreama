@@ -155,5 +155,24 @@ class MatchScorerTest {
         assertFalse(TitleKeys.isTmdbKey(k1))
         assertTrue(TitleKeys.isUnmatchedKey(k1))
         assertNotNull(TitleKeys.tmdbKindFromKey("tmdb:tv:99"))
+
+        // preferredFileKey preserves sourceId case and round-trips slashes, colons, Unicode, %, and newlines
+        val samples = listOf(
+            "local" to "v:42",
+            "plugin:MyJellyfin_1" to "Item/ABC:123",
+            "webdav" to "/电影/流浪地球2 (2023)/movie.mkv",
+            "CustomSource%Upper" to "path/with%20and\nnewline\r\nend",
+        )
+        for ((src, item) in samples) {
+            val encoded = TitleKeys.preferredFileKey(src, item)
+            val decoded = TitleKeys.parsePreferredFileKey(encoded)
+            assertEquals("Round-trip failed for ($src, $item)", src to item, decoded)
+            assertEquals("sourceId case must be preserved", src, decoded?.first)
+        }
+        assertNull(TitleKeys.parsePreferredFileKey(null))
+        assertNull(TitleKeys.parsePreferredFileKey(""))
+        assertNull(TitleKeys.parsePreferredFileKey("no-separator"))
+        assertNull(TitleKeys.parsePreferredFileKey("a\nb\nc"))
+        assertNull(TitleKeys.parsePreferredFileKey("bad%ZZ\nitem"))
     }
 }

@@ -82,7 +82,7 @@ class LibrarySchemaJdbcTest {
 
             // Verify every table and column matches 4.json
             val v4Entities = v4Schema["database"]!!.jsonObject["entities"]!!.jsonArray
-            assertEquals("Expected 4 legacy + 7 new tables = 11 entities", 11, v4Entities.size)
+            assertEquals("Expected 4 legacy + 8 new tables = 12 entities", 12, v4Entities.size)
             for (entityEl in v4Entities) {
                 val e = entityEl.jsonObject
                 val table = e["tableName"]!!.jsonPrimitive.content

@@ -104,14 +104,37 @@ class NfoParserTest {
         assertEquals("潮汐退去后的真相。", ep.plot)
         assertEquals(48, ep.runtimeMin)
         assertEquals(8.4f, ep.rating!!, 0.001f)
-        assertEquals("555123", ep.tmdbId)
+        assertNull("Episode TMDB id must NOT populate show/movie tmdbId", ep.tmdbId)
+        assertEquals("555123", ep.episodeTmdbId)
         assertEquals("tt9876543", ep.imdbId)
 
-        // Legacy <id> with tt... vs digits
+        // <episodedetails> with <uniqueid type="tmdb"> also maps to episodeTmdbId, never tmdbId
+        val epUniqueId = NfoParser.parseText(
+            """
+            <episodedetails>
+              <title>Pilot</title>
+              <season>1</season>
+              <episode>1</episode>
+              <uniqueid type="tmdb">62085</uniqueid>
+            </episodedetails>
+            """.trimIndent(),
+        )!!
+        assertEquals(NfoKind.EPISODE, epUniqueId.kind)
+        assertNull(epUniqueId.tmdbId)
+        assertEquals("62085", epUniqueId.episodeTmdbId)
+
+        // Legacy <id> with tt... vs digits: <tvshow><id>81189</id> is TVDB, NOT TMDB!
         val legacyImdb = NfoParser.parseText("<tvshow><title>潮汐表</title><id>tt1122334</id></tvshow>")!!
         assertEquals(NfoKind.SERIES, legacyImdb.kind)
         assertEquals("tt1122334", legacyImdb.imdbId)
         assertNull(legacyImdb.tmdbId)
+
+        val legacyTvdb = NfoParser.parseText("<tvshow><title>Breaking Bad</title><year>2008</year><id>81189</id></tvshow>")!!
+        assertEquals(NfoKind.SERIES, legacyTvdb.kind)
+        assertEquals("Breaking Bad", legacyTvdb.title)
+        assertEquals(2008, legacyTvdb.year)
+        assertNull("Legacy numeric <tvshow><id> must NOT be treated as TMDB id", legacyTvdb.tmdbId)
+        assertEquals("81189", legacyTvdb.tvdbId)
 
         val legacyTmdb = NfoParser.parseText("<movie><title>雾港</title><id>424242</id></movie>")!!
         assertEquals("424242", legacyTmdb.tmdbId)
@@ -177,6 +200,8 @@ class NfoParserTest {
         assertNull(NfoParser.parseText("   \n\t  "))
         assertNull(NfoParser.parseText("not xml and no known url here"))
         assertNull(NfoParser.parseText("<movie><title>Truncated without closing tag"))
+        // Inner self-closing tag must NOT fool the root closing-tag truncation check
+        assertNull(NfoParser.parseText("<movie><title>Truncated</title><actor/>"))
         assertNull(NfoParser.parseText("<<<>>><<<"))
         assertNull(NfoParser.parseText("<unknownroot><title>Ignored</title></unknownroot>"))
         assertNull(NfoParser.parseText("<movie></movie>"))
@@ -289,5 +314,73 @@ class NfoParserTest {
             <movie><title>&lol3;</title></movie>
         """.trimIndent()
         assertNull(NfoParser.parseText(billionLaughs))
+    }
+
+    @Test
+    fun allowsLiteralDoctypeInsidePlotAndJsoupNeverResolvesEntitiesEvenIfPreFilterBypassed() {
+        // Literal `<!DOCTYPE` inside `<plot>` body (not in XML prolog) must NOT be rejected
+        val bodyDoctypeXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <movie>
+              <title>Web Documentary</title>
+              <year>2024</year>
+              <plot>Shows how &lt;!DOCTYPE html&gt; and <!DOCTYPE html> snippets appear in tutorials.</plot>
+            </movie>
+        """.trimIndent()
+        val parsed = NfoParser.parseText(bodyDoctypeXml)
+        assertEquals(NfoKind.MOVIE, parsed?.kind)
+        assertEquals("Web Documentary", parsed?.title)
+        assertEquals(2024, parsed?.year)
+
+        // Directly invoke internal Jsoup XML parser (bypassing prolog regex) to prove Jsoup itself
+        // makes ZERO file/network requests and does NOT expand custom entities.
+        val secretFile: File = Files.createTempFile("nfo-jsoup-direct-xxe", ".txt").toFile()
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setBody("HTTP_SECRET_SHOULD_NOT_LOAD"))
+        server.start()
+        try {
+            secretFile.writeText("LOCAL_SECRET_SHOULD_NOT_LOAD")
+            val baseUrl = server.url("/").toString()
+
+            val fileXxe = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE movie [<!ENTITY xxe SYSTEM "${secretFile.toURI()}">]>
+                <movie><title>&xxe;</title></movie>
+            """.trimIndent()
+            val directFileRes = NfoParser.parseXmlInternal(fileXxe)
+            assertTrue(
+                "Jsoup must NOT read local file entity",
+                directFileRes?.title?.contains("LOCAL_SECRET_SHOULD_NOT_LOAD") != true,
+            )
+
+            val httpXxe = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE movie [<!ENTITY xxe SYSTEM "${baseUrl}leak">]>
+                <movie><title>&xxe;</title></movie>
+            """.trimIndent()
+            val directHttpRes = NfoParser.parseXmlInternal(httpXxe)
+            assertTrue(
+                "Jsoup must NOT load HTTP entity",
+                directHttpRes?.title?.contains("HTTP_SECRET_SHOULD_NOT_LOAD") != true,
+            )
+            assertEquals("Direct Jsoup parse must make ZERO HTTP requests", 0, server.requestCount)
+
+            val billionLaughs = """
+                <?xml version="1.0"?>
+                <!DOCTYPE lolz [
+                  <!ENTITY lol "EXPANDED_LAUGH">
+                  <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;">
+                ]>
+                <movie><title>&lol2;</title></movie>
+            """.trimIndent()
+            val directLaughRes = NfoParser.parseXmlInternal(billionLaughs)
+            assertTrue(
+                "Jsoup must NOT expand internal DTD entities",
+                directLaughRes?.title?.contains("EXPANDED_LAUGH") != true,
+            )
+        } finally {
+            server.shutdown()
+            secretFile.delete()
+        }
     }
 }

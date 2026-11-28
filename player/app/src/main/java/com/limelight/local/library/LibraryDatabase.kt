@@ -212,6 +212,35 @@ data class HomeRowEntity(
     val enabled: Boolean,
 )
 
+/**
+ * Per-source scan bookkeeping (initial scan completion, last success/attempt timestamps,
+ * and last sanitized diagnostic error) persisted in Room for P2+ library scanning.
+ */
+@Entity(tableName = "library_sources")
+data class LibrarySourceEntity(
+    @PrimaryKey
+    val sourceId: String,
+    /** Epoch ms when the source first completed an initial scan, or `null` before then. */
+    val firstScanDoneAt: Long? = null,
+    /** Epoch ms of the most recent successful scan (used for the 6-hour foreground cooldown). */
+    val lastSuccessAt: Long? = null,
+    /** Epoch ms of the most recent scan attempt. */
+    val lastAttemptAt: Long? = null,
+    /** Sanitized diagnostic error from the last failed scan, or `null` when healthy. */
+    val lastError: String? = null,
+)
+
+/** Lightweight projection of active library files for list/index consumers without pulling every column. */
+data class ActiveFileSummary(
+    val sourceId: String,
+    val itemId: String,
+    val titleKey: String?,
+    val season: Int?,
+    val episode: Int?,
+    val height: Int?,
+    val firstSeenAt: Long,
+)
+
 data class LibraryFileStats(
     val total: Int,
     val matched: Int,
@@ -249,14 +278,38 @@ interface LibraryFileDao {
     )
     fun observeActiveByTitleKey(titleKey: String): Flow<List<LibraryFileEntity>>
 
-    @Query("SELECT * FROM library_files WHERE missingSince IS NULL ORDER BY firstSeenAt DESC")
-    fun observeAllActive(): Flow<List<LibraryFileEntity>>
+    /**
+     * Observes active file summaries (slim column projection, bounded by [limit]).
+     * UI consumers in P4+ should apply `.distinctUntilChanged()` since Room invalidates on
+     * any write to `library_files`.
+     */
+    @Query(
+        "SELECT sourceId, itemId, titleKey, season, episode, height, firstSeenAt " +
+            "FROM library_files WHERE missingSince IS NULL ORDER BY firstSeenAt DESC LIMIT :limit",
+    )
+    fun observeAllActive(limit: Int = DEFAULT_ACTIVE_LIMIT): Flow<List<ActiveFileSummary>>
 
+    /**
+     * Observes "Other videos" (`titleKey IS NULL`, bounded by [limit]).
+     * UI consumers in P4+ should apply `.distinctUntilChanged()`.
+     */
     @Query(
         "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
-            "ORDER BY firstSeenAt DESC",
+            "ORDER BY firstSeenAt DESC LIMIT :limit",
     )
-    fun observeOtherVideos(): Flow<List<LibraryFileEntity>>
+    fun observeOtherVideos(limit: Int = DEFAULT_ACTIVE_LIMIT): Flow<List<LibraryFileEntity>>
+
+    @Query("SELECT DISTINCT folderPath FROM library_files WHERE sourceId = :sourceId AND missingSince IS NULL")
+    suspend fun listDistinctActiveFolders(sourceId: String): List<String>
+
+    @Query(
+        "UPDATE library_files SET missingSince = :missingSince " +
+            "WHERE sourceId = :sourceId AND folderPath = :folderPath AND missingSince IS NULL",
+    )
+    suspend fun markFolderMissing(sourceId: String, folderPath: String, missingSince: Long): Int
+
+    @Query("SELECT COUNT(*) FROM library_files WHERE sourceId = :sourceId")
+    suspend fun countBySource(sourceId: String): Int
 
     @Query(
         "SELECT * FROM library_files WHERE matchState = :matchState AND missingSince IS NULL " +
@@ -306,6 +359,10 @@ interface LibraryFileDao {
 
     @Query("DELETE FROM library_files WHERE sourceId = :sourceId")
     suspend fun deleteBySource(sourceId: String): Int
+
+    companion object {
+        const val DEFAULT_ACTIVE_LIMIT = 5_000
+    }
 }
 
 @Dao
@@ -323,21 +380,34 @@ interface TitleDao {
     @Query("SELECT * FROM titles WHERE titleKey = :titleKey")
     fun observe(titleKey: String): Flow<TitleEntity?>
 
+    /**
+     * Observes active works (at least one non-missing file in `library_files`), bounded by [limit].
+     * Room re-triggers this query whenever `library_files` changes, so P4+ UI consumers MUST apply
+     * `.distinctUntilChanged()` to avoid redundant recompositions.
+     */
     @Query(
         "SELECT t.* FROM titles t " +
             "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
-            "ORDER BY t.lastAddedAt DESC",
+            "ORDER BY t.lastAddedAt DESC LIMIT :limit",
     )
-    fun observeAllActive(): Flow<List<TitleEntity>>
+    fun observeAllActive(limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
 
+    /**
+     * Observes active works of a given [kind] (`MOVIE` / `SERIES`), bounded by [limit].
+     * P4+ UI consumers MUST apply `.distinctUntilChanged()` on this Flow.
+     */
     @Query(
         "SELECT t.* FROM titles t " +
             "WHERE t.kind = :kind AND " +
             "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
-            "ORDER BY t.lastAddedAt DESC",
+            "ORDER BY t.lastAddedAt DESC LIMIT :limit",
     )
-    fun observeActiveByKind(kind: String): Flow<List<TitleEntity>>
+    fun observeActiveByKind(kind: String, limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
 
+    /**
+     * Observes recently added active works (`LIMIT :limit`).
+     * P4+/P6 UI consumers MUST apply `.distinctUntilChanged()` on this Flow.
+     */
     @Query(
         "SELECT t.* FROM titles t " +
             "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
@@ -345,6 +415,10 @@ interface TitleDao {
     )
     fun observeRecentActive(limit: Int): Flow<List<TitleEntity>>
 
+    /**
+     * Observes favorited active works ordered by `favoriteAt DESC` (`LIMIT :limit`).
+     * P4+/P6 UI consumers MUST apply `.distinctUntilChanged()` on this Flow.
+     */
     @Query(
         "SELECT t.* FROM titles t " +
             "INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
@@ -395,6 +469,16 @@ interface TitleDao {
     @Query("SELECT * FROM title_people WHERE titleKey = :titleKey ORDER BY ord ASC")
     suspend fun listPeople(titleKey: String): List<TitlePersonEntity>
 
+    /**
+     * Deletes unreferenced `titles` cache rows older than [cutoffMs].
+     *
+     * Approximate semantics: `titles` does not store a separate `orphanedSince` column, so
+     * staleness is approximated via `fetchedAt < cutoffMs AND lastAddedAt < cutoffMs` combined
+     * with `NOT EXISTS (SELECT 1 FROM library_files ...)`. A title whose files were just deleted
+     * may therefore be purged on the next cleanup pass if its metadata was fetched and last added
+     * more than 90 days ago (acceptable because `titles` is purely a rebuildable metadata cache,
+     * while `title_prefs` and `watch_progress` are never deleted here).
+     */
     @Query(
         "DELETE FROM titles WHERE fetchedAt < :cutoffMs AND lastAddedAt < :cutoffMs " +
             "AND NOT EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = titles.titleKey)",
@@ -411,8 +495,9 @@ interface TitleDao {
     suspend fun deleteOrphanPeople()
 
     /**
-     * Purges cached `titles` rows that have had no file references and are older than [cutoffMs],
-     * along with their seasons, episodes, and people rows. Never touches `title_prefs`.
+     * Purges cached `titles` rows that have no remaining file references and whose `fetchedAt`
+     * and `lastAddedAt` are older than [cutoffMs], along with their seasons, episodes, and people
+     * rows. Never touches `title_prefs`. See [deleteOrphanTitleRowsOlderThan] for approximation notes.
      */
     @Transaction
     suspend fun deleteOrphanTitlesOlderThan(cutoffMs: Long): Int {
@@ -423,6 +508,10 @@ interface TitleDao {
             deleteOrphanPeople()
         }
         return deleted
+    }
+
+    companion object {
+        const val DEFAULT_TITLE_LIMIT = 5_000
     }
 }
 
@@ -512,11 +601,30 @@ interface HomeRowDao {
     }
 }
 
+@Dao
+interface LibrarySourceDao {
+
+    @Query("SELECT * FROM library_sources WHERE sourceId = :sourceId")
+    suspend fun get(sourceId: String): LibrarySourceEntity?
+
+    @Query("SELECT * FROM library_sources WHERE sourceId = :sourceId")
+    fun observe(sourceId: String): Flow<LibrarySourceEntity?>
+
+    @Query("SELECT * FROM library_sources ORDER BY sourceId ASC")
+    fun observeAll(): Flow<List<LibrarySourceEntity>>
+
+    @Upsert
+    suspend fun upsert(source: LibrarySourceEntity)
+
+    @Query("DELETE FROM library_sources WHERE sourceId = :sourceId")
+    suspend fun delete(sourceId: String)
+}
+
 /**
- * WallDatabase migration from v3 to v4: adds the 7 merged-library and home-row tables
+ * WallDatabase migration from v3 to v4: adds the 8 merged-library, scan-state, and home-row tables
  * (`library_files`, `titles`, `title_seasons`, `title_episodes`, `title_people`,
- * `title_prefs`, `home_rows`) and their indices. Never alters existing `watch_progress`
- * or plugin tables.
+ * `title_prefs`, `home_rows`, `library_sources`) and their indices. Never alters existing
+ * `watch_progress` or plugin tables.
  */
 val WALL_DATABASE_MIGRATION_3_4: Migration = object : Migration(3, 4) {
     override fun migrate(db: SupportSQLiteDatabase) {
@@ -655,6 +763,19 @@ val WALL_DATABASE_MIGRATION_3_4: Migration = object : Migration(3, 4) {
                 `position` INTEGER NOT NULL,
                 `enabled` INTEGER NOT NULL,
                 PRIMARY KEY(`rowId`)
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `library_sources` (
+                `sourceId` TEXT NOT NULL,
+                `firstScanDoneAt` INTEGER,
+                `lastSuccessAt` INTEGER,
+                `lastAttemptAt` INTEGER,
+                `lastError` TEXT,
+                PRIMARY KEY(`sourceId`)
             )
             """.trimIndent(),
         )

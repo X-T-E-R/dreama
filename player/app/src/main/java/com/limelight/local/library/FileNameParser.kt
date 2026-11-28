@@ -24,10 +24,18 @@ data class ParsedName(
     val height: Int? = null,
     val hdr: String? = null,
     val codec: String? = null,
-    /** For [GuessKind.UNKNOWN]: true when [title] contains CJK or at least 2 Latin words. */
+    /** For [GuessKind.UNKNOWN]: true when [title] contains CJK/Kana/Hangul or at least 2 Latin words. */
     val looksLikeTitle: Boolean = false,
     /** True when the file or an ancestor folder matches skip rules (Extras, Sample, Trailer, hidden). */
     val skipped: Boolean = false,
+    /**
+     * Candidate episode number for CJK title + space/dot + 1-3 trailing digits (e.g. `甄嬛传 01.mp4`).
+     * The scanner promotes files sharing [episodeCandidateTitle] to [GuessKind.EPISODE] when
+     * at least 2 siblings share the same prefix in the same folder.
+     */
+    val episodeCandidate: Int? = null,
+    /** Prefix title paired with [episodeCandidate] (e.g. `"甄嬛传"`). */
+    val episodeCandidateTitle: String? = null,
 )
 
 /**
@@ -36,7 +44,7 @@ data class ParsedName(
  */
 object FileNameParser {
 
-    private const val MAX_INPUT_LEN = 2048
+    const val MAX_INPUT_LEN = 512
 
     private val VIDEO_EXTENSIONS = setOf(
         "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts",
@@ -77,19 +85,47 @@ object FileNameParser {
 
     private val RESOLUTION_NUMBERS = setOf(480, 576, 720, 1080, 2160)
 
-    private val GROUP_CJK_KEYWORDS = listOf("字幕组", "字幕", "组", "发布", "压制")
-    private val GROUP_LATIN_RE = Regex("""(?:subs?|raws?)""", RegexOption.IGNORE_CASE)
-
-    private val LANG_SUB_TOKENS = setOf(
-        "chs", "cht", "gb", "big5", "sc", "tc",
-        "简", "繁", "简体", "繁体", "简繁", "简中", "繁中", "简日", "繁日",
-        "中字", "中英", "双语", "内封", "内嵌", "外挂", "中英字幕", "中英双字",
-        "简繁中字", "简繁内封", "简繁外挂", "国语", "粤语", "国粤双语",
+    // Resource site domains & names stripped before dot->space normalization
+    private val SITE_DOMAIN_RE = Regex(
+        """(?i)(?:https?://)?(?:www\.[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,3}|[a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9-]{1,62}){0,3}\.(?:com|org|net|cc|cn|vip|xyz|info|biz)|(?:dygod|dy2018|dytt8|dytt|ygdy8|bd2020|mp4ba|btbtt|rarbg|yts|yify)\.[a-z]{2,6})(?![a-z0-9])""",
     )
+    private val SITE_NAME_RE = Regex(
+        """(?:阳光电影|电影天堂|飘花电影网|飘花电影|电影港|人人影视|人人美剧|片源网|高清电台|龙部落|迅雷电影|6v电影|66影视|最新电影|BT天堂|BT之家|BD影视|迅播影院)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // Hard group keywords (matched safely with word boundaries / CamelCase suffix)
+    private val GROUP_CJK_HARD_KEYWORDS = listOf("字幕组", "字幕社", "字幕", "发布", "压制")
+    private val GROUP_LATIN_WORD_RE = Regex("""\b(?:subs?|raws?)\b""", RegexOption.IGNORE_CASE)
+    private val GROUP_LATIN_CAMEL_SUFFIX_RE = Regex("""(?:Subs?|Raws?)\b""")
+    private val GROUP_CJK_SUFFIX_RE = Regex("""[组社]$""")
+
+    private val LANG_SUB_AND_NOISE_TOKENS = setOf(
+        "chs", "cht", "gb", "big5", "sc", "tc",
+        "mp4", "mkv", "avi", "mov", "webm", "flv", "ts",
+        "gb_mp4", "big5_mp4", "chs_mp4", "cht_mp4", "gb_mkv", "big5_mkv", "chs_mkv", "cht_mkv",
+        "baha", "bilibili", "b-global", "end", "fin", "final", "repack", "proper", "mp4ba",
+        "v2", "v3", "uncensored",
+        "简", "繁", "简体", "繁体", "简繁", "简中", "繁中", "简日", "繁日",
+        "中字", "中英", "双语", "内封", "内嵌", "外挂", "中英字幕", "中英双字", "国英双语", "中英双语",
+        "简繁中字", "简繁内封", "简繁外挂", "国语", "粤语", "国粤双语", "国语中英双字", "国语中字",
+        "国漫", "日漫", "美漫", "番剧", "新番", "动画", "动漫", "电影", "剧集", "电视剧", "纪录片", "综艺",
+        "完", "完结", "全集", "合集", "无修", "修正",
+    )
+
+    private val BRACKET_TOKEN_SPLIT_RE = Regex("""[\s&+/|,_-]+""")
 
     // Season & episode patterns (order follows spec Rule 3)
     private val SXX_EXX_RE = Regex(
         """(?<![A-Za-z0-9])S(\d{1,2})[.\s]?E(\d{1,4})(?:\s*[-~]\s*E?(\d{1,4})|E(\d{1,4}))?(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SEASON_EPISODE_WORD_RE = Regex(
+        """(?<![A-Za-z0-9])Season\s*(\d{1,2})[\s._-]+(?:Episode|Ep\.?)\s*(\d{1,4})(?:\s*[-~]\s*(?:Episode|Ep\.?)?\s*(\d{1,4}))?(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPISODE_WORD_RE = Regex(
+        """(?<![A-Za-z0-9])Episode\s*(\d{1,4})(?:\s*[-~]\s*(?:Episode\s*)?(\d{1,4}))?(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
     )
     private val NXNN_OR_DIM_RE = Regex(
@@ -109,6 +145,14 @@ object FileNameParser {
         """(?:^|\s)[-\u2013\u2014]\s*(\d{1,4})(?:v\d)?(?=$|\s)""",
         RegexOption.IGNORE_CASE,
     )
+    // CJK title followed directly by `-` or `_` + 1-3 digits (e.g. `繁花-01.mp4`, `繁花_05.mkv`)
+    private val CJK_SEP_EP_RE = Regex(
+        """([\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF])\s*[-_]\s*(\d{1,3})(?=$|[^0-9A-Za-z])""",
+    )
+    // CJK title + space/dot + 1-3 trailing digits -> episodeCandidate (e.g. `甄嬛传 01.mp4`, `甄嬛传.01.mp4`)
+    private val CJK_SPACE_EP_CANDIDATE_RE = Regex(
+        """^(.+[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF])\s+(\d{1,3})$""",
+    )
     private val SEASON_WORD_RE = Regex(
         """(?<![A-Za-z0-9])Season\s*(\d{1,2})(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
@@ -126,14 +170,22 @@ object FileNameParser {
         RegexOption.IGNORE_CASE,
     )
 
+    // Bracket episode variants: `[05]`, `[05v2]`, `[05END]`, `[05完]`, `[01-12]`
+    private val BRACKET_SINGLE_EP_RE = Regex("""^(\d{1,4})(?:v\d|END|FIN|完结|完)?$""", RegexOption.IGNORE_CASE)
+    private val BRACKET_RANGE_EP_RE = Regex("""^(\d{1,4})\s*[-~]\s*(\d{1,4})(?:v\d|END|FIN|完结|完|全)?$""", RegexOption.IGNORE_CASE)
+
     // Season folder whole-name patterns
     private val FOLDER_SEASON_EN_RE = Regex("""^(?:Season\s*|S)(\d{1,2})$""", RegexOption.IGNORE_CASE)
     private val FOLDER_SEASON_CN_RE = Regex("""^第\s*([0-9一二三四五六七八九十百零〇两]+)\s*[季部]$""")
     private val FOLDER_SPECIAL_RE = Regex("""^(?:Specials?|SPs?|OVA|OVAs|特别篇)$""", RegexOption.IGNORE_CASE)
 
-    // Part / multi-disc pattern (Rule 5 - recorded in `part`, does NOT trigger MOVIE classification alone)
-    private val PART_RE = Regex(
-        """(?<![A-Za-z0-9])(?:CD|Part|Pt|Disc|Disk)\s*(\d{1,2})(?![A-Za-z0-9])""",
+    // Multi-part patterns: compact (`CD1`, `Part1`, `pt2`, `Disc1`) anywhere; spaced `Part N` ONLY after year/release tag
+    private val PART_COMPACT_RE = Regex(
+        """(?<![A-Za-z0-9])(?:CD\s*|Pt\.?\s*|Disc\s*|Disk\s*|Part)(\d{1,2})(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PART_SPACED_RE = Regex(
+        """(?<![A-Za-z0-9])Part\s+(\d{1,2})(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -145,17 +197,17 @@ object FileNameParser {
 
     // Resolution / source / codec / HDR / audio / Chinese release tag patterns (Rule 5)
     private val RES_TAG_RE = Regex(
-        """(?<![A-Za-z0-9])(2160p|1080p|1080i|720p|576p|480p|4K|UHD)(?![A-Za-z0-9])""",
+        """(?<![A-Za-z0-9])((?:HD|BD)?2160p|(?:HD|BD)?1080p|(?:HD|BD)?1080i|(?:HD|BD)?720p|576p|480p|(?:HD|BD)?4K|UHD)(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
     )
     private val DIM_RES_RE = Regex(
         """(?<![A-Za-z0-9])(\d{3,4})[xX](\d{3,4})(?![A-Za-z0-9])""",
     )
     private val SOURCE_TAG_RE = Regex(
-        """(?<![A-Za-z0-9])(Blu-?Ray|BDRip|BDRemux|REMUX|WEB-?DL|WEBRip|HDTV|DVDRip|HDRip)(?![A-Za-z0-9])""",
+        """(?<![A-Za-z0-9])(Blu-?Ray|BDRip|BDRemux|REMUX|WEB-?DL|WEBRip|HDTV|DVDRip|HDRip|HDTC|DVDScr|Mp4Ba)(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
     )
-    private val BARE_WEB_TAG_RE = Regex("""(?<![A-Za-z0-9])WEB(?![A-Za-z0-9])""")
+    private val UPPER_SOURCE_TAG_RE = Regex("""(?<![A-Za-z0-9])(WEB|HD|BD|TC)(?![A-Za-z0-9])""")
     private val CODEC_TAG_RE = Regex(
         """(?<![A-Za-z0-9])(x265|x264|H\.?265|H\.?264|HEVC|AVC|AV1|10bit|8bit)(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
@@ -170,13 +222,13 @@ object FileNameParser {
         RegexOption.IGNORE_CASE,
     )
     private val CN_RELEASE_TAG_RE = Regex(
-        """(?:国粤双语|国语|粤语|中英字幕|中英双字|中字|双语|高清|蓝光)""",
+        """(?:国粤双语|国英双语|中英双语|国语中英双字|国语中字|中英字幕|中英双字|国语|粤语|中字|双语|高清|蓝光)""",
     )
 
     private val YEAR_4_RE = Regex("""(?<![0-9])((?:19|20)\d{2})(?![0-9pPiIkK])""")
     private val PURE_DIGITS_1_4_RE = Regex("""^(\d{1,4})$""")
     private val PRESERVE_PAREN_PART_RE = Regex("""^(?:上|下|中|前篇|后篇|前編|後編)$""")
-    private val TRAILING_GROUP_RE = Regex("""\s*-[A-Za-z0-9]+$""")
+    private val BOOK_TITLE_MARKS_RE = Regex("""[《》]""")
     private val LATIN_WORD_RE = Regex("""[A-Za-z]+""")
     private val MULTI_SPACE_RE = Regex("""\s+""")
 
@@ -195,6 +247,7 @@ object FileNameParser {
         var edition: String? = null,
         var part: Int? = null,
         var hasReleaseTag: Boolean = false,
+        var hasExplicitResolution: Boolean = false,
         var firstReleaseTagIdx: Int = Int.MAX_VALUE,
     )
 
@@ -247,8 +300,40 @@ object FileNameParser {
         }
         val trimmed = TitleNormalizer.toHalfWidth(fileName.take(MAX_INPUT_LEN)).trim()
         if (trimmed.isEmpty()) return false
-        return SKIP_FILENAME_TRAILER_OR_SAMPLE.containsMatchIn(trimmed) ||
+        val hasTrailerOrSample = trimmed.indexOf('-') >= 0 &&
+            (trimmed.contains('t', ignoreCase = true) || trimmed.contains('s', ignoreCase = true)) &&
+            SKIP_FILENAME_TRAILER_OR_SAMPLE.containsMatchIn(trimmed)
+        if (hasTrailerOrSample) return true
+        return trimmed.indexOf('.') >= 0 &&
+            trimmed.contains('s', ignoreCase = true) &&
             SKIP_FILENAME_SAMPLE_DOT.containsMatchIn(trimmed)
+    }
+
+    private data class CharSummary(
+        val hasLetter: Boolean,
+        val hasDigit: Boolean,
+        val hasCjk: Boolean,
+        val hasKanaOrHangul: Boolean,
+        val hasDot: Boolean,
+    )
+
+    private fun summarizeChars(s: String): CharSummary {
+        var letter = false
+        var digit = false
+        var cjk = false
+        var kh = false
+        var dot = false
+        for (i in s.indices) {
+            val c = s[i]
+            when {
+                c in 'A'..'Z' || c in 'a'..'z' -> letter = true
+                c in '0'..'9' -> digit = true
+                c == '.' -> dot = true
+                TitleNormalizer.isCjkIdeograph(c) -> cjk = true
+                TitleNormalizer.isKanaOrHangul(c) -> kh = true
+            }
+        }
+        return CharSummary(letter, digit, cjk, kh, dot)
     }
 
     fun parse(
@@ -268,9 +353,19 @@ object FileNameParser {
 
         val folderSegments = splitFolderSegments(safeFolder)
         val rawStem = stripVideoExtension(TitleNormalizer.toHalfWidth(safeFile).trim())
+        val stemChars = summarizeChars(rawStem)
+
+        // Fast-path: pure punctuation / whitespace / emoji filenames cannot match any title, year, or episode
+        if (!stemChars.hasLetter && !stemChars.hasDigit && !stemChars.hasCjk && !stemChars.hasKanaOrHangul) {
+            return ParsedName(
+                title = "",
+                kind = if (isCameraOrScreenRecordFolder(folderSegments, sourceKind)) GuessKind.OTHER else GuessKind.UNKNOWN,
+                looksLikeTitle = false,
+            )
+        }
 
         // Rule 9 (early check): Camera / screen recording folders (LOCAL) and filenames -> OTHER
-        if (isCameraOrScreenRecordFolder(folderSegments, sourceKind) || isCameraOrScreenRecordName(rawStem)) {
+        if (isCameraOrScreenRecordFolder(folderSegments, sourceKind) || isCameraOrScreenRecordName(rawStem, stemChars)) {
             return ParsedName(
                 title = rawStem.trim(),
                 kind = GuessKind.OTHER,
@@ -278,16 +373,35 @@ object FileNameParser {
             )
         }
 
+        // Strip resource-site domains & known download site names before dot->space normalization
+        val siteCleanedStem = stripSiteNoise(rawStem, stemChars)
+
+        // Check CJK + `-`/`_` + 1-3 digits BEFORE `_` becomes space (e.g. `繁花-01.mp4`, `繁花_05.mkv`)
+        val cjkSepPreMatch = if (stemChars.hasCjk && stemChars.hasDigit) detectCjkSepEpisode(siteCleanedStem) else null
+
         // Rule 1: Normalize dots/underscores and whitespace while preserving bracket structure
-        val normalized = normalizeDelimiters(rawStem)
+        val normalized = normalizeDelimiters(siteCleanedStem)
 
         // Rule 2: Extract and classify bracket segments
         val brackets = extractBrackets(normalized)
         val outsideRaw = removeBracketsPreservingSpaces(normalized, brackets)
-        val tech = TechInfo()
+
+        // Only scan for explicit resolution elsewhere when a bracket actually contains a bare resolution number
+        // like `[1080]` (so `[Subs][One Piece][1080][1080P]` treats `[1080]` as episode 1080).
+        val needsExplicitResCheck = brackets.any { seg ->
+            seg.inner.trim().toIntOrNull() in RESOLUTION_NUMBERS
+        }
+        val hasExplicitResAnywhere = needsExplicitResCheck && (
+            RES_TAG_RE.containsMatchIn(normalized) ||
+                DIM_RES_RE.findAll(normalized).any { m ->
+                    (m.groupValues[1].toIntOrNull() ?: 0) >= 320 && (m.groupValues[2].toIntOrNull() ?: 0) >= 480
+                }
+            )
+
+        val tech = TechInfo(hasExplicitResolution = hasExplicitResAnywhere)
         val ep = EpInfo()
         var bracketYear: Int? = null
-        val candidateBracketTitles = ArrayList<BracketSegment>()
+        val textBrackets = ArrayList<BracketSegment>()
         val preservedParenIndices = HashSet<Int>()
 
         for ((idx, seg) in brackets.withIndex()) {
@@ -309,11 +423,30 @@ object FileNameParser {
                 continue
             }
 
-            // Pure 1-4 digit episode in brackets: [05]
-            val pureEpMatch = PURE_DIGITS_1_4_RE.matchEntire(innerClean)
-            if (pureEpMatch != null) {
-                val n = pureEpMatch.groupValues[1].toIntOrNull()
-                if (n != null && n !in 1900..2099 && n !in RESOLUTION_NUMBERS) {
+            // Bracket episode range: `[01-12]`, `[01-02完]`
+            val rangeEp = BRACKET_RANGE_EP_RE.matchEntire(innerClean)
+            if (rangeEp != null) {
+                val startEp = rangeEp.groupValues[1].toIntOrNull()
+                val endEp = rangeEp.groupValues[2].toIntOrNull()
+                if (startEp != null && endEp != null && endEp > startEp &&
+                    startEp !in 1900..2099 && endEp !in 1900..2099
+                ) {
+                    if (ep.episode == null) {
+                        ep.episode = startEp
+                        ep.episodeEnd = endEp
+                    }
+                    continue
+                }
+            }
+
+            // Bracket single episode: `[05]`, `[05v2]`, `[05END]`, `[05完]`, or `[1080]` when `[1080P]` is present
+            val singleEp = BRACKET_SINGLE_EP_RE.matchEntire(innerClean)
+            if (singleEp != null) {
+                val n = singleEp.groupValues[1].toIntOrNull()
+                val hasSuffix = innerClean.length > singleEp.groupValues[1].length
+                val allowedNumber = n != null && n !in 1900..2099 &&
+                    (n !in RESOLUTION_NUMBERS || hasSuffix || hasExplicitResAnywhere)
+                if (allowedNumber) {
                     if (ep.episode == null) {
                         ep.episode = n
                     }
@@ -326,15 +459,9 @@ object FileNameParser {
                 continue
             }
 
-            // Explicit group / fansub keywords
-            if (isExplicitGroupTag(innerClean)) {
-                continue
-            }
-
-            // Release tags / language / subtitle tags inside brackets
+            // Release tags / language / container / category noise inside brackets
             val hadTag = extractTechFromText(innerClean, tech, trackCutoff = false)
             if (isOnlyTechOrLangOrYear(innerClean, maxYear)) {
-                // Also extract year if combined like (2023 1080p)
                 YEAR_4_RE.find(innerClean)?.groupValues?.get(1)?.toIntOrNull()?.let { y ->
                     if (y in 1900..maxYear && bracketYear == null) {
                         bracketYear = y
@@ -346,9 +473,9 @@ object FileNameParser {
                 continue
             }
 
-            // Leading bracket with more brackets after it -> likely fansub/release group,
-            // UNLESS outside is empty and this ends up being the only remaining text bracket.
-            candidateBracketTitles += seg
+            // Collect remaining text brackets; group-keyword filtering runs in Pass 2 so the
+            // sole remaining candidate is NEVER dropped.
+            textBrackets += seg
         }
 
         // Rebuild outside text, restoring preserved parens like (上)
@@ -359,17 +486,28 @@ object FileNameParser {
         }
 
         // Rule 3: Extract season & episode from outside text
-        val outsideAfterEp = extractEpisodeAndSeason(outsideText, ep)
+        val outsideAfterEp = extractEpisodeAndSeason(outsideText, ep, cjkSepPreMatch)
 
-        // Rule 5: Extract release tags & part from outside text (and locate first release tag cutoff)
+        // Rule 5: Extract release tags & compact parts from outside text (and locate first release tag cutoff)
         extractTechFromText(outsideText, tech, trackCutoff = true)
-        extractPartFromText(outsideText, tech)
+        extractCompactPartFromText(outsideText, tech)
 
-        // Check if outsideText (after removing tech tags and part) is just a bare 1-4 digit episode number (e.g. `05.mkv`, `01.mkv`)
+        // Inspect parent folders early so pure-digit filename rule knows whether parent1 is `片名 (年份)`
+        val parent1 = folderSegments.lastOrNull()
+        val parent2 = if (folderSegments.size >= 2) folderSegments[folderSegments.size - 2] else null
+        val parent1Season = parent1?.let { parseSeasonFolder(it) }
+        val parent1Parsed = parent1?.let { parseFolderName(it, maxYear) }
+        val parent1HasTitleAndYear = parent1Season == null &&
+            parent1Parsed != null &&
+            parent1Parsed.first.isNotBlank() &&
+            parent1Parsed.third != null
+
+        // Check if outsideText (after removing tech tags and compact part) is just a bare 1-4 digit episode number
+        // Rule 3c: when parent1 is `片名 (年份)` (not a season folder), bare digits are NOT episodes (e.g. `电影/雾港 (2025)/1.mkv`).
         val outsideNoPartOrTech = stripPartAndTrailingTags(outsideAfterEp, tech)
         val bareDigitsMatch = PURE_DIGITS_1_4_RE.matchEntire(outsideNoPartOrTech.trim())
         var usedBareDigitsAsEpisode = false
-        if (ep.episode == null && bareDigitsMatch != null && brackets.isEmpty()) {
+        if (ep.episode == null && bareDigitsMatch != null && brackets.isEmpty() && !parent1HasTitleAndYear) {
             val n = bareDigitsMatch.groupValues[1].toIntOrNull()
             if (n != null && n !in 1900..2099 && n !in RESOLUTION_NUMBERS) {
                 ep.episode = n
@@ -393,8 +531,6 @@ object FileNameParser {
                 val chosen = yearMatches.last()
                 val prefixBeforeChosen = beforeRelease.substring(0, chosen.first.range.first)
                     .trim { it.isWhitespace() || it == '-' || it == '/' || it == '.' }
-                // If there is only one year and nothing precedes it (e.g. `1917.1080p.mkv` or `2001.A.Space.Odyssey.1080p.mkv`),
-                // it belongs to the title rather than being a release year.
                 if (yearMatches.size >= 2 || prefixBeforeChosen.isNotEmpty()) {
                     resolvedYear = chosen.second
                     yearCutIdx = chosen.first.range.first
@@ -402,7 +538,18 @@ object FileNameParser {
             }
         }
 
-        // Build cleaned title from outside text
+        // Spaced `Part N` only counts as multi-part AFTER year or release tag (keeps `Harry Potter ... Part 2 2011` intact!)
+        if (tech.part == null) {
+            val afterCutoffIdx = minOf(yearCutIdx, tech.firstReleaseTagIdx)
+            if (afterCutoffIdx < outsideText.length) {
+                PART_SPACED_RE.find(outsideText, startIndex = afterCutoffIdx)?.let { m ->
+                    val p = m.groupValues[1].toIntOrNull()
+                    if (p != null && p > 0) tech.part = p
+                }
+            }
+        }
+
+        // Build cleaned title from outside text (NEVER strip `-word` from the title segment!)
         val cutIdx = minOf(
             outsideText.length,
             ep.firstMarkerIdx,
@@ -412,38 +559,21 @@ object FileNameParser {
         var rawTitle = if (usedBareDigitsAsEpisode) {
             ""
         } else {
-            val head = outsideText.substring(0, cutIdx)
-            cleanTitleSegment(head, hasYearOrRelease = (resolvedYear != null || tech.hasReleaseTag))
+            cleanTitleSegment(outsideText.substring(0, cutIdx), stripCompactPart = tech.part != null)
         }
 
-        // Rule 2 fallback: If outside has no title, pick first remaining bracket with CJK/letters
-        // (dropping index-0 leading bracket when there are multiple candidates, since Rule 2 treats
-        // leading bracket followed by other brackets as a release/fansub group).
-        if (rawTitle.isBlank() && candidateBracketTitles.isNotEmpty()) {
-            val filtered = candidateBracketTitles.filter { hasCjkOrLatin(it.inner) }
-            val chosenBracket = if (
-                filtered.size >= 2 &&
-                brackets.size >= 2 &&
-                filtered.first().startIdx == 0
-            ) {
-                filtered[1]
-            } else {
-                filtered.firstOrNull()
-            }
-            if (chosenBracket != null) {
-                rawTitle = cleanTitleSegment(chosenBracket.inner, hasYearOrRelease = tech.hasReleaseTag)
-            }
-        }
-
-        // Rule 6: Bilingual split
+        // Rule 6: Bilingual split (also populated from multi-bracket candidates when outside has no title)
         var (title, altTitle) = splitBilingualTitle(rawTitle)
 
-        // Rule 7: Parent folder completion (look at most 2 parent folders)
-        val parent1 = folderSegments.lastOrNull()
-        val parent2 = if (folderSegments.size >= 2) folderSegments[folderSegments.size - 2] else null
+        // Rule 2 Pass 2: If outside has no title, pick from remaining text brackets
+        if (title.isBlank() && textBrackets.isNotEmpty()) {
+            val picked = pickTitleFromBrackets(textBrackets, brackets.size)
+            title = picked.first
+            altTitle = picked.second
+        }
 
+        // Rule 7: Parent folder completion (look at most 2 parent folders)
         if (ep.episode != null) {
-            val parent1Season = parent1?.let { parseSeasonFolder(it) }
             if (title.isBlank()) {
                 if (parent1Season != null) {
                     if (!ep.seasonExplicit) {
@@ -455,38 +585,35 @@ object FileNameParser {
                         altTitle = fAlt
                         if (resolvedYear == null && fYear != null) resolvedYear = fYear
                     }
-                } else if (parent1 != null) {
-                    val (fTitle, fAlt, fYear) = parseFolderName(parent1, maxYear)
-                    title = fTitle
-                    altTitle = fAlt
-                    if (resolvedYear == null && fYear != null) resolvedYear = fYear
+                } else if (parent1Parsed != null) {
+                    title = parent1Parsed.first
+                    altTitle = parent1Parsed.second
+                    if (resolvedYear == null && parent1Parsed.third != null) resolvedYear = parent1Parsed.third
                 }
             } else if (!ep.seasonExplicit && parent1Season != null) {
                 ep.season = parent1Season
             }
-            // Default season to 1 when episode exists without explicit season
             if (ep.season == null) {
                 ep.season = 1
             }
         } else {
-            // Non-episode Rule 7b: generic movie filename -> take title & year from immediate parent folder
             val stemLower = rawStem.trim().lowercase(Locale.ROOT)
             val titleLower = title.trim().lowercase(Locale.ROOT)
             val isGenericName = stemLower in GENERIC_MOVIE_NAMES ||
                 titleLower in GENERIC_MOVIE_NAMES ||
                 HEX_16_PLUS_RE.matches(stemLower)
-            if (isGenericName && parent1 != null) {
-                val (fTitle, fAlt, fYear) = parseFolderName(parent1, maxYear)
-                if (fTitle.isNotBlank()) {
-                    title = fTitle
-                    altTitle = fAlt
+            val isPartOnlyInMovieFolder = title.isBlank() && tech.part != null && parent1HasTitleAndYear
+
+            if ((isGenericName || isPartOnlyInMovieFolder) && parent1Parsed != null) {
+                if (parent1Parsed.first.isNotBlank()) {
+                    title = parent1Parsed.first
+                    altTitle = parent1Parsed.second
                 }
-                if (resolvedYear == null && fYear != null) {
-                    resolvedYear = fYear
+                if (resolvedYear == null && parent1Parsed.third != null) {
+                    resolvedYear = parent1Parsed.third
                 }
-            } else if (title.isNotBlank() && resolvedYear == null && parent1 != null) {
-                // Non-episode Rule 7c: filename has title but no year; parent folder is same title + year
-                val (fTitle, fAlt, fYear) = parseFolderName(parent1, maxYear)
+            } else if (title.isNotBlank() && resolvedYear == null && parent1Parsed != null) {
+                val (fTitle, fAlt, fYear) = parent1Parsed
                 if (fYear != null && sameNormalizedTitle(title, altTitle, fTitle, fAlt)) {
                     resolvedYear = fYear
                 }
@@ -502,6 +629,20 @@ object FileNameParser {
         val finalSeason = if (finalKind == GuessKind.EPISODE) (ep.season ?: 1) else null
         val finalEpisode = if (finalKind == GuessKind.EPISODE) ep.episode else null
         val finalEpisodeEnd = if (finalKind == GuessKind.EPISODE) ep.episodeEnd else null
+
+        // Rule 3b: CJK title + space/dot + 1-3 trailing digits -> episodeCandidate (for P2 sibling promotion)
+        var epCandidate: Int? = null
+        var epCandidateTitle: String? = null
+        if (finalKind != GuessKind.EPISODE && title.isNotBlank()) {
+            CJK_SPACE_EP_CANDIDATE_RE.matchEntire(title)?.let { m ->
+                val prefix = m.groupValues[1].trim()
+                val num = m.groupValues[2].toIntOrNull()
+                if (prefix.isNotEmpty() && num != null && num !in RESOLUTION_NUMBERS) {
+                    epCandidate = num
+                    epCandidateTitle = prefix
+                }
+            }
+        }
 
         val looksLike = isTitleLike(title) || (altTitle != null && isTitleLike(altTitle))
 
@@ -520,22 +661,23 @@ object FileNameParser {
             codec = tech.codec,
             looksLikeTitle = looksLike,
             skipped = false,
+            episodeCandidate = epCandidate,
+            episodeCandidateTitle = epCandidateTitle,
         )
     }
 
     /**
-     * Parses Arabic digits or Chinese numerals (一到九十九, 两, 零/〇, 百).
-     * Returns null if input cannot be parsed as a valid non-negative integer.
+     * Parses Arabic digits or Chinese numerals (一到九十九, 两, 零/〇, 百), capped at `0..9999`.
+     * Pure digits > 9999 (e.g. `第20230512期` date issues) return `null`.
      */
     fun parseChineseOrArabicInt(raw: String): Int? {
         val s = TitleNormalizer.toHalfWidth(raw).trim()
         if (s.isEmpty()) return null
         if (s.all { it in '0'..'9' }) {
-            return s.toIntOrNull()
+            return s.toIntOrNull()?.takeIf { it in 0..9999 }
         }
         val hasUnit = s.any { it == '十' || it == '百' }
         if (!hasUnit) {
-            // Pure positional Chinese digits like "零五" or "一二"
             var value = 0
             for (c in s) {
                 val d = cnDigit(c) ?: return null
@@ -587,6 +729,98 @@ object FileNameParser {
         else -> null
     }
 
+    private fun stripSiteNoise(stem: String, chars: CharSummary = summarizeChars(stem)): String {
+        var s = stem
+        if (chars.hasDot && chars.hasLetter) {
+            s = SITE_DOMAIN_RE.replace(s, " ")
+        }
+        if (chars.hasCjk) {
+            s = SITE_NAME_RE.replace(s, " ")
+        }
+        return s
+    }
+
+    /**
+     * Detects `繁花-01` / `繁花_05` BEFORE `_` is converted to space, returning `(prefixBeforeSep, epNum)`.
+     */
+    private fun detectCjkSepEpisode(stem: String): Pair<String, Int>? {
+        val m = CJK_SEP_EP_RE.find(stem) ?: return null
+        val n = m.groupValues[2].toIntOrNull() ?: return null
+        if (n in RESOLUTION_NUMBERS) return null
+        // Extract prefix up to and including the CJK character right before `-`/`_`
+        val cjkEnd = m.range.first + 1
+        val prefix = stem.substring(0, cjkEnd)
+        return prefix to n
+    }
+
+    private fun pickTitleFromBrackets(
+        textBrackets: List<BracketSegment>,
+        totalBrackets: Int,
+    ): Pair<String, String?> {
+        val usable = textBrackets.filter { hasTitleChar(it.inner) }
+        if (usable.isEmpty()) return "" to null
+        if (usable.size == 1) {
+            // Sole remaining candidate is NEVER dropped by group keywords
+            return splitBilingualTitle(cleanTitleSegment(usable[0].inner))
+        }
+
+        // Step A: Drop hard group tags while keeping at least 1 candidate
+        var candidates = usable.filterNot { isHardGroupTag(it.inner) }
+        if (candidates.isEmpty()) candidates = usable
+
+        // Step B: Drop trailing `组`/`社` soft group tags only when another candidate remains
+        if (candidates.size > 1) {
+            val withoutSoftCjk = candidates.filterNot { GROUP_CJK_SUFFIX_RE.containsMatchIn(it.inner.trim()) }
+            if (withoutSoftCjk.isNotEmpty()) candidates = withoutSoftCjk
+        }
+
+        // Step C: Drop position-0 leading bracket ONLY if it looks like a release/fansub group
+        // (pure Latin or contains `-`/`&`/`_`) AND another candidate remains.
+        if (candidates.size > 1 && totalBrackets >= 2 && candidates.first().startIdx == 0 && looksLikeGroupBracket(candidates.first().inner)) {
+            candidates = candidates.drop(1)
+        }
+
+        if (candidates.size == 1) {
+            return splitBilingualTitle(cleanTitleSegment(candidates[0].inner))
+        }
+
+        // Step D: Prefer candidate containing CJK/Kana/Hangul as `title`, and a remaining Latin candidate as `altTitle`
+        val cjkCand = candidates.firstOrNull { TitleNormalizer.containsCjkKanaOrHangul(it.inner) }
+        if (cjkCand != null) {
+            val primaryCleaned = cleanTitleSegment(cjkCand.inner)
+            val (t, altFromSame) = splitBilingualTitle(primaryCleaned)
+            val latinCand = if (altFromSame == null) {
+                candidates.firstOrNull {
+                    it !== cjkCand &&
+                        !TitleNormalizer.containsCjkKanaOrHangul(it.inner) &&
+                        countLatinLetters(it.inner) >= 2
+                }?.let { cleanTitleSegment(it.inner) }?.takeIf { it.isNotBlank() }
+            } else {
+                altFromSame
+            }
+            return t to latinCand
+        }
+
+        return splitBilingualTitle(cleanTitleSegment(candidates.first().inner))
+    }
+
+    private fun isHardGroupTag(inner: String): Boolean {
+        if (inner.contains('@')) return true
+        for (kw in GROUP_CJK_HARD_KEYWORDS) {
+            if (inner.contains(kw)) return true
+        }
+        if (GROUP_LATIN_WORD_RE.containsMatchIn(inner)) return true
+        if (GROUP_LATIN_CAMEL_SUFFIX_RE.containsMatchIn(inner)) return true
+        return false
+    }
+
+    private fun looksLikeGroupBracket(inner: String): Boolean {
+        val t = inner.trim()
+        if (t.isEmpty()) return false
+        if (t.contains('-') || t.contains('&') || t.contains('_') || t.contains('@')) return true
+        return !TitleNormalizer.containsCjkKanaOrHangul(t)
+    }
+
     private fun splitFolderSegments(folderPath: String): List<String> =
         folderPath.replace('\\', '/')
             .split('/')
@@ -611,13 +845,19 @@ object FileNameParser {
         return false
     }
 
-    private fun isCameraOrScreenRecordName(stem: String): Boolean {
+    private fun isCameraOrScreenRecordName(stem: String, chars: CharSummary = summarizeChars(stem)): Boolean {
         val t = stem.trim()
         if (t.isEmpty()) return false
-        if (CAMERA_PREFIX_RE.containsMatchIn(t)) return true
-        if (SCREENRECORD_RE.containsMatchIn(t)) return true
-        if (LEADING_DATE_SEP_RE.containsMatchIn(t)) return true
-        if (LEADING_DATE_COMPACT_RE.containsMatchIn(t)) return true
+        if (chars.hasLetter) {
+            if (CAMERA_PREFIX_RE.containsMatchIn(t)) return true
+            if (SCREENRECORD_RE.containsMatchIn(t)) return true
+        } else if (chars.hasCjk && t.contains("录屏")) {
+            return true
+        }
+        if (chars.hasDigit) {
+            if (LEADING_DATE_SEP_RE.containsMatchIn(t)) return true
+            if (LEADING_DATE_COMPACT_RE.containsMatchIn(t)) return true
+        }
         return false
     }
 
@@ -713,23 +953,14 @@ object FileNameParser {
         return MULTI_SPACE_RE.replace(sb.toString(), " ").trim()
     }
 
-    private fun isExplicitGroupTag(inner: String): Boolean {
-        if (inner.contains('@')) return true
-        for (kw in GROUP_CJK_KEYWORDS) {
-            if (inner.contains(kw)) return true
-        }
-        if (GROUP_LATIN_RE.containsMatchIn(inner)) return true
-        return false
-    }
-
     private fun isOnlyTechOrLangOrYear(inner: String, maxYear: Int): Boolean {
         val cleaned = stripTechAndLang(inner)
         if (cleaned.isEmpty()) return true
-        val leftoverTokens = cleaned.split(Regex("""[\s&+/|,_-]+""")).filter { it.isNotEmpty() }
+        val leftoverTokens = cleaned.split(BRACKET_TOKEN_SPLIT_RE).filter { it.isNotEmpty() }
         return leftoverTokens.all { tok ->
             val y = tok.toIntOrNull()
             (y != null && tok.length == 4 && y in 1900..maxYear) ||
-                tok.lowercase(Locale.ROOT) in LANG_SUB_TOKENS
+                tok.lowercase(Locale.ROOT) in LANG_SUB_AND_NOISE_TOKENS
         }
     }
 
@@ -742,15 +973,15 @@ object FileNameParser {
             if (w >= 320 && h >= 480) " " else m.value
         }
         s = SOURCE_TAG_RE.replace(s, " ")
-        s = BARE_WEB_TAG_RE.replace(s, " ")
+        s = UPPER_SOURCE_TAG_RE.replace(s, " ")
         s = CODEC_TAG_RE.replace(s, " ")
         s = HDR_TAG_RE.replace(s, " ")
         s = AUDIO_TAG_RE.replace(s, " ")
         s = EDITION_RE.replace(s, " ")
-        s = PART_RE.replace(s, " ")
+        s = PART_COMPACT_RE.replace(s, " ")
         s = CN_RELEASE_TAG_RE.replace(s, " ")
-        val tokens = s.split(Regex("""[\s&+/|,_-]+""")).filter { it.isNotEmpty() }
-        return tokens.filter { it.lowercase(Locale.ROOT) !in LANG_SUB_TOKENS }.joinToString(" ")
+        val tokens = s.split(BRACKET_TOKEN_SPLIT_RE).filter { it.isNotEmpty() }
+        return tokens.filter { it.lowercase(Locale.ROOT) !in LANG_SUB_AND_NOISE_TOKENS }.joinToString(" ")
     }
 
     private fun extractEpisodeFromBracket(inner: String, ep: EpInfo): Boolean {
@@ -763,6 +994,19 @@ object FileNameParser {
                     ep.seasonExplicit = true
                     ep.episode = e
                     ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[3], m.groupValues[4])
+                }
+                return true
+            }
+        }
+        SEASON_EPISODE_WORD_RE.find(inner)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull()
+            val e = m.groupValues[2].toIntOrNull()
+            if (s != null && e != null) {
+                if (ep.episode == null) {
+                    ep.season = s
+                    ep.seasonExplicit = true
+                    ep.episode = e
+                    ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[3], "")
                 }
                 return true
             }
@@ -785,6 +1029,16 @@ object FileNameParser {
                             ep.seasonExplicit = true
                         }
                     }
+                }
+                return true
+            }
+        }
+        EPISODE_WORD_RE.find(inner)?.let { m ->
+            val e = m.groupValues[1].toIntOrNull()
+            if (e != null) {
+                if (ep.episode == null) {
+                    ep.episode = e
+                    ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[2], "")
                 }
                 return true
             }
@@ -838,59 +1092,93 @@ object FileNameParser {
         return false
     }
 
-    private fun extractEpisodeAndSeason(text: String, ep: EpInfo): String {
+    private fun extractEpisodeAndSeason(
+        text: String,
+        ep: EpInfo,
+        cjkSepPreMatch: Pair<String, Int>?,
+    ): String {
         if (text.isEmpty()) return text
+        val chars = summarizeChars(text)
+        if (!chars.hasDigit && !chars.hasCjk) return text
 
-        // 1. S01E02 / S01E01-E02 / S01E01E02
-        SXX_EXX_RE.find(text)?.let { m ->
-            val s = m.groupValues[1].toIntOrNull()
-            val e = m.groupValues[2].toIntOrNull()
-            if (s != null && e != null) {
-                ep.season = s
-                ep.seasonExplicit = true
-                ep.episode = e
-                ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[3], m.groupValues[4])
-                ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
-                return text
+        if (chars.hasLetter && chars.hasDigit) {
+            // 1. S01E02 / S01E01-E02 / S01E01E02
+            SXX_EXX_RE.find(text)?.let { m ->
+                val s = m.groupValues[1].toIntOrNull()
+                val e = m.groupValues[2].toIntOrNull()
+                if (s != null && e != null) {
+                    ep.season = s
+                    ep.seasonExplicit = true
+                    ep.episode = e
+                    ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[3], m.groupValues[4])
+                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
+                    return text
+                }
             }
-        }
 
-        // 2. 1x05 (excluding WxH resolutions like 1920x1080 where W>=320 && H>=480)
-        for (m in NXNN_OR_DIM_RE.findAll(text)) {
-            val firstStr = m.groupValues[1]
-            val secondStr = m.groupValues[2]
-            val first = firstStr.toIntOrNull() ?: continue
-            val second = secondStr.toIntOrNull() ?: continue
-            if (first >= 320 && second >= 480) {
-                continue // Resolution, handled by extractTechFromText
+            // 1b. `Season 1 Episode 05`
+            SEASON_EPISODE_WORD_RE.find(text)?.let { m ->
+                val s = m.groupValues[1].toIntOrNull()
+                val e = m.groupValues[2].toIntOrNull()
+                if (s != null && e != null) {
+                    ep.season = s
+                    ep.seasonExplicit = true
+                    ep.episode = e
+                    ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[3], "")
+                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
+                    return text
+                }
             }
-            if (firstStr.length <= 2 && secondStr.length in 2..3) {
-                ep.season = first
-                ep.seasonExplicit = true
-                ep.episode = second
-                ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
-                return text
+
+            // 2. 1x05 (excluding WxH resolutions like 1920x1080 where W>=320 && H>=480)
+            for (m in NXNN_OR_DIM_RE.findAll(text)) {
+                val firstStr = m.groupValues[1]
+                val secondStr = m.groupValues[2]
+                val first = firstStr.toIntOrNull() ?: continue
+                val second = secondStr.toIntOrNull() ?: continue
+                if (first >= 320 && second >= 480) {
+                    continue
+                }
+                if (firstStr.length <= 2 && secondStr.length in 2..3) {
+                    ep.season = first
+                    ep.seasonExplicit = true
+                    ep.episode = second
+                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
+                    return text
+                }
             }
         }
 
         // 3. 第X集/话/話/回/期 and optional 第X季/部
-        CN_EPISODE_RE.find(text)?.let { m ->
-            val e = parseChineseOrArabicInt(m.groupValues[1])
-            if (e != null) {
-                if (ep.episode == null) {
-                    ep.episode = e
-                    val endRaw = m.groupValues[2]
-                    if (endRaw.isNotEmpty()) {
-                        val endVal = parseChineseOrArabicInt(endRaw)
-                        if (endVal != null && endVal > e) ep.episodeEnd = endVal
+        if (chars.hasCjk) {
+            CN_EPISODE_RE.find(text)?.let { m ->
+                val e = parseChineseOrArabicInt(m.groupValues[1])
+                if (e != null) {
+                    if (ep.episode == null) {
+                        ep.episode = e
+                        val endRaw = m.groupValues[2]
+                        if (endRaw.isNotEmpty()) {
+                            val endVal = parseChineseOrArabicInt(endRaw)
+                            if (endVal != null && endVal > e) ep.episodeEnd = endVal
+                        }
                     }
+                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
                 }
-                ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
             }
         }
 
-        // 4. EP02 / E02 / Ep.02 / EP 02
-        if (ep.episode == null) {
+        // 4. Episode 05 / EP02 / E02 / Ep.02 / EP 02
+        if (ep.episode == null && chars.hasLetter && chars.hasDigit) {
+            EPISODE_WORD_RE.find(text)?.let { m ->
+                val e = m.groupValues[1].toIntOrNull()
+                if (e != null) {
+                    ep.episode = e
+                    ep.episodeEnd = parseEpisodeEnd(e, m.groupValues[2], "")
+                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
+                }
+            }
+        }
+        if (ep.episode == null && chars.hasLetter && chars.hasDigit) {
             EP_RE.find(text)?.let { m ->
                 val e = m.groupValues[1].toIntOrNull()
                 if (e != null) {
@@ -902,7 +1190,7 @@ object FileNameParser {
         }
 
         // 5. SP01 / OVA 01 / 特别篇 01
-        if (ep.episode == null) {
+        if (ep.episode == null && chars.hasDigit && (chars.hasLetter || chars.hasCjk)) {
             SPECIAL_WITH_NUM_RE.find(text)?.let { m ->
                 val e = m.groupValues[1].toIntOrNull()
                 if (e != null) {
@@ -914,12 +1202,11 @@ object FileNameParser {
             }
         }
 
-        // 6. Fansub style ` - 05 `
-        if (ep.episode == null) {
+        // 6. Fansub style ` - 05 ` / `One Piece - 1080`
+        if (ep.episode == null && chars.hasDigit) {
             for (m in FANSUB_DASH_EP_RE.findAll(text)) {
                 val n = m.groupValues[1].toIntOrNull() ?: continue
-                if (n in 1900..2099 || n in RESOLUTION_NUMBERS) continue
-                // Require some title text before the dash
+                if (n in 1900..2099) continue
                 if (text.substring(0, m.range.first).isNotBlank()) {
                     ep.episode = n
                     ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
@@ -928,36 +1215,55 @@ object FileNameParser {
             }
         }
 
+        // 7. CJK title + `-`/`_` + 1-3 digits (e.g. `繁花-01.mp4`, `繁花_05.mkv`)
+        if (ep.episode == null && cjkSepPreMatch != null) {
+            val (rawPrefix, epNum) = cjkSepPreMatch
+            val cleanPrefix = normalizeDelimiters(
+                removeBracketsPreservingSpaces(rawPrefix, extractBrackets(rawPrefix)),
+            )
+            if (cleanPrefix.isNotEmpty()) {
+                val idx = text.indexOf(cleanPrefix)
+                if (idx >= 0) {
+                    ep.episode = epNum
+                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, idx + cleanPrefix.length)
+                }
+            }
+        }
+
         // Season modifiers (only applied when an episode was detected in outside or brackets)
         if (ep.episode != null) {
-            CN_SEASON_RE.find(text)?.let { m ->
-                parseChineseOrArabicInt(m.groupValues[1])?.let { sVal ->
-                    if (!ep.seasonExplicit) {
-                        ep.season = sVal
-                        ep.seasonExplicit = true
+            if (chars.hasCjk) {
+                CN_SEASON_RE.find(text)?.let { m ->
+                    parseChineseOrArabicInt(m.groupValues[1])?.let { sVal ->
+                        if (!ep.seasonExplicit) {
+                            ep.season = sVal
+                            ep.seasonExplicit = true
+                        }
+                        ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
                     }
-                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
                 }
             }
-            SEASON_WORD_RE.find(text)?.let { m ->
-                m.groupValues[1].toIntOrNull()?.let { sVal ->
-                    if (!ep.seasonExplicit) {
-                        ep.season = sVal
-                        ep.seasonExplicit = true
+            if (chars.hasLetter && chars.hasDigit) {
+                SEASON_WORD_RE.find(text)?.let { m ->
+                    m.groupValues[1].toIntOrNull()?.let { sVal ->
+                        if (!ep.seasonExplicit) {
+                            ep.season = sVal
+                            ep.seasonExplicit = true
+                        }
+                        ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
                     }
-                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
+                }
+                SEASON_SHORT_RE.find(text)?.let { m ->
+                    m.groupValues[1].toIntOrNull()?.let { sVal ->
+                        if (!ep.seasonExplicit) {
+                            ep.season = sVal
+                            ep.seasonExplicit = true
+                        }
+                        ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
+                    }
                 }
             }
-            SEASON_SHORT_RE.find(text)?.let { m ->
-                m.groupValues[1].toIntOrNull()?.let { sVal ->
-                    if (!ep.seasonExplicit) {
-                        ep.season = sVal
-                        ep.seasonExplicit = true
-                    }
-                    ep.firstMarkerIdx = minOf(ep.firstMarkerIdx, m.range.first)
-                }
-            }
-            if (!ep.seasonExplicit) {
+            if (!ep.seasonExplicit && (chars.hasLetter || chars.hasCjk)) {
                 SPECIAL_MARKER_RE.find(text)?.let { m ->
                     ep.season = 0
                     ep.seasonExplicit = true
@@ -980,6 +1286,8 @@ object FileNameParser {
 
     private fun extractTechFromText(text: String, tech: TechInfo, trackCutoff: Boolean): Boolean {
         if (text.isEmpty()) return false
+        val chars = summarizeChars(text)
+        if (!chars.hasLetter && !chars.hasCjk) return false
         var found = false
 
         fun mark(idx: Int) {
@@ -990,101 +1298,111 @@ object FileNameParser {
             }
         }
 
-        for (m in RES_TAG_RE.findAll(text)) {
-            mark(m.range.first)
-            val h = when (m.groupValues[1].lowercase(Locale.ROOT)) {
-                "2160p", "4k", "uhd" -> 2160
-                "1080p", "1080i" -> 1080
-                "720p" -> 720
-                "576p" -> 576
-                "480p" -> 480
-                else -> null
-            }
-            if (h != null && (tech.height == null || h > tech.height!!)) {
-                tech.height = h
-            }
-        }
-
-        for (m in DIM_RES_RE.findAll(text)) {
-            val w = m.groupValues[1].toIntOrNull() ?: continue
-            val h = m.groupValues[2].toIntOrNull() ?: continue
-            if (w >= 320 && h >= 480) {
+        if (chars.hasLetter) {
+            for (m in RES_TAG_RE.findAll(text)) {
                 mark(m.range.first)
-                if (tech.height == null || h > tech.height!!) {
+                tech.hasExplicitResolution = true
+                val tok = m.groupValues[1].lowercase(Locale.ROOT)
+                val h = when {
+                    tok.endsWith("2160p") || tok.endsWith("4k") || tok == "uhd" -> 2160
+                    tok.endsWith("1080p") || tok.endsWith("1080i") -> 1080
+                    tok.endsWith("720p") -> 720
+                    tok == "576p" -> 576
+                    tok == "480p" -> 480
+                    else -> null
+                }
+                if (h != null && (tech.height == null || h > tech.height!!)) {
                     tech.height = h
+                }
+            }
+
+            if (chars.hasDigit) {
+                for (m in DIM_RES_RE.findAll(text)) {
+                    val w = m.groupValues[1].toIntOrNull() ?: continue
+                    val h = m.groupValues[2].toIntOrNull() ?: continue
+                    if (w >= 320 && h >= 480) {
+                        mark(m.range.first)
+                        tech.hasExplicitResolution = true
+                        if (tech.height == null || h > tech.height!!) {
+                            tech.height = h
+                        }
+                    }
+                }
+            }
+
+            for (m in SOURCE_TAG_RE.findAll(text)) {
+                mark(m.range.first)
+            }
+            for (m in UPPER_SOURCE_TAG_RE.findAll(text)) {
+                mark(m.range.first)
+            }
+
+            for (m in CODEC_TAG_RE.findAll(text)) {
+                mark(m.range.first)
+                val c = when (m.groupValues[1].lowercase(Locale.ROOT).replace(".", "")) {
+                    "x265", "h265", "hevc" -> "HEVC"
+                    "x264", "h264", "avc" -> "AVC"
+                    "av1" -> "AV1"
+                    else -> null
+                }
+                if (c != null && tech.codec == null) {
+                    tech.codec = c
+                }
+            }
+
+            for (m in HDR_TAG_RE.findAll(text)) {
+                val matched = m.groupValues[1].ifEmpty { m.groupValues[2] }
+                if (matched.equals("dv", ignoreCase = true) && !BARE_DV_RE.matches(matched)) {
+                    continue
+                }
+                mark(m.range.first)
+                val hdrVal = when (matched.lowercase(Locale.ROOT)) {
+                    "hdr10+" -> "HDR10+"
+                    "hdr10" -> "HDR10"
+                    "hdr" -> "HDR"
+                    "dv", "dovi" -> "DV"
+                    else -> null
+                }
+                if (hdrVal != null && tech.hdr == null) {
+                    tech.hdr = hdrVal
+                }
+            }
+
+            for (m in AUDIO_TAG_RE.findAll(text)) {
+                mark(m.range.first)
+            }
+
+            for (m in EDITION_RE.findAll(text)) {
+                mark(m.range.first)
+                val lower = m.groupValues[1].lowercase(Locale.ROOT)
+                val ed = when {
+                    lower.startsWith("extended") -> "Extended"
+                    lower.startsWith("director") -> "Director's Cut"
+                    lower.startsWith("unrated") -> "Unrated"
+                    lower.startsWith("imax") -> "IMAX"
+                    lower.startsWith("remastered") -> "Remastered"
+                    else -> null
+                }
+                if (ed != null && tech.edition == null) {
+                    tech.edition = ed
                 }
             }
         }
 
-        for (m in SOURCE_TAG_RE.findAll(text)) {
-            mark(m.range.first)
-        }
-        for (m in BARE_WEB_TAG_RE.findAll(text)) {
-            mark(m.range.first)
-        }
-
-        for (m in CODEC_TAG_RE.findAll(text)) {
-            mark(m.range.first)
-            val c = when (m.groupValues[1].lowercase(Locale.ROOT).replace(".", "")) {
-                "x265", "h265", "hevc" -> "HEVC"
-                "x264", "h264", "avc" -> "AVC"
-                "av1" -> "AV1"
-                else -> null
+        if (chars.hasCjk) {
+            for (m in CN_RELEASE_TAG_RE.findAll(text)) {
+                mark(m.range.first)
             }
-            if (c != null && tech.codec == null) {
-                tech.codec = c
-            }
-        }
-
-        for (m in HDR_TAG_RE.findAll(text)) {
-            val matched = m.groupValues[1].ifEmpty { m.groupValues[2] }
-            // Only treat bare `DV` as HDR tag when uppercase (avoid matching lowercase words)
-            if (matched.equals("dv", ignoreCase = true) && !BARE_DV_RE.matches(matched)) {
-                continue
-            }
-            mark(m.range.first)
-            val hdrVal = when (matched.lowercase(Locale.ROOT)) {
-                "hdr10+" -> "HDR10+"
-                "hdr10" -> "HDR10"
-                "hdr" -> "HDR"
-                "dv", "dovi" -> "DV"
-                else -> null
-            }
-            if (hdrVal != null && tech.hdr == null) {
-                tech.hdr = hdrVal
-            }
-        }
-
-        for (m in AUDIO_TAG_RE.findAll(text)) {
-            mark(m.range.first)
-        }
-
-        for (m in EDITION_RE.findAll(text)) {
-            mark(m.range.first)
-            val lower = m.groupValues[1].lowercase(Locale.ROOT)
-            val ed = when {
-                lower.startsWith("extended") -> "Extended"
-                lower.startsWith("director") -> "Director's Cut"
-                lower.startsWith("unrated") -> "Unrated"
-                lower.startsWith("imax") -> "IMAX"
-                lower.startsWith("remastered") -> "Remastered"
-                else -> null
-            }
-            if (ed != null && tech.edition == null) {
-                tech.edition = ed
-            }
-        }
-
-        for (m in CN_RELEASE_TAG_RE.findAll(text)) {
-            mark(m.range.first)
         }
 
         return found
     }
 
-    private fun extractPartFromText(text: String, tech: TechInfo) {
+    private fun extractCompactPartFromText(text: String, tech: TechInfo) {
         if (text.isEmpty()) return
-        PART_RE.find(text)?.let { m ->
+        val chars = summarizeChars(text)
+        if (!chars.hasLetter || !chars.hasDigit) return
+        PART_COMPACT_RE.find(text)?.let { m ->
             val p = m.groupValues[1].toIntOrNull()
             if (p != null && p > 0) {
                 tech.part = p
@@ -1095,14 +1413,16 @@ object FileNameParser {
     private fun stripPartAndTrailingTags(text: String, tech: TechInfo): String {
         val cut = minOf(text.length, tech.firstReleaseTagIdx)
         var s = text.substring(0, cut)
-        s = PART_RE.replace(s, " ")
+        if (tech.part != null) {
+            s = PART_COMPACT_RE.replace(s, " ")
+        }
         return MULTI_SPACE_RE.replace(s, " ").trim()
     }
 
-    private fun cleanTitleSegment(raw: String, hasYearOrRelease: Boolean): String {
-        var s = PART_RE.replace(raw, " ")
-        if (hasYearOrRelease) {
-            s = TRAILING_GROUP_RE.replace(s, "")
+    private fun cleanTitleSegment(raw: String, stripCompactPart: Boolean = true): String {
+        var s = if (stripCompactPart) PART_COMPACT_RE.replace(raw, " ") else raw
+        if (s.indexOf('《') >= 0 || s.indexOf('》') >= 0) {
+            s = BOOK_TITLE_MARKS_RE.replace(s, " ")
         }
         s = MULTI_SPACE_RE.replace(s, " ").trim()
         s = s.trimEnd('-', '_', '/', '|', '·', '—', '–', '.', ':', ' ')
@@ -1126,7 +1446,6 @@ object FileNameParser {
 
         // Case 1: CJK segment first, followed by Latin segment (e.g. `流浪地球2 The Wandering Earth II`)
         if (lastCjk < tokens.lastIndex && firstCjk == 0) {
-            // If a standalone number right after CJK precedes Latin words, attach it to CJK (`流浪地球 2 The ...`)
             var splitAfter = lastCjk
             while (splitAfter + 1 < tokens.lastIndex && tokens[splitAfter + 1].all { it in '0'..'9' }) {
                 splitAfter++
@@ -1187,7 +1506,7 @@ object FileNameParser {
     }
 
     private fun parseFolderName(folderName: String, maxYear: Int): Triple<String, String?, Int?> {
-        val norm = normalizeDelimiters(TitleNormalizer.toHalfWidth(folderName).trim())
+        val norm = normalizeDelimiters(stripSiteNoise(TitleNormalizer.toHalfWidth(folderName).trim()))
         if (norm.isEmpty()) return Triple("", null, null)
         val brackets = extractBrackets(norm)
         var bracketYear: Int? = null
@@ -1223,7 +1542,7 @@ object FileNameParser {
             }
         }
         val cut = minOf(outside.length, tech.firstReleaseTagIdx, yearCut)
-        val cleaned = cleanTitleSegment(outside.substring(0, cut), hasYearOrRelease = (year != null || tech.hasReleaseTag))
+        val cleaned = cleanTitleSegment(outside.substring(0, cut))
         val (t, alt) = splitBilingualTitle(cleaned)
         return Triple(t, alt, year)
     }
@@ -1234,20 +1553,22 @@ object FileNameParser {
         return set1.any { it in set2 }
     }
 
-    private fun hasCjkOrLatin(text: String): Boolean {
+    private fun hasTitleChar(text: String): Boolean {
         for (c in text) {
-            if (TitleNormalizer.isCjkIdeograph(c) || c in 'A'..'Z' || c in 'a'..'z') return true
+            if (TitleNormalizer.isCjkIdeograph(c) || TitleNormalizer.isKanaOrHangul(c) || c in 'A'..'Z' || c in 'a'..'z') {
+                return true
+            }
         }
         return false
     }
 
     /**
-     * Spec Rule 9: a title "looks like a title" when it contains at least one CJK character
+     * Spec Rule 9: a title "looks like a title" when it contains CJK / Japanese Kana / Korean Hangul
      * OR at least two Latin words.
      */
     fun isTitleLike(title: String): Boolean {
         if (title.isBlank()) return false
-        if (TitleNormalizer.containsCjk(title)) return true
+        if (TitleNormalizer.containsCjkKanaOrHangul(title)) return true
         var wordCount = 0
         for (ignored in LATIN_WORD_RE.findAll(title)) {
             wordCount++

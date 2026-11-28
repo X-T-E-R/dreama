@@ -148,13 +148,25 @@ class LibraryDatabaseMigrationAndDaoTest {
                 assertEquals(1700000009000L, c.getLong(2))
             }
 
-            // Verify new tables are usable right after migration
+            // Verify new tables (including library_sources) are usable right after migration
             mdb.execSQL(
                 "INSERT INTO home_rows (rowId, position, enabled) VALUES ('upnext', 0, 1)",
             )
             mdb.query("SELECT COUNT(*) FROM home_rows").use { c ->
                 assertTrue(c.moveToFirst())
                 assertEquals(1, c.getInt(0))
+            }
+            mdb.execSQL(
+                "INSERT INTO library_sources (sourceId, firstScanDoneAt, lastSuccessAt, lastAttemptAt, lastError) " +
+                    "VALUES ('webdav', 1730000100000, 1730000200000, 1730000200000, NULL)",
+            )
+            mdb.query("SELECT sourceId, firstScanDoneAt, lastSuccessAt, lastError FROM library_sources").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("webdav", c.getString(0))
+                assertEquals(1730000100000L, c.getLong(1))
+                assertEquals(1730000200000L, c.getLong(2))
+                assertTrue(c.isNull(3))
             }
         }
     }
@@ -193,6 +205,17 @@ class LibraryDatabaseMigrationAndDaoTest {
                 assertEquals(90000L, c.getLong(3))
                 assertTrue(c.isNull(4))
             }
+            // Verify v1 -> v4 created library_sources as well
+            mdb.execSQL(
+                "INSERT INTO library_sources (sourceId, firstScanDoneAt, lastSuccessAt, lastAttemptAt, lastError) " +
+                    "VALUES ('local', NULL, NULL, 1730000000000, 'timeout')",
+            )
+            mdb.query("SELECT sourceId, lastError FROM library_sources").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("local", c.getString(0))
+                assertEquals("timeout", c.getString(1))
+            }
         }
     }
 
@@ -202,6 +225,7 @@ class LibraryDatabaseMigrationAndDaoTest {
         val titleDao = db.titles()
         val prefsDao = db.titlePrefs()
         val rowDao = db.homeRows()
+        val sourceDao = db.librarySources()
 
         val movieKey = TitleKeys.tmdbMovie("842675")
         val seriesKey = TitleKeys.tmdbTv("200100")
@@ -342,6 +366,11 @@ class LibraryDatabaseMigrationAndDaoTest {
         assertNotNull("title_prefs must survive orphan title cleanup", prefsDao.get(movieKey))
         assertNotNull("Referenced series title must not be deleted", titleDao.get(seriesKey))
 
+        // Active file slim projection honors limit (4 active remain after deleting 2 missing movie files)
+        val activeSummaries = fileDao.observeAllActive(limit = 2).first()
+        assertEquals(2, activeSummaries.size)
+        assertEquals(4, fileDao.observeAllActive().first().size)
+
         // Home rows: defaults + source shelves + exact prefix deletion (even with underscore in sourceId!)
         rowDao.replaceAll(
             HomeRowIds.defaultBuiltInRows() + listOf(
@@ -355,6 +384,24 @@ class LibraryDatabaseMigrationAndDaoTest {
         val remainingIds = rowDao.listAll().map { it.rowId }
         assertTrue(HomeRowIds.sourceShelf("srcXa", "recent") in remainingIds)
         assertEquals(7, remainingIds.size)
+
+        // LibrarySourceDao CRUD
+        sourceDao.upsert(
+            LibrarySourceEntity(
+                sourceId = "webdav",
+                firstScanDoneAt = 10_000L,
+                lastSuccessAt = 12_000L,
+                lastAttemptAt = 12_000L,
+                lastError = null,
+            ),
+        )
+        val loadedSrc = sourceDao.get("webdav")!!
+        assertEquals(10_000L, loadedSrc.firstScanDoneAt)
+        assertEquals(12_000L, loadedSrc.lastSuccessAt)
+        assertNull(loadedSrc.lastError)
+        assertEquals(1, sourceDao.observeAll().first().size)
+        sourceDao.delete("webdav")
+        assertNull(sourceDao.get("webdav"))
     }
 
     private fun sampleFile(

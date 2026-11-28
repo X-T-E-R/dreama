@@ -466,6 +466,223 @@ class FileNameParserTest {
     }
 
     @Test
+    fun p1ReviewR1RealWorldRegressionCasesPass() {
+        // Review #1: Hyphenated titles must NOT be truncated by trailing release-group logic
+        val spiderMan = FileNameParser.parsePath("Spider-Man (2002).mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, spiderMan.kind)
+        assertEquals("Spider-Man", spiderMan.title)
+        assertEquals(2002, spiderMan.year)
+
+        val spiderManFolder = FileNameParser.parsePath("电影/Spider-Man (2002)/movie.mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, spiderManFolder.kind)
+        assertEquals("Spider-Man", spiderManFolder.title)
+        assertEquals(2002, spiderManFolder.year)
+
+        val wallE = FileNameParser.parsePath("WALL-E (2008).mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, wallE.kind)
+        assertEquals("WALL-E", wallE.title)
+        assertEquals(2008, wallE.year)
+
+        val xMen = FileNameParser.parsePath("X-Men [1080p].mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, xMen.kind)
+        assertEquals("X-Men", xMen.title)
+        assertEquals(1080, xMen.height)
+
+        val bracketSpider = FileNameParser.parsePath("[Spider-Man][1080p].mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, bracketSpider.kind)
+        assertEquals("Spider-Man", bracketSpider.title)
+        assertEquals(1080, bracketSpider.height)
+
+        // Review #3: CJK + `-`/`_` + digits -> EPISODE; CJK + space/dot + digits -> episodeCandidate;
+        // pure-digit filename inside `片名 (年份)` folder must NOT become EPISODE
+        val blossomDash = FileNameParser.parsePath("繁花-01.mp4", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, blossomDash.kind)
+        assertEquals("繁花", blossomDash.title)
+        assertEquals(1, blossomDash.season)
+        assertEquals(1, blossomDash.episode)
+
+        val blossomUnderscore = FileNameParser.parsePath("繁花_05.mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, blossomUnderscore.kind)
+        assertEquals("繁花", blossomUnderscore.title)
+        assertEquals(1, blossomUnderscore.season)
+        assertEquals(5, blossomUnderscore.episode)
+
+        val zhenHuanSpace = FileNameParser.parsePath("甄嬛传 01.mp4", currentYear = 2026)
+        assertEquals(GuessKind.UNKNOWN, zhenHuanSpace.kind)
+        assertEquals("甄嬛传 01", zhenHuanSpace.title)
+        assertNull(zhenHuanSpace.episode)
+        assertEquals(1, zhenHuanSpace.episodeCandidate)
+        assertEquals("甄嬛传", zhenHuanSpace.episodeCandidateTitle)
+
+        val zhenHuanDot = FileNameParser.parsePath("甄嬛传.01.mp4", currentYear = 2026)
+        assertEquals(GuessKind.UNKNOWN, zhenHuanDot.kind)
+        assertEquals("甄嬛传 01", zhenHuanDot.title)
+        assertNull(zhenHuanDot.episode)
+        assertEquals(1, zhenHuanDot.episodeCandidate)
+        assertEquals("甄嬛传", zhenHuanDot.episodeCandidateTitle)
+
+        val movieFolderDigit = FileNameParser.parsePath("电影/雾港 (2025)/1.mkv", currentYear = 2026)
+        assertEquals(GuessKind.UNKNOWN, movieFolderDigit.kind)
+        assertNull(movieFolderDigit.episode)
+        assertFalse(movieFolderDigit.looksLikeTitle)
+
+        // Review #4: First-bracket drop & noise tokens & CJK-preferred title + Latin altTitle
+        val longSeasonGb = FileNameParser.parsePath("[漫长的季节][05][1080P][GB_MP4].mp4", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, longSeasonGb.kind)
+        assertEquals("漫长的季节", longSeasonGb.title)
+        assertEquals(1, longSeasonGb.season)
+        assertEquals(5, longSeasonGb.episode)
+        assertEquals(1080, longSeasonGb.height)
+
+        val xianNiEp = FileNameParser.parsePath("[GM-Team][国漫][仙逆][Renegade Immortal][01].mp4", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, xianNiEp.kind)
+        assertEquals("仙逆", xianNiEp.title)
+        assertEquals("Renegade Immortal", xianNiEp.altTitle)
+        assertEquals(1, xianNiEp.season)
+        assertEquals(1, xianNiEp.episode)
+
+        val xianNiNoEp = FileNameParser.parsePath("[GM-Team][国漫][仙逆][Renegade Immortal].mp4", currentYear = 2026)
+        assertEquals("仙逆", xianNiNoEp.title)
+        assertEquals("Renegade Immortal", xianNiNoEp.altTitle)
+
+        val kimetsu = FileNameParser.parsePath("[桜都字幕组][Kimetsu no Yaiba][鬼灭之刃][01].mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, kimetsu.kind)
+        assertEquals("鬼灭之刃", kimetsu.title)
+        assertEquals("Kimetsu no Yaiba", kimetsu.altTitle)
+        assertEquals(1, kimetsu.season)
+        assertEquals(1, kimetsu.episode)
+
+        val bahaEnd = FileNameParser.parsePath("[Subs][Show][01][Baha][END].mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, bahaEnd.kind)
+        assertEquals("Show", bahaEnd.title)
+        assertEquals(1, bahaEnd.season)
+        assertEquals(1, bahaEnd.episode)
+
+        // Review #5: Fansub keyword false positives (`重案六组`, `Strawberry Panic`)
+        val sixUnit = FileNameParser.parsePath("[字幕组][重案六组][05].mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, sixUnit.kind)
+        assertEquals("重案六组", sixUnit.title)
+        assertEquals(1, sixUnit.season)
+        assertEquals(5, sixUnit.episode)
+
+        val strawberry = FileNameParser.parsePath("[Sub][Strawberry Panic][05].mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, strawberry.kind)
+        assertEquals("Strawberry Panic", strawberry.title)
+        assertEquals(1, strawberry.season)
+        assertEquals(5, strawberry.episode)
+
+        // Review #6: Bracket episode variants (`[05v2]`, `[05END]`, `[05完]`, `[01-12]`)
+        for (variant in listOf("[Subs][Show][05v2].mkv", "[Subs][Show][05END].mkv", "[Subs][Show][05完].mkv")) {
+            val v = FileNameParser.parsePath(variant, currentYear = 2026)
+            assertEquals("Variant $variant kind", GuessKind.EPISODE, v.kind)
+            assertEquals("Variant $variant title", "Show", v.title)
+            assertEquals("Variant $variant episode", 5, v.episode)
+        }
+        val epRange = FileNameParser.parsePath("[Subs][Show][01-12].mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, epRange.kind)
+        assertEquals("Show", epRange.title)
+        assertEquals(1, epRange.season)
+        assertEquals(1, epRange.episode)
+        assertEquals(12, epRange.episodeEnd)
+
+        // Review #7: Spaced `Part N` kept in title before year/tag, extracted after year/tag
+        val hp2 = FileNameParser.parsePath(
+            "Harry.Potter.and.the.Deathly.Hallows.Part.2.2011.1080p.BluRay.mkv",
+            currentYear = 2026,
+        )
+        assertEquals(GuessKind.MOVIE, hp2.kind)
+        assertEquals("Harry Potter and the Deathly Hallows Part 2", hp2.title)
+        assertEquals(2011, hp2.year)
+        assertNull(hp2.part)
+        assertEquals(1080, hp2.height)
+
+        val dunePart2 = FileNameParser.parsePath("Dune.2021.1080p.Part.2.mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, dunePart2.kind)
+        assertEquals("Dune", dunePart2.title)
+        assertEquals(2021, dunePart2.year)
+        assertEquals(2, dunePart2.part)
+
+        // Review #8: Part-only filename in `片名 (年份)` folder inherits folder title & year
+        val bulletsCd1 = FileNameParser.parsePath("电影/让子弹飞 (2010)/CD1.avi", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, bulletsCd1.kind)
+        assertEquals("让子弹飞", bulletsCd1.title)
+        assertEquals(2010, bulletsCd1.year)
+        assertEquals(1, bulletsCd1.part)
+
+        // Review #9: Resource-site domains & site names + HD1080P/BD/国语中英双字
+        val dygod = FileNameParser.parsePath(
+            "阳光电影dygod.org.流浪地球.2019.HD1080P.国语中英双字.mp4",
+            currentYear = 2026,
+        )
+        assertEquals(GuessKind.MOVIE, dygod.kind)
+        assertEquals("流浪地球", dygod.title)
+        assertEquals(2019, dygod.year)
+        assertEquals(1080, dygod.height)
+
+        val dy2018 = FileNameParser.parsePath(
+            "[电影天堂www.dy2018.com]流浪地球BD国语中英双字.mp4",
+            currentYear = 2026,
+        )
+        assertEquals(GuessKind.MOVIE, dy2018.kind)
+        assertEquals("流浪地球", dy2018.title)
+
+        // Ensure English words like `.Me.` are NOT stripped as country TLDs
+        val despicableMe = FileNameParser.parsePath("Despicable.Me.2010.1080p.mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, despicableMe.kind)
+        assertEquals("Despicable Me", despicableMe.title)
+        assertEquals(2010, despicableMe.year)
+
+        // Review #10: MAX_INPUT_LEN == 512
+        assertEquals(512, FileNameParser.MAX_INPUT_LEN)
+
+        // Small items:
+        // - Episode >= 1000 (`[1080]` when `[1080P]` exists, and `One Piece - 1080`)
+        val opBracket = FileNameParser.parsePath("[Subs][One Piece][1080][1080P].mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, opBracket.kind)
+        assertEquals("One Piece", opBracket.title)
+        assertEquals(1, opBracket.season)
+        assertEquals(1080, opBracket.episode)
+        assertEquals(1080, opBracket.height)
+
+        val opDash = FileNameParser.parsePath("One Piece - 1080.mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, opDash.kind)
+        assertEquals("One Piece", opDash.title)
+        assertEquals(1, opDash.season)
+        assertEquals(1080, opDash.episode)
+
+        // - parseChineseOrArabicInt pure digits capped at 9999 (`第20230512期` is NOT episode 20230512)
+        assertNull(FileNameParser.parseChineseOrArabicInt("20230512"))
+        assertEquals(9999, FileNameParser.parseChineseOrArabicInt("9999"))
+        assertNull(FileNameParser.parseChineseOrArabicInt("10000"))
+        val varietyDate = FileNameParser.parsePath("某综艺.第20230512期.1080p.mp4", currentYear = 2026)
+        assertNull(varietyDate.episode)
+        assertTrue(varietyDate.kind != GuessKind.EPISODE)
+
+        // - `Season 1 Episode 05`
+        val seasonEpWord = FileNameParser.parsePath("The.Crown.Season.1.Episode.05.1080p.mkv", currentYear = 2026)
+        assertEquals(GuessKind.EPISODE, seasonEpWord.kind)
+        assertEquals("The Crown", seasonEpWord.title)
+        assertEquals(1, seasonEpWord.season)
+        assertEquals(5, seasonEpWord.episode)
+        assertEquals(1080, seasonEpWord.height)
+
+        // - Kana & Hangul count as `looksLikeTitle`
+        val totoro = FileNameParser.parsePath("となりのトトロ.mkv", currentYear = 2026)
+        assertEquals(GuessKind.UNKNOWN, totoro.kind)
+        assertTrue(totoro.looksLikeTitle)
+
+        val parasite = FileNameParser.parsePath("기생충.mkv", currentYear = 2026)
+        assertEquals(GuessKind.UNKNOWN, parasite.kind)
+        assertTrue(parasite.looksLikeTitle)
+
+        // - Book title marks 《》 stripped
+        val bookMarks = FileNameParser.parsePath("《流浪地球2》2023.1080p.mkv", currentYear = 2026)
+        assertEquals(GuessKind.MOVIE, bookMarks.kind)
+        assertEquals("流浪地球2", bookMarks.title)
+        assertEquals(2023, bookMarks.year)
+    }
+
+    @Test
     fun fuzzTestRandomAndAdversarialFilenamesFastAndNeverCrashes() {
         val rng = Random(0xD3F71234L)
         val alphabet = listOf(
@@ -482,10 +699,12 @@ class FileNameParserTest {
             "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[.mkv",
             "((((((((((((((((((((((((((((((((.mp4",
             "-".repeat(500) + ".mkv",
+            "-".repeat(490) + "1a.mkv",
             "0".repeat(500) + ".mkv",
             "S01E" + "9".repeat(200) + ".mkv",
             "第" + "百".repeat(100) + "集.mkv",
             "a.".repeat(1500) + "mkv",
+            "a.".repeat(250) + "com.mkv",
             "a/".repeat(200) + "EP01.mkv",
             "【".repeat(200) + "】".repeat(200) + ".mp4",
             "1920x1080x720x480x2160.mkv",
@@ -513,10 +732,32 @@ class FileNameParserTest {
             generated += sb.toString() to folder
         }
 
-        // Warmup JIT
+        // Warmup JIT across both adversarial and random samples
+        repeat(30) {
+            for (a in adversarial) {
+                FileNameParser.parse(a, "")
+            }
+        }
         repeat(200) { idx ->
             val (f, d) = generated[idx % generated.size]
             FileNameParser.parse(f, d)
+        }
+
+        // Assert every individual adversarial sample runs in < 1.0 ms (median of 3 runs to filter GC jitter)
+        for (a in adversarial) {
+            val samplesMs = DoubleArray(3) {
+                val t0 = System.nanoTime()
+                val parsed = FileNameParser.parse(a, "")
+                assertNotNull(parsed)
+                (System.nanoTime() - t0) / 1_000_000.0
+            }
+            samplesMs.sort()
+            val medianMs = samplesMs[1]
+            assertTrue(
+                "Adversarial sample (len=${a.length}, prefix='${a.take(32)}') must parse in < 1.0 ms (median=%.4f ms)"
+                    .format(medianMs),
+                medianMs < 1.0,
+            )
         }
 
         val startNs = System.nanoTime()

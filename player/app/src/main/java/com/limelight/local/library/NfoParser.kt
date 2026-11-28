@@ -35,7 +35,10 @@ data class NfoData(
     val runtimeMin: Int? = null,
     val rating: Float? = null,
     val voteCount: Int? = null,
+    /** Movie or Series TMDB id (never populated from `<episodedetails>` or legacy `<tvshow><id>`). */
     val tmdbId: String? = null,
+    /** Episode-level TMDB id from `<episodedetails>` (`<uniqueid type="tmdb">` / `<tmdbid>`). */
+    val episodeTmdbId: String? = null,
     val imdbId: String? = null,
     val tvdbId: String? = null,
     val genres: List<String> = emptyList(),
@@ -53,6 +56,7 @@ data class NfoData(
             runtimeMin != null ||
             rating != null ||
             tmdbId != null ||
+            episodeTmdbId != null ||
             imdbId != null ||
             tvdbId != null ||
             genres.isNotEmpty() ||
@@ -68,8 +72,9 @@ data class NfoData(
  *
  * Security & robustness guarantees (`docs/specs/09-infuse-home.md`):
  * - Hard size limit: [MAX_NFO_BYTES] (1 MiB); oversized inputs are skipped cleanly (returns `null`).
- * - DTD and external entities are strictly disabled (`<!DOCTYPE` / `<!ENTITY` rejected before
- *   parsing, and Jsoup's XML parser performs zero external entity resolution or network/file I/O).
+ * - DTD and external entities are strictly disabled: `<!DOCTYPE` / `<!ENTITY` in the XML prolog
+ *   is rejected before parsing, AND Jsoup's `Parser.xmlParser()` performs zero DTD loading or
+ *   external/custom entity expansion.
  * - Encoding: UTF-8 (stripping UTF-8 BOM if present, plus UTF-16 BOM support), falling back to
  *   GB18030 if strict UTF-8 decoding fails.
  * - Remote image URLs (`<thumb>`, `<fanart>`) are intentionally ignored.
@@ -110,25 +115,67 @@ object NfoParser {
         val text = rawText.removePrefix("\uFEFF").trim()
         if (text.isEmpty()) return null
 
-        // Strictly reject DTD / external or internal ENTITY declarations (XXE & Billion Laughs defense)
-        if (DOCTYPE_OR_ENTITY_RE.containsMatchIn(text)) {
-            return null
-        }
-
-        // Try XML parsing first when text looks like XML
         if (text.startsWith("<")) {
-            val parsedXml = parseXml(text)
-            if (parsedXml != null) {
-                return parsedXml
+            // Strictly reject DTD / ENTITY declarations in the XML prolog (before the root start tag)
+            // without false-rejecting literal `<!DOCTYPE` text inside `<plot>` or `<overview>` bodies.
+            val prolog = extractXmlProlog(text)
+            if (DOCTYPE_OR_ENTITY_RE.containsMatchIn(prolog)) {
+                return null
             }
-            // If XML is malformed/unrecognized, check if it's not broken XML but still contains a URL?
-            // Malformed XML (starts with `<` and fails root validation) should NOT accidentally match
-            // garbage, UNLESS it's a valid root; so return null here.
-            return null
+            return parseXmlInternal(text)
         }
 
         // URL-only `.nfo` (e.g. `https://www.themoviedb.org/movie/12345` or `imdb.com/title/tt1234567`)
         return parseUrlOnly(text)
+    }
+
+    /**
+     * Scans the XML prolog (everything preceding the first root element start tag `<tag`, skipping
+     * whitespace, `<?...?>` XML declarations/PIs, and `<!--...-->` comments) so `<!DOCTYPE` /
+     * `<!ENTITY` in the prolog is reliably caught while text inside element bodies is untouched.
+     */
+    internal fun extractXmlProlog(text: String): String {
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && text[i].isWhitespace()) i++
+            if (i >= n || text[i] != '<') break
+            when {
+                text.startsWith("<!--", i) -> {
+                    val end = text.indexOf("-->", i + 4)
+                    i = if (end >= 0) end + 3 else n
+                }
+                text.startsWith("<?", i) -> {
+                    val end = text.indexOf("?>", i + 2)
+                    i = if (end >= 0) end + 2 else n
+                }
+                text.startsWith("<!", i) -> {
+                    // Declaration (DOCTYPE / ENTITY / etc.) in prolog -> return everything up to end of declaration
+                    val end = findDeclarationEnd(text, i)
+                    return text.substring(0, end)
+                }
+                else -> {
+                    // Reached root element start tag (`<movie`, `<tvshow`, etc.)
+                    return text.substring(0, i)
+                }
+            }
+        }
+        return text
+    }
+
+    private fun findDeclarationEnd(text: String, start: Int): Int {
+        var i = start + 2
+        var bracketDepth = 0
+        val n = text.length
+        while (i < n) {
+            when (text[i]) {
+                '[' -> bracketDepth++
+                ']' -> if (bracketDepth > 0) bracketDepth--
+                '>' -> if (bracketDepth == 0) return i + 1
+            }
+            i++
+        }
+        return n
     }
 
     private fun readBounded(input: InputStream, maxBytes: Int): ByteArray? {
@@ -183,10 +230,13 @@ object NfoParser {
         }
     }
 
-    private fun parseXml(text: String): NfoData? {
+    /**
+     * Parses XML with Jsoup `Parser.xmlParser()`. Exposed `internal` so security tests can also
+     * verify Jsoup directly never resolves external entities even if prolog pre-filtering were bypassed.
+     */
+    internal fun parseXmlInternal(text: String): NfoData? {
         val doc = try {
-            val parser = Parser.xmlParser()
-            Jsoup.parse(text, "", parser)
+            Jsoup.parse(text, "", Parser.xmlParser())
         } catch (_: Exception) {
             return null
         }
@@ -197,8 +247,10 @@ object NfoParser {
         } ?: return null
 
         val rootName = root.tagName().lowercase(Locale.ROOT)
-        // Guard against severely truncated XML missing its closing root tag (e.g. `<movie><title>abc`)
-        if (!text.contains("</$rootName>", ignoreCase = true) && !text.contains("/>")) {
+        // Strict truncation guard: non-empty NFO root MUST have its matching closing tag `</rootName>`
+        // (an empty self-closing `<movie/>` has no data anyway, and `<actor/>` inside truncated XML must not fool this).
+        val closeIdx = text.lastIndexOf("</$rootName>", ignoreCase = true)
+        if (closeIdx < 0) {
             return null
         }
 
@@ -217,18 +269,19 @@ object NfoParser {
         val runtimeMin = parsePositiveIntPrefix(directText(root, "runtime"))
 
         val (rating, voteCount) = extractRatingAndVotes(root)
-        var (tmdbId, imdbId, tvdbId) = extractIds(root)
+        val ids = extractIds(root, kind)
+        var tmdbId = ids.tmdbId
+        var imdbId = ids.imdbId
+        val episodeTmdbId = ids.episodeTmdbId
+        val tvdbId = ids.tvdbId
 
         // Combo NFO support: trailing URL after closing root tag (e.g. `</movie>\nhttps://themoviedb.org/movie/123`)
-        val closeIdx = text.lastIndexOf("</$rootName>", ignoreCase = true)
-        if (closeIdx >= 0) {
-            val tail = text.substring(closeIdx + rootName.length + 3).trim()
-            if (tail.isNotEmpty()) {
-                val tailUrl = parseUrlOnly(tail)
-                if (tailUrl != null) {
-                    if (tmdbId == null) tmdbId = tailUrl.tmdbId
-                    if (imdbId == null) imdbId = tailUrl.imdbId
-                }
+        val tail = text.substring(closeIdx + rootName.length + 3).trim()
+        if (tail.isNotEmpty() && kind != NfoKind.EPISODE) {
+            val tailUrl = parseUrlOnly(tail)
+            if (tailUrl != null) {
+                if (tmdbId == null) tmdbId = tailUrl.tmdbId
+                if (imdbId == null) imdbId = tailUrl.imdbId
             }
         }
 
@@ -266,6 +319,7 @@ object NfoParser {
             rating = rating,
             voteCount = voteCount,
             tmdbId = tmdbId,
+            episodeTmdbId = episodeTmdbId,
             imdbId = imdbId,
             tvdbId = tvdbId,
             genres = genres,
@@ -298,7 +352,6 @@ object NfoParser {
     }
 
     private fun extractRatingAndVotes(root: Element): Pair<Float?, Int?> {
-        // 1. Prefer Kodi <ratings><rating name="themoviedb"><value>...</value><votes>...</votes></rating></ratings>
         val ratingsContainer = directChildren(root, "ratings").firstOrNull()
         if (ratingsContainer != null) {
             val ratingEls = directChildren(ratingsContainer, "rating")
@@ -317,14 +370,21 @@ object NfoParser {
                 }
             }
         }
-        // 2. Fallback to legacy direct <rating> and <votes>
         val legacyRating = parseRating(directText(root, "rating"), null)
         val legacyVotes = parseVotes(directText(root, "votes"))
         return legacyRating to legacyVotes
     }
 
-    private fun extractIds(root: Element): Triple<String?, String?, String?> {
+    private data class ExtractedIds(
+        val tmdbId: String?,
+        val episodeTmdbId: String?,
+        val imdbId: String?,
+        val tvdbId: String?,
+    )
+
+    private fun extractIds(root: Element, kind: NfoKind): ExtractedIds {
         var tmdbId: String? = null
+        var episodeTmdbId: String? = null
         var imdbId: String? = null
         var tvdbId: String? = null
 
@@ -334,15 +394,25 @@ object NfoParser {
             val value = el.text().trim()
             if (value.isEmpty()) continue
             when (type) {
-                "tmdb", "themoviedb" -> if (tmdbId == null && DIGITS_ONLY_RE.matches(value)) tmdbId = value
+                "tmdb", "themoviedb" -> if (DIGITS_ONLY_RE.matches(value)) {
+                    if (kind == NfoKind.EPISODE) {
+                        if (episodeTmdbId == null) episodeTmdbId = value
+                    } else {
+                        if (tmdbId == null) tmdbId = value
+                    }
+                }
                 "imdb" -> if (imdbId == null && IMDB_ID_RE.matches(value)) imdbId = value.lowercase(Locale.ROOT)
                 "tvdb" -> if (tvdbId == null && DIGITS_ONLY_RE.matches(value)) tvdbId = value
             }
         }
 
         // 2. Legacy <tmdbid> / <imdbid> / <imdb> / <id>
-        if (tmdbId == null) {
-            directText(root, "tmdbid")?.takeIf { DIGITS_ONLY_RE.matches(it) }?.let { tmdbId = it }
+        directText(root, "tmdbid")?.takeIf { DIGITS_ONLY_RE.matches(it) }?.let { rawTmdb ->
+            if (kind == NfoKind.EPISODE) {
+                if (episodeTmdbId == null) episodeTmdbId = rawTmdb
+            } else {
+                if (tmdbId == null) tmdbId = rawTmdb
+            }
         }
         if (imdbId == null) {
             val rawImdb = directText(root, "imdbid") ?: directText(root, "imdb")
@@ -351,11 +421,22 @@ object NfoParser {
         directText(root, "id")?.let { rawId ->
             when {
                 IMDB_ID_RE.matches(rawId) && imdbId == null -> imdbId = rawId.lowercase(Locale.ROOT)
-                DIGITS_ONLY_RE.matches(rawId) && tmdbId == null -> tmdbId = rawId
+                DIGITS_ONLY_RE.matches(rawId) -> when (kind) {
+                    // Kodi legacy `<tvshow><id>81189</id>` is a TVDB id, NOT TMDB!
+                    NfoKind.SERIES -> if (tvdbId == null) tvdbId = rawId
+                    // Episode legacy `<id>` is never the show's TMDB id
+                    NfoKind.EPISODE -> if (tvdbId == null) tvdbId = rawId
+                    else -> if (tmdbId == null) tmdbId = rawId
+                }
             }
         }
 
-        return Triple(tmdbId, imdbId, tvdbId)
+        return ExtractedIds(
+            tmdbId = tmdbId,
+            episodeTmdbId = episodeTmdbId,
+            imdbId = imdbId,
+            tvdbId = tvdbId,
+        )
     }
 
     private fun directChildren(parent: Element, tagName: String): List<Element> =

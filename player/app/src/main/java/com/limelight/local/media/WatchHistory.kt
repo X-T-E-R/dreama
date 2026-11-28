@@ -16,6 +16,8 @@ import com.limelight.local.library.HomeRowDao
 import com.limelight.local.library.HomeRowEntity
 import com.limelight.local.library.LibraryFileDao
 import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibrarySourceDao
+import com.limelight.local.library.LibrarySourceEntity
 import com.limelight.local.library.TitleDao
 import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleEpisodeEntity
@@ -108,6 +110,7 @@ interface WatchProgressDao {
         TitlePersonEntity::class,
         TitlePrefsEntity::class,
         HomeRowEntity::class,
+        LibrarySourceEntity::class,
     ],
     version = 4,
     exportSchema = true,
@@ -121,6 +124,7 @@ abstract class WallDatabase : RoomDatabase() {
     abstract fun titles(): TitleDao
     abstract fun titlePrefs(): TitlePrefsDao
     abstract fun homeRows(): HomeRowDao
+    abstract fun librarySources(): LibrarySourceDao
 
     companion object {
         val MIGRATION_1_2 = WALL_DATABASE_MIGRATION_1_2
