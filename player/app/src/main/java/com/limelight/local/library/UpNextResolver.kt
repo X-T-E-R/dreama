@@ -149,35 +149,65 @@ object UpNextResolver {
             }
             if (allWorkProgress.isEmpty()) continue
 
-            val eligibleProgress = if (dismissedAt != null) {
-                allWorkProgress.filter { (_, wp) -> wp.updatedAt > dismissedAt }
-            } else {
-                allWorkProgress
-            }
-            if (eligibleProgress.isEmpty()) continue
-
+            val progressOrder = compareBy<Pair<LibraryFileEntity, WatchProgress>>(
+                { it.second.updatedAt },
+                { if (it.first.sourceId in unavailableSourceIds) 0 else 1 },
+                { -(rankBySource[it.first.sourceId] ?: Int.MAX_VALUE) },
+                { it.first.height ?: 0 },
+                { it.first.sizeBytes },
+            )
             val epMetaList = episodesByTitleKey[titleKey].orEmpty()
             val epMetaByNum = epMetaList.associateBy { it.season to it.episode }
 
-            // Priority A: any resumable file in this work (most recently updated wins)
-            val resumable = eligibleProgress
-                .filter { (_, wp) -> LibraryWatchState.isResumable(wp) }
-                .maxWithOrNull(
-                    compareBy<Pair<LibraryFileEntity, WatchProgress>>(
-                        { it.second.updatedAt },
-                        { if (it.first.sourceId in unavailableSourceIds) 0 else 1 },
-                        { -(rankBySource[it.first.sourceId] ?: Int.MAX_VALUE) },
-                        { it.first.height ?: 0 },
-                        { it.first.sizeBytes },
-                    ),
+            // Movies: evaluate the single latest progress across all versions of this work
+            // (a newer watched version supersedes an older resumable version, and vice versa).
+            if (title.kind != TitleKind.SERIES.name) {
+                val latest = allWorkProgress.maxWithOrNull(progressOrder) ?: continue
+                val (file, wp) = latest
+                if (dismissedAt != null && wp.updatedAt <= dismissedAt) continue
+                if (!LibraryWatchState.isResumable(wp)) continue
+                results += UpNextEntry.LibraryWork(
+                    titleKey = titleKey,
+                    title = title,
+                    file = file,
+                    episodeMeta = null,
+                    kind = UpNextCardKind.RESUMABLE,
+                    seasonNumber = null,
+                    episodeNumber = null,
+                    isCrossSeason = false,
+                    progress = wp,
+                    updatedAt = wp.updatedAt,
                 )
+                seenFilePairs += file.sourceId to file.itemId
+                continue
+            }
+
+            // Series: evaluate each episode slot by its single latest progress across versions.
+            val latestBySlot = LinkedHashMap<String, Pair<LibraryFileEntity, WatchProgress>>()
+            for (pair in allWorkProgress) {
+                val slotKey = episodeSlotKey(pair.first)
+                val existing = latestBySlot[slotKey]
+                if (existing == null || progressOrder.compare(pair, existing) > 0) {
+                    latestBySlot[slotKey] = pair
+                }
+            }
+            val eligibleSlots = if (dismissedAt != null) {
+                latestBySlot.values.filter { (_, wp) -> wp.updatedAt > dismissedAt }
+            } else {
+                latestBySlot.values.toList()
+            }
+            if (eligibleSlots.isEmpty()) continue
+
+            // Priority A: any episode slot whose latest progress is resumable (most recently updated wins)
+            val resumable = eligibleSlots
+                .filter { (_, wp) -> LibraryWatchState.isResumable(wp) }
+                .maxWithOrNull(progressOrder)
 
             if (resumable != null) {
                 val (file, wp) = resumable
-                val isSeries = title.kind == TitleKind.SERIES.name
-                val sNum = if (isSeries) (file.season ?: 1) else null
-                val eNum = if (isSeries) file.episode?.takeIf { it > 0 } else null
-                val epMeta = if (sNum != null && eNum != null) epMetaByNum[sNum to eNum] else null
+                val sNum = file.season ?: 1
+                val eNum = file.episode?.takeIf { it > 0 }
+                val epMeta = if (eNum != null) epMetaByNum[sNum to eNum] else null
                 results += UpNextEntry.LibraryWork(
                     titleKey = titleKey,
                     title = title,
@@ -195,9 +225,7 @@ object UpNextResolver {
             }
 
             // Priority B: active series next episode (regular seasons only, watched within 60 days)
-            if (title.kind != TitleKind.SERIES.name) continue
-
-            val latestWatchedRegular = eligibleProgress
+            val latestWatchedRegular = eligibleSlots
                 .filter { (f, wp) ->
                     val s = f.season ?: 1
                     val e = f.episode ?: 0
@@ -230,22 +258,25 @@ object UpNextResolver {
                 .toList()
             if (regularEpisodes.isEmpty()) continue
 
+            fun isSlotWatched(ep: ResolvedEpisode): Boolean {
+                val latestSlot = latestBySlot["ep:${ep.seasonNumber}:${ep.episodeNumber}"] ?: return false
+                return LibraryWatchState.isWatched(latestSlot.second)
+            }
+
             val watchedSeason = latestWatchedRegular.first.season ?: 1
             val watchedEndEp = maxOf(
                 latestWatchedRegular.first.episode ?: 0,
                 latestWatchedRegular.first.episodeEnd ?: 0,
             )
 
-            // Same-season immediate next owned episode, or cross-season Episode 1 of the next owned season.
+            // Same-season first unwatched episode strictly after watchedEndEp; otherwise cross-season
+            // smallest unwatched episode in any later regular season (does not require episode 1).
             val nextSameSeason = regularEpisodes.firstOrNull { ep ->
-                ep.seasonNumber == watchedSeason && ep.episodeNumber > watchedEndEp
+                ep.seasonNumber == watchedSeason && ep.episodeNumber > watchedEndEp && !isSlotWatched(ep)
             }
             val nextEp = nextSameSeason ?: regularEpisodes.firstOrNull { ep ->
-                ep.seasonNumber > watchedSeason && ep.episodeNumber == 1
+                ep.seasonNumber > watchedSeason && !isSlotWatched(ep)
             } ?: continue
-
-            // Must NOT already be watched (on any source/version for this episode slot)
-            if (nextEp.isWatched) continue
 
             results += UpNextEntry.LibraryWork(
                 titleKey = titleKey,
@@ -295,6 +326,15 @@ object UpNextResolver {
             )
             .distinctBy { it.stableKey }
             .take(limit)
+    }
+
+    private fun episodeSlotKey(file: LibraryFileEntity): String {
+        val ep = file.episode
+        return if (ep != null && ep > 0) {
+            "ep:${file.season ?: 1}:$ep"
+        } else {
+            "file:${FileKeyCodec.encode(file.sourceId, file.itemId)}"
+        }
     }
 
     /** Convenience predicate for Detail screen's 「从接下来看移除」 visibility (§3.3). */

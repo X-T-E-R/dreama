@@ -93,6 +93,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
@@ -139,6 +140,13 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     private val webdav = MutableStateFlow(WebDav.load(app)?.let(::WebDavSource))
     val pluginHost: PluginHost = PluginHost.get(app)
     private val pluginSources = MutableStateFlow<List<MediaSource>>(emptyList())
+
+    /**
+     * All currently existing plugin source IDs (BOTH enabled and disabled instances whose package
+     * is still installed). Stays `null` on cold start until the first Room emission completes so
+     * [reconcileHomeRows] never strips stored `src:` rows before plugins finish loading.
+     */
+    private val knownPluginSourceIds = MutableStateFlow<Set<String>?>(null)
 
     private val pluginManager = WallPluginSourceManager(
         scope = viewModelScope,
@@ -193,22 +201,28 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     val discovered = MutableStateFlow<String?>(null)
 
     val continueWatching: StateFlow<Load<List<Resume>>> = combine(
-        WallDatabase.get(app).progress().recent(40), sources,
-    ) { rows, srcs -> rows to srcs }
-        .flatMapLatest { (rows, srcs) ->
+        WallDatabase.get(app).progress().recent(40),
+        sources,
+        LibraryScanner.playbackActive,
+    ) { rows, srcs, playing -> Triple(rows, srcs, playing) }
+        .flatMapLatest { (rows, srcs, playing) ->
+            // Suspend plugin detail() resolution while video playback is active (§3.11.4).
+            if (playing) return@flatMapLatest emptyFlow()
             val db = WallDatabase.get(app)
             val progressDao = db.progress()
             // Skip resolving rows already indexed in active `library_files` (handled directly from
             // Room by `UpNextResolver` with zero live source I/O), keeping plugin & unindexed rows.
             val unindexedRows = withContext(Dispatchers.IO) {
-                val itemIds = rows.map { it.itemId }.distinct()
-                if (itemIds.isEmpty()) {
+                if (rows.isEmpty()) {
                     emptyList()
                 } else {
                     val indexedPairs = HashSet<Pair<String, String>>()
-                    for (chunk in itemIds.chunked(500)) {
-                        for (f in db.libraryFiles().listActiveByItemIds(chunk)) {
-                            indexedPairs.add(f.sourceId to f.itemId)
+                    for ((srcId, group) in rows.groupBy { it.sourceId }) {
+                        val ids = group.map { it.itemId }.distinct()
+                        for (chunk in ids.chunked(500)) {
+                            for (f in db.libraryFiles().listActiveBySourceAndItemIds(srcId, chunk)) {
+                                indexedPairs.add(f.sourceId to f.itemId)
+                            }
                         }
                     }
                     rows.filter { (it.sourceId to it.itemId) !in indexedPairs }
@@ -224,17 +238,19 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 },
             ).map { Load.Ready(it) }
         }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, Load.Loading)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Load.Loading)
 
     private val homeDataSource: HomeLibraryDataSource = object : HomeLibraryDataSource {
         private val db get() = WallDatabase.get(getApplication())
 
         override suspend fun loadUpNext(limit: Int): List<UpNextEntry> = withContext(Dispatchers.IO) {
             val progressRows = db.progress().listRecent(200)
-            val itemIds = progressRows.map { it.itemId }.distinct()
             val matchedFiles = ArrayList<LibraryFileEntity>()
-            for (chunk in itemIds.chunked(500)) {
-                matchedFiles += db.libraryFiles().listActiveByItemIds(chunk)
+            for ((srcId, group) in progressRows.groupBy { it.sourceId }) {
+                val ids = group.map { it.itemId }.distinct()
+                for (chunk in ids.chunked(500)) {
+                    matchedFiles += db.libraryFiles().listActiveBySourceAndItemIds(srcId, chunk)
+                }
             }
             val candidateTitleKeys = matchedFiles.mapNotNull { it.titleKey }.distinct()
             val allWorkFiles = ArrayList<LibraryFileEntity>()
@@ -532,20 +548,20 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             ) { pkgs, insts, pendingIds, _ -> Triple(pkgs, insts, pendingIds) }
                 .collect { (pkgs, insts, pendingIds) ->
                     refreshPluginRepos()
+                    val installedPluginIds = pkgs.mapTo(HashSet()) { it.pluginId }
+                    knownPluginSourceIds.value = insts
+                        .asSequence()
+                        .filter { it.pluginId in installedPluginIds }
+                        .mapTo(HashSet()) { PluginMediaSource.sourceIdFor(it.instanceId) }
                     val reconciled = pluginManager.reconcile(pkgs, insts, pendingIds)
+                    // Clear transient in-memory runtime caches only; disabled plugins keep their
+                    // persisted `home_rows` order/toggles and plugin favorites so re-enabling
+                    // restores everything intact (actual deletion happens in deletePluginInstance
+                    // and uninstallPlugin).
                     reconciled.removedSourceIds.forEach {
                         shelves.remove(it)
                         cachedPluginShelves.remove(it)
                         searchAggregator.invalidateSourceCache(it)
-                    }
-                    if (reconciled.removedSourceIds.isNotEmpty()) {
-                        withContext(Dispatchers.IO) {
-                            val db = WallDatabase.get(app)
-                            reconciled.removedSourceIds.forEach { removedId ->
-                                db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(removedId))
-                                db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(removedId))
-                            }
-                        }
                     }
                     reconciled.changedSourceIds.forEach { searchAggregator.invalidateSourceCache(it) }
                     pluginSources.value = reconciled.sources
@@ -668,6 +684,28 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         homeLibraryFeed.requestImmediateRefresh()
     }
 
+    fun clearHomeRowHover(rowId: String) {
+        viewModelScope.launch {
+            homeLibraryFeed.clearRowHoverAndFlush(rowId)
+        }
+    }
+
+    fun clearAllHomeHovers() {
+        viewModelScope.launch {
+            homeLibraryFeed.clearAllHovers()
+        }
+    }
+
+    /** Called when Home enters composition: clears any stale hovers and applies buffered updates. */
+    fun onHomeScreenEntered() {
+        viewModelScope.launch {
+            homeLibraryFeed.clearAllHovers()
+            if (homeLibraryFeed.state.value.loadedOnce) {
+                homeLibraryFeed.requestImmediateRefresh()
+            }
+        }
+    }
+
     /**
      * Collects all plugin source shelf descriptors (preferring live `Load.Ready`, falling back to
      * [cachedPluginShelves] when offline so `home.html#error` and Settings › 首页 stay stable).
@@ -718,15 +756,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         homeRowsMutex.withLock {
             val db = WallDatabase.get(getApplication())
             val stored = db.homeRows().listAll()
-            val activePluginIds = sources.value
-                .asSequence()
-                .filter { it.source.kind == SourceKind.PLUGIN }
-                .mapTo(HashSet()) { it.source.id }
             val discoveredRowIds = buildPluginShelfDescriptors().map { it.rowId }
             val reconciled = HomeRowConfigMerger.reconcile(
                 stored = stored,
                 discoveredPluginRowIds = discoveredRowIds,
-                activeSourceIds = activePluginIds,
+                knownSourceIds = knownPluginSourceIds.value,
             )
             if (reconciled != stored) {
                 db.homeRows().replaceAll(reconciled)
@@ -738,14 +772,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             homeRowsMutex.withLock {
                 val db = WallDatabase.get(getApplication())
-                val activePluginIds = sources.value
-                    .asSequence()
-                    .filter { it.source.kind == SourceKind.PLUGIN }
-                    .mapTo(HashSet()) { it.source.id }
                 val base = HomeRowConfigMerger.reconcile(
                     stored = db.homeRows().listAll(),
                     discoveredPluginRowIds = buildPluginShelfDescriptors().map { it.rowId },
-                    activeSourceIds = activePluginIds,
+                    knownSourceIds = knownPluginSourceIds.value,
                 )
                 val updated = HomeRowConfigMerger.setEnabled(base, rowId, enabled)
                 db.homeRows().replaceAll(updated)
@@ -760,14 +790,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             homeRowsMutex.withLock {
                 val db = WallDatabase.get(getApplication())
-                val activePluginIds = sources.value
-                    .asSequence()
-                    .filter { it.source.kind == SourceKind.PLUGIN }
-                    .mapTo(HashSet()) { it.source.id }
                 val base = HomeRowConfigMerger.reconcile(
                     stored = db.homeRows().listAll(),
                     discoveredPluginRowIds = buildPluginShelfDescriptors().map { it.rowId },
-                    activeSourceIds = activePluginIds,
+                    knownSourceIds = knownPluginSourceIds.value,
                 )
                 val updated = HomeRowConfigMerger.moveUp(base, rowId, visibleRowIds)
                 if (updated != base) {
@@ -781,14 +807,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             homeRowsMutex.withLock {
                 val db = WallDatabase.get(getApplication())
-                val activePluginIds = sources.value
-                    .asSequence()
-                    .filter { it.source.kind == SourceKind.PLUGIN }
-                    .mapTo(HashSet()) { it.source.id }
                 val base = HomeRowConfigMerger.reconcile(
                     stored = db.homeRows().listAll(),
                     discoveredPluginRowIds = buildPluginShelfDescriptors().map { it.rowId },
-                    activeSourceIds = activePluginIds,
+                    knownSourceIds = knownPluginSourceIds.value,
                 )
                 val updated = HomeRowConfigMerger.moveDown(base, rowId, visibleRowIds)
                 if (updated != base) {
@@ -803,7 +825,17 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             homeRowsMutex.withLock {
                 val db = WallDatabase.get(getApplication())
                 val discoveredRowIds = buildPluginShelfDescriptors().map { it.rowId }
-                val defaults = HomeRowConfigMerger.resetDefaults(discoveredRowIds)
+                val known = knownPluginSourceIds.value
+                val preservedDisabled = db.homeRows().listAll()
+                    .asSequence()
+                    .map { it.rowId }
+                    .filter { rid ->
+                        HomeRowConfigMerger.isSourceRow(rid) &&
+                            rid !in discoveredRowIds &&
+                            (known == null || HomeRowConfigMerger.matchSourceId(rid, known) != null)
+                    }
+                    .toList()
+                val defaults = HomeRowConfigMerger.resetDefaults(discoveredRowIds, preservedDisabled)
                 db.homeRows().replaceAll(defaults)
             }
         }
@@ -902,10 +934,25 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun uninstallPlugin(entity: InstalledPluginEntity) {
         val strings = com.limelight.local.stream.AndroidStringLookup(getApplication())
-        withContext(Dispatchers.IO) {
+        val removedSourceIds = withContext(Dispatchers.IO) {
+            val instSourceIds = pluginHost.database.pluginInstances()
+                .listForPlugin(entity.pluginId)
+                .map { PluginMediaSource.sourceIdFor(it.instanceId) }
             PluginInstallGuard.uninstallIfAllowed(pluginHost.packageManager(), entity, strings)
+            val db = WallDatabase.get(getApplication())
+            instSourceIds.forEach { sid ->
+                db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sid))
+                db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
+            }
+            instSourceIds
+        }
+        removedSourceIds.forEach { sid ->
+            shelves.remove(sid)
+            cachedPluginShelves.remove(sid)
         }
         pluginHost.notifyChanged()
+        reconcileHomeRowsAsync()
+        homeLibraryFeed.requestImmediateRefresh()
     }
 
     suspend fun deletePluginInstance(instanceId: String) {

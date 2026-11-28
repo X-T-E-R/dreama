@@ -158,7 +158,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
     var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
-    var movingHomeRowId by rememberSaveable { mutableStateOf<String?>(null) }
     val pendingCategory = nav.pendingSettingsCategory
     LaunchedEffect(pendingCategory) {
         if (pendingCategory != null) {
@@ -166,12 +165,10 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 SETTINGS_CATEGORY_METADATA -> {
                     selectedCategory = SettingsCategory.METADATA
                     metadataSubpage = null
-                    movingHomeRowId = null
                 }
                 SETTINGS_CATEGORY_HOME -> {
                     selectedCategory = SettingsCategory.HOME
                     metadataSubpage = null
-                    movingHomeRowId = null
                 }
             }
         }
@@ -290,9 +287,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     BackHandler(enabled = selectedCategory == SettingsCategory.METADATA && metadataSubpage != null && fixMatchFile == null) {
         metadataSubpage = null
     }
-    BackHandler(enabled = selectedCategory == SettingsCategory.HOME && movingHomeRowId != null) {
-        movingHomeRowId = null
-    }
 
     fun update(block: () -> Unit) {
         block()
@@ -329,7 +323,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 ) {
                     selectedCategory = cat
                     metadataSubpage = null
-                    movingHomeRowId = null
                     resetPoseConfirmed = false
                     resetDmZoneConfirmed = false
                     resetPairingResult = null
@@ -337,30 +330,31 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             }
         }
 
-        // Visible rows for Settings › 首页 (built-ins + currently active plugin shelves)
         val shelfDescriptorsByRowId = remember(pluginShelves) { pluginShelves.associateBy { it.rowId } }
-        val visibleHomeSettingsRows = remember(homeRows, shelfDescriptorsByRowId) {
-            homeRows
-                .sortedBy { it.position }
-                .filter { row -> HomeRowConfigMerger.isBuiltIn(row.rowId) || row.rowId in shelfDescriptorsByRowId }
-        }
-        val visibleHomeRowIdSet = remember(visibleHomeSettingsRows) {
-            visibleHomeSettingsRows.mapTo(HashSet()) { it.rowId }
-        }
-        val activeMovingHomeRow = remember(movingHomeRowId, visibleHomeSettingsRows) {
-            movingHomeRowId?.let { id ->
-                val idx = visibleHomeSettingsRows.indexOfFirst { it.rowId == id }
-                if (idx >= 0) idx to visibleHomeSettingsRows[idx] else null
-            }
-        }
 
-        // Right options pane
+        // Right options pane: Settings › 首页 uses the shared stateful SettingsHomeEditorPane
+        if (selectedCategory == SettingsCategory.HOME) {
+            SettingsHomeEditorPane(
+                rows = homeRows,
+                pluginDescriptors = shelfDescriptorsByRowId,
+                emptyRowIds = emptyBuiltInHomeRowIds,
+                onToggleEnabled = { rowId, next ->
+                    coroutineScope.launch { model.setHomeRowEnabled(rowId, next) }
+                },
+                onMoveUp = { rowId, visibleIds ->
+                    coroutineScope.launch { model.moveHomeRowUp(rowId, visibleIds) }
+                },
+                onMoveDown = { rowId, visibleIds ->
+                    coroutineScope.launch { model.moveHomeRowDown(rowId, visibleIds) }
+                },
+                onResetDefault = {
+                    coroutineScope.launch { model.resetHomeRowsToDefault() }
+                },
+            )
+        } else {
         LazyColumn(
             Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
-            contentPadding = PaddingValues(
-                top = 8.dp,
-                bottom = if (selectedCategory == SettingsCategory.HOME && activeMovingHomeRow != null) 128.dp else 72.dp,
-            ),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 72.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item("cat-heading") {
@@ -402,19 +396,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         Text(
                             headingText,
                             style = WallType.Title,
-                        )
-                    }
-                } else if (selectedCategory == SettingsCategory.HOME) {
-                    Column(modifier = Modifier.padding(bottom = 16.dp)) {
-                        Text(
-                            stringResource(selectedCategory.titleRes),
-                            style = WallType.Title,
-                        )
-                        Text(
-                            stringResource(R.string.settings_home_sub),
-                            style = WallType.Caption,
-                            color = Wall.Text2,
-                            modifier = Modifier.padding(top = 4.dp),
                         )
                     }
                 } else {
@@ -678,50 +659,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     }
                 }
 
-                SettingsCategory.HOME -> {
-                    items(
-                        items = visibleHomeSettingsRows,
-                        key = { "home-row:${it.rowId}" },
-                    ) { row ->
-                        val desc = shelfDescriptorsByRowId[row.rowId]
-                        val isEmpty = if (HomeRowConfigMerger.isBuiltIn(row.rowId)) {
-                            row.rowId in emptyBuiltInHomeRowIds
-                        } else {
-                            desc?.shelf?.items?.isEmpty() != false
-                        }
-                        val label = homeRowDisplayTitle(context, row.rowId, desc)
-                        val sub = homeRowSettingsSubtitle(context, row.rowId, desc, isEmpty)
-                        val isMoving = movingHomeRowId == row.rowId
-                        SettingsHomeRowItem(
-                            title = label,
-                            sub = sub,
-                            enabled = row.enabled,
-                            isMoving = isMoving,
-                            onTogglePick = {
-                                movingHomeRowId = if (isMoving) null else row.rowId
-                            },
-                            onToggleEnabled = { next ->
-                                coroutineScope.launch { model.setHomeRowEnabled(row.rowId, next) }
-                            },
-                            modifier = Modifier.animateItem(
-                                placementSpec = tween(120, easing = Wall.Ease),
-                            ),
-                        )
-                    }
-                    item("home-reset-default") {
-                        Box(Modifier.padding(top = 12.dp)) {
-                            WallButton(
-                                text = stringResource(R.string.settings_home_reset_default),
-                                onClick = {
-                                    movingHomeRowId = null
-                                    coroutineScope.launch { model.resetHomeRowsToDefault() }
-                                },
-                                kind = ButtonKind.Ghost,
-                                small = true,
-                            )
-                        }
-                    }
-                }
+                SettingsCategory.HOME -> Unit
 
                 SettingsCategory.STREAM -> {
                     item("res") {
@@ -2083,6 +2021,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 }
             }
         }
+        }
 
         NavBar(
             selected = null,
@@ -2092,33 +2031,6 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             settingsSelected = true,
             onSearch = nav::openSearch,
         )
-
-        // Fixed bottom move bar for Settings › 首页 (`settings.html#homemove`, §3.11.3, §7):
-        // lives OUTSIDE the LazyColumn so buttons stay completely stationary while rows swap.
-        if (selectedCategory == SettingsCategory.HOME && activeMovingHomeRow != null) {
-            val (movingIdx, movingEntity) = activeMovingHomeRow
-            val movingLabel = homeRowDisplayTitle(
-                context = context,
-                rowId = movingEntity.rowId,
-                descriptor = shelfDescriptorsByRowId[movingEntity.rowId],
-            )
-            SettingsHomeMoveBar(
-                rowTitle = movingLabel,
-                positionOneBased = movingIdx + 1,
-                canMoveUp = movingIdx > 0,
-                canMoveDown = movingIdx in 0 until visibleHomeSettingsRows.lastIndex,
-                onMoveUp = {
-                    coroutineScope.launch { model.moveHomeRowUp(movingEntity.rowId, visibleHomeRowIdSet) }
-                },
-                onMoveDown = {
-                    coroutineScope.launch { model.moveHomeRowDown(movingEntity.rowId, visibleHomeRowIdSet) }
-                },
-                onDone = { movingHomeRowId = null },
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .offset(x = 416.dp, y = (-16).dp),
-            )
-        }
 
         if (showRenameSheet) {
             PhoneInputSheet(
@@ -2405,21 +2317,27 @@ internal fun SettingsHomeMoveBar(
     }
 }
 
-/** Self-contained Settings › 首页 pane used for deterministic Robolectric Compose tests. */
+/**
+ * Stateful Settings › 首页 right pane + stationary bottom move bar (`settings.html#home` / `#homemove`),
+ * mounted directly by [SettingsScreen] and driven directly in Compose tests.
+ */
 @Composable
 internal fun SettingsHomeEditorPane(
     rows: List<HomeRowEntity>,
     pluginDescriptors: Map<String, PluginShelfDescriptor>,
     emptyRowIds: Set<String>,
     onToggleEnabled: (String, Boolean) -> Unit,
-    onMoveUp: (String) -> Unit,
-    onMoveDown: (String) -> Unit,
+    onMoveUp: (rowId: String, visibleRowIds: Set<String>) -> Unit,
+    onMoveDown: (rowId: String, visibleRowIds: Set<String>) -> Unit,
     onResetDefault: () -> Unit,
 ) {
     val context = LocalContext.current
     var movingRowId by rememberSaveable { mutableStateOf<String?>(null) }
     val visibleRows = remember(rows, pluginDescriptors) {
         rows.sortedBy { it.position }.filter { HomeRowConfigMerger.isBuiltIn(it.rowId) || it.rowId in pluginDescriptors }
+    }
+    val visibleRowIdSet = remember(visibleRows) {
+        visibleRows.mapTo(HashSet()) { it.rowId }
     }
     val activeMoving = remember(movingRowId, visibleRows) {
         movingRowId?.let { id ->
@@ -2428,7 +2346,7 @@ internal fun SettingsHomeEditorPane(
         }
     }
     BackHandler(enabled = activeMoving != null) { movingRowId = null }
-    Box(Modifier.fillMaxSize().background(Wall.Bg)) {
+    Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
@@ -2445,7 +2363,7 @@ internal fun SettingsHomeEditorPane(
                     )
                 }
             }
-            items(visibleRows, key = { it.rowId }) { row ->
+            items(visibleRows, key = { "home-row:${it.rowId}" }) { row ->
                 val desc = pluginDescriptors[row.rowId]
                 val isEmpty = if (HomeRowConfigMerger.isBuiltIn(row.rowId)) {
                     row.rowId in emptyRowIds
@@ -2463,7 +2381,7 @@ internal fun SettingsHomeEditorPane(
                     modifier = Modifier.animateItem(placementSpec = tween(120, easing = Wall.Ease)),
                 )
             }
-            item("reset") {
+            item("home-reset-default") {
                 Box(Modifier.padding(top = 12.dp)) {
                     WallButton(
                         text = stringResource(R.string.settings_home_reset_default),
@@ -2484,8 +2402,8 @@ internal fun SettingsHomeEditorPane(
                 positionOneBased = idx + 1,
                 canMoveUp = idx > 0,
                 canMoveDown = idx in 0 until visibleRows.lastIndex,
-                onMoveUp = { onMoveUp(entity.rowId) },
-                onMoveDown = { onMoveDown(entity.rowId) },
+                onMoveUp = { onMoveUp(entity.rowId, visibleRowIdSet) },
+                onMoveDown = { onMoveDown(entity.rowId, visibleRowIdSet) },
                 onDone = { movingRowId = null },
                 modifier = Modifier
                     .align(Alignment.BottomStart)

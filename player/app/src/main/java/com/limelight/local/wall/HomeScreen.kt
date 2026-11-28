@@ -134,14 +134,30 @@ fun HomeScreen(model: WallModel, nav: WallNav) {
             if (load is Load.Failed && src.source.id !in cachedIds) src to load.error else null
         }
     }
+    val loadingPluginSources = remember(pluginLoads, pluginShelves) {
+        val cachedIds = pluginShelves.filter { it.shelf.items.isNotEmpty() }.mapTo(HashSet()) { it.sourceId }
+        pluginLoads.mapNotNull { (src, load) ->
+            if ((load == null || load is Load.Loading) && src.source.id !in cachedIds) src else null
+        }
+    }
     val pluginSourcesSettled = remember(pluginLoads) {
         pluginLoads.none { (_, load) -> load == null || load is Load.Loading }
+    }
+
+    LaunchedEffect(Unit) {
+        model.onHomeScreenEntered()
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            model.clearAllHomeHovers()
+        }
     }
 
     HomeScreenContent(
         homeRows = homeRows,
         libraryState = libraryState,
         pluginShelves = pluginShelves,
+        loadingPluginSources = loadingPluginSources,
         uncachedFailedPluginSources = uncachedFailedPluginSources,
         pluginSourcesSettled = pluginSourcesSettled,
         activeScanSourceName = activeScanEntry?.let { model.sourceDisplayName(it.key) },
@@ -160,6 +176,9 @@ fun HomeScreen(model: WallModel, nav: WallNav) {
         },
         onFlushRow = { rowId ->
             model.homeLibraryFeed.flushRowIfEligible(rowId)
+        },
+        onRowDispose = { rowId ->
+            model.clearHomeRowHover(rowId)
         },
         onPlayUpNext = { entry ->
             when (entry) {
@@ -243,6 +262,7 @@ internal fun HomeScreenContent(
     homeRows: List<HomeRowEntity>,
     libraryState: HomeLibrarySnapshot,
     pluginShelves: List<PluginShelfDescriptor>,
+    loadingPluginSources: List<MediaSource> = emptyList(),
     uncachedFailedPluginSources: List<Pair<MediaSource, Throwable>>,
     pluginSourcesSettled: Boolean,
     activeScanSourceName: String?,
@@ -258,6 +278,7 @@ internal fun HomeScreenContent(
     onRetrySource: (String) -> Unit = {},
     onRowHoverChanged: suspend (rowId: String, hovered: Boolean) -> Boolean = { _, _ -> false },
     onFlushRow: suspend (rowId: String) -> Unit = {},
+    onRowDispose: (rowId: String) -> Unit = {},
     rayLeaveCommitDelayMs: Long = LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS,
     onPlayUpNext: (UpNextEntry) -> Unit,
     onOpenUpNextDetail: (UpNextEntry) -> Unit,
@@ -370,6 +391,7 @@ internal fun HomeScreenContent(
                                 rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                 onRowHoverChanged = onRowHoverChanged,
                                 onFlushRow = onFlushRow,
+                                onRowDispose = onRowDispose,
                                 onPlayUpNext = onPlayUpNext,
                                 onOpenUpNextDetail = onOpenUpNextDetail,
                                 onOpenLibraryTitle = onOpenLibraryTitle,
@@ -415,6 +437,7 @@ internal fun HomeScreenContent(
                                     rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                     onRowHoverChanged = onRowHoverChanged,
                                     onFlushRow = onFlushRow,
+                                    onRowDispose = onRowDispose,
                                     onPlay = onPlayUpNext,
                                 )
                             }
@@ -439,6 +462,7 @@ internal fun HomeScreenContent(
                                     rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                     onRowHoverChanged = onRowHoverChanged,
                                     onFlushRow = onFlushRow,
+                                    onRowDispose = onRowDispose,
                                     onClickTitle = onOpenLibraryTitle,
                                 )
                             }
@@ -452,6 +476,7 @@ internal fun HomeScreenContent(
                                     rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                     onRowHoverChanged = onRowHoverChanged,
                                     onFlushRow = onFlushRow,
+                                    onRowDispose = onRowDispose,
                                     onClickTitle = onOpenLibraryTitle,
                                 )
                             }
@@ -465,6 +490,7 @@ internal fun HomeScreenContent(
                                     rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                     onRowHoverChanged = onRowHoverChanged,
                                     onFlushRow = onFlushRow,
+                                    onRowDispose = onRowDispose,
                                     onClickTitle = onOpenLibraryTitle,
                                 )
                             }
@@ -477,6 +503,7 @@ internal fun HomeScreenContent(
                                     rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                     onRowHoverChanged = onRowHoverChanged,
                                     onFlushRow = onFlushRow,
+                                    onRowDispose = onRowDispose,
                                     onOpenLibraryTitle = onOpenLibraryTitle,
                                     onOpenPluginItem = onOpenPluginItem,
                                 )
@@ -489,6 +516,7 @@ internal fun HomeScreenContent(
                                     rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                                     onRowHoverChanged = onRowHoverChanged,
                                     onFlushRow = onFlushRow,
+                                    onRowDispose = onRowDispose,
                                     onTitleClick = { onOpenLibraryTab(LibraryTab.OTHER) },
                                     onPlay = onPlayOtherVideo,
                                 )
@@ -511,6 +539,13 @@ internal fun HomeScreenContent(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Show skeleton rows for uncached plugin sources still fetching their shelves
+                    for (src in loadingPluginSources) {
+                        item("${src.source.id}/loading") {
+                            HomePluginLoadingRow(sourceName = src.source.name)
                         }
                     }
 
@@ -648,6 +683,7 @@ private fun HomeHeroBlock(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
     onPlayUpNext: (UpNextEntry) -> Unit,
     onOpenUpNextDetail: (UpNextEntry) -> Unit,
     onOpenLibraryTitle: (String) -> Unit,
@@ -813,6 +849,7 @@ private fun HomeHeroBlock(
                 rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
                 onRowHoverChanged = onRowHoverChanged,
                 onFlushRow = onFlushRow,
+                onRowDispose = onRowDispose,
                 onPlay = onPlayUpNext,
                 modifier = Modifier.offset(y = 466.dp).fillMaxWidth(),
             )
@@ -949,10 +986,12 @@ private fun RowRayHoverEffect(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
 ) {
     val rowHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
     val currentHoverCb by rememberUpdatedState(onRowHoverChanged)
     val currentFlushCb by rememberUpdatedState(onFlushRow)
+    val currentDisposeCb by rememberUpdatedState(onRowDispose)
     LaunchedEffect(rowId, rowHovered) {
         val shouldFlush = currentHoverCb(rowId, rowHovered)
         if (!rowHovered && shouldFlush) {
@@ -962,7 +1001,7 @@ private fun RowRayHoverEffect(
     }
     DisposableEffect(rowId) {
         onDispose {
-            // Note: leaving the screen clears hover naturally on next composition
+            currentDisposeCb(rowId)
         }
     }
 }
@@ -975,6 +1014,7 @@ private fun HomeUpNextStandaloneRow(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
     onPlay: (UpNextEntry) -> Unit,
 ) {
     Column(Modifier.padding(top = 44.dp)) {
@@ -986,6 +1026,7 @@ private fun HomeUpNextStandaloneRow(
             rayLeaveCommitDelayMs = rayLeaveCommitDelayMs,
             onRowHoverChanged = onRowHoverChanged,
             onFlushRow = onFlushRow,
+            onRowDispose = onRowDispose,
             onPlay = onPlay,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -1000,12 +1041,13 @@ private fun HomeUpNextLazyRow(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
     onPlay: (UpNextEntry) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val deduped = remember(entries) { entries.distinctBy { it.stableKey } }
     val hoveredKeys = remember { mutableStateMapOf<String, Boolean>() }
-    RowRayHoverEffect(HomeRowIds.UP_NEXT, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow)
+    RowRayHoverEffect(HomeRowIds.UP_NEXT, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow, onRowDispose)
 
     val rowState = rememberLazyListState()
     LazyRow(
@@ -1241,11 +1283,12 @@ private fun HomeMergedPosterRow(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
     onClickTitle: (String) -> Unit,
 ) {
     val deduped = remember(items) { items.distinctBy { it.titleKey } }
     val hoveredKeys = remember(rowId) { mutableStateMapOf<String, Boolean>() }
-    RowRayHoverEffect(rowId, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow)
+    RowRayHoverEffect(rowId, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow, onRowDispose)
 
     Column(Modifier.padding(top = 36.dp)) {
         Row(
@@ -1292,12 +1335,13 @@ private fun HomeFavoritesRow(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
     onOpenLibraryTitle: (String) -> Unit,
     onOpenPluginItem: (MediaSource, Item) -> Unit,
 ) {
     val deduped = remember(items) { items.distinctBy { it.titleKey } }
     val hoveredKeys = remember { mutableStateMapOf<String, Boolean>() }
-    RowRayHoverEffect(HomeRowIds.FAVORITES, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow)
+    RowRayHoverEffect(HomeRowIds.FAVORITES, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow, onRowDispose)
 
     Column(Modifier.padding(top = 36.dp)) {
         SectionTitle(stringResource(R.string.home_section_favorites), Modifier.padding(start = Wall.Margin))
@@ -1375,12 +1419,13 @@ private fun HomeOtherVideosRow(
     rayLeaveCommitDelayMs: Long,
     onRowHoverChanged: suspend (String, Boolean) -> Boolean,
     onFlushRow: suspend (String) -> Unit,
+    onRowDispose: (String) -> Unit,
     onTitleClick: () -> Unit,
     onPlay: (LibraryFileEntity) -> Unit,
 ) {
     val deduped = remember(files) { files.distinctBy { "${it.sourceId}\u0000${it.itemId}" } }
     val hoveredKeys = remember { mutableStateMapOf<String, Boolean>() }
-    RowRayHoverEffect(HomeRowIds.OTHER, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow)
+    RowRayHoverEffect(HomeRowIds.OTHER, hoveredKeys, rayLeaveCommitDelayMs, onRowHoverChanged, onFlushRow, onRowDispose)
 
     Column(Modifier.padding(top = 36.dp)) {
         SectionTitle(
@@ -1559,6 +1604,21 @@ private fun PluginShelfRow(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomePluginLoadingRow(sourceName: String) {
+    Column(Modifier.padding(top = 36.dp)) {
+        SectionTitle(sourceName, Modifier.padding(start = Wall.Margin))
+        Row(
+            modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            repeat(5) {
+                Skeleton(Modifier.size(168.dp, 252.dp), radius = Wall.RadiusPoster)
             }
         }
     }

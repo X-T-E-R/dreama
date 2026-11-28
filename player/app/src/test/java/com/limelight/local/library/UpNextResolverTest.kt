@@ -198,8 +198,9 @@ class UpNextResolverTest {
         val e3 = multiRes.single() as UpNextEntry.LibraryWork
         assertEquals(3, e3.episodeNumber)
 
-        // 4. If next episode is ALREADY watched -> series does NOT appear in Up Next
-        val alreadyWatchedNext = UpNextResolver.resolve(
+        // 4. If immediate next episode is ALREADY watched -> skips ahead to first unwatched (S1E10),
+        //    and returns empty once ALL remaining subsequent episodes are watched!
+        val skippedWatchedNext = UpNextResolver.resolve(
             progressRows = listOf(
                 WatchProgress(LocalVideoSource.ID, "s1e4", "S1E4", 3_000_000L, 3_000_000L, nowMs - 1_000L),
                 WatchProgress(LocalVideoSource.ID, "s1e5", "S1E5", 3_000_000L, 3_000_000L, nowMs - 10_000L),
@@ -210,7 +211,22 @@ class UpNextResolverTest {
             prefsByTitleKey = emptyMap(),
             nowMs = nowMs,
         )
-        assertTrue(alreadyWatchedNext.isEmpty())
+        assertEquals(10, (skippedWatchedNext.single() as UpNextEntry.LibraryWork).episodeNumber)
+
+        val allSubsequentWatched = UpNextResolver.resolve(
+            progressRows = listOf(
+                WatchProgress(LocalVideoSource.ID, "s1e4", "S1E4", 3_000_000L, 3_000_000L, nowMs - 1_000L),
+                WatchProgress(LocalVideoSource.ID, "s1e5", "S1E5", 3_000_000L, 3_000_000L, nowMs - 10_000L),
+                WatchProgress(LocalVideoSource.ID, "s1e10", "S1E10", 3_000_000L, 3_000_000L, nowMs - 20_000L),
+                WatchProgress(LocalVideoSource.ID, "s2e1", "S2E1", 3_000_000L, 3_000_000L, nowMs - 30_000L),
+            ),
+            activeFiles = files,
+            titlesByKey = titles,
+            episodesByTitleKey = emptyMap(),
+            prefsByTitleKey = emptyMap(),
+            nowMs = nowMs,
+        )
+        assertTrue(allSubsequentWatched.isEmpty())
     }
 
     @Test

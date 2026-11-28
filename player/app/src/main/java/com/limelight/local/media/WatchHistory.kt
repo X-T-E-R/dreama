@@ -77,8 +77,11 @@ interface WatchProgressDao {
     @Query("SELECT * FROM watch_progress ORDER BY updatedAt DESC LIMIT :limit")
     suspend fun listRecent(limit: Int): List<WatchProgress>
 
-    @Query("SELECT COALESCE(MAX(updatedAt), 0) + COUNT(*) FROM watch_progress")
-    fun observeRevisionSignal(): Flow<Long>
+    @Query(
+        "SELECT CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(updatedAt), 0) || '|' || " +
+            "COALESCE(SUM(positionMs), 0) || '|' || COALESCE(SUM(durationMs), 0) FROM watch_progress",
+    )
+    fun observeRevisionSignal(): Flow<String>
 
     @Query("SELECT * FROM watch_progress WHERE sourceId = :sourceId AND itemId = :itemId")
     suspend fun get(sourceId: String, itemId: String): WatchProgress?

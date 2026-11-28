@@ -13,6 +13,7 @@ import com.limelight.local.media.WebDavSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -81,7 +82,7 @@ class HomeRowsLogicAndRoomTest {
         val seeded = HomeRowConfigMerger.reconcile(
             stored = emptyList(),
             discoveredPluginRowIds = assigned.map { it.first },
-            activeSourceIds = setOf(jfSource),
+            knownSourceIds = setOf(jfSource),
         )
         assertEquals(9, seeded.size)
         assertEquals(
@@ -108,17 +109,17 @@ class HomeRowsLogicAndRoomTest {
         val afterAdd = HomeRowConfigMerger.reconcile(
             stored = reloaded,
             discoveredPluginRowIds = assigned.map { it.first } + embyRow,
-            activeSourceIds = setOf(jfSource, embySource),
+            knownSourceIds = setOf(jfSource, embySource),
         )
         assertEquals(embyRow, afterAdd.last().rowId)
         assertTrue(afterAdd.last().enabled)
         assertEquals(2, afterAdd.indexOfFirst { it.rowId == HomeRowIds.FAVORITES })
 
-        // Removing jfSource prunes its rows cleanly while keeping embySource
+        // Deleting jfSource (no longer in knownSourceIds) prunes its rows cleanly while keeping embySource
         val afterRemove = HomeRowConfigMerger.reconcile(
             stored = afterAdd,
             discoveredPluginRowIds = listOf(embyRow),
-            activeSourceIds = setOf(embySource),
+            knownSourceIds = setOf(embySource),
         )
         assertTrue(afterRemove.none { it.rowId.startsWith(HomeRowIds.sourcePrefix(jfSource)) })
         assertTrue(afterRemove.any { it.rowId == embyRow })
@@ -423,5 +424,202 @@ class HomeRowsLogicAndRoomTest {
         } finally {
             job.cancel()
         }
+    }
+
+    /** Review #2: disabling a plugin hides it without deleting home_rows order/toggle or plugin favorites; re-enabling restores all. */
+    @Test
+    fun disableThenReenablePlugin_preservesHomeRowOrderToggleAndFavorites() = runBlocking {
+        val jfSource = "plugin:jf-disable-test"
+        val latestRow = HomeRowIds.sourceShelf(jfSource, "latest")
+        val animeRow = HomeRowIds.sourceShelf(jfSource, "anime")
+
+        // 1. Plugin enabled: seed rows, move latestRow to top (pos 1) & disable animeRow, favorite a plugin item
+        var rows = HomeRowConfigMerger.reconcile(
+            stored = emptyList(),
+            discoveredPluginRowIds = listOf(latestRow, animeRow),
+            knownSourceIds = setOf(jfSource),
+        )
+        repeat(5) { rows = HomeRowConfigMerger.moveUp(rows, latestRow) }
+        rows = HomeRowConfigMerger.setEnabled(rows, animeRow, false)
+        db.homeRows().replaceAll(rows)
+
+        val favKey = HomeFavoriteSync.setPluginItemFavorite(
+            database = db,
+            sourceId = jfSource,
+            itemId = "jf-item-1",
+            title = "插件收藏电影",
+            year = 2024,
+            isSeries = false,
+            posterUrl = "https://jf.local/p.jpg",
+            backdropUrl = null,
+            favorite = true,
+            nowMs = 5000L,
+        )
+        val savedLatestPos = db.homeRows().listAll().single { it.rowId == latestRow }.position
+
+        // 2. Plugin disabled: no longer produces discoveredPluginRowIds, STILL present in knownSourceIds!
+        val whileDisabled = HomeRowConfigMerger.reconcile(
+            stored = db.homeRows().listAll(),
+            discoveredPluginRowIds = emptyList(),
+            knownSourceIds = setOf(jfSource),
+        )
+        db.homeRows().replaceAll(whileDisabled)
+        // Orphan cleanup while disabled must still protect the favorited plugin cache row
+        db.titles().deleteOrphanTitleRowsOlderThan(Long.MAX_VALUE)
+
+        assertEquals(savedLatestPos, db.homeRows().listAll().single { it.rowId == latestRow }.position)
+        assertFalse(db.homeRows().listAll().single { it.rowId == animeRow }.enabled)
+        assertNotNull(db.titles().get(favKey))
+        assertEquals(5000L, db.titlePrefs().get(favKey)?.favoriteAt)
+
+        // 3. Plugin re-enabled: original order, toggle state, and favorites are ALL restored!
+        val afterReenable = HomeRowConfigMerger.reconcile(
+            stored = db.homeRows().listAll(),
+            discoveredPluginRowIds = listOf(latestRow, animeRow),
+            knownSourceIds = setOf(jfSource),
+        )
+        db.homeRows().replaceAll(afterReenable)
+        val restoredRows = db.homeRows().listAll()
+        assertEquals(savedLatestPos, restoredRows.single { it.rowId == latestRow }.position)
+        assertTrue(restoredRows.single { it.rowId == latestRow }.enabled)
+        assertFalse(restoredRows.single { it.rowId == animeRow }.enabled)
+        assertTrue(db.titles().queryHomeFavorites(30).any { it.titleKey == favKey })
+    }
+
+    /** Review #3: multi-version movies & series SQL judge watched state by latest progress timestamp. */
+    @Test
+    fun multiVersionMovieAndSeriesSql_judgesByLatestProgressTimestamp() = runBlocking {
+        val mWatchedNewer = "tmdb:movie:mv1"
+        val mResumableNewer = "tmdb:movie:mv2"
+        val sWatchedNewer = "tmdb:tv:sv1"
+        db.titles().upsertAll(
+            listOf(
+                TitleEntity(mWatchedNewer, TitleKind.MOVIE.name, title = "新看完电影", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = 3000L),
+                TitleEntity(mResumableNewer, TitleKind.MOVIE.name, title = "重看电影", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = 2000L),
+                TitleEntity(sWatchedNewer, TitleKind.SERIES.name, title = "多版本已看剧", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = 1000L),
+            ),
+        )
+        db.libraryFiles().upsertAll(
+            listOf(
+                LibraryFileEntity(LocalVideoSource.ID, "mv1_a", "/M", "a.mkv", 100, 1, parsedTitle = "mv1", guessKind = GuessKind.MOVIE.name, titleKey = mWatchedNewer, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1),
+                LibraryFileEntity(WebDavSource.ID, "mv1_b", "/M", "b.mkv", 100, 1, parsedTitle = "mv1", guessKind = GuessKind.MOVIE.name, titleKey = mWatchedNewer, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1),
+                LibraryFileEntity(LocalVideoSource.ID, "mv2_a", "/M", "a2.mkv", 100, 1, parsedTitle = "mv2", guessKind = GuessKind.MOVIE.name, titleKey = mResumableNewer, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1),
+                LibraryFileEntity(WebDavSource.ID, "mv2_b", "/M", "b2.mkv", 100, 1, parsedTitle = "mv2", guessKind = GuessKind.MOVIE.name, titleKey = mResumableNewer, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1),
+                LibraryFileEntity(LocalVideoSource.ID, "sv1_a", "/T", "s1e1a.mkv", 100, 1, parsedTitle = "sv1", guessKind = GuessKind.EPISODE.name, titleKey = sWatchedNewer, season = 1, episode = 1, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1),
+                LibraryFileEntity(WebDavSource.ID, "sv1_b", "/T", "s1e1b.mkv", 100, 1, parsedTitle = "sv1", guessKind = GuessKind.EPISODE.name, titleKey = sWatchedNewer, season = 1, episode = 1, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1),
+            ),
+        )
+        // mv1: version B resumable 10d ago, version A watched yesterday -> EXCLUDED from unwatched movies!
+        db.progress().upsert(WatchProgress(WebDavSource.ID, "mv1_b", "mv1", 1_200_000L, 6_000_000L, 1_000L))
+        db.progress().upsert(WatchProgress(LocalVideoSource.ID, "mv1_a", "mv1", 6_000_000L, 6_000_000L, 10_000L))
+        // mv2: version A watched 10d ago, version B resumable yesterday -> INCLUDED in unwatched movies!
+        db.progress().upsert(WatchProgress(LocalVideoSource.ID, "mv2_a", "mv2", 6_000_000L, 6_000_000L, 1_000L))
+        db.progress().upsert(WatchProgress(WebDavSource.ID, "mv2_b", "mv2", 1_200_000L, 6_000_000L, 10_000L))
+        // sv1: S1E1 version B resumable 10d ago, version A watched yesterday -> EXCLUDED from unwatched series!
+        db.progress().upsert(WatchProgress(WebDavSource.ID, "sv1_b", "sv1", 600_000L, 3_000_000L, 1_000L))
+        db.progress().upsert(WatchProgress(LocalVideoSource.ID, "sv1_a", "sv1", 3_000_000L, 3_000_000L, 10_000L))
+
+        assertEquals(listOf(mResumableNewer), db.titles().queryHomeUnwatchedMovies(30).map { it.titleKey })
+        assertEquals(listOf(mResumableNewer), db.titles().listExistingUnwatchedMovieKeys(listOf(mWatchedNewer, mResumableNewer)))
+        assertTrue(db.titles().queryHomeUnwatchedSeries(30).isEmpty())
+        assertTrue(db.titles().listExistingUnwatchedSeriesKeys(listOf(sWatchedNewer)).isEmpty())
+    }
+
+    /** Review #5: 20,000-file library + 1,000-episode series linear-time GROUP BY & PK lookup benchmark. */
+    @Test
+    fun largeLibrary20kFilesAnd1000EpisodeSeries_queriesCompleteFast() = runBlocking {
+        val titles = ArrayList<TitleEntity>(500)
+        val files = ArrayList<LibraryFileEntity>(20_000)
+        val progress = ArrayList<WatchProgress>(2_500)
+
+        // 1. 1,000-episode series with 2 versions per episode (2,000 files), 999 watched + ep 1000 unwatched -> UNWATCHED
+        val megaUnwatched = "tmdb:tv:mega_unwatched"
+        titles += TitleEntity(megaUnwatched, TitleKind.SERIES.name, title = "千集未看完", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = 999_999L)
+        for (ep in 1..1000) {
+            val s = ((ep - 1) / 100) + 1
+            val e = ((ep - 1) % 100) + 1
+            val lId = "mu_l_$ep"
+            val wId = "mu_w_$ep"
+            files += LibraryFileEntity(LocalVideoSource.ID, lId, "/TV/Mega1", "e$ep.mkv", 100, 1, parsedTitle = "Mega1", guessKind = GuessKind.EPISODE.name, titleKey = megaUnwatched, season = s, episode = e, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = ep.toLong(), lastSeenAt = ep.toLong())
+            files += LibraryFileEntity(WebDavSource.ID, wId, "/TV/Mega1", "e$ep.mkv", 100, 1, parsedTitle = "Mega1", guessKind = GuessKind.EPISODE.name, titleKey = megaUnwatched, season = s, episode = e, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = ep.toLong(), lastSeenAt = ep.toLong())
+            if (ep <= 999) {
+                progress += WatchProgress(LocalVideoSource.ID, lId, "e$ep", 2_500_000L, 2_500_000L, 10_000L + ep)
+            }
+        }
+
+        // 2. 1,000-episode series ALL watched (1,000 files) -> WATCHED (excluded!)
+        val megaWatched = "tmdb:tv:mega_watched"
+        titles += TitleEntity(megaWatched, TitleKind.SERIES.name, title = "千集已看完", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = 1_000_000L)
+        for (ep in 1..1000) {
+            val s = ((ep - 1) / 100) + 1
+            val e = ((ep - 1) % 100) + 1
+            val id = "mw_$ep"
+            files += LibraryFileEntity(LocalVideoSource.ID, id, "/TV/Mega2", "e$ep.mkv", 100, 1, parsedTitle = "Mega2", guessKind = GuessKind.EPISODE.name, titleKey = megaWatched, season = s, episode = e, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = ep.toLong(), lastSeenAt = ep.toLong())
+            progress += WatchProgress(LocalVideoSource.ID, id, "e$ep", 2_500_000L, 2_500_000L, 20_000L + ep)
+        }
+
+        // 3. Fill remaining 17,000 files across 340 series (50 eps each) + movies to reach 20,000 files total
+        for (showIdx in 1..300) {
+            val tk = "tmdb:tv:s_$showIdx"
+            titles += TitleEntity(tk, TitleKind.SERIES.name, title = "Series $showIdx", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = showIdx.toLong() * 100L)
+            for (ep in 1..50) {
+                files += LibraryFileEntity(LocalVideoSource.ID, "s${showIdx}_e$ep", "/TV/$showIdx", "e$ep.mkv", 100, 1, parsedTitle = "S$showIdx", guessKind = GuessKind.EPISODE.name, titleKey = tk, season = 1, episode = ep, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1)
+            }
+        }
+        for (mIdx in 1..2000) {
+            val tk = "tmdb:movie:m_$mIdx"
+            titles += TitleEntity(tk, TitleKind.MOVIE.name, title = "Movie $mIdx", language = "zh-CN", provider = "TMDB", fetchedAt = 1, addedAt = 1, lastAddedAt = mIdx.toLong() * 10L)
+            files += LibraryFileEntity(LocalVideoSource.ID, "m_$mIdx", "/Movies", "m$mIdx.mkv", 100, 1, parsedTitle = "M$mIdx", guessKind = GuessKind.MOVIE.name, titleKey = tk, matchState = MatchState.MATCHED.name, matchSource = MatchSource.TMDB.name, confidence = 1f, locked = false, firstSeenAt = 1, lastSeenAt = 1)
+        }
+        assertEquals(20_000, files.size)
+
+        db.titles().upsertAll(titles)
+        for (chunk in files.chunked(2000)) db.libraryFiles().upsertAll(chunk)
+        for (wp in progress) db.progress().upsert(wp)
+
+        val t0 = System.nanoTime()
+        val seriesRows = db.titles().queryHomeUnwatchedSeries(HomeRowLimits.SERIES)
+        val seriesMs = (System.nanoTime() - t0) / 1_000_000L
+
+        val t1 = System.nanoTime()
+        val existingSeries = db.titles().listExistingUnwatchedSeriesKeys(listOf(megaUnwatched, megaWatched, "tmdb:tv:s_1"))
+        val existingSeriesMs = (System.nanoTime() - t1) / 1_000_000L
+
+        val t2 = System.nanoTime()
+        val movieRows = db.titles().queryHomeUnwatchedMovies(HomeRowLimits.MOVIES)
+        val moviesMs = (System.nanoTime() - t2) / 1_000_000L
+
+        val t3 = System.nanoTime()
+        val pkLookup = db.libraryFiles().listActiveBySourceAndItemIds(LocalVideoSource.ID, (1..200).map { "mu_l_$it" })
+        val pkLookupMs = (System.nanoTime() - t3) / 1_000_000L
+
+        println("P6_BENCHMARK_20K_SQL: seriesMs=$seriesMs existingSeriesMs=$existingSeriesMs moviesMs=$moviesMs pkLookupMs=$pkLookupMs")
+        assertEquals(30, seriesRows.size)
+        assertEquals(megaUnwatched, seriesRows.first().titleKey)
+        assertTrue(seriesRows.none { it.titleKey == megaWatched })
+        assertEquals(setOf(megaUnwatched, "tmdb:tv:s_1"), existingSeries.toSet())
+        assertEquals(30, movieRows.size)
+        assertEquals(200, pkLookup.size)
+
+        // Generous ceiling proving linear GROUP BY & PK lookup (not O(E^2) or full table scan)
+        assertTrue("queryHomeUnwatchedSeries took ${seriesMs}ms (> 3000ms)", seriesMs < 3000L)
+        assertTrue("listExistingUnwatchedSeriesKeys took ${existingSeriesMs}ms (> 1500ms)", existingSeriesMs < 1500L)
+        assertTrue("queryHomeUnwatchedMovies took ${moviesMs}ms (> 1500ms)", moviesMs < 1500L)
+        assertTrue("listActiveBySourceAndItemIds took ${pkLookupMs}ms (> 500ms)", pkLookupMs < 500L)
+    }
+
+    /** Review minor #20: WatchProgress revision signal does not collide on equal MAX(updatedAt)+COUNT sums. */
+    @Test
+    fun watchProgressRevisionSignal_distinguishesEqualSumMutations() = runBlocking {
+        db.progress().upsert(WatchProgress(LocalVideoSource.ID, "a", "A", 100_000L, 1_000_000L, 1000L))
+        db.progress().upsert(WatchProgress(LocalVideoSource.ID, "b", "B", 100_000L, 1_000_000L, 900L))
+        val sig1 = db.progress().observeRevisionSignal().first()
+
+        // Delete "b" (COUNT 2->1) and bump "a" updatedAt by +1 (MAX 1000->1001): old MAX+COUNT would collide!
+        db.progress().delete(LocalVideoSource.ID, "b")
+        db.progress().upsert(WatchProgress(LocalVideoSource.ID, "a", "A", 100_000L, 1_000_000L, 1001L))
+        val sig2 = db.progress().observeRevisionSignal().first()
+
+        assertTrue("Revision signals must differ: sig1=$sig1 sig2=$sig2", sig1 != sig2)
     }
 }

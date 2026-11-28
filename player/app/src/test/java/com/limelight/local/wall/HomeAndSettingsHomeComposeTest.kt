@@ -117,7 +117,7 @@ class HomeAndSettingsHomeComposeTest {
         val homeRows = HomeRowConfigMerger.reconcile(
             stored = emptyList(),
             discoveredPluginRowIds = listOf(jfRowId),
-            activeSourceIds = setOf("plugin:jf"),
+            knownSourceIds = setOf("plugin:jf"),
         )
 
         val duneTitle = sampleTitle("tmdb:movie:1", TitleKind.MOVIE, "沙丘", 2021)
@@ -281,7 +281,7 @@ class HomeAndSettingsHomeComposeTest {
             HomeRowConfigMerger.reconcile(
                 stored = emptyList(),
                 discoveredPluginRowIds = listOf(jfRowId),
-                activeSourceIds = setOf("plugin:jf"),
+                knownSourceIds = setOf("plugin:jf"),
             ),
         )
         var resetCalled = false
@@ -295,11 +295,11 @@ class HomeAndSettingsHomeComposeTest {
                     onToggleEnabled = { id, enabled ->
                         rows = HomeRowConfigMerger.setEnabled(rows, id, enabled)
                     },
-                    onMoveUp = { id ->
-                        rows = HomeRowConfigMerger.moveUp(rows, id)
+                    onMoveUp = { id, visibleIds ->
+                        rows = HomeRowConfigMerger.moveUp(rows, id, visibleIds)
                     },
-                    onMoveDown = { id ->
-                        rows = HomeRowConfigMerger.moveDown(rows, id)
+                    onMoveDown = { id, visibleIds ->
+                        rows = HomeRowConfigMerger.moveDown(rows, id, visibleIds)
                     },
                     onResetDefault = {
                         resetCalled = true
@@ -445,5 +445,62 @@ class HomeAndSettingsHomeComposeTest {
         composeRule.onNodeWithText("第 2 季第 1 集").assertIsDisplayed()
         composeRule.onNode(verticalList).performScrollToNode(hasText("收藏"))
         composeRule.onNodeWithText("星际穿越").assertIsDisplayed()
+    }
+
+    @Test
+    fun homeScreenContent_rendersLoadingPluginSkeletonRow_andInvokesOnRowDisposeWhenLeavingHome() {
+        val loadingPlugin = fakePluginSource("plugin:emby", "Emby")
+        val disposedRowIds = mutableListOf<String>()
+        var mountHome by mutableStateOf(true)
+        val snap = HomeLibrarySnapshot(
+            loadedOnce = true,
+            recent = listOf(LibraryTitleCardRow("m1", TitleKind.MOVIE.name, "沙丘", 2021, 8.2f, 5000, null, 100L)),
+            nonEmptyRowIds = setOf(HomeRowIds.RECENT),
+        )
+
+        composeRule.setContent {
+            DesignCanvas {
+                if (mountHome) {
+                    HomeScreenContent(
+                        homeRows = HomeRowIds.defaultBuiltInRows(),
+                        libraryState = snap,
+                        pluginShelves = emptyList(),
+                        loadingPluginSources = listOf(loadingPlugin),
+                        uncachedFailedPluginSources = emptyList(),
+                        pluginSourcesSettled = false,
+                        activeScanSourceName = null,
+                        activeScanProgress = null,
+                        homeComputers = emptyList(),
+                        discoveredWebDav = null,
+                        tmdbClient = null,
+                        sourceById = { if (it == "plugin:emby") loadingPlugin else null },
+                        sourceNameFor = { "本机" },
+                        onRowDispose = { disposedRowIds += it },
+                        onPlayUpNext = {},
+                        onOpenUpNextDetail = {},
+                        onOpenLibraryTitle = {},
+                        onPlayOtherVideo = {},
+                        onOpenLibraryTab = {},
+                        onOpenPluginItem = { _, _ -> },
+                        onOpenPluginShelfCategory = {},
+                        onConnectComputer = {},
+                        onOpenCastTab = {},
+                        onOpenEditHome = {},
+                        onEditWebDav = {},
+                        onRequestStorage = {},
+                        navBar = {},
+                    )
+                }
+            }
+        }
+
+        val verticalList = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+        composeRule.onNode(verticalList).performScrollToKey("plugin:emby/loading")
+        composeRule.onNodeWithText("Emby").assertIsDisplayed()
+
+        // Unmount Home -> triggers RowRayHoverEffect onDispose so hovered rows never stay stuck!
+        mountHome = false
+        composeRule.waitForIdle()
+        assertTrue(HomeRowIds.RECENT in disposedRowIds)
     }
 }

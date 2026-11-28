@@ -198,15 +198,21 @@ object HomeRowConfigMerger {
      * Reconciles persisted `home_rows` against the 6 built-in rows and currently discovered plugin
      * source shelves:
      * - Seeds missing built-in rows in exact §3.8.2 order (`other` disabled by default).
-     * - Preserves user ordering & enabled flags for all existing rows belonging to active sources.
-     * - Removes `src:` rows belonging to deleted/disabled sources (`sourceId !in activeSourceIds`).
+     * - Preserves user ordering & enabled flags for all existing built-in and `src:` rows.
+     * - When [knownSourceIds] is `null` (e.g. cold start before plugin instances finish loading
+     *   from Room), ALL stored `src:` rows are preserved untouched so order and disabled flags are
+     *   never lost.
+     * - When [knownSourceIds] is non-null, it MUST contain ALL existing plugin source IDs (both
+     *   enabled and disabled instances); only `src:` rows whose source has actually been deleted
+     *   or uninstalled (`sourceId !in knownSourceIds`) are removed. Disabled sources retain their
+     *   row position and `enabled` flag so re-enabling restores them identically.
      * - Appends newly discovered plugin shelves to the bottom with `enabled = true`.
      * - Normalizes positions sequentially `0..N-1`.
      */
     fun reconcile(
         stored: List<HomeRowEntity>,
         discoveredPluginRowIds: List<String>,
-        activeSourceIds: Set<String>,
+        knownSourceIds: Set<String>? = null,
     ): List<HomeRowEntity> {
         val sortedStored = stored.sortedBy { it.position }
         val result = ArrayList<HomeRowEntity>(sortedStored.size + 8)
@@ -222,9 +228,12 @@ object HomeRowConfigMerger {
                 if (isBuiltIn(row.rowId)) {
                     seen.add(row.rowId)
                     result += row
-                } else if (isSourceRow(row.rowId) && matchSourceId(row.rowId, activeSourceIds) != null) {
-                    seen.add(row.rowId)
-                    result += row
+                } else if (isSourceRow(row.rowId)) {
+                    val keep = knownSourceIds == null || matchSourceId(row.rowId, knownSourceIds) != null
+                    if (keep) {
+                        seen.add(row.rowId)
+                        result += row
+                    }
                 }
             }
             // Seed any missing built-in rows (e.g., if table had partial rows)
@@ -237,7 +246,8 @@ object HomeRowConfigMerger {
 
         // Append newly discovered plugin source rows at the end, default enabled = true (§3.11.3)
         for (rowId in discoveredPluginRowIds) {
-            if (isSourceRow(rowId) && matchSourceId(rowId, activeSourceIds) != null && seen.add(rowId)) {
+            val allowed = isSourceRow(rowId) && (knownSourceIds == null || matchSourceId(rowId, knownSourceIds) != null)
+            if (allowed && seen.add(rowId)) {
                 result += HomeRowEntity(rowId = rowId, position = result.size, enabled = true)
             }
         }
@@ -300,11 +310,22 @@ object HomeRowConfigMerger {
         return normalizePositions(ordered)
     }
 
-    /** Restores exact §3.8.2 defaults followed by currently discovered plugin rows (`enabled = true`). */
-    fun resetDefaults(discoveredPluginRowIds: List<String>): List<HomeRowEntity> {
+    /**
+     * Restores exact §3.8.2 defaults followed by currently discovered plugin rows (`enabled = true`)
+     * plus any preserved source rows for disabled-but-still-installed plugin sources.
+     */
+    fun resetDefaults(
+        discoveredPluginRowIds: List<String>,
+        preservedDisabledSourceRowIds: List<String> = emptyList(),
+    ): List<HomeRowEntity> {
         val out = ArrayList<HomeRowEntity>(HomeRowIds.defaultBuiltInRows())
         val seen = out.mapTo(HashSet()) { it.rowId }
         for (rowId in discoveredPluginRowIds) {
+            if (isSourceRow(rowId) && seen.add(rowId)) {
+                out += HomeRowEntity(rowId = rowId, position = out.size, enabled = true)
+            }
+        }
+        for (rowId in preservedDisabledSourceRowIds) {
             if (isSourceRow(rowId) && seen.add(rowId)) {
                 out += HomeRowEntity(rowId = rowId, position = out.size, enabled = true)
             }
@@ -317,23 +338,47 @@ object HomeRowConfigMerger {
 }
 
 /**
+ * Structural refresh policy for incremental (non-fullReset) background updates on Home rows:
+ * - [HEAD_PREPEND]: merged rows (`最近添加`/`电影`/`剧集`/`其他视频`) prepend newly added items at
+ *   index 0 while preserving existing valid cards' relative order and dropping only DB-confirmed
+ *   removals.
+ * - [STABLE_IN_PLACE]: `接下来看` keeps existing displayed order intact during background refreshes
+ *   (so Hero at index 0 NEVER swaps out mid-browse; newly discovered entries append to tail and
+ *   full timestamp re-sorting runs ONLY on playback exit / explicit full reset).
+ * - [FULL_REPLACE]: replaces order with latest slice on unhovered refresh.
+ */
+enum class HomeRowRefreshMode {
+    HEAD_PREPEND,
+    STABLE_IN_PLACE,
+    FULL_REPLACE,
+}
+
+/**
  * Per-row ray-hover stability controller (`ux-spec.md` §3.11.4):
  * - Same-key metadata / poster URL changes ALWAYS apply in place immediately (real posters
  *   cross-fade in 240 ms without changing card position or key).
- * - While `isHovered == true`, ALL structural changes (head prepends, removals, key migrations,
+ * - While `isHovered == true`, ALL structural changes (prepends, removals, key migrations,
  *   or ordering changes) are buffered instead of mutating displayed positions.
  * - When the ray leaves the row (`isHovered == false`, after caller's 300 ms delay), [flushPending]
  *   commits all buffered structural changes in ONE atomic swap.
- * - When [headPrependOnly] is `true` (merged shelves like 最近添加/电影/剧集/收藏/其他视频), new
- *   items ONLY prepend at index 0 and existing valid cards keep their relative order (never
- *   shuffling mid-row); deletions ONLY happen when explicitly confirmed absent in
- *   [confirmedRemovedKeys] (authoritative DB existence check, never window-slice guessing!).
+ * - [trackedKeys] returns the union of displayed and buffered keys so deletions that happen while
+ *   a row is hovered are confirmed and purged from [pendingTarget] before flush.
  */
 class RayBufferedHomeRowController<T>(
     private val keyOf: (T) -> String,
     private val maxItems: Int,
-    private val headPrependOnly: Boolean = true,
+    private val refreshMode: HomeRowRefreshMode = HomeRowRefreshMode.HEAD_PREPEND,
 ) {
+    constructor(
+        keyOf: (T) -> String,
+        maxItems: Int,
+        headPrependOnly: Boolean,
+    ) : this(
+        keyOf = keyOf,
+        maxItems = maxItems,
+        refreshMode = if (headPrependOnly) HomeRowRefreshMode.HEAD_PREPEND else HomeRowRefreshMode.FULL_REPLACE,
+    )
+
     var displayed: List<T> = emptyList()
         private set
     var isHovered: Boolean = false
@@ -344,17 +389,26 @@ class RayBufferedHomeRowController<T>(
 
     fun hasPendingBuffer(): Boolean = hasBufferedChanges
 
+    /** Union of displayed keys and buffered pending keys (for authoritative DB removal checks). */
+    fun trackedKeys(): Set<String> {
+        val out = LinkedHashSet<String>((displayed.size + (pendingTarget?.size ?: 0)) * 2)
+        for (item in displayed) out += keyOf(item)
+        pendingTarget?.forEach { out += keyOf(it) }
+        return out
+    }
+
     fun onHoverChanged(hovered: Boolean) {
         isHovered = hovered
     }
 
     /**
-     * Immediately replaces the row when not hovered (e.g. initial load or playback exit recompute);
-     * if currently hovered, updates existing keys in place and buffers the fresh list.
+     * Replaces the row immediately when unhovered (or when [forceCommit] is true, e.g. playback
+     * exit / screen re-entry); while actively hovered with `forceCommit == false`, updates existing
+     * keys in place and buffers the fresh list until hover ends.
      */
-    fun resetToFresh(freshItems: List<T>): List<T> {
+    fun resetToFresh(freshItems: List<T>, forceCommit: Boolean = false): List<T> {
         val clean = freshItems.distinctBy(keyOf).take(maxItems)
-        if (!isHovered || displayed.isEmpty()) {
+        if (forceCommit || !isHovered || displayed.isEmpty()) {
             displayed = clean
             pendingTarget = null
             hasBufferedChanges = false
@@ -374,8 +428,7 @@ class RayBufferedHomeRowController<T>(
     /**
      * Applies an incremental background refresh with authoritative [confirmedRemovedKeys].
      * - Same-key updates (such as posterUrl arriving) apply immediately even while hovered.
-     * - Structural changes (prepends, 1-for-1 key migrations, confirmed removals, or full reorders
-     *   when `!headPrependOnly`) commit immediately when `!isHovered`, or stay buffered until
+     * - Structural changes commit immediately when `!isHovered`, or stay buffered until
      *   [flushPending] when `isHovered`.
      */
     fun applyRefresh(
@@ -438,8 +491,7 @@ class RayBufferedHomeRowController<T>(
         incoming: List<T>,
         confirmedRemovedKeys: Set<String>,
     ): List<T> {
-        if (!headPrependOnly) {
-            // UpNext row: fresh timestamp order, deduplicated and capped
+        if (refreshMode == HomeRowRefreshMode.FULL_REPLACE) {
             return incoming
         }
 
@@ -479,16 +531,21 @@ class RayBufferedHomeRowController<T>(
             }
         }
 
-        // Prepend newly discovered items strictly at index 0 (head-only, §3.11.4)
-        val headNew = ArrayList<T>()
+        // Newly discovered items: HEAD_PREPEND inserts at index 0; STABLE_IN_PLACE appends at tail
+        // so Hero / index 0 never jumps during background scan refreshes.
+        val added = ArrayList<T>()
         for (item in incoming) {
             val k = keyOf(item)
             if (k !in baseKeys && placedKeys.add(k)) {
-                headNew += item
+                added += item
             }
         }
 
-        val combined = if (headNew.isEmpty()) body else headNew + body
+        val combined = when {
+            added.isEmpty() -> body
+            refreshMode == HomeRowRefreshMode.STABLE_IN_PLACE -> body + added
+            else -> added + body
+        }
         return combined.take(maxItems)
     }
 }
@@ -545,32 +602,32 @@ class HomeLibraryFeed(
     private val upNextCtrl = RayBufferedHomeRowController<UpNextEntry>(
         keyOf = { it.stableKey },
         maxItems = HomeRowLimits.UP_NEXT,
-        headPrependOnly = false,
+        refreshMode = HomeRowRefreshMode.STABLE_IN_PLACE,
     )
     private val recentCtrl = RayBufferedHomeRowController<LibraryTitleCardRow>(
         keyOf = { it.titleKey },
         maxItems = HomeRowLimits.RECENT,
-        headPrependOnly = true,
+        refreshMode = HomeRowRefreshMode.HEAD_PREPEND,
     )
     private val moviesCtrl = RayBufferedHomeRowController<LibraryTitleCardRow>(
         keyOf = { it.titleKey },
         maxItems = HomeRowLimits.MOVIES,
-        headPrependOnly = true,
+        refreshMode = HomeRowRefreshMode.HEAD_PREPEND,
     )
     private val seriesCtrl = RayBufferedHomeRowController<LibraryTitleCardRow>(
         keyOf = { it.titleKey },
         maxItems = HomeRowLimits.SERIES,
-        headPrependOnly = true,
+        refreshMode = HomeRowRefreshMode.HEAD_PREPEND,
     )
     private val favoritesCtrl = RayBufferedHomeRowController<HomeFavoriteRow>(
         keyOf = { it.titleKey },
         maxItems = HomeRowLimits.FAVORITES,
-        headPrependOnly = false,
+        refreshMode = HomeRowRefreshMode.HEAD_PREPEND,
     )
     private val otherCtrl = RayBufferedHomeRowController<LibraryFileEntity>(
         keyOf = { "${it.sourceId}\u0000${it.itemId}" },
         maxItems = HomeRowLimits.OTHER,
-        headPrependOnly = true,
+        refreshMode = HomeRowRefreshMode.HEAD_PREPEND,
     )
 
     private val _state = MutableStateFlow(HomeLibrarySnapshot())
@@ -582,6 +639,7 @@ class HomeLibraryFeed(
     enum class RefreshTrigger {
         THROTTLED,
         IMMEDIATE_FULL,
+        PLAYBACK_EXIT,
     }
 
     fun requestThrottledRefresh() {
@@ -605,8 +663,8 @@ class HomeLibraryFeed(
             var wasPlaying = playbackActiveFlow.value
             playbackActiveFlow.collect { playing ->
                 if (wasPlaying && !playing) {
-                    // Exiting playback -> recompute once immediately (§3.11.4)
-                    dirtyChannel.trySend(RefreshTrigger.IMMEDIATE_FULL)
+                    // Exiting playback -> clear stale hovers and recompute once immediately (§3.11.4)
+                    dirtyChannel.trySend(RefreshTrigger.PLAYBACK_EXIT)
                 }
                 wasPlaying = playing
             }
@@ -621,35 +679,59 @@ class HomeLibraryFeed(
             for (trigger in dirtyChannel) {
                 if (playbackActiveFlow.value) {
                     playbackActiveFlow.first { !it }
-                    // Drain stale triggers and perform a single fresh recompute after playback
+                    // Drain stale triggers, clear any stale hover state, and perform one fresh recompute after playback
                     while (dirtyChannel.tryReceive().isSuccess) {
                         // drained
                     }
+                    clearAllHovers()
                     refreshNow(fullReset = true)
                     continue
                 }
-                if (trigger == RefreshTrigger.THROTTLED) {
-                    val elapsed = clockMs() - lastRefreshAtMs
-                    if (elapsed < throttleMs) {
-                        delay(throttleMs - elapsed)
+                when (trigger) {
+                    RefreshTrigger.THROTTLED -> {
+                        val elapsed = clockMs() - lastRefreshAtMs
+                        if (elapsed < throttleMs) {
+                            delay(throttleMs - elapsed)
+                        }
+                        // Coalesce burst triggers; upgrade if an immediate/playback-exit arrived while waiting
+                        var nextFull = false
+                        var hadPlaybackExit = false
+                        while (true) {
+                            when (dirtyChannel.tryReceive().getOrNull()) {
+                                null -> break
+                                RefreshTrigger.PLAYBACK_EXIT -> {
+                                    hadPlaybackExit = true
+                                    nextFull = true
+                                }
+                                RefreshTrigger.IMMEDIATE_FULL -> nextFull = true
+                                RefreshTrigger.THROTTLED -> Unit
+                            }
+                        }
+                        if (playbackActiveFlow.value) {
+                            playbackActiveFlow.first { !it }
+                            clearAllHovers()
+                            refreshNow(fullReset = true)
+                        } else {
+                            if (hadPlaybackExit) clearAllHovers()
+                            refreshNow(fullReset = nextFull)
+                        }
                     }
-                    // Coalesce burst triggers; upgrade to IMMEDIATE_FULL if one arrived while waiting
-                    var nextFull = false
-                    while (true) {
-                        val polled = dirtyChannel.tryReceive().getOrNull() ?: break
-                        if (polled == RefreshTrigger.IMMEDIATE_FULL) nextFull = true
-                    }
-                    if (playbackActiveFlow.value) {
-                        playbackActiveFlow.first { !it }
+                    RefreshTrigger.PLAYBACK_EXIT -> {
+                        while (dirtyChannel.tryReceive().isSuccess) {
+                            // drained
+                        }
+                        clearAllHovers()
                         refreshNow(fullReset = true)
-                    } else {
-                        refreshNow(fullReset = nextFull)
                     }
-                } else {
-                    while (dirtyChannel.tryReceive().isSuccess) {
-                        // drained
+                    RefreshTrigger.IMMEDIATE_FULL -> {
+                        var hadPlaybackExit = false
+                        while (true) {
+                            val polled = dirtyChannel.tryReceive().getOrNull() ?: break
+                            if (polled == RefreshTrigger.PLAYBACK_EXIT) hadPlaybackExit = true
+                        }
+                        if (hadPlaybackExit) clearAllHovers()
+                        refreshNow(fullReset = true)
                     }
-                    refreshNow(fullReset = true)
                 }
             }
         } finally {
@@ -663,11 +745,13 @@ class HomeLibraryFeed(
         val enabled = enabledRowIdsProvider()
         // Always check non-empty rows for enabled rows; skip heavy SQL for disabled rows
         try {
-            val upNextFresh = if (HomeRowIds.UP_NEXT in enabled) {
-                dataSource.loadUpNext(HomeRowLimits.UP_NEXT)
+            val upNextFullPool = if (HomeRowIds.UP_NEXT in enabled) {
+                val trackedCount = mutex.withLock { upNextCtrl.trackedKeys().size }
+                dataSource.loadUpNext(maxOf(HomeRowLimits.UP_NEXT, trackedCount + HomeRowLimits.UP_NEXT))
             } else {
                 emptyList()
             }
+            val upNextFresh = upNextFullPool.take(HomeRowLimits.UP_NEXT)
             val recentFresh = if (HomeRowIds.RECENT in enabled) {
                 dataSource.loadRecent(HomeRowLimits.RECENT)
             } else {
@@ -694,14 +778,20 @@ class HomeLibraryFeed(
                 emptyList()
             }
 
-            // Authoritative DB existence confirmation for displayed keys missing from latest slices
-            val (recentMissing, moviesMissing, seriesMissing, favMissing, otherMissing) = mutex.withLock {
-                val rCand = if (HomeRowIds.RECENT in enabled) missingDisplayedKeys(recentCtrl.displayed, recentFresh) { it.titleKey } else emptyList()
-                val mCand = if (HomeRowIds.MOVIES in enabled) missingDisplayedKeys(moviesCtrl.displayed, moviesFresh) { it.titleKey } else emptyList()
-                val sCand = if (HomeRowIds.SERIES in enabled) missingDisplayedKeys(seriesCtrl.displayed, seriesFresh) { it.titleKey } else emptyList()
-                val fCand = if (HomeRowIds.FAVORITES in enabled) missingDisplayedKeys(favoritesCtrl.displayed, favoritesFresh) { it.titleKey } else emptyList()
-                val oCand = if (HomeRowIds.OTHER in enabled) missingDisplayedKeys(otherCtrl.displayed, otherFresh) { "${it.sourceId}\u0000${it.itemId}" } else emptyList()
-                MissingCandidates(rCand, mCand, sCand, fCand, oCand)
+            // Authoritative DB existence confirmation over BOTH displayed AND buffered pending keys
+            val (upNextRemoved, recentMissing, moviesMissing, seriesMissing, favMissing, otherMissing) = mutex.withLock {
+                val uPoolKeys = upNextFullPool.mapTo(HashSet(upNextFullPool.size * 2)) { it.stableKey }
+                val uRemoved = if (HomeRowIds.UP_NEXT in enabled) {
+                    upNextCtrl.trackedKeys().filterTo(LinkedHashSet()) { it !in uPoolKeys }
+                } else {
+                    emptySet()
+                }
+                val rCand = if (HomeRowIds.RECENT in enabled) missingTrackedKeys(recentCtrl.trackedKeys(), recentFresh) { it.titleKey } else emptyList()
+                val mCand = if (HomeRowIds.MOVIES in enabled) missingTrackedKeys(moviesCtrl.trackedKeys(), moviesFresh) { it.titleKey } else emptyList()
+                val sCand = if (HomeRowIds.SERIES in enabled) missingTrackedKeys(seriesCtrl.trackedKeys(), seriesFresh) { it.titleKey } else emptyList()
+                val fCand = if (HomeRowIds.FAVORITES in enabled) missingTrackedKeys(favoritesCtrl.trackedKeys(), favoritesFresh) { it.titleKey } else emptyList()
+                val oCand = if (HomeRowIds.OTHER in enabled) missingTrackedKeys(otherCtrl.trackedKeys(), otherFresh) { "${it.sourceId}\u0000${it.itemId}" } else emptyList()
+                MissingCandidates(uRemoved, rCand, mCand, sCand, fCand, oCand)
             }
 
             val recentRemoved = confirmAbsent(recentMissing) { dataSource.findExistingRecentKeys(it) }
@@ -714,7 +804,7 @@ class HomeLibraryFeed(
                 val upNext = if (fullReset || HomeRowIds.UP_NEXT !in enabled) {
                     upNextCtrl.resetToFresh(upNextFresh)
                 } else {
-                    upNextCtrl.applyRefresh(upNextFresh)
+                    upNextCtrl.applyRefresh(upNextFresh, upNextRemoved)
                 }
                 val recent = if (fullReset || HomeRowIds.RECENT !in enabled) {
                     recentCtrl.resetToFresh(recentFresh)
@@ -776,8 +866,51 @@ class HomeLibraryFeed(
         }
     }
 
+    suspend fun clearRowHoverAndFlush(rowId: String) {
+        mutex.withLock {
+            val ctrl = controllerFor(rowId) ?: return
+            ctrl.onHoverChanged(false)
+            if (ctrl.hasPendingBuffer()) {
+                ctrl.flushPending()
+                publishCurrentLocked()
+            }
+        }
+    }
+
+    /** Clears hover flags on all rows (e.g. leaving Home / exiting playback) and flushes buffered updates. */
+    suspend fun clearAllHovers() {
+        mutex.withLock {
+            var flushedAny = false
+            for (ctrl in allControllers()) {
+                ctrl.onHoverChanged(false)
+                if (ctrl.hasPendingBuffer()) {
+                    ctrl.flushPending()
+                    flushedAny = true
+                }
+            }
+            if (flushedAny) {
+                publishCurrentLocked()
+            }
+        }
+    }
+
     suspend fun hasPendingForRow(rowId: String): Boolean = mutex.withLock {
         controllerFor(rowId)?.hasPendingBuffer() == true
+    }
+
+    private fun allControllers(): List<RayBufferedHomeRowController<*>> =
+        listOf(upNextCtrl, recentCtrl, moviesCtrl, seriesCtrl, favoritesCtrl, otherCtrl)
+
+    private fun publishCurrentLocked() {
+        publishLocked(
+            upNext = upNextCtrl.displayed,
+            recent = recentCtrl.displayed,
+            movies = moviesCtrl.displayed,
+            series = seriesCtrl.displayed,
+            favorites = favoritesCtrl.displayed,
+            other = otherCtrl.displayed,
+            loadError = _state.value.loadError,
+        )
     }
 
     private fun controllerFor(rowId: String): RayBufferedHomeRowController<*>? = when (rowId) {
@@ -820,6 +953,7 @@ class HomeLibraryFeed(
     }
 
     private data class MissingCandidates(
+        val upNextRemoved: Set<String>,
         val recent: List<String>,
         val movies: List<String>,
         val series: List<String>,
@@ -827,16 +961,15 @@ class HomeLibraryFeed(
         val other: List<String>,
     )
 
-    private fun <T> missingDisplayedKeys(
-        displayed: List<T>,
+    private fun <T> missingTrackedKeys(
+        tracked: Set<String>,
         incoming: List<T>,
         keyOf: (T) -> String,
     ): List<String> {
-        if (displayed.isEmpty()) return emptyList()
+        if (tracked.isEmpty()) return emptyList()
         val incomingKeys = incoming.mapTo(HashSet(incoming.size * 2), keyOf)
         val missing = ArrayList<String>()
-        for (item in displayed) {
-            val k = keyOf(item)
+        for (k in tracked) {
             if (k !in incomingKeys) missing += k
         }
         return missing

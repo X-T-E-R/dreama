@@ -343,9 +343,9 @@ interface LibraryFileDao {
     suspend fun listActiveByTitleKeys(titleKeys: List<String>): List<LibraryFileEntity>
 
     @Query(
-        "SELECT * FROM library_files WHERE itemId IN (:itemIds) AND missingSince IS NULL",
+        "SELECT * FROM library_files WHERE sourceId = :sourceId AND itemId IN (:itemIds) AND missingSince IS NULL",
     )
-    suspend fun listActiveByItemIds(itemIds: List<String>): List<LibraryFileEntity>
+    suspend fun listActiveBySourceAndItemIds(sourceId: String, itemIds: List<String>): List<LibraryFileEntity>
 
     @Query(
         "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
@@ -562,95 +562,146 @@ interface TitleDao {
     )
     suspend fun listExistingRecentTitleKeys(titleKeys: List<String>): List<String>
 
-    /** Home 「电影」 row (§3.11.1): merged movies excluding watched movies, newest added first. */
+    /**
+     * Home 「电影」 row (§3.11.1): merged movies excluding watched movies, newest added first.
+     * Multi-version movies are judged in a single O(W) pass by their latest `watch_progress` entry
+     * (`MAX(updatedAt * 2 + isWatched)`).
+     */
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
-            "FROM titles t WHERE t.kind = 'MOVIE' " +
+        "WITH watched_movies AS (" +
+            "SELECT f.titleKey " +
+            "FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey IS NOT NULL AND f.missingSince IS NULL " +
+            "GROUP BY f.titleKey " +
+            "HAVING (MAX(wp.updatedAt * 2 + (" +
+            "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20))) " +
+            "THEN 1 ELSE 0 END" +
+            ")) % 2) = 1" +
+            ") " +
+            "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t " +
+            "LEFT JOIN watched_movies wm ON wm.titleKey = t.titleKey " +
+            "WHERE t.kind = 'MOVIE' " +
+            "AND wm.titleKey IS NULL " +
             "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
-            "AND (" +
-            "NOT EXISTS (" +
-            "SELECT 1 FROM library_files f " +
-            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
-            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
-            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
-            ") OR EXISTS (" +
-            "SELECT 1 FROM library_files f " +
-            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
-            "AND wp.durationMs > 0 AND wp.positionMs >= 30000 " +
-            "AND (wp.durationMs - wp.positionMs) >= MAX(60000, wp.durationMs / 20)" +
-            ")) " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeUnwatchedMovies(limit: Int): List<LibraryTitleCardRow>
 
     @Query(
-        "SELECT t.titleKey FROM titles t WHERE t.kind = 'MOVIE' AND t.titleKey IN (:titleKeys) " +
-            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
-            "AND (" +
-            "NOT EXISTS (" +
-            "SELECT 1 FROM library_files f " +
+        "WITH watched_movies AS (" +
+            "SELECT f.titleKey " +
+            "FROM library_files f " +
             "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
-            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
-            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
-            ") OR EXISTS (" +
-            "SELECT 1 FROM library_files f " +
-            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
-            "AND wp.durationMs > 0 AND wp.positionMs >= 30000 " +
-            "AND (wp.durationMs - wp.positionMs) >= MAX(60000, wp.durationMs / 20)" +
-            "))",
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL " +
+            "GROUP BY f.titleKey " +
+            "HAVING (MAX(wp.updatedAt * 2 + (" +
+            "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20))) " +
+            "THEN 1 ELSE 0 END" +
+            ")) % 2) = 1" +
+            ") " +
+            "SELECT t.titleKey FROM titles t " +
+            "LEFT JOIN watched_movies wm ON wm.titleKey = t.titleKey " +
+            "WHERE t.kind = 'MOVIE' AND t.titleKey IN (:titleKeys) " +
+            "AND wm.titleKey IS NULL " +
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL)",
     )
     suspend fun listExistingUnwatchedMovieKeys(titleKeys: List<String>): List<String>
 
-    /** Home 「剧集」 row (§3.11.1): merged series with at least one unwatched episode slot, newest episode added first. */
+    /**
+     * Home 「剧集」 row (§3.11.1): merged series with at least one unwatched episode slot, newest added first.
+     * Aggregates per `(titleKey, season, episode)` slot in strictly linear O(N) GROUP BY passes
+     * (zero self-joins, zero O(E^2) correlated subqueries) and judges multi-version slots by latest `updatedAt`.
+     */
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
-            "FROM titles t WHERE t.kind = 'SERIES' " +
-            "AND EXISTS (" +
-            "SELECT 1 FROM library_files f " +
-            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
-            "AND (" +
-            "COALESCE(f.season, 1) > 0 " +
-            "OR NOT EXISTS (SELECT 1 FROM library_files fr WHERE fr.titleKey = t.titleKey AND fr.missingSince IS NULL AND COALESCE(fr.season, 1) > 0)" +
+        "WITH series_has_regular AS (" +
+            "SELECT f.titleKey " +
+            "FROM library_files f " +
+            "INNER JOIN titles t ON t.titleKey = f.titleKey AND t.kind = 'SERIES' " +
+            "WHERE f.missingSince IS NULL AND COALESCE(f.season, 1) > 0 " +
+            "GROUP BY f.titleKey" +
+            "), " +
+            "watched_slots AS (" +
+            "SELECT f.titleKey, COALESCE(f.season, 1) AS effSeason, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN f.episode ELSE -1 END AS effEpisode, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN '' ELSE f.sourceId || char(0) || f.itemId END AS unnumberedKey " +
+            "FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey IS NOT NULL AND f.missingSince IS NULL " +
+            "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey " +
+            "HAVING (MAX(wp.updatedAt * 2 + (" +
+            "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20))) " +
+            "THEN 1 ELSE 0 END" +
+            ")) % 2) = 1" +
+            "), " +
+            "eligible_slots AS (" +
+            "SELECT f.titleKey, COALESCE(f.season, 1) AS effSeason, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN f.episode ELSE -1 END AS effEpisode, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN '' ELSE f.sourceId || char(0) || f.itemId END AS unnumberedKey " +
+            "FROM library_files f " +
+            "INNER JOIN titles t ON t.titleKey = f.titleKey AND t.kind = 'SERIES' " +
+            "LEFT JOIN series_has_regular r ON r.titleKey = f.titleKey " +
+            "WHERE f.missingSince IS NULL " +
+            "AND (COALESCE(f.season, 1) > 0 OR r.titleKey IS NULL) " +
+            "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey" +
+            "), " +
+            "unwatched_series AS (" +
+            "SELECT e.titleKey " +
+            "FROM eligible_slots e " +
+            "LEFT JOIN watched_slots w ON w.titleKey = e.titleKey " +
+            "AND w.effSeason = e.effSeason AND w.effEpisode = e.effEpisode AND w.unnumberedKey = e.unnumberedKey " +
+            "GROUP BY e.titleKey " +
+            "HAVING COUNT(*) > COUNT(w.titleKey)" +
             ") " +
-            "AND NOT EXISTS (" +
-            "SELECT 1 FROM library_files f2 " +
-            "INNER JOIN watch_progress wp ON wp.sourceId = f2.sourceId AND wp.itemId = f2.itemId " +
-            "WHERE f2.titleKey = t.titleKey AND f2.missingSince IS NULL " +
-            "AND (" +
-            "(f.episode IS NOT NULL AND f.episode > 0 AND COALESCE(f2.season, 1) = COALESCE(f.season, 1) AND f2.episode = f.episode) " +
-            "OR ((f.episode IS NULL OR f.episode <= 0) AND f2.sourceId = f.sourceId AND f2.itemId = f.itemId)" +
-            ") " +
-            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
-            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
-            ")) " +
+            "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t " +
+            "INNER JOIN unwatched_series u ON u.titleKey = t.titleKey " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeUnwatchedSeries(limit: Int): List<LibraryTitleCardRow>
 
     @Query(
-        "SELECT t.titleKey FROM titles t WHERE t.kind = 'SERIES' AND t.titleKey IN (:titleKeys) " +
-            "AND EXISTS (" +
-            "SELECT 1 FROM library_files f " +
-            "WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
-            "AND (" +
-            "COALESCE(f.season, 1) > 0 " +
-            "OR NOT EXISTS (SELECT 1 FROM library_files fr WHERE fr.titleKey = t.titleKey AND fr.missingSince IS NULL AND COALESCE(fr.season, 1) > 0)" +
+        "WITH series_has_regular AS (" +
+            "SELECT f.titleKey " +
+            "FROM library_files f " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL AND COALESCE(f.season, 1) > 0 " +
+            "GROUP BY f.titleKey" +
+            "), " +
+            "watched_slots AS (" +
+            "SELECT f.titleKey, COALESCE(f.season, 1) AS effSeason, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN f.episode ELSE -1 END AS effEpisode, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN '' ELSE f.sourceId || char(0) || f.itemId END AS unnumberedKey " +
+            "FROM library_files f " +
+            "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL " +
+            "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey " +
+            "HAVING (MAX(wp.updatedAt * 2 + (" +
+            "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
+            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20))) " +
+            "THEN 1 ELSE 0 END" +
+            ")) % 2) = 1" +
+            "), " +
+            "eligible_slots AS (" +
+            "SELECT f.titleKey, COALESCE(f.season, 1) AS effSeason, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN f.episode ELSE -1 END AS effEpisode, " +
+            "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN '' ELSE f.sourceId || char(0) || f.itemId END AS unnumberedKey " +
+            "FROM library_files f " +
+            "INNER JOIN titles t ON t.titleKey = f.titleKey AND t.kind = 'SERIES' " +
+            "LEFT JOIN series_has_regular r ON r.titleKey = f.titleKey " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL " +
+            "AND (COALESCE(f.season, 1) > 0 OR r.titleKey IS NULL) " +
+            "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey" +
             ") " +
-            "AND NOT EXISTS (" +
-            "SELECT 1 FROM library_files f2 " +
-            "INNER JOIN watch_progress wp ON wp.sourceId = f2.sourceId AND wp.itemId = f2.itemId " +
-            "WHERE f2.titleKey = t.titleKey AND f2.missingSince IS NULL " +
-            "AND (" +
-            "(f.episode IS NOT NULL AND f.episode > 0 AND COALESCE(f2.season, 1) = COALESCE(f.season, 1) AND f2.episode = f.episode) " +
-            "OR ((f.episode IS NULL OR f.episode <= 0) AND f2.sourceId = f.sourceId AND f2.itemId = f.itemId)" +
-            ") " +
-            "AND wp.durationMs > 0 AND wp.positionMs > 0 " +
-            "AND (wp.positionMs >= wp.durationMs OR (wp.positionMs >= 30000 AND (wp.durationMs - wp.positionMs) < MAX(60000, wp.durationMs / 20)))" +
-            "))",
+            "SELECT e.titleKey " +
+            "FROM eligible_slots e " +
+            "LEFT JOIN watched_slots w ON w.titleKey = e.titleKey " +
+            "AND w.effSeason = e.effSeason AND w.effEpisode = e.effEpisode AND w.unnumberedKey = e.unnumberedKey " +
+            "GROUP BY e.titleKey " +
+            "HAVING COUNT(*) > COUNT(w.titleKey)",
     )
     suspend fun listExistingUnwatchedSeriesKeys(titleKeys: List<String>): List<String>
 
@@ -958,8 +1009,12 @@ interface TitlePrefsDao {
     @Query("SELECT * FROM title_prefs WHERE titleKey IN (:titleKeys)")
     suspend fun listByKeys(titleKeys: List<String>): List<TitlePrefsEntity>
 
-    @Query("SELECT COUNT(*) FROM title_prefs")
-    fun observeRevisionCount(): Flow<Int>
+    @Query(
+        "SELECT CAST(COUNT(*) AS TEXT) || '|' || COALESCE(SUM(COALESCE(favoriteAt, 0)), 0) || '|' || " +
+            "COALESCE(SUM(COALESCE(upNextDismissedAt, 0)), 0) || '|' || COALESCE(COUNT(preferredSourceId), 0) " +
+            "FROM title_prefs",
+    )
+    fun observeRevisionCount(): Flow<String>
 
     @Upsert
     suspend fun upsert(prefs: TitlePrefsEntity)
