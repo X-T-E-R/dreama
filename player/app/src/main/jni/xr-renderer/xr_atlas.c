@@ -74,3 +74,30 @@ int atlasParse(const unsigned char* data, size_t size, AtlasInfo* out) {
     out->levels = (int)count;
     return out->levels;
 }
+
+int atlasBand(const AtlasInfo* info, int level, uint32_t firstRow, size_t maxBytes,
+              AtlasBand* out) {
+    if (info == NULL || out == NULL || level < 0 || level >= info->levels
+            || info->blockWidth == 0 || info->blockHeight == 0) {
+        return 0;
+    }
+    uint32_t w = atlasLevelSize(info->width, level);
+    uint32_t h = atlasLevelSize(info->height, level);
+    uint32_t cols = (w + info->blockWidth - 1) / info->blockWidth;
+    uint32_t rows = (h + info->blockHeight - 1) / info->blockHeight;
+    if (firstRow >= rows) {
+        return 0;
+    }
+    size_t rowBytes = (size_t)cols * ATLAS_BLOCK_BYTES;
+    size_t fit = maxBytes / rowBytes;
+    uint32_t take = fit < 1 ? 1 : (fit > rows - firstRow ? rows - firstRow : (uint32_t)fit);
+    uint32_t y = firstRow * info->blockHeight;
+    uint32_t end = (firstRow + take) * info->blockHeight;
+    out->y = y;
+    out->width = w;
+    out->height = (end < h ? end : h) - y;
+    out->offset = info->offsets[level] + (size_t)firstRow * rowBytes;
+    out->length = (uint32_t)((size_t)take * rowBytes);
+    out->nextRow = firstRow + take;
+    return 1;
+}

@@ -637,6 +637,102 @@ static void destroyDepthGpuPost(XrCtx* ctx) {
     ctx->gpuEmaIndex = 0;
 }
 
+void depthDeleteSharedGl(XrCtx* ctx) {
+    for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
+        if (ctx->depthFences[i] != NULL) {
+            glDeleteSync(ctx->depthFences[i]);
+            ctx->depthFences[i] = NULL;
+        }
+    }
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        if (ctx->alignDepthFences[i] != NULL) {
+            glDeleteSync(ctx->alignDepthFences[i]);
+            ctx->alignDepthFences[i] = NULL;
+        }
+    }
+    if (ctx->alignDepthTex[0] != 0 && ctx->alignRingSlots > 0) {
+        glDeleteTextures(ctx->alignRingSlots, ctx->alignDepthTex);
+        memset(ctx->alignDepthTex, 0, sizeof(ctx->alignDepthTex));
+    }
+    for (int i = 0; i < DEPTH_PAIRS; i++) {
+        if (ctx->captureFences[i] != NULL) {
+            glDeleteSync(ctx->captureFences[i]);
+            ctx->captureFences[i] = NULL;
+        }
+    }
+    glDeleteBuffers(DEPTH_PAIRS, ctx->depthPbos);
+    memset(ctx->depthPbos, 0, sizeof(ctx->depthPbos));
+}
+
+void depthFreeHeap(XrCtx* ctx) {
+    for (int i = 0; i < DEPTH_PAIRS; i++) {
+        free(ctx->modelInput[i]);
+        ctx->modelInput[i] = NULL;
+        free(ctx->modelOutput[i]);
+        ctx->modelOutput[i] = NULL;
+        free(ctx->pairLuma[i]);
+        ctx->pairLuma[i] = NULL;
+    }
+    depthLogoFree(&ctx->depthLogo);
+    free(ctx->depthUploadBuf);
+    ctx->depthUploadBuf = NULL;
+    free(ctx->depthNorm);
+    ctx->depthNorm = NULL;
+    free(ctx->depthTau);
+    ctx->depthTau = NULL;
+    free(ctx->depthLow);
+    ctx->depthLow = NULL;
+    free(ctx->depthScratch);
+    ctx->depthScratch = NULL;
+    free(ctx->depthLogoFlat);
+    ctx->depthLogoFlat = NULL;
+    free(ctx->depthColSums);
+    ctx->depthColSums = NULL;
+    free(ctx->depthSubRaw);
+    ctx->depthSubRaw = NULL;
+    free(ctx->depthSubTau);
+    ctx->depthSubTau = NULL;
+    free(ctx->depthSubNorm);
+    ctx->depthSubNorm = NULL;
+}
+
+// What the render thread's teardown left when a depth worker outlived it
+// (DepthCtxOrphan on the Java side): the workers' EGL contexts, the shared
+// objects they used, the depth staging and XrCtx itself. Called exactly once,
+// by whichever thread is last: a worker that still has its own context
+// current, or the render thread once every worker has unbound. The session,
+// the swapchains and the render thread's context went in nativeDestroy.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeFreeOrphanedCtx(JNIEnv* env, jclass clazz,
+                                                                  jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->eglDisplay != EGL_NO_DISPLAY) {
+        EGLContext current = eglGetCurrentContext();
+        int stageCurrent = current != EGL_NO_CONTEXT && current == ctx->depthStageContext;
+        int depthCurrent = current != EGL_NO_CONTEXT && current == ctx->depthContext;
+        // Framebuffers belong to the context that made them, so the stage
+        // thread's go only while its own context is current
+        if (stageCurrent) {
+            destroyDepthGpuPost(ctx);
+        }
+        // Everything else is the share group's. With no context of the group
+        // current they go with its last context below instead.
+        if (stageCurrent || depthCurrent) {
+            depthDeleteSharedGl(ctx);
+        }
+        eglMakeCurrent(ctx->eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        // destroyContext releases the thread too
+        destroyContext(ctx, &ctx->depthStageContext, &ctx->depthStagePbuffer);
+        destroyContext(ctx, &ctx->depthContext, &ctx->depthPbuffer);
+    }
+    depthFreeHeap(ctx);
+    xrCtxFree(ctx);
+    LOGW("orphaned XrCtx freed after its depth worker ended");
+}
+
 // Initialises GPU depth post-processing shaders, textures and FBOs on
 // depthStageContext (FBOs are per-context in GLES 3.0 and not shared).
 // PC streaming (!localMedia) leaves its existing CPU path untouched.
@@ -861,7 +957,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUnbindDepthStageContext(JNIEnv
     if (ctx == NULL) {
         return;
     }
-    destroyDepthGpuPost(ctx);
+    // A stage thread that ended before it bound (or whose bind failed) has no
+    // framebuffers of its own, and nothing current to delete them on
+    if (ctx->depthStageContext != EGL_NO_CONTEXT
+            && eglGetCurrentContext() == ctx->depthStageContext) {
+        destroyDepthGpuPost(ctx);
+    }
     unbindContext(ctx, &ctx->depthStageContext, &ctx->depthStagePbuffer);
 }
 

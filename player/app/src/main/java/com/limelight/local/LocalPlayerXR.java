@@ -38,6 +38,7 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.video.DepthPlaybackSignals;
 import com.limelight.binding.video.ScreenReadout;
+import com.limelight.binding.video.XrLeakDiagnostics;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
 import com.limelight.binding.video.XrStartFailure;
@@ -76,7 +77,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.HostnameVerifier;
@@ -119,9 +119,6 @@ public class LocalPlayerXR extends Activity
     // Started again by itself for a picture of another shape, so it does not do so twice
     public static final String EXTRA_RELAUNCHED = "relaunched";
 
-    // One OpenXR session at a time: a player started again waits for the last one's to be gone
-    private static final Semaphore SESSION = new Semaphore(1);
-    private static final long SESSION_WAIT_S = 5;
     // How long a cast's own stream gets to say how big its picture is
     private static final long PROBE_WAIT_MS = 8000;
     // The session's screen keeps its shape; a picture further off than this starts it again
@@ -134,7 +131,6 @@ public class LocalPlayerXR extends Activity
     private volatile XrRenderer renderer;
     // Under life
     private boolean destroyed;
-    private boolean gated;
 
     // Main thread
     private ExoPlayer player;
@@ -244,6 +240,7 @@ public class LocalPlayerXR extends Activity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        XrLeakDiagnostics.onLocalPlayerCreated();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         final PluginLaunchArgs pluginArgs;
@@ -265,18 +262,19 @@ public class LocalPlayerXR extends Activity
             finish();
             return;
         }
+        final Context appContext = getApplicationContext();
         // The cast receiver stays up while a film plays, for a phone to cast to
-        CastReceiver.hold(this);
+        CastReceiver.hold(appContext);
         held = true;
 
-        globalPaletteStore = PaletteStore.defaultGlobalStore(this);
-        videoPaletteStore = PaletteStore.defaultVideoStore(this);
+        globalPaletteStore = PaletteStore.defaultGlobalStore(appContext);
+        videoPaletteStore = PaletteStore.defaultVideoStore(appContext);
         trackLabelStrings = buildTrackLabelStrings();
         paletteThread = new HandlerThread("depth3d-palette");
         paletteThread.start();
         paletteHandler = new Handler(paletteThread.getLooper());
         danmakuManager = new DanmakuSessionManager(
-                this,
+                appContext,
                 buildDanmakuPreviewStrings(),
                 this::openNonPluginSidecarXml,
                 supported -> {
@@ -345,30 +343,30 @@ public class LocalPlayerXR extends Activity
                     });
                     return kotlin.Unit.INSTANCE;
                 },
-                videoUri -> LocalSidecarResolver.discoverSiblingSubtitles(this, videoUri));
+                videoUri -> LocalSidecarResolver.discoverSiblingSubtitles(appContext, videoUri));
         subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
         refreshCoordinator = createPluginRefreshCoordinator();
         initPaletteForIntent(getIntent(), false);
 
         SubtitleDefaultLang prefSubLang = PaletteStore.readGlobal(
                 globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
-        trackSelector = createTrackSelector(this, prefSubLang);
+        trackSelector = createTrackSelector(appContext, prefSubLang);
 
         boolean alignEligibleAtLaunch = AlignedDepthRenderersFactory.isEligibleAtLaunch(
                 uri != null ? uri.getScheme() : null,
-                PreferenceConfiguration.readPreferences(this).vrDepthAligned,
+                PreferenceConfiguration.readPreferences(appContext).vrDepthAligned,
                 XrRenderer.readDebugDepthAlignedOverride());
-        alignRenderersFactory = alignEligibleAtLaunch ? new AlignedDepthRenderersFactory(this) : null;
+        alignRenderersFactory = alignEligibleAtLaunch ? new AlignedDepthRenderersFactory(appContext) : null;
         ExoPlayer.Builder playerBuilder = alignRenderersFactory != null
-                ? new ExoPlayer.Builder(this, alignRenderersFactory)
-                : new ExoPlayer.Builder(this);
+                ? new ExoPlayer.Builder(appContext, alignRenderersFactory)
+                : new ExoPlayer.Builder(appContext);
         if (pluginMode) {
             // Plugin sources NEVER use DefaultHttpDataSource: every manifest, segment,
             // backup URL, and subtitle goes strictly through PluginPlayback + NetworkPolicy.
             player = playerBuilder
                     .setTrackSelector(trackSelector)
                     .build();
-            pluginSession = PluginPlayerSession.create(this);
+            pluginSession = PluginPlayerSession.create(appContext);
         } else {
             // The user agent Android's own MediaPlayer sends, which the WebDAV
             // share always got and which the phones' CDNs take from TV boxes
@@ -377,7 +375,7 @@ public class LocalPlayerXR extends Activity
                     .setAllowCrossProtocolRedirects(true);
             player = playerBuilder
                     .setTrackSelector(trackSelector)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http)))
+                    .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(appContext, http)))
                     .build();
         }
         player.setAudioAttributes(new AudioAttributes.Builder()
@@ -663,7 +661,7 @@ public class LocalPlayerXR extends Activity
             fps = frameRate(uri);
         }
 
-        PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(this);
+        PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(getApplicationContext());
         prefs.enableVrMode = true;
         prefs.width = size[0];
         prefs.height = size[1];
@@ -693,23 +691,6 @@ public class LocalPlayerXR extends Activity
                 return;
             }
         }
-        boolean gate = false;
-        try {
-            gate = SESSION.tryAcquire(SESSION_WAIT_S, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        if (!gate) {
-            LimeLog.warning("depth3d: the last session is still going; starting anyway");
-        }
-        synchronized (life) {
-            if (destroyed) {
-                if (gate) {
-                    SESSION.release();
-                }
-                return;
-            }
-        }
 
         XrRenderer r = new XrRenderer();
         r.setLocalMedia(true);
@@ -719,9 +700,6 @@ public class LocalPlayerXR extends Activity
         r.setInputListener(this);
         r.setSessionListener(this);
         if (!r.start(this, size[0], size[1], prefs)) {
-            if (gate) {
-                SESSION.release();
-            }
             XrStartFailure failure = r.getStartFailure();
             onVrUnavailable(failure != null ? failure : XrStartFailure.unknown());
             return;
@@ -731,16 +709,12 @@ public class LocalPlayerXR extends Activity
             kept = !destroyed;
             if (kept) {
                 renderer = r;
-                gated = gate;
             }
         }
         if (!kept) {
             // Gone while the session started: nothing else would stop it
             r.prepareForStop();
             r.cleanup();
-            if (gate) {
-                SESSION.release();
-            }
             return;
         }
         final TransportBar b = new TransportBar(size[0], size[1]);
@@ -752,6 +726,7 @@ public class LocalPlayerXR extends Activity
     private void sessionUp(XrRenderer r, TransportBar b, int w, int h, boolean check) {
         ExoPlayer p = player;
         if (renderer != r || p == null) {
+            b.release();
             return;
         }
         bar = b;
@@ -787,15 +762,16 @@ public class LocalPlayerXR extends Activity
         DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
         VideoSize curSize = p.getVideoSize();
         DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
-        if (alignRenderersFactory != null) {
+        final AlignedDepthRenderersFactory alignFactory = alignRenderersFactory;
+        if (alignFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
                 if (format != null && format.frameRate > 0f) {
-                    alignRenderersFactory.setContentFps(format.frameRate);
+                    alignFactory.setContentFps(format.frameRate);
                 }
             });
-            alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
-            alignRenderersFactory.attachRenderer(r);
+            alignFactory.setLiveStream(p.isCurrentMediaItemLive());
+            alignFactory.attachRenderer(r);
         }
         surfaceSet = true;
         if (pendingNotice != null) {
@@ -3112,8 +3088,11 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrUnavailable(XrStartFailure failure) {
         LimeLog.warning("depth3d: VR unavailable: " + failure);
+        final int msgRes = (failure != null && failure.isSessionBusy())
+                ? com.limelight.R.string.vr_fail_session_busy
+                : com.limelight.R.string.player_vr_unavailable;
         main.post(() -> {
-            Toast.makeText(this, getString(com.limelight.R.string.player_vr_unavailable), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_LONG).show();
             finish();
         });
     }
@@ -3219,7 +3198,6 @@ public class LocalPlayerXR extends Activity
     protected void onDestroy() {
         super.onDestroy();
         XrRenderer r;
-        boolean gate;
         synchronized (life) {
             if (destroyed) {
                 return;
@@ -3227,72 +3205,138 @@ public class LocalPlayerXR extends Activity
             destroyed = true;
             r = renderer;
             renderer = null;
-            gate = gated;
-            gated = false;
         }
         // Non-blocking flush of any deferred palette writes before shutting down the palette worker
         paletteWorkerClosed = true;
         flushPendingPaletteSavesOnDestroy();
-        DanmakuSessionManager dm = danmakuManager;
-        danmakuManager = null;
-        if (dm != null) {
-            dm.close();
-        }
-        SubtitleSessionManager sm = subtitleManager;
-        subtitleManager = null;
-        if (sm != null) {
-            sm.close();
-        }
-        HandlerThread pt = paletteThread;
-        paletteThread = null;
-        paletteHandler = null;
-        if (pt != null) {
-            pt.quitSafely();
-        }
+
         // A start still waiting on the probe goes on, to find it is gone
         probed.countDown();
-        main.removeCallbacks(barTick);
+        final Intent again = relaunch;
+        relaunch = null;
+        main.removeCallbacksAndMessages(null);
+
         ExoPlayer p = player;
         long pos = position(), dur = duration();
         if (pluginSession != null) {
-            if (relaunch == null) {
+            if (again == null) {
                 pluginSession.reportStopFireAndForget(pos, dur);
             }
             pluginSession.close();
             pluginSession = null;
         }
-        if (alignRenderersFactory != null) {
-            alignRenderersFactory.attachRenderer(null);
-        }
+        refreshCoordinator = null;
+        AlignedDepthRenderersFactory alignFactory = alignRenderersFactory;
+        alignRenderersFactory = null;
         if (p != null) {
             saveProgress();
-            // Before the renderer lets the surface go, which the codec draws into
+            // Stop ExoPlayer completely (including its playback thread & frame-metadata
+            // callbacks) before detaching alignFactory or releasing the XR surface.
+            p.removeListener(events);
+            p.setVideoSurface(null);
             p.release();
             player = null;
         }
+        if (alignFactory != null) {
+            alignFactory.attachRenderer(null);
+        }
+        trackSelector = null;
+        http = null;
+
         // Started again for the same cast: the phone is not told it ended
-        PlayerLink.detach(this, castId, pos, dur, relaunch == null);
+        PlayerLink.detach(this, castId, pos, dur, again == null);
+
+        // Stop the render thread before releasing buffers/managers it could signal
         if (r != null) {
             r.prepareForStop();
             r.cleanup();
         }
-        if (gate) {
-            SESSION.release();
+
+        // Close and clear danmaku & subtitle managers and their bridges so nothing holds XrRenderer
+        DanmakuSessionManager dm = danmakuManager;
+        danmakuManager = null;
+        danmakuBridge = null;
+        if (dm != null) {
+            dm.close();
         }
-        if (held) {
-            held = false;
-            CastReceiver.release(this);
+        SubtitleSessionManager sm = subtitleManager;
+        subtitleManager = null;
+        subtitleBridge = null;
+        if (sm != null) {
+            sm.close();
         }
-        final Intent again = relaunch;
-        if (again != null) {
-            final Context app = getApplicationContext();
-            main.post(() -> {
-                try {
-                    app.startActivity(again);
-                } catch (RuntimeException e) {
-                    LimeLog.warning("depth3d: could not start the player again: " + e);
+
+        // Release paletteRenderer & palette on the palette worker thread, then join briefly
+        HandlerThread pt = paletteThread;
+        Handler ph = paletteHandler;
+        paletteThread = null;
+        paletteHandler = null;
+        if (ph != null) {
+            ph.removeCallbacksAndMessages(null);
+            ph.post(() -> {
+                PaletteRenderer pr = paletteRenderer;
+                paletteRenderer = null;
+                if (pr != null) {
+                    pr.release();
                 }
+                palette = null;
             });
         }
+        if (pt != null) {
+            pt.quitSafely();
+            try {
+                pt.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (pt == null || !pt.isAlive()) {
+            PaletteRenderer pr = paletteRenderer;
+            paletteRenderer = null;
+            if (pr != null) {
+                pr.release();
+            }
+            palette = null;
+        }
+
+        // Now renderThread and paletteThread are stopped; safe to release & drop TransportBar
+        TransportBar b = bar;
+        bar = null;
+        if (b != null) {
+            b.release();
+        }
+
+        globalPaletteStore = null;
+        videoPaletteStore = null;
+        trackLabelStrings = null;
+        latestExternalSubtitles = Collections.emptyList();
+        latestTracks = Tracks.EMPTY;
+        headers = Collections.emptyMap();
+        activeSubtitleTrackIdOnWorker = null;
+        pendingNotice = null;
+        pendingMore = null;
+        errorReason = null;
+        activeDepthModel = null;
+
+        if (held) {
+            held = false;
+            CastReceiver.release(getApplicationContext());
+        }
+        if (again != null) {
+            postRelaunch(main, getApplicationContext(), again);
+        }
+        XrLeakDiagnostics.onLocalPlayerDestroyed(this);
+    }
+
+    // Static so the posted Runnable never captures LocalPlayerXR.this
+    private static void postRelaunch(Handler handler, final Context app, final Intent again) {
+        again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        handler.post(() -> {
+            try {
+                app.startActivity(again);
+            } catch (RuntimeException e) {
+                LimeLog.warning("depth3d: could not start the player again: " + e);
+            }
+        });
     }
 }

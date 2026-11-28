@@ -38,10 +38,10 @@ public final class StreamControlBar {
     private static final int DANGER_BG = 0x38EE8577;
 
     private final StringLookup strings;
-    private final Bitmap bitmap = Bitmap.createBitmap(TEX_W, TEX_H, Bitmap.Config.ARGB_8888);
-    private final Canvas canvas = new Canvas(bitmap);
+    private Bitmap bitmap = Bitmap.createBitmap(TEX_W, TEX_H, Bitmap.Config.ARGB_8888);
+    private Canvas canvas = new Canvas(bitmap);
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final ByteBuffer scratch =
+    private ByteBuffer scratch =
             ByteBuffer.allocateDirect(TEX_W * TEX_H * 4).order(ByteOrder.nativeOrder());
 
     public StreamControlBar(Context context) {
@@ -92,6 +92,9 @@ public final class StreamControlBar {
             boolean poorConnection,
             boolean gamepadMode
     ) {
+        if (bitmap == null || canvas == null || scratch == null || bitmap.isRecycled()) {
+            return null;
+        }
         canvas.drawColor(0, PorterDuff.Mode.SRC);
         canvas.save();
         // OpenGL / OpenXR transport swapchain rows run bottom-up
@@ -182,8 +185,12 @@ public final class StreamControlBar {
     }
 
     public void release() {
-        if (!bitmap.isRecycled()) {
-            bitmap.recycle();
+        Bitmap b = bitmap;
+        bitmap = null;
+        canvas = null;
+        scratch = null;
+        if (b != null && !b.isRecycled()) {
+            b.recycle();
         }
     }
 }

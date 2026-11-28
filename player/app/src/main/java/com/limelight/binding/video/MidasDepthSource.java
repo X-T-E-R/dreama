@@ -197,6 +197,11 @@ public class MidasDepthSource implements DepthSource {
         String activeRuntimeDescription();
     }
 
+    /** Optional cooperative cancellation predicate checked during model startup/warmup/benchmark. */
+    interface CancelCheck {
+        boolean isCancelled();
+    }
+
     private static final FallbackLog DEFAULT_FALLBACK_LOG = new FallbackLog() {
         @Override
         public void warning(String message) {
@@ -369,6 +374,7 @@ public class MidasDepthSource implements DepthSource {
     private int cpuThreads;
     private long loadMs;
     private long lastInferenceNs;
+    private volatile CancelCheck cancelCheck;
 
     public MidasDepthSource(Route route) {
         this(route, -1);
@@ -379,6 +385,15 @@ public class MidasDepthSource implements DepthSource {
         this.avoidCpu = avoidCpu;
         this.activeAsset = route.asset;
         this.activeSize = route.size;
+    }
+
+    public void setCancelCheck(CancelCheck cancelCheck) {
+        this.cancelCheck = cancelCheck;
+    }
+
+    private boolean isCancelled() {
+        CancelCheck check = cancelCheck;
+        return (check != null && check.isCancelled()) || Thread.currentThread().isInterrupted();
     }
 
     /** The model a list_vr_depth_source value names, ZipDepth for anything but MiDaS. */
@@ -1042,6 +1057,9 @@ public class MidasDepthSource implements DepthSource {
     @Override
     public boolean initialize(Context context, ByteBuffer[] inputBuffers,
                               ByteBuffer[] outputBuffers) {
+        if (isCancelled()) {
+            return false;
+        }
         long start = SystemClock.elapsedRealtime();
         int pairs = Math.min(inputBuffers.length, outputBuffers.length);
         if (pairs == 0) {
@@ -1063,6 +1081,9 @@ public class MidasDepthSource implements DepthSource {
 
         activeAsset = route.asset;
         activeSize = route.size;
+        if (isCancelled()) {
+            return false;
+        }
         try {
             model = loadModel(context, activeAsset);
         }
@@ -1070,7 +1091,12 @@ public class MidasDepthSource implements DepthSource {
             LimeLog.severe("Depth model asset unreadable: " + activeAsset + ": " + e.getMessage());
             return false;
         }
-        if (!buildInterpreter(context)) {
+        if (isCancelled() || !buildInterpreter(context)) {
+            release();
+            return false;
+        }
+        if (isCancelled()) {
+            release();
             return false;
         }
         loadMs = SystemClock.elapsedRealtime() - start;
@@ -1099,19 +1125,28 @@ public class MidasDepthSource implements DepthSource {
         }
 
         for (int i = 0; i < WARMUP_RUNS; i++) {
-            if (!estimate()) {
+            if (isCancelled() || !estimate()) {
                 release();
                 return false;
             }
         }
+        if (isCancelled()) {
+            release();
+            return false;
+        }
+        float avgBenchMs = benchmark(interpreter, BENCHMARK_RUNS);
+        if (isCancelled() || avgBenchMs < 0.0f) {
+            release();
+            return false;
+        }
         LimeLog.info("Depth model warmup done, " + runtimeLabel() + " inference "
-                + String.format(Locale.US, "%.1f", benchmark(interpreter, BENCHMARK_RUNS))
+                + String.format(Locale.US, "%.1f", avgBenchMs)
                 + " ms avg over " + BENCHMARK_RUNS + " runs");
 
-        if (gpuAccelerated && BENCHMARK_CPU) {
+        if (gpuAccelerated && BENCHMARK_CPU && !isCancelled()) {
             benchmarkCpuForComparison();
         }
-        return true;
+        return !isCancelled();
     }
 
     /**
@@ -1130,6 +1165,9 @@ public class MidasDepthSource implements DepthSource {
 
             @Override
             public boolean buildFallback(Route fallback) {
+                if (isCancelled()) {
+                    return false;
+                }
                 if (route.backend == Backend.CPU_FP16) {
                     restoreAffinityIfModified();
                     if (!fallback.asset.equals(activeAsset)) {
@@ -1499,6 +1537,9 @@ public class MidasDepthSource implements DepthSource {
         ByteBuffer outBuf = modelOutputBuffer();
         long total = 0;
         for (int i = 0; i < runs; i++) {
+            if (isCancelled()) {
+                return -1.0f;
+            }
             long start = System.nanoTime();
             inBuf.rewind();
             outBuf.rewind();

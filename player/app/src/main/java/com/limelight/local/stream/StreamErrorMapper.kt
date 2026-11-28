@@ -2,6 +2,7 @@ package com.limelight.local.stream
 
 import android.content.Context
 import com.limelight.R
+import com.limelight.binding.video.XrStartFailure
 import com.limelight.nvstream.http.HostHttpResponseException
 import com.limelight.nvstream.http.PairingManager.PairState
 import com.limelight.nvstream.jni.MoonBridge
@@ -48,6 +49,10 @@ object StreamErrorMapper {
     @JvmStatic
     fun forVrUnavailable(context: Context): UserFacingError =
         forVrUnavailable(lookup(context))
+
+    @JvmStatic
+    fun forVrUnavailable(context: Context, failure: XrStartFailure?): UserFacingError =
+        forVrUnavailable(lookup(context), failure)
 
     @JvmStatic
     fun forStageLabel(context: Context, stage: String?): String =
@@ -274,6 +279,17 @@ object StreamErrorMapper {
         title = s.get(R.string.err_vr_unavailable_title),
         detail = s.get(R.string.err_vr_unavailable_detail),
     )
+
+    fun forVrUnavailable(s: StringLookup, failure: XrStartFailure?): UserFacingError =
+        if (failure != null && failure.isSessionBusy()) {
+            UserFacingError(
+                title = s.get(R.string.err_vr_session_busy_title),
+                detail = s.get(R.string.err_vr_session_busy_detail),
+                retryable = true,
+            )
+        } else {
+            forVrUnavailable(s)
+        }
 
     fun forThrowable(s: StringLookup, error: Throwable, contextAction: String): UserFacingError = when (error) {
         is UnknownHostException -> UserFacingError(

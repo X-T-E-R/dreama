@@ -196,6 +196,98 @@ static void checkShipped(const char* name, uint32_t side, int levels) {
     free(data);
 }
 
+// Walks every level of an atlas in bands of at most maxBytes, the way a room
+// atlas goes up a part at a time, and checks the bands tile each level
+// exactly: contiguous in the file and in the picture, on block rows, never
+// more than one row past the cap, and the last one ending at the level's edge.
+// Hands back how many bands it took.
+static int walkBands(const AtlasInfo* info, size_t maxBytes) {
+    int bands = 0;
+    for (int level = 0; level < info->levels; level++) {
+        uint32_t h = atlasLevelSize(info->height, level);
+        uint32_t w = atlasLevelSize(info->width, level);
+        size_t rowBytes = (size_t)((w + info->blockWidth - 1) / info->blockWidth)
+                * ATLAS_BLOCK_BYTES;
+        size_t at = info->offsets[level];
+        size_t sent = 0;
+        uint32_t row = 0;
+        uint32_t y = 0;
+        AtlasBand band;
+        while (atlasBand(info, level, row, maxBytes, &band)) {
+            bands++;
+            CHECK(band.offset == at);
+            CHECK(band.y == y);
+            CHECK(band.y % info->blockHeight == 0);
+            CHECK(band.width == w);
+            CHECK(band.height > 0);
+            CHECK(band.length % rowBytes == 0);
+            CHECK(band.length <= (maxBytes > rowBytes ? maxBytes : rowBytes));
+            CHECK(band.nextRow > row);
+            if (band.y + band.height < h) {
+                // Anything but the last band is whole block rows
+                CHECK(band.height % info->blockHeight == 0);
+                CHECK(band.height / info->blockHeight == band.nextRow - row);
+            }
+            at += band.length;
+            sent += band.length;
+            y += band.height;
+            row = band.nextRow;
+            if (bands > 100000) {
+                CHECK(!"bands never ended");
+                return bands;
+            }
+        }
+        CHECK(sent == info->lengths[level]);
+        CHECK(y == h);
+        // And nothing past the last row
+        CHECK(!atlasBand(info, level, row, maxBytes, &band));
+    }
+    return bands;
+}
+
+static void testBands(void) {
+    unsigned char* data = NULL;
+    AtlasInfo info;
+    // Sides that are not a multiple of the block, so every level's last row
+    // of blocks is cut short
+    size_t size = makeAtlas(100, 37, 6, 6, 7, &data);
+    CHECK(atlasParse(data, size, &info) == 7);
+    // Level 0 is 17 by 7 blocks, 272 bytes a row
+    size_t row0 = 17 * ATLAS_BLOCK_BYTES;
+    // Smaller than a row still sends a row, so it always moves
+    CHECK(walkBands(&info, 1) > 0);
+    CHECK(walkBands(&info, row0) > 0);
+    CHECK(walkBands(&info, row0 * 3 + 5) > 0);
+    // Room for everything sends a level in one band
+    CHECK(walkBands(&info, (size_t)1 << 20) == 7);
+
+    AtlasBand band;
+    CHECK(atlasBand(&info, 0, 0, row0 * 3 + 5, &band));
+    CHECK(band.y == 0 && band.height == 18 && band.length == row0 * 3 && band.nextRow == 3);
+    // The last band of level 0 starts at row 6, pixel 36, and is the one
+    // pixel row left of the picture
+    CHECK(atlasBand(&info, 0, 6, row0 * 3, &band));
+    CHECK(band.y == 36 && band.height == 1 && band.length == row0 && band.nextRow == 7);
+    CHECK(!atlasBand(&info, 0, 7, row0, &band));
+    // Levels the atlas does not have
+    CHECK(!atlasBand(&info, -1, 0, row0, &band));
+    CHECK(!atlasBand(&info, 7, 0, row0, &band));
+    CHECK(!atlasBand(NULL, 0, 0, row0, &band));
+    CHECK(!atlasBand(&info, 0, 0, row0, NULL));
+    free(data);
+
+    // The 4096 set at the part size the renderer sends: level 0 is 683 rows
+    // of 10928 bytes, 95 to a MiB, so eight parts
+    size = makeAtlas(4096, 4096, 6, 6, 13, &data);
+    CHECK(atlasParse(data, size, &info) == 13);
+    CHECK(atlasBand(&info, 0, 0, (size_t)1 << 20, &band));
+    CHECK(band.length == 95u * 10928u && band.nextRow == 95);
+    int bands = walkBands(&info, (size_t)1 << 20);
+    // Eight for level 0, two for level 1, one each for the eleven below
+    CHECK(bands == 8 + 2 + 11);
+    free(data);
+}
+
 static void testShipped(void) {
     const char* rooms[] = { "home_theater", "grand_cinema", "synthwave" };
     for (int i = 0; i < 3; i++) {
@@ -211,6 +303,7 @@ int main(void) {
     testLevelMaths();
     testWellFormed();
     testRefused();
+    testBands();
     testShipped();
     return checksDone("xr_atlas");
 }

@@ -246,6 +246,8 @@
     <string name="err_term_disconnected_detail">电脑可能休眠、关机了，或者网络波动了一下，点重试重新连接。</string>
     <string name="err_vr_unavailable_title">无法进入沉浸式 3D 画面</string>
     <string name="err_vr_unavailable_detail">头显的 3D 显示服务没有响应，请退出应用重新打开后再试。</string>
+    <string name="err_vr_session_busy_title">上一次的 3D 画面还没关闭</string>
+    <string name="err_vr_session_busy_detail">它通常几秒内就会关好，请稍等一下再点重试。</string>
     <string name="err_net_unknown_host_title">找不到这台电脑</string>
     <string name="err_net_unknown_host_detail">请检查输入的地址有没有填错，以及头显和电脑是否在同一个 Wi-Fi。</string>
     <string name="err_net_timeout_title">%1$s超时了</string>

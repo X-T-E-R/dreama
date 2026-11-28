@@ -48,8 +48,8 @@ final class TransportBar {
     private static final float ERR_BACK_X0 = TEX_W - 216f;
     private static final float ERR_BACK_X1 = TEX_W - 32f;
 
-    private final Bitmap bitmap = Bitmap.createBitmap(TEX_W, TEX_H, Bitmap.Config.ARGB_8888);
-    private final Canvas canvas = new Canvas(bitmap);
+    private Bitmap bitmap = Bitmap.createBitmap(TEX_W, TEX_H, Bitmap.Config.ARGB_8888);
+    private Canvas canvas = new Canvas(bitmap);
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final ByteBuffer[] buffers = new ByteBuffer[2];
     private int next;
@@ -197,6 +197,9 @@ final class TransportBar {
                     boolean showAdjustButton, boolean showDanmakuToggle,
                     boolean danmakuOn, boolean paletteOpen,
                     boolean adjustHot, boolean danmakuHot) {
+        if (bitmap == null || canvas == null || bitmap.isRecycled()) {
+            return null;
+        }
         canvas.drawColor(0, PorterDuff.Mode.SRC);
         canvas.save();
         // Texture rows run bottom up
@@ -307,6 +310,9 @@ final class TransportBar {
      */
     ByteBuffer drawError(String reason, String retryLabel, String backLabel,
                          boolean showRetry, boolean retryHot, boolean backHot) {
+        if (bitmap == null || canvas == null || bitmap.isRecycled()) {
+            return null;
+        }
         canvas.drawColor(0, PorterDuff.Mode.SRC);
         canvas.save();
         canvas.translate(0f, TEX_H);
@@ -364,6 +370,18 @@ final class TransportBar {
         bitmap.copyPixelsToBuffer(buf);
         buf.rewind();
         return buf;
+    }
+
+    void release() {
+        Bitmap b = bitmap;
+        bitmap = null;
+        canvas = null;
+        for (int i = 0; i < buffers.length; i++) {
+            buffers[i] = null;
+        }
+        if (b != null && !b.isRecycled()) {
+            b.recycle();
+        }
     }
 
     static String clock(int ms) {
