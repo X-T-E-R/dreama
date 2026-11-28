@@ -131,6 +131,7 @@ public class PanelArtDeliveryAndCopyTest {
         }
         assertEquals(1, sink.exitButtonCount.get());
         assertTrue("Final exit button upload must mark panel art complete", sink.exitMarkComplete.get());
+        assertCompletionSignalledLast(sink);
     }
 
     @Test
@@ -152,6 +153,17 @@ public class PanelArtDeliveryAndCopyTest {
         assertEquals(EXIT_ART_COUNT, sink.exitSheetCounts.size());
         assertEquals(1, sink.exitButtonCount.get());
         assertTrue(sink.exitMarkComplete.get());
+        assertCompletionSignalledLast(sink);
+    }
+
+    // The splash stops waiting on the panels at the delivery that marks them complete, so
+    // that has to be the last one: anything after it would be art the splash lifted without
+    private static void assertCompletionSignalledLast(RecordingSink sink) {
+        assertTrue("Something must have been delivered", sink.deliveries.get() > 1);
+        assertEquals("Completion must be signalled by the last delivery",
+                sink.deliveries.get(), sink.completeAtDelivery.get());
+        assertEquals("Nothing may be delivered after completion",
+                0, sink.deliveredAfterComplete.get());
     }
 
     @Test
@@ -252,9 +264,22 @@ public class PanelArtDeliveryAndCopyTest {
         final Map<Integer, Integer> exitSheetCounts = new HashMap<>();
         final AtomicInteger exitButtonCount = new AtomicInteger();
         final AtomicBoolean exitMarkComplete = new AtomicBoolean();
+        // Every delivery in the order the render thread made them, and which one marked the art
+        // complete, which the splash takes as everything having arrived
+        final AtomicInteger deliveries = new AtomicInteger();
+        final AtomicInteger completeAtDelivery = new AtomicInteger(-1);
+        final AtomicInteger deliveredAfterComplete = new AtomicInteger();
+
+        private void delivered() {
+            deliveries.incrementAndGet();
+            if (exitMarkComplete.get()) {
+                deliveredAfterComplete.incrementAndGet();
+            }
+        }
 
         @Override
         public void uploadPickerGrid(ByteBuffer grid, int cellCount) {
+            delivered();
             assertNotNull(grid);
             assertEquals(PICKER_TEX_W * PICKER_TEX_H * 4, grid.remaining());
             pickerGridCount.incrementAndGet();
@@ -263,6 +288,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadEnvButton(ByteBuffer button, int cellCount) {
+            delivered();
             assertNotNull(button);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, button.remaining());
             envButtonCount.incrementAndGet();
@@ -270,6 +296,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadHandHint(ByteBuffer pixels) {
+            delivered();
             assertNotNull(pixels);
             assertEquals(HINT_TEX_W * HINT_TEX_H * 4, pixels.remaining());
             handHintCount.incrementAndGet();
@@ -277,6 +304,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadCogSheet(int art, ByteBuffer sheet) {
+            delivered();
             assertNotNull(sheet);
             assertEquals(COG_TEX_W * COG_TEX_H * 4, sheet.remaining());
             cogSheetCounts.merge(art, 1, Integer::sum);
@@ -284,6 +312,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadCogButton(ByteBuffer button) {
+            delivered();
             assertNotNull(button);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, button.remaining());
             cogButtonCount.incrementAndGet();
@@ -291,6 +320,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadStereoButtons(ByteBuffer off, ByteBuffer on) {
+            delivered();
             assertNotNull(off);
             assertNotNull(on);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, off.remaining());
@@ -300,6 +330,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadRayButtons(ByteBuffer off, ByteBuffer on) {
+            delivered();
             assertNotNull(off);
             assertNotNull(on);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, off.remaining());
@@ -309,6 +340,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadAimButtons(ByteBuffer off, ByteBuffer on) {
+            delivered();
             assertNotNull(off);
             assertNotNull(on);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, off.remaining());
@@ -318,6 +350,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadPadButtons(ByteBuffer off, ByteBuffer on) {
+            delivered();
             assertNotNull(off);
             assertNotNull(on);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, off.remaining());
@@ -327,6 +360,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadKeyboardSheet(int state, ByteBuffer sheet) {
+            delivered();
             assertNotNull(sheet);
             assertEquals(KB_TEX_W * KB_TEX_H * 4, sheet.remaining());
             kbSheetCounts.merge(state, 1, Integer::sum);
@@ -334,6 +368,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadKeyboardMeta(ByteBuffer button, float[] keyRects, int[][] keyCodes) {
+            delivered();
             assertNotNull(button);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, button.remaining());
             assertNotNull(keyRects);
@@ -345,6 +380,7 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadExitSheet(int zone, ByteBuffer sheet) {
+            delivered();
             assertNotNull(sheet);
             assertEquals(EXIT_TEX_W * EXIT_TEX_H * 4, sheet.remaining());
             exitSheetCounts.merge(zone, 1, Integer::sum);
@@ -352,9 +388,13 @@ public class PanelArtDeliveryAndCopyTest {
 
         @Override
         public void uploadExitButton(ByteBuffer button, boolean markComplete) {
+            delivered();
             assertNotNull(button);
             assertEquals(BUTTON_TEX * BUTTON_TEX * 4, button.remaining());
             exitButtonCount.incrementAndGet();
+            if (markComplete) {
+                completeAtDelivery.set(deliveries.get());
+            }
             exitMarkComplete.set(markComplete);
         }
     }

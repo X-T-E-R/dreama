@@ -31,6 +31,7 @@ import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.preferences.PreferenceConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -396,7 +397,10 @@ class PlayerTeardownRetentionTest {
             ctx,
             XrStartFailure.sessionBusy(5000L, "still closing"),
         )
-        assertEquals(ctx.getString(R.string.vr_fail_session_busy), busyErr.detail)
+        assertEquals(ctx.getString(R.string.err_vr_session_busy_title), busyErr.title)
+        assertEquals(ctx.getString(R.string.err_vr_session_busy_detail), busyErr.detail)
+        // The title says what happened and the detail what to do, so they never read the same
+        assertNotEquals(busyErr.title, busyErr.detail)
         assertTrue(busyErr.retryable)
     }
 

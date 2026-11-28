@@ -41,6 +41,7 @@
 #include "xr_depthmap.h"
 #include "xr_depthalign.h"
 #include "xr_roommesh.h"
+#include "xr_atlas.h"
 #include "xr_layout.h"
 #include "xr_rate.h"
 #include "xr_gate.h"
@@ -1185,6 +1186,24 @@ typedef struct XrCtx {
     // own, and a model arriving for another room drops the atlases it replaces.
     int roomModelStyle;
     int roomTextureStyle[ROOM_MESH_ATLASES_MAX];
+    // Atlases on their way up a band at a time, after each frame, kept out of
+    // the slots until every one the room asks for is in, so a room is never
+    // drawn on half an atlas and the one standing stays drawn meanwhile. A
+    // slot's pending style is set once its last band is in. The cursor is the
+    // one atlas being sent: its slot, its level and block row, and the file it
+    // is read from, by size, so a buffer that is not the one begun is refused.
+    GLuint roomPendingTextures[ROOM_MESH_ATLASES_MAX];
+    int roomPendingStyle[ROOM_MESH_ATLASES_MAX];
+    int roomPendingActive;
+    int roomPendingSlot;
+    int roomPendingCursorStyle;
+    int roomPendingLevel;
+    uint32_t roomPendingRow;
+    int roomPendingParts;
+    size_t roomPendingSize;
+    AtlasInfo roomPendingInfo;
+    int64_t roomPendingStartedNs;
+    int64_t roomPendingCallsNs;
     GLuint roomWhiteTexture;
     float roomTexMix;
     float roomDim;
@@ -2366,6 +2385,14 @@ void updateEyeSeparationFromViews(XrCtx* ctx, const XrView views[ROOM_EYES]);
 // xr_depth.c: the depth model staging and the stage thread's uploads
 int initDepthModel(XrCtx* ctx);
 void waitForDepthSlot(XrCtx* ctx);
+// The share-group objects the depth workers use (fences, the aligned depth
+// ring, the readback buffers). Needs a context of the group current.
+void depthDeleteSharedGl(XrCtx* ctx);
+// The depth staging on the heap. Any thread, once no worker can read it.
+void depthFreeHeap(XrCtx* ctx);
+
+// xr_session.c: the last of XrCtx, once nothing else holds it
+void xrCtxFree(XrCtx* ctx);
 
 // xr_ambilight.c: the frame colour sample, letterbox detection and the glow
 int initAmbilight(XrCtx* ctx);

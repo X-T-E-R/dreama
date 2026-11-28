@@ -820,38 +820,26 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     if (!depthStillRunning) {
         // The depth threads have been joined by now, but a slot published after
         // the frame loop last sampled it still carries a fence nothing waited on,
-        // and so does a capture the stage thread never got to
-        for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
-            if (ctx->depthFences[i] != NULL) {
-                glDeleteSync(ctx->depthFences[i]);
-            }
-        }
-        for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
-            if (ctx->alignDepthFences[i] != NULL) {
-                glDeleteSync(ctx->alignDepthFences[i]);
-            }
-        }
-        if (ctx->alignDepthTex[0] != 0 && ctx->alignRingSlots > 0) {
-            glDeleteTextures(ctx->alignRingSlots, ctx->alignDepthTex);
-        }
-        if (ctx->depthBarFence != NULL) {
-            glDeleteSync(ctx->depthBarFence);
-        }
-        if (ctx->depthBarFbo != 0) {
-            glDeleteFramebuffers(1, &ctx->depthBarFbo);
-        }
-        if (ctx->depthBarTexture != 0) {
-            glDeleteTextures(1, &ctx->depthBarTexture);
-        }
-        if (ctx->depthBarPbo != 0) {
-            glDeleteBuffers(1, &ctx->depthBarPbo);
-        }
-        for (int i = 0; i < DEPTH_PAIRS; i++) {
-            if (ctx->captureFences[i] != NULL) {
-                glDeleteSync(ctx->captureFences[i]);
-            }
-        }
-        glDeleteBuffers(DEPTH_PAIRS, ctx->depthPbos);
+        // and so does a capture the stage thread never got to. A worker still
+        // running keeps these, and the last one out deletes them.
+        depthDeleteSharedGl(ctx);
+    }
+    // The bar detector is the frame loop's alone, so it goes either way
+    if (ctx->depthBarFence != NULL) {
+        glDeleteSync(ctx->depthBarFence);
+        ctx->depthBarFence = NULL;
+    }
+    if (ctx->depthBarFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->depthBarFbo);
+        ctx->depthBarFbo = 0;
+    }
+    if (ctx->depthBarTexture != 0) {
+        glDeleteTextures(1, &ctx->depthBarTexture);
+        ctx->depthBarTexture = 0;
+    }
+    if (ctx->depthBarPbo != 0) {
+        glDeleteBuffers(1, &ctx->depthBarPbo);
+        ctx->depthBarPbo = 0;
     }
 
     // Clean up render-thread-owned aligned-ring GL resources
@@ -869,22 +857,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     glDeleteBuffers(1, &ctx->ambiDetectPbo);
 
     if (!depthStillRunning) {
-        for (int i = 0; i < DEPTH_PAIRS; i++) {
-            free(ctx->modelInput[i]);
-            free(ctx->modelOutput[i]);
-            free(ctx->pairLuma[i]);
-        }
-        depthLogoFree(&ctx->depthLogo);
-        free(ctx->depthUploadBuf);
-        free(ctx->depthNorm);
-        free(ctx->depthTau);
-        free(ctx->depthLow);
-        free(ctx->depthScratch);
-        free(ctx->depthLogoFlat);
-        free(ctx->depthColSums);
-        free(ctx->depthSubRaw);
-        free(ctx->depthSubTau);
-        free(ctx->depthSubNorm);
+        depthFreeHeap(ctx);
     }
 
     // Destroying the context below would take these anyway. Said explicitly so
@@ -913,6 +886,8 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     glDeleteBuffers(1, &ctx->roomVertexBuffer);
     glDeleteBuffers(1, &ctx->roomIndexBuffer);
     glDeleteTextures(ROOM_MESH_ATLASES_MAX, ctx->roomTextures);
+    // And any atlas still on its way up when the session ended
+    glDeleteTextures(ROOM_MESH_ATLASES_MAX, ctx->roomPendingTextures);
     glDeleteTextures(1, &ctx->roomWhiteTexture);
     if (ctx->roomProgram != 0) {
         glDeleteProgram(ctx->roomProgram);
@@ -987,14 +962,26 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
 
     if (ctx->eglDisplay != EGL_NO_DISPLAY) {
         eglMakeCurrent(ctx->eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        // The stage thread destroys its own context as it ends, so these are
-        // only left when the model never loaded and it never started
+        // Each depth worker destroys its own context as it ends, so these are
+        // only left for a worker that never started: local media pre-warms
+        // both at startup and a session watched in 2D never starts either.
+        // Left alone, either would keep the whole share group alive.
         if (!depthStillRunning) {
             if (ctx->depthStagePbuffer != EGL_NO_SURFACE) {
                 eglDestroySurface(ctx->eglDisplay, ctx->depthStagePbuffer);
+                ctx->depthStagePbuffer = EGL_NO_SURFACE;
             }
             if (ctx->depthStageContext != EGL_NO_CONTEXT) {
                 eglDestroyContext(ctx->eglDisplay, ctx->depthStageContext);
+                ctx->depthStageContext = EGL_NO_CONTEXT;
+            }
+            if (ctx->depthPbuffer != EGL_NO_SURFACE) {
+                eglDestroySurface(ctx->eglDisplay, ctx->depthPbuffer);
+                ctx->depthPbuffer = EGL_NO_SURFACE;
+            }
+            if (ctx->depthContext != EGL_NO_CONTEXT) {
+                eglDestroyContext(ctx->eglDisplay, ctx->depthContext);
+                ctx->depthContext = EGL_NO_CONTEXT;
             }
         }
         if (ctx->eglPbuffer != EGL_NO_SURFACE) {
@@ -1014,10 +1001,14 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     ctx->start = NULL;
 
     if (depthStillRunning) {
-        LOGW("OpenXR session/instance destroyed; deferring XrCtx & depth staging free because depth worker did not stop within timeout");
+        LOGW("OpenXR session/instance destroyed; XrCtx and the depth staging are handed to the depth worker still running, which frees them as it ends");
         return;
     }
 
+    xrCtxFree(ctx);
+}
+
+void xrCtxFree(XrCtx* ctx) {
     if (ctx->localCmdLockReady) {
         pthread_mutex_destroy(&ctx->localCmdLock);
         ctx->localCmdLockReady = 0;

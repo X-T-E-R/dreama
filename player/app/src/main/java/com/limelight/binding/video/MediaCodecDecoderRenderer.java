@@ -74,6 +74,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private XrRenderer xrRenderer;
     private volatile boolean xrRendererStopped;
     private volatile boolean stopping;
+    // Hands a renderer that has just started over against a stop racing it:
+    // either the stop finds it in xrRenderer and ends it, or the starter sees
+    // the stop and ends it itself
+    private final Object xrLock = new Object();
     private CrashListener crashListener;
     private boolean reportedCrash;
     private int consecutiveCrashCount;
@@ -533,9 +537,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // activity never leaves IDLE, and since nothing tears it down it wedges
     // every later attempt with the shell stuck on its loading screen.
     public void stopXrRenderer() {
-        xrRendererStopped = true;
-        stopping = true;
-        XrRenderer r = xrRenderer;
+        XrRenderer r;
+        synchronized (xrLock) {
+            xrRendererStopped = true;
+            stopping = true;
+            r = xrRenderer;
+        }
         if (r != null) {
             // Ends the frame loop, which destroys the session and drops all
             // retained art/buffers/listeners on its way out. If no decoder is
@@ -544,7 +551,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             r.prepareForStop();
             if (videoDecoder == null) {
                 r.cleanup();
-                xrRenderer = null;
+                synchronized (xrLock) {
+                    if (xrRenderer == r) {
+                        xrRenderer = null;
+                    }
+                }
             }
         }
         // Keep activity, context, renderTarget, and callback listeners intact until
@@ -573,7 +584,24 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     renderer.setSessionListener((XrRenderer.SessionListener) act);
                 }
                 if (renderer.start(act, initialWidth, initialHeight, prefs)) {
-                    xrRenderer = renderer;
+                    boolean kept;
+                    synchronized (xrLock) {
+                        kept = !stopping && !xrRendererStopped;
+                        if (kept) {
+                            xrRenderer = renderer;
+                        }
+                    }
+                    if (!kept) {
+                        // Stopped while the session was starting, so the stop
+                        // found no renderer to end and nothing else would: a
+                        // session left up for a gone activity never leaves IDLE
+                        // and holds the gate every later start waits on. The
+                        // surface handed back is the one it would have been had
+                        // the stop come before the start.
+                        LimeLog.info("XR renderer stopped while it started, ending it");
+                        renderer.prepareForStop();
+                        renderer.cleanup();
+                    }
                 }
                 else {
                     LimeLog.warning("XR renderer unavailable, falling back to flat rendering");
@@ -1345,15 +1373,19 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // !!! May be called even if setup()/start() fails !!!
     public void prepareForStop() {
         // Let the decoding code know to ignore codec exceptions now
-        stopping = true;
+        XrRenderer xr;
+        synchronized (xrLock) {
+            stopping = true;
+            xr = xrRenderer;
+        }
 
         // Stop GL rendering before the display surface goes away. The codec
         // still holds the SurfaceTexture surface until cleanup().
         if (glPassthrough != null) {
             glPassthrough.prepareForStop();
         }
-        if (xrRenderer != null) {
-            xrRenderer.prepareForStop();
+        if (xr != null) {
+            xr.prepareForStop();
         }
 
         // Halt the rendering thread
@@ -1425,9 +1457,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             glPassthrough.cleanup();
             glPassthrough = null;
         }
-        if (xrRenderer != null) {
-            xrRenderer.cleanup();
+        XrRenderer xr;
+        synchronized (xrLock) {
+            xr = xrRenderer;
             xrRenderer = null;
+        }
+        if (xr != null) {
+            xr.cleanup();
         }
         activity = null;
         context = null;

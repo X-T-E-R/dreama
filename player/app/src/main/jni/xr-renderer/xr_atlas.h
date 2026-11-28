@@ -56,4 +56,30 @@ uint32_t atlasLevelSize(uint32_t size, int level);
 // What a level of w by h comes to in blocks of bw by bh
 uint32_t atlasLevelBytes(uint32_t w, uint32_t h, uint32_t bw, uint32_t bh);
 
+// A run of whole block rows out of one level, which is what a part of an
+// atlas going up over several frames sends in one call. Whole rows of blocks
+// keep the sub image on block boundaries, the one shape a compressed upload
+// takes, and the last band runs to the level's own bottom edge rather than a
+// whole block past it.
+typedef struct {
+    // The first pixel row, a multiple of the block height, and the band's size
+    // in pixels. The width is always the level's.
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+    // Where its blocks sit in the file, and how many bytes they are
+    size_t offset;
+    uint32_t length;
+    // The block row the next band of the level starts at, which is the
+    // level's row count once this is its last
+    uint32_t nextRow;
+} AtlasBand;
+
+// The band of a level that starts at block row firstRow and holds as many
+// whole block rows as fit in maxBytes, never fewer than one. 1 with the band
+// in *out, 0 when firstRow is already past the level's last row or the level
+// is not one the atlas has.
+int atlasBand(const AtlasInfo* info, int level, uint32_t firstRow, size_t maxBytes,
+              AtlasBand* out);
+
 #endif

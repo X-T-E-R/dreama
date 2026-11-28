@@ -212,7 +212,8 @@ public final class XrLeakDiagnostics {
                 maxBytes,
                 nativeHeapBytes,
                 retainedFieldsSum,
-                retainedBytesSum);
+                retainedBytesSum,
+                DepthCtxOrphan.outstanding());
         FileLog.event(line);
     }
 
@@ -229,13 +230,16 @@ public final class XrLeakDiagnostics {
      * Note: {@code survivingAppFlaggedFields} and {@code survivingAppBufferKB} count only
      * {@code com.limelight.*}-declared fields (not Android framework Activity/Window/View trees),
      * while {@code nativeHeapAllocMB} reports process-wide native heap allocations (including
-     * native Bitmap pixel storage on Android 8+).
+     * native Bitmap pixel storage on Android 8+). {@code orphanedXrCtx} counts native XR contexts
+     * whose session has ended but whose depth worker never did, so they are still allocated: any
+     * nonzero value is a real native leak (see {@link DepthCtxOrphan}).
      */
     public static String formatDiagnosticLine(int created, int destroyed, int survivingDestroyed,
                                               long javaHeapUsedBytes, long javaHeapMaxBytes,
                                               long nativeHeapAllocBytes,
                                               int survivingAppFlaggedFields,
-                                              long survivingAppBufferBytes) {
+                                              long survivingAppBufferBytes,
+                                              int orphanedXrCtx) {
         double usedMb = javaHeapUsedBytes / (1024.0 * 1024.0);
         double maxMb = javaHeapMaxBytes / (1024.0 * 1024.0);
         double nativeMb = nativeHeapAllocBytes >= 0L
@@ -245,9 +249,9 @@ public final class XrLeakDiagnostics {
         return String.format(Locale.US,
                 "leak-diag: localPlayer created=%d destroyed=%d survivingDestroyed=%d "
                         + "javaHeapUsedMB=%.1f javaHeapMaxMB=%.1f nativeHeapAllocMB=%.1f "
-                        + "survivingAppFlaggedFields=%d survivingAppBufferKB=%d",
+                        + "survivingAppFlaggedFields=%d survivingAppBufferKB=%d orphanedXrCtx=%d",
                 created, destroyed, survivingDestroyed, usedMb, maxMb, nativeMb,
-                survivingAppFlaggedFields, appBufKb);
+                survivingAppFlaggedFields, appBufKb, orphanedXrCtx);
     }
 
     /**
@@ -313,6 +317,14 @@ public final class XrLeakDiagnostics {
             if (live > 0L) {
                 flagged.add(path + "(live PanelArtStaging=" + live + "B)");
                 bytesOut[0] += live;
+            }
+            return;
+        }
+        if (val instanceof RoomUploadSteps) {
+            long held = ((RoomUploadSteps) val).heldBytes();
+            if (held > 0L) {
+                flagged.add(path + "(RoomUploadSteps holding " + held + "B)");
+                bytesOut[0] += held;
             }
             return;
         }

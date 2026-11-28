@@ -100,6 +100,14 @@ public class XrLeakAndStagingTest {
         assertTrue("Peak staging (" + staging.getPeakLiveBytes() + ") must not exceed " + expectedMaxPeak,
                 staging.getPeakLiveBytes() <= expectedMaxPeak);
         assertTrue("Peak staging must stay under 4.5 MB", staging.getPeakLiveBytes() < 4_500_000L);
+        // And the slots' buffers are made once each and reused for every sheet after, so all the
+        // set ever allocated is the same bound: a buffer made per sheet would be 29 of them
+        assertTrue("Total staging allocated (" + staging.getTotalAllocatedBytes()
+                        + ") must not exceed " + expectedMaxPeak,
+                staging.getTotalAllocatedBytes() <= expectedMaxPeak);
+        assertTrue("At least one sheet and one button buffer were made",
+                staging.getTotalAllocatedBytes()
+                        >= PanelArtStaging.PRIMARY_BUFFER_BYTES + PanelArtStaging.BUTTON_BUFFER_BYTES);
 
         // Once finished and fully drained, all direct buffers are dropped
         assertEquals(0L, staging.getCurrentLiveBytes());
@@ -363,7 +371,7 @@ public class XrLeakAndStagingTest {
                 42L * 1024L * 1024L,
                 256L * 1024L * 1024L,
                 18L * 1024L * 1024L + 512L * 1024L,
-                0, 0L);
+                0, 0L, 1);
         assertTrue(line.contains("created=10"));
         assertTrue(line.contains("destroyed=10"));
         assertTrue(line.contains("survivingDestroyed=3"));
@@ -372,6 +380,7 @@ public class XrLeakAndStagingTest {
         assertTrue(line.contains("nativeHeapAllocMB=18.5"));
         assertTrue(line.contains("survivingAppFlaggedFields=0"));
         assertTrue(line.contains("survivingAppBufferKB=0"));
+        assertTrue(line.contains("orphanedXrCtx=1"));
         assertFalse(line.contains("survivingRetainedKB"));
     }
 }
