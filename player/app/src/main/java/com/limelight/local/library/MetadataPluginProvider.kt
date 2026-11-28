@@ -842,6 +842,8 @@ class RoomMetadataPluginLookupCache(
         ioExecutor.shutdown()
     }
 
+    // Blocks on ioExecutor via Future.get(); callers must be off the main thread
+    // (scanner, Fix Match flowOn(IO), settings withContext(IO)).
     private fun ensurePluginLoaded(pluginId: String, nowMs: Long) {
         synchronized(lock) {
             if (pluginId in loadedPlugins) return
@@ -873,6 +875,8 @@ class RoomMetadataPluginLookupCache(
         }
     }
 
+    // Blocks on ioExecutor via Future.get(); callers must be off the main thread
+    // (scanner, Fix Match flowOn(IO), settings withContext(IO)).
     private fun ensureBackoffsLoaded() {
         synchronized(lock) {
             if (backoffsLoaded) return
@@ -1076,9 +1080,19 @@ class RoomMetadataPluginLookupCache(
                     RoomMetadataPluginLookupCache(db).also {
                         singletonDatabase = db
                         singletonInstance = it
+                        deleteLegacyPrefsCache(context.applicationContext)
                     }
                 }
             }
+        }
+
+        /** Pre-Room (P7 r2) SharedPreferences cache, up to ~5 MB; no longer read. */
+        internal const val LEGACY_PREFS_NAME = "depth3d_metadata_plugin_cache"
+
+        private fun deleteLegacyPrefsCache(appContext: Context) {
+            Thread({
+                runCatching { appContext.deleteSharedPreferences(LEGACY_PREFS_NAME) }
+            }, "meta-cache-legacy-cleanup").apply { isDaemon = true }.start()
         }
 
         internal fun resetSingletonForTest() = synchronized(this) {

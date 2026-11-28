@@ -1088,6 +1088,23 @@ class MetadataPluginP7Test {
     }
 
     @Test
+    fun roomLookupCache_singletonDeletesLegacySharedPrefsCache() {
+        val legacy = app.getSharedPreferences(RoomMetadataPluginLookupCache.LEGACY_PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        legacy.edit().putString("entries", "x".repeat(1024)).commit()
+        val prefsFile = java.io.File(app.applicationInfo.dataDir, "shared_prefs/${RoomMetadataPluginLookupCache.LEGACY_PREFS_NAME}.xml")
+        assertTrue("legacy prefs file must exist before cleanup", prefsFile.exists())
+        RoomMetadataPluginLookupCache.resetSingletonForTest()
+        try {
+            RoomMetadataPluginLookupCache.get(app)
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (prefsFile.exists() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertFalse("legacy SharedPreferences cache must be deleted", prefsFile.exists())
+        } finally {
+            RoomMetadataPluginLookupCache.resetSingletonForTest()
+        }
+    }
+
+    @Test
     fun roomLookupCache_persistsAcrossInstances_andHandlesSingleSharedSingleton() {
         val now = 10_000_000L
 
