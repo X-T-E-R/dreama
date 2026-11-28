@@ -116,6 +116,78 @@ class LibrarySchemaJdbcTest {
         }
     }
 
+    @Test
+    fun realSqliteJdbcMigration4To5MatchesExportedSchema5JsonExactly() {
+        val repoRoot = ManifestAndPermissionTest.locateRepoRoot()
+        val schemasDir = File(repoRoot, "player/app/schemas/com.limelight.local.media.WallDatabase")
+        val json = Json { ignoreUnknownKeys = true }
+        val v4Schema = json.parseToJsonElement(File(schemasDir, "4.json").readText()).jsonObject
+        val v5Schema = json.parseToJsonElement(File(schemasDir, "5.json").readText()).jsonObject
+
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
+            conn.createStatement().execute("PRAGMA foreign_keys = ON")
+            val v4Entities = v4Schema["database"]!!.jsonObject["entities"]!!.jsonArray
+            for (entityEl in v4Entities) {
+                val e = entityEl.jsonObject
+                val table = e["tableName"]!!.jsonPrimitive.content
+                val sql = e["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table)
+                conn.createStatement().execute(sql)
+                e["indices"]?.jsonArray?.forEach { idxEl ->
+                    val idxSql = idxEl.jsonObject["createSql"]!!.jsonPrimitive.content.replace("\${TABLE_NAME}", table)
+                    conn.createStatement().execute(idxSql)
+                }
+            }
+
+            conn.createStatement().execute(
+                "INSERT INTO watch_progress VALUES ('local','v:1','星际穿越',60000,7200000,1730000000000,NULL)",
+            )
+            conn.createStatement().execute(
+                "INSERT INTO library_sources VALUES ('local',1730000000000,1730000000000,1730000000000,NULL)",
+            )
+
+            WallDatabase.MIGRATION_4_5.migrate(jdbcSupportDbProxy(conn))
+
+            conn.createStatement().executeQuery("SELECT title, positionMs FROM watch_progress WHERE itemId = 'v:1'").use { rs ->
+                assertTrue(rs.next())
+                assertEquals("星际穿越", rs.getString(1))
+                assertEquals(60000L, rs.getLong(2))
+            }
+
+            val v5Entities = v5Schema["database"]!!.jsonObject["entities"]!!.jsonArray
+            assertEquals("Expected 13 v4 + 2 new cache tables = 15 entities", 15, v5Entities.size)
+            for (entityEl in v5Entities) {
+                val e = entityEl.jsonObject
+                val table = e["tableName"]!!.jsonPrimitive.content
+                val expectedCols = e["fields"]!!.jsonArray.associate { f ->
+                    val fo = f.jsonObject
+                    fo["columnName"]!!.jsonPrimitive.content to Pair(
+                        fo["affinity"]!!.jsonPrimitive.content,
+                        (fo["notNull"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                    )
+                }
+                val actualCols = LinkedHashMap<String, Pair<String, Boolean>>()
+                conn.createStatement().executeQuery("PRAGMA table_info(`$table`)").use { rs ->
+                    while (rs.next()) {
+                        actualCols[rs.getString("name")] = Pair(rs.getString("type"), rs.getInt("notnull") == 1)
+                    }
+                }
+                assertEquals("Columns mismatch for table $table", expectedCols, actualCols)
+
+                val expectedIndices = e["indices"]?.jsonArray?.map { it.jsonObject["name"]!!.jsonPrimitive.content }?.toSet() ?: emptySet()
+                val actualIndices = HashSet<String>()
+                conn.createStatement().executeQuery("PRAGMA index_list(`$table`)").use { rs ->
+                    while (rs.next()) {
+                        val name = rs.getString("name")
+                        if (!name.startsWith("sqlite_autoindex_")) {
+                            actualIndices += name
+                        }
+                    }
+                }
+                assertEquals("Indices mismatch for table $table", expectedIndices, actualIndices)
+            }
+        }
+    }
+
     private fun jdbcSupportDbProxy(conn: Connection): SupportSQLiteDatabase =
         Proxy.newProxyInstance(
             SupportSQLiteDatabase::class.java.classLoader,

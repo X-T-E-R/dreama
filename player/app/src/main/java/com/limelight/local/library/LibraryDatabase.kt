@@ -249,6 +249,36 @@ data class LibraryFolderEntity(
     val emptySince: Long? = null,
 )
 
+/**
+ * Per-(pluginId, fileFingerprint) metadata-plugin miss/failure cache entry (`P7 R3 #1/#2`).
+ * Indexed by `(pluginId, expiresAtMs)` for incremental expiry pruning and per-plugin cap eviction.
+ */
+@Entity(
+    tableName = "metadata_plugin_lookup_cache",
+    primaryKeys = ["pluginId", "fileFingerprint"],
+    indices = [
+        Index(value = ["pluginId", "expiresAtMs"]),
+    ],
+)
+data class MetadataPluginLookupCacheEntity(
+    val pluginId: String,
+    val fileFingerprint: String,
+    val expiresAtMs: Long,
+    val failureCount: Int,
+)
+
+/**
+ * Per-plugin cross-scan circuit-breaker backoff state (`10m -> 1h -> 6h`, reset on success).
+ */
+@Entity(tableName = "metadata_plugin_backoff")
+data class MetadataPluginBackoffEntity(
+    @PrimaryKey
+    val pluginId: String,
+    val consecutiveFailures: Int,
+    val backoffLevel: Int,
+    val backoffUntilMs: Long,
+)
+
 /** Lightweight projection of active library files for list/index consumers without pulling every column. */
 data class ActiveFileSummary(
     val sourceId: String,
@@ -1155,6 +1185,109 @@ interface LibraryFolderDao {
     suspend fun deleteBySource(sourceId: String)
 }
 
+@Dao
+interface MetadataPluginCacheDao {
+    @Query(
+        "SELECT * FROM metadata_plugin_lookup_cache " +
+            "WHERE pluginId = :pluginId AND expiresAtMs > :nowMs",
+    )
+    fun listActiveEntriesForPlugin(pluginId: String, nowMs: Long): List<MetadataPluginLookupCacheEntity>
+
+    @Query("SELECT COUNT(*) FROM metadata_plugin_lookup_cache WHERE pluginId = :pluginId")
+    fun countEntriesForPlugin(pluginId: String): Int
+
+    @Upsert
+    fun upsertEntries(entries: List<MetadataPluginLookupCacheEntity>)
+
+    @Query(
+        "DELETE FROM metadata_plugin_lookup_cache " +
+            "WHERE pluginId = :pluginId AND fileFingerprint = :fileFingerprint",
+    )
+    fun deleteEntry(pluginId: String, fileFingerprint: String)
+
+    @Query("DELETE FROM metadata_plugin_lookup_cache WHERE pluginId = :pluginId")
+    fun deleteEntriesForPlugin(pluginId: String)
+
+    @Query("DELETE FROM metadata_plugin_lookup_cache")
+    fun deleteAllEntries()
+
+    @Query(
+        "DELETE FROM metadata_plugin_lookup_cache " +
+            "WHERE pluginId = :pluginId AND expiresAtMs <= :nowMs",
+    )
+    fun deleteExpiredForPlugin(pluginId: String, nowMs: Long)
+
+    @Query(
+        "DELETE FROM metadata_plugin_lookup_cache " +
+            "WHERE pluginId = :pluginId AND fileFingerprint IN (" +
+            "SELECT fileFingerprint FROM metadata_plugin_lookup_cache " +
+            "WHERE pluginId = :pluginId ORDER BY expiresAtMs ASC LIMIT :dropCount)",
+    )
+    fun deleteEarliestExpiringForPlugin(pluginId: String, dropCount: Int)
+
+    @Query("SELECT * FROM metadata_plugin_backoff")
+    fun listAllBackoffs(): List<MetadataPluginBackoffEntity>
+
+    @Upsert
+    fun upsertBackoffs(backoffs: List<MetadataPluginBackoffEntity>)
+
+    @Query("DELETE FROM metadata_plugin_backoff WHERE pluginId = :pluginId")
+    fun deleteBackoff(pluginId: String)
+
+    @Query("DELETE FROM metadata_plugin_backoff")
+    fun deleteAllBackoffs()
+
+    /**
+     * Atomically applies one incremental delta batch in a single Room transaction so cache
+     * updates never re-encode the entire cache or risk partial writes.
+     */
+    @Transaction
+    fun applyBatch(
+        clearAll: Boolean,
+        invalidatedPlugins: Set<String>,
+        deletedEntries: List<Pair<String, String>>,
+        upsertedEntries: List<MetadataPluginLookupCacheEntity>,
+        deletedBackoffs: Set<String>,
+        upsertedBackoffs: List<MetadataPluginBackoffEntity>,
+        pluginsToPrune: Set<String>,
+        nowMs: Long,
+        maxEntriesPerPlugin: Int,
+    ) {
+        if (clearAll) {
+            deleteAllEntries()
+            deleteAllBackoffs()
+        }
+        for (pid in invalidatedPlugins) {
+            deleteEntriesForPlugin(pid)
+            deleteBackoff(pid)
+        }
+        for ((pid, fp) in deletedEntries) {
+            deleteEntry(pid, fp)
+        }
+        if (upsertedEntries.isNotEmpty()) {
+            for (chunk in upsertedEntries.chunked(500)) {
+                upsertEntries(chunk)
+            }
+        }
+        for (pid in deletedBackoffs) {
+            deleteBackoff(pid)
+        }
+        if (upsertedBackoffs.isNotEmpty()) {
+            upsertBackoffs(upsertedBackoffs)
+        }
+        val cap = maxEntriesPerPlugin.coerceAtLeast(1)
+        for (pid in pluginsToPrune) {
+            deleteExpiredForPlugin(pid, nowMs)
+            val count = countEntriesForPlugin(pid)
+            if (count > cap) {
+                val target = (cap * 3 / 4).coerceAtLeast(1).coerceAtMost(cap)
+                val dropCount = (count - target).coerceAtLeast(1)
+                deleteEarliestExpiringForPlugin(pid, dropCount)
+            }
+        }
+    }
+}
+
 /**
  * WallDatabase migration from v3 to v4: adds the 9 merged-library, scan-state, folder-state, and
  * home-row tables (`library_files`, `titles`, `title_seasons`, `title_episodes`, `title_people`,
@@ -1323,6 +1456,42 @@ val WALL_DATABASE_MIGRATION_3_4: Migration = object : Migration(3, 4) {
                 `sidecarDigest` TEXT,
                 `emptySince` INTEGER,
                 PRIMARY KEY(`sourceId`, `folderPath`)
+            )
+            """.trimIndent(),
+        )
+    }
+}
+
+/**
+ * WallDatabase migration from v4 to v5: adds `metadata_plugin_lookup_cache` (indexed by
+ * `(pluginId, expiresAtMs)`) and `metadata_plugin_backoff` for incremental Room-backed metadata
+ * plugin miss/failure caching and cross-scan backoff (`P7 R3 #1/#2`). Never alters existing tables.
+ */
+val WALL_DATABASE_MIGRATION_4_5: Migration = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `metadata_plugin_lookup_cache` (
+                `pluginId` TEXT NOT NULL,
+                `fileFingerprint` TEXT NOT NULL,
+                `expiresAtMs` INTEGER NOT NULL,
+                `failureCount` INTEGER NOT NULL,
+                PRIMARY KEY(`pluginId`, `fileFingerprint`)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_metadata_plugin_lookup_cache_pluginId_expiresAtMs` " +
+                "ON `metadata_plugin_lookup_cache` (`pluginId`, `expiresAtMs`)",
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `metadata_plugin_backoff` (
+                `pluginId` TEXT NOT NULL,
+                `consecutiveFailures` INTEGER NOT NULL,
+                `backoffLevel` INTEGER NOT NULL,
+                `backoffUntilMs` INTEGER NOT NULL,
+                PRIMARY KEY(`pluginId`)
             )
             """.trimIndent(),
         )

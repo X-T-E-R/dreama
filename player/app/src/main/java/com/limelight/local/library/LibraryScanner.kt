@@ -156,6 +156,8 @@ class LibraryScanner(
         metadataPluginProvider?.lookupCache?.invalidatePlugin(pluginId)
     }
 
+    internal fun lookupCacheOrNull(): MetadataPluginLookupCache? = metadataPluginProvider?.lookupCache
+
     /**
      * False when battery < 15% and not charging (spec: pause artwork prefetch while still
      * allowing directory listing and filename/NFO parsing).
@@ -3607,7 +3609,7 @@ class LibraryScanner(
             val metadataPluginProvider = MetadataPluginProvider(
                 bridge = com.limelight.local.wall.PluginHost.get(app).createMetadataPluginBridge(metaPluginPrefs),
                 languageProvider = { tmdbClient.config.getLanguage() },
-                lookupCache = SharedPrefsMetadataPluginLookupCache.create(app),
+                lookupCache = RoomMetadataPluginLookupCache.get(app),
             )
             lateinit var scanner: LibraryScanner
             val availListener: () -> Unit = {

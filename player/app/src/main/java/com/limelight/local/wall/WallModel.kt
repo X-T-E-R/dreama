@@ -43,7 +43,6 @@ import com.limelight.local.library.MetadataPluginProvider
 import com.limelight.local.library.PluginFavoriteKey
 import com.limelight.local.library.PluginShelfDescriptor
 import com.limelight.local.library.ScanProgress
-import com.limelight.local.library.SharedPrefsMetadataPluginLookupCache
 import com.limelight.local.library.SharedPrefsMetadataPluginPrefs
 import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleEpisodeEntity
@@ -1046,8 +1045,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
             }
             metadataPluginPrefs.removePlugin(entity.pluginId)
-            LibraryScanner.getIfInitialized()?.invalidateMetadataPluginCache(entity.pluginId)
-                ?: SharedPrefsMetadataPluginLookupCache.create(getApplication()).invalidatePlugin(entity.pluginId)
+            pluginHost.invalidateMetadataLookupCacheForPlugin(entity.pluginId)
             instSourceIds
         }
         removedSourceIds.forEach { sid ->

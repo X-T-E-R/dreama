@@ -244,6 +244,127 @@ class LibraryDatabaseMigrationAndDaoTest {
     }
 
     @Test
+    fun roomMigrationTestHelperV4ToV5PreservesAllExistingLibraryAndPluginData() {
+        val dbName = "wall-migration-4-5-test.db"
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            WallDatabase::class.java,
+        )
+
+        helper.createDatabase(dbName, 4).apply {
+            execSQL("PRAGMA foreign_keys = ON")
+            execSQL(
+                "INSERT INTO watch_progress (sourceId, itemId, title, positionMs, durationMs, updatedAt, parentId) " +
+                    "VALUES ('local', 'v:401', '星际穿越', 180000, 10140000, 1730000000000, NULL)",
+            )
+            execSQL(
+                "INSERT INTO plugin_packages VALUES " +
+                    "('com.example.douban','豆瓣','1.0.0','Author','Desc','{}','/pkg/db'," +
+                    "NULL,NULL,'local-file','sha45',1,0,'{}',1700000001000,1700000002000)",
+            )
+            execSQL(
+                "INSERT INTO library_sources (sourceId, firstScanDoneAt, lastSuccessAt, lastAttemptAt, lastError) " +
+                    "VALUES ('local', 1730000100000, 1730000200000, 1730000200000, NULL)",
+            )
+            execSQL(
+                "INSERT INTO titles (titleKey, kind, tmdbId, imdbId, title, originalTitle, year, overview, rating, voteCount, " +
+                    "runtimeMin, genres, posterUrl, backdropUrl, status, seasonCount, language, provider, fetchedAt, addedAt, lastAddedAt) " +
+                    "VALUES ('tmdb:movie:157336','MOVIE','157336','tt0816692','星际穿越','Interstellar',2014,'简介',8.4,1000,169,'[\"科幻\"]',NULL,NULL,NULL,NULL,'zh-CN','tmdb',1000,1000,1000)",
+            )
+            close()
+        }
+
+        val migrated = helper.runMigrationsAndValidate(dbName, 5, true, WallDatabase.MIGRATION_4_5)
+        migrated.use { mdb ->
+            mdb.query("SELECT title, positionMs FROM watch_progress WHERE itemId = 'v:401'").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("星际穿越", c.getString(0))
+                assertEquals(180000L, c.getLong(1))
+            }
+            mdb.query("SELECT pluginId, version FROM plugin_packages").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("com.example.douban", c.getString(0))
+                assertEquals("1.0.0", c.getString(1))
+            }
+            mdb.query("SELECT titleKey, title FROM titles").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("tmdb:movie:157336", c.getString(0))
+                assertEquals("星际穿越", c.getString(1))
+            }
+            // Verify new v5 tables accept rows immediately after migration
+            mdb.execSQL(
+                "INSERT INTO metadata_plugin_lookup_cache (pluginId, fileFingerprint, expiresAtMs, failureCount) " +
+                    "VALUES ('com.example.douban', 'local|v:401|100|1000||MOVIE|interstellar|2014', 1730086400000, 0)",
+            )
+            mdb.query("SELECT pluginId, failureCount FROM metadata_plugin_lookup_cache").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("com.example.douban", c.getString(0))
+                assertEquals(0, c.getInt(1))
+            }
+            mdb.execSQL(
+                "INSERT INTO metadata_plugin_backoff (pluginId, consecutiveFailures, backoffLevel, backoffUntilMs) " +
+                    "VALUES ('com.example.douban', 0, 1, 1730000600000)",
+            )
+            mdb.query("SELECT pluginId, backoffLevel, backoffUntilMs FROM metadata_plugin_backoff").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("com.example.douban", c.getString(0))
+                assertEquals(1, c.getInt(1))
+                assertEquals(1730000600000L, c.getLong(2))
+            }
+        }
+    }
+
+    @Test
+    fun roomMigrationTestHelperFullChainV1ToV5PreservesData() {
+        val dbName = "wall-migration-1-5-test.db"
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            WallDatabase::class.java,
+        )
+
+        helper.createDatabase(dbName, 1).apply {
+            execSQL(
+                "INSERT INTO watch_progress (sourceId, itemId, title, positionMs, durationMs, updatedAt) " +
+                    "VALUES ('webdav', '/movies/arrival.mkv', '降临', 120000, 6960000, 1700000000000)",
+            )
+            close()
+        }
+
+        val migrated = helper.runMigrationsAndValidate(
+            dbName,
+            5,
+            true,
+            WallDatabase.MIGRATION_1_2,
+            WallDatabase.MIGRATION_2_3,
+            WallDatabase.MIGRATION_3_4,
+            WallDatabase.MIGRATION_4_5,
+        )
+        migrated.use { mdb ->
+            mdb.query("SELECT title, positionMs FROM watch_progress").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("降临", c.getString(0))
+                assertEquals(120000L, c.getLong(1))
+            }
+            mdb.execSQL(
+                "INSERT INTO metadata_plugin_backoff (pluginId, consecutiveFailures, backoffLevel, backoffUntilMs) " +
+                    "VALUES ('p.chain', 2, 0, 0)",
+            )
+            mdb.query("SELECT pluginId, consecutiveFailures FROM metadata_plugin_backoff").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("p.chain", c.getString(0))
+                assertEquals(2, c.getInt(1))
+            }
+        }
+    }
+
+    @Test
     fun libraryDaosHandleActiveViewsTitlePrefsMergeOrphanCleanupAndHomeRows() = runBlocking {
         val fileDao = db.libraryFiles()
         val titleDao = db.titles()

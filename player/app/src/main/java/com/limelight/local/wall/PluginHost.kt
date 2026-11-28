@@ -9,7 +9,7 @@ import com.limelight.local.library.MetadataPluginBridge
 import com.limelight.local.library.MetadataPluginOrderMerger
 import com.limelight.local.library.MetadataPluginPrefs
 import com.limelight.local.library.MetadataPluginProvider
-import com.limelight.local.library.SharedPrefsMetadataPluginLookupCache
+import com.limelight.local.library.RoomMetadataPluginLookupCache
 import com.limelight.local.library.TitleKind
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.Artworks
@@ -475,15 +475,16 @@ class PluginHost private constructor(
     }
 
     /**
-     * Clears persisted/in-memory failure cache & cross-scan backoff for [pluginId] after plugin
-     * upgrade, config edit, re-enable, reorder, or uninstall (`P7 R2 #3`).
+     * Clears persisted/in-memory failure cache & cross-scan backoff for [pluginId] via the single
+     * shared [RoomMetadataPluginLookupCache] repository after plugin upgrade, config edit,
+     * re-enable, reorder, or uninstall (`P7 R2 #3`, `P7 R3 #4`).
      */
     fun invalidateMetadataLookupCacheForPlugin(pluginId: String) {
+        val shared = RoomMetadataPluginLookupCache.get(appContext)
+        shared.invalidatePlugin(pluginId)
         val scanner = LibraryScanner.getIfInitialized()
-        if (scanner != null) {
+        if (scanner != null && scanner.lookupCacheOrNull() !== shared) {
             scanner.invalidateMetadataPluginCache(pluginId)
-        } else {
-            SharedPrefsMetadataPluginLookupCache.create(appContext).invalidatePlugin(pluginId)
         }
     }
 

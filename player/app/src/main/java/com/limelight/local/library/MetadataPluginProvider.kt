@@ -2,9 +2,11 @@ package com.limelight.local.library
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Looper
 import com.limelight.LimeLog
 import com.limelight.local.DiagnosticLogSanitizer
 import com.limelight.local.media.Artwork
+import com.limelight.local.media.WallDatabase
 import com.limelight.local.plugin.PluginMetaCandidate
 import com.limelight.local.plugin.PluginMetaDetail
 import com.limelight.local.plugin.PluginMetaEpisode
@@ -28,15 +30,15 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.io.Closeable
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * Decoded reference to a metadata-plugin artwork URL stored in Room metadata tables
@@ -429,7 +431,8 @@ interface MetadataPluginLookupCache {
             60L * 60_000L, // 1 h
             6L * 60L * 60_000L, // 6 h
         )
-        const val MAX_ENTRIES = 24_000
+        const val MAX_ENTRIES_PER_PLUGIN = 24_000
+        const val MAX_ENTRIES = MAX_ENTRIES_PER_PLUGIN
         const val DEFAULT_FLUSH_INTERVAL_MS = 2_000L
         const val DEFAULT_FLUSH_BATCH_SIZE = 100
 
@@ -457,224 +460,42 @@ private data class CachedPluginBackoff(
 )
 
 class InMemoryMetadataPluginLookupCache(
-    private val maxEntries: Int = MetadataPluginLookupCache.MAX_ENTRIES,
+    private val maxEntriesPerPlugin: Int = MetadataPluginLookupCache.MAX_ENTRIES_PER_PLUGIN,
 ) : MetadataPluginLookupCache {
-    private val entries = ConcurrentHashMap<String, CachedMetaLookupEntry>()
-    private val pluginBackoffs = ConcurrentHashMap<String, CachedPluginBackoff>()
-    private val backoffLock = Any()
-
-    private fun key(pluginId: String, fp: String): String = "$pluginId\u0000$fp"
-
-    override fun shouldSkip(pluginId: String, fileFingerprint: String, nowMs: Long): Boolean {
-        val k = key(pluginId, fileFingerprint)
-        val entry = entries[k] ?: return false
-        if (nowMs >= entry.expiresAtMs) {
-            entries.remove(k, entry)
-            return false
-        }
-        return true
-    }
-
-    override fun recordMiss(pluginId: String, fileFingerprint: String, nowMs: Long) {
-        entries[key(pluginId, fileFingerprint)] = CachedMetaLookupEntry(
-            expiresAtMs = nowMs + MetadataPluginLookupCache.MISS_TTL_MS,
-            failureCount = 0,
-        )
-        trimIfNeeded(nowMs)
-    }
-
-    override fun recordFailure(pluginId: String, fileFingerprint: String, nowMs: Long) {
-        val k = key(pluginId, fileFingerprint)
-        val prevCount = entries[k]?.failureCount ?: 0
-        val nextCount = prevCount + 1
-        val backoff = MetadataPluginLookupCache.backoffForFailureCount(nextCount)
-        entries[k] = CachedMetaLookupEntry(
-            expiresAtMs = nowMs + backoff,
-            failureCount = nextCount,
-        )
-        trimIfNeeded(nowMs)
-    }
-
-    override fun isPluginBackedOff(pluginId: String, nowMs: Long): Boolean = synchronized(backoffLock) {
-        val state = pluginBackoffs[pluginId] ?: return false
-        nowMs < state.backoffUntilMs
-    }
-
-    override fun recordPluginFailure(pluginId: String, nowMs: Long, tripThreshold: Int): Boolean =
-        synchronized(backoffLock) {
-            val prev = pluginBackoffs[pluginId]
-            val threshold = tripThreshold.coerceAtLeast(1)
-            val nextConsecutive = (prev?.consecutiveFailures ?: 0) + 1
-            val prevLevel = prev?.backoffLevel ?: 0
-            val shouldTrip = prevLevel > 0 || nextConsecutive >= threshold
-            if (shouldTrip) {
-                val nextLevel = (prevLevel + 1).coerceAtMost(MetadataPluginLookupCache.PLUGIN_BACKOFF_SCHEDULE_MS.size)
-                val durationMs = MetadataPluginLookupCache.pluginBackoffForLevel(nextLevel)
-                pluginBackoffs[pluginId] = CachedPluginBackoff(
-                    consecutiveFailures = 0,
-                    backoffLevel = nextLevel,
-                    backoffUntilMs = nowMs + durationMs,
-                )
-                LimeLog.warning(
-                    "depth3d: metadata plugin '$pluginId' entered cross-scan backoff level $nextLevel (${durationMs / 60_000L}m)",
-                )
-                true
-            } else {
-                pluginBackoffs[pluginId] = CachedPluginBackoff(
-                    consecutiveFailures = nextConsecutive,
-                    backoffLevel = 0,
-                    backoffUntilMs = 0L,
-                )
-                false
-            }
-        }
-
-    override fun recordPluginSuccess(pluginId: String) = synchronized(backoffLock) {
-        pluginBackoffs.remove(pluginId)
-        Unit
-    }
-
-    override fun clear(pluginId: String, fileFingerprint: String) {
-        entries.remove(key(pluginId, fileFingerprint))
-    }
-
-    override fun invalidatePlugin(pluginId: String) {
-        val prefix = "$pluginId\u0000"
-        entries.keys.removeIf { it.startsWith(prefix) }
-        synchronized(backoffLock) {
-            pluginBackoffs.remove(pluginId)
-        }
-    }
-
-    override fun clearAll() {
-        entries.clear()
-        synchronized(backoffLock) {
-            pluginBackoffs.clear()
-        }
-    }
-
-    private fun trimIfNeeded(nowMs: Long) {
-        val cap = maxEntries.coerceAtLeast(1)
-        if (entries.size <= cap) return
-        entries.entries.removeIf { nowMs >= it.value.expiresAtMs }
-        if (entries.size > cap) {
-            val targetSize = (cap * 3 / 4).coerceAtLeast(1).coerceAtMost(cap)
-            val toDrop = entries.entries
-                .sortedBy { it.value.expiresAtMs }
-                .take(entries.size - targetSize)
-            for (e in toDrop) entries.remove(e.key)
-        }
-    }
-}
-
-/**
- * SharedPreferences-backed persistent metadata lookup cache & cross-scan plugin backoff store:
- * - Hand-written `JsonObject`/`JsonArray` codec (zero `@Serializable` compiler plugin dependency, `P7 R2 #1`).
- * - Batched/throttled persistence every [flushIntervalMs] (default 2s) or [flushBatchSize] (default 100)
- *   dirty mutations, plus explicit [flush] at scan end and immediate flush on critical invalidation /
- *   backoff trips (`P7 R2 #5`).
- * - Capacity >= 20,000 (default 24,000) with expiry-first eviction (`P7 R2 #5`).
- */
-class SharedPrefsMetadataPluginLookupCache(
-    private val prefs: SharedPreferences,
-    private val clock: () -> Long = { System.currentTimeMillis() },
-    private val flushIntervalMs: Long = MetadataPluginLookupCache.DEFAULT_FLUSH_INTERVAL_MS,
-    private val flushBatchSize: Int = MetadataPluginLookupCache.DEFAULT_FLUSH_BATCH_SIZE,
-    private val maxEntries: Int = MetadataPluginLookupCache.MAX_ENTRIES,
-) : MetadataPluginLookupCache {
-    private val json = Json { ignoreUnknownKeys = true }
     private val lock = Any()
-    private val entries: MutableMap<String, CachedMetaLookupEntry> = LinkedHashMap()
-    private val pluginBackoffs: MutableMap<String, CachedPluginBackoff> = LinkedHashMap()
-    private var dirtyCount: Int = 0
-    private var lastFlushAtMs: Long = 0L
-    private var persistWarnLogged: Boolean = false
-
-    @Volatile
-    internal var diskWriteCountForTest: Int = 0
-        private set
-
-    init {
-        loadFromPrefs()
-    }
-
-    private fun loadFromPrefs() {
-        val raw = prefs.getString(KEY_STATE, null)
-        if (raw.isNullOrBlank()) return
-        try {
-            val root = json.parseToJsonElement(raw) as? JsonObject
-                ?: throw IllegalArgumentException("Root JSON is not an object")
-            var skippedMalformed = 0
-            (root["entries"] as? JsonObject)?.forEach { (k, el) ->
-                val arr = el as? JsonArray
-                val exp = (arr?.getOrNull(0) as? JsonPrimitive)?.longOrNull
-                val fails = (arr?.getOrNull(1) as? JsonPrimitive)?.intOrNull
-                if (k.contains('\u0000') && exp != null && exp > 0L && fails != null && fails >= 0) {
-                    entries[k] = CachedMetaLookupEntry(expiresAtMs = exp, failureCount = fails)
-                } else {
-                    skippedMalformed++
-                }
-            }
-            (root["backoffs"] as? JsonObject)?.forEach { (pid, el) ->
-                val arr = el as? JsonArray
-                val cons = (arr?.getOrNull(0) as? JsonPrimitive)?.intOrNull
-                val lvl = (arr?.getOrNull(1) as? JsonPrimitive)?.intOrNull
-                val until = (arr?.getOrNull(2) as? JsonPrimitive)?.longOrNull
-                if (pid.isNotBlank() && cons != null && cons >= 0 && lvl != null && lvl >= 0 && until != null && until >= 0L) {
-                    pluginBackoffs[pid] = CachedPluginBackoff(
-                        consecutiveFailures = cons,
-                        backoffLevel = lvl,
-                        backoffUntilMs = until,
-                    )
-                } else {
-                    skippedMalformed++
-                }
-            }
-            if (skippedMalformed > 0) {
-                LimeLog.warning(
-                    "depth3d: ignored $skippedMalformed malformed entries while loading metadata plugin lookup cache",
-                )
-            }
-        } catch (t: Throwable) {
-            entries.clear()
-            pluginBackoffs.clear()
-            LimeLog.warning(
-                "depth3d: failed to decode persisted metadata plugin lookup cache; ignoring corrupted data (${t.javaClass.simpleName})",
-            )
-        }
-    }
-
-    private fun key(pluginId: String, fp: String): String = "$pluginId\u0000$fp"
+    private val entriesByPlugin = HashMap<String, LinkedHashMap<String, CachedMetaLookupEntry>>()
+    private val pluginBackoffs = HashMap<String, CachedPluginBackoff>()
 
     override fun shouldSkip(pluginId: String, fileFingerprint: String, nowMs: Long): Boolean = synchronized(lock) {
-        val k = key(pluginId, fileFingerprint)
-        val entry = entries[k] ?: return false
+        val map = entriesByPlugin[pluginId] ?: return false
+        val entry = map[fileFingerprint] ?: return false
         if (nowMs >= entry.expiresAtMs) {
-            entries.remove(k)
-            markDirtyLocked(nowMs)
+            map.remove(fileFingerprint)
+            if (map.isEmpty()) entriesByPlugin.remove(pluginId)
             return false
         }
         true
     }
 
     override fun recordMiss(pluginId: String, fileFingerprint: String, nowMs: Long) = synchronized(lock) {
-        entries[key(pluginId, fileFingerprint)] = CachedMetaLookupEntry(
+        val map = entriesByPlugin.getOrPut(pluginId) { LinkedHashMap() }
+        map[fileFingerprint] = CachedMetaLookupEntry(
             expiresAtMs = nowMs + MetadataPluginLookupCache.MISS_TTL_MS,
             failureCount = 0,
         )
-        pruneLocked(nowMs)
-        markDirtyLocked(nowMs)
+        trimPluginLocked(pluginId, map, nowMs)
     }
 
     override fun recordFailure(pluginId: String, fileFingerprint: String, nowMs: Long) = synchronized(lock) {
-        val k = key(pluginId, fileFingerprint)
-        val nextCount = (entries[k]?.failureCount ?: 0) + 1
-        entries[k] = CachedMetaLookupEntry(
-            expiresAtMs = nowMs + MetadataPluginLookupCache.backoffForFailureCount(nextCount),
+        val map = entriesByPlugin.getOrPut(pluginId) { LinkedHashMap() }
+        val prevCount = map[fileFingerprint]?.failureCount ?: 0
+        val nextCount = prevCount + 1
+        val backoff = MetadataPluginLookupCache.backoffForFailureCount(nextCount)
+        map[fileFingerprint] = CachedMetaLookupEntry(
+            expiresAtMs = nowMs + backoff,
             failureCount = nextCount,
         )
-        pruneLocked(nowMs)
-        markDirtyLocked(nowMs)
+        trimPluginLocked(pluginId, map, nowMs)
     }
 
     override fun isPluginBackedOff(pluginId: String, nowMs: Long): Boolean = synchronized(lock) {
@@ -700,8 +521,6 @@ class SharedPrefsMetadataPluginLookupCache(
                 LimeLog.warning(
                     "depth3d: metadata plugin '$pluginId' entered cross-scan backoff level $nextLevel (${durationMs / 60_000L}m)",
                 )
-                // Persist immediately when cross-scan backoff trips so process restart preserves it
-                flushLocked(nowMs)
                 true
             } else {
                 pluginBackoffs[pluginId] = CachedPluginBackoff(
@@ -709,127 +528,564 @@ class SharedPrefsMetadataPluginLookupCache(
                     backoffLevel = 0,
                     backoffUntilMs = 0L,
                 )
-                markDirtyLocked(nowMs)
                 false
             }
         }
 
     override fun recordPluginSuccess(pluginId: String) = synchronized(lock) {
-        if (pluginBackoffs.remove(pluginId) != null) {
-            flushLocked(clock())
-        }
+        pluginBackoffs.remove(pluginId)
+        Unit
     }
 
-    override fun clear(pluginId: String, fileFingerprint: String) = synchronized(lock) {
-        if (entries.remove(key(pluginId, fileFingerprint)) != null) {
-            markDirtyLocked(clock())
+    override fun clear(pluginId: String, fileFingerprint: String) {
+        synchronized(lock) {
+            val map = entriesByPlugin[pluginId] ?: return
+            map.remove(fileFingerprint)
+            if (map.isEmpty()) entriesByPlugin.remove(pluginId)
         }
     }
 
     override fun invalidatePlugin(pluginId: String) = synchronized(lock) {
-        val prefix = "$pluginId\u0000"
-        val removedEntries = entries.keys.removeIf { it.startsWith(prefix) }
-        val removedBackoff = pluginBackoffs.remove(pluginId) != null
-        if (removedEntries || removedBackoff) {
-            flushLocked(clock())
-        }
+        entriesByPlugin.remove(pluginId)
+        pluginBackoffs.remove(pluginId)
+        Unit
     }
 
     override fun clearAll() = synchronized(lock) {
-        if (entries.isNotEmpty() || pluginBackoffs.isNotEmpty()) {
-            entries.clear()
-            pluginBackoffs.clear()
-            flushLocked(clock())
-        }
+        entriesByPlugin.clear()
+        pluginBackoffs.clear()
     }
 
-    override fun flush() = synchronized(lock) {
-        if (dirtyCount > 0) {
-            flushLocked(clock())
-        }
-    }
-
-    private fun pruneLocked(nowMs: Long) {
-        val cap = maxEntries.coerceAtLeast(1)
-        if (entries.size <= cap) return
-        entries.entries.removeIf { nowMs >= it.value.expiresAtMs }
-        if (entries.size > cap) {
+    private fun trimPluginLocked(
+        pluginId: String,
+        map: LinkedHashMap<String, CachedMetaLookupEntry>,
+        nowMs: Long,
+    ) {
+        val cap = maxEntriesPerPlugin.coerceAtLeast(1)
+        if (map.size <= cap) return
+        map.entries.removeIf { nowMs >= it.value.expiresAtMs }
+        if (map.size > cap) {
             val targetSize = (cap * 3 / 4).coerceAtLeast(1).coerceAtMost(cap)
-            val drop = entries.entries
+            val toDrop = map.entries
                 .sortedBy { it.value.expiresAtMs }
-                .take(entries.size - targetSize)
-            for (d in drop) entries.remove(d.key)
+                .take(map.size - targetSize)
+            for (e in toDrop) map.remove(e.key)
         }
+        if (map.isEmpty()) entriesByPlugin.remove(pluginId)
+    }
+}
+
+/**
+ * Room-backed persistent metadata lookup cache & cross-scan plugin backoff repository (`P7 R3`):
+ * - Persists ONLY incremental row upserts/deletes into Room (`metadata_plugin_lookup_cache` +
+ *   `metadata_plugin_backoff`) on a dedicated single-thread background IO executor — NEVER holds
+ *   locks during DB IO, NEVER encodes whole-cache JSON, and NEVER calls `SharedPreferences.apply()`.
+ * - Enforces an independent per-plugin capacity ([maxEntriesPerPlugin], default 24,000) with
+ *   expiry-first eviction so multiple plugins never evict each other.
+ * - Exposes a single process-wide repository singleton via [get] shared across [LibraryScanner],
+ *   [com.limelight.local.wall.PluginHost], and [com.limelight.local.wall.WallModel] to eliminate
+ *   multi-instance invalidation races.
+ */
+class RoomMetadataPluginLookupCache(
+    private val database: WallDatabase,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val flushIntervalMs: Long = MetadataPluginLookupCache.DEFAULT_FLUSH_INTERVAL_MS,
+    private val flushBatchSize: Int = MetadataPluginLookupCache.DEFAULT_FLUSH_BATCH_SIZE,
+    private val maxEntriesPerPlugin: Int = MetadataPluginLookupCache.MAX_ENTRIES_PER_PLUGIN,
+) : MetadataPluginLookupCache, Closeable {
+
+    private data class DeltaBatch(
+        val clearAll: Boolean,
+        val invalidatedPlugins: Set<String>,
+        val deletedEntries: List<Pair<String, String>>,
+        val upsertedEntries: List<MetadataPluginLookupCacheEntity>,
+        val deletedBackoffs: Set<String>,
+        val upsertedBackoffs: List<MetadataPluginBackoffEntity>,
+        val pluginsToPrune: Set<String>,
+        val nowMs: Long,
+    ) {
+        val isEmpty: Boolean
+            get() = !clearAll &&
+                invalidatedPlugins.isEmpty() &&
+                deletedEntries.isEmpty() &&
+                upsertedEntries.isEmpty() &&
+                deletedBackoffs.isEmpty() &&
+                upsertedBackoffs.isEmpty() &&
+                pluginsToPrune.isEmpty()
     }
 
-    private fun markDirtyLocked(nowMs: Long) {
-        dirtyCount += 1
-        val intervalElapsed = lastFlushAtMs == 0L || (nowMs - lastFlushAtMs) >= flushIntervalMs.coerceAtLeast(0L)
-        if (dirtyCount >= flushBatchSize.coerceAtLeast(1) || intervalElapsed) {
-            flushLocked(nowMs)
-        }
+    private val dao: MetadataPluginCacheDao = database.metadataPluginCache()
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "depth3d-meta-cache-io").apply { isDaemon = true }
     }
+    private val lock = Any()
+    private val loadedPlugins = HashSet<String>()
+    private var backoffsLoaded = false
+    private val entriesByPlugin = HashMap<String, LinkedHashMap<String, CachedMetaLookupEntry>>()
+    private val pluginBackoffs = HashMap<String, CachedPluginBackoff>()
 
-    private fun encodeStateLocked(): String = buildJsonObject {
-        put("v", STATE_VERSION)
-        put(
-            "entries",
-            buildJsonObject {
-                for ((k, v) in entries) {
-                    put(
-                        k,
-                        buildJsonArray {
-                            add(JsonPrimitive(v.expiresAtMs))
-                            add(JsonPrimitive(v.failureCount))
-                        },
-                    )
-                }
-            },
-        )
-        put(
-            "backoffs",
-            buildJsonObject {
-                for ((pid, b) in pluginBackoffs) {
-                    put(
-                        pid,
-                        buildJsonArray {
-                            add(JsonPrimitive(b.consecutiveFailures))
-                            add(JsonPrimitive(b.backoffLevel))
-                            add(JsonPrimitive(b.backoffUntilMs))
-                        },
-                    )
-                }
-            },
-        )
-    }.toString()
+    // Incremental pending delta queues (snapshotted & cleared under `lock` before IO commit)
+    private var pendingClearAll = false
+    private val pendingInvalidatedPlugins = LinkedHashSet<String>()
+    private val pendingUpserts = LinkedHashMap<Pair<String, String>, CachedMetaLookupEntry>()
+    private val pendingDeletes = LinkedHashSet<Pair<String, String>>()
+    private val pendingBackoffUpserts = LinkedHashMap<String, CachedPluginBackoff>()
+    private val pendingBackoffDeletes = LinkedHashSet<String>()
+    private val pendingPrunePlugins = LinkedHashSet<String>()
+    private var dirtyCount = 0
+    private var lastFlushAtMs = 0L
+    private var flushScheduled = false
+    private var persistWarnLogged = false
+    @Volatile
+    private var closed = false
 
-    private fun flushLocked(nowMs: Long) {
-        try {
-            val encoded = encodeStateLocked()
-            prefs.edit().putString(KEY_STATE, encoded).apply()
-            dirtyCount = 0
-            lastFlushAtMs = nowMs
-            diskWriteCountForTest += 1
-        } catch (t: Throwable) {
-            if (!persistWarnLogged) {
-                persistWarnLogged = true
-                LimeLog.warning(
-                    "depth3d: failed to persist metadata plugin lookup cache (${t.javaClass.simpleName}): " +
-                        DiagnosticLogSanitizer.sanitizeMessageHead(t.message),
-                )
+    @Volatile
+    internal var dbTransactionCountForTest: Int = 0
+        private set
+
+    override fun shouldSkip(pluginId: String, fileFingerprint: String, nowMs: Long): Boolean {
+        ensurePluginLoaded(pluginId, nowMs)
+        var scheduleAsync = false
+        val skip = synchronized(lock) {
+            val map = entriesByPlugin[pluginId] ?: return false
+            val entry = map[fileFingerprint] ?: return false
+            if (nowMs >= entry.expiresAtMs) {
+                map.remove(fileFingerprint)
+                if (map.isEmpty()) entriesByPlugin.remove(pluginId)
+                val k = pluginId to fileFingerprint
+                pendingUpserts.remove(k)
+                pendingDeletes.add(k)
+                scheduleAsync = markDirtyAndCheckFlushLocked(nowMs)
+                false
+            } else {
+                true
             }
         }
+        if (scheduleAsync) scheduleAsyncDrain()
+        return skip
+    }
+
+    override fun recordMiss(pluginId: String, fileFingerprint: String, nowMs: Long) {
+        ensurePluginLoaded(pluginId, nowMs)
+        val scheduleAsync = synchronized(lock) {
+            val map = entriesByPlugin.getOrPut(pluginId) { LinkedHashMap() }
+            val entry = CachedMetaLookupEntry(
+                expiresAtMs = nowMs + MetadataPluginLookupCache.MISS_TTL_MS,
+                failureCount = 0,
+            )
+            map[fileFingerprint] = entry
+            val k = pluginId to fileFingerprint
+            pendingDeletes.remove(k)
+            pendingUpserts[k] = entry
+            prunePluginInMemoryLocked(pluginId, map, nowMs)
+            markDirtyAndCheckFlushLocked(nowMs)
+        }
+        if (scheduleAsync) scheduleAsyncDrain()
+    }
+
+    override fun recordFailure(pluginId: String, fileFingerprint: String, nowMs: Long) {
+        ensurePluginLoaded(pluginId, nowMs)
+        val scheduleAsync = synchronized(lock) {
+            val map = entriesByPlugin.getOrPut(pluginId) { LinkedHashMap() }
+            val nextCount = (map[fileFingerprint]?.failureCount ?: 0) + 1
+            val entry = CachedMetaLookupEntry(
+                expiresAtMs = nowMs + MetadataPluginLookupCache.backoffForFailureCount(nextCount),
+                failureCount = nextCount,
+            )
+            map[fileFingerprint] = entry
+            val k = pluginId to fileFingerprint
+            pendingDeletes.remove(k)
+            pendingUpserts[k] = entry
+            prunePluginInMemoryLocked(pluginId, map, nowMs)
+            markDirtyAndCheckFlushLocked(nowMs)
+        }
+        if (scheduleAsync) scheduleAsyncDrain()
+    }
+
+    override fun isPluginBackedOff(pluginId: String, nowMs: Long): Boolean {
+        ensureBackoffsLoaded()
+        return synchronized(lock) {
+            val state = pluginBackoffs[pluginId] ?: return false
+            nowMs < state.backoffUntilMs
+        }
+    }
+
+    override fun recordPluginFailure(pluginId: String, nowMs: Long, tripThreshold: Int): Boolean {
+        ensureBackoffsLoaded()
+        var tripped = false
+        var scheduleAsync = false
+        synchronized(lock) {
+            val prev = pluginBackoffs[pluginId]
+            val threshold = tripThreshold.coerceAtLeast(1)
+            val nextConsecutive = (prev?.consecutiveFailures ?: 0) + 1
+            val prevLevel = prev?.backoffLevel ?: 0
+            val shouldTrip = prevLevel > 0 || nextConsecutive >= threshold
+            val nextState = if (shouldTrip) {
+                tripped = true
+                val nextLevel = (prevLevel + 1).coerceAtMost(MetadataPluginLookupCache.PLUGIN_BACKOFF_SCHEDULE_MS.size)
+                val durationMs = MetadataPluginLookupCache.pluginBackoffForLevel(nextLevel)
+                LimeLog.warning(
+                    "depth3d: metadata plugin '$pluginId' entered cross-scan backoff level $nextLevel (${durationMs / 60_000L}m)",
+                )
+                CachedPluginBackoff(
+                    consecutiveFailures = 0,
+                    backoffLevel = nextLevel,
+                    backoffUntilMs = nowMs + durationMs,
+                )
+            } else {
+                CachedPluginBackoff(
+                    consecutiveFailures = nextConsecutive,
+                    backoffLevel = 0,
+                    backoffUntilMs = 0L,
+                )
+            }
+            pluginBackoffs[pluginId] = nextState
+            pendingBackoffDeletes.remove(pluginId)
+            pendingBackoffUpserts[pluginId] = nextState
+            if (!tripped) {
+                scheduleAsync = markDirtyAndCheckFlushLocked(nowMs)
+            } else {
+                dirtyCount += 1
+            }
+        }
+        if (tripped) {
+            // Persist tripped cross-scan backoff immediately (off main thread, deterministic on IO)
+            flushOffMainThread(waitIfOffMain = true)
+        } else if (scheduleAsync) {
+            scheduleAsyncDrain()
+        }
+        return tripped
+    }
+
+    override fun recordPluginSuccess(pluginId: String) {
+        ensureBackoffsLoaded()
+        val hadBackoff = synchronized(lock) {
+            val removed = pluginBackoffs.remove(pluginId) != null
+            if (removed) {
+                pendingBackoffUpserts.remove(pluginId)
+                pendingBackoffDeletes.add(pluginId)
+                dirtyCount += 1
+            }
+            removed
+        }
+        if (hadBackoff) {
+            flushOffMainThread(waitIfOffMain = true)
+        }
+    }
+
+    override fun clear(pluginId: String, fileFingerprint: String) {
+        ensurePluginLoaded(pluginId, clock())
+        val scheduleAsync = synchronized(lock) {
+            val map = entriesByPlugin[pluginId]
+            val removed = map?.remove(fileFingerprint) != null
+            if (map != null && map.isEmpty()) entriesByPlugin.remove(pluginId)
+            if (removed) {
+                val k = pluginId to fileFingerprint
+                pendingUpserts.remove(k)
+                pendingDeletes.add(k)
+                markDirtyAndCheckFlushLocked(clock())
+            } else {
+                false
+            }
+        }
+        if (scheduleAsync) scheduleAsyncDrain()
+    }
+
+    override fun invalidatePlugin(pluginId: String) {
+        synchronized(lock) {
+            // Mark plugin loaded (as empty) so no stale disk rows can later hydrate over this invalidation
+            loadedPlugins.add(pluginId)
+            entriesByPlugin.remove(pluginId)
+            pluginBackoffs.remove(pluginId)
+            pendingInvalidatedPlugins.add(pluginId)
+            pendingUpserts.keys.removeIf { it.first == pluginId }
+            pendingDeletes.removeIf { it.first == pluginId }
+            pendingBackoffUpserts.remove(pluginId)
+            pendingBackoffDeletes.remove(pluginId)
+            pendingPrunePlugins.remove(pluginId)
+            dirtyCount += 1
+        }
+        flushOffMainThread(waitIfOffMain = true)
+    }
+
+    override fun clearAll() {
+        synchronized(lock) {
+            loadedPlugins.clear()
+            backoffsLoaded = true
+            entriesByPlugin.clear()
+            pluginBackoffs.clear()
+            pendingClearAll = true
+            pendingInvalidatedPlugins.clear()
+            pendingUpserts.clear()
+            pendingDeletes.clear()
+            pendingBackoffUpserts.clear()
+            pendingBackoffDeletes.clear()
+            pendingPrunePlugins.clear()
+            dirtyCount += 1
+        }
+        flushOffMainThread(waitIfOffMain = true)
+    }
+
+    override fun flush() {
+        flushOffMainThread(waitAlways = true)
+    }
+
+    internal fun awaitIoIdleForTest() {
+        if (closed) return
+        ioExecutor.submit {}.get()
+    }
+
+    override fun close() {
+        if (closed) return
+        flushOffMainThread(waitAlways = true)
+        closed = true
+        ioExecutor.shutdown()
+    }
+
+    private fun ensurePluginLoaded(pluginId: String, nowMs: Long) {
+        synchronized(lock) {
+            if (pluginId in loadedPlugins) return
+        }
+        if (closed) return
+        val rows = try {
+            // Submit on FIFO ioExecutor so any previously queued clearAll/invalidatePlugin finishes first
+            ioExecutor.submit<List<MetadataPluginLookupCacheEntity>> {
+                dao.listActiveEntriesForPlugin(pluginId, nowMs)
+            }.get()
+        } catch (t: Throwable) {
+            logErrorOnce("load entries for $pluginId", t)
+            emptyList()
+        }
+        synchronized(lock) {
+            if (pluginId in loadedPlugins) return
+            val map = entriesByPlugin.getOrPut(pluginId) { LinkedHashMap(rows.size) }
+            for (row in rows) {
+                val k = pluginId to row.fileFingerprint
+                if (k !in pendingDeletes && k !in pendingUpserts && row.fileFingerprint !in map) {
+                    map[row.fileFingerprint] = CachedMetaLookupEntry(
+                        expiresAtMs = row.expiresAtMs,
+                        failureCount = row.failureCount,
+                    )
+                }
+            }
+            if (map.isEmpty()) entriesByPlugin.remove(pluginId)
+            loadedPlugins.add(pluginId)
+        }
+    }
+
+    private fun ensureBackoffsLoaded() {
+        synchronized(lock) {
+            if (backoffsLoaded) return
+        }
+        if (closed) return
+        val rows = try {
+            ioExecutor.submit<List<MetadataPluginBackoffEntity>> {
+                dao.listAllBackoffs()
+            }.get()
+        } catch (t: Throwable) {
+            logErrorOnce("load backoffs", t)
+            emptyList()
+        }
+        synchronized(lock) {
+            if (backoffsLoaded) return
+            for (row in rows) {
+                if (row.pluginId !in pendingInvalidatedPlugins &&
+                    row.pluginId !in pendingBackoffDeletes &&
+                    row.pluginId !in pendingBackoffUpserts &&
+                    row.pluginId !in pluginBackoffs
+                ) {
+                    pluginBackoffs[row.pluginId] = CachedPluginBackoff(
+                        consecutiveFailures = row.consecutiveFailures,
+                        backoffLevel = row.backoffLevel,
+                        backoffUntilMs = row.backoffUntilMs,
+                    )
+                }
+            }
+            backoffsLoaded = true
+        }
+    }
+
+    private fun prunePluginInMemoryLocked(
+        pluginId: String,
+        map: LinkedHashMap<String, CachedMetaLookupEntry>,
+        nowMs: Long,
+    ) {
+        val cap = maxEntriesPerPlugin.coerceAtLeast(1)
+        if (map.size <= cap) return
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (nowMs >= e.value.expiresAtMs) {
+                iter.remove()
+                val k = pluginId to e.key
+                pendingUpserts.remove(k)
+                pendingDeletes.add(k)
+            }
+        }
+        if (map.size > cap) {
+            val targetSize = (cap * 3 / 4).coerceAtLeast(1).coerceAtMost(cap)
+            val drop = map.entries
+                .sortedBy { it.value.expiresAtMs }
+                .take(map.size - targetSize)
+            for (d in drop) {
+                map.remove(d.key)
+                val k = pluginId to d.key
+                pendingUpserts.remove(k)
+                pendingDeletes.add(k)
+            }
+        }
+        pendingPrunePlugins.add(pluginId)
+        if (map.isEmpty()) entriesByPlugin.remove(pluginId)
+    }
+
+    private fun markDirtyAndCheckFlushLocked(nowMs: Long): Boolean {
+        dirtyCount += 1
+        if (flushScheduled) return false
+        val intervalElapsed = lastFlushAtMs == 0L || (nowMs - lastFlushAtMs) >= flushIntervalMs.coerceAtLeast(0L)
+        if (dirtyCount >= flushBatchSize.coerceAtLeast(1) || intervalElapsed) {
+            flushScheduled = true
+            return true
+        }
+        return false
+    }
+
+    private fun snapshotDeltaLocked(nowMs: Long): DeltaBatch {
+        val batch = DeltaBatch(
+            clearAll = pendingClearAll,
+            invalidatedPlugins = pendingInvalidatedPlugins.toSet(),
+            deletedEntries = pendingDeletes.toList(),
+            upsertedEntries = pendingUpserts.entries.map { (k, v) ->
+                MetadataPluginLookupCacheEntity(
+                    pluginId = k.first,
+                    fileFingerprint = k.second,
+                    expiresAtMs = v.expiresAtMs,
+                    failureCount = v.failureCount,
+                )
+            },
+            deletedBackoffs = pendingBackoffDeletes.toSet(),
+            upsertedBackoffs = pendingBackoffUpserts.entries.map { (pid, b) ->
+                MetadataPluginBackoffEntity(
+                    pluginId = pid,
+                    consecutiveFailures = b.consecutiveFailures,
+                    backoffLevel = b.backoffLevel,
+                    backoffUntilMs = b.backoffUntilMs,
+                )
+            },
+            pluginsToPrune = pendingPrunePlugins.toSet(),
+            nowMs = nowMs,
+        )
+        pendingClearAll = false
+        pendingInvalidatedPlugins.clear()
+        pendingDeletes.clear()
+        pendingUpserts.clear()
+        pendingBackoffDeletes.clear()
+        pendingBackoffUpserts.clear()
+        pendingPrunePlugins.clear()
+        dirtyCount = 0
+        flushScheduled = false
+        if (!batch.isEmpty) {
+            lastFlushAtMs = nowMs
+        }
+        return batch
+    }
+
+    private fun scheduleAsyncDrain() {
+        if (closed) return
+        try {
+            ioExecutor.submit { drainPendingToRoom() }
+        } catch (t: Throwable) {
+            logErrorOnce("schedule flush", t)
+        }
+    }
+
+    private fun flushOffMainThread(waitIfOffMain: Boolean = false, waitAlways: Boolean = false) {
+        if (closed) return
+        try {
+            val future = ioExecutor.submit { drainPendingToRoom() }
+            if (waitAlways || (waitIfOffMain && !isMainThread())) {
+                future.get()
+            }
+        } catch (t: Throwable) {
+            logErrorOnce("flush", t)
+        }
+    }
+
+    private fun drainPendingToRoom() {
+        val batch = synchronized(lock) {
+            snapshotDeltaLocked(clock())
+        }
+        if (batch.isEmpty) return
+        // Execute Room transaction strictly outside `lock` on the background IO thread
+        try {
+            dao.applyBatch(
+                clearAll = batch.clearAll,
+                invalidatedPlugins = batch.invalidatedPlugins,
+                deletedEntries = batch.deletedEntries,
+                upsertedEntries = batch.upsertedEntries,
+                deletedBackoffs = batch.deletedBackoffs,
+                upsertedBackoffs = batch.upsertedBackoffs,
+                pluginsToPrune = batch.pluginsToPrune,
+                nowMs = batch.nowMs,
+                maxEntriesPerPlugin = maxEntriesPerPlugin,
+            )
+            dbTransactionCountForTest += 1
+        } catch (t: Throwable) {
+            logErrorOnce("apply batch", t)
+        }
+    }
+
+    private fun logErrorOnce(action: String, t: Throwable) {
+        if (!persistWarnLogged) {
+            persistWarnLogged = true
+            LimeLog.warning(
+                "depth3d: Room metadata plugin lookup cache failed to $action (${t.javaClass.simpleName}): " +
+                    DiagnosticLogSanitizer.sanitizeMessageHead(t.message),
+            )
+        }
+    }
+
+    private fun isMainThread(): Boolean = try {
+        val main = Looper.getMainLooper()
+        main != null && Looper.myLooper() === main
+    } catch (_: Throwable) {
+        false
     }
 
     companion object {
-        const val PREFS_NAME = "depth3d_metadata_plugin_cache"
-        internal const val KEY_STATE = "state_v2"
-        private const val STATE_VERSION = 2
+        @Volatile
+        private var singletonInstance: RoomMetadataPluginLookupCache? = null
 
-        fun create(context: Context): SharedPrefsMetadataPluginLookupCache =
-            SharedPrefsMetadataPluginLookupCache(
-                context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-            )
+        @Volatile
+        private var singletonDatabase: WallDatabase? = null
+
+        /**
+         * Process-wide shared [RoomMetadataPluginLookupCache] singleton backed by [WallDatabase]
+         * (`P7 R3 #4`). Shared by [LibraryScanner], [com.limelight.local.wall.PluginHost], and
+         * [com.limelight.local.wall.WallModel] so scans and lifecycle invalidations never race
+         * across separate cache instances.
+         */
+        fun get(context: Context): RoomMetadataPluginLookupCache {
+            val db = WallDatabase.get(context.applicationContext)
+            val existing = singletonInstance
+            if (existing != null && singletonDatabase === db) return existing
+            return synchronized(this) {
+                val cur = singletonInstance
+                if (cur != null && singletonDatabase === db) {
+                    cur
+                } else {
+                    RoomMetadataPluginLookupCache(db).also {
+                        singletonDatabase = db
+                        singletonInstance = it
+                    }
+                }
+            }
+        }
+
+        internal fun resetSingletonForTest() = synchronized(this) {
+            singletonInstance?.close()
+            singletonInstance = null
+            singletonDatabase = null
+        }
     }
 }
 

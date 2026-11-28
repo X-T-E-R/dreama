@@ -20,6 +20,9 @@ import com.limelight.local.library.LibraryFolderDao
 import com.limelight.local.library.LibraryFolderEntity
 import com.limelight.local.library.LibrarySourceDao
 import com.limelight.local.library.LibrarySourceEntity
+import com.limelight.local.library.MetadataPluginBackoffEntity
+import com.limelight.local.library.MetadataPluginCacheDao
+import com.limelight.local.library.MetadataPluginLookupCacheEntity
 import com.limelight.local.library.TitleDao
 import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleEpisodeEntity
@@ -28,6 +31,7 @@ import com.limelight.local.library.TitlePrefsDao
 import com.limelight.local.library.TitlePrefsEntity
 import com.limelight.local.library.TitleSeasonEntity
 import com.limelight.local.library.WALL_DATABASE_MIGRATION_3_4
+import com.limelight.local.library.WALL_DATABASE_MIGRATION_4_5
 import com.limelight.local.plugin.InstalledPluginEntity
 import com.limelight.local.plugin.PluginInstanceDao
 import com.limelight.local.plugin.PluginInstanceEntity
@@ -139,8 +143,10 @@ interface WatchProgressDao {
         HomeRowEntity::class,
         LibrarySourceEntity::class,
         LibraryFolderEntity::class,
+        MetadataPluginLookupCacheEntity::class,
+        MetadataPluginBackoffEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class WallDatabase : RoomDatabase() {
@@ -154,6 +160,7 @@ abstract class WallDatabase : RoomDatabase() {
     abstract fun homeRows(): HomeRowDao
     abstract fun librarySources(): LibrarySourceDao
     abstract fun libraryFolders(): LibraryFolderDao
+    abstract fun metadataPluginCache(): MetadataPluginCacheDao
 
     companion object {
         val MIGRATION_1_2 = WALL_DATABASE_MIGRATION_1_2
@@ -165,13 +172,14 @@ abstract class WallDatabase : RoomDatabase() {
         }
 
         val MIGRATION_3_4 = WALL_DATABASE_MIGRATION_3_4
+        val MIGRATION_4_5 = WALL_DATABASE_MIGRATION_4_5
 
         @Volatile
         private var instance: WallDatabase? = null
 
         fun get(context: Context): WallDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, WallDatabase::class.java, "wall.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build().also { instance = it }
         }
     }

@@ -1088,44 +1088,49 @@ class MetadataPluginP7Test {
     }
 
     @Test
-    fun sharedPrefsLookupCache_persistsAcrossInstances_andSafelyIgnoresCorruptedJson() {
-        val prefs = app.getSharedPreferences("test_meta_cache_persist_r2", Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
+    fun roomLookupCache_persistsAcrossInstances_andHandlesSingleSharedSingleton() {
         val now = 10_000_000L
 
-        val writer = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
-        writer.recordMiss("com.plug.a", "fp-miss-1", now)
-        writer.recordFailure("com.plug.a", "fp-fail-1", now)
-        assertFalse(writer.recordPluginFailure("com.plug.b", now, tripThreshold = 2))
-        assertTrue(writer.recordPluginFailure("com.plug.b", now, tripThreshold = 2))
-        writer.flush()
+        RoomMetadataPluginLookupCache(db, clock = { now }).use { writer ->
+            writer.recordMiss("com.plug.a", "fp-miss-1", now)
+            writer.recordFailure("com.plug.a", "fp-fail-1", now)
+            assertFalse(writer.recordPluginFailure("com.plug.b", now, tripThreshold = 2))
+            assertTrue(writer.recordPluginFailure("com.plug.b", now, tripThreshold = 2))
+            writer.flush()
+        }
 
-        // Reload in a brand-new instance simulating full process restart
-        val reloaded = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now + 1_000L })
-        assertTrue("Persisted miss must survive restart", reloaded.shouldSkip("com.plug.a", "fp-miss-1", now + 1_000L))
-        assertTrue("Persisted failure must survive restart", reloaded.shouldSkip("com.plug.a", "fp-fail-1", now + 1_000L))
-        assertTrue("Persisted cross-scan plugin backoff must survive restart", reloaded.isPluginBackedOff("com.plug.b", now + 1_000L))
-        assertFalse("Backoff must expire after 10 min", reloaded.isPluginBackedOff("com.plug.b", now + 10L * 60_000L + 1L))
+        // Reload in a brand-new RoomMetadataPluginLookupCache simulating full process restart
+        RoomMetadataPluginLookupCache(db, clock = { now + 1_000L }).use { reloaded ->
+            assertTrue("Persisted miss must survive restart", reloaded.shouldSkip("com.plug.a", "fp-miss-1", now + 1_000L))
+            assertTrue("Persisted failure must survive restart", reloaded.shouldSkip("com.plug.a", "fp-fail-1", now + 1_000L))
+            assertTrue("Persisted cross-scan plugin backoff must survive restart", reloaded.isPluginBackedOff("com.plug.b", now + 1_000L))
+            assertFalse("Backoff must expire after 10 min", reloaded.isPluginBackedOff("com.plug.b", now + 10L * 60_000L + 1L))
+        }
 
-        // Corrupted JSON root is safely ignored without crashing
-        prefs.edit().putString(SharedPrefsMetadataPluginLookupCache.KEY_STATE, "{corrupt json!!!").commit()
-        val fromCorrupt = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
-        assertFalse(fromCorrupt.shouldSkip("com.plug.a", "fp-miss-1", now))
-        assertFalse(fromCorrupt.isPluginBackedOff("com.plug.b", now))
+        // Single shared repository singleton across PluginHost / LibraryScanner / WallModel (`P7 R3 #4`)
+        RoomMetadataPluginLookupCache.resetSingletonForTest()
+        try {
+            val s1 = RoomMetadataPluginLookupCache.get(app)
+            val s2 = RoomMetadataPluginLookupCache.get(app)
+            assertTrue("RoomMetadataPluginLookupCache.get(app) must return the exact same singleton", s1 === s2)
+            s1.recordFailure("com.plug.shared", "fp-shared", now)
+            s1.recordPluginFailure("com.plug.shared", now, tripThreshold = 1)
+            s1.flush()
+            assertTrue(s2.shouldSkip("com.plug.shared", "fp-shared", now))
+            assertTrue(s2.isPluginBackedOff("com.plug.shared", now))
 
-        // Partially malformed entries mixed with a valid entry: valid entry survives, malformed ignored
-        prefs.edit().putString(
-            SharedPrefsMetadataPluginLookupCache.KEY_STATE,
-            """{"v":2,"entries":{"bad-key-no-nul":[999999999,0],"com.plug.ok\u0000fp-good":[${now + 60_000L},0],"com.plug.bad\u0000fp-bad":"not-array"},"backoffs":{"bad":"nope"}}""",
-        ).commit()
-        val fromMixed = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
-        assertTrue("Valid entry must still load despite malformed siblings", fromMixed.shouldSkip("com.plug.ok", "fp-good", now))
+            // Invalidation via shared singleton clears both in-memory & Room without racing separate instances
+            s2.invalidatePlugin("com.plug.shared")
+            s2.flush()
+            assertFalse(s1.shouldSkip("com.plug.shared", "fp-shared", now))
+            assertFalse(s1.isPluginBackedOff("com.plug.shared", now))
+        } finally {
+            RoomMetadataPluginLookupCache.resetSingletonForTest()
+        }
     }
 
     @Test
     fun scannerCrossScanBackoff_skipsBrokenPluginWithZeroCallsOnScans2And3_escalates10m1h6h_andRecoversOnSuccess(): Unit = runBlocking {
-        val prefs = app.getSharedPreferences("test_meta_cache_cross_scan_r2", Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
         val nowMs = AtomicLong(20_000_000L)
         val broken = AtomicBoolean(true)
         val calls = AtomicInteger(0)
@@ -1158,85 +1163,86 @@ class MetadataPluginP7Test {
             DiscoveredVideo("v$i", "OutageMovie$i.2025.mkv", 1_000_000L + i, 1_000L)
         }
 
-        fun newScanner(): LibraryScanner {
-            // Recreate SharedPrefsMetadataPluginLookupCache each scan to prove cross-process persistence too!
-            val cache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { nowMs.get() })
-            return LibraryScanner(
-                database = db,
-                prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
-                tmdbProvider = newTmdbProvider(apiKey = ""),
-                metadataPluginProvider = MetadataPluginProvider(
-                    bridge = bridge,
-                    backgroundMinSpacingMs = 0L,
+        suspend fun runScanWithFreshCache() {
+            // Recreate RoomMetadataPluginLookupCache each scan to prove cross-process Room persistence too!
+            RoomMetadataPluginLookupCache(db, clock = { nowMs.get() }).use { cache ->
+                val scanner = LibraryScanner(
+                    database = db,
+                    prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+                    tmdbProvider = newTmdbProvider(apiKey = ""),
+                    metadataPluginProvider = MetadataPluginProvider(
+                        bridge = bridge,
+                        backgroundMinSpacingMs = 0L,
+                        clock = { nowMs.get() },
+                        lookupCache = cache,
+                        circuitBreakerThreshold = 3,
+                    ),
                     clock = { nowMs.get() },
-                    lookupCache = cache,
-                    circuitBreakerThreshold = 3,
-                ),
-                clock = { nowMs.get() },
-            )
+                )
+                scanner.scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+            }
         }
 
         // Scan 1: hits threshold (3 failures), trips 10-min cross-scan backoff, skips files 4 & 5
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan 1 must trip after 3 consecutive failures", 3, calls.get())
 
         // Scan 2 (+2 min): 0 calls (even for skipped files 4 & 5 and after recreating cache!)
         nowMs.addAndGet(2L * 60_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan 2 inside 10m backoff must make 0 plugin calls", 0, calls.get())
 
         // Scan 3 (+5 min): still 0 calls
         nowMs.addAndGet(3L * 60_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan 3 inside 10m backoff must make 0 plugin calls", 0, calls.get())
 
         // Scan 4 (+10 min total + 1s): backoff expired, probes once, fails -> escalates to 1h backoff!
         nowMs.addAndGet(5L * 60_000L + 1_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan 4 after 10m expiry probes once then escalates to 1h", 1, calls.get())
 
         // Scan 5 (+30 min): inside 1h backoff -> 0 calls
         nowMs.addAndGet(30L * 60_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan 5 inside 1h backoff must make 0 calls", 0, calls.get())
 
         // Scan 6 (+31 min -> > 1h): probes once, fails -> escalates to 6h backoff!
         nowMs.addAndGet(31L * 60_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan 6 after 1h expiry probes once then escalates to 6h", 1, calls.get())
 
         // Inside 6h backoff (+3h): 0 calls
         nowMs.addAndGet(3L * 60L * 60_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertEquals("Scan inside 6h backoff must make 0 calls", 0, calls.get())
 
         // Backoff expires (+3h + 1m -> > 6h) and plugin recovers -> all 5 files match and backoff resets!
         broken.set(false)
         nowMs.addAndGet(3L * 60L * 60_000L + 60_000L)
         calls.set(0)
-        newScanner().scanSourceAndAwait(fakeDriver(LocalVideoSource.ID, SourceKind.LOCAL, videos), fullRescan = false)
+        runScanWithFreshCache()
         assertTrue("Recovered plugin should be called after 6h backoff expires", calls.get() >= 5)
         for (i in 1..5) {
             val row = db.libraryFiles().get(LocalVideoSource.ID, "v$i")!!
             assertEquals(MatchState.MATCHED.name, row.matchState)
             assertEquals(MatchSource.PLUGIN.name, row.matchSource)
         }
-        val verifyCache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { nowMs.get() })
-        assertFalse("Successful call must clear cross-scan backoff", verifyCache.isPluginBackedOff("com.plug.flaky", nowMs.get()))
+        RoomMetadataPluginLookupCache(db, clock = { nowMs.get() }).use { verifyCache ->
+            assertFalse("Successful call must clear cross-scan backoff", verifyCache.isPluginBackedOff("com.plug.flaky", nowMs.get()))
+        }
     }
 
     @Test
     fun pluginLifecycleEvents_upgradeConfigEditReenableAndReorder_clearFailureCacheAndBackoff(): Unit = runBlocking {
-        val prefs = app.getSharedPreferences("test_meta_cache_invalidation_r2", Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
         val now = 30_000_000L
-        val cache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
+        val cache = RoomMetadataPluginLookupCache(db, clock = { now })
 
         val rootDir = Files.createTempDirectory("d3-p7-r2-invalidate").toFile()
         val store = InMemoryPluginStore()
@@ -1250,6 +1256,7 @@ class MetadataPluginP7Test {
         fun seedFailureAndBackoff(pid: String) {
             cache.recordFailure(pid, "fp-1", now)
             cache.recordPluginFailure(pid, now, tripThreshold = 1)
+            cache.flush()
             assertTrue(cache.shouldSkip(pid, "fp-1", now))
             assertTrue(cache.isPluginBackedOff(pid, now))
         }
@@ -1303,91 +1310,128 @@ class MetadataPluginP7Test {
             assertFalse("Re-enable must clear file failure cache", cache.shouldSkip(pid, "fp-1", now))
             assertFalse("Re-enable must clear plugin backoff", cache.isPluginBackedOff(pid, now))
 
-            // 4. Reorder / metadata toggle invalidation via LibraryScanner.invalidateMetadataPluginCache clears memory & persisted SharedPrefs cache
-            val scannerCache = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
-            val scanner = LibraryScanner(
-                database = db,
-                prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
-                tmdbProvider = newTmdbProvider(apiKey = ""),
-                metadataPluginProvider = MetadataPluginProvider(
-                    bridge = object : MetadataPluginBridge {
-                        override suspend fun listActivePlugins() = emptyList<ActiveMetadataPlugin>()
-                        override suspend fun matchMetadata(pluginId: String, query: String, year: Int?, kind: TitleKind, language: String, timeoutMs: Long) = emptyList<PluginMetaCandidate>()
-                        override suspend fun metadataDetail(pluginId: String, id: String, kind: TitleKind, language: String, timeoutMs: Long) = throw UnsupportedOperationException()
-                    },
-                    lookupCache = scannerCache,
+            // 4. Reorder / metadata toggle invalidation via LibraryScanner clears memory & persisted Room cache
+            RoomMetadataPluginLookupCache(db, clock = { now }).use { scannerCache ->
+                val scanner = LibraryScanner(
+                    database = db,
+                    prefs = InMemoryLibraryScanPrefs(sidecarEnabled = false),
+                    tmdbProvider = newTmdbProvider(apiKey = ""),
+                    metadataPluginProvider = MetadataPluginProvider(
+                        bridge = object : MetadataPluginBridge {
+                            override suspend fun listActivePlugins() = emptyList<ActiveMetadataPlugin>()
+                            override suspend fun matchMetadata(pluginId: String, query: String, year: Int?, kind: TitleKind, language: String, timeoutMs: Long) = emptyList<PluginMetaCandidate>()
+                            override suspend fun metadataDetail(pluginId: String, id: String, kind: TitleKind, language: String, timeoutMs: Long) = throw UnsupportedOperationException()
+                        },
+                        lookupCache = scannerCache,
+                        clock = { now },
+                    ),
                     clock = { now },
-                ),
-                clock = { now },
-            )
-            scannerCache.recordFailure(pid, "fp-reorder", now)
-            scannerCache.recordPluginFailure(pid, now, tripThreshold = 1)
-            scannerCache.flush()
-            scanner.invalidateMetadataPluginCache(pid)
-            val reloadedAfterReorder = SharedPrefsMetadataPluginLookupCache(prefs, clock = { now })
-            assertFalse(reloadedAfterReorder.shouldSkip(pid, "fp-reorder", now))
-            assertFalse(reloadedAfterReorder.isPluginBackedOff(pid, now))
+                )
+                scannerCache.recordFailure(pid, "fp-reorder", now)
+                scannerCache.recordPluginFailure(pid, now, tripThreshold = 1)
+                scannerCache.flush()
+                scanner.invalidateMetadataPluginCache(pid)
+                scannerCache.flush()
+            }
+            RoomMetadataPluginLookupCache(db, clock = { now }).use { reloadedAfterReorder ->
+                assertFalse(reloadedAfterReorder.shouldSkip(pid, "fp-reorder", now))
+                assertFalse(reloadedAfterReorder.isPluginBackedOff(pid, now))
+            }
         } finally {
+            cache.close()
             mgr.shutdownAll()
             rootDir.deleteRecursively()
         }
     }
 
     @Test
-    fun sharedPrefsLookupCache_batchesWritesByTimeAndBatchSize_flushesOnScanEnd_andEvictsByExpiryOver20000Cap() {
-        assertTrue("Production cache capacity must be >= 20,000", MetadataPluginLookupCache.MAX_ENTRIES >= 20_000)
+    fun roomLookupCache_batchesIncrementalRoomTransactions_enforcesPerPluginCap_andEvictsByExpiry() {
+        assertTrue(
+            "Production per-plugin cache capacity must be >= 20,000",
+            MetadataPluginLookupCache.MAX_ENTRIES_PER_PLUGIN >= 20_000,
+        )
 
-        val prefs = app.getSharedPreferences("test_meta_cache_batch_r2", Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
         val nowMs = AtomicLong(40_000_000L)
 
-        // 1. Batched/throttled writes: 80 rapid misses within < 2s -> only 1 initial write until explicit flush()
-        val cache = SharedPrefsMetadataPluginLookupCache(
-            prefs = prefs,
+        // 1. Batched incremental Room transactions: 80 rapid misses within < 2s -> only 1 initial tx until flush()
+        RoomMetadataPluginLookupCache(
+            database = db,
             clock = { nowMs.get() },
             flushIntervalMs = 2_000L,
             flushBatchSize = 100,
-        )
-        for (i in 1..80) {
+        ).use { cache ->
             nowMs.addAndGet(5L)
-            cache.recordMiss("p.batch", "fp-$i", nowMs.get())
+            cache.recordMiss("p.batch", "fp-1", nowMs.get())
+            cache.awaitIoIdleForTest()
+            assertEquals("First write flushes initial delta batch", 1, cache.dbTransactionCountForTest)
+
+            for (i in 2..80) {
+                nowMs.addAndGet(5L)
+                cache.recordMiss("p.batch", "fp-$i", nowMs.get())
+            }
+            cache.awaitIoIdleForTest()
+            assertEquals("Writes #2..#80 within 2s/<100 batch must be throttled", 1, cache.dbTransactionCountForTest)
+
+            cache.flush()
+            assertEquals("Explicit flush() at scan end must persist batched delta in 1 Room tx", 2, cache.dbTransactionCountForTest)
+
+            // Advance >= 2s -> next write triggers timed incremental flush
+            nowMs.addAndGet(2_500L)
+            cache.recordMiss("p.batch", "fp-81", nowMs.get())
+            cache.awaitIoIdleForTest()
+            assertEquals("Interval >= 2s must flush automatically", 3, cache.dbTransactionCountForTest)
         }
-        assertEquals("Writes #2..#80 within 2s/<100 batch must be throttled", 1, cache.diskWriteCountForTest)
-        cache.flush()
-        assertEquals("Explicit flush() at scan end must persist batched writes", 2, cache.diskWriteCountForTest)
 
-        // Advance >= 2s -> next write triggers timed flush
-        nowMs.addAndGet(2_500L)
-        cache.recordMiss("p.batch", "fp-81", nowMs.get())
-        assertEquals("Interval >= 2s must flush automatically", 3, cache.diskWriteCountForTest)
-
-        // Reload confirms all 81 entries survived
-        val reloaded = SharedPrefsMetadataPluginLookupCache(prefs, clock = { nowMs.get() })
-        for (i in 1..81) {
-            assertTrue("fp-$i should be persisted after flush", reloaded.shouldSkip("p.batch", "fp-$i", nowMs.get()))
+        // Reload in fresh cache instance confirms all 81 rows persisted in Room
+        RoomMetadataPluginLookupCache(db, clock = { nowMs.get() }).use { reloaded ->
+            for (i in 1..81) {
+                assertTrue("fp-$i should be persisted in Room after flush", reloaded.shouldSkip("p.batch", "fp-$i", nowMs.get()))
+            }
         }
 
-        // 2. Expiry-first eviction when exceeding maxEntries cap
-        val evictPrefs = app.getSharedPreferences("test_meta_cache_evict_r2", Context.MODE_PRIVATE)
-        evictPrefs.edit().clear().commit()
+        // 2. Per-plugin independent cap (P7 R3 #2) & expiry-first eviction:
+        //    Plugin A overflows maxEntriesPerPlugin=10 while Plugin B holds 10 entries ->
+        //    Plugin A evicts its own earliest-expiring rows; Plugin B loses ZERO entries!
         val t0 = 50_000_000L
-        val capped = SharedPrefsMetadataPluginLookupCache(
-            prefs = evictPrefs,
+        RoomMetadataPluginLookupCache(
+            database = db,
             clock = { t0 },
-            maxEntries = 10,
-        )
-        // Insert 6 short-lived failures (1 min TTL) and 6 long-lived misses (24 h TTL) -> triggers cap eviction
-        for (i in 1..6) {
-            capped.recordFailure("p.evict", "short-$i", t0 + i)
+            maxEntriesPerPlugin = 10,
+        ).use { capped ->
+            for (i in 1..10) {
+                capped.recordFailure("p.pluginB", "b-$i", t0 + i)
+            }
+            // Plugin A inserts 6 short-lived failures (1 min TTL) + 6 long-lived misses (24 h TTL) -> overflows cap 10
+            for (i in 1..6) {
+                capped.recordFailure("p.pluginA", "short-$i", t0 + i)
+            }
+            for (i in 1..6) {
+                capped.recordMiss("p.pluginA", "long-$i", t0 + 100 + i)
+            }
+            capped.flush()
         }
-        for (i in 1..6) {
-            capped.recordMiss("p.evict", "long-$i", t0 + 100 + i)
+
+        // Verify both in-memory & Room persistence after reload!
+        RoomMetadataPluginLookupCache(db, clock = { t0 + 500 }).use { reloadedCapped ->
+            for (i in 1..10) {
+                assertTrue(
+                    "Plugin B entry b-$i must NEVER be evicted when Plugin A overflows its per-plugin cap",
+                    reloadedCapped.shouldSkip("p.pluginB", "b-$i", t0 + 500),
+                )
+            }
+            for (i in 1..6) {
+                assertTrue(
+                    "Plugin A long-lived miss long-$i must survive expiry-first eviction",
+                    reloadedCapped.shouldSkip("p.pluginA", "long-$i", t0 + 500),
+                )
+            }
+            assertFalse(
+                "Plugin A earliest-expiring short-1 must be evicted first",
+                reloadedCapped.shouldSkip("p.pluginA", "short-1", t0 + 500),
+            )
+            assertEquals(10, db.metadataPluginCache().countEntriesForPlugin("p.pluginB"))
+            assertTrue(db.metadataPluginCache().countEntriesForPlugin("p.pluginA") <= 10)
         }
-        // Earliest-expiring short entries must be evicted first while long-lived misses survive
-        for (i in 1..6) {
-            assertTrue("Long-lived entry long-$i must survive expiry-first eviction", capped.shouldSkip("p.evict", "long-$i", t0 + 500))
-        }
-        assertFalse("Earliest-expiring short-1 must be evicted first", capped.shouldSkip("p.evict", "short-1", t0 + 500))
     }
 
     @Test
