@@ -97,10 +97,14 @@ data class PaletteQualityOption(
         }
 
         /**
-         * Plugin text made safe to draw: control and format characters (line breaks,
-         * bidi overrides, zero-width marks) and broken surrogates are removed, whitespace
-         * collapses to single spaces, and anything past [maxCodePoints] is cut on a
-         * character (grapheme) boundary and ends in 「…」.
+         * Plugin text made safe to draw: control characters, broken surrogates and the
+         * format characters that reorder or hide text (bidi marks, embeddings, overrides
+         * and isolates, zero-width space, word joiner, BOM, interlinear annotation, the
+         * language tag) are removed; whitespace and line breaks collapse to single spaces.
+         * Format characters that only join or keep apart (ZWJ in an emoji sequence, ZWNJ
+         * in Persian or Indic text) stay, as do characters newer than this Android's
+         * Unicode tables. Anything past [maxCodePoints] is cut on a character (grapheme)
+         * boundary and ends in 「…」.
          */
         @JvmStatic
         @JvmOverloads
@@ -117,13 +121,21 @@ data class PaletteQualityOption(
                     continue
                 }
                 when (Character.getType(cp).toByte()) {
-                    Character.CONTROL, Character.FORMAT, Character.SURROGATE, Character.UNASSIGNED -> continue
+                    Character.CONTROL, Character.SURROGATE -> continue
+                    Character.FORMAT -> if (isHidingFormat(cp)) continue
                 }
                 sb.appendCodePoint(cp)
                 lastSpace = false
             }
             val text = sb.toString().trim()
             return truncate(text, maxCodePoints)
+        }
+
+        /** Format characters (Cf) that change the order or visibility of the text around them. */
+        private fun isHidingFormat(cp: Int): Boolean = when (cp) {
+            0x061C, 0x180E, 0x200B, 0x200E, 0x200F, 0xFEFF, 0xE0001 -> true
+            in 0x202A..0x202E, in 0x2060..0x2064, in 0x2066..0x206F, in 0xFFF9..0xFFFB -> true
+            else -> false
         }
 
         /** Cuts [text] to at most [maxCodePoints] code points (「…」 included), never inside a character. */

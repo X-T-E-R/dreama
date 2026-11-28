@@ -211,6 +211,8 @@ public class LocalPlayerXR extends Activity
     private boolean ready;
     private boolean surfaceSet;
     private boolean wantPlay = true;
+    /** A plugin load is running: the player holds only the stopped stream of what it replaces. */
+    private boolean pluginLoadPending;
     private boolean errored;
     private String errorReason;
     private boolean errorCanRetry = true;
@@ -497,6 +499,10 @@ public class LocalPlayerXR extends Activity
         player.setRepeatMode(Player.REPEAT_MODE_OFF);
         player.setWakeMode(C.WAKE_MODE_NETWORK);
         player.setPlayWhenReady(false);
+        // The stream being replaced stops here, so a late error of it (an expired URL, say)
+        // cannot start a URL refresh or put an error over the item that is loading.
+        player.stop();
+        pluginLoadPending = true;
         notice(getString(com.limelight.R.string.plugin_player_opening), title());
 
         pluginSession.loadAsync(
@@ -508,6 +514,7 @@ public class LocalPlayerXR extends Activity
                 new PluginPlayerSession.LoadCallback() {
                     @Override
                     public void onLoaded(LoadedPluginMedia media) {
+                        pluginLoadPending = false;
                         ExoPlayer p = player;
                         if (p == null || isDestroyedOrFinishing()) {
                             return;
@@ -565,6 +572,7 @@ public class LocalPlayerXR extends Activity
 
                     @Override
                     public void onFailed(Throwable error) {
+                        pluginLoadPending = false;
                         if (isDestroyedOrFinishing()) {
                             return;
                         }
@@ -573,6 +581,11 @@ public class LocalPlayerXR extends Activity
                             qualitySwitcher.onLoadFailed();
                         }
                         handlePlaybackFailure(error);
+                    }
+
+                    @Override
+                    public void onDiscarded() {
+                        // A newer load owns the player now (or the player is closing).
                     }
                 });
     }
@@ -935,7 +948,7 @@ public class LocalPlayerXR extends Activity
             public void requestRefreshAsync(
                     long resumePosMs, Integer httpCode, PluginPlayerSession.RefreshCallback callback) {
                 if (pluginSession != null) {
-                    pluginSession.refreshAsync(resumePosMs, httpCode, callback);
+                    pluginSession.refreshAsync(resumePosMs, httpCode, wantPlay, callback);
                 } else {
                     callback.onNoRefreshNeeded();
                 }
@@ -1029,6 +1042,11 @@ public class LocalPlayerXR extends Activity
                     public void onFailed(Throwable error) {
                         done.onResult(null, error);
                     }
+
+                    @Override
+                    public void onDiscarded() {
+                        // A newer load reset the switcher; the session released the stream.
+                    }
                 });
             }
 
@@ -1075,7 +1093,7 @@ public class LocalPlayerXR extends Activity
                     callback.onFailed(new SourceUnsupportedException("当前没有正在播放的内容。"));
                     return;
                 }
-                s.rebuildCommittedAsync(positionMs, new PluginPlayerSession.LoadCallback() {
+                s.rebuildCommittedAsync(positionMs, wantPlay, new PluginPlayerSession.LoadCallback() {
                     @Override
                     public void onLoaded(LoadedPluginMedia media) {
                         if (callback.isCurrent()) {
@@ -1086,6 +1104,11 @@ public class LocalPlayerXR extends Activity
                     @Override
                     public void onFailed(Throwable error) {
                         callback.onFailed(error);
+                    }
+
+                    @Override
+                    public void onDiscarded() {
+                        // A newer load replaced the item; the rollback is no longer current.
                     }
                 });
             }
@@ -1263,6 +1286,13 @@ public class LocalPlayerXR extends Activity
     private void openQualityRow() {
         XrRenderer xr = renderer;
         if (xr == null) {
+            // No palette to choose in: load the item again with the next quality on offer.
+            String next = qualitySwitcher != null ? qualitySwitcher.nextChoice() : null;
+            if (next != null) {
+                qualitySwitcher.request(next);
+            } else {
+                retryCurrentPlayback();
+            }
             return;
         }
         postToPaletteWorker(() -> {
@@ -1448,6 +1478,11 @@ public class LocalPlayerXR extends Activity
 
         @Override
         public void onPlayerError(PlaybackException e) {
+            if (pluginLoadPending) {
+                // The stopped stream of the item being replaced: nothing of it is shown any more.
+                LimeLog.info("depth3d: ignored a player error of the stream a plugin load replaces");
+                return;
+            }
             long curPos = position();
             if (curPos > 0) {
                 lastKnownPositionMs = curPos;
@@ -1709,6 +1744,18 @@ public class LocalPlayerXR extends Activity
         return p != null && p.getPlayWhenReady() && p.getPlaybackState() != Player.STATE_ENDED;
     }
 
+    /**
+     * The error strip's white pill, also what the play key does while it shows: switch
+     * quality, else retry; nothing when the strip offers only 返回.
+     */
+    private void onErrorPrimary() {
+        if (errorSwitchQuality) {
+            openQualityRow();
+        } else if (errorCanRetry) {
+            retryCurrentPlayback();
+        }
+    }
+
     private void setPlaying(boolean on) {
         ExoPlayer p = player;
         if (p == null) {
@@ -1716,7 +1763,7 @@ public class LocalPlayerXR extends Activity
         }
         wantPlay = on;
         if (on && errored) {
-            retryCurrentPlayback();
+            onErrorPrimary();
             return;
         }
         if (on && p.getPlaybackState() == Player.STATE_ENDED) {
@@ -1882,10 +1929,8 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             if (errored) {
-                if (errorSwitchQuality && TransportBar.onErrorRetry(x)) {
-                    openQualityRow();
-                } else if (errorCanRetry && TransportBar.onErrorRetry(x)) {
-                    retryCurrentPlayback();
+                if ((errorSwitchQuality || errorCanRetry) && TransportBar.onErrorRetry(x)) {
+                    onErrorPrimary();
                 } else if (TransportBar.onErrorBack(x)) {
                     finish();
                 }

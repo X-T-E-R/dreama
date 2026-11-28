@@ -16,6 +16,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -34,8 +35,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * against the recorded Jellyfin 12 responses. The fake server gives every PlaybackInfo
  * call a new PlaySessionId, as Jellyfin does.
  *
- * - A switch stops the old PlaySessionId and starts the new one (on the next play when
- *   paused), and each session keeps its own PlayMethod.
+ * - A switch stops the old PlaySessionId and starts the new one, also when paused (then
+ *   the new one is reported paused), and each session keeps its own PlayMethod.
+ * - So does a URL refresh that comes back with a new PlaySessionId, and the final
+ *   `Stopped` goes to the session that played last, at the real position.
  * - A stream prepared for a switch that never played only ends its transcode
  *   (`DELETE /Videos/ActiveEncodings`); Jellyfin gets no `Stopped` for it.
  */
@@ -171,16 +174,73 @@ class JellyfinQualitySwitchTest {
             assertEquals(11_000_000L, reports[1].second!!["PositionTicks"]!!.jsonPrimitive.content.toLong())
             assertReport(2, "POST /Sessions/Playing", "ps-2", "Transcode")
 
-            // Paused: switch to 720P; `start` waits for the next play.
+            // Paused: switch to 720P; the new session starts and is reported paused at once.
             val to720 = session.prepareQualitySwitch("720p", positionMs = 2_000L)
             assertTrue(session.commitQualitySwitch(to720, positionMs = 2_000L, durationMs = DURATION_MS, playing = false))
-            awaitReports(4)
+            awaitReports(6)
             assertReport(3, "POST /Sessions/Playing/Stopped", "ps-2", "Transcode")
+            assertReport(4, "POST /Sessions/Playing", "ps-3", "Transcode")
+            assertReport(5, "POST /Sessions/Playing/Progress", "ps-3", "Transcode")
+            assertEquals("true", reports[5].second!!["IsPaused"]!!.jsonPrimitive.content)
+            // Playing again sends no second start.
+            assertFalse(session.reportStart(2_100L, DURATION_MS))
+
+            // A seek while paused, then the viewer leaves: the last session stops where they were.
+            assertTrue(session.reportStop(3_300L, DURATION_MS))
+            awaitReports(7)
+            assertReport(6, "POST /Sessions/Playing/Stopped", "ps-3", "Transcode")
+            assertEquals(33_000_000L, reports[6].second!!["PositionTicks"]!!.jsonPrimitive.content.toLong())
+            Thread.sleep(300)
+            assertEquals(7, reports.size)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun aRefreshWithANewPlaySessionHandsTheReportingOverAndTheStopReachesIt(): Unit = runBlocking {
+        val session = newSession()
+        try {
+            session.load(instanceId, hevcMovieId, resumePositionMs = 0L, fallbackDurationMs = null)
+            assertTrue(session.reportStart(500L, DURATION_MS))
+            awaitReports(1)
+            // The stream answered 403: the refresh asks Jellyfin again, which gives ps-2.
+            val refreshed = session.refreshIfExpiredOrFailed(1_000L, httpStatusCode = 403)
+            assertEquals("ps-2", refreshed!!.sessionId)
+            assertTrue(session.reportStop(3_000L, DURATION_MS))
+            awaitReports(4)
+            assertReport(0, "POST /Sessions/Playing", "ps-1", "DirectPlay")
+            assertReport(1, "POST /Sessions/Playing/Stopped", "ps-1", "DirectPlay")
+            assertEquals(10_000_000L, reports[1].second!!["PositionTicks"]!!.jsonPrimitive.content.toLong())
+            assertReport(2, "POST /Sessions/Playing", "ps-2", "DirectPlay")
+            assertReport(3, "POST /Sessions/Playing/Stopped", "ps-2", "DirectPlay")
+            assertEquals(30_000_000L, reports[3].second!!["PositionTicks"]!!.jsonPrimitive.content.toLong())
             Thread.sleep(300)
             assertEquals(4, reports.size)
-            assertTrue(session.reportStart(2_100L, DURATION_MS))
-            awaitReports(5)
-            assertReport(4, "POST /Sessions/Playing", "ps-3", "Transcode")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun aPausedRefreshStartsThePausedNewSessionAndTheExitStopReachesIt(): Unit = runBlocking {
+        val session = newSession()
+        try {
+            session.load(instanceId, hevcMovieId, resumePositionMs = 0L, fallbackDurationMs = null)
+            assertTrue(session.reportStart(500L, DURATION_MS))
+            assertTrue(session.reportPause(900L, DURATION_MS))
+            awaitReports(2)
+            session.refreshIfExpiredOrFailed(1_000L, httpStatusCode = 410, playing = false)
+            // Exit right after: the stop goes out from the process-wide scope, after the handover.
+            session.reportStopFireAndForget(2_500L, DURATION_MS)
+            session.close()
+            awaitReports(6)
+            assertReport(2, "POST /Sessions/Playing/Stopped", "ps-1", "DirectPlay")
+            assertReport(3, "POST /Sessions/Playing", "ps-2", "DirectPlay")
+            assertReport(4, "POST /Sessions/Playing/Progress", "ps-2", "DirectPlay")
+            assertEquals("true", reports[4].second!!["IsPaused"]!!.jsonPrimitive.content)
+            assertReport(5, "POST /Sessions/Playing/Stopped", "ps-2", "DirectPlay")
+            assertEquals(25_000_000L, reports[5].second!!["PositionTicks"]!!.jsonPrimitive.content.toLong())
         } finally {
             session.close()
         }

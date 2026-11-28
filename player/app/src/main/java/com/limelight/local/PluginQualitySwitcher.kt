@@ -158,6 +158,19 @@ class PluginQualitySwitcher<P : Any> @JvmOverloads constructor(
     fun hasOtherChoice(): Boolean = options.any { !it.locked && it.id != committedId }
 
     /**
+     * The first unlocked option after the playing one in the plugin's order (wrapping round),
+     * or null when [hasOtherChoice] is false. What the error strip picks without a palette.
+     */
+    fun nextChoice(): String? {
+        val at = options.indexOfFirst { it.id == committedId }
+        for (step in 1..options.size) {
+            val o = options[(at + step).mod(options.size)]
+            if (!o.locked && o.id != committedId) return o.id
+        }
+        return null
+    }
+
+    /**
      * [itemId] (or a reload of it) starts loading. Anything in flight is dropped. The
      * memory (reset target, kept quality) stays only when [itemId] is the item it
      * belongs to.

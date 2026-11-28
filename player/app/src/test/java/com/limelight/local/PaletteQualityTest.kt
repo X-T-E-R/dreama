@@ -89,14 +89,39 @@ class PaletteQualityTest {
 
     @Test
     fun pluginTextLosesControlAndFormatCharactersAndBrokenSurrogates() {
-        // Bidi override, bell, zero-width space and joiner, BOM, a lone surrogate.
-        assertEquals("720P 流畅", PaletteQualityOption.cleanText("\u202E720P\u0007 流\u200B畅\u200D\uFEFF\uD800"))
+        // Bidi override, bell, zero-width space, BOM, a lone surrogate.
+        assertEquals("720P 流畅", PaletteQualityOption.cleanText("\u202E720P\u0007 流\u200B畅\uFEFF\uD800"))
         assertEquals("需要 大会员", PaletteQualityOption.cleanText("需要\r\n\u2028大会员\u0000"))
         assertEquals("", PaletteQualityOption.cleanText("\u202A\u202C\u0008"))
         // A label that is only control characters falls back to the id, which is cleaned too.
         val out = PaletteQualityOption.fromSource(listOf(QualityOption("hd\u202E", "\u200B\u0007")), fallback)
         assertEquals("hd\u202E", out[0].id)
         assertEquals("hd", out[0].label)
+    }
+
+    @Test
+    fun everyFormatCharacterThatReordersOrHidesTextIsRemoved() {
+        val hiding = listOf(0x061C, 0x180E, 0x200B, 0x200E, 0x200F, 0xFEFF, 0xE0001) +
+            (0x202A..0x202E) + (0x2060..0x2064) + (0x2066..0x206F) + (0xFFF9..0xFFFB)
+        for (cp in hiding) {
+            val s = "A" + String(Character.toChars(cp)) + "B"
+            assertEquals("U+%04X".format(cp), "AB", PaletteQualityOption.cleanText(s))
+        }
+        // The isolates a plugin could use to flip a label: LRI … PDI, RLI, FSI.
+        assertEquals("1080P 高码率", PaletteQualityOption.cleanText("\u20661080P\u2069 \u2067高码率\u2068"))
+    }
+
+    @Test
+    fun joinersAndCharactersNewerThanTheUnicodeTablesStay() {
+        // ZWJ keeps an emoji sequence (woman technologist) one character.
+        assertEquals("超清 \uD83D\uDC69\u200D\uD83D\uDCBB", PaletteQualityOption.cleanText("超清 \uD83D\uDC69\u200D\uD83D\uDCBB"))
+        // ZWNJ is part of the spelling of Persian (and Indic) words.
+        assertEquals("می\u200Cخواهم", PaletteQualityOption.cleanText("می\u200Cخواهم"))
+        // A code point this JVM may not know yet (U+1FAE8, Unicode 15) is not dropped.
+        val shaking = String(Character.toChars(0x1FAE8))
+        assertEquals("4K $shaking", PaletteQualityOption.cleanText("4K $shaking"))
+        // Soft hyphen and other harmless format characters are left to the font.
+        assertEquals("Ultra\u00ADHD", PaletteQualityOption.cleanText("Ultra\u00ADHD"))
     }
 
     @Test

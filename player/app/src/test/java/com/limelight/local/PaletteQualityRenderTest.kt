@@ -74,6 +74,19 @@ class PaletteQualityRenderTest {
 
     private fun rowTop(row: Int) = XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H
 
+    /** [bmp] with its rows in reverse order: a texture drawn bottom-up, as it is seen. */
+    private fun upright(bmp: Bitmap): Bitmap {
+        val w = bmp.width
+        val h = bmp.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            out.setPixels(row, 0, w, 0, h - 1 - y, w, 1)
+        }
+        return out
+    }
+
     /** The pixels of one row band of the sheet (full width, a few px in from the band's edges). */
     private fun rowPixels(bmp: Bitmap, row: Int): IntArray {
         val y0 = rowTop(row) + 4
@@ -239,7 +252,10 @@ class PaletteQualityRenderTest {
         render(c, "p2-offset")
     }
 
-    /** The error strip's primary pill fits 「切换其他清晰度」 (seven characters) inside its 200 px. */
+    /**
+     * The error strip's primary pill fits 「切换其他清晰度」 (seven characters) inside its 200 px.
+     * The strip is drawn bottom-up for the GL texture; the PNGs are saved upright.
+     */
     @Test
     fun errorStripPillFitsTheSwitchQualityLabel() {
         val bar = TransportBar(1920, 1080)
@@ -249,9 +265,18 @@ class PaletteQualityRenderTest {
         assertEquals("切换其他清晰度", label)
         for ((name, primary) in listOf("retry" to "重试", "switch-quality" to label)) {
             val buf = bar.drawError("4K 超清画质需要会员账号。", primary, "返回", true, false, false)
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(buf)
+            val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            raw.copyPixelsFromBuffer(buf)
+            val bmp = upright(raw)
             FileOutputStream(File(outDir, "error-strip-$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            // Upright: the alert icon's 「!」 has its bar above the middle and its dot below.
+            fun alert(y: Int): Int = (61..67).count { x ->
+                val p = bmp.getPixel(x, y)
+                ((p shr 16) and 0xFF) > 180 && ((p shr 8) and 0xFF) < 170 && (p ushr 24) > 0x80
+            }
+            assertTrue("$name: alert bar not above the middle", alert(h / 2 - 6) > 2)
+            assertEquals("$name: alert bar below the middle (saved upside down)", 0, alert(h / 2 + 6))
+            assertTrue("$name: alert dot not below the middle", alert(h / 2 + 11) > 1)
             // Dark label pixels on the white pill: present in the middle, absent next to its ends.
             val x0 = w - 436
             val x1 = w - 236

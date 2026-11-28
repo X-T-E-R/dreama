@@ -539,6 +539,25 @@ class PluginQualitySwitcherTest {
     }
 
     @Test
+    fun nextChoiceIsTheFirstUnlockedQualityAfterThePlayingOneWrappingRound() {
+        openItem()
+        assertEquals("720p", sw.nextChoice())
+        openItem(threeOpen, selected = "480p")
+        assertEquals("1080p", sw.nextChoice())
+        openItem(listOf(QualityOption("4k", "4K", locked = "需要会员"), QualityOption("1080p", "1080P", selected = true)))
+        assertNull(sw.nextChoice())
+        sw.onLoading("ep9")
+        assertNull(sw.nextChoice())
+
+        // Without a palette the error strip takes it, which reloads the item with that quality.
+        openItem()
+        host.errored = true
+        sw.request(sw.nextChoice()!!)
+        host.advance(PluginQualitySwitcher.SETTLE_DELAY_MS)
+        assertEquals("720p", host.reloads.single())
+    }
+
+    @Test
     fun goneStopsEverything() {
         openItem()
         sw.request("720p")
