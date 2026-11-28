@@ -2768,7 +2768,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // control-bar yield after final subtitle placement.
         Vec3 dmSurroundAnchor = (ctx->danmaku.surroundAnchor.valid && !(view.headLocked && !view.roomOn))
                 ? ctx->danmaku.surroundAnchor.pos : (Vec3){ 0.0f, 0.0f, 0.0f };
-        overlayComputeDanmakuAvoidanceInputsForScreen(
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &ctx->danmakuAvoidCache,
                 ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0, subLay.slotBotElevDeg,
                 dmSurroundAnchor, view.screenPose, view.screenWidth, view.screenHeight,
@@ -2799,7 +2800,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             if (needResolve) {
                 overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
                 ctx->subtitleBelowDanmakuAvoiding = subLay.belowDanmakuAvoidState;
-                overlayComputeDanmakuAvoidanceInputsForScreen(
+                overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                        &ctx->danmakuAvoidCache,
                         ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
                         subLay.placedBelow ? 1 : 0, subLay.slotBotElevDeg,
                         dmSurroundAnchor, view.screenPose, view.screenWidth, view.screenHeight,

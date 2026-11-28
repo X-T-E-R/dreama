@@ -244,9 +244,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private boolean screenAdjustActive;
     private float lastReportedContentPhi = -1.0f;
     private float lastReportedTransportYieldV = -1.0f;
-    private float lastReportedScreenCenterElev = Float.NaN;
-    private float lastReportedScreenPitch = Float.NaN;
-    private float lastReportedSubtitleBelowReserve = Float.NaN;
+    private final float[] lastReportedScreenGeom = new float[] { Float.NaN, Float.NaN, Float.NaN };
     private boolean lastDmZoneActive;
     private boolean lastDmZoneHover;
     private int lastDmZoneAxis = DMZONE_AXIS_NONE;
@@ -2536,24 +2534,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
                     inputListener.onVrPaletteLeftHandHint();
                 }
-                float screenElev = inputState[IN_SCREEN_CENTER_ELEV_TENTHS] / 10.0f;
-                float screenPitch = inputState[IN_SCREEN_PITCH_TENTHS] / 10.0f;
-                float subBelowReserve = Math.max(0.0f, inputState[IN_SUBTITLE_BELOW_RESERVE_TENTHS] / 10.0f);
-                boolean elevChanged = Float.isNaN(lastReportedScreenCenterElev)
-                        || Math.abs(screenElev - lastReportedScreenCenterElev) >= 0.1f;
-                boolean pitchChanged = Float.isNaN(lastReportedScreenPitch)
-                        || Math.abs(screenPitch - lastReportedScreenPitch) >= 0.1f;
-                boolean reserveChanged = Float.isNaN(lastReportedSubtitleBelowReserve)
-                        || Math.abs(subBelowReserve - lastReportedSubtitleBelowReserve) >= 0.1f;
-                if (elevChanged || pitchChanged || reserveChanged) {
-                    lastReportedScreenCenterElev = screenElev;
-                    lastReportedScreenPitch = screenPitch;
-                    lastReportedSubtitleBelowReserve = subBelowReserve;
-                    if (elevChanged) {
-                        inputListener.onVrScreenCenterElevChanged(screenElev);
-                    }
-                    inputListener.onVrScreenGeometryChanged(screenElev, screenPitch, subBelowReserve);
-                }
+                com.limelight.local.danmaku.DanmakuLiveScreenGeometry.dispatchInputState(
+                        inputState, lastReportedScreenGeom, inputListener);
                 float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
                 if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {
                     lastReportedContentPhi = contentPhi;

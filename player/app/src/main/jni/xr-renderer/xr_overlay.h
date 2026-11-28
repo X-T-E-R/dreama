@@ -749,6 +749,87 @@ void overlayComputeDanmakuAvoidanceInputs(int zoneActive,
                                           float screenPitchDeg,
                                           OverlayDanmakuAvoidance* out);
 
+// Exact-input cache for overlayComputeDanmakuAvoidanceInputsForScreen (avoids repeating the
+// 65-sample + 20-step bisection 3D projection on steady frames and across the two-pass subtitle
+// avoidance calls in xr_layers.c). Compares every input bit-exact with zero tolerance.
+typedef struct {
+    int zoneActive;
+    int hasLayout;
+    int effectivePos;
+    int surroundManual;
+    float widthDeg;
+    float topElevDeg;
+    float botElevDeg;
+    float surroundAzOffsetDeg;
+    int subtitleBelowActive;
+    float subtitleSlotBotElevDeg;
+    Vec3 anchorPos;
+    XrPosef screenPose;
+    float screenWidth;
+    float screenHeight;
+    float screenRadius;
+    int screenCurved;
+    float screenDistM;
+    float screenFovDeg;
+    float screenVFovDeg;
+    float screenCenterElevDeg;
+    float screenPitchDeg;
+} OverlayDanmakuAvoidanceFullKey;
+
+typedef struct {
+    int effectivePos;
+    int surroundManual;
+    float widthDeg;
+    float topElevDeg;
+    float botElevDeg;
+    float surroundAzOffsetDeg;
+    Vec3 anchorPos;
+    XrPosef screenPose;
+    float screenWidth;
+    float screenRadius;
+    int screenCurved;
+    float screenDistM;
+    float screenFovDeg;
+} OverlayDanmakuAvoidanceProjKey;
+
+typedef struct {
+    int valid;
+    OverlayDanmakuAvoidanceFullKey fullKey;
+    OverlayDanmakuAvoidance result;
+    int projValid;
+    OverlayDanmakuAvoidanceProjKey projKey;
+    int projAnyOverlap;
+    float projRelTop;
+    float projRelBot;
+    float projFootTopWorld;
+    float projFootBotWorld;
+    uint32_t projRecomputeCount;
+} OverlayDanmakuAvoidanceCache;
+
+void overlayDanmakuAvoidanceCacheInit(OverlayDanmakuAvoidanceCache* cache);
+
+// Returns 1 on exact full-input cache hit (copied cached result without recomputing), or 0 on
+// miss (recomputed *out and updated *cache; reuses cached 3D projection footprint when only
+// subtitle/FOV inputs changed while geometry is bit-exact unchanged).
+int overlayComputeDanmakuAvoidanceInputsForScreenCached(
+        OverlayDanmakuAvoidanceCache* cache,
+        int zoneActive,
+        const OverlayDanmakuZoneLayout* layout,
+        int subtitleBelowActive,
+        float subtitleSlotBotElevDeg,
+        Vec3 anchorPos,
+        XrPosef screenPose,
+        float screenWidth,
+        float screenHeight,
+        float screenRadius,
+        int screenCurved,
+        float screenDistM,
+        float screenFovDeg,
+        float screenVFovDeg,
+        float screenCenterElevDeg,
+        float screenPitchDeg,
+        OverlayDanmakuAvoidance* out);
+
 int overlayCountLocalLayers(const OverlayLayerFlags* f);
 
 // ============================================================================

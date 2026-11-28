@@ -230,15 +230,23 @@ class DanmakuEngine(
         }
         val fallback = resolveFallbackZoneLayout()
         // When native has published a layout whose request tag does not match current settings yet
-        // (e.g. right after a drag release or settings edit), cap the fallback at the last adopted
-        // native row count for the same effective position so Kotlin never assigns new comments to
-        // lanes the renderer will drop.
-        if (nativeLay != null && lastAdoptedNativePos == fallback.effectivePos) {
-            var rowCap = lastAdoptedNativeRows
-            if (fallback.effectivePos == DanmakuPosition.SURROUND && !settings.surroundManual
-                && lastAdoptedAutoSurroundRows > 0 && lastAdoptedAutoSurroundRows < rowCap
-            ) {
-                rowCap = lastAdoptedAutoSurroundRows
+        // (e.g. native reset to auto before settings follow, drag release, or a palette edit),
+        // cap the fallback by BOTH the currently published native layout's rows AND the last
+        // adopted native row count for the same effective position so Kotlin never assigns new
+        // comments to lanes the renderer will drop. Growth still recovers immediately once native
+        // publishes a matching layout (which hits the first branch above and updates lastAdopted).
+        if (nativeLay != null) {
+            var rowCap = Int.MAX_VALUE
+            if (nativeLay.layout.effectivePos == fallback.effectivePos) {
+                rowCap = min(rowCap, nativeLay.layout.rows.coerceAtLeast(1))
+            }
+            if (lastAdoptedNativePos == fallback.effectivePos && lastAdoptedNativeRows > 0) {
+                rowCap = min(rowCap, lastAdoptedNativeRows)
+                if (fallback.effectivePos == DanmakuPosition.SURROUND && !settings.surroundManual
+                    && lastAdoptedAutoSurroundRows > 0 && lastAdoptedAutoSurroundRows < rowCap
+                ) {
+                    rowCap = lastAdoptedAutoSurroundRows
+                }
             }
             if (rowCap in 1 until fallback.rows) {
                 return when (fallback.effectivePos) {

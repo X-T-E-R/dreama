@@ -225,9 +225,8 @@ public class LocalPlayerXR extends Activity
     private volatile boolean screenAdjusting;
     private volatile boolean dmZoneDragging;
     private volatile float latestContentPhiUi;
-    private volatile float latestScreenCenterElevUi;
-    private volatile float latestScreenPitchUi = Float.NaN;
-    private volatile float latestSubtitleBelowReserveUi;
+    private final com.limelight.local.danmaku.DanmakuLiveScreenGeometry liveScreenGeometry =
+            new com.limelight.local.danmaku.DanmakuLiveScreenGeometry();
     // Worker-thread-only scratch buffers for zero-alloc native layout reads
     private final float[] paletteNativeLayoutScratch =
             new float[com.limelight.local.danmaku.NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT];
@@ -2083,15 +2082,11 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrScreenGeometryChanged(float elevDeg, float pitchDeg,
                                           float belowSubtitleReserveDeg) {
-        latestScreenCenterElevUi = elevDeg;
-        latestScreenPitchUi = pitchDeg;
-        latestSubtitleBelowReserveUi = Math.max(0.0f, belowSubtitleReserveDeg);
+        liveScreenGeometry.updateFromRenderer(elevDeg, pitchDeg, belowSubtitleReserveDeg);
         final XrRenderer r = renderer;
         postToPaletteWorker(() -> {
             if (palette != null) {
-                palette.setScreenCenterElevDeg(elevDeg);
-                palette.setScreenPitchDeg(pitchDeg);
-                palette.setBelowSubtitleReserveDeg(latestSubtitleBelowReserveUi);
+                liveScreenGeometry.applyToPalette(palette);
                 syncDanmakuContextOnWorker();
                 // A9: Only attempt redraw while palette is open; PaletteRenderer.drawIfChanged
                 // hashes displayed layout values (not raw elevation) so dragging stays 0-redraw
@@ -2522,9 +2517,7 @@ public class LocalPlayerXR extends Activity
             palette = new PaletteController(
                     global, video, strings, cylOk, danmakuSupported, false,
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
-            palette.setScreenCenterElevDeg(latestScreenCenterElevUi);
-            palette.setScreenPitchDeg(Float.isNaN(latestScreenPitchUi) ? null : latestScreenPitchUi);
-            palette.setBelowSubtitleReserveDeg(latestSubtitleBelowReserveUi);
+            liveScreenGeometry.applyToPalette(palette);
             paletteHasLastNativeLayout = false;
             paletteCachedNativeLayout = null;
             palette.setSubtitleGlUnavailable(subtitleGlUnavailableUi);
@@ -2889,16 +2882,12 @@ public class LocalPlayerXR extends Activity
         }
         GlobalPaletteSettings g = palette.getGlobal();
         danmakuMergeDuplicatesUi = g.getDanmakuMergeDuplicates();
-        Float screenPitch = Float.isNaN(latestScreenPitchUi) ? null : latestScreenPitchUi;
-        com.limelight.local.danmaku.DanmakuContextSync.syncFromPalette(
+        liveScreenGeometry.syncDanmakuContext(
                 palette,
                 dm,
                 sessionW,
                 sessionH,
                 latestContentPhiUi,
-                latestScreenCenterElevUi,
-                screenPitch,
-                latestSubtitleBelowReserveUi,
                 readPaletteNativeLayoutOnWorker(renderer));
         syncDanmakuPreviewOnWorker();
 

@@ -3309,22 +3309,24 @@ static void accumAvoidSample(float rel, float wElev, int* ioAny,
     *ioAny = 1;
 }
 
-void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
-                                                   const OverlayDanmakuZoneLayout* layout,
-                                                   int subtitleBelowActive,
-                                                   float subtitleSlotBotElevDeg,
-                                                   Vec3 anchorPos,
-                                                   XrPosef screenPose,
-                                                   float screenWidth,
-                                                   float screenHeight,
-                                                   float screenRadius,
-                                                   int screenCurved,
-                                                   float screenDistM,
-                                                   float screenFovDeg,
-                                                   float screenVFovDeg,
-                                                   float screenCenterElevDeg,
-                                                   float screenPitchDeg,
-                                                   OverlayDanmakuAvoidance* out) {
+static void computeDanmakuAvoidanceForScreenInternal(
+        OverlayDanmakuAvoidanceCache* cache,
+        int zoneActive,
+        const OverlayDanmakuZoneLayout* layout,
+        int subtitleBelowActive,
+        float subtitleSlotBotElevDeg,
+        Vec3 anchorPos,
+        XrPosef screenPose,
+        float screenWidth,
+        float screenHeight,
+        float screenRadius,
+        int screenCurved,
+        float screenDistM,
+        float screenFovDeg,
+        float screenVFovDeg,
+        float screenCenterElevDeg,
+        float screenPitchDeg,
+        OverlayDanmakuAvoidance* out) {
     (void)screenHeight;
     (void)screenCenterElevDeg;
     (void)screenPitchDeg;
@@ -3358,114 +3360,152 @@ void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
     float effScreenW = screenWidth > 1e-4f ? screenWidth : screenFlatWidth(S, dRef);
     int effCurved = (screenCurved && screenRadius > 1e-4f) ? 1 : 0;
 
-    float bandYawRad = surroundEffectiveYawRad(anchorPos, screenPose, layout);
-    float bandYawDeg = wrapAngleDeg180(radToDeg(bandYawRad));
-    float bandCenterElev = clampf(0.5f * (layout->topElevDeg + layout->botElevDeg), -80.0f, 80.0f);
-    float bandHalfH = clampf(0.5f * (layout->topElevDeg - layout->botElevDeg), 0.05f, 45.0f);
-    float bandHalfSpan = clampf(0.5f * layout->widthDeg, 1.0f, 179.0f);
-    XrQuaternionf bandOri = surroundBandOrientation(bandYawRad, degToRad(bandCenterElev));
+    OverlayDanmakuAvoidanceProjKey projKey;
+    memset(&projKey, 0, sizeof(projKey));
+    projKey.effectivePos = layout->effectivePos;
+    projKey.surroundManual = layout->surroundManual;
+    projKey.widthDeg = layout->widthDeg;
+    projKey.topElevDeg = layout->topElevDeg;
+    projKey.botElevDeg = layout->botElevDeg;
+    projKey.surroundAzOffsetDeg = layout->surroundAzOffsetDeg;
+    projKey.anchorPos = anchorPos;
+    projKey.screenPose = screenPose;
+    projKey.screenWidth = screenWidth;
+    projKey.screenRadius = screenRadius;
+    projKey.screenCurved = screenCurved;
+    projKey.screenDistM = screenDistM;
+    projKey.screenFovDeg = screenFovDeg;
 
-    // Project the true great-circle band top & bottom edges directly onto the 3D screen surface
-    // (flat plane or coaxial cylinder in screenPose's frame):
-    // 1. Sample 65 uniform band angles theta across [-bandHalfSpan, +bandHalfSpan]; wherever
-    //    consecutive samples cross between inside and outside the screen, bisect 20 iterations
-    //    (~2 micro-deg) to pin the exact crossing against slanted pitched/rolled screen sides.
-    // 2. Also sample 17 screen-column azimuths for exact vertical unrolled screen edge hits.
-    // Together these match dense 3D plane/cylinder truth within < 0.05 deg across flat, curved,
-    // pitched, and rolled screens.
     int anyOverlap = 0;
     float relTop = -90.0f;
     float relBot = 90.0f;
     float footTopWorld = -90.0f;
     float footBotWorld = 90.0f;
-    float effRadius = effCurved ? screenRadius : 0.0f;
 
-    const float edgePhis[2] = { bandHalfH, -bandHalfH };
-    // 1. 65 uniform samples along theta in [-bandHalfSpan, +bandHalfSpan] + 20-step crossing bisection
-    for (int pi = 0; pi < 2; pi++) {
-        float ph = degToRad(edgePhis[pi]);
-        float prevTh = 0.0f;
-        int prevInside = 0;
-        for (int i = 0; i <= 64; i++) {
-            float th = degToRad(-bandHalfSpan + (2.0f * bandHalfSpan * (float)i) / 64.0f);
-            float rel = 0.0f, wElev = 0.0f;
-            int curInside = evalBandEdgeOnScreen(anchorPos, screenPose, effScreenW, effRadius,
-                                                 effCurved, dRef, bandOri, th, ph, &rel, &wElev);
-            if (curInside) {
-                accumAvoidSample(rel, wElev, &anyOverlap, &relTop, &relBot,
-                                 &footTopWorld, &footBotWorld);
-            }
-            if (i > 0 && curInside != prevInside) {
-                float thIn = prevInside ? prevTh : th;
-                float thOut = prevInside ? th : prevTh;
-                float bestRel = 0.0f, bestW = 0.0f;
-                int haveBest = 0;
-                for (int bi = 0; bi < 20; bi++) {
-                    float mid = 0.5f * (thIn + thOut);
-                    float mRel = 0.0f, mW = 0.0f;
-                    if (evalBandEdgeOnScreen(anchorPos, screenPose, effScreenW, effRadius,
-                                             effCurved, dRef, bandOri, mid, ph, &mRel, &mW)) {
-                        thIn = mid;
-                        bestRel = mRel;
-                        bestW = mW;
-                        haveBest = 1;
+    if (cache != NULL && cache->projValid
+            && memcmp(&cache->projKey, &projKey, sizeof(projKey)) == 0) {
+        anyOverlap = cache->projAnyOverlap;
+        relTop = cache->projRelTop;
+        relBot = cache->projRelBot;
+        footTopWorld = cache->projFootTopWorld;
+        footBotWorld = cache->projFootBotWorld;
+    }
+    else {
+        float bandYawRad = surroundEffectiveYawRad(anchorPos, screenPose, layout);
+        float bandYawDeg = wrapAngleDeg180(radToDeg(bandYawRad));
+        float bandCenterElev = clampf(0.5f * (layout->topElevDeg + layout->botElevDeg), -80.0f, 80.0f);
+        float bandHalfH = clampf(0.5f * (layout->topElevDeg - layout->botElevDeg), 0.05f, 45.0f);
+        float bandHalfSpan = clampf(0.5f * layout->widthDeg, 1.0f, 179.0f);
+        XrQuaternionf bandOri = surroundBandOrientation(bandYawRad, degToRad(bandCenterElev));
+
+        // Project the true great-circle band top & bottom edges directly onto the 3D screen surface
+        // (flat plane or coaxial cylinder in screenPose's frame):
+        // 1. Sample 65 uniform band angles theta across [-bandHalfSpan, +bandHalfSpan]; wherever
+        //    consecutive samples cross between inside and outside the screen, bisect 20 iterations
+        //    (~2 micro-deg) to pin the exact crossing against slanted pitched/rolled screen sides.
+        // 2. Also sample 17 screen-column azimuths for exact vertical unrolled screen edge hits.
+        // Together these match dense 3D plane/cylinder truth within < 0.05 deg across flat, curved,
+        // pitched, and rolled screens.
+        float effRadius = effCurved ? screenRadius : 0.0f;
+
+        const float edgePhis[2] = { bandHalfH, -bandHalfH };
+        // 1. 65 uniform samples along theta in [-bandHalfSpan, +bandHalfSpan] + 20-step crossing bisection
+        for (int pi = 0; pi < 2; pi++) {
+            float ph = degToRad(edgePhis[pi]);
+            float prevTh = 0.0f;
+            int prevInside = 0;
+            for (int i = 0; i <= 64; i++) {
+                float th = degToRad(-bandHalfSpan + (2.0f * bandHalfSpan * (float)i) / 64.0f);
+                float rel = 0.0f, wElev = 0.0f;
+                int curInside = evalBandEdgeOnScreen(anchorPos, screenPose, effScreenW, effRadius,
+                                                     effCurved, dRef, bandOri, th, ph, &rel, &wElev);
+                if (curInside) {
+                    accumAvoidSample(rel, wElev, &anyOverlap, &relTop, &relBot,
+                                     &footTopWorld, &footBotWorld);
+                }
+                if (i > 0 && curInside != prevInside) {
+                    float thIn = prevInside ? prevTh : th;
+                    float thOut = prevInside ? th : prevTh;
+                    float bestRel = 0.0f, bestW = 0.0f;
+                    int haveBest = 0;
+                    for (int bi = 0; bi < 20; bi++) {
+                        float mid = 0.5f * (thIn + thOut);
+                        float mRel = 0.0f, mW = 0.0f;
+                        if (evalBandEdgeOnScreen(anchorPos, screenPose, effScreenW, effRadius,
+                                                 effCurved, dRef, bandOri, mid, ph, &mRel, &mW)) {
+                            thIn = mid;
+                            bestRel = mRel;
+                            bestW = mW;
+                            haveBest = 1;
+                        }
+                        else {
+                            thOut = mid;
+                        }
                     }
-                    else {
-                        thOut = mid;
+                    if (haveBest) {
+                        accumAvoidSample(bestRel, bestW, &anyOverlap, &relTop, &relBot,
+                                         &footTopWorld, &footBotWorld);
                     }
                 }
-                if (haveBest) {
-                    accumAvoidSample(bestRel, bestW, &anyOverlap, &relTop, &relBot,
+                prevTh = th;
+                prevInside = curInside;
+            }
+        }
+
+        // 2. 17 samples aligned to the screen's own columns (u in [0..1])
+        float halfCurvAngle = effCurved ? (0.5f * cylinderAngle(effScreenW, screenRadius)) : 0.0f;
+        for (int i = 0; i <= 16; i++) {
+            float u = (float)i / 16.0f;
+            Vec3 colLocal = { 0.0f, 0.0f, 0.0f };
+            if (effCurved) {
+                float beta = (u - 0.5f) * 2.0f * halfCurvAngle;
+                colLocal.x = screenRadius * sinf(beta);
+                colLocal.z = screenRadius * (1.0f - cosf(beta));
+            }
+            else {
+                colLocal.x = (u - 0.5f) * effScreenW;
+            }
+            Vec3 colOff = quatRotate(screenPose.orientation, colLocal);
+            Vec3 toCol = {
+                screenPose.position.x + colOff.x - anchorPos.x,
+                screenPose.position.y + colOff.y - anchorPos.y,
+                screenPose.position.z + colOff.z - anchorPos.z
+            };
+            float colHoriz = sqrtf(toCol.x * toCol.x + toCol.z * toCol.z);
+            if (colHoriz <= 1e-4f) {
+                continue;
+            }
+            float colYawDeg = radToDeg(atan2f(-toCol.x, -toCol.z));
+            float azRel = wrapAngleDeg180(colYawDeg - bandYawDeg);
+            for (int pi = 0; pi < 2; pi++) {
+                float thDeg = 0.0f;
+                float eWorld = overlaySurroundWorldElevAtAzimuth(bandCenterElev, edgePhis[pi], azRel, &thDeg);
+                if (fabsf(thDeg) > bandHalfSpan + 1e-3f) {
+                    continue;
+                }
+                float yRad = degToRad(colYawDeg);
+                float eRad = degToRad(eWorld);
+                float cE = cosf(eRad);
+                Vec3 wDir = { -cE * sinf(yRad), sinf(eRad), -cE * cosf(yRad) };
+                float rel = 0.0f, wElev = 0.0f;
+                if (projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW,
+                                               effRadius, effCurved,
+                                               dRef, wDir, &rel, &wElev)) {
+                    accumAvoidSample(rel, wElev, &anyOverlap, &relTop, &relBot,
                                      &footTopWorld, &footBotWorld);
                 }
             }
-            prevTh = th;
-            prevInside = curInside;
         }
-    }
 
-    // 2. 17 samples aligned to the screen's own columns (u in [0..1])
-    float halfCurvAngle = effCurved ? (0.5f * cylinderAngle(effScreenW, screenRadius)) : 0.0f;
-    for (int i = 0; i <= 16; i++) {
-        float u = (float)i / 16.0f;
-        Vec3 colLocal = { 0.0f, 0.0f, 0.0f };
-        if (effCurved) {
-            float beta = (u - 0.5f) * 2.0f * halfCurvAngle;
-            colLocal.x = screenRadius * sinf(beta);
-            colLocal.z = screenRadius * (1.0f - cosf(beta));
-        }
-        else {
-            colLocal.x = (u - 0.5f) * effScreenW;
-        }
-        Vec3 colOff = quatRotate(screenPose.orientation, colLocal);
-        Vec3 toCol = {
-            screenPose.position.x + colOff.x - anchorPos.x,
-            screenPose.position.y + colOff.y - anchorPos.y,
-            screenPose.position.z + colOff.z - anchorPos.z
-        };
-        float colHoriz = sqrtf(toCol.x * toCol.x + toCol.z * toCol.z);
-        if (colHoriz <= 1e-4f) {
-            continue;
-        }
-        float colYawDeg = radToDeg(atan2f(-toCol.x, -toCol.z));
-        float azRel = wrapAngleDeg180(colYawDeg - bandYawDeg);
-        for (int pi = 0; pi < 2; pi++) {
-            float thDeg = 0.0f;
-            float eWorld = overlaySurroundWorldElevAtAzimuth(bandCenterElev, edgePhis[pi], azRel, &thDeg);
-            if (fabsf(thDeg) > bandHalfSpan + 1e-3f) {
-                continue;
-            }
-            float yRad = degToRad(colYawDeg);
-            float eRad = degToRad(eWorld);
-            float cE = cosf(eRad);
-            Vec3 wDir = { -cE * sinf(yRad), sinf(eRad), -cE * cosf(yRad) };
-            float rel = 0.0f, wElev = 0.0f;
-            if (projectDirOntoScreenRelDeg(anchorPos, screenPose, effScreenW,
-                                           effRadius, effCurved,
-                                           dRef, wDir, &rel, &wElev)) {
-                accumAvoidSample(rel, wElev, &anyOverlap, &relTop, &relBot,
-                                 &footTopWorld, &footBotWorld);
-            }
+        if (cache != NULL) {
+            cache->projKey = projKey;
+            cache->projAnyOverlap = anyOverlap;
+            cache->projRelTop = relTop;
+            cache->projRelBot = relBot;
+            cache->projFootTopWorld = footTopWorld;
+            cache->projFootBotWorld = footBotWorld;
+            cache->projValid = 1;
+            cache->projRecomputeCount++;
         }
     }
 
@@ -3523,6 +3563,103 @@ void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
 
     out->active = 1;
     out->effectivePos = DANMAKU_POS_SURROUND;
+}
+
+void overlayDanmakuAvoidanceCacheInit(OverlayDanmakuAvoidanceCache* cache) {
+    if (cache != NULL) {
+        memset(cache, 0, sizeof(*cache));
+    }
+}
+
+int overlayComputeDanmakuAvoidanceInputsForScreenCached(
+        OverlayDanmakuAvoidanceCache* cache,
+        int zoneActive,
+        const OverlayDanmakuZoneLayout* layout,
+        int subtitleBelowActive,
+        float subtitleSlotBotElevDeg,
+        Vec3 anchorPos,
+        XrPosef screenPose,
+        float screenWidth,
+        float screenHeight,
+        float screenRadius,
+        int screenCurved,
+        float screenDistM,
+        float screenFovDeg,
+        float screenVFovDeg,
+        float screenCenterElevDeg,
+        float screenPitchDeg,
+        OverlayDanmakuAvoidance* out) {
+    if (out == NULL) {
+        return 0;
+    }
+    if (cache == NULL) {
+        computeDanmakuAvoidanceForScreenInternal(
+                NULL, zoneActive, layout, subtitleBelowActive, subtitleSlotBotElevDeg,
+                anchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+                screenDistM, screenFovDeg, screenVFovDeg, screenCenterElevDeg, screenPitchDeg, out);
+        return 0;
+    }
+    OverlayDanmakuAvoidanceFullKey key;
+    memset(&key, 0, sizeof(key));
+    key.zoneActive = zoneActive ? 1 : 0;
+    key.hasLayout = layout != NULL ? 1 : 0;
+    if (layout != NULL) {
+        key.effectivePos = layout->effectivePos;
+        key.surroundManual = layout->surroundManual ? 1 : 0;
+        key.widthDeg = layout->widthDeg;
+        key.topElevDeg = layout->topElevDeg;
+        key.botElevDeg = layout->botElevDeg;
+        key.surroundAzOffsetDeg = layout->surroundAzOffsetDeg;
+    }
+    key.subtitleBelowActive = subtitleBelowActive ? 1 : 0;
+    key.subtitleSlotBotElevDeg = subtitleSlotBotElevDeg;
+    key.anchorPos = anchorPos;
+    key.screenPose = screenPose;
+    key.screenWidth = screenWidth;
+    key.screenHeight = screenHeight;
+    key.screenRadius = screenRadius;
+    key.screenCurved = screenCurved ? 1 : 0;
+    key.screenDistM = screenDistM;
+    key.screenFovDeg = screenFovDeg;
+    key.screenVFovDeg = screenVFovDeg;
+    key.screenCenterElevDeg = screenCenterElevDeg;
+    key.screenPitchDeg = screenPitchDeg;
+
+    if (cache->valid && memcmp(&cache->fullKey, &key, sizeof(key)) == 0) {
+        *out = cache->result;
+        return 1;
+    }
+
+    computeDanmakuAvoidanceForScreenInternal(
+            cache, zoneActive, layout, subtitleBelowActive, subtitleSlotBotElevDeg,
+            anchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+            screenDistM, screenFovDeg, screenVFovDeg, screenCenterElevDeg, screenPitchDeg, out);
+    cache->fullKey = key;
+    cache->result = *out;
+    cache->valid = 1;
+    return 0;
+}
+
+void overlayComputeDanmakuAvoidanceInputsForScreen(int zoneActive,
+                                                   const OverlayDanmakuZoneLayout* layout,
+                                                   int subtitleBelowActive,
+                                                   float subtitleSlotBotElevDeg,
+                                                   Vec3 anchorPos,
+                                                   XrPosef screenPose,
+                                                   float screenWidth,
+                                                   float screenHeight,
+                                                   float screenRadius,
+                                                   int screenCurved,
+                                                   float screenDistM,
+                                                   float screenFovDeg,
+                                                   float screenVFovDeg,
+                                                   float screenCenterElevDeg,
+                                                   float screenPitchDeg,
+                                                   OverlayDanmakuAvoidance* out) {
+    computeDanmakuAvoidanceForScreenInternal(
+            NULL, zoneActive, layout, subtitleBelowActive, subtitleSlotBotElevDeg,
+            anchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+            screenDistM, screenFovDeg, screenVFovDeg, screenCenterElevDeg, screenPitchDeg, out);
 }
 
 void overlayComputeDanmakuAvoidanceInputs(int zoneActive,

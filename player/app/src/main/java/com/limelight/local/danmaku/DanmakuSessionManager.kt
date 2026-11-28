@@ -105,6 +105,97 @@ object DanmakuContextSync {
 }
 
 /**
+ * Thread-safe holder and native-telemetry dispatcher for live screen geometry flowing from
+ * `inputState` (`IN_SCREEN_CENTER_ELEV_TENTHS`, `IN_SCREEN_PITCH_TENTHS`,
+ * `IN_SUBTITLE_BELOW_RESERVE_TENTHS`) through `XrRenderer` -> `LocalPlayerXR` ->
+ * [DanmakuContextSync].
+ */
+class DanmakuLiveScreenGeometry {
+    @Volatile var screenCenterElevDeg: Float = 0.0f
+        private set
+    @Volatile var screenPitchDeg: Float = Float.NaN
+        private set
+    @Volatile var belowSubtitleReserveDeg: Float = 0.0f
+        private set
+
+    fun updateFromRenderer(elevDeg: Float, pitchDeg: Float, belowReserveDeg: Float) {
+        screenCenterElevDeg = elevDeg
+        screenPitchDeg = pitchDeg
+        belowSubtitleReserveDeg = if (belowReserveDeg > 0.0f) belowReserveDeg else 0.0f
+    }
+
+    fun resolvedPitchOrNull(): Float? =
+        if (screenPitchDeg.isNaN()) null else screenPitchDeg
+
+    fun applyToPalette(palette: PaletteController) {
+        palette.screenCenterElevDeg = screenCenterElevDeg
+        palette.screenPitchDeg = resolvedPitchOrNull()
+        palette.belowSubtitleReserveDeg = belowSubtitleReserveDeg
+    }
+
+    fun syncDanmakuContext(
+        palette: PaletteController,
+        sink: DanmakuContextSink,
+        videoWidth: Int,
+        videoHeight: Int,
+        contentPhiDeg: Float,
+        nativeLayout: NativeDanmakuResolvedLayout?,
+    ) {
+        DanmakuContextSync.syncFromPalette(
+            palette = palette,
+            sink = sink,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            contentPhiDeg = contentPhiDeg,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenPitchDeg = resolvedPitchOrNull(),
+            belowSubtitleReserveDeg = belowSubtitleReserveDeg,
+            nativeLayout = nativeLayout,
+        )
+    }
+
+    companion object {
+        /**
+         * Production telemetry dispatcher called from `XrRenderer`'s frame loop. Decodes
+         * `IN_SCREEN_CENTER_ELEV_TENTHS`, `IN_SCREEN_PITCH_TENTHS`, and
+         * `IN_SUBTITLE_BELOW_RESERVE_TENTHS` and forwards any >= 0.1 deg change to [listener].
+         */
+        @JvmStatic
+        fun dispatchInputState(
+            inputState: FloatArray?,
+            lastReported3: FloatArray?,
+            listener: XrRenderer.InputListener?,
+        ): Boolean {
+            if (inputState == null || lastReported3 == null || listener == null
+                || inputState.size < XrShared.IN_SLOTS || lastReported3.size < 3
+            ) {
+                return false
+            }
+            val screenElev = inputState[XrShared.IN_SCREEN_CENTER_ELEV_TENTHS] / 10.0f
+            val screenPitch = inputState[XrShared.IN_SCREEN_PITCH_TENTHS] / 10.0f
+            val subBelowReserve = maxOf(0.0f, inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] / 10.0f)
+            val elevChanged = lastReported3[0].isNaN()
+                || kotlin.math.abs(screenElev - lastReported3[0]) >= 0.1f
+            val pitchChanged = lastReported3[1].isNaN()
+                || kotlin.math.abs(screenPitch - lastReported3[1]) >= 0.1f
+            val reserveChanged = lastReported3[2].isNaN()
+                || kotlin.math.abs(subBelowReserve - lastReported3[2]) >= 0.1f
+            if (!elevChanged && !pitchChanged && !reserveChanged) {
+                return false
+            }
+            lastReported3[0] = screenElev
+            lastReported3[1] = screenPitch
+            lastReported3[2] = subBelowReserve
+            if (elevChanged) {
+                listener.onVrScreenCenterElevChanged(screenElev)
+            }
+            listener.onVrScreenGeometryChanged(screenElev, screenPitch, subBelowReserve)
+            return true
+        }
+    }
+}
+
+/**
  * Dedicated off-render-thread coordinator owning [DanmakuWindowFetcher], [DanmakuEngine], and
  * [DanmakuRasterizer] for [com.limelight.local.LocalPlayerXR].
  *

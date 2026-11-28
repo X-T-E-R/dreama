@@ -2779,4 +2779,320 @@ class DanmakuEngineAndFetcherTest {
             assertTrue(eng.activeItems.any { it.mode == DanmakuMode.BOTTOM && it.displayText == "bot-ok" })
         }
     }
+
+    @Test
+    fun round3PublishedRowCapRealDragSequenceGrowthRecoveryAndProductionHop() {
+        val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+        val r90 = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
+        val auto1Lay = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 90.0f,
+            screenVFovDeg = vFov90,
+            requestedRows = 5,
+            fontDeg = 1.4f,
+            screenDistM = 3.0f,
+            belowTopOffsetDeg = 5.2f,
+            screenCurved = true,
+            screenRadiusM = r90,
+        )
+        assertEquals(1, auto1Lay.rows)
+        assertEquals(88, auto1Lay.texH)
+
+        fun manual5Lay(elevDeg: Float) = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 90.0f,
+            screenVFovDeg = vFov90,
+            requestedRows = 5,
+            fontDeg = 1.4f,
+            screenDistM = 3.0f,
+            belowTopOffsetDeg = 5.2f,
+            surroundManual = true,
+            surroundElevDeg = elevDeg,
+            screenCurved = true,
+            screenRadiusM = r90,
+        )
+
+        fun nat(
+            lay: DanmakuZoneLayout,
+            reqManual: Boolean,
+            liveDrag: Boolean = false,
+            reqRows: Int = 5,
+        ) = NativeDanmakuResolvedLayout(
+            layout = lay,
+            liveDrag = liveDrag,
+            reqPos = DanmakuPosition.SURROUND,
+            reqArea = DanmakuArea.HALF,
+            reqRows = reqRows,
+            reqFontDeg = 1.4f,
+            reqOverhangDeg = 0.0f,
+            reqGapDeg = 0.0f,
+            reqSurroundManual = reqManual,
+        )
+
+        // 1. MUST 1 (reviewer's exact reset-to-auto probe):
+        //    Manual 5 rows adopted at +25 deg; native resets to automatic 1 row first while
+        //    Kotlin settings still say surroundManual = true -> Kotlin caps fallback at the
+        //    currently published native row count (1), zero comments enter rows >= 1, and once
+        //    surroundManual = false arrives zero comments are lost!
+        run {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock, deferSlotRelease = true)
+            eng.updateScreenContext(
+                fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = 5.2f,
+            )
+            val manual = DanmakuSettings(
+                position = DanmakuPosition.SURROUND, rows = 5,
+                surroundManual = true, surroundElevDeg = 25.0f,
+            )
+            eng.updateSettings(manual)
+            val man5 = manual5Lay(25.0f)
+            assertEquals(5, man5.rows)
+            eng.applyNativeResolvedLayout(nat(man5, reqManual = true))
+            assertEquals(5, eng.computeZoneLayout().rows)
+
+            // Native resets to auto immediately (reqSurroundManual = false, rows = 1) while
+            // Kotlin still holds surroundManual = true
+            assertTrue(eng.applyNativeResolvedLayout(nat(auto1Lay, reqManual = false)))
+            val duringReset = eng.computeZoneLayout()
+            assertEquals("During reset window, fallback must be capped by currently published native rows (1)", 1, duringReset.rows)
+            assertEquals(88, duringReset.texH)
+
+            eng.ingestWindowItems(
+                (0 until 5).map { DanmakuRawItem(300L + it, 100L, "c$it", mode = DanmakuMode.SCROLL, windowIndex = 0) },
+                windowIndex = 0,
+            )
+            eng.step(0L)
+            clock.advance(100L)
+            eng.step(100L).newlySpawned.forEach { it.rasterized = true }
+            assertEquals("Only row 0 may spawn while native renders 1 row", 1, eng.activeItems.size)
+            assertEquals(0, eng.activeItems.count { it.trackIndex >= auto1Lay.rows })
+            val survivorId = eng.activeItems[0].runtimeId
+
+            // Kotlin setting finally arrives (surroundManual = false) -> zero comments lost!
+            eng.updateSettings(manual.copy(surroundManual = false))
+            assertEquals(1, eng.computeZoneLayout().rows)
+            assertEquals(1, eng.activeItems.size)
+            assertEquals(survivorId, eng.activeItems[0].runtimeId)
+        }
+
+        // 2. MUST 1 (real drag sequence + legitimate growth recovery):
+        //    automatic 1 row -> liveDrag=true manual 5 rows -> release (liveDrag=false, reqManual=true)
+        //    -> setting surroundManual=true arrives -> reset-to-auto -> subtitles turn OFF (growth 1 -> 5).
+        //    Zero comments ever assigned to a row native drops, and rows always recover when native expands!
+        run {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock, deferSlotRelease = true)
+            eng.updateScreenContext(
+                fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = 5.2f,
+            )
+            val autoSettings = DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5, surroundManual = false)
+            eng.updateSettings(autoSettings)
+            eng.applyNativeResolvedLayout(nat(auto1Lay, reqManual = false))
+            assertEquals(1, eng.computeZoneLayout().rows)
+
+            // Grab & drag (liveDrag = true, native sets surroundManual = 1 and expands to 5 manual rows
+            // while Kotlin settings still say auto)
+            val dragLayA = manual5Lay(15.0f)
+            assertTrue(eng.applyNativeResolvedLayout(nat(dragLayA, reqManual = true, liveDrag = true)))
+            assertEquals("liveDrag=true must immediately adopt 5 manual rows", 5, eng.computeZoneLayout().rows)
+            eng.ingestWindowItems(
+                (0 until 5).map { DanmakuRawItem(400L + it, 100L, "d$it", mode = DanmakuMode.SCROLL, windowIndex = 0) },
+                windowIndex = 0,
+            )
+            eng.step(0L)
+            clock.advance(100L)
+            eng.step(100L).newlySpawned.forEach { it.rasterized = true }
+            assertEquals(5, eng.activeItems.size)
+            assertEquals(0, eng.activeItems.count { it.trackIndex >= dragLayA.rows })
+
+            // Drag continues to +35 deg
+            val dragLayB = manual5Lay(35.0f)
+            eng.applyNativeResolvedLayout(nat(dragLayB, reqManual = true, liveDrag = true))
+            assertEquals(5, eng.computeZoneLayout().rows)
+
+            // Release drag: liveDrag flips false, native publishes saved manual 5 rows (reqManual = true)
+            // before Kotlin's saved setting surroundManual = true arrives
+            eng.applyNativeResolvedLayout(nat(dragLayB, reqManual = true, liveDrag = false))
+            assertTrue("During release window, Kotlin rows must never exceed native rows (5)", eng.computeZoneLayout().rows <= dragLayB.rows)
+            eng.ingestWindowItems(
+                (0 until 5).map { DanmakuRawItem(410L + it, 200L, "rel$it", mode = DanmakuMode.SCROLL, windowIndex = 0) },
+                windowIndex = 0,
+            )
+            clock.advance(100L)
+            eng.step(200L).newlySpawned.forEach { it.rasterized = true }
+            assertEquals(0, eng.activeItems.count { it.trackIndex >= dragLayB.rows })
+
+            // Saved setting surroundManual = true arrives -> immediately matches native's 5 rows!
+            eng.updateSettings(autoSettings.copy(surroundManual = true, surroundElevDeg = 35.0f))
+            assertEquals(5, eng.computeZoneLayout().rows)
+
+            // Now test legitimate row growth recovery: return to auto 1 row, then subtitles turn OFF
+            // so native expands back 1 -> 5 rows -> engine MUST NOT stay stuck at 1 row!
+            eng.applyNativeResolvedLayout(nat(auto1Lay, reqManual = false))
+            eng.updateSettings(autoSettings)
+            assertEquals(1, eng.computeZoneLayout().rows)
+
+            val auto5NoSub = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 90.0f,
+                screenVFovDeg = vFov90,
+                requestedRows = 5,
+                fontDeg = 1.4f,
+                screenDistM = 3.0f,
+                belowTopOffsetDeg = 0.0f,
+                screenCurved = true,
+                screenRadiusM = r90,
+            )
+            assertEquals(5, auto5NoSub.rows)
+            assertTrue(eng.applyNativeResolvedLayout(nat(auto5NoSub, reqManual = false)))
+            assertEquals("Engine must recover immediately to 5 rows when native publishes 5 rows", 5, eng.computeZoneLayout().rows)
+            assertEquals(240, eng.computeZoneLayout().texH)
+            eng.ingestWindowItems(
+                (0 until 5).map { DanmakuRawItem(420L + it, 400L, "grow$it", mode = DanmakuMode.SCROLL, windowIndex = 0) },
+                windowIndex = 0,
+            )
+            clock.advance(200L)
+            eng.step(400L)
+            assertEquals("All 5 lanes must allocate after growth recovery", setOf(0, 1, 2, 3, 4), eng.activeItems.map { it.trackIndex }.toSet())
+
+            // Also test user raising settings.rows (1 -> 5) while native still publishes 1 row,
+            // then native catches up and publishes matching 5 rows -> no dropped rows in transit & full recovery!
+            val manual1Lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 90.0f, screenVFovDeg = vFov90,
+                requestedRows = 1, fontDeg = 1.4f, screenDistM = 3.0f,
+                surroundManual = true, surroundElevDeg = 25.0f,
+                screenCurved = true, screenRadiusM = r90,
+            )
+            eng.updateSettings(autoSettings.copy(rows = 1, surroundManual = true, surroundElevDeg = 25.0f))
+            eng.applyNativeResolvedLayout(
+                NativeDanmakuResolvedLayout(
+                    layout = manual1Lay, liveDrag = false,
+                    reqPos = DanmakuPosition.SURROUND, reqArea = DanmakuArea.HALF,
+                    reqRows = 1, reqFontDeg = 1.4f,
+                    reqOverhangDeg = 0.0f, reqGapDeg = 0.0f, reqSurroundManual = true,
+                ),
+            )
+            assertEquals(1, eng.computeZoneLayout().rows)
+            // User requests 5 rows before native updates -> stays capped at native's published 1 row
+            eng.updateSettings(autoSettings.copy(rows = 5, surroundManual = true, surroundElevDeg = 25.0f))
+            assertEquals("Must stay capped at native's published 1 row until native catches up", 1, eng.computeZoneLayout().rows)
+            // Native catches up and publishes 5 rows (reqRows = 5) -> recovers immediately to 5!
+            eng.applyNativeResolvedLayout(nat(manual5Lay(25.0f), reqManual = true))
+            assertEquals("Must grow immediately to 5 rows once native confirms reqRows=5", 5, eng.computeZoneLayout().rows)
+        }
+
+        // 3. SHOULD 1: Test the exact production telemetry hop
+        //    inputState[IN_SCREEN_CENTER_ELEV_TENTHS / IN_SCREEN_PITCH_TENTHS / IN_SUBTITLE_BELOW_RESERVE_TENTHS]
+        //    -> DanmakuLiveScreenGeometry.dispatchInputState (called from XrRenderer frame loop)
+        //    -> DanmakuLiveScreenGeometry (LocalPlayerXR's holder)
+        //    -> DanmakuContextSync.syncFromPalette -> PaletteController & DanmakuEngine!
+        //    Reverting pitch to null or reserve to 0.0f in the hop immediately fails these assertions.
+        run {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            val liveGeom = DanmakuLiveScreenGeometry()
+            val lastReported = floatArrayOf(Float.NaN, Float.NaN, Float.NaN)
+            val inputState = FloatArray(XrShared.IN_SLOTS)
+
+            // Case A: 90 deg curved 3 m, elev 0, pitch 0, subtitle reserve 5.2 deg -> MUST resolve 1 / 88
+            var palette = com.limelight.local.PaletteController(
+                initialGlobal = com.limelight.local.GlobalPaletteSettings(
+                    danmakuPosition = DanmakuPosition.SURROUND,
+                    dmAboveRows = 5,
+                    danmakuSize = TextSizeTier.MEDIUM,
+                    screenFovDeg = 90.0f,
+                    screenDistM = 3.0f,
+                    screenCurvaturePct = 60,
+                ),
+                cylinderSupported = true,
+            )
+            val listener = object : com.limelight.binding.video.XrRenderer.InputListener {
+                override fun onVrPointerMove(u: Float, v: Float) {}
+                override fun onVrMouseMove(dx: Int, dy: Int) {}
+                override fun onVrButton(button: Int, down: Boolean) {}
+                override fun onVrScroll(clicks: Int) {}
+                override fun onVrGamepadPlugged(plugged: Boolean) {}
+                override fun onVrGamepadState(
+                    buttons: Int, leftTrigger: Int, rightTrigger: Int,
+                    leftX: Int, leftY: Int, rightX: Int, rightY: Int,
+                ) {}
+                override fun onVrKey(code: Int, modifiers: Int) {}
+                override fun onVrModifiers(modifiers: Int) {}
+                override fun onVrExit() {}
+                override fun onVrScreenGeometryChanged(elevDeg: Float, pitchDeg: Float, belowSubtitleReserveDeg: Float) {
+                    liveGeom.updateFromRenderer(elevDeg, pitchDeg, belowSubtitleReserveDeg)
+                    liveGeom.applyToPalette(palette)
+                    liveGeom.syncDanmakuContext(palette, eng, 1920, 1080, 0.0f, null)
+                }
+            }
+
+            inputState[XrShared.IN_SCREEN_CENTER_ELEV_TENTHS] = 0.0f
+            inputState[XrShared.IN_SCREEN_PITCH_TENTHS] = 0.0f
+            inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] = 52.0f // 5.2 deg
+            assertTrue(DanmakuLiveScreenGeometry.dispatchInputState(inputState, lastReported, listener))
+            assertEquals(5.2f, palette.belowSubtitleReserveDeg, 1e-4f)
+            assertEquals(1, palette.computeCurrentZoneLayout().rows)
+            assertEquals(88, palette.computeCurrentZoneLayout().texH)
+            assertEquals(1, eng.computeZoneLayout().rows)
+            assertEquals(88, eng.computeZoneLayout().texH)
+
+            // Unchanged frame does not re-dispatch
+            assertFalse(DanmakuLiveScreenGeometry.dispatchInputState(inputState, lastReported, listener))
+
+            // Case B: Pitched screen where pitchDeg != -elevDeg (elev = 0, pitch = +25 deg, reserve = 4.5 deg)
+            //         Reverting pitch to null (-elev = 0 deg) or reserve to 0 would produce a DIFFERENT layout!
+            palette = com.limelight.local.PaletteController(
+                initialGlobal = com.limelight.local.GlobalPaletteSettings(
+                    danmakuPosition = DanmakuPosition.SURROUND,
+                    dmAboveRows = 5,
+                    danmakuSize = TextSizeTier.MEDIUM,
+                    screenFovDeg = 70.0f,
+                    screenDistM = 4.5f,
+                    screenCurvaturePct = 60,
+                ),
+                cylinderSupported = true,
+            )
+            inputState[XrShared.IN_SCREEN_CENTER_ELEV_TENTHS] = 0.0f
+            inputState[XrShared.IN_SCREEN_PITCH_TENTHS] = 250.0f // +25.0 deg (distinct from -elev = 0!)
+            inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] = 45.0f // 4.5 deg
+            assertTrue(DanmakuLiveScreenGeometry.dispatchInputState(inputState, lastReported, listener))
+            assertEquals(25.0f, palette.screenPitchDeg!!, 1e-4f)
+            assertEquals(4.5f, palette.belowSubtitleReserveDeg, 1e-4f)
+
+            val vFov70 = DanmakuDepthMath.verticalFovDeg(70.0f, 16.0f / 9.0f)
+            val r70 = DanmakuDepthMath.screenCurvatureRadius(4.5f, 0.6f)
+            val expWithPitchAndSub = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 70.0f, screenVFovDeg = vFov70,
+                screenCenterElevDeg = 0.0f, screenPitchDeg = 25.0f,
+                screenDistM = 4.5f, belowTopOffsetDeg = 4.5f,
+                requestedRows = 5, fontDeg = 1.4f,
+                screenCurved = true, screenRadiusM = r70,
+            )
+            val wrongNoPitch = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 70.0f, screenVFovDeg = vFov70,
+                screenCenterElevDeg = 0.0f, screenPitchDeg = null,
+                screenDistM = 4.5f, belowTopOffsetDeg = 4.5f,
+                requestedRows = 5, fontDeg = 1.4f,
+                screenCurved = true, screenRadiusM = r70,
+            )
+            assertTrue(
+                "Test must distinguish pitch=+25 deg from pitch=null",
+                kotlin.math.abs(expWithPitchAndSub.topElevDeg - wrongNoPitch.topElevDeg) > 0.5f
+                    || expWithPitchAndSub.rows != wrongNoPitch.rows,
+            )
+            assertEquals(expWithPitchAndSub.rows, palette.computeCurrentZoneLayout().rows)
+            assertEquals(expWithPitchAndSub.texH, palette.computeCurrentZoneLayout().texH)
+            assertEquals(expWithPitchAndSub.topElevDeg, palette.computeCurrentZoneLayout().topElevDeg, 1e-3f)
+            assertEquals(expWithPitchAndSub.rows, eng.computeZoneLayout().rows)
+            assertEquals(expWithPitchAndSub.texH, eng.computeZoneLayout().texH)
+            assertEquals(expWithPitchAndSub.topElevDeg, eng.computeZoneLayout().topElevDeg, 1e-3f)
+        }
+    }
 }

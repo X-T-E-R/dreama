@@ -7686,6 +7686,141 @@ static void testGreatCircleReviewRound1Fixes(void) {
                                               alay5.widthDeg, alay5.heightDeg, 2.0f,
                                               &alay2, &ax, &ay, &aw, &ah) == 0);
     }
+
+    // 4. SHOULD 2 (round 3): Exact-input avoidance cache hits on bit-identical inputs, reuses 3D
+    //    projection sub-cache across two-pass subtitle avoidance calls, and recomputes (matching
+    //    uncached bit-for-bit) on ANY single input change with zero tolerance!
+    {
+        float dRef = 3.0f;
+        float sFov = 70.0f;
+        float sVFov = overlayVerticalFovDeg(sFov, aspect);
+        float sr = screenCurvatureRadius(dRef, 0.6f);
+        float sw = screenCurvedArcWidth(sFov, dRef, 0.6f);
+        float sh = sw * aspect;
+        Vec3 anchor = { 0.05f, 1.45f, -0.02f };
+        XrPosef sp;
+        sp.orientation = quatNorm(quatMul(
+                axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, -15.0f * deg2rad),
+                axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, 10.0f * deg2rad)));
+        sp.position.x = anchor.x;
+        sp.position.y = anchor.y + dRef * sinf(-15.0f * deg2rad);
+        sp.position.z = anchor.z - dRef * cosf(-15.0f * deg2rad);
+
+        OverlayDanmakuZoneConfig mcfg;
+        memset(&mcfg, 0, sizeof(mcfg));
+        mcfg.requestedPos = DANMAKU_POS_SURROUND;
+        mcfg.screenFovDeg = sFov;
+        mcfg.screenVFovDeg = sVFov;
+        mcfg.screenDistM = dRef;
+        mcfg.cylinderSupported = 1;
+        mcfg.fontDeg = 1.4f;
+        mcfg.requestedRows = 3;
+        mcfg.surroundManual = 1;
+        mcfg.surroundAzOffsetDeg = 12.0f;
+        mcfg.surroundElevDeg = -22.0f;
+        mcfg.surroundRadiusM = 1.8f;
+        OverlayDanmakuZoneLayout mlay;
+        overlayResolveDanmakuZone(&mcfg, &mlay);
+
+        OverlayDanmakuAvoidanceCache cache;
+        overlayDanmakuAvoidanceCacheInit(&cache);
+        OverlayDanmakuAvoidance cached, ref;
+
+        // First call -> miss (0), recomputes projection once, bit-exact match with uncached
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &mlay, 1, -24.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == 1);
+        overlayComputeDanmakuAvoidanceInputsForScreen(
+                1, &mlay, 1, -24.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &ref);
+        CHECK(memcmp(&cached, &ref, sizeof(ref)) == 0);
+
+        // Identical second call -> exact cache hit (1), zero recomputation
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &mlay, 1, -24.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 1);
+        CHECK(cache.projRecomputeCount == 1);
+        CHECK(memcmp(&cached, &ref, sizeof(ref)) == 0);
+
+        // Two-pass subtitle avoidance call: ONLY subtitleSlotBotElevDeg changes -> full-key miss (0)
+        // so control-bar yield re-evaluates, while 3D projection sub-cache is reused (projRecomputeCount == 1)!
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &mlay, 1, -34.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == 1);
+        overlayComputeDanmakuAvoidanceInputsForScreen(
+                1, &mlay, 1, -34.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &ref);
+        CHECK(memcmp(&cached, &ref, sizeof(ref)) == 0);
+
+        // Every single geometry/layout mutation (even tiny deltas, zero tolerance) MUST miss & recompute!
+        uint32_t expectedRecomputes = 1;
+        // (a) layout.surroundAzOffsetDeg +0.001 deg
+        OverlayDanmakuZoneLayout layAz = mlay;
+        layAz.surroundAzOffsetDeg += 0.001f;
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layAz, 1, -34.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+        overlayComputeDanmakuAvoidanceInputsForScreen(
+                1, &layAz, 1, -34.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &ref);
+        CHECK(memcmp(&cached, &ref, sizeof(ref)) == 0);
+
+        // (b) layout.topElevDeg / botElevDeg +0.001 deg
+        OverlayDanmakuZoneLayout layEl = layAz;
+        layEl.topElevDeg += 0.001f;
+        layEl.botElevDeg += 0.001f;
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layEl, 1, -34.0f, anchor, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+
+        // (c) anchorPos +0.0005 m
+        Vec3 anchor2 = { anchor.x + 0.0005f, anchor.y, anchor.z };
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layEl, 1, -34.0f, anchor2, sp, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+
+        // (d) screenPose orientation rolled +0.01 deg
+        XrPosef sp2 = sp;
+        sp2.orientation = quatNorm(quatMul(sp.orientation,
+                axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, 0.01f * deg2rad)));
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layEl, 1, -34.0f, anchor2, sp2, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+        overlayComputeDanmakuAvoidanceInputsForScreen(
+                1, &layEl, 1, -34.0f, anchor2, sp2, sw, sh, sr, 1, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &ref);
+        CHECK(memcmp(&cached, &ref, sizeof(ref)) == 0);
+
+        // (e) screenCurved toggled 1 -> 0
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layEl, 1, -34.0f, anchor2, sp2, sw, sh, sr, 0, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+        overlayComputeDanmakuAvoidanceInputsForScreen(
+                1, &layEl, 1, -34.0f, anchor2, sp2, sw, sh, sr, 0, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &ref);
+        CHECK(memcmp(&cached, &ref, sizeof(ref)) == 0);
+
+        // (f) screenRadius / screenWidth / screenDistM / zoneActive / surroundManual changes all miss!
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layEl, 1, -34.0f, anchor2, sp2, sw + 0.001f, sh, sr, 0, dRef,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 1, &layEl, 1, -34.0f, anchor2, sp2, sw + 0.001f, sh, sr, 0, dRef + 0.001f,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cache.projRecomputeCount == ++expectedRecomputes);
+        CHECK(overlayComputeDanmakuAvoidanceInputsForScreenCached(
+                &cache, 0, &layEl, 1, -34.0f, anchor2, sp2, sw + 0.001f, sh, sr, 0, dRef + 0.001f,
+                sFov, sVFov, -15.0f, 15.0f, &cached) == 0);
+        CHECK(cached.active == 0);
+    }
 }
 
 int main(void) {

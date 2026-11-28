@@ -2022,6 +2022,7 @@ typedef struct XrCtx {
     // atomically from stage thread
     DanmakuState danmaku;
     OverlayDanmakuAvoidance lastDanmakuAvoidance;
+    OverlayDanmakuAvoidanceCache danmakuAvoidCache;
     _Atomic uint32_t depthContentPhiBits;
     atomic_uint danmakuBandTopBits;
     atomic_uint danmakuBandBotBits;
