@@ -50,7 +50,7 @@ import static com.limelight.binding.video.XrShared.*;
  * consume it from the frame loop thread. All OpenXR work happens in native
  * code, this class owns the thread and the SurfaceTexture plumbing.
  */
-public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
+public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, DepthPlaybackSignals.Sink {
 
     static {
         System.loadLibrary("xr-renderer");
@@ -251,6 +251,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private int lastDmZoneOvhTenths = Integer.MIN_VALUE;
     private int lastDmZoneGapTenths = Integer.MIN_VALUE;
     private int lastDmZoneRows = -1;
+    private boolean lastDmSurroundManual;
+    private int lastDmSurroundAzTenths = Integer.MIN_VALUE;
+    private int lastDmSurroundElevTenths = Integer.MIN_VALUE;
+    private int lastDmSurroundRadiusCm = Integer.MIN_VALUE;
     private String lastDmZoneReadoutKey;
     private volatile int lastDanmakuArea = 1;
     private final ScreenReadout.ReadoutCache screenReadoutCache = new ScreenReadout.ReadoutCache();
@@ -384,6 +388,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         default void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
                                          int rows, boolean saved, boolean undone, boolean hover,
                                          int effectivePos, int clampMask) { }
+        default void onVrSurroundDanmakuDrag(boolean active, int axis, boolean manual,
+                                             float azOffsetDeg, float elevDeg, float radiusM,
+                                             boolean saved, boolean undone, boolean hover,
+                                             boolean resetToAuto) { }
     }
 
     public void setInputListener(InputListener listener) {
@@ -538,6 +546,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native long nativeUploadDepth(long ctx, int pair);
     private native void nativeDropDepth(long ctx, int pair);
     private native void nativeNotifyNewVideo(long ctx);
+    private native void nativeSetDepthPlaybackPaused(long ctx, boolean paused);
+    private native void nativeNotifyDepthSeek(long ctx);
+    private native void nativeSetSourceVideoSize(long ctx, int width, int height);
     private native void nativeSetDepthAlignedPlayback(long ctx, boolean playing, float speed,
                                                       boolean isLive, float contentFps);
     private native void nativeResetDepthAlignment(long ctx);
@@ -552,6 +563,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private native boolean nativeBindDepthStageContext(long ctx);
     private native void nativeUnbindDepthStageContext(long ctx);
     private native int nativeWaitBeginFrame(long ctx);
+    private native void nativeRecordVideoLatchNs(long ctx, long latchNs);
     private native void nativeEndFrame(long ctx, boolean newFrame, float[] texMatrix,
                                        float distance, float quadWidth, float curvature,
                                        boolean headLocked, float separation, boolean eyeSwap,
@@ -681,6 +693,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                                  int backingMode, boolean shadowOn,
                                                  boolean debugLiftInsideCap, int outlineMode,
                                                  boolean animateDepth,
+                                                 boolean surroundManual, float surroundAzOffsetDeg,
+                                                 float surroundElevDeg, float surroundRadiusM,
                                                  float[] instances, int count);
     // depth3d G3: single-layer static subtitle surface (1440x400 RGBA8) & placement state
     private native void nativeUploadSubtitle(long ctx, ByteBuffer sheet, int cueId);
@@ -762,28 +776,76 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         frameMetaMatcher.record(presentationTimeUs, releaseTimeNs);
     }
 
+    private final DepthPlaybackSignals.NativeCallbacks depthSignalCallbacks =
+            new DepthPlaybackSignals.NativeCallbacks() {
+                @Override
+                public void setDepthAlignedPlayback(long ctx, boolean playing, float speed,
+                                                    boolean isLive, float contentFps) {
+                    nativeSetDepthAlignedPlayback(ctx, playing, speed, isLive, contentFps);
+                }
+
+                @Override
+                public void resetDepthAlignment(long ctx) {
+                    nativeResetDepthAlignment(ctx);
+                }
+
+                @Override
+                public void setDepthPlaybackPaused(long ctx, boolean paused) {
+                    nativeSetDepthPlaybackPaused(ctx, paused);
+                }
+
+                @Override
+                public void notifyDepthSeek(long ctx) {
+                    nativeNotifyDepthSeek(ctx);
+                }
+
+                @Override
+                public void setSourceVideoSize(long ctx, int width, int height) {
+                    nativeSetSourceVideoSize(ctx, width, height);
+                }
+            };
+
     /** Updates playback state for frame-exact depth alignment (any thread). */
     public void setDepthAlignedPlayback(boolean playing, float speed, boolean isLive,
                                         float contentFps) {
-        if (!depthAlignedEligible) {
-            return;
-        }
-        long c = nativeCtx;
-        if (c != 0) {
-            nativeSetDepthAlignedPlayback(c, playing, speed, isLive, contentFps);
-        }
+        DepthPlaybackSignals.forwardAlignedPlayback(
+                depthAlignedEligible, nativeCtx, playing, speed, isLive, contentFps,
+                depthSignalCallbacks);
     }
 
     /** Flushes buffered frames in the alignment ring on seek / track switch / new item (any thread). */
     public void resetDepthAlignment() {
         frameMetaMatcher.clear();
-        if (!depthAlignedEligible) {
-            return;
-        }
-        long c = nativeCtx;
-        if (c != 0) {
-            nativeResetDepthAlignment(c);
-        }
+        DepthPlaybackSignals.forwardResetAlignment(
+                depthAlignedEligible, nativeCtx, depthSignalCallbacks);
+    }
+
+    /**
+     * Updates playback pause state for depth post-processing (e.g. static overlay
+     * detector), always reaching native state whether aligned depth is on or off.
+     */
+    @Override
+    public void setDepthPlaybackPaused(boolean paused) {
+        DepthPlaybackSignals.forwardPlaybackPaused(nativeCtx, paused, depthSignalCallbacks);
+    }
+
+    /**
+     * Notifies depth post-processing of a playback seek / discontinuity, always
+     * reaching native logo state whether aligned depth is on or off.
+     */
+    @Override
+    public void notifyDepthSeek() {
+        DepthPlaybackSignals.forwardDepthSeek(nativeCtx, depthSignalCallbacks);
+    }
+
+    /**
+     * Updates the decoder's actual current video dimensions so OES Catmull-Rom
+     * warp sampling hits true texel centres across adaptive HLS/DASH switches
+     * and MediaCodec output format changes (any thread).
+     */
+    @Override
+    public void setSourceVideoSize(int width, int height) {
+        DepthPlaybackSignals.forwardSourceVideoSize(nativeCtx, width, height, depthSignalCallbacks);
     }
 
     /** Returns the active wall-clock presentation delay held in the depth ring (0 when inactive). */
@@ -1067,6 +1129,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                                    int rows, float fontDeg, int backingMode, boolean shadowOn,
                                    boolean debugLiftInsideCap, int outlineMode,
                                    boolean animateDepth,
+                                   boolean surroundManual, float surroundAzOffsetDeg,
+                                   float surroundElevDeg, float surroundRadiusM,
                                    float[] instances, int count) {
         if (!localMedia) {
             return;
@@ -1080,7 +1144,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                         curveMode, customCurvePct, floatAuto, floatPct, spreadPct,
                         position, area, overhangDeg, gapDeg, rows, fontDeg,
                         backingMode, shadowOn, debugLiftInsideCap, outlineMode,
-                        animateDepth, instances, count);
+                        animateDepth,
+                        surroundManual, surroundAzOffsetDeg, surroundElevDeg, surroundRadiusM,
+                        instances, count);
             }
         }
     }
@@ -1161,13 +1227,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 boolean gen1 = PreferenceConfiguration.isXr2Gen1Headset();
                 MidasDepthSource.ResolvedRoute resolvedDepth =
                         MidasDepthSource.resolveSessionRoute(
-                                activity.getApplicationContext(), depthSpec, gen1, localMedia);
+                                activity.getApplicationContext(), depthSpec, gen1, localMedia,
+                                prefs.vrDepthBackend);
                 for (String warning : resolvedDepth.warnings) {
                     LimeLog.warning("depth3d: " + warning);
-                }
-                if (resolvedDepth.fellBackFromCpuFp16) {
-                    FileLog.event("depth cpu16 fallback: " + resolvedDepth.fallbackReason
-                            + " -> " + resolvedDepth.route.label());
                 }
                 MidasDepthSource.Route depthRoute = resolvedDepth.route;
                 DepthSize mapSize = depthRoute.size;
@@ -1412,12 +1475,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                     }
                     if (route.backend == MidasDepthSource.Backend.CPU_FP16
                             && !model.isCpuFp16Active()) {
-                        // CPU FP16 fell back to the session's normal default route
-                        // (GPU or gen1 CPU): restore the historic depth thread
-                        // priority (affinity was already restored on fallback).
+                        // CPU FP16 fell back on the depth thread (warning and
+                        // FileLog event already recorded in MidasDepthSource):
+                        // restore the historic depth thread priority.
                         Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                        FileLog.event("depth runtime fallback: " + route.label()
-                                + " -> " + model.activeAsset() + " on " + model.runtimeLabel());
                     }
                     depthLabel = spec.name+" "+model.activeSize()+" "+model.runtimeLabel();
 
@@ -1809,11 +1870,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
             boolean newFrame = pendingFrames.getAndSet(0) > 0;
             if (newFrame) {
+                long latchStartNs = System.nanoTime();
                 surfaceTexture.updateTexImage();
                 surfaceTexture.getTransformMatrix(texMatrix);
 
                 long surfaceTsNs = surfaceTexture.getTimestamp();
                 frameMetaMatcher.match(surfaceTsNs, matchedFrameMeta);
+                nativeRecordVideoLatchNs(nativeCtx, System.nanoTime() - latchStartNs);
                 long framePtsUs = matchedFrameMeta[0];
                 long frameReleaseNs = matchedFrameMeta[1];
 
@@ -2077,6 +2140,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         lastDmZoneOvhTenths = Integer.MIN_VALUE;
         lastDmZoneGapTenths = Integer.MIN_VALUE;
         lastDmZoneRows = -1;
+        lastDmSurroundManual = false;
+        lastDmSurroundAzTenths = Integer.MIN_VALUE;
+        lastDmSurroundElevTenths = Integer.MIN_VALUE;
+        lastDmSurroundRadiusCm = Integer.MIN_VALUE;
         lastDmZoneReadoutKey = null;
         cogMarks = new XrPanels.Marks();
         cogClock = new XrPanels.ClockStrip();
@@ -2472,24 +2539,59 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
                 int dmRows = (int)inputState[IN_DMZONE_ROWS];
                 int dmEffPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
                 int dmClampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
-                boolean dmChanged = dmActive != lastDmZoneActive
-                        || dmHover != lastDmZoneHover
-                        || dmSaved || dmUndone
-                        || (dmActive && (dmAxis != lastDmZoneAxis
-                                || dmOvhTenths != lastDmZoneOvhTenths
-                                || dmGapTenths != lastDmZoneGapTenths
-                                || dmRows != lastDmZoneRows));
-                if (dmChanged) {
-                    lastDmZoneActive = dmActive;
-                    lastDmZoneHover = dmHover;
-                    lastDmZoneAxis = dmAxis;
-                    lastDmZoneOvhTenths = dmOvhTenths;
-                    lastDmZoneGapTenths = dmGapTenths;
-                    lastDmZoneRows = dmRows;
-                    inputListener.onVrDanmakuZoneDrag(
-                            dmActive, dmAxis,
-                            dmOvhTenths / 10.0f, dmGapTenths / 10.0f, dmRows,
-                            dmSaved, dmUndone, dmHover, dmEffPos, dmClampMask);
+                boolean dmSurroundManual = inputState[IN_DMZONE_SURROUND_MANUAL] != 0.0f;
+                int dmSurroundAzTenths = (int)inputState[IN_DMZONE_SURROUND_AZ_TENTHS];
+                int dmSurroundElevTenths = (int)inputState[IN_DMZONE_SURROUND_ELEV_TENTHS];
+                int dmSurroundRadiusCm = (int)inputState[IN_DMZONE_SURROUND_RADIUS_CM];
+                boolean dmSurroundReset = inputState[IN_DMZONE_SURROUND_RESET] != 0.0f;
+                boolean isSurroundEvent = dmEffPos == DANMAKU_POS_SURROUND
+                        || dmAxis == DMZONE_AXIS_SURROUND_POS
+                        || dmAxis == DMZONE_AXIS_SURROUND_DIST
+                        || dmSurroundReset;
+                if (isSurroundEvent) {
+                    boolean surChanged = dmActive != lastDmZoneActive
+                            || dmHover != lastDmZoneHover
+                            || dmSaved || dmUndone || dmSurroundReset
+                            || (dmActive && (dmAxis != lastDmZoneAxis
+                                    || dmSurroundManual != lastDmSurroundManual
+                                    || dmSurroundAzTenths != lastDmSurroundAzTenths
+                                    || dmSurroundElevTenths != lastDmSurroundElevTenths
+                                    || dmSurroundRadiusCm != lastDmSurroundRadiusCm));
+                    if (surChanged) {
+                        lastDmZoneActive = dmActive;
+                        lastDmZoneHover = dmHover;
+                        lastDmZoneAxis = dmAxis;
+                        lastDmSurroundManual = dmSurroundManual;
+                        lastDmSurroundAzTenths = dmSurroundAzTenths;
+                        lastDmSurroundElevTenths = dmSurroundElevTenths;
+                        lastDmSurroundRadiusCm = dmSurroundRadiusCm;
+                        inputListener.onVrSurroundDanmakuDrag(
+                                dmActive, dmAxis, dmSurroundManual,
+                                dmSurroundAzTenths / 10.0f,
+                                dmSurroundElevTenths / 10.0f,
+                                dmSurroundRadiusCm / 100.0f,
+                                dmSaved, dmUndone, dmHover, dmSurroundReset);
+                    }
+                } else {
+                    boolean dmChanged = dmActive != lastDmZoneActive
+                            || dmHover != lastDmZoneHover
+                            || dmSaved || dmUndone
+                            || (dmActive && (dmAxis != lastDmZoneAxis
+                                    || dmOvhTenths != lastDmZoneOvhTenths
+                                    || dmGapTenths != lastDmZoneGapTenths
+                                    || dmRows != lastDmZoneRows));
+                    if (dmChanged) {
+                        lastDmZoneActive = dmActive;
+                        lastDmZoneHover = dmHover;
+                        lastDmZoneAxis = dmAxis;
+                        lastDmZoneOvhTenths = dmOvhTenths;
+                        lastDmZoneGapTenths = dmGapTenths;
+                        lastDmZoneRows = dmRows;
+                        inputListener.onVrDanmakuZoneDrag(
+                                dmActive, dmAxis,
+                                dmOvhTenths / 10.0f, dmGapTenths / 10.0f, dmRows,
+                                dmSaved, dmUndone, dmHover, dmEffPos, dmClampMask);
+                    }
                 }
             }
         }
@@ -2999,6 +3101,26 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener {
         if (localMedia && inputState[IN_DMZONE_ACTIVE] != 0.0f
                 && toast != null && prefsContext != null) {
             int axis = (int)inputState[IN_DMZONE_AXIS];
+            if (axis == DMZONE_AXIS_SURROUND_POS || axis == DMZONE_AXIS_SURROUND_DIST) {
+                int elevTenths = (int)inputState[IN_DMZONE_SURROUND_ELEV_TENTHS];
+                int radiusCm = (int)inputState[IN_DMZONE_SURROUND_RADIUS_CM];
+                ScreenReadout.DanmakuZoneReadoutBar bar = ScreenReadout.computeSurroundReadoutBar(
+                        axis, elevTenths, radiusCm);
+                int elevDisp = Math.round(elevTenths / 10.0f);
+                int distDispTenths = Math.round(radiusCm / 10.0f);
+                int bucket = ScreenReadout.quantizeProgressBucket(bar.progress);
+                String key = "S|" + axis + "|" + elevDisp + "|" + distDispTenths + "|" + bucket;
+                if (!key.equals(lastDmZoneReadoutKey)) {
+                    lastDmZoneReadoutKey = key;
+                    String readoutText = ScreenReadout.formatSurroundReadout(
+                            prefsContext, axis, elevTenths, radiusCm);
+                    nativeUploadToast(nativeCtx,
+                            toast.drawScreenReadout(readoutText,
+                                    ScreenReadout.quantizedProgress(bucket), bar.ticks, bar.tickLabels),
+                            TOAST_DMZONE_READOUT, 0);
+                }
+                return;
+            }
             int ovhTenths = (int)inputState[IN_DMZONE_EFF_OVERHANG_TENTHS];
             int gapTenths = (int)inputState[IN_DMZONE_EFF_GAP_TENTHS];
             int rows = (int)inputState[IN_DMZONE_EFF_ROWS];

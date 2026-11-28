@@ -3,6 +3,7 @@
 // reach all of it.
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "xr_rate.h"
 
@@ -20,9 +21,27 @@ float rateOffered(float hz, const float* rates, int count) {
 
 // Whether hz shows a stream at fps for the same whole number of refreshes,
 // two or more, every frame
-static int wholeMultiple(float hz, float fps) {
+int rateIsMultiple(float hz, float fps) {
+    if (hz <= 0.0f || fps <= 0.0f) {
+        return 0;
+    }
     float n = roundf(hz / fps);
     return n >= 2.0f && fabsf(hz - n * fps) <= RATE_TOLERANCE;
+}
+
+float rateEffectiveStreamFps(int intFps, float floatFps) {
+    if (intFps <= 0) {
+        return 0.0f;
+    }
+    if (isfinite(floatFps) && floatFps >= 5.0f && floatFps <= 240.0f
+            && (int)lroundf(floatFps) == intFps) {
+        return floatFps;
+    }
+    return (float)intFps;
+}
+
+static int wholeMultiple(float hz, float fps) {
+    return rateIsMultiple(hz, fps);
 }
 
 float rateForStream(float fps, const float* rates, int count, int multiples) {
@@ -79,10 +98,12 @@ float rateChoose(float fps, const float* rates, int count, int warpOn, float hel
     if (want <= 0.0f || !warpOn) {
         return want;
     }
-    // The multiple costs more refreshes than the rate above the stream, so
-    // once the warp has been stepped down below it the stream goes there
-    if (heldHz > 0.0f && heldHz < want - RATE_TOLERANCE) {
-        want = rateForStream(fps, rates, count, 0);
+    // rateForStream already picked the lowest offered integer multiple (n >= 2)
+    // when no exact match exists, so no lower offered integer multiple exists.
+    // Hold it even when over budget (degrading depth maps/s instead of going to
+    // an uneven cadence).
+    if (rateIsMultiple(want, fps)) {
+        return want;
     }
     // A rate the warp was measured not to hold is not tried again while it
     // runs, so a step down is never undone a few seconds later
@@ -99,6 +120,24 @@ float rateChoose(float fps, const float* rates, int count, int warpOn, float hel
     return want;
 }
 
+static void retireSeqSlot(RateBudget* b, int idx) {
+    RateGpuRefresh* slot = &b->seqSlots[idx];
+    if (slot->seq == 0) {
+        return;
+    }
+    if (slot->totalNs > 0) {
+        b->seqAnyTotalNs += slot->totalNs;
+        b->seqAnyCount++;
+        if (slot->hasWarp) {
+            b->seqWarpTotalNs += slot->totalNs;
+            b->seqWarpCount++;
+        }
+    }
+    slot->seq = 0;
+    slot->totalNs = 0;
+    slot->hasWarp = 0;
+}
+
 static void clearWindow(RateBudget* b, int64_t nowNs) {
     b->startNs = nowNs;
     b->cpuTotalNs = 0;
@@ -107,6 +146,11 @@ static void clearWindow(RateBudget* b, int64_t nowNs) {
     b->gpuFrames = 0;
     b->roomTotalNs = 0;
     b->roomFrames = 0;
+    memset(b->seqSlots, 0, sizeof(b->seqSlots));
+    b->seqWarpTotalNs = 0;
+    b->seqWarpCount = 0;
+    b->seqAnyTotalNs = 0;
+    b->seqAnyCount = 0;
     b->missed = 0;
 }
 
@@ -137,6 +181,44 @@ void rateBudgetRoom(RateBudget* b, int64_t gpuNs) {
     }
 }
 
+void rateBudgetGpuStage(RateBudget* b, uint64_t frameSeq, int64_t gpuNs, int isWarp) {
+    if (b == NULL || gpuNs <= 0) {
+        return;
+    }
+    if (frameSeq == 0) {
+        if (isWarp) {
+            rateBudgetGpu(b, gpuNs);
+        }
+        return;
+    }
+    int emptyIdx = -1;
+    int oldestIdx = 0;
+    for (int i = 0; i < RATE_BUDGET_SEQ_SLOTS; i++) {
+        if (b->seqSlots[i].seq == frameSeq) {
+            b->seqSlots[i].totalNs += gpuNs;
+            if (isWarp) {
+                b->seqSlots[i].hasWarp = 1;
+            }
+            return;
+        }
+        if (b->seqSlots[i].seq == 0 && emptyIdx < 0) {
+            emptyIdx = i;
+        }
+        if (b->seqSlots[i].seq != 0
+                && (b->seqSlots[oldestIdx].seq == 0
+                    || b->seqSlots[i].seq < b->seqSlots[oldestIdx].seq)) {
+            oldestIdx = i;
+        }
+    }
+    int idx = emptyIdx >= 0 ? emptyIdx : oldestIdx;
+    if (emptyIdx < 0) {
+        retireSeqSlot(b, idx);
+    }
+    b->seqSlots[idx].seq = frameSeq;
+    b->seqSlots[idx].totalNs = gpuNs;
+    b->seqSlots[idx].hasWarp = isWarp ? 1 : 0;
+}
+
 void rateBudgetMissed(RateBudget* b, long refreshes) {
     if (refreshes > 0) {
         b->missed += refreshes;
@@ -148,14 +230,38 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz) {
         return RATE_WINDOW_FILLING;
     }
 
+    // Flush all open per-refresh GPU buckets before computing window stats.
+    for (int i = 0; i < RATE_BUDGET_SEQ_SLOTS; i++) {
+        retireSeqSlot(b, i);
+    }
+
     // The frame time is whichever side is slower: the frame loop on the CPU,
-    // or a warp and the room it draws with it on the GPU
+    // or the per-refresh summed GPU cost averaged over refreshes on which a
+    // warp ran (or over refreshes with any GPU stage when no warp ran).
     b->cpuMs = b->cpuFrames > 0 ? (float)(b->cpuTotalNs / (double)b->cpuFrames / 1e6) : 0.0f;
     b->gpuMs = 0.0f;
-    if (b->gpuFrames >= RATE_MIN_GPU_SAMPLES) {
-        b->gpuMs = (float)(b->gpuTotalNs / (double)b->gpuFrames / 1e6);
-        if (b->roomFrames > 0) {
-            b->gpuMs += (float)(b->roomTotalNs / (double)b->roomFrames / 1e6);
+    long gpuSampleFrames = 0;
+    if (b->seqWarpCount > 0 || b->seqAnyCount > 0) {
+        if (b->seqWarpCount > 0) {
+            gpuSampleFrames = b->seqWarpCount;
+            if (b->seqWarpCount >= RATE_MIN_GPU_SAMPLES) {
+                b->gpuMs = (float)(b->seqWarpTotalNs / (double)b->seqWarpCount / 1e6);
+            }
+        }
+        else {
+            gpuSampleFrames = b->seqAnyCount;
+            if (b->seqAnyCount >= RATE_MIN_GPU_SAMPLES) {
+                b->gpuMs = (float)(b->seqAnyTotalNs / (double)b->seqAnyCount / 1e6);
+            }
+        }
+    }
+    else {
+        gpuSampleFrames = b->gpuFrames;
+        if (b->gpuFrames >= RATE_MIN_GPU_SAMPLES) {
+            b->gpuMs = (float)(b->gpuTotalNs / (double)b->gpuFrames / 1e6);
+            if (b->roomFrames >= RATE_MIN_GPU_SAMPLES) {
+                b->gpuMs += (float)(b->roomTotalNs / (double)b->roomFrames / 1e6);
+            }
         }
     }
     b->frameMs = b->cpuMs > b->gpuMs ? b->cpuMs : b->gpuMs;
@@ -169,7 +275,7 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz) {
     }
     b->lastMissed = b->missed;
     b->lastFrames = b->cpuFrames;
-    b->lastGpuFrames = b->gpuFrames;
+    b->lastGpuFrames = gpuSampleFrames;
     clearWindow(b, nowNs);
 
     if (b->settle > 0) {
@@ -229,10 +335,19 @@ void depthGovernorStart(DepthGovernor* g, int cap) {
     g->cutNs = 0;
     g->heldSinceNs = 0;
     g->throttled = 0;
-    g->failedTarget = 0;
     g->recoverNs = DEPTH_RECOVER_NS;
     g->raisedNs = 0;
-    g->cappedSaid = 0;
+}
+
+void depthGovernorResetSession(DepthGovernor* g) {
+    int cap = g->cap;
+    int target = g->target;
+    int throttled = g->throttled;
+    depthGovernorStart(g, cap);
+    if (throttled) {
+        g->throttled = 1;
+        g->target = target < g->cap ? target : g->cap;
+    }
 }
 
 int depthGovernorSetCap(DepthGovernor* g, int cap) {
@@ -247,11 +362,7 @@ int depthGovernorSetCap(DepthGovernor* g, int cap) {
 }
 
 int depthGovernorCeiling(const DepthGovernor* g) {
-    if (g->failedTarget <= 0) {
-        return g->cap;
-    }
-    int half = g->failedTarget / 2 < DEPTH_RATE_MIN ? DEPTH_RATE_MIN : g->failedTarget / 2;
-    return half < g->cap ? half : g->cap;
+    return g->cap;
 }
 
 int64_t depthRecoverBackoff(int64_t waitNs) {
@@ -268,7 +379,6 @@ static int depthCut(DepthGovernor* g, int64_t nowNs) {
     }
     g->target = g->target / 2 < DEPTH_RATE_MIN ? DEPTH_RATE_MIN : g->target / 2;
     g->cutNs = nowNs;
-    g->cappedSaid = 0;
     return DEPTH_MOVE_CUT;
 }
 
@@ -281,28 +391,22 @@ static int depthHeld(DepthGovernor* g, int64_t nowNs, int live) {
     if (g->heldSinceNs == 0) {
         g->heldSinceNs = nowNs - RATE_WINDOW_NS;
     }
-    // A step up that has gone this long without a cut held, and the wait it
-    // may have built up goes
-    if (g->raisedNs != 0 && nowNs - g->raisedNs >= DEPTH_RAISE_HELD_NS) {
-        g->raisedNs = 0;
-        if (g->recoverNs != DEPTH_RECOVER_NS) {
-            g->recoverNs = DEPTH_RECOVER_NS;
-            return DEPTH_MOVE_RAISE_HELD;
-        }
-    }
-    if (nowNs - g->heldSinceNs < g->recoverNs) {
-        return DEPTH_MOVE_NONE;
-    }
     int ceiling = depthGovernorCeiling(g);
-    if (g->target < ceiling) {
+    if (nowNs - g->heldSinceNs >= g->recoverNs && g->target < ceiling) {
         g->target = g->target * 2 > ceiling ? ceiling : g->target * 2;
         g->heldSinceNs = nowNs;
         g->raisedNs = nowNs;
         return DEPTH_MOVE_RAISED;
     }
-    if (g->target < g->cap && !g->cappedSaid) {
-        g->cappedSaid = 1;
-        return DEPTH_MOVE_CAPPED;
+    // Once back at the ceiling, a step up that holds long enough without a cut
+    // clears any accumulated backoff wait.
+    int64_t holdNeed = g->recoverNs > DEPTH_RAISE_HELD_NS ? g->recoverNs : DEPTH_RAISE_HELD_NS;
+    if (g->target >= ceiling && g->raisedNs != 0 && nowNs - g->raisedNs >= holdNeed) {
+        g->raisedNs = 0;
+        if (g->recoverNs != DEPTH_RECOVER_NS) {
+            g->recoverNs = DEPTH_RECOVER_NS;
+            return DEPTH_MOVE_RAISE_HELD;
+        }
     }
     return DEPTH_MOVE_NONE;
 }
@@ -316,16 +420,13 @@ int depthGovernorWindow(DepthGovernor* g, int64_t nowNs, int verdict, int live) 
             if (!live) {
                 return DEPTH_MOVE_DISPLAY;
             }
-            int was = g->target;
             int move = depthCut(g, nowNs);
-            if (move == DEPTH_MOVE_CUT) {
-                // Remembered for the session, so the climb back stops short of it
-                g->failedTarget = was;
-                // and a step up that led here makes the next one wait longer
-                if (g->raisedNs != 0) {
-                    g->recoverNs = depthRecoverBackoff(g->recoverNs);
-                    g->raisedNs = 0;
-                }
+            if (move == DEPTH_MOVE_CUT && g->raisedNs != 0) {
+                // Any budget cut while the last raise has not yet held for
+                // DEPTH_RAISE_HELD_NS (which clears raisedNs in depthHeld)
+                // doubles the wait before the next recovery attempt (max 240 s).
+                g->recoverNs = depthRecoverBackoff(g->recoverNs);
+                g->raisedNs = 0;
             }
             return move;
         }

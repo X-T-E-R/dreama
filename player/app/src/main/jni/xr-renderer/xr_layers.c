@@ -136,6 +136,9 @@ typedef struct {
     // NULL when sharpening and supersampling are both off or unsupported,
     // which leaves every chain untouched
     const void* settingsChain;
+    // S5: video-layer-only sampling override (debug.dreama.layer.sampling)
+    XrCompositionLayerSettingsFB videoSettings;
+    const void* videoSettingsChain;
     // The colour scale on whatever is part way through a fade, one per thing
     // that fades, ahead of the settings chain on the layers that carry it and
     // on its own on the rest
@@ -297,22 +300,97 @@ static void logWarpStats(XrCtx* ctx) {
                      ctx->modelGpuTotalNs / (double)ctx->modelGpuSamples / 1e6,
                      ctx->modelGpuSamples, ctx->modelGpuSamples + ctx->modelGpuDropped);
         }
+        char cubicLine[96];
+        cubicLine[0] = '\0';
+        if (ctx->gpuCubicOnSamples > 0 && ctx->gpuCubicOffSamples > 0) {
+            snprintf(cubicLine, sizeof(cubicLine), ", cubic on %.2f ms (%ld) / off %.2f ms (%ld)",
+                     ctx->gpuCubicOnTotalNs / (double)ctx->gpuCubicOnSamples / 1e6,
+                     ctx->gpuCubicOnSamples,
+                     ctx->gpuCubicOffTotalNs / (double)ctx->gpuCubicOffSamples / 1e6,
+                     ctx->gpuCubicOffSamples);
+        }
+        else if (ctx->gpuCubicOnSamples > 0) {
+            snprintf(cubicLine, sizeof(cubicLine), ", cubic on %.2f ms (%ld)",
+                     ctx->gpuCubicOnTotalNs / (double)ctx->gpuCubicOnSamples / 1e6,
+                     ctx->gpuCubicOnSamples);
+        }
+        else if (ctx->gpuCubicOffSamples > 0) {
+            snprintf(cubicLine, sizeof(cubicLine), ", cubic off %.2f ms (%ld)",
+                     ctx->gpuCubicOffTotalNs / (double)ctx->gpuCubicOffSamples / 1e6,
+                     ctx->gpuCubicOffSamples);
+        }
+        char contourLine[192];
+        contourLine[0] = '\0';
+        {
+            size_t pos = 0;
+            size_t cap = sizeof(contourLine);
+            int n = 0;
+            if (ctx->gpuJbuBoxSamples[1] > 0 && ctx->gpuJbuBoxSamples[0] > 0) {
+                n = snprintf(contourLine + pos, cap - pos,
+                             ", jbubox 1 %.2f ms (%ld) / 0 %.2f ms (%ld)",
+                             ctx->gpuJbuBoxNs[1] / (double)ctx->gpuJbuBoxSamples[1] / 1e6,
+                             ctx->gpuJbuBoxSamples[1],
+                             ctx->gpuJbuBoxNs[0] / (double)ctx->gpuJbuBoxSamples[0] / 1e6,
+                             ctx->gpuJbuBoxSamples[0]);
+            }
+            else {
+                int jbVal = ctx->gpuJbuBoxSamples[1] > 0 ? 1
+                          : (ctx->gpuJbuBoxSamples[0] > 0 ? 0 : ctx->depthJbuBox);
+                n = snprintf(contourLine + pos, cap - pos, ", jbubox=%d", jbVal);
+            }
+            if (n > 0) {
+                pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1);
+            }
+            int dcModes = (ctx->gpuDepthCubicSamples[0] > 0 ? 1 : 0)
+                        + (ctx->gpuDepthCubicSamples[1] > 0 ? 1 : 0)
+                        + (ctx->gpuDepthCubicSamples[2] > 0 ? 1 : 0);
+            if (dcModes > 1 && pos + 1 < cap) {
+                n = snprintf(contourLine + pos, cap - pos, ", depthcubic");
+                if (n > 0) {
+                    pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1);
+                }
+                int first = 1;
+                for (int m = 0; m <= 2 && pos + 1 < cap; m++) {
+                    if (ctx->gpuDepthCubicSamples[m] > 0) {
+                        n = snprintf(contourLine + pos, cap - pos,
+                                     "%s %d %.2f ms (%ld)",
+                                     first ? "" : " /", m,
+                                     ctx->gpuDepthCubicNs[m] / (double)ctx->gpuDepthCubicSamples[m] / 1e6,
+                                     ctx->gpuDepthCubicSamples[m]);
+                        if (n > 0) {
+                            pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1);
+                        }
+                        first = 0;
+                    }
+                }
+            }
+            else if (pos + 1 < cap) {
+                int dcVal = depthWarpDepthCubicEffective(ctx->depthCubicOverride, ctx->videoWidth);
+                for (int m = 0; m <= 2; m++) {
+                    if (ctx->gpuDepthCubicSamples[m] > 0) {
+                        dcVal = m;
+                        break;
+                    }
+                }
+                snprintf(contourLine + pos, cap - pos, " depthcubic=%d", dcVal);
+            }
+        }
         // Submit is the wall clock around the draw calls, which is only
         // how long the driver took to queue them. GPU is the real cost.
         if (ctx->gpuSamples > 0) {
-            LOGI("XR warp: %ld frames, GPU avg %.2f ms, GPU max %.2f ms, submit avg %.2f ms, dropped %ld%s",
+            LOGI("XR warp: %ld frames, GPU avg %.2f ms, GPU max %.2f ms, submit avg %.2f ms, dropped %ld%s%s%s",
                  ctx->statFrames, ctx->gpuTotalNs / (double)ctx->gpuSamples / 1e6,
                  ctx->gpuMaxNs / 1e6,
                  ctx->statTotalNs / (double)ctx->statFrames / 1e6,
-                 ctx->gpuDropped, roomLine);
+                 ctx->gpuDropped, cubicLine, contourLine, roomLine);
         }
         else {
             // The raw value says which way the driver failed: zeros and
             // wrapped negatives are different diseases
-            LOGI("XR warp: %ld frames, submit avg %.2f ms, max %.2f ms (no GPU timer, dropped %ld, last raw %llu)%s",
+            LOGI("XR warp: %ld frames, submit avg %.2f ms, max %.2f ms (no GPU timer, dropped %ld, last raw %llu)%s%s",
                  ctx->statFrames, ctx->statTotalNs / (double)ctx->statFrames / 1e6,
                  ctx->statMaxNs / 1e6, ctx->gpuDropped,
-                 (unsigned long long)ctx->gpuLastDroppedNs, roomLine);
+                 (unsigned long long)ctx->gpuLastDroppedNs, contourLine, roomLine);
         }
         ctx->statFrames = 0;
         ctx->statTotalNs = 0;
@@ -320,6 +398,18 @@ static void logWarpStats(XrCtx* ctx) {
         ctx->gpuTotalNs = 0;
         ctx->gpuMaxNs = 0;
         ctx->gpuSamples = 0;
+        ctx->gpuCubicOnTotalNs = 0;
+        ctx->gpuCubicOnSamples = 0;
+        ctx->gpuCubicOffTotalNs = 0;
+        ctx->gpuCubicOffSamples = 0;
+        for (int i = 0; i < 2; i++) {
+            ctx->gpuJbuBoxNs[i] = 0;
+            ctx->gpuJbuBoxSamples[i] = 0;
+        }
+        for (int i = 0; i < 3; i++) {
+            ctx->gpuDepthCubicNs[i] = 0;
+            ctx->gpuDepthCubicSamples[i] = 0;
+        }
         ctx->gpuDropped = 0;
         ctx->roomGpuTotalNs = 0;
         ctx->roomGpuSamples = 0;
@@ -339,13 +429,15 @@ static void logWarpStats(XrCtx* ctx) {
 static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
     // Said whenever either moves, so a session log shows which half of an
     // A/B each stretch was, and once at the start
-    int logged = ctx->sharpenMode * 3 + ctx->supersampleMode + 1;
+    int logged = ((ctx->sharpenMode * 3 + ctx->supersampleMode) * 4 + ctx->layerSamplingMode) + 1;
     if (logged != ctx->layerFlagsLogged) {
         ctx->layerFlagsLogged = logged;
-        LOGEV("layer flags: sharpen %d supersample %d%s", ctx->sharpenMode,
-              ctx->supersampleMode, ctx->layerSettingsSupported ? "" : " (not offered, ignored)");
+        LOGEV("layer flags: sharpen %d supersample %d sampling %s%s", ctx->sharpenMode,
+              ctx->supersampleMode, depthLayerSamplingName(ctx->layerSamplingMode),
+              ctx->layerSettingsSupported ? "" : " (not offered, ignored)");
     }
     layers->settingsChain = NULL;
+    layers->videoSettingsChain = NULL;
     if (!ctx->layerSettingsSupported) {
         return;
     }
@@ -367,6 +459,31 @@ static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
         layers->settings.type = XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB;
         layers->settings.layerFlags = flags;
         layers->settingsChain = &layers->settings;
+    }
+
+    // S5: debug.dreama.layer.sampling applies to the video layer only.
+    if (ctx->layerSamplingMode == LAYER_SAMPLING_AUTO) {
+        layers->videoSettingsChain = layers->settingsChain;
+    }
+    else if (ctx->layerSamplingMode == LAYER_SAMPLING_NONE) {
+        layers->videoSettingsChain = NULL;
+    }
+    else {
+        XrCompositionLayerSettingsFlagsFB vFlags = 0;
+        if (ctx->layerSamplingMode == LAYER_SAMPLING_SUPER) {
+            vFlags = XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB;
+        }
+        else if (ctx->layerSamplingMode == LAYER_SAMPLING_SHARP) {
+            vFlags = ctx->sharpenMode == 1
+                    ? XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB
+                    : XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+        }
+        if (vFlags != 0) {
+            memset(&layers->videoSettings, 0, sizeof(layers->videoSettings));
+            layers->videoSettings.type = XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB;
+            layers->videoSettings.layerFlags = vFlags;
+            layers->videoSettingsChain = &layers->videoSettings;
+        }
     }
 }
 
@@ -598,7 +715,7 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
             XrCompositionLayerCylinderKHR* cyl = &layers->cylinder[eye];
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
-            cyl->next = layers->settingsChain;
+            cyl->next = layers->videoSettingsChain;
             // Radius runs from 4x distance (slightly curved) down to the
             // distance itself (wrapped around the viewer) as curvature rises
             float radius = ctx->screenRadius;
@@ -626,7 +743,7 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         }
         else {
             XrCompositionLayerQuad* quad = &layers->video[eye];
-            quadLayer(quad, layers->settingsChain, 0, ctx->swapchain, ctx->videoWidth,
+            quadLayer(quad, layers->videoSettingsChain, 0, ctx->swapchain, ctx->videoWidth,
                       ctx->videoHeight, view->space, view->screenPose, view->screenWidth,
                       view->screenHeight);
             quad->eyeVisibility = visibility;
@@ -647,7 +764,8 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     }
     DanmakuState* dm = &ctx->danmaku;
     int eyeCount = dm->drawnEyes;
-    if (eyeCount <= 0 || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
+    int hasAnyLayer = (dm->drawnSurroundProj || eyeCount > 0) ? 1 : 0;
+    if (!hasAnyLayer || dm->drawnTexW <= 0 || dm->drawnTexH <= 0 || !dm->lastSurfaceValid) {
         return;
     }
     if (eyeCount > 2) eyeCount = 2;
@@ -696,8 +814,14 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         }
     }
 
-    // 2. Part B !cylinderSupported surround fallback: 1 stereo projection layer of N flat <= 6 deg segments
-    if (dm->drawnSurroundProj && dm->surroundProjSwapchain != XR_NULL_HANDLE) {
+    // 2. Conical projection layer (conical SURROUND band & hinged curved ABOVE/BELOW strips):
+    //    1 stereo projection layer of watertight flat trapezoid segments with per-eye narrowed FOV
+    //    and native-density dynamic imageRects.
+    if (dm->drawnSurroundProj
+            && dm->surroundProjSwapchain[0] != XR_NULL_HANDLE
+            && dm->surroundProjSwapchain[1] != XR_NULL_HANDLE
+            && dm->surroundProjDrawW[0] > 0 && dm->surroundProjDrawH[0] > 0
+            && dm->surroundProjDrawW[1] > 0 && dm->surroundProjDrawH[1] > 0) {
         XrCompositionLayerProjection* proj = &layers->danmakuSurroundProj;
         memset(proj, 0, sizeof(*proj));
         proj->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
@@ -712,19 +836,23 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             pv->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
             pv->pose = dm->surroundProjViews[eye].pose;
             pv->fov = dm->surroundProjViews[eye].fov;
-            pv->subImage.swapchain = dm->surroundProjSwapchain;
-            pv->subImage.imageRect.offset.x = eye * dm->surroundProjEyeW;
+            pv->subImage.swapchain = dm->surroundProjSwapchain[eye];
+            pv->subImage.imageRect.offset.x = 0;
             pv->subImage.imageRect.offset.y = 0;
-            pv->subImage.imageRect.extent.width = dm->surroundProjEyeW;
-            pv->subImage.imageRect.extent.height = dm->surroundProjEyeH;
+            pv->subImage.imageRect.extent.width = dm->surroundProjDrawW[eye];
+            pv->subImage.imageRect.extent.height = dm->surroundProjDrawH[eye];
             pv->subImage.imageArrayIndex = 0;
         }
         pushLayer(ctx, layers, proj);
         return;
     }
 
-    // 2. Danmaku eye layer(s) physically positioned at d_mid with dynamic texW x texH sub-rect
+    // 3. Direct cylinder / quad eye layer(s) physically positioned at d_mid.
+    //    Never enter this branch when the surface uses conical projection (even if off-FOV culled).
     const OverlaySurfaceGeom* surf = &dm->lastSurface;
+    if (surf->useConicalProjection || eyeCount <= 0) {
+        return;
+    }
     for (int eye = 0; eye < eyeCount; eye++) {
         if (dm->eyeSwapchain[eye] == XR_NULL_HANDLE) {
             continue;
@@ -824,6 +952,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             || ctx->subtitleSwapchain == XR_NULL_HANDLE
             || ctx->subtitleCueId == 0u
             || ctx->subtitleArtReady != (int)ctx->subtitleCueId) {
+        ctx->lastSubtitleSurfaceValid = 0;
         return;
     }
 
@@ -870,9 +999,13 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             scfg.contentHeightFrac = ctx->subtitleContentFrac;
             scfg.reserveHeightFrac = ctx->subtitleReserveFrac;
             scfg.inPicturePosDeg = ctx->subtitlePosDeg;
-            scfg.aboveDanmakuActive = (ctx->danmaku.drawnEyes > 0
-                    && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
-            scfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
+            scfg.aboveDanmakuActive = (ctx->lastDanmakuAvoidance.active
+                    && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) ? 1 : 0;
+            scfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
+            scfg.belowDanmakuOccActive = ctx->lastDanmakuAvoidance.belowSubOccActive;
+            scfg.belowDanmakuOccTopRelDeg = ctx->lastDanmakuAvoidance.belowSubOccTopRelDeg;
+            scfg.belowDanmakuOccBotRelDeg = ctx->lastDanmakuAvoidance.belowSubOccBotRelDeg;
+            scfg.prevBelowDanmakuAvoid = ctx->subtitleBelowDanmakuAvoiding;
             overlayResolveSubtitleBelowPlacement(&scfg, &subLay);
         }
         if (subLay.fallbackInside) {
@@ -895,6 +1028,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                                 ctx->screenRadius, view->screenCurved,
                                                 ctx->cylinderSupported, view->roomOn,
                                                 screenDist, &subLay, &surf)) {
+            ctx->lastSubtitleSurfaceValid = 0;
             return;
         }
     }
@@ -906,6 +1040,22 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         float occTopElev = -90.0f, occBotElev = -90.0f;
         computePinnedPaletteOccluder(ctx, view, head, curFov,
                                      &occActive, &occTopElev, &occBotElev, &occHoriz);
+        if (ctx->lastDanmakuAvoidance.inPicOccActive) {
+            if (!occActive || !occHoriz) {
+                occActive = 1;
+                occHoriz = 1;
+                occTopElev = ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg;
+                occBotElev = ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg;
+            }
+            else {
+                if (ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg > occTopElev) {
+                    occTopElev = ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg;
+                }
+                if (ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg < occBotElev) {
+                    occBotElev = ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg;
+                }
+            }
+        }
         if (isFallbackInside) {
             overlayComputeSubtitleFallbackInsideRect(ctx->subtitleContentFrac,
                                                      &subRectOffsetY, &subRectExtentH);
@@ -947,12 +1097,16 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                    ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
                                    view->roomOn, ctx->subtitleCurveMode, ctx->subtitleCustomCurvePct,
                                    screenDist, vTopFrac, vBotFrac, popOutM, &surf)) {
+            ctx->lastSubtitleSurfaceValid = 0;
             return;
         }
         // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m)
         float subScale = screenSubtitlePhysicalScale(curFov, screenDist);
         overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
     }
+
+    ctx->lastSubtitleSurface = surf;
+    ctx->lastSubtitleSurfaceValid = 1;
 
     if (surf.useCylinder) {
         XrCompositionLayerCylinderKHR* cyl = &layers->subtitleCyl;
@@ -1760,10 +1914,10 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // tests it: a press aimed through it lands on whatever is behind. It shows
 // while the notice it was drawn for is the one up, and fades out after.
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
-    int dmActive = ctx->localMedia && ctx->danmaku.drawnEyes > 0;
-    int dmEffPos = ctx->danmaku.lastLayout.effectivePos;
-    float dmTopElev = ctx->danmaku.lastLayout.topElevDeg;
-    float dmBotElev = ctx->danmaku.lastLayout.botElevDeg;
+    int dmActive = ctx->localMedia && ctx->lastDanmakuAvoidance.active;
+    int dmEffPos = ctx->lastDanmakuAvoidance.effectivePos;
+    float dmTopElev = ctx->lastDanmakuAvoidance.topElevDeg;
+    float dmBotElev = ctx->lastDanmakuAvoidance.botElevDeg;
     int subActive = ctx->localMedia && ctx->lastSubtitleLayoutValid
             && ctx->subtitlePosMode == SUBTITLE_POS_BELOW
             && (ctx->subtitleTrackActive || ctx->subtitleVisible);
@@ -1991,6 +2145,222 @@ static void addSplashLayers(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     pushLayer(ctx, layers, &layers->splashSheet);
 }
 
+// Lightweight IPD lookup in viewSpace so safe disparity clamping knows the
+// headset's real interocular distance even when no projection layer is active.
+static void refreshEyeSeparationIfNeeded(XrCtx* ctx, int64_t now) {
+    if (!ctx->shouldRender || ctx->predictedDisplayTime <= 0 || ctx->viewSpace == XR_NULL_HANDLE) {
+        return;
+    }
+    if (ctx->eyeSeparationValid && (now - ctx->lastIpdLocateNs) < 5000000000LL) {
+        return;
+    }
+    ctx->lastIpdLocateNs = now;
+    XrViewLocateInfo info = { XR_TYPE_VIEW_LOCATE_INFO };
+    info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    info.displayTime = ctx->predictedDisplayTime;
+    info.space = ctx->viewSpace;
+    XrViewState state = { XR_TYPE_VIEW_STATE };
+    XrView views[ROOM_EYES];
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        memset(&views[eye], 0, sizeof(views[eye]));
+        views[eye].type = XR_TYPE_VIEW;
+    }
+    uint32_t count = 0;
+    if (XR_SUCCEEDED(xrLocateViews(ctx->session, &info, &state, ROOM_EYES, &count, views))
+            && count >= ROOM_EYES
+            && (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0) {
+        updateEyeSeparationFromViews(ctx, views);
+    }
+}
+
+static int64_t layerPixelArea(const XrCompositionLayerBaseHeader* base) {
+    if (base == NULL) {
+        return 0;
+    }
+    if (base->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+        const XrCompositionLayerQuad* q = (const XrCompositionLayerQuad*)base;
+        return (int64_t)q->subImage.imageRect.extent.width
+                * (int64_t)q->subImage.imageRect.extent.height;
+    }
+    if (base->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+        const XrCompositionLayerCylinderKHR* c = (const XrCompositionLayerCylinderKHR*)base;
+        return (int64_t)c->subImage.imageRect.extent.width
+                * (int64_t)c->subImage.imageRect.extent.height;
+    }
+    if (base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+        const XrCompositionLayerProjection* p = (const XrCompositionLayerProjection*)base;
+        int64_t sum = 0;
+        for (uint32_t i = 0; i < p->viewCount; i++) {
+            sum += (int64_t)p->views[i].subImage.imageRect.extent.width
+                    * (int64_t)p->views[i].subImage.imageRect.extent.height;
+        }
+        return sum;
+    }
+    return 0;
+}
+
+static void computeSubmittedLayerAreas(const FrameLayers* layers,
+                                       int64_t* outVideoPx, int64_t* outDanmakuPx,
+                                       int64_t* outPanelPx) {
+    int64_t vid = 0, dm = 0, pnl = 0;
+    for (uint32_t i = 0; i < layers->count; i++) {
+        const XrCompositionLayerBaseHeader* h = layers->order[i];
+        int64_t area = layerPixelArea(h);
+        if (h == (const XrCompositionLayerBaseHeader*)&layers->video[0]
+                || h == (const XrCompositionLayerBaseHeader*)&layers->video[1]
+                || h == (const XrCompositionLayerBaseHeader*)&layers->cylinder[0]
+                || h == (const XrCompositionLayerBaseHeader*)&layers->cylinder[1]) {
+            vid += area;
+        }
+        else if (layers->slotKind[i] == OVERLAY_SLOT_DANMAKU
+                || layers->slotKind[i] == OVERLAY_SLOT_DANMAKU_SHADOW) {
+            dm += area;
+        }
+        else {
+            pnl += area;
+        }
+    }
+    *outVideoPx = vid;
+    *outDanmakuPx = dm;
+    *outPanelPx = pnl;
+}
+
+static inline void stageStatAdd(FrameStageStatNs* s, int64_t ns) {
+    if (ns < 0) {
+        ns = 0;
+    }
+    s->sumNs += ns;
+    if (ns > s->maxNs) {
+        s->maxNs = ns;
+    }
+}
+
+static void recordFrameStageProf(XrCtx* ctx, int64_t now,
+                                 int64_t latchNs, int64_t warpNs,
+                                 int64_t dmNs, int64_t restNs, int64_t endNs,
+                                 const FrameLayers* layers,
+                                 int didWarp, int didNewVideoFrame) {
+    FrameStageProf* p = &ctx->frameProf;
+    if (p->windowStartNs == 0) {
+        p->windowStartNs = now;
+    }
+    p->frames++;
+    stageStatAdd(&p->wait, p->curWaitNs);
+    stageStatAdd(&p->waitToBegin, p->curWaitToBeginNs);
+    stageStatAdd(&p->latch, latchNs);
+    stageStatAdd(&p->warp, warpNs);
+    stageStatAdd(&p->danmaku, dmNs);
+    stageStatAdd(&p->rest, restNs);
+    stageStatAdd(&p->endFrame, endNs);
+
+    long lc = (long)layers->count;
+    p->layerCountSum += lc;
+    if (lc > p->layerCountMax) {
+        p->layerCountMax = lc;
+    }
+    int64_t vidPx = 0, dmPx = 0, pnlPx = 0;
+    computeSubmittedLayerAreas(layers, &vidPx, &dmPx, &pnlPx);
+    p->videoAreaSumPx += vidPx;
+    p->danmakuAreaSumPx += dmPx;
+    p->panelAreaSumPx += pnlPx;
+
+    if (ctx->shouldRender && ctx->everRendered) {
+        if (didWarp) {
+            p->warpRendered++;
+        }
+        else {
+            p->warpReused++;
+        }
+        if (didNewVideoFrame) {
+            if (p->haveVideoFrame && p->curVideoHoldRefreshes > 0) {
+                int bin = p->curVideoHoldRefreshes - 1;
+                if (bin >= FRAME_CADENCE_BINS) {
+                    bin = FRAME_CADENCE_BINS - 1;
+                }
+                p->cadenceHist[bin]++;
+            }
+            p->curVideoHoldRefreshes = 1;
+            p->haveVideoFrame = 1;
+        }
+        else if (p->haveVideoFrame) {
+            p->curVideoHoldRefreshes++;
+        }
+    }
+
+#ifdef XR_DEBUG_KNOBS
+    if (now - p->windowStartNs >= FRAME_PROF_LOG_NS && p->frames > 0) {
+        double nf = (double)p->frames;
+        double gWarpRf = p->gpuWarpNs / nf / 1e6;
+        double gDepthRf = p->gpuDepthNs / nf / 1e6;
+        double gDmRf = p->gpuDanmakuNs / nf / 1e6;
+        double gOtherRf = p->gpuOtherNs / nf / 1e6;
+        double gSumRf = gWarpRf + gDepthRf + gDmRf + gOtherRf;
+        double gWarpRun = p->gpuWarpFrames > 0 ? (p->gpuWarpNs / (double)p->gpuWarpFrames / 1e6) : 0.0;
+        double gDepthRun = p->gpuDepthFrames > 0 ? (p->gpuDepthNs / (double)p->gpuDepthFrames / 1e6) : 0.0;
+        double gDmRun = p->gpuDanmakuFrames > 0 ? (p->gpuDanmakuNs / (double)p->gpuDanmakuFrames / 1e6) : 0.0;
+        double gOtherRun = p->gpuOtherFrames > 0 ? (p->gpuOtherNs / (double)p->gpuOtherFrames / 1e6) : 0.0;
+
+        LOGEV("frame stages: frames=%ld wait=%.2f/%.2f w2b=%.2f/%.2f latch=%.2f/%.2f "
+              "warp=%.2f/%.2f dm=%.2f/%.2f rest=%.2f/%.2f end=%.2f/%.2f ms "
+              "gpu(warp=%.2f/%.2f depth=%.2f/%.2f dm=%.2f/%.2f other=%.2f/%.2f sum=%.2f) ms "
+              "layers=%.1f/%ld area_mp(vid=%.2f dm=%.2f rest=%.2f) "
+              "warp=%ld/%ld dm_reuse=%ld cadence=1:%ld,2:%ld,3:%ld,4:%ld,5+:%ld",
+              p->frames,
+              p->wait.sumNs / nf / 1e6, p->wait.maxNs / 1e6,
+              p->waitToBegin.sumNs / nf / 1e6, p->waitToBegin.maxNs / 1e6,
+              p->latch.sumNs / nf / 1e6, p->latch.maxNs / 1e6,
+              p->warp.sumNs / nf / 1e6, p->warp.maxNs / 1e6,
+              p->danmaku.sumNs / nf / 1e6, p->danmaku.maxNs / 1e6,
+              p->rest.sumNs / nf / 1e6, p->rest.maxNs / 1e6,
+              p->endFrame.sumNs / nf / 1e6, p->endFrame.maxNs / 1e6,
+              gWarpRf, gWarpRun, gDepthRf, gDepthRun,
+              gDmRf, gDmRun, gOtherRf, gOtherRun, gSumRf,
+              p->layerCountSum / nf, p->layerCountMax,
+              p->videoAreaSumPx / nf / 1e6,
+              p->danmakuAreaSumPx / nf / 1e6,
+              p->panelAreaSumPx / nf / 1e6,
+              p->warpRendered, p->warpReused, p->dmReused,
+              p->cadenceHist[0], p->cadenceHist[1], p->cadenceHist[2],
+              p->cadenceHist[3], p->cadenceHist[4]);
+
+        int hold = p->curVideoHoldRefreshes;
+        int have = p->haveVideoFrame;
+        uint64_t savedOtherSeqs[GPU_TIMER_RING_SLOTS];
+        memcpy(savedOtherSeqs, p->otherProfSeqs, sizeof(savedOtherSeqs));
+        int savedOtherPos = p->otherProfSeqPos;
+        memset(p, 0, sizeof(*p));
+        p->windowStartNs = now;
+        p->curVideoHoldRefreshes = hold;
+        p->haveVideoFrame = have;
+        memcpy(p->otherProfSeqs, savedOtherSeqs, sizeof(savedOtherSeqs));
+        p->otherProfSeqPos = savedOtherPos;
+    }
+#else
+    if (now - p->windowStartNs >= FRAME_PROF_LOG_NS) {
+        int hold = p->curVideoHoldRefreshes;
+        int have = p->haveVideoFrame;
+        uint64_t savedOtherSeqs[GPU_TIMER_RING_SLOTS];
+        memcpy(savedOtherSeqs, p->otherProfSeqs, sizeof(savedOtherSeqs));
+        int savedOtherPos = p->otherProfSeqPos;
+        memset(p, 0, sizeof(*p));
+        p->windowStartNs = now;
+        p->curVideoHoldRefreshes = hold;
+        p->haveVideoFrame = have;
+        memcpy(p->otherProfSeqs, savedOtherSeqs, sizeof(savedOtherSeqs));
+        p->otherProfSeqPos = savedOtherPos;
+    }
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeRecordVideoLatchNs(JNIEnv* env, jobject thiz,
+                                                                     jlong handle, jlong latchNs) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL && latchNs > 0) {
+        ctx->frameProf.curLatchJavaNs += (int64_t)latchNs;
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject thiz, jlong handle,
                                                            jboolean newFrame, jfloatArray texMatrixArr,
@@ -2002,6 +2372,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (ctx == NULL) {
         return;
     }
+    int64_t endFrameEnterNs = nowNs();
 
     // Drain cross-thread local playback / palette commands on the render thread
     // even when nativeUpdateInput returned early (e.g. during splash).
@@ -2019,7 +2390,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (ctx->separationOverride >= 0.0f) {
         separation = ctx->separationOverride;
     }
-    // What is really in force, for the panel's thumb to read back
+    // What is really in force, for the panel's thumb to read back (user request,
+    // unchanged by safe disparity clamping so slider/readout reflects user setting).
     ctx->separationCurrent = separation;
     if (ctx->distanceOverride > 0.0f) {
         distance = ctx->distanceOverride;
@@ -2060,108 +2432,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ensureVideoSwapchainStereo(ctx);
     }
 
-    // Reconcile per-frame depth alignment state for eligible local/DLNA/plugin VOD
-    // sessions (never PC streaming, AirPlay, or live streams).
-    int stereoModelActive = ctx->localMedia
-            && ctx->stereoMode == DEPTH_MODE_MODEL
-            && ctx->stereoLive
-            && ctx->stereoSourceFormat == STEREO_SRC_AUTO
-            && ctx->depthModelGlReady
-            && !depthGaveUpNow;
-    int64_t alignNowNs = nowNs();
-    syncDepthAlignState(ctx, stereoModelActive, alignNowNs);
-    int alignUseRing = depthAlignUseRing(&ctx->alignRing) && ctx->alignRingGlReady;
-
-    // A switch of the 3D redraws the frame already latched, since the decoder
-    // sends nothing while the picture stands still
-    int redraw = ctx->warpRedraw && ctx->everRendered;
-    if (alignUseRing && ctx->shouldRender) {
-        DepthAlignDecision dec;
-        depthAlignSelectPresent(&ctx->alignRing, alignNowNs, &dec);
-        int doPresent = dec.presentNow;
-        if (!doPresent && redraw && ctx->alignRing.presentedSlot >= 0) {
-            doPresent = 1;
-            dec.colorSlot = ctx->alignRing.presentedSlot;
-            if (ctx->alignRing.slots[dec.colorSlot].depthState == DEPTH_ALIGN_DEPTH_READY) {
-                dec.depthSlotA = dec.colorSlot;
-            }
-            else {
-                dec.depthSlotA = ctx->alignRing.lastReadyDepthSlot;
-            }
-            dec.depthSlotB = -1;
-            dec.depthMix = 0.0f;
-        }
-        if (doPresent && dec.colorSlot >= 0) {
-            int64_t startNs = nowNs();
-            renderVideoFrameAligned(ctx, &dec, separation);
-            int64_t elapsed = nowNs() - startNs;
-            ctx->statFrames++;
-            ctx->statTotalNs += elapsed;
-            if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
-            logWarpStats(ctx);
-        }
-        else if (redraw && ctx->alignRing.presentedSlot < 0) {
-            // Toggled 3D on while paused before any aligned ring frame arrived:
-            // draw immediately from the latched OES texture so screen updates.
-            int64_t startNs = nowNs();
-            float texMatrix[16];
-            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
-            renderVideoFrame(ctx, texMatrix, separation);
-            int64_t elapsed = nowNs() - startNs;
-            ctx->statFrames++;
-            ctx->statTotalNs += elapsed;
-            if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
-            logWarpStats(ctx);
-        }
-        else if (ctx->everRendered && glowStale(ctx) && ctx->alignRing.presentedSlot >= 0) {
-            runFrameColorSample2D(ctx, ctx->alignColorTex[ctx->alignRing.presentedSlot]);
-            runGlowRender(ctx);
-            LOGI("glow redrawn on a still picture at %.2f", ctx->glowDrawnLevel);
-        }
-        if (newFrame) {
-            float texMatrix[16];
-            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
-            int glowOn;
-            float glowLevel;
-            ambiEffective(ctx, &glowOn, &glowLevel);
-            int sampled = glowOn || roomEffective(ctx) > 0;
-            if (sampled && ctx->ambiBarDetect) {
-                finishAmbiBarDetect(ctx);
-                if (++ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
-                    ctx->ambiBarCounter = 0;
-                    runAmbiBarDetect(ctx, texMatrix);
-                }
-            }
-            stepDepthBarDetect(ctx, texMatrix, stereoModelActive && ctx->depthCropEnabled);
-        }
-    }
-    else if ((newFrame || redraw) && ctx->shouldRender) {
-        int64_t startNs = nowNs();
-
-        float texMatrix[16];
-        (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
-        renderVideoFrame(ctx, texMatrix, separation);
-
-        int64_t elapsed = nowNs() - startNs;
-        ctx->statFrames++;
-        ctx->statTotalNs += elapsed;
-        if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
-        logWarpStats(ctx);
-    }
-    else if (ctx->shouldRender && ctx->everRendered && glowStale(ctx)) {
-        // The glow's level or switch moved with nothing new from the decoder
-        float texMatrix[16];
-        (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
-        redrawGlow(ctx, texMatrix);
-        LOGI("glow redrawn on a still picture at %.2f", ctx->glowDrawnLevel);
-    }
-    // The controller models on every frame, a new picture or not, since a
-    // controller moves on its own. After the warp, so the picture never
-    // waits on them.
-    if (ctx->shouldRender && ctx->everRendered) {
-        renderControllerModels(ctx);
-    }
-
+    // Resolve actual screen placement BEFORE warping so S4 safe disparity clamping
+    // uses this frame's exact screen width W and viewer distance D.
     FrameView view;
     view.aspect = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                               ctx->stereoSourceFormat);
@@ -2197,33 +2469,242 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // The same test the picture's own layer makes below, so the furniture that
     // is pinned to the picture sits on whichever surface actually goes up
     view.screenCurved = view.curve > SCREEN_CURVE_EPS && ctx->cylinderSupported;
+
+    // S4 / S3: Compute effective separation bounded by uncrossed divergence <= 0.85*IPD
+    // and visual angular disparity <= 1.0 deg for depth-warp 3D ONLY (never native
+    // SBS/OU passthrough-stereo sources). Smoothing (~300 ms) applies only to clamp
+    // limit transitions, never unclamped slider drags.
+    int64_t alignNowNs = nowNs();
+    int nativeStereoSrc = (ctx->stereoSourceFormat == STEREO_SRC_SBS
+            || ctx->stereoSourceFormat == STEREO_SRC_OU);
+    int depthWarp3D = view.stereo && !nativeStereoSrc
+            && ctx->stereoMode != DEPTH_MODE_OFF
+            && ctx->stereoMode != DEPTH_MODE_EYETEST;
+    int sepClampOn = depthWarp3D && ctx->warpSepClampEnabled;
+    if (sepClampOn) {
+        refreshEyeSeparationIfNeeded(ctx, alignNowNs);
+    }
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    Vec3 viewerPos = (view.headLocked && !view.roomOn) ? origin : headNow;
+    float viewerDistForClamp = screenDistanceFrom(view.screenPose, viewerPos);
+    if (!(viewerDistForClamp > 0.1f)) {
+        viewerDistForClamp = distance > 0.1f ? distance : 3.0f;
+    }
+    float effScreenWidthM = view.screenCurved
+            ? view.screenWidth * cylinderFit(view.screenWidth, ctx->screenRadius)
+            : view.screenWidth;
+    float convForClamp = ctx->convergenceOverride >= 0.0f
+            ? ctx->convergenceOverride : ctx->activeConvergence;
+    float sepDt = 0.0f;
+    if (ctx->lastSepClampNs != 0 && alignNowNs > ctx->lastSepClampNs) {
+        sepDt = (float)(alignNowNs - ctx->lastSepClampNs) / 1e9f;
+    }
+    ctx->lastSepClampNs = alignNowNs;
+    int sepClamped = 0;
+    int sepReason = DEPTH_SEP_CLAMP_NONE;
+    float sepTarget = separation;
+    float pFarM = 0.0f, pNearM = 0.0f;
+    float sepEff = depthSepClampStep(
+            &ctx->sepClamp, separation, convForClamp, effScreenWidthM, viewerDistForClamp,
+            ctx->eyeSeparationM, sepDt, sepClampOn,
+            &sepClamped, &sepReason, &sepTarget, &pFarM, &pNearM);
+    storeAtomicFloat(&ctx->separationEffBits, sepEff, memory_order_relaxed);
+    // S3(b): Only force a warp redraw when the disparity delta exceeds 0.25 px at
+    // swapchain eye width, and never drive redraws from clamp smoothing while paused
+    // once the smoothed value has already reached target.
+    int playbackPaused = ctx->alignRing.paused
+            || (atomic_load_explicit(&ctx->depthPlaybackPaused, memory_order_relaxed) != 0);
+    int sepReachedTarget = fabsf(sepEff - sepTarget) <= 1e-5f;
+    if (ctx->everRendered && sepClampOn
+            && depthSepChangeVisible(ctx->lastWarpedSepEff, sepEff, ctx->videoWidth)
+            && !(playbackPaused && sepReachedTarget
+                 && !depthSepChangeVisible(ctx->lastWarpedSepEff, sepTarget, ctx->videoWidth))) {
+        ctx->warpRedraw = 1;
+    }
+    // S3(d): Log at most once per clamp on/off transition (plus limiting term),
+    // never per target change and never for native SBS/OU sources.
+    if (sepClampOn) {
+        if (sepClamped && !ctx->sepClampLoggedActive) {
+            ctx->sepClampLoggedActive = 1;
+            LOGEV("warp sep clamp active (%s): req=%.4f eff=%.4f (W=%.2fm D=%.2fm c=%.2f ipd=%.1fmm "
+                  "pFar=%.1fmm pNear=%.1fmm)",
+                  depthSepClampReasonName(sepReason),
+                  separation, sepTarget, effScreenWidthM, viewerDistForClamp, convForClamp,
+                  ctx->eyeSeparationM * 1000.0f, pFarM * 1000.0f, pNearM * 1000.0f);
+        }
+        else if (!sepClamped && ctx->sepClampLoggedActive) {
+            ctx->sepClampLoggedActive = 0;
+            LOGEV("warp sep clamp released: req=%.4f (W=%.2fm D=%.2fm c=%.2f)",
+                  separation, effScreenWidthM, viewerDistForClamp, convForClamp);
+        }
+    }
+    else if (ctx->sepClampLoggedActive) {
+        ctx->sepClampLoggedActive = 0;
+    }
+
+    // Reconcile per-frame depth alignment state for eligible local/DLNA/plugin VOD
+    // sessions (never PC streaming, AirPlay, or live streams).
+    int stereoModelActive = ctx->localMedia
+            && ctx->stereoMode == DEPTH_MODE_MODEL
+            && ctx->stereoLive
+            && ctx->stereoSourceFormat == STEREO_SRC_AUTO
+            && ctx->depthModelGlReady
+            && !depthGaveUpNow;
+    int64_t selectStartNs = nowNs();
+    syncDepthAlignState(ctx, stereoModelActive, alignNowNs);
+    int alignUseRing = depthAlignUseRing(&ctx->alignRing) && ctx->alignRingGlReady;
+    int64_t selectWallNs = 0;
+    int64_t warpWallNs = 0;
+    int didWarp = 0;
+    int didNewVideoFrame = 0;
+
+    // A switch of the 3D redraws the frame already latched, since the decoder
+    // sends nothing while the picture stands still
+    int redraw = ctx->warpRedraw && ctx->everRendered;
+    if (alignUseRing && ctx->shouldRender) {
+        DepthAlignDecision dec;
+        depthAlignSelectPresentAt(&ctx->alignRing, alignNowNs,
+                                  ctx->predictedDisplayMonoNs, ctx->displayPeriodNs, &dec);
+        selectWallNs = nowNs() - selectStartNs;
+        int doPresent = dec.presentNow;
+        if (dec.presentNow && dec.colorSlot >= 0) {
+            didNewVideoFrame = 1;
+        }
+        if (!doPresent && redraw && ctx->alignRing.presentedSlot >= 0) {
+            doPresent = 1;
+            dec.colorSlot = ctx->alignRing.presentedSlot;
+            if (ctx->alignRing.slots[dec.colorSlot].depthState == DEPTH_ALIGN_DEPTH_READY) {
+                dec.depthSlotA = dec.colorSlot;
+            }
+            else {
+                dec.depthSlotA = ctx->alignRing.lastReadyDepthSlot;
+            }
+            dec.depthSlotB = -1;
+            dec.depthMix = 0.0f;
+        }
+        if (doPresent && dec.colorSlot >= 0) {
+            int64_t startNs = nowNs();
+            renderVideoFrameAligned(ctx, &dec, sepEff);
+            int64_t elapsed = nowNs() - startNs;
+            ctx->lastWarpedSepEff = sepEff;
+            didWarp = 1;
+            warpWallNs = elapsed - ctx->frameProf.curRoomWallNs;
+            if (warpWallNs < 0) warpWallNs = 0;
+            ctx->statFrames++;
+            ctx->statTotalNs += elapsed;
+            if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
+            logWarpStats(ctx);
+        }
+        else if (redraw && ctx->alignRing.presentedSlot < 0) {
+            // Toggled 3D on while paused before any aligned ring frame arrived:
+            // draw immediately from the latched OES texture so screen updates.
+            int64_t startNs = nowNs();
+            float texMatrix[16];
+            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+            renderVideoFrame(ctx, texMatrix, sepEff);
+            int64_t elapsed = nowNs() - startNs;
+            ctx->lastWarpedSepEff = sepEff;
+            didWarp = 1;
+            warpWallNs = elapsed - ctx->frameProf.curRoomWallNs;
+            if (warpWallNs < 0) warpWallNs = 0;
+            ctx->statFrames++;
+            ctx->statTotalNs += elapsed;
+            if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
+            logWarpStats(ctx);
+        }
+        else if (ctx->everRendered && glowStale(ctx) && ctx->alignRing.presentedSlot >= 0) {
+            int glowSlot = gpuTimerStageBegin(ctx, GPU_STAGE_OTHER);
+            runFrameColorSample2D(ctx, ctx->alignColorTex[ctx->alignRing.presentedSlot]);
+            runGlowRender(ctx);
+            gpuTimerStageEnd(ctx, GPU_STAGE_OTHER, glowSlot);
+            LOGI("glow redrawn on a still picture at %.2f", ctx->glowDrawnLevel);
+        }
+        if (newFrame) {
+            float texMatrix[16];
+            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+            int glowOn;
+            float glowLevel;
+            ambiEffective(ctx, &glowOn, &glowLevel);
+            int sampled = glowOn || roomEffective(ctx) > 0;
+            if (sampled && ctx->ambiBarDetect) {
+                finishAmbiBarDetect(ctx);
+                if (++ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
+                    ctx->ambiBarCounter = 0;
+                    int ambiSlot = gpuTimerStageBegin(ctx, GPU_STAGE_OTHER);
+                    runAmbiBarDetect(ctx, texMatrix);
+                    gpuTimerStageEnd(ctx, GPU_STAGE_OTHER, ambiSlot);
+                }
+            }
+            stepDepthBarDetect(ctx, texMatrix, stereoModelActive && ctx->depthCropEnabled);
+        }
+    }
+    else if ((newFrame || redraw) && ctx->shouldRender) {
+        selectWallNs = nowNs() - selectStartNs;
+        int64_t startNs = nowNs();
+
+        float texMatrix[16];
+        (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+        renderVideoFrame(ctx, texMatrix, sepEff);
+
+        int64_t elapsed = nowNs() - startNs;
+        ctx->lastWarpedSepEff = sepEff;
+        didWarp = 1;
+        if (newFrame) {
+            didNewVideoFrame = 1;
+        }
+        warpWallNs = elapsed - ctx->frameProf.curRoomWallNs;
+        if (warpWallNs < 0) warpWallNs = 0;
+        ctx->statFrames++;
+        ctx->statTotalNs += elapsed;
+        if (elapsed > ctx->statMaxNs) ctx->statMaxNs = elapsed;
+        logWarpStats(ctx);
+    }
+    else if (ctx->shouldRender && ctx->everRendered && glowStale(ctx)) {
+        selectWallNs = nowNs() - selectStartNs;
+        // The glow's level or switch moved with nothing new from the decoder
+        float texMatrix[16];
+        (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+        int glowSlot = gpuTimerStageBegin(ctx, GPU_STAGE_OTHER);
+        redrawGlow(ctx, texMatrix);
+        gpuTimerStageEnd(ctx, GPU_STAGE_OTHER, glowSlot);
+        LOGI("glow redrawn on a still picture at %.2f", ctx->glowDrawnLevel);
+    }
+    else {
+        selectWallNs = nowNs() - selectStartNs;
+    }
+    // The controller models on every frame, a new picture or not, since a
+    // controller moves on its own. After the warp, so the picture never
+    // waits on them.
+    if (ctx->shouldRender && ctx->everRendered) {
+        renderControllerModels(ctx);
+    }
+
     view.bar = barFrame(ctx);
     logBarPlacement(ctx, &view.bar);
     // A panel on its way out keeps the furniture down until it has gone, the
     // way an open one does, so the two never stack up in one frame
     int64_t frameNs = nowNs();
+    int64_t dmWallNs = 0;
     // depth3d G4/G5a: render instanced cross-screen stereoscopic danmaku layers strictly for local playback
     if (ctx->localMedia && ctx->shouldRender && ctx->everRendered) {
         // B2/M1: Use screen placement distance for stable angular layout & ignoring light head
         // lean, while passing the real viewer distance so the 1.50 m comfort floor is always held.
-        Vec3 origin = { 0.0f, 0.0f, 0.0f };
-        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        Vec3 viewerPos = (view.headLocked && !view.roomOn) ? origin : headNow;
         float refDist = ctx->screenPlacedDistM >= 0.25f
                 ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view.screenPose);
-        float viewerDist = screenDistanceFrom(view.screenPose, viewerPos);
+        float viewerDist = viewerDistForClamp;
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
         // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
         float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
         ctx->lastScreenFovDeg = curFov;
         ctx->lastScreenVFovDeg = curVFov;
-        // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0)
-        // when world-placed (head lean never shifts them; tilted screen plane determines world
-        // elevation limits +55 / -50 deg for ABOVE/BELOW strips).
+        // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0).
+        // In head-locked mode (viewSpace), screenPose is already head-relative, so level centered
+        // screens yield (0, 0) while any tilted head-locked screen still reports its real pitch.
         float scrCenterElevDeg = 0.0f;
         float scrPitchDeg = 0.0f;
-        if (!(view.headLocked && !view.roomOn)) {
+        {
             float sx = view.screenPose.position.x;
             float sy = view.screenPose.position.y;
             float sz = view.screenPose.position.z;
@@ -2270,6 +2751,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         OverlaySubtitlePlacementLayout subLay;
         overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
 
+        int64_t dmStartNs = nowNs();
         danmakuRenderEyes(ctx, view.screenPose, view.screenWidth, view.screenHeight,
                           ctx->screenRadius, view.screenCurved,
                           view.roomOn, roomMaxW,
@@ -2278,32 +2760,70 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
                           view.headLocked, view.space,
                           dimmerAlpha, inRoomOrVoid, outlineOverride,
                           dmDt, frameNs, view.stereo);
+        dmWallNs = nowNs() - dmStartNs;
 
-        // If subtitles fell back ABOVE (below hit -50 deg), place them cleanly ABOVE any ABOVE
-        // danmaku strip (and if that exceeds +55 deg, overlayResolveSubtitleBelowPlacement falls
-        // back to in-picture bottom, T8).
-        if (subBelowWanted && subLay.fallbackAbove
-                && ctx->danmaku.drawnEyes > 0
-                && ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_ABOVE) {
-            subCfg.aboveDanmakuActive = 1;
-            subCfg.aboveDanmakuTopElevDeg = ctx->danmaku.lastLayout.topElevDeg;
-            overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
+        // Compute unified avoidance inputs (including manual SURROUND projected into screen frame)
+        // BEFORE final subtitle placement so below-screen subtitles shift under / avoid the manual
+        // band cleanly, then compute control-bar yield after final subtitle placement.
+        overlayComputeDanmakuAvoidanceInputs(
+                ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
+                (subBelowWanted && subLay.placedBelow) ? 1 : 0, subLay.slotBotElevDeg,
+                curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
+                &ctx->lastDanmakuAvoidance);
+
+        if (subBelowWanted) {
+            int needResolve = 0;
+            if (ctx->lastDanmakuAvoidance.belowSubOccActive) {
+                subCfg.belowDanmakuOccActive = 1;
+                subCfg.belowDanmakuOccTopRelDeg = ctx->lastDanmakuAvoidance.belowSubOccTopRelDeg;
+                subCfg.belowDanmakuOccBotRelDeg = ctx->lastDanmakuAvoidance.belowSubOccBotRelDeg;
+                subCfg.prevBelowDanmakuAvoid = ctx->subtitleBelowDanmakuAvoiding;
+                needResolve = 1;
+            }
+            else {
+                ctx->subtitleBelowDanmakuAvoiding = 0;
+            }
+            if (ctx->lastDanmakuAvoidance.active
+                    && ctx->lastDanmakuAvoidance.effectivePos == DANMAKU_POS_ABOVE) {
+                subCfg.aboveDanmakuActive = 1;
+                subCfg.aboveDanmakuTopElevDeg = ctx->lastDanmakuAvoidance.topElevDeg;
+                if (subLay.fallbackAbove || subCfg.belowDanmakuOccActive) {
+                    needResolve = 1;
+                }
+            }
+            if (needResolve) {
+                overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
+                ctx->subtitleBelowDanmakuAvoiding = subLay.belowDanmakuAvoidState;
+                overlayComputeDanmakuAvoidanceInputs(
+                        ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,
+                        subLay.placedBelow ? 1 : 0, subLay.slotBotElevDeg,
+                        curFov, curVFov, scrCenterElevDeg, scrPitchDeg,
+                        &ctx->lastDanmakuAvoidance);
+            }
+        }
+        else {
+            ctx->subtitleBelowDanmakuAvoiding = 0;
         }
         ctx->lastSubtitleLayout = subLay;
         ctx->lastSubtitleLayoutValid = 1;
 
         ctx->transportYieldVFrac = overlayComputeControlBarYieldVFracWithSubtitle(
-                ctx->danmaku.drawnEyes > 0,
-                ctx->danmaku.lastLayout.effectivePos,
-                ctx->danmaku.lastLayout.botElevDeg,
+                ctx->lastDanmakuAvoidance.active,
+                ctx->lastDanmakuAvoidance.effectivePos,
+                ctx->lastDanmakuAvoidance.botElevDeg,
                 (subBelowWanted && subLay.placedBelow) ? 1 : 0,
                 subLay.slotBotElevDeg,
                 curFov, curVFov, scrCenterElevDeg);
     }
     else if (ctx->localMedia) {
+        ctx->danmaku.zoneActive = 0;
         ctx->danmaku.drawnEyes = 0;
+        ctx->danmaku.drawnSurroundProj = 0;
         ctx->danmaku.drawnShadow = 0;
         ctx->lastSubtitleLayoutValid = 0;
+        ctx->subtitleBelowDanmakuAvoiding = 0;
+        ctx->lastSubtitleSurfaceValid = 0;
+        memset(&ctx->lastDanmakuAvoidance, 0, sizeof(ctx->lastDanmakuAvoidance));
         ctx->transportYieldVFrac = 0.0f;
     }
     stepPanelFades(ctx, frameNs);
@@ -2423,6 +2943,25 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
 
     endInfo.layerCount = layers.count;
     endInfo.layers = layers.order;
+    int64_t xrEndStartNs = nowNs();
     checkXr(xrEndFrame(ctx->session, &endInfo), "xrEndFrame");
+    int64_t xrEndDoneNs = nowNs();
+
+    // Drain all render-context GPU timer queries (warp, room, depth, danmaku, other)
+    // BEFORE displayFrameEnded so rateBudgetTick sees the real summed GPU cost.
+    gpuTimerDrainAll(ctx);
     displayFrameEnded(ctx);
+
+    int64_t latchWallNs = ctx->frameProf.curLatchJavaNs
+            + ctx->frameProf.curAlignIngestNs + selectWallNs;
+    int64_t totalFrameSpanNs = ctx->frameProf.curBeginDoneNs > 0
+            ? (xrEndStartNs - ctx->frameProf.curBeginDoneNs)
+            : (xrEndStartNs - endFrameEnterNs);
+    int64_t restWallNs = totalFrameSpanNs - latchWallNs - warpWallNs - dmWallNs;
+    if (restWallNs < 0) {
+        restWallNs = 0;
+    }
+    recordFrameStageProf(ctx, xrEndDoneNs, latchWallNs, warpWallNs, dmWallNs,
+                         restWallNs, xrEndDoneNs - xrEndStartNs, &layers,
+                         didWarp, didNewVideoFrame);
 }

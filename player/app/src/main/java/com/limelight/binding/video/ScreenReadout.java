@@ -38,6 +38,11 @@ public final class ScreenReadout {
     public static final float DIST_DEFAULT_M = 3.0f;
     public static final float[] DIST_DETENTS = { 2.0f, 3.0f, 5.0f };
 
+    public static final float SURROUND_DIST_MIN_M = 0.8f;
+    public static final float SURROUND_DIST_MAX_M = 6.0f;
+    public static final float SURROUND_ELEV_MIN_DEG = -70.0f;
+    public static final float SURROUND_ELEV_MAX_DEG = 70.0f;
+
     // Local-playback screen width & distance preference bounds in decimetres (C2):
     // min 3 dm (0.3 m) covers 12..30 deg at 1.2 m (matching native SCREEN_MIN_WIDTH = 0.25 m);
     // max 360 dm (36.0 m) covers 110 deg flat width at 12.0 m (34.28 m), matching SCREEN_LOCAL_MAX_WIDTH.
@@ -615,5 +620,65 @@ public final class ScreenReadout {
         System.arraycopy(posBuf, 0, ticks, 0, n);
         System.arraycopy(lblBuf, 0, tickLabels, 0, n);
         return new DanmakuZoneReadoutBar(displayW, progress, ticks, tickLabels);
+    }
+
+    /** Normalized [0..1] logarithmic bar position for surround sphere radius (0.8..6.0 m). */
+    public static float surroundDistNorm(float distM) {
+        float clamped = Math.max(SURROUND_DIST_MIN_M, Math.min(SURROUND_DIST_MAX_M, distM));
+        return (float)(Math.log(clamped / SURROUND_DIST_MIN_M)
+                / Math.log(SURROUND_DIST_MAX_M / SURROUND_DIST_MIN_M));
+    }
+
+    /** Normalized [0..1] linear bar position for surround band elevation (-70..+70 deg). */
+    public static float surroundElevNorm(float elevDeg) {
+        float clamped = Math.max(SURROUND_ELEV_MIN_DEG, Math.min(SURROUND_ELEV_MAX_DEG, elevDeg));
+        return (clamped - SURROUND_ELEV_MIN_DEG) / (SURROUND_ELEV_MAX_DEG - SURROUND_ELEV_MIN_DEG);
+    }
+
+    /** Pure Context-free formatter for surround sphere-drag readout (elevation deg, distance m). */
+    public static String formatSurroundReadoutDisplay(int axis, int elevTenths, int radiusCm) {
+        int elevRounded = Math.round(elevTenths / 10.0f);
+        String elevStr = elevRounded > 0 ? ("+" + elevRounded) : String.valueOf(elevRounded);
+        float distM = Math.max(SURROUND_DIST_MIN_M, Math.min(SURROUND_DIST_MAX_M, radiusCm / 100.0f));
+        String distStr = String.format(Locale.US, "%.1f", distM);
+        if (axis == DMZONE_AXIS_SURROUND_DIST) {
+            return "↕ 距离 " + distStr + " m · 仰角 " + elevStr + "°";
+        }
+        return "◎ 仰角 " + elevStr + "° · 距离 " + distStr + " m";
+    }
+
+    /** Formats localized surround sphere-drag readout (elevation deg, distance m) for TOAST_DMZONE_READOUT. */
+    public static String formatSurroundReadout(Context ctx, int axis, int elevTenths, int radiusCm) {
+        int elevRounded = Math.round(elevTenths / 10.0f);
+        String elevStr = elevRounded > 0 ? ("+" + elevRounded) : String.valueOf(elevRounded);
+        float distM = Math.max(SURROUND_DIST_MIN_M, Math.min(SURROUND_DIST_MAX_M, radiusCm / 100.0f));
+        String distStr = String.format(Locale.US, "%.1f", distM);
+        if (axis == DMZONE_AXIS_SURROUND_DIST) {
+            return ctx.getString(R.string.vr_dmzone_readout_surround_dist, distStr, elevStr);
+        }
+        return ctx.getString(R.string.vr_dmzone_readout_surround_pos, elevStr, distStr);
+    }
+
+    /** Computes readout scale bar geometry for surround elevation (-70..+70 deg) or radius (0.8..6.0 m). */
+    public static DanmakuZoneReadoutBar computeSurroundReadoutBar(int axis, int elevTenths, int radiusCm) {
+        if (axis == DMZONE_AXIS_SURROUND_DIST) {
+            float distM = Math.max(SURROUND_DIST_MIN_M, Math.min(SURROUND_DIST_MAX_M, radiusCm / 100.0f));
+            return new DanmakuZoneReadoutBar(
+                    Math.round(elevTenths / 10.0f),
+                    surroundDistNorm(distM),
+                    new float[] {
+                            0.0f,
+                            surroundDistNorm(1.8f),
+                            surroundDistNorm(3.0f),
+                            1.0f
+                    },
+                    new String[] { "0.8", "1.8", "3.0", "6.0" });
+        }
+        float elevDeg = elevTenths / 10.0f;
+        return new DanmakuZoneReadoutBar(
+                Math.round(elevDeg),
+                surroundElevNorm(elevDeg),
+                new float[] { 0.0f, 0.5f, 1.0f },
+                new String[] { "-70°", "0°", "+70°" });
     }
 }

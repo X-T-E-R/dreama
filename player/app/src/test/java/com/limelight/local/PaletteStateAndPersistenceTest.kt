@@ -137,16 +137,66 @@ class PaletteStateAndPersistenceTest {
         assertEquals(35, c.global.floatPct)
         assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
 
-        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) with distance readout toast
-        assertEquals(DepthLayerLevel.MEDIUM, c.global.depthLayer)
-        val deepRes = c.stepRow(3, 1)
+        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) defaults to OFF (depthLocal 1.0)
+        assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
+        assertEquals(1.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
+        val deepRes = c.stepRow(3, 3)
         assertEquals(DepthLayerLevel.DEEP, c.global.depthLayer)
         assertTrue(deepRes.floatOrLayerChanged)
         assertTrue(deepRes.toastMessage!!.contains("层次 深"))
         assertEquals(2.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(3, 1).hapticKind)
         c.resetRow(3)
-        assertEquals(DepthLayerLevel.MEDIUM, c.global.depthLayer)
+        assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
+
+        // Fresh store defaults to OFF, stamps migration flag, and preserves subsequent user choice
+        val layerStore = MapPrefsStore()
+        assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(layerStore).depthLayer)
+        assertTrue(layerStore.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        PaletteStore.saveGlobal(
+            layerStore,
+            PaletteStore.readGlobal(layerStore).copy(depthLayer = DepthLayerLevel.MEDIUM),
+        )
+        assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(layerStore).depthLayer)
+    }
+
+    @Test
+    fun depthLayerOneTimeMigrationResetsLegacyMediumToOffAndPreservesOtherChoices() {
+        // 1. Existing install with stored MEDIUM and unset migration flag -> resets to OFF once
+        val legacyMedium = MapPrefsStore()
+        legacyMedium.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)
+        assertFalse(legacyMedium.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(legacyMedium).depthLayer)
+        assertTrue(legacyMedium.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        assertEquals(DepthLayerLevel.OFF.ordinal, legacyMedium.getInt(PaletteStore.KEY_DEPTH_LAYER, -1))
+
+        // After migration flag is set, an explicit user switch back to MEDIUM persists
+        PaletteStore.saveGlobal(
+            legacyMedium,
+            PaletteStore.readGlobal(legacyMedium).copy(depthLayer = DepthLayerLevel.MEDIUM),
+        )
+        assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(legacyMedium).depthLayer)
+
+        // 2. Existing installs with SHALLOW or DEEP are untouched, flag still stamped
+        val legacyShallow = MapPrefsStore()
+        legacyShallow.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.SHALLOW.ordinal)
+        assertEquals(DepthLayerLevel.SHALLOW, PaletteStore.readGlobal(legacyShallow).depthLayer)
+        assertTrue(legacyShallow.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+
+        val legacyDeep = MapPrefsStore()
+        legacyDeep.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.DEEP.ordinal)
+        assertEquals(DepthLayerLevel.DEEP, PaletteStore.readGlobal(legacyDeep).depthLayer)
+        assertTrue(legacyDeep.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+
+        // 3. Fresh install stamps the flag too, so a later MEDIUM selection is never reverted
+        val fresh = MapPrefsStore()
+        assertEquals(DepthLayerLevel.OFF, PaletteStore.readGlobal(fresh).depthLayer)
+        assertTrue(fresh.getBoolean(PaletteStore.KEY_DEPTH_LAYER_MIGRATED_V1, false))
+        fresh.putInt(PaletteStore.KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)
+        assertEquals(DepthLayerLevel.MEDIUM, PaletteStore.readGlobal(fresh).depthLayer)
     }
 
     @Test
@@ -1597,5 +1647,96 @@ class PaletteStateAndPersistenceTest {
         val midV = 1.0f - (XrShared.TRANSPORT_MARGIN_FRAC + barHFrac * 0.5f)
         assertTrue(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, 1.0f).isNaN())
         assertFalse(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, sc12).isNaN())
+    }
+
+    @Test
+    fun surroundSpherePersistenceRoundTripMigrationDefaultAndResetToAuto() {
+        // 1. Migration default: legacy store without vr_dm_surround_* keys defaults to automatic placement
+        val legacyStore = MapPrefsStore()
+        legacyStore.putInt(PaletteStore.KEY_DANMAKU_POSITION, DanmakuPosition.SURROUND.ordinal)
+        val migrated = PaletteStore.readGlobal(legacyStore)
+        assertEquals(DanmakuPosition.SURROUND, migrated.danmakuPosition)
+        assertFalse(migrated.dmSurroundManual)
+        assertEquals(0.0f, migrated.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(-28.0f, migrated.dmSurroundElevDeg, 1e-3f)
+        assertEquals(1.8f, migrated.dmSurroundRadiusM, 1e-3f)
+
+        // 2. Round-trip persistence of manual azimuth offset, elevation (above eye level), and radius
+        val manual = migrated.copy(
+            dmSurroundManual = true,
+            dmSurroundAzOffsetDeg = -47.5f,
+            dmSurroundElevDeg = 32.5f,
+            dmSurroundRadiusM = 4.25f,
+        )
+        PaletteStore.saveGlobal(legacyStore, manual)
+        val reloaded = PaletteStore.readGlobal(legacyStore)
+        assertTrue(reloaded.dmSurroundManual)
+        assertEquals(-47.5f, reloaded.dmSurroundAzOffsetDeg, 0.1f)
+        assertEquals(32.5f, reloaded.dmSurroundElevDeg, 0.1f)
+        assertEquals(4.25f, reloaded.dmSurroundRadiusM, 0.01f)
+
+        // 3. Clamps out-of-range values on save/read (-70..+70 deg, 0.8..6.0 m, wrapped az -180..+180)
+        val extreme = manual.copy(
+            dmSurroundAzOffsetDeg = 225.0f, // wraps to -135 deg
+            dmSurroundElevDeg = 88.0f,      // clamps to +70 deg
+            dmSurroundRadiusM = 9.5f,       // clamps to 6.0 m
+        )
+        PaletteStore.saveGlobal(legacyStore, extreme)
+        val clamped = PaletteStore.readGlobal(legacyStore)
+        assertEquals(-135.0f, clamped.dmSurroundAzOffsetDeg, 0.1f)
+        assertEquals(70.0f, clamped.dmSurroundElevDeg, 0.1f)
+        assertEquals(6.0f, clamped.dmSurroundRadiusM, 0.01f)
+
+        // 4. PaletteStore.resetDanmakuZoneDefaults returns surround to automatic
+        val resetDefaults = PaletteStore.resetDanmakuZoneDefaults(clamped)
+        assertFalse(resetDefaults.dmSurroundManual)
+        assertEquals(0.0f, resetDefaults.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(-28.0f, resetDefaults.dmSurroundElevDeg, 1e-3f)
+        assertEquals(1.8f, resetDefaults.dmSurroundRadiusM, 1e-3f)
+
+        // 5. PaletteController sync / apply / resetSurroundToAuto (screen recenter)
+        val ctrl = PaletteController(initialGlobal = migrated)
+        ctrl.syncSurroundSphereDrag(
+            active = true,
+            axis = XrShared.DMZONE_AXIS_SURROUND_DIST,
+            manual = true,
+            azOffsetDeg = 60.0f,
+            elevDeg = 25.0f,
+            radiusM = 3.2f,
+        )
+        assertTrue(ctrl.global.dmSurroundManual)
+        assertEquals(60.0f, ctrl.global.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(25.0f, ctrl.global.dmSurroundElevDeg, 1e-3f)
+        assertEquals(3.2f, ctrl.global.dmSurroundRadiusM, 1e-3f)
+
+        ctrl.resetSurroundToAuto()
+        assertFalse(ctrl.global.dmSurroundManual)
+        assertEquals(0.0f, ctrl.global.dmSurroundAzOffsetDeg, 1e-3f)
+        assertEquals(-28.0f, ctrl.global.dmSurroundElevDeg, 1e-3f)
+        assertEquals(1.8f, ctrl.global.dmSurroundRadiusM, 1e-3f)
+
+        // 6. Readout formatting & bar progress for elevation deg and distance m
+        val posText = com.limelight.binding.video.ScreenReadout.formatSurroundReadoutDisplay(
+            XrShared.DMZONE_AXIS_SURROUND_POS, 250, 240,
+        )
+        assertTrue("Expected +25° in $posText", posText.contains("+25°"))
+        assertTrue("Expected 2.4 m in $posText", posText.contains("2.4 m"))
+        val distText = com.limelight.binding.video.ScreenReadout.formatSurroundReadoutDisplay(
+            XrShared.DMZONE_AXIS_SURROUND_DIST, -180, 480,
+        )
+        assertTrue("Expected 4.8 m in $distText", distText.contains("4.8 m"))
+        assertTrue("Expected -18° in $distText", distText.contains("-18°"))
+        val posBar = com.limelight.binding.video.ScreenReadout.computeSurroundReadoutBar(
+            XrShared.DMZONE_AXIS_SURROUND_POS, 0, 180,
+        )
+        assertEquals(0.5f, posBar.progress, 1e-3f)
+        val distBarMin = com.limelight.binding.video.ScreenReadout.computeSurroundReadoutBar(
+            XrShared.DMZONE_AXIS_SURROUND_DIST, 0, 80,
+        )
+        val distBarMax = com.limelight.binding.video.ScreenReadout.computeSurroundReadoutBar(
+            XrShared.DMZONE_AXIS_SURROUND_DIST, 0, 600,
+        )
+        assertEquals(0.0f, distBarMin.progress, 1e-3f)
+        assertEquals(1.0f, distBarMax.progress, 1e-3f)
     }
 }

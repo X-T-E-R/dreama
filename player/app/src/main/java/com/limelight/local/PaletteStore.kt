@@ -6,6 +6,7 @@ import com.limelight.binding.video.ScreenReadout
 import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
+import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.stream.AndroidPrefsStore
@@ -38,6 +39,7 @@ object PaletteStore {
     const val KEY_FLOAT_FIXED_STEPS = "vr_palette_float_fixed_steps"
     const val KEY_FLOAT_PCT = "vr_palette_float_pct"
     const val KEY_DEPTH_LAYER = "vr_palette_depth_layer"
+    const val KEY_DEPTH_LAYER_MIGRATED_V1 = "vr_depth_layer_migrated_v1"
     const val KEY_LAST_ROOM_ENV_ID = "vr_palette_last_room_env_id"
 
     const val KEY_DANMAKU_ON = "vr_danmaku_on"
@@ -59,6 +61,10 @@ object PaletteStore {
     const val KEY_DM_BELOW_OVERHANG_TENTHS = "vr_dm_below_overhang_tenths"
     const val KEY_DM_BELOW_GAP_TENTHS = "vr_dm_below_gap_tenths"
     const val KEY_DM_BELOW_ROWS = "vr_dm_below_rows"
+    const val KEY_DM_SURROUND_MANUAL = "vr_dm_surround_manual"
+    const val KEY_DM_SURROUND_AZ_OFFSET_TENTHS = "vr_dm_surround_az_offset_tenths"
+    const val KEY_DM_SURROUND_ELEV_TENTHS = "vr_dm_surround_elev_tenths"
+    const val KEY_DM_SURROUND_RADIUS_CM = "vr_dm_surround_radius_cm"
     const val KEY_DANMAKU_BACKING_MODE = "vr_danmaku_backing_mode"
     const val KEY_DANMAKU_SHADOW_ON = "vr_danmaku_shadow_on"
     const val KEY_DEBUG_LIFT_INSIDE_CAP = "vr_debug_lift_inside_cap"
@@ -209,6 +215,10 @@ object PaletteStore {
         dmBelowOverhangDeg = DanmakuSettings.DEFAULT_STRIP_OVERHANG_DEG,
         dmBelowGapDeg = DanmakuSettings.DEFAULT_STRIP_GAP_DEG,
         dmBelowRows = DanmakuSettings.DEFAULT_STRIP_ROWS,
+        dmSurroundManual = false,
+        dmSurroundAzOffsetDeg = 0.0f,
+        dmSurroundElevDeg = DanmakuDepthMath.SURROUND_DEFAULT_CENTER_DEG,
+        dmSurroundRadiusM = DanmakuDepthMath.SURROUND_RADIUS_MAX_M,
     )
 
     /**
@@ -225,10 +235,31 @@ object PaletteStore {
         }
     }
 
+    /**
+     * One-time migration for depth layer default (MEDIUM -> OFF):
+     * if a stored depth layer equals [DepthLayerLevel.MEDIUM] and the migration flag is unset,
+     * resets it to [DepthLayerLevel.OFF] and stamps the flag (stamped on fresh installs too).
+     * Existing SHALLOW/DEEP values and subsequent explicit user choices of MEDIUM are preserved.
+     */
+    @JvmStatic
+    fun migrateDepthLayerIfNeeded(store: PrefsStore) {
+        if (!store.getBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, false)) {
+            val resetMedium = store.contains(KEY_DEPTH_LAYER)
+                && store.getInt(KEY_DEPTH_LAYER, -1) == DepthLayerLevel.MEDIUM.ordinal
+            store.batch { b ->
+                b.putBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, true)
+                if (resetMedium) {
+                    b.putInt(KEY_DEPTH_LAYER, DepthLayerLevel.OFF.ordinal)
+                }
+            }
+        }
+    }
+
     @JvmStatic
     fun readGlobal(store: PrefsStore, isGen1: Boolean = false): GlobalPaletteSettings {
         migrateDanmakuZoneIfNeeded(store)
         migrateSubtitlePositionIfNeeded(store)
+        migrateDepthLayerIfNeeded(store)
         val snap = StreamSettingsMapper.read(store, isGen1)
         val passthroughDim = store.getBoolean(
             PreferenceConfiguration.VR_PASSTHROUGH_DIM_PREF_STRING,
@@ -274,7 +305,7 @@ object PaletteStore {
                 .coerceIn(PaletteController.FLOAT_AUTO_MIN_STEPS, PaletteController.FLOAT_AUTO_MAX_STEPS),
             floatFixedSteps = store.getInt(KEY_FLOAT_FIXED_STEPS, 0)
                 .coerceIn(0, PaletteController.FLOAT_FIXED_MAX_STEPS),
-            depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.MEDIUM.ordinal)),
+            depthLayer = DepthLayerLevel.fromOrdinal(store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.OFF.ordinal)),
             screenFovDeg = localFovDeg,
             screenDistM = localDistM,
             screenCurvaturePct = snap.actualCurvature,
@@ -328,6 +359,10 @@ object PaletteStore {
             dmBelowOverhangDeg = (store.getInt(KEY_DM_BELOW_OVERHANG_TENTHS, 100).coerceIn(40, 250)) / 10f,
             dmBelowGapDeg = (store.getInt(KEY_DM_BELOW_GAP_TENTHS, 10).coerceIn(10, 60)) / 10f,
             dmBelowRows = store.getInt(KEY_DM_BELOW_ROWS, 3).coerceIn(1, 5),
+            dmSurroundManual = store.getBoolean(KEY_DM_SURROUND_MANUAL, false),
+            dmSurroundAzOffsetDeg = (store.getInt(KEY_DM_SURROUND_AZ_OFFSET_TENTHS, 0).coerceIn(-1800, 1800)) / 10f,
+            dmSurroundElevDeg = (store.getInt(KEY_DM_SURROUND_ELEV_TENTHS, -280).coerceIn(-700, 700)) / 10f,
+            dmSurroundRadiusM = (store.getInt(KEY_DM_SURROUND_RADIUS_CM, 180).coerceIn(80, 600)) / 100f,
             danmakuBackingMode = DanmakuBackingMode.fromOrdinal(
                 store.getInt(KEY_DANMAKU_BACKING_MODE, DanmakuBackingMode.AUTO.ordinal),
             ),
@@ -361,6 +396,7 @@ object PaletteStore {
             b.putInt(KEY_FLOAT_AUTO_OFFSET, settings.floatAutoOffsetSteps)
             b.putInt(KEY_FLOAT_FIXED_STEPS, settings.floatFixedSteps)
             b.putInt(KEY_FLOAT_PCT, ((settings.floatPct / 5f).roundToInt() * 5).coerceIn(0, 50))
+            b.putBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, true)
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide
@@ -415,6 +451,13 @@ object PaletteStore {
             b.putInt(KEY_DM_BELOW_OVERHANG_TENTHS, (settings.dmBelowOverhangDeg * 10f).roundToInt().coerceIn(0, 250))
             b.putInt(KEY_DM_BELOW_GAP_TENTHS, (settings.dmBelowGapDeg * 10f).roundToInt().coerceIn(5, 60))
             b.putInt(KEY_DM_BELOW_ROWS, settings.dmBelowRows.coerceIn(1, 5))
+            var wrappedAz = settings.dmSurroundAzOffsetDeg
+            while (wrappedAz > 180f) wrappedAz -= 360f
+            while (wrappedAz <= -180f) wrappedAz += 360f
+            b.putBoolean(KEY_DM_SURROUND_MANUAL, settings.dmSurroundManual)
+            b.putInt(KEY_DM_SURROUND_AZ_OFFSET_TENTHS, (wrappedAz * 10f).roundToInt().coerceIn(-1800, 1800))
+            b.putInt(KEY_DM_SURROUND_ELEV_TENTHS, (settings.dmSurroundElevDeg * 10f).roundToInt().coerceIn(-700, 700))
+            b.putInt(KEY_DM_SURROUND_RADIUS_CM, (settings.dmSurroundRadiusM * 100f).roundToInt().coerceIn(80, 600))
             b.putInt(KEY_DANMAKU_BACKING_MODE, settings.danmakuBackingMode.ordinal)
             b.putBoolean(KEY_DANMAKU_SHADOW_ON, settings.danmakuShadowOn)
             b.putBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, settings.debugLiftInsideCap)

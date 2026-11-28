@@ -36,6 +36,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.video.DepthPlaybackSignals;
 import com.limelight.binding.video.ScreenReadout;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
@@ -777,6 +778,9 @@ public class LocalPlayerXR extends Activity
             redrawPaletteOnWorker(r);
         });
         p.setVideoSurface(r.getInputSurface());
+        DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
+        VideoSize curSize = p.getVideoSize();
+        DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
         if (alignRenderersFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
@@ -1051,6 +1055,9 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             ExoPlayer p = player;
+            // Always forward playback pause state to depth post-processing (static-overlay
+            // detector) regardless of whether per-frame depth alignment is enabled.
+            DepthPlaybackSignals.dispatchPlayingChanged(renderer, isPlaying);
             if (danmakuBridge != null && p != null) {
                 danmakuBridge.onPlaybackUpdate(
                         position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
@@ -1072,6 +1079,18 @@ public class LocalPlayerXR extends Activity
             } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !isRefreshInFlight()) {
                 pluginSession.reportPauseAsync(position(), duration());
             }
+        }
+
+        @Override
+        public void onPositionDiscontinuity(Player.PositionInfo oldPosition,
+                                            Player.PositionInfo newPosition,
+                                            int reason) {
+            boolean isSeekOrTransition = reason == Player.DISCONTINUITY_REASON_SEEK
+                    || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+                    || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION;
+            // Always notify depth post-processing of seeks/transitions regardless of
+            // whether per-frame depth alignment is enabled.
+            DepthPlaybackSignals.dispatchDiscontinuity(renderer, isSeekOrTransition);
         }
 
         @Override
@@ -1102,6 +1121,7 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onVideoSizeChanged(VideoSize size) {
             if (size.width > 0 && size.height > 0) {
+                DepthPlaybackSignals.dispatchVideoSizeChanged(renderer, size.width, size.height);
                 if (sessionW <= 0 || sessionH <= 0) {
                     sessionW = size.width;
                     sessionH = size.height;
@@ -1318,6 +1338,19 @@ public class LocalPlayerXR extends Activity
                 MediaFormat f = ex.getTrackFormat(i);
                 String mime = f.getString(MediaFormat.KEY_MIME);
                 if (mime != null && mime.startsWith("video/") && f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    // Read as float first (MediaFormat may store 29.97 / 23.976 as FLOAT on API 29+,
+                    // where getInteger() would throw or truncate 29.97 -> 29).
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        Number n = f.getNumber(MediaFormat.KEY_FRAME_RATE);
+                        if (n != null && n.floatValue() > 0f) {
+                            return n.floatValue();
+                        }
+                    }
+                    try {
+                        float ff = f.getFloat(MediaFormat.KEY_FRAME_RATE);
+                        if (ff > 0f) return ff;
+                    } catch (ClassCastException ignored) {
+                    }
                     return f.getInteger(MediaFormat.KEY_FRAME_RATE);
                 }
             }
@@ -1861,6 +1894,9 @@ public class LocalPlayerXR extends Activity
      * non-fallback ABOVE/BELOW strip shows grip + stick hint.
      */
     public static int selectDanmakuHoverHintRes(int effectivePos, int clampMask) {
+        if (effectivePos == XrShared.DANMAKU_POS_SURROUND) {
+            return R.string.vr_toast_dmzone_hover_hint_surround;
+        }
         boolean fallback = (clampMask & (XrShared.DANMAKU_CLAMP_FALLBACK_ABOVE
                 | XrShared.DANMAKU_CLAMP_FALLBACK_BELOW)) != 0;
         if (effectivePos == XrShared.DANMAKU_POS_CROSS || fallback) {
@@ -1911,6 +1947,72 @@ public class LocalPlayerXR extends Activity
                 }
             } else {
                 palette.syncDirectZoneDrag(active, axis, overhangDeg, gapDeg, rows, clampMask);
+                if (active) {
+                    syncDanmakuContextOnWorker();
+                }
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onVrSurroundDanmakuDrag(boolean active, int axis, boolean manual,
+                                        float azOffsetDeg, float elevDeg, float radiusM,
+                                        boolean saved, boolean undone, boolean hover,
+                                        boolean resetToAuto) {
+        boolean wasDragging = dmZoneDragging;
+        if (active || wasDragging) {
+            dmZoneDragging = active;
+        }
+        final XrRenderer r = renderer;
+        if (active && !wasDragging && r != null) {
+            r.setTransportVisible(false);
+            main.post(this::tickBar);
+        } else if (!active && wasDragging) {
+            main.post(this::tickBar);
+        }
+        postToPaletteWorker(() -> {
+            if (palette == null) {
+                return;
+            }
+            if (resetToAuto) {
+                palette.resetSurroundToAuto();
+                if (globalPaletteStore != null) {
+                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                }
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+                return;
+            }
+            if (hover && !lastDmZoneHoverOnWorker && !active
+                    && globalPaletteStore != null
+                    && PaletteStore.consumeDanmakuHoverHintAllowed(globalPaletteStore)
+                    && r != null) {
+                r.showNotice(getString(selectDanmakuHoverHintRes(XrShared.DANMAKU_POS_SURROUND, 0)), null);
+            }
+            lastDmZoneHoverOnWorker = hover;
+            if (saved) {
+                palette.applySurroundSphereResult(manual, azOffsetDeg, elevDeg, radiusM);
+                if (globalPaletteStore != null) {
+                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                }
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            } else if (undone) {
+                palette.applySurroundSphereResult(manual, azOffsetDeg, elevDeg, radiusM);
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    r.showNotice(getString(R.string.vr_toast_dmzone_undone), null);
+                    redrawPaletteOnWorker(r);
+                }
+            } else {
+                palette.syncSurroundSphereDrag(active, axis, manual, azOffsetDeg, elevDeg, radiusM);
                 if (active) {
                     syncDanmakuContextOnWorker();
                 }

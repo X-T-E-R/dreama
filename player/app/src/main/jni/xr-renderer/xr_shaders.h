@@ -14,6 +14,7 @@ extern const char* const COPY_OES_FRAGMENT_SRC;
 extern const char* const DEPTH_BLEND_FRAGMENT_SRC;
 extern const char* const DEPTH_EMA_NORM_FRAGMENT_SRC;
 extern const char* const DEPTH_BLUR_FRAGMENT_SRC;
+extern const char* const DEPTH_REMAP_ONLY_FRAGMENT_SRC;
 extern const char* const DEPTH_REMAP_PACK_FRAGMENT_SRC;
 extern const char* const AMBI_FRAGMENT_SRC;
 extern const char* const GLOW_EDGE_FRAGMENT_SRC;

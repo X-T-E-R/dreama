@@ -185,7 +185,7 @@ static int initEgl(XrCtx* ctx) {
 
 // Room for every extension this renderer knows how to ask for, with a little
 // to spare
-#define MAX_ENABLED_EXTS 16
+#define MAX_ENABLED_EXTS 20
 
 // Adds an extension to the list handed to xrCreateInstance, within the list's
 // own bound rather than past it
@@ -282,6 +282,7 @@ static int initXrInstance(XrCtx* ctx) {
         if (!strcmp(exts[i].extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) ctx->refreshRateSupported = 1;
         if (!strcmp(exts[i].extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) ctx->perfSettingsSupported = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME)) ctx->colorScaleSupported = 1;
+        if (!strcmp(exts[i].extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME)) ctx->convertTimespecSupported = 1;
     }
     free(exts);
 
@@ -354,6 +355,9 @@ static int initXrInstance(XrCtx* ctx) {
     if (ctx->colorScaleSupported) {
         enableExt(enabledExts, &enabledCount, XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME);
     }
+    if (ctx->convertTimespecSupported) {
+        enableExt(enabledExts, &enabledCount, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+    }
     if (startFailKnob("instance")) {
         enableExt(enabledExts, &enabledCount, "XR_MOONLIGHT_no_such_extension");
     }
@@ -384,6 +388,14 @@ static int initXrInstance(XrCtx* ctx) {
         return 0;
     }
     probeDisplayExtensions(ctx);
+    if (ctx->convertTimespecSupported) {
+        XrResult tr = xrGetInstanceProcAddr(ctx->instance, "xrConvertTimeToTimespecTimeKHR",
+                                            (PFN_xrVoidFunction*)&ctx->pfnConvertTimeToTimespecTime);
+        if (XR_FAILED(tr) || ctx->pfnConvertTimeToTimespecTime == NULL) {
+            ctx->convertTimespecSupported = 0;
+            ctx->pfnConvertTimeToTimespecTime = NULL;
+        }
+    }
 
     // Which runtime we ended up on, since a report from a headset we do not
     // have starts with knowing what answered
@@ -813,12 +825,15 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         free(ctx->modelInput[i]);
         free(ctx->modelOutput[i]);
+        free(ctx->pairLuma[i]);
     }
+    depthLogoFree(&ctx->depthLogo);
     free(ctx->depthUploadBuf);
     free(ctx->depthNorm);
     free(ctx->depthTau);
     free(ctx->depthLow);
     free(ctx->depthScratch);
+    free(ctx->depthLogoFlat);
     free(ctx->depthColSums);
     free(ctx->depthSubRaw);
     free(ctx->depthSubTau);
@@ -916,6 +931,9 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
         pfnDeleteQueries(2, ctx->roomTimerQueries);
         if (ctx->modelPassReady) {
             pfnDeleteQueries(2, ctx->modelTimerQueries);
+        }
+        for (int s = 0; s < GPU_STAGE_RING_COUNT; s++) {
+            pfnDeleteQueries(GPU_TIMER_RING_SLOTS, ctx->gpuStageRings[s].queries);
         }
     }
 
@@ -1052,6 +1070,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->envResTier = envResTier;
     ctx->videoWidth = width;
     ctx->videoHeight = height;
+    atomic_init(&ctx->sourceVideoWidth, width);
+    atomic_init(&ctx->sourceVideoHeight, height);
     // The display is asked for a rate to match
     ctx->streamFps = fps;
     ctx->perfLevel = PERF_LEVEL_SUSTAINED_HIGH;
@@ -1077,12 +1097,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->depthDebug = depthDebug;
     ctx->sessionState = XR_SESSION_STATE_UNKNOWN;
     // The map is averaged per texel over 30 ms of real time, and the range it
-    // is normalised against over 150 ms, whatever rate the model runs at. A
-    // scene cut starts both again rather than smoothing across it.
+    // is normalised against over 800 ms widening / 1500 ms narrowing, whatever
+    // rate the model runs at. A scene cut starts both again rather than smoothing
+    // across it.
     ctx->depthTauMs = DEPTH_TAU_DEFAULT_MS;
     ctx->depthTauAlignedMs = DEPTH_TAU_ALIGNED_DEFAULT_MS;
     ctx->rangeTauMs = DEPTH_RANGE_TAU_DEFAULT_MS;
     ctx->depthCutLevel = 1;
+    atomic_init(&ctx->depthGammaPct, DEPTH_GAMMA_DEFAULT_PCT);
+    atomic_init(&ctx->depthLogoMaskEnabled, 1);
+    atomic_init(&ctx->depthConeEnabled, 0);
+    atomic_init(&ctx->depthAutoConvEnabled, depthAutoConvDefaultEnabled(ctx->localMedia));
+    depthAutoConvSnapTrackerInit(&ctx->depthStageSnapTracker);
+    atomic_init(&ctx->depthPlaybackPaused, 0);
+    atomic_init(&ctx->depthSeekSeq, 0);
     atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
     atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
     atomic_init(&ctx->depthAlignedOverride, -1);
@@ -1109,22 +1137,24 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     }
     for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
         ctx->alignDepthCrop[i] = depthCropFull();
+        ctx->alignDepthConv[i] = 0.5f;
         atomic_init(&ctx->alignDepthSeq[i], 0);
     }
     // 0.25 measured best on a captured frame: same 5 px edge as tighter
     // values with a tenth of the speckle
     ctx->upsampleSigmaR = 0.25f;
     ctx->upsampleEnabled = 1;
+    ctx->depthJbuBox = 1;
     ctx->occlusionEnabled = 1;
     // The warp's edges: sample held inside the frame, shift faded out over
-    // the last few pixels each side, and each eye's rectangle a texel clear
-    // of the seam between them. The cubic depth read is off: it measured 1.1
-    // to 1.3 ms of warp GPU time at 4K, which a 90 Hz stream cannot spare
-    // before anyone has seen it make a difference. Its property is there for
-    // the comparison.
+    // the last few pixels each side, each eye's rectangle a texel clear of the
+    // seam between them, and cubic B-spline depth reads (all Newton steps at
+    // <=1920 wide, last Newton step above 1920 to hold GPU budget at 4K).
     ctx->srcInsetOn = 1;
     ctx->edgeFadePx = EDGE_FADE_PX;
-    ctx->depthCubic = 0;
+    ctx->edgeFadeOverride = -1;
+    ctx->depthCubicOverride = -1;
+    ctx->warpCubic = 1;
     ctx->seamInset = 1;
     // Off until it earns its place in a blind comparison on device
     ctx->depthSharp = 0.0f;
@@ -1140,6 +1170,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // Only a placeholder: the first endFrame writes the real one, long before
     // there is any way to open the panel and read it
     ctx->separationCurrent = 0.005f;
+    ctx->warpSepClampEnabled = 1;
+    depthSepClampInit(&ctx->sepClamp);
+    ctx->eyeSeparationM = DEPTH_DEFAULT_IPD_M;
+    atomic_init(&ctx->separationEffBits, 0);
+    storeAtomicFloat(&ctx->separationEffBits, ctx->separationCurrent, memory_order_relaxed);
+    ctx->dmProjEnabled = 1;
+    ctx->dmProjMipEnabled = 1;
+    ctx->layerSamplingMode = LAYER_SAMPLING_AUTO;
+    ctx->layerSamplingLogged = -1;
     // MiDaS's pair and presets until Java hands down the running model's
     ctx->defaultSeparation = 0.005f;
     ctx->defaultConvergence = 0.5f;
@@ -1208,6 +1247,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // 16 percent.
     ctx->depthGlobal = 1.0f;
     ctx->convergence = convergence / 100.0f;
+    ctx->convergenceOverride = -1.0f;
+    ctx->activeConvergence = ctx->convergence;
+    atomic_init(&ctx->userConvergenceBits, 0);
+    atomic_init(&ctx->convergenceOverrideBits, 0);
+    atomic_init(&ctx->activeConvergenceBits, 0);
+    atomic_init(&ctx->activeConvergencePublished, 0);
+    storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+    storeAtomicFloat(&ctx->convergenceOverrideBits, -1.0f, memory_order_relaxed);
+    storeAtomicFloat(&ctx->activeConvergenceBits, ctx->convergence, memory_order_relaxed);
+    depthAutoConvInit(&ctx->autoConv, ctx->convergence);
     ctx->depthLocal = depthScale / 100.0f;
     ctx->sharpenMode = sharpenMode >= 0 && sharpenMode <= 2 ? sharpenMode : 0;
     ctx->supersampleMode = supersampleMode >= 0 && supersampleMode <= 2 ? supersampleMode : 0;
@@ -1246,6 +1295,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     atomic_init(&ctx->depthNewVideoSeq, 0);
     for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
         ctx->depthSlotCrop[i] = depthCropFull();
+        ctx->depthSlotConv[i] = 0.5f;
     }
     for (int i = 0; i < DEPTH_PAIRS; i++) {
         ctx->pairCrop[i] = depthCropFull();
@@ -1318,6 +1368,131 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetTexId(JNIEnv* env, jobject 
     return ctx != NULL ? (jint)ctx->oesTexture : 0;
 }
 
+#define XR_TIME_SRC_PROBING   0
+#define XR_TIME_SRC_TIMESPEC  1
+#define XR_TIME_SRC_MONOTONIC 2
+#define XR_TIME_SRC_BOOTTIME  3
+#define XR_TIME_SRC_FALLBACK  4
+#define XR_TIME_PROBE_REQUIRED 6
+#define XR_TIME_PROBE_MAX_ATTEMPTS 20
+
+// Converts OpenXR XrTime (predictedDisplayTime) to CLOCK_MONOTONIC nanoseconds
+// without introducing CPU wakeup jitter. Without XR_KHR_convert_timespec_time,
+// requires the candidate clock domain's lead offset to stay stable across
+// XR_TIME_PROBE_REQUIRED consecutive frames before locking, else falls back to
+// returning 0 (CPU nowNs behaviour). Logs once which path is used.
+static int64_t displayTimeToMonoNs(XrCtx* ctx, XrTime displayTime, int64_t monoRefNs) {
+    if (displayTime <= 0) {
+        return 0;
+    }
+    if (ctx->convertTimespecSupported && ctx->pfnConvertTimeToTimespecTime != NULL) {
+        struct timespec ts;
+        if (XR_SUCCEEDED(ctx->pfnConvertTimeToTimespecTime(ctx->instance, displayTime, &ts))) {
+            if (ctx->xrTimeSource != XR_TIME_SRC_TIMESPEC) {
+                ctx->xrTimeSource = XR_TIME_SRC_TIMESPEC;
+                LOGEV("predictedDisplayTime clock: XR_KHR_convert_timespec_time");
+            }
+            return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+        }
+    }
+
+    int64_t raw = (int64_t)displayTime;
+    if (ctx->xrTimeSource == XR_TIME_SRC_MONOTONIC) {
+        int64_t diff = raw - monoRefNs;
+        return (diff >= -100000000LL && diff <= 300000000LL) ? raw : 0;
+    }
+    if (ctx->xrTimeSource == XR_TIME_SRC_BOOTTIME) {
+#ifdef CLOCK_BOOTTIME
+        struct timespec tsBoot, tsMono;
+        if (clock_gettime(CLOCK_BOOTTIME, &tsBoot) == 0
+                && clock_gettime(CLOCK_MONOTONIC, &tsMono) == 0) {
+            int64_t bootNs = (int64_t)tsBoot.tv_sec * 1000000000LL + (int64_t)tsBoot.tv_nsec;
+            int64_t monoNs = (int64_t)tsMono.tv_sec * 1000000000LL + (int64_t)tsMono.tv_nsec;
+            int64_t diffBoot = raw - bootNs;
+            if (diffBoot >= -100000000LL && diffBoot <= 300000000LL) {
+                return raw - (bootNs - monoNs);
+            }
+        }
+#endif
+        return 0;
+    }
+    if (ctx->xrTimeSource == XR_TIME_SRC_FALLBACK) {
+        return 0;
+    }
+
+    // Probing phase: verify candidate MONOTONIC vs BOOTTIME stability over several frames.
+    // Evaluate BOTH domains; if both fall in the plausible window and differ by > 1 ms,
+    // the domain is ambiguous so fall back to CPU nowNs (log once).
+    int64_t diffMono = raw - monoRefNs;
+    int monoOk = (diffMono >= -50000000LL && diffMono <= 250000000LL) ? 1 : 0;
+    int bootOk = 0;
+    int64_t diffBoot = 0;
+    int64_t bootToMonoOffset = 0;
+#ifdef CLOCK_BOOTTIME
+    {
+        struct timespec tsBoot, tsMono;
+        if (clock_gettime(CLOCK_BOOTTIME, &tsBoot) == 0
+                && clock_gettime(CLOCK_MONOTONIC, &tsMono) == 0) {
+            int64_t bootNs = (int64_t)tsBoot.tv_sec * 1000000000LL + (int64_t)tsBoot.tv_nsec;
+            int64_t monoNs = (int64_t)tsMono.tv_sec * 1000000000LL + (int64_t)tsMono.tv_nsec;
+            bootToMonoOffset = bootNs - monoNs;
+            diffBoot = raw - bootNs;
+            bootOk = (diffBoot >= -50000000LL && diffBoot <= 250000000LL) ? 1 : 0;
+        }
+    }
+#endif
+    if (monoOk && bootOk && llabs(bootToMonoOffset) > 1000000LL) {
+        ctx->xrTimeSource = XR_TIME_SRC_FALLBACK;
+        LOGEV("predictedDisplayTime clock: fallback to CPU nowNs "
+              "(ambiguous MONOTONIC vs BOOTTIME, offset %.1f ms)",
+              bootToMonoOffset / 1e6);
+        return 0;
+    }
+
+    int cand = 0;
+    int64_t candLead = 0;
+    int64_t candMapped = 0;
+    if (monoOk) {
+        cand = XR_TIME_SRC_MONOTONIC;
+        candLead = diffMono;
+        candMapped = raw;
+    }
+    else if (bootOk) {
+        cand = XR_TIME_SRC_BOOTTIME;
+        candLead = diffBoot;
+        candMapped = raw - bootToMonoOffset;
+    }
+
+    if (cand != 0 && cand == ctx->xrTimeProbeCand
+            && llabs(candLead - ctx->xrTimeCandLeadNs) <= 20000000LL) {
+        ctx->xrTimeProbeStable++;
+        ctx->xrTimeCandLeadNs = (ctx->xrTimeCandLeadNs * 3 + candLead) / 4;
+        if (ctx->xrTimeProbeStable >= XR_TIME_PROBE_REQUIRED) {
+            ctx->xrTimeSource = cand;
+            LOGEV("predictedDisplayTime clock: %s (verified over %d frames, lead %.1f ms)",
+                  cand == XR_TIME_SRC_MONOTONIC ? "CLOCK_MONOTONIC" : "CLOCK_BOOTTIME",
+                  ctx->xrTimeProbeStable, ctx->xrTimeCandLeadNs / 1e6);
+            return candMapped;
+        }
+    }
+    else if (cand != 0) {
+        ctx->xrTimeProbeCand = cand;
+        ctx->xrTimeCandLeadNs = candLead;
+        ctx->xrTimeProbeStable = 1;
+    }
+    else {
+        ctx->xrTimeProbeCand = 0;
+        ctx->xrTimeProbeStable = 0;
+    }
+
+    if (++ctx->xrTimeProbeAttempts >= XR_TIME_PROBE_MAX_ATTEMPTS
+            && ctx->xrTimeSource == XR_TIME_SRC_PROBING) {
+        ctx->xrTimeSource = XR_TIME_SRC_FALLBACK;
+        LOGEV("predictedDisplayTime clock: fallback to CPU nowNs (no stable clock match)");
+    }
+    return 0;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeWaitBeginFrame(JNIEnv* env, jobject thiz, jlong handle) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
@@ -1364,16 +1539,29 @@ Java_com_limelight_binding_video_XrRenderer_nativeWaitBeginFrame(JNIEnv* env, jo
     }
 
     XrFrameState frameState = { XR_TYPE_FRAME_STATE };
+    int64_t waitStartNs = nowNs();
     if (!checkXr(xrWaitFrame(ctx->session, NULL, &frameState), "xrWaitFrame")) {
         runtimeEnded(ctx, "xrWaitFrame failed", lastFailedResult);
         return FRAME_EXIT;
     }
+    int64_t waitRetNs = nowNs();
     if (!checkXr(xrBeginFrame(ctx->session, NULL), "xrBeginFrame")) {
         runtimeEnded(ctx, "xrBeginFrame failed", lastFailedResult);
         return FRAME_EXIT;
     }
+    int64_t beginDoneNs = nowNs();
+
+    ctx->renderFrameSeq++;
+    ctx->frameProf.curWaitNs = waitRetNs - waitStartNs;
+    ctx->frameProf.curWaitToBeginNs = beginDoneNs - waitRetNs;
+    ctx->frameProf.curBeginDoneNs = beginDoneNs;
+    ctx->frameProf.curLatchJavaNs = 0;
+    ctx->frameProf.curAlignIngestNs = 0;
+    ctx->frameProf.curDepthCapNs = 0;
+    ctx->frameProf.curRoomWallNs = 0;
 
     ctx->predictedDisplayTime = frameState.predictedDisplayTime;
+    ctx->predictedDisplayMonoNs = displayTimeToMonoNs(ctx, frameState.predictedDisplayTime, waitRetNs);
     ctx->shouldRender = frameState.shouldRender;
     displayFrameBegun(ctx, &frameState);
     return FRAME_RENDER;

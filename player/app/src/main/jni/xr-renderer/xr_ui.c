@@ -683,6 +683,8 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
             // Whole percent, same reason
             int units = (int)roundf(t * 100.0f);
             ctx->convergence = units / 100.0f;
+            storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+            ctx->warpRedraw = 1;
         }
         return;
     }

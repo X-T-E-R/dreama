@@ -384,6 +384,11 @@
     <string name="settings_depth_quality_sub">流畅优先减少发热与掉帧，画质优先提高深度刷新频率</string>
     <string name="settings_depth_smooth">流畅优先</string>
     <string name="settings_depth_quality">画质优先</string>
+    <string name="settings_depth_backend_title">深度计算</string>
+    <string name="settings_depth_backend_sub">自动会按头显选择更流畅的方式</string>
+    <string name="settings_depth_backend_auto">自动</string>
+    <string name="settings_depth_backend_cpu">处理器</string>
+    <string name="settings_depth_backend_gpu">图形处理器</string>
     <string name="settings_depth_aligned_title">深度逐帧对齐</string>
     <string name="settings_depth_aligned_sub">本地、网盘、DLNA 与插件点播时为每帧匹配对应深度图，减少运动重影（下次播放生效）</string>
     <string name="settings_sharpening_title">画面锐化</string>
@@ -853,9 +858,12 @@
     <string name="vr_dmzone_readout_gap_overlap">↕ 压住画面 %1$s° · 宽 %2$d° · %3$d 行</string>
     <string name="vr_dmzone_readout_rows">☰ %1$d 行 · 宽 %2$d° · 离画面 %3$s°</string>
     <string name="vr_dmzone_readout_rows_overlap">☰ %1$d 行 · 宽 %2$d° · 压住画面 %3$s°</string>
+    <string name="vr_dmzone_readout_surround_pos">◎ 仰角 %1$s° · 距离 %2$s m</string>
+    <string name="vr_dmzone_readout_surround_dist">↕ 距离 %1$s m · 仰角 %2$s°</string>
     <string name="vr_toast_dmzone_hover_hint">按住握把拖动 · 推摇杆改宽度和行数</string>
     <string name="vr_toast_dmzone_hover_hint_cross">推摇杆改宽度</string>
     <string name="vr_toast_dmzone_hover_hint_strip">按住握把拖动 · 推摇杆改宽度和行数</string>
+    <string name="vr_toast_dmzone_hover_hint_surround">按住扳机拖动位置 · 推摇杆调远近</string>
     <string name="vr_toast_dmzone_undone">已恢复弹幕区位置</string>
     <string name="vr_toast_dmzone_migrated">弹幕现在从屏幕外飞过来 · 在调色板弹幕页可以改回屏内</string>
 

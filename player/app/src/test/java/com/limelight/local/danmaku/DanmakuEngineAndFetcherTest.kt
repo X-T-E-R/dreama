@@ -2092,14 +2092,14 @@ class DanmakuEngineAndFetcherTest {
         assertTrue(scrollItem.velNormPerSec < 0.0f)
         assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
 
-        // R7: Surround glyphs are pre-compensated horizontally by 1 / cos(centerElev) (~1.1326 at -28 deg)
-        // so the viewer sees exact 1:1 visual aspect ratio (wNorm * 150 * cos(-28 deg) == widthDeg)!
+        // Conical surround band has midline arc radius r * cos(centerElev), so glyphs pre-scale
+        // horizontally by 1 / cos(centerElev) to maintain exact 1:1 visual aspect ratio.
         val cos28 = kotlin.math.cos(Math.toRadians(-28.0)).toFloat()
         assertEquals(scrollItem.widthDeg, scrollItem.wNorm * 150.0f * cos28, 1e-3f)
         assertEquals(topItem.widthDeg, topItem.wNorm * 150.0f * cos28, 1e-3f)
         assertEquals(botItem.widthDeg, botItem.wNorm * 150.0f * cos28, 1e-3f)
 
-        // Lowered screen pushes surround band down below -28 deg -> larger cos compensation keeps 1:1 aspect!
+        // Lowered screen pushes conical surround band down below -28 deg -> larger cos compensation keeps 1:1 aspect
         val lowClock = VirtualClock(0L)
         val lowEngine = DanmakuEngine(lowClock)
         lowEngine.updateScreenContext(
@@ -2164,5 +2164,69 @@ class DanmakuEngineAndFetcherTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun manualSurroundSphereRadiusKeepsAngularGlyphSizeConstantAcross08To60Meters() {
+        // On the viewer-centred surround sphere, changing radius r in [0.8..6.0] m changes ONLY
+        // real stereo depth (vergence) while glyph angular size, track height, widthDeg (150°),
+        // texW/texH, and angular scroll speed stay bit-for-bit constant.
+        var refFontDeg = -1.0f
+        var refZoneH = -1.0f
+        var refHorizScale = -1.0f
+        var refItemWNorm = -1.0f
+        var refItemHNorm = -1.0f
+        for (r in floatArrayOf(0.8f, 1.8f, 3.5f, 6.0f)) {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            eng.updateScreenContext(
+                fovDeg = 50.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = true, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+            )
+            val s = DanmakuSettings(
+                position = DanmakuPosition.SURROUND,
+                rows = 3,
+                sizeTier = TextSizeTier.MEDIUM,
+                surroundManual = true,
+                surroundAzOffsetDeg = 45.0f,
+                surroundElevDeg = 35.0f, // above eye level!
+                surroundRadiusM = r,
+            )
+            eng.updateSettings(s)
+            val m = eng.computeLayoutMetrics()
+            assertEquals(DanmakuPosition.SURROUND, m.effectivePos)
+            assertEquals(150.0f, m.zoneWidthDeg, 1e-4f)
+            val z = m.zoneLayout!!
+            assertEquals(35.0f, 0.5f * (z.topElevDeg + z.botElevDeg), 1e-3f)
+            assertEquals(r, z.surroundRadiusM, 1e-4f)
+
+            val bands = DanmakuDepthMath.computeDepthBands(0.0f, s, 3.0f)
+            assertEquals(r, bands.midDistM, 1e-4f)
+            assertEquals(0.0f, bands.midPhiDeg, 1e-4f)
+
+            eng.ingestWindowItems(listOf(DanmakuRawItem(1L, 100L, "球面环绕弹幕测试", mode = DanmakuMode.SCROLL)), 0)
+            eng.step(0L)
+            clock.advance(100L)
+            eng.step(100L)
+            val item = eng.activeItems.firstOrNull { !it.isPreview }
+            assertNotNull(item)
+            if (refFontDeg < 0.0f) {
+                refFontDeg = m.fontDeg
+                refZoneH = m.zoneHeightDeg
+                refHorizScale = m.horizAspectScale
+                refItemWNorm = item!!.wNorm
+                refItemHNorm = item.hNormInArea
+            } else {
+                assertEquals(refFontDeg, m.fontDeg, 1e-5f)
+                assertEquals(refZoneH, m.zoneHeightDeg, 1e-5f)
+                assertEquals(refHorizScale, m.horizAspectScale, 1e-5f)
+                assertEquals(refItemWNorm, item!!.wNorm, 1e-5f)
+                assertEquals(refItemHNorm, item.hNormInArea, 1e-5f)
+            }
+        }
+        // Horizontal compensation stays exact all the way to ±70° (widened from ±65°)
+        val expected70 = 1.0f / kotlin.math.cos(Math.toRadians(70.0)).toFloat()
+        assertEquals(expected70, DanmakuDepthMath.surroundHorizScale(70.0f), 1e-4f)
+        assertEquals(expected70, DanmakuDepthMath.surroundHorizScale(-70.0f), 1e-4f)
     }
 }

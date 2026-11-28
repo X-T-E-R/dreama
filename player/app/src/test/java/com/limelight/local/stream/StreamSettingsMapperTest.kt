@@ -54,6 +54,7 @@ class StreamSettingsMapperTest {
         assertEquals(GamepadToggleShortcut.fromXrCode(cfg.vrGamepadToggle), snap.gamepadShortcut)
 
         assertEquals(cfg.vrDepthRate, snap.actualDepthRate)
+        assertEquals(cfg.vrDepthBackend, snap.depthBackend.prefValue)
         assertEquals(cfg.vrDepthAligned, snap.depthAligned)
         assertEquals(cfg.vrDepthRate >= XrShared.DEPTH_RATE_DEFAULT, snap.depthQuality == DepthQualityMode.QUALITY)
         assertEquals(cfg.vrDepthMode == XrShared.DEPTH_MODE_OFF, snap.depthStrength == DepthStrength.OFF)
@@ -111,7 +112,8 @@ class StreamSettingsMapperTest {
         assertEquals(GamepadToggleShortcut.MENU_GRIP, nonGen1Ui.gamepadShortcut)
         assertEquals(DepthStrength.STANDARD, nonGen1Ui.depthStrength)
         assertEquals(DepthQualityMode.QUALITY, nonGen1Ui.depthQuality)
-        assertFalse(nonGen1Ui.depthAligned)
+        assertEquals(DepthBackendMode.AUTO, nonGen1Ui.depthBackend)
+        assertTrue(nonGen1Ui.depthAligned)
         assertTrue(nonGen1Ui.sharpening)
         assertFalse(nonGen1Ui.supersampling)
         assertEquals(ScreenSizePreset.MEDIUM, nonGen1Ui.screenSize)
@@ -144,6 +146,8 @@ class StreamSettingsMapperTest {
         assertEquals(gen1Cfg.bitrate, gen1Ui.actualBitrateKbps)
         assertFalse("Gen1 72 fps default must NOT trigger 3D lag warning", gen1Ui.warn3dLag)
         assertEquals(DepthQualityMode.SMOOTH, gen1Ui.depthQuality)
+        assertEquals(DepthBackendMode.AUTO, gen1Ui.depthBackend)
+        assertTrue(gen1Ui.depthAligned)
     }
 
     @Test
@@ -317,7 +321,8 @@ class StreamSettingsMapperTest {
         StreamSettingsMapper.setFlipFaceButtons(store, true)
         StreamSettingsMapper.setGamepadShortcut(store, GamepadToggleShortcut.STICKS)
         StreamSettingsMapper.setDepthQuality(store, DepthQualityMode.SMOOTH)
-        StreamSettingsMapper.setDepthAligned(store, true)
+        StreamSettingsMapper.setDepthBackend(store, DepthBackendMode.CPU)
+        StreamSettingsMapper.setDepthAligned(store, false)
         StreamSettingsMapper.setSharpening(store, false)
         StreamSettingsMapper.setSupersampling(store, true)
         StreamSettingsMapper.setScreenSize(store, ScreenSizePreset.GIANT)
@@ -343,8 +348,17 @@ class StreamSettingsMapperTest {
         assertTrue(snap.flipFaceButtons)
         assertEquals(GamepadToggleShortcut.STICKS, snap.gamepadShortcut)
         assertEquals(DepthQualityMode.SMOOTH, snap.depthQuality)
-        assertTrue(snap.depthAligned)
+        assertEquals(DepthBackendMode.CPU, snap.depthBackend)
+        assertFalse(snap.depthAligned)
         assertEquals(XrShared.DEPTH_RATE_GEN1, store.getInt(StreamSettingsMapper.KEY_DEPTH_RATE, -1))
+
+        StreamSettingsMapper.setDepthBackend(store, DepthBackendMode.GPU)
+        assertExactParityWithPreferenceConfiguration(store, isGen1 = false)
+        assertEquals(DepthBackendMode.GPU, StreamSettingsMapper.read(store, isGen1Headset = true).depthBackend)
+
+        store.putString(StreamSettingsMapper.KEY_DEPTH_BACKEND, "bogus")
+        assertExactParityWithPreferenceConfiguration(store, isGen1 = true)
+        assertEquals(DepthBackendMode.AUTO, StreamSettingsMapper.read(store, isGen1Headset = true).depthBackend)
         assertFalse(snap.sharpening)
         assertTrue(snap.supersampling)
         assertEquals(ScreenSizePreset.GIANT, snap.screenSize)

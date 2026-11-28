@@ -139,6 +139,15 @@ void lowPass(const float* src, float* dst, float* scratch, float* colSums, int w
     boxBlurV(scratch, dst, w, h, ry, colSums);
 }
 
+void depthBoxBlur(const float* src, float* dst, float* scratch, float* colSums,
+                  int w, int h, int rx, int ry) {
+    if (src == NULL || dst == NULL || scratch == NULL || colSums == NULL || w <= 0 || h <= 0) {
+        return;
+    }
+    boxBlurH(src, scratch, w, h, rx);
+    boxBlurV(scratch, dst, w, h, ry, colSums);
+}
+
 int depthSizeOk(int w, int h) {
     return w >= 64 && h >= 64 && w <= DEPTH_TEX_W_MAX && h <= DEPTH_TEX_H_MAX
             && w % 8 == 0 && h % 8 == 0;
@@ -176,9 +185,47 @@ void depthRangeStep(DepthRange* r, float lo, float hi, float dtSec, float tauSec
         r->valid = 1;
         return;
     }
-    float a = depthTauAlpha(dtSec, tauSec);
-    r->lo += a * (lo - r->lo);
-    r->hi += a * (hi - r->hi);
+    float tauNarrow = tauSec * DEPTH_RANGE_TAU_NARROW_MULT;
+    // Asymmetric range EMA: widening (lo falling or hi rising) uses tauSec
+    // (default 800 ms); narrowing uses 1.875x (default 1500 ms) so a transient
+    // near object entering does not pump the background depth.
+    float aLo = depthTauAlpha(dtSec, lo < r->lo ? tauSec : tauNarrow);
+    float aHi = depthTauAlpha(dtSec, hi > r->hi ? tauSec : tauNarrow);
+    r->lo += aLo * (lo - r->lo);
+    r->hi += aHi * (hi - r->hi);
+}
+
+void depthConeH(const float* src, float* dst, int w, int h, int radius, float slope) {
+    if (src == NULL || dst == NULL || w <= 0 || h <= 0) {
+        return;
+    }
+    if (radius <= 0 || !(slope > 0.0f)) {
+        if (dst != src) {
+            memcpy(dst, src, (size_t)w * (size_t)h * sizeof(float));
+        }
+        return;
+    }
+    for (int y = 0; y < h; y++) {
+        const float* s = src + (size_t)y * (size_t)w;
+        float* d = dst + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            float best = s[x];
+            for (int t = 1; t <= radius; t++) {
+                float pen = slope * (float)t;
+                int xl = x - t;
+                if (xl < 0) xl = 0;
+                int xr = x + t;
+                if (xr >= w) xr = w - 1;
+                float vl = s[xl] - pen;
+                float vr = s[xr] - pen;
+                if (vl > best) best = vl;
+                if (vr > best) best = vr;
+            }
+            if (best < 0.0f) best = 0.0f;
+            if (best > 1.0f) best = 1.0f;
+            d[x] = best;
+        }
+    }
 }
 
 float depthRangeScale(const DepthRange* r) {
@@ -1215,6 +1262,7 @@ void depthTauRemap(float* emaBuf, float* scratch, int w, int h, int bottomUp,
 float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int h,
                                              float vTopFrac, float vBotFrac,
                                              float fallbackLo, float rangeLo, float rangeScale,
+                                             float gamma,
                                              float convergence, float separation,
                                              float screenFovDeg) {
     if (rawTopDown == NULL || w <= 0 || h <= 0 || separation <= 0.0f || screenFovDeg <= 1.0f) {
@@ -1234,7 +1282,11 @@ float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int
     if (yMinGl >= yMaxGl) {
         return 0.0f;
     }
-    int bins[256];
+    // Because n -> pow(n, gamma) is strictly increasing on [0, 1] for gamma > 0,
+    // Q_98(pow(n, gamma)) == pow(Q_98(n), gamma). Binning linearly into 1024 bins
+    // and applying depthApplyGamma once to d98 avoids ~70k per-pixel powf() calls
+    // while giving 4x finer resolution than 256 bins.
+    int bins[1024];
     memset(bins, 0, sizeof(bins));
     int total = 0;
     for (int yGl = yMinGl; yGl < yMaxGl; yGl++) {
@@ -1243,9 +1295,9 @@ float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int
             float v = (depthRead(row[x], fallbackLo) - rangeLo) * rangeScale;
             if (v < 0.0f) v = 0.0f;
             if (v > 1.0f) v = 1.0f;
-            int b = (int)(v * 255.0f + 0.5f);
+            int b = (int)(v * 1023.0f + 0.5f);
             if (b < 0) b = 0;
-            if (b >= 256) b = 255;
+            if (b >= 1024) b = 1023;
             bins[b]++;
             total++;
         }
@@ -1256,14 +1308,14 @@ float overlayHistogram98PercentileRawTopDown(const float* rawTopDown, int w, int
     int targetCount = (total * 98 + 99) / 100;
     int accum = 0;
     int p98Bin = 0;
-    for (int b = 0; b < 256; b++) {
+    for (int b = 0; b < 1024; b++) {
         accum += bins[b];
         if (accum >= targetCount) {
             p98Bin = b;
             break;
         }
     }
-    float d98 = (float)p98Bin / 255.0f;
+    float d98 = depthApplyGamma((float)p98Bin / 1023.0f, gamma);
     float popOutNorm = d98 - convergence;
     if (popOutNorm <= 0.0f) {
         return 0.0f;
@@ -1502,6 +1554,1381 @@ void depthRgbaToRgbFloat(const unsigned char* rgbaBottomUp, float* rgbTopDown, i
 #endif
 }
 
+void depthRgbaToLumaU8(const unsigned char* rgbaBottomUp, uint8_t* lumaBottomUp, int w, int h) {
+    if (rgbaBottomUp == NULL || lumaBottomUp == NULL || w <= 0 || h <= 0) {
+        return;
+    }
+    const int count = w * h;
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x8_t wr = vdup_n_u8(77);
+    const uint8x8_t wg = vdup_n_u8(150);
+    const uint8x8_t wb = vdup_n_u8(29);
+    for (; i + 8 <= count; i += 8) {
+        uint8x8x4_t px = vld4_u8(rgbaBottomUp + (size_t)i * 4u);
+        uint16x8_t acc = vmull_u8(px.val[0], wr);
+        acc = vmlal_u8(acc, px.val[1], wg);
+        acc = vmlal_u8(acc, px.val[2], wb);
+        vst1_u8(lumaBottomUp + i, vrshrn_n_u16(acc, 8));
+    }
+#endif
+    for (; i < count; i++) {
+        const unsigned char* p = rgbaBottomUp + (size_t)i * 4u;
+        lumaBottomUp[i] = (uint8_t)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
+    }
+}
+
+int depthLogoAlloc(DepthLogoState* st, int w, int h) {
+    if (st == NULL || w <= 0 || h <= 0) {
+        return 0;
+    }
+    memset(st, 0, sizeof(*st));
+    const size_t count = (size_t)w * (size_t)h;
+    const size_t maxDim = (size_t)(w > h ? w : h);
+    st->w = w;
+    st->h = h;
+    st->mean = malloc(count * sizeof(float));
+    st->dev = malloc(count * sizeof(float));
+    st->bufA = malloc(count);
+    st->bufB = malloc(count);
+    st->lastValid = malloc(count);
+    st->weight = calloc(count, 1);
+    st->rowScratch = malloc(maxDim);
+    st->rowFlags = malloc((size_t)h);
+    st->dilRowFlags = malloc((size_t)h);
+    if (st->mean == NULL || st->dev == NULL || st->bufA == NULL || st->bufB == NULL
+            || st->lastValid == NULL || st->weight == NULL || st->rowScratch == NULL
+            || st->rowFlags == NULL || st->dilRowFlags == NULL) {
+        depthLogoFree(st);
+        return 0;
+    }
+    return 1;
+}
+
+void depthLogoFree(DepthLogoState* st) {
+    if (st == NULL) {
+        return;
+    }
+    free(st->mean);
+    free(st->dev);
+    free(st->bufA);
+    free(st->bufB);
+    free(st->lastValid);
+    free(st->weight);
+    free(st->rowScratch);
+    free(st->rowFlags);
+    free(st->dilRowFlags);
+    memset(st, 0, sizeof(*st));
+}
+
+void depthLogoReset(DepthLogoState* st) {
+    if (st == NULL) {
+        return;
+    }
+    st->seeded = 0;
+    st->elapsedSec = 0.0f;
+    st->fade = 0.0f;
+    st->hasLastValid = 0;
+    st->weightNonZero = 0;
+    if (st->w > 0 && st->h > 0) {
+        const size_t count = (size_t)st->w * (size_t)st->h;
+        if (st->lastValid != NULL) {
+            memset(st->lastValid, 0, count);
+        }
+        if (st->weight != NULL) {
+            memset(st->weight, 0, count);
+        }
+    }
+}
+
+void depthLogoRemapCrop(DepthLogoState* st, float* scratch,
+                        DepthCropRect prevCrop, DepthCropRect curCrop) {
+    if (st == NULL || scratch == NULL || !st->seeded || st->mean == NULL || st->dev == NULL
+            || depthCropEqual(prevCrop, curCrop)) {
+        return;
+    }
+    depthTauRemap(st->mean, scratch, st->w, st->h, 1, prevCrop, curCrop);
+    depthTauRemap(st->dev, scratch, st->w, st->h, 1, prevCrop, curCrop);
+    // Active-picture coordinates just shifted: drop pre-crop mask immediately so
+    // it cannot fade out at stale screen coordinates.
+    st->hasLastValid = 0;
+    st->fade = 0.0f;
+    st->weightNonZero = 0;
+    const size_t count = (size_t)st->w * (size_t)st->h;
+    if (st->lastValid != NULL) {
+        memset(st->lastValid, 0, count);
+    }
+    if (st->weight != NULL) {
+        memset(st->weight, 0, count);
+    }
+}
+
+// Scales src[0..count-1] by fadeQ/256 into dst and returns 1 iff any output byte is > 0.
+static int scaleLogoWeight(const uint8_t* src, uint8_t* dst, int count, int fadeQ) {
+    if (fadeQ <= 0) {
+        memset(dst, 0, (size_t)count);
+        return 0;
+    }
+    if (fadeQ >= 256) {
+        if (dst != src) {
+            memcpy(dst, src, (size_t)count);
+        }
+        int i = 0;
+        uint8_t any = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint8x16_t acc = vdupq_n_u8(0);
+        for (; i + 16 <= count; i += 16) {
+            acc = vorrq_u8(acc, vld1q_u8(dst + i));
+        }
+        uint64x2_t acc64 = vreinterpretq_u64_u8(acc);
+        if ((vgetq_lane_u64(acc64, 0) | vgetq_lane_u64(acc64, 1)) != 0u) {
+            any = 1;
+        }
+#endif
+        for (; i < count; i++) {
+            any |= dst[i];
+        }
+        return any != 0 ? 1 : 0;
+    }
+    int i = 0;
+    uint8_t any = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint16x8_t fq = vdupq_n_u16((uint16_t)fadeQ);
+    uint8x8_t acc = vdup_n_u8(0);
+    for (; i + 8 <= count; i += 8) {
+        uint16x8_t v = vmovl_u8(vld1_u8(src + i));
+        uint16x8_t prod = vmulq_u16(v, fq);
+        uint8x8_t out = vrshrn_n_u16(prod, 8);
+        vst1_u8(dst + i, out);
+        acc = vorr_u8(acc, out);
+    }
+    if (vget_lane_u64(vreinterpret_u64_u8(acc), 0) != 0u) {
+        any = 1;
+    }
+#endif
+    for (; i < count; i++) {
+        uint8_t out = (uint8_t)(((unsigned)src[i] * (unsigned)fadeQ + 128u) >> 8);
+        dst[i] = out;
+        any |= out;
+    }
+    return any != 0 ? 1 : 0;
+}
+
+// Lookup table for 7x7 box sum s in [0..49] -> clamp((s / 49) * 1.5, 0, 1) * 255.
+static const uint8_t LOGO_FEATHER_LUT[50] = {
+      0,   8,  16,  23,  31,  39,  47,  55,  62,  70,
+     78,  86,  94, 101, 109, 117, 125, 133, 141, 148,
+    156, 164, 172, 180, 187, 195, 203, 211, 219, 226,
+    234, 242, 250, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+};
+
+int depthLogoStep(DepthLogoState* st, const uint8_t* lumaBottomUp,
+                  float dtSec, int enabled, int paused) {
+    if (st == NULL || lumaBottomUp == NULL || st->mean == NULL || st->w <= 0 || st->h <= 0) {
+        return 0;
+    }
+    // When disabled (e.g. debug.dreama.depth.logomask=0), skip the detector
+    // entirely including Pass 1 EMA/histogram work.
+    if (!enabled) {
+        if (st->seeded || st->weightNonZero || st->fade > 0.0f || st->hasLastValid) {
+            depthLogoReset(st);
+        }
+        return 0;
+    }
+    const int w = st->w;
+    const int h = st->h;
+    const int count = w * h;
+    const float inv255 = 1.0f / 255.0f;
+
+    float dt = dtSec;
+    if (!(dt > 0.0f)) dt = 0.0f;
+    if (dt > 1.0f) dt = 1.0f;
+
+    if (!st->seeded) {
+        if (paused) {
+            return 0;
+        }
+        for (int i = 0; i < count; i++) {
+            st->mean[i] = (float)lumaBottomUp[i] * inv255;
+            st->dev[i] = DEPTH_LOGO_SEED_DEV;
+        }
+        st->seeded = 1;
+        st->elapsedSec = 0.0f;
+        st->fade = 0.0f;
+        st->hasLastValid = 0;
+        if (st->weightNonZero) {
+            memset(st->weight, 0, (size_t)count);
+            st->weightNonZero = 0;
+        }
+        return 0;
+    }
+
+    // While paused, freeze mean/dev EMA and warmup clock so a paused frame does
+    // not turn the whole picture static, and fade out any active mask over 1 s.
+    if (paused) {
+        if (st->fade > 0.0f && dt > 0.0f) {
+            st->fade -= dt / DEPTH_LOGO_FADE_SEC;
+            if (st->fade < 0.0f) st->fade = 0.0f;
+        }
+        if (st->fade > 0.0f && st->hasLastValid) {
+            int fadeQ = (int)(st->fade * 256.0f + 0.5f);
+            st->weightNonZero = scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
+        }
+        else {
+            if (st->weightNonZero) {
+                memset(st->weight, 0, (size_t)count);
+                st->weightNonZero = 0;
+            }
+        }
+        return st->weightNonZero;
+    }
+
+    // Pass 1: EMA (tau = 8 s) of luma and per-texel |luma - mean|, fused with a
+    // 512-bin deviation histogram (0.001 resolution; stride-4 subsampled on maps
+    // >= 64x64 -> 128x72 = 9,216 samples, matching DEPTH_STATS_STRIDE) when active.
+    const float alpha = dt > 0.0f ? (1.0f - expf(-dt / DEPTH_LOGO_TAU_SEC)) : 0.0f;
+    st->elapsedSec += dt;
+    const int needMask = (st->elapsedSec >= DEPTH_LOGO_WARMUP_SEC);
+    const int histStride = (w >= 64 && h >= 64) ? DEPTH_STATS_STRIDE : 1;
+    const int histOff = histStride > 1 ? (histStride / 2) : 0;
+
+    int hist[512];
+    int histSamples = 0;
+    if (needMask) {
+        memset(hist, 0, sizeof(hist));
+    }
+
+    float* mean = st->mean;
+    float* dev = st->dev;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vInv255 = vdupq_n_f32(inv255);
+    const float32x4_t vAlpha = vdupq_n_f32(alpha);
+    const float32x4_t vSeedDev = vdupq_n_f32(DEPTH_LOGO_SEED_DEV);
+#endif
+    for (int y = 0; y < h; y++) {
+        const uint8_t* lRow = lumaBottomUp + (size_t)y * (size_t)w;
+        float* mRow = mean + (size_t)y * (size_t)w;
+        float* dRow = dev + (size_t)y * (size_t)w;
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 8 <= w; x += 8) {
+            uint16x8_t u16 = vmovl_u8(vld1_u8(lRow + x));
+            float32x4_t l0 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16))), vInv255);
+            float32x4_t l1 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16))), vInv255);
+
+            float32x4_t m0 = vld1q_f32(mRow + x);
+            float32x4_t v0 = vld1q_f32(dRow + x);
+            uint32x4_t fin0 = vandq_u32(vceqq_f32(m0, m0), vceqq_f32(v0, v0));
+            float32x4_t diff0 = vabdq_f32(l0, m0);
+            v0 = vbslq_f32(fin0, vmlaq_f32(v0, vAlpha, vsubq_f32(diff0, v0)), vSeedDev);
+            m0 = vbslq_f32(fin0, vmlaq_f32(m0, vAlpha, vsubq_f32(l0, m0)), l0);
+            vst1q_f32(mRow + x, m0);
+            vst1q_f32(dRow + x, v0);
+
+            float32x4_t m1 = vld1q_f32(mRow + x + 4);
+            float32x4_t v1 = vld1q_f32(dRow + x + 4);
+            uint32x4_t fin1 = vandq_u32(vceqq_f32(m1, m1), vceqq_f32(v1, v1));
+            float32x4_t diff1 = vabdq_f32(l1, m1);
+            v1 = vbslq_f32(fin1, vmlaq_f32(v1, vAlpha, vsubq_f32(diff1, v1)), vSeedDev);
+            m1 = vbslq_f32(fin1, vmlaq_f32(m1, vAlpha, vsubq_f32(l1, m1)), l1);
+            vst1q_f32(mRow + x + 4, m1);
+            vst1q_f32(dRow + x + 4, v1);
+        }
+#endif
+        for (; x < w; x++) {
+            float l = (float)lRow[x] * inv255;
+            float m = mRow[x];
+            float v = dRow[x];
+            if (!isfinite(m) || !isfinite(v)) {
+                m = l;
+                v = DEPTH_LOGO_SEED_DEV;
+            }
+            else {
+                float d = fabsf(l - m);
+                v += alpha * (d - v);
+                m += alpha * (l - m);
+            }
+            mRow[x] = m;
+            dRow[x] = v;
+        }
+        if (needMask && (histStride == 1 || (y % histStride) == histOff)) {
+            for (int hx = histOff; hx < w; hx += histStride) {
+                int b = (int)(dRow[hx] * 1000.0f);
+                if (b < 0) b = 0;
+                if (b > 511) b = 511;
+                hist[b]++;
+                histSamples++;
+            }
+        }
+    }
+
+    int maskValid = 0;
+    if (needMask && histSamples > 0) {
+        // Median deviation from 512-bin histogram
+        const int half = histSamples / 2;
+        int acc = 0;
+        int medBin = 511;
+        for (int b = 0; b < 512; b++) {
+            acc += hist[b];
+            if (acc > half) {
+                medBin = b;
+                break;
+            }
+        }
+        const float medDev = ((float)medBin + 0.5f) * 0.001f;
+
+        if (medDev >= DEPTH_LOGO_MED_DEV_FLOOR) {
+            // Pass 2: gradient magnitude of temporal mean > 0.06 (max(|gx|, |gy|) > 0.06)
+            // fused with horizontal 5-wide zero-padded max-pool (OR) into bufA (edgeH).
+            uint8_t* edgeH = st->bufA;
+            uint8_t* edgeRow = st->rowScratch;
+            for (int y = 0; y < h; y++) {
+                const float* mRow = mean + (size_t)y * (size_t)w;
+                const float* mNext = (y + 1 < h) ? (mRow + w) : mRow;
+                int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                const float32x4_t vThresh = vdupq_n_f32(DEPTH_LOGO_EDGE_THRESH);
+                const uint8x16_t vOne = vdupq_n_u8(1);
+                for (; x + 16 < w; x += 16) {
+                    float32x4_t g0 = vmaxq_f32(vabdq_f32(vld1q_f32(mRow + x + 1), vld1q_f32(mRow + x + 0)),
+                                               vabdq_f32(vld1q_f32(mNext + x + 0), vld1q_f32(mRow + x + 0)));
+                    float32x4_t g1 = vmaxq_f32(vabdq_f32(vld1q_f32(mRow + x + 5), vld1q_f32(mRow + x + 4)),
+                                               vabdq_f32(vld1q_f32(mNext + x + 4), vld1q_f32(mRow + x + 4)));
+                    float32x4_t g2 = vmaxq_f32(vabdq_f32(vld1q_f32(mRow + x + 9), vld1q_f32(mRow + x + 8)),
+                                               vabdq_f32(vld1q_f32(mNext + x + 8), vld1q_f32(mRow + x + 8)));
+                    float32x4_t g3 = vmaxq_f32(vabdq_f32(vld1q_f32(mRow + x + 13), vld1q_f32(mRow + x + 12)),
+                                               vabdq_f32(vld1q_f32(mNext + x + 12), vld1q_f32(mRow + x + 12)));
+                    uint16x8_t n01 = vcombine_u16(vmovn_u32(vcgtq_f32(g0, vThresh)),
+                                                  vmovn_u32(vcgtq_f32(g1, vThresh)));
+                    uint16x8_t n23 = vcombine_u16(vmovn_u32(vcgtq_f32(g2, vThresh)),
+                                                  vmovn_u32(vcgtq_f32(g3, vThresh)));
+                    uint8x16_t bits = vandq_u8(vcombine_u8(vmovn_u16(n01), vmovn_u16(n23)), vOne);
+                    vst1q_u8(edgeRow + x, bits);
+                }
+#endif
+                for (; x < w; x++) {
+                    float gx = (x + 1 < w) ? fabsf(mRow[x + 1] - mRow[x]) : 0.0f;
+                    float gy = fabsf(mNext[x] - mRow[x]);
+                    edgeRow[x] = (gx > DEPTH_LOGO_EDGE_THRESH || gy > DEPTH_LOGO_EDGE_THRESH)
+                            ? 1u : 0u;
+                }
+
+                uint8_t* outRow = edgeH + (size_t)y * (size_t)w;
+                if (w < 5) {
+                    for (int xi = 0; xi < w; xi++) {
+                        uint8_t o = 0;
+                        int x0 = xi - 2 < 0 ? 0 : xi - 2;
+                        int x1 = xi + 2 >= w ? w - 1 : xi + 2;
+                        for (int k = x0; k <= x1; k++) o |= edgeRow[k];
+                        outRow[xi] = o;
+                    }
+                }
+                else {
+                    outRow[0] = edgeRow[0] | edgeRow[1] | edgeRow[2];
+                    outRow[1] = edgeRow[0] | edgeRow[1] | edgeRow[2] | edgeRow[3];
+                    int xi = 2;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    for (; xi + 16 <= w - 2; xi += 16) {
+                        uint8x16_t a0 = vld1q_u8(edgeRow + xi - 2);
+                        uint8x16_t a1 = vld1q_u8(edgeRow + xi - 1);
+                        uint8x16_t a2 = vld1q_u8(edgeRow + xi);
+                        uint8x16_t a3 = vld1q_u8(edgeRow + xi + 1);
+                        uint8x16_t a4 = vld1q_u8(edgeRow + xi + 2);
+                        vst1q_u8(outRow + xi,
+                                 vorrq_u8(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3)), a4));
+                    }
+#endif
+                    for (; xi < w - 2; xi++) {
+                        outRow[xi] = edgeRow[xi - 2] | edgeRow[xi - 1] | edgeRow[xi]
+                                | edgeRow[xi + 1] | edgeRow[xi + 2];
+                    }
+                    outRow[w - 2] = edgeRow[w - 4] | edgeRow[w - 3] | edgeRow[w - 2] | edgeRow[w - 1];
+                    outRow[w - 1] = edgeRow[w - 3] | edgeRow[w - 2] | edgeRow[w - 1];
+                }
+            }
+
+            // Pass 3: vertical 5-high zero-padded max-pool of edgeH AND
+            // (dev < min(0.35 * medDev, DEPTH_LOGO_ABS_DEV_MAX)) -> binary static
+            // mask in bufB, zeroed within DEPTH_LOGO_BORDER_MARGIN texels of any
+            // active-picture border.
+            const float relDevThresh = DEPTH_LOGO_DEV_MED_RATIO * medDev;
+            const float devThresh = relDevThresh < DEPTH_LOGO_ABS_DEV_MAX
+                    ? relDevThresh : DEPTH_LOGO_ABS_DEV_MAX;
+            const int border = DEPTH_LOGO_BORDER_MARGIN;
+            uint8_t* mask = st->bufB;
+            uint8_t* rowFlags = st->rowFlags;
+            int maskCount = 0;
+            for (int y = 0; y < h; y++) {
+                uint8_t* mRow = mask + (size_t)y * (size_t)w;
+                if (y < border || y >= h - border || w <= 2 * border) {
+                    memset(mRow, 0, (size_t)w);
+                    rowFlags[y] = 0;
+                    continue;
+                }
+                int y0 = y - 2 < 0 ? 0 : y - 2;
+                int y1 = y + 2 >= h ? h - 1 : y + 2;
+                const uint8_t* r0 = edgeH + (size_t)y0 * (size_t)w;
+                const uint8_t* r1 = edgeH + (size_t)(y0 + 1 <= y1 ? y0 + 1 : y1) * (size_t)w;
+                const uint8_t* r2 = edgeH + (size_t)(y0 + 2 <= y1 ? y0 + 2 : y1) * (size_t)w;
+                const uint8_t* r3 = edgeH + (size_t)(y0 + 3 <= y1 ? y0 + 3 : y1) * (size_t)w;
+                const uint8_t* r4 = edgeH + (size_t)y1 * (size_t)w;
+                const float* dRow = dev + (size_t)y * (size_t)w;
+                int rowCnt = 0;
+                int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                const float32x4_t vDevT = vdupq_n_f32(devThresh);
+                for (; x + 16 <= w; x += 16) {
+                    uint8x16_t ev = vorrq_u8(
+                            vorrq_u8(vorrq_u8(vld1q_u8(r0 + x), vld1q_u8(r1 + x)),
+                                     vorrq_u8(vld1q_u8(r2 + x), vld1q_u8(r3 + x))),
+                            vld1q_u8(r4 + x));
+                    // Fast skip when all 16 texels lack edge support
+                    uint64x2_t ev64 = vreinterpretq_u64_u8(ev);
+                    if ((vgetq_lane_u64(ev64, 0) | vgetq_lane_u64(ev64, 1)) == 0u) {
+                        vst1q_u8(mRow + x, vdupq_n_u8(0));
+                        continue;
+                    }
+                    uint32x4_t c0 = vcltq_f32(vld1q_f32(dRow + x + 0), vDevT);
+                    uint32x4_t c1 = vcltq_f32(vld1q_f32(dRow + x + 4), vDevT);
+                    uint32x4_t c2 = vcltq_f32(vld1q_f32(dRow + x + 8), vDevT);
+                    uint32x4_t c3 = vcltq_f32(vld1q_f32(dRow + x + 12), vDevT);
+                    uint16x8_t n01 = vcombine_u16(vmovn_u32(c0), vmovn_u32(c1));
+                    uint16x8_t n23 = vcombine_u16(vmovn_u32(c2), vmovn_u32(c3));
+                    uint8x16_t dm = vcombine_u8(vmovn_u16(n01), vmovn_u16(n23));
+                    uint8x16_t hit = vandq_u8(ev, dm);
+                    vst1q_u8(mRow + x, hit);
+                    // Sum 16 bytes (each 0 or 1)
+                    uint16x8_t s16 = vpaddlq_u8(hit);
+                    uint32x4_t s32 = vpaddlq_u16(s16);
+                    uint64x2_t s64 = vpaddlq_u32(s32);
+                    rowCnt += (int)(vgetq_lane_u64(s64, 0) + vgetq_lane_u64(s64, 1));
+                }
+#endif
+                for (; x < w; x++) {
+                    uint8_t ev = r0[x] | r1[x] | r2[x] | r3[x] | r4[x];
+                    uint8_t hit = (ev && dRow[x] < devThresh) ? 1u : 0u;
+                    mRow[x] = hit;
+                    rowCnt += hit;
+                }
+                for (int bx = 0; bx < border; bx++) {
+                    rowCnt -= mRow[bx];
+                    mRow[bx] = 0;
+                    int rxCol = w - 1 - bx;
+                    rowCnt -= mRow[rxCol];
+                    mRow[rxCol] = 0;
+                }
+                rowFlags[y] = rowCnt > 0 ? 1u : 0u;
+                maskCount += rowCnt;
+            }
+
+            // Raw mask must cover > 0 and <= 2% of the active frame
+            maskValid = (maskCount > 0 && (int64_t)maskCount * 50 <= (int64_t)count);
+        }
+    }
+
+    if (needMask && maskValid) {
+        // Pass 4a: horizontal dilate rx=4 (9 wide, zero-padded) from mask (bufB) -> dilH (bufA).
+        // Only touch rows where rowFlags[y] != 0.
+        const uint8_t* mask = st->bufB;
+        uint8_t* dilH = st->bufA;
+        const uint8_t* rowFlags = st->rowFlags;
+        const int rx = DEPTH_LOGO_DILATE_RX;
+        for (int y = 0; y < h; y++) {
+            if (!rowFlags[y]) {
+                continue;
+            }
+            const uint8_t* s = mask + (size_t)y * (size_t)w;
+            uint8_t* d = dilH + (size_t)y * (size_t)w;
+            int sum = 0;
+            int initEnd = rx < w ? rx : (w - 1);
+            for (int k = 0; k <= initEnd; k++) {
+                sum += s[k];
+            }
+            for (int x = 0; x < w; x++) {
+                d[x] = sum > 0 ? 1u : 0u;
+                int add = x + rx + 1;
+                int sub = x - rx;
+                if (add < w) sum += s[add];
+                if (sub >= 0) sum -= s[sub];
+            }
+        }
+
+        // Pass 4b: vertical dilate ry=2 (5 high, zero-padded) from dilH (bufA) -> dil (bufB).
+        uint8_t* dil = st->bufB;
+        uint8_t* dilRowFlags = st->dilRowFlags;
+        const int ry = DEPTH_LOGO_DILATE_RY;
+        for (int y = 0; y < h; y++) {
+            int y0 = y - ry < 0 ? 0 : y - ry;
+            int y1 = y + ry >= h ? h - 1 : y + ry;
+            const uint8_t* activeRows[5];
+            int nAct = 0;
+            for (int yy = y0; yy <= y1; yy++) {
+                if (rowFlags[yy]) {
+                    activeRows[nAct++] = dilH + (size_t)yy * (size_t)w;
+                }
+            }
+            uint8_t* d = dil + (size_t)y * (size_t)w;
+            if (nAct == 0) {
+                dilRowFlags[y] = 0;
+                memset(d, 0, (size_t)w);
+                continue;
+            }
+            dilRowFlags[y] = 1;
+            if (nAct == 1) {
+                memcpy(d, activeRows[0], (size_t)w);
+                continue;
+            }
+            int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            for (; x + 16 <= w; x += 16) {
+                uint8x16_t acc = vld1q_u8(activeRows[0] + x);
+                for (int k = 1; k < nAct; k++) {
+                    acc = vorrq_u8(acc, vld1q_u8(activeRows[k] + x));
+                }
+                vst1q_u8(d + x, acc);
+            }
+#endif
+            for (; x < w; x++) {
+                uint8_t acc = activeRows[0][x];
+                for (int k = 1; k < nAct; k++) {
+                    acc |= activeRows[k][x];
+                }
+                d[x] = acc;
+            }
+        }
+
+        // Pass 5a: 7x7 replicate-padded box feather (horizontal sum r=3 -> bufA, values 0..7).
+        uint8_t* fh = st->bufA;
+        const int fr = DEPTH_LOGO_FEATHER_R;
+        for (int y = 0; y < h; y++) {
+            uint8_t* d = fh + (size_t)y * (size_t)w;
+            if (!dilRowFlags[y]) {
+                memset(d, 0, (size_t)w);
+                continue;
+            }
+            const uint8_t* s = dil + (size_t)y * (size_t)w;
+            int sum = 0;
+            for (int k = -fr; k <= fr; k++) {
+                int sx = k < 0 ? 0 : (k >= w ? w - 1 : k);
+                sum += s[sx];
+            }
+            for (int x = 0; x < w; x++) {
+                d[x] = (uint8_t)sum;
+                int add = x + fr + 1;
+                int sub = x - fr;
+                sum += s[add >= w ? w - 1 : add] - s[sub < 0 ? 0 : sub];
+            }
+        }
+
+        // Pass 5b: vertical 7-high replicate-padded sum (values 0..49) + LUT (*1.5 clamp 1)
+        // into candidate buffer (bufB, now free after Pass 5a) while counting feathered
+        // non-zero texels for the post-dilation+feather <= 5% coverage guard.
+        uint8_t* cand = st->bufB;
+        uint8_t* colSum = st->rowScratch;
+        memset(colSum, 0, (size_t)w);
+        for (int k = -fr; k <= fr; k++) {
+            int sy = k < 0 ? 0 : (k >= h ? h - 1 : k);
+            if (!dilRowFlags[sy]) {
+                continue;
+            }
+            const uint8_t* sr = fh + (size_t)sy * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                colSum[x] = (uint8_t)(colSum[x] + sr[x]);
+            }
+        }
+        int featheredNonZero = 0;
+        for (int y = 0; y < h; y++) {
+            uint8_t* cRow = cand + (size_t)y * (size_t)w;
+            int y0 = y - fr < 0 ? 0 : y - fr;
+            int y1 = y + fr >= h ? h - 1 : y + fr;
+            int any = 0;
+            for (int yy = y0; yy <= y1; yy++) {
+                if (dilRowFlags[yy]) {
+                    any = 1;
+                    break;
+                }
+            }
+            if (!any) {
+                memset(cRow, 0, (size_t)w);
+            }
+            else {
+                for (int x = 0; x < w; x++) {
+                    uint8_t v = LOGO_FEATHER_LUT[colSum[x]];
+                    cRow[x] = v;
+                    if (v > 0) {
+                        featheredNonZero++;
+                    }
+                }
+            }
+
+            int addY = y + fr + 1;
+            if (addY >= h) addY = h - 1;
+            int subY = y - fr;
+            if (subY < 0) subY = 0;
+            if (dilRowFlags[addY] || dilRowFlags[subY]) {
+                const uint8_t* aRow = fh + (size_t)addY * (size_t)w;
+                const uint8_t* sRow = fh + (size_t)subY * (size_t)w;
+                int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                for (; x + 16 <= w; x += 16) {
+                    uint8x16_t cur = vld1q_u8(colSum + x);
+                    cur = vaddq_u8(cur, vld1q_u8(aRow + x));
+                    cur = vsubq_u8(cur, vld1q_u8(sRow + x));
+                    vst1q_u8(colSum + x, cur);
+                }
+#endif
+                for (; x < w; x++) {
+                    colSum[x] = (uint8_t)(colSum[x] + aRow[x] - sRow[x]);
+                }
+            }
+        }
+
+        // Post-dilation+feather coverage guard: <= 5% of texels with w > 0.
+        if (featheredNonZero > 0 && (int64_t)featheredNonZero * 20 <= (int64_t)count) {
+            if (st->fade < 1.0f) {
+                st->fade += dt > 0.0f ? (dt / DEPTH_LOGO_FADE_SEC) : 1.0f;
+                if (st->fade > 1.0f) st->fade = 1.0f;
+            }
+            memcpy(st->lastValid, cand, (size_t)count);
+            st->hasLastValid = 1;
+            const int fadeQ = (int)(st->fade * 256.0f + 0.5f);
+            st->weightNonZero = scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
+            return st->weightNonZero;
+        }
+    }
+
+    // Disabled (warmup, >2% raw or >5% feathered coverage, or static scene): fade out over 1 s.
+    if (st->fade > 0.0f && dt > 0.0f) {
+        st->fade -= dt / DEPTH_LOGO_FADE_SEC;
+        if (st->fade < 0.0f) st->fade = 0.0f;
+    }
+    if (st->fade > 0.0f && st->hasLastValid) {
+        int fadeQ = (int)(st->fade * 256.0f + 0.5f);
+        st->weightNonZero = scaleLogoWeight(st->lastValid, st->weight, count, fadeQ);
+    }
+    else {
+        if (st->weightNonZero) {
+            memset(st->weight, 0, (size_t)count);
+            st->weightNonZero = 0;
+        }
+        if (!needMask) {
+            st->hasLastValid = 0;
+        }
+    }
+    return st->weightNonZero;
+}
+
+int depthAutoConvDefaultEnabled(int localMedia) {
+    return localMedia ? 1 : 0;
+}
+
+int depthEffectiveEdgeFadePx(int autoActive, int edgeFadeOverridePx) {
+    if (edgeFadeOverridePx >= 0) {
+        return edgeFadeOverridePx;
+    }
+    return autoActive ? DEPTH_EDGE_FADE_AUTOCONV_PX : DEPTH_EDGE_FADE_DEFAULT_PX;
+}
+
+void depthWarpSourceSize(int use2D, int alignRingW, int alignRingH,
+                         int sourceVideoW, int sourceVideoH,
+                         int startupVideoW, int startupVideoH,
+                         int* outW, int* outH) {
+    int fallbackW = startupVideoW > 0 ? startupVideoW : 1;
+    int fallbackH = startupVideoH > 0 ? startupVideoH : 1;
+    int w, h;
+    if (use2D) {
+        w = alignRingW > 0 ? alignRingW : fallbackW;
+        h = alignRingH > 0 ? alignRingH : fallbackH;
+    }
+    else {
+        w = sourceVideoW > 0 ? sourceVideoW : fallbackW;
+        h = sourceVideoH > 0 ? sourceVideoH : fallbackH;
+    }
+    if (outW != NULL) *outW = w;
+    if (outH != NULL) *outH = h;
+}
+
+int depthWarpSourceWidth(int use2D, int alignRingW, int sourceVideoW, int startupVideoW) {
+    int w = 1;
+    depthWarpSourceSize(use2D, alignRingW, 1, sourceVideoW, 1, startupVideoW, 1, &w, NULL);
+    return w;
+}
+
+void depthUpsampleSrcTexel(int use2D, int alignRingW, int alignRingH,
+                           int sourceVideoW, int sourceVideoH,
+                           int startupVideoW, int startupVideoH,
+                           float* outTexelX, float* outTexelY) {
+    int w = 1, h = 1;
+    depthWarpSourceSize(use2D, alignRingW, alignRingH,
+                        sourceVideoW, sourceVideoH,
+                        startupVideoW, startupVideoH,
+                        &w, &h);
+    if (outTexelX != NULL) *outTexelX = 1.0f / (float)w;
+    if (outTexelY != NULL) *outTexelY = 1.0f / (float)h;
+}
+
+void depthUpsampleBoxOffset(int upsampleW, int upsampleH,
+                            float* outOffX, float* outOffY) {
+    int w = upsampleW > 0 ? upsampleW : 1;
+    int h = upsampleH > 0 ? upsampleH : 1;
+    if (outOffX != NULL) *outOffX = 0.25f / (float)w;
+    if (outOffY != NULL) *outOffY = 0.25f / (float)h;
+}
+
+int depthWarpDepthCubicDefault(int videoWidth) {
+    return (videoWidth > DEPTH_CUBIC_ALL_MAX_WIDTH) ? DEPTH_CUBIC_LAST : DEPTH_CUBIC_ALL;
+}
+
+int depthWarpDepthCubicEffective(int overrideMode, int videoWidth) {
+    if (overrideMode >= DEPTH_CUBIC_OFF && overrideMode <= DEPTH_CUBIC_ALL) {
+        return overrideMode;
+    }
+    return depthWarpDepthCubicDefault(videoWidth);
+}
+
+int depthParseJbuBoxKnob(const char* value, int defaultVal) {
+    if (value == NULL || value[0] == '\0') {
+        return defaultVal;
+    }
+    char* end = NULL;
+    long v = strtol(value, &end, 10);
+    if (end != value && *end == '\0' && (v == 0 || v == 1)) {
+        return (int)v;
+    }
+    return defaultVal;
+}
+
+int depthParseDepthCubicKnob(const char* value) {
+    if (value == NULL || value[0] == '\0' || strcmp(value, "auto") == 0) {
+        return -1;
+    }
+    char* end = NULL;
+    long v = strtol(value, &end, 10);
+    if (end != value && *end == '\0' && v >= DEPTH_CUBIC_OFF && v <= DEPTH_CUBIC_ALL) {
+        return (int)v;
+    }
+    return -1;
+}
+
+void depthAutoConvSnapTrackerInit(DepthAutoConvSnapTracker* t) {
+    if (t == NULL) {
+        return;
+    }
+    memset(t, 0, sizeof(*t));
+}
+
+uint64_t depthAutoConvSnapTrackerStep(DepthAutoConvSnapTracker* t, int rangeReset,
+                                      uint32_t pairSeekSeq, uint32_t pairNewVideoSeq,
+                                      uint32_t pairAlignResetSeq) {
+    if (t == NULL) {
+        return 0;
+    }
+    if (pairSeekSeq != t->lastSeekSeq
+            || pairNewVideoSeq != t->lastNewVideoSeq
+            || pairAlignResetSeq != t->lastAlignResetSeq) {
+        t->lastSeekSeq = pairSeekSeq;
+        t->lastNewVideoSeq = pairNewVideoSeq;
+        t->lastAlignResetSeq = pairAlignResetSeq;
+        // Snap on the first map captured after seek/reset plus one extra map so
+        // a pre-seek OES frame still latched right after seek cannot steal the snap.
+        t->postSeekSnapsRemaining = 2;
+    }
+    int bump = (rangeReset != 0);
+    if (t->postSeekSnapsRemaining > 0) {
+        bump = 1;
+        t->postSeekSnapsRemaining--;
+    }
+    if (bump) {
+        t->snapSeq++;
+    }
+    return t->snapSeq;
+}
+
+int depthAutoConvShouldSnap(const DepthAutoConvFilter* f, uint64_t mapSnapSeq,
+                            uint64_t* lastSeenSnapSeq) {
+    int snap = (f == NULL || !f->initialized) ? 1 : 0;
+    if (lastSeenSnapSeq != NULL && mapSnapSeq > *lastSeenSnapSeq) {
+        snap = 1;
+        *lastSeenSnapSeq = mapSnapSeq;
+    }
+    return snap;
+}
+
+float depthAutoConvSubjectPct(const float* normTopDown, int w, int h) {
+    if (normTopDown == NULL || w <= 0 || h <= 0) {
+        return 0.5f;
+    }
+    double histW[DEPTH_AUTOCONV_HIST_BINS];
+    memset(histW, 0, sizeof(histW));
+
+    // Precompute horizontal Gaussian weights on stack for common widths (<= 512)
+    float wxBuf[512];
+    const float invW = 1.0f / (float)w;
+    const float invH = 1.0f / (float)h;
+    const float invSx = 1.0f / DEPTH_AUTOCONV_SIGMA_X;
+    const float invSy = 1.0f / DEPTH_AUTOCONV_SIGMA_Y;
+    const int useWxBuf = (w <= 512);
+    if (useWxBuf) {
+        for (int x = 0; x < w; x++) {
+            float dx = (((float)x + 0.5f) * invW - DEPTH_AUTOCONV_CX) * invSx;
+            wxBuf[x] = expf(-0.5f * dx * dx);
+        }
+    }
+
+    double totalW = 0.0;
+    const float binScale = (float)(DEPTH_AUTOCONV_HIST_BINS - 1);
+    for (int y = 0; y < h; y++) {
+        float dy = (((float)y + 0.5f) * invH - DEPTH_AUTOCONV_CY) * invSy;
+        float wy = expf(-0.5f * dy * dy);
+        const float* row = normTopDown + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            float v = row[x];
+            if (!isfinite(v)) {
+                continue;
+            }
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            float wx;
+            if (useWxBuf) {
+                wx = wxBuf[x];
+            }
+            else {
+                float dx = (((float)x + 0.5f) * invW - DEPTH_AUTOCONV_CX) * invSx;
+                wx = expf(-0.5f * dx * dx);
+            }
+            double wt = (double)wx * (double)wy;
+            int b = (int)(v * binScale + 0.5f);
+            if (b < 0) b = 0;
+            if (b >= DEPTH_AUTOCONV_HIST_BINS) b = DEPTH_AUTOCONV_HIST_BINS - 1;
+            histW[b] += wt;
+            totalW += wt;
+        }
+    }
+
+    if (!(totalW > 0.0)) {
+        return 0.5f;
+    }
+    const double targetW = (double)DEPTH_AUTOCONV_PCT * totalW;
+    double acc = 0.0;
+    for (int b = 0; b < DEPTH_AUTOCONV_HIST_BINS; b++) {
+        acc += histW[b];
+        if (acc >= targetW) {
+            return (float)b / binScale;
+        }
+    }
+    return 1.0f;
+}
+
+float depthAutoConvBaseTarget(float subjectPct) {
+    if (!isfinite(subjectPct)) {
+        subjectPct = 0.5f;
+    }
+    float t = subjectPct + DEPTH_AUTOCONV_OFFSET;
+    if (t < DEPTH_AUTOCONV_BASE_LO) t = DEPTH_AUTOCONV_BASE_LO;
+    if (t > DEPTH_AUTOCONV_BASE_HI) t = DEPTH_AUTOCONV_BASE_HI;
+    return t;
+}
+
+float depthAutoConvApplyBias(float baseTarget, float userConv) {
+    if (!isfinite(baseTarget)) {
+        baseTarget = 0.5f;
+    }
+    if (!isfinite(userConv)) {
+        userConv = 0.5f;
+    }
+    float t = baseTarget + (userConv - 0.5f);
+    if (t < DEPTH_AUTOCONV_FINAL_LO) t = DEPTH_AUTOCONV_FINAL_LO;
+    if (t > DEPTH_AUTOCONV_FINAL_HI) t = DEPTH_AUTOCONV_FINAL_HI;
+    return t;
+}
+
+float depthAutoConvTarget(float subjectPct, float userConv) {
+    return depthAutoConvApplyBias(depthAutoConvBaseTarget(subjectPct), userConv);
+}
+
+void depthAutoConvInit(DepthAutoConvFilter* f, float initialConv) {
+    if (f == NULL) {
+        return;
+    }
+    memset(f, 0, sizeof(*f));
+    f->cur = isfinite(initialConv) ? initialConv : 0.5f;
+}
+
+void depthAutoConvReset(DepthAutoConvFilter* f) {
+    if (f == NULL) {
+        return;
+    }
+    f->initialized = 0;
+    f->vel = 0.0f;
+}
+
+float depthAutoConvStep(DepthAutoConvFilter* f, float target, float dtSec, int snap) {
+    if (f == NULL) {
+        return isfinite(target) ? target : 0.5f;
+    }
+    if (!isfinite(target)) {
+        target = f->initialized ? f->cur : 0.5f;
+    }
+    if (target < DEPTH_AUTOCONV_FINAL_LO) target = DEPTH_AUTOCONV_FINAL_LO;
+    if (target > DEPTH_AUTOCONV_FINAL_HI) target = DEPTH_AUTOCONV_FINAL_HI;
+
+    if (!f->initialized || snap) {
+        f->cur = target;
+        f->vel = 0.0f;
+        f->initialized = 1;
+        return f->cur;
+    }
+
+    float dt = dtSec;
+    if (!(dt > 0.0f)) {
+        return f->cur;
+    }
+    if (dt > DEPTH_AUTOCONV_DT_MAX_S) {
+        dt = DEPTH_AUTOCONV_DT_MAX_S;
+    }
+
+    // Semi-implicit Euler critically damped spring (omega = 4 rad/s, slew <= 0.5/s),
+    // matching sim.py step-for-step for dt <= 0.05 s and substepping larger stalls
+    // so semi-implicit integration never overshoots.
+    const float w = DEPTH_AUTOCONV_OMEGA;
+    const float w2 = w * w;
+    const float twoW = 2.0f * w;
+    const float slew = DEPTH_AUTOCONV_SLEW;
+    int steps = 1;
+    if (dt > 0.05f) {
+        steps = (int)ceilf(dt / 0.05f);
+        if (steps < 1) steps = 1;
+    }
+    float h = dt / (float)steps;
+    float cur = f->cur;
+    float vel = f->vel;
+    for (int i = 0; i < steps; i++) {
+        float acc = w2 * (target - cur) - twoW * vel;
+        vel += acc * h;
+        if (vel > slew) vel = slew;
+        if (vel < -slew) vel = -slew;
+        cur += vel * h;
+        if (cur < DEPTH_AUTOCONV_FINAL_LO) {
+            cur = DEPTH_AUTOCONV_FINAL_LO;
+            if (vel < 0.0f) vel = 0.0f;
+        }
+        else if (cur > DEPTH_AUTOCONV_FINAL_HI) {
+            cur = DEPTH_AUTOCONV_FINAL_HI;
+            if (vel > 0.0f) vel = 0.0f;
+        }
+    }
+    f->cur = cur;
+    f->vel = vel;
+    return cur;
+}
+
+int depthAutoConvRecordTelemetry(DepthAutoConvFilter* f, float conv, int snapped,
+                                 int64_t nowNs, float* outMin, float* outMean,
+                                 float* outMax, int* outSnaps, int* outSamples) {
+    if (f == NULL) {
+        return 0;
+    }
+    if (f->logStartNs == 0) {
+        f->logStartNs = nowNs;
+        f->samples = 0;
+        f->snaps = 0;
+        f->minVal = 0.0f;
+        f->maxVal = 0.0f;
+        f->sumVal = 0.0;
+    }
+    if (f->samples == 0) {
+        f->minVal = conv;
+        f->maxVal = conv;
+    }
+    else {
+        if (conv < f->minVal) f->minVal = conv;
+        if (conv > f->maxVal) f->maxVal = conv;
+    }
+    f->sumVal += (double)conv;
+    f->samples++;
+    if (snapped) {
+        f->snaps++;
+    }
+    if (nowNs - f->logStartNs < DEPTH_AUTOCONV_LOG_NS || f->samples <= 0) {
+        return 0;
+    }
+    if (outMin != NULL) *outMin = f->minVal;
+    if (outMean != NULL) *outMean = (float)(f->sumVal / (double)f->samples);
+    if (outMax != NULL) *outMax = f->maxVal;
+    if (outSnaps != NULL) *outSnaps = f->snaps;
+    if (outSamples != NULL) *outSamples = f->samples;
+    f->logStartNs = nowNs;
+    f->samples = 0;
+    f->snaps = 0;
+    f->minVal = 0.0f;
+    f->maxVal = 0.0f;
+    f->sumVal = 0.0;
+    return 1;
+}
+
+void depthWarpCatmullRomWeights(float f, float outW[4]) {
+    if (outW == NULL) {
+        return;
+    }
+    float f2 = f * f;
+    float f3 = f2 * f;
+    outW[0] = 0.5f * (-f + 2.0f * f2 - f3);
+    outW[1] = 0.5f * (2.0f - 5.0f * f2 + 3.0f * f3);
+    outW[2] = 0.5f * (f + 4.0f * f2 - 3.0f * f3);
+    outW[3] = 0.5f * (-f2 + f3);
+}
+
+static void sampleLinearRowRgb(const float* rowRgb, int width, float uvX, float outRgb[3]) {
+    float fx = uvX * (float)width - 0.5f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fx > (float)(width - 1)) fx = (float)(width - 1);
+    int x0 = (int)floorf(fx);
+    int x1 = x0 + 1 < width ? x0 + 1 : width - 1;
+    float t = fx - (float)x0;
+    for (int c = 0; c < 3; c++) {
+        float a = rowRgb[(size_t)x0 * 3u + c];
+        float b = rowRgb[(size_t)x1 * 3u + c];
+        outRgb[c] = a + t * (b - a);
+    }
+}
+
+void depthWarpSampleRowCatmullRom(const float* rowRgb, int width, float uvX,
+                                  float clampLo, float clampHi, float outRgb[3]) {
+    if (rowRgb == NULL || outRgb == NULL || width <= 0) {
+        return;
+    }
+    if (uvX < clampLo) uvX = clampLo;
+    if (uvX > clampHi) uvX = clampHi;
+    float fw = (float)width;
+    float invFw = 1.0f / fw;
+    float fx = uvX * fw - 0.5f;
+    float i0 = floorf(fx);
+    float f = fx - i0;
+    float w[4];
+    depthWarpCatmullRomWeights(f, w);
+
+    float xs[4] = {
+        (i0 - 1.0f + 0.5f) * invFw,
+        (i0 + 0.5f) * invFw,
+        (i0 + 1.0f + 0.5f) * invFw,
+        (i0 + 2.0f + 0.5f) * invFw
+    };
+    float taps[4][3];
+    for (int k = 0; k < 4; k++) {
+        float x = xs[k];
+        if (x < clampLo) x = clampLo;
+        if (x > clampHi) x = clampHi;
+        sampleLinearRowRgb(rowRgb, width, x, taps[k]);
+    }
+    for (int c = 0; c < 3; c++) {
+        float res = w[0] * taps[0][c] + w[1] * taps[1][c]
+                  + w[2] * taps[2][c] + w[3] * taps[3][c];
+        float lo = taps[1][c] < taps[2][c] ? taps[1][c] : taps[2][c];
+        float hi = taps[1][c] > taps[2][c] ? taps[1][c] : taps[2][c];
+        if (res < lo) res = lo;
+        if (res > hi) res = hi;
+        outRgb[c] = res;
+    }
+}
+
+static float quantizeUnorm8(float v) {
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    return floorf(v * 255.0f + 0.5f) / 255.0f;
+}
+
+static float clampfRef(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void sampleBilinearRgb(const float* imgRgb, int w, int h, float u, float v, float out[3]) {
+    float fx = clampfRef(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    float fy = clampfRef(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    const float* p00 = imgRgb + ((size_t)y0 * (size_t)w + (size_t)x0) * 3u;
+    const float* p10 = imgRgb + ((size_t)y0 * (size_t)w + (size_t)x1) * 3u;
+    const float* p01 = imgRgb + ((size_t)y1 * (size_t)w + (size_t)x0) * 3u;
+    const float* p11 = imgRgb + ((size_t)y1 * (size_t)w + (size_t)x1) * 3u;
+    for (int c = 0; c < 3; c++) {
+        float top = p00[c] + tx * (p10[c] - p00[c]);
+        float bot = p01[c] + tx * (p11[c] - p01[c]);
+        out[c] = top + ty * (bot - top);
+    }
+}
+
+static float sampleBilinearScalar(const float* img, int w, int h, float u, float v) {
+    float fx = clampfRef(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    float fy = clampfRef(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float a00 = img[(size_t)y0 * (size_t)w + (size_t)x0];
+    float a10 = img[(size_t)y0 * (size_t)w + (size_t)x1];
+    float a01 = img[(size_t)y1 * (size_t)w + (size_t)x0];
+    float a11 = img[(size_t)y1 * (size_t)w + (size_t)x1];
+    float r0 = a00 + tx * (a10 - a00);
+    float r1 = a01 + tx * (a11 - a01);
+    return r0 + ty * (r1 - r0);
+}
+
+static void sampleBilinearRg(const float* imgRg, int w, int h, float u, float v, float out[2]) {
+    float fx = clampfRef(u * (float)w - 0.5f, 0.0f, (float)(w - 1));
+    float fy = clampfRef(v * (float)h - 0.5f, 0.0f, (float)(h - 1));
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    const float* p00 = imgRg + ((size_t)y0 * (size_t)w + (size_t)x0) * 2u;
+    const float* p10 = imgRg + ((size_t)y0 * (size_t)w + (size_t)x1) * 2u;
+    const float* p01 = imgRg + ((size_t)y1 * (size_t)w + (size_t)x0) * 2u;
+    const float* p11 = imgRg + ((size_t)y1 * (size_t)w + (size_t)x1) * 2u;
+    for (int c = 0; c < 2; c++) {
+        float r0 = p00[c] + tx * (p10[c] - p00[c]);
+        float r1 = p01[c] + tx * (p11[c] - p01[c]);
+        out[c] = r0 + ty * (r1 - r0);
+    }
+}
+
+static void splineAxisRef(float t, float out[3]) {
+    float base = floorf(t);
+    float f = t - base;
+    float f2 = f * f;
+    float g0 = 5.0f + f * (-3.0f + f * (-3.0f + 2.0f * f));
+    float w1 = 4.0f + f2 * (-6.0f + 3.0f * f);
+    out[0] = base - 0.5f + w1 / g0;
+    out[1] = base + 1.5f + f2 * f / (6.0f - g0);
+    out[2] = g0 / 6.0f;
+}
+
+void depthJbuUpsampleRef(const float* colorRgb, int vidW, int vidH,
+                         const float* guideDepthRgba, int dw, int dh,
+                         int upW, int upH, float sigmaR, int jbuBox,
+                         float* outDepth) {
+    if (colorRgb == NULL || guideDepthRgba == NULL || outDepth == NULL
+            || vidW <= 0 || vidH <= 0 || dw <= 0 || dh <= 0 || upW <= 0 || upH <= 0) {
+        return;
+    }
+    const float sigmaS = 1.5f;
+    const float inv2SigS2 = 1.0f / (2.0f * sigmaS * sigmaS);
+    const float inv2SigR2 = 1.0f / (2.0f * sigmaR * sigmaR);
+    const float texelX = 1.0f / (float)vidW;
+    const float texelY = 1.0f / (float)vidH;
+    float boxOffX = 0.0f, boxOffY = 0.0f;
+    depthUpsampleBoxOffset(upW, upH, &boxOffX, &boxOffY);
+    const float tapLoX = 0.5f * texelX;
+    const float tapLoY = 0.5f * texelY;
+    const float tapHiX = fmaxf(1.0f - tapLoX, tapLoX);
+    const float tapHiY = fmaxf(1.0f - tapLoY, tapLoY);
+
+    for (int y = 0; y < upH; y++) {
+        float vy = ((float)y + 0.5f) / (float)upH;
+        float lpy = vy * (float)dh - 0.5f;
+        int baseY = (int)floorf(lpy);
+        for (int x = 0; x < upW; x++) {
+            float vx = ((float)x + 0.5f) / (float)upW;
+            float lpx = vx * (float)dw - 0.5f;
+            int baseX = (int)floorf(lpx);
+
+            float hi[3] = { 0.0f, 0.0f, 0.0f };
+            if (jbuBox) {
+                for (int k = 0; k < 4; k++) {
+                    float ox = ((k & 1) != 0 ? 1.0f : -1.0f) * boxOffX;
+                    float oy = ((k & 2) != 0 ? 1.0f : -1.0f) * boxOffY;
+                    float tcx = clampfRef(vx + ox, tapLoX, tapHiX);
+                    float tcy = clampfRef(vy + oy, tapLoY, tapHiY);
+                    float tap[3];
+                    sampleBilinearRgb(colorRgb, vidW, vidH, tcx, tcy, tap);
+                    hi[0] += tap[0];
+                    hi[1] += tap[1];
+                    hi[2] += tap[2];
+                }
+                hi[0] *= 0.25f;
+                hi[1] *= 0.25f;
+                hi[2] *= 0.25f;
+            }
+            else {
+                sampleBilinearRgb(colorRgb, vidW, vidH, vx, vy, hi);
+            }
+
+            float num = 0.0f;
+            float den = 0.0f;
+            for (int dy = -2; dy <= 2; dy++) {
+                int qy = baseY + dy;
+                if (qy < 0) qy = 0;
+                if (qy >= dh) qy = dh - 1;
+                float offY = (float)qy - lpy;
+                for (int dx = -2; dx <= 2; dx++) {
+                    int qx = baseX + dx;
+                    if (qx < 0) qx = 0;
+                    if (qx >= dw) qx = dw - 1;
+                    float offX = (float)qx - lpx;
+                    const float* s = guideDepthRgba + ((size_t)qy * (size_t)dw + (size_t)qx) * 4u;
+                    float ws = expf(-(offX * offX + offY * offY) * inv2SigS2);
+                    float dr = hi[0] - s[0];
+                    float dg = hi[1] - s[1];
+                    float db = hi[2] - s[2];
+                    float wr = expf(-(dr * dr + dg * dg + db * db) * inv2SigR2);
+                    float w = ws * wr;
+                    num += w * s[3];
+                    den += w;
+                }
+            }
+            float d = num / (den > 1e-6f ? den : 1e-6f);
+            outDepth[(size_t)y * (size_t)upW + (size_t)x] = quantizeUnorm8(d);
+        }
+    }
+}
+
+void depthOffsetSearchRef(const float* upDepth, int upW, int upH,
+                          float dispTexels, float convergence,
+                          float* outOffsetsRg) {
+    if (upDepth == NULL || outOffsetsRg == NULL || upW <= 0 || upH <= 0) {
+        return;
+    }
+    int reach = (int)ceilf(fabsf(dispTexels)
+            * fmaxf(convergence, 1.0f - convergence)) + 2;
+    for (int y = 0; y < upH; y++) {
+        const float* row = upDepth + (size_t)y * (size_t)upW;
+        for (int x = 0; x < upW; x++) {
+            float here = row[x];
+            for (int eye = 0; eye < 2; eye++) {
+                float disp = (eye == 0) ? dispTexels : -dispTexels;
+                float bestD = -1.0f;
+                float bestOff = -disp * (here - convergence);
+                int xStart = x - reach;
+                if (xStart < 0) xStart = 0;
+                if (xStart >= upW) xStart = upW - 1;
+                float pd = row[xStart];
+                float pe = (float)(-reach) + disp * (pd - convergence);
+                for (int t = -reach + 1; t <= reach; t++) {
+                    int xt = x + t;
+                    if (xt < 0) xt = 0;
+                    if (xt >= upW) xt = upW - 1;
+                    float cd = row[xt];
+                    float ce = (float)t + disp * (cd - convergence);
+                    float span = ce - pe;
+                    if (pe * ce <= 0.0f && fabsf(span) > 1e-6f) {
+                        float f = clampfRef(-pe / span, 0.0f, 1.0f);
+                        float rd = pd + f * (cd - pd);
+                        if (rd > bestD) {
+                            bestD = rd;
+                            bestOff = (float)(t - 1) + f;
+                        }
+                    }
+                    pd = cd;
+                    pe = ce;
+                }
+                float enc = bestOff / (2.0f * (float)reach) + 0.5f;
+                outOffsetsRg[((size_t)y * (size_t)upW + (size_t)x) * 2u + (size_t)eye] =
+                        quantizeUnorm8(enc);
+            }
+        }
+    }
+}
+
+void depthWarpNewtonRef(const float* colorRgb, int vidW, int vidH,
+                        const float* upDepth, const float* offsetsRg,
+                        int upW, int upH, float separation, float convergence,
+                        int eyeIndex, int depthCubicMode, float* outRgb) {
+    if (colorRgb == NULL || upDepth == NULL || offsetsRg == NULL || outRgb == NULL
+            || vidW <= 0 || vidH <= 0 || upW <= 0 || upH <= 0) {
+        return;
+    }
+    const float dispTexels = separation * (float)upW;
+    const float uDisparity = (eyeIndex == 0) ? separation : -separation;
+    const int reach = (int)ceilf(fabsf(dispTexels)
+            * fmaxf(convergence, 1.0f - convergence)) + 2;
+    const float h = 1.0f / (float)vidW;
+    const float actUvMinX = 0.5f / (float)upW;
+    const float actUvMaxX = ((float)upW - 0.5f) / (float)upW;
+    const float actUvMinY = 0.5f / (float)upH;
+    const float actUvMaxY = ((float)upH - 0.5f) / (float)upH;
+    const float depthTexelX = 1.0f / (float)upW;
+    const float edgeFade = (float)DEPTH_EDGE_FADE_DEFAULT_PX / (float)vidW;
+    const float clampLo = 0.5f / (float)vidW;
+    const float clampHi = 1.0f - clampLo;
+
+    for (int y = 0; y < vidH; y++) {
+        float vy = ((float)y + 0.5f) / (float)vidH;
+        float depthRowY0 = 0.0f, depthRowY1 = 0.0f, depthRowW = 0.0f;
+        if (depthCubicMode > 0) {
+            float sy[3];
+            splineAxisRef(vy * (float)upH - 0.5f, sy);
+            depthRowY0 = clampfRef(sy[0] / (float)upH, actUvMinY, actUvMaxY);
+            depthRowY1 = clampfRef(sy[1] / (float)upH, actUvMinY, actUvMaxY);
+            depthRowW = sy[2];
+        }
+        const float* srcRow = colorRgb + (size_t)y * (size_t)vidW * 3u;
+        float* dstRow = outRgb + (size_t)y * (size_t)vidW * 3u;
+        for (int x = 0; x < vidW; x++) {
+            float vx = ((float)x + 0.5f) / (float)vidW;
+            float distEdge = fminf(vx, 1.0f - vx);
+            float tEdge = clampfRef(distEdge / fmaxf(edgeFade, 1e-6f), 0.0f, 1.0f);
+            float edgeW = tEdge * tEdge * (3.0f - 2.0f * tEdge);
+            float disp = edgeW * uDisparity;
+
+            float enc[2];
+            sampleBilinearRg(offsetsRg, upW, upH,
+                             clampfRef(vx, actUvMinX, actUvMaxX),
+                             clampfRef(vy, actUvMinY, actUvMaxY), enc);
+            float off = ((eyeIndex == 0) ? enc[0] : enc[1]) - 0.5f;
+            float tcx = clampfRef(vx + edgeW * off * 2.0f * (float)reach / (float)upW,
+                                  0.0f, 1.0f);
+
+            const int last = 1;
+            for (int i = 0; i < 2; i++) {
+                float d0;
+                if (depthCubicMode >= DEPTH_CUBIC_ALL
+                        || (depthCubicMode >= DEPTH_CUBIC_LAST && i == last)) {
+                    float sx[3];
+                    splineAxisRef(tcx * (float)upW - 0.5f, sx);
+                    float hx0 = clampfRef(sx[0] * depthTexelX, actUvMinX, actUvMaxX);
+                    float hx1 = clampfRef(sx[1] * depthTexelX, actUvMinX, actUvMaxX);
+                    float a00 = sampleBilinearScalar(upDepth, upW, upH, hx0, depthRowY0);
+                    float a10 = sampleBilinearScalar(upDepth, upW, upH, hx1, depthRowY0);
+                    float a01 = sampleBilinearScalar(upDepth, upW, upH, hx0, depthRowY1);
+                    float a11 = sampleBilinearScalar(upDepth, upW, upH, hx1, depthRowY1);
+                    float row1 = a11 + sx[2] * (a01 - a11);
+                    float row0 = a10 + sx[2] * (a00 - a10);
+                    d0 = row1 + depthRowW * (row0 - row1);
+                }
+                else {
+                    d0 = sampleBilinearScalar(upDepth, upW, upH,
+                                              clampfRef(tcx, actUvMinX, actUvMaxX),
+                                              clampfRef(vy, actUvMinY, actUvMaxY));
+                }
+                float dm = sampleBilinearScalar(upDepth, upW, upH,
+                                                clampfRef(tcx - h, actUvMinX, actUvMaxX),
+                                                clampfRef(vy, actUvMinY, actUvMaxY));
+                float dp = sampleBilinearScalar(upDepth, upW, upH,
+                                                clampfRef(tcx + h, actUvMinX, actUvMaxX),
+                                                clampfRef(vy, actUvMinY, actUvMaxY));
+                float e = (tcx - vx) + disp * (d0 - convergence);
+                float slope = 1.0f + disp * (dp - dm) / (2.0f * h);
+                if (fabsf(slope) < 0.25f) {
+                    slope = 0.25f;
+                }
+                tcx = clampfRef(tcx - clampfRef(e / slope, -4.0f * h, 4.0f * h), 0.0f, 1.0f);
+            }
+
+            tcx = clampfRef(tcx, clampLo, clampHi);
+            depthWarpSampleRowCatmullRom(srcRow, vidW, tcx, clampLo, clampHi,
+                                         dstRow + (size_t)x * 3u);
+        }
+    }
+}
+
 void depthSubsampleRaw(const float* raw, int w, int h, int stride,
                        float* outSub, int* outSubW, int* outSubH) {
     if (stride < 1) stride = 1;
@@ -1703,8 +3130,11 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
                      const unsigned char* guideRgbaBottomUp,
                      int w, int h, float dtSec, float tauSec, float rangeTauSec,
                      int resetTexel, int resetRange,
+                     float gamma,
                      int remapping, int rx, int ry,
                      float conv, float kg, float kl,
+                     int coneOn,
+                     const uint8_t* logoWeightBottomUp,
                      unsigned char* outRgbaBottomUp) {
     if (resetTexel) {
         st->emaValid = 0;
@@ -1716,7 +3146,7 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
     int seed = !(tauSec > 0.0f) || !st->emaValid;
     float alpha = seed ? 1.0f : depthTauAlpha(dtSec, tauSec);
 
-    // 1) CPU subsampled EMA + 2/98 percentile + range EMA
+    // 1) CPU subsampled EMA + 2/98 percentile + asymmetric range EMA
     int sw = 0, sh = 0;
     depthSubsampleRaw(modelOutput, w, h, DEPTH_STATS_STRIDE, st->subRaw, &sw, &sh);
     st->subW = sw;
@@ -1728,7 +3158,7 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
     float rangeLo = st->range.lo;
     float rangeScale = depthRangeScale(&st->range);
 
-    // 2) GPU Pass 1 (DEPTH_EMA_NORM_FRAGMENT_SRC): R32F EMA + R16F normalized depth
+    // 2) GPU Pass 1 (DEPTH_EMA_NORM_FRAGMENT_SRC): R32F EMA + gamma + R16F normalized depth
     for (int y = 0; y < h; y++) {
         const float* rawRow = modelOutput + (size_t)(h - 1 - y) * w;
         float* emaRow = st->emaR32f + (size_t)y * w;
@@ -1755,6 +3185,7 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
             float n = (readVal - rangeLo) * rangeScale;
             if (n < 0.0f) n = 0.0f;
             if (n > 1.0f) n = 1.0f;
+            n = depthApplyGamma(n, gamma);
             normRow[x] = depthQuantizeFp16(n);
         }
     }
@@ -1770,21 +3201,316 @@ void depthGpuRefStep(DepthGpuRefState* st, const float* modelOutput,
         gpuBlurPassRef(st->blurA, st->blurB, w, h, ry, 0);
     }
 
-    // 4) GPU Final Pass (DEPTH_REMAP_PACK_FRAGMENT_SRC): remap + pack into RGBA8
+    // 4) Optional wide 33x17 (rx=16, ry=8) separable box low-pass of the remapped
+    //    (+ optional cone) depth when the logo mask is active, so masked areas
+    //    flatten locally at their own depth instead of pulling toward convergence.
+    const float* lowBuf = st->blurB;
+    float* logoFlat = NULL;
+    if (logoWeightBottomUp != NULL) {
+        logoFlat = malloc((size_t)w * (size_t)h * sizeof(float));
+        if (logoFlat != NULL) {
+            if (!remapping && !coneOn) {
+                gpuBlurPassRef(st->normR16f, st->blurA, w, h, DEPTH_LOGO_FLAT_RX, 1);
+                gpuBlurPassRef(st->blurA, logoFlat, w, h, DEPTH_LOGO_FLAT_RY, 0);
+            }
+            else {
+                for (int y = 0; y < h; y++) {
+                    const float* normRow = st->normR16f + (size_t)y * w;
+                    const float* lowRow = lowBuf + (size_t)y * w;
+                    float* outRow = logoFlat + (size_t)y * w;
+                    for (int x = 0; x < w; x++) {
+                        float v;
+                        if (coneOn) {
+                            float n0 = normRow[x];
+                            float best = remapping
+                                    ? (conv + kg * (lowRow[x] - conv) + kl * (n0 - lowRow[x])) : n0;
+                            if (best < 0.0f) best = 0.0f;
+                            if (best > 1.0f) best = 1.0f;
+                            for (int t = 1; t <= DEPTH_CONE_RADIUS; t++) {
+                                float pen = DEPTH_CONE_SLOPE * (float)t;
+                                int xl = x - t < 0 ? 0 : x - t;
+                                int xr = x + t >= w ? w - 1 : x + t;
+                                float nl = normRow[xl];
+                                float vl = remapping
+                                        ? (conv + kg * (lowRow[xl] - conv) + kl * (nl - lowRow[xl])) : nl;
+                                if (vl < 0.0f) vl = 0.0f;
+                                if (vl > 1.0f) vl = 1.0f;
+                                float nr = normRow[xr];
+                                float vr = remapping
+                                        ? (conv + kg * (lowRow[xr] - conv) + kl * (nr - lowRow[xr])) : nr;
+                                if (vr < 0.0f) vr = 0.0f;
+                                if (vr > 1.0f) vr = 1.0f;
+                                if (vl - pen > best) best = vl - pen;
+                                if (vr - pen > best) best = vr - pen;
+                            }
+                            v = best;
+                        }
+                        else {
+                            float n = normRow[x];
+                            v = conv + kg * (lowRow[x] - conv) + kl * (n - lowRow[x]);
+                        }
+                        if (v < 0.0f) v = 0.0f;
+                        if (v > 1.0f) v = 1.0f;
+                        outRow[x] = depthQuantizeFp16(v);
+                    }
+                }
+                gpuBlurPassRef(logoFlat, st->blurA, w, h, DEPTH_LOGO_FLAT_RX, 1);
+                gpuBlurPassRef(st->blurA, logoFlat, w, h, DEPTH_LOGO_FLAT_RY, 0);
+            }
+        }
+    }
+
+    // 5) GPU Final Pass (DEPTH_REMAP_PACK_FRAGMENT_SRC): remap + optional cone + logo mask + pack
     for (int y = 0; y < h; y++) {
         const float* normRow = st->normR16f + (size_t)y * w;
-        const float* lowRow = st->blurB + (size_t)y * w;
+        const float* lowRow = lowBuf + (size_t)y * w;
+        const float* flatRow = logoFlat != NULL ? (logoFlat + (size_t)y * w) : NULL;
         const unsigned char* gRow = guideRgbaBottomUp + (size_t)y * w * 4;
+        const uint8_t* lwRow = (logoWeightBottomUp != NULL && flatRow != NULL)
+                ? (logoWeightBottomUp + (size_t)y * w) : NULL;
         unsigned char* dst = outRgbaBottomUp + (size_t)y * w * 4;
         for (int x = 0; x < w; x++) {
-            float n = normRow[x];
-            float v = remapping ? (conv + kg * (lowRow[x] - conv) + kl * (n - lowRow[x])) : n;
+            float v;
+            if (coneOn) {
+                float n0 = normRow[x];
+                float best = remapping
+                        ? (conv + kg * (lowRow[x] - conv) + kl * (n0 - lowRow[x])) : n0;
+                if (best < 0.0f) best = 0.0f;
+                if (best > 1.0f) best = 1.0f;
+                for (int t = 1; t <= DEPTH_CONE_RADIUS; t++) {
+                    float pen = DEPTH_CONE_SLOPE * (float)t;
+                    int xl = x - t < 0 ? 0 : x - t;
+                    int xr = x + t >= w ? w - 1 : x + t;
+                    float nl = normRow[xl];
+                    float vl = remapping
+                            ? (conv + kg * (lowRow[xl] - conv) + kl * (nl - lowRow[xl])) : nl;
+                    if (vl < 0.0f) vl = 0.0f;
+                    if (vl > 1.0f) vl = 1.0f;
+                    float nr = normRow[xr];
+                    float vr = remapping
+                            ? (conv + kg * (lowRow[xr] - conv) + kl * (nr - lowRow[xr])) : nr;
+                    if (vr < 0.0f) vr = 0.0f;
+                    if (vr > 1.0f) vr = 1.0f;
+                    if (vl - pen > best) best = vl - pen;
+                    if (vr - pen > best) best = vr - pen;
+                }
+                v = best;
+            }
+            else {
+                float n = normRow[x];
+                v = remapping ? (conv + kg * (lowRow[x] - conv) + kl * (n - lowRow[x])) : n;
+            }
             if (v < 0.0f) v = 0.0f;
             if (v > 1.0f) v = 1.0f;
+            if (lwRow != NULL) {
+                float lw = (float)lwRow[x] * (1.0f / 255.0f);
+                v = v + (flatRow[x] - v) * lw;
+            }
             dst[x * 4 + 0] = gRow[x * 4 + 0];
             dst[x * 4 + 1] = gRow[x * 4 + 1];
             dst[x * 4 + 2] = gRow[x * 4 + 2];
             dst[x * 4 + 3] = (unsigned char)(v * 255.0f + 0.5f);
         }
+    }
+    free(logoFlat);
+}
+
+void depthSepClampInit(DepthSepClamp* s) {
+    if (s == NULL) {
+        return;
+    }
+    s->current = 0.0f;
+    s->initialized = 0;
+    s->easing = 0;
+}
+
+const char* depthSepClampReasonName(int reason) {
+    switch (reason) {
+        case DEPTH_SEP_CLAMP_DIVERGENCE: return "divergence";
+        case DEPTH_SEP_CLAMP_ANGLE:      return "angle";
+        case DEPTH_SEP_CLAMP_BOTH:       return "divergence+angle";
+        default:                         return "none";
+    }
+}
+
+int depthSepChangeVisible(float prevSep, float newSep, int eyeWidthPx) {
+    if (!isfinite(prevSep) || !isfinite(newSep) || eyeWidthPx <= 0) {
+        return 0;
+    }
+    return fabsf(newSep - prevSep) * 2.0f * (float)eyeWidthPx > 0.25f ? 1 : 0;
+}
+
+float depthComputeSafeSeparation(float reqSep, float conv, float widthM,
+                                 float distM, float ipdM,
+                                 int* outClamped, int* outReason,
+                                 float* outPFarM, float* outPNearM) {
+    if (outClamped != NULL) *outClamped = 0;
+    if (outReason != NULL) *outReason = DEPTH_SEP_CLAMP_NONE;
+    if (outPFarM != NULL) *outPFarM = 0.0f;
+    if (outPNearM != NULL) *outPNearM = 0.0f;
+    if (!isfinite(reqSep) || reqSep <= 0.0f) {
+        return 0.0f;
+    }
+    float c = isfinite(conv) ? conv : 0.5f;
+    if (c < 0.0f) c = 0.0f;
+    if (c > 1.0f) c = 1.0f;
+
+    if (!isfinite(widthM) || widthM <= 1e-4f || !isfinite(distM) || distM <= 1e-4f) {
+        return reqSep;
+    }
+    float ipd = (isfinite(ipdM) && ipdM >= DEPTH_IPD_MIN_M && ipdM <= DEPTH_IPD_MAX_M)
+            ? ipdM : DEPTH_DEFAULT_IPD_M;
+
+    float cap = reqSep;
+    int hasDivCap = 0;
+    float divCap = reqSep;
+    // Divergence guard: uncrossed far parallax pFar = 2 * sep * c * W <= 0.85 * e
+    if (c > 1e-4f) {
+        divCap = (DEPTH_DIVERGENCE_IPD_FRAC * ipd) / (2.0f * c * widthM);
+        hasDivCap = 1;
+        if (divCap < cap) {
+            cap = divCap;
+        }
+    }
+    // Angular disparity budget: max(pFar, pNear) / D <= thetaMax (1.0 deg)
+    int hasAngCap = 0;
+    float angCap = reqSep;
+    float maxC = c > (1.0f - c) ? c : (1.0f - c);
+    if (maxC > 1e-4f) {
+        const float thetaMaxRad = DEPTH_MAX_DISPARITY_DEG * ((float)M_PI / 180.0f);
+        angCap = (thetaMaxRad * distM) / (2.0f * maxC * widthM);
+        hasAngCap = 1;
+        if (angCap < cap) {
+            cap = angCap;
+        }
+    }
+    if (cap < 0.0f) {
+        cap = 0.0f;
+    }
+    int isClamped = (cap < reqSep - 1e-6f) ? 1 : 0;
+    int reason = DEPTH_SEP_CLAMP_NONE;
+    if (isClamped) {
+        int divHit = hasDivCap && (divCap <= cap + 1e-5f);
+        int angHit = hasAngCap && (angCap <= cap + 1e-5f);
+        if (divHit && angHit) {
+            reason = DEPTH_SEP_CLAMP_BOTH;
+        }
+        else if (divHit) {
+            reason = DEPTH_SEP_CLAMP_DIVERGENCE;
+        }
+        else if (angHit) {
+            reason = DEPTH_SEP_CLAMP_ANGLE;
+        }
+    }
+    if (outClamped != NULL) {
+        *outClamped = isClamped;
+    }
+    if (outReason != NULL) {
+        *outReason = reason;
+    }
+    if (outPFarM != NULL) {
+        *outPFarM = 2.0f * cap * c * widthM;
+    }
+    if (outPNearM != NULL) {
+        *outPNearM = 2.0f * cap * (1.0f - c) * widthM;
+    }
+    return cap;
+}
+
+float depthSepClampStep(DepthSepClamp* s, float reqSep, float conv,
+                        float widthM, float distM, float ipdM,
+                        float dtSec, int enabled,
+                        int* outClamped, int* outReason, float* outTarget,
+                        float* outPFarM, float* outPNearM) {
+    float req = (isfinite(reqSep) && reqSep > 0.0f) ? reqSep : 0.0f;
+    int clamped = 0;
+    int reason = DEPTH_SEP_CLAMP_NONE;
+    float pFar = 0.0f, pNear = 0.0f;
+    float target = req;
+    if (enabled) {
+        target = depthComputeSafeSeparation(req, conv, widthM, distM, ipdM,
+                                            &clamped, &reason, &pFar, &pNear);
+    }
+    else {
+        float c = isfinite(conv) ? conv : 0.5f;
+        if (c < 0.0f) c = 0.0f;
+        if (c > 1.0f) c = 1.0f;
+        if (isfinite(widthM) && widthM > 0.0f) {
+            pFar = 2.0f * req * c * widthM;
+            pNear = 2.0f * req * (1.0f - c) * widthM;
+        }
+    }
+    if (outClamped != NULL) *outClamped = clamped;
+    if (outReason != NULL) *outReason = reason;
+    if (outTarget != NULL) *outTarget = target;
+    if (outPFarM != NULL) *outPFarM = pFar;
+    if (outPNearM != NULL) *outPNearM = pNear;
+
+    if (s == NULL) {
+        return target;
+    }
+    if (!enabled || !s->initialized) {
+        s->current = target;
+        s->initialized = 1;
+        s->easing = clamped ? 1 : 0;
+        return s->current;
+    }
+    if (!clamped) {
+        // S3(a): No smoothing when the clamp is inactive (or when the user drags
+        // the slider down below the current clamped value) so slider drags never lag.
+        // Only ease upward when releasing from an active clamp.
+        if (!s->easing || target <= s->current) {
+            s->current = target;
+            s->easing = 0;
+            return s->current;
+        }
+    }
+    else {
+        // If previously unclamped and user dragged the slider up into the cap,
+        // snap crisply to the cap rather than lagging behind the slider; smooth
+        // only when the clamp limit itself drops below current or moves while active.
+        if (!s->easing && target >= s->current) {
+            s->current = target;
+            s->easing = 1;
+            return s->current;
+        }
+        s->easing = 1;
+    }
+    if (isfinite(dtSec) && dtSec > 0.0f) {
+        float dt = dtSec > 0.5f ? 0.5f : dtSec;
+        float alpha = 1.0f - expf(-dt / DEPTH_SEP_CLAMP_TAU_S);
+        s->current += alpha * (target - s->current);
+        if (fabsf(target - s->current) <= 1e-5f) {
+            s->current = target;
+            if (!clamped) {
+                s->easing = 0;
+            }
+        }
+    }
+    return s->current;
+}
+
+int depthParseLayerSamplingKnob(const char* value) {
+    if (value == NULL || value[0] == '\0' || strcmp(value, "auto") == 0) {
+        return LAYER_SAMPLING_AUTO;
+    }
+    if (strcmp(value, "super") == 0) {
+        return LAYER_SAMPLING_SUPER;
+    }
+    if (strcmp(value, "sharp") == 0) {
+        return LAYER_SAMPLING_SHARP;
+    }
+    if (strcmp(value, "none") == 0) {
+        return LAYER_SAMPLING_NONE;
+    }
+    return LAYER_SAMPLING_AUTO;
+}
+
+const char* depthLayerSamplingName(int mode) {
+    switch (mode) {
+        case LAYER_SAMPLING_SUPER: return "super";
+        case LAYER_SAMPLING_SHARP: return "sharp";
+        case LAYER_SAMPLING_NONE:  return "none";
+        default:                   return "auto";
     }
 }

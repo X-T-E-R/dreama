@@ -194,6 +194,10 @@ class DanmakuEngine(
             requestedGapDeg = settings.gapDeg,
             requestedRows = settings.rows,
             screenDistM = screenDistM,
+            surroundManual = settings.surroundManual,
+            surroundAzOffsetDeg = settings.surroundAzOffsetDeg,
+            surroundElevDeg = settings.surroundElevDeg,
+            surroundRadiusM = settings.surroundRadiusM,
         )
     }
 
@@ -222,8 +226,7 @@ class DanmakuEngine(
         val scaleCap = min(1.0f, MAX_SCROLL_DEG_PER_SEC / max(0.01f, rawMidSpeed * 1.1f))
         val speedDegPerSec = rawMidSpeed * scaleCap
 
-        // R7: Pre-compensate horizontal glyph & gap scale on the lowered surround cylinder by
-        // 1 / cos(centerElev) so glyphs keep their natural 1:1 aspect ratio as seen by the viewer.
+        // Compensate the conical surround band's cos(centerElev) midline radius so glyphs keep 1:1 visual aspect.
         val centerElevDeg = (zone.topElevDeg + zone.botElevDeg) * 0.5f
         val horizAspectScale = if (zone.effectivePos == DanmakuPosition.SURROUND) {
             DanmakuDepthMath.surroundHorizScale(centerElevDeg)

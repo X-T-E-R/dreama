@@ -32,6 +32,7 @@
 
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
+#define XR_USE_TIMESPEC
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -74,6 +75,19 @@ static inline int64_t nowNs(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static inline void storeAtomicFloat(atomic_uint* dst, float v, memory_order order) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    atomic_store_explicit(dst, bits, order);
+}
+
+static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) {
+    uint32_t bits = atomic_load_explicit(src, order);
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
 }
 
 #ifndef GL_FRAMEBUFFER_SRGB_EXT
@@ -404,8 +418,109 @@ typedef struct XrCompositionLayerSettingsFB {
 #define PROP_DEPTH_ALIGNED "debug.dreama.depth.aligned"
 // Per-texel EMA time constant (ms) used when frame-exact alignment is active.
 #define PROP_DEPTH_TAU_ALIGNED "debug.dreama.depth.tau_aligned"
+// Compressive depth curve exponent in percent (30..100, default 60 -> gamma 0.6; 100 = linear).
+#define PROP_DEPTH_GAMMA "debug.dreama.depth.gamma"
+// Asymmetric range EMA widening time constant in ms (default 800; narrowing = 1.875x = 1500 ms).
+#define PROP_DEPTH_RANGE_TAU "debug.dreama.depth.rangetau"
+// 1 enables static-overlay (channel logo) depth protection (default), 0 disables it.
+#define PROP_DEPTH_LOGO_MASK "debug.dreama.depth.logomask"
+// 1 enables the optional horizontal foreground cone pass (R=8, slope=0.08), 0 off (default).
+#define PROP_DEPTH_CONE "debug.dreama.depth.cone"
+// 1 enables subject-anchored auto-convergence (local playback default on;
+// PC streaming default off unless explicitly set to 1), 0 forces fixed user convergence.
+#define PROP_DEPTH_AUTOCONV "debug.dreama.depth.autoconv"
+// 1 enables 4-tap horizontal Catmull-Rom + anti-ringing warp colour read (default), 0 bilinear.
+#define PROP_WARP_CUBIC "debug.dreama.warp.cubic"
+// 1 averages the JBU colour reference over the quarter-res texel's 4x4 video-pixel
+// footprint (default), 0 uses the legacy single centre tap.
+#define PROP_DEPTH_JBU_BOX "debug.dreama.depth.jbubox"
+// Cubic B-spline depth read mode in the warp shader: 0 = off (bilinear),
+// 1 = last Newton step only, 2 = all steps; unset/auto = 2 for <=1920 wide, 1 above.
+#define PROP_WARP_DEPTH_CUBIC "debug.dreama.warp.depthcubic"
+// Safe disparity clamping (S4): 1 clamps uncrossed divergence <= 0.85*IPD and
+// angular disparity <= 1.0 deg (default), 0 disables clamping.
+#define PROP_WARP_SEP_CLAMP "debug.dreama.warp.sepclamp"
+// Danmaku cost controls (S3):
+// debug.dreama.dm.proj: 1 allows conical projection path (default), 0 forces cylinder/quad fallback.
+// debug.dreama.dm.projmip: 1 generates mipmaps on projSrcTex (default), 0 uses GL_LINEAR without mipgen.
+#define PROP_DM_PROJ "debug.dreama.dm.proj"
+#define PROP_DM_PROJMIP "debug.dreama.dm.projmip"
+// Video layer compositor sampling knob (S5): auto | super | sharp | none (video layer only).
+#define PROP_LAYER_SAMPLING "debug.dreama.layer.sampling"
 // Interval between stage-thread per-stage timing log lines (5 s)
 #define DEPTH_PROF_LOG_NS 5000000000LL
+// Interval between render-thread per-stage frame instrumentation log lines (5 s)
+#define FRAME_PROF_LOG_NS 5000000000LL
+
+// Render-context GPU timer ring stages (never nested, non-blocking).
+// Warp uses timerQueries, room uses roomTimerQueries, models use modelTimerQueries;
+// these rings cover render-context depth passes, danmaku, and misc "other" GL work.
+#define GPU_STAGE_DEPTH   0
+#define GPU_STAGE_DANMAKU 1
+#define GPU_STAGE_OTHER   2
+#define GPU_STAGE_RING_COUNT 3
+#define GPU_STAGE_WARP    3
+#define GPU_TIMER_RING_SLOTS 8
+#define FRAME_CADENCE_BINS 5
+
+typedef struct {
+    GLuint queries[GPU_TIMER_RING_SLOTS];
+    int pending[GPU_TIMER_RING_SLOTS];
+    int pendingFrames[GPU_TIMER_RING_SLOTS];
+    uint64_t frameSeq[GPU_TIMER_RING_SLOTS];
+    int nextSlot;
+    uint64_t countedSeqs[GPU_TIMER_RING_SLOTS];
+    int countedPos;
+} GpuStageTimerRing;
+
+typedef struct {
+    int64_t sumNs;
+    int64_t maxNs;
+} FrameStageStatNs;
+
+typedef struct {
+    int64_t windowStartNs;
+    long frames;
+    // Current refresh scratchpad
+    int64_t curWaitNs;
+    int64_t curWaitToBeginNs;
+    int64_t curBeginDoneNs;
+    int64_t curLatchJavaNs;
+    int64_t curAlignIngestNs;
+    int64_t curDepthCapNs;
+    int64_t curRoomWallNs;
+    // 5 s window wall-clock stats (mean/max per display refresh)
+    FrameStageStatNs wait;
+    FrameStageStatNs waitToBegin;
+    FrameStageStatNs latch;
+    FrameStageStatNs warp;
+    FrameStageStatNs danmaku;
+    FrameStageStatNs rest;
+    FrameStageStatNs endFrame;
+    // 5 s window GPU stats (per-stage total ns and active refresh counts)
+    int64_t gpuWarpNs;
+    long gpuWarpFrames;
+    int64_t gpuDepthNs;
+    long gpuDepthFrames;
+    int64_t gpuDanmakuNs;
+    long gpuDanmakuFrames;
+    int64_t gpuOtherNs;
+    long gpuOtherFrames;
+    uint64_t otherProfSeqs[GPU_TIMER_RING_SLOTS];
+    int otherProfSeqPos;
+    // Per-window layer counts, pixel areas, warp render vs reuse, cadence histogram
+    long layerCountSum;
+    long layerCountMax;
+    int64_t videoAreaSumPx;
+    int64_t danmakuAreaSumPx;
+    int64_t panelAreaSumPx;
+    long warpRendered;
+    long warpReused;
+    long dmReused;
+    long cadenceHist[FRAME_CADENCE_BINS];
+    int curVideoHoldRefreshes;
+    int haveVideoFrame;
+} FrameStageProf;
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
 // shipped, and 0 draws the glow straight from the sample the way it was before
 #define PROP_GLOW_NORM "debug.moonlight.glownorm"
@@ -469,8 +584,10 @@ typedef struct XrCompositionLayerSettingsFB {
 #define RATE_LOG_WINDOWS 5
 
 // Pixels of the frame the shift fades to nothing over at each side edge, and
-// the most the property can ask for
-#define EDGE_FADE_PX 8
+// the most the property can ask for. Stays 8 px when auto-convergence is off,
+// rising to EDGE_FADE_AUTOCONV_PX (24 px) only while auto-convergence is active.
+#define EDGE_FADE_PX DEPTH_EDGE_FADE_DEFAULT_PX
+#define EDGE_FADE_AUTOCONV_PX DEPTH_EDGE_FADE_AUTOCONV_PX
 #define EDGE_FADE_MAX_PX 64
 // Texels each eye's rectangle comes in by on the side by side axis
 #define SEAM_INSET_TEXELS 1
@@ -535,9 +652,41 @@ typedef struct XrCtx {
     int supersampleMode;
     // The pair last logged, plus one so zero means nothing logged yet
     int layerFlagsLogged;
+    // S5: debug.dreama.layer.sampling (video layer only): LAYER_SAMPLING_*
+    int layerSamplingMode;
+    int layerSamplingLogged;
+
+    // S2: XR_KHR_convert_timespec_time + verified clock-domain mapping for predictedDisplayTime
+    int convertTimespecSupported;
+    PFN_xrConvertTimeToTimespecTimeKHR pfnConvertTimeToTimespecTime;
+    int64_t predictedDisplayMonoNs;
+    int xrTimeSource;
+    int xrTimeProbeCand;
+    int xrTimeProbeStable;
+    int xrTimeProbeAttempts;
+    int64_t xrTimeCandLeadNs;
+
+    // S3: Danmaku cost-control knobs (debug.dreama.dm.proj, debug.dreama.dm.projmip)
+    int dmProjEnabled;
+    int dmProjMipEnabled;
+
+    // S4: Safe disparity clamp (divergence <= 0.85*IPD, angle <= 1 deg, 300 ms smooth on clamp transitions)
+    int warpSepClampEnabled;
+    DepthSepClamp sepClamp;
+    float eyeSeparationM;
+    int eyeSeparationValid;
+    int64_t lastIpdLocateNs;
+    int64_t lastSepClampNs;
+    int sepClampLoggedActive;
+    float lastWarpedSepEff;
+    atomic_uint separationEffBits;
 
     int videoWidth;
     int videoHeight;
+    // Actual current decoder video dimensions for OES warp texel-centre sampling
+    // (updated on ExoPlayer onVideoSizeChanged / MediaCodec output format change).
+    atomic_int sourceVideoWidth;
+    atomic_int sourceVideoHeight;
 
     // Stereo test path. When stereoMode is not OFF the swapchain is double
     // wide and each eye gets its own warped copy of the frame
@@ -583,9 +732,15 @@ typedef struct XrCtx {
     // One fence per slot, set right after the upload it guards and cleared by
     // whichever frame loop site first samples that slot
     GLsync depthFences[DEPTH_TEX_COUNT];
-    // Active picture crop rectangle that produced each depth slot, published
-    // alongside depthStagedIndex so upsample/offset/warp always match the slot.
+    // Active picture crop rectangle and subject-anchored convergence target
+    // that produced each depth slot, published alongside depthStagedIndex so
+    // upsample/offset/warp/convergence stay aligned with the slot.
     DepthCropRect depthSlotCrop[DEPTH_TEX_COUNT];
+    float depthSlotConv[DEPTH_TEX_COUNT];
+    uint64_t depthSlotConvSnapSeq[DEPTH_TEX_COUNT];
+    uint64_t depthSlotMapSeq[DEPTH_TEX_COUNT];
+    uint64_t depthStageMapSeq;
+    DepthAutoConvSnapTracker depthStageSnapTracker;
 
     // Second context in the same share group for the depth thread. Inference
     // takes longer than a display frame, so it cannot run on the frame loop.
@@ -621,10 +776,32 @@ typedef struct XrCtx {
     DepthCropRect pairCrop[DEPTH_PAIRS];
     int pairAlignSlot[DEPTH_PAIRS];
     uint64_t pairAlignSeq[DEPTH_PAIRS];
+    uint32_t pairSeekSeq[DEPTH_PAIRS];
+    uint32_t pairNewVideoSeq[DEPTH_PAIRS];
+    uint32_t pairAlignResetSeq[DEPTH_PAIRS];
     int pairCutFlags[DEPTH_PAIRS];
     int pairReturnedToBefore[DEPTH_PAIRS];
     float* modelInput[DEPTH_PAIRS];
     float* modelOutput[DEPTH_PAIRS];
+    uint8_t* pairLuma[DEPTH_PAIRS];
+    // Static overlay (channel logo) detector state owned by the stage thread
+    DepthLogoState depthLogo;
+    int64_t depthLogoNs;
+    uint32_t depthLogoNewVideoSeen;
+    uint32_t depthLogoAlignResetSeen;
+    uint32_t depthLogoSeekSeen;
+    // Ungated playback pause/seek signals for depth post-processing (always
+    // delivered regardless of whether per-frame depth alignment is enabled).
+    atomic_int depthPlaybackPaused;
+    atomic_uint depthSeekSeq;
+    atomic_int depthGammaPct;
+    atomic_int depthLogoMaskEnabled;
+    atomic_int depthConeEnabled;
+    atomic_int depthAutoConvEnabled;
+    atomic_uint userConvergenceBits;
+    atomic_uint convergenceOverrideBits;
+    atomic_uint activeConvergenceBits;
+    atomic_int activeConvergencePublished;
     // Stage-thread copy of the last uploaded crop rect; a change resets temporal state
     DepthCropRect lastUploadedCrop;
     int lastUploadedCropValid;
@@ -640,6 +817,7 @@ typedef struct XrCtx {
     float* depthNorm;
     float* depthLow;
     float* depthScratch;
+    float* depthLogoFlat;
     float* depthColSums;
     // Subsampled (stride 4) buffers for low-cost CPU percentile statistics and
     // overlay foreground histograms on the GPU post-processing path.
@@ -664,24 +842,36 @@ typedef struct XrCtx {
     GLint gpuEmaFallbackLoUniform;
     GLint gpuEmaRangeLoUniform;
     GLint gpuEmaRangeScaleUniform;
+    GLint gpuEmaGammaUniform;
     GLint gpuEmaPrevCropUniform;
     GLint gpuEmaCurCropUniform;
     GLint gpuEmaCropChangedUniform;
     GLuint gpuBlurProgram;
     GLint gpuBlurStepUniform;
     GLint gpuBlurRadiusUniform;
+    GLuint gpuRemapOnlyProgram;
+    GLint gpuRemapOnlyOnUniform;
+    GLint gpuRemapOnlyConvUniform;
+    GLint gpuRemapOnlyKgUniform;
+    GLint gpuRemapOnlyKlUniform;
+    GLint gpuRemapOnlyConeOnUniform;
     GLuint gpuRemapProgram;
     GLint gpuRemapOnUniform;
     GLint gpuRemapConvUniform;
     GLint gpuRemapKgUniform;
     GLint gpuRemapKlUniform;
+    GLint gpuRemapConeOnUniform;
+    GLint gpuRemapLogoOnUniform;
     GLuint gpuRawTex;
+    GLuint gpuLogoTex;
+    GLuint gpuLogoFlatTex;
     GLuint gpuGuideTex[DEPTH_PAIRS];
     GLuint gpuEmaTex[2];
     GLuint gpuNormTex;
     GLuint gpuBlurTex[2];
     GLuint gpuEmaFbos[2];
     GLuint gpuBlurFbos[2];
+    GLuint gpuLogoFlatFbo;
     GLuint gpuSlotFbos[DEPTH_TEX_COUNT];
     GLuint alignDepthSlotFbos[DEPTH_ALIGN_RING_SLOTS];
     int alignDepthSlotFbosReady;
@@ -717,6 +907,9 @@ typedef struct XrCtx {
     GLsync alignDepthFences[DEPTH_ALIGN_RING_SLOTS];
     DepthCropRect alignDepthCrop[DEPTH_ALIGN_RING_SLOTS];
     int alignDepthIsCut[DEPTH_ALIGN_RING_SLOTS];
+    float alignDepthConv[DEPTH_ALIGN_RING_SLOTS];
+    uint64_t alignDepthConvSnapSeq[DEPTH_ALIGN_RING_SLOTS];
+    uint64_t alignDepthMapSeq[DEPTH_ALIGN_RING_SLOTS];
     _Atomic uint64_t alignDepthSeq[DEPTH_ALIGN_RING_SLOTS];
     GLuint alignBlendDepthTex;
     GLuint alignBlendFbo;
@@ -739,6 +932,7 @@ typedef struct XrCtx {
     GLint srcInset2dUniform;
     GLint edgeFade2dUniform;
     GLint depthCubic2dUniform;
+    GLint warpCubic2dUniform;
     GLint gradeOn2dUniform;
     GLint grade2dUniform;
     GLint sourceFormat2dUniform;
@@ -750,6 +944,9 @@ typedef struct XrCtx {
     GLint upsample2dSharpUniform;
     GLint upsample2dCropUniform;
     GLint upsample2dConvUniform;
+    GLint upsample2dSrcTexelUniform;
+    GLint upsample2dBoxOffsetUniform;
+    GLint upsample2dJbuBoxUniform;
     GLuint ambiProgram2d;
     GLint ambi2dTexMatrixUniform;
     GLint ambi2dCropUniform;
@@ -762,6 +959,7 @@ typedef struct XrCtx {
     int64_t profInputConvNs;
     int64_t profInputCutNs;
     int profPostCount;
+    int64_t profLogoNs;
     int64_t profEmaNs;
     int64_t profStatsNs;
     int64_t profNormNs;
@@ -806,12 +1004,16 @@ typedef struct XrCtx {
     GLint upsampleSharpUniform;
     GLint upsampleCropUniform;
     GLint upsampleConvUniform;
+    GLint upsampleSrcTexelUniform;
+    GLint upsampleBoxOffsetUniform;
+    GLint upsampleJbuBoxUniform;
     float depthSharp;
     GLuint upsampleTexture;
     GLuint upsampleFbo;
     int upsampleWidth;
     int upsampleHeight;
     int upsampleEnabled;
+    int depthJbuBox;
     float upsampleSigmaR;
 
     // Occlusion aware offset map, both eyes packed into rg
@@ -822,13 +1024,25 @@ typedef struct XrCtx {
     GLuint offsetTexture;
     GLuint offsetFbo;
     int occlusionEnabled;
-    // The edge fixes, on apart from the cubic read unless a debug property
-    // says otherwise. Pixels for the fade, 0 or 1 for the rest.
+    // The edge fixes, on unless a debug property says otherwise. Pixels for
+    // the fade, -1/0/1/2 for depthCubicOverride (auto: 2 <=1920 wide, 1 above),
+    // 0/1 for the rest.
     int srcInsetOn;
     int edgeFadePx;
-    int depthCubic;
+    int edgeFadeOverride; // -1 unset (auto: 24 when auto-conv active, 8 otherwise)
+    int depthCubicOverride; // -1 unset (auto: 2 when <=1920 wide, 1 above)
+    int warpCubic;
     int seamInset;
+    // User convergence setting (0..1, default 0.5 -> userBias 0.0 under auto-conv).
     float convergence;
+    // Fixed debug override from debug.moonlight.convergence (-1 when unset).
+    float convergenceOverride;
+    // Single per-frame effective convergence published on the render thread.
+    float activeConvergence;
+    DepthAutoConvFilter autoConv;
+    int64_t autoConvLastNs;
+    uint64_t autoConvLastSnapSeq;
+    uint32_t autoConvNewVideoSeen;
     float separationOverride;
     float distanceOverride;
     float screenOverride;
@@ -1027,11 +1241,12 @@ typedef struct XrCtx {
     // hands it back
     int recentredInRoom;
     // What the runtime asks for per eye, and the most it will accept, read once
-    // at startup. Only the room has any use for either.
+    // at startup (used by baked rooms and conical danmaku projection sizing).
     int recommendedEyeWidth;
     int recommendedEyeHeight;
     int maxEyeWidth;
     int maxEyeHeight;
+    int glMaxTextureSize;
     // Which Environment Res tier the room draws at, chosen on the Java side
     int envResTier;
 
@@ -1050,6 +1265,7 @@ typedef struct XrCtx {
     GLint srcInsetUniform;
     GLint edgeFadeUniform;
     GLint depthCubicUniform;
+    GLint warpCubicUniform;
     GLint gradeOnUniform;
     GLint gradeUniform;
     GLint sourceFormatUniform;
@@ -1208,6 +1424,7 @@ typedef struct XrCtx {
     // throttles, and the gate that times the captures from it. Frame loop
     // only, bar the target the stats read.
     DepthGovernor depthGov;
+    uint32_t depthGovNewVideoSeen;
     DepthGate depthGate;
     // The preference as Java handed it over, and debug.moonlight.depthrate,
     // 0 for the preference
@@ -1542,6 +1759,7 @@ typedef struct XrCtx {
     int modelTimerSlot;
     int modelTimerPending[2];
     int modelTimerPendingFrames[2];
+    uint64_t modelTimerFrameSeq[2];
     int64_t modelGpuTotalNs;
     long modelGpuSamples;
     long modelGpuDropped;
@@ -1785,6 +2003,9 @@ typedef struct XrCtx {
     int subtitleAuthoredTop;
     OverlaySubtitlePlacementLayout lastSubtitleLayout;
     int lastSubtitleLayoutValid;
+    int subtitleBelowDanmakuAvoiding;
+    OverlaySurfaceGeom lastSubtitleSurface;
+    int lastSubtitleSurfaceValid;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;
@@ -1797,6 +2018,7 @@ typedef struct XrCtx {
     // zone direct drag, and 64-bin 98th-percentile foreground content depth published
     // atomically from stage thread
     DanmakuState danmaku;
+    OverlayDanmakuAvoidance lastDanmakuAvoidance;
     _Atomic uint32_t depthContentPhiBits;
     atomic_uint danmakuBandTopBits;
     atomic_uint danmakuBandBotBits;
@@ -1808,6 +2030,7 @@ typedef struct XrCtx {
     DanmakuZoneDragState dmZoneDrag;
     DanmakuZoneDragOutput dmZoneOut;
     Vec3 dmZoneHitWorld;
+    int dmSurroundResetOut;
     float transportYieldVFrac;
 
     // Hover state, read by the frame loop to decide which handle to draw
@@ -2043,12 +2266,24 @@ typedef struct XrCtx {
     GLuint timerQueries[2];
     int timerSlot;
     int timerPending[2];
+    int timerWarpCubic[2];
+    int timerJbuBox[2];
+    int timerDepthCubic[2];
     // A query whose result never lands would wedge the pair forever, since
     // the slot only flips once the outstanding one is collected
     int timerPendingFrames[2];
+    uint64_t timerFrameSeq[2];
     int64_t gpuTotalNs;
     int64_t gpuMaxNs;
     long gpuSamples;
+    int64_t gpuCubicOnTotalNs;
+    long gpuCubicOnSamples;
+    int64_t gpuCubicOffTotalNs;
+    long gpuCubicOffSamples;
+    int64_t gpuJbuBoxNs[2];
+    long gpuJbuBoxSamples[2];
+    int64_t gpuDepthCubicNs[3];
+    long gpuDepthCubicSamples[3];
     // Samples the plausibility filter refused, and the last raw value it saw,
     // so a starved window can say what the driver was returning
     long gpuDropped;
@@ -2061,6 +2296,7 @@ typedef struct XrCtx {
     int roomTimerSlot;
     int roomTimerPending[2];
     int roomTimerPendingFrames[2];
+    uint64_t roomTimerFrameSeq[2];
     int64_t roomGpuTotalNs;
     long roomGpuSamples;
     long roomGpuDropped;
@@ -2069,6 +2305,12 @@ typedef struct XrCtx {
     // disturb the logcat cadence
     int64_t overlayGpuTotalNs;
     long overlayGpuSamples;
+
+    // S1: Per-stage frame instrumentation & non-blocking render-context GPU rings
+    uint64_t renderFrameSeq;
+    int gpuTimerActive;
+    GpuStageTimerRing gpuStageRings[GPU_STAGE_RING_COUNT];
+    FrameStageProf frameProf;
 } XrCtx;
 
 typedef void (*PFNGENQUERIESEXT)(GLsizei, GLuint*);
@@ -2114,6 +2356,12 @@ void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float se
 void stepDepthBarDetect(XrCtx* ctx, const float* texMatrix, int depthCropActive);
 void waitForAlignDepthSlot(XrCtx* ctx, int slot);
 void runFrameColorSample2D(XrCtx* ctx, GLuint colorTex2D);
+int gpuTimerStageBegin(XrCtx* ctx, int stage);
+void gpuTimerStageEnd(XrCtx* ctx, int stage, int slot);
+void gpuTimerDrainAll(XrCtx* ctx);
+int gpuSeqMarkIfNew(uint64_t seqs[GPU_TIMER_RING_SLOTS], int* pos, uint64_t seq);
+void frameProfRecordGpu(XrCtx* ctx, int stage, int64_t elapsedNs, uint64_t seq);
+void updateEyeSeparationFromViews(XrCtx* ctx, const XrView views[ROOM_EYES]);
 
 // xr_depth.c: the depth model staging and the stage thread's uploads
 int initDepthModel(XrCtx* ctx);

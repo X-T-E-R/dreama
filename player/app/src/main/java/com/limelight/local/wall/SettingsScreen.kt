@@ -92,6 +92,7 @@ import com.limelight.local.library.TmdbUrlValidator
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.BitratePreset
 import com.limelight.local.stream.CurvatureDisabledReason
+import com.limelight.local.stream.DepthBackendMode
 import com.limelight.local.stream.DepthQualityMode
 import com.limelight.local.stream.DepthStrength
 import com.limelight.local.stream.FileLogMode
@@ -893,6 +894,22 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 ),
                                 selected = snapshot.depthQuality,
                                 onSelect = { update { StreamSettingsMapper.setDepthQuality(store, it) } },
+                            )
+                        }
+                    }
+                    item("depth-backend") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_depth_backend_title),
+                            sub = stringResource(R.string.settings_depth_backend_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DepthBackendMode.AUTO to stringResource(R.string.settings_depth_backend_auto),
+                                    DepthBackendMode.CPU to stringResource(R.string.settings_depth_backend_cpu),
+                                    DepthBackendMode.GPU to stringResource(R.string.settings_depth_backend_gpu),
+                                ),
+                                selected = snapshot.depthBackend,
+                                onSelect = { update { StreamSettingsMapper.setDepthBackend(store, it) } },
                             )
                         }
                     }

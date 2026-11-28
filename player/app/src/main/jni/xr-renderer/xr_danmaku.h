@@ -69,6 +69,10 @@ typedef struct {
     int pendingDebugLiftInsideCap;
     int pendingOutlineRequested;
     int pendingAnimateDepth;
+    int pendingSurroundManual;
+    float pendingSurroundAzOffsetDeg;
+    float pendingSurroundElevDeg;
+    float pendingSurroundRadiusM;
     int pendingCount;
     DanmakuNativeItem pendingItems[DANMAKU_MAX_ITEMS];
 
@@ -91,6 +95,15 @@ typedef struct {
     int shadowOn;
     int debugLiftInsideCap;
     int outlineRequested;
+    int surroundManual;
+    float surroundAzOffsetDeg;
+    float surroundElevDeg;
+    float surroundRadiusM;
+    int snapSurroundInit;
+    int snapSurroundManual;
+    float snapSurroundAzOffsetDeg;
+    float snapSurroundElevDeg;
+    float snapSurroundRadiusM;
     float backingAlphaCurrent;
     DanmakuPosFadeState posFade;
     DanmakuStripSideState stripSide;
@@ -154,7 +167,8 @@ typedef struct {
     int64_t lastAcquireFailLogNs;
 
     // Output state read by addDanmakuLayers() in xr_layers.c & direct drag in xr_input.c
-    int drawnEyes;       // 0 = hidden (submit 0 layers), 1 = single plane at d_mid, 2 = stereo at d_mid
+    int zoneActive;      // 1 whenever danmaku is enabled & laid out (independent of off-FOV culling)
+    int drawnEyes;       // 0 = no direct eye layers submitted this frame; 1/2 = direct cylinder/quad layers
     int drawnShadow;     // 1 when optional shadow layer rendered this frame
     int drawnTexW;       // dynamic viewport width in [256..DANMAKU_TEX_W]
     int drawnTexH;       // dynamic viewport height in [64..DANMAKU_TEX_H]
@@ -166,25 +180,73 @@ typedef struct {
     OverlaySurfaceGeom lastSurface;
     int lastSurfaceValid;
 
-    // Part B: Surround cylindrical band anchor & !cylinderSupported N-segment projection fallback
+    // Conical projection pass (conical SURROUND & hinged curved ABOVE/BELOW strips):
+    // renders into private mipmapped source textures (projSrcTex[2]) with trilinear/aniso
+    // filtering, then draws watertight trapezoid segments into per-eye narrowed-FOV projection
+    // swapchains sized for >= headset native px/deg. Falls back to cylinder/quad on GL/XR failure.
     OverlaySurroundAnchor surroundAnchor;
     int surroundReanchorPending;
     GLuint surroundProjProg;
     GLint surroundProjVpUniform;
     GLint surroundProjTexUniform;
+    GLint surroundProjUvClampUniform;
     GLuint surroundProjVao;
     GLuint surroundProjVbo;
     GLuint surroundProjIbo;
-    XrSwapchain surroundProjSwapchain;
-    XrSwapchainImageOpenGLESKHR* surroundProjImages;
-    uint32_t surroundProjImageCount;
-    int surroundProjEyeW;
-    int surroundProjEyeH;
+    GLuint projSrcTex[2];
+    int projSrcW;
+    int projSrcH;
+    XrSwapchain surroundProjSwapchain[2];
+    XrSwapchainImageOpenGLESKHR* surroundProjImages[2];
+    uint32_t surroundProjImageCount[2];
+    OverlayDanmakuProjPoolState projPool;
+    int surroundProjAllocW;
+    int surroundProjAllocH;
+    int surroundProjDrawW[2];
+    int surroundProjDrawH[2];
     int surroundProjReady;
     int surroundProjFailed;
+    int surroundProjFallbackLogged;
+    int lastProjLogPos;
+    int lastProjLogTexW;
+    int lastProjLogTexH;
+    int lastProjLogAllocW;
+    int lastProjLogAllocH;
     int drawnSurroundProj;
     XrView surroundProjViews[2];
-    float surroundVerts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 5];
+    float surroundVerts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 6];
+
+    // S3: Cost-control & redundant-render reuse caches (texel-quantized content + pose)
+    uint64_t atlasRevision;
+    int projSrcMipState; // -1 unset, 0 GL_LINEAR, 1 GL_LINEAR_MIPMAP_LINEAR
+    uint64_t lastContentHash;
+    int lastContentVisible;
+    int lastContentTexW;
+    int lastContentTexH;
+    int lastContentEyeCount;
+    int lastContentOutlineMode;
+    int lastContentShowOutline;
+    uint64_t lastContentAtlasRev;
+    int directCacheValid;
+    int directCacheEyeCount;
+    int directCacheTexW;
+    int directCacheTexH;
+    int projSrcCacheValid;
+    int projSrcCacheCount;
+    int projSrcCacheDrawW;
+    int projSrcCacheDrawH;
+    int projSrcCacheAllocW;
+    int projSrcCacheAllocH;
+    int projSwapCacheValid;
+    int projSwapCacheAllocW;
+    int projSwapCacheAllocH;
+    OverlaySurfaceGeom projSwapCacheSurface;
+    XrView projSwapCacheViews[2];
+    int projSwapCachePvVis[2];
+    int projSwapCachePvW[2];
+    int projSwapCachePvH[2];
+    int shadowCacheValid;
+    int shadowCacheVisible;
 } DanmakuState;
 
 struct XrCtx;

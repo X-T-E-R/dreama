@@ -55,17 +55,27 @@ float rateOffered(float hz, const float* rates, int count);
 // it, else the highest offered. 0 with nothing offered or no fps.
 float rateForStream(float fps, const float* rates, int count, int multiples);
 
+// Whether hz is an integer multiple >= 2 of fps (e.g. 90 for 30, 72 for 24)
+int rateIsMultiple(float hz, float fps);
+
+// Resolves effective stream fps: uses floatFps (e.g. 29.97 / 23.976 / 59.94)
+// only when round(floatFps) == intFps so a defaulted aligned fps (e.g. 30.0
+// when ExoPlayer reports no frame rate) never overrides the real stream fps.
+float rateEffectiveStreamFps(int intFps, float floatFps);
+
 // The next offered rate below hz that is still at least floorHz, or 0 when
 // there is none
 float rateStepDown(float hz, const float* rates, int count, float floorHz);
 
 // The rate to ask for. The stream's rate with the 3D warp off, a whole
-// multiple of it where the stream's own is not offered. With it on, never
-// above heldHz, the rate the warp has been stepped down to (0 for none), and
-// one offered step lower when frameMs, the frame time measured at that rate
-// (0 for nothing measured), does not fit its period, though never below
-// RATE_FLOOR_HZ. A held rate below the multiple rules the multiple out, so
-// the stream goes to the nearest rate above it instead.
+// multiple of it where the stream's own is not offered. With 3D on, when an
+// integer multiple of the stream rate is offered (e.g. 90 Hz for 30 fps,
+// 72 Hz for 24 fps, 120 Hz for 60 fps when offered), rateForStream already
+// chooses the lowest offered multiple so rateChoose holds it even when over
+// budget (degrading depth maps/s instead of stepping down to an uneven cadence).
+// When no integer multiple is offered (e.g. 25/50/60 fps on {72,90}) or the
+// stream runs at an exact high rate (90/120 fps), steps down one offered rate
+// at a time down to RATE_FLOOR_HZ.
 float rateChoose(float fps, const float* rates, int count, int warpOn, float heldHz,
                  float frameMs);
 
@@ -76,6 +86,17 @@ float rateChoose(float fps, const float* rates, int count, int warpOn, float hel
 // is enough. Once settled it stays so, whatever is asked for later.
 int rateSettled(int settled, int focusedFrame, float asked, int confirmed);
 
+// Per-refresh GPU accumulator slots for sequence-keyed stage queries. Queries
+// complete asynchronously within a few refreshes of submission, so 32 slots
+// comfortably keep every in-flight refresh open until all its stages land.
+#define RATE_BUDGET_SEQ_SLOTS 32
+
+typedef struct {
+    uint64_t seq;
+    int64_t totalNs;
+    int hasWarp;
+} RateGpuRefresh;
+
 typedef struct {
     int64_t startNs;
     int settle;
@@ -83,11 +104,20 @@ typedef struct {
     // The frame loop's own time from xrBeginFrame to xrEndFrame
     int64_t cpuTotalNs;
     long cpuFrames;
-    // The warp's GPU time and the room's, per frame that drew them
+    // Legacy non-sequenced GPU accumulators (warp + room, kept for callers/tests
+    // that do not supply a per-refresh sequence number)
     int64_t gpuTotalNs;
     long gpuFrames;
     int64_t roomTotalNs;
     long roomFrames;
+    // Per-refresh sequence-keyed GPU accumulators: sums all stages that ran on
+    // each refresh, then averages over warp refreshes (or all refreshes with any
+    // GPU stage when no warp ran in the window).
+    RateGpuRefresh seqSlots[RATE_BUDGET_SEQ_SLOTS];
+    int64_t seqWarpTotalNs;
+    long seqWarpCount;
+    int64_t seqAnyTotalNs;
+    long seqAnyCount;
     // Display refreshes the frame loop was not there for
     long missed;
     // What the last full window measured, for the log line. The frame time
@@ -106,6 +136,7 @@ void rateBudgetStart(RateBudget* b, int64_t nowNs, int settle);
 void rateBudgetCpu(RateBudget* b, int64_t frameNs);
 void rateBudgetGpu(RateBudget* b, int64_t gpuNs);
 void rateBudgetRoom(RateBudget* b, int64_t gpuNs);
+void rateBudgetGpuStage(RateBudget* b, uint64_t frameSeq, int64_t gpuNs, int isWarp);
 void rateBudgetMissed(RateBudget* b, long refreshes);
 
 // Called once a frame. Says RATE_WINDOW_FILLING until a window is full, then
@@ -123,11 +154,12 @@ int rateBudgetTick(RateBudget* b, int64_t nowNs, float hz);
 // After a cut the budget is given this long to show it before the next move
 #define DEPTH_HOLD_NS 10000000000LL
 // The budget has to hold this long without a break before the rate climbs a
-// step. Each step up that the budget then fails doubles it, up to
-// DEPTH_RECOVER_MAX_NS, and a step up that holds DEPTH_RAISE_HELD_NS puts it
-// back.
+// step. Any cut that arrives before a step up has held for DEPTH_RAISE_HELD_NS
+// (120 s, or the current wait when longer) doubles the wait before the next
+// raise attempt, up to DEPTH_RECOVER_MAX_NS (240 s); once a step up holds at
+// the ceiling for that long, the wait goes back to DEPTH_RECOVER_NS.
 #define DEPTH_RECOVER_NS 30000000000LL
-#define DEPTH_RECOVER_MAX_NS 300000000000LL
+#define DEPTH_RECOVER_MAX_NS 240000000000LL
 #define DEPTH_RAISE_HELD_NS 120000000000LL
 
 // The preference's value in range
@@ -164,16 +196,15 @@ void depthGateTaken(DepthGate* g, int64_t nowNs, int perSecond);
 // The last step up held DEPTH_RAISE_HELD_NS, so the wait went back to
 // DEPTH_RECOVER_NS
 #define DEPTH_MOVE_RAISE_HELD 5
-// The budget held long enough to climb, but the session's failed target
-// keeps it where it is. Said once per failure.
-#define DEPTH_MOVE_CAPPED 6
 
 // The depth rate spent before the display rate. Over budget, the target is
 // halved first, down to DEPTH_RATE_MIN, each cut held DEPTH_HOLD_NS before
-// another; only past that does the display step down. After the recovery wait
-// of held budget it doubles again, a step at a time, up to the preference,
-// but never past half of the last target the budget failed at this session,
-// so a rate the headset cannot hold is not tried again and again.
+// another; only past that does the display step down. After recoverNs (30 s
+// initially) of uninterrupted held windows, the target climbs back one step
+// at a time (e.g. 5->10->20) up to the preference. Any budget cut while a
+// raise has not yet held for DEPTH_RAISE_HELD_NS doubles the recovery wait up
+// to DEPTH_RECOVER_MAX_NS (240 s). Reset on a new playback session (keeping
+// the current target while throttled).
 typedef struct {
     // The preference and what the gate runs at now, maps a second
     int cap;
@@ -185,26 +216,25 @@ typedef struct {
     // The runtime says a CPU or GPU domain is throttled, which keeps the
     // target from climbing
     int throttled;
-    // The last target the budget failed at, 0 for none. A throttle is the
-    // runtime's doing and does not count.
-    int failedTarget;
     // The held budget the next step up waits for, and when the last step up
     // was, 0 once it has been judged
     int64_t recoverNs;
     int64_t raisedNs;
-    // The failed target's ceiling has been said since the last cut
-    int cappedSaid;
 } DepthGovernor;
 
 void depthGovernorStart(DepthGovernor* g, int cap);
 
+// Resets recovery backoff and timers for a new playback session. While the
+// runtime throttle flag is still set, keeps the current reduced target instead
+// of jumping back up to the cap.
+void depthGovernorResetSession(DepthGovernor* g);
+
 // A new preference, mid session or at its start. A different one starts the
-// governor again at it, the failed target and the recovery wait forgotten,
-// and returns 1; the same one changes nothing and returns 0.
+// governor again at it, the recovery wait forgotten, and returns 1; the same
+// one changes nothing and returns 0.
 int depthGovernorSetCap(DepthGovernor* g, int cap);
 
-// The most the target climbs back to: the preference, or half the failed
-// target if there is one, though never under DEPTH_RATE_MIN
+// The most the target climbs back to: the preference cap.
 int depthGovernorCeiling(const DepthGovernor* g);
 
 // The recovery wait after a step up fails: doubled, up to DEPTH_RECOVER_MAX_NS

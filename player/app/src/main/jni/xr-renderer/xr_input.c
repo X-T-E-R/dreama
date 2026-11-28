@@ -912,6 +912,8 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         }
         if (cmd.stereoConvergence >= 0.0f && cmd.stereoConvergence <= 1.0f) {
             ctx->convergence = cmd.stereoConvergence;
+            storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+            ctx->warpRedraw = 1;
         }
         if (cmd.stereoDepthLocal > 0.0f) {
             ctx->depthLocal = cmd.stereoDepthLocal;
@@ -992,6 +994,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
 void recentreScreen(XrCtx* ctx) {
     ctx->grabMode = GRAB_NONE;
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
+    ctx->subtitleBelowDanmakuAvoiding = 0;
     if (!ctx->placementValid) {
         // Nothing placed yet, and the first frame places it ahead anyway
         LOGI("recentred before the screen was placed");
@@ -1016,6 +1019,16 @@ void recentreScreen(XrCtx* ctx) {
         ctx->poseDirty = 1;
     }
     ctx->danmaku.surroundReanchorPending = 1;
+    if (ctx->dmZoneDrag.isSurroundDrag) {
+        danmakuZoneDragReset(&ctx->dmZoneDrag);
+    }
+    if (ctx->danmaku.surroundManual) {
+        ctx->danmaku.surroundManual = 0;
+        ctx->danmaku.surroundAzOffsetDeg = 0.0f;
+        ctx->danmaku.surroundElevDeg = OVERLAY_SURROUND_DEFAULT_CENTER_DEG;
+        ctx->danmaku.surroundRadiusM = OVERLAY_SURROUND_RADIUS_MAX_M;
+        ctx->dmSurroundResetOut = 1;
+    }
     Vec3 back = { 0.0f, 0.0f, 1.0f };
     Vec3 fwd = quatRotate(was.orientation, back);
     XrVector3f p = pose->position;
@@ -2680,6 +2693,8 @@ static void updateCogPanel(XrCtx* ctx, InputFrame* f) {
             ctx->panelSeparation = ctx->defaultSeparation;
             ctx->separationCurrent = ctx->defaultSeparation;
             ctx->convergence = ctx->defaultConvergence;
+            storeAtomicFloat(&ctx->userConvergenceBits, ctx->convergence, memory_order_relaxed);
+            ctx->warpRedraw = 1;
             f->out[IN_SETTING] = (float)SETTING_RESET_3D;
             f->out[IN_SETTING_VALUE] = 0.0f;
             LOGEV("3d settings reset from the panel to separation %d, convergence %d",
@@ -3901,14 +3916,20 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
             || ctx->reportOpen || ctx->hintOpen;
     int paletteBusy = ctx->palette.dragging || ctx->paletteSliderDragging
             || f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE;
+    int isSurround = (ctx->danmaku.lastLayout.effectivePos == DANMAKU_POS_SURROUND) ? 1 : 0;
     int dmReady = ctx->danmaku.pipe.enabled && ctx->danmaku.lastSurfaceValid
-            && ctx->danmaku.drawnEyes > 0
-            && (ctx->dmZoneDrag.active || ctx->danmaku.outlineRequested > DANMAKU_OUTLINE_NONE);
+            && ctx->danmaku.zoneActive
+            && (isSurround || ctx->dmZoneDrag.active
+                || ctx->danmaku.outlineRequested > DANMAKU_OUTLINE_NONE);
     int eligible = dmReady && !modalOpen && !ctx->screenCtrl.adjustActive
             && (ctx->dmZoneDrag.active || (ctx->grabMode == GRAB_NONE && !paletteBusy));
 
     int opH = ctx->palette.open ? paletteOpHand(&ctx->palette) : HAND_RIGHT;
     int src = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hand : opH;
+    if (ctx->dmZoneDrag.active && ctx->dmZoneDrag.isSurroundDrag
+            && ctx->dmZoneDrag.dragHand >= 0 && ctx->dmZoneDrag.dragHand < SRC_COUNT) {
+        src = ctx->dmZoneDrag.dragHand;
+    }
 
     // Exclude rays landing on the visible (possibly yielded/scaled) transport bar
     float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
@@ -3923,10 +3944,45 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     int rayHitsZone = 0;
     float zu = 0.0f, zv = 0.0f;
     Vec3 hitWorld = ctx->dmZoneHitWorld;
-    if (eligible && !onTransportBar && canPoint(ctx, f, src) && f->aimValid[src]) {
-        rayHitsZone = overlayDanmakuZoneRayHit(f->aimPoses[src], &ctx->danmaku.lastSurface,
-                                               &ctx->danmaku.lastLayout, ctx->dmZoneDrag.hover,
-                                               &zu, &zv, &hitWorld);
+    if (eligible && !onTransportBar) {
+        if (isSurround && !(ctx->dmZoneDrag.active && ctx->dmZoneDrag.isSurroundDrag)) {
+            int cands[SRC_COUNT];
+            int candCount = 0;
+            if (f->hand >= 0 && f->hand < SRC_COUNT) {
+                cands[candCount++] = f->hand;
+            }
+            else {
+                cands[candCount++] = opH;
+                cands[candCount++] = 1 - opH;
+                cands[candCount++] = SRC_GAZE;
+            }
+            for (int ci = 0; ci < candCount; ci++) {
+                int c = cands[ci];
+                if (!canPoint(ctx, f, c) || !f->aimValid[c]) {
+                    continue;
+                }
+                int candHover = (f->hand >= 0 && c == f->hand) ? f->hover : f->hovers[c];
+                int hitsSub = (ctx->subtitleVisible && ctx->lastSubtitleSurfaceValid
+                        && overlaySurfaceRayHit(f->aimPoses[c], &ctx->lastSubtitleSurface,
+                                                NULL, NULL, NULL, NULL)) ? 1 : 0;
+                if (overlaySurroundRayBlockedByHigherPriority(candHover, onTransportBar,
+                                                              paletteBusy, hitsSub)) {
+                    continue;
+                }
+                if (overlayDanmakuZoneRayHit(f->aimPoses[c], &ctx->danmaku.lastSurface,
+                                             &ctx->danmaku.lastLayout, ctx->dmZoneDrag.hover,
+                                             &zu, &zv, &hitWorld)) {
+                    src = c;
+                    rayHitsZone = 1;
+                    break;
+                }
+            }
+        }
+        else if (!isSurround && canPoint(ctx, f, src) && f->aimValid[src]) {
+            rayHitsZone = overlayDanmakuZoneRayHit(f->aimPoses[src], &ctx->danmaku.lastSurface,
+                                                   &ctx->danmaku.lastLayout, ctx->dmZoneDrag.hover,
+                                                   &zu, &zv, &hitWorld);
+        }
     }
 
     DanmakuZoneDragInput in;
@@ -3941,10 +3997,29 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
             || (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byHand);
     in.isHandTracking = pointingHands ? 1 : 0;
     in.rayHitsOffPictureZone = rayHitsZone;
+    int otherTargetHovered = (f->hover != HOVER_NONE && f->hover != HOVER_DANMAKU_ZONE)
+            || onTransportBar || paletteBusy;
+    for (int ci = 0; ci < SRC_COUNT; ci++) {
+        if (f->hovers[ci] != HOVER_NONE && f->hovers[ci] != HOVER_DANMAKU_ZONE) {
+            otherTargetHovered = 1;
+        }
+        if (!otherTargetHovered && ctx->subtitleVisible && ctx->lastSubtitleSurfaceValid
+                && canPoint(ctx, f, ci) && f->aimValid[ci]
+                && overlaySurfaceRayHit(f->aimPoses[ci], &ctx->lastSubtitleSurface,
+                                        NULL, NULL, NULL, NULL)) {
+            otherTargetHovered = 1;
+        }
+    }
+    in.otherTargetHovered = otherTargetHovered ? 1 : 0;
 
     in.gripDown = ctx->grabDown[opH]
             || (src >= 0 && src < HAND_COUNT && ctx->grabDown[src]);
-    if (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byTrigger) {
+    if (ctx->dmZoneDrag.active && ctx->dmZoneDrag.isSurroundDrag) {
+        if (src >= 0 && src < SRC_COUNT) {
+            in.triggerDown = ctx->triggerDown[src] && !ctx->triggerSwallowed[src];
+        }
+    }
+    else if (ctx->dmZoneDrag.active && ctx->dmZoneDrag.byTrigger) {
         in.triggerDown = ctx->triggerDown[HAND_RIGHT] || ctx->triggerDown[HAND_LEFT];
     }
     else if (src >= 0 && src < SRC_COUNT) {
@@ -3965,12 +4040,23 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
                             f->stick[HAND_RIGHT].x, f->stick[HAND_RIGHT].y, 0,
                             &in.rStickX, &in.rStickY, &unusedClick,
                             &unusedLx, &unusedLy);
+    // Mirror screen-adjust A7: whichever controller hand holds trigger on surround drives stick Y
+    if (isSurround && src >= 0 && src < HAND_COUNT && isCtrl[src]) {
+        in.rStickX = f->stick[src].x;
+        in.rStickY = f->stick[src].y;
+    }
 
     Vec3 fwdLocal = { 0.0f, 0.0f, -1.0f };
     if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
+        in.aimPose = f->aimPoses[src];
+        in.aimPoseValid = 1;
         Vec3 aimDir = quatRotate(f->aimPoses[src].orientation, fwdLocal);
-        float horiz = sqrtf(aimDir.x * aimDir.x + aimDir.z * aimDir.z);
-        in.aimElevDeg = atan2f(aimDir.y, horiz > 1e-4f ? horiz : 1e-4f) * (180.0f / (float)M_PI);
+        // Measure aim elevation in the screen's own frame so gap drags follow tilted/rolled
+        // screens 1:1 (numerically matches world elevation when screen pitch == 0 & roll == 0).
+        Vec3 aimInScreen = quatRotate(quatConj(ctx->screenPose.orientation), aimDir);
+        float horiz = sqrtf(aimInScreen.x * aimInScreen.x + aimInScreen.z * aimInScreen.z);
+        in.aimElevDeg = atan2f(aimInScreen.y, horiz > 1e-4f ? horiz : 1e-4f)
+                * (180.0f / (float)M_PI);
     }
     if (src >= 0 && src < HAND_COUNT && pinchTracked(ctx, src)) {
         in.handPos = ctx->pinchPoint[src];
@@ -3981,31 +4067,62 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
         in.handPos.z = f->aimPoses[src].position.z;
     }
 
+    Vec3 rightLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 upLocal = { 0.0f, 1.0f, 0.0f };
+    in.headUp = vecNorm(quatRotate(ctx->screenPose.orientation, upLocal));
+    in.headRight = vecNorm(quatRotate(ctx->screenPose.orientation, rightLocal));
     Vec3 hFwd = f->headValid ? quatRotate(f->headPose.orientation, fwdLocal) : fwdLocal;
     hFwd.y = 0.0f;
     if (vecDot(hFwd, hFwd) < 1e-4f) {
-        hFwd.x = 0.0f; hFwd.y = 0.0f; hFwd.z = -1.0f;
+        hFwd.x = 0.0f;
+        hFwd.y = 0.0f;
+        hFwd.z = -1.0f;
     }
     else {
         hFwd = vecNorm(hFwd);
     }
-    Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
-    in.headUp = worldUp;
-    in.headRight = vecNorm(vecCross(hFwd, worldUp));
+    in.headForward = hFwd;
+    in.surroundAnchorPos = ctx->danmaku.surroundAnchor.valid
+            ? ctx->danmaku.surroundAnchor.pos : (Vec3){ 0.0f, 0.0f, 0.0f };
+    {
+        float sdx = ctx->screenPose.position.x - in.surroundAnchorPos.x;
+        float sdz = ctx->screenPose.position.z - in.surroundAnchorPos.z;
+        float sYawRad = (sdx * sdx + sdz * sdz > 1e-6f)
+                ? atan2f(-sdx, -sdz) : screenPoseYaw(ctx->screenPose.orientation);
+        in.screenYawDeg = sYawRad * (180.0f / (float)M_PI);
+    }
     in.layout = ctx->danmaku.lastLayout;
     in.curOverhangDeg = ctx->danmaku.overhangDeg;
     in.curGapDeg = ctx->danmaku.gapDeg;
     in.curRows = ctx->danmaku.rows;
+    in.curSurroundManual = ctx->danmaku.surroundManual;
+    in.curSurroundAzOffsetDeg = ctx->danmaku.surroundAzOffsetDeg;
+    in.curSurroundElevDeg = ctx->danmaku.surroundElevDeg;
+    in.curSurroundRadiusM = ctx->danmaku.surroundRadiusM;
 
     overlayStepDanmakuZoneDrag(&ctx->dmZoneDrag, &in, &ctx->dmZoneOut);
 
+    if (ctx->dmZoneOut.started && ctx->dmZoneDrag.isSurroundDrag) {
+        ctx->dmZoneDrag.dragHand = src;
+    }
     if (ctx->dmZoneOut.active || ctx->dmZoneOut.saved || ctx->dmZoneOut.undone) {
-        ctx->danmaku.overhangDeg = ctx->dmZoneOut.overhangDeg;
-        ctx->danmaku.gapDeg = ctx->dmZoneOut.gapDeg;
-        ctx->danmaku.rows = ctx->dmZoneOut.rows;
+        if (isSurround) {
+            ctx->danmaku.surroundManual = ctx->dmZoneOut.surroundManual;
+            ctx->danmaku.surroundAzOffsetDeg = ctx->dmZoneOut.surroundAzOffsetDeg;
+            ctx->danmaku.surroundElevDeg = ctx->dmZoneOut.surroundElevDeg;
+            ctx->danmaku.surroundRadiusM = ctx->dmZoneOut.surroundRadiusM;
+        }
+        else {
+            ctx->danmaku.overhangDeg = ctx->dmZoneOut.overhangDeg;
+            ctx->danmaku.gapDeg = ctx->dmZoneOut.gapDeg;
+            ctx->danmaku.rows = ctx->dmZoneOut.rows;
+        }
     }
     if (ctx->dmZoneOut.claimRay) {
-        if (rayHitsZone) {
+        if (ctx->dmZoneOut.hasSurroundHitWorld) {
+            ctx->dmZoneHitWorld = ctx->dmZoneOut.surroundHitWorld;
+        }
+        else if (rayHitsZone) {
             ctx->dmZoneHitWorld = hitWorld;
         }
         if (src >= 0 && src < SRC_COUNT && f->aimValid[src]) {
@@ -4013,8 +4130,12 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
             f->hover = HOVER_DANMAKU_ZONE;
         }
     }
+    int hapticHand = (src >= 0 && src < HAND_COUNT) ? src : opH;
     if (ctx->dmZoneOut.hapticEvent != SCREEN_HAPTIC_NONE) {
-        applyUiHaptic(ctx, ctx->dmZoneOut.hapticEvent, opH, f->now);
+        applyUiHaptic(ctx, ctx->dmZoneOut.hapticEvent, hapticHand, f->now);
+    }
+    else if (ctx->dmZoneOut.hoverHaptic && isSurround) {
+        applyPaletteHaptic(ctx, PALETTE_HAPTIC_LAND, hapticHand, f->now);
     }
 }
 
@@ -4654,6 +4775,19 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         out[IN_DMZONE_EFF_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.widthDeg * 10.0f);
         out[IN_DMZONE_MIN_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.minWidthDeg * 10.0f);
         out[IN_DMZONE_MAX_WIDTH_TENTHS] = roundf(ctx->danmaku.lastLayout.maxWidthDeg * 10.0f);
+        out[IN_DMZONE_SURROUND_MANUAL] = ctx->danmaku.surroundManual ? 1.0f : 0.0f;
+        out[IN_DMZONE_SURROUND_AZ_TENTHS] = roundf(ctx->danmaku.surroundAzOffsetDeg * 10.0f);
+        float effSurroundElev = ctx->danmaku.surroundManual
+                ? ctx->danmaku.surroundElevDeg
+                : 0.5f * (ctx->danmaku.lastLayout.topElevDeg + ctx->danmaku.lastLayout.botElevDeg);
+        float effSurroundRadius = ctx->danmaku.surroundManual
+                ? ctx->danmaku.surroundRadiusM
+                : (ctx->danmaku.lastLayout.surroundRadiusM > 0.1f
+                        ? ctx->danmaku.lastLayout.surroundRadiusM : OVERLAY_SURROUND_RADIUS_MAX_M);
+        out[IN_DMZONE_SURROUND_ELEV_TENTHS] = roundf(effSurroundElev * 10.0f);
+        out[IN_DMZONE_SURROUND_RADIUS_CM] = roundf(effSurroundRadius * 100.0f);
+        out[IN_DMZONE_SURROUND_RESET] = ctx->dmSurroundResetOut ? 1.0f : 0.0f;
+        ctx->dmSurroundResetOut = 0;
         out[IN_TRANSPORT_YIELD_V] = ctx->transportYieldVFrac;
         // depth3d G5b / F1 / F3: palette visibility toggle, untracked toast & screen elevation telemetry
         out[IN_PALETTE_RAISE_ENABLED] = ctx->palette.raiseToShowEnabled ? 1.0f : 0.0f;
