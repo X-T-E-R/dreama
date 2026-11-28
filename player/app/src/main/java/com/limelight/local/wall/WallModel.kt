@@ -5,12 +5,28 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.limelight.LimeLog
+import com.limelight.R
 import com.limelight.local.WebDav
+import com.limelight.local.library.FileKeyCodec
+import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryFileStats
 import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.LibrarySortOrder
+import com.limelight.local.library.LibrarySourceEntity
+import com.limelight.local.library.LibraryTab
+import com.limelight.local.library.LibraryTitleCardRow
+import com.limelight.local.library.LibraryWatchState
 import com.limelight.local.library.MediaStoreLocalLibraryDriver
 import com.limelight.local.library.MetaArtCache
+import com.limelight.local.library.ScanProgress
+import com.limelight.local.library.TitleEntity
+import com.limelight.local.library.TitleEpisodeEntity
+import com.limelight.local.library.TitleKind
+import com.limelight.local.library.TitlePersonEntity
+import com.limelight.local.library.TitlePrefsEntity
+import com.limelight.local.library.TitleSeasonEntity
 import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.TmdbStatus
 import com.limelight.local.library.WebDavLibraryDriver
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
@@ -70,6 +86,17 @@ sealed interface Load<out T> {
 
 /** One 继续观看 card: what it is, where it came from, and where it was left. */
 data class Resume(val source: MediaSource, val item: Item, val progress: WatchProgress)
+
+/** Combined Room-only snapshot powering the merged Movie / Series detail screen (zero live I/O). */
+data class LibraryTitleBundle(
+    val title: TitleEntity?,
+    val files: List<LibraryFileEntity>,
+    val seasons: List<TitleSeasonEntity>,
+    val episodes: List<TitleEpisodeEntity>,
+    val people: List<TitlePersonEntity>,
+    val prefs: TitlePrefsEntity?,
+    val progressList: List<WatchProgress>,
+)
 
 /**
  * The wall's state across pages: the sources (local, WebDAV, and enabled plugin
@@ -160,6 +187,26 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     private val _tmdbClient = MutableStateFlow<TmdbClient?>(null)
     val tmdbClient: StateFlow<TmdbClient?> get() = _tmdbClient
 
+    private val _libraryScanProgress = MutableStateFlow<Map<String, ScanProgress>>(emptyMap())
+    val libraryScanProgress: StateFlow<Map<String, ScanProgress>> get() = _libraryScanProgress
+
+    private val _lastLibraryTab = MutableStateFlow(LibraryTab.MOVIES)
+    val lastLibraryTab: StateFlow<LibraryTab> get() = _lastLibraryTab
+
+    /** Live per-source scan metadata from Room (`library_sources`). */
+    val librarySourcesMeta: StateFlow<Map<String, LibrarySourceEntity>> =
+        WallDatabase.get(app).librarySources().observeAll()
+            .map { rows -> rows.associateBy { it.sourceId } }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** Watch progress rows for "Other videos" (`titleKey IS NULL`). */
+    val otherVideosProgressMap: StateFlow<Map<Pair<String, String>, WatchProgress>> =
+        WallDatabase.get(app).progress().observeForOtherVideos(500)
+            .map { rows -> rows.associateBy { it.sourceId to it.itemId } }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     /** Live library scan counts for Settings › 资料来源. */
     val libraryStats: StateFlow<LibraryFileStats> =
         WallDatabase.get(app).libraryFiles().observeStats()
@@ -242,7 +289,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { MetaArtCache.trimDefault(app) }
+            val uiPrefs = AndroidPrefsStore.namedPrefs(app, LIBRARY_UI_PREFS)
+            _lastLibraryTab.value = LibraryTab.fromPref(uiPrefs.getString(KEY_LAST_LIBRARY_TAB, null))
             _tmdbClient.value = TmdbClient.get(app)
+            val scanner = LibraryScanner.get(app)
+            scanner.progress.collect { _libraryScanProgress.value = it }
         }
         if (webdav.value == null) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -415,6 +466,209 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             WallDatabase.get(getApplication()).progress().delete(sourceId, itemId)
         }
+    }
+
+    fun setLastLibraryTab(tab: LibraryTab) {
+        _lastLibraryTab.value = tab
+        viewModelScope.launch(Dispatchers.IO) {
+            AndroidPrefsStore.namedPrefs(getApplication(), LIBRARY_UI_PREFS)
+                .putString(KEY_LAST_LIBRARY_TAB, tab.prefValue)
+        }
+    }
+
+    /** Raw Room count Flow (re-emits on any titles/library_files change to trigger paged reloads). */
+    fun observeLibraryTitleCount(kind: TitleKind, sourceId: String?): Flow<Int> =
+        WallDatabase.get(getApplication()).titles().observeActiveTitleCount(kind.name, sourceId)
+
+    /** Raw Room count Flow for 其他视频. */
+    fun observeLibraryOtherCount(sourceId: String?): Flow<Int> =
+        WallDatabase.get(getApplication()).libraryFiles().observeOtherVideoCount(sourceId)
+
+    fun observeTitleCountsBySource(kind: TitleKind): Flow<Map<String, Int>> =
+        WallDatabase.get(getApplication()).titles().observeActiveTitleCountsBySource(kind.name)
+            .map { rows -> rows.associate { it.sourceId to it.itemCount } }
+            .distinctUntilChanged()
+
+    fun observeOtherCountsBySource(): Flow<Map<String, Int>> =
+        WallDatabase.get(getApplication()).libraryFiles().observeOtherVideoCountsBySource()
+            .map { rows -> rows.associate { it.sourceId to it.itemCount } }
+            .distinctUntilChanged()
+
+    fun observeActiveWorkCountBySource(sourceId: String): Flow<Int> =
+        WallDatabase.get(getApplication()).titles().observeActiveWorkCountBySource(sourceId)
+            .distinctUntilChanged()
+
+    suspend fun loadLibraryTitlePage(
+        kind: TitleKind,
+        sourceId: String?,
+        sort: LibrarySortOrder,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow> = withContext(Dispatchers.IO) {
+        val dao = WallDatabase.get(getApplication()).titles()
+        when (sort) {
+            LibrarySortOrder.RECENT_ADDED -> dao.queryActiveTitlePageByRecent(kind.name, sourceId, limit, offset)
+            LibrarySortOrder.NAME -> dao.queryActiveTitlePageByName(kind.name, sourceId, limit, offset)
+            LibrarySortOrder.YEAR -> dao.queryActiveTitlePageByYear(kind.name, sourceId, limit, offset)
+            LibrarySortOrder.RATING -> dao.queryActiveTitlePageByRating(kind.name, sourceId, limit, offset)
+        }
+    }
+
+    suspend fun loadLibraryOtherPage(
+        sourceId: String?,
+        sort: LibrarySortOrder,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryFileEntity> = withContext(Dispatchers.IO) {
+        val dao = WallDatabase.get(getApplication()).libraryFiles()
+        when (sort) {
+            LibrarySortOrder.NAME -> dao.queryOtherVideosPageByName(sourceId, limit, offset)
+            LibrarySortOrder.YEAR -> dao.queryOtherVideosPageByYear(sourceId, limit, offset)
+            LibrarySortOrder.RECENT_ADDED, LibrarySortOrder.RATING ->
+                dao.queryOtherVideosPageByRecent(sourceId, limit, offset)
+        }
+    }
+
+    fun observeLibraryTitleBundle(titleKey: String): Flow<LibraryTitleBundle> {
+        val db = WallDatabase.get(getApplication())
+        val workFlow = combine(
+            db.titles().observe(titleKey),
+            db.libraryFiles().observeActiveByTitleKey(titleKey),
+            db.titles().observeSeasons(titleKey),
+            db.titles().observeEpisodes(titleKey),
+        ) { title, files, seasons, episodes ->
+            WorkPart(title, files, seasons, episodes)
+        }
+        val extraFlow = combine(
+            db.titles().observePeople(titleKey),
+            db.titlePrefs().observe(titleKey),
+            db.progress().observeForTitle(titleKey),
+        ) { people, prefs, progress ->
+            ExtraPart(people, prefs, progress)
+        }
+        return combine(workFlow, extraFlow) { work, extra ->
+            LibraryTitleBundle(
+                title = work.title,
+                files = work.files,
+                seasons = work.seasons,
+                episodes = work.episodes,
+                people = extra.people,
+                prefs = extra.prefs,
+                progressList = extra.progress,
+            )
+        }.distinctUntilChanged()
+    }
+
+    private data class WorkPart(
+        val title: TitleEntity?,
+        val files: List<LibraryFileEntity>,
+        val seasons: List<TitleSeasonEntity>,
+        val episodes: List<TitleEpisodeEntity>,
+    )
+
+    private data class ExtraPart(
+        val people: List<TitlePersonEntity>,
+        val prefs: TitlePrefsEntity?,
+        val progress: List<WatchProgress>,
+    )
+
+    suspend fun lookupTitleKeyForFile(sourceId: String, itemId: String): String? =
+        withContext(Dispatchers.IO) {
+            WallDatabase.get(getApplication()).libraryFiles().getTitleKey(sourceId, itemId)
+        }
+
+    suspend fun setTitleFavorite(titleKey: String, favorite: Boolean) {
+        withContext(Dispatchers.IO) {
+            val dao = WallDatabase.get(getApplication()).titlePrefs()
+            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+            dao.upsert(prev.copy(favoriteAt = if (favorite) System.currentTimeMillis() else null))
+        }
+    }
+
+    suspend fun setPreferredMovieFile(titleKey: String, sourceId: String, itemId: String) {
+        withContext(Dispatchers.IO) {
+            val dao = WallDatabase.get(getApplication()).titlePrefs()
+            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+            dao.upsert(prev.copy(preferredFile = FileKeyCodec.encode(sourceId, itemId)))
+        }
+    }
+
+    suspend fun setPreferredSeriesSource(titleKey: String, sourceId: String) {
+        withContext(Dispatchers.IO) {
+            val dao = WallDatabase.get(getApplication()).titlePrefs()
+            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+            dao.upsert(prev.copy(preferredSourceId = sourceId))
+        }
+    }
+
+    suspend fun dismissTitleFromUpNext(titleKey: String) {
+        withContext(Dispatchers.IO) {
+            val dao = WallDatabase.get(getApplication()).titlePrefs()
+            val prev = dao.get(titleKey) ?: TitlePrefsEntity(titleKey = titleKey)
+            dao.upsert(prev.copy(upNextDismissedAt = System.currentTimeMillis()))
+        }
+    }
+
+    suspend fun markLibraryFileWatched(
+        file: LibraryFileEntity,
+        displayTitle: String,
+        fallbackRuntimeMin: Int? = null,
+        parentId: String? = null,
+    ) {
+        withContext(Dispatchers.IO) {
+            val dur = LibraryWatchState.fallbackDurationMsForMarkWatched(file, fallbackRuntimeMin)
+            WallDatabase.get(getApplication()).progress().upsert(
+                WatchProgress(
+                    sourceId = file.sourceId,
+                    itemId = file.itemId,
+                    title = displayTitle.ifBlank { file.fileName },
+                    positionMs = dur,
+                    durationMs = dur,
+                    updatedAt = System.currentTimeMillis(),
+                    parentId = parentId,
+                ),
+            )
+        }
+    }
+
+    suspend fun markLibraryFileUnwatched(sourceId: String, itemId: String) {
+        clearProgress(sourceId, itemId)
+    }
+
+    suspend fun retryTmdbNow(): TmdbStatus = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        val client = _tmdbClient.value ?: TmdbClient.get(app).also { _tmdbClient.value = it }
+        val status = client.retryNow()
+        if (status is TmdbStatus.Ok) {
+            LibraryScanner.get(app).processPendingWithTmdb()
+        }
+        status
+    }
+
+    fun isSourceUnavailable(sourceId: String): Boolean {
+        val src = source(sourceId) ?: return true
+        val shelfLoad = shelves[src.source.id]
+        if (shelfLoad is Load.Failed) return true
+        if (shelfLoad is Load.Ready) return false
+        if (sourceId != LocalVideoSource.ID && librarySourcesMeta.value[sourceId]?.lastError != null) {
+            return true
+        }
+        return false
+    }
+
+    fun sourceDisplayName(sourceId: String): String {
+        source(sourceId)?.source?.name?.let { return it }
+        val app = getApplication<Application>()
+        return when (sourceId) {
+            LocalVideoSource.ID -> app.getString(R.string.source_local_name)
+            WebDavSource.ID -> "WebDAV"
+            else -> sourceId
+        }
+    }
+
+    companion object {
+        private const val LIBRARY_UI_PREFS = "depth3d_library_ui"
+        private const val KEY_LAST_LIBRARY_TAB = "last_library_tab"
     }
 
     /**

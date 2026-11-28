@@ -1010,4 +1010,132 @@
     <string name="settings_about_tmdb_sheet_desc">影片资料、演职员信息和图片由 TMDB（The Movie Database）提供。</string>
     <string name="settings_about_tmdb_sheet_notice_zh">本产品使用 TMDB API，但未获 TMDB 认可或认证。</string>
     <string name="settings_about_tmdb_sheet_notice_en">This product uses the TMDB API but is not endorsed or certified by TMDB.</string>
+
+    <!-- Infuse P4: Merged Library (4 tabs, filter/sort, movie/series detail, version/source sheets) -->
+    <string name="lib_tab_movies">电影</string>
+    <string name="lib_tab_series">剧集</string>
+    <string name="lib_tab_other">其他视频</string>
+    <string name="lib_tab_sources">按播放源</string>
+
+    <string name="lib_filter_all_sources">全部播放源</string>
+    <string name="lib_filter_sheet_title">只看哪个播放源</string>
+    <string name="lib_filter_all_count">共 %1$d 部</string>
+    <string name="lib_filter_all_other_count">共 %1$d 个</string>
+    <string name="lib_filter_source_count">%1$d 部</string>
+    <string name="lib_filter_source_other_count">%1$d 个</string>
+    <string name="lib_filter_source_offline_count">%1$d 部 · 连不上</string>
+    <string name="lib_filter_source_offline_other_count">%1$d 个 · 连不上</string>
+    <string name="lib_source_offline_tag">连不上</string>
+
+    <string name="lib_sort_sheet_title">排序方式</string>
+    <string name="lib_sort_recent">最近添加</string>
+    <string name="lib_sort_name">名称</string>
+    <string name="lib_sort_year">年份</string>
+    <string name="lib_sort_rating">评分</string>
+
+    <string name="lib_count_movies">%1$d 部电影</string>
+    <string name="lib_count_series">%1$d 部剧集</string>
+    <string name="lib_count_other">%1$d 个视频</string>
+    <string name="lib_scanning_progress">正在整理 %1$s · %2$d / %3$d</string>
+    <string name="lib_scanning_starting">正在整理 %1$s…</string>
+    <string name="lib_tmdb_unavailable_banner">连不上 TMDB，新加的 %1$d 部先用文件名显示</string>
+    <string name="lib_tmdb_unavailable_banner_generic">连不上 TMDB，片库资料暂时无法在线补充</string>
+    <string name="lib_tmdb_key_missing_banner">未设置 TMDB 密钥，新加的影片先用文件名显示</string>
+    <string name="lib_tmdb_key_rejected_banner">TMDB 密钥暂时用不了，新加的影片先用文件名显示</string>
+    <string name="lib_tmdb_open_settings">资料来源设置</string>
+    <string name="lib_empty_movies">还没有电影。连上播放源后会自动整理到这里。</string>
+    <string name="lib_empty_series">还没有剧集。连上播放源后会自动整理到这里。</string>
+    <string name="lib_empty_other">没有其他视频。家庭录像、短片或暂未归类的视频会出现在这里。</string>
+    <string name="lib_empty_filtered">这个播放源里还没有对应内容</string>
+    <string name="lib_clear_source_filter">查看全部播放源</string>
+    <string name="lib_offline_indexed_hint">它的 %1$d 部影片还在「电影」和「剧集」里</string>
+
+    <string name="lib_detail_not_found">这部影片已经不在片库里了</string>
+    <string name="lib_detail_series_kind">剧集</string>
+    <string name="lib_detail_seasons_count">%1$d 季</string>
+    <string name="lib_detail_tmdb_rating">TMDB %1$.1f</string>
+    <string name="lib_detail_low_confidence">自动认的，不太有把握</string>
+    <string name="lib_detail_fav_add">收藏</string>
+    <string name="lib_detail_fav_added">已收藏</string>
+    <string name="lib_detail_fav_removed">已取消收藏</string>
+    <string name="lib_detail_mark_watched">标记为已看</string>
+    <string name="lib_detail_mark_unwatched">标记为未看</string>
+    <string name="lib_detail_remove_upnext">从「接下来看」移除</string>
+    <string name="lib_detail_removed_upnext">已从「接下来看」移除</string>
+    <string name="lib_detail_more_title">更多操作</string>
+    <string name="lib_detail_play_error_title">%1$s 没有响应</string>
+    <string name="lib_detail_switch_version_btn">换成 %1$s 的版本</string>
+    <string name="lib_detail_switch_source_btn">换成 %1$s</string>
+
+    <string name="lib_detail_block_3d">3D</string>
+    <string name="lib_detail_block_subtitle">字幕</string>
+    <string name="lib_detail_block_audio">音轨</string>
+    <string name="lib_detail_block_version">版本</string>
+    <string name="lib_detail_block_versions_fmt">版本 · %1$d 个</string>
+    <string name="lib_detail_block_source">来源</string>
+    <string name="lib_detail_3d_auto">自动</string>
+    <string name="lib_detail_3d_off">关</string>
+    <string name="lib_detail_3d_sbs">左右 3D</string>
+    <string name="lib_detail_3d_ou">上下 3D</string>
+    <string name="lib_detail_3d_sheet_title">3D 设置</string>
+    <string name="lib_detail_3d_sheet_sub">仅对当前版本生效，开播后也会自动应用</string>
+    <string name="lib_detail_3d_source_label">3D 片源</string>
+    <string name="lib_detail_3d_strength_label">3D 强度</string>
+    <string name="lib_detail_3d_follow_global">跟随全局</string>
+    <string name="lib_detail_track_auto">开播后自动选</string>
+    <string name="lib_detail_track_auto_sub">开播后在调色板切换字幕和音轨</string>
+    <string name="lib_detail_track_saved">已记住上次选择</string>
+
+    <string name="lib_detail_versions_title">选择播放版本</string>
+    <string name="lib_detail_version_part">第 %1$d 段</string>
+    <string name="lib_detail_version_watched_at">看到 %1$s</string>
+    <string name="lib_detail_version_watched_done">已看完</string>
+    <string name="lib_detail_version_unavailable">连不上</string>
+    <string name="lib_detail_version_carry_note">与当前版本时长接近，切换后会从同一时间点继续播</string>
+    <string name="lib_detail_version_no_carry_note">与当前版本时长不同，切换后会按该版本自己的进度播</string>
+
+    <string name="lib_detail_series_source_btn">来源 · %1$s</string>
+    <string name="lib_detail_series_source_title">这部剧先用哪个播放源</string>
+    <string name="lib_detail_series_source_sub">缺的集会自动用其他播放源补齐</string>
+    <string name="lib_detail_series_source_range_one">第 %1$d 季</string>
+    <string name="lib_detail_series_source_range">第 %1$d–%2$d 季</string>
+    <string name="lib_detail_series_source_eps">%1$d 集</string>
+
+    <string name="lib_detail_season_tab">第 %1$d 季</string>
+    <string name="lib_detail_season_specials">特别篇</string>
+    <string name="lib_detail_season_owned_total">有 %1$d / %2$d 集</string>
+    <string name="lib_detail_season_owned_only">共 %1$d 集</string>
+    <string name="lib_detail_ep_code">第 %1$d 集</string>
+    <string name="lib_detail_ep_code_range">第 %1$d–%2$d 集</string>
+    <string name="lib_detail_play_ep_resume">继续播放 · 第 %1$d 季第 %2$d 集</string>
+    <string name="lib_detail_play_ep_start">播放 · 第 %1$d 季第 %2$d 集</string>
+    <string name="lib_detail_play_special_resume">继续播放 · 特别篇第 %1$d 集</string>
+    <string name="lib_detail_play_special_start">播放 · 特别篇第 %1$d 集</string>
+
+    <string name="lib_detail_cast_title">演员与主创</string>
+    <string name="lib_detail_info_title">信息</string>
+    <string name="lib_detail_info_director">导演</string>
+    <string name="lib_detail_info_genres">类型</string>
+    <string name="lib_detail_info_year">上映</string>
+    <string name="lib_detail_info_file">文件</string>
+    <string name="lib_detail_info_location">位置</string>
+    <string name="lib_detail_info_folder">文件夹</string>
+    <string name="lib_detail_info_meta_source">资料</string>
+    <string name="lib_detail_meta_tmdb">TMDB</string>
+    <string name="lib_detail_meta_nfo">片子旁边的 .nfo</string>
+    <string name="lib_detail_meta_filename">文件名</string>
+    <string name="lib_detail_meta_user">手动指定</string>
+    <string name="lib_detail_hdr_dv">杜比视界</string>
+
+    <string name="lib_job_director">导演</string>
+    <string name="lib_job_writer">编剧</string>
+    <string name="lib_job_creator">主创</string>
+    <string name="lib_job_producer">制片</string>
+    <string name="lib_job_exec_producer">执行制片</string>
+    <string name="lib_job_cinematography">摄影</string>
+    <string name="lib_job_music">配乐</string>
+
+    <string name="lib_other_menu_title">视频操作</string>
+    <string name="lib_other_play_now">播放</string>
+    <string name="lib_other_resume_now">继续播放</string>
 </resources>

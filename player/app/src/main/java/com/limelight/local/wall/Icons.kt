@@ -24,6 +24,7 @@ object WallIcons {
     val Gear = stroked("gear", gear(), circle(12f, 12f, 3.1f))
     val ChevL = stroked("chev-l", "M14.5 5.5 8 12l6.5 6.5")
     val ChevR = stroked("chev-r", "M9.5 5.5 16 12l-6.5 6.5")
+    val ChevD = stroked("chev-d", "M6 9.5l6 6 6-6")
     val Plus = stroked("plus", "M12 5v14M5 12h14")
     val Minus = stroked("minus", "M5 12h14")
     val Check = stroked("check", "M5 12.5l4.6 4.6L19 7.5")

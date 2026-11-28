@@ -1,0 +1,1796 @@
+package com.limelight.local.wall
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import com.limelight.R
+import com.limelight.local.PaletteStore
+import com.limelight.local.StereoSourceFormat
+import com.limelight.local.VideoPaletteOverrides
+import com.limelight.local.library.LibraryConfidence
+import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibraryFormatting
+import com.limelight.local.library.LibraryRating
+import com.limelight.local.library.LibrarySeriesResolver
+import com.limelight.local.library.LibraryVersionSelector
+import com.limelight.local.library.LibraryWatchState
+import com.limelight.local.library.MatchSource
+import com.limelight.local.library.MetaArtKind
+import com.limelight.local.library.ResolvedEpisode
+import com.limelight.local.library.ResolvedSeason
+import com.limelight.local.library.ResolvedSeriesState
+import com.limelight.local.library.SeriesSourceSummary
+import com.limelight.local.library.SeriesTargetAction
+import com.limelight.local.library.TitleEntity
+import com.limelight.local.library.TitleKind
+import com.limelight.local.library.TitlePersonEntity
+import com.limelight.local.library.TmdbClient
+import com.limelight.local.media.LocalVideoSource
+import com.limelight.local.media.WatchProgress
+import com.limelight.local.media.WebDavSource
+import com.limelight.local.stream.DepthStrength
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Inline playback error shown directly beneath the primary action button (`09-infuse-home.md` §3.3). */
+internal data class LibraryPlayError(
+    val failedFile: LibraryFileEntity,
+    val failedSourceName: String,
+    val fallbackFile: LibraryFileEntity?,
+    val fallbackSourceName: String?,
+    val resumeMs: Long,
+)
+
+/**
+ * Merged-library Movie & Series Detail screens (`movie.html`, `series.html`, `09-infuse-home.md` P4).
+ *
+ * Reads ONLY from Room Flows (`WallModel.observeLibraryTitleBundle`) so the page opens instantly
+ * without issuing live network/source calls, even when remote sources are offline.
+ */
+@Composable
+fun LibraryDetailScreen(model: WallModel, nav: WallNav, page: Page.LibraryTitle) {
+    val bundle by remember(model, page.titleKey) {
+        model.observeLibraryTitleBundle(page.titleKey)
+    }.collectAsState(initial = null)
+    val sources by model.sources.collectAsState()
+    val librarySourcesMeta by model.librarySourcesMeta.collectAsState()
+    val tmdbClient by model.tmdbClient.collectAsState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val sourceOrder = remember(sources) { sources.map { it.source.id } }
+    val unavailableSourceIds = remember(sources, librarySourcesMeta, model.shelves.size, bundle?.files) {
+        val allIds = LinkedHashSet<String>()
+        sources.forEach { allIds.add(it.source.id) }
+        bundle?.files?.forEach { allIds.add(it.sourceId) }
+        allIds.filter { model.isSourceUnavailable(it) }.toSet()
+    }
+
+    val currentBundle = bundle
+    Box(Modifier.fillMaxSize()) {
+        when {
+            currentBundle == null -> {
+                // Waiting for first Room emission (typically < 5ms)
+                Box(Modifier.fillMaxSize().background(Wall.Bg))
+            }
+            currentBundle.title == null || currentBundle.files.isEmpty() -> {
+                Column(
+                    modifier = Modifier.offset(64.dp, 148.dp).width(680.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    Notice(stringResource(R.string.lib_detail_not_found))
+                    WallButton(stringResource(R.string.action_back), { nav.back() }, kind = ButtonKind.Plain, small = true)
+                }
+            }
+            currentBundle.title.kind == TitleKind.SERIES.name -> {
+                LibrarySeriesDetailHost(
+                    bundle = currentBundle,
+                    title = currentBundle.title,
+                    sourceOrder = sourceOrder,
+                    unavailableSourceIds = unavailableSourceIds,
+                    sourceNameFor = { model.sourceDisplayName(it) },
+                    tmdbClient = tmdbClient,
+                    model = model,
+                    nav = nav,
+                )
+            }
+            else -> {
+                LibraryMovieDetailHost(
+                    bundle = currentBundle,
+                    title = currentBundle.title,
+                    sourceOrder = sourceOrder,
+                    unavailableSourceIds = unavailableSourceIds,
+                    sourceNameFor = { model.sourceDisplayName(it) },
+                    tmdbClient = tmdbClient,
+                    context = context,
+                    model = model,
+                    nav = nav,
+                    onSaveFavorite = { fav -> scope.launch { model.setTitleFavorite(page.titleKey, fav) } },
+                )
+            }
+        }
+
+        Box(Modifier.offset(64.dp, 32.dp)) {
+            RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
+        }
+    }
+}
+
+@Composable
+private fun LibraryMovieDetailHost(
+    bundle: LibraryTitleBundle,
+    title: TitleEntity,
+    sourceOrder: List<String>,
+    unavailableSourceIds: Set<String>,
+    sourceNameFor: (String) -> String,
+    tmdbClient: TmdbClient?,
+    context: android.content.Context,
+    model: WallModel,
+    nav: WallNav,
+    onSaveFavorite: (Boolean) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val progressByFile = remember(bundle.progressList) {
+        bundle.progressList.associateBy { it.sourceId to it.itemId }
+    }
+    val sortedVersions = remember(bundle.files, sourceOrder) {
+        LibraryVersionSelector.sortVersions(bundle.files, sourceOrder)
+    }
+    val selectedFile = remember(sortedVersions, bundle.prefs, progressByFile, sourceOrder) {
+        LibraryVersionSelector.pickDefaultVersion(sortedVersions, bundle.prefs, progressByFile, sourceOrder)
+            ?: sortedVersions.first()
+    }
+    val selectedProgress = progressByFile[selectedFile.sourceId to selectedFile.itemId]
+
+    // When the user switches versions inside `MovieVersionsSheet` and durations match within 2%,
+    // carry over the resume position until playback updates Room or the user switches again.
+    var carriedResume by remember(title.titleKey) { mutableStateOf<Pair<Pair<String, String>, Long>?>(null) }
+    val activeCarriedMs = carriedResume?.takeIf { it.first == (selectedFile.sourceId to selectedFile.itemId) }?.second
+    val effectiveResumeMs = activeCarriedMs
+        ?: if (LibraryWatchState.isResumable(selectedProgress)) selectedProgress!!.positionMs else 0L
+
+    var startingPlay by remember(title.titleKey) { mutableStateOf(false) }
+    var playError by remember(title.titleKey) { mutableStateOf<LibraryPlayError?>(null) }
+    var actionNotice by remember(title.titleKey) { mutableStateOf<String?>(null) }
+    var showVersionsSheet by remember { mutableStateOf(false) }
+    var show3dSheet by remember { mutableStateOf(false) }
+    var showMoreSheet by remember { mutableStateOf(false) }
+
+    val videoKey = remember(selectedFile.sourceId, selectedFile.itemId) {
+        PaletteStore.videoKey(selectedFile.sourceId, selectedFile.itemId, null)
+    }
+    var videoOverrides by remember(videoKey) { mutableStateOf(VideoPaletteOverrides()) }
+    LaunchedEffect(videoKey) {
+        videoOverrides = withContext(Dispatchers.IO) {
+            PaletteStore.readVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey)
+        }
+    }
+
+    fun launchFile(file: LibraryFileEntity, startMs: Long, forceProbe: Boolean = false) {
+        if (startingPlay) return
+        startingPlay = true
+        playError = null
+        actionNotice = null
+        nav.playLibraryFile(
+            sourceId = file.sourceId,
+            itemId = file.itemId,
+            fallbackTitle = title.title,
+            startMs = startMs,
+            forceProbe = forceProbe,
+            onError = {
+                val fallback = LibraryVersionSelector.pickFallbackVersion(
+                    current = file,
+                    files = sortedVersions,
+                    sourceOrder = sourceOrder,
+                    unavailableSourceIds = unavailableSourceIds + file.sourceId,
+                )
+                playError = LibraryPlayError(
+                    failedFile = file,
+                    failedSourceName = sourceNameFor(file.sourceId),
+                    fallbackFile = fallback,
+                    fallbackSourceName = fallback?.let { sourceNameFor(it.sourceId) },
+                    resumeMs = startMs,
+                )
+            },
+            onComplete = { startingPlay = false },
+        )
+    }
+
+    LibraryMovieDetailBody(
+        title = title,
+        files = sortedVersions,
+        selectedFile = selectedFile,
+        selectedProgress = selectedProgress,
+        effectiveResumeMs = effectiveResumeMs,
+        people = bundle.people,
+        isFavorited = bundle.prefs?.favoriteAt != null,
+        startingPlay = startingPlay,
+        playError = playError,
+        actionNotice = actionNotice,
+        videoOverrides = videoOverrides,
+        sourceNameFor = sourceNameFor,
+        tmdbClient = tmdbClient,
+        onPlayPrimary = { launchFile(selectedFile, effectiveResumeMs) },
+        onPlayRestart = {
+            carriedResume = null
+            launchFile(selectedFile, 0L)
+        },
+        onToggleFavorite = {
+            val next = bundle.prefs?.favoriteAt == null
+            onSaveFavorite(next)
+            actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
+        },
+        onOpenMore = { showMoreSheet = true },
+        onOpen3d = { show3dSheet = true },
+        onOpenVersions = { if (sortedVersions.size > 1) showVersionsSheet = true },
+        onRetryPlayError = { err -> launchFile(err.failedFile, err.resumeMs, forceProbe = true) },
+        onSwitchFallbackVersion = { err ->
+            val alt = err.fallbackFile ?: return@LibraryMovieDetailBody
+            val altProg = progressByFile[alt.sourceId to alt.itemId]
+            val switchPos = LibraryVersionSelector.computeSwitchResumePositionMs(
+                fromFile = err.failedFile,
+                fromProgress = progressByFile[err.failedFile.sourceId to err.failedFile.itemId],
+                toFile = alt,
+                toProgress = altProg,
+            )
+            scope.launch {
+                model.setPreferredMovieFile(title.titleKey, alt.sourceId, alt.itemId)
+            }
+            carriedResume = if (switchPos > 0L) (alt.sourceId to alt.itemId) to switchPos else null
+            launchFile(alt, switchPos)
+        },
+    )
+
+    if (showVersionsSheet) {
+        MovieVersionsSheet(
+            versions = sortedVersions,
+            currentFile = selectedFile,
+            progressByFile = progressByFile,
+            unavailableSourceIds = unavailableSourceIds,
+            sourceNameFor = sourceNameFor,
+            onSelect = { chosen ->
+                val chosenProg = progressByFile[chosen.sourceId to chosen.itemId]
+                val switchPos = LibraryVersionSelector.computeSwitchResumePositionMs(
+                    fromFile = selectedFile,
+                    fromProgress = selectedProgress,
+                    toFile = chosen,
+                    toProgress = chosenProg,
+                )
+                carriedResume = if (switchPos > 0L && switchPos != (chosenProg?.positionMs ?: 0L)) {
+                    (chosen.sourceId to chosen.itemId) to switchPos
+                } else {
+                    null
+                }
+                playError = null
+                showVersionsSheet = false
+                scope.launch {
+                    model.setPreferredMovieFile(title.titleKey, chosen.sourceId, chosen.itemId)
+                }
+            },
+            onDismiss = { showVersionsSheet = false },
+        )
+    }
+
+    if (show3dSheet) {
+        PerVideo3dSheet(
+            overrides = videoOverrides,
+            onSave = { updated ->
+                videoOverrides = updated
+                scope.launch(Dispatchers.IO) {
+                    PaletteStore.saveVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey, updated)
+                }
+            },
+            onDismiss = { show3dSheet = false },
+        )
+    }
+
+    if (showMoreSheet) {
+        val isWatched = LibraryWatchState.isWatched(selectedProgress)
+        val canDismissUpNext = effectiveResumeMs > 0L
+        TitleMoreSheet(
+            isWatched = isWatched,
+            canDismissUpNext = canDismissUpNext,
+            onToggleWatched = { markWatched ->
+                showMoreSheet = false
+                carriedResume = null
+                scope.launch {
+                    if (markWatched) {
+                        model.markLibraryFileWatched(selectedFile, title.title, title.runtimeMin)
+                        actionNotice = context.getString(R.string.detail_played_marked)
+                    } else {
+                        model.markLibraryFileUnwatched(selectedFile.sourceId, selectedFile.itemId)
+                        actionNotice = context.getString(R.string.detail_played_unmarked)
+                    }
+                }
+            },
+            onDismissUpNext = {
+                showMoreSheet = false
+                carriedResume = null
+                scope.launch {
+                    model.dismissTitleFromUpNext(title.titleKey)
+                    actionNotice = context.getString(R.string.lib_detail_removed_upnext)
+                }
+            },
+            onDismiss = { showMoreSheet = false },
+        )
+    }
+}
+
+@Composable
+internal fun LibraryMovieDetailBody(
+    title: TitleEntity,
+    files: List<LibraryFileEntity>,
+    selectedFile: LibraryFileEntity,
+    selectedProgress: WatchProgress?,
+    effectiveResumeMs: Long,
+    people: List<TitlePersonEntity>,
+    isFavorited: Boolean,
+    startingPlay: Boolean,
+    playError: LibraryPlayError?,
+    actionNotice: String?,
+    videoOverrides: VideoPaletteOverrides,
+    sourceNameFor: (String) -> String,
+    tmdbClient: TmdbClient?,
+    onPlayPrimary: () -> Unit,
+    onPlayRestart: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onOpenMore: () -> Unit,
+    onOpen3d: () -> Unit,
+    onOpenVersions: () -> Unit,
+    onRetryPlayError: (LibraryPlayError) -> Unit,
+    onSwitchFallbackVersion: (LibraryPlayError) -> Unit,
+) {
+    val genres = remember(title.genres) { LibraryFormatting.parseGenres(title.genres) }
+    val displayRating = remember(title) { LibraryRating.displayRating(title) }
+    val lowConfidence = remember(files) { LibraryConfidence.anyLowConfidence(files) }
+    val durationMs = selectedFile.durationMs?.takeIf { it > 0L }
+        ?: title.runtimeMin?.takeIf { it > 0 }?.let { it * 60_000L }
+    val durationText = durationMs?.let { formatDuration(it) }
+    val ratingText = displayRating?.let { stringResource(R.string.lib_detail_tmdb_rating, it) }
+    val metaLine = listOfNotNull(
+        title.year?.toString(),
+        genres.take(2).takeIf { it.isNotEmpty() }?.joinToString(" / "),
+        durationText,
+        ratingText,
+    ).joinToString(" · ")
+    val isResumable = effectiveResumeMs > 0L
+    val selectedSourceName = sourceNameFor(selectedFile.sourceId)
+    val selectedTech = formatFileTechCompact(selectedFile)
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 72.dp),
+    ) {
+        // First screen viewport: full-bleed backdrop + title/CTAs + bottom 4 setting blocks (`movie.html`)
+        item("movie-hero") {
+            Box(Modifier.fillMaxWidth().height(720.dp)) {
+                MetaArtBox(
+                    locator = title.backdropUrl ?: title.posterUrl,
+                    kind = MetaArtKind.BACKDROP,
+                    title = title.title,
+                    year = title.year,
+                    seedKey = title.titleKey,
+                    tmdbClient = tmdbClient,
+                    isLandscape = true,
+                    showGeneratedText = false,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.horizontalGradient(
+                                    0f to Wall.Bg.copy(alpha = 0.90f),
+                                    0.38f to Wall.Bg.copy(alpha = 0.64f),
+                                    0.72f to Color.Transparent,
+                                ),
+                            ),
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .fillMaxHeight(0.48f)
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
+                    )
+                }
+
+                Column(Modifier.offset(64.dp, 128.dp).width(780.dp)) {
+                    Text(
+                        text = title.title,
+                        style = WallType.Display,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (metaLine.isNotEmpty()) {
+                        Text(
+                            text = metaLine,
+                            style = WallType.Caption,
+                            color = Wall.Text2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                    }
+                    title.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                        Text(
+                            text = overview,
+                            style = WallType.Body,
+                            color = Color(0xFFC4C6CB),
+                            maxLines = if (playError != null || lowConfidence) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 14.dp),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.padding(top = 28.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val primaryLabel = when {
+                            startingPlay -> stringResource(R.string.detail_preparing)
+                            isResumable -> stringResource(R.string.home_action_resume)
+                            else -> stringResource(R.string.home_action_play)
+                        }
+                        WallButton(
+                            text = primaryLabel,
+                            onClick = onPlayPrimary,
+                            icon = WallIcons.Play,
+                            kind = ButtonKind.Primary,
+                            enabled = !startingPlay,
+                        )
+                        if (isResumable) {
+                            WallButton(
+                                text = stringResource(R.string.detail_restart),
+                                onClick = onPlayRestart,
+                                icon = WallIcons.Restart,
+                                kind = ButtonKind.Plain,
+                                enabled = !startingPlay,
+                            )
+                        }
+                        LibraryFavoriteButton(
+                            favorited = isFavorited,
+                            onClick = onToggleFavorite,
+                        )
+                        RoundButton(
+                            icon = WallIcons.More,
+                            onClick = onOpenMore,
+                            filled = true,
+                        )
+                    }
+
+                    if (isResumable && selectedProgress != null && selectedProgress.durationMs > 0L) {
+                        Row(
+                            modifier = Modifier.padding(top = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            val frac = (effectiveResumeMs.toFloat() / selectedProgress.durationMs.toFloat()).coerceIn(0.02f, 1f)
+                            Box(
+                                Modifier
+                                    .width(240.dp)
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(Wall.Fill),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(frac)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(Wall.Accent),
+                                )
+                            }
+                            Text(
+                                text = stringResource(
+                                    R.string.lib_detail_version_watched_at,
+                                    LibraryFormatting.formatTimestampHms(effectiveResumeMs),
+                                ),
+                                style = WallType.Caption,
+                                color = Wall.Text2,
+                            )
+                        }
+                    }
+
+                    when {
+                        playError != null -> {
+                            PlayErrorInlineBar(
+                                error = playError,
+                                isSeries = false,
+                                onRetry = { onRetryPlayError(playError) },
+                                onSwitch = { onSwitchFallbackVersion(playError) },
+                                modifier = Modifier.padding(top = 16.dp),
+                            )
+                        }
+                        lowConfidence -> {
+                            Box(Modifier.padding(top = 16.dp)) {
+                                Notice(
+                                    text = stringResource(R.string.lib_detail_low_confidence),
+                                    icon = WallIcons.Info,
+                                    danger = false,
+                                )
+                            }
+                        }
+                        actionNotice != null -> {
+                            Box(Modifier.padding(top = 16.dp)) {
+                                Notice(actionNotice, icon = WallIcons.Check, danger = false)
+                            }
+                        }
+                    }
+                }
+
+                // Bottom 4 setting blocks matching movie.html (.vbtn row)
+                Row(
+                    modifier = Modifier
+                        .offset(64.dp, 580.dp)
+                        .width(1152.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    MovieSettingBlock(
+                        label = stringResource(R.string.lib_detail_block_3d),
+                        value = format3dSummary(videoOverrides),
+                        onClick = onOpen3d,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MovieSettingBlock(
+                        label = stringResource(R.string.lib_detail_block_subtitle),
+                        value = stringResource(
+                            if (videoOverrides.subtitleId != null) R.string.lib_detail_track_saved
+                            else R.string.lib_detail_track_auto,
+                        ),
+                        onClick = null,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MovieSettingBlock(
+                        label = stringResource(R.string.lib_detail_block_audio),
+                        value = stringResource(
+                            if (videoOverrides.audioId != null) R.string.lib_detail_track_saved
+                            else R.string.lib_detail_track_auto,
+                        ),
+                        onClick = null,
+                        modifier = Modifier.weight(1f),
+                    )
+                    val versionLabel = if (files.size > 1) {
+                        stringResource(R.string.lib_detail_block_versions_fmt, files.size)
+                    } else {
+                        stringResource(R.string.lib_detail_block_source)
+                    }
+                    val versionValue = listOfNotNull(
+                        selectedSourceName,
+                        selectedTech.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                    MovieSettingBlock(
+                        label = versionLabel,
+                        value = versionValue,
+                        onClick = if (files.size > 1) onOpenVersions else null,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (people.isNotEmpty()) {
+            item("movie-cast") {
+                CastAndCrewSection(
+                    people = people,
+                    tmdbClient = tmdbClient,
+                    modifier = Modifier.padding(top = 36.dp),
+                )
+            }
+        }
+
+        item("movie-info") {
+            MovieInfoSection(
+                title = title,
+                selectedFile = selectedFile,
+                people = people,
+                genres = genres,
+                sourceName = selectedSourceName,
+                modifier = Modifier.padding(top = 44.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LibrarySeriesDetailHost(
+    bundle: LibraryTitleBundle,
+    title: TitleEntity,
+    sourceOrder: List<String>,
+    unavailableSourceIds: Set<String>,
+    sourceNameFor: (String) -> String,
+    tmdbClient: TmdbClient?,
+    model: WallModel,
+    nav: WallNav,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val progressByFile = remember(bundle.progressList) {
+        bundle.progressList.associateBy { it.sourceId to it.itemId }
+    }
+    val resolved = remember(
+        bundle.files,
+        bundle.seasons,
+        bundle.episodes,
+        bundle.prefs,
+        progressByFile,
+        sourceOrder,
+        unavailableSourceIds,
+    ) {
+        LibrarySeriesResolver.resolve(
+            files = bundle.files,
+            seasonsMeta = bundle.seasons,
+            episodesMeta = bundle.episodes,
+            prefs = bundle.prefs,
+            progressByFile = progressByFile,
+            sourceOrder = sourceOrder,
+            unavailableSourceIds = unavailableSourceIds,
+        )
+    }
+
+    var selectedSeasonNumber by remember(title.titleKey) {
+        mutableStateOf(resolved.initialSeasonNumber ?: 1)
+    }
+    var userPickedSeason by remember(title.titleKey) { mutableStateOf(false) }
+    LaunchedEffect(resolved.initialSeasonNumber, resolved.seasons) {
+        if (!userPickedSeason && resolved.initialSeasonNumber != null) {
+            selectedSeasonNumber = resolved.initialSeasonNumber
+        } else if (resolved.seasons.none { it.seasonNumber == selectedSeasonNumber }) {
+            resolved.seasons.firstOrNull()?.let { selectedSeasonNumber = it.seasonNumber }
+        }
+    }
+
+    var startingPlay by remember(title.titleKey) { mutableStateOf(false) }
+    var playError by remember(title.titleKey) { mutableStateOf<LibraryPlayError?>(null) }
+    var actionNotice by remember(title.titleKey) { mutableStateOf<String?>(null) }
+    var showSourceSheet by remember { mutableStateOf(false) }
+    var showMoreSheet by remember { mutableStateOf(false) }
+
+    fun playEpisode(ep: ResolvedEpisode, startMs: Long, forceProbe: Boolean = false) {
+        if (startingPlay) return
+        startingPlay = true
+        playError = null
+        actionNotice = null
+        val epTitle = ep.meta?.name?.takeIf { it.isNotBlank() }?.let { "${title.title} · $it" }
+            ?: "${title.title} S${ep.seasonNumber}E${ep.episodeNumber}"
+        nav.playLibraryFile(
+            sourceId = ep.file.sourceId,
+            itemId = ep.file.itemId,
+            fallbackTitle = epTitle,
+            startMs = startMs,
+            parentId = title.titleKey,
+            forceProbe = forceProbe,
+            onError = {
+                val alt = ep.alternateFiles.firstOrNull { it.sourceId !in unavailableSourceIds && it.sourceId != ep.file.sourceId }
+                playError = LibraryPlayError(
+                    failedFile = ep.file,
+                    failedSourceName = sourceNameFor(ep.file.sourceId),
+                    fallbackFile = alt,
+                    fallbackSourceName = alt?.let { sourceNameFor(it.sourceId) },
+                    resumeMs = startMs,
+                )
+            },
+            onComplete = { startingPlay = false },
+        )
+    }
+
+    LibrarySeriesDetailBody(
+        title = title,
+        files = bundle.files,
+        resolved = resolved,
+        selectedSeasonNumber = selectedSeasonNumber,
+        people = bundle.people,
+        isFavorited = bundle.prefs?.favoriteAt != null,
+        startingPlay = startingPlay,
+        playError = playError,
+        actionNotice = actionNotice,
+        sourceNameFor = sourceNameFor,
+        tmdbClient = tmdbClient,
+        onSelectSeason = { sn ->
+            userPickedSeason = true
+            selectedSeasonNumber = sn
+        },
+        onPlayPrimary = {
+            val target = resolved.primaryTarget ?: return@LibrarySeriesDetailBody
+            playEpisode(target.episode, target.resumePositionMs)
+        },
+        onPlayEpisode = { ep ->
+            val startMs = if (ep.isResumable) ep.progress!!.positionMs else 0L
+            playEpisode(ep, startMs)
+        },
+        onOpenSourceSheet = { if (resolved.hasMultipleSources) showSourceSheet = true },
+        onToggleFavorite = {
+            val next = bundle.prefs?.favoriteAt == null
+            scope.launch { model.setTitleFavorite(title.titleKey, next) }
+            actionNotice = context.getString(if (next) R.string.lib_detail_fav_added else R.string.lib_detail_fav_removed)
+        },
+        onOpenMore = { showMoreSheet = true },
+        onRetryPlayError = { err ->
+            val targetEp = resolved.seasons
+                .flatMap { it.episodes }
+                .firstOrNull { it.file.sourceId == err.failedFile.sourceId && it.file.itemId == err.failedFile.itemId }
+            if (targetEp != null) {
+                playEpisode(targetEp, err.resumeMs, forceProbe = true)
+            }
+        },
+        onSwitchFallbackSource = { err ->
+            val alt = err.fallbackFile ?: return@LibrarySeriesDetailBody
+            scope.launch {
+                model.setPreferredSeriesSource(title.titleKey, alt.sourceId)
+            }
+            val startMs = LibraryVersionSelector.computeSwitchResumePositionMs(
+                fromFile = err.failedFile,
+                fromProgress = progressByFile[err.failedFile.sourceId to err.failedFile.itemId],
+                toFile = alt,
+                toProgress = progressByFile[alt.sourceId to alt.itemId],
+            )
+            startingPlay = true
+            playError = null
+            nav.playLibraryFile(
+                sourceId = alt.sourceId,
+                itemId = alt.itemId,
+                fallbackTitle = title.title,
+                startMs = startMs,
+                parentId = title.titleKey,
+                onComplete = { startingPlay = false },
+            )
+        },
+    )
+
+    if (showSourceSheet) {
+        SeriesSourceSheet(
+            sources = resolved.availableSources,
+            preferredSourceId = resolved.effectivePreferredSourceId,
+            sourceNameFor = sourceNameFor,
+            onSelect = { sourceId ->
+                showSourceSheet = false
+                playError = null
+                scope.launch {
+                    model.setPreferredSeriesSource(title.titleKey, sourceId)
+                }
+            },
+            onDismiss = { showSourceSheet = false },
+        )
+    }
+
+    if (showMoreSheet) {
+        val targetEp = resolved.primaryTarget?.episode
+        val isWatched = targetEp?.isWatched == true
+        val canDismissUpNext = resolved.primaryTarget?.action == SeriesTargetAction.RESUME ||
+            bundle.progressList.any { LibraryWatchState.isResumable(it) || LibraryWatchState.isWatched(it) }
+        TitleMoreSheet(
+            isWatched = isWatched,
+            canDismissUpNext = canDismissUpNext,
+            onToggleWatched = { markWatched ->
+                showMoreSheet = false
+                val ep = targetEp ?: return@TitleMoreSheet
+                scope.launch {
+                    if (markWatched) {
+                        model.markLibraryFileWatched(ep.file, title.title, ep.meta?.runtimeMin, parentId = title.titleKey)
+                        actionNotice = context.getString(R.string.detail_played_marked)
+                    } else {
+                        model.markLibraryFileUnwatched(ep.file.sourceId, ep.file.itemId)
+                        actionNotice = context.getString(R.string.detail_played_unmarked)
+                    }
+                }
+            },
+            onDismissUpNext = {
+                showMoreSheet = false
+                scope.launch {
+                    model.dismissTitleFromUpNext(title.titleKey)
+                    actionNotice = context.getString(R.string.lib_detail_removed_upnext)
+                }
+            },
+            onDismiss = { showMoreSheet = false },
+        )
+    }
+}
+
+@Composable
+internal fun LibrarySeriesDetailBody(
+    title: TitleEntity,
+    files: List<LibraryFileEntity>,
+    resolved: ResolvedSeriesState,
+    selectedSeasonNumber: Int,
+    people: List<TitlePersonEntity>,
+    isFavorited: Boolean,
+    startingPlay: Boolean,
+    playError: LibraryPlayError?,
+    actionNotice: String?,
+    sourceNameFor: (String) -> String,
+    tmdbClient: TmdbClient?,
+    onSelectSeason: (Int) -> Unit,
+    onPlayPrimary: () -> Unit,
+    onPlayEpisode: (ResolvedEpisode) -> Unit,
+    onOpenSourceSheet: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onOpenMore: () -> Unit,
+    onRetryPlayError: (LibraryPlayError) -> Unit,
+    onSwitchFallbackSource: (LibraryPlayError) -> Unit,
+) {
+    val genres = remember(title.genres) { LibraryFormatting.parseGenres(title.genres) }
+    val displayRating = remember(title) { LibraryRating.displayRating(title) }
+    val lowConfidence = remember(files) { LibraryConfidence.anyLowConfidence(files) }
+    val activeSeason: ResolvedSeason? = resolved.season(selectedSeasonNumber) ?: resolved.seasons.firstOrNull()
+    val regularSeasonCount = title.seasonCount?.takeIf { it > 0 }
+        ?: resolved.seasons.count { it.seasonNumber > 0 }.takeIf { it > 0 }
+        ?: resolved.seasons.size
+
+    val metaLine = listOfNotNull(
+        stringResource(R.string.lib_detail_series_kind),
+        if (regularSeasonCount > 0) stringResource(R.string.lib_detail_seasons_count, regularSeasonCount) else null,
+        title.year?.toString(),
+        displayRating?.let { stringResource(R.string.lib_detail_tmdb_rating, it) },
+    ).joinToString(" · ")
+
+    val episodeRowState = rememberLazyListState()
+    val scrolledSeasons = remember(title.titleKey) { HashSet<Int>() }
+    LaunchedEffect(activeSeason?.seasonNumber, activeSeason?.episodes?.size) {
+        val season = activeSeason ?: return@LaunchedEffect
+        if (season.episodes.isNotEmpty() && scrolledSeasons.add(season.seasonNumber)) {
+            episodeRowState.scrollToItem(resolved.initialScrollIndexFor(season.seasonNumber))
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 72.dp),
+    ) {
+        item("series-header") {
+            Box(Modifier.fillMaxWidth()) {
+                // 480dp backdrop matching series.html
+                MetaArtBox(
+                    locator = title.backdropUrl ?: title.posterUrl,
+                    kind = MetaArtKind.BACKDROP,
+                    title = title.title,
+                    year = title.year,
+                    seedKey = title.titleKey,
+                    tmdbClient = tmdbClient,
+                    isLandscape = true,
+                    showGeneratedText = false,
+                    modifier = Modifier.fillMaxWidth().height(480.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.horizontalGradient(
+                                    0f to Wall.Bg.copy(alpha = 0.90f),
+                                    0.38f to Wall.Bg.copy(alpha = 0.64f),
+                                    0.72f to Color.Transparent,
+                                ),
+                            ),
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .fillMaxHeight(0.60f)
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
+                    )
+                }
+
+                Column(Modifier.padding(top = 112.dp).fillMaxWidth()) {
+                    Column(Modifier.padding(start = 64.dp, end = 64.dp).width(920.dp)) {
+                        Text(
+                            text = title.title,
+                            style = WallType.Display,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (metaLine.isNotEmpty()) {
+                            Text(
+                                text = metaLine,
+                                style = WallType.Caption,
+                                color = Wall.Text2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 12.dp),
+                            )
+                        }
+                        title.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                            Text(
+                                text = overview,
+                                style = WallType.Body,
+                                color = Color(0xFFC4C6CB),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 12.dp),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.padding(top = 26.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val target = resolved.primaryTarget
+                            val primaryLabel = when {
+                                startingPlay -> stringResource(R.string.detail_preparing)
+                                target == null -> stringResource(R.string.home_action_play)
+                                target.seasonNumber == 0 && target.action == SeriesTargetAction.RESUME ->
+                                    stringResource(R.string.lib_detail_play_special_resume, target.episode.episodeNumber)
+                                target.seasonNumber == 0 ->
+                                    stringResource(R.string.lib_detail_play_special_start, target.episode.episodeNumber)
+                                target.action == SeriesTargetAction.RESUME ->
+                                    stringResource(
+                                        R.string.lib_detail_play_ep_resume,
+                                        target.seasonNumber,
+                                        target.episode.episodeNumber,
+                                    )
+                                else ->
+                                    stringResource(
+                                        R.string.lib_detail_play_ep_start,
+                                        target.seasonNumber,
+                                        target.episode.episodeNumber,
+                                    )
+                            }
+                            WallButton(
+                                text = primaryLabel,
+                                onClick = onPlayPrimary,
+                                icon = WallIcons.Play,
+                                kind = ButtonKind.Primary,
+                                enabled = target != null && !startingPlay,
+                            )
+
+                            // Multi-source series button ONLY when series spans > 1 source (`series.html`)
+                            if (resolved.hasMultipleSources && resolved.effectivePreferredSourceId != null) {
+                                WallButton(
+                                    text = stringResource(
+                                        R.string.lib_detail_series_source_btn,
+                                        sourceNameFor(resolved.effectivePreferredSourceId),
+                                    ),
+                                    onClick = onOpenSourceSheet,
+                                    trailing = WallIcons.ChevD,
+                                    kind = ButtonKind.Plain,
+                                )
+                            }
+
+                            LibraryFavoriteButton(
+                                favorited = isFavorited,
+                                onClick = onToggleFavorite,
+                            )
+                            RoundButton(
+                                icon = WallIcons.More,
+                                onClick = onOpenMore,
+                                filled = true,
+                            )
+                        }
+
+                        when {
+                            playError != null -> {
+                                PlayErrorInlineBar(
+                                    error = playError,
+                                    isSeries = true,
+                                    onRetry = { onRetryPlayError(playError) },
+                                    onSwitch = { onSwitchFallbackSource(playError) },
+                                    modifier = Modifier.padding(top = 16.dp),
+                                )
+                            }
+                            lowConfidence -> {
+                                Box(Modifier.padding(top = 16.dp)) {
+                                    Notice(
+                                        text = stringResource(R.string.lib_detail_low_confidence),
+                                        icon = WallIcons.Info,
+                                        danger = false,
+                                    )
+                                }
+                            }
+                            actionNotice != null -> {
+                                Box(Modifier.padding(top = 16.dp)) {
+                                    Notice(actionNotice, icon = WallIcons.Check, danger = false)
+                                }
+                            }
+                        }
+                    }
+
+                    // Season tabs + "有 X / Y 集" (`series.html`)
+                    if (resolved.seasons.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = Wall.Margin, end = Wall.Margin, top = 32.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LazyRow(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(resolved.seasons, key = { it.seasonNumber }) { season ->
+                                    val label = if (season.seasonNumber == 0) {
+                                        stringResource(R.string.lib_detail_season_specials)
+                                    } else {
+                                        stringResource(R.string.lib_detail_season_tab, season.seasonNumber)
+                                    }
+                                    TabChip(
+                                        label = label,
+                                        selected = season.seasonNumber == activeSeason?.seasonNumber,
+                                    ) { onSelectSeason(season.seasonNumber) }
+                                }
+                            }
+                            activeSeason?.let { s ->
+                                val countLabel = if (s.tmdbEpisodeCount != null) {
+                                    stringResource(R.string.lib_detail_season_owned_total, s.ownedCount, s.tmdbEpisodeCount)
+                                } else {
+                                    stringResource(R.string.lib_detail_season_owned_only, s.ownedCount)
+                                }
+                                Text(
+                                    text = countLabel,
+                                    style = WallType.Caption,
+                                    color = Wall.Text2,
+                                    modifier = Modifier.padding(start = 16.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // Owned-only horizontal episode strip (`series.html`)
+                    if (activeSeason != null && activeSeason.episodes.isNotEmpty()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
+                            state = episodeRowState,
+                            flingBehavior = rememberSnapFlingBehavior(episodeRowState),
+                            contentPadding = PaddingValues(horizontal = Wall.Margin),
+                            horizontalArrangement = Arrangement.spacedBy(24.dp),
+                        ) {
+                            items(activeSeason.episodes, key = { it.stableKey }) { ep ->
+                                LibraryEpisodeCard(
+                                    episode = ep,
+                                    tmdbClient = tmdbClient,
+                                    onClick = { onPlayEpisode(ep) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (people.isNotEmpty()) {
+            item("series-cast") {
+                CastAndCrewSection(
+                    people = people,
+                    tmdbClient = tmdbClient,
+                    modifier = Modifier.padding(top = 44.dp),
+                )
+            }
+        }
+
+        item("series-info") {
+            SeriesInfoSection(
+                title = title,
+                files = files,
+                people = people,
+                genres = genres,
+                sourceNameFor = sourceNameFor,
+                modifier = Modifier.padding(top = 44.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LibraryEpisodeCard(
+    episode: ResolvedEpisode,
+    tmdbClient: TmdbClient?,
+    onClick: () -> Unit,
+) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(source)
+    val scale by animateFloatAsState(if (hovered) 1.05f else 1f, tween(140, easing = Wall.Ease), label = "ep-scale")
+    val epCode = if (episode.episodeEnd != null && episode.episodeEnd > episode.episodeNumber) {
+        stringResource(R.string.lib_detail_ep_code_range, episode.episodeNumber, episode.episodeEnd)
+    } else {
+        stringResource(R.string.lib_detail_ep_code, episode.episodeNumber)
+    }
+    val epName = episode.meta?.name?.takeIf { it.isNotBlank() }
+    val headline = if (epName != null) "$epCode · $epName" else epCode
+    val durMs = episode.file.durationMs?.takeIf { it > 0L }
+        ?: episode.meta?.runtimeMin?.takeIf { it > 0 }?.let { it * 60_000L }
+    val subLine = when {
+        episode.isResumable && episode.progress != null ->
+            stringResource(R.string.home_continue_left_min, minutesLeft(episode.progress.remainingMs))
+        episode.isWatched -> listOfNotNull(
+            durMs?.let { formatDuration(it) },
+            stringResource(R.string.lib_detail_version_watched_done),
+        ).joinToString(" · ")
+        durMs != null -> formatDuration(durMs)
+        else -> formatFileTechCompact(episode.file)
+    }
+    val localArt = remember(episode.file.sourceId, episode.file.itemId, episode.file.modifiedAt) {
+        localVideoFrameArtwork(episode.file)
+    }
+
+    Column(
+        modifier = Modifier
+            .width(264.dp)
+            .semantics { contentDescription = headline }
+            .ray(source, onClick),
+    ) {
+        MetaArtBox(
+            locator = episode.meta?.stillUrl,
+            kind = MetaArtKind.STILL,
+            title = epName ?: epCode,
+            year = null,
+            seedKey = "${episode.file.titleKey ?: ""}:s${episode.seasonNumber}e${episode.episodeNumber}",
+            tmdbClient = tmdbClient,
+            isLandscape = true,
+            showGeneratedText = false,
+            fallbackArtwork = localArt,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .zIndex(if (scale > 1f) 1f else 0f)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    shadowElevation = (scale - 1f) / 0.05f * 20.dp.toPx()
+                    shape = RoundedCornerShape(Wall.RadiusPoster)
+                    clip = true
+                },
+        ) {
+            if (episode.isResumable && episode.progress != null) {
+                val frac = LibraryWatchState.progressFraction(episode.progress).coerceIn(0.02f, 1f)
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color(0x990E0F12)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(frac)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Wall.Accent),
+                    )
+                }
+            } else if (episode.isWatched) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xB80E0F12)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(WallIcons.Check, null, Modifier.size(18.dp), tint = Wall.Accent)
+                }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+                visible = hovered,
+                modifier = Modifier.align(Alignment.Center),
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(140)),
+            ) {
+                Box(
+                    Modifier
+                        .size(60.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xEBECECEE)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(WallIcons.Play, null, Modifier.size(26.dp).offset(x = 2.dp), tint = Wall.Bg)
+                }
+            }
+        }
+
+        Text(
+            text = headline,
+            style = WallType.Caption.copy(fontWeight = FontWeight.SemiBold),
+            color = Wall.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 12.dp),
+        )
+        if (subLine.isNotBlank()) {
+            Text(
+                text = subLine,
+                style = WallType.Caption,
+                color = Wall.Text2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LibraryFavoriteButton(
+    favorited: Boolean,
+    onClick: () -> Unit,
+) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(source)
+    val scale by animateFloatAsState(if (hovered) 1.06f else 1f, tween(120, easing = Wall.Ease), label = "fav")
+    val bg by animateColorAsState(
+        when {
+            hovered -> Wall.FillHi
+            favorited -> Wall.Sel
+            else -> Wall.Fill
+        },
+        tween(120),
+        label = "fav-bg",
+    )
+    val desc = stringResource(if (favorited) R.string.lib_detail_fav_added else R.string.lib_detail_fav_add)
+    Box(
+        Modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .size(64.dp)
+            .clip(CircleShape)
+            .background(bg)
+            .semantics { contentDescription = desc }
+            .ray(source, onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (favorited) WallIcons.HeartFilled else WallIcons.Heart,
+            contentDescription = null,
+            modifier = Modifier.size(30.dp),
+            tint = if (favorited) Wall.Accent else Wall.Text,
+        )
+    }
+}
+
+@Composable
+private fun PlayErrorInlineBar(
+    error: LibraryPlayError,
+    isSeries: Boolean,
+    onRetry: () -> Unit,
+    onSwitch: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Notice(
+            text = stringResource(R.string.lib_detail_play_error_title, error.failedSourceName),
+            danger = true,
+        )
+        if (error.fallbackFile != null && error.fallbackSourceName != null) {
+            val switchText = if (isSeries) {
+                stringResource(R.string.lib_detail_switch_source_btn, error.fallbackSourceName)
+            } else {
+                stringResource(R.string.lib_detail_switch_version_btn, error.fallbackSourceName)
+            }
+            WallButton(
+                text = switchText,
+                onClick = onSwitch,
+                kind = ButtonKind.Primary,
+                small = true,
+            )
+        }
+        WallButton(
+            text = stringResource(R.string.action_retry),
+            onClick = onRetry,
+            kind = ButtonKind.Plain,
+            small = true,
+        )
+    }
+}
+
+@Composable
+private fun MovieSettingBlock(
+    label: String,
+    value: String,
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(source)
+    val interactive = onClick != null
+    val bg by animateColorAsState(
+        if (interactive && hovered) Wall.FillHi else Color.White.copy(alpha = 0.08f),
+        tween(120),
+        label = "vbtn",
+    )
+    Column(
+        modifier
+            .height(96.dp)
+            .clip(RoundedCornerShape(Wall.Radius))
+            .background(bg)
+            .then(if (onClick != null) Modifier.ray(source, onClick) else Modifier)
+            .padding(horizontal = 22.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = WallType.Caption,
+                color = Wall.Text2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (interactive) {
+                Icon(WallIcons.ChevR, null, Modifier.size(20.dp), tint = Wall.Text2)
+            }
+        }
+        Text(
+            text = value,
+            style = WallType.Label,
+            color = Wall.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun CastAndCrewSection(
+    people: List<TitlePersonEntity>,
+    tmdbClient: TmdbClient?,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier.fillMaxWidth()) {
+        SectionTitle(
+            text = stringResource(R.string.lib_detail_cast_title),
+            modifier = Modifier.padding(start = Wall.Margin),
+        )
+        Spacer(Modifier.height(20.dp))
+        val row = rememberLazyListState()
+        LazyRow(
+            state = row,
+            flingBehavior = rememberSnapFlingBehavior(row),
+            contentPadding = PaddingValues(horizontal = Wall.Margin),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            items(people, key = { "${it.ord}:${it.name}" }) { person ->
+                val roleLabel = person.role?.takeIf { it.isNotBlank() }
+                    ?: localizePersonJob(person.job)
+                PersonAvatar(
+                    name = person.name,
+                    roleText = roleLabel,
+                    profileUrl = person.profileUrl,
+                    seedKey = person.personId ?: person.name,
+                    tmdbClient = tmdbClient,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MovieInfoSection(
+    title: TitleEntity,
+    selectedFile: LibraryFileEntity,
+    people: List<TitlePersonEntity>,
+    genres: List<String>,
+    sourceName: String,
+    modifier: Modifier = Modifier,
+) {
+    val directors = remember(people) {
+        people.filter { it.job.equals("Director", ignoreCase = true) }.map { it.name }.distinct()
+    }
+    val fileLine = listOfNotNull(
+        selectedFile.fileName,
+        formatFileTechCompact(selectedFile).takeIf { it.isNotBlank() },
+        LibraryFormatting.fileSizeLabel(selectedFile.sizeBytes),
+    ).joinToString(" · ")
+    val locationLine = listOfNotNull(
+        sourceName,
+        selectedFile.folderPath.takeIf { it.isNotBlank() && it != "/" },
+    ).joinToString(" · ")
+    val metaSourceLabel = localizeMetaSource(selectedFile.matchSource, title.provider)
+
+    Column(modifier.fillMaxWidth().padding(horizontal = Wall.Margin)) {
+        SectionTitle(stringResource(R.string.lib_detail_info_title))
+        Spacer(Modifier.height(20.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(48.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (directors.isNotEmpty()) {
+                    InfoKeyValueRow(stringResource(R.string.lib_detail_info_director), directors.joinToString("、"))
+                }
+                if (genres.isNotEmpty()) {
+                    InfoKeyValueRow(stringResource(R.string.lib_detail_info_genres), genres.joinToString(" / "))
+                }
+                title.year?.let { y ->
+                    InfoKeyValueRow(stringResource(R.string.lib_detail_info_year), y.toString())
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                InfoKeyValueRow(stringResource(R.string.lib_detail_info_file), fileLine)
+                InfoKeyValueRow(stringResource(R.string.lib_detail_info_location), locationLine)
+                InfoKeyValueRow(stringResource(R.string.lib_detail_info_meta_source), metaSourceLabel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeriesInfoSection(
+    title: TitleEntity,
+    files: List<LibraryFileEntity>,
+    people: List<TitlePersonEntity>,
+    genres: List<String>,
+    sourceNameFor: (String) -> String,
+    modifier: Modifier = Modifier,
+) {
+    val creators = remember(people) {
+        people.filter {
+            it.job.equals("Creator", ignoreCase = true) || it.job.equals("Director", ignoreCase = true)
+        }.map { it.name }.distinct().take(4)
+    }
+    val foldersSummary = remember(files) {
+        files.groupBy { it.sourceId }.entries.map { (sid, srcFiles) ->
+            val topFolder = srcFiles.firstNotNullOfOrNull { it.folderPath.takeIf { p -> p.isNotBlank() && p != "/" } }
+            val name = sourceNameFor(sid)
+            if (topFolder != null) "$name · $topFolder" else name
+        }.joinToString("\n")
+    }
+    val metaSourceLabel = localizeMetaSource(files.firstOrNull()?.matchSource, title.provider)
+
+    Column(modifier.fillMaxWidth().padding(horizontal = Wall.Margin)) {
+        SectionTitle(stringResource(R.string.lib_detail_info_title))
+        Spacer(Modifier.height(20.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(48.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (creators.isNotEmpty()) {
+                    InfoKeyValueRow(stringResource(R.string.lib_detail_info_director), creators.joinToString("、"))
+                }
+                if (genres.isNotEmpty()) {
+                    InfoKeyValueRow(stringResource(R.string.lib_detail_info_genres), genres.joinToString(" / "))
+                }
+                title.year?.let { y ->
+                    InfoKeyValueRow(stringResource(R.string.lib_detail_info_year), y.toString())
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                InfoKeyValueRow(stringResource(R.string.lib_detail_info_folder), foldersSummary)
+                InfoKeyValueRow(stringResource(R.string.lib_detail_info_meta_source), metaSourceLabel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoKeyValueRow(key: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = key,
+            style = WallType.Caption,
+            color = Wall.Text2,
+            modifier = Modifier.width(104.dp),
+        )
+        Text(
+            text = value,
+            style = WallType.Caption,
+            color = Wall.Text,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+internal fun MovieVersionsSheet(
+    versions: List<LibraryFileEntity>,
+    currentFile: LibraryFileEntity,
+    progressByFile: Map<Pair<String, String>, WatchProgress>,
+    unavailableSourceIds: Set<String>,
+    sourceNameFor: (String) -> String,
+    onSelect: (LibraryFileEntity) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+    val currentProg = progressByFile[currentFile.sourceId to currentFile.itemId]
+    val otherReachable = versions.firstOrNull {
+        (it.sourceId != currentFile.sourceId || it.itemId != currentFile.itemId) && it.sourceId !in unavailableSourceIds
+    }
+    val subtitleNote = if (LibraryWatchState.isResumable(currentProg) && otherReachable != null) {
+        val otherProg = progressByFile[otherReachable.sourceId to otherReachable.itemId]
+        val carry = LibraryVersionSelector.areDurationsWithinTwoPercent(currentFile, currentProg, otherReachable, otherProg)
+        stringResource(if (carry) R.string.lib_detail_version_carry_note else R.string.lib_detail_version_no_carry_note)
+    } else {
+        null
+    }
+
+    LibraryModalSheet(
+        title = stringResource(R.string.lib_detail_versions_title),
+        subtitle = subtitleNote,
+        width = 760.dp,
+        onDismiss = onDismiss,
+    ) {
+        LazyColumn(
+            modifier = Modifier.heightIn(max = 420.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(versions, key = { "${it.sourceId}\u0000${it.itemId}" }) { file ->
+                val isSelected = file.sourceId == currentFile.sourceId && file.itemId == currentFile.itemId
+                val unreachable = file.sourceId in unavailableSourceIds
+                val prog = progressByFile[file.sourceId to file.itemId]
+                val labelParts = listOfNotNull(
+                    sourceNameFor(file.sourceId),
+                    formatFileTechCompact(file).takeIf { it.isNotBlank() },
+                    file.edition?.takeIf { it.isNotBlank() },
+                    file.part?.takeIf { it > 0 }?.let { stringResource(R.string.lib_detail_version_part, it) },
+                )
+                val progressText = when {
+                    unreachable -> stringResource(R.string.lib_detail_version_unavailable)
+                    LibraryWatchState.isResumable(prog) ->
+                        stringResource(R.string.lib_detail_version_watched_at, LibraryFormatting.formatTimestampHms(prog!!.positionMs))
+                    LibraryWatchState.isWatched(prog) -> stringResource(R.string.lib_detail_version_watched_done)
+                    else -> null
+                }
+                val subParts = listOfNotNull(
+                    LibraryFormatting.fileSizeLabel(file.sizeBytes),
+                    file.fileName,
+                    progressText,
+                )
+                LibrarySheetCheckRow(
+                    label = labelParts.joinToString(" · "),
+                    sub = subParts.joinToString(" · "),
+                    lead = when (file.sourceId) {
+                        LocalVideoSource.ID -> WallIcons.Headset
+                        WebDavSource.ID -> WallIcons.Cloud
+                        else -> WallIcons.Server
+                    },
+                    selected = isSelected,
+                    subDanger = unreachable,
+                    enabled = !unreachable,
+                    onClick = { onSelect(file) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SeriesSourceSheet(
+    sources: List<SeriesSourceSummary>,
+    preferredSourceId: String?,
+    sourceNameFor: (String) -> String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+    LibraryModalSheet(
+        title = stringResource(R.string.lib_detail_series_source_title),
+        subtitle = stringResource(R.string.lib_detail_series_source_sub),
+        width = 720.dp,
+        onDismiss = onDismiss,
+    ) {
+        LazyColumn(
+            modifier = Modifier.heightIn(max = 420.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(sources, key = { it.sourceId }) { item ->
+                val range = LibraryFormatting.seasonRangeCompact(item.seasonNumbers)?.let { (minS, maxS) ->
+                    if (minS == maxS) stringResource(R.string.lib_detail_series_source_range_one, minS)
+                    else stringResource(R.string.lib_detail_series_source_range, minS, maxS)
+                }
+                val subParts = listOfNotNull(
+                    range,
+                    stringResource(R.string.lib_detail_series_source_eps, item.uniqueEpisodeCount),
+                    LibraryFormatting.resolutionLabel(item.maxHeight),
+                    if (!item.isReachable) stringResource(R.string.lib_detail_version_unavailable) else null,
+                )
+                LibrarySheetCheckRow(
+                    label = sourceNameFor(item.sourceId),
+                    sub = subParts.joinToString(" · "),
+                    lead = when (item.sourceId) {
+                        LocalVideoSource.ID -> WallIcons.Headset
+                        WebDavSource.ID -> WallIcons.Cloud
+                        else -> WallIcons.Server
+                    },
+                    selected = item.sourceId == preferredSourceId,
+                    subDanger = !item.isReachable,
+                    enabled = item.isReachable,
+                    onClick = { onSelect(item.sourceId) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PerVideo3dSheet(
+    overrides: VideoPaletteOverrides,
+    onSave: (VideoPaletteOverrides) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+    val formatOptions = listOf(
+        StereoSourceFormat.AUTO to stringResource(R.string.lib_detail_3d_auto),
+        StereoSourceFormat.SBS to stringResource(R.string.lib_detail_3d_sbs),
+        StereoSourceFormat.OU to stringResource(R.string.lib_detail_3d_ou),
+    )
+    val strengthOptions = listOf<Pair<DepthStrength?, String>>(
+        null to stringResource(R.string.lib_detail_3d_follow_global),
+        DepthStrength.OFF to stringResource(R.string.lib_detail_3d_off),
+        DepthStrength.SOFT to stringResource(R.string.settings_depth_soft),
+        DepthStrength.STANDARD to stringResource(R.string.settings_depth_standard),
+        DepthStrength.STRONG to stringResource(R.string.settings_depth_strong),
+    )
+
+    LibraryModalSheet(
+        title = stringResource(R.string.lib_detail_3d_sheet_title),
+        subtitle = stringResource(R.string.lib_detail_3d_sheet_sub),
+        width = 760.dp,
+        onDismiss = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.lib_detail_3d_source_label), style = WallType.Caption, color = Wall.Text2)
+                SegmentedControl(
+                    options = formatOptions,
+                    selected = overrides.sourceFormat ?: StereoSourceFormat.AUTO,
+                    onSelect = { fmt ->
+                        onSave(overrides.copy(sourceFormat = if (fmt == StereoSourceFormat.AUTO) null else fmt))
+                    },
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.lib_detail_3d_strength_label), style = WallType.Caption, color = Wall.Text2)
+                SegmentedControl(
+                    options = strengthOptions,
+                    selected = overrides.strength,
+                    onSelect = { str -> onSave(overrides.copy(strength = str)) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TitleMoreSheet(
+    isWatched: Boolean,
+    canDismissUpNext: Boolean,
+    onToggleWatched: (Boolean) -> Unit,
+    onDismissUpNext: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onDismiss)
+    LibraryModalSheet(
+        title = stringResource(R.string.lib_detail_more_title),
+        onDismiss = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LibrarySheetCheckRow(
+                label = stringResource(if (isWatched) R.string.lib_detail_mark_unwatched else R.string.lib_detail_mark_watched),
+                sub = null,
+                lead = WallIcons.Check,
+                selected = false,
+                subDanger = false,
+                onClick = { onToggleWatched(!isWatched) },
+            )
+            if (canDismissUpNext) {
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.lib_detail_remove_upnext),
+                    sub = null,
+                    lead = WallIcons.Close,
+                    selected = false,
+                    subDanger = false,
+                    onClick = onDismissUpNext,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun formatFileTechCompact(file: LibraryFileEntity): String {
+    val hdr = when (file.hdr?.uppercase()) {
+        "DV" -> stringResource(R.string.lib_detail_hdr_dv)
+        null, "" -> null
+        else -> file.hdr
+    }
+    return listOfNotNull(
+        LibraryFormatting.resolutionLabel(file.height),
+        hdr,
+    ).joinToString(" ")
+}
+
+@Composable
+private fun format3dSummary(overrides: VideoPaletteOverrides): String {
+    val fmt = when (overrides.sourceFormat) {
+        StereoSourceFormat.SBS -> stringResource(R.string.lib_detail_3d_sbs)
+        StereoSourceFormat.OU -> stringResource(R.string.lib_detail_3d_ou)
+        StereoSourceFormat.AUTO, null -> null
+    }
+    val strength = when (overrides.strength) {
+        DepthStrength.OFF -> stringResource(R.string.lib_detail_3d_off)
+        DepthStrength.SOFT -> stringResource(R.string.settings_depth_soft)
+        DepthStrength.STANDARD -> stringResource(R.string.settings_depth_standard)
+        DepthStrength.STRONG -> stringResource(R.string.settings_depth_strong)
+        null -> null
+    }
+    val joined = listOfNotNull(fmt, strength).joinToString(" · ")
+    return joined.ifEmpty { stringResource(R.string.lib_detail_3d_auto) }
+}
+
+@Composable
+private fun localizePersonJob(job: String?): String? = when (job?.trim()) {
+    "Director" -> stringResource(R.string.lib_job_director)
+    "Writer", "Screenplay" -> stringResource(R.string.lib_job_writer)
+    "Creator" -> stringResource(R.string.lib_job_creator)
+    "Producer" -> stringResource(R.string.lib_job_producer)
+    "Executive Producer" -> stringResource(R.string.lib_job_exec_producer)
+    "Director of Photography", "Cinematography" -> stringResource(R.string.lib_job_cinematography)
+    "Original Music Composer", "Music" -> stringResource(R.string.lib_job_music)
+    null, "" -> null
+    else -> job
+}
+
+@Composable
+private fun localizeMetaSource(matchSource: String?, provider: String?): String = when {
+    matchSource == MatchSource.USER.name -> stringResource(R.string.lib_detail_meta_user)
+    matchSource == MatchSource.NFO.name || provider == "nfo" -> stringResource(R.string.lib_detail_meta_nfo)
+    matchSource == MatchSource.TMDB.name || provider == "tmdb" -> stringResource(R.string.lib_detail_meta_tmdb)
+    else -> stringResource(R.string.lib_detail_meta_filename)
+}

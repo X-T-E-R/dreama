@@ -28,6 +28,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -47,6 +48,7 @@ import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.stream.ComputerListMerger
 import com.limelight.local.stream.StreamingComputer
+import kotlinx.coroutines.launch
 
 /** The hero: the last thing watched, or failing that the newest video. */
 private data class Hero(val source: MediaSource, val item: Item, val resume: Resume?)
@@ -85,7 +87,7 @@ fun HomeScreen(model: WallModel, nav: WallNav) {
                 HomeSkeleton()
             else -> LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 64.dp)) {
                 if (hero != null) {
-                    item("hero") { HeroBlock(hero, resumes.orEmpty(), nav) }
+                    item("hero") { HeroBlock(hero, resumes.orEmpty(), model, nav) }
                 } else {
                     item("top") { Spacer(Modifier.height(96.dp)) }
                 }
@@ -136,8 +138,9 @@ private fun HomeComputersRow(computers: List<StreamingComputer>, nav: WallNav) {
 }
 
 @Composable
-private fun HeroBlock(hero: Hero, resumes: List<Resume>, nav: WallNav) {
+private fun HeroBlock(hero: Hero, resumes: List<Resume>, model: WallModel, nav: WallNav) {
     val r = hero.resume
+    val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxWidth().height(if (resumes.isEmpty()) 560.dp else 700.dp)) {
         CompositionLocalProvider(LocalMediaSource provides hero.source) {
             ArtBox(hero.item.backdrop ?: hero.item.poster, hero.item.title, Artworks.Size.BACKDROP,
@@ -175,7 +178,16 @@ private fun HeroBlock(hero: Hero, resumes: List<Resume>, nav: WallNav) {
                     icon = WallIcons.Play,
                     kind = ButtonKind.Primary,
                 )
-                WallButton(stringResource(R.string.home_action_detail), { nav.detail(hero.source, hero.item) })
+                WallButton(stringResource(R.string.home_action_detail), {
+                    scope.launch {
+                        val titleKey = model.lookupTitleKeyForFile(hero.source.source.id, hero.item.id)
+                        if (titleKey != null) {
+                            nav.openLibraryTitle(titleKey)
+                        } else {
+                            nav.detail(hero.source, hero.item)
+                        }
+                    }
+                })
             }
         }
         if (resumes.isNotEmpty()) {

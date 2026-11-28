@@ -267,6 +267,24 @@ data class LibraryFileStats(
     val pending: Int,
 )
 
+/** Slim projection for paginated 电影 / 剧集 grids (never pulls overview/genres/etc. on list scroll). */
+data class LibraryTitleCardRow(
+    val titleKey: String,
+    val kind: String,
+    val title: String,
+    val year: Int?,
+    val rating: Float?,
+    val voteCount: Int?,
+    val posterUrl: String?,
+    val lastAddedAt: Long,
+)
+
+/** Per-source active title or other-video count for the 媒体库 source filter modal. */
+data class SourceItemCount(
+    val sourceId: String,
+    val itemCount: Int,
+)
+
 @Dao
 interface LibraryFileDao {
 
@@ -317,6 +335,54 @@ interface LibraryFileDao {
             "ORDER BY firstSeenAt DESC LIMIT :limit",
     )
     fun observeOtherVideos(limit: Int = DEFAULT_ACTIVE_LIMIT): Flow<List<LibraryFileEntity>>
+
+    @Query(
+        "SELECT COUNT(*) FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR sourceId = :sourceId)",
+    )
+    fun observeOtherVideoCount(sourceId: String?): Flow<Int>
+
+    @Query(
+        "SELECT sourceId AS sourceId, COUNT(*) AS itemCount FROM library_files " +
+            "WHERE titleKey IS NULL AND missingSince IS NULL GROUP BY sourceId",
+    )
+    fun observeOtherVideoCountsBySource(): Flow<List<SourceItemCount>>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
+            "ORDER BY firstSeenAt DESC, fileName COLLATE NOCASE ASC, itemId ASC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryOtherVideosPageByRecent(sourceId: String?, limit: Int, offset: Int): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
+            "ORDER BY parsedTitle COLLATE NOCASE ASC, fileName COLLATE NOCASE ASC, itemId ASC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryOtherVideosPageByName(sourceId: String?, limit: Int, offset: Int): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
+            "ORDER BY CASE WHEN parsedYear IS NULL THEN 1 ELSE 0 END ASC, parsedYear DESC, firstSeenAt DESC, itemId ASC " +
+            "LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryOtherVideosPageByYear(sourceId: String?, limit: Int, offset: Int): List<LibraryFileEntity>
+
+    @Query(
+        "SELECT titleKey FROM library_files " +
+            "WHERE sourceId = :sourceId AND itemId = :itemId AND missingSince IS NULL LIMIT 1",
+    )
+    suspend fun getTitleKey(sourceId: String, itemId: String): String?
+
+    @Query(
+        "UPDATE library_files SET " +
+            "durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END, " +
+            "height = CASE WHEN :height IS NOT NULL AND :height > 0 THEN :height ELSE height END " +
+            "WHERE sourceId = :sourceId AND itemId = :itemId",
+    )
+    suspend fun updatePlaybackFacts(sourceId: String, itemId: String, durationMs: Long, height: Int?)
 
     @Query("SELECT DISTINCT folderPath FROM library_files WHERE sourceId = :sourceId AND missingSince IS NULL")
     suspend fun listDistinctActiveFolders(sourceId: String): List<String>
@@ -447,6 +513,88 @@ interface TitleDao {
             "ORDER BY t.lastAddedAt DESC LIMIT :limit",
     )
     fun observeActiveByKind(kind: String, limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
+
+    @Query(
+        "SELECT COUNT(*) FROM titles t WHERE t.kind = :kind AND EXISTS (" +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR f.sourceId = :sourceId))",
+    )
+    fun observeActiveTitleCount(kind: String, sourceId: String?): Flow<Int>
+
+    @Query(
+        "SELECT f.sourceId AS sourceId, COUNT(DISTINCT f.titleKey) AS itemCount " +
+            "FROM library_files f INNER JOIN titles t ON t.titleKey = f.titleKey " +
+            "WHERE t.kind = :kind AND f.missingSince IS NULL GROUP BY f.sourceId",
+    )
+    fun observeActiveTitleCountsBySource(kind: String): Flow<List<SourceItemCount>>
+
+    @Query(
+        "SELECT COUNT(DISTINCT f.titleKey) FROM library_files f " +
+            "INNER JOIN titles t ON t.titleKey = f.titleKey " +
+            "WHERE f.sourceId = :sourceId AND f.missingSince IS NULL",
+    )
+    fun observeActiveWorkCountBySource(sourceId: String): Flow<Int>
+
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
+            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryActiveTitlePageByRecent(
+        kind: String,
+        sourceId: String?,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
+            "ORDER BY t.title COLLATE NOCASE ASC, t.year DESC, t.titleKey ASC LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryActiveTitlePageByName(
+        kind: String,
+        sourceId: String?,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
+            "ORDER BY CASE WHEN t.year IS NULL THEN 1 ELSE 0 END ASC, t.year DESC, t.lastAddedAt DESC, t.titleKey ASC " +
+            "LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryActiveTitlePageByYear(
+        kind: String,
+        sourceId: String?,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow>
+
+    @Query(
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
+            "ORDER BY CASE WHEN t.rating IS NULL OR t.rating <= 0 " +
+            "OR (t.voteCount IS NOT NULL AND t.voteCount < 20) " +
+            "OR (t.provider = 'tmdb' AND t.voteCount IS NULL) THEN 1 ELSE 0 END ASC, " +
+            "t.rating DESC, COALESCE(t.voteCount, 0) DESC, t.lastAddedAt DESC, t.titleKey ASC " +
+            "LIMIT :limit OFFSET :offset",
+    )
+    suspend fun queryActiveTitlePageByRating(
+        kind: String,
+        sourceId: String?,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow>
 
     /**
      * Observes recently added active works (`LIMIT :limit`).

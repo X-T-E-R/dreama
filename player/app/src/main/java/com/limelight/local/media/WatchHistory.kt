@@ -80,6 +80,22 @@ interface WatchProgressDao {
     @Query("SELECT * FROM watch_progress WHERE sourceId = :sourceId AND itemId = :itemId")
     fun observe(sourceId: String, itemId: String): Flow<WatchProgress?>
 
+    @Query(
+        "SELECT wp.* FROM watch_progress wp " +
+            "INNER JOIN library_files lf ON lf.sourceId = wp.sourceId AND lf.itemId = wp.itemId " +
+            "WHERE lf.titleKey = :titleKey AND lf.missingSince IS NULL " +
+            "ORDER BY wp.updatedAt DESC",
+    )
+    fun observeForTitle(titleKey: String): Flow<List<WatchProgress>>
+
+    @Query(
+        "SELECT wp.* FROM watch_progress wp " +
+            "INNER JOIN library_files lf ON lf.sourceId = wp.sourceId AND lf.itemId = wp.itemId " +
+            "WHERE lf.titleKey IS NULL AND lf.missingSince IS NULL " +
+            "ORDER BY wp.updatedAt DESC LIMIT :limit",
+    )
+    fun observeForOtherVideos(limit: Int = 500): Flow<List<WatchProgress>>
+
     @Upsert
     suspend fun upsertRow(progress: WatchProgress)
 
@@ -169,15 +185,18 @@ object WatchHistory {
         positionMs: Long,
         durationMs: Long,
         parentId: String? = null,
+        videoHeight: Int = 0,
     ) {
         if (durationMs <= 0) {
             return
         }
         val app = context.applicationContext
         val cleanParentId = parentId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanHeight = videoHeight.takeIf { it > 0 }
         io.launch {
             try {
-                WallDatabase.get(app).progress().upsert(
+                val db = WallDatabase.get(app)
+                db.progress().upsert(
                     WatchProgress(
                         sourceId = sourceId,
                         itemId = itemId,
@@ -187,6 +206,12 @@ object WatchHistory {
                         updatedAt = System.currentTimeMillis(),
                         parentId = cleanParentId,
                     ),
+                )
+                db.libraryFiles().updatePlaybackFacts(
+                    sourceId = sourceId,
+                    itemId = itemId,
+                    durationMs = durationMs,
+                    height = cleanHeight,
                 )
             } catch (e: Exception) {
                 LimeLog.warning("depth3d: saving progress for $sourceId/$itemId failed: $e")

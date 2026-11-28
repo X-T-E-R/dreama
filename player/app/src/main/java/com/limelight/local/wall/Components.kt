@@ -1,9 +1,12 @@
 package com.limelight.local.wall
 
 import com.limelight.LimeLog
+import android.content.ContentUris
 import android.graphics.Bitmap
+import android.provider.MediaStore
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -17,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,23 +62,32 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.limelight.local.library.GeneratedPosterSpec
+import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.MetaArtCache
+import com.limelight.local.library.MetaArtKind
+import com.limelight.local.library.TmdbClient
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.Artworks
+import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.MediaSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginImages
 import com.limelight.local.plugin.PluginMediaSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Current [MediaSource] in scope for artwork loading so plugin items always route
@@ -83,13 +96,15 @@ import kotlinx.coroutines.delay
 val LocalMediaSource = compositionLocalOf<MediaSource?> { null }
 
 /**
- * Hover from the controller ray, held 80 ms after it leaves. The ray shakes
- * a few px at panel distance, and without the hold an edge flickers between
+ * Hover from the controller ray OR keyboard/gamepad/remote focus, held 80 ms after ray exit.
+ * The ray shakes a few px at panel distance, and without the hold an edge flickers between
  * two targets (ux-spec §3.1).
  */
 @Composable
 fun rememberRayHover(source: MutableInteractionSource): State<Boolean> {
-    val raw by source.collectIsHoveredAsState()
+    val hovered by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
+    val raw = hovered || focused
     val held = remember { mutableStateOf(false) }
     LaunchedEffect(raw) {
         if (raw) {
@@ -251,7 +266,7 @@ fun NavBar(
 }
 
 @Composable
-private fun TabChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun TabChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val source = remember { MutableInteractionSource() }
     val hovered by rememberRayHover(source)
     val bg = when {
@@ -260,12 +275,12 @@ private fun TabChip(label: String, selected: Boolean, onClick: () -> Unit) {
         else -> Color.Transparent
     }
     Box(
-        Modifier.height(60.dp).clip(RoundedCornerShape(30.dp)).background(bg)
+        modifier.height(60.dp).clip(RoundedCornerShape(30.dp)).background(bg)
             .ray(source, onClick).padding(horizontal = 26.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = WallType.Label.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
-            color = if (selected || hovered) Wall.Text else Wall.Text2)
+            color = if (selected || hovered) Wall.Text else Wall.Text2, maxLines = 1)
     }
 }
 
@@ -706,6 +721,279 @@ fun WallSwitch(checked: Boolean, modifier: Modifier = Modifier, onToggle: (Boole
                 .clip(CircleShape)
                 .background(if (checked) Wall.Bg else Wall.Text),
         )
+    }
+}
+
+/** Builds a local MediaStore video-frame [Artwork] for fallback thumbnails in 其他视频 & 剧集. */
+fun localVideoFrameArtwork(file: LibraryFileEntity): Artwork? {
+    if (file.sourceId != LocalVideoSource.ID) return null
+    val id = file.itemId.removePrefix("v:").toLongOrNull() ?: return null
+    val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+    return Artwork(
+        url = uri.toString(),
+        isVideoFrame = true,
+        cacheKey = "local:$id:${file.modifiedAt}",
+    )
+}
+
+/**
+ * Deterministic generated poster (`09-infuse-home.md` §3.10.4 & §5.1):
+ * - 8 dark tints selected from `seedKey` hash (`titleKey` or file key) so each item always keeps
+ *   the same calm dark color across sessions.
+ * - Top-right 7%-white monogram (`120sp` portrait / `84sp` landscape).
+ * - Optional bottom-left title (`28sp` SemiBold, max 2 lines) and year (`24sp` Text2).
+ */
+@Composable
+fun GeneratedPoster(
+    title: String,
+    year: Int?,
+    seedKey: String,
+    modifier: Modifier = Modifier,
+    isLandscape: Boolean = false,
+    showText: Boolean = !isLandscape,
+) {
+    val baseColor = remember(seedKey) { Color(GeneratedPosterSpec.tintColorHex(seedKey)) }
+    val monogram = remember(title) { GeneratedPosterSpec.monogram(title) }
+    Box(
+        modifier
+            .background(baseColor)
+            .background(
+                Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    0.55f to Wall.Bg.copy(alpha = 0.18f),
+                    1f to Wall.Bg.copy(alpha = 0.62f),
+                ),
+            ),
+    ) {
+        if (monogram.isNotEmpty()) {
+            Text(
+                text = monogram,
+                style = WallType.Display.copy(
+                    fontSize = if (isLandscape) 84.sp else 120.sp,
+                    lineHeight = if (isLandscape) 88.sp else 124.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = Color.White.copy(alpha = 0.07f),
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = if (isLandscape) 8.dp else 12.dp, end = if (isLandscape) 12.dp else 14.dp),
+            )
+        }
+        if (showText) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 16.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = WallType.Label.copy(
+                        fontSize = 28.sp,
+                        lineHeight = 34.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = Wall.Text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (year != null && year > 0) {
+                    Text(
+                        text = year.toString(),
+                        style = WallType.Caption,
+                        color = Wall.Text2,
+                        maxLines = 1,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Loads a library metadata image (TMDB path or `sidecar://`) off the main thread via [Artworks.loadMetaArt].
+ * Returns cached bitmaps synchronously to avoid flashing during scroll.
+ */
+@Composable
+fun rememberMetaArt(
+    locator: String?,
+    kind: MetaArtKind,
+    tmdbClient: TmdbClient?,
+): State<Bitmap?> {
+    val context = LocalContext.current
+    val cacheKey = remember(locator, kind) { MetaArtCache.cacheKey(locator, kind) }
+    val cachedNow = remember(cacheKey) { cacheKey?.let { Artworks.cachedByKey(it) } }
+    return produceState(cachedNow, locator, kind, cacheKey, tmdbClient) {
+        value = cacheKey?.let { Artworks.cachedByKey(it) }
+        if (locator != null && cacheKey != null && value == null) {
+            val resolvedClient = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
+            value = Artworks.loadMetaArt(context, locator, kind, resolvedClient)
+        }
+    }
+}
+
+/**
+ * Draws [GeneratedPoster] as an immediate placeholder and cross-fades real artwork (`MetaArtKind`
+ * or optional [fallbackArtwork]) over it with a 240 ms linear fade (`09-infuse-home.md` §3.10.4).
+ */
+@Composable
+fun MetaArtBox(
+    locator: String?,
+    kind: MetaArtKind,
+    title: String,
+    year: Int?,
+    seedKey: String,
+    tmdbClient: TmdbClient?,
+    modifier: Modifier = Modifier,
+    isLandscape: Boolean = false,
+    showGeneratedText: Boolean = !isLandscape,
+    fallbackArtwork: Artwork? = null,
+    content: @Composable BoxScope.() -> Unit = {},
+) {
+    val metaBmp by rememberMetaArt(locator, kind, tmdbClient)
+    val fallbackBmp by rememberArt(
+        art = if (metaBmp == null && locator == null) fallbackArtwork else null,
+        size = if (kind == MetaArtKind.BACKDROP) Artworks.Size.BACKDROP else Artworks.Size.CARD,
+    )
+    val effectiveBmp = metaBmp ?: fallbackBmp
+    Box(modifier) {
+        GeneratedPoster(
+            title = title,
+            year = year,
+            seedKey = seedKey,
+            modifier = Modifier.fillMaxSize(),
+            isLandscape = isLandscape,
+            showText = showGeneratedText,
+        )
+        AnimatedVisibility(
+            visible = effectiveBmp != null,
+            enter = fadeIn(tween(240, easing = LinearEasing)),
+            exit = fadeOut(tween(0)),
+        ) {
+            effectiveBmp?.let {
+                Image(
+                    bitmap = it.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            }
+        }
+        content()
+    }
+}
+
+/**
+ * 2:3 merged-library poster card (`library.html`: 172×258dp in 6-column grid).
+ * Shows [GeneratedPoster] with title & year until real poster art loads; once real poster art
+ * fades in (240ms), no duplicate title text is drawn on top or underneath.
+ */
+@Composable
+fun LibraryPosterCard(
+    title: String,
+    year: Int?,
+    titleKey: String,
+    posterUrl: String?,
+    tmdbClient: TmdbClient?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    width: Dp = 172.dp,
+    height: Dp = 258.dp,
+) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(source)
+    val scale = hoverScale(hovered, 1.06f, 140)
+    MetaArtBox(
+        locator = posterUrl,
+        kind = MetaArtKind.POSTER,
+        title = title,
+        year = year,
+        seedKey = titleKey,
+        tmdbClient = tmdbClient,
+        isLandscape = false,
+        showGeneratedText = true,
+        modifier = modifier
+            .width(width)
+            .height(height)
+            .lift(scale, PosterShape)
+            .semantics { contentDescription = title }
+            .ray(source, onClick),
+    )
+}
+
+/**
+ * 112dp circular cast/crew avatar matching `movie.html` & `series.html` (`演员与主创`).
+ * Shows deterministic dark tint + 44sp 55%-white initial when no portrait is available.
+ */
+@Composable
+fun PersonAvatar(
+    name: String,
+    roleText: String?,
+    profileUrl: String?,
+    seedKey: String,
+    tmdbClient: TmdbClient?,
+    modifier: Modifier = Modifier,
+) {
+    val baseColor = remember(seedKey) { Color(GeneratedPosterSpec.tintColorHex(seedKey)) }
+    val initial = remember(name) { GeneratedPosterSpec.monogram(name) }
+    val bmp by rememberMetaArt(profileUrl, MetaArtKind.PROFILE, tmdbClient)
+    Column(
+        modifier = modifier.width(136.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(112.dp)
+                .clip(CircleShape)
+                .background(baseColor),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (initial.isNotEmpty()) {
+                Text(
+                    text = initial,
+                    style = WallType.Title.copy(fontSize = 44.sp, lineHeight = 48.sp),
+                    color = Color.White.copy(alpha = 0.55f),
+                    maxLines = 1,
+                )
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = bmp != null,
+                enter = fadeIn(tween(240, easing = LinearEasing)),
+                exit = fadeOut(tween(0)),
+            ) {
+                bmp?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+            }
+        }
+        Text(
+            text = name,
+            style = WallType.Caption.copy(fontWeight = FontWeight.SemiBold),
+            color = Wall.Text,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 12.dp).fillMaxWidth(),
+        )
+        if (!roleText.isNullOrBlank()) {
+            Text(
+                text = roleText,
+                style = WallType.Caption,
+                color = Wall.Text2,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp).fillMaxWidth(),
+            )
+        }
     }
 }
 

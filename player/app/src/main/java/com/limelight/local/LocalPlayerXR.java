@@ -3019,6 +3019,7 @@ public class LocalPlayerXR extends Activity
         if (p == null || !ready || source == null || item == null) {
             return;
         }
+        int videoHeight = p.getVideoFormat() != null ? Math.max(0, p.getVideoFormat().height) : 0;
         WatchHistory.save(
                 this,
                 source,
@@ -3026,7 +3027,8 @@ public class LocalPlayerXR extends Activity
                 in.getStringExtra(EXTRA_TITLE),
                 position(),
                 duration(),
-                in.getStringExtra(EXTRA_PARENT_ID));
+                in.getStringExtra(EXTRA_PARENT_ID),
+                videoHeight);
     }
 
     // ---- lifecycle ----

@@ -1,0 +1,641 @@
+package com.limelight.local.library
+
+import com.limelight.local.media.WatchProgress
+import org.json.JSONArray
+import java.util.Locale
+import kotlin.math.abs
+
+/**
+ * Pure-Kotlin presentation & selection rules for the merged P4 Library and Movie/Series Detail
+ * screens (`docs/specs/09-infuse-home.md` P4, `design-opus/ux-spec.md` §3.2–§3.4, §5.1).
+ *
+ * Kept completely free of Compose/Android UI dependencies so every priority rule, boundary case,
+ * and deduplication contract is verified directly on JVM.
+ */
+
+enum class LibraryTab(val prefValue: String) {
+    MOVIES("movies"),
+    SERIES("series"),
+    OTHER("other"),
+    SOURCES("sources");
+
+    companion object {
+        fun fromPref(raw: String?): LibraryTab =
+            entries.firstOrNull { it.prefValue == raw } ?: MOVIES
+    }
+}
+
+enum class LibrarySortOrder(val prefValue: String) {
+    RECENT_ADDED("recent"),
+    NAME("name"),
+    YEAR("year"),
+    RATING("rating");
+
+    companion object {
+        fun fromPref(raw: String?): LibrarySortOrder =
+            entries.firstOrNull { it.prefValue == raw } ?: RECENT_ADDED
+
+        fun supportedFor(tab: LibraryTab): List<LibrarySortOrder> = when (tab) {
+            LibraryTab.OTHER -> listOf(RECENT_ADDED, NAME, YEAR)
+            LibraryTab.MOVIES, LibraryTab.SERIES, LibraryTab.SOURCES -> entries
+        }
+    }
+}
+
+/**
+ * Deterministic generated-poster palette (`09-infuse-home.md` §5.1, `ux-spec.md` §3.10.4):
+ * 8 dark tints picked from `titleKey` (or file key for other videos) hash so the same item always
+ * keeps the same calm dark color across sessions and never flashes between colors.
+ */
+object GeneratedPosterSpec {
+    val TINT_HEXES: List<Long> = listOf(
+        0xFF2A3038L,
+        0xFF33292FL,
+        0xFF2A332EL,
+        0xFF363028L,
+        0xFF2B2F3BL,
+        0xFF352A2AL,
+        0xFF2E3328L,
+        0xFF28323AL,
+    )
+
+    fun tintColorHex(seedKey: String): Long =
+        TINT_HEXES[Math.floorMod(seedKey.hashCode(), TINT_HEXES.size)]
+
+    /** Extracts the single background watermark glyph (first letter/digit/CJK code point). */
+    fun monogram(title: String): String {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return ""
+        var i = 0
+        while (i < trimmed.length) {
+            val cp = trimmed.codePointAt(i)
+            if (Character.isLetterOrDigit(cp)) {
+                val s = String(Character.toChars(cp))
+                return if (cp in 'a'.code..'z'.code) s.uppercase(Locale.ROOT) else s
+            }
+            i += Character.charCount(cp)
+        }
+        val firstCp = trimmed.codePointAt(0)
+        return String(Character.toChars(firstCp))
+    }
+}
+
+/**
+ * Lossless serialization of `(sourceId, itemId)` for `title_prefs.preferredFile`.
+ * Uses length-prefixed `"<len>:<sourceId>:<itemId>"` so WebDAV paths starting with `/` and
+ * plugin IDs containing `:` never collide; also reads legacy `"<sourceId>/<itemId>"`.
+ */
+object FileKeyCodec {
+    fun encode(sourceId: String, itemId: String): String =
+        "${sourceId.length}:$sourceId:$itemId"
+
+    fun decode(raw: String?): Pair<String, String>? {
+        if (raw.isNullOrEmpty()) return null
+        val firstColon = raw.indexOf(':')
+        if (firstColon > 0) {
+            val len = raw.substring(0, firstColon).toIntOrNull()
+            if (len != null && len > 0) {
+                val sepIdx = firstColon + 1 + len
+                if (sepIdx < raw.length && raw[sepIdx] == ':') {
+                    val src = raw.substring(firstColon + 1, sepIdx)
+                    val item = raw.substring(sepIdx + 1)
+                    if (src.isNotEmpty() && item.isNotEmpty()) {
+                        return src to item
+                    }
+                }
+            }
+        }
+        val slash = raw.indexOf('/')
+        if (slash > 0 && slash < raw.length - 1) {
+            return raw.substring(0, slash) to raw.substring(slash + 1)
+        }
+        return null
+    }
+}
+
+/** Shared watched / resumable rules matching `WatchProgress` (30s start, max(60s, 5%) tail). */
+object LibraryWatchState {
+    const val SWITCH_DURATION_TOLERANCE = 0.02
+
+    fun isResumable(progress: WatchProgress?): Boolean = progress != null && progress.resumable
+
+    fun isWatched(progress: WatchProgress?): Boolean {
+        if (progress == null || progress.durationMs <= 0L || progress.positionMs <= 0L) return false
+        if (progress.resumable) return false
+        val remaining = (progress.durationMs - progress.positionMs).coerceAtLeast(0L)
+        if (progress.durationMs < WatchProgress.MIN_LEFT_MS) {
+            return progress.positionMs * 100L >= progress.durationMs * 90L
+        }
+        val tailThreshold = maxOf(WatchProgress.MIN_LEFT_MS, progress.durationMs / 20L)
+        return remaining <= tailThreshold
+    }
+
+    fun progressFraction(progress: WatchProgress?): Float {
+        if (progress == null || progress.durationMs <= 0L) return 0f
+        return (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun fallbackDurationMsForMarkWatched(file: LibraryFileEntity, titleRuntimeMin: Int? = null): Long =
+        file.durationMs?.takeIf { it > 0L }
+            ?: titleRuntimeMin?.takeIf { it > 0 }?.let { it * 60_000L }
+            ?: DEFAULT_MARK_WATCHED_DURATION_MS
+
+    private const val DEFAULT_MARK_WATCHED_DURATION_MS = 3_600_000L
+}
+
+/**
+ * Movie multi-version ordering, default version selection, offline fallback selection, and the
+ * `< 2%` duration carry-over rule when switching versions (`09-infuse-home.md` §3.3).
+ */
+object LibraryVersionSelector {
+
+    fun sortVersions(
+        files: List<LibraryFileEntity>,
+        sourceOrder: List<String>,
+    ): List<LibraryFileEntity> {
+        val rankBySource = sourceOrder.withIndex().associate { it.value to it.index }
+        return files.sortedWith(
+            compareBy<LibraryFileEntity>(
+                { rankBySource[it.sourceId] ?: Int.MAX_VALUE },
+                { it.part ?: Int.MAX_VALUE },
+                { -(it.height ?: 0) },
+                { -it.sizeBytes },
+                { it.fileName.lowercase(Locale.ROOT) },
+                { it.itemId },
+            ),
+        )
+    }
+
+    /**
+     * Picks the default movie version in strict spec priority:
+     * 1. User's last explicitly chosen version (`prefs.preferredFile`) if still active.
+     * 2. Most recently watched file (`WatchProgress.updatedAt DESC`).
+     * 3. Source order (`sourceOrder`).
+     * 4. Highest resolution (`height DESC`, then `sizeBytes DESC`, `part ASC`).
+     */
+    fun pickDefaultVersion(
+        files: List<LibraryFileEntity>,
+        prefs: TitlePrefsEntity?,
+        progressByFile: Map<Pair<String, String>, WatchProgress>,
+        sourceOrder: List<String>,
+    ): LibraryFileEntity? {
+        if (files.isEmpty()) return null
+        val preferredPair = FileKeyCodec.decode(prefs?.preferredFile)
+        if (preferredPair != null) {
+            files.firstOrNull { it.sourceId == preferredPair.first && it.itemId == preferredPair.second }
+                ?.let { return it }
+        }
+        val mostRecentPlayed = files
+            .mapNotNull { f -> progressByFile[f.sourceId to f.itemId]?.let { f to it } }
+            .maxWithOrNull(
+                compareBy<Pair<LibraryFileEntity, WatchProgress>>(
+                    { it.second.updatedAt },
+                    { it.first.height ?: 0 },
+                    { it.first.sizeBytes },
+                ),
+            )
+            ?.first
+        if (mostRecentPlayed != null) return mostRecentPlayed
+        return sortVersions(files, sourceOrder).first()
+    }
+
+    /**
+     * Finds the best reachable alternate version when [current] fails to play (§3.3 "这个版本不能播").
+     */
+    fun pickFallbackVersion(
+        current: LibraryFileEntity,
+        files: List<LibraryFileEntity>,
+        sourceOrder: List<String>,
+        unavailableSourceIds: Set<String>,
+    ): LibraryFileEntity? = sortVersions(files, sourceOrder)
+        .firstOrNull { f ->
+            (f.sourceId != current.sourceId || f.itemId != current.itemId) &&
+                f.sourceId !in unavailableSourceIds
+        }
+
+    /**
+     * True iff both versions have known positive durations and their relative duration difference
+     * is strictly less than 2% (`abs(d1 - d2) / max(d1, d2) < 0.02`).
+     */
+    fun areDurationsWithinTwoPercent(
+        fromFile: LibraryFileEntity,
+        fromProgress: WatchProgress?,
+        toFile: LibraryFileEntity,
+        toProgress: WatchProgress?,
+    ): Boolean {
+        val d1 = effectiveDurationMs(fromFile, fromProgress) ?: return false
+        val d2 = effectiveDurationMs(toFile, toProgress) ?: return false
+        val maxDur = maxOf(d1, d2)
+        if (maxDur <= 0L) return false
+        return abs(d1 - d2).toDouble() / maxDur.toDouble() < LibraryWatchState.SWITCH_DURATION_TOLERANCE
+    }
+
+    /**
+     * Computes the playback start position when switching from [fromFile] to [toFile]:
+     * - If [fromProgress] is resumable AND durations differ by strictly `< 2%`, carries over
+     *   `fromProgress.positionMs` (clamped inside `[0, toDuration - 1s]`).
+     * - Otherwise uses [toProgress]'s own resumable position, or `0L` to start from the beginning.
+     */
+    fun computeSwitchResumePositionMs(
+        fromFile: LibraryFileEntity,
+        fromProgress: WatchProgress?,
+        toFile: LibraryFileEntity,
+        toProgress: WatchProgress?,
+    ): Long {
+        if (fromProgress != null && fromProgress.resumable &&
+            areDurationsWithinTwoPercent(fromFile, fromProgress, toFile, toProgress)
+        ) {
+            val targetDur = effectiveDurationMs(toFile, toProgress)
+            if (targetDur != null && targetDur > 0L) {
+                return fromProgress.positionMs.coerceIn(0L, (targetDur - 1_000L).coerceAtLeast(0L))
+            }
+            return fromProgress.positionMs.coerceAtLeast(0L)
+        }
+        return if (toProgress != null && toProgress.resumable) toProgress.positionMs else 0L
+    }
+
+    private fun effectiveDurationMs(file: LibraryFileEntity, progress: WatchProgress?): Long? =
+        file.durationMs?.takeIf { it > 0L } ?: progress?.durationMs?.takeIf { it > 0L }
+}
+
+/** One source participating in a merged series (`series.html#source`). */
+data class SeriesSourceSummary(
+    val sourceId: String,
+    val seasonNumbers: List<Int>,
+    val uniqueEpisodeCount: Int,
+    val maxHeight: Int?,
+    val isReachable: Boolean,
+)
+
+/** One owned episode inside a merged series season. */
+data class ResolvedEpisode(
+    val seasonNumber: Int,
+    val episodeNumber: Int,
+    val episodeEnd: Int?,
+    val file: LibraryFileEntity,
+    val meta: TitleEpisodeEntity?,
+    val progress: WatchProgress?,
+    val isWatched: Boolean,
+    val isResumable: Boolean,
+    val alternateFiles: List<LibraryFileEntity>,
+) {
+    val stableKey: String get() = "s${seasonNumber}e$episodeNumber:${file.sourceId}:${file.itemId}"
+}
+
+/** One season that has at least one owned episode. */
+data class ResolvedSeason(
+    val seasonNumber: Int,
+    val name: String?,
+    val episodes: List<ResolvedEpisode>,
+    val tmdbEpisodeCount: Int?,
+) {
+    val ownedCount: Int get() = episodes.size
+}
+
+enum class SeriesTargetAction { RESUME, PLAY_NEXT, PLAY_FIRST }
+
+data class ResolvedSeriesTarget(
+    val action: SeriesTargetAction,
+    val seasonNumber: Int,
+    val episode: ResolvedEpisode,
+    val resumePositionMs: Long,
+)
+
+data class ResolvedSeriesState(
+    val availableSources: List<SeriesSourceSummary>,
+    val effectivePreferredSourceId: String?,
+    val seasons: List<ResolvedSeason>,
+    val initialSeasonNumber: Int?,
+    val primaryTarget: ResolvedSeriesTarget?,
+) {
+    val hasMultipleSources: Boolean get() = availableSources.size > 1
+
+    fun season(seasonNumber: Int): ResolvedSeason? =
+        seasons.firstOrNull { it.seasonNumber == seasonNumber }
+
+    /**
+     * One-shot horizontal auto-scroll index for [seasonNumber]: positions the next/resumable
+     * episode at index 1 so 1 watched episode peeks in from the left (`series.html`).
+     */
+    fun initialScrollIndexFor(seasonNumber: Int): Int {
+        val s = season(seasonNumber) ?: return 0
+        if (s.episodes.isEmpty()) return 0
+        val targetIdx = if (primaryTarget != null && primaryTarget.seasonNumber == seasonNumber) {
+            s.episodes.indexOfFirst { it.episodeNumber == primaryTarget.episode.episodeNumber }
+        } else {
+            val resumableIdx = s.episodes.indexOfFirst { it.isResumable }
+            if (resumableIdx >= 0) {
+                resumableIdx
+            } else {
+                val lastWatchedIdx = s.episodes.indexOfLast { it.isWatched }
+                when {
+                    lastWatchedIdx in 0 until s.episodes.lastIndex -> lastWatchedIdx + 1
+                    else -> 0
+                }
+            }
+        }
+        return if (targetIdx > 0) targetIdx - 1 else 0
+    }
+}
+
+/**
+ * Resolves a multi-source series from Room rows ONLY (`09-infuse-home.md` §3.4 & `series.html`):
+ * - Regular seasons ascending (`1, 2, ...`), Specials (`season == 0`) last.
+ * - Only owned episodes appear; missing episodes are filled from other sources automatically.
+ * - Preferred source wins when it owns the episode; within one source, highest resolution wins.
+ * - Primary CTA resumes the latest in-progress episode, or advances to the next owned regular
+ *   episode after the latest watched regular episode (never rolling automatically into Specials).
+ */
+object LibrarySeriesResolver {
+
+    fun resolve(
+        files: List<LibraryFileEntity>,
+        seasonsMeta: List<TitleSeasonEntity>,
+        episodesMeta: List<TitleEpisodeEntity>,
+        prefs: TitlePrefsEntity?,
+        progressByFile: Map<Pair<String, String>, WatchProgress>,
+        sourceOrder: List<String>,
+        unavailableSourceIds: Set<String> = emptySet(),
+    ): ResolvedSeriesState {
+        if (files.isEmpty()) {
+            return ResolvedSeriesState(
+                availableSources = emptyList(),
+                effectivePreferredSourceId = null,
+                seasons = emptyList(),
+                initialSeasonNumber = null,
+                primaryTarget = null,
+            )
+        }
+
+        val rankBySource = sourceOrder.withIndex().associate { it.value to it.index }
+        val seasonComparator = Comparator<Int> { a, b ->
+            when {
+                a == b -> 0
+                a == 0 -> 1
+                b == 0 -> -1
+                else -> a.compareTo(b)
+            }
+        }
+
+        val bySource = files.groupBy { it.sourceId }
+        val sortedSourceIds = bySource.keys.sortedWith(
+            compareBy<String>({ rankBySource[it] ?: Int.MAX_VALUE }, { it }),
+        )
+        val availableSources = sortedSourceIds.map { sid ->
+            val srcFiles = bySource[sid].orEmpty()
+            val seasonNums = srcFiles.map { it.season ?: 1 }.distinct().sortedWith(seasonComparator)
+            val uniqueSlots = srcFiles.map { (it.season ?: 1) to (it.episode ?: 0) }.distinct().size
+            val maxHeight = srcFiles.mapNotNull { it.height?.takeIf { h -> h > 0 } }.maxOrNull()
+            SeriesSourceSummary(
+                sourceId = sid,
+                seasonNumbers = seasonNums,
+                uniqueEpisodeCount = uniqueSlots,
+                maxHeight = maxHeight,
+                isReachable = sid !in unavailableSourceIds,
+            )
+        }
+
+        val effectivePreferredSourceId = prefs?.preferredSourceId
+            ?.takeIf { prefId -> availableSources.any { it.sourceId == prefId } }
+            ?: availableSources.firstOrNull { it.isReachable }?.sourceId
+            ?: availableSources.firstOrNull()?.sourceId
+
+        val seasonMetaByNum = seasonsMeta.associateBy { it.season }
+        val epMetaByKey = episodesMeta.associateBy { it.season to it.episode }
+
+        val groupedBySeason = files.groupBy { it.season ?: 1 }
+        val sortedSeasonNumbers = groupedBySeason.keys.sortedWith(seasonComparator)
+
+        val resolvedSeasons = sortedSeasonNumbers.map { seasonNum ->
+            val seasonFiles = groupedBySeason[seasonNum].orEmpty()
+            val byEp = seasonFiles.groupBy { it.episode ?: 0 }
+            val sortedEpNums = byEp.keys.sorted()
+            val episodes = sortedEpNums.map { epNum ->
+                val candidates = byEp[epNum].orEmpty()
+                val chosen = chooseEpisodeFile(candidates, effectivePreferredSourceId, rankBySource)
+                val alternates = candidates.filter { it !== chosen }
+                val ownProgress = progressByFile[chosen.sourceId to chosen.itemId]
+                val effectiveProgress = ownProgress ?: candidates
+                    .mapNotNull { f -> progressByFile[f.sourceId to f.itemId]?.let { f to it } }
+                    .maxByOrNull { it.second.updatedAt }
+                    ?.let { (altFile, altProg) ->
+                        // Carry resumable position across copies only if durations match within 2%;
+                        // watched completion carries across copies of the same episode cleanly.
+                        if (LibraryWatchState.isWatched(altProg)) {
+                            altProg
+                        } else if (altProg.resumable &&
+                            LibraryVersionSelector.areDurationsWithinTwoPercent(altFile, altProg, chosen, null)
+                        ) {
+                            altProg
+                        } else {
+                            null
+                        }
+                    }
+                ResolvedEpisode(
+                    seasonNumber = seasonNum,
+                    episodeNumber = epNum,
+                    episodeEnd = chosen.episodeEnd,
+                    file = chosen,
+                    meta = epMetaByKey[seasonNum to epNum],
+                    progress = effectiveProgress,
+                    isWatched = LibraryWatchState.isWatched(effectiveProgress),
+                    isResumable = LibraryWatchState.isResumable(effectiveProgress),
+                    alternateFiles = alternates,
+                )
+            }
+            val meta = seasonMetaByNum[seasonNum]
+            val tmdbTotal = meta?.episodeCount?.takeIf { it > 0 && it >= episodes.size }
+            ResolvedSeason(
+                seasonNumber = seasonNum,
+                name = meta?.name?.takeIf { it.isNotBlank() },
+                episodes = episodes,
+                tmdbEpisodeCount = tmdbTotal,
+            )
+        }
+
+        val regularSeasons = resolvedSeasons.filter { it.seasonNumber > 0 }
+        val targetPool = regularSeasons.ifEmpty { resolvedSeasons }
+        val primaryTarget = pickPrimaryTarget(targetPool)
+        val initialSeason = primaryTarget?.seasonNumber
+            ?: targetPool.firstOrNull()?.seasonNumber
+
+        return ResolvedSeriesState(
+            availableSources = availableSources,
+            effectivePreferredSourceId = effectivePreferredSourceId,
+            seasons = resolvedSeasons,
+            initialSeasonNumber = initialSeason,
+            primaryTarget = primaryTarget,
+        )
+    }
+
+    private fun chooseEpisodeFile(
+        candidates: List<LibraryFileEntity>,
+        preferredSourceId: String?,
+        rankBySource: Map<String, Int>,
+    ): LibraryFileEntity {
+        return candidates.sortedWith(
+            compareBy<LibraryFileEntity>(
+                { if (it.sourceId == preferredSourceId) 0 else 1 },
+                { rankBySource[it.sourceId] ?: Int.MAX_VALUE },
+                { -(it.height ?: 0) },
+                { -it.sizeBytes },
+                { it.fileName.lowercase(Locale.ROOT) },
+                { it.itemId },
+            ),
+        ).first()
+    }
+
+    private fun pickPrimaryTarget(seasons: List<ResolvedSeason>): ResolvedSeriesTarget? {
+        val flat = seasons.flatMap { s -> s.episodes.map { s.seasonNumber to it } }
+        if (flat.isEmpty()) return null
+
+        // Most recently interacted episode across regular seasons (resume or advance to next)
+        val latestWithProgress = flat
+            .filter { (_, ep) -> ep.progress != null }
+            .maxByOrNull { (_, ep) -> ep.progress!!.updatedAt }
+
+        if (latestWithProgress != null) {
+            val (sNum, ep) = latestWithProgress
+            val prog = ep.progress!!
+            if (ep.isResumable) {
+                return ResolvedSeriesTarget(
+                    action = SeriesTargetAction.RESUME,
+                    seasonNumber = sNum,
+                    episode = ep,
+                    resumePositionMs = prog.positionMs,
+                )
+            }
+            if (ep.isWatched) {
+                val idx = flat.indexOfFirst { (sn, e) ->
+                    sn == sNum && e.episodeNumber == ep.episodeNumber
+                }
+                if (idx >= 0 && idx < flat.lastIndex) {
+                    val (nextSeason, nextEp) = flat[idx + 1]
+                    return ResolvedSeriesTarget(
+                        action = if (nextEp.isResumable) SeriesTargetAction.RESUME else SeriesTargetAction.PLAY_NEXT,
+                        seasonNumber = nextSeason,
+                        episode = nextEp,
+                        resumePositionMs = if (nextEp.isResumable) nextEp.progress!!.positionMs else 0L,
+                    )
+                }
+            }
+        }
+
+        // Fall back to first resumable episode if any, else first episode of first season
+        flat.firstOrNull { (_, ep) -> ep.isResumable }?.let { (sNum, ep) ->
+            return ResolvedSeriesTarget(
+                action = SeriesTargetAction.RESUME,
+                seasonNumber = sNum,
+                episode = ep,
+                resumePositionMs = ep.progress!!.positionMs,
+            )
+        }
+        val (firstSeason, firstEp) = flat.first()
+        return ResolvedSeriesTarget(
+            action = SeriesTargetAction.PLAY_FIRST,
+            seasonNumber = firstSeason,
+            episode = firstEp,
+            resumePositionMs = 0L,
+        )
+    }
+}
+
+/** Confidence badge threshold (`09-infuse-home.md` §3.10.2: `0.60 <= confidence < 0.85` & unlocked & not USER). */
+object LibraryConfidence {
+    const val MIN_MATCH_CONFIDENCE = 0.60f
+    const val HIGH_CONFIDENCE = 0.85f
+
+    fun isLowConfidence(file: LibraryFileEntity): Boolean =
+        !file.locked &&
+            file.matchSource != MatchSource.USER.name &&
+            file.matchState == MatchState.MATCHED.name &&
+            file.confidence >= MIN_MATCH_CONFIDENCE &&
+            file.confidence < HIGH_CONFIDENCE
+
+    fun anyLowConfidence(files: List<LibraryFileEntity>): Boolean =
+        files.any(::isLowConfidence)
+}
+
+/** Rating visibility rule (`09-infuse-home.md`: hide rating when `< 20` votes). */
+object LibraryRating {
+    const val MIN_VOTE_COUNT = 20
+
+    fun displayRating(title: TitleEntity): Float? =
+        displayRating(title.rating, title.voteCount, title.provider)
+
+    fun displayRating(rating: Float?, voteCount: Int?, provider: String? = null): Float? {
+        val r = rating?.takeIf { it > 0f } ?: return null
+        if (voteCount != null && voteCount < MIN_VOTE_COUNT) return null
+        if (provider == "tmdb" && voteCount == null) return null
+        return r
+    }
+}
+
+/** Deduplication helpers guaranteeing unique LazyGrid/LazyRow keys. */
+object LibraryGridDeduplicator {
+    fun deduplicateTitles(rows: List<LibraryTitleCardRow>): List<LibraryTitleCardRow> =
+        rows.distinctBy { it.titleKey }
+
+    fun deduplicateOtherVideos(rows: List<LibraryFileEntity>): List<LibraryFileEntity> =
+        rows.distinctBy { "${it.sourceId}\u0000${it.itemId}" }
+}
+
+/** Formatting helpers shared across LibraryScreen and LibraryDetailScreen. */
+object LibraryFormatting {
+
+    fun parseGenres(genresJson: String?): List<String> {
+        if (genresJson.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(genresJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val g = arr.optString(i).trim()
+                    if (g.isNotEmpty()) add(g)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun resolutionLabel(height: Int?): String? = when {
+        height == null || height <= 0 -> null
+        height >= 2000 -> "4K"
+        height >= 1400 -> "1440p"
+        height >= 1000 -> "1080p"
+        height >= 700 -> "720p"
+        height >= 450 -> "480p"
+        else -> "${height}p"
+    }
+
+    fun fileSizeLabel(sizeBytes: Long): String? {
+        if (sizeBytes <= 0L) return null
+        val gb = sizeBytes / 1_000_000_000.0
+        if (gb >= 1.0) {
+            return String.format(Locale.ROOT, "%.1f GB", gb)
+        }
+        val mb = sizeBytes / 1_000_000.0
+        if (mb >= 1.0) {
+            return String.format(Locale.ROOT, "%.0f MB", mb)
+        }
+        val kb = sizeBytes / 1_000.0
+        return String.format(Locale.ROOT, "%.0f KB", kb.coerceAtLeast(1.0))
+    }
+
+    fun formatTimestampHms(positionMs: Long): String {
+        val totalSec = (positionMs / 1000L).coerceAtLeast(0L)
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.ROOT, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.ROOT, "%d:%02d", mins, secs)
+        }
+    }
+
+    /** Formats a human-readable season range like `"第 1–3 季"` / `"第 1 季"`. */
+    fun seasonRangeCompact(seasonNumbers: List<Int>): Pair<Int, Int>? {
+        val regular = seasonNumbers.filter { it > 0 }.sorted()
+        if (regular.isEmpty()) return null
+        return regular.first() to regular.last()
+    }
+}

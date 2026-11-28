@@ -114,6 +114,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val METADATA_SUBPAGE_TMDB = "tmdb"
+internal const val SETTINGS_CATEGORY_METADATA = "metadata"
 
 private enum class SettingsCategory(
     val titleRes: Int,
@@ -145,6 +146,15 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
     var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingCategory = nav.pendingSettingsCategory
+    LaunchedEffect(pendingCategory) {
+        if (pendingCategory != null) {
+            if (nav.consumePendingSettingsCategory() == SETTINGS_CATEGORY_METADATA) {
+                selectedCategory = SettingsCategory.METADATA
+                metadataSubpage = null
+            }
+        }
+    }
     var snapshot by remember { mutableStateOf(StreamSettingsMapper.read(store, isGen1)) }
     var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, isGen1)) }
     val sourcesList by model.sources.collectAsState()
@@ -424,30 +434,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                         item("tmdb-attribution") {
-                            Row(
+                            TmdbAttributionFooter(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 24.dp, start = 8.dp, end = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            ) {
-                                TmdbOfficialLogoMark(logoHeightDp = 14)
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.settings_tmdb_attribution_footer),
-                                        style = WallType.Caption,
-                                        color = Wall.Text2,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.settings_about_tmdb_sheet_notice_en),
-                                        style = WallType.Caption.copy(fontSize = 16.sp),
-                                        color = Wall.Text3,
-                                    )
-                                }
-                            }
+                            )
                         }
                     } else {
                         item("meta-sidecar") {
@@ -2268,7 +2259,37 @@ private fun TmdbAttributionSheet(onDismiss: () -> Unit) {
             Text(
                 stringResource(R.string.settings_about_tmdb_sheet_notice_en),
                 style = WallType.Caption,
-                color = Wall.Text3,
+                color = Wall.Text2,
+            )
+        }
+    }
+}
+
+/**
+ * Footer attribution row shown on Settings › 资料来源 › TMDB. Uses >= 24sp caption text
+ * (ux-spec §1.3 "Nothing under 24") and >= 18dp official TMDB mark (smaller than Dreama's 44sp title).
+ */
+@Composable
+internal fun TmdbAttributionFooter(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        TmdbOfficialLogoMark(logoHeightDp = 18)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_tmdb_attribution_footer),
+                style = WallType.Caption,
+                color = Wall.Text2,
+            )
+            Text(
+                text = stringResource(R.string.settings_about_tmdb_sheet_notice_en),
+                style = WallType.Caption,
+                color = Wall.Text2,
             )
         }
     }

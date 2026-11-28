@@ -25,15 +25,21 @@ import com.limelight.R
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.SourceKind
+import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.stream.RetryAction
 import com.limelight.local.stream.StreamFlowState
 import com.limelight.local.stream.StreamingComputer
 import com.limelight.nvstream.http.NvApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 /** What the wall needs from the Activity: everything that leaves Compose. */
 interface WallActions {
@@ -63,6 +69,7 @@ sealed interface Page {
         val focusEpisodeId: String? = null,
         val resolveEpisodeParent: Boolean = false,
     ) : Page
+    data class LibraryTitle(val titleKey: String) : Page
     data object Search : Page
     data class PcApps(val computer: StreamingComputer) : Page
     data object Settings : Page
@@ -98,6 +105,8 @@ class WallNav(
     var refreshSignal by mutableIntStateOf(0)
         private set
     var pendingLibrarySourceId by mutableStateOf<String?>(null)
+        private set
+    var pendingSettingsCategory by mutableStateOf<String?>(null)
         private set
     private var authReturnSeq = 0
     var lastAuthenticatedSource by mutableStateOf<Pair<String, Int>?>(null)
@@ -156,6 +165,88 @@ class WallNav(
         val v = pendingLibrarySourceId
         pendingLibrarySourceId = null
         return v
+    }
+
+    fun openSettingsMetadata() {
+        pendingSettingsCategory = SETTINGS_CATEGORY_METADATA
+        open(Page.Settings)
+    }
+
+    fun consumePendingSettingsCategory(): String? {
+        val v = pendingSettingsCategory
+        pendingSettingsCategory = null
+        return v
+    }
+
+    fun openLibraryTitle(titleKey: String) = open(Page.LibraryTitle(titleKey))
+
+    /**
+     * Plays a file from the merged library (Movies, Series, Other Videos).
+     * When [onError] is supplied (e.g. inside `LibraryDetailScreen`), connection/source errors
+     * are delivered inline instead of popping a toast or leaving the detail page (§3.3).
+     */
+    fun playLibraryFile(
+        sourceId: String,
+        itemId: String,
+        fallbackTitle: String?,
+        startMs: Long,
+        parentId: String? = null,
+        forceProbe: Boolean = false,
+        onError: ((Throwable) -> Unit)? = null,
+        onComplete: (() -> Unit)? = null,
+    ) {
+        val src = model.source(sourceId)
+        if (src == null) {
+            val err = SourceUnavailableException("Source $sourceId unavailable")
+            if (onError != null) onError(err) else actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+            onComplete?.invoke()
+            return
+        }
+        if (PluginHostGuards.isPluginSource(src.source.kind)) {
+            val instanceId = (src as? PluginMediaSource)?.instanceId
+                ?: src.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
+            actions.launchPluginPlayer(
+                instanceId = instanceId,
+                sourceId = src.source.id,
+                itemId = itemId,
+                title = fallbackTitle,
+                startMs = startMs,
+                durationMs = null,
+                parentId = parentId,
+            )
+            onComplete?.invoke()
+            return
+        }
+        scope.launch {
+            try {
+                if (src.source.kind == SourceKind.WEBDAV && (forceProbe || model.isSourceUnavailable(sourceId))) {
+                    withContext(Dispatchers.IO) {
+                        withTimeout(5_000L) {
+                            src.browse(MediaSource.ROOT, 0)
+                        }
+                    }
+                    model.refresh(sourceId)
+                }
+                val info = withContext(Dispatchers.IO) {
+                    val base = src.playback(itemId)
+                    base.copy(
+                        title = fallbackTitle?.takeIf { it.isNotBlank() } ?: base.title,
+                        startPositionMs = startMs,
+                    )
+                }
+                actions.launchPlayer(info, src.source.id, itemId, parentId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (onError != null) {
+                    onError(e)
+                } else {
+                    actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+                }
+            } finally {
+                onComplete?.invoke()
+            }
+        }
     }
 
     fun open(p: Page) {
@@ -386,6 +477,7 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     }
                     is Page.Grid -> GridScreen(model, nav, page)
                     is Page.Detail -> DetailScreen(model, nav, page)
+                    is Page.LibraryTitle -> LibraryDetailScreen(model, nav, page)
                     Page.Search -> SearchScreen(model, nav)
                     is Page.PcApps -> PcAppsScreen(model, nav, page)
                     Page.Settings -> SettingsScreen(model, nav)
