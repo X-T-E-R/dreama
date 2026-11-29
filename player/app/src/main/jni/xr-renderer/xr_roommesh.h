@@ -72,4 +72,22 @@ int roomMeshParse(const unsigned char* data, size_t size, RoomMeshInfo* out);
 // How many of a parsed mesh's parts are painted from their vertex colours
 int roomMeshPaintedParts(const RoomMeshInfo* info);
 
+// Which room is drawn while the picker has moved from one baked room to
+// another whose assets are not all in yet. The one standing stays drawn until
+// its successor is complete, so a switch is never a moment of void, but only
+// while something is coming: the successor's model already staged (coming is
+// its style), or within graceNs of the pick, which covers the read off the
+// assets before the model arrives. A read that fails, or a room refused part
+// way, stops coming and the hold ends at the grace, on the void, as it always
+// did. With no room wanted, the wanted one ready, or no ready room standing,
+// it is what it always was: the wanted room if ready, otherwise the void.
+//   wanted, wantedReady   the room the picker is on, and whether all of it is in
+//   built, builtReady     the room in the buffers that may be held (the caller
+//                         passes 0 for one that was not on screen at the pick),
+//                         and whether all of it is still resident
+//   coming                the room whose model is staged and going up, 0 for none
+//   sinceNs, nowNs        when the picker last moved, and now
+int roomMeshShownStyle(int wanted, int wantedReady, int built, int builtReady, int coming,
+                       int64_t sinceNs, int64_t nowNs, int64_t graceNs);
+
 #endif

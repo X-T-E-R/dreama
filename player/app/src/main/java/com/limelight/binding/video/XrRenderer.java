@@ -40,7 +40,9 @@ import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -82,15 +84,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     static final long DEPTH_STOP_MAX_MS = 3000L;
     static final long DEPTH_STAGE_STOP_MAX_MS = 1000L;
     // How long each frame loop iteration spends handing startup art and the room to the GPU,
-    // which it does outside any displayed frame (see drainStartupArt):
-    // - 3 ms after nativeEndFrame on a running frame. That time comes out of the next
-    //   xrWaitFrame, which blocks for most of the 11.1 ms period at 90 Hz while the loop's own
-    //   frame is 1 to 6 ms, so 3 ms plus one piece past it still reaches the next wait in time.
+    // which it does outside any displayed frame (see drainStartupArt and ArtDrainBudget):
+    // - after nativeEndFrame on a running frame, what is left of the display period once the
+    //   frame's own CPU time and a 2 ms margin are taken out, up to 6 ms; this is the window's
+    //   length while the runtime has not yet given a period. That time comes out of the next
+    //   xrWaitFrame, which blocks for the rest of the period.
     // - 8 ms on a FRAME_IDLE iteration, where no frame is open and the native side has already
     //   slept 10 ms, so the room goes up before the first frame while session events are still
     //   polled every 10 to 18 ms.
-    static final long ART_DRAIN_BUDGET_ACTIVE_NS = 3_000_000L;
-    static final long ART_DRAIN_BUDGET_IDLE_NS = 8_000_000L;
+    static final long ART_DRAIN_BUDGET_ACTIVE_NS = ArtDrainBudget.FALLBACK_ACTIVE_NS;
+    static final long ART_DRAIN_BUDGET_IDLE_NS = ArtDrainBudget.IDLE_NS;
 
     /**
      * Process-wide serialization gate guaranteeing at most one active OpenXR instance across
@@ -142,8 +145,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private static final SessionGate SESSION_GATE = new SessionGate();
 
     // Written by the frame loop thread and read by whichever thread reports the
-    // stats, so the write has to be visible across them
+    // stats, so the write has to be visible across them.
+    //
+    // The depth workers read this field for their calls too, rather than the
+    // context their DepthCtxOrphan was made with, and that is on purpose: the
+    // teardown sets it to 0 before it destroys the session's half, so a worker
+    // that outlives the session finds 0, which every native entry point turns
+    // away, and runs down to its exit instead of reaching a context half
+    // destroyed. Only its bind and its last unbind or free go through the
+    // owner's copy. That holds because the field goes from 0 to a context once
+    // and back to 0 once in a renderer's life, never to a second context a
+    // late worker could mistake for its own: start() refuses a second call,
+    // and every caller makes a new XrRenderer for each session.
     private volatile long nativeCtx;
+    // Set by the first start(), so a second one is refused before it can give
+    // nativeCtx a second context
+    private final AtomicBoolean startClaimed = new AtomicBoolean();
     // Held around every native call made off the frame loop, and by the frame
     // loop while it frees the context, so no thread can reach a context that
     // is halfway through being destroyed
@@ -151,6 +168,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private Thread renderThread;
     private Thread depthThread;
     private Thread depthStageThread;
+    // Where the depth workers' threads come from; a test hands in one that
+    // throws to see the count a failed construction leaves
+    ThreadFactory depthWorkerFactory = Thread::new;
     // Who frees the native context if a depth worker outlives the session.
     // Render thread only; the workers hold their own reference.
     private DepthCtxOrphan depthCtxOwner;
@@ -373,6 +393,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final AtomicReference<RoomAssets> pendingRoom = new AtomicReference<>();
     // The room taken off pendingRoom, going up a piece at a time after each
     // frame. Frame loop thread only.
+    // Which piece of startup art may start in a window, and what each kind
+    // costs as measured (render thread only)
+    private final ArtDrainBudget artBudget = new ArtDrainBudget(System::nanoTime,
+            ArtDrainBudget.startupPriors(), ArtDrainBudget.startupFloors(),
+            ArtDrainBudget.STARVE_WINDOWS);
+    // The windows after frames that ran a piece, since the last summary line
+    private long artDrainWindows;
+    private long artDrainTotalNs;
+    private long artDrainMaxNs;
+    private long artDrainOver;
     private final RoomUploadSteps roomUpload = new RoomUploadSteps(new RoomUploadSteps.Gl() {
         @Override
         public void uploadModel(int cell, ByteBuffer mesh, int meshBytes) {
@@ -649,6 +679,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeUnbindDepthStageContext(long ctx);
     private native int nativeWaitBeginFrame(long ctx);
     private native void nativeRecordVideoLatchNs(long ctx, long latchNs);
+    private native void nativeRecordArtDrain(long ctx, long drainNs, long leftNs);
+    private native long nativeDisplayPeriodNs(long ctx);
     private native void nativeEndFrame(long ctx, boolean newFrame, float[] texMatrix,
                                        float distance, float quadWidth, float curvature,
                                        boolean headLocked, float separation, boolean eyeSwap,
@@ -738,6 +770,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // The depth model will make no map this session, so the splash stops
     // waiting for one. Any thread.
     private native void nativeDepthGaveUp(long ctx);
+    private native void nativePanelArtGaveUp(long ctx);
     private native void nativeSetEnvironment(long ctx, int choice);
     private native void nativeUploadOverlay(long ctx, ByteBuffer pixels, int width, int height);
     // depth3d: the local player's transport strip, its visibility, and the
@@ -1339,6 +1372,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     public boolean start(final Activity activity, final int videoWidth, final int videoHeight,
                          final PreferenceConfiguration prefs) {
+        if (!startClaimed.compareAndSet(false, true)) {
+            // See nativeCtx: the depth workers rely on one context per renderer
+            throw new IllegalStateException("XrRenderer.start called twice; make a new renderer"
+                    + " for each session");
+        }
         ensureNativeLibraryLoaded();
         final Context appContext = activity.getApplicationContext();
         if (!acquireSessionGateOrFail(SESSION_GATE, SESSION_GATE_WAIT_MS, appContext)) {
@@ -1657,19 +1695,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             markDepthModelUnavailable();
             return;
         }
-        Thread worker = new Thread() {
-            @Override
-            public void run() {
-                try {
-                    runDepthThread(owner, context, spec, route, renderCpu);
-                } finally {
-                    leaveDepthCtx(owner, XrRenderer.this::nativeUnbindDepthContext, "depth");
-                }
+        Runnable body = () -> {
+            try {
+                runDepthThread(owner, context, spec, route, renderCpu);
+            } finally {
+                leaveDepthCtx(owner, XrRenderer.this::nativeUnbindDepthContext, "depth");
             }
         };
-        worker.setName("Video - XR Depth");
-        depthThread = worker;
+        // Built inside the try as well as started there: the owner already
+        // counts this worker, so a construction that throws has to give the
+        // count back too, or the context is never freed in full
         try {
+            Thread worker = depthWorkerFactory.newThread(body);
+            worker.setName("Video - XR Depth");
+            depthThread = worker;
             worker.start();
         } catch (Throwable t) {
             depthThread = null;
@@ -1710,6 +1749,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         try {
             ByteBuffer[] inputs = new ByteBuffer[DEPTH_PAIRS];
             ByteBuffer[] outputs = new ByteBuffer[DEPTH_PAIRS];
+            // nativeCtx, not owner.ctx(), from here on: 0 once the session is
+            // torn down (see the field)
             for (int i = 0; i < DEPTH_PAIRS; i++) {
                 inputs[i] = nativeGetModelInput(nativeCtx, i);
                 outputs[i] = nativeGetModelOutput(nativeCtx, i);
@@ -1776,34 +1817,34 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (!owner.register()) {
             return;
         }
-        Thread stage = new Thread() {
-            @Override
-            public void run() {
-                try {
-                    // Keep the historic MORE_FAVORABLE (-1) priority on GPU and
-                    // default int8dr CPU routes; only lower to DEFAULT (0) on
-                    // active CPU FP16 routes so it does not outrank the decoder.
-                    Process.setThreadPriority(cpuFp16Active
-                            ? Process.THREAD_PRIORITY_DEFAULT
-                            : Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                    if (depthExit || stopping) {
-                        return;
-                    }
-                    if (!nativeBindDepthStageContext(owner.ctx())) {
-                        LimeLog.severe("Depth stage context would not bind, stereo will stay as it is");
-                        markDepthModelUnavailable();
-                        return;
-                    }
-                    runDepthStage(source);
-                } finally {
-                    leaveDepthCtx(owner, XrRenderer.this::nativeUnbindDepthStageContext,
-                            "depth stage");
+        Runnable body = () -> {
+            try {
+                // Keep the historic MORE_FAVORABLE (-1) priority on GPU and
+                // default int8dr CPU routes; only lower to DEFAULT (0) on
+                // active CPU FP16 routes so it does not outrank the decoder.
+                Process.setThreadPriority(cpuFp16Active
+                        ? Process.THREAD_PRIORITY_DEFAULT
+                        : Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                if (depthExit || stopping) {
+                    return;
                 }
+                if (!nativeBindDepthStageContext(owner.ctx())) {
+                    LimeLog.severe("Depth stage context would not bind, stereo will stay as it is");
+                    markDepthModelUnavailable();
+                    return;
+                }
+                runDepthStage(source);
+            } finally {
+                leaveDepthCtx(owner, XrRenderer.this::nativeUnbindDepthStageContext,
+                        "depth stage");
             }
         };
-        stage.setName("Video - XR Depth stage");
-        depthStageThread = stage;
+        // Built inside the try for the same reason as the depth thread: the
+        // owner counts it from the register above
         try {
+            Thread stage = depthWorkerFactory.newThread(body);
+            stage.setName("Video - XR Depth stage");
+            depthStageThread = stage;
             stage.start();
         } catch (Throwable t) {
             depthStageThread = null;
@@ -1898,6 +1939,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * maps go up in the order their frames came.
      */
     private void runDepthStage(DepthSource source) {
+        // Every call below reads nativeCtx, not owner.ctx(), so a stage that
+        // outlives the session finds 0 and stops reaching it (see the field)
         long runs = 0, skipped = 0;
         long inferenceNs = 0, uploadNs = 0, captureNs = 0, worstNs = 0;
         long periodNs = 0, periods = 0, lastMapNs = 0;
@@ -2119,6 +2162,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (r == FRAME_EXIT) {
                 return !stopping;
             }
+            long frameStartNs = System.nanoTime();
             trackPresence();
             if (r == FRAME_IDLE) {
                 // Native side slept already while the session is not running.
@@ -2325,7 +2369,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
             // After the frame has gone, so what this costs comes out of the
             // wait for the next one rather than out of this frame's deadline
-            drainStartupArt(ART_DRAIN_BUDGET_ACTIVE_NS, true);
+            drainStartupArtAfterFrame(frameStartNs);
         }
         return false;
     }
@@ -2333,34 +2377,45 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     /**
      * Startup art and the room, handed to the GPU outside any displayed frame:
      * after {@code nativeEndFrame} on a running frame, and on a FRAME_IDLE
-     * iteration, where no frame is open. A piece is only started inside the
-     * budget, so the most it runs past it is one piece; the first always runs,
-     * so every window moves something on. The splash and the panels' art are
+     * iteration, where no frame is open. A piece only starts when the budget
+     * expects it to fit in what is left of the window, or when it has been
+     * put off long enough to be starved, and then only as the first thing in a
+     * window (see {@link ArtDrainBudget}). The splash and the panels' art are
      * written into swapchain images and only go with the session running; the
      * controller model and the room fill buffers and textures of our own, so
      * they go either way.
+     *
+     * @return how many pieces ran
      */
-    private void drainStartupArt(long budgetNs, boolean sessionRunning) {
-        long startNs = System.nanoTime();
-        long deadlineNs = startNs + budgetNs;
+    private int drainStartupArt(long budgetNs, boolean sessionRunning) {
+        ArtDrainBudget budget = artBudget;
+        budget.openWindow(budgetNs);
         int pieces = 0;
         if (sessionRunning) {
-            ByteBuffer splash = pendingSplash.getAndSet(null);
-            if (splash != null) {
-                nativeUploadSplash(nativeCtx, splash);
-                pieces++;
+            takeEnvironmentLoaderFailure();
+            if (pendingSplash.get() != null
+                    && budget.tryStart(ArtDrainBudget.SPLASH, 1L, false)) {
+                ByteBuffer splash = pendingSplash.getAndSet(null);
+                if (splash != null) {
+                    long start = budget.now();
+                    nativeUploadSplash(nativeCtx, splash);
+                    budget.ran(ArtDrainBudget.SPLASH, 1L, budget.now() - start);
+                    pieces++;
+                }
             }
-            long left = deadlineNs - System.nanoTime();
-            if (pieces == 0 || left > 0) {
-                pieces += panelArtStaging.drainWithinBudget(Math.max(left, 0L));
-            }
+            pieces += panelArtStaging.drain(budget);
         }
 
-        // A few tens of kilobytes into a buffer, so never held back
-        ByteBuffer controller = pendingControllerModel.getAndSet(null);
-        if (controller != null) {
-            nativeUploadControllerModel(nativeCtx, controller, controller.remaining());
-            pieces++;
+        // A few tens of kilobytes parsed into a buffer
+        if (pendingControllerModel.get() != null
+                && budget.tryStart(ArtDrainBudget.CONTROLLER, 1L, false)) {
+            ByteBuffer controller = pendingControllerModel.getAndSet(null);
+            if (controller != null) {
+                long start = budget.now();
+                nativeUploadControllerModel(nativeCtx, controller, controller.remaining());
+                budget.ran(ArtDrainBudget.CONTROLLER, 1L, budget.now() - start);
+                pieces++;
+            }
         }
 
         // Room assets read off the assets since the last look. A newer pick
@@ -2370,8 +2425,66 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             roomUpload.offer(room.cell, room.mesh, room.meshBytes, room.atlases);
         }
         if (roomUpload.isActive()) {
-            roomUpload.run(deadlineNs, pieces == 0, System::nanoTime);
+            pieces += roomUpload.run(budget);
         }
+        return pieces;
+    }
+
+    /** Whether a drain window would find anything to do, read without allocating. */
+    private boolean startupArtWaiting() {
+        return pendingSplash.get() != null
+                || pendingControllerModel.get() != null
+                || pendingRoom.get() != null
+                || roomUpload.isActive()
+                || panelArtStaging.hasPending()
+                || (environmentLoaderFailed && !environmentFailureTaken);
+    }
+
+    /**
+     * The window after a frame, from {@code frameStartNs} (xrWaitFrame having
+     * returned): its budget is what the frame left of the display period, and
+     * what it took goes into the frame stages line and the burst's summary.
+     */
+    private void drainStartupArtAfterFrame(long frameStartNs) {
+        if (!startupArtWaiting()) {
+            if (artDrainWindows > 0) {
+                logArtDrainBurst();
+            }
+            return;
+        }
+        long drainStartNs = System.nanoTime();
+        long cpuNs = drainStartNs - frameStartNs;
+        long periodNs = nativeDisplayPeriodNs(nativeCtx);
+        long leftNs = (periodNs > 0 ? periodNs : ArtDrainBudget.FALLBACK_PERIOD_NS) - cpuNs;
+        int pieces = drainStartupArt(ArtDrainBudget.activeBudgetNs(periodNs, cpuNs), true);
+        if (pieces == 0) {
+            return;
+        }
+        long drainNs = System.nanoTime() - drainStartNs;
+        artDrainWindows++;
+        artDrainTotalNs += drainNs;
+        if (drainNs > artDrainMaxNs) {
+            artDrainMaxNs = drainNs;
+        }
+        if (drainNs > leftNs) {
+            artDrainOver++;
+        }
+        nativeRecordArtDrain(nativeCtx, drainNs, leftNs);
+    }
+
+    // One line once a run of drain windows is over, so a release build, which
+    // has no frame stages line, still says what the startup art cost the frames
+    private void logArtDrainBurst() {
+        String msg = String.format(Locale.ROOT, "depth3d: startup art went up over %d windows"
+                        + " after frames, %.1f ms in all, the longest %.2f ms, %d past what"
+                        + " was left of the period",
+                artDrainWindows, artDrainTotalNs / 1e6, artDrainMaxNs / 1e6, artDrainOver);
+        LimeLog.info(msg);
+        FileLog.event(msg);
+        artDrainWindows = 0;
+        artDrainTotalNs = 0;
+        artDrainMaxNs = 0;
+        artDrainOver = 0;
     }
 
     /**
@@ -2542,8 +2655,41 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         loader.start();
     }
 
+    // Set by the environment loader that failed, taken once by the frame loop
+    private volatile boolean environmentLoaderFailed;
+    private boolean environmentFailureTaken;
+
+    /**
+     * Frame loop, once a loader has failed: the splash is let go of the panels
+     * and one line queued, which waits for the splash to be gone like any
+     * other notice. True the one time it acts. A room loader that fails is
+     * only logged, with no line: the picker still offers the room, and a pick
+     * reads it again.
+     */
+    boolean takeEnvironmentLoaderFailure() {
+        if (!environmentLoaderFailed || environmentFailureTaken) {
+            return false;
+        }
+        environmentFailureTaken = true;
+        long ctx = nativeCtx;
+        if (ctx != 0) {
+            nativePanelArtGaveUp(ctx);
+        }
+        Context context = prefsContext;
+        if (context != null) {
+            showNotice(context.getString(R.string.vr_toast_panels_failed), null);
+        }
+        FileLog.event("panel art incomplete after the environment loader failed, splash let go");
+        return true;
+    }
+
     static final String ENVIRONMENT_LOADER = "Video - XR Environment";
     static final String ROOM_LOADER = "Video - XR Room";
+    // The threads one action each runs on, guarded the same way
+    static final String REPORT_DRAWER = "Video - XR Report";
+    static final String REPORT_SENDER = "Video - XR Report send";
+    static final String KEYBOARD_DRAWER = "Video - XR Keyboard";
+    static final String CLICK_STARTER = "Video - XR Click";
 
     /**
      * A loader thread's body, off the frame loop. Whatever it throws, an Error
@@ -2574,15 +2720,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     /**
      * The environment loader around its body: the click track, the panels' art
      * and the controller model. One that throws part way cancels the staging,
-     * so nothing it had queued is drawn after it and the buffers go, and never
-     * sends the last panel that marks the art complete, so the splash lifts at
-     * its ceiling the way it does for any art that never comes. Whatever went
+     * so nothing it had queued is drawn after it and the buffers go. It never
+     * sends the last panel that marks the art complete, so it says it failed
+     * instead, and the frame loop takes that (takeEnvironmentLoaderFailure):
+     * the splash stops waiting on the panels rather than holding to its
+     * ceiling, and one line says to come back in. Whatever went
      * up before is whole: each sheet is drawn in full before it is queued, and
      * the controller model is only parked once it is read.
      */
     void runEnvironmentLoader(PanelArtStaging staging, Runnable body) {
         try {
-            runLoader(ENVIRONMENT_LOADER, body, staging::cancel);
+            runLoader(ENVIRONMENT_LOADER, body, () -> {
+                // Before the cancel, so a cancel that throws still has the
+                // splash let go and the line shown
+                environmentLoaderFailed = true;
+                staging.cancel();
+            });
         } finally {
             staging.finish();
             if (stopping) {
@@ -3377,6 +3530,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 reportDrawn = drawn.key;
                 LimeLog.info("Report sheet drawn in " + drawn.ms + " ms, off the frame loop");
             }
+            else if (drawn.opening == reportOpening && drawn.pixels == null) {
+                // A drawing that failed is not tried again for the same content,
+                // or every frame would start another thread that fails the same way
+                reportDrawn = drawn.key;
+            }
         }
         if (zone < 0) {
             return;
@@ -3404,6 +3562,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         Thread draw = new Thread() {
             @Override
             public void run() {
+                // Anything else it throws fails this drawing alone: no sheet,
+                // and the frame loop free to ask for the next one
+                runLoader(REPORT_DRAWER, this::drawReport, () -> {
+                    if (!stopping) {
+                        pendingReport.set(new ReportDrawing(opening, key, null, "-"));
+                    }
+                });
+            }
+
+            private void drawReport() {
                 if (stopping) {
                     return;
                 }
@@ -3433,7 +3601,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
             }
         };
-        draw.setName("Video - XR Report");
+        draw.setName(REPORT_DRAWER);
         draw.start();
     }
 
@@ -3477,6 +3645,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         Thread send = new Thread() {
             @Override
             public void run() {
+                // A throw fails this report alone, and says so the way a
+                // report that could not be written does
+                runLoader(REPORT_SENDER, this::sendIt, () -> showNotice(
+                        context.getString(R.string.vr_report_not_written), null));
+            }
+
+            private void sendIt() {
                 BugReport.Outcome outcome = BugReport.send(context, note, address, session);
                 FileLog.event("report " + outcome.result.name().toLowerCase(Locale.ROOT)
                         + (outcome.path != null ? " at " + outcome.path : "")
@@ -3504,7 +3679,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
             }
         };
-        send.setName("Video - XR Report send");
+        send.setName(REPORT_SENDER);
         send.start();
     }
 
@@ -3585,6 +3760,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         Thread draw = new Thread() {
             @Override
             public void run() {
+                // Anything else it throws fails this sheet alone, which stays
+                // as it was, the same as a drawing that failed below
+                runLoader(KEYBOARD_DRAWER, this::drawSheet, () -> {
+                    if (!stopping) {
+                        pendingKbSheet.set(new KbSheet(sheet, mods, null, "-"));
+                    }
+                });
+            }
+
+            private void drawSheet() {
                 if (stopping) {
                     return;
                 }
@@ -3606,7 +3791,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
             }
         };
-        draw.setName("Video - XR Keyboard");
+        draw.setName(KEYBOARD_DRAWER);
         draw.start();
     }
 
@@ -3658,10 +3843,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             Thread starter = new Thread() {
                 @Override
                 public void run() {
-                    startClickSound();
+                    // A throw leaves the session without the click; it is not
+                    // tried again, since clickSoundStarting stays set
+                    runLoader(CLICK_STARTER, XrRenderer.this::startClickSound, null);
                 }
             };
-            starter.setName("Video - XR Click");
+            starter.setName(CLICK_STARTER);
             starter.start();
             return;
         }

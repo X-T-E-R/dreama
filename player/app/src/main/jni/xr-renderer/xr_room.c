@@ -110,6 +110,31 @@ int roomEffective(XrCtx* ctx) {
     return ctx->roomOverride >= 0 ? ctx->roomOverride : ctx->roomStyle;
 }
 
+static int roomAssetsReady(XrCtx* ctx, int style);
+
+// The room drawn now. Usually roomEffective's once its assets are in and the
+// void until then; across a switch from one baked room to another, the one
+// standing until the next is whole, for as long as it is coming
+// (roomMeshShownStyle has the rule).
+int roomShown(XrCtx* ctx) {
+    int wanted = roomEffective(ctx);
+    int built = ctx->roomBuiltStyle;
+    // Only the room that was on screen as the pick moved off it is held
+    int held = built == wanted || built == ctx->roomHoldStyle ? built : 0;
+    return roomMeshShownStyle(wanted, wanted > 0 && roomAssetsReady(ctx, wanted), held,
+                              held > 0 && roomAssetsReady(ctx, held), ctx->roomComingStyle,
+                              ctx->roomWantedSinceNs, nowNs(), ROOM_HOLD_GRACE_NS);
+}
+
+// The room the picture hangs in, is resized against and glows for: the one
+// drawn while one is, so a held room keeps its own wall, and otherwise the one
+// asked for, as before the hold, so the picture is already on the next room's
+// wall while the void stands in for it
+int roomPlaced(XrCtx* ctx) {
+    int shown = roomShown(ctx);
+    return shown > 0 ? shown : roomEffective(ctx);
+}
+
 // One room as it was measured off its model, in the model's own space and in
 // metres. Every room ships this way: modelled around a Viewer_Seated node, with
 // a ScreenAnchor empty giving the centre of the picture and the largest it may
@@ -738,6 +763,7 @@ static int initRoom(XrCtx* ctx) {
     ctx->roomBuiltStyle = style;
     ctx->roomWantedStyle = wanted;
     ctx->roomAssetsSeen = roomAssetsReady(ctx, wanted);
+    ctx->roomShownSeen = style;
     ctx->roomWantedScale = roomScale(ctx, style);
 
     ctx->roomEyeWidth = eyeW;
@@ -808,16 +834,22 @@ void prepareRoom(XrCtx* ctx) {
     // The wanted room's own, so a pair landing for one room is not taken for
     // the pair another is still waiting on
     int assets = roomAssetsReady(ctx, wanted);
-    int style = buildableRoomStyle(ctx, wanted);
+    // Across a switch the room standing, until the next is whole (roomShown),
+    // so the hold running out moves this on with nothing else having changed
+    int style = roomShown(ctx);
     float scale = roomScale(ctx, style);
     if (wanted == ctx->roomWantedStyle && assets == ctx->roomAssetsSeen
-            && scale == ctx->roomWantedScale) {
+            && style == ctx->roomShownSeen && scale == ctx->roomWantedScale) {
         return;
     }
     // Decided before the ask is recorded, since the scale is part of both
     int rebuild = style != ctx->roomBuiltStyle || scale != ctx->roomWantedScale;
+    if (style > 0 && style != wanted && wanted != ctx->roomWantedStyle) {
+        LOGEV("room %d picked, room %d stays drawn until it is in", wanted, style);
+    }
     ctx->roomWantedStyle = wanted;
     ctx->roomAssetsSeen = assets;
+    ctx->roomShownSeen = style;
     ctx->roomWantedScale = scale;
 
     if (rebuild && uploadRoomGeometry(ctx, style)) {
@@ -980,6 +1012,25 @@ void renderRoom(XrCtx* ctx) {
     ctx->roomRendered = 1;
 }
 
+// The model of a room going up that will not be put in: a newer pick, a
+// refused atlas, or the session ending
+static void dropComingRoomModel(XrCtx* ctx) {
+    free(ctx->roomComingVerts);
+    free(ctx->roomComingIndices);
+    ctx->roomComingVerts = NULL;
+    ctx->roomComingIndices = NULL;
+    ctx->roomComingVertexCount = 0;
+    ctx->roomComingIndexCount = 0;
+    ctx->roomComingPartCount = 0;
+    ctx->roomComingAtlasCount = 0;
+    ctx->roomComingStyle = 0;
+}
+
+// Frees what a room going up held, for the context's destroy
+void freeComingRoom(XrCtx* ctx) {
+    dropComingRoomModel(ctx);
+}
+
 // One atlas slot, dropped. Every upload makes a fresh texture, so nothing of
 // the one before, a compressed chain or its level count, can carry over onto
 // the next.
@@ -992,11 +1043,14 @@ static void releaseRoomTexture(XrCtx* ctx, int slot) {
     ctx->roomTextureStyle[slot] = 0;
 }
 
-// Every atlas the resident room brought with it, so a room that is going gives
-// its memory back before the room arriving asks for its own
-static void releaseRoomTextures(XrCtx* ctx) {
+// Every atlas slot the resident room holds that the room just put in does not
+// use, released right after the swap, so the room that went gives its memory
+// back at once rather than at the session's end
+static void releaseRoomTexturesBut(XrCtx* ctx, int style, int atlasCount) {
     for (int slot = 0; slot < ROOM_MESH_ATLASES_MAX; slot++) {
-        releaseRoomTexture(ctx, slot);
+        if (slot >= atlasCount || ctx->roomTextureStyle[slot] != style) {
+            releaseRoomTexture(ctx, slot);
+        }
     }
 }
 
@@ -1051,25 +1105,21 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomModel(JNIEnv* env, j
     memcpy(verts, data + info.vertexOffset, vertexBytes);
     memcpy(indices, data + info.indexOffset, indexBytes);
 
-    // The room that was resident is going, so its atlases go with it rather
-    // than waiting in GL memory to be painted on this one
-    if (ctx->roomModelStyle != style) {
-        releaseRoomTextures(ctx);
-    }
-    // Kept in the model's own space. The anchor and the scale go on as the
-    // geometry is built, so the scale can move without this being read again.
-    free(ctx->roomModelVerts);
-    free(ctx->roomModelIndices);
-    ctx->roomModelVerts = verts;
-    ctx->roomModelIndices = indices;
-    ctx->roomModelVertexCount = (int)info.vertexCount;
-    ctx->roomModelIndexCount = (int)info.indexCount;
-    memcpy(ctx->roomModelParts, info.parts, (size_t)info.partCount * sizeof(RoomMeshPart));
-    ctx->roomModelPartCount = (int)info.partCount;
-    ctx->roomAtlasCount = (int)info.atlasCount;
-    ctx->roomModelStyle = style;
-    ctx->roomModelReady = 1;
-    LOGEV("room model ready, style %d, %u vertices, %u triangles, %u parts, %d painted from "
+    // Staged beside the resident model rather than over it: the room standing
+    // is still drawn, and can still be rebuilt, until the finish puts this one
+    // in with its atlases. Kept in the model's own space. The anchor and the
+    // scale go on as the geometry is built, so the scale can move without this
+    // being read again.
+    dropComingRoomModel(ctx);
+    ctx->roomComingVerts = verts;
+    ctx->roomComingIndices = indices;
+    ctx->roomComingVertexCount = (int)info.vertexCount;
+    ctx->roomComingIndexCount = (int)info.indexCount;
+    memcpy(ctx->roomComingParts, info.parts, (size_t)info.partCount * sizeof(RoomMeshPart));
+    ctx->roomComingPartCount = (int)info.partCount;
+    ctx->roomComingAtlasCount = (int)info.atlasCount;
+    ctx->roomComingStyle = style;
+    LOGEV("room model staged, style %d, %u vertices, %u triangles, %u parts, %d painted from "
           "vertex colours, %u atlases", style, info.vertexCount, info.indexCount / 3,
           info.partCount, roomMeshPaintedParts(&info), info.atlasCount);
 }
@@ -1181,13 +1231,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
         ctx->roomPendingTextures[slot] = 0;
     }
     ctx->roomPendingStyle[slot] = 0;
-    // Another room's atlas in the slot goes now. This room's own, an older copy
-    // of the same file, stays drawn until the new one is in.
-    if (ctx->roomTextureStyle[slot] != style) {
-        releaseRoomTexture(ctx, slot);
-    }
+    // Whatever is resident in the slot stays drawn until the finish swaps this
+    // in, another room's atlas or an older copy of this one, so a refusal here
+    // leaves the room standing as it was
     if (!ctx->astcSupported) {
-        releaseRoomTexture(ctx, slot);
         LOGW("room atlas for style %d is ASTC and this GPU has no "
              "GL_KHR_texture_compression_astc_ldr", style);
         return JNI_FALSE;
@@ -1196,7 +1243,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     jlong size = (*env)->GetDirectBufferCapacity(env, buffer);
     AtlasInfo info;
     if (data == NULL || size <= 0 || !atlasParse(data, (size_t)size, &info)) {
-        releaseRoomTexture(ctx, slot);
         LOGW("room atlas for style %d is not an atlas the renderer reads (%lld bytes)",
              style, (long long)size);
         return JNI_FALSE;
@@ -1218,7 +1264,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     glBindTexture(GL_TEXTURE_2D, 0);
     if (error != GL_NO_ERROR) {
         glDeleteTextures(1, &texture);
-        releaseRoomTexture(ctx, slot);
         LOGW("room atlas %ux%u for style %d, slot %d refused, GL error 0x%x",
              info.width, info.height, style, slot, error);
         return JNI_FALSE;
@@ -1263,7 +1308,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
         LOGW("room atlas part for style %d, slot %d is not the atlas begun, dropping it",
              style, slot);
         dropRoomAtlasCursor(ctx);
-        releaseRoomTexture(ctx, slot);
         return ROOM_PART_FAILED;
     }
     size_t cap = maxBytes > 0 ? (size_t)maxBytes : 1;
@@ -1310,7 +1354,6 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
         LOGW("room atlas %ux%u for style %d, slot %d refused at level %d, GL error 0x%x",
              info->width, info->height, style, slot, ctx->roomPendingLevel, error);
         dropRoomAtlasCursor(ctx);
-        releaseRoomTexture(ctx, slot);
         return ROOM_PART_FAILED;
     }
     if (!complete) {
@@ -1342,11 +1385,57 @@ Java_com_limelight_binding_video_XrRenderer_nativeFinishRoomAtlases(JNIEnv* env,
     }
     int style = bakedStyleForCell(cell, "atlases");
     int64_t started = nowNs();
-    int swapped = 0;
-    for (int slot = 0; style != 0 && slot < ROOM_MESH_ATLASES_MAX; slot++) {
-        if (ctx->roomPendingTextures[slot] == 0 || ctx->roomPendingStyle[slot] != style) {
-            continue;
+    if (style == 0 || ctx->roomComingStyle != style) {
+        // Its model never staged (it did not parse, or it was dropped), so
+        // there is no whole room to put in: the one standing stays as it is,
+        // and the hold on it runs out at its grace
+        LOGW("room style %d finished with no model staged for it, keeping the room standing",
+             style);
+        dropPendingRoomAtlases(ctx);
+        dropComingRoomModel(ctx);
+        return;
+    }
+    int atlasCount = ctx->roomComingAtlasCount;
+    int pending = 0;
+    for (int slot = 0; slot < atlasCount; slot++) {
+        if (ctx->roomPendingTextures[slot] != 0 && ctx->roomPendingStyle[slot] == style) {
+            pending++;
         }
+    }
+    if (pending < atlasCount) {
+        LOGW("room style %d finished with %d of its %d atlases up, keeping the room standing",
+             style, pending, atlasCount);
+        dropPendingRoomAtlases(ctx);
+        dropComingRoomModel(ctx);
+        return;
+    }
+    // Both rooms are in GL memory together from the first atlas begun to here,
+    // which is the peak a switch costs; counted for the log
+    int residentBefore = 0;
+    for (int slot = 0; slot < ROOM_MESH_ATLASES_MAX; slot++) {
+        if (ctx->roomTextures[slot] != 0) {
+            residentBefore++;
+        }
+    }
+    // The model and every atlas go in together, so no frame sees one room's
+    // model on another's atlases
+    free(ctx->roomModelVerts);
+    free(ctx->roomModelIndices);
+    ctx->roomModelVerts = ctx->roomComingVerts;
+    ctx->roomModelIndices = ctx->roomComingIndices;
+    ctx->roomModelVertexCount = ctx->roomComingVertexCount;
+    ctx->roomModelIndexCount = ctx->roomComingIndexCount;
+    memcpy(ctx->roomModelParts, ctx->roomComingParts,
+           (size_t)ctx->roomComingPartCount * sizeof(RoomMeshPart));
+    ctx->roomModelPartCount = ctx->roomComingPartCount;
+    ctx->roomAtlasCount = atlasCount;
+    ctx->roomModelStyle = style;
+    ctx->roomModelReady = 1;
+    ctx->roomComingVerts = NULL;
+    ctx->roomComingIndices = NULL;
+    dropComingRoomModel(ctx);
+    int swapped = 0;
+    for (int slot = 0; slot < atlasCount; slot++) {
         releaseRoomTexture(ctx, slot);
         ctx->roomTextures[slot] = ctx->roomPendingTextures[slot];
         ctx->roomTextureStyle[slot] = style;
@@ -1355,12 +1444,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeFinishRoomAtlases(JNIEnv* env,
         ctx->roomPendingStyle[slot] = 0;
         swapped++;
     }
+    // The room that went gives back whatever slots this one does not use
+    releaseRoomTexturesBut(ctx, style, atlasCount);
     // Anything left over is not this room's
     dropPendingRoomAtlases(ctx);
     if (ctx->roomReady && roomEffective(ctx) > 0) {
         prepareRoom(ctx);
     }
-    LOGEV("room style %d: %d atlases in, %s, %.1f ms after the frame", style, swapped,
+    LOGEV("room style %d: model and %d atlases in, the %d before released, %s, "
+          "%.1f ms after the frame", style, swapped, residentBefore,
           ctx->roomBuiltStyle == style ? "geometry built" : "geometry left to the frame",
           (nowNs() - started) / 1e6);
 }
@@ -1375,4 +1467,5 @@ Java_com_limelight_binding_video_XrRenderer_nativeAbandonRoomAtlases(JNIEnv* env
         return;
     }
     dropPendingRoomAtlases(ctx);
+    dropComingRoomModel(ctx);
 }
