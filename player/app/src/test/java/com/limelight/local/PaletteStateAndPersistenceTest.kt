@@ -914,18 +914,22 @@ class PaletteStateAndPersistenceTest {
 
     @Test
     fun g5bNativeRowMaskPacksSliderBitsAndHintCountersEnforceSpecLimits() {
-        // 1. nativeRowMask packs activeRowMask in bits 0..3 and sliderRowMask in bits 4..7
+        // 1. nativeRowMask packs activeRowMask in bits 0..3, sliderRowMask in bits 4..7 and, of
+        // those, the chip-and-short-track rows (floatSliderRowMask) in bits 8..11
         val c = PaletteController(danmakuSupported = true)
-        // Tab 0 (3D): rows 0..3 active, row 2 (float slider) is slider -> 0x4F
+        // Tab 0 (3D): rows 0..3 active, row 2 (漂浮感: 自动 chip + short track) is a short slider -> 0x44F
         assertEquals(0x0F, c.activeRowMask())
         assertEquals(0b0100, c.sliderRowMask())
-        assertEquals(0x4F, c.nativeRowMask())
+        assertEquals(0b0100, c.floatSliderRowMask())
+        assertEquals(0x44F, c.nativeRowMask())
 
-        // Tab 1 (Screen): rows 0..3 active, rows 0/1/2 (size/dist/curve) are sliders -> 0x7F
+        // Tab 1 (Screen): rows 0..3 active, rows 0/1/2 (size/dist/curve) are sliders, row 1 behind
+        // its 巨幕 chip -> 0x27F
         c.selectTab(XrShared.PALETTE_TAB_SCREEN)
         assertEquals(0x0F, c.activeRowMask())
         assertEquals(0b0111, c.sliderRowMask())
-        assertEquals(0x7F, c.nativeRowMask())
+        assertEquals(0b0010, c.floatSliderRowMask())
+        assertEquals(0x27F, c.nativeRowMask())
 
         // Tab 2 Page 0 (Danmaku): rows 0,1,2 active, row 2 (opacity) is slider -> 0x47
         c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
@@ -1648,6 +1652,171 @@ class PaletteStateAndPersistenceTest {
         val midV = 1.0f - (XrShared.TRANSPORT_MARGIN_FRAC + barHFrac * 0.5f)
         assertTrue(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, 1.0f).isNaN())
         assertFalse(TransportBar.computeTexX(edgeU, midV, 16.0f / 9.0f, 0.0f, sc12).isNaN())
+    }
+
+    @Test
+    fun floatSliderRowsDragOnlyFromAPressOnTheirOwnTrack() {
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 55f, screenDistM = 2.5f, screenCurvaturePct = 25),
+        )
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val row1Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 1.5f
+        fun frame(x: Float, clickState: Int) = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = x, hoverY = row1Y, clickState = clickState,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        val gapX = (XrShared.PALETTE_ROW_X + 550).toFloat()
+        val chipX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + XrShared.PALETTE_CHIP_W / 2).toFloat()
+        val trackNearX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X).toFloat()
+        val trackMidX = trackNearX + XrShared.PALETTE_FLOAT_SLIDER_W / 2f
+
+        // The 巨幕 chip pressed, then held on across onto the track's near end: the preset's 30 m
+        // stays, it does not jump to the 0.5 m end
+        val on = frame(chipX, 1)
+        assertTrue(on.screenGiantChanged)
+        assertEquals(30f, c.global.screenDistM, 1e-4f)
+        val heldOver = frame(trackNearX, 2)
+        assertFalse(heldOver.screenChanged)
+        assertEquals(30f, c.global.screenDistM, 1e-4f)
+        assertTrue(c.global.screenGiant)
+        frame(trackNearX, 0)
+
+        // Down in the gap between the chip and the track: nothing, before or while held on
+        val gap = frame(gapX, 1)
+        assertFalse(gap.screenChanged)
+        assertFalse(frame(trackNearX, 2).screenChanged)
+        assertFalse(frame(trackMidX, 2).screenChanged)
+        assertEquals(30f, c.global.screenDistM, 1e-4f)
+        frame(trackMidX, 0)
+
+        // Down on the track it drags, and goes on dragging while held (back at 55 deg, 2.5 m
+        // first, where a distance change keeping the width has room either way)
+        c.toggleScreenGiant()
+        assertEquals(2.5f, c.global.screenDistM, 1e-4f)
+        val down = frame(trackMidX, 1)
+        assertTrue(down.screenChanged)
+        val mid = c.global.screenDistM
+        assertTrue(mid > 3f && mid < 10f) // the middle of a 0.5..40 m log track: ~4.5 m
+        val drag = frame(trackNearX, 2)
+        assertTrue(drag.screenChanged)
+        assertTrue(c.global.screenDistM < 2f)
+        frame(trackNearX, 0)
+
+        // A drag that began on one row does not carry onto another page's row under the ray
+        frame(trackMidX, 1)
+        val atMid = c.global.screenDistM
+        c.selectTab(XrShared.PALETTE_TAB_3D)
+        val floatBefore = c.global.floatPct
+        val crossTab = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = trackNearX, hoverY = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 2.5f,
+            clickState = 2, rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(crossTab.changed)
+        assertEquals(floatBefore, c.global.floatPct)
+        assertEquals(atMid, c.global.screenDistM, 1e-4f)
+
+        // The 3D page's 漂浮感 row (自动 chip + short track, row 2) the same: a press in the gap drags nothing
+        val d = PaletteController(initialGlobal = GlobalPaletteSettings(floatAuto = false, floatPct = 30))
+        val row2Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 2.5f
+        fun frame3d(x: Float, clickState: Int) = d.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = x, hoverY = row2Y, clickState = clickState,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        frame3d(gapX, 1)
+        assertFalse(frame3d(trackNearX, 2).changed)
+        assertEquals(30, d.global.floatPct)
+        frame3d(trackNearX, 0)
+        frame3d(trackMidX, 1)
+        assertEquals(25, d.global.floatPct)
+        assertTrue(frame3d(trackNearX, 2).changed)
+        assertEquals(0, d.global.floatPct)
+    }
+
+    @Test
+    fun savedScreenDimsReachThePaletteBeforeThePressMadeOnTheirFrame() {
+        val row1Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 1.5f
+        val row2Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 2.5f
+        val chipX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + XrShared.PALETTE_CHIP_W / 2).toFloat()
+        val curveX = XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W * 0.75f
+
+        // The render thread offers a frame's saved size and distance before its input: one drain
+        // carries both, and a drain with the saved numbers alone says there is no input
+        val mailbox = PaletteInputMailbox()
+        val drained = PaletteDrainedInput()
+        assertTrue(mailbox.offerSavedScreenDims(62f, 7.5f))
+        assertFalse(mailbox.offerFromRenderThread(true, true, false, false, chipX, row1Y, 1, 0, false, 0, 0))
+        assertTrue(mailbox.drainOnWorker(drained))
+        assertTrue(drained.screenDimsSaved)
+        assertEquals(62f, drained.savedFovDeg, 1e-4f)
+        assertEquals(7.5f, drained.savedDistM, 1e-4f)
+        assertTrue(drained.inputFresh)
+        assertEquals(1, drained.clickState)
+        assertTrue(mailbox.offerSavedScreenDims(63f, 8f))
+        assertTrue(mailbox.drainOnWorker(drained))
+        assertTrue(drained.screenDimsSaved)
+        assertEquals(63f, drained.savedFovDeg, 1e-4f)
+        assertFalse(drained.inputFresh)
+        assertEquals(0, drained.clickState)
+        assertEquals(0, drained.rowStep)
+        assertFalse(mailbox.drainOnWorker(drained))
+        // Input alone carries no saved numbers
+        assertTrue(mailbox.offerFromRenderThread(true, true, false, false, chipX, row2Y, 0, 0, false, 0, 0))
+        assertTrue(mailbox.drainOnWorker(drained))
+        assertFalse(drained.screenDimsSaved)
+        assertTrue(drained.inputFresh)
+        // A reset drops saved numbers not yet drained
+        mailbox.offerSavedScreenDims(64f, 9f)
+        mailbox.reset()
+        assertFalse(mailbox.drainOnWorker(drained))
+
+        // On the worker's path: the 巨幕 chip pressed on the frame a stick adjust's glide landed
+        // keeps the landed size and distance as the ones it goes back to (not those from before
+        // the adjust)
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 55f, screenDistM = 2.5f, screenCurvaturePct = 25),
+        )
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val m = PaletteInputMailbox()
+        val d = PaletteDrainedInput()
+        m.offerSavedScreenDims(62f, 7.5f)
+        m.offerFromRenderThread(true, true, false, false, chipX, row1Y, 1, 0, false, 0, 0)
+        assertTrue(m.drainOnWorker(d))
+        val giant = applyDrainedPaletteInput(c, d)
+        assertNotNull(giant)
+        assertTrue(giant!!.screenGiantChanged)
+        assertTrue(c.global.screenGiant)
+        assertEquals(62f, c.global.giantPrevFovDeg, 1e-4f)
+        assertEquals(7.5f, c.global.giantPrevDistM, 1e-4f)
+        // ... so switching it off again goes back to where the adjust left the screen
+        c.toggleScreenGiant()
+        assertEquals(62f, c.global.screenFovDeg, 1e-4f)
+        assertEquals(7.5f, c.global.screenDistM, 1e-4f)
+
+        // A curvature press on such a frame sends the landed size and distance with the new curve
+        val c2 = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 55f, screenDistM = 2.5f, screenCurvaturePct = 25),
+        )
+        c2.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        m.reset()
+        m.offerSavedScreenDims(62f, 7.5f)
+        m.offerFromRenderThread(true, true, false, false, curveX, row2Y, 1, 0, false, 0, 0)
+        assertTrue(m.drainOnWorker(d))
+        val curve = applyDrainedPaletteInput(c2, d)
+        assertNotNull(curve)
+        assertTrue(curve!!.screenChanged)
+        assertFalse(curve.screenGiantChanged)
+        assertNotEquals(25, c2.global.screenCurvaturePct)
+        assertEquals(62f, c2.global.screenFovDeg, 1e-4f)
+        assertEquals(7.5f, c2.global.screenDistM, 1e-4f)
+        // The saved numbers alone: synced, no input applied
+        m.offerSavedScreenDims(64f, 9f)
+        assertTrue(m.drainOnWorker(d))
+        assertNull(applyDrainedPaletteInput(c2, d))
+        assertEquals(64f, c2.global.screenFovDeg, 1e-4f)
+        assertEquals(9f, c2.global.screenDistM, 1e-4f)
     }
 
     @Test

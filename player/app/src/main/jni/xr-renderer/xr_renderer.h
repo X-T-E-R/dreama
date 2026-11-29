@@ -1935,14 +1935,9 @@ typedef struct XrCtx {
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;
     Vec3 adjustDirVec;
-    // A glide a recentre cut short: IN_ADJUST_SAVED goes out on the next input frame
-    int adjustSavePending;
     // What the palette's 巨幕 preset replaced, put back when it is switched off while the
-    // screen still sits where the preset put it (giantAppliedPose)
-    int giantSnapValid;
-    XrPosef giantSnapPose;
-    Vec3 giantSnapFaceRef;
-    XrPosef giantAppliedPose;
+    // screen still sits where the preset put it (screenGiantToggle)
+    ScreenGiantSnap giantSnap;
     Vec3 grabHeadPos;
     int poseNeedsCurveMigration;
     unsigned char* readoutFlipBuf;
@@ -2056,6 +2051,10 @@ typedef struct XrCtx {
         float giantFovDeg;
         float giantDistM;
         float giantCurve;
+        // When each of the two screen commands was queued (localScreenCmdSeq), so a batch
+        // holding both runs them in that order and the later one's numbers stand
+        uint32_t screenDimsSeq;
+        uint32_t screenGiantSeq;
         int pendingHaptic;
         int hasSubtitleState;
         int subtitleVisible;
@@ -2073,6 +2072,8 @@ typedef struct XrCtx {
         float subtitleReserveFrac;
         int subtitleAuthoredTop;
     } localPending;
+    // Numbers the screen commands as they are queued (under localCmdLock, never reset)
+    uint32_t localScreenCmdSeq;
 
     // depth3d G2: passthrough dimmer layer ("调暗" environment, 1 quad layer)
     XrSwapchain dimmerSwapchain;

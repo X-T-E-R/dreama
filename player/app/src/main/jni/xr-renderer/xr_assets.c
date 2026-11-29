@@ -1390,8 +1390,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteRowMask(JNIEnv* env,
     }
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.hasRowMask = 1;
-    // Bits 0..3: adjustable rows; bits 4..7: continuous slider rows (§6.3 near-ray drag vs release-lock)
-    ctx->localPending.rowMask = mask & 0xFF;
+    // Bits 0..3: adjustable rows; bits 4..7: continuous slider rows (§6.3 near-ray drag vs
+    // release-lock); bits 8..11: which of those have a chip and a short track
+    ctx->localPending.rowMask = mask & 0xFFF;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
@@ -1557,11 +1558,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenDimensions(JNIEn
     ctx->localPending.screenFovDeg = fovDeg;
     ctx->localPending.screenDistM = distM;
     ctx->localPending.screenCurve = curvature;
+    ctx->localPending.screenDimsSeq = ++ctx->localScreenCmdSeq;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
 // Enqueues the palette's 巨幕 preset: on with its dimensions, off with the ones it replaced.
-// Applied on the render thread after any plain dimensions queued with it.
+// Applied on the render thread in the order sent relative to plain dimensions queued with it.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenGiant(JNIEnv* env,
                                                                      jobject thiz,
@@ -1580,6 +1582,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenGiant(JNIEnv* en
     ctx->localPending.giantFovDeg = fovDeg;
     ctx->localPending.giantDistM = distM;
     ctx->localPending.giantCurve = curvature;
+    ctx->localPending.screenGiantSeq = ++ctx->localScreenCmdSeq;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 

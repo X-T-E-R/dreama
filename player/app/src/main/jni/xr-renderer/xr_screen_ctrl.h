@@ -348,6 +348,12 @@ typedef struct {
     ScreenAxisMotion sizeMotion;
     ScreenAxisMotion distMotion;
     int adjustGliding;
+    // A palette press asked the glide to land (screenInputRequestGlideCommit): the next step
+    // commits it, saved there, before anything else
+    int glideCommitRequested;
+    // A glide something else stopped where it was (screenInputStopGlideSaveNext): the next step
+    // reports the save of the screen as it then reads (adjustSavedInPlace)
+    int restSavePending;
 
     Vec3 handOrigin;
     float handAxisOriginFov;
@@ -407,6 +413,9 @@ typedef struct {
     int adjustGliding;
     int adjustStarted;
     int adjustSaved;
+    // Saved as the screen reads now (fovDeg / distM are the frame's own), not placed from them:
+    // a glide a recentre stopped, which has already turned the screen round
+    int adjustSavedInPlace;
     int adjustUndone;
     int adjustAxis;
     int sphereDragActive;
@@ -954,10 +963,21 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                      ScreenInputResult* out);
 // The stick adjust is placing the screen: held (adjustActive) or let go and still gliding.
 int screenInputAdjustHoldsScreen(const ScreenInputState* st);
-// Something else has just set the screen's size, distance or place (the palette, a recentre,
-// focus going): a glide still running stops where it is, without the save it would have made
-// on landing. Returns 1 if one was running.
+// Something else has just set the screen's size, distance or place (the palette's numbers, the
+// 巨幕 preset): a glide still running stops where it is, without the save it would have made on
+// landing. Returns 1 if one was running.
 int screenInputStopGlide(ScreenInputState* st);
+// A recentre turning the screen round: a glide still running stops where it is, and the next
+// step saves the screen as it reads then (adjustSavedInPlace; it is not placed again from the
+// adjust's old bearing). Returns 1 if one was running.
+int screenInputStopGlideSaveNext(ScreenInputState* st);
+// Focus going: a glide still running lands where it is now, and *fovDeg / *distM are what to
+// save (B can no longer undo it). Returns 1 if one was running, 0 (and nothing written) if not.
+int screenInputLandGlide(ScreenInputState* st, float* fovDeg, float* distM);
+// A palette press or step while the glide runs (paletteGlueOutIsEdit): the next step lands it
+// where it is and saves it there first (adjustSaved, on the press's own frame), so the press
+// edits the screen where it came to rest. Returns 1 if one was running.
+int screenInputRequestGlideCommit(ScreenInputState* st);
 
 // The far 巨幕 placement: distM out on the bearing the screen is on now as seen from head
 // (its own facing when it is straight above or below), raised elevDeg above the eye and turned
@@ -965,5 +985,29 @@ int screenInputStopGlide(ScreenInputState* st);
 // faceRef, and the roll, kept); otherwise it keeps its own pitch and roll.
 XrPosef screenGiantPose(XrPosef current, Vec3 head, Vec3 faceRef, float distM, float elevDeg,
                         int faceActive);
+
+// The 巨幕 preset's way back: the pose (and face reference) it replaced, and the pose it put
+// the screen at, which tells whether anything has moved the screen since
+typedef struct {
+    int valid;
+    XrPosef pose;
+    Vec3 faceRef;
+    XrPosef appliedPose;
+} ScreenGiantSnap;
+
+// Within a millimetre and a hair of rotation: still where the preset put it
+int screenPoseNear(XrPosef a, XrPosef b);
+
+// The 巨幕 preset going on or off outside a room, distM the distance it asks for. On: the far
+// giant pose; the pose it replaces is kept in snap, unless this is a repeat while the screen still
+// sits where the last one put it (the first snapshot stays). Off: back to the kept pose when
+// nothing has moved the screen since, otherwise level with the eye on the bearing it is on now;
+// the snapshot is spent either way. *faceRef follows (the head, while faceActive turns it to it).
+XrPosef screenGiantToggle(ScreenGiantSnap* snap, int on, XrPosef current, Vec3* faceRef,
+                          Vec3 head, float distM, int faceActive);
+
+// Two screen commands queued in one batch run in the order they were sent, from the sequence
+// numbers given them when queued (wrapping): 1 when the 巨幕 one was sent before the dimensions
+int screenLocalCmdGiantFirst(uint32_t dimsSeq, uint32_t giantSeq);
 
 #endif

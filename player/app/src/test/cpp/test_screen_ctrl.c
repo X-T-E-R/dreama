@@ -4958,6 +4958,401 @@ static void testGiantPlacementPose(void) {
     CHECK_NEAR(sqrtf(vecDot(rf, rf)), SCREEN_DIST_MAX_M, 1e-3f);
 }
 
+// A trigger adjust from f: the stick held at (sx, sy) for n frames of stepMs, then the trigger
+// and the stick let go together. It is gliding on return.
+static void startGlide(ScreenInputState* st, ScreenInputFrame* f, ScreenInputResult* res,
+                       float sx, float sy, int n, int stepMs) {
+    f->triggerDown = 1;
+    screenInputStep(st, f, res);
+    for (int i = 0; i < n; i++) {
+        f->nowNs += MS(stepMs);
+        f->rStickX = sx;
+        f->rStickY = sy;
+        screenInputStep(st, f, res);
+    }
+    f->triggerDown = 0;
+    f->rStickX = 0.0f;
+    f->rStickY = 0.0f;
+    f->nowNs += MS(stepMs);
+    screenInputStep(st, f, res);
+}
+
+static void testGlideLandsBeforeAPaletteEditADragOrANewAdjust(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+    ScreenInputFrame f;
+    int saves;
+
+    // A palette press (a poke here: the screen sees no trigger) asks the glide to land: the next
+    // step saves it where the last frame had it, before the press is heard
+    screenInputInit(&st);
+    f = baseFrame(MS(20000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustGliding == 1);
+    CHECK(res.adjustSaved == 0);
+    float fovAtPress = res.fovDeg;
+    float distAtPress = res.distM;
+    CHECK(fovAtPress > 52.0f); // the adjust's size, not the 50 it started from
+    CHECK(screenInputRequestGlideCommit(&st) == 1);
+    f.paletteOpen = 1;
+    f.target = SCREEN_TARGET_PALETTE_ROW;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.adjustActive == 0);
+    CHECK(res.adjustUndone == 0);
+    CHECK_NEAR(res.fovDeg, fovAtPress, 1e-5f);
+    CHECK_NEAR(res.distM, distAtPress, 1e-5f);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    // From then on the frame's own numbers (where the glue put it), and no second save
+    f.curFovDeg = res.fovDeg;
+    f.curDistM = res.distM;
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.fovDeg, fovAtPress, 1e-5f);
+    // Nothing gliding: nothing to land
+    CHECK(screenInputRequestGlideCommit(&st) == 0);
+    CHECK(screenInputRequestGlideCommit(NULL) == 0);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 0);
+
+    // The palette's numbers overtaking the request (StopGlide) drop it with the glide
+    screenInputInit(&st);
+    f = baseFrame(MS(22000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(screenInputRequestGlideCommit(&st) == 1);
+    CHECK(screenInputStopGlide(&st) == 1);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 0);
+    CHECK(res.adjustSavedInPlace == 0);
+
+    // A palette row the stick steps while it glides lands it first, on the same frame
+    screenInputInit(&st);
+    f = baseFrame(MS(24000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    f.paletteOpen = 1;
+    f.target = SCREEN_TARGET_PALETTE_ROW;
+    f.nowNs += MS(11);
+    f.rStickX = 1.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.paletteRowStep == 1);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.fovDeg > 52.0f);
+    float fovStepped = res.fovDeg;
+    f.curFovDeg = res.fovDeg;
+    f.rStickX = 0.0f;
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.fovDeg, fovStepped, 1e-5f);
+    // ... and so does the stick click resetting a row
+    screenInputInit(&st);
+    f = baseFrame(MS(26000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 0.0f, 1.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    f.paletteOpen = 1;
+    f.target = SCREEN_TARGET_PALETTE_ROW;
+    f.rStickClick = 1;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.paletteRowReset == 1);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.distM > 3.2f);
+
+    // The grip held on the picture through a trigger adjust takes it as a drag again when the
+    // trigger is let go: the glide lands first, saved, and the drag holds that distance
+    screenInputInit(&st);
+    f = baseFrame(MS(28000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.sphereDragActive == 1);
+    f.nowNs += MS(11);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickY = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(st.adjustByGrip == 0);
+    CHECK(res.sphereDragActive == 0);
+    float distHeld = res.distM;
+    CHECK(distHeld > 3.2f);
+    f.triggerDown = 0;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.sphereDragActive == 1);
+    float distSaved = res.distM;
+    CHECK(distSaved >= distHeld - 1e-4f);
+    f.curDistM = distSaved;
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+        CHECK(res.sphereDragActive == 1);
+        CHECK(res.adjustGliding == 0);
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.distM, distSaved, 1e-5f);
+
+    // The trigger let go with the stick still pushed and the grip still held: the trigger
+    // adjust's glide lands and is saved first, and the grip's adjust starts on the next frame
+    // from there, so B then undoes the grip's adjust alone
+    screenInputInit(&st);
+    f = baseFrame(MS(32000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs += MS(11);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(st.adjustByGrip == 0);
+    float fovTrigHeld = res.fovDeg;
+    f.triggerDown = 0;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustStarted == 0);
+    CHECK(res.adjustActive == 0);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.sphereDragActive == 0); // not a drag on the frame between
+    CHECK(res.seekDeltaSec == 0);
+    float fovLanded = res.fovDeg;
+    CHECK(fovLanded >= fovTrigHeld - 1e-4f);
+    f.curFovDeg = res.fovDeg; // what the glue put the screen at
+    f.curDistM = res.distM;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustStarted == 1);
+    CHECK(res.adjustActive == 1);
+    CHECK(res.adjustSaved == 0);
+    CHECK(st.adjustByGrip == 1);
+    CHECK_NEAR(st.preAdjustFovDeg, fovLanded, 1e-5f);
+    for (int i = 0; i < 10; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.fovDeg > fovLanded + 0.5f);
+    f.nowNs += MS(11);
+    f.btnB = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustUndone == 1);
+    CHECK_NEAR(res.fovDeg, fovLanded, 1e-5f);
+
+    // The same with the grip's own adjust glided off and the trigger held, stick pushed again
+    screenInputInit(&st);
+    f = baseFrame(MS(36000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(st.adjustByGrip == 1);
+    f.gripDown = 0;
+    f.rStickX = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustGliding == 1);
+    f.nowNs += MS(11);
+    f.triggerDown = 1; // the press itself lands it
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+}
+
+static void testLandGlideAndRecentreSaveInPlace(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+    ScreenInputFrame f;
+
+    // Focus going: the glide lands where it is and the caller saves those numbers
+    screenInputInit(&st);
+    f = baseFrame(MS(40000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 0.0f, 1.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    float fl = -1.0f, dl = -1.0f;
+    CHECK(screenInputLandGlide(&st, &fl, &dl) == 1);
+    CHECK_NEAR(fl, res.fovDeg, 1e-5f);
+    CHECK_NEAR(dl, res.distM, 1e-5f);
+    CHECK(dl > 3.2f);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    fl = -1.0f;
+    dl = -1.0f;
+    CHECK(screenInputLandGlide(&st, &fl, &dl) == 0);
+    CHECK(fl == -1.0f && dl == -1.0f);
+    CHECK(screenInputLandGlide(NULL, &fl, &dl) == 0);
+    f.curFovDeg = res.fovDeg;
+    f.curDistM = res.distM;
+    int saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved + res.adjustSavedInPlace;
+    }
+    CHECK(saves == 0);
+    // Out on the range's far end mid glide: the numbers handed back are the range's
+    st.adjustGliding = 1;
+    st.adjustDistM = 99.0f;
+    CHECK(screenInputLandGlide(&st, &fl, &dl) == 1);
+    CHECK_NEAR(dl, SCREEN_DIST_MAX_M, 1e-5f);
+    CHECK(screenInputLandGlide(&st, NULL, NULL) == 0);
+
+    // A recentre stopping it: the next step saves the screen as it then reads (turned round,
+    // not placed again from the adjust's old bearing)
+    screenInputInit(&st);
+    f = baseFrame(MS(44000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    CHECK(screenInputStopGlideSaveNext(&st) == 1);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    f.curFovDeg = 57.5f;
+    f.curDistM = 3.4f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 1);
+    CHECK(res.adjustSaved == 0);
+    CHECK(res.adjustGliding == 0);
+    CHECK_NEAR(res.fovDeg, 57.5f, 1e-4f);
+    CHECK_NEAR(res.distM, 3.4f, 1e-4f);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 0);
+    // Nothing gliding: nothing to save
+    CHECK(screenInputStopGlideSaveNext(&st) == 0);
+    CHECK(screenInputStopGlideSaveNext(NULL) == 0);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 0);
+    // A grab taking the screen on that next frame does not lose the save
+    screenInputInit(&st);
+    f = baseFrame(MS(48000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(screenInputStopGlideSaveNext(&st) == 1);
+    f.externalGrabActive = 1;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 1);
+    CHECK(res.adjustSaved == 0);
+}
+
+static void testGiantToggleSnapshotAndLocalCmdOrder(void) {
+    Vec3 head = { 0.2f, 0.1f, -0.3f };
+    XrPosef cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.orientation.w = 1.0f;
+    cur.position.x = head.x;
+    cur.position.y = head.y;
+    cur.position.z = head.z - 3.0f;
+    const Vec3 faceRef0 = { 0.0f, 0.0f, 0.0f };
+    ScreenGiantSnap snap;
+    memset(&snap, 0, sizeof(snap));
+    Vec3 faceRef = faceRef0;
+
+    // On: the far giant pose, what it replaced kept, the face reference turned to the head
+    XrPosef on = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    XrPosef want = screenGiantPose(cur, head, faceRef0, SCREEN_GIANT_DIST_M, SCREEN_GIANT_ELEV_DEG, 1);
+    CHECK(memcmp(&on, &want, sizeof(on)) == 0);
+    CHECK(snap.valid == 1);
+    CHECK(memcmp(&snap.pose, &cur, sizeof(cur)) == 0);
+    CHECK(memcmp(&snap.appliedPose, &on, sizeof(on)) == 0);
+    CHECK(snap.faceRef.x == faceRef0.x && snap.faceRef.y == faceRef0.y && snap.faceRef.z == faceRef0.z);
+    CHECK(faceRef.x == head.x && faceRef.y == head.y && faceRef.z == head.z);
+    // Off while it still sits there: exactly what it replaced, face reference and all
+    XrPosef off = screenGiantToggle(&snap, 0, on, &faceRef, head, 3.0f, 1);
+    CHECK(memcmp(&off, &cur, sizeof(off)) == 0);
+    CHECK(faceRef.x == faceRef0.x && faceRef.y == faceRef0.y && faceRef.z == faceRef0.z);
+    CHECK(snap.valid == 0);
+
+    // On again while still on it keeps the first snapshot, and off goes back to that
+    faceRef = faceRef0;
+    XrPosef on1 = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    XrPosef on2 = screenGiantToggle(&snap, 1, on1, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    CHECK(screenPoseNear(on1, on2) == 1);
+    CHECK(memcmp(&snap.pose, &cur, sizeof(cur)) == 0);
+    off = screenGiantToggle(&snap, 0, on2, &faceRef, head, 3.0f, 1);
+    CHECK(memcmp(&off, &cur, sizeof(off)) == 0);
+    CHECK(faceRef.x == faceRef0.x && faceRef.y == faceRef0.y && faceRef.z == faceRef0.z);
+
+    // Moved since: off puts it level with the eye at the distance asked, on the bearing it is
+    // on now, and the snapshot is spent
+    faceRef = faceRef0;
+    on1 = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    XrPosef moved = on1;
+    moved.position.x += 4.0f;
+    off = screenGiantToggle(&snap, 0, moved, &faceRef, head, 3.0f, 1);
+    CHECK(snap.valid == 0);
+    Vec3 rel = vecSub((Vec3){ off.position.x, off.position.y, off.position.z }, head);
+    CHECK_NEAR(sqrtf(vecDot(rel, rel)), 3.0f, 1e-3f);
+    CHECK_NEAR(rel.y, 0.0f, 1e-3f);
+    CHECK(rel.x > 0.2f); // its new bearing, not the old pose's straight ahead
+    CHECK(screenPoseNear(off, cur) == 0);
+    CHECK(faceRef.x == head.x && faceRef.y == head.y && faceRef.z == head.z);
+    // ... and an on after a move takes a new snapshot
+    faceRef = faceRef0;
+    on1 = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    moved = on1;
+    moved.position.x += 4.0f;
+    screenGiantToggle(&snap, 1, moved, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    CHECK(memcmp(&snap.pose, &moved, sizeof(moved)) == 0);
+
+    // Face viewer off leaves the face reference alone; past the range it stays on its far end
+    memset(&snap, 0, sizeof(snap));
+    faceRef = faceRef0;
+    on = screenGiantToggle(&snap, 1, cur, &faceRef, head, 90.0f, 0);
+    CHECK(faceRef.x == faceRef0.x && faceRef.y == faceRef0.y && faceRef.z == faceRef0.z);
+    rel = vecSub((Vec3){ on.position.x, on.position.y, on.position.z }, head);
+    CHECK_NEAR(sqrtf(vecDot(rel, rel)), SCREEN_DIST_MAX_M, 1e-3f);
+
+    // Near: within a millimetre and a hair of rotation
+    XrPosef p = cur;
+    CHECK(screenPoseNear(p, cur) == 1);
+    p.position.x += 5e-4f;
+    CHECK(screenPoseNear(p, cur) == 1);
+    p.position.x += 1e-3f;
+    CHECK(screenPoseNear(p, cur) == 0);
+    p = cur;
+    p.orientation.y += 2e-4f;
+    CHECK(screenPoseNear(p, cur) == 0);
+
+    // Two screen commands in one batch run in the order sent, the counter wrapping
+    CHECK(screenLocalCmdGiantFirst(5u, 4u) == 1);
+    CHECK(screenLocalCmdGiantFirst(4u, 5u) == 0);
+    CHECK(screenLocalCmdGiantFirst(1u, 0xFFFFFFFFu) == 1);
+    CHECK(screenLocalCmdGiantFirst(0xFFFFFFFFu, 2u) == 0);
+    CHECK(screenLocalCmdGiantFirst(7u, 7u) == 0);
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -5000,5 +5395,8 @@ int main(void) {
     testGlideLandsOnDetentsAheadAndStopsAtLimits();
     testGlideUndoCommitAndHandOff();
     testGiantPlacementPose();
+    testGlideLandsBeforeAPaletteEditADragOrANewAdjust();
+    testLandGlideAndRecentreSaveInPlace();
+    testGiantToggleSnapshotAndLocalCmdOrder();
     return checksDone("xr_screen_ctrl");
 }

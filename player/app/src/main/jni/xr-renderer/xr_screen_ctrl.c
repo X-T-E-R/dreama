@@ -2698,6 +2698,51 @@ int screenInputStopGlide(ScreenInputState* st) {
     }
     clearMotion(st);
     st->adjustAxis = ADJUST_AXIS_NONE;
+    st->glideCommitRequested = 0;
+    return 1;
+}
+
+int screenInputStopGlideSaveNext(ScreenInputState* st) {
+    if (!screenInputStopGlide(st)) {
+        return 0;
+    }
+    st->restSavePending = 1;
+    return 1;
+}
+
+int screenInputLandGlide(ScreenInputState* st, float* fovDeg, float* distM) {
+    if (st == NULL || !st->adjustGliding) {
+        return 0;
+    }
+    st->adjustFovDeg = screenClampDistFov(st->adjustFovDeg);
+    st->adjustDistM = screenClampDist(st->adjustDistM);
+    if (fovDeg != NULL) {
+        *fovDeg = st->adjustFovDeg;
+    }
+    if (distM != NULL) {
+        *distM = st->adjustDistM;
+    }
+    screenInputStopGlide(st);
+    return 1;
+}
+
+int screenInputRequestGlideCommit(ScreenInputState* st) {
+    if (st == NULL || !st->adjustGliding) {
+        return 0;
+    }
+    st->glideCommitRequested = 1;
+    return 1;
+}
+
+// A held trigger / grip going on to a new stick adjust while the last one still glides: that
+// glide lands where it is and is saved there first, and the new adjust starts on the next frame
+// from the saved screen (so its B undo goes back there, not to before the glide). Returns 1 if
+// it landed one, and the caller then waits a frame.
+static int landGlideBeforeAdjust(ScreenInputState* st, ScreenInputResult* out) {
+    if (!st->adjustGliding) {
+        return 0;
+    }
+    commitGlide(st, out);
     return 1;
 }
 
@@ -2834,6 +2879,21 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         st->adjustFovDeg = screenClampDistFov(in->curFovDeg);
         st->adjustDistM = screenClampDist(in->curDistM);
     }
+    if (st->restSavePending) {
+        // A glide a recentre stopped: saved as the screen now reads, as this frame's numbers
+        st->restSavePending = 0;
+        if (!st->adjustActive && !st->adjustGliding) {
+            out->adjustSavedInPlace = 1;
+        }
+    }
+    if (st->glideCommitRequested) {
+        // A palette press this frame: the glide lands where the last frame put it, saved there,
+        // before the press is heard
+        st->glideCommitRequested = 0;
+        if (st->adjustGliding) {
+            commitGlide(st, out);
+        }
+    }
 
     // Mutual exclusion with external bar-move / corner-resize grab: never start
     // screen adjust or fire stale trigger/grip releases when an external grab
@@ -2878,6 +2938,9 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     float rx = in->rStickX;
     float ry = in->rStickY;
     float rStickMax = fabsf(rx) > fabsf(ry) ? fabsf(rx) : fabsf(ry);
+    // A held trigger / grip went on to a new adjust this frame, after landing a glide first: it
+    // starts next frame, and the grip is not a drag meanwhile
+    int adjustDeferred = 0;
 
     // 1. B button priority (Rule 10):
     //    adjust undo -> close card -> close palette -> double-B exit
@@ -2956,8 +3019,13 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             if (in->triggerAdjustEnabled && !in->inRoom && !st->adjustActive
                     && (in->nowNs - st->trigDownNs) >= SCREEN_CLICK_HOLD_NS) {
                 if (st->trigMaxDriftDeg < SCREEN_HAND_DRIFT_MAX_DEG) {
-                    st->trigState = SCREEN_HOLD_ADJUSTING;
-                    startAdjust(st, in, 0, 1, out);
+                    if (landGlideBeforeAdjust(st, out)) {
+                        adjustDeferred = 1;
+                    }
+                    else {
+                        st->trigState = SCREEN_HOLD_ADJUSTING;
+                        startAdjust(st, in, 0, 1, out);
+                    }
                 }
                 else {
                     st->trigState = SCREEN_HOLD_CANCELLED;
@@ -2976,8 +3044,13 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                     && !st->trigPrePushed) {
                 if (rStickMax > SCREEN_STICK_DEADZONE) {
                     // F4d: enter adjust as soon as stick leaves deadzone (0.25)
-                    st->trigState = SCREEN_HOLD_ADJUSTING;
-                    startAdjust(st, in, 0, 0, out);
+                    if (landGlideBeforeAdjust(st, out)) {
+                        adjustDeferred = 1;
+                    }
+                    else {
+                        st->trigState = SCREEN_HOLD_ADJUSTING;
+                        startAdjust(st, in, 0, 0, out);
+                    }
                 }
                 else if (st->trigState == SCREEN_HOLD_ON_SCREEN && !st->trigStickLeftDz
                          && (in->nowNs - st->trigDownNs) >= SCREEN_CLICK_HOLD_NS) {
@@ -3028,8 +3101,13 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             st->gripPrePushed = 0;
         }
         if (!st->gripPrePushed && !st->adjustActive && rStickMax > SCREEN_STICK_DEADZONE) {
-            st->gripState = SCREEN_GRIP_ADJUSTING;
-            startAdjust(st, in, 1, 0, out);
+            if (landGlideBeforeAdjust(st, out)) {
+                adjustDeferred = 1;
+            }
+            else {
+                st->gripState = SCREEN_GRIP_ADJUSTING;
+                startAdjust(st, in, 1, 0, out);
+            }
         }
     }
 
@@ -3180,12 +3258,22 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         }
     }
 
+    // The grip held through a trigger adjust's release takes the screen as a drag again: the
+    // glide lands where it is first, saved there, and the drag picks it up from that (a drag
+    // over a glide would hold it where the glide began, and the save would say otherwise)
+    int sphereDrag = (!st->adjustActive && st->gripState == SCREEN_GRIP_SPHERE
+                      && !st->gripPrePushed && !adjustDeferred) ? 1 : 0;
+    if (st->adjustGliding && (sphereDrag || out->paletteRowStep != 0 || out->paletteRowReset)) {
+        // ... and so does a palette row the stick steps or resets meanwhile, so the step edits
+        // the screen where it is now
+        commitGlide(st, out);
+    }
+
     // Populate outputs
     out->adjustActive = st->adjustActive;
     out->adjustGliding = st->adjustGliding;
     out->adjustAxis = st->adjustAxis;
-    out->sphereDragActive = (!st->adjustActive && st->gripState == SCREEN_GRIP_SPHERE
-                             && !st->gripPrePushed) ? 1 : 0;
+    out->sphereDragActive = sphereDrag;
     // The bar stays away until the screen it sits on has come to rest
     out->hideControlBar = (st->adjustActive || st->adjustGliding) ? 1 : 0;
     out->paletteDimmed = (st->adjustActive && in->paletteOpen) ? 1 : 0;
@@ -3262,4 +3350,50 @@ XrPosef screenGiantPose(XrPosef current, Vec3 head, Vec3 faceRef, float distM, f
                 yaw, clampf(screenPosePitch(current.orientation), -1.52f, 1.52f), roll);
     }
     return out;
+}
+
+int screenPoseNear(XrPosef a, XrPosef b) {
+    return fabsf(a.position.x - b.position.x) < 1e-3f
+            && fabsf(a.position.y - b.position.y) < 1e-3f
+            && fabsf(a.position.z - b.position.z) < 1e-3f
+            && fabsf(a.orientation.x - b.orientation.x) < 1e-4f
+            && fabsf(a.orientation.y - b.orientation.y) < 1e-4f
+            && fabsf(a.orientation.z - b.orientation.z) < 1e-4f
+            && fabsf(a.orientation.w - b.orientation.w) < 1e-4f;
+}
+
+XrPosef screenGiantToggle(ScreenGiantSnap* snap, int on, XrPosef current, Vec3* faceRef,
+                          Vec3 head, float distM, int faceActive) {
+    float dist = screenClampDist(distM);
+    XrPosef pose;
+    if (on) {
+        // A repeat while it is still where the last one put it keeps the first snapshot
+        if (!(snap->valid && screenPoseNear(snap->appliedPose, current))) {
+            snap->valid = 1;
+            snap->pose = current;
+            snap->faceRef = *faceRef;
+        }
+        pose = screenGiantPose(current, head, *faceRef, dist, SCREEN_GIANT_ELEV_DEG, faceActive);
+        if (faceActive) {
+            *faceRef = head;
+        }
+        snap->appliedPose = pose;
+        return pose;
+    }
+    if (snap->valid && screenPoseNear(snap->appliedPose, current)) {
+        pose = snap->pose;
+        *faceRef = snap->faceRef;
+    }
+    else {
+        pose = screenGiantPose(current, head, *faceRef, dist, 0.0f, faceActive);
+        if (faceActive) {
+            *faceRef = head;
+        }
+    }
+    snap->valid = 0;
+    return pose;
+}
+
+int screenLocalCmdGiantFirst(uint32_t dimsSeq, uint32_t giantSeq) {
+    return (int32_t)(giantSeq - dimsSeq) < 0 ? 1 : 0;
 }

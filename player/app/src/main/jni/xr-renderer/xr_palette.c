@@ -2350,11 +2350,14 @@ static int isSliderPressAt(int rowMask, int rowIdx, float px) {
     if ((sliderBits & (1 << rowIdx)) == 0) {
         return 0;
     }
-    // Slider track spans localX [520..816] inside row (row starts at PALETTE_ROW_X = 32);
-    // allow +/- 12 px thumb radius matching PaletteState.kt hitTest.
+    // Only the track itself takes a drag: localX (the row starts at PALETTE_ROW_X) on a full
+    // slider's [520..816], or on the short one beside a chip (bits 8..11: [600..816], the chip
+    // before it a click), with the +/- 12 px thumb radius of PaletteState.kt hitTest
+    int shortTrack = (((rowMask >> 8) & 0x0F) & (1 << rowIdx)) != 0;
+    float x0 = (float)(shortTrack ? PALETTE_FLOAT_SLIDER_OFFSET_X : PALETTE_SLIDER_OFFSET_X);
+    float w = (float)(shortTrack ? PALETTE_FLOAT_SLIDER_W : PALETTE_SLIDER_W);
     float localX = px - (float)PALETTE_ROW_X;
-    return (localX >= (float)(PALETTE_SLIDER_OFFSET_X - 12)
-            && localX <= (float)(PALETTE_SLIDER_OFFSET_X + PALETTE_SLIDER_W + 12)) ? 1 : 0;
+    return (localX >= x0 - 12.0f && localX <= x0 + w + 12.0f) ? 1 : 0;
 }
 
 static void tryPostFadeSwallow(const PaletteState* st, const PalettePostGlueIn* in,
@@ -2390,6 +2393,10 @@ static int probeCandidateNearRay(const PaletteState* st, XrPosef palettePose,
         return 0;
     }
     return (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) ? 1 : 0;
+}
+
+int paletteGlueOutIsEdit(const PalettePostGlueOut* out) {
+    return (out != NULL && (out->clickState == 1 || out->rowStep != 0)) ? 1 : 0;
 }
 
 void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PalettePostGlueOut* out) {

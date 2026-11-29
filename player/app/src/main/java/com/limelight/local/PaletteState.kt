@@ -542,6 +542,11 @@ class PaletteController(
     private var sizeSliderDragActive: Boolean = false
     private var sizeSliderStartFov: Float = ScreenReadout.FOV_DEFAULT_DEG
     private var sizeSliderStartFrac: Float = 0.0f
+    // The slider track the trigger went down on (tab, page, row), or row -1: a held trigger
+    // drags only a track it was pressed on, never one it reached from a chip or a label
+    private var sliderDragTab: Int = -1
+    private var sliderDragPage: Int = -1
+    private var sliderDragRow: Int = -1
 
     /** Effective 3D strength (OFF when AI depth model failed in AUTO mode so UI matches actual flat output). */
     val effectiveStrength: DepthStrength
@@ -1259,12 +1264,27 @@ class PaletteController(
         return mask
     }
 
+    /** Of the slider rows, those that are a chip and a short track (FLOAT_SLIDER). */
+    fun floatSliderRowMask(): Int {
+        var mask = 0
+        val page = activePage
+        for (r in 0 until XrShared.PALETTE_MAX_ROWS) {
+            if (isRowAdjustable(activeTab, page, r) && rowKind(activeTab, page, r) == RowControlKind.FLOAT_SLIDER) {
+                mask = mask or (1 shl r)
+            }
+        }
+        return mask
+    }
+
     /**
-     * Packed 8-bit row mask passed to native `nativeSetPaletteRowMask`:
+     * Packed 12-bit row mask passed to native `nativeSetPaletteRowMask`:
      * bits 0..3 = adjustable rows (`activeRowMask`), bits 4..7 = continuous slider rows (`sliderRowMask`)
-     * so native §6.3 near-ray distinguishes immediate slider drag from 32 px release-lock discrete clicks.
+     * so native §6.3 near-ray distinguishes immediate slider drag from 32 px release-lock discrete clicks,
+     * bits 8..11 = those of them whose track is the short one beside a chip (`floatSliderRowMask`), so
+     * a press on the chip or the gap before the track is a click there rather than a drag.
      */
-    fun nativeRowMask(): Int = (activeRowMask() and 0x0F) or ((sliderRowMask() and 0x0F) shl 4)
+    fun nativeRowMask(): Int = (activeRowMask() and 0x0F) or ((sliderRowMask() and 0x0F) shl 4) or
+        ((floatSliderRowMask() and 0x0F) shl 8)
 
     fun isRowAdjustable(tab: Int, page: Int, row: Int): Boolean = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
@@ -1641,6 +1661,7 @@ class PaletteController(
             dmWidthCapLimitLatched = false
             screenDistFovLimitLatched = false
             sizeSliderDragActive = false
+            sliderDragRow = -1
             return PaletteActionResult()
         }
         if (clickState != 2) {
@@ -1649,6 +1670,7 @@ class PaletteController(
         }
         if (clickState == 0) {
             sizeSliderDragActive = false
+            sliderDragRow = -1
         }
 
         hover = hitTest(hoverX, hoverY)
@@ -1663,9 +1685,14 @@ class PaletteController(
 
         val curHover = hover
         if (clickState == 1) {
+            // Taken before the click, which may change the page under it
+            val pressedTrack = curHover is PaletteHover.Row && curHover.onSlider
+            sliderDragTab = activeTab
+            sliderDragPage = activePage
+            sliderDragRow = if (pressedTrack) (curHover as PaletteHover.Row).index else -1
             acc = merge(acc, handleClick(curHover, hoverX))
-        } else if (clickState == 2 && curHover is PaletteHover.Row) {
-            // Continuous slider drag while controller trigger is held
+        } else if (clickState == 2 && curHover is PaletteHover.Row && isSliderDragOf(curHover.index)) {
+            // Continuous slider drag while controller trigger is held, on the track it went down on
             acc = merge(acc, handleSliderDrag(curHover.index, hoverX))
         }
 
@@ -1679,6 +1706,9 @@ class PaletteController(
 
         return acc
     }
+
+    private fun isSliderDragOf(row: Int): Boolean =
+        sliderDragRow >= 0 && row == sliderDragRow && activeTab == sliderDragTab && activePage == sliderDragPage
 
     private fun handleClick(target: PaletteHover, px: Float): PaletteActionResult = when (target) {
         is PaletteHover.Tab -> selectTab(target.index)
