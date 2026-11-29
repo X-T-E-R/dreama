@@ -3529,6 +3529,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 reportDrawn = drawn.key;
                 LimeLog.info("Report sheet drawn in " + drawn.ms + " ms, off the frame loop");
             }
+            else if (drawn.opening == reportOpening && drawn.pixels == null) {
+                // A drawing that failed is not tried again for the same content,
+                // or every frame would start another thread that fails the same way
+                reportDrawn = drawn.key;
+            }
         }
         if (zone < 0) {
             return;
