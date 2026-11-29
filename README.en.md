@@ -24,7 +24,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 - **DLNA**: cast from phone video apps.
 - **AirPlay** screen mirroring from iPad and iPhone.
 - **PC streaming** based on Moonlight, with the macOS companion app *depth3d Host* (built-in streaming engine, system audio, PIN-less pairing).
-- **Plugins**: third-party sources run in a QuickJS sandbox (`plugins/`, `tools/plugin-kit/`, [docs/plugin-dev.md](docs/plugin-dev.md)).
+- **Plugins**: third-party sources run in a QuickJS sandbox (`plugins/`, `tools/plugin-kit/`, [docs/plugin-dev.md](docs/plugin-dev.md)). Plugins in their own repositories: [Bilibili](https://github.com/yexrob/dreama-plugin-bilibili).
 
 **Cinema**
 - Poster wall home, library, continue watching and federated search.

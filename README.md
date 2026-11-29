@@ -39,7 +39,7 @@ Dreama 运行在 VR 头显上（目前主要是 PICO 4）。本机视频、NAS�
 - **DLNA 投屏**：手机上的 B 站、爱奇艺等 App 点「投屏」即可。
 - **AirPlay 屏幕镜像**：iPad / iPhone 控制中心选 Dreama。
 - **电脑串流**：基于 Moonlight，配套 Mac 伴侣应用 *depth3d Host*（内置串流引擎、系统声音、免 PIN 配对）。
-- **插件**：QuickJS 沙箱运行的第三方播放源插件（示例和开发工具在 `plugins/`、`tools/plugin-kit/`，文档见 [docs/plugin-dev.md](docs/plugin-dev.md)）。
+- **插件**：QuickJS 沙箱运行的第三方播放源插件（示例和开发工具在 `plugins/`、`tools/plugin-kit/`，文档见 [docs/plugin-dev.md](docs/plugin-dev.md)）。独立仓库的插件：[哔哩哔哩](https://github.com/yexrob/dreama-plugin-bilibili)。
 
 **影院体验**
 - 播放墙首页、媒体库、继续观看、聚合搜索。
