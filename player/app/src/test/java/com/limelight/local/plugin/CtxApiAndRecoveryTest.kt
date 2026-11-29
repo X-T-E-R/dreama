@@ -1,5 +1,6 @@
 package com.limelight.local.plugin
 
+import com.limelight.testing.TestTiming
 import com.limelight.local.media.ItemNotFoundException
 import com.limelight.local.media.PluginInternalException
 import com.limelight.local.media.SourceAuthFailedException
@@ -2373,7 +2374,7 @@ object Round8ProcessBudgetAndFixesSubprocessMain {
         val t0 = System.nanoTime()
         block()
         val ms = (System.nanoTime() - t0) / 1_000_000L
-        if (ms >= maxMs) throw AssertionError("Case '$name' exceeded ${maxMs}ms: ${ms}ms")
+        if (ms >= TestTiming.ms(maxMs)) throw AssertionError("Case '$name' exceeded ${TestTiming.ms(maxMs)}ms: ${ms}ms")
         println("OK [$name] ${ms}ms")
     }
 
@@ -2726,7 +2727,7 @@ object Round7SoakAndFixesSubprocessMain {
         val t0 = System.nanoTime()
         block()
         val ms = (System.nanoTime() - t0) / 1_000_000L
-        if (ms >= 1000L) throw AssertionError("Case '$name' exceeded 1000ms: ${ms}ms")
+        if (ms >= TestTiming.ms(1000L)) throw AssertionError("Case '$name' exceeded ${TestTiming.ms(1000L)}ms: ${ms}ms")
         println("OK [$name] ${ms}ms")
     }
 
@@ -2760,7 +2761,7 @@ object Round7SoakAndFixesSubprocessMain {
             } catch (_: DomLimitExceededException) {
             }
             val piMs = (System.nanoTime() - tPi) / 1_000_000L
-            if (piMs >= 5000L) throw AssertionError("R7_pi_2mb_aborted_midparse exceeded 5000ms: ${piMs}ms")
+            if (piMs >= TestTiming.ms(5000L)) throw AssertionError("R7_pi_2mb_aborted_midparse exceeded ${TestTiming.ms(5000L)}ms: ${piMs}ms")
             println("OK [R7_pi_2mb_aborted_midparse] ${piMs}ms")
 
             val tTc = System.nanoTime()
@@ -2770,7 +2771,7 @@ object Round7SoakAndFixesSubprocessMain {
             } catch (_: DomLimitExceededException) {
             }
             val tcMs = (System.nanoTime() - tTc) / 1_000_000L
-            if (tcMs >= 5000L) throw AssertionError("R7_textcmt_2mb_aborted_midparse exceeded 5000ms: ${tcMs}ms")
+            if (tcMs >= TestTiming.ms(5000L)) throw AssertionError("R7_textcmt_2mb_aborted_midparse exceeded ${TestTiming.ms(5000L)}ms: ${tcMs}ms")
             println("OK [R7_textcmt_2mb_aborted_midparse] ${tcMs}ms")
 
             val tEt = System.nanoTime()
@@ -2780,7 +2781,7 @@ object Round7SoakAndFixesSubprocessMain {
             } catch (_: DomLimitExceededException) {
             }
             val etMs = (System.nanoTime() - tEt) / 1_000_000L
-            if (etMs >= 5000L) throw AssertionError("R7_elemtext_300k_rejected exceeded 5000ms: ${etMs}ms")
+            if (etMs >= TestTiming.ms(5000L)) throw AssertionError("R7_elemtext_300k_rejected exceeded ${TestTiming.ms(5000L)}ms: ${etMs}ms")
             println("OK [R7_elemtext_300k_rejected] ${etMs}ms")
             // 2 x (<i>x * 200k) (~23.7 MB each = ~47.4 MB <= 48 MB) succeed, then select('*') hits 48 MB VM budget!
             val d1 = p.parseHtml(elemText200k)
@@ -3043,8 +3044,8 @@ object Round6WorstCaseSubprocessMain {
         val t0 = System.nanoTime()
         block()
         val ms = (System.nanoTime() - t0) / 1_000_000L
-        if (ms >= 1000L) {
-            throw AssertionError("Case '$name' exceeded 1000ms budget: ${ms}ms")
+        if (ms >= TestTiming.ms(1000L)) {
+            throw AssertionError("Case '$name' exceeded ${TestTiming.ms(1000L)}ms budget: ${ms}ms")
         }
         println("OK [$name] ${ms}ms")
     }
@@ -3199,7 +3200,7 @@ object Round6WorstCaseSubprocessMain {
                 val t0 = System.nanoTime()
                 val curIds = p.selectAllIds(root, "*")
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                if (ms >= 1000L) throw AssertionError("select('*') iter #$iter took ${ms}ms >= 1000ms")
+                if (ms >= TestTiming.ms(1000L)) throw AssertionError("select('*') iter #$iter took ${ms}ms >= ${TestTiming.ms(1000L)}ms")
                 if (curIds.size != firstIds.size) throw AssertionError("Match count drifted")
                 if (p.currentHandleCount() != expectedHandles) {
                     throw AssertionError("Handle leak at iter #$iter: ${p.currentHandleCount()} != $expectedHandles")

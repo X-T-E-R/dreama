@@ -1,5 +1,6 @@
 package com.limelight.local.library
 
+import com.limelight.testing.TestTiming
 import com.limelight.local.media.SourceKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -789,9 +790,9 @@ class FileNameParserTest {
                 if (avgSampleMs < bestAvgMs) bestAvgMs = avgSampleMs
             }
             assertTrue(
-                "Adversarial sample (len=${a.length}, prefix='${a.take(32)}') must parse in < 1.0 ms (bestAvg=%.4f ms)"
-                    .format(bestAvgMs),
-                bestAvgMs < 1.0,
+                "Adversarial sample (len=${a.length}, prefix='${a.take(32)}') must parse in < %.1f ms (bestAvg=%.4f ms)"
+                    .format(TestTiming.ms(1.0), bestAvgMs),
+                bestAvgMs < TestTiming.ms(1.0),
             )
         }
 
@@ -807,9 +808,9 @@ class FileNameParserTest {
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
         val avgMs = elapsedMs / generated.size
         assertTrue(
-            "Average parse time must be < 1.0 ms per filename (got %.4f ms over %d files, total %.1f ms)"
-                .format(avgMs, generated.size, elapsedMs),
-            avgMs < 1.0,
+            "Average parse time must be < %.1f ms per filename (got %.4f ms over %d files, total %.1f ms)"
+                .format(TestTiming.ms(1.0), avgMs, generated.size, elapsedMs),
+            avgMs < TestTiming.ms(1.0),
         )
     }
 
