@@ -19,10 +19,15 @@ concurrency:
 jobs:
   test:
     name: Tests
-    runs-on: macos-15
+    # macos-15's SwiftPM copies Localizable.xcstrings without compiling it,
+    # so every localized string came back as its key
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
 
       - name: Unit tests
         working-directory: host
