@@ -57,9 +57,12 @@ object ContainerSupport {
     private val TS_NAMES = setOf("ts", "tp", "trp")
 
     /**
-     * The smallest .ts/.tp/.trp listed as a video. A transport stream of even
-     * a couple of seconds is larger (2 s at 2 Mbit/s is 500 KB); a TypeScript
-     * source almost never is. One that is still gets 「这不是视频文件」 on
+     * The size from which a .ts/.tp/.trp is listed as a video whatever its
+     * exact length. A transport stream of even a couple of seconds is larger
+     * (2 s at 2 Mbit/s is 500 KB); a TypeScript source almost never is. A
+     * smaller one is listed when it is a whole number of 188- or 192-byte
+     * packets, as a short clip cut by a recorder or an editor is; about one
+     * TypeScript source in a hundred is too, and gets 「这不是视频文件」 on
      * opening rather than a container error.
      */
     const val MIN_TS_BYTES = 512L * 1024
@@ -76,17 +79,22 @@ object ContainerSupport {
 
     /**
      * As [isVideoName], for a listing that knows the file's size: a
-     * .ts/.tp/.trp under [MIN_TS_BYTES], or a TypeScript declaration file
-     * (.d.ts), is not listed. [sizeBytes] below 0 is a size the listing did
-     * not give, and the name alone decides.
+     * .ts/.tp/.trp under [MIN_TS_BYTES] that is not a whole number of
+     * packets, an empty one, or a TypeScript declaration file (.d.ts), is not
+     * listed. [sizeBytes] below 0 is a size the listing did not give, and the
+     * name alone decides.
      */
     @JvmStatic
     fun isVideoFile(name: String?, sizeBytes: Long): Boolean {
         if (!isVideoName(name)) return false
         if (extensionOf(name) !in TS_NAMES) return true
         if (name!!.substringAfterLast('/').lowercase(Locale.ROOT).endsWith(".d.ts")) return false
-        return sizeBytes < 0 || sizeBytes >= MIN_TS_BYTES
+        if (sizeBytes < 0 || sizeBytes >= MIN_TS_BYTES) return true
+        return sizeBytes > 0 && (sizeBytes % TS_PACKET == 0L || sizeBytes % M2TS_PACKET == 0L)
     }
+
+    private const val TS_PACKET = 188L
+    private const val M2TS_PACKET = 192L
 
     /** The format's name if the player cannot open this file ("RMVB"), else null. */
     @JvmStatic

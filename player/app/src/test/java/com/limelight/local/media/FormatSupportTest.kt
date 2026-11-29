@@ -66,11 +66,19 @@ class FormatSupportTest {
             assertFalse(ext, ContainerSupport.isVideoFile("index.$ext", min - 1))
             assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", min))
             assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", 4_000_000_000L))
+            // Under it, a whole number of TS or M2TS packets is a short real clip
+            assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", 188L * 1_000))
+            assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", 192L * 1_000))
+            assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", 188L))
+            assertFalse(ext, ContainerSupport.isVideoFile("index.$ext", 188L * 1_000 + 1))
+            assertFalse(ext, ContainerSupport.isVideoFile("index.$ext", 192L * 1_000 - 4))
+            assertFalse("an empty file is no clip", ContainerSupport.isVideoFile("index.$ext", 0))
             // A listing that gives no size keeps the file (the open says what it is)
             assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", -1))
         }
         // Type declarations are code whatever their size
         assertFalse(ContainerSupport.isVideoFile("lib.dom.d.ts", 2_000_000))
+        assertFalse(ContainerSupport.isVideoFile("lib.dom.d.ts", 188L * 100))
         assertFalse(ContainerSupport.isVideoFile("src/types/Index.D.TS", -1))
         // The size rule is the .ts family's alone
         for (name in listOf("a.mkv", "a.mp4", "a.m2ts", "a.mts", "a.rmvb")) assertTrue(name, ContainerSupport.isVideoFile(name, 10))

@@ -352,8 +352,16 @@ class SmbClientPool(
         try {
             // Resolved here, mDNS included, and connected by address: smbj would otherwise
             // resolve the name through DNS alone, which knows no `.local` names on Android
-            val address = resolver.resolve(cfg.host)
-            connection = client.connect(address.hostAddress, cfg.port)
+            val resolved = resolver.lookup(cfg.host)
+            connection = try {
+                client.connect(resolved.address.hostAddress, cfg.port)
+            } catch (e: IOException) {
+                // A remembered address may be stale (a new DHCP lease, another network since the
+                // lookup): one fresh lookup before reporting, and a different answer is tried once
+                if (!resolved.cached || Thread.currentThread().isInterrupted) throw e
+                val fresh = resolver.refresh(cfg.host, resolved.address) ?: throw e
+                client.connect(fresh.hostAddress, cfg.port)
+            }
             liveConnections.incrementAndGet()
             return Triple(client, connection, authenticate(connection, cfg))
         } catch (t: Throwable) {

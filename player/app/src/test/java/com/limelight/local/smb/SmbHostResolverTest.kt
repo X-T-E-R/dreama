@@ -96,6 +96,64 @@ class SmbHostResolverTest {
     }
 
     @Test
+    fun aNameThatResolvedBeforeIsNotATypoWhenTheNetworkIsDown() {
+        var now = 0L
+        val answers = HashMap(mapOf("nas-box.local" to nas))
+        val r = resolver(mdns = answers, clock = { now })
+        assertEquals(nas, r.resolve("nas-box.local"))
+
+        // Wi-Fi drops: nothing answers. The name worked minutes ago, so its last address comes
+        // back (a connect to it then fails as unreachable, which is retried), never "not found"
+        answers.clear()
+        now += TimeUnit.MINUTES.toNanos(30)
+        calls.clear()
+        repeat(3) { assertEquals(nas, r.resolve("nas-box.local")) }
+        // Asked each time rather than cached, so the first answer after the drop is used
+        assertEquals(3, calls.count { it == "mdns:nas-box.local" })
+        assertEquals(false, r.lookup("nas-box.local").cached)
+
+        // Back, at another address (a new lease): taken at once and remembered
+        val moved = InetAddress.getByAddress("nas-box.local", byteArrayOf(192.toByte(), 168.toByte(), 1, 21))
+        answers["nas-box.local"] = moved
+        assertEquals(moved, r.resolve("nas-box.local"))
+        assertEquals(true, r.lookup("nas-box.local").cached)
+
+        // A name that never resolved in this process is still a typo, on the first try
+        unknown(r, "nas-typo.local")
+        unknown(resolver(), "nas-box.local")
+    }
+
+    @Test
+    fun aCachedAddressThatCannotBeReachedIsLookedUpOnceMore() {
+        val answers = HashMap(mapOf("nas-box.local" to nas))
+        val r = resolver(mdns = answers)
+        assertEquals(nas, r.resolve("nas-box.local"))
+        val stale = r.lookup("nas-box.local")
+        assertEquals(true, stale.cached)
+
+        // Same answer: nothing new to try
+        calls.clear()
+        assertNull(r.refresh("nas-box.local", stale.address))
+        assertEquals("looked up again, not from the cache", listOf("mdns:nas-box.local"), calls)
+
+        // A new address: returned, and what the next lookup gives
+        val moved = InetAddress.getByAddress("nas-box.local", byteArrayOf(192.toByte(), 168.toByte(), 1, 21))
+        answers["nas-box.local"] = moved
+        assertEquals(moved, r.refresh("nas-box.local", nas))
+        assertEquals(moved, r.resolve("nas-box.local"))
+
+        // Nothing answers: null, and the last good address stays for the next try
+        answers.clear()
+        assertNull(r.refresh("nas-box.local", moved))
+        assertEquals(moved, r.resolve("nas-box.local"))
+
+        // A literal has nothing to look up
+        calls.clear()
+        assertNull(r.refresh("192.168.1.20", nas))
+        assertEquals(emptyList<String>(), calls)
+    }
+
+    @Test
     fun dotLocalNamesAskMdnsFirstThenDns() {
         assertEquals(nas, resolver(mdns = mapOf("nas-box.local" to nas)).resolve("nas-box.local"))
         assertEquals(listOf("mdns:nas-box.local"), calls)

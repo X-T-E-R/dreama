@@ -27,7 +27,8 @@ import java.util.concurrent.TimeUnit
 /**
  * A code repository on a share holds TypeScript sources (`.ts`) next to, or instead of, videos.
  * Browse and the library scan list a .ts/.tp/.trp as a video only from [ContainerSupport.MIN_TS_BYTES]
- * on, going by the size the listing already gives, for every source.
+ * on, or under it when it is a whole number of 188- or 192-byte packets, going by the size the
+ * listing already gives, for every source.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -39,11 +40,14 @@ class TypeScriptFilesAreNotVideosTest {
     private lateinit var dav: MockWebServer
 
     private val big = 6L * 1024 * 1024
-    private val small = 3L * 1024
+    private val small = 3_001L
 
     /** Name to size: what a project folder with a couple of recordings in it holds. */
     private val files = linkedMapOf(
         "index.ts" to small,
+        "empty.ts" to 0L,
+        "Clip.ts" to 188L * 2_000, // a short real clip: whole TS packets
+        "Cut.TRP" to 192L * 500, // and whole M2TS-style packets
         "app.component.ts" to 40L * 1024,
         "lib.dom.d.ts" to 1_800L * 1024, // a large declaration file is still code
         "Recording.ts" to big,
@@ -53,7 +57,7 @@ class TypeScriptFilesAreNotVideosTest {
         "Short.mkv" to 10L, // the size rule is the .ts family's alone
         "notes.txt" to small,
     )
-    private val videos = listOf("Recording.ts", "Broadcast.TP", "Satellite.trp", "Short.mkv")
+    private val videos = listOf("Clip.ts", "Cut.TRP", "Recording.ts", "Broadcast.TP", "Satellite.trp", "Short.mkv")
 
     @Before
     fun setUp() {

@@ -191,8 +191,9 @@ class SmbDataSource(
                 host = cfg?.let { SmbPaths.formatHost(it.host) }.orEmpty(),
                 share = cfg?.share.orEmpty(),
             )
-            // A name that resolves neither by mDNS nor DNS is not going to in the next seconds
-            // (resolutions that worked are cached, so a Wi-Fi blip does not land here)
+            // Only a name that has never resolved in this process is "not found" (SmbHostResolver):
+            // one that did and now does not gives its last address, so a Wi-Fi drop is unreachable
+            // and retried, and this is a typo, which the next seconds will not fix
             val fatal = failure.needsSetup || failure == SmbFailure.NOT_FOUND || failure == SmbFailure.HOST_NOT_FOUND
             return DataSourceException(if (fatal) notRetriable(domain, failure) else domain, code)
         }
@@ -216,7 +217,7 @@ class SmbDataSource(
 
 /**
  * Marks an SMB load that trying again cannot fix: a refused account, a missing share, an
- * SMB1-only server, a file that is not there, a host name that does not resolve. Media3's DefaultLoadErrorHandlingPolicy never
+ * SMB1-only server, a file that is not there, a host name that has never resolved. Media3's DefaultLoadErrorHandlingPolicy never
  * retries a load with a FileNotFoundException anywhere in its cause chain, so with this in the
  * chain the first failed open fails the playback, instead of logging in again (and maybe
  * getting the account locked) on every retry. Nothing else in Dreama looks for it.

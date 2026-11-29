@@ -160,6 +160,32 @@ class SmbClientPoolFakeServerTest {
     }
 
     @Test
+    fun aStaleRememberedAddressIsLookedUpOnceMoreBeforeReporting() {
+        val server = server()
+        val lookups = AtomicInteger()
+        // The address the name had (nothing listens on the IPv6 loopback at this port), then
+        // the one it has now, as after a new DHCP lease or on another network
+        var answer: java.net.InetAddress = java.net.InetAddress.getByName("::1")
+        val resolver = SmbHostResolver(mdns = { lookups.incrementAndGet(); answer }, dns = { throw java.net.UnknownHostException(it) })
+        val pool = SmbClientPool(connectTimeoutMs = 2_000, requestTimeoutMs = 4_000, resolver = resolver).also { pools += it }
+        val cfg = cfg(server.port).copy(host = "nas-box.local")
+        resolver.resolve(cfg.host)
+        answer = java.net.InetAddress.getLoopbackAddress()
+
+        // The remembered address is refused: one fresh lookup, and its answer connects, no error
+        pool.acquire(cfg).close()
+        assertEquals(2, lookups.get())
+        assertEquals(1, server.connections.get())
+
+        // A fresh lookup that answers the same unreachable address reports it, after one more ask
+        pool.closeAll()
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+        val gone = cfg(closedPort).copy(host = "nas-box.local")
+        assertEquals(SmbFailure.HOST_UNREACHABLE, failureOf { pool.acquire(gone).close() })
+        assertEquals(3, lookups.get())
+    }
+
+    @Test
     fun anInterruptWhileAnotherThreadConnectsIsACancellation() {
         // A server that takes the connection and never answers NEGOTIATE: the first thread is
         // stuck connecting, the second waits for it to finish with the same server

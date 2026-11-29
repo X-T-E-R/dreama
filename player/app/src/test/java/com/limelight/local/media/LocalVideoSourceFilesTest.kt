@@ -91,7 +91,7 @@ class LocalVideoSourceFilesTest {
 
     @Test
     fun typeScriptSourcesAreNotListedAndOneThatSlipsThroughSaysSo() = runBlocking {
-        store.rows[1] = "index.ts" to 3L * 1024
+        store.rows[1] = "index.ts" to 3_001L
         store.rows[2] = "lib.dom.d.ts" to 1_800L * 1024
         store.rows[3] = "Recording.ts" to 6L * 1024 * 1024
         store.rows[4] = "Big.generated.ts" to ContainerSupport.MIN_TS_BYTES

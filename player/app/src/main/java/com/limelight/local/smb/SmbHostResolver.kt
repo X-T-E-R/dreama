@@ -25,7 +25,12 @@ import kotlin.random.Random
  *
  * A name that resolved is remembered for [cacheMs] (each seek reopens the file, and a reconnect
  * after a Wi-Fi blip should not depend on an mDNS answer arriving in time); [forget] drops it
- * when the address it gave could not be reached. A name that did not resolve is asked again.
+ * when the address it gave could not be reached, and [refresh] looks it up again at once.
+ *
+ * Only a name that has never resolved in this process is "not found". One that has resolved
+ * before and does not now (Wi-Fi still down after a drop, the headset just woken, mDNS not
+ * answering yet) gives its last address: connecting to it then fails as unreachable, which the
+ * player retries, and works again once the network is back. A typo still fails on the first try.
  */
 class SmbHostResolver(
     private val mdns: (String) -> InetAddress? = { MdnsLookup().lookup(it) },
@@ -33,28 +38,70 @@ class SmbHostResolver(
     private val cacheMs: Long = DEFAULT_CACHE_MS,
     private val nanoClock: () -> Long = System::nanoTime,
 ) {
-    /** Name to (address, nanoClock deadline). Guarded by itself. */
+    /** Name to (address, nanoClock deadline). Guarded by itself, as is [lastGood]. */
     private val cache = HashMap<String, Pair<InetAddress, Long>>()
 
-    fun resolve(host: String): InetAddress {
+    /** Every name that resolved in this process, to the last address it gave. Never expires. */
+    private val lastGood = HashMap<String, InetAddress>()
+
+    /** An address, and whether it came from [cacheMs]'s memory rather than a lookup just now. */
+    class Resolved(val address: InetAddress, val cached: Boolean)
+
+    fun resolve(host: String): InetAddress = lookup(host).address
+
+    fun lookup(host: String): Resolved {
         val h = host.trim().removePrefix("[").removeSuffix("]")
         if (h.isEmpty()) throw UnknownHostException("empty host")
         // Literals never touch a resolver. A dotted quad is read here, in decimal (the C parser
         // under Android's reads 010 as octal); one that is not an address (999.1.1.1) is a typo,
         // not a name to look up
-        if (DOTTED_NUMBERS.matches(h)) return ipv4(h) ?: throw UnknownHostException(h)
-        if (':' in h) return InetAddress.getByName(h)
+        if (DOTTED_NUMBERS.matches(h)) return Resolved(ipv4(h) ?: throw UnknownHostException(h), cached = false)
+        if (':' in h) return Resolved(InetAddress.getByName(h), cached = false)
         val name = h.trimEnd('.').lowercase(Locale.ROOT)
-        cached(name)?.let { return it }
-        return lookUp(h, name).also { address ->
-            synchronized(cache) { cache[name] = address to nanoClock() + TimeUnit.MILLISECONDS.toNanos(cacheMs) }
+        cached(name)?.let { return Resolved(it, cached = true) }
+        return Resolved(fresh(h, name), cached = false)
+    }
+
+    /**
+     * Looks [host] up again now, after [stale] (from the cache) could not be reached: the
+     * address it resolves to if that is another one, else null (the same address, a literal,
+     * or nothing answering, which leaves [stale] as the last good address).
+     */
+    fun refresh(host: String, stale: InetAddress): InetAddress? {
+        val h = host.trim().removePrefix("[").removeSuffix("]")
+        if (h.isEmpty() || DOTTED_NUMBERS.matches(h) || ':' in h) return null
+        val name = h.trimEnd('.').lowercase(Locale.ROOT)
+        synchronized(cache) { cache.remove(name) }
+        val address = try {
+            lookUp(h, name)
+        } catch (e: UnknownHostException) {
+            return null
         }
+        remember(name, address)
+        return address.takeIf { it != stale }
     }
 
     /** Drops what [host] resolved to, so the next [resolve] asks again. */
     fun forget(host: String) {
         val name = host.trim().removePrefix("[").removeSuffix("]").trimEnd('.').lowercase(Locale.ROOT)
         synchronized(cache) { cache.remove(name) }
+    }
+
+    private fun fresh(h: String, name: String): InetAddress {
+        val address = try {
+            lookUp(h, name)
+        } catch (e: UnknownHostException) {
+            // Resolved before: the network, not the name (not cached, so the next try asks again)
+            synchronized(cache) { lastGood[name] }?.let { return it }
+            throw e
+        }
+        remember(name, address)
+        return address
+    }
+
+    private fun remember(name: String, address: InetAddress) = synchronized(cache) {
+        cache[name] = address to nanoClock() + TimeUnit.MILLISECONDS.toNanos(cacheMs)
+        lastGood[name] = address
     }
 
     private fun ipv4(h: String): InetAddress? {
