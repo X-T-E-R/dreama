@@ -43,6 +43,7 @@ import com.limelight.local.privacy.PRIVACY_EXCLUDED_SOURCES_SQL
 import com.limelight.local.privacy.PrivacyDao
 import com.limelight.local.privacy.PrivacyExcludedSourceEntity
 import com.limelight.local.privacy.PrivacyPinEntity
+import com.limelight.local.privacy.PrivacyResetPendingEntity
 import com.limelight.local.privacy.SourcePrivacyEntity
 import com.limelight.local.privacy.WALL_DATABASE_MIGRATION_5_6
 import com.limelight.local.privacy.rebuildPrivacyExcludedOnOpen
@@ -169,6 +170,7 @@ interface WatchProgressDao {
         SourcePrivacyEntity::class,
         PrivacyPinEntity::class,
         PrivacyExcludedSourceEntity::class,
+        PrivacyResetPendingEntity::class,
     ],
     version = 6,
     exportSchema = true,

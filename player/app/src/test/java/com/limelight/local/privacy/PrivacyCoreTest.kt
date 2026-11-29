@@ -270,4 +270,89 @@ class PrivacyCoreTest {
         assertFalse(SourcePrivacyFlags(hidden = true).isDefault)
         assertFalse(SourcePrivacyFlags(locked = true).isDefault)
     }
+
+    @Test
+    fun anUnlockAsksForTheLockEpochItStartedFrom() {
+        val session = PrivacySession(clock = { 0L })
+        val started = session.lockEpoch
+        // Any lock request in between, even on a session that was already locked, wins
+        assertFalse(session.onScreenOff())
+        assertFalse(session.unlock(sinceEpoch = started))
+        assertFalse(session.isUnlocked)
+        assertTrue(session.unlock(sinceEpoch = session.lockEpoch))
+        assertTrue(session.isUnlocked)
+
+        val again = session.lockEpoch
+        assertTrue(session.onAppBackground())
+        assertFalse(session.unlock(sinceEpoch = again))
+        assertFalse(session.isUnlocked)
+    }
+
+    @Test
+    fun noUnlockWhileTheAppIsNotInFront() {
+        var inFront = false
+        val session = PrivacySession(clock = { 0L }, canUnlockNow = { inFront })
+        assertFalse(session.unlock())
+        assertFalse(session.isUnlocked)
+        inFront = true
+        assertTrue(session.unlock())
+    }
+
+    @Test
+    fun sourcesBeingDeletedAreLeftOutEvenWhenOpenAndNeverPlay() {
+        val s = PrivacySnapshot(
+            loaded = true,
+            flags = mapOf("smb:a" to SourcePrivacyFlags(locked = true), "local" to SourcePrivacyFlags(hidden = true)),
+            pinSet = false,
+            unlocked = true,
+            resetPendingIds = setOf("smb:a", "plugin:gone"),
+        )
+        assertTrue(s.resetPending)
+        assertEquals(setOf("local", "smb:a", "plugin:gone"), s.excludedSourceIds)
+        assertTrue(s.lockedVisibleIds.isEmpty())
+        assertTrue(s.copy(unlocked = false).lockedVisibleIds.isEmpty())
+        assertEquals(LaunchVerdict.BLOCKED, s.launchVerdict(listOf("plugin:gone")))
+        assertEquals(LaunchVerdict.BLOCKED, s.launchVerdict(listOf("local")))
+        assertEquals(LaunchVerdict.PLAY, s.launchVerdict(listOf("webdav")))
+        assertEquals(LaunchVerdict.PLAY, s.launchVerdict(emptyList()))
+    }
+
+    @Test
+    fun launchVerdictBlocksHiddenAndAsksForThePinOnlyForLocked() {
+        val locked = PrivacySnapshot(
+            loaded = true,
+            flags = mapOf(
+                "smb:a" to SourcePrivacyFlags(locked = true),
+                "local" to SourcePrivacyFlags(hidden = true),
+                "plugin:j" to SourcePrivacyFlags(hidden = true, locked = true),
+            ),
+            pinSet = true,
+            unlocked = false,
+        )
+        assertEquals(LaunchVerdict.NEEDS_PIN, locked.launchVerdict(listOf("smb:a")))
+        assertEquals(LaunchVerdict.BLOCKED, locked.launchVerdict(listOf("local")))
+        assertEquals(LaunchVerdict.BLOCKED, locked.launchVerdict(listOf("plugin:j")))
+        // Hidden wins over locked when an intent names both
+        assertEquals(LaunchVerdict.BLOCKED, locked.launchVerdict(listOf("smb:a", "local")))
+        assertEquals(LaunchVerdict.PLAY, locked.launchVerdict(listOf("webdav")))
+
+        val open = locked.copy(unlocked = true)
+        assertEquals(LaunchVerdict.PLAY, open.launchVerdict(listOf("smb:a")))
+        // Hidden stays blocked however open the session is
+        assertEquals(LaunchVerdict.BLOCKED, open.launchVerdict(listOf("local")))
+    }
+
+    @Test
+    fun searchHistoryIsHiddenWhileAnythingIsLockedOrBeingDeleted() {
+        assertTrue("unread", PrivacySnapshot.UNLOADED.hidesSearchHistory)
+        val none = PrivacySnapshot(loaded = true, flags = emptyMap(), pinSet = true, unlocked = false)
+        assertFalse(none.hidesSearchHistory)
+        val hiddenOnly = none.copy(flags = mapOf("local" to SourcePrivacyFlags(hidden = true)))
+        assertFalse("hiding alone keeps history", hiddenOnly.hidesSearchHistory)
+        val locked = none.copy(flags = mapOf("smb:a" to SourcePrivacyFlags(locked = true)))
+        assertTrue(locked.hidesSearchHistory)
+        assertFalse(locked.copy(unlocked = true).hidesSearchHistory)
+        val deleting = none.copy(pinSet = false, unlocked = true, resetPendingIds = setOf("smb:a"))
+        assertTrue(deleting.hidesSearchHistory)
+    }
 }

@@ -24,6 +24,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -130,6 +131,27 @@ class WallModelWebDavRaceTest {
             val rows = db.libraryFiles().listBySource(WebDavSource.ID)
             assertEquals(1, rows.size)
             assertEquals("new-1", rows.single().itemId)
+        } finally {
+            queue.close()
+            queueScope.cancel()
+        }
+    }
+
+    @Test
+    fun librarySourceMutationQueue_drainReturnsOnceTheQueueIsClosed() = runBlocking {
+        // 忘记密码 drains the wall's queue; a wall closing meanwhile must not leave it waiting
+        val queueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val queue = LibrarySourceMutationQueue(queueScope, Dispatchers.IO)
+        try {
+            val blocker = CompletableDeferred<Unit>()
+            queue.enqueue { blocker.await() }
+            val draining = launch(Dispatchers.IO) { queue.drain() }
+            delay(50L)
+            assertFalse("still waiting on the queued work", draining.isCompleted)
+            queue.close()
+            withTimeout(5_000L) { draining.join() }
+            // After close, drain does not even wait
+            withTimeout(5_000L) { queue.drain() }
         } finally {
             queue.close()
             queueScope.cancel()

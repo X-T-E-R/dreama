@@ -61,6 +61,15 @@ class PrivacyPinEntity(
 @Entity(tableName = "privacy_excluded_sources")
 data class PrivacyExcludedSourceEntity(@PrimaryKey val sourceId: String)
 
+/**
+ * The sources 忘记密码 still has to delete. Written in the same transaction that removes the PIN,
+ * so there is never a moment without a PIN in which a protected source is not marked here;
+ * emptied only once they are all gone. A reset cut short (the process killed, an error) leaves
+ * rows here, and the next start carries it on (see [PrivacyController.load]).
+ */
+@Entity(tableName = "privacy_reset_pending")
+data class PrivacyResetPendingEntity(@PrimaryKey val sourceId: String)
+
 /** `x NOT IN` + this keeps a row only when its source is not excluded right now. */
 const val PRIVACY_EXCLUDED_SOURCES_SQL = "(SELECT pes.sourceId FROM privacy_excluded_sources pes)"
 
@@ -104,9 +113,32 @@ interface PrivacyDao {
         clearExcluded()
         if (sourceIds.isNotEmpty()) insertExcluded(sourceIds.distinct().map(::PrivacyExcludedSourceEntity))
     }
+
+    @Query("SELECT sourceId FROM privacy_reset_pending ORDER BY sourceId")
+    suspend fun listResetPending(): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertResetPending(rows: List<PrivacyResetPendingEntity>)
+
+    @Query("DELETE FROM privacy_reset_pending")
+    suspend fun clearResetPending()
+
+    /** 忘记密码 starts: the sources to delete are written down, and only then the PIN goes. */
+    @Transaction
+    suspend fun beginReset(sourceIds: Collection<String>) {
+        if (sourceIds.isNotEmpty()) insertResetPending(sourceIds.distinct().map(::PrivacyResetPendingEntity))
+        deletePin()
+    }
+
+    /** 忘记密码 is done: what is left of the switches is written, and the list is emptied. */
+    @Transaction
+    suspend fun finishReset(remaining: Map<String, SourcePrivacyEntity?>) {
+        for ((id, row) in remaining) if (row == null) deleteFlags(id) else upsertFlags(row)
+        clearResetPending()
+    }
 }
 
-/** v5 → v6: the three privacy tables. No rows means every source visible and unlocked. */
+/** v5 → v6: the privacy tables. No rows means every source visible and unlocked. */
 val WALL_DATABASE_MIGRATION_5_6: Migration = object : Migration(5, 6) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL(
@@ -122,12 +154,16 @@ val WALL_DATABASE_MIGRATION_5_6: Migration = object : Migration(5, 6) {
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS `privacy_excluded_sources` (`sourceId` TEXT NOT NULL, PRIMARY KEY(`sourceId`))",
         )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `privacy_reset_pending` (`sourceId` TEXT NOT NULL, PRIMARY KEY(`sourceId`))",
+        )
     }
 }
 
 /**
  * Run as the database opens, before any query: the process starts with the session locked,
- * so hidden and protected sources are all left out until the PIN is entered.
+ * so hidden and protected sources, and those 忘记密码 has not finished deleting, are all left
+ * out until the PIN is entered (the last ones until they are gone).
  */
 fun rebuildPrivacyExcludedOnOpen(db: SupportSQLiteDatabase) {
     db.beginTransaction()
@@ -135,7 +171,8 @@ fun rebuildPrivacyExcludedOnOpen(db: SupportSQLiteDatabase) {
         db.execSQL("DELETE FROM privacy_excluded_sources")
         db.execSQL(
             "INSERT OR IGNORE INTO privacy_excluded_sources (sourceId) " +
-                "SELECT sourceId FROM source_privacy WHERE hidden = 1 OR locked = 1",
+                "SELECT sourceId FROM source_privacy WHERE hidden = 1 OR locked = 1 " +
+                "UNION SELECT sourceId FROM privacy_reset_pending",
         )
         db.setTransactionSuccessful()
     } finally {
@@ -197,6 +234,20 @@ class PrivacyRepository(
         dao.updateAttempts(state.failures, state.cooldownUntilMs, state.cooldownMs, wallClock())
 
     fun now(): Long = wallClock()
+
+    suspend fun loadResetPending(): Set<String> = dao.listResetPending().toSet()
+
+    suspend fun addResetPending(sourceIds: Collection<String>) {
+        if (sourceIds.isNotEmpty()) dao.insertResetPending(sourceIds.distinct().map(::PrivacyResetPendingEntity))
+    }
+
+    /** Marks [sourceIds] for deletion and removes the PIN, in one transaction. */
+    suspend fun beginReset(sourceIds: Collection<String>) = dao.beginReset(sourceIds)
+
+    /** Writes the switches left after 忘记密码 ([remaining], null for none) and clears the list. */
+    suspend fun finishReset(remaining: Map<String, SourcePrivacyFlags>) = dao.finishReset(
+        remaining.mapValues { (id, f) -> if (f.isDefault) null else SourcePrivacyEntity(id, f.hidden, f.locked, wallClock()) },
+    )
 
     suspend fun writeExcluded(sourceIds: Set<String>) = dao.replaceExcluded(sourceIds)
 

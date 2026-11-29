@@ -186,7 +186,11 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
 
     val allSources by model.sources.collectAsState()
     val pluginInstances by model.pluginInstances.collectAsState()
-    val history by model.searchHistory.entries.collectAsState()
+    val storedHistory by model.searchHistory.entries.collectAsState()
+    val privacy by model.privacy.collectAsState()
+    // Past queries can name what a locked source holds: none shown, nor suggested, while anything is locked
+    val historyHidden = privacy.hidesSearchHistory
+    val history = if (historyHidden) emptyList() else storedHistory
     val recentProgress by model.recentWatchProgress.collectAsState()
     val progressMap by model.recentWatchProgressMap.collectAsState()
     val aggState by model.searchAggregator.state.collectAsState()
@@ -436,7 +440,7 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
                 SearchIdleView(
                     listState = holder.idleListState,
                     history = history,
-                    undoSnapshot = holder.undoHistorySnapshot,
+                    undoSnapshot = if (historyHidden) null else holder.undoHistorySnapshot,
                     recentWatched = recentWatched,
                     onSelectHistory = { submitSearch(it) },
                     onClearHistory = {

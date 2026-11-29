@@ -38,8 +38,10 @@ import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
+import com.limelight.local.privacy.LaunchVerdict
 import com.limelight.local.privacy.PrivacyLaunchGate
 import com.limelight.local.privacy.PrivacySnapshot
+import com.limelight.local.privacy.SourcePrivacy
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.RetryAction
 import com.limelight.local.stream.StreamFlowState
@@ -306,8 +308,11 @@ class WallNav(
         onComplete: (() -> Unit)? = null,
     ) {
         val privacy = model.privacy.value
-        if (privacy.isLockedNow(sourceId) && !privacy.isHidden(sourceId)) {
+        val verdict = if (privacy.loaded) privacy.launchVerdict(listOf(sourceId)) else LaunchVerdict.NEEDS_PIN
+        if (verdict != LaunchVerdict.PLAY) {
             onComplete?.invoke()
+            // Hidden, or being deleted: plays from nowhere. Locked (or not read yet): waits
+            if (verdict == LaunchVerdict.BLOCKED) return
             requireUnlock(listOf(sourceId)) {
                 playLibraryFile(sourceId, itemId, fallbackTitle, startMs, parentId, forceProbe, onError, onComplete)
             }
@@ -366,6 +371,15 @@ class WallNav(
         val ids = privacySourceIdsOf(p)
         if (ids.isNotEmpty()) {
             val privacy = model.privacy.value
+            // Before the first read nothing is known: every source page counts as locked until then
+            if (!privacy.loaded) {
+                afterPrivacyLoaded { open(p) }
+                return
+            }
+            if (ids.any(privacy::isResetPending)) {
+                actions.toast(actions.hostActivity.getString(R.string.privacy_source_deleting_toast))
+                return
+            }
             // Content of a hidden source is not opened from anywhere; its config pages still are
             if (p.isContentPage() && ids.any(privacy::isHidden)) return
             if (ids.any(privacy::isLockedNow)) {
@@ -374,6 +388,18 @@ class WallNav(
             }
         }
         stack += p
+    }
+
+    /** Runs [then] once the stored privacy state has been read (straight away when it has). */
+    private fun afterPrivacyLoaded(then: () -> Unit) {
+        if (model.privacy.value.loaded) {
+            then()
+            return
+        }
+        scope.launch {
+            model.privacy.first { it.loaded }
+            then()
+        }
     }
 
     /** The configured sources a page shows or edits, for the privacy gate in [open]. */
@@ -396,6 +422,14 @@ class WallNav(
      */
     fun requireUnlock(sourceIds: Collection<String>, reason: PinReason? = null, then: () -> Unit) {
         val privacy = model.privacy.value
+        if (!privacy.loaded) {
+            afterPrivacyLoaded { requireUnlock(sourceIds, reason, then) }
+            return
+        }
+        if (sourceIds.any(privacy::isResetPending)) {
+            actions.toast(actions.hostActivity.getString(R.string.privacy_source_deleting_toast))
+            return
+        }
         val locked = sourceIds.filter(privacy::isLockedNow)
         if (locked.isEmpty() && reason == null) {
             then()
@@ -418,6 +452,11 @@ class WallNav(
     }
 
     fun createPrivacyPin(then: () -> Unit = {}) {
+        // A new PIN must not come before 忘记密码 has deleted what the old one guarded
+        if (model.privacy.value.resetPending || SourcePrivacy.isResetRunning) {
+            actions.toast(actions.hostActivity.getString(R.string.privacy_reset_running_toast))
+            return
+        }
         privacyPrompt = PrivacyPrompt.Create(then)
     }
 
@@ -438,14 +477,23 @@ class WallNav(
     var forgotResetRunning by mutableStateOf(false)
         private set
 
+    /**
+     * 忘记密码 runs on [SourcePrivacy]'s process-wide scope; this only waits for it. Leaving the
+     * wall (which cancels the wait) does not stop it, and one cut short carries on at next start.
+     */
     fun resetForgottenPin() {
         if (forgotResetRunning) return
         forgotResetRunning = true
+        val reset = SourcePrivacy.resetForgottenPin()
         scope.launch {
             try {
-                val removed = model.resetForgottenPrivacyPin()
+                val removed = reset.await()
                 onSourcesRemoved(removed)
                 actions.toast(actions.hostActivity.getString(R.string.privacy_forgot_done_toast))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                actions.toast(actions.hostActivity.getString(R.string.privacy_forgot_failed_toast))
             } finally {
                 forgotResetRunning = false
                 privacyPrompt = null
@@ -507,7 +555,7 @@ class WallNav(
                 is Page.Grid, is Page.Detail -> privacySourceIdsOf(page).any(privacy::isExcluded)
                 Page.Search -> true
                 is Page.SourceEdit, is Page.SmbEdit, is Page.SmbForm, is Page.SourceManage, is Page.PluginForm ->
-                    privacySourceIdsOf(page).any(privacy::isLockedNow)
+                    privacySourceIdsOf(page).any { privacy.isLockedNow(it) || privacy.isResetPending(it) }
                 else -> false
             }
         }
@@ -531,6 +579,20 @@ class WallNav(
                 dropPages { page -> page is Page.LibraryTitle && page.titleKey !in visible }
             }
         }
+    }
+
+    /**
+     * The session locked again while something is protected: every sheet and page goes, and
+     * the wall is back on Home. Plugin logs, merged title pages, search, settings lists could
+     * all name or show what a protected source holds. (忘记密码 locks too, but is not this.)
+     */
+    fun onRelocked() {
+        webDavSheet = null
+        pluginLogsSheet = null
+        fixMatchUndoToast = null
+        privacyPrompt = null
+        model.searchAggregator.resetToIdle()
+        tab(Tab.Home)
     }
 
     /** After 忘记密码: the pages of the sources it removed go. */
@@ -618,7 +680,7 @@ class WallNav(
     fun play(source: MediaSource, item: Item, startMs: Long, onError: ((Throwable) -> Unit)? = null) {
         val id = source.source.id
         val privacy = model.privacy.value
-        if (privacy.isHidden(id)) return
+        if (privacy.isHidden(id) || privacy.isResetPending(id)) return
         requireUnlock(listOf(id)) { starter(source, item, startMs, onError) }
     }
 
@@ -802,13 +864,19 @@ fun WallApp(
 
     // Sources that drop out (hidden, or locked again) take their pages with them
     LaunchedEffect(model) {
-        var previous: Set<String>? = null
+        var previous: PrivacySnapshot? = null
         model.privacy.collect { privacy ->
             if (!privacy.loaded) return@collect
-            val excluded = privacy.excludedSourceIds
             val before = previous
-            previous = excluded
-            if (before != null) nav.onPrivacyChanged(privacy, excluded - before)
+            previous = privacy
+            if (before == null) return@collect
+            val dropped = privacy.excludedSourceIds - before.excludedSourceIds
+            // 忘记密码 locks too; it drops just the pages of what it deletes (onPrivacyChanged)
+            if (before.unlocked && !privacy.unlocked && dropped.isNotEmpty() && !privacy.resetPending) {
+                nav.onRelocked()
+            } else {
+                nav.onPrivacyChanged(privacy, dropped)
+            }
         }
     }
 
@@ -821,8 +889,12 @@ fun WallApp(
         val ids = withContext(Dispatchers.IO) {
             PrivacyLaunchGate.pendingSourceIds(actions.hostActivity.applicationContext, pending)
         }
-        // A hidden source plays from nowhere; anything else starts once the session is open
-        if (ids.any(privacy::isHidden)) return@LaunchedEffect
+        // A hidden source plays from nowhere, as on the wall; anything else starts once the session is open
+        if (privacy.launchVerdict(ids) == LaunchVerdict.BLOCKED) {
+            val notice = if (ids.any(privacy::isResetPending)) R.string.privacy_source_deleting_toast else R.string.privacy_launch_hidden_toast
+            actions.toast(actions.hostActivity.getString(notice))
+            return@LaunchedEffect
+        }
         nav.requireUnlock(ids) { actions.startPendingPlayback(pending) }
     }
 

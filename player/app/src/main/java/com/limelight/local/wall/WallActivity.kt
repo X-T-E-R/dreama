@@ -57,6 +57,8 @@ class WallActivity : ComponentActivity(), WallActions {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The wall is exported: extras another app built by hand must not crash it
+        PrivacyLaunchGate.dropUnreadableExtras(intent)
         // adb can still hand over a server, as with the old Google Drive page:
         //   am start -n …/com.limelight.local.wall.WallActivity --es base http://… --es pass …
         intent.getStringExtra("base")?.let {
@@ -87,15 +89,16 @@ class WallActivity : ComponentActivity(), WallActions {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        PrivacyLaunchGate.dropUnreadableExtras(intent)
         setIntent(intent)
         applyInitialTab(intent)
         takePendingPlayback(intent)
         debugInstallPlugin(intent)
     }
 
+    /** Only the player's own hand-over (see [PrivacyLaunchGate.takePendingPlayback]). */
     private fun takePendingPlayback(intent: Intent?) {
-        val pending = intent?.getBundleExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK) ?: return
-        intent.removeExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK)
+        val pending = PrivacyLaunchGate.takePendingPlayback(intent) ?: return
         pendingPlayback.value = pending
     }
 

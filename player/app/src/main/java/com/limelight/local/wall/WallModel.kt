@@ -118,6 +118,7 @@ import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -339,7 +340,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         val p = SourcePrivacy.state.value
         val order = configuredSources.value.map { it.source.id } +
             pluginInstances.value.map { PluginMediaSource.sourceIdFor(it.instanceId) }
-        return p.lockedIds.sortedBy { id -> order.indexOf(id).let { if (it < 0) Int.MAX_VALUE else it } }
+        return (p.lockedIds + p.resetPendingIds).sortedBy { id -> order.indexOf(id).let { if (it < 0) Int.MAX_VALUE else it } }
             .map(::privacySourceName)
     }
 
@@ -815,6 +816,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        SourcePrivacy.removeResetListener(forgottenPinListener)
         libraryMutationQueue.close()
         searchAggregator.cancelActive()
         pluginManager.cancelAll()
@@ -890,43 +892,43 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     fun lockPrivacyNow() = SourcePrivacy.lockNow()
 
     /**
-     * 忘记密码: removes the PIN and deletes every protected source with its credentials, scanned
-     * files and watch progress (本机 is left hidden instead). See [ForgottenPinReset].
+     * 忘记密码 runs on [SourcePrivacy]'s own scope (an activity closing does not stop it); the
+     * wall follows it here for as long as this model lives: it drops what it holds for the
+     * deleted sources and lets the library work it queued for them finish first.
      */
-    suspend fun resetForgottenPrivacyPin(): Set<String> {
-        val app = getApplication<Application>()
-        val db = WallDatabase.get(app)
-        val removed = ForgottenPinReset(
-            controller = SourcePrivacy.controller(),
-            ops = object : ForgottenPinReset.Ops {
-                override suspend fun deleteWebDav() {
-                    withContext(Dispatchers.IO) { WebDav.clear(app) }
-                    reloadSavedWebDav()
+    private val forgottenPinListener = object : ForgottenPinReset.Listener {
+        override suspend fun onSearchHistoryCleared() {
+            withContext(Dispatchers.Main.immediate) { searchHistory.reload() }
+        }
+
+        override suspend fun onSourcesDeleted(sourceIds: Set<String>) {
+            withContext(Dispatchers.Main.immediate) {
+                for (id in sourceIds) {
+                    pluginManager.cancelSource(id)
+                    shelves.remove(id)
+                    cachedPluginShelves.remove(id)
+                    searchAggregator.invalidateSourceCache(id)
                 }
+                reloadSmbSources()
+                if (WebDavSource.ID in sourceIds) reloadSavedWebDav()
+                searchAggregator.resetToIdle()
+            }
+            pluginHost.notifyChanged()
+            libraryMutationQueue.drain()
+        }
 
-                override suspend fun deletePluginInstance(instanceId: String) {
-                    val exists = withContext(Dispatchers.IO) { pluginHost.store.getInstance(instanceId) } != null
-                    if (exists) this@WallModel.deletePluginInstance(instanceId)
-                }
+        override suspend fun onResetFinished(sourceIds: Set<String>) {
+            withContext(Dispatchers.Main.immediate) {
+                searchAggregator.resetToIdle()
+                homeLibraryFeed.purgeAndRefresh()
+                reconcileHomeRowsAsync()
+            }
+        }
+    }
 
-                override suspend fun deleteSmb(sourceId: String): Boolean {
-                    if (withContext(Dispatchers.IO) { smbStore.get(sourceId) } == null) return false
-                    removeSmb(sourceId)
-                    return true
-                }
-
-                override suspend fun deleteProgress(sourceId: String) {
-                    withContext(Dispatchers.IO) { db.progress().deleteBySource(sourceId) }
-                }
-
-                override fun forgetSearchCache(sourceId: String) = searchAggregator.invalidateSourceCache(sourceId)
-
-                override suspend fun awaitLibraryRemovals() = libraryMutationQueue.drain()
-            },
-        ).run()
-        searchAggregator.resetToIdle()
-        homeLibraryFeed.purgeAndRefresh()
-        return removed
+    // After the declaration above: properties and init blocks run in source order
+    init {
+        SourcePrivacy.addResetListener(forgottenPinListener)
     }
 
     fun reloadSavedWebDav() {
@@ -1742,11 +1744,17 @@ internal class LibrarySourceMutationQueue(
         channel.trySend(action)
     }
 
-    /** Suspends until all actions enqueued before this call have completed. */
+    /**
+     * Suspends until all actions enqueued before this call have completed, or the queue was
+     * closed (nothing more runs then, so there is nothing to wait for).
+     */
     suspend fun drain() {
         val marker = CompletableDeferred<Unit>()
-        channel.send { marker.complete(Unit) }
-        marker.await()
+        if (channel.trySend { marker.complete(Unit) }.isFailure) return
+        select<Unit> {
+            marker.onAwait { }
+            worker.onJoin { }
+        }
     }
 
     fun close() {

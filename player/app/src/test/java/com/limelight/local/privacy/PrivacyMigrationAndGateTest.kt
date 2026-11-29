@@ -3,6 +3,8 @@ package com.limelight.local.privacy
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.BadParcelableException
+import android.os.Bundle
 import androidx.room.Room
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.platform.app.InstrumentationRegistry
@@ -52,7 +54,7 @@ class PrivacyMigrationAndGateTest {
             mdb.query("SELECT displayName FROM plugin_instances").use { c ->
                 assertEquals(1, c.count)
             }
-            for (table in listOf("source_privacy", "privacy_pin", "privacy_excluded_sources")) {
+            for (table in listOf("source_privacy", "privacy_pin", "privacy_excluded_sources", "privacy_reset_pending")) {
                 mdb.query("SELECT COUNT(*) FROM $table").use { c ->
                     assertTrue(c.moveToFirst())
                     assertEquals("$table starts empty", 0, c.getInt(0))
@@ -63,6 +65,18 @@ class PrivacyMigrationAndGateTest {
                 assertTrue(c.moveToFirst())
                 assertEquals(0, c.getInt(0))
             }
+
+            // Every open starts from what is protected, hidden or still being deleted by 忘记密码
+            mdb.execSQL("INSERT INTO source_privacy (sourceId, hidden, locked, updatedAtMs) VALUES ('smb:nas', 0, 1, 1)")
+            mdb.execSQL("INSERT INTO source_privacy (sourceId, hidden, locked, updatedAtMs) VALUES ('local', 1, 0, 1)")
+            mdb.execSQL("INSERT INTO privacy_reset_pending (sourceId) VALUES ('plugin:gone')")
+            mdb.execSQL("INSERT INTO privacy_reset_pending (sourceId) VALUES ('smb:nas')")
+            rebuildPrivacyExcludedOnOpen(mdb)
+            val excluded = HashSet<String>()
+            mdb.query("SELECT sourceId FROM privacy_excluded_sources").use { c ->
+                while (c.moveToNext()) excluded += c.getString(0)
+            }
+            assertEquals(setOf("smb:nas", "local", "plugin:gone"), excluded)
         }
     }
 
@@ -157,5 +171,86 @@ class PrivacyMigrationAndGateTest {
         assertTrue(SourcePrivacy.isTrustedLaunch(again.getStringExtra(PrivacyLaunchGate.EXTRA_TOKEN)))
         assertFalse(SourcePrivacy.isTrustedLaunch("forged"))
         assertFalse(SourcePrivacy.isTrustedLaunch(null))
+    }
+
+    private fun handOver(token: String?): Intent {
+        val held = Bundle().apply {
+            putString(LocalPlayerXR.EXTRA_SOURCE_ID, "smb:nas")
+            putString("data", "smb://192.168.1.20/Movies/a.mkv")
+            putLong(LocalPlayerXR.EXTRA_START_MS, 120_000L)
+        }
+        val intent = Intent(Intent.ACTION_MAIN).putExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK, held)
+        if (token != null) intent.putExtra(PrivacyLaunchGate.EXTRA_TOKEN, token)
+        return intent
+    }
+
+    @Test
+    fun theWallTakesAHeldPlaybackOnlyFromThePlayersOwnHandOver() {
+        assertNull(PrivacyLaunchGate.takePendingPlayback(null))
+        assertNull(PrivacyLaunchGate.takePendingPlayback(Intent(Intent.ACTION_MAIN)))
+
+        // Another app sending the wall a playback to start, with no token or a guessed one
+        for (token in listOf(null, "forged", "")) {
+            val outside = handOver(token)
+            assertNull("token $token", PrivacyLaunchGate.takePendingPlayback(outside))
+            assertFalse(outside.hasExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK))
+            assertFalse(outside.hasExtra(PrivacyLaunchGate.EXTRA_TOKEN))
+        }
+
+        val own = handOver(SourcePrivacy.launchToken)
+        val taken = PrivacyLaunchGate.takePendingPlayback(own)
+        assertEquals("smb:nas", taken?.getString(LocalPlayerXR.EXTRA_SOURCE_ID))
+        assertEquals(120_000L, taken?.getLong(LocalPlayerXR.EXTRA_START_MS))
+        // Taken once: the same intent (a recreate, a re-delivery) holds nothing more
+        assertFalse(own.hasExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK))
+        assertNull(PrivacyLaunchGate.takePendingPlayback(own))
+    }
+
+    @Test
+    fun aHeldPlaybackThatCannotBeReadIsDroppedNotThrown() {
+        val malformed = object : Intent(Intent.ACTION_MAIN) {
+            override fun getBundleExtra(name: String?): Bundle? = throw BadParcelableException("ClassNotFoundException when unmarshalling")
+        }
+        malformed.putExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK, Bundle())
+        malformed.putExtra(PrivacyLaunchGate.EXTRA_TOKEN, SourcePrivacy.launchToken)
+        assertNull(PrivacyLaunchGate.takePendingPlayback(malformed))
+        assertFalse(malformed.hasExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK))
+    }
+
+    @Test
+    fun extrasThatCannotBeReadAreDroppedBeforeAnythingReadsThem() {
+        var broken = true
+        val malformed = object : Intent(Intent.ACTION_MAIN) {
+            override fun getExtras(): Bundle? = if (broken) throw BadParcelableException("bad parcelable") else super.getExtras()
+            override fun replaceExtras(extras: Bundle?): Intent {
+                broken = false
+                return super.replaceExtras(extras)
+            }
+        }
+        malformed.putExtra("x", "y")
+        assertTrue(PrivacyLaunchGate.dropUnreadableExtras(malformed))
+        assertNull(malformed.getStringExtra("x"))
+
+        val fine = Intent(Intent.ACTION_MAIN).putExtra("x", "y")
+        assertFalse(PrivacyLaunchGate.dropUnreadableExtras(fine))
+        assertEquals("y", fine.getStringExtra("x"))
+        assertFalse(PrivacyLaunchGate.dropUnreadableExtras(null))
+    }
+
+    @Test
+    fun aHeldBundleKeepsKnownKeysWithTheRightTypesOnly() {
+        val held = Bundle().apply {
+            putString(LocalPlayerXR.EXTRA_TITLE, "降临")
+            putInt(LocalPlayerXR.EXTRA_SOURCE_ID, 7) // wrong type
+            putString(LocalPlayerXR.EXTRA_START_MS, "120000") // wrong type
+            putLong(LocalPlayerXR.EXTRA_DURATION_MS, 6_960_000L)
+            putString("data", "smb://192.168.1.20/Movies/a.mkv")
+            putString("com.other.EVIL", "x")
+            putBundle("nested", Bundle())
+        }
+        val copy = PrivacyLaunchGate.copyKnown(held)
+        assertEquals(setOf(LocalPlayerXR.EXTRA_TITLE, LocalPlayerXR.EXTRA_DURATION_MS, "data"), copy.keySet())
+        assertEquals("降临", copy.getString(LocalPlayerXR.EXTRA_TITLE))
+        assertEquals(6_960_000L, copy.getLong(LocalPlayerXR.EXTRA_DURATION_MS))
     }
 }

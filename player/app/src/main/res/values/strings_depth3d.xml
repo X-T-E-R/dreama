@@ -327,7 +327,7 @@
     <string name="settings_cat_input">手柄与手势</string>
     <string name="settings_cat_input_sub">手势、射线、指针与音效</string>
     <string name="settings_cat_privacy">隐私</string>
-    <string name="settings_cat_privacy_sub">搜索记录、本地运行日志、重置配对信息</string>
+    <string name="settings_cat_privacy_sub">隐私密码、搜索记录、本地运行日志、重置配对信息</string>
     <string name="settings_cat_about">关于</string>
     <string name="settings_cat_about_sub">版本、开源许可与第三方组件</string>
 

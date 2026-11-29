@@ -17,6 +17,9 @@ import kotlinx.coroutines.withContext
  *
  * [monotonic] backs the wrong-PIN cooldown within one run, so moving the wall clock forward
  * does not skip a wait until the app restarts.
+ *
+ * Invariant: a source is protected only while a PIN exists, or while 忘记密码 has it on its
+ * persisted list of sources still to delete ([PrivacySnapshot.resetPendingIds]).
  */
 class PrivacyController(
     private val repo: PrivacyRepository,
@@ -29,14 +32,28 @@ class PrivacyController(
     val state: StateFlow<PrivacySnapshot> = _state.asStateFlow()
 
     private var flags: Map<String, SourcePrivacyFlags> = emptyMap()
+    private var resetPending: Set<String> = emptySet()
     private var pinSet = false
     private var loaded = false
     private var writtenExcluded: Set<String>? = null
     private var monoCooldownUntil = 0L
 
+    /**
+     * Reads the stored state. A protected source with no PIN can only be what a 忘记密码 that
+     * was cut short left behind, so it joins the list still to delete; the caller carries the
+     * reset on when [PrivacySnapshot.resetPending].
+     */
     suspend fun load() = mutex.withLock {
         flags = repo.loadFlags()
         pinSet = repo.hasPin()
+        resetPending = repo.loadResetPending()
+        if (!pinSet) {
+            val orphaned = flags.filterValues { it.locked }.keys - resetPending
+            if (orphaned.isNotEmpty()) {
+                repo.addResetPending(orphaned)
+                resetPending = resetPending + orphaned
+            }
+        }
         loaded = true
         publish()
     }
@@ -84,40 +101,58 @@ class PrivacyController(
 
     /**
      * Creates the PIN the first time 需要密码 is turned on. Whoever just chose it is let in,
-     * so the session opens. False if [pin] breaks [PinPolicy] or a PIN already exists.
+     * so the session opens (unless it was locked meanwhile, see [PrivacySession.unlock]).
+     *
+     * False if [pin] breaks [PinPolicy], a PIN already exists, or anything is still protected
+     * without one: 忘记密码 has not finished deleting those, and a new PIN must not open them.
      */
-    suspend fun createPin(pin: String): Boolean = mutex.withLock {
-        if (!PinPolicy.isValid(pin) || repo.hasPin()) return@withLock false
-        val hashed = withContext(hashDispatcher) { PinHasher.hash(pin) }
-        repo.setPin(hashed)
-        pinSet = true
-        monoCooldownUntil = 0L
-        session.unlock()
-        publish()
-        true
-    }
-
-    /** Checks [pin]; on [PinCheckResult.Ok] opens the session when [unlockOnSuccess]. */
-    suspend fun check(pin: String, unlockOnSuccess: Boolean): PinCheckResult = mutex.withLock {
-        val result = checkLocked(pin)
-        if (result == PinCheckResult.Ok && unlockOnSuccess) {
-            session.unlock()
+    suspend fun createPin(pin: String): Boolean {
+        val epoch = session.lockEpoch
+        return mutex.withLock {
+            if (!PinPolicy.isValid(pin) || repo.hasPin()) return@withLock false
+            if (resetPending.isNotEmpty() || flags.values.any { it.locked }) return@withLock false
+            val hashed = withContext(hashDispatcher) { PinHasher.hash(pin) }
+            repo.setPin(hashed)
+            pinSet = true
+            monoCooldownUntil = 0L
+            session.unlock(sinceEpoch = epoch)
             publish()
+            true
         }
-        result
     }
 
-    /** Replaces the PIN after checking [current]; the counters start over. */
-    suspend fun changePin(current: String, next: String): PinCheckResult = mutex.withLock {
+    /**
+     * Checks [pin]; on [PinCheckResult.Ok] opens the session when [unlockOnSuccess]. A right PIN
+     * gives [PinCheckResult.Interrupted] instead when a lock came in while it was being checked
+     * (the epoch is read before the mutex is even taken) or the app is not in front.
+     */
+    suspend fun check(pin: String, unlockOnSuccess: Boolean): PinCheckResult {
+        val epoch = session.lockEpoch
+        return mutex.withLock {
+            val result = checkLocked(pin)
+            if (result != PinCheckResult.Ok || !unlockOnSuccess) return@withLock result
+            if (!session.unlock(sinceEpoch = epoch)) return@withLock PinCheckResult.Interrupted
+            publish()
+            PinCheckResult.Ok
+        }
+    }
+
+    /**
+     * Replaces the PIN after checking [current]; the counters start over. The new PIN is kept
+     * even when a lock came in meanwhile; only the session then stays locked.
+     */
+    suspend fun changePin(current: String, next: String): PinCheckResult {
         require(PinPolicy.isValid(next)) { "new PIN breaks the policy" }
-        val result = checkLocked(current)
-        if (result != PinCheckResult.Ok) return@withLock result
-        val hashed = withContext(hashDispatcher) { PinHasher.hash(next) }
-        repo.setPin(hashed)
-        monoCooldownUntil = 0L
-        session.unlock()
-        publish()
-        PinCheckResult.Ok
+        val epoch = session.lockEpoch
+        return mutex.withLock {
+            val result = checkLocked(current)
+            if (result != PinCheckResult.Ok) return@withLock result
+            val hashed = withContext(hashDispatcher) { PinHasher.hash(next) }
+            repo.setPin(hashed)
+            monoCooldownUntil = 0L
+            if (session.unlock(sinceEpoch = epoch)) publish()
+            PinCheckResult.Ok
+        }
     }
 
     /** The cooldown left before another PIN may be tried, 0 when none. */
@@ -130,31 +165,36 @@ class PrivacyController(
     }
 
     /**
-     * 忘记密码, first half: locks the session and removes the PIN, leaving every protected
-     * source protected (and so still left out) while the caller deletes them. Returns their ids.
-     * With no PIN they cannot be opened any more, and the reset can simply be run again.
+     * 忘记密码, first half: locks the session, writes down every protected source as still to
+     * delete and removes the PIN, in one transaction. Those sources stay left out, whatever
+     * happens to their switches, until [finishForgottenPinReset]. Returns their ids.
+     *
+     * Run again on a reset cut short, it returns what is still on the list (the PIN is gone by
+     * then), so every step after it must be safe to repeat.
      */
     suspend fun beginForgottenPinReset(): Set<String> = mutex.withLock {
         session.lock(LockReason.PIN_RESET)
-        repo.clearPin()
+        val ids = resetPending + flags.filterValues { it.locked }.keys
+        repo.beginReset(ids)
+        resetPending = ids
         pinSet = false
         monoCooldownUntil = 0L
         publish()
-        flags.filterValues { it.locked }.keys
+        ids
     }
 
     /**
      * 忘记密码, second half: drops whatever protection is left (sources the caller kept, such
-     * as 本机, which it set hidden first). Nothing stays protected without a PIN.
+     * as 本机, which it set hidden first) and empties the list, in one transaction. Nothing stays
+     * protected without a PIN.
      */
     suspend fun finishForgottenPinReset() = mutex.withLock {
         val stillLocked = flags.filterValues { it.locked }
-        if (stillLocked.isEmpty()) return@withLock
-        for ((id, f) in stillLocked) {
-            val next = f.copy(locked = false)
-            flags = if (next.isDefault) flags - id else flags + (id to next)
-            repo.setFlags(id, next)
-        }
+        if (stillLocked.isEmpty() && resetPending.isEmpty()) return@withLock
+        val next = stillLocked.mapValues { (_, f) -> f.copy(locked = false) }
+        repo.finishReset(next)
+        for ((id, f) in next) flags = if (f.isDefault) flags - id else flags + (id to f)
+        resetPending = emptySet()
         publish()
     }
 
@@ -193,7 +233,13 @@ class PrivacyController(
     }
 
     private suspend fun publish() {
-        val snapshot = PrivacySnapshot(loaded = loaded, flags = flags, pinSet = pinSet, unlocked = session.isUnlocked)
+        val snapshot = PrivacySnapshot(
+            loaded = loaded,
+            flags = flags,
+            pinSet = pinSet,
+            unlocked = session.isUnlocked,
+            resetPendingIds = resetPending,
+        )
         val excluded = snapshot.excludedSourceIds
         if (excluded != writtenExcluded) {
             repo.writeExcluded(excluded)

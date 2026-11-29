@@ -53,6 +53,7 @@ import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.SourceKind
 import com.limelight.local.privacy.PinCheckResult
 import com.limelight.local.privacy.PinPolicy
+import com.limelight.local.privacy.SourcePrivacy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -159,6 +160,8 @@ private fun PinSheet(model: WallModel, nav: WallNav, prompt: PrivacyPrompt) {
             }
             is PinCheckResult.CoolingDown -> startCooldown(result.remainingMs)
             PinCheckResult.NoPin -> error = context.getString(R.string.privacy_pin_no_pin)
+            // Right PIN, but the session locked while it was checked: it stays locked, try again
+            PinCheckResult.Interrupted -> error = context.getString(R.string.privacy_pin_interrupted)
         }
         return false
     }
@@ -198,7 +201,9 @@ private fun PinSheet(model: WallModel, nav: WallNav, prompt: PrivacyPrompt) {
                             nav.toast(context.getString(R.string.privacy_pin_created_toast))
                             finish(prompt.onDone)
                         } else {
-                            error = context.getString(R.string.privacy_pin_failed)
+                            error = context.getString(
+                                if (model.privacy.value.resetPending) R.string.privacy_reset_running_toast else R.string.privacy_pin_failed,
+                            )
                             step = PinStep.ENTER
                         }
                     }
@@ -414,6 +419,9 @@ private fun formatCooldown(ms: Long): String {
 @Composable
 private fun ForgotPinSheet(model: WallModel, nav: WallNav) {
     val names = remember { model.protectedSourceNames() }
+    val running by SourcePrivacy.resetRunning.collectAsState()
+    // Also busy for a reset carried on at start. One that failed is not: confirming runs it again
+    val busy = nav.forgotResetRunning || running
     TwoStepConfirmSheet(
         title = stringResource(R.string.privacy_forgot_title),
         body = if (names.isEmpty()) {
@@ -422,9 +430,9 @@ private fun ForgotPinSheet(model: WallModel, nav: WallNav) {
             stringResource(R.string.privacy_forgot_body, names.joinToString("、"))
         },
         confirmLabel = stringResource(
-            if (nav.forgotResetRunning) R.string.privacy_forgot_busy else R.string.privacy_forgot_confirm,
+            if (busy) R.string.privacy_forgot_busy else R.string.privacy_forgot_confirm,
         ),
-        busy = nav.forgotResetRunning,
+        busy = busy,
         onConfirm = { nav.resetForgottenPin() },
         onDismiss = { nav.closePrivacyPrompt() },
     )

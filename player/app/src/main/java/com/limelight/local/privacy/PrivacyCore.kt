@@ -169,6 +169,13 @@ sealed interface PinCheckResult {
     data class CoolingDown(val remainingMs: Long) : PinCheckResult
 
     data object NoPin : PinCheckResult
+
+    /**
+     * The PIN was right, but the session was locked while it was being checked (the headset
+     * came off, the app went to the background) or the app is not in front with the screen on:
+     * the session stays locked and whatever waited for the PIN does not run.
+     */
+    data object Interrupted : PinCheckResult
 }
 
 enum class LockReason { MANUAL, BACKGROUND, SCREEN_OFF, IDLE, PIN_RESET }
@@ -177,16 +184,23 @@ enum class LockReason { MANUAL, BACKGROUND, SCREEN_OFF, IDLE, PIN_RESET }
  * One unlock opens every protected source until the app goes to the background, the screen
  * turns off (the headset comes off), the wall sees no input for [idleTimeoutMs], or 立即锁定.
  * [clock] is monotonic (elapsedRealtime on the device) and injected for tests.
+ *
+ * Checking a PIN takes a few hundred ms. Every lock request bumps [lockEpoch], even one that
+ * finds the session already locked, so a check that started before the headset came off cannot
+ * open the session after it ([unlock] with the epoch read when the check began). [canUnlockNow]
+ * says whether the app is in front with the screen on; no unlock happens otherwise.
  */
 class PrivacySession(
     private val clock: () -> Long,
     val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    private val canUnlockNow: () -> Boolean = { true },
 ) {
+    private val guard = Any()
     private val _unlocked = MutableStateFlow(false)
     val unlocked: StateFlow<Boolean> = _unlocked.asStateFlow()
 
-    @Volatile
     private var lastInteractionMs = 0L
+    private var epoch = 0L
 
     @Volatile
     var lastLockReason: LockReason? = null
@@ -194,38 +208,49 @@ class PrivacySession(
 
     val isUnlocked: Boolean get() = _unlocked.value
 
-    fun unlock() {
+    /** Bumped by every lock request; read before a PIN check and handed to [unlock]. */
+    val lockEpoch: Long get() = synchronized(guard) { epoch }
+
+    /**
+     * Opens the session, unless a lock was requested since [sinceEpoch] or the app is not in
+     * front with the screen on. True when the session is open afterwards.
+     */
+    fun unlock(sinceEpoch: Long = lockEpoch): Boolean = synchronized(guard) {
+        if (epoch != sinceEpoch || !canUnlockNow()) return false
         lastInteractionMs = clock()
         _unlocked.value = true
+        true
     }
 
     /** True when this call locked a session that was open. */
-    fun lock(reason: LockReason): Boolean {
+    fun lock(reason: LockReason): Boolean = synchronized(guard) {
+        epoch++
         if (!_unlocked.value) return false
         _unlocked.value = false
         lastLockReason = reason
-        return true
+        true
     }
 
     /**
      * Wall input. An input that arrives after the idle window has already run out locks instead
      * of extending, so a timer that fired late never lets the session live on.
      */
-    fun onInteraction(): Boolean {
+    fun onInteraction(): Boolean = synchronized(guard) {
         if (!_unlocked.value) return false
         if (clock() - lastInteractionMs >= idleTimeoutMs) return lock(LockReason.IDLE)
         lastInteractionMs = clock()
-        return false
+        false
     }
 
     /** Locks when the idle window has run out; true when it did. */
-    fun checkIdle(): Boolean {
+    fun checkIdle(): Boolean = synchronized(guard) {
         if (!_unlocked.value) return false
-        return if (idleRemainingMs() <= 0L) lock(LockReason.IDLE) else false
+        if (idleRemainingMs() <= 0L) lock(LockReason.IDLE) else false
     }
 
-    fun idleRemainingMs(): Long =
+    fun idleRemainingMs(): Long = synchronized(guard) {
         if (!_unlocked.value) 0L else (idleTimeoutMs - (clock() - lastInteractionMs)).coerceAtLeast(0L)
+    }
 
     fun onAppBackground(): Boolean = lock(LockReason.BACKGROUND)
 
@@ -242,9 +267,13 @@ class PrivacySession(
  * player keeps the count above zero: the player starts before the wall stops.
  */
 class StartedActivityCounter(private val onBackground: () -> Unit) {
+    @Volatile
     private var started = 0
 
     val count: Int get() = started
+
+    /** Some activity of the app is started (visible). */
+    val inForeground: Boolean get() = started > 0
 
     @Synchronized
     fun onStart() {
@@ -266,29 +295,49 @@ data class SourcePrivacyFlags(val hidden: Boolean = false, val locked: Boolean =
 /**
  * What the wall filters by right now. Before the stored flags are read ([loaded] false)
  * every source counts as excluded, so nothing protected can flash up during startup.
+ *
+ * [resetPendingIds] are the sources 忘记密码 is still deleting (persisted, so a reset cut short
+ * by the process dying carries on at the next start). They stay left out whatever the session
+ * says, and cannot be opened, played or protected again until the reset is done.
  */
 data class PrivacySnapshot(
     val loaded: Boolean,
     val flags: Map<String, SourcePrivacyFlags>,
     val pinSet: Boolean,
     val unlocked: Boolean,
+    val resetPendingIds: Set<String> = emptySet(),
 ) {
     val hiddenIds: Set<String> = flags.filterValues { it.hidden }.keys
 
     /** Sources with 需要密码 on (hidden or not). */
     val lockedIds: Set<String> = flags.filterValues { it.locked }.keys
 
-    /** Hidden sources plus, while the session is locked, every protected one. */
-    val excludedSourceIds: Set<String> = if (unlocked) hiddenIds else hiddenIds + lockedIds
+    /** Hidden sources, those 忘记密码 is deleting, and, while the session is locked, every protected one. */
+    val excludedSourceIds: Set<String> =
+        (if (unlocked) hiddenIds else hiddenIds + lockedIds) + resetPendingIds
 
     /** Protected sources that are listed (not hidden) but closed right now: shown with a lock. */
-    val lockedVisibleIds: Set<String> = if (unlocked) emptySet() else lockedIds - hiddenIds
+    val lockedVisibleIds: Set<String> = if (unlocked) emptySet() else lockedIds - hiddenIds - resetPendingIds
+
+    /** 忘记密码 has not finished deleting yet. */
+    val resetPending: Boolean get() = resetPendingIds.isNotEmpty()
+
+    /**
+     * Search history and history-based suggestions stay off while anything is locked: past
+     * queries can name what a protected source holds. Also before the first read, and while
+     * 忘记密码 is still deleting.
+     */
+    val hidesSearchHistory: Boolean
+        get() = !loaded || resetPending || (!unlocked && lockedIds.isNotEmpty())
 
     fun flagsFor(sourceId: String): SourcePrivacyFlags = flags[sourceId] ?: SourcePrivacyFlags()
 
     fun isHidden(sourceId: String): Boolean = flags[sourceId]?.hidden == true
 
     fun isProtected(sourceId: String): Boolean = flags[sourceId]?.locked == true
+
+    /** 忘记密码 is deleting this source: nothing of it opens or plays. */
+    fun isResetPending(sourceId: String): Boolean = sourceId in resetPendingIds
 
     /** Protected and the session closed: browsing, playing or opening its config needs the PIN. */
     fun isLockedNow(sourceId: String): Boolean = !unlocked && isProtected(sourceId)
@@ -300,7 +349,20 @@ data class PrivacySnapshot(
     inline fun <T> shownOnly(items: Iterable<T>, sourceIdOf: (T) -> String): List<T> =
         items.filterNot { isExcluded(sourceIdOf(it)) }
 
+    /**
+     * Whether a playback of [sourceIds] may start: a hidden source, or one being deleted, plays
+     * from nowhere; a locked one waits for the PIN. Only meaningful once [loaded].
+     */
+    fun launchVerdict(sourceIds: Collection<String>): LaunchVerdict = when {
+        sourceIds.any { isHidden(it) || isResetPending(it) } -> LaunchVerdict.BLOCKED
+        sourceIds.any(::isLockedNow) -> LaunchVerdict.NEEDS_PIN
+        else -> LaunchVerdict.PLAY
+    }
+
     companion object {
         val UNLOADED = PrivacySnapshot(loaded = false, flags = emptyMap(), pinSet = false, unlocked = false)
     }
 }
+
+/** What [PrivacySnapshot.launchVerdict] says about a playback. */
+enum class LaunchVerdict { PLAY, NEEDS_PIN, BLOCKED }

@@ -41,7 +41,8 @@
     <string name="privacy_pin_wrong">密码不对，请再试一次</string>
     <string name="privacy_pin_wrong_left">密码不对，还可以再试 %1$d 次</string>
     <string name="privacy_pin_cooldown">尝试次数过多，请在 %1$s 后再试</string>
-    <string name="privacy_pin_no_pin">隐私密码已被删除。请点「忘记密码」完成清理</string>
+    <string name="privacy_pin_no_pin">隐私密码已被删除，需要密码的播放源正在清理</string>
+    <string name="privacy_pin_interrupted">验证期间已自动锁定，请再输入一次</string>
     <string name="privacy_pin_failed">没能保存，请再试一次</string>
     <string name="privacy_pin_digits_hint">4–6 位数字</string>
     <string name="privacy_pin_key_ok">确定</string>
@@ -53,16 +54,20 @@
 
     <!-- 忘记密码 -->
     <string name="privacy_forgot_title">忘记隐私密码？</string>
-    <string name="privacy_forgot_body">将删除隐私密码，以及所有需要密码的播放源（%1$s）：它们的连接设置、账号密码、观看进度和观看记录都会删除，无法恢复。本机视频的文件不会删除，但「本机」会被隐藏，可在播放源与插件里重新显示。</string>
-    <string name="privacy_forgot_body_none">将删除隐私密码。目前没有需要密码的播放源。</string>
+    <string name="privacy_forgot_body">将删除隐私密码，以及所有需要密码的播放源（%1$s）：它们的连接设置、账号密码、观看进度和观看记录都会删除，无法恢复；全部搜索记录也会清空。本机视频的文件不会删除，但「本机」会被隐藏，可在播放源与插件里重新显示。</string>
+    <string name="privacy_forgot_body_none">将删除隐私密码，并清空全部搜索记录。目前没有需要密码的播放源。</string>
     <string name="privacy_forgot_confirm">删除并重置</string>
     <string name="privacy_forgot_busy">正在删除…</string>
     <string name="privacy_forgot_done_toast">隐私密码已重置</string>
+    <string name="privacy_forgot_failed_toast">没能删除完，下次打开应用时会接着删除</string>
+    <string name="privacy_reset_running_toast">正在删除需要密码的播放源，完成后才能设置新的隐私密码</string>
+    <string name="privacy_source_deleting_toast">这个播放源正在随「忘记密码」删除</string>
 
     <!-- 设置 › 隐私 -->
     <string name="privacy_settings_pin_title">隐私密码</string>
     <string name="privacy_settings_pin_sub_set">已设置。打开需要密码的播放源时输入</string>
     <string name="privacy_settings_pin_sub_unset">未设置。在播放源里第一次打开「需要密码」时设置</string>
+    <string name="privacy_settings_pin_sub_resetting">正在删除需要密码的播放源，完成后可以设置新密码</string>
     <string name="privacy_settings_pin_change_btn">修改密码</string>
     <string name="privacy_settings_pin_create_btn">设置密码</string>
     <string name="privacy_settings_sources_title">播放源隐私</string>
@@ -74,7 +79,7 @@
     <string name="privacy_settings_lock_btn">立即锁定</string>
     <string name="privacy_locked_toast">已锁定</string>
     <string name="privacy_settings_forgot_title">忘记密码</string>
-    <string name="privacy_settings_forgot_sub">删除隐私密码，以及所有需要密码的播放源和它们的观看记录</string>
+    <string name="privacy_settings_forgot_sub">删除隐私密码、所有需要密码的播放源和它们的观看记录，并清空全部搜索记录</string>
     <string name="privacy_settings_forgot_btn">忘记密码</string>
 
     <!-- Locked sources on Home and in 媒体库 › 按播放源 -->
@@ -82,6 +87,9 @@
     <string name="privacy_locked_home_hint">输入隐私密码后，其中的内容才会出现</string>
     <string name="privacy_locked_pane_body">「%1$s」需要密码。输入隐私密码后可以浏览和播放。</string>
     <string name="privacy_unlock_btn">解锁</string>
+
+    <!-- A playback started from outside the app -->
+    <string name="privacy_launch_hidden_toast">这个播放源已隐藏，无法播放</string>
 
     <!-- 本机 / WebDAV source page -->
     <string name="privacy_manage_local_open">打开媒体库</string>

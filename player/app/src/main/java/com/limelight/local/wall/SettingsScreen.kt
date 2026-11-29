@@ -1930,7 +1930,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         SettingRow(
                             title = stringResource(R.string.privacy_settings_pin_title),
                             sub = stringResource(
-                                if (privacy.pinSet) R.string.privacy_settings_pin_sub_set else R.string.privacy_settings_pin_sub_unset,
+                                when {
+                                    privacy.resetPending -> R.string.privacy_settings_pin_sub_resetting
+                                    privacy.pinSet -> R.string.privacy_settings_pin_sub_set
+                                    else -> R.string.privacy_settings_pin_sub_unset
+                                },
                             ),
                         ) {
                             WallButton(
@@ -1939,7 +1943,8 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                 ),
                                 onClick = { if (privacy.pinSet) nav.changePrivacyPin() else nav.createPrivacyPin() },
                                 small = true,
-                                enabled = privacy.loaded,
+                                // No new PIN before 忘记密码 has deleted what the old one guarded
+                                enabled = privacy.loaded && !privacy.resetPending,
                             )
                         }
                     }
@@ -1975,7 +1980,8 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
-                    if (privacy.pinSet) {
+                    // Also while a 忘记密码 is left unfinished, so it can be run again
+                    if (privacy.pinSet || privacy.resetPending) {
                         item("privacy-forgot") {
                             SettingRow(
                                 title = stringResource(R.string.privacy_settings_forgot_title),

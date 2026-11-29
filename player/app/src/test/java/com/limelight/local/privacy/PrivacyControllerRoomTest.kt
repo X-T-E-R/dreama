@@ -3,7 +3,10 @@ package com.limelight.local.privacy
 import android.app.Application
 import androidx.room.Room
 import com.limelight.local.media.WallDatabase
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -293,5 +296,144 @@ class PrivacyControllerRoomTest {
         assertTrue(c.state.value.lockedIds.isEmpty())
         assertEquals(setOf("webdav"), c.state.value.hiddenIds)
         assertEquals(setOf("webdav"), excludedTable())
+    }
+
+    /**
+     * A controller whose PIN hashing runs [duringHash] first, the way a screen-off broadcast or
+     * the app going to the background lands while the slow hash runs on another thread.
+     */
+    private class Racing(db: WallDatabase, wall: () -> Long, mono: () -> Long, inFront: () -> Boolean) {
+        var duringHash: (PrivacySession) -> Unit = {}
+        val session = PrivacySession(clock = mono, canUnlockNow = inFront)
+        private val hashing = object : CoroutineDispatcher() {
+            override fun isDispatchNeeded(context: CoroutineContext) = true
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                duringHash(session)
+                block.run()
+            }
+        }
+        val c = PrivacyController(
+            repo = PrivacyRepository(db.privacy(), wallClock = wall),
+            session = session,
+            monotonic = mono,
+            hashDispatcher = hashing,
+        )
+    }
+
+    private fun racing(inFront: () -> Boolean = { true }) = Racing(db, { wall }, { mono }, inFront)
+
+    @Test
+    fun aLockWhileTheRightPinIsBeingCheckedKeepsTheSessionLocked() = runBlocking<Unit> {
+        val r = racing()
+        r.c.load()
+        assertTrue(r.c.createPin("2468"))
+        assertTrue(r.c.setLocked("smb:nas", true))
+        r.c.lock(LockReason.MANUAL)
+
+        r.duringHash = { it.onScreenOff() }
+        assertEquals(PinCheckResult.Interrupted, r.c.check("2468", unlockOnSuccess = true))
+        assertFalse(r.session.isUnlocked)
+        assertFalse(r.c.state.value.unlocked)
+        assertTrue(r.c.state.value.isExcluded("smb:nas"))
+        assertEquals(setOf("smb:nas"), excludedTable())
+        // A right PIN is not a failure: no attempts used up
+        assertEquals(0, db.privacy().getPin()!!.failedAttempts)
+
+        r.duringHash = { it.onAppBackground() }
+        assertEquals(PinCheckResult.Interrupted, r.c.check("2468", unlockOnSuccess = true))
+        assertFalse(r.session.isUnlocked)
+
+        // Nothing in between: it opens
+        r.duringHash = {}
+        assertEquals(PinCheckResult.Ok, r.c.check("2468", unlockOnSuccess = true))
+        assertTrue(r.c.state.value.unlocked)
+        assertTrue(excludedTable().isEmpty())
+    }
+
+    @Test
+    fun aLockRequestedEvenWhileAlreadyLockedStillCountsAgainstACheckInFlight() = runBlocking<Unit> {
+        // The session is locked when the check starts; a screen-off during it changes nothing
+        // visible, but the check must still not open the session afterwards.
+        val r = racing()
+        r.c.load()
+        assertTrue(r.c.createPin("2468"))
+        assertTrue(r.c.setLocked("smb:nas", true))
+        r.c.lock(LockReason.MANUAL)
+        val before = r.session.lockEpoch
+        r.duringHash = { assertFalse(it.onScreenOff()) }
+        assertEquals(PinCheckResult.Interrupted, r.c.check("2468", unlockOnSuccess = true))
+        assertTrue(r.session.lockEpoch > before)
+        assertFalse(r.session.isUnlocked)
+    }
+
+    @Test
+    fun aRightPinDoesNotOpenWhileTheAppIsNotInFrontOrTheScreenIsOff() = runBlocking<Unit> {
+        var inFront = true
+        val r = racing(inFront = { inFront })
+        r.c.load()
+        assertTrue(r.c.createPin("2468"))
+        assertTrue(r.c.setLocked("smb:nas", true))
+        r.c.lock(LockReason.MANUAL)
+
+        inFront = false
+        assertEquals(PinCheckResult.Interrupted, r.c.check("2468", unlockOnSuccess = true))
+        assertFalse(r.c.state.value.unlocked)
+        assertFalse(r.session.unlock())
+
+        inFront = true
+        assertEquals(PinCheckResult.Ok, r.c.check("2468", unlockOnSuccess = true))
+        assertTrue(r.c.state.value.unlocked)
+    }
+
+    @Test
+    fun aCheckThatOnlyVerifiesIsNotInterrupted() = runBlocking<Unit> {
+        val r = racing()
+        r.c.load()
+        assertTrue(r.c.createPin("2468"))
+        r.c.lock(LockReason.MANUAL)
+        r.duringHash = { it.onScreenOff() }
+        // Confirming a change (unlockOnSuccess = false) needs the PIN, not an open session
+        assertEquals(PinCheckResult.Ok, r.c.check("2468", unlockOnSuccess = false))
+        assertFalse(r.session.isUnlocked)
+    }
+
+    @Test
+    fun aLockDuringCreateOrChangeKeepsTheNewPinButNotTheSessionOpen() = runBlocking<Unit> {
+        val r = racing()
+        r.c.load()
+        r.duringHash = { it.onScreenOff() }
+        assertTrue(r.c.createPin("2468"))
+        assertTrue(r.c.state.value.pinSet)
+        assertFalse("locked while the PIN was being made", r.c.state.value.unlocked)
+
+        assertEquals(PinCheckResult.Ok, r.c.changePin("2468", "13579"))
+        assertFalse(r.c.state.value.unlocked)
+
+        r.duringHash = {}
+        assertTrue(r.c.check("2468", unlockOnSuccess = true) is PinCheckResult.Wrong)
+        assertEquals(PinCheckResult.Ok, r.c.check("13579", unlockOnSuccess = true))
+        assertTrue(r.c.state.value.unlocked)
+    }
+
+    @Test
+    fun noPinIsCreatedWhileAForgottenPinResetIsUnfinished() = runBlocking<Unit> {
+        val c = loaded()
+        assertTrue(c.createPin("2468"))
+        assertTrue(c.setLocked("smb:nas", true))
+        c.beginForgottenPinReset()
+        assertTrue(c.state.value.resetPending)
+        assertFalse(c.createPin("1357"))
+        assertNull(db.privacy().getPin())
+        // The source being deleted is left out even with the session open
+        c.session.unlock()
+        c.syncSession()
+        assertTrue(c.state.value.isExcluded("smb:nas"))
+        assertEquals(setOf("smb:nas"), excludedTable())
+
+        c.finishForgottenPinReset()
+        assertFalse(c.state.value.resetPending)
+        assertTrue(db.privacy().listResetPending().isEmpty())
+        assertTrue(c.createPin("1357"))
+        assertTrue(c.state.value.lockedIds.isEmpty())
     }
 }
