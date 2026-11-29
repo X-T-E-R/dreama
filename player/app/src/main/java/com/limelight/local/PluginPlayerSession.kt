@@ -6,10 +6,13 @@ import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.source.MediaSource as ExoMediaSource
 import com.limelight.LimeLog
 import com.limelight.R
+import com.limelight.local.media.ContainerSupport
 import com.limelight.local.media.ItemNotFoundException
+import com.limelight.local.media.PlaybackFormatErrors
 import com.limelight.local.media.PluginInternalException
 import com.limelight.local.media.QualityOption
 import com.limelight.local.media.SourceAuthFailedException
@@ -1147,20 +1150,24 @@ class PluginPlayerSession(
             sourceKind: SourceKind,
             sourceName: String,
             needsPermissionReconfirm: Boolean = false,
+            mediaName: String? = null,
         ): PlayerErrorUi = formatPlayerError(
             error = error,
             sourceKind = sourceKind,
             sourceName = sourceName,
             strings = AndroidStringLookup(context),
             needsPermissionReconfirm = needsPermissionReconfirm,
+            mediaName = mediaName,
         )
 
+        /** [mediaName] is the file's name or URL, which names an unsupported container. */
         fun formatPlayerError(
             error: Throwable,
             sourceKind: SourceKind,
             sourceName: String,
             strings: StringLookup,
             needsPermissionReconfirm: Boolean = false,
+            mediaName: String? = null,
         ): PlayerErrorUi {
             val domain = findDomainException(error)
             if (domain != null) {
@@ -1194,6 +1201,7 @@ class PluginPlayerSession(
 
             if (error is PlaybackException) {
                 val code = error.errorCode
+                formatFormatError(error, strings, mediaName)?.let { return it }
                 val msg = when {
                     code in 2000..2999 -> strings.get(R.string.plugin_player_error_network)
                     code in 3000..4999 -> strings.get(R.string.plugin_player_error_format)
@@ -1214,6 +1222,52 @@ class PluginPlayerSession(
                 reason = strings.get(R.string.plugin_player_error_generic),
                 canRetry = true,
             )
+        }
+
+        /** The container, codec and audio output failures, named; null for any other error. */
+        private fun formatFormatError(
+            error: PlaybackException,
+            strings: StringLookup,
+            mediaName: String?,
+        ): PlayerErrorUi? {
+            val rendererMime = (error as? ExoPlaybackException)
+                ?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }
+                ?.rendererFormat?.sampleMimeType
+            val c = PlaybackFormatErrors.classify(error.errorCode, rendererMime)
+            fun named(withName: Int, without: Int) =
+                c.codecName?.takeIf { it.isNotEmpty() }?.let { strings.get(withName, it) } ?: strings.get(without)
+            return when (c.kind) {
+                PlaybackFormatErrors.Kind.CONTAINER_UNSUPPORTED -> PlayerErrorUi(
+                    reason = ContainerSupport.unsupportedFormat(mediaName)?.let(ContainerSupport::message)
+                        ?: strings.get(R.string.player_error_container_unsupported),
+                    canRetry = false,
+                )
+                PlaybackFormatErrors.Kind.VIDEO_UNSUPPORTED -> PlayerErrorUi(
+                    reason = named(R.string.player_error_video_codec_named, R.string.player_error_video_codec),
+                    canRetry = false,
+                )
+                PlaybackFormatErrors.Kind.VIDEO_EXCEEDS_CAPABILITIES -> PlayerErrorUi(
+                    reason = named(R.string.player_error_video_exceeds_named, R.string.player_error_video_exceeds),
+                    canRetry = false,
+                )
+                PlaybackFormatErrors.Kind.VIDEO_DECODING_FAILED -> PlayerErrorUi(
+                    reason = strings.get(R.string.player_error_video_decode_failed),
+                    canRetry = true,
+                )
+                PlaybackFormatErrors.Kind.AUDIO_UNDECODABLE -> PlayerErrorUi(
+                    reason = named(R.string.player_error_audio_codec_named, R.string.player_error_audio_codec),
+                    canRetry = false,
+                )
+                PlaybackFormatErrors.Kind.AUDIO_DECODING_FAILED -> PlayerErrorUi(
+                    reason = named(R.string.player_error_audio_decode_failed_named, R.string.player_error_audio_decode_failed),
+                    canRetry = true,
+                )
+                PlaybackFormatErrors.Kind.AUDIO_OUTPUT_FAILED -> PlayerErrorUi(
+                    reason = strings.get(R.string.player_error_audio_output),
+                    canRetry = true,
+                )
+                PlaybackFormatErrors.Kind.OTHER -> null
+            }
         }
 
         private fun findDomainException(error: Throwable): Throwable? {

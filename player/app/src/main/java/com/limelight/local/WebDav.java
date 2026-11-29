@@ -101,22 +101,13 @@ public final class WebDav {
         }
     }
 
-    private static final String[] VIDEO_EXT = {
-            ".mp4", ".m4v", ".mkv", ".mov", ".webm", ".ts", ".m2ts", ".3gp", ".avi"
-    };
-
     private static final String[] IMAGE_EXT = {
             ".jpg", ".jpeg", ".png", ".webp"
     };
 
+    /** Videos the player opens and those it lists as 「暂不支持」 (RMVB, WMV, ISO…). */
     public static boolean isVideo(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        for (String e : VIDEO_EXT) {
-            if (n.endsWith(e)) {
-                return true;
-            }
-        }
-        return false;
+        return com.limelight.local.media.ContainerSupport.isVideoName(name);
     }
 
     public static boolean isNfo(String name) {
@@ -332,6 +323,55 @@ public final class WebDav {
         return readBytes(s, href, maxBytes, LIBRARY_FILE_HTTP);
     }
 
+    /**
+     * The first [bytes] bytes of a file however large it is (fewer when it is
+     * shorter), through one ranged GET; null for an empty file (416). For
+     * telling a container by its signature when a file is opened. Any other
+     * answer throws [WebDavException]: 401 as UNAUTHORIZED, a missing file
+     * (404) and the rest as HTTP_ERROR with the status.
+     */
+    public static byte[] readHead(Server s, String href, int bytes) throws IOException {
+        return readHead(s, href, bytes, LIBRARY_FILE_HTTP);
+    }
+
+    /** Variant of [readHead] allowing callers/tests to inject an [OkHttpClient]. */
+    public static byte[] readHead(Server s, String href, int bytes, OkHttpClient client) throws IOException {
+        if (bytes <= 0 || href == null || href.isEmpty()) {
+            return null;
+        }
+        Request req = new Request.Builder()
+                .url(s.base + href)
+                .header("Authorization", s.auth())
+                .header("Range", "bytes=0-" + (bytes - 1))
+                .get()
+                .build();
+        try (Response r = client.newCall(req).execute()) {
+            int code = r.code();
+            if (code == 416) {
+                return null;
+            }
+            if (code != 200 && code != 206) {
+                throw new WebDavException(code == 401 ? WebDavException.Reason.UNAUTHORIZED
+                        : WebDavException.Reason.HTTP_ERROR, code, "HTTP " + code, null);
+            }
+            if (r.body() == null) {
+                return null;
+            }
+            // A server that ignores Range sends the whole file: stop reading at the head
+            InputStream in = r.body().byteStream();
+            byte[] b = new byte[bytes];
+            int n = 0;
+            while (n < bytes) {
+                int got = in.read(b, n, bytes - n);
+                if (got < 0) {
+                    break;
+                }
+                n += got;
+            }
+            return n == bytes ? b : java.util.Arrays.copyOf(b, n);
+        }
+    }
+
     /** Variant of [readBytes] allowing callers/tests to inject an [OkHttpClient]. */
     public static byte[] readBytes(Server s, String href, int maxBytes, OkHttpClient client) throws IOException {
         if (maxBytes <= 0 || href == null || href.isEmpty()) {
@@ -347,7 +387,7 @@ public final class WebDav {
                 .build();
         try (Response r = http.newCall(req).execute()) {
             int code = r.code();
-            if (code == 404 || code == 416) {
+            if (code == 416) {
                 return null;
             }
             if (code == 401) {

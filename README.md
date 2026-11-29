@@ -70,6 +70,8 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 头显应用库里叫 **depth3d (Debug)**。基于 MoonlightXR 75d92f2，代码在 `player/app/src/main/java/com/limelight/local/`。从这一版起需要 Android 6.0（API 23）以上，头显都满足。
 
+软件音频解码用的 FFmpeg 静态库已经编好放在仓库里（`player/app/src/main/jni/ffmpeg-audio/arm64-v8a/`），构建时直接链接。要重新编译或升级，跑 `sh player/app/src/main/jni/ffmpeg-audio/build-ffmpeg.sh`，说明见同目录的 `README.md`。
+
 #### 支持的头显
 
 只在 **PICO 4** 上开发和测试过。启动时按 Build 信息认出平台和型号，各自的起步参数（默认帧率、深度频率、房间档、深度计算路线）放在 `player/app/src/main/java/com/limelight/headset/`，规格见 `docs/specs/10-headset-platform.md`。日志开头的 `headset …` 一行和问题反馈里的 `platform` / `headset model` 两行写着认出的结果。
@@ -113,6 +115,19 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 - **Jellyfin / Emby（内置插件）**：设置里的「播放源与插件」或媒体库左栏的「添加播放源」。会在局域网里自动搜索服务器（UDP 7359 探测），也可以手动填地址；地址和账号密码用手机扫码填。加好后首页和媒体库出现它的海报行，电影和剧集有详情页（选季选集、继续看），播放进度回写到服务器。同一页还能管理插件：查看权限、停用、卸载、看日志、添加第三方插件仓库。已知缺口：VR 画面里还不显示外挂字幕；详情页不能选清晰度、字幕和音轨（清晰度可以在播放时从手持画板「字幕音轨」页换，插件列出的音频版本还不能选）；尚未在头显上验证。
 
 播放时扳机键暂停或继续，摇杆每推一下跳 10 秒。
+
+### 能放的格式
+
+本机、WebDAV、DLNA 投屏和插件播放用同一套解码器。视频只用头显的 MediaCodec 解码；音频先用 MediaCodec，头显没有的解码器交给内置的 FFmpeg（只有音频解码器，见 `jni/ffmpeg-audio/README.md`）。头显的音频解码器起不来或解到一半出错时，这个条目里这种格式不再交给它，从原位置改用 FFmpeg 重新放一次（写进应用日志，不弹错误，也不显示「缓冲中」）；下一个条目照常先试头显的解码器（起不来常常是上一个播放器还占着解码器），另一个条目也同样失败，本次运行里才不再交给它；FFmpeg 也解不了才报错。默认音轨按本应用自己的规则选（`LocalTrackSelector`），头显和 FFmpeg 能解的格式一视同仁：偏好语言 → 文件里的默认标记 → 正片音轨先于评论、解说音轨 → 系统语言 → 声道多的（5.1 / 7.1 先于 2.0，超过 7.1 的按 7.1 算）→ 编码（TrueHD、DTS-HD、FLAC、ALAC、PCM、E-AC-3 Atmos、E-AC-3、AC-4、DTS、AC-3、DTS Express、AAC、Opus、Vorbis、MP3、MP2）→ 码率。解码器是不是硬件、Media3 认为哪些格式在声道能力内，都不参与：Media3 自己的排序把这两项放在声道数前面，5.1 的 DTS / TrueHD 会输给 2.0 的 AAC，AAC 解码器自称硬件的头显上连 5.1 的 AC-3 也输。在面板里选过的音轨（按视频保存）仍然优先；默认音轨在拿到音轨列表时就定下，出声之前，不会中途换轨。多声道音频统一混成立体声：前左右各进一侧，中置 −3 dB 进两侧，环绕 −3 dB 进各自一侧（7.1 两对环绕各 −6 dB，6.1 后中 −6 dB 进两侧），LFE 不混入（同 ATSC A/52 Lo/Ro），整体再降 3 dB 后过一个不加延迟的峰值限幅器（上限满幅的 98%，150 ms 恢复），不会削波。FFmpeg 解出的声道先按 Android 的声道顺序原样放进对应位置（6.1 的后中、6.0 / 7.0 的环绕都各归其位，增益 1，不经过 swresample 的归一化），所以不管哪个解码器、哪种布局，每个声道进立体声的电平都和 5.1 一样；Android 没有位置的声道（宽声道、顶部声道等）并进最近的位置，超过 8 声道的流折成 8 声道，不会把没混过的多声道交给 AudioTrack；超过 8 声道又都没有声道名的流只保留前 8 个声道。有的布局在某个位置上要叠加到超过满幅（6.0 / 7.0 front、7.1 wide、octagonal、带顶部声道的布局、cube 和更大的布局），整体降 4.6 到 6 dB（22.2 最多 11 dB），叠加的声道不会在限幅器之前削波；常见布局（立体声到 7.1、6.1）不叠加，增益仍是 1。矩阵只要不只是搬动声道，就用浮点混音，16 位输入三个以上声道叠进一个位置时是削波而不是绕回成反相的爆音；纯搬动的仍是逐位相同的 16 位拷贝。
+
+| 类别 | 能放 | 不能放 |
+|---|---|---|
+| 封装 | MP4 / M4V / MOV / 3GP / 3G2 / F4V、MKV / WebM、TS / TP / TRP（188 字节包）、M2TS / MTS（蓝光和 AVCHD 的 192 字节包）、AVI / DivX、FLV、MPG / MPEG / VOB | RMVB / RM、WMV / ASF、ISO、OGV / OGM：媒体库里照样列出，标「暂不支持」（只看扩展名，列表不读文件）；打开时先读文件开头 4 KB，其实是能放的封装（例如改了扩展名的 MP4 或 TS）就照常播放，否则说明原因，不会进播放器；开头读不到时报播放源自己的错误（连不上可重试、需要登录、文件不存在），不当作不支持；多版本电影不会默认选它，也不会被当作备选版本 |
+| 视频 | 头显 MediaCodec 有解码器的：H.264（PICO 4 实测）；HEVC、VP9、AV1、MPEG-2、MPEG-4 等取决于头显的硬件和系统解码器（尚未在头显上逐一验证） | 头显没有解码器的（例如 VC-1）：打开时报「这台头显无法解码 VC-1 视频」，不会只放声音不出画面；分辨率或帧率超出解码能力时也会说明 |
+| 音频 | AAC、MP3、Opus、Vorbis、FLAC、ALAC、PCM、G.711、AMR；AC-3、E-AC-3（含 Atmos 的基础声道）、DTS（核心、DTS-HD MA 无损、DTS Express）、TrueHD（含 Atmos 的基础声道）、MP1 / MP2 | DTS UHD / DTS:X P2、AC-4、MPEG-H、IAMF、DSD，MKV 里的 MLP、RealAudio、WavPack 等 Media3 读不了的音轨，以及 M2TS 里的蓝光 LPCM：音轨列表里标「不支持」，不会被默认选中；画板切音轨时跳过它们并提示，没有别的能放就停在原来的音轨；文件只有这类音轨时提示「× 音频无法解码，将静音播放」。解码中途出错（4003）单独提示「× 音频解码出错，请重试」，可以重试 |
+| 字幕 | 内嵌 SRT、ASS / SSA、WebVTT、PGS、VobSub、DVB；外挂 `.srt`、`.ass`、`.ssa`、`.vtt` | 外挂 `.sup`（PGS）和 `.idx` + `.sub`（VobSub） |
+
+M2TS / MTS 由 `M2tsExtractor` 读：每个包去掉前 4 字节的时间戳再交给 TS 解析，跳转位置和时长按 192 ↔ 188 字节换算；它只经过数据源（DataSource），不看文件路径，所以本机、WebDAV 和 DLNA 都一样，以后接入的播放源也一样。TS 和 M2TS 里按蓝光方式放的流都能读到：DTS（0x82）和 DTS-HD（0x85 / 0x86 / 0xA2，经 Media3 的 DTS 读取器）、TrueHD（0x83，带 AC-3 核心的只取 TrueHD）、E-AC-3（0x84 / 0xA1）和 PGS 字幕（0x90）；Media3 自己只认 0x82（打开了 `FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS`），其余由 `HdmvPayloadReaderFactory` 补上。0x80 和 0x86 在普通 TS 里另有含义（DigiCipher II 视频、SCTE-35），只在 M2TS 或带 HDMV 注册描述符的 TS 里按蓝光解释：节目级的（`HdmvTsExtractor` 在 TS 开头约 110 KB 里找节目表）和流级的都算，所以存成 .ts 的蓝光流也保留 DTS-HD MA 和 LPCM。开头被截掉半个包的 M2TS 从第一个完整的包读起，判断规则和格式检查（`ContainerSniffer`）共用。蓝光 LPCM（0x80）和 VC-1（0xEA）没有能用的解码器，照样列出并写明格式：VC-1 画面打开时报无法解码，LPCM 音轨标「不支持」。`.strm` 链接文件不列出。在头显上检查这些格式用的样片（每个声道依次响一声、全声道满幅一段、中置对白压在响亮环绕上一段）可以用 `sh scripts/make-format-samples.sh 输出目录` 生成。
 
 ### 搜索
 
@@ -218,6 +233,8 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | linkedom（开发工具 `ctx.parse.xml`） | 0.18.15，[WebReflection/linkedom](https://github.com/WebReflection/linkedom) | ISC | `tools/plugin-kit/package.json` |
 | parse5（开发工具 `ctx.parse.html` HTML5 树构建） | 8.1.1，[inikulin/parse5](https://github.com/inikulin/parse5) | MIT | `tools/plugin-kit/package.json` |
 | jszip（`.d3plugin` 打包解包） | 3.10.2，[Stuk/jszip](https://github.com/Stuk/jszip) | MIT / GPL-3.0-or-later | `tools/plugin-kit/package.json` |
+| FFmpeg（libavcodec / libswresample / libavutil，只编音频解码器） | 7.1.5，[ffmpeg.org](https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz)，由 `build-ffmpeg.sh` 按 SHA-256 校验后编译 | LGPL-2.1+ | `jni/ffmpeg-audio/arm64-v8a/`、`include/` |
+| Media3 FFmpeg 扩展（JNI 和音频解码器 Java 类） | 1.11.1，[androidx/media](https://github.com/androidx/media) 8c6678b6 | Apache-2.0 | `jni/ffmpeg-audio/ffmpeg_jni.cc`、`src/main/java/androidx/media3/decoder/ffmpeg/` |
 | 测试依赖：`mockwebserver` 5.5.0、`kotlinx-coroutines-test` 1.11.0、`sqlite-jdbc` 3.54.1.0、`room-testing` 2.8.5、`robolectric` 4.18.1 | Maven Central | Apache-2.0 / MIT（Robolectric） | `player/app/build.gradle`（`testImplementation`） |
 | Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `depth3d Host.app/Contents/` |
 

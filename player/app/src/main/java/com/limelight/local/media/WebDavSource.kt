@@ -18,7 +18,11 @@ import kotlin.coroutines.resumeWithException
  * There is no art: grabbing a frame means pulling part of the file over the
  * network for every poster, so remote items are drawn as placeholders.
  */
-class WebDavSource(private val server: WebDav.Server) : MediaSource {
+class WebDavSource(
+    private val server: WebDav.Server,
+    // A file's first bytes, read only when one whose name the player cannot open is played
+    private val head: (String) -> ByteArray? = { WebDav.readHead(server, it, ContainerSniffer.HEAD_BYTES) },
+) : MediaSource {
 
     override val source = Source(ID, server.name ?: "Google Drive", SourceKind.WEBDAV,
         "WebDAV · " + server.base.substringAfter("://"))
@@ -47,6 +51,22 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
     override suspend fun playback(itemId: String): PlaybackInfo {
         if (itemId.endsWith("/")) {
             throw ItemNotFoundException(itemId)
+        }
+        // A name the player cannot open is checked against the file's first bytes, here only.
+        // A read that fails is the share's failure, not the format's: reported as the
+        // listing and the probe report theirs, so the wall offers a retry or a sign-in
+        withContext(Dispatchers.IO) {
+            try {
+                ContainerSupport.requirePlayable(WebDav.decode(itemId)) { head(itemId) }
+            } catch (e: WebDav.WebDavException) {
+                throw when {
+                    e.reason == WebDav.WebDavException.Reason.UNAUTHORIZED -> SourceNeedsAuthException("HTTP ${e.statusCode}")
+                    e.statusCode == 404 -> ItemNotFoundException(itemId)
+                    else -> SourceUnavailableException(e.message ?: e.toString(), e)
+                }
+            } catch (e: IOException) {
+                throw SourceUnavailableException(e.message ?: e.toString(), e)
+            }
         }
         return PlaybackInfo(server.base + itemId, mapOf("Authorization" to server.auth()),
             detail(itemId).title)
@@ -102,11 +122,13 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
     private fun video(href: String, name: String, bytes: Long): Item {
         val folder = WebDav.decode(href).substringBeforeLast('/', "").substringAfterLast('/')
         val size = if (bytes > 0) String.format(Locale.ROOT, "%.1f GB", bytes / 1e9) else null
+        val unsupported = ContainerSupport.unsupportedFormat(name)?.let(ContainerSupport::badge)
         return Item(
             id = href,
             kind = ItemKind.VIDEO,
             title = name.substringBeforeLast('.', name),
-            subtitle = listOfNotNull(folder.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            subtitle = listOfNotNull(unsupported, folder.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            badges = listOfNotNull(unsupported),
         )
     }
 
