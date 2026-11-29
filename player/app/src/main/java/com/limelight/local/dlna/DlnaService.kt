@@ -19,6 +19,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.limelight.R
 import com.limelight.local.LocalPlayerXR
+import com.limelight.local.privacy.PrivacyLaunchGate
 import com.limelight.local.wall.WallActivity
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -257,6 +258,8 @@ class DlnaService : Service(), RendererHost {
                 .putExtra(LocalPlayerXR.EXTRA_CAST_ID, media.castId)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             media.mimeType?.let { intent.putExtra(LocalPlayerXR.EXTRA_MIME, it) }
+            // A cast names no source of the app's, so privacy has nothing to hold back
+            PrivacyLaunchGate.stamp(intent)
             try {
                 startActivity(intent)
             } catch (e: Exception) {

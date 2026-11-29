@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Source privacy: 隐藏 / 需要密码 on a playback source, and the 隐私密码 that guards them -->
+<resources>
+    <!-- Status and badges -->
+    <string name="privacy_status_hidden">已隐藏</string>
+    <string name="privacy_badge_locked">需要密码</string>
+
+    <!-- The two switches on a source's page -->
+    <string name="privacy_section_title">隐私</string>
+    <string name="privacy_row_hidden_title">隐藏</string>
+    <string name="privacy_row_hidden_sub">不在首页、媒体库、搜索和继续观看中出现，只在这里能看到。不删除任何内容</string>
+    <string name="privacy_row_locked_title">需要密码</string>
+    <string name="privacy_row_locked_sub">浏览和播放前要输入隐私密码；锁定时其中的内容都不显示</string>
+    <string name="privacy_row_locked_sub_hidden">已同时隐藏：以隐藏为准，这个播放源不会出现</string>
+    <string name="privacy_protect_on_toast">「%1$s」已设为需要密码</string>
+    <string name="privacy_hidden_on_toast">「%1$s」已隐藏</string>
+
+    <!-- PIN sheet -->
+    <string name="privacy_pin_create_title">设置隐私密码</string>
+    <string name="privacy_pin_create_body">输入 4–6 位数字。之后打开需要密码的播放源时都要用它。</string>
+    <string name="privacy_pin_confirm_title">再输入一次</string>
+    <string name="privacy_pin_confirm_body">确认刚才输入的隐私密码。</string>
+    <string name="privacy_pin_mismatch">两次输入的不一样，请重新设置</string>
+    <string name="privacy_pin_unlock_title">输入隐私密码</string>
+    <string name="privacy_pin_unlock_body_one">「%1$s」需要密码才能打开。</string>
+    <string name="privacy_pin_unlock_body_many">「%1$s」等 %2$d 个播放源需要密码才能打开。</string>
+    <string name="privacy_pin_unlock_note">解锁后，所有需要密码的播放源都会打开；离开应用、摘下头显或 10 分钟无操作后自动锁定。</string>
+    <string name="privacy_pin_verify_title">输入隐私密码</string>
+    <string name="privacy_pin_reason_disable_lock">关闭「需要密码」前，请输入隐私密码。</string>
+    <string name="privacy_pin_reason_unhide">取消隐藏这个需要密码的播放源前，请输入隐私密码。</string>
+    <string name="privacy_pin_reason_delete">删除需要密码的播放源前，请输入隐私密码。</string>
+    <string name="privacy_pin_reason_uninstall">这个插件有需要密码的播放源，卸载前请输入隐私密码。</string>
+    <string name="privacy_pin_reason_protect">输入隐私密码，为这个播放源打开「需要密码」。</string>
+    <string name="privacy_pin_change_current_title">输入当前密码</string>
+    <string name="privacy_pin_change_current_body">修改前，先输入现在的隐私密码。</string>
+    <string name="privacy_pin_change_new_title">输入新密码</string>
+    <string name="privacy_pin_change_new_body">输入 4–6 位数字。</string>
+    <string name="privacy_pin_change_confirm_title">再输入一次新密码</string>
+    <string name="privacy_pin_created_toast">隐私密码已设置</string>
+    <string name="privacy_pin_changed_toast">隐私密码已修改</string>
+    <string name="privacy_pin_wrong">密码不对，请再试一次</string>
+    <string name="privacy_pin_wrong_left">密码不对，还可以再试 %1$d 次</string>
+    <string name="privacy_pin_cooldown">尝试次数过多，请在 %1$s 后再试</string>
+    <string name="privacy_pin_no_pin">隐私密码已被删除。请点「忘记密码」完成清理</string>
+    <string name="privacy_pin_failed">没能保存，请再试一次</string>
+    <string name="privacy_pin_digits_hint">4–6 位数字</string>
+    <string name="privacy_pin_key_ok">确定</string>
+    <string name="privacy_pin_key_next">下一步</string>
+    <string name="privacy_pin_checking">正在验证…</string>
+    <string name="privacy_pin_forgot">忘记密码</string>
+    <string name="privacy_duration_seconds">%1$d 秒</string>
+    <string name="privacy_duration_minutes_seconds">%1$d 分 %2$d 秒</string>
+
+    <!-- 忘记密码 -->
+    <string name="privacy_forgot_title">忘记隐私密码？</string>
+    <string name="privacy_forgot_body">将删除隐私密码，以及所有需要密码的播放源（%1$s）：它们的连接设置、账号密码、观看进度和观看记录都会删除，无法恢复。本机视频的文件不会删除，但「本机」会被隐藏，可在播放源与插件里重新显示。</string>
+    <string name="privacy_forgot_body_none">将删除隐私密码。目前没有需要密码的播放源。</string>
+    <string name="privacy_forgot_confirm">删除并重置</string>
+    <string name="privacy_forgot_busy">正在删除…</string>
+    <string name="privacy_forgot_done_toast">隐私密码已重置</string>
+
+    <!-- 设置 › 隐私 -->
+    <string name="privacy_settings_pin_title">隐私密码</string>
+    <string name="privacy_settings_pin_sub_set">已设置。打开需要密码的播放源时输入</string>
+    <string name="privacy_settings_pin_sub_unset">未设置。在播放源里第一次打开「需要密码」时设置</string>
+    <string name="privacy_settings_pin_change_btn">修改密码</string>
+    <string name="privacy_settings_pin_create_btn">设置密码</string>
+    <string name="privacy_settings_sources_title">播放源隐私</string>
+    <string name="privacy_settings_sources_sub">已隐藏 %1$d 个 · 需要密码 %2$d 个</string>
+    <string name="privacy_settings_sources_btn">管理</string>
+    <string name="privacy_settings_lock_title">立即锁定</string>
+    <string name="privacy_settings_lock_sub_open">需要密码的播放源现在已打开。离开应用、摘下头显或 10 分钟无操作后也会自动锁定</string>
+    <string name="privacy_settings_lock_sub_closed">需要密码的播放源已锁定</string>
+    <string name="privacy_settings_lock_btn">立即锁定</string>
+    <string name="privacy_locked_toast">已锁定</string>
+    <string name="privacy_settings_forgot_title">忘记密码</string>
+    <string name="privacy_settings_forgot_sub">删除隐私密码，以及所有需要密码的播放源和它们的观看记录</string>
+    <string name="privacy_settings_forgot_btn">忘记密码</string>
+
+    <!-- Locked sources on Home and in 媒体库 › 按播放源 -->
+    <string name="privacy_locked_section">已锁定的播放源</string>
+    <string name="privacy_locked_home_hint">输入隐私密码后，其中的内容才会出现</string>
+    <string name="privacy_locked_pane_body">「%1$s」需要密码。输入隐私密码后可以浏览和播放。</string>
+    <string name="privacy_unlock_btn">解锁</string>
+
+    <!-- 本机 / WebDAV source page -->
+    <string name="privacy_manage_local_open">打开媒体库</string>
+    <string name="privacy_manage_local_open_sub">浏览本机视频</string>
+    <string name="privacy_manage_webdav_edit">修改连接</string>
+    <string name="privacy_manage_webdav_edit_sub">服务器地址、账号和密码</string>
+</resources>

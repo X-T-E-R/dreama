@@ -5,6 +5,7 @@ import android.preference.PreferenceManager;
 
 import com.limelight.binding.audio.AudioSelfTest;
 import com.limelight.binding.video.DepthSelfTest;
+import com.limelight.local.privacy.SourcePrivacy;
 import com.limelight.local.wall.PluginHost;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -33,6 +34,9 @@ public class MoonlightApplication extends Application {
 
         // Process-level plugin runtime holder (Room store, Keystore encryption, built-in plugins)
         PluginHost.initialize(this);
+
+        // Source privacy (隐藏 / 需要密码): read before any activity asks, and locks on background
+        SourcePrivacy.initialize(this);
 
         // Debug builds only, and nothing unless their properties are set
         DepthSelfTest.startIfAsked(this);

@@ -1292,44 +1292,6 @@ private fun FixMatchByIdContent(
 }
 
 @Composable
-private fun KeypadButton(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    contentDesc: String? = null,
-) {
-    val source = remember { MutableInteractionSource() }
-    val hovered by rememberRayHover(source)
-    val bg by animateColorAsState(
-        if (hovered) Wall.SurfaceHi else Wall.Surface,
-        tween(100),
-        label = "kp-bg",
-    )
-    Box(
-        modifier = modifier
-            .height(62.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(bg)
-            .then(
-                if (contentDesc != null) Modifier.semantics { contentDescription = contentDesc }
-                else Modifier,
-            )
-            .ray(source, onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = WallType.Label.copy(
-                fontWeight = FontWeight.SemiBold,
-                fontFeatureSettings = "tnum",
-            ),
-            color = Wall.Text,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
 private fun FixMatchEpisodeNumberContent(
     season: Int,
     episode: Int,

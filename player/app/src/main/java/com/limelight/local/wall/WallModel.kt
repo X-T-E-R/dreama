@@ -84,6 +84,10 @@ import com.limelight.local.plugin.PluginManifest
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.plugin.PluginRepoEntity
 import com.limelight.local.plugin.PluginRepoIndex
+import com.limelight.local.privacy.ForgottenPinReset
+import com.limelight.local.privacy.PinCheckResult
+import com.limelight.local.privacy.PrivacySnapshot
+import com.limelight.local.privacy.SourcePrivacy
 import com.limelight.local.search.PluginSearchableSource
 import com.limelight.local.search.SearchAggregator
 import com.limelight.local.search.SearchConfig
@@ -107,6 +111,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
@@ -168,7 +173,19 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         openSource = { instanceId -> pluginHost.openSource(instanceId) },
     )
 
-    val sources: StateFlow<List<MediaSource>> = combine(webdav, smbSources, pluginSources) { wd, smb, plugins ->
+    /**
+     * Source privacy (隐藏 / 需要密码) for the whole process. Until it has been read every source
+     * counts as left out, so nothing protected shows while it loads.
+     */
+    val privacy: StateFlow<PrivacySnapshot> get() = SourcePrivacy.state
+
+    /**
+     * Every configured source, the hidden and locked ones too. Only 设置 › 播放源与插件 and the
+     * privacy prompts read this; everything that shows content reads [sources]. Plugin sources
+     * left out by privacy are not open at all (see [WallPluginSourceManager.reconcile]), so they
+     * are listed there from [pluginInstances] instead.
+     */
+    val configuredSources: StateFlow<List<MediaSource>> = combine(webdav, smbSources, pluginSources) { wd, smb, plugins ->
         buildList {
             add(local)
             if (wd != null) add(wd)
@@ -176,6 +193,27 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             addAll(plugins)
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, listOfNotNull(local, webdav.value) + smbSources.value)
+
+    /**
+     * The sources the wall shows: [configuredSources] without the hidden ones and, while the
+     * privacy session is locked, without the protected ones. Home, 媒体库, 搜索, 继续观看, detail
+     * pages and source pickers all read this, as they read only enabled plugins.
+     */
+    val sources: StateFlow<List<MediaSource>> = combine(configuredSources, SourcePrivacy.state) { all, p ->
+        p.shownOnly(all) { it.source.id }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        SourcePrivacy.state.value.shownOnly(configuredSources.value) { it.source.id },
+    )
+
+    private val _privacyEpoch = MutableStateFlow(0)
+
+    /**
+     * Goes up each time the shown sources change (one hidden, locked again, or opened). Screens
+     * that keep their own pages of items (the 媒体库 grids) key on it and start over from Room.
+     */
+    val privacyEpoch: StateFlow<Int> get() = _privacyEpoch
 
     val installedPlugins: StateFlow<List<InstalledPluginEntity>> =
         pluginHost.database.pluginPackages().observeAll()
@@ -256,6 +294,54 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     val pluginInstances: StateFlow<List<PluginInstanceEntity>> =
         pluginHost.database.pluginInstances().observeAll()
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * Protected sources that are listed but closed right now, in the wall's source order, for the
+     * locked tiles on Home and in 媒体库 › 按播放源. Name and kind only: nothing inside them.
+     */
+    val lockedSources: StateFlow<List<LockedSourceTile>> =
+        combine(configuredSources, pluginInstances, SourcePrivacy.state) { all, insts, p ->
+            if (!p.loaded || p.lockedVisibleIds.isEmpty()) return@combine emptyList()
+            buildList {
+                for (src in all) {
+                    val id = src.source.id
+                    if (src.source.kind != SourceKind.PLUGIN && id in p.lockedVisibleIds) {
+                        add(LockedSourceTile(id, src.source.name, src.source.kind))
+                    }
+                }
+                for (inst in insts) {
+                    val id = PluginMediaSource.sourceIdFor(inst.instanceId)
+                    if (id in p.lockedVisibleIds) add(LockedSourceTile(id, inst.displayName, SourceKind.PLUGIN))
+                }
+            }
+        }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** A configured source's name, the hidden and locked ones too (plugins by instance name). */
+    fun privacySourceName(sourceId: String): String {
+        configuredSources.value.firstOrNull { it.source.id == sourceId }?.let { return it.source.name }
+        if (sourceId.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX)) {
+            val instanceId = sourceId.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
+            pluginInstances.value.firstOrNull { it.instanceId == instanceId }?.let { return it.displayName }
+        }
+        return sourceDisplayName(sourceId)
+    }
+
+    /** Which of [titleKeys] still have a file in a source the wall shows. */
+    suspend fun visibleLibraryTitleKeys(titleKeys: List<String>): Set<String> = withContext(Dispatchers.IO) {
+        val db = WallDatabase.get(getApplication())
+        titleKeys.distinct().chunked(500).flatMapTo(HashSet()) { chunk ->
+            db.libraryFiles().listActiveByTitleKeys(chunk).mapNotNull { it.titleKey }
+        }
+    }
+
+    /** The names of every source that has 需要密码 on, for the 忘记密码 warning. */
+    fun protectedSourceNames(): List<String> {
+        val p = SourcePrivacy.state.value
+        val order = configuredSources.value.map { it.source.id } +
+            pluginInstances.value.map { PluginMediaSource.sourceIdFor(it.instanceId) }
+        return p.lockedIds.sortedBy { id -> order.indexOf(id).let { if (it < 0) Int.MAX_VALUE else it } }
+            .map(::privacySourceName)
+    }
 
     private val _pluginRepos = MutableStateFlow<List<PluginRepoEntity>>(emptyList())
     val pluginRepos: StateFlow<List<PluginRepoEntity>> get() = _pluginRepos
@@ -613,6 +699,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         sourceId: String,
         genericPluginLabel: String,
     ): SearchableSource? {
+        if (SourcePrivacy.state.value.isExcluded(sourceId)) return null
         val plugin = try {
             pluginHost.openSourceBySourceId(sourceId)
         } catch (ce: CancellationException) {
@@ -641,8 +728,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 pluginHost.database.pluginInstances().observeAll(),
                 pluginHost.pendingInstanceIds,
                 pluginHost.changes,
-            ) { pkgs, insts, pendingIds, _ -> Triple(pkgs, insts, pendingIds) }
-                .collect { (pkgs, insts, pendingIds) ->
+                // Waits for the first read: a protected plugin is never opened before it is known
+                SourcePrivacy.state.filter { it.loaded }.map { it.excludedSourceIds }.distinctUntilChanged(),
+            ) { pkgs, insts, pendingIds, _, excluded -> PluginReconcileInput(pkgs, insts, pendingIds, excluded) }
+                .collect { (pkgs, insts, pendingIds, privacyExcluded) ->
                     refreshPluginRepos()
                     val playbackPluginIds = withContext(Dispatchers.IO) {
                         val ids = HashSet<String>()
@@ -662,7 +751,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                         .asSequence()
                         .filter { it.pluginId in playbackPluginIds }
                         .mapTo(HashSet()) { PluginMediaSource.sourceIdFor(it.instanceId) }
-                    val reconciled = pluginManager.reconcile(pkgs, insts, pendingIds)
+                    val reconciled = pluginManager.reconcile(pkgs, insts, pendingIds, privacyExcluded)
                     // Clear transient in-memory runtime caches only; disabled plugins keep their
                     // persisted `home_rows` order/toggles and plugin favorites so re-enabling
                     // restores everything intact (actual deletion happens in deletePluginInstance
@@ -685,6 +774,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             reconcileHomeRows()
         }
+        viewModelScope.launch { followPrivacy() }
         viewModelScope.launch(Dispatchers.IO) {
             val db = WallDatabase.get(app)
             val invalidations = merge(
@@ -711,7 +801,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             }
             _tmdbClient.value = TmdbClient.get(app)
             val scanner = LibraryScanner.get(app)
-            scanner.progress.collect { _libraryScanProgress.value = it }
+            // A scan of a hidden or locked source runs on, but its name and counts stay off the wall
+            combine(scanner.progress, SourcePrivacy.state) { progress, privacy ->
+                progress.filterKeys { !privacy.isExcluded(it) }
+            }.collect { _libraryScanProgress.value = it }
         }
         if (webdav.value == null) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -727,6 +820,113 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         pluginManager.cancelAll()
         streaming.onDestroy()
         super.onCleared()
+    }
+
+    /**
+     * Keeps the wall in step with source privacy. A source that drops out loses what is held for
+     * it in memory (shelves, search caches, Home's rows, the 媒体库 pages) at once, whether it was
+     * hidden or locked again; one that comes back is fetched again. Plugin sources do the same
+     * through [WallPluginSourceManager.reconcile], exactly as disabling a plugin does.
+     */
+    private suspend fun followPrivacy() {
+        var previous: Set<String>? = null
+        SourcePrivacy.state.filter { it.loaded }.map { it.excludedSourceIds }.distinctUntilChanged().collect { excluded ->
+            val before = previous
+            previous = excluded
+            if (before == null) {
+                // The first read: sources asked for before it (refreshAll in init) were all left out
+                for (src in configuredSources.value) {
+                    val id = src.source.id
+                    if (src.source.kind != SourceKind.PLUGIN && id !in excluded && shelves[id] == null) refreshConfigured(id)
+                }
+                return@collect
+            }
+            val dropped = excluded - before
+            val back = before - excluded
+            if (dropped.isNotEmpty()) {
+                for (id in dropped) {
+                    pluginManager.cancelSource(id)
+                    shelves.remove(id)
+                    cachedPluginShelves.remove(id)
+                    searchAggregator.invalidateSourceCache(id)
+                }
+                searchAggregator.resetToIdle()
+                homeLibraryFeed.purgeAndRefresh()
+            }
+            if (dropped.isNotEmpty() || back.isNotEmpty()) _privacyEpoch.value++
+            for (id in back) {
+                // Plugin sources are reopened by the reconcile above; the rest are fetched here
+                if (!id.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX)) refreshConfigured(id)
+            }
+            if (back.isNotEmpty()) homeLibraryFeed.requestImmediateRefresh()
+        }
+    }
+
+    private fun refreshConfigured(sourceId: String) {
+        val src = configuredSources.value.firstOrNull { it.source.id == sourceId } ?: return
+        if (SourcePrivacy.state.value.isExcluded(sourceId)) return
+        pluginManager.refreshSource(source = src, shelves = shelves, onReady = { _, _ -> })
+    }
+
+    /** 隐藏: drops the source out of every view but 播放源与插件; nothing is deleted. */
+    suspend fun setSourceHidden(sourceId: String, hidden: Boolean) {
+        SourcePrivacy.controller().setHidden(sourceId, hidden)
+    }
+
+    /** 需要密码; false when turning it on finds no 隐私密码 yet (create one first). */
+    suspend fun setSourceProtected(sourceId: String, protected: Boolean): Boolean =
+        SourcePrivacy.controller().setLocked(sourceId, protected)
+
+    suspend fun createPrivacyPin(pin: String): Boolean = SourcePrivacy.controller().createPin(pin)
+
+    suspend fun checkPrivacyPin(pin: String, unlock: Boolean): PinCheckResult =
+        SourcePrivacy.controller().check(pin, unlockOnSuccess = unlock)
+
+    suspend fun changePrivacyPin(current: String, next: String): PinCheckResult =
+        SourcePrivacy.controller().changePin(current, next)
+
+    suspend fun privacyCooldownRemainingMs(): Long = SourcePrivacy.controller().cooldownRemainingMs()
+
+    fun lockPrivacyNow() = SourcePrivacy.lockNow()
+
+    /**
+     * 忘记密码: removes the PIN and deletes every protected source with its credentials, scanned
+     * files and watch progress (本机 is left hidden instead). See [ForgottenPinReset].
+     */
+    suspend fun resetForgottenPrivacyPin(): Set<String> {
+        val app = getApplication<Application>()
+        val db = WallDatabase.get(app)
+        val removed = ForgottenPinReset(
+            controller = SourcePrivacy.controller(),
+            ops = object : ForgottenPinReset.Ops {
+                override suspend fun deleteWebDav() {
+                    withContext(Dispatchers.IO) { WebDav.clear(app) }
+                    reloadSavedWebDav()
+                }
+
+                override suspend fun deletePluginInstance(instanceId: String) {
+                    val exists = withContext(Dispatchers.IO) { pluginHost.store.getInstance(instanceId) } != null
+                    if (exists) this@WallModel.deletePluginInstance(instanceId)
+                }
+
+                override suspend fun deleteSmb(sourceId: String): Boolean {
+                    if (withContext(Dispatchers.IO) { smbStore.get(sourceId) } == null) return false
+                    removeSmb(sourceId)
+                    return true
+                }
+
+                override suspend fun deleteProgress(sourceId: String) {
+                    withContext(Dispatchers.IO) { db.progress().deleteBySource(sourceId) }
+                }
+
+                override fun forgetSearchCache(sourceId: String) = searchAggregator.invalidateSourceCache(sourceId)
+
+                override suspend fun awaitLibraryRemovals() = libraryMutationQueue.drain()
+            },
+        ).run()
+        searchAggregator.resetToIdle()
+        homeLibraryFeed.purgeAndRefresh()
+        return removed
     }
 
     fun reloadSavedWebDav() {
@@ -1064,6 +1264,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         removedSourceIds.forEach { sid ->
             shelves.remove(sid)
             cachedPluginShelves.remove(sid)
+            SourcePrivacy.controller().removeSource(sid)
         }
         pluginHost.invalidateMetadataPluginsCache()
         metadataPluginPrefsVersion.value++
@@ -1083,6 +1284,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         }
         shelves.remove(sourceId)
         cachedPluginShelves.remove(sourceId)
+        SourcePrivacy.controller().removeSource(sourceId)
         pluginHost.notifyChanged()
         reconcileHomeRowsAsync()
         homeLibraryFeed.requestImmediateRefresh()
@@ -1490,6 +1692,8 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         if (cfg != null && smbStore.all().none { it.sameEndpoint(cfg) }) SmbClientPool.shared.evict(cfg)
         libraryMutationQueue.enqueue {
             LibraryScanner.get(getApplication()).removeSource(sourceId)
+            // Only once its files are gone: a hidden or protected share must not flash them up
+            SourcePrivacy.controller().removeSource(sourceId)
         }
         homeLibraryFeed.requestImmediateRefresh()
     }
@@ -1731,3 +1935,10 @@ object ContinueWatchingResolver {
         workers.forEach { it.join() }
     }
 }
+
+private data class PluginReconcileInput(
+    val packages: List<InstalledPluginEntity>,
+    val instances: List<PluginInstanceEntity>,
+    val pendingIds: Set<String>,
+    val privacyExcluded: Set<String>,
+)

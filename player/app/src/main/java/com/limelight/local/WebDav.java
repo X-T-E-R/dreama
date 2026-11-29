@@ -173,7 +173,27 @@ public final class WebDav {
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("base", s.base).putString("user", s.user).putString("pass", s.pass)
                 .putString("name", s.name)
+                .remove(KEY_AUTO_CONFIG_SUPPRESSED)
                 .apply();
+    }
+
+    private static final String KEY_AUTO_CONFIG_SUPPRESSED = "auto_config_suppressed";
+
+    /**
+     * Forgets the saved server and its account (忘记隐私密码 removes a protected WebDAV source
+     * this way). A paired Mac host would otherwise hand the same share straight back, so its
+     * automatic setup stays off until the user saves a server or pairs again.
+     */
+    public static void clear(Context c) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .remove("base").remove("user").remove("pass").remove("name")
+                .putBoolean(KEY_AUTO_CONFIG_SUPPRESSED, true)
+                .commit();
+    }
+
+    /** True after {@link #clear} until the next {@link #save}: a host must not set this source up by itself. */
+    public static boolean isAutoConfigSuppressed(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CONFIG_SUPPRESSED, false);
     }
 
     /** Typed WebDAV error so UI layers render localized Chinese copy without raw codes/exceptions. */

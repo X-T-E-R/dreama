@@ -39,6 +39,13 @@ import com.limelight.local.plugin.PluginPackageDao
 import com.limelight.local.plugin.PluginRepoDao
 import com.limelight.local.plugin.PluginRepoEntity
 import com.limelight.local.plugin.WALL_DATABASE_MIGRATION_1_2
+import com.limelight.local.privacy.PRIVACY_EXCLUDED_SOURCES_SQL
+import com.limelight.local.privacy.PrivacyDao
+import com.limelight.local.privacy.PrivacyExcludedSourceEntity
+import com.limelight.local.privacy.PrivacyPinEntity
+import com.limelight.local.privacy.SourcePrivacyEntity
+import com.limelight.local.privacy.WALL_DATABASE_MIGRATION_5_6
+import com.limelight.local.privacy.rebuildPrivacyExcludedOnOpen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -75,10 +82,18 @@ data class WatchProgress(
 
 @Dao
 interface WatchProgressDao {
-    @Query("SELECT * FROM watch_progress ORDER BY updatedAt DESC LIMIT :limit")
+    // The aggregated lists (继续观看, 接下来看, search's recently watched) leave out sources that
+    // are hidden or locked right now (`privacy_excluded_sources`)
+    @Query(
+        "SELECT * FROM watch_progress WHERE sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL +
+            " ORDER BY updatedAt DESC LIMIT :limit",
+    )
     fun recent(limit: Int): Flow<List<WatchProgress>>
 
-    @Query("SELECT * FROM watch_progress ORDER BY updatedAt DESC LIMIT :limit")
+    @Query(
+        "SELECT * FROM watch_progress WHERE sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL +
+            " ORDER BY updatedAt DESC LIMIT :limit",
+    )
     suspend fun listRecent(limit: Int): List<WatchProgress>
 
     @Query(
@@ -97,6 +112,7 @@ interface WatchProgressDao {
         "SELECT wp.* FROM watch_progress wp " +
             "INNER JOIN library_files lf ON lf.sourceId = wp.sourceId AND lf.itemId = wp.itemId " +
             "WHERE lf.titleKey = :titleKey AND lf.missingSince IS NULL " +
+            "AND wp.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "ORDER BY wp.updatedAt DESC",
     )
     fun observeForTitle(titleKey: String): Flow<List<WatchProgress>>
@@ -105,6 +121,7 @@ interface WatchProgressDao {
         "SELECT wp.* FROM watch_progress wp " +
             "INNER JOIN library_files lf ON lf.sourceId = wp.sourceId AND lf.itemId = wp.itemId " +
             "WHERE lf.titleKey IS NULL AND lf.missingSince IS NULL " +
+            "AND wp.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "ORDER BY wp.updatedAt DESC LIMIT :limit",
     )
     fun observeForOtherVideos(limit: Int = 500): Flow<List<WatchProgress>>
@@ -126,6 +143,10 @@ interface WatchProgressDao {
 
     @Query("DELETE FROM watch_progress WHERE sourceId = :sourceId AND itemId = :itemId")
     suspend fun delete(sourceId: String, itemId: String)
+
+    /** Every row of one source (忘记密码 wipes a protected source's history). */
+    @Query("DELETE FROM watch_progress WHERE sourceId = :sourceId")
+    suspend fun deleteBySource(sourceId: String)
 }
 
 @Database(
@@ -145,8 +166,11 @@ interface WatchProgressDao {
         LibraryFolderEntity::class,
         MetadataPluginLookupCacheEntity::class,
         MetadataPluginBackoffEntity::class,
+        SourcePrivacyEntity::class,
+        PrivacyPinEntity::class,
+        PrivacyExcludedSourceEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 abstract class WallDatabase : RoomDatabase() {
@@ -161,6 +185,7 @@ abstract class WallDatabase : RoomDatabase() {
     abstract fun librarySources(): LibrarySourceDao
     abstract fun libraryFolders(): LibraryFolderDao
     abstract fun metadataPluginCache(): MetadataPluginCacheDao
+    abstract fun privacy(): PrivacyDao
 
     companion object {
         val MIGRATION_1_2 = WALL_DATABASE_MIGRATION_1_2
@@ -173,13 +198,20 @@ abstract class WallDatabase : RoomDatabase() {
 
         val MIGRATION_3_4 = WALL_DATABASE_MIGRATION_3_4
         val MIGRATION_4_5 = WALL_DATABASE_MIGRATION_4_5
+        val MIGRATION_5_6 = WALL_DATABASE_MIGRATION_5_6
+
+        /** Rebuilds the excluded-source table as the database opens (the session starts locked). */
+        val PRIVACY_ON_OPEN: RoomDatabase.Callback = object : RoomDatabase.Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) = rebuildPrivacyExcludedOnOpen(db)
+        }
 
         @Volatile
         private var instance: WallDatabase? = null
 
         fun get(context: Context): WallDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, WallDatabase::class.java, "wall.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addCallback(PRIVACY_ON_OPEN)
                 .build().also { instance = it }
         }
     }

@@ -114,6 +114,7 @@ fun HomeScreen(model: WallModel, nav: WallNav) {
     val tmdbClient by model.tmdbClient.collectAsState()
     val allComputers by model.streaming.computers.collectAsState()
     val discovered by model.discovered.collectAsState()
+    val lockedSources by model.lockedSources.collectAsState()
     val homeComputers = remember(allComputers) { ComputerListMerger.homeScreenComputers(allComputers) }
 
     val listState = nav.keep(Page.Tabs(Tab.Home), "list") { LazyListState() }
@@ -241,6 +242,8 @@ fun HomeScreen(model: WallModel, nav: WallNav) {
         onOpenEditHome = { nav.openSettingsHome() },
         onEditWebDav = { suggested -> nav.editWebDav(suggested) },
         onRequestStorage = nav.storage,
+        lockedSources = lockedSources,
+        onUnlockSources = { ids -> nav.requireUnlock(ids) {} },
         navBar = { solid ->
             NavBar(Tab.Home, nav::tab, nav::openSettings, solid = solid, onSearch = nav::openSearch)
         },
@@ -292,6 +295,9 @@ internal fun HomeScreenContent(
     onOpenEditHome: () -> Unit,
     onEditWebDav: (String?) -> Unit,
     onRequestStorage: () -> Unit,
+    /** Protected sources that are closed now: named on Home so their missing films make sense. */
+    lockedSources: List<LockedSourceTile> = emptyList(),
+    onUnlockSources: (List<String>) -> Unit = {},
     navBar: @Composable (solid: Boolean) -> Unit,
     errorActionButtons: @Composable (SourceErrorPresentation, MediaSource, Boolean) -> Unit = { _, src, small ->
         WallButton(
@@ -369,7 +375,7 @@ internal fun HomeScreenContent(
         }
     }
 
-    val hasAnyContent = visibleEnabledRows.isNotEmpty() || homeComputers.isNotEmpty()
+    val hasAnyContent = visibleEnabledRows.isNotEmpty() || homeComputers.isNotEmpty() || lockedSources.isNotEmpty()
     val hasAnyDisabledRows = orderedRows.any { !it.enabled }
     val isScanning = activeScanProgress?.running == true
     val effectivePluginSourcesSettled = pluginSourcesSettled ||
@@ -599,6 +605,15 @@ internal fun HomeScreenContent(
                                 error = error,
                                 needsPermissionReconfirm = needsPermissionReconfirm(src),
                                 errorActionButtons = errorActionButtons,
+                            )
+                        }
+                    }
+
+                    if (lockedSources.isNotEmpty()) {
+                        item("home-locked-sources") {
+                            HomeLockedSourcesRow(
+                                tiles = lockedSources,
+                                onUnlock = { onUnlockSources(lockedSources.map { it.sourceId }) },
                             )
                         }
                     }

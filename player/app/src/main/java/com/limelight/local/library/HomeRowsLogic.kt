@@ -636,6 +636,9 @@ class HomeLibraryFeed(
     private val dirtyChannel = Channel<RefreshTrigger>(Channel.CONFLATED)
     private var lastRefreshAtMs: Long = Long.MIN_VALUE / 4
 
+    /** Bumped by [purgeAndRefresh]; a pass that read Room before the bump publishes nothing. */
+    private var purgeGeneration: Long = 0L
+
     enum class RefreshTrigger {
         THROTTLED,
         IMMEDIATE_FULL,
@@ -647,6 +650,28 @@ class HomeLibraryFeed(
     }
 
     fun requestImmediateRefresh() {
+        dirtyChannel.trySend(RefreshTrigger.IMMEDIATE_FULL)
+    }
+
+    /**
+     * A source just dropped out (hidden, or locked again): empties every row at once, hovered or
+     * buffered or not, so nothing it held stays on screen, then reloads from Room. A pass already
+     * reading when this runs is thrown away rather than published.
+     */
+    suspend fun purgeAndRefresh() {
+        mutex.withLock {
+            purgeGeneration++
+            for (ctrl in allControllers()) {
+                ctrl.onHoverChanged(false)
+            }
+            upNextCtrl.resetToFresh(emptyList(), forceCommit = true)
+            recentCtrl.resetToFresh(emptyList(), forceCommit = true)
+            moviesCtrl.resetToFresh(emptyList(), forceCommit = true)
+            seriesCtrl.resetToFresh(emptyList(), forceCommit = true)
+            favoritesCtrl.resetToFresh(emptyList(), forceCommit = true)
+            otherCtrl.resetToFresh(emptyList(), forceCommit = true)
+            _state.value = HomeLibrarySnapshot()
+        }
         dirtyChannel.trySend(RefreshTrigger.IMMEDIATE_FULL)
     }
 
@@ -743,6 +768,7 @@ class HomeLibraryFeed(
     /** Executes one bounded refresh pass (public for deterministic JVM testing). */
     suspend fun refreshNow(fullReset: Boolean = false) {
         val enabled = enabledRowIdsProvider()
+        val generation = mutex.withLock { purgeGeneration }
         // Always check non-empty rows for enabled rows; skip heavy SQL for disabled rows
         try {
             val upNextFullPool = if (HomeRowIds.UP_NEXT in enabled) {
@@ -801,6 +827,8 @@ class HomeLibraryFeed(
             val otherRemoved = confirmAbsent(otherMissing) { dataSource.findExistingOtherKeys(it) }
 
             mutex.withLock {
+                // Purged while reading: these rows may hold a source that just dropped out
+                if (generation != purgeGeneration) return
                 val upNext = if (fullReset || HomeRowIds.UP_NEXT !in enabled) {
                     upNextCtrl.resetToFresh(upNextFresh)
                 } else {

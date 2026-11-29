@@ -21,6 +21,8 @@ import com.limelight.local.library.LibraryScanner
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.plugin.PluginHostGuards
+import com.limelight.local.privacy.PrivacyLaunchGate
+import com.limelight.local.privacy.SourcePrivacy
 import com.limelight.local.stream.StreamSessionBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -31,6 +33,9 @@ import kotlinx.coroutines.launch
 class WallActivity : ComponentActivity(), WallActions {
     private val model: WallModel by viewModels()
     private val pendingTab = MutableStateFlow<Tab?>(null)
+
+    /** A player intent from outside that waits for the 隐私密码 (see [PrivacyLaunchGate]). */
+    private val pendingPlayback = MutableStateFlow<Bundle?>(null)
 
     // The storage prompt can be asked for from the wall, and Android stops
     // showing it once refused twice; then the wall's button opens app info
@@ -61,11 +66,12 @@ class WallActivity : ComponentActivity(), WallActions {
             )
         }
         applyInitialTab(intent)
+        takePendingPlayback(intent)
         debugInstallPlugin(intent)
         if (savedInstanceState == null && !LocalVideoSource.hasPermission(this)) {
             storage.launch(LocalVideoSource.permission)
         }
-        setContent { WallApp(model, this, pendingTab) }
+        setContent { WallApp(model, this, pendingTab, pendingPlayback) }
         // The AirPlay receiver runs while the wall is open
         AirPlayService.start(this)
         // The mockups assume a 1280 wide panel at about 24 px per degree;
@@ -83,7 +89,26 @@ class WallActivity : ComponentActivity(), WallActions {
         super.onNewIntent(intent)
         setIntent(intent)
         applyInitialTab(intent)
+        takePendingPlayback(intent)
         debugInstallPlugin(intent)
+    }
+
+    private fun takePendingPlayback(intent: Intent?) {
+        val pending = intent?.getBundleExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK) ?: return
+        intent.removeExtra(PrivacyLaunchGate.EXTRA_PENDING_PLAYBACK)
+        pendingPlayback.value = pending
+    }
+
+    override fun consumePendingPlayback() {
+        pendingPlayback.value = null
+    }
+
+    override fun startPendingPlayback(pending: Bundle) {
+        try {
+            startActivity(PrivacyLaunchGate.playerIntent(this, pending))
+        } catch (e: RuntimeException) {
+            LimeLog.warning("depth3d: privacy: could not start the held playback: ${e.javaClass.simpleName}")
+        }
     }
 
     /**
@@ -172,6 +197,7 @@ class WallActivity : ComponentActivity(), WallActions {
     // Whether the controller ray reaches Compose as hover at all is the one
     // thing the hover design rests on (ux-spec §8 #9), so the first of each is logged
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        SourcePrivacy.onInteraction()
         if (!loggedHover && ev.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
             loggedHover = true
             LimeLog.info("depth3d: first hover ${ev.x},${ev.y} source=0x${Integer.toHexString(ev.source)} tool=${ev.getToolType(0)}")
@@ -180,6 +206,7 @@ class WallActivity : ComponentActivity(), WallActions {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        SourcePrivacy.onInteraction()
         if (!loggedTouch && ev.actionMasked == MotionEvent.ACTION_DOWN) {
             loggedTouch = true
             LimeLog.info("depth3d: first touch ${ev.x},${ev.y} source=0x${Integer.toHexString(ev.source)} tool=${ev.getToolType(0)}")
@@ -199,7 +226,7 @@ class WallActivity : ComponentActivity(), WallActions {
         parentId?.takeIf { it.isNotBlank() }?.let { play.putExtra(LocalPlayerXR.EXTRA_PARENT_ID, it) }
         // The player takes one header, which is all WebDAV needs
         info.headers["Authorization"]?.let { play.putExtra(LocalPlayerXR.EXTRA_AUTH, it) }
-        startActivity(play)
+        startActivity(PrivacyLaunchGate.stamp(play))
     }
 
     override fun launchPluginPlayer(
@@ -212,15 +239,17 @@ class WallActivity : ComponentActivity(), WallActions {
         parentId: String?,
     ) {
         startActivity(
-            PluginPlayerLaunch.createIntent(
-                context = this,
-                instanceId = instanceId,
-                sourceId = sourceId,
-                itemId = itemId,
-                title = title,
-                startMs = startMs,
-                durationMs = durationMs,
-                parentId = parentId,
+            PrivacyLaunchGate.stamp(
+                PluginPlayerLaunch.createIntent(
+                    context = this,
+                    instanceId = instanceId,
+                    sourceId = sourceId,
+                    itemId = itemId,
+                    title = title,
+                    startMs = startMs,
+                    durationMs = durationMs,
+                    parentId = parentId,
+                ),
             ),
         )
     }

@@ -75,6 +75,10 @@ object WallIcons {
     val Metadata = stroked("metadata",
         rect(4f, 4f, 16f, 16f, 2.2f),
         "M8 9h8M8 13h8M8 17h5")
+    val Lock = stroked("lock", rect(5f, 10.5f, 14f, 10f, 2.2f), "M8 10.5V7.8a4 4 0 0 1 8 0v2.7", "M12 14.6v2.2")
+    val EyeOff = stroked("eye-off",
+        "M3 12s3.5-6 9-6c1.6 0 3 .5 4.2 1.2M21 12s-1.2 2-3.4 3.7M14.1 17.7c-.7.2-1.4.3-2.1.3-5.5 0-9-6-9-6",
+        "M4.5 4.5l15 15")
 
     private fun stroked(name: String, vararg paths: String) = build(name, paths, filled = false)
 

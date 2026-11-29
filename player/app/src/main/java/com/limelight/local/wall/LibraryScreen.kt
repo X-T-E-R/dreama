@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -229,6 +230,9 @@ private fun retry(l: Listing) {
 @Composable
 fun LibraryScreen(model: WallModel, nav: WallNav) {
     val sources by model.sources.collectAsState()
+    val configuredSources by model.configuredSources.collectAsState()
+    val lockedSources by model.lockedSources.collectAsState()
+    val privacy by model.privacy.collectAsState()
     val found by model.discovered.collectAsState()
     val loadedTab by model.lastLibraryTab.collectAsState()
     val scanProgress by model.libraryScanProgress.collectAsState()
@@ -240,6 +244,11 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     val scope = rememberCoroutineScope()
 
     var sourceFilterId by rememberSaveable { mutableStateOf<String?>(null) }
+    // A filter on a source that was just hidden or locked again would show an empty, telling grid
+    LaunchedEffect(privacy, sourceFilterId) {
+        val id = sourceFilterId
+        if (id != null && privacy.loaded && privacy.isExcluded(id)) sourceFilterId = null
+    }
     var sortOrderName by rememberSaveable { mutableStateOf(LibrarySortOrder.RECENT_ADDED.name) }
     val rawSortOrder = remember(sortOrderName) {
         LibrarySortOrder.entries.firstOrNull { it.name == sortOrderName } ?: LibrarySortOrder.RECENT_ADDED
@@ -470,6 +479,8 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                     )
                     LibraryTab.SOURCES -> BySourceBrowserPane(
                         sources = sources,
+                        lockedSources = lockedSources,
+                        webDavConfigured = configuredSources.any { it.source.kind == SourceKind.WEBDAV },
                         foundWebDav = found,
                         selectedId = selectedSourcePaneId,
                         onSelectSource = { selectedSourcePaneId = it },
@@ -713,6 +724,8 @@ private fun PaginatedTitlesTab(
     val countFlow = remember(model, kind, sourceFilterId) {
         model.observeLibraryTitleCount(kind, sourceFilterId)
     }
+    // Hidden or locked sources leave (and opened ones join) from a fresh first page
+    val privacyEpoch by model.privacyEpoch.collectAsState()
     PaginatedTitlesTabCore(
         kind = kind,
         sourceFilterId = sourceFilterId,
@@ -740,6 +753,7 @@ private fun PaginatedTitlesTab(
         onOpenTitle = { nav.openLibraryTitle(it) },
         onClearFilter = onClearFilter,
         onAddSource = { nav.openAddSource() },
+        resetKey = privacyEpoch,
     )
 }
 
@@ -757,6 +771,8 @@ internal fun PaginatedTitlesTabCore(
     onClearFilter: () -> Unit,
     onAddSource: () -> Unit,
     findExistingKeys: (suspend (Collection<String>) -> Set<String>)? = null,
+    /** A new value starts the grid over from its first page. */
+    resetKey: Int = 0,
     throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
     rayLeaveCommitDelayMs: Long = LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS,
     clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -764,7 +780,7 @@ internal fun PaginatedTitlesTabCore(
     var retryToken by remember(kind, sourceFilterId, sortOrder) { mutableIntStateOf(0) }
     val currentLoadPage by rememberUpdatedState(loadPage)
     val currentFindExistingKeys by rememberUpdatedState(findExistingKeys)
-    val feed = remember(kind, sourceFilterId, sortOrder, retryToken) {
+    val feed = remember(kind, sourceFilterId, sortOrder, retryToken, resetKey) {
         LibraryPaginatedFeed(
             pageSize = LibraryGridWindowMerger.PAGE_SIZE,
             includeHeadOnRefresh = sortOrder == LibrarySortOrder.RECENT_ADDED,
@@ -978,7 +994,9 @@ private fun PaginatedOtherVideosTab(
         model.observeLibraryOtherCount(sourceFilterId)
     }
     var retryToken by remember(sourceFilterId, sortOrder) { mutableIntStateOf(0) }
-    val feed = remember(sourceFilterId, sortOrder, retryToken) {
+    // Hidden or locked sources leave (and opened ones join) from a fresh first page
+    val privacyEpoch by model.privacyEpoch.collectAsState()
+    val feed = remember(sourceFilterId, sortOrder, retryToken, privacyEpoch) {
         LibraryPaginatedFeed(
             pageSize = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
             includeHeadOnRefresh = sortOrder == LibrarySortOrder.RECENT_ADDED,
@@ -1338,13 +1356,20 @@ private fun OtherVideoCard(
 @Composable
 private fun BySourceBrowserPane(
     sources: List<MediaSource>,
+    lockedSources: List<LockedSourceTile>,
+    webDavConfigured: Boolean,
     foundWebDav: String?,
     selectedId: String,
     onSelectSource: (String) -> Unit,
     model: WallModel,
     nav: WallNav,
 ) {
-    val selected = sources.firstOrNull { it.source.id == selectedId } ?: sources.firstOrNull()
+    val lockedSelected = lockedSources.firstOrNull { it.sourceId == selectedId }
+    val selected = if (lockedSelected != null) {
+        null
+    } else {
+        sources.firstOrNull { it.source.id == selectedId } ?: sources.firstOrNull()
+    }
     val listing = rememberListing(nav, Page.Tabs(Tab.Library), selected, MediaSource.ROOT)
     val selectedIndexedWorks by remember(model, selected?.source?.id) {
         selected?.let { model.observeActiveWorkCountBySource(it.source.id) } ?: MutableStateFlow(0)
@@ -1380,7 +1405,19 @@ private fun BySourceBrowserPane(
                         selected = s == selected,
                     ) { onSelectSource(s.source.id) }
                 }
-                if (sources.none { it.source.kind == SourceKind.WEBDAV }) {
+                // Protected sources while locked: a name and a lock, nothing of what is inside
+                items(lockedSources, key = { "locked:" + it.sourceId }) { tile ->
+                    ListRow(
+                        label = tile.name,
+                        sub = stringResource(R.string.privacy_badge_locked),
+                        lead = WallIcons.Lock,
+                        selected = tile == lockedSelected,
+                    ) {
+                        onSelectSource(tile.sourceId)
+                        nav.requireUnlock(listOf(tile.sourceId)) { onSelectSource(tile.sourceId) }
+                    }
+                }
+                if (!webDavConfigured) {
                     item("add-webdav") {
                         val webDavSub = foundWebDav?.let {
                             stringResource(R.string.library_found_webdav, it.substringAfter("://"))
@@ -1409,7 +1446,30 @@ private fun BySourceBrowserPane(
             }
         }
 
-        if (selected != null) {
+        if (lockedSelected != null) {
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                Text(lockedSelected.name, style = WallType.Title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    stringResource(R.string.privacy_badge_locked),
+                    style = WallType.Caption,
+                    color = Wall.Text2,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 20.dp),
+                )
+                Icon(WallIcons.Lock, null, Modifier.size(48.dp), tint = Wall.Text2)
+                Text(
+                    stringResource(R.string.privacy_locked_pane_body, lockedSelected.name),
+                    style = WallType.Body,
+                    color = Wall.Text2,
+                    modifier = Modifier.padding(top = 16.dp, bottom = 24.dp).widthIn(max = 640.dp),
+                )
+                WallButton(
+                    stringResource(R.string.privacy_unlock_btn),
+                    { nav.requireUnlock(listOf(lockedSelected.sourceId)) { onSelectSource(lockedSelected.sourceId) } },
+                    icon = WallIcons.Lock,
+                    kind = ButtonKind.Primary,
+                )
+            }
+        } else if (selected != null) {
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Text(selected.source.name, style = WallType.Title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
