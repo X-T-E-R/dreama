@@ -1854,9 +1854,11 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
 
 // Angle between two orientations, radians
 static float quatAngleBetween(XrQuaternionf a, XrQuaternionf b) {
+    // atan2 of the vector part, not acos(w): acos loses everything near zero in float (one
+    // ulp under w = 1 is already 0.04 deg), so a check for "no turn" depended on the libm
     XrQuaternionf d = quatMul(quatConj(a), b);
-    float w = fabsf(d.w);
-    return 2.0f * acosf(w > 1.0f ? 1.0f : w);
+    float v = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+    return 2.0f * atan2f(v, fabsf(d.w));
 }
 
 // The screen as the viewer sees it: square to the head with no roll. Its normal points at the
