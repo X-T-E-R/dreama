@@ -140,6 +140,10 @@ int roomPlaced(XrCtx* ctx) {
     return shown > 0 ? shown : roomEffective(ctx);
 }
 
+ScreenSetDist* screenSetDistInForce(XrCtx* ctx) {
+    return roomPlaced(ctx) > 0 ? NULL : &ctx->screenSetDist;
+}
+
 // One room as it was measured off its model, in the model's own space and in
 // metres. Every room ships this way: modelled around a Viewer_Seated node, with
 // a ScreenAnchor empty giving the centre of the picture and the largest it may

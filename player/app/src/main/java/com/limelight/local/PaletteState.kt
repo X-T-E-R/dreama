@@ -601,7 +601,6 @@ class PaletteController(
             return nativeLay.layout
         }
         val aspect = videoAspect.coerceIn(0.5f, 4.0f)
-        val vFov = DanmakuDepthMath.verticalFovDeg(global.screenFovDeg, aspect)
         val roomOn = global.environment == PaletteEnvironment.THEATER
         val curve = global.screenCurvaturePct / 100.0f
         val effCurved = cylinderSupported && !roomOn && curve > DanmakuDepthMath.SCREEN_CURVE_EPS
@@ -610,6 +609,8 @@ class PaletteController(
         } else {
             0.0f
         }
+        // As native draws the picture (overlayPictureVFovDeg), curved too: the engine reads the same
+        val vFov = DanmakuDepthMath.pictureVFovDeg(global.screenFovDeg, aspect, effCurved, screenRadiusM, global.screenDistM)
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = global.danmakuPosition,
             screenFovDeg = global.screenFovDeg,

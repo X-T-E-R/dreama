@@ -962,7 +962,9 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             || ctx->subtitleCueId == 0u
             || ctx->subtitleArtReady != (int)ctx->subtitleCueId) {
         ctx->lastSubtitleSurfaceValid = 0;
-        overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
+        // Where they were last drawn stays for the next cue's first frame, so the comments over
+        // that place go straight down as it is drawn (not their motion: nothing is on its way)
+        overlayGiveWaySubtitleHold(&ctx->subtitleGiveWay);
         // The next cue is drawn where it is solved, never glided in from an old place
         overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
         return;
@@ -1069,13 +1071,13 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             overlayComputeSubtitleFallbackInsideRect(ctx->subtitleContentFrac,
                                                      &subRectOffsetY, &subRectExtentH);
         }
-        float boxH = overlayVerticalFovDeg(curFov, (float)subRectExtentH / (float)SUBTITLE_TEX_W);
+        // The box and the user's position as the picture is drawn (C4: kept where it is on the
+        // screen through a distance push)
+        float boxH = 1.0f, effUserPosDeg = ctx->subtitlePosDeg;
+        overlaySubtitleInsideBox(curFov, vFov, view->aspect, view->screenWidth, ctx->screenRadius,
+                                 view->screenCurved, screenDist, subRectExtentH,
+                                 ctx->subtitlePosDeg, &boxH, &effUserPosDeg);
         float vTopFrac = 0.72f, vBotFrac = 0.96f;
-        // C4: Keep subtitle physical position relative to the screen during a distance push.
-        float physRefFov = screenPhysicalRefFovDeg(curFov, screenDist);
-        float refVFov = overlayVerticalFovDeg(physRefFov,
-                                              view->aspect > 0.1f ? view->aspect : (9.0f / 16.0f));
-        float effUserPosDeg = refVFov > 1.0f ? (ctx->subtitlePosDeg * (vFov / refVFov)) : ctx->subtitlePosDeg;
         overlayStepSubtitlePlacement(&ctx->subtitleAvoid, curFov, vFov, scrCenterElevDeg,
                                      effUserPosDeg, boxH,
                                      occActive, occTopElev, occBotElev, occHoriz, subDt,
@@ -1119,21 +1121,12 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     ctx->lastSubtitleSurfaceValid = 1;
 
     // Danmaku gives way to the subtitles: the danmaku pass earlier this frame faded the comments
-    // crossing them where they were last drawn, carried on by their motion. Subtitles it did not
-    // fade for (a new cue, a jump) wait for the next frame's pass, so a comment over them is not
-    // drawn above OVERLAY_GIVEWAY_ALPHA (and they never wait more than a few frames).
+    // crossing them where they were last drawn (a new cue: where the last one was), carried on
+    // by their motion, and put those over them down at once. This is what the next frame's pass
+    // gives way to. A cue is drawn on its first frame whatever the comments are doing.
     int gwKind = isFallbackInside ? OVERLAY_GIVEWAY_SUB_CROPPED
             : (useInsidePath ? OVERLAY_GIVEWAY_SUB_PANEL : OVERLAY_GIVEWAY_SUB_SLOT);
     overlayGiveWaySubtitleRecord(&ctx->subtitleGiveWay, &surf, gwKind, ctx->subtitleContentFrac);
-    if (ctx->danmaku.zoneActive && ctx->danmaku.giveWayFrameNs == frameNs
-            && !(ctx->danmaku.giveWayCueId == ctx->subtitleCueId
-                 && overlayGiveWayKeepOutCovers(&ctx->danmaku.giveWayKo, &surf, gwKind,
-                                                ctx->subtitleContentFrac))
-            && ctx->subtitleGiveWayWaits < OVERLAY_GIVEWAY_MAX_WAIT_FRAMES) {
-        ctx->subtitleGiveWayWaits++;
-        return;
-    }
-    ctx->subtitleGiveWayWaits = 0;
 
     if (surf.useCylinder) {
         XrCompositionLayerCylinderKHR* cyl = &layers->subtitleCyl;
@@ -2561,8 +2554,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     }
     // Where the screen was put, as a distance: the stick's detent value while the screen sits
     // where the stick left it, else the placement's from the origin; never the head's sway
-    ctx->screenSetDistM = screenSetDistRead(view.roomOn ? NULL : &ctx->screenSetDist,
-                                            view.screenPose);
+    ctx->screenSetDistM = screenSetDistRead(screenSetDistInForce(ctx), view.screenPose);
     if (ctx->localMedia && !view.roomOn && !view.headLocked && ctx->placementValid) {
         // What the overlays size against is the head's distance, held through its sway,
         // rather than the origin's, which is wrong by as much as the head is off it

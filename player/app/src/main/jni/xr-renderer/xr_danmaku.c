@@ -1839,17 +1839,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         if (!(headLocked && !roomOn)) {
             eye = (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         }
-        dm->giveWayCueId = 0u;
-        dm->giveWayFrameNs = frameMonoNs;
-        if (subShowing && overlayGiveWayKeepOutBuild(&ctx->subtitleGiveWay,
-                                                     ctx->subtitleContentFrac, eye,
-                                                     OVERLAY_GIVEWAY_MARGIN_DEG,
-                                                     &dm->giveWayKo)) {
-            dm->giveWayCueId = ctx->subtitleCueId;
-        }
-        else {
-            dm->giveWayKo.valid = 0;
-        }
+        OverlayGiveWayKeepOut giveWayKo;
+        int giveWayOn = (subShowing && overlayGiveWayKeepOutBuild(&ctx->subtitleGiveWay,
+                                                                  ctx->subtitleContentFrac, eye,
+                                                                  OVERLAY_GIVEWAY_MARGIN_DEG,
+                                                                  &giveWayKo)) ? 1 : 0;
         OverlaySurfaceGeom gwSurf = dm->lastSurface;
         if (needConicalProj && dm->surroundProjFailed) {
             // Drawn on the fallback layer below
@@ -1864,7 +1858,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                                   surroundLevelYaw);
             }
         }
-        overlayDanmakuGiveWayStep(&dm->giveWay, dm->giveWayCueId != 0u ? &dm->giveWayKo : NULL,
+        overlayDanmakuGiveWayStep(&dm->giveWay, giveWayOn ? &giveWayKo : NULL,
                                   &gwSurf, texLayout->widthDeg > 1.0f ? texLayout->widthDeg : 50.0f,
                                   paddedH, snap.nextDepth.midPhiDeg, dt, dm->gpuInst, visible);
     }

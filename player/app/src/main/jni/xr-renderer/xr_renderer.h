@@ -2093,10 +2093,9 @@ typedef struct XrCtx {
     OverlaySubtitleSlotEase subtitleSlotEase;
     OverlaySurfaceGeom lastSubtitleSurface;
     int lastSubtitleSurfaceValid;
-    // The subtitles as last drawn, for the next frame's danmaku pass to give way to, and how
-    // many frames in a row they have waited for it (OVERLAY_GIVEWAY_MAX_WAIT_FRAMES at most)
+    // The subtitles as last drawn, for the next frame's danmaku pass to give way to (kept
+    // between cues for the next one's first frame)
     OverlayGiveWaySubtitle subtitleGiveWay;
-    int subtitleGiveWayWaits;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;
@@ -2490,6 +2489,10 @@ int roomShownAt(XrCtx* ctx, int64_t now);
 // The room the picture hangs in: roomShown's while one is drawn, otherwise
 // roomEffective's (xr_room.c)
 int roomPlaced(XrCtx* ctx);
+// The stick's set distance the placement reads (screenSetDistRead): none while a room has the
+// picture on its wall. The frame (xr_layers.c) and the pose handed back to be saved (xr_input.c)
+// both ask this one test of which state the placement is in
+ScreenSetDist* screenSetDistInForce(XrCtx* ctx);
 // Frees the model of a room still going up, for the context's destroy
 void freeComingRoom(XrCtx* ctx);
 int roomResizable(int style);

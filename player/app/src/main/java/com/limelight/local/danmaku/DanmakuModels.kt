@@ -718,7 +718,10 @@ object DanmakuDepthMath {
         if (effCurved) {
             val curve = (d / screenRadiusM).coerceIn(SCREEN_CURVE_EPS, 1.0f)
             sw = screenCurvedArcWidth(screenFovDeg, d, curve)
-            sh = (sw * aspectHOverW).toFloat()
+            // As native: the vertical angle is the picture as drawn ([pictureVFovDeg]), so the
+            // screen is that height over the cylinder fit (the tan ratio is the flat formula's)
+            val fit = cylinderFit(sw, screenRadiusM).toDouble()
+            sh = if (fit > 1e-4) (2.0 * d * tanHalfV / fit).toFloat() else (sw * aspectHOverW).toFloat()
         } else {
             sw = (2.0 * d * tanHalfS).toFloat()
             sh = (2.0 * d * tanHalfV).toFloat()
@@ -884,6 +887,40 @@ object DanmakuDepthMath {
         val aspect = widthOverHeight.coerceIn(0.25f, 6.0f)
         val halfRad = h * (PI / 360.0)
         return (2.0 * atan(tan(halfRad) / aspect) * (180.0 / PI)).toFloat()
+    }
+
+    /**
+     * Mirrors native `overlayPictureVFovDeg`: the picture's vertical angle as it is drawn. Flat
+     * (or with no radius) [verticalFovDeg]; on a curved screen its drawn height at [distM], the
+     * arc [hFovDeg] spans from there on a cylinder of [screenRadiusM] (native's screen width,
+     * which `screenFovFromPlacement` turns into that angle), over the aspect, cut down by the
+     * cylinder fit as it is drawn.
+     */
+    @JvmStatic
+    fun pictureVFovDeg(
+        hFovDeg: Float,
+        widthOverHeight: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        distM: Float,
+    ): Float {
+        if (!screenCurved || screenRadiusM <= 1e-4f || distM <= 1e-4f) {
+            return verticalFovDeg(hFovDeg, widthOverHeight)
+        }
+        val aspect = widthOverHeight.coerceIn(0.25f, 6.0f)
+        // screenCurvedArcWidth on this radius itself, not one clamped to the distance: a screen
+        // pushed past its radius keeps its curve
+        val alpha = hFovDeg.coerceIn(1.0f, 170.0f) * (PI / 360.0)
+        val sinA = sin(alpha)
+        val cosA = cos(alpha)
+        val k = 1.0 - distM / screenRadiusM
+        val sOverR = sqrt(max(0.0, 1.0 - k * k * sinA * sinA)) - k * cosA
+        val beta = atan2(sOverR * sinA, k + sOverR * cosA)
+        val width = (2.0 * screenRadiusM * beta).toFloat()
+        if (width <= 1e-4f) return verticalFovDeg(hFovDeg, widthOverHeight)
+        val drawnH = width / aspect * cylinderFit(width, screenRadiusM)
+        val v = 2.0 * atan(0.5 * drawnH / distM) * (180.0 / PI)
+        return v.toFloat().coerceIn(1.0f, 170.0f)
     }
 
     @JvmStatic

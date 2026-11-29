@@ -1482,7 +1482,11 @@ static void buildSyntheticSurroundEdgeProfiles(float S, float V, float elevDeg, 
     if (effCurved) {
         float curve = clampf(d / screenRadius, SCREEN_CURVE_EPS, 1.0f);
         sw = screenCurvedArcWidth(S, d, curve);
-        sh = sw * aspectHOverW;
+        // V is the picture's height as drawn (overlayPictureVFovDeg: the arc's width over the
+        // aspect, cut down by the cylinder fit), not the flat formula's: the screen it was drawn
+        // from is that height over the fit (the tan ratio is the flat formula's aspect only)
+        float fit = cylinderFit(sw, screenRadius);
+        sh = fit > 1e-4f ? 2.0f * d * tanHalfV / fit : sw * aspectHOverW;
     }
     else {
         sw = 2.0f * d * tanHalfS;
@@ -6790,6 +6794,24 @@ void overlayComputeSubtitleFallbackInsideRect(float contentHeightFrac,
     if (outExtentH != NULL) *outExtentH = extentH;
 }
 
+void overlaySubtitleInsideBox(float curFovDeg, float vFovDeg, float aspect, float screenWidth,
+                              float screenRadius, int screenCurved, float screenDistM,
+                              int extentH, float userPosDeg, float* outBoxHDeg,
+                              float* outEffPosDeg) {
+    float a = aspect > 0.1f ? aspect : (9.0f / 16.0f);
+    float boxH = overlayPictureVFovDeg(curFovDeg, (float)extentH / (float)SUBTITLE_TEX_W,
+                                       screenWidth, screenRadius, screenCurved, screenDistM);
+    // C4: the same screen at the reference distance, drawn the same way as vFovDeg is (the flat
+    // formula here put the user's position 3..15% low on a curved screen at that distance)
+    float refVFov = overlayPictureVFovDeg(screenPhysicalRefFovDeg(curFovDeg, screenDistM), a,
+                                          screenWidth, screenRadius, screenCurved,
+                                          SCREEN_DIST_DEFAULT_M);
+    if (outBoxHDeg != NULL) *outBoxHDeg = boxH;
+    if (outEffPosDeg != NULL) {
+        *outEffPosDeg = refVFov > 1.0f ? userPosDeg * (vFovDeg / refVFov) : userPosDeg;
+    }
+}
+
 int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, float screenHeight,
                                        float screenRadius, int screenCurved, int cylinderSupported,
                                        int roomOn, float screenDistM,
@@ -7031,13 +7053,22 @@ void overlayGiveWaySubtitleReset(OverlayGiveWaySubtitle* s) {
     }
 }
 
+void overlayGiveWaySubtitleHold(OverlayGiveWaySubtitle* s) {
+    if (s != NULL) {
+        s->prevValid = 0;
+    }
+}
+
 void overlayGiveWaySubtitleRecord(OverlayGiveWaySubtitle* s, const OverlaySurfaceGeom* surf,
                                   int kind, float contentFrac) {
     if (s == NULL || surf == NULL) {
         return;
     }
-    // Their motion is carried on only while they stay the same kind of thing
-    s->prevValid = (s->valid && s->kind == kind) ? 1 : 0;
+    // Their motion is carried on only while they stay the same kind of thing (and, cropped, the
+    // same text: another cue's surface is another size, not a move)
+    s->prevValid = (s->valid && s->kind == kind
+                    && (kind != OVERLAY_GIVEWAY_SUB_CROPPED
+                        || fabsf(s->contentFrac - contentFrac) <= 1e-4f)) ? 1 : 0;
     if (s->prevValid) {
         s->prev = s->surf;
     }
@@ -7082,8 +7113,19 @@ static int giveWaySubtitleVRange(int kind, float recordedFrac, float contentFrac
         return 1;
     }
     if (kind == OVERLAY_GIVEWAY_SUB_CROPPED) {
-        // Cropped to the text it was drawn for: another cue's text needs its own surface
-        return fabsf(recordedFrac - contentFracNow) <= 1e-4f ? 1 : 0;
+        // Cropped to the text it was drawn for, its bottom where the user put them: another
+        // cue's text (a new cue's first frame) stands on the same bottom, as tall as its crop
+        // is against this one's
+        if (fabsf(recordedFrac - contentFracNow) > 1e-4f) {
+            int offRec = 0, extRec = 0, offNow = 0, extNow = 0;
+            overlayComputeSubtitleFallbackInsideRect(recordedFrac, &offRec, &extRec);
+            overlayComputeSubtitleFallbackInsideRect(contentFracNow, &offNow, &extNow);
+            if (extRec <= 0 || extNow <= 0) {
+                return 0;
+            }
+            *v0 = 1.0f - (float)extNow / (float)extRec;
+        }
+        return 1;
     }
     return 0;
 }
@@ -7143,9 +7185,12 @@ int overlayGiveWayKeepOutBuild(const OverlayGiveWaySubtitle* s, float contentFra
     out->up = up;
     out->right = vecCross(fwd, up);
 
-    // Where they are, and where their motion over the last frame takes them by the next one
-    // (not across a jump: a re-placed subtitle is not on its way anywhere)
-    enum { R = OVERLAY_GIVEWAY_SUB_ROWS, C = OVERLAY_GIVEWAY_SUB_COLS };
+    // Where they are, where their motion over the last frame takes them by the next one, and
+    // where they were the frame before (not across a jump: a re-placed subtitle is not on its
+    // way anywhere). The frame before is for a surface that shakes rather than glides (+-1 deg
+    // a frame, one way then the other): carried on, the motion points the wrong way every other
+    // frame, and the comments on the side it comes back to came up for that frame (to 0.23)
+    enum { R = OVERLAY_GIVEWAY_SUB_ROWS, C = OVERLAY_GIVEWAY_SUB_COLS, P = 3 };
     Vec3 cur3[R][C];
     Vec3 dsp3[R][C];
     for (int r = 0; r < R; r++) {
@@ -7164,16 +7209,18 @@ int overlayGiveWayKeepOutBuild(const OverlayGiveWaySubtitle* s, float contentFra
         }
     }
     float m = (marginDeg > 0.0f ? marginDeg : 0.0f) * ((float)M_PI / 180.0f);
-    float lo[R][C][2], la[R][C][2];
-    int ok[R][C][2];
+    float lo[R][C][P], la[R][C][P];
+    int ok[R][C][P];
     for (int r = 0; r < R; r++) {
         for (int c = 0; c < C; c++) {
-            for (int pass = 0; pass < 2; pass++) {
+            for (int pass = 0; pass < P; pass++) {
                 Vec3 p = cur3[r][c];
                 ok[r][c][pass] = 0;
-                if (pass == 1) {
+                if (pass > 0) {
                     if (!usePrev) continue;
-                    p = (Vec3){ p.x + dsp3[r][c].x, p.y + dsp3[r][c].y, p.z + dsp3[r][c].z };
+                    float k = pass == 1 ? 1.0f : -1.0f;
+                    p = (Vec3){ p.x + k * dsp3[r][c].x, p.y + k * dsp3[r][c].y,
+                                p.z + k * dsp3[r][c].z };
                 }
                 ok[r][c][pass] = overlayGiveWayLonLat(out, p, &lo[r][c][pass], &la[r][c][pass]);
             }
@@ -7185,7 +7232,7 @@ int overlayGiveWayKeepOutBuild(const OverlayGiveWaySubtitle* s, float contentFra
         float lon0 = 1e9f, lon1 = -1e9f, lat0 = 1e9f, lat1 = -1e9f;
         for (int r = 0; r < R; r++) {
             for (int c = b; c <= b + 1; c++) {
-                for (int pass = 0; pass < 2; pass++) {
+                for (int pass = 0; pass < P; pass++) {
                     if (!ok[r][c][pass]) continue;
                     lon0 = fminf(lon0, lo[r][c][pass]);
                     lon1 = fmaxf(lon1, lo[r][c][pass]);
@@ -7320,8 +7367,14 @@ int overlayDanmakuGiveWayStep(OverlayDanmakuGiveWay* g, const OverlayGiveWayKeep
     float rate = (1.0f - OVERLAY_GIVEWAY_ALPHA) / OVERLAY_GIVEWAY_FADE_S;
     const float deg = (float)M_PI / 180.0f;
     float maxLead = OVERLAY_GIVEWAY_MAX_LEAD_DEG * deg;
-    // How far ahead a comment is looked: the fade, and the frame until the next look
+    float maxLatLead = OVERLAY_GIVEWAY_SURF_LEAD_LAT_DEG * deg;
+    // How far ahead a comment is looked along its scroll: the fade, and the frame until the
+    // next look. The surface's own motion as the head turns is carried on for a couple of
+    // frames only: a band turning with the head swings through the subtitles' frame on an arc,
+    // which a straight line carried on for the whole fade leaves, so it ran comments that
+    // never come near them into the keep-out (up to 47% of frames at 180 deg/s)
     float leadFrames = dt > 1e-3f ? (OVERLAY_GIVEWAY_FADE_S + dt) / dt : 0.0f;
+    float surfLeadFrames = fminf(leadFrames, OVERLAY_GIVEWAY_SURF_LEAD_FRAMES);
     int faded = 0;
 
     for (int i = 0; i < (inst != NULL ? count : 0); i++) {
@@ -7347,7 +7400,9 @@ int overlayDanmakuGiveWayStep(OverlayDanmakuGiveWay* g, const OverlayGiveWayKeep
             float lonC = 0.0f, latC = 0.0f;
             if (overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(&e, uc, vc), &lonC, &latC)) {
                 // Its motion over the last frame, carried on: along its texture (scrolling, as
-                // the band curves), and with the surface it is on as seen from the head
+                // the band curves) for the fade, and with the surface it is on as seen from the
+                // head for OVERLAY_GIVEWAY_SURF_LEAD_FRAMES, at most
+                // OVERLAY_GIVEWAY_SURF_LEAD_LAT_DEG up or down
                 float leadU = 0.0f, leadLon = 0.0f, leadLat = 0.0f;
                 if (tracked && g->lastSeen[slot] != 0u && g->lastSeen[slot] + 1u == g->stamp) {
                     leadU = (uc - g->lastUc[slot]) * leadFrames;
@@ -7357,13 +7412,14 @@ int overlayDanmakuGiveWayStep(OverlayDanmakuGiveWay* g, const OverlayGiveWayKeep
                     float lo = 0.0f, la = 0.0f;
                     if (overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(&e, g->lastUc[slot], vc),
                                              &lo, &la)) {
-                        leadLon = giveWayWrapPi(lo - g->lastLon[slot]) * leadFrames;
-                        leadLat = (la - g->lastLat[slot]) * leadFrames;
+                        leadLon = giveWayWrapPi(lo - g->lastLon[slot]) * surfLeadFrames;
+                        leadLat = (la - g->lastLat[slot]) * surfLeadFrames;
                         float big = fmaxf(fabsf(leadLon), fabsf(leadLat));
                         if (big > maxLead) {
                             leadLon *= maxLead / big;
                             leadLat *= maxLead / big;
                         }
+                        if (fabsf(leadLat) > maxLatLead) leadLat = copysignf(maxLatLead, leadLat);
                     }
                 }
                 if (tracked) {

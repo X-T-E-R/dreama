@@ -207,7 +207,8 @@ class DanmakuEngine(
     private fun resolveFallbackZoneLayout(requestedRowsOverride: Int = settings.rows): DanmakuZoneLayout {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
-        val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
+        // As native draws the picture (overlayPictureVFovDeg), curved too
+        val vFov = DanmakuDepthMath.pictureVFovDeg(fovW, aspect, screenCurved, screenRadiusM, screenDistM)
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = settings.position,
             screenFovDeg = fovW,
@@ -441,7 +442,8 @@ class DanmakuEngine(
     private fun computeLayoutMetricsForZone(zone: DanmakuZoneLayout): TrackLayoutMetrics {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
-        val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
+        // As native draws the picture (overlayPictureVFovDeg), curved too
+        val vFov = DanmakuDepthMath.pictureVFovDeg(fovW, aspect, screenCurved, screenRadiusM, screenDistM)
         val isStrip = zone.effectivePos == DanmakuPosition.ABOVE || zone.effectivePos == DanmakuPosition.BELOW
         val stripScale = if (isStrip) {
             if (zone.texMarginV > 0.001f && zone.texMarginV < 0.45f) {

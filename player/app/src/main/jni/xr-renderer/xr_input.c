@@ -1069,14 +1069,19 @@ static void writeInputPose(XrCtx* ctx, float* out) {
         return;
     }
     ctx->poseDirty = 0;
+    // Where a settle still running after a release lands, not the frame of it this is: a video
+    // switch or a restart before it lands keeps the pose it was going to (and when it lands it
+    // is saved again, the same)
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    XrPosef saved = screenLevelLandedPose(&ctx->screenLevel, ctx->screenPose, head);
     out[IN_POSE_DIRTY] = 1.0f;
-    out[IN_POSE + 0] = ctx->screenPose.position.x;
-    out[IN_POSE + 1] = ctx->screenPose.position.y;
-    out[IN_POSE + 2] = ctx->screenPose.position.z;
-    out[IN_POSE + 3] = ctx->screenPose.orientation.x;
-    out[IN_POSE + 4] = ctx->screenPose.orientation.y;
-    out[IN_POSE + 5] = ctx->screenPose.orientation.z;
-    out[IN_POSE + 6] = ctx->screenPose.orientation.w;
+    out[IN_POSE + 0] = saved.position.x;
+    out[IN_POSE + 1] = saved.position.y;
+    out[IN_POSE + 2] = saved.position.z;
+    out[IN_POSE + 3] = saved.orientation.x;
+    out[IN_POSE + 4] = saved.orientation.y;
+    out[IN_POSE + 5] = saved.orientation.z;
+    out[IN_POSE + 6] = saved.orientation.w;
     out[IN_POSE + 7] = ctx->screenWidth;
     out[IN_POSE + 8] = ctx->screenRadius;
     out[IN_POSE + 9] = ctx->panelCurve;
@@ -1085,8 +1090,7 @@ static void writeInputPose(XrCtx* ctx, float* out) {
     out[IN_POSE_FACE_REF + 2] = ctx->screenFaceRef.z;
     // The near-screen state the placement is in and the distance it reads, as xr_layers.c and
     // the danmaku read them, so it comes back in the same state (and Kotlin starts in it)
-    float setDistM = screenSetDistRead(roomPlaced(ctx) > 0 ? NULL : &ctx->screenSetDist,
-                                       ctx->screenPose);
+    float setDistM = screenSetDistRead(screenSetDistInForce(ctx), saved);
     overlaySurroundNearSave(ctx->danmaku.screenNear, ctx->danmaku.screenNearSeeded, setDistM,
                             &out[IN_POSE_NEAR]);
 }

@@ -3956,6 +3956,7 @@ static void testReleaseFinishesTheTurnTowardTheHead(void) {
     };
     float worstAtRelease = 0.0f;
     float worstAfter = 0.0f;
+    float worstSavedOff = 0.0f, worstReleaseOff = 0.0f;
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
         for (int mi = 0; mi < 2; mi++) {
             int mode = mi ? SCREEN_DRAG_LEVEL : SCREEN_DRAG_FACE;
@@ -3997,9 +3998,14 @@ static void testReleaseFinishesTheTurnTowardTheHead(void) {
             }
             float atRelease = releaseYawErr(pose, head);
             worstAtRelease = fmaxf(worstAtRelease, atRelease);
-            // What xr_input does: the release saves the pose, and so does the settle landing it
+            // What xr_input does: the release saves the pose, and so does the settle landing it.
+            // What the release saves (writeInputPose) is where the settle lands, not the frame
+            // of it the release is on, so a video switch or a restart before it lands (the app
+            // restoring that save) keeps the pose it was going to
+            XrPosef atRel = pose;
             int running = screenLevelRelease(&lvl, pose, head);
-            XrPosef saved = pose;
+            XrPosef saved = screenLevelLandedPose(&lvl, pose, head);
+            XrPosef savedAtRelease = saved;
             if (atRelease > 1.0f * deg2rad) {
                 CHECK(running == 1);
             }
@@ -4008,7 +4014,7 @@ static void testReleaseFinishesTheTurnTowardTheHead(void) {
             for (int f = 1; f <= (int)hz; f++) {
                 now += frameNs;
                 if (screenLevelSettle(&lvl, &pose, now)) {
-                    saved = pose;
+                    saved = screenLevelLandedPose(&lvl, pose, head);
                     landed = 1;
                 }
                 if ((float)f / hz >= 0.5f) {
@@ -4020,6 +4026,16 @@ static void testReleaseFinishesTheTurnTowardTheHead(void) {
             CHECK(lvl.active == 0);
             CHECK(after <= 0.5f * deg2rad);
             CHECK(memcmp(&saved, &pose, sizeof(pose)) == 0);
+            // Saved at the release: the landed pose (where it is, turned as it lands), where
+            // the frame of the release was as much as atRelease off it
+            CHECK(memcmp(&savedAtRelease.position, &pose.position, sizeof(pose.position)) == 0);
+            float savedOff = quatAngleBetween(savedAtRelease.orientation, pose.orientation);
+            worstSavedOff = fmaxf(worstSavedOff, savedOff);
+            CHECK(savedOff < 0.05f * deg2rad);
+            if (running) {
+                worstReleaseOff = fmaxf(worstReleaseOff,
+                                        quatAngleBetween(atRel.orientation, pose.orientation));
+            }
             // A Height nudge on what was saved turns it no more than it would a screen squared
             // up there in the first place, and moves it only up
             if (mode == SCREEN_DRAG_FACE) {
@@ -4043,8 +4059,11 @@ static void testReleaseFinishesTheTurnTowardTheHead(void) {
         }
     }
     CHECK(worstAtRelease > 60.0f * deg2rad);
-    printf("  release: up to %.1f deg off the head when let go, %.2f deg 0.5 s later\n",
-           worstAtRelease / deg2rad, worstAfter / deg2rad);
+    CHECK(worstReleaseOff > 10.0f * deg2rad);
+    printf("  release: up to %.1f deg off the head when let go, %.2f deg 0.5 s later; saved at"
+           " the release %.3f deg off where it lands (the release's own frame %.1f)\n",
+           worstAtRelease / deg2rad, worstAfter / deg2rad, worstSavedOff / deg2rad,
+           worstReleaseOff / deg2rad);
 }
 
 // Third review, SHOULD 1: a screen grabbed away from its centre (0.5 m right, 0.2 m up) and

@@ -33,6 +33,14 @@ import java.util.concurrent.atomic.AtomicLong
 @OptIn(ExperimentalCoroutinesApi::class)
 class DanmakuEngineAndFetcherTest {
 
+    private companion object {
+        // Subtitles under a 90 deg curved screen at 3 m reaching as low as 5.2 deg under its bottom
+        // did by the flat formula's height (58.7 deg): the picture as drawn is 50.1 deg tall, its
+        // bottom 4.3 deg higher, so the same stack reaches 9.5 deg under it. Native leaves 1 row
+        // (88 px) under that, the single-row case these fixtures are about.
+        const val SUB_LOW_RESERVE_DEG = 9.5f
+    }
+
     private class VirtualClock(var nowMs: Long = 0L) : DanmakuClock {
         override fun nowRealMs(): Long = nowMs
         fun advance(deltaMs: Long) {
@@ -2681,17 +2689,20 @@ class DanmakuEngineAndFetcherTest {
             val expRows: Int,
             val expTexH: Int,
         )
+        // The curved ones at the vertical angle native's frame hands the danmaku (the picture as
+        // drawn, pictureVFovDeg): 90 deg at 3 m is 50.1 deg tall, not the flat formula's 58.7, so
+        // 4 rows fit under it, not 1 (test_overlay.c's probes, the same)
         val probes = listOf(
-            Probe("90deg curved 3m sub", 90.0f, 3.0f, true, 0.6f, 0.0f, 0.0f, 5.2f, 1, 88),
-            Probe("70deg curved 4.5m pitch10 sub", 70.0f, 4.5f, true, 0.6f, -10.0f, 10.0f, 4.5f, 3, 164),
+            Probe("90deg curved 3m sub", 90.0f, 3.0f, true, 0.6f, 0.0f, 0.0f, 5.2f, 4, 200),
+            Probe("70deg curved 4.5m pitch10 sub", 70.0f, 4.5f, true, 0.6f, -10.0f, 10.0f, 4.5f, 4, 200),
             Probe("110deg curved 2m no-sub", 110.0f, 2.0f, true, 0.6f, 0.0f, 0.0f, 0.0f, 3, 164),
             Probe("110deg curved 1.5m sub", 110.0f, 1.5f, true, 0.6f, 0.0f, 0.0f, 6.2f, 1, 88),
             Probe("flat 16:9 50deg 3m no-sub", 50.0f, 3.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 5, 240),
             Probe("flat 16:9 50deg 3m sub", 50.0f, 3.0f, false, 0.0f, 0.0f, 0.0f, 5.2f, 5, 240),
         )
         for (p in probes) {
-            val vFov = DanmakuDepthMath.verticalFovDeg(p.fovDeg, 16.0f / 9.0f)
             val radiusM = if (p.curved) DanmakuDepthMath.screenCurvatureRadius(p.distM, p.curve) else 0.0f
+            val vFov = DanmakuDepthMath.pictureVFovDeg(p.fovDeg, 16.0f / 9.0f, p.curved, radiusM, p.distM)
             val lay = DanmakuDepthMath.resolveZoneLayout(
                 requestedPos = DanmakuPosition.SURROUND,
                 screenFovDeg = p.fovDeg,
@@ -2786,16 +2797,18 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(eng.activeItems[idx].trackIndex, unpackedTrack)
         }
 
-        // Simulate native publishing a 1-row / 88px layout (e.g. subtitles appeared on 90 deg curved 3 m screen)
+        // Simulate native publishing a 1-row / 88px layout (e.g. subtitles appeared on 90 deg curved 3 m
+        // screen, reaching SUB_LOW_RESERVE_DEG under the picture as drawn)
         val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+        val r90c = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
         val nativeLay1 = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.SURROUND,
             screenFovDeg = 90.0f,
-            screenVFovDeg = vFov90,
+            screenVFovDeg = DanmakuDepthMath.pictureVFovDeg(90.0f, 16.0f / 9.0f, true, r90c, 3.0f),
             requestedRows = 5,
             fontDeg = 1.4f,
             screenDistM = 3.0f,
-            belowTopOffsetDeg = 5.2f,
+            belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             screenCurved = true,
             screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
         )
@@ -2959,10 +2972,11 @@ class DanmakuEngineAndFetcherTest {
             )
             val pLay90 = palette90.computeCurrentZoneLayout()
             val eLay90 = eng.computeZoneLayout()
-            assertEquals("Production sync: 90 deg curved 3 m sub palette rows", 1, pLay90.rows)
-            assertEquals("Production sync: 90 deg curved 3 m sub palette texH", 88, pLay90.texH)
-            assertEquals("Production sync: 90 deg curved 3 m sub engine rows", 1, eLay90.rows)
-            assertEquals("Production sync: 90 deg curved 3 m sub engine texH", 88, eLay90.texH)
+            // Native's values for these (must1ProbeConfigs, test_overlay.c's probes)
+            assertEquals("Production sync: 90 deg curved 3 m sub palette rows", 4, pLay90.rows)
+            assertEquals("Production sync: 90 deg curved 3 m sub palette texH", 200, pLay90.texH)
+            assertEquals("Production sync: 90 deg curved 3 m sub engine rows", 4, eLay90.rows)
+            assertEquals("Production sync: 90 deg curved 3 m sub engine texH", 200, eLay90.texH)
 
             // Pitched 70 deg curved 4.5 m with pitch 10 deg and subtitles through production sync:
             val palette70 = com.limelight.local.PaletteController(
@@ -2989,10 +3003,10 @@ class DanmakuEngineAndFetcherTest {
             )
             val pLay70 = palette70.computeCurrentZoneLayout()
             val eLay70 = eng.computeZoneLayout()
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette rows", 3, pLay70.rows)
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette texH", 164, pLay70.texH)
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine rows", 3, eLay70.rows)
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine texH", 164, eLay70.texH)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette rows", 4, pLay70.rows)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette texH", 200, pLay70.texH)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine rows", 4, eLay70.rows)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine texH", 200, eLay70.texH)
         }
 
         // 2. Drag-release transition window: 5-row SURROUND, 90 deg curved 3 m with subtitles.
@@ -3031,7 +3045,8 @@ class DanmakuEngineAndFetcherTest {
             assertEquals("Baseline fallback without subtitle/roll info wants 5 rows", 5, eng.computeZoneLayout().rows)
 
             // Native adopts 1 row / 88 px (auto SURROUND)
-            val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+            val r90c = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
+            val vFov90 = DanmakuDepthMath.pictureVFovDeg(90.0f, 16.0f / 9.0f, true, r90c, 3.0f)
             val lay1 = DanmakuDepthMath.resolveZoneLayout(
                 requestedPos = DanmakuPosition.SURROUND,
                 screenFovDeg = 90.0f,
@@ -3039,7 +3054,7 @@ class DanmakuEngineAndFetcherTest {
                 requestedRows = 5,
                 fontDeg = 1.4f,
                 screenDistM = 3.0f,
-                belowTopOffsetDeg = 5.2f,
+                belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
                 screenCurved = true,
                 screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
             )
@@ -3104,7 +3119,7 @@ class DanmakuEngineAndFetcherTest {
                 fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
                 stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
                 screenCurved = true, screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
-                belowTopOffsetDeg = 5.2f,
+                belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             )
             eng.updateSettings(DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5))
             val m1 = eng.computeLayoutMetrics()
@@ -3151,8 +3166,8 @@ class DanmakuEngineAndFetcherTest {
 
     @Test
     fun round3PublishedRowCapRealDragSequenceGrowthRecoveryAndProductionHop() {
-        val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
         val r90 = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
+        val vFov90 = DanmakuDepthMath.pictureVFovDeg(90.0f, 16.0f / 9.0f, true, r90, 3.0f)
         val auto1Lay = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.SURROUND,
             screenFovDeg = 90.0f,
@@ -3160,7 +3175,7 @@ class DanmakuEngineAndFetcherTest {
             requestedRows = 5,
             fontDeg = 1.4f,
             screenDistM = 3.0f,
-            belowTopOffsetDeg = 5.2f,
+            belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             screenCurved = true,
             screenRadiusM = r90,
         )
@@ -3174,7 +3189,7 @@ class DanmakuEngineAndFetcherTest {
             requestedRows = 5,
             fontDeg = 1.4f,
             screenDistM = 3.0f,
-            belowTopOffsetDeg = 5.2f,
+            belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             surroundManual = true,
             surroundElevDeg = elevDeg,
             screenCurved = true,
@@ -3209,7 +3224,7 @@ class DanmakuEngineAndFetcherTest {
             eng.updateScreenContext(
                 fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
                 stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
-                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = 5.2f,
+                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             )
             val manual = DanmakuSettings(
                 position = DanmakuPosition.SURROUND, rows = 5,
@@ -3256,7 +3271,7 @@ class DanmakuEngineAndFetcherTest {
             eng.updateScreenContext(
                 fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
                 stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
-                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = 5.2f,
+                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             )
             val autoSettings = DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5, surroundManual = false)
             eng.updateSettings(autoSettings)
@@ -3368,7 +3383,7 @@ class DanmakuEngineAndFetcherTest {
             val lastReported = floatArrayOf(Float.NaN, Float.NaN, Float.NaN)
             val inputState = FloatArray(XrShared.IN_SLOTS)
 
-            // Case A: 90 deg curved 3 m, elev 0, pitch 0, subtitle reserve 5.2 deg -> MUST resolve 1 / 88
+            // Case A: 90 deg curved 3 m, elev 0, pitch 0, subtitle reserve SUB_LOW_RESERVE_DEG -> MUST resolve 1 / 88
             var palette = com.limelight.local.PaletteController(
                 initialGlobal = com.limelight.local.GlobalPaletteSettings(
                     danmakuPosition = DanmakuPosition.SURROUND,
@@ -3402,9 +3417,9 @@ class DanmakuEngineAndFetcherTest {
 
             inputState[XrShared.IN_SCREEN_CENTER_ELEV_TENTHS] = 0.0f
             inputState[XrShared.IN_SCREEN_PITCH_TENTHS] = 0.0f
-            inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] = 52.0f // 5.2 deg
+            inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] = SUB_LOW_RESERVE_DEG * 10.0f
             assertTrue(DanmakuLiveScreenGeometry.dispatchInputState(inputState, lastReported, listener))
-            assertEquals(5.2f, palette.belowSubtitleReserveDeg, 1e-4f)
+            assertEquals(SUB_LOW_RESERVE_DEG, palette.belowSubtitleReserveDeg, 1e-4f)
             assertEquals(1, palette.computeCurrentZoneLayout().rows)
             assertEquals(88, palette.computeCurrentZoneLayout().texH)
             assertEquals(1, eng.computeZoneLayout().rows)
@@ -3433,8 +3448,8 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(25.0f, palette.screenPitchDeg!!, 1e-4f)
             assertEquals(4.5f, palette.belowSubtitleReserveDeg, 1e-4f)
 
-            val vFov70 = DanmakuDepthMath.verticalFovDeg(70.0f, 16.0f / 9.0f)
             val r70 = DanmakuDepthMath.screenCurvatureRadius(4.5f, 0.6f)
+            val vFov70 = DanmakuDepthMath.pictureVFovDeg(70.0f, 16.0f / 9.0f, true, r70, 4.5f)
             val expWithPitchAndSub = DanmakuDepthMath.resolveZoneLayout(
                 requestedPos = DanmakuPosition.SURROUND,
                 screenFovDeg = 70.0f, screenVFovDeg = vFov70,
@@ -3579,6 +3594,38 @@ class DanmakuEngineAndFetcherTest {
                     }
                 }
             }
+        }
+    }
+
+    // NIT 2: the picture's vertical angle the engine lays the band out against is the one native
+    // draws (overlayPictureVFovDeg): on a curved screen its drawn height, not the flat formula off
+    // its horizontal angle (3..17% more). Native values from test_overlay.c's
+    // testPictureVFovTableAndInsideBox: the local screen at size S and curve c placed at 3 m,
+    // seen from d (radius, the angle it subtends there, the vertical angle as drawn)
+    @Test
+    fun pictureVFovMatchesNativeOnCurvedScreens() {
+        data class Row(val d: Float, val r: Float, val fov: Float, val vfov: Float)
+        val rows = listOf(
+            Row(3.0f, 10.0f, 50.000004f, 28.612137f), // S 50, c 0.3
+            Row(3.0f, 3.0f, 70.0f, 37.926643f), // S 70, c 1.0
+            Row(6.0f, 5.0f, 36.324440f, 20.167101f), // S 70, c 0.6, pushed to 6 m
+            Row(3.0f, 5.0f, 89.999992f, 50.109962f), // S 90, c 0.6
+            Row(6.0f, 3.0f, 44.999996f, 24.912447f), // S 90, c 1.0, pushed past its radius
+            Row(1.5f, 3.0f, 92.254486f, 52.290428f), // S 50, c 1.0, pulled in to 1.5 m
+            Row(3.0f, 10.0f, 89.999992f, 53.289112f), // S 90, c 0.3
+        )
+        for (row in rows) {
+            val v = DanmakuDepthMath.pictureVFovDeg(row.fov, 16.0f / 9.0f, true, row.r, row.d)
+            assertEquals("curved r=${row.r} d=${row.d} fov=${row.fov}", row.vfov, v, 2e-3f)
+            val flat = DanmakuDepthMath.verticalFovDeg(row.fov, 16.0f / 9.0f)
+            assertTrue("flat formula $flat vs $v", flat > v * 1.02f && flat < v * 1.18f)
+        }
+        // Flat, or nothing to curve it by: the flat formula
+        for (fov in listOf(30.0f, 50.0f, 70.0f, 90.0f, 120.0f)) {
+            val flat = DanmakuDepthMath.verticalFovDeg(fov, 16.0f / 9.0f)
+            assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, false, 5.0f, 3.0f), 0.0f)
+            assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, true, 0.0f, 3.0f), 0.0f)
+            assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, true, 5.0f, 0.0f), 0.0f)
         }
     }
 }

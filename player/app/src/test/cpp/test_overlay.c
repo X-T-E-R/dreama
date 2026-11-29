@@ -7473,10 +7473,13 @@ static void testGreatCircleReviewRound1Fixes(void) {
             int expRows;
             int expTexH;
         };
-        // Exact reviewer probe configs (requestedRows=5, fontDeg=1.4, 16:9) + flat 16:9 with/without subtitles:
+        // Exact reviewer probe configs (requestedRows=5, fontDeg=1.4, 16:9) + flat 16:9 with/without subtitles.
+        // The curved ones at the vertical angle the frame hands the danmaku (xr_layers.c:
+        // overlayPictureVFovDeg, the picture as drawn): 90 deg at 3 m is 50.1 deg tall, not the
+        // flat formula's 58.7, so its bottom is 4.3 deg higher and 4 rows fit under it, not 1
         const struct ProbeCase probes[6] = {
-            {  90.0f, 3.0f, 1, 0.6f,   0.0f,  0.0f, 5.2f, 1,  88 }, // 90 deg curved, 3 m, subtitles
-            {  70.0f, 4.5f, 1, 0.6f, -10.0f, 10.0f, 4.5f, 3, 164 }, // 70 deg curved, 4.5 m, pitch 10 deg, subtitles
+            {  90.0f, 3.0f, 1, 0.6f,   0.0f,  0.0f, 5.2f, 4, 200 }, // 90 deg curved, 3 m, subtitles
+            {  70.0f, 4.5f, 1, 0.6f, -10.0f, 10.0f, 4.5f, 4, 200 }, // 70 deg curved, 4.5 m, pitch 10 deg, subtitles
             { 110.0f, 2.0f, 1, 0.6f,   0.0f,  0.0f, 0.0f, 3, 164 }, // 110 deg curved, 2 m, no subtitles
             { 110.0f, 1.5f, 1, 0.6f,   0.0f,  0.0f, 6.2f, 1,  88 }, // 110 deg curved, 1.5 m, subtitles
             {  50.0f, 3.0f, 0, 0.0f,   0.0f,  0.0f, 0.0f, 5, 240 }, // flat 16:9 50 deg, 3 m, no subtitles
@@ -7485,10 +7488,16 @@ static void testGreatCircleReviewRound1Fixes(void) {
         Vec3 anchor = { 0.0f, 0.0f, 0.0f };
         for (int pi = 0; pi < 6; pi++) {
             const struct ProbeCase* p = &probes[pi];
-            float V = overlayVerticalFovDeg(p->fovDeg, aspect);
             float sr = p->curved ? screenCurvatureRadius(p->distM, p->curve) : 0.0f;
             float sw = p->curved ? screenCurvedArcWidth(p->fovDeg, p->distM, p->curve)
                                  : screenFlatWidth(p->fovDeg, p->distM);
+            float V = overlayPictureVFovDeg(p->fovDeg, aspect, sw, sr, p->curved, p->distM);
+            if (p->curved) {
+                CHECK(V < overlayVerticalFovDeg(p->fovDeg, aspect) * 0.95f);
+            }
+            else {
+                CHECK(V == overlayVerticalFovDeg(p->fovDeg, aspect));
+            }
             float sh = sw * aspect;
             XrPosef sp;
             sp.orientation = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, -p->pitchDeg * deg2rad);
@@ -8689,9 +8698,17 @@ static void testBandLevelAtGazeAndThroughPole(void) {
         for (int ir = 0; ir < 5; ir++) {
             if (io == 3 && ir == 0) {
                 // 0.5 m off a 0.8 m sphere is 0.625 of it, most of the way through the fade back
-                // to the heading (0.50..0.65): 13.5 -> 12.6 deg (1.5 with the old 0.63..0.65,
-                // which turned the yaw up to 17 deg per cm of walking)
-                CHECK(after[io][ir] < 12.7);
+                // to the heading (0.50..0.65), which leaves the level wOff = 0.074 of its say: the
+                // tilt is the heading's (13.54 deg) less that share of it, 12.54. Measured 12.57,
+                // the tilt not being quite linear in the yaw; the 0.15 deg allowed is what a
+                // change of 0.011 in the share would move it, so the share is what is pinned.
+                // 1.5 deg with the old 0.63..0.65, which turned the yaw up to 17 deg per cm of
+                // walking
+                double x = (0.625 - OVERLAY_SURROUND_LEVEL_OFFSET_FADE_FROM)
+                        / (OVERLAY_SURROUND_LEVEL_OFFSET_FADE_TO - OVERLAY_SURROUND_LEVEL_OFFSET_FADE_FROM);
+                double wOff = 1.0 - x * x * (3.0 - 2.0 * x);
+                CHECK(wOff > 0.07 && wOff < 0.08);
+                CHECK_NEAR(after[io][ir], before[io][ir] * (1.0 - wOff), 0.15);
             }
             else {
                 CHECK(after[io][ir] < 0.05);
@@ -8699,6 +8716,8 @@ static void testBandLevelAtGazeAndThroughPole(void) {
             CHECK(after[io][ir] <= before[io][ir] + 1e-3);
         }
     }
+    printf("  band level at the gaze: 0.5 m off a 0.8 m sphere %.3f deg (heading %.3f)\n",
+           after[3][0], before[3][0]);
     // It stays near the heading (the band's top/bottom still where the viewer faces)
     CHECK(maxDev[0] < 1.0 && maxDev[1] < 3.0 && maxDev[2] < 6.0 && maxDev[3] < 20.0);
 
@@ -9173,10 +9192,9 @@ static void s3Frame(S3World* w, float dt) {
         float occBot = -90.0f;
         int offY = 0, extH = SUBTITLE_TEX_H;
         overlayComputeSubtitleFallbackInsideRect(0.38f, &offY, &extH);
-        float boxH = overlayVerticalFovDeg(w->fov, (float)extH / (float)SUBTITLE_TEX_W);
-        float refVFov = overlayVerticalFovDeg(screenPhysicalRefFovDeg(w->fov, w->dist),
-                                              9.0f / 16.0f);
-        float pos = refVFov > 1.0f ? 2.0f * (w->vfov / refVFov) : 2.0f;
+        float boxH = 1.0f, pos = 2.0f;
+        overlaySubtitleInsideBox(w->fov, w->vfov, 9.0f / 16.0f, w->W, w->R, w->curved, w->dist,
+                                 extH, 2.0f, &boxH, &pos);
         float vTop = 0.72f, vBot = 0.96f;
         overlayStepSubtitlePlacement(&w->inPic, w->fov, w->vfov, w->ec, pos, boxH, occ, occTop,
                                      occBot, occ, dt, &vTop, &vBot, NULL);
@@ -10021,11 +10039,15 @@ static void testDanmakuGivesWayToSubtitlesForEveryHeadPose(void) {
         CHECK(lay.fallbackAbove == 0 && lay.fallbackInside == 0);
         CHECK(lay.belowDanmakuAvoidState == (cases[ci].want == 1 ? 2 : 1));
 
+        // A cue showing here before this one: where it was drawn is held between cues
+        // (xr_layers.c), so this cue's first frame already has the comments over it put down
         OverlayGiveWaySubtitle rec;
         overlayGiveWaySubtitleReset(&rec);
+        overlayGiveWaySubtitleRecord(&rec, &settled, OVERLAY_GIVEWAY_SUB_SLOT, w.contentFrac);
+        overlayGiveWaySubtitleHold(&rec);
         OverlayDanmakuGiveWay gw;
         overlayDanmakuGiveWayReset(&gw);
-        int waits = 0, waitFrames = 0, shownFrames = 0;
+        int shownFrames = 0;
         int moves = 0, crossPoses = 0, poses = 0, overFrames = 0, overComments = 0;
         int fadedFrames = 0, violations = 0;
         double worstOverAlpha = 0.0, minClear = 90.0;
@@ -10065,15 +10087,8 @@ static void testDanmakuGivesWayToSubtitlesForEveryHeadPose(void) {
                         if (faded > 0) fadedFrames++;
                         overlayGiveWaySubtitleRecord(&rec, &w.surf, OVERLAY_GIVEWAY_SUB_SLOT,
                                                      w.contentFrac);
-                        if (!(koOk && overlayGiveWayKeepOutCovers(&ko, &w.surf,
-                                                                  OVERLAY_GIVEWAY_SUB_SLOT,
-                                                                  w.contentFrac))
-                                && waits < OVERLAY_GIVEWAY_MAX_WAIT_FRAMES) {
-                            waits++;
-                            waitFrames++;
-                            continue;
-                        }
-                        waits = 0;
+                        // Drawn every frame, the first included: nothing waits for the comments
+                        CHECK(koOk == 1);
                         shownFrames++;
 
                         // Every comment over the text as shown this frame
@@ -10108,50 +10123,74 @@ static void testDanmakuGivesWayToSubtitlesForEveryHeadPose(void) {
             }
         }
         CHECK(poses == 4 * 3 * 3 * 105);
-        int slowFaded = -1;
+        int sweepRuns = 0;
         if (cases[ci].want == 2) {
-            // Clear of the band, the head turning back and forth at 36 deg/s, pitched or not and
-            // off the anchor or not: no comment fades (at the 180 deg/s above, comments the band
-            // carries towards them are looked ahead of further than it takes them)
-            slowFaded = 0;
-            for (int k = 0; k < 4; k++) {
-                float yaw = 0.0f;
-                int yawValid = 0;
-                double e[3] = { (k & 1) ? 0.2 : 0.0, 0.0, 0.0 };
-                Vec3 eye = { (float)e[0], 0.0f, 0.0f };
-                double psi = -130.0, dir = 1.0;
-                for (int f = 0; f < 1100; f++) {
-                    psi += 0.5 * dir;
-                    if (psi > 130.0) { psi = 130.0; dir = -1.0; }
-                    if (psi < -130.0) { psi = -130.0; dir = 1.0; }
-                    S2Q head = s2qMul(s2qAxis(0, 1, 0, psi * M_PI / 180.0),
-                                      s2qAxis(1, 0, 0, ((k & 2) ? -30.0 : 0.0) * M_PI / 180.0));
-                    s3Frame(&w, dt);
-                    if (memcmp(&w.surf, &settled, sizeof(settled)) != 0) moves++;
-                    OverlaySurfaceGeom band;
-                    CHECK(s3BandAt(&w, head, e, &yaw, &yawValid, &band) == 1);
-                    float zw = band.centralAngle * (180.0f / (float)M_PI);
-                    DanmakuGpuInstance inst[GW_COUNT];
-                    gwComments((double)frame * dt, zw, midPhi, inst);
-                    frame++;
-                    OverlayGiveWayKeepOut ko;
-                    int koOk = overlayGiveWayKeepOutBuild(&rec, w.contentFrac, eye,
-                                                          OVERLAY_GIVEWAY_MARGIN_DEG, &ko);
-                    CHECK(koOk == 1);
-                    if (overlayDanmakuGiveWayStep(&gw, &ko, &band, zw, L.topElevDeg - L.botElevDeg,
-                                                  midPhi, dt, inst, GW_COUNT) > 0) {
-                        slowFaded++;
+            // S1: clear of the band, the head turning back and forth at 36, 72, 90, 126 and
+            // 180 deg/s, pitched or not and off the anchor or not. Every comment stays more than
+            // 2 deg from the text (more than 1 from the keep-out) and none is put below 0.9 of
+            // its alpha. Before, the head's turn carried on through the whole 0.15 s look-ahead
+            // (along the arc it bends back on as the head turns) faded comments that never came
+            // near the text: on 1.4..2.4% of frames at 72 deg/s, 3.8..10% at 90, 19..29% at 126
+            // and 40..47% at 180, down to 0.15
+            const double degPerFrame[5] = { 0.5, 1.0, 1.25, 1.75, 2.5 };
+            for (int sp = 0; sp < 5; sp++) {
+                for (int k = 0; k < 4; k++) {
+                    OverlayGiveWaySubtitle srec;
+                    overlayGiveWaySubtitleReset(&srec);
+                    OverlayDanmakuGiveWay sgw;
+                    overlayDanmakuGiveWayReset(&sgw);
+                    float yaw = 0.0f;
+                    int yawValid = 0;
+                    double e[3] = { (k & 1) ? 0.2 : 0.0, 0.0, 0.0 };
+                    Vec3 eye = { (float)e[0], 0.0f, 0.0f };
+                    double psi = -130.0, dir = 1.0, clear = 90.0, minRel = 1.0;
+                    int below = 0;
+                    // Twice there and back
+                    int nf = (int)(4.0 * 260.0 / degPerFrame[sp]) + 10;
+                    for (int f = 0; f < nf; f++) {
+                        psi += degPerFrame[sp] * dir;
+                        if (psi > 130.0) { psi = 130.0; dir = -1.0; }
+                        if (psi < -130.0) { psi = -130.0; dir = 1.0; }
+                        S2Q head = s2qMul(s2qAxis(0, 1, 0, psi * M_PI / 180.0),
+                                          s2qAxis(1, 0, 0, ((k & 2) ? -30.0 : 0.0) * M_PI / 180.0));
+                        s3Frame(&w, dt);
+                        if (memcmp(&w.surf, &settled, sizeof(settled)) != 0) moves++;
+                        OverlaySurfaceGeom band;
+                        CHECK(s3BandAt(&w, head, e, &yaw, &yawValid, &band) == 1);
+                        // The whole band, not only what is in view
+                        s3Overlap(&w, &band, head, e, 1e9, 1e9, &clear);
+                        float zw = band.centralAngle * (180.0f / (float)M_PI);
+                        DanmakuGpuInstance inst[GW_COUNT], base[GW_COUNT];
+                        gwComments((double)frame * dt, zw, midPhi, inst);
+                        memcpy(base, inst, sizeof(inst));
+                        frame++;
+                        OverlayGiveWayKeepOut ko;
+                        int koOk = overlayGiveWayKeepOutBuild(&srec, w.contentFrac, eye,
+                                                              OVERLAY_GIVEWAY_MARGIN_DEG, &ko);
+                        CHECK(koOk == (f > 0));
+                        overlayDanmakuGiveWayStep(&sgw, koOk ? &ko : NULL, &band, zw,
+                                                  L.topElevDeg - L.botElevDeg, midPhi, dt, inst,
+                                                  GW_COUNT);
+                        overlayGiveWaySubtitleRecord(&srec, &w.surf, OVERLAY_GIVEWAY_SUB_SLOT,
+                                                     w.contentFrac);
+                        int any = 0;
+                        for (int i = 0; i < GW_COUNT; i++) {
+                            double rel = (double)inst[i].colorAlpha[3] / base[i].colorAlpha[3];
+                            if (rel < minRel) minRel = rel;
+                            if (rel < 0.9) any = 1;
+                        }
+                        below += any;
                     }
-                    overlayGiveWaySubtitleRecord(&rec, &w.surf, OVERLAY_GIVEWAY_SUB_SLOT,
-                                                 w.contentFrac);
+                    CHECK(clear > 2.0);
+                    CHECK(below == 0 && minRel >= 0.9);
+                    sweepRuns++;
                 }
             }
-            CHECK(slowFaded == 0);
+            CHECK(sweepRuns == 20);
         }
         CHECK(moves == 0);
         CHECK(w.cache.projRecomputeCount == recomputes);
-        // Shown from the second frame on: the first waits for the comments to give way to it
-        CHECK(waitFrames == 1 && shownFrames == poses - 1);
+        CHECK(shownFrames == poses);
         CHECK(violations == 0);
         if (cases[ci].want == 1) {
             // The band crosses them in view, and comments come over them, which give way
@@ -10172,8 +10211,230 @@ static void testDanmakuGivesWayToSubtitlesForEveryHeadPose(void) {
                cases[ci].curved ? "curved" : "flat", cases[ci].S, cases[ci].e, names[where], bot,
                top, -0.5 * w.vfov, 0.5 * w.vfov, crossPoses, poses, overFrames, overComments,
                worstOverAlpha, fadedFrames,
-               slowFaded == 0 ? " (none turning at 36 deg/s)" : "");
+               sweepRuns > 0 ? " (none turning at 36..180 deg/s)" : "");
     }
+}
+
+// The picture's vertical angle as drawn on a curved screen, pinned to numbers the Kotlin mirror
+// (DanmakuDepthMath.pictureVFovDeg, DanmakuDepthMathTest) checks too: the local screen at size S
+// and curve c placed at 3 m (screenPlacementForLocal), seen from d. The flat formula off the
+// curved horizontal angle is 3..17% more. NIT 1: inside the picture, the subtitle box and the
+// user's position are read the same way, so the position stays where it was put at the reference
+// distance (before, the flat reference shrank it 3..15% on these curved screens at 3 m) and keeps
+// its share of the picture through a push; flat screens as before
+static void testPictureVFovTableAndInsideBox(void) {
+    const struct { float S, c, d, w, r, fov, vfov; } t[7] = {
+        { 50.0f, 0.3f, 3.0f, 2.720103f, 10.0f, 50.000004f, 28.612137f },
+        { 70.0f, 1.0f, 3.0f, 3.665192f, 3.0f, 70.0f, 37.926643f },
+        { 70.0f, 0.6f, 6.0f, 3.793727f, 5.0f, 36.324440f, 20.167101f },
+        { 90.0f, 0.6f, 3.0f, 4.986416f, 5.0f, 89.999992f, 50.109962f },
+        { 90.0f, 1.0f, 6.0f, 4.712389f, 3.0f, 44.999996f, 24.912447f },
+        { 50.0f, 1.0f, 1.5f, 2.617994f, 3.0f, 92.254486f, 52.290428f },
+        { 90.0f, 0.3f, 3.0f, 5.351848f, 10.0f, 89.999992f, 53.289112f },
+    };
+    const float a = 9.0f / 16.0f;
+    for (int i = 0; i < 7; i++) {
+        float w = 0.0f, r = 0.0f;
+        screenPlacementForLocal(t[i].S, 3.0f, t[i].c, 1, &w, &r);
+        CHECK_NEAR(w, t[i].w, 1e-4f);
+        CHECK_NEAR(r, t[i].r, 1e-4f);
+        float fov = screenFovFromPlacement(w, t[i].d, r, 1);
+        CHECK_NEAR(fov, t[i].fov, 1e-3f);
+        float v = overlayPictureVFovDeg(fov, a, w, r, 1, t[i].d);
+        CHECK_NEAR(v, t[i].vfov, 1e-3f);
+        float flat = overlayVerticalFovDeg(fov, a);
+        CHECK(flat > v * 1.02f && flat < v * 1.18f);
+    }
+
+    int off = 0, extH = 0;
+    overlayComputeSubtitleFallbackInsideRect(0.38f, &off, &extH);
+    const float boxFrac = (float)extH / (float)SUBTITLE_TEX_W;
+    const float pos = 2.0f;
+    for (int i = 0; i < 7; i++) {
+        float w = 0.0f, r = 0.0f;
+        screenPlacementForLocal(t[i].S, 3.0f, t[i].c, 1, &w, &r);
+        for (int curved = 0; curved < 2; curved++) {
+            float rr = curved ? r : 0.0f;
+            float fov3 = curved ? screenFovFromPlacement(w, 3.0f, r, 1) : t[i].S;
+            float v3 = overlayPictureVFovDeg(fov3, a, w, rr, curved, 3.0f);
+            float fov = curved ? screenFovFromPlacement(w, t[i].d, r, 1)
+                               : screenFovFromFlatWidth(screenFlatWidth(t[i].S, 3.0f), t[i].d);
+            float v = overlayPictureVFovDeg(fov, a, w, rr, curved, t[i].d);
+            float boxH = 0.0f, eff = 0.0f;
+            overlaySubtitleInsideBox(fov, v, a, w, rr, curved, t[i].d, extH, pos, &boxH, &eff);
+            // The box is the share of the picture's drawn height its texture is
+            CHECK_NEAR(tanf(0.5f * boxH * (float)M_PI / 180.0f)
+                               / tanf(0.5f * v * (float)M_PI / 180.0f),
+                       boxFrac / a, 1e-3f);
+            // The old flat reference
+            float oldRef = overlayVerticalFovDeg(screenPhysicalRefFovDeg(fov, t[i].d), a);
+            float oldEff = oldRef > 1.0f ? pos * (v / oldRef) : pos;
+            if (curved) {
+                // Its share of the picture is the share it had at 3 m, there and pushed
+                CHECK_NEAR(eff / v, pos / v3, 1e-4f);
+                if (fabsf(t[i].d - 3.0f) < 1e-6f) {
+                    CHECK_NEAR(eff, pos, 1e-4f);
+                    CHECK(oldEff < 0.98f * pos);
+                }
+            }
+            else {
+                CHECK_NEAR(eff, oldEff, 1e-5f);
+                CHECK_NEAR(boxH, overlayVerticalFovDeg(fov, boxFrac), 1e-5f);
+            }
+        }
+    }
+    // No usable reference: the position as given
+    float boxH = 0.0f, eff = 0.0f;
+    overlaySubtitleInsideBox(0.5f, 0.5f, a, 0.0f, 0.0f, 0, 3.0f, extH, pos, &boxH, &eff);
+    CHECK(isfinite(boxH));
+    overlaySubtitleInsideBox(70.0f, 39.0f, a, 3.6f, 0.0f, 0, 3.0f, extH, pos, NULL, NULL);
+}
+
+// The subtitle surface rotated about the origin's x axis by deg (shaking up and down)
+static void gwShake(OverlaySurfaceGeom* g, double deg) {
+    XrQuaternionf q = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, (float)(deg * M_PI / 180.0));
+    XrPosef* poses[2] = { &g->axisPose, &g->quadPose };
+    for (int i = 0; i < 2; i++) {
+        Vec3 p = quatRotate(q, (Vec3){ poses[i]->position.x, poses[i]->position.y,
+                                       poses[i]->position.z });
+        poses[i]->position = (XrVector3f){ p.x, p.y, p.z };
+        poses[i]->orientation = quatNorm(quatMul(q, poses[i]->orientation));
+    }
+}
+
+// S2: a subtitle surface shaking +-0.25..+-1.5 deg a frame, one way then the other or at random,
+// under a band crossing it (flat 70 / -26, curved 90 / -34) and the head turning at 36 deg/s,
+// from the anchor or 0.2 m off it. The renderer draws the subtitles every frame (before, it held
+// a cue back while the comments' keep-out did not cover where it was drawn, and a surface
+// shaking +-1 deg a frame was hidden on 22..26% of frames, +-1.5 on 33..40%); the comments over
+// them give way every frame. One way then the other, where they were the frame before is kept
+// out too, so no comment over them is ever above OVERLAY_GIVEWAY_ALPHA (carrying the last
+// motion on alone, a comment on the side they came back to rose for a frame to 0.23, on up to
+// 13% of frames at +-1 and 31% at +-1.5). At random, a shake past the margin and the motion
+// carried on leaves a comment up for a frame or two of its fade back (measured: none to +-0.5,
+// up to 0.9% of frames at +-1.5, never above 0.31)
+static void testDanmakuGiveWayWithShakingSubtitles(void) {
+    const float dt = 1.0f / 72.0f;
+    const float midPhi = 0.4f;
+    const double amps[4] = { 0.25, 0.5, 1.0, 1.5 };
+    // A comment coming back up rises this much of its alpha a frame
+    const double rise = (double)dt / OVERLAY_GIVEWAY_FADE_S * (1.0 - OVERLAY_GIVEWAY_ALPHA);
+    static double txU[GW_TEXT_COLS * GW_TEXT_ROWS], txV[GW_TEXT_COLS * GW_TEXT_ROWS];
+    static int txHit[GW_TEXT_COLS * GW_TEXT_ROWS];
+    struct { float S; int curved; float e; } cases[2] = { { 70.0f, 0, -26.0f }, { 90.0f, 1, -34.0f } };
+    int worstFrames[4][2];
+    double worstRel[4][2];
+    memset(worstFrames, 0, sizeof(worstFrames));
+    memset(worstRel, 0, sizeof(worstRel));
+    for (int ci = 0; ci < 2; ci++) {
+        for (int ai = 0; ai < 4; ai++) {
+            for (int pattern = 0; pattern < 2; pattern++) {
+                for (int k = 0; k < 2; k++) {
+                    S2Screen sc;
+                    s2Screen(&sc, cases[ci].S, cases[ci].curved);
+                    OverlayDanmakuZoneLayout L;
+                    s2Band(&sc, cases[ci].e, &L);
+                    S3World w;
+                    s3Init(&w, &sc, &L);
+                    for (int i = 0; i < 60; i++) s3Frame(&w, dt);
+                    // A cue was showing here before
+                    OverlayGiveWaySubtitle rec;
+                    overlayGiveWaySubtitleReset(&rec);
+                    overlayGiveWaySubtitleRecord(&rec, &w.surf, OVERLAY_GIVEWAY_SUB_SLOT,
+                                                 w.contentFrac);
+                    overlayGiveWaySubtitleHold(&rec);
+                    OverlayDanmakuGiveWay gw;
+                    overlayDanmakuGiveWayReset(&gw);
+                    float yaw = 0.0f;
+                    int yawValid = 0;
+                    double e[3] = { k ? 0.2 : 0.0, 0.0, 0.0 };
+                    Vec3 eye = { (float)e[0], 0.0f, 0.0f };
+                    double psi = -60.0, dir = 1.0, rel = 0.0;
+                    uint32_t lcg = 12345u;
+                    int frames = 0, shown = 0, overs = 0, upFrames = 0;
+                    for (int f = 0; f < 960; f++) {
+                        psi += 0.5 * dir;
+                        if (psi > 60.0) { psi = 60.0; dir = -1.0; }
+                        if (psi < -60.0) { psi = -60.0; dir = 1.0; }
+                        S2Q head = s2qAxis(0, 1, 0, psi * M_PI / 180.0);
+                        s3Frame(&w, dt);
+                        double j;
+                        if (pattern == 0) {
+                            j = (f & 1) ? amps[ai] : -amps[ai];
+                        }
+                        else {
+                            lcg = lcg * 1664525u + 1013904223u;
+                            j = amps[ai] * (2.0 * (double)(lcg >> 8) / 16777216.0 - 1.0);
+                        }
+                        gwShake(&w.surf, j);
+                        OverlaySurfaceGeom band;
+                        CHECK(s3BandAt(&w, head, e, &yaw, &yawValid, &band) == 1);
+                        float zw = band.centralAngle * (180.0f / (float)M_PI);
+                        DanmakuGpuInstance inst[GW_COUNT], base[GW_COUNT];
+                        gwComments((double)f * dt, zw, midPhi, inst);
+                        memcpy(base, inst, sizeof(inst));
+                        OverlayGiveWayKeepOut ko;
+                        int koOk = overlayGiveWayKeepOutBuild(&rec, w.contentFrac, eye,
+                                                              OVERLAY_GIVEWAY_MARGIN_DEG, &ko);
+                        CHECK(koOk == 1);
+                        overlayDanmakuGiveWayStep(&gw, koOk ? &ko : NULL, &band, zw,
+                                                  L.topElevDeg - L.botElevDeg, midPhi, dt, inst,
+                                                  GW_COUNT);
+                        overlayGiveWaySubtitleRecord(&rec, &w.surf, OVERLAY_GIVEWAY_SUB_SLOT,
+                                                     w.contentFrac);
+                        // Drawn: nothing holds a cue back
+                        frames++;
+                        shown++;
+                        double spos[3], shalf = 0.0, sh = 0.0;
+                        S2Q sq;
+                        s3SurfFrame(&w.surf, spos, &sq, &shalf, &sh);
+                        for (int r = 0; r < GW_TEXT_ROWS; r++) {
+                            double y = 0.5 * sh - sh * w.contentFrac * r / (GW_TEXT_ROWS - 1);
+                            for (int c = 0; c < GW_TEXT_COLS; c++) {
+                                int t = r * GW_TEXT_COLS + c;
+                                double q[3];
+                                s3SurfPoint(&w.surf, -1.0 + 2.0 * c / (GW_TEXT_COLS - 1), y, q);
+                                double d[3] = { q[0] - e[0], q[1] - e[1], q[2] - e[2] };
+                                txHit[t] = gwSurfUvOfRay(&band, e, d, &txU[t], &txV[t]);
+                            }
+                        }
+                        int up = 0;
+                        for (int i = 0; i < GW_COUNT; i++) {
+                            if (!gwCommentOverSubtitle(&w, &band, &base[i], zw, midPhi, e, txU,
+                                                       txV, txHit)) {
+                                continue;
+                            }
+                            overs++;
+                            double ri = (double)inst[i].colorAlpha[3] / base[i].colorAlpha[3];
+                            if (ri > rel) rel = ri;
+                            if (ri > OVERLAY_GIVEWAY_ALPHA + 1e-5) up = 1;
+                        }
+                        upFrames += up;
+                    }
+                    CHECK(shown == frames);
+                    // The band does cross them: comments come over them throughout
+                    CHECK(overs > 2000);
+                    if (pattern == 0 || amps[ai] <= 0.5) {
+                        CHECK(upFrames == 0 && rel <= OVERLAY_GIVEWAY_ALPHA + 1e-5);
+                    }
+                    else {
+                        // For a frame or two of the fade back, on under 1.5% of frames
+                        CHECK(upFrames * 1000 < 15 * frames);
+                        CHECK(rel <= OVERLAY_GIVEWAY_ALPHA + 2.0 * rise + 1e-4);
+                    }
+                    if (upFrames > worstFrames[ai][pattern]) worstFrames[ai][pattern] = upFrames;
+                    if (rel > worstRel[ai][pattern]) worstRel[ai][pattern] = rel;
+                }
+            }
+        }
+    }
+    printf("  give way, subtitles shaking (960 frames each, every one drawn): comments over them up"
+           " on at most");
+    for (int ai = 0; ai < 4; ai++) {
+        printf(" +-%.2f: %d (%.3f) / %d (%.3f)%s", amps[ai], worstFrames[ai][0], worstRel[ai][0],
+               worstFrames[ai][1], worstRel[ai][1], ai < 3 ? "," : "");
+    }
+    printf(" frames (alpha), one way then the other / at random\n");
 }
 
 // Give-way units: flat surfaces facing the eye at the origin, a subtitle quad 2 m x 0.6 m at 3 m
@@ -10383,20 +10644,23 @@ static void testDanmakuGiveWayUnits(void) {
 
     // 5. What of the panel the text is on: under or over the picture the top contentFrac of it,
     //    inside the picture (where the user put them) all of it, T8's cropped surface only for
-    //    the text it was cropped to. A comment seen 25.2..26.6 deg down, over the panel's bottom
-    //    and clear of its top 0.3 (16.7..19.8 deg down), gives way to all of it, not to the top
+    //    the text it was cropped to (another cue's, on its first frame: as tall as its crop, on
+    //    the same bottom). A comment seen 25.2..26.6 deg down, over the panel's bottom and clear
+    //    of its top 0.3 (16.7..19.8 deg down), gives way to all of it, not to the top
     {
         DanmakuGpuInstance low = gwOne(0.47f, 1, 1u);
         low.rect[1] = 0.5f - (-1.175f + 1.2f) / 0.6f;     // 25.2 deg down
         low.rect[3] = (-1.175f + 1.25f) / 0.6f;           // to 26.6
-        struct { int kind; float recFrac, nowFrac; int build, fades; } ks[5] = {
+        struct { int kind; float recFrac, nowFrac; int build, fades; } ks[7] = {
             { OVERLAY_GIVEWAY_SUB_SLOT, 0.3f, 0.3f, 1, 0 },
             { OVERLAY_GIVEWAY_SUB_SLOT, 0.3f, 1.0f, 1, 1 },
             { OVERLAY_GIVEWAY_SUB_PANEL, 0.3f, 0.3f, 1, 1 },
             { OVERLAY_GIVEWAY_SUB_CROPPED, 0.3f, 0.3f, 1, 1 },
-            { OVERLAY_GIVEWAY_SUB_CROPPED, 0.3f, 0.5f, 0, 0 },
+            { OVERLAY_GIVEWAY_SUB_CROPPED, 0.3f, 0.5f, 1, 1 },
+            { OVERLAY_GIVEWAY_SUB_CROPPED, 0.5f, 0.3f, 1, 1 },
+            { OVERLAY_GIVEWAY_SUB_CROPPED, 0.38f, 0.38003f, 1, 1 },
         };
-        for (int k = 0; k < 5; k++) {
+        for (int k = 0; k < 7; k++) {
             OverlayGiveWaySubtitle r;
             overlayGiveWaySubtitleReset(&r);
             overlayGiveWaySubtitleRecord(&r, &sub, ks[k].kind, ks[k].recFrac);
@@ -10423,6 +10687,46 @@ static void testDanmakuGiveWayUnits(void) {
         DanmakuGpuInstance it[2] = { gwOne(0.47f, 1, 1u), gwOne(0.05f, 2, 1u) };
         CHECK(overlayDanmakuGiveWayStep(&g, &kk, &bandIn, zw, zh, 0.0f, dt, it, 2) == 1);
         CHECK(it[0].colorAlpha[3] < 0.8f && it[1].colorAlpha[3] == 0.8f);
+
+        // A cropped cue followed by another (taller, shorter, or the same height to within
+        // rounding): the keep-out on the new one's first frame is the new one as it is drawn,
+        // cropped to its own text on the same bottom, so it is never left without one (before, a
+        // fraction not exactly the recorded one gave none, and the cue waited a frame for it)
+        const float fr[5][2] = { { 0.3f, 0.5f }, { 0.5f, 0.3f }, { 0.38f, 0.38003f },
+                                 { 0.2f, 0.9f }, { 0.9f, 0.2f } };
+        for (int k = 0; k < 5; k++) {
+            int offA = 0, extA = 0, offB = 0, extB = 0;
+            overlayComputeSubtitleFallbackInsideRect(fr[k][0], &offA, &extA);
+            overlayComputeSubtitleFallbackInsideRect(fr[k][1], &offB, &extB);
+            CHECK(extA > 0 && extB > 0);
+            float hA = 0.3f, hB = hA * (float)extB / (float)extA;
+            OverlaySurfaceGeom cueA = gwQuad(0.0f, -1.5f + 0.5f * hA, -3.0f, 2.0f, hA);
+            OverlaySurfaceGeom cueB = gwQuad(0.0f, -1.5f + 0.5f * hB, -3.0f, 2.0f, hB);
+            OverlayGiveWaySubtitle rc;
+            overlayGiveWaySubtitleReset(&rc);
+            overlayGiveWaySubtitleRecord(&rc, &cueA, OVERLAY_GIVEWAY_SUB_CROPPED, fr[k][0]);
+            overlayGiveWaySubtitleHold(&rc);
+            OverlayGiveWayKeepOut kc;
+            CHECK(overlayGiveWayKeepOutBuild(&rc, fr[k][1], eye0, OVERLAY_GIVEWAY_MARGIN_DEG, &kc)
+                  == 1);
+            CHECK(overlayGiveWayKeepOutCovers(&kc, &cueB, OVERLAY_GIVEWAY_SUB_CROPPED, fr[k][1])
+                  == 1);
+            // Not the old cue's height where the new one is shorter: a strip 2 deg over the top
+            // of the new text, under the old one's, is clear of it
+            if (hA - hB > 0.15f) {
+                float y = -1.5f + hB + 3.0f * tanf(2.0f * (float)M_PI / 180.0f);
+                OverlaySurfaceGeom strip = gwQuad(0.0f, y, -3.0f, 0.2f, 0.01f);
+                CHECK(y < -1.5f + hA);
+                CHECK(overlayGiveWayKeepOutCovers(&kc, &strip, OVERLAY_GIVEWAY_SUB_PANEL, 1.0f)
+                      == 0);
+                strip = gwQuad(0.0f, -1.5f + 0.5f * hB, -3.0f, 0.2f, 0.01f);
+                CHECK(overlayGiveWayKeepOutCovers(&kc, &strip, OVERLAY_GIVEWAY_SUB_PANEL, 1.0f)
+                      == 1);
+            }
+            // The next frame, recorded as drawn, carries no motion from the old cue's surface
+            overlayGiveWaySubtitleRecord(&rc, &cueB, OVERLAY_GIVEWAY_SUB_CROPPED, fr[k][1]);
+            CHECK(rc.prevValid == (fabsf(fr[k][0] - fr[k][1]) <= 1e-4f ? 1 : 0));
+        }
     }
 
     // 6. Each eye's parallax shift is given way to: a comment just clear of them with no parallax
@@ -10444,7 +10748,8 @@ static void testDanmakuGiveWayUnits(void) {
     }
 
     // 7. Where the subtitles go next: a glide is carried on a frame (the keep-out covers where
-    //    they are drawn next), a jump is not (they wait for the comments), nor a change of kind
+    //    they are drawn next, and where they were the frame before), a jump is not (they are
+    //    drawn where they land, over comments put down as they get there), nor a change of kind
     {
         OverlaySurfaceGeom a = sub, b = sub, c = sub;
         b.quadPose.position.y -= 0.1f;
@@ -10463,6 +10768,24 @@ static void testDanmakuGiveWayUnits(void) {
         CHECK(overlayGiveWayKeepOutBuild(&r, 1.0f, eye0, OVERLAY_GIVEWAY_MARGIN_DEG, &kk) == 1);
         CHECK(overlayGiveWayKeepOutCovers(&kk, &b, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 1);
         CHECK(overlayGiveWayKeepOutCovers(&kk, &c, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 1);
+        CHECK(overlayGiveWayKeepOutCovers(&kk, &a, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 1);
+        // Between cues where they were is held, not their motion: the next cue's first frame
+        // keeps out where the last one was drawn, not where its glide was going
+        overlayGiveWaySubtitleHold(&r);
+        CHECK(r.valid == 1 && r.prevValid == 0);
+        CHECK(overlayGiveWayKeepOutBuild(&r, 1.0f, eye0, OVERLAY_GIVEWAY_MARGIN_DEG, &kk) == 1);
+        CHECK(overlayGiveWayKeepOutCovers(&kk, &b, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 1);
+        CHECK(overlayGiveWayKeepOutCovers(&kk, &c, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 0);
+        {
+            // and a comment over that place is down on that first frame, at once, not faded
+            OverlayDanmakuGiveWay g;
+            overlayDanmakuGiveWayReset(&g);
+            DanmakuGpuInstance it = gwOne(0.47f, 6, 1u);
+            CHECK(overlayDanmakuGiveWayStep(&g, &kk, &bandQ, zw, zh, 0.0f, dt, &it, 1) == 1);
+            CHECK(it.colorAlpha[3] <= OVERLAY_GIVEWAY_ALPHA * 0.8f + 1e-6f);
+        }
+        overlayGiveWaySubtitleRecord(&r, &b, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f);
+        CHECK(r.prevValid == 1);
         // A jump of 0.5 m: where they are now, not further on
         OverlaySurfaceGeom j = sub, j2 = sub;
         j.quadPose.position.y -= 0.5f;
@@ -10476,8 +10799,11 @@ static void testDanmakuGiveWayUnits(void) {
         CHECK(overlayGiveWayKeepOutCovers(&kk, &j2, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 0);
         overlayGiveWaySubtitleRecord(&r, &j, OVERLAY_GIVEWAY_SUB_PANEL, 1.0f);
         CHECK(r.prevValid == 0);
-        // Nothing recorded, or nothing to build from
+        // Nothing recorded, or nothing to build from (held or not)
         overlayGiveWaySubtitleReset(&r);
+        overlayGiveWaySubtitleHold(&r);
+        overlayGiveWaySubtitleHold(NULL);
+        CHECK(r.valid == 0);
         CHECK(overlayGiveWayKeepOutBuild(&r, 1.0f, eye0, OVERLAY_GIVEWAY_MARGIN_DEG, &kk) == 0);
         CHECK(kk.valid == 0);
         CHECK(overlayGiveWayKeepOutCovers(&kk, &a, OVERLAY_GIVEWAY_SUB_SLOT, 1.0f) == 0);
@@ -11517,6 +11843,8 @@ int main(void) {
     testSubtitleUnderDraggedBandHysteresisAndEase();
     testDanmakuGiveWayUnits();
     testDanmakuGivesWayToSubtitlesForEveryHeadPose();
+    testDanmakuGiveWayWithShakingSubtitles();
+    testPictureVFovTableAndInsideBox();
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
     testSharedCurvedAndChordOverlaySurfaces();

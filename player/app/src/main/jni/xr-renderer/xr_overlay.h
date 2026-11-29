@@ -1369,17 +1369,22 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
 // A comment on its way to the subtitles starts fading where its motion as seen from the head
 // (taken from the last frame) would bring it to them within the fade, so it is down before it
 // gets there; one that is over them without having come (the cue starts under it, it appears
-// there, it jumps there) is put down at once, so no comment over a showing subtitle is ever
-// drawn above OVERLAY_GIVEWAY_ALPHA. Comments keep moving; only their alpha changes. Every band,
-// strip and mode, head-locked too: the danmaku and the subtitles are drawn in the same space.
+// there, it jumps there) is put down at once. The subtitles are never held back for it: the
+// keep-out is where they were last drawn (between cues too, so a new cue's first frame where the
+// last one was has the comments over it down), so only a cue drawn somewhere new (the first of
+// all, one after a jump) can have a comment over it above OVERLAY_GIVEWAY_ALPHA, for that one
+// frame. Comments keep moving; only their alpha changes. Every band, strip and mode, head-locked
+// too: the danmaku and the subtitles are drawn in the same space.
 #define OVERLAY_GIVEWAY_ALPHA 0.15f
 #define OVERLAY_GIVEWAY_FADE_S 0.15f
 #define OVERLAY_GIVEWAY_MARGIN_DEG 1.0f
 // What a comment's lead may reach: a step in what it is seen against (the band texture
 // re-stepping, a subtitle jump) is not taken for motion beyond this
 #define OVERLAY_GIVEWAY_MAX_LEAD_DEG 12.0f
-// Subtitles the comments were not faded for wait at most this many frames in a row
-#define OVERLAY_GIVEWAY_MAX_WAIT_FRAMES 3
+// The surface's own motion as seen from the head (it turning with the head) is carried on this
+// many frames, at most this far up or down; the scroll along it is looked ahead the whole fade
+#define OVERLAY_GIVEWAY_SURF_LEAD_FRAMES 2.0f
+#define OVERLAY_GIVEWAY_SURF_LEAD_LAT_DEG 1.0f
 // Sampled across and down the subtitles' drawn rectangle
 #define OVERLAY_GIVEWAY_SUB_COLS 9
 #define OVERLAY_GIVEWAY_SUB_ROWS 3
@@ -1403,6 +1408,9 @@ typedef struct {
     OverlaySurfaceGeom prev;    // the frame before, to carry their motion on by a frame
 } OverlayGiveWaySubtitle;
 void overlayGiveWaySubtitleReset(OverlayGiveWaySubtitle* s);
+// No cue showing: where they were last drawn is kept, for the next cue's first frame, but not
+// their motion
+void overlayGiveWaySubtitleHold(OverlayGiveWaySubtitle* s);
 void overlayGiveWaySubtitleRecord(OverlayGiveWaySubtitle* s, const OverlaySurfaceGeom* surf,
                                   int kind, float contentFrac);
 
@@ -1417,8 +1425,8 @@ typedef struct {
     float colLon0[OVERLAY_GIVEWAY_SUB_COLS - 1], colLon1[OVERLAY_GIVEWAY_SUB_COLS - 1];
     float colLat0[OVERLAY_GIVEWAY_SUB_COLS - 1], colLat1[OVERLAY_GIVEWAY_SUB_COLS - 1];
 } OverlayGiveWayKeepOut;
-// For the cue showing now (contentFracNow: its text's part of the panel): 0 when there is none
-// (nothing drawn yet, or a cropped surface drawn for other text)
+// For the cue showing now (contentFracNow: its text's part of the panel; a cropped surface drawn
+// for other text is taken on its bottom at this text's height): 0 when nothing has been drawn
 int overlayGiveWayKeepOutBuild(const OverlayGiveWaySubtitle* s, float contentFracNow, Vec3 eye,
                                float marginDeg, OverlayGiveWayKeepOut* out);
 // A point's longitude / latitude in the keep-out's frame (0 when it is at the eye)
@@ -1447,8 +1455,8 @@ int overlayDanmakuGiveWayStep(OverlayDanmakuGiveWay* g, const OverlayGiveWayKeep
                               const OverlaySurfaceGeom* dmSurf, float zoneWidthDeg,
                               float zoneHeightDeg, float midPhiDeg, float dt,
                               DanmakuGpuInstance* inst, int count);
-// Whether the subtitles about to be drawn on surf (kind / contentFrac as recorded) lie within the
-// keep-out the danmaku gave way to this frame: when they do not (they jumped), they wait a frame
+// Whether the subtitles drawn on surf (kind / contentFrac as recorded) lie within the keep-out
+// the danmaku gave way to this frame (they are drawn either way: a jump is not waited for)
 int overlayGiveWayKeepOutCovers(const OverlayGiveWayKeepOut* ko, const OverlaySurfaceGeom* surf,
                                 int kind, float contentFrac);
 
@@ -1617,6 +1625,16 @@ int overlaySubtitleSlotEaseStep(OverlaySubtitleSlotEase* ease, float screenVFovD
 // real in-picture subtitle path (band bits, stereoscopic pop-out, avoidance, R9 size floor).
 void overlayComputeSubtitleFallbackInsideRect(float contentHeightFrac,
                                               int* outOffsetY, int* outExtentH);
+
+// The in-picture subtitle box for overlayStepSubtitlePlacement, as the picture is drawn
+// (overlayPictureVFovDeg, curved too): its angular height (extentH texture rows on the picture's
+// width) and the user's position over the picture's bottom, kept where it is on the screen
+// through a distance push (scaled as the picture's drawn height against the same screen at
+// SCREEN_DIST_DEFAULT_M). vFovDeg is the picture's drawn vertical angle at screenDistM.
+void overlaySubtitleInsideBox(float curFovDeg, float vFovDeg, float aspect, float screenWidth,
+                              float screenRadius, int screenCurved, float screenDistM,
+                              int extentH, float userPosDeg, float* outBoxHDeg,
+                              float* outEffPosDeg);
 
 // Builds flat quad or coaxial curved cylinder surface for the below/above-screen subtitle panel
 // strictly in screenPose's plane orientation (follows tilt/curve/distance), zero extra pop-out,
