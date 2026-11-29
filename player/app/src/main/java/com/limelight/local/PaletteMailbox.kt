@@ -20,6 +20,34 @@ class PaletteDrainedInput {
     @JvmField var rowReset: Boolean = false
     @JvmField var tabStep: Int = 0
     @JvmField var pageStep: Int = 0
+    // Whether palette input came with this drain; false when it only carried the saved screen
+    @JvmField var inputFresh: Boolean = false
+    // The screen adjust's saved size and distance, when one was saved since the last drain
+    @JvmField var screenDimsSaved: Boolean = false
+    @JvmField var savedFovDeg: Float = 0f
+    @JvmField var savedDistM: Float = 0f
+}
+
+/**
+ * One drain handed to the palette in the order the render thread produced it: the screen's saved
+ * size and distance first, then the input. A palette press while a stick adjust glides lands the
+ * glide and saves it on the press's own frame, so the press edits the screen where it came to
+ * rest rather than the size and distance from before the adjust (which would roll it back).
+ * Returns null when the drain carried no input.
+ */
+fun applyDrainedPaletteInput(palette: PaletteController, d: PaletteDrainedInput): PaletteActionResult? {
+    if (d.screenDimsSaved) {
+        palette.syncExternalScreen(d.savedFovDeg, d.savedDistM)
+    }
+    if (!d.inputFresh) {
+        return null
+    }
+    val x = if (d.clickState == 1) d.clickX else d.hoverX
+    val y = if (d.clickState == 1) d.clickY else d.hoverY
+    return palette.processFrameInput(
+        d.open, d.pinned, d.handTrackingMode, d.dimFallback,
+        x, y, d.clickState, d.rowStep, d.rowReset, d.tabStep, d.pageStep,
+    )
 }
 
 /**
@@ -60,6 +88,18 @@ class PaletteInputMailbox {
     private val pendingPageSteps = AtomicInteger(0)
     private val continuousDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
+    // The screen adjust's last saved size and distance not yet drained, or NO_DIMS
+    private val pendingSavedDims = AtomicLong(NO_DIMS)
+
+    /**
+     * Called on the XR render thread when a screen adjust is saved, before that frame's palette
+     * input is offered: whatever drain sees the input sees these with it, and applies them first.
+     * Returns `true` iff the caller should post its drain Runnable to the worker.
+     */
+    fun offerSavedScreenDims(fovDeg: Float, distM: Float): Boolean {
+        pendingSavedDims.set(packCoords(fovDeg, distM))
+        return drainScheduled.compareAndSet(false, true)
+    }
 
     /**
      * Called on the XR render thread every frame. Never blocks, never allocates.
@@ -133,9 +173,28 @@ class PaletteInputMailbox {
         val tabStep = pendingTabSteps.getAndSet(0)
         val pageStep = pendingPageSteps.getAndSet(0)
         val cont = continuousDirty.getAndSet(false)
+        // Read after the input: a frame's saved dimensions are written before its input, so an
+        // input read above has its own frame's dimensions here (a later frame's at worst)
+        val dims = pendingSavedDims.getAndSet(NO_DIMS)
+        val hasDims = dims != NO_DIMS
+        val hasInput = cont || clickEdge || rowStep != 0 || rowReset || tabStep != 0 || pageStep != 0
 
-        if (!cont && !clickEdge && rowStep == 0 && !rowReset && tabStep == 0 && pageStep == 0) {
+        if (!hasInput && !hasDims) {
             return false
+        }
+        out.screenDimsSaved = hasDims
+        if (hasDims) {
+            out.savedFovDeg = unpackX(dims)
+            out.savedDistM = unpackY(dims)
+        }
+        out.inputFresh = hasInput
+        if (!hasInput) {
+            out.clickState = 0
+            out.rowStep = 0
+            out.rowReset = false
+            out.tabStep = 0
+            out.pageStep = 0
+            return true
         }
 
         out.open = curOpen
@@ -186,9 +245,13 @@ class PaletteInputMailbox {
         pendingPageSteps.set(0)
         continuousDirty.set(false)
         drainScheduled.set(false)
+        pendingSavedDims.set(NO_DIMS)
     }
 
     companion object {
+        // Both halves NaN: never a size or distance the native side saves
+        private val NO_DIMS: Long = packCoords(Float.NaN, Float.NaN)
+
         private fun packCoords(x: Float, y: Float): Long {
             val hi = java.lang.Float.floatToRawIntBits(x).toLong() shl 32
             val lo = java.lang.Float.floatToRawIntBits(y).toLong() and 0xFFFFFFFFL

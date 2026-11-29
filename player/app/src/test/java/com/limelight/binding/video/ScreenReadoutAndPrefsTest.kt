@@ -357,11 +357,26 @@ class ScreenReadoutAndPrefsTest {
         val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(40.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
         assertEquals(expectedMinD, out[1], 1e-3f)
 
-        // C2: 50 deg screen at 3.0 m travels out to 12.0 m without hitting the angular clamp
-        val hitFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 12.0f, out)
-        assertTrue(hitFar)
+        // C2: 50 deg screen at 3.0 m travels out to 12.0 m without hitting either clamp now...
+        val hit12 = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 12.0f, out)
+        assertFalse(hit12)
         assertEquals(12.0f, out[1], 1e-3f)
         assertTrue(out[0] > 12.5f && out[0] < 14.5f)
+        // ...and on out until its 2.80 m width is 12 deg, at 13.31 m (the 40 m cap is for
+        // screens wider than 8.41 m), exactly as native's C2 test
+        val hitFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 40.0f, out)
+        assertTrue(hitFar)
+        assertEquals(ScreenReadout.DIST_FOV_MIN_DEG, out[0], 1e-3f)
+        val expectedFarD = (3.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
+        assertEquals(expectedFarD, out[1], 1e-3f)
+        assertEquals(13.31f, out[1], 0.01f)
+        // The 巨幕 (80 deg at 30 m, 50.3 m wide) goes out to the 40 m cap, 64.3 deg wide there
+        val giantFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(
+            ScreenReadout.GIANT_FOV_DEG, ScreenReadout.GIANT_DIST_M, 60.0f, out,
+        )
+        assertTrue(giantFar)
+        assertEquals(ScreenReadout.DIST_MAX_M, out[1], 1e-4f)
+        assertEquals(64.3f, out[0], 0.1f)
         // Item 3: 1.2 m is no longer the floor, so pulling it there hits nothing (98.8 deg)...
         val atComfort = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 1.2f, out)
         assertFalse(atComfort)
@@ -391,27 +406,38 @@ class ScreenReadoutAndPrefsTest {
 
     @Test
     fun item3LocalScreenPullsInToHalfAMetreWithComfortDetent() {
-        // Local playback 0.5..12 m, 1.2 m (the old floor) kept as a detent and a tick label
+        // Local playback 0.5..40 m, 1.2 m (the old floor) kept as a detent and a tick label
         assertEquals(0.5f, ScreenReadout.DIST_MIN_M, 1e-6f)
         assertEquals(1.2f, ScreenReadout.DIST_COMFORT_M, 1e-6f)
-        assertEquals(12.0f, ScreenReadout.DIST_MAX_M, 1e-6f)
+        assertEquals(40.0f, ScreenReadout.DIST_MAX_M, 1e-6f)
         assertEquals(listOf(1.2f, 2.0f, 3.0f, 5.0f), ScreenReadout.DIST_DETENTS.toList())
         assertEquals(listOf("1.2", "2", "3", "5"), ScreenReadout.DIST_TICK_LABELS.toList())
         assertEquals(4, ScreenReadout.DIST_TICK_POSITIONS.size)
         assertEquals(
-            (kotlin.math.ln(2.4) / kotlin.math.ln(24.0)).toFloat(),
+            (kotlin.math.ln(2.4) / kotlin.math.ln(80.0)).toFloat(),
             ScreenReadout.DIST_TICK_POSITIONS[0],
             1e-5f,
         )
         assertEquals(0.0f, ScreenReadout.distNorm(0.5f), 1e-6f)
         assertEquals(0.0f, ScreenReadout.distNorm(0.3f), 1e-6f)
-        assertEquals(1.0f, ScreenReadout.distNorm(12.0f), 1e-6f)
-        assertEquals((kotlin.math.ln(2.4) / kotlin.math.ln(24.0)).toFloat(), ScreenReadout.distNorm(1.2f), 1e-5f)
+        assertEquals(1.0f, ScreenReadout.distNorm(40.0f), 1e-6f)
+        assertEquals((kotlin.math.ln(24.0) / kotlin.math.ln(80.0)).toFloat(), ScreenReadout.distNorm(12.0f), 1e-5f)
+        assertEquals((kotlin.math.ln(2.4) / kotlin.math.ln(80.0)).toFloat(), ScreenReadout.distNorm(1.2f), 1e-5f)
         assertEquals(0.5f, ScreenReadout.clampDist(0.3f), 1e-6f)
         assertEquals(0.8f, ScreenReadout.clampDist(0.8f), 1e-6f)
-        assertEquals(12.0f, ScreenReadout.clampDist(20.0f), 1e-6f)
+        assertEquals(20.0f, ScreenReadout.clampDist(20.0f), 1e-6f)
+        assertEquals(40.0f, ScreenReadout.clampDist(55.0f), 1e-6f)
         assertEquals(5, ScreenReadout.MIN_SCREEN_DIST_DM)
         assertEquals(3, ScreenReadout.MIN_SCREEN_SIZE_DM)
+        // The local pref bounds hold the far end: 40 m, and 110 deg there (114.25 m) under 120 m
+        assertEquals(400, ScreenReadout.MAX_SCREEN_DIST_DM)
+        assertEquals(1200, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        assertTrue(ScreenReadout.flatWidthMeters(ScreenReadout.DIST_FOV_MAX_DEG, ScreenReadout.DIST_MAX_M) * 10f
+            <= ScreenReadout.MAX_SCREEN_SIZE_DM)
+        // The 巨幕 preset as native's SCREEN_GIANT_* (xr_screen_ctrl.h)
+        assertEquals(80.0f, ScreenReadout.GIANT_FOV_DEG, 1e-6f)
+        assertEquals(30.0f, ScreenReadout.GIANT_DIST_M, 1e-6f)
+        assertEquals(6.5f, ScreenReadout.GIANT_ELEV_DEG, 1e-6f)
         assertTrue(com.limelight.local.PaletteController.isDistDetent(1.2f))
         assertTrue(com.limelight.local.PaletteController.isDistDetent(2.0f))
         assertFalse(com.limelight.local.PaletteController.isDistDetent(0.8f))

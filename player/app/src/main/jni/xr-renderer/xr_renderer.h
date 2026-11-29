@@ -1935,6 +1935,9 @@ typedef struct XrCtx {
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;
     Vec3 adjustDirVec;
+    // What the palette's 巨幕 preset replaced, put back when it is switched off while the
+    // screen still sits where the preset put it (screenGiantToggle)
+    ScreenGiantSnap giantSnap;
     Vec3 grabHeadPos;
     int poseNeedsCurveMigration;
     unsigned char* readoutFlipBuf;
@@ -2041,6 +2044,17 @@ typedef struct XrCtx {
         float screenFovDeg;
         float screenDistM;
         float screenCurve;
+        // The palette's 巨幕 preset: on places the screen far, wide, raised and facing the
+        // viewer at these dimensions; off puts back what it replaced, at these (the previous)
+        int hasScreenGiant;
+        int screenGiantOn;
+        float giantFovDeg;
+        float giantDistM;
+        float giantCurve;
+        // When each of the two screen commands was queued (localScreenCmdSeq), so a batch
+        // holding both runs them in that order and the later one's numbers stand
+        uint32_t screenDimsSeq;
+        uint32_t screenGiantSeq;
         int pendingHaptic;
         int hasSubtitleState;
         int subtitleVisible;
@@ -2058,6 +2072,8 @@ typedef struct XrCtx {
         float subtitleReserveFrac;
         int subtitleAuthoredTop;
     } localPending;
+    // Numbers the screen commands as they are queued (under localCmdLock, never reset)
+    uint32_t localScreenCmdSeq;
 
     // depth3d G2: passthrough dimmer layer ("调暗" environment, 1 quad layer)
     XrSwapchain dimmerSwapchain;

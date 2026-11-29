@@ -796,6 +796,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetStereoSourceFormat(long ctx, int format);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature);
+    private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
+                                                  float curvature);
     private native void nativeTriggerPaletteHaptic(long ctx, int kind);
     private native boolean nativeEnsureDepthModel(long ctx);
     // depth3d G4: GPU-accelerated instanced danmaku RGBA8 atlas, slot-generation & anchor-clock bridge
@@ -1175,6 +1177,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
+            }
+            if (prefConfig != null) {
+                setLocalPrefDimensions(prefConfig, fovDeg, distM);
+            }
+        }
+    }
+
+    /**
+     * The palette's 巨幕 preset: on places the screen far, wide, a little above the eye and
+     * facing the viewer at these dimensions; off puts back what it replaced, at these (the ones
+     * it had before). The pose it lands on comes back through IN_POSE_DIRTY as any move does.
+     */
+    public void setLocalScreenGiant(boolean on, float fovDeg, float distM, float curvature) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetLocalScreenGiant(nativeCtx, on, fovDeg, distM, curvature);
             }
             if (prefConfig != null) {
                 setLocalPrefDimensions(prefConfig, fovDeg, distM);
@@ -3186,6 +3204,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
+    // A screen adjust came to rest (or was landed) this frame and is kept: outside a 3d room,
+    // whose wall placement is not the user's
+    private boolean adjustSavedThisFrame() {
+        return inputState[IN_ADJUST_SAVED] != 0.0f && prefsContext != null
+                && !EnvironmentIds.isRoomCell(environmentChoice);
+    }
+
     // Moves the pointer before any press, so a click lands where the user is
     // pointing rather than where they pointed last frame
     private void dispatchInput() {
@@ -3265,6 +3290,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
                 if (inputState[IN_LOCAL_MENU] != 0.0f) {
                     inputListener.onVrLocalTogglePalette();
+                }
+                if (adjustSavedThisFrame()) {
+                    // Ahead of the palette input from the same frame: a palette press that
+                    // landed a stick adjust's glide applies to where the screen came to rest
+                    inputListener.onVrScreenDimensionsSaved(inputState[IN_ADJUST_FOV_TENTHS] / 10.0f,
+                            inputState[IN_ADJUST_DIST_CM] / 100.0f);
                 }
                 inputListener.onVrPaletteFrame(
                         inputState[IN_PALETTE_OPEN] != 0.0f,
@@ -3397,8 +3428,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (inputState[IN_POSE_DIRTY] != 0.0f && !EnvironmentIds.isRoomCell(environmentChoice)) {
             saveScreenPose();
         }
-        if (inputState[IN_ADJUST_SAVED] != 0.0f && prefsContext != null
-                && !EnvironmentIds.isRoomCell(environmentChoice)) {
+        if (adjustSavedThisFrame()) {
             float fovDeg = inputState[IN_ADJUST_FOV_TENTHS] / 10.0f;
             float distM = inputState[IN_ADJUST_DIST_CM] / 100.0f;
             if (localMedia) {
@@ -3419,9 +3449,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     prefConfig.vrScreenSize = streamDims[1];
                 }
             }
-            if (inputListener != null && localMedia) {
-                inputListener.onVrScreenDimensionsSaved(fovDeg, distM);
-            }
+            // The palette heard of it already, before this frame's palette input
         }
 
         int pick = (int)inputState[IN_PICKER_PICK];

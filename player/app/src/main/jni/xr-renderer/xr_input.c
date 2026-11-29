@@ -844,6 +844,72 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     return reseeded;
 }
 
+// The palette's 巨幕 preset, the headset's own giant screen: far (SCREEN_GIANT_DIST_M), wide
+// (SCREEN_GIANT_FOV_DEG), its centre SCREEN_GIANT_ELEV_DEG above the eye and facing the viewer,
+// round the way the screen is now. Off puts back the pose it replaced when nothing has moved the
+// screen since; otherwise the previous dimensions, level with the eye, the way it is now
+// (screenGiantToggle). A room hangs its own picture, so there it is the dimensions alone, as the
+// sliders are.
+static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, float curve) {
+    if (screenInputStopGlide(&ctx->screenCtrl)) {
+        ctx->adjustSnap.valid = 0;
+    }
+    float fov = screenClampDistFov(fovDeg);
+    float dist = screenClampDist(distM);
+    float qCurve = screenQuantizeCurve(curve);
+    ctx->panelCurve = qCurve;
+    if (!ctx->placementValid || roomEffective(ctx) > 0) {
+        // As screenApplyLocalDims does there: the curve is kept, the room's placement is not touched
+        ctx->giantSnap.valid = 0;
+        return;
+    }
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    int faceActive = screenFaceViewerActive(ctx->localMedia, 0, ctx->screenFaceViewer);
+    ctx->screenPose = screenGiantToggle(&ctx->giantSnap, on, ctx->screenPose, &ctx->screenFaceRef,
+                                        head, dist, faceActive);
+    screenPlacementForLocal(fov, dist, qCurve, ctx->cylinderSupported,
+                            &ctx->screenWidth, &ctx->screenRadius);
+    ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+    screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, dist);
+    ctx->poseDirty = 1;
+    LOGEV("depth3d: giant screen preset %s (fov %.1f deg, dist %.2f m)", on ? "on" : "off",
+          fov, dist);
+}
+
+// Size, distance and curve from the palette's sliders
+static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float curve) {
+    // A stick adjust's glide still running stops where it is first (the palette's numbers are
+    // the ones kept; a palette press during a glide has landed and saved it already, so these
+    // numbers were made from the landed screen)
+    if (screenInputStopGlide(&ctx->screenCtrl)) {
+        ctx->adjustSnap.valid = 0;
+    }
+    ctx->giantSnap.valid = 0;
+    ScreenPlacementState ps;
+    ps.placementValid = ctx->placementValid;
+    ps.sliderSeen = ctx->sliderSeen;
+    ps.lastDistance = ctx->lastDistance;
+    ps.lastQuadWidth = ctx->lastQuadWidth;
+    ps.screenPose = ctx->screenPose;
+    ps.screenWidth = ctx->screenWidth;
+    ps.screenRadius = ctx->screenRadius;
+    ps.poseNeedsCurveMigration = ctx->poseNeedsCurveMigration;
+    ps.poseDirty = ctx->poseDirty;
+    ps.grabMode = ctx->grabMode;
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    screenApplyLocalDims(&ps, head, fovDeg, distM, curve,
+                         ctx->cylinderSupported, roomEffective(ctx) > 0, &ctx->panelCurve);
+    ctx->screenPose = ps.screenPose;
+    ctx->screenWidth = ps.screenWidth;
+    ctx->screenRadius = ps.screenRadius;
+    if (ps.placementValid && roomEffective(ctx) <= 0) {
+        ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+        // Put at the palette's distance from the head, so that is where it was put
+        screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, screenClampDist(distM));
+    }
+    ctx->poseDirty = ps.poseDirty;
+}
+
 // Drains all cross-thread local playback / palette requests enqueued via JNI
 // onto the render thread so palette, stereo, and screen placement state are
 // mutated from a single thread without races.
@@ -860,7 +926,17 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->localPending.screenFovDeg = cmd.screenFovDeg;
         ctx->localPending.screenDistM = cmd.screenDistM;
         ctx->localPending.screenCurve = cmd.screenCurve;
+        ctx->localPending.screenDimsSeq = cmd.screenDimsSeq;
         cmd.hasScreenDims = 0;
+    }
+    if (cmd.hasScreenGiant && !allowPlacement) {
+        ctx->localPending.hasScreenGiant = 1;
+        ctx->localPending.screenGiantOn = cmd.screenGiantOn;
+        ctx->localPending.giantFovDeg = cmd.giantFovDeg;
+        ctx->localPending.giantDistM = cmd.giantDistM;
+        ctx->localPending.giantCurve = cmd.giantCurve;
+        ctx->localPending.screenGiantSeq = cmd.screenGiantSeq;
+        cmd.hasScreenGiant = 0;
     }
     pthread_mutex_unlock(&ctx->localCmdLock);
 
@@ -941,31 +1017,21 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     if (cmd.pendingHaptic > PALETTE_HAPTIC_NONE) {
         ctx->palettePendingHaptic = paletteMergeHaptic(ctx->palettePendingHaptic, cmd.pendingHaptic);
     }
-    if (cmd.hasScreenDims && allowPlacement) {
-        ScreenPlacementState ps;
-        ps.placementValid = ctx->placementValid;
-        ps.sliderSeen = ctx->sliderSeen;
-        ps.lastDistance = ctx->lastDistance;
-        ps.lastQuadWidth = ctx->lastQuadWidth;
-        ps.screenPose = ctx->screenPose;
-        ps.screenWidth = ctx->screenWidth;
-        ps.screenRadius = ctx->screenRadius;
-        ps.poseNeedsCurveMigration = ctx->poseNeedsCurveMigration;
-        ps.poseDirty = ctx->poseDirty;
-        ps.grabMode = ctx->grabMode;
-        Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        screenApplyLocalDims(&ps, head, cmd.screenFovDeg, cmd.screenDistM, cmd.screenCurve,
-                             ctx->cylinderSupported, roomEffective(ctx) > 0, &ctx->panelCurve);
-        ctx->screenPose = ps.screenPose;
-        ctx->screenWidth = ps.screenWidth;
-        ctx->screenRadius = ps.screenRadius;
-        if (ps.placementValid && roomEffective(ctx) <= 0) {
-            ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
-            // Put at the palette's distance from the head, so that is where it was put
-            screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose,
-                               screenClampDist(cmd.screenDistM));
+    if (allowPlacement && (cmd.hasScreenDims || cmd.hasScreenGiant)) {
+        // Both in one batch run in the order they were sent, so the later one's numbers stand
+        int giantFirst = cmd.hasScreenDims && cmd.hasScreenGiant
+                && screenLocalCmdGiantFirst(cmd.screenDimsSeq, cmd.screenGiantSeq);
+        if (cmd.hasScreenGiant && giantFirst) {
+            applyScreenGiant(ctx, cmd.screenGiantOn, cmd.giantFovDeg, cmd.giantDistM,
+                             cmd.giantCurve);
         }
-        ctx->poseDirty = ps.poseDirty;
+        if (cmd.hasScreenDims) {
+            applyLocalScreenDims(ctx, cmd.screenFovDeg, cmd.screenDistM, cmd.screenCurve);
+        }
+        if (cmd.hasScreenGiant && !giantFirst) {
+            applyScreenGiant(ctx, cmd.screenGiantOn, cmd.giantFovDeg, cmd.giantDistM,
+                             cmd.giantCurve);
+        }
     }
     if (cmd.hasSubtitleState && ctx->localMedia) {
         int prevMode = ctx->subtitlePosMode;
@@ -1005,6 +1071,11 @@ void recentreScreen(XrCtx* ctx) {
     Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     screenLevelSnap(&ctx->screenLevel, &ctx->screenPose, headNow);
     ctx->grabMode = GRAB_NONE;
+    // A stick adjust gliding to rest stops where it is (it places along the old forward), and
+    // is saved there on the next input frame (adjustSavedInPlace)
+    if (screenInputStopGlideSaveNext(&ctx->screenCtrl)) {
+        ctx->adjustSnap.valid = 0;
+    }
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
     ctx->subtitleBelowDanmakuAvoiding = 0;
     overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
@@ -1717,6 +1788,22 @@ static void releaseInput(XrCtx* ctx, float* out) {
         ctx->grabMode = 0;
         ctx->grabByGaze = 0;
         ctx->poseDirty = 1;
+    }
+    float fovDeg = 0.0f;
+    float distM = 0.0f;
+    if (screenInputLandGlide(&ctx->screenCtrl, &fovDeg, &distM)) {
+        // Let go already and gliding to rest: focus going lands it where it is, saved there
+        // as the rest would have saved it (B can no longer undo it)
+        ctx->adjustSnap.valid = 0;
+        ctx->screenAdjustActive = 0; // kept as it is, not undone below
+        ctx->poseDirty = 1;
+        out[IN_ADJUST_SAVED] = 1.0f;
+        out[IN_ADJUST_FOV_TENTHS] = roundf(fovDeg * 10.0f);
+        out[IN_ADJUST_DIST_CM] = roundf(distM * 100.0f);
+        out[IN_ADJUST_INCHES] = (float)screenDiagonalInches(fovDeg, distM);
+        out[IN_ADJUST_PRESET] = (float)screenSizePresetIndex(fovDeg);
+        LOGEV("depth3d: screen adjust glide landed by focus loss (fov %.1f deg, dist %.2f m)",
+              fovDeg, distM);
     }
     if (ctx->screenAdjustActive) {
         // M2: Focus loss restores pose, width, radius AND screenPlacedDistM identically to B-undo
@@ -3957,6 +4044,13 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
 
     PalettePostGlueOut out;
     paletteGluePostStep(&ctx->palette, &in, &out);
+    if (paletteGlueOutIsEdit(&out)) {
+        // A press (by ray, poke or pinch) or a row step on the palette while a stick adjust
+        // still glides: it lands and is saved first, this frame, and Java hears the saved size
+        // and distance before the press (onVrScreenDimensionsSaved ahead of the palette frame),
+        // so the edit is made to the screen where it came to rest, not the one before the adjust
+        screenInputRequestGlideCommit(&ctx->screenCtrl);
+    }
 
     ctx->paletteHit = out.hit;
     ctx->paletteNearRayActive = out.nearRayActive;
@@ -4346,7 +4440,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     Vec3 sp = { ctx->screenPose.position.x, ctx->screenPose.position.y,
                 ctx->screenPose.position.z };
     // Hold the head position snapshotted at adjust start so leaning does not fight distance D
-    Vec3 distRef = ctx->screenCtrl.adjustActive ? ctx->adjustRefHeadPos : head;
+    // (through the glide after the release too: it places from the same head)
+    Vec3 distRef = screenInputAdjustHoldsScreen(&ctx->screenCtrl) ? ctx->adjustRefHeadPos : head;
     float dist = screenDistanceFrom(ctx->screenPose, distRef);
     in.curDistM = dist;
     in.curFovDeg = screenFovFromPlacement(ctx->screenWidth, dist, ctx->screenRadius, f->curved);
@@ -4404,7 +4499,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         f->bar = barFrame(ctx);
         LOGEV("depth3d: screen adjust undone by B");
     }
-    else if (res.adjustActive || res.adjustSaved) {
+    else if (res.adjustActive || res.adjustGliding || res.adjustSaved) {
         ctx->screenPose.position.x = ctx->adjustRefHeadPos.x + ctx->adjustDirVec.x * res.distM;
         ctx->screenPose.position.y = ctx->adjustRefHeadPos.y + ctx->adjustDirVec.y * res.distM;
         ctx->screenPose.position.z = ctx->adjustRefHeadPos.z + ctx->adjustDirVec.z * res.distM;
@@ -4587,19 +4682,27 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     ctx->palettePageStepOut = res.palettePageStep;
 
     int prevAdjust = ctx->screenAdjustActive;
-    ctx->screenAdjustActive = res.adjustActive;
+    ctx->screenAdjustActive = res.adjustActive || res.adjustGliding;
     if (paletteToggled || prevAdjust != ctx->screenAdjustActive) {
         // Re-evaluate pose/dimming immediately on the same frame (zero 1-frame lag)
         paletteStepPoseAndFade(&ctx->palette, f->headPose, gripPose, gripValid, gripTracked,
                                handTracking, ctx->screenAdjustActive, 0.0f, f->now,
                                ctx->colorScaleSupported, &ctx->palettePose);
     }
-    f->out[IN_ADJUST_ACTIVE] = res.adjustActive ? 1.0f : 0.0f;
+    // The readout and the hidden transport bar last through the glide after the release: the
+    // screen is still moving, and IN_ADJUST_SAVED comes on the frame it comes to rest
+    f->out[IN_ADJUST_ACTIVE] = (res.adjustActive || res.adjustGliding) ? 1.0f : 0.0f;
     f->out[IN_ADJUST_AXIS] = (float)res.adjustAxis;
     f->out[IN_ADJUST_FOV_TENTHS] = roundf(res.fovDeg * 10.0f);
     f->out[IN_ADJUST_DIST_CM] = roundf(res.distM * 100.0f);
     f->out[IN_ADJUST_INCHES] = (float)res.diagonalInches;
     f->out[IN_ADJUST_PRESET] = (float)res.sizePresetIdx;
+    if (res.adjustSavedInPlace && !res.adjustActive && !res.adjustGliding && !res.adjustUndone) {
+        // A glide a recentre cut short: saved where it stopped, which is what this frame reads
+        // off the screen
+        ctx->poseDirty = 1;
+        f->out[IN_ADJUST_SAVED] = 1.0f;
+    }
 
     // G1/A7: Put stick badge on the exact same controller whose stick adjusts the screen
     if (res.stickBadgeArmed) {
@@ -5251,7 +5354,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // it (before, at its centre, whichever way that was), the ray runs into the room. The hit
     // behind the hand (it has gone through a near screen's plane) is the cursor alone: drawn
     // from the hand the ray ran back to it.
-    if (ctx->localMedia && ctx->screenAdjustActive && !ctx->screenCtrl.adjustByHand && f.headValid) {
+    if (ctx->localMedia && ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByHand && f.headValid) {
         int ah = (ctx->screenAdjustHand >= 0 && ctx->screenAdjustHand < HAND_COUNT
                   && f.aimValid[ctx->screenAdjustHand])
                 ? ctx->screenAdjustHand

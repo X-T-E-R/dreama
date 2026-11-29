@@ -29,7 +29,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 **Cinema**
 - Poster wall home, library, continue watching and federated search.
 - A hand-held palette on the left controller for 3D strength, screen, danmaku, subtitles, audio tracks and quality.
-- A draggable screen that always faces you, 0.5–12 m away and resizable, in a passthrough room or a virtual cinema.
+- A draggable screen that always faces you, 0.5–40 m away and resizable, with a one-tap giant screen 30 m out, in a passthrough room or a virtual cinema.
 - Stereoscopic danmaku (above, below, surround, across or inside the screen). Surround comments stay level where you look and fade where they cross subtitles.
 - Subtitles in VR: embedded SRT, ASS, PGS, VobSub and more, plus external SRT, ASS and VTT.
 

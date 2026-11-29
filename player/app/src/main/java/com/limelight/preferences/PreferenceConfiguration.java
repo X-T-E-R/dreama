@@ -69,7 +69,7 @@ public class PreferenceConfiguration {
     public static final String VR_HEAD_LOCKED_PREF_STRING = "checkbox_vr_head_locked";
     public static final String VR_DISTANCE_PREF_STRING = "seekbar_vr_distance";
     public static final String VR_SCREEN_SIZE_PREF_STRING = "seekbar_vr_screen_size";
-    // R1: Separate local-playback screen dimension keys (0.5..12 m, 12..110 deg, max 36 m) so
+    // R1: Separate local-playback screen dimension keys (0.5..40 m, 12..110 deg, max 120 m) so
     // wide local distance pushes never contaminate PC streaming's 2..8 m / 30..90 deg / 16 m keys.
     public static final String VR_LOCAL_DISTANCE_PREF_STRING = "vr_local_distance";
     public static final String VR_LOCAL_SCREEN_SIZE_PREF_STRING = "vr_local_screen_size";
@@ -824,7 +824,7 @@ public class PreferenceConfiguration {
 
     /**
      * R1: Persists local-playback screen distance and flat-equivalent width (decimetres, and
-     * centimetres beside them) to dedicated local keys (0.5..12.0 m, 12..110 deg, <= 36.0 m) without touching PC streaming prefs.
+     * centimetres beside them) to dedicated local keys (0.5..40.0 m, 12..110 deg, <= 120 m) without touching PC streaming prefs.
      */
     public static void saveLocalScreenDimensions(SharedPreferences prefs,
                                                  float fovDeg, float distM) {
