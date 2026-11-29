@@ -1,6 +1,7 @@
 package com.limelight.local;
 
 import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.media.MediaExtractor;
@@ -12,6 +13,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.view.WindowManager;
 import android.widget.Toast;
 
@@ -121,6 +123,8 @@ public class LocalPlayerXR extends Activity
     public static final String EXTRA_SOURCE_ID = "source_id";
     public static final String EXTRA_ITEM_ID = "item_id";
     public static final String EXTRA_PARENT_ID = "parent_id";
+    // What the library or plugin knows of the picture's shape: a StereoHint's name (VR180, SBS ...)
+    public static final String EXTRA_STEREO_HINT = "stereo_hint";
     // Plugin playback: opaque instance ID + optional known duration (never raw URL or headers)
     public static final String EXTRA_PLUGIN_INSTANCE_ID = "plugin_instance_id";
     public static final String EXTRA_DURATION_MS = "duration_ms";
@@ -179,6 +183,14 @@ public class LocalPlayerXR extends Activity
     private volatile boolean initialVideoHasExplicitStereoOn;
     private volatile StereoSourceFormat savedVideoSourceOverride;
     private volatile StereoSourceFormat activeSourceFormatUi = StereoSourceFormat.AUTO;
+    // What is known of the picture's shape, for 自动 to pick flat, 左右 / 上下 or round (ImmersiveFormat.kt)
+    private final SourceShapeTracker sourceShape = new SourceShapeTracker();
+    private volatile ImmersiveLayout savedVideoImmersiveLayout;
+    // The names the shape is read from: the file's (not a content:// id) and the title
+    private volatile String shapeFileName;
+    private volatile String shapeTitle;
+    // Said once a video, as 自动 puts it round the viewer
+    private volatile boolean immersiveNoticePending;
     private volatile boolean depthModelUnavailableUi;
     private volatile boolean danmakuGlUnavailableUi;
     private volatile boolean subtitleGlUnavailableUi;
@@ -556,15 +568,15 @@ public class LocalPlayerXR extends Activity
                             fallbackDurationMs = media.getDurationMs();
                         }
                         final boolean supportsDm = pluginSession != null && pluginSession.getSupportsDanmaku();
-                        final StereoSourceFormat hintFormat =
-                                media.getStereoHint() == StereoHint.SBS ? StereoSourceFormat.SBS
-                                        : (media.getStereoHint() == StereoHint.OU
-                                                ? StereoSourceFormat.OU
-                                                : StereoSourceFormat.AUTO);
+                        // The plugin's own say on the picture, over the one the wall launched with;
+                        // its 2D says nothing (the title or the container may still)
+                        final StereoHint mediaHint = media.getStereoHint();
+                        noteSourceShape(in -> mediaHint != null && mediaHint != StereoHint.MONO
+                                ? in.withHint(mediaHint) : in);
                         // Resolve synchronously BEFORE prepare() so onTracksChanged -> startSession
-                        // sees the plugin SBS/OU hint and skips unnecessary depth-model startup.
+                        // sees the plugin SBS/OU/180/360 hint and skips unnecessary depth-model startup.
                         activeSourceFormatUi = PaletteTrackManager.resolveInitialSourceFormat(
-                                savedVideoSourceOverride, hintFormat);
+                                savedVideoSourceOverride, sourceShape.current().getFormat());
                         danmakuSupportedUi = supportsDm;
                         DanmakuSessionManager dm = danmakuManager;
                         if (dm != null) {
@@ -582,7 +594,7 @@ public class LocalPlayerXR extends Activity
                         postToPaletteWorker(() -> {
                             if (palette != null) {
                                 palette.setDanmakuSupported(supportsDm);
-                                palette.seedDefaultSourceFormat(hintFormat);
+                                palette.seedSourceShape(sourceShape.current());
                                 activeSourceFormatUi = palette.getEffectiveSourceFormat();
                                 updateTransportBarAspect();
                                 syncDanmakuContextOnWorker();
@@ -708,6 +720,7 @@ public class LocalPlayerXR extends Activity
 
     // Off the main thread: start() waits on the OpenXR session's init
     private void startSession(Uri uri, boolean cast, boolean pluginMode, String logLabel) {
+        final int shapeVideo = sourceShape.getVideo();
         int[] size;
         float fps;
         boolean guessed = false;
@@ -729,6 +742,17 @@ public class LocalPlayerXR extends Activity
         } else {
             size = videoSize(uri);
             fps = frameRate(uri);
+        }
+
+        if (!guessed) {
+            // The frame's shape, and for a picked file its own name: a round picture is known
+            // before the session starts, so it starts round and without the depth model
+            final int fw = size[0], fh = size[1];
+            final String displayName = cast || pluginMode ? null : displayNameOf(uri);
+            noteSourceShape(shapeVideo, in -> {
+                SourceShapeInputs next = in.withFrame(fw, fh);
+                return displayName != null ? next.withName(shapeNameClue(displayName)) : next;
+            });
         }
 
         PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(getApplicationContext());
@@ -766,7 +790,14 @@ public class LocalPlayerXR extends Activity
         r.setLocalMedia(true);
         r.setDepthAlignedEligible(alignRenderersFactory != null);
         r.setInitialStereoLive(startStereoLive);
-        r.setInitialSourceFormat(activeSourceFormatUi.getNativeCode());
+        // A round picture is not on the screen: the screen's stereo pass starts as for 2D
+        r.setInitialSourceFormat(activeSourceFormatUi.getFlatNativeCode());
+        ImmersiveMode startMode = startImmersiveMode();
+        r.setImmersiveMode(startMode.getProjection(), startMode.getLayout().getNativeCode());
+        if (startMode.isImmersive()) {
+            LimeLog.info("depth3d: starts round the viewer, " + activeSourceFormatUi
+                    + " " + startMode.getLayout());
+        }
         r.setInputListener(this);
         r.setSessionListener(this);
         if (!r.start(this, size[0], size[1], prefs)) {
@@ -1415,7 +1446,8 @@ public class LocalPlayerXR extends Activity
                     if (xrReady != null && !afterSwap) {
                         xrReady.notifyPalettePlaybackStart();
                     }
-                    if (!afterSwap) {
+                    if (!afterSwap && !showImmersiveNotice(renderer)) {
+                        // The screen's gesture hint is for a screen, which a round picture has not
                         tryShowFirstTimeGestureHint(renderer);
                     }
                     p.setPlayWhenReady(wantPlay);
@@ -1518,6 +1550,10 @@ public class LocalPlayerXR extends Activity
             if (checkUndecodableTracks(tracks)) {
                 return;
             }
+            Format shapeFormat = videoFormat(tracks);
+            if (shapeFormat != null) {
+                noteContainerShape(shapeFormat);
+            }
             if (tracks.isEmpty() || probed.getCount() == 0) {
                 return;
             }
@@ -1614,6 +1650,130 @@ public class LocalPlayerXR extends Activity
             }
         }
         return any;
+    }
+
+    // ---- The picture's shape: flat, 左右 / 上下, or round the viewer (ImmersiveFormat.kt) ----
+
+    /**
+     * Takes in more of what is known about the picture. When that changes what 自动 picks the
+     * palette is seeded again, on its worker, from the latest of it.
+     */
+    private void noteSourceShape(kotlin.jvm.functions.Function1<SourceShapeInputs, SourceShapeInputs> change) {
+        noteSourceShape(sourceShape.getVideo(), change);
+    }
+
+    // As above, for what was looked up for one video (SourceShapeTracker.video): dropped when
+    // another has started since
+    private void noteSourceShape(int forVideo,
+                                 kotlin.jvm.functions.Function1<SourceShapeInputs, SourceShapeInputs> change) {
+        SourceShapeDefaults d = sourceShape.update(forVideo, change);
+        if (d == null) {
+            return;
+        }
+        if (renderer == null) {
+            // What the session about to start starts with; once it is up the palette, which
+            // also has the viewer's choices made since, says (on its worker)
+            activeSourceFormatUi = PaletteTrackManager.resolveInitialSourceFormat(
+                    savedVideoSourceOverride, d.getFormat());
+        }
+        postToPaletteWorker(this::reseedSourceShapeOnWorker);
+    }
+
+    // The container's own spatial metadata (MP4 sv3d / st3d, Matroska Projection / StereoMode)
+    private void noteContainerShape(Format f) {
+        final SourceShapeClue clue = SourceShape.fromContainer(f.projectionData, f.stereoMode);
+        boolean turned = f.rotationDegrees == 90 || f.rotationDegrees == 270;
+        final int w = turned ? f.height : f.width;
+        final int h = turned ? f.width : f.height;
+        noteSourceShape(in -> in.withContainer(clue).withFrame(w, h));
+    }
+
+    private void reseedSourceShapeOnWorker() {
+        if (palette == null) {
+            return;
+        }
+        StereoSourceFormat beforeFormat = palette.getEffectiveSourceFormat();
+        ImmersiveMode beforeMode = palette.immersiveMode();
+        palette.seedSourceShape(sourceShape.current());
+        activeSourceFormatUi = palette.getEffectiveSourceFormat();
+        ImmersiveMode mode = palette.immersiveMode();
+        boolean changed = beforeFormat != activeSourceFormatUi || !beforeMode.equals(mode);
+        if (changed) {
+            LimeLog.info("depth3d: the picture's shape is now " + activeSourceFormatUi
+                    + (mode.isImmersive() ? " " + mode.getLayout() : ""));
+            updateTransportBarAspect();
+            syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
+        }
+        XrRenderer xr = renderer;
+        if (xr != null) {
+            if (changed) {
+                applyPaletteStereoOnWorker(xr);
+            }
+            redrawPaletteOnWorker(xr);
+        }
+    }
+
+    // What the session starts with, before the palette's worker has said
+    private ImmersiveMode startImmersiveMode() {
+        StereoSourceFormat f = activeSourceFormatUi;
+        ImmersiveLayout saved = savedVideoImmersiveLayout;
+        return ImmersiveMode.of(f, saved != null ? saved : sourceShape.current().layoutFor(f));
+    }
+
+    private SourceShapeClue shapeNameClue(String displayName) {
+        return SourceShape.fromNames(displayName, shapeFileName, shapeTitle);
+    }
+
+    // A picked file's own name: a content:// address says only its id
+    private String displayNameOf(Uri uri) {
+        if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
+            return null;
+        }
+        try (android.database.Cursor c = getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                return i >= 0 ? c.getString(i) : null;
+            }
+        } catch (RuntimeException e) {
+            LimeLog.info("depth3d: no display name for the picked file: " + e.getClass().getSimpleName());
+        }
+        return null;
+    }
+
+    /**
+     * Once a video, as it is ready: says 自动 put it round the viewer, and how to bring its middle
+     * to the front. True while the picture is round, so the screen's own hint stays back.
+     */
+    private boolean showImmersiveNotice(XrRenderer r) {
+        StereoSourceFormat f = activeSourceFormatUi;
+        if (!f.isImmersive()) {
+            return false;
+        }
+        if (immersiveNoticePending && savedVideoSourceOverride == null && r != null) {
+            immersiveNoticePending = false;
+            r.showNotice(getString(f == StereoSourceFormat.VR360
+                            ? R.string.imm_notice_title_360 : R.string.imm_notice_title_180),
+                    getString(R.string.imm_notice_sub));
+        }
+        return true;
+    }
+
+    private ImmersiveStrings buildImmersiveStrings() {
+        return new ImmersiveStrings(
+                getString(R.string.imm_palette_source_180),
+                getString(R.string.imm_palette_source_360),
+                getString(R.string.imm_palette_row_layout),
+                getString(R.string.imm_palette_layout_mono),
+                getString(R.string.imm_palette_layout_sbs),
+                getString(R.string.imm_palette_layout_ou),
+                getString(R.string.imm_palette_strength_reason),
+                getString(R.string.imm_palette_layer_reason),
+                getString(R.string.imm_palette_screen_reason),
+                getString(R.string.imm_palette_environment_reason),
+                getString(R.string.imm_palette_danmaku_hidden),
+                getString(R.string.imm_toast_danmaku_hidden));
     }
 
     // A notice now, or once the session is up to show it
@@ -1717,6 +1877,18 @@ public class LocalPlayerXR extends Activity
         setIntent(intent);
         initPaletteForIntent(intent, false);
         latestTracks = Tracks.EMPTY;
+        final Uri pickedUri = intent.getData();
+        if (!incomingIsPlugin && next == 0 && pickedUri != null
+                && ContentResolver.SCHEME_CONTENT.equals(pickedUri.getScheme())) {
+            // A picked file's own name, as startSession reads it for the first: off the main thread
+            final int shapeVideo = sourceShape.getVideo();
+            postToPaletteWorker(() -> {
+                String displayName = displayNameOf(pickedUri);
+                if (displayName != null) {
+                    noteSourceShape(shapeVideo, in -> in.withName(shapeNameClue(displayName)));
+                }
+            });
+        }
         if (incomingIsPlugin) {
             loadPlugin(incomingPlugin);
         } else {
@@ -2988,8 +3160,20 @@ public class LocalPlayerXR extends Activity
         DepthStrength effStrength = video.getStrength() != null
                 ? video.getStrength() : global.getDefaultStrength();
         savedVideoSourceOverride = video.getSourceFormat();
+        savedVideoImmersiveLayout = video.getImmersiveLayout();
+        // What the launch says of the picture: the wall's hint (a library badge, a plugin item's
+        // stereo tag) and the names. The session's probe, the plugin and the tracks add to it.
+        Uri shapeUri = intent != null ? intent.getData() : null;
+        shapeFileName = shapeUri != null && !ContentResolver.SCHEME_CONTENT.equals(shapeUri.getScheme())
+                ? shapeUri.getLastPathSegment() : null;
+        shapeTitle = intent != null ? intent.getStringExtra(EXTRA_TITLE) : null;
+        immersiveNoticePending = true;
+        final SourceShapeDefaults shapeAtLaunch = sourceShape.reset(SourceShapeInputs.EMPTY
+                .withHint(SourceShape.hintFromName(intent != null ? intent.getStringExtra(EXTRA_STEREO_HINT) : null))
+                .withName(SourceShape.fromNames(shapeFileName, shapeTitle)));
+        final ImmersiveStrings immersiveStrings = buildImmersiveStrings();
         StereoSourceFormat effSource = PaletteTrackManager.resolveInitialSourceFormat(
-                savedVideoSourceOverride, StereoSourceFormat.AUTO);
+                savedVideoSourceOverride, shapeAtLaunch.getFormat());
         initialStereoLiveForSession = effStrength != DepthStrength.OFF;
         initialVideoHasExplicitStereoOn = video.getStrength() != null
                 && video.getStrength() != DepthStrength.OFF;
@@ -3018,6 +3202,9 @@ public class LocalPlayerXR extends Activity
             palette = new PaletteController(
                     global, video, strings, cylOk, danmakuSupported, false,
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
+            palette.setImmersiveStrings(immersiveStrings);
+            palette.seedSourceShape(sourceShape.current());
+            activeSourceFormatUi = palette.getEffectiveSourceFormat();
             liveScreenGeometry.applyToPalette(palette);
             paletteHasLastNativeLayout = false;
             paletteCachedNativeLayout = null;
@@ -3435,9 +3622,12 @@ public class LocalPlayerXR extends Activity
             return;
         }
         StereoRenderParams params = palette.computeStereoParams(activeDepthModel);
-        r.setStereoSourceFormat(params.getSourceFormat().getNativeCode());
+        // A round 片源 leaves the screen's stereo pass as for 2D, with the depth off
+        r.setStereoSourceFormat(params.getSourceFormat().getFlatNativeCode());
         r.setStereoStrength(params.getOn(), params.getSeparation(),
                 params.getConvergence(), params.getDepthLocal());
+        ImmersiveMode mode = palette.immersiveMode();
+        r.setImmersiveMode(mode.getProjection(), mode.getLayout().getNativeCode());
     }
 
     private void redrawPaletteOnWorker(XrRenderer r) {

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Immersive (VR180 / VR360 equirect) playback: the palette's 3D tab, its notices, the
+     library's per-video 3D sheet and the oversize-video error. See ImmersiveFormat.kt. -->
+<resources>
+    <!-- Palette, 3D tab: the 片源 row's two round choices, and the row that takes the float's place -->
+    <string name="imm_palette_source_180">180°</string>
+    <string name="imm_palette_source_360">360°</string>
+    <string name="imm_palette_row_layout">立体</string>
+    <string name="imm_palette_layout_mono">单眼</string>
+    <string name="imm_palette_layout_sbs">左右</string>
+    <string name="imm_palette_layout_ou">上下</string>
+
+    <!-- Palette: why a row cannot be used while the picture is round the viewer -->
+    <string name="imm_palette_strength_reason">全景片按原片播放，不做 3D 转换</string>
+    <string name="imm_palette_layer_reason">全景片按原片播放，不做 3D 转换</string>
+    <string name="imm_palette_screen_reason">全景片铺满四周，没有屏幕可调</string>
+    <string name="imm_palette_environment_reason">全景片铺满四周，环境先收起</string>
+    <string name="imm_palette_danmaku_hidden">全景片不显示弹幕 · 这里的设置对所有片子生效</string>
+    <string name="imm_toast_danmaku_hidden">全景片不显示弹幕</string>
+
+    <!-- Notice as 自动 puts a video round the viewer; the sub line says how to bring it to the front -->
+    <string name="imm_notice_title_180">按 180° 全景播放</string>
+    <string name="imm_notice_title_360">按 360° 全景播放</string>
+    <string name="imm_notice_sub">长按 PICO 键回到正前方 · 不对就在 3D › 片源 里改</string>
+
+    <!-- Library detail, per-video 3D sheet -->
+    <string name="imm_lib_detail_180_option">原片是 180° 全景</string>
+    <string name="imm_lib_detail_360_option">原片是 360° 全景</string>
+    <string name="imm_lib_detail_180">180° 全景</string>
+    <string name="imm_lib_detail_360">360° 全景</string>
+
+    <!-- A video bigger than the headset's decoder (8K and up) -->
+    <string name="player_error_video_too_large">这个视频的画面是 %1$d×%2$d，超出了这台头显的解码能力。换一个分辨率低一些的版本试试</string>
+</resources>

@@ -34,6 +34,7 @@ import com.limelight.local.media.ReachabilityProbe
 import com.limelight.local.media.SmbSource
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceUnavailableException
+import com.limelight.local.media.StereoHint
 import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
@@ -64,6 +65,7 @@ interface WallActions {
         startMs: Long,
         durationMs: Long?,
         parentId: String? = null,
+        stereoHint: StereoHint = StereoHint.MONO,
     )
     fun requestStorage()
     fun toast(text: String)
@@ -533,6 +535,7 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     startMs = startMs,
                     durationMs = item.durationMs,
                     parentId = item.parentId,
+                    stereoHint = item.stereoHint,
                 )
             } else {
                 // Started as a library file is: the same resolve, the same failures
@@ -545,7 +548,10 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                             startMs = startMs,
                             shouldProbeWebDav = false,
                         )
-                        actions.launchPlayer(info, source.source.id, item.id, item.parentId)
+                        // The item's 3D tag (the detail page's 180° / 360° badge) when the
+                        // source's playback says none of its own
+                        val tagged = if (info.stereoHint == StereoHint.MONO) info.copy(stereoHint = item.stereoHint) else info
+                        actions.launchPlayer(tagged, source.source.id, item.id, item.parentId)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: Exception) {

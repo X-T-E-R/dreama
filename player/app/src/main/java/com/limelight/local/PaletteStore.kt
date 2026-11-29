@@ -523,6 +523,7 @@ object PaletteStore {
         val audioKey = "${prefix}audio"
         val noticeKey = "${prefix}strength_notice"
         val subOffsetKey = "${prefix}sub_offset_ms"
+        val immersiveLayoutKey = "${prefix}immersive_layout"
 
         val strength = if (videoStore.contains(strengthKey)) {
             val ord = videoStore.getInt(strengthKey, -1)
@@ -537,6 +538,9 @@ object PaletteStore {
         val subOffsetMs = if (videoStore.contains(subOffsetKey)) {
             SubtitleSettings.clampOffsetMs(videoStore.getInt(subOffsetKey, 0).toLong())
         } else 0L
+        val immersiveLayout = if (videoStore.contains(immersiveLayoutKey)) {
+            ImmersiveLayout.fromCode(videoStore.getInt(immersiveLayoutKey, -1))
+        } else null
         return VideoPaletteOverrides(
             strength = strength,
             sourceFormat = sourceFormat,
@@ -544,6 +548,7 @@ object PaletteStore {
             audioId = audioId,
             strengthNoticeShown = noticeShown,
             subtitleOffsetMs = subOffsetMs,
+            immersiveLayout = immersiveLayout,
         )
     }
 
@@ -556,6 +561,7 @@ object PaletteStore {
         val audioKey = "${prefix}audio"
         val noticeKey = "${prefix}strength_notice"
         val subOffsetKey = "${prefix}sub_offset_ms"
+        val immersiveLayoutKey = "${prefix}immersive_layout"
 
         videoStore.batch { b ->
             if (overrides.strength != null) b.putInt(strengthKey, overrides.strength.ordinal)
@@ -576,6 +582,9 @@ object PaletteStore {
             val clampedOffset = SubtitleSettings.clampOffsetMs(overrides.subtitleOffsetMs)
             if (clampedOffset != 0L) b.putInt(subOffsetKey, clampedOffset.toInt())
             else b.remove(subOffsetKey)
+
+            if (overrides.immersiveLayout != null) b.putInt(immersiveLayoutKey, overrides.immersiveLayout.nativeCode)
+            else b.remove(immersiveLayoutKey)
         }
     }
 }

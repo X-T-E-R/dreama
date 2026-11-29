@@ -57,6 +57,7 @@
 #include "xr_palette.h"
 #include "xr_overlay.h"
 #include "xr_danmaku.h"
+#include "xr_immersive.h"
 
 #define TAG "moonlight-xr"
 
@@ -1385,6 +1386,10 @@ typedef struct XrCtx {
     int passthroughBlendSaid;
 
     int cylinderSupported;
+    // XR_KHR_composition_layer_equirect2, the compositor's own sphere for an
+    // immersive picture, and the immersive state itself (xr_immersive.h)
+    int equirect2Supported;
+    XrImmersive imm;
     // The cursor dot's width as last said in the log
     float dotSizeSaid;
     // The screen's cylinder is held under a full turn, as last said in the log

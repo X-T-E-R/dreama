@@ -739,7 +739,9 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
                                    uint64_t slotConvSnapSeq, uint64_t slotMapSeq,
                                    int nativeStereoSrc, float separation) {
     int depthGaveUp = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
-    int warping = ctx->swapchainStereo && (nativeStereoSrc
+    // Round the viewer the picture goes up as it is, mono, for the
+    // compositor's sphere to read its eyes out of
+    int warping = !immersiveActive(ctx) && ctx->swapchainStereo && (nativeStereoSrc
             ? 1
             : (ctx->stereoMode != DEPTH_MODE_OFF && ctx->stereoLive
                && !ctx->stereoWaiting && haveDepth));
@@ -760,7 +762,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // Before the query opens, since creating the room's swapchain and buffers
     // inside the window wedges every sample after it. Only the CPU and buffer
     // work: the room's own draw is at the end of this function.
-    int roomOn = roomEffective(ctx) > 0;
+    int roomOn = roomEffective(ctx) > 0 && !immersiveActive(ctx);
     if (roomOn) {
         prepareRoom(ctx);
     }
@@ -928,7 +930,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     int depthCubicTimerBucket = depthWarpActive ? depthCubicMode : -1;
     glUniform1f(uDepthCubic, (float)depthCubicMode);
     glUniform1f(uWarpCubic, warpCubicOn ? 1.0f : 0.0f);
-    glUniform1f(uSourceFormat, (float)ctx->stereoSourceFormat);
+    glUniform1f(uSourceFormat, immersiveActive(ctx) ? 0.0f : (float)ctx->stereoSourceFormat);
     glUniform4f(uCrop, slotCrop.x0, slotCrop.y0, slotCrop.w, slotCrop.h);
     glUniform1f(uDepthCropped,
                 (!upsampling && !nativeStereoSrc && ctx->localMedia

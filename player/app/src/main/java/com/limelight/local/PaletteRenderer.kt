@@ -200,17 +200,28 @@ class PaletteRenderer {
                 c.effectiveStrength.ordinal, enabled = true,
             )
         }
+        val imm = c.immersiveStrings
         drawChipsRow(
             c, 1, s.row3dSource,
-            arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu),
+            arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu, imm.source180, imm.source360),
             c.effectiveSourceFormat.ordinal, enabled = true,
         )
-        drawFloatRow(c, 2, s.row3dFloat)
-        drawChipsRow(
-            c, 3, s.row3dLayer,
-            arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
-            c.global.depthLayer.ordinal, enabled = true,
-        )
+        if (c.immersiveActive) {
+            // A round picture: how its eyes are packed, in place of the danmaku's float
+            drawChipsRow(
+                c, 2, imm.rowLayout,
+                arrayOf(imm.layoutMono, imm.layoutSbs, imm.layoutOu),
+                c.effectiveImmersiveLayout.ordinal, enabled = true,
+            )
+            drawDisabledRow(c, 3, s.row3dLayer, imm.layerReason)
+        } else {
+            drawFloatRow(c, 2, s.row3dFloat)
+            drawChipsRow(
+                c, 3, s.row3dLayer,
+                arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
+                c.global.depthLayer.ordinal, enabled = true,
+            )
+        }
     }
 
     private fun drawTabScreen(c: PaletteController) {
@@ -254,11 +265,16 @@ class PaletteRenderer {
                 enabled = true,
             )
         }
-        drawScreenEnvRowWithHint(
-            c,
-            arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
-            c.global.environment.ordinal,
-        )
+        val envErr = c.environmentDisabledMessage
+        if (envErr != null) {
+            drawDisabledRow(c, 3, s.rowScreenEnv, envErr)
+        } else {
+            drawScreenEnvRowWithHint(
+                c,
+                arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
+                c.global.environment.ordinal,
+            )
+        }
     }
 
     /**
@@ -353,6 +369,9 @@ class PaletteRenderer {
         val on = c.danmakuControlsEnabled
         val pos = c.global.danmakuPosition
         val footerText = when {
+            // Danmaku stays off a round picture (no screen to keep it beside); the settings
+            // here are everyone's and still change
+            c.immersiveActive -> c.immersiveStrings.danmakuHidden
             c.showDanmakuAboveFallbackBanner -> s.dmAboveFallbackBanner
             c.showDanmakuBelowFallbackBanner -> s.dmBelowFallbackBanner
             c.showDanmakuEmptyNotice -> s.danmakuEmptyNotice

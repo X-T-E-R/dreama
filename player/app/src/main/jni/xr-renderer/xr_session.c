@@ -313,6 +313,7 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
         if (!strcmp(exts[i].extensionName, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME)) haveGles = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME)) haveAndroidCreate = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) ctx->cylinderSupported = 1;
+        if (!strcmp(exts[i].extensionName, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)) ctx->equirect2Supported = 1;
         if (!strcmp(exts[i].extensionName, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME)) ctx->picoInteraction = 1;
         if (!strcmp(exts[i].extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME)) ctx->handInteraction = 1;
         if (!strcmp(exts[i].extensionName, XR_MSFT_HAND_INTERACTION_EXTENSION_NAME)) ctx->msftHandInteraction = 1;
@@ -361,6 +362,11 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
     enableExt(enabledExts, &enabledCount, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
     if (ctx->cylinderSupported) {
         enableExt(enabledExts, &enabledCount, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    }
+    // The sphere a VR180 or VR360 goes up on, where the runtime has one
+    LOGEV("equirect2 layer %s", ctx->equirect2Supported ? "offered, enabling" : "not offered");
+    if (ctx->equirect2Supported) {
+        enableExt(enabledExts, &enabledCount, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
     }
     if (ctx->picoInteraction) {
         enableExt(enabledExts, &enabledCount, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
@@ -788,6 +794,9 @@ static void pollEvents(XrCtx* ctx) {
                     XrTime hold = ctx->predictedDisplayTime + HEAD_AIM_RECENTRE_HOLD_NS;
                     ctx->headAimRecentring = 1;
                     ctx->headAimRecentreAt = change->changeTime > hold ? change->changeTime : hold;
+                    // And a picture round the viewer is centred again where
+                    // the head faces once it has landed
+                    immersiveRecentre(ctx, change->changeTime, hold);
                 }
                 break;
             }
@@ -904,6 +913,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     free(ctx->roomModelIndices);
     freeComingRoom(ctx);
 
+    immersiveDestroy(ctx);
     destroyArtSwapchain(ctx, &ctx->swapchain, &ctx->swapchainImages);
     destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
@@ -1398,8 +1408,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
         LOGW("pointer swapchain unavailable, the ray will not be drawn");
     }
 
-    LOGEV("OpenXR init complete (cylinder=%d srgbWriteControl=%d maxLayers=%d)",
-         ctx->cylinderSupported, ctx->srgbWriteControl, ctx->maxLayerCount);
+    LOGEV("OpenXR init complete (cylinder=%d equirect2=%d srgbWriteControl=%d maxLayers=%d)",
+         ctx->cylinderSupported, ctx->equirect2Supported, ctx->srgbWriteControl,
+         ctx->maxLayerCount);
     return (jlong)(intptr_t)ctx;
 }
 

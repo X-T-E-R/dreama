@@ -794,6 +794,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetStereoStrength(long ctx, boolean on, float separation,
                                                 float convergence, float depthLocal);
     private native void nativeSetStereoSourceFormat(long ctx, int format);
+    private native void nativeSetImmersiveMode(long ctx, int projection, int layout);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature);
     private native void nativeTriggerPaletteHaptic(long ctx, int kind);
@@ -857,6 +858,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private volatile boolean cylinderSupportedCached = true;
     private volatile boolean initialStereoLive = true;
     private volatile int initialSourceFormat = STEREO_SRC_AUTO;
+    // The last immersive request, guarded by nativeLock (setImmersiveMode)
+    private int immersiveProjection = IMMERSIVE_PROJ_FLAT;
+    private int immersiveLayout = IMMERSIVE_LAYOUT_MONO;
+    // The session has the request above
+    private boolean immersiveSent;
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
@@ -1158,6 +1164,25 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetStereoSourceFormat(nativeCtx, format);
+            }
+        }
+    }
+
+    /**
+     * Puts the picture round the viewer (IMMERSIVE_PROJ_180 / _360, with an IMMERSIVE_LAYOUT_*
+     * packing of the eyes) or back on the screen (IMMERSIVE_PROJ_FLAT). Kept, so a session
+     * that starts later starts with it.
+     */
+    public void setImmersiveMode(int projection, int layout) {
+        synchronized (nativeLock) {
+            if (immersiveSent && projection == immersiveProjection && layout == immersiveLayout) {
+                return;
+            }
+            immersiveProjection = projection;
+            immersiveLayout = layout;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveMode(nativeCtx, projection, layout);
+                immersiveSent = true;
             }
         }
     }
@@ -1465,6 +1490,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
 
                 nativeSetLocalMedia(nativeCtx, localMedia);
+                synchronized (nativeLock) {
+                    // A request made before the session was up
+                    nativeSetImmersiveMode(nativeCtx, immersiveProjection, immersiveLayout);
+                    immersiveSent = true;
+                }
                 prefsContext = appContext;
                 if (!localMedia) {
                     int[] streamCells = com.limelight.local.stream.StreamSettingsMapper

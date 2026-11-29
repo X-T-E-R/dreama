@@ -77,7 +77,9 @@ object DanmakuContextSync {
         palette.screenPitchDeg = screenPitchDeg
         palette.belowSubtitleReserveDeg = effReserve
         palette.nativeDanmakuLayout = nativeLayout
-        val stereoOn = palette.effectiveStrength != DepthStrength.OFF || fmt != StereoSourceFormat.AUTO
+        // A round 片源 is no stereo on the screen (and its danmaku are not shown)
+        val stereoOn = palette.effectiveStrength != DepthStrength.OFF ||
+            (fmt != StereoSourceFormat.AUTO && !fmt.isImmersive)
         val inRoom = g.environment == PaletteEnvironment.THEATER
         val curve = g.screenCurvaturePct / 100.0f
         val screenCurved = palette.cylinderSupported && !inRoom && curve > DanmakuDepthMath.SCREEN_CURVE_EPS

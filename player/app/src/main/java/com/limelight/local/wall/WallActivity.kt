@@ -20,6 +20,7 @@ import com.limelight.local.dlna.CastReceiver
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.StereoHint
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.stream.StreamSessionBridge
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -197,6 +198,9 @@ class WallActivity : ComponentActivity(), WallActions {
             .putExtra(LocalPlayerXR.EXTRA_SOURCE_ID, sourceId)
             .putExtra(LocalPlayerXR.EXTRA_ITEM_ID, itemId)
         parentId?.takeIf { it.isNotBlank() }?.let { play.putExtra(LocalPlayerXR.EXTRA_PARENT_ID, it) }
+        if (info.stereoHint != StereoHint.MONO) {
+            play.putExtra(LocalPlayerXR.EXTRA_STEREO_HINT, info.stereoHint.name)
+        }
         // The player takes one header, which is all WebDAV needs
         info.headers["Authorization"]?.let { play.putExtra(LocalPlayerXR.EXTRA_AUTH, it) }
         startActivity(play)
@@ -210,6 +214,7 @@ class WallActivity : ComponentActivity(), WallActions {
         startMs: Long,
         durationMs: Long?,
         parentId: String?,
+        stereoHint: StereoHint,
     ) {
         startActivity(
             PluginPlayerLaunch.createIntent(
@@ -221,6 +226,7 @@ class WallActivity : ComponentActivity(), WallActions {
                 startMs = startMs,
                 durationMs = durationMs,
                 parentId = parentId,
+                stereoHint = stereoHint,
             ),
         )
     }

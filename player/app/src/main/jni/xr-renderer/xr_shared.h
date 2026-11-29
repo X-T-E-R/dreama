@@ -131,6 +131,27 @@
 #define STEREO_SRC_AUTO 0
 #define STEREO_SRC_SBS 1
 #define STEREO_SRC_OU 2
+// The row's two immersive picks, which Java keeps in the same per video slot.
+// They never reach the renderer's flat source format: an immersive video goes
+// over as a projection and a layout (below), and the flat format as the
+// layout's own, so the frame is drawn into the chain exactly as a flat SBS/OU
+// one is.
+#define STEREO_SRC_VR180 3
+#define STEREO_SRC_VR360 4
+
+// Immersive video: the sphere the picture covers. Flat is the screen as ever.
+#define IMMERSIVE_PROJ_FLAT 0
+#define IMMERSIVE_PROJ_180 1
+#define IMMERSIVE_PROJ_360 2
+// How the two eyes are packed in an immersive frame
+#define IMMERSIVE_LAYOUT_MONO 0
+#define IMMERSIVE_LAYOUT_SBS 1
+#define IMMERSIVE_LAYOUT_OU 2
+// Which way the sphere goes up: the compositor's equirect layer, or a pass of
+// our own into a projection layer (debug.dreama.immersive.path picks: 0 auto)
+#define IMMERSIVE_PATH_AUTO 0
+#define IMMERSIVE_PATH_LAYER 1
+#define IMMERSIVE_PATH_MESH 2
 
 // The sheet the launch splash shows: the logo over the app's name, drawn once
 // per number of the logo's wedges open, none to all six, one under the other,
