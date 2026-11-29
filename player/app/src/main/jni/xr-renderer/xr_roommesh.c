@@ -85,3 +85,20 @@ int roomMeshPaintedParts(const RoomMeshInfo* info) {
     }
     return painted;
 }
+
+int roomMeshShownStyle(int wanted, int wantedReady, int built, int builtReady, int coming,
+                       int64_t sinceNs, int64_t nowNs, int64_t graceNs) {
+    if (wanted <= 0) {
+        return 0;
+    }
+    if (wantedReady) {
+        return wanted;
+    }
+    if (built <= 0 || built == wanted || !builtReady) {
+        return 0;
+    }
+    if (coming == wanted || nowNs - sinceNs < graceNs) {
+        return built;
+    }
+    return 0;
+}
