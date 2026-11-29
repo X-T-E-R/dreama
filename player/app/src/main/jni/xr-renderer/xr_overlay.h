@@ -62,6 +62,11 @@
 #define OVERLAY_SURROUND_MIN_CENTER_DEG   (-50.0f)
 #define OVERLAY_SURROUND_SCREEN_CLEARANCE_DEG 4.0f
 #define OVERLAY_SURROUND_STACK_CLEARANCE_DEG  2.0f
+// Auto placement clears the screen/stack for the band levelled at any head yaw within this many
+// degrees of each profile point, so the clearance fade starts only past ~10 deg of head turn instead
+// of at the first degree (the band top touches the clearance exactly at the gaze). The margin gives
+// way (down to 0) before the requested rows do, so row counts at the -50 deg floor are unchanged.
+#define OVERLAY_SURROUND_AUTO_GAZE_MARGIN_DEG 10.0f
 #define OVERLAY_SURROUND_REANCHOR_DIST_M  0.5f
 #define OVERLAY_SURROUND_FLAT_SEG_MAX_DEG 1.875f
 #define OVERLAY_SURROUND_MAX_SEGMENTS     96
@@ -555,6 +560,76 @@ int overlayComputeSurroundSurface(Vec3 anchorPos, XrPosef screenPose, float scre
 int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
                                      OverlaySurroundSegment* outSegs, int maxSegs);
 
+// Surround band levelled where the viewer looks. The band is the great circle through the
+// anchor with frame B = yaw(psi) * pitch(e) (no roll), psi = the viewer's head yaw, so its
+// tangent is horizontal at azimuth psi. Content stays anchored in world azimuth: content x in
+// [0,1] covers contentYaw +/- contentWidthDeg/2 (x = 0 at the left edge), and a point at world
+// azimuth a sits at band angle Theta(a - psi), elevation atan(tan e * cos(a - psi)) on the midline.
+// The texture covers exactly the content window: band angles [bandCenter -/+ bandWidth/2].
+// Band angles and azimuth offsets are left-positive (same as yaw = atan2(-dx, -dz)).
+typedef struct {
+    int valid;
+    float headYawRad;       // psi
+    float contentYawRad;    // content window centre: screen azimuth (+ manual offset)
+    float screenYawRad;     // screen azimuth from the anchor (clearance profiles reference)
+    float centerElevDeg;    // e
+    float halfSpanDeg;      // padded angular half-height of the texture (tan-mapped rows)
+    float contentWidthDeg;  // world-azimuth span of the content window (layout widthDeg, 150)
+    float bandCenterDeg;    // band angle of the texture centre, measured from psi
+    float bandWidthDeg;     // band angle covered by the texture (cylinder central angle)
+} OverlaySurroundBandFrame;
+
+// Head yaw driving the band (radians, left-positive). Exact from the head's forward vector for
+// any roll; near straight up/down (|pitch| 70..85 deg) it blends to the yaw implied by the
+// head's right vector so psi stays continuous through the pole, and holds the previous value
+// only when both are degenerate. No smoothing: a 0.05 deg hysteresis keeps psi (and the band
+// texture) unchanged under tracking jitter while the head is still.
+#define OVERLAY_SURROUND_HEAD_YAW_DEADBAND_DEG 0.05f
+float overlaySurroundStepHeadYaw(XrQuaternionf headOri, float prevYawRad, int prevValid,
+                                 int* outValid);
+// Midline band angle (deg) of world azimuth offset azRelDeg from psi: atan2(sin d cos e, cos d),
+// unwrapped onto the same turn as azRelDeg (monotonic in azRelDeg).
+float overlaySurroundMidlineBandAngleDeg(float centerElevDeg, float azRelDeg);
+// Band angle (deg) at band latitude phiDeg whose world azimuth offset from psi is azRelDeg.
+float overlaySurroundBandAngleForAzimuth(float centerElevDeg, float phiDeg, float azRelDeg);
+// World azimuth offset from psi and world elevation (deg) of band point (thetaDeg, phiDeg).
+void overlaySurroundBandPointWorld(float centerElevDeg, float thetaDeg, float phiDeg,
+                                   float* outAzRelDeg, float* outElevDeg);
+// Content window centre azimuth (rad): screen azimuth from anchorPos + manual azimuth offset.
+float overlaySurroundContentYawRad(Vec3 anchorPos, XrPosef screenPose,
+                                   const OverlayDanmakuZoneLayout* layout);
+int overlayComputeSurroundBandFrame(Vec3 anchorPos, XrPosef screenPose,
+                                    const OverlayDanmakuZoneLayout* layout, float headYawRad,
+                                    OverlaySurroundBandFrame* out);
+// Surround surface for the viewer's head yaw (the renderer's surface). overlayComputeSurroundSurface
+// is this surface for a viewer facing the content window centre (headYaw = contentYaw).
+int overlayComputeSurroundSurfaceAtHeadYaw(Vec3 anchorPos, XrPosef screenPose, float screenDistM,
+                                           int cylinderSupported,
+                                           const OverlayDanmakuZoneLayout* layout,
+                                           float headYawRad, OverlaySurfaceGeom* out);
+// Worst-case along-band compression of world-azimuth spacing over every head yaw and row:
+// cos(max(|top|, |bot|)) / cos(heightDeg / 2). Kotlin's surround lane gap divides by it.
+float overlaySurroundLaneCompression(float topElevDeg, float botElevDeg);
+
+// Auto-placement clearance kept at every head yaw: comments whose top enters the screen-bottom
+// (-4 deg) or under-screen stack (-2 deg) clearance fade out over 1.5 deg; outside the screen's
+// azimuth span the ceiling rises 1 deg per deg so comments never pop at the screen's side edges.
+#define OVERLAY_SURROUND_CLEARANCE_FADE_DEG  1.5f
+#define OVERLAY_SURROUND_CLEARANCE_TAPER     1.0f
+typedef struct {
+    int active;
+    OverlaySurroundEdgeProfile screenBot;
+    int hasStackBot;
+    OverlaySurroundEdgeProfile stackBot;
+} OverlaySurroundClearance;
+// Highest allowed top elevation (deg) at azimuth azRelScreenDeg from the screen direction.
+float overlaySurroundClearanceCeilingDeg(const OverlaySurroundClearance* clr, float azRelScreenDeg);
+// Backing hole (u0, v0, u1, v1 in band texture UV; empty when u0 >= u1) covering the band
+// columns whose top edge enters the clearance, deepening from the top edge with the intrusion.
+void overlaySurroundClearanceBackingHole(const OverlaySurroundBandFrame* bf,
+                                         const OverlaySurroundClearance* clr,
+                                         float zoneVMin, float outRect[4]);
+
 // Per-eye narrowed asymmetric projection frustum and native-density viewport sizing
 // for great-circle SURROUND and hinged curved ABOVE/BELOW strips.
 typedef struct {
@@ -633,6 +708,15 @@ int overlayComputeDanmakuFallbackSurface(Vec3 surroundAnchorPos, XrPosef screenP
                                          float screenDistM, float screenCenterElevDeg,
                                          float midDistM, const OverlayDanmakuZoneLayout* layout,
                                          OverlaySurfaceGeom* out);
+// Same, with the surround band levelled at the viewer's head yaw (renderer path).
+int overlayComputeDanmakuFallbackSurfaceAtHeadYaw(Vec3 surroundAnchorPos, XrPosef screenPose,
+                                                  float screenWidth, float screenHeight,
+                                                  float screenRadius, int screenCurved,
+                                                  int cylinderSupported, int roomOn,
+                                                  float screenDistM, float screenCenterElevDeg,
+                                                  float midDistM,
+                                                  const OverlayDanmakuZoneLayout* layout,
+                                                  float headYawRad, OverlaySurfaceGeom* out);
 
 // Off-picture soft dark backing auto opacity (§6.13):
 // AUTO: 0.40 * (1 - dimmerAlpha / 0.58) (0 in theater/void), OFF: 0, ON: 0.40; 300 ms ease.
@@ -858,14 +942,13 @@ typedef struct {
     float curSurroundAzOffsetDeg;
     float curSurroundElevDeg;
     float curSurroundRadiusM;
-    Vec3 surroundGrabLocalDir;
-    int hasSurroundGrabLocalDir;
-    float surroundZenithYawBiasDeg;
+    // Unclamped band elevation accumulated 1:1 from the ray's elevation change; the band shows
+    // it clamped to -70..+70 so pushing past a limit and coming back never slips.
+    float surroundRawElevDeg;
     float surroundHandOriginRadiusM;
     XrPosef lastSurroundAimPose;
     int hasLastSurroundAim;
-    int surroundZenithHold;
-    int surroundRadiusDirtyInZenith;
+    int surroundZenithHold;    // ray within 10 deg of zenith/nadir: azimuth change ignored
     int hasSurroundHoverHaptic;
     int64_t lastSurroundHoverHapticNs;
     int hasLastSurroundDistDetent;
@@ -1087,6 +1170,15 @@ int overlayRemapDanmakuItemToLayout(const DanmakuNativeItem* it,
                                     float snapTexMarginDeg,
                                     const OverlayDanmakuZoneLayout* renderLayout,
                                     float* ioX, float* ioY, float* ioW, float* ioH);
+
+// Maps SURROUND instances from content coordinates (x = world azimuth across the content window)
+// into the band texture of `bf`: each item's centre lands on its exact world azimuth on its row
+// (exact per-row inverse, not the midline), its band-angle width (true glyph size) is kept, items
+// outside the texture are dropped, and with `clr` active (auto placement) items whose top enters
+// the screen/stack clearance at this head yaw fade out. Returns the compacted instance count.
+int overlaySurroundRemapInstances(const OverlaySurroundBandFrame* bf,
+                                  const OverlaySurroundClearance* clr,
+                                  DanmakuGpuInstance* inst, int count);
 
 void danmakuPipelineInit(DanmakuFramePipeline* pipe);
 int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,

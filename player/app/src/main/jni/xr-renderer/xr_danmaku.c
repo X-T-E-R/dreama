@@ -1434,6 +1434,20 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         surroundAnchorPos = dm->surroundAnchor.pos;
     }
 
+    // SURROUND levels its band where the viewer looks: head yaw in the anchor's (LOCAL) frame,
+    // 0 when head-locked (the band then sits in the head frame, levelled straight ahead).
+    if (headLocked && !roomOn) {
+        dm->surroundHeadYawRad = 0.0f;
+        dm->surroundHeadYawValid = 1;
+    }
+    else if (ctx->headWorldPoseValid) {
+        int yawValid = 0;
+        dm->surroundHeadYawRad = overlaySurroundStepHeadYaw(
+                ctx->headWorldPose.orientation, dm->surroundHeadYawRad,
+                dm->surroundHeadYawValid, &yawValid);
+        dm->surroundHeadYawValid = yawValid;
+    }
+
     // Screen bottom-edge elevation profile across its full azimuth span relative to surround anchor
     OverlaySurroundEdgeProfile scrBotProfile;
     overlayComputeScreenBottomEdgeProfile(
@@ -1474,6 +1488,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.surroundAzOffsetDeg = effSurroundAz;
     zcfg.surroundElevDeg = effSurroundElev;
     zcfg.surroundRadiusM = effSurroundRadius;
+    OverlaySurroundEdgeProfile stackBotProfile;
+    memset(&stackBotProfile, 0, sizeof(stackBotProfile));
     if (zcfg.requestedPos == DANMAKU_POS_SURROUND && !zcfg.surroundManual && zcfg.belowTopOffsetDeg > 1e-4f) {
         // T3: Full-width world elevation profile of the under-screen stack bottom (subtitles + bar)
         // across the screen's horizontal span relative to surroundAnchorPos.
@@ -1483,7 +1499,6 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                 0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel,
                 screenFovDeg, screenVFovDeg, 1.0f);
         float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
-        OverlaySurroundEdgeProfile stackBotProfile;
         overlayComputeUnderScreenStackBottomEdgeProfile(
                 surroundAnchorPos, screenPose, screenWidth, screenRadius, screenCurved,
                 screenDistM, stackBotRel, &stackBotProfile);
@@ -1571,11 +1586,18 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     // Great-circle SURROUND submits directly as a native pitched cylinder layer whenever
     // XR_KHR_composition_layer_cylinder is supported (debug.dreama.dm.proj=2 forces segmented
     // projection for headset A/B comparison).
+    // The band is levelled at the viewer's head yaw (no tracked head yet: at the content centre,
+    // i.e. the fixed band of a viewer facing it).
+    float surroundHeadYaw = dm->surroundHeadYawValid
+            ? dm->surroundHeadYawRad
+            : overlaySurroundContentYawRad(surroundAnchorPos, screenPose, &dm->lastLayout);
     if (dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND) {
         int surCylSup = (ctx->dmProjEnabled == 2) ? 0 : ctx->cylinderSupported;
-        dm->lastSurfaceValid = overlayComputeSurroundSurface(
+        dm->lastSurfaceValid = overlayComputeSurroundSurfaceAtHeadYaw(
                 surroundAnchorPos, screenPose, screenDistM,
-                surCylSup, &dm->lastLayout, &dm->lastSurface);
+                surCylSup, &dm->lastLayout, surroundHeadYaw, &dm->lastSurface);
+        overlayComputeSurroundBandFrame(surroundAnchorPos, screenPose, &dm->lastLayout,
+                                        surroundHeadYaw, &dm->surroundBand);
     }
     else {
         dm->lastSurfaceValid = overlayComputeDanmakuZoneSurface(
@@ -1636,6 +1658,49 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                            dm->gpuInst, DANMAKU_MAX_ITEMS,
                                            &anyParallax);
 
+    // SURROUND: the pipeline lays content out in world azimuth across the content window; map it
+    // onto the band levelled at this frame's head yaw. The texture then covers the band angles of
+    // the content window (renderBand below), and in auto placement comments entering the screen /
+    // under-screen stack clearance at this head yaw fade out (rows never change with head yaw).
+    int surroundBandActive = (renderLayout->effectivePos == DANMAKU_POS_SURROUND
+            && dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND
+            && dm->surroundBand.valid) ? 1 : 0;
+    OverlaySurroundClearance surroundClr;
+    memset(&surroundClr, 0, sizeof(surroundClr));
+    OverlayDanmakuZoneLayout renderBand;
+    if (surroundBandActive) {
+        if (!dm->lastLayout.surroundManual && scrBotProfile.count > 0) {
+            surroundClr.active = 1;
+            surroundClr.screenBot = scrBotProfile;
+            if (zcfg.hasUnderScreenStackBotProfile) {
+                surroundClr.hasStackBot = 1;
+                surroundClr.stackBot = stackBotProfile;
+            }
+        }
+        visible = overlaySurroundRemapInstances(&dm->surroundBand,
+                                                surroundClr.active ? &surroundClr : NULL,
+                                                dm->gpuInst, visible);
+        renderBand = *renderLayout;
+        renderBand.widthDeg = dm->surroundBand.bandWidthDeg;
+        float hole[4];
+        overlaySurroundClearanceBackingHole(&dm->surroundBand,
+                                            surroundClr.active ? &surroundClr : NULL,
+                                            renderLayout->texMarginV, hole);
+        renderBand.picU0 = hole[0];
+        renderBand.picV0 = hole[1];
+        renderBand.picU1 = hole[2];
+        renderBand.picV1 = hole[3];
+        if (!(hole[0] < hole[2] && hole[1] < hole[3])) {
+            renderBand.picU0 = 1.0f;
+            renderBand.picU1 = 0.0f;
+            renderBand.picV0 = 1.0f;
+            renderBand.picV1 = 0.0f;
+        }
+    }
+    // Texture-space layout of what is drawn (the band for SURROUND); the shadow below keeps the
+    // picture rectangle of the resolved layout.
+    const OverlayDanmakuZoneLayout* texLayout = surroundBandActive ? &renderBand : renderLayout;
+
     // Step off-picture soft backing opacity with 300 ms smooth ease
     float backingTarget = (wantEnabled && (visible > 0 || outlineMode > DANMAKU_OUTLINE_NONE))
             ? overlayComputeBackingTargetAlpha(dm->backingMode, inRoomOrVoid, dimmerAlpha)
@@ -1672,8 +1737,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         anyParallax = 1;
     }
 
-    int texW = renderLayout->texW;
-    int texH = renderLayout->texH;
+    int texW = texLayout->texW;
+    int texH = texLayout->texH;
     if (dm->allocTexW > 0 && texW > dm->allocTexW) texW = dm->allocTexW;
     if (dm->allocTexH > 0 && texH > dm->allocTexH) texH = dm->allocTexH;
     int eyeCount = anyParallax ? 2 : 1;
@@ -1685,11 +1750,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     // S3: debug.dreama.dm.proj=0 forces the non-projection cylinder/quad fallback path for A/B
     // testing without latching surroundProjFailed so flipping back to 1/2 works live.
     if (needConicalProj && !ctx->dmProjEnabled) {
-        dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
+        dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurfaceAtHeadYaw(
                 surroundAnchorPos, screenPose, screenWidth, screenHeight,
                 screenRadius, screenCurved, ctx->cylinderSupported, roomOn,
                 screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
-                &dm->lastLayout, &dm->lastSurface);
+                &dm->lastLayout, surroundHeadYaw, &dm->lastSurface);
         needConicalProj = 0;
         dm->projSwapCacheValid = 0;
     }
@@ -1706,7 +1771,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float paddedH = (renderLayout->texMarginV > 0.001f && renderLayout->texMarginV < 0.45f)
             ? (renderLayout->heightDeg / (1.0f - 2.0f * renderLayout->texMarginV))
             : (renderLayout->heightDeg + OVERLAY_ZONE_TEX_MARGIN_DEG);
-    float backingFeatherU = OVERLAY_BACKING_FEATHER_DEG / (renderLayout->widthDeg > 1.0f ? renderLayout->widthDeg : 50.0f);
+    float backingFeatherU = OVERLAY_BACKING_FEATHER_DEG / (texLayout->widthDeg > 1.0f ? texLayout->widthDeg : 50.0f);
     float backingFeatherV = OVERLAY_BACKING_FEATHER_DEG / (paddedH > 0.15f ? paddedH : 10.0f);
     if (backingFeatherV > 0.25f) backingFeatherV = 0.25f;
     float posFadeAlpha = dm->posFade.alpha;
@@ -1715,7 +1780,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float zoneVMax = 1.0f - renderLayout->texMarginV;
 
     uint64_t contentHash = computeDanmakuContentHash(
-            dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
+            dm, texLayout, snap.nextDepth.midPhiDeg, farRelPhi,
             visible, showOutline, outlineMode, texW, texH, eyeCount, dragging,
             backingFeatherU, backingFeatherV, posFadeAlpha, effOpacity);
     int contentDirty = (contentHash != dm->lastContentHash
@@ -1733,7 +1798,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     if (needConicalProj) {
         if (!dm->surroundProjFailed) {
             projRendered = renderConicalDanmakuProjection(
-                    ctx, dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
+                    ctx, dm, texLayout, snap.nextDepth.midPhiDeg, farRelPhi,
                     visible, showOutline, outlineMode,
                     texW, texH, eyeCount, dragging,
                     backingFeatherU, backingFeatherV,
@@ -1753,11 +1818,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                      dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND
                              ? "pitched surround cylinder/quad" : "coplanar strip cylinder/quad");
             }
-            dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
+            dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurfaceAtHeadYaw(
                     surroundAnchorPos, screenPose, screenWidth, screenHeight,
                     screenRadius, screenCurved, ctx->cylinderSupported, roomOn,
                     screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
-                    &dm->lastLayout, &dm->lastSurface);
+                    &dm->lastLayout, surroundHeadYaw, &dm->lastSurface);
             needConicalProj = 0;
             dm->projSwapCacheValid = 0;
         }
@@ -1798,7 +1863,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                        dm->eyeImages[eye][imgIdx].image, 0);
                 float eyeSign = eyeCount == 1 ? 0.0f : (eye == 0 ? 1.0f : -1.0f);
-                renderDanmakuEyePasses(dm, renderLayout, snap.nextDepth.midPhiDeg, farRelPhi,
+                renderDanmakuEyePasses(dm, texLayout, snap.nextDepth.midPhiDeg, farRelPhi,
                                        visible, showOutline, outlineMode,
                                        texW, texH, eyeSign,
                                        backingFeatherU, backingFeatherV,

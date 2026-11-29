@@ -509,6 +509,8 @@ object DanmakuDepthMath {
     const val SURROUND_MIN_CENTER_DEG = -50.0f
     const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
     const val SURROUND_STACK_CLEARANCE_DEG = 2.0f
+    /** Mirrors native `OVERLAY_SURROUND_AUTO_GAZE_MARGIN_DEG`: auto clearance holds for head yaw within +-10 deg. */
+    const val SURROUND_AUTO_GAZE_MARGIN_DEG = 10.0f
     const val STRIP_SIDE_HYST_DEG = 2.0f
     const val SCREEN_CURVE_EPS = 0.005f
     private const val CYLINDER_MAX_ANGLE = (2.0 * PI - 0.01).toFloat()
@@ -610,6 +612,20 @@ object DanmakuDepthMath {
         return ((eMid + asin(ratio)) * (180.0 / PI)).toFloat()
     }
 
+    /**
+     * Worst-case along-band compression of world-azimuth spacing on the surround band, which is
+     * levelled at the viewer's head yaw: `cos(max(|top|, |bot|)) / cos(height / 2)`, clamped to
+     * 0.05..1. Scrolling comments are laid out in world azimuth; dividing gaps by this keeps the
+     * gap on every row at every head yaw. Mirrors C `overlaySurroundLaneCompression`.
+     */
+    @JvmStatic
+    fun surroundLaneCompression(topElevDeg: Float, botElevDeg: Float): Float {
+        val outer = max(abs(topElevDeg), abs(botElevDeg)).coerceIn(0.0f, 89.0f)
+        val halfH = (0.5f * abs(topElevDeg - botElevDeg)).coerceIn(0.0f, 45.0f)
+        val k = cos(outer * (PI / 180.0)) / cos(halfH * (PI / 180.0))
+        return k.toFloat().coerceIn(0.05f, 1.0f)
+    }
+
     private const val SURROUND_EDGE_SAMPLES = 9
 
     /**
@@ -707,28 +723,35 @@ object DanmakuDepthMath {
         stackAzDeg: FloatArray?,
         stackElevDeg: FloatArray?,
         halfHeightDeg: Float,
+        gazeMarginDeg: Float,
     ): Float {
         var bestCenter = SURROUND_DEFAULT_CENTER_DEG
         for (i in screenAzDeg.indices) {
-            val c = surroundMaxCenterElevForAzimuth(
-                screenElevDeg[i] - SURROUND_SCREEN_CLEARANCE_DEG,
-                screenAzDeg[i],
-                halfHeightDeg,
-            )
-            if (c < bestCenter) bestCenter = c
-        }
-        if (stackAzDeg != null && stackElevDeg != null) {
-            for (i in stackAzDeg.indices) {
+            for (s in SIGNS) {
                 val c = surroundMaxCenterElevForAzimuth(
-                    stackElevDeg[i] - SURROUND_STACK_CLEARANCE_DEG,
-                    stackAzDeg[i],
+                    screenElevDeg[i] - SURROUND_SCREEN_CLEARANCE_DEG,
+                    screenAzDeg[i] + s * gazeMarginDeg,
                     halfHeightDeg,
                 )
                 if (c < bestCenter) bestCenter = c
             }
         }
+        if (stackAzDeg != null && stackElevDeg != null) {
+            for (i in stackAzDeg.indices) {
+                for (s in SIGNS) {
+                    val c = surroundMaxCenterElevForAzimuth(
+                        stackElevDeg[i] - SURROUND_STACK_CLEARANCE_DEG,
+                        stackAzDeg[i] + s * gazeMarginDeg,
+                        halfHeightDeg,
+                    )
+                    if (c < bestCenter) bestCenter = c
+                }
+            }
+        }
         return bestCenter
     }
+
+    private val SIGNS = floatArrayOf(-1.0f, 1.0f)
 
     @JvmStatic
     fun computeSurroundVerticalBoundsFromProfiles(
@@ -742,10 +765,13 @@ object DanmakuDepthMath {
         var r = requestedRows.coerceIn(1, 5)
         val f = if (fontDeg > 0.5f) fontDeg else 1.4f
         var h = stripHeightDeg(r, f)
-        var center = maxSurroundCenterForProfiles(screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, h * 0.5f)
+        var center = maxSurroundCenterForProfiles(
+            screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, h * 0.5f, SURROUND_AUTO_GAZE_MARGIN_DEG,
+        )
         if (center < SURROUND_MIN_CENTER_DEG) {
+            // At the -50 deg floor the gaze margin gives way before rows are dropped (as native).
             while (r > 1 && maxSurroundCenterForProfiles(
-                    screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, stripHeightDeg(r, f) * 0.5f,
+                    screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, stripHeightDeg(r, f) * 0.5f, 0.0f,
                 ) < SURROUND_MIN_CENTER_DEG - 1e-3f
             ) {
                 r--

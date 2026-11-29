@@ -490,7 +490,36 @@ class DanmakuEngine(
             texH = zone.texH,
             zoneLayout = zone,
             stripScale = stripScale,
+            laneCompression = if (zone.effectivePos == DanmakuPosition.SURROUND) {
+                DanmakuDepthMath.surroundLaneCompression(zone.topElevDeg, zone.botElevDeg)
+            } else {
+                1.0f
+            },
         )
+    }
+
+    /**
+     * Normalized x a scrolling comment of width [wNorm] enters at. SURROUND places comment centres
+     * at their world azimuth while glyphs keep their band-angle width, so on a band row whose
+     * azimuth spacing is compressed by `k` a comment reaches `w / (2k)` past its centre: it enters
+     * that much further out so it is fully outside the content window at spawn at every head yaw.
+     * 1.0 elsewhere (k = 1).
+     */
+    fun scrollEntryXNorm(m: TrackLayoutMetrics, wNorm: Float): Float =
+        1.0f + 0.5f * wNorm * (1.0f / m.laneCompression - 1.0f)
+
+    /** Normalized travel from [scrollEntryXNorm] until the comment has fully left the window (+0.04). */
+    fun scrollTravelNorm(m: TrackLayoutMetrics, wNorm: Float): Float =
+        1.0f + wNorm / m.laneCompression + 0.04f
+
+    /**
+     * Largest tail (x + w) a previous comment of width [prevWNorm] may have for a lane to accept a
+     * new comment entering at [scrollEntryXNorm]: keeps [TrackLayoutMetrics.gapDeg] of band angle
+     * between them on every SURROUND row at every head yaw (same `1 - gap` elsewhere).
+     */
+    fun scrollMaxPrevTailNorm(m: TrackLayoutMetrics, prevWNorm: Float): Float {
+        val invK = 1.0f / m.laneCompression
+        return 1.0f - (m.gapDeg / m.zoneWidthDeg) * invK - 0.5f * prevWNorm * (invK - 1.0f)
     }
 
     /** Computes angular speed for a given depth band (`0.9 : 1.0 : 1.1` when layered, capped at 12°/s). */
@@ -963,7 +992,8 @@ class DanmakuEngine(
             while (i >= 0) {
                 val item = active[i]
                 if (item.isPreview && item.mode == DanmakuMode.SCROLL && item.velNormPerSec < 0f) {
-                    if (item.tailNormAt(previewClockMs) < -0.04f) {
+                    val exitTail = -0.04f - 0.5f * item.wNorm * (1.0f / metrics.laneCompression - 1.0f)
+                    if (item.tailNormAt(previewClockMs) < exitTail) {
                         if (isLaneOccupiedByReal(DanmakuMode.SCROLL, item.trackIndex)) {
                             item.atlasSlot?.let(::releaseSlot)
                             active.removeAt(i)
@@ -972,7 +1002,7 @@ class DanmakuEngine(
                             // Reuse already-rasterized atlas slot and wrap back to right overhang seamlessly!
                             active[i] = item.copy(
                                 spawnRealMs = previewClockMs,
-                                xStartNorm = 1.02f,
+                                xStartNorm = scrollEntryXNorm(metrics, item.wNorm) + 0.02f,
                             )
                             dirtySnapshot = true
                         }
@@ -1284,7 +1314,7 @@ class DanmakuEngine(
         return if (raw.mode == DanmakuMode.SCROLL) {
             val speedDeg = bandSpeedDegPerSec(m, band, layered)
             val velNormPerSec = -(speedDeg / m.zoneWidthDeg)
-            val totalTravelNorm = 1.0f + wNorm + 0.04f
+            val totalTravelNorm = scrollTravelNorm(m, wNorm)
             val durationMs = ((totalTravelNorm / (-velNormPerSec)) * 1000.0f).toLong().coerceAtLeast(1000L)
             ActiveDanmakuItem(
                 runtimeId = nextRuntimeId++,
@@ -1297,7 +1327,7 @@ class DanmakuEngine(
                 spawnRealMs = timelineRealMs,
                 durationRealMs = durationMs,
                 fadeMs = 0L,
-                xStartNorm = 1.0f,
+                xStartNorm = scrollEntryXNorm(m, wNorm),
                 velNormPerSec = velNormPerSec,
                 yNormInArea = yNormInArea,
                 wNorm = wNorm,
@@ -1362,8 +1392,6 @@ class DanmakuEngine(
         allowMid: Boolean,
         allowNear: Boolean,
     ): Int {
-        val gapNorm = m.gapDeg / m.zoneWidthDeg
-        val maxAllowedTail = 1.0f - gapNorm
         for (track in 0 until m.scrollTrackCount) {
             val band = DanmakuLayerBand.forScrollTrack(track)
             val allowed = when (band) {
@@ -1375,7 +1403,7 @@ class DanmakuEngine(
             var free = true
             for (it in active) {
                 if (!it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == track) {
-                    if (it.tailNormAt(timelineRealMs) > maxAllowedTail) {
+                    if (it.tailNormAt(timelineRealMs) > scrollMaxPrevTailNorm(m, it.wNorm)) {
                         free = false
                         break
                     }
@@ -1505,7 +1533,7 @@ class DanmakuEngine(
             val speedDeg = bandSpeedDegPerSec(m, band, layered)
             val velNormPerSec = -(speedDeg / m.zoneWidthDeg)
             val xNorm = if (flyInFromRight) {
-                1.0f
+                scrollEntryXNorm(m, wNorm)
             } else {
                 PREVIEW_SCROLL_X_STARTS[i % PREVIEW_SCROLL_X_STARTS.size].coerceIn(0.06f, max(0.06f, 0.92f - wNorm))
             }
@@ -1793,4 +1821,6 @@ data class TrackLayoutMetrics(
     val texH: Int = XrShared.DANMAKU_TEX_H,
     val zoneLayout: DanmakuZoneLayout? = null,
     val stripScale: Float = 1.0f,
+    /** SURROUND worst-case band-angle per world-azimuth rate (native `overlaySurroundLaneCompression`); 1 elsewhere. */
+    val laneCompression: Float = 1.0f,
 )

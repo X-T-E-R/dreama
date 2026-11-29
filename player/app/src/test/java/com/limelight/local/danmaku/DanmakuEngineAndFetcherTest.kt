@@ -1935,7 +1935,18 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(-28.0f, raised[0], 1e-3f)
 
         val lowered = DanmakuDepthMath.computeSurroundVerticalBounds(-28.0f, rows = 3, fontDeg = 1.4f)
-        assertEquals(-32.0f, lowered[1], 1e-2f) // top stays >= 4 deg below screen bottom
+        // The top stays >= 4 deg below the screen bottom for the band levelled at any head yaw within
+        // the 10 deg gaze margin: exactly -32.0 deg 10 deg off its level azimuth (-32.43 at the gaze),
+        // the same numbers as native.
+        assertEquals(-32.43f, lowered[1], 1e-2f)
+        assertEquals(-35.41f, lowered[0], 1e-2f)
+        assertEquals(
+            -32.0f,
+            DanmakuDepthMath.surroundWorldElevAtAzimuth(
+                lowered[0], 0.5f * (lowered[1] - lowered[2]), DanmakuDepthMath.SURROUND_AUTO_GAZE_MARGIN_DEG,
+            ),
+            1e-2f,
+        )
         assertTrue(lowered[0] < -28.0f && lowered[0] > -50.0f)
 
         val extremeLow = DanmakuDepthMath.computeSurroundVerticalBounds(-48.0f, rows = 3, fontDeg = 1.4f)
@@ -2086,8 +2097,17 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(0.0f, botItem.velNormPerSec, 1e-6f)
         assertTrue("BOTTOM fixed row must sit below TOP fixed row in the band", botItem.yNormInArea > topItem.yNormInArea)
 
-        // SCROLL enters at right end (1.0) and travels right->left (vel < 0) with zero pop-out
-        assertEquals(1.0f, scrollItem!!.xStartNorm, 1e-4f)
+        // SCROLL enters just beyond the right end (1.0 plus half its width times 1/k - 1, so its band-angle
+        // left edge starts outside the window at every head yaw) and travels right->left (vel < 0)
+        // with zero pop-out
+        val sm = engine.computeLayoutMetrics()
+        assertTrue(sm.laneCompression > 0.8f && sm.laneCompression < 1.0f)
+        assertEquals(
+            1.0f + 0.5f * scrollItem!!.wNorm * (1.0f / sm.laneCompression - 1.0f),
+            scrollItem.xStartNorm,
+            1e-5f,
+        )
+        assertTrue(scrollItem.xStartNorm > 1.0f && scrollItem.xStartNorm < 1.02f)
         assertTrue(scrollItem.velNormPerSec < 0.0f)
         assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
 
@@ -3093,6 +3113,123 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(expWithPitchAndSub.rows, eng.computeZoneLayout().rows)
             assertEquals(expWithPitchAndSub.texH, eng.computeZoneLayout().texH)
             assertEquals(expWithPitchAndSub.topElevDeg, eng.computeZoneLayout().topElevDeg, 1e-3f)
+        }
+    }
+
+    // ---- Surround band levelled at the head yaw: lane spacing in band angle at every head yaw ----
+
+    /** Band angle (deg, + = left) on band row latitude [phiDeg] of a band at centre elevation [eDeg] at world azimuth [azDeg] from the head yaw. */
+    private fun bandAngleForAzimuth(eDeg: Float, phiDeg: Float, azDeg: Double): Double {
+        val e = Math.toRadians(eDeg.toDouble())
+        val p = Math.toRadians(phiDeg.toDouble())
+        var target = azDeg
+        while (target > 180.0) target -= 360.0
+        while (target <= -180.0) target += 360.0
+        fun az(thDeg: Double): Double {
+            val t = Math.toRadians(thDeg)
+            val x = -Math.sin(t) * Math.cos(p)
+            val z = Math.sin(p) * Math.sin(e) - Math.cos(t) * Math.cos(p) * Math.cos(e)
+            return Math.toDegrees(Math.atan2(-x, -z))
+        }
+        var lo = -179.999
+        var hi = 179.999
+        repeat(60) {
+            val mid = 0.5 * (lo + hi)
+            if (az(mid) < target) lo = mid else hi = mid
+        }
+        return 0.5 * (lo + hi)
+    }
+
+    @Test
+    fun surroundScrollLanesKeepTheirGapInBandAngleAtEveryHeadYaw() {
+        for (elev in floatArrayOf(-50.0f, -28.0f, 0.0f, 40.0f)) {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            eng.updateScreenContext(
+                fovDeg = 50.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+            )
+            eng.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.SURROUND,
+                    rows = 1,
+                    sizeTier = TextSizeTier.MEDIUM,
+                    density = DanmakuDensity.DENSE,
+                    surroundManual = true,
+                    surroundAzOffsetDeg = 0.0f,
+                    surroundElevDeg = elev,
+                    surroundRadiusM = 1.8f,
+                ),
+            )
+            val m = eng.computeLayoutMetrics()
+            val z = m.zoneLayout!!
+            assertEquals(DanmakuPosition.SURROUND, m.effectivePos)
+            assertEquals(1, m.scrollTrackCount)
+            // Same formula as native overlaySurroundLaneCompression
+            val halfH = 0.5f * (z.topElevDeg - z.botElevDeg)
+            val outer = maxOf(abs(z.topElevDeg), abs(z.botElevDeg))
+            val expectK = (Math.cos(Math.toRadians(outer.toDouble())) / Math.cos(Math.toRadians(halfH.toDouble())))
+                .toFloat().coerceIn(0.05f, 1.0f)
+            assertEquals(expectK, m.laneCompression, 1e-5f)
+            if (elev == -28.0f) assertTrue(m.laneCompression > 0.84f && m.laneCompression < 0.9f)
+            if (elev == 0.0f) assertEquals(1.0f, m.laneCompression, 1e-5f)
+            // Elsewhere the lane rule is the old one (k = 1)
+            assertEquals(1.0f, eng.scrollEntryXNorm(m.copy(laneCompression = 1.0f), 0.2f), 0.0f)
+
+            val texts = listOf("环绕弹幕间距", "短", "这是一条比较长的环绕弹幕评论", "第四条", "间距保持")
+            eng.ingestWindowItems(
+                (0 until 120).map { i ->
+                    DanmakuRawItem(i.toLong() + 1L, 100L + 100L * i, texts[i % texts.size], mode = DanmakuMode.SCROLL)
+                },
+                0,
+            )
+            val spawned = ArrayList<ActiveDanmakuItem>()
+            var media = 0L
+            while (media < 14_000L) {
+                eng.step(media)
+                for (it in eng.activeItems) {
+                    if (!it.isPreview && it.mode == DanmakuMode.SCROLL && spawned.none { s -> s.runtimeId == it.runtimeId }) {
+                        spawned.add(it)
+                    }
+                }
+                clock.advance(50L)
+                media += 50L
+            }
+            assertTrue("several comments share the lane at elev=$elev", spawned.size >= 3)
+            val headYaws = doubleArrayOf(0.0, 30.0, -30.0, 90.0, -90.0, 180.0, 15.0, -60.0, 75.0)
+            val phis = floatArrayOf(halfH, 0.0f, -halfH)
+            for (i in 1 until spawned.size) {
+                val a = spawned[i - 1]
+                val b = spawned[i]
+                assertEquals(eng.scrollEntryXNorm(m, b.wNorm), b.xStartNorm, 1e-6f)
+                val t0 = b.spawnRealMs
+                for (dtMs in 0L..12_000L step 250L) {
+                    val xa = a.xNormAt(t0 + dtMs) + 0.5f * a.wNorm
+                    val xb = b.xNormAt(t0 + dtMs) + 0.5f * b.wNorm
+                    for (psi in headYaws) {
+                        for (phi in phis) {
+                            // Content x -> world azimuth from the head yaw (150 deg window centred ahead)
+                            val thA = bandAngleForAzimuth(elev, phi, (0.5 - xa) * 150.0 - psi)
+                            val thB = bandAngleForAzimuth(elev, phi, (0.5 - xb) * 150.0 - psi)
+                            var gapDeg = (thA - 75.0 * a.wNorm) - (thB + 75.0 * b.wNorm)
+                            while (gapDeg > 180.0) gapDeg -= 360.0
+                            while (gapDeg < -180.0) gapDeg += 360.0
+                            assertTrue(
+                                "band gap $gapDeg < ${m.gapDeg} at elev=$elev psi=$psi phi=$phi t=$dtMs",
+                                gapDeg >= m.gapDeg - 0.02,
+                            )
+                            if (dtMs == 0L) {
+                                // B enters fully outside the window's right edge (content x = 1)
+                                val edge = bandAngleForAzimuth(elev, phi, -75.0 - psi)
+                                var d = edge - (thB + 75.0 * b.wNorm)
+                                while (d > 180.0) d -= 360.0
+                                while (d < -180.0) d += 360.0
+                                assertTrue("entry inside the window at elev=$elev psi=$psi", d >= -0.02)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
