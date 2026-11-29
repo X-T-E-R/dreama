@@ -323,6 +323,53 @@ public final class WebDav {
         return readBytes(s, href, maxBytes, LIBRARY_FILE_HTTP);
     }
 
+    /**
+     * The first [bytes] bytes of a file however large it is (fewer when it is
+     * shorter), through one ranged GET; null on 404/416. For telling a
+     * container by its signature when a file is opened.
+     */
+    public static byte[] readHead(Server s, String href, int bytes) throws IOException {
+        return readHead(s, href, bytes, LIBRARY_FILE_HTTP);
+    }
+
+    /** Variant of [readHead] allowing callers/tests to inject an [OkHttpClient]. */
+    public static byte[] readHead(Server s, String href, int bytes, OkHttpClient client) throws IOException {
+        if (bytes <= 0 || href == null || href.isEmpty()) {
+            return null;
+        }
+        Request req = new Request.Builder()
+                .url(s.base + href)
+                .header("Authorization", s.auth())
+                .header("Range", "bytes=0-" + (bytes - 1))
+                .get()
+                .build();
+        try (Response r = client.newCall(req).execute()) {
+            int code = r.code();
+            if (code == 404 || code == 416) {
+                return null;
+            }
+            if (code != 200 && code != 206) {
+                throw new WebDavException(code == 401 ? WebDavException.Reason.UNAUTHORIZED
+                        : WebDavException.Reason.HTTP_ERROR, code, "HTTP " + code, null);
+            }
+            if (r.body() == null) {
+                return null;
+            }
+            // A server that ignores Range sends the whole file: stop reading at the head
+            InputStream in = r.body().byteStream();
+            byte[] b = new byte[bytes];
+            int n = 0;
+            while (n < bytes) {
+                int got = in.read(b, n, bytes - n);
+                if (got < 0) {
+                    break;
+                }
+                n += got;
+            }
+            return n == bytes ? b : java.util.Arrays.copyOf(b, n);
+        }
+    }
+
     /** Variant of [readBytes] allowing callers/tests to inject an [OkHttpClient]. */
     public static byte[] readBytes(Server s, String href, int maxBytes, OkHttpClient client) throws IOException {
         if (maxBytes <= 0 || href == null || href.isEmpty()) {

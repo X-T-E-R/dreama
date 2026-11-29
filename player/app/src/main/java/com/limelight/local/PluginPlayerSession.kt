@@ -1258,6 +1258,10 @@ class PluginPlayerSession(
                     reason = named(R.string.player_error_audio_codec_named, R.string.player_error_audio_codec),
                     canRetry = false,
                 )
+                PlaybackFormatErrors.Kind.AUDIO_DECODING_FAILED -> PlayerErrorUi(
+                    reason = named(R.string.player_error_audio_decode_failed_named, R.string.player_error_audio_decode_failed),
+                    canRetry = true,
+                )
                 PlaybackFormatErrors.Kind.AUDIO_OUTPUT_FAILED -> PlayerErrorUi(
                     reason = strings.get(R.string.player_error_audio_output),
                     canRetry = true,

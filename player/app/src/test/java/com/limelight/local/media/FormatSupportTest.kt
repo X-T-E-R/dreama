@@ -11,14 +11,15 @@ import org.junit.Test
 
 class FormatSupportTest {
 
-    // Verified against Media3 1.11.1's DefaultExtractorsFactory with a sample of each
+    // Verified against Media3 1.11.1's DefaultExtractorsFactory with a sample of each; m2ts and mts
+    // against LocalExtractorsFactory (M2tsExtractorTest)
     private val playable = listOf(
-        "mp4", "m4v", "mov", "3gp", "3g2", "f4v", "mkv", "webm", "ts", "tp", "trp", "avi", "divx", "flv",
-        "mpg", "mpeg", "vob",
+        "mp4", "m4v", "mov", "3gp", "3g2", "f4v", "mkv", "webm", "ts", "tp", "trp", "m2ts", "mts", "avi", "divx",
+        "flv", "mpg", "mpeg", "vob",
     )
     private val unsupported = mapOf(
         "rmvb" to "RMVB", "rm" to "RealMedia", "wmv" to "WMV", "asf" to "ASF", "iso" to "ISO 光盘镜像",
-        "m2ts" to "M2TS（蓝光）", "mts" to "MTS（AVCHD）", "ogv" to "OGV", "ogm" to "OGM",
+        "ogv" to "OGV", "ogm" to "OGM",
     )
 
     @Test
@@ -112,7 +113,8 @@ class FormatSupportTest {
         }
         assertEquals(Kind.VIDEO_EXCEEDS_CAPABILITIES, c(4004, MimeTypes.VIDEO_H265).kind)
         assertEquals(Kind.VIDEO_DECODING_FAILED, c(4003, MimeTypes.VIDEO_H264).kind)
-        assertEquals(Kind.AUDIO_UNDECODABLE, c(4003, dts).kind)
+        assertEquals(PlaybackFormatErrors.Classified(Kind.AUDIO_DECODING_FAILED, "DTS"), c(4003, dts))
+        assertEquals(Kind.AUDIO_UNDECODABLE, c(4004, dts).kind)
         assertEquals(Kind.AUDIO_OUTPUT_FAILED, c(5001, null).kind)
         assertEquals(Kind.AUDIO_OUTPUT_FAILED, c(5002, dts).kind)
         for (code in listOf(1000, 2001, 3001, 3002, 6001, 7000)) assertEquals("$code", Kind.OTHER, c(code, vc1).kind)

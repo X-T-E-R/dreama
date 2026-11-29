@@ -1322,8 +1322,11 @@
     <string name="player_error_video_decode_failed">视频解码出错，请重试</string>
     <string name="player_error_audio_codec_named">%1$s 音频无法解码</string>
     <string name="player_error_audio_codec">这个视频的音频无法解码</string>
+    <string name="player_error_audio_decode_failed_named">%1$s 音频解码出错，请重试</string>
+    <string name="player_error_audio_decode_failed">音频解码出错，请重试</string>
     <string name="player_error_audio_output">声音输出失败，请重试</string>
     <string name="player_notice_audio_silent_named">%1$s 音频无法解码，将静音播放</string>
     <string name="player_notice_audio_silent">音频无法解码，将静音播放</string>
     <string name="vr_palette_audio_unsupported_notice">这条音轨无法解码，仍在播放原来的音轨</string>
+    <string name="vr_palette_audio_unsupported_skipped">跳过了无法解码的音轨</string>
 </resources>

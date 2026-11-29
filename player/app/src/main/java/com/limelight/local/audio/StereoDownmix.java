@@ -8,8 +8,8 @@ import java.nio.ByteOrder;
  * same way whichever decoder produced them (platform MediaCodec or FFmpeg).
  *
  * <p>Input channels are in the order of Android's default channel mask for
- * the count, which MediaCodec outputs and libffmpegJNI remaps to
- * (jni/ffmpeg-audio/patches):
+ * the count, which MediaCodec outputs and libffmpegJNI places FFmpeg's
+ * channels into ({@link ChannelPlacement}):
  *
  * <pre>
  *   3  FL FR FC

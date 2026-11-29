@@ -69,6 +69,17 @@ class PlayerFormatErrorTest {
     }
 
     @Test
+    fun audioThatFailsPartWayIsNamedAndCanBeRetried() {
+        // A decoder that started but failed on the stream (a damaged stretch): not "cannot decode"
+        val u = ui(rendererError(MimeTypes.AUDIO_TRUEHD, PlaybackException.ERROR_CODE_DECODING_FAILED, video = false))
+        assertEquals("TrueHD 音频解码出错，请重试", u.reason)
+        assertTrue(u.canRetry)
+        val unknown = ui(rendererError("audio/x-odd", PlaybackException.ERROR_CODE_DECODING_FAILED, video = false))
+        assertEquals(strings.get(R.string.player_error_audio_decode_failed), unknown.reason)
+        assertTrue(unknown.canRetry)
+    }
+
+    @Test
     fun anUnrecognisedContainerIsNamedFromTheFile() {
         val e = PlaybackException("none", null, PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)
         val named = ui(e, "http://nas:5005/dav/Old.WMV?x=1")

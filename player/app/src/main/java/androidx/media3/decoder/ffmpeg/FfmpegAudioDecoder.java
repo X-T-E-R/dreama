@@ -154,6 +154,14 @@ public final class FfmpegAudioDecoder
     return null;
   }
 
+  // depth3d: called from native code on the first frame, with FFmpeg's
+  // channel ids for the stream's layout; answers where each goes in the
+  // Android layout the output is in (see ChannelPlacement)
+  @SuppressWarnings("unused")
+  private double[] channelPlacement(int[] ffmpegChannels) {
+    return com.limelight.local.audio.ChannelPlacement.matrix(ffmpegChannels);
+  }
+
   // Called from native code
   @SuppressWarnings("unused")
   private ByteBuffer growOutputBuffer(SimpleDecoderOutputBuffer outputBuffer, int requiredSize) {

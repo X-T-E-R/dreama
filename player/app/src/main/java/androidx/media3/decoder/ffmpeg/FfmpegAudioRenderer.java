@@ -180,7 +180,16 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
    */
   private boolean sinkSupportsFormat(Format inputFormat, @C.PcmEncoding int pcmEncoding) {
     return sinkSupportsFormat(
-        Util.getPcmFormat(pcmEncoding, inputFormat.channelCount, inputFormat.sampleRate));
+        Util.getPcmFormat(pcmEncoding, outputChannelCount(inputFormat), inputFormat.sampleRate));
+  }
+
+  // depth3d: the decoder places a stream of more channels into at most
+  // ChannelPlacement.MAX_CHANNELS (native code, ChannelPlacement)
+  private static int outputChannelCount(Format inputFormat) {
+    return inputFormat.channelCount == Format.NO_VALUE
+        ? Format.NO_VALUE
+        : Math.min(
+            inputFormat.channelCount, com.limelight.local.audio.ChannelPlacement.MAX_CHANNELS);
   }
 
   private boolean shouldOutputFloat(Format inputFormat) {
@@ -193,7 +202,7 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
     int formatSupport =
         getSinkFormatSupport(
             Util.getPcmFormat(
-                C.ENCODING_PCM_FLOAT, inputFormat.channelCount, inputFormat.sampleRate));
+                C.ENCODING_PCM_FLOAT, outputChannelCount(inputFormat), inputFormat.sampleRate));
     switch (formatSupport) {
       case SINK_FORMAT_SUPPORTED_DIRECTLY:
         // AC-3 is always 16-bit, so there's no point using floating point. Assume that it's worth

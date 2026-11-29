@@ -3,8 +3,10 @@ package com.limelight.local
 import androidx.media3.common.MimeTypes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.limelight.binding.video.XrShared
 
 /** The 字幕音轨 page's audio tracks: codec and layout in the label, unsupported ones marked and never defaulted to. */
 class PaletteAudioTracksTest {
@@ -90,5 +92,57 @@ class PaletteAudioTracksTest {
         val ok = PaletteTrackManager.planSelection(false, null, good)
         assertEquals(5, ok.audioOverrideGroup)
         assertEquals(1, ok.audioOverrideTrack)
+    }
+
+    private fun palette(vararg tracks: PaletteAudioTrack, saved: String? = null): PaletteController {
+        val c = PaletteController(initialVideo = VideoPaletteOverrides(audioId = saved))
+        c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        c.setTracks(emptyList(), tracks.toList(), defaultAudId = tracks.first { !it.isUnsupported }.id,
+            forceResetDefaults = true)
+        return c
+    }
+
+    private val aac = PaletteAudioTrack("aud:aac", "国语 · AAC 2.0", 1, 0)
+    private val dtsx = PaletteAudioTrack("aud:x", "英语 · DTS:X 7.1 (不支持)", 2, 0, isUnsupported = true)
+    private val ac3 = PaletteAudioTrack("aud:ac3", "英语 · AC3 5.1", 3, 0)
+
+    @Test
+    fun thePaletteStepsPastAnUnsupportedTrackAndSaysSo() {
+        val c = palette(aac, dtsx, ac3)
+        val res = c.stepRow(1, 1)
+        assertTrue(res.audioTrackChanged)
+        assertEquals("aud:ac3", c.selectedAudioTrack?.id)
+        assertEquals(PaletteStrings().audioUnsupportedSkipped, res.toastMessage)
+        // And back the other way
+        val back = c.stepRow(1, -1)
+        assertEquals("aud:aac", c.selectedAudioTrack?.id)
+        assertEquals(PaletteStrings().audioUnsupportedSkipped, back.toastMessage)
+        // Next to each other: no notice
+        val plain = c.stepRow(1, -1)
+        assertEquals("aud:ac3", c.selectedAudioTrack?.id)
+        assertNull(plain.toastMessage)
+    }
+
+    @Test
+    fun withNothingElseToPlayTheSelectionStaysOnTheTrackThatPlays() {
+        val c = palette(aac, dtsx)
+        for (step in listOf(1, -1)) {
+            val res = c.stepRow(1, step)
+            assertFalse(res.audioTrackChanged)
+            assertFalse(res.saveVideoOverrides)
+            assertEquals("aud:aac", c.selectedAudioTrack?.id)
+            assertEquals(PaletteStrings().audioUnsupportedNotice, res.toastMessage)
+        }
+        assertNull(c.video.audioId)
+    }
+
+    @Test
+    fun anUnsupportedTrackSavedEarlierShowsTheTrackThatPlays() {
+        // Chosen in an older version, or before the decoder for it went away
+        val c = palette(aac, dtsx, ac3, saved = "aud:x")
+        assertEquals("aud:aac", c.selectedAudioTrack?.id)
+        assertFalse(c.selectedAudioTrack!!.isUnsupported)
+        // A supported one saved earlier still wins over the default
+        assertEquals("aud:ac3", palette(aac, dtsx, ac3, saved = "aud:ac3").selectedAudioTrack?.id)
     }
 }

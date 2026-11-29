@@ -897,8 +897,7 @@ public class LocalPlayerXR extends Activity
             }
             for (int i = 0; i < g.length; i++) {
                 Format f = g.getTrackFormat(i);
-                // A track only beyond the decoder's stated limits is still tried
-                kotlin.Pair<String, Boolean> t = new kotlin.Pair<>(f.sampleMimeType, g.isTrackSupported(i, true));
+                kotlin.Pair<String, Boolean> t = new kotlin.Pair<>(f.sampleMimeType, playable(g, i));
                 if (type == C.TRACK_TYPE_VIDEO) {
                     video.add(t);
                     if (firstVideo == null) {
@@ -1536,6 +1535,9 @@ public class LocalPlayerXR extends Activity
             if (curPos > 0) {
                 lastKnownPositionMs = curPos;
             }
+            if (retryAudioWithFfmpeg(e)) {
+                return;
+            }
             if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
                 if (qualitySwitcher != null && qualitySwitcher.onPlayerError(e)) {
                     return;
@@ -1552,6 +1554,22 @@ public class LocalPlayerXR extends Activity
             handlePlaybackFailure(e);
         }
     };
+
+    // A headset audio decoder that failed on a format FFmpeg decodes: FFmpeg gets the track, at
+    // the same place and with no error shown (once per format, see PlatformAudioDecoders)
+    private boolean retryAudioWithFfmpeg(PlaybackException e) {
+        ExoPlayer p = player;
+        Format format = p != null ? com.limelight.local.audio.PlatformAudioDecoders.formatToRetry(
+                e, androidx.media3.decoder.ffmpeg.FfmpegLibrary::supportsFormat) : null;
+        if (format == null || !com.limelight.local.audio.PlatformAudioDecoders.exclude(format)) {
+            return false;
+        }
+        LimeLog.warning("depth3d: the headset's " + format.sampleMimeType + " decoder failed ("
+                + e.getErrorCodeName() + ": " + e.getCause() + "), playing that audio with FFmpeg");
+        p.seekTo(position());
+        p.prepare();
+        return true;
+    }
 
     private static Format videoFormat(Tracks tracks) {
         Format any = null;
@@ -2661,11 +2679,8 @@ public class LocalPlayerXR extends Activity
         final boolean applyAud = res.getAudioTrackChanged();
         final boolean barRefresh = (wasOpen != paletteOpenUi) || res.getDanmakuChanged();
         if (applySub || applyAud) {
+            // Never an unsupported track: the palette steps past those, saying so
             PaletteAudioTrack selAud = palette.getSelectedAudioTrack();
-            if (applyAud && selAud != null && selAud.isUnsupported()) {
-                final String why = getString(R.string.vr_palette_audio_unsupported_notice);
-                main.post(() -> notice(why, null));
-            }
             final TrackSelectorPlan plan = PaletteTrackManager.planSelection(
                     !palette.getSubtitleTracks().isEmpty(),
                     palette.getSelectedSubtitleTrack(),
@@ -2890,7 +2905,9 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_quality_failed_generic),
                 getString(R.string.vr_quality_not_offered_reason),
                 getString(R.string.vr_toast_quality_unavailable_now),
-                getString(R.string.vr_palette_quality_pending));
+                getString(R.string.vr_palette_quality_pending),
+                getString(R.string.vr_palette_audio_unsupported_notice),
+                getString(R.string.vr_palette_audio_unsupported_skipped));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -3415,6 +3432,12 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    // The one rule for whether a track plays, for the silent-audio check and the palette alike:
+    // a track only beyond the decoder's stated limits is still tried (the track selector does)
+    static boolean playable(Tracks.Group g, int track) {
+        return g.isTrackSupported(track, true);
+    }
+
     private void updatePaletteTracksFromExo(Tracks tracks) {
         List<RawTrackInfo> rawSubs = new ArrayList<>();
         List<RawTrackInfo> rawAuds = new ArrayList<>();
@@ -3428,7 +3451,7 @@ public class LocalPlayerXR extends Activity
             for (int tIdx = 0; tIdx < g.length; tIdx++) {
                 // Unsupported audio is listed too, marked, so the palette says what
                 // the file has; PaletteTrackManager never defaults to it
-                boolean supported = g.isTrackSupported(tIdx);
+                boolean supported = playable(g, tIdx);
                 Format fmt = g.getTrackFormat(tIdx);
                 RawTrackInfo info = new RawTrackInfo(
                         gIdx,

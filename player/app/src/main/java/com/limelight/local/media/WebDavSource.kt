@@ -18,7 +18,11 @@ import kotlin.coroutines.resumeWithException
  * There is no art: grabbing a frame means pulling part of the file over the
  * network for every poster, so remote items are drawn as placeholders.
  */
-class WebDavSource(private val server: WebDav.Server) : MediaSource {
+class WebDavSource(
+    private val server: WebDav.Server,
+    // A file's first bytes, read only when one whose name the player cannot open is played
+    private val head: (String) -> ByteArray? = { WebDav.readHead(server, it, ContainerSniffer.HEAD_BYTES) },
+) : MediaSource {
 
     override val source = Source(ID, server.name ?: "Google Drive", SourceKind.WEBDAV,
         "WebDAV · " + server.base.substringAfter("://"))
@@ -48,7 +52,10 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
         if (itemId.endsWith("/")) {
             throw ItemNotFoundException(itemId)
         }
-        ContainerSupport.requirePlayable(WebDav.decode(itemId))
+        // A name the player cannot open is checked against the file's first bytes, here only
+        withContext(Dispatchers.IO) {
+            ContainerSupport.requirePlayable(WebDav.decode(itemId)) { head(itemId) }
+        }
         return PlaybackInfo(server.base + itemId, mapOf("Authorization" to server.auth()),
             detail(itemId).title)
     }

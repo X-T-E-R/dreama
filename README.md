@@ -118,16 +118,16 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 ### 能放的格式
 
-本机、WebDAV、DLNA 投屏和插件播放用同一套解码器。视频只用头显的 MediaCodec 解码；音频先用 MediaCodec，头显没有的解码器交给内置的 FFmpeg（只有音频解码器，见 `jni/ffmpeg-audio/README.md`）。多声道音频统一混成立体声：前左右各进一侧，中置 −3 dB 进两侧，环绕 −3 dB 进各自一侧（7.1 两对环绕各 −6 dB，6.1 后中 −6 dB 进两侧），LFE 不混入（同 ATSC A/52 Lo/Ro），整体再降 3 dB 后过一个不加延迟的峰值限幅器（上限满幅的 98%，150 ms 恢复），不会削波。
+本机、WebDAV、DLNA 投屏和插件播放用同一套解码器。视频只用头显的 MediaCodec 解码；音频先用 MediaCodec，头显没有的解码器交给内置的 FFmpeg（只有音频解码器，见 `jni/ffmpeg-audio/README.md`）。头显的音频解码器起不来或解到一半出错时，这种格式在本次运行里不再交给它，从原位置改用 FFmpeg 重新放一次（写进应用日志，不弹错误）；FFmpeg 也解不了才报错。默认音轨按 Media3 的规则选：先看偏好语言和文件里的默认标记，再看系统语言，然后才比声道数；头显没有空间音频，多声道里只有杜比（AC-3 / E-AC-3）算在能力内，所以同等条件下 5.1 的 AC-3 会压过 2.0 的 AAC，而多声道的 DTS / TrueHD 会让给立体声。多声道音频统一混成立体声：前左右各进一侧，中置 −3 dB 进两侧，环绕 −3 dB 进各自一侧（7.1 两对环绕各 −6 dB，6.1 后中 −6 dB 进两侧），LFE 不混入（同 ATSC A/52 Lo/Ro），整体再降 3 dB 后过一个不加延迟的峰值限幅器（上限满幅的 98%，150 ms 恢复），不会削波。FFmpeg 解出的声道先按 Android 的声道顺序原样放进对应位置（6.1 的后中、6.0 / 7.0 的环绕都各归其位，增益 1，不经过 swresample 的归一化），所以不管哪个解码器、哪种布局，每个声道进立体声的电平都和 5.1 一样；Android 没有位置的声道（宽声道、顶部声道等）并进最近的位置，超过 8 声道的流折成 8 声道，不会把没混过的多声道交给 AudioTrack。
 
 | 类别 | 能放 | 不能放 |
 |---|---|---|
-| 封装 | MP4 / M4V / MOV / 3GP / 3G2 / F4V、MKV / WebM、TS / TP / TRP（188 字节包）、AVI / DivX、FLV、MPG / MPEG / VOB | RMVB / RM、WMV / ASF、ISO、M2TS / MTS（蓝光和 AVCHD 的 192 字节包）、OGV / OGM：媒体库里照样列出，标「暂不支持」，打开时说明原因，不会进播放器；多版本电影不会默认选它，也不会被当作备选版本 |
+| 封装 | MP4 / M4V / MOV / 3GP / 3G2 / F4V、MKV / WebM、TS / TP / TRP（188 字节包）、M2TS / MTS（蓝光和 AVCHD 的 192 字节包）、AVI / DivX、FLV、MPG / MPEG / VOB | RMVB / RM、WMV / ASF、ISO、OGV / OGM：媒体库里照样列出，标「暂不支持」（只看扩展名，列表不读文件）；打开时先读文件开头 4 KB，其实是能放的封装（例如改了扩展名的 MP4 或 TS）就照常播放，否则说明原因，不会进播放器；多版本电影不会默认选它，也不会被当作备选版本 |
 | 视频 | 头显 MediaCodec 有解码器的：H.264（PICO 4 实测）；HEVC、VP9、AV1、MPEG-2、MPEG-4 等取决于头显的硬件和系统解码器（尚未在头显上逐一验证） | 头显没有解码器的（例如 VC-1）：打开时报「这台头显无法解码 VC-1 视频」，不会只放声音不出画面；分辨率或帧率超出解码能力时也会说明 |
-| 音频 | AAC、MP3、Opus、Vorbis、FLAC、ALAC、PCM、G.711、AMR；AC-3、E-AC-3（含 Atmos 的基础声道）、DTS（核心、DTS-HD MA 无损、DTS Express）、TrueHD（含 Atmos 的基础声道）、MP1 / MP2 | DTS UHD / DTS:X P2、AC-4、MPEG-H、IAMF、DSD：音轨列表里标「不支持」，不会被默认选中；选它时提示并继续放原来的音轨；文件只有这类音轨时提示「× 音频无法解码，将静音播放」 |
+| 音频 | AAC、MP3、Opus、Vorbis、FLAC、ALAC、PCM、G.711、AMR；AC-3、E-AC-3（含 Atmos 的基础声道）、DTS（核心、DTS-HD MA 无损、DTS Express）、TrueHD（含 Atmos 的基础声道）、MP1 / MP2 | DTS UHD / DTS:X P2、AC-4、MPEG-H、IAMF、DSD，MKV 里的 MLP、RealAudio、WavPack 等 Media3 读不了的音轨，以及 M2TS 里的蓝光 LPCM：音轨列表里标「不支持」，不会被默认选中；画板切音轨时跳过它们并提示，没有别的能放就停在原来的音轨；文件只有这类音轨时提示「× 音频无法解码，将静音播放」。解码中途出错（4003）单独提示「× 音频解码出错，请重试」，可以重试 |
 | 字幕 | 内嵌 SRT、ASS / SSA、WebVTT、PGS、VobSub、DVB；外挂 `.srt`、`.ass`、`.ssa`、`.vtt` | 外挂 `.sup`（PGS）和 `.idx` + `.sub`（VobSub） |
 
-MPEG-TS 里按蓝光方式（stream type 0x82）放的 DTS 也能读到（Media3 默认不读，本机、WebDAV 和 DLNA 播放打开了 `FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS`）。`.strm` 链接文件不列出。在头显上检查这些格式用的样片（每个声道依次响一声、全声道满幅一段、中置对白压在响亮环绕上一段）可以用 `sh scripts/make-format-samples.sh 输出目录` 生成。
+M2TS / MTS 由 `M2tsExtractor` 读：每个包去掉前 4 字节的时间戳再交给 TS 解析，跳转位置和时长按 192 ↔ 188 字节换算；它只经过数据源（DataSource），不看文件路径，所以本机、WebDAV 和 DLNA 都一样，以后接入的播放源也一样。TS 和 M2TS 里按蓝光方式放的流都能读到：DTS（0x82）和 DTS-HD（0x85 / 0x86 / 0xA2，经 Media3 的 DTS 读取器）、TrueHD（0x83，带 AC-3 核心的只取 TrueHD）、E-AC-3（0x84 / 0xA1）和 PGS 字幕（0x90）；Media3 自己只认 0x82（打开了 `FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS`），其余由 `HdmvPayloadReaderFactory` 补上。0x80 和 0x86 在普通 TS 里另有含义（DigiCipher II 视频、SCTE-35），只在 M2TS 或带 HDMV 注册描述符的 TS 里按蓝光解释。蓝光 LPCM（0x80）和 VC-1（0xEA）没有能用的解码器，照样列出并写明格式：VC-1 画面打开时报无法解码，LPCM 音轨标「不支持」。`.strm` 链接文件不列出。在头显上检查这些格式用的样片（每个声道依次响一声、全声道满幅一段、中置对白压在响亮环绕上一段）可以用 `sh scripts/make-format-samples.sh 输出目录` 生成。
 
 ### 搜索
 

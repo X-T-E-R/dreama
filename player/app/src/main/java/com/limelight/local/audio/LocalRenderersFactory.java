@@ -48,8 +48,10 @@ public class LocalRenderersFactory extends DefaultRenderersFactory {
             Handler eventHandler,
             AudioRendererEventListener eventListener,
             ArrayList<Renderer> out) {
-        // The platform renderer only: extensions are added here, explicitly
-        super.buildAudioRenderers(context, EXTENSION_RENDERER_MODE_OFF, mediaCodecSelector,
+        // The platform renderer only: extensions are added here, explicitly.
+        // Without the decoders that failed in this process (PlatformAudioDecoders)
+        super.buildAudioRenderers(context, EXTENSION_RENDERER_MODE_OFF,
+                PlatformAudioDecoders.selector(mediaCodecSelector),
                 enableDecoderFallback, audioSink, eventHandler, eventListener, out);
         // After it, so it loses every tie. Loading the library waits until a
         // track's support is first asked, on the playback thread.
@@ -59,10 +61,10 @@ public class LocalRenderersFactory extends DefaultRenderersFactory {
     @Override
     protected AudioSink buildAudioSink(
             Context context, boolean enableFloatOutput, boolean enableAudioOutputPlaybackParams) {
-        return new DefaultAudioSink.Builder(context)
+        return new ChannelLimitAudioSink(new DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
                 .setAudioProcessors(new AudioProcessor[] {new StereoDownmixAudioProcessor()})
-                .build();
+                .build());
     }
 }

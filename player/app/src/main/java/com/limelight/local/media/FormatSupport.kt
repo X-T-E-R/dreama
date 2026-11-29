@@ -9,8 +9,8 @@ import java.util.Locale
  * but marked 「暂不支持」 and never handed to the player.
  *
  * M2TS and MTS are Blu-ray / AVCHD streams: MPEG-TS with 192-byte packets,
- * which Media3's TsExtractor (188-byte packets only) does not sniff. Plain
- * 188-byte .ts / .tp / .trp play.
+ * which Media3's TsExtractor (188-byte packets only) does not take; local
+ * playback reads them with M2tsExtractor (see LocalExtractorsFactory).
  */
 object ContainerSupport {
 
@@ -18,6 +18,7 @@ object ContainerSupport {
         "mp4", "m4v", "mov", "3gp", "3g2", "f4v", // MP4
         "mkv", "webm", // Matroska
         "ts", "tp", "trp", // MPEG-TS
+        "m2ts", "mts", // MPEG-TS, 192-byte packets (M2tsExtractor)
         "avi", "divx", // AVI
         "flv",
         "mpg", "mpeg", "vob", // MPEG-PS
@@ -30,8 +31,6 @@ object ContainerSupport {
         "wmv" to "WMV",
         "asf" to "ASF",
         "iso" to "ISO 光盘镜像",
-        "m2ts" to "M2TS（蓝光）",
-        "mts" to "MTS（AVCHD）",
         "ogv" to "OGV",
         "ogm" to "OGM",
     )
@@ -72,6 +71,28 @@ object ContainerSupport {
     @JvmStatic
     fun requirePlayable(nameOrUrl: String?) {
         unsupportedFormat(nameOrUrl)?.let { throw UnsupportedFormatException(it, message(it)) }
+    }
+
+    /**
+     * As [requirePlayable], but a file whose name says it cannot be opened is
+     * looked at first: [head] reads its first [ContainerSniffer.HEAD_BYTES]
+     * (null, or throwing, when it cannot), and one that turns out to be a
+     * container the player opens plays. Only called on opening a file.
+     */
+    @JvmStatic
+    fun requirePlayable(nameOrUrl: String?, head: () -> ByteArray?) {
+        unsupportedFormat(nameOrUrl)?.let { requireSniffed(it, head) }
+    }
+
+    /** The second half of [requirePlayable], for a file already known to be named as [formatName]. */
+    @JvmStatic
+    fun requireSniffed(formatName: String, head: () -> ByteArray?) {
+        val actual = try {
+            ContainerSniffer.playable(head())
+        } catch (e: Exception) {
+            null
+        }
+        if (actual == null) throw UnsupportedFormatException(formatName, message(formatName))
     }
 
     /** Extensions listed but not playable, for docs and tests. */
@@ -119,6 +140,8 @@ object CodecNames {
             m == "audio/mha1" || m == "audio/mhm1" -> "MPEG-H"
             m == "audio/iamf" -> "IAMF"
             m == "audio/dsd" -> "DSD"
+            m == "audio/x-mlp" -> "MLP" // MatroskaAllAudioExtractor's placeholder
+            m == "audio/x-hdmv-lpcm" -> "LPCM" // HdmvPayloadReaderFactory's placeholder
             else -> null
         }
     }
@@ -135,7 +158,7 @@ object CodecNames {
             "video/av01" -> "AV1"
             "video/x-vnd.on2.vp9" -> "VP9"
             "video/x-vnd.on2.vp8" -> "VP8"
-            "video/wvc1" -> "VC-1"
+            "video/wvc1", "video/x-hdmv-vc1" -> "VC-1" // the second HdmvPayloadReaderFactory's placeholder
             "video/mpeg2" -> "MPEG-2"
             "video/mpeg" -> "MPEG-1"
             "video/mp4v-es", "video/divx", "video/mp42", "video/mp43" -> "MPEG-4"
@@ -178,8 +201,10 @@ object PlaybackFormatErrors {
         VIDEO_EXCEEDS_CAPABILITIES,
         /** The video decoder failed part way (4003). */
         VIDEO_DECODING_FAILED,
-        /** Neither the platform nor FFmpeg could decode the audio (4001 to 4005). */
+        /** Neither the platform nor FFmpeg could decode the audio (4001, 4002, 4004, 4005). */
         AUDIO_UNDECODABLE,
+        /** The audio decoder failed part way (4003): a damaged stretch, worth another go. */
+        AUDIO_DECODING_FAILED,
         /** The decoded audio could not be played out (5001, 5002). */
         AUDIO_OUTPUT_FAILED,
         /** Anything else: the caller keeps its existing message. */
@@ -220,7 +245,7 @@ object PlaybackFormatErrors {
             }
             DECODING_FAILED -> when {
                 video -> Classified(Kind.VIDEO_DECODING_FAILED, CodecNames.video(rendererMime))
-                audio -> Classified(Kind.AUDIO_UNDECODABLE, CodecNames.audio(rendererMime))
+                audio -> Classified(Kind.AUDIO_DECODING_FAILED, CodecNames.audio(rendererMime))
                 else -> Classified(Kind.OTHER)
             }
             AUDIO_TRACK_INIT_FAILED, AUDIO_TRACK_WRITE_FAILED -> Classified(Kind.AUDIO_OUTPUT_FAILED)

@@ -71,7 +71,10 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     override suspend fun playback(itemId: String): PlaybackInfo {
         val row = byId(itemId) ?: throw ItemNotFoundException(itemId)
-        row.unsupported?.let { throw UnsupportedFormatException(it, ContainerSupport.message(it)) }
+        // A name the player cannot open is checked against the file's first bytes, here only
+        row.unsupported?.let { format ->
+            withContext(Dispatchers.IO) { ContainerSupport.requireSniffed(format) { head(uri(row.id)) } }
+        }
         return PlaybackInfo(uri(row.id).toString(), title = row.title)
     }
 
@@ -99,6 +102,18 @@ class LocalVideoSource(context: Context) : MediaSource {
     }
 
     private fun uri(id: Long) = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+
+    // The first bytes of a file, for ContainerSniffer
+    private fun head(uri: android.net.Uri): ByteArray? = app.contentResolver.openInputStream(uri)?.use { s ->
+        val b = ByteArray(ContainerSniffer.HEAD_BYTES)
+        var n = 0
+        while (n < b.size) {
+            val r = s.read(b, n, b.size - n)
+            if (r < 0) break
+            n += r
+        }
+        b.copyOf(n)
+    }
 
     private fun art(r: Row) = Artwork(uri(r.id).toString(), isVideoFrame = true, cacheKey = "local:${r.id}:${r.modified}")
 

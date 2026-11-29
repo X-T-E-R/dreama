@@ -315,6 +315,7 @@ class ProtocolTest {
             assertTrue(a, names.contains(a))
         }
         assertTrue(Descriptions.SINK_PROTOCOL_INFO.contains("http-get:*:video/x-flv:*"))
+        assertTrue(Descriptions.SINK_PROTOCOL_INFO.contains("http-get:*:video/vnd.dlna.mpeg-tts:*"))
         assertTrue(Descriptions.SINK_PROTOCOL_INFO.endsWith("http-get:*:*:*"))
         assertEquals(UpnpService.AVTransport, UpnpService.forPath("/dlna/AVTransport/control"))
         assertEquals(UpnpService.RenderingControl, UpnpService.forPath("/dlna/RenderingControl/event"))

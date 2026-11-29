@@ -21,7 +21,7 @@ MediaCodec。
 - `truehd`：无损，最多 8 声道；Atmos 对象子流忽略，放 7.1 基础声道。
 - `eac3`：E-AC-3 和 E-AC-3 JOC（流媒体 Atmos）的基础声道。
 - `mp3`：MPEG-1/2 Layer I、II、III（Media3 把 `audio/mpeg-L1`、`audio/mpeg-L2` 也交给它），所以 DVD、`.mpg` 和电视录像里的 MP2 有声音了。
-- `mlp`：和 `truehd` 共用代码，几乎不占体积；Media3 目前没有 MLP 的类型（Matroska 的 `A_MLP` 不认），暂时用不到。
+- `mlp`：和 `truehd` 共用代码，几乎不占体积；Media3 目前没有 MLP 的类型（Matroska 的 `A_MLP` 不认），暂时用不到。MKV 里的 MLP 音轨由 `com.limelight.local.extractor.MatroskaAllAudioExtractor` 列成 `audio/x-mlp`（没有样本、没有解码器接），播放器把它标成不支持；只有这一条音轨时提示「MLP 音频无法解码」，不再无声无提示。
 
 `FfmpegCodecCoverageTest` 检查这份列表和 `getCodecName()` 对得上。
 
@@ -32,16 +32,33 @@ MediaCodec。
 没有解码器的格式。两者共用一个 `AudioSink`（同一个音频时钟），解出的多声道都经过
 `StereoDownmixAudioProcessor` 混成立体声。
 
+平台解码器在一种 FFmpeg 也能解的格式上起不来（4001）或解到一半出错（4003）时，
+`PlatformAudioDecoders` 把这个 MIME（E-AC-3 JOC 连同 E-AC-3）从平台解码器的列表里拿掉，
+进程内一直有效，播放器在原位置重新 prepare，这条音轨就交给了 FFmpeg；只写应用日志，
+不弹错误。每种格式只重试一次。
+
+`AudioSink` 外面包了一层 `ChannelLimitAudioSink`：超过 8 声道的 PCM 一律说不支持，所以
+平台渲染器不会认领会输出 9 声道以上的流（Android 的 AudioTrack 和下混都只到 8 声道），
+这种流交给 FFmpeg，按上面的方式并成 8 声道以内。
+
 只给 arm64-v8a 编译（Dreama 面向的头显都是 arm64）；其他 ABI 编进一个同名的
 `ffmpeg_stub.c`，它的 `JNI_OnLoad` 返回错误，于是 `FfmpegLibrary.isAvailable()` 为
 false，播放和以前一样。
 
 ## 补丁
 
-- `0001-android-channel-order.patch`：FFmpeg 按流自己的声道布局输出，Android（和下混）
-  按声道数对应的默认 channel mask 读。3.0、5.0、5.1、7.1 两边一致；2.1、3.1、4.0、
-  4.1、6.0、6.1、7.0 这类布局里中置、LFE 或后中会落到别的声道上。补丁让 swresample
-  重排到同声道数的 Android 布局。
+- `0001-android-channel-placement.patch`：FFmpeg 按流自己的声道布局和顺序输出（6.1 是
+  FL FR FC LFE BC SL SR），Android（MediaCodec 和下混）按声道数对应的默认 channel mask
+  读（7 声道是 FL FR FC LFE BL BR BC）。补丁在第一帧把 FFmpeg 的声道编号交给
+  `com.limelight.local.audio.ChannelPlacement`（`FfmpegAudioDecoder.channelPlacement`），
+  它给出一个矩阵：输出取最小的、能给流里每种声道（中置、LFE、一对或两对环绕、后中）
+  留位置的 Android 布局，每个声道原样搬进自己的位置（增益 1）。swresample 用
+  `swr_set_matrix` 照这个矩阵做，它自己的下混和归一化都不跑，所以每个声道进下混的
+  电平和 MediaCodec 解出来的一样：6.0、7.0 的环绕走环绕系数，6.1、4.0 的后中走后中
+  系数，2.1、3.1 只多一个空的位置。Android 布局里没有的声道（FLC/FRC、宽声道、顶层和
+  底层声道、第二个 LFE）按 swresample 默认的方式并进最近的位置，顶层和底层 −3 dB；超过
+  8 声道的流也这样并成 8 声道以内。`FfmpegAudioRenderer` 按并过之后的声道数问
+  `AudioSink`。测试：`ChannelPlacementTest` 覆盖 FFmpeg 命名的全部布局。
 - `0002-no-checker-qual.patch`：去掉 `FfmpegLibrary` 对 checker-qual 注解的依赖（应用里没有这个库）。
 
 ## 重新生成

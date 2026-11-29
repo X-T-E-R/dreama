@@ -28,7 +28,8 @@ class UnsupportedFormatSourcesTest {
 
     @Test
     fun webDavMarksUnsupportedFilesAndRefusesToPlayThem() = runBlocking {
-        val src = WebDavSource(WebDav.Server("http://nas:5005", "u", "p", "NAS"))
+        // No server: a file whose first bytes cannot be read stays refused (ContainerSnifferTest reads them)
+        val src = WebDavSource(WebDav.Server("http://nas:5005", "u", "p", "NAS")) { null }
         val rm = src.detail("/dav/%E7%94%B5%E5%BD%B1/Old.rmvb")
         assertEquals("Old", rm.title)
         assertEquals(listOf("暂不支持 RMVB"), rm.badges)
