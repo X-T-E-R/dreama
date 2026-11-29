@@ -5,10 +5,12 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -16,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * A file named as a container the player cannot open is looked at when it is
@@ -72,8 +75,8 @@ class ContainerSnifferTest {
         // An MP4 saved as .rmvb opens
         ContainerSupport.requirePlayable("/dav/Old.rmvb") { head("mp4") }
         ContainerSupport.requirePlayable("Clip.wmv") { head("ts") }
-        // A real RealMedia file, an unreadable one, an empty one: refused, named by the extension
-        for (read in listOf<() -> ByteArray?>({ head("rm") }, { throw IOException("gone") }, { null })) {
+        // A real RealMedia file, an empty one, one the source cannot look into: refused, named by the extension
+        for (read in listOf<() -> ByteArray?>({ head("rm") }, { ByteArray(0) }, { null })) {
             try {
                 ContainerSupport.requirePlayable("/dav/Old.rmvb", read)
                 fail("played it")
@@ -81,6 +84,14 @@ class ContainerSnifferTest {
                 assertEquals("RMVB", e.formatName)
                 assertEquals(ContainerSupport.message("RMVB"), e.message)
             }
+        }
+        // One that could not be read says nothing about its format: the failure goes on as it came
+        val gone = IOException("gone")
+        try {
+            ContainerSupport.requirePlayable("/dav/Old.rmvb") { throw gone }
+            fail("played it")
+        } catch (e: IOException) {
+            assertSame(gone, e)
         }
         // A name the player opens is never read
         ContainerSupport.requirePlayable("Film.mkv") { fail("read a playable name"); null }
@@ -128,12 +139,79 @@ class ContainerSnifferTest {
             assertEquals(dav.auth(), sent.getHeader("Authorization"))
 
             assertArrayEquals(body.copyOf(4096), WebDav.readHead(dav, "/dav/a.rmvb", 4096, http))
-            assertNull(WebDav.readHead(dav, "/dav/b.rmvb", 4096, http))
+            for ((name, code) in listOf("b" to 404, "c" to 401)) {
+                try {
+                    WebDav.readHead(dav, "/dav/$name.rmvb", 4096, http)
+                    fail("no error for $code")
+                } catch (e: WebDav.WebDavException) {
+                    assertEquals(code, e.statusCode)
+                }
+            }
+        }
+    }
+
+    // An exception and what caused it; coroutines may put a copy of it in front
+    private fun causes(e: Throwable) = generateSequence(e) { it.cause }
+
+    // A WebDAV source over [server], reading heads with a client that gives up after [timeoutMs]
+    private fun shareOn(server: MockWebServer, timeoutMs: Long = 10_000): WebDavSource {
+        val dav = WebDav.Server(server.url("/").toString(), "u", "p", "NAS")
+        val http = OkHttpClient.Builder()
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        return WebDavSource(dav) { WebDav.readHead(dav, it, ContainerSniffer.HEAD_BYTES, http) }
+    }
+
+    @Test
+    fun aShareThatTimesOutIsUnreachableNotTheFormat() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            server.start()
             try {
-                WebDav.readHead(dav, "/dav/c.rmvb", 4096, http)
-                fail("no error for 401")
-            } catch (e: WebDav.WebDavException) {
-                assertEquals(401, e.statusCode)
+                shareOn(server, timeoutMs = 300).playback("/dav/Old.rmvb")
+                fail("played it")
+            } catch (e: SourceUnavailableException) {
+                // The wall marks the share unreachable and offers to retry, not 「暂不支持 RMVB」
+                assertTrue(e.toString(), causes(e).any { it is java.io.InterruptedIOException })
+            }
+            assertEquals("bytes=0-${ContainerSniffer.HEAD_BYTES - 1}", server.takeRequest().getHeader("Range"))
+        }
+    }
+
+    @Test
+    fun aShareThatWantsSigningInSaysSo() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(401))
+            server.enqueue(MockResponse().setResponseCode(503))
+            server.enqueue(MockResponse().setResponseCode(404))
+            server.enqueue(MockResponse().setResponseCode(206).setBody(Buffer().write(head("rm"))))
+            server.start()
+            val share = shareOn(server)
+            try {
+                share.playback("/dav/Old.rmvb")
+                fail("played it")
+            } catch (e: SourceNeedsAuthException) {
+                assertEquals("HTTP 401", e.message)
+            }
+            try {
+                share.playback("/dav/Old.rmvb")
+                fail("played it")
+            } catch (e: SourceUnavailableException) {
+                assertEquals(503, causes(e).filterIsInstance<WebDav.WebDavException>().first().statusCode)
+            }
+            try {
+                share.playback("/dav/Gone.rmvb")
+                fail("played it")
+            } catch (e: ItemNotFoundException) {
+                assertEquals("/dav/Gone.rmvb", e.itemId)
+            }
+            // Only a head that was read and is not one the player opens is the format's fault
+            try {
+                share.playback("/dav/Old.rmvb")
+                fail("played it")
+            } catch (e: UnsupportedFormatException) {
+                assertEquals("RMVB", e.formatName)
             }
         }
     }

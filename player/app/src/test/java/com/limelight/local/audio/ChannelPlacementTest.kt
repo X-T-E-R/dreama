@@ -113,6 +113,9 @@ class ChannelPlacementTest {
 
     private val m3 = sqrt(0.5)
 
+    /** What a layout's whole matrix is scaled by to keep its loudest slot within full scale. */
+    private fun scale(ids: IntArray) = 1 / maxOf(1.0, ChannelPlacement.peakGain(ChannelPlacement.placement(ids), ids.size))
+
     /** Output slot of each input channel in a placement that only moves channels. */
     private fun slots(ids: IntArray): IntArray {
         val m = ChannelPlacement.matrix(ids)
@@ -239,7 +242,8 @@ class ChannelPlacementTest {
             if (name == "downmix" || ids.size == 1) continue
             for (i in ids.indices) {
                 val actual = stereoWeights(ids, i)
-                val expected = expectedWeights(ids, ids[i])
+                // Relative to each other the same in every layout; a folding one is quieter as a whole
+                val expected = expectedWeights(ids, ids[i]).map { it * scale(ids) }.toDoubleArray()
                 assertArrayEquals("$name channel ${ids[i]}", expected, actual, 1e-6)
             }
         }
@@ -253,9 +257,67 @@ class ChannelPlacementTest {
         for (name in listOf("3.0", "3.1", "4.0", "4.1", "5.0", "5.0(side)", "5.1(side)", "6.0", "6.1",
                 "6.1(back)", "hexagonal", "7.1(wide)")) {
             val ids = ids(name)
-            assertArrayEquals(name, centre, stereoWeights(ids, ids.indexOf(FC)), 1e-9)
+            val k = scale(ids)
+            assertArrayEquals(name, centre.map { it * k }.toDoubleArray(), stereoWeights(ids, ids.indexOf(FC)), 1e-9)
             val sl = ids.indexOfFirst { it == BL || it == SL }
-            if (sl >= 0) assertArrayEquals(name, leftSurround, stereoWeights(ids, sl), 1e-9)
+            if (sl >= 0) assertArrayEquals(name, leftSurround.map { it * k }.toDoubleArray(), stereoWeights(ids, sl), 1e-9)
+        }
+    }
+
+    @Test
+    fun noSlotAddsUpToMoreThanFullScale() {
+        for ((name, mask) in layouts) {
+            val ids = ids(mask)
+            val m = ChannelPlacement.matrix(ids)
+            assertTrue(name, ChannelPlacement.peakGain(m, ids.size) <= 1 + 1e-12)
+        }
+        // Nor do the unnamed ones, which are only moved
+        for (n in listOf(3, 6, 8, 12)) {
+            assertEquals(1.0, ChannelPlacement.peakGain(ChannelPlacement.matrix(IntArray(n) { -1 }), n), 0.0)
+        }
+    }
+
+    @Test
+    fun aLayoutThatFoldsIsScaledAsAWholeAndTheRestAreNot() {
+        // What the loudest slot adds up to before scaling: two whole channels in one
+        // (FL + FLC, BL + BC, LFE + LFE2), or one and a height channel at -3 dB
+        val folding = linkedMapOf(
+            "6.0(front)" to 2.0, "7.0(front)" to 2.0, "6.1(front)" to 2.0, "7.1(wide)" to 2.0,
+            "7.1(wide-side)" to 2.0, "octagonal" to 2.0, "7.2.3" to 2.0,
+            "3.1.2" to 1 + m3, "5.1.2" to 1 + m3, "7.1.2" to 1 + m3, "5.1.4" to 1 + m3, "7.1.4" to 1 + m3,
+            "cube" to 1 + m3, "9.1.4" to 2 + m3,
+        )
+        for ((name, peak) in folding) {
+            val ids = ids(name)
+            val placed = ChannelPlacement.placement(ids)
+            assertEquals(name, peak, ChannelPlacement.peakGain(placed, ids.size), 1e-12)
+            val m = ChannelPlacement.matrix(ids)
+            for (k in m.indices) assertEquals("$name weight $k", placed[k] / peak, m[k], 1e-12)
+            assertEquals(name, 1.0, ChannelPlacement.peakGain(m, ids.size), 1e-12)
+        }
+        // A few by hand: 7.1 wide's front slots are half FL, half FLC; 5.1.2's are FL and
+        // TFL at 1 : 0.707, and its centre is scaled with them
+        val wide = ids("7.1(wide)")
+        val wideM = ChannelPlacement.matrix(wide)
+        assertEquals(0.5, wideM[0 * wide.size + wide.indexOf(FL)], 1e-12)
+        assertEquals(0.5, wideM[0 * wide.size + wide.indexOf(FLC)], 1e-12)
+        assertEquals(0.5, wideM[2 * wide.size + wide.indexOf(FC)], 1e-12)
+        val height = ids("5.1.2")
+        val heightM = ChannelPlacement.matrix(height)
+        assertEquals(1 / (1 + m3), heightM[0 * height.size + height.indexOf(FL)], 1e-12)
+        assertEquals(m3 / (1 + m3), heightM[0 * height.size + height.indexOf(TFL)], 1e-12)
+        assertEquals(1 / (1 + m3), heightM[2 * height.size + height.indexOf(FC)], 1e-12)
+        val oct = ids("octagonal")
+        val octM = ChannelPlacement.matrix(oct)
+        assertEquals(0.5, octM[4 * oct.size + oct.indexOf(BL)], 1e-12)
+        assertEquals(0.5, octM[4 * oct.size + oct.indexOf(BC)], 1e-12)
+        // Every other named layout is placed at unity, exactly as decoded
+        for ((name, mask) in layouts) {
+            if (name in folding) continue
+            val ids = ids(mask)
+            if (ids.size > 8) continue // 22.2, hexadecagonal: folded further, checked above as a rule
+            assertEquals(name, 1.0, scale(ids), 0.0)
+            assertArrayEquals(name, ChannelPlacement.placement(ids), ChannelPlacement.matrix(ids), 0.0)
         }
     }
 
@@ -332,7 +394,7 @@ class ChannelPlacementTest {
             val ids = ids(name)
             for (i in ids.indices) {
                 val (l, r) = placeAndMix(ids, i, amplitude, 4800)
-                val w = expectedWeights(ids, ids[i])
+                val w = expectedWeights(ids, ids[i]).map { it * scale(ids) }
                 // Within 0.1 dB of the coefficient (16-bit rounding)
                 for ((got, want) in listOf(l to w[0] * rms, r to w[1] * rms)) {
                     if (want == 0.0) {

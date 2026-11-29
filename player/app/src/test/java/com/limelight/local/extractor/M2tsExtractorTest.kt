@@ -26,6 +26,7 @@ import androidx.media3.extractor.ts.TsExtractor
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.local.audio.LocalExtractorsFactory
 import com.limelight.local.media.CodecNames
+import com.limelight.local.media.ContainerSniffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -63,7 +64,7 @@ class M2tsExtractorTest {
         M2tsExtractor(DefaultSubtitleParserFactory(), textTrackTranscoding)
 
     /** The TsExtractor local playback uses for 188-byte streams. */
-    private fun localTsExtractor(): Extractor = LocalExtractorsFactory.create().createExtractors().single { it is TsExtractor }
+    private fun localTsExtractor(): Extractor = LocalExtractorsFactory.create().createExtractors().single { it is HdmvTsExtractor }
 
     private fun media3TsExtractor(): Extractor = DefaultExtractorsFactory().createExtractors().single { it is TsExtractor }
 
@@ -76,13 +77,79 @@ class M2tsExtractorTest {
         assertFalse(media3TsExtractor().sniff(input(m2ts)))
         assertFalse(localTsExtractor().sniff(input(m2ts)))
         assertTrue(localTsExtractor().sniff(input(ts)))
-        // Five packets or nothing
-        assertFalse(m2tsExtractor().sniff(input(m2ts.copyOf(192 * 5 - 1))))
-        assertTrue(m2tsExtractor().sniff(input(m2ts.copyOf(192 * 5))))
+        // Five sync bytes a packet apart or nothing, as ContainerSniffer decides
+        assertFalse(m2tsExtractor().sniff(input(m2ts.copyOf(4 + 192 * 4))))
+        assertTrue(m2tsExtractor().sniff(input(m2ts.copyOf(4 + 192 * 4 + 1))))
+        assertEquals(null, ContainerSniffer.playable(m2ts.copyOf(4 + 192 * 4)))
+        assertEquals("M2TS", ContainerSniffer.playable(m2ts.copyOf(4 + 192 * 4 + 1)))
         // Sniffing reads nothing
         val sniffed = input(m2ts)
         m2tsExtractor().sniff(sniffed)
         assertEquals(0L, sniffed.position)
+    }
+
+    // The file without its first [cut] bytes, as a capture or a copy that began part-way leaves it
+    private fun cutAt(cut: Int) = m2ts.copyOfRange(cut, m2ts.size)
+
+    @Test
+    fun aCopyCutOffAtItsStartIsTakenWhereverTheCutFell() {
+        // Inside the first header, at its end, inside a packet, a few packets on
+        for (cut in listOf(1, 2, 3, 4, 5, 100, 191, 192, 1000, 192 * 7 + 50)) {
+            val data = cutAt(cut)
+            assertTrue("cut=$cut", m2tsExtractor().sniff(input(data)))
+            // What the library's look at the file says, the extractor agrees with
+            assertEquals("cut=$cut", "M2TS", ContainerSniffer.playable(data.copyOf(ContainerSniffer.HEAD_BYTES)))
+            // Sniffing still reads nothing
+            val sniffed = input(data)
+            m2tsExtractor().sniff(sniffed)
+            assertEquals(0L, sniffed.position)
+        }
+        // Two sync bytes are still no cadence, wherever they fall
+        val noise = ByteArray(4096).also { it[100] = 0x47; it[292] = 0x47 }
+        assertFalse(m2tsExtractor().sniff(input(noise)))
+        assertEquals(C.INDEX_UNSET, M2tsExtractor.firstSync(noise, noise.size))
+    }
+
+    @Test
+    fun aCopyCutOffAtItsStartReadsFromItsFirstWholePacket() {
+        val full = extract(m2tsExtractor(), m2ts)
+        for (cut in listOf(1, 3, 4, 5, 100, 191, 192, 1000, 192 * 7 + 50)) {
+            val data = cutAt(cut)
+            // The packets left whole, as the 188-byte stream they carry
+            val whole = (cut + 191) / 192 * 192
+            val first = whole - cut
+            val expected = extract(localTsExtractor(), stripM2tsHeaders(m2ts.copyOfRange(whole, m2ts.size)))
+            // Sniffed first, as the player does with several extractors, or the only one and not sniffed
+            for (sniffed in listOf(true, false)) {
+                for (chunk in listOf(Int.MAX_VALUE, 333)) {
+                    val extractor = m2tsExtractor()
+                    if (sniffed) assertTrue(extractor.sniff(input(data)))
+                    val out = extract(extractor, data, chunk)
+                    val what = "cut=$cut sniffed=$sniffed chunk=$chunk"
+                    assertEquals(what, expected.tracks.keys, out.tracks.keys)
+                    for ((id, track) in expected.tracks) {
+                        assertEquals("$what track $id", track.formats, out.tracks[id]!!.formats)
+                        assertEquals("$what track $id", track.samples, out.tracks[id]!!.samples)
+                    }
+                    // What it holds is the whole file's end, the same bytes (the clock starts at
+                    // the first timestamp left); a cut into the first picture's PES loses that GOP
+                    for (mime in listOf(MimeTypes.VIDEO_H264, MimeTypes.AUDIO_AC3)) {
+                        val all = full.withMime(mime).samples.map { it.size to it.hash }
+                        val got = out.withMime(mime).samples.map { it.size to it.hash }
+                        assertTrue("$what $mime", got.size >= all.size / 2)
+                        assertEquals("$what $mime", all.takeLast(got.size), got)
+                    }
+                    // Seek positions are this file's, none inside the cut-off packet
+                    val map = out.seekMap!!
+                    assertEquals(what, expected.seekMap!!.durationUs, map.durationUs)
+                    for (timeUs in listOf(0L, 1_000_000L, 1_900_000L)) {
+                        val p = map.getSeekPoints(timeUs).first.position
+                        assertEquals(what, M2tsExtractorInput.toPhysical(expected.seekMap!!.getSeekPoints(timeUs).first.position) + first, p)
+                        assertTrue(what, p >= first)
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -92,7 +159,7 @@ class M2tsExtractorTest {
             val m2ts = extractors.indexOfFirst { it is M2tsExtractor }
             assertTrue("$uri", m2ts >= 0)
             assertEquals("$uri", 1, extractors.count { it is M2tsExtractor })
-            assertTrue("$uri", extractors[m2ts + 1] is TsExtractor)
+            assertTrue("$uri", extractors[m2ts + 1] is HdmvTsExtractor)
             assertTrue("$uri", extractors[m2ts].underlyingImplementation is TsExtractor)
         }
     }
@@ -282,6 +349,16 @@ class M2tsExtractorTest {
 
     @Test
     fun thePlayerPlaysAnM2tsFromAnyDataSourceAndSeeksInIt() {
+        playsAndSeeks(m2ts, 1_900L..2_100L)
+    }
+
+    @Test
+    fun thePlayerPlaysOneCutOffAtItsStart() {
+        // The cut falls inside the fifth packet: sniffed as M2TS, so it has to play as one
+        playsAndSeeks(cutAt(1000), 1_700L..2_100L)
+    }
+
+    private fun playsAndSeeks(m2ts: ByteArray, durationMs: LongRange) {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val renderers = RenderersFactory { _, _, _, _, _ ->
             arrayOf(Sink(C.TRACK_TYPE_VIDEO, null), Sink(C.TRACK_TYPE_AUDIO, setOf(MimeTypes.AUDIO_AC3)), Sink(C.TRACK_TYPE_TEXT, null))
@@ -300,7 +377,7 @@ class M2tsExtractorTest {
             player.prepare()
             idle(player, { error }) { player.playbackState == Player.STATE_READY }
             assertEquals(Player.STATE_READY, player.playbackState)
-            assertTrue("${player.duration}", player.duration in 1_900L..2_100L)
+            assertTrue("${player.duration}", player.duration in durationMs)
             val tracks = player.currentTracks
             assertTrue(tracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
             assertTrue(tracks.isTypeSelected(C.TRACK_TYPE_AUDIO))

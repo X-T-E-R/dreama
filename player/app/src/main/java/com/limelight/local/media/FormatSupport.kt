@@ -76,8 +76,14 @@ object ContainerSupport {
     /**
      * As [requirePlayable], but a file whose name says it cannot be opened is
      * looked at first: [head] reads its first [ContainerSniffer.HEAD_BYTES]
-     * (null, or throwing, when it cannot), and one that turns out to be a
-     * container the player opens plays. Only called on opening a file.
+     * (null when the source has no way to look inside a file), and one that
+     * turns out to be a container the player opens plays. Only called on
+     * opening a file.
+     *
+     * Only a head that was read and is not recognised, or no head at all,
+     * makes the file unsupported. A read that fails (the source is down, it
+     * timed out, it wants signing in again) is not a verdict on the format: it
+     * is thrown on as it came, for the source to report as its own failure.
      */
     @JvmStatic
     fun requirePlayable(nameOrUrl: String?, head: () -> ByteArray?) {
@@ -87,12 +93,9 @@ object ContainerSupport {
     /** The second half of [requirePlayable], for a file already known to be named as [formatName]. */
     @JvmStatic
     fun requireSniffed(formatName: String, head: () -> ByteArray?) {
-        val actual = try {
-            ContainerSniffer.playable(head())
-        } catch (e: Exception) {
-            null
+        if (ContainerSniffer.playable(head()) == null) {
+            throw UnsupportedFormatException(formatName, message(formatName))
         }
-        if (actual == null) throw UnsupportedFormatException(formatName, message(formatName))
     }
 
     /** Extensions listed but not playable, for docs and tests. */

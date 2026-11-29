@@ -325,8 +325,10 @@ public final class WebDav {
 
     /**
      * The first [bytes] bytes of a file however large it is (fewer when it is
-     * shorter), through one ranged GET; null on 404/416. For telling a
-     * container by its signature when a file is opened.
+     * shorter), through one ranged GET; null for an empty file (416). For
+     * telling a container by its signature when a file is opened. Any other
+     * answer throws [WebDavException]: 401 as UNAUTHORIZED, a missing file
+     * (404) and the rest as HTTP_ERROR with the status.
      */
     public static byte[] readHead(Server s, String href, int bytes) throws IOException {
         return readHead(s, href, bytes, LIBRARY_FILE_HTTP);
@@ -345,7 +347,7 @@ public final class WebDav {
                 .build();
         try (Response r = client.newCall(req).execute()) {
             int code = r.code();
-            if (code == 404 || code == 416) {
+            if (code == 416) {
                 return null;
             }
             if (code != 200 && code != 206) {
@@ -385,7 +387,7 @@ public final class WebDav {
                 .build();
         try (Response r = http.newCall(req).execute()) {
             int code = r.code();
-            if (code == 404 || code == 416) {
+            if (code == 416) {
                 return null;
             }
             if (code == 401) {

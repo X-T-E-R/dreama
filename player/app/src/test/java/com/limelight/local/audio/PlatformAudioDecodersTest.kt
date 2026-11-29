@@ -38,6 +38,9 @@ class PlatformAudioDecodersTest {
     private val dts = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_DTS_HD).setChannelCount(8).setSampleRate(48_000).build()
     private val joc = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_E_AC3_JOC).setChannelCount(6).setSampleRate(48_000).build()
     private val ac3 = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AC3).setChannelCount(6).setSampleRate(48_000).build()
+    private val aac = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).setChannelCount(2).setSampleRate(48_000).build()
+    private val init = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+    private val decoding = PlaybackException.ERROR_CODE_DECODING_FAILED
 
     private val ffmpegDecodesAll = PlatformAudioDecoders.Decodes { true }
 
@@ -86,16 +89,73 @@ class PlatformAudioDecodersTest {
     }
 
     @Test
-    fun eachFormatIsRetriedOnce() {
-        val e = failure(PlaybackException.ERROR_CODE_DECODING_FAILED)
-        val format = PlatformAudioDecoders.formatToRetry(e, ffmpegDecodesAll)!!
-        assertTrue(PlatformAudioDecoders.exclude(format))
-        assertFalse(PlatformAudioDecoders.exclude(format))
+    fun eachFormatIsRetriedOncePerItem() {
+        PlatformAudioDecoders.startItem("/films/a.mkv")
+        val e = failure(decoding)
+        assertSame(dts, PlatformAudioDecoders.retry(e, ffmpegDecodesAll))
+        assertTrue(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_DTS_HD))
         // The same failure again: the platform no longer has the format, so it goes to the user
-        assertNull(PlatformAudioDecoders.formatToRetry(e, ffmpegDecodesAll))
+        assertNull(PlatformAudioDecoders.retry(e, ffmpegDecodesAll))
         // Another format still gets its retry
-        assertSame(ac3, PlatformAudioDecoders.formatToRetry(
-            failure(PlaybackException.ERROR_CODE_DECODING_FAILED, ac3), ffmpegDecodesAll))
+        assertSame(ac3, PlatformAudioDecoders.retry(failure(decoding, ac3), ffmpegDecodesAll))
+        // Errors that are not the platform's take nothing out
+        assertNull(PlatformAudioDecoders.retry(failure(init, aac, "FfmpegAudioRenderer"), ffmpegDecodesAll))
+        assertNull(PlatformAudioDecoders.retry(failure(PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED, aac), ffmpegDecodesAll))
+        assertFalse(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AAC))
+    }
+
+    @Test
+    fun aDecoderThatFailsOnceIsBackForTheNextItem() {
+        // The switch: the old player still holds the AAC decoder and the new item's cannot start
+        PlatformAudioDecoders.startItem("/films/a.mkv")
+        PlatformAudioDecoders.startItem("/films/b.mkv")
+        assertSame(aac, PlatformAudioDecoders.retry(failure(init, aac), ffmpegDecodesAll))
+        assertTrue(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AAC))
+        assertFalse(PlatformAudioDecoders.isExcludedForRun(MimeTypes.AUDIO_AAC))
+        // The same item again (the error screen's retry, the activity started again for it): still out
+        PlatformAudioDecoders.startItem("/films/b.mkv")
+        assertTrue(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AAC))
+        // The next one plays AAC with the headset's decoder
+        PlatformAudioDecoders.startItem("/films/c.mkv")
+        assertFalse(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AAC))
+        val aacDecoder = MediaCodecInfo.newInstance("c2.test.aac.decoder", MimeTypes.AUDIO_AAC, MimeTypes.AUDIO_AAC,
+            null, true, false, false, false, false)
+        val selector = PlatformAudioDecoders.selector { _, _, _ -> listOf(aacDecoder) }
+        assertEquals(listOf(aacDecoder), selector.getDecoderInfos(MimeTypes.AUDIO_AAC, false, false))
+    }
+
+    @Test
+    fun aSecondItemFailingTheSameWayTakesTheDecoderOutForTheRun() {
+        PlatformAudioDecoders.startItem("/films/a.mkv")
+        assertSame(aac, PlatformAudioDecoders.retry(failure(init, aac), ffmpegDecodesAll))
+        // Failing to decode is not failing to start: still only for that item
+        PlatformAudioDecoders.startItem("/films/b.mkv")
+        assertSame(aac, PlatformAudioDecoders.retry(failure(decoding, aac), ffmpegDecodesAll))
+        assertFalse(PlatformAudioDecoders.isExcludedForRun(MimeTypes.AUDIO_AAC))
+        // Nor is another format failing to start
+        PlatformAudioDecoders.startItem("/films/c.mkv")
+        assertSame(ac3, PlatformAudioDecoders.retry(failure(init, ac3), ffmpegDecodesAll))
+        assertFalse(PlatformAudioDecoders.isExcludedForRun(MimeTypes.AUDIO_AC3))
+        // A second item whose AAC decoder cannot start: out for the rest of the run
+        assertSame(aac, PlatformAudioDecoders.retry(failure(init, aac), ffmpegDecodesAll))
+        assertTrue(PlatformAudioDecoders.isExcludedForRun(MimeTypes.AUDIO_AAC))
+        for (next in listOf("/films/d.mkv", "plugin\nepisode-2")) {
+            PlatformAudioDecoders.startItem(next)
+            assertTrue(next, PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AAC))
+            // And as the platform has no AAC decoder any more, FFmpeg's failing is shown
+            assertNull(PlatformAudioDecoders.retry(failure(init, aac), ffmpegDecodesAll))
+        }
+        assertFalse(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AC3))
+    }
+
+    @Test
+    fun theSameItemFailingAgainIsNotASecondItem() {
+        PlatformAudioDecoders.startItem("/films/a.mkv")
+        assertSame(aac, PlatformAudioDecoders.retry(failure(decoding, aac), ffmpegDecodesAll))
+        // The user tries the same file again: what was out for it stays out, nothing new is counted
+        PlatformAudioDecoders.startItem("/films/a.mkv")
+        assertNull(PlatformAudioDecoders.retry(failure(decoding, aac), ffmpegDecodesAll))
+        assertFalse(PlatformAudioDecoders.isExcludedForRun(MimeTypes.AUDIO_AAC))
     }
 
     @Test
@@ -105,14 +165,14 @@ class PlatformAudioDecodersTest {
         val base = MediaCodecSelector { _, _, _ -> listOf(ac3Decoder) }
         val selector = PlatformAudioDecoders.selector(base)
         assertEquals(1, selector.getDecoderInfos(MimeTypes.AUDIO_AC3, false, false).size)
-        PlatformAudioDecoders.exclude(ac3)
+        PlatformAudioDecoders.retry(failure(init, ac3), ffmpegDecodesAll)
         assertTrue(selector.getDecoderInfos(MimeTypes.AUDIO_AC3, false, false).isEmpty())
         assertEquals(1, selector.getDecoderInfos(MimeTypes.AUDIO_E_AC3, false, false).size)
     }
 
     @Test
     fun takingOutJocTakesOutTheEac3DecodersThePlatformPlaysItWith() {
-        assertTrue(PlatformAudioDecoders.exclude(joc))
+        assertSame(joc, PlatformAudioDecoders.retry(failure(init, joc), ffmpegDecodesAll))
         assertTrue(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_E_AC3_JOC))
         assertTrue(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_E_AC3))
         assertFalse(PlatformAudioDecoders.isExcluded(MimeTypes.AUDIO_AC3))
@@ -132,7 +192,7 @@ class PlatformAudioDecodersTest {
         // Claimed (beyond its stated limits only because the stand-in decoder states none)
         assertTrue(RendererCapabilities.getFormatSupport(platform.capabilities.supportsFormat(ac3)) >
             C.FORMAT_UNSUPPORTED_SUBTYPE)
-        PlatformAudioDecoders.exclude(ac3)
+        PlatformAudioDecoders.retry(failure(decoding, ac3), ffmpegDecodesAll)
         assertEquals(C.FORMAT_UNSUPPORTED_SUBTYPE,
             RendererCapabilities.getFormatSupport(platform.capabilities.supportsFormat(ac3)))
     }

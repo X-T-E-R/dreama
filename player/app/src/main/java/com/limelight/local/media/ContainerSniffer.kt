@@ -1,5 +1,7 @@
 package com.limelight.local.media
 
+import com.limelight.local.extractor.M2tsExtractor
+
 /**
  * What a file's first bytes say it is, for a file whose name says the player
  * cannot open it ([ContainerSupport]). Names lie: a download's .rmvb can be an
@@ -29,14 +31,14 @@ object ContainerSniffer {
             b.size >= 4 && ascii(b, 0, "FLV") && u8(b, 3) == 1 -> "FLV"
             b.size >= 4 && u8(b, 0) == 0 && u8(b, 1) == 0 && u8(b, 2) == 1 && u8(b, 3) == 0xBA -> "MPEG-PS"
             cadence(b, 0, 188) -> "MPEG-TS"
-            cadence(b, 4, 192) -> "M2TS"
+            // The rule the player's M2TS extractor sniffs by, so a file that passes here opens there
+            M2tsExtractor.firstSync(b, b.size) >= 0 -> "M2TS"
             else -> null
         }
     }
 
     // Sync bytes (0x47) a packet apart, five of them, starting within the
-    // first packet, as Media3's TsExtractor sniffs; a Blu-ray packet's sync
-    // byte follows its 4-byte timestamp
+    // first packet, as Media3's TsExtractor sniffs
     private fun cadence(b: ByteArray, first: Int, packet: Int): Boolean {
         for (start in first until first + packet) {
             if (start + 4 * packet >= b.size) return false

@@ -32,6 +32,8 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
+#include "channel_matrix.h"
+
 #define LOG_TAG "ffmpeg_jni"
 #define LOGE(...) \
   ((void)__android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__))
@@ -50,7 +52,9 @@ extern "C" {
 // Android layout of up to 8 channels, unity gains unless a channel has no
 // slot. swresample applies it as given (swr_set_matrix), so none of its own
 // downmix and normalisation runs and every channel reaches the stereo mix
-// at the level the MediaCodec path gives it.
+// at the level the MediaCodec path gives it. A matrix that folds channels
+// together is mixed in float, so a sum past full scale clips rather than
+// wraps (channel_matrix.h).
 static jmethodID channelPlacementMethod;
 
 static uint64_t androidChannelMask(int channelCount) {
@@ -426,6 +430,7 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
                               0,                            // log_offset
                               NULL                          // log_ctx
           );
+      int outCount = outLayout.nb_channels;
       av_channel_layout_uninit(&outLayout);
       if (result < 0) {
         logError("swr_alloc_set_opts2", result);
@@ -434,11 +439,11 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
         return transformError(result);
       }
       if (matrix) {
-        result = swr_set_matrix(resampleContext, matrix,
-                                context->ch_layout.nb_channels);
+        result = setChannelMatrix(resampleContext, matrix,
+                                  context->ch_layout.nb_channels, outCount);
         av_freep(&matrix);
         if (result < 0) {
-          logError("swr_set_matrix", result);
+          logError("setChannelMatrix", result);
           swr_free(&resampleContext);
           av_frame_free(&frame);
           return transformError(result);

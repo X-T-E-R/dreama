@@ -14,6 +14,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.ts.TsExtractor
+import com.limelight.local.extractor.HdmvTsExtractor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -71,7 +72,7 @@ class LocalExtractorsFactoryTest {
 
     /** Formats the factory's TS extractor finds in the fixture. */
     private fun formats(factory: ExtractorsFactory): List<Format> {
-        val ts: Extractor = factory.createExtractors().first { it is TsExtractor }
+        val ts: Extractor = factory.createExtractors().first { it is TsExtractor || it is HdmvTsExtractor }
         assertTrue(ts.sniff(DefaultExtractorInput(Reader(bytes, 0), 0, C.LENGTH_UNSET.toLong())))
         val out = Tracks()
         ts.init(out)

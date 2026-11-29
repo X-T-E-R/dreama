@@ -208,6 +208,9 @@ public class LocalPlayerXR extends Activity
     private long lastKnownPositionMs;
     // The current item has been ready once; the session's surface is on the player
     private boolean ready;
+    // A headset audio decoder that fails hands its track to FFmpeg, quietly
+    private final com.limelight.local.audio.PlatformAudioRetry audioRetry =
+            new com.limelight.local.audio.PlatformAudioRetry(androidx.media3.decoder.ffmpeg.FfmpegLibrary::supportsFormat);
     private boolean surfaceSet;
     private boolean wantPlay = true;
     /** A plugin load is running: the player holds only the stopped stream of what it replaces. */
@@ -423,9 +426,12 @@ public class LocalPlayerXR extends Activity
         return createTrackSelector(context, SubtitleDefaultLang.ZH_HANS);
     }
 
-    /** Creates the shared track selector honoring the user's preferred subtitle language (§3.8). */
+    /**
+     * Creates the shared track selector honoring the user's preferred subtitle language (§3.8),
+     * with the app's own rule for the starting audio track (LocalTrackSelector).
+     */
     static DefaultTrackSelector createTrackSelector(Context context, SubtitleDefaultLang prefLang) {
-        DefaultTrackSelector trackSelector = new DefaultTrackSelector(context);
+        DefaultTrackSelector trackSelector = new com.limelight.local.audio.LocalTrackSelector(context);
         applyPreferredSubtitleLanguage(trackSelector, prefLang);
         return trackSelector;
     }
@@ -481,6 +487,7 @@ public class LocalPlayerXR extends Activity
         if (qualitySwitcher != null) {
             qualitySwitcher.onLoading(args.getItemId());
         }
+        audioRetry.startItem(args.getSourceId() + "\n" + args.getItemId());
         qualitySwapPending = false;
         castId = 0;
         startMs = args.getStartMs();
@@ -662,6 +669,7 @@ public class LocalPlayerXR extends Activity
         player.setRepeatMode(castId != 0 ? Player.REPEAT_MODE_OFF : Player.REPEAT_MODE_ONE);
         player.setWakeMode(isHttp(uri) ? C.WAKE_MODE_NETWORK : C.WAKE_MODE_NONE);
         player.setPlayWhenReady(false);
+        audioRetry.startItem(uri != null ? uri.toString() : null);
         player.setMediaItem(item.build());
         player.prepare();
         DanmakuSessionManager dm = danmakuManager;
@@ -1370,6 +1378,7 @@ public class LocalPlayerXR extends Activity
             if (alignRenderersFactory != null) {
                 alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
             }
+            audioRetry.onPlaybackStateChanged(state);
             if (state == Player.STATE_READY && !ready) {
                 ready = true;
                 final boolean afterSwap = qualitySwapPending;
@@ -1410,7 +1419,7 @@ public class LocalPlayerXR extends Activity
                 if (qualitySwitcher != null) {
                     qualitySwitcher.onPlayerReady();
                 }
-            } else if (state == Player.STATE_BUFFERING && ready
+            } else if (state == Player.STATE_BUFFERING && ready && !audioRetry.isQuiet()
                     && (PluginHostGuards.isPluginSource(sourceKind) || isHttp(getIntent().getData()))) {
                 notice(getString(com.limelight.R.string.player_buffering), null);
             } else if (state == Player.STATE_ENDED) {
@@ -1556,12 +1565,12 @@ public class LocalPlayerXR extends Activity
     };
 
     // A headset audio decoder that failed on a format FFmpeg decodes: FFmpeg gets the track, at
-    // the same place and with no error shown (once per format, see PlatformAudioDecoders)
+    // the same place, with no error shown and no 「缓冲中」 (once per format and item, see
+    // PlatformAudioDecoders and PlatformAudioRetry)
     private boolean retryAudioWithFfmpeg(PlaybackException e) {
         ExoPlayer p = player;
-        Format format = p != null ? com.limelight.local.audio.PlatformAudioDecoders.formatToRetry(
-                e, androidx.media3.decoder.ffmpeg.FfmpegLibrary::supportsFormat) : null;
-        if (format == null || !com.limelight.local.audio.PlatformAudioDecoders.exclude(format)) {
+        Format format = p != null ? audioRetry.onPlayerError(e) : null;
+        if (format == null) {
             return false;
         }
         LimeLog.warning("depth3d: the headset's " + format.sampleMimeType + " decoder failed ("

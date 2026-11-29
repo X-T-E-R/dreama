@@ -9,7 +9,7 @@ MediaCodec。
 | `arm64-v8a/libavcodec.a`、`libswresample.a`、`libavutil.a`，`include/` | FFmpeg 7.1.5（`ffmpeg-7.1.5.tar.xz`，SHA-256 `de668509…d558f`，FFmpeg 发布密钥签名） | LGPL-2.1+（`COPYING.LGPLv2.1`），没有 `--enable-gpl` / `--enable-nonfree` |
 | `ffmpeg_jni.cc` | Media3 1.11.1 的 FFmpeg 扩展（`androidx/media` 8c6678b6），打了 `patches/0001` | Apache-2.0（`LICENSE.media3`） |
 | `src/main/java/androidx/media3/decoder/ffmpeg/` 下的 5 个 Java 文件 | 同上（只取音频部分，没有视频渲染器），打了 `patches/0002` | Apache-2.0 |
-| `Android.mk`、`android/ffmpeg_stub.c`、`build-ffmpeg.sh`、`patches/` | 本项目 | GPLv3 |
+| `Android.mk`、`channel_matrix.h`、`android/ffmpeg_stub.c`、`build-ffmpeg.sh`、`patches/` | 本项目 | GPLv3 |
 
 ## 解码器
 
@@ -57,8 +57,16 @@ false，播放和以前一样。
   电平和 MediaCodec 解出来的一样：6.0、7.0 的环绕走环绕系数，6.1、4.0 的后中走后中
   系数，2.1、3.1 只多一个空的位置。Android 布局里没有的声道（FLC/FRC、宽声道、顶层和
   底层声道、第二个 LFE）按 swresample 默认的方式并进最近的位置，顶层和底层 −3 dB；超过
-  8 声道的流也这样并成 8 声道以内。`FfmpegAudioRenderer` 按并过之后的声道数问
-  `AudioSink`。测试：`ChannelPlacementTest` 覆盖 FFmpeg 命名的全部布局。
+  8 声道的流也这样并成 8 声道以内。并声道会让一个位置的权重加起来超过 1（7.1 wide、
+  octagonal 是 2，x.1.2 和 cube 是 1.707），这时整个矩阵一起按比例缩到最大的那个位置正好
+  是 1：声道之间的相对电平不变，只是整条流轻一些（这些布局 4.6～6 dB，并得最多的 22.2
+  约 11 dB）；常见布局（立体声到 7.1）不用并，也不缩。矩阵经 `channel_matrix.h` 的
+  `setChannelMatrix` 交给 swresample：只搬声道（权重全是 0 或 1）的照旧走 swresample
+  自己选的 16 位整数路径，逐位不变；其余的把 `internal_sample_fmt` 设成 FLTP 用浮点混，
+  超出满刻度时削顶，不会像 16 位整数路径那样回绕成反相的爆音。`FfmpegAudioRenderer`
+  按并过之后的声道数问 `AudioSink`。测试：`ChannelPlacementTest` 覆盖 FFmpeg 命名的全部
+  布局；`src/test/cpp/test_swr_matrix.c` 用本机的 libswresample（pkg-config 找得到时）
+  验证削顶、逐位拷贝和缩过的矩阵不超满刻度。
 - `0002-no-checker-qual.patch`：去掉 `FfmpegLibrary` 对 checker-qual 注解的依赖（应用里没有这个库）。
 
 ## 重新生成

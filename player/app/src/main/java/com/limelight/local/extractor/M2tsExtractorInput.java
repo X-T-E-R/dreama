@@ -25,6 +25,13 @@ import java.io.IOException;
  * v(p(v)) == v} for every v; TsExtractor's duration reader depends on it, as
  * it seeks and then checks that the input stands exactly where it asked.
  *
+ * <p>A file cut off at its start (a capture or a copy that began mid-stream)
+ * has its first whole packet at {@code first}, not 0. The bytes before it are
+ * a packet with no header to read, and are treated as one long header: they
+ * map to virtual 0 and are never read as content, and the formulas above apply
+ * to {@code p - first}. Virtual 0 is then at {@code first}, so a seek to the
+ * start lands on the first whole packet.
+ *
  * <p>No position is kept here: each call derives the virtual read and peek
  * positions from the wrapped input's physical ones, because the player hands
  * the extractor a new input after every seek and after every load retry. Reads
@@ -41,10 +48,18 @@ final class M2tsExtractorInput implements ExtractorInput {
     static final int TS_PACKET_SIZE = 188;
 
     private final ExtractorInput input;
-    private final byte[] headerScratch = new byte[HEADER_SIZE];
+    private final int first;
+    // Large enough for the bytes before the first whole packet
+    private final byte[] headerScratch = new byte[PACKET_SIZE];
 
     M2tsExtractorInput(ExtractorInput input) {
+        this(input, 0);
+    }
+
+    /** @param first Where the first whole packet (its header) starts, 0 to 191. */
+    M2tsExtractorInput(ExtractorInput input, int first) {
         this.input = input;
+        this.first = first;
     }
 
     /** The wrapped, physical input. */
@@ -66,15 +81,34 @@ final class M2tsExtractorInput implements ExtractorInput {
         return r == 0 ? k * PACKET_SIZE : k * PACKET_SIZE + HEADER_SIZE + r;
     }
 
+    /** As {@link #toVirtual(long)}, for a stream whose first whole packet is at {@code first}. */
+    static long toVirtual(long physical, int first) {
+        return physical < first ? 0 : toVirtual(physical - first);
+    }
+
+    /** As {@link #toPhysical(long)}, for a stream whose first whole packet is at {@code first}. */
+    static long toPhysical(long virtual, int first) {
+        return toPhysical(virtual) + first;
+    }
+
     /**
      * Physical bytes from {@code physical} up to and including the content byte
      * {@code length} virtual bytes on ({@code length} > 0), capped to an int.
      */
-    private static int physicalSpan(long physical, int length) {
+    private int physicalSpan(long physical, int length) {
         // Not toPhysical(): that puts a packet's first byte at its header
-        long last = toVirtual(physical) + length - 1;
-        long lastContent = last / TS_PACKET_SIZE * PACKET_SIZE + HEADER_SIZE + last % TS_PACKET_SIZE;
+        long last = toVirtual(physical, first) + length - 1;
+        long lastContent = first + last / TS_PACKET_SIZE * PACKET_SIZE + HEADER_SIZE + last % TS_PACKET_SIZE;
         return (int) Math.min(Integer.MAX_VALUE, lastContent + 1 - physical);
+    }
+
+    /** Bytes from {@code physical} to the next content byte: 0 on one, else header bytes. */
+    private int headerLeft(long physical) {
+        if (physical < first) {
+            return (int) (first - physical) + HEADER_SIZE;
+        }
+        int r = (int) ((physical - first) % PACKET_SIZE);
+        return r < HEADER_SIZE ? HEADER_SIZE - r : 0;
     }
 
     /**
@@ -82,18 +116,18 @@ final class M2tsExtractorInput implements ExtractorInput {
      * holds the physical stream from {@code physical} on. Returns the content
      * byte count, now at the front of that range.
      */
-    private static int stripHeaders(long physical, byte[] buffer, int offset, int length) {
+    private int stripHeaders(long physical, byte[] buffer, int offset, int length) {
         int read = offset;
         int write = offset;
         int end = offset + length;
         long p = physical;
         while (read < end) {
-            int r = (int) (p % PACKET_SIZE);
+            int header = headerLeft(p);
             int n;
-            if (r < HEADER_SIZE) {
-                n = Math.min(HEADER_SIZE - r, end - read);
+            if (header > 0) {
+                n = Math.min(header, end - read);
             } else {
-                n = Math.min(PACKET_SIZE - r, end - read);
+                n = Math.min(PACKET_SIZE - (int) ((p - first) % PACKET_SIZE), end - read);
                 if (write != read) {
                     System.arraycopy(buffer, read, buffer, write, n);
                 }
@@ -164,7 +198,7 @@ final class M2tsExtractorInput implements ExtractorInput {
             if (n == C.RESULT_END_OF_INPUT) {
                 return C.RESULT_END_OF_INPUT;
             }
-            int content = (int) (toVirtual(start + n) - toVirtual(start));
+            int content = (int) (toVirtual(start + n, first) - toVirtual(start, first));
             if (content > 0) {
                 return content;
             }
@@ -185,7 +219,7 @@ final class M2tsExtractorInput implements ExtractorInput {
                 }
                 throw new EOFException();
             }
-            done += (int) (toVirtual(start + n) - toVirtual(start));
+            done += (int) (toVirtual(start + n, first) - toVirtual(start, first));
         }
         return true;
     }
@@ -280,11 +314,11 @@ final class M2tsExtractorInput implements ExtractorInput {
     /** Peeks over the rest of a header the peek position is in; false at the end of input. */
     private boolean skipPeekHeader() throws IOException {
         while (true) {
-            int r = (int) (input.getPeekPosition() % PACKET_SIZE);
-            if (r >= HEADER_SIZE) {
+            int header = headerLeft(input.getPeekPosition());
+            if (header == 0) {
                 return true;
             }
-            if (input.peek(headerScratch, 0, HEADER_SIZE - r) == C.RESULT_END_OF_INPUT) {
+            if (input.peek(headerScratch, 0, Math.min(header, headerScratch.length)) == C.RESULT_END_OF_INPUT) {
                 return false;
             }
         }
@@ -307,22 +341,22 @@ final class M2tsExtractorInput implements ExtractorInput {
 
     @Override
     public long getPeekPosition() {
-        return toVirtual(input.getPeekPosition());
+        return toVirtual(input.getPeekPosition(), first);
     }
 
     @Override
     public long getPosition() {
-        return toVirtual(input.getPosition());
+        return toVirtual(input.getPosition(), first);
     }
 
     @Override
     public long getLength() {
         long length = input.getLength();
-        return length == C.LENGTH_UNSET ? C.LENGTH_UNSET : toVirtual(length);
+        return length == C.LENGTH_UNSET ? C.LENGTH_UNSET : toVirtual(length, first);
     }
 
     @Override
     public <E extends Throwable> void setRetryPosition(long position, E e) throws E {
-        input.setRetryPosition(toPhysical(position), e);
+        input.setRetryPosition(toPhysical(position, first), e);
     }
 }

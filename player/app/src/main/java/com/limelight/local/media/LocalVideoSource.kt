@@ -9,6 +9,8 @@ import android.provider.MediaStore
 import com.limelight.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
+import java.io.IOException
 
 /**
  * Every video MediaStore knows about on the headset. There is no metadata
@@ -71,9 +73,20 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     override suspend fun playback(itemId: String): PlaybackInfo {
         val row = byId(itemId) ?: throw ItemNotFoundException(itemId)
-        // A name the player cannot open is checked against the file's first bytes, here only
+        // A name the player cannot open is checked against the file's first bytes, here only.
+        // A file that cannot be read is gone or locked, not of an unsupported format
         row.unsupported?.let { format ->
-            withContext(Dispatchers.IO) { ContainerSupport.requireSniffed(format) { head(uri(row.id)) } }
+            withContext(Dispatchers.IO) {
+                try {
+                    ContainerSupport.requireSniffed(format) { head(uri(row.id)) }
+                } catch (e: FileNotFoundException) {
+                    throw ItemNotFoundException(itemId)
+                } catch (e: SecurityException) {
+                    throw SourceNeedsSetupException(app.getString(R.string.home_empty_local_perm))
+                } catch (e: IOException) {
+                    throw SourceUnavailableException(e.message ?: e.toString(), e)
+                }
+            }
         }
         return PlaybackInfo(uri(row.id).toString(), title = row.title)
     }

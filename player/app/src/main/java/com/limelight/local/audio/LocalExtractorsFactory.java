@@ -3,7 +3,6 @@ package com.limelight.local.audio;
 import android.net.Uri;
 
 import androidx.annotation.OptIn;
-import androidx.media3.common.util.TimestampAdjuster;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.Extractor;
@@ -14,6 +13,7 @@ import androidx.media3.extractor.text.SubtitleParser;
 import androidx.media3.extractor.ts.TsExtractor;
 
 import com.limelight.local.extractor.HdmvPayloadReaderFactory;
+import com.limelight.local.extractor.HdmvTsExtractor;
 import com.limelight.local.extractor.M2tsExtractor;
 import com.limelight.local.extractor.MatroskaAllAudioExtractor;
 
@@ -26,8 +26,8 @@ import java.util.Map;
  * defaults, with two changes to MPEG-TS and one to Matroska.
  *
  * <p>Media3's TsExtractor becomes one with the Blu-ray stream types
- * ({@link HdmvPayloadReaderFactory}): TrueHD, E-AC-3 and DTS-HD under their
- * Blu-ray numbers, and PGS subtitles. DTS under 0x82 (HDMV DTS, which Blu-ray
+ * ({@link HdmvTsExtractor}, {@link HdmvPayloadReaderFactory}): TrueHD, E-AC-3
+ * and DTS-HD under their Blu-ray numbers, and PGS subtitles. DTS under 0x82 (HDMV DTS, which Blu-ray
  * tools and FFmpeg write) was the first of these; Media3 leaves it out because
  * SCTE-27 subtitles share the type, but those are a North American cable
  * thing and DTS soundtracks in .ts files are not.
@@ -105,13 +105,7 @@ public final class LocalExtractorsFactory implements ExtractorsFactory {
         for (Extractor extractor : extractors) {
             if (extractor instanceof TsExtractor) {
                 out.add(new M2tsExtractor(subtitleParserFactory, textTrackTranscodingEnabled));
-                out.add(new TsExtractor(
-                        TsExtractor.MODE_SINGLE_PMT,
-                        textTrackTranscodingEnabled ? 0 : TsExtractor.FLAG_EMIT_RAW_SUBTITLE_DATA,
-                        subtitleParserFactory,
-                        new TimestampAdjuster(0),
-                        new HdmvPayloadReaderFactory(/* forceHdmv= */ false),
-                        TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES));
+                out.add(new HdmvTsExtractor(subtitleParserFactory, textTrackTranscodingEnabled));
             } else if (extractor instanceof MatroskaExtractor) {
                 out.add(new MatroskaAllAudioExtractor(subtitleParserFactory,
                         (textTrackTranscodingEnabled ? 0 : MatroskaExtractor.FLAG_EMIT_RAW_SUBTITLE_DATA)

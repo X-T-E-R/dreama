@@ -1,10 +1,18 @@
 --- a/jni/ffmpeg-audio/ffmpeg_jni.cc
 +++ b/jni/ffmpeg-audio/ffmpeg_jni.cc
-@@ -39,6 +39,107 @@
-   ((void)__android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__))
+@@ -32,6 +32,8 @@
+ #include <libswresample/swresample.h>
+ }
+ 
++#include "channel_matrix.h"
++
+ #define LOG_TAG "ffmpeg_jni"
+ #define LOGE(...) \
+   ((void)__android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__))
+@@ -40,6 +42,109 @@
  
  #define ERROR_STRING_BUFFER_LENGTH 256
-+
+ 
 +// depth3d: Android reads N-channel PCM in the order of its default channel
 +// mask for N (AudioFormat.CHANNEL_OUT_*), and so does Dreama's stereo
 +// downmix; FFmpeg outputs a stream's channels in its own order (6.1 is
@@ -15,7 +23,9 @@
 +// Android layout of up to 8 channels, unity gains unless a channel has no
 +// slot. swresample applies it as given (swr_set_matrix), so none of its own
 +// downmix and normalisation runs and every channel reaches the stereo mix
-+// at the level the MediaCodec path gives it.
++// at the level the MediaCodec path gives it. A matrix that folds channels
++// together is mixed in float, so a sum past full scale clips rather than
++// wraps (channel_matrix.h).
 +static jmethodID channelPlacementMethod;
 +
 +static uint64_t androidChannelMask(int channelCount) {
@@ -105,10 +115,11 @@
 +  }
 +  return context->ch_layout.nb_channels;
 +}
- 
++
  // Output format corresponding to AudioFormat.ENCODING_PCM_16BIT.
  static const AVSampleFormat OUTPUT_FORMAT_PCM_16BIT = AV_SAMPLE_FMT_S16;
-@@ -173,7 +274,7 @@
+ // Output format corresponding to AudioFormat.ENCODING_PCM_FLOAT.
+@@ -173,7 +278,7 @@
      LOGE("Context must be non-NULL.");
      return -1;
    }
@@ -117,7 +128,7 @@
  }
  
  jint ffmpegGetSampleRate(JNIEnv* env, jobject thiz, jlong context) {
-@@ -304,9 +405,19 @@
+@@ -304,9 +409,19 @@
                                                sampleFormat, 1);
      SwrContext* resampleContext = static_cast<SwrContext*>(context->opaque);
      if (!resampleContext) {
@@ -138,10 +149,11 @@
                                context->request_sample_fmt,  // out_sample_fmt
                                sampleRate,                   // out_sample_rate
                                &context->ch_layout,          // in_ch_layout
-@@ -315,14 +426,28 @@
+@@ -315,14 +430,29 @@
                                0,                            // log_offset
                                NULL                          // log_ctx
            );
++      int outCount = outLayout.nb_channels;
 +      av_channel_layout_uninit(&outLayout);
        if (result < 0) {
          logError("swr_alloc_set_opts2", result);
@@ -150,11 +162,11 @@
          return transformError(result);
        }
 +      if (matrix) {
-+        result = swr_set_matrix(resampleContext, matrix,
-+                                context->ch_layout.nb_channels);
++        result = setChannelMatrix(resampleContext, matrix,
++                                  context->ch_layout.nb_channels, outCount);
 +        av_freep(&matrix);
 +        if (result < 0) {
-+          logError("swr_set_matrix", result);
++          logError("setChannelMatrix", result);
 +          swr_free(&resampleContext);
 +          av_frame_free(&frame);
 +          return transformError(result);
@@ -167,7 +179,7 @@
          av_frame_free(&frame);
          return transformError(result);
        }
-@@ -331,7 +456,8 @@
+@@ -331,7 +461,8 @@
  
      int outSampleSize = av_get_bytes_per_sample(context->request_sample_fmt);
      int outSamples = swr_get_out_samples(resampleContext, sampleCount);
@@ -177,7 +189,7 @@
      if (outSize + bufferOutSize > outputSize) {
        LOGD(
            "Output buffer size (%d) too small for output data (%d), "
-@@ -408,6 +534,12 @@
+@@ -408,6 +539,12 @@
      LOGE("JNI_OnLoad: GetMethodID failed");
      return -1;
    }

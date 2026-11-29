@@ -35,9 +35,10 @@ import androidx.media3.extractor.ts.TsPayloadReader;
  * <p>Two of these types mean something else outside Blu-ray: 0x80 is DigiCipher II
  * video (MPEG-2) and 0x86 SCTE-35 splice information. They get the Blu-ray
  * meaning only in HDMV mode: always for .m2ts ({@code forceHdmv}), and for a
- * plain .ts only when the stream's descriptors carry an "HDMV" registration
- * descriptor, as Blu-ray authoring tools write. The other Blu-ray types clash
- * with nothing Media3 reads, so a remux saved as plain .ts gets them anyway.
+ * plain .ts only when the program's descriptors ({@link HdmvTsExtractor} finds
+ * them) or the stream's carry an "HDMV" registration descriptor, as Blu-ray
+ * authoring tools write. The other Blu-ray types clash with nothing Media3
+ * reads, so a remux saved as plain .ts gets them anyway.
  */
 @OptIn(markerClass = UnstableApi.class)
 public final class HdmvPayloadReaderFactory implements TsPayloadReader.Factory {
@@ -66,12 +67,19 @@ public final class HdmvPayloadReaderFactory implements TsPayloadReader.Factory {
     private static final long FORMAT_IDENTIFIER_HDMV = 0x48444D56L; // "HDMV"
 
     private final boolean forceHdmv;
+    // The program registered as HDMV (set by HdmvTsExtractor before the streams are created)
+    private boolean programHdmv;
     private final DefaultTsPayloadReaderFactory media3 =
             new DefaultTsPayloadReaderFactory(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS);
 
     /** @param forceHdmv Whether 0x80 and 0x86 always take their Blu-ray meaning (.m2ts). */
     public HdmvPayloadReaderFactory(boolean forceHdmv) {
         this.forceHdmv = forceHdmv;
+    }
+
+    /** Whether the stream's program carries an "HDMV" registration descriptor. */
+    void setProgramHdmv(boolean programHdmv) {
+        this.programHdmv = programHdmv;
     }
 
     @Override
@@ -112,7 +120,7 @@ public final class HdmvPayloadReaderFactory implements TsPayloadReader.Factory {
     }
 
     private boolean isHdmv(TsPayloadReader.EsInfo esInfo) {
-        return forceHdmv || hasHdmvRegistration(esInfo.descriptorBytes);
+        return forceHdmv || programHdmv || hasHdmvRegistration(esInfo.descriptorBytes);
     }
 
     /** Whether an ES_info descriptor loop has a registration descriptor for "HDMV". */

@@ -3,6 +3,8 @@
 #
 #   ffmpeg_jni.cc  Media3 1.11.1's FFmpeg extension JNI glue (Apache-2.0),
 #                  with patches/*.patch applied
+#   channel_matrix.h  how the glue hands swresample the channel placement
+#                  (ours: ffmpeg_jni.cc includes it, src/test/cpp tests it)
 #   arm64-v8a/     FFmpeg 7.1.5 libavcodec / libswresample / libavutil,
 #   include/       audio decoders only, LGPL-2.1+ (no --enable-gpl/nonfree)
 #

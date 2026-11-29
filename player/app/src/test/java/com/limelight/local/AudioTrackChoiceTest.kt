@@ -1,19 +1,26 @@
 package com.limelight.local
 
 import android.app.Application
+import android.media.MediaFormat
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.test.core.app.ApplicationProvider
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -21,23 +28,20 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.MediaCodecInfoBuilder
+import org.robolectric.shadows.ShadowMediaCodecList
 
 /**
- * Which audio track the player starts with, now that FFmpeg decodes AC-3,
- * E-AC-3, DTS and TrueHD where the headset has no decoder for them.
- *
- * Media3 ranks the tracks it can play by, in order: a preferred language,
- * the container's default flag, the system language, whether the track is
- * within the device's channel constraints, then (among others) the channel
- * count. A device without a spatializer, as the headsets are, has only Dolby
- * formats (AC-3, E-AC-3, AC-4) of more than two channels within those
- * constraints. So a 5.1 AC-3 or E-AC-3 track, unplayable before, now beats a
- * 2.0 AAC one when nothing else tells them apart. That is deliberate (the
- * multichannel track is usually the main mix, and it is downmixed to the same
- * stereo), and the language and the default flag still decide first. A
- * multichannel DTS or TrueHD track still gives way to a stereo one, unless it
- * is flagged default, in the language or the only one, and between two such
- * tracks Media3 takes the one with fewer channels.
+ * Which audio track the player starts with (LocalTrackSelector): the app's
+ * own rule, the same for every codec the headset or FFmpeg decodes. The
+ * preferred language, then the container's default flag, then the system
+ * language, then more channels (5.1 and 7.1 before 2.0, more than 7.1 as
+ * 7.1), then the codec. Whether the headset's decoder is in hardware, and
+ * which formats Media3 counts as within the device's channel constraints
+ * (only Dolby ones above two channels without a spatializer), do not enter
+ * into it: Media3's own ranking put both ahead of the channel count, so a
+ * 5.1 DTS track lost to a 2.0 AAC one, and a 5.1 AC-3 one lost to it only on
+ * a headset whose AAC decoder says it is in hardware.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -45,23 +49,45 @@ class AudioTrackChoiceTest {
 
     private val app = ApplicationProvider.getApplicationContext<Application>()
 
-    /** A renderer that takes the given sample types, as the platform and FFmpeg do, neither in hardware. */
-    private class Renderer(private val name: String, private val mimes: Set<String>) : RendererCapabilities {
+    /**
+     * A renderer that takes the given sample types, as the platform and FFmpeg
+     * do, neither in hardware; the types in [exceeds] only beyond its stated
+     * limits (tried, as the selector tries them).
+     */
+    private class Renderer(
+        private val name: String,
+        private val mimes: Set<String>,
+        private val exceeds: Set<String> = emptySet(),
+    ) : RendererCapabilities {
         override fun getName() = name
         override fun getTrackType() = C.TRACK_TYPE_AUDIO
-        override fun supportsFormat(format: Format): Int = RendererCapabilities.create(
-            if (format.sampleMimeType in mimes) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_SUBTYPE)
+        override fun supportsFormat(format: Format): Int = RendererCapabilities.create(when (format.sampleMimeType) {
+            in mimes -> C.FORMAT_HANDLED
+            in exceeds -> C.FORMAT_EXCEEDS_CAPABILITIES
+            else -> C.FORMAT_UNSUPPORTED_SUBTYPE
+        })
         override fun supportsMixedMimeTypeAdaptation() = RendererCapabilities.ADAPTIVE_NOT_SUPPORTED
     }
+
+    private val ffmpegTypes = setOf(MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_DTS,
+        MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_FLAC)
 
     // The headset decodes AAC; FFmpeg the rest. Platform first, as LocalRenderersFactory orders them
     private val renderers = arrayOf<RendererCapabilities>(
         Renderer("MediaCodecAudioRenderer", setOf(MimeTypes.AUDIO_AAC)),
-        Renderer("FfmpegAudioRenderer",
-            setOf(MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_TRUEHD)),
+        Renderer("FfmpegAudioRenderer", ffmpegTypes),
     )
 
-    private fun track(id: String, mime: String, channels: Int, language: String? = null, default: Boolean = false) =
+    @After
+    fun reset() {
+        ShadowMediaCodecList.reset()
+        MediaCodecUtil.clearDecoderInfoCache()
+    }
+
+    private fun track(
+        id: String, mime: String, channels: Int, language: String? = null, default: Boolean = false,
+        roles: Int = 0, bitrate: Int = Format.NO_VALUE,
+    ) =
         Format.Builder()
             .setId(id)
             .setSampleMimeType(mime)
@@ -69,16 +95,26 @@ class AudioTrackChoiceTest {
             .setSampleRate(48_000)
             .setLanguage(language)
             .setSelectionFlags(if (default) C.SELECTION_FLAG_DEFAULT else 0)
+            .setRoleFlags(roles)
+            .setAverageBitrate(bitrate)
             .build()
 
-    /** The id of the track the app's selector starts with. */
-    private fun chosen(vararg tracks: Format, audioLanguage: String? = null): String {
-        val selector = LocalPlayerXR.createTrackSelector(app)
+    /** The id of the track the app's selector (or [selector]) starts with. */
+    private fun chosen(
+        vararg tracks: Format,
+        audioLanguage: String? = null,
+        renderers: Array<RendererCapabilities> = this.renderers,
+        selector: DefaultTrackSelector = LocalPlayerXR.createTrackSelector(app),
+        override: ((TrackGroupArray) -> TrackSelectionOverride)? = null,
+    ): String {
         if (audioLanguage != null) {
             selector.setParameters(selector.buildUponParameters().setPreferredAudioLanguage(audioLanguage))
         }
-        selector.init({}, DefaultBandwidthMeter.Builder(app).build())
         val groups = TrackGroupArray(*tracks.map { TrackGroup(it) }.toTypedArray())
+        if (override != null) {
+            selector.setParameters(selector.buildUponParameters().setOverrideForType(override(groups)))
+        }
+        selector.init({}, DefaultBandwidthMeter.Builder(app).build())
         val result = selector.selectTracks(renderers, groups, MediaSource.MediaPeriodId(Any()), Timeline.EMPTY)
         val selected = result.selections.filterNotNull()
         assertEquals("one audio track", 1, selected.size)
@@ -86,23 +122,44 @@ class AudioTrackChoiceTest {
     }
 
     @Test
-    fun withNothingElseToGoOnADolbyMultichannelTrackWins() {
+    fun withNothingElseToGoOnTheTrackWithMoreChannelsWins() {
         assertEquals("ac3", chosen(track("aac", MimeTypes.AUDIO_AAC, 2), track("ac3", MimeTypes.AUDIO_AC3, 6)))
         assertEquals("ac3", chosen(track("ac3", MimeTypes.AUDIO_AC3, 6), track("aac", MimeTypes.AUDIO_AAC, 2)))
         assertEquals("eac3", chosen(track("aac", MimeTypes.AUDIO_AAC, 2), track("eac3", MimeTypes.AUDIO_E_AC3, 6)))
         // The same language on both tells them nothing apart either
         assertEquals("ac3", chosen(track("aac", MimeTypes.AUDIO_AAC, 2, "ja"), track("ac3", MimeTypes.AUDIO_AC3, 6, "ja")))
+        assertEquals("stereo", chosen(track("mono", MimeTypes.AUDIO_AAC, 1), track("stereo", MimeTypes.AUDIO_AAC, 2)))
     }
 
     @Test
-    fun aMultichannelDtsOrTrueHdTrackGivesWayToAStereoOne() {
-        assertEquals("aac", chosen(track("aac", MimeTypes.AUDIO_AAC, 2), track("dts", MimeTypes.AUDIO_DTS, 6)))
-        assertEquals("aac", chosen(track("truehd", MimeTypes.AUDIO_TRUEHD, 8), track("aac", MimeTypes.AUDIO_AAC, 2)))
-        // But is played when it is the only one. Among such tracks Media3 takes the fewest channels
+    fun aMultichannelDtsOrTrueHdTrackIsRankedAsAnyOther() {
+        // Media3 put these behind stereo, not being Dolby; they are downmixed as AC-3 is
+        assertEquals("dts", chosen(track("aac", MimeTypes.AUDIO_AAC, 2), track("dts", MimeTypes.AUDIO_DTS, 6)))
+        assertEquals("truehd", chosen(track("truehd", MimeTypes.AUDIO_TRUEHD, 8), track("aac", MimeTypes.AUDIO_AAC, 2)))
         assertEquals("dts", chosen(track("dts", MimeTypes.AUDIO_DTS, 6)))
-        assertEquals("dts", chosen(track("truehd", MimeTypes.AUDIO_TRUEHD, 8), track("dts", MimeTypes.AUDIO_DTS, 6)))
-        // A Dolby one beats it
-        assertEquals("ac3", chosen(track("dts", MimeTypes.AUDIO_DTS, 6), track("ac3", MimeTypes.AUDIO_AC3, 6)))
+        // 7.1 before 5.1, whatever the codecs
+        assertEquals("truehd", chosen(track("dts", MimeTypes.AUDIO_DTS, 6), track("truehd", MimeTypes.AUDIO_TRUEHD, 8)))
+        assertEquals("eac3", chosen(track("dtshd", MimeTypes.AUDIO_DTS_HD, 6), track("eac3", MimeTypes.AUDIO_E_AC3, 8)))
+    }
+
+    @Test
+    fun theSameChannelsGoByTheCodec() {
+        assertEquals("dts", chosen(track("ac3", MimeTypes.AUDIO_AC3, 6), track("dts", MimeTypes.AUDIO_DTS, 6)))
+        assertEquals("dtshd", chosen(track("dts", MimeTypes.AUDIO_DTS, 6), track("dtshd", MimeTypes.AUDIO_DTS_HD, 6)))
+        assertEquals("truehd", chosen(track("eac3", MimeTypes.AUDIO_E_AC3, 8), track("truehd", MimeTypes.AUDIO_TRUEHD, 8)))
+        assertEquals("eac3", chosen(track("ac3", MimeTypes.AUDIO_AC3, 6), track("eac3", MimeTypes.AUDIO_E_AC3, 6)))
+        assertEquals("ac3", chosen(track("aac", MimeTypes.AUDIO_AAC, 6), track("ac3", MimeTypes.AUDIO_AC3, 6)))
+        // Then the bitrate, then the first
+        assertEquals("high", chosen(track("low", MimeTypes.AUDIO_AC3, 6, bitrate = 448_000),
+            track("high", MimeTypes.AUDIO_AC3, 6, bitrate = 640_000)))
+        assertEquals("first", chosen(track("first", MimeTypes.AUDIO_AC3, 6), track("second", MimeTypes.AUDIO_AC3, 6)))
+    }
+
+    @Test
+    fun moreThanSevenOneRanksAsSevenOne() {
+        // Folded into 7.1 (ChannelPlacement): no better for having more
+        assertEquals("truehd", chosen(track("flac", MimeTypes.AUDIO_FLAC, 12), track("truehd", MimeTypes.AUDIO_TRUEHD, 8)))
+        assertEquals("flac", chosen(track("flac", MimeTypes.AUDIO_FLAC, 12), track("dts", MimeTypes.AUDIO_DTS, 6)))
     }
 
     @Test
@@ -111,10 +168,11 @@ class AudioTrackChoiceTest {
             track("aac", MimeTypes.AUDIO_AAC, 2, default = true), track("ac3", MimeTypes.AUDIO_AC3, 6)))
         assertEquals("aac", chosen(
             track("ac3", MimeTypes.AUDIO_AC3, 6), track("aac", MimeTypes.AUDIO_AAC, 2, default = true)))
+        assertEquals("aac", chosen(
+            track("aac", MimeTypes.AUDIO_AAC, 2, default = true), track("truehd", MimeTypes.AUDIO_TRUEHD, 8)))
         // Both flagged: back to the channel count
         assertEquals("ac3", chosen(
             track("aac", MimeTypes.AUDIO_AAC, 2, default = true), track("ac3", MimeTypes.AUDIO_AC3, 6, default = true)))
-        // A flagged DTS track wins over an unflagged stereo one
         assertEquals("dts", chosen(
             track("aac", MimeTypes.AUDIO_AAC, 2), track("dts", MimeTypes.AUDIO_DTS, 6, default = true)))
     }
@@ -134,6 +192,77 @@ class AudioTrackChoiceTest {
         val system = Util.getSystemLanguageCodes()[0]
         val other = if (system.startsWith("ja")) "ko" else "ja"
         assertEquals("aac", chosen(track("aac", MimeTypes.AUDIO_AAC, 2, system), track("ac3", MimeTypes.AUDIO_AC3, 6, other)))
+        assertEquals("aac", chosen(track("aac", MimeTypes.AUDIO_AAC, 2, system), track("dts", MimeTypes.AUDIO_DTS, 6, other)))
+    }
+
+    @Test
+    fun aCommentaryGivesWayToTheFilm() {
+        assertEquals("film", chosen(track("commentary", MimeTypes.AUDIO_AC3, 6, roles = C.ROLE_FLAG_COMMENTARY),
+            track("film", MimeTypes.AUDIO_AAC, 2)))
+    }
+
+    @Test
+    fun aTrackOnlyTriedGivesWayToOneTheDecoderStatesItPlays() {
+        val renderers = arrayOf<RendererCapabilities>(
+            Renderer("MediaCodecAudioRenderer", setOf(MimeTypes.AUDIO_AAC)),
+            Renderer("FfmpegAudioRenderer", setOf(MimeTypes.AUDIO_AC3), exceeds = setOf(MimeTypes.AUDIO_DTS)),
+        )
+        assertEquals("ac3", chosen(track("dts", MimeTypes.AUDIO_DTS, 8), track("ac3", MimeTypes.AUDIO_AC3, 6),
+            renderers = renderers))
+        // But is played when nothing else is
+        assertEquals("dts", chosen(track("dts", MimeTypes.AUDIO_DTS, 8), renderers = renderers))
+    }
+
+    @Test
+    fun theUsersOwnChoiceStands() {
+        assertEquals("aac", chosen(track("aac", MimeTypes.AUDIO_AAC, 2), track("truehd", MimeTypes.AUDIO_TRUEHD, 8),
+            override = { TrackSelectionOverride(it[0], 0) }))
+    }
+
+    /**
+     * The headset's own MediaCodecAudioRenderer over one AAC decoder that says it is in hardware or not, as
+     * Android 10 (API 29) lets a decoder say: the same 5.1 AC-3 track wins
+     * either way. Media3's own selector, for the record, took the stereo AAC
+     * track whenever the decoder said hardware.
+     */
+    @Test
+    @Config(sdk = [29])
+    fun whetherTheHeadsetsDecoderIsInHardwareChangesNothing() {
+        for (hardware in listOf(true, false)) {
+            val decoder = MediaCodecInfoBuilder.newBuilder()
+                .setName(if (hardware) "c2.vendor.aac.decoder" else "c2.android.aac.decoder")
+                .setIsEncoder(false)
+                .setIsVendor(hardware)
+                .setIsSoftwareOnly(!hardware)
+                .setIsHardwareAccelerated(hardware)
+                .setCapabilities(MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
+                    .setMediaFormat(MediaFormat.createAudioFormat(MimeTypes.AUDIO_AAC, 48_000, 8))
+                    .setProfileLevels(arrayOf())
+                    .build())
+                .build()
+            // After building it: under Robolectric that reads the codec list, which then stays as it was
+            reset()
+            ShadowMediaCodecList.addCodec(decoder)
+            val platform = MediaCodecAudioRenderer(app, MediaCodecSelector.DEFAULT,
+                null, null, DefaultAudioSink.Builder(app).build())
+            val renderers = arrayOf<RendererCapabilities>(platform, Renderer("FfmpegAudioRenderer", ffmpegTypes))
+            val aac = track("aac", MimeTypes.AUDIO_AAC, 2)
+            val ac3 = track("ac3", MimeTypes.AUDIO_AC3, 6)
+            assertEquals("the platform plays AAC (hardware: $hardware)", C.FORMAT_HANDLED,
+                RendererCapabilities.getFormatSupport(platform.supportsFormat(aac)))
+            assertEquals("hardware: $hardware", if (hardware) RendererCapabilities.HARDWARE_ACCELERATION_SUPPORTED
+                else RendererCapabilities.HARDWARE_ACCELERATION_NOT_SUPPORTED,
+                RendererCapabilities.getHardwareAccelerationSupport(platform.supportsFormat(aac)))
+
+            assertEquals("hardware: $hardware", "ac3", chosen(aac, ac3, renderers = renderers))
+            assertEquals("hardware: $hardware", "dts",
+                chosen(aac, track("dts", MimeTypes.AUDIO_DTS, 6), renderers = renderers))
+            assertEquals("hardware: $hardware", "aac6",
+                chosen(track("aac6", MimeTypes.AUDIO_AAC, 6), track("ac3", MimeTypes.AUDIO_AC3, 2), renderers = renderers))
+            // What made the rule ours
+            assertEquals("Media3, hardware: $hardware", if (hardware) "aac" else "ac3",
+                chosen(aac, ac3, renderers = renderers, selector = DefaultTrackSelector(app)))
+        }
     }
 
     @Test

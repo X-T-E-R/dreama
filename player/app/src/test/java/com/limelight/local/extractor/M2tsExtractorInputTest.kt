@@ -140,6 +140,51 @@ class M2tsExtractorInputTest {
         assertEquals(C.RESULT_END_OF_INPUT, input.skip(1))
     }
 
+    // [first] bytes of a packet whose start is cut off, sync bytes among them, then the stream
+    private fun cutStream(first: Int) = ByteArray(first) { if (it % 7 == 0) 0x47 else 0xEE.toByte() } + physical
+
+    @Test
+    fun aStreamCutOffAtItsStartBeginsAtItsFirstWholePacket() {
+        for (first in listOf(1, 3, 4, 50, 191)) {
+            val data = cutStream(first)
+            for (v in 0L..packets * 188L) {
+                assertEquals("first=$first v=$v", v, M2tsExtractorInput.toVirtual(M2tsExtractorInput.toPhysical(v, first), first))
+            }
+            // The cut-off packet is all header: it maps to the start and a seek there skips it
+            for (p in 0L..first + 4L) assertEquals(0L, M2tsExtractorInput.toVirtual(p, first))
+            assertEquals(first.toLong(), M2tsExtractorInput.toPhysical(0, first))
+            assertEquals(virtual.size.toLong(), M2tsExtractorInput(input(data), first).length)
+            for (start in listOf(0L, 1L, first.toLong(), first + 4L, first + 5L, first + 200L)) {
+                for (chunk in listOf(Int.MAX_VALUE, 1, 7, 190)) {
+                    val what = "first=$first start=$start chunk=$chunk"
+                    val wrapped = M2tsExtractorInput(input(data, start, chunk), first)
+                    val from = M2tsExtractorInput.toVirtual(start, first).toInt()
+                    assertEquals(what, from.toLong(), wrapped.position)
+                    val peeked = ByteArray(virtual.size - from)
+                    wrapped.peekFully(peeked, 0, peeked.size)
+                    assertArrayEquals(what, virtual.copyOfRange(from, virtual.size), peeked)
+                    wrapped.resetPeekPosition()
+                    val got = ByteArray(virtual.size - from)
+                    wrapped.readFully(got, 0, got.size)
+                    assertArrayEquals(what, virtual.copyOfRange(from, virtual.size), got)
+                    assertFalse(what, wrapped.readFully(ByteArray(1), 0, 1, true))
+                }
+            }
+            // Skips and peek advances count content only, from before the first packet too
+            val wrapped = M2tsExtractorInput(input(data, 0, 3), first)
+            wrapped.skipFully(10)
+            assertEquals(10L, wrapped.position)
+            wrapped.advancePeekPosition(200)
+            assertEquals(210L, wrapped.peekPosition)
+            val five = ByteArray(5)
+            wrapped.peekFully(five, 0, 5)
+            assertArrayEquals(virtual.copyOfRange(210, 215), five)
+            val fromStart = M2tsExtractorInput(input(data, 0, 3), first)
+            assertEquals(1, fromStart.skip(1))
+            assertEquals(1L, fromStart.position)
+        }
+    }
+
     @Test
     fun aFileCutInsideAHeaderEndsThere() {
         val cut = physical.copyOf(192 * 5 + 2)

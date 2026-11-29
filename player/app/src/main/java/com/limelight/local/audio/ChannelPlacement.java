@@ -34,15 +34,30 @@ package com.limelight.local.audio;
  * front of their side at unity, height and bottom channels into the nearest
  * slot at -3 dB, a back centre in a layout that also has two surround pairs
  * into both back slots at unity (so it reaches each side at the 6.1 level),
- * a second LFE into the LFE slot. Those layouts are rare (SDDS 7.1, 6.0 and
- * 7.0 "front", the height layouts); a fold adds two channels together, which
- * a loud passage in both can clip, the price of not leaving them out.
- * Streams of more than eight channels are folded the same way, so the
- * AudioTrack never sees more than eight.
+ * a second LFE into the LFE slot. Streams of more than eight channels are
+ * folded the same way, so the AudioTrack never sees more than eight.
+ *
+ * <p>A fold adds channels together, and the sum is 16-bit PCM before the
+ * downmix's limiter ever sees it: two full-scale channels in one slot would
+ * clip there. So a layout with a slot whose weights add up to more than one
+ * (6.0 and 7.0 "front", 7.1 "wide" and octagonal at 2, the x.1.2 and x.1.4
+ * height layouts and cube at 1.707) has its whole matrix scaled down until
+ * that slot adds up to exactly one: no slot can then pass full scale, and
+ * every channel keeps its level relative to the others, the stream only
+ * playing that much quieter: 4.6 to 6 dB for those, up to 11 dB for the
+ * x.1.6, 9.1 and 22.2 layouts that fold the most. Scaling only the folded
+ * slots, or folding at equal power (0.707 each), would make those slots
+ * quieter than the rest, and equal power still passes full scale (1.41) when
+ * both channels are loud together.
+ * The common layouts (stereo to 7.1, 6.1, the back and side variants) fold
+ * nothing and are placed at unity, exactly as decoded. The decoder mixes in
+ * floating point whenever the matrix is anything but such a placement (see
+ * ffmpeg-audio/channel_matrix.h), so rounding can never wrap a sample.
  *
  * <p>Mono and stereo stay as they are. Channels FFmpeg cannot name
  * (unknown, unused, ambisonic) are left out, unless none has a name, when a
- * stream of up to eight channels is taken to be in Android's order already.
+ * stream of up to eight channels is taken to be in Android's order already
+ * and one of more keeps its first eight.
  */
 public final class ChannelPlacement {
 
@@ -67,8 +82,14 @@ public final class ChannelPlacement {
      * output ({@code [o * ids.length + i]} is input i's weight in output o),
      * the layout swresample's {@code swr_set_matrix} takes with a stride of
      * {@code ids.length}. The output count is the length over the input count.
+     * No slot's weights add up to more than one.
      */
     public static double[] matrix(int[] ids) {
+        return ids.length == 0 ? new double[0] : withinFullScale(placement(ids), ids.length);
+    }
+
+    /** {@link #matrix} before it is kept within full scale: each channel at its fold's weight. */
+    static double[] placement(int[] ids) {
         int in = ids.length;
         if (in == 0) {
             return new double[0];
@@ -185,6 +206,30 @@ public final class ChannelPlacement {
                 default:
                     // Unknown, unused or ambisonic: no position to put it in
                     break;
+            }
+        }
+        return m;
+    }
+
+    /** The most a slot of {@code m} (input count {@code in}) can add up to: its largest row's sum. */
+    static double peakGain(double[] m, int in) {
+        double peak = 0;
+        for (int o = 0; o < m.length / in; o++) {
+            double sum = 0;
+            for (int i = 0; i < in; i++) {
+                sum += Math.abs(m[o * in + i]);
+            }
+            peak = Math.max(peak, sum);
+        }
+        return peak;
+    }
+
+    /** {@code m} scaled as a whole so that no slot adds up to more than one. */
+    private static double[] withinFullScale(double[] m, int in) {
+        double peak = peakGain(m, in);
+        if (peak > 1) {
+            for (int k = 0; k < m.length; k++) {
+                m[k] /= peak;
             }
         }
         return m;
