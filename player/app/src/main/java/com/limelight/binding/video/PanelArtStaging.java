@@ -267,15 +267,29 @@ final class PanelArtStaging {
      * @return number of items uploaded in this call.
      */
     int drainWithinBudget(long budgetNs) {
-        long startNs = System.nanoTime();
+        ArtDrainBudget budget = ArtDrainBudget.plain(System::nanoTime);
+        budget.openWindow(budgetNs);
+        return drain(budget);
+    }
+
+    /**
+     * Drains queued art items on the GL render thread while {@code budget} lets the next sheet
+     * start, timing each so the expectation follows what a sheet costs. Never blocks waiting
+     * for the loader thread.
+     *
+     * @return number of items uploaded in this call.
+     */
+    int drain(ArtDrainBudget budget) {
         int drained = 0;
-        while (true) {
-            if (drained > 0 && (budgetNs <= 0L || (System.nanoTime() - startNs) >= budgetNs)) {
+        while (hasPending()) {
+            if (!budget.tryStart(ArtDrainBudget.PANEL_SHEET, 1L, false)) {
                 break;
             }
+            long start = budget.now();
             if (!drainOne()) {
                 break;
             }
+            budget.ran(ArtDrainBudget.PANEL_SHEET, 1L, budget.now() - start);
             drained++;
         }
         return drained;

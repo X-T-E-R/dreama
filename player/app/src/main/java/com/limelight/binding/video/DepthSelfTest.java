@@ -4,7 +4,7 @@ import android.content.Context;
 
 import com.limelight.BuildConfig;
 import com.limelight.FileLog;
-import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.headset.Headsets;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -40,7 +40,7 @@ public final class DepthSelfTest {
                 if (!"1".equals(readProp(PROP))) {
                     return;
                 }
-                boolean gen1 = PreferenceConfiguration.isXr2Gen1Headset();
+                boolean gen1 = Headsets.profile().xr2Gen1Depth;
                 for (MidasDepthSource.Spec spec : MidasDepthSource.offeredSpecs(gen1)) {
                     runOne(app, spec, spec.route(gen1));
                 }

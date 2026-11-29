@@ -11,7 +11,14 @@ import com.limelight.FileLog;
 import com.limelight.binding.video.DepthPresets;
 import com.limelight.binding.video.MidasDepthSource;
 import com.limelight.binding.video.XrShared;
+import com.limelight.headset.DeviceIdentity;
+import com.limelight.headset.HeadsetModel;
+import com.limelight.headset.HeadsetProfile;
+import com.limelight.headset.Headsets;
 import com.limelight.nvstream.jni.MoonBridge;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class PreferenceConfiguration {
     public enum FormatOption {
@@ -143,7 +150,8 @@ public class PreferenceConfiguration {
     public static final int VR_ENV_HOME_THEATER = 4;
     public static final int VR_ENV_GRAND_CINEMA = 5;
     public static final int VR_ENV_SYNTHWAVE = 6;
-    // Nor is this: a marker that the Gen 1 profile decision has been made
+    // Nor is this: a marker that the headset profile's seed decision has been
+    // made. Named for the one profile that seeds, the XR2 Gen 1 one.
     public static final String GEN1_PROFILE_PREF_STRING = "perf_profile_gen1";
     // Nor this: a marker that a stored MiDaS has had its one move to ZipDepth
     public static final String ZIPDEPTH_MOVE_PREF_STRING = "depth_source_zipdepth";
@@ -205,21 +213,8 @@ public class PreferenceConfiguration {
     private static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
     private static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
 
-    // 1440p everywhere. 4K looks better on a headset panel but costs decode
-    // latency and host bitrate, and it is one list entry away for anyone who
-    // wants it.
-    public static final String DEFAULT_RESOLUTION = "2560x1440";
-    public static final String DEFAULT_FPS = "90";
-
-    // What a Gen 1 headset starts on. The depth model is most of the cost of a
-    // 3D frame, so its rate is the big lever here, and 72 is what these
-    // panels run at natively anyway.
-    public static final String GEN1_RESOLUTION = "2560x1440";
-    public static final String GEN1_FPS = "72";
-    public static final int GEN1_DEPTH_RATE = XrShared.DEPTH_RATE_GEN1;
-    // These headsets have neither the memory nor the fill rate for a full size
-    // room, so they start on the smallest tier
-    private static final String GEN1_ENV_RES = "low";
+    // The stream's resolution and fps with nothing stored, and the depth rate
+    // and room tier a headset starts on, are its profile's: see HeadsetProfile.
 
     private static final boolean DEFAULT_STRETCH = false;
     private static final boolean DEFAULT_SOPS = true;
@@ -260,7 +255,7 @@ public class PreferenceConfiguration {
     // ZipDepth, the newer model and the only one a Gen 1 headset can run
     static final String DEFAULT_VR_DEPTH_SOURCE = VR_DEPTH_SOURCE_ZIPDEPTH;
     // Standard everywhere, which caps the room at a size every headset here can
-    // hold. Gen 1 headsets are seeded onto low instead, see seedGen1PerfProfile.
+    // hold. A profile can seed another, see seedHeadsetProfile.
     private static final String DEFAULT_VR_ENV_RES = "standard";
     private static final String DEFAULT_VR_SHARPENING = "quality";
     // Off until the owner has judged it worn: it costs compositor GPU time
@@ -297,9 +292,7 @@ public class PreferenceConfiguration {
     // (MidasDepthSource.Spec), and nothing stored means the running model's.
     public static final int DEFAULT_VR_SEPARATION = 5;
     private static final boolean DEFAULT_VR_DEPTH_DEBUG = false;
-    // Maps a second, what a cadence of 3 gave a 60 fps stream. Gen 1 headsets
-    // are seeded GEN1_DEPTH_RATE instead.
-    static final int DEFAULT_VR_DEPTH_RATE = XrShared.DEPTH_RATE_DEFAULT;
+    // The depth rate a headset starts on is its profile's too
     public static final boolean DEFAULT_VR_DEPTH_ALIGNED = true;
     public static final String DEFAULT_VR_DEPTH_BACKEND = VR_DEPTH_BACKEND_AUTO;
     // Neither of these is in the 2d settings. Measured on device, neither is
@@ -598,39 +591,16 @@ public class PreferenceConfiguration {
     // Whether this is a headset at all, as against a phone or a TV that has
     // VR mode on because it is the default. Meta and Pico both declare the
     // head tracking feature, Android XR its OpenXR one; the vendor check is
-    // there for a firmware that forgets to.
+    // there for a firmware that forgets to. Which headset it is, and what it
+    // starts on, is Headsets'.
     public static boolean isHeadset(Context context) {
         PackageManager pm = context.getPackageManager();
-        if (pm.hasSystemFeature("android.hardware.vr.headtracking")
-                || pm.hasSystemFeature("android.software.xr.api.openxr")) {
-            return true;
+        for (String feature : Headsets.HEADSET_FEATURES) {
+            if (pm.hasSystemFeature(feature)) {
+                return true;
+            }
         }
-        String maker = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
-        return maker.equalsIgnoreCase("pico") || maker.equalsIgnoreCase("oculus")
-                || maker.equalsIgnoreCase("meta");
-    }
-
-    // Quest 2, Quest Pro and Pico 4 are the XR2 Gen 1 headsets and have a lot
-    // less GPU headroom than the Gen 2 devices this was tuned on, so a full
-    // rate 3D stream is too much for them.
-    public static boolean isXr2Gen1Headset() {
-        String model = Build.MODEL != null ? Build.MODEL : "";
-
-        // Meta puts the marketing name in the model, but the board name is the
-        // more stable of the two, so check both.
-        if (model.equalsIgnoreCase("Quest 2") || model.equalsIgnoreCase("Quest Pro") ||
-                "hollywood".equalsIgnoreCase(Build.DEVICE) || "seacliff".equalsIgnoreCase(Build.DEVICE)) {
-            return true;
-        }
-
-        // Pico ships a model number rather than a name. The 4 and the 4
-        // Enterprise are A81xx, the later headsets are not.
-        boolean isPico = "pico".equalsIgnoreCase(Build.MANUFACTURER) || "pico".equalsIgnoreCase(Build.BRAND);
-        // depth3d: the device name carries the same number, for a build whose
-        // model reads as something else
-        String device = Build.DEVICE != null ? Build.DEVICE : "";
-        return isPico && (model.regionMatches(true, 0, "A81", 0, 3)
-                || device.regionMatches(true, 0, "PICOA81", 0, 7));
+        return Headsets.isVendorManufacturer(Build.MANUFACTURER);
     }
 
     // The stored supersampling choice as the renderer takes it: 0 off, 1
@@ -652,7 +622,8 @@ public class PreferenceConfiguration {
     }
 
     // MiDaS is far too slow on an XR2 Gen 1 headset, so it is not offered
-    // there. Everything else is offered everywhere.
+    // there. Everything else is offered everywhere. gen1 is the profile's
+    // xr2Gen1Depth.
     public static boolean isDepthSourceOffered(String depthSource, boolean gen1) {
         return !gen1 || !VR_DEPTH_SOURCE_MIDAS.equals(depthSource);
     }
@@ -1151,23 +1122,8 @@ public class PreferenceConfiguration {
 
     // The stored rate in range, or where this headset starts with nothing
     // stored
-    static int storedDepthRate(SharedPreferences prefs, boolean gen1) {
-        return clampDepthRate(prefs.getInt(VR_DEPTH_RATE_PREF_STRING, defaultDepthRate(gen1)));
-    }
-
-    /** Single source of truth for per-headset default resolution (display, read, reset, seed). */
-    public static String defaultResolution(boolean isGen1) {
-        return isGen1 ? GEN1_RESOLUTION : DEFAULT_RESOLUTION;
-    }
-
-    /** Single source of truth for per-headset default FPS (display, read, reset, seed). */
-    public static String defaultFps(boolean isGen1) {
-        return isGen1 ? GEN1_FPS : DEFAULT_FPS;
-    }
-
-    /** Single source of truth for per-headset default 3D depth rate. */
-    public static int defaultDepthRate(boolean isGen1) {
-        return isGen1 ? GEN1_DEPTH_RATE : DEFAULT_VR_DEPTH_RATE;
+    static int storedDepthRate(SharedPreferences prefs, HeadsetProfile headset) {
+        return clampDepthRate(prefs.getInt(VR_DEPTH_RATE_PREF_STRING, headset.defaultDepthRate));
     }
 
     // Moves a stored cadence to the rate it stood for, once, under the same
@@ -1197,29 +1153,36 @@ public class PreferenceConfiguration {
         }
     }
 
-    // A Gen 1 headset gets a gentler starting point, written before the xml
-    // defaults are applied so it only lands on a fresh install. Whether the
-    // key exists says the decision was made, its value says the profile was
-    // actually applied rather than an existing install being left alone.
-    public static void seedGen1PerfProfile(Context context) {
-        if (!isXr2Gen1Headset()) {
-            return;
+    // A headset whose profile starts somewhere gentler than the standard one
+    // (the XR2 Gen 1 ones) has it written before the xml defaults are applied,
+    // so it only lands on a fresh install. Whether the marker exists says the
+    // decision was made, its value says the profile was actually applied
+    // rather than an existing install being left alone.
+    public static void seedHeadsetProfile(Context context) {
+        HeadsetModel headset = Headsets.current();
+        for (String line : seedHeadsetProfile(PreferenceManager.getDefaultSharedPreferences(context),
+                headset.profile, DeviceIdentity.ofBuild().toString())) {
+            FileLog.event(line);
         }
+    }
 
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+    // The seed itself, saying what it did as the lines to log
+    static List<String> seedHeadsetProfile(SharedPreferences prefs, HeadsetProfile headset,
+                                           String device) {
+        List<String> log = new ArrayList<>();
 
         // The room size tier is newer than the marker, so it is seeded even on
         // an install that already carries one, which would otherwise be moved
         // off the small room it has been drawing all along. The key does not
         // exist until it has been picked or seeded, so a choice already made
         // is still left alone.
-        if (!prefs.contains(VR_ENV_RES_PREF_STRING)) {
-            prefs.edit().putString(VR_ENV_RES_PREF_STRING, GEN1_ENV_RES).apply();
-            FileLog.event("perf profile: XR2 Gen 1 headset, environment res " + GEN1_ENV_RES);
+        if (headset.seedEnvRes != null && !prefs.contains(VR_ENV_RES_PREF_STRING)) {
+            prefs.edit().putString(VR_ENV_RES_PREF_STRING, headset.seedEnvRes).apply();
+            log.add("perf profile: " + headset.label + ", environment res " + headset.seedEnvRes);
         }
 
-        if (prefs.contains(GEN1_PROFILE_PREF_STRING)) {
-            return;
+        if (!headset.seedsDefaults || prefs.contains(GEN1_PROFILE_PREF_STRING)) {
+            return log;
         }
 
         // The legacy key carries both res and fps, so an install that still
@@ -1233,17 +1196,17 @@ public class PreferenceConfiguration {
         SharedPreferences.Editor editor = prefs.edit();
         StringBuilder applied = new StringBuilder();
         if (seedResolution) {
-            String defRes = defaultResolution(true);
+            String defRes = headset.defaultResolution;
             editor.putString(RESOLUTION_PREF_STRING, defRes);
             applied.append(defRes);
         }
         if (seedFps) {
-            String defFps = defaultFps(true);
+            String defFps = headset.defaultFps;
             editor.putString(FPS_PREF_STRING, defFps);
             applied.append(applied.length() > 0 ? " " : "").append(defFps).append(" fps");
         }
         if (seedDepthRate) {
-            int defRate = defaultDepthRate(true);
+            int defRate = headset.defaultDepthRate;
             editor.putInt(VR_DEPTH_RATE_PREF_STRING, defRate);
             applied.append(applied.length() > 0 ? " " : "").append("depth ")
                     .append(defRate).append(" maps/s");
@@ -1251,9 +1214,9 @@ public class PreferenceConfiguration {
         editor.putBoolean(GEN1_PROFILE_PREF_STRING, appliedAny);
         editor.apply();
 
-        FileLog.event("perf profile: XR2 Gen 1 headset (" + Build.MANUFACTURER + " " + Build.MODEL
-                + "/" + Build.DEVICE + "), "
+        log.add("perf profile: " + headset.label + " (" + device + "), "
                 + (appliedAny ? "applied " + applied : "existing settings left alone"));
+        return log;
     }
 
     public static int getDefaultBitrate(String resString, String fpsString) {
@@ -1341,17 +1304,17 @@ public class PreferenceConfiguration {
 
     public static int getDefaultBitrate(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        return getDefaultBitrate(prefs, isXr2Gen1Headset());
+        return getDefaultBitrate(prefs, Headsets.profile());
     }
 
     public static int getDefaultBitrate(SharedPreferences prefs) {
-        return getDefaultBitrate(prefs, isXr2Gen1Headset());
+        return getDefaultBitrate(prefs, Headsets.profile());
     }
 
-    public static int getDefaultBitrate(SharedPreferences prefs, boolean isGen1) {
+    public static int getDefaultBitrate(SharedPreferences prefs, HeadsetProfile headset) {
         return getDefaultBitrate(
-                prefs.getString(RESOLUTION_PREF_STRING, defaultResolution(isGen1)),
-                prefs.getString(FPS_PREF_STRING, defaultFps(isGen1)));
+                prefs.getString(RESOLUTION_PREF_STRING, headset.defaultResolution),
+                prefs.getString(FPS_PREF_STRING, headset.defaultFps));
     }
 
     private static FormatOption getVideoFormatValue(SharedPreferences prefs) {
@@ -1417,24 +1380,24 @@ public class PreferenceConfiguration {
     }
 
     public static void resetStreamingSettings(Context context) {
-        resetStreamingSettings(PreferenceManager.getDefaultSharedPreferences(context), isXr2Gen1Headset());
+        resetStreamingSettings(PreferenceManager.getDefaultSharedPreferences(context), Headsets.profile());
     }
 
     public static void resetStreamingSettings(SharedPreferences prefs) {
-        resetStreamingSettings(prefs, isXr2Gen1Headset());
+        resetStreamingSettings(prefs, Headsets.profile());
     }
 
-    public static void resetStreamingSettings(SharedPreferences prefs, boolean isGen1) {
+    public static void resetStreamingSettings(SharedPreferences prefs, HeadsetProfile headset) {
         // We consider resolution, FPS, bitrate, HDR, and video format as "streaming settings" here.
-        // Restore headset-appropriate defaults via defaultResolution/defaultFps so Gen 1 headsets
-        // (e.g. PICO 4) return to 72 fps rather than non-Gen 1 90 fps.
+        // Restore the headset profile's defaults so Gen 1 headsets (e.g. PICO 4) return to
+        // 72 fps rather than the standard 90 fps.
         prefs.edit()
                 .remove(BITRATE_PREF_STRING)
                 .remove(BITRATE_PREF_OLD_STRING)
                 .remove(DEPTH3D_BITRATE_PRESET_PREF_STRING)
                 .remove(LEGACY_RES_FPS_PREF_STRING)
-                .putString(RESOLUTION_PREF_STRING, defaultResolution(isGen1))
-                .putString(FPS_PREF_STRING, defaultFps(isGen1))
+                .putString(RESOLUTION_PREF_STRING, headset.defaultResolution)
+                .putString(FPS_PREF_STRING, headset.defaultFps)
                 .remove(VIDEO_FORMAT_PREF_STRING)
                 .remove(ENABLE_HDR_PREF_STRING)
                 .remove(UNLOCK_FPS_STRING)
@@ -1459,7 +1422,7 @@ public class PreferenceConfiguration {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         return readPreferences(
                 prefs,
-                isXr2Gen1Headset(),
+                Headsets.profile(),
                 getDefaultSmallMode(context),
                 isShieldAtvFirmwareWithBrokenHdr(),
                 Build.VERSION.SDK_INT == Build.VERSION_CODES.S);
@@ -1469,13 +1432,13 @@ public class PreferenceConfiguration {
      * Pure SharedPreferences reader shared by the Compose settings UI and unit tests so displayed
      * values and effective runtime values always come from the exact same parsing and defaults.
      */
-    public static PreferenceConfiguration readPreferences(SharedPreferences prefs, boolean isGen1) {
-        return readPreferences(prefs, isGen1, false, false, false);
+    public static PreferenceConfiguration readPreferences(SharedPreferences prefs, HeadsetProfile headset) {
+        return readPreferences(prefs, headset, false, false, false);
     }
 
     private static PreferenceConfiguration readPreferences(
             SharedPreferences prefs,
-            boolean isGen1,
+            HeadsetProfile headset,
             boolean defaultSmallIconMode,
             boolean brokenHdr,
             boolean android12SensorBug) {
@@ -1548,7 +1511,7 @@ public class PreferenceConfiguration {
         }
         else {
             // Use the new preference location with per-headset defaults
-            String resStr = prefs.getString(RESOLUTION_PREF_STRING, defaultResolution(isGen1));
+            String resStr = prefs.getString(RESOLUTION_PREF_STRING, headset.defaultResolution);
 
             // Convert legacy resolution strings to the new style
             if (!resStr.contains("x")) {
@@ -1558,7 +1521,7 @@ public class PreferenceConfiguration {
 
             config.width = PreferenceConfiguration.getWidthFromResolutionString(resStr);
             config.height = PreferenceConfiguration.getHeightFromResolutionString(resStr);
-            config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, defaultFps(isGen1)));
+            config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, headset.defaultFps));
         }
 
         if (!prefs.contains(SMALL_ICONS_PREF_STRING)) {
@@ -1579,7 +1542,7 @@ public class PreferenceConfiguration {
         // This must happen after the preferences migration to ensure the preferences are populated
         config.bitrate = prefs.getInt(BITRATE_PREF_STRING, prefs.getInt(BITRATE_PREF_OLD_STRING, 0) * 1000);
         if (config.bitrate == 0) {
-            config.bitrate = getDefaultBitrate(prefs, isGen1);
+            config.bitrate = getDefaultBitrate(prefs, headset);
         }
 
         String audioConfig = prefs.getString(AUDIO_CONFIG_PREF_STRING, DEFAULT_AUDIO_CONFIG);
@@ -1648,7 +1611,7 @@ public class PreferenceConfiguration {
         // A Gen 1 headset runs ZipDepth for a stored MiDaS it does not offer
         String depthSource = depthSourceForHeadset(
                 prefs.getString(VR_DEPTH_SOURCE_PREF_STRING, DEFAULT_VR_DEPTH_SOURCE),
-                isGen1);
+                headset.xr2Gen1Depth);
         config.vrDepthModel = DEFAULT_VR_DEPTH_SOURCE;
         if (depthSource.equals("flat")) {
             config.vrDepthMode = XrShared.DEPTH_MODE_FLAT;
@@ -1714,7 +1677,7 @@ public class PreferenceConfiguration {
         config.vrGamepadToggle = gamepadToggle(prefs);
         config.vrStereoSeparation = storedSeparation(prefs, config.vrDepthModel);
         config.vrDepthDebug = prefs.getBoolean(VR_DEPTH_DEBUG_PREF_STRING, DEFAULT_VR_DEPTH_DEBUG);
-        config.vrDepthRate = storedDepthRate(prefs, isGen1);
+        config.vrDepthRate = storedDepthRate(prefs, headset);
         config.vrDepthAligned = prefs.getBoolean(VR_DEPTH_ALIGNED_PREF_STRING, DEFAULT_VR_DEPTH_ALIGNED);
         config.vrDepthBackend = depthBackendForPref(
                 prefs.getString(VR_DEPTH_BACKEND_PREF_STRING, DEFAULT_VR_DEPTH_BACKEND));

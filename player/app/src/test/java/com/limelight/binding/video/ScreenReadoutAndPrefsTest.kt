@@ -5,6 +5,7 @@ import com.limelight.local.stream.MapPrefsStore
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.preferences.PreferenceConfiguration
+import com.limelight.headset.HeadsetProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -81,7 +82,7 @@ class ScreenReadoutAndPrefsTest {
         store.putString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, legacyPose)
         store.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, 45)
 
-        val snap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val snap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(45, snap.actualCurvature)
         assertTrue(snap.curvedScreen)
         assertTrue(snap.triggerScreenAdjust)
@@ -90,14 +91,14 @@ class ScreenReadoutAndPrefsTest {
 
         // Out-of-range legacy curvature clamps cleanly to [0, 100]
         store.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, 180)
-        assertEquals(100, PreferenceConfiguration.readPreferences(store, false).vrCurvature)
+        assertEquals(100, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrCurvature)
         store.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, -5)
-        assertEquals(0, PreferenceConfiguration.readPreferences(store, false).vrCurvature)
+        assertEquals(0, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrCurvature)
 
         // Continuous curvature 5% steps
         StreamSettingsMapper.setCurvaturePercent(store, 63)
-        assertEquals(65, StreamSettingsMapper.read(store, false).actualCurvature)
-        assertEquals(65, PreferenceConfiguration.readPreferences(store, false).vrCurvature)
+        assertEquals(65, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).actualCurvature)
+        assertEquals(65, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrCurvature)
         // Pose key remains untouched until explicitly reset
         assertEquals(legacyPose, store.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null))
     }
@@ -108,20 +109,20 @@ class ScreenReadoutAndPrefsTest {
         StreamSettingsMapper.setCurvaturePercent(store, 55)
         StreamSettingsMapper.setEnvironment(store, VrEnvironmentPreset.HOME_THEATER)
 
-        val inRoomSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val inRoomSnap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(CurvatureDisabledReason.IN_ROOM, inRoomSnap.curvatureDisabledReason)
         // Remembered curvature must NOT be overwritten when entering a 3D room (§6.12)
         assertEquals(55, inRoomSnap.actualCurvature)
 
         // Switching back to Void restores live curvature
         StreamSettingsMapper.setEnvironment(store, VrEnvironmentPreset.VOID)
-        val voidSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val voidSnap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertNull(voidSnap.curvatureDisabledReason)
         assertEquals(55, voidSnap.actualCurvature)
 
         // Headset without XR_KHR_composition_layer_cylinder reports UNSUPPORTED_HEADSET
         PreferenceConfiguration.saveCylinderSupported(store, false)
-        val unsupportedSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val unsupportedSnap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertFalse(unsupportedSnap.cylinderSupported)
         assertEquals(CurvatureDisabledReason.UNSUPPORTED_HEADSET, unsupportedSnap.curvatureDisabledReason)
     }
@@ -129,20 +130,20 @@ class ScreenReadoutAndPrefsTest {
     @Test
     fun triggerScreenAdjustAndGlobalScreenDimensionsRoundTrip() {
         val store = MapPrefsStore()
-        assertTrue(StreamSettingsMapper.read(store, false).triggerScreenAdjust)
+        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).triggerScreenAdjust)
 
         StreamSettingsMapper.setTriggerScreenAdjust(store, false)
-        assertFalse(StreamSettingsMapper.read(store, false).triggerScreenAdjust)
-        assertFalse(PreferenceConfiguration.readPreferences(store, false).vrTriggerScreenAdjust)
+        assertFalse(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).triggerScreenAdjust)
+        assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrTriggerScreenAdjust)
 
         // Setting FOV keeps distance unchanged; setting distance keeps angular FOV constant
         StreamSettingsMapper.setScreenFovDeg(store, 62.0f)
-        val afterFov = StreamSettingsMapper.read(store, false)
+        val afterFov = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(30, afterFov.actualScreenDistanceDm)
         assertEquals(62.0f, afterFov.screenFovDeg, 1.5f)
 
         StreamSettingsMapper.setScreenDistanceMeters(store, 5.0f)
-        val afterDist = StreamSettingsMapper.read(store, false)
+        val afterDist = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(50, afterDist.actualScreenDistanceDm)
         assertEquals(62.0f, afterDist.screenFovDeg, 1.5f)
 
@@ -155,13 +156,13 @@ class ScreenReadoutAndPrefsTest {
         PreferenceConfiguration.saveGlobalScreenDimensions(store, 62.0f, 8.0f)
         assertEquals(80, store.getInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, -1))
         assertEquals(96, store.getInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, -1))
-        val after8m = StreamSettingsMapper.read(store, false)
+        val after8m = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(62.0f, after8m.screenFovDeg, 0.5f)
 
         // 90° @ 8.0 m (16.0 m = 160 dm) hits exact unified upper bound
         PreferenceConfiguration.saveGlobalScreenDimensions(store, 90.0f, 8.0f)
         assertEquals(160, store.getInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, -1))
-        assertEquals(90.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 0.5f)
+        assertEquals(90.0f, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).screenFovDeg, 0.5f)
     }
 
     @Test
@@ -471,7 +472,7 @@ class ScreenReadoutAndPrefsTest {
         val store = MapPrefsStore()
         StreamSettingsMapper.setScreenDistanceMeters(store, 4.0f)
         StreamSettingsMapper.setScreenFovDeg(store, 62.0f)
-        val streamBefore = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val streamBefore = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(40, streamBefore.actualScreenDistanceDm)
         assertEquals(62.0f, streamBefore.screenFovDeg, 0.5f)
 
@@ -481,10 +482,10 @@ class ScreenReadoutAndPrefsTest {
             PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
             kotlin.math.round(ScreenReadout.flatWidthMeters(110.0f, 1.2f) * 10.0f).toInt(),
         )
-        val cfg = PreferenceConfiguration.readPreferences(store, false)
+        val cfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
         assertEquals(40, cfg.vrDistance)
         assertEquals(12, cfg.vrLocalDistance)
-        val streamAfter = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val streamAfter = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(40, streamAfter.actualScreenDistanceDm)
         assertEquals(62.0f, streamAfter.screenFovDeg, 0.5f)
 
@@ -493,30 +494,30 @@ class ScreenReadoutAndPrefsTest {
         StreamSettingsMapper.setScreenFovDeg(store, 80.0f)
         val localAfterSize = com.limelight.local.PaletteStore.readGlobal(store)
         assertEquals("T9: 2D Settings size updates local playback FOV", 80.0f, localAfterSize.screenFovDeg, 1.5f)
-        assertEquals("T9: 2D Settings size updates streaming FOV too", 80.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.5f)
+        assertEquals("T9: 2D Settings size updates streaming FOV too", 80.0f, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).screenFovDeg, 1.5f)
 
         StreamSettingsMapper.setScreenDistanceMeters(store, 5.0f)
         val localAfterDist = com.limelight.local.PaletteStore.readGlobal(store)
         assertEquals("T9: 2D Settings distance updates local playback distance", 5.0f, localAfterDist.screenDistM, 0.05f)
         assertEquals("T9: 2D Settings distance keeps local FOV constant", 80.0f, localAfterDist.screenFovDeg, 1.5f)
-        assertEquals(50, PreferenceConfiguration.readPreferences(store, false).vrLocalDistance)
-        assertEquals(50, PreferenceConfiguration.readPreferences(store, false).vrDistance)
+        assertEquals(50, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrLocalDistance)
+        assertEquals(50, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrDistance)
 
         // Saving wide local VR dimensions via PaletteStore still leaves PC streaming keys untouched!
         com.limelight.local.PaletteStore.saveGlobal(
             store,
             localAfterDist.copy(screenFovDeg = 105.0f, screenDistM = 1.4f),
         )
-        val streamStillClean = StreamSettingsMapper.read(store, false)
+        val streamStillClean = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(50, streamStillClean.actualScreenDistanceDm)
         assertEquals(80.0f, streamStillClean.screenFovDeg, 1.5f)
-        assertEquals(14, PreferenceConfiguration.readPreferences(store, false).vrLocalDistance)
+        assertEquals(14, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrLocalDistance)
 
         // Even if legacy/dirty streaming prefs contain 1.2 m / 110 deg, streaming clamps into 2..8 m & 30..90 deg
         val dirtyStream = MapPrefsStore()
         dirtyStream.putInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, 12)
         dirtyStream.putInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, 343) // 34.3 m
-        val clampedSnap = StreamSettingsMapper.read(dirtyStream, isGen1Headset = false)
+        val clampedSnap = StreamSettingsMapper.read(dirtyStream, HeadsetProfile.STANDARD)
         assertEquals(20, clampedSnap.actualScreenDistanceDm) // 2.0 m
         assertEquals(90.0f, clampedSnap.screenFovDeg, 0.5f)
         val clampedDims = PreferenceConfiguration.clampStreamingScreenDimensions(12, 343)
@@ -526,13 +527,13 @@ class ScreenReadoutAndPrefsTest {
 
         // StreamSettingsMapper setters strictly obey PC streaming 2..8 m / 30..90 deg limits
         StreamSettingsMapper.setScreenDistanceMeters(store, 12.0f)
-        assertEquals(80, StreamSettingsMapper.read(store, false).actualScreenDistanceDm)
+        assertEquals(80, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).actualScreenDistanceDm)
         StreamSettingsMapper.setScreenDistanceMeters(store, 1.2f)
-        assertEquals(20, StreamSettingsMapper.read(store, false).actualScreenDistanceDm)
+        assertEquals(20, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).actualScreenDistanceDm)
         StreamSettingsMapper.setScreenFovDeg(store, 110.0f)
-        assertEquals(90.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.0f)
+        assertEquals(90.0f, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).screenFovDeg, 1.0f)
         StreamSettingsMapper.setScreenFovDeg(store, 12.0f)
-        assertEquals(30.0f, StreamSettingsMapper.read(store, false).screenFovDeg, 1.0f)
+        assertEquals(30.0f, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).screenFovDeg, 1.0f)
 
         // --- R4: Size slider relative drag starts from real FOV with zero jump ---
         assertEquals(18.0f, ScreenReadout.sizeSliderTargetFov(18.0f, 0.5f, 0.5f), 1e-4f)

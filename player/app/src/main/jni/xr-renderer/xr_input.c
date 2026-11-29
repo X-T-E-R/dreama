@@ -1210,7 +1210,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         // A room that lets its picture be resized has corners, and those set
         // how much of the room's screen the picture fills; in any other room
         // the corners are not even hovered.
-        int roomStyle = roomEffective(ctx);
+        int roomStyle = roomPlaced(ctx);
         if (roomStyle > 0 && (hover != HOVER_CORNER || !roomResizable(roomStyle))) {
             return;
         }
@@ -1348,7 +1348,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
     }
     float scale = reach < 0.05f ? 0.05f : reach;
 
-    int roomStyle = roomEffective(ctx);
+    int roomStyle = roomPlaced(ctx);
     if (roomStyle > 0) {
         // In a room the drag sets how much of the room's screen the picture
         // fills, a quarter of it to all of it, in the whole percent the size

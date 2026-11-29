@@ -70,6 +70,18 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 头显应用库里叫 **depth3d (Debug)**。基于 MoonlightXR 75d92f2，代码在 `player/app/src/main/java/com/limelight/local/`。从这一版起需要 Android 6.0（API 23）以上，头显都满足。
 
+#### 支持的头显
+
+只在 **PICO 4** 上开发和测试过。启动时按 Build 信息认出平台和型号，各自的起步参数（默认帧率、深度频率、房间档、深度计算路线）放在 `player/app/src/main/java/com/limelight/headset/`，规格见 `docs/specs/10-headset-platform.md`。日志开头的 `headset …` 一行和问题反馈里的 `platform` / `headset model` 两行写着认出的结果。
+
+| 头显 | 状态 |
+|---|---|
+| PICO 4 | 已测，XR2 Gen 1 档位（72 fps、每秒 12 张深度图、小房间） |
+| 其他 PICO（Neo 3、4 Ultra 等） | 未测，标准档位（90 fps、每秒 20 张深度图） |
+| Quest 2、Quest Pro | 未测，沿用 XR2 Gen 1 档位 |
+| Quest 3、3S 等其他 Quest | 未测，标准档位 |
+| 其他 OpenXR 头显 | 未测，通用 OpenXR、标准档位，其余全按 runtime 报的能力来 |
+
 #### TMDB 密钥注入与署名
 
 构建时按以下优先级从本地未提交配置中读取内置 TMDB 密钥（支持 v4 读取令牌 `eyJ...` 或 v3 API Key）并写入 `BuildConfig.TMDB_API_KEY`，均未设置时为空串（离线模式，仍可在应用内填写用户自己的密钥）：

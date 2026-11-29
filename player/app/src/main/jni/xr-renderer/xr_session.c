@@ -902,6 +902,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     }
     free(ctx->roomModelVerts);
     free(ctx->roomModelIndices);
+    freeComingRoom(ctx);
 
     destroyArtSwapchain(ctx, &ctx->swapchain, &ctx->swapchainImages);
     destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);

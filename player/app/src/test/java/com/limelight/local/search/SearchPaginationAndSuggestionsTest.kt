@@ -15,6 +15,7 @@ import com.limelight.local.media.WatchProgress
 import com.limelight.local.stream.MapPrefsStore
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.wall.Load
+import com.limelight.headset.HeadsetProfile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -519,7 +520,7 @@ class SearchPaginationAndSuggestionsTest {
         val store = SearchHistoryStore(historyPrefs, settingsPrefs, maxEntries = 20)
 
         assertTrue(store.isRememberEnabled())
-        assertTrue(StreamSettingsMapper.read(settingsPrefs, false).rememberSearchHistory)
+        assertTrue(StreamSettingsMapper.read(settingsPrefs, HeadsetProfile.STANDARD).rememberSearchHistory)
 
         for (i in 1..22) {
             store.record("  影片 $i ")
@@ -548,7 +549,7 @@ class SearchPaginationAndSuggestionsTest {
 
         store.setRememberEnabled(false)
         assertFalse(store.rememberEnabled.value)
-        assertFalse(StreamSettingsMapper.read(settingsPrefs, false).rememberSearchHistory)
+        assertFalse(StreamSettingsMapper.read(settingsPrefs, HeadsetProfile.STANDARD).rememberSearchHistory)
         assertTrue(store.entries.value.isEmpty())
         assertNull(historyPrefs.getString(SearchHistoryStore.KEY_HISTORY_JSON, null))
 

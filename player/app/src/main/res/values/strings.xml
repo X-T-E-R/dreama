@@ -59,6 +59,7 @@
     <string name="vr_toast_gamepad_back_triggers_grips">同时按住左右扳机和握把可切回指针</string>
     <string name="vr_toast_pointer_mode">指针模式</string>
     <string name="vr_battery">电量 %1$d%%</string>
+    <string name="vr_toast_panels_failed">部分界面没有加载出来，退出后重新进入可以恢复</string>
 
     <!-- VR 手势提示 -->
     <string name="vr_hand_hint_title">手势追踪已开启</string>

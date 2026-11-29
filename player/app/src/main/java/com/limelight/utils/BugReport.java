@@ -6,6 +6,8 @@ import android.preference.PreferenceManager;
 
 import com.limelight.BuildConfig;
 import com.limelight.FileLog;
+import com.limelight.headset.HeadsetModel;
+import com.limelight.headset.Headsets;
 import com.limelight.local.library.TmdbLogSanitizer;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -89,6 +91,9 @@ public final class BugReport {
         public int sdk;
         public String buildDisplay = "";
         public boolean headset;
+        /** The headset platform detection settled on, and the model under it with its profile */
+        public String platform = "";
+        public String headsetModel = "";
         /** The OpenXR runtime the last session ran on, or null before there was one */
         public String runtime;
         /** Where the last VR start stopped, if it did and none has started since, or null */
@@ -221,6 +226,12 @@ public final class BugReport {
         text.append("android ").append(d.androidRelease).append(" sdk ").append(d.sdk)
                 .append(" build ").append(d.buildDisplay).append('\n');
         text.append("headset ").append(d.headset).append('\n');
+        if (d.platform != null && !d.platform.isEmpty()) {
+            text.append("platform ").append(d.platform).append('\n');
+        }
+        if (d.headsetModel != null && !d.headsetModel.isEmpty()) {
+            text.append("headset model ").append(d.headsetModel).append('\n');
+        }
         if (d.runtime != null && !d.runtime.isEmpty()) {
             text.append("runtime ").append(d.runtime).append('\n');
         }
@@ -649,6 +660,10 @@ public final class BugReport {
         d.sdk = Build.VERSION.SDK_INT;
         d.buildDisplay = Build.DISPLAY;
         d.headset = PreferenceConfiguration.isHeadset(context);
+        HeadsetModel model = Headsets.current();
+        d.platform = model.platform.name;
+        d.headsetModel = model.name + ", profile " + model.profile.id
+                + (model.tested ? ", tested" : ", untested");
         d.runtime = PreferenceManager.getDefaultSharedPreferences(context)
                 .getString(RUNTIME_PREF, null);
         d.startFailure = PreferenceManager.getDefaultSharedPreferences(context)
