@@ -186,6 +186,9 @@ typedef struct {
     int roomOn;
     int headLocked;
     int eyeSwap;
+    // The distance the overlays size against: the screen's as placed, or the
+    // fixed panel's with the picture round the viewer
+    float placedDistM;
     // The bar and the two buttons beside it share a hover area, so reaching
     // for one keeps the others on screen rather than swapping them. A modal
     // takes it away on the very frame it opens: the hover is still on the
@@ -703,8 +706,8 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         // The swap toggle reroutes which half each eye sees. Any stereo
         // inversion bug found later is then depth or warp, not routing
         int half = viewCount == 2 && view->eyeSwap ? (1 - eye) : eye;
-        int x = view->stereo ? half * ctx->videoWidth : 0;
-        int w = ctx->videoWidth;
+        int x = view->stereo ? half * ctx->chainEyeW : 0;
+        int w = ctx->chainEyeW;
         // Both eyes share one chain, side by side, and the compositor's filter
         // reads a texel past the rectangle it is given, which at the seam is
         // the other eye's picture. Both ends come in by a texel, so the two
@@ -717,7 +720,7 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         subImage.imageRect.offset.x = x;
         subImage.imageRect.offset.y = 0;
         subImage.imageRect.extent.width = w;
-        subImage.imageRect.extent.height = ctx->videoHeight;
+        subImage.imageRect.extent.height = ctx->chainEyeH;
         subImage.imageArrayIndex = 0;
 
         XrEyeVisibility visibility = viewCount == 1 ? XR_EYE_VISIBILITY_BOTH :
@@ -755,8 +758,8 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         }
         else {
             XrCompositionLayerQuad* quad = &layers->video[eye];
-            quadLayer(quad, layers->videoSettingsChain, 0, ctx->swapchain, ctx->videoWidth,
-                      ctx->videoHeight, view->space, view->screenPose, view->screenWidth,
+            quadLayer(quad, layers->videoSettingsChain, 0, ctx->swapchain, ctx->chainEyeW,
+                      ctx->chainEyeH, view->space, view->screenPose, view->screenWidth,
                       view->screenHeight);
             quad->eyeVisibility = visibility;
             quad->subImage = subImage;
@@ -1004,7 +1007,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     overlayComputeSubtitleScreenContext(view->screenPose, view->headLocked, view->roomOn,
                                         head, view->screenWidth, view->aspect,
                                         ctx->screenRadius, view->screenCurved,
-                                        ctx->screenPlacedDistM,
+                                        view->placedDistM,
                                         &screenDist, &curFov, &vFov,
                                         &scrCenterElevDeg, &scrPitchDeg);
 
@@ -2084,6 +2087,11 @@ static int splashWaiting(XrCtx* ctx) {
     if (!ctx->panelArtArrived) {
         waiting |= SPLASH_WAIT_PANELS;
     }
+    // Whether the picture goes round the viewer or on the screen, which a file
+    // whose shape only its tracks say is not known at once
+    if (immersivePictureHidden(ctx)) {
+        waiting |= SPLASH_WAIT_SHAPE;
+    }
     // A room is not drawn under a picture round the viewer, so it is not
     // waited on either
     int style = immersiveActive(ctx) ? 0 : roomEffective(ctx);
@@ -2103,13 +2111,16 @@ static int splashWaiting(XrCtx* ctx) {
 // The line that says when the splash went and why: the floor, everything
 // being ready, or the ceiling with whatever it was still waiting on
 static void logSplashLift(XrCtx* ctx) {
-    static const char* const NAMES[3] = { "panels", "room", "depth model" };
+    static const char* const NAMES[SPLASH_WAIT_KINDS] = {
+        "panels", "room", "depth model", "picture's shape"
+    };
     long upMs = (long)((ctx->splash.liftNs - ctx->splash.firstNs) / 1000000L);
-    char parts[160];
+    char parts[200];
     parts[0] = '\0';
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < SPLASH_WAIT_KINDS; i++) {
         int wanted = i == 0 || (i == 1 && roomEffective(ctx) > 0)
-                || (i == 2 && ctx->stereoMode == DEPTH_MODE_MODEL);
+                || (i == 2 && ctx->stereoMode == DEPTH_MODE_MODEL)
+                || (i == 3 && ctx->imm.holdSeen);
         if (!wanted) {
             continue;
         }
@@ -2137,8 +2148,10 @@ static void stepSplash(XrCtx* ctx, int64_t now) {
     }
     int waiting = splashWaiting(ctx);
     if (ctx->splash.firstNs != 0) {
-        int bits[3] = { SPLASH_WAIT_PANELS, SPLASH_WAIT_ROOM, SPLASH_WAIT_DEPTH };
-        for (int i = 0; i < 3; i++) {
+        int bits[SPLASH_WAIT_KINDS] = {
+            SPLASH_WAIT_PANELS, SPLASH_WAIT_ROOM, SPLASH_WAIT_DEPTH, SPLASH_WAIT_SHAPE
+        };
+        for (int i = 0; i < SPLASH_WAIT_KINDS; i++) {
             if (ctx->splashReadyMs[i] < 0 && !(waiting & bits[i])) {
                 ctx->splashReadyMs[i] = (int)((now - ctx->splash.firstNs) / 1000000L);
             }
@@ -2468,8 +2481,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Java's switch for a picture round the viewer, taken before anything
     // below asks whether it is up. Up, it fills the view, so the cameras have
     // nothing to show through.
-    immersiveFrameStep(ctx);
+    immersiveFrameStep(ctx, newFrame ? 1 : 0, endFrameEnterNs);
     int imm = immersiveActive(ctx);
+    // A new file's picture, held back until its shape is known
+    int pictureHidden = immersivePictureHidden(ctx);
     if (imm) {
         ctx->passthrough = 0;
     }
@@ -2519,9 +2534,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     int wantStereoChain = !imm && paletteNeedStereoSwapchain(
             ctx->localMedia, ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat,
             depthGaveUpNow);
-    if (wantStereoChain && !ctx->swapchainStereo && ctx->shouldRender) {
-        ensureVideoSwapchainStereo(ctx);
-    }
+    // Round the viewer, the chain the sphere wants (the decoded frame's own
+    // size, single wide); back on the screen, the session's again
+    syncVideoSwapchainShape(ctx, imm, wantStereoChain);
 
     // Resolve actual screen placement BEFORE warping so S4 safe disparity clamping
     // uses this frame's exact screen width W and viewer distance D.
@@ -2594,6 +2609,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     }
     else {
         ctx->screenViewDist.valid = 0;
+    }
+    view.placedDistM = ctx->screenPlacedDistM;
+    // Round the viewer the screen is not drawn, and what goes against it (the
+    // subtitles, the bar, the panels) goes against a panel of its own at a
+    // fixed, comfortable distance and size, whatever 巨幕 or a room had the
+    // screen at. The screen's own placement is left as it was, for after.
+    if (imm) {
+        view.screenPose = immersivePanelPose(ctx, view.headLocked);
+        view.screenWidth = immersivePanelWidthM();
+        view.screenHeight = view.screenWidth * view.aspect;
+        view.curve = 0.0f;
+        view.screenCurved = 0;
+        view.placedDistM = IMMERSIVE_PANEL_DIST_M;
     }
     float effScreenWidthM = view.screenCurved
             ? view.screenWidth * cylinderFit(view.screenWidth, ctx->screenRadius)
@@ -2820,8 +2848,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // B2/M1: Use the held viewing distance (screenViewDistStep: the head's, through its
         // sway) for a stable angular layout, while passing the real viewer distance so the
         // 1.50 m comfort floor is always held.
-        float refDist = ctx->screenPlacedDistM >= 0.25f
-                ? ctx->screenPlacedDistM : viewerDistForClamp;
+        float refDist = view.placedDistM >= 0.25f ? view.placedDistM : viewerDistForClamp;
         float viewerDist = viewerDistForClamp;
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
@@ -3047,13 +3074,18 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         addRoomLayer(ctx, &view, &layers);
         addDimmerLayer(ctx, &view, &layers);
         addGroundRefLayer(ctx, &view, &layers);
-        addGlowLayer(ctx, &view, &layers);
+        if (!pictureHidden) {
+            addGlowLayer(ctx, &view, &layers);
+        }
     }
     // Only the sphere's own layers, so what xrEndFrame says can be put down
     // to them
     ctx->imm.layersSubmitted = 0;
     if (!splashUp && ctx->everRendered && ctx->shouldRender) {
-        if (imm) {
+        if (pictureHidden) {
+            // Nothing of the picture until its shape is known
+        }
+        else if (imm) {
             addImmersiveLayers(ctx, &view, &layers);
         }
         else {

@@ -346,6 +346,208 @@ static void testChainEyeTexels(void) {
     }
 }
 
+// The chain the compositor's sphere reads from: the decoded frame's own size
+// wherever it fits, scaled down with its shape kept where it does not
+static void testChainSize(void) {
+    int w, h;
+    immersiveChainSize(7680, 3840, 0, 0, &w, &h);
+    CHECK(w == 7680 && h == 3840);
+    immersiveChainSize(5760, 2880, 8192, 8192, &w, &h);
+    CHECK(w == 5760 && h == 2880);
+    // Bigger than the most it is ever made, whatever the runtime would take
+    immersiveChainSize(10000, 5000, 0, 0, &w, &h);
+    CHECK(w == 8192 && h == 4096);
+    immersiveChainSize(10000, 5000, 16384, 16384, &w, &h);
+    CHECK(w == 8192 && h == 4096);
+    // A smaller limit of GL's or the runtime's halves an 8K frame
+    immersiveChainSize(7680, 3840, 4096, 4096, &w, &h);
+    CHECK(w == 4096 && h == 2048);
+    immersiveChainSize(4096, 8192, 4096, 4096, &w, &h);
+    CHECK(w == 2048 && h == 4096);
+    // An odd size that fits is taken as it is
+    immersiveChainSize(3841, 1921, 0, 0, &w, &h);
+    CHECK(w == 3841 && h == 1921);
+    // Scaled down, to even texels
+    immersiveChainSize(9000, 4501, 0, 0, &w, &h);
+    CHECK(w <= 8192 && h <= 4096 && (w % 2) == 0 && (h % 2) == 0);
+    CHECK_NEAR((double)w / h, 9000.0 / 4501.0, 0.002);
+    // A frame of no size leaves the chain as it is
+    immersiveChainSize(0, 0, 0, 0, &w, &h);
+    CHECK(w == 0 && h == 0);
+    immersiveChainSize(1920, -1, 0, 0, &w, &h);
+    CHECK(w == 0 && h == 0);
+}
+
+static void testWrapAndRecentre(void) {
+    CHECK_NEAR(immersiveWrapAngle(0.0f), 0.0, 1e-6);
+    CHECK_NEAR(immersiveWrapAngle((float)(1.5 * PI)), -0.5 * PI, 1e-5);
+    CHECK_NEAR(immersiveWrapAngle((float)(-1.5 * PI)), 0.5 * PI, 1e-5);
+    CHECK_NEAR(immersiveWrapAngle((float)(4.25 * PI)), 0.25 * PI, 1e-5);
+    CHECK_NEAR(fabs(immersiveWrapAngle((float)PI)), PI, 1e-5);
+    CHECK_NEAR(immersiveWrapAngle(NAN), 0.0, 1e-9);
+    CHECK_NEAR(immersiveWrapAngle(INFINITY), 0.0, 1e-9);
+
+    // The system's recentre turns the new space's forward to where the head
+    // faces: the picture's middle is then straight ahead in the new space
+    const double heads[] = { 0, 40, -95, 178, -178 };
+    for (unsigned i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        float headYaw = (float)heading(headPose(heads[i], 15, 0));
+        float spaceYaw = (float)heading(headPose(heads[i], 0, 0));
+        CHECK_NEAR(angleDiff(immersiveRecentredYaw(headYaw, spaceYaw), 0.0), 0.0, 1e-4);
+    }
+    // Whatever the new space's turn, the new heading put back through it is
+    // where the head faced in the old space: the picture lands on the face
+    const double spaces[] = { 0, 30, -60, 120, 179 };
+    for (unsigned i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        for (unsigned k = 0; k < sizeof(spaces) / sizeof(spaces[0]); k++) {
+            float headYaw = (float)(heads[i] * DEG);
+            float spaceYaw = (float)(spaces[k] * DEG);
+            float yaw = immersiveRecentredYaw(headYaw, spaceYaw);
+            CHECK(yaw > -PI - 1e-5 && yaw <= PI + 1e-5);
+            CHECK_NEAR(angleDiff(yaw + spaceYaw, headYaw), 0.0, 1e-5);
+        }
+    }
+}
+
+// The panel the subtitles and the bar go against round the viewer: always
+// 2.5 m off and 50 degrees wide from there, facing back
+static void testPanel(void) {
+    double width = immersivePanelWidthM();
+    CHECK_NEAR(width, 2.0 * 2.5 * tan(25.0 * DEG), 1e-5);
+    CHECK_NEAR(2.0 * atan(0.5 * width / IMMERSIVE_PANEL_DIST_M) / DEG, 50.0, 1e-3);
+    float origin[3] = { 0, 0, 0 };
+    float pos[3];
+    float q[4];
+    immersivePanelPlace(0.0f, origin, pos, q);
+    CHECK_NEAR(pos[0], 0.0, 1e-6);
+    CHECK_NEAR(pos[1], 0.0, 1e-6);
+    CHECK_NEAR(pos[2], -2.5, 1e-6);
+    // Turned a quarter left (about +Y), it is off to the left
+    immersivePanelPlace((float)(90 * DEG), origin, pos, q);
+    CHECK_NEAR(pos[0], -2.5, 1e-5);
+    CHECK_NEAR(pos[2], 0.0, 1e-5);
+    const double yaws[] = { 0, 35, -80, 150, -179 };
+    float anchor[3] = { 0.3f, -0.2f, 0.5f };
+    for (unsigned i = 0; i < sizeof(yaws) / sizeof(yaws[0]); i++) {
+        immersivePanelPlace((float)(yaws[i] * DEG), anchor, pos, q);
+        double d[3] = { anchor[0] - pos[0], anchor[1] - pos[1], anchor[2] - pos[2] };
+        // Level with the anchor, the fixed distance off, toward the heading
+        CHECK_NEAR(d[1], 0.0, 1e-6);
+        CHECK_NEAR(sqrt(d[0] * d[0] + d[2] * d[2]), 2.5, 1e-5);
+        CHECK_NEAR(angleDiff(atan2(d[0], d[2]), yaws[i] * DEG), 0.0, 1e-5);
+        // Its face (+Z) toward the anchor
+        Quat qq = { q[0], q[1], q[2], q[3] };
+        double face[3] = { 0, 0, 1 };
+        double out[3];
+        qRotate(qq, face, out);
+        CHECK_NEAR(out[0] * d[0] / 2.5 + out[1] * d[1] / 2.5 + out[2] * d[2] / 2.5, 1.0, 1e-5);
+    }
+}
+
+#define HOLD_MS 1000000LL
+
+// A new file's picture is held back until its shape is known, but never for
+// long once frames are coming
+static void testPictureHold(void) {
+    PictureHold h = { 0, 0 };
+    // Not held: shown, frame or none
+    CHECK(pictureHoldStep(&h, 0, 0, 0) == 0);
+    CHECK(pictureHoldStep(&h, 0, 1, 10 * HOLD_MS) == 0);
+    // Held with no frame yet, however long: hidden (the splash has its own
+    // ceiling)
+    int64_t t = 100 * HOLD_MS;
+    CHECK(pictureHoldStep(&h, 1, 0, t) == 1);
+    CHECK(pictureHoldStep(&h, 1, 0, t + 20000 * HOLD_MS) == 1);
+    // The first frame starts the most it waits
+    int64_t first = t + 20000 * HOLD_MS;
+    CHECK(pictureHoldStep(&h, 1, 1, first) == 1);
+    CHECK(pictureHoldStep(&h, 1, 1, first + 700 * HOLD_MS) == 1);
+    CHECK(pictureHoldStep(&h, 1, 0, first + PICTURE_HOLD_MAX_NS - 1) == 1);
+    CHECK(pictureHoldStep(&h, 1, 0, first + PICTURE_HOLD_MAX_NS) == 0);
+    CHECK(pictureHoldStep(&h, 1, 1, first + PICTURE_HOLD_MAX_NS + 10 * HOLD_MS) == 0);
+    // Let go, then held again for the next file: it waits afresh
+    CHECK(pictureHoldStep(&h, 0, 1, first + 3000 * HOLD_MS) == 0);
+    CHECK(pictureHoldStep(&h, 1, 0, first + 3010 * HOLD_MS) == 1);
+    CHECK(pictureHoldStep(&h, 1, 1, first + 3020 * HOLD_MS) == 1);
+    CHECK(pictureHoldStep(&h, 0, 0, first + 3030 * HOLD_MS) == 0);
+}
+
+// One frame through the judge: a sphere frame, and if it was turned down for
+// a layer fault, the probe frame after it, without the sphere
+static int sphereFrame(ImmersiveFaultJudge* j, int endClass, int probeClass) {
+    CHECK(!immersiveFaultProbeWanted(j));
+    int out = immersiveFaultNote(j, 1, endClass);
+    if (endClass == IMMERSIVE_END_LAYER_FAULT) {
+        CHECK(out == 0);
+        CHECK(immersiveFaultProbeWanted(j));
+        out = immersiveFaultNote(j, 0, probeClass);
+        CHECK(!immersiveFaultProbeWanted(j));
+    }
+    return out;
+}
+
+static void testFaultJudge(void) {
+    ImmersiveFaultJudge j;
+    immersiveFaultReset(&j);
+    // Good frames never cost the sphere
+    for (int i = 0; i < 200; i++) {
+        CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+    }
+    CHECK(immersiveFaultCount(&j) == 0);
+    // A frame turned down with it in, cured by its absence: the sphere's
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    CHECK(immersiveFaultCount(&j) == 1);
+    // Not cured by its absence, or not a fault a layer can cause: not its
+    immersiveFaultReset(&j);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OTHER) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_OTHER, 0) == 0);
+    CHECK(immersiveFaultCount(&j) == 0);
+    // Frames without the sphere and no probe asked for are not judged
+    CHECK(immersiveFaultNote(&j, 0, IMMERSIVE_END_LAYER_FAULT) == 0);
+    CHECK(immersiveFaultNote(&j, 0, IMMERSIVE_END_OK) == 0);
+    CHECK(immersiveFaultCount(&j) == 0);
+
+    // Three of its faults with good frames between, not in a row: given up
+    // on the third
+    immersiveFaultReset(&j);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    for (int i = 0; i < 4; i++) {
+        CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+    }
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 1);
+    CHECK(immersiveFaultCount(&j) == IMMERSIVE_FAULT_LIMIT);
+
+    // Every other frame its fault: given up just the same
+    immersiveFaultReset(&j);
+    int gaveUp = 0;
+    for (int i = 0; i < 10 && !gaveUp; i++) {
+        gaveUp = sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK);
+        if (!gaveUp) {
+            gaveUp = sphereFrame(&j, IMMERSIVE_END_OK, 0);
+        }
+    }
+    CHECK(gaveUp);
+
+    // A rare one, further apart than the window, never adds up
+    immersiveFaultReset(&j);
+    for (int round = 0; round < 20; round++) {
+        CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+        for (int i = 0; i < IMMERSIVE_FAULT_WINDOW; i++) {
+            CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+        }
+    }
+    CHECK(immersiveFaultCount(&j) == 0);
+    // Two in the window is still under the limit
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    CHECK(immersiveFaultCount(&j) == 2);
+    immersiveFaultReset(&j);
+    CHECK(immersiveFaultCount(&j) == 0 && !immersiveFaultProbeWanted(&j));
+}
+
 int main(void) {
     testEyeRects();
     testUv360();
@@ -355,5 +557,10 @@ int main(void) {
     testSphereFrame();
     testLayerAngles();
     testChainEyeTexels();
+    testChainSize();
+    testWrapAndRecentre();
+    testPanel();
+    testPictureHold();
+    testFaultJudge();
     return checksDone("immersive");
 }

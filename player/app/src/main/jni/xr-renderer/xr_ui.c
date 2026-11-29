@@ -16,11 +16,18 @@ int furnitureOnStandIn(XrCtx* ctx) {
 
 // Where that screen is: the picture's own pose outside a room, and the stand
 // in's inside one
+// Round the viewer, the fixed panel the subtitles and the bar go against
 XrPosef furniturePose(XrCtx* ctx) {
+    if (immersiveActive(ctx)) {
+        return immersivePanelPose(ctx, ctx->headLockedPref);
+    }
     return furnitureOnStandIn(ctx) ? standInPose() : ctx->screenPose;
 }
 
 float furnitureWidth(XrCtx* ctx) {
+    if (immersiveActive(ctx)) {
+        return immersivePanelWidthM();
+    }
     return furnitureOnStandIn(ctx) ? STAND_IN_WIDTH_M : ctx->screenWidth;
 }
 
@@ -43,6 +50,15 @@ BarFrame barFrame(XrCtx* ctx) {
     }
     BarFrame frame;
     memset(&frame, 0, sizeof(frame));
+    // Round the viewer, under the fixed panel, flat
+    if (immersiveActive(ctx)) {
+        frame.pose = immersivePanelPose(ctx, ctx->headLockedPref);
+        frame.curved = 0;
+        frame.radius = 0.0f;
+        frame.width = immersivePanelWidthM();
+        frame.height = frame.width * aspect;
+        return frame;
+    }
     frame.pose = ctx->screenPose;
     frame.curved = effectiveCurvature(ctx) > SCREEN_CURVE_EPS && ctx->cylinderSupported;
     frame.radius = ctx->screenRadius;
@@ -81,6 +97,10 @@ int barButtonHit(XrCtx* ctx, int slot, float u, float v, const BarFrame* frame) 
 // corners, and they are sized off the stand in rather than the picture, so
 // they look the same wherever the room hangs it and however small it is.
 float cornerSide(XrCtx* ctx) {
+    // Round the viewer there is no screen to take by a corner
+    if (immersiveActive(ctx)) {
+        return 0.0f;
+    }
     int style = roomEffective(ctx);
     if (style > 0) {
         if (!roomResizable(style)) {

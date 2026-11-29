@@ -129,17 +129,60 @@ class ImmersiveFormatTest {
     }
 
     @Test
-    fun bareNumberCountsOnlyWhenTheFrameHasARoundShape() {
-        val bare = SourceShapeInputs.EMPTY.withName(names("Trip_360.mp4"))
-        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(bare).format)
-        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(bare.withFrame(1920, 1080)).format)
-        assertEquals(StereoSourceFormat.VR360, SourceShape.resolve(bare.withFrame(3840, 1920)).format)
-        assertEquals(StereoSourceFormat.VR360, SourceShape.resolve(bare.withFrame(4096, 4096)).format)
+    fun numberBesideAPackingCountsOnlyWhenTheFrameHasARoundShape() {
+        val packed = SourceShapeInputs.EMPTY.withName(names("Trip_360_TB.mp4"))
+        // Not while the frame is unknown, nor in a flat frame
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(packed).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(packed.withFrame(1920, 1080)).format)
+        assertEquals(StereoSourceFormat.VR360, SourceShape.resolve(packed.withFrame(4096, 4096)).format)
+        assertEquals(ImmersiveLayout.OU, SourceShape.resolve(packed.withFrame(4096, 4096)).layout360)
+        val lr = SourceShapeInputs.EMPTY.withName(names("Film_180_LR.mp4"))
+        assertEquals(StereoSourceFormat.VR180, SourceShape.resolve(lr.withFrame(5760, 2880)).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(lr.withFrame(3840, 2160)).format)
+        val fused = SourceShapeInputs.EMPTY.withName(names("sbs180_beach.mp4"))
+        assertEquals(StereoSourceFormat.VR180, SourceShape.resolve(fused.withFrame(4096, 2048)).format)
+    }
 
+    @Test
+    fun numberAloneSaysNothingWhateverTheFrame() {
+        // A title's number in a round-shaped frame is still a title's number
+        val trip = SourceShapeInputs.EMPTY.withName(names("Trip_360.mp4"))
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(trip.withFrame(3840, 1920)).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(trip.withFrame(4096, 4096)).format)
         val days = SourceShapeInputs.EMPTY.withName(names("My 180 Days (2019).mkv"))
         assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(days.withFrame(1920, 800)).format)
-        // A flat hint goes over a bare number in a flat-shaped frame
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(days.withFrame(3840, 1920)).format)
+        // A flat hint goes over a number in a flat-shaped frame
         assertEquals(StereoSourceFormat.SBS, SourceShape.resolve(days.withHint(StereoHint.SBS).withFrame(3840, 1080)).format)
+        // A B站 title of a flat 1080p film
+        val car = SourceShapeInputs.EMPTY.withName(names("小米SU7 360度无死角展示"))
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(car).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(car.withFrame(1920, 1080)).format)
+        val turn = SourceShapeInputs.EMPTY.withName(names("人生180度大转弯.mp4"))
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(turn.withFrame(1920, 1080)).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(turn.withFrame(2048, 1024)).format)
+        val room = SourceShapeInputs.EMPTY.withName(names("Room 360.mkv"))
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(room.withFrame(4096, 2048)).format)
+    }
+
+    @Test
+    fun namedProjectionTurnedDownByAFlatFrame() {
+        // 全景 names it outright, but a 16:9 frame is no 360 (a car turned round on a flat screen)
+        val car = SourceShapeInputs.EMPTY.withName(names("小米SU7 360度全景展示"))
+        assertEquals(StereoSourceFormat.VR360, SourceShape.resolve(car).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(car.withFrame(1920, 1080)).format)
+        assertEquals(StereoSourceFormat.VR360, SourceShape.resolve(car.withFrame(3840, 1920)).format)
+        // A VR180 squeezed into 16:9 is still taken; a 32:9 frame is not
+        val vr180 = SourceShapeInputs.EMPTY.withName(names("Beach_VR180_SBS.mp4"))
+        assertEquals(StereoSourceFormat.VR180, SourceShape.resolve(vr180.withFrame(3840, 2160)).format)
+        assertEquals(StereoSourceFormat.AUTO, SourceShape.resolve(vr180.withFrame(3840, 1080)).format)
+        // A round name turned down leaves no flat packing behind, and a flat hint still counts
+        assertEquals(StereoSourceFormat.OU, SourceShape.resolve(vr180.withHint(StereoHint.OU).withFrame(3840, 1080)).format)
+        // The container and the hint are not second-guessed by the frame
+        assertEquals(
+            StereoSourceFormat.VR360,
+            SourceShape.resolve(SourceShapeInputs.EMPTY.withHint(StereoHint.VR360).withFrame(1920, 1080)).format,
+        )
     }
 
     @Test
@@ -215,35 +258,47 @@ class ImmersiveFormatTest {
 
     private fun format(name: String) = SourceShape.fromName(name).format
     private fun layout(name: String) = SourceShape.fromName(name).layout
+    private fun weak(name: String) = SourceShape.fromName(name).weakFormat
 
     @Test
     fun namedProjections() {
         assertEquals(StereoSourceFormat.VR180, format("Concert_VR180_SBS.mp4"))
         assertEquals(ImmersiveLayout.SBS, layout("Concert_VR180_SBS.mp4"))
-        assertEquals(StereoSourceFormat.VR360, format("Concert 360° 3D TB.mp4"))
+        // A degree sign is not a VR word: beside 3D TB it is weak, and a flat 3D TB film otherwise
+        assertEquals(StereoSourceFormat.VR360, weak("Concert 360° 3D TB.mp4"))
+        assertEquals(StereoSourceFormat.OU, format("Concert 360° 3D TB.mp4"))
         assertEquals(ImmersiveLayout.OU, layout("Concert 360° 3D TB.mp4"))
         assertEquals(StereoSourceFormat.VR180, format("trip_180x180_3dh_LR.mp4"))
         assertEquals(ImmersiveLayout.SBS, layout("trip_180x180_3dh_LR.mp4"))
         assertEquals(StereoSourceFormat.VR360, format("city_360x180.mp4"))
-        assertEquals(StereoSourceFormat.VR180, format("sbs180_beach.mp4"))
+        assertNull(format("sbs180_beach.mp4"))
+        assertEquals(StereoSourceFormat.VR180, weak("sbs180_beach.mp4"))
         assertEquals(ImmersiveLayout.SBS, layout("sbs180_beach.mp4"))
         assertEquals(StereoSourceFormat.VR180, format("vr180lr.mp4"))
         assertEquals(StereoSourceFormat.VR360, format("vr360mono.mp4"))
         assertEquals(ImmersiveLayout.MONO, layout("vr360mono.mp4"))
-        assertEquals(StereoSourceFormat.VR360, format("山顶 360度.mp4"))
+        assertEquals(StereoSourceFormat.VR360, format("山顶 360度全景.mp4"))
         assertEquals(StereoSourceFormat.VR360, format("西湖全景 360.mp4"))
         assertEquals(StereoSourceFormat.VR360, format("Alps panorama 360.mp4"))
-        assertEquals(StereoSourceFormat.VR180, format("Film_180_LR.mp4"))
-        assertEquals(StereoSourceFormat.VR180, format("Film 180 3D.mp4"))
+        assertEquals(StereoSourceFormat.VR360, format("Dive VR 360.mp4"))
+        // A number beside a packing or a 3D is only weak
+        assertNull(format("Film_180_LR.mp4"))
+        assertEquals(StereoSourceFormat.VR180, weak("Film_180_LR.mp4"))
+        assertEquals(ImmersiveLayout.SBS, layout("Film_180_LR.mp4"))
+        assertNull(format("Film 180 3D.mp4"))
+        assertEquals(StereoSourceFormat.VR180, weak("Film 180 3D.mp4"))
+        assertEquals(StereoSourceFormat.VR360, weak("城市 360度 上下 tb.mp4"))
     }
 
     @Test
-    fun bareNumbersAreWeak() {
-        val c = SourceShape.fromName("Trip_360.mp4")
-        assertNull(c.format)
-        assertEquals(StereoSourceFormat.VR360, c.weakFormat)
-        assertEquals(StereoSourceFormat.VR180, SourceShape.fromName("My 180 Days.mkv").weakFormat)
-        assertNull(SourceShape.fromName("My 180 Days.mkv").format)
+    fun numbersAloneSayNothing() {
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("Trip_360.mp4"))
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("My 180 Days.mkv"))
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("山顶 360度.mp4"))
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("人生180度大转弯"))
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("Room 360"))
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("小米SU7 360度无死角展示"))
+        assertSame(SourceShapeClue.NONE, SourceShape.fromName("Spin 360°.mp4"))
     }
 
     @Test
@@ -279,7 +334,8 @@ class ImmersiveFormatTest {
         assertEquals(StereoSourceFormat.VR360, c.format)
         assertEquals(ImmersiveLayout.SBS, c.layout)
         assertEquals(StereoSourceFormat.SBS, SourceShape.fromNames("Film.3D.HSBS.mkv", "Film").format)
-        assertEquals(StereoSourceFormat.VR180, SourceShape.fromNames("", "  ", "Film_180.mp4").weakFormat)
+        assertEquals(StereoSourceFormat.VR180, SourceShape.fromNames("", "  ", "Film_180_SBS.mp4").weakFormat)
+        assertNull(SourceShape.fromNames("", "  ", "Film_180.mp4").weakFormat)
         assertSame(SourceShapeClue.NONE, SourceShape.fromNames(null, ""))
     }
 
@@ -297,6 +353,21 @@ class ImmersiveFormatTest {
         assertFalse(SourceShape.frameFits(StereoSourceFormat.VR360, 1920, 1080))
         assertFalse(SourceShape.frameFits(StereoSourceFormat.VR360, 0, 1080))
         assertFalse(SourceShape.frameFits(StereoSourceFormat.SBS, 3840, 1920))
+    }
+
+    @Test
+    fun framePlausibleForANamedProjection() {
+        // Unknown sizes do not turn a named projection down
+        assertTrue(SourceShape.framePlausible(StereoSourceFormat.VR360, 0, 0))
+        assertTrue(SourceShape.framePlausible(StereoSourceFormat.VR360, 3840, 1920))
+        assertTrue(SourceShape.framePlausible(StereoSourceFormat.VR360, 4096, 4096))
+        assertTrue(SourceShape.framePlausible(StereoSourceFormat.VR360, 7680, 1920))
+        assertFalse(SourceShape.framePlausible(StereoSourceFormat.VR360, 1920, 1080))
+        assertFalse(SourceShape.framePlausible(StereoSourceFormat.VR360, 3840, 2160))
+        assertTrue(SourceShape.framePlausible(StereoSourceFormat.VR180, 3840, 2160))
+        assertTrue(SourceShape.framePlausible(StereoSourceFormat.VR180, 2880, 5760))
+        assertFalse(SourceShape.framePlausible(StereoSourceFormat.VR180, 3840, 1080))
+        assertFalse(SourceShape.framePlausible(StereoSourceFormat.SBS, 3840, 1080))
     }
 
     @Test
@@ -340,7 +411,7 @@ class ImmersiveFormatTest {
     @Test
     fun trackerSaysOnlyWhatChangesAndDropsStaleLookups() {
         val t = SourceShapeTracker()
-        val start = t.reset(SourceShapeInputs.EMPTY.withName(SourceShape.fromNames("Trip_360.mp4")))
+        val start = t.reset(SourceShapeInputs.EMPTY.withName(SourceShape.fromNames("Trip_360_mono.mp4")))
         assertEquals(StereoSourceFormat.AUTO, start.format)
         val first = t.video
         // A 16:9 frame changes nothing 自动 picks

@@ -94,6 +94,8 @@ object PaletteStore {
     const val KEY_SCREEN_GIANT = "vr_palette_screen_giant"
     const val KEY_GIANT_PREV_FOV_TENTHS = "vr_palette_giant_prev_fov_tenths"
     const val KEY_GIANT_PREV_DIST_CM = "vr_palette_giant_prev_dist_cm"
+    // The 3D tab's 显示方式 round the viewer (GlobalPaletteSettings.immersiveOwnPass)
+    const val KEY_IMMERSIVE_OWN_PASS = "vr_palette_immersive_own_pass"
 
     @JvmStatic
     fun defaultGlobalStore(context: Context): PrefsStore = AndroidPrefsStore.defaultPrefs(context)
@@ -323,6 +325,7 @@ object PaletteStore {
             giantPrevDistM = ScreenReadout.clampDist(
                 store.getInt(KEY_GIANT_PREV_DIST_CM, (ScreenReadout.DIST_DEFAULT_M * 100f).roundToInt()) / 100f,
             ),
+            immersiveOwnPass = store.getBoolean(KEY_IMMERSIVE_OWN_PASS, false),
             environment = env,
             danmakuOn = store.getBoolean(KEY_DANMAKU_ON, true),
             danmakuArea = DanmakuArea.fromOrdinal(store.getInt(KEY_DANMAKU_AREA, DanmakuArea.HALF.ordinal)),
@@ -433,6 +436,7 @@ object PaletteStore {
             LocalScreenDims.putSizeM(b, flatW)
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
             b.putBoolean(KEY_SCREEN_GIANT, settings.screenGiant)
+            b.putBoolean(KEY_IMMERSIVE_OWN_PASS, settings.immersiveOwnPass)
             b.putInt(KEY_GIANT_PREV_FOV_TENTHS,
                 (ScreenReadout.clampDistFov(settings.giantPrevFovDeg) * 10f).roundToInt())
             b.putInt(KEY_GIANT_PREV_DIST_CM,

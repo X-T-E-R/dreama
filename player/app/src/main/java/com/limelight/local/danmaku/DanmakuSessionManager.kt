@@ -269,6 +269,16 @@ class DanmakuSessionManager @JvmOverloads constructor(
     private var previewUntilWallMs: Long = 0L
     private var tabPreviewActive: Boolean = false
 
+    // With the picture round the viewer no danmaku are shown, so none are fetched, parsed or
+    // laid out until it is back on the screen ([setImmersiveSuspended]). Written on the worker,
+    // read by the sidecar I/O thread too.
+    @Volatile private var immersiveSuspended: Boolean = false
+    // Worker thread only: what playback asked of the fetcher, the palette's settings as given,
+    // and a sidecar bind put off while suspended
+    private var playbackFetchPaused: Boolean = false
+    private var givenSettings: DanmakuSettings? = null
+    private var deferredSidecarBind: (() -> Unit)? = null
+
     // D1 rate-limited diagnostic state (worker thread only)
     private var firstItemLoggedForItem: Boolean = false
     private var lastLoggedEnabled: Boolean? = null
@@ -351,6 +361,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
         post {
+            deferredSidecarBind = null
             hasLastNativeLayoutRaw = false
             firstItemLoggedForItem = false
             lastZeroVisibleReason = null
@@ -396,6 +407,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
         post {
+            deferredSidecarBind = null
             hasLastNativeLayoutRaw = false
             firstItemLoggedForItem = false
             lastZeroVisibleReason = null
@@ -425,6 +437,27 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 LimeLog.info(
                     "depth3d: danmaku bind sourceId=$safeSrc pluginDeclaresDanmaku=no sidecar=no scheme=$scheme",
                 )
+                return@execute
+            }
+            if (immersiveSuspended) {
+                // Read and parsed once the picture is back on the screen, if it is this item's
+                post {
+                    if (closed.get() || sidecarLoadGen.get() != loadGen) return@post
+                    val rebind = {
+                        if (!closed.get() && sidecarLoadGen.get() == loadGen) {
+                            bindSidecarXmlSource(
+                                videoUri, headersCopy, latestMediaMs,
+                                givenSettings?.mergeDuplicates ?: mergeDuplicates, sourceId,
+                            )
+                        }
+                    }
+                    if (immersiveSuspended) {
+                        LimeLog.info("depth3d: danmaku sidecar for sourceId=$safeSrc put off, the picture is round the viewer")
+                        deferredSidecarBind = rebind
+                    } else {
+                        rebind()
+                    }
+                }
                 return@execute
             }
             val parsed = loadSidecarXmlBlocking(videoUri, xmlUrl, headersCopy)
@@ -501,24 +534,60 @@ class DanmakuSessionManager @JvmOverloads constructor(
     }
 
     fun updateSettings(global: GlobalPaletteSettings) {
-        val dm = DanmakuSettings.fromGlobalPalette(global)
+        val given = DanmakuSettings.fromGlobalPalette(global)
         post {
-            if (lastLoggedEnabled != dm.on) {
-                lastLoggedEnabled = dm.on
-                LimeLog.info(
-                    "depth3d: danmaku toggle enabled=${dm.on} hasSource=$hasActiveSource " +
-                        "glUnavailable=${glUnavailable.get()}",
-                )
-            }
-            fetcher.setMergeDuplicates(dm.mergeDuplicates)
-            engine.updateSettings(dm)
-            if (dm.on && hasActiveSource) {
-                fetcher.ensureWindowsFor(latestMediaMs)
-                fetcher.hydrateEngineAround(latestMediaMs, engine)
-            }
-            tickOnWorker(forcePush = true)
-            scheduleNextTickIfNeeded()
+            givenSettings = given
+            applySettingsOnWorker(given)
         }
+    }
+
+    /**
+     * With the picture round the viewer (VR180 / VR360) no danmaku are shown, so none are fetched,
+     * parsed or laid out: the engine is told they are off and the fetcher is paused, a sidecar
+     * file waits to be read, and all of it comes back as it was once the picture is on the screen
+     * again. Any thread.
+     */
+    fun setImmersiveSuspended(suspended: Boolean) {
+        if (closed.get()) return
+        post {
+            if (immersiveSuspended == suspended) return@post
+            immersiveSuspended = suspended
+            LimeLog.info(
+                if (suspended) "depth3d: danmaku stood down, the picture is round the viewer"
+                else "depth3d: danmaku back with the picture on the screen",
+            )
+            applyFetchPauseOnWorker()
+            givenSettings?.let { applySettingsOnWorker(it) }
+            if (!suspended) {
+                val rebind = deferredSidecarBind
+                deferredSidecarBind = null
+                rebind?.invoke()
+            }
+        }
+    }
+
+    private fun applyFetchPauseOnWorker() {
+        fetcher.setFetchPaused(fetchPausedFor(playbackFetchPaused, glUnavailable.get(), immersiveSuspended))
+    }
+
+    // Worker thread only
+    private fun applySettingsOnWorker(given: DanmakuSettings) {
+        val dm = effectiveSettings(given, immersiveSuspended)
+        if (lastLoggedEnabled != dm.on) {
+            lastLoggedEnabled = dm.on
+            LimeLog.info(
+                "depth3d: danmaku toggle enabled=${dm.on} hasSource=$hasActiveSource " +
+                    "glUnavailable=${glUnavailable.get()} immersive=$immersiveSuspended",
+            )
+        }
+        fetcher.setMergeDuplicates(dm.mergeDuplicates)
+        engine.updateSettings(dm)
+        if (dm.on && hasActiveSource) {
+            fetcher.ensureWindowsFor(latestMediaMs)
+            fetcher.hydrateEngineAround(latestMediaMs, engine)
+        }
+        tickOnWorker(forcePush = true)
+        scheduleNextTickIfNeeded()
     }
 
     @JvmOverloads
@@ -567,7 +636,8 @@ class DanmakuSessionManager @JvmOverloads constructor(
 
     override fun setFetchPaused(paused: Boolean) {
         post {
-            fetcher.setFetchPaused(paused || glUnavailable.get())
+            playbackFetchPaused = paused
+            applyFetchPauseOnWorker()
         }
     }
 
@@ -897,6 +967,16 @@ class DanmakuSessionManager @JvmOverloads constructor(
          * - Kotlin decides whether danmaku is enabled (`!glUnavailable && danmakuOn && (hasActiveSource || previewActive || outline)`).
          * - Native enforces the render-thread invariant (never initializes GL or draws outline when `wantEnabled == 0`).
          */
+        /** The settings the engine works to: off with the picture round the viewer. */
+        @JvmStatic
+        fun effectiveSettings(given: DanmakuSettings, immersiveSuspended: Boolean): DanmakuSettings =
+            if (immersiveSuspended && given.on) given.copy(on = false) else given
+
+        /** Whether the fetcher starts no new window: playback's ask, no GL, or round the viewer. */
+        @JvmStatic
+        fun fetchPausedFor(playbackPaused: Boolean, glUnavailable: Boolean, immersiveSuspended: Boolean): Boolean =
+            playbackPaused || glUnavailable || immersiveSuspended
+
         @JvmStatic
         fun shouldEnableNativeDanmaku(
             glUnavailable: Boolean,

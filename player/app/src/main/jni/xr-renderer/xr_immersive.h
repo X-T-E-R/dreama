@@ -14,8 +14,12 @@
 //
 // Both are an infinite sphere: only which way the head looks matters, never
 // where it is, so the picture neither swims nor gets closer. Its middle is put
-// where the head faces as it turns on, and again after the system's recentre.
-// The flat screen's furniture (the room, the glow, the passthrough, the
+// where the head faces as it turns on, as each new file starts, and again
+// after the system's recentre. What goes against the screen (the subtitles,
+// the bar, the panels) goes against a panel of its own at a fixed distance and
+// size instead, whatever 巨幕 or a room had the screen at. A new file's
+// picture is held back until its shape is known, so a round one never shows
+// flat first. The flat screen's furniture (the room, the glow, the passthrough, the
 // danmaku, the depth model) stands down while it is up and comes back as it
 // was after.
 //
@@ -53,10 +57,34 @@ typedef struct {
     // A recentre waiting to land before the heading is taken again
     int relatchPending;
     XrTime relatchAt;
+    // The system's recentre: the heading the picture's middle goes to in the
+    // new space and where the head is in it, worked out at the event and put
+    // in from the frame the change lands
+    int recentrePending;
+    float recentreYaw;
+    float recentreAnchor[3];
+    XrTime recentreAt;
+    // Where the head was as the picture was centred, which the panel the
+    // subtitles and the bar go against hangs off
+    float anchor[3];
+    // A new file has begun: centred again where the head faces once it shows
+    uint32_t newVideoSeen;
+    int recentreOnShow;
 
-    // How many frames running the compositor turned down with the layers in,
-    // and whether that has ruled the layer out for the session
-    int layerFailures;
+    // From Java on any thread: hold the picture back until its shape is known,
+    // and take our own pass whatever the runtime offers (the palette's way out
+    // for a runtime that takes the sphere and shows nothing)
+    _Atomic int holdWanted;
+    _Atomic int ownPassWanted;
+    PictureHold hold;
+    int hidden;
+    int holdSeen;
+    int ownPass;
+
+    // Whose fault the frames the compositor turned down were, and whether that
+    // has ruled the layer out for the session
+    ImmersiveFaultJudge faults;
+    int faultsSaid;
     int layerRuledOut;
     // The layers went into the frame just ended
     int layersSubmitted;
@@ -95,9 +123,23 @@ typedef struct {
 // immersive ones turns it off.
 void immersiveRequest(struct XrCtx* ctx, int projection, int layout);
 
+// Java's hold on a new file's picture, and its ask for our own pass, from any
+// thread
+void immersiveSetHold(struct XrCtx* ctx, int on);
+void immersiveSetOwnPass(struct XrCtx* ctx, int on);
+
 // Once a frame on the render thread, before anything reads immersiveActive:
-// takes a change from Java, picks the way up, and takes the heading
-void immersiveFrameStep(struct XrCtx* ctx);
+// takes a change from Java, picks the way up, and takes the heading. newFrame
+// is whether a decoded frame was taken this frame.
+void immersiveFrameStep(struct XrCtx* ctx, int newFrame, int64_t nowNs);
+
+// Whether the picture is held back this frame, round the viewer or flat
+int immersivePictureHidden(const struct XrCtx* ctx);
+
+// The panel the subtitles, the bar and the pointer go against with the
+// picture round the viewer: in the local space, or in the view space with the
+// screen locked to the head
+XrPosef immersivePanelPose(const struct XrCtx* ctx, int headLocked);
 
 // Whether the picture is round the viewer this frame
 int immersiveActive(const struct XrCtx* ctx);
@@ -126,8 +168,13 @@ int immersiveProjectionLayer(struct XrCtx* ctx, XrCompositionLayerProjection* ou
 // gives way to our own pass
 void immersiveFrameEnded(struct XrCtx* ctx, XrResult result);
 
-// The system's recentre: the heading is taken again once it lands
-void immersiveRecentre(struct XrCtx* ctx, XrTime changeTime, XrTime notBefore);
+// The system's recentre of the local space. With the new space's pose in the
+// old (spaceInOld) the picture's new heading is worked out now and put in from
+// changeTime, so it moves once, with the space; without it the picture goes
+// straight ahead in the new space and the heading is read afresh once the
+// change has surely landed (notBefore).
+void immersiveRecentre(struct XrCtx* ctx, XrTime changeTime, XrTime notBefore, int poseValid,
+                       XrPosef spaceInOld);
 
 // At the session's end, with the GL context current
 void immersiveDestroy(struct XrCtx* ctx);

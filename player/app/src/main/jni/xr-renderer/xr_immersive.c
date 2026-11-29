@@ -8,11 +8,6 @@
 // (still only where the runtime offers it), 2 always takes our own pass
 #define PROP_IMMERSIVE_PATH "debug.dreama.immersive.path"
 
-// Frames running xrEndFrame may turn down with the sphere in before it is
-// given up for the session. More than one, since a frame can fail for
-// reasons of its own; few enough that nobody sits through a black second.
-#define IMMERSIVE_LAYER_FAILS_MAX 3
-
 // Unpacked from the request word: a sequence number in the top 24 bits, then
 // the projection and the layout four bits each
 #define IMM_PACK(seq, proj, layout) \
@@ -47,6 +42,22 @@ void immersiveRequest(XrCtx* ctx, int projection, int layout) {
     } while (!atomic_compare_exchange_weak_explicit(&ctx->imm.pending, &prev, next,
                                                     memory_order_release,
                                                     memory_order_relaxed));
+}
+
+void immersiveSetHold(XrCtx* ctx, int on) {
+    if (ctx != NULL) {
+        atomic_store_explicit(&ctx->imm.holdWanted, on ? 1 : 0, memory_order_release);
+    }
+}
+
+void immersiveSetOwnPass(XrCtx* ctx, int on) {
+    if (ctx != NULL) {
+        atomic_store_explicit(&ctx->imm.ownPassWanted, on ? 1 : 0, memory_order_relaxed);
+    }
+}
+
+int immersivePictureHidden(const XrCtx* ctx) {
+    return ctx != NULL && ctx->imm.hidden;
 }
 
 int immersiveActive(const XrCtx* ctx) {
@@ -90,7 +101,9 @@ static int layerPossible(const XrCtx* ctx) {
 // the picture once, at the display's own resolution. Our own pass otherwise.
 static int choosePath(XrCtx* ctx) {
     int knob = pathKnob();
-    if (knob == IMMERSIVE_PATH_MESH && !ctx->imm.meshFailed) {
+    // The palette's 兼容 asks for our own pass: a runtime can take the sphere
+    // and show nothing, which no error code says, so only the viewer can
+    if ((knob == IMMERSIVE_PATH_MESH || ctx->imm.ownPass) && !ctx->imm.meshFailed) {
         return IMMERSIVE_PATH_MESH;
     }
     if (layerPossible(ctx)) {
@@ -112,27 +125,124 @@ static void sayPath(XrCtx* ctx, const char* why) {
           why, ctx->equirect2Supported ? "offered" : "not offered");
 }
 
-// The heading the head faces now, which the picture's middle goes to
-static void latchYaw(XrCtx* ctx) {
-    XrImmersive* im = &ctx->imm;
+// Where the head is in the local space for this frame: its orientation, and
+// its position where tracking has one (the origin otherwise)
+static int locateHead(XrCtx* ctx, XrQuaternionf* q, float pos[3]) {
     if (ctx->viewSpace == XR_NULL_HANDLE || ctx->localSpace == XR_NULL_HANDLE
             || ctx->predictedDisplayTime <= 0) {
-        return;
+        return 0;
     }
     XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
     if (XR_FAILED(xrLocateSpace(ctx->viewSpace, ctx->localSpace, ctx->predictedDisplayTime,
                                 &loc))
             || !(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+        return 0;
+    }
+    *q = loc.pose.orientation;
+    int placed = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+    pos[0] = placed ? loc.pose.position.x : 0.0f;
+    pos[1] = placed ? loc.pose.position.y : 0.0f;
+    pos[2] = placed ? loc.pose.position.z : 0.0f;
+    return 1;
+}
+
+// The heading the head faces now, which the picture's middle goes to
+static void latchYaw(XrCtx* ctx) {
+    XrImmersive* im = &ctx->imm;
+    XrQuaternionf q;
+    float pos[3];
+    if (!locateHead(ctx, &q, pos)) {
         return;
     }
-    XrQuaternionf q = loc.pose.orientation;
     im->yaw = immersiveHeadingFromOrientation(q.x, q.y, q.z, q.w);
+    im->anchor[0] = pos[0];
+    im->anchor[1] = pos[1];
+    im->anchor[2] = pos[2];
     im->yawValid = 1;
     LOGI("immersive picture centred at heading %.1f deg", im->yaw * (180.0f / (float)M_PI));
 }
 
-void immersiveFrameStep(XrCtx* ctx) {
+// Our own pass's image, a display's worth per eye, given back once the pass
+// is no longer the way up. The program and the framebuffer are kept, being
+// small, and the image is made again if the pass is wanted again.
+static void releaseOwnPass(XrCtx* ctx) {
     XrImmersive* im = &ctx->imm;
+    if (im->meshChain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &im->meshChain, &im->meshImages);
+        im->meshImageCount = 0;
+        LOGI("immersive own pass image released, swapchains alive %d", ctx->swapchainsAlive);
+    }
+    im->meshHasFrame = 0;
+}
+
+// Hands the picture over to another way up (IMMERSIVE_PATH_AUTO: none, the
+// picture goes back on the screen)
+static void switchPath(XrCtx* ctx, int path, const char* why) {
+    XrImmersive* im = &ctx->imm;
+    if (im->path == IMMERSIVE_PATH_MESH && path != IMMERSIVE_PATH_MESH) {
+        releaseOwnPass(ctx);
+    }
+    im->path = path;
+    im->broken = path == IMMERSIVE_PATH_AUTO;
+    im->meshHasFrame = 0;
+    immersiveFaultReset(&im->faults);
+    sayPath(ctx, why);
+    ctx->warpRedraw = 1;
+}
+
+XrPosef immersivePanelPose(const XrCtx* ctx, int headLocked) {
+    XrPosef pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.orientation.w = 1.0f;
+    if (headLocked) {
+        pose.position.z = -IMMERSIVE_PANEL_DIST_M;
+        return pose;
+    }
+    const XrImmersive* im = &ctx->imm;
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float pos[3];
+    float q[4];
+    immersivePanelPlace(im->yawValid ? im->yaw : 0.0f, im->yawValid ? im->anchor : origin, pos,
+                        q);
+    pose.position.x = pos[0];
+    pose.position.y = pos[1];
+    pose.position.z = pos[2];
+    pose.orientation.x = q[0];
+    pose.orientation.y = q[1];
+    pose.orientation.z = q[2];
+    pose.orientation.w = q[3];
+    return pose;
+}
+
+void immersiveFrameStep(XrCtx* ctx, int newFrame, int64_t nowNs) {
+    XrImmersive* im = &ctx->imm;
+    // Java lets the hold go only after it has asked for the way the new file
+    // goes up, so the hold is read first: seen let go, the ask is seen too
+    int held = atomic_load_explicit(&im->holdWanted, memory_order_acquire);
+    // A new file is centred again where the head faces once it shows, and its
+    // hold's time runs from its own first frame, not one of the file before
+    uint32_t newVideo = atomic_load_explicit(&ctx->depthNewVideoSeq, memory_order_acquire);
+    if (newVideo != im->newVideoSeen) {
+        im->newVideoSeen = newVideo;
+        im->recentreOnShow = 1;
+        im->hold.sawFrame = 0;
+        im->hold.firstFrameNs = 0;
+    }
+    int wasHidden = im->hidden;
+    im->hidden = pictureHoldStep(&im->hold, held, newFrame, nowNs);
+    int shownNow = wasHidden && !im->hidden;
+    if (im->hidden && !wasHidden) {
+        im->holdSeen = 1;
+        LOGI("picture held back until its shape is known");
+    }
+    else if (shownNow) {
+        LOGEV("picture shown (%s)", held ? "the hold ran out" : "its shape is known");
+        im->recentreOnShow = 1;
+    }
+    int own = atomic_load_explicit(&im->ownPassWanted, memory_order_relaxed) ? 1 : 0;
+    int ownChanged = own != im->ownPass;
+    im->ownPass = own;
+
     uint32_t packed = atomic_load_explicit(&im->pending, memory_order_acquire);
     if (packed != im->appliedSeq) {
         im->appliedSeq = packed;
@@ -146,7 +256,10 @@ void immersiveFrameStep(XrCtx* ctx) {
             im->active = 1;
             im->yawValid = 0;
             im->relatchPending = 0;
+            im->recentrePending = 0;
+            im->recentreOnShow = 0;
             im->meshHasFrame = 0;
+            immersiveFaultReset(&im->faults);
             im->path = choosePath(ctx);
             im->broken = im->path == IMMERSIVE_PATH_AUTO;
             sayPath(ctx, "turned on");
@@ -158,6 +271,7 @@ void immersiveFrameStep(XrCtx* ctx) {
             im->active = 0;
             im->broken = 0;
             im->layersSubmitted = 0;
+            releaseOwnPass(ctx);
             LOGEV("immersive off, back to the screen");
         }
         // The frame already latched goes up again the new way, since the
@@ -170,38 +284,89 @@ void immersiveFrameStep(XrCtx* ctx) {
         return;
     }
 
+    // The palette's 标准 / 兼容 changed while it is up
+    if (ownChanged) {
+        int path = choosePath(ctx);
+        if (path != im->path) {
+            switchPath(ctx, path, own ? "the palette asked for the own pass"
+                                      : "the palette asked for the standard way");
+        }
+    }
     // A way that has stopped working hands over to the other, or failing
     // that the picture goes back on the screen
     if (!im->broken && im->path == IMMERSIVE_PATH_LAYER && im->layerRuledOut) {
-        im->path = im->meshFailed ? IMMERSIVE_PATH_AUTO : IMMERSIVE_PATH_MESH;
-        im->broken = im->path == IMMERSIVE_PATH_AUTO;
-        im->meshHasFrame = 0;
-        sayPath(ctx, "the compositor turned its sphere down");
-        ctx->warpRedraw = 1;
+        switchPath(ctx, im->meshFailed ? IMMERSIVE_PATH_AUTO : IMMERSIVE_PATH_MESH,
+                   "the compositor turned its sphere down");
     }
     if (!im->broken && im->path == IMMERSIVE_PATH_MESH && im->meshFailed) {
-        im->path = layerPossible(ctx) ? IMMERSIVE_PATH_LAYER : IMMERSIVE_PATH_AUTO;
-        im->broken = im->path == IMMERSIVE_PATH_AUTO;
-        sayPath(ctx, "the own pass could not be set up");
-        ctx->warpRedraw = 1;
+        switchPath(ctx, layerPossible(ctx) ? IMMERSIVE_PATH_LAYER : IMMERSIVE_PATH_AUTO,
+                   "the own pass could not be set up");
     }
     if (im->broken) {
         return;
     }
 
+    // The system's recentre, from the frame the new space takes over: the
+    // heading worked out for it at the event, so the picture moves once, with
+    // the space, rather than with it and again when the heading is read afresh
+    if (im->recentrePending && ctx->predictedDisplayTime >= im->recentreAt) {
+        im->recentrePending = 0;
+        im->yaw = im->recentreYaw;
+        im->anchor[0] = im->recentreAnchor[0];
+        im->anchor[1] = im->recentreAnchor[1];
+        im->anchor[2] = im->recentreAnchor[2];
+        im->yawValid = 1;
+        LOGI("immersive picture centred at heading %.1f deg in the recentred space",
+             im->yaw * (180.0f / (float)M_PI));
+    }
     if (im->relatchPending && ctx->predictedDisplayTime >= im->relatchAt) {
         im->relatchPending = 0;
         im->yawValid = 0;
+    }
+    // A new file, as its picture first shows. A recentre still landing puts
+    // it ahead anyway.
+    if (im->recentreOnShow && !im->hidden && (newFrame || shownNow)) {
+        im->recentreOnShow = 0;
+        if (!im->recentrePending && !im->relatchPending) {
+            im->yawValid = 0;
+        }
     }
     if (!im->yawValid && !im->relatchPending) {
         latchYaw(ctx);
     }
 }
 
-void immersiveRecentre(XrCtx* ctx, XrTime changeTime, XrTime notBefore) {
+void immersiveRecentre(XrCtx* ctx, XrTime changeTime, XrTime notBefore, int poseValid,
+                       XrPosef spaceInOld) {
     XrImmersive* im = &ctx->imm;
-    // The head jumps in the space when the change lands; the heading is read
-    // once it has, so the picture's middle lands where the head then faces
+    im->recentreAt = changeTime;
+    im->recentrePending = 1;
+    if (poseValid && ctx->headWorldOriValid) {
+        // Where the head faced and was in the old space, the last frame
+        // before the event, seen from the new one
+        XrQuaternionf h = ctx->headWorldOri;
+        XrQuaternionf s = quatNorm(spaceInOld.orientation);
+        float headYaw = immersiveHeadingFromOrientation(h.x, h.y, h.z, h.w);
+        float spaceYaw = immersiveHeadingFromOrientation(s.x, s.y, s.z, s.w);
+        im->recentreYaw = immersiveRecentredYaw(headYaw, spaceYaw);
+        Vec3 rel = { ctx->headPos.x - spaceInOld.position.x,
+                     ctx->headPos.y - spaceInOld.position.y,
+                     ctx->headPos.z - spaceInOld.position.z };
+        Vec3 inNew = quatRotate(quatConj(s), rel);
+        im->recentreAnchor[0] = inNew.x;
+        im->recentreAnchor[1] = inNew.y;
+        im->recentreAnchor[2] = inNew.z;
+        im->relatchPending = 0;
+        return;
+    }
+    // Without the new space's pose: a recentre puts the new space's forward
+    // where the head faces, so straight ahead in it from the change, and the
+    // heading read afresh once the change has surely landed puts right
+    // whatever that missed
+    im->recentreYaw = 0.0f;
+    im->recentreAnchor[0] = 0.0f;
+    im->recentreAnchor[1] = 0.0f;
+    im->recentreAnchor[2] = 0.0f;
     im->relatchPending = 1;
     im->relatchAt = changeTime > notBefore ? changeTime : notBefore;
 }
@@ -212,7 +377,12 @@ int immersiveEquirectLayers(XrCtx* ctx, int eyeSwap, XrCompositionLayerEquirect2
     XrImmersive* im = &ctx->imm;
     im->layersSubmitted = 0;
     if (!immersiveUsesFlatImage(ctx) || !im->yawValid || ctx->swapchain == XR_NULL_HANDLE
-            || !ctx->swapchainHasFrame || ctx->videoWidth <= 0 || ctx->videoHeight <= 0) {
+            || !ctx->swapchainHasFrame || ctx->chainEyeW <= 0 || ctx->chainEyeH <= 0) {
+        return 0;
+    }
+    // A frame just turned down with it in: this one goes without, to see
+    // whether it was the sphere's doing
+    if (immersiveFaultProbeWanted(&im->faults)) {
         return 0;
     }
     float central;
@@ -238,7 +408,7 @@ int immersiveEquirectLayers(XrCtx* ctx, int eyeSwap, XrCompositionLayerEquirect2
         int h;
         // A texel off each side where the eyes meet, so the compositor's
         // filter never reaches into the other eye's half
-        immersiveChainEyeTexels(im->layout, i, eyeSwap, ctx->videoWidth, ctx->videoHeight,
+        immersiveChainEyeTexels(im->layout, i, eyeSwap, ctx->chainEyeW, ctx->chainEyeH,
                                 count == 1 ? 0 : 1, &x, &y, &w, &h);
         layer->subImage.swapchain = ctx->swapchain;
         layer->subImage.imageRect.offset.x = x;
@@ -265,28 +435,33 @@ int immersiveEquirectLayers(XrCtx* ctx, int eyeSwap, XrCompositionLayerEquirect2
 
 void immersiveFrameEnded(XrCtx* ctx, XrResult result) {
     XrImmersive* im = &ctx->imm;
-    if (im->layersSubmitted == 0) {
+    if (!immersiveActive(ctx) || im->path != IMMERSIVE_PATH_LAYER || im->layerRuledOut) {
         return;
     }
-    if (XR_SUCCEEDED(result)) {
-        im->layerFailures = 0;
-        return;
+    int sphereIn = im->layersSubmitted > 0;
+    int endClass = IMMERSIVE_END_OK;
+    if (XR_FAILED(result)) {
+        // Only what a layer can be turned down with; a lost session is not the
+        // sphere's fault
+        int layerFault = result == XR_ERROR_LAYER_INVALID
+                || result == XR_ERROR_VALIDATION_FAILURE
+                || result == XR_ERROR_SWAPCHAIN_RECT_INVALID
+                || result == XR_ERROR_LAYER_LIMIT_EXCEEDED
+                || result == XR_ERROR_FEATURE_UNSUPPORTED;
+        endClass = layerFault ? IMMERSIVE_END_LAYER_FAULT : IMMERSIVE_END_OTHER;
     }
-    // Only what a layer can be turned down with; a lost session is not the
-    // sphere's fault
-    int layerFault = result == XR_ERROR_LAYER_INVALID || result == XR_ERROR_VALIDATION_FAILURE
-            || result == XR_ERROR_SWAPCHAIN_RECT_INVALID || result == XR_ERROR_LAYER_LIMIT_EXCEEDED
-            || result == XR_ERROR_FEATURE_UNSUPPORTED;
-    if (!layerFault) {
-        return;
+    if (sphereIn && endClass == IMMERSIVE_END_LAYER_FAULT && im->faultsSaid < 5) {
+        im->faultsSaid++;
+        LOGW("immersive: xrEndFrame turned a frame with the sphere in down (%d); the next goes "
+             "without it to see whose fault it was", (int)result);
     }
-    if (++im->layerFailures >= IMMERSIVE_LAYER_FAILS_MAX && !im->layerRuledOut) {
+    if (immersiveFaultNote(&im->faults, sphereIn, endClass)) {
         im->layerRuledOut = 1;
         if (!im->saidRuledOut) {
             im->saidRuledOut = 1;
-            LOGW("immersive: xrEndFrame turned the equirect2 layer down %d frames running "
-                 "(%d), taking the own sphere pass for the rest of the session",
-                 im->layerFailures, (int)result);
+            LOGW("immersive: the equirect2 layer was to blame for %d of the last %d frames "
+                 "judged, taking the own sphere pass for the rest of the session",
+                 immersiveFaultCount(&im->faults), IMMERSIVE_FAULT_WINDOW);
         }
     }
 }
@@ -555,6 +730,13 @@ int immersiveRender(XrCtx* ctx, const float* texMatrix, int eyeSwap) {
     if (ctx->srgbWriteControl) {
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
+    // And the rest of the state it draws with, whatever the pass before left
+    // on: no blend, scissor, depth or culling, every channel written
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
     glUseProgram(im->meshProgram);
     glActiveTexture(GL_TEXTURE0);
@@ -664,4 +846,23 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveMode(JNIEnv* env, 
         return;
     }
     immersiveRequest(ctx, (int)projection, (int)layout);
+}
+
+// Java's hold on a new file's picture until its shape is known, any thread
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetPictureHold(JNIEnv* env, jobject thiz,
+                                                                  jlong handle, jboolean on) {
+    (void)env;
+    (void)thiz;
+    immersiveSetHold((XrCtx*)(intptr_t)handle, on ? 1 : 0);
+}
+
+// The palette's 兼容: our own pass for a picture round the viewer, any thread
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveOwnPass(JNIEnv* env, jobject thiz,
+                                                                       jlong handle,
+                                                                       jboolean on) {
+    (void)env;
+    (void)thiz;
+    immersiveSetOwnPass((XrCtx*)(intptr_t)handle, on ? 1 : 0);
 }

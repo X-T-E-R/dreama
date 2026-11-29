@@ -53,7 +53,9 @@ class ImmersivePaletteTest {
         val s = c.immersiveStrings
         assertEquals(s.strengthReason, c.strengthDisabledMessage)
         assertFalse(c.isRowAdjustable(tab3d, 0, 0))
-        assertFalse(c.isRowAdjustable(tab3d, 0, 3))
+        // The last row is how the picture goes up (标准 / 兼容), not the screen's 层次
+        assertTrue(c.isRowAdjustable(tab3d, 0, 3))
+        assertEquals(2, c.chipCount(tab3d, 0, 3))
         assertEquals(s.screenReason, c.screenSizeDisabledMessage)
         assertEquals(s.screenReason, c.screenDistDisabledMessage)
         assertEquals(s.screenReason, c.curvatureDisabledMessage)

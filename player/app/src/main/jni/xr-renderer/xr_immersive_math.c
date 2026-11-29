@@ -144,3 +144,113 @@ void immersiveChainEyeTexels(int layout, int eye, int eyeSwap, int frameW, int f
     *w = rw;
     *h = rh;
 }
+
+float immersiveWrapAngle(float a) {
+    if (!isfinite(a)) {
+        return 0.0f;
+    }
+    float twoPi = 2.0f * IMM_PI;
+    a = fmodf(a, twoPi);
+    if (a > IMM_PI) {
+        a -= twoPi;
+    }
+    else if (a <= -IMM_PI) {
+        a += twoPi;
+    }
+    return a;
+}
+
+float immersiveRecentredYaw(float headYaw, float spaceYaw) {
+    return immersiveWrapAngle(headYaw - spaceYaw);
+}
+
+float immersivePanelWidthM(void) {
+    return 2.0f * IMMERSIVE_PANEL_DIST_M
+            * tanf(0.5f * IMMERSIVE_PANEL_FOV_DEG * (IMM_PI / 180.0f));
+}
+
+void immersivePanelPlace(float yaw, const float anchor[3], float pos[3], float quat[4]) {
+    // -Z turned by yaw about +Y
+    pos[0] = anchor[0] - sinf(yaw) * IMMERSIVE_PANEL_DIST_M;
+    pos[1] = anchor[1];
+    pos[2] = anchor[2] - cosf(yaw) * IMMERSIVE_PANEL_DIST_M;
+    // A panel's face is its +Z, so the same turn faces it back at the anchor
+    immersiveYawQuat(yaw, quat);
+}
+
+int pictureHoldStep(PictureHold* h, int held, int newFrame, int64_t nowNs) {
+    if (!held) {
+        h->sawFrame = 0;
+        h->firstFrameNs = 0;
+        return 0;
+    }
+    if (newFrame && !h->sawFrame) {
+        h->sawFrame = 1;
+        h->firstFrameNs = nowNs;
+    }
+    return !(h->sawFrame && nowNs - h->firstFrameNs >= PICTURE_HOLD_MAX_NS);
+}
+
+#define IMM_FAULT_MASK ((1u << IMMERSIVE_FAULT_WINDOW) - 1u)
+
+static void faultPush(ImmersiveFaultJudge* j, int fault) {
+    j->window = ((j->window << 1) | (fault ? 1u : 0u)) & IMM_FAULT_MASK;
+}
+
+void immersiveFaultReset(ImmersiveFaultJudge* j) {
+    j->window = 0;
+    j->probe = 0;
+}
+
+int immersiveFaultProbeWanted(const ImmersiveFaultJudge* j) {
+    return j->probe;
+}
+
+int immersiveFaultNote(ImmersiveFaultJudge* j, int sphereIn, int endClass) {
+    if (sphereIn) {
+        if (endClass == IMMERSIVE_END_LAYER_FAULT) {
+            // Judged by the next frame, which goes without it
+            j->probe = 1;
+            return 0;
+        }
+        faultPush(j, 0);
+    }
+    else if (j->probe) {
+        j->probe = 0;
+        faultPush(j, endClass == IMMERSIVE_END_OK);
+    }
+    return immersiveFaultCount(j) >= IMMERSIVE_FAULT_LIMIT;
+}
+
+int immersiveFaultCount(const ImmersiveFaultJudge* j) {
+    uint32_t v = j->window & IMM_FAULT_MASK;
+    int n = 0;
+    while (v != 0) {
+        v &= v - 1u;
+        n++;
+    }
+    return n;
+}
+
+void immersiveChainSize(int srcW, int srcH, int maxW, int maxH, int* w, int* h) {
+    if (srcW <= 0 || srcH <= 0) {
+        *w = 0;
+        *h = 0;
+        return;
+    }
+    int capW = maxW > 0 && maxW < IMMERSIVE_CHAIN_MAX ? maxW : IMMERSIVE_CHAIN_MAX;
+    int capH = maxH > 0 && maxH < IMMERSIVE_CHAIN_MAX ? maxH : IMMERSIVE_CHAIN_MAX;
+    if (srcW <= capW && srcH <= capH) {
+        *w = srcW;
+        *h = srcH;
+        return;
+    }
+    double scale = (double)capW / (double)srcW;
+    if ((double)capH / (double)srcH < scale) {
+        scale = (double)capH / (double)srcH;
+    }
+    int ow = (int)((double)srcW * scale) & ~1;
+    int oh = (int)((double)srcH * scale) & ~1;
+    *w = ow < 2 ? 2 : ow;
+    *h = oh < 2 ? 2 : oh;
+}

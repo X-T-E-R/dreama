@@ -9,10 +9,15 @@
     <string name="imm_palette_layout_mono">单眼</string>
     <string name="imm_palette_layout_sbs">左右</string>
     <string name="imm_palette_layout_ou">上下</string>
+    <!-- The 3D tab's last row while the picture is round the viewer: the headset's own way of
+         showing it, or the player's own, for a headset that shows nothing or a broken picture -->
+    <string name="imm_palette_row_display">显示方式</string>
+    <string name="imm_palette_display_standard">标准</string>
+    <string name="imm_palette_display_compat">兼容</string>
+    <string name="imm_palette_display_hint">画面异常？换一种显示方式试试</string>
 
     <!-- Palette: why a row cannot be used while the picture is round the viewer -->
     <string name="imm_palette_strength_reason">全景片按原片播放，不做 3D 转换</string>
-    <string name="imm_palette_layer_reason">全景片按原片播放，不做 3D 转换</string>
     <string name="imm_palette_screen_reason">全景片铺满四周，没有屏幕可调</string>
     <string name="imm_palette_environment_reason">全景片铺满四周，环境先收起</string>
     <string name="imm_palette_danmaku_hidden">全景片不显示弹幕 · 这里的设置对所有片子生效</string>

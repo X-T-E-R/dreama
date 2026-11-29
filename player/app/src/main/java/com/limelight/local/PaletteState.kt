@@ -325,6 +325,10 @@ data class GlobalPaletteSettings(
     val screenGiant: Boolean = false,
     val giantPrevFovDeg: Float = 50f,
     val giantPrevDistM: Float = 3.0f,
+    // The 3D tab's 显示方式 with the picture round the viewer: 兼容 (true) draws the sphere in the
+    // player's own pass instead of handing it to the headset's compositor, for a headset that
+    // takes the sphere and shows nothing. Kept for the device, for every round film.
+    val immersiveOwnPass: Boolean = false,
     val environment: PaletteEnvironment = PaletteEnvironment.PASSTHROUGH,
     val danmakuOn: Boolean = true,
     val danmakuArea: DanmakuArea = DanmakuArea.HALF,
@@ -1346,8 +1350,8 @@ class PaletteController(
     fun isRowAdjustable(tab: Int, page: Int, row: Int): Boolean = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
             0 -> strengthDisabledMessage == null
-            1, 2 -> true
-            3 -> !immersiveActive
+            // 3: 层次 on the screen, 显示方式 round the viewer
+            1, 2, 3 -> true
             else -> false
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
@@ -1411,7 +1415,8 @@ class PaletteController(
             1 -> effectiveSourceFormat != defaultSourceFormat
             2 -> if (immersiveActive) effectiveImmersiveLayout != defaultImmersiveLayout
                 else !global.floatAuto || global.floatPct != DanmakuSettings.DEFAULT_FLOAT_PCT
-            3 -> !immersiveActive && global.depthLayer != DepthLayerLevel.OFF
+            3 -> if (immersiveActive) global.immersiveOwnPass
+                else global.depthLayer != DepthLayerLevel.OFF
             else -> false
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
@@ -1881,7 +1886,11 @@ class PaletteController(
                 } else {
                     PaletteActionResult()
                 }
-                3 -> setDepthLayer(DepthLayerLevel.fromOrdinal(chipIdx))
+                3 -> if (immersiveActive) {
+                    setImmersiveOwnPass(chipIdx == 1)
+                } else {
+                    setDepthLayer(DepthLayerLevel.fromOrdinal(chipIdx))
+                }
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SCREEN -> if (row == 3) {
@@ -1956,7 +1965,12 @@ class PaletteController(
                 } else {
                     stepFloatSlider(steps)
                 }
-                3 -> {
+                3 -> if (immersiveActive) {
+                    // 标准 on the left, 兼容 on the right
+                    val want = steps > 0
+                    if (want == global.immersiveOwnPass) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                    else setImmersiveOwnPass(want)
+                } else {
                     val cur = global.depthLayer.ordinal
                     val next = (cur + steps).coerceIn(0, DepthLayerLevel.entries.lastIndex)
                     if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
@@ -2215,7 +2229,7 @@ class PaletteController(
                         saveGlobalSettings = true,
                     )
                 }
-                3 -> setDepthLayer(DepthLayerLevel.OFF)
+                3 -> if (immersiveActive) setImmersiveOwnPass(false) else setDepthLayer(DepthLayerLevel.OFF)
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SCREEN -> when (row) {
@@ -2391,6 +2405,19 @@ class PaletteController(
             floatOrLayerChanged = true,
             hapticKind = if (isDetent) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
             toastMessage = formatFloatToast(),
+            saveGlobalSettings = true,
+        )
+    }
+
+    // 显示方式 round the viewer: kept for the device; the session takes it with the stereo
+    private fun setImmersiveOwnPass(value: Boolean): PaletteActionResult {
+        if (value == global.immersiveOwnPass) return PaletteActionResult()
+        global = global.copy(immersiveOwnPass = value)
+        return PaletteActionResult(
+            changed = true,
+            stereoChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
             saveGlobalSettings = true,
         )
     }
@@ -3048,6 +3075,8 @@ class PaletteController(
                 mixInt(defaultSourceFormat.ordinal)
                 mixInt(effectiveImmersiveLayout.ordinal)
                 mixInt(defaultImmersiveLayout.ordinal)
+                mixBool(immersiveActive)
+                mixBool(global.immersiveOwnPass)
                 mixInt(global.defaultStrength.ordinal)
                 mixBool(global.floatAuto)
                 mixInt(global.floatPct)
@@ -3202,8 +3231,9 @@ class PaletteController(
 
     internal fun chipCount(tab: Int, page: Int, row: Int): Int = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
-            0, 3 -> 4
+            0 -> 4
             1 -> StereoSourceFormat.entries.size // 自动 / 左右 / 上下 / 180° / 360°
+            3 -> if (immersiveActive) 2 else 4 // 标准 / 兼容, or the four 层次
             2 -> if (immersiveActive) ImmersiveLayout.entries.size else 0 // 单眼 / 左右 / 上下
             else -> 0
         }

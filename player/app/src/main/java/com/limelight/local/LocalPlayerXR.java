@@ -139,6 +139,12 @@ public class LocalPlayerXR extends Activity
     private static final long PROBE_WAIT_MS = 8000;
     // The session's screen keeps its shape; a picture further off than this starts it again
     private static final float SHAPE_SLACK = 0.03f;
+    // A flat picture this many times the session's pixels starts it again, or the screen would
+    // show it at the size the session started with
+    private static final float SIZE_GROWTH_SLACK = 1.5f;
+    // How long a local file's tracks get to say what the container knows of its shape (a round
+    // film tagged only in its sv3d box) before the session starts without them
+    private static final long SHAPE_WAIT_MS = 1500;
 
     private Map<String, String> headers = Collections.emptyMap();
 
@@ -246,6 +252,9 @@ public class LocalPlayerXR extends Activity
 
     // What a cast's stream says its picture is, for the session's size
     private final CountDownLatch probed = new CountDownLatch(1);
+    // The current file's tracks are in, so how its picture goes up is known: until then the
+    // session holds it back, so a round film never shows flat for a moment first
+    private volatile boolean pictureShapeKnown;
     private volatile int probeW, probeH;
     private volatile float probeFps;
 
@@ -742,6 +751,15 @@ public class LocalPlayerXR extends Activity
         } else {
             size = videoSize(uri);
             fps = frameRate(uri);
+            if (!pictureShapeKnown) {
+                // A film only its container says is round starts round, without the depth
+                // model or the screen's double-wide picture
+                try {
+                    probed.await(SHAPE_WAIT_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
 
         if (!guessed) {
@@ -798,6 +816,8 @@ public class LocalPlayerXR extends Activity
             LimeLog.info("depth3d: starts round the viewer, " + activeSourceFormatUi
                     + " " + startMode.getLayout());
         }
+        // Still no tracks: the picture waits for them (applyPaletteStereoOnWorker lets it go)
+        r.setPictureHold(!pictureShapeKnown);
         r.setInputListener(this);
         r.setSessionListener(this);
         if (!r.start(this, size[0], size[1], prefs)) {
@@ -995,8 +1015,24 @@ public class LocalPlayerXR extends Activity
         // Retrying a quality the source refuses is pointless when another one is on offer
         errorSwitchQuality = ui.getSwitchQuality() && qualitySwitcher != null && qualitySwitcher.hasOtherChoice();
         notice(errorReason, null);
+        releasePictureHold();
         probed.countDown();
         tickBar();
+    }
+
+    /**
+     * The current file's tracks are in (or it failed): the picture may show. Queued on the
+     * palette's worker behind the reseed the tracks asked for, so the session has heard how the
+     * picture goes up before it is let go.
+     */
+    private void releasePictureHold() {
+        pictureShapeKnown = true;
+        postToPaletteWorker(() -> {
+            XrRenderer r = renderer;
+            if (r != null && pictureShapeKnown) {
+                r.setPictureHold(false);
+            }
+        });
     }
 
     private boolean isRefreshInFlight() {
@@ -1548,11 +1584,15 @@ public class LocalPlayerXR extends Activity
             latestTracks = tracks;
             updatePaletteTracksFromExo(tracks);
             if (checkUndecodableTracks(tracks)) {
+                releasePictureHold();
                 return;
             }
             Format shapeFormat = videoFormat(tracks);
             if (shapeFormat != null) {
                 noteContainerShape(shapeFormat);
+            }
+            if (!tracks.isEmpty()) {
+                releasePictureHold();
             }
             if (tracks.isEmpty() || probed.getCount() == 0) {
                 return;
@@ -1581,8 +1621,12 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             checkShape = false;
-            float off = (size.width / (float) size.height) / (sessionW / (float) sessionH);
-            if (Math.abs(off - 1f) > SHAPE_SLACK && !getIntent().getBooleanExtra(EXTRA_RELAUNCHED, false)) {
+            // Round the viewer the session sizes its picture to the film itself
+            StereoSourceFormat known = PaletteTrackManager.resolveInitialSourceFormat(
+                    savedVideoSourceOverride, sourceShape.current().getFormat());
+            boolean round = activeSourceFormatUi.isImmersive() || known.isImmersive();
+            if (relaunchForSize(size.width, size.height, sessionW, sessionH, round,
+                    getIntent().getBooleanExtra(EXTRA_RELAUNCHED, false))) {
                 relaunch();
             }
         }
@@ -1769,7 +1813,10 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.imm_palette_layout_sbs),
                 getString(R.string.imm_palette_layout_ou),
                 getString(R.string.imm_palette_strength_reason),
-                getString(R.string.imm_palette_layer_reason),
+                getString(R.string.imm_palette_row_display),
+                getString(R.string.imm_palette_display_standard),
+                getString(R.string.imm_palette_display_compat),
+                getString(R.string.imm_palette_display_hint),
                 getString(R.string.imm_palette_screen_reason),
                 getString(R.string.imm_palette_environment_reason),
                 getString(R.string.imm_palette_danmaku_hidden),
@@ -1787,10 +1834,28 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    /**
+     * Whether a new picture starts the session again: another shape than the session's screen,
+     * or a flat one much bigger than the session's (shown at the session's size it would be
+     * soft). Round the viewer the session sizes its picture to the film itself. Once a launch.
+     */
+    static boolean relaunchForSize(int newW, int newH, int sessW, int sessH,
+                                   boolean round, boolean relaunched) {
+        if (relaunched || newW <= 0 || newH <= 0 || sessW <= 0 || sessH <= 0) {
+            return false;
+        }
+        float off = (newW / (float) newH) / (sessW / (float) sessH);
+        if (Math.abs(off - 1f) > SHAPE_SLACK) {
+            return true;
+        }
+        return !round && (long) newW * newH > SIZE_GROWTH_SLACK * ((long) sessW * sessH);
+    }
+
     // The session's screen has the shape it started with: a cast or plugin stream of another
     // shape gets a session of its own, at the same place in the video
+    // (or a flat one much bigger than it)
     private void relaunch() {
-        LimeLog.info("depth3d: the picture is another shape, starting the session again");
+        LimeLog.info("depth3d: the picture is another shape or much bigger, starting the session again");
         Intent nextIntent = new Intent(this, LocalPlayerXR.class)
                 .putExtras(getIntent())
                 .putExtra(EXTRA_RELAUNCHED, true)
@@ -1888,6 +1953,12 @@ public class LocalPlayerXR extends Activity
                     noteSourceShape(shapeVideo, in -> in.withName(shapeNameClue(displayName)));
                 }
             });
+        }
+        // The next file's picture waits for its tracks too, so a round one never shows flat
+        pictureShapeKnown = false;
+        XrRenderer holdXr = renderer;
+        if (holdXr != null) {
+            holdXr.setPictureHold(true);
         }
         if (incomingIsPlugin) {
             loadPlugin(incomingPlugin);
@@ -3629,7 +3700,18 @@ public class LocalPlayerXR extends Activity
         r.setStereoStrength(params.getOn(), params.getSeparation(),
                 params.getConvergence(), params.getDepthLocal());
         ImmersiveMode mode = palette.immersiveMode();
+        // 显示方式: the headset's sphere or ours, before the mode it is for
+        r.setImmersiveOwnPass(palette.getGlobal().getImmersiveOwnPass());
         r.setImmersiveMode(mode.getProjection(), mode.getLayout().getNativeCode());
+        if (pictureShapeKnown) {
+            // After the mode, so the picture never shows the old way first
+            r.setPictureHold(false);
+        }
+        // No danmaku round the viewer: none fetched, parsed or laid out either
+        DanmakuSessionManager dm = danmakuManager;
+        if (dm != null) {
+            dm.setImmersiveSuspended(mode.isImmersive());
+        }
     }
 
     private void redrawPaletteOnWorker(XrRenderer r) {
