@@ -200,26 +200,104 @@ static void faultPush(ImmersiveFaultJudge* j, int fault) {
 void immersiveFaultReset(ImmersiveFaultJudge* j) {
     j->window = 0;
     j->probe = 0;
+    j->streak = 0;
+    for (int i = 0; i < IMMERSIVE_PROBE_BUDGET; i++) {
+        j->spentAt[i] = 0;
+    }
+    j->spentCount = 0;
+    j->spentNext = 0;
 }
 
 int immersiveFaultProbeWanted(const ImmersiveFaultJudge* j) {
     return j->probe;
 }
 
-int immersiveFaultNote(ImmersiveFaultJudge* j, int sphereIn, int endClass) {
-    if (sphereIn) {
-        if (endClass == IMMERSIVE_END_LAYER_FAULT) {
-            // Judged by the next frame, which goes without it
-            j->probe = 1;
+static int probeBudgetLeft(const ImmersiveFaultJudge* j, int64_t nowNs) {
+    if (j->spentCount < IMMERSIVE_PROBE_BUDGET) {
+        return 1;
+    }
+    return nowNs - j->spentAt[j->spentNext] >= IMMERSIVE_PROBE_PERIOD_NS;
+}
+
+static void probeBudgetSpend(ImmersiveFaultJudge* j, int64_t nowNs) {
+    j->spentAt[j->spentNext] = nowNs;
+    j->spentNext = (j->spentNext + 1) % IMMERSIVE_PROBE_BUDGET;
+    if (j->spentCount < IMMERSIVE_PROBE_BUDGET) {
+        j->spentCount++;
+    }
+}
+
+int immersiveFaultNote(ImmersiveFaultJudge* j, int frame, int endClass, int64_t nowNs) {
+    // A probe asked for lasts the one frame, taken or not
+    j->probe = 0;
+    if (frame != IMMERSIVE_FRAME_FULL && frame != IMMERSIVE_FRAME_SPHERE_ALONE) {
+        // Says nothing of the sphere, and breaks any run of faults
+        j->streak = 0;
+        return IMMERSIVE_JUDGED_NOTHING;
+    }
+    int fault = endClass == IMMERSIVE_END_LAYER_FAULT;
+    int afterFault = j->streak > 0;
+    j->streak = fault ? j->streak + 1 : 0;
+    if (frame == IMMERSIVE_FRAME_SPHERE_ALONE) {
+        faultPush(j, fault);
+        if (immersiveFaultCount(j) >= IMMERSIVE_FAULT_LIMIT) {
+            return IMMERSIVE_JUDGED_GIVE_UP;
+        }
+        return fault ? IMMERSIVE_JUDGED_BLAMED : IMMERSIVE_JUDGED_CLEARED;
+    }
+    if (!fault) {
+        faultPush(j, 0);
+        return immersiveFaultCount(j) >= IMMERSIVE_FAULT_LIMIT ? IMMERSIVE_JUDGED_GIVE_UP
+                                                                : IMMERSIVE_JUDGED_NOTHING;
+    }
+    if (afterFault) {
+        j->probe = 1;
+        return IMMERSIVE_JUDGED_PROBE;
+    }
+    if (probeBudgetLeft(j, nowNs)) {
+        probeBudgetSpend(j, nowNs);
+        j->probe = 1;
+        return IMMERSIVE_JUDGED_PROBE;
+    }
+    return IMMERSIVE_JUDGED_LET_GO;
+}
+
+int immersiveRecentreClockStart(ImmersiveRecentreClock* c, int64_t changeTime,
+                                int64_t predictedDisplayTime) {
+    c->pending = 1;
+    c->at = changeTime;
+    c->lastCounted = predictedDisplayTime;
+    if (changeTime <= 0 || changeTime < predictedDisplayTime) {
+        // The frame in hand, then the one after it
+        c->mode = IMMERSIVE_RECENTRE_BY_FRAME;
+        c->framesLeft = 2;
+    }
+    else {
+        c->mode = IMMERSIVE_RECENTRE_BY_TIME;
+        c->framesLeft = 0;
+    }
+    return c->mode;
+}
+
+int immersiveRecentreClockStep(ImmersiveRecentreClock* c, int64_t predictedDisplayTime) {
+    if (!c->pending) {
+        return 0;
+    }
+    if (c->mode == IMMERSIVE_RECENTRE_BY_FRAME) {
+        // A frame counts once, however often it is asked about
+        if (predictedDisplayTime > c->lastCounted) {
+            c->lastCounted = predictedDisplayTime;
+            c->framesLeft--;
+        }
+        if (c->framesLeft > 0) {
             return 0;
         }
-        faultPush(j, 0);
     }
-    else if (j->probe) {
-        j->probe = 0;
-        faultPush(j, endClass == IMMERSIVE_END_OK);
+    else if (predictedDisplayTime < c->at) {
+        return 0;
     }
-    return immersiveFaultCount(j) >= IMMERSIVE_FAULT_LIMIT;
+    c->pending = 0;
+    return 1;
 }
 
 int immersiveFaultCount(const ImmersiveFaultJudge* j) {

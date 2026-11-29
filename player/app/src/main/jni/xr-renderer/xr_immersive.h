@@ -60,10 +60,17 @@ typedef struct {
     // The system's recentre: the heading the picture's middle goes to in the
     // new space and where the head is in it, worked out at the event and put
     // in from the frame the change lands
-    int recentrePending;
+    ImmersiveRecentreClock recentreClock;
     float recentreYaw;
     float recentreAnchor[3];
-    XrTime recentreAt;
+    // For the log, to check on the headset which frame the space really
+    // changed under: the head's heading in the old space at the event, how
+    // many frames while it was landing have been said, and the frames after
+    // it landed still to be said
+    float recentreHeadYaw;
+    int recentreHeadValid;
+    int recentreFramesSaid;
+    int recentreSayAfter;
     // Where the head was as the picture was centred, which the panel the
     // subtitles and the bar go against hangs off
     float anchor[3];
@@ -86,8 +93,15 @@ typedef struct {
     ImmersiveFaultJudge faults;
     int faultsSaid;
     int layerRuledOut;
-    // The layers went into the frame just ended
+    // The layers went into the frame just ended, and whether they went up
+    // alone, the probe of a frame turned down with them in
     int layersSubmitted;
+    int sphereAlone;
+    // What xrEndFrame turned the probed frame down with, for the log
+    int probeCause;
+    // Faults let go untested since last said, and when that was (0: never)
+    int letGoCount;
+    int64_t letGoSaidNs;
 
     // Our own pass
     XrSwapchain meshChain;
@@ -164,13 +178,19 @@ int immersiveEquirectLayers(struct XrCtx* ctx, int eyeSwap, XrCompositionLayerEq
 int immersiveProjectionLayer(struct XrCtx* ctx, XrCompositionLayerProjection* out,
                              XrCompositionLayerProjectionView views[2]);
 
+// The frame being put together is the probe of one turned down with the
+// sphere in: only the sphere's own layers are to go up in it
+int immersiveSphereAloneWanted(const struct XrCtx* ctx);
+
 // What xrEndFrame said about a frame, so a layer the compositor will not take
 // gives way to our own pass
 void immersiveFrameEnded(struct XrCtx* ctx, XrResult result);
 
 // The system's recentre of the local space. With the new space's pose in the
 // old (spaceInOld) the picture's new heading is worked out now and put in from
-// changeTime, so it moves once, with the space; without it the picture goes
+// changeTime, or the frame after the one in hand when changeTime is 0 or
+// already past (immersiveRecentreClockStart), so it moves once, with the
+// space; without it the picture goes
 // straight ahead in the new space and the heading is read afresh once the
 // change has surely landed (notBefore).
 void immersiveRecentre(struct XrCtx* ctx, XrTime changeTime, XrTime notBefore, int poseValid,

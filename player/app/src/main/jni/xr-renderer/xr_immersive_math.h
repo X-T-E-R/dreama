@@ -121,35 +121,102 @@ int pictureHoldStep(PictureHold* h, int held, int newFrame, int64_t nowNs);
 
 // Whether the compositor's sphere is to blame for the frames xrEndFrame turns
 // down. A frame turned down with the sphere in is not counted at once: the
-// next frame goes without it, and only if that one is taken is the fault the
-// sphere's; one its absence did not cure is someone else's. The sphere is
+// next frame (the probe) goes up with the sphere alone, the panels, subtitles
+// and the rest left out of it, so for that one frame it is they that go and
+// not the picture. The fault is the sphere's only if the sphere alone is
+// turned down too; one it gets through was some other layer's. The sphere is
 // given up once IMMERSIVE_FAULT_LIMIT of the last IMMERSIVE_FAULT_WINDOW
 // judged frames were its fault, so a rare fault does not cost it and a steady
-// one does within half a second, however the faults fall between good frames.
+// one does within a few frames, however the faults fall between good frames.
 #define IMMERSIVE_FAULT_WINDOW 30
 #define IMMERSIVE_FAULT_LIMIT 3
+
+// Each probe has the panels blink for a frame, so faults now and then, too few
+// to reach the limit, would have them blink for good. A probe after a good
+// frame spends one of IMMERSIVE_PROBE_BUDGET a IMMERSIVE_PROBE_PERIOD_NS; with
+// those spent such a fault is let go untested and only said. One straight
+// after another frame turned down is probed whatever the budget: that frame
+// was lost anyway, so the probe costs nothing to see, and a sphere turned
+// down every frame is still found out within a few frames.
+#define IMMERSIVE_PROBE_BUDGET 3
+#define IMMERSIVE_PROBE_PERIOD_NS 60000000000LL
 
 // What xrEndFrame said, as the judge reads it
 #define IMMERSIVE_END_OK 0
 #define IMMERSIVE_END_LAYER_FAULT 1
 #define IMMERSIVE_END_OTHER 2
 
+// What went up in the frame
+#define IMMERSIVE_FRAME_NO_SPHERE 0
+#define IMMERSIVE_FRAME_FULL 1
+#define IMMERSIVE_FRAME_SPHERE_ALONE 2
+
+// What the judge made of it
+#define IMMERSIVE_JUDGED_NOTHING 0
+// Turned down for a layer: the next frame goes up with the sphere alone
+#define IMMERSIVE_JUDGED_PROBE 1
+// Turned down for a layer, the budget spent: let go untested
+#define IMMERSIVE_JUDGED_LET_GO 2
+// The sphere alone was turned down too: its fault
+#define IMMERSIVE_JUDGED_BLAMED 3
+// The sphere alone got through: some other layer's fault
+#define IMMERSIVE_JUDGED_CLEARED 4
+// Its faults have reached the limit: the sphere is to be given up
+#define IMMERSIVE_JUDGED_GIVE_UP 5
+
 typedef struct {
     // A bit a judged frame, newest lowest: 1 for the sphere's fault
     uint32_t window;
-    // The next frame goes without the sphere
+    // The next frame goes up with the sphere alone
     int probe;
+    // Frames with the sphere in turned down for a layer, in a row
+    int streak;
+    // When the budget's probes went, a ring: spentNext is the oldest once it
+    // is full
+    int64_t spentAt[IMMERSIVE_PROBE_BUDGET];
+    int spentCount;
+    int spentNext;
 } ImmersiveFaultJudge;
 
 void immersiveFaultReset(ImmersiveFaultJudge* j);
 
+// The next frame is to go up with the sphere alone
 int immersiveFaultProbeWanted(const ImmersiveFaultJudge* j);
 
-// A frame ended, with the sphere's layers in it or not. Returns 1 once the
-// sphere is to be given up.
-int immersiveFaultNote(ImmersiveFaultJudge* j, int sphereIn, int endClass);
+// A frame ended: what went up in it (IMMERSIVE_FRAME_*), what xrEndFrame said
+// (IMMERSIVE_END_*), on a monotonic clock. Returns IMMERSIVE_JUDGED_*.
+int immersiveFaultNote(ImmersiveFaultJudge* j, int frame, int endClass, int64_t nowNs);
 
 // How many of the window's judged frames were the sphere's fault
 int immersiveFaultCount(const ImmersiveFaultJudge* j);
+
+// When the system's recentre lands. A changeTime ahead of the frame last
+// shown is when the new space takes over, and the new heading goes in with
+// the first frame displayed at or after it. One that is 0 (the runtime did
+// not say) or already behind tells nothing of when the space really changes,
+// which may be under the very frame in hand; the heading then goes in with
+// the frame after that one, once the space has surely changed, so the picture
+// does not turn first in the old space and then again with the new one.
+#define IMMERSIVE_RECENTRE_BY_TIME 0
+#define IMMERSIVE_RECENTRE_BY_FRAME 1
+
+typedef struct {
+    int pending;
+    int mode;
+    // By time: from the first frame displayed at or after this
+    int64_t at;
+    // By frame: frames still to come, and the last one counted
+    int framesLeft;
+    int64_t lastCounted;
+} ImmersiveRecentreClock;
+
+// The event's changeTime, against the predicted display time of the frame
+// last shown (0 before the first). Returns the mode it is timed by.
+int immersiveRecentreClockStart(ImmersiveRecentreClock* c, int64_t changeTime,
+                                int64_t predictedDisplayTime);
+
+// A frame about to be drawn for predictedDisplayTime: 1 if the recentre lands
+// with it, after which it is no longer pending
+int immersiveRecentreClockStep(ImmersiveRecentreClock* c, int64_t predictedDisplayTime);
 
 #endif

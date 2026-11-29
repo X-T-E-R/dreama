@@ -3081,12 +3081,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Only the sphere's own layers, so what xrEndFrame says can be put down
     // to them
     ctx->imm.layersSubmitted = 0;
+    ctx->imm.sphereAlone = 0;
+    uint32_t sphereFrom = 0;
+    uint32_t sphereTo = 0;
     if (!splashUp && ctx->everRendered && ctx->shouldRender) {
         if (pictureHidden) {
             // Nothing of the picture until its shape is known
         }
         else if (imm) {
+            sphereFrom = layers.count;
             addImmersiveLayers(ctx, &view, &layers);
+            sphereTo = layers.count;
         }
         else {
             addVideoLayers(ctx, &view, &layers);
@@ -3115,6 +3120,22 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     addToastLayer(ctx, &layers, frameNs, viewerDistForClamp);
     // Last, so it is in front of everything
     addSplashLayers(ctx, &layers, frameNs);
+
+    // The frame after one the compositor turned down with the sphere in goes
+    // up with the sphere alone, to tell whether it was the sphere's doing: for
+    // that one frame the panels go, not the picture. Everything else was drawn
+    // as ever and only left out of the list, so none of it falls behind.
+    if (sphereTo > sphereFrom && ctx->imm.layersSubmitted > 0
+            && immersiveSphereAloneWanted(ctx)) {
+        uint32_t dst = 0;
+        for (uint32_t i = sphereFrom; i < sphereTo; i++) {
+            layers.order[dst] = layers.order[i];
+            layers.slotKind[dst] = layers.slotKind[i];
+            dst++;
+        }
+        layers.count = dst;
+        ctx->imm.sphereAlone = 1;
+    }
 
     // Enforce hard <= 16 composition layer limit (OVERLAY_HARD_MAX_LAYERS) using
     // the shared host-tested production drop ladder: toast -> models -> cogHover ->

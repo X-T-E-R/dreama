@@ -162,6 +162,38 @@ static void latchYaw(XrCtx* ctx) {
     LOGI("immersive picture centred at heading %.1f deg", im->yaw * (180.0f / (float)M_PI));
 }
 
+// A frame while the system's recentre lands, and the one after, said so the
+// headset's log shows on which frame the space really changed: the head's
+// heading in the local space jumps by the recentre's turn on that frame,
+// however still the head is
+#define IMMERSIVE_RECENTRE_FRAMES_SAID 6
+
+static void sayRecentreFrame(XrCtx* ctx, const char* state) {
+    XrImmersive* im = &ctx->imm;
+    if (im->recentreFramesSaid >= IMMERSIVE_RECENTRE_FRAMES_SAID) {
+        return;
+    }
+    im->recentreFramesSaid++;
+    XrQuaternionf q;
+    float pos[3];
+    float rad = 180.0f / (float)M_PI;
+    if (!locateHead(ctx, &q, pos)) {
+        LOGI("immersive recentre frame: predictedDisplayTime=%lld, head not located, %s",
+             (long long)ctx->predictedDisplayTime, state);
+        return;
+    }
+    float head = immersiveHeadingFromOrientation(q.x, q.y, q.z, q.w);
+    if (im->recentreHeadValid) {
+        LOGI("immersive recentre frame: predictedDisplayTime=%lld, head heading %.1f deg "
+             "(%.1f at the event), %s",
+             (long long)ctx->predictedDisplayTime, head * rad, im->recentreHeadYaw * rad, state);
+    }
+    else {
+        LOGI("immersive recentre frame: predictedDisplayTime=%lld, head heading %.1f deg, %s",
+             (long long)ctx->predictedDisplayTime, head * rad, state);
+    }
+}
+
 // Our own pass's image, a display's worth per eye, given back once the pass
 // is no longer the way up. The program and the framebuffer are kept, being
 // small, and the image is made again if the pass is wanted again.
@@ -256,7 +288,7 @@ void immersiveFrameStep(XrCtx* ctx, int newFrame, int64_t nowNs) {
             im->active = 1;
             im->yawValid = 0;
             im->relatchPending = 0;
-            im->recentrePending = 0;
+            im->recentreClock.pending = 0;
             im->recentreOnShow = 0;
             im->meshHasFrame = 0;
             immersiveFaultReset(&im->faults);
@@ -271,6 +303,7 @@ void immersiveFrameStep(XrCtx* ctx, int newFrame, int64_t nowNs) {
             im->active = 0;
             im->broken = 0;
             im->layersSubmitted = 0;
+            im->sphereAlone = 0;
             releaseOwnPass(ctx);
             LOGEV("immersive off, back to the screen");
         }
@@ -309,17 +342,28 @@ void immersiveFrameStep(XrCtx* ctx, int newFrame, int64_t nowNs) {
     // The system's recentre, from the frame the new space takes over: the
     // heading worked out for it at the event, so the picture moves once, with
     // the space, rather than with it and again when the heading is read afresh
-    if (im->recentrePending && ctx->predictedDisplayTime >= im->recentreAt) {
-        im->recentrePending = 0;
-        im->yaw = im->recentreYaw;
-        im->anchor[0] = im->recentreAnchor[0];
-        im->anchor[1] = im->recentreAnchor[1];
-        im->anchor[2] = im->recentreAnchor[2];
-        im->yawValid = 1;
-        LOGI("immersive picture centred at heading %.1f deg in the recentred space",
-             im->yaw * (180.0f / (float)M_PI));
+    if (!im->recentreClock.pending && im->recentreSayAfter > 0) {
+        im->recentreSayAfter--;
+        sayRecentreFrame(ctx, "after");
     }
-    if (im->relatchPending && ctx->predictedDisplayTime >= im->relatchAt) {
+    if (im->recentreClock.pending) {
+        int lands = immersiveRecentreClockStep(&im->recentreClock, ctx->predictedDisplayTime);
+        sayRecentreFrame(ctx, lands ? "lands" : "waiting");
+        if (lands) {
+            im->recentreSayAfter = 1;
+            im->yaw = im->recentreYaw;
+            im->anchor[0] = im->recentreAnchor[0];
+            im->anchor[1] = im->recentreAnchor[1];
+            im->anchor[2] = im->recentreAnchor[2];
+            im->yawValid = 1;
+            LOGI("immersive picture centred at heading %.1f deg in the recentred space "
+                 "(predictedDisplayTime=%lld)",
+                 im->yaw * (180.0f / (float)M_PI), (long long)ctx->predictedDisplayTime);
+        }
+    }
+    // Not before the recentre itself has gone in, however slow the frames
+    if (im->relatchPending && !im->recentreClock.pending
+            && ctx->predictedDisplayTime >= im->relatchAt) {
         im->relatchPending = 0;
         im->yawValid = 0;
     }
@@ -327,7 +371,7 @@ void immersiveFrameStep(XrCtx* ctx, int newFrame, int64_t nowNs) {
     // it ahead anyway.
     if (im->recentreOnShow && !im->hidden && (newFrame || shownNow)) {
         im->recentreOnShow = 0;
-        if (!im->recentrePending && !im->relatchPending) {
+        if (!im->recentreClock.pending && !im->relatchPending) {
             im->yawValid = 0;
         }
     }
@@ -339,8 +383,25 @@ void immersiveFrameStep(XrCtx* ctx, int newFrame, int64_t nowNs) {
 void immersiveRecentre(XrCtx* ctx, XrTime changeTime, XrTime notBefore, int poseValid,
                        XrPosef spaceInOld) {
     XrImmersive* im = &ctx->imm;
-    im->recentreAt = changeTime;
-    im->recentrePending = 1;
+    int mode = immersiveRecentreClockStart(&im->recentreClock, (int64_t)changeTime,
+                                           (int64_t)ctx->predictedDisplayTime);
+    if (immersiveActive(ctx)) {
+        LOGI("immersive recentre: changeTime=%lld predictedDisplayTime=%lld (%+.1f ms), "
+             "poseValid=%d, the new heading goes in %s",
+             (long long)changeTime, (long long)ctx->predictedDisplayTime,
+             changeTime > 0 ? (double)(changeTime - ctx->predictedDisplayTime) / 1e6 : 0.0,
+             poseValid,
+             mode == IMMERSIVE_RECENTRE_BY_FRAME
+                 ? "with the frame after the next (changeTime 0 or already past)"
+                 : "from changeTime");
+    }
+    im->recentreFramesSaid = 0;
+    im->recentreSayAfter = 0;
+    im->recentreHeadValid = ctx->headWorldOriValid;
+    if (ctx->headWorldOriValid) {
+        XrQuaternionf h = ctx->headWorldOri;
+        im->recentreHeadYaw = immersiveHeadingFromOrientation(h.x, h.y, h.z, h.w);
+    }
     if (poseValid && ctx->headWorldOriValid) {
         // Where the head faced and was in the old space, the last frame
         // before the event, seen from the new one
@@ -380,11 +441,8 @@ int immersiveEquirectLayers(XrCtx* ctx, int eyeSwap, XrCompositionLayerEquirect2
             || !ctx->swapchainHasFrame || ctx->chainEyeW <= 0 || ctx->chainEyeH <= 0) {
         return 0;
     }
-    // A frame just turned down with it in: this one goes without, to see
-    // whether it was the sphere's doing
-    if (immersiveFaultProbeWanted(&im->faults)) {
-        return 0;
-    }
+    // A frame just turned down with it in still has it: the probe leaves the
+    // rest out instead (immersiveSphereAloneWanted), so the picture never goes
     float central;
     float upper;
     float lower;
@@ -433,12 +491,24 @@ int immersiveEquirectLayers(XrCtx* ctx, int eyeSwap, XrCompositionLayerEquirect2
     return count;
 }
 
+int immersiveSphereAloneWanted(const XrCtx* ctx) {
+    const XrImmersive* im = &ctx->imm;
+    return immersiveActive(ctx) && im->path == IMMERSIVE_PATH_LAYER && !im->layerRuledOut
+        && immersiveFaultProbeWanted(&im->faults);
+}
+
+// Said for the first few of a session, after which only the faults let go
+// are, once a minute
+#define IMMERSIVE_FAULTS_SAID 8
+
 void immersiveFrameEnded(XrCtx* ctx, XrResult result) {
     XrImmersive* im = &ctx->imm;
     if (!immersiveActive(ctx) || im->path != IMMERSIVE_PATH_LAYER || im->layerRuledOut) {
         return;
     }
-    int sphereIn = im->layersSubmitted > 0;
+    int frame = im->layersSubmitted <= 0 ? IMMERSIVE_FRAME_NO_SPHERE
+              : im->sphereAlone ? IMMERSIVE_FRAME_SPHERE_ALONE
+              : IMMERSIVE_FRAME_FULL;
     int endClass = IMMERSIVE_END_OK;
     if (XR_FAILED(result)) {
         // Only what a layer can be turned down with; a lost session is not the
@@ -450,19 +520,57 @@ void immersiveFrameEnded(XrCtx* ctx, XrResult result) {
                 || result == XR_ERROR_FEATURE_UNSUPPORTED;
         endClass = layerFault ? IMMERSIVE_END_LAYER_FAULT : IMMERSIVE_END_OTHER;
     }
-    if (sphereIn && endClass == IMMERSIVE_END_LAYER_FAULT && im->faultsSaid < 5) {
-        im->faultsSaid++;
-        LOGW("immersive: xrEndFrame turned a frame with the sphere in down (%d); the next goes "
-             "without it to see whose fault it was", (int)result);
-    }
-    if (immersiveFaultNote(&im->faults, sphereIn, endClass)) {
-        im->layerRuledOut = 1;
-        if (!im->saidRuledOut) {
-            im->saidRuledOut = 1;
-            LOGW("immersive: the equirect2 layer was to blame for %d of the last %d frames "
-                 "judged, taking the own sphere pass for the rest of the session",
-                 immersiveFaultCount(&im->faults), IMMERSIVE_FAULT_WINDOW);
-        }
+    int64_t now = nowNs();
+    int judged = immersiveFaultNote(&im->faults, frame, endClass, now);
+    int say = im->faultsSaid < IMMERSIVE_FAULTS_SAID;
+    switch (judged) {
+        case IMMERSIVE_JUDGED_PROBE:
+            im->probeCause = (int)result;
+            if (say) {
+                im->faultsSaid++;
+                LOGW("immersive: xrEndFrame turned a frame with the sphere in down (%d); the "
+                     "next goes up with the sphere alone to see whose fault it was", (int)result);
+            }
+            break;
+        case IMMERSIVE_JUDGED_BLAMED:
+            if (say) {
+                im->faultsSaid++;
+                LOGW("immersive: the sphere alone was turned down too (%d): its fault, %d of the "
+                     "last %d frames judged", (int)result, immersiveFaultCount(&im->faults),
+                     IMMERSIVE_FAULT_WINDOW);
+            }
+            break;
+        case IMMERSIVE_JUDGED_CLEARED:
+            if (say) {
+                im->faultsSaid++;
+                LOGI("immersive: the sphere alone went up (%d) after a frame turned down with %d: "
+                     "another layer's fault, not counted against it", (int)result,
+                     im->probeCause);
+            }
+            break;
+        case IMMERSIVE_JUDGED_LET_GO:
+            // The panels are not made to blink more than a few times a minute
+            // for faults that come and go
+            im->letGoCount++;
+            if (im->letGoSaidNs == 0 || now - im->letGoSaidNs >= IMMERSIVE_PROBE_PERIOD_NS) {
+                LOGW("immersive: %d frame(s) with the sphere in turned down (last %d) let go "
+                     "untested since last said, the %d probes a minute being spent",
+                     im->letGoCount, (int)result, IMMERSIVE_PROBE_BUDGET);
+                im->letGoCount = 0;
+                im->letGoSaidNs = now != 0 ? now : 1;
+            }
+            break;
+        case IMMERSIVE_JUDGED_GIVE_UP:
+            im->layerRuledOut = 1;
+            if (!im->saidRuledOut) {
+                im->saidRuledOut = 1;
+                LOGW("immersive: the equirect2 layer was to blame for %d of the last %d frames "
+                     "judged, taking the own sphere pass for the rest of the session",
+                     immersiveFaultCount(&im->faults), IMMERSIVE_FAULT_WINDOW);
+            }
+            break;
+        default:
+            break;
     }
 }
 

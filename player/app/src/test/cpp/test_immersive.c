@@ -472,17 +472,28 @@ static void testPictureHold(void) {
     CHECK(pictureHoldStep(&h, 0, 0, first + 3030 * HOLD_MS) == 0);
 }
 
-// One frame through the judge: a sphere frame, and if it was turned down for
-// a layer fault, the probe frame after it, without the sphere
-static int sphereFrame(ImmersiveFaultJudge* j, int endClass, int probeClass) {
+// A display frame at 72 Hz, on the judge's clock
+#define FRAME_NS 13888889LL
+#define SEC_NS 1000000000LL
+
+static int64_t clockNs = 5 * SEC_NS;
+
+// One frame with the sphere and the panels in it, and if the judge asks for a
+// probe, the frame after it with the sphere alone. Returns what the judge
+// made of the last of them.
+static int sphereFrame(ImmersiveFaultJudge* j, int endClass, int aloneClass) {
     CHECK(!immersiveFaultProbeWanted(j));
-    int out = immersiveFaultNote(j, 1, endClass);
-    if (endClass == IMMERSIVE_END_LAYER_FAULT) {
-        CHECK(out == 0);
+    clockNs += FRAME_NS;
+    int out = immersiveFaultNote(j, IMMERSIVE_FRAME_FULL, endClass, clockNs);
+    if (out == IMMERSIVE_JUDGED_PROBE) {
+        CHECK(endClass == IMMERSIVE_END_LAYER_FAULT);
         CHECK(immersiveFaultProbeWanted(j));
-        out = immersiveFaultNote(j, 0, probeClass);
-        CHECK(!immersiveFaultProbeWanted(j));
+        clockNs += FRAME_NS;
+        out = immersiveFaultNote(j, IMMERSIVE_FRAME_SPHERE_ALONE, aloneClass, clockNs);
+        CHECK(out == IMMERSIVE_JUDGED_BLAMED || out == IMMERSIVE_JUDGED_CLEARED
+              || out == IMMERSIVE_JUDGED_GIVE_UP);
     }
+    CHECK(!immersiveFaultProbeWanted(j));
     return out;
 }
 
@@ -491,61 +502,268 @@ static void testFaultJudge(void) {
     immersiveFaultReset(&j);
     // Good frames never cost the sphere
     for (int i = 0; i < 200; i++) {
-        CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+        CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == IMMERSIVE_JUDGED_NOTHING);
     }
     CHECK(immersiveFaultCount(&j) == 0);
-    // A frame turned down with it in, cured by its absence: the sphere's
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    // A frame turned down with it in asks for the sphere alone next, which
+    // turned down too makes it the sphere's
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_FULL, IMMERSIVE_END_LAYER_FAULT, clockNs)
+          == IMMERSIVE_JUDGED_PROBE);
+    CHECK(immersiveFaultProbeWanted(&j));
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_SPHERE_ALONE, IMMERSIVE_END_LAYER_FAULT,
+                             clockNs + FRAME_NS) == IMMERSIVE_JUDGED_BLAMED);
+    CHECK(!immersiveFaultProbeWanted(&j));
     CHECK(immersiveFaultCount(&j) == 1);
-    // Not cured by its absence, or not a fault a layer can cause: not its
+
+    // Another layer's now and then: the sphere alone gets through, so it is
+    // not put down to the sphere however often it comes
     immersiveFaultReset(&j);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT) == 0);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OTHER) == 0);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_OTHER, 0) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK)
+          == IMMERSIVE_JUDGED_CLEARED);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OTHER)
+          == IMMERSIVE_JUDGED_CLEARED);
+    // Not a fault a layer can cause: no probe
+    CHECK(sphereFrame(&j, IMMERSIVE_END_OTHER, 0) == IMMERSIVE_JUDGED_NOTHING);
     CHECK(immersiveFaultCount(&j) == 0);
-    // Frames without the sphere and no probe asked for are not judged
-    CHECK(immersiveFaultNote(&j, 0, IMMERSIVE_END_LAYER_FAULT) == 0);
-    CHECK(immersiveFaultNote(&j, 0, IMMERSIVE_END_OK) == 0);
+    // Frames without the sphere are not judged, and ask for nothing
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_NO_SPHERE, IMMERSIVE_END_LAYER_FAULT, clockNs)
+          == IMMERSIVE_JUDGED_NOTHING);
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_NO_SPHERE, IMMERSIVE_END_OK, clockNs)
+          == IMMERSIVE_JUDGED_NOTHING);
+    CHECK(!immersiveFaultProbeWanted(&j));
+    CHECK(immersiveFaultCount(&j) == 0);
+    // A probe asked for that could not be made (the sphere was not in the
+    // next frame) lapses, judging nothing
+    immersiveFaultReset(&j);
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_FULL, IMMERSIVE_END_LAYER_FAULT, clockNs)
+          == IMMERSIVE_JUDGED_PROBE);
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_NO_SPHERE, IMMERSIVE_END_OK, clockNs)
+          == IMMERSIVE_JUDGED_NOTHING);
+    CHECK(!immersiveFaultProbeWanted(&j));
     CHECK(immersiveFaultCount(&j) == 0);
 
     // Three of its faults with good frames between, not in a row: given up
     // on the third
     immersiveFaultReset(&j);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT)
+          == IMMERSIVE_JUDGED_BLAMED);
     for (int i = 0; i < 4; i++) {
-        CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+        CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == IMMERSIVE_JUDGED_NOTHING);
     }
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 1);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT)
+          == IMMERSIVE_JUDGED_BLAMED);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == IMMERSIVE_JUDGED_NOTHING);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT)
+          == IMMERSIVE_JUDGED_GIVE_UP);
     CHECK(immersiveFaultCount(&j) == IMMERSIVE_FAULT_LIMIT);
 
-    // Every other frame its fault: given up just the same
+    // Turned down every frame, the sphere alone too: given up within a few
+    // frames, two to each of its faults
     immersiveFaultReset(&j);
-    int gaveUp = 0;
-    for (int i = 0; i < 10 && !gaveUp; i++) {
-        gaveUp = sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK);
-        if (!gaveUp) {
-            gaveUp = sphereFrame(&j, IMMERSIVE_END_OK, 0);
-        }
+    int frames = 0;
+    int judged = IMMERSIVE_JUDGED_NOTHING;
+    while (judged != IMMERSIVE_JUDGED_GIVE_UP && frames < 50) {
+        clockNs += FRAME_NS;
+        frames++;
+        int kind = immersiveFaultProbeWanted(&j) ? IMMERSIVE_FRAME_SPHERE_ALONE
+                                                 : IMMERSIVE_FRAME_FULL;
+        judged = immersiveFaultNote(&j, kind, IMMERSIVE_END_LAYER_FAULT, clockNs);
     }
-    CHECK(gaveUp);
+    CHECK(judged == IMMERSIVE_JUDGED_GIVE_UP);
+    CHECK(frames == 2 * IMMERSIVE_FAULT_LIMIT);
 
     // A rare one, further apart than the window, never adds up
     immersiveFaultReset(&j);
     for (int round = 0; round < 20; round++) {
-        CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+        // A minute apart, so the probes' budget is never what stops it
+        clockNs += IMMERSIVE_PROBE_PERIOD_NS;
+        CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT)
+              == IMMERSIVE_JUDGED_BLAMED);
         for (int i = 0; i < IMMERSIVE_FAULT_WINDOW; i++) {
-            CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == 0);
+            CHECK(sphereFrame(&j, IMMERSIVE_END_OK, 0) == IMMERSIVE_JUDGED_NOTHING);
         }
     }
     CHECK(immersiveFaultCount(&j) == 0);
     // Two in the window is still under the limit
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
-    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_OK) == 0);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT)
+          == IMMERSIVE_JUDGED_BLAMED);
+    CHECK(sphereFrame(&j, IMMERSIVE_END_LAYER_FAULT, IMMERSIVE_END_LAYER_FAULT)
+          == IMMERSIVE_JUDGED_BLAMED);
     CHECK(immersiveFaultCount(&j) == 2);
     immersiveFaultReset(&j);
     CHECK(immersiveFaultCount(&j) == 0 && !immersiveFaultProbeWanted(&j));
+}
+
+// How many probes a stretch of frames asked for, a fault every periodFrames
+// frames, the sphere alone given aloneClass
+static int probesOver(ImmersiveFaultJudge* j, int64_t spanNs, int periodFrames, int aloneClass,
+                      int* letGo, int* gaveUp) {
+    int probes = 0;
+    int64_t end = clockNs + spanNs;
+    int n = 0;
+    while (clockNs < end) {
+        n++;
+        int endClass = n % periodFrames == 0 ? IMMERSIVE_END_LAYER_FAULT : IMMERSIVE_END_OK;
+        clockNs += FRAME_NS;
+        int out = immersiveFaultNote(j, IMMERSIVE_FRAME_FULL, endClass, clockNs);
+        if (out == IMMERSIVE_JUDGED_LET_GO) {
+            (*letGo)++;
+        }
+        if (out == IMMERSIVE_JUDGED_PROBE) {
+            probes++;
+            clockNs += FRAME_NS;
+            out = immersiveFaultNote(j, IMMERSIVE_FRAME_SPHERE_ALONE, aloneClass, clockNs);
+        }
+        if (out == IMMERSIVE_JUDGED_GIVE_UP) {
+            (*gaveUp)++;
+        }
+    }
+    return probes;
+}
+
+static void testProbeBudget(void) {
+    ImmersiveFaultJudge j;
+    int letGo = 0;
+    int gaveUp = 0;
+
+    // Another layer's fault twice a second, under the limit for good: the
+    // probes, each a frame without the panels, stop at the budget for the
+    // minute and the rest are let go, said but untested
+    immersiveFaultReset(&j);
+    CHECK(probesOver(&j, IMMERSIVE_PROBE_PERIOD_NS - SEC_NS, 36, IMMERSIVE_END_OK, &letGo,
+                     &gaveUp) == IMMERSIVE_PROBE_BUDGET);
+    CHECK(letGo > 100);
+    CHECK(gaveUp == 0);
+    // A minute on from the first, the budget comes back, one probe at a time
+    // as each of the minute's probes ages out
+    letGo = 0;
+    CHECK(probesOver(&j, IMMERSIVE_PROBE_PERIOD_NS, 36, IMMERSIVE_END_OK, &letGo, &gaveUp)
+          == IMMERSIVE_PROBE_BUDGET);
+    // Five minutes of it: never more than the budget a minute
+    letGo = 0;
+    int probes = probesOver(&j, 5 * IMMERSIVE_PROBE_PERIOD_NS, 36, IMMERSIVE_END_OK, &letGo,
+                            &gaveUp);
+    CHECK(probes <= 5 * IMMERSIVE_PROBE_BUDGET + 1);
+    CHECK(probes >= 5 * IMMERSIVE_PROBE_BUDGET - 1);
+    CHECK(gaveUp == 0);
+    CHECK(immersiveFaultCount(&j) == 0);
+
+    // The sphere's own fault once a second, too thin to reach the limit: it
+    // is never given up and the probes stop at the budget all the same
+    immersiveFaultReset(&j);
+    letGo = 0;
+    CHECK(probesOver(&j, IMMERSIVE_PROBE_PERIOD_NS - SEC_NS, 72, IMMERSIVE_END_LAYER_FAULT,
+                     &letGo, &gaveUp) == IMMERSIVE_PROBE_BUDGET);
+    CHECK(gaveUp == 0);
+    CHECK(letGo > 50);
+
+    // With the budget spent, a sphere turned down every frame is still found
+    // out: the fault straight after another is probed, the frame being lost
+    // anyway. From a good frame, so the first fault is not one straight after
+    // another.
+    clockNs += FRAME_NS;
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_FULL, IMMERSIVE_END_OK, clockNs)
+          == IMMERSIVE_JUDGED_NOTHING);
+    int frames = 0;
+    int judged = IMMERSIVE_JUDGED_NOTHING;
+    int sawLetGo = 0;
+    while (judged != IMMERSIVE_JUDGED_GIVE_UP && frames < 50) {
+        clockNs += FRAME_NS;
+        frames++;
+        int kind = immersiveFaultProbeWanted(&j) ? IMMERSIVE_FRAME_SPHERE_ALONE
+                                                 : IMMERSIVE_FRAME_FULL;
+        judged = immersiveFaultNote(&j, kind, IMMERSIVE_END_LAYER_FAULT, clockNs);
+        if (judged == IMMERSIVE_JUDGED_LET_GO) {
+            sawLetGo++;
+        }
+    }
+    CHECK(judged == IMMERSIVE_JUDGED_GIVE_UP);
+    CHECK(sawLetGo == 1);
+    CHECK(frames == 2 * IMMERSIVE_FAULT_LIMIT + 1);
+
+    // Another layer turning every frame down with the budget spent: a probe
+    // every third frame at most, and the sphere never blamed
+    immersiveFaultReset(&j);
+    letGo = 0;
+    CHECK(probesOver(&j, 10 * SEC_NS, 36, IMMERSIVE_END_OK, &letGo, &gaveUp)
+          == IMMERSIVE_PROBE_BUDGET);
+    clockNs += FRAME_NS;
+    CHECK(immersiveFaultNote(&j, IMMERSIVE_FRAME_FULL, IMMERSIVE_END_OK, clockNs)
+          == IMMERSIVE_JUDGED_NOTHING);
+    int steadyProbes = 0;
+    for (int i = 0; i < 300; i++) {
+        clockNs += FRAME_NS;
+        int kind = immersiveFaultProbeWanted(&j) ? IMMERSIVE_FRAME_SPHERE_ALONE
+                                                 : IMMERSIVE_FRAME_FULL;
+        int endClass = kind == IMMERSIVE_FRAME_SPHERE_ALONE ? IMMERSIVE_END_OK
+                                                            : IMMERSIVE_END_LAYER_FAULT;
+        int out = immersiveFaultNote(&j, kind, endClass, clockNs);
+        CHECK(out != IMMERSIVE_JUDGED_GIVE_UP && out != IMMERSIVE_JUDGED_BLAMED);
+        if (kind == IMMERSIVE_FRAME_SPHERE_ALONE) {
+            steadyProbes++;
+        }
+    }
+    CHECK(steadyProbes == 100);
+    CHECK(immersiveFaultCount(&j) == 0);
+
+    // A reset (a new path, or immersive turned on again) starts the budget
+    // afresh
+    immersiveFaultReset(&j);
+    letGo = 0;
+    CHECK(probesOver(&j, 10 * SEC_NS, 36, IMMERSIVE_END_OK, &letGo, &gaveUp)
+          == IMMERSIVE_PROBE_BUDGET);
+}
+
+static void testRecentreClock(void) {
+    ImmersiveRecentreClock c = { 0 };
+    const int64_t shown = 1000 * SEC_NS;
+    // Nothing pending, nothing lands
+    CHECK(immersiveRecentreClockStep(&c, shown) == 0);
+
+    // A changeTime ahead: from the first frame displayed at or after it
+    CHECK(immersiveRecentreClockStart(&c, shown + 20000000, shown) == IMMERSIVE_RECENTRE_BY_TIME);
+    CHECK(c.pending);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + 2 * FRAME_NS) == 1);
+    CHECK(!c.pending);
+    CHECK(immersiveRecentreClockStep(&c, shown + 3 * FRAME_NS) == 0);
+    // One right on the frame last shown is not behind it: the next frame
+    CHECK(immersiveRecentreClockStart(&c, shown, shown) == IMMERSIVE_RECENTRE_BY_TIME);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 1);
+
+    // 0, the runtime not saying: not the frame in hand but the one after it
+    CHECK(immersiveRecentreClockStart(&c, 0, shown) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 0);
+    CHECK(c.pending);
+    CHECK(immersiveRecentreClockStep(&c, shown + 2 * FRAME_NS) == 1);
+    CHECK(!c.pending);
+    // Already past the frame last shown: the same
+    CHECK(immersiveRecentreClockStart(&c, shown - 5000000, shown) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + 2 * FRAME_NS) == 1);
+    // Negative is no time either
+    CHECK(immersiveRecentreClockStart(&c, -1, shown) == IMMERSIVE_RECENTRE_BY_FRAME);
+    // A frame asked about twice counts once, and one not new not at all
+    CHECK(immersiveRecentreClockStart(&c, 0, shown) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + 2 * FRAME_NS) == 1);
+    // A frame skipped still counts as one: the second frame drawn after the
+    // event, whenever it is shown
+    CHECK(immersiveRecentreClockStart(&c, 0, shown) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown + 3 * FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + 4 * FRAME_NS) == 1);
+    // Before the first frame was ever shown
+    CHECK(immersiveRecentreClockStart(&c, 0, 0) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 1);
+    // A second event before the first landed starts it over
+    CHECK(immersiveRecentreClockStart(&c, 0, shown) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown + FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStart(&c, 0, shown + FRAME_NS) == IMMERSIVE_RECENTRE_BY_FRAME);
+    CHECK(immersiveRecentreClockStep(&c, shown + 2 * FRAME_NS) == 0);
+    CHECK(immersiveRecentreClockStep(&c, shown + 3 * FRAME_NS) == 1);
 }
 
 int main(void) {
@@ -562,5 +780,7 @@ int main(void) {
     testPanel();
     testPictureHold();
     testFaultJudge();
+    testProbeBudget();
+    testRecentreClock();
     return checksDone("immersive");
 }
