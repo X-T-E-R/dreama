@@ -1151,6 +1151,8 @@ class PluginPackageManager(
                     return null
                 } catch (e: java.io.FileNotFoundException) {
                     lastStale = e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
                     if (src != null && src.isClosed) {
                         lastStale = t
@@ -1700,8 +1702,9 @@ class PluginPackageManager(
     companion object {
         /**
          * Upper bound on [verifyInstalledPluginLoad] re-verifications after the runtime it was
-         * handed was shut down (or its package dir removed) by a concurrent reload. Each retry
-         * only happens after another writer changed the plugin, so this is a livelock guard.
+         * handed was shut down (or its package dir removed) by a concurrent reload. A closed
+         * runtime only follows another writer changing the plugin, so this is a livelock guard; a
+         * missing package dir with no writer behind it also retries, cheaply, up to this bound.
          */
         private const val VERIFY_STALE_SNAPSHOT_MAX_ATTEMPTS = 8
 
