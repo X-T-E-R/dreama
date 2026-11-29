@@ -97,6 +97,7 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 - **本机**：MediaStore 里的所有视频，按所在文件夹分类，另有「全部视频」。第一次打开会请求存储权限，拒绝后首页那一行有「允许访问」。
 - **Google Drive（WebDAV）**：见下一节。没有配置过时，会在局域网里自动找 `_webdav._tcp`，找到后首页空状态和媒体库里会显示出来，点一下填密码即可；媒体库的「管理播放源」可以改地址和密码。保存前会先连一次，密码错了当场提示。
+- **SMB 共享（Windows 共享 / Samba / NAS）**：见下文「SMB 共享」。
 
 - **Jellyfin / Emby（内置插件）**：设置里的「播放源与插件」或媒体库左栏的「添加播放源」。会在局域网里自动搜索服务器（UDP 7359 探测），也可以手动填地址；地址和账号密码用手机扫码填。加好后首页和媒体库出现它的海报行，电影和剧集有详情页（选季选集、继续看），播放进度回写到服务器。同一页还能管理插件：查看权限、停用、卸载、看日志、添加第三方插件仓库。已知缺口：VR 画面里还不显示外挂字幕；详情页不能选清晰度、字幕和音轨（清晰度可以在播放时从手持画板「字幕音轨」页换，插件列出的音频版本还不能选）；尚未在头显上验证。
 
@@ -132,6 +133,26 @@ adb shell am start -n dev.dreama.player.debug/com.limelight.local.wall.WallActiv
 ```
 
 Moonlight 原来的串流入口在「投屏」页的「电脑串流」里。
+
+### SMB 共享
+
+Windows 共享文件夹、Samba、群晖 / 威联通 / OpenMediaVault 这类 NAS 都能直接当播放源，和 WebDAV 地位相同：浏览、媒体库扫描和 TMDB 刮削、文件夹里的海报和 NFO、同名外挂字幕（srt / ass / ssa / vtt，带语言后缀也认）、同名弹幕 XML、续播、出错提示都一样。只用 SMB2 / SMB3（2.0.2 到 3.1.1），不支持 SMB1。
+
+- **添加**：设置里的「播放源与插件」或媒体库左栏的「添加播放源」。局域网里广播了 `_smb._tcp`（mDNS）的服务器会自动列出来，点一下即可；也可以点「SMB 共享」手动填服务器，`192.168.1.10`、`nas.local:4455`、`\\nas\电影\华语` 和 `smb://nas/电影` 几种写法都行。共享名可以留空，连上后列出服务器上能浏览的共享让你选；子文件夹选填；用户名、密码、域选填，不填就以访客连接。地址和账号密码可以用手机扫码填，和 Jellyfin 一样。
+- **保存前先连一次**，失败时分别告诉你是哪一种：连不上主机、用户名或密码不对、服务器不允许访客、没有这个共享、账号没有读取权限、服务器只支持 SMB1。
+- **多个共享**：可以加多个，媒体库的「管理播放源」里每个一行，点进去改或删除。
+- **扫描**：每个文件夹只列一次目录，大小和修改时间都从目录列表里取，不逐个查询文件；只读取 `.nfo`。播放时扫描暂停。服务器关机或断网时扫描直接停下，不会把已有的片子标成丢失。
+- **播放**：Media3 直接读共享（`local/smb/SmbDataSource.kt`），流水线读取（最多 4 个 512 KiB 的读请求同时在路上，刚打开或跳转后从 128 KiB 起步），长度已知、可以随意跳转；断网或空闲断线后自动重连，从断开的那个字节接着读。网线连千兆的 Mac 对 OpenMediaVault 实测：顺序读 29–43 MB/s，20 次随机跳转（每次重新打开并读 2 MB）共 2.4–3.6 秒，单次中位 120–170 ms；80 Mbps 的 4K remux 只需 10 MB/s。头显 Wi-Fi 上尚未实测。
+- **凭据**：和 WebDAV 一样，明文存在应用私有的 SharedPreferences（`depth3d_smb`）里。播放地址是 `smb://<播放源 id>@主机/共享/路径`，地址里只有播放源 id，不带账号密码。
+- 已知缺口：首页空状态里没有 SMB 的入口卡片（从「添加播放源」进）；不跟随 DFS 引用；弹幕只认和视频同名的 `.xml`。尚未在头显上验证。
+
+实现在 `player/app/src/main/java/com/limelight/local/smb/`，用的是 [smbj](https://github.com/hierynomus/smbj)（Apache-2.0）：只支持 SMB2/3，服务器要求加密时走 SMB3 加密，体积小，签名和加密直接用 App 已有的 Bouncy Castle。列共享用的 SRVSVC `NetrShareEnum` 是自己写的，没有引入依赖 Guava 的 smbj-rpc。没有选 jcifs-ng：它是 LGPL，默认还开着 SMB1，不支持 SMB3 加密，也要把 Bouncy Castle 注册成全局 JCE 提供者。单测全部跑在内存里的假共享上；连真服务器的集成测试只在设置了环境变量时运行，只列目录和读文件：
+
+```bash
+cd player
+DREAMA_SMB_HOST=<主机> DREAMA_SMB_SHARE=<共享> DREAMA_SMB_USER=<用户> DREAMA_SMB_PASS=<密码> \
+  ./gradlew :app:testNonRootDebugUnitTest --rerun --tests 'com.limelight.local.smb.SmbIntegrationTest'
+```
 
 ### 手机投屏（DLNA）
 
@@ -201,6 +222,10 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | quickjs-kt（插件运行时 QuickJS 绑定） | 1.0.18，[dokar3/quickjs-kt](https://github.com/dokar3/quickjs-kt)（内嵌 QuickJS / c-vector） | Apache-2.0（QuickJS 与 c-vector 为 MIT） | `player/app/build.gradle` |
 | jsoup（`ctx.parse.html` / `xml`） | 1.24.1，[jhy/jsoup](https://github.com/jhy/jsoup) | MIT | `player/app/build.gradle` |
 | kotlinx-serialization-json（JSON AST / Schema 校验） | 1.13.0，[Kotlin/kotlinx.serialization](https://github.com/Kotlin/kotlinx.serialization) | Apache-2.0 | `player/app/build.gradle` |
+| smbj（SMB2/3 客户端） | 0.15.0，[hierynomus/smbj](https://github.com/hierynomus/smbj)（另用到 App 已有的 bcprov-jdk18on 1.85.2） | Apache-2.0 | `player/app/build.gradle` |
+| asn-one（随 smbj，SPNEGO 的 ASN.1 编解码） | 0.6.0，[hierynomus/asn-one](https://github.com/hierynomus/asn-one) | Apache-2.0 | `player/app/build.gradle`（传递依赖） |
+| mbassador（随 smbj，连接和会话事件） | 1.3.2，[bennidi/mbassador](https://github.com/bennidi/mbassador) | MIT | `player/app/build.gradle`（传递依赖） |
+| slf4j-api（jmDNS 已在用，smbj 把它从 2.0.7 升到 2.0.18） | 2.0.18，[qos-ch/slf4j](https://github.com/qos-ch/slf4j) | MIT | `player/app/build.gradle`（传递依赖） |
 | quickjs-emscripten（开发工具 QuickJS WASM） | 0.32.0，[justjake/quickjs-emscripten](https://github.com/justjake/quickjs-emscripten) | MIT | `tools/plugin-kit/package.json` |
 | ajv（共用 JSON Schema 校验） | 8.20.0，[ajv-validator/ajv](https://github.com/ajv-validator/ajv) | MIT | `tools/plugin-kit/package.json` |
 | linkedom（开发工具 `ctx.parse.xml`） | 0.18.15，[WebReflection/linkedom](https://github.com/WebReflection/linkedom) | ISC | `tools/plugin-kit/package.json` |
@@ -209,7 +234,7 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | 测试依赖：`mockwebserver` 5.5.0、`kotlinx-coroutines-test` 1.11.0、`sqlite-jdbc` 3.54.1.0、`room-testing` 2.8.5、`robolectric` 4.18.1 | Maven Central | Apache-2.0 / MIT（Robolectric） | `player/app/build.gradle`（`testImplementation`） |
 | Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `depth3d Host.app/Contents/` |
 
-都和本项目的 GPLv3 兼容，许可原文在各自目录里。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
+都和本项目的 GPLv3 兼容，许可原文在各自目录里（Maven 依赖的随各自的 jar 和 POM 发布）。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
 
 ## 原型用法
 

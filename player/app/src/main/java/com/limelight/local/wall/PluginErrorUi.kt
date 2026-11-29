@@ -25,6 +25,8 @@ import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.media.SourceRateLimitedException
 import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.SourceUnsupportedException
+import com.limelight.local.smb.SmbSetupException
+import com.limelight.local.smb.SmbUnavailableException
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.StringLookup
 import kotlinx.coroutines.delay
@@ -107,6 +109,40 @@ object SourceErrorDispatcher {
             ),
         )
 
+        is SmbSetupException -> SourceErrorPresentation(
+            message = SmbFormLogic.failureMessage(
+                error.failure,
+                error.host.ifBlank { sourceName },
+                error.share.ifBlank { sourceName },
+                strings,
+            ),
+            hint = strings.get(R.string.smb_setup_hint),
+            danger = false,
+            primary = SourceErrorAction(
+                kind = SourceErrorActionKind.CHECK_SETTINGS,
+                label = strings.get(R.string.plugin_action_check_settings),
+            ),
+        )
+
+        is SmbUnavailableException -> SourceErrorPresentation(
+            message = SmbFormLogic.failureMessage(
+                error.failure,
+                error.host.ifBlank { sourceName },
+                error.share.ifBlank { sourceName },
+                strings,
+            ),
+            hint = strings.get(R.string.library_source_offline_hint),
+            danger = true,
+            primary = SourceErrorAction(
+                kind = SourceErrorActionKind.RETRY,
+                label = strings.get(R.string.action_retry),
+            ),
+            secondary = SourceErrorAction(
+                kind = SourceErrorActionKind.CHECK_SETTINGS,
+                label = strings.get(R.string.plugin_action_check_settings),
+            ),
+        )
+
         is SourceNeedsSetupException -> {
             val isPermReconfirm = needsPermissionReconfirm && sourceKind == SourceKind.PLUGIN
             val msg = safeUserMessage(
@@ -121,7 +157,7 @@ object SourceErrorDispatcher {
                     kind = SourceErrorActionKind.REQUEST_STORAGE,
                     label = strings.get(R.string.home_source_allow_access),
                 )
-                SourceKind.WEBDAV -> SourceErrorAction(
+                SourceKind.WEBDAV, SourceKind.SMB -> SourceErrorAction(
                     kind = SourceErrorActionKind.CHECK_SETTINGS,
                     label = strings.get(R.string.plugin_action_check_settings),
                 )
@@ -136,6 +172,7 @@ object SourceErrorDispatcher {
             val hint = when (sourceKind) {
                 SourceKind.LOCAL -> strings.get(R.string.library_storage_hint)
                 SourceKind.WEBDAV -> strings.get(R.string.webdav_setup_hint)
+                SourceKind.SMB -> strings.get(R.string.smb_setup_hint)
                 SourceKind.PLUGIN -> strings.get(
                     if (isPermReconfirm) R.string.plugin_reconfirm_hint else R.string.plugin_setup_hint,
                 )
@@ -224,13 +261,17 @@ object SourceErrorDispatcher {
             }
             SourceErrorPresentation(
                 message = safeUserMessage(error.message, fallback),
-                hint = if (sourceKind == SourceKind.WEBDAV) strings.get(R.string.library_source_offline_hint) else null,
+                hint = if (sourceKind == SourceKind.WEBDAV || sourceKind == SourceKind.SMB) {
+                    strings.get(R.string.library_source_offline_hint)
+                } else {
+                    null
+                },
                 danger = true,
                 primary = SourceErrorAction(
                     kind = SourceErrorActionKind.RETRY,
                     label = strings.get(R.string.action_retry),
                 ),
-                secondary = if (sourceKind == SourceKind.PLUGIN || sourceKind == SourceKind.WEBDAV) {
+                secondary = if (sourceKind == SourceKind.PLUGIN || sourceKind == SourceKind.WEBDAV || sourceKind == SourceKind.SMB) {
                     SourceErrorAction(
                         kind = SourceErrorActionKind.CHECK_SETTINGS,
                         label = strings.get(R.string.plugin_action_check_settings),
@@ -247,13 +288,17 @@ object SourceErrorDispatcher {
             } else {
                 strings.get(R.string.library_source_unreachable, sourceName)
             },
-            hint = if (sourceKind == SourceKind.WEBDAV) strings.get(R.string.library_source_offline_hint) else null,
+            hint = if (sourceKind == SourceKind.WEBDAV || sourceKind == SourceKind.SMB) {
+                strings.get(R.string.library_source_offline_hint)
+            } else {
+                null
+            },
             danger = true,
             primary = SourceErrorAction(
                 kind = SourceErrorActionKind.RETRY,
                 label = strings.get(R.string.action_retry),
             ),
-            secondary = if (sourceKind == SourceKind.PLUGIN || sourceKind == SourceKind.WEBDAV) {
+            secondary = if (sourceKind == SourceKind.PLUGIN || sourceKind == SourceKind.WEBDAV || sourceKind == SourceKind.SMB) {
                 SourceErrorAction(
                     kind = SourceErrorActionKind.CHECK_SETTINGS,
                     label = strings.get(R.string.plugin_action_check_settings),
@@ -323,9 +368,10 @@ fun SourceErrorActionButtons(
             SourceErrorActionKind.LOGIN -> nav.pluginLogin(source)
             SourceErrorActionKind.RETRY, SourceErrorActionKind.RETRY_AFTER_COOLDOWN -> onRetry()
             SourceErrorActionKind.REQUEST_STORAGE -> nav.storage()
-            SourceErrorActionKind.CHECK_SETTINGS -> {
-                if (source.source.kind == SourceKind.WEBDAV) nav.editWebDav()
-                else nav.pluginSettings(source)
+            SourceErrorActionKind.CHECK_SETTINGS -> when (source.source.kind) {
+                SourceKind.WEBDAV -> nav.editWebDav()
+                SourceKind.SMB -> nav.openSmbForm(sourceId = source.source.id)
+                else -> nav.pluginSettings(source)
             }
             SourceErrorActionKind.PLUGIN_SETUP -> nav.pluginSettings(source)
             SourceErrorActionKind.BACK_AND_REFRESH -> nav.backAndRefresh(source.source.id)

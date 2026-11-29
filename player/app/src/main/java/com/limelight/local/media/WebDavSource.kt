@@ -18,7 +18,7 @@ import kotlin.coroutines.resumeWithException
  * There is no art: grabbing a frame means pulling part of the file over the
  * network for every poster, so remote items are drawn as placeholders.
  */
-class WebDavSource(private val server: WebDav.Server) : MediaSource {
+class WebDavSource(private val server: WebDav.Server) : MediaSource, ReachabilityProbe {
 
     override val source = Source(ID, server.name ?: "Google Drive", SourceKind.WEBDAV,
         "WebDAV · " + server.base.substringAfter("://"))
@@ -57,7 +57,7 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
      * Cancels the underlying HTTP socket immediately when the calling coroutine is cancelled,
      * and throws [SourceUnavailableException] or [SourceNeedsAuthException] on failure.
      */
-    suspend fun probeReachable(timeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS): Unit = withContext(Dispatchers.IO) {
+    override suspend fun probeReachable(timeoutMs: Long): Unit = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { cont ->
             val handle = WebDav.enqueueProbe(
                 server,
@@ -112,7 +112,7 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
 
     companion object {
         const val ID = "webdav"
-        const val DEFAULT_PROBE_TIMEOUT_MS = 4_000L
+        const val DEFAULT_PROBE_TIMEOUT_MS = ReachabilityProbe.DEFAULT_PROBE_TIMEOUT_MS
         private const val HOME_ROW = 20
     }
 }

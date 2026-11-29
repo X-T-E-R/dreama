@@ -880,27 +880,34 @@ private fun DynamicConfigFieldRow(
                 )
             }
         }
-        ConfigFieldType.TOGGLE -> {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(Wall.Radius))
-                    .background(Wall.Surface)
-                    .padding(horizontal = 24.dp, vertical = 18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                Text(field.label, style = WallType.Label, modifier = Modifier.weight(1f))
-                WallSwitch(checked = value.equals("true", ignoreCase = true)) {
-                    onChange(it.toString())
-                }
-            }
-        }
+        ConfigFieldType.TOGGLE -> HeadsetToggleRow(
+            label = field.label,
+            checked = value.equals("true", ignoreCase = true),
+            onChange = { onChange(it.toString()) },
+        )
     }
 }
 
+/** Headset-keyboard on/off row shared by the plugin form and the SMB form. */
 @Composable
-private fun HeadsetTextFieldRow(
+internal fun HeadsetToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Wall.Radius))
+            .background(Wall.Surface)
+            .padding(horizontal = 24.dp, vertical = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Text(label, style = WallType.Label, modifier = Modifier.weight(1f))
+        WallSwitch(checked = checked, onToggle = onChange)
+    }
+}
+
+/** Headset-keyboard text row shared by the plugin form and the SMB form. */
+@Composable
+internal fun HeadsetTextFieldRow(
     label: String,
     value: String,
     placeholder: String,

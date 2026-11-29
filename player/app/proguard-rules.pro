@@ -34,6 +34,15 @@
 -dontwarn javax.jmdns.impl.DNSCache
 -dontwarn org.slf4j.**
 
+# smbj (SMB2/3 shares). mbassador delivers smbj's connection and session events to
+# @Handler methods it finds by reflection; Kerberos/GSS-API are optional and absent on Android
+-keepattributes RuntimeVisibleAnnotations
+-keep class net.engio.mbassy.** { *; }
+-keepclassmembers class com.hierynomus.** { @net.engio.mbassy.listener.Handler <methods>; }
+-dontwarn javax.el.**
+-dontwarn javax.security.auth.kerberos.**
+-dontwarn org.ietf.jgss.**
+
 # QuickJS-KT JNI callbacks
 -keep class com.dokar.quickjs.** { *; }
 
