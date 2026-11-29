@@ -11,7 +11,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
-    PRODUCT_NAME: "depth3d Host"
+    PRODUCT_NAME: "Dreama Host"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
     ENABLE_HARDENED_RUNTIME: NO
@@ -60,7 +60,7 @@ targets:
           - Resources/Info.plist
     settings:
       base:
-        PRODUCT_NAME: "depth3d Host"
+        PRODUCT_NAME: "Dreama Host"
         PRODUCT_BUNDLE_IDENTIFIER: dev.depth3d.host
         INFOPLIST_FILE: Sources/Depth3DHost/Resources/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

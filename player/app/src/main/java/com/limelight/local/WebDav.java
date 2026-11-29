@@ -649,7 +649,9 @@ public final class WebDav {
             ServiceInfo[] found = dns.list("_webdav._tcp.local.", timeoutMs);
             ServiceInfo best = null;
             for (ServiceInfo si : found) {
-                if (best == null || si.getName().startsWith("depth3d")) {
+                // scripts/serve-gdrive.sh names its share "Dreama <Mac>"; Macs
+                // still running an older copy announce "depth3d <Mac>"
+                if (best == null || isOwnShareName(si.getName())) {
                     best = si;
                 }
             }
@@ -667,6 +669,10 @@ public final class WebDav {
             }
             lock.release();
         }
+    }
+
+    static boolean isOwnShareName(String name) {
+        return name != null && (name.startsWith("Dreama") || name.startsWith("depth3d"));
     }
 
     private static InetAddress localAddress() throws IOException {

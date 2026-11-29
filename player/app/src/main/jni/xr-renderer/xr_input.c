@@ -289,7 +289,7 @@ static int suggestHandBindings(XrCtx* ctx, const char* profile, const char* aim,
 int initXrInput(XrCtx* ctx) {
     XrActionSetCreateInfo setInfo = { XR_TYPE_ACTION_SET_CREATE_INFO };
     strncpy(setInfo.actionSetName, "depth3d", XR_MAX_ACTION_SET_NAME_SIZE - 1);
-    strncpy(setInfo.localizedActionSetName, "depth3d", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
+    strncpy(setInfo.localizedActionSetName, "Dreama", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
     if (!checkXr(xrCreateActionSet(ctx->instance, &setInfo, &ctx->actionSet), "create action set")) {
         return 0;
     }

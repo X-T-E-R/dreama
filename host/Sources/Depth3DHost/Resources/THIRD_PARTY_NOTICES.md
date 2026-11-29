@@ -1,6 +1,6 @@
 # 开源许可与第三方组件声明
 
-depth3d Host 以 **GNU General Public License v3.0 (GPL-3.0-only)** 开源发布。
+Dreama Host 以 **GNU General Public License v3.0 (GPL-3.0-only)** 开源发布。
 
 ## 内置第三方组件
 

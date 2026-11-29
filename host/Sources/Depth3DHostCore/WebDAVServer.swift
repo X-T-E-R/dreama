@@ -117,7 +117,7 @@ public final class WebDAVHandler: @unchecked Sendable {
             return .immediate(HTTPResponse(
                 statusCode: 200,
                 headers: [("Content-Type", "text/plain; charset=utf-8")],
-                body: Data("depth3d Media WebDAV\n".utf8)
+                body: Data("Dreama Media WebDAV\n".utf8)
             ))
         }
 
@@ -160,7 +160,7 @@ public final class WebDAVHandler: @unchecked Sendable {
         HTTPResponse(
             statusCode: 401,
             headers: [
-                ("WWW-Authenticate", "Basic realm=\"depth3d\""),
+                ("WWW-Authenticate", "Basic realm=\"Dreama\""),
                 ("Content-Type", "text/plain; charset=utf-8")
             ],
             body: Data("Unauthorized".utf8)

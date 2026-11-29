@@ -250,14 +250,14 @@ The log can include your PC's name and its address on your network.
 
 Send posts the report to the collector the build was made with, which works from a headset with no
 email app, and nothing is kept on the headset. Only when that fails is the report saved beside the
-log in `Download/MoonlightXR`, with both logs whole, and the screen says why and shows the path:
+log in `Download/Dreama`, with both logs whole, and the screen says why and shows the path:
 "Could not send", "The collector is busy" when it is at its limits, or "This build has no
 collector" for a build made without one (see [Report collector](#report-collector)). Only the
 newest five saved reports are kept.
 
-The log itself is `Download/MoonlightXR/moonlight.log`, which the headset's file manager can open
+The log itself is `Download/Dreama/dreama.log`, which the headset's file manager can open
 and which can be copied off over USB without adb. "Save a log file" sets how much goes in it, and
-a change takes effect when the app restarts. At 5 MB it rolls over into `moonlight.previous.log`,
+a change takes effect when the app restarts. At 5 MB it rolls over into `dreama.previous.log`,
 so the two together never take more than 10 MB. If Download cannot be written to, after a
 reinstall for instance, the log goes to the app's own folder and the setting shows where. Look a
 log over before attaching it to a public GitHub issue.
@@ -336,7 +336,7 @@ Release builds leave all of that out.
 
 #### Frame pacing & stereo debug knobs (`debug.dreama.*`)
 
-- `xr: frame stages: ...` — logged once every 5 s in debug builds to the file log (`Download/depth3d/moonlight.log`) and logcat. Reports per-refresh wall-clock `mean/max` ms (`wait`, `w2b`, `latch`, `warp`, `dm`, `rest`, `end`), render-context GPU timer queries (`gpu(warp=rf/run depth=rf/run dm=rf/run other=rf/run sum=rfSum)` in ms, where `rf` is per-refresh mean and `run` is per-run mean; the frame-rate governor sums all stages per refresh sequence number and averages over warp refreshes, or over all refreshes with any GPU stage when no warp ran), submitted layer count (`mean/max`), layer pixel areas in MP (`vid`, `dm`, `rest`), warp `rendered/reused` refresh counts, danmaku swapchain `dm_reuse` count, and video frame cadence histogram (`cadence=1:..,2:..,3:..,4:..,5+:..`; ideal for 30 fps @ 90 Hz and 24 fps @ 72 Hz is all `3`).
+- `xr: frame stages: ...` — logged once every 5 s in debug builds to the file log (`Download/Dreama/dreama.log`) and logcat. Reports per-refresh wall-clock `mean/max` ms (`wait`, `w2b`, `latch`, `warp`, `dm`, `rest`, `end`), render-context GPU timer queries (`gpu(warp=rf/run depth=rf/run dm=rf/run other=rf/run sum=rfSum)` in ms, where `rf` is per-refresh mean and `run` is per-run mean; the frame-rate governor sums all stages per refresh sequence number and averages over warp refreshes, or over all refreshes with any GPU stage when no warp ran), submitted layer count (`mean/max`), layer pixel areas in MP (`vid`, `dm`, `rest`), warp `rendered/reused` refresh counts, danmaku swapchain `dm_reuse` count, and video frame cadence histogram (`cadence=1:..,2:..,3:..,4:..,5+:..`; ideal for 30 fps @ 90 Hz and 24 fps @ 72 Hz is all `3`).
 - Refresh-rate policy with 3D on: when an integer multiple of the stream rate is offered (e.g. 30 fps → 90 Hz, 24 fps → 72 Hz, 60 fps → 120 Hz on headsets that offer 120 Hz), the governor degrades depth maps/s and holds the integer-multiple display rate rather than stepping down to an uneven cadence. For streams without an offered integer multiple (e.g. 25/50/60 fps on `{72, 90}` Hz headsets), `rateForStream` selects the nearest offered rate above the stream rate.
 - `debug.dreama.dm.proj` (default `1`): `1` (auto) submits great-circle SURROUND directly as a native pitched `XrCompositionLayerCylinderKHR` when the runtime supports cylinder layers (no per-eye projection pass or mipmap rebuild), and uses segmented projection swapchains for hinged curved ABOVE/BELOW strips and for SURROUND when cylinder layers are unavailable; `0` disables segmented projection swapchains everywhere (coplanar cylinder/quad fallback for ABOVE/BELOW strips, flat quad fallback for cylinderless SURROUND); `2` forces the segmented projection path for SURROUND too for headset A/B comparison against the native cylinder layer.
 - `debug.dreama.dm.projmip` (default `1`): `0` skips `glGenerateMipmap` on danmaku `projSrcTex` and uses `GL_LINEAR`.

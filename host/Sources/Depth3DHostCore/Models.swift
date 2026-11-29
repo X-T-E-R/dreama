@@ -301,6 +301,8 @@ public struct HostPaths: Equatable, Sendable {
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+            // Kept under the old name after the app became "Dreama Host": host identity,
+            // paired headsets, TLS keys and engine state already live here
             self.rootDirectory = appSupport.appendingPathComponent("depth3d Host", isDirectory: true)
         }
     }

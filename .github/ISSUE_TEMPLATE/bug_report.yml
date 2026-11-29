@@ -33,7 +33,7 @@ body:
         - Jellyfin / Emby / 插件 / plugins
         - DLNA 投屏 / DLNA casting
         - AirPlay 镜像 / AirPlay mirroring
-        - 电脑串流 / PC streaming (depth3d Host)
+        - 电脑串流 / PC streaming (Dreama Host)
         - 弹幕 / 字幕 / Danmaku / subtitles
         - 界面与交互 / UI and interaction
         - 其他 / Other

@@ -1,6 +1,6 @@
-# depth3d Plugin Kit (`d3plugin`)
+# Dreama Plugin Kit (`d3plugin`)
 
-`tools/plugin-kit` provides the `d3plugin` CLI for developing, testing, validating, packing, and serving depth3d media source plugins on a desktop machine using the same QuickJS sandbox, network policy, DOM parser limits, and JSON Schemas as the headset app.
+`tools/plugin-kit` provides the `d3plugin` CLI for developing, testing, validating, packing, and serving Dreama media source plugins on a desktop machine using the same QuickJS sandbox, network policy, DOM parser limits, and JSON Schemas as the headset app.
 
 Requires **Node.js 20+**.
 
@@ -52,7 +52,7 @@ d3plugin pack ./my-plugin -o dist/my-plugin-1.0.0.d3plugin
 
 ### `d3plugin serve <dir> [--port 8787] [--host 0.0.0.0] [--no-discover]`
 
-Serve a plugin directory directly to a depth3d headset on the same Wi‑Fi. Every request packs the plugin fresh from disk so changes take effect immediately when you tap **重新加载** on the headset (without bumping `manifest.json`'s `version`).
+Serve a plugin directory directly to a headset running Dreama on the same Wi‑Fi. Every request packs the plugin fresh from disk so changes take effect immediately when you tap **重新加载** on the headset (without bumping `manifest.json`'s `version`).
 
 **HTTP endpoints** (strict allowlist — no arbitrary file reading):
 - `GET /` — Summary JSON (`name`, `id`, `version`, endpoint paths)

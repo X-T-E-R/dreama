@@ -717,7 +717,7 @@ class PluginPackageManager(
             val reqApp = SemVer.parse(manifest.minApp)
             val curApp = SemVer.parse(appVersion)
             if (reqApp != null && curApp != null && curApp < reqApp) {
-                throw PackageInstallException("此插件需要 depth3d ${manifest.minApp} 及以上版本（当前版本 $appVersion）")
+                throw PackageInstallException("此插件需要 Dreama ${manifest.minApp} 及以上版本（当前版本 $appVersion）")
             }
         }
         val newSourceOrigin = canonicalSourceOrigin(
@@ -802,7 +802,7 @@ class PluginPackageManager(
             val reqApp = SemVer.parse(manifest.minApp)
             val curApp = SemVer.parse(appVersion)
             if (reqApp != null && curApp != null && curApp < reqApp) {
-                throw PackageInstallException("此插件需要 depth3d ${manifest.minApp} 及以上版本（当前版本 $appVersion）")
+                throw PackageInstallException("此插件需要 Dreama ${manifest.minApp} 及以上版本（当前版本 $appVersion）")
             }
         }
 

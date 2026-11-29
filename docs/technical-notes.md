@@ -4,7 +4,7 @@
 
 在 PICO 4（骁龙 XR2 Gen 1）上把普通 2D 视频实时转成立体 3D。
 
-> 2026-11-25 起 App 对外名称改为 **Dreama**，Android applicationId 由 `dev.depth3d.player` 改为 `dev.dreama.player`。协议级标识保持不变：mDNS 服务类型 `_depth3d-host._tcp`、插件 id `dev.depth3d.*`、日志目录 `Download/depth3d`，Mac 伴侣应用仍叫 `depth3d Host`。
+> 2026-11-25 起 App 对外名称改为 **Dreama**，Android applicationId 由 `dev.depth3d.player` 改为 `dev.dreama.player`。协议级标识保持不变：mDNS 服务类型 `_depth3d-host._tcp`。内置插件 id 为 `dev.dreama.*`，B 站插件 id 仍为 `dev.depth3d.bilibili`。2026-11-30 起调试日志目录改为 `Download/Dreama`（文件 `dreama.log` / `dreama.previous.log`，旧目录 `Download/depth3d` 不再写入），Mac 伴侣应用对外改名 **Dreama Host**（产出 `Dreama Host.app`）；bundle id `dev.depth3d.host`、数据目录 `~/Library/Application Support/depth3d Host/`、控制接口 `/depth3d/v1/*` 和 WebDAV 默认用户名 `depth3d` 保持不变。
 
 ## 参照
 
@@ -206,17 +206,17 @@ DREAMA_SMB_HOST=<主机> DREAMA_SMB_SHARE=<共享> DREAMA_SMB_USER=<用户> DREA
 已知限制：
 
 - 只是「推地址」，不是屏幕镜像：头显按手机给的地址自己去拉流。DRM 保护的片子放不了。
-- 有的 App 投屏优先走自家私有协议（比如 B 站对自家电视端），或者只把高画质、部分片子开放给自家电视 App 和会员；能不能在列表里看到 depth3d、能投到什么清晰度，由 App 决定。
+- 有的 App 投屏优先走自家私有协议（比如 B 站对自家电视端），或者只把高画质、部分片子开放给自家电视 App 和会员；能不能在列表里看到 Dreama、能投到什么清晰度，由 App 决定。
 - 发现靠局域网组播：访客网络、开了 AP 隔离、或路由器拦组播（IGMP snooping 配置不当）时手机找不到头显。手机刚打开投屏列表时可能要等几秒。
 - 新投来的视频画面比例和当前不同（比如横屏换竖屏）时，VR 会话要重开一次，会黑一下。
 - 设计里「正在播放时来了新投屏」的确认卡片、陌生设备首次确认都还没做，现在是直接切换、直接允许。
-- 名字暂时固定为 depth3d（存在 `dlna` 偏好的 `name` 里，设置页以后再做）。不支持投图片；只有声音的投屏能放，但画面是黑的。
+- 名字暂时固定为 Dreama（存在 `dlna` 偏好的 `name` 里，设置页以后再做）。不支持投图片；只有声音的投屏能放，但画面是黑的。
 
 ### AirPlay 屏幕镜像（iPad / iPhone）
 
-App 打开期间，头显在 Wi-Fi 里是一台叫 **depth3d** 的 AirPlay 接收端（前台服务 `local/airplay/AirPlayService`，通知栏里能看到）。用法：
+App 打开期间，头显在 Wi-Fi 里是一台叫 **Dreama** 的 AirPlay 接收端（前台服务 `local/airplay/AirPlayService`，通知栏里能看到）。用法：
 
-1. 头显和 iPad / iPhone 连同一个 Wi-Fi，打开 depth3d，停在任意页面都行。
+1. 头显和 iPad / iPhone 连同一个 Wi-Fi，打开 Dreama，停在任意页面都行。
 2. iPad 上从右上角下拉出控制中心 → 「屏幕镜像」→ 选「Dreama」。
 3. 头显自动进入 VR，iPad 的画面出现在屏幕上并实时转成 3D；声音从头显出。
 4. 在 iPad 上点「停止镜像」，或在头显里退出播放，都会断开并回到首页。
@@ -227,12 +227,12 @@ App 打开期间，头显在 Wi-Fi 里是一台叫 **depth3d** 的 AirPlay 接�
 
 已知限制：
 
-- **没有 PIN，也没有首次确认**：ux-spec 3.6 要的「小林的 iPhone 想投屏到这里」确认卡片在 VR 里还没有，所以同一个 Wi-Fi 里谁选了 depth3d 都能直接投上来。
+- **没有 PIN，也没有首次确认**：ux-spec 3.6 要的「小林的 iPhone 想投屏到这里」确认卡片在 VR 里还没有，所以同一个 Wi-Fi 里谁选了 Dreama 都能直接投上来。
 - 只做屏幕镜像。在视频 App 里点 AirPlay 投「视频」（HLS）不支持；只投音乐（ALAC）没有声音。
 - 只报 H.264；H.265 的代码在，但默认不向 iPad 提供。
 - 画布按第一帧定成横屏（最大 1920×1080）。iPad 竖着拿或中途旋转，画面按比例缩放、两侧黑边，不重开 VR。
 - 音画同步只是「解码完立刻播」，音频缓冲约 120 ms，不按时间戳对齐；画面经过深度模型，可能比声音慢一点。
-- 从别的 App 里（不是 depth3d 在前台时）开始镜像，系统可能不让后台拉起 VR 页面，这时点通知栏的「正在显示……的屏幕」进入。
+- 从别的 App 里（不是 Dreama 在前台时）开始镜像，系统可能不让后台拉起 VR 页面，这时点通知栏的「正在显示……的屏幕」进入。
 - 接收端只编 arm64-v8a（APK 里的 .so 不压缩，`libairplay.so` 约 5 MB，大头是又静态链接了一份 OpenSSL）；其他 ABI 放的是一个拒绝加载的空壳，投屏页会显示「投屏没有启动」。四个 ABI 都能编，去掉 `jni/airplay/Android.mk` 里的 ABI 判断和空壳即可。
 
 Mac 上可以不连头显先测协议这一层（记录、/info、配对、FairPlay 握手、断开重连）：
@@ -265,7 +265,7 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | FFmpeg（libavcodec / libswresample / libavutil，只编音频解码器） | 7.1.5，[ffmpeg.org](https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz)，由 `build-ffmpeg.sh` 按 SHA-256 校验后编译 | LGPL-2.1+ | `jni/ffmpeg-audio/arm64-v8a/`、`include/` |
 | Media3 FFmpeg 扩展（JNI 和音频解码器 Java 类） | 1.11.1，[androidx/media](https://github.com/androidx/media) 8c6678b6 | Apache-2.0 | `jni/ffmpeg-audio/ffmpeg_jni.cc`、`src/main/java/androidx/media3/decoder/ffmpeg/` |
 | 测试依赖：`mockwebserver` 5.5.0、`kotlinx-coroutines-test` 1.11.0、`sqlite-jdbc` 3.54.1.0、`room-testing` 2.8.5、`robolectric` 4.18.1 | Maven Central | Apache-2.0 / MIT（Robolectric） | `player/app/build.gradle`（`testImplementation`） |
-| Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `depth3d Host.app/Contents/` |
+| Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `Dreama Host.app/Contents/` |
 
 都和本项目的 GPLv3 兼容，许可原文在各自目录里（Maven 依赖的随各自的 jar 和 POM 发布）。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
 
@@ -286,13 +286,13 @@ uv run python -m depth3d_proto.convert 输入.mp4 --debug   # 右半边换成深
 
 M 系列 Mac 上用 MPS，256 输入大约 32–38 ms 一张。warp 目前是 numpy 实现，大约 50 ms 一帧，只用于离线出片，到头显上会改成 GPU shader。
 
-### Mac 作为串流主机（depth3d Host）
+### Mac 作为串流主机（Dreama Host）
 
-现在 Mac 端提供独立伴侣应用 **`depth3d Host`**（`host/`，原生 Swift + SwiftUI，macOS 14+，GPLv3），取代手工安装 Sunshine、开网页填 PIN、装 BlackHole 和跑 `scripts/serve-gdrive.sh`：
+现在 Mac 端提供独立伴侣应用 **`Dreama Host`**（`host/`，原生 Swift + SwiftUI，macOS 14+，GPLv3），取代手工安装 Sunshine、开网页填 PIN、装 BlackHole 和跑 `scripts/serve-gdrive.sh`：
 
 ```bash
 host/scripts/build.sh --arch arm64 --config Release
-# 产出：host/build/depth3d Host.app
+# 产出：host/build/Dreama Host.app
 ```
 
 打开后按首次引导开启「屏幕录制 / 辅助功能 / 本地网络」三项权限即可：
@@ -309,7 +309,7 @@ host/scripts/build.sh --arch arm64 --config Release
 
 ### 调试日志与帧调度参数（Debug 构建）
 
-- **每阶段耗时日志**：Debug 构建每 5 秒在文件日志（`Download/depth3d/moonlight.log`）和 logcat 输出一行 `xr: frame stages: ...`，可按关键字直接 `grep`，包含每刷新壁钟耗时（`mean/max` ms：`wait`、`w2b`、`latch`、`warp`、`dm`、`rest`、`end`）、渲染上下文各阶段 GPU timer（`gpu(warp/depth/dm/other)` 以 `每刷新均值/每运行均值` ms 列出，`sum` 为每刷新总均值；帧率预算调节器按刷新序列号汇总同刷新全部阶段后取 warp 刷新均值，无 warp 时取有 GPU 阶段的刷新均值）、提交层数与像素面积（MP：`vid`/`dm`/`rest`）、warp 重绘/复用计数、弹幕复用计数及视频帧停留刷新次数直方图（`cadence=1:..,2:..,3:..,4:..,5+:..`，30 fps @ 90 Hz 与 24 fps @ 72 Hz 理想值全落在 `3`）。
+- **每阶段耗时日志**：Debug 构建每 5 秒在文件日志（`Download/Dreama/dreama.log`）和 logcat 输出一行 `xr: frame stages: ...`，可按关键字直接 `grep`，包含每刷新壁钟耗时（`mean/max` ms：`wait`、`w2b`、`latch`、`warp`、`dm`、`rest`、`end`）、渲染上下文各阶段 GPU timer（`gpu(warp/depth/dm/other)` 以 `每刷新均值/每运行均值` ms 列出，`sum` 为每刷新总均值；帧率预算调节器按刷新序列号汇总同刷新全部阶段后取 warp 刷新均值，无 warp 时取有 GPU 阶段的刷新均值）、提交层数与像素面积（MP：`vid`/`dm`/`rest`）、warp 重绘/复用计数、弹幕复用计数及视频帧停留刷新次数直方图（`cadence=1:..,2:..,3:..,4:..,5+:..`，30 fps @ 90 Hz 与 24 fps @ 72 Hz 理想值全落在 `3`）。
 - **刷新率整数倍策略**：3D 开启时若头显提供片源帧率的整数倍刷新率（如 30 fps → 90 Hz、24 fps → 72 Hz），超预算时只降深度图频率并保持在整数倍刷新率，不退化到 2/3 不均匀节拍；25/50/60 fps 在 `{72, 90}` Hz 下按既有 `rateForStream` 选最接近的更高刷新率。
 - `debug.dreama.dm.proj`（默认 `1`）：设 `0` 强制弹幕走柱面/平面回退路径以便 A/B 对比。
 - `debug.dreama.dm.projmip`（默认 `1`）：设 `0` 跳过弹幕 `projSrcTex` 的 `glGenerateMipmap` 并改用 `GL_LINEAR`。

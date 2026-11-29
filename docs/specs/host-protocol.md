@@ -1,4 +1,4 @@
-# depth3d Host ⇄ 头显 约定（v1）
+# Dreama Host ⇄ 头显 约定（v1）
 
 ## 发现
 Host 在局域网用 mDNS 广播 `_depth3d-host._tcp`，端口为 Host 控制接口的 HTTPS 端口。TXT 记录：
@@ -62,4 +62,4 @@ Host 移除一台设备时：删除引擎里所有使用该指纹的条目、删
 ### 媒体凭据更新
 已配对头显在 WebDAV 返回 `401` 或 `mrev` 变化时重新调用 `/media`。
 
-版本不兼容时任何接口都可以返回 `426`，头显提示「请更新电脑上的 depth3d Host」。
+版本不兼容时任何接口都可以返回 `426`，头显提示「请更新电脑上的 Dreama Host」。
