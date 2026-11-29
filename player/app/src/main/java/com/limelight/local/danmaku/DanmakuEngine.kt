@@ -1,5 +1,6 @@
 package com.limelight.local.danmaku
 
+import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
 import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.StereoSourceFormat
@@ -654,7 +655,7 @@ class DanmakuEngine(
         val wasUsingPreviewClock = usingPreviewClock
         val f = fovDeg.coerceIn(12.0f, 110.0f)
         val a = aspect.coerceIn(0.5f, 4.0f)
-        val d = distM.coerceIn(1.2f, 12.0f)
+        val d = distM.coerceIn(ScreenReadout.DIST_MIN_M, ScreenReadout.DIST_MAX_M)
         val pitchChanged = screenPitchDeg != this.screenPitchDeg
         val geomChanged = f != this.screenFovDeg || a != this.screenAspect || d != this.screenDistM
             || cylinderSupported != this.cylinderSupported || roomOn != this.roomOn

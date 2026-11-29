@@ -1912,8 +1912,11 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // The toast, hung off the eyes ahead and a little below where they look, so
 // it reads wherever the picture is and never covers its middle. Nothing hit
 // tests it: a press aimed through it lands on whatever is behind. It shows
-// while the notice it was drawn for is the one up, and fades out after.
-static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
+// while the notice it was drawn for is the one up, and fades out after. A
+// screen nearer than it brings it in ahead of the picture, the same size to the
+// eye.
+static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
+                          float screenViewerDistM) {
     int dmActive = ctx->localMedia && ctx->lastDanmakuAvoidance.active;
     int dmEffPos = ctx->lastDanmakuAvoidance.effectivePos;
     float dmTopElev = ctx->lastDanmakuAvoidance.topElevDeg;
@@ -1948,7 +1951,7 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
         XrPosef pose;
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
-        float dist = SCREEN_READOUT_DIST_M;
+        float dist = screenHeadUiDistM(SCREEN_READOUT_DIST_M, screenViewerDistM);
         pose.position.y = dist * tanf(readoutElevDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
         float w = 2.0f * dist * tanf(SCREEN_READOUT_FOV_W_DEG * (float)M_PI / 360.0f);
@@ -1969,8 +1972,10 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     int toastVisible = (level > 0.0f && ctx->toastArtReady
             && ctx->toastDrawnKind != TOAST_SCREEN_READOUT
             && ctx->toastDrawnKind != TOAST_DMZONE_READOUT) ? 1 : 0;
-    float toastH = TOAST_W_M * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
-    float toastHalfH = atanf((toastH * 0.5f) / TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
+    float toastDist = screenHeadUiDistM(TOAST_DISTANCE_M, screenViewerDistM);
+    float toastW = TOAST_W_M * (toastDist / TOAST_DISTANCE_M);
+    float toastH = toastW * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
+    float toastHalfH = atanf((toastH * 0.5f) / toastDist) * (180.0f / (float)M_PI);
     float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
     float elevDeg = overlayStepNoticeToastElevDeg(
             &ctx->toastPlacement, toastVisible, (toastVisible && !shown) ? 1 : 0,
@@ -1984,11 +1989,11 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now) {
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
-    pose.position.y = TOAST_DISTANCE_M * tanf(elevDeg * (float)M_PI / 180.0f);
-    pose.position.z = -TOAST_DISTANCE_M;
+    pose.position.y = toastDist * tanf(elevDeg * (float)M_PI / 180.0f);
+    pose.position.z = -toastDist;
     quadLayer(&layers->toast, fadeNext(ctx, layers, FADE_SLOT_TOAST, 1, level),
               XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->toastSwapchain,
-              TOAST_TEX_W, TOAST_TEX_H, ctx->viewSpace, pose, TOAST_W_M, toastH);
+              TOAST_TEX_W, TOAST_TEX_H, ctx->viewSpace, pose, toastW, toastH);
     pushLayer(ctx, layers, &layers->toast);
 }
 
@@ -2916,7 +2921,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     }
     // Over everything in the scene, since it hangs off the eyes, but under
     // the splash, which keeps it back until it has gone
-    addToastLayer(ctx, &layers, frameNs);
+    addToastLayer(ctx, &layers, frameNs, viewerDistForClamp);
     // Last, so it is in front of everything
     addSplashLayers(ctx, &layers, frameNs);
 

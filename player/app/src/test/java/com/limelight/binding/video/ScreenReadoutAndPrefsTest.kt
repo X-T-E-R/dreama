@@ -352,15 +352,28 @@ class ScreenReadoutAndPrefsTest {
         val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(40.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
         assertEquals(expectedMinD, out[1], 1e-3f)
 
-        // C2: 50 deg screen at 3.0 m travels the full 1.2..12.0 m range without hitting angular clamp
+        // C2: 50 deg screen at 3.0 m travels out to 12.0 m without hitting the angular clamp
         val hitFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 12.0f, out)
         assertTrue(hitFar)
         assertEquals(12.0f, out[1], 1e-3f)
         assertTrue(out[0] > 12.5f && out[0] < 14.5f)
-        val hitNear = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 1.2f, out)
-        assertTrue(hitNear)
+        // Item 3: 1.2 m is no longer the floor, so pulling it there hits nothing (98.8 deg)...
+        val atComfort = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 1.2f, out)
+        assertFalse(atComfort)
         assertEquals(1.2f, out[1], 1e-3f)
         assertTrue(out[0] > 97.0f && out[0] < 101.0f)
+        // ...and pulling on to 0.5 m stops where its 2.80 m width reaches 110 deg, at 0.98 m
+        val hitNear = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 0.5f, out)
+        assertTrue(hitNear)
+        assertEquals(ScreenReadout.DIST_FOV_MAX_DEG, out[0], 1e-3f)
+        val expectedNearD = (3.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
+        assertEquals(expectedNearD, out[1], 1e-3f)
+        assertEquals(0.98f, out[1], 0.01f)
+        // A small 30 deg screen at 1.5 m (0.80 m wide) does reach 0.5 m, at 77.6 deg
+        val hitFloor = ScreenReadout.applyDistanceKeepingPhysicalWidth(30f, 1.5f, 0.3f, out)
+        assertTrue(hitFloor)
+        assertEquals(0.5f, out[1], 1e-4f)
+        assertEquals(77.6f, out[0], 0.1f)
 
         // C4: physicalRefFovDeg is invariant across distance pushes at constant physical width
         val refAt3 = ScreenReadout.physicalRefFovDeg(50f, 3.0f)
@@ -369,6 +382,77 @@ class ScreenReadoutAndPrefsTest {
             12.0f,
         )
         assertEquals(refAt3, refAt12, 1e-3f)
+    }
+
+    @Test
+    fun item3LocalScreenPullsInToHalfAMetreWithComfortDetent() {
+        // Local playback 0.5..12 m, 1.2 m (the old floor) kept as a detent and a tick label
+        assertEquals(0.5f, ScreenReadout.DIST_MIN_M, 1e-6f)
+        assertEquals(1.2f, ScreenReadout.DIST_COMFORT_M, 1e-6f)
+        assertEquals(12.0f, ScreenReadout.DIST_MAX_M, 1e-6f)
+        assertEquals(listOf(1.2f, 2.0f, 3.0f, 5.0f), ScreenReadout.DIST_DETENTS.toList())
+        assertEquals(listOf("1.2", "2", "3", "5"), ScreenReadout.DIST_TICK_LABELS.toList())
+        assertEquals(4, ScreenReadout.DIST_TICK_POSITIONS.size)
+        assertEquals(
+            (kotlin.math.ln(2.4) / kotlin.math.ln(24.0)).toFloat(),
+            ScreenReadout.DIST_TICK_POSITIONS[0],
+            1e-5f,
+        )
+        assertEquals(0.0f, ScreenReadout.distNorm(0.5f), 1e-6f)
+        assertEquals(0.0f, ScreenReadout.distNorm(0.3f), 1e-6f)
+        assertEquals(1.0f, ScreenReadout.distNorm(12.0f), 1e-6f)
+        assertEquals((kotlin.math.ln(2.4) / kotlin.math.ln(24.0)).toFloat(), ScreenReadout.distNorm(1.2f), 1e-5f)
+        assertEquals(0.5f, ScreenReadout.clampDist(0.3f), 1e-6f)
+        assertEquals(0.8f, ScreenReadout.clampDist(0.8f), 1e-6f)
+        assertEquals(12.0f, ScreenReadout.clampDist(20.0f), 1e-6f)
+        assertEquals(5, ScreenReadout.MIN_SCREEN_DIST_DM)
+        assertEquals(3, ScreenReadout.MIN_SCREEN_SIZE_DM)
+        assertTrue(com.limelight.local.PaletteController.isDistDetent(1.2f))
+        assertTrue(com.limelight.local.PaletteController.isDistDetent(2.0f))
+        assertFalse(com.limelight.local.PaletteController.isDistDetent(0.8f))
+        assertEquals(1.2f, com.limelight.local.PaletteController.snapDistDetent(1.22f), 1e-6f)
+
+        // The smallest screen, 30 deg at 0.5 m, is 0.27 m wide: still above the 3 dm pref floor's
+        // rounding (it saves as 3 dm) and the native 0.25 m minimum width
+        val smallestW = ScreenReadout.flatWidthMeters(30.0f, 0.5f)
+        assertEquals(0.268f, smallestW, 1e-3f)
+        assertEquals(3, kotlin.math.round(smallestW * 10.0f).toInt())
+
+        // An old placement saved at the 1.2 m floor (12 dm) loads at 1.2 m: no jump
+        val oldStore = MapPrefsStore()
+        oldStore.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, 12)
+        oldStore.putInt(
+            PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
+            kotlin.math.round(ScreenReadout.flatWidthMeters(50.0f, 1.2f) * 10.0f).toInt(),
+        )
+        val oldLocal = com.limelight.local.PaletteStore.readGlobal(oldStore)
+        assertEquals(1.2f, oldLocal.screenDistM, 1e-5f)
+        assertEquals(50.0f, oldLocal.screenFovDeg, 3.0f)
+        assertEquals(12, PreferenceConfiguration.readPreferences(oldStore, false).vrLocalDistance)
+
+        // A new near placement saves and loads at 0.5 m (5 dm), not clamped back to 1.2 m
+        val nearStore = MapPrefsStore()
+        com.limelight.local.PaletteStore.saveGlobal(
+            nearStore,
+            com.limelight.local.PaletteStore.readGlobal(nearStore).copy(screenFovDeg = 30.0f, screenDistM = 0.5f),
+        )
+        assertEquals(5, PreferenceConfiguration.readPreferences(nearStore, false).vrLocalDistance)
+        val nearLocal = com.limelight.local.PaletteStore.readGlobal(nearStore)
+        assertEquals(0.5f, nearLocal.screenDistM, 1e-5f)
+        // Decimetre size keys round the 0.27 m width to 0.3 m (待改: centimetre keys), so it reloads
+        // a few degrees wider than it was saved
+        assertTrue(nearLocal.screenFovDeg >= 30.0f && nearLocal.screenFovDeg < 35.0f)
+        // Below the floor it is held at 0.5 m
+        nearStore.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, 2)
+        assertEquals(5, PreferenceConfiguration.readPreferences(nearStore, false).vrLocalDistance)
+        assertEquals(0.5f, com.limelight.local.PaletteStore.readGlobal(nearStore).screenDistM, 1e-5f)
+
+        // PC streaming keeps 2..8 m even when handed a near local distance
+        val stream = MapPrefsStore()
+        StreamSettingsMapper.setScreenDistanceMeters(stream, 0.5f)
+        assertEquals(20, StreamSettingsMapper.read(stream, false).actualScreenDistanceDm)
+        val dims = PreferenceConfiguration.clampStreamingScreenDimensions(5, 3)
+        assertEquals(20, dims[0])
     }
 
     @Test

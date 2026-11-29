@@ -1,5 +1,6 @@
 package com.limelight.local.subtitle
 
+import com.limelight.binding.video.ScreenReadout
 import kotlin.math.max
 
 /**
@@ -278,7 +279,7 @@ class SubtitleTimelineController(
             actualScreenFovDeg = clampedActual
             forceRedraw = true
         }
-        val clampedDist = distM.coerceIn(1.2f, 12.0f)
+        val clampedDist = distM.coerceIn(ScreenReadout.DIST_MIN_M, ScreenReadout.DIST_MAX_M)
         if (kotlin.math.abs(clampedDist - screenDistM) >= 0.05f) {
             screenDistM = clampedDist
             forceRedraw = true

@@ -10,7 +10,7 @@
 #endif
 
 const float SCREEN_FOV_DETENTS[SCREEN_FOV_DETENT_COUNT] = { 40.0f, 50.0f, 62.0f, 80.0f };
-const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT] = { 2.0f, 3.0f, 5.0f };
+const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT] = { SCREEN_DIST_COMFORT_M, 2.0f, 3.0f, 5.0f };
 
 static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -95,6 +95,17 @@ float screenTransportScaleForDistance(float screenWidth, float distM) {
     return scale > TRANSPORT_MAX_DIST_SCALE ? TRANSPORT_MAX_DIST_SCALE : scale;
 }
 
+float screenHeadUiDistM(float baseM, float screenViewerDistM) {
+    if (!(screenViewerDistM > 0.0f)) {
+        return baseM;
+    }
+    float inFront = SCREEN_HEAD_UI_NEAR_FRAC * screenViewerDistM;
+    if (inFront >= baseM) {
+        return baseM;
+    }
+    return inFront > SCREEN_HEAD_UI_MIN_M ? inFront : SCREEN_HEAD_UI_MIN_M;
+}
+
 float screenSubtitlePhysicalScale(float curFovDeg, float distM) {
     if (curFovDeg <= 1e-3f || distM <= 1e-3f) {
         return 1.0f;
@@ -116,7 +127,7 @@ int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float* outFovDeg, float* outDistM) {
     float fov0 = screenClampDistFov(curFovDeg);
     float d0 = screenClampDist(curDistM);
-    // C2 + A12: Distance push is limited ONLY by distance [1.2..12.0 m] and resulting
+    // C2 + A12: Distance push is limited ONLY by distance [0.5..12.0 m] and resulting
     // angular width [12..110 deg] (NOT the 30..90 deg size-axis clamp).
     if (targetDistM > d0 + 1e-6f && fov0 <= SCREEN_DIST_FOV_MIN_DEG + 1e-4f) {
         if (outFovDeg != NULL) *outFovDeg = SCREEN_DIST_FOV_MIN_DEG;
@@ -835,6 +846,15 @@ void screenLevelBegin(ScreenLevel* s, int mode, XrPosef screen, XrQuaternionf gr
     // Seeds the held heading off the grab aim itself
     (void)screenAimTurret(grabAim, grabAim, &s->turretYaw);
     Vec3 pos = { screen.position.x, screen.position.y, screen.position.z };
+    Vec3 off = vecSub(pos, head);
+    float d = sqrtf(vecDot(off, off));
+    s->floorM = d < SCREEN_DIST_MIN_M ? d : SCREEN_DIST_MIN_M;
+    if (d > 1e-4f && isfinite(d)) {
+        s->offDir.x = off.x / d;
+        s->offDir.y = off.y / d;
+        s->offDir.z = off.z / d;
+        s->offDirValid = 1;
+    }
     XrQuaternionf target = screenLevelTarget(pos, head, mode, s->heldPitch,
                                              screenPoseYaw(screen.orientation));
     s->dev = quatNorm(quatMul(quatConj(target), screen.orientation));
@@ -919,6 +939,54 @@ void screenLevelSnap(ScreenLevel* s, XrPosef* ioPose, Vec3 head) {
     s->easing = 0;
 }
 
+int screenLevelHoldOffHead(ScreenLevel* s, Vec3* ioPos, Vec3 head) {
+    if (s == NULL || ioPos == NULL || !(s->floorM >= 0.0f)) {
+        return 0;
+    }
+    Vec3 off = vecSub(*ioPos, head);
+    float d2 = vecDot(off, off);
+    if (!isfinite(d2)) {
+        return 0;
+    }
+    float floorM = s->floorM;
+    Vec3 n = { 0.0f, 0.0f, -1.0f };
+    if (s->offDirValid) {
+        n = s->offDir;
+    }
+    float along = vecDot(off, n);
+    // Clear of the floor and on the side it was on. The other side is only
+    // reached in one step by the hand pulling the screen through the head:
+    // going round the side turns offDir with it frame by frame.
+    if (!(d2 < floorM * floorM) && (!s->offDirValid || along > 0.0f)) {
+        float d = sqrtf(d2);
+        if (d > 1e-4f && isfinite(d)) {
+            s->offDir.x = off.x / d;
+            s->offDir.y = off.y / d;
+            s->offDir.z = off.z / d;
+            s->offDirValid = 1;
+            // A drag picked up nearer than the floor gets the floor back as it
+            // goes out, and keeps it
+            if (d > floorM) {
+                s->floorM = d < SCREEN_DIST_MIN_M ? d : SCREEN_DIST_MIN_M;
+            }
+        }
+        return 0;
+    }
+    // Out along the way it last sat clear rather than along the ray to the
+    // head, which turns right round as the hand pulls through it. The offset
+    // across that way is kept, so the screen slides over the floor (or beside
+    // the head once the offset is wider than the floor) and meets the free
+    // drag again where it comes back out in front.
+    Vec3 across = { off.x - n.x * along, off.y - n.y * along, off.z - n.z * along };
+    float a2 = vecDot(across, across);
+    float out = floorM * floorM - a2;
+    out = out > 0.0f ? sqrtf(out) : 0.0f;
+    ioPos->x = head.x + across.x + n.x * out;
+    ioPos->y = head.y + across.y + n.y * out;
+    ioPos->z = head.z + across.z + n.z * out;
+    return 1;
+}
+
 XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAim,
                               XrPosef curAim, Vec3 orbitCentre, Vec3 headNow, int64_t nowNs) {
     XrPosef next = grabScreen;
@@ -936,6 +1004,13 @@ XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAi
         next.position.z = orbitCentre.z + rotated.z;
     }
     Vec3 pos = { next.position.x, next.position.y, next.position.z };
+    // The orbit holds its distance from the head it was grabbed from, so only
+    // leaning in brings it to the floor
+    if (screenLevelHoldOffHead(s, &pos, headNow)) {
+        next.position.x = pos.x;
+        next.position.y = pos.y;
+        next.position.z = pos.z;
+    }
     float fallbackYaw = screenPoseYaw(s != NULL ? s->lastOut : grabScreen.orientation);
     next.orientation = screenLevelOrient(s, pos, headNow, fallbackYaw, nowNs);
     return next;
@@ -965,6 +1040,7 @@ void screenGrabMoveStepLevel(ScreenLevel* s, int grabByGaze, XrPosef grabScreen,
         pos.y = curAim.position.y + moved.y;
         pos.z = curAim.position.z + moved.z;
     }
+    (void)screenLevelHoldOffHead(s, &pos, headNow);
     ioScreenPose->position.x = pos.x;
     ioScreenPose->position.y = pos.y;
     ioScreenPose->position.z = pos.z;
@@ -1754,7 +1830,7 @@ static void lockStickAfterAdjust(ScreenInputState* st) {
 }
 
 static void finishAdjustSave(ScreenInputState* st, ScreenInputResult* out) {
-    // F4/C2: Save exact visual FOV (12..110 deg) & distance (1.2..12 m) on release.
+    // F4/C2: Save exact visual FOV (12..110 deg) & distance (0.5..12 m) on release.
     // Hand-tracking pinch keeps its existing detent snap behavior.
     if (st->adjustByHand) {
         st->adjustFovDeg = snapFovToDetent(st->adjustFovDeg);

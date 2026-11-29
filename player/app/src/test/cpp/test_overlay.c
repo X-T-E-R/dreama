@@ -8417,6 +8417,94 @@ static void testSurroundBandLevelledAtHeadYaw(void) {
     }
 }
 
+// Item 3: with the screen pulled in to or inside the 1.5 m comfort floor (local
+// playback now reaches 0.5 m) every overlay sits on the screen plane: no float,
+// never behind it, nothing negative or NaN, and the surround band keeps its
+// 0.8 m minimum radius
+static void testNearScreenOverlaysSitOnTheScreenPlane(void) {
+    const float dists[3] = { 0.5f, 1.0f, 1.5f };
+    const int positions[2] = { DANMAKU_POS_CROSS, DANMAKU_POS_INSIDE };
+    for (int i = 0; i < 3; i++) {
+        float d = dists[i];
+        CHECK(overlayMaxPhiAtDistDeg(d) == 0.0f);
+        CHECK(overlayMaxFloatPctAtDist(d) == 0.0f);
+        for (int p = 0; p < 2; p++) {
+            // Auto float with strong 3D content in front, and a fixed 35 % float,
+            // with the viewer at the screen distance and with it unknown
+            for (int variant = 0; variant < 4; variant++) {
+                int floatAuto = variant < 2;
+                float viewer = (variant % 2) ? 0.0f : d;
+                OverlayDepthLayers dl;
+                overlayComputeDepthLayersPctForViewer(floatAuto ? 0.8f : 0.0f, floatAuto, 35.0f,
+                                                      10.0f, d, viewer, positions[p], 0, &dl);
+                CHECK(dl.clampedByDist == 1);
+                CHECK(dl.farPct == 0.0f);
+                CHECK(dl.midPct == 0.0f);
+                CHECK(dl.nearPct == 0.0f);
+                CHECK(dl.maxFloatPct == 0.0f);
+                CHECK(dl.maxPhiDeg == 0.0f);
+                CHECK_NEAR(dl.farDistM, d, 1e-6f);
+                CHECK_NEAR(dl.midDistM, d, 1e-6f);
+                CHECK_NEAR(dl.nearDistM, d, 1e-6f);
+                CHECK(dl.farPhiDeg == 0.0f && dl.midPhiDeg == 0.0f && dl.nearPhiDeg == 0.0f);
+                CHECK(isfinite(dl.appliedSpreadPct) && dl.appliedSpreadPct == 0.0f);
+                CHECK(isfinite(dl.appliedDeltaDeg) && dl.appliedDeltaDeg == 0.0f);
+            }
+        }
+
+        // Subtitles: on the screen plane, nothing popped out, for AI 3D, native
+        // SBS and the stateless path alike
+        SubtitleDepthTracker tr;
+        float phi = -1.0f;
+        float pop = -1.0f;
+        subtitleDepthReset(&tr);
+        float sd = subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.6f, 1u, 1, 6, 0, d, 0, 0.011f,
+                                     &phi, &pop);
+        sd = subtitleDepthStep(&tr, 1, 1, STEREO_SRC_AUTO, 0.6f, 2u, 1, 6, 0, d, 0, 0.25f, &phi,
+                               &pop);
+        CHECK_NEAR(sd, d, 1e-5f);
+        CHECK(phi == 0.0f);
+        CHECK(pop == 0.0f);
+        subtitleDepthReset(&tr);
+        sd = subtitleDepthStep(&tr, 2, 1, STEREO_SRC_SBS, 0.0f, 0u, 1, 0, 0, d, 0, 0.011f, &phi,
+                               &pop);
+        CHECK_NEAR(sd, d, 1e-5f);
+        CHECK(phi == 0.0f && pop == 0.0f);
+        sd = subtitleDepthStep(NULL, 3, 1, STEREO_SRC_AUTO, 0.9f, 0u, 1, 0, 0, d, 0, 0.011f, &phi,
+                               &pop);
+        CHECK_NEAR(sd, d, 1e-5f);
+        CHECK(phi == 0.0f && pop == 0.0f);
+    }
+
+    // Past the floor the overlays float again
+    CHECK(overlayMaxPhiAtDistDeg(2.0f) > 0.0f);
+    CHECK(overlayMaxFloatPctAtDist(2.0f) > 0.0f);
+    OverlayDepthLayers at2;
+    overlayComputeDepthLayersPctForViewer(0.0f, 0, 35.0f, 10.0f, 2.0f, 2.0f, DANMAKU_POS_CROSS, 0,
+                                          &at2);
+    CHECK(at2.nearPct > 0.0f);
+    CHECK(at2.nearDistM < 2.0f && at2.nearDistM >= OVERLAY_MIN_EYE_DIST_M - 1e-3f);
+
+    // A distance that is not a number floats nothing rather than NaN
+    CHECK(overlayMaxPhiAtDistDeg(NAN) == 0.0f);
+    CHECK(overlayMaxFloatPctAtDist(NAN) == 0.0f);
+
+    // Strips keep the angular layout they had at 1.2 m below it (3/1.2 = 2.5
+    // was already the cap), and the surround band keeps its 0.8 m radius
+    CHECK_NEAR(overlayStripDistanceScale(0.5f), 2.5f, 1e-6f);
+    CHECK_NEAR(overlayStripDistanceScale(1.2f), 2.5f, 1e-6f);
+    CHECK_NEAR(overlayStripDistanceScale(3.0f), 1.0f, 1e-6f);
+    CHECK_NEAR(overlaySurroundRadiusM(0.5f), OVERLAY_SURROUND_RADIUS_MIN_M, 1e-6f);
+    CHECK_NEAR(overlaySurroundRadiusM(1.0f), OVERLAY_SURROUND_RADIUS_MIN_M, 1e-6f);
+    CHECK_NEAR(overlaySurroundRadiusM(1.2f), OVERLAY_SURROUND_RADIUS_MIN_M, 1e-6f);
+    OverlayDepthLayers sur;
+    overlayComputeDepthLayersPctForViewer(0.0f, 1, 20.0f, 10.0f, 0.5f, 0.5f, DANMAKU_POS_SURROUND, 0,
+                                          &sur);
+    CHECK_NEAR(sur.farDistM, OVERLAY_SURROUND_RADIUS_MIN_M, 1e-6f);
+    CHECK_NEAR(sur.nearDistM, OVERLAY_SURROUND_RADIUS_MIN_M, 1e-6f);
+    CHECK(sur.nearPct == 0.0f);
+}
+
 int main(void) {
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
@@ -8460,5 +8548,6 @@ int main(void) {
     testSurroundGreatCircleBandGeometryPlacementHitAndDrag();
     testGreatCircleReviewRound1Fixes();
     testSurroundBandLevelledAtHeadYaw();
+    testNearScreenOverlaysSitOnTheScreenPlane();
     return checksDone("xr_overlay");
 }

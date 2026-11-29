@@ -42,7 +42,9 @@ float overlayDisparityToDistM(float phiDeg, float screenDistM) {
 }
 
 float overlayMaxPhiAtDistDeg(float screenDistM) {
-    if (screenDistM <= OVERLAY_MIN_EYE_DIST_M + 1e-4f) {
+    // At or inside the comfort floor (and for a distance that is not a number)
+    // nothing floats: the overlays sit on the screen plane
+    if (!(screenDistM > OVERLAY_MIN_EYE_DIST_M + 1e-4f)) {
         return 0.0f;
     }
     float maxRad = OVERLAY_IPD_M * ((1.0f / OVERLAY_MIN_EYE_DIST_M) - (1.0f / screenDistM));
@@ -83,7 +85,7 @@ float overlayPhiToPct(float phiDeg, float screenDistM) {
 }
 
 float overlayMaxFloatPctAtDist(float screenDistM) {
-    if (screenDistM <= OVERLAY_MIN_EYE_DIST_M + 1e-4f) {
+    if (!(screenDistM > OVERLAY_MIN_EYE_DIST_M + 1e-4f)) {
         return 0.0f;
     }
     float pctDist = (1.0f - (OVERLAY_MIN_EYE_DIST_M / screenDistM)) * 100.0f;

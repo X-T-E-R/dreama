@@ -46,10 +46,11 @@ static void testInchesAndNorms(void) {
     CHECK(screenSizePresetIndex(80.0f) == SCREEN_PRESET_GIANT);
     CHECK(screenSizePresetIndex(54.0f) == SCREEN_PRESET_NONE);
 
-    // Log distance scale (C2: 1.2..12.0 m) and linear size scale (30..90 deg) endpoints & detents
-    CHECK_NEAR(screenDistNorm(1.2f), 0.0f, 1e-5);
+    // Log distance scale (C2: 0.5..12.0 m) and linear size scale (30..90 deg) endpoints & detents
+    CHECK_NEAR(screenDistNorm(0.5f), 0.0f, 1e-5);
     CHECK_NEAR(screenDistNorm(12.0f), 1.0f, 1e-5);
-    CHECK_NEAR(screenDistNorm(sqrtf(1.2f * 12.0f)), 0.5f, 1e-5); // geometric midpoint of 1.2..12
+    CHECK_NEAR(screenDistNorm(sqrtf(0.5f * 12.0f)), 0.5f, 1e-5); // geometric midpoint of 0.5..12
+    CHECK_NEAR(screenDistNorm(SCREEN_DIST_COMFORT_M), logf(2.4f) / logf(24.0f), 1e-5); // 0.2755
     CHECK_NEAR(screenSizeNorm(30.0f), 0.0f, 1e-5);
     CHECK_NEAR(screenSizeNorm(60.0f), 0.5f, 1e-5);
     CHECK_NEAR(screenSizeNorm(90.0f), 1.0f, 1e-5);
@@ -2510,7 +2511,7 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.stickBadgeArmed == 0);
 
-    // 4. 4-direction limit bitmask (C2: distance uses 1.2..12 m & 12..110 deg; size keeps 30..90 deg)
+    // 4. 4-direction limit bitmask (C2: distance uses 0.5..12 m & 12..110 deg; size keeps 30..90 deg)
     CHECK(screenComputeStickBadgeLimits(50.0f, 3.0f, 0, 0) == 0);
     int limMaxSizeFov = screenComputeStickBadgeLimits(90.0f, 3.0f, 0, 0);
     CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
@@ -2527,8 +2528,15 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
     CHECK((limMinDistFov & STICK_BADGE_LIMIT_SHRINK) != 0);
     int limMaxDist = screenComputeStickBadgeLimits(50.0f, 12.0f, 0, 0);
     CHECK((limMaxDist & STICK_BADGE_LIMIT_FAR) != 0);
-    int limMinDist = screenComputeStickBadgeLimits(50.0f, 1.2f, 0, 0);
+    // 30 deg at the 0.5 m floor reads NEAR; at the former 1.2 m floor it can still come closer
+    int limMinDist = screenComputeStickBadgeLimits(30.0f, 0.5f, 0, 0);
     CHECK((limMinDist & STICK_BADGE_LIMIT_NEAR) != 0);
+    int limComfort = screenComputeStickBadgeLimits(50.0f, 1.2f, 0, 0);
+    CHECK((limComfort & STICK_BADGE_LIMIT_NEAR) == 0);
+    // 50 deg at 3 m (2.80 m wide) can come no nearer than 110 deg allows: 0.98 m
+    CHECK((screenComputeStickBadgeLimits(50.0f, 3.0f, 0, 0) & STICK_BADGE_LIMIT_NEAR) == 0);
+    CHECK((screenComputeStickBadgeLimits(screenFovFromFlatWidth(screenFlatWidth(50.0f, 3.0f), 0.98f),
+                                         0.98f, 0, 0) & STICK_BADGE_LIMIT_NEAR) != 0);
 
     // 5. Placement: 6 cm above + 16 cm forward along aim -Z, upright billboard toward head
     Vec3 head = { 0.0f, 0.0f, 0.0f };
@@ -2583,27 +2591,35 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
     CHECK(shiftedLeft.position.x < baseLeft.position.x - 0.05f); // shifted outward (-X left)
 }
 
-// Part C: C2 (distance 1.2..12 m, distance angular-width limits 12..110 deg separate from size 30..90 deg,
+// Part C: C2 (distance 0.5..12 m, distance angular-width limits 12..110 deg separate from size 30..90 deg,
 // saved poses outside old limits) + C3 (ground reference visibility predicate, 600 ms hold + 250 ms fade,
 // passthrough line+glow only, floor height & screen-bottom floor line geometry).
 static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
-    // --- C2: Distance range 1.2..12.0 m & angular width 12..110 deg ---
-    CHECK_NEAR(screenClampDist(0.5f), 1.2f, 1e-4f);
+    // --- C2: Distance range 0.5..12.0 m & angular width 12..110 deg ---
+    CHECK_NEAR(screenClampDist(0.3f), 0.5f, 1e-4f);
+    CHECK_NEAR(screenClampDist(0.5f), 0.5f, 1e-4f);
+    CHECK_NEAR(screenClampDist(1.2f), 1.2f, 1e-4f);
     CHECK_NEAR(screenClampDist(20.0f), 12.0f, 1e-4f);
-    CHECK_NEAR(screenDistNorm(1.2f), 0.0f, 1e-4f);
+    CHECK_NEAR(screenDistNorm(0.5f), 0.0f, 1e-4f);
+    CHECK_NEAR(screenDistNorm(0.3f), 0.0f, 1e-4f);
     CHECK_NEAR(screenDistNorm(12.0f), 1.0f, 1e-4f);
 
-    // 1. Default 50 deg screen at 3.0 m (W = 2.798 m) travels the ENTIRE 1.2..12.0 m range!
+    // 1. Default 50 deg screen at 3.0 m (W = 2.798 m) travels out to 12 m and in until it is
+    //    110 deg wide (0.98 m): the 0.5 m floor is for screens narrower than 1.43 m.
     float fov = 0.0f, dist = 0.0f;
     CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 12.0f, &fov, &dist) == 1); // hits 12 m dist cap
     CHECK_NEAR(dist, 12.0f, 1e-3f);
     CHECK(fov > 12.5f && fov < 14.5f); // ~13.3 deg, cleanly below old 30 deg clamp!
     CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(50.0f, 3.0f), 1e-3f);
 
-    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 1.2f, &fov, &dist) == 1); // hits 1.2 m dist cap
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 1.2f, &fov, &dist) == 0); // 1.2 m is no limit now
     CHECK_NEAR(dist, 1.2f, 1e-3f);
     CHECK(fov > 97.0f && fov < 101.0f); // ~98.7 deg, cleanly above old 90 deg clamp!
     CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(50.0f, 3.0f), 1e-3f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 0.5f, &fov, &dist) == 1); // 110 deg cap
+    CHECK_NEAR(fov, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
+    CHECK_NEAR(dist, screenFlatWidth(50.0f, 3.0f) / (2.0f * tanf(55.0f * (float)M_PI / 180.0f)), 1e-3f);
+    CHECK(dist > 0.97f && dist < 0.99f);
 
     // 2. Small 30 deg screen at 2.0 m can travel far past old 30 deg floor down to 12 deg (~5.10 m)!
     CHECK(screenApplyDistanceKeepingPhysicalWidth(30.0f, 2.0f, 4.0f, &fov, &dist) == 0);
@@ -2941,6 +2957,355 @@ static void testReviewRound2R1R3R4R8R9(void) {
     }
 }
 
+// Item 3: local playback pulls the screen in to 0.5 m; 1.2 m, the old floor,
+// stays as a felt detent; PC streaming keeps 2..8 m
+static void testNearFloorLimitsDetentsAndStreamingUnchanged(void) {
+    CHECK_NEAR(SCREEN_DIST_MIN_M, 0.5f, 1e-6f);
+    CHECK_NEAR(SCREEN_DIST_COMFORT_M, 1.2f, 1e-6f);
+    CHECK_NEAR(SCREEN_DIST_MAX_M, 12.0f, 1e-6f);
+    CHECK(SCREEN_DIST_DETENT_COUNT == 4);
+    CHECK_NEAR(SCREEN_DIST_DETENTS[0], 1.2f, 1e-6f);
+    CHECK_NEAR(SCREEN_DIST_DETENTS[1], 2.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_DIST_DETENTS[2], 3.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_DIST_DETENTS[3], 5.0f, 1e-6f);
+
+    CHECK_NEAR(screenClampDist(0.3f), 0.5f, 1e-6f);
+    CHECK_NEAR(screenClampDist(0.5f), 0.5f, 1e-6f);
+    CHECK_NEAR(screenClampDist(0.8f), 0.8f, 1e-6f);   // was held at 1.2
+    CHECK_NEAR(screenClampDist(1.2f), 1.2f, 1e-6f);
+    CHECK_NEAR(screenClampDist(20.0f), 12.0f, 1e-6f);
+
+    // Streaming: same limits as before
+    CHECK_NEAR(screenStreamClampDist(0.5f), SCREEN_STREAM_DIST_MIN_M, 1e-6f);
+    CHECK_NEAR(screenStreamClampDist(1.0f), SCREEN_STREAM_DIST_MIN_M, 1e-6f);
+    CHECK_NEAR(screenStreamClampDist(1.2f), SCREEN_STREAM_DIST_MIN_M, 1e-6f);
+    CHECK_NEAR(screenStreamClampDist(9.0f), SCREEN_STREAM_DIST_MAX_M, 1e-6f);
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    ScreenPlacementState ps;
+    memset(&ps, 0, sizeof(ps));
+    (void)screenUpdatePlacementForMode(&ps, head, 0.5f, 0.6f, 0.0f, 0, 0, NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -SCREEN_STREAM_DIST_MIN_M, 1e-5f);
+    memset(&ps, 0, sizeof(ps));
+    (void)screenUpdatePlacementForMode(&ps, head, 0.5f, 0.6f, 0.0f, 0, 1, NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -0.5f, 1e-5f);
+
+    // Stick: a 30 deg screen at 1.5 m (0.804 m wide) pulled all the way in
+    // ticks once at the 1.2 m comfort line and stops at 0.5 m, 77.6 deg wide
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 0.05f);
+    f.curFovDeg = 30.0f;
+    f.curDistM = 1.5f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    float widthM = 2.0f * 1.5f * tanf(15.0f * (float)M_PI / 180.0f);
+    int detents = 0;
+    int limits = 0;
+    int detentAtComfort = 0;
+    float prev = res.distM;
+    for (int step = 1; step <= 80; step++) {
+        f.nowNs = MS(1000 + step * 50);
+        f.rStickY = -1.0f;
+        screenInputStep(&st, &f, &res);
+        CHECK(res.distM <= prev + 1e-6f);
+        if (res.hapticEvent == SCREEN_HAPTIC_DETENT) {
+            detents++;
+            if (prev > 1.2f && res.distM <= 1.2f) {
+                detentAtComfort = 1;
+            }
+        }
+        if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
+            limits++;
+        }
+        prev = res.distM;
+    }
+    CHECK(detents == 1);
+    CHECK(detentAtComfort == 1);
+    CHECK(limits == 1);
+    CHECK_NEAR(res.distM, 0.5f, 1e-5f);
+    // The physical width held all the way in
+    CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), widthM, 1e-3f);
+    CHECK_NEAR(res.fovDeg, 2.0f * atanf(0.5f * widthM / 0.5f) * 180.0f / (float)M_PI, 0.05f);
+    CHECK_NEAR(res.fovDeg, 77.6f, 0.1f);
+
+    // Pushed back out it ticks at 1.2 m again (and at 2.0 m beyond it)
+    int outDetents = 0;
+    int outAtComfort = 0;
+    prev = res.distM;
+    for (int step = 1; step <= 40; step++) {
+        f.nowNs = MS(6000 + step * 50);
+        f.rStickY = 1.0f;
+        screenInputStep(&st, &f, &res);
+        if (res.hapticEvent == SCREEN_HAPTIC_DETENT) {
+            outDetents++;
+            if (prev < 1.2f && res.distM >= 1.2f) {
+                outAtComfort = 1;
+            }
+        }
+        prev = res.distM;
+    }
+    CHECK(outAtComfort == 1);
+    CHECK(outDetents >= 1);
+    CHECK(res.distM > 1.2f);
+
+    // Starting right on the comfort line and pulling in does not tick at once
+    screenInputInit(&st);
+    f = baseFrame(MS(10000), 0.05f);
+    f.curFovDeg = 30.0f;
+    f.curDistM = 1.2f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(10050);
+    f.rStickY = -1.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.distM < 1.2f);
+    CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
+
+    // 0.5..1.2 m takes about 1.6 s at full deflection (log rate unchanged)
+    CHECK_NEAR(logf(1.2f / 0.5f) / logf(SCREEN_DIST_LOG_RATE), 1.58f, 0.01f);
+    CHECK_NEAR(logf(12.0f / 0.5f) / logf(SCREEN_DIST_LOG_RATE), 5.73f, 0.01f);
+}
+
+// A placement saved at the old 1.2 m floor comes back where it was: no jump
+// on load, on an adjust that does not move the stick, or on set-dims
+static void testOldComfortPlacementLoadsWithoutJump(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 0.1f);
+    f.curFovDeg = 50.0f;
+    f.curDistM = 1.2f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    // An adjust that only touches the size starts from 1.2 m and saves 1.2 m
+    f.nowNs = MS(1050);
+    f.dt = 0.001f;
+    f.rStickX = 0.6f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustActive == 1);
+    CHECK_NEAR(res.distM, 1.2f, 1e-6f);
+    CHECK(res.fovDeg > 50.0f && res.fovDeg < 50.1f);
+    float fovBefore = res.fovDeg;
+    f.nowNs = MS(1400);
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK_NEAR(res.distM, 1.2f, 1e-6f);
+    CHECK_NEAR(res.fovDeg, fovBefore, 1e-5f);
+
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    ScreenPlacementState ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.placementValid = 1;
+    ps.screenPose.orientation.w = 1.0f;
+    ps.screenPose.position.z = -1.2f;
+    screenApplyLocalDims(&ps, head, 50.0f, 1.2f, 0.0f, 0, 0, NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -1.2f, 1e-6f);
+    CHECK_NEAR(ps.screenWidth, screenFlatWidth(50.0f, 1.2f), 1e-5f);
+    // Nearer now goes through rather than stopping at 1.2 m
+    screenApplyLocalDims(&ps, head, 30.0f, 0.6f, 0.0f, 0, 0, NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -0.6f, 1e-6f);
+    screenApplyLocalDims(&ps, head, 30.0f, 0.3f, 0.0f, 0, 0, NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -0.5f, 1e-6f);
+    // A room pins the screen: set-dims leaves it alone
+    ps.screenPose.position.z = -2.5f;
+    screenApplyLocalDims(&ps, head, 30.0f, 0.5f, 0.0f, 0, 1, NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -2.5f, 1e-6f);
+
+    memset(&ps, 0, sizeof(ps));
+    (void)screenUpdatePlacementForMode(&ps, head, 1.2f, screenFlatWidth(50.0f, 1.2f), 0.0f, 0, 1,
+                                       NULL);
+    CHECK_NEAR(ps.screenPose.position.z, -1.2f, 1e-5f);
+}
+
+static float distTo(XrPosef p, Vec3 head) {
+    Vec3 pos = { p.position.x, p.position.y, p.position.z };
+    Vec3 off = vecSub(pos, head);
+    return sqrtf(vecDot(off, off));
+}
+
+static float stepLen(XrPosef a, XrPosef b) {
+    float dx = a.position.x - b.position.x;
+    float dy = a.position.y - b.position.y;
+    float dz = a.position.z - b.position.z;
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+static int facesHead(XrPosef p, Vec3 head) {
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    Vec3 pos = { p.position.x, p.position.y, p.position.z };
+    Vec3 n = quatRotate(p.orientation, zLocal);
+    Vec3 want = vecNorm(vecSub(head, pos));
+    return vecDot(n, want) > 0.9999f;
+}
+
+// Item 3: a hand drag holds the same 0.5 m floor from the head, without a jump
+static void testGrabDragHoldsNearFloorOffTheHead(void) {
+    XrQuaternionf ident = { 0.0f, 0.0f, 0.0f, 1.0f };
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    const float eps = 1e-4f;
+
+    // 1. Sphere drag at 0.6 m, head leaning in 0.3 m: untouched until the head
+    //    is within 0.5 m, then held there, moving no more than the head does
+    {
+        XrPosef start = { ident, { 0.0f, 0.0f, -0.6f } };
+        XrPosef grabAim = { ident, { 0.2f, -0.2f, -0.3f } };
+        ScreenLevel lvl;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, origin, 0);
+        CHECK_NEAR(lvl.floorM, SCREEN_DIST_MIN_M, 1e-6f);
+        XrPosef prevPose = start;
+        for (int k = 0; k <= 60; k++) {
+            Vec3 headNow = { 0.0f, 0.0f, -0.005f * (float)k };
+            XrPosef pose = screenSphereDragLevel(&lvl, start, grabAim, grabAim, origin, headNow,
+                                                 MS(11 * k));
+            CHECK(distTo(pose, headNow) >= SCREEN_DIST_MIN_M - eps);
+            CHECK(stepLen(pose, prevPose) <= 0.005f + eps);
+            CHECK(facesHead(pose, headNow));
+            if (k <= 20) {
+                CHECK_NEAR(pose.position.z, -0.6f, 1e-6f);
+            }
+            else {
+                CHECK_NEAR(pose.position.z, headNow.z - SCREEN_DIST_MIN_M, 1e-5f);
+            }
+            CHECK(isfinite(pose.position.x) && isfinite(pose.position.y));
+            prevPose = pose;
+        }
+        // Swinging it round while leant in keeps it on the floor
+        Vec3 yAxis = { 0.0f, 1.0f, 0.0f };
+        Vec3 leant = { 0.0f, 0.0f, -0.3f };
+        for (int k = 1; k <= 30; k++) {
+            XrPosef aim = grabAim;
+            aim.orientation = axisAngleQuat(yAxis, 0.02f * (float)k);
+            XrPosef pose = screenSphereDragLevel(&lvl, start, grabAim, aim, origin, leant,
+                                                 MS(700 + 11 * k));
+            CHECK(distTo(pose, leant) >= SCREEN_DIST_MIN_M - eps);
+            CHECK(stepLen(pose, prevPose) <= 0.02f);
+            prevPose = pose;
+        }
+    }
+
+    // 2. Picked up already nearer (the head leant in to 0.4 m): no jump at the
+    //    grab, held at 0.4 m, and the floor comes back to 0.5 m once clear
+    {
+        XrPosef start = { ident, { 0.0f, 0.0f, -0.4f } };
+        XrPosef grabAim = { ident, { 0.2f, -0.2f, -0.2f } };
+        ScreenLevel lvl;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, origin, 0);
+        CHECK_NEAR(lvl.floorM, 0.4f, 1e-6f);
+        XrPosef pose = screenSphereDragLevel(&lvl, start, grabAim, grabAim, origin, origin, 0);
+        CHECK_NEAR(pose.position.z, -0.4f, 1e-6f);
+        XrPosef prevPose = pose;
+        // In by 5 cm, back out by 25 cm, in again to the grab head
+        float path[] = { -0.01f, -0.02f, -0.03f, -0.04f, -0.05f, -0.03f, -0.01f, 0.0f, 0.02f,
+                         0.05f, 0.08f, 0.1f, 0.15f, 0.2f, 0.15f, 0.12f, 0.1f, 0.08f, 0.05f,
+                         0.02f, 0.0f };
+        float prevZ = 0.0f;
+        for (int i = 0; i < (int)(sizeof(path) / sizeof(path[0])); i++) {
+            Vec3 headNow = { 0.0f, 0.0f, path[i] };
+            pose = screenSphereDragLevel(&lvl, start, grabAim, grabAim, origin, headNow,
+                                         MS(11 * (i + 1)));
+            CHECK(stepLen(pose, prevPose) <= fabsf(path[i] - prevZ) + eps);
+            CHECK(distTo(pose, headNow) >= 0.4f - eps);
+            prevPose = pose;
+            prevZ = path[i];
+        }
+        CHECK_NEAR(lvl.floorM, SCREEN_DIST_MIN_M, 1e-6f);
+        CHECK_NEAR(pose.position.z, -SCREEN_DIST_MIN_M, 1e-5f);
+    }
+
+    // 3. A bar drag riding on the aim, pulled straight back through the head:
+    //    free down to 0.5 m, then held there in front, never flipped behind,
+    //    and free again once the pull comes back out past 0.5 m
+    for (int lateral = 0; lateral < 2; lateral++) {
+        float x = lateral ? 0.2f : 0.0f;
+        XrPosef start = { ident, { x, 0.0f, -1.0f } };
+        // Already square to the head, so there is no grab ease to wait out
+        Vec3 startPos = { x, 0.0f, -1.0f };
+        start.orientation = screenLevelTarget(startPos, origin, SCREEN_DRAG_FACE, 0.0f, 0.0f);
+        XrPosef grabAim = { ident, { x, -0.2f, -0.4f } };
+        ScreenLevel lvl;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, origin, 0);
+        XrPosef pose = start;
+        XrPosef prevPose = start;
+        float placed = 1.0f;
+        Vec3 zero = { 0.0f, 0.0f, 0.0f };
+        int heldFrames = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int j = 0; j <= 150; j++) {
+                int k = pass == 0 ? j : 150 - j;
+                XrPosef aim = grabAim;
+                aim.position.z = -0.4f + 0.01f * (float)k;
+                screenGrabMoveStepLevel(&lvl, 0, start, grabAim, aim, zero, 1.0f, origin,
+                                        MS(11 * (pass * 151 + j)), &pose, &placed);
+                float rawZ = -1.0f + 0.01f * (float)k;
+                float rawD = sqrtf(x * x + rawZ * rawZ);
+                CHECK(distTo(pose, origin) >= SCREEN_DIST_MIN_M - eps);
+                CHECK(pose.position.z < 0.0f);
+                CHECK(stepLen(pose, prevPose) <= (lateral ? 0.025f : 0.01f + eps));
+                CHECK(facesHead(pose, origin));
+                CHECK_NEAR(placed, distTo(pose, origin), 1e-5f);
+                if (rawD >= SCREEN_DIST_MIN_M + 1e-3f && rawZ < 0.0f) {
+                    CHECK_NEAR(pose.position.x, x, 1e-5f);
+                    CHECK_NEAR(pose.position.z, rawZ, 1e-5f);
+                }
+                else {
+                    heldFrames++;
+                }
+                prevPose = pose;
+            }
+        }
+        CHECK(heldFrames > 100);
+        // Back where it started once the aim is
+        CHECK_NEAR(pose.position.z, -1.0f, 1e-5f);
+        CHECK_NEAR(pose.position.x, x, 1e-5f);
+    }
+
+    // 4. Degenerate and unconstrained cases stay finite and untouched
+    {
+        ScreenLevel lvl;
+        XrPosef onHead = { ident, { 0.0f, 0.0f, 0.0f } };
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, onHead, ident, origin, 0);
+        CHECK(isfinite(lvl.floorM));
+        Vec3 p = { 0.0f, 0.0f, 0.0f };
+        CHECK(screenLevelHoldOffHead(&lvl, &p, origin) == 0);
+        CHECK(isfinite(p.x) && isfinite(p.y) && isfinite(p.z));
+        Vec3 out = { 0.0f, 0.0f, -0.7f };
+        CHECK(screenLevelHoldOffHead(&lvl, &out, origin) == 0);
+        CHECK_NEAR(lvl.floorM, SCREEN_DIST_MIN_M, 1e-6f);
+        Vec3 nanPos = { NAN, 0.0f, -1.0f };
+        CHECK(screenLevelHoldOffHead(&lvl, &nanPos, origin) == 0);
+        Vec3 far = { 0.3f, 0.1f, -2.0f };
+        Vec3 farCopy = far;
+        CHECK(screenLevelHoldOffHead(&lvl, &far, origin) == 0);
+        CHECK(memcmp(&far, &farCopy, sizeof(far)) == 0);
+        CHECK(screenLevelHoldOffHead(NULL, &far, origin) == 0);
+    }
+}
+
+// The head-locked readout and toast hang in front of a screen pulled nearer
+// than they are, at the same size to the eye (待头显验证: 0.85 of the screen distance)
+static void testHeadUiStaysInFrontOfNearScreen(void) {
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 3.0f), 0.8f, 1e-6f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 1.2f), 0.8f, 1e-6f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 0.95f), 0.8f, 1e-6f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 0.9f), 0.765f, 1e-5f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 0.5f), 0.425f, 1e-5f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 0.2f), SCREEN_HEAD_UI_MIN_M, 1e-6f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, 0.0f), 0.8f, 1e-6f);
+    CHECK_NEAR(screenHeadUiDistM(0.8f, NAN), 0.8f, 1e-6f);
+    for (float d = SCREEN_DIST_MIN_M; d <= SCREEN_DIST_COMFORT_M + 1e-4f; d += 0.05f) {
+        float ui = screenHeadUiDistM(0.8f, d);
+        CHECK(ui < d);
+        CHECK(ui > 0.0f);
+        // Nearer than the screen by at least the old 1.2 m margin's vergence
+        // share at 0.5 m: 2 atan(0.0315 / ui) - 2 atan(0.0315 / d) > 1 deg
+        float gapDeg = 2.0f * (atanf(0.0315f / ui) - atanf(0.0315f / d)) * 180.0f / (float)M_PI;
+        CHECK(gapDeg > 0.5f);
+    }
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -2970,5 +3335,9 @@ int main(void) {
     testG1StickBadgeTimingArmingLimitsAndPose();
     testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine();
     testReviewRound2R1R3R4R8R9();
+    testNearFloorLimitsDetentsAndStreamingUnchanged();
+    testOldComfortPlacementLoadsWithoutJump();
+    testGrabDragHoldsNearFloorOffTheHead();
+    testHeadUiStaysInFrontOfNearScreen();
     return checksDone("xr_screen_ctrl");
 }

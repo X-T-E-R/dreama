@@ -841,7 +841,7 @@ object DanmakuDepthMath {
 
     @JvmStatic
     fun maxPhiAtDistDeg(screenDistM: Float): Float {
-        if (screenDistM <= MIN_EYE_DIST_M + 1e-4f) return 0.0f
+        if (!(screenDistM > MIN_EYE_DIST_M + 1e-4f)) return 0.0f
         val maxRad = IPD_M * ((1.0f / MIN_EYE_DIST_M) - (1.0f / screenDistM))
         val maxDeg = (maxRad * 180.0 / PI).toFloat()
         return maxDeg.coerceIn(0.0f, MAX_NEAR_PHI_DEG)
@@ -873,7 +873,7 @@ object DanmakuDepthMath {
 
     @JvmStatic
     fun maxFloatPctAtDist(screenDistM: Float): Float {
-        if (screenDistM <= MIN_EYE_DIST_M + 1e-4f) return 0.0f
+        if (!(screenDistM > MIN_EYE_DIST_M + 1e-4f)) return 0.0f
         val pctDist = (1.0f - (MIN_EYE_DIST_M / screenDistM)) * 100.0f
         val maxPhiRad = (MAX_NEAR_PHI_DEG * PI / 180.0).toFloat()
         val pctPhi = 100.0f * maxPhiRad / ((IPD_M / screenDistM) + maxPhiRad)

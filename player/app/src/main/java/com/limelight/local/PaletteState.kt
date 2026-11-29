@@ -1008,7 +1008,7 @@ class PaletteController(
         defaultSourceFormat = format
     }
 
-    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg, 1.2..12 m). */
+    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg, 0.5..12 m). */
     fun syncExternalScreen(fovDeg: Float, distM: Float) {
         global = global.copy(
             screenFovDeg = ScreenReadout.clampDistFov(fovDeg),
@@ -3109,7 +3109,8 @@ class PaletteController(
         )
 
         private val FOV_DETENTS = floatArrayOf(40f, 50f, 62f, 80f)
-        private val DIST_DETENTS = floatArrayOf(2.0f, 3.0f, 5.0f)
+        // 1.2 (the comfort line), 2, 3, 5 m: the native stick detents
+        private val DIST_DETENTS = ScreenReadout.DIST_DETENTS
 
         fun isFovDetent(fov: Float): Boolean = FOV_DETENTS.any { abs(fov - it) <= 0.5f }
         fun isDistDetent(dist: Float): Boolean = DIST_DETENTS.any { abs(dist - it) <= 0.05f }

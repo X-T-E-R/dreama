@@ -276,7 +276,7 @@ object PaletteStore {
         val rawFloatPct = store.getInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
         val quantizedFloatPct = ((rawFloatPct / 5f).roundToInt() * 5).coerceIn(0, 50)
         // R1: Read local playback screen dimensions from dedicated local keys (falling back to
-        // streaming global keys on first run) so local 1.2..12 m / 12..110 deg poses stay isolated.
+        // streaming global keys on first run) so local 0.5..12 m / 12..110 deg poses stay isolated.
         val hasLocalDims = store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING)
             || store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING)
         val localDistM: Float
@@ -400,7 +400,7 @@ object PaletteStore {
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide
-            // local poses (1.2..12 m, 12..110 deg) never contaminate PC streaming's global keys.
+            // local poses (0.5..12 m, 12..110 deg) never contaminate PC streaming's global keys.
             b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, distDm)
             b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)

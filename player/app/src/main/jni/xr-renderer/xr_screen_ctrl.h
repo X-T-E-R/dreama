@@ -38,7 +38,7 @@
 
 // Screen size (horizontal angular width, degrees) and detents (§6.12).
 // Size axis (stick X / size slider) keeps 30..90 deg; distance push (stick Y /
-// distance slider, C2) allows resulting angular width 12..110 deg across 1.2..12 m.
+// distance slider, C2) allows resulting angular width 12..110 deg across 0.5..12 m.
 #define SCREEN_FOV_MIN_DEG        30.0f
 #define SCREEN_FOV_MAX_DEG        90.0f
 #define SCREEN_DIST_FOV_MIN_DEG   12.0f
@@ -46,11 +46,16 @@
 #define SCREEN_FOV_DEFAULT_DEG    50.0f
 #define SCREEN_FOV_DETENT_COUNT   4
 
-// Screen viewing distance (metres, logarithmic scale) and detents (C2: 1.2..12.0 m)
-#define SCREEN_DIST_MIN_M         1.2f
+// Screen viewing distance for local playback (metres, logarithmic scale) and detents
+// (C2: 0.5..12.0 m). Below ~1.2 m vergence changes enough with distance to be felt (3 deg at
+// 1.2 m, 7 deg at 0.5 m), so pulling a small screen close reads as "near", not as "bigger".
+// 1.2 m, the former floor, stays as a detent with the haptic tick: a felt comfort line.
+// PC streaming keeps SCREEN_STREAM_DIST_MIN_M / MAX_M.
+#define SCREEN_DIST_MIN_M         0.5f
+#define SCREEN_DIST_COMFORT_M     1.2f
 #define SCREEN_DIST_MAX_M         12.0f
 #define SCREEN_DIST_DEFAULT_M     3.0f
-#define SCREEN_DIST_DETENT_COUNT  3
+#define SCREEN_DIST_DETENT_COUNT  4
 
 // Curvature below this threshold renders as a flat quad (§6.12)
 #define SCREEN_CURVE_EPS          0.005f
@@ -64,7 +69,8 @@
 
 // Full-deflection adjustment rates (F4: PICO-style screen adjust)
 // Size: 24 deg/s (30..90 deg in 2.5 s);
-// Distance: x1.7411011/s = 4^(1/2.5) (log scale: 1.5..6.0 m and 2.0..8.0 m in 2.5 s)
+// Distance: x1.7411011/s = 4^(1/2.5) (log scale: any 4x span, e.g. 2.0..8.0 m, in 2.5 s;
+// local 0.5..12 m end to end in 5.7 s, 0.5..1.2 m in 1.6 s)
 #define SCREEN_FOV_SPEED_DEG_S    24.0f
 #define SCREEN_DIST_LOG_RATE      1.7411011f
 
@@ -114,6 +120,13 @@
 #define SCREEN_READOUT_FOV_W_DEG   24.0f
 #define SCREEN_READOUT_FOV_H_DEG   2.8f
 #define SCREEN_READOUT_DROP_DEG    18.0f
+// The readout and the toast hang off the eyes nearer than any screen at the
+// old 1.2 m floor, and are drawn over the picture. A screen pulled nearer than
+// their 0.80 m (below ~0.94 m) brings them in to this fraction of its distance,
+// so they stay in front of the picture rather than behind what they cover
+// (待头显验证). Their angular size is kept.
+#define SCREEN_HEAD_UI_NEAR_FRAC   0.85f
+#define SCREEN_HEAD_UI_MIN_M       0.25f
 
 // G1: Controller-attached stick badge timing & geometry (local playback only)
 #define STICK_BADGE_DELAY_NS         120000000LL // 120 ms hold before appearing
@@ -448,8 +461,11 @@ float screenPhysicalRefFovDeg(float fovDeg, float distM);
 float screenTransportScaleForDistance(float screenWidth, float distM);
 // R9: Physical growth multiplier (>= 1.0) so subtitle text holds >= 0.6x chosen angular size on far pushes.
 float screenSubtitlePhysicalScale(float curFovDeg, float distM);
+// How far ahead of the eyes a head-locked readout or toast hangs (baseM) with
+// the screen screenViewerDistM from them: baseM, or in front of a nearer screen
+float screenHeadUiDistM(float baseM, float screenViewerDistM);
 // F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
-// Limited only by distance [1.2..12.0 m] and resulting angular width [12..110 deg].
+// Limited only by distance [0.5..12.0 m] and resulting angular width [12..110 deg].
 // Returns 1 if clamped against either distance or angular-width limit in the direction of movement.
 int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float targetDistM,
@@ -632,6 +648,14 @@ typedef struct {
     // The orientation the ease last wrote. Anything else turning the screen
     // in the meantime (recentre, the cog, a restore) ends the ease.
     XrQuaternionf lastOut;
+    // No local drag carries the screen nearer the head than the stick can put
+    // it, SCREEN_DIST_MIN_M. One picked up nearer than that (the head leant
+    // in) starts with that distance as its floor, so the grab opens without a
+    // jump, and the floor rises with the screen to SCREEN_DIST_MIN_M. offDir is
+    // the way from the head the screen last sat clear of the floor.
+    float floorM;
+    int offDirValid;
+    Vec3 offDir;
 } ScreenLevel;
 
 // The orientation a local drag squares the screen at pos up to
@@ -658,12 +682,19 @@ int screenLevelSettle(ScreenLevel* s, XrPosef* ioPose, int64_t nowNs);
 // Lands the ease at once, for a release nobody is watching (focus lost)
 void screenLevelSnap(ScreenLevel* s, XrPosef* ioPose, Vec3 head);
 
+// Holds a dragged screen's position *ioPos at least s->floorM from head. Inside
+// the floor it keeps its offset across offDir and is pushed out along offDir,
+// so it slides over the floor without a jump, and a hand that pulls it right
+// through the head leaves it on the side it was on. Returns 1 when it moved
+// the point.
+int screenLevelHoldOffHead(ScreenLevel* s, Vec3* ioPos, Vec3 head);
+
 // Local sphere drag: the screen orbits orbitCentre by the aim's turret turn at a
-// constant distance, squared up to headNow
+// constant distance, held off headNow (screenLevelHoldOffHead) and squared up to it
 XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAim,
                               XrPosef curAim, Vec3 orbitCentre, Vec3 headNow, int64_t nowNs);
 // Local bar drag: carried by the gaze hand, or riding on the aim by its turret
-// turn, squared up to headNow
+// turn, held off headNow (screenLevelHoldOffHead) and squared up to it
 void screenGrabMoveStepLevel(ScreenLevel* s, int grabByGaze, XrPosef grabScreen,
                              XrPosef grabAim, XrPosef curAim, Vec3 carry, float grabScale,
                              Vec3 headNow, int64_t nowNs,

@@ -1915,6 +1915,23 @@ class DanmakuEngineAndFetcherTest {
     }
 
     @Test
+    fun item3NearScreenFloatsNothingInsideTheComfortFloor() {
+        // At or inside the 1.5 m comfort floor (local playback now reaches 0.5 m) danmaku and
+        // subtitles sit on the screen plane: no float, never negative, never NaN
+        for (d in floatArrayOf(0.5f, 0.8f, 1.0f, 1.2f, 1.5f)) {
+            assertEquals(0.0f, DanmakuDepthMath.maxPhiAtDistDeg(d), 0.0f)
+            assertEquals(0.0f, DanmakuDepthMath.maxFloatPctAtDist(d), 0.0f)
+        }
+        assertEquals(0.0f, DanmakuDepthMath.maxPhiAtDistDeg(Float.NaN), 0.0f)
+        assertEquals(0.0f, DanmakuDepthMath.maxFloatPctAtDist(Float.NaN), 0.0f)
+        assertTrue(DanmakuDepthMath.maxPhiAtDistDeg(2.0f) > 0.0f)
+        assertTrue(DanmakuDepthMath.maxFloatPctAtDist(2.0f) > 0.0f)
+        // Strips keep the angular layout they had at 1.2 m (3 / 1.2 = 2.5 was already the cap)
+        assertEquals(2.5f, DanmakuDepthMath.stripDistanceScale(0.5f), 1e-5f)
+        assertEquals(2.5f, DanmakuDepthMath.stripDistanceScale(1.2f), 1e-5f)
+    }
+
+    @Test
     fun partBSurroundDanmakuRadiusVerticalTravelTimeEndFadesAndFixedPlacement() {
         // 1. Band radius rule (R6): R = clamp(screenDist - 0.4, 0.8, 1.8)
         assertEquals(1.6f, DanmakuDepthMath.surroundRadiusM(2.0f), 1e-4f)
@@ -1925,6 +1942,8 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(1.2f), 1e-4f)
         assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(1.0f), 1e-4f)
         assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(0.8f), 1e-4f)
+        // Item 3: a local screen pulled in to 0.5 m keeps the band at its 0.8 m minimum
+        assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(0.5f), 1e-4f)
 
         // 2. Vertical placement vs screen bottom (centred, raised, lowered, extreme low clamped -50 deg)
         val centred = DanmakuDepthMath.computeSurroundVerticalBounds(-14.0625f, rows = 3, fontDeg = 1.4f)
