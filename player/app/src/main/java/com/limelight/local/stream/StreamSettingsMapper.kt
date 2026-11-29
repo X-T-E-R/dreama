@@ -421,6 +421,10 @@ object StreamSettingsMapper {
     const val KEY_SCREEN_DISTANCE = PreferenceConfiguration.VR_DISTANCE_PREF_STRING
     const val KEY_LOCAL_SCREEN_SIZE = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING
     const val KEY_LOCAL_SCREEN_DISTANCE = PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING
+    // 2D Settings sets decimetre defaults, so the finer centimetre keys the player writes go
+    // with any decimetre key written here, or one that still rounds to it would stand
+    const val KEY_LOCAL_SCREEN_SIZE_CM = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING
+    const val KEY_LOCAL_SCREEN_DISTANCE_CM = PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING
     const val KEY_CURVATURE = PreferenceConfiguration.VR_CURVATURE_PREF_STRING
     const val KEY_SCREEN_FACE_VIEWER = PreferenceConfiguration.VR_SCREEN_FACE_VIEWER_PREF_STRING
     const val KEY_TRIGGER_SCREEN_ADJUST = PreferenceConfiguration.VR_TRIGGER_SCREEN_ADJUST_PREF_STRING
@@ -729,14 +733,14 @@ object StreamSettingsMapper {
     fun setScreenSize(store: PrefsStore, preset: ScreenSizePreset) {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, preset.decimeters)
-            b.putInt(KEY_LOCAL_SCREEN_SIZE, preset.decimeters)
+            LocalScreenDims.putSizeCm(b, preset.decimeters * 10)
         }
     }
 
     fun setScreenDistance(store: PrefsStore, preset: ScreenDistancePreset) {
         store.batch { b ->
             b.putInt(KEY_SCREEN_DISTANCE, preset.decimeters)
-            b.putInt(KEY_LOCAL_SCREEN_DISTANCE, preset.decimeters)
+            LocalScreenDims.putDistCm(b, preset.decimeters * 10)
         }
     }
 
@@ -761,13 +765,13 @@ object StreamSettingsMapper {
         val clampedFov = ScreenReadout.clampStreamFov(fovDeg)
         val flatWidthDm = (ScreenReadout.flatWidthMeters(clampedFov, distM) * 10f).roundToInt()
             .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
-        val localDistDm = store.getInt(KEY_LOCAL_SCREEN_DISTANCE, distDm)
-            .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
-        val localSizeDm = (ScreenReadout.flatWidthMeters(clampedFov, localDistDm / 10f) * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        // The local width for this angle at the local distance as it is stored, centimetres and
+        // all (a 0.54 m screen read as 0.5 m came back 33.4 deg for 30)
+        val localDistM = LocalScreenDims.distCm(store, distDm) / 100f
+        val localSizeM = ScreenReadout.flatWidthMeters(ScreenReadout.clampDistFov(clampedFov), localDistM)
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, flatWidthDm)
-            b.putInt(KEY_LOCAL_SCREEN_SIZE, localSizeDm)
+            LocalScreenDims.putSizeM(b, localSizeM)
         }
     }
 
@@ -790,25 +794,23 @@ object StreamSettingsMapper {
         val newSizeDm = (ScreenReadout.flatWidthMeters(fovDeg, newDistM) * 10f).roundToInt()
             .coerceIn(ScreenReadout.STREAM_MIN_SIZE_DM, ScreenReadout.STREAM_MAX_SIZE_DM)
 
-        val hasLocal = store.contains(KEY_LOCAL_SCREEN_DISTANCE) || store.contains(KEY_LOCAL_SCREEN_SIZE)
-        val localNewSizeDm = if (hasLocal) {
-            val prevLocalDistDm = store.getInt(KEY_LOCAL_SCREEN_DISTANCE, prevDistDm)
-                .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
-            val prevLocalSizeDm = store.getInt(KEY_LOCAL_SCREEN_SIZE, prevSizeDm)
-                .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        // The local angle kept, read from what is stored (centimetres and all), and its width
+        // at the new distance as written
+        val localNewSizeCm = if (LocalScreenDims.stored(store)) {
+            val prevLocalDistM = LocalScreenDims.distCm(store, prevDistDm) / 100f
+            val prevLocalSizeM = LocalScreenDims.sizeCm(store, prevSizeDm) / 100f
             val localFovDeg = ScreenReadout.clampDistFov(
-                ScreenReadout.fovDegFromFlatWidth(prevLocalSizeDm / 10f, prevLocalDistDm / 10f),
+                ScreenReadout.fovDegFromFlatWidth(prevLocalSizeM, prevLocalDistM),
             )
-            (ScreenReadout.flatWidthMeters(localFovDeg, newDistM) * 10f).roundToInt()
-                .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+            (ScreenReadout.flatWidthMeters(localFovDeg, newDistDm / 10f) * 100f).roundToInt()
         } else {
-            newSizeDm
+            newSizeDm * 10
         }
         store.batch { b ->
             b.putInt(KEY_SCREEN_DISTANCE, newDistDm)
             b.putInt(KEY_SCREEN_SIZE, newSizeDm)
-            b.putInt(KEY_LOCAL_SCREEN_DISTANCE, newDistDm)
-            b.putInt(KEY_LOCAL_SCREEN_SIZE, localNewSizeDm)
+            LocalScreenDims.putDistCm(b, newDistDm * 10)
+            LocalScreenDims.putSizeCm(b, localNewSizeCm)
         }
     }
 

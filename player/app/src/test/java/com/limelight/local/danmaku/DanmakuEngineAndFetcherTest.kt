@@ -33,6 +33,14 @@ import java.util.concurrent.atomic.AtomicLong
 @OptIn(ExperimentalCoroutinesApi::class)
 class DanmakuEngineAndFetcherTest {
 
+    private companion object {
+        // Subtitles under a 90 deg curved screen at 3 m reaching as low as 5.2 deg under its bottom
+        // did by the flat formula's height (58.7 deg): the picture as drawn is 50.1 deg tall, its
+        // bottom 4.3 deg higher, so the same stack reaches 9.5 deg under it. Native leaves 1 row
+        // (88 px) under that, the single-row case these fixtures are about.
+        const val SUB_LOW_RESERVE_DEG = 9.5f
+    }
+
     private class VirtualClock(var nowMs: Long = 0L) : DanmakuClock {
         override fun nowRealMs(): Long = nowMs
         fun advance(deltaMs: Long) {
@@ -1915,6 +1923,353 @@ class DanmakuEngineAndFetcherTest {
     }
 
     @Test
+    fun item3NearScreenFloatsNothingInsideTheComfortFloor() {
+        // At or inside the 1.5 m comfort floor (local playback now reaches 0.5 m) danmaku and
+        // subtitles sit on the screen plane: no float, never negative, never NaN
+        for (d in floatArrayOf(0.5f, 0.8f, 1.0f, 1.2f, 1.5f)) {
+            assertEquals(0.0f, DanmakuDepthMath.maxPhiAtDistDeg(d), 0.0f)
+            assertEquals(0.0f, DanmakuDepthMath.maxFloatPctAtDist(d), 0.0f)
+        }
+        assertEquals(0.0f, DanmakuDepthMath.maxPhiAtDistDeg(Float.NaN), 0.0f)
+        assertEquals(0.0f, DanmakuDepthMath.maxFloatPctAtDist(Float.NaN), 0.0f)
+        assertTrue(DanmakuDepthMath.maxPhiAtDistDeg(2.0f) > 0.0f)
+        assertTrue(DanmakuDepthMath.maxFloatPctAtDist(2.0f) > 0.0f)
+        // Strips keep the angular layout they had at 1.2 m (3 / 1.2 = 2.5 was already the cap)
+        assertEquals(2.5f, DanmakuDepthMath.stripDistanceScale(0.5f), 1e-5f)
+        assertEquals(2.5f, DanmakuDepthMath.stripDistanceScale(1.2f), 1e-5f)
+    }
+
+    @Test
+    fun nearScreenFallbackIsNativesLatchAndCarriesCommentsOverTheSwap() {
+        // Second review M2/S3: native chose band or strip from the held head distance, Kotlin from
+        // the palette's distance, so on the 1.2 m detent 1 mm of lean gave native the strip and
+        // Kotlin the band; and every swap native published wiped the comments on screen. Now
+        // native latches where the screen was put (in below 1.10 m, out at 1.2 m), publishes it
+        // (slot 30) and Kotlin takes it from there; a swap native makes carries comments over.
+        val vFov = DanmakuDepthMath.verticalFovDeg(50.0f, 16.0f / 9.0f)
+        val s = DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 2, sizeTier = TextSizeTier.MEDIUM)
+        fun resolve(d: Float, near: Boolean?) = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = vFov,
+            area = s.area,
+            fontDeg = s.fontAngularDeg(),
+            requestedOverhangDeg = s.overhangDeg,
+            requestedGapDeg = s.gapDeg,
+            requestedRows = s.rows,
+            screenDistM = d,
+            screenNear = near,
+        )
+        // The published state wins over Kotlin's distance either way; without one, the old reading
+        for (d in floatArrayOf(0.9f, 1.0999f, 1.15f, 1.1998f, 1.1999f, 1.2f, 1.3f, 3.0f)) {
+            val band = resolve(d, false)
+            assertEquals("d=$d", DanmakuPosition.SURROUND, band.effectivePos)
+            assertEquals("d=$d", 0, band.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR)
+            val strip = resolve(d, true)
+            assertEquals("d=$d", DanmakuPosition.ABOVE, strip.effectivePos)
+            assertTrue("d=$d", (strip.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+            assertEquals("d=$d", DanmakuDepthMath.surroundAutoTooNear(d), resolve(d, null).effectivePos != DanmakuPosition.SURROUND)
+            assertEquals(
+                "d=$d",
+                DanmakuDepthMath.computeDepthBands(0.0f, s.copy(position = DanmakuPosition.ABOVE), d),
+                DanmakuDepthMath.computeDepthBands(0.0f, s, d, screenNear = true),
+            )
+            assertEquals(
+                "d=$d",
+                DanmakuDepthMath.surroundNearFallbackPos(DanmakuPosition.SURROUND, false, d, false),
+                DanmakuPosition.SURROUND,
+            )
+        }
+        // A band the user placed is never swapped
+        assertEquals(
+            DanmakuPosition.SURROUND,
+            DanmakuDepthMath.surroundNearFallbackPos(DanmakuPosition.SURROUND, true, 0.9f, true),
+        )
+        assertEquals(
+            DanmakuPosition.ABOVE,
+            DanmakuDepthMath.surroundNearFallbackPos(DanmakuPosition.ABOVE, false, 3.0f, false),
+        )
+
+        fun nativeOf(near: Boolean, settings: DanmakuSettings = s): NativeDanmakuResolvedLayout {
+            val lay = resolve(1.2f, near)
+            return NativeDanmakuResolvedLayout(
+                layout = lay,
+                liveDrag = false,
+                reqPos = DanmakuPosition.SURROUND,
+                reqArea = settings.area,
+                reqRows = settings.rows,
+                reqFontDeg = settings.fontAngularDeg(),
+                reqOverhangDeg = settings.overhangDeg,
+                reqGapDeg = settings.gapDeg,
+                reqSurroundManual = false,
+                screenNear = near,
+            )
+        }
+
+        // The JNI contract carries it in slot 30; an array of the old 30 floats is refused
+        assertEquals(31, NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+        for (near in listOf(false, true)) {
+            val n = nativeOf(near)
+            val buf = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+            val l = n.layout
+            buf[0] = l.effectivePos.nativeCode.toFloat(); buf[1] = l.rows.toFloat(); buf[2] = l.trackCount.toFloat()
+            buf[3] = l.widthDeg; buf[4] = l.overhangDeg; buf[5] = l.minWidthDeg; buf[6] = l.maxWidthDeg
+            buf[7] = l.topElevDeg; buf[8] = l.botElevDeg; buf[9] = l.heightDeg; buf[10] = l.gapDeg
+            buf[11] = l.featherDeg; buf[12] = if (l.isViewerCylinder) 1.0f else 0.0f
+            buf[13] = l.clampMask.toFloat(); buf[14] = l.picOverlapTopFrac; buf[15] = l.picOverlapBotFrac
+            buf[16] = l.texW.toFloat(); buf[17] = l.texH.toFloat(); buf[18] = l.texMarginV
+            buf[19] = if (l.surroundManual) 1.0f else 0.0f; buf[20] = l.surroundAzOffsetDeg
+            buf[21] = l.surroundRadiusM; buf[22] = 0.0f
+            buf[23] = DanmakuPosition.SURROUND.nativeCode.toFloat(); buf[24] = s.area.ordinal.toFloat()
+            buf[25] = s.rows.toFloat(); buf[26] = s.fontAngularDeg(); buf[27] = s.overhangDeg
+            buf[28] = s.gapDeg; buf[29] = 0.0f
+            buf[30] = if (near) 1.0f else 0.0f
+            val decoded = NativeDanmakuResolvedLayout.fromNativeArray(buf)
+            assertNotNull(decoded)
+            assertEquals(near, decoded!!.screenNear)
+            assertTrue(decoded.matches(s))
+            assertNull(NativeDanmakuResolvedLayout.fromNativeArray(buf.copyOf(30)))
+        }
+
+        // The engine at Kotlin's own 1.2 m (where it read the band) while native has the strip
+        val clock = VirtualClock(0L)
+        val eng = DanmakuEngine(clock, deferSlotRelease = true)
+        eng.updateScreenContext(50.0f, 16.0f / 9.0f, 1.2f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        eng.updateSettings(s)
+        assertEquals(DanmakuPosition.SURROUND, eng.computeZoneLayout().effectivePos)
+        eng.applyNativeResolvedLayout(nativeOf(false))
+        eng.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 100L, "lane-0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(2L, 100L, "lane-1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        eng.step(0L)
+        clock.advance(100L)
+        eng.step(100L).newlySpawned.forEach { it.rasterized = true }
+        val before = eng.activeItems.map { it.runtimeId }.toSet()
+        assertEquals(2, before.size)
+
+        // Native swaps to the strip: the comments are carried over (before: all wiped)
+        assertTrue(eng.applyNativeResolvedLayout(nativeOf(true)))
+        val strip = eng.computeLayoutMetrics()
+        assertEquals(DanmakuPosition.ABOVE, strip.effectivePos)
+        val carried = eng.activeItems.filter { it.trackIndex < strip.scrollTrackCount }.map { it.runtimeId }.toSet()
+        assertEquals(eng.activeItems.map { it.runtimeId }.toSet(), carried)
+        assertEquals(before.filter { id -> eng.activeItems.any { it.runtimeId == id } }.toSet(), carried)
+        assertTrue("carried over, not wiped", carried.isNotEmpty())
+        val stripBands = eng.computeCurrentDepthBands()
+        assertEquals(DanmakuDepthMath.computeDepthBands(0.0f, s.copy(position = DanmakuPosition.ABOVE), 1.2f), stripBands)
+        for (it in eng.activeItems) {
+            assertEquals(stripBands.phiFor(it.layerBand), it.fixedPhiDeg, 1e-6f)
+            val pad = strip.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * strip.stripScale
+            val fs = if (stripBands.appliedSpreadPct > 0.1f) it.layerBand.fontScale() else 1.0f
+            assertEquals(strip.pitchDeg * fs, it.hNormInArea * pad, 1e-3f)
+        }
+
+        // A request native has not resolved yet (rows 3) is resolved with native's state, not
+        // Kotlin's 1.2 m: still the strip
+        val s3 = s.copy(rows = 3)
+        eng.updateSettings(s3)
+        val pending = eng.computeZoneLayout()
+        assertEquals(DanmakuPosition.ABOVE, pending.effectivePos)
+        assertTrue((pending.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+        eng.updateSettings(s)
+        assertEquals(DanmakuPosition.ABOVE, eng.computeZoneLayout().effectivePos)
+        assertTrue(eng.applyNativeResolvedLayout(nativeOf(false)))
+
+        // And back to the band, still carried
+        val band = eng.computeLayoutMetrics()
+        assertEquals(DanmakuPosition.SURROUND, band.effectivePos)
+        assertTrue(eng.activeItems.isNotEmpty())
+        assertTrue(eng.activeItems.all { it.runtimeId in carried && it.trackIndex < band.scrollTrackCount })
+        val bandBands = eng.computeCurrentDepthBands()
+        for (it in eng.activeItems) {
+            assertEquals(bandBands.phiFor(it.layerBand), it.fixedPhiDeg, 1e-6f)
+        }
+
+        // The user choosing another position still starts a fresh zone
+        eng.updateSettings(s.copy(position = DanmakuPosition.BELOW))
+        assertTrue(eng.activeItems.none { !it.isPreview })
+    }
+
+    @Test
+    fun nearScreenStartsInTheStateSavedWithThePlacement() {
+        // Third review NIT: native's latch began every session unseeded (the band at 1.15 m) while
+        // Kotlin read its 1.15 m against 1.2 m (the strip), so a saved 1.15 m screen came up as
+        // the strip here and swapped at native's first layout, and one left as the strip came back
+        // as the band. Now the state is saved with the placement, native restores it (native
+        // testSurroundNearLatchSurvivesARestart) and Kotlin's first layout starts from it.
+        assertEquals(1.10f, DanmakuDepthMath.SURROUND_NEAR_ENTER_M, 0f)
+        for (d in floatArrayOf(0.9f, 1.05f, 1.0999f, 1.10f, 1.15f, 1.1999f, 1.3f, 3.0f)) {
+            assertTrue("d=$d", DanmakuDepthMath.surroundNearStart(true, d))
+            assertFalse("d=$d", DanmakuDepthMath.surroundNearStart(false, d))
+            // Nothing saved: where native's unseeded latch starts
+            assertEquals("d=$d", d < 1.10f, DanmakuDepthMath.surroundNearStart(null, d))
+        }
+        assertFalse(DanmakuDepthMath.surroundNearStart(null, 0.0f))
+        assertFalse(DanmakuDepthMath.surroundNearStart(null, Float.NaN))
+
+        var beforeSwaps = 0
+        var afterSwaps = 0
+        for (saved in listOf<Boolean?>(true, false, null)) {
+            for (d in floatArrayOf(1.05f, 1.15f, 1.3f)) {
+                // What native starts in: the saved state, else its unseeded start
+                val nativeNear = saved ?: (d < 1.10f)
+                val wantPos = if (nativeNear) DanmakuPosition.ABOVE else DanmakuPosition.SURROUND
+                val palette = PaletteController(
+                    initialGlobal = GlobalPaletteSettings(
+                        danmakuPosition = DanmakuPosition.SURROUND,
+                        dmAboveRows = 2,
+                        screenDistM = d,
+                        screenNearSaved = saved,
+                    ),
+                )
+                val eng = DanmakuEngine(VirtualClock(0L), deferSlotRelease = true)
+                DanmakuContextSync.syncFromPalette(palette, eng, 1920, 1080, 0.0f, 0.0f, null, 0.0f, null)
+                val palLay = palette.computeCurrentZoneLayout()
+                val engLay = eng.computeZoneLayout()
+                assertEquals("saved=$saved d=$d", wantPos, palLay.effectivePos)
+                assertEquals("saved=$saved d=$d", wantPos, engLay.effectivePos)
+                assertEquals(nativeNear, (engLay.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+                val bandsBefore = eng.computeCurrentDepthBands()
+                // Before, Kotlin started from its distance against 1.2 m
+                if (DanmakuDepthMath.surroundAutoTooNear(d) != nativeNear) beforeSwaps++
+
+                // Native's first layout, in the same state: nothing changes position
+                val req = DanmakuSettings.fromGlobalPalette(palette.global)
+                fun nativeOf(near: Boolean) = NativeDanmakuResolvedLayout(
+                    layout = DanmakuDepthMath.resolveZoneLayout(
+                        requestedPos = DanmakuPosition.SURROUND,
+                        screenFovDeg = palette.global.screenFovDeg,
+                        screenVFovDeg = DanmakuDepthMath.verticalFovDeg(palette.global.screenFovDeg, 16.0f / 9.0f),
+                        area = req.area,
+                        fontDeg = req.fontAngularDeg(),
+                        requestedOverhangDeg = req.overhangDeg,
+                        requestedGapDeg = req.gapDeg,
+                        requestedRows = req.rows,
+                        screenDistM = d,
+                        screenNear = near,
+                    ),
+                    liveDrag = false,
+                    reqPos = DanmakuPosition.SURROUND,
+                    reqArea = req.area,
+                    reqRows = req.rows,
+                    reqFontDeg = req.fontAngularDeg(),
+                    reqOverhangDeg = req.overhangDeg,
+                    reqGapDeg = req.gapDeg,
+                    reqSurroundManual = false,
+                    screenNear = near,
+                )
+                eng.applyNativeResolvedLayout(nativeOf(nativeNear))
+                if (eng.computeZoneLayout().effectivePos != engLay.effectivePos) afterSwaps++
+                assertEquals(bandsBefore, eng.computeCurrentDepthBands())
+                palette.nativeDanmakuLayout = nativeOf(nativeNear)
+                if (palette.computeCurrentZoneLayout().effectivePos != palLay.effectivePos) afterSwaps++
+                // Once native has published, its state wins over the saved one
+                eng.applyNativeResolvedLayout(nativeOf(!nativeNear))
+                assertEquals(!nativeNear, eng.computeZoneLayout().effectivePos == DanmakuPosition.ABOVE)
+                palette.nativeDanmakuLayout = nativeOf(!nativeNear)
+                assertEquals(!nativeNear, palette.computeCurrentZoneLayout().effectivePos == DanmakuPosition.ABOVE)
+            }
+        }
+        println("near-screen start against native's first layout: swaps before $beforeSwaps after $afterSwaps")
+        assertTrue(beforeSwaps > 0)
+        assertEquals(0, afterSwaps)
+
+        // What is saved reaches the palette's settings from the prefs (PaletteStore.readGlobal)
+        val pose = "0.0,1.2,-1.15,0.0,0.0,0.0,1.0,1.0,0.0,0.0,1,0.0,1.2,0.0"
+        for ((suffix, want) in listOf(",1,1.15" to true, ",0,1.15" to false, "" to null)) {
+            val store = MapPrefsStore()
+            store.asSharedPreferences().edit()
+                .putString(com.limelight.preferences.PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, pose + suffix)
+                .apply()
+            assertEquals("suffix=$suffix", want, PaletteStore.readGlobal(store).screenNearSaved)
+        }
+        assertNull(PaletteStore.readGlobal(MapPrefsStore()).screenNearSaved)
+    }
+
+    @Test
+    fun automaticSurroundBandInFrontOfNearScreenFallsBackToAboveStripLikeNative() {
+        // The automatic band keeps its 0.8 m minimum radius, so in front of a screen nearer than
+        // 1.2 m it would sit less than the 0.4 m margin in front of the picture (behind it below
+        // 0.8 m). There it resolves as the ABOVE strip flagged DANMAKU_CLAMP_SURROUND_NEAR, as in
+        // native testSurroundBandDroppedInFrontOfNearScreen.
+        assertEquals(1.2f, DanmakuDepthMath.SURROUND_NEAR_SCREEN_M, 1e-6f)
+        var strips = 0
+        var bands = 0
+        for (i in 0..250) {
+            val d = 0.5f + 0.01f * i
+            val lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 50.0f,
+                screenVFovDeg = 28.125f,
+                requestedRows = 2,
+                screenDistM = d,
+            )
+            val near = d < 1.2f - 1e-4f
+            assertEquals("d=$d", near, DanmakuDepthMath.surroundAutoTooNear(d))
+            if (lay.effectivePos == DanmakuPosition.SURROUND) {
+                bands++
+                assertFalse("d=$d", near)
+                assertTrue("d=$d", d - lay.surroundRadiusM >= DanmakuDepthMath.SURROUND_SCREEN_MARGIN_M - 1e-5f)
+                assertEquals(0, lay.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR)
+            } else {
+                strips++
+                assertTrue("d=$d", near)
+                val above = DanmakuDepthMath.resolveZoneLayout(
+                    requestedPos = DanmakuPosition.ABOVE,
+                    screenFovDeg = 50.0f,
+                    screenVFovDeg = 28.125f,
+                    requestedRows = 2,
+                    screenDistM = d,
+                )
+                assertEquals("d=$d", above.copy(clampMask = above.clampMask or XrShared.DANMAKU_CLAMP_SURROUND_NEAR), lay)
+            }
+        }
+        assertEquals(70, strips)
+        assertEquals(181, bands)
+
+        // Unset distance reads as 3 m; a band the user placed keeps its radius
+        assertFalse(DanmakuDepthMath.surroundAutoTooNear(0.0f))
+        assertFalse(DanmakuDepthMath.surroundAutoTooNear(Float.NaN))
+        val manual = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenDistM = 0.6f,
+            surroundManual = true,
+            surroundElevDeg = -30.0f,
+            surroundRadiusM = 2.5f,
+        )
+        assertEquals(DanmakuPosition.SURROUND, manual.effectivePos)
+        assertEquals(2.5f, manual.surroundRadiusM, 1e-6f)
+
+        // A high near screen takes the usual ABOVE -> BELOW fallback, still flagged
+        val high = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = 40.0f,
+            requestedRows = 2,
+            screenDistM = 0.9f,
+        )
+        assertEquals(DanmakuPosition.BELOW, high.effectivePos)
+        assertTrue((high.clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_BELOW) != 0)
+        assertTrue((high.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+
+        // Depth bands follow the resolved strip, not the 0.8 m band radius
+        val auto = DanmakuSettings(position = DanmakuPosition.SURROUND)
+        val nearBands = DanmakuDepthMath.computeDepthBands(0.0f, auto, 0.9f)
+        assertEquals(DanmakuDepthMath.computeDepthBands(0.0f, auto.copy(position = DanmakuPosition.ABOVE), 0.9f), nearBands)
+        assertTrue(nearBands.farDistM > 0.85f && nearBands.farDistM <= 0.9f + 1e-4f)
+        assertEquals(1.1f, DanmakuDepthMath.computeDepthBands(0.0f, auto, 1.5f).farDistM, 1e-5f)
+        val placed = auto.copy(surroundManual = true, surroundRadiusM = 2.5f)
+        assertEquals(2.5f, DanmakuDepthMath.computeDepthBands(0.0f, placed, 0.9f).farDistM, 1e-6f)
+    }
+
+    @Test
     fun partBSurroundDanmakuRadiusVerticalTravelTimeEndFadesAndFixedPlacement() {
         // 1. Band radius rule (R6): R = clamp(screenDist - 0.4, 0.8, 1.8)
         assertEquals(1.6f, DanmakuDepthMath.surroundRadiusM(2.0f), 1e-4f)
@@ -1925,6 +2280,8 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(1.2f), 1e-4f)
         assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(1.0f), 1e-4f)
         assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(0.8f), 1e-4f)
+        // Item 3: a local screen pulled in to 0.5 m keeps the band at its 0.8 m minimum
+        assertEquals(0.8f, DanmakuDepthMath.surroundRadiusM(0.5f), 1e-4f)
 
         // 2. Vertical placement vs screen bottom (centred, raised, lowered, extreme low clamped -50 deg)
         val centred = DanmakuDepthMath.computeSurroundVerticalBounds(-14.0625f, rows = 3, fontDeg = 1.4f)
@@ -1935,7 +2292,18 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(-28.0f, raised[0], 1e-3f)
 
         val lowered = DanmakuDepthMath.computeSurroundVerticalBounds(-28.0f, rows = 3, fontDeg = 1.4f)
-        assertEquals(-32.0f, lowered[1], 1e-2f) // top stays >= 4 deg below screen bottom
+        // The top stays >= 4 deg below the screen bottom for the band levelled at any head yaw within
+        // the 10 deg gaze margin: exactly -32.0 deg 10 deg off its level azimuth (-32.43 at the gaze),
+        // the same numbers as native.
+        assertEquals(-32.43f, lowered[1], 1e-2f)
+        assertEquals(-35.41f, lowered[0], 1e-2f)
+        assertEquals(
+            -32.0f,
+            DanmakuDepthMath.surroundWorldElevAtAzimuth(
+                lowered[0], 0.5f * (lowered[1] - lowered[2]), DanmakuDepthMath.SURROUND_AUTO_GAZE_MARGIN_DEG,
+            ),
+            1e-2f,
+        )
         assertTrue(lowered[0] < -28.0f && lowered[0] > -50.0f)
 
         val extremeLow = DanmakuDepthMath.computeSurroundVerticalBounds(-48.0f, rows = 3, fontDeg = 1.4f)
@@ -2086,8 +2454,17 @@ class DanmakuEngineAndFetcherTest {
         assertEquals(0.0f, botItem.velNormPerSec, 1e-6f)
         assertTrue("BOTTOM fixed row must sit below TOP fixed row in the band", botItem.yNormInArea > topItem.yNormInArea)
 
-        // SCROLL enters at right end (1.0) and travels right->left (vel < 0) with zero pop-out
-        assertEquals(1.0f, scrollItem!!.xStartNorm, 1e-4f)
+        // SCROLL enters just beyond the right end (1.0 plus half its width times 1/k - 1, so its band-angle
+        // left edge starts outside the window at every head yaw) and travels right->left (vel < 0)
+        // with zero pop-out
+        val sm = engine.computeLayoutMetrics()
+        assertTrue(sm.laneCompression > 0.8f && sm.laneCompression < 1.0f)
+        assertEquals(
+            1.0f + 0.5f * scrollItem!!.wNorm * (1.0f / sm.laneCompression - 1.0f),
+            scrollItem.xStartNorm,
+            1e-5f,
+        )
+        assertTrue(scrollItem.xStartNorm > 1.0f && scrollItem.xStartNorm < 1.02f)
         assertTrue(scrollItem.velNormPerSec < 0.0f)
         assertEquals(0.0f, scrollItem.fixedPhiDeg, 1e-6f)
 
@@ -2312,17 +2689,20 @@ class DanmakuEngineAndFetcherTest {
             val expRows: Int,
             val expTexH: Int,
         )
+        // The curved ones at the vertical angle native's frame hands the danmaku (the picture as
+        // drawn, pictureVFovDeg): 90 deg at 3 m is 50.1 deg tall, not the flat formula's 58.7, so
+        // 4 rows fit under it, not 1 (test_overlay.c's probes, the same)
         val probes = listOf(
-            Probe("90deg curved 3m sub", 90.0f, 3.0f, true, 0.6f, 0.0f, 0.0f, 5.2f, 1, 88),
-            Probe("70deg curved 4.5m pitch10 sub", 70.0f, 4.5f, true, 0.6f, -10.0f, 10.0f, 4.5f, 3, 164),
+            Probe("90deg curved 3m sub", 90.0f, 3.0f, true, 0.6f, 0.0f, 0.0f, 5.2f, 4, 200),
+            Probe("70deg curved 4.5m pitch10 sub", 70.0f, 4.5f, true, 0.6f, -10.0f, 10.0f, 4.5f, 4, 200),
             Probe("110deg curved 2m no-sub", 110.0f, 2.0f, true, 0.6f, 0.0f, 0.0f, 0.0f, 3, 164),
             Probe("110deg curved 1.5m sub", 110.0f, 1.5f, true, 0.6f, 0.0f, 0.0f, 6.2f, 1, 88),
             Probe("flat 16:9 50deg 3m no-sub", 50.0f, 3.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 5, 240),
             Probe("flat 16:9 50deg 3m sub", 50.0f, 3.0f, false, 0.0f, 0.0f, 0.0f, 5.2f, 5, 240),
         )
         for (p in probes) {
-            val vFov = DanmakuDepthMath.verticalFovDeg(p.fovDeg, 16.0f / 9.0f)
             val radiusM = if (p.curved) DanmakuDepthMath.screenCurvatureRadius(p.distM, p.curve) else 0.0f
+            val vFov = DanmakuDepthMath.pictureVFovDeg(p.fovDeg, 16.0f / 9.0f, p.curved, radiusM, p.distM)
             val lay = DanmakuDepthMath.resolveZoneLayout(
                 requestedPos = DanmakuPosition.SURROUND,
                 screenFovDeg = p.fovDeg,
@@ -2417,16 +2797,18 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(eng.activeItems[idx].trackIndex, unpackedTrack)
         }
 
-        // Simulate native publishing a 1-row / 88px layout (e.g. subtitles appeared on 90 deg curved 3 m screen)
+        // Simulate native publishing a 1-row / 88px layout (e.g. subtitles appeared on 90 deg curved 3 m
+        // screen, reaching SUB_LOW_RESERVE_DEG under the picture as drawn)
         val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+        val r90c = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
         val nativeLay1 = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.SURROUND,
             screenFovDeg = 90.0f,
-            screenVFovDeg = vFov90,
+            screenVFovDeg = DanmakuDepthMath.pictureVFovDeg(90.0f, 16.0f / 9.0f, true, r90c, 3.0f),
             requestedRows = 5,
             fontDeg = 1.4f,
             screenDistM = 3.0f,
-            belowTopOffsetDeg = 5.2f,
+            belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             screenCurved = true,
             screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
         )
@@ -2590,10 +2972,11 @@ class DanmakuEngineAndFetcherTest {
             )
             val pLay90 = palette90.computeCurrentZoneLayout()
             val eLay90 = eng.computeZoneLayout()
-            assertEquals("Production sync: 90 deg curved 3 m sub palette rows", 1, pLay90.rows)
-            assertEquals("Production sync: 90 deg curved 3 m sub palette texH", 88, pLay90.texH)
-            assertEquals("Production sync: 90 deg curved 3 m sub engine rows", 1, eLay90.rows)
-            assertEquals("Production sync: 90 deg curved 3 m sub engine texH", 88, eLay90.texH)
+            // Native's values for these (must1ProbeConfigs, test_overlay.c's probes)
+            assertEquals("Production sync: 90 deg curved 3 m sub palette rows", 4, pLay90.rows)
+            assertEquals("Production sync: 90 deg curved 3 m sub palette texH", 200, pLay90.texH)
+            assertEquals("Production sync: 90 deg curved 3 m sub engine rows", 4, eLay90.rows)
+            assertEquals("Production sync: 90 deg curved 3 m sub engine texH", 200, eLay90.texH)
 
             // Pitched 70 deg curved 4.5 m with pitch 10 deg and subtitles through production sync:
             val palette70 = com.limelight.local.PaletteController(
@@ -2620,10 +3003,10 @@ class DanmakuEngineAndFetcherTest {
             )
             val pLay70 = palette70.computeCurrentZoneLayout()
             val eLay70 = eng.computeZoneLayout()
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette rows", 3, pLay70.rows)
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette texH", 164, pLay70.texH)
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine rows", 3, eLay70.rows)
-            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine texH", 164, eLay70.texH)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette rows", 4, pLay70.rows)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub palette texH", 200, pLay70.texH)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine rows", 4, eLay70.rows)
+            assertEquals("Production sync: 70 deg curved 4.5 m pitch 10 sub engine texH", 200, eLay70.texH)
         }
 
         // 2. Drag-release transition window: 5-row SURROUND, 90 deg curved 3 m with subtitles.
@@ -2662,7 +3045,8 @@ class DanmakuEngineAndFetcherTest {
             assertEquals("Baseline fallback without subtitle/roll info wants 5 rows", 5, eng.computeZoneLayout().rows)
 
             // Native adopts 1 row / 88 px (auto SURROUND)
-            val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
+            val r90c = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
+            val vFov90 = DanmakuDepthMath.pictureVFovDeg(90.0f, 16.0f / 9.0f, true, r90c, 3.0f)
             val lay1 = DanmakuDepthMath.resolveZoneLayout(
                 requestedPos = DanmakuPosition.SURROUND,
                 screenFovDeg = 90.0f,
@@ -2670,7 +3054,7 @@ class DanmakuEngineAndFetcherTest {
                 requestedRows = 5,
                 fontDeg = 1.4f,
                 screenDistM = 3.0f,
-                belowTopOffsetDeg = 5.2f,
+                belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
                 screenCurved = true,
                 screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
             )
@@ -2735,7 +3119,7 @@ class DanmakuEngineAndFetcherTest {
                 fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
                 stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
                 screenCurved = true, screenRadiusM = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f),
-                belowTopOffsetDeg = 5.2f,
+                belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             )
             eng.updateSettings(DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5))
             val m1 = eng.computeLayoutMetrics()
@@ -2782,8 +3166,8 @@ class DanmakuEngineAndFetcherTest {
 
     @Test
     fun round3PublishedRowCapRealDragSequenceGrowthRecoveryAndProductionHop() {
-        val vFov90 = DanmakuDepthMath.verticalFovDeg(90.0f, 16.0f / 9.0f)
         val r90 = DanmakuDepthMath.screenCurvatureRadius(3.0f, 0.6f)
+        val vFov90 = DanmakuDepthMath.pictureVFovDeg(90.0f, 16.0f / 9.0f, true, r90, 3.0f)
         val auto1Lay = DanmakuDepthMath.resolveZoneLayout(
             requestedPos = DanmakuPosition.SURROUND,
             screenFovDeg = 90.0f,
@@ -2791,7 +3175,7 @@ class DanmakuEngineAndFetcherTest {
             requestedRows = 5,
             fontDeg = 1.4f,
             screenDistM = 3.0f,
-            belowTopOffsetDeg = 5.2f,
+            belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             screenCurved = true,
             screenRadiusM = r90,
         )
@@ -2805,7 +3189,7 @@ class DanmakuEngineAndFetcherTest {
             requestedRows = 5,
             fontDeg = 1.4f,
             screenDistM = 3.0f,
-            belowTopOffsetDeg = 5.2f,
+            belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             surroundManual = true,
             surroundElevDeg = elevDeg,
             screenCurved = true,
@@ -2840,7 +3224,7 @@ class DanmakuEngineAndFetcherTest {
             eng.updateScreenContext(
                 fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
                 stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
-                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = 5.2f,
+                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             )
             val manual = DanmakuSettings(
                 position = DanmakuPosition.SURROUND, rows = 5,
@@ -2887,7 +3271,7 @@ class DanmakuEngineAndFetcherTest {
             eng.updateScreenContext(
                 fovDeg = 90.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
                 stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
-                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = 5.2f,
+                screenCurved = true, screenRadiusM = r90, screenPitchDeg = 0.0f, belowTopOffsetDeg = SUB_LOW_RESERVE_DEG,
             )
             val autoSettings = DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 5, surroundManual = false)
             eng.updateSettings(autoSettings)
@@ -2999,7 +3383,7 @@ class DanmakuEngineAndFetcherTest {
             val lastReported = floatArrayOf(Float.NaN, Float.NaN, Float.NaN)
             val inputState = FloatArray(XrShared.IN_SLOTS)
 
-            // Case A: 90 deg curved 3 m, elev 0, pitch 0, subtitle reserve 5.2 deg -> MUST resolve 1 / 88
+            // Case A: 90 deg curved 3 m, elev 0, pitch 0, subtitle reserve SUB_LOW_RESERVE_DEG -> MUST resolve 1 / 88
             var palette = com.limelight.local.PaletteController(
                 initialGlobal = com.limelight.local.GlobalPaletteSettings(
                     danmakuPosition = DanmakuPosition.SURROUND,
@@ -3033,9 +3417,9 @@ class DanmakuEngineAndFetcherTest {
 
             inputState[XrShared.IN_SCREEN_CENTER_ELEV_TENTHS] = 0.0f
             inputState[XrShared.IN_SCREEN_PITCH_TENTHS] = 0.0f
-            inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] = 52.0f // 5.2 deg
+            inputState[XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS] = SUB_LOW_RESERVE_DEG * 10.0f
             assertTrue(DanmakuLiveScreenGeometry.dispatchInputState(inputState, lastReported, listener))
-            assertEquals(5.2f, palette.belowSubtitleReserveDeg, 1e-4f)
+            assertEquals(SUB_LOW_RESERVE_DEG, palette.belowSubtitleReserveDeg, 1e-4f)
             assertEquals(1, palette.computeCurrentZoneLayout().rows)
             assertEquals(88, palette.computeCurrentZoneLayout().texH)
             assertEquals(1, eng.computeZoneLayout().rows)
@@ -3064,8 +3448,8 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(25.0f, palette.screenPitchDeg!!, 1e-4f)
             assertEquals(4.5f, palette.belowSubtitleReserveDeg, 1e-4f)
 
-            val vFov70 = DanmakuDepthMath.verticalFovDeg(70.0f, 16.0f / 9.0f)
             val r70 = DanmakuDepthMath.screenCurvatureRadius(4.5f, 0.6f)
+            val vFov70 = DanmakuDepthMath.pictureVFovDeg(70.0f, 16.0f / 9.0f, true, r70, 4.5f)
             val expWithPitchAndSub = DanmakuDepthMath.resolveZoneLayout(
                 requestedPos = DanmakuPosition.SURROUND,
                 screenFovDeg = 70.0f, screenVFovDeg = vFov70,
@@ -3093,6 +3477,155 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(expWithPitchAndSub.rows, eng.computeZoneLayout().rows)
             assertEquals(expWithPitchAndSub.texH, eng.computeZoneLayout().texH)
             assertEquals(expWithPitchAndSub.topElevDeg, eng.computeZoneLayout().topElevDeg, 1e-3f)
+        }
+    }
+
+    // ---- Surround band levelled at the head yaw: lane spacing in band angle at every head yaw ----
+
+    /** Band angle (deg, + = left) on band row latitude [phiDeg] of a band at centre elevation [eDeg] at world azimuth [azDeg] from the head yaw. */
+    private fun bandAngleForAzimuth(eDeg: Float, phiDeg: Float, azDeg: Double): Double {
+        val e = Math.toRadians(eDeg.toDouble())
+        val p = Math.toRadians(phiDeg.toDouble())
+        var target = azDeg
+        while (target > 180.0) target -= 360.0
+        while (target <= -180.0) target += 360.0
+        fun az(thDeg: Double): Double {
+            val t = Math.toRadians(thDeg)
+            val x = -Math.sin(t) * Math.cos(p)
+            val z = Math.sin(p) * Math.sin(e) - Math.cos(t) * Math.cos(p) * Math.cos(e)
+            return Math.toDegrees(Math.atan2(-x, -z))
+        }
+        var lo = -179.999
+        var hi = 179.999
+        repeat(60) {
+            val mid = 0.5 * (lo + hi)
+            if (az(mid) < target) lo = mid else hi = mid
+        }
+        return 0.5 * (lo + hi)
+    }
+
+    @Test
+    fun surroundScrollLanesKeepTheirGapInBandAngleAtEveryHeadYaw() {
+        for (elev in floatArrayOf(-50.0f, -28.0f, 0.0f, 40.0f)) {
+            val clock = VirtualClock(0L)
+            val eng = DanmakuEngine(clock)
+            eng.updateScreenContext(
+                fovDeg = 50.0f, aspect = 16.0f / 9.0f, distM = 3.0f,
+                stereoActive = false, sourceFormat = StereoSourceFormat.AUTO, contentPhiDeg = 0.0f,
+            )
+            eng.updateSettings(
+                DanmakuSettings(
+                    position = DanmakuPosition.SURROUND,
+                    rows = 1,
+                    sizeTier = TextSizeTier.MEDIUM,
+                    density = DanmakuDensity.DENSE,
+                    surroundManual = true,
+                    surroundAzOffsetDeg = 0.0f,
+                    surroundElevDeg = elev,
+                    surroundRadiusM = 1.8f,
+                ),
+            )
+            val m = eng.computeLayoutMetrics()
+            val z = m.zoneLayout!!
+            assertEquals(DanmakuPosition.SURROUND, m.effectivePos)
+            assertEquals(1, m.scrollTrackCount)
+            // Same formula as native overlaySurroundLaneCompression
+            val halfH = 0.5f * (z.topElevDeg - z.botElevDeg)
+            val outer = maxOf(abs(z.topElevDeg), abs(z.botElevDeg))
+            val expectK = (Math.cos(Math.toRadians(outer.toDouble())) / Math.cos(Math.toRadians(halfH.toDouble())))
+                .toFloat().coerceIn(0.05f, 1.0f)
+            assertEquals(expectK, m.laneCompression, 1e-5f)
+            if (elev == -28.0f) assertTrue(m.laneCompression > 0.84f && m.laneCompression < 0.9f)
+            if (elev == 0.0f) assertEquals(1.0f, m.laneCompression, 1e-5f)
+            // Elsewhere the lane rule is the old one (k = 1)
+            assertEquals(1.0f, eng.scrollEntryXNorm(m.copy(laneCompression = 1.0f), 0.2f), 0.0f)
+
+            val texts = listOf("环绕弹幕间距", "短", "这是一条比较长的环绕弹幕评论", "第四条", "间距保持")
+            eng.ingestWindowItems(
+                (0 until 120).map { i ->
+                    DanmakuRawItem(i.toLong() + 1L, 100L + 100L * i, texts[i % texts.size], mode = DanmakuMode.SCROLL)
+                },
+                0,
+            )
+            val spawned = ArrayList<ActiveDanmakuItem>()
+            var media = 0L
+            while (media < 14_000L) {
+                eng.step(media)
+                for (it in eng.activeItems) {
+                    if (!it.isPreview && it.mode == DanmakuMode.SCROLL && spawned.none { s -> s.runtimeId == it.runtimeId }) {
+                        spawned.add(it)
+                    }
+                }
+                clock.advance(50L)
+                media += 50L
+            }
+            assertTrue("several comments share the lane at elev=$elev", spawned.size >= 3)
+            val headYaws = doubleArrayOf(0.0, 30.0, -30.0, 90.0, -90.0, 180.0, 15.0, -60.0, 75.0)
+            val phis = floatArrayOf(halfH, 0.0f, -halfH)
+            for (i in 1 until spawned.size) {
+                val a = spawned[i - 1]
+                val b = spawned[i]
+                assertEquals(eng.scrollEntryXNorm(m, b.wNorm), b.xStartNorm, 1e-6f)
+                val t0 = b.spawnRealMs
+                for (dtMs in 0L..12_000L step 250L) {
+                    val xa = a.xNormAt(t0 + dtMs) + 0.5f * a.wNorm
+                    val xb = b.xNormAt(t0 + dtMs) + 0.5f * b.wNorm
+                    for (psi in headYaws) {
+                        for (phi in phis) {
+                            // Content x -> world azimuth from the head yaw (150 deg window centred ahead)
+                            val thA = bandAngleForAzimuth(elev, phi, (0.5 - xa) * 150.0 - psi)
+                            val thB = bandAngleForAzimuth(elev, phi, (0.5 - xb) * 150.0 - psi)
+                            var gapDeg = (thA - 75.0 * a.wNorm) - (thB + 75.0 * b.wNorm)
+                            while (gapDeg > 180.0) gapDeg -= 360.0
+                            while (gapDeg < -180.0) gapDeg += 360.0
+                            assertTrue(
+                                "band gap $gapDeg < ${m.gapDeg} at elev=$elev psi=$psi phi=$phi t=$dtMs",
+                                gapDeg >= m.gapDeg - 0.02,
+                            )
+                            if (dtMs == 0L) {
+                                // B enters fully outside the window's right edge (content x = 1)
+                                val edge = bandAngleForAzimuth(elev, phi, -75.0 - psi)
+                                var d = edge - (thB + 75.0 * b.wNorm)
+                                while (d > 180.0) d -= 360.0
+                                while (d < -180.0) d += 360.0
+                                assertTrue("entry inside the window at elev=$elev psi=$psi", d >= -0.02)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // NIT 2: the picture's vertical angle the engine lays the band out against is the one native
+    // draws (overlayPictureVFovDeg): on a curved screen its drawn height, not the flat formula off
+    // its horizontal angle (3..17% more). Native values from test_overlay.c's
+    // testPictureVFovTableAndInsideBox: the local screen at size S and curve c placed at 3 m,
+    // seen from d (radius, the angle it subtends there, the vertical angle as drawn)
+    @Test
+    fun pictureVFovMatchesNativeOnCurvedScreens() {
+        data class Row(val d: Float, val r: Float, val fov: Float, val vfov: Float)
+        val rows = listOf(
+            Row(3.0f, 10.0f, 50.000004f, 28.612137f), // S 50, c 0.3
+            Row(3.0f, 3.0f, 70.0f, 37.926643f), // S 70, c 1.0
+            Row(6.0f, 5.0f, 36.324440f, 20.167101f), // S 70, c 0.6, pushed to 6 m
+            Row(3.0f, 5.0f, 89.999992f, 50.109962f), // S 90, c 0.6
+            Row(6.0f, 3.0f, 44.999996f, 24.912447f), // S 90, c 1.0, pushed past its radius
+            Row(1.5f, 3.0f, 92.254486f, 52.290428f), // S 50, c 1.0, pulled in to 1.5 m
+            Row(3.0f, 10.0f, 89.999992f, 53.289112f), // S 90, c 0.3
+        )
+        for (row in rows) {
+            val v = DanmakuDepthMath.pictureVFovDeg(row.fov, 16.0f / 9.0f, true, row.r, row.d)
+            assertEquals("curved r=${row.r} d=${row.d} fov=${row.fov}", row.vfov, v, 2e-3f)
+            val flat = DanmakuDepthMath.verticalFovDeg(row.fov, 16.0f / 9.0f)
+            assertTrue("flat formula $flat vs $v", flat > v * 1.02f && flat < v * 1.18f)
+        }
+        // Flat, or nothing to curve it by: the flat formula
+        for (fov in listOf(30.0f, 50.0f, 70.0f, 90.0f, 120.0f)) {
+            val flat = DanmakuDepthMath.verticalFovDeg(fov, 16.0f / 9.0f)
+            assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, false, 5.0f, 3.0f), 0.0f)
+            assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, true, 0.0f, 3.0f), 0.0f)
+            assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, true, 5.0f, 0.0f), 0.0f)
         }
     }
 }

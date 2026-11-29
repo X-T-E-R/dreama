@@ -342,6 +342,10 @@ data class GlobalPaletteSettings(
     val danmakuBackingMode: DanmakuBackingMode = DanmakuBackingMode.AUTO,
     val danmakuShadowOn: Boolean = false,
     val debugLiftInsideCap: Boolean = false,
+    // The near-screen state saved with the screen's placement (PaletteStore.readSavedScreenNear;
+    // null where none was): what the automatic band's near-screen fallback starts from until
+    // native publishes its own. The renderer's to save, never saved from here.
+    val screenNearSaved: Boolean? = null,
 ) {
     fun activeDanmakuOverhangDeg(): Float = when (danmakuPosition) {
         DanmakuPosition.CROSS -> dmCrossOverhangDeg
@@ -597,7 +601,6 @@ class PaletteController(
             return nativeLay.layout
         }
         val aspect = videoAspect.coerceIn(0.5f, 4.0f)
-        val vFov = DanmakuDepthMath.verticalFovDeg(global.screenFovDeg, aspect)
         val roomOn = global.environment == PaletteEnvironment.THEATER
         val curve = global.screenCurvaturePct / 100.0f
         val effCurved = cylinderSupported && !roomOn && curve > DanmakuDepthMath.SCREEN_CURVE_EPS
@@ -606,6 +609,8 @@ class PaletteController(
         } else {
             0.0f
         }
+        // As native draws the picture (overlayPictureVFovDeg), curved too: the engine reads the same
+        val vFov = DanmakuDepthMath.pictureVFovDeg(global.screenFovDeg, aspect, effCurved, screenRadiusM, global.screenDistM)
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = global.danmakuPosition,
             screenFovDeg = global.screenFovDeg,
@@ -627,6 +632,8 @@ class PaletteController(
             surroundRadiusM = global.dmSurroundRadiusM,
             screenCurved = effCurved,
             screenRadiusM = screenRadiusM,
+            screenNear = nativeLay?.screenNear
+                ?: DanmakuDepthMath.surroundNearStart(global.screenNearSaved, global.screenDistM),
         )
     }
 
@@ -638,6 +645,8 @@ class PaletteController(
             contentPhiDeg = effContent,
             settings = DanmakuSettings.fromGlobalPalette(global),
             screenDistM = global.screenDistM,
+            screenNear = nativeDanmakuLayout?.screenNear
+                ?: DanmakuDepthMath.surroundNearStart(global.screenNearSaved, global.screenDistM),
         )
     }
 
@@ -1015,7 +1024,7 @@ class PaletteController(
         defaultSourceFormat = format
     }
 
-    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg, 1.2..12 m). */
+    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg, 0.5..12 m). */
     fun syncExternalScreen(fovDeg: Float, distM: Float) {
         global = global.copy(
             screenFovDeg = ScreenReadout.clampDistFov(fovDeg),
@@ -3131,7 +3140,8 @@ class PaletteController(
         )
 
         private val FOV_DETENTS = floatArrayOf(40f, 50f, 62f, 80f)
-        private val DIST_DETENTS = floatArrayOf(2.0f, 3.0f, 5.0f)
+        // 1.2 (the comfort line), 2, 3, 5 m: the native stick detents
+        private val DIST_DETENTS = ScreenReadout.DIST_DETENTS
 
         fun isFovDetent(fov: Float): Boolean = FOV_DETENTS.any { abs(fov - it) <= 0.5f }
         fun isDistDetent(dist: Float): Boolean = DIST_DETENTS.any { abs(dist - it) <= 0.05f }

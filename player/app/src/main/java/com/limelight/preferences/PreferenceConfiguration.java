@@ -69,10 +69,13 @@ public class PreferenceConfiguration {
     public static final String VR_HEAD_LOCKED_PREF_STRING = "checkbox_vr_head_locked";
     public static final String VR_DISTANCE_PREF_STRING = "seekbar_vr_distance";
     public static final String VR_SCREEN_SIZE_PREF_STRING = "seekbar_vr_screen_size";
-    // R1: Separate local-playback screen dimension keys (1.2..12 m, 12..110 deg, max 36 m) so
+    // R1: Separate local-playback screen dimension keys (0.5..12 m, 12..110 deg, max 36 m) so
     // wide local distance pushes never contaminate PC streaming's 2..8 m / 30..90 deg / 16 m keys.
     public static final String VR_LOCAL_DISTANCE_PREF_STRING = "vr_local_distance";
     public static final String VR_LOCAL_SCREEN_SIZE_PREF_STRING = "vr_local_screen_size";
+    // The same two in centimetres, written beside them (ScreenReadout.localCentimetres)
+    public static final String VR_LOCAL_DISTANCE_CM_PREF_STRING = "vr_local_distance_cm";
+    public static final String VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING = "vr_local_screen_size_cm";
     public static final String VR_CURVATURE_PREF_STRING = "seekbar_vr_curvature";
     public static final String VR_SCREEN_FACE_VIEWER_PREF_STRING = "checkbox_vr_screen_face_viewer";
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
@@ -381,6 +384,9 @@ public class PreferenceConfiguration {
     // R1: Local playback dimensions in tenths of a meter (separate keys, fallback to global)
     public int vrLocalDistance;
     public int vrLocalScreenSize;
+    // The same in centimetres, what local playback places the screen at
+    public int vrLocalDistanceCm;
+    public int vrLocalScreenSizeCm;
     // 0 to 100
     public int vrCurvature;
     // G2: Whether the screen tilts in pitch+yaw to face the viewer (default true; false = always vertical)
@@ -817,24 +823,19 @@ public class PreferenceConfiguration {
     }
 
     /**
-     * R1: Persists local-playback screen distance and flat-equivalent width (decimetres) to
-     * dedicated local keys (1.2..12.0 m, 12..110 deg, <= 36.0 m) without touching PC streaming prefs.
+     * R1: Persists local-playback screen distance and flat-equivalent width (decimetres, and
+     * centimetres beside them) to dedicated local keys (0.5..12.0 m, 12..110 deg, <= 36.0 m) without touching PC streaming prefs.
      */
     public static void saveLocalScreenDimensions(SharedPreferences prefs,
                                                  float fovDeg, float distM) {
         float clampedDist = com.limelight.binding.video.ScreenReadout.clampDist(distM);
         float clampedFov = com.limelight.binding.video.ScreenReadout.clampDistFov(fovDeg);
-        int distDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM,
-                        Math.round(clampedDist * 10.0f)));
         float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(clampedFov, clampedDist);
-        int sizeDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM,
-                        Math.round(flatW * 10.0f)));
-        prefs.edit()
-                .putInt(VR_LOCAL_DISTANCE_PREF_STRING, distDm)
-                .putInt(VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
-                .apply();
+        // Both keys of each through the one accessor the palette and 2D Settings use
+        SharedPreferences.Editor editor = prefs.edit();
+        com.limelight.local.stream.LocalScreenDims.putDistM(editor, clampedDist);
+        com.limelight.local.stream.LocalScreenDims.putSizeM(editor, flatW);
+        editor.apply();
     }
 
     /** Head aim's pixels a degree as stored, held to its lane. */
@@ -1588,16 +1589,10 @@ public class PreferenceConfiguration {
         config.vrHeadLocked = prefs.getBoolean(VR_HEAD_LOCKED_PREF_STRING, DEFAULT_VR_HEAD_LOCKED);
         config.vrDistance = prefs.getInt(VR_DISTANCE_PREF_STRING, DEFAULT_VR_DISTANCE);
         config.vrScreenSize = prefs.getInt(VR_SCREEN_SIZE_PREF_STRING, DEFAULT_VR_SCREEN_SIZE);
-        int rawLocalDist = prefs.contains(VR_LOCAL_DISTANCE_PREF_STRING)
-                ? prefs.getInt(VR_LOCAL_DISTANCE_PREF_STRING, config.vrDistance)
-                : config.vrDistance;
-        int rawLocalSize = prefs.contains(VR_LOCAL_SCREEN_SIZE_PREF_STRING)
-                ? prefs.getInt(VR_LOCAL_SCREEN_SIZE_PREF_STRING, config.vrScreenSize)
-                : config.vrScreenSize;
-        config.vrLocalDistance = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM, rawLocalDist));
-        config.vrLocalScreenSize = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM, rawLocalSize));
+        config.vrLocalDistance = com.limelight.local.stream.LocalScreenDims.distDm(prefs, config.vrDistance);
+        config.vrLocalScreenSize = com.limelight.local.stream.LocalScreenDims.sizeDm(prefs, config.vrScreenSize);
+        config.vrLocalDistanceCm = com.limelight.local.stream.LocalScreenDims.distCm(prefs, config.vrDistance);
+        config.vrLocalScreenSizeCm = com.limelight.local.stream.LocalScreenDims.sizeCm(prefs, config.vrScreenSize);
         config.vrCurvature = clampCurvature(
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
         config.vrScreenFaceViewer = screenFaceViewerOn(prefs);

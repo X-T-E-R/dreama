@@ -79,8 +79,20 @@ float cylinderFit(float width, float radius);
 // one drawn, at cylinderFit's scale.
 int screenProject(XrPosef aim, XrPosef screen, float width, float height,
                   float radius, int curved, float* outU, float* outV);
+// Picking the screen (hover, click, grab): screenProject with the ray started
+// SCREEN_PICK_BACK_M behind the hand along it, so a screen pulled in nearer
+// than an outstretched arm (0.52 m flat, 0.49 m curved at a 0.5 m screen) can
+// still be picked once the hand has passed through its plane. Panels near the
+// hand keep screenProject.
+#define SCREEN_PICK_BACK_M 0.4f
+int screenPick(XrPosef aim, XrPosef screen, float width, float height,
+               float radius, int curved, float* outU, float* outV);
 Vec3 screenPoint(float u, float v, XrPosef screen, float width, float height,
                  float radius, int curved);
+// Whether end is ahead of the aim (along its -z) rather than level with or behind it. A hand
+// gone through a near screen's plane still picks it (screenPick), but the hit is then behind
+// the hand, and a ray drawn from the hand to it would run backwards.
+int beamEndAhead(XrPosef aim, Vec3 end);
 void curveLocal(Vec3* local, float radius, int curved, float* outYaw);
 
 #endif

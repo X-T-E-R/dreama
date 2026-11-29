@@ -70,6 +70,11 @@
 #define PALETTE_RAISE_DIST_MAX_ENTER_M      0.60f
 #define PALETTE_RAISE_DIST_MIN_EXIT_M       0.15f
 #define PALETTE_RAISE_DIST_MAX_EXIT_M       0.70f
+// In front of a near picture the far ends come in (paletteRaiseDistMaxEnterM); the near ends
+// come in with them so the entering window stays at least this deep (at 0.25 m it was 1.25 cm,
+// 0.20..0.2125 m), down to PALETTE_RAISE_DIST_FLOOR_M, the staying one keeping its margin
+#define PALETTE_RAISE_DIST_MIN_WINDOW_M     0.10f
+#define PALETTE_RAISE_DIST_FLOOR_M          0.10f
 #define PALETTE_RAISE_HAND_VEL_MAX_MS       0.35f
 #define PALETTE_RAISE_HAND_ANG_MAX_DEGS     90.0f
 #define PALETTE_RAISE_HEAD_ANG_MAX_DEGS     60.0f
@@ -243,6 +248,17 @@ typedef struct {
 
     int hasLastPinned;
     XrPosef pinnedPose;
+    // The picture's viewing distance when it can be near enough to matter
+    // (local playback, world locked, out of a room), else 0; set by the caller
+    // each frame. Whatever is shown in front of the face (the pinned palette, the
+    // one raised on the hand, one dragged about) stays in front of it,
+    // screenHeadUiDistM of it, as it is drawn over it.
+    float screenViewDistM;
+    // The pinned palette's size against its own: pulled in nearer than
+    // PALETTE_PIN_DIST_M in front of a near picture, it shrinks with the distance
+    // so it covers the same angle. 0 or 1 is its own size; one pinned where it
+    // stood (from the hand) keeps its own.
+    float pinScale;
 
     int animMode;
     int64_t animStartNs;
@@ -446,6 +462,18 @@ XrPosef paletteComputeHandPose(XrPosef gripPose, Vec3 headPos, int onRightHand,
                                XrQuaternionf* lpfOrient, int* lpfValid, float dt);
 XrPosef paletteComputeUprightPose(Vec3 position, Vec3 headPos);
 XrPosef paletteComputeBarOpenPose(XrPosef headPose);
+// The same at distM in front of the eyes
+XrPosef paletteComputeBarOpenPoseAt(XrPosef headPose, float distM);
+// How far in front of the eyes the pinned palette opens: PALETTE_PIN_DIST_M, or
+// nearer to stay in front of a near picture
+float palettePinDistM(const PaletteState* st);
+// The raise-to-show distance window, the entering and the staying limits,
+// brought in to stay in front of a near picture; the near ones come in with the far
+// ones so the window stays PALETTE_RAISE_DIST_MIN_WINDOW_M deep
+float paletteRaiseDistMaxEnterM(const PaletteState* st);
+float paletteRaiseDistMaxExitM(const PaletteState* st);
+float paletteRaiseDistMinEnterM(const PaletteState* st);
+float paletteRaiseDistMinExitM(const PaletteState* st);
 float paletteNormalAngleDeg(XrPosef palettePose, Vec3 headPos);
 float paletteGazeAngleDeg(XrPosef palettePose, XrPosef headPose);
 int paletteWithinReopenCone(XrPosef pinnedPose, XrPosef headPose);

@@ -1113,6 +1113,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->subtitleFloatAuto = 1;
     subtitleDepthReset(&ctx->subtitleDepth);
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
+    overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
     ctx->lastScreenFovDeg = 50.0f;
     ctx->lastScreenVFovDeg = 28.125f;
     overlayToastPlacementInit(&ctx->toastPlacement);
@@ -1607,6 +1608,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeWaitBeginFrame(JNIEnv* env, jo
     int64_t beginDoneNs = nowNs();
 
     ctx->renderFrameSeq++;
+    ctx->roomFrameNs = beginDoneNs;
     ctx->frameProf.curWaitNs = waitRetNs - waitStartNs;
     ctx->frameProf.curWaitToBeginNs = beginDoneNs - waitRetNs;
     ctx->frameProf.curBeginDoneNs = beginDoneNs;

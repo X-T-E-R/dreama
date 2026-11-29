@@ -38,7 +38,7 @@
 
 // Screen size (horizontal angular width, degrees) and detents (§6.12).
 // Size axis (stick X / size slider) keeps 30..90 deg; distance push (stick Y /
-// distance slider, C2) allows resulting angular width 12..110 deg across 1.2..12 m.
+// distance slider, C2) allows resulting angular width 12..110 deg across 0.5..12 m.
 #define SCREEN_FOV_MIN_DEG        30.0f
 #define SCREEN_FOV_MAX_DEG        90.0f
 #define SCREEN_DIST_FOV_MIN_DEG   12.0f
@@ -46,11 +46,16 @@
 #define SCREEN_FOV_DEFAULT_DEG    50.0f
 #define SCREEN_FOV_DETENT_COUNT   4
 
-// Screen viewing distance (metres, logarithmic scale) and detents (C2: 1.2..12.0 m)
-#define SCREEN_DIST_MIN_M         1.2f
+// Screen viewing distance for local playback (metres, logarithmic scale) and detents
+// (C2: 0.5..12.0 m). Below ~1.2 m vergence changes enough with distance to be felt (3 deg at
+// 1.2 m, 7 deg at 0.5 m), so pulling a small screen close reads as "near", not as "bigger".
+// 1.2 m, the former floor, stays as a detent with the haptic tick: a felt comfort line.
+// PC streaming keeps SCREEN_STREAM_DIST_MIN_M / MAX_M.
+#define SCREEN_DIST_MIN_M         0.5f
+#define SCREEN_DIST_COMFORT_M     1.2f
 #define SCREEN_DIST_MAX_M         12.0f
 #define SCREEN_DIST_DEFAULT_M     3.0f
-#define SCREEN_DIST_DETENT_COUNT  3
+#define SCREEN_DIST_DETENT_COUNT  4
 
 // Curvature below this threshold renders as a flat quad (§6.12)
 #define SCREEN_CURVE_EPS          0.005f
@@ -64,7 +69,8 @@
 
 // Full-deflection adjustment rates (F4: PICO-style screen adjust)
 // Size: 24 deg/s (30..90 deg in 2.5 s);
-// Distance: x1.7411011/s = 4^(1/2.5) (log scale: 1.5..6.0 m and 2.0..8.0 m in 2.5 s)
+// Distance: x1.7411011/s = 4^(1/2.5) (log scale: any 4x span, e.g. 2.0..8.0 m, in 2.5 s;
+// local 0.5..12 m end to end in 5.7 s, 0.5..1.2 m in 1.6 s)
 #define SCREEN_FOV_SPEED_DEG_S    24.0f
 #define SCREEN_DIST_LOG_RATE      1.7411011f
 
@@ -114,6 +120,15 @@
 #define SCREEN_READOUT_FOV_W_DEG   24.0f
 #define SCREEN_READOUT_FOV_H_DEG   2.8f
 #define SCREEN_READOUT_DROP_DEG    18.0f
+// The readout and the toast hang off the eyes nearer than any screen at the
+// old 1.2 m floor, and are drawn over the picture. A screen pulled nearer than
+// their 0.80 m (below ~0.94 m) brings them in to this fraction of its distance,
+// so they stay in front of the picture rather than behind what they cover
+// (待头显验证). Their angular size is kept. There is no comfort floor under
+// that: a head leaning in to a screen nearer than ~0.29 m would put a 0.25 m
+// floor behind the picture it is drawn over. Only the near plane holds it.
+#define SCREEN_HEAD_UI_NEAR_FRAC   0.85f
+#define SCREEN_HEAD_UI_MIN_M       0.05f
 
 // G1: Controller-attached stick badge timing & geometry (local playback only)
 #define STICK_BADGE_DELAY_NS         120000000LL // 120 ms hold before appearing
@@ -448,8 +463,11 @@ float screenPhysicalRefFovDeg(float fovDeg, float distM);
 float screenTransportScaleForDistance(float screenWidth, float distM);
 // R9: Physical growth multiplier (>= 1.0) so subtitle text holds >= 0.6x chosen angular size on far pushes.
 float screenSubtitlePhysicalScale(float curFovDeg, float distM);
+// How far ahead of the eyes a head-locked readout or toast hangs (baseM) with
+// the screen screenViewerDistM from them: baseM, or in front of a nearer screen
+float screenHeadUiDistM(float baseM, float screenViewerDistM);
 // F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
-// Limited only by distance [1.2..12.0 m] and resulting angular width [12..110 deg].
+// Limited only by distance [0.5..12.0 m] and resulting angular width [12..110 deg].
 // Returns 1 if clamped against either distance or angular-width limit in the direction of movement.
 int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float targetDistM,
@@ -463,6 +481,37 @@ float screenDistNorm(float distM);
 float screenDistanceFrom(XrPosef screenPose, Vec3 refPos);
 // T1: Canonical placed distance from the reference origin at eye height (0, 0, 0), ignoring head lean
 float screenPlacedDistanceFromOrigin(XrPosef screenPose);
+
+// Local playback's viewing distance as the overlays size against it (danmaku field of view,
+// subtitle scale, the transport bar's growth). The origin is wrong for it once the head is
+// off it: lying down, leaning, or after a drag held off the live head (±60% at 0.5 m with
+// the head 0.3 m off). The head's own distance breathes with every sway, so it is held:
+// it is taken afresh whenever the screen moves further than the band, carried along by the
+// screen's own change of distance on smaller moves (a 1 mm nudge moves it 1 mm, not to the
+// head's live distance), and otherwise follows only once the head has gone further than
+// SCREEN_VIEW_DIST_BAND_FRAC of it (at least SCREEN_VIEW_DIST_BAND_MIN_M) from what is held,
+// keeping that much play. Rooms, streaming and head-locked screens keep the origin's distance.
+#define SCREEN_VIEW_DIST_BAND_FRAC  0.06f
+#define SCREEN_VIEW_DIST_BAND_MIN_M 0.03f
+#define SCREEN_VIEW_DIST_MIN_M      0.25f
+typedef struct {
+    float heldM;
+    Vec3 screenPos;
+    int valid;
+} ScreenViewDist;
+float screenViewDistStep(ScreenViewDist* s, XrPosef screenPose, Vec3 viewer);
+
+// Where the screen was put, as a distance, for choices that must not follow the head's sway
+// (the automatic danmaku band's near-screen fallback): the stick's own distance while the
+// screen still sits exactly where the stick left it (so the 1.2 m detent reads 1.2 m whatever
+// the head did since), else the placement's distance from the origin.
+typedef struct {
+    Vec3 screenPos;
+    float distM;
+    int valid;
+} ScreenSetDist;
+void screenSetDistStamp(ScreenSetDist* s, XrPosef screenPose, float distM);
+float screenSetDistRead(const ScreenSetDist* s, XrPosef screenPose);
 
 // Continuous curvature radius R = D / c (0 when flat, c <= SCREEN_CURVE_EPS)
 float screenCurvatureRadius(float distM, float curve);
@@ -564,10 +613,22 @@ void screenApplyFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, 
 void screenRestorePoseOrientation(XrPosef* pose, Vec3 refPos, int faceActive,
                                   int hasExplicitPitch, float maxTiltRad,
                                   float* outTiltOffsetRad);
+// Puts back a saved placement exactly as it was last seen: the saved orientation is kept (a
+// drag squares the screen to the live head, so re-aiming it at the origin would swing it
+// round on every launch). Only the cog Tilt offset is read back, against the point it was
+// squared to (outFaceRef), saved with it. A placement saved without one (by main, with or
+// without the explicit pitch flag) is restored exactly as main does: re-aimed at the origin
+// (screenRestorePoseOrientation), the reference the origin. Nothing changes with faceActive 0.
+void screenRestoreSavedPose(XrPosef* pose, int faceActive, int hasExplicitPitch,
+                            int hasFaceRef, Vec3 savedFaceRef, float maxTiltRad,
+                            float* outTiltOffsetRad, Vec3* outFaceRef);
 // A1/A2: Applies live toggle of screenFaceViewer in local playback outside a room, preserving tilt offset & roll.
 void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int enabled);
 // A1/A2: Recentre keeps main's poseRecentred height & roll/tilt; when faceActive != 0 re-orients via shared helper.
 XrPosef screenRecentrePose(XrPosef screen, int faceActive);
+// The same, reading the cog Tilt offset against faceRef (the point the screen was last squared
+// to, see screenFaceRefAfterDrag) rather than the origin; the recentred screen faces the origin.
+XrPosef screenRecentrePoseFrom(XrPosef screen, int faceActive, Vec3 faceRef);
 // A1: Cog Tilt & Height helpers honoring screenFaceViewerActive (Tilt = offset on top of autoPitch; Height re-tilts).
 float screenCogReadTiltRad(XrPosef screenPose, Vec3 refPos, int faceActive, float maxTiltRad);
 void screenCogApplyTiltRad(XrPosef* screenPose, Vec3 refPos, int faceActive,
@@ -575,24 +636,169 @@ void screenCogApplyTiltRad(XrPosef* screenPose, Vec3 refPos, int faceActive,
 void screenCogApplyHeightY(XrPosef* screenPose, Vec3 refPos, int faceActive,
                            float newY, float* ioTiltOffsetRad);
 
-// Grip-on-screen sphere drag preserving distance from headPos and facing viewer
+// Grip-on-screen sphere drag preserving distance from headPos, yaw at headPos and the grab's
+// pitch and roll held. PC streaming's drag, exactly as on main (SCREEN_DRAG_HOLD).
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
-XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                               Vec3 headPos, float grabPitch, float grabRoll,
-                               int faceActive);
 
 // Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
 // facing viewer) AND refreshes screenPlacedDistM from the canonical reference origin (0, 0, 0).
+// PC streaming's bar drag, exactly as on main (SCREEN_DRAG_HOLD).
 void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                         Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
-void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                              Vec3 carry, float grabScale, Vec3 headPos,
-                              float grabPitch, float grabRoll, int faceActive,
-                              XrPosef* ioScreenPose, float* ioPlacedDistM);
-void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
+// The finish also stamps where the screen was put (ioSetDist, may be NULL) as its distance from
+// the head it was let go at: what the stick's readout starts from there, and so what the
+// near-screen latch reads, rather than the origin's, off by as much as the head is off it.
+void screenGrabMoveFinish(XrPosef screenPose, Vec3 head, float* ioPlacedDistM,
+                          ScreenSetDist* ioSetDist);
+
+// How a dragged screen is turned while it moves and once it is let go.
+// Local playback outside a room squares the screen up to the live head with no
+// roll, the same way a room hangs it on its wall: FACE (the "屏幕朝向我" setting,
+// on by default) also pitches it so its normal points at the head, LEVEL (that
+// setting off) keeps the pitch the grab started with, which is upright unless
+// the cog Tilt set one. PC streaming keeps main's drag (HOLD). A room pins the
+// screen to its wall and never drags it.
+#define SCREEN_DRAG_HOLD  0
+#define SCREEN_DRAG_LEVEL 1
+#define SCREEN_DRAG_FACE  2
+int screenDragOrientMode(int localMedia, int inRoom, int faceViewerPref);
+
+// The pitch a FACE drag stops at, just inside +/- 90 deg so yaw stays defined
+#define SCREEN_LEVEL_PITCH_MAX_RAD 1.52f
+// How long whatever the screen was turned by when it was grabbed (a cog Tilt or
+// Rotate, a head that moved since it was placed) takes to ease out, so the grab
+// never snaps it square. Smoothstep, so it leaves and lands at rest (待头显验证).
+#define SCREEN_LEVEL_EASE_NS 300000000LL
+// The drag turns the screen as the turret turns (heading about world up, then elevation, so
+// horizontal stays horizontal and wherever the aim goes and comes back the screen comes back
+// with it), the reading of it (on this side of the pole or over it) nearer the turn so far.
+// Near the poles, where the turret's heading swings round, the turn is instead carried by the
+// aim's own step each frame (the least rotation taking last frame's ray to this one's), so it
+// never moves faster than the aim there: carried alone with the aim within
+// SCREEN_LEVEL_TURN_POLE_LO (sin 10 deg) of straight up or down, stepping as the turret steps
+// past SCREEN_LEVEL_TURN_POLE_HI (sin 19.5 deg, so up to 70 deg elevation every drag is the
+// turret's), blended in between (smoothstep, the turret's
+// twist about the ray added in part). What carrying it near a pole leaves between the turn and
+// the turret (a pass 6 deg beside the pole, about 30 deg about the ray) is drawn in by at most
+// SCREEN_LEVEL_TURN_PULL of each step after; a drag that never goes near a pole is the turret's
+// throughout. Before, carried everywhere and only drawn toward the turret by that 0.4, a grab
+// off the screen centre twisted away as the aim swept sideways high up (a 90 deg round trip at
+// 50 deg left the centre 214 mm off).
+#define SCREEN_LEVEL_TURN_PULL    0.4f
+#define SCREEN_LEVEL_TURN_POLE_LO 0.1736f
+#define SCREEN_LEVEL_TURN_POLE_HI 0.3338f
+// The heading the screen squares up with follows the head's bearing from it at no more than
+// SCREEN_LEVEL_YAW_RATE (600 deg/s), and is held while the head is within
+// SCREEN_LEVEL_YAW_HOLD_IN (sin 6 deg) of straight below or above it, until it is past
+// SCREEN_LEVEL_YAW_HOLD_OUT (sin 9 deg): carried over the head the screen comes out the far side
+// turned round, and turns round at that rate (8.3 deg a frame at 72 Hz, a half turn in 0.3 s)
+// rather than in one frame, and a hand wobbling near the zenith never spins it (待头显验证).
+#define SCREEN_LEVEL_YAW_RATE     10.471976f
+#define SCREEN_LEVEL_YAW_HOLD_IN  0.1045f
+#define SCREEN_LEVEL_YAW_HOLD_OUT 0.1564f
+
+typedef struct {
+    // A local drag, or the end of its ease after the hand let go, owns the
+    // screen's orientation
+    int active;
+    int mode;
+    // LEVEL keeps the pitch the grab started with
+    float heldPitch;
+    // The drag's turn so far and the aim's ray it was last carried to (screenLevelTurn)
+    XrQuaternionf turn;
+    Vec3 turnAim;
+    int turnValid;
+    // The heading the screen squares up with, whether it is held over or under the head, when
+    // it was last stepped, and whether it is still turning toward the head's bearing
+    float faceYaw;
+    int yawHeld;
+    int64_t yawNs;
+    int yawPending;
+    // What the screen was turned by off its target at the grab, in the
+    // target's own frame, and when the ease out of it started
+    int easing;
+    int64_t startNs;
+    XrQuaternionf dev;
+    // Let go before the ease finished: it finishes toward the head where it
+    // was at the release, so the screen settles and then stays put
+    int released;
+    Vec3 head;
+    // The orientation the ease last wrote. Anything else turning the screen
+    // in the meantime (recentre, the cog, a restore) ends the ease.
+    XrQuaternionf lastOut;
+    // No local drag carries the screen nearer the head than the stick can put
+    // it, SCREEN_DIST_MIN_M. One picked up nearer than that (the head leant
+    // in) starts with that distance as its floor, so the grab opens without a
+    // jump, and the floor rises with the screen to SCREEN_DIST_MIN_M. offDir is
+    // the way from the head the screen last sat clear of the floor.
+    float floorM;
+    int offDirValid;
+    Vec3 offDir;
+} ScreenLevel;
+
+// The orientation a local drag squares the screen at pos up to
+XrQuaternionf screenLevelTarget(Vec3 pos, Vec3 head, int mode, float heldPitch,
+                                float fallbackYaw);
+// The aim's turn since the grab as a turret: its change of heading about world
+// up, then its change of elevation. The aim's twist about its own ray is left
+// out, so rolling the wrist moves nothing. `over` reads the same aim as having
+// gone on over (or under) the pole: heading turned round, elevation past 90 deg.
+XrQuaternionf screenAimTurret(XrQuaternionf grabAim, XrQuaternionf curAim, int over);
+// The turn a local drag gives the screen's offset this frame (see SCREEN_LEVEL_TURN_PULL).
+// NULL state: the turret as it stands.
+XrQuaternionf screenLevelTurn(ScreenLevel* s, XrQuaternionf grabAim, XrQuaternionf curAim);
+// Starts a local drag of the screen at `screen`, the head at `head`
+void screenLevelBegin(ScreenLevel* s, int mode, XrPosef screen, XrQuaternionf grabAim,
+                      Vec3 head, int64_t nowNs);
+// The orientation for a screen at pos this frame: the target with what is left
+// of the grab's deviation on top
+XrQuaternionf screenLevelOrient(ScreenLevel* s, Vec3 pos, Vec3 head, float fallbackYaw,
+                                int64_t nowNs);
+// The hand let go with the screen at `pose`, the head at `head`. Says whether
+// the ease or the turn toward the head's bearing is still running and needs
+// screenLevelSettle each frame (which says when it lands, to save that pose).
+int screenLevelRelease(ScreenLevel* s, XrPosef pose, Vec3 head);
+// Runs the rest of the ease after the release. Returns 1 on the frame it lands,
+// when the pose is worth saving again.
+int screenLevelSettle(ScreenLevel* s, XrPosef* ioPose, int64_t nowNs);
+// Lands the ease at once, for a release nobody is watching (focus lost), or for
+// anything that takes the screen over mid ease (hands locked, a room, recentre,
+// a corner resize), which would otherwise keep that frame's roll and tilt
+void screenLevelSnap(ScreenLevel* s, XrPosef* ioPose, Vec3 head);
+// The pose an ease running on s would land on, leaving s as it is: what an undo
+// snapshot should hold rather than one frame of the ease
+XrPosef screenLevelLandedPose(const ScreenLevel* s, XrPosef pose, Vec3 head);
+// Face viewer's reference point. A local drag squares the screen to the LIVE head, so once it
+// has the screen in FACE mode the point the screen faces is that head, not the placement
+// origin: cog Height, cog Tilt, the Tilt readout and the face toggle all work against it, so
+// touching them after a drag turns nothing and the readout reads 0. A restore, recentre or
+// reseed faces the origin again (the caller resets the reference to screenPlacementOrigin()).
+Vec3 screenFaceRefAfterDrag(const ScreenLevel* level, Vec3 prevRef, Vec3 headNow);
+
+// Holds a dragged screen's position *ioPos at least s->floorM from head. Inside
+// the floor it keeps its offset across offDir and is pushed out along offDir,
+// so it slides over the floor without a jump, and a hand that pulls it right
+// through the head leaves it on the side it was on. Returns 1 when it moved
+// the point.
+int screenLevelHoldOffHead(ScreenLevel* s, Vec3* ioPos, Vec3 head);
+
+// Local sphere drag: the screen orbits orbitCentre by the aim's turret turn at a
+// constant distance, held off headNow (screenLevelHoldOffHead) and squared up to it
+XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAim,
+                              XrPosef curAim, Vec3 orbitCentre, Vec3 headNow, int64_t nowNs);
+// A local drag whose aim dropped out this frame: the screen stays at pose's position (held
+// off headNow) and keeps squaring up to headNow while the ease clock runs, so the frame the
+// aim comes back continues the same ease instead of jumping by what it ran on meanwhile
+XrPosef screenLevelHoldPose(ScreenLevel* s, XrPosef pose, Vec3 headNow, int64_t nowNs);
+// Local bar drag: carried by the gaze hand, or riding on the aim by its turret
+// turn, held off headNow (screenLevelHoldOffHead) and squared up to it
+void screenGrabMoveStepLevel(ScreenLevel* s, int grabByGaze, XrPosef grabScreen,
+                             XrPosef grabAim, XrPosef curAim, Vec3 carry, float grabScale,
+                             Vec3 headNow, int64_t nowNs,
+                             XrPosef* ioScreenPose, float* ioPlacedDistM);
 
 // A7: Resolves which controller hand is holding trigger/grip on the picture so that
 // the same controller's stick adjusts the screen and hosts the stick badge (-1 if none).

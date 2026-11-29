@@ -10,7 +10,7 @@
 #endif
 
 const float SCREEN_FOV_DETENTS[SCREEN_FOV_DETENT_COUNT] = { 40.0f, 50.0f, 62.0f, 80.0f };
-const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT] = { 2.0f, 3.0f, 5.0f };
+const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT] = { SCREEN_DIST_COMFORT_M, 2.0f, 3.0f, 5.0f };
 
 static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -95,6 +95,17 @@ float screenTransportScaleForDistance(float screenWidth, float distM) {
     return scale > TRANSPORT_MAX_DIST_SCALE ? TRANSPORT_MAX_DIST_SCALE : scale;
 }
 
+float screenHeadUiDistM(float baseM, float screenViewerDistM) {
+    if (!(screenViewerDistM > 0.0f)) {
+        return baseM;
+    }
+    float inFront = SCREEN_HEAD_UI_NEAR_FRAC * screenViewerDistM;
+    if (inFront >= baseM) {
+        return baseM;
+    }
+    return inFront > SCREEN_HEAD_UI_MIN_M ? inFront : SCREEN_HEAD_UI_MIN_M;
+}
+
 float screenSubtitlePhysicalScale(float curFovDeg, float distM) {
     if (curFovDeg <= 1e-3f || distM <= 1e-3f) {
         return 1.0f;
@@ -116,7 +127,7 @@ int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float* outFovDeg, float* outDistM) {
     float fov0 = screenClampDistFov(curFovDeg);
     float d0 = screenClampDist(curDistM);
-    // C2 + A12: Distance push is limited ONLY by distance [1.2..12.0 m] and resulting
+    // C2 + A12: Distance push is limited ONLY by distance [0.5..12.0 m] and resulting
     // angular width [12..110 deg] (NOT the 30..90 deg size-axis clamp).
     if (targetDistM > d0 + 1e-6f && fov0 <= SCREEN_DIST_FOV_MIN_DEG + 1e-4f) {
         if (outFovDeg != NULL) *outFovDeg = SCREEN_DIST_FOV_MIN_DEG;
@@ -196,6 +207,84 @@ float screenDistanceFrom(XrPosef screenPose, Vec3 refPos) {
 float screenPlacedDistanceFromOrigin(XrPosef screenPose) {
     Vec3 origin = { 0.0f, 0.0f, 0.0f };
     return screenDistanceFrom(screenPose, origin);
+}
+
+float screenViewDistStep(ScreenViewDist* s, XrPosef screenPose, Vec3 viewer) {
+    Vec3 sp = { screenPose.position.x, screenPose.position.y, screenPose.position.z };
+    Vec3 off = vecSub(sp, viewer);
+    float d = sqrtf(vecDot(off, off));
+    if (s == NULL) {
+        return isfinite(d) && d > SCREEN_VIEW_DIST_MIN_M ? d : SCREEN_VIEW_DIST_MIN_M;
+    }
+    if (!isfinite(d)) {
+        return s->valid ? s->heldM : SCREEN_DIST_DEFAULT_M;
+    }
+    if (d < SCREEN_VIEW_DIST_MIN_M) {
+        d = SCREEN_VIEW_DIST_MIN_M;
+    }
+    if (!s->valid || !isfinite(s->heldM)) {
+        s->screenPos = sp;
+        s->heldM = d;
+        s->valid = 1;
+        return d;
+    }
+    float band = SCREEN_VIEW_DIST_BAND_FRAC * s->heldM;
+    if (band < SCREEN_VIEW_DIST_BAND_MIN_M) {
+        band = SCREEN_VIEW_DIST_BAND_MIN_M;
+    }
+    if (memcmp(&s->screenPos, &sp, sizeof(sp)) != 0) {
+        Vec3 step = vecSub(sp, s->screenPos);
+        float stepLen = sqrtf(vecDot(step, step));
+        if (!(stepLen <= band)) {
+            // Put somewhere else: the head's distance to it, exactly
+            s->screenPos = sp;
+            s->heldM = d;
+            return d;
+        }
+        // Nudged: what is held moves by as much as the screen's own move changed the
+        // distance from where the head is, so a stick push follows it exactly and a 1 mm
+        // nudge never snaps it to the head's live distance
+        Vec3 offOld = vecSub(s->screenPos, viewer);
+        float dOld = sqrtf(vecDot(offOld, offOld));
+        if (dOld < SCREEN_VIEW_DIST_MIN_M) {
+            dOld = SCREEN_VIEW_DIST_MIN_M;
+        }
+        s->screenPos = sp;
+        if (isfinite(dOld)) {
+            s->heldM += d - dOld;
+        }
+        if (s->heldM < SCREEN_VIEW_DIST_MIN_M) {
+            s->heldM = SCREEN_VIEW_DIST_MIN_M;
+        }
+    }
+    if (d > s->heldM + band) {
+        s->heldM = d - band;
+    }
+    else if (d < s->heldM - band) {
+        s->heldM = d + band;
+    }
+    return s->heldM;
+}
+
+void screenSetDistStamp(ScreenSetDist* s, XrPosef screenPose, float distM) {
+    if (s == NULL) {
+        return;
+    }
+    if (!isfinite(distM) || distM <= 0.0f) {
+        s->valid = 0;
+        return;
+    }
+    s->screenPos = (Vec3){ screenPose.position.x, screenPose.position.y, screenPose.position.z };
+    s->distM = distM;
+    s->valid = 1;
+}
+
+float screenSetDistRead(const ScreenSetDist* s, XrPosef screenPose) {
+    Vec3 sp = { screenPose.position.x, screenPose.position.y, screenPose.position.z };
+    if (s != NULL && s->valid && memcmp(&s->screenPos, &sp, sizeof(sp)) == 0) {
+        return s->distM;
+    }
+    return screenPlacedDistanceFromOrigin(screenPose);
 }
 
 float screenQuantizeCurve(float curve) {
@@ -606,6 +695,33 @@ void screenRestorePoseOrientation(XrPosef* pose, Vec3 refPos, int faceActive,
     screenApplyFaceViewerPose(pose, refPos, tiltOffset, 1);
 }
 
+void screenRestoreSavedPose(XrPosef* pose, int faceActive, int hasExplicitPitch,
+                            int hasFaceRef, Vec3 savedFaceRef, float maxTiltRad,
+                            float* outTiltOffsetRad, Vec3* outFaceRef) {
+    Vec3 ref = screenPlacementOrigin();
+    int ownRef = hasFaceRef && hasExplicitPitch
+            && isfinite(savedFaceRef.x) && isfinite(savedFaceRef.y) && isfinite(savedFaceRef.z);
+    if (ownRef) {
+        ref = savedFaceRef;
+    }
+    if (outFaceRef != NULL) {
+        *outFaceRef = ref;
+    }
+    if (pose == NULL || !faceActive) {
+        return;
+    }
+    if (!ownRef) {
+        // Saved without a reference (by main, or before the flag): re-aimed at the origin
+        // exactly as main restores it
+        screenRestorePoseOrientation(pose, ref, faceActive, hasExplicitPitch ? 1 : 0, maxTiltRad,
+                                     outTiltOffsetRad);
+        return;
+    }
+    if (outTiltOffsetRad != NULL) {
+        *outTiltOffsetRad = screenCogReadTiltRad(*pose, ref, 1, maxTiltRad);
+    }
+}
+
 void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int enabled) {
     if (pose == NULL) {
         return;
@@ -623,19 +739,33 @@ void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad,
 }
 
 XrPosef screenRecentrePose(XrPosef screen, int faceActive) {
+    return screenRecentrePoseFrom(screen, faceActive, screenPlacementOrigin());
+}
+
+XrPosef screenRecentrePoseFrom(XrPosef screen, int faceActive, Vec3 faceRef) {
     XrPosef out = poseRecentred(screen);
     if (!faceActive) {
         return out;
     }
     // A1: Keep main's poseRecentred height (out.position.y == screen.position.y) and preserve
     // the user's cog Tilt offset and Rotate roll while re-orienting via the shared facing helper.
+    // The offset is read against the point the screen faces now; the recentred screen faces the
+    // origin, where recentring puts the head.
     Vec3 refPos = screenPlacementOrigin();
     Vec3 oldPos = { screen.position.x, screen.position.y, screen.position.z };
     Vec3 newPos = { out.position.x, out.position.y, out.position.z };
-    float tiltOffset = screenPosePitch(screen.orientation) - screenAutoFacingPitch(oldPos, refPos);
+    float tiltOffset = screenPosePitch(screen.orientation) - screenAutoFacingPitch(oldPos, faceRef);
     float roll = screenPoseRoll(screen.orientation);
     out.orientation = screenComputeFacingOrientation(newPos, refPos, tiltOffset, roll, 0.0f);
     return out;
+}
+
+Vec3 screenFaceRefAfterDrag(const ScreenLevel* level, Vec3 prevRef, Vec3 headNow) {
+    if (level == NULL || !level->active || level->mode != SCREEN_DRAG_FACE
+            || !isfinite(headNow.x) || !isfinite(headNow.y) || !isfinite(headNow.z)) {
+        return prevRef;
+    }
+    return headNow;
 }
 
 float screenCogReadTiltRad(XrPosef screenPose, Vec3 refPos, int faceActive, float maxTiltRad) {
@@ -688,9 +818,8 @@ void screenCogApplyHeightY(XrPosef* screenPose, Vec3 refPos, int faceActive,
     screenPose->orientation = screenComputeFacingOrientation(newPos, refPos, tiltOffset, roll, fallbackYaw);
 }
 
-XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                               Vec3 headPos, float grabPitch, float grabRoll,
-                               int faceActive) {
+XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                         Vec3 headPos, float grabPitch, float grabRoll) {
     Vec3 offset = {
         grabScreen.position.x - headPos.x,
         grabScreen.position.y - headPos.y,
@@ -714,33 +843,18 @@ XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curA
     next.position.y = headPos.y + rotated.y;
     next.position.z = headPos.z + rotated.z;
 
-    if (faceActive) {
-        Vec3 refPos = screenPlacementOrigin();
-        Vec3 startPos = { grabScreen.position.x, grabScreen.position.y, grabScreen.position.z };
-        Vec3 pos = { next.position.x, next.position.y, next.position.z };
-        float tiltOffset = grabPitch - screenAutoFacingPitch(startPos, refPos);
-        next.orientation = screenComputeFacingOrientation(pos, refPos, tiltOffset, grabRoll,
-                                                          screenPoseYaw(grabScreen.orientation));
-    }
-    else {
-        float hx = headPos.x - next.position.x;
-        float hz = headPos.z - next.position.z;
-        if (hx * hx + hz * hz > 0.0025f) {
-            next.orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
-        }
+    float hx = headPos.x - next.position.x;
+    float hz = headPos.z - next.position.z;
+    if (hx * hx + hz * hz > 0.0025f) {
+        next.orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
     }
     return next;
 }
 
-XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                         Vec3 headPos, float grabPitch, float grabRoll) {
-    return screenSphereDragFacing(grabScreen, grabAim, curAim, headPos, grabPitch, grabRoll, 0);
-}
-
-void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                              Vec3 carry, float grabScale, Vec3 headPos,
-                              float grabPitch, float grabRoll, int faceActive,
-                              XrPosef* ioScreenPose, float* ioPlacedDistM) {
+void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
+                        Vec3 carry, float grabScale, Vec3 headPos,
+                        float grabPitch, float grabRoll,
+                        XrPosef* ioScreenPose, float* ioPlacedDistM) {
     if (ioScreenPose == NULL) {
         return;
     }
@@ -760,37 +874,473 @@ void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAi
         ioScreenPose->position.z = curAim.position.z + moved.z;
     }
 
-    if (faceActive) {
-        Vec3 refPos = screenPlacementOrigin();
-        Vec3 startPos = { grabScreen.position.x, grabScreen.position.y, grabScreen.position.z };
-        Vec3 pos = { ioScreenPose->position.x, ioScreenPose->position.y, ioScreenPose->position.z };
-        float tiltOffset = grabPitch - screenAutoFacingPitch(startPos, refPos);
-        ioScreenPose->orientation = screenComputeFacingOrientation(pos, refPos, tiltOffset, grabRoll,
-                                                                   screenPoseYaw(grabScreen.orientation));
-    }
-    else {
-        float hx = headPos.x - ioScreenPose->position.x;
-        float hz = headPos.z - ioScreenPose->position.z;
-        if (hx * hx + hz * hz > 0.0025f) {
-            ioScreenPose->orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
-        }
+    float hx = headPos.x - ioScreenPose->position.x;
+    float hz = headPos.z - ioScreenPose->position.z;
+    if (hx * hx + hz * hz > 0.0025f) {
+        ioScreenPose->orientation = orientFromYawPitchRoll(atan2f(hx, hz), grabPitch, grabRoll);
     }
     if (ioPlacedDistM != NULL) {
         *ioPlacedDistM = screenPlacedDistanceFromOrigin(*ioScreenPose);
     }
 }
 
-void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                        Vec3 carry, float grabScale, Vec3 headPos,
-                        float grabPitch, float grabRoll,
-                        XrPosef* ioScreenPose, float* ioPlacedDistM) {
-    screenGrabMoveStepFacing(grabByGaze, grabScreen, grabAim, curAim, carry, grabScale,
-                             headPos, grabPitch, grabRoll, 0, ioScreenPose, ioPlacedDistM);
-}
-
-void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM) {
+void screenGrabMoveFinish(XrPosef screenPose, Vec3 head, float* ioPlacedDistM,
+                          ScreenSetDist* ioSetDist) {
     if (ioPlacedDistM != NULL) {
         *ioPlacedDistM = screenPlacedDistanceFromOrigin(screenPose);
+    }
+    screenSetDistStamp(ioSetDist, screenPose, screenDistanceFrom(screenPose, head));
+}
+
+int screenDragOrientMode(int localMedia, int inRoom, int faceViewerPref) {
+    if (!localMedia) {
+        return SCREEN_DRAG_HOLD;
+    }
+    return (!inRoom && faceViewerPref) ? SCREEN_DRAG_FACE : SCREEN_DRAG_LEVEL;
+}
+
+XrQuaternionf screenLevelTarget(Vec3 pos, Vec3 head, int mode, float heldPitch,
+                                float fallbackYaw) {
+    // Straight over or under the head the heading toward it is noise, so the
+    // screen keeps the one it had (same 5 cm as main's drag)
+    float hx = head.x - pos.x;
+    float hz = head.z - pos.z;
+    float yaw = (hx * hx + hz * hz > 0.0025f) ? atan2f(hx, hz) : fallbackYaw;
+    float pitch = (mode == SCREEN_DRAG_FACE) ? screenAutoFacingPitch(pos, head) : heldPitch;
+    pitch = clampf(pitch, -SCREEN_LEVEL_PITCH_MAX_RAD, SCREEN_LEVEL_PITCH_MAX_RAD);
+    return orientFromYawPitchRoll(yaw, pitch, 0.0f);
+}
+
+static float screenWrapPi(float a) {
+    if (!isfinite(a)) {
+        return 0.0f;
+    }
+    a = fmodf(a + (float)M_PI, 2.0f * (float)M_PI);
+    if (a < 0.0f) {
+        a += 2.0f * (float)M_PI;
+    }
+    return a - (float)M_PI;
+}
+
+static XrQuaternionf screenRayTurret(Vec3 f0, Vec3 f1, int over) {
+    float h0 = f0.x * f0.x + f0.z * f0.z;
+    float h1 = f1.x * f1.x + f1.z * f1.z;
+    float yaw0 = h0 > 1e-12f ? atan2f(f0.x, f0.z) : 0.0f;
+    float yaw1 = h1 > 1e-12f ? atan2f(f1.x, f1.z) : yaw0;
+    float elev0 = asinf(clampf(f0.y, -1.0f, 1.0f));
+    float elev1 = asinf(clampf(f1.y, -1.0f, 1.0f));
+    if (over) {
+        yaw1 += (float)M_PI;
+        elev1 = (elev1 >= 0.0f ? (float)M_PI : -(float)M_PI) - elev1;
+    }
+    // A direction at heading y and elevation e is Ry(y) Rx(-e) (0, 0, 1), so
+    // this takes the grab's heading off, swaps its elevation for the current
+    // one and puts the current heading on. Horizontal stays horizontal.
+    Vec3 up = { 0.0f, 1.0f, 0.0f };
+    Vec3 right = { 1.0f, 0.0f, 0.0f };
+    XrQuaternionf q = quatMul(axisAngleQuat(up, yaw1), axisAngleQuat(right, elev0 - elev1));
+    return quatNorm(quatMul(q, axisAngleQuat(up, -yaw0)));
+}
+
+XrQuaternionf screenAimTurret(XrQuaternionf grabAim, XrQuaternionf curAim, int over) {
+    Vec3 ahead = { 0.0f, 0.0f, -1.0f };
+    return screenRayTurret(quatRotate(grabAim, ahead), quatRotate(curAim, ahead), over);
+}
+
+// The rotation q scaled to k of its angle about the same axis
+static XrQuaternionf quatScaleAngle(XrQuaternionf q, float k) {
+    if (q.w < 0.0f) {
+        q.x = -q.x;
+        q.y = -q.y;
+        q.z = -q.z;
+        q.w = -q.w;
+    }
+    float v = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z);
+    XrQuaternionf ident = { 0.0f, 0.0f, 0.0f, 1.0f };
+    if (v < 1e-7f) {
+        return ident;
+    }
+    Vec3 axis = { q.x / v, q.y / v, q.z / v };
+    float angle = 2.0f * atan2f(v, q.w);
+    return axisAngleQuat(axis, angle * k);
+}
+
+// How far the head is from straight below or above pos: the sine of its bearing's elevation
+// off the vertical, 1 level with it
+static float screenLevelBearingFrac(Vec3 pos, Vec3 head) {
+    Vec3 d = vecSub(head, pos);
+    float len = sqrtf(vecDot(d, d));
+    if (!(len > 1e-6f)) {
+        return 0.0f;
+    }
+    return sqrtf(d.x * d.x + d.z * d.z) / len;
+}
+
+// The least rotation taking unit a to unit b, and its angle
+static XrQuaternionf quatFromTo(Vec3 a, Vec3 b, float* outAngle) {
+    float c = clampf(vecDot(a, b), -1.0f, 1.0f);
+    Vec3 axis = vecCross(a, b);
+    float sn = sqrtf(vecDot(axis, axis));
+    float angle = atan2f(sn, c);
+    if (outAngle != NULL) {
+        *outAngle = angle;
+    }
+    XrQuaternionf ident = { 0.0f, 0.0f, 0.0f, 1.0f };
+    if (sn < 1e-7f) {
+        if (c > 0.0f) {
+            return ident;
+        }
+        // Turned right round: about any axis square to a
+        Vec3 other = fabsf(a.x) < 0.9f ? (Vec3){ 1.0f, 0.0f, 0.0f } : (Vec3){ 0.0f, 1.0f, 0.0f };
+        axis = vecCross(a, other);
+        sn = sqrtf(vecDot(axis, axis));
+    }
+    axis.x /= sn;
+    axis.y /= sn;
+    axis.z /= sn;
+    return axisAngleQuat(axis, angle);
+}
+
+XrQuaternionf screenLevelTurn(ScreenLevel* s, XrQuaternionf grabAim, XrQuaternionf curAim) {
+    if (s == NULL) {
+        return screenAimTurret(grabAim, curAim, 0);
+    }
+    Vec3 ahead = { 0.0f, 0.0f, -1.0f };
+    Vec3 f1 = quatRotate(curAim, ahead);
+    if (!(vecDot(f1, f1) > 0.5f) || !isfinite(f1.x + f1.y + f1.z)) {
+        return s->turnValid ? s->turn : (XrQuaternionf){ 0.0f, 0.0f, 0.0f, 1.0f };
+    }
+    f1 = vecNorm(f1);
+    if (!s->turnValid) {
+        s->turn = (XrQuaternionf){ 0.0f, 0.0f, 0.0f, 1.0f };
+        s->turnAim = vecNorm(quatRotate(grabAim, ahead));
+        s->turnValid = 1;
+    }
+    // The aim's own step this frame (the least rotation taking last frame's ray to this one's)
+    float stepAngle = 0.0f;
+    XrQuaternionf step = quatFromTo(s->turnAim, f1, &stepAngle);
+    XrQuaternionf turn = quatNorm(quatMul(step, s->turn));
+    float horiz = sqrtf(f1.x * f1.x + f1.z * f1.z);
+    float t = clampf((horiz - SCREEN_LEVEL_TURN_POLE_LO)
+                     / (SCREEN_LEVEL_TURN_POLE_HI - SCREEN_LEVEL_TURN_POLE_LO), 0.0f, 1.0f);
+    float w = t * t * (3.0f - 2.0f * t);
+    if (w > 0.0f) {
+        // The turret, the reading of it (on this side of the pole or over it) nearer the turn
+        // so far. It and the step both take last frame's ray to this one, so the turret's own
+        // step is the aim's with a twist about this ray: w of that twist is added, all of it
+        // away from the poles, so there the turn steps exactly as the turret does
+        Vec3 f0 = vecNorm(quatRotate(grabAim, ahead));
+        XrQuaternionf near = screenRayTurret(f0, f1, 0);
+        XrQuaternionf far = screenRayTurret(f0, f1, 1);
+        float dNear = fabsf(near.x * turn.x + near.y * turn.y + near.z * turn.z + near.w * turn.w);
+        float dFar = fabsf(far.x * turn.x + far.y * turn.y + far.z * turn.z + far.w * turn.w);
+        int over = dFar > dNear;
+        XrQuaternionf goal = over ? far : near;
+        XrQuaternionf goalPrev = screenRayTurret(f0, s->turnAim, over);
+        XrQuaternionf twist = quatNorm(quatMul(quatMul(goal, quatConj(goalPrev)), quatConj(step)));
+        turn = quatNorm(quatMul(quatMul(quatScaleAngle(twist, w), step), s->turn));
+        // What is left between the turn and the turret (only ever from carrying it near a
+        // pole) is drawn in by at most SCREEN_LEVEL_TURN_PULL of the aim's step
+        XrQuaternionf rest = quatNorm(quatMul(goal, quatConj(turn)));
+        float restAngle = 2.0f * acosf(clampf(fabsf(rest.w), 0.0f, 1.0f));
+        float pull = SCREEN_LEVEL_TURN_PULL * w * stepAngle;
+        if (restAngle <= pull + 1e-6f) {
+            turn = goal;
+        }
+        else if (pull > 0.0f) {
+            turn = quatNorm(quatMul(quatScaleAngle(rest, pull / restAngle), turn));
+        }
+    }
+    s->turn = turn;
+    s->turnAim = f1;
+    return turn;
+}
+
+void screenLevelBegin(ScreenLevel* s, int mode, XrPosef screen, XrQuaternionf grabAim,
+                      Vec3 head, int64_t nowNs) {
+    if (s == NULL) {
+        return;
+    }
+    memset(s, 0, sizeof(*s));
+    s->active = 1;
+    s->mode = mode;
+    s->heldPitch = clampf(screenPosePitch(screen.orientation),
+                          -SCREEN_LEVEL_PITCH_MAX_RAD, SCREEN_LEVEL_PITCH_MAX_RAD);
+    s->turn = (XrQuaternionf){ 0.0f, 0.0f, 0.0f, 1.0f };
+    s->turnAim = vecNorm(quatRotate(grabAim, (Vec3){ 0.0f, 0.0f, -1.0f }));
+    s->turnValid = 1;
+    Vec3 pos = { screen.position.x, screen.position.y, screen.position.z };
+    Vec3 off = vecSub(pos, head);
+    float d = sqrtf(vecDot(off, off));
+    s->floorM = d < SCREEN_DIST_MIN_M ? d : SCREEN_DIST_MIN_M;
+    if (d > 1e-4f && isfinite(d)) {
+        s->offDir.x = off.x / d;
+        s->offDir.y = off.y / d;
+        s->offDir.z = off.z / d;
+        s->offDirValid = 1;
+    }
+    XrQuaternionf target = screenLevelTarget(pos, head, mode, s->heldPitch,
+                                             screenPoseYaw(screen.orientation));
+    s->dev = quatNorm(quatMul(quatConj(target), screen.orientation));
+    if (s->dev.w < 0.0f) {
+        s->dev.x = -s->dev.x;
+        s->dev.y = -s->dev.y;
+        s->dev.z = -s->dev.z;
+        s->dev.w = -s->dev.w;
+    }
+    s->easing = s->dev.w < 1.0f - 1e-9f;
+    s->startNs = nowNs;
+    s->lastOut = screen.orientation;
+    s->faceYaw = screenPoseYaw(target);
+    s->yawHeld = screenLevelBearingFrac(pos, head) < SCREEN_LEVEL_YAW_HOLD_IN;
+    s->yawNs = nowNs;
+    s->yawPending = 0;
+}
+
+// The heading the screen would settle on at pos: the head's bearing, or the one held while
+// the head is (nearly) straight below or above it
+static float screenLevelYawGoal(const ScreenLevel* s, Vec3 pos, Vec3 head, int held) {
+    if (held) {
+        return s->faceYaw;
+    }
+    float hx = head.x - pos.x;
+    float hz = head.z - pos.z;
+    return (hx * hx + hz * hz > 1e-12f) ? atan2f(hx, hz) : s->faceYaw;
+}
+
+static XrQuaternionf screenLevelTargetYaw(const ScreenLevel* s, Vec3 pos, Vec3 head,
+                                          float yaw) {
+    float pitch = (s->mode == SCREEN_DRAG_FACE) ? screenAutoFacingPitch(pos, head)
+            : s->heldPitch;
+    pitch = clampf(pitch, -SCREEN_LEVEL_PITCH_MAX_RAD, SCREEN_LEVEL_PITCH_MAX_RAD);
+    return orientFromYawPitchRoll(yaw, pitch, 0.0f);
+}
+
+XrQuaternionf screenLevelOrient(ScreenLevel* s, Vec3 pos, Vec3 head, float fallbackYaw,
+                                int64_t nowNs) {
+    if (s == NULL) {
+        return screenLevelTarget(pos, head, SCREEN_DRAG_FACE, 0.0f, fallbackYaw);
+    }
+    // The heading: held near straight over or under the head, otherwise turning toward the
+    // head's bearing at no more than SCREEN_LEVEL_YAW_RATE
+    float frac = screenLevelBearingFrac(pos, head);
+    if (s->yawHeld) {
+        if (frac > SCREEN_LEVEL_YAW_HOLD_OUT) {
+            s->yawHeld = 0;
+        }
+    }
+    else if (frac < SCREEN_LEVEL_YAW_HOLD_IN) {
+        s->yawHeld = 1;
+    }
+    float goal = screenLevelYawGoal(s, pos, head, s->yawHeld);
+    double dt = (double)(nowNs - s->yawNs) * 1e-9;
+    s->yawNs = nowNs;
+    float maxStep = dt > 0.0 ? (float)(SCREEN_LEVEL_YAW_RATE * dt) : 0.0f;
+    float diff = screenWrapPi(goal - s->faceYaw);
+    if (fabsf(diff) <= maxStep + 1e-6f) {
+        s->faceYaw = goal;
+        s->yawPending = 0;
+    }
+    else {
+        s->faceYaw = screenWrapPi(s->faceYaw + (diff > 0.0f ? maxStep : -maxStep));
+        s->yawPending = 1;
+    }
+    XrQuaternionf out = screenLevelTargetYaw(s, pos, head, s->faceYaw);
+    if (s->easing) {
+        float t = (float)((double)(nowNs - s->startNs) / (double)SCREEN_LEVEL_EASE_NS);
+        t = clampf(t, 0.0f, 1.0f);
+        if (t >= 1.0f) {
+            s->easing = 0;
+        }
+        else {
+            float k = 1.0f - t * t * (3.0f - 2.0f * t);
+            out = quatNorm(quatMul(out, quatScaleAngle(s->dev, k)));
+        }
+    }
+    s->lastOut = out;
+    return out;
+}
+
+int screenLevelRelease(ScreenLevel* s, XrPosef pose, Vec3 head) {
+    if (s == NULL || !s->active) {
+        return 0;
+    }
+    // Done only once nothing is left: neither the ease nor the turn toward the head's bearing
+    // (a flick let go mid-turn left the screen up to 95 deg off the head for good, and saved)
+    if (!s->easing && !s->yawPending) {
+        s->active = 0;
+        return 0;
+    }
+    s->released = 1;
+    s->head = head;
+    s->lastOut = pose.orientation;
+    return 1;
+}
+
+int screenLevelSettle(ScreenLevel* s, XrPosef* ioPose, int64_t nowNs) {
+    if (s == NULL || ioPose == NULL || !s->active || !s->released) {
+        return 0;
+    }
+    if (memcmp(&ioPose->orientation, &s->lastOut, sizeof(XrQuaternionf)) != 0) {
+        // Something else turned the screen since: what it set stands
+        s->active = 0;
+        s->easing = 0;
+        return 0;
+    }
+    Vec3 pos = { ioPose->position.x, ioPose->position.y, ioPose->position.z };
+    ioPose->orientation = screenLevelOrient(s, pos, s->head, screenPoseYaw(ioPose->orientation),
+                                            nowNs);
+    if (!s->easing && !s->yawPending) {
+        s->active = 0;
+        return 1;
+    }
+    return 0;
+}
+
+void screenLevelSnap(ScreenLevel* s, XrPosef* ioPose, Vec3 head) {
+    if (s == NULL || ioPose == NULL || !s->active) {
+        return;
+    }
+    if (memcmp(&ioPose->orientation, &s->lastOut, sizeof(XrQuaternionf)) == 0) {
+        Vec3 pos = { ioPose->position.x, ioPose->position.y, ioPose->position.z };
+        Vec3 to = s->released ? s->head : head;
+        ioPose->orientation = screenLevelTargetYaw(s, pos, to,
+                                                   screenLevelYawGoal(s, pos, to, s->yawHeld));
+    }
+    s->active = 0;
+    s->easing = 0;
+}
+
+XrPosef screenLevelLandedPose(const ScreenLevel* s, XrPosef pose, Vec3 head) {
+    if (s == NULL || !s->active) {
+        return pose;
+    }
+    ScreenLevel copy = *s;
+    screenLevelSnap(&copy, &pose, head);
+    return pose;
+}
+
+int screenLevelHoldOffHead(ScreenLevel* s, Vec3* ioPos, Vec3 head) {
+    if (s == NULL || ioPos == NULL || !(s->floorM >= 0.0f)) {
+        return 0;
+    }
+    Vec3 off = vecSub(*ioPos, head);
+    float d2 = vecDot(off, off);
+    if (!isfinite(d2)) {
+        return 0;
+    }
+    float floorM = s->floorM;
+    Vec3 n = { 0.0f, 0.0f, -1.0f };
+    if (s->offDirValid) {
+        n = s->offDir;
+    }
+    float along = vecDot(off, n);
+    // Clear of the floor and on the side it was on. The other side is only
+    // reached in one step by the hand pulling the screen through the head:
+    // going round the side turns offDir with it frame by frame.
+    if (!(d2 < floorM * floorM) && (!s->offDirValid || along > 0.0f)) {
+        float d = sqrtf(d2);
+        if (d > 1e-4f && isfinite(d)) {
+            s->offDir.x = off.x / d;
+            s->offDir.y = off.y / d;
+            s->offDir.z = off.z / d;
+            s->offDirValid = 1;
+            // A drag picked up nearer than the floor gets the floor back as it
+            // goes out, and keeps it
+            if (d > floorM) {
+                s->floorM = d < SCREEN_DIST_MIN_M ? d : SCREEN_DIST_MIN_M;
+            }
+        }
+        return 0;
+    }
+    // Out along the way it last sat clear rather than along the ray to the
+    // head, which turns right round as the hand pulls through it. The offset
+    // across that way is kept, so the screen slides over the floor (or beside
+    // the head once the offset is wider than the floor) and meets the free
+    // drag again where it comes back out in front.
+    Vec3 across = { off.x - n.x * along, off.y - n.y * along, off.z - n.z * along };
+    float a2 = vecDot(across, across);
+    float out = floorM * floorM - a2;
+    out = out > 0.0f ? sqrtf(out) : 0.0f;
+    ioPos->x = head.x + across.x + n.x * out;
+    ioPos->y = head.y + across.y + n.y * out;
+    ioPos->z = head.z + across.z + n.z * out;
+    return 1;
+}
+
+XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAim,
+                              XrPosef curAim, Vec3 orbitCentre, Vec3 headNow, int64_t nowNs) {
+    XrPosef next = grabScreen;
+    Vec3 offset = {
+        grabScreen.position.x - orbitCentre.x,
+        grabScreen.position.y - orbitCentre.y,
+        grabScreen.position.z - orbitCentre.z
+    };
+    if (vecDot(offset, offset) >= 0.05f * 0.05f) {
+        XrQuaternionf turn = screenLevelTurn(s, grabAim.orientation, curAim.orientation);
+        Vec3 rotated = quatRotate(turn, offset);
+        next.position.x = orbitCentre.x + rotated.x;
+        next.position.y = orbitCentre.y + rotated.y;
+        next.position.z = orbitCentre.z + rotated.z;
+    }
+    Vec3 pos = { next.position.x, next.position.y, next.position.z };
+    // The orbit holds its distance from the head it was grabbed from, so only
+    // leaning in brings it to the floor
+    if (screenLevelHoldOffHead(s, &pos, headNow)) {
+        next.position.x = pos.x;
+        next.position.y = pos.y;
+        next.position.z = pos.z;
+    }
+    float fallbackYaw = screenPoseYaw(s != NULL ? s->lastOut : grabScreen.orientation);
+    next.orientation = screenLevelOrient(s, pos, headNow, fallbackYaw, nowNs);
+    return next;
+}
+
+XrPosef screenLevelHoldPose(ScreenLevel* s, XrPosef pose, Vec3 headNow, int64_t nowNs) {
+    if (s == NULL || !s->active) {
+        return pose;
+    }
+    Vec3 pos = { pose.position.x, pose.position.y, pose.position.z };
+    if (screenLevelHoldOffHead(s, &pos, headNow)) {
+        pose.position.x = pos.x;
+        pose.position.y = pos.y;
+        pose.position.z = pos.z;
+    }
+    pose.orientation = screenLevelOrient(s, pos, headNow, screenPoseYaw(s->lastOut), nowNs);
+    return pose;
+}
+
+void screenGrabMoveStepLevel(ScreenLevel* s, int grabByGaze, XrPosef grabScreen,
+                             XrPosef grabAim, XrPosef curAim, Vec3 carry, float grabScale,
+                             Vec3 headNow, int64_t nowNs,
+                             XrPosef* ioScreenPose, float* ioPlacedDistM) {
+    if (ioScreenPose == NULL) {
+        return;
+    }
+    Vec3 pos;
+    if (grabByGaze) {
+        pos.x = grabScreen.position.x + carry.x * grabScale;
+        pos.y = grabScreen.position.y + carry.y * grabScale;
+        pos.z = grabScreen.position.z + carry.z * grabScale;
+    }
+    else {
+        XrQuaternionf turn = screenLevelTurn(s, grabAim.orientation, curAim.orientation);
+        Vec3 offset = { grabScreen.position.x - grabAim.position.x,
+                        grabScreen.position.y - grabAim.position.y,
+                        grabScreen.position.z - grabAim.position.z };
+        Vec3 moved = quatRotate(turn, offset);
+        pos.x = curAim.position.x + moved.x;
+        pos.y = curAim.position.y + moved.y;
+        pos.z = curAim.position.z + moved.z;
+    }
+    (void)screenLevelHoldOffHead(s, &pos, headNow);
+    ioScreenPose->position.x = pos.x;
+    ioScreenPose->position.y = pos.y;
+    ioScreenPose->position.z = pos.z;
+    ioScreenPose->orientation = screenLevelOrient(s, pos, headNow,
+                                                  screenPoseYaw(ioScreenPose->orientation), nowNs);
+    if (ioPlacedDistM != NULL) {
+        *ioPlacedDistM = screenPlacedDistanceFromOrigin(*ioScreenPose);
     }
 }
 
@@ -1573,7 +2123,7 @@ static void lockStickAfterAdjust(ScreenInputState* st) {
 }
 
 static void finishAdjustSave(ScreenInputState* st, ScreenInputResult* out) {
-    // F4/C2: Save exact visual FOV (12..110 deg) & distance (1.2..12 m) on release.
+    // F4/C2: Save exact visual FOV (12..110 deg) & distance (0.5..12 m) on release.
     // Hand-tracking pinch keeps its existing detent snap behavior.
     if (st->adjustByHand) {
         st->adjustFovDeg = snapFovToDetent(st->adjustFovDeg);
@@ -1643,8 +2193,10 @@ static int checkDetentCross(ScreenInputState* st, int axis, float prev, float ne
                 && fabsf(d - st->lastDetentValue) < 1e-4f) {
             continue;
         }
-        if ((dir > 0 && prev < d - 1e-4f && next >= d)
-                || (dir < 0 && prev > d + 1e-4f && next <= d)) {
+        // Strictly from one side: a slow stick steps less than any margin,
+        // and a value already sitting on the detent does not cross it again
+        if ((dir > 0 && prev < d && next >= d)
+                || (dir < 0 && prev > d && next <= d)) {
             if (!found || (dir > 0 ? d < crossed : d > crossed)) {
                 crossed = d;
                 found = 1;
@@ -1681,8 +2233,10 @@ static void checkStickDetentTick(const float* detents, int count, float clearEps
         if (*ioHasLast && fabsf(d - *ioLastVal) < 1e-4f) {
             continue;
         }
-        if ((dir > 0 && prev < d - 1e-4f && next >= d)
-                || (dir < 0 && prev > d + 1e-4f && next <= d)) {
+        // Strictly from one side: a slow stick steps less than any margin,
+        // and a value already sitting on the detent does not cross it again
+        if ((dir > 0 && prev < d && next >= d)
+                || (dir < 0 && prev > d && next <= d)) {
             *ioHasLast = 1;
             *ioLastVal = d;
             if (out->hapticEvent == SCREEN_HAPTIC_NONE) {

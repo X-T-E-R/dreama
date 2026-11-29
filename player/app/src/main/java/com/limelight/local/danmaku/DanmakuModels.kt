@@ -157,6 +157,12 @@ data class NativeDanmakuResolvedLayout(
     val reqOverhangDeg: Float,
     val reqGapDeg: Float,
     val reqSurroundManual: Boolean,
+    /**
+     * Native's latched near-screen state (overlaySurroundNearStep, from where the screen was put
+     * and never the head's distance): what an automatic SURROUND request falls back on. Kotlin
+     * takes it from here rather than reading its own distance, so the two cannot disagree.
+     */
+    val screenNear: Boolean = false,
 ) {
     fun matchesRequest(
         pos: DanmakuPosition,
@@ -194,7 +200,7 @@ data class NativeDanmakuResolvedLayout(
     )
 
     companion object {
-        const val NATIVE_FLOAT_COUNT = 30
+        const val NATIVE_FLOAT_COUNT = 31
 
         @JvmStatic
         fun fromNativeArray(buf: FloatArray): NativeDanmakuResolvedLayout? {
@@ -236,6 +242,7 @@ data class NativeDanmakuResolvedLayout(
                 reqOverhangDeg = buf[27],
                 reqGapDeg = buf[28],
                 reqSurroundManual = buf[29] >= 0.5f,
+                screenNear = buf[30] >= 0.5f,
             )
         }
     }
@@ -505,10 +512,16 @@ object DanmakuDepthMath {
     const val SURROUND_DRAG_MIN_ELEV_DEG = -70.0f
     const val SURROUND_DRAG_MAX_ELEV_DEG = 70.0f
     const val SURROUND_SCREEN_MARGIN_M = 0.4f
+    /** Mirrors native `OVERLAY_SURROUND_NEAR_SCREEN_M`: nearer screens show automatic SURROUND as the ABOVE strip. */
+    const val SURROUND_NEAR_SCREEN_M = SURROUND_RADIUS_MIN_M + SURROUND_SCREEN_MARGIN_M
+    /** Mirrors native `OVERLAY_SURROUND_NEAR_ENTER_M`: the latch takes the strip only nearer than this. */
+    const val SURROUND_NEAR_ENTER_M = 1.10f
     const val SURROUND_DEFAULT_CENTER_DEG = -28.0f
     const val SURROUND_MIN_CENTER_DEG = -50.0f
     const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
     const val SURROUND_STACK_CLEARANCE_DEG = 2.0f
+    /** Mirrors native `OVERLAY_SURROUND_AUTO_GAZE_MARGIN_DEG`: auto clearance holds for head yaw within +-10 deg. */
+    const val SURROUND_AUTO_GAZE_MARGIN_DEG = 10.0f
     const val STRIP_SIDE_HYST_DEG = 2.0f
     const val SCREEN_CURVE_EPS = 0.005f
     private const val CYLINDER_MAX_ANGLE = (2.0 * PI - 0.01).toFloat()
@@ -565,6 +578,51 @@ object DanmakuDepthMath {
     }
 
     /**
+     * Mirrors native `overlaySurroundAutoTooNear`: an automatic band keeps at least
+     * [SURROUND_RADIUS_MIN_M], so in front of a screen nearer than [SURROUND_NEAR_SCREEN_M] it would sit
+     * less than [SURROUND_SCREEN_MARGIN_M] in front of the picture (behind it below 0.8 m).
+     */
+    @JvmStatic
+    fun surroundAutoTooNear(screenDistM: Float): Boolean {
+        val d = if (screenDistM > 0.0f) screenDistM else 3.0f
+        return d < SURROUND_NEAR_SCREEN_M - 1e-4f
+    }
+
+    /**
+     * Where native's near-screen latch (`overlaySurroundNearStep`) starts, for Kotlin's layout
+     * until native publishes its own: the state saved with the placement ([saved], what native
+     * restores it in), else (none saved) on the band's side unless nearer than
+     * [SURROUND_NEAR_ENTER_M], as the unseeded latch starts.
+     */
+    @JvmStatic
+    fun surroundNearStart(saved: Boolean?, screenDistM: Float): Boolean {
+        if (saved != null) return saved
+        val d = if (screenDistM.isFinite() && screenDistM > 0.0f) screenDistM else 3.0f
+        return d < SURROUND_NEAR_ENTER_M
+    }
+
+    /**
+     * The position the zone resolves to before any strip side fallback (mirrors native resolve).
+     * [screenNear] is native's latched near-screen state where native has published one; only
+     * without it (no renderer yet) does the stateless reading of [screenDistM] stand in.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun surroundNearFallbackPos(
+        requestedPos: DanmakuPosition,
+        surroundManual: Boolean,
+        screenDistM: Float,
+        screenNear: Boolean? = null,
+    ): DanmakuPosition =
+        if (requestedPos == DanmakuPosition.SURROUND && !surroundManual &&
+            (screenNear ?: surroundAutoTooNear(screenDistM))
+        ) {
+            DanmakuPosition.ABOVE
+        } else {
+            requestedPos
+        }
+
+    /**
      * Maximum centre elevation (deg) of a great-circle surround band of angular half-height
      * [halfHeightDeg] so that its top edge (`phi = +halfHeightDeg`) at azimuth offset
      * [azOffsetDeg] stays at or below [maxTopWorldElevDeg]. Mirrors C `overlaySurroundMaxCenterElevForAzimuth`.
@@ -610,6 +668,20 @@ object DanmakuDepthMath {
         return ((eMid + asin(ratio)) * (180.0 / PI)).toFloat()
     }
 
+    /**
+     * Worst-case along-band compression of world-azimuth spacing on the surround band, which is
+     * levelled at the viewer's head yaw: `cos(max(|top|, |bot|)) / cos(height / 2)`, clamped to
+     * 0.05..1. Scrolling comments are laid out in world azimuth; dividing gaps by this keeps the
+     * gap on every row at every head yaw. Mirrors C `overlaySurroundLaneCompression`.
+     */
+    @JvmStatic
+    fun surroundLaneCompression(topElevDeg: Float, botElevDeg: Float): Float {
+        val outer = max(abs(topElevDeg), abs(botElevDeg)).coerceIn(0.0f, 89.0f)
+        val halfH = (0.5f * abs(topElevDeg - botElevDeg)).coerceIn(0.0f, 45.0f)
+        val k = cos(outer * (PI / 180.0)) / cos(halfH * (PI / 180.0))
+        return k.toFloat().coerceIn(0.05f, 1.0f)
+    }
+
     private const val SURROUND_EDGE_SAMPLES = 9
 
     /**
@@ -646,7 +718,10 @@ object DanmakuDepthMath {
         if (effCurved) {
             val curve = (d / screenRadiusM).coerceIn(SCREEN_CURVE_EPS, 1.0f)
             sw = screenCurvedArcWidth(screenFovDeg, d, curve)
-            sh = (sw * aspectHOverW).toFloat()
+            // As native: the vertical angle is the picture as drawn ([pictureVFovDeg]), so the
+            // screen is that height over the cylinder fit (the tan ratio is the flat formula's)
+            val fit = cylinderFit(sw, screenRadiusM).toDouble()
+            sh = if (fit > 1e-4) (2.0 * d * tanHalfV / fit).toFloat() else (sw * aspectHOverW).toFloat()
         } else {
             sw = (2.0 * d * tanHalfS).toFloat()
             sh = (2.0 * d * tanHalfV).toFloat()
@@ -707,28 +782,35 @@ object DanmakuDepthMath {
         stackAzDeg: FloatArray?,
         stackElevDeg: FloatArray?,
         halfHeightDeg: Float,
+        gazeMarginDeg: Float,
     ): Float {
         var bestCenter = SURROUND_DEFAULT_CENTER_DEG
         for (i in screenAzDeg.indices) {
-            val c = surroundMaxCenterElevForAzimuth(
-                screenElevDeg[i] - SURROUND_SCREEN_CLEARANCE_DEG,
-                screenAzDeg[i],
-                halfHeightDeg,
-            )
-            if (c < bestCenter) bestCenter = c
-        }
-        if (stackAzDeg != null && stackElevDeg != null) {
-            for (i in stackAzDeg.indices) {
+            for (s in SIGNS) {
                 val c = surroundMaxCenterElevForAzimuth(
-                    stackElevDeg[i] - SURROUND_STACK_CLEARANCE_DEG,
-                    stackAzDeg[i],
+                    screenElevDeg[i] - SURROUND_SCREEN_CLEARANCE_DEG,
+                    screenAzDeg[i] + s * gazeMarginDeg,
                     halfHeightDeg,
                 )
                 if (c < bestCenter) bestCenter = c
             }
         }
+        if (stackAzDeg != null && stackElevDeg != null) {
+            for (i in stackAzDeg.indices) {
+                for (s in SIGNS) {
+                    val c = surroundMaxCenterElevForAzimuth(
+                        stackElevDeg[i] - SURROUND_STACK_CLEARANCE_DEG,
+                        stackAzDeg[i] + s * gazeMarginDeg,
+                        halfHeightDeg,
+                    )
+                    if (c < bestCenter) bestCenter = c
+                }
+            }
+        }
         return bestCenter
     }
+
+    private val SIGNS = floatArrayOf(-1.0f, 1.0f)
 
     @JvmStatic
     fun computeSurroundVerticalBoundsFromProfiles(
@@ -742,10 +824,13 @@ object DanmakuDepthMath {
         var r = requestedRows.coerceIn(1, 5)
         val f = if (fontDeg > 0.5f) fontDeg else 1.4f
         var h = stripHeightDeg(r, f)
-        var center = maxSurroundCenterForProfiles(screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, h * 0.5f)
+        var center = maxSurroundCenterForProfiles(
+            screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, h * 0.5f, SURROUND_AUTO_GAZE_MARGIN_DEG,
+        )
         if (center < SURROUND_MIN_CENTER_DEG) {
+            // At the -50 deg floor the gaze margin gives way before rows are dropped (as native).
             while (r > 1 && maxSurroundCenterForProfiles(
-                    screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, stripHeightDeg(r, f) * 0.5f,
+                    screenAzDeg, screenElevDeg, stackAzDeg, stackElevDeg, stripHeightDeg(r, f) * 0.5f, 0.0f,
                 ) < SURROUND_MIN_CENTER_DEG - 1e-3f
             ) {
                 r--
@@ -804,6 +889,40 @@ object DanmakuDepthMath {
         return (2.0 * atan(tan(halfRad) / aspect) * (180.0 / PI)).toFloat()
     }
 
+    /**
+     * Mirrors native `overlayPictureVFovDeg`: the picture's vertical angle as it is drawn. Flat
+     * (or with no radius) [verticalFovDeg]; on a curved screen its drawn height at [distM], the
+     * arc [hFovDeg] spans from there on a cylinder of [screenRadiusM] (native's screen width,
+     * which `screenFovFromPlacement` turns into that angle), over the aspect, cut down by the
+     * cylinder fit as it is drawn.
+     */
+    @JvmStatic
+    fun pictureVFovDeg(
+        hFovDeg: Float,
+        widthOverHeight: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        distM: Float,
+    ): Float {
+        if (!screenCurved || screenRadiusM <= 1e-4f || distM <= 1e-4f) {
+            return verticalFovDeg(hFovDeg, widthOverHeight)
+        }
+        val aspect = widthOverHeight.coerceIn(0.25f, 6.0f)
+        // screenCurvedArcWidth on this radius itself, not one clamped to the distance: a screen
+        // pushed past its radius keeps its curve
+        val alpha = hFovDeg.coerceIn(1.0f, 170.0f) * (PI / 360.0)
+        val sinA = sin(alpha)
+        val cosA = cos(alpha)
+        val k = 1.0 - distM / screenRadiusM
+        val sOverR = sqrt(max(0.0, 1.0 - k * k * sinA * sinA)) - k * cosA
+        val beta = atan2(sOverR * sinA, k + sOverR * cosA)
+        val width = (2.0 * screenRadiusM * beta).toFloat()
+        if (width <= 1e-4f) return verticalFovDeg(hFovDeg, widthOverHeight)
+        val drawnH = width / aspect * cylinderFit(width, screenRadiusM)
+        val v = 2.0 * atan(0.5 * drawnH / distM) * (180.0 / PI)
+        return v.toFloat().coerceIn(1.0f, 170.0f)
+    }
+
     @JvmStatic
     fun disparityToDistM(phiDeg: Float, screenDistM: Float): Float {
         val d = max(0.25f, screenDistM)
@@ -815,7 +934,7 @@ object DanmakuDepthMath {
 
     @JvmStatic
     fun maxPhiAtDistDeg(screenDistM: Float): Float {
-        if (screenDistM <= MIN_EYE_DIST_M + 1e-4f) return 0.0f
+        if (!(screenDistM > MIN_EYE_DIST_M + 1e-4f)) return 0.0f
         val maxRad = IPD_M * ((1.0f / MIN_EYE_DIST_M) - (1.0f / screenDistM))
         val maxDeg = (maxRad * 180.0 / PI).toFloat()
         return maxDeg.coerceIn(0.0f, MAX_NEAR_PHI_DEG)
@@ -847,7 +966,7 @@ object DanmakuDepthMath {
 
     @JvmStatic
     fun maxFloatPctAtDist(screenDistM: Float): Float {
-        if (screenDistM <= MIN_EYE_DIST_M + 1e-4f) return 0.0f
+        if (!(screenDistM > MIN_EYE_DIST_M + 1e-4f)) return 0.0f
         val pctDist = (1.0f - (MIN_EYE_DIST_M / screenDistM)) * 100.0f
         val maxPhiRad = (MAX_NEAR_PHI_DEG * PI / 180.0).toFloat()
         val pctPhi = 100.0f * maxPhiRad / ((IPD_M / screenDistM) + maxPhiRad)
@@ -867,18 +986,22 @@ object DanmakuDepthMath {
 
     /** Exact §6.13 percentage depth model + INSIDE cap + auto push + 3-step clamp matching C bit-for-bit. */
     @JvmStatic
+    @JvmOverloads
     fun computeDepthBands(
         contentPhiDeg: Float,
         settings: DanmakuSettings,
         screenDistM: Float,
+        screenNear: Boolean? = null,
     ): DanmakuDepthBands {
+        // Native computes the layers for the resolved position, so an automatic band in front of a
+        // near screen is layered as the ABOVE strip it falls back to
         val bands = computeDepthBandsPct(
             contentPhiDeg = contentPhiDeg,
             floatAuto = settings.floatAuto,
             floatPct = settings.floatPct.toFloat(),
             spreadPct = settings.spreadPct(),
             screenDistM = screenDistM,
-            position = settings.position,
+            position = surroundNearFallbackPos(settings.position, settings.surroundManual, screenDistM, screenNear),
             debugLiftInsideCap = settings.debugLiftInsideCap,
         )
         if (settings.position == DanmakuPosition.SURROUND && settings.surroundManual) {
@@ -1131,6 +1254,7 @@ object DanmakuDepthMath {
         surroundRadiusM: Float = SURROUND_RADIUS_MAX_M,
         screenCurved: Boolean = false,
         screenRadiusM: Float = 0.0f,
+        screenNear: Boolean? = null,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(12.0f, 110.0f)
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
@@ -1140,7 +1264,12 @@ object DanmakuDepthMath {
         // uses world elevation limits (+55 deg above / -50 deg below) against the possibly tilted screen.
         val elev = screenCenterElevDeg.coerceIn(-85.0f, 85.0f)
         val effPitch = (screenPitchDeg ?: -elev).coerceIn(-85.0f, 85.0f)
-        if (requestedPos == DanmakuPosition.SURROUND) {
+        // Automatic SURROUND in front of a near screen resolves as the ABOVE strip flagged
+        // DANMAKU_CLAMP_SURROUND_NEAR (native overlayResolveDanmakuZoneWithSideLatch), by native's
+        // latched state where it has published one
+        val surroundNear = requestedPos == DanmakuPosition.SURROUND &&
+            surroundNearFallbackPos(requestedPos, surroundManual, screenDistM, screenNear) != DanmakuPosition.SURROUND
+        if (requestedPos == DanmakuPosition.SURROUND && !surroundNear) {
             val r = requestedRows.coerceIn(1, 5)
             val center: Float
             val top: Float
@@ -1256,8 +1385,8 @@ object DanmakuDepthMath {
         val maxStripW = max(sFov, min(sFov + 2.0f * (CROSS_MAX_OVERHANG_DEG * stripScale), stripAbsMaxW))
         val minStripW = min(sFov + 2.0f * (STRIP_MIN_OVERHANG_DEG * stripScale), maxStripW)
 
-        var pos = requestedPos
-        var clampMask = 0
+        var pos = if (surroundNear) DanmakuPosition.ABOVE else requestedPos
+        var clampMask = if (surroundNear) XrShared.DANMAKU_CLAMP_SURROUND_NEAR else 0
 
         if (pos == DanmakuPosition.CROSS && !canCurve && (sFov + 2.0f * CROSS_MIN_OVERHANG_DEG > baseMaxW + 1e-3f)) {
             pos = DanmakuPosition.INSIDE

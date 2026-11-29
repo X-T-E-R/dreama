@@ -133,9 +133,11 @@ $(OUT)/test_screen_ctrl: test_screen_ctrl.c check.h $(SRC)/xr_screen_ctrl.c $(SR
 # Controller-mounted & pinnable VR Quick Palette spatial math, pose filter,
 # edge deadzone, hover hysteresis, grip/hand drag, and fade/dimming (§6.3-§6.5)
 $(OUT)/test_palette: test_palette.c check.h $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
-                     $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h
+                     $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
+                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c $(SRC)/xr_palette.c $(SRC)/xr_math.c -lm
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c $(SRC)/xr_palette.c $(SRC)/xr_screen_ctrl.c \
+		$(SRC)/xr_math.c -lm
 
 # Shared G4/G3 curved overlay surface geometry, layered-float depth math,
 # 64-bin depth histogram 98th percentile, and §6.5 layer budget accounting

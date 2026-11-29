@@ -1254,6 +1254,10 @@ typedef struct XrCtx {
     float roomWantedScale;
     // And which room was to be shown then, which a hold ending moves on its own
     int roomShownSeen;
+    // The clock roomShown reads the hold's grace against: taken once as each frame begins,
+    // so the grace cannot run out between two calls in one frame and give the layers, the
+    // glow and the input different rooms. 0 until the first frame.
+    int64_t roomFrameNs;
     int roomEyeWidth;
     int roomEyeHeight;
     int roomReady;
@@ -1274,6 +1278,10 @@ typedef struct XrCtx {
     // Always located in localSpace even when head-locked, so the floor stays world-fixed.
     XrPosef headWorldPose;
     int headWorldPoseValid;
+    // The head's orientation in the local space whenever tracking gives one, position or not
+    // (orientation-only tracking still turns the danmaku band with the head)
+    XrQuaternionf headWorldOri;
+    int headWorldOriValid;
     float roomSpillGain;
     // How far the room in the buffers reaches, as the far plane it is drawn
     // with
@@ -1720,6 +1728,9 @@ typedef struct XrCtx {
     int beamVisible;
     // Ray drawn with nothing under it, so there is no cursor to go with it
     int beamFree;
+    // The hit is behind the hand (gone through a near screen's plane): the cursor on the
+    // surface and no ray, which would run back from the hand to it
+    int beamDotOnly;
     // Aimed by the eyes, so there is a cursor but no ray
     int beamGaze;
     // The ray's switch: the setting a session starts from, and whether the
@@ -1853,8 +1864,16 @@ typedef struct XrCtx {
     XrPosef screenPose;
     float screenWidth;
     float screenRadius;
-    // B2: screen placement distance (updated only when screen is placed/adjusted, NOT when leaning)
+    // B2: screen placement distance (updated only when screen is placed/adjusted, NOT when leaning).
+    // Local playback outside a room, world locked, holds the head's distance here instead, once a
+    // frame from screenViewDist (screenViewDistStep): it does not follow the head's sway.
     float screenPlacedDistM;
+    ScreenViewDist screenViewDist;
+    // Where the screen was put, as a distance (screenSetDistRead: the stick's own distance
+    // while the screen sits where it left it, else the origin's), once a frame; what the
+    // automatic danmaku band's near-screen fallback reads. screenSetDist is the stick's stamp.
+    ScreenSetDist screenSetDist;
+    float screenSetDistM;
     int placementValid;
     int sliderSeen;
     float lastDistance;
@@ -1869,11 +1888,16 @@ typedef struct XrCtx {
     float grabWidth;
     float grabHeight;
     float grabRadius;
-    // The tilt and roll the screen was picked up with. A move holds these for
-    // the whole drag and recomputes only the yaw, so the picture keeps the
-    // attitude it had and just turns to stay square to the viewer.
+    // The tilt and roll the screen was picked up with. PC streaming's move
+    // holds these for the whole drag and recomputes only the yaw, so the
+    // picture keeps the attitude it had and just turns to stay square to the
+    // viewer.
     float grabPitch;
     float grabRoll;
+    // Local playback's move instead squares the screen up to the live head
+    // with no roll, easing out of whatever it was turned by when picked up,
+    // and finishing that ease after the hand lets go
+    ScreenLevel screenLevel;
     // Resize scales about the centre, which stays put. These are the corner
     // opposite the one being dragged, and their signs say which corner is held.
     float grabOppX, grabOppY;
@@ -1899,6 +1923,11 @@ typedef struct XrCtx {
     int screenFaceViewer;
     // A1: User's cog Tilt offset (rad) added on top of auto-facing pitch when screenFaceViewer is active
     float screenTiltOffset;
+    // With face viewer on, the point the screen was last squared to: the live head a drag left
+    // it facing (screenFaceRefAfterDrag), the placement origin after a restore, recentre or
+    // reseed (all zero = the origin). Cog Height, cog Tilt, the Tilt readout and the face
+    // toggle work against it, so touching them after a drag turns nothing.
+    Vec3 screenFaceRef;
     // A7: Controller hand currently holding trigger/grip on picture for stick adjust & badge (-1 = none)
     int screenAdjustHand;
     ScreenInputState screenCtrl;
@@ -2061,8 +2090,12 @@ typedef struct XrCtx {
     OverlaySubtitlePlacementLayout lastSubtitleLayout;
     int lastSubtitleLayoutValid;
     int subtitleBelowDanmakuAvoiding;
+    OverlaySubtitleSlotEase subtitleSlotEase;
     OverlaySurfaceGeom lastSubtitleSurface;
     int lastSubtitleSurfaceValid;
+    // The subtitles as last drawn, for the next frame's danmaku pass to give way to (kept
+    // between cues for the next one's first frame)
+    OverlayGiveWaySubtitle subtitleGiveWay;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;
@@ -2450,9 +2483,16 @@ int roomEffective(XrCtx* ctx);
 // The room drawn now: roomEffective's, or across a switch the one standing
 // until the next is whole (xr_room.c)
 int roomShown(XrCtx* ctx);
+// roomShown against a given clock, for a caller outside the frame loop (whose frame clock is
+// the last frame's, from before whatever happened since)
+int roomShownAt(XrCtx* ctx, int64_t now);
 // The room the picture hangs in: roomShown's while one is drawn, otherwise
 // roomEffective's (xr_room.c)
 int roomPlaced(XrCtx* ctx);
+// The stick's set distance the placement reads (screenSetDistRead): none while a room has the
+// picture on its wall. The frame (xr_layers.c) and the pose handed back to be saved (xr_input.c)
+// both ask this one test of which state the placement is in
+ScreenSetDist* screenSetDistInForce(XrCtx* ctx);
 // Frees the model of a room still going up, for the context's destroy
 void freeComingRoom(XrCtx* ctx);
 int roomResizable(int style);

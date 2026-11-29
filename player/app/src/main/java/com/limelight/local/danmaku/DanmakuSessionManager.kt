@@ -494,6 +494,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
             screenRadiusM = screenRadiusM,
             screenPitchDeg = screenPitchDeg,
             belowTopOffsetDeg = belowTopOffsetDeg,
+            screenNearSaved = global.screenNearSaved,
         )
     }
 
@@ -532,6 +533,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         screenRadiusM: Float = 0.0f,
         screenPitchDeg: Float? = null,
         belowTopOffsetDeg: Float = 0.0f,
+        screenNearSaved: Boolean? = null,
     ) {
         post {
             rasterizer.setScreenFovDeg(fovDeg)
@@ -549,6 +551,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 screenRadiusM = screenRadiusM,
                 screenPitchDeg = screenPitchDeg,
                 belowTopOffsetDeg = belowTopOffsetDeg,
+                screenNearSaved = screenNearSaved,
             )
             rasterizer.setTexelsPerDeg(engine.computeZoneLayout().texelsPerDeg)
             tickOnWorker(forcePush = false)

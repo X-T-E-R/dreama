@@ -1,5 +1,6 @@
 package com.limelight.local.danmaku
 
+import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
 import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.StereoSourceFormat
@@ -74,6 +75,9 @@ class DanmakuEngine(
     private var screenRadiusM: Float = 0.0f
     private var belowTopOffsetDeg: Float = 0.0f
     private var nativeResolvedLayout: NativeDanmakuResolvedLayout? = null
+    // The near-screen state saved with the placement (GlobalPaletteSettings.screenNearSaved),
+    // what the layout starts from until native publishes its own
+    private var screenNearSaved: Boolean? = null
     private var lastAdoptedNativePos: DanmakuPosition? = null
     private var lastAdoptedNativeRows: Int = 0
     private var lastAdoptedAutoSurroundRows: Int = 0
@@ -203,7 +207,8 @@ class DanmakuEngine(
     private fun resolveFallbackZoneLayout(requestedRowsOverride: Int = settings.rows): DanmakuZoneLayout {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
-        val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
+        // As native draws the picture (overlayPictureVFovDeg), curved too
+        val vFov = DanmakuDepthMath.pictureVFovDeg(fovW, aspect, screenCurved, screenRadiusM, screenDistM)
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = settings.position,
             screenFovDeg = fovW,
@@ -226,6 +231,8 @@ class DanmakuEngine(
             surroundRadiusM = settings.surroundRadiusM,
             screenCurved = screenCurved,
             screenRadiusM = screenRadiusM,
+            screenNear = nativeResolvedLayout?.screenNear
+                ?: DanmakuDepthMath.surroundNearStart(screenNearSaved, screenDistM),
         )
     }
 
@@ -298,9 +305,13 @@ class DanmakuEngine(
         if (prevZone == nextZone) {
             return false
         }
+        // Native moved the zone by itself (the automatic band giving way to the strip in front
+        // of a near screen and back, the strip's side fallback): what is on screen is carried
+        // over into the new zone rather than wiped
         val changed = reconcileActiveItemsForLayoutChange(
             computeLayoutMetricsForZone(prevZone),
             computeLayoutMetricsForZone(nextZone),
+            carryOverPositionChange = true,
         )
         if (wasUsingPreviewClock != usingPreviewClock) {
             pendingClockReset = true
@@ -311,6 +322,7 @@ class DanmakuEngine(
     private fun reconcileActiveItemsForLayoutChange(
         prev: TrackLayoutMetrics,
         next: TrackLayoutMetrics,
+        carryOverPositionChange: Boolean = false,
     ): Boolean {
         val posChanged = prev.effectivePos != next.effectivePos
         val rowsChanged = prev.scrollTrackCount != next.scrollTrackCount
@@ -326,7 +338,8 @@ class DanmakuEngine(
         }
         dirtySnapshot = true
 
-        if (posChanged) {
+        if (posChanged && !carryOverPositionChange) {
+            // The user chose another position: a fresh zone
             clearActiveItems()
             previewActive = false
             previewSessionActive = false
@@ -352,7 +365,15 @@ class DanmakuEngine(
         val depthBands = computeCurrentDepthBands()
         val layered = depthBands.appliedSpreadPct > 0.1f
         val paddedHeightDeg = next.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * next.stripScale
-        val widthChanged = abs(prev.zoneWidthDeg - next.zoneWidthDeg) > 1e-3f
+        // Carried into another zone, a comment keeps its lane and takes the new zone's width
+        // (a scroll goes on from where it is at the new zone's speed) and depth
+        val widthChanged = abs(prev.zoneWidthDeg - next.zoneWidthDeg) > 1e-3f || posChanged
+        if (posChanged) {
+            for (it in active) {
+                it.fixedPhiDeg = depthBands.phiFor(it.layerBand)
+            }
+            pendingDepthAnim = true
+        }
 
         // Disappeared lanes (trackIndex >= new lane count) are dropped cleanly rather than
         // re-homed into surviving lanes (which would collide/overlap) or squeezed (which would
@@ -421,7 +442,8 @@ class DanmakuEngine(
     private fun computeLayoutMetricsForZone(zone: DanmakuZoneLayout): TrackLayoutMetrics {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
-        val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
+        // As native draws the picture (overlayPictureVFovDeg), curved too
+        val vFov = DanmakuDepthMath.pictureVFovDeg(fovW, aspect, screenCurved, screenRadiusM, screenDistM)
         val isStrip = zone.effectivePos == DanmakuPosition.ABOVE || zone.effectivePos == DanmakuPosition.BELOW
         val stripScale = if (isStrip) {
             if (zone.texMarginV > 0.001f && zone.texMarginV < 0.45f) {
@@ -490,7 +512,36 @@ class DanmakuEngine(
             texH = zone.texH,
             zoneLayout = zone,
             stripScale = stripScale,
+            laneCompression = if (zone.effectivePos == DanmakuPosition.SURROUND) {
+                DanmakuDepthMath.surroundLaneCompression(zone.topElevDeg, zone.botElevDeg)
+            } else {
+                1.0f
+            },
         )
+    }
+
+    /**
+     * Normalized x a scrolling comment of width [wNorm] enters at. SURROUND places comment centres
+     * at their world azimuth while glyphs keep their band-angle width, so on a band row whose
+     * azimuth spacing is compressed by `k` a comment reaches `w / (2k)` past its centre: it enters
+     * that much further out so it is fully outside the content window at spawn at every head yaw.
+     * 1.0 elsewhere (k = 1).
+     */
+    fun scrollEntryXNorm(m: TrackLayoutMetrics, wNorm: Float): Float =
+        1.0f + 0.5f * wNorm * (1.0f / m.laneCompression - 1.0f)
+
+    /** Normalized travel from [scrollEntryXNorm] until the comment has fully left the window (+0.04). */
+    fun scrollTravelNorm(m: TrackLayoutMetrics, wNorm: Float): Float =
+        1.0f + wNorm / m.laneCompression + 0.04f
+
+    /**
+     * Largest tail (x + w) a previous comment of width [prevWNorm] may have for a lane to accept a
+     * new comment entering at [scrollEntryXNorm]: keeps [TrackLayoutMetrics.gapDeg] of band angle
+     * between them on every SURROUND row at every head yaw (same `1 - gap` elsewhere).
+     */
+    fun scrollMaxPrevTailNorm(m: TrackLayoutMetrics, prevWNorm: Float): Float {
+        val invK = 1.0f / m.laneCompression
+        return 1.0f - (m.gapDeg / m.zoneWidthDeg) * invK - 0.5f * prevWNorm * (invK - 1.0f)
     }
 
     /** Computes angular speed for a given depth band (`0.9 : 1.0 : 1.1` when layered, capped at 12°/s). */
@@ -600,6 +651,7 @@ class DanmakuEngine(
             screenRadiusM = screenRadiusM,
             screenPitchDeg = screenPitchDeg,
             belowTopOffsetDeg = belowTopOffsetDeg,
+            screenNearSaved = global.screenNearSaved,
         )
     }
 
@@ -620,12 +672,13 @@ class DanmakuEngine(
         screenRadiusM: Float = this.screenRadiusM,
         screenPitchDeg: Float? = this.screenPitchDeg,
         belowTopOffsetDeg: Float = this.belowTopOffsetDeg,
+        screenNearSaved: Boolean? = this.screenNearSaved,
     ) {
         val prevMetrics = computeLayoutMetrics()
         val wasUsingPreviewClock = usingPreviewClock
         val f = fovDeg.coerceIn(12.0f, 110.0f)
         val a = aspect.coerceIn(0.5f, 4.0f)
-        val d = distM.coerceIn(1.2f, 12.0f)
+        val d = distM.coerceIn(ScreenReadout.DIST_MIN_M, ScreenReadout.DIST_MAX_M)
         val pitchChanged = screenPitchDeg != this.screenPitchDeg
         val geomChanged = f != this.screenFovDeg || a != this.screenAspect || d != this.screenDistM
             || cylinderSupported != this.cylinderSupported || roomOn != this.roomOn
@@ -635,6 +688,7 @@ class DanmakuEngine(
             || abs(screenRadiusM - this.screenRadiusM) > 0.01f
             || pitchChanged
             || abs(belowTopOffsetDeg - this.belowTopOffsetDeg) > 0.05f
+            || screenNearSaved != this.screenNearSaved
         if (geomChanged || stereoActive != this.stereoActive || sourceFormat != this.sourceFormat) {
             dirtySnapshot = true
         }
@@ -649,6 +703,7 @@ class DanmakuEngine(
         this.screenRadiusM = screenRadiusM
         this.screenPitchDeg = screenPitchDeg
         this.belowTopOffsetDeg = belowTopOffsetDeg
+        this.screenNearSaved = screenNearSaved
         this.stereoActive = stereoActive
         this.sourceFormat = sourceFormat
         this.contentPhiDeg = contentPhiDeg.coerceIn(0.0f, DanmakuDepthMath.MAX_NEAR_PHI_DEG)
@@ -963,7 +1018,8 @@ class DanmakuEngine(
             while (i >= 0) {
                 val item = active[i]
                 if (item.isPreview && item.mode == DanmakuMode.SCROLL && item.velNormPerSec < 0f) {
-                    if (item.tailNormAt(previewClockMs) < -0.04f) {
+                    val exitTail = -0.04f - 0.5f * item.wNorm * (1.0f / metrics.laneCompression - 1.0f)
+                    if (item.tailNormAt(previewClockMs) < exitTail) {
                         if (isLaneOccupiedByReal(DanmakuMode.SCROLL, item.trackIndex)) {
                             item.atlasSlot?.let(::releaseSlot)
                             active.removeAt(i)
@@ -972,7 +1028,7 @@ class DanmakuEngine(
                             // Reuse already-rasterized atlas slot and wrap back to right overhang seamlessly!
                             active[i] = item.copy(
                                 spawnRealMs = previewClockMs,
-                                xStartNorm = 1.02f,
+                                xStartNorm = scrollEntryXNorm(metrics, item.wNorm) + 0.02f,
                             )
                             dirtySnapshot = true
                         }
@@ -1234,7 +1290,10 @@ class DanmakuEngine(
 
     fun computeCurrentDepthBands(): DanmakuDepthBands {
         val effContent = DanmakuDepthMath.resolveContentPhi(stereoActive, sourceFormat, contentPhiDeg)
-        return DanmakuDepthMath.computeDepthBands(effContent, settings, screenDistM)
+        return DanmakuDepthMath.computeDepthBands(
+            effContent, settings, screenDistM,
+            nativeResolvedLayout?.screenNear ?: DanmakuDepthMath.surroundNearStart(screenNearSaved, screenDistM),
+        )
     }
 
     private fun tryPlaceItem(
@@ -1284,7 +1343,7 @@ class DanmakuEngine(
         return if (raw.mode == DanmakuMode.SCROLL) {
             val speedDeg = bandSpeedDegPerSec(m, band, layered)
             val velNormPerSec = -(speedDeg / m.zoneWidthDeg)
-            val totalTravelNorm = 1.0f + wNorm + 0.04f
+            val totalTravelNorm = scrollTravelNorm(m, wNorm)
             val durationMs = ((totalTravelNorm / (-velNormPerSec)) * 1000.0f).toLong().coerceAtLeast(1000L)
             ActiveDanmakuItem(
                 runtimeId = nextRuntimeId++,
@@ -1297,7 +1356,7 @@ class DanmakuEngine(
                 spawnRealMs = timelineRealMs,
                 durationRealMs = durationMs,
                 fadeMs = 0L,
-                xStartNorm = 1.0f,
+                xStartNorm = scrollEntryXNorm(m, wNorm),
                 velNormPerSec = velNormPerSec,
                 yNormInArea = yNormInArea,
                 wNorm = wNorm,
@@ -1362,8 +1421,6 @@ class DanmakuEngine(
         allowMid: Boolean,
         allowNear: Boolean,
     ): Int {
-        val gapNorm = m.gapDeg / m.zoneWidthDeg
-        val maxAllowedTail = 1.0f - gapNorm
         for (track in 0 until m.scrollTrackCount) {
             val band = DanmakuLayerBand.forScrollTrack(track)
             val allowed = when (band) {
@@ -1375,7 +1432,7 @@ class DanmakuEngine(
             var free = true
             for (it in active) {
                 if (!it.isPreview && it.mode == DanmakuMode.SCROLL && it.trackIndex == track) {
-                    if (it.tailNormAt(timelineRealMs) > maxAllowedTail) {
+                    if (it.tailNormAt(timelineRealMs) > scrollMaxPrevTailNorm(m, it.wNorm)) {
                         free = false
                         break
                     }
@@ -1505,7 +1562,7 @@ class DanmakuEngine(
             val speedDeg = bandSpeedDegPerSec(m, band, layered)
             val velNormPerSec = -(speedDeg / m.zoneWidthDeg)
             val xNorm = if (flyInFromRight) {
-                1.0f
+                scrollEntryXNorm(m, wNorm)
             } else {
                 PREVIEW_SCROLL_X_STARTS[i % PREVIEW_SCROLL_X_STARTS.size].coerceIn(0.06f, max(0.06f, 0.92f - wNorm))
             }
@@ -1793,4 +1850,6 @@ data class TrackLayoutMetrics(
     val texH: Int = XrShared.DANMAKU_TEX_H,
     val zoneLayout: DanmakuZoneLayout? = null,
     val stripScale: Float = 1.0f,
+    /** SURROUND worst-case band-angle per world-azimuth rate (native `overlaySurroundLaneCompression`); 1 elsewhere. */
+    val laneCompression: Float = 1.0f,
 )

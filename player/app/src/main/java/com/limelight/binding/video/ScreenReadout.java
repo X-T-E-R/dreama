@@ -33,10 +33,13 @@ public final class ScreenReadout {
     public static final float FOV_DEFAULT_DEG = 50.0f;
     public static final float[] FOV_DETENTS = { 40.0f, 50.0f, 62.0f, 80.0f };
 
-    public static final float DIST_MIN_M = 1.2f;
+    // Local playback 0.5..12 m (native SCREEN_DIST_MIN_M / MAX_M); 1.2 m, the former floor, is a
+    // detent (SCREEN_DIST_COMFORT_M): the line below which the distance is felt in the eyes.
+    public static final float DIST_MIN_M = 0.5f;
+    public static final float DIST_COMFORT_M = 1.2f;
     public static final float DIST_MAX_M = 12.0f;
     public static final float DIST_DEFAULT_M = 3.0f;
-    public static final float[] DIST_DETENTS = { 2.0f, 3.0f, 5.0f };
+    public static final float[] DIST_DETENTS = { DIST_COMFORT_M, 2.0f, 3.0f, 5.0f };
 
     public static final float SURROUND_DIST_MIN_M = 0.8f;
     public static final float SURROUND_DIST_MAX_M = 6.0f;
@@ -44,12 +47,21 @@ public final class ScreenReadout {
     public static final float SURROUND_ELEV_MAX_DEG = 70.0f;
 
     // Local-playback screen width & distance preference bounds in decimetres (C2):
-    // min 3 dm (0.3 m) covers 12..30 deg at 1.2 m (matching native SCREEN_MIN_WIDTH = 0.25 m);
+    // min 3 dm (0.3 m): the smallest screen, 30 deg at 0.5 m, is 0.27 m and rounds to 3 dm
+    // (native SCREEN_MIN_WIDTH = 0.25 m);
     // max 360 dm (36.0 m) covers 110 deg flat width at 12.0 m (34.28 m), matching SCREEN_LOCAL_MAX_WIDTH.
     public static final int MIN_SCREEN_SIZE_DM = 3;
     public static final int MAX_SCREEN_SIZE_DM = 360;
-    public static final int MIN_SCREEN_DIST_DM = 12;
+    public static final int MIN_SCREEN_DIST_DM = 5;
     public static final int MAX_SCREEN_DIST_DM = 120;
+    // The same placement in centimetres, kept beside the decimetre keys: a screen
+    // pulled in to 0.54 m would come back at 0.5 m and a 0.27 m width at 0.3 m
+    // (33.4 deg for 30) off decimetres alone. The width floor is native's
+    // SCREEN_MIN_WIDTH, 0.25 m.
+    public static final int MIN_SCREEN_SIZE_CM = 25;
+    public static final int MAX_SCREEN_SIZE_CM = MAX_SCREEN_SIZE_DM * 10;
+    public static final int MIN_SCREEN_DIST_CM = MIN_SCREEN_DIST_DM * 10;
+    public static final int MAX_SCREEN_DIST_CM = MAX_SCREEN_DIST_DM * 10;
 
     // R9: C4 legibility floors on far distance pushes
     public static final float TRANSPORT_MIN_ANGULAR_H_DEG = 2.2f;
@@ -67,10 +79,10 @@ public final class ScreenReadout {
     public static final int LAYER_BUDGET_HARDWARE_MAX = 16;
     public static final int LAYER_BUDGET_DESIGN_MAX = 13;
 
-    public static final String[] DIST_TICK_LABELS = { "2", "3", "5" };
+    public static final String[] DIST_TICK_LABELS = { "1.2", "2", "3", "5" };
     public static final String[] SIZE_TICK_LABELS = { "40", "50", "62", "80" };
     public static final float[] DIST_TICK_POSITIONS = {
-            distNorm(2.0f), distNorm(3.0f), distNorm(5.0f)
+            distNorm(DIST_COMFORT_M), distNorm(2.0f), distNorm(3.0f), distNorm(5.0f)
     };
     public static final float[] SIZE_TICK_POSITIONS = {
             sizeNorm(40.0f), sizeNorm(50.0f), sizeNorm(62.0f), sizeNorm(80.0f)
@@ -207,7 +219,7 @@ public final class ScreenReadout {
      * F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
      * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
      * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
-     * against either distance [1.2..12.0 m] or angular width [12°..110°] in the movement direction.
+     * against either distance [0.5..12.0 m] or angular width [12°..110°] in the movement direction.
      */
     public static boolean applyDistanceKeepingPhysicalWidth(
             float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
@@ -261,12 +273,51 @@ public final class ScreenReadout {
      * orientation carries an intentional pitch (1) vs legacy vertical-only pose (0).
      */
     public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch) {
+        return formatSavedPose(src, offset, hasExplicitPitch, null, 0);
+    }
+
+    /**
+     * The same, followed by the point the screen was last squared to (fields 12-14), so a
+     * restored placement reads its cog Tilt against it rather than the origin. A null or
+     * non-finite reference is left out.
+     */
+    public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch,
+                                         float[] faceRef, int faceRefOffset) {
+        return formatSavedPose(src, offset, hasExplicitPitch, faceRef, faceRefOffset, null, 0);
+    }
+
+    /**
+     * The same, followed after the face reference by the near-screen state the placement is in
+     * (field 15: 1 the strip, 0 the band) and the distance it reads (field 16, metres: where the
+     * screen was put), so a restored screen starts in the same state. Left out with the face
+     * reference, or when null or not usable.
+     */
+    public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch,
+                                         float[] faceRef, int faceRefOffset,
+                                         float[] near, int nearOffset) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 10; i++) {
             if (i > 0) sb.append(',');
             sb.append(src[offset + i]);
         }
         sb.append(',').append(hasExplicitPitch ? '1' : '0');
+        if (faceRef != null && faceRef.length >= faceRefOffset + 3) {
+            boolean finite = true;
+            for (int i = 0; i < 3; i++) {
+                finite &= Float.isFinite(faceRef[faceRefOffset + i]);
+            }
+            if (finite) {
+                for (int i = 0; i < 3; i++) {
+                    sb.append(',').append(faceRef[faceRefOffset + i]);
+                }
+                if (near != null && near.length >= nearOffset + 2
+                        && Float.isFinite(near[nearOffset]) && Float.isFinite(near[nearOffset + 1])
+                        && near[nearOffset + 1] > 0.0f) {
+                    sb.append(',').append(near[nearOffset] >= 0.5f ? '1' : '0');
+                    sb.append(',').append(near[nearOffset + 1]);
+                }
+            }
+        }
         return sb.toString();
     }
 
@@ -275,6 +326,26 @@ public final class ScreenReadout {
      * flag) into outPose[0..9] and outHasExplicitPitch[0]. Returns false if malformed.
      */
     public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch) {
+        return parseSavedPose(saved, outPose, outHasExplicitPitch, null);
+    }
+
+    /**
+     * The same, also reading the face reference (fields 12-14) into outFaceRef[0..2], with
+     * outFaceRef[3] set to 1 when one was there and 0 when not (a pose saved by an earlier build,
+     * or malformed reference fields, still parses, without it).
+     */
+    public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch,
+                                         float[] outFaceRef) {
+        return parseSavedPose(saved, outPose, outHasExplicitPitch, outFaceRef, null);
+    }
+
+    /**
+     * The same, also reading the near-screen state and its distance (fields 15-16) into
+     * outNear[0..1], with outNear[2] set to 1 when they were there and 0 when not (a pose saved by
+     * an earlier build, or malformed fields, still parses, without them).
+     */
+    public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch,
+                                         float[] outFaceRef, float[] outNear) {
         if (saved == null || outPose == null || outPose.length < 10) {
             return false;
         }
@@ -291,10 +362,44 @@ public final class ScreenReadout {
             if (outHasExplicitPitch != null && outHasExplicitPitch.length > 0) {
                 outHasExplicitPitch[0] = explicitPitch;
             }
-            return true;
         } catch (NumberFormatException e) {
             return false;
         }
+        if (outFaceRef != null && outFaceRef.length >= 4) {
+            outFaceRef[3] = 0.0f;
+            if (parts.length >= 14) {
+                try {
+                    float x = Float.parseFloat(parts[11]);
+                    float y = Float.parseFloat(parts[12]);
+                    float z = Float.parseFloat(parts[13]);
+                    if (Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(z)) {
+                        outFaceRef[0] = x;
+                        outFaceRef[1] = y;
+                        outFaceRef[2] = z;
+                        outFaceRef[3] = 1.0f;
+                    }
+                } catch (NumberFormatException e) {
+                    // The pose itself is good: restore it against the origin
+                }
+            }
+        }
+        if (outNear != null && outNear.length >= 3) {
+            outNear[2] = 0.0f;
+            if (parts.length >= 16) {
+                try {
+                    String state = parts[14].trim();
+                    float d = Float.parseFloat(parts[15]);
+                    if (("0".equals(state) || "1".equals(state)) && Float.isFinite(d) && d > 0.0f) {
+                        outNear[0] = "1".equals(state) ? 1.0f : 0.0f;
+                        outNear[1] = d;
+                        outNear[2] = 1.0f;
+                    }
+                } catch (NumberFormatException e) {
+                    // The pose itself is good: the latch starts unseeded, as for an earlier build's
+                }
+            }
+        }
+        return true;
     }
 
     /** Equivalent 16:9 diagonal inches per ux-spec.md §6.12. */
@@ -320,7 +425,7 @@ public final class ScreenReadout {
         return (clamped - FOV_MIN_DEG) / (FOV_MAX_DEG - FOV_MIN_DEG);
     }
 
-    /** Normalized [0..1] scale bar position for distance (logarithmic 2 m..8 m). */
+    /** Normalized [0..1] scale bar position for distance (logarithmic 0.5 m..12 m). */
     public static float distNorm(float distM) {
         float clamped = clampDist(distM);
         return (float)(Math.log(clamped / DIST_MIN_M) / Math.log(DIST_MAX_M / DIST_MIN_M));
@@ -680,5 +785,27 @@ public final class ScreenReadout {
                 surroundElevNorm(elevDeg),
                 new float[] { 0.0f, 0.5f, 1.0f },
                 new String[] { "-70°", "0°", "+70°" });
+    }
+
+    /**
+     * A local placement value in centimetres, from its decimetre key and the centimetre key
+     * beside it. The centimetre key counts only while it still rounds to the decimetre key:
+     * anything that writes decimetres alone (an older build, 2D Settings) has moved the value
+     * since, and what it wrote stands. Without one (stores from before the centimetre keys)
+     * the decimetres are the value.
+     */
+    public static int localCentimetres(int dm, boolean hasCm, int cm) {
+        if (hasCm && Math.abs(cm - dm * 10) <= 5) {
+            return cm;
+        }
+        return dm * 10;
+    }
+
+    public static int clampLocalDistCm(int cm) {
+        return Math.max(MIN_SCREEN_DIST_CM, Math.min(MAX_SCREEN_DIST_CM, cm));
+    }
+
+    public static int clampLocalSizeCm(int cm) {
+        return Math.max(MIN_SCREEN_SIZE_CM, Math.min(MAX_SCREEN_SIZE_CM, cm));
     }
 }

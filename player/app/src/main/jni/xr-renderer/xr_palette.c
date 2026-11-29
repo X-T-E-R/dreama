@@ -6,6 +6,7 @@
 
 #include "xr_palette.h"
 #include "xr_layout.h"
+#include "xr_screen_ctrl.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -411,15 +412,22 @@ XrPosef paletteComputeUprightPose(Vec3 position, Vec3 headPos) {
 }
 
 XrPosef paletteComputeBarOpenPose(XrPosef headPose) {
-    // 20 deg below current gaze direction, 0.50 m in front of eyes
+    return paletteComputeBarOpenPoseAt(headPose, PALETTE_PIN_DIST_M);
+}
+
+XrPosef paletteComputeBarOpenPoseAt(XrPosef headPose, float distM) {
+    // 20 deg below current gaze direction, 0.50 m (or distM) in front of eyes
+    if (!(distM > 0.0f)) {
+        distM = PALETTE_PIN_DIST_M;
+    }
     float dropRad = degToRad(PALETTE_PIN_DROP_DEG);
     Vec3 dirLocal = { 0.0f, -sinf(dropRad), -cosf(dropRad) };
     Vec3 dirWorld = quatRotate(headPose.orientation, dirLocal);
     Vec3 head = { headPose.position.x, headPose.position.y, headPose.position.z };
     Vec3 pos = {
-        head.x + dirWorld.x * PALETTE_PIN_DIST_M,
-        head.y + dirWorld.y * PALETTE_PIN_DIST_M,
-        head.z + dirWorld.z * PALETTE_PIN_DIST_M
+        head.x + dirWorld.x * distM,
+        head.y + dirWorld.y * distM,
+        head.z + dirWorld.z * distM
     };
     return paletteComputeUprightPose(pos, head);
 }
@@ -532,12 +540,70 @@ static float effectiveMountScale(const PaletteState* st) {
     return clampf(st->mount.sizeScale, PALETTE_MOUNT_SCALE_MIN, PALETTE_MOUNT_SCALE_MAX);
 }
 
+static float pinnedScale(const PaletteState* st) {
+    if (st == NULL || !st->pinned || !(st->pinScale > 0.0f) || !(st->pinScale < 1.0f)) {
+        return 1.0f;
+    }
+    return st->pinScale;
+}
+
 float paletteWidthM(const PaletteState* st) {
-    return PALETTE_W_M * effectiveMountScale(st);
+    return PALETTE_W_M * effectiveMountScale(st) * pinnedScale(st);
 }
 
 float paletteHeightM(const PaletteState* st) {
-    return PALETTE_H_M * effectiveMountScale(st);
+    return PALETTE_H_M * effectiveMountScale(st) * pinnedScale(st);
+}
+
+float palettePinDistM(const PaletteState* st) {
+    return screenHeadUiDistM(PALETTE_PIN_DIST_M, st != NULL ? st->screenViewDistM : 0.0f);
+}
+
+float paletteRaiseDistMaxEnterM(const PaletteState* st) {
+    return screenHeadUiDistM(PALETTE_RAISE_DIST_MAX_ENTER_M,
+                             st != NULL ? st->screenViewDistM : 0.0f);
+}
+
+// The staying limit keeps its margin over the entering one, but not up to the picture:
+// it ends at 0.95 of its distance, so the palette goes before it reaches the picture
+float paletteRaiseDistMaxExitM(const PaletteState* st) {
+    float enter = paletteRaiseDistMaxEnterM(st);
+    float d = st != NULL ? st->screenViewDistM : 0.0f;
+    float exitM = enter + (PALETTE_RAISE_DIST_MAX_EXIT_M - PALETTE_RAISE_DIST_MAX_ENTER_M);
+    if (d > 0.0f && exitM > 0.95f * d) {
+        exitM = 0.95f * d;
+    }
+    if (exitM > PALETTE_RAISE_DIST_MAX_EXIT_M) {
+        exitM = PALETTE_RAISE_DIST_MAX_EXIT_M;
+    }
+    return exitM > enter ? exitM : enter;
+}
+
+float paletteRaiseDistMinEnterM(const PaletteState* st) {
+    float m = paletteRaiseDistMaxEnterM(st) - PALETTE_RAISE_DIST_MIN_WINDOW_M;
+    if (m > PALETTE_RAISE_DIST_MIN_ENTER_M) {
+        m = PALETTE_RAISE_DIST_MIN_ENTER_M;
+    }
+    return m > PALETTE_RAISE_DIST_FLOOR_M ? m : PALETTE_RAISE_DIST_FLOOR_M;
+}
+
+float paletteRaiseDistMinExitM(const PaletteState* st) {
+    float m = paletteRaiseDistMinEnterM(st) - (PALETTE_RAISE_DIST_MIN_ENTER_M - PALETTE_RAISE_DIST_MIN_EXIT_M);
+    return m > SCREEN_HEAD_UI_MIN_M ? m : SCREEN_HEAD_UI_MIN_M;
+}
+
+// A spot that would be behind (or at) a near picture, seen from the head
+static int pastNearScreen(const PaletteState* st, Vec3 pos, Vec3 head) {
+    float len = vecLen(vecSub(pos, head));
+    return st->screenViewDistM > 0.0f && screenHeadUiDistM(len, st->screenViewDistM) < len - 1e-4f;
+}
+
+// Opening pinned in front of the eyes: as near as a near picture asks, the size
+// following so it covers the same angle as at PALETTE_PIN_DIST_M
+static XrPosef pinInFront(PaletteState* st, XrPosef headPose) {
+    float distM = palettePinDistM(st);
+    st->pinScale = distM / PALETTE_PIN_DIST_M;
+    return paletteComputeBarOpenPoseAt(headPose, distM);
 }
 
 void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim* out) {
@@ -993,14 +1059,14 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
         geomEnterOk = palmOk
                 && gazeDeg <= PALETTE_RAISE_GAZE_ENTER_DEG
                 && normDeg <= PALETTE_RAISE_NORM_ENTER_DEG
-                && distM >= PALETTE_RAISE_DIST_MIN_ENTER_M
-                && distM <= PALETTE_RAISE_DIST_MAX_ENTER_M;
+                && distM >= paletteRaiseDistMinEnterM(st)
+                && distM <= paletteRaiseDistMaxEnterM(st);
 
         geomStayOk = palmOk
                 && gazeDeg <= PALETTE_RAISE_GAZE_EXIT_DEG
                 && normDeg <= PALETTE_RAISE_NORM_EXIT_DEG
-                && distM >= PALETTE_RAISE_DIST_MIN_EXIT_M
-                && distM <= PALETTE_RAISE_DIST_MAX_EXIT_M;
+                && distM >= paletteRaiseDistMinExitM(st)
+                && distM <= paletteRaiseDistMaxExitM(st);
     }
 
     if (st->bDismissPending) {
@@ -1175,22 +1241,29 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
     st->bDismissDropSinceNs = 0;
     st->raiseExitTracking = 0;
 
+    Vec3 openHead = { headPose.position.x, headPose.position.y, headPose.position.z };
+    Vec3 lastPin = { st->pinnedPose.position.x, st->pinnedPose.position.y,
+                     st->pinnedPose.position.z };
+    // The last pinned spot is reused when it is still in view, and still in front of
+    // the picture: one the picture has since come nearer than is not
+    int reuse = st->hasLastPinned && paletteWithinReopenCone(st->pinnedPose, headPose)
+            && !pastNearScreen(st, lastPin, openHead);
     if (handTracking || !gripValid) {
         st->pinned = 1;
-        if (st->hasLastPinned && paletteWithinReopenCone(st->pinnedPose, headPose)) {
+        if (reuse) {
             Vec3 headPos = { headPose.position.x, headPose.position.y, headPose.position.z };
             Vec3 pinPos = { st->pinnedPose.position.x, st->pinnedPose.position.y,
                             st->pinnedPose.position.z };
             st->pinnedPose = paletteComputeUprightPose(pinPos, headPos);
         }
         else {
-            st->pinnedPose = paletteComputeBarOpenPose(headPose);
+            st->pinnedPose = pinInFront(st, headPose);
         }
         st->hasLastPinned = 1;
         st->currentPose = st->pinnedPose;
         st->poseValid = 1;
     }
-    else if (st->hasLastPinned && paletteWithinReopenCone(st->pinnedPose, headPose)) {
+    else if (reuse) {
         Vec3 headPos = { headPose.position.x, headPose.position.y, headPose.position.z };
         Vec3 pinPos = { st->pinnedPose.position.x, st->pinnedPose.position.y,
                         st->pinnedPose.position.z };
@@ -1210,7 +1283,8 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
 }
 
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs) {
-    XrPosef target = paletteComputeBarOpenPose(headPose);
+    float keepScale = st->pinScale;
+    XrPosef target = pinInFront(st, headPose);
     if (st->open && st->pinned) {
         Vec3 curPos = { st->currentPose.position.x, st->currentPose.position.y,
                         st->currentPose.position.z };
@@ -1228,6 +1302,8 @@ void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, in
             st->bDismissDropSinceNs = 0;
         }
         else {
+            // Closing where it is: it keeps the size it was shown at
+            st->pinScale = keepScale;
             paletteClose(st, nowNs);
         }
         return;
@@ -1274,6 +1350,7 @@ void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t 
         st->pinned = 1;
         st->shownByRaise = 0;
         st->pinnedPose = st->currentPose;
+        st->pinScale = 1.0f;
         st->hasLastPinned = 1;
         st->animMode = PALETTE_ANIM_NONE;
         st->raiseExitTracking = 0;
@@ -1426,6 +1503,7 @@ void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGri
         st->pinned = 1;
         st->shownByRaise = 0;
         st->pinnedPose = paletteComputeUprightPose(curPos, headPos);
+        st->pinScale = 1.0f;
         st->hasLastPinned = 1;
         st->animMode = PALETTE_ANIM_NONE;
     }
@@ -1452,6 +1530,15 @@ void paletteStepDrag(PaletteState* st, XrPosef curAimPose, Vec3 headPos) {
         curAimPose.position.y + moved.y,
         curAimPose.position.z + moved.z
     };
+    // Dragged out past a near picture, it stops in front of it, along the line from the eyes
+    Vec3 out = vecSub(newPos, headPos);
+    float outLen = vecLen(out);
+    if (outLen > 1e-4f && pastNearScreen(st, newPos, headPos)) {
+        float keep = screenHeadUiDistM(outLen, st->screenViewDistM) / outLen;
+        newPos.x = headPos.x + out.x * keep;
+        newPos.y = headPos.y + out.y * keep;
+        newPos.z = headPos.z + out.z * keep;
+    }
     st->pinnedPose = paletteComputeUprightPose(newPos, headPos);
     st->currentPose = st->pinnedPose;
     st->hasLastPinned = 1;

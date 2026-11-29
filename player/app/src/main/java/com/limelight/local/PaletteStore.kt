@@ -12,6 +12,7 @@ import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.LocalScreenDims
 import com.limelight.local.stream.PrefsStore
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
@@ -277,23 +278,19 @@ object PaletteStore {
         val rawFloatPct = store.getInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
         val quantizedFloatPct = ((rawFloatPct / 5f).roundToInt() * 5).coerceIn(0, 50)
         // R1: Read local playback screen dimensions from dedicated local keys (falling back to
-        // streaming global keys on first run) so local 1.2..12 m / 12..110 deg poses stay isolated.
+        // streaming global keys on first run) so local 0.5..12 m / 12..110 deg poses stay isolated.
         val hasLocalDims = store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING)
             || store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING)
         val localDistM: Float
         val localFovDeg: Float
         if (hasLocalDims) {
-            val localDistDm = store.getInt(
-                PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING,
-                snap.actualScreenDistanceDm,
-            ).coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
-            val localSizeDm = store.getInt(
-                PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
-                snap.actualScreenSizeDm,
-            ).coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
-            localDistM = ScreenReadout.clampDist(localDistDm / 10f)
+            // Centimetres where they still agree with the decimetre keys, so a screen
+            // at 0.54 m comes back at 0.54 m rather than 0.5 m (and 30 deg, not 33.4)
+            val localDistCm = LocalScreenDims.distCm(store, snap.actualScreenDistanceDm)
+            val localSizeCm = LocalScreenDims.sizeCm(store, snap.actualScreenSizeDm)
+            localDistM = ScreenReadout.clampDist(localDistCm / 100f)
             localFovDeg = ScreenReadout.clampDistFov(
-                ScreenReadout.fovDegFromFlatWidth(localSizeDm / 10f, localDistM),
+                ScreenReadout.fovDegFromFlatWidth(localSizeCm / 100f, localDistM),
             )
         } else {
             localDistM = snap.actualScreenDistanceDm / 10f
@@ -369,7 +366,24 @@ object PaletteStore {
             ),
             danmakuShadowOn = store.getBoolean(KEY_DANMAKU_SHADOW_ON, false),
             debugLiftInsideCap = store.getBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, false),
+            screenNearSaved = readSavedScreenNear(store),
         )
+    }
+
+    /**
+     * The near-screen state saved with the screen's placement (`XrRenderer.saveScreenPose`), read
+     * from the key the local restore reads (the local one, else the streaming one), so Kotlin
+     * starts in the state native restores. Null where none was saved: no placement yet, or one
+     * saved before the state was.
+     */
+    @JvmStatic
+    fun readSavedScreenNear(store: PrefsStore): Boolean? {
+        val saved = store.getString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, null)
+            ?: store.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null)
+            ?: return null
+        val near = FloatArray(3)
+        val ok = ScreenReadout.parseSavedPose(saved, FloatArray(10), BooleanArray(1), FloatArray(4), near)
+        return if (ok && near[2] != 0.0f) near[0] >= 0.5f else null
     }
 
     @JvmStatic
@@ -384,10 +398,7 @@ object PaletteStore {
         }
         val clampedDist = ScreenReadout.clampDist(settings.screenDistM)
         val clampedFov = ScreenReadout.clampDistFov(settings.screenFovDeg)
-        val distDm = (clampedDist * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
-        val sizeDm = (ScreenReadout.flatWidthMeters(clampedFov, clampedDist) * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        val flatW = ScreenReadout.flatWidthMeters(clampedFov, clampedDist)
         val curvePct = ScreenReadout.quantizeCurvature(settings.screenCurvaturePct)
 
         store.batch { b ->
@@ -401,9 +412,9 @@ object PaletteStore {
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide
-            // local poses (1.2..12 m, 12..110 deg) never contaminate PC streaming's global keys.
-            b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, distDm)
-            b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
+            // local poses (0.5..12 m, 12..110 deg) never contaminate PC streaming's global keys.
+            LocalScreenDims.putDistM(b, clampedDist)
+            LocalScreenDims.putSizeM(b, flatW)
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
 
             if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {

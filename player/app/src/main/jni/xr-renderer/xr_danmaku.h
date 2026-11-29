@@ -91,6 +91,9 @@ typedef struct {
     float publishedLayoutReqOverhangDeg;
     float publishedLayoutReqGapDeg;
     int publishedLayoutReqSurroundManual;
+    // The latched near-screen state (overlaySurroundNearStep) the layout was resolved with, so
+    // Kotlin takes the automatic band's fallback from here instead of reading its own distance
+    int publishedScreenNear;
     OverlayDanmakuZoneLayout publishedLayout;
 
     // Render-thread-only active playback state & shared pure-C frame pipeline
@@ -124,7 +127,12 @@ typedef struct {
     float backingAlphaCurrent;
     DanmakuPosFadeState posFade;
     DanmakuStripSideState stripSide;
+    // Near-screen latch for the automatic band (overlaySurroundNearStep), from where the screen
+    // was put (ctx->screenSetDistM), never from the head's distance
+    int screenNear;
+    int screenNearSeeded;
     OverlayDanmakuZoneLayout heldFadeLayout;
+    int heldFadeScreenNear;
     int hasHeldFadeLayout;
 
     // Render-thread GL & OpenXR resources (staggered 4-stage lazy init only when enabled)
@@ -205,6 +213,19 @@ typedef struct {
     // swapchains sized for >= headset native px/deg. Falls back to cylinder/quad on GL/XR failure.
     OverlaySurroundAnchor surroundAnchor;
     int surroundReanchorPending;
+    // SURROUND band levelled where the viewer looks: the yaw it was last levelled at (held
+    // through tracking loss and jitter below 0.05 deg), the yaw its texture is laid out for
+    // (following it in steps of overlaySurroundTexYawStepDeg, so head turning alone redraws the
+    // texture once per step; the layer is turned the rest of the way), the band frame of that
+    // texture, and the clearance fade tables kept between frames.
+    float surroundHeadYawRad;
+    int surroundHeadYawValid;
+    float surroundTexYawRad;
+    int surroundTexYawValid;
+    OverlaySurroundBandFrame surroundBand;
+    OverlaySurroundRemapCache surroundRemapCache;
+    // Giving way to the subtitles: each comment's fade
+    OverlayDanmakuGiveWay giveWay;
     GLuint surroundProjProg;
     GLint surroundProjVpUniform;
     GLint surroundProjTexUniform;

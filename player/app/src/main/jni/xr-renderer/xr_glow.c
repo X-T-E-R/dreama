@@ -91,8 +91,21 @@ int glowRingIndex(int x, int y) {
     return -1;
 }
 
+float glowProudM(float viewDistM) {
+    if (!(viewDistM > 0.0f) || viewDistM >= GLOW_PROUD_KNEE_M) {
+        return GLOW_PROUD_M;
+    }
+    float k = GLOW_PROUD_M / (GLOW_PROUD_KNEE_M * (GLOW_PROUD_KNEE_M - GLOW_PROUD_M));
+    return viewDistM * viewDistM * k / (1.0f + viewDistM * k);
+}
+
 int glowCylinderFor(float screenWidth, float screenHeight, float screenRadius,
                     GlowCylinder* out) {
+    return glowCylinderForProud(screenWidth, screenHeight, screenRadius, GLOW_PROUD_M, out);
+}
+
+int glowCylinderForProud(float screenWidth, float screenHeight, float screenRadius,
+                         float proudM, GlowCylinder* out) {
     if (screenRadius <= 1e-3f || screenWidth <= 0.0f || screenHeight <= 0.0f) {
         return 0;
     }
@@ -109,7 +122,10 @@ int glowCylinderFor(float screenWidth, float screenHeight, float screenRadius,
     out->rectX = (GLOW_TEX - columns) / 2;
     // From the whole columns, so a cut glow is exactly as wide as what it shows
     out->centralAngle = wanted * columns / GLOW_TEX;
-    out->radius = screenRadius > 2.0f * GLOW_PROUD_M ? screenRadius - GLOW_PROUD_M : screenRadius;
+    if (!(proudM >= 0.0f)) {
+        proudM = GLOW_PROUD_M;
+    }
+    out->radius = screenRadius > 2.0f * proudM ? screenRadius - proudM : screenRadius;
     out->aspectRatio = out->radius * out->centralAngle / (GLOW_SCALE * screenHeight);
     return 1;
 }
