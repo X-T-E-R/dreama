@@ -645,6 +645,9 @@ class PluginPackageManager(
     internal var afterUpsertBeforeShutdownHookForTesting: (suspend () -> Unit)? = null
     @Volatile
     internal var afterWipeBeforeReplaceHookForTesting: (suspend () -> Unit)? = null
+    /** Runs in [verifyInstalledPluginLoad] after `openSource()` returns, before `verifyInitialized()`. */
+    @Volatile
+    internal var afterOpenBeforeVerifyHookForTesting: (suspend () -> Unit)? = null
 
     /**
      * Lock ordering invariant (deadlock-free): ALWAYS acquire [pluginLockFor] BEFORE [lockFor].
@@ -1119,8 +1122,14 @@ class PluginPackageManager(
         }
 
         if (firstInstanceId != null) {
-            var lastNotFound: java.io.FileNotFoundException? = null
-            for (attempt in 0..1) {
+            // openSource() and verifyInitialized() run outside pluginLockFor, so a concurrent
+            // reload / disable / uninstall can shut the runtime down (shutdownRuntimesForPlugin)
+            // after openSource() hands it out but before verifyInitialized() takes its callMutex.
+            // The closed runtime then fails with the generic INTERNAL error even though the plugin
+            // is fine. Such a runtime is a stale snapshot of the superseded package, not a plugin
+            // failure: re-resolve under pluginLockFor and verify a fresh runtime for the current one.
+            var lastStale: Throwable? = null
+            for (attempt in 0 until VERIFY_STALE_SNAPSHOT_MAX_ATTEMPTS) {
                 val targetId = if (attempt == 0) {
                     firstInstanceId
                 } else {
@@ -1130,8 +1139,10 @@ class PluginPackageManager(
                         store.listInstancesForPlugin(pluginId).firstOrNull { it.enabled }?.instanceId
                     } ?: return null
                 }
+                var src: PluginMediaSource? = null
                 try {
-                    val src = openSource(targetId, dnsResolver = dnsResolver)
+                    src = openSource(targetId, dnsResolver = dnsResolver)
+                    afterOpenBeforeVerifyHookForTesting?.invoke()
                     src.verifyInitialized()
                     return null
                 } catch (e: SourceNeedsSetupException) {
@@ -1139,8 +1150,12 @@ class PluginPackageManager(
                 } catch (e: com.limelight.local.media.SourceNeedsAuthException) {
                     return null
                 } catch (e: java.io.FileNotFoundException) {
-                    lastNotFound = e
+                    lastStale = e
                 } catch (t: Throwable) {
+                    if (src != null && src.isClosed) {
+                        lastStale = t
+                        continue
+                    }
                     // Re-collect secrets after init() in case it wrote cookies/storage before throwing
                     val freshSecrets = collectKnownSecretsForPlugin(pluginId)
                     return PluginLogger.redact(extractRawTechnicalError(t), freshSecrets)
@@ -1148,7 +1163,7 @@ class PluginPackageManager(
             }
             val freshSecrets = collectKnownSecretsForPlugin(pluginId)
             return PluginLogger.redact(
-                extractRawTechnicalError(lastNotFound ?: IOException("Plugin load failed")),
+                extractRawTechnicalError(lastStale ?: IOException("Plugin load failed")),
                 freshSecrets,
             )
         }
@@ -1683,6 +1698,13 @@ class PluginPackageManager(
     }
 
     companion object {
+        /**
+         * Upper bound on [verifyInstalledPluginLoad] re-verifications after the runtime it was
+         * handed was shut down (or its package dir removed) by a concurrent reload. Each retry
+         * only happens after another writer changed the plugin, so this is a livelock guard.
+         */
+        private const val VERIFY_STALE_SNAPSHOT_MAX_ATTEMPTS = 8
+
         const val LOCAL_FILE_ORIGIN = "local-file"
         const val DEV_ORIGIN_PREFIX = "dev:"
         const val METADATA_SYNTHETIC_INSTANCE_PREFIX = "__meta__:"
