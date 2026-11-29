@@ -441,6 +441,10 @@ final class XrPanels {
      * shader.
      */
     ByteBuffer buildPickerGrid() {
+        return buildPickerGridInto(null);
+    }
+
+    ByteBuffer buildPickerGridInto(ByteBuffer staging) {
         final float pad = 7.0f;
         // Matches the radius of the hover ring drawn over it, which is a
         // fraction of the cell rather than a pixel count
@@ -546,9 +550,7 @@ final class XrPanels {
             canvas.drawText(name, tile.centerX(), tile.bottom - 15.0f, label);
         }
 
-        ByteBuffer pixels = toBuffer(grid);
-        grid.recycle();
-        return pixels;
+        return copyAndRecycle(grid, staging);
     }
 
     // The cog ships as a PNG. There is nothing to tint or dim here, just a
@@ -580,6 +582,10 @@ final class XrPanels {
 
     // A framed landscape, which is about as much as reads at this size
     ByteBuffer buildEnvButton() {
+        return buildEnvButtonInto(null);
+    }
+
+    ByteBuffer buildEnvButtonInto(ByteBuffer staging) {
         Bitmap button = Bitmap.createBitmap(BUTTON_TEX, BUTTON_TEX,
                                             Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(button);
@@ -603,41 +609,33 @@ final class XrPanels {
         hills.close();
         canvas.drawPath(hills, paint);
 
-        return toBuffer(button);
+        return copyAndRecycle(button, staging);
     }
 
     /**
-     * The settings panel. A texture per tab, and the ones a room shows in
-     * their place, all drawn once here in COG_ART_ order, so changing tab in
-     * the session picks another swapchain rather than redrawing anything. Only
-     * the labels, tracks and cells live in the texture: thumbs, selection
-     * rings and the values beside the Room and Picture tabs' tracks are quads
-     * of their own, so using the panel costs no upload of a whole sheet. The
-     * 3D tab's ticks mark the running model's own pair, in the preferences'
-     * units.
+     * Draws one settings panel sheet into {@code staging} (or a fresh direct buffer when null)
+     * and recycles the temporary Bitmap immediately so callers never hold all 13 sheets at once.
      */
-    ByteBuffer[] buildCogTabs(boolean curveOk, boolean stereoOk, int defaultSeparation,
-                              int defaultConvergence) {
-        ByteBuffer[] sheets = new ByteBuffer[COG_ART_COUNT];
-        for (int art = 0; art < COG_ART_COUNT; art++) {
-            Bitmap sheet = buildCogSheet(art, curveOk, stereoOk, defaultSeparation,
-                    defaultConvergence);
-            sheets[art] = toBuffer(sheet);
-            sheet.recycle();
-        }
-        return sheets;
+    ByteBuffer buildCogSheetInto(int art, boolean curveOk, boolean stereoOk,
+                                 int defaultSeparation, int defaultConvergence,
+                                 ByteBuffer staging) {
+        Bitmap sheet = buildCogSheet(art, curveOk, stereoOk, defaultSeparation,
+                defaultConvergence);
+        return copyAndRecycle(sheet, staging);
     }
 
     // The cog that opens the settings panel
     ByteBuffer buildCogButton() {
+        return buildCogButtonInto(null);
+    }
+
+    ByteBuffer buildCogButtonInto(ByteBuffer staging) {
         // Never blank: the drawn gear stands in if the art does not decode
         Bitmap button = loadIcon("settings_icon.png", BUTTON_TEX);
         if (button == null) {
             button = buildCogFallback();
         }
-        ByteBuffer pixels = toBuffer(button);
-        button.recycle();
-        return pixels;
+        return copyAndRecycle(button, staging);
     }
 
     // One sheet of the panel. The ones past the tabs are what a room shows:
@@ -972,11 +970,11 @@ final class XrPanels {
         private static final int[] ROOM_ROWS =
                 { COG_ROOM_ROW_BRIGHTNESS, COG_ROOM_ROW_LIGHT_LEVEL, COG_ROOM_ROW_SIZE };
 
-        private final Bitmap bitmap = Bitmap.createBitmap(COG_READOUT_TEX_W, COG_READOUT_TEX_H,
+        private Bitmap bitmap = Bitmap.createBitmap(COG_READOUT_TEX_W, COG_READOUT_TEX_H,
                 Bitmap.Config.ARGB_8888);
-        private final Canvas canvas = new Canvas(bitmap);
+        private Canvas canvas = new Canvas(bitmap);
         private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final ByteBuffer pixels =
+        private ByteBuffer pixels =
                 ByteBuffer.allocateDirect(COG_READOUT_TEX_W * COG_READOUT_TEX_H * 4);
 
         Readout() {
@@ -990,6 +988,9 @@ final class XrPanels {
         // left end of a track starts. A Room tab value under zero leaves its
         // row blank; a Picture tab one is a real value.
         ByteBuffer draw(int[] values) {
+            if (bitmap == null || canvas == null || pixels == null || bitmap.isRecycled()) {
+                return null;
+            }
             canvas.drawColor(0, PorterDuff.Mode.CLEAR);
             float right = COG_READOUT_TEX_W - 8.0f;
             boolean picture = values.length > 0 && values[0] == READOUT_PICTURE;
@@ -1023,6 +1024,16 @@ final class XrPanels {
             bitmap.copyPixelsToBuffer(pixels);
             pixels.rewind();
             return pixels;
+        }
+
+        void release() {
+            Bitmap b = bitmap;
+            bitmap = null;
+            canvas = null;
+            pixels = null;
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
         }
     }
 
@@ -1060,11 +1071,11 @@ final class XrPanels {
      * ray stays the native side's own, since it moves with every frame.
      */
     static final class Marks {
-        private final Bitmap bitmap = Bitmap.createBitmap(COG_MARKS_TEX_W, COG_MARKS_TEX_H,
+        private Bitmap bitmap = Bitmap.createBitmap(COG_MARKS_TEX_W, COG_MARKS_TEX_H,
                 Bitmap.Config.ARGB_8888);
-        private final Canvas canvas = new Canvas(bitmap);
+        private Canvas canvas = new Canvas(bitmap);
         private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final ByteBuffer pixels =
+        private ByteBuffer pixels =
                 ByteBuffer.allocateDirect(COG_MARKS_TEX_W * COG_MARKS_TEX_H * 4);
 
         Marks() {
@@ -1076,6 +1087,9 @@ final class XrPanels {
         // One cell per row, by its place in the row, in COG_OPTION_ order. A
         // row under zero has nothing in force and goes unmarked.
         ByteBuffer draw(int[] cells) {
+            if (bitmap == null || canvas == null || pixels == null || bitmap.isRecycled()) {
+                return null;
+            }
             canvas.drawColor(0, PorterDuff.Mode.CLEAR);
             float left = COG_MARKS_L * COG_TEX_W;
             float top = COG_MARKS_T * COG_TEX_H;
@@ -1099,6 +1113,16 @@ final class XrPanels {
             pixels.rewind();
             return pixels;
         }
+
+        void release() {
+            Bitmap b = bitmap;
+            bitmap = null;
+            canvas = null;
+            pixels = null;
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
+        }
     }
 
     /**
@@ -1107,12 +1131,12 @@ final class XrPanels {
      * the one bitmap and buffer like the toast's.
      */
     static final class ClockStrip {
-        private final Bitmap bitmap = Bitmap.createBitmap(COG_CLOCK_TEX_W, COG_CLOCK_TEX_H,
+        private Bitmap bitmap = Bitmap.createBitmap(COG_CLOCK_TEX_W, COG_CLOCK_TEX_H,
                 Bitmap.Config.ARGB_8888);
-        private final Canvas canvas = new Canvas(bitmap);
+        private Canvas canvas = new Canvas(bitmap);
         private final Paint sheet = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final ByteBuffer pixels =
+        private ByteBuffer pixels =
                 ByteBuffer.allocateDirect(COG_CLOCK_TEX_W * COG_CLOCK_TEX_H * 4);
 
         ClockStrip() {
@@ -1123,6 +1147,9 @@ final class XrPanels {
         }
 
         ByteBuffer draw(String line) {
+            if (bitmap == null || canvas == null || pixels == null || bitmap.isRecycled()) {
+                return null;
+            }
             canvas.drawColor(0, PorterDuff.Mode.CLEAR);
             canvas.drawRoundRect(new RectF(1.0f, 1.0f, COG_CLOCK_TEX_W - 1.0f,
                     COG_CLOCK_TEX_H - 1.0f), 20.0f, 20.0f, sheet);
@@ -1132,6 +1159,16 @@ final class XrPanels {
             bitmap.copyPixelsToBuffer(pixels);
             pixels.rewind();
             return pixels;
+        }
+
+        void release() {
+            Bitmap b = bitmap;
+            bitmap = null;
+            canvas = null;
+            pixels = null;
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
         }
     }
 
@@ -1143,12 +1180,12 @@ final class XrPanels {
      * line is cut short with an ellipsis rather than let run off the sheet.
      */
     static final class Toast {
-        private final Bitmap bitmap = Bitmap.createBitmap(TOAST_TEX_W, TOAST_TEX_H,
+        private Bitmap bitmap = Bitmap.createBitmap(TOAST_TEX_W, TOAST_TEX_H,
                 Bitmap.Config.ARGB_8888);
-        private final Canvas canvas = new Canvas(bitmap);
-        private final Bitmap readoutBitmap = Bitmap.createBitmap(READOUT_TEX_W, READOUT_TEX_H,
+        private Canvas canvas = new Canvas(bitmap);
+        private Bitmap readoutBitmap = Bitmap.createBitmap(READOUT_TEX_W, READOUT_TEX_H,
                 Bitmap.Config.ARGB_8888);
-        private final Canvas readoutCanvas = new Canvas(readoutBitmap);
+        private Canvas readoutCanvas = new Canvas(readoutBitmap);
         private final Paint sheet = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1163,8 +1200,8 @@ final class XrPanels {
                 1.0f, 1.0f, READOUT_TEX_W - 1.0f, READOUT_TEX_H - 1.0f);
         private final RectF trackRect = new RectF();
         private final RectF fillRect = new RectF();
-        private final ByteBuffer pixels = ByteBuffer.allocateDirect(TOAST_TEX_W * TOAST_TEX_H * 4);
-        private final ByteBuffer readoutPixels = ByteBuffer.allocateDirect(
+        private ByteBuffer pixels = ByteBuffer.allocateDirect(TOAST_TEX_W * TOAST_TEX_H * 4);
+        private ByteBuffer readoutPixels = ByteBuffer.allocateDirect(
                 READOUT_TEX_W * READOUT_TEX_H * 4);
 
         private static final float DETAIL_SIZE = 32.0f;
@@ -1200,6 +1237,10 @@ final class XrPanels {
         // slider bucket changes.
         ByteBuffer drawScreenReadout(String text, float progress, float[] ticks,
                                      String[] tickLabels) {
+            if (readoutBitmap == null || readoutCanvas == null || readoutPixels == null
+                    || readoutBitmap.isRecycled()) {
+                return null;
+            }
             readoutCanvas.drawColor(0, PorterDuff.Mode.CLEAR);
             readoutCanvas.drawRoundRect(readoutPillRect, 28.0f, 28.0f, sheet);
             readoutCanvas.drawRoundRect(readoutPillRect, 28.0f, 28.0f, border);
@@ -1243,6 +1284,9 @@ final class XrPanels {
         // A second line that is a path is cut from the middle rather than the
         // end when it will not fit, so the file at its end stays in view
         ByteBuffer draw(String text, String more, boolean path) {
+            if (bitmap == null || canvas == null || pixels == null || bitmap.isRecycled()) {
+                return null;
+            }
             canvas.drawColor(0, PorterDuff.Mode.CLEAR);
             canvas.drawRoundRect(new RectF(1.0f, 1.0f, TOAST_TEX_W - 1.0f, TOAST_TEX_H - 1.0f),
                     40.0f, 40.0f, sheet);
@@ -1270,6 +1314,23 @@ final class XrPanels {
             bitmap.copyPixelsToBuffer(pixels);
             pixels.rewind();
             return pixels;
+        }
+
+        void release() {
+            Bitmap b = bitmap;
+            Bitmap rb = readoutBitmap;
+            bitmap = null;
+            canvas = null;
+            readoutBitmap = null;
+            readoutCanvas = null;
+            pixels = null;
+            readoutPixels = null;
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
+            if (rb != null && !rb.isRecycled()) {
+                rb.recycle();
+            }
         }
 
         // Trimmed from the middle until it fits round its ellipsis, a third
@@ -1623,10 +1684,10 @@ final class XrPanels {
         private static final int NOTE_LINES = 4;
         private static final float PAD = 14.0f;
 
-        private final Bitmap bitmap = Bitmap.createBitmap(REPORT_TEX_W, REPORT_TEX_H,
+        private Bitmap bitmap = Bitmap.createBitmap(REPORT_TEX_W, REPORT_TEX_H,
                 Bitmap.Config.ARGB_8888);
-        private final Canvas canvas = new Canvas(bitmap);
-        private final ByteBuffer pixels = ByteBuffer.allocateDirect(REPORT_TEX_W * REPORT_TEX_H * 4);
+        private Canvas canvas = new Canvas(bitmap);
+        private ByteBuffer pixels = ByteBuffer.allocateDirect(REPORT_TEX_W * REPORT_TEX_H * 4);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint title = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1672,6 +1733,9 @@ final class XrPanels {
          */
         ByteBuffer draw(String note, String address, int focus, int hover, boolean canSend,
                         boolean addressWrong) {
+            if (bitmap == null || canvas == null || pixels == null || bitmap.isRecycled()) {
+                return null;
+            }
             canvas.drawColor(0, PorterDuff.Mode.CLEAR);
             fill.setColor(0xF0141416);
             canvas.drawRoundRect(new RectF(1.0f, 1.0f, REPORT_TEX_W - 1.0f, REPORT_TEX_H - 1.0f),
@@ -1796,6 +1860,16 @@ final class XrPanels {
             canvas.drawText(Toast.fit(text, button, box.width() - 24.0f), box.centerX(),
                     box.centerY() - (button.ascent() + button.descent()) * 0.5f, button);
         }
+
+        void release() {
+            Bitmap b = bitmap;
+            bitmap = null;
+            canvas = null;
+            pixels = null;
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
+        }
     }
 
     /**
@@ -1904,27 +1978,21 @@ final class XrPanels {
         return button;
     }
 
-    /**
-     * The in world keyboard: one sheet of art per state, the button that opens
-     * it, and the layout the native side hit tests against. All the sheets
-     * share one set of key rectangles, so the art and the hit test are built
-     * from the same numbers and cannot drift apart. Nothing is held when it
-     * opens, so every sheet starts with no modifier lit.
-     */
-    Keyboard buildKeyboard() {
-        float[] keyRects = buildKeyRects();
+    float[] buildKeyboardKeyRects() {
+        return buildKeyRects();
+    }
+
+    int[][] buildKeyboardCodes() {
         int[][] codes = new int[KB_STATE_COUNT][];
-        ByteBuffer[] sheets = new ByteBuffer[KB_STATE_COUNT];
         for (int state = 0; state < KB_STATE_COUNT; state++) {
             codes[state] = flatten(KB_CODES[state]);
-            sheets[state] = buildKeyboardSheet(state, 0);
         }
+        return codes;
+    }
 
+    ByteBuffer buildKeyboardButtonInto(ByteBuffer staging) {
         Bitmap button = buildKeyboardButton();
-        ByteBuffer buttonPixels = toBuffer(button);
-        button.recycle();
-
-        return new Keyboard(sheets, buttonPixels, keyRects, codes);
+        return copyAndRecycle(button, staging);
     }
 
     /**
@@ -1933,10 +2001,12 @@ final class XrPanels {
      * space bar of the others, since they hold over every sheet.
      */
     ByteBuffer buildKeyboardSheet(int state, int mods) {
+        return buildKeyboardSheetInto(state, mods, null);
+    }
+
+    ByteBuffer buildKeyboardSheetInto(int state, int mods, ByteBuffer staging) {
         Bitmap sheet = buildKeyboardSheet(kbLabels[state], KB_CODES[state], buildKeyRects(), mods);
-        ByteBuffer pixels = toBuffer(sheet);
-        sheet.recycle();
-        return pixels;
+        return copyAndRecycle(sheet, staging);
     }
 
     // The held modifiers by name, "Ctrl Alt", or null with none
@@ -2124,14 +2194,9 @@ final class XrPanels {
      * while the picture is in 3D and dimmed with a stroke through them while
      * it is flat.
      */
-    ByteBuffer[] buildStereoButtons() {
-        ByteBuffer[] faces = new ByteBuffer[2];
-        for (int on = 0; on < 2; on++) {
-            Bitmap button = buildStereoButton(on == 1);
-            faces[on] = toBuffer(button);
-            button.recycle();
-        }
-        return faces;
+    void buildStereoButtonsInto(ByteBuffer offStaging, ByteBuffer onStaging) {
+        copyAndRecycle(buildStereoButton(false), offStaging);
+        copyAndRecycle(buildStereoButton(true), onStaging);
     }
 
     private Bitmap buildStereoButton(boolean on) {
@@ -2172,14 +2237,9 @@ final class XrPanels {
      * the frame the other buttons are drawn in, bright while the ray is drawn
      * and dimmed with a stroke through it while it is hidden.
      */
-    ByteBuffer[] buildRayButtons() {
-        ByteBuffer[] faces = new ByteBuffer[2];
-        for (int on = 0; on < 2; on++) {
-            Bitmap button = buildRayButton(on == 1);
-            faces[on] = toBuffer(button);
-            button.recycle();
-        }
-        return faces;
+    void buildRayButtonsInto(ByteBuffer offStaging, ByteBuffer onStaging) {
+        copyAndRecycle(buildRayButton(false), offStaging);
+        copyAndRecycle(buildRayButton(true), onStaging);
     }
 
     private Bitmap buildRayButton(boolean on) {
@@ -2219,14 +2279,9 @@ final class XrPanels {
      * buttons are drawn in, bright while the controllers are the pad and
      * dimmed with a stroke through it while they are the pointer.
      */
-    ByteBuffer[] buildPadButtons() {
-        ByteBuffer[] faces = new ByteBuffer[2];
-        for (int on = 0; on < 2; on++) {
-            Bitmap button = buildPadButton(on == 1);
-            faces[on] = toBuffer(button);
-            button.recycle();
-        }
-        return faces;
+    void buildPadButtonsInto(ByteBuffer offStaging, ByteBuffer onStaging) {
+        copyAndRecycle(buildPadButton(false), offStaging);
+        copyAndRecycle(buildPadButton(true), onStaging);
     }
 
     private Bitmap buildPadButton(boolean on) {
@@ -2269,14 +2324,9 @@ final class XrPanels {
      * are drawn in, bright while head aim is on and dimmed with a stroke
      * through it while it is off.
      */
-    ByteBuffer[] buildAimButtons() {
-        ByteBuffer[] faces = new ByteBuffer[2];
-        for (int on = 0; on < 2; on++) {
-            Bitmap button = buildAimButton(on == 1);
-            faces[on] = toBuffer(button);
-            button.recycle();
-        }
-        return faces;
+    void buildAimButtonsInto(ByteBuffer offStaging, ByteBuffer onStaging) {
+        copyAndRecycle(buildAimButton(false), offStaging);
+        copyAndRecycle(buildAimButton(true), onStaging);
     }
 
     private Bitmap buildAimButton(boolean on) {
@@ -2319,24 +2369,12 @@ final class XrPanels {
      * hovering one in the session picks another sheet rather than costing an
      * upload.
      */
-    ByteBuffer[] buildExitArt() {
-        Bitmap button = buildExitButton();
-        ByteBuffer buttonPixels = toBuffer(button);
-        button.recycle();
+    ByteBuffer buildExitButtonInto(ByteBuffer staging) {
+        return copyAndRecycle(buildExitButton(), staging);
+    }
 
-        Bitmap plain = buildExitPrompt(EXIT_ZONE_NONE);
-        ByteBuffer plainPixels = toBuffer(plain);
-        plain.recycle();
-
-        Bitmap exitHot = buildExitPrompt(EXIT_ZONE_EXIT);
-        ByteBuffer exitHotPixels = toBuffer(exitHot);
-        exitHot.recycle();
-
-        Bitmap cancelHot = buildExitPrompt(EXIT_ZONE_CANCEL);
-        ByteBuffer cancelHotPixels = toBuffer(cancelHot);
-        cancelHot.recycle();
-
-        return new ByteBuffer[] { buttonPixels, plainPixels, exitHotPixels, cancelHotPixels };
+    ByteBuffer buildExitPromptInto(int zone, ByteBuffer staging) {
+        return copyAndRecycle(buildExitPrompt(zone), staging);
     }
 
     // A power symbol, in the same weight and colour as the buttons either side
@@ -2429,7 +2467,7 @@ final class XrPanels {
      * Drawn once, since the ring over the button under the ray is a quad of
      * the native side's.
      */
-    ByteBuffer buildHandHint() {
+    ByteBuffer buildHandHintInto(ByteBuffer staging) {
         Bitmap bitmap = Bitmap.createBitmap(HINT_TEX_W, HINT_TEX_H, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
         canvas.drawColor(0, PorterDuff.Mode.CLEAR);
@@ -2474,9 +2512,7 @@ final class XrPanels {
         drawHintButton(canvas, paint, label, HINT_NEVER_L, HINT_NEVER_R,
                 context.getString(R.string.vr_hand_hint_never));
 
-        ByteBuffer pixels = toBuffer(bitmap);
-        bitmap.recycle();
-        return pixels;
+        return copyAndRecycle(bitmap, staging);
     }
 
     // One of the hint's buttons, the shape the exit prompt's are
@@ -2706,11 +2742,36 @@ final class XrPanels {
     }
 
     static ByteBuffer toBuffer(Bitmap bitmap) {
-        ByteBuffer pixels = ByteBuffer.allocateDirect(
-                bitmap.getWidth() * bitmap.getHeight() * 4);
+        return copyToBuffer(bitmap, null);
+    }
+
+    static ByteBuffer copyToBuffer(Bitmap bitmap, ByteBuffer staging) {
+        int needed = bitmap.getWidth() * bitmap.getHeight() * 4;
+        ByteBuffer pixels;
+        if (staging != null) {
+            if (staging.capacity() < needed) {
+                throw new IllegalArgumentException(
+                        "Staging buffer too small for " + bitmap.getWidth() + "x"
+                                + bitmap.getHeight() + " bitmap: capacity="
+                                + staging.capacity() + ", needed=" + needed);
+            }
+            pixels = staging;
+        } else {
+            pixels = ByteBuffer.allocateDirect(needed);
+        }
+        pixels.clear();
+        pixels.limit(needed);
         bitmap.copyPixelsToBuffer(pixels);
         pixels.rewind();
         return pixels;
+    }
+
+    private static ByteBuffer copyAndRecycle(Bitmap bitmap, ByteBuffer staging) {
+        try {
+            return copyToBuffer(bitmap, staging);
+        } finally {
+            bitmap.recycle();
+        }
     }
 
     // A room's own tile picture, already cropped to the cell, so it goes in

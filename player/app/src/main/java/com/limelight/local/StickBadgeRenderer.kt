@@ -26,9 +26,9 @@ class StickBadgeRenderer(
     private val labelShrink: String,
     private val labelEnlarge: String,
 ) {
-    private val bitmap: Bitmap = Bitmap.createBitmap(TEX_SIZE, TEX_SIZE, Bitmap.Config.ARGB_8888)
-    private val canvas: Canvas = Canvas(bitmap)
-    private val buffers: Array<ByteBuffer> = arrayOf(
+    private var bitmap: Bitmap? = Bitmap.createBitmap(TEX_SIZE, TEX_SIZE, Bitmap.Config.ARGB_8888)
+    private var canvas: Canvas? = bitmap?.let { Canvas(it) }
+    private val buffers: Array<ByteBuffer?> = arrayOf(
         ByteBuffer.allocateDirect(TEX_SIZE * TEX_SIZE * 4),
         ByteBuffer.allocateDirect(TEX_SIZE * TEX_SIZE * 4),
     )
@@ -82,22 +82,38 @@ class StickBadgeRenderer(
      * Returns the direct RGBA ByteBuffer to upload, or null when unchanged.
      */
     fun drawIfChanged(stickX: Float, stickY: Float, limitMask: Int): ByteBuffer? {
+        val bmp = bitmap
+        val c = canvas
+        if (bmp == null || c == null || bmp.isRecycled) {
+            return null
+        }
         val sig = packSignature(stickX, stickY, limitMask)
         if (sig == lastSignature) {
             return null
         }
         lastSignature = sig
-        render(stickX, stickY, limitMask)
-        val buf = buffers[nextBufferIdx]
+        render(c, stickX, stickY, limitMask)
+        val buf = buffers[nextBufferIdx] ?: return null
         nextBufferIdx = nextBufferIdx xor 1
         buf.clear()
-        bitmap.copyPixelsToBuffer(buf)
+        bmp.copyPixelsToBuffer(buf)
         buf.rewind()
         return buf
     }
 
-    private fun render(stickX: Float, stickY: Float, limitMask: Int) {
-        val c = canvas
+    fun release() {
+        val bmp = bitmap
+        bitmap = null
+        canvas = null
+        buffers[0] = null
+        buffers[1] = null
+        lastSignature = SIGNATURE_UNSET
+        if (bmp != null && !bmp.isRecycled) {
+            bmp.recycle()
+        }
+    }
+
+    private fun render(c: Canvas, stickX: Float, stickY: Float, limitMask: Int) {
         c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
 
         // 1. Dark translucent round disc matching PaletteRenderer surface colour/alpha

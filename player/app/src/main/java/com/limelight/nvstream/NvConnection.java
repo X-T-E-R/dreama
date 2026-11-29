@@ -442,6 +442,13 @@ public class NvConnection {
                         // LiStartConnection() failed, so the caller is not expected
                         // to stop the connection themselves. We need to release their
                         // semaphore count for them.
+                        // It has already undone whatever it started, so nothing calls
+                        // back through the bridge after this, and the statics set just
+                        // above under the same lock are still this connection's: let
+                        // them go, or they keep this decoder, its XR renderer and the
+                        // activity behind the listener until the next connection
+                        // replaces them. A connection that came up is left to stop().
+                        MoonBridge.cleanupBridge();
                         connectionAllowed.release();
                         return;
                     }

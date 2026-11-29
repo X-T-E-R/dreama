@@ -1207,8 +1207,8 @@ const char* const DANMAKU_SHADOW_FRAGMENT_SRC =
     "    fragColor = vec4(0.055, 0.059, 0.071, 1.0) * mask;\n"
     "}\n";
 
-// Segmented conical-frustum danmaku projection pass (used by conical SURROUND and hinged curved
-// ABOVE/BELOW strips): renders N watertight flat trapezoid segments into a single stereo
+// Segmented danmaku projection pass (used by hinged curved ABOVE/BELOW strips and
+// cylinderless SURROUND): renders N watertight flat segments into a single stereo
 // projection layer using highp projective (u*q, v*q, q) coordinates so trapezoids map cleanly
 // without diagonal shear or FP16 UV shimmer on 3072-wide source textures, clamped half a texel
 // inside the active sub-rect (u_uvClamp) to prevent mipmap border bleed.

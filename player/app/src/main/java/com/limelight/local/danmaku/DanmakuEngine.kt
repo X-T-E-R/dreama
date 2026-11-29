@@ -1,6 +1,7 @@
 package com.limelight.local.danmaku
 
 import com.limelight.binding.video.XrShared
+import com.limelight.local.GlobalPaletteSettings
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.plugin.DanmakuMode
 import kotlin.math.abs
@@ -57,7 +58,7 @@ class DanmakuEngine(
     private val windowMs: Long = DanmakuWindowFetcher.WINDOW_MS,
     private val monoClockNs: () -> Long = System::nanoTime,
     private val deferSlotRelease: Boolean = false,
-) {
+) : DanmakuContextSink {
     private data class WaitingItem(
         val raw: DanmakuRawItem,
         val enqueuedRealMs: Long,
@@ -68,6 +69,14 @@ class DanmakuEngine(
     private var screenAspect: Float = 16.0f / 9.0f
     private var screenDistM: Float = 3.0f
     private var screenCenterElevDeg: Float = 0.0f
+    private var screenPitchDeg: Float? = null
+    private var screenCurved: Boolean = false
+    private var screenRadiusM: Float = 0.0f
+    private var belowTopOffsetDeg: Float = 0.0f
+    private var nativeResolvedLayout: NativeDanmakuResolvedLayout? = null
+    private var lastAdoptedNativePos: DanmakuPosition? = null
+    private var lastAdoptedNativeRows: Int = 0
+    private var lastAdoptedAutoSurroundRows: Int = 0
     private var cylinderSupported: Boolean = true
     private var roomOn: Boolean = false
     private var roomMaxWidthDeg: Float = 60.0f
@@ -175,8 +184,23 @@ class DanmakuEngine(
         deferredSlotReleases.clear()
     }
 
-    /** Resolves current cross-screen / above / below / inside zone geometry matching `xr_overlay.c`. */
-    fun computeZoneLayout(): DanmakuZoneLayout {
+    /** Drops all scheduled, queued, active, and atlas state when the session closes. */
+    fun clearAll() {
+        scheduled.clear()
+        scheduledIds.clear()
+        emittedItemIds.clear()
+        loadedWindowIndices.clear()
+        pendingScroll.clear()
+        waitQueue.clear()
+        active.clear()
+        deferredSlotReleases.clear()
+        atlas.clear()
+        scheduledCursor = 0
+        fixedCursor = 0
+        dirtySnapshot = true
+    }
+
+    private fun resolveFallbackZoneLayout(requestedRowsOverride: Int = settings.rows): DanmakuZoneLayout {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
@@ -192,23 +216,223 @@ class DanmakuEngine(
             fontDeg = settings.fontAngularDeg(),
             requestedOverhangDeg = settings.overhangDeg,
             requestedGapDeg = settings.gapDeg,
-            requestedRows = settings.rows,
+            requestedRows = requestedRowsOverride,
+            screenPitchDeg = screenPitchDeg,
             screenDistM = screenDistM,
+            belowTopOffsetDeg = belowTopOffsetDeg,
             surroundManual = settings.surroundManual,
             surroundAzOffsetDeg = settings.surroundAzOffsetDeg,
             surroundElevDeg = settings.surroundElevDeg,
             surroundRadiusM = settings.surroundRadiusM,
+            screenCurved = screenCurved,
+            screenRadiusM = screenRadiusM,
         )
     }
 
+    private fun recordAdoptedNativeLayout(resolved: NativeDanmakuResolvedLayout) {
+        val lay = resolved.layout
+        lastAdoptedNativePos = lay.effectivePos
+        lastAdoptedNativeRows = lay.rows.coerceAtLeast(1)
+        if (lay.effectivePos == DanmakuPosition.SURROUND && !lay.surroundManual) {
+            lastAdoptedAutoSurroundRows = lay.rows.coerceAtLeast(1)
+        }
+    }
+
+    /** Resolves current cross-screen / above / below / inside / surround zone geometry matching `xr_overlay.c`. */
+    fun computeZoneLayout(): DanmakuZoneLayout {
+        val nativeLay = nativeResolvedLayout
+        if (nativeLay != null && (nativeLay.liveDrag || nativeLay.matches(settings))) {
+            return nativeLay.layout
+        }
+        val fallback = resolveFallbackZoneLayout()
+        // When native has published a layout whose request tag does not match current settings yet
+        // (e.g. native reset to auto before settings follow, drag release, or a palette edit),
+        // cap the fallback by BOTH the currently published native layout's rows AND the last
+        // adopted native row count for the same effective position so Kotlin never assigns new
+        // comments to lanes the renderer will drop. Growth still recovers immediately once native
+        // publishes a matching layout (which hits the first branch above and updates lastAdopted).
+        if (nativeLay != null) {
+            var rowCap = Int.MAX_VALUE
+            if (nativeLay.layout.effectivePos == fallback.effectivePos) {
+                rowCap = min(rowCap, nativeLay.layout.rows.coerceAtLeast(1))
+            }
+            if (lastAdoptedNativePos == fallback.effectivePos && lastAdoptedNativeRows > 0) {
+                rowCap = min(rowCap, lastAdoptedNativeRows)
+                if (fallback.effectivePos == DanmakuPosition.SURROUND && !settings.surroundManual
+                    && lastAdoptedAutoSurroundRows > 0 && lastAdoptedAutoSurroundRows < rowCap
+                ) {
+                    rowCap = lastAdoptedAutoSurroundRows
+                }
+            }
+            if (rowCap in 1 until fallback.rows) {
+                return when (fallback.effectivePos) {
+                    DanmakuPosition.SURROUND, DanmakuPosition.ABOVE, DanmakuPosition.BELOW ->
+                        resolveFallbackZoneLayout(requestedRowsOverride = min(settings.rows, rowCap))
+                    else -> fallback.copy(rows = rowCap, trackCount = min(fallback.trackCount, rowCap))
+                }
+            }
+        }
+        return fallback
+    }
+
+    /**
+     * Adopts native `xr_danmaku.c`'s authoritative resolved zone layout (single source of truth
+     * across curved/tilted/rolled screens, subtitle/control-bar stacks, and live drag).
+     * Reconciles live comments cleanly if effective rows, dimensions, or position changed.
+     */
+    fun applyNativeResolvedLayout(resolved: NativeDanmakuResolvedLayout?): Boolean {
+        if (resolved == nativeResolvedLayout) {
+            return false
+        }
+        val prevZone = computeZoneLayout()
+        val wasUsingPreviewClock = usingPreviewClock
+        nativeResolvedLayout = resolved
+        if (resolved == null) {
+            lastAdoptedNativePos = null
+            lastAdoptedNativeRows = 0
+            lastAdoptedAutoSurroundRows = 0
+        } else if (resolved.liveDrag || resolved.matches(settings)) {
+            recordAdoptedNativeLayout(resolved)
+        }
+        val nextZone = computeZoneLayout()
+        if (prevZone == nextZone) {
+            return false
+        }
+        val changed = reconcileActiveItemsForLayoutChange(
+            computeLayoutMetricsForZone(prevZone),
+            computeLayoutMetricsForZone(nextZone),
+        )
+        if (wasUsingPreviewClock != usingPreviewClock) {
+            pendingClockReset = true
+        }
+        return changed
+    }
+
+    private fun reconcileActiveItemsForLayoutChange(
+        prev: TrackLayoutMetrics,
+        next: TrackLayoutMetrics,
+    ): Boolean {
+        val posChanged = prev.effectivePos != next.effectivePos
+        val rowsChanged = prev.scrollTrackCount != next.scrollTrackCount
+            || prev.bottomTrackCount != next.bottomTrackCount
+        val geomChanged = abs(prev.zoneHeightDeg - next.zoneHeightDeg) > 1e-3f
+            || abs(prev.zoneWidthDeg - next.zoneWidthDeg) > 1e-3f
+            || abs(prev.stripScale - next.stripScale) > 1e-4f
+            || abs(prev.fontDeg - next.fontDeg) > 1e-3f
+            || prev.texW != next.texW
+            || prev.texH != next.texH
+        if (!posChanged && !rowsChanged && !geomChanged) {
+            return false
+        }
+        dirtySnapshot = true
+
+        if (posChanged) {
+            clearActiveItems()
+            previewActive = false
+            previewSessionActive = false
+            return true
+        }
+
+        if (previewActive) {
+            removeActiveMatching { it.isPreview }
+            previewActive = false
+            previewSessionActive = false
+        }
+
+        if (active.isEmpty()) {
+            return true
+        }
+
+        val maxTopRows = when (next.effectivePos) {
+            DanmakuPosition.ABOVE, DanmakuPosition.BELOW ->
+                ceil(next.scrollTrackCount / 2.0).toInt().coerceAtLeast(1)
+            DanmakuPosition.SURROUND -> if (next.scrollTrackCount <= 1) 0 else 1
+            else -> next.scrollTrackCount
+        }
+        val depthBands = computeCurrentDepthBands()
+        val layered = depthBands.appliedSpreadPct > 0.1f
+        val paddedHeightDeg = next.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * next.stripScale
+        val widthChanged = abs(prev.zoneWidthDeg - next.zoneWidthDeg) > 1e-3f
+
+        // Disappeared lanes (trackIndex >= new lane count) are dropped cleanly rather than
+        // re-homed into surviving lanes (which would collide/overlap) or squeezed (which would
+        // squash glyphs). Surviving lanes re-project yNormInArea/hNormInArea into the new
+        // paddedHeightDeg at exact 1:1 glyph angular size.
+        var i = active.size - 1
+        while (i >= 0) {
+            val item = active[i]
+            val laneDisappeared = when (item.mode) {
+                DanmakuMode.SCROLL -> item.trackIndex >= next.scrollTrackCount
+                DanmakuMode.TOP -> item.trackIndex >= maxTopRows
+                DanmakuMode.BOTTOM -> item.trackIndex >= next.bottomTrackCount
+            }
+            if (laneDisappeared) {
+                item.atlasSlot?.let(::releaseSlot)
+                active.removeAt(i)
+                i--
+                continue
+            }
+            val fontScale = if (layered) item.layerBand.fontScale() else 1.0f
+            val itemHeightDeg = next.pitchDeg * fontScale
+            val newHNorm = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
+            val newYNorm = computeRowYNorm(item.mode, item.trackIndex, next, itemHeightDeg, newHNorm)
+            val newWNorm = if (widthChanged) {
+                (item.widthDeg / next.zoneWidthDeg).coerceIn(0.01f, 0.90f)
+            } else {
+                item.wNorm
+            }
+            active[i] = if (item.mode == DanmakuMode.SCROLL && widthChanged) {
+                val curX = item.xNormAt(timelineRealMs)
+                val speedDeg = bandSpeedDegPerSec(next, item.layerBand, layered)
+                val newVel = -(speedDeg / next.zoneWidthDeg)
+                val remTravel = max(0.05f, curX + newWNorm + 0.04f)
+                val remDurMs = ((remTravel / (-newVel)) * 1000.0f).toLong().coerceAtLeast(250L)
+                item.copy(
+                    spawnRealMs = timelineRealMs,
+                    durationRealMs = remDurMs,
+                    xStartNorm = curX,
+                    velNormPerSec = newVel,
+                    yNormInArea = newYNorm,
+                    wNorm = newWNorm,
+                    hNormInArea = newHNorm,
+                )
+            } else if (item.mode != DanmakuMode.SCROLL && widthChanged) {
+                item.copy(
+                    xStartNorm = ((1.0f - newWNorm) * 0.5f).coerceIn(0.0f, 1.0f - newWNorm),
+                    yNormInArea = newYNorm,
+                    wNorm = newWNorm,
+                    hNormInArea = newHNorm,
+                )
+            } else {
+                item.copy(
+                    yNormInArea = newYNorm,
+                    hNormInArea = newHNorm,
+                )
+            }
+            i--
+        }
+        return true
+    }
+
     /** Computes current usable zone & track geometry matching §6.10 & §6.13 exactly. */
-    fun computeLayoutMetrics(): TrackLayoutMetrics {
+    fun computeLayoutMetrics(): TrackLayoutMetrics =
+        computeLayoutMetricsForZone(computeZoneLayout())
+
+    private fun computeLayoutMetricsForZone(zone: DanmakuZoneLayout): TrackLayoutMetrics {
         val fovW = screenFovDeg.coerceIn(12.0f, 110.0f)
         val aspect = screenAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(fovW, aspect)
-        val zone = computeZoneLayout()
         val isStrip = zone.effectivePos == DanmakuPosition.ABOVE || zone.effectivePos == DanmakuPosition.BELOW
-        val stripScale = if (isStrip) DanmakuDepthMath.stripDistanceScale(screenDistM) else 1.0f
+        val stripScale = if (isStrip) {
+            if (zone.texMarginV > 0.001f && zone.texMarginV < 0.45f) {
+                val texMarginDeg = zone.heightDeg * (2.0f * zone.texMarginV) / (1.0f - 2.0f * zone.texMarginV)
+                (texMarginDeg / DanmakuDepthMath.ZONE_TEX_MARGIN_DEG).coerceIn(0.25f, 2.5f)
+            } else {
+                DanmakuDepthMath.stripDistanceScale(screenDistM)
+            }
+        } else {
+            1.0f
+        }
         val fontDeg = settings.fontAngularDeg() * stripScale
         val pitchDeg = fontDeg * TRACK_PITCH_RATIO
 
@@ -226,14 +450,6 @@ class DanmakuEngine(
         val scaleCap = min(1.0f, MAX_SCROLL_DEG_PER_SEC / max(0.01f, rawMidSpeed * 1.1f))
         val speedDegPerSec = rawMidSpeed * scaleCap
 
-        // Compensate the conical surround band's cos(centerElev) midline radius so glyphs keep 1:1 visual aspect.
-        val centerElevDeg = (zone.topElevDeg + zone.botElevDeg) * 0.5f
-        val horizAspectScale = if (zone.effectivePos == DanmakuPosition.SURROUND) {
-            DanmakuDepthMath.surroundHorizScale(centerElevDeg)
-        } else {
-            1.0f
-        }
-
         // §6.13 density scaling: cap grows proportionally to W/S up to 2.0x (never exceeds DANMAKU_MAX_ITEMS)
         val widthRatio = (zone.widthDeg / fovW).coerceIn(1.0f, 2.0f)
         val maxOnScreen = min(
@@ -247,7 +463,9 @@ class DanmakuEngine(
                 val topFixedRows = ceil(zone.rows / 2.0).toInt().coerceAtLeast(1)
                 max(1, zone.rows - topFixedRows)
             }
-            DanmakuPosition.SURROUND -> 1
+            // At 1 effective SURROUND row, fixed TOP/BOTTOM comments are skipped so scrolling
+            // comments on row 0 never run over a centered fixed comment.
+            DanmakuPosition.SURROUND -> if (zone.rows <= 1) 0 else 1
             else -> min(MAX_BOTTOM_ROWS, scrollTracks)
         }
 
@@ -262,7 +480,7 @@ class DanmakuEngine(
             scrollTrackCount = scrollTracks,
             bottomTrackCount = bottomTracks,
             speedDegPerSec = speedDegPerSec,
-            gapDeg = settings.density.tailGapChars * fontDeg * horizAspectScale,
+            gapDeg = settings.density.tailGapChars * fontDeg,
             maxOnScreen = maxOnScreen,
             zoneWidthDeg = zone.widthDeg,
             overhangDeg = zone.overhangDeg,
@@ -271,7 +489,6 @@ class DanmakuEngine(
             texW = zone.texW,
             texH = zone.texH,
             zoneLayout = zone,
-            horizAspectScale = horizAspectScale,
             stripScale = stripScale,
         )
     }
@@ -353,6 +570,39 @@ class DanmakuEngine(
         }
     }
 
+    override fun applySyncedDanmakuContext(
+        global: GlobalPaletteSettings,
+        fovDeg: Float,
+        aspect: Float,
+        distM: Float,
+        stereoActive: Boolean,
+        sourceFormat: StereoSourceFormat,
+        cylinderSupported: Boolean,
+        roomOn: Boolean,
+        screenCenterElevDeg: Float,
+        screenCurved: Boolean,
+        screenRadiusM: Float,
+        screenPitchDeg: Float?,
+        belowTopOffsetDeg: Float,
+    ) {
+        updateSettings(DanmakuSettings.fromGlobalPalette(global))
+        updateScreenContext(
+            fovDeg = fovDeg,
+            aspect = aspect,
+            distM = distM,
+            stereoActive = stereoActive,
+            sourceFormat = sourceFormat,
+            contentPhiDeg = contentPhiDeg,
+            cylinderSupported = cylinderSupported,
+            roomOn = roomOn,
+            screenCenterElevDeg = screenCenterElevDeg,
+            screenCurved = screenCurved,
+            screenRadiusM = screenRadiusM,
+            screenPitchDeg = screenPitchDeg,
+            belowTopOffsetDeg = belowTopOffsetDeg,
+        )
+    }
+
     /** Updates screen, room, cylinder, and stereo geometry from renderer/palette. */
     @JvmOverloads
     fun updateScreenContext(
@@ -366,14 +616,25 @@ class DanmakuEngine(
         roomOn: Boolean = this.roomOn,
         roomMaxWidthDeg: Float = this.roomMaxWidthDeg,
         screenCenterElevDeg: Float = this.screenCenterElevDeg,
+        screenCurved: Boolean = this.screenCurved,
+        screenRadiusM: Float = this.screenRadiusM,
+        screenPitchDeg: Float? = this.screenPitchDeg,
+        belowTopOffsetDeg: Float = this.belowTopOffsetDeg,
     ) {
+        val prevMetrics = computeLayoutMetrics()
+        val wasUsingPreviewClock = usingPreviewClock
         val f = fovDeg.coerceIn(12.0f, 110.0f)
         val a = aspect.coerceIn(0.5f, 4.0f)
         val d = distM.coerceIn(1.2f, 12.0f)
+        val pitchChanged = screenPitchDeg != this.screenPitchDeg
         val geomChanged = f != this.screenFovDeg || a != this.screenAspect || d != this.screenDistM
             || cylinderSupported != this.cylinderSupported || roomOn != this.roomOn
             || abs(roomMaxWidthDeg - this.roomMaxWidthDeg) > 0.25f
             || abs(screenCenterElevDeg - this.screenCenterElevDeg) > 0.1f
+            || screenCurved != this.screenCurved
+            || abs(screenRadiusM - this.screenRadiusM) > 0.01f
+            || pitchChanged
+            || abs(belowTopOffsetDeg - this.belowTopOffsetDeg) > 0.05f
         if (geomChanged || stereoActive != this.stereoActive || sourceFormat != this.sourceFormat) {
             dirtySnapshot = true
         }
@@ -384,13 +645,21 @@ class DanmakuEngine(
         this.roomOn = roomOn
         this.roomMaxWidthDeg = roomMaxWidthDeg
         this.screenCenterElevDeg = screenCenterElevDeg
+        this.screenCurved = screenCurved
+        this.screenRadiusM = screenRadiusM
+        this.screenPitchDeg = screenPitchDeg
+        this.belowTopOffsetDeg = belowTopOffsetDeg
         this.stereoActive = stereoActive
         this.sourceFormat = sourceFormat
         this.contentPhiDeg = contentPhiDeg.coerceIn(0.0f, DanmakuDepthMath.MAX_NEAR_PHI_DEG)
+        reconcileActiveItemsForLayoutChange(prevMetrics, computeLayoutMetrics())
         if (geomChanged && previewActive) {
             removeActiveMatching { it.isPreview }
             previewActive = false
             previewSessionActive = false
+        }
+        if (wasUsingPreviewClock != usingPreviewClock) {
+            pendingClockReset = true
         }
     }
 
@@ -406,8 +675,14 @@ class DanmakuEngine(
     fun updateSettings(next: DanmakuSettings) {
         val prev = this.settings
         if (next == prev) return
+        val prevMetrics = computeLayoutMetrics()
         val wasUsingPreviewClock = usingPreviewClock
         this.settings = next
+        nativeResolvedLayout?.let { nl ->
+            if (nl.liveDrag || nl.matches(next)) {
+                recordAdoptedNativeLayout(nl)
+            }
+        }
         dirtySnapshot = true
 
         // B8 (§6.13): When danmaku is OFF, neither live items nor preview may show.
@@ -437,26 +712,21 @@ class DanmakuEngine(
             || next.area != prev.area
             || next.sizeTier != prev.sizeTier
             || next.speed != prev.speed
+            || next.surroundManual != prev.surroundManual
         if (zoneChanged) {
             if (previewActive) {
                 removeActiveMatching { it.isPreview }
                 previewActive = false
-                if (wasUsingPreviewClock != usingPreviewClock) {
-                    pendingClockReset = true
-                }
             }
             previewSessionActive = false
             if (next.position != prev.position) {
                 // Switching placement re-maps Y coordinates cleanly (native runs 200 ms fade-out first)
                 removeActiveMatching { !it.isPreview }
             } else {
-                val metrics = computeLayoutMetrics()
-                removeActiveMatching {
-                    !it.isPreview && (
-                        (it.mode != DanmakuMode.BOTTOM && it.trackIndex >= metrics.scrollTrackCount)
-                            || (it.mode == DanmakuMode.BOTTOM && it.trackIndex >= metrics.bottomTrackCount)
-                        )
-                }
+                reconcileActiveItemsForLayoutChange(prevMetrics, computeLayoutMetrics())
+            }
+            if (wasUsingPreviewClock != usingPreviewClock) {
+                pendingClockReset = true
             }
         }
 
@@ -590,6 +860,10 @@ class DanmakuEngine(
         scrollWatermarkMs = Long.MIN_VALUE
         lastPrunedWindow = Int.MIN_VALUE
         atlas.clear()
+        nativeResolvedLayout = null
+        lastAdoptedNativePos = null
+        lastAdoptedNativeRows = 0
+        lastAdoptedAutoSurroundRows = 0
         val startPos = startMediaMs.coerceAtLeast(0L)
         lastMediaMs = startPos
         seekOriginMediaMs = startPos
@@ -742,11 +1016,16 @@ class DanmakuEngine(
                 scrollWatermarkMs = scrollLimitMs
             }
 
-            // 2b. Top / bottom fixed items appear centered on picture at their exact timeMs
+            // 2b. Top / bottom fixed items appear centered on picture at their exact timeMs.
+            //     At 1 effective SURROUND row, fixed comments are skipped so scrolling row 0
+            //     never runs over a centered fixed comment on the lone row.
+            val skipFixedOnSingleRowSurround =
+                metrics.effectivePos == DanmakuPosition.SURROUND && metrics.scrollTrackCount <= 1
             while (fixedCursor < scheduled.size && scheduled[fixedCursor].timeMs <= mediaPos) {
                 val raw = scheduled[fixedCursor++]
                 if (raw.mode == DanmakuMode.SCROLL) continue
                 if (!emittedItemIds.add(raw.id)) continue
+                if (skipFixedOnSingleRowSurround) continue
                 if (!settings.isBlocked(raw.mode, raw.colorRgb)) {
                     waitQueue.addLast(WaitingItem(raw, timelineRealMs))
                 }
@@ -944,7 +1223,7 @@ class DanmakuEngine(
                 DanmakuMode.TOP -> XrShared.DANMAKU_MODE_TOP
                 DanmakuMode.BOTTOM -> XrShared.DANMAKU_MODE_BOTTOM
             }
-            out[base + 16] = (modeCode or (it.layerBand.nativeCode shl 8)).toFloat()
+            out[base + 16] = (modeCode or (it.layerBand.nativeCode shl 8) or ((it.trackIndex and 0xFF) shl 16)).toFloat()
             out[base + 17] = it.fixedPhiDeg
             out[base + 18] = slot.slotIndex.toFloat()
             out[base + 19] = slot.generation.toFloat()
@@ -996,7 +1275,7 @@ class DanmakuEngine(
         val slot = atlas.allocate(patchW, patchH) ?: return null
 
         val fixedPhi = depthBands.phiFor(band)
-        val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
+        val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.01f, 0.90f)
         val itemHeightDeg = m.pitchDeg * fontScale
         val paddedHeightDeg = m.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * m.stripScale
         val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
@@ -1113,7 +1392,7 @@ class DanmakuEngine(
     private fun findFreeTopTrack(m: TrackLayoutMetrics): Int {
         val maxTopRows = when (m.effectivePos) {
             DanmakuPosition.ABOVE, DanmakuPosition.BELOW -> ceil(m.scrollTrackCount / 2.0).toInt().coerceAtLeast(1)
-            DanmakuPosition.SURROUND -> 1
+            DanmakuPosition.SURROUND -> if (m.scrollTrackCount <= 1) 0 else 1
             else -> m.scrollTrackCount
         }
         for (track in 0 until maxTopRows) {
@@ -1218,7 +1497,7 @@ class DanmakuEngine(
             )
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH) ?: continue
-            val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
+            val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
             val itemHeightDeg = m.pitchDeg * fontScale
             val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
             val yNormInArea = computeRowYNorm(DanmakuMode.SCROLL, trackIdx, m, itemHeightDeg, hNormInArea)
@@ -1271,7 +1550,7 @@ class DanmakuEngine(
             val (patchW, patchH) = estimateAtlasPatchPx(widthDeg, effFontDeg, m)
             val slot = atlas.allocate(patchW, patchH)
             if (slot != null) {
-                val wNorm = ((widthDeg * m.horizAspectScale) / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
+                val wNorm = (widthDeg / m.zoneWidthDeg).coerceIn(0.04f, 0.85f)
                 val itemHeightDeg = m.pitchDeg * fontScale
                 val hNormInArea = (itemHeightDeg / paddedHeightDeg).coerceIn(0.02f, 0.96f)
                 val yNormInArea = computeRowYNorm(DanmakuMode.TOP, 0, m, itemHeightDeg, hNormInArea)
@@ -1513,6 +1792,5 @@ data class TrackLayoutMetrics(
     val texW: Int = XrShared.DANMAKU_TEX_W,
     val texH: Int = XrShared.DANMAKU_TEX_H,
     val zoneLayout: DanmakuZoneLayout? = null,
-    val horizAspectScale: Float = 1.0f,
     val stripScale: Float = 1.0f,
 )

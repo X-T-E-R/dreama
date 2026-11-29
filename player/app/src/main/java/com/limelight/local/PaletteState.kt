@@ -11,6 +11,7 @@ import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.danmaku.DanmakuZoneLayout
+import com.limelight.local.danmaku.NativeDanmakuResolvedLayout
 import com.limelight.local.stream.DepthStrength
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
@@ -259,6 +260,25 @@ data class PaletteStrings(
     val toastLayerReadout: String = "层次 %1\$s · 远 %2\$s m · 中 %3\$s m · 近 %4\$s m",
     val rowSubHeight: String = "画面内高度",
     val subtitleMoreInside: String = "更多：背景 · 偏移 · 高度",
+    // Plugin playback: 清晰度 row and the three-page 字幕音轨 tab (see SubtitleTabLayout)
+    val rowQuality: String = "清晰度",
+    val qualitySingleReason: String = "只有一种清晰度",
+    val qualityNoneReason: String = "片源没有提供清晰度选项",
+    val qualityLoadingReason: String = "读取中…",
+    val qualityDefaultLabel: String = "片源默认",
+    val qualitySwitchingSuffix: String = "切换中",
+    val qualityLockedFallback: String = "暂不可选",
+    val subtitleMoreStyle: String = "更多：字号 · 位置 · 背景",
+    val subtitleMoreOffsetDepth: String = "偏移 · 深度",
+    val subtitleMoreOffsetHeight: String = "偏移 · 高度",
+    val toastQualitySwitching: String = "正在切换到 %1\$s…",
+    val toastQualitySwitched: String = "已切换到 %1\$s",
+    val toastQualityFailed: String = "没能切换到 %1\$s，继续播放 %2\$s",
+    val toastQualityRolledBack: String = "没能切换到 %1\$s，已回到 %2\$s",
+    val toastQualityFailedGeneric: String = "没能切换到 %1\$s，清晰度没有变",
+    val qualityNotOfferedReason: String = "片源没有给出这个清晰度。",
+    val toastQualityUnavailableNow: String = "现在不能切换清晰度",
+    val qualityPendingSuffix: String = "即将切换",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -412,6 +432,8 @@ data class PaletteActionResult(
     val toastMessage: String? = null,
     val saveVideoOverrides: Boolean = false,
     val saveGlobalSettings: Boolean = false,
+    /** Quality id the viewer chose on the 清晰度 row (the playing id cancels a pending switch). */
+    val qualityRequestId: String? = null,
 )
 
 /**
@@ -458,8 +480,11 @@ class PaletteController(
     /** G5a §6.13 / F3: current effective display aspect ratio, screen center elevation, measured depth, and active direct-drag axis. */
     var videoAspect: Float = 16f / 9f
     var screenCenterElevDeg: Float = 0.0f
+    var screenPitchDeg: Float? = null
     var contentPhiDeg: Float = 0.0f
     var dmZoneDragAxis: Int = XrShared.DMZONE_AXIS_NONE
+    var belowSubtitleReserveDeg: Float = 0.0f
+    var nativeDanmakuLayout: NativeDanmakuResolvedLayout? = null
     var isOpen: Boolean = false
         private set
 
@@ -560,28 +585,44 @@ class PaletteController(
     val danmakuControlsEnabled: Boolean
         get() = !danmakuGlUnavailable && !danmakuLoadFailed && (!danmakuSupported || global.danmakuOn)
 
-    /** Resolves current danmaku zone geometry matching native `xr_overlay.c` bit-for-bit. */
+    /** Resolves current danmaku zone geometry matching native `xr_overlay.c` (preferring native's live layout). */
     fun computeCurrentZoneLayout(): DanmakuZoneLayout {
+        val dm = DanmakuSettings.fromGlobalPalette(global)
+        val nativeLay = nativeDanmakuLayout
+        if (nativeLay != null && (nativeLay.liveDrag || nativeLay.matches(dm))) {
+            return nativeLay.layout
+        }
         val aspect = videoAspect.coerceIn(0.5f, 4.0f)
         val vFov = DanmakuDepthMath.verticalFovDeg(global.screenFovDeg, aspect)
-        val dm = DanmakuSettings.fromGlobalPalette(global)
+        val roomOn = global.environment == PaletteEnvironment.THEATER
+        val curve = global.screenCurvaturePct / 100.0f
+        val effCurved = cylinderSupported && !roomOn && curve > DanmakuDepthMath.SCREEN_CURVE_EPS
+        val screenRadiusM = if (effCurved) {
+            DanmakuDepthMath.screenCurvatureRadius(global.screenDistM, curve)
+        } else {
+            0.0f
+        }
         return DanmakuDepthMath.resolveZoneLayout(
             requestedPos = global.danmakuPosition,
             screenFovDeg = global.screenFovDeg,
             screenVFovDeg = vFov,
             screenCenterElevDeg = screenCenterElevDeg,
             cylinderSupported = cylinderSupported,
-            roomOn = global.environment == PaletteEnvironment.THEATER,
+            roomOn = roomOn,
             area = global.danmakuArea,
             fontDeg = dm.fontAngularDeg(),
             requestedOverhangDeg = global.activeDanmakuOverhangDeg(),
             requestedGapDeg = global.activeDanmakuGapDeg(),
             requestedRows = global.activeDanmakuRows(),
+            screenPitchDeg = screenPitchDeg,
             screenDistM = global.screenDistM,
+            belowTopOffsetDeg = belowSubtitleReserveDeg,
             surroundManual = global.dmSurroundManual,
             surroundAzOffsetDeg = global.dmSurroundAzOffsetDeg,
             surroundElevDeg = global.dmSurroundElevDeg,
             surroundRadiusM = global.dmSurroundRadiusM,
+            screenCurved = effCurved,
+            screenRadiusM = screenRadiusM,
         )
     }
 
@@ -733,7 +774,7 @@ class PaletteController(
         get() = !subtitleGlUnavailable && localSidecarPermissionNeeded && subtitleTracks.none { it.isExternal }
 
     val canShowSubtitleMoreFooter: Boolean
-        get() = activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
+        get() = !qualityLayout && activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
             subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
             !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
 
@@ -741,7 +782,7 @@ class PaletteController(
     val activeStoragePermHintVisible: Boolean
         get() = when (activeTab) {
             XrShared.PALETTE_TAB_DANMAKU -> showDanmakuStoragePermHint
-            XrShared.PALETTE_TAB_SUBTITLE -> showSubtitleStoragePermHint && (subtitlePage == 1 || !canShowSubtitleMoreFooter)
+            XrShared.PALETTE_TAB_SUBTITLE -> !qualityLayout && showSubtitleStoragePermHint && (subtitlePage == 1 || !canShowSubtitleMoreFooter)
             else -> false
         }
 
@@ -784,6 +825,136 @@ class PaletteController(
             !cylinderSupported -> strings.curveUnsupportedHeadset
             else -> null
         }
+
+    // ---- 清晰度 row (plugin playback only; see SubtitleTabLayout) ----
+
+    /** True for plugin playback: the 字幕音轨 tab uses the three-page layout with a 清晰度 row. */
+    var qualityLayout: Boolean = false
+        private set
+
+    val quality: PaletteQualityState = PaletteQualityState()
+
+    /** Call once right after construction; the layout never changes for the life of the controller. */
+    fun setQualityRowEnabled(enabled: Boolean) {
+        qualityLayout = enabled
+        if (subtitlePage >= SubtitleTabLayout.pageCount(enabled)) subtitlePage = 0
+    }
+
+    /** The plugin answered: [options] in its order, [activeId] playing, [defaultId] its own default for this item. */
+    fun setQualityOptions(options: List<PaletteQualityOption>, activeId: String?, defaultId: String?) {
+        quality.set(options, activeId, defaultId)
+    }
+
+    /** A new item or reload is loading: the row shows 「读取中…」. */
+    fun clearQualityOptions() {
+        quality.clear()
+    }
+
+    /** The item failed to load and its qualities are unknown: the row shows 「现在不能切换清晰度」. */
+    fun setQualityUnavailable() {
+        quality.setUnavailable()
+    }
+
+    /** The player started fetching [id]: its pending suffix turns from 「即将切换」 to 「切换中」. */
+    fun onQualityApplying(id: String) {
+        quality.markApplying(id)
+    }
+
+    /**
+     * Shows the 清晰度 row (字幕音轨 tab, page 0) with the stepper on the playing quality,
+     * for the error strip's 「切换其他清晰度」 button.
+     */
+    fun showQualityRow(): PaletteActionResult {
+        if (!qualityLayout) return PaletteActionResult()
+        if (activeTab == XrShared.PALETTE_TAB_DANMAKU) danmakuPage = 0
+        activeTab = XrShared.PALETTE_TAB_SUBTITLE
+        subtitlePage = 0
+        quality.resetCursor()
+        return PaletteActionResult(changed = true)
+    }
+
+    /** A switch to [requestedId] ended with [activeId] playing; see [PaletteQualityState.settle]. */
+    fun onQualitySettled(requestedId: String?, activeId: String?, options: List<PaletteQualityOption>?) {
+        quality.settle(requestedId, activeId, options)
+    }
+
+    /** Value text of the stepper (the label only; the suffix is drawn separately). */
+    val qualityValueLabel: String
+        get() = quality.shownOption?.label ?: strings.qualityDefaultLabel
+
+    /** Dim suffix after the label: the lock reason, 「即将切换」 / 「切换中」, or null. */
+    val qualityValueSuffix: String?
+        get() {
+            val o = quality.shownOption ?: return null
+            return o.lockedReason ?: when {
+                quality.shownIsApplying -> strings.qualitySwitchingSuffix
+                quality.shownIsPending -> strings.qualityPendingSuffix
+                else -> null
+            }
+        }
+
+    /** A switch is pending on the 清晰度 row: it is drawn like a row being changed. */
+    val qualityRowPending: Boolean
+        get() = quality.isSwitching
+
+    /** Reason text when the row is greyed out, or null when it is a stepper. */
+    val qualityDisabledReason: String?
+        get() = when (quality.mode) {
+            QualityRowMode.LOADING -> strings.qualityLoadingReason
+            QualityRowMode.NONE -> strings.qualityNoneReason
+            QualityRowMode.SINGLE -> strings.qualitySingleReason
+            QualityRowMode.UNAVAILABLE -> strings.toastQualityUnavailableNow
+            QualityRowMode.STEPPER -> null
+        }
+
+    private fun stepQuality(steps: Int): PaletteActionResult = qualityResult(quality.step(steps))
+
+    private fun resetQuality(): PaletteActionResult = qualityResult(quality.reset())
+
+    private fun qualityResult(step: PaletteQualityState.Step): PaletteActionResult = when (step) {
+        PaletteQualityState.Step.None -> PaletteActionResult()
+        PaletteQualityState.Step.Limit -> PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        PaletteQualityState.Step.Cursor -> PaletteActionResult(
+            changed = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+        )
+        is PaletteQualityState.Step.Request -> PaletteActionResult(
+            changed = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            qualityRequestId = step.id,
+        )
+    }
+
+    /** Slot of the visible subtitle-tab [page]/[row] (see [SubtitleTabLayout]). */
+    private fun subSlot(page: Int, row: Int): Int = SubtitleTabLayout.slot(qualityLayout, page, row)
+
+    private val subtitleStyleOk: Boolean
+        get() = subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
+            !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
+
+    /** True when the subtitle tab's page-0 row [row] shows 字幕没加载出来 with 重试. */
+    private fun isSubtitleFailedRow(row: Int): Boolean =
+        activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
+            row == SubtitleTabLayout.failedRow(qualityLayout) &&
+            !subtitleGlUnavailable && subtitleLoadFailed && selectedSubtitleIndex > 0
+
+    /** Page a click on subtitle-tab nav row [row] leads to, or -1 when the row is not a live nav row. */
+    private fun subtitleNavTarget(row: Int, splitSide: Int): Int {
+        if (activeTab != XrShared.PALETTE_TAB_SUBTITLE) return -1
+        return when (subSlot(subtitlePage, row)) {
+            SubtitleTabLayout.LEGACY_BACK -> 0
+            SubtitleTabLayout.NAV_MORE -> if (subtitleStyleOk) 1 else -1
+            SubtitleTabLayout.NAV_SPLIT -> if (splitSide > 0) 2 else 0
+            SubtitleTabLayout.NAV_BACK -> 1
+            else -> -1
+        }
+    }
+
+    private fun setSubtitlePageResettingCursor(page: Int) {
+        subtitlePage = page
+        quality.resetCursor()
+    }
 
     /**
      * Updates available ExoPlayer subtitle & audio tracks.
@@ -1096,15 +1267,20 @@ class PaletteController(
         XrShared.PALETTE_TAB_SUBTITLE -> {
             val subStyleOk = subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
                 !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
-            if (page == 0) {
-                when (row) {
+            val slot = subSlot(page, row)
+            val lp = slot / 4
+            val lr = slot % 4
+            if (slot >= SubtitleTabLayout.EXTRA_BASE) {
+                slot == SubtitleTabLayout.QUALITY && quality.selectable
+            } else if (lp == 0) {
+                when (lr) {
                     0 -> subtitleTracks.isNotEmpty() && !subtitleGlUnavailable
                     1 -> audioTracks.size > 1
                     2, 3 -> subStyleOk
                     else -> false
                 }
             } else {
-                when (row) {
+                when (lr) {
                     0 -> subStyleOk && !selectedSubtitleIsBitmap
                     1 -> subStyleOk
                     // T4: Restore in-picture subtitle height slider, shown ONLY when 字幕位置=画面内.
@@ -1170,8 +1346,13 @@ class PaletteController(
         XrShared.PALETTE_TAB_SUBTITLE -> {
             val subStyleOk = subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
                 !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
-            if (page == 0) {
-                when (row) {
+            val slot = subSlot(page, row)
+            val lp = slot / 4
+            val lr = slot % 4
+            if (slot >= SubtitleTabLayout.EXTRA_BASE) {
+                slot == SubtitleTabLayout.QUALITY && quality.resetVisible
+            } else if (lp == 0) {
+                when (lr) {
                     0 -> subtitleTracks.isNotEmpty() && !subtitleGlUnavailable
                         && (selectedSubtitleTrack?.id ?: SUBTITLE_OFF_ID) != (defaultSubtitleId ?: SUBTITLE_OFF_ID)
                     1 -> audioTracks.size > 1 && selectedAudioTrack?.id != defaultAudioId
@@ -1183,7 +1364,7 @@ class PaletteController(
                     else -> false
                 }
             } else {
-                when (row) {
+                when (lr) {
                     0 -> subStyleOk && !selectedSubtitleIsBitmap &&
                         global.subtitleBackground != SubtitleBackgroundMode.NONE
                     1 -> subStyleOk && video.subtitleOffsetMs != 0L
@@ -1206,6 +1387,7 @@ class PaletteController(
         if (activeTab == XrShared.PALETTE_TAB_SUBTITLE && clamped != XrShared.PALETTE_TAB_SUBTITLE) {
             subtitlePage = 0
         }
+        quality.resetCursor()
         activeTab = clamped
         return PaletteActionResult(
             changed = true,
@@ -1248,11 +1430,12 @@ class PaletteController(
             ) {
                 return PaletteActionResult()
             }
-            val target = if (dir < 0) 1 else 0
+            val lastPage = SubtitleTabLayout.pageCount(qualityLayout) - 1
+            val target = (subtitlePage + if (dir < 0) 1 else -1).coerceIn(0, lastPage)
             if (target == subtitlePage) {
                 return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
             }
-            subtitlePage = target
+            setSubtitlePageResettingCursor(target)
             return PaletteActionResult(
                 changed = true,
                 hapticKind = XrShared.PALETTE_HAPTIC_TICK,
@@ -1345,10 +1528,8 @@ class PaletteController(
             return PaletteHover.Row(index = row, onRetry = onRetry)
         }
 
-        // External subtitle load-failed Retry button on Tab 3 Page 0 Row 2
-        if (activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0
-            && !subtitleGlUnavailable && subtitleLoadFailed && selectedSubtitleIndex > 0 && row == 2
-        ) {
+        // External subtitle load-failed Retry button on Tab 3 Page 0 Row 2 (Row 3 in the plugin layout)
+        if (isSubtitleFailedRow(row)) {
             val onRetry = localX >= RETRY_BTN_LOCAL_X && localX <= RETRY_BTN_LOCAL_X + RETRY_BTN_W
             return PaletteHover.Row(index = row, onRetry = onRetry)
         }
@@ -1360,8 +1541,13 @@ class PaletteController(
             } else 0
             return PaletteHover.Row(index = row, splitSide = side)
         }
-        if (activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 1 && row == 3) {
-            return PaletteHover.Row(index = row)
+        if (activeTab == XrShared.PALETTE_TAB_SUBTITLE) {
+            when (subSlot(subtitlePage, row)) {
+                SubtitleTabLayout.LEGACY_BACK, SubtitleTabLayout.NAV_BACK, SubtitleTabLayout.NAV_MORE ->
+                    return PaletteHover.Row(index = row)
+                SubtitleTabLayout.NAV_SPLIT ->
+                    return PaletteHover.Row(index = row, splitSide = if (localX < rw * 0.5f) -1 else 1)
+            }
         }
 
         if (!isRowAdjustable(activeTab, page, row)) {
@@ -1417,6 +1603,7 @@ class PaletteController(
         syncNativeVisualState(open, pinned, handTrackingMode, dimFallback)
         if (!open) {
             hover = PaletteHover.None
+            quality.resetCursor()
             dmWidthCapLimitLatched = false
             screenDistFovLimitLatched = false
             sizeSliderDragActive = false
@@ -1463,7 +1650,7 @@ class PaletteController(
         is PaletteHover.Tab -> selectTab(target.index)
         PaletteHover.SubtitleMoreFooter -> {
             if (canShowSubtitleMoreFooter) {
-                subtitlePage = 1
+                setSubtitlePageResettingCursor(1)
                 PaletteActionResult(
                     changed = true,
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
@@ -1519,8 +1706,8 @@ class PaletteController(
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
                     clickSound = true,
                 )
-            } else if (activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 1 && row == 3) {
-                subtitlePage = 0
+            } else if (subtitleNavTarget(row, target.splitSide) >= 0) {
+                setSubtitlePageResettingCursor(subtitleNavTarget(row, target.splitSide))
                 PaletteActionResult(
                     changed = true,
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
@@ -1587,8 +1774,10 @@ class PaletteController(
                     else -> PaletteActionResult()
                 }
             }
-            XrShared.PALETTE_TAB_SUBTITLE -> if (subtitlePage == 0) {
-                when (row) {
+            XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
+                PaletteActionResult()
+            } else if (subSlot(subtitlePage, row) / 4 == 0) {
+                when (subSlot(subtitlePage, row) % 4) {
                     2 -> if (!selectedSubtitleIsBitmap) {
                         setSubtitleTextSize(TextSizeTier.fromOrdinal(chipIdx))
                     } else {
@@ -1598,7 +1787,7 @@ class PaletteController(
                     else -> PaletteActionResult()
                 }
             } else {
-                if (row == 0 && !selectedSubtitleIsBitmap) {
+                if (subSlot(subtitlePage, row) % 4 == 0 && !selectedSubtitleIsBitmap) {
                     setSubtitleBackground(SubtitleBackgroundMode.fromOrdinal(chipIdx))
                 } else {
                     PaletteActionResult()
@@ -1691,8 +1880,10 @@ class PaletteController(
                     else -> PaletteActionResult() // Multi-select block chips are toggled via click
                 }
             }
-            XrShared.PALETTE_TAB_SUBTITLE -> if (subtitlePage == 0) {
-                when (row) {
+            XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
+                if (subSlot(subtitlePage, row) == SubtitleTabLayout.QUALITY) stepQuality(steps) else PaletteActionResult()
+            } else if (subSlot(subtitlePage, row) / 4 == 0) {
+                when (subSlot(subtitlePage, row) % 4) {
                     0 -> stepSubtitleTrack(steps)
                     1 -> stepAudioTrack(steps)
                     2 -> if (selectedSubtitleIsBitmap) stepSubtitleBitmapScale(steps) else {
@@ -1710,7 +1901,7 @@ class PaletteController(
                     else -> PaletteActionResult()
                 }
             } else {
-                when (row) {
+                when (subSlot(subtitlePage, row) % 4) {
                     0 -> if (!selectedSubtitleIsBitmap) {
                         val cur = global.subtitleBackground.ordinal
                         val next = (cur + steps).coerceIn(0, SubtitleBackgroundMode.entries.lastIndex)
@@ -1801,9 +1992,11 @@ class PaletteController(
                 }
                 else -> PaletteActionResult()
             }
-            XrShared.PALETTE_TAB_SUBTITLE -> if (subtitlePage == 0) {
+            XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
+                PaletteActionResult()
+            } else if (subSlot(subtitlePage, row) / 4 == 0) {
                 val frac = sliderFrac(localX)
-                when (row) {
+                when (subSlot(subtitlePage, row) % 4) {
                     2 -> if (selectedSubtitleIsBitmap) {
                         val pct = (70 + (frac * 8f).roundToInt() * 10).coerceIn(70, 150)
                         setSubtitleBitmapScale(pct)
@@ -1811,7 +2004,7 @@ class PaletteController(
                     else -> PaletteActionResult()
                 }
             } else {
-                when (row) {
+                when (subSlot(subtitlePage, row) % 4) {
                     1 -> {
                         val frac = sliderFrac(localX)
                         val steps = (frac * 40f).roundToInt().coerceIn(0, 40) - 20
@@ -1919,8 +2112,10 @@ class PaletteController(
                     else -> PaletteActionResult()
                 }
             }
-            XrShared.PALETTE_TAB_SUBTITLE -> if (subtitlePage == 0) {
-                when (row) {
+            XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
+                if (subSlot(subtitlePage, row) == SubtitleTabLayout.QUALITY) resetQuality() else PaletteActionResult()
+            } else if (subSlot(subtitlePage, row) / 4 == 0) {
+                when (subSlot(subtitlePage, row) % 4) {
                     0 -> {
                         video = video.copy(subtitleId = null)
                         subtitleLoadFailed = false
@@ -1951,7 +2146,7 @@ class PaletteController(
                     else -> PaletteActionResult()
                 }
             } else {
-                when (row) {
+                when (subSlot(subtitlePage, row) % 4) {
                     0 -> setSubtitleBackground(SubtitleBackgroundMode.NONE)
                     1 -> setSubtitleOffsetMs(0L)
                     2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
@@ -2557,13 +2752,15 @@ class PaletteController(
             }
             else -> 0f
         }
-        XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
-            when (row) {
+        XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(page, row) >= SubtitleTabLayout.EXTRA_BASE) {
+            0f
+        } else if (subSlot(page, row) / 4 == 0) {
+            when (subSlot(page, row) % 4) {
                 2 -> (global.subtitleBitmapScalePct - 70) / 80f
                 else -> 0f
             }
         } else {
-            when (row) {
+            when (subSlot(page, row) % 4) {
                 1 -> (video.subtitleOffsetMs - SubtitleSettings.MIN_OFFSET_MS).toFloat() /
                     (SubtitleSettings.MAX_OFFSET_MS - SubtitleSettings.MIN_OFFSET_MS).toFloat()
                 2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
@@ -2705,6 +2902,10 @@ class PaletteController(
                 mixInt((global.screenDistM * 10f).roundToInt())
                 mixInt(defaultSubtitleId?.hashCode() ?: 0)
                 mixInt(defaultAudioId?.hashCode() ?: 0)
+                mixBool(qualityLayout)
+                if (qualityLayout) {
+                    mixInt(quality.revision)
+                }
             }
         }
         out[0] = h1
@@ -2757,8 +2958,10 @@ class PaletteController(
                 else -> RowControlKind.NONE
             }
         }
-        XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
-            when (row) {
+        XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(page, row) >= SubtitleTabLayout.EXTRA_BASE) {
+            if (subSlot(page, row) == SubtitleTabLayout.QUALITY) RowControlKind.STEPPER else RowControlKind.NONE
+        } else if (subSlot(page, row) / 4 == 0) {
+            when (subSlot(page, row) % 4) {
                 0 -> if (subtitleGlUnavailable) RowControlKind.NONE else RowControlKind.STEPPER
                 1 -> RowControlKind.STEPPER
                 2 -> if (subtitleGlUnavailable || subtitleLoadFailed || selectedSubtitleIsUnsupported) RowControlKind.NONE
@@ -2768,7 +2971,7 @@ class PaletteController(
                 else -> RowControlKind.NONE
             }
         } else {
-            when (row) {
+            when (subSlot(page, row) % 4) {
                 0 -> if (selectedSubtitleIsBitmap) RowControlKind.NONE else RowControlKind.CHIPS
                 1 -> RowControlKind.SLIDER
                 2 -> if (global.subtitlePosition == SubtitlePosition.INSIDE) {
@@ -2800,8 +3003,10 @@ class PaletteController(
                 else -> 0
             }
         }
-        XrShared.PALETTE_TAB_SUBTITLE -> if (page == 0) {
-            when (row) {
+        XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(page, row) >= SubtitleTabLayout.EXTRA_BASE) {
+            0
+        } else if (subSlot(page, row) / 4 == 0) {
+            when (subSlot(page, row) % 4) {
                 2 -> if (!selectedSubtitleIsBitmap && !subtitleLoadFailed &&
                     !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
                 ) 3 else 0
@@ -2809,7 +3014,7 @@ class PaletteController(
                 else -> 0
             }
         } else {
-            if (row == 0 && !selectedSubtitleIsBitmap) 2 else 0
+            if (subSlot(page, row) % 4 == 0 && !selectedSubtitleIsBitmap) 2 else 0
         }
         else -> 0
     }
@@ -2963,6 +3168,7 @@ class PaletteController(
                 toastMessage = b.toastMessage ?: a.toastMessage,
                 saveVideoOverrides = a.saveVideoOverrides || b.saveVideoOverrides,
                 saveGlobalSettings = a.saveGlobalSettings || b.saveGlobalSettings,
+                qualityRequestId = b.qualityRequestId ?: a.qualityRequestId,
             )
     }
 }

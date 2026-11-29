@@ -11,7 +11,11 @@
 // - Never maps H.264 MVC to MV-HEVC
 // - Never embeds api_key / ApiKey in image, stream, or subtitle URLs (uses Authorization header)
 // - Never attaches Authorization header to cross-origin DeliveryUrl / TranscodingUrl
-// - Keeps MediaSourceId + PlayMethod lookup in a bounded 64-entry LRU cache
+// - Keeps MediaSourceId + PlayMethod per PlaySessionId in a bounded 64-entry LRU cache, so
+//   a stream prepared for a quality switch never changes what the playing one reports
+// - A `stop` for a PlaySessionId that never got `start` while another stream of the same
+//   item did (a quality switch that was superseded or failed, protocol §11.5) only ends
+//   its transcode; it is not a user stop
 // - Awaits all async ctx.storage.* calls
 
 const TICKS_PER_MS = 10_000;
@@ -25,23 +29,54 @@ const QUALITY_PROFILES = {
   '480p': { id: '480p', label: '480P (1.5 Mbps)', bitrate: 1_500_000, maxWidth: 854, maxHeight: 480 },
 };
 
-// Bounded in-memory LRU map: itemId -> { mediaSourceId, playMethod }
+// Bounded in-memory LRU map:
+// PlaySessionId -> { itemId, mediaSourceId, playMethod, started }
 const playbackMetaCache = new Map();
+let fallbackSessionSeq = 0;
 
 // Per-runtime cached server version info keyed by normalized server base URL
 let cachedServerInfo = null;
 
-function rememberPlaybackMeta(itemId, mediaSourceId, playMethod) {
-  if (!itemId || !mediaSourceId) return;
-  if (playbackMetaCache.has(itemId)) playbackMetaCache.delete(itemId);
-  playbackMetaCache.set(itemId, {
+function rememberPlaybackMeta(playSessionId, itemId, mediaSourceId, playMethod) {
+  if (!playSessionId || !itemId || !mediaSourceId) return;
+  const key = String(playSessionId);
+  const prev = playbackMetaCache.get(key);
+  if (prev) playbackMetaCache.delete(key);
+  playbackMetaCache.set(key, {
+    itemId: String(itemId),
     mediaSourceId: String(mediaSourceId),
     playMethod: playMethod === 'Transcode' ? 'Transcode' : 'DirectPlay',
+    started: prev ? prev.started : false,
   });
   if (playbackMetaCache.size > MAX_PLAYBACK_META_CACHE) {
     const oldest = playbackMetaCache.keys().next().value;
     playbackMetaCache.delete(oldest);
   }
+}
+
+// The stream a report belongs to: by PlaySessionId, else (a host that sends no session)
+// the item's most recent stream, preferring one that was started.
+function playbackMetaFor(session, itemId) {
+  if (session) {
+    const m = playbackMetaCache.get(String(session));
+    if (m) return m;
+  }
+  let latest = null;
+  let latestStarted = null;
+  for (const m of playbackMetaCache.values()) {
+    if (m.itemId !== String(itemId)) continue;
+    latest = m;
+    if (m.started) latestStarted = m;
+  }
+  return latestStarted || latest;
+}
+
+// Another stream of the same item was started: a never-started one was prepared to replace it.
+function hasStartedSibling(itemId, session) {
+  for (const [key, m] of playbackMetaCache) {
+    if (key !== String(session) && m.itemId === String(itemId) && m.started) return true;
+  }
+  return false;
 }
 
 function getServerBase(ctx) {
@@ -847,7 +882,8 @@ export default {
     }
 
     const mediaSourceId = source.Id || itemId;
-    const playSessionId = pbResp.PlaySessionId || `jf-${Date.now()}`;
+    // Jellyfin issues a new PlaySessionId per PlaybackInfo call, so every quality gets its own
+    const playSessionId = pbResp.PlaySessionId || `jf-${Date.now()}-${++fallbackSessionSeq}`;
     const deviceId = await getDeviceId(ctx);
     const sameOriginHeaders = {
       Authorization: authHeader,
@@ -947,7 +983,7 @@ export default {
     const stereo = mapStereo(source.Video3DFormat);
     if (stereo) result.stereo = stereo;
 
-    rememberPlaybackMeta(itemId, mediaSourceId, playMethod);
+    rememberPlaybackMeta(playSessionId, itemId, mediaSourceId, playMethod);
     return result;
   },
 
@@ -1007,7 +1043,7 @@ export default {
   async reportProgress(ctx, { itemId, positionMs = 0, durationMs = 0, event = 'progress', session = null }) {
     await requireSession(ctx);
     const ticks = Math.max(0, Math.floor(Number(positionMs) * TICKS_PER_MS));
-    const meta = playbackMetaCache.get(itemId);
+    const meta = playbackMetaFor(session, itemId);
     const mediaSourceId = meta?.mediaSourceId || itemId;
     const playMethod = meta?.playMethod || 'DirectPlay';
     const payload = {
@@ -1020,7 +1056,19 @@ export default {
     };
     if (event === 'start') {
       await apiRequest(ctx, '/Sessions/Playing', { method: 'POST', body: payload });
+      if (meta) meta.started = true;
     } else if (event === 'stop' || event === 'finish') {
+      if (meta && session && !meta.started && hasStartedSibling(itemId, session)) {
+        // Prepared for a quality switch and never played (superseded or rolled back):
+        // end its transcode without recording a stop at this position.
+        if (meta.playMethod === 'Transcode') {
+          await apiRequest(ctx, '/Videos/ActiveEncodings', {
+            method: 'DELETE',
+            query: { deviceId: await getDeviceId(ctx), playSessionId: String(session) },
+          });
+        }
+        return;
+      }
       await apiRequest(ctx, '/Sessions/Playing/Stopped', { method: 'POST', body: payload });
     } else {
       await apiRequest(ctx, '/Sessions/Playing/Progress', { method: 'POST', body: payload });

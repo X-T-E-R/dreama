@@ -1113,84 +1113,266 @@ static GLenum roomAtlasFormat(uint32_t block) {
     return GL_COMPRESSED_RGBA_ASTC_6x6_KHR;
 }
 
-// One of a room's atlases, a whole .atlas file from tools/atlas_astc.py, into
-// the slot the model's parts name it by: every mip level is already there as
-// ASTC blocks, so it goes up level by level as it is, with nothing decoded and
-// no chain built. A plain texture rather than a swapchain, since nothing
-// composites it: the room samples it as it draws. Also from the frame loop,
-// which is where the GL context is current.
-JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlas(JNIEnv* env, jobject thiz,
-                                                                   jlong handle, jobject buffer,
-                                                                   jint cell, jint slot) {
+// What a part of an atlas going up reports back to the frame loop. Kept in
+// step with RoomUploadSteps.
+#define ROOM_PART_FAILED (-1)
+#define ROOM_PART_DONE 0
+#define ROOM_PART_MORE 1
+
+// The atlas being sent stops where it is, and its texture goes. Whatever has
+// already finished and is waiting for the rest of its room stays.
+static void dropRoomAtlasCursor(XrCtx* ctx) {
+    if (!ctx->roomPendingActive) {
+        return;
+    }
+    int slot = ctx->roomPendingSlot;
+    if (ctx->roomPendingTextures[slot] != 0) {
+        glDeleteTextures(1, &ctx->roomPendingTextures[slot]);
+        ctx->roomPendingTextures[slot] = 0;
+    }
+    ctx->roomPendingStyle[slot] = 0;
+    ctx->roomPendingActive = 0;
+}
+
+// Every atlas on its way up or waiting to go in, for a room that will not be
+// finished: a newer pick, or a part that failed
+static void dropPendingRoomAtlases(XrCtx* ctx) {
+    dropRoomAtlasCursor(ctx);
+    for (int slot = 0; slot < ROOM_MESH_ATLASES_MAX; slot++) {
+        if (ctx->roomPendingTextures[slot] != 0) {
+            glDeleteTextures(1, &ctx->roomPendingTextures[slot]);
+            ctx->roomPendingTextures[slot] = 0;
+        }
+        ctx->roomPendingStyle[slot] = 0;
+    }
+}
+
+// One of a room's atlases, a whole .atlas file from tools/atlas_astc.py, begun
+// for the slot the model's parts name it by. Every mip level is already there
+// as ASTC blocks, so nothing is decoded and no chain built: this makes the
+// texture with room for all of them, and the parts below send the blocks a
+// band at a time, so a 10 MB atlas never lands in one frame. A plain texture
+// rather than a swapchain, since nothing composites it: the room samples it as
+// it draws. From the frame loop, which is where the GL context is current, and
+// with nothing it touches belonging to the runtime it runs with the session
+// running or not. False when the atlas is refused, which leaves the slot on
+// the void, never on the wrong atlas.
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jobject thiz,
+                                                                  jlong handle, jobject buffer,
+                                                                  jint cell, jint slot) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || buffer == NULL) {
-        return;
+        return JNI_FALSE;
     }
     if (slot < 0 || slot >= ROOM_MESH_ATLASES_MAX) {
         LOGW("room atlas for cell %d is in slot %d, which there is not", cell, slot);
-        return;
+        return JNI_FALSE;
     }
     int style = bakedStyleForCell(cell, "atlas");
     if (style == 0) {
-        return;
+        return JNI_FALSE;
     }
-    // Whatever was in the slot is another room's or an older copy of this
-    // one's, so an atlas refused below leaves the room on the void, never on
-    // the wrong atlas
-    releaseRoomTexture(ctx, slot);
+    // Whatever was still going is an older pick's, as is anything finished
+    // for this slot that has not gone in
+    dropRoomAtlasCursor(ctx);
+    if (ctx->roomPendingTextures[slot] != 0) {
+        glDeleteTextures(1, &ctx->roomPendingTextures[slot]);
+        ctx->roomPendingTextures[slot] = 0;
+    }
+    ctx->roomPendingStyle[slot] = 0;
+    // Another room's atlas in the slot goes now. This room's own, an older copy
+    // of the same file, stays drawn until the new one is in.
+    if (ctx->roomTextureStyle[slot] != style) {
+        releaseRoomTexture(ctx, slot);
+    }
     if (!ctx->astcSupported) {
+        releaseRoomTexture(ctx, slot);
         LOGW("room atlas for style %d is ASTC and this GPU has no "
              "GL_KHR_texture_compression_astc_ldr", style);
-        return;
+        return JNI_FALSE;
     }
     const unsigned char* data = (const unsigned char*)(*env)->GetDirectBufferAddress(env, buffer);
     jlong size = (*env)->GetDirectBufferCapacity(env, buffer);
     AtlasInfo info;
     if (data == NULL || size <= 0 || !atlasParse(data, (size_t)size, &info)) {
+        releaseRoomTexture(ctx, slot);
         LOGW("room atlas for style %d is not an atlas the renderer reads (%lld bytes)",
              style, (long long)size);
-        return;
+        return JNI_FALSE;
     }
 
     int64_t started = nowNs();
-    GLenum format = roomAtlasFormat(info.blockWidth);
-    glGenTextures(1, &ctx->roomTextures[slot]);
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx->roomTextures[slot]);
+    glBindTexture(GL_TEXTURE_2D, texture);
     // Whatever an earlier call left behind, so the check below is this atlas's
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+    }
+    // Every level's storage at once, so each band below is a sub image into a
+    // texture that is already complete in shape
+    glTexStorage2D(GL_TEXTURE_2D, info.levels, roomAtlasFormat(info.blockWidth),
+                   (GLsizei)info.width, (GLsizei)info.height);
+    GLenum error = glGetError();
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (error != GL_NO_ERROR) {
+        glDeleteTextures(1, &texture);
+        releaseRoomTexture(ctx, slot);
+        LOGW("room atlas %ux%u for style %d, slot %d refused, GL error 0x%x",
+             info.width, info.height, style, slot, error);
+        return JNI_FALSE;
+    }
+    ctx->roomPendingTextures[slot] = texture;
+    ctx->roomPendingStyle[slot] = 0;
+    ctx->roomPendingActive = 1;
+    ctx->roomPendingSlot = slot;
+    ctx->roomPendingCursorStyle = style;
+    ctx->roomPendingLevel = 0;
+    ctx->roomPendingRow = 0;
+    ctx->roomPendingParts = 0;
+    ctx->roomPendingSize = (size_t)size;
+    ctx->roomPendingInfo = info;
+    ctx->roomPendingStartedNs = started;
+    ctx->roomPendingCallsNs = nowNs() - started;
+    return JNI_TRUE;
+}
+
+// The next part of the atlas begun above: whole block rows, from the level and
+// row the last part stopped at, until maxBytes have gone (a row past it at
+// most). The small levels at the bottom of the chain go several to a part.
+// ROOM_PART_MORE while there is more of it, ROOM_PART_DONE once the last band
+// is in and it is waiting for the rest of its room, ROOM_PART_FAILED when the
+// driver refused it, which drops it and leaves the slot on the void.
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* env, jobject thiz,
+                                                                       jlong handle,
+                                                                       jobject buffer,
+                                                                       jint maxBytes) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->roomPendingActive) {
+        return ROOM_PART_FAILED;
+    }
+    int slot = ctx->roomPendingSlot;
+    int style = ctx->roomPendingCursorStyle;
+    const AtlasInfo* info = &ctx->roomPendingInfo;
+    const unsigned char* data = buffer != NULL
+            ? (const unsigned char*)(*env)->GetDirectBufferAddress(env, buffer) : NULL;
+    jlong size = buffer != NULL ? (*env)->GetDirectBufferCapacity(env, buffer) : -1;
+    if (data == NULL || size != (jlong)ctx->roomPendingSize) {
+        LOGW("room atlas part for style %d, slot %d is not the atlas begun, dropping it",
+             style, slot);
+        dropRoomAtlasCursor(ctx);
+        releaseRoomTexture(ctx, slot);
+        return ROOM_PART_FAILED;
+    }
+    size_t cap = maxBytes > 0 ? (size_t)maxBytes : 1;
+    GLenum format = roomAtlasFormat(info->blockWidth);
+
+    int64_t started = nowNs();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, ctx->roomPendingTextures[slot]);
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
     }
     // Rows run from the top of the picture, the way the model's texture
     // coordinates do, so nothing is flipped on the way in
-    for (int i = 0; i < info.levels; i++) {
-        glCompressedTexImage2D(GL_TEXTURE_2D, i, format,
-                               (GLsizei)atlasLevelSize(info.width, i),
-                               (GLsizei)atlasLevelSize(info.height, i), 0,
-                               (GLsizei)info.lengths[i], data + info.offsets[i]);
+    size_t sent = 0;
+    while (ctx->roomPendingLevel < info->levels && sent < cap) {
+        AtlasBand band;
+        if (!atlasBand(info, ctx->roomPendingLevel, ctx->roomPendingRow, cap - sent, &band)) {
+            ctx->roomPendingLevel++;
+            ctx->roomPendingRow = 0;
+            continue;
+        }
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, ctx->roomPendingLevel, 0, (GLint)band.y,
+                                  (GLsizei)band.width, (GLsizei)band.height, format,
+                                  (GLsizei)band.length, data + band.offset);
+        sent += band.length;
+        ctx->roomPendingRow = band.nextRow;
     }
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, info.levels - 1);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (ctx->roomAnisotropy > 1.0f) {
-        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, ctx->roomAnisotropy);
+    int complete = ctx->roomPendingLevel >= info->levels;
+    if (complete) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, info->levels - 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (ctx->roomAnisotropy > 1.0f) {
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, ctx->roomAnisotropy);
+        }
     }
     GLenum error = glGetError();
     glBindTexture(GL_TEXTURE_2D, 0);
+    ctx->roomPendingParts++;
+    ctx->roomPendingCallsNs += nowNs() - started;
     if (error != GL_NO_ERROR) {
+        LOGW("room atlas %ux%u for style %d, slot %d refused at level %d, GL error 0x%x",
+             info->width, info->height, style, slot, ctx->roomPendingLevel, error);
+        dropRoomAtlasCursor(ctx);
         releaseRoomTexture(ctx, slot);
-        LOGW("room atlas %ux%u for style %d, slot %d refused, GL error 0x%x",
-             info.width, info.height, style, slot, error);
+        return ROOM_PART_FAILED;
+    }
+    if (!complete) {
+        return ROOM_PART_MORE;
+    }
+    ctx->roomPendingStyle[slot] = style;
+    ctx->roomPendingActive = 0;
+    LOGEV("room atlas %ux%u ASTC %ux%u up, style %d, slot %d, %d levels, %.1f MB in %d parts "
+          "over %.0f ms, upload calls %.1f ms, anisotropy %.0f",
+          info->width, info->height, info->blockWidth, info->blockHeight, style, slot,
+          info->levels, (double)ctx->roomPendingSize / (1024.0 * 1024.0), ctx->roomPendingParts,
+          (nowNs() - ctx->roomPendingStartedNs) / 1e6, ctx->roomPendingCallsNs / 1e6,
+          ctx->roomAnisotropy);
+    return ROOM_PART_DONE;
+}
+
+// Every atlas a room asked for is up: they go into their slots together, and
+// the room's geometry is built here, after the frame, rather than inside the
+// next one, which is where it would otherwise be built the moment the room's
+// assets read as ready. Only once the room's own swapchain and program exist:
+// before the first frame that draws a room, the frame builds them and the
+// geometry with them, as it always has.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeFinishRoomAtlases(JNIEnv* env, jobject thiz,
+                                                                     jlong handle, jint cell) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
         return;
     }
+    int style = bakedStyleForCell(cell, "atlases");
+    int64_t started = nowNs();
+    int swapped = 0;
+    for (int slot = 0; style != 0 && slot < ROOM_MESH_ATLASES_MAX; slot++) {
+        if (ctx->roomPendingTextures[slot] == 0 || ctx->roomPendingStyle[slot] != style) {
+            continue;
+        }
+        releaseRoomTexture(ctx, slot);
+        ctx->roomTextures[slot] = ctx->roomPendingTextures[slot];
+        ctx->roomTextureStyle[slot] = style;
+        ctx->roomTextureReady[slot] = 1;
+        ctx->roomPendingTextures[slot] = 0;
+        ctx->roomPendingStyle[slot] = 0;
+        swapped++;
+    }
+    // Anything left over is not this room's
+    dropPendingRoomAtlases(ctx);
+    if (ctx->roomReady && roomEffective(ctx) > 0) {
+        prepareRoom(ctx);
+    }
+    LOGEV("room style %d: %d atlases in, %s, %.1f ms after the frame", style, swapped,
+          ctx->roomBuiltStyle == style ? "geometry built" : "geometry left to the frame",
+          (nowNs() - started) / 1e6);
+}
 
-    ctx->roomTextureStyle[slot] = style;
-    ctx->roomTextureReady[slot] = 1;
-    LOGEV("room atlas %ux%u ASTC %ux%u ready, style %d, slot %d, %d levels, %.1f MB, "
-          "anisotropy %.0f, upload calls %.1f ms",
-          info.width, info.height, info.blockWidth, info.blockHeight, style, slot, info.levels,
-          (double)size / (1024.0 * 1024.0), ctx->roomAnisotropy, (nowNs() - started) / 1e6);
+// A room still going up when a newer one was picked: everything of it that has
+// not gone into a slot goes
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeAbandonRoomAtlases(JNIEnv* env, jobject thiz,
+                                                                      jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    dropPendingRoomAtlases(ctx);
 }

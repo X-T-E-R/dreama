@@ -424,9 +424,20 @@ void danmakuInit(XrCtx* ctx) {
     dm->drawnMidDistM = 1.95f;
 }
 
+void danmakuInvalidatePublishedLayout(XrCtx* ctx) {
+    if (ctx == NULL || !ctx->danmaku.lockReady) {
+        return;
+    }
+    DanmakuState* dm = &ctx->danmaku;
+    pthread_mutex_lock(&dm->lock);
+    dm->publishedLayoutValid = 0;
+    pthread_mutex_unlock(&dm->lock);
+}
+
 void danmakuDestroy(XrCtx* ctx) {
     if (ctx == NULL) return;
     DanmakuState* dm = &ctx->danmaku;
+    dm->publishedLayoutValid = 0;
     cleanupDanmakuGlResources(ctx);
     for (int i = 0; i < DANMAKU_UPLOAD_QUEUE_CAP; i++) {
         free(dm->uploadQueue[i].data);
@@ -600,6 +611,12 @@ static void takePendingSnapshot(DanmakuState* dm, DanmakuSnapshotInput* outSnap)
     dm->snapSurroundAzOffsetDeg = dm->pendingSurroundAzOffsetDeg;
     dm->snapSurroundElevDeg = dm->pendingSurroundElevDeg;
     dm->snapSurroundRadiusM = dm->pendingSurroundRadiusM;
+
+    outSnap->hasLayoutMeta = dm->pendingSnapHasLayoutMeta;
+    outSnap->layoutEffectivePos = dm->pendingSnapEffectivePos;
+    outSnap->layoutWidthDeg = dm->pendingSnapZoneWidthDeg;
+    outSnap->layoutHeightDeg = dm->pendingSnapZoneHeightDeg;
+    outSnap->layoutTexMarginDeg = dm->pendingSnapTexMarginDeg;
 
     int count = dm->pendingCount;
     if (count < 0) count = 0;
@@ -1008,7 +1025,7 @@ static int danmakuProjSwapUnchanged(const DanmakuState* dm,
     return 1;
 }
 
-// Renders conical SURROUND or hinged curved ABOVE/BELOW strips into per-eye narrowed-FOV
+// Renders great-circle SURROUND or hinged curved ABOVE/BELOW strips into per-eye narrowed-FOV
 // projection swapchains with mipmapped/trilinear+aniso source sampling.
 // Returns +1 on success, 0 on transient skip (outside FOV / pose invalid) or permanent failure
 // (which sets dm->surroundProjFailed = 1 so caller immediately falls back to cylinder/quad).
@@ -1352,6 +1369,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     }
     DanmakuState* dm = &ctx->danmaku;
     dm->drawnScreenCenterElevDeg = screenCenterElevDeg;
+    dm->drawnScreenPitchDeg = screenPitchDeg;
+    dm->drawnSubtitleBelowReserveDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
 
     // 0. Check for position-switch 200 ms fade-out (§6.13, B6d):
     //    when switching position with flying items on screen, hold incoming snapshot & atlas
@@ -1415,7 +1434,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         surroundAnchorPos = dm->surroundAnchor.pos;
     }
 
-    // Minimum world elevation of screen's bottom edge across its full azimuth span relative to surround anchor
+    // Screen bottom-edge elevation profile across its full azimuth span relative to surround anchor
+    OverlaySurroundEdgeProfile scrBotProfile;
+    overlayComputeScreenBottomEdgeProfile(
+            surroundAnchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
+            &scrBotProfile);
     float scrBotWorldElevDeg = overlayComputeScreenBottomWorldElevDeg(
             surroundAnchorPos, screenPose, screenWidth, screenHeight, screenRadius, screenCurved,
             screenCenterElevDeg - screenVFovDeg * 0.5f);
@@ -1431,6 +1454,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.screenPitchDeg = screenPitchDeg;
     zcfg.hasScreenBotWorldElev = 1;
     zcfg.screenBotWorldElevDeg = scrBotWorldElevDeg;
+    if (scrBotProfile.count > 0) {
+        zcfg.hasScreenBotProfile = 1;
+        zcfg.screenBotProfile = scrBotProfile;
+    }
     zcfg.screenDistM = screenDistM;
     zcfg.cylinderSupported = ctx->cylinderSupported;
     zcfg.screenCurved = screenCurved;
@@ -1448,14 +1475,22 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.surroundElevDeg = effSurroundElev;
     zcfg.surroundRadiusM = effSurroundRadius;
     if (zcfg.requestedPos == DANMAKU_POS_SURROUND && !zcfg.surroundManual && zcfg.belowTopOffsetDeg > 1e-4f) {
-        // T3: Minimum world elevation of the under-screen stack bottom (subtitles + bar)
-        // across the screen's full azimuth span relative to surroundAnchorPos.
+        // T3: Full-width world elevation profile of the under-screen stack bottom (subtitles + bar)
+        // across the screen's horizontal span relative to surroundAnchorPos.
         float picBotRel = -screenVFovDeg * 0.5f;
         float subBotRel = picBotRel - zcfg.belowTopOffsetDeg;
         float barBotRel = overlayComputeControlBarBottomRelDeg(
                 0, DANMAKU_POS_SURROUND, 0.0f, 1, subBotRel,
                 screenFovDeg, screenVFovDeg, 1.0f);
         float stackBotRel = barBotRel < subBotRel ? barBotRel : subBotRel;
+        OverlaySurroundEdgeProfile stackBotProfile;
+        overlayComputeUnderScreenStackBottomEdgeProfile(
+                surroundAnchorPos, screenPose, screenWidth, screenRadius, screenCurved,
+                screenDistM, stackBotRel, &stackBotProfile);
+        if (stackBotProfile.count > 0) {
+            zcfg.hasUnderScreenStackBotProfile = 1;
+            zcfg.underScreenStackBotProfile = stackBotProfile;
+        }
         float stackWorldElev = overlayComputeUnderScreenStackBottomWorldElevDeg(
                 surroundAnchorPos, screenPose, screenWidth, screenRadius, screenCurved,
                 screenDistM, stackBotRel, scrBotWorldElevDeg - (picBotRel - stackBotRel));
@@ -1512,17 +1547,35 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                                           renderLayout->effectivePos, dm->debugLiftInsideCap,
                                           &snap.nextDepth);
     // T3: Publish the active (held during fade, else resolved) layout so control-bar yield,
-    // toast/readout drop, zone hit test, shadow clip, and readout stay aligned with drawing.
+    // toast/readout drop, zone hit test, shadow clip, readout, and Kotlin lane layout stay aligned.
     overlayPublishDanmakuLayout(&layout, &dm->heldFadeLayout,
                                 useHeldFadeLayout, dm->hasHeldFadeLayout,
                                 &snap.nextDepth, &dm->lastLayout);
     dm->lastDepth = snap.nextDepth;
+    if (dm->lockReady) {
+        pthread_mutex_lock(&dm->lock);
+        dm->publishedLayout = dm->lastLayout;
+        dm->publishedLayoutLiveDrag = ctx->dmZoneDrag.active ? 1 : 0;
+        dm->publishedLayoutReqPos = dm->position;
+        dm->publishedLayoutReqArea = dm->area;
+        dm->publishedLayoutReqRows = dm->rows;
+        dm->publishedLayoutReqFontDeg = dm->fontDeg;
+        dm->publishedLayoutReqOverhangDeg = dm->overhangDeg;
+        dm->publishedLayoutReqGapDeg = dm->gapDeg;
+        dm->publishedLayoutReqSurroundManual = dm->surroundManual;
+        dm->publishedLayoutValid = 1;
+        pthread_mutex_unlock(&dm->lock);
+    }
 
-    // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!)
+    // Pre-compute 3D surface placement at real mid distance d_mid (shared by xr_input.c ray hit!).
+    // Great-circle SURROUND submits directly as a native pitched cylinder layer whenever
+    // XR_KHR_composition_layer_cylinder is supported (debug.dreama.dm.proj=2 forces segmented
+    // projection for headset A/B comparison).
     if (dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND) {
+        int surCylSup = (ctx->dmProjEnabled == 2) ? 0 : ctx->cylinderSupported;
         dm->lastSurfaceValid = overlayComputeSurroundSurface(
                 surroundAnchorPos, screenPose, screenDistM,
-                ctx->cylinderSupported, &dm->lastLayout, &dm->lastSurface);
+                surCylSup, &dm->lastLayout, &dm->lastSurface);
     }
     else {
         dm->lastSurfaceValid = overlayComputeDanmakuZoneSurface(
@@ -1572,8 +1625,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         }
     }
 
-    // 6. Execute shared pure-C render-frame pipeline
+    // 6. Execute shared pure-C render-frame pipeline (passing renderLayout so any transient
+    //    row-count/height change before Kotlin's next tick remaps surviving lanes at 1:1 aspect)
     int anyParallax = 0;
+    snap.renderLayout = renderLayout;
     int visible = danmakuPipelineStepFrame(&dm->pipe,
                                            uploadEvents, uploadEventCount,
                                            &snap,
@@ -1606,7 +1661,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         return;
     }
 
-    // S1: Surround band uses real cylindrical depth only (no extra stereo pop-out -> 1 eye texture).
+    // S1: Surround band uses real spherical depth only (no extra stereo pop-out -> 1 eye texture).
     if (renderLayout->effectivePos == DANMAKU_POS_SURROUND) {
         anyParallax = 0;
     }
@@ -1622,12 +1677,13 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     if (dm->allocTexW > 0 && texW > dm->allocTexW) texW = dm->allocTexW;
     if (dm->allocTexH > 0 && texH > dm->allocTexH) texH = dm->allocTexH;
     int eyeCount = anyParallax ? 2 : 1;
-    // Conical SURROUND band (always, even when cylinderSupported == 1) and hinged curved strips
-    // (when a rigid tilted cylinder would pull the hinge edge > 2 mm off the screen edge) render
-    // into a single stereo projection layer of watertight trapezoid segments.
+    // Hinged curved ABOVE/BELOW strips (when a rigid tilted cylinder would pull the hinge edge
+    // > 2 mm off the screen edge) and cylinderless SURROUND (or debug.dreama.dm.proj=2) render
+    // into a single stereo projection layer of watertight flat segments; cylinder-capable SURROUND
+    // submits directly as a native pitched XrCompositionLayerCylinderKHR without a projection pass.
     int needConicalProj = dm->lastSurface.useConicalProjection ? 1 : 0;
-    // S3: debug.dreama.dm.proj=0 forces the existing cylinder/quad fallback path for A/B testing
-    // without latching surroundProjFailed so flipping back to 1 works live.
+    // S3: debug.dreama.dm.proj=0 forces the non-projection cylinder/quad fallback path for A/B
+    // testing without latching surroundProjFailed so flipping back to 1/2 works live.
     if (needConicalProj && !ctx->dmProjEnabled) {
         dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
                 surroundAnchorPos, screenPose, screenWidth, screenHeight,
@@ -1689,13 +1745,13 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             }
         }
         if (dm->surroundProjFailed) {
-            // Fall back to coplanar strip or previous vertical surround cylinder/quad so danmaku
-            // never disappears for the session when conical projection GL/swapchain setup fails.
+            // Fall back to coplanar strip or pitched great-circle surround cylinder/quad so danmaku
+            // never disappears for the session when projection GL/swapchain setup fails.
             if (!dm->surroundProjFallbackLogged) {
                 dm->surroundProjFallbackLogged = 1;
-                LOGW("depth3d: danmaku conical projection failed; falling back to %s layer",
+                LOGW("depth3d: danmaku projection pass failed; falling back to %s layer",
                      dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND
-                             ? "vertical surround cylinder/quad" : "coplanar strip cylinder/quad");
+                             ? "pitched surround cylinder/quad" : "coplanar strip cylinder/quad");
             }
             dm->lastSurfaceValid = overlayComputeDanmakuFallbackSurface(
                     surroundAnchorPos, screenPose, screenWidth, screenHeight,
@@ -1708,6 +1764,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     }
 
     if (!needConicalProj && dm->lastSurfaceValid) {
+        dm->projSwapCacheValid = 0;
         int canReuseDirect = !contentDirty && dm->directCacheValid
                 && dm->directCacheEyeCount == eyeCount
                 && dm->directCacheTexW == texW
@@ -1852,6 +1909,8 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     dm->drawnAreaBotFrac = dm->areaBotFrac;
     dm->drawnMidDistM = snap.nextDepth.midDistM;
     dm->drawnScreenCenterElevDeg = screenCenterElevDeg;
+    dm->drawnScreenPitchDeg = screenPitchDeg;
+    dm->drawnSubtitleBelowReserveDeg = subtitleBelowReserveDeg > 0.0f ? subtitleBelowReserveDeg : 0.0f;
 }
 
 // ---- JNI bridge called strictly off render thread (from dedicated danmaku worker) ----
@@ -1936,7 +1995,61 @@ Java_com_limelight_binding_video_XrRenderer_nativeClearDanmakuAtlas(
     dm->uploadHead = 0;
     dm->uploadTail = 0;
     dm->uploadCount = 0;
+    dm->publishedLayoutValid = 0;
     pthread_mutex_unlock(&dm->lock);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetDanmakuResolvedLayout(
+        JNIEnv* env, jobject thiz, jlong handle, jfloatArray outArr) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localMedia || !ctx->danmaku.lockReady || outArr == NULL) {
+        return JNI_FALSE;
+    }
+    if ((*env)->GetArrayLength(env, outArr) < 30) {
+        return JNI_FALSE;
+    }
+    DanmakuState* dm = &ctx->danmaku;
+    pthread_mutex_lock(&dm->lock);
+    if (!dm->publishedLayoutValid) {
+        pthread_mutex_unlock(&dm->lock);
+        return JNI_FALSE;
+    }
+    const OverlayDanmakuZoneLayout lay = dm->publishedLayout;
+    float buf[30];
+    buf[0]  = (float)lay.effectivePos;
+    buf[1]  = (float)lay.rows;
+    buf[2]  = (float)lay.trackCount;
+    buf[3]  = lay.widthDeg;
+    buf[4]  = lay.overhangDeg;
+    buf[5]  = lay.minWidthDeg;
+    buf[6]  = lay.maxWidthDeg;
+    buf[7]  = lay.topElevDeg;
+    buf[8]  = lay.botElevDeg;
+    buf[9]  = lay.heightDeg;
+    buf[10] = lay.gapDeg;
+    buf[11] = lay.featherDeg;
+    buf[12] = (float)lay.isViewerCylinder;
+    buf[13] = (float)lay.clampMask;
+    buf[14] = lay.picOverlapTopFrac;
+    buf[15] = lay.picOverlapBotFrac;
+    buf[16] = (float)lay.texW;
+    buf[17] = (float)lay.texH;
+    buf[18] = lay.texMarginV;
+    buf[19] = (float)lay.surroundManual;
+    buf[20] = lay.surroundAzOffsetDeg;
+    buf[21] = lay.surroundRadiusM;
+    buf[22] = (float)dm->publishedLayoutLiveDrag;
+    buf[23] = (float)dm->publishedLayoutReqPos;
+    buf[24] = (float)dm->publishedLayoutReqArea;
+    buf[25] = (float)dm->publishedLayoutReqRows;
+    buf[26] = dm->publishedLayoutReqFontDeg;
+    buf[27] = dm->publishedLayoutReqOverhangDeg;
+    buf[28] = dm->publishedLayoutReqGapDeg;
+    buf[29] = (float)dm->publishedLayoutReqSurroundManual;
+    pthread_mutex_unlock(&dm->lock);
+    (*env)->SetFloatArrayRegion(env, outArr, 0, 30, buf);
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
@@ -1952,6 +2065,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         jboolean animateDepth,
         jboolean surroundManual, jfloat surroundAzOffsetDeg,
         jfloat surroundElevDeg, jfloat surroundRadiusM,
+        jint snapEffectivePos,
+        jfloat snapZoneWidthDeg, jfloat snapZoneHeightDeg, jfloat snapTexMarginDeg,
         jfloatArray instancesArr, jint count) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || !ctx->localMedia || !ctx->danmaku.lockReady) {
@@ -2006,6 +2121,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
     dm->pendingSurroundAzOffsetDeg = surroundAzOffsetDeg;
     dm->pendingSurroundElevDeg = surroundElevDeg;
     dm->pendingSurroundRadiusM = surroundRadiusM;
+    dm->pendingSnapHasLayoutMeta = (snapZoneWidthDeg > 1.0f && snapZoneHeightDeg > 0.1f) ? 1 : 0;
+    dm->pendingSnapEffectivePos = snapEffectivePos;
+    dm->pendingSnapZoneWidthDeg = snapZoneWidthDeg;
+    dm->pendingSnapZoneHeightDeg = snapZoneHeightDeg;
+    dm->pendingSnapTexMarginDeg = snapTexMarginDeg;
     dm->pendingCount = n;
     for (int i = 0; i < n; i++) {
         const float* f = raw + i * DANMAKU_INSTANCE_FLOATS;
@@ -2029,6 +2149,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetDanmakuSnapshot(
         int packedModeLayer = (int)f[16];
         dst->mode = packedModeLayer & 0xFF;
         dst->layerBand = (packedModeLayer >> 8) & 0xFF;
+        dst->trackIndex = (packedModeLayer >> 16) & 0xFF;
         dst->fixedPhiDeg = f[17];
         dst->animFromPhi = dst->fixedPhiDeg;
         dst->animToPhi = dst->fixedPhiDeg;

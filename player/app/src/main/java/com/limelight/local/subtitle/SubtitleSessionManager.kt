@@ -133,10 +133,16 @@ class SubtitleSessionManager @JvmOverloads constructor(
         }
     }
 
+    internal fun currentRendererForTest(): XrRenderer? = rendererRef
+
     fun attachRenderer(renderer: XrRenderer?) {
+        if (closed.get()) {
+            rendererRef = null
+            return
+        }
         rendererRef = renderer
         post {
-            if (renderer != null && !glUnavailable.get()) {
+            if (renderer != null && !closed.get() && !glUnavailable.get()) {
                 evaluateAndPushOnWorker(forceUpload = true)
                 scheduleTickIfNeeded()
             }
@@ -852,11 +858,16 @@ class SubtitleSessionManager @JvmOverloads constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        rendererRef = null
         itemGen.incrementAndGet()
         cancelAllIoJobs()
         ioScope.cancel()
         handler.removeCallbacksAndMessages(null)
         handler.post {
+            rendererRef = null
+            controller.selectOff()
+            parsedCache.clear()
+            externalSpecs.clear()
             rasterizer?.release()
             rasterizer = null
         }

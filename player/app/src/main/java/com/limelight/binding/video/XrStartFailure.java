@@ -29,7 +29,7 @@ public final class XrStartFailure {
     // What the instance cannot be made without
     static final String[] REQUIRED = { "XR_KHR_opengl_es_enable", "XR_KHR_android_create_instance" };
 
-    /** Where it stopped: loader, runtime, extensions, instance, system, graphics, egl, session, space, swapchain, gl, timeout or unknown. */
+    /** Where it stopped: loader, runtime, extensions, instance, system, graphics, egl, session, session_busy, space, swapchain, gl, timeout or unknown. */
     public final String step;
     /** The call that failed there, empty where it was no one call. */
     public final String call;
@@ -87,6 +87,19 @@ public final class XrStartFailure {
     static XrStartFailure timedOut(int seconds) {
         return new XrStartFailure("timeout", "", 0, "", "no answer within " + seconds + " s",
                 null, null, null, seconds);
+    }
+
+    /** A start refused because the previous OpenXR session has not finished tearing down. */
+    public static XrStartFailure sessionBusy(long waitedMs, String detail) {
+        int seconds = (int) Math.max(1L, (waitedMs + 999L) / 1000L);
+        return new XrStartFailure("session_busy", "acquireSessionGate", 0, "",
+                detail != null ? detail : ("previous session still tearing down after " + waitedMs + " ms"),
+                null, null, null, seconds);
+    }
+
+    /** Whether this start was refused because the previous OpenXR session is still closing. */
+    public boolean isSessionBusy() {
+        return "session_busy".equals(step);
     }
 
     /** A start that failed without saying where. */
@@ -148,6 +161,8 @@ public final class XrStartFailure {
                 return R.string.vr_fail_egl;
             case "session":
                 return R.string.vr_fail_session;
+            case "session_busy":
+                return R.string.vr_fail_session_busy;
             case "space":
                 return R.string.vr_fail_space;
             case "swapchain":

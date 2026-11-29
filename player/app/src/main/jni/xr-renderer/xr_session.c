@@ -61,6 +61,14 @@ static struct StartReport failedStart;
 static int failedStartSet;
 static pthread_mutex_t failedStartLock = PTHREAD_MUTEX_INITIALIZER;
 
+// Process-wide OpenXR loader initialization. On Android the Khronos loader
+// stores the context passed to xrInitializeLoaderKHR in a process singleton
+// and forwards the call to the runtime; initializing once with a single
+// global ref to the Application context avoids pinning Activity instances.
+static pthread_mutex_t loaderInitLock = PTHREAD_MUTEX_INITIALIZER;
+static int loaderInitialized;
+static jobject loaderAppContext;
+
 // Notes the step a start stopped at, the call there and its answer. The first
 // stop is the one that counts: anything after it is the start unwinding.
 static void startStopped(XrCtx* ctx, const char* step, const char* call, XrResult result) {
@@ -215,19 +223,53 @@ static const char* xrResultMeaning(XrResult res) {
     }
 }
 
-static int initXrInstance(XrCtx* ctx) {
-    forgetLastFailure();
+static XrResult initXrLoaderOnce(JNIEnv* env, JavaVM* vm, jobject appContext,
+                                 int* outHasInitLoader) {
+    pthread_mutex_lock(&loaderInitLock);
+    if (loaderInitialized) {
+        if (outHasInitLoader != NULL) {
+            *outHasInitLoader = 1;
+        }
+        pthread_mutex_unlock(&loaderInitLock);
+        return XR_SUCCESS;
+    }
+
     PFN_xrInitializeLoaderKHR initLoader = NULL;
     xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
                           (PFN_xrVoidFunction*)&initLoader);
-    XrResult loaderResult = XR_SUCCESS;
-    if (initLoader != NULL) {
-        XrLoaderInitInfoAndroidKHR loaderInfo = { XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR };
-        loaderInfo.applicationVM = ctx->vm;
-        loaderInfo.applicationContext = ctx->activity;
-        loaderResult = initLoader((XrLoaderInitInfoBaseHeaderKHR*)&loaderInfo);
-        checkXr(loaderResult, "xrInitializeLoaderKHR");
+    if (outHasInitLoader != NULL) {
+        *outHasInitLoader = initLoader != NULL;
     }
+    if (initLoader == NULL) {
+        pthread_mutex_unlock(&loaderInitLock);
+        return XR_SUCCESS;
+    }
+
+    if (loaderAppContext == NULL && appContext != NULL) {
+        loaderAppContext = (*env)->NewGlobalRef(env, appContext);
+    }
+    if (loaderAppContext == NULL) {
+        LOGE("xrInitializeLoaderKHR: missing Application context");
+        pthread_mutex_unlock(&loaderInitLock);
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    XrLoaderInitInfoAndroidKHR loaderInfo = { XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR };
+    loaderInfo.applicationVM = vm;
+    loaderInfo.applicationContext = loaderAppContext;
+    XrResult loaderResult = initLoader((XrLoaderInitInfoBaseHeaderKHR*)&loaderInfo);
+    if (checkXr(loaderResult, "xrInitializeLoaderKHR")) {
+        loaderInitialized = 1;
+        LOGEV("OpenXR loader initialized once with Application context");
+    }
+    pthread_mutex_unlock(&loaderInitLock);
+    return loaderResult;
+}
+
+static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
+    forgetLastFailure();
+    int hasInitLoader = 0;
+    XrResult loaderResult = initXrLoaderOnce(env, ctx->vm, appContext, &hasInitLoader);
 
     // The failure a user is most likely to meet is here: on Android the loader
     // finds the runtime through the OS's OpenXR runtime broker, and a headset
@@ -239,7 +281,7 @@ static int initXrInstance(XrCtx* ctx) {
         LOGE("xrEnumerateInstanceExtensionProperties failed: %d %s, %s", listed,
              xrResultName(listed), xrResultMeaning(listed));
         // A loader that could not start itself is the more likely cause
-        if (initLoader == NULL) {
+        if (!hasInitLoader) {
             startStopped(ctx, "loader", "xrInitializeLoaderKHR", XR_SUCCESS);
             startDetail(ctx, "the loader has no xrInitializeLoaderKHR");
         }
@@ -772,23 +814,35 @@ static void pollEvents(XrCtx* ctx) {
     }
 }
 
-static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
+static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     destroyXrInput(ctx);
 
-    // The depth threads have been joined by now, but a slot published after
-    // the frame loop last sampled it still carries a fence nothing waited on,
-    // and so does a capture the stage thread never got to
-    for (int i = 0; i < DEPTH_TEX_COUNT; i++) {
-        if (ctx->depthFences[i] != NULL) {
-            glDeleteSync(ctx->depthFences[i]);
-        }
+    if (!depthStillRunning) {
+        // The depth threads have been joined by now, but a slot published after
+        // the frame loop last sampled it still carries a fence nothing waited on,
+        // and so does a capture the stage thread never got to. A worker still
+        // running keeps these, and the last one out deletes them.
+        depthDeleteSharedGl(ctx);
     }
-    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
-        if (ctx->alignDepthFences[i] != NULL) {
-            glDeleteSync(ctx->alignDepthFences[i]);
-        }
+    // The bar detector is the frame loop's alone, so it goes either way
+    if (ctx->depthBarFence != NULL) {
+        glDeleteSync(ctx->depthBarFence);
+        ctx->depthBarFence = NULL;
     }
-    // Clean up any fully or partially staged aligned-ring GL resources
+    if (ctx->depthBarFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->depthBarFbo);
+        ctx->depthBarFbo = 0;
+    }
+    if (ctx->depthBarTexture != 0) {
+        glDeleteTextures(1, &ctx->depthBarTexture);
+        ctx->depthBarTexture = 0;
+    }
+    if (ctx->depthBarPbo != 0) {
+        glDeleteBuffers(1, &ctx->depthBarPbo);
+        ctx->depthBarPbo = 0;
+    }
+
+    // Clean up render-thread-owned aligned-ring GL resources
     for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
         if (ctx->alignCopyFbo[i] != 0) glDeleteFramebuffers(1, &ctx->alignCopyFbo[i]);
         if (ctx->alignColorTex[i] != 0) glDeleteTextures(1, &ctx->alignColorTex[i]);
@@ -800,44 +854,11 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     if (ctx->program2d != 0) glDeleteProgram(ctx->program2d);
     if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
     if (ctx->ambiProgram2d != 0) glDeleteProgram(ctx->ambiProgram2d);
-    if (ctx->alignDepthTex[0] != 0 && ctx->alignRingSlots > 0) {
-        glDeleteTextures(ctx->alignRingSlots, ctx->alignDepthTex);
-    }
-    if (ctx->depthBarFence != NULL) {
-        glDeleteSync(ctx->depthBarFence);
-    }
-    if (ctx->depthBarFbo != 0) {
-        glDeleteFramebuffers(1, &ctx->depthBarFbo);
-    }
-    if (ctx->depthBarTexture != 0) {
-        glDeleteTextures(1, &ctx->depthBarTexture);
-    }
-    if (ctx->depthBarPbo != 0) {
-        glDeleteBuffers(1, &ctx->depthBarPbo);
-    }
-    for (int i = 0; i < DEPTH_PAIRS; i++) {
-        if (ctx->captureFences[i] != NULL) {
-            glDeleteSync(ctx->captureFences[i]);
-        }
-    }
-    glDeleteBuffers(DEPTH_PAIRS, ctx->depthPbos);
     glDeleteBuffers(1, &ctx->ambiDetectPbo);
-    for (int i = 0; i < DEPTH_PAIRS; i++) {
-        free(ctx->modelInput[i]);
-        free(ctx->modelOutput[i]);
-        free(ctx->pairLuma[i]);
+
+    if (!depthStillRunning) {
+        depthFreeHeap(ctx);
     }
-    depthLogoFree(&ctx->depthLogo);
-    free(ctx->depthUploadBuf);
-    free(ctx->depthNorm);
-    free(ctx->depthTau);
-    free(ctx->depthLow);
-    free(ctx->depthScratch);
-    free(ctx->depthLogoFlat);
-    free(ctx->depthColSums);
-    free(ctx->depthSubRaw);
-    free(ctx->depthSubTau);
-    free(ctx->depthSubNorm);
 
     // Destroying the context below would take these anyway. Said explicitly so
     // the glow's resources go together with the swapchain it draws into.
@@ -865,6 +886,8 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     glDeleteBuffers(1, &ctx->roomVertexBuffer);
     glDeleteBuffers(1, &ctx->roomIndexBuffer);
     glDeleteTextures(ROOM_MESH_ATLASES_MAX, ctx->roomTextures);
+    // And any atlas still on its way up when the session ended
+    glDeleteTextures(ROOM_MESH_ATLASES_MAX, ctx->roomPendingTextures);
     glDeleteTextures(1, &ctx->roomWhiteTexture);
     if (ctx->roomProgram != 0) {
         glDeleteProgram(ctx->roomProgram);
@@ -939,13 +962,27 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
 
     if (ctx->eglDisplay != EGL_NO_DISPLAY) {
         eglMakeCurrent(ctx->eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        // The stage thread destroys its own context as it ends, so these are
-        // only left when the model never loaded and it never started
-        if (ctx->depthStagePbuffer != EGL_NO_SURFACE) {
-            eglDestroySurface(ctx->eglDisplay, ctx->depthStagePbuffer);
-        }
-        if (ctx->depthStageContext != EGL_NO_CONTEXT) {
-            eglDestroyContext(ctx->eglDisplay, ctx->depthStageContext);
+        // Each depth worker destroys its own context as it ends, so these are
+        // only left for a worker that never started: local media pre-warms
+        // both at startup and a session watched in 2D never starts either.
+        // Left alone, either would keep the whole share group alive.
+        if (!depthStillRunning) {
+            if (ctx->depthStagePbuffer != EGL_NO_SURFACE) {
+                eglDestroySurface(ctx->eglDisplay, ctx->depthStagePbuffer);
+                ctx->depthStagePbuffer = EGL_NO_SURFACE;
+            }
+            if (ctx->depthStageContext != EGL_NO_CONTEXT) {
+                eglDestroyContext(ctx->eglDisplay, ctx->depthStageContext);
+                ctx->depthStageContext = EGL_NO_CONTEXT;
+            }
+            if (ctx->depthPbuffer != EGL_NO_SURFACE) {
+                eglDestroySurface(ctx->eglDisplay, ctx->depthPbuffer);
+                ctx->depthPbuffer = EGL_NO_SURFACE;
+            }
+            if (ctx->depthContext != EGL_NO_CONTEXT) {
+                eglDestroyContext(ctx->eglDisplay, ctx->depthContext);
+                ctx->depthContext = EGL_NO_CONTEXT;
+            }
         }
         if (ctx->eglPbuffer != EGL_NO_SURFACE) {
             eglDestroySurface(ctx->eglDisplay, ctx->eglPbuffer);
@@ -958,13 +995,29 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
 
     if (ctx->activity != NULL) {
         (*env)->DeleteGlobalRef(env, ctx->activity);
+        ctx->activity = NULL;
     }
+    free(ctx->start);
+    ctx->start = NULL;
+
+    if (depthStillRunning) {
+        LOGW("OpenXR session/instance destroyed; XrCtx and the depth staging are handed to the depth worker still running, which frees them as it ends");
+        return;
+    }
+
+    xrCtxFree(ctx);
+}
+
+void xrCtxFree(XrCtx* ctx) {
     if (ctx->localCmdLockReady) {
         pthread_mutex_destroy(&ctx->localCmdLock);
         ctx->localCmdLockReady = 0;
     }
-    free(ctx->start);
     free(ctx);
+}
+
+static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
+    destroyCtxInternal(env, ctx, 0);
 }
 
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
@@ -1005,7 +1058,8 @@ int ensureVideoSwapchainStereo(XrCtx* ctx) {
 
 JNIEXPORT jlong JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz,
-                                                       jobject activity, jint width, jint height,
+                                                       jobject activity, jobject appContext,
+                                                       jint width, jint height,
                                                        jint fps, jint stereoMode, jint depthWidth,
                                                        jint depthHeight, jboolean depthDebug,
                                                        jint convergence, jint depthScale,
@@ -1317,7 +1371,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     pthread_mutex_unlock(&failedStartLock);
     ctx->start = calloc(1, sizeof(struct StartReport));
 
-    int started = initXrInstance(ctx) && initEgl(ctx) && initXrSession(ctx) &&
+    int started = initXrInstance(env, ctx, appContext) && initEgl(ctx) && initXrSession(ctx) &&
                   initSwapchain(ctx);
     if (started && !initGl(ctx)) {
         startStopped(ctx, "gl", "initGl", XR_SUCCESS);
@@ -1673,11 +1727,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetCylinderSupported(JNIEnv* e
 }
 
 JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeDestroy(JNIEnv* env, jobject thiz, jlong handle) {
+Java_com_limelight_binding_video_XrRenderer_nativeDestroy(JNIEnv* env, jobject thiz, jlong handle,
+                                                          jboolean depthStillRunning) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL) {
         return;
     }
-    destroyCtx(env, ctx);
+    destroyCtxInternal(env, ctx, depthStillRunning ? 1 : 0);
     LOGI("OpenXR renderer destroyed");
 }

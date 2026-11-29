@@ -28,6 +28,7 @@ public final class TransportBufferQueue {
     private int stagingTag;
     private int uploadTag;
     private boolean dirty;
+    private boolean released;
 
     public TransportBufferQueue(int byteCapacity) {
         if (byteCapacity <= 0) {
@@ -63,6 +64,9 @@ public final class TransportBufferQueue {
         ByteBuffer slice = pixels.duplicate();
         slice.limit(slice.position() + byteCapacity);
         synchronized (lock) {
+            if (released || staging == null) {
+                return false;
+            }
             staging.clear();
             staging.put(slice);
             staging.flip();
@@ -86,7 +90,7 @@ public final class TransportBufferQueue {
      */
     public ByteBuffer pollForUpload(int[] outTag) {
         synchronized (lock) {
-            if (!dirty) {
+            if (released || !dirty || staging == null || upload == null) {
                 return null;
             }
             ByteBuffer swapped = staging;
@@ -107,6 +111,27 @@ public final class TransportBufferQueue {
             dirty = false;
             stagingTag = 0;
             uploadTag = 0;
+        }
+    }
+
+    /**
+     * Releases both direct buffers once the render thread has stopped reading from this queue.
+     * Subsequent {@link #post} and {@link #pollForUpload} calls safely no-op.
+     */
+    public void release() {
+        synchronized (lock) {
+            released = true;
+            dirty = false;
+            stagingTag = 0;
+            uploadTag = 0;
+            staging = null;
+            upload = null;
+        }
+    }
+
+    public boolean isReleased() {
+        synchronized (lock) {
+            return released;
         }
     }
 }

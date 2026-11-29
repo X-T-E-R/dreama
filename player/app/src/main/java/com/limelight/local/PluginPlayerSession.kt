@@ -11,6 +11,7 @@ import com.limelight.LimeLog
 import com.limelight.R
 import com.limelight.local.media.ItemNotFoundException
 import com.limelight.local.media.PluginInternalException
+import com.limelight.local.media.QualityOption
 import com.limelight.local.media.SourceAuthFailedException
 import com.limelight.local.media.SourceForbiddenException
 import com.limelight.local.media.SourceKind
@@ -22,6 +23,7 @@ import com.limelight.local.media.SourceUnsupportedException
 import com.limelight.local.media.StereoHint
 import com.limelight.local.plugin.DanmakuItem
 import com.limelight.local.plugin.PlaybackSessionController
+import com.limelight.local.plugin.ResolvedPlaybackSession
 import com.limelight.local.plugin.PluginCapability
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
@@ -36,8 +38,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,6 +50,7 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Parameters passed from the wall to [LocalPlayerXR] for a plugin item.
@@ -154,13 +159,44 @@ data class LoadedPluginMedia(
     val sessionId: String?,
     val sourceName: String,
     val externalSubtitles: List<ExternalSubtitleSpec> = emptyList(),
+    /** The plugin's `qualities` for this stream, in the plugin's order (may be empty). */
+    val qualities: List<QualityOption> = emptyList(),
 )
+
+/**
+ * A quality the plugin has resolved and the host has planned, but that is not
+ * playing yet. Hand it back to [PluginPlayerSession.commitQualitySwitch] once
+ * the player reports READY on [media]; drop it to keep the previous quality.
+ */
+@OptIn(UnstableApi::class)
+class PreparedQualitySwitch internal constructor(
+    internal val controller: PlaybackSessionController,
+    internal val session: ResolvedPlaybackSession,
+    val media: LoadedPluginMedia,
+    /** [PluginPlayerSession] load this was prepared under; a newer load makes it stale. */
+    internal val loadGeneration: Int = 0,
+    internal val source: PluginMediaSource? = null,
+) {
+    /** The quality the plugin says this stream is (may differ from the one asked for). */
+    val qualityId: String? get() = session.selectedQualityId
+}
 
 /** Localized Chinese error text shown inside [LocalPlayerXR] / [TransportBar]. */
 data class PlayerErrorUi(
     val reason: String,
     val canRetry: Boolean,
+    /**
+     * The plugin refused this stream (Forbidden), so another quality may still play:
+     * the player offers 「切换其他清晰度」 when it knows one.
+     */
+    val switchQuality: Boolean = false,
 )
+
+/**
+ * A plugin result that belongs to a load which a newer load has replaced. It is a
+ * [CancellationException] so the session's own coroutines drop it without a callback.
+ */
+internal class StalePlaybackResultException : CancellationException("superseded by a newer load")
 
 /**
  * Manages one plugin playback lifecycle inside [LocalPlayerXR]:
@@ -182,15 +218,24 @@ class PluginPlayerSession(
     private val checkNeedsPermissionReconfirm: suspend (instanceId: String) -> Boolean = { false },
 ) : Closeable {
 
+    /**
+     * Every async call ends with exactly one of these methods on the callback dispatcher,
+     * also when a newer load replaced it or the session closed ([onDiscarded]).
+     */
     interface LoadCallback {
         fun onLoaded(media: LoadedPluginMedia)
         fun onFailed(error: Throwable)
+        /** A newer load replaced this one, or the session closed: nothing of it is to be used. */
+        fun onDiscarded()
     }
 
+    /** Ends with exactly one call, as [LoadCallback]. */
     interface RefreshCallback {
         fun onRefreshed(media: LoadedPluginMedia)
         fun onNoRefreshNeeded()
         fun onFailed(error: Throwable)
+        /** A newer load replaced the stream this refresh was for, or the session closed. */
+        fun onDiscarded()
     }
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -203,6 +248,18 @@ class PluginPlayerSession(
     private val stopReported = AtomicBoolean(false)
     private val lastPeriodicReportMs = AtomicLong(0L)
 
+    /**
+     * Bumped by every [load]. Async results (load, URL refresh, rollback rebuild, quality
+     * prepare) capture it and change no session state unless it still matches, so a
+     * result for the previous item can never overwrite the next item's session.
+     */
+    private val loadGeneration = AtomicInteger(0)
+    private val stateLock = Any()
+
+    /** Generation of the load whose controller is installed; behind [loadGeneration] while a newer load runs. */
+    @Volatile
+    private var installedGeneration = 0
+
     @Volatile
     private var activeSource: PluginMediaSource? = null
 
@@ -214,6 +271,18 @@ class PluginPlayerSession(
 
     @Volatile
     private var activeSessionId: String? = null
+
+    /** Where [activeSessionId] was set up to play from; released at this position if it never starts. */
+    @Volatile
+    private var activeSessionSetupMs: Long = 0L
+
+    /**
+     * The last session handover's `stop`/`start` reports. Every later report of this
+     * session waits for it, so the new session's `pause` or `stop` never reaches the
+     * plugin before its `start`.
+     */
+    @Volatile
+    private var handoverReports: Job? = null
 
     @Volatile
     private var fallbackDurationMs: Long? = null
@@ -258,41 +327,94 @@ class PluginPlayerSession(
         return src.danmakuIfIdle(itemId = id, fromMs = fromMs, toMs = toMs)
     }
 
+    /**
+     * Opens [itemId] on a fresh session controller. [quality] is null for a new item
+     * (the plugin picks, usually from its own "default quality" setting). Retry and
+     * auto-recovery of the same item pass the quality the viewer chose in the palette;
+     * if the plugin now refuses that quality (locked, forbidden, unsupported) the load
+     * falls back to the plugin's own choice instead of failing the whole retry.
+     *
+     * The reported session it replaces ends here: one that never started is released;
+     * a started one of the same item (a retry) gets `stop` at [resumePositionMs]. Leaving
+     * a started item for another one, report `stop` at the real position first.
+     */
     suspend fun load(
         instanceId: String,
         itemId: String,
         resumePositionMs: Long,
         fallbackDurationMs: Long?,
+        quality: String? = null,
+    ): LoadedPluginMedia = loadFor(
+        beginLoad(itemId, resumePositionMs), instanceId, itemId, resumePositionMs, fallbackDurationMs, quality,
+    )
+
+    /** Starts a load: retires the reported session and takes the generation that makes every older result stale. */
+    private fun beginLoad(itemId: String, resumePositionMs: Long): Int = synchronized(stateLock) {
+        retireReportedSession(itemId, resumePositionMs)
+        loadGeneration.incrementAndGet()
+    }
+
+    /** [load] under generation [gen]; throws [StalePlaybackResultException] once a newer load started. */
+    private suspend fun loadFor(
+        gen: Int,
+        instanceId: String,
+        itemId: String,
+        resumePositionMs: Long,
+        fallbackDurationMs: Long?,
+        quality: String?,
     ): LoadedPluginMedia {
-        this.permissionReconfirmNeeded = runCatching { checkNeedsPermissionReconfirm(instanceId) }.getOrDefault(false)
+        val reconfirm = runCatching { checkNeedsPermissionReconfirm(instanceId) }.getOrDefault(false)
+        if (gen == loadGeneration.get()) this.permissionReconfirmNeeded = reconfirm
         val pluginSource = openPluginSource(instanceId)
         val ctrl = PluginPlayback.createSessionController(pluginSource, clockMs = clockMs)
-        val session = ctrl.load(
-            itemId = itemId,
-            resumePositionMs = resumePositionMs,
-            fallbackDurationMs = fallbackDurationMs,
-        )
+        val session = try {
+            ctrl.load(
+                itemId = itemId,
+                quality = quality,
+                resumePositionMs = resumePositionMs,
+                fallbackDurationMs = fallbackDurationMs,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (quality == null || !isQualityRefusal(e)) throw e
+            LimeLog.warning("depth3d: plugin refused the kept quality on reload (${e.javaClass.simpleName}); using the plugin default")
+            ctrl.load(
+                itemId = itemId,
+                resumePositionMs = resumePositionMs,
+                fallbackDurationMs = fallbackDurationMs,
+            )
+        }
         val exoMediaSource = ctrl.createMediaSource(session, includeSidecarSubtitles = false)
         val externalSubs = ctrl.buildExternalSubtitleSpecs(session)
 
-        this.activeSource = pluginSource
-        this.controller = ctrl
-        this.activeItemId = itemId
-        this.activeSessionId = session.info.sessionId
-        this.fallbackDurationMs = session.info.durationMs ?: fallbackDurationMs
-        this.currentExpiresAtMs = session.info.expiresAtMs
-        this.consecutiveProactiveRefreshes.set(0)
-        this.consecutiveReactiveRefreshes.set(0)
-        // If initial URL is valid right now but has <=60s TTL, avoid proactive refresh thrashing;
-        // real HTTP 401/403/410 playback errors will still trigger error-based refresh (#6).
-        val initExp = session.info.expiresAtMs
-        val now = clockMs()
-        val isShortTtlValidNow = initExp != null && initExp > now && (initExp - now) <= PROACTIVE_REFRESH_LEAD_MS
-        this.proactiveRefreshExhausted.set(isShortTtlValidNow)
-        this.startReported.set(false)
-        this.finishReported.set(false)
-        this.stopReported.set(false)
-        this.lastPeriodicReportMs.set(0L)
+        synchronized(stateLock) {
+            if (gen != loadGeneration.get() || closed.get()) {
+                LimeLog.info("depth3d: dropped a plugin load that a newer load replaced")
+                releaseUnplayed(pluginSource, itemId, session.info.sessionId, session.resumePositionMs, session.info.durationMs ?: 0L)
+                throw StalePlaybackResultException()
+            }
+            this.installedGeneration = gen
+            this.activeSource = pluginSource
+            this.controller = ctrl
+            this.activeItemId = itemId
+            this.activeSessionId = session.info.sessionId
+            this.activeSessionSetupMs = session.resumePositionMs
+            this.fallbackDurationMs = session.info.durationMs ?: fallbackDurationMs
+            this.currentExpiresAtMs = session.info.expiresAtMs
+            this.consecutiveProactiveRefreshes.set(0)
+            this.consecutiveReactiveRefreshes.set(0)
+            // If initial URL is valid right now but has <=60s TTL, avoid proactive refresh thrashing;
+            // real HTTP 401/403/410 playback errors will still trigger error-based refresh (#6).
+            val initExp = session.info.expiresAtMs
+            val now = clockMs()
+            val isShortTtlValidNow = initExp != null && initExp > now && (initExp - now) <= PROACTIVE_REFRESH_LEAD_MS
+            this.proactiveRefreshExhausted.set(isShortTtlValidNow)
+            this.startReported.set(false)
+            this.finishReported.set(false)
+            this.stopReported.set(false)
+            this.lastPeriodicReportMs.set(0L)
+        }
 
         return LoadedPluginMedia(
             mediaSource = exoMediaSource,
@@ -305,6 +427,7 @@ class PluginPlayerSession(
             sessionId = session.info.sessionId,
             sourceName = pluginSource.source.name,
             externalSubtitles = externalSubs,
+            qualities = session.info.qualities,
         )
     }
 
@@ -314,22 +437,77 @@ class PluginPlayerSession(
         resumePositionMs: Long,
         fallbackDurationMs: Long?,
         callback: LoadCallback,
+    ) = loadAsync(instanceId, itemId, resumePositionMs, fallbackDurationMs, null, callback)
+
+    fun loadAsync(
+        instanceId: String,
+        itemId: String,
+        resumePositionMs: Long,
+        fallbackDurationMs: Long?,
+        quality: String?,
+        callback: LoadCallback,
     ) {
-        scope.launch {
-            try {
-                val loaded = load(instanceId, itemId, resumePositionMs, fallbackDurationMs)
-                if (!closed.get()) {
-                    withContext(callbackDispatcher) { callback.onLoaded(loaded) }
-                }
+        // Taken now, on the caller's thread, so a load started later always wins.
+        val gen = beginLoad(itemId, resumePositionMs)
+        // A load (or its failure) that was replaced must not touch the new item. What it
+        // installed before being replaced is retired by the newer load or by close().
+        launchForCallback(
+            stillCurrent = { gen == loadGeneration.get() },
+            work = { loadFor(gen, instanceId, itemId, resumePositionMs, fallbackDurationMs, quality) },
+            onResult = callback::onLoaded,
+            onError = callback::onFailed,
+            onDiscarded = callback::onDiscarded,
+        )
+    }
+
+    /**
+     * Runs [work] on the session scope and ends with exactly one of [onResult], [onError]
+     * and [onDiscarded] on [callbackDispatcher]. It is [onDiscarded] when [work] found its
+     * result stale, when [stillCurrent] is false at delivery (a newer load started), or
+     * when the session closed first; a result that was produced but not delivered goes to
+     * [release].
+     */
+    private fun <T> launchForCallback(
+        stillCurrent: () -> Boolean,
+        work: suspend () -> T,
+        onResult: (T) -> Unit,
+        onError: (Throwable) -> Unit,
+        onDiscarded: () -> Unit,
+        release: (T) -> Unit = {},
+    ) {
+        val ended = AtomicBoolean(false)
+        val produced = AtomicReference<Produced<T>?>(null)
+        fun discard() {
+            if (!ended.compareAndSet(false, true)) return
+            produced.getAndSet(null)?.let { release(it.value) }
+            onDiscarded()
+        }
+        val job = scope.launch {
+            val outcome: Result<T> = try {
+                Result.success(work()).also { r -> produced.set(Produced(r.getOrThrow())) }
+            } catch (e: StalePlaybackResultException) {
+                Result.failure(e)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                if (!closed.get()) {
-                    withContext(callbackDispatcher) { callback.onFailed(e) }
+                Result.failure(e)
+            }
+            withContext(callbackDispatcher) {
+                if (outcome.exceptionOrNull() is StalePlaybackResultException || closed.get() || !stillCurrent()) {
+                    discard()
+                } else if (ended.compareAndSet(false, true)) {
+                    produced.set(null)
+                    outcome.fold(onResult, onError)
                 }
             }
         }
+        // Cancelled by close() before it could answer: still one terminal call.
+        job.invokeOnCompletion {
+            if (!ended.get()) callbackRescueScope.launch(callbackDispatcher) { discard() }
+        }
     }
+
+    private class Produced<T>(val value: T)
 
     private fun isLiterallyExpired(nowMs: Long = clockMs()): Boolean {
         val exp = currentExpiresAtMs ?: return false
@@ -363,12 +541,31 @@ class PluginPlayerSession(
         return consecutiveReactiveRefreshes.get() < MAX_CONSECUTIVE_ERROR_REFRESHES
     }
 
+    /**
+     * Fetches a new URL for the playing item when it expired or the player got HTTP
+     * 401/403/410. A new `session` from the plugin takes over the reporting as for a
+     * quality switch (protocol §11.5): `stop` for the old one and `start` for the new one
+     * at [currentPositionMs], then `pause` when not [playing].
+     */
+    @JvmOverloads
     suspend fun refreshIfExpiredOrFailed(
         currentPositionMs: Long,
         httpStatusCode: Int? = null,
+        playing: Boolean = true,
+    ): LoadedPluginMedia? = refreshFor(loadGeneration.get(), currentPositionMs, httpStatusCode, playing)
+
+    private suspend fun refreshFor(
+        gen: Int,
+        currentPositionMs: Long,
+        httpStatusCode: Int?,
+        playing: Boolean,
     ): LoadedPluginMedia? {
         val ctrl = controller ?: return null
         val src = activeSource ?: return null
+        val itemId = activeItemId
+        val startSession = activeSessionId
+        // A newer load started (or is running): the stream this was for is going away.
+        requireCurrent(gen, ctrl, itemId)
         val isHttpTriggered = httpStatusCode == 401 || httpStatusCode == 403 || httpStatusCode == 410
         if (!isHttpTriggered && !ctrl.isExpired(clockMs())) {
             return null
@@ -391,24 +588,35 @@ class PluginPlayerSession(
             fallbackDurationMs = fallbackDurationMs,
         ) ?: return null
 
-        val now = clockMs()
-        val exp = refreshed.info.expiresAtMs
-        currentExpiresAtMs = exp
-        // Only abort if the refreshed URL is LITERALLY already expired (expiresAt <= now).
-        // If it is valid right now but within the <=60s proactive lead window, stop proactive
-        // polling and continue playing normally; real HTTP errors still trigger error refresh (#6).
-        if (exp != null && exp <= now) {
-            proactiveRefreshExhausted.set(true)
-            throw SourceUnavailableException("播放地址刷新后仍已过期，请稍后重试。")
-        }
-        if (exp != null && (exp - now) <= PROACTIVE_REFRESH_LEAD_MS) {
-            proactiveRefreshExhausted.set(true)
-        }
-
         val exoMediaSource = ctrl.createMediaSource(refreshed, includeSidecarSubtitles = false)
         val externalSubs = ctrl.buildExternalSubtitleSpecs(refreshed)
-        activeSessionId = refreshed.info.sessionId
-        fallbackDurationMs = refreshed.info.durationMs ?: fallbackDurationMs
+        val newSession = refreshed.info.sessionId
+        val durationMs = refreshed.info.durationMs ?: fallbackDurationMs ?: 0L
+        synchronized(stateLock) {
+            if (!isCurrent(gen, ctrl, itemId)) {
+                LimeLog.info("depth3d: dropped a plugin result for a session that was replaced")
+                if (itemId != null && newSession != startSession) {
+                    releaseUnplayed(src, itemId, newSession, currentPositionMs, durationMs)
+                }
+                throw StalePlaybackResultException()
+            }
+            val now = clockMs()
+            val exp = refreshed.info.expiresAtMs
+            currentExpiresAtMs = exp
+            // Only abort if the refreshed URL is LITERALLY already expired (expiresAt <= now).
+            // If it is valid right now but within the <=60s proactive lead window, stop proactive
+            // polling and continue playing normally; real HTTP errors still trigger error refresh (#6).
+            if (exp != null && exp <= now) {
+                proactiveRefreshExhausted.set(true)
+                if (itemId != null) releaseUnplayed(src, itemId, newSession, currentPositionMs, durationMs)
+                throw SourceUnavailableException("播放地址刷新后仍已过期，请稍后重试。")
+            }
+            if (exp != null && (exp - now) <= PROACTIVE_REFRESH_LEAD_MS) {
+                proactiveRefreshExhausted.set(true)
+            }
+            fallbackDurationMs = refreshed.info.durationMs ?: fallbackDurationMs
+            replaceReportedSession(newSession, currentPositionMs, durationMs, playing)
+        }
         return LoadedPluginMedia(
             mediaSource = exoMediaSource,
             resumePositionMs = refreshed.resumePositionMs,
@@ -420,6 +628,7 @@ class PluginPlayerSession(
             sessionId = refreshed.info.sessionId,
             sourceName = src.source.name,
             externalSubtitles = externalSubs,
+            qualities = refreshed.info.qualities,
         )
     }
 
@@ -427,27 +636,330 @@ class PluginPlayerSession(
         currentPositionMs: Long,
         httpStatusCode: Int?,
         callback: RefreshCallback,
+    ) = refreshAsync(currentPositionMs, httpStatusCode, true, callback)
+
+    /** [refreshIfExpiredOrFailed] in the background; [playing] is whether the viewer has the player playing. */
+    fun refreshAsync(
+        currentPositionMs: Long,
+        httpStatusCode: Int?,
+        playing: Boolean,
+        callback: RefreshCallback,
     ) {
-        scope.launch {
-            try {
-                val refreshed = refreshIfExpiredOrFailed(currentPositionMs, httpStatusCode)
-                if (closed.get()) return@launch
-                withContext(callbackDispatcher) {
-                    if (refreshed != null) callback.onRefreshed(refreshed)
-                    else callback.onNoRefreshNeeded()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                if (!closed.get()) {
-                    withContext(callbackDispatcher) { callback.onFailed(e) }
+        // Taken now, on the caller's thread, so a load started later always wins.
+        val gen = loadGeneration.get()
+        launchForCallback(
+            stillCurrent = { gen == loadGeneration.get() },
+            work = { refreshFor(gen, currentPositionMs, httpStatusCode, playing) },
+            onResult = { refreshed -> if (refreshed != null) callback.onRefreshed(refreshed) else callback.onNoRefreshNeeded() },
+            onError = callback::onFailed,
+            onDiscarded = callback::onDiscarded,
+        )
+    }
+
+    /**
+     * Throws [StalePlaybackResultException] unless [ctrl] / [itemId] under [gen] are still the
+     * live session: not closed, no newer load started, and none is still running (it
+     * replaces them).
+     */
+    private fun requireCurrent(gen: Int, ctrl: PlaybackSessionController, itemId: String?) {
+        if (!isCurrent(gen, ctrl, itemId)) {
+            LimeLog.info("depth3d: dropped a plugin result for a session that was replaced")
+            throw StalePlaybackResultException()
+        }
+    }
+
+    private fun isCurrent(gen: Int, ctrl: PlaybackSessionController, itemId: String?): Boolean =
+        !closed.get() && gen == loadGeneration.get() && gen == installedGeneration && controller === ctrl &&
+            activeItemId == itemId
+
+    // ---- Quality switching (palette 清晰度 row) ----
+
+    /** Ends with exactly one call, as [LoadCallback]. */
+    interface QualitySwitchCallback {
+        fun onPrepared(prepared: PreparedQualitySwitch)
+        fun onFailed(error: Throwable)
+        /** A newer load replaced the item, or the session closed; the prepared stream was released. */
+        fun onDiscarded()
+    }
+
+    /** Quality of the stream that is playing now, as the plugin reported it. */
+    val committedQualityId: String?
+        get() = controller?.committedQualityId
+
+    /**
+     * Resolves [qualityId] for the current item without changing what is playing or
+     * what later refreshes fetch. Locked options throw [SourceForbiddenException]
+     * with the plugin's reason before any plugin call.
+     */
+    suspend fun prepareQualitySwitch(qualityId: String, positionMs: Long): PreparedQualitySwitch =
+        prepareFor(loadGeneration.get(), qualityId, positionMs)
+
+    private suspend fun prepareFor(gen: Int, qualityId: String, positionMs: Long): PreparedQualitySwitch {
+        val ctrl = controller ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val src = activeSource ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val itemId = activeItemId
+        requireCurrent(gen, ctrl, itemId)
+        val session = ctrl.prepareQuality(
+            qualityId = qualityId,
+            currentPositionMs = positionMs.coerceAtLeast(0L),
+            fallbackDurationMs = fallbackDurationMs,
+        )
+        val prepared = PreparedQualitySwitch(ctrl, session, toLoadedMedia(ctrl, session, src), gen, src)
+        val exp = session.info.expiresAtMs
+        if (exp != null && exp <= clockMs()) {
+            abandonQualitySwitch(prepared, positionMs)
+            throw SourceUnavailableException("播放地址刷新后仍已过期，请稍后重试。")
+        }
+        if (!isCurrent(gen, ctrl, itemId)) {
+            // Another item opened, or is opening, while the plugin was answering.
+            abandonQualitySwitch(prepared, positionMs)
+            throw StalePlaybackResultException()
+        }
+        return prepared
+    }
+
+    fun prepareQualitySwitchAsync(qualityId: String, positionMs: Long, callback: QualitySwitchCallback) {
+        val gen = loadGeneration.get()
+        launchForCallback(
+            stillCurrent = { gen == loadGeneration.get() },
+            work = { prepareFor(gen, qualityId, positionMs) },
+            onResult = callback::onPrepared,
+            onError = callback::onFailed,
+            onDiscarded = callback::onDiscarded,
+            release = { prepared -> abandonQualitySwitch(prepared, positionMs) },
+        )
+    }
+
+    /**
+     * Tells the plugin that [prepared] will not be played (superseded, failed before it
+     * played, rolled back, or the player closed) by sending `stop` for its session, so the
+     * plugin can release what it set up for it (a server-side transcode, for example).
+     * Nothing is sent when the plugin answered with the session that is playing, gave no
+     * session, or does not declare `progress`. Runs on the process-wide report scope, so it
+     * still goes out after [close].
+     */
+    fun abandonQualitySwitch(prepared: PreparedQualitySwitch, positionMs: Long) {
+        val src = prepared.source ?: return
+        val itemId = prepared.session.itemId ?: return
+        releaseUnplayed(src, itemId, prepared.session.info.sessionId, positionMs, prepared.session.info.durationMs ?: 0L)
+    }
+
+    /**
+     * One `stop` for [sessionId], a stream the plugin set up that will never play (an unused
+     * quality, a result that a newer load replaced, a stream replaced before it started), so
+     * the plugin can release it (protocol §11.5). Skipped without a session, for the session
+     * that is playing, and for plugins without `progress`. Runs on the process-wide report
+     * scope, so it still goes out after [close].
+     */
+    private fun releaseUnplayed(src: PluginMediaSource, itemId: String, sessionId: String?, positionMs: Long, durationMs: Long) {
+        val sid = sessionId ?: return
+        if (sid == activeSessionId) return
+        sendDetached(src, itemId, positionMs, durationMs, listOf(ProgressEvent.STOP to sid))
+    }
+
+    /**
+     * Sends [events] in order on the process-wide report scope (each with the final-stop
+     * timeout), after [after] has finished, for [src] / [itemId] as they are now: neither
+     * [close] nor a later load changes where they go.
+     */
+    private fun sendDetached(
+        src: PluginMediaSource,
+        itemId: String,
+        positionMs: Long,
+        durationMs: Long,
+        events: List<Pair<ProgressEvent, String?>>,
+        after: Job? = null,
+    ): Job? {
+        if (!src.capabilities.contains(PluginCapability.PROGRESS)) return after
+        val pos = positionMs.coerceAtLeast(0L)
+        val dur = resolveDuration(durationMs)
+        return finalReportScope.launch {
+            after?.join()
+            for ((event, session) in events) {
+                withTimeoutOrNull(FINAL_STOP_TIMEOUT_MS) {
+                    try {
+                        src.reportProgress(itemId = itemId, positionMs = pos, durationMs = dur, event = event, session = session)
+                    } catch (e: Exception) {
+                        // Our own timeout ends this report; anything the plugin threw only skips it.
+                        if (e is CancellationException && !isActive) throw e
+                        LimeLog.warning("depth3d: plugin progress ${event.name.lowercase()} failed: ${e.javaClass.simpleName}")
+                    }
                 }
             }
         }
     }
 
+    /**
+     * Makes [prepared] the playing quality: later URL refreshes and auto-recovery fetch
+     * this quality. Returns false (and changes nothing) when [prepared] belongs to an
+     * item or controller that has since been replaced.
+     *
+     * When the plugin gave the new stream another `session`, the reporting moves to it as
+     * described at [replaceReportedSession] (protocol §11.5).
+     */
+    @JvmOverloads
+    fun commitQualitySwitch(
+        prepared: PreparedQualitySwitch,
+        positionMs: Long = 0L,
+        durationMs: Long = 0L,
+        playing: Boolean = false,
+    ): Boolean {
+        synchronized(stateLock) {
+            val ctrl = controller ?: return false
+            if (closed.get() || prepared.loadGeneration != loadGeneration.get() || prepared.controller !== ctrl ||
+                prepared.session.itemId != activeItemId
+            ) {
+                return false
+            }
+            adoptPrepared(ctrl, prepared, positionMs, durationMs, playing)
+        }
+        return true
+    }
+
+    private fun adoptPrepared(
+        ctrl: PlaybackSessionController,
+        prepared: PreparedQualitySwitch,
+        positionMs: Long,
+        durationMs: Long,
+        playing: Boolean,
+    ) {
+        ctrl.commit(prepared.session)
+        val info = prepared.session.info
+        fallbackDurationMs = info.durationMs ?: fallbackDurationMs
+        currentExpiresAtMs = info.expiresAtMs
+        consecutiveProactiveRefreshes.set(0)
+        consecutiveReactiveRefreshes.set(0)
+        val exp = info.expiresAtMs
+        val now = clockMs()
+        proactiveRefreshExhausted.set(exp != null && (exp - now) <= PROACTIVE_REFRESH_LEAD_MS)
+        replaceReportedSession(info.sessionId, positionMs, durationMs, playing)
+    }
+
+    /**
+     * [newSession] takes over the reporting of the playing item (quality commit, URL
+     * refresh, rollback rebuild). Call under [stateLock].
+     *
+     * If the old session was started and has no `stop`/`finish` yet, the plugin gets `stop`
+     * for it and `start` for the new one at [positionMs], then `pause` when the player is
+     * paused ([playing] false). The new session counts as started either way, so later
+     * pauses, seeks and the final `stop` report the real position under it. An old session
+     * that never started is released instead, and the next play starts the new one. The
+     * reports go out in order on the process-wide report scope, so a close right after
+     * does not drop them.
+     */
+    private fun replaceReportedSession(newSession: String?, positionMs: Long, durationMs: Long, playing: Boolean) {
+        val old = activeSessionId
+        activeSessionId = newSession
+        activeSessionSetupMs = positionMs.coerceAtLeast(0L)
+        if (old == newSession) return
+        val src = activeSource ?: return
+        val itemId = activeItemId ?: return
+        if (finishReported.get() || stopReported.get()) return
+        if (!startReported.get()) {
+            if (old != null) sendDetached(src, itemId, positionMs, durationMs, listOf(ProgressEvent.STOP to old))
+            return
+        }
+        lastPeriodicReportMs.set(clockMs())
+        val events = mutableListOf(ProgressEvent.STOP to old, ProgressEvent.START to newSession)
+        if (!playing) events += ProgressEvent.PAUSE to newSession
+        handoverReports = sendDetached(src, itemId, positionMs, durationMs, events, after = handoverReports)
+    }
+
+    /**
+     * A load starts. Ends the reported session it replaces: one that never started is
+     * released at the position it was set up for; a started one gets `stop` at
+     * [positionMs] when the load is for the same item ([nextItemId], a retry), and is left
+     * to the caller otherwise. Call under [stateLock].
+     */
+    private fun retireReportedSession(nextItemId: String, positionMs: Long) {
+        val src = activeSource ?: return
+        val itemId = activeItemId ?: return
+        if (finishReported.get() || stopReported.get()) return
+        val sid = activeSessionId
+        if (startReported.get()) {
+            if (itemId != nextItemId) return
+            stopReported.set(true)
+            sendDetached(src, itemId, positionMs, 0L, listOf(ProgressEvent.STOP to sid))
+        } else if (sid != null) {
+            stopReported.set(true)
+            sendDetached(src, itemId, activeSessionSetupMs, 0L, listOf(ProgressEvent.STOP to sid))
+        }
+    }
+
+    /**
+     * Rebuilds the committed (previous) quality at [positionMs] after a switch failed
+     * mid-swap. Reuses the committed URLs while they are valid and re-fetches the same
+     * quality once they have expired.
+     */
+    @JvmOverloads
+    suspend fun rebuildCommitted(positionMs: Long, playing: Boolean = true): LoadedPluginMedia =
+        rebuildFor(loadGeneration.get(), positionMs, playing)
+
+    private suspend fun rebuildFor(gen: Int, positionMs: Long, playing: Boolean): LoadedPluginMedia {
+        val ctrl = controller ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val src = activeSource ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val itemId = activeItemId ?: throw SourceUnsupportedException("当前没有正在播放的内容。")
+        val startSession = activeSessionId
+        requireCurrent(gen, ctrl, itemId)
+        val session = ctrl.load(
+            itemId = itemId,
+            quality = ctrl.committedQualityId,
+            audio = ctrl.committedAudioId,
+            resumePositionMs = positionMs.coerceAtLeast(0L),
+            fallbackDurationMs = fallbackDurationMs,
+        )
+        val media = toLoadedMedia(ctrl, session, src)
+        val newSession = session.info.sessionId
+        synchronized(stateLock) {
+            if (!isCurrent(gen, ctrl, itemId)) {
+                LimeLog.info("depth3d: dropped a plugin result for a session that was replaced")
+                // Still valid committed URLs come back with the session that was playing.
+                if (newSession != startSession) {
+                    releaseUnplayed(src, itemId, newSession, positionMs, session.info.durationMs ?: 0L)
+                }
+                throw StalePlaybackResultException()
+            }
+            currentExpiresAtMs = session.info.expiresAtMs
+            replaceReportedSession(newSession, positionMs, session.info.durationMs ?: 0L, playing)
+        }
+        return media
+    }
+
+    fun rebuildCommittedAsync(positionMs: Long, callback: LoadCallback) =
+        rebuildCommittedAsync(positionMs, true, callback)
+
+    /** [rebuildCommitted] in the background; [playing] is whether the viewer has the player playing. */
+    fun rebuildCommittedAsync(positionMs: Long, playing: Boolean, callback: LoadCallback) {
+        val gen = loadGeneration.get()
+        launchForCallback(
+            stillCurrent = { gen == loadGeneration.get() },
+            work = { rebuildFor(gen, positionMs, playing) },
+            onResult = callback::onLoaded,
+            onError = callback::onFailed,
+            onDiscarded = callback::onDiscarded,
+        )
+    }
+
+    private fun toLoadedMedia(
+        ctrl: PlaybackSessionController,
+        session: ResolvedPlaybackSession,
+        src: PluginMediaSource,
+    ): LoadedPluginMedia = LoadedPluginMedia(
+        mediaSource = ctrl.createMediaSource(session, includeSidecarSubtitles = false),
+        resumePositionMs = session.resumePositionMs,
+        durationMs = session.info.durationMs ?: fallbackDurationMs,
+        isLive = session.info.isLive,
+        subtitleCount = session.info.subtitles.size,
+        stereoHint = session.info.stereoHint,
+        selectedQualityId = session.selectedQualityId,
+        sessionId = session.info.sessionId,
+        sourceName = src.source.name,
+        externalSubtitles = ctrl.buildExternalSubtitleSpecs(session),
+        qualities = session.info.qualities,
+    )
+
     suspend fun reportStart(positionMs: Long, durationMs: Long): Boolean {
-        if (!startReported.compareAndSet(false, true)) return false
+        if (stopReported.get() || !startReported.compareAndSet(false, true)) return false
         lastPeriodicReportMs.set(clockMs())
         return sendProgress(ProgressEvent.START, positionMs, durationMs)
     }
@@ -512,7 +1024,9 @@ class PluginPlayerSession(
         val sessionId = activeSessionId
         val pos = positionMs.coerceAtLeast(0L)
         val dur = resolveDuration(durationMs)
+        val handover = handoverReports
         finalReportScope.launch {
+            handover?.join()
             withTimeoutOrNull(FINAL_STOP_TIMEOUT_MS) {
                 try {
                     src.reportProgress(
@@ -544,13 +1058,15 @@ class PluginPlayerSession(
         val src = activeSource ?: return false
         val id = activeItemId ?: return false
         if (!src.capabilities.contains(PluginCapability.PROGRESS)) return false
+        handoverReports?.join()
+        val session = activeSessionId
         return try {
             src.reportProgress(
                 itemId = id,
                 positionMs = positionMs.coerceAtLeast(0L),
                 durationMs = resolveDuration(durationMs),
                 event = event,
-                session = activeSessionId,
+                session = session,
             )
             true
         } catch (e: CancellationException) {
@@ -561,8 +1077,22 @@ class PluginPlayerSession(
         }
     }
 
+    /**
+     * Ends the session. A stream that was installed but never started is released (the
+     * caller reports `stop` for a started one, at the real position, before closing).
+     */
     override fun close() {
         if (closed.compareAndSet(false, true)) {
+            synchronized(stateLock) {
+                val src = activeSource
+                val itemId = activeItemId
+                if (src != null && itemId != null && !startReported.get() && !stopReported.get() && !finishReported.get()) {
+                    stopReported.set(true)
+                    activeSessionId?.let { sid ->
+                        sendDetached(src, itemId, activeSessionSetupMs, 0L, listOf(ProgressEvent.STOP to sid))
+                    }
+                }
+            }
             scope.cancel()
         }
     }
@@ -574,6 +1104,9 @@ class PluginPlayerSession(
         private const val FINAL_STOP_TIMEOUT_MS = 5_000L
 
         private val finalReportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /** Delivers [LoadCallback.onDiscarded] and friends for work that [close] cancelled. */
+        private val callbackRescueScope = CoroutineScope(SupervisorJob())
 
         @JvmStatic
         fun create(context: Context): PluginPlayerSession {
@@ -587,6 +1120,10 @@ class PluginPlayerSession(
                 },
             )
         }
+
+        /** Errors that mean "not this quality" rather than "not this item / no network". */
+        internal fun isQualityRefusal(error: Throwable): Boolean =
+            error is SourceForbiddenException || error is SourceUnsupportedException
 
         @JvmStatic
         fun extractHttpStatusCode(error: Throwable?): Int? {
@@ -639,6 +1176,7 @@ class PluginPlayerSession(
                     reason = pres.message,
                     canRetry = domain !is SourceUnsupportedException &&
                         !(domain is SourceNeedsSetupException && needsPermissionReconfirm),
+                    switchQuality = domain is SourceForbiddenException,
                 )
             }
 
@@ -724,6 +1262,9 @@ class PluginPlayerSession(
  * - Reactive refresh (on HTTP 401/403/410 or expired playback error) immediately parks bridges,
  *   resumes at `media.resumePositionMs`, and routes `onNoRefreshNeeded` / `onFailed` directly to
  *   `onReactiveFailure` with zero dead re-arm code (T4).
+ * - A refresh that a newer load replaced ends with `onDiscarded`: it clears [isRefreshInFlight]
+ *   and nothing else. Only the latest refresh's answer touches the state, so a late answer of an
+ *   older one never clears the flag of the refresh that is running.
  */
 @OptIn(UnstableApi::class)
 class PluginRefreshCoordinator @JvmOverloads constructor(
@@ -757,7 +1298,11 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
     var nextProactiveAllowedAtMs: Long = 0L
         private set
 
+    /** Bumped by every refresh and by [resetForNewItem]; an answer for another value is dropped. */
+    private var refreshToken = 0
+
     fun resetForNewItem() {
+        refreshToken++
         isRefreshInFlight = false
         proactiveFailureCount = 0
         nextProactiveAllowedAtMs = 0L
@@ -802,13 +1347,20 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
         fallbackError: Throwable?,
     ) {
         isRefreshInFlight = true
+        val token = ++refreshToken
         if (!proactive) {
             host.onBridgesRefreshStarted()
             host.showRefreshingNotice()
         }
+        /** Ends this refresh; false when a newer refresh or item has taken over. */
+        fun settle(): Boolean {
+            if (token != refreshToken) return false
+            isRefreshInFlight = false
+            return true
+        }
         host.requestRefreshAsync(resumePosMs, httpCode, object : PluginPlayerSession.RefreshCallback {
             override fun onRefreshed(media: LoadedPluginMedia) {
-                isRefreshInFlight = false
+                if (!settle()) return
                 proactiveFailureCount = 0
                 nextProactiveAllowedAtMs = 0L
                 if (host.isDestroyedOrFinishing()) {
@@ -826,14 +1378,19 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
             }
 
             override fun onNoRefreshNeeded() {
-                isRefreshInFlight = false
+                if (!settle()) return
                 if (!proactive && fallbackError != null && !host.isDestroyedOrFinishing()) {
                     host.onReactiveFailure(fallbackError)
                 }
             }
 
+            override fun onDiscarded() {
+                // The stream it was for is gone; whatever replaced it reports on its own.
+                if (settle()) LimeLog.info("depth3d: dropped a plugin stream refresh that a newer load replaced")
+            }
+
             override fun onFailed(error: Throwable) {
-                isRefreshInFlight = false
+                if (!settle()) return
                 if (host.isDestroyedOrFinishing()) {
                     return
                 }

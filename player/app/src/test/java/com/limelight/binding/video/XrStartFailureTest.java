@@ -131,13 +131,27 @@ public class XrStartFailureTest {
     }
 
     @Test
+    public void sessionBusyHasOwnStepAndChineseReason() throws Exception {
+        XrStartFailure busy = XrStartFailure.sessionBusy(5000L, "previous session still tearing down");
+        assertEquals("session_busy", busy.step);
+        assertTrue(busy.isSessionBusy());
+        assertNull(busy.reasonArg());
+        assertEquals("上一个会话还在收尾，请稍后再试", reason(busy, "vr_fail_session_busy"));
+        String block = busy.block(null);
+        assertTrue(block.contains("  stopped at: session_busy (acquireSessionGate)\n"));
+        assertTrue(block.contains("  detail: previous session still tearing down\n"));
+        assertFalse(XrStartFailure.unknown().isSessionBusy());
+    }
+
+    @Test
     public void allFailureStringsPresentInDefaultChineseResources() throws Exception {
         Map<String, String> s = strings("values");
         for (String key : new String[] {
                 "vr_fail_no_runtime", "vr_fail_extensions", "vr_fail_instance",
                 "vr_fail_system", "vr_fail_graphics", "vr_fail_egl",
-                "vr_fail_session", "vr_fail_space", "vr_fail_swapchain",
-                "vr_fail_gl", "vr_fail_timeout", "vr_fail_unknown" }) {
+                "vr_fail_session", "vr_fail_session_busy", "vr_fail_space",
+                "vr_fail_swapchain", "vr_fail_gl", "vr_fail_timeout",
+                "vr_fail_unknown" }) {
             assertNotNull(key, s.get(key));
         }
     }

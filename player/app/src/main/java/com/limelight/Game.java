@@ -21,6 +21,7 @@ import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.binding.video.XrDoffHold;
+import com.limelight.binding.video.XrLeakDiagnostics;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrStartFailure;
 import com.limelight.nvstream.NvConnection;
@@ -149,7 +150,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // xr_layers.c automatically displays it alongside the VR control bar and
     // whenever setTransportVisible(true) is asserted for a network warning)
     private StreamControlBar streamControlBar;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Handler streamBarHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean destroyed;
     private volatile int liveRttMs = 0;
     private volatile float livePacketLossPct = 0f;
     private volatile boolean livePoorConnection = false;
@@ -201,7 +204,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private final Runnable headsetHoldOver = new Runnable() {
         @Override
         public void run() {
-            if (!stoppedForHeadset || isFinishing()) {
+            if (destroyed || !stoppedForHeadset || isFinishing() || isDestroyed()) {
                 return;
             }
             stoppedForHeadset = false;
@@ -244,8 +247,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private ServiceConnection usbDriverServiceConnection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName componentName, IBinder iBinder) {
+            ControllerHandler ch = controllerHandler;
+            if (destroyed || ch == null) {
+                return;
+            }
             UsbDriverService.UsbDriverBinder binder = (UsbDriverService.UsbDriverBinder) iBinder;
-            binder.setListener(controllerHandler);
+            binder.setListener(ch);
             binder.setStateListener(Game.this);
             binder.start();
             connectedToUsbDriverService = true;
@@ -337,6 +344,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
             @Override
             public void onDoffExpired() {
+                if (destroyed || isFinishing() || isDestroyed()) {
+                    return;
+                }
                 // As the exit button leaves
                 stopConnection();
                 finish();
@@ -502,7 +512,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 new CrashListener() {
                     @Override
                     public void notifyCrash(Exception e) {
-                        tombstonePrefs.edit().putInt("CrashCount", tombstonePrefs.getInt("CrashCount", 0) + 1).commit();
+                        SharedPreferences prefs = tombstonePrefs;
+                        if (prefs != null) {
+                            prefs.edit().putInt("CrashCount", prefs.getInt("CrashCount", 0) + 1).commit();
+                        }
                         reportedCrash = true;
                     }
                 },
@@ -667,12 +680,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         vrKeyboard = new VrKeyboard(new VrKeyboard.Sink() {
             @Override
             public void key(short keyCode, byte action, byte modifiers) {
-                conn.sendKeyboardInput(keyCode, action, modifiers, (byte)0);
+                NvConnection c = conn;
+                if (c != null) {
+                    c.sendKeyboardInput(keyCode, action, modifiers, (byte)0);
+                }
             }
 
             @Override
             public void text(String text) {
-                conn.sendUtf8Text(text);
+                NvConnection c = conn;
+                if (c != null) {
+                    c.sendUtf8Text(text);
+                }
             }
         });
 
@@ -768,6 +787,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Hide on-screen overlays in PiP mode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            TextView perfView = performanceOverlayView;
+            TextView notifView = notificationOverlayView;
+            ControllerHandler ch = controllerHandler;
+            PreferenceConfiguration cfg = prefConfig;
             if (isInPictureInPictureMode()) {
                 isHidingOverlays = true;
 
@@ -775,11 +798,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     virtualController.hide();
                 }
 
-                performanceOverlayView.setVisibility(View.GONE);
-                notificationOverlayView.setVisibility(View.GONE);
+                if (perfView != null) {
+                    perfView.setVisibility(View.GONE);
+                }
+                if (notifView != null) {
+                    notifView.setVisibility(View.GONE);
+                }
 
                 // Disable sensors while in PiP mode
-                controllerHandler.disableSensors();
+                if (ch != null) {
+                    ch.disableSensors();
+                }
 
                 // Update GameManager state to indicate we're in PiP (still gaming, but interruptible)
                 UiHelper.notifyStreamEnteringPiP(this);
@@ -793,14 +822,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     virtualController.show();
                 }
 
-                if (prefConfig.enablePerfOverlay) {
-                    performanceOverlayView.setVisibility(View.VISIBLE);
+                if (cfg != null && cfg.enablePerfOverlay && perfView != null) {
+                    perfView.setVisibility(View.VISIBLE);
                 }
 
-                notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
+                if (notifView != null) {
+                    notifView.setVisibility(requestedNotificationOverlayVisibility);
+                }
 
                 // Enable sensors again after exiting PiP
-                controllerHandler.enableSensors();
+                if (ch != null) {
+                    ch.enableSensors();
+                }
 
                 // Update GameManager state to indicate we're out of PiP (gaming, non-interruptible)
                 UiHelper.notifyStreamExitingPiP(this);
@@ -838,7 +871,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void updatePipAutoEnter() {
-        if (!prefConfig.enablePip) {
+        PreferenceConfiguration cfg = prefConfig;
+        if (destroyed || isDestroyed() || cfg == null || !cfg.enablePip) {
             return;
         }
 
@@ -928,7 +962,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // With Android native pointer capture, capture is lost when focus is lost,
         // so it must be requested again when focus is regained.
-        inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        if (inputCaptureProvider != null) {
+            inputCaptureProvider.onWindowFocusChanged(hasFocus);
+        }
     }
 
     private boolean isRefreshRateEqualMatch(float refreshRate) {
@@ -1160,6 +1196,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private final Runnable hideSystemUi = new Runnable() {
             @Override
             public void run() {
+                if (destroyed || isDestroyed() || getWindow() == null || getWindow().getDecorView() == null) {
+                    return;
+                }
                 // TODO: Do we want to use WindowInsetsController here on R+ instead of
                 // SYSTEM_UI_FLAG_IMMERSIVE_STICKY? They seem to do the same thing as of S...
 
@@ -1183,6 +1222,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     };
 
     private void hideSystemUi(int delay) {
+        if (destroyed || isDestroyed() || getWindow() == null || getWindow().getDecorView() == null) {
+            return;
+        }
         Handler h = getWindow().getDecorView().getHandler();
         if (h != null) {
             h.removeCallbacks(hideSystemUi);
@@ -1199,13 +1241,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // flag. It will cause us to collide with the system UI.
         // This function will also be called for PiP so we can cover
         // that case here too.
+        MediaCodecDecoderRenderer dr = decoderRenderer;
         if (isInMultiWindowMode) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoBackground();
+            if (dr != null) {
+                dr.notifyVideoBackground();
+            }
         }
         else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoForeground();
+            if (dr != null) {
+                dr.notifyVideoForeground();
+            }
         }
 
         // Correct the system UI visibility flags
@@ -1240,10 +1287,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void tickStreamBar() {
         streamBarHandler.removeCallbacks(streamBarTick);
-        if (!connected || isFinishing() || isDestroyed()) {
+        if (destroyed || !connected || isFinishing() || isDestroyed()) {
             return;
         }
-        XrRenderer r = decoderRenderer != null ? decoderRenderer.getXrRenderer() : null;
+        MediaCodecDecoderRenderer dr = decoderRenderer;
+        XrRenderer r = dr != null ? dr.getXrRenderer() : null;
         if (r != null) {
             long now = SystemClock.uptimeMillis();
             int rtt = liveRttMs;
@@ -1283,15 +1331,25 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        destroyed = true;
 
         FileLog.event("session ended");
 
-        streamBarHandler.removeCallbacks(streamBarTick);
+        mainHandler.removeCallbacksAndMessages(null);
+        streamBarHandler.removeCallbacksAndMessages(null);
         if (streamControlBar != null) {
             streamControlBar.release();
             streamControlBar = null;
         }
         StreamSessionBridge.resetTelemetry();
+
+        if (getWindow() != null && getWindow().getDecorView() != null) {
+            Handler decorHandler = getWindow().getDecorView().getHandler();
+            if (decorHandler != null) {
+                decorHandler.removeCallbacks(hideSystemUi);
+                decorHandler.removeCallbacks(toggleGrab);
+            }
+        }
 
         // The stream may still have been starting up when this activity went
         // away, in which case the normal decoder teardown never runs and the
@@ -1301,7 +1359,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
         // And one held through a stop for the headset never met the stop that
         // ends it, at the launch or after a doff
-        headsetHoldHandler.removeCallbacks(headsetHoldOver);
+        headsetHoldHandler.removeCallbacksAndMessages(null);
         boolean doffHeld = doffHold != null && doffHold.holding();
         if (doffHold != null) {
             doffHold.cancel();
@@ -1310,29 +1368,41 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             stopConnection();
         }
 
+        // Destroy small input/controller helpers without nulling fields that
+        // moonlight callback threads (rumble/HDR/perf) or already-posted main
+        // runnables may still reach while conn.stop() finishes asynchronously.
         if (controllerHandler != null) {
             controllerHandler.destroy();
         }
         if (keyboardTranslator != null) {
             InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
-            inputManager.unregisterInputDeviceListener(keyboardTranslator);
+            if (inputManager != null) {
+                inputManager.unregisterInputDeviceListener(keyboardTranslator);
+            }
         }
 
         if (lowLatencyWifiLock != null) {
             lowLatencyWifiLock.release();
+            lowLatencyWifiLock = null;
         }
         if (highPerfWifiLock != null) {
             highPerfWifiLock.release();
+            highPerfWifiLock = null;
         }
 
         if (connectedToUsbDriverService) {
             // Unbind from the discovery service
             unbindService(usbDriverServiceConnection);
+            connectedToUsbDriverService = false;
         }
 
         // Destroy the capture provider
-        inputCaptureProvider.destroy();
+        if (inputCaptureProvider != null) {
+            inputCaptureProvider.destroy();
+        }
         LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
+
+        XrLeakDiagnostics.onOtherXrPlayerDestroyed(getClass().getSimpleName(), this);
     }
 
     @Override
@@ -1446,6 +1516,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void setInputGrabState(boolean grab) {
+        if (inputCaptureProvider == null) {
+            return;
+        }
         // Grab/ungrab the mouse cursor
         if (grab) {
             inputCaptureProvider.enableCapture();
@@ -1469,6 +1542,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private final Runnable toggleGrab = new Runnable() {
         @Override
         public void run() {
+            if (destroyed || isDestroyed()) {
+                return;
+            }
             setInputGrabState(!grabbedInput);
         }
     };
@@ -1624,6 +1700,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean handleKeyDown(KeyEvent event) {
+        if (destroyed) {
+            return false;
+        }
+        NvConnection c = conn;
+        PreferenceConfiguration cfg = prefConfig;
+        if (c == null || cfg == null) {
+            return false;
+        }
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
             return false;
@@ -1640,8 +1724,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Send the right mouse button event if mouse back and forward
             // are disabled. If they are enabled, handleMotionEvent() will take
             // care of this.
-            if (!prefConfig.mouseNavButtons) {
-                conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+            if (!cfg.mouseNavButtons) {
+                c.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
             }
 
             // Always return true, otherwise the back press will be propagated
@@ -1650,11 +1734,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         boolean handled = false;
-
-        if (ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        ControllerHandler ch = controllerHandler;
+        if (ch != null && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
-            handled = controllerHandler.handleButtonDown(event);
+            handled = ch.handleButtonDown(event);
         }
 
         // Try the keyboard handler if it wasn't handled as a game controller
@@ -1669,9 +1753,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return false;
             }
 
+            KeyboardTranslator kt = keyboardTranslator;
+            if (kt == null) {
+                return false;
+            }
             // We'll send it as a raw key event if we have a key mapping, otherwise we'll send it
             // as UTF-8 text (if it's a printable character).
-            short translated = keyboardTranslator.translate(event.getKeyCode(), event.getDeviceId());
+            short translated = kt.translate(event.getKeyCode(), event.getDeviceId());
             if (translated == 0) {
                 // Make sure it has a valid Unicode representation and it's not a dead character
                 // (which we don't support). If those are true, we can send it as UTF-8 text.
@@ -1680,7 +1768,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 // UTF-8 events don't auto-repeat on the host side.
                 int unicodeChar = event.getUnicodeChar();
                 if ((unicodeChar & KeyCharacterMap.COMBINING_ACCENT) == 0 && (unicodeChar & KeyCharacterMap.COMBINING_ACCENT_MASK) != 0) {
-                    conn.sendUtf8Text(""+(char)unicodeChar);
+                    c.sendUtf8Text(""+(char)unicodeChar);
                     return true;
                 }
 
@@ -1692,8 +1780,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return true;
             }
 
-            conn.sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
-                    keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            c.sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
+                    kt.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
         }
 
         return true;
@@ -1706,6 +1794,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean handleKeyUp(KeyEvent event) {
+        if (destroyed) {
+            return false;
+        }
+        NvConnection c = conn;
+        PreferenceConfiguration cfg = prefConfig;
+        if (c == null || cfg == null) {
+            return false;
+        }
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
             return false;
@@ -1721,8 +1817,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Send the right mouse button event if mouse back and forward
             // are disabled. If they are enabled, handleMotionEvent() will take
             // care of this.
-            if (!prefConfig.mouseNavButtons) {
-                conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+            if (!cfg.mouseNavButtons) {
+                c.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
             }
 
             // Always return true, otherwise the back press will be propagated
@@ -1731,10 +1827,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         boolean handled = false;
-        if (ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        ControllerHandler ch = controllerHandler;
+        if (ch != null && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
-            handled = controllerHandler.handleButtonUp(event);
+            handled = ch.handleButtonUp(event);
         }
 
         // Try the keyboard handler if it wasn't handled as a game controller
@@ -1748,7 +1845,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return false;
             }
 
-            short translated = keyboardTranslator.translate(event.getKeyCode(), event.getDeviceId());
+            KeyboardTranslator kt = keyboardTranslator;
+            if (kt == null) {
+                return false;
+            }
+            short translated = kt.translate(event.getKeyCode(), event.getDeviceId());
             if (translated == 0) {
                 // If we sent this event as UTF-8 on key down, also report that it was handled
                 // when we get the key up event for it.
@@ -1756,8 +1857,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return (unicodeChar & KeyCharacterMap.COMBINING_ACCENT) == 0 && (unicodeChar & KeyCharacterMap.COMBINING_ACCENT_MASK) != 0;
             }
 
-            conn.sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
-                    keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            c.sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
+                    kt.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
         }
 
         return true;
@@ -1769,6 +1870,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private boolean handleKeyMultiple(KeyEvent event) {
+        if (destroyed) {
+            return false;
+        }
+        NvConnection c = conn;
         // We can receive keys from a software keyboard that don't correspond to any existing
         // KEYCODE value. Android will give those to us as an ACTION_MULTIPLE KeyEvent.
         //
@@ -1777,11 +1882,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         //
         // For other cases of ACTION_MULTIPLE, we will not report those as handled so hopefully
         // they will be passed to us again as regular singular key events.
-        if (event.getKeyCode() != KeyEvent.KEYCODE_UNKNOWN || event.getCharacters() == null) {
+        if (c == null || event.getKeyCode() != KeyEvent.KEYCODE_UNKNOWN || event.getCharacters() == null) {
             return false;
         }
 
-        conn.sendUtf8Text(event.getCharacters());
+        c.sendUtf8Text(event.getCharacters());
         return true;
     }
 
@@ -1797,9 +1902,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void toggleKeyboard() {
+        if (destroyed || isDestroyed()) {
+            return;
+        }
         LimeLog.info("Toggling keyboard overlay");
         InputMethodManager inputManager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        inputManager.toggleSoftInput(0, 0);
+        if (inputManager != null) {
+            inputManager.toggleSoftInput(0, 0);
+        }
     }
 
     private byte getLiTouchTypeFromEvent(MotionEvent event) {
@@ -2082,18 +2192,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // NB: View is only present if called from a view callback
     private boolean handleMotionEvent(View view, MotionEvent event) {
         // Pass through mouse/touch/joystick input if we're not grabbing
-        if (!grabbedInput) {
+        if (destroyed || !grabbedInput || conn == null || prefConfig == null || streamView == null) {
             return false;
         }
 
         int eventSource = event.getSource();
         int deviceSources = event.getDevice() != null ? event.getDevice().getSources() : 0;
         if ((eventSource & InputDevice.SOURCE_CLASS_JOYSTICK) != 0) {
-            if (controllerHandler.handleMotionEvent(event)) {
+            if (controllerHandler != null && controllerHandler.handleMotionEvent(event)) {
                 return true;
             }
         }
-        else if ((deviceSources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 && controllerHandler.tryHandleTouchpadEvent(event)) {
+        else if ((deviceSources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0
+                && controllerHandler != null && controllerHandler.tryHandleTouchpadEvent(event)) {
             return true;
         }
         else if ((eventSource & InputDevice.SOURCE_CLASS_POINTER) != 0 ||
@@ -2133,7 +2244,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 }
 
                 // Ignore mouse input if we're not capturing from our input source
-                if (!inputCaptureProvider.isCapturingActive()) {
+                if (inputCaptureProvider == null || !inputCaptureProvider.isCapturingActive()) {
                     // We return true here because otherwise the events may end up causing
                     // Android to synthesize d-pad events.
                     return true;
@@ -2521,7 +2632,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             connecting = connected = false;
             updatePipAutoEnter();
 
-            controllerHandler.stop();
+            if (controllerHandler != null) {
+                controllerHandler.stop();
+            }
             // A Ctrl or Alt still lit on the in world keyboard is held on the
             // host, and would stay held there
             if (vrKeyboard != null) {
@@ -2537,12 +2650,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // thread to keep things smooth for the UI. Inside moonlight-common,
             // we prevent another thread from starting a connection before and
             // during the process of stopping this one.
-            new Thread() {
-                public void run() {
-                    conn.stop();
-                }
-            }.start();
+            stopConnectionAsync(conn);
         }
+    }
+
+    // Static so the background stop thread does not retain Game.this or race with onDestroy nulling conn
+    private static void stopConnectionAsync(final NvConnection connection) {
+        if (connection == null) {
+            return;
+        }
+        new Thread() {
+            public void run() {
+                connection.stop();
+            }
+        }.start();
     }
 
     @Override
@@ -2552,6 +2673,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed || isDestroyed()) {
+                    return;
+                }
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
                     LimeLog.severe("depth3d: stream stage failed: " + stage + " (" + errorCode + ")");
@@ -2570,8 +2694,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                controllerHandler.stop();
+                if (destroyed || isDestroyed()) {
+                    return;
+                }
+                if (getWindow() != null) {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+                ControllerHandler ch = controllerHandler;
+                if (ch != null) {
+                    ch.stop();
+                }
                 setInputGrabState(false);
 
                 if (!displayedFailureDialog) {
@@ -2597,6 +2729,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed || isDestroyed()) {
+                    return;
+                }
                 livePoorConnection = (connectionStatus == MoonBridge.CONN_STATUS_POOR);
                 if (connected) {
                     tickStreamBar();
@@ -2612,19 +2747,26 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed || isDestroyed()) {
+                    return;
+                }
                 connected = true;
                 connecting = false;
                 updatePipAutoEnter();
 
-                Handler h = new Handler(Looper.getMainLooper());
-                h.postDelayed(new Runnable() {
+                mainHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
+                        if (destroyed || isDestroyed()) {
+                            return;
+                        }
                         setInputGrabState(true);
                     }
                 }, 500);
 
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (getWindow() != null) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
                 UiHelper.notifyStreamConnected(Game.this);
                 hideSystemUi(1000);
 
@@ -2650,36 +2792,54 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     public void rumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) {
         LimeLog.info(String.format((Locale)null, "Rumble on gamepad %d: %04x %04x", controllerNumber, lowFreqMotor, highFreqMotor));
 
-        controllerHandler.handleRumble(controllerNumber, lowFreqMotor, highFreqMotor);
+        ControllerHandler ch = controllerHandler;
+        if (!destroyed && ch != null) {
+            ch.handleRumble(controllerNumber, lowFreqMotor, highFreqMotor);
+        }
     }
 
     @Override
     public void rumbleTriggers(short controllerNumber, short leftTrigger, short rightTrigger) {
         LimeLog.info(String.format((Locale)null, "Rumble on gamepad triggers %d: %04x %04x", controllerNumber, leftTrigger, rightTrigger));
 
-        controllerHandler.handleRumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+        ControllerHandler ch = controllerHandler;
+        if (!destroyed && ch != null) {
+            ch.handleRumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+        }
     }
 
     @Override
     public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
         LimeLog.info("Display HDR mode: " + (enabled ? "enabled" : "disabled"));
-        decoderRenderer.setHdrMode(enabled, hdrMetadata);
+        MediaCodecDecoderRenderer dr = decoderRenderer;
+        if (!destroyed && dr != null) {
+            dr.setHdrMode(enabled, hdrMetadata);
+        }
     }
 
     @Override
     public void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz) {
-        controllerHandler.handleSetMotionEventState(controllerNumber, motionType, reportRateHz);
+        ControllerHandler ch = controllerHandler;
+        if (!destroyed && ch != null) {
+            ch.handleSetMotionEventState(controllerNumber, motionType, reportRateHz);
+        }
     }
 
     @Override
     public void setControllerLED(short controllerNumber, byte r, byte g, byte b) {
-        controllerHandler.handleSetControllerLED(controllerNumber, r, g, b);
+        ControllerHandler ch = controllerHandler;
+        if (!destroyed && ch != null) {
+            ch.handleSetControllerLED(controllerNumber, r, g, b);
+        }
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface changed before creation!");
+        }
+        if (destroyed || decoderRenderer == null || conn == null || prefConfig == null) {
+            return;
         }
 
         if (!attemptedConnection) {
@@ -2760,7 +2920,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
 
             // Let the decoder know immediately that the surface is gone
-            decoderRenderer.prepareForStop();
+            MediaCodecDecoderRenderer dr = decoderRenderer;
+            if (dr != null) {
+                dr.prepareForStop();
+            }
 
             if (connected) {
                 stopConnection();
@@ -2770,11 +2933,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void mouseMove(int deltaX, int deltaY) {
-        conn.sendMouseMove((short) deltaX, (short) deltaY);
+        NvConnection c = conn;
+        if (!destroyed && c != null) {
+            c.sendMouseMove((short) deltaX, (short) deltaY);
+        }
     }
 
     @Override
     public void mouseButtonEvent(int buttonId, boolean down) {
+        NvConnection c = conn;
+        if (destroyed || c == null) {
+            return;
+        }
         byte buttonIndex;
 
         switch (buttonId)
@@ -2800,26 +2970,37 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         if (down) {
-            conn.sendMouseButtonDown(buttonIndex);
+            c.sendMouseButtonDown(buttonIndex);
         }
         else {
-            conn.sendMouseButtonUp(buttonIndex);
+            c.sendMouseButtonUp(buttonIndex);
         }
     }
 
     @Override
     public void mouseVScroll(byte amount) {
-        conn.sendMouseScroll(amount);
+        NvConnection c = conn;
+        if (!destroyed && c != null) {
+            c.sendMouseScroll(amount);
+        }
     }
 
     @Override
     public void mouseHScroll(byte amount) {
-        conn.sendMouseHScroll(amount);
+        NvConnection c = conn;
+        if (!destroyed && c != null) {
+            c.sendMouseHScroll(amount);
+        }
     }
 
     @Override
     public void keyboardEvent(boolean buttonDown, short keyCode) {
-        short keyMap = keyboardTranslator.translate(keyCode, -1);
+        NvConnection c = conn;
+        KeyboardTranslator kt = keyboardTranslator;
+        if (destroyed || c == null || kt == null) {
+            return;
+        }
+        short keyMap = kt.translate(keyCode, -1);
         if (keyMap != 0) {
             // handleSpecialKeys() takes the Android keycode
             if (handleSpecialKeys(keyCode, buttonDown)) {
@@ -2827,10 +3008,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
 
             if (buttonDown) {
-                conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_DOWN, getModifierState(keyCode), (byte)0);
+                c.sendKeyboardInput(keyMap, KeyboardPacket.KEY_DOWN, getModifierState(keyCode), (byte)0);
             }
             else {
-                conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_UP, getModifierState(keyCode), (byte)0);
+                c.sendKeyboardInput(keyMap, KeyboardPacket.KEY_UP, getModifierState(keyCode), (byte)0);
             }
         }
     }
@@ -2838,7 +3019,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     public void onSystemUiVisibilityChange(int visibility) {
         // Don't do anything if we're not connected
-        if (!connected) {
+        if (destroyed || isDestroyed() || !connected) {
             return;
         }
 
@@ -2856,14 +3037,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // straight onto an absolute mouse position the host already understands.
     @Override
     public void onVrPointerMove(float u, float v) {
-        if (!connected || vrInputHeld) {
+        NvConnection c = conn;
+        PreferenceConfiguration cfg = prefConfig;
+        if (destroyed || !connected || vrInputHeld || c == null || cfg == null) {
             return;
         }
 
-        int x = (int)(u * prefConfig.width);
-        int y = (int)(v * prefConfig.height);
-        x = Math.max(0, Math.min(prefConfig.width - 1, x));
-        y = Math.max(0, Math.min(prefConfig.height - 1, y));
+        int x = (int)(u * cfg.width);
+        int y = (int)(v * cfg.height);
+        x = Math.max(0, Math.min(cfg.width - 1, x));
+        y = Math.max(0, Math.min(cfg.height - 1, y));
 
         // Just clicked, so small drift is dropped rather than sent on. The
         // host stays on the pixel the click landed at, which is what a second
@@ -2881,8 +3064,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         lastVrPointerX = x;
         lastVrPointerY = y;
 
-        conn.sendMousePosition((short)x, (short)y,
-                (short)prefConfig.width, (short)prefConfig.height);
+        c.sendMousePosition((short)x, (short)y,
+                (short)cfg.width, (short)cfg.height);
     }
 
     // Head aim's turn, and the pointer's nudges while it is on, as relative
@@ -2891,19 +3074,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // head aim goes off is always sent, and a click here anchors nothing.
     @Override
     public void onVrMouseMove(int dx, int dy) {
-        if (!connected || vrInputHeld) {
+        NvConnection c = conn;
+        if (destroyed || !connected || vrInputHeld || c == null) {
             return;
         }
         lastVrPointerX = -1;
         lastVrPointerY = -1;
-        conn.sendMouseMove((short)Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, dx)),
+        c.sendMouseMove((short)Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, dx)),
                 (short)Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, dy)));
     }
 
     @Override
     public void onVrButton(int button, boolean down) {
         // A release still goes while the stream is held, so nothing sticks
-        if (!connected || (down && vrInputHeld)) {
+        NvConnection c = conn;
+        if (destroyed || !connected || (down && vrInputHeld) || c == null) {
             return;
         }
 
@@ -2921,7 +3106,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         if (down) {
-            conn.sendMouseButtonDown(code);
+            c.sendMouseButtonDown(code);
 
             if (code == MouseButtonPacket.BUTTON_LEFT) {
                 long now = SystemClock.uptimeMillis();
@@ -2936,7 +3121,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
         else {
-            conn.sendMouseButtonUp(code);
+            c.sendMouseButtonUp(code);
 
             if (code == MouseButtonPacket.BUTTON_LEFT) {
                 long now = SystemClock.uptimeMillis();
@@ -2956,17 +3141,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private XrClickAnchor vrClickAnchor() {
         if (vrClickAnchor == null) {
-            vrClickAnchor = new XrClickAnchor(prefConfig.width);
+            vrClickAnchor = new XrClickAnchor(prefConfig != null ? prefConfig.width : 1920);
         }
         return vrClickAnchor;
     }
 
     @Override
     public void onVrScroll(int clicks) {
-        if (!connected || vrInputHeld) {
+        NvConnection c = conn;
+        if (destroyed || !connected || vrInputHeld || c == null) {
             return;
         }
-        conn.sendMouseHighResScroll((short)(clicks * 120));
+        c.sendMouseHighResScroll((short)(clicks * 120));
     }
 
     // Gamepad mode's pad, off the renderer's frame loop. The controller
@@ -2977,10 +3163,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     public void onVrGamepadPlugged(final boolean plugged) {
         liveGamepadMode = plugged;
         final ControllerHandler handler = controllerHandler;
-        if (handler == null) {
+        if (destroyed || handler == null) {
             return;
         }
         runOnUiThread(() -> {
+            if (destroyed || isDestroyed()) {
+                return;
+            }
             if (plugged) {
                 handler.attachXrPad();
             }
@@ -2998,11 +3187,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                                  final int leftX, final int leftY, final int rightX,
                                  final int rightY) {
         final ControllerHandler handler = controllerHandler;
-        if (handler == null) {
+        if (destroyed || handler == null) {
             return;
         }
-        runOnUiThread(() -> handler.reportXrPad(buttons, (byte)leftTrigger, (byte)rightTrigger,
-                (short)leftX, (short)leftY, (short)rightX, (short)rightY));
+        runOnUiThread(() -> {
+            if (destroyed || isDestroyed()) {
+                return;
+            }
+            handler.reportXrPad(buttons, (byte)leftTrigger, (byte)rightTrigger,
+                    (short)leftX, (short)leftY, (short)rightX, (short)rightY);
+        });
     }
 
     /**
@@ -3015,20 +3209,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
      */
     @Override
     public void onVrKey(int code, int modifiers) {
-        if (!connected || vrInputHeld) {
+        VrKeyboard kb = vrKeyboard;
+        if (destroyed || !connected || vrInputHeld || kb == null) {
             return;
         }
-        vrKeyboard.type(code, modifiers);
+        kb.type(code, modifiers);
     }
 
     // Ctrl, Alt and Win go down on the host as they light on the keyboard and
     // come up as they go out
     @Override
     public void onVrModifiers(int modifiers) {
-        if (!connected) {
+        VrKeyboard kb = vrKeyboard;
+        if (destroyed || !connected || kb == null) {
             return;
         }
-        vrKeyboard.hold(modifiers);
+        kb.hold(modifiers);
     }
 
     /**
@@ -3045,9 +3241,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         Boolean gazeAllowed = EyeTrackingPermission.onResult(this, requestCode, permissions,
                 grantResults);
-        if (gazeAllowed != null && decoderRenderer != null) {
+        MediaCodecDecoderRenderer dr = decoderRenderer;
+        if (!destroyed && gazeAllowed != null && dr != null) {
             // A renderer not started yet reads the answer for itself
-            XrRenderer xrRenderer = decoderRenderer.getXrRenderer();
+            XrRenderer xrRenderer = dr.getXrRenderer();
             if (xrRenderer != null) {
                 xrRenderer.setGazeAllowed(gazeAllowed);
             }
@@ -3059,13 +3256,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (relaunchedFlat || isFinishing()) {
+                if (destroyed || isDestroyed() || relaunchedFlat || isFinishing()) {
                     return;
                 }
                 relaunchedFlat = true;
                 FileLog.event("VR session unavailable: " + failure);
                 stopConnection();
-                recordSessionErrorAndFinish(StreamErrorMapper.forVrUnavailable(Game.this));
+                recordSessionErrorAndFinish(StreamErrorMapper.forVrUnavailable(Game.this, failure));
             }
         });
     }
@@ -3080,7 +3277,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (isFinishing()) {
+                if (destroyed || isDestroyed() || isFinishing()) {
                     return;
                 }
                 FileLog.event("VR session ended by the runtime (" + reason + "), ending the stream");
@@ -3099,8 +3296,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (doffHold != null && doffMayHold()) {
-                    doffHold.sessionAway();
+                XrDoffHold dh = doffHold;
+                if (!destroyed && !isDestroyed() && dh != null && doffMayHold()) {
+                    dh.sessionAway();
                 }
             }
         });
@@ -3112,8 +3310,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (doffHold != null) {
-                    doffHold.sessionBack();
+                XrDoffHold dh = doffHold;
+                if (!destroyed && !isDestroyed() && dh != null) {
+                    dh.sessionBack();
                 }
             }
         });
@@ -3131,6 +3330,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (destroyed || isDestroyed() || isFinishing()) {
+                    return;
+                }
                 finish();
             }
         });
@@ -3146,19 +3348,26 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // Words on the notification overlay for a while, put back as they were
     // after unless the connection's own warning has taken the overlay since
     private void showFlatNotice(final String text, long ms) {
-        notificationOverlayView.setText(text);
+        final TextView view = notificationOverlayView;
+        if (destroyed || isDestroyed() || view == null) {
+            return;
+        }
+        view.setText(text);
         requestedNotificationOverlayVisibility = View.VISIBLE;
         if (!isHidingOverlays) {
-            notificationOverlayView.setVisibility(View.VISIBLE);
+            view.setVisibility(View.VISIBLE);
         }
-        new Handler().postDelayed(new Runnable() {
+        mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (!text.contentEquals(notificationOverlayView.getText())) {
+                if (destroyed || isDestroyed()) {
+                    return;
+                }
+                if (!text.contentEquals(view.getText())) {
                     return;
                 }
                 requestedNotificationOverlayVisibility = View.GONE;
-                notificationOverlayView.setVisibility(View.GONE);
+                view.setVisibility(View.GONE);
             }
         }, ms);
     }
@@ -3197,13 +3406,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void onPerfUpdate(final String decoderText) {
+        if (destroyed) {
+            return;
+        }
         final String text = decoderText + audioStatsLine();
         // Also goes to logcat so stats can be read over adb
         LimeLog.info("Perf overlay: " + text.replace('\n', ';'));
 
         // In VR the activity window is not displayed, so the stats go to the
         // renderer, which draws them as a layer inside the session
-        XrRenderer xrRenderer = decoderRenderer != null ? decoderRenderer.getXrRenderer() : null;
+        MediaCodecDecoderRenderer dr = decoderRenderer;
+        XrRenderer xrRenderer = dr != null ? dr.getXrRenderer() : null;
         if (xrRenderer != null) {
             xrRenderer.setOverlayText(text);
         }
@@ -3211,13 +3424,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                performanceOverlayView.setText(text);
+                TextView view = performanceOverlayView;
+                if (destroyed || isDestroyed() || view == null) {
+                    return;
+                }
+                view.setText(text);
             }
         });
     }
 
     @Override
     public void onUsbPermissionPromptStarting() {
+        if (destroyed) {
+            return;
+        }
         // Disable PiP auto-enter while the USB permission prompt is on-screen. This prevents
         // us from entering PiP while the user is interacting with the OS permission dialog.
         suppressPipRefCount++;
@@ -3226,6 +3446,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void onUsbPermissionPromptCompleted() {
+        if (destroyed) {
+            return;
+        }
         suppressPipRefCount--;
         updatePipAutoEnter();
     }
