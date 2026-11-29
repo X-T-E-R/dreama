@@ -25,9 +25,10 @@ public class MoonlightApplication extends Application {
         FileLog.init(this, FileLog.levelFromName(setting));
 
         // Has to happen before any activity applies the xml defaults, and the
-        // cadence move before the Gen 1 seed, which writes a rate to its key
+        // cadence move before the headset profile's seed, which writes a rate
+        // to its key
         PreferenceConfiguration.migrateDepthRate(this);
-        PreferenceConfiguration.seedGen1PerfProfile(this);
+        PreferenceConfiguration.seedHeadsetProfile(this);
         PreferenceConfiguration.migrateDepthSource(this);
 
         // Process-level plugin runtime holder (Room store, Keystore encryption, built-in plugins)

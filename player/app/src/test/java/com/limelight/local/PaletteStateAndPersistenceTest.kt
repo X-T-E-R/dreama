@@ -9,6 +9,7 @@ import com.limelight.local.stream.PaletteHand
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.preferences.PreferenceConfiguration
+import com.limelight.headset.HeadsetProfile
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -642,10 +643,10 @@ class PaletteStateAndPersistenceTest {
         val store = MapPrefsStore()
 
         // Default palette hand is LEFT (§3.8)
-        assertEquals(PaletteHand.LEFT, StreamSettingsMapper.read(store, false).paletteHand)
+        assertEquals(PaletteHand.LEFT, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).paletteHand)
         StreamSettingsMapper.setPaletteHand(store, PaletteHand.RIGHT)
-        assertEquals(PaletteHand.RIGHT, StreamSettingsMapper.read(store, false).paletteHand)
-        assertTrue(PreferenceConfiguration.readPreferences(store, false).vrPaletteOnRightHand)
+        assertEquals(PaletteHand.RIGHT, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).paletteHand)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrPaletteOnRightHand)
 
         // Remember custom 3D room (GRAND_CINEMA) when toggling through 调暗 -> 影院
         StreamSettingsMapper.setEnvironment(store, VrEnvironmentPreset.GRAND_CINEMA)
@@ -664,7 +665,7 @@ class PaletteStateAndPersistenceTest {
         store.resetApplyCount()
         PaletteStore.saveGlobal(store, gDim.copy(environment = PaletteEnvironment.THEATER))
         assertEquals(1, store.applyCount)
-        assertEquals(VrEnvironmentPreset.GRAND_CINEMA, StreamSettingsMapper.read(store, false).environment)
+        assertEquals(VrEnvironmentPreset.GRAND_CINEMA, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).environment)
         assertFalse(PreferenceConfiguration.passthroughDimOn(store))
     }
 
@@ -1402,15 +1403,15 @@ class PaletteStateAndPersistenceTest {
         assertFalse(PaletteStore.isPaletteHidden(store))
         assertTrue(PaletteStore.isRaiseToShowEnabled(store))
         assertTrue(PreferenceConfiguration.paletteRaiseToShowOn(store))
-        assertTrue(PreferenceConfiguration.readPreferences(store, false).vrPaletteRaiseToShow)
-        assertTrue(StreamSettingsMapper.read(store, false).paletteRaiseToShow)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
+        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).paletteRaiseToShow)
 
         // Hiding writes the new key checkbox_vr_palette_hidden = true
         PaletteStore.setPaletteHidden(store, true)
         assertTrue(PaletteStore.isPaletteHidden(store))
         assertFalse(PaletteStore.isRaiseToShowEnabled(store))
         assertTrue(store.getBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, false))
-        assertFalse(PreferenceConfiguration.readPreferences(store, false).vrPaletteRaiseToShow)
+        assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
 
         PaletteStore.setPaletteHidden(store, false)
         assertFalse(PaletteStore.isPaletteHidden(store))
@@ -1518,7 +1519,7 @@ class PaletteStateAndPersistenceTest {
             GlobalPaletteSettings(screenFovDeg = 15.0f, screenDistM = 12.0f),
         )
         val defaultStreamFov = com.limelight.binding.video.ScreenReadout.fovDegFromFlatWidth(3.0f, 3.0f)
-        val snapFar = StreamSettingsMapper.read(storeFar, isGen1Headset = false)
+        val snapFar = StreamSettingsMapper.read(storeFar, HeadsetProfile.STANDARD)
         assertEquals(30, snapFar.actualScreenDistanceDm) // PC streaming stays untouched at 3.0 m default
         assertEquals(defaultStreamFov, snapFar.screenFovDeg, 0.5f)  // PC streaming stays untouched at default
         val palFar = PaletteStore.readGlobal(storeFar)
@@ -1535,7 +1536,7 @@ class PaletteStateAndPersistenceTest {
         assertEquals(1.2f, palNearWide.screenDistM, 0.05f)
         assertEquals(105.0f, palNearWide.screenFovDeg, 1.5f)
         // PC streaming still unaffected!
-        val snapNear = StreamSettingsMapper.read(storeNearWide, isGen1Headset = false)
+        val snapNear = StreamSettingsMapper.read(storeNearWide, HeadsetProfile.STANDARD)
         assertEquals(30, snapNear.actualScreenDistanceDm)
         assertEquals(defaultStreamFov, snapNear.screenFovDeg, 0.5f)
 

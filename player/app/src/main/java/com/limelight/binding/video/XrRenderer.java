@@ -1380,7 +1380,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 // backend/thread/model override) is settled here before any of
                 // it is built. The test patterns run at the default model's size.
                 MidasDepthSource.Spec depthSpec = MidasDepthSource.specFor(prefs.vrDepthModel);
-                boolean gen1 = PreferenceConfiguration.isXr2Gen1Headset();
+                boolean gen1 = com.limelight.headset.Headsets.profile().xr2Gen1Depth;
                 MidasDepthSource.ResolvedRoute resolvedDepth =
                         MidasDepthSource.resolveSessionRoute(
                                 appContext, depthSpec, gen1, localMedia,
@@ -1433,6 +1433,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 String runtime = nativeGetRuntime(nativeCtx);
                 if (runtime != null) {
                     kept.putString(BugReport.RUNTIME_PREF, runtime);
+                    com.limelight.headset.Headsets.checkRuntime(runtime);
                 }
                 kept.apply();
                 // For the frame rate list, which can only ask the Android
@@ -2904,7 +2905,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // Gen 1 headsets, whose rooms draw at half size and which have the least
     // memory to spare.
     private static String[] roomAtlasFiles(int cell) {
-        String set = PreferenceConfiguration.isXr2Gen1Headset() ? "_lo" : "";
+        String set = com.limelight.headset.Headsets.profile().roomAtlasSet;
         switch (cell) {
             case ENV_CELL_HOME_THEATER: return new String[] { "home_theater" + set + "_0.atlas" };
             case ENV_CELL_GRAND_CINEMA: return new String[] { "grand_cinema" + set + "_0.atlas" };

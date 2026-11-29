@@ -4,6 +4,7 @@ import com.limelight.binding.video.DepthPresets
 import com.limelight.binding.video.EnvironmentIds
 import com.limelight.binding.video.XrShared
 import com.limelight.preferences.PreferenceConfiguration
+import com.limelight.headset.HeadsetProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,9 +19,9 @@ class StreamSettingsMapperTest {
      * Core invariant (review #2): every displayed value produced by StreamSettingsMapper.read
      * must exactly match the effective value read by PreferenceConfiguration.readPreferences.
      */
-    private fun assertExactParityWithPreferenceConfiguration(store: MapPrefsStore, isGen1: Boolean) {
-        val snap = StreamSettingsMapper.read(store, isGen1)
-        val cfg = PreferenceConfiguration.readPreferences(store, isGen1)
+    private fun assertExactParityWithPreferenceConfiguration(store: MapPrefsStore, headset: HeadsetProfile) {
+        val snap = StreamSettingsMapper.read(store, headset)
+        val cfg = PreferenceConfiguration.readPreferences(store, headset)
 
         assertEquals("width mismatch", cfg.width, snap.actualWidth)
         assertEquals("height mismatch", cfg.height, snap.actualHeight)
@@ -90,10 +91,10 @@ class StreamSettingsMapperTest {
     fun s1_freshStoreDefaultsSeparatelyCoverNonGen1AndGen1WithoutTautology() {
         // Non-Gen1 (e.g. Quest 3 / PICO 4 Ultra): literal expected defaults are 2560x1440 @ 90 fps
         val nonGen1Store = MapPrefsStore()
-        assertEquals("2560x1440", PreferenceConfiguration.defaultResolution(false))
-        assertEquals("90", PreferenceConfiguration.defaultFps(false))
-        val nonGen1Cfg = PreferenceConfiguration.readPreferences(nonGen1Store, false)
-        val nonGen1Ui = StreamSettingsMapper.read(nonGen1Store, isGen1Headset = false)
+        assertEquals("2560x1440", HeadsetProfile.STANDARD.defaultResolution)
+        assertEquals("90", HeadsetProfile.STANDARD.defaultFps)
+        val nonGen1Cfg = PreferenceConfiguration.readPreferences(nonGen1Store, HeadsetProfile.STANDARD)
+        val nonGen1Ui = StreamSettingsMapper.read(nonGen1Store, HeadsetProfile.STANDARD)
 
         assertEquals(2560, nonGen1Cfg.width)
         assertEquals(1440, nonGen1Cfg.height)
@@ -131,10 +132,10 @@ class StreamSettingsMapperTest {
 
         // Gen1 (e.g. PICO 4 / Quest 2): literal expected defaults are 2560x1440 @ 72 fps even with empty prefs!
         val gen1Store = MapPrefsStore()
-        assertEquals("2560x1440", PreferenceConfiguration.defaultResolution(true))
-        assertEquals("72", PreferenceConfiguration.defaultFps(true))
-        val gen1Cfg = PreferenceConfiguration.readPreferences(gen1Store, true)
-        val gen1Ui = StreamSettingsMapper.read(gen1Store, isGen1Headset = true)
+        assertEquals("2560x1440", HeadsetProfile.XR2_GEN1.defaultResolution)
+        assertEquals("72", HeadsetProfile.XR2_GEN1.defaultFps)
+        val gen1Cfg = PreferenceConfiguration.readPreferences(gen1Store, HeadsetProfile.XR2_GEN1)
+        val gen1Ui = StreamSettingsMapper.read(gen1Store, HeadsetProfile.XR2_GEN1)
 
         assertEquals(2560, gen1Cfg.width)
         assertEquals(1440, gen1Cfg.height)
@@ -154,17 +155,17 @@ class StreamSettingsMapperTest {
     fun s1_resetStreamingSettingsPreservesGen172FpsAndNonGen190Fps() {
         // PICO 4 (Gen1): user changed to 4K 90fps; reset MUST return to 72 fps (NOT 90 fps!)
         val gen1 = MapPrefsStore()
-        StreamSettingsMapper.setResolution(gen1, StreamResolution.R4K, isGen1 = true)
-        StreamSettingsMapper.setFps(gen1, StreamFps.FPS_90, isGen1 = true)
+        StreamSettingsMapper.setResolution(gen1, StreamResolution.R4K, HeadsetProfile.XR2_GEN1)
+        StreamSettingsMapper.setFps(gen1, StreamFps.FPS_90, HeadsetProfile.XR2_GEN1)
         StreamSettingsMapper.setCodec(gen1, StreamCodec.HEVC)
-        StreamSettingsMapper.setBitratePreset(gen1, BitratePreset.SHARP, isGen1 = true)
+        StreamSettingsMapper.setBitratePreset(gen1, BitratePreset.SHARP, HeadsetProfile.XR2_GEN1)
 
-        PreferenceConfiguration.resetStreamingSettings(gen1, true)
+        PreferenceConfiguration.resetStreamingSettings(gen1, HeadsetProfile.XR2_GEN1)
         assertEquals("72", gen1.getString(StreamSettingsMapper.KEY_FPS, null))
         assertEquals("2560x1440", gen1.getString(StreamSettingsMapper.KEY_RESOLUTION, null))
-        assertEquals(72, PreferenceConfiguration.readPreferences(gen1, true).fps)
-        assertEquals(2560, PreferenceConfiguration.readPreferences(gen1, true).width)
-        val gen1Snap = StreamSettingsMapper.read(gen1, isGen1Headset = true)
+        assertEquals(72, PreferenceConfiguration.readPreferences(gen1, HeadsetProfile.XR2_GEN1).fps)
+        assertEquals(2560, PreferenceConfiguration.readPreferences(gen1, HeadsetProfile.XR2_GEN1).width)
+        val gen1Snap = StreamSettingsMapper.read(gen1, HeadsetProfile.XR2_GEN1)
         assertEquals(StreamFps.FPS_72, gen1Snap.fps)
         assertEquals(72, gen1Snap.actualFps)
         assertFalse(gen1Snap.warn3dLag)
@@ -172,14 +173,14 @@ class StreamSettingsMapperTest {
 
         // Non-Gen1: user changed to 720p 60fps; reset MUST return to 90 fps
         val nonGen1 = MapPrefsStore()
-        StreamSettingsMapper.setResolution(nonGen1, StreamResolution.R720P, isGen1 = false)
-        StreamSettingsMapper.setFps(nonGen1, StreamFps.FPS_60, isGen1 = false)
+        StreamSettingsMapper.setResolution(nonGen1, StreamResolution.R720P, HeadsetProfile.STANDARD)
+        StreamSettingsMapper.setFps(nonGen1, StreamFps.FPS_60, HeadsetProfile.STANDARD)
 
-        PreferenceConfiguration.resetStreamingSettings(nonGen1, false)
+        PreferenceConfiguration.resetStreamingSettings(nonGen1, HeadsetProfile.STANDARD)
         assertEquals("90", nonGen1.getString(StreamSettingsMapper.KEY_FPS, null))
         assertEquals("2560x1440", nonGen1.getString(StreamSettingsMapper.KEY_RESOLUTION, null))
-        assertEquals(90, PreferenceConfiguration.readPreferences(nonGen1, false).fps)
-        val nonGen1Snap = StreamSettingsMapper.read(nonGen1, isGen1Headset = false)
+        assertEquals(90, PreferenceConfiguration.readPreferences(nonGen1, HeadsetProfile.STANDARD).fps)
+        val nonGen1Snap = StreamSettingsMapper.read(nonGen1, HeadsetProfile.STANDARD)
         assertEquals(StreamFps.FPS_90, nonGen1Snap.fps)
         assertEquals(90, nonGen1Snap.actualFps)
         assertTrue(nonGen1Snap.warn3dLag)
@@ -195,8 +196,8 @@ class StreamSettingsMapperTest {
         store.putString(StreamSettingsMapper.KEY_VIDEO_FORMAT, "forceav1")
         store.putInt(StreamSettingsMapper.KEY_BITRATE_KBPS, 42_000)
 
-        val snap = StreamSettingsMapper.read(store, isGen1Headset = false)
-        assertExactParityWithPreferenceConfiguration(store, isGen1 = false)
+        val snap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         assertNull("Unknown resolution must not be coerced to 1440p", snap.resolution)
         assertEquals(854, snap.actualWidth)
@@ -215,12 +216,12 @@ class StreamSettingsMapperTest {
 
         // Low custom FPS (30) should NOT trigger 3D lag warning
         store.putString(StreamSettingsMapper.KEY_FPS, "30")
-        val snap30 = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val snap30 = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertNull(snap30.fps)
         assertEquals(30, snap30.actualFps)
         assertEquals("30 fps", snap30.customFpsLabel)
         assertFalse(snap30.warn3dLag)
-        assertExactParityWithPreferenceConfiguration(store, isGen1 = false)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
     }
 
     @Test
@@ -240,22 +241,22 @@ class StreamSettingsMapperTest {
     fun fpsAndResolutionSyncUnlockFpsAndAutoBitrate() {
         val store = MapPrefsStore()
 
-        StreamSettingsMapper.setFps(store, StreamFps.FPS_90, isGen1 = false)
+        StreamSettingsMapper.setFps(store, StreamFps.FPS_90, HeadsetProfile.STANDARD)
         assertEquals("90", store.getString(StreamSettingsMapper.KEY_FPS, null))
         assertTrue(store.getBoolean(StreamSettingsMapper.KEY_UNLOCK_FPS, false))
-        assertTrue(StreamSettingsMapper.read(store, false).warn3dLag)
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).warn3dLag)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
-        StreamSettingsMapper.setFps(store, StreamFps.FPS_60, isGen1 = false)
+        StreamSettingsMapper.setFps(store, StreamFps.FPS_60, HeadsetProfile.STANDARD)
         assertFalse(store.getBoolean(StreamSettingsMapper.KEY_UNLOCK_FPS, true))
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         // Custom bitrate is preserved when changing resolution
         StreamSettingsMapper.setCustomBitrateMbps(store, 85)
         assertEquals(85_000, store.getInt(StreamSettingsMapper.KEY_BITRATE_KBPS, 0))
-        StreamSettingsMapper.setResolution(store, StreamResolution.R4K, isGen1 = false)
+        StreamSettingsMapper.setResolution(store, StreamResolution.R4K, HeadsetProfile.STANDARD)
         assertEquals(85_000, store.getInt(StreamSettingsMapper.KEY_BITRATE_KBPS, 0))
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         // Out-of-bounds custom bitrate clamps cleanly to [5, 150] Mbps
         StreamSettingsMapper.setCustomBitrateMbps(store, 1)
@@ -264,12 +265,12 @@ class StreamSettingsMapperTest {
         assertEquals(150_000, store.getInt(StreamSettingsMapper.KEY_BITRATE_KBPS, 0))
 
         // Switching back to SHARP recalculates from resolution + fps
-        StreamSettingsMapper.setBitratePreset(store, BitratePreset.SHARP, isGen1 = false)
+        StreamSettingsMapper.setBitratePreset(store, BitratePreset.SHARP, HeadsetProfile.STANDARD)
         val expectedSharp = StreamSettingsMapper.bitrateKbpsForPreset(
             BitratePreset.SHARP, StreamResolution.R4K, StreamFps.FPS_60, 150,
         )
         assertEquals(expectedSharp, store.getInt(StreamSettingsMapper.KEY_BITRATE_KBPS, 0))
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
     }
 
     @Test
@@ -279,31 +280,31 @@ class StreamSettingsMapperTest {
 
         StreamSettingsMapper.setDepthStrength(store, DepthStrength.OFF)
         assertEquals("off", store.getString(StreamSettingsMapper.KEY_DEPTH_SOURCE, null))
-        assertEquals(DepthStrength.OFF, StreamSettingsMapper.read(store, false).depthStrength)
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertEquals(DepthStrength.OFF, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).depthStrength)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         StreamSettingsMapper.setDepthStrength(store, DepthStrength.SOFT)
         assertEquals(PreferenceConfiguration.VR_DEPTH_SOURCE_ZIPDEPTH, store.getString(StreamSettingsMapper.KEY_DEPTH_SOURCE, null))
         assertEquals(DepthPresets.value(DepthPresets.COMFORT, defaultSep), store.getInt(StreamSettingsMapper.KEY_SEPARATION, -1))
-        assertEquals(DepthStrength.SOFT, StreamSettingsMapper.read(store, false).depthStrength)
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertEquals(DepthStrength.SOFT, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).depthStrength)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         StreamSettingsMapper.setDepthStrength(store, DepthStrength.STRONG)
         assertEquals(DepthPresets.value(DepthPresets.STRONG, defaultSep), store.getInt(StreamSettingsMapper.KEY_SEPARATION, -1))
-        assertEquals(DepthStrength.STRONG, StreamSettingsMapper.read(store, false).depthStrength)
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertEquals(DepthStrength.STRONG, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).depthStrength)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         // Environment syncs passthrough flag both ways
         StreamSettingsMapper.setEnvironment(store, VrEnvironmentPreset.PASSTHROUGH)
         assertEquals(PreferenceConfiguration.VR_ENV_PASSTHROUGH, store.getInt(StreamSettingsMapper.KEY_ENV_ID, -1))
         assertTrue(store.getBoolean(StreamSettingsMapper.KEY_PASSTHROUGH, false))
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         StreamSettingsMapper.setEnvironment(store, VrEnvironmentPreset.GRAND_CINEMA)
         assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, store.getInt(StreamSettingsMapper.KEY_ENV_ID, -1))
         assertFalse(store.getBoolean(StreamSettingsMapper.KEY_PASSTHROUGH, true))
-        assertEquals(VrEnvironmentPreset.GRAND_CINEMA, StreamSettingsMapper.read(store, false).environment)
-        assertExactParityWithPreferenceConfiguration(store, false)
+        assertEquals(VrEnvironmentPreset.GRAND_CINEMA, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).environment)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
 
         // Screen pose reset removes the stored pose key
         store.putString(StreamSettingsMapper.KEY_SCREEN_POSE, "1,2,3")
@@ -338,10 +339,10 @@ class StreamSettingsMapperTest {
         StreamSettingsMapper.setClickSound(store, false)
         StreamSettingsMapper.setFileLog(store, FileLogMode.VERBOSE)
 
-        assertExactParityWithPreferenceConfiguration(store, isGen1 = false)
-        assertExactParityWithPreferenceConfiguration(store, isGen1 = true)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.XR2_GEN1)
 
-        val snap = StreamSettingsMapper.read(store, isGen1Headset = false)
+        val snap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         assertEquals(StreamCodec.HEVC, snap.codec)
         assertEquals(MouseMode.ABSOLUTE, snap.mouseMode)
         assertFalse(snap.multiController)
@@ -353,12 +354,12 @@ class StreamSettingsMapperTest {
         assertEquals(XrShared.DEPTH_RATE_GEN1, store.getInt(StreamSettingsMapper.KEY_DEPTH_RATE, -1))
 
         StreamSettingsMapper.setDepthBackend(store, DepthBackendMode.GPU)
-        assertExactParityWithPreferenceConfiguration(store, isGen1 = false)
-        assertEquals(DepthBackendMode.GPU, StreamSettingsMapper.read(store, isGen1Headset = true).depthBackend)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+        assertEquals(DepthBackendMode.GPU, StreamSettingsMapper.read(store, HeadsetProfile.XR2_GEN1).depthBackend)
 
         store.putString(StreamSettingsMapper.KEY_DEPTH_BACKEND, "bogus")
-        assertExactParityWithPreferenceConfiguration(store, isGen1 = true)
-        assertEquals(DepthBackendMode.AUTO, StreamSettingsMapper.read(store, isGen1Headset = true).depthBackend)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.XR2_GEN1)
+        assertEquals(DepthBackendMode.AUTO, StreamSettingsMapper.read(store, HeadsetProfile.XR2_GEN1).depthBackend)
         assertFalse(snap.sharpening)
         assertTrue(snap.supersampling)
         assertEquals(ScreenSizePreset.GIANT, snap.screenSize)
@@ -384,58 +385,58 @@ class StreamSettingsMapperTest {
         val streaming = MapPrefsStore()
 
         // No crashes -> no prompt
-        assertNull(DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, isGen1 = true))
+        assertNull(DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, HeadsetProfile.XR2_GEN1))
 
         // Customize streaming settings on Gen1, then simulate 1 decoder crash
-        StreamSettingsMapper.setResolution(streaming, StreamResolution.R4K, isGen1 = true)
-        StreamSettingsMapper.setFps(streaming, StreamFps.FPS_90, isGen1 = true)
+        StreamSettingsMapper.setResolution(streaming, StreamResolution.R4K, HeadsetProfile.XR2_GEN1)
+        StreamSettingsMapper.setFps(streaming, StreamFps.FPS_90, HeadsetProfile.XR2_GEN1)
         StreamSettingsMapper.setCodec(streaming, StreamCodec.HEVC)
-        StreamSettingsMapper.setBitratePreset(streaming, BitratePreset.SHARP, isGen1 = true)
+        StreamSettingsMapper.setBitratePreset(streaming, BitratePreset.SHARP, HeadsetProfile.XR2_GEN1)
         tombstone.putInt(DecoderCrashRecovery.KEY_CRASH_COUNT, 1)
 
-        val p1 = DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, isGen1 = true)
+        val p1 = DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, HeadsetProfile.XR2_GEN1)
         assertNotNull(p1)
         assertEquals(1, p1!!.crashCount)
         assertFalse(p1.autoResetApplied)
-        assertEquals(StreamResolution.R4K, StreamSettingsMapper.read(streaming, isGen1Headset = true).resolution)
+        assertEquals(StreamResolution.R4K, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).resolution)
 
         // Acknowledging suppresses repeat prompt for the same crash count
         DecoderCrashRecovery.acknowledge(tombstone, 1)
-        assertNull(DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, isGen1 = true))
+        assertNull(DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, HeadsetProfile.XR2_GEN1))
 
         // Manual reset on Gen1 restores 72 fps (NOT 90 fps) and clears tombstone counters
         tombstone.putInt(DecoderCrashRecovery.KEY_CRASH_COUNT, 2)
-        DecoderCrashRecovery.resetDefaultsAndClear(tombstone, streaming, isGen1 = true)
+        DecoderCrashRecovery.resetDefaultsAndClear(tombstone, streaming, HeadsetProfile.XR2_GEN1)
         assertEquals(0, tombstone.getInt(DecoderCrashRecovery.KEY_CRASH_COUNT, -1))
-        assertEquals(StreamResolution.R1440P, StreamSettingsMapper.read(streaming, isGen1Headset = true).resolution)
-        assertEquals(72, PreferenceConfiguration.readPreferences(streaming, true).fps)
-        assertEquals(StreamFps.FPS_72, StreamSettingsMapper.read(streaming, isGen1Headset = true).fps)
-        assertEquals(StreamCodec.AUTO, StreamSettingsMapper.read(streaming, isGen1Headset = true).codec)
-        assertEquals(BitratePreset.AUTO, StreamSettingsMapper.read(streaming, isGen1Headset = true).bitratePreset)
+        assertEquals(StreamResolution.R1440P, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).resolution)
+        assertEquals(72, PreferenceConfiguration.readPreferences(streaming, HeadsetProfile.XR2_GEN1).fps)
+        assertEquals(StreamFps.FPS_72, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).fps)
+        assertEquals(StreamCodec.AUTO, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).codec)
+        assertEquals(BitratePreset.AUTO, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).bitratePreset)
 
         // 3rd consecutive crash on Gen1 automatically resets streaming settings back to 72 fps
-        StreamSettingsMapper.setResolution(streaming, StreamResolution.R4K, isGen1 = true)
-        StreamSettingsMapper.setFps(streaming, StreamFps.FPS_90, isGen1 = true)
+        StreamSettingsMapper.setResolution(streaming, StreamResolution.R4K, HeadsetProfile.XR2_GEN1)
+        StreamSettingsMapper.setFps(streaming, StreamFps.FPS_90, HeadsetProfile.XR2_GEN1)
         StreamSettingsMapper.setCodec(streaming, StreamCodec.HEVC)
         tombstone.putInt(DecoderCrashRecovery.KEY_CRASH_COUNT, 3)
 
-        val p3First = DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, isGen1 = true)
+        val p3First = DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, HeadsetProfile.XR2_GEN1)
         assertNotNull(p3First)
         assertTrue(p3First!!.autoResetApplied)
-        assertEquals(StreamResolution.R1440P, StreamSettingsMapper.read(streaming, isGen1Headset = true).resolution)
-        assertEquals(72, PreferenceConfiguration.readPreferences(streaming, true).fps)
-        assertEquals(StreamFps.FPS_72, StreamSettingsMapper.read(streaming, isGen1Headset = true).fps)
+        assertEquals(StreamResolution.R1440P, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).resolution)
+        assertEquals(72, PreferenceConfiguration.readPreferences(streaming, HeadsetProfile.XR2_GEN1).fps)
+        assertEquals(StreamFps.FPS_72, StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).fps)
 
         // M3: Before dismissing the card, user picks 4K in Settings and returns to Cast (another onStart).
         // Auto-reset MUST NOT run a second time for crashCount=3!
-        StreamSettingsMapper.setResolution(streaming, StreamResolution.R4K, isGen1 = true)
-        val p3Repeat = DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, isGen1 = true)
+        StreamSettingsMapper.setResolution(streaming, StreamResolution.R4K, HeadsetProfile.XR2_GEN1)
+        val p3Repeat = DecoderCrashRecovery.checkAndPrepare(tombstone, streaming, HeadsetProfile.XR2_GEN1)
         assertNotNull("Card should remain visible until user dismisses it", p3Repeat)
         assertTrue(p3Repeat!!.autoResetApplied)
         assertEquals(
             "M3: Repeated onStart must NOT re-reset settings for the same crashCount",
             StreamResolution.R4K,
-            StreamSettingsMapper.read(streaming, isGen1Headset = true).resolution,
+            StreamSettingsMapper.read(streaming, HeadsetProfile.XR2_GEN1).resolution,
         )
     }
 
@@ -454,8 +455,8 @@ class StreamSettingsMapperTest {
     @Test
     fun g5bPaletteRaiseToShowAndDebugPokeRoundTripWithPreferenceConfiguration() {
         val store = MapPrefsStore()
-        val defSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
-        val defCfg = PreferenceConfiguration.readPreferences(store, false)
+        val defSnap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
+        val defCfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
         assertTrue("Raise-to-show defaults ON per §6.3", defSnap.paletteRaiseToShow)
         assertTrue(defCfg.vrPaletteRaiseToShow)
         assertFalse("Debug controller poke defaults OFF per §6.3", defSnap.debugPalettePoke)
@@ -469,8 +470,8 @@ class StreamSettingsMapperTest {
         StreamSettingsMapper.setDebugPalettePoke(store, true)
         StreamSettingsMapper.setDebugPaletteHandRaise(store, true)
         StreamSettingsMapper.setDebugPaletteHandPoke(store, true)
-        val updatedSnap = StreamSettingsMapper.read(store, isGen1Headset = false)
-        val updatedCfg = PreferenceConfiguration.readPreferences(store, false)
+        val updatedSnap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
+        val updatedCfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
         assertFalse(updatedSnap.paletteRaiseToShow)
         assertFalse(updatedCfg.vrPaletteRaiseToShow)
         assertTrue(store.getBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, false))
@@ -484,7 +485,7 @@ class StreamSettingsMapperTest {
         // A8: Legacy raise-to-show=false key on an upgraded install never leaves palette hidden
         val upgraded = MapPrefsStore()
         upgraded.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
-        assertTrue(StreamSettingsMapper.read(upgraded, isGen1Headset = false).paletteRaiseToShow)
-        assertTrue(PreferenceConfiguration.readPreferences(upgraded, false).vrPaletteRaiseToShow)
+        assertTrue(StreamSettingsMapper.read(upgraded, HeadsetProfile.STANDARD).paletteRaiseToShow)
+        assertTrue(PreferenceConfiguration.readPreferences(upgraded, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
     }
 }
