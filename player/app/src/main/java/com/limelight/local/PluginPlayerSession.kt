@@ -86,6 +86,7 @@ object PluginPlayerLaunch {
         startMs: Long = 0L,
         durationMs: Long? = null,
         parentId: String? = null,
+        stereoHint: StereoHint = StereoHint.MONO,
     ): Intent {
         val intent = Intent(context, LocalPlayerXR::class.java)
             .putExtra(LocalPlayerXR.EXTRA_PLUGIN_INSTANCE_ID, instanceId)
@@ -100,6 +101,11 @@ object PluginPlayerLaunch {
         }
         if (!parentId.isNullOrBlank()) {
             intent.putExtra(LocalPlayerXR.EXTRA_PARENT_ID, parentId)
+        }
+        // The item's 3D tag from the wall (a VR180 badge plays round from its first frame);
+        // the plugin's own media hint, once loaded, goes over it
+        if (stereoHint != StereoHint.MONO) {
+            intent.putExtra(LocalPlayerXR.EXTRA_STEREO_HINT, stereoHint.name)
         }
         return intent
     }
@@ -1230,10 +1236,21 @@ class PluginPlayerSession(
             strings: StringLookup,
             mediaName: String?,
         ): PlayerErrorUi? {
-            val rendererMime = (error as? ExoPlaybackException)
+            val renderer = (error as? ExoPlaybackException)
                 ?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }
-                ?.rendererFormat?.sampleMimeType
+            val rendererFormat = renderer?.rendererFormat
+            val rendererMime = rendererFormat?.sampleMimeType
             val c = PlaybackFormatErrors.classify(error.errorCode, rendererMime)
+            // An 8K (or a 5.7K VR film) past the decoder: say how big it is, so a smaller
+            // version is the thing to try
+            if (renderer != null && rendererFormat != null && PlaybackFormatErrors.isOversizeVideo(
+                    c.kind, rendererFormat.width, rendererFormat.height, renderer.rendererFormatSupport)
+            ) {
+                return PlayerErrorUi(
+                    reason = strings.get(R.string.player_error_video_too_large, rendererFormat.width, rendererFormat.height),
+                    canRetry = false,
+                )
+            }
             fun named(withName: Int, without: Int) =
                 c.codecName?.takeIf { it.isNotEmpty() }?.let { strings.get(withName, it) } ?: strings.get(without)
             return when (c.kind) {

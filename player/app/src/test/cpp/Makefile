@@ -14,7 +14,8 @@ TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/tes
          $(OUT)/test_layout $(OUT)/test_audio $(OUT)/test_rate $(OUT)/test_gate \
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
-         $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay
+         $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay \
+         $(OUT)/test_immersive
 
 # The FFmpeg decoder's channel matrix against a real libswresample, where the
 # machine has one (brew install ffmpeg, apt install libswresample-dev)
@@ -35,6 +36,11 @@ endif
 $(OUT)/test_math: test_math.c check.h $(SRC)/xr_math.c $(SRC)/xr_math.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_math.c $(SRC)/xr_math.c -lm
+
+$(OUT)/test_immersive: test_immersive.c check.h $(SRC)/xr_immersive_math.c \
+                       $(SRC)/xr_immersive_math.h $(SRC)/xr_shared.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_immersive.c $(SRC)/xr_immersive_math.c -lm
 
 $(OUT)/test_depthmap: test_depthmap.c check.h $(SRC)/xr_depthmap.c $(SRC)/xr_depthmap.h \
                       $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h $(SRC)/xr_shared.h

@@ -10,24 +10,8 @@ const char* const VERTEX_SRC =
     "    v_plain = a_texcoord.xy;\n"
     "}\n";
 
-// The picture grade, the same sums as pictureGradeApply in xr_grade.c, shared
-// by the warp and the frame colour sample so the glow and the room's light
-// follow the graded picture. u_grade is the offset, the contrast gain, the
-// exponent (one over the gamma) and the saturation. Each shader only calls it
-// behind u_gradeOn, a branch on a uniform, so a picture left as streamed
-// costs nothing. The video's conversion to RGB can land a little under black
-// or over white, which the screen shows as black or white, so that is what
-// gets graded: lifted, it would come up darker than black does.
-#define GRADE_GLSL \
-    "uniform float u_gradeOn;\n" \
-    "uniform vec4 u_grade;\n" \
-    "vec3 grade(vec3 c) {\n" \
-    "    c = clamp(c, 0.0, 1.0);\n" \
-    "    c = clamp((c - 0.5) * u_grade.y + 0.5 + u_grade.x, 0.0, 1.0);\n" \
-    "    c = pow(c, vec3(u_grade.z));\n" \
-    "    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n" \
-    "    return clamp(mix(vec3(l), c, u_grade.w), 0.0, 1.0);\n" \
-    "}\n"
+// GRADE_GLSL, the picture grade, is in xr_shaders.h for the passes elsewhere
+// that sample the frame too
 
 // Gather warp. Each output pixel samples the color frame shifted by a
 // disparity derived from the depth map. u_disparity is signed per eye and

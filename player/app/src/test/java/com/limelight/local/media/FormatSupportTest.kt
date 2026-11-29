@@ -1,5 +1,6 @@
 package com.limelight.local.media
 
+import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
 import com.limelight.local.media.PlaybackFormatErrors.Kind
 import org.junit.Assert.assertEquals
@@ -197,5 +198,29 @@ class FormatSupportTest {
         assertNull(PlaybackFormatErrors.undecodableAudio(emptyList()))
         assertEquals("DTS:X", PlaybackFormatErrors.undecodableAudio(listOf(MimeTypes.AUDIO_DTS_X to false)))
         assertNull(PlaybackFormatErrors.undecodableAudio(listOf(MimeTypes.AUDIO_DTS_X to false, MimeTypes.AUDIO_AAC to true)))
+    }
+
+    @Test
+    fun aPictureTooBigForTheDecoder() {
+        val p = PlaybackFormatErrors
+        // The decoder said it is beyond it, on a frame past 4K
+        assertTrue(p.isOversizeVideo(Kind.VIDEO_EXCEEDS_CAPABILITIES, 7680, 4320, C.FORMAT_HANDLED))
+        assertTrue(p.isOversizeVideo(Kind.VIDEO_EXCEEDS_CAPABILITIES, 5760, 2880, C.FORMAT_EXCEEDS_CAPABILITIES))
+        // A 4K that is too fast keeps the codec's 分辨率或帧率 message
+        assertFalse(p.isOversizeVideo(Kind.VIDEO_EXCEEDS_CAPABILITIES, 3840, 2160, C.FORMAT_EXCEEDS_CAPABILITIES))
+        // A decoder that would not start on it, taken to be beyond itself or to handle it
+        assertTrue(p.isOversizeVideo(Kind.VIDEO_UNSUPPORTED, 7680, 3840, C.FORMAT_EXCEEDS_CAPABILITIES))
+        assertTrue(p.isOversizeVideo(Kind.VIDEO_UNSUPPORTED, 7680, 3840, C.FORMAT_HANDLED))
+        // A codec nothing here decodes is named, whatever its size
+        assertFalse(p.isOversizeVideo(Kind.VIDEO_UNSUPPORTED, 7680, 3840, C.FORMAT_UNSUPPORTED_SUBTYPE))
+        assertFalse(p.isOversizeVideo(Kind.VIDEO_UNSUPPORTED, 7680, 3840, C.FORMAT_UNSUPPORTED_TYPE))
+        // Failed part way: only on a decoder the renderer took to be beyond itself
+        assertTrue(p.isOversizeVideo(Kind.VIDEO_DECODING_FAILED, 7680, 4320, C.FORMAT_EXCEEDS_CAPABILITIES))
+        assertFalse(p.isOversizeVideo(Kind.VIDEO_DECODING_FAILED, 7680, 4320, C.FORMAT_HANDLED))
+        // Not a video error, or no size
+        assertFalse(p.isOversizeVideo(Kind.AUDIO_UNDECODABLE, 7680, 4320, C.FORMAT_EXCEEDS_CAPABILITIES))
+        assertFalse(p.isOversizeVideo(Kind.OTHER, 7680, 4320, C.FORMAT_EXCEEDS_CAPABILITIES))
+        assertFalse(p.isOversizeVideo(Kind.VIDEO_EXCEEDS_CAPABILITIES, 0, 4320, C.FORMAT_EXCEEDS_CAPABILITIES))
+        assertFalse(p.isOversizeVideo(Kind.VIDEO_EXCEEDS_CAPABILITIES, -1, -1, C.FORMAT_EXCEEDS_CAPABILITIES))
     }
 }

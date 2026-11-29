@@ -133,6 +133,10 @@ void ambiEffective(XrCtx* ctx, int* on, float* level) {
         enabled = ctx->ambiOverride > 0;
         value = ctx->ambiOverride / 100.0f;
     }
+    // Round the viewer there is no screen for it to glow round
+    if (immersiveActive(ctx)) {
+        enabled = 0;
+    }
     *on = enabled;
     *level = value;
 }

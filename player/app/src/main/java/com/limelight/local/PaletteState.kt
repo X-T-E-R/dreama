@@ -30,7 +30,17 @@ import kotlin.math.tan
 enum class StereoSourceFormat(val nativeCode: Int) {
     AUTO(XrShared.STEREO_SRC_AUTO),
     SBS(XrShared.STEREO_SRC_SBS),
-    OU(XrShared.STEREO_SRC_OU);
+    OU(XrShared.STEREO_SRC_OU),
+    /** A VR180 equirect, put round the viewer rather than on the screen (ImmersiveFormat.kt) */
+    VR180(XrShared.STEREO_SRC_VR180),
+    /** A VR360 equirect, likewise */
+    VR360(XrShared.STEREO_SRC_VR360);
+
+    /** Round the viewer rather than on the screen */
+    val isImmersive: Boolean get() = this == VR180 || this == VR360
+
+    /** The code the flat screen's stereo pass takes: a round picture is not on the screen, so AUTO */
+    val flatNativeCode: Int get() = if (isImmersive) AUTO.nativeCode else nativeCode
 
     companion object {
         fun fromCode(code: Int): StereoSourceFormat =
@@ -295,6 +305,8 @@ data class VideoPaletteOverrides(
     val audioId: String? = null,
     val strengthNoticeShown: Boolean = false,
     val subtitleOffsetMs: Long = 0L,
+    /** How a 180° / 360° picture's eyes are packed, when the viewer chose it (null = 自动) */
+    val immersiveLayout: ImmersiveLayout? = null,
 )
 
 /** Global persisted palette settings (shared across videos & synced with 2D Settings). */
@@ -313,6 +325,10 @@ data class GlobalPaletteSettings(
     val screenGiant: Boolean = false,
     val giantPrevFovDeg: Float = 50f,
     val giantPrevDistM: Float = 3.0f,
+    // The 3D tab's 显示方式 with the picture round the viewer: 兼容 (true) draws the sphere in the
+    // player's own pass instead of handing it to the headset's compositor, for a headset that
+    // takes the sphere and shows nothing. Kept for the device, for every round film.
+    val immersiveOwnPass: Boolean = false,
     val environment: PaletteEnvironment = PaletteEnvironment.PASSTHROUGH,
     val danmakuOn: Boolean = true,
     val danmakuArea: DanmakuArea = DanmakuArea.HALF,
@@ -528,6 +544,10 @@ class PaletteController(
         private set
     var defaultSourceFormat: StereoSourceFormat = StereoSourceFormat.AUTO
         private set
+    /** What 自动 picks for this video's picture: the 片源, and a round picture's packing */
+    var sourceShape: SourceShapeDefaults = SourceShapeDefaults()
+        private set
+    var immersiveStrings: ImmersiveStrings = ImmersiveStrings()
     var defaultSubtitleId: String? = null
         private set
     var defaultAudioId: String? = null
@@ -550,7 +570,9 @@ class PaletteController(
 
     /** Effective 3D strength (OFF when AI depth model failed in AUTO mode so UI matches actual flat output). */
     val effectiveStrength: DepthStrength
-        get() = if (depthModelUnavailable && effectiveSourceFormat == StereoSourceFormat.AUTO) {
+        get() = if (effectiveSourceFormat.isImmersive ||
+            depthModelUnavailable && effectiveSourceFormat == StereoSourceFormat.AUTO
+        ) {
             DepthStrength.OFF
         } else {
             video.strength ?: global.defaultStrength
@@ -558,11 +580,30 @@ class PaletteController(
 
     /** Why 3D strength row is disabled right now, or null if adjustable. */
     val strengthDisabledMessage: String?
-        get() = if (depthModelUnavailable && effectiveSourceFormat == StereoSourceFormat.AUTO) {
+        get() = if (effectiveSourceFormat.isImmersive) {
+            immersiveStrings.strengthReason
+        } else if (depthModelUnavailable && effectiveSourceFormat == StereoSourceFormat.AUTO) {
             strings.depthModelUnavailableReason
         } else {
             null
         }
+
+    /** The picture is round the viewer (a 180° / 360° 片源) rather than on the screen */
+    val immersiveActive: Boolean
+        get() = effectiveSourceFormat.isImmersive
+
+    /** The packing 自动 gives the current round 片源 */
+    val defaultImmersiveLayout: ImmersiveLayout
+        get() = sourceShape.layoutFor(effectiveSourceFormat)
+
+    /** The round picture's packing: the viewer's choice for this video, else 自动's */
+    val effectiveImmersiveLayout: ImmersiveLayout
+        get() = video.immersiveLayout ?: defaultImmersiveLayout
+
+    /** What the renderer is asked to show: round, and how, or the flat screen */
+    fun immersiveMode(): ImmersiveMode =
+        if (immersiveActive) ImmersiveMode.of(effectiveSourceFormat, effectiveImmersiveLayout)
+        else ImmersiveMode.FLAT
 
     /** Effective stereo source format (explicit per-video override, else plugin/container hint, else AUTO). */
     val effectiveSourceFormat: StereoSourceFormat
@@ -844,19 +885,26 @@ class PaletteController(
 
     /** Why screen size is disabled right now (3D theater room fixes screen to wall), or null if enabled. */
     val screenSizeDisabledMessage: String?
-        get() = if (global.environment == PaletteEnvironment.THEATER) strings.screenSizeDisabledInRoom else null
+        get() = if (immersiveActive) immersiveStrings.screenReason
+            else if (global.environment == PaletteEnvironment.THEATER) strings.screenSizeDisabledInRoom else null
 
     /** Why screen distance is disabled right now (3D theater room fixes screen to wall), or null if enabled. */
     val screenDistDisabledMessage: String?
-        get() = if (global.environment == PaletteEnvironment.THEATER) strings.screenDistDisabledInRoom else null
+        get() = if (immersiveActive) immersiveStrings.screenReason
+            else if (global.environment == PaletteEnvironment.THEATER) strings.screenDistDisabledInRoom else null
 
     /** Why curvature is disabled right now, or null if enabled. */
     val curvatureDisabledMessage: String?
         get() = when {
+            immersiveActive -> immersiveStrings.screenReason
             global.environment == PaletteEnvironment.THEATER -> strings.curveDisabledInRoom
             !cylinderSupported -> strings.curveUnsupportedHeadset
             else -> null
         }
+
+    /** Why the environment row is disabled right now (a round picture puts the room away), or null. */
+    val environmentDisabledMessage: String?
+        get() = if (immersiveActive) immersiveStrings.environmentReason else null
 
     // ---- 清晰度 row (plugin playback only; see SubtitleTabLayout) ----
 
@@ -1041,6 +1089,16 @@ class PaletteController(
     }
 
     /**
+     * As [seedDefaultSourceFormat], from all that is known about the picture so far
+     * ([SourceShape.resolve]); seeded again as more is learnt (the container's own metadata once
+     * the tracks are read). The viewer's choices for the video stay on top.
+     */
+    fun seedSourceShape(defaults: SourceShapeDefaults) {
+        sourceShape = defaults
+        defaultSourceFormat = defaults.format
+    }
+
+    /**
      * Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg,
      * 0.5..40 m). Moved off the 巨幕 preset's size or distance, the chip goes off where it is.
      */
@@ -1074,7 +1132,10 @@ class PaletteController(
         val defaultConvPct = com.limelight.preferences.PreferenceConfiguration.defaultConvergence(depthModel)
         val strength = effectiveStrength
         val srcFmt = effectiveSourceFormat
-        val on = if (srcFmt != StereoSourceFormat.AUTO) {
+        val on = if (srcFmt.isImmersive) {
+            // Round the viewer as the file has it: nothing for the screen's stereo pass to do
+            false
+        } else if (srcFmt != StereoSourceFormat.AUTO) {
             // Native SBS/OU never relies on the depth model; stays stereo even if depthGaveUp
             true
         } else {
@@ -1289,6 +1350,7 @@ class PaletteController(
     fun isRowAdjustable(tab: Int, page: Int, row: Int): Boolean = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
             0 -> strengthDisabledMessage == null
+            // 3: 层次 on the screen, 显示方式 round the viewer
             1, 2, 3 -> true
             else -> false
         }
@@ -1296,7 +1358,7 @@ class PaletteController(
             0 -> screenSizeDisabledMessage == null
             1 -> screenDistDisabledMessage == null
             2 -> curvatureDisabledMessage == null
-            3 -> true
+            3 -> environmentDisabledMessage == null
             else -> false
         }
         XrShared.PALETTE_TAB_DANMAKU -> when {
@@ -1351,15 +1413,17 @@ class PaletteController(
         XrShared.PALETTE_TAB_3D -> when (row) {
             0 -> strengthDisabledMessage == null && effectiveStrength != global.defaultStrength
             1 -> effectiveSourceFormat != defaultSourceFormat
-            2 -> !global.floatAuto || global.floatPct != DanmakuSettings.DEFAULT_FLOAT_PCT
-            3 -> global.depthLayer != DepthLayerLevel.OFF
+            2 -> if (immersiveActive) effectiveImmersiveLayout != defaultImmersiveLayout
+                else !global.floatAuto || global.floatPct != DanmakuSettings.DEFAULT_FLOAT_PCT
+            3 -> if (immersiveActive) global.immersiveOwnPass
+                else global.depthLayer != DepthLayerLevel.OFF
             else -> false
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
             0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > 0.4f
             1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
             2 -> curvatureDisabledMessage == null && global.screenCurvaturePct != 0
-            3 -> global.environment != PaletteEnvironment.PASSTHROUGH
+            3 -> environmentDisabledMessage == null && global.environment != PaletteEnvironment.PASSTHROUGH
             else -> false
         }
         XrShared.PALETTE_TAB_DANMAKU -> when {
@@ -1522,7 +1586,11 @@ class PaletteController(
             changed = true,
             danmakuChanged = true,
             hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-            toastMessage = if (next) strings.toastDanmakuOn else strings.toastDanmakuOff,
+            toastMessage = when {
+                next && immersiveActive -> immersiveStrings.toastDanmakuHidden
+                next -> strings.toastDanmakuOn
+                else -> strings.toastDanmakuOff
+            },
             saveGlobalSettings = true,
         )
     }
@@ -1813,7 +1881,16 @@ class PaletteController(
             XrShared.PALETTE_TAB_3D -> when (row) {
                 0 -> setStrength(DepthStrength.entries.getOrElse(chipIdx) { DepthStrength.STANDARD })
                 1 -> setSourceFormat(StereoSourceFormat.entries.getOrElse(chipIdx) { StereoSourceFormat.AUTO })
-                3 -> setDepthLayer(DepthLayerLevel.fromOrdinal(chipIdx))
+                2 -> if (immersiveActive) {
+                    setImmersiveLayout(ImmersiveLayout.entries.getOrElse(chipIdx) { ImmersiveLayout.MONO })
+                } else {
+                    PaletteActionResult()
+                }
+                3 -> if (immersiveActive) {
+                    setImmersiveOwnPass(chipIdx == 1)
+                } else {
+                    setDepthLayer(DepthLayerLevel.fromOrdinal(chipIdx))
+                }
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SCREEN -> if (row == 3) {
@@ -1880,8 +1957,20 @@ class PaletteController(
                     if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
                     else setSourceFormat(StereoSourceFormat.entries[next])
                 }
-                2 -> stepFloatSlider(steps)
-                3 -> {
+                2 -> if (immersiveActive) {
+                    val cur = effectiveImmersiveLayout.ordinal
+                    val next = (cur + steps).coerceIn(0, ImmersiveLayout.entries.lastIndex)
+                    if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                    else setImmersiveLayout(ImmersiveLayout.entries[next])
+                } else {
+                    stepFloatSlider(steps)
+                }
+                3 -> if (immersiveActive) {
+                    // 标准 on the left, 兼容 on the right
+                    val want = steps > 0
+                    if (want == global.immersiveOwnPass) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                    else setImmersiveOwnPass(want)
+                } else {
                     val cur = global.depthLayer.ordinal
                     val next = (cur + steps).coerceIn(0, DepthLayerLevel.entries.lastIndex)
                     if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
@@ -1990,7 +2079,7 @@ class PaletteController(
         if (!isRowAdjustable(activeTab, activePage, row)) return PaletteActionResult()
         val localX = px - XrShared.PALETTE_ROW_X
         return when (activeTab) {
-            XrShared.PALETTE_TAB_3D -> if (row == 2) {
+            XrShared.PALETTE_TAB_3D -> if (row == 2 && !immersiveActive) {
                 val frac = ((localX - XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X) /
                     XrShared.PALETTE_FLOAT_SLIDER_W.toFloat()).coerceIn(0f, 1f)
                 setFloatSliderNormalized(frac)
@@ -2114,7 +2203,16 @@ class PaletteController(
                         saveVideoOverrides = true,
                     )
                 }
-                2 -> {
+                2 -> if (immersiveActive) {
+                    video = video.copy(immersiveLayout = null)
+                    PaletteActionResult(
+                        changed = true,
+                        sourceFormatChanged = true,
+                        hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                        clickSound = true,
+                        saveVideoOverrides = true,
+                    )
+                } else {
                     global = global.copy(
                         floatAuto = true,
                         floatPct = DanmakuSettings.DEFAULT_FLOAT_PCT,
@@ -2131,14 +2229,14 @@ class PaletteController(
                         saveGlobalSettings = true,
                     )
                 }
-                3 -> setDepthLayer(DepthLayerLevel.OFF)
+                3 -> if (immersiveActive) setImmersiveOwnPass(false) else setDepthLayer(DepthLayerLevel.OFF)
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SCREEN -> when (row) {
                 0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
                 1 -> if (screenDistDisabledMessage == null) setScreenDist(DEFAULT_DIST_M, hitDetent = true) else PaletteActionResult()
                 2 -> if (curvatureDisabledMessage == null) setScreenCurvature(0) else PaletteActionResult()
-                3 -> setEnvironment(PaletteEnvironment.PASSTHROUGH)
+                3 -> if (environmentDisabledMessage == null) setEnvironment(PaletteEnvironment.PASSTHROUGH) else PaletteActionResult()
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_DANMAKU -> when (danmakuPage) {
@@ -2258,6 +2356,19 @@ class PaletteController(
         )
     }
 
+    // A round picture's packing, kept for this video; 自动's own packing clears the choice
+    private fun setImmersiveLayout(value: ImmersiveLayout): PaletteActionResult {
+        if (value == effectiveImmersiveLayout) return PaletteActionResult()
+        video = video.copy(immersiveLayout = if (value == defaultImmersiveLayout) null else value)
+        return PaletteActionResult(
+            changed = true,
+            sourceFormatChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            saveVideoOverrides = true,
+        )
+    }
+
     private fun toggleFloatAuto(): PaletteActionResult {
         global = global.copy(floatAuto = !global.floatAuto)
         return PaletteActionResult(
@@ -2294,6 +2405,19 @@ class PaletteController(
             floatOrLayerChanged = true,
             hapticKind = if (isDetent) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
             toastMessage = formatFloatToast(),
+            saveGlobalSettings = true,
+        )
+    }
+
+    // 显示方式 round the viewer: kept for the device; the session takes it with the stereo
+    private fun setImmersiveOwnPass(value: Boolean): PaletteActionResult {
+        if (value == global.immersiveOwnPass) return PaletteActionResult()
+        global = global.copy(immersiveOwnPass = value)
+        return PaletteActionResult(
+            changed = true,
+            stereoChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
             saveGlobalSettings = true,
         )
     }
@@ -2949,6 +3073,10 @@ class PaletteController(
                 mixInt(effectiveStrength.ordinal)
                 mixInt(effectiveSourceFormat.ordinal)
                 mixInt(defaultSourceFormat.ordinal)
+                mixInt(effectiveImmersiveLayout.ordinal)
+                mixInt(defaultImmersiveLayout.ordinal)
+                mixBool(immersiveActive)
+                mixBool(global.immersiveOwnPass)
                 mixInt(global.defaultStrength.ordinal)
                 mixBool(global.floatAuto)
                 mixInt(global.floatPct)
@@ -3041,7 +3169,7 @@ class PaletteController(
     internal fun rowKind(tab: Int, page: Int, row: Int): RowControlKind = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
             0, 1, 3 -> RowControlKind.CHIPS
-            2 -> RowControlKind.FLOAT_SLIDER
+            2 -> if (immersiveActive) RowControlKind.CHIPS else RowControlKind.FLOAT_SLIDER
             else -> RowControlKind.NONE
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
@@ -3103,8 +3231,10 @@ class PaletteController(
 
     internal fun chipCount(tab: Int, page: Int, row: Int): Int = when (tab) {
         XrShared.PALETTE_TAB_3D -> when (row) {
-            0, 3 -> 4
-            1 -> 3
+            0 -> 4
+            1 -> StereoSourceFormat.entries.size // 自动 / 左右 / 上下 / 180° / 360°
+            3 -> if (immersiveActive) 2 else 4 // 标准 / 兼容, or the four 层次
+            2 -> if (immersiveActive) ImmersiveLayout.entries.size else 0 // 单眼 / 左右 / 上下
             else -> 0
         }
         XrShared.PALETTE_TAB_SCREEN -> if (row == 3) 4 else 0
@@ -3179,7 +3309,9 @@ class PaletteController(
         /** Effective per-eye display aspect (width / height), matching native paletteVideoHeightOverWidth. */
         @JvmStatic
         fun effectiveVideoAspect(videoW: Int, videoH: Int, format: StereoSourceFormat): Float {
-            if (videoW <= 0 || videoH <= 0) return 16f / 9f
+            // A round picture has no screen: the subtitles and the bar go by a 16:9 panel nobody
+            // sees, the one the renderer places them against (screenHOverW)
+            if (videoW <= 0 || videoH <= 0 || format.isImmersive) return 16f / 9f
             val raw = videoW.toFloat() / videoH.toFloat()
             return when {
                 format == StereoSourceFormat.SBS && raw >= FULL_SBS_MIN_RATIO -> raw * 0.5f

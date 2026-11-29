@@ -342,6 +342,7 @@ Release builds leave all of that out.
 - `debug.dreama.dm.projmip` (default `1`): `0` skips `glGenerateMipmap` on danmaku `projSrcTex` and uses `GL_LINEAR`.
 - `debug.dreama.warp.sepclamp` (default `1`): `1` clamps rendered warp separation (`sepEff`) per frame for depth-warp 3D only (never native SBS/OU sources) to prevent uncrossed divergence past `0.85 × IPD` and angular disparity past `1.0°` (~300 ms smoothing applies only to clamp-limit transitions, while unclamped slider drags snap immediately; palette slider/readout stays at the user's requested separation); `0` disables clamping.
 - `debug.dreama.layer.sampling` (default `auto`): `auto | super | sharp | none`, applied to the video composition layer only and logged at session start (`super` enables `XR_FB_composition_layer_settings` normal super-sampling with sharpening off).
+- `debug.dreama.immersive.path` (default `0`): how a VR180 / VR360 picture goes up. `0` auto (the `XR_KHR_composition_layer_equirect2` layer where the runtime offers it and accepts it, else our own sphere pass), `1` the equirect2 layer (still only where offered), `2` always our own pass. Read as immersive playback turns on; see `docs/technical-notes.md`, 全景片.
 
 The APK is about 98 MB. Most of it is the depth models (ZipDepth for the GPU, its int8 copy for the
 CPU, and MiDaS, which alone is about a third of the APK), the three rooms with their textures at

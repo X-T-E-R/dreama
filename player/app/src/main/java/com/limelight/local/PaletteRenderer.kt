@@ -200,17 +200,34 @@ class PaletteRenderer {
                 c.effectiveStrength.ordinal, enabled = true,
             )
         }
+        val imm = c.immersiveStrings
         drawChipsRow(
             c, 1, s.row3dSource,
-            arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu),
+            arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu, imm.source180, imm.source360),
             c.effectiveSourceFormat.ordinal, enabled = true,
         )
-        drawFloatRow(c, 2, s.row3dFloat)
-        drawChipsRow(
-            c, 3, s.row3dLayer,
-            arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
-            c.global.depthLayer.ordinal, enabled = true,
-        )
+        if (c.immersiveActive) {
+            // A round picture: how its eyes are packed, in place of the danmaku's float
+            drawChipsRow(
+                c, 2, imm.rowLayout,
+                arrayOf(imm.layoutMono, imm.layoutSbs, imm.layoutOu),
+                c.effectiveImmersiveLayout.ordinal, enabled = true,
+            )
+            // How it goes up, with the way out for a headset that shows it wrong or not at all
+            drawChipsRowWithHint(
+                c, imm.rowDisplay,
+                arrayOf(imm.displayStandard, imm.displayCompat),
+                if (c.global.immersiveOwnPass) 1 else 0,
+                imm.displayHint,
+            )
+        } else {
+            drawFloatRow(c, 2, s.row3dFloat)
+            drawChipsRow(
+                c, 3, s.row3dLayer,
+                arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
+                c.global.depthLayer.ordinal, enabled = true,
+            )
+        }
     }
 
     private fun drawTabScreen(c: PaletteController) {
@@ -256,18 +273,31 @@ class PaletteRenderer {
                 enabled = true,
             )
         }
-        drawScreenEnvRowWithHint(
-            c,
-            arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
-            c.global.environment.ordinal,
-        )
+        val envErr = c.environmentDisabledMessage
+        if (envErr != null) {
+            drawDisabledRow(c, 3, s.rowScreenEnv, envErr)
+        } else {
+            drawChipsRowWithHint(
+                c, s.rowScreenEnv,
+                arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
+                c.global.environment.ordinal,
+                s.screenGestureHint,
+            )
+        }
     }
 
     /**
-     * Draws Row 3 (Environment) slightly compact vertically on the Screen tab so a crisp,
-     * unobstructed gesture hint strip sits along the bottom edge (y = 714..760).
+     * Draws Row 3 as chips, slightly compact vertically, so a crisp, unobstructed hint strip sits
+     * along the bottom edge (y = 714..760): the Screen tab's environment with its gesture hint,
+     * and the 3D tab's 显示方式 round the viewer with its way out.
      */
-    private fun drawScreenEnvRowWithHint(c: PaletteController, options: Array<String>, selected: Int) {
+    private fun drawChipsRowWithHint(
+        c: PaletteController,
+        label: String,
+        options: Array<String>,
+        selected: Int,
+        hint: String,
+    ) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H).toFloat() // 600
         val rw = XrShared.PALETTE_ROW_W.toFloat()
@@ -285,17 +315,18 @@ class PaletteRenderer {
         textPaint.textSize = 32f
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = if (hovered) COLOR_TEXT else COLOR_TEXT2
-        canvas.drawText(c.strings.rowScreenEnv, rx + XrShared.PALETTE_LABEL_OFFSET_X, rowMid + 11f, textPaint)
+        canvas.drawText(label, rx + XrShared.PALETTE_LABEL_OFFSET_X, rowMid + 11f, textPaint)
 
         val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
         val totalW = XrShared.PALETTE_CTRL_W.toFloat()
         val count = options.size
-        val chipW = (totalW - PaletteController.CHIP_GAP * (count - 1)) / count
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
         val chipH = 76f
         val chipY = rowMid - chipH * 0.5f
         val hoverChip = rowHover(c, 3)?.chipIndex ?: -1
         for (i in 0 until count) {
-            val cx = startX + i * (chipW + PaletteController.CHIP_GAP)
+            val cx = startX + i * (chipW + gap)
             val isSel = i == selected
             val isHot = i == hoverChip
             paint.style = Paint.Style.FILL
@@ -338,7 +369,7 @@ class PaletteRenderer {
         textPaint.textSize = 26f
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = COLOR_TEXT3
-        canvas.drawText(ellipsize(c.strings.screenGestureHint, width - 72f), width * 0.5f, 748f, textPaint)
+        canvas.drawText(ellipsize(hint, width - 72f), width * 0.5f, 748f, textPaint)
     }
 
     private fun drawTabDanmaku(c: PaletteController) {
@@ -355,6 +386,9 @@ class PaletteRenderer {
         val on = c.danmakuControlsEnabled
         val pos = c.global.danmakuPosition
         val footerText = when {
+            // Danmaku stays off a round picture (no screen to keep it beside); the settings
+            // here are everyone's and still change
+            c.immersiveActive -> c.immersiveStrings.danmakuHidden
             c.showDanmakuAboveFallbackBanner -> s.dmAboveFallbackBanner
             c.showDanmakuBelowFallbackBanner -> s.dmBelowFallbackBanner
             c.showDanmakuEmptyNotice -> s.danmakuEmptyNotice

@@ -57,6 +57,7 @@
 #include "xr_palette.h"
 #include "xr_overlay.h"
 #include "xr_danmaku.h"
+#include "xr_immersive.h"
 
 #define TAG "moonlight-xr"
 
@@ -1385,6 +1386,10 @@ typedef struct XrCtx {
     int passthroughBlendSaid;
 
     int cylinderSupported;
+    // XR_KHR_composition_layer_equirect2, the compositor's own sphere for an
+    // immersive picture, and the immersive state itself (xr_immersive.h)
+    int equirect2Supported;
+    XrImmersive imm;
     // The cursor dot's width as last said in the log
     float dotSizeSaid;
     // The screen's cylinder is held under a full turn, as last said in the log
@@ -1412,7 +1417,7 @@ typedef struct XrCtx {
     // stall with nothing on it. When each was ready, in ms from the first
     // frame, -1 while not yet, for the line that says why it went.
     Splash splash;
-    int splashReadyMs[3];
+    int splashReadyMs[SPLASH_WAIT_KINDS];
     XrSwapchain splashSwapchain;
     uint32_t splashImageCount;
     XrSwapchainImageOpenGLESKHR* splashImages;
@@ -2009,6 +2014,20 @@ typedef struct XrCtx {
     int swapchainStereo;
     int swapchainUpgradeFailed;
     int swapchainHasFrame;
+    // One eye's picture in ctx->swapchain: the session's video size on the
+    // screen, the decoded frame's own (within what GL and the runtime take)
+    // while the compositor's sphere reads it, so a sharper next episode is
+    // not squeezed into the first one's chain
+    int chainEyeW;
+    int chainEyeH;
+    // The largest swapchain image the runtime takes, 0 where it will not say
+    int maxChainW;
+    int maxChainH;
+    // A shape the chain could not be made in, not asked for again until
+    // another is
+    int chainFailW;
+    int chainFailH;
+    int chainFailStereo;
 
     // depth3d G2: mutex-guarded pending commands from non-render threads, applied
     // exclusively on the render thread at the start of nativeUpdateInput / nativeEndFrame.
@@ -2441,6 +2460,13 @@ typedef void (*PFNDELETEQUERIESEXT)(GLsizei, const GLuint*);
 int checkXr(XrResult res, const char* what);
 const char* xrResultName(XrResult res);
 int ensureVideoSwapchainStereo(XrCtx* ctx);
+// Render thread, outside acquire and release: the video chain made eyeW x eyeH
+// per eye, double wide with stereo, the new one made before the old goes so a
+// failure keeps the picture. 1 when the chain has that shape.
+int reshapeVideoSwapchain(XrCtx* ctx, int eyeW, int eyeH, int stereo, const char* why);
+// Once a frame before the video is drawn: the chain the frame wants, round the
+// viewer or on the screen
+void syncVideoSwapchainShape(XrCtx* ctx, int imm, int wantStereoChain);
 
 // xr_gl.c: GL setup, the warp passes and the GPU timer
 extern const float VERTEX_DATA[16];

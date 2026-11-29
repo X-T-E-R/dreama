@@ -844,6 +844,13 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     return reseeded;
 }
 
+// Whether a room has the picture on its wall: one is chosen and the picture
+// is not round the viewer. Round the viewer the room is down and the screen is
+// the viewer's own again, set from the palette as anywhere else, for after.
+static int roomHangsPicture(XrCtx* ctx) {
+    return roomEffective(ctx) > 0 && !immersiveActive(ctx);
+}
+
 // The palette's 巨幕 preset, the headset's own giant screen: far (SCREEN_GIANT_DIST_M), wide
 // (SCREEN_GIANT_FOV_DEG), its centre SCREEN_GIANT_ELEV_DEG above the eye and facing the viewer,
 // round the way the screen is now. Off puts back the pose it replaced when nothing has moved the
@@ -858,7 +865,7 @@ static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, floa
     float dist = screenClampDist(distM);
     float qCurve = screenQuantizeCurve(curve);
     ctx->panelCurve = qCurve;
-    if (!ctx->placementValid || roomEffective(ctx) > 0) {
+    if (!ctx->placementValid || roomHangsPicture(ctx)) {
         // As screenApplyLocalDims does there: the curve is kept, the room's placement is not touched
         ctx->giantSnap.valid = 0;
         return;
@@ -898,11 +905,11 @@ static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float cu
     ps.grabMode = ctx->grabMode;
     Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     screenApplyLocalDims(&ps, head, fovDeg, distM, curve,
-                         ctx->cylinderSupported, roomEffective(ctx) > 0, &ctx->panelCurve);
+                         ctx->cylinderSupported, roomHangsPicture(ctx), &ctx->panelCurve);
     ctx->screenPose = ps.screenPose;
     ctx->screenWidth = ps.screenWidth;
     ctx->screenRadius = ps.screenRadius;
-    if (ps.placementValid && roomEffective(ctx) <= 0) {
+    if (ps.placementValid && !roomHangsPicture(ctx)) {
         ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
         // Put at the palette's distance from the head, so that is where it was put
         screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, screenClampDist(distM));
@@ -1090,7 +1097,7 @@ void recentreScreen(XrCtx* ctx) {
     // A1/A2: G2 auto-facing applies to local playback outside rooms only; PC streaming and
     // setting OFF run exact pre-G2 poseRecentred(was).
     int faceActive = screenFaceViewerActive(ctx->localMedia,
-                                            inRoom || roomEffective(ctx) > 0,
+                                            inRoom || roomHangsPicture(ctx),
                                             ctx->screenFaceViewer);
     *pose = screenRecentrePoseFrom(was, faceActive, ctx->screenFaceRef);
     ctx->screenFaceRef = screenPlacementOrigin();
@@ -1256,7 +1263,7 @@ static Vec3 gazeDragCarry(XrCtx* ctx, DragRamp* ramp, Vec3 travel, int64_t nowNs
 // A move just picked the screen up: local playback outside a room squares it
 // up to the head from here on, PC streaming keeps main's drag
 static void startScreenLevel(XrCtx* ctx) {
-    int mode = screenDragOrientMode(ctx->localMedia, roomEffective(ctx) > 0,
+    int mode = screenDragOrientMode(ctx->localMedia, roomHangsPicture(ctx),
                                     ctx->screenFaceViewer);
     if (mode == SCREEN_DRAG_HOLD) {
         ctx->screenLevel.active = 0;
@@ -1309,6 +1316,11 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
     }
 
     if (ctx->grabMode == GRAB_NONE) {
+        // Nothing to pick up with the picture round the viewer: the panel the
+        // bar hangs from is not drawn, and moving it would only move the bar
+        if (immersiveActive(ctx)) {
+            return;
+        }
         // A 3d room holds the picture on its wall and forces the pose every
         // frame, so a move could only fight it and the bar is not drawn there.
         // A room that lets its picture be resized has corners, and those set
@@ -1476,8 +1488,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         // Hung now rather than at the end of the frame, so the ray and the
         // bracket it ends on move with the picture
         applyRoomPlacement(ctx, roomStyle,
-                           paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                       ctx->stereoSourceFormat), 0);
+                           screenHOverW(ctx), 0);
         return;
     }
 
@@ -1611,6 +1622,9 @@ typedef struct {
     FrameXform xform;
     int roomOn;
     int curved;
+    // The surface the ray picks against: the screen's, or round the viewer
+    // the fixed panel's
+    float width;
     float height;
     float radius;
     // How big the picture's corner brackets are, 0 where it has none
@@ -1890,16 +1904,15 @@ static int furnitureHover(XrCtx* ctx, int hover, float u, float v, const BarFram
 static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
     float pu = 0.0f, pv = 0.0f;
     int picture = HOVER_NONE;
-    if (screenPick(f->aimPoses[h], f->screenPose, ctx->screenWidth, f->height,
+    if (screenPick(f->aimPoses[h], f->screenPose, f->width, f->height,
                       f->radius, f->curved, &pu, &pv)) {
-        picture = hoverTest(pu, pv, ctx->screenWidth, f->height, f->cornerSide,
+        picture = hoverTest(pu, pv, f->width, f->height, f->cornerSide,
                             &f->corners[h]);
         if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
             float barScale = screenTransportScaleForDistance(ctx->screenWidth,
                                                              ctx->screenPlacedDistM);
             if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
-                float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                            ctx->stereoSourceFormat);
+                float vHOverW = screenHOverW(ctx);
                 float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
                 if (screenTransportBarHitScaled(pu, pv, vAspect,
                                                 ctx->transportYieldVFrac, barScale)) {
@@ -1966,16 +1979,15 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
         f->hitV[h] = kbV;
     }
     else if (!f->roomOn) {
-        if (screenPick(f->aimPoses[h], f->screenPose, ctx->screenWidth, f->height,
+        if (screenPick(f->aimPoses[h], f->screenPose, f->width, f->height,
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
-            int hover = hoverTest(f->hitU[h], f->hitV[h], ctx->screenWidth, f->height,
+            int hover = hoverTest(f->hitU[h], f->hitV[h], f->width, f->height,
                                   f->cornerSide, &f->corners[h]);
             if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
                 float barScale = screenTransportScaleForDistance(ctx->screenWidth,
                                                                  ctx->screenPlacedDistM);
                 if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
-                    float vHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                                ctx->stereoSourceFormat);
+                    float vHOverW = screenHOverW(ctx);
                     float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
                     if (screenTransportBarHitScaled(f->hitU[h], f->hitV[h], vAspect,
                                                     ctx->transportYieldVFrac, barScale)) {
@@ -3329,7 +3341,7 @@ static void sendPointer(XrCtx* ctx, InputFrame* f, int hit) {
 
     // The ray is only drawn when it lands on something, which is what
     // makes a laser readable rather than a light show
-    Vec3 endPoint = screenPoint(u, v, f->screenPose, ctx->screenWidth, f->height, f->radius,
+    Vec3 endPoint = screenPoint(u, v, f->screenPose, f->width, f->height, f->radius,
                                 f->curved);
     ctx->beamStart = f->aimPoses[f->hand].position;
     ctx->beamEnd.x = endPoint.x;
@@ -3455,7 +3467,10 @@ static void beamIntoRoom(XrCtx* ctx, InputFrame* f) {
 // its wall whatever the lock says. A frame that cannot place the head keeps
 // the last answer rather than snapping the sound back to the front.
 static void updateAudioYaw(XrCtx* ctx, int headLocked) {
-    if (headLocked && roomEffective(ctx) <= 0) {
+    // Round the viewer the sound stays with the picture's middle, which never
+    // follows the head whatever the lock says
+    int imm = immersiveActive(ctx);
+    if (headLocked && !roomHangsPicture(ctx) && !imm) {
         ctx->audioYaw = 0.0f;
         return;
     }
@@ -3466,7 +3481,9 @@ static void updateAudioYaw(XrCtx* ctx, int headLocked) {
     if (XR_SUCCEEDED(xrLocateSpace(ctx->viewSpace, ctx->localSpace,
                                    ctx->predictedDisplayTime, &head))
             && (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
-        ctx->audioYaw = yawBetween(head.pose.orientation, ctx->screenPose.orientation);
+        XrQuaternionf facing = imm ? immersivePanelPose(ctx, 0).orientation
+                                   : ctx->screenPose.orientation;
+        ctx->audioYaw = yawBetween(head.pose.orientation, facing);
     }
 }
 
@@ -4113,8 +4130,7 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     }
 
     // Exclude rays landing on the visible (possibly yielded/scaled) transport bar
-    float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                    ctx->stereoSourceFormat);
+    float videoHOverW = screenHOverW(ctx);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
     float barScale = ctx->localMedia
             ? screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM) : 1.0f;
@@ -4331,7 +4347,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     in.nowNs = f->now;
     in.dt = f->dt;
     in.triggerAdjustEnabled = ctx->triggerScreenAdjustOn ? 1 : 0;
-    in.inRoom = (roomEffective(ctx) > 0) ? 1 : 0;
+    // Round the viewer there is no screen to move: the picture is centred on
+    // the head and the system's recentre turns it, so the adjust stands down
+    // as it does in a room
+    in.inRoom = (roomEffective(ctx) > 0 || immersiveActive(ctx)) ? 1 : 0;
 
     int modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->exitConfirmOpen
             || ctx->reportOpen || ctx->hintOpen;
@@ -4342,8 +4361,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
             || ctx->palette.dragging || ctx->paletteSliderDragging
             || ctx->dmZoneDrag.active;
 
-    float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                    ctx->stereoSourceFormat);
+    float videoHOverW = screenHOverW(ctx);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
     float barScale = screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
@@ -4494,6 +4512,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                                            &ctx->screenWidth, &ctx->screenRadius,
                                            &ctx->screenPlacedDistM)) {
         f->screenPose = ctx->screenPose;
+        f->width = ctx->screenWidth;
         f->height = ctx->screenWidth * videoHOverW;
         f->radius = ctx->screenRadius;
         f->bar = barFrame(ctx);
@@ -4507,10 +4526,11 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         // The distance the stick put it at (the detent's 1.2 m, not the origin's 1.2 m plus
         // however far the head was off it), for as long as the screen stays there
         screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, res.distM);
-        float curve = (roomEffective(ctx) > 0) ? 0.0f : effectiveCurvature(ctx);
+        float curve = roomHangsPicture(ctx) ? 0.0f : effectiveCurvature(ctx);
         screenPlacementForLocal(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
                                 &ctx->screenWidth, &ctx->screenRadius);
         f->screenPose = ctx->screenPose;
+        f->width = ctx->screenWidth;
         f->height = ctx->screenWidth * videoHOverW;
         f->radius = ctx->screenRadius;
         f->bar = barFrame(ctx);
@@ -5159,19 +5179,27 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // Both of these have to agree with what endFrame submits, or the ray lands
     // somewhere other than where the picture is drawn. A room world locks it
     // and flattens it whatever the preference and the panel say.
-    f.roomOn = roomEffective(ctx) > 0;
+    f.roomOn = roomHangsPicture(ctx);
     f.xform.toHead = headLocked && !f.roomOn;
     // What the palette shows in front of the face stays in front of a near picture:
     // the viewing distance the layers settled last frame, kept only where the picture
     // can come that near (local playback, world locked, out of a room)
     ctx->palette.screenViewDistM = ctx->screenViewDist.valid ? ctx->screenViewDist.heldM : 0.0f;
-    float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                                    ctx->stereoSourceFormat);
+    float videoHOverW = screenHOverW(ctx);
+    f.width = ctx->screenWidth;
     f.height = ctx->screenWidth * videoHOverW;
     f.curved = !f.roomOn && effectiveCurvature(ctx) > SCREEN_CURVE_EPS && ctx->cylinderSupported;
     f.radius = ctx->screenRadius;
     f.cornerSide = cornerSide(ctx);
     f.screenPose = ctx->screenPose;
+    // Round the viewer the ray goes against the panel the subtitles and the
+    // bar hang from, at its fixed distance and size, as endFrame draws them
+    if (immersiveActive(ctx)) {
+        f.screenPose = immersivePanelPose(ctx, f.xform.toHead);
+        f.width = immersivePanelWidthM();
+        f.height = f.width * videoHOverW;
+        f.curved = 0;
+    }
     f.bar = barFrame(ctx);
 
     f.now = nowNs();
@@ -5533,7 +5561,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* en
     int next = enabled ? 1 : 0;
     int prev = ctx->screenFaceViewer;
     ctx->screenFaceViewer = next;
-    if (ctx->localMedia && ctx->placementValid && roomEffective(ctx) <= 0 && next != prev) {
+    if (ctx->localMedia && ctx->placementValid && !roomHangsPicture(ctx) && next != prev) {
         // Off: the offset is read against, and the yaw kept toward, the point the screen faces
         // now. On: it faces the viewer where they are, as the next drag would.
         Vec3 refPos = ctx->screenFaceRef;

@@ -313,6 +313,7 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
         if (!strcmp(exts[i].extensionName, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME)) haveGles = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME)) haveAndroidCreate = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) ctx->cylinderSupported = 1;
+        if (!strcmp(exts[i].extensionName, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)) ctx->equirect2Supported = 1;
         if (!strcmp(exts[i].extensionName, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME)) ctx->picoInteraction = 1;
         if (!strcmp(exts[i].extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME)) ctx->handInteraction = 1;
         if (!strcmp(exts[i].extensionName, XR_MSFT_HAND_INTERACTION_EXTENSION_NAME)) ctx->msftHandInteraction = 1;
@@ -361,6 +362,11 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
     enableExt(enabledExts, &enabledCount, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
     if (ctx->cylinderSupported) {
         enableExt(enabledExts, &enabledCount, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    }
+    // The sphere a VR180 or VR360 goes up on, where the runtime has one
+    LOGEV("equirect2 layer %s", ctx->equirect2Supported ? "offered, enabling" : "not offered");
+    if (ctx->equirect2Supported) {
+        enableExt(enabledExts, &enabledCount, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
     }
     if (ctx->picoInteraction) {
         enableExt(enabledExts, &enabledCount, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
@@ -505,6 +511,9 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
                  XR_MIN_COMPOSITION_LAYERS_SUPPORTED);
             ctx->maxLayerCount = XR_MIN_COMPOSITION_LAYERS_SUPPORTED;
         }
+        // What the sphere's chain may grow to
+        ctx->maxChainW = (int)layerProps.graphicsProperties.maxSwapchainImageWidth;
+        ctx->maxChainH = (int)layerProps.graphicsProperties.maxSwapchainImageHeight;
         // Worth having in a user's log, it is the one place an unknown headset
         // names itself
         LOGEV("system %s (vendor 0x%x)", layerProps.systemName, layerProps.vendorId);
@@ -659,6 +668,11 @@ static int initSwapchain(XrCtx* ctx) {
             ctx->localMedia, ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat, 0);
     ctx->swapchainUpgradeFailed = 0;
     ctx->swapchainHasFrame = 0;
+    ctx->chainEyeW = ctx->videoWidth;
+    ctx->chainEyeH = ctx->videoHeight;
+    ctx->chainFailW = 0;
+    ctx->chainFailH = 0;
+    ctx->chainFailStereo = 0;
     int chainWidth = ctx->swapchainStereo ? ctx->videoWidth * 2 : ctx->videoWidth;
     if (!createArtSwapchain(ctx, chainWidth, ctx->videoHeight, "xrCreateSwapchain",
                             &ctx->swapchain, &ctx->swapchainImages, &ctx->swapchainImageCount)) {
@@ -788,6 +802,10 @@ static void pollEvents(XrCtx* ctx) {
                     XrTime hold = ctx->predictedDisplayTime + HEAD_AIM_RECENTRE_HOLD_NS;
                     ctx->headAimRecentring = 1;
                     ctx->headAimRecentreAt = change->changeTime > hold ? change->changeTime : hold;
+                    // And a picture round the viewer is centred again where
+                    // the head faces once it has landed
+                    immersiveRecentre(ctx, change->changeTime, hold, change->poseValid,
+                                      change->poseInPreviousSpace);
                 }
                 break;
             }
@@ -904,6 +922,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     free(ctx->roomModelIndices);
     freeComingRoom(ctx);
 
+    immersiveDestroy(ctx);
     destroyArtSwapchain(ctx, &ctx->swapchain, &ctx->swapchainImages);
     destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
@@ -1021,6 +1040,55 @@ static void destroyCtx(JNIEnv* env, XrCtx* ctx) {
     destroyCtxInternal(env, ctx, 0);
 }
 
+int reshapeVideoSwapchain(XrCtx* ctx, int eyeW, int eyeH, int stereo, const char* why) {
+    if (ctx == NULL || ctx->session == XR_NULL_HANDLE || eyeW <= 0 || eyeH <= 0) {
+        return 0;
+    }
+    stereo = stereo ? 1 : 0;
+    if (ctx->swapchain != XR_NULL_HANDLE && ctx->chainEyeW == eyeW && ctx->chainEyeH == eyeH
+            && ctx->swapchainStereo == stereo) {
+        return 1;
+    }
+    // Asked for every frame while it is wanted: one failure is enough
+    if (ctx->chainFailW == eyeW && ctx->chainFailH == eyeH && ctx->chainFailStereo == stereo) {
+        return 0;
+    }
+    int chainWidth = stereo ? eyeW * 2 : eyeW;
+    XrSwapchain newChain = XR_NULL_HANDLE;
+    XrSwapchainImageOpenGLESKHR* newImages = NULL;
+    uint32_t newCount = 0;
+    if (!createArtSwapchain(ctx, chainWidth, eyeH, why, &newChain, &newImages, &newCount)) {
+        ctx->chainFailW = eyeW;
+        ctx->chainFailH = eyeH;
+        ctx->chainFailStereo = stereo;
+        LOGW("depth3d: %s: could not make the video swapchain %dx%d, keeping %dx%d%s",
+             why, chainWidth, eyeH, ctx->chainEyeW, ctx->chainEyeH,
+             ctx->swapchainStereo ? " double wide" : "");
+        return 0;
+    }
+    int wasW = ctx->chainEyeW;
+    int wasH = ctx->chainEyeH;
+    int wasStereo = ctx->swapchainStereo;
+    destroyArtSwapchain(ctx, &ctx->swapchain, &ctx->swapchainImages);
+    ctx->swapchain = newChain;
+    ctx->swapchainImages = newImages;
+    ctx->swapchainImageCount = newCount;
+    ctx->swapchainStereo = stereo;
+    ctx->chainEyeW = eyeW;
+    ctx->chainEyeH = eyeH;
+    ctx->chainFailW = 0;
+    ctx->chainFailH = 0;
+    ctx->chainFailStereo = 0;
+    // Newly created swapchain has no released frame yet; the layers wait
+    // until renderVideoFrame releases one, and the latched frame is drawn
+    // into it again since the decoder sends nothing while paused
+    ctx->swapchainHasFrame = 0;
+    ctx->warpRedraw = 1;
+    LOGEV("depth3d: %s: video swapchain %dx%d%s -> %dx%d%s (%u images)", why, wasW, wasH,
+          wasStereo ? " double wide" : "", eyeW, eyeH, stereo ? " double wide" : "", newCount);
+    return 1;
+}
+
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
 // single-wide video swapchain to double-wide (videoWidth * 2) when 3D or
 // SBS/OU is turned on mid-session. Creates the replacement swapchain BEFORE
@@ -1032,29 +1100,66 @@ int ensureVideoSwapchainStereo(XrCtx* ctx) {
     if (ctx->swapchainUpgradeFailed) {
         return 0;
     }
-    XrSwapchain newChain = XR_NULL_HANDLE;
-    XrSwapchainImageOpenGLESKHR* newImages = NULL;
-    uint32_t newCount = 0;
-    int chainWidth = ctx->videoWidth * 2;
-    if (!createArtSwapchain(ctx, chainWidth, ctx->videoHeight, "upgrade stereo swapchain",
-                            &newChain, &newImages, &newCount)) {
+    if (!reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, 1,
+                               "upgrade stereo swapchain")) {
         // Latch failure once so we never hammer xrCreateSwapchain every frame or hit runtime limits
         ctx->swapchainUpgradeFailed = 1;
         LOGW("depth3d: could not upgrade video swapchain to %dx%d, latching 2D fallback",
-             chainWidth, ctx->videoHeight);
+             ctx->videoWidth * 2, ctx->videoHeight);
         return 0;
     }
-    destroyArtSwapchain(ctx, &ctx->swapchain, &ctx->swapchainImages);
-    ctx->swapchain = newChain;
-    ctx->swapchainImages = newImages;
-    ctx->swapchainImageCount = newCount;
-    ctx->swapchainStereo = 1;
-    // Newly created swapchain has no released frame yet; addVideoLayers waits until renderVideoFrame releases
-    ctx->swapchainHasFrame = 0;
-    ctx->warpRedraw = 1;
-    LOGEV("depth3d: upgraded video swapchain to double-wide %dx%d (%u images)",
-          chainWidth, ctx->videoHeight, newCount);
     return 1;
+}
+
+void syncVideoSwapchainShape(XrCtx* ctx, int imm, int wantStereoChain) {
+    if (ctx == NULL || !ctx->shouldRender || ctx->swapchain == XR_NULL_HANDLE) {
+        return;
+    }
+    if (imm) {
+        // Round the viewer nothing reads a second eye's half of the chain:
+        // the compositor's sphere reads the decoded frame drawn as it is, at
+        // its own size where GL and the runtime take it, and our own pass
+        // reads the decoded frame itself, so the chain only loses its width
+        int w = ctx->chainEyeW;
+        int h = ctx->chainEyeH;
+        if (ctx->imm.path == IMMERSIVE_PATH_LAYER) {
+            int srcW = atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed);
+            int srcH = atomic_load_explicit(&ctx->sourceVideoHeight, memory_order_relaxed);
+            int capW = ctx->glMaxTextureSize;
+            int capH = ctx->glMaxTextureSize;
+            if (ctx->maxChainW > 0 && (capW <= 0 || ctx->maxChainW < capW)) {
+                capW = ctx->maxChainW;
+            }
+            if (ctx->maxChainH > 0 && (capH <= 0 || ctx->maxChainH < capH)) {
+                capH = ctx->maxChainH;
+            }
+            int cw = 0;
+            int ch = 0;
+            immersiveChainSize(srcW, srcH, capW, capH, &cw, &ch);
+            if (cw > 0 && ch > 0) {
+                w = cw;
+                h = ch;
+            }
+        }
+        reshapeVideoSwapchain(ctx, w, h, 0, "immersive video swapchain");
+        return;
+    }
+    // Back on the screen, the session's own shape, double wide when the 3D
+    // wants it and that has not already failed
+    if (ctx->chainEyeW != ctx->videoWidth || ctx->chainEyeH != ctx->videoHeight) {
+        int stereo = wantStereoChain && !ctx->swapchainUpgradeFailed;
+        if (!reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, stereo,
+                                   "restore video swapchain") && stereo) {
+            // The flat one, then, which is what a failed upgrade leaves
+            ctx->swapchainUpgradeFailed = 1;
+            reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, 0,
+                                  "restore video swapchain");
+        }
+        return;
+    }
+    if (wantStereoChain && !ctx->swapchainStereo) {
+        ensureVideoSwapchainStereo(ctx);
+    }
 }
 
 JNIEXPORT jlong JNICALL
@@ -1250,7 +1355,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->streamMouseCell = 0;
     // Nothing the splash waits on is ready yet, and no map has been made
     ctx->fadeNs = FADE_NS;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < SPLASH_WAIT_KINDS; i++) {
         ctx->splashReadyMs[i] = -1;
     }
     ctx->splashWedgesShown = -1;
@@ -1398,8 +1503,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
         LOGW("pointer swapchain unavailable, the ray will not be drawn");
     }
 
-    LOGEV("OpenXR init complete (cylinder=%d srgbWriteControl=%d maxLayers=%d)",
-         ctx->cylinderSupported, ctx->srgbWriteControl, ctx->maxLayerCount);
+    LOGEV("OpenXR init complete (cylinder=%d equirect2=%d srgbWriteControl=%d maxLayers=%d)",
+         ctx->cylinderSupported, ctx->equirect2Supported, ctx->srgbWriteControl,
+         ctx->maxLayerCount);
     return (jlong)(intptr_t)ctx;
 }
 

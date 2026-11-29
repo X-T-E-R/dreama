@@ -794,6 +794,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetStereoStrength(long ctx, boolean on, float separation,
                                                 float convergence, float depthLocal);
     private native void nativeSetStereoSourceFormat(long ctx, int format);
+    private native void nativeSetImmersiveMode(long ctx, int projection, int layout);
+    private native void nativeSetPictureHold(long ctx, boolean on);
+    private native void nativeSetImmersiveOwnPass(long ctx, boolean on);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature);
     private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
@@ -859,6 +862,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private volatile boolean cylinderSupportedCached = true;
     private volatile boolean initialStereoLive = true;
     private volatile int initialSourceFormat = STEREO_SRC_AUTO;
+    // The last immersive request, guarded by nativeLock (setImmersiveMode)
+    private int immersiveProjection = IMMERSIVE_PROJ_FLAT;
+    private int immersiveLayout = IMMERSIVE_LAYOUT_MONO;
+    // The session has the request above
+    private boolean immersiveSent;
+    // A new file's picture held back until its shape is known, and the palette's 兼容 for a
+    // picture round the viewer; guarded by nativeLock, sent again as a session starts
+    private boolean pictureHold;
+    private boolean immersiveOwnPass;
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
@@ -1160,6 +1172,52 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetStereoSourceFormat(nativeCtx, format);
+            }
+        }
+    }
+
+    /**
+     * Puts the picture round the viewer (IMMERSIVE_PROJ_180 / _360, with an IMMERSIVE_LAYOUT_*
+     * packing of the eyes) or back on the screen (IMMERSIVE_PROJ_FLAT). Kept, so a session
+     * that starts later starts with it.
+     */
+    public void setImmersiveMode(int projection, int layout) {
+        synchronized (nativeLock) {
+            if (immersiveSent && projection == immersiveProjection && layout == immersiveLayout) {
+                return;
+            }
+            immersiveProjection = projection;
+            immersiveLayout = layout;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveMode(nativeCtx, projection, layout);
+                immersiveSent = true;
+            }
+        }
+    }
+
+    /**
+     * Holds a new file's picture back (true) until its shape is known, so a picture round the
+     * viewer never shows flat for a moment first; false lets it show. Native shows it anyway
+     * 1.5 s after its first frame. Kept, so a session that starts later starts with it.
+     */
+    public void setPictureHold(boolean on) {
+        synchronized (nativeLock) {
+            pictureHold = on;
+            if (nativeCtx != 0) {
+                nativeSetPictureHold(nativeCtx, on);
+            }
+        }
+    }
+
+    /**
+     * The palette's 兼容 for a picture round the viewer: our own sphere pass rather than the
+     * compositor's equirect layer, for a runtime that takes the layer and shows nothing. Kept.
+     */
+    public void setImmersiveOwnPass(boolean on) {
+        synchronized (nativeLock) {
+            immersiveOwnPass = on;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveOwnPass(nativeCtx, on);
             }
         }
     }
@@ -1483,6 +1541,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
 
                 nativeSetLocalMedia(nativeCtx, localMedia);
+                synchronized (nativeLock) {
+                    // A request made before the session was up
+                    nativeSetImmersiveOwnPass(nativeCtx, immersiveOwnPass);
+                    nativeSetPictureHold(nativeCtx, pictureHold);
+                    nativeSetImmersiveMode(nativeCtx, immersiveProjection, immersiveLayout);
+                    immersiveSent = true;
+                }
                 prefsContext = appContext;
                 if (!localMedia) {
                     int[] streamCells = com.limelight.local.stream.StreamSettingsMapper

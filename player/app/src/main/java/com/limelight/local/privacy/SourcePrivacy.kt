@@ -248,6 +248,7 @@ object PrivacyLaunchGate {
         LocalPlayerXR.EXTRA_PLUGIN_INSTANCE_ID,
         LocalPlayerXR.EXTRA_AUTH,
         LocalPlayerXR.EXTRA_MIME,
+        LocalPlayerXR.EXTRA_STEREO_HINT,
     )
     private val LONG_EXTRAS = listOf(LocalPlayerXR.EXTRA_START_MS, LocalPlayerXR.EXTRA_DURATION_MS)
 

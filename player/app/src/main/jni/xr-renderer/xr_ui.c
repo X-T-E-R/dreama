@@ -9,16 +9,25 @@
 // off it. The bar's row is not: it hangs under the picture as drawn, see
 // barFrame.
 int furnitureOnStandIn(XrCtx* ctx) {
-    return roomEffective(ctx) > 0;
+    // Round the viewer the room is down, and the furniture hangs off the
+    // panel the subtitles and the bar are placed against
+    return roomEffective(ctx) > 0 && !immersiveActive(ctx);
 }
 
 // Where that screen is: the picture's own pose outside a room, and the stand
 // in's inside one
+// Round the viewer, the fixed panel the subtitles and the bar go against
 XrPosef furniturePose(XrCtx* ctx) {
+    if (immersiveActive(ctx)) {
+        return immersivePanelPose(ctx, ctx->headLockedPref);
+    }
     return furnitureOnStandIn(ctx) ? standInPose() : ctx->screenPose;
 }
 
 float furnitureWidth(XrCtx* ctx) {
+    if (immersiveActive(ctx)) {
+        return immersivePanelWidthM();
+    }
     return furnitureOnStandIn(ctx) ? STAND_IN_WIDTH_M : ctx->screenWidth;
 }
 
@@ -26,8 +35,7 @@ float furnitureWidth(XrCtx* ctx) {
 // outside a room at the same size
 float furnitureHeight(XrCtx* ctx) {
     return furnitureWidth(ctx)
-            * paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                          ctx->stereoSourceFormat);
+            * screenHOverW(ctx);
 }
 
 // The frame the bar's row is laid out in. In a room, under the room's picture
@@ -36,13 +44,21 @@ float furnitureHeight(XrCtx* ctx) {
 // cylinder held under a full turn that is smaller than the placement, and the
 // row follows it there too.
 BarFrame barFrame(XrCtx* ctx) {
-    float aspect = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                               ctx->stereoSourceFormat);
-    if (roomEffective(ctx) > 0) {
+    float aspect = screenHOverW(ctx);
+    if (roomEffective(ctx) > 0 && !immersiveActive(ctx)) {
         return roomBarFrame(ctx->screenPose, ctx->screenWidth * aspect, aspect);
     }
     BarFrame frame;
     memset(&frame, 0, sizeof(frame));
+    // Round the viewer, under the fixed panel, flat
+    if (immersiveActive(ctx)) {
+        frame.pose = immersivePanelPose(ctx, ctx->headLockedPref);
+        frame.curved = 0;
+        frame.radius = 0.0f;
+        frame.width = immersivePanelWidthM();
+        frame.height = frame.width * aspect;
+        return frame;
+    }
     frame.pose = ctx->screenPose;
     frame.curved = effectiveCurvature(ctx) > SCREEN_CURVE_EPS && ctx->cylinderSupported;
     frame.radius = ctx->screenRadius;
@@ -81,6 +97,10 @@ int barButtonHit(XrCtx* ctx, int slot, float u, float v, const BarFrame* frame) 
 // corners, and they are sized off the stand in rather than the picture, so
 // they look the same wherever the room hangs it and however small it is.
 float cornerSide(XrCtx* ctx) {
+    // Round the viewer there is no screen to take by a corner
+    if (immersiveActive(ctx)) {
+        return 0.0f;
+    }
     int style = roomEffective(ctx);
     if (style > 0) {
         if (!roomResizable(style)) {

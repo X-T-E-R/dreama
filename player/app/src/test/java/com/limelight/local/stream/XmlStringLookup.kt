@@ -22,7 +22,7 @@ object XmlStringLookup : StringLookup {
             ?: error("Could not locate res/values/strings_depth3d.xml from ${File(".").absolutePath}")
 
         val byName = HashMap<String, String>()
-        val xmlFiles = listOf("strings.xml", "strings_depth3d.xml", "strings_plugin.xml")
+        val xmlFiles = listOf("strings.xml", "strings_depth3d.xml", "strings_plugin.xml", "strings_immersive.xml")
             .map { File(valuesDir, it) }
             .filter { it.isFile }
         val builder = DocumentBuilderFactory.newInstance().newDocumentBuilder()

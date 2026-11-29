@@ -47,6 +47,9 @@ int fadeStep(Fade* fade, int shown, int64_t now, int64_t durationNs, int smooth)
 #define SPLASH_WAIT_PANELS 1
 #define SPLASH_WAIT_ROOM 2
 #define SPLASH_WAIT_DEPTH 4
+// A new file's picture held back until its shape is known
+#define SPLASH_WAIT_SHAPE 8
+#define SPLASH_WAIT_KINDS 4
 
 #define SPLASH_UP 0
 #define SPLASH_FADING 1
