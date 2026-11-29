@@ -796,6 +796,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetStereoSourceFormat(long ctx, int format);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature);
+    private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
+                                                  float curvature);
     private native void nativeTriggerPaletteHaptic(long ctx, int kind);
     private native boolean nativeEnsureDepthModel(long ctx);
     // depth3d G4: GPU-accelerated instanced danmaku RGBA8 atlas, slot-generation & anchor-clock bridge
@@ -1175,6 +1177,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
+            }
+            if (prefConfig != null) {
+                setLocalPrefDimensions(prefConfig, fovDeg, distM);
+            }
+        }
+    }
+
+    /**
+     * The palette's 巨幕 preset: on places the screen far, wide, a little above the eye and
+     * facing the viewer at these dimensions; off puts back what it replaced, at these (the ones
+     * it had before). The pose it lands on comes back through IN_POSE_DIRTY as any move does.
+     */
+    public void setLocalScreenGiant(boolean on, float fovDeg, float distM, float curvature) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetLocalScreenGiant(nativeCtx, on, fovDeg, distM, curvature);
             }
             if (prefConfig != null) {
                 setLocalPrefDimensions(prefConfig, fovDeg, distM);

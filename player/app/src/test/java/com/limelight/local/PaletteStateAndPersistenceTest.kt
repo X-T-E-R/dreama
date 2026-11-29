@@ -1651,6 +1651,146 @@ class PaletteStateAndPersistenceTest {
     }
 
     @Test
+    fun giantScreenChipTogglesTheFarPresetAndBack() {
+        val giantFov = com.limelight.binding.video.ScreenReadout.GIANT_FOV_DEG
+        val giantDist = com.limelight.binding.video.ScreenReadout.GIANT_DIST_M
+        val c = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 55f, screenDistM = 2.5f, screenCurvaturePct = 25),
+        )
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        // The 距离 row is the chip + track layout now, still a slider row for native's near-ray
+        assertEquals(PaletteController.RowControlKind.FLOAT_SLIDER, c.rowKind(XrShared.PALETTE_TAB_SCREEN, 0, 1))
+        assertEquals(0b0111, c.sliderRowMask())
+
+        // Pointing at the chip and clicking it: 80 deg at 30 m, the old size and distance kept
+        val row1Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 1.5f
+        val chipX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + XrShared.PALETTE_CHIP_W / 2).toFloat()
+        val on = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = chipX, hoverY = row1Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(on.screenChanged)
+        assertTrue(on.screenGiantChanged)
+        assertTrue(on.saveGlobalSettings)
+        assertTrue(c.global.screenGiant)
+        assertEquals(giantFov, c.global.screenFovDeg, 1e-4f)
+        assertEquals(giantDist, c.global.screenDistM, 1e-4f)
+        assertEquals(55f, c.global.giantPrevFovDeg, 1e-4f)
+        assertEquals(2.5f, c.global.giantPrevDistM, 1e-4f)
+        assertEquals(25, c.global.screenCurvaturePct) // the curve is the user's, left alone
+        assertEquals("30.0 m", c.formatDistValue())
+        c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = chipX, hoverY = row1Y, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+
+        // Again: back to what it replaced (A/B)
+        val off = c.toggleScreenGiant()
+        assertTrue(off.screenGiantChanged)
+        assertFalse(c.global.screenGiant)
+        assertEquals(55f, c.global.screenFovDeg, 1e-4f)
+        assertEquals(2.5f, c.global.screenDistM, 1e-4f)
+
+        // The distance track sits after the chip, its right end the 40 m far end, where the
+        // 50.3 m wide 巨幕 is 64.3 deg. Dragging there is a plain change and puts the chip off
+        c.toggleScreenGiant()
+        val trackRightX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X
+            + XrShared.PALETTE_FLOAT_SLIDER_W).toFloat()
+        val drag = c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = trackRightX, hoverY = row1Y, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(drag.screenChanged)
+        assertFalse(drag.screenGiantChanged)
+        assertFalse(c.global.screenGiant)
+        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_MAX_M, c.global.screenDistM, 1e-3f)
+        assertEquals(64.3f, c.global.screenFovDeg, 0.1f)
+        c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = trackRightX, hoverY = row1Y, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+
+        // A size step, a distance step and the distance reset each put it off where they leave it
+        c.toggleScreenGiant()
+        assertTrue(c.global.screenGiant)
+        c.stepRow(0, -1)
+        assertFalse(c.global.screenGiant)
+        assertEquals(79f, c.global.screenFovDeg, 1e-3f)
+        c.toggleScreenGiant()
+        assertEquals(79f, c.global.giantPrevFovDeg, 1e-3f)
+        c.stepRow(1, 1)
+        assertFalse(c.global.screenGiant)
+        c.toggleScreenGiant()
+        c.resetRow(1)
+        assertFalse(c.global.screenGiant)
+        // The reset keeps the width as every distance change does: 50.3 m stops at 110 deg, 17.6 m
+        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_FOV_MAX_DEG, c.global.screenFovDeg, 1e-2f)
+        assertEquals(17.63f, c.global.screenDistM, 0.02f)
+
+        // The stick adjust's save: the same numbers keep it on, others put it off
+        c.toggleScreenGiant()
+        assertTrue(c.global.screenGiant)
+        c.syncExternalScreen(giantFov, giantDist)
+        assertTrue(c.global.screenGiant)
+        c.syncExternalScreen(giantFov, 31.2f)
+        assertFalse(c.global.screenGiant)
+        assertEquals(31.2f, c.global.screenDistM, 1e-3f)
+
+        // In a 3D theater room the wall holds the screen: no preset there
+        val room = PaletteController(
+            initialGlobal = GlobalPaletteSettings(environment = PaletteEnvironment.THEATER),
+        )
+        val inRoom = room.toggleScreenGiant()
+        assertFalse(inRoom.changed)
+        assertFalse(room.global.screenGiant)
+    }
+
+    @Test
+    fun giantScreenChipPersistsWhileTheScreenStaysOnThePreset() {
+        val store = MapPrefsStore()
+        PaletteStore.saveGlobal(
+            store,
+            GlobalPaletteSettings(
+                screenFovDeg = com.limelight.binding.video.ScreenReadout.GIANT_FOV_DEG,
+                screenDistM = com.limelight.binding.video.ScreenReadout.GIANT_DIST_M,
+                screenGiant = true,
+                giantPrevFovDeg = 62f,
+                giantPrevDistM = 1.2f,
+            ),
+        )
+        val back = PaletteStore.readGlobal(store)
+        assertTrue(back.screenGiant)
+        assertEquals(80f, back.screenFovDeg, 0.05f) // stored as a 50.35 m width in centimetres
+        assertEquals(30f, back.screenDistM, 1e-3f)
+        assertEquals(62f, back.giantPrevFovDeg, 0.05f)
+        assertEquals(1.2f, back.giantPrevDistM, 1e-3f)
+        // Switching it off after the restart lands on what it replaced before
+        val c = PaletteController(initialGlobal = back)
+        c.toggleScreenGiant()
+        assertEquals(62f, c.global.screenFovDeg, 0.05f)
+        assertEquals(1.2f, c.global.screenDistM, 1e-3f)
+
+        // A flag left on while the size and distance say otherwise (written by something that
+        // does not know the chip) reads as off
+        val stale = MapPrefsStore()
+        PaletteStore.saveGlobal(
+            stale,
+            GlobalPaletteSettings(screenFovDeg = 80f, screenDistM = 12f, screenGiant = true),
+        )
+        assertFalse(PaletteStore.readGlobal(stale).screenGiant)
+
+        // A store from before the chip: off, with the default size and distance to go back to
+        val fresh = PaletteStore.readGlobal(MapPrefsStore())
+        assertFalse(fresh.screenGiant)
+        assertEquals(50f, fresh.giantPrevFovDeg, 1e-3f)
+        assertEquals(3.0f, fresh.giantPrevDistM, 1e-3f)
+    }
+
+    @Test
     fun surroundSpherePersistenceRoundTripMigrationDefaultAndResetToAuto() {
         // 1. Migration default: legacy store without vr_dm_surround_* keys defaults to automatic placement
         val legacyStore = MapPrefsStore()

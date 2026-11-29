@@ -127,7 +127,7 @@ int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float* outFovDeg, float* outDistM) {
     float fov0 = screenClampDistFov(curFovDeg);
     float d0 = screenClampDist(curDistM);
-    // C2 + A12: Distance push is limited ONLY by distance [0.5..12.0 m] and resulting
+    // C2 + A12: Distance push is limited ONLY by distance [0.5..40 m] and resulting
     // angular width [12..110 deg] (NOT the 30..90 deg size-axis clamp).
     if (targetDistM > d0 + 1e-6f && fov0 <= SCREEN_DIST_FOV_MIN_DEG + 1e-4f) {
         if (outFovDeg != NULL) *outFovDeg = SCREEN_DIST_FOV_MIN_DEG;
@@ -2102,6 +2102,10 @@ static void startAdjust(ScreenInputState* st, const ScreenInputFrame* in,
     st->stickPostAdjustLock = 0;
     st->stickXIntent = SCREEN_STICK_INTENT_NONE;
     st->stickXDir = 0;
+    // From rest: a glide still running was landed by the press that started this
+    memset(&st->sizeMotion, 0, sizeof(st->sizeMotion));
+    memset(&st->distMotion, 0, sizeof(st->distMotion));
+    st->adjustGliding = 0;
     if (byHand) {
         st->handOrigin = in->handPos;
         st->handAxisOriginFov = st->adjustFovDeg;
@@ -2122,9 +2126,33 @@ static void lockStickAfterAdjust(ScreenInputState* st) {
     st->lStickYDir = 0;
 }
 
+// Drops what only means something while the trigger / grip is held
+static void clearHeldAdjust(ScreenInputState* st) {
+    st->adjustActive = 0;
+    st->adjustByGrip = 0;
+    st->adjustByHand = 0;
+    st->detentHoldUntilNs = 0;
+    st->hasLastDetent = 0;
+    st->hasLastSizeDetent = 0;
+    st->hasLastDistDetent = 0;
+    st->limitHitAxis = ADJUST_AXIS_NONE;
+    st->limitHitDir = 0;
+    st->sizeLimitDir = 0;
+    st->distLimitDir = 0;
+    st->sizeAtLimitNow = 0;
+    st->distAtLimitNow = 0;
+}
+
+static void clearMotion(ScreenInputState* st) {
+    memset(&st->sizeMotion, 0, sizeof(st->sizeMotion));
+    memset(&st->distMotion, 0, sizeof(st->distMotion));
+    st->adjustGliding = 0;
+}
+
 static void finishAdjustSave(ScreenInputState* st, ScreenInputResult* out) {
-    // F4/C2: Save exact visual FOV (12..110 deg) & distance (0.5..12 m) on release.
-    // Hand-tracking pinch keeps its existing detent snap behavior.
+    // F4/C2: Save exact visual FOV (12..110 deg) & distance (0.5..40 m) on release.
+    // Hand-tracking pinch keeps its existing detent snap behavior. (The stick adjust goes
+    // through beginGlide instead and saves here once it has come to rest.)
     if (st->adjustByHand) {
         st->adjustFovDeg = snapFovToDetent(st->adjustFovDeg);
         st->adjustDistM = snapDistToDetent(st->adjustDistM);
@@ -2147,13 +2175,24 @@ static void finishAdjustSave(ScreenInputState* st, ScreenInputResult* out) {
     st->distLimitDir = 0;
     st->sizeAtLimitNow = 0;
     st->distAtLimitNow = 0;
+    clearMotion(st);
     lockStickAfterAdjust(st);
+    out->adjustSaved = 1;
+}
+
+// A glide let go of stops where it is and is saved there (a new press, a grab taking over)
+static void commitGlide(ScreenInputState* st, ScreenInputResult* out) {
+    st->adjustFovDeg = screenClampDistFov(st->adjustFovDeg);
+    st->adjustDistM = screenClampDist(st->adjustDistM);
+    clearMotion(st);
+    st->adjustAxis = ADJUST_AXIS_NONE;
     out->adjustSaved = 1;
 }
 
 static void cancelAdjustUndo(ScreenInputState* st, ScreenInputResult* out) {
     st->adjustFovDeg = st->preAdjustFovDeg;
     st->adjustDistM = st->preAdjustDistM;
+    clearMotion(st);
     st->adjustActive = 0;
     st->adjustByGrip = 0;
     st->adjustByHand = 0;
@@ -2257,64 +2296,282 @@ static float stickResponseSquared(float raw) {
     return norm * norm;
 }
 
+// ---- Inertia of the stick adjust (SCREEN_ADJUST_RAMP_TAU_S) ----
+// Size moves in degrees of angular width, distance in ln(metres). Every step below is the
+// closed-form integral over the frame's dt, so how often frames come does not change where
+// the screen ends up.
+
+static int axisAtRest(const ScreenAxisMotion* m) {
+    return m->mode == SCREEN_AXIS_EASE && m->vel == 0.0f;
+}
+
+// Stops an axis dead (a limit), keeping whether the stick drove it and whether its rest has
+// been looked at for a detent
+static void axisStop(ScreenAxisMotion* m) {
+    m->mode = SCREEN_AXIS_EASE;
+    m->vel = 0.0f;
+    m->travel = 0.0f;
+    m->dur = 0.0f;
+    m->t = 0.0f;
+    m->landOn = 0;
+}
+
+// How far a glide or settle has gone after t seconds of it, from where it began
+static float axisPos(const ScreenAxisMotion* m, float t) {
+    float s = m->dur > 1e-6f ? clampf(t / m->dur, 0.0f, 1.0f) : 1.0f;
+    if (m->mode == SCREEN_AXIS_SETTLE) {
+        return m->travel * s * s * (3.0f - 2.0f * s);
+    }
+    float u = 1.0f - s;
+    return m->travel * (1.0f - u * u * u);
+}
+
+// How fast it is going now, units per second
+static float axisVel(const ScreenAxisMotion* m) {
+    if (m->mode == SCREEN_AXIS_EASE) {
+        return m->vel;
+    }
+    if (m->dur <= 1e-6f) {
+        return 0.0f;
+    }
+    float s = clampf(m->t / m->dur, 0.0f, 1.0f);
+    if (m->mode == SCREEN_AXIS_SETTLE) {
+        return m->travel * 6.0f * s * (1.0f - s) / m->dur;
+    }
+    float u = 1.0f - s;
+    return 3.0f * m->travel * u * u / m->dur;
+}
+
+// Starts gliding to a stop from velocity v: velocity falls as (1 - t/T)^2 over
+// SCREEN_ADJUST_GLIDE_S, covering a third of v x T. Slower than restVel is at rest already.
+static void axisGlide(ScreenAxisMotion* m, float v, float restVel) {
+    axisStop(m);
+    if (fabsf(v) < restVel) {
+        return;
+    }
+    m->mode = SCREEN_AXIS_GLIDE;
+    m->travel = v * SCREEN_ADJUST_GLIDE_S / 3.0f;
+    m->dur = SCREEN_ADJUST_GLIDE_S;
+}
+
+// Advances one axis by dt. cmd is the rate the stick asks for (units per second) and hasCmd
+// whether the stick is out of its deadzone on this axis. Returns how far the axis moves on
+// this frame; *outLanded is set on the frame a glide or settle reaches its end.
+static float axisStep(ScreenAxisMotion* m, float cmd, int hasCmd, float dt, float restVel,
+                      int* outLanded) {
+    *outLanded = 0;
+    if (dt <= 0.0f) {
+        return 0.0f;
+    }
+    if (hasCmd) {
+        // Eases toward the stick's rate from however fast it is going now (a glide or settle
+        // under way is picked up where it is): v(t) = cmd + (v0 - cmd) e^(-t/tau)
+        float v0 = axisVel(m);
+        axisStop(m);
+        m->touched = 1;
+        float k = expf(-dt / SCREEN_ADJUST_RAMP_TAU_S);
+        float moved = cmd * dt + (v0 - cmd) * SCREEN_ADJUST_RAMP_TAU_S * (1.0f - k);
+        m->vel = cmd + (v0 - cmd) * k;
+        return moved;
+    }
+    if (m->mode == SCREEN_AXIS_EASE) {
+        if (m->vel == 0.0f) {
+            return 0.0f;
+        }
+        axisGlide(m, m->vel, restVel);
+        if (m->mode == SCREEN_AXIS_EASE) {
+            return 0.0f;
+        }
+    }
+    float t0 = m->t;
+    float t1 = t0 + dt < m->dur ? t0 + dt : m->dur;
+    float moved = axisPos(m, t1) - axisPos(m, t0);
+    m->t = t1;
+    if (t1 >= m->dur) {
+        *outLanded = 1;
+        m->mode = SCREEN_AXIS_EASE;
+        m->vel = 0.0f;
+    }
+    return moved;
+}
+
+// The detent a value is within snapping reach of (SCREEN_FOV_SNAP_DEG / SCREEN_DIST_SNAP_FRAC)
+static int detentNear(int isDist, float value, float* outDetent) {
+    if (isDist) {
+        for (int i = 0; i < SCREEN_DIST_DETENT_COUNT; i++) {
+            float d = SCREEN_DIST_DETENTS[i];
+            if (fabsf(value - d) / d <= SCREEN_DIST_SNAP_FRAC) {
+                *outDetent = d;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < SCREEN_FOV_DETENT_COUNT; i++) {
+        if (fabsf(value - SCREEN_FOV_DETENTS[i]) <= SCREEN_FOV_SNAP_DEG) {
+            *outDetent = SCREEN_FOV_DETENTS[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Units from cur to target along an axis (ln ratio for distance)
+static float axisSpan(int isDist, float cur, float target) {
+    if (isDist) {
+        return (cur > 1e-6f && target > 1e-6f) ? logf(target / cur) : 0.0f;
+    }
+    return target - cur;
+}
+
+// At the release: an axis still moving glides to a stop from where it is, re-timed to land on
+// a detent when its natural end falls within snapping reach of one still ahead (velocity is
+// unchanged at the switch: 3 x travel / dur stays the same). An axis already at rest is left
+// to the settle once everything has stopped.
+static void planReleaseAxis(ScreenAxisMotion* m, int isDist, float cur, float restVel,
+                            int mayRetarget) {
+    m->glideDir = 0;
+    if (m->mode == SCREEN_AXIS_EASE) {
+        if (m->vel == 0.0f) {
+            return;
+        }
+        axisGlide(m, m->vel, restVel);
+    }
+    else if (m->mode == SCREEN_AXIS_GLIDE) {
+        // What is left of a glide is the same curve over what is left of its time
+        float rest = m->travel - axisPos(m, m->t);
+        float left = m->dur - m->t;
+        m->travel = rest;
+        m->dur = left;
+        m->t = 0.0f;
+        if (left <= 1e-6f) {
+            axisStop(m);
+        }
+    }
+    if (m->mode == SCREEN_AXIS_GLIDE) {
+        m->glideDir = m->travel > 0.0f ? 1 : -1;
+    }
+    if (m->mode != SCREEN_AXIS_GLIDE || !m->touched || !mayRetarget) {
+        return;
+    }
+    float naturalEnd = isDist ? cur * expf(m->travel) : cur + m->travel;
+    float detent = 0.0f;
+    if (!detentNear(isDist, naturalEnd, &detent)) {
+        return;
+    }
+    float need = axisSpan(isDist, cur, detent);
+    if (need * m->travel <= 0.0f) {
+        return;
+    }
+    float dur = m->dur * need / m->travel;
+    if (dur < SCREEN_ADJUST_RETARGET_MIN * m->dur || dur > SCREEN_ADJUST_RETARGET_MAX * m->dur
+            || dur < SCREEN_ADJUST_RETARGET_FLOOR_S) {
+        return;
+    }
+    m->travel = need;
+    m->dur = dur;
+    m->t = 0.0f;
+    m->landOn = 1;
+    m->landValue = detent;
+}
+
+// Once an axis the stick drove is at rest after the release: eases onto a detent within
+// snapping reach, from rest to rest, unless that would turn back against the glide that
+// brought it here (it went past the detent on purpose). Looked at once per release.
+static void maybeSettle(ScreenAxisMotion* m, int isDist, float cur) {
+    if (m->settleTried || !axisAtRest(m)) {
+        return;
+    }
+    m->settleTried = 1;
+    float detent = 0.0f;
+    if (!m->touched || !detentNear(isDist, cur, &detent)) {
+        return;
+    }
+    float need = axisSpan(isDist, cur, detent);
+    if (fabsf(need) < 1e-6f || need * (float)m->glideDir < 0.0f) {
+        return;
+    }
+    m->mode = SCREEN_AXIS_SETTLE;
+    m->vel = 0.0f;
+    m->travel = need;
+    m->dur = SCREEN_ADJUST_SETTLE_S;
+    m->t = 0.0f;
+    m->landOn = 1;
+    m->landValue = detent;
+}
+
+// Moves the screen by one frame of both axes' motion. held: the trigger / grip is still down,
+// so the stick drives (and ticks its detents and limits); otherwise it is the glide after the
+// release, which neither reads the stick nor ticks, except landing on a detent.
 static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
-                            ScreenInputResult* out) {
-    float sx = in->rStickX;
-    float sy = in->rStickY;
+                            ScreenInputResult* out, int held) {
+    float sx = held ? in->rStickX : 0.0f;
+    float sy = held ? in->rStickY : 0.0f;
     float ax = fabsf(sx);
     float ay = fabsf(sy);
     float curveX = stickResponseSquared(sx);
     float curveY = stickResponseSquared(sy);
     int dirX = curveX > 0.0f ? (sx > 0.0f ? 1 : -1) : 0;
     int dirY = curveY > 0.0f ? (sy > 0.0f ? 1 : -1) : 0;
-
-    if (dirX == 0 && dirY == 0) {
-        st->adjustAxis = ADJUST_AXIS_NONE;
-        st->sizeLimitDir = 0;
-        st->distLimitDir = 0;
-        st->sizeAtLimitNow = 0;
-        st->distAtLimitNow = 0;
-        st->limitHitAxis = ADJUST_AXIS_NONE;
-        st->limitHitDir = 0;
-        return;
-    }
-
-    // F4: Both axes act simultaneously (no Rule 7 axis lock). Highlight dominant axis on readout.
-    st->adjustAxis = ax >= ay ? ADJUST_AXIS_SIZE : ADJUST_AXIS_DIST;
     float dt = in->dt > 0.0f ? in->dt : 0.0f;
+
+    // F4: Both axes act simultaneously (no Rule 7 axis lock). Highlight dominant axis on
+    // readout; once the stick is centred it stays on the axis still coming to rest.
+    if (dirX != 0 || dirY != 0) {
+        st->adjustAxis = ax >= ay ? ADJUST_AXIS_SIZE : ADJUST_AXIS_DIST;
+    }
+    else if (held && axisAtRest(&st->sizeMotion) && axisAtRest(&st->distMotion)) {
+        st->adjustAxis = ADJUST_AXIS_NONE;
+    }
 
     // Y axis: forward (+Y) pushes screen farther away at CONSTANT PHYSICAL WIDTH,
     // so angular size shrinks receding and grows approaching, stopping at FOV/dist limits.
     // A12: Latch distLimitDir until stick Y returns to centre (dirY == 0) so hitting FOV 30°/90°
     // or distance limits emits ONE haptic tick and never buzzes repeatedly.
-    if (dirY != 0) {
+    int landed = 0;
+    float dLog = axisStep(&st->distMotion, (float)dirY * curveY * logf(SCREEN_DIST_LOG_RATE),
+                          dirY != 0, dt, SCREEN_ADJUST_REST_LOG_DIST_S, &landed);
+    int landOnDist = landed && st->distMotion.landOn;
+    if (dLog != 0.0f || landOnDist) {
         float prevDist = st->adjustDistM;
         float prevFov = st->adjustFovDeg;
-        float factor = powf(SCREEN_DIST_LOG_RATE, (float)dirY * curveY * dt);
-        float targetDist = prevDist * factor;
+        float targetDist = landOnDist ? st->distMotion.landValue : prevDist * expf(dLog);
         float nextFov = prevFov;
         float nextDist = prevDist;
         int hitLimit = screenApplyDistanceKeepingPhysicalWidth(
                 prevFov, prevDist, targetDist, &nextFov, &nextDist);
-        checkStickDetentTick(SCREEN_DIST_DETENTS, SCREEN_DIST_DETENT_COUNT, 0.04f,
-                             prevDist, nextDist, dirY,
-                             &st->hasLastDistDetent, &st->lastDistDetentValue, out);
+        int mdir = targetDist > prevDist ? 1 : (targetDist < prevDist ? -1 : 0);
+        if (held && mdir != 0) {
+            checkStickDetentTick(SCREEN_DIST_DETENTS, SCREEN_DIST_DETENT_COUNT, 0.04f,
+                                 prevDist, nextDist, mdir,
+                                 &st->hasLastDistDetent, &st->lastDistDetentValue, out);
+        }
         st->adjustDistM = nextDist;
         st->adjustFovDeg = nextFov;
         if (hitLimit) {
-            st->distAtLimitNow = dirY;
-            if (st->distLimitDir != dirY) {
-                st->distLimitDir = dirY;
-                st->limitHitAxis = ADJUST_AXIS_DIST;
-                st->limitHitDir = dirY;
-                out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+            // Exactly at the limit, and no glide carries on past it
+            axisStop(&st->distMotion);
+            if (dirY != 0 && mdir == dirY) {
+                st->distAtLimitNow = dirY;
+                if (st->distLimitDir != dirY) {
+                    st->distLimitDir = dirY;
+                    st->limitHitAxis = ADJUST_AXIS_DIST;
+                    st->limitHitDir = dirY;
+                    out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                }
             }
         }
         else {
             st->distAtLimitNow = 0;
+            if (landOnDist && out->hapticEvent == SCREEN_HAPTIC_NONE) {
+                out->hapticEvent = SCREEN_HAPTIC_DETENT;
+            }
+        }
+        if (landed) {
+            st->distMotion.landOn = 0;
         }
     }
-    else {
+    if (dirY == 0) {
         st->distLimitDir = 0;
         st->distAtLimitNow = 0;
     }
@@ -2323,13 +2580,18 @@ static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
     // size axis's own [30..90 deg] limits (C2). If a prior distance push moved FOV
     // outside [30..90 deg], pushing further past that edge hits the size limit cleanly
     // without snapping, while pushing back toward [30..90 deg] moves smoothly.
-    if (dirX != 0) {
+    landed = 0;
+    float dFov = axisStep(&st->sizeMotion, (float)dirX * curveX * SCREEN_FOV_SPEED_DEG_S,
+                          dirX != 0, dt, SCREEN_ADJUST_REST_FOV_DEG_S, &landed);
+    int landOnSize = landed && st->sizeMotion.landOn;
+    if (dFov != 0.0f || landOnSize) {
         float prevFov = st->adjustFovDeg;
-        float nextFov = prevFov + (float)dirX * curveX * SCREEN_FOV_SPEED_DEG_S * dt;
+        float nextFov = landOnSize ? st->sizeMotion.landValue : prevFov + dFov;
+        int mdir = nextFov > prevFov ? 1 : (nextFov < prevFov ? -1 : 0);
         int hitMin = 0;
         int hitMax = 0;
         float clampedFov = nextFov;
-        if (dirX < 0) {
+        if (mdir < 0) {
             if (prevFov <= SCREEN_FOV_MIN_DEG + 1e-4f) {
                 clampedFov = prevFov;
                 hitMin = 1;
@@ -2339,7 +2601,7 @@ static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
                 hitMin = 1;
             }
         }
-        else {
+        else if (mdir > 0) {
             if (prevFov >= SCREEN_FOV_MAX_DEG - 1e-4f) {
                 clampedFov = prevFov;
                 hitMax = 1;
@@ -2350,24 +2612,35 @@ static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
             }
         }
         clampedFov = screenClampDistFov(clampedFov);
-        checkStickDetentTick(SCREEN_FOV_DETENTS, SCREEN_FOV_DETENT_COUNT, 0.4f,
-                             prevFov, clampedFov, dirX,
-                             &st->hasLastSizeDetent, &st->lastSizeDetentValue, out);
+        if (held && mdir != 0) {
+            checkStickDetentTick(SCREEN_FOV_DETENTS, SCREEN_FOV_DETENT_COUNT, 0.4f,
+                                 prevFov, clampedFov, mdir,
+                                 &st->hasLastSizeDetent, &st->lastSizeDetentValue, out);
+        }
         st->adjustFovDeg = clampedFov;
         if (hitMin || hitMax) {
-            st->sizeAtLimitNow = dirX;
-            if (st->sizeLimitDir != dirX) {
-                st->sizeLimitDir = dirX;
-                st->limitHitAxis = ADJUST_AXIS_SIZE;
-                st->limitHitDir = dirX;
-                out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+            axisStop(&st->sizeMotion);
+            if (dirX != 0 && mdir == dirX) {
+                st->sizeAtLimitNow = dirX;
+                if (st->sizeLimitDir != dirX) {
+                    st->sizeLimitDir = dirX;
+                    st->limitHitAxis = ADJUST_AXIS_SIZE;
+                    st->limitHitDir = dirX;
+                    out->hapticEvent = SCREEN_HAPTIC_LIMIT;
+                }
             }
         }
         else {
             st->sizeAtLimitNow = 0;
+            if (landOnSize && out->hapticEvent == SCREEN_HAPTIC_NONE) {
+                out->hapticEvent = SCREEN_HAPTIC_DETENT;
+            }
+        }
+        if (landed) {
+            st->sizeMotion.landOn = 0;
         }
     }
-    else {
+    if (dirX == 0) {
         st->sizeLimitDir = 0;
         st->sizeAtLimitNow = 0;
     }
@@ -2376,6 +2649,56 @@ static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
         st->limitHitAxis = ADJUST_AXIS_NONE;
         st->limitHitDir = 0;
     }
+}
+
+// After the release: once both axes are at rest, each the stick drove may settle onto a detent
+// (distance first: it moves the angular width too, so the size settles after it), and when
+// nothing is left moving the adjust is saved where it came to rest.
+static void glideSettleOrFinish(ScreenInputState* st, ScreenInputResult* out) {
+    if (!st->adjustGliding) {
+        return;
+    }
+    if (axisAtRest(&st->distMotion)) {
+        maybeSettle(&st->distMotion, 1, st->adjustDistM);
+    }
+    if (axisAtRest(&st->distMotion) && axisAtRest(&st->sizeMotion)) {
+        maybeSettle(&st->sizeMotion, 0, st->adjustFovDeg);
+    }
+    if (axisAtRest(&st->distMotion) && axisAtRest(&st->sizeMotion)) {
+        st->adjustFovDeg = screenClampDistFov(st->adjustFovDeg);
+        st->adjustDistM = screenClampDist(st->adjustDistM);
+        clearMotion(st);
+        st->adjustAxis = ADJUST_AXIS_NONE;
+        out->adjustSaved = 1;
+    }
+}
+
+// The trigger / grip let go of a stick adjust: from here it glides (and maybe settles) to rest
+// and is saved there. B still undoes it until then.
+static void beginGlide(ScreenInputState* st) {
+    clearHeldAdjust(st);
+    lockStickAfterAdjust(st);
+    st->adjustGliding = 1;
+    st->distMotion.settleTried = 0;
+    st->sizeMotion.settleTried = 0;
+    planReleaseAxis(&st->distMotion, 1, st->adjustDistM, SCREEN_ADJUST_REST_LOG_DIST_S, 1);
+    // The size glide lands on its detent exactly only while the distance (which moves the
+    // angular width too) is not moving; otherwise the settle at rest takes it
+    planReleaseAxis(&st->sizeMotion, 0, st->adjustFovDeg, SCREEN_ADJUST_REST_FOV_DEG_S,
+                    axisAtRest(&st->distMotion));
+}
+
+int screenInputAdjustHoldsScreen(const ScreenInputState* st) {
+    return (st != NULL && (st->adjustActive || st->adjustGliding)) ? 1 : 0;
+}
+
+int screenInputStopGlide(ScreenInputState* st) {
+    if (st == NULL || !st->adjustGliding) {
+        return 0;
+    }
+    clearMotion(st);
+    st->adjustAxis = ADJUST_AXIS_NONE;
+    return 1;
 }
 
 static void stepHandAdjust(ScreenInputState* st, const ScreenInputFrame* in,
@@ -2507,7 +2830,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     memset(out, 0, sizeof(*out));
     out->sizePresetIdx = SCREEN_PRESET_NONE;
 
-    if (!st->adjustActive) {
+    if (!st->adjustActive && !st->adjustGliding) {
         st->adjustFovDeg = screenClampDistFov(in->curFovDeg);
         st->adjustDistM = screenClampDist(in->curDistM);
     }
@@ -2518,6 +2841,10 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     if (in->externalGrabActive) {
         if (st->adjustActive) {
             cancelAdjustUndo(st, out);
+        }
+        else if (st->adjustGliding) {
+            // The grab takes the screen from where the glide had it
+            commitGlide(st, out);
         }
         st->trigState = in->triggerDown ? SCREEN_HOLD_CANCELLED : SCREEN_HOLD_IDLE;
         st->gripState = in->gripDown ? SCREEN_GRIP_CANCELLED : SCREEN_GRIP_IDLE;
@@ -2554,8 +2881,9 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
 
     // 1. B button priority (Rule 10):
     //    adjust undo -> close card -> close palette -> double-B exit
+    //    (an adjust still gliding after its release is not saved yet, so B undoes it too)
     if (bEdge) {
-        if (st->adjustActive) {
+        if (st->adjustActive || st->adjustGliding) {
             cancelAdjustUndo(st, out);
             out->bAction = SCREEN_B_UNDO_ADJUST;
             if (in->triggerDown) {
@@ -2585,6 +2913,12 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                 st->lastBExitPromptNs = in->nowNs;
             }
         }
+    }
+
+    // A new press while the last adjust is still gliding lands it where it is first, so what
+    // the press goes on to do starts from a saved screen
+    if (st->adjustGliding && (trigEdge || gripEdge)) {
+        commitGlide(st, out);
     }
 
     // 2. Trigger / Pinch handling (Rules 1-6, 12, and hand-tracking pinch adjust)
@@ -2658,7 +2992,12 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
 
     if (trigRelease) {
         if (st->trigState == SCREEN_HOLD_ADJUSTING && st->adjustActive && !st->adjustByGrip) {
-            finishAdjustSave(st, out);
+            if (st->adjustByHand) {
+                finishAdjustSave(st, out);
+            }
+            else {
+                beginGlide(st);
+            }
         }
         else if (st->trigState == SCREEN_HOLD_ON_SCREEN && in->target == SCREEN_TARGET_SCREEN) {
             // Rule 2 applies universally (including when triggerAdjustEnabled == 0
@@ -2696,7 +3035,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
 
     if (gripRelease) {
         if (st->gripState == SCREEN_GRIP_ADJUSTING && st->adjustActive && st->adjustByGrip) {
-            finishAdjustSave(st, out);
+            beginGlide(st);
         }
         st->gripState = SCREEN_GRIP_IDLE;
     }
@@ -2709,10 +3048,16 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             stepHandAdjust(st, in, out);
         }
         else {
-            stepStickAdjust(st, in, out);
+            stepStickAdjust(st, in, out, 1);
         }
     }
     else {
+        if (st->adjustGliding) {
+            // Let go: the glide runs from the last held frame, so the release frame's dt is
+            // part of it (the same time whatever the frame rate), then settles and saves
+            stepStickAdjust(st, in, out, 0);
+            glideSettleOrFinish(st, out);
+        }
         // 5. Non-adjust buttons (A, Y, Menu, Right stick click, Left stick, Right stick X)
         if (aEdge) {
             // §6.4: A toggles play/pause in every column except "adjusting"
@@ -2837,10 +3182,12 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
 
     // Populate outputs
     out->adjustActive = st->adjustActive;
+    out->adjustGliding = st->adjustGliding;
     out->adjustAxis = st->adjustAxis;
     out->sphereDragActive = (!st->adjustActive && st->gripState == SCREEN_GRIP_SPHERE
                              && !st->gripPrePushed) ? 1 : 0;
-    out->hideControlBar = st->adjustActive ? 1 : 0;
+    // The bar stays away until the screen it sits on has come to rest
+    out->hideControlBar = (st->adjustActive || st->adjustGliding) ? 1 : 0;
     out->paletteDimmed = (st->adjustActive && in->paletteOpen) ? 1 : 0;
     out->fovDeg = st->adjustFovDeg;
     out->distM = st->adjustDistM;
@@ -2877,4 +3224,42 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     st->prevY = in->btnY ? 1 : 0;
     st->prevMenu = in->btnMenu ? 1 : 0;
     st->prevRStickClick = in->rStickClick ? 1 : 0;
+}
+
+XrPosef screenGiantPose(XrPosef current, Vec3 head, Vec3 faceRef, float distM, float elevDeg,
+                        int faceActive) {
+    Vec3 sp = { current.position.x, current.position.y, current.position.z };
+    float dx = sp.x - head.x;
+    float dz = sp.z - head.z;
+    float fallbackYaw = screenPoseYaw(current.orientation);
+    float hLen = sqrtf(dx * dx + dz * dz);
+    if (hLen > 1e-3f) {
+        dx /= hLen;
+        dz /= hLen;
+    }
+    else {
+        // Straight above or below the head: out along the way the screen faces (its back,
+        // +Z, points at the viewer)
+        dx = -sinf(fallbackYaw);
+        dz = -cosf(fallbackYaw);
+    }
+    float d = screenClampDist(distM);
+    float e = elevDeg * (float)M_PI / 180.0f;
+    XrPosef out = current;
+    out.position.x = head.x + dx * cosf(e) * d;
+    out.position.y = head.y + sinf(e) * d;
+    out.position.z = head.z + dz * cosf(e) * d;
+    Vec3 np = { out.position.x, out.position.y, out.position.z };
+    float roll = screenPoseRoll(current.orientation);
+    if (faceActive) {
+        float tiltOffset = screenPosePitch(current.orientation)
+                - screenAutoFacingPitch(sp, faceRef);
+        out.orientation = screenComputeFacingOrientation(np, head, tiltOffset, roll, fallbackYaw);
+    }
+    else {
+        float yaw = screenAutoFacingYaw(np, head, fallbackYaw);
+        out.orientation = orientFromYawPitchRoll(
+                yaw, clampf(screenPosePitch(current.orientation), -1.52f, 1.52f), roll);
+    }
+    return out;
 }

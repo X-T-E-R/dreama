@@ -1560,6 +1560,29 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenDimensions(JNIEn
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
+// Enqueues the palette's 巨幕 preset: on with its dimensions, off with the ones it replaced.
+// Applied on the render thread after any plain dimensions queued with it.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenGiant(JNIEnv* env,
+                                                                     jobject thiz,
+                                                                     jlong handle,
+                                                                     jboolean on,
+                                                                     jfloat fovDeg,
+                                                                     jfloat distM,
+                                                                     jfloat curvature) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasScreenGiant = 1;
+    ctx->localPending.screenGiantOn = on ? 1 : 0;
+    ctx->localPending.giantFovDeg = fovDeg;
+    ctx->localPending.giantDistM = distM;
+    ctx->localPending.giantCurve = curvature;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeTriggerPaletteHaptic(JNIEnv* env, jobject thiz,
                                                                        jlong handle, jint kind) {

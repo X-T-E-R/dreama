@@ -1935,6 +1935,14 @@ typedef struct XrCtx {
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;
     Vec3 adjustDirVec;
+    // A glide a recentre cut short: IN_ADJUST_SAVED goes out on the next input frame
+    int adjustSavePending;
+    // What the palette's 巨幕 preset replaced, put back when it is switched off while the
+    // screen still sits where the preset put it (giantAppliedPose)
+    int giantSnapValid;
+    XrPosef giantSnapPose;
+    Vec3 giantSnapFaceRef;
+    XrPosef giantAppliedPose;
     Vec3 grabHeadPos;
     int poseNeedsCurveMigration;
     unsigned char* readoutFlipBuf;
@@ -2041,6 +2049,13 @@ typedef struct XrCtx {
         float screenFovDeg;
         float screenDistM;
         float screenCurve;
+        // The palette's 巨幕 preset: on places the screen far, wide, raised and facing the
+        // viewer at these dimensions; off puts back what it replaced, at these (the previous)
+        int hasScreenGiant;
+        int screenGiantOn;
+        float giantFovDeg;
+        float giantDistM;
+        float giantCurve;
         int pendingHaptic;
         int hasSubtitleState;
         int subtitleVisible;

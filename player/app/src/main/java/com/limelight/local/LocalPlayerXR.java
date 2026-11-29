@@ -2638,7 +2638,12 @@ public class LocalPlayerXR extends Activity
                 updateTransportBarAspect();
             }
         }
-        if (res.getScreenChanged()) {
+        if (res.getScreenGiantChanged()) {
+            // The 巨幕 preset moves the screen as well as sizing it
+            GlobalPaletteSettings g = palette.getGlobal();
+            r.setLocalScreenGiant(g.getScreenGiant(),
+                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
+        } else if (res.getScreenChanged()) {
             GlobalPaletteSettings g = palette.getGlobal();
             r.setLocalScreenDimensions(
                     g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
@@ -2955,7 +2960,8 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_quality_unavailable_now),
                 getString(R.string.vr_palette_quality_pending),
                 getString(R.string.vr_palette_audio_unsupported_notice),
-                getString(R.string.vr_palette_audio_unsupported_skipped));
+                getString(R.string.vr_palette_audio_unsupported_skipped),
+                getString(R.string.vr_palette_screen_giant));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {

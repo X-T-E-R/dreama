@@ -1373,4 +1373,7 @@
     <string name="player_notice_audio_silent">音频无法解码，将静音播放</string>
     <string name="vr_palette_audio_unsupported_notice">这条音轨无法解码，仍在播放原来的音轨</string>
     <string name="vr_palette_audio_unsupported_skipped">跳过了无法解码的音轨</string>
+
+    <!-- 屏幕 page, 距离 row: the far giant-screen preset chip (PaletteState.toggleScreenGiant) -->
+    <string name="vr_palette_screen_giant">巨幕</string>
 </resources>

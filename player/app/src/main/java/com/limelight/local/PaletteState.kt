@@ -283,6 +283,8 @@ data class PaletteStrings(
     val qualityPendingSuffix: String = "即将切换",
     val audioUnsupportedNotice: String = "这条音轨无法解码，仍在播放原来的音轨",
     val audioUnsupportedSkipped: String = "跳过了无法解码的音轨",
+    // The 巨幕 preset's chip on the 屏幕 page's 距离 row
+    val screenGiant: String = "巨幕",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -305,6 +307,12 @@ data class GlobalPaletteSettings(
     val screenFovDeg: Float = 50f,
     val screenDistM: Float = 3.0f,
     val screenCurvaturePct: Int = 0,
+    // The 巨幕 preset (the 距离 row's chip): the screen far, wide, raised and facing the viewer,
+    // and the size / distance it replaced, put back when it is switched off. Any other change to
+    // the size or the distance switches it off where the screen is.
+    val screenGiant: Boolean = false,
+    val giantPrevFovDeg: Float = 50f,
+    val giantPrevDistM: Float = 3.0f,
     val environment: PaletteEnvironment = PaletteEnvironment.PASSTHROUGH,
     val danmakuOn: Boolean = true,
     val danmakuArea: DanmakuArea = DanmakuArea.HALF,
@@ -426,6 +434,9 @@ data class PaletteActionResult(
     val stereoChanged: Boolean = false,
     val sourceFormatChanged: Boolean = false,
     val screenChanged: Boolean = false,
+    // With screenChanged: the 巨幕 preset went on or off, sent as setLocalScreenGiant (it moves
+    // the screen as well as sizing it) rather than as plain dimensions
+    val screenGiantChanged: Boolean = false,
     val environmentChanged: Boolean = false,
     val danmakuChanged: Boolean = false,
     val danmakuRetryRequested: Boolean = false,
@@ -1024,11 +1035,18 @@ class PaletteController(
         defaultSourceFormat = format
     }
 
-    /** Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg, 0.5..12 m). */
+    /**
+     * Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg,
+     * 0.5..40 m). Moved off the 巨幕 preset's size or distance, the chip goes off where it is.
+     */
     fun syncExternalScreen(fovDeg: Float, distM: Float) {
+        val fov = ScreenReadout.clampDistFov(fovDeg)
+        val dist = ScreenReadout.clampDist(distM)
+        val moved = abs(fov - global.screenFovDeg) >= 0.05f || abs(dist - global.screenDistM) >= 0.005f
         global = global.copy(
-            screenFovDeg = ScreenReadout.clampDistFov(fovDeg),
-            screenDistM = ScreenReadout.clampDist(distM),
+            screenFovDeg = fov,
+            screenDistM = dist,
+            screenGiant = global.screenGiant && !moved,
         )
     }
 
@@ -1738,7 +1756,9 @@ class PaletteController(
                         else PaletteActionResult()
                     }
                     RowControlKind.FLOAT_SLIDER -> {
-                        if (target.onFloatAutoChip) toggleFloatAuto()
+                        if (target.onFloatAutoChip) {
+                            if (activeTab == XrShared.PALETTE_TAB_SCREEN) toggleScreenGiant() else toggleFloatAuto()
+                        }
                         else if (target.onSlider) handleSliderDrag(row, px)
                         else PaletteActionResult()
                     }
@@ -1946,7 +1966,8 @@ class PaletteController(
                 setFloatSliderNormalized(frac)
             } else PaletteActionResult()
             XrShared.PALETTE_TAB_SCREEN -> {
-                val frac = sliderFrac(localX)
+                // The distance track sits after the 巨幕 chip, where the 3D page's float track does
+                val frac = if (row == 1) floatSliderFrac(localX) else sliderFrac(localX)
                 when (row) {
                     0 -> {
                         if (!sizeSliderDragActive) {
@@ -2281,7 +2302,7 @@ class PaletteController(
     private fun setScreenFov(fovDeg: Float, hitDetent: Boolean): PaletteActionResult {
         val clamped = ScreenReadout.clampLocalSizeTarget(global.screenFovDeg, fovDeg)
         if (abs(clamped - global.screenFovDeg) < 0.05f) return PaletteActionResult()
-        global = global.copy(screenFovDeg = clamped)
+        global = global.copy(screenFovDeg = clamped, screenGiant = false)
         return PaletteActionResult(
             changed = true,
             screenChanged = true,
@@ -2318,7 +2339,7 @@ class PaletteController(
         if (!hitLimit) {
             screenDistFovLimitLatched = false
         }
-        global = global.copy(screenFovDeg = nextFov, screenDistM = nextDist)
+        global = global.copy(screenFovDeg = nextFov, screenDistM = nextDist, screenGiant = false)
         val haptic = when {
             hitLimit && (!fromDrag || !screenDistFovLimitLatched) -> {
                 if (fromDrag) screenDistFovLimitLatched = true
@@ -2331,6 +2352,40 @@ class PaletteController(
             changed = true,
             screenChanged = true,
             hapticKind = haptic,
+            saveGlobalSettings = true,
+        )
+    }
+
+    /**
+     * The 巨幕 preset, A/B against what it replaced: on, the screen goes out to
+     * [ScreenReadout.GIANT_DIST_M], [ScreenReadout.GIANT_FOV_DEG] wide, raised and facing the
+     * viewer (native applyScreenGiant); off, back to the size and distance it had (and the pose,
+     * when nothing moved it since). The curve is left as it is.
+     */
+    fun toggleScreenGiant(): PaletteActionResult {
+        if (screenDistDisabledMessage != null) return PaletteActionResult()
+        global = if (!global.screenGiant) {
+            global.copy(
+                screenGiant = true,
+                giantPrevFovDeg = global.screenFovDeg,
+                giantPrevDistM = global.screenDistM,
+                screenFovDeg = ScreenReadout.GIANT_FOV_DEG,
+                screenDistM = ScreenReadout.GIANT_DIST_M,
+            )
+        } else {
+            global.copy(
+                screenGiant = false,
+                screenFovDeg = ScreenReadout.clampDistFov(global.giantPrevFovDeg),
+                screenDistM = ScreenReadout.clampDist(global.giantPrevDistM),
+            )
+        }
+        screenDistFovLimitLatched = false
+        return PaletteActionResult(
+            changed = true,
+            screenChanged = true,
+            screenGiantChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_DETENT,
+            clickSound = true,
             saveGlobalSettings = true,
         )
     }
@@ -2879,6 +2934,7 @@ class PaletteController(
                 mixInt(global.screenFovDeg.roundToInt())
                 mixInt((global.screenDistM * 100f).roundToInt())
                 mixInt(global.screenCurvaturePct)
+                mixBool(global.screenGiant)
                 mixInt(global.environment.ordinal)
             }
             XrShared.PALETTE_TAB_DANMAKU -> {
@@ -2959,7 +3015,8 @@ class PaletteController(
             else -> RowControlKind.NONE
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
-            0, 1, 2 -> RowControlKind.SLIDER
+            0, 2 -> RowControlKind.SLIDER
+            1 -> RowControlKind.FLOAT_SLIDER // [巨幕] chip, then the distance track
             3 -> RowControlKind.CHIPS
             else -> RowControlKind.NONE
         }
@@ -3166,6 +3223,10 @@ class PaletteController(
             ((localX - XrShared.PALETTE_SLIDER_OFFSET_X) / XrShared.PALETTE_SLIDER_W.toFloat())
                 .coerceIn(0f, 1f)
 
+        fun floatSliderFrac(localX: Float): Float =
+            ((localX - XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X) / XrShared.PALETTE_FLOAT_SLIDER_W.toFloat())
+                .coerceIn(0f, 1f)
+
         fun hitChipIndex(localX: Float, count: Int): Int {
             if (count <= 0) return -1
             val start = XrShared.PALETTE_CTRL_OFFSET_X.toFloat()
@@ -3186,6 +3247,7 @@ class PaletteController(
                 stereoChanged = a.stereoChanged || b.stereoChanged,
                 sourceFormatChanged = a.sourceFormatChanged || b.sourceFormatChanged,
                 screenChanged = a.screenChanged || b.screenChanged,
+                screenGiantChanged = a.screenGiantChanged || b.screenGiantChanged,
                 environmentChanged = a.environmentChanged || b.environmentChanged,
                 danmakuChanged = a.danmakuChanged || b.danmakuChanged,
                 danmakuRetryRequested = a.danmakuRetryRequested || b.danmakuRetryRequested,
