@@ -395,6 +395,7 @@ void danmakuInit(XrCtx* ctx) {
     dm->lockReady = 1;
     atomic_init(&dm->glFailed, 0);
     danmakuPipelineInit(&dm->pipe);
+    overlayDanmakuGiveWayReset(&dm->giveWay);
     overlayDanmakuBucketInit(&dm->bucket);
     dm->areaBotFrac = 0.5f;
     dm->globalOpacity = 0.8f;
@@ -1819,6 +1820,54 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     float effOpacity = dm->globalOpacity * posFadeAlpha;
     float zoneVMin = renderLayout->texMarginV;
     float zoneVMax = 1.0f - renderLayout->texMarginV;
+
+    // Danmaku gives way to the subtitles showing (as drawn last frame, carried on by their
+    // motion): the comments crossing them, seen from the head, fade there. On the surface the
+    // comments are drawn on this frame, before the content hash (alpha is part of the content).
+    {
+        for (int i = 0; i < uploadEventCount; i++) {
+            if (uploadEvents[i].isClear) {
+                // Slot generations start over with the atlas
+                overlayDanmakuGiveWayReset(&dm->giveWay);
+                break;
+            }
+        }
+        int subShowing = (ctx->subtitleVisible && ctx->subtitleSwapchain != XR_NULL_HANDLE
+                && ctx->subtitleCueId != 0u
+                && ctx->subtitleArtReady == (int)ctx->subtitleCueId) ? 1 : 0;
+        Vec3 eye = { 0.0f, 0.0f, 0.0f };
+        if (!(headLocked && !roomOn)) {
+            eye = (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        }
+        dm->giveWayCueId = 0u;
+        dm->giveWayFrameNs = frameMonoNs;
+        if (subShowing && overlayGiveWayKeepOutBuild(&ctx->subtitleGiveWay,
+                                                     ctx->subtitleContentFrac, eye,
+                                                     OVERLAY_GIVEWAY_MARGIN_DEG,
+                                                     &dm->giveWayKo)) {
+            dm->giveWayCueId = ctx->subtitleCueId;
+        }
+        else {
+            dm->giveWayKo.valid = 0;
+        }
+        OverlaySurfaceGeom gwSurf = dm->lastSurface;
+        if (needConicalProj && dm->surroundProjFailed) {
+            // Drawn on the fallback layer below
+            overlayComputeDanmakuFallbackSurfaceAtHeadYaw(
+                    surroundAnchorPos, screenPose, screenWidth, screenHeight,
+                    screenRadius, screenCurved, ctx->cylinderSupported, roomOn,
+                    screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
+                    &dm->lastLayout, surroundHeadYaw, &gwSurf);
+            if (surroundTurnLayer) {
+                overlaySurroundApplyLevelResidual(&gwSurf, surroundAnchorPos,
+                                                  surroundCenterElevDeg, surroundHeadYaw,
+                                                  surroundLevelYaw);
+            }
+        }
+        overlayDanmakuGiveWayStep(&dm->giveWay, dm->giveWayCueId != 0u ? &dm->giveWayKo : NULL,
+                                  &gwSurf, texLayout->widthDeg > 1.0f ? texLayout->widthDeg : 50.0f,
+                                  paddedH, snap.nextDepth.midPhiDeg, dt, dm->gpuInst, visible);
+    }
 
     uint64_t contentHash = computeDanmakuContentHash(
             dm, texLayout, snap.nextDepth.midPhiDeg, farRelPhi,

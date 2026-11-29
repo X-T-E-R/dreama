@@ -224,6 +224,13 @@ typedef struct {
     int surroundTexYawValid;
     OverlaySurroundBandFrame surroundBand;
     OverlaySurroundRemapCache surroundRemapCache;
+    // Giving way to the subtitles: each comment's fade, the keep-out it was faded for this frame,
+    // the cue that keep-out was for (0 none) and the frame (addSubtitleLayer, later in the same
+    // frame, holds back subtitles the comments were not faded for)
+    OverlayDanmakuGiveWay giveWay;
+    OverlayGiveWayKeepOut giveWayKo;
+    uint32_t giveWayCueId;
+    int64_t giveWayFrameNs;
     GLuint surroundProjProg;
     GLint surroundProjVpUniform;
     GLint surroundProjTexUniform;

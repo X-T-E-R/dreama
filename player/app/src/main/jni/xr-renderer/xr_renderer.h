@@ -2093,6 +2093,10 @@ typedef struct XrCtx {
     OverlaySubtitleSlotEase subtitleSlotEase;
     OverlaySurfaceGeom lastSubtitleSurface;
     int lastSubtitleSurfaceValid;
+    // The subtitles as last drawn, for the next frame's danmaku pass to give way to, and how
+    // many frames in a row they have waited for it (OVERLAY_GIVEWAY_MAX_WAIT_FRAMES at most)
+    OverlayGiveWaySubtitle subtitleGiveWay;
+    int subtitleGiveWayWaits;
     SubtitleDepthTracker subtitleDepth;
     SubtitleAvoidanceState subtitleAvoid;
     atomic_uint subtitleContentPhiBits;

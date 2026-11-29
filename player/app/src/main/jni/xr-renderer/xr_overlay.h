@@ -143,16 +143,17 @@
 #define OVERLAY_SUBTITLE_BELOW_MIN_BOT    (-50.0f)
 #define OVERLAY_SUBTITLE_ABOVE_MAX_TOP    55.0f
 #define OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG 1.0f
-// A manual band over the slot under the picture: the subtitles go, in order, (1) in that slot
-// when the band's footprint clears it, (2) under the band while their bottom stays at or above
-// OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT world elevation (no deeper to read them), (3) inside the
-// picture's lower edge (fallbackInside, lifted clear of the band where it reaches in), and (4)
-// above the screen only when the band leaves no room inside either. Before, they were pushed
-// under the band to -50 deg (-43 at 70 deg) and from there jumped 72 deg over the picture.
+// A manual band over the slot under the picture: the subtitles stay (1) in that slot when the
+// band's footprint clears it, (2) go under the band while their bottom stays at or above
+// OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT world elevation (no deeper to read them), and otherwise
+// (3) keep that slot under the band (belowDanmakuAvoidState 2), where the comments crossing the
+// subtitles fade instead (overlayDanmakuGiveWayStep). Danmaku never puts them inside the picture
+// or above the screen: those are the T8 fallbacks for a slot out of reach (-50 deg) only, and a
+// subtitle position the user chose stays where it is.
 #define OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT (-32.0f)
-// Back from the fallback to under a manual band only with this much room to spare beneath the
+// Back from the band's slot to under the band only with this much room to spare beneath the
 // limit, so a band or screen dragged near the point where the subtitles no longer fit under it
-// does not flip them into the picture and back
+// does not flip them between the two
 #define OVERLAY_SUBTITLE_BELOW_FALLBACK_HYST_DEG 3.0f
 // Direct danmaku-zone manipulation hitbox, rates & hand-tracking thresholds (§6.13)
 #define OVERLAY_DMZONE_HIT_PAD_DEG        1.0f
@@ -641,13 +642,12 @@ typedef struct {
 // A manual band is levelled at the head yaw, so where it crosses the screen moves as the head
 // turns. What subtitles and the control bar avoid is its reach over every head yaw from which
 // any of the screen can be in view: the screen's half width plus OVERLAY_SURROUND_AVOID_FIELD_
-// HALF_DEG either side of the screen, at most 125 deg, so it depends on where the screen, band
-// and subtitles are and never moves with the head. The field taken is 70 deg either side of the
-// head's yaw rather than the headset's 52.5 (PICO 4: 105 deg across) so it holds with the head
-// pitched down or rolled, which brings more of the band's sides into view (at 52.5 and 90 the
-// subtitles under a band at -26 were crossed with the head pitched 15-45 deg or rolled 20).
-#define OVERLAY_SURROUND_AVOID_FIELD_HALF_DEG 70.0f
-#define OVERLAY_SURROUND_AVOID_YAW_RANGE_MAX_DEG 125.0f
+// HALF_DEG either side of the screen (the headset's field: PICO 4, 105 deg across), at most
+// 90 deg, so it depends on where the screen, band and subtitles are and never moves with the
+// head. With the head pitched or rolled more of the band's sides can come into view and cross
+// the subtitles; those comments give way (overlayDanmakuGiveWayStep) rather than the subtitles.
+#define OVERLAY_SURROUND_AVOID_FIELD_HALF_DEG 52.5f
+#define OVERLAY_SURROUND_AVOID_YAW_RANGE_MAX_DEG 90.0f
 #define OVERLAY_SURROUND_AVOID_YAW_GRID_DEG 10.0f
 // The head may stand this far off where the footprint is taken from: the band, nearer (or
 // farther) than the screen, then crosses it up to atan(s / rB) - atan(s / D) off, which the
@@ -892,9 +892,10 @@ typedef struct {
     int belowSubOccActive;         // 1 when manual SURROUND overlaps screen horizontally (below-sub occluder)
     float belowSubOccTopRelDeg;    // manual band screen-relative top elevation (deg)
     float belowSubOccBotRelDeg;    // manual band screen-relative bottom elevation (deg)
-    int inPicOccActive;            // 1 when manual SURROUND overlaps in-picture subtitle zone
-    float inPicOccTopWorldElevDeg; // world top elevation (deg) for overlayStepSubtitlePlacement
-    float inPicOccBotWorldElevDeg; // world bottom elevation (deg) for overlayStepSubtitlePlacement
+    int inPicOccActive;            // 1 when manual SURROUND crosses the picture (informational:
+                                   // subtitles inside the picture do not move for it)
+    float inPicOccTopWorldElevDeg; // world top elevation (deg) of that crossing
+    float inPicOccBotWorldElevDeg; // world bottom elevation (deg) of that crossing
 } OverlayDanmakuAvoidance;
 
 // Projects the manual SURROUND great-circle band's true 3D top/bottom edges directly onto
@@ -1211,12 +1212,16 @@ typedef struct {
     uint32_t slotGen;   // expected generation; skipped until GPU upload of this gen lands
 } DanmakuNativeItem;
 
-// Packed per-instance GPU vertex buffer struct (13 floats = 52 bytes)
+// Per-instance GPU vertex buffer struct: the 13 floats the vertex shader reads (attributes at
+// offsetof, stride sizeof), then which comment it is, which the shader does not read (the
+// give-way fade keeps its state by it through the SURROUND remap's compaction)
 typedef struct {
     float rect[4];      // x0, y0, w, h in [0..1] zone coords
     float uv[4];        // u0, v0, du, dv in [0..1] atlas coords
     float colorAlpha[4];// r, g, b, alpha
     float phiDeg;       // effective crossed disparity in degrees
+    int32_t slot;       // its atlas slot in [0, DANMAKU_MAX_SLOTS)
+    uint32_t gen;       // that slot's generation (>= 1); 0 when the comment is not tracked
 } DanmakuGpuInstance;
 
 typedef struct {
@@ -1356,6 +1361,96 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
                              int64_t frameMonoNs, float dtSec,
                              DanmakuGpuInstance* outInst, int maxOut,
                              int* outAnyParallax);
+
+// Danmaku gives way to subtitles (Bilibili's 防挡字幕). While a cue is showing, every frame, the
+// comments whose drawn quads cross the subtitles' drawn rectangle, both seen from the head with
+// a OVERLAY_GIVEWAY_MARGIN_DEG margin around the subtitles, fade to OVERLAY_GIVEWAY_ALPHA of their
+// alpha over OVERLAY_GIVEWAY_FADE_S, and come back the same way once clear (or the cue is gone).
+// A comment on its way to the subtitles starts fading where its motion as seen from the head
+// (taken from the last frame) would bring it to them within the fade, so it is down before it
+// gets there; one that is over them without having come (the cue starts under it, it appears
+// there, it jumps there) is put down at once, so no comment over a showing subtitle is ever
+// drawn above OVERLAY_GIVEWAY_ALPHA. Comments keep moving; only their alpha changes. Every band,
+// strip and mode, head-locked too: the danmaku and the subtitles are drawn in the same space.
+#define OVERLAY_GIVEWAY_ALPHA 0.15f
+#define OVERLAY_GIVEWAY_FADE_S 0.15f
+#define OVERLAY_GIVEWAY_MARGIN_DEG 1.0f
+// What a comment's lead may reach: a step in what it is seen against (the band texture
+// re-stepping, a subtitle jump) is not taken for motion beyond this
+#define OVERLAY_GIVEWAY_MAX_LEAD_DEG 12.0f
+// Subtitles the comments were not faded for wait at most this many frames in a row
+#define OVERLAY_GIVEWAY_MAX_WAIT_FRAMES 3
+// Sampled across and down the subtitles' drawn rectangle
+#define OVERLAY_GIVEWAY_SUB_COLS 9
+#define OVERLAY_GIVEWAY_SUB_ROWS 3
+
+// Where on a surface the point (u, v) of its texture is drawn (u left to right, v top to bottom,
+// both 0..1; a conical surface on the flat segments it is drawn as, past its edges on the end
+// segment's plane): 0 when the surface is degenerate
+int overlaySurfacePointAtUv(const OverlaySurfaceGeom* surf, float u, float v, Vec3* out);
+
+// The subtitles as last drawn, kept for the next frame's danmaku pass, which runs before them
+#define OVERLAY_GIVEWAY_SUB_SLOT 1     // under or over the picture: the text is at the top,
+                                       // contentFrac of the panel
+#define OVERLAY_GIVEWAY_SUB_PANEL 2    // inside the picture where the user put them: all of it
+#define OVERLAY_GIVEWAY_SUB_CROPPED 3  // T8's inside fallback: cropped to the text drawn on it
+typedef struct {
+    int valid;
+    int kind;
+    float contentFrac;          // the text the surface was drawn for (CROPPED)
+    OverlaySurfaceGeom surf;
+    int prevValid;
+    OverlaySurfaceGeom prev;    // the frame before, to carry their motion on by a frame
+} OverlayGiveWaySubtitle;
+void overlayGiveWaySubtitleReset(OverlayGiveWaySubtitle* s);
+void overlayGiveWaySubtitleRecord(OverlayGiveWaySubtitle* s, const OverlaySurfaceGeom* surf,
+                                  int kind, float contentFrac);
+
+// The subtitles' drawn rectangle as seen from the eye, in longitude / latitude about their own up
+// (longitude 0 towards their centre): its samples, where they are and where their last motion
+// takes them by the next frame, boxed between each two adjacent columns and grown by the margin
+typedef struct {
+    int valid;
+    Vec3 eye;
+    Vec3 fwd, right, up;            // fwd level in their up, unless seen straight along it
+    float lon0, lon1, lat0, lat1;   // rad, margin included: all of it
+    float colLon0[OVERLAY_GIVEWAY_SUB_COLS - 1], colLon1[OVERLAY_GIVEWAY_SUB_COLS - 1];
+    float colLat0[OVERLAY_GIVEWAY_SUB_COLS - 1], colLat1[OVERLAY_GIVEWAY_SUB_COLS - 1];
+} OverlayGiveWayKeepOut;
+// For the cue showing now (contentFracNow: its text's part of the panel): 0 when there is none
+// (nothing drawn yet, or a cropped surface drawn for other text)
+int overlayGiveWayKeepOutBuild(const OverlayGiveWaySubtitle* s, float contentFracNow, Vec3 eye,
+                               float marginDeg, OverlayGiveWayKeepOut* out);
+// A point's longitude / latitude in the keep-out's frame (0 when it is at the eye)
+int overlayGiveWayLonLat(const OverlayGiveWayKeepOut* ko, Vec3 p, float* lon, float* lat);
+
+// Per comment (atlas slot and its generation): the fade, and where it was last frame (on its
+// texture, and as seen)
+typedef struct {
+    uint32_t stamp;                  // steps taken
+    int faded;                       // comments under 1 after the last step
+    uint32_t gen[DANMAKU_MAX_SLOTS];
+    uint32_t lastStep[DANMAKU_MAX_SLOTS];
+    uint32_t lastSeen[DANMAKU_MAX_SLOTS];   // the step its place was last taken in a keep-out
+    float mult[DANMAKU_MAX_SLOTS];
+    float lastUc[DANMAKU_MAX_SLOTS];        // its texture centre then
+    float lastLon[DANMAKU_MAX_SLOTS];
+    float lastLat[DANMAKU_MAX_SLOTS];
+} OverlayDanmakuGiveWay;
+void overlayDanmakuGiveWayReset(OverlayDanmakuGiveWay* g);
+// One frame over the instances about to be drawn, in place (colorAlpha[3] scaled): ko NULL or
+// not valid when no cue is showing. dmSurf is the danmaku surface they are drawn on,
+// zoneWidthDeg / zoneHeightDeg its texture's angular size (for a quick reject and how finely a
+// long comment is sampled), midPhiDeg the vertex shader's u_midPhiDeg (each eye's shift is taken
+// either way). No allocation. Returns how many comments are under 1.
+int overlayDanmakuGiveWayStep(OverlayDanmakuGiveWay* g, const OverlayGiveWayKeepOut* ko,
+                              const OverlaySurfaceGeom* dmSurf, float zoneWidthDeg,
+                              float zoneHeightDeg, float midPhiDeg, float dt,
+                              DanmakuGpuInstance* inst, int count);
+// Whether the subtitles about to be drawn on surf (kind / contentFrac as recorded) lie within the
+// keep-out the danmaku gave way to this frame: when they do not (they jumped), they wait a frame
+int overlayGiveWayKeepOutCovers(const OverlayGiveWayKeepOut* ko, const OverlaySurfaceGeom* surf,
+                                int kind, float contentFrac);
 
 // Real composition-layer categories used by xr_layers.c and its §6.5/R2 drop ladder.
 typedef enum {

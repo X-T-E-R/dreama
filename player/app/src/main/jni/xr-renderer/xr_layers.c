@@ -962,6 +962,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             || ctx->subtitleCueId == 0u
             || ctx->subtitleArtReady != (int)ctx->subtitleCueId) {
         ctx->lastSubtitleSurfaceValid = 0;
+        overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
         // The next cue is drawn where it is solved, never glided in from an old place
         overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
         return;
@@ -1049,33 +1050,21 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                                 ctx->cylinderSupported, view->roomOn,
                                                 screenDist, &subLay, &surf)) {
             ctx->lastSubtitleSurfaceValid = 0;
+            overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
             return;
         }
     }
     else {
         // T4 + U1 + U3: Real 画面内 path (also entered on T8 fallbackInside): pinned-palette
-        // avoidance, band bits published for 3D foreground depth measurement, stereoscopic pop-out,
-        // and R9 size floor, keeping the fixed centre-of-screen elevation/floor bug fix.
+        // avoidance (never danmaku avoidance), band bits published for 3D foreground depth
+        // measurement, stereoscopic pop-out, and R9 size floor, keeping the fixed
+        // centre-of-screen elevation/floor bug fix.
         int occActive = 0, occHoriz = 0;
         float occTopElev = -90.0f, occBotElev = -90.0f;
         computePinnedPaletteOccluder(ctx, view, head, curFov,
                                      &occActive, &occTopElev, &occBotElev, &occHoriz);
-        if (ctx->lastDanmakuAvoidance.inPicOccActive) {
-            if (!occActive || !occHoriz) {
-                occActive = 1;
-                occHoriz = 1;
-                occTopElev = ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg;
-                occBotElev = ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg;
-            }
-            else {
-                if (ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg > occTopElev) {
-                    occTopElev = ctx->lastDanmakuAvoidance.inPicOccTopWorldElevDeg;
-                }
-                if (ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg < occBotElev) {
-                    occBotElev = ctx->lastDanmakuAvoidance.inPicOccBotWorldElevDeg;
-                }
-            }
-        }
+        // A manual band crossing the picture does not lift the subtitles: they stay at the
+        // user's position and the comments crossing them fade (overlayDanmakuGiveWayStep).
         if (isFallbackInside) {
             overlayComputeSubtitleFallbackInsideRect(ctx->subtitleContentFrac,
                                                      &subRectOffsetY, &subRectExtentH);
@@ -1118,6 +1107,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                                    view->roomOn, ctx->subtitleCurveMode, ctx->subtitleCustomCurvePct,
                                    screenDist, vTopFrac, vBotFrac, popOutM, &surf)) {
             ctx->lastSubtitleSurfaceValid = 0;
+            overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
             return;
         }
         // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m)
@@ -1127,6 +1117,23 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 
     ctx->lastSubtitleSurface = surf;
     ctx->lastSubtitleSurfaceValid = 1;
+
+    // Danmaku gives way to the subtitles: the danmaku pass earlier this frame faded the comments
+    // crossing them where they were last drawn, carried on by their motion. Subtitles it did not
+    // fade for (a new cue, a jump) wait for the next frame's pass, so a comment over them is not
+    // drawn above OVERLAY_GIVEWAY_ALPHA (and they never wait more than a few frames).
+    int gwKind = isFallbackInside ? OVERLAY_GIVEWAY_SUB_CROPPED
+            : (useInsidePath ? OVERLAY_GIVEWAY_SUB_PANEL : OVERLAY_GIVEWAY_SUB_SLOT);
+    overlayGiveWaySubtitleRecord(&ctx->subtitleGiveWay, &surf, gwKind, ctx->subtitleContentFrac);
+    if (ctx->danmaku.zoneActive && ctx->danmaku.giveWayFrameNs == frameNs
+            && !(ctx->danmaku.giveWayCueId == ctx->subtitleCueId
+                 && overlayGiveWayKeepOutCovers(&ctx->danmaku.giveWayKo, &surf, gwKind,
+                                                ctx->subtitleContentFrac))
+            && ctx->subtitleGiveWayWaits < OVERLAY_GIVEWAY_MAX_WAIT_FRAMES) {
+        ctx->subtitleGiveWayWaits++;
+        return;
+    }
+    ctx->subtitleGiveWayWaits = 0;
 
     if (surf.useCylinder) {
         XrCompositionLayerCylinderKHR* cyl = &layers->subtitleCyl;
@@ -2917,6 +2924,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ctx->lastSubtitleLayoutValid = 0;
         ctx->subtitleBelowDanmakuAvoiding = 0;
         ctx->lastSubtitleSurfaceValid = 0;
+        overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
         memset(&ctx->lastDanmakuAvoidance, 0, sizeof(ctx->lastDanmakuAvoidance));
         ctx->transportYieldVFrac = 0.0f;
     }

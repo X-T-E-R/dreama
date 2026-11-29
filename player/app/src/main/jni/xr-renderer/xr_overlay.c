@@ -4578,7 +4578,8 @@ static void computeDanmakuAvoidanceForScreenInternal(
     out->belowSubOccTopRelDeg = relTop;
     out->belowSubOccBotRelDeg = relBot;
 
-    // In-picture overlap feeds overlayStepSubtitlePlacement's occluder input (world elevation).
+    // Where the band crosses the picture (world elevation). Subtitles inside the picture do not
+    // move for it: the comments crossing them give way (overlayDanmakuGiveWayStep).
     if (relTop > picBot + 1e-3f && relBot < picTop - 1e-3f) {
         out->inPicOccActive = 1;
         out->inPicOccTopWorldElevDeg = footTopWorld;
@@ -6126,6 +6127,8 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
         dst->colorAlpha[2] = it->b;
         dst->colorAlpha[3] = alpha;
         dst->phiDeg = phi;
+        dst->slot = it->slotIndex;
+        dst->gen = it->slotGen;
     }
 
     if (outAnyParallax != NULL) {
@@ -6614,8 +6617,6 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
     int canPlaceBelow = (availBelow >= gapDeg + slotH - 1e-3f) ? 1 : 0;
     float placedTop = normalTop;
     int avoidState = 0;
-    // A manual band took the slot and under it was too deep: inside first, above last
-    int bandFallback = 0;
     float occTop = cfg->belowDanmakuOccTopRelDeg;
     float occBot = cfg->belowDanmakuOccBotRelDeg;
     if (occTop < occBot) {
@@ -6648,9 +6649,10 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
                 avoidState = 1;
             }
             else {
-                canPlaceBelow = 0;
+                // Under the band would sink past -32 deg: keep the normal slot. The comments
+                // crossing the subtitles fade there instead (overlayDanmakuGiveWayStep); the
+                // subtitles never go into the picture or above the screen because of danmaku.
                 avoidState = 2;
-                bandFallback = 1;
             }
         }
     }
@@ -6670,37 +6672,14 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
         out->belowReserveDeg = cfg->active ? (picBot - out->slotBotElevDeg) : 0.0f;
     }
     else {
-        // Inside the picture's lower edge (T8), lifted clear of a manual band reaching in
-        float basePosDeg = (cfg->inPicturePosDeg > 0.1f)
-                ? clampf(cfg->inPicturePosDeg, 1.0f, 12.0f) : 2.0f;
-        float inPicPos = basePosDeg * stripScale;
-        float inPicBot = picBot + inPicPos;
-        float maxInPicBot = picTop - contentH;
-        int insideClear = 1;
-        if (cfg->belowDanmakuOccActive
-                && inPicBot < occTop + gapDeg && inPicBot + contentH > occBot - gapDeg) {
-            float lifted = occTop + gapDeg;
-            if (lifted <= maxInPicBot) {
-                inPicBot = lifted;
-            }
-            else {
-                insideClear = 0;
-            }
-        }
-        if (inPicBot > maxInPicBot) {
-            inPicBot = maxInPicBot;
-        }
-        if (inPicBot < picBot) {
-            inPicBot = picBot;
-        }
         // No room below (-50 deg world limit) -> try ABOVE screen (and above ABOVE danmaku strip
         // if present) within +55 deg world elevation limit (OVERLAY_SUBTITLE_ABOVE_MAX_TOP, T8).
-        // Put out of the slot by a manual band, above only when inside cannot clear it.
+        // Danmaku never sends the subtitles here: a band only moves them under it (see above).
         float anchorBot = cfg->aboveDanmakuActive
                 ? (cfg->aboveDanmakuTopElevDeg + gapDeg)
                 : (picTop + gapDeg);
         float neededAboveH = slotH > contentH ? slotH : contentH;
-        if ((!bandFallback || !insideClear) && anchorBot + neededAboveH <= maxTopRel + 1e-3f) {
+        if (anchorBot + neededAboveH <= maxTopRel + 1e-3f) {
             out->placedBelow = 0;
             out->fallbackAbove = 1;
             out->fallbackInside = 0;
@@ -6716,7 +6695,18 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
         }
         else {
             // T8: Both below (-50 deg) and above (+55 deg) limits exceeded -> fall back to in-picture
-            // bottom! (or put out of the slot by a manual band, inside first)
+            // bottom, at the user's in-picture position (a band crossing it fades, it does not lift)
+            float basePosDeg = (cfg->inPicturePosDeg > 0.1f)
+                    ? clampf(cfg->inPicturePosDeg, 1.0f, 12.0f) : 2.0f;
+            float inPicPos = basePosDeg * stripScale;
+            float inPicBot = picBot + inPicPos;
+            float maxInPicBot = picTop - contentH;
+            if (inPicBot > maxInPicBot) {
+                inPicBot = maxInPicBot;
+            }
+            if (inPicBot < picBot) {
+                inPicBot = picBot;
+            }
             out->placedBelow = 0;
             out->fallbackAbove = 0;
             out->fallbackInside = 1;
@@ -6892,4 +6882,546 @@ int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, fl
     out->quadHeight = panelH;
     out->aspectRatio = drawnW / panelH;
     return 1;
+}
+
+// ---- Danmaku gives way to subtitles (overlayDanmakuGiveWayStep) ----
+
+// A surface's texture point evaluator, set up once per surface: flat segments exactly as
+// overlayBuildSurroundFlatSegments lays them (what the conical projection draws and
+// overlaySurfaceRayHit hits), the cylinder / quad as the compositor draws them
+typedef struct {
+    int kind;               // 0 none, 1 quad, 2 cylinder, 3 cone segments, 4 cylinder segments
+    XrQuaternionf q;
+    Vec3 p;
+    float w, h;             // quad
+    float r, C, cylH;       // cylinder
+    int n;                  // segments
+    float topW, botW, segW, segH, rMid, yMid, ct, st;
+} GiveWaySurfEval;
+
+static int giveWaySurfEvalInit(GiveWaySurfEval* e, const OverlaySurfaceGeom* s) {
+    memset(e, 0, sizeof(*e));
+    if (s == NULL) {
+        return 0;
+    }
+    if (s->useConicalProjection) {
+        if (s->radius <= 1e-4f || s->centralAngle <= 1e-4f || s->aspectRatio <= 1e-4f) {
+            return 0;
+        }
+        float spanDeg = s->centralAngle * (180.0f / (float)M_PI);
+        float maxSegDeg = OVERLAY_SURROUND_FLAT_SEG_MAX_DEG;
+        if (s->conicalChordTolM > 1e-5f && s->conicalBaseRadius > 0.05f) {
+            float cosMax = 1.0f / (1.0f + s->conicalChordTolM / s->conicalBaseRadius);
+            if (cosMax < 1.0f && cosMax > 0.5f) {
+                float adaptiveDeg = 2.0f * acosf(cosMax) * (180.0f / (float)M_PI);
+                if (adaptiveDeg < maxSegDeg) {
+                    maxSegDeg = adaptiveDeg;
+                }
+            }
+        }
+        int n = (int)ceilf((spanDeg / maxSegDeg) - 1e-4f);
+        if (n < 1) n = 1;
+        if (n > OVERLAY_SURROUND_MAX_SEGMENTS) n = OVERLAY_SURROUND_MAX_SEGMENTS;
+        float tanHalf = tanf(0.5f * s->centralAngle / (float)n);
+        e->n = n;
+        e->C = s->centralAngle;
+        e->q = s->axisPose.orientation;
+        e->p = (Vec3){ s->axisPose.position.x, s->axisPose.position.y, s->axisPose.position.z };
+        if (s->conicalBandHeight > 1e-4f && s->conicalBaseRadius > 1e-4f) {
+            float tilt = s->conicalTiltRad;
+            e->ct = cosf(tilt);
+            e->st = sinf(tilt);
+            float baseR = s->conicalBaseRadius;
+            float hs = s->conicalHingeOffsetS;
+            float segH = s->conicalBandHeight;
+            float rMid = baseR - hs * e->st;
+            float rTop = baseR - (hs + 0.5f * segH) * e->st;
+            float rBot = baseR - (hs - 0.5f * segH) * e->st;
+            if (rMid < 0.05f) rMid = 0.05f;
+            if (rTop < 0.05f) rTop = 0.05f;
+            if (rBot < 0.05f) rBot = 0.05f;
+            e->rMid = rMid;
+            e->yMid = s->conicalHingeOffsetY + hs * e->ct;
+            e->segH = segH;
+            e->topW = 2.0f * rTop * tanHalf;
+            e->botW = 2.0f * rBot * tanHalf;
+            e->kind = 3;
+        }
+        else {
+            e->r = s->radius;
+            e->segW = 2.0f * s->radius * tanHalf;
+            e->segH = (s->radius * s->centralAngle) / s->aspectRatio;
+            e->kind = 4;
+        }
+        return 1;
+    }
+    if (!s->useCylinder) {
+        if (s->quadWidth <= 1e-4f || s->quadHeight <= 1e-4f) {
+            return 0;
+        }
+        e->q = s->quadPose.orientation;
+        e->p = (Vec3){ s->quadPose.position.x, s->quadPose.position.y, s->quadPose.position.z };
+        e->w = s->quadWidth;
+        e->h = s->quadHeight;
+        e->kind = 1;
+        return 1;
+    }
+    if (s->radius <= 1e-4f || s->centralAngle <= 1e-4f || s->aspectRatio <= 1e-4f) {
+        return 0;
+    }
+    e->q = s->axisPose.orientation;
+    e->p = (Vec3){ s->axisPose.position.x, s->axisPose.position.y, s->axisPose.position.z };
+    e->r = s->radius;
+    e->C = s->centralAngle;
+    e->cylH = (s->radius * s->centralAngle) / s->aspectRatio;
+    e->kind = 2;
+    return 1;
+}
+
+static Vec3 giveWaySurfEvalPoint(const GiveWaySurfEval* e, float u, float v) {
+    Vec3 local = { 0.0f, 0.0f, 0.0f };
+    if (e->kind == 1) {
+        local.x = (u - 0.5f) * e->w;
+        local.y = (0.5f - v) * e->h;
+    }
+    else if (e->kind == 2) {
+        float th = (u - 0.5f) * e->C;
+        local.x = e->r * sinf(th);
+        local.y = (0.5f - v) * e->cylH;
+        local.z = -e->r * cosf(th);
+    }
+    else if (e->kind == 3 || e->kind == 4) {
+        int idx = (int)floorf(u * (float)e->n);
+        if (idx < 0) idx = 0;
+        if (idx >= e->n) idx = e->n - 1;
+        float uFrac = u * (float)e->n - (float)idx;
+        float a = (0.5f - ((float)idx + 0.5f) / (float)e->n) * e->C;
+        float sa = sinf(a), ca = cosf(a);
+        float yL = (0.5f - v) * e->segH;
+        if (e->kind == 3) {
+            float xL = (uFrac - 0.5f) * (e->topW + v * (e->botW - e->topW));
+            // The segment's own frame: yawed by a about the axis, pitched by the tilt
+            local.x = xL * ca + yL * e->st * sa - e->rMid * sa;
+            local.y = e->yMid + yL * e->ct;
+            local.z = -xL * sa + yL * e->st * ca - e->rMid * ca;
+        }
+        else {
+            float xL = (uFrac - 0.5f) * e->segW;
+            local.x = xL * ca - e->r * sa;
+            local.y = yL;
+            local.z = -xL * sa - e->r * ca;
+        }
+    }
+    Vec3 w = quatRotate(e->q, local);
+    return (Vec3){ e->p.x + w.x, e->p.y + w.y, e->p.z + w.z };
+}
+
+int overlaySurfacePointAtUv(const OverlaySurfaceGeom* surf, float u, float v, Vec3* out) {
+    GiveWaySurfEval e;
+    if (out == NULL || !giveWaySurfEvalInit(&e, surf)) {
+        return 0;
+    }
+    *out = giveWaySurfEvalPoint(&e, u, v);
+    return 1;
+}
+
+void overlayGiveWaySubtitleReset(OverlayGiveWaySubtitle* s) {
+    if (s != NULL) {
+        memset(s, 0, sizeof(*s));
+    }
+}
+
+void overlayGiveWaySubtitleRecord(OverlayGiveWaySubtitle* s, const OverlaySurfaceGeom* surf,
+                                  int kind, float contentFrac) {
+    if (s == NULL || surf == NULL) {
+        return;
+    }
+    // Their motion is carried on only while they stay the same kind of thing
+    s->prevValid = (s->valid && s->kind == kind) ? 1 : 0;
+    if (s->prevValid) {
+        s->prev = s->surf;
+    }
+    s->surf = *surf;
+    s->kind = kind;
+    s->contentFrac = contentFrac;
+    s->valid = 1;
+}
+
+int overlayGiveWayLonLat(const OverlayGiveWayKeepOut* ko, Vec3 p, float* lon, float* lat) {
+    Vec3 d = vecSub(p, ko->eye);
+    float x = vecDot(d, ko->right);
+    float y = vecDot(d, ko->up);
+    float z = vecDot(d, ko->fwd);
+    float hz = sqrtf(x * x + z * z);
+    if (hz < 1e-6f && fabsf(y) < 1e-6f) {
+        return 0;
+    }
+    *lon = atan2f(x, z);
+    *lat = atan2f(y, hz);
+    return 1;
+}
+
+static float giveWayWrapPi(float a) {
+    while (a > (float)M_PI) a -= 2.0f * (float)M_PI;
+    while (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+    return a;
+}
+
+// What of the subtitles is drawn on their surface (v, top to bottom): 0 when it is not known
+static int giveWaySubtitleVRange(int kind, float recordedFrac, float contentFracNow,
+                                 float* v0, float* v1) {
+    *v0 = 0.0f;
+    *v1 = 1.0f;
+    if (kind == OVERLAY_GIVEWAY_SUB_SLOT) {
+        // Text and bitmaps hang from the top of the panel, down to the measured content bottom
+        *v1 = clampf(contentFracNow, 0.02f, 1.0f);
+        return 1;
+    }
+    if (kind == OVERLAY_GIVEWAY_SUB_PANEL) {
+        // Inside the picture text sits at the bottom and bitmaps anywhere: the whole panel
+        return 1;
+    }
+    if (kind == OVERLAY_GIVEWAY_SUB_CROPPED) {
+        // Cropped to the text it was drawn for: another cue's text needs its own surface
+        return fabsf(recordedFrac - contentFracNow) <= 1e-4f ? 1 : 0;
+    }
+    return 0;
+}
+
+static Vec3 giveWayOrtho(Vec3 a, Vec3 n) {
+    float k = vecDot(a, n);
+    return (Vec3){ a.x - k * n.x, a.y - k * n.y, a.z - k * n.z };
+}
+
+int overlayGiveWayKeepOutBuild(const OverlayGiveWaySubtitle* s, float contentFracNow, Vec3 eye,
+                               float marginDeg, OverlayGiveWayKeepOut* out) {
+    if (out == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    if (s == NULL || !s->valid) {
+        return 0;
+    }
+    float v0 = 0.0f, v1 = 1.0f;
+    if (!giveWaySubtitleVRange(s->kind, s->contentFrac, contentFracNow, &v0, &v1)) {
+        return 0;
+    }
+    GiveWaySurfEval cur, prv;
+    if (!giveWaySurfEvalInit(&cur, &s->surf)) {
+        return 0;
+    }
+    int usePrev = (s->prevValid && giveWaySurfEvalInit(&prv, &s->prev)) ? 1 : 0;
+
+    // The frame: about the subtitles' own up (their rows level in it, as the band's are, so
+    // neither edge is bent by a view pitched down at them), longitude 0 towards their centre
+    float vm = 0.5f * (v0 + v1);
+    Vec3 toC = vecSub(giveWaySurfEvalPoint(&cur, 0.5f, vm), eye);
+    if (vecDot(toC, toC) < 1e-6f) {
+        return 0;
+    }
+    Vec3 upS = vecSub(giveWaySurfEvalPoint(&cur, 0.5f, v0), giveWaySurfEvalPoint(&cur, 0.5f, v1));
+    if (vecDot(upS, upS) < 1e-10f) {
+        upS = (Vec3){ 0.0f, 1.0f, 0.0f };
+    }
+    Vec3 up = vecNorm(upS);
+    Vec3 fwd = giveWayOrtho(toC, up);
+    if (vecDot(fwd, fwd) < 1e-6f * vecDot(toC, toC)) {
+        // Seen straight along their up: about the view to them instead
+        fwd = vecNorm(toC);
+        Vec3 rightS = vecSub(giveWaySurfEvalPoint(&cur, 1.0f, vm), giveWaySurfEvalPoint(&cur, 0.0f, vm));
+        up = vecCross(giveWayOrtho(rightS, fwd), fwd);
+        if (vecDot(up, up) < 1e-10f) {
+            return 0;
+        }
+        up = vecNorm(up);
+    }
+    else {
+        fwd = vecNorm(fwd);
+    }
+    out->eye = eye;
+    out->fwd = fwd;
+    out->up = up;
+    out->right = vecCross(fwd, up);
+
+    // Where they are, and where their motion over the last frame takes them by the next one
+    // (not across a jump: a re-placed subtitle is not on its way anywhere)
+    enum { R = OVERLAY_GIVEWAY_SUB_ROWS, C = OVERLAY_GIVEWAY_SUB_COLS };
+    Vec3 cur3[R][C];
+    Vec3 dsp3[R][C];
+    for (int r = 0; r < R; r++) {
+        float vv = v0 + (v1 - v0) * (float)r / (float)(R - 1);
+        for (int c = 0; c < C; c++) {
+            float uu = (float)c / (float)(C - 1);
+            cur3[r][c] = giveWaySurfEvalPoint(&cur, uu, vv);
+            dsp3[r][c] = (Vec3){ 0.0f, 0.0f, 0.0f };
+            if (usePrev) {
+                Vec3 d = vecSub(cur3[r][c], giveWaySurfEvalPoint(&prv, uu, vv));
+                if (vecDot(d, d) > 0.3f * 0.3f) {
+                    usePrev = 0;
+                }
+                dsp3[r][c] = d;
+            }
+        }
+    }
+    float m = (marginDeg > 0.0f ? marginDeg : 0.0f) * ((float)M_PI / 180.0f);
+    float lo[R][C][2], la[R][C][2];
+    int ok[R][C][2];
+    for (int r = 0; r < R; r++) {
+        for (int c = 0; c < C; c++) {
+            for (int pass = 0; pass < 2; pass++) {
+                Vec3 p = cur3[r][c];
+                ok[r][c][pass] = 0;
+                if (pass == 1) {
+                    if (!usePrev) continue;
+                    p = (Vec3){ p.x + dsp3[r][c].x, p.y + dsp3[r][c].y, p.z + dsp3[r][c].z };
+                }
+                ok[r][c][pass] = overlayGiveWayLonLat(out, p, &lo[r][c][pass], &la[r][c][pass]);
+            }
+        }
+    }
+    // Box by box between adjacent columns (each as tight as its own stretch of them), and all
+    float aLon0 = 1e9f, aLon1 = -1e9f, aLat0 = 1e9f, aLat1 = -1e9f;
+    for (int b = 0; b < C - 1; b++) {
+        float lon0 = 1e9f, lon1 = -1e9f, lat0 = 1e9f, lat1 = -1e9f;
+        for (int r = 0; r < R; r++) {
+            for (int c = b; c <= b + 1; c++) {
+                for (int pass = 0; pass < 2; pass++) {
+                    if (!ok[r][c][pass]) continue;
+                    lon0 = fminf(lon0, lo[r][c][pass]);
+                    lon1 = fmaxf(lon1, lo[r][c][pass]);
+                    lat0 = fminf(lat0, la[r][c][pass]);
+                    lat1 = fmaxf(lat1, la[r][c][pass]);
+                }
+            }
+        }
+        if (lon0 > lon1) {
+            memset(out, 0, sizeof(*out));
+            return 0;
+        }
+        out->colLon0[b] = lon0 - m;
+        out->colLon1[b] = lon1 + m;
+        out->colLat0[b] = lat0 - m;
+        out->colLat1[b] = lat1 + m;
+        aLon0 = fminf(aLon0, out->colLon0[b]);
+        aLon1 = fmaxf(aLon1, out->colLon1[b]);
+        aLat0 = fminf(aLat0, out->colLat0[b]);
+        aLat1 = fmaxf(aLat1, out->colLat1[b]);
+    }
+    out->lon0 = aLon0;
+    out->lon1 = aLon1;
+    out->lat0 = aLat0;
+    out->lat1 = aLat1;
+    out->valid = 1;
+    return 1;
+}
+
+static int giveWayKeepOutHas(const OverlayGiveWayKeepOut* ko, float lon0, float lon1, float lat0,
+                             float lat1) {
+    if (lon1 < ko->lon0 || lon0 > ko->lon1 || lat1 < ko->lat0 || lat0 > ko->lat1) {
+        return 0;
+    }
+    for (int b = 0; b < OVERLAY_GIVEWAY_SUB_COLS - 1; b++) {
+        if (lon1 >= ko->colLon0[b] && lon0 <= ko->colLon1[b]
+                && lat1 >= ko->colLat0[b] && lat0 <= ko->colLat1[b]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int overlayGiveWayKeepOutCovers(const OverlayGiveWayKeepOut* ko, const OverlaySurfaceGeom* surf,
+                                int kind, float contentFrac) {
+    if (ko == NULL || !ko->valid) {
+        return 0;
+    }
+    float v0 = 0.0f, v1 = 1.0f;
+    giveWaySubtitleVRange(kind, contentFrac, contentFrac, &v0, &v1);
+    GiveWaySurfEval e;
+    if (!giveWaySurfEvalInit(&e, surf)) {
+        return 0;
+    }
+    for (int r = 0; r < OVERLAY_GIVEWAY_SUB_ROWS; r++) {
+        float vv = v0 + (v1 - v0) * (float)r / (float)(OVERLAY_GIVEWAY_SUB_ROWS - 1);
+        for (int c = 0; c < OVERLAY_GIVEWAY_SUB_COLS; c++) {
+            float uu = (float)c / (float)(OVERLAY_GIVEWAY_SUB_COLS - 1);
+            float lo = 0.0f, la = 0.0f;
+            if (!overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(&e, uu, vv), &lo, &la)
+                    || !giveWayKeepOutHas(ko, lo, lo, la, la)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+void overlayDanmakuGiveWayReset(OverlayDanmakuGiveWay* g) {
+    if (g == NULL) {
+        return;
+    }
+    memset(g, 0, sizeof(*g));
+    for (int i = 0; i < DANMAKU_MAX_SLOTS; i++) {
+        g->mult[i] = 1.0f;
+    }
+}
+
+// Whether a comment's quad (texture u0..u1, v0..v1 on the danmaku surface), and as far as it is
+// swept by (dLon, dLat), meets the keep-out: its top and bottom edges sampled every <= 6 deg,
+// each stretch between two samples boxed on its own, longitudes taken about lonRef
+static int giveWayRectMeets(const GiveWaySurfEval* e, const OverlayGiveWayKeepOut* ko, float u0,
+                            float u1, float v0, float v1, float zoneWidthDeg, float lonRef,
+                            float dLon, float dLat) {
+    int k = (int)ceilf((u1 - u0) * zoneWidthDeg / 6.0f);
+    if (k < 1) k = 1;
+    if (k > 16) k = 16;
+    float pLo[2] = { 0.0f, 0.0f }, pLa[2] = { 0.0f, 0.0f };
+    int pOk = 0;
+    for (int i = 0; i <= k; i++) {
+        float u = u0 + (u1 - u0) * (float)i / (float)k;
+        float lo[2], la[2];
+        int okNow = overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(e, u, v0), &lo[0], &la[0])
+                    && overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(e, u, v1), &lo[1], &la[1]);
+        if (okNow) {
+            lo[0] = lonRef + giveWayWrapPi(lo[0] - lonRef);
+            lo[1] = lonRef + giveWayWrapPi(lo[1] - lonRef);
+        }
+        if (okNow && pOk) {
+            float lon0 = fminf(fminf(lo[0], lo[1]), fminf(pLo[0], pLo[1]));
+            float lon1 = fmaxf(fmaxf(lo[0], lo[1]), fmaxf(pLo[0], pLo[1]));
+            float lat0 = fminf(fminf(la[0], la[1]), fminf(pLa[0], pLa[1]));
+            float lat1 = fmaxf(fmaxf(la[0], la[1]), fmaxf(pLa[0], pLa[1]));
+            if (giveWayKeepOutHas(ko, fminf(lon0, lon0 + dLon), fmaxf(lon1, lon1 + dLon),
+                                  fminf(lat0, lat0 + dLat), fmaxf(lat1, lat1 + dLat))) {
+                return 1;
+            }
+        }
+        pOk = okNow;
+        pLo[0] = lo[0];
+        pLo[1] = lo[1];
+        pLa[0] = la[0];
+        pLa[1] = la[1];
+    }
+    return 0;
+}
+
+int overlayDanmakuGiveWayStep(OverlayDanmakuGiveWay* g, const OverlayGiveWayKeepOut* ko,
+                              const OverlaySurfaceGeom* dmSurf, float zoneWidthDeg,
+                              float zoneHeightDeg, float midPhiDeg, float dt,
+                              DanmakuGpuInstance* inst, int count) {
+    if (g == NULL) {
+        return 0;
+    }
+    g->stamp++;
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > 0.1f) dt = 0.1f;
+    GiveWaySurfEval e;
+    int active = (ko != NULL && ko->valid && giveWaySurfEvalInit(&e, dmSurf)) ? 1 : 0;
+    float zw = zoneWidthDeg > 1.0f ? zoneWidthDeg : 1.0f;
+    float zh = zoneHeightDeg > 0.1f ? zoneHeightDeg : 0.1f;
+    float rate = (1.0f - OVERLAY_GIVEWAY_ALPHA) / OVERLAY_GIVEWAY_FADE_S;
+    const float deg = (float)M_PI / 180.0f;
+    float maxLead = OVERLAY_GIVEWAY_MAX_LEAD_DEG * deg;
+    // How far ahead a comment is looked: the fade, and the frame until the next look
+    float leadFrames = dt > 1e-3f ? (OVERLAY_GIVEWAY_FADE_S + dt) / dt : 0.0f;
+    int faded = 0;
+
+    for (int i = 0; i < (inst != NULL ? count : 0); i++) {
+        DanmakuGpuInstance* it = &inst[i];
+        int slot = it->slot;
+        int tracked = (it->gen != 0u && slot >= 0 && slot < DANMAKU_MAX_SLOTS) ? 1 : 0;
+        if (tracked && g->gen[slot] != it->gen) {
+            // A new comment in this slot
+            g->gen[slot] = it->gen;
+            g->mult[slot] = 1.0f;
+            g->lastStep[slot] = 0u;
+            g->lastSeen[slot] = 0u;
+        }
+
+        int over = 0, near = 0;
+        if (active) {
+            float shiftU = fabsf(it->phiDeg - midPhiDeg) * 0.5f / zw;
+            float u0 = it->rect[0] - shiftU;
+            float u1 = it->rect[0] + it->rect[2] + shiftU;
+            float v0 = it->rect[1];
+            float v1 = it->rect[1] + it->rect[3];
+            float uc = 0.5f * (u0 + u1), vc = 0.5f * (v0 + v1);
+            float lonC = 0.0f, latC = 0.0f;
+            if (overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(&e, uc, vc), &lonC, &latC)) {
+                // Its motion over the last frame, carried on: along its texture (scrolling, as
+                // the band curves), and with the surface it is on as seen from the head
+                float leadU = 0.0f, leadLon = 0.0f, leadLat = 0.0f;
+                if (tracked && g->lastSeen[slot] != 0u && g->lastSeen[slot] + 1u == g->stamp) {
+                    leadU = (uc - g->lastUc[slot]) * leadFrames;
+                    if (fabsf(leadU) * zw > OVERLAY_GIVEWAY_MAX_LEAD_DEG) {
+                        leadU = copysignf(OVERLAY_GIVEWAY_MAX_LEAD_DEG / zw, leadU);
+                    }
+                    float lo = 0.0f, la = 0.0f;
+                    if (overlayGiveWayLonLat(ko, giveWaySurfEvalPoint(&e, g->lastUc[slot], vc),
+                                             &lo, &la)) {
+                        leadLon = giveWayWrapPi(lo - g->lastLon[slot]) * leadFrames;
+                        leadLat = (la - g->lastLat[slot]) * leadFrames;
+                        float big = fmaxf(fabsf(leadLon), fabsf(leadLat));
+                        if (big > maxLead) {
+                            leadLon *= maxLead / big;
+                            leadLat *= maxLead / big;
+                        }
+                    }
+                }
+                if (tracked) {
+                    g->lastUc[slot] = uc;
+                    g->lastLon[slot] = lonC;
+                    g->lastLat[slot] = latC;
+                    g->lastSeen[slot] = g->stamp;
+                }
+                // Quick reject: further from the keep-out than its size (as the texture gives
+                // it), its leads and 3 deg
+                float widthDeg = (u1 - u0) * zw;
+                float heightDeg = (v1 - v0) * zh;
+                float reach = (sqrtf(widthDeg * widthDeg + heightDeg * heightDeg) + 3.0f
+                               + fabsf(leadU) * zw) * deg;
+                float rLon = reach + fabsf(leadLon), rLat = reach + fabsf(leadLat);
+                if (lonC + rLon >= ko->lon0 && lonC - rLon <= ko->lon1
+                        && latC + rLat >= ko->lat0 && latC - rLat <= ko->lat1) {
+                    over = giveWayRectMeets(&e, ko, u0, u1, v0, v1, zw, lonC, 0.0f, 0.0f);
+                    near = over;
+                    if (!near && (leadU != 0.0f || leadLon != 0.0f || leadLat != 0.0f)) {
+                        near = giveWayRectMeets(&e, ko, fminf(u0, u0 + leadU), fmaxf(u1, u1 + leadU),
+                                                v0, v1, zw, lonC, leadLon, leadLat);
+                    }
+                }
+            }
+        }
+
+        float mult = 1.0f;
+        if (tracked) {
+            float elapsed = dt;
+            if (g->lastStep[slot] != 0u) {
+                elapsed = dt * (float)(g->stamp - g->lastStep[slot]);
+                if (elapsed > 1.0f) elapsed = 1.0f;
+            }
+            g->lastStep[slot] = g->stamp;
+            mult = g->mult[slot];
+            if (near) {
+                mult -= rate * elapsed;
+                if (mult < OVERLAY_GIVEWAY_ALPHA) mult = OVERLAY_GIVEWAY_ALPHA;
+            }
+            else if (mult < 1.0f) {
+                mult += rate * elapsed;
+                if (mult > 1.0f) mult = 1.0f;
+            }
+            if (over && mult > OVERLAY_GIVEWAY_ALPHA) {
+                // Over them without having been seen coming: down at once
+                mult = OVERLAY_GIVEWAY_ALPHA;
+            }
+            g->mult[slot] = mult;
+        }
+        else if (over || near) {
+            mult = OVERLAY_GIVEWAY_ALPHA;
+        }
+        if (mult < 1.0f) {
+            it->colorAlpha[3] *= mult;
+            faded++;
+        }
+    }
+    g->faded = faded;
+    return faded;
 }
