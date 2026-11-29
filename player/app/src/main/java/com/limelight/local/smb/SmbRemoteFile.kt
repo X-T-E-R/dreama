@@ -4,6 +4,7 @@ import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.fileinformation.FileStandardInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
+import com.hierynomus.mssmb2.SMB2FileId
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.messages.SMB2Close
@@ -76,7 +77,7 @@ class SmbjFileOpener(private val pool: SmbClientPool = SmbClientPool.shared) : R
                 val length = try {
                     file.getFileInformation(FileStandardInformation::class.java).endOfFile
                 } catch (t: Throwable) {
-                    file.closeSilently()
+                    sendClose(lease, file.fileId)
                     throw t
                 }
                 return SmbjRemoteFile(lease, file, length)
@@ -135,16 +136,35 @@ private class SmbjRemoteFile(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        // Fire-and-forget CLOSE: a player release must not wait a round trip (or a timeout on a dead link)
-        if (entry.connection.isConnected) {
-            runCatching { lease.session.send<SMB2Close>(SMB2Close(entry.dialect, sessionId, treeId, fileId)) }
-        }
+        sendClose(lease, fileId)
         lease.close()
     }
 
     companion object {
         private const val STATUS_SUCCESS = 0L
         private const val STATUS_END_OF_FILE = 0xC0000011L
+    }
+}
+
+/**
+ * Lets go of a handle without waiting for the answer: a player release must not wait a round
+ * trip, or a timeout on a dead link. smbj takes a credit for every request it sends with a wait
+ * that gives up at once on an interrupted thread, and Media3 interrupts its loading thread to
+ * cancel a load (every seek during a read, and the release) before closing the data source on
+ * it; the flag is held off while the CLOSE goes out, or the handle would stay open on the
+ * server for as long as the pooled session lives.
+ */
+private fun sendClose(lease: SmbClientPool.Lease, fileId: SMB2FileId) {
+    if (!lease.entry.connection.isConnected) return
+    val interrupted = Thread.interrupted()
+    try {
+        runCatching {
+            lease.session.send<SMB2Close>(
+                SMB2Close(lease.entry.dialect, lease.session.sessionId, lease.share.treeConnect.treeId, fileId),
+            )
+        }
+    } finally {
+        if (interrupted) Thread.currentThread().interrupt()
     }
 }
 

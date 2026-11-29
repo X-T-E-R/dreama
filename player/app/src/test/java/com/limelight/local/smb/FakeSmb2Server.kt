@@ -14,8 +14,9 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * A localhost SMB2 server just real enough for smbj to negotiate, log in over NTLM (or be
  * refused) and connect a tree, so the pool's own behaviour can be tested without a NAS:
- * how many logins it attempts, the READ size it settles on, how it closes. Nothing past
- * TREE_CONNECT is served; a CREATE, READ or anything else is never answered.
+ * how many logins it attempts, the READ size it settles on, how it closes. Past TREE_CONNECT
+ * only the [files] are served (CREATE, the size query, READ, CLOSE), read-only; a CREATE for
+ * any other path, and anything else, is never answered, as from a server that hangs.
  *
  * The NTLM exchange is not checked: any account gets in unless [rejectLogins] is set, in which
  * case every SESSION_SETUP is answered STATUS_LOGON_FAILURE straight away.
@@ -27,6 +28,8 @@ internal class FakeSmb2Server(
     private val largeMtu: Boolean = false,
     private val maxReadSize: Int = 8 * 1024 * 1024,
     @Volatile var rejectLogins: Boolean = false,
+    /** Share paths (`/`-separated, as the app names them) and their bytes. */
+    private val files: Map<String, ByteArray> = emptyMap(),
 ) : Closeable {
     private val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
     private val sockets = Collections.synchronizedList(ArrayList<Socket>())
@@ -43,6 +46,15 @@ internal class FakeSmb2Server(
 
     /** The Capabilities the client last sent in its NEGOTIATE request. */
     @Volatile var clientCapabilities: Int = -1
+
+    /** CREATEs answered, i.e. files opened. */
+    val creates = AtomicInteger()
+    /** Every READ answered: offset and length asked for, in arrival order. */
+    val reads: MutableList<Pair<Long, Int>> = Collections.synchronizedList(ArrayList())
+    private val open = java.util.concurrent.ConcurrentHashMap<Long, ByteArray>()
+    /** Files opened and not closed yet. */
+    val openFiles: Int get() = open.size
+    private val nextFileId = java.util.concurrent.atomic.AtomicLong(0x100)
 
     /** When set, nothing more is answered (the host went away but its sockets stay open). */
     @Volatile var silent: Boolean = false
@@ -106,7 +118,33 @@ internal class FakeSmb2Server(
                         STATUS_SUCCESS to shortBody()
                     }
                     TREE_DISCONNECT -> STATUS_SUCCESS to shortBody()
-                    else -> continue // CREATE, READ, ...: never answered
+                    CREATE -> {
+                        val nameOffset = req.getShort(64 + 44).toInt() and 0xFFFF
+                        val nameLength = req.getShort(64 + 46).toInt() and 0xFFFF
+                        val name = String(msg, nameOffset, nameLength, Charsets.UTF_16LE)
+                        val content = files["/" + name.replace('\\', '/')] ?: continue
+                        val id = nextFileId.getAndIncrement()
+                        open[id] = content
+                        creates.incrementAndGet()
+                        STATUS_SUCCESS to createBody(id, content.size.toLong())
+                    }
+                    QUERY_INFO -> {
+                        val content = open[req.getLong(64 + 24)] ?: continue
+                        STATUS_SUCCESS to queryStandardInfoBody(content.size.toLong())
+                    }
+                    READ -> {
+                        val length = req.getInt(64 + 4)
+                        val offset = req.getLong(64 + 8)
+                        val content = open[req.getLong(64 + 16)] ?: continue
+                        reads += offset to length
+                        if (offset >= content.size) STATUS_END_OF_FILE to errorBody()
+                        else STATUS_SUCCESS to readBody(content, offset.toInt(), minOf(length.toLong(), content.size - offset).toInt())
+                    }
+                    CLOSE -> {
+                        open.remove(req.getLong(64 + 8)) ?: continue
+                        STATUS_SUCCESS to le(60) { putShort(60) }
+                    }
+                    else -> continue // anything else: never answered
                 }
                 val header = header(reply.first, command, messageId, if (command == TREE_CONNECT) 7 else treeId, sessionId)
                 val packet = header + reply.second
@@ -185,6 +223,45 @@ internal class FakeSmb2Server(
 
     private fun shortBody() = le(4) { putShort(4) }
 
+    private fun createBody(fileId: Long, size: Long) = le(89) {
+        putShort(89) // StructureSize
+        put(0) // OplockLevel
+        put(0) // Flags
+        putInt(1) // CreateAction: opened
+        putLong(0); putLong(0); putLong(0); putLong(0) // Creation, LastAccess, LastWrite, Change
+        putLong(size) // AllocationSize
+        putLong(size) // EndofFile
+        putInt(0x80) // FileAttributes: normal
+        putInt(0) // Reserved2
+        putLong(fileId) // FileId: persistent
+        putLong(fileId) // and volatile
+        putInt(0) // CreateContextsOffset
+        putInt(0) // CreateContextsLength
+    }
+
+    /** FileStandardInformation, the one query the app's open makes. */
+    private fun queryStandardInfoBody(size: Long) = le(8 + 24) {
+        putShort(9) // StructureSize
+        putShort((64 + 8).toShort()) // OutputBufferOffset: right after this
+        putInt(24) // OutputBufferLength
+        putLong(size) // AllocationSize
+        putLong(size) // EndOfFile
+        putInt(1) // NumberOfLinks
+        put(0) // DeletePending
+        put(0) // Directory
+        putShort(0)
+    }
+
+    private fun readBody(content: ByteArray, offset: Int, count: Int) = le(16 + count) {
+        putShort(17) // StructureSize
+        put((64 + 16).toByte()) // DataOffset: right after this
+        put(0)
+        putInt(count) // DataLength
+        putInt(0) // DataRemaining
+        putInt(0) // Reserved2
+        put(content, offset, count)
+    }
+
     private fun errorBody() = le(9) {
         putShort(9) // StructureSize
         put(0) // ErrorContextCount
@@ -231,6 +308,11 @@ internal class FakeSmb2Server(
         const val LOGOFF = 2
         const val TREE_CONNECT = 3
         const val TREE_DISCONNECT = 4
+        const val CREATE = 5
+        const val CLOSE = 6
+        const val READ = 8
+        const val QUERY_INFO = 16
+        const val STATUS_END_OF_FILE = 0xC0000011L
         const val STATUS_SUCCESS = 0L
         const val STATUS_MORE_PROCESSING_REQUIRED = 0xC0000016L
         const val STATUS_LOGON_FAILURE = 0xC000006DL

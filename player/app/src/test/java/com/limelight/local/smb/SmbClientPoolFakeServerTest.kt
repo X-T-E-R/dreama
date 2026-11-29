@@ -223,4 +223,32 @@ class SmbClientPoolFakeServerTest {
         assertTrue(ms < 2_000)
         assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(e!!))
     }
+
+    @Test
+    fun aHandleLetGoOnAnInterruptedThreadIsClosedOnTheServer() {
+        // Media3 interrupts its loading thread to cancel a load (every seek during a read, and
+        // the player's release), and closes the data source on that thread with the flag still
+        // set; smbj's wait for a credit gives up at once on such a thread (SmbBlurayStreamTest
+        // has the same through the data source)
+        val path = "/电影/a.mkv"
+        val server = FakeSmb2Server(files = mapOf(path to ByteArray(200_000) { it.toByte() })).also { servers += it }
+        val pool = pool()
+        val cfg = cfg(server.port)
+        val opener = SmbjFileOpener(pool)
+
+        val file = opener.open(cfg, path)
+        assertEquals(4_096, file.readAsync(0, 4_096).get().count)
+        assertEquals(1, server.openFiles)
+        Thread.currentThread().interrupt()
+        file.close()
+        assertTrue("the interrupt is kept for whoever asked for it", Thread.interrupted())
+        awaitClosed(server)
+
+    }
+
+    private fun awaitClosed(server: FakeSmb2Server) {
+        val t0 = System.nanoTime()
+        while (server.openFiles > 0 && System.nanoTime() - t0 < TimeUnit.SECONDS.toNanos(3)) Thread.sleep(10)
+        assertEquals("handles still open on the server", 0, server.openFiles)
+    }
 }

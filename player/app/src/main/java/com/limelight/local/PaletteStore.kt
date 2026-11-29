@@ -3,6 +3,7 @@ package com.limelight.local
 import android.content.Context
 import com.limelight.binding.video.EnvironmentIds
 import com.limelight.binding.video.ScreenReadout
+import com.limelight.headset.HeadsetProfile
 import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
@@ -256,11 +257,11 @@ object PaletteStore {
     }
 
     @JvmStatic
-    fun readGlobal(store: PrefsStore, isGen1: Boolean = false): GlobalPaletteSettings {
+    fun readGlobal(store: PrefsStore, headset: HeadsetProfile = HeadsetProfile.STANDARD): GlobalPaletteSettings {
         migrateDanmakuZoneIfNeeded(store)
         migrateSubtitlePositionIfNeeded(store)
         migrateDepthLayerIfNeeded(store)
-        val snap = StreamSettingsMapper.read(store, isGen1)
+        val snap = StreamSettingsMapper.read(store, headset)
         val passthroughDim = store.getBoolean(
             PreferenceConfiguration.VR_PASSTHROUGH_DIM_PREF_STRING,
             PreferenceConfiguration.DEFAULT_VR_PASSTHROUGH_DIM,

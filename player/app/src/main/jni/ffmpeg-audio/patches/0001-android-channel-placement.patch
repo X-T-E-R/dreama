@@ -1,0 +1,252 @@
+--- a/jni/ffmpeg-audio/ffmpeg_jni.cc
++++ b/jni/ffmpeg-audio/ffmpeg_jni.cc
+@@ -32,6 +32,8 @@
+ #include <libswresample/swresample.h>
+ }
+ 
++#include "channel_matrix.h"
++
+ #define LOG_TAG "ffmpeg_jni"
+ #define LOGE(...) \
+   ((void)__android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__))
+@@ -40,6 +42,109 @@
+ 
+ #define ERROR_STRING_BUFFER_LENGTH 256
+ 
++// depth3d: Android reads N-channel PCM in the order of its default channel
++// mask for N (AudioFormat.CHANNEL_OUT_*), and so does Dreama's stereo
++// downmix; FFmpeg outputs a stream's channels in its own order (6.1 is
++// FL FR FC LFE BC SL SR, Android's 7 channels FL FR FC LFE BL BR BC). On the
++// first frame FfmpegAudioDecoder.channelPlacement() (Java,
++// com.limelight.local.audio.ChannelPlacement) is given FFmpeg's channel ids
++// and answers with a matrix that moves each channel into its slot of an
++// Android layout of up to 8 channels, unity gains unless a channel has no
++// slot. swresample applies it as given (swr_set_matrix), so none of its own
++// downmix and normalisation runs and every channel reaches the stereo mix
++// at the level the MediaCodec path gives it. A matrix that folds channels
++// together is mixed in float, so a sum past full scale clips rather than
++// wraps (channel_matrix.h).
++static jmethodID channelPlacementMethod;
++
++static uint64_t androidChannelMask(int channelCount) {
++  switch (channelCount) {
++    case 1:
++      return AV_CH_LAYOUT_MONO;
++    case 2:
++      return AV_CH_LAYOUT_STEREO;
++    case 3:
++      return AV_CH_LAYOUT_SURROUND;  // FL FR FC
++    case 4:
++      return AV_CH_LAYOUT_QUAD;  // FL FR BL BR
++    case 5:
++      return AV_CH_LAYOUT_5POINT0_BACK;  // FL FR FC BL BR
++    case 6:
++      return AV_CH_LAYOUT_5POINT1_BACK;  // FL FR FC LFE BL BR
++    case 7:
++      return AV_CH_LAYOUT_5POINT1_BACK | AV_CH_BACK_CENTER;  // ... BC
++    case 8:
++      return AV_CH_LAYOUT_7POINT1;  // FL FR FC LFE BL BR SL SR
++    default:
++      return 0;
++  }
++}
++
++// Asks Java where in's channels go. On success out is the Android layout
++// and *matrix (av_malloc'd, out channel by out channel, stride
++// in->nb_channels) the weights; otherwise *matrix stays NULL and out is a
++// copy of in, the stream's own layout, as Media3 does it.
++static int placeChannels(JNIEnv* env, jobject thiz, const AVChannelLayout* in,
++                         AVChannelLayout* out, double** matrix) {
++  *matrix = NULL;
++  int inCount = in->nb_channels;
++  // An unspecified order is FFmpeg's default for the count, as swresample
++  // itself takes it
++  AVChannelLayout named = {};
++  if (in->order == AV_CHANNEL_ORDER_UNSPEC) {
++    av_channel_layout_default(&named, inCount);
++  } else if (av_channel_layout_copy(&named, in) < 0) {
++    return av_channel_layout_copy(out, in);
++  }
++  jintArray ids = inCount > 0 ? env->NewIntArray(inCount) : NULL;
++  jdoubleArray placed = NULL;
++  if (ids) {
++    for (int i = 0; i < inCount; i++) {
++      jint id = av_channel_layout_channel_from_index(&named, i);
++      env->SetIntArrayRegion(ids, i, 1, &id);
++    }
++    placed = (jdoubleArray)env->CallObjectMethod(thiz, channelPlacementMethod,
++                                                 ids);
++    env->DeleteLocalRef(ids);
++  }
++  av_channel_layout_uninit(&named);
++  if (env->ExceptionCheck()) {
++    LOGE("channelPlacement() failed");
++    env->ExceptionDescribe();
++    env->ExceptionClear();
++    placed = NULL;
++  }
++  jsize length = placed ? env->GetArrayLength(placed) : 0;
++  int outCount = inCount > 0 ? length / inCount : 0;
++  uint64_t mask = androidChannelMask(outCount);
++  if (mask != 0 && outCount * inCount == length) {
++    *matrix = (double*)av_malloc(length * sizeof(double));
++  }
++  if (!*matrix) {
++    LOGE("No channel placement for %d channels, output as decoded", inCount);
++    if (placed) env->DeleteLocalRef(placed);
++    return av_channel_layout_copy(out, in);
++  }
++  env->GetDoubleArrayRegion(placed, 0, length, *matrix);
++  env->DeleteLocalRef(placed);
++  return av_channel_layout_from_mask(out, mask);
++}
++
++// The channel count the decoder outputs: the placed layout's once the first
++// frame has set it up.
++static int outputChannelCount(AVCodecContext* context) {
++  SwrContext* swr = static_cast<SwrContext*>(context->opaque);
++  if (swr) {
++    AVChannelLayout layout = {};
++    if (av_opt_get_chlayout(swr, "ochl", 0, &layout) >= 0) {
++      int count = layout.nb_channels;
++      av_channel_layout_uninit(&layout);
++      return count;
++    }
++  }
++  return context->ch_layout.nb_channels;
++}
++
+ // Output format corresponding to AudioFormat.ENCODING_PCM_16BIT.
+ static const AVSampleFormat OUTPUT_FORMAT_PCM_16BIT = AV_SAMPLE_FMT_S16;
+ // Output format corresponding to AudioFormat.ENCODING_PCM_FLOAT.
+@@ -173,7 +278,7 @@
+     LOGE("Context must be non-NULL.");
+     return -1;
+   }
+-  return ((AVCodecContext*)context)->ch_layout.nb_channels;
++  return outputChannelCount((AVCodecContext*)context);
+ }
+ 
+ jint ffmpegGetSampleRate(JNIEnv* env, jobject thiz, jlong context) {
+@@ -304,9 +409,19 @@
+                                               sampleFormat, 1);
+     SwrContext* resampleContext = static_cast<SwrContext*>(context->opaque);
+     if (!resampleContext) {
++      AVChannelLayout outLayout = {};
++      double* matrix = NULL;
++      result = placeChannels(growBuffer.env, growBuffer.thiz,
++                             &context->ch_layout, &outLayout, &matrix);
++      if (result < 0) {
++        logError("placeChannels", result);
++        av_freep(&matrix);
++        av_frame_free(&frame);
++        return transformError(result);
++      }
+       result =
+           swr_alloc_set_opts2(&resampleContext,             // ps
+-                              &context->ch_layout,          // out_ch_layout
++                              &outLayout,                   // out_ch_layout
+                               context->request_sample_fmt,  // out_sample_fmt
+                               sampleRate,                   // out_sample_rate
+                               &context->ch_layout,          // in_ch_layout
+@@ -315,14 +430,29 @@
+                               0,                            // log_offset
+                               NULL                          // log_ctx
+           );
++      int outCount = outLayout.nb_channels;
++      av_channel_layout_uninit(&outLayout);
+       if (result < 0) {
+         logError("swr_alloc_set_opts2", result);
++        av_freep(&matrix);
+         av_frame_free(&frame);
+         return transformError(result);
+       }
++      if (matrix) {
++        result = setChannelMatrix(resampleContext, matrix,
++                                  context->ch_layout.nb_channels, outCount);
++        av_freep(&matrix);
++        if (result < 0) {
++          logError("setChannelMatrix", result);
++          swr_free(&resampleContext);
++          av_frame_free(&frame);
++          return transformError(result);
++        }
++      }
+       result = swr_init(resampleContext);
+       if (result < 0) {
+         logError("swr_init", result);
++        swr_free(&resampleContext);
+         av_frame_free(&frame);
+         return transformError(result);
+       }
+@@ -331,7 +461,8 @@
+ 
+     int outSampleSize = av_get_bytes_per_sample(context->request_sample_fmt);
+     int outSamples = swr_get_out_samples(resampleContext, sampleCount);
+-    int bufferOutSize = outSampleSize * channelCount * outSamples;
++    int bufferOutSize =
++        outSampleSize * outputChannelCount(context) * outSamples;
+     if (outSize + bufferOutSize > outputSize) {
+       LOGD(
+           "Output buffer size (%d) too small for output data (%d), "
+@@ -408,6 +539,12 @@
+     LOGE("JNI_OnLoad: GetMethodID failed");
+     return -1;
+   }
++  channelPlacementMethod =
++      env->GetMethodID(clazz, "channelPlacement", "([I)[D");
++  if (!channelPlacementMethod) {
++    LOGE("JNI_OnLoad: GetMethodID failed for channelPlacement");
++    return -1;
++  }
+   static const JNINativeMethod kFfmpegAudioDecoderMethods[] = {
+       {"ffmpegInitialize", "(Ljava/lang/String;[BZII)J",
+        reinterpret_cast<void*>(ffmpegInitialize)},
+--- a/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java
++++ b/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java
+@@ -152,6 +152,14 @@
+     outputData.position(0);
+     outputData.limit(result);
+     return null;
++  }
++
++  // depth3d: called from native code on the first frame, with FFmpeg's
++  // channel ids for the stream's layout; answers where each goes in the
++  // Android layout the output is in (see ChannelPlacement)
++  @SuppressWarnings("unused")
++  private double[] channelPlacement(int[] ffmpegChannels) {
++    return com.limelight.local.audio.ChannelPlacement.matrix(ffmpegChannels);
+   }
+ 
+   // Called from native code
+--- a/java/androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.java
++++ b/java/androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.java
+@@ -180,9 +180,18 @@
+    */
+   private boolean sinkSupportsFormat(Format inputFormat, @C.PcmEncoding int pcmEncoding) {
+     return sinkSupportsFormat(
+-        Util.getPcmFormat(pcmEncoding, inputFormat.channelCount, inputFormat.sampleRate));
++        Util.getPcmFormat(pcmEncoding, outputChannelCount(inputFormat), inputFormat.sampleRate));
+   }
+ 
++  // depth3d: the decoder places a stream of more channels into at most
++  // ChannelPlacement.MAX_CHANNELS (native code, ChannelPlacement)
++  private static int outputChannelCount(Format inputFormat) {
++    return inputFormat.channelCount == Format.NO_VALUE
++        ? Format.NO_VALUE
++        : Math.min(
++            inputFormat.channelCount, com.limelight.local.audio.ChannelPlacement.MAX_CHANNELS);
++  }
++
+   private boolean shouldOutputFloat(Format inputFormat) {
+     if (!sinkSupportsFormat(inputFormat, C.ENCODING_PCM_16BIT)) {
+       // We have no choice because the sink doesn't support 16-bit integer PCM.
+@@ -193,7 +202,7 @@
+     int formatSupport =
+         getSinkFormatSupport(
+             Util.getPcmFormat(
+-                C.ENCODING_PCM_FLOAT, inputFormat.channelCount, inputFormat.sampleRate));
++                C.ENCODING_PCM_FLOAT, outputChannelCount(inputFormat), inputFormat.sampleRate));
+     switch (formatSupport) {
+       case SINK_FORMAT_SUPPORTED_DIRECTLY:
+         // AC-3 is always 16-bit, so there's no point using floating point. Assume that it's worth

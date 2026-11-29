@@ -3,7 +3,16 @@ package com.limelight.local.smb
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.source.BundledExtractorsAdapter
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.PositionHolder
 import com.limelight.local.WebDav
+import com.limelight.local.audio.LocalExtractorsFactory
+import com.limelight.local.extractor.Recorder
+import com.limelight.local.media.ContainerSniffer
+import com.limelight.local.media.ContainerSupport
+import com.limelight.local.media.SmbSource
+import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.library.DiscoveredFolder
 import com.limelight.local.library.SmbLibraryDriver
 import kotlinx.coroutines.runBlocking
@@ -19,6 +28,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 /**
@@ -99,7 +109,7 @@ class SmbIntegrationTest {
      * each video. The share root must list (a failure there fails the test, it does not turn
      * into "no video found"); a subfolder this account may not read is counted and skipped.
      */
-    private suspend fun walk(maxFolders: Int): Pair<Int, List<Pair<String, Long>>> {
+    private suspend fun walk(maxFolders: Int, maxDepth: Int = 3): Pair<Int, List<Pair<String, Long>>> {
         val driver = SmbLibraryDriver(cfg, lister = { c, p -> SmbFs.list(c, p, pool) })
         val videos = ArrayList<Pair<String, Long>>()
         val root = driver.rootFolder()
@@ -117,7 +127,7 @@ class SmbIntegrationTest {
             }
             folders++
             listing.videos.forEach { videos += it.itemId to it.sizeBytes }
-            if (f.depth < 3) queue.addAll(listing.subfolders)
+            if (f.depth < maxDepth) queue.addAll(listing.subfolders)
         }
         if (unreadable > 0) println("smb-it: $unreadable subfolders could not be listed and were skipped")
         return folders to videos
@@ -327,6 +337,111 @@ class SmbIntegrationTest {
         assertEquals("an interrupt is a cancellation, never a server error", emptyList<String>(), other)
         opener.open(cfg, path).close()
         assertEquals(1, pool.openConnectionCount())
+    }
+
+    /**
+     * The container check and Blu-ray streams on the share's own files, when it has some: a name
+     * the player cannot open goes through [SmbSource.playback] (one open, the first 4 KB); an
+     * .m2ts / .mts / .ts is read through the data source with the player's extractors until its
+     * tracks and seek map are known, then seeked to the middle. Prints extension, size and outcome.
+     */
+    @Test
+    fun containerChecksAndBlurayStreamsOnTheSharesFiles() = runBlocking {
+        // These are rare on a share: look further than the other checks do (still only listing)
+        val (folders, videos) = walk(1_500, maxDepth = 6)
+        val byExt = videos.groupBy { SmbPaths.extension(it.first) }
+        val unsupported = byExt.filterKeys { ContainerSupport.unsupportedFormat("x.$it") != null }.values.flatMap { it.take(3) }
+        val streams = byExt.filterKeys { it in setOf("m2ts", "mts", "ts") }.values.flatMap { it.sortedBy { v -> v.second }.take(2) }
+        println("smb-it: $folders folders: ${unsupported.size} files named as unsupported containers, ${streams.size} named .ts/.m2ts/.mts")
+        skipUnless(unsupported.isNotEmpty() || streams.isNotEmpty(), "no unsupported-container or TS/M2TS name in the first $folders folders")
+        val opens = AtomicInteger()
+        val opener = RemoteFileOpener { c, p -> opens.incrementAndGet(); SmbjFileOpener(pool).open(c, p) }
+        val source = SmbSource(cfg, pool) { SmbFs.readHead(cfg, it, ContainerSniffer.HEAD_BYTES, opener) }
+
+        for ((path, size) in unsupported) {
+            val before = opens.get()
+            val t0 = System.nanoTime()
+            val outcome = try {
+                source.playback(path)
+                "plays as ${ContainerSniffer.playable(SmbFs.readHead(cfg, path, ContainerSniffer.HEAD_BYTES, SmbjFileOpener(pool)))}"
+            } catch (e: UnsupportedFormatException) {
+                "refused as ${e.formatName}"
+            }
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            println("smb-it: .${SmbPaths.extension(path)} ${"%.1f".format(size / 1e6)} MB: $outcome, ${opens.get() - before} open, $ms ms")
+            assertEquals("the check is one open", 1, opens.get() - before)
+        }
+
+        val factory = SmbDataSource.Factory({ cfg }, opener)
+        for ((path, size) in streams) {
+            // .ts is TypeScript too: what is not a transport stream by its first bytes is what
+            // the player names as an unknown container, and there is nothing to read further
+            val head = SmbFs.readHead(cfg, path, ContainerSniffer.HEAD_BYTES, SmbjFileOpener(pool))
+            val kind = head?.let(ContainerSniffer::playable)
+            if (kind == null) {
+                val text = head != null && head.count { it in 0x20..0x7E || it == 0x09.toByte() || it == 0x0A.toByte() || it == 0x0D.toByte() || it < 0 } >= head.size * 95 / 100
+                println("smb-it: .${SmbPaths.extension(path)} $size bytes: not a transport stream by its first bytes (${if (text) "text" else "binary"})")
+                continue
+            }
+            val uri = Uri.parse(cfg.urlFor(path))
+            val ds = factory.createDataSource()
+            val adapter = BundledExtractorsAdapter(LocalExtractorsFactory.create())
+            val out = Recorder()
+            val holder = PositionHolder()
+            var bytes = 0L
+            var seeks = 0
+            /** Loads from [from] until [done], opening again wherever the extractor asks to go. */
+            fun load(from: Long, done: () -> Boolean) {
+                var position = from
+                while (true) {
+                    val length = ds.open(DataSpec.Builder().setUri(uri).setPosition(position).build())
+                    assertEquals(size - position, length)
+                    var result: Int
+                    try {
+                        adapter.init(ds, uri, emptyMap(), position, position + length, out)
+                        do {
+                            result = adapter.read(holder)
+                        } while (result == Extractor.RESULT_CONTINUE && !done() && adapter.currentInputPosition - position < 48L shl 20)
+                        bytes += adapter.currentInputPosition - position
+                    } finally {
+                        ds.close()
+                    }
+                    if (result != Extractor.RESULT_SEEK) return
+                    seeks++
+                    position = holder.position
+                }
+            }
+            val av = { out.tracks.values.filter { it.type == C.TRACK_TYPE_VIDEO || it.type == C.TRACK_TYPE_AUDIO } }
+            val before = opens.get()
+            var t0 = System.nanoTime()
+            load(0) { out.seekMap != null && out.tracksEnded && av().isNotEmpty() && av().all { it.format != null } }
+            val prepareMs = (System.nanoTime() - t0) / 1_000_000
+            assertNotNull("a seek map within 48 MB", out.seekMap)
+            val map = out.seekMap!!
+            assertTrue("tracks and seek map within 48 MB", out.tracksEnded && av().isNotEmpty() && av().all { it.format != null })
+            assertEquals("one open per position the extractor asked for", 1 + seeks, opens.get() - before)
+            val mimes = av().map { it.format!!.sampleMimeType }
+            println("smb-it: .${SmbPaths.extension(path)} ${"%.2f".format(size / 1e9)} GB ($kind): ${adapter.underlyingImplementationName}, " +
+                "$mimes, ${map.durationUs / 1_000_000} s, prepared in $prepareMs ms, ${opens.get() - before} opens, ${bytes / 1024} KiB read")
+
+            if (!map.isSeekable || map.durationUs == C.TIME_UNSET) continue
+            val target = map.durationUs / 2
+            val counts = out.tracks.mapValues { it.value.samples.size }
+            val point = map.getSeekPoints(target).first
+            val seeksBefore = seeks
+            val opensBefore = opens.get()
+            t0 = System.nanoTime()
+            adapter.seek(point.position, target)
+            val fresh = { out.tracks.entries.filter { it.value.type == C.TRACK_TYPE_VIDEO || it.value.type == C.TRACK_TYPE_AUDIO }
+                .flatMap { (id, t) -> t.samples.drop(counts[id] ?: 0) } }
+            load(point.position) { fresh().isNotEmpty() }
+            val seekMs = (System.nanoTime() - t0) / 1_000_000
+            val first = fresh().minOfOrNull { it.timeUs }
+            assertNotNull("samples after the seek", first)
+            println("smb-it: .${SmbPaths.extension(path)} seek to the middle: ${opens.get() - opensBefore} opens " +
+                "(${seeks - seeksBefore} asked by the extractor), first sample ${(first!! - target) / 1000} ms from the target, $seekMs ms")
+            assertEquals(1 + seeks - seeksBefore, opens.get() - opensBefore)
+        }
     }
 
     /** Our pipelined READs against smbj's own File.read, byte for byte, at the start, middle and end. */

@@ -125,4 +125,77 @@ class SmbFsStreamTest {
         assertTrue(opener.opened.single().closed.get())
         assertTrue(opener.opened.single().hanging.all { it.isCancelled })
     }
+    // The head a file is told by when its name is one the player cannot open (ContainerSupport)
+
+    private val film = "/电影/旧片 (2003)/旧片.rmvb"
+
+    @Test
+    fun theHeadIsOneOpenAndOneReadAtTheStart() {
+        val big = fakeContent(5_000_000)
+        val opener = FakeOpener(mapOf(film to big))
+        assertArrayEquals(big.copyOf(4096), SmbFs.readHead(TEST_CFG, film, 4096, opener))
+        val file = opener.opened.single()
+        // No read-ahead window behind it: the stream's first 64 KiB would be 16 times as much
+        assertEquals(listOf(0L to 4096), file.requests.toList())
+        assertTrue(file.closed.get())
+    }
+
+    @Test
+    fun aShortAnswerIsAskedAgainForTheRestOnly() {
+        val big = fakeContent(100_000)
+        val opener = FakeOpener(mapOf(film to big)) { _, f -> f.perReadCap = 1_500 }
+        assertArrayEquals(big.copyOf(4096), SmbFs.readHead(TEST_CFG, film, 4096, opener))
+        assertEquals(listOf(0L to 4096, 1_500L to 2_596, 3_000L to 1_096), opener.opened.single().requests.toList())
+    }
+
+    @Test
+    fun aShortFileIsReadWholeAndAnEmptyOneNotAtAll() {
+        val small = fakeContent(1_000)
+        val opener = FakeOpener(mapOf(film to small, "/空.wmv" to ByteArray(0)))
+        assertArrayEquals(small, SmbFs.readHead(TEST_CFG, film, 4096, opener))
+        assertEquals(listOf(0L to 1_000), opener.opened[0].requests.toList())
+        assertNull(SmbFs.readHead(TEST_CFG, "/空.wmv", 4096, opener))
+        assertTrue(opener.opened[1].requests.isEmpty())
+        assertTrue(opener.opened.all { it.closed.get() })
+    }
+
+    @Test
+    fun aHeadThatCannotBeReadFailsAsTheShareFails() {
+        val opener = FakeOpener(mapOf(film to fakeContent(10_000))) { _, f -> f.failAtOffset = 0 }
+        try {
+            SmbFs.readHead(TEST_CFG, film, 4096, opener)
+            fail()
+        } catch (e: SmbException) {
+            assertEquals(SmbFailure.CONNECTION_LOST, e.failure)
+        }
+        assertTrue(opener.opened.single().closed.get())
+        try {
+            SmbFs.readHead(TEST_CFG, "/missing.rmvb", 4096, opener)
+            fail()
+        } catch (e: SmbException) {
+            assertEquals(SmbFailure.NOT_FOUND, e.failure)
+        }
+    }
+
+    @Test
+    fun anInterruptEndsAHeadReadWaitingOnADeadLink() {
+        // How a playback the user left is called off (runInterruptible)
+        val opener = FakeOpener(mapOf(film to fakeContent(10_000))) { _, f -> f.hang = true }
+        val outcome = AtomicReference<Throwable?>()
+        val reader = Thread {
+            try {
+                SmbFs.readHead(TEST_CFG, film, 4096, opener)
+            } catch (t: Throwable) {
+                outcome.set(t)
+            }
+        }
+        reader.start()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (opener.opened.firstOrNull()?.hanging?.isEmpty() != false && System.nanoTime() < deadline) Thread.sleep(5)
+        reader.interrupt()
+        reader.join(3_000)
+        assertTrue("reader still blocked", !reader.isAlive)
+        assertTrue("${outcome.get()}", outcome.get() is InterruptedIOException)
+        assertTrue(opener.opened.single().closed.get())
+    }
 }

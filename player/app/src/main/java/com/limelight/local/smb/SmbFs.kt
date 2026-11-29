@@ -97,6 +97,39 @@ object SmbFs {
     }
 
     /**
+     * The first [bytes] bytes of a file however large it is (fewer when it is shorter), null
+     * for an empty one. For telling a container by its signature when a file is opened, as
+     * [com.limelight.local.WebDav.readHead] does over HTTP: one CREATE and one READ on the pooled
+     * session, no read-ahead; a server that answers short is asked again only for the rest.
+     * Interrupting the thread ends a read waiting on the server.
+     */
+    fun readHead(
+        cfg: SmbServerConfig,
+        path: String,
+        bytes: Int,
+        opener: RemoteFileOpener = SmbjFileOpener(),
+    ): ByteArray? {
+        if (bytes <= 0) return null
+        opener.open(cfg, path).use { file ->
+            val want = minOf(file.length, bytes.toLong()).toInt()
+            if (want <= 0) return null
+            val reader = ReadAhead(file, 0L, want.toLong(), ReadAhead.Tuning(chunkSize = want, depth = 1, firstChunk = want))
+            val out = ByteArray(want)
+            var n = 0
+            while (n < want) {
+                val got = reader.read(out, n, want - n)
+                if (got < 0) break
+                n += got
+            }
+            return when (n) {
+                0 -> null
+                want -> out
+                else -> out.copyOf(n)
+            }
+        }
+    }
+
+    /**
      * A sequential stream with read-ahead, for subtitles, danmaku XML and sidecar art.
      * [isCancelled] is polled before each read and while one waits on the server, so it ends a
      * read blocked on a dead link too; interrupting the reading thread also works.

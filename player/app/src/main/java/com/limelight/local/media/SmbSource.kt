@@ -1,6 +1,5 @@
 package com.limelight.local.media
 
-import com.limelight.local.WebDav
 import com.limelight.local.smb.SmbClientPool
 import com.limelight.local.smb.SmbEntry
 import com.limelight.local.smb.SmbErrors
@@ -11,6 +10,7 @@ import com.limelight.local.smb.SmbPaths
 import com.limelight.local.smb.SmbServerConfig
 import com.limelight.local.smb.SmbSetupException
 import com.limelight.local.smb.SmbUnavailableException
+import com.limelight.local.smb.SmbjFileOpener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -26,6 +26,10 @@ import java.util.concurrent.ConcurrentHashMap
 class SmbSource(
     val config: SmbServerConfig,
     private val pool: SmbClientPool = SmbClientPool.shared,
+    // A file's first bytes, read only when one whose name the player cannot open is played
+    private val head: (String) -> ByteArray? = {
+        SmbFs.readHead(config, it, ContainerSniffer.HEAD_BYTES, SmbjFileOpener(pool))
+    },
 ) : MediaSource, ReachabilityProbe {
 
     override val source = Source(config.id, config.name, SourceKind.SMB, "SMB · " + config.displayAddress)
@@ -52,6 +56,20 @@ class SmbSource(
 
     override suspend fun playback(itemId: String): PlaybackInfo {
         if (itemId.endsWith("/")) throw ItemNotFoundException(itemId)
+        // A name the player cannot open is checked against the file's first bytes, here only, as
+        // for WebDAV. A read that fails is the share's failure, not the format's: reported as the
+        // listing and the probe report theirs, so the wall offers 重试 or 检查设置
+        withContext(Dispatchers.IO) {
+            try {
+                runInterruptible { ContainerSupport.requirePlayable(itemId) { head(itemId) } }
+            } catch (e: UnsupportedFormatException) {
+                throw e
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw sourceError(e, itemId)
+            }
+        }
         return PlaybackInfo(
             url = config.urlFor(itemId),
             title = detail(itemId).title,
@@ -104,7 +122,7 @@ class SmbSource(
 
     private fun item(e: SmbEntry): Item? = when {
         e.dir -> folder(e.path, e.name)
-        WebDav.isVideo(e.name) -> video(e.path, e.name, e.size)
+        ContainerSupport.isVideoName(e.name) -> video(e.path, e.name, e.size)
         else -> null
     }
 
@@ -113,11 +131,13 @@ class SmbSource(
     private fun video(path: String, name: String, bytes: Long): Item {
         val parent = SmbPaths.name(SmbPaths.parent(path))
         val size = if (bytes > 0) String.format(Locale.ROOT, "%.1f GB", bytes / 1e9) else null
+        val unsupported = ContainerSupport.unsupportedFormat(name)?.let(ContainerSupport::badge)
         return Item(
             id = SmbPaths.normalize(path),
             kind = ItemKind.VIDEO,
             title = name.substringBeforeLast('.', name),
-            subtitle = listOfNotNull(parent.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            subtitle = listOfNotNull(unsupported, parent.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            badges = listOfNotNull(unsupported),
         )
     }
 

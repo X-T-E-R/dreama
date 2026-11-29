@@ -6,6 +6,7 @@ import android.content.Intent;
 
 import com.limelight.Game;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.headset.Headsets;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 
@@ -28,7 +29,9 @@ public class ServerHelper {
                                              ComputerManagerService.ComputerManagerBinder managerBinder) {
         Intent intent = new Intent(parent, com.limelight.GameXR.class);
         intent.setComponent(new ComponentName(parent, "com.limelight.GameXR"));
-        intent.addCategory("com.oculus.intent.category.VR");
+        for (String category : Headsets.VR_LAUNCH_CATEGORIES) {
+            intent.addCategory(category);
+        }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         intent.putExtra(Game.EXTRA_HOST, computer.activeAddress.address);
         intent.putExtra(Game.EXTRA_PORT, computer.activeAddress.port);

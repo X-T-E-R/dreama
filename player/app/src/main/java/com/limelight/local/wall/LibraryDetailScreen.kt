@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.limelight.R
+import com.limelight.headset.Headsets
 import com.limelight.local.PaletteStore
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.VideoPaletteOverrides
@@ -85,12 +86,13 @@ import com.limelight.local.library.TitleKind
 import com.limelight.local.library.TitlePersonEntity
 import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.UpNextResolver
+import com.limelight.local.media.ContainerSupport
 import com.limelight.local.media.LocalVideoSource
+import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.smb.SmbStore
 import com.limelight.local.stream.DepthStrength
-import com.limelight.preferences.PreferenceConfiguration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -102,6 +104,8 @@ internal data class LibraryPlayError(
     val fallbackFile: LibraryFileEntity?,
     val fallbackSourceName: String?,
     val resumeMs: Long,
+    /** Set when the file's container cannot be played: said instead, and not retried. */
+    val unsupportedMessage: String? = null,
 )
 
 /**
@@ -279,9 +283,8 @@ private fun LibraryMovieDetailHost(
     var globalDefaultStrength by remember { mutableStateOf(DepthStrength.STANDARD) }
     LaunchedEffect(videoKey) {
         val (loadedOverrides, globalStrength) = withContext(Dispatchers.IO) {
-            val isGen1 = PreferenceConfiguration.isXr2Gen1Headset()
             val ov = PaletteStore.readVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey)
-            val gl = PaletteStore.readGlobal(PaletteStore.defaultGlobalStore(context), isGen1)
+            val gl = PaletteStore.readGlobal(PaletteStore.defaultGlobalStore(context), Headsets.profile())
             ov to gl.defaultStrength
         }
         videoOverrides = loadedOverrides
@@ -300,12 +303,16 @@ private fun LibraryMovieDetailHost(
             startMs = startMs,
             parentId = null,
             forceProbe = forceProbe,
-            onError = {
+            onError = { e ->
+                // A format the player cannot open says so; another version on the same
+                // source is then as good a fallback as one elsewhere
+                val unsupported = (e as? UnsupportedFormatException)?.message
                 val fallback = LibraryVersionSelector.pickFallbackVersion(
                     current = file,
                     files = sortedVersions,
                     sourceOrder = sourceOrder,
-                    unavailableSourceIds = unavailableSourceIds + file.sourceId,
+                    unavailableSourceIds = if (unsupported != null) unavailableSourceIds
+                    else unavailableSourceIds + file.sourceId,
                 )
                 playError = LibraryPlayError(
                     failedFile = file,
@@ -313,6 +320,7 @@ private fun LibraryMovieDetailHost(
                     fallbackFile = fallback,
                     fallbackSourceName = fallback?.let { sourceNameFor(it.sourceId) },
                     resumeMs = startMs,
+                    unsupportedMessage = unsupported,
                 )
             },
             onComplete = { startingPlay = false },
@@ -889,9 +897,12 @@ private fun LibrarySeriesDetailHost(
             // stays strictly for plugin series/season IDs; P6 UpNextResolver joins via library_files.
             parentId = null,
             forceProbe = forceProbe,
-            onError = {
+            onError = { e ->
+                val unsupported = (e as? UnsupportedFormatException)?.message
                 val alt = alternates.firstOrNull {
-                    it.sourceId !in unavailableSourceIds && it.sourceId != file.sourceId
+                    it.sourceId !in unavailableSourceIds &&
+                        (it.sourceId != file.sourceId || (unsupported != null && it.itemId != file.itemId)) &&
+                        ContainerSupport.unsupportedFormat(it.fileName) == null
                 }
                 playError = LibraryPlayError(
                     failedFile = file,
@@ -899,6 +910,7 @@ private fun LibrarySeriesDetailHost(
                     fallbackFile = alt,
                     fallbackSourceName = alt?.let { sourceNameFor(it.sourceId) },
                     resumeMs = startMs,
+                    unsupportedMessage = unsupported,
                 )
             },
             onComplete = { startingPlay = false },
@@ -1665,7 +1677,8 @@ private fun PlayErrorInlineBar(
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Notice(
-            text = stringResource(R.string.lib_detail_play_error_title, error.failedSourceName),
+            text = error.unsupportedMessage
+                ?: stringResource(R.string.lib_detail_play_error_title, error.failedSourceName),
             danger = true,
         )
         if (error.fallbackFile != null && error.fallbackSourceName != null) {
@@ -1681,12 +1694,15 @@ private fun PlayErrorInlineBar(
                 small = true,
             )
         }
-        WallButton(
-            text = stringResource(R.string.action_retry),
-            onClick = onRetry,
-            kind = ButtonKind.Plain,
-            small = true,
-        )
+        // Retrying cannot open a format the player has no extractor for
+        if (error.unsupportedMessage == null) {
+            WallButton(
+                text = stringResource(R.string.action_retry),
+                onClick = onRetry,
+                kind = ButtonKind.Plain,
+                small = true,
+            )
+        }
     }
 }
 
