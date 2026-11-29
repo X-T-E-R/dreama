@@ -794,7 +794,7 @@ test('jellyfin plugin passes static check and full real-recorded Jellyfin 12.4 R
     await host.invoke('setFavorite', { itemId: ids.h264MovieId, favorite: true });
     await host.invoke('setPlayed', { itemId: ids.h264MovieId, played: true });
     // Verify full MediaBrowser Authorization header format & PlayMethod in progress bodies
-    const authRe = new RegExp(`^MediaBrowser Client="depth3d", Device="[^"]+", DeviceId="depth3d-[0-9a-f]{16}", Version="[^"]+", Token="${expectedToken}"$`);
+    const authRe = new RegExp(`^MediaBrowser Client="Dreama", Device="[^"]+", DeviceId="depth3d-[0-9a-f]{16}", Version="[^"]+", Token="${expectedToken}"$`);
     assert.ok(recordedAuthHeaders.every((h) => authRe.test(h)));
     assert.equal(progressBodies[0].body.PlayMethod, 'DirectPlay');
     assert.equal(progressBodies[1].body.PlayMethod, 'Transcode');

@@ -57,7 +57,7 @@ public enum EngineConfigGenerator {
         let displayName = sanitizedName.isEmpty ? "Mac" : sanitizedName
 
         var lines: [String] = [
-            "# Generated automatically by depth3d Host. Do not edit manually.",
+            "# Generated automatically by Dreama Host. Do not edit manually.",
             "sunshine_name = \(displayName)",
             "port = \(input.basePort)",
             "origin_web_ui_allowed = pc",

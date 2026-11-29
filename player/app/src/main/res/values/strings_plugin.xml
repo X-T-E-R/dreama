@@ -87,7 +87,7 @@
     <string name="series_episodes_page_error_retry">加载失败，点此重试</string>
 
     <!-- Phone input: plugin repository URL & multi-field form mode -->
-    <string name="phone_html_repo_page_title">depth3d · 添加插件仓库</string>
+    <string name="phone_html_repo_page_title">Dreama · 添加插件仓库</string>
     <string name="phone_html_repo_heading">添加插件仓库</string>
     <string name="phone_html_repo_hint">粘贴以 https:// 开头的插件仓库索引地址</string>
     <string name="phone_html_repo_placeholder">例如 https://example.com/repo.json</string>
@@ -97,7 +97,7 @@
     <string name="phone_input_repo_sub">扫码在手机浏览器粘贴仓库地址（仅支持 HTTPS），提交后这里会自动拉取插件列表。</string>
     <string name="phone_input_repo_label">仓库地址</string>
     <string name="phone_input_repo_placeholder">https://example.com/repo.json</string>
-    <string name="phone_form_page_title">depth3d · 填写 %1$s</string>
+    <string name="phone_form_page_title">Dreama · 填写 %1$s</string>
     <string name="phone_form_heading">填写 %1$s</string>
     <string name="phone_form_hint">填写完成后点击提交，头显端会自动连接并验证。</string>
     <string name="phone_form_submit">连接并保存</string>
@@ -216,7 +216,7 @@
     <string name="plugin_form_qr_too_long">这个登录二维码内容太长，无法显示。请换一种登录方式，或联系插件作者。</string>
 
     <!-- Phone input: dev server address & direct HTTPS package URL -->
-    <string name="phone_html_dev_page_title">depth3d · 连接开发服务器</string>
+    <string name="phone_html_dev_page_title">Dreama · 连接开发服务器</string>
     <string name="phone_html_dev_heading">填写电脑开发服务器地址</string>
     <string name="phone_html_dev_hint">填写运行 d3plugin serve 的电脑局域网地址（例如 192.168.1.20:8787）</string>
     <string name="phone_html_dev_placeholder">例如 192.168.1.20:8787</string>
@@ -227,7 +227,7 @@
     <string name="phone_input_dev_label">开发服务器地址</string>
     <string name="phone_input_dev_placeholder">192.168.1.20:8787</string>
 
-    <string name="phone_html_direct_page_title">depth3d · 直链安装插件</string>
+    <string name="phone_html_direct_page_title">Dreama · 直链安装插件</string>
     <string name="phone_html_direct_heading">粘贴 .d3plugin 地址</string>
     <string name="phone_html_direct_hint">粘贴以 https:// 开头的单个 .d3plugin 安装包地址</string>
     <string name="phone_html_direct_placeholder">例如 https://example.com/my-plugin-1.0.0.d3plugin</string>

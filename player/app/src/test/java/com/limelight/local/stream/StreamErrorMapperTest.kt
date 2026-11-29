@@ -148,7 +148,7 @@ class StreamErrorMapperTest {
             StreamErrorMapper.forPairComplete(strings, PairCompleteResult.Unauthorized).retryable,
         )
         val err426Complete = StreamErrorMapper.forPairComplete(strings, PairCompleteResult.UpgradeRequired)
-        assertEquals("请更新电脑上的 depth3d Host", err426Complete.title)
+        assertEquals("请更新电脑上的 Dreama Host", err426Complete.title)
         assertFalse(err426Complete.retryable)
 
         // M2: Cooldown/busy retry countdown seconds
@@ -163,7 +163,7 @@ class StreamErrorMapperTest {
         assertFalse("M5: settings_tp_net_role should not contain HTTPS: $netRole", netRole.contains("HTTPS", ignoreCase = true))
         assertFalse("M5: settings_tp_net_role should not contain 证书加密: $netRole", netRole.contains("证书加密"))
 
-        // R6 #2: Plain manual PIN timeout copy does NOT mention depth3d Host and reflects 5-minute window
+        // R6 #2: Plain manual PIN timeout copy does NOT mention Dreama Host and reflects 5-minute window
         val manualTimeout = StreamErrorMapper.forManualPinPairTimeout(strings)
         assertTrue(manualTimeout.retryable)
         assertFalse("R6 #2: Manual PIN timeout must not mention Host: $manualTimeout", "${manualTimeout.title} ${manualTimeout.detail}".contains("Host", ignoreCase = true))

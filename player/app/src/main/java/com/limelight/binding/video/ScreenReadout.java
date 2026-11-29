@@ -33,13 +33,20 @@ public final class ScreenReadout {
     public static final float FOV_DEFAULT_DEG = 50.0f;
     public static final float[] FOV_DETENTS = { 40.0f, 50.0f, 62.0f, 80.0f };
 
-    // Local playback 0.5..12 m (native SCREEN_DIST_MIN_M / MAX_M); 1.2 m, the former floor, is a
-    // detent (SCREEN_DIST_COMFORT_M): the line below which the distance is felt in the eyes.
+    // Local playback 0.5..40 m (native SCREEN_DIST_MIN_M / MAX_M); 1.2 m, the former floor, is a
+    // detent (SCREEN_DIST_COMFORT_M): the line below which the distance is felt in the eyes. The
+    // far end leaves room for the 巨幕 preset (30 m) and a little past it.
     public static final float DIST_MIN_M = 0.5f;
     public static final float DIST_COMFORT_M = 1.2f;
-    public static final float DIST_MAX_M = 12.0f;
+    public static final float DIST_MAX_M = 40.0f;
     public static final float DIST_DEFAULT_M = 3.0f;
     public static final float[] DIST_DETENTS = { DIST_COMFORT_M, 2.0f, 3.0f, 5.0f };
+
+    // The palette's 巨幕 preset (native SCREEN_GIANT_*): as the headset's own giant screen,
+    // far, wide, its centre a little above the eye and facing the viewer
+    public static final float GIANT_FOV_DEG = 80.0f;
+    public static final float GIANT_DIST_M = 30.0f;
+    public static final float GIANT_ELEV_DEG = 6.5f;
 
     public static final float SURROUND_DIST_MIN_M = 0.8f;
     public static final float SURROUND_DIST_MAX_M = 6.0f;
@@ -49,11 +56,11 @@ public final class ScreenReadout {
     // Local-playback screen width & distance preference bounds in decimetres (C2):
     // min 3 dm (0.3 m): the smallest screen, 30 deg at 0.5 m, is 0.27 m and rounds to 3 dm
     // (native SCREEN_MIN_WIDTH = 0.25 m);
-    // max 360 dm (36.0 m) covers 110 deg flat width at 12.0 m (34.28 m), matching SCREEN_LOCAL_MAX_WIDTH.
+    // max 1200 dm (120 m) covers 110 deg flat width at 40 m (114.25 m), matching SCREEN_LOCAL_MAX_WIDTH.
     public static final int MIN_SCREEN_SIZE_DM = 3;
-    public static final int MAX_SCREEN_SIZE_DM = 360;
+    public static final int MAX_SCREEN_SIZE_DM = 1200;
     public static final int MIN_SCREEN_DIST_DM = 5;
-    public static final int MAX_SCREEN_DIST_DM = 120;
+    public static final int MAX_SCREEN_DIST_DM = 400;
     // The same placement in centimetres, kept beside the decimetre keys: a screen
     // pulled in to 0.54 m would come back at 0.5 m and a 0.27 m width at 0.3 m
     // (33.4 deg for 30) off decimetres alone. The width floor is native's
@@ -147,7 +154,7 @@ public final class ScreenReadout {
 
     /**
      * R9: Physical growth multiplier (>= 1.0) so the transport bar keeps >= 2.2° angular height
-     * on far distance pushes (~6..12 m). Matches native screenTransportScaleForDistance verbatim.
+     * on far distance pushes (~6..40 m). Matches native screenTransportScaleForDistance verbatim.
      */
     public static float transportScaleForDistance(float screenWidthM, float distM) {
         if (screenWidthM <= 1e-4f || distM <= 1e-4f) {
@@ -219,7 +226,7 @@ public final class ScreenReadout {
      * F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
      * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
      * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
-     * against either distance [0.5..12.0 m] or angular width [12°..110°] in the movement direction.
+     * against either distance [0.5..40.0 m] or angular width [12°..110°] in the movement direction.
      */
     public static boolean applyDistanceKeepingPhysicalWidth(
             float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
@@ -425,7 +432,7 @@ public final class ScreenReadout {
         return (clamped - FOV_MIN_DEG) / (FOV_MAX_DEG - FOV_MIN_DEG);
     }
 
-    /** Normalized [0..1] scale bar position for distance (logarithmic 0.5 m..12 m). */
+    /** Normalized [0..1] scale bar position for distance (logarithmic 0.5 m..40 m). */
     public static float distNorm(float distM) {
         float clamped = clampDist(distM);
         return (float)(Math.log(clamped / DIST_MIN_M) / Math.log(DIST_MAX_M / DIST_MIN_M));

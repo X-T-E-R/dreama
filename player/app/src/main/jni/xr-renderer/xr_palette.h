@@ -639,7 +639,9 @@ typedef struct {
     int handTracking;
     int screenAdjustActive;
     int grabMode;
-    int activeRowMask; // bits 0..3: adjustable rows; bits 4..7: continuous slider rows
+    // bits 0..3: adjustable rows; bits 4..7: continuous slider rows; bits 8..11: those of them
+    // that are a chip and a short track (PALETTE_FLOAT_SLIDER_*), whose chip is a click
+    int activeRowMask;
     float dt;
     int64_t nowNs;
     float pressOn;
@@ -687,6 +689,9 @@ typedef struct {
 } PalettePostGlueOut;
 
 void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PalettePostGlueOut* out);
+// The step pressed or stepped something that can change a setting (a click, a slider press, a
+// hand row step), as against hovering or dragging what was already pressed
+int paletteGlueOutIsEdit(const PalettePostGlueOut* out);
 
 // Mirrors operating vs palette-hand sticks when palette is open on right hand (§6.3).
 void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsController[2],

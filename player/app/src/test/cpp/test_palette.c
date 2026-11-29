@@ -2430,6 +2430,178 @@ static void testPaletteStaysInFrontOfNearScreen(void) {
     CHECK_NEAR(paletteWidthM(&st), PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT, 1e-6f);
 }
 
+// A right-controller trigger press by ray at localX along palette row `row`, rows as `mask`
+// packs them, on a freshly opened palette; pin is left as it was for the frames after
+static PalettePostGlueOut pressPaletteRowAt(PaletteState* st, PalettePostGlueIn* pin, int mask,
+                                           int row, float localX) {
+    paletteInit(st);
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef panel = identityPose(0.0f, 0.0f, -0.50f);
+    paletteOpenFromBar(st, head, 0, MS(1000));
+    st->pinnedPose = panel;
+    st->currentPose = panel;
+    st->poseValid = 1;
+
+    PaletteRenderPose rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.visible = 1;
+    rp.inputAllowed = 1;
+    rp.pose = panel;
+    rp.alpha = 1.0f;
+
+    float u = (PALETTE_ROW_X + localX) / (float)PALETTE_TEX_W;
+    float v = (PALETTE_ROW_Y0 + (row + 0.5f) * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
+    Vec3 eye = { 0.0f, 0.0f, 0.0f };
+    Vec3 dir = { (u - 0.5f) * PALETTE_W_M, (0.5f - v) * PALETTE_H_M, -0.50f };
+
+    memset(pin, 0, sizeof(*pin));
+    pin->headPose = head;
+    pin->activeRowMask = mask;
+    pin->dt = 0.016f;
+    pin->nowNs = MS(1200);
+    pin->pressOn = 0.65f;
+    pin->pressOff = 0.35f;
+    pin->canPoint[1] = 1;
+    pin->aimValid[1] = 1;
+    pin->aimPoses[1] = aimToward(eye, dir);
+    pin->triggerDown[1] = 1;
+    pin->triggerEdge[1] = 1;
+    pin->dragHand = -1;
+    pin->sliderHand = -1;
+    pin->renderPose = rp;
+
+    PalettePostGlueOut pout;
+    paletteGluePostStep(st, pin, &pout);
+    return pout;
+}
+
+static void testFloatSliderShortTrackAndPressLandsGlide(void) {
+    PaletteState st;
+    PalettePostGlueIn pin;
+    PalettePostGlueOut pout;
+
+    // Screen tab, 0x27F: rows 0..2 are sliders, row 1 (距离) the 巨幕 chip and a short track
+    // [600..816]. Down in the gap before it is no drag: a press like any other, a click on
+    // release (Java's hit test finds nothing there)
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 1, 550.0f);
+    CHECK(pout.claimed == 1);
+    CHECK(pout.clickState == 0);
+    CHECK(pout.nextSliderDragging == 0);
+    CHECK(st.pressLockActive == 1);
+    CHECK(st.pressLockZone == PALETTE_HIT_ROW && st.pressLockIndex == 1);
+    // Held on across onto the track it still is not one
+    float uTrack = (PALETTE_ROW_X + 700.0f) / (float)PALETTE_TEX_W;
+    Vec3 eye = { 0.0f, 0.0f, 0.0f };
+    Vec3 dirTrack = { (uTrack - 0.5f) * PALETTE_W_M, 0.0f, -0.50f };
+    pin.aimPoses[1] = aimToward(eye, dirTrack);
+    pin.triggerEdge[1] = 0;
+    pin.sliderDragging = pout.nextSliderDragging;
+    pin.sliderHand = pout.nextSliderHand;
+    pin.nowNs = MS(1220);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.clickState == 0);
+    CHECK(pout.nextSliderDragging == 0);
+    // ... and on the chip it is a click, on release
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 1, 300.0f);
+    CHECK(pout.clickState == 0);
+    CHECK(pout.nextSliderDragging == 0);
+    pin.triggerDown[1] = 0;
+    pin.triggerEdge[1] = 0;
+    pin.nowNs = MS(1220);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.nextSliderDragging == 0);
+    // On the short track, or within the thumb's 12 px of its ends, it drags at once
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 1, 700.0f);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.nextSliderDragging == 1);
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 1, 592.0f);
+    CHECK(pout.clickState == 1);
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 1, 824.0f);
+    CHECK(pout.clickState == 1);
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 1, 580.0f);
+    CHECK(pout.clickState == 0);
+    // Row 0 is a full track [520..816]: 550 is on it
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 0, 550.0f);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.nextSliderDragging == 1);
+    // Without the short-track bit row 1 is a full one again
+    pout = pressPaletteRowAt(&st, &pin, 0x07F, 1, 550.0f);
+    CHECK(pout.clickState == 1);
+    // 3D tab, 0x44F: row 2 (漂浮感: the 自动 chip and a short track) the same
+    pout = pressPaletteRowAt(&st, &pin, 0x44F, 2, 550.0f);
+    CHECK(pout.clickState == 0);
+    CHECK(pout.nextSliderDragging == 0);
+    pout = pressPaletteRowAt(&st, &pin, 0x44F, 2, 700.0f);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.nextSliderDragging == 1);
+
+    // What counts as an edit for a glide to land first: a press or a step, not a held drag
+    PalettePostGlueOut o;
+    memset(&o, 0, sizeof(o));
+    CHECK(paletteGlueOutIsEdit(NULL) == 0);
+    CHECK(paletteGlueOutIsEdit(&o) == 0);
+    o.clickState = 2;
+    CHECK(paletteGlueOutIsEdit(&o) == 0);
+    o.clickState = 1;
+    CHECK(paletteGlueOutIsEdit(&o) == 1);
+    o.clickState = 0;
+    o.rowStep = -1;
+    CHECK(paletteGlueOutIsEdit(&o) == 1);
+
+    // The glue's path: a stick adjust gliding to rest, then a press on the palette (a poke here,
+    // so the screen's own input sees no trigger) lands it where it was and saves it on the
+    // press's own frame, the adjust's size and not the one from before it
+    ScreenInputState ss;
+    ScreenInputResult sr;
+    ScreenInputFrame sf;
+    screenInputInit(&ss);
+    memset(&sf, 0, sizeof(sf));
+    sf.nowNs = MS(5000);
+    sf.dt = 1.0f / 90.0f;
+    sf.target = SCREEN_TARGET_SCREEN;
+    sf.triggerAdjustEnabled = 1;
+    sf.aimDir.z = -1.0f;
+    sf.headRight.x = 1.0f;
+    sf.headForward.z = -1.0f;
+    sf.curFovDeg = 50.0f;
+    sf.curDistM = 3.0f;
+    sf.triggerDown = 1;
+    screenInputStep(&ss, &sf, &sr);
+    for (int i = 0; i < 30; i++) {
+        sf.nowNs += MS(11);
+        sf.rStickX = 1.0f;
+        screenInputStep(&ss, &sf, &sr);
+    }
+    sf.triggerDown = 0;
+    sf.rStickX = 0.0f;
+    sf.nowNs += MS(11);
+    screenInputStep(&ss, &sf, &sr);
+    CHECK(sr.adjustGliding == 1);
+    float fovGlide = sr.fovDeg;
+    pout = pressPaletteRowAt(&st, &pin, 0x27F, 2, 700.0f);
+    CHECK(pout.clickState == 1);
+    CHECK(paletteGlueOutIsEdit(&pout) == 1);
+    CHECK(screenInputRequestGlideCommit(&ss) == 1);
+    sf.paletteOpen = 1;
+    sf.target = SCREEN_TARGET_PALETTE_ROW;
+    sf.nowNs += MS(11);
+    screenInputStep(&ss, &sf, &sr);
+    CHECK(sr.adjustSaved == 1);
+    CHECK(sr.adjustGliding == 0);
+    CHECK_NEAR(sr.fovDeg, fovGlide, 1e-5f);
+    CHECK(sr.fovDeg > 52.0f);
+    // A drag held on after it is no new edit, and there is nothing left to land
+    pin.triggerEdge[1] = 0;
+    pin.sliderDragging = pout.nextSliderDragging;
+    pin.sliderHand = pout.nextSliderHand;
+    pin.nowNs = MS(1220);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.clickState == 2);
+    CHECK(paletteGlueOutIsEdit(&pout) == 0);
+    CHECK(screenInputRequestGlideCommit(&ss) == 0);
+}
+
 int main(void) {
     testPaletteStaysInFrontOfNearScreen();
     testHandMountPoseAndRightHandMirror();
@@ -2457,5 +2629,6 @@ int main(void) {
     testM3PerHandTrackingLatchBothModesAndLogOnce();
     testF1TrackingLossFadeRestoreAndHandSuppressionSafety();
     testS9NearBeamOrientationIndependent();
+    testFloatSliderShortTrackAndPressLandsGlide();
     return checksDone("xr_palette");
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch, verify, and extract the pinned built-in streaming engine (Sunshine, GPL-3.0-only)
-# for bundling inside depth3d Host.app.
+# for bundling inside Dreama Host.app.
 #
 # Upstream provenance:
 #   LizardByte/Sunshine renamed its GitHub organization to SunshineStream/Sunshine
@@ -298,7 +298,7 @@ rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
 # Copy runtime payload preserving symlinks; intentionally omit Info.plist and upstream icon so this
-# helper runs under depth3d Host.app's TCC identity without upstream branding.
+# helper runs under Dreama Host.app's TCC identity without upstream branding.
 cp -R "${SRC_APP}/MacOS" "${OUT_DIR}/MacOS"
 cp -R "${SRC_APP}/Frameworks" "${OUT_DIR}/Frameworks"
 cp -R "${SRC_APP}/PlugIns" "${OUT_DIR}/PlugIns"

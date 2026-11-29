@@ -243,13 +243,15 @@ class PaletteRenderer {
         if (distErr != null) {
             drawDisabledRow(c, 1, s.rowScreenDist, distErr)
         } else {
-            drawSliderRow(
+            // [巨幕] chip, the distance, then its track (the 3D page's float row layout)
+            drawChipSliderRow(
                 c, 1, s.rowScreenDist,
+                chipLabel = s.screenGiant,
+                chipActive = c.global.screenGiant,
                 progress = c.sliderNormalized(XrShared.PALETTE_TAB_SCREEN, 0, 1),
-                valueText = c.formatDistValue(),
-                onDetent = PaletteController.isDistDetent(c.global.screenDistM),
                 ticks = ScreenReadout.DIST_TICK_POSITIONS,
-                enabled = true,
+                valueText = c.formatDistValue(),
+                valueOnDetent = PaletteController.isDistDetent(c.global.screenDistM),
             )
         }
         val curveErr = c.curvatureDisabledMessage
@@ -1199,6 +1201,29 @@ class PaletteRenderer {
     }
 
     private fun drawFloatRow(c: PaletteController, row: Int, label: String) {
+        drawChipSliderRow(
+            c, row, label,
+            chipLabel = c.strings.floatAuto,
+            chipActive = c.global.floatAuto,
+            progress = c.sliderNormalized(c.activeTab, c.activePage, row),
+            ticks = floatArrayOf(0.0f, 0.2f, 0.7f), // §6.13: 0% / 10% (屏内上限) / 35% (默认)
+            valueText = c.formatFloatValue(),
+            valueOnDetent = false,
+        )
+    }
+
+    /** A toggle chip, the value, then a slider track: the 3D page's float row, the 屏幕 page's 距离. */
+    private fun drawChipSliderRow(
+        c: PaletteController,
+        row: Int,
+        label: String,
+        chipLabel: String,
+        chipActive: Boolean,
+        progress: Float,
+        ticks: FloatArray?,
+        valueText: String,
+        valueOnDetent: Boolean,
+    ) {
         drawRowFrameAndLabel(c, row, label, enabled = true)
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
@@ -1209,7 +1234,7 @@ class PaletteRenderer {
         val chipH = 80f
         val chipY = ry + (rh - chipH) * 0.5f
         val hoverRow = rowHover(c, row)
-        val autoActive = c.global.floatAuto
+        val autoActive = chipActive
         val autoHot = hoverRow?.onFloatAutoChip == true
 
         paint.style = Paint.Style.FILL
@@ -1225,19 +1250,18 @@ class PaletteRenderer {
         textPaint.textSize = 28f
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = if (autoActive) COLOR_ON_AMBER else COLOR_TEXT2
-        canvas.drawText(c.strings.floatAuto, autoX + autoW * 0.5f, chipY + chipH * 0.5f + 10f, textPaint)
+        canvas.drawText(chipLabel, autoX + autoW * 0.5f, chipY + chipH * 0.5f + 10f, textPaint)
 
         val trackX = rx + XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X
         val trackW = XrShared.PALETTE_FLOAT_SLIDER_W.toFloat()
-        val progress = c.sliderNormalized(c.activeTab, c.activePage, row)
-        val floatTicks = floatArrayOf(0.0f, 0.2f, 0.7f) // §6.13: 0% / 10% (屏内上限) / 35% (默认)
-        drawSliderTrack(trackX, cy, trackW, progress, floatTicks, enabled = true, hovered = hoverRow != null)
+        drawSliderTrack(trackX, cy, trackW, progress.coerceIn(0f, 1f), ticks, enabled = true,
+            hovered = hoverRow != null)
 
-        textPaint.typeface = regularTypeface
+        textPaint.typeface = if (valueOnDetent) boldTypeface else regularTypeface
         textPaint.textSize = 30f
         textPaint.textAlign = Paint.Align.LEFT
-        textPaint.color = COLOR_TEXT
-        canvas.drawText(c.formatFloatValue(), rx + XrShared.PALETTE_FLOAT_VAL_OFFSET_X, cy + 11f, textPaint)
+        textPaint.color = if (valueOnDetent) COLOR_AMBER else COLOR_TEXT
+        canvas.drawText(valueText, rx + XrShared.PALETTE_FLOAT_VAL_OFFSET_X, cy + 11f, textPaint)
         drawResetButton(c, row)
     }
 

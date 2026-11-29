@@ -26,7 +26,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "depth3d Host 以 GPL-3.0-only 开源发布，完整第三方许可声明见源码仓库。"
+            "value": "Dreama Host 以 GPL-3.0-only 开源发布，完整第三方许可声明见源码仓库。"
           }
         }
       }
@@ -146,7 +146,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "depth3d Host"
+            "value": "Dreama Host"
           }
         }
       }
@@ -816,7 +816,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "退出 depth3d Host"
+            "value": "退出 Dreama Host"
           }
         }
       }
@@ -1036,7 +1036,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "欢迎使用 depth3d Host"
+            "value": "欢迎使用 Dreama Host"
           }
         }
       }
@@ -1336,7 +1336,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请更新电脑上的 depth3d Host"
+            "value": "请更新电脑上的 Dreama Host"
           }
         }
       }
@@ -1426,7 +1426,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "应用包缺少内置串流组件，请重新安装 depth3d Host。"
+            "value": "应用包缺少内置串流组件，请重新安装 Dreama Host。"
           }
         }
       }
@@ -1436,7 +1436,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "服务启动失败，请退出后重新打开 depth3d Host。"
+            "value": "服务启动失败，请退出后重新打开 Dreama Host。"
           }
         }
       }

@@ -198,7 +198,7 @@ final class ControlProtocolTests: XCTestCase {
         let respV2 = await router.handle(HTTPRequest(method: "GET", rawTarget: "/depth3d/v2/info"))
         XCTAssertEqual(respV2.statusCode, 426)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: respV2.body) as? [String: Any])
-        XCTAssertEqual(json["message"] as? String, "请更新电脑上的 depth3d Host")
+        XCTAssertEqual(json["message"] as? String, "请更新电脑上的 Dreama Host")
 
         let respHeader = await router.handle(HTTPRequest(
             method: "GET",

@@ -2444,17 +2444,17 @@ public class LocalPlayerXR extends Activity
 
     @Override
     public void onVrScreenDimensionsSaved(float fovDeg, float distM) {
-        final XrRenderer r = renderer;
-        postToPaletteWorker(() -> {
-            if (palette != null) {
-                palette.syncExternalScreen(fovDeg, distM);
-                syncDanmakuContextOnWorker();
-                syncSubtitleContextOnWorker();
-                if (r != null) {
-                    redrawPaletteOnWorker(r);
-                }
+        // Through the palette mailbox, ahead of this frame's palette input: a press that landed
+        // a glide edits the screen where it came to rest
+        if (paletteWorkerClosed) {
+            return;
+        }
+        if (paletteMailbox.offerSavedScreenDims(fovDeg, distM)) {
+            Handler h = paletteHandler;
+            if (h != null && !paletteWorkerClosed) {
+                h.post(paletteDrainTask);
             }
-        });
+        }
     }
 
     @Override
@@ -2775,20 +2775,16 @@ public class LocalPlayerXR extends Activity
             return;
         }
         boolean wasOpen = paletteOpenUi;
-        float inputX = paletteDrained.clickState == 1 ? paletteDrained.clickX : paletteDrained.hoverX;
-        float inputY = paletteDrained.clickState == 1 ? paletteDrained.clickY : paletteDrained.hoverY;
-        PaletteActionResult res = palette.processFrameInput(
-                paletteDrained.open,
-                paletteDrained.pinned,
-                paletteDrained.handTrackingMode,
-                paletteDrained.dimFallback,
-                inputX,
-                inputY,
-                paletteDrained.clickState,
-                paletteDrained.rowStep,
-                paletteDrained.rowReset,
-                paletteDrained.tabStep,
-                paletteDrained.pageStep);
+        // The screen adjust's save goes in before the input it came with (see the mailbox)
+        PaletteActionResult res = PaletteMailboxKt.applyDrainedPaletteInput(palette, paletteDrained);
+        if (paletteDrained.screenDimsSaved) {
+            syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
+        }
+        if (res == null) {
+            redrawPaletteOnWorker(r);
+            return;
+        }
 
         paletteOpenUi = palette.isOpen();
         danmakuOnUi = palette.getGlobal().getDanmakuOn();
@@ -2810,7 +2806,12 @@ public class LocalPlayerXR extends Activity
                 updateTransportBarAspect();
             }
         }
-        if (res.getScreenChanged()) {
+        if (res.getScreenGiantChanged()) {
+            // The 巨幕 preset moves the screen as well as sizing it
+            GlobalPaletteSettings g = palette.getGlobal();
+            r.setLocalScreenGiant(g.getScreenGiant(),
+                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
+        } else if (res.getScreenChanged()) {
             GlobalPaletteSettings g = palette.getGlobal();
             r.setLocalScreenDimensions(
                     g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
@@ -3127,7 +3128,8 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_quality_unavailable_now),
                 getString(R.string.vr_palette_quality_pending),
                 getString(R.string.vr_palette_audio_unsupported_notice),
-                getString(R.string.vr_palette_audio_unsupported_skipped));
+                getString(R.string.vr_palette_audio_unsupported_skipped),
+                getString(R.string.vr_palette_screen_giant));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {

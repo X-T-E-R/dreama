@@ -1,4 +1,4 @@
-// depth3d Jellyfin Plugin (Jellyfin 10.8 / 10.9+ / 10.10 / 10.11 / 12.x REST API)
+// Dreama Jellyfin Plugin (Jellyfin 10.8 / 10.9+ / 10.10 / 10.11 / 12.x REST API)
 // Supports server version detection via /System/Info/Public (rejecting < 10.8 with
 // Unsupported and routing 10.8.x legacy vs >= 10.9 modern endpoints), authentication,
 // parallel & fault-tolerant home shelves (Resume / NextUp / Latest per library),
@@ -192,10 +192,10 @@ async function getDeviceId(ctx) {
 }
 
 async function buildAuthHeader(ctx, token) {
-  const device = encodeURIComponent(ctx.device.model || 'depth3d');
+  const device = encodeURIComponent(ctx.device.model || 'Dreama');
   const version = encodeURIComponent(ctx.device.appVersion || '1.0.0');
   const deviceId = encodeURIComponent(await getDeviceId(ctx));
-  let header = `MediaBrowser Client="depth3d", Device="${device}", DeviceId="${deviceId}", Version="${version}"`;
+  let header = `MediaBrowser Client="Dreama", Device="${device}", DeviceId="${deviceId}", Version="${version}"`;
   if (token) header += `, Token="${token}"`;
   return header;
 }
@@ -829,7 +829,7 @@ export default {
       MaxStreamingBitrate: maxBitrate,
       AutoOpenLiveStream: true,
       DeviceProfile: {
-        Name: 'depth3d',
+        Name: 'Dreama',
         MaxStreamingBitrate: maxBitrate,
         DirectPlayProfiles: wantTranscodeProfile
           ? []

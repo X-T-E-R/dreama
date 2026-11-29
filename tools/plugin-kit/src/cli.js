@@ -66,7 +66,7 @@ function loadConfigFlag(raw) {
 }
 
 function printHelp() {
-  console.log(`depth3d plugin-kit CLI (d3plugin)
+  console.log(`Dreama plugin-kit CLI (d3plugin)
 
 Usage:
   d3plugin run <method> [pluginDir] [options]
@@ -297,7 +297,7 @@ export async function main(argv) {
       const srv = await startDevServer(pluginDir, { port, host, discover });
       const lanIps = listLanIpv4Addresses();
       const primaryAddr = lanIps[0] ? `${lanIps[0]}:${srv.port}` : `127.0.0.1:${srv.port}`;
-      console.log(`depth3d plugin dev server listening on http://${host}:${srv.port}`);
+      console.log(`Dreama plugin dev server listening on http://${host}:${srv.port}`);
       if (lanIps.length > 0) {
         console.log('LAN addresses (for headset on the same Wi-Fi):');
         for (const ip of lanIps) {

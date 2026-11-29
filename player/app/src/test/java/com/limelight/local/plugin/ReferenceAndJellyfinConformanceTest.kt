@@ -494,7 +494,7 @@ class ReferenceAndJellyfinConformanceTest {
 
             // Item #10: verify full MediaBrowser Authorization header format on authenticated requests
             val authRegex = Regex(
-                """^MediaBrowser Client="depth3d", Device="[^"]+", DeviceId="depth3d-[0-9a-f]{16}", Version="[^"]+", Token="$expectedToken"$""",
+                """^MediaBrowser Client="Dreama", Device="[^"]+", DeviceId="depth3d-[0-9a-f]{16}", Version="[^"]+", Token="$expectedToken"$""",
             )
             assertTrue(
                 "Authenticated requests must match full MediaBrowser Authorization header format",

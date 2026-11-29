@@ -1,7 +1,7 @@
 {
   "name": "@depth3d/plugin-kit",
   "version": "1.0.0",
-  "description": "CLI toolkit and QuickJS runtime for developing, checking, packing, and serving depth3d v1 plugins",
+  "description": "CLI toolkit and QuickJS runtime for developing, checking, packing, and serving Dreama v1 plugins",
   "type": "module",
   "license": "GPL-3.0-or-later",
   "bin": {
