@@ -319,6 +319,10 @@ static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) 
 // every room was once drawn with
 #define ROOM_NEAR_M 0.05f
 #define ROOM_FAR_MIN_M 60.0f
+// How long after a pick the room standing stays drawn while the next one's
+// model has not arrived yet: the read off the assets, with room to spare. A
+// read that fails ends on the void after it, as one always has.
+#define ROOM_HOLD_GRACE_NS 3000000000LL
 #define ROOM_FAR_MARGIN 1.5f
 // What the scale property can ask for. Every room is drawn at the size it was
 // built unless it does.
@@ -524,6 +528,13 @@ typedef struct {
     long cadenceHist[FRAME_CADENCE_BINS];
     int curVideoHoldRefreshes;
     int haveVideoFrame;
+    // Startup art handed to the GPU after nativeEndFrame (Java's drain
+    // window): windows that ran a piece, their total and longest wall time,
+    // and how many ran past what was left of the display period
+    long artDrainWindows;
+    int64_t artDrainTotalNs;
+    int64_t artDrainMaxNs;
+    long artDrainOver;
 } FrameStageProf;
 // 1 lifts the glow's colours to a steady luma and rolls a dark edge off, as
 // shipped, and 0 draws the glow straight from the sample the way it was before
@@ -1186,15 +1197,37 @@ typedef struct XrCtx {
     int roomTextureReady[ROOM_MESH_ATLASES_MAX];
     // Which baked room the model and each atlas belong to. Only one room is
     // resident at a time, so a style is only built once all of them are its
-    // own, and a model arriving for another room drops the atlases it replaces.
+    // own. A room arriving goes up beside it (the model and atlases staged
+    // below) and replaces it whole at the finish, which is also where the
+    // resident room's memory goes.
     int roomModelStyle;
     int roomTextureStyle[ROOM_MESH_ATLASES_MAX];
+    // The model of the room going up, kept out of the resident one until the
+    // finish puts it in with its atlases, so the room standing can still be
+    // drawn and rebuilt meanwhile. roomComingStyle is 0 when none is staged.
+    float* roomComingVerts;
+    uint32_t* roomComingIndices;
+    int roomComingVertexCount;
+    int roomComingIndexCount;
+    RoomMeshPart roomComingParts[ROOM_MESH_PARTS_MAX];
+    int roomComingPartCount;
+    int roomComingAtlasCount;
+    int roomComingStyle;
+    // When the room asked for last moved, which the hold on the standing room
+    // counts its grace from, and the room on screen at that moment, the only
+    // one that may be held (see roomShown): a room left for the void and then
+    // for another is not brought back meanwhile just because it is still built
+    int64_t roomWantedSinceNs;
+    int roomHoldStyle;
     // Atlases on their way up a band at a time, after each frame, kept out of
     // the slots until every one the room asks for is in, so a room is never
-    // drawn on half an atlas and the one standing stays drawn meanwhile. A
-    // slot's pending style is set once its last band is in. The cursor is the
-    // one atlas being sent: its slot, its level and block row, and the file it
-    // is read from, by size, so a buffer that is not the one begun is refused.
+    // drawn on half an atlas. The room standing stays drawn meanwhile, the
+    // same room re-read or another one: its model and atlases stay resident
+    // until the finish swaps the new ones in (see roomShown for how long it is
+    // held when the picker has moved on). A slot's pending style is set once
+    // its last band is in. The cursor is the one atlas being sent: its slot,
+    // its level and block row, and the file it is read from, by size, so a
+    // buffer that is not the one begun is refused.
     GLuint roomPendingTextures[ROOM_MESH_ATLASES_MAX];
     int roomPendingStyle[ROOM_MESH_ATLASES_MAX];
     int roomPendingActive;
@@ -1219,6 +1252,8 @@ typedef struct XrCtx {
     int roomWantedStyle;
     int roomAssetsSeen;
     float roomWantedScale;
+    // And which room was to be shown then, which a hold ending moves on its own
+    int roomShownSeen;
     int roomEyeWidth;
     int roomEyeHeight;
     int roomReady;
@@ -2412,6 +2447,14 @@ void redrawGlow(XrCtx* ctx, const float* texMatrix);
 
 // xr_room.c: the 3d rooms
 int roomEffective(XrCtx* ctx);
+// The room drawn now: roomEffective's, or across a switch the one standing
+// until the next is whole (xr_room.c)
+int roomShown(XrCtx* ctx);
+// The room the picture hangs in: roomShown's while one is drawn, otherwise
+// roomEffective's (xr_room.c)
+int roomPlaced(XrCtx* ctx);
+// Frees the model of a room still going up, for the context's destroy
+void freeComingRoom(XrCtx* ctx);
 int roomResizable(int style);
 void roomLevelsFromTable(XrCtx* ctx);
 int roomScreenPercent(XrCtx* ctx, int style);

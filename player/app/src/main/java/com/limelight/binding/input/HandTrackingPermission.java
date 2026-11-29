@@ -3,6 +3,8 @@ package com.limelight.binding.input;
 import android.content.Context;
 
 import com.limelight.FileLog;
+import com.limelight.headset.GenericOpenXrPlatform;
+import com.limelight.headset.Headsets;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -18,8 +20,8 @@ import java.util.List;
  */
 final class HandTrackingPermission {
 
-    static final String ANDROID_XR = "android.permission.HAND_TRACKING";
-    static final String[] NAMES = { ANDROID_XR };
+    static final String ANDROID_XR = GenericOpenXrPlatform.HAND_TRACKING_PERMISSION;
+    static final String[] NAMES = Headsets.HAND_TRACKING_PERMISSIONS;
 
     // Once per run, the same as the eyes
     private static boolean askedThisRun;

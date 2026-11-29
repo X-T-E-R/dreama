@@ -63,6 +63,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.limelight.BuildConfig
 import com.limelight.R
 import com.limelight.binding.video.ScreenReadout
+import com.limelight.headset.Headsets
 import com.limelight.local.DanmakuArea
 import com.limelight.local.DanmakuSpeed
 import com.limelight.local.DepthLayerLevel
@@ -111,7 +112,6 @@ import com.limelight.local.stream.VrEnvironmentPreset
 import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
 import com.limelight.local.subtitle.SubtitlePosition
-import com.limelight.preferences.PreferenceConfiguration
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -157,7 +157,7 @@ private enum class SettingsCategory(
 fun SettingsScreen(model: WallModel, nav: WallNav) {
     val context = LocalContext.current
     val store = remember(context) { AndroidPrefsStore.defaultPrefs(context) }
-    val isGen1 = remember { PreferenceConfiguration.isXr2Gen1Headset() }
+    val headset = remember { Headsets.profile() }
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
     var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
@@ -176,8 +176,8 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             }
         }
     }
-    var snapshot by remember { mutableStateOf(StreamSettingsMapper.read(store, isGen1)) }
-    var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, isGen1)) }
+    var snapshot by remember { mutableStateOf(StreamSettingsMapper.read(store, headset)) }
+    var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, headset)) }
     val sourcesList by model.sources.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
     val metadataPlugins by model.metadataPlugins.collectAsState()
@@ -294,16 +294,16 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
 
     fun update(block: () -> Unit) {
         block()
-        snapshot = StreamSettingsMapper.read(store, isGen1)
-        paletteGlobal = PaletteStore.readGlobal(store, isGen1)
+        snapshot = StreamSettingsMapper.read(store, headset)
+        paletteGlobal = PaletteStore.readGlobal(store, headset)
     }
 
     fun updatePalette(transform: (GlobalPaletteSettings) -> GlobalPaletteSettings) {
-        val fresh = PaletteStore.readGlobal(store, isGen1)
+        val fresh = PaletteStore.readGlobal(store, headset)
         val next = transform(fresh)
         PaletteStore.saveGlobal(store, next)
-        paletteGlobal = PaletteStore.readGlobal(store, isGen1)
-        snapshot = StreamSettingsMapper.read(store, isGen1)
+        paletteGlobal = PaletteStore.readGlobal(store, headset)
+        snapshot = StreamSettingsMapper.read(store, headset)
     }
 
     LibraryModalFocusHost(
@@ -702,7 +702,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     StreamResolution.R4K to stringResource(R.string.settings_res_4k),
                                 ),
                                 selected = snapshot.resolution,
-                                onSelect = { update { StreamSettingsMapper.setResolution(store, it, isGen1) } },
+                                onSelect = { update { StreamSettingsMapper.setResolution(store, it, headset) } },
                             )
                         }
                     }
@@ -720,7 +720,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     StreamFps.FPS_90 to stringResource(R.string.settings_fps_90),
                                 ),
                                 selected = snapshot.fps,
-                                onSelect = { update { StreamSettingsMapper.setFps(store, it, isGen1) } },
+                                onSelect = { update { StreamSettingsMapper.setFps(store, it, headset) } },
                             )
                         }
                     }
@@ -750,7 +750,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     BitratePreset.CUSTOM to stringResource(R.string.settings_bitrate_custom),
                                 ),
                                 selected = snapshot.bitratePreset,
-                                onSelect = { update { StreamSettingsMapper.setBitratePreset(store, it, isGen1) } },
+                                onSelect = { update { StreamSettingsMapper.setBitratePreset(store, it, headset) } },
                             )
                         }
                     }

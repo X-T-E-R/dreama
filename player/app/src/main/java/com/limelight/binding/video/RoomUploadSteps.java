@@ -14,7 +14,8 @@ import java.util.function.LongSupplier;
  * <p>The model and the last piece are the two whose cost does not scale with a
  * byte cap (a parse and copy of the mesh, and the geometry build), so each only
  * ever runs first in its window, never on the end of one that has already spent
- * some of its budget.
+ * some of its budget, and like every piece only when the {@link ArtDrainBudget}
+ * expects it to fit, or it has waited long enough to be starved.
  *
  * <p>Render thread only, apart from {@link #clear()} once that thread is done.
  */
@@ -108,27 +109,57 @@ final class RoomUploadSteps {
     }
 
     /**
-     * Runs pieces until the room is up or the clock reaches {@code deadlineNs}.
-     * A piece is only started before the deadline, so the most a window runs
-     * past it is one piece. {@code windowFresh} says nothing else has run in
-     * this window: then the first piece runs whatever the clock says, which is
-     * how every window moves the room on, and it is the only place the model
-     * or the finish runs.
+     * Runs pieces until the room is up or the clock reaches {@code deadlineNs},
+     * each piece expected to cost nothing. A piece is only started before the
+     * deadline, so the most a window runs past it is one piece. {@code
+     * windowFresh} says nothing else has run in this window: then the first
+     * piece runs whatever the clock says, and it is the only place the model or
+     * the finish runs. The plain deadline, for a caller with no measurements.
      *
      * @return how many pieces ran
      */
     int run(long deadlineNs, boolean windowFresh, LongSupplier clock) {
+        ArtDrainBudget budget = ArtDrainBudget.plain(clock);
+        budget.openWindowUntil(deadlineNs);
+        if (!windowFresh) {
+            budget.ranElsewhere();
+        }
+        return run(budget);
+    }
+
+    /**
+     * Runs pieces while {@code budget} lets the next one start, timing each so
+     * its expectation follows what they cost.
+     *
+     * @return how many pieces ran
+     */
+    int run(ArtDrainBudget budget) {
         int pieces = 0;
         while (active) {
-            boolean first = windowFresh && pieces == 0;
-            if (!first && (clock.getAsLong() >= deadlineNs
-                    || phase == PHASE_MODEL || phase == PHASE_FINISH)) {
+            int kind = kind();
+            long units = phase == PHASE_MODEL || phase == PHASE_FINISH ? meshBytes : 1L;
+            if (!budget.tryStart(kind, units, phase == PHASE_MODEL || phase == PHASE_FINISH)) {
                 break;
             }
+            long start = budget.now();
             piece();
+            budget.ran(kind, units, budget.now() - start);
             pieces++;
         }
         return pieces;
+    }
+
+    private int kind() {
+        switch (phase) {
+            case PHASE_MODEL:
+                return ArtDrainBudget.ROOM_MODEL;
+            case PHASE_BEGIN:
+                return ArtDrainBudget.ROOM_BEGIN;
+            case PHASE_PART:
+                return ArtDrainBudget.ROOM_PART;
+            default:
+                return ArtDrainBudget.ROOM_FINISH;
+        }
     }
 
     private void piece() {

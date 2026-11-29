@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.limelight.R
+import com.limelight.headset.Headsets
 import com.limelight.local.PaletteStore
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.VideoPaletteOverrides
@@ -91,7 +92,6 @@ import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.stream.DepthStrength
-import com.limelight.preferences.PreferenceConfiguration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -282,9 +282,8 @@ private fun LibraryMovieDetailHost(
     var globalDefaultStrength by remember { mutableStateOf(DepthStrength.STANDARD) }
     LaunchedEffect(videoKey) {
         val (loadedOverrides, globalStrength) = withContext(Dispatchers.IO) {
-            val isGen1 = PreferenceConfiguration.isXr2Gen1Headset()
             val ov = PaletteStore.readVideoOverrides(PaletteStore.defaultVideoStore(context), videoKey)
-            val gl = PaletteStore.readGlobal(PaletteStore.defaultGlobalStore(context), isGen1)
+            val gl = PaletteStore.readGlobal(PaletteStore.defaultGlobalStore(context), Headsets.profile())
             ov to gl.defaultStrength
         }
         videoOverrides = loadedOverrides

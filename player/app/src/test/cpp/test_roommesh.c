@@ -287,9 +287,39 @@ static void testShipped(void) {
     checkShippedIn(MODELS, "controller.room", 890, 1592, 1, 1, 0);
 }
 
+// The room drawn across a switch: the standing one until the next is whole,
+// while it is coming, and the void once nothing is
+static void testShownAcrossASwitch(void) {
+    const int64_t grace = 3000000000LL;
+    const int64_t pick = 10000000000LL;
+    const int a = 1;
+    const int b = 2;
+    // No room wanted is no room, whatever stands
+    CHECK(roomMeshShownStyle(0, 0, a, 1, 0, pick, pick, grace) == 0);
+    // The wanted room ready is the wanted room, held or not
+    CHECK(roomMeshShownStyle(b, 1, a, 1, b, pick, pick, grace) == b);
+    CHECK(roomMeshShownStyle(a, 1, a, 1, 0, pick, pick + 2 * grace, grace) == a);
+    // Just picked, read still going: the standing room stays
+    CHECK(roomMeshShownStyle(b, 0, a, 1, 0, pick, pick, grace) == a);
+    CHECK(roomMeshShownStyle(b, 0, a, 1, 0, pick, pick + grace - 1, grace) == a);
+    // Its model staged and its atlases going up: stays past the grace, to the finish
+    CHECK(roomMeshShownStyle(b, 0, a, 1, b, pick, pick + 10 * grace, grace) == a);
+    // Nothing coming once the grace is up (a read that failed, a refused
+    // atlas): the void, as a room that never arrives always gave
+    CHECK(roomMeshShownStyle(b, 0, a, 1, 0, pick, pick + grace, grace) == 0);
+    // A staged model for another room is not this room coming
+    CHECK(roomMeshShownStyle(b, 0, a, 1, 3, pick, pick + grace, grace) == 0);
+    // Nothing standing to hold: from the void, or a standing room no longer whole
+    CHECK(roomMeshShownStyle(b, 0, 0, 0, b, pick, pick, grace) == 0);
+    CHECK(roomMeshShownStyle(b, 0, a, 0, b, pick, pick, grace) == 0);
+    // The wanted room standing but not whole is not held either
+    CHECK(roomMeshShownStyle(a, 0, a, 0, a, pick, pick, grace) == 0);
+}
+
 int main(void) {
     testWellFormed();
     testRefused();
     testShipped();
+    testShownAcrossASwitch();
     return checksDone("xr_roommesh");
 }

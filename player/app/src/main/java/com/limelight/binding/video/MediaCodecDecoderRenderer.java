@@ -569,6 +569,15 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // recovery, which re-runs configure with the same surface.
     private Surface getRenderSurface() {
         Activity act = activity;
+        if (prefs.enableVrMode && stopping) {
+            // A VR session being stopped hands back no surface at all. The flat
+            // path below would put up a GL passthrough on the window surface
+            // for a stream that is ending, and the low latency tries in
+            // initializeDecoder would each land there once the first failed.
+            // No surface fails the configure, which setup() reports the same
+            // way as the refusal it gives a renderer already stopping.
+            return null;
+        }
         if (prefs.enableVrMode && !xrRendererStopped && !stopping
                 && act != null && !act.isFinishing() && !act.isDestroyed()) {
             if (xrRenderer == null) {
@@ -601,6 +610,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         LimeLog.info("XR renderer stopped while it started, ending it");
                         renderer.prepareForStop();
                         renderer.cleanup();
+                        // And no surface: falling through would start the flat
+                        // passthrough on the window for a stream being stopped
+                        return null;
                     }
                 }
                 else {
@@ -968,15 +980,25 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         stopping = true;
                         codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
                     } catch (IllegalStateException e) {
-                        // If we failed to recover after all of these attempts, just crash
-                        if (!reportedCrash) {
-                            reportedCrash = true;
-                            CrashListener cl = crashListener;
-                            if (cl != null) {
-                                cl.notifyCrash(e);
-                            }
+                        if (stopping) {
+                            // Stopped while the recovery waited for the threads: a
+                            // VR session being stopped hands back no surface, so
+                            // the recreate fails as a stop, not a crash
+                            LimeLog.info("depth3d: decoder not recreated, renderer stopping: "
+                                    + e.getMessage());
+                            codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
                         }
-                        throw new RendererException(this, e);
+                        else {
+                            // If we failed to recover after all of these attempts, just crash
+                            if (!reportedCrash) {
+                                reportedCrash = true;
+                                CrashListener cl = crashListener;
+                                if (cl != null) {
+                                    cl.notifyCrash(e);
+                                }
+                            }
+                            throw new RendererException(this, e);
+                        }
                     }
                 }
 

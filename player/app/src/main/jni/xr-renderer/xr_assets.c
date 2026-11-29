@@ -901,6 +901,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadExitButton(JNIEnv* env, 
     }
 }
 
+// The environment loader failed before the last of the panels' art, so the
+// exit button that marks it complete is never coming: the splash stops
+// waiting on the panels now rather than at its ceiling. What did go up stays.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativePanelArtGaveUp(JNIEnv* env, jobject thiz,
+                                                                 jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || ctx->panelArtArrived) {
+        return;
+    }
+    ctx->panelArtArrived = 1;
+    LOGEV("panel art gave up: the environment loader failed, the splash stops waiting on it");
+}
+
 // The report sheet drawn again, with what is in its fields now. Java only
 // hands over a sheet drawn for the opening that is up.
 JNIEXPORT void JNICALL
@@ -1117,7 +1131,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetEnvironment(JNIEnv* env, jo
         return;
     }
     ctx->pickerChoice = choice;
-    ctx->roomStyle = roomStyleForCell(choice);
+    int style = roomStyleForCell(choice);
+    if (style != ctx->roomStyle) {
+        // What the hold on the room standing counts its grace from, and the
+        // room it may hold: the one on screen as the pick moves off it
+        ctx->roomHoldStyle = ctx->roomReady ? roomShown(ctx) : 0;
+        ctx->roomWantedSinceNs = nowNs();
+    }
+    ctx->roomStyle = style;
     if (choice != ctx->loggedChoice) {
         ctx->loggedChoice = choice;
         LOGEV("environment %d, room %d", choice, roomEffective(ctx));

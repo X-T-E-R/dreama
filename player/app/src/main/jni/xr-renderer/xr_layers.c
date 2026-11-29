@@ -2304,7 +2304,8 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
               "warp=%.2f/%.2f dm=%.2f/%.2f rest=%.2f/%.2f end=%.2f/%.2f ms "
               "gpu(warp=%.2f/%.2f depth=%.2f/%.2f dm=%.2f/%.2f other=%.2f/%.2f sum=%.2f) ms "
               "layers=%.1f/%ld area_mp(vid=%.2f dm=%.2f rest=%.2f) "
-              "warp=%ld/%ld dm_reuse=%ld cadence=1:%ld,2:%ld,3:%ld,4:%ld,5+:%ld",
+              "warp=%ld/%ld dm_reuse=%ld cadence=1:%ld,2:%ld,3:%ld,4:%ld,5+:%ld "
+              "art_drain=%ld total=%.2f max=%.2f ms over=%ld",
               p->frames,
               p->wait.sumNs / nf / 1e6, p->wait.maxNs / 1e6,
               p->waitToBegin.sumNs / nf / 1e6, p->waitToBegin.maxNs / 1e6,
@@ -2321,7 +2322,9 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
               p->panelAreaSumPx / nf / 1e6,
               p->warpRendered, p->warpReused, p->dmReused,
               p->cadenceHist[0], p->cadenceHist[1], p->cadenceHist[2],
-              p->cadenceHist[3], p->cadenceHist[4]);
+              p->cadenceHist[3], p->cadenceHist[4],
+              p->artDrainWindows, p->artDrainTotalNs / 1e6, p->artDrainMaxNs / 1e6,
+              p->artDrainOver);
 
         int hold = p->curVideoHoldRefreshes;
         int have = p->haveVideoFrame;
@@ -2350,6 +2353,37 @@ static void recordFrameStageProf(XrCtx* ctx, int64_t now,
         p->otherProfSeqPos = savedOtherPos;
     }
 #endif
+}
+
+// One window of startup art after nativeEndFrame, as Java timed it, and what
+// was left of the display period when it began. Only called for a window that
+// ran a piece, so after startup this costs nothing.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeRecordArtDrain(JNIEnv* env, jobject thiz,
+                                                                 jlong handle, jlong drainNs,
+                                                                 jlong leftNs) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || drainNs < 0) {
+        return;
+    }
+    FrameStageProf* p = &ctx->frameProf;
+    p->artDrainWindows++;
+    p->artDrainTotalNs += (int64_t)drainNs;
+    if ((int64_t)drainNs > p->artDrainMaxNs) {
+        p->artDrainMaxNs = (int64_t)drainNs;
+    }
+    if (drainNs > leftNs) {
+        p->artDrainOver++;
+    }
+}
+
+// The display period the runtime last predicted, 0 before the first frame,
+// for the budget of the window after a frame
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeDisplayPeriodNs(JNIEnv* env, jobject thiz,
+                                                                  jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    return ctx != NULL ? (jlong)ctx->displayPeriodNs : 0;
 }
 
 JNIEXPORT void JNICALL
@@ -2438,7 +2472,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     view.aspect = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                               ctx->stereoSourceFormat);
     view.stereo = ctx->swapchainStereo && wantStereoChain;
-    int roomStyle = roomEffective(ctx);
+    // The held room's, across a switch, so the picture stays on the wall drawn
+    int roomStyle = roomPlaced(ctx);
     view.roomOn = roomStyle > 0;
     view.headLocked = headLocked;
     view.eyeSwap = eyeSwap;
