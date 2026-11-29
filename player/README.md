@@ -250,14 +250,14 @@ The log can include your PC's name and its address on your network.
 
 Send posts the report to the collector the build was made with, which works from a headset with no
 email app, and nothing is kept on the headset. Only when that fails is the report saved beside the
-log in `Download/MoonlightXR`, with both logs whole, and the screen says why and shows the path:
+log in `Download/Dreama`, with both logs whole, and the screen says why and shows the path:
 "Could not send", "The collector is busy" when it is at its limits, or "This build has no
 collector" for a build made without one (see [Report collector](#report-collector)). Only the
 newest five saved reports are kept.
 
-The log itself is `Download/MoonlightXR/moonlight.log`, which the headset's file manager can open
+The log itself is `Download/Dreama/dreama.log`, which the headset's file manager can open
 and which can be copied off over USB without adb. "Save a log file" sets how much goes in it, and
-a change takes effect when the app restarts. At 5 MB it rolls over into `moonlight.previous.log`,
+a change takes effect when the app restarts. At 5 MB it rolls over into `dreama.previous.log`,
 so the two together never take more than 10 MB. If Download cannot be written to, after a
 reinstall for instance, the log goes to the app's own folder and the setting shows where. Look a
 log over before attaching it to a public GitHub issue.

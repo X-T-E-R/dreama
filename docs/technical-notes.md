@@ -4,7 +4,7 @@
 
 在 PICO 4（骁龙 XR2 Gen 1）上把普通 2D 视频实时转成立体 3D。
 
-> 2026-11-25 起 App 对外名称改为 **Dreama**，Android applicationId 由 `dev.depth3d.player` 改为 `dev.dreama.player`。协议级标识保持不变：mDNS 服务类型 `_depth3d-host._tcp`、插件 id `dev.depth3d.*`。2026-11-30 起调试日志目录改为 `Download/Dreama`（文件 `dreama.log` / `dreama.previous.log`，旧目录 `Download/depth3d` 不再写入），Mac 伴侣应用对外改名 **Dreama Host**（产出 `Dreama Host.app`）；bundle id `dev.depth3d.host`、数据目录 `~/Library/Application Support/depth3d Host/`、控制接口 `/depth3d/v1/*` 和 WebDAV 默认用户名 `depth3d` 保持不变。
+> 2026-11-25 起 App 对外名称改为 **Dreama**，Android applicationId 由 `dev.depth3d.player` 改为 `dev.dreama.player`。协议级标识保持不变：mDNS 服务类型 `_depth3d-host._tcp`。内置插件 id 为 `dev.dreama.*`，B 站插件 id 仍为 `dev.depth3d.bilibili`。2026-11-30 起调试日志目录改为 `Download/Dreama`（文件 `dreama.log` / `dreama.previous.log`，旧目录 `Download/depth3d` 不再写入），Mac 伴侣应用对外改名 **Dreama Host**（产出 `Dreama Host.app`）；bundle id `dev.depth3d.host`、数据目录 `~/Library/Application Support/depth3d Host/`、控制接口 `/depth3d/v1/*` 和 WebDAV 默认用户名 `depth3d` 保持不变。
 
 ## 参照
 

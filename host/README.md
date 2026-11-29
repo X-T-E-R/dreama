@@ -8,6 +8,8 @@ macOS 14+ 原生伴侣应用（Swift + SwiftUI，GPL-3.0-only）。用户只需�
 
 > 应用原名 depth3d Host，2026-11-30 起对外名称改为 **Dreama Host**（`.app` 文件名、菜单栏、关于、权限弹窗）。为了不丢配对和权限，下面这些保持旧名：bundle id `dev.depth3d.host`、数据目录 `~/Library/Application Support/depth3d Host/`、Swift 模块与 target 名（`Depth3DHost*`）、辅助程序 `depth3d-child-guard` / `depth3d-stream-engine`、mDNS 服务类型 `_depth3d-host._tcp` 和控制接口 `/depth3d/v1/*`。
 
+> **从旧版升级**：新版是 `Dreama Host.app`，不会覆盖旧的 `depth3d Host.app`。请先退出并删除旧的 `depth3d Host.app`，再打开新版，并在设置里重新勾选一次「开机启动」；两个版本同时运行会争用同一个数据目录和端口。配对、权限和媒体共享设置会保留。用 Finder 等客户端连过 WebDAV 的，可能需要重新输入一次密码。
+
 ## 构建与测试
 
 ```bash
