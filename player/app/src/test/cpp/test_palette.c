@@ -6,6 +6,7 @@
 
 #include "check.h"
 #include "xr_palette.h"
+#include "xr_screen_ctrl.h"
 #include <math.h>
 #include <string.h>
 
@@ -2357,6 +2358,65 @@ static void testPaletteStaysInFrontOfNearScreen(void) {
     st.screenViewDistM = 0.6f;
     paletteOpenFromMenu(&st, head, head, 0, 1, MS(4000));
     CHECK_NEAR(distFromOrigin(st.pinnedPose), 0.425f, 1e-4f);
+
+    // NIT: the raise window at the nearest picture (0.25 m): the far end at 0.85 of it, and
+    // before the near end stayed at 0.20 m, a window of 1.25 cm; it now keeps 10 cm
+    paletteInit(&st);
+    CHECK_NEAR(paletteRaiseDistMinEnterM(&st), PALETTE_RAISE_DIST_MIN_ENTER_M, 1e-6f);
+    CHECK_NEAR(paletteRaiseDistMinExitM(&st), PALETTE_RAISE_DIST_MIN_EXIT_M, 1e-6f);
+    st.screenViewDistM = 0.5f;
+    CHECK_NEAR(paletteRaiseDistMinEnterM(&st), PALETTE_RAISE_DIST_MIN_ENTER_M, 1e-6f);
+    CHECK_NEAR(paletteRaiseDistMinExitM(&st), PALETTE_RAISE_DIST_MIN_EXIT_M, 1e-6f);
+    for (float d = SCREEN_VIEW_DIST_MIN_M; d <= 3.0f; d += 0.01f) {
+        st.screenViewDistM = d;
+        float minE = paletteRaiseDistMinEnterM(&st), maxE = paletteRaiseDistMaxEnterM(&st);
+        float minX = paletteRaiseDistMinExitM(&st), maxX = paletteRaiseDistMaxExitM(&st);
+        CHECK(maxE - minE >= PALETTE_RAISE_DIST_MIN_WINDOW_M - 1e-5f);
+        CHECK(minE <= PALETTE_RAISE_DIST_MIN_ENTER_M && minE >= PALETTE_RAISE_DIST_FLOOR_M);
+        CHECK(minX < minE && maxX >= maxE && maxX < d);
+        CHECK_NEAR(minE - minX, PALETTE_RAISE_DIST_MIN_ENTER_M - PALETTE_RAISE_DIST_MIN_EXIT_M, 1e-5f);
+    }
+    st.screenViewDistM = 0.25f;
+    CHECK_NEAR(paletteRaiseDistMaxEnterM(&st), 0.2125f, 1e-5f);
+    CHECK_NEAR(paletteRaiseDistMinEnterM(&st), 0.1125f, 1e-5f);
+    {
+        // A palm raised 16 cm from the eyes in front of that picture opens it (before, under
+        // the 0.20 m near end, it could not)
+        float zAt = 0.0f, distAt = 0.0f;
+        for (float z = -0.08f; z >= -0.30f; z -= 0.0025f) {
+            XrPosef base = paletteComputeHandBasePose(identityPose(0.0f, -0.02f, z), 0, 1);
+            float dd = distFromOrigin(base);
+            if (dd >= 0.155f && dd <= 0.165f) {
+                zAt = z;
+                distAt = dd;
+                break;
+            }
+        }
+        CHECK(distAt > 0.15f && distAt < PALETTE_RAISE_DIST_MIN_ENTER_M);
+        paletteSetDebugHandRaise(&st, 1);
+        PaletteRaiseIn rin;
+        memset(&rin, 0, sizeof(rin));
+        rin.headPose = head;
+        rin.gripPose = identityPose(0.0f, -0.02f, zAt);
+        rin.gripValid = 1;
+        rin.gripTracked = 1;
+        rin.handTracking = 1;
+        rin.palmOpen = 1;
+        rin.nowNs = MS(9000);
+        paletteRaiseStep(&st, &rin);
+        rin.nowNs = MS(9400);
+        CHECK(paletteRaiseStep(&st, &rin) == 1);
+        CHECK(st.open == 1);
+        // The same palm with the picture at 2 m (the near end back at 0.20 m) does not
+        paletteInit(&st);
+        paletteSetDebugHandRaise(&st, 1);
+        st.screenViewDistM = 2.0f;
+        rin.nowNs = MS(10000);
+        paletteRaiseStep(&st, &rin);
+        rin.nowNs = MS(10400);
+        CHECK(paletteRaiseStep(&st, &rin) == 0);
+        CHECK(st.open == 0);
+    }
 
     // Pinned where it stood (taken off the hand), it keeps its own size
     paletteInit(&st);

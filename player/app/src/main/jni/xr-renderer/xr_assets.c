@@ -1134,9 +1134,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetEnvironment(JNIEnv* env, jo
     int style = roomStyleForCell(choice);
     if (style != ctx->roomStyle) {
         // What the hold on the room standing counts its grace from, and the
-        // room it may hold: the one on screen as the pick moves off it
-        ctx->roomHoldStyle = ctx->roomReady ? roomShown(ctx) : 0;
-        ctx->roomWantedSinceNs = nowNs();
+        // room it may hold: the one on screen as the pick moves off it, now
+        // (this is not the frame loop, whose clock is from the last frame)
+        int64_t now = nowNs();
+        ctx->roomHoldStyle = ctx->roomReady ? roomShownAt(ctx, now) : 0;
+        ctx->roomWantedSinceNs = now;
     }
     ctx->roomStyle = style;
     if (choice != ctx->loggedChoice) {

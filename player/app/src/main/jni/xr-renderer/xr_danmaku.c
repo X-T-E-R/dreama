@@ -1474,6 +1474,12 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     zcfg.surroundAzOffsetDeg = effSurroundAz;
     zcfg.surroundElevDeg = effSurroundElev;
     zcfg.surroundRadiusM = effSurroundRadius;
+    // The automatic band's near-screen fallback reads where the screen was put, latched, so a
+    // head leaning in or back never swaps band and strip (and Kotlin reads the same state back)
+    float placedForNear = ctx->screenSetDistM > 0.0f ? ctx->screenSetDistM : screenDistM;
+    overlaySurroundNearStep(&dm->screenNear, &dm->screenNearSeeded, placedForNear);
+    zcfg.hasScreenNear = 1;
+    zcfg.screenNear = dm->screenNear;
     OverlaySurroundEdgeProfile stackBotProfile;
     memset(&stackBotProfile, 0, sizeof(stackBotProfile));
     if (zcfg.requestedPos == DANMAKU_POS_SURROUND && !zcfg.surroundManual && zcfg.belowTopOffsetDeg > 1e-4f) {
@@ -1508,6 +1514,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     if (wasManualFading && !dm->posFade.fadingOut && adoptNow) {
         overlayPosFadeSyncEffective(&dm->posFade, layout.effectivePos);
         dm->heldFadeLayout = layout;
+        dm->heldFadeScreenNear = dm->screenNear;
         dm->hasHeldFadeLayout = 1;
     }
     int useHeldFadeLayout = overlayPosFadeStepEffective(
@@ -1516,10 +1523,14 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
             clearPending, wantEnabled, dt);
     if (!useHeldFadeLayout) {
         dm->heldFadeLayout = layout;
+        dm->heldFadeScreenNear = dm->screenNear;
         dm->hasHeldFadeLayout = 1;
     }
     const OverlayDanmakuZoneLayout* renderLayout = (useHeldFadeLayout && dm->hasHeldFadeLayout)
             ? &dm->heldFadeLayout : &layout;
+    // Published with the layout it goes with: while the fade holds the old zone, the old state
+    int pubScreenNear = (useHeldFadeLayout && dm->hasHeldFadeLayout)
+            ? dm->heldFadeScreenNear : dm->screenNear;
 
     // Publish picture-overlap vertical band atomically to xr_depth.c (0,0 = zero overlap!)
     uint32_t topBits = 0, botBits = 0;
@@ -1564,6 +1575,7 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         dm->publishedLayoutReqOverhangDeg = dm->overhangDeg;
         dm->publishedLayoutReqGapDeg = dm->gapDeg;
         dm->publishedLayoutReqSurroundManual = dm->surroundManual;
+        dm->publishedScreenNear = pubScreenNear;
         dm->publishedLayoutValid = 1;
         pthread_mutex_unlock(&dm->lock);
     }
@@ -2105,7 +2117,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetDanmakuResolvedLayout(
     if (ctx == NULL || !ctx->localMedia || !ctx->danmaku.lockReady || outArr == NULL) {
         return JNI_FALSE;
     }
-    if ((*env)->GetArrayLength(env, outArr) < 30) {
+    if ((*env)->GetArrayLength(env, outArr) < 31) {
         return JNI_FALSE;
     }
     DanmakuState* dm = &ctx->danmaku;
@@ -2115,7 +2127,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetDanmakuResolvedLayout(
         return JNI_FALSE;
     }
     const OverlayDanmakuZoneLayout lay = dm->publishedLayout;
-    float buf[30];
+    float buf[31];
     buf[0]  = (float)lay.effectivePos;
     buf[1]  = (float)lay.rows;
     buf[2]  = (float)lay.trackCount;
@@ -2146,8 +2158,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetDanmakuResolvedLayout(
     buf[27] = dm->publishedLayoutReqOverhangDeg;
     buf[28] = dm->publishedLayoutReqGapDeg;
     buf[29] = (float)dm->publishedLayoutReqSurroundManual;
+    buf[30] = (float)dm->publishedScreenNear;
     pthread_mutex_unlock(&dm->lock);
-    (*env)->SetFloatArrayRegion(env, outArr, 0, 30, buf);
+    (*env)->SetFloatArrayRegion(env, outArr, 0, 31, buf);
     return JNI_TRUE;
 }
 

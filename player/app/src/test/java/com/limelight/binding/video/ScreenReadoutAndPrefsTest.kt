@@ -319,7 +319,9 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_DMZONE_SURROUND_RADIUS_CM + 1, XrShared.IN_DMZONE_SURROUND_RESET)
         assertEquals(XrShared.IN_DMZONE_SURROUND_RESET + 1, XrShared.IN_SCREEN_PITCH_TENTHS)
         assertEquals(XrShared.IN_SCREEN_PITCH_TENTHS + 1, XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS)
-        assertEquals(XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS + 1, XrShared.IN_POSE_FACE_REF)
+        assertEquals(3, XrShared.FACE_REF_VALUES)
+        assertEquals(XrShared.IN_POSE_FACE_REF + XrShared.FACE_REF_VALUES, XrShared.IN_SLOTS)
         assertEquals(256, XrShared.STICK_BADGE_TEX_SIZE)
         assertEquals(1, XrShared.STICK_BADGE_LIMIT_FAR)
         assertEquals(2, XrShared.STICK_BADGE_LIMIT_NEAR)
@@ -503,16 +505,18 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(50, ScreenReadout.localCentimetres(5, true, 56))
         assertEquals(50, ScreenReadout.localCentimetres(5, false, 54))
 
-        // 2D Settings sets decimetre defaults and takes the finer keys with it, even where its
-        // value would still round to them
+        // 2D Settings sets decimetre defaults and rewrites the finer keys with them, even where
+        // its value would still round to the old ones: both keys of each always agree
         val twoD = MapPrefsStore()
         com.limelight.local.PaletteStore.saveGlobal(
             twoD,
             com.limelight.local.PaletteStore.readGlobal(twoD).copy(screenFovDeg = 50.0f, screenDistM = 2.04f),
         )
         StreamSettingsMapper.setScreenDistanceMeters(twoD, 2.0f)
-        assertFalse(twoD.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING))
-        assertFalse(twoD.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING))
+        assertEquals(200, twoD.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, -1))
+        assertEquals(20, twoD.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, -1))
+        assertLocalKeysAgree(twoD)
+        assertEquals(50.0f, com.limelight.local.PaletteStore.readGlobal(twoD).screenFovDeg, 0.3f)
         assertEquals(2.0f, com.limelight.local.PaletteStore.readGlobal(twoD).screenDistM, 1e-5f)
         assertEquals(200, PreferenceConfiguration.readPreferences(twoD, HeadsetProfile.STANDARD).vrLocalDistanceCm)
 
@@ -523,6 +527,131 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(50, smallCfg.vrLocalDistanceCm)
         assertEquals(27, smallCfg.vrLocalScreenSizeCm)
         assertEquals(3, smallCfg.vrLocalScreenSize)
+    }
+
+    private fun assertLocalKeysAgree(store: MapPrefsStore) {
+        val pairs = listOf(
+            PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING to PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING,
+            PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING to PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING,
+        )
+        for ((dmKey, cmKey) in pairs) {
+            if (!store.contains(dmKey)) continue
+            assertTrue("$cmKey written beside $dmKey", store.contains(cmKey))
+            val dm = store.getInt(dmKey, -1)
+            val cm = store.getInt(cmKey, -1)
+            assertEquals("$cmKey ($cm) rounds to $dmKey ($dm)", cm, ScreenReadout.localCentimetres(dm, true, cm))
+        }
+    }
+
+    @Test
+    fun everyLocalDimsWriterKeepsCentimetresAndAngleAtHalfAMetre() {
+        // 2D Settings' angle at a local screen pulled in to 0.54 m: 30 deg reloads as 30, not
+        // the 33.4 the decimetre distance (0.5 m) gave
+        val store = MapPrefsStore()
+        com.limelight.local.PaletteStore.saveGlobal(
+            store,
+            com.limelight.local.PaletteStore.readGlobal(store).copy(screenFovDeg = 50.0f, screenDistM = 0.54f),
+        )
+        assertLocalKeysAgree(store)
+        StreamSettingsMapper.setScreenFovDeg(store, 30.0f)
+        assertLocalKeysAgree(store)
+        assertEquals(54, store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, -1))
+        val back = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals(0.54f, back.screenDistM, 1e-4f)
+        assertEquals(30.0f, back.screenFovDeg, 0.3f)
+        val cfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
+        assertEquals(54, cfg.vrLocalDistanceCm)
+        assertEquals(
+            30.0f,
+            ScreenReadout.fovDegFromFlatWidth(cfg.vrLocalScreenSizeCm / 100.0f, cfg.vrLocalDistanceCm / 100.0f),
+            0.3f,
+        )
+        // Over and over, no creep
+        for (i in 0 until 5) {
+            StreamSettingsMapper.setScreenFovDeg(store, 30.0f)
+            assertEquals(30.0f, com.limelight.local.PaletteStore.readGlobal(store).screenFovDeg, 0.3f)
+        }
+        // Each angle 2D Settings offers, at 0.54 m
+        for (fov in floatArrayOf(30.0f, 45.0f, 60.0f, 75.0f, 90.0f)) {
+            StreamSettingsMapper.setScreenFovDeg(store, fov)
+            assertLocalKeysAgree(store)
+            assertEquals(fov, com.limelight.local.PaletteStore.readGlobal(store).screenFovDeg, 0.6f)
+            assertEquals(0.54f, com.limelight.local.PaletteStore.readGlobal(store).screenDistM, 1e-4f)
+        }
+
+        // The preset writers and the distance writer keep both keys of each together as well
+        for (preset in com.limelight.local.stream.ScreenSizePreset.values()) {
+            StreamSettingsMapper.setScreenSize(store, preset)
+            assertLocalKeysAgree(store)
+            assertEquals(preset.decimeters * 10, store.getInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, -1))
+        }
+        for (preset in com.limelight.local.stream.ScreenDistancePreset.values()) {
+            StreamSettingsMapper.setScreenDistance(store, preset)
+            assertLocalKeysAgree(store)
+            assertEquals(preset.decimeters * 10, store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, -1))
+        }
+        // The distance writer keeps the local angle read in centimetres: 30 deg at 0.54 m moved
+        // to 3 m stays 30 deg (read in decimetres it would have been 33.4)
+        val moved = MapPrefsStore()
+        com.limelight.local.PaletteStore.saveGlobal(
+            moved,
+            com.limelight.local.PaletteStore.readGlobal(moved).copy(screenFovDeg = 30.0f, screenDistM = 0.54f),
+        )
+        StreamSettingsMapper.setScreenDistanceMeters(moved, 3.0f)
+        assertLocalKeysAgree(moved)
+        assertEquals(3.0f, com.limelight.local.PaletteStore.readGlobal(moved).screenDistM, 1e-4f)
+        assertEquals(30.0f, com.limelight.local.PaletteStore.readGlobal(moved).screenFovDeg, 0.3f)
+
+        // The renderer's own writer, too
+        val renderer = MapPrefsStore()
+        PreferenceConfiguration.saveLocalScreenDimensions(renderer.asSharedPreferences(), 30.0f, 0.54f)
+        assertLocalKeysAgree(renderer)
+        assertEquals(30.0f, com.limelight.local.PaletteStore.readGlobal(renderer).screenFovDeg, 0.3f)
+    }
+
+    @Test
+    fun savedPoseCarriesItsFaceReferenceAndOlderPosesStillParse() {
+        val pose = floatArrayOf(0.1f, 1.2f, -0.6f, 0.0f, 0.2f, 0.0f, 0.98f, 1.4f, 0.0f, 0.0f)
+        val ref = floatArrayOf(9.0f, 0.15f, 1.6f, -0.02f)
+        val encoded = ScreenReadout.formatSavedPose(pose, 0, true, ref, 1)
+        assertEquals(14, encoded.split(",").size)
+        val outPose = FloatArray(10)
+        val outPitch = BooleanArray(1)
+        val outRef = FloatArray(4)
+        assertTrue(ScreenReadout.parseSavedPose(encoded, outPose, outPitch, outRef))
+        assertTrue(outPitch[0])
+        for (i in 0 until 10) assertEquals(pose[i], outPose[i], 1e-6f)
+        assertEquals(1.0f, outRef[3], 0f)
+        assertEquals(0.15f, outRef[0], 1e-6f)
+        assertEquals(1.6f, outRef[1], 1e-6f)
+        assertEquals(-0.02f, outRef[2], 1e-6f)
+
+        // Saved by an earlier build (10 or 11 fields): no reference
+        for (legacy in listOf(
+            "0.1,1.2,-0.6,0.0,0.2,0.0,0.98,1.4,0.0,0.0",
+            "0.1,1.2,-0.6,0.0,0.2,0.0,0.98,1.4,0.0,0.0,1",
+        )) {
+            val r = floatArrayOf(5f, 5f, 5f, 5f)
+            assertTrue(ScreenReadout.parseSavedPose(legacy, FloatArray(10), BooleanArray(1), r))
+            assertEquals(0.0f, r[3], 0f)
+        }
+        // A malformed or non-finite reference leaves the pose good, without it
+        for (bad in listOf(
+            "0.1,1.2,-0.6,0.0,0.2,0.0,0.98,1.4,0.0,0.0,1,x,1.6,0",
+            "0.1,1.2,-0.6,0.0,0.2,0.0,0.98,1.4,0.0,0.0,1,NaN,1.6,0",
+            "0.1,1.2,-0.6,0.0,0.2,0.0,0.98,1.4,0.0,0.0,1,0.1,1.6",
+        )) {
+            val r = FloatArray(4)
+            val p = FloatArray(10)
+            assertTrue(ScreenReadout.parseSavedPose(bad, p, BooleanArray(1), r))
+            assertEquals(0.0f, r[3], 0f)
+            assertEquals(1.2f, p[1], 1e-6f)
+        }
+        // A non-finite reference is not written at all
+        val nanRef = floatArrayOf(Float.NaN, 1.6f, 0f)
+        assertEquals(11, ScreenReadout.formatSavedPose(pose, 0, true, nanRef, 0).split(",").size)
+        assertEquals(11, ScreenReadout.formatSavedPose(pose, 0, true, null, 0).split(",").size)
+        assertEquals(ScreenReadout.formatSavedPose(pose, 0, true), ScreenReadout.formatSavedPose(pose, 0, true, null, 0))
     }
 
     @Test

@@ -1728,6 +1728,9 @@ typedef struct XrCtx {
     int beamVisible;
     // Ray drawn with nothing under it, so there is no cursor to go with it
     int beamFree;
+    // The hit is behind the hand (gone through a near screen's plane): the cursor on the
+    // surface and no ray, which would run back from the hand to it
+    int beamDotOnly;
     // Aimed by the eyes, so there is a cursor but no ray
     int beamGaze;
     // The ray's switch: the setting a session starts from, and whether the
@@ -1866,6 +1869,11 @@ typedef struct XrCtx {
     // frame from screenViewDist (screenViewDistStep): it does not follow the head's sway.
     float screenPlacedDistM;
     ScreenViewDist screenViewDist;
+    // Where the screen was put, as a distance (screenSetDistRead: the stick's own distance
+    // while the screen sits where it left it, else the origin's), once a frame; what the
+    // automatic danmaku band's near-screen fallback reads. screenSetDist is the stick's stamp.
+    ScreenSetDist screenSetDist;
+    float screenSetDistM;
     int placementValid;
     int sliderSeen;
     float lastDistance;
@@ -2082,6 +2090,7 @@ typedef struct XrCtx {
     OverlaySubtitlePlacementLayout lastSubtitleLayout;
     int lastSubtitleLayoutValid;
     int subtitleBelowDanmakuAvoiding;
+    OverlaySubtitleSlotEase subtitleSlotEase;
     OverlaySurfaceGeom lastSubtitleSurface;
     int lastSubtitleSurfaceValid;
     SubtitleDepthTracker subtitleDepth;
@@ -2471,6 +2480,9 @@ int roomEffective(XrCtx* ctx);
 // The room drawn now: roomEffective's, or across a switch the one standing
 // until the next is whole (xr_room.c)
 int roomShown(XrCtx* ctx);
+// roomShown against a given clock, for a caller outside the frame loop (whose frame clock is
+// the last frame's, from before whatever happened since)
+int roomShownAt(XrCtx* ctx, int64_t now);
 // The room the picture hangs in: roomShown's while one is drawn, otherwise
 // roomEffective's (xr_room.c)
 int roomPlaced(XrCtx* ctx);

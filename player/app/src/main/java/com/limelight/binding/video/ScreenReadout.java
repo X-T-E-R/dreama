@@ -273,12 +273,33 @@ public final class ScreenReadout {
      * orientation carries an intentional pitch (1) vs legacy vertical-only pose (0).
      */
     public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch) {
+        return formatSavedPose(src, offset, hasExplicitPitch, null, 0);
+    }
+
+    /**
+     * The same, followed by the point the screen was last squared to (fields 12-14), so a
+     * restored placement reads its cog Tilt against it rather than the origin. A null or
+     * non-finite reference is left out.
+     */
+    public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch,
+                                         float[] faceRef, int faceRefOffset) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 10; i++) {
             if (i > 0) sb.append(',');
             sb.append(src[offset + i]);
         }
         sb.append(',').append(hasExplicitPitch ? '1' : '0');
+        if (faceRef != null && faceRef.length >= faceRefOffset + 3) {
+            boolean finite = true;
+            for (int i = 0; i < 3; i++) {
+                finite &= Float.isFinite(faceRef[faceRefOffset + i]);
+            }
+            if (finite) {
+                for (int i = 0; i < 3; i++) {
+                    sb.append(',').append(faceRef[faceRefOffset + i]);
+                }
+            }
+        }
         return sb.toString();
     }
 
@@ -287,6 +308,16 @@ public final class ScreenReadout {
      * flag) into outPose[0..9] and outHasExplicitPitch[0]. Returns false if malformed.
      */
     public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch) {
+        return parseSavedPose(saved, outPose, outHasExplicitPitch, null);
+    }
+
+    /**
+     * The same, also reading the face reference (fields 12-14) into outFaceRef[0..2], with
+     * outFaceRef[3] set to 1 when one was there and 0 when not (a pose saved by an earlier build,
+     * or malformed reference fields, still parses, without it).
+     */
+    public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch,
+                                         float[] outFaceRef) {
         if (saved == null || outPose == null || outPose.length < 10) {
             return false;
         }
@@ -303,10 +334,28 @@ public final class ScreenReadout {
             if (outHasExplicitPitch != null && outHasExplicitPitch.length > 0) {
                 outHasExplicitPitch[0] = explicitPitch;
             }
-            return true;
         } catch (NumberFormatException e) {
             return false;
         }
+        if (outFaceRef != null && outFaceRef.length >= 4) {
+            outFaceRef[3] = 0.0f;
+            if (parts.length >= 14) {
+                try {
+                    float x = Float.parseFloat(parts[11]);
+                    float y = Float.parseFloat(parts[12]);
+                    float z = Float.parseFloat(parts[13]);
+                    if (Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(z)) {
+                        outFaceRef[0] = x;
+                        outFaceRef[1] = y;
+                        outFaceRef[2] = z;
+                        outFaceRef[3] = 1.0f;
+                    }
+                } catch (NumberFormatException e) {
+                    // The pose itself is good: restore it against the origin
+                }
+            }
+        }
+        return true;
     }
 
     /** Equivalent 16:9 diagonal inches per ux-spec.md §6.12. */

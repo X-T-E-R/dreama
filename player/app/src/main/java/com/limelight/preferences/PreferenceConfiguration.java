@@ -830,23 +830,12 @@ public class PreferenceConfiguration {
                                                  float fovDeg, float distM) {
         float clampedDist = com.limelight.binding.video.ScreenReadout.clampDist(distM);
         float clampedFov = com.limelight.binding.video.ScreenReadout.clampDistFov(fovDeg);
-        int distDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM,
-                        Math.round(clampedDist * 10.0f)));
         float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(clampedFov, clampedDist);
-        int sizeDm = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM,
-                        Math.round(flatW * 10.0f)));
-        prefs.edit()
-                .putInt(VR_LOCAL_DISTANCE_PREF_STRING, distDm)
-                .putInt(VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
-                .putInt(VR_LOCAL_DISTANCE_CM_PREF_STRING,
-                        com.limelight.binding.video.ScreenReadout.clampLocalDistCm(
-                                Math.round(clampedDist * 100.0f)))
-                .putInt(VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING,
-                        com.limelight.binding.video.ScreenReadout.clampLocalSizeCm(
-                                Math.round(flatW * 100.0f)))
-                .apply();
+        // Both keys of each through the one accessor the palette and 2D Settings use
+        SharedPreferences.Editor editor = prefs.edit();
+        com.limelight.local.stream.LocalScreenDims.putDistM(editor, clampedDist);
+        com.limelight.local.stream.LocalScreenDims.putSizeM(editor, flatW);
+        editor.apply();
     }
 
     /** Head aim's pixels a degree as stored, held to its lane. */
@@ -1600,24 +1589,10 @@ public class PreferenceConfiguration {
         config.vrHeadLocked = prefs.getBoolean(VR_HEAD_LOCKED_PREF_STRING, DEFAULT_VR_HEAD_LOCKED);
         config.vrDistance = prefs.getInt(VR_DISTANCE_PREF_STRING, DEFAULT_VR_DISTANCE);
         config.vrScreenSize = prefs.getInt(VR_SCREEN_SIZE_PREF_STRING, DEFAULT_VR_SCREEN_SIZE);
-        int rawLocalDist = prefs.contains(VR_LOCAL_DISTANCE_PREF_STRING)
-                ? prefs.getInt(VR_LOCAL_DISTANCE_PREF_STRING, config.vrDistance)
-                : config.vrDistance;
-        int rawLocalSize = prefs.contains(VR_LOCAL_SCREEN_SIZE_PREF_STRING)
-                ? prefs.getInt(VR_LOCAL_SCREEN_SIZE_PREF_STRING, config.vrScreenSize)
-                : config.vrScreenSize;
-        config.vrLocalDistance = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_DIST_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_DIST_DM, rawLocalDist));
-        config.vrLocalScreenSize = Math.max(com.limelight.binding.video.ScreenReadout.MIN_SCREEN_SIZE_DM,
-                Math.min(com.limelight.binding.video.ScreenReadout.MAX_SCREEN_SIZE_DM, rawLocalSize));
-        config.vrLocalDistanceCm = com.limelight.binding.video.ScreenReadout.clampLocalDistCm(
-                com.limelight.binding.video.ScreenReadout.localCentimetres(rawLocalDist,
-                        prefs.contains(VR_LOCAL_DISTANCE_CM_PREF_STRING),
-                        prefs.getInt(VR_LOCAL_DISTANCE_CM_PREF_STRING, 0)));
-        config.vrLocalScreenSizeCm = com.limelight.binding.video.ScreenReadout.clampLocalSizeCm(
-                com.limelight.binding.video.ScreenReadout.localCentimetres(rawLocalSize,
-                        prefs.contains(VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING),
-                        prefs.getInt(VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, 0)));
+        config.vrLocalDistance = com.limelight.local.stream.LocalScreenDims.distDm(prefs, config.vrDistance);
+        config.vrLocalScreenSize = com.limelight.local.stream.LocalScreenDims.sizeDm(prefs, config.vrScreenSize);
+        config.vrLocalDistanceCm = com.limelight.local.stream.LocalScreenDims.distCm(prefs, config.vrDistance);
+        config.vrLocalScreenSizeCm = com.limelight.local.stream.LocalScreenDims.sizeCm(prefs, config.vrScreenSize);
         config.vrCurvature = clampCurvature(
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
         config.vrScreenFaceViewer = screenFaceViewerOn(prefs);

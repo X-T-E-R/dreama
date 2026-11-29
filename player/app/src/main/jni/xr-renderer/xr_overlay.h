@@ -60,6 +60,11 @@
 // Below this screen distance an automatic band (radius >= RADIUS_MIN) cannot stay SCREEN_MARGIN in
 // front of the picture, so automatic SURROUND resolves to the ABOVE strip (DANMAKU_CLAMP_SURROUND_NEAR)
 #define OVERLAY_SURROUND_NEAR_SCREEN_M    (OVERLAY_SURROUND_RADIUS_MIN_M + OVERLAY_SURROUND_SCREEN_MARGIN_M)
+// The fallback is latched (overlaySurroundNearStep): a band in front of the screen gives way to
+// the strip only once the screen is put nearer than this, and comes back once it is put at
+// NEAR_SCREEN_M or further, so the 1.2 m detent is firmly the band and a screen nudged around
+// it never flickers between the two. Between the two a band keeps at least 0.3 m in front.
+#define OVERLAY_SURROUND_NEAR_ENTER_M     1.10f
 #define OVERLAY_SURROUND_SPAN_DEG         150.0f
 #define OVERLAY_SURROUND_DEFAULT_CENTER_DEG (-28.0f)
 #define OVERLAY_SURROUND_MIN_CENTER_DEG   (-50.0f)
@@ -138,6 +143,10 @@
 #define OVERLAY_SUBTITLE_BELOW_MIN_BOT    (-50.0f)
 #define OVERLAY_SUBTITLE_ABOVE_MAX_TOP    55.0f
 #define OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG 1.0f
+// Back from the above-screen fallback to under a manual band only with this much room to spare
+// beneath the -50 deg limit, so a band or screen dragged near the point where the subtitles no
+// longer fit under it does not flip them over the picture and back
+#define OVERLAY_SUBTITLE_BELOW_FALLBACK_HYST_DEG 3.0f
 // Direct danmaku-zone manipulation hitbox, rates & hand-tracking thresholds (§6.13)
 #define OVERLAY_DMZONE_HIT_PAD_DEG        1.0f
 #define OVERLAY_DMZONE_HIT_HYST_DEG       0.5f
@@ -239,6 +248,10 @@ typedef struct {
     OverlaySurroundEdgeProfile screenBotProfile;
     int hasUnderScreenStackBotProfile;     // 1 when 3D under-screen stack bottom edge profile is supplied
     OverlaySurroundEdgeProfile underScreenStackBotProfile;
+    // 1 when screenNear is supplied (overlaySurroundNearStep's latch, from where the screen was
+    // put); otherwise the automatic band's near-screen fallback reads screenDistM statelessly
+    int hasScreenNear;
+    int screenNear;
 } OverlayDanmakuZoneConfig;
 
 // Resolved danmaku zone bounds, effective position after narrowing/fallback, dynamic viewport,
@@ -495,6 +508,12 @@ float overlaySurroundRadiusM(float screenDistM);
 // 1 when an automatically placed SURROUND band would sit less than OVERLAY_SURROUND_SCREEN_MARGIN_M
 // in front of a screen at screenDistM (screen nearer than OVERLAY_SURROUND_NEAR_SCREEN_M).
 int overlaySurroundAutoTooNear(float screenDistM);
+// The latched near-screen state from where the screen was put (placedDistM, screenSetDistRead):
+// *latched 0 turns 1 below OVERLAY_SURROUND_NEAR_ENTER_M, 1 turns 0 at NEAR_SCREEN_M or further
+// (the same 1e-4 m allowance overlaySurroundAutoTooNear keeps). Not seeded yet (*seeded 0), it
+// starts on the band's side. Independent of the requested position, so a switch to SURROUND
+// finds the state the screen is in. Returns the new state.
+int overlaySurroundNearStep(int* latched, int* seeded, float placedDistM);
 // Maximum great-circle band centre elevation (deg) such that the band top edge (angular
 // half-height `halfHeightDeg`) stays at or below `maxTopWorldElevDeg` at azimuth offset `azOffsetDeg`.
 float overlaySurroundMaxCenterElevForAzimuth(float maxTopWorldElevDeg,
@@ -596,10 +615,14 @@ typedef struct {
 #define OVERLAY_SURROUND_POLE_BLEND_FROM_DEG 80.0f
 #define OVERLAY_SURROUND_POLE_BLEND_TO_DEG 89.5f
 // A manual band is levelled at the head yaw, so where it crosses the screen moves as the head
-// turns. What subtitles and the control bar avoid follows a held head yaw that moves only
-// once the band's yaw is this far from it, and is the band's reach over the held yaw and this
-// either side, so the band as drawn never rises over it while the yaw is held
-#define OVERLAY_SURROUND_AVOID_YAW_STEP_DEG 3.0f
+// turns. What subtitles and the control bar avoid is its reach over every head yaw from which
+// any of the screen can be in view: the screen's half width plus half the headset's horizontal
+// field either side of the screen (PICO 4: 105 deg), at most 90 deg, so it depends on where the
+// screen, band and subtitles are and never moves with the head
+#define OVERLAY_HEADSET_HFOV_DEG 105.0f
+#define OVERLAY_SURROUND_AVOID_YAW_RANGE_MAX_DEG 90.0f
+#define OVERLAY_SURROUND_AVOID_YAW_GRID_DEG 10.0f
+float overlaySurroundAvoidYawHalfRangeDeg(float screenFovDeg);
 float overlaySurroundStepHeadYaw(XrQuaternionf headOri, float prevYawRad, int prevValid,
                                  int* outValid);
 // The yaw a band about anchorPos is levelled at for a head at headPos (B4), so the band looks
@@ -615,6 +638,13 @@ float overlaySurroundStepHeadYaw(XrQuaternionf headOri, float prevYawRad, int pr
 #define OVERLAY_SURROUND_LEVEL_ITERS 12
 #define OVERLAY_SURROUND_LEVEL_FADE_FROM_DEG 50.0f
 #define OVERLAY_SURROUND_LEVEL_FADE_TO_DEG 80.0f
+// ... and back to the heading as the head nears the band's sphere: from 0.65 of its radius out
+// the gaze column's crossing swings round and levelling there tilts the band worse than the
+// heading does (0.6 m off a 0.8 m sphere, the worst over the gaze directions: 50 deg against
+// 25). Faded over 0.63..0.65 no gaze sees it tilt more than with the heading. The re-anchor
+// (0.5 m) keeps the head within 0.625 of the smallest sphere; this keeps the yaw safe without it.
+#define OVERLAY_SURROUND_LEVEL_OFFSET_FADE_FROM 0.63f
+#define OVERLAY_SURROUND_LEVEL_OFFSET_FADE_TO 0.65f
 float overlaySurroundStepLevelYaw(XrQuaternionf headOri, Vec3 headPos, Vec3 anchorPos,
                                   const OverlayDanmakuZoneLayout* layout, float screenDistM,
                                   float prevYawRad, int prevValid, int* outValid);
@@ -889,8 +919,7 @@ typedef struct {
     float screenVFovDeg;
     float screenCenterElevDeg;
     float screenPitchDeg;
-    int turnValid;
-    float turnYawRad;
+    int followsHead;
 } OverlayDanmakuAvoidanceFullKey;
 
 typedef struct {
@@ -907,8 +936,7 @@ typedef struct {
     int screenCurved;
     float screenDistM;
     float screenFovDeg;
-    int turnValid;
-    float turnYawRad;
+    int followsHead;
 } OverlayDanmakuAvoidanceProjKey;
 
 typedef struct {
@@ -923,18 +951,16 @@ typedef struct {
     float projFootTopWorld;
     float projFootBotWorld;
     uint32_t projRecomputeCount;
-    // The held head yaw (anchor frame) a manual band's footprint is taken at; with none, the
-    // gaze on the screen centre
-    int turnValid;
-    float turnYawRad;
+    // 1 while the manual band is levelled at the head yaw: its footprint is then the union over
+    // every head yaw from which the screen can be seen; 0, the gaze on the screen centre
+    int bandFollowsHead;
 } OverlayDanmakuAvoidanceCache;
 
 void overlayDanmakuAvoidanceCacheInit(OverlayDanmakuAvoidanceCache* cache);
-// Hands the cache the yaw the manual band is levelled at this frame; the held yaw moves to it
-// once it is more than OVERLAY_SURROUND_AVOID_YAW_STEP_DEG away (or none was held), and is
-// dropped with valid 0
-void overlayDanmakuAvoidanceCacheSetHeadYaw(OverlayDanmakuAvoidanceCache* cache, int valid,
-                                            float bandHeadYawRad);
+// Whether the manual band is levelled at the head yaw (the renderer's surroundHeadYawValid).
+// The footprint never reads the yaw itself, only the range it can take.
+void overlayDanmakuAvoidanceCacheSetBandFollowsHead(OverlayDanmakuAvoidanceCache* cache,
+                                                    int follows);
 
 // Returns 1 on exact full-input cache hit (copied cached result without recomputing), or 0 on
 // miss (recomputed *out and updated *cache; reuses cached 3D projection footprint when only
@@ -1277,8 +1303,9 @@ int overlaySurroundRemapInstancesCached(const OverlaySurroundBandFrame* bf,
 // shortest turn between their normals, about the line where the two bands cross), so the band
 // stays level where it is looked at. Content then sits within a small pop of where the exact
 // band would put it (it re-lands there at the next step), growing with the band's elevation;
-// the step is sized for at most ~0.1 deg within 30 deg of the gaze and ~0.4 deg beyond:
-// OVERLAY_SURROUND_TEX_YAW_POP_DEG / (0.6 tan^2 e + 0.02), within 0.5..2 deg.
+// the step, OVERLAY_SURROUND_TEX_YAW_POP_DEG / (0.6 tan^2 e + 0.02) within 0.5..2 deg, keeps it
+// within 0.13 deg of where the exact band puts it over the band within 30 deg of the gaze (0.129
+// at e = +-50, the step at its floor; 0.119 at -28) and 0.42 deg beyond.
 #define OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG 0.5f
 #define OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG 2.0f
 #define OVERLAY_SURROUND_TEX_YAW_POP_DEG 0.25f
@@ -1436,6 +1463,24 @@ typedef struct {
 
 void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* cfg,
                                           OverlaySubtitlePlacementLayout* out);
+
+// The drawn below/above-screen subtitle glides when its solved place changes (a band or screen
+// being dragged moves the slot under the band; S2): its distance from the screen edge it hangs
+// off follows the solved one critically damped, settled to 1% in OVERLAY_SUBTITLE_SLOT_EASE_S,
+// while the screen edge itself is followed exactly (a resized screen does not run into it). A
+// change of side (below <-> above, or into the picture) is taken at once, since gliding across
+// would sweep the text over the picture.
+#define OVERLAY_SUBTITLE_SLOT_EASE_S 0.2f
+typedef struct {
+    int valid;
+    int side;           // 1 below the screen, 2 above it
+    float offsetDeg;    // drawn: below, picBot - contentTop; above, contentBot - picTop
+    float velDegS;
+} OverlaySubtitleSlotEase;
+void overlaySubtitleSlotEaseReset(OverlaySubtitleSlotEase* ease);
+// Moves ioLay (the solved layout) to where it is drawn this frame; returns 1 while still easing
+int overlaySubtitleSlotEaseStep(OverlaySubtitleSlotEase* ease, float screenVFovDeg, float dt,
+                                OverlaySubtitlePlacementLayout* ioLay);
 
 // U3: Computes the OpenXR GL-origin subImage crop rect (offsetY, extentH) for the top-aligned
 // visible content slice of the 1440x400 subtitle swapchain when T8 fallbackInside runs the

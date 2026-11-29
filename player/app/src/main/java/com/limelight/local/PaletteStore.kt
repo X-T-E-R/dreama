@@ -12,6 +12,7 @@ import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.LocalScreenDims
 import com.limelight.local.stream.PrefsStore
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.local.stream.VrEnvironmentPreset
@@ -285,28 +286,8 @@ object PaletteStore {
         if (hasLocalDims) {
             // Centimetres where they still agree with the decimetre keys, so a screen
             // at 0.54 m comes back at 0.54 m rather than 0.5 m (and 30 deg, not 33.4)
-            val localDistDm = store.getInt(
-                PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING,
-                snap.actualScreenDistanceDm,
-            ).coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
-            val localSizeDm = store.getInt(
-                PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
-                snap.actualScreenSizeDm,
-            ).coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
-            val localDistCm = ScreenReadout.clampLocalDistCm(
-                ScreenReadout.localCentimetres(
-                    localDistDm,
-                    store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING),
-                    store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, 0),
-                ),
-            )
-            val localSizeCm = ScreenReadout.clampLocalSizeCm(
-                ScreenReadout.localCentimetres(
-                    localSizeDm,
-                    store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING),
-                    store.getInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, 0),
-                ),
-            )
+            val localDistCm = LocalScreenDims.distCm(store, snap.actualScreenDistanceDm)
+            val localSizeCm = LocalScreenDims.sizeCm(store, snap.actualScreenSizeDm)
             localDistM = ScreenReadout.clampDist(localDistCm / 100f)
             localFovDeg = ScreenReadout.clampDistFov(
                 ScreenReadout.fovDegFromFlatWidth(localSizeCm / 100f, localDistM),
@@ -400,14 +381,7 @@ object PaletteStore {
         }
         val clampedDist = ScreenReadout.clampDist(settings.screenDistM)
         val clampedFov = ScreenReadout.clampDistFov(settings.screenFovDeg)
-        val distDm = (clampedDist * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
-        val sizeDm = (ScreenReadout.flatWidthMeters(clampedFov, clampedDist) * 10f).roundToInt()
-            .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
-        val distCm = ScreenReadout.clampLocalDistCm((clampedDist * 100f).roundToInt())
-        val sizeCm = ScreenReadout.clampLocalSizeCm(
-            (ScreenReadout.flatWidthMeters(clampedFov, clampedDist) * 100f).roundToInt(),
-        )
+        val flatW = ScreenReadout.flatWidthMeters(clampedFov, clampedDist)
         val curvePct = ScreenReadout.quantizeCurvature(settings.screenCurvaturePct)
 
         store.batch { b ->
@@ -422,10 +396,8 @@ object PaletteStore {
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide
             // local poses (0.5..12 m, 12..110 deg) never contaminate PC streaming's global keys.
-            b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, distDm)
-            b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
-            b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, distCm)
-            b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, sizeCm)
+            LocalScreenDims.putDistM(b, clampedDist)
+            LocalScreenDims.putSizeM(b, flatW)
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
 
             if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {

@@ -424,6 +424,13 @@ Vec3 screenPoint(float u, float v, XrPosef screen, float width, float height,
     return world;
 }
 
+int beamEndAhead(XrPosef aim, Vec3 end) {
+    Vec3 forward = { 0.0f, 0.0f, -1.0f };
+    Vec3 d = quatRotate(aim.orientation, forward);
+    Vec3 along = { end.x - aim.position.x, end.y - aim.position.y, end.z - aim.position.z };
+    return vecDot(along, d) > 0.0f;
+}
+
 // Furniture pinned to the picture has to ride the picture. A curved screen
 // bows toward the viewer at the edges, so anything left in the flat plane ends
 // up behind the surface, and by more the wider the screen gets. Takes a point

@@ -962,6 +962,8 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             || ctx->subtitleCueId == 0u
             || ctx->subtitleArtReady != (int)ctx->subtitleCueId) {
         ctx->lastSubtitleSurfaceValid = 0;
+        // The next cue is drawn where it is solved, never glided in from an old place
+        overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
         return;
     }
 
@@ -1024,6 +1026,15 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             useInsidePath = 1;
             isFallbackInside = 1;
         }
+    }
+
+    if (!useInsidePath) {
+        // S2: a solved place that changes (a band or screen dragged) is glided to, the screen
+        // edge followed exactly; a change of side is taken at once
+        overlaySubtitleSlotEaseStep(&ctx->subtitleSlotEase, vFov, subDt, &subLay);
+    }
+    else {
+        overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
     }
 
     if (!useInsidePath) {
@@ -1845,7 +1856,8 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         float minBeamLen = nearPalette ? 0.015f : 0.10f;
         float drawBeamW = nearPalette ? (ctx->beamWidth * PALETTE_NEAR_BEAM_WIDTH_SCALE) : ctx->beamWidth;
 
-        if (length > minBeamLen && beamShown && !(nearPalette && ctx->paletteHit.isPoke)) {
+        if (length > minBeamLen && beamShown && !ctx->beamDotOnly
+                && !(nearPalette && ctx->paletteHit.isPoke)) {
             if (nearPalette) {
                 // Q8/S9 (§6.3): Orientation-independent near-ray beam — quad +X runs explicitly
                 // from start (hand) to end (panel tip) while the strip is Y-symmetric, so any
@@ -2540,6 +2552,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (!(viewerDistForClamp > 0.1f)) {
         viewerDistForClamp = distance > 0.1f ? distance : 3.0f;
     }
+    // Where the screen was put, as a distance: the stick's detent value while the screen sits
+    // where the stick left it, else the placement's from the origin; never the head's sway
+    ctx->screenSetDistM = screenSetDistRead(view.roomOn ? NULL : &ctx->screenSetDist,
+                                            view.screenPose);
     if (ctx->localMedia && !view.roomOn && !view.headLocked && ctx->placementValid) {
         // What the overlays size against is the head's distance, held through its sway,
         // rather than the origin's, which is wrong by as much as the head is off it
@@ -2827,11 +2843,13 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // control-bar yield after final subtitle placement.
         Vec3 dmSurroundAnchor = (ctx->danmaku.surroundAnchor.valid && !(view.headLocked && !view.roomOn))
                 ? ctx->danmaku.surroundAnchor.pos : (Vec3){ 0.0f, 0.0f, 0.0f };
-        // A manual band's footprint on the screen is taken at the yaw the band is levelled at,
-        // held in steps (B3)
-        overlayDanmakuAvoidanceCacheSetHeadYaw(&ctx->danmakuAvoidCache,
-                                               ctx->danmaku.surroundHeadYawValid,
-                                               ctx->danmaku.surroundHeadYawRad);
+        // A manual band levelled at the head yaw is avoided over every yaw the head can view
+        // the screen from, so what avoids it never moves when the head turns. Head locked (out
+        // of a room) the band and the screen both ride the head, so its footprint is the one
+        // straight ahead, as before
+        overlayDanmakuAvoidanceCacheSetBandFollowsHead(
+                &ctx->danmakuAvoidCache,
+                ctx->danmaku.surroundHeadYawValid && !(view.headLocked && !view.roomOn));
         overlayComputeDanmakuAvoidanceInputsForScreenCached(
                 &ctx->danmakuAvoidCache,
                 ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,

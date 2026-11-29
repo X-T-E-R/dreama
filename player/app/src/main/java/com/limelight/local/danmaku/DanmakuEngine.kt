@@ -227,6 +227,7 @@ class DanmakuEngine(
             surroundRadiusM = settings.surroundRadiusM,
             screenCurved = screenCurved,
             screenRadiusM = screenRadiusM,
+            screenNear = nativeResolvedLayout?.screenNear,
         )
     }
 
@@ -299,9 +300,13 @@ class DanmakuEngine(
         if (prevZone == nextZone) {
             return false
         }
+        // Native moved the zone by itself (the automatic band giving way to the strip in front
+        // of a near screen and back, the strip's side fallback): what is on screen is carried
+        // over into the new zone rather than wiped
         val changed = reconcileActiveItemsForLayoutChange(
             computeLayoutMetricsForZone(prevZone),
             computeLayoutMetricsForZone(nextZone),
+            carryOverPositionChange = true,
         )
         if (wasUsingPreviewClock != usingPreviewClock) {
             pendingClockReset = true
@@ -312,6 +317,7 @@ class DanmakuEngine(
     private fun reconcileActiveItemsForLayoutChange(
         prev: TrackLayoutMetrics,
         next: TrackLayoutMetrics,
+        carryOverPositionChange: Boolean = false,
     ): Boolean {
         val posChanged = prev.effectivePos != next.effectivePos
         val rowsChanged = prev.scrollTrackCount != next.scrollTrackCount
@@ -327,7 +333,8 @@ class DanmakuEngine(
         }
         dirtySnapshot = true
 
-        if (posChanged) {
+        if (posChanged && !carryOverPositionChange) {
+            // The user chose another position: a fresh zone
             clearActiveItems()
             previewActive = false
             previewSessionActive = false
@@ -353,7 +360,15 @@ class DanmakuEngine(
         val depthBands = computeCurrentDepthBands()
         val layered = depthBands.appliedSpreadPct > 0.1f
         val paddedHeightDeg = next.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * next.stripScale
-        val widthChanged = abs(prev.zoneWidthDeg - next.zoneWidthDeg) > 1e-3f
+        // Carried into another zone, a comment keeps its lane and takes the new zone's width
+        // (a scroll goes on from where it is at the new zone's speed) and depth
+        val widthChanged = abs(prev.zoneWidthDeg - next.zoneWidthDeg) > 1e-3f || posChanged
+        if (posChanged) {
+            for (it in active) {
+                it.fixedPhiDeg = depthBands.phiFor(it.layerBand)
+            }
+            pendingDepthAnim = true
+        }
 
         // Disappeared lanes (trackIndex >= new lane count) are dropped cleanly rather than
         // re-homed into surviving lanes (which would collide/overlap) or squeezed (which would
@@ -1265,7 +1280,7 @@ class DanmakuEngine(
 
     fun computeCurrentDepthBands(): DanmakuDepthBands {
         val effContent = DanmakuDepthMath.resolveContentPhi(stereoActive, sourceFormat, contentPhiDeg)
-        return DanmakuDepthMath.computeDepthBands(effContent, settings, screenDistM)
+        return DanmakuDepthMath.computeDepthBands(effContent, settings, screenDistM, nativeResolvedLayout?.screenNear)
     }
 
     private fun tryPlaceItem(

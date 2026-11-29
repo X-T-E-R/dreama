@@ -118,11 +118,14 @@ static int roomAssetsReady(XrCtx* ctx, int style);
 // (roomMeshShownStyle has the rule). The grace is read against the clock taken as this frame
 // began, so every call in one frame gives the same room; before the first frame, the clock.
 int roomShown(XrCtx* ctx) {
+    return roomShownAt(ctx, ctx->roomFrameNs != 0 ? ctx->roomFrameNs : nowNs());
+}
+
+int roomShownAt(XrCtx* ctx, int64_t now) {
     int wanted = roomEffective(ctx);
     int built = ctx->roomBuiltStyle;
     // Only the room that was on screen as the pick moved off it is held
     int held = built == wanted || built == ctx->roomHoldStyle ? built : 0;
-    int64_t now = ctx->roomFrameNs != 0 ? ctx->roomFrameNs : nowNs();
     return roomMeshShownStyle(wanted, wanted > 0 && roomAssetsReady(ctx, wanted), held,
                               held > 0 && roomAssetsReady(ctx, held), ctx->roomComingStyle,
                               ctx->roomWantedSinceNs, now, ROOM_HOLD_GRACE_NS);

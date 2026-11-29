@@ -961,6 +961,9 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->screenRadius = ps.screenRadius;
         if (ps.placementValid && roomEffective(ctx) <= 0) {
             ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+            // Put at the palette's distance from the head, so that is where it was put
+            screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose,
+                               screenClampDist(cmd.screenDistM));
         }
         ctx->poseDirty = ps.poseDirty;
     }
@@ -983,6 +986,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->subtitleAuthoredTop = cmd.subtitleAuthoredTop ? 1 : 0;
         if (prevMode != ctx->subtitlePosMode) {
             subtitleAvoidanceReset(&ctx->subtitleAvoid);
+            overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
         }
         if (cmd.subtitleAnimateDepth) {
             ctx->subtitleDepthAnimFlag = 1;
@@ -1003,6 +1007,7 @@ void recentreScreen(XrCtx* ctx) {
     ctx->grabMode = GRAB_NONE;
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
     ctx->subtitleBelowDanmakuAvoiding = 0;
+    overlaySubtitleSlotEaseReset(&ctx->subtitleSlotEase);
     if (!ctx->placementValid) {
         // Nothing placed yet, and the first frame places it ahead anyway
         LOGI("recentred before the screen was placed");
@@ -1069,6 +1074,9 @@ static void writeInputPose(XrCtx* ctx, float* out) {
     out[IN_POSE + 7] = ctx->screenWidth;
     out[IN_POSE + 8] = ctx->screenRadius;
     out[IN_POSE + 9] = ctx->panelCurve;
+    out[IN_POSE_FACE_REF + 0] = ctx->screenFaceRef.x;
+    out[IN_POSE_FACE_REF + 1] = ctx->screenFaceRef.y;
+    out[IN_POSE_FACE_REF + 2] = ctx->screenFaceRef.z;
 }
 
 // How far along the half diagonal to the held corner a point on the picture
@@ -3162,6 +3170,8 @@ static void beamToHandle(XrCtx* ctx, InputFrame* f) {
         ctx->beamEnd.y = f->screenPose.position.y + handle.y;
         ctx->beamEnd.z = f->screenPose.position.z + handle.z;
         ctx->beamVisible = 1;
+        Vec3 end = { ctx->beamEnd.x, ctx->beamEnd.y, ctx->beamEnd.z };
+        ctx->beamDotOnly = !beamEndAhead(f->aimPoses[ctx->grabHand], end);
     }
 }
 
@@ -3169,12 +3179,15 @@ static void beamToHandle(XrCtx* ctx, InputFrame* f) {
 static void beamToFurniture(XrCtx* ctx, InputFrame* f) {
     Vec3 end = furniturePoint(ctx, f->hover, f->hitU[f->hand], f->hitV[f->hand],
                               f->screenPose, f->height, f->radius, f->curved, &f->bar);
-    ctx->beamStart = (f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE)
-            ? f->rawAimPoses[f->hand].position : f->aimPoses[f->hand].position;
+    int palette = f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE;
+    ctx->beamStart = palette ? f->rawAimPoses[f->hand].position : f->aimPoses[f->hand].position;
     ctx->beamEnd.x = end.x;
     ctx->beamEnd.y = end.y;
     ctx->beamEnd.z = end.z;
     ctx->beamVisible = f->headValid;
+    // The palette's near ray and poke have their own rules; the bar and the buttons share the
+    // picture's plane, so the hand can be through them as through a near screen
+    ctx->beamDotOnly = !palette && !beamEndAhead(f->aimPoses[f->hand], end);
 }
 
 // Smooths the hit point, hands it to Java and ends the ray on it
@@ -3220,6 +3233,7 @@ static void sendPointer(XrCtx* ctx, InputFrame* f, int hit) {
     ctx->beamEnd.y = endPoint.y;
     ctx->beamEnd.z = endPoint.z;
     ctx->beamVisible = f->headValid;
+    ctx->beamDotOnly = !beamEndAhead(f->aimPoses[f->hand], endPoint);
 }
 
 // Works out which host buttons are down, and logs each trigger transition
@@ -4379,6 +4393,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         ctx->screenPose.position.y = ctx->adjustRefHeadPos.y + ctx->adjustDirVec.y * res.distM;
         ctx->screenPose.position.z = ctx->adjustRefHeadPos.z + ctx->adjustDirVec.z * res.distM;
         ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+        // The distance the stick put it at (the detent's 1.2 m, not the origin's 1.2 m plus
+        // however far the head was off it), for as long as the screen stays there
+        screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, res.distM);
         float curve = (roomEffective(ctx) > 0) ? 0.0f : effectiveCurvature(ctx);
         screenPlacementForLocal(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
                                 &ctx->screenWidth, &ctx->screenRadius);
@@ -5167,6 +5184,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     ctx->screenOrientation = f.screenPose.orientation;
     ctx->beamVisible = 0;
     ctx->beamFree = 0;
+    ctx->beamDotOnly = 0;
     // Eyes aim by looking, so a ray out of the face would be nonsense, and a
     // cursor riding on them shakes too much to be anything but a distraction.
     // Gaze draws nothing: the handle lighting up is the feedback.
@@ -5212,21 +5230,23 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     }
     sendPointer(ctx, &f, hit);
     // C5: While adjusting screen distance/size with controller, keep the laser ray visibly
-    // ending on the screen at its live distance (re-projected against the updated screenPose).
+    // ending on the screen at its live distance (re-projected against the updated screenPose),
+    // where the ray meets the screen: pointing off it, at its nearest edge; pointing away from
+    // it (before, at its centre, whichever way that was), the ray runs into the room. The hit
+    // behind the hand (it has gone through a near screen's plane) is the cursor alone: drawn
+    // from the hand the ray ran back to it.
     if (ctx->localMedia && ctx->screenAdjustActive && !ctx->screenCtrl.adjustByHand && f.headValid) {
         int ah = (ctx->screenAdjustHand >= 0 && ctx->screenAdjustHand < HAND_COUNT
                   && f.aimValid[ctx->screenAdjustHand])
                 ? ctx->screenAdjustHand
                 : ((f.hand >= 0 && f.hand < HAND_COUNT && f.aimValid[f.hand]) ? f.hand : -1);
-        if (ah >= 0) {
-            float au = 0.5f, av = 0.5f;
-            if (screenPick(f.aimPoses[ah], f.screenPose, ctx->screenWidth, f.height,
-                              f.radius, f.curved, &au, &av)) {
-                if (au < 0.0f) au = 0.0f;
-                if (au > 1.0f) au = 1.0f;
-                if (av < 0.0f) av = 0.0f;
-                if (av > 1.0f) av = 1.0f;
-            }
+        float au = 0.5f, av = 0.5f;
+        if (ah >= 0 && screenPick(f.aimPoses[ah], f.screenPose, ctx->screenWidth, f.height,
+                                  f.radius, f.curved, &au, &av)) {
+            if (au < 0.0f) au = 0.0f;
+            if (au > 1.0f) au = 1.0f;
+            if (av < 0.0f) av = 0.0f;
+            if (av > 1.0f) av = 1.0f;
             Vec3 endPt = screenPoint(au, av, f.screenPose, ctx->screenWidth, f.height,
                                      f.radius, f.curved);
             ctx->beamStart = f.aimPoses[ah].position;
@@ -5235,6 +5255,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             ctx->beamEnd.z = endPt.z;
             ctx->beamVisible = 1;
             ctx->beamFree = 0;
+            ctx->beamDotOnly = !beamEndAhead(f.aimPoses[ah], endPt);
         }
     }
     updateButtons(ctx, &f, hit, suppressLeftButton);
@@ -5282,7 +5303,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetRumble(JNIEnv* env, jobject
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, jobject thiz,
                                                                 jlong handle, jfloatArray poseArr,
-                                                                jboolean hasExplicitPitch) {
+                                                                jboolean hasExplicitPitch,
+                                                                jfloatArray faceRefArr) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || poseArr == NULL) {
         return;
@@ -5311,15 +5333,22 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenPose.orientation.w = p[6];
     ctx->screenPose.orientation = quatNorm(ctx->screenPose.orientation);
     {
-        // A1/A2/R8: Only re-derive orientation on restore when G2 auto-facing is active in local
-        // playback outside rooms; uses the explicit hasExplicitPitch flag so deliberate
-        // savedPitch == 0 (cog Tilt cancelling auto-pitch) is never misclassified as legacy data.
+        // The pose comes back exactly as it was last seen. The cog Tilt offset is read against
+        // the point it was squared to, saved with it, so the first Height or Tilt nudge after a
+        // restart does not swing it. Legacy data without the explicit pitch flag (R8) is
+        // re-derived against the origin as before.
         int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
-        screenRestorePoseOrientation(&ctx->screenPose, screenPlacementOrigin(), faceActive,
-                                     hasExplicitPitch ? 1 : 0, COG_TILT_MAX,
-                                     &ctx->screenTiltOffset);
-        ctx->screenFaceRef = screenPlacementOrigin();
+        float ref[FACE_REF_VALUES] = { 0.0f, 0.0f, 0.0f };
+        int hasFaceRef = faceRefArr != NULL
+                && (*env)->GetArrayLength(env, faceRefArr) >= FACE_REF_VALUES;
+        if (hasFaceRef) {
+            (*env)->GetFloatArrayRegion(env, faceRefArr, 0, FACE_REF_VALUES, ref);
+        }
+        Vec3 savedRef = { ref[0], ref[1], ref[2] };
+        screenRestoreSavedPose(&ctx->screenPose, faceActive, hasExplicitPitch ? 1 : 0,
+                               hasFaceRef, savedRef, COG_TILT_MAX, &ctx->screenTiltOffset,
+                               &ctx->screenFaceRef);
     }
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];

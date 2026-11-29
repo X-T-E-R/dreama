@@ -5964,7 +5964,7 @@ static void testSurroundDragReviewFixes(void) {
             { normalBot - gap,                                       6.5f, 0 }, // lower enter boundary
             { normalBot - gap - OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG, 6.5f, 1 }, // lower exit boundary
             { -29.0f, (-29.0f) - (OVERLAY_SUBTITLE_BELOW_MIN_BOT + gap + slotH), 1 }, // floor enter (-50)
-            { -29.0f, (-29.0f) - (OVERLAY_SUBTITLE_BELOW_MIN_BOT + OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG + gap + slotH), 2 } // floor exit (-49)
+            { -29.0f, (-29.0f) - (OVERLAY_SUBTITLE_BELOW_MIN_BOT + OVERLAY_SUBTITLE_BELOW_FALLBACK_HYST_DEG + gap + slotH), 2 } // floor exit (-47)
         };
         for (int ci = 0; ci < 4; ci++) {
             int state = jcases[ci].initAvoid;
@@ -8682,6 +8682,71 @@ static void testBandLevelAtGazeAndThroughPole(void) {
         // Nothing usable from tracking: the previous yaw is held
         XrQuaternionf lost = { NAN, NAN, NAN, NAN };
         CHECK(overlaySurroundStepLevelYaw(lost, p0, anchor, &lay, 3.0f, y0, 1, &ok) == y0 && ok == 1);
+        // NIT: an all-zero orientation (an unset pose) is no heading either (before: ok, yaw 0)
+        XrQuaternionf zero = { 0.0f, 0.0f, 0.0f, 0.0f };
+        ok = 1;
+        overlaySurroundStepLevelYaw(zero, p0, anchor, &lay, 3.0f, 0.0f, 0, &ok);
+        CHECK(ok == 0);
+        ok = 1;
+        overlaySurroundStepHeadYaw(zero, 0.0f, 0, &ok);
+        CHECK(ok == 0);
+        CHECK(overlaySurroundStepLevelYaw(zero, p0, anchor, &lay, 3.0f, y0, 1, &ok) == y0 && ok == 1);
+        CHECK(overlaySurroundStepHeadYaw(zero, y0, 1, &ok) == y0 && ok == 1);
+        // A scaled orientation is the same orientation
+        XrQuaternionf hs = { 2.0f * head.x, 2.0f * head.y, 2.0f * head.z, 2.0f * head.w };
+        float ys = overlaySurroundStepLevelYaw(hs, p0, anchor, &lay, 3.0f, 0.0f, 0, &ok);
+        CHECK(ok == 1 && fabsf(levelTestWrapDeg((ys - y0) * B4_RAD2DEG)) < 1e-3f);
+    }
+
+    // NIT: the head far off the anchor (no re-anchor), up to the sphere itself: from 0.65 of the
+    // radius levelling tilted the band at the gaze worse than the heading (0.6 m off a 0.8 m
+    // sphere 50 deg against 25); it now fades to the heading there, and at no offset does any
+    // gaze see the band tilt more than with the heading
+    {
+        const float radii2[2] = { 0.8f, 1.8f };
+        int compared = 0, worse = 0, notHeading = 0;
+        for (int ik = 0; ik <= 24; ik++) {
+            float k = ik < 10 ? 0.60f + 0.01f * (float)ik : 0.70f + 0.02f * (float)(ik - 10);
+            for (int ir = 0; ir < 2; ir++) {
+                for (int ie = 0; ie < 4; ie++) {
+                    OverlayDanmakuZoneLayout lay;
+                    b4Layout(&lay, elevs[ie], radii2[ir]);
+                    float off = k * radii2[ir];
+                    for (int yaw = 0; yaw < 360; yaw += 60) {
+                        for (int d = 0; d < 6; d++) {
+                            B4V e = { dirs[d].x * off, dirs[d].y * off, dirs[d].z * off };
+                            Vec3 ef = { (float)e.x, (float)e.y, (float)e.z };
+                            XrQuaternionf head = b4Head((float)yaw, elevs[ie], 0.0f);
+                            int ok = 0;
+                            float h = overlaySurroundStepHeadYaw(head, 0.0f, 0, &ok);
+                            float psi = overlaySurroundStepLevelYaw(head, ef, anchor, &lay, 3.0f,
+                                                                    0.0f, 0, &ok);
+                            CHECK(ok == 1);
+                            if (k >= OVERLAY_SURROUND_LEVEL_OFFSET_FADE_TO && psi != h) notHeading++;
+                            double t2[2] = { 0.0, 0.0 };
+                            int got = 0;
+                            for (int kk = 0; kk < 2; kk++) {
+                                OverlaySurfaceGeom sg;
+                                double t = 0.0, iy = 0.0;
+                                if (overlayComputeSurroundSurfaceAtHeadYaw(anchor, scr, 3.0f, 1, &lay,
+                                                                           kk ? psi : h, &sg)
+                                    && b4GazeTilt(&sg, e, head, &t, &iy) && fabs(iy) <= 40.0) {
+                                    t2[kk] = fabs(t);
+                                    got++;
+                                }
+                            }
+                            if (got == 2) {
+                                compared++;
+                                if (t2[1] > t2[0] + 0.05) worse++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(compared > 1000);
+        CHECK(worse == 0);
+        CHECK(notHeading == 0);
     }
 
     // Pole: roll-free to 80 deg of pitch, continuous through the pole, exact without roll
@@ -8762,107 +8827,619 @@ static int b3DrawnTopOnFlatScreen(double psi, double e, double halfH, double win
     return any;
 }
 
-// B3: what subtitles and the control bar avoid follows the yaw the manual band is levelled at,
-// held in OVERLAY_SURROUND_AVOID_YAW_STEP_DEG steps: the band as drawn never rises over it,
-// a sway inside a step changes nothing, and no held yaw is the gaze on the screen centre
-static void testManualBandAvoidanceFollowsHeldHeadYaw(void) {
-    const double dRef = 3.0;
-    const float S = 70.0f;
-    float V = overlayVerticalFovDeg(S, 9.0f / 16.0f);
-    float Wd = screenFlatWidth(S, (float)dRef), Hd = Wd * 9.0f / 16.0f;
+// S2: the band levelled at head yaw psi as drawn on a screen straight ahead at -dRef (flat, or
+// a cylinder of radius R about the anchor's vertical), densely sampled in double independently
+// of overlay's own sampling: the highest and lowest point of either edge, screen-relative
+// degrees, counting only what a head looking along psi has within viewHalf (rad; < 0: all)
+static int s2DrawnBand(double psi, double e, double halfH, double winW, double W, double R,
+                       int curved, double dRef, double viewHalf, double* outTop, double* outBot) {
+    double ce = cos(e);
+    double aL = -psi + winW / 2.0, aR = -psi - winW / 2.0;
+    double thL = atan2(sin(aL) * ce, cos(aL));
+    double thR = atan2(sin(aR) * ce, cos(aR));
+    double half = curved ? 0.5 * W / R : 0.0;
+    int any = 0;
+    double top = -90.0, bot = 90.0;
+    for (int pi = 0; pi < 2; pi++) {
+        double ph = pi ? -halfH : halfH;
+        for (int i = 0; i <= 12000; i++) {
+            double th = thR + (thL - thR) * i / 12000.0;
+            double ux = -cos(ph) * sin(th), uy = sin(ph), uz = -cos(ph) * cos(th);
+            double py = uy * cos(e) - uz * sin(e);
+            double pz = uy * sin(e) + uz * cos(e);
+            double wx = ux * cos(psi) + pz * sin(psi);
+            double wz = -ux * sin(psi) + pz * cos(psi);
+            double wy = py;
+            if (viewHalf >= 0.0) {
+                double az = atan2(-wx, -wz) - psi;
+                while (az > M_PI) az -= 2.0 * M_PI;
+                while (az <= -M_PI) az += 2.0 * M_PI;
+                if (fabs(az) > viewHalf) continue;
+            }
+            // Screen frame: the screen centre at the origin, the anchor at +dRef
+            double hy = 0.0;
+            if (curved) {
+                double oz = dRef - R;
+                double a = wx * wx + wz * wz, b = 2.0 * oz * wz, c = oz * oz - R * R;
+                double disc = b * b - 4.0 * a * c;
+                if (a < 1e-12 || disc < 0.0) continue;
+                double t = (-b + sqrt(disc)) / (2.0 * a);
+                double hx = t * wx, hz = dRef + t * wz;
+                if (t <= 0.05 || R - hz <= 0.0 || fabs(atan2(hx, R - hz)) > half) continue;
+                hy = t * wy;
+            }
+            else {
+                if (wz > -1e-9) continue;
+                double t = dRef / -wz;
+                if (fabs(wx * t) > W / 2.0) continue;
+                hy = wy * t;
+            }
+            double rel = atan2(hy, dRef) * 180.0 / M_PI;
+            if (rel > top) top = rel;
+            if (rel < bot) bot = rel;
+            any = 1;
+        }
+    }
+    *outTop = top;
+    *outBot = bot;
+    return any;
+}
+
+typedef struct {
+    float S, V, W, H, R;
+    int curved;
     XrPosef sp;
-    memset(&sp, 0, sizeof(sp));
-    sp.orientation.w = 1.0f;
-    sp.position.z = -(float)dRef;
+} S2Screen;
+
+static void s2Screen(S2Screen* sc, float S, int curved) {
+    memset(sc, 0, sizeof(*sc));
+    sc->S = S;
+    sc->V = overlayVerticalFovDeg(S, 9.0f / 16.0f);
+    sc->curved = curved;
+    sc->R = curved ? 3.0f : 0.0f;
+    sc->W = curved ? S * (float)M_PI / 180.0f * 3.0f : screenFlatWidth(S, 3.0f);
+    sc->H = screenFlatWidth(S, 3.0f) * 9.0f / 16.0f;
+    sc->sp.orientation.w = 1.0f;
+    sc->sp.position.z = -3.0f;
+}
+
+static void s2Band(const S2Screen* sc, float elev, OverlayDanmakuZoneLayout* L) {
     OverlayDanmakuZoneConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.requestedPos = DANMAKU_POS_SURROUND;
-    cfg.screenFovDeg = S;
-    cfg.screenVFovDeg = V;
+    cfg.screenFovDeg = sc->S;
+    cfg.screenVFovDeg = sc->V;
     cfg.screenDistM = 3.0f;
     cfg.cylinderSupported = 1;
     cfg.fontDeg = 1.4f;
     cfg.requestedRows = 3;
     cfg.surroundManual = 1;
-    cfg.surroundElevDeg = -26.0f;
+    cfg.surroundElevDeg = elev;
     cfg.surroundRadiusM = 1.8f;
-    OverlayDanmakuZoneLayout L;
-    overlayResolveDanmakuZone(&cfg, &L);
-    double halfH = 0.5 * (L.topElevDeg - L.botElevDeg) * M_PI / 180.0;
-    double em = 0.5 * (L.topElevDeg + L.botElevDeg) * M_PI / 180.0;
-    Vec3 anchor = { 0.0f, 0.0f, 0.0f };
-
-    OverlayDanmakuAvoidance atGaze;
-    overlayComputeDanmakuAvoidanceInputsForScreen(1, &L, 0, 0.0f, anchor, sp, Wd, Hd, 0.0f, 0,
-                                                  (float)dRef, S, V, 0.0f, 0.0f, &atGaze);
-    CHECK(atGaze.belowSubOccActive);
-
-    // Before, the boundary was the gaze-centre one whatever the head did: turned 30 deg the
-    // band stood 12.2 deg over it on the screen's far side, 20.6 at 45
-    double drawn30 = 0.0;
-    CHECK(b3DrawnTopOnFlatScreen(30.0 * M_PI / 180.0, em, halfH, L.widthDeg * M_PI / 180.0,
-                                 Wd, dRef, &drawn30));
-    CHECK(drawn30 - atGaze.belowSubOccTopRelDeg > 10.0);
-
-    const double turns[] = { 0.0, 10.0, 20.0, 30.0, 45.0 };
-    double worst = -1e9;
-    for (int t = 0; t < 5; t++) {
-        OverlayDanmakuAvoidanceCache c;
-        overlayDanmakuAvoidanceCacheInit(&c);
-        overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 1, (float)(turns[t] * M_PI / 180.0));
-        OverlayDanmakuAvoidance av;
-        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
-                                                            0.0f, 0, (float)dRef, S, V, 0.0f,
-                                                            0.0f, &av);
-        CHECK(av.belowSubOccActive);
-        // Anywhere the drawn band can be while this yaw is held
-        for (double j = -OVERLAY_SURROUND_AVOID_YAW_STEP_DEG; j <= OVERLAY_SURROUND_AVOID_YAW_STEP_DEG;
-             j += 0.5) {
-            double top = 0.0;
-            if (b3DrawnTopOnFlatScreen((turns[t] + j) * M_PI / 180.0, em, halfH,
-                                       L.widthDeg * M_PI / 180.0, Wd, dRef, &top)) {
-                double over = top - av.belowSubOccTopRelDeg;
-                if (over > worst) worst = over;
-            }
-        }
-    }
-    CHECK(worst < 0.02);
-
-    // Swaying 2 deg either side for 900 frames: one projection, the boundary never moves
-    OverlayDanmakuAvoidanceCache c;
-    overlayDanmakuAvoidanceCacheInit(&c);
-    OverlayDanmakuAvoidance av;
-    float first = 0.0f;
-    int changes = 0;
-    for (int i = 0; i < 900; i++) {
-        overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 1, (float)(2.0 * sin(i * 0.05) * M_PI / 180.0));
-        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
-                                                            0.0f, 0, (float)dRef, S, V, 0.0f,
-                                                            0.0f, &av);
-        if (i == 0) first = av.belowSubOccTopRelDeg;
-        else if (av.belowSubOccTopRelDeg != first) changes++;
-    }
-    CHECK(changes == 0);
-    CHECK(c.projRecomputeCount == 1);
-    // A slow 45 deg turn moves it in steps: one projection per step
-    overlayDanmakuAvoidanceCacheInit(&c);
-    for (int i = 0; i <= 450; i++) {
-        overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 1, (float)(0.1 * i * M_PI / 180.0));
-        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
-                                                            0.0f, 0, (float)dRef, S, V, 0.0f,
-                                                            0.0f, &av);
-    }
-    CHECK(c.projRecomputeCount <= 16);
-    CHECK(av.belowSubOccTopRelDeg > atGaze.belowSubOccTopRelDeg + 15.0f);
-
-    // No held yaw: the gaze-centre footprint, exactly as before
-    overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 0, 0.0f);
-    overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
-                                                        0.0f, 0, (float)dRef, S, V, 0.0f, 0.0f, &av);
-    CHECK(av.belowSubOccTopRelDeg == atGaze.belowSubOccTopRelDeg);
-    CHECK(av.belowSubOccBotRelDeg == atGaze.belowSubOccBotRelDeg);
+    overlayResolveDanmakuZone(&cfg, L);
 }
 
+// The renderer's frame for a below-screen subtitle: the avoidance, then the placement under (or
+// away from) the band with last frame's state, then the drawn place
+static void s2Frame(OverlayDanmakuAvoidanceCache* c, const OverlayDanmakuZoneLayout* L,
+                    const S2Screen* sc, int* ioState, OverlaySubtitleSlotEase* ease, float dt,
+                    OverlaySubtitlePlacementLayout* outSolved,
+                    OverlaySubtitlePlacementLayout* outDrawn) {
+    Vec3 anchor = { 0.0f, 0.0f, 0.0f };
+    OverlaySubtitlePlacementConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.posMode = SUBTITLE_POS_BELOW;
+    cfg.active = 1;
+    cfg.visible = 1;
+    cfg.screenFovDeg = sc->S;
+    cfg.screenVFovDeg = sc->V;
+    cfg.screenDistM = 3.0f;
+    cfg.contentHeightFrac = 0.38f;
+    cfg.reserveHeightFrac = 0.5f;
+    OverlaySubtitlePlacementLayout lay;
+    overlayResolveSubtitleBelowPlacement(&cfg, &lay);
+    OverlayDanmakuAvoidance av;
+    overlayComputeDanmakuAvoidanceInputsForScreenCached(c, 1, L, lay.placedBelow, lay.slotBotElevDeg,
+                                                        anchor, sc->sp, sc->W, sc->H, sc->R,
+                                                        sc->curved, 3.0f, sc->S, sc->V, 0.0f,
+                                                        0.0f, &av);
+    if (av.belowSubOccActive) {
+        cfg.belowDanmakuOccActive = 1;
+        cfg.belowDanmakuOccTopRelDeg = av.belowSubOccTopRelDeg;
+        cfg.belowDanmakuOccBotRelDeg = av.belowSubOccBotRelDeg;
+        cfg.prevBelowDanmakuAvoid = *ioState;
+        if (av.active && av.effectivePos == DANMAKU_POS_ABOVE) {
+            cfg.aboveDanmakuActive = 1;
+            cfg.aboveDanmakuTopElevDeg = av.topElevDeg;
+        }
+        overlayResolveSubtitleBelowPlacement(&cfg, &lay);
+        *ioState = lay.belowDanmakuAvoidState;
+    }
+    else {
+        *ioState = 0;
+    }
+    *outSolved = lay;
+    *outDrawn = lay;
+    overlaySubtitleSlotEaseStep(ease, sc->V, dt, outDrawn);
+}
+
+// S2: what subtitles and the control bar avoid is the band's reach over every head yaw from which
+// any of the screen can be in view, so nothing that avoids it moves when the head turns.
+// Before: the boundary followed a held head yaw, and the subtitles under a -26 deg band moved 39
+// times by 0.3..1.17 deg in a head sweep (flat 70 deg); at -40 they flipped between below and
+// above the screen (52.6 deg) at yaw -5 / +10.3. Head sweeps over the whole range on a flat
+// 70 deg and a curved 90 deg screen at -26 and -40: the drawn subtitles never move and the band
+// as drawn never crosses them in view, while the boundary is the dense in-view reach.
+static void testManualBandAvoidanceHoldsOverEveryHeadYaw(void) {
+    const double dRef = 3.0;
+    const double view = 0.5 * OVERLAY_HEADSET_HFOV_DEG * M_PI / 180.0;
+    const float dt = 1.0f / 72.0f;
+    // The last one's range (84.5 deg) is off the yaw grid, so the column yaws must find its reach
+    struct { float S, e; int curved; } cases[5] = {
+        { 70.0f, -26.0f, 0 }, { 70.0f, -40.0f, 0 }, { 90.0f, -26.0f, 1 }, { 90.0f, -40.0f, 1 },
+        { 64.0f, -26.0f, 0 }
+    };
+    for (int ci = 0; ci < 5; ci++) {
+        S2Screen sc;
+        s2Screen(&sc, cases[ci].S, cases[ci].curved);
+        OverlayDanmakuZoneLayout L;
+        s2Band(&sc, cases[ci].e, &L);
+        double halfH = 0.5 * (L.topElevDeg - L.botElevDeg) * M_PI / 180.0;
+        double em = 0.5 * (L.topElevDeg + L.botElevDeg) * M_PI / 180.0;
+        double winW = L.widthDeg * M_PI / 180.0;
+        Vec3 anchor = { 0.0f, 0.0f, 0.0f };
+
+        float range = overlaySurroundAvoidYawHalfRangeDeg(sc.S);
+        CHECK(fabsf(range - fminf(0.5f * sc.S + 0.5f * OVERLAY_HEADSET_HFOV_DEG, 90.0f)) < 1e-4f);
+
+        OverlayDanmakuAvoidance atGaze;
+        overlayComputeDanmakuAvoidanceInputsForScreen(1, &L, 0, 0.0f, anchor, sc.sp, sc.W, sc.H,
+                                                      sc.R, sc.curved, (float)dRef, sc.S, sc.V,
+                                                      0.0f, 0.0f, &atGaze);
+        CHECK(atGaze.belowSubOccActive);
+        if (ci == 0) {
+            // The gaze-centre boundary: turned 30 deg the band stands 12.2 deg over it
+            double drawn30 = 0.0;
+            CHECK(b3DrawnTopOnFlatScreen(30.0 * M_PI / 180.0, em, halfH, winW, sc.W, dRef, &drawn30));
+            CHECK(drawn30 - atGaze.belowSubOccTopRelDeg > 10.0);
+        }
+
+        // The boundary is the band's in-view reach over the whole range, densely
+        OverlayDanmakuAvoidanceCache c;
+        overlayDanmakuAvoidanceCacheInit(&c);
+        overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 1);
+        OverlayDanmakuAvoidance env;
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sc.sp, sc.W,
+                                                            sc.H, sc.R, sc.curved, (float)dRef,
+                                                            sc.S, sc.V, 0.0f, 0.0f, &env);
+        CHECK(env.belowSubOccActive);
+        double dTop = -90.0, dBot = 90.0;
+        for (double p = -range; p <= range + 1e-9; p += 0.25) {
+            double t = 0.0, b = 0.0;
+            if (s2DrawnBand(p * M_PI / 180.0, em, halfH, winW, sc.W, sc.R, sc.curved, dRef, view,
+                            &t, &b)) {
+                if (t > dTop) dTop = t;
+                if (b < dBot) dBot = b;
+            }
+        }
+        CHECK(env.belowSubOccTopRelDeg >= dTop - 0.03 && env.belowSubOccTopRelDeg <= dTop + 0.1);
+        CHECK(env.belowSubOccBotRelDeg <= dBot + 0.03 && env.belowSubOccBotRelDeg >= dBot - 0.1);
+        // Counting the band where it is out of view would put it 35..58 deg higher, past the
+        // middle of the picture (+21.5 deg on the flat 70 deg screen at -26, its top edge)
+        double allTop = -90.0;
+        for (double p = -range; p <= range + 1e-9; p += 1.0) {
+            double t = 0.0, b = 0.0;
+            if (s2DrawnBand(p * M_PI / 180.0, em, halfH, winW, sc.W, sc.R, sc.curved, dRef, -1.0,
+                            &t, &b) && t > allTop) allTop = t;
+        }
+        CHECK(allTop > env.belowSubOccTopRelDeg + 30.0);
+        CHECK(allTop > 0.0);
+        CHECK(env.belowSubOccTopRelDeg < -0.2f * sc.V);
+
+        // Sweeping the head across the whole range and back: one projection, the drawn
+        // subtitles never move, the band in view never crosses them
+        int state = 0;
+        OverlaySubtitleSlotEase ease;
+        overlaySubtitleSlotEaseReset(&ease);
+        OverlaySubtitlePlacementLayout first, solved, drawn;
+        memset(&first, 0, sizeof(first));
+        int moves = 0, crossings = 0, frames = 0, sides = -1;
+        OverlaySubtitlePlacementLayout gaze;
+        memset(&gaze, 0, sizeof(gaze));
+        int gazeCrossings = 0;
+        {
+            // What the gaze-centre boundary placed them at, for the crossings it lets through
+            OverlaySubtitlePlacementConfig g;
+            memset(&g, 0, sizeof(g));
+            g.posMode = SUBTITLE_POS_BELOW;
+            g.active = 1;
+            g.visible = 1;
+            g.screenFovDeg = sc.S;
+            g.screenVFovDeg = sc.V;
+            g.screenDistM = 3.0f;
+            g.contentHeightFrac = 0.38f;
+            g.reserveHeightFrac = 0.5f;
+            g.belowDanmakuOccActive = 1;
+            g.belowDanmakuOccTopRelDeg = atGaze.belowSubOccTopRelDeg;
+            g.belowDanmakuOccBotRelDeg = atGaze.belowSubOccBotRelDeg;
+            overlayResolveSubtitleBelowPlacement(&g, &gaze);
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            for (double p = -range; p <= range + 1e-9; p += 0.5) {
+                double psi = pass ? -p : p;
+                // The renderer's band yaw: only the follows-head flag reaches the cache
+                overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 1);
+                s2Frame(&c, &L, &sc, &state, &ease, dt, &solved, &drawn);
+                if (frames == 0) {
+                    first = drawn;
+                    sides = drawn.placedBelow;
+                }
+                else if (memcmp(&drawn, &first, sizeof(drawn)) != 0) {
+                    moves++;
+                }
+                frames++;
+                double t = 0.0, b = 0.0;
+                if (s2DrawnBand(psi * M_PI / 180.0, em, halfH, winW, sc.W, sc.R, sc.curved, dRef,
+                                view, &t, &b)) {
+                    if (t > drawn.contentBotElevDeg && b < drawn.contentTopElevDeg) crossings++;
+                    if (t > gaze.contentBotElevDeg && b < gaze.contentTopElevDeg) gazeCrossings++;
+                }
+            }
+        }
+        CHECK(frames > 600);
+        CHECK(moves == 0);
+        CHECK(crossings == 0);
+        CHECK(c.projRecomputeCount == 1);
+        // A flat screen: the band's low point runs out to its sides as the head turns to them,
+        // which the gaze-centre place let it cross
+        if (!sc.curved) CHECK(gazeCrossings > 20);
+        // Where they are. Flat -26: under the band, 4.6 deg lower than the gaze-centre place
+        // (whose band the head turned to a side crossed). Flat -40: above the screen, as there
+        // is no room under the band's reach within -50 deg (the gaze-centre place, below the
+        // screen, was crossed whenever the head turned). Curved 90 (58.7 deg tall): at -26 the
+        // band is inside the picture, the subtitles in their own slot; at -40 above the screen.
+        // On the cylinder about the head the band's low point is the same at every column, so
+        // the gaze-centre place was never crossed there either.
+        if (ci == 0 || ci == 4) {
+            CHECK(sides == 1 && first.belowDanmakuAvoidState == 1);
+            CHECK(first.contentTopElevDeg < gaze.contentTopElevDeg - 3.0f);
+        }
+        else if (ci == 2) {
+            CHECK(sides == 1 && first.belowDanmakuAvoidState == 0);
+            CHECK(first.contentTopElevDeg == gaze.contentTopElevDeg);
+        }
+        else {
+            CHECK(sides == 0 && first.fallbackAbove == 1 && first.belowDanmakuAvoidState == 2);
+            CHECK(gaze.placedBelow == (ci == 1 ? 1 : 0));
+        }
+
+        // Not following the head: the gaze-centre footprint, exactly as before
+        overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 0);
+        OverlayDanmakuAvoidance av;
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sc.sp, sc.W,
+                                                            sc.H, sc.R, sc.curved, (float)dRef,
+                                                            sc.S, sc.V, 0.0f, 0.0f, &av);
+        CHECK(av.belowSubOccTopRelDeg == atGaze.belowSubOccTopRelDeg);
+        CHECK(av.belowSubOccBotRelDeg == atGaze.belowSubOccBotRelDeg);
+    }
+}
+
+// A double quaternion for the general-pose reference below
+typedef struct { double w, x, y, z; } S2Q;
+static S2Q s2qAxis(double ax, double ay, double az, double a) {
+    S2Q q = { cos(0.5 * a), ax * sin(0.5 * a), ay * sin(0.5 * a), az * sin(0.5 * a) };
+    return q;
+}
+static S2Q s2qMul(S2Q a, S2Q b) {
+    S2Q q = { a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+              a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+              a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+              a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w };
+    return q;
+}
+static void s2qRot(S2Q q, const double v[3], double out[3]) {
+    double tx = 2.0 * (q.y * v[2] - q.z * v[1]);
+    double ty = 2.0 * (q.z * v[0] - q.x * v[2]);
+    double tz = 2.0 * (q.x * v[1] - q.y * v[0]);
+    out[0] = v[0] + q.w * tx + (q.y * tz - q.z * ty);
+    out[1] = v[1] + q.w * ty + (q.z * tx - q.x * tz);
+    out[2] = v[2] + q.w * tz + (q.x * ty - q.y * tx);
+}
+
+// The band levelled at head yaw psi, densely, on a screen at any pose (centre p, orientation q,
+// the anchor at the origin), what of it is within viewHalf of psi: its reach in the screen's
+// own vertical degrees (atan(y / dRef))
+static int s2DrawnBandOnPose(double psi, double e, double halfH, double winW, const double p[3],
+                             S2Q q, double W, double R, int curved, double dRef, double viewHalf,
+                             double* outTop, double* outBot) {
+    double dc = atan2(-p[0], -p[2]) - psi;
+    while (dc > M_PI) dc -= 2.0 * M_PI;
+    while (dc <= -M_PI) dc += 2.0 * M_PI;
+    double ce = cos(e);
+    double aL = dc + winW / 2.0, aR = dc - winW / 2.0;
+    double thL = atan2(sin(aL) * ce, cos(aL));
+    thL += 2.0 * M_PI * floor((aL - thL) / (2.0 * M_PI) + 0.5);
+    double thR = atan2(sin(aR) * ce, cos(aR));
+    thR += 2.0 * M_PI * floor((aR - thR) / (2.0 * M_PI) + 0.5);
+    S2Q band = s2qMul(s2qAxis(0, 1, 0, psi), s2qAxis(1, 0, 0, e));
+    S2Q inv = { q.w, -q.x, -q.y, -q.z };
+    double negP[3] = { -p[0], -p[1], -p[2] }, o[3];
+    s2qRot(inv, negP, o);
+    double half = curved ? 0.5 * W / R : 0.0;
+    int any = 0;
+    double top = -90.0, bot = 90.0;
+    for (int pi = 0; pi < 2; pi++) {
+        double ph = pi ? -halfH : halfH;
+        for (int i = 0; i <= 6000; i++) {
+            double th = thR + (thL - thR) * i / 6000.0;
+            double u[3] = { -cos(ph) * sin(th), sin(ph), -cos(ph) * cos(th) }, wd[3], d[3];
+            s2qRot(band, u, wd);
+            if (viewHalf >= 0.0) {
+                double az = atan2(-wd[0], -wd[2]) - psi;
+                while (az > M_PI) az -= 2.0 * M_PI;
+                while (az <= -M_PI) az += 2.0 * M_PI;
+                if (fabs(az) > viewHalf) continue;
+            }
+            s2qRot(inv, wd, d);
+            double hy = 0.0;
+            int hit = 0;
+            if (curved) {
+                double oz = o[2] - R;
+                double a = d[0] * d[0] + d[2] * d[2], b = 2.0 * (o[0] * d[0] + oz * d[2]);
+                double c = o[0] * o[0] + oz * oz - R * R, disc = b * b - 4.0 * a * c;
+                if (a > 1e-12 && disc >= 0.0) {
+                    double t = (-b + sqrt(disc)) / (2.0 * a);
+                    double hx = o[0] + t * d[0], hz = o[2] + t * d[2];
+                    if (t > 0.05 && R - hz > 0.0 && fabs(atan2(hx, R - hz)) <= half) {
+                        hy = o[1] + t * d[1];
+                        hit = 1;
+                    }
+                }
+            }
+            else if (d[2] < -1e-9) {
+                double t = -o[2] / d[2];
+                if (t > 0.05 && fabs(o[0] + t * d[0]) <= W / 2.0) {
+                    hy = o[1] + t * d[1];
+                    hit = 1;
+                }
+            }
+            if (!hit) continue;
+            double rel = atan2(hy, dRef) * 180.0 / M_PI;
+            if (rel > top) top = rel;
+            if (rel < bot) bot = rel;
+            any = 1;
+        }
+    }
+    *outTop = top;
+    *outBot = bot;
+    return any;
+}
+
+// S2: the envelope on screens that are pitched, yawed off the anchor's front, rolled, or seen
+// from an anchor off their axis, against the dense in-view union over the range. A tilted
+// screen's columns lean in yaw, so where they cross the band is not where they cross its centre
+// line: taken at the centre line the curved case fell 0.15 deg short at the bottom.
+static void testManualBandEnvelopeOnTiltedAndOffAxisScreens(void) {
+    const double dRef = 3.0;
+    const double view = 0.5 * OVERLAY_HEADSET_HFOV_DEG * M_PI / 180.0;
+    struct { float S, e, elev, yaw, roll; int curved; float ax, az; } cases[7] = {
+        { 70, -26, -15, 0, 0, 0, 0, 0 },   { 70, -26, -15, 0, 0, 1, 0, 0 },
+        { 60, -30, -10, 20, 0, 0, 0, 0 },  { 80, -22, -20, -30, 0, 1, 0, 0 },
+        { 70, -26, 0, 0, 8, 0, 0, 0 },     { 70, -26, -12, 0, 0, 0, 0.3f, 0.2f },
+        { 90, -35, -15, 10, 0, 1, -0.2f, 0.1f }
+    };
+    double worst = 0.0;
+    for (int ci = 0; ci < 7; ci++) {
+        S2Screen sc;
+        s2Screen(&sc, cases[ci].S, cases[ci].curved);
+        // The screen faces the anchor from (yaw, elev), rolled about its own axis
+        S2Q q = s2qMul(s2qMul(s2qAxis(0, 1, 0, cases[ci].yaw * M_PI / 180.0),
+                              s2qAxis(1, 0, 0, cases[ci].elev * M_PI / 180.0)),
+                       s2qAxis(0, 0, 1, cases[ci].roll * M_PI / 180.0));
+        double fwd[3] = { 0.0, 0.0, -dRef }, p[3];
+        s2qRot(q, fwd, p);
+        Vec3 anchor = { cases[ci].ax, 0.0f, cases[ci].az };
+        sc.sp.orientation.w = (float)q.w;
+        sc.sp.orientation.x = (float)q.x;
+        sc.sp.orientation.y = (float)q.y;
+        sc.sp.orientation.z = (float)q.z;
+        sc.sp.position.x = (float)p[0] + anchor.x;
+        sc.sp.position.y = (float)p[1];
+        sc.sp.position.z = (float)p[2] + anchor.z;
+        OverlayDanmakuZoneLayout L;
+        s2Band(&sc, cases[ci].e, &L);
+        double halfH = 0.5 * (L.topElevDeg - L.botElevDeg) * M_PI / 180.0;
+        double em = 0.5 * (L.topElevDeg + L.botElevDeg) * M_PI / 180.0;
+        double winW = L.widthDeg * M_PI / 180.0;
+
+        OverlayDanmakuAvoidanceCache c;
+        overlayDanmakuAvoidanceCacheInit(&c);
+        overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 1);
+        OverlayDanmakuAvoidance env;
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(
+            &c, 1, &L, 0, 0.0f, anchor, sc.sp, sc.W, sc.H, sc.R, sc.curved, (float)dRef, sc.S,
+            sc.V, cases[ci].elev, -cases[ci].elev, &env);
+        CHECK(env.belowSubOccActive);
+        double scrYaw = atan2(-p[0], -p[2]);
+        double range = overlaySurroundAvoidYawHalfRangeDeg(sc.S) * M_PI / 180.0;
+        double dTop = -90.0, dBot = 90.0;
+        for (double pp = -range; pp <= range + 1e-9; pp += 0.25 * M_PI / 180.0) {
+            double t = 0.0, b = 0.0;
+            if (s2DrawnBandOnPose(scrYaw + pp, em, halfH, winW, p, q, sc.W, sc.R, sc.curved,
+                                  dRef, view, &t, &b)) {
+                if (t > dTop) dTop = t;
+                if (b < dBot) dBot = b;
+            }
+        }
+        double dt = env.belowSubOccTopRelDeg - dTop, db = dBot - env.belowSubOccBotRelDeg;
+        // Never short of it (the drawn band over the subtitles) by more than 0.04 deg, never
+        // more than 0.1 deg wider
+        CHECK(dt >= -0.04 && dt <= 0.1);
+        CHECK(db >= -0.04 && db <= 0.1);
+        if (fabs(dt) > worst) worst = fabs(dt);
+        if (fabs(db) > worst) worst = fabs(db);
+    }
+    CHECK(worst < 0.1);
+}
+
+// S2: dragging the band down past where the subtitles fit under it and back: one flip each way,
+// the way back a few degrees higher, a 1 deg wobble at either flip changes nothing, the drawn
+// subtitles glide (never jump) while they stay under it and never stand in the picture
+static void testSubtitleUnderDraggedBandHysteresisAndEase(void) {
+    const float dt = 1.0f / 72.0f;
+    S2Screen sc;
+    s2Screen(&sc, 70.0f, 0);
+    float picBot = -0.5f * sc.V, picTop = 0.5f * sc.V;
+    OverlayDanmakuAvoidanceCache c;
+    overlayDanmakuAvoidanceCacheInit(&c);
+    overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 1);
+    int state = 0;
+    OverlaySubtitleSlotEase ease;
+    overlaySubtitleSlotEaseReset(&ease);
+    OverlaySubtitlePlacementLayout solved, drawn;
+    int prevBelow = -1, flips = 0;
+    float leaveElev = 0.0f, backElev = 0.0f;
+    float prevDrawnTop = 0.0f, prevSolvedTop = 0.0f, worstDrawnStep = 0.0f, worstSolvedStep = 0.0f;
+    int n = 0;
+    for (int dir = 0; dir < 2; dir++) {
+        for (int i = 0; i <= 1000; i++) {
+            float e = dir ? (-46.0f + 0.02f * (float)i) : (-26.0f - 0.02f * (float)i);
+            OverlayDanmakuZoneLayout L;
+            s2Band(&sc, e, &L);
+            s2Frame(&c, &L, &sc, &state, &ease, dt, &solved, &drawn);
+            if (drawn.placedBelow) {
+                CHECK(drawn.contentTopElevDeg <= picBot - drawn.gapDeg + 1e-3f);
+            }
+            else {
+                CHECK(drawn.fallbackAbove);
+                CHECK(drawn.contentBotElevDeg >= picTop + drawn.gapDeg - 1e-3f);
+            }
+            if (prevBelow >= 0 && drawn.placedBelow != prevBelow) {
+                flips++;
+                if (dir == 0) leaveElev = e;
+                else backElev = e;
+            }
+            else if (n > 0 && drawn.placedBelow) {
+                float ds = fabsf(drawn.contentTopElevDeg - prevDrawnTop);
+                float ss = fabsf(solved.contentTopElevDeg - prevSolvedTop);
+                if (ds > worstDrawnStep) worstDrawnStep = ds;
+                if (ss > worstSolvedStep) worstSolvedStep = ss;
+            }
+            prevBelow = drawn.placedBelow;
+            prevDrawnTop = drawn.contentTopElevDeg;
+            prevSolvedTop = solved.contentTopElevDeg;
+            n++;
+        }
+    }
+    CHECK(flips == 2);
+    CHECK(leaveElev < -28.0f && leaveElev > -45.0f);
+    CHECK(backElev - leaveElev > 2.0f);
+    CHECK(worstDrawnStep <= worstSolvedStep + 1e-4f);
+
+    // A 1 deg wobble about either flip: no flip
+    const float at[2] = { leaveElev, backElev };
+    for (int k = 0; k < 2; k++) {
+        overlayDanmakuAvoidanceCacheInit(&c);
+        overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 1);
+        overlaySubtitleSlotEaseReset(&ease);
+        // Come to it from the side it was on before the flip
+        state = 0;
+        for (int i = 0; i <= 400; i++) {
+            float e = k ? (-46.0f + (at[1] - 0.5f - -46.0f) * (float)i / 400.0f)
+                        : (-26.0f + (at[0] + 0.5f - -26.0f) * (float)i / 400.0f);
+            OverlayDanmakuZoneLayout L;
+            s2Band(&sc, e, &L);
+            s2Frame(&c, &L, &sc, &state, &ease, dt, &solved, &drawn);
+        }
+        int side = drawn.placedBelow, wob = 0;
+        for (int i = 0; i < 300; i++) {
+            float e = at[k] + (k ? -0.5f : 0.5f) + 1.0f * sinf((float)i * 0.15f) - (k ? 0.0f : 0.0f);
+            OverlayDanmakuZoneLayout L;
+            s2Band(&sc, e, &L);
+            s2Frame(&c, &L, &sc, &state, &ease, dt, &solved, &drawn);
+            if (drawn.placedBelow != side) {
+                wob++;
+                side = drawn.placedBelow;
+            }
+        }
+        // It may cross once (the wobble reaches past the flip), never back
+        CHECK(wob <= 1);
+    }
+
+    // A band step: the drawn subtitles glide to the new place, monotonic, settled to 1% in 0.2 s
+    {
+        overlayDanmakuAvoidanceCacheInit(&c);
+        overlayDanmakuAvoidanceCacheSetBandFollowsHead(&c, 1);
+        overlaySubtitleSlotEaseReset(&ease);
+        state = 0;
+        OverlayDanmakuZoneLayout L0, L1;
+        s2Band(&sc, -26.0f, &L0);
+        s2Band(&sc, -29.0f, &L1);
+        for (int i = 0; i < 30; i++) s2Frame(&c, &L0, &sc, &state, &ease, dt, &solved, &drawn);
+        float from = drawn.contentTopElevDeg;
+        CHECK(from == solved.contentTopElevDeg);
+        float to = 0.0f, prev = from;
+        int settledAt = -1, monotonic = 1;
+        float firstStep = 0.0f;
+        for (int i = 1; i <= 40; i++) {
+            s2Frame(&c, &L1, &sc, &state, &ease, dt, &solved, &drawn);
+            to = solved.contentTopElevDeg;
+            if (i == 1) firstStep = fabsf(drawn.contentTopElevDeg - from);
+            if ((drawn.contentTopElevDeg - prev) * (to - from) < -1e-6f) monotonic = 0;
+            if (settledAt < 0 && fabsf(drawn.contentTopElevDeg - to) <= 0.01f * fabsf(to - from)) {
+                settledAt = i;
+            }
+            prev = drawn.contentTopElevDeg;
+        }
+        CHECK(fabsf(to - from) > 2.0f);
+        CHECK(monotonic);
+        CHECK(firstStep < 0.1f * fabsf(to - from));
+        CHECK(settledAt > 3 && settledAt <= (int)(OVERLAY_SUBTITLE_SLOT_EASE_S / dt) + 1);
+        CHECK(drawn.contentTopElevDeg == to);
+    }
+
+    // The screen edge is followed exactly (a resize does not run the subtitles into the picture),
+    // a change of side is taken at once, and a new cue starts where it is solved
+    {
+        overlaySubtitleSlotEaseReset(&ease);
+        OverlaySubtitlePlacementLayout lay;
+        memset(&lay, 0, sizeof(lay));
+        lay.placedBelow = 1;
+        for (int i = 0; i < 50; i++) {
+            float V = 30.0f + 0.4f * (float)i;
+            lay.contentTopElevDeg = -0.5f * V - 0.6f;
+            lay.contentBotElevDeg = lay.contentTopElevDeg - 3.0f;
+            OverlaySubtitlePlacementLayout d = lay;
+            CHECK(overlaySubtitleSlotEaseStep(&ease, V, dt, &d) == 0);
+            CHECK(d.contentTopElevDeg == lay.contentTopElevDeg);
+        }
+        OverlaySubtitlePlacementLayout up = lay;
+        up.placedBelow = 0;
+        up.fallbackAbove = 1;
+        up.contentBotElevDeg = 0.5f * 49.6f + 0.6f;
+        up.contentTopElevDeg = up.contentBotElevDeg + 3.0f;
+        OverlaySubtitlePlacementLayout d = up;
+        CHECK(overlaySubtitleSlotEaseStep(&ease, 49.6f, dt, &d) == 0);
+        CHECK(d.contentBotElevDeg == up.contentBotElevDeg);
+        // Held away 4 deg, a reset (no cue drawn) then the solved place
+        OverlaySubtitlePlacementLayout far = up;
+        far.contentBotElevDeg += 4.0f;
+        far.contentTopElevDeg += 4.0f;
+        d = far;
+        CHECK(overlaySubtitleSlotEaseStep(&ease, 49.6f, dt, &d) == 1);
+        CHECK(d.contentBotElevDeg < far.contentBotElevDeg - 3.5f);
+        overlaySubtitleSlotEaseReset(&ease);
+        d = far;
+        CHECK(overlaySubtitleSlotEaseStep(&ease, 49.6f, dt, &d) == 0);
+        CHECK(d.contentBotElevDeg == far.contentBotElevDeg);
+        // Garbage in: no NaN out
+        d = far;
+        overlaySubtitleSlotEaseStep(&ease, NAN, NAN, &d);
+        CHECK(isfinite(d.contentBotElevDeg) && isfinite(d.contentTopElevDeg)
+              && isfinite(d.topElevDeg) && isfinite(d.botElevDeg) && isfinite(d.slotBotElevDeg));
+        CHECK(isfinite(ease.offsetDeg) && isfinite(ease.velDegS));
+    }
+}
 
 // B5 helpers: a signature of what the band texture is drawn from (comment rects and alphas, band
 // width, backing hole), and auto-placement inputs with the real screen / stack clearance
@@ -9427,11 +10004,268 @@ static void testSurroundBandDroppedInFrontOfNearScreen(void) {
     }
 }
 
+// The near-screen fallback through the renderer's own path, frame by frame: the stick's stamp
+// (screenSetDistStamp / screenSetDistRead, what xr_layers.c reads into ctx->screenSetDistM), the
+// latch (overlaySurroundNearStep), the resolve (overlayResolveDanmakuZoneWithSideLatch, with the
+// held head distance still sizing the band), the 200 ms position fade (overlayPosFadeStepEffective)
+// and what is published to Kotlin (the effective position and the latch). Before: the choice read
+// the held head distance at a hard 1.2 m, so at the detent 1 mm of lean gave the strip where
+// Kotlin (reading the palette's 1.2 m) gave the band, 1.3 m leaning in 0.3 m and 1.1 m leaning
+// back 0.3 m swapped them, a screen nudged 1.199/1.201 flickered (fade down to 0.31) and every
+// published swap wiped the comments on screen.
+typedef struct {
+    ScreenSetDist stamp;
+    ScreenViewDist held;
+    int near, seeded;
+    DanmakuStripSideState side;
+    DanmakuPosFadeState fade;
+    int lastPub;
+    int pubChanges;
+    int heldFrames;
+    float minAlpha;
+    int disagree;   // published latch differs from the near flag on the published layout
+    OverlayDanmakuZoneLayout heldLay;
+    int heldNear, hasHeld;
+} NearRun;
+
+static void nearRunInit(NearRun* r) {
+    memset(r, 0, sizeof(*r));
+    overlayStripSideInit(&r->side);
+    overlayPosFadeInit(&r->fade);
+    r->lastPub = -1;
+    r->minAlpha = 1.0f;
+}
+
+// One frame: the screen at distance distM straight ahead of the origin, put there by the stick
+// when stick != 0 (stamped with stickDistM, the distance from the head at adjust start), the
+// head at head. Returns the published effective position.
+static int nearRunFrame(NearRun* r, float distM, int stick, float stickDistM, Vec3 head, int manual) {
+    XrPosef pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.orientation.w = 1.0f;
+    pose.position.z = -distM;
+    if (stick) {
+        screenSetDistStamp(&r->stamp, pose, stickDistM);
+    }
+    float placed = screenSetDistRead(&r->stamp, pose);
+    float heldDist = screenViewDistStep(&r->held, pose, head);
+    overlaySurroundNearStep(&r->near, &r->seeded, placed);
+    OverlayDanmakuZoneConfig c;
+    nearSurroundCfg(&c, heldDist);
+    c.surroundManual = manual;
+    c.surroundElevDeg = -26.0f;
+    c.surroundRadiusM = 0.9f;
+    c.hasScreenNear = 1;
+    c.screenNear = r->near;
+    OverlayDanmakuZoneLayout lay;
+    overlayResolveDanmakuZoneWithSideLatch(&c, &r->side, &lay);
+    int hold = overlayPosFadeStepEffective(&r->fade, lay.effectivePos, 1, 0, 1, 1.0f / 72.0f);
+    // As xr_danmaku.c publishes: the held layout and the state it was resolved with while the
+    // fade holds, else the live ones
+    if (!hold) {
+        r->heldLay = lay;
+        r->heldNear = r->near;
+        r->hasHeld = 1;
+    }
+    const OverlayDanmakuZoneLayout* pubLay = (hold && r->hasHeld) ? &r->heldLay : &lay;
+    int pubNear = (hold && r->hasHeld) ? r->heldNear : r->near;
+    int pub = pubLay->effectivePos;
+    if (hold) r->heldFrames++;
+    if (r->fade.alpha < r->minAlpha) r->minAlpha = r->fade.alpha;
+    if (r->lastPub >= 0 && pub != r->lastPub) r->pubChanges++;
+    r->lastPub = pub;
+    if (!manual) {
+        // What Kotlin reads back agrees with the zone it is handed, every frame
+        int flagged = (pubLay->clampMask & DANMAKU_CLAMP_SURROUND_NEAR) != 0;
+        if (flagged != (pubNear != 0)) r->disagree++;
+        if ((pub == DANMAKU_POS_SURROUND) == (pubNear != 0)) r->disagree++;
+    }
+    return pub;
+}
+
+static void testSurroundNearFallbackReadsWherePutAndIsLatched(void) {
+    const Vec3 o = { 0.0f, 0.0f, 0.0f };
+    CHECK_NEAR(OVERLAY_SURROUND_NEAR_ENTER_M, 1.10f, 1e-6f);
+    CHECK(OVERLAY_SURROUND_NEAR_ENTER_M < OVERLAY_SURROUND_NEAR_SCREEN_M);
+
+    // The latch alone: unseeded it starts on the band's side; in below 1.10 m, out at 1.2 m
+    {
+        int n = 0, sd = 0;
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.1998f) == 0);
+        CHECK(sd == 1);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.1001f) == 0);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.10f) == 0);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.0999f) == 1);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.15f) == 1);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.1998f) == 1);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.1999f) == 0);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.1998f) == 0);
+        CHECK(overlaySurroundNearStep(&n, &sd, 0.9f) == 1);
+        CHECK(overlaySurroundNearStep(&n, &sd, 1.2f) == 0);
+        // Unset or non-finite reads as 3 m (as the radius does): the band
+        CHECK(overlaySurroundNearStep(&n, &sd, 0.0f) == 0);
+        CHECK(overlaySurroundNearStep(&n, &sd, 0.9f) == 1);
+        CHECK(overlaySurroundNearStep(&n, &sd, NAN) == 0);
+        CHECK(overlaySurroundNearStep(NULL, NULL, 0.9f) == 1);
+        // Every float from 1.09 to 1.21 m, out of the strip and back in
+        int bad = 0;
+        for (float d = 1.09f; d < 1.21f; d = nextafterf(d, 2.0f)) {
+            int a = 1, as = 1, b = 0, bs = 1;
+            int fromStrip = overlaySurroundNearStep(&a, &as, d);
+            int fromBand = overlaySurroundNearStep(&b, &bs, d);
+            if (fromStrip != (d < 1.2f - 1e-4f)) bad++;
+            if (fromBand != (d < 1.10f)) bad++;
+        }
+        CHECK(bad == 0);
+        // Without the latch the resolve keeps the stateless 1.2 m reading
+        OverlayDanmakuZoneConfig c;
+        OverlayDanmakuZoneLayout lay;
+        nearSurroundCfg(&c, 1.15f);
+        overlayResolveDanmakuZone(&c, &lay);
+        CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+        c.hasScreenNear = 1;
+        c.screenNear = 0;
+        overlayResolveDanmakuZone(&c, &lay);
+        CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+        CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) == 0);
+        nearSurroundCfg(&c, 2.0f);
+        c.hasScreenNear = 1;
+        c.screenNear = 1;
+        overlayResolveDanmakuZone(&c, &lay);
+        CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+        CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) != 0);
+    }
+
+    // On the 1.2 m detent the stick put it at, with the head off the origin when the stick
+    // started (the origin's distance is then 1.2 m plus the offset) and leaning after: the band
+    {
+        float offs[] = { -0.3f, -0.05f, -0.01f, -0.001f, 0.0f, 0.001f, 0.01f, 0.3f };
+        int notBand = 0;
+        for (int i = 0; i < 8; i++) {
+            for (int fromStrip = 0; fromStrip <= 1; fromStrip++) {
+                NearRun r;
+                nearRunInit(&r);
+                Vec3 head = { 0.0f, 0.0f, offs[i] };
+                if (fromStrip) {
+                    for (int f = 0; f < 60; f++) nearRunFrame(&r, 0.95f, 1, 0.95f, o, 0);
+                    CHECK(r.near == 1);
+                }
+                // The screen goes to 1.2 m from the head at adjust start
+                float originDist = 1.2f - offs[i];
+                nearRunFrame(&r, originDist, 1, 1.2f, head, 0);
+                int pub = DANMAKU_POS_ABOVE;
+                for (int f = 0; f < 120; f++) {
+                    // Leaning about afterwards
+                    Vec3 h = { 0.02f * sinf((float)f * 0.2f), 0.0f, offs[i] - 0.3f * (float)(f % 40) / 40.0f };
+                    pub = nearRunFrame(&r, originDist, 0, 0.0f, h, 0);
+                }
+                if (pub != DANMAKU_POS_SURROUND || r.near != 0) notBand++;
+                CHECK(r.disagree == 0);
+            }
+        }
+        CHECK(notBand == 0);
+        // 1.1999 by the stick from the strip: the band; 1.1998: still the strip
+        NearRun r;
+        nearRunInit(&r);
+        for (int f = 0; f < 30; f++) nearRunFrame(&r, 1.0f, 1, 1.0f, o, 0);
+        for (int f = 0; f < 30; f++) nearRunFrame(&r, 1.1998f, 1, 1.1998f, o, 0);
+        CHECK(r.near == 1);
+        CHECK(r.lastPub == DANMAKU_POS_ABOVE);
+        for (int f = 0; f < 30; f++) nearRunFrame(&r, 1.1999f, 1, 1.1999f, o, 0);
+        CHECK(r.near == 0);
+        CHECK(r.lastPub == DANMAKU_POS_SURROUND);
+        // and from the band, 1.1998 stays the band
+        for (int f = 0; f < 30; f++) nearRunFrame(&r, 1.1998f, 1, 1.1998f, o, 0);
+        CHECK(r.near == 0);
+        CHECK(r.lastPub == DANMAKU_POS_SURROUND);
+    }
+
+    // Scenarios at 72 Hz (the probe's), counting what Kotlin would see change
+    struct { const char* name; int n; int kind; int manual; int maxChanges; int endPos; } sc[] = {
+        { "1.199/1.201 every frame", 720, 0, 0, 0, DANMAKU_POS_SURROUND },
+        { "1.199/1.201 every 10 f", 720, 1, 0, 0, DANMAKU_POS_SURROUND },
+        { "1.199/1.201 every 30 f", 720, 2, 0, 0, DANMAKU_POS_SURROUND },
+        { "stick 1.4 -> 0.9", 72, 3, 0, 1, DANMAKU_POS_ABOVE },
+        { "stick 1.4 -> 0.9 -> 1.4", 144, 4, 0, 2, DANMAKU_POS_SURROUND },
+        { "1.2, sway +-5 cm", 720, 5, 0, 0, DANMAKU_POS_SURROUND },
+        { "1.3, lean 0.3 m in", 216, 6, 0, 0, DANMAKU_POS_SURROUND },
+        { "1.1 from 1.0, lean 0.3 m back", 216, 7, 0, 0, DANMAKU_POS_ABOVE },
+        { "1.15 nudged 1 mm every 5 f", 720, 8, 0, 0, DANMAKU_POS_ABOVE },
+        { "manual, 1.4 -> 0.9 -> 1.4", 144, 4, 1, 0, DANMAKU_POS_SURROUND },
+    };
+    for (unsigned i = 0; i < sizeof(sc) / sizeof(sc[0]); i++) {
+        NearRun r;
+        nearRunInit(&r);
+        int changeFrame[4] = { -1, -1, -1, -1 };
+        int latchFrame[4] = { -1, -1, -1, -1 };
+        float latchDist[4] = { 0 };
+        int prevPub = -1, prevNear = 0;
+        for (int f = 0; f < sc[i].n; f++) {
+            float t = (float)f / 72.0f;
+            float d = 1.2f;
+            int stick = 0;
+            Vec3 head = o;
+            switch (sc[i].kind) {
+            case 0: d = (f & 1) ? 1.199f : 1.201f; stick = 1; break;
+            case 1: d = ((f / 10) & 1) ? 1.199f : 1.201f; stick = 1; break;
+            case 2: d = ((f / 30) & 1) ? 1.199f : 1.201f; stick = 1; break;
+            case 3: d = 1.4f - 0.5f * t; stick = 1; break;
+            case 4: d = f < 72 ? 1.4f - 0.5f * t : 0.9f + 0.5f * (t - 1.0f); stick = 1; break;
+            case 5: d = 1.2f; head.z = -0.05f * sinf(2.0f * 3.14159f * 0.3f * t); break;
+            case 6: d = 1.3f; head.z = t < 1 ? 0.0f : (t < 2 ? -0.3f * (t - 1.0f) : -0.3f); break;
+            case 7: d = f < 10 ? 1.0f : 1.1f; stick = f <= 10;
+                    head.z = t < 1 ? 0.0f : (t < 2 ? 0.3f * (t - 1.0f) : 0.3f); break;
+            case 8: d = 1.15f + 0.001f * (float)((f / 5) & 1); head.z = -0.2f;
+                    if (f == 0) { d = 1.0f; stick = 1; } break;
+            }
+            int pub = nearRunFrame(&r, d, stick, d, head, sc[i].manual);
+            if (prevPub >= 0 && pub != prevPub) {
+                for (int k = 0; k < 4; k++) {
+                    if (changeFrame[k] < 0) { changeFrame[k] = f; break; }
+                }
+            }
+            if (f > 0 && r.near != prevNear) {
+                for (int k = 0; k < 4; k++) {
+                    if (latchFrame[k] < 0) { latchFrame[k] = f; latchDist[k] = d; break; }
+                }
+            }
+            prevPub = pub;
+            prevNear = r.near;
+        }
+        printf("  near fallback %-30s published changes %d (frames %d %d; latch at %.3f %.3f m), held %d, min alpha %.3f\n",
+               sc[i].name, r.pubChanges, changeFrame[0], changeFrame[1], latchDist[0], latchDist[1],
+               r.heldFrames, r.minAlpha);
+        CHECK(r.pubChanges <= sc[i].maxChanges);
+        CHECK(r.disagree == 0);
+        CHECK(r.lastPub == sc[i].endPos);
+        if (sc[i].maxChanges == 0) {
+            CHECK(r.heldFrames == 0);
+            CHECK(r.minAlpha > 0.999f);
+        }
+        if (sc[i].kind == 3 && !sc[i].manual) {
+            // In once the stick has taken it below 1.10 m, published after the one 200 ms fade
+            CHECK(r.pubChanges == 1);
+            CHECK(latchFrame[0] > 0 && latchFrame[1] < 0);
+            CHECK(latchDist[0] < 1.10f && latchDist[0] > 1.10f - 0.01f);
+            CHECK(changeFrame[0] >= latchFrame[0] && changeFrame[0] <= latchFrame[0] + 16);
+        }
+        if (sc[i].kind == 4 && !sc[i].manual) {
+            CHECK(r.pubChanges == 2);
+            CHECK(latchDist[0] < 1.10f && latchDist[0] > 1.10f - 0.01f);
+            CHECK(latchDist[1] >= 1.2f - 1e-4f && latchDist[1] < 1.2f + 0.01f);
+            CHECK(changeFrame[1] >= latchFrame[1] && changeFrame[1] <= latchFrame[1] + 16);
+        }
+    }
+}
+
 int main(void) {
     testBandLevelAtGazeAndThroughPole();
     testSurroundBandDroppedInFrontOfNearScreen();
+    testSurroundNearFallbackReadsWherePutAndIsLatched();
     testSurroundTexYawStepsAndRemapCache();
-    testManualBandAvoidanceFollowsHeldHeadYaw();
+    testManualBandAvoidanceHoldsOverEveryHeadYaw();
+    testManualBandEnvelopeOnTiltedAndOffAxisScreens();
+    testSubtitleUnderDraggedBandHysteresisAndEase();
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
     testSharedCurvedAndChordOverlaySurfaces();

@@ -689,7 +689,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                           float curvature, boolean headLocked,
                                           boolean pointerEnabled, boolean gazeEnabled,
                                           boolean pointerSleep, float[] out);
-    private native void nativeSetScreenPose(long ctx, float[] pose, boolean hasExplicitPitch);
+    private native void nativeSetScreenPose(long ctx, float[] pose, boolean hasExplicitPitch,
+                                            float[] faceRef);
     // The room's assets name the picker cell they belong to, which the native
     // side turns into its own room style
     private native void nativeUploadRoomModel(long ctx, ByteBuffer mesh, int length, int cell);
@@ -4356,7 +4357,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
         boolean hasExplicitPitch = localMedia && prefConfig != null && prefConfig.vrScreenFaceViewer
                 && !EnvironmentIds.isRoomCell(environmentChoice);
-        String encoded = formatSavedPose(inputState, IN_POSE, hasExplicitPitch);
+        String encoded = ScreenReadout.formatSavedPose(inputState, IN_POSE, hasExplicitPitch,
+                inputState, IN_POSE_FACE_REF);
         String key = localMedia
                 ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
                 : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
@@ -4384,11 +4386,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
         float[] pose = new float[POSE_VALUES];
         boolean[] hasExplicitPitch = new boolean[1];
-        if (!parseSavedPose(saved, pose, hasExplicitPitch)) {
+        float[] faceRef = new float[FACE_REF_VALUES + 1];
+        if (!ScreenReadout.parseSavedPose(saved, pose, hasExplicitPitch, faceRef)) {
             return;
         }
 
-        nativeSetScreenPose(nativeCtx, pose, hasExplicitPitch[0]);
+        // Without a saved reference (a pose from an earlier build) native reads it against the
+        // origin, which is what those faced
+        nativeSetScreenPose(nativeCtx, pose, hasExplicitPitch[0],
+                faceRef[FACE_REF_VALUES] != 0.0f
+                        ? java.util.Arrays.copyOf(faceRef, FACE_REF_VALUES) : null);
     }
 
     /**

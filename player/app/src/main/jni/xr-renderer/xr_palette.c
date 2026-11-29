@@ -579,6 +579,19 @@ float paletteRaiseDistMaxExitM(const PaletteState* st) {
     return exitM > enter ? exitM : enter;
 }
 
+float paletteRaiseDistMinEnterM(const PaletteState* st) {
+    float m = paletteRaiseDistMaxEnterM(st) - PALETTE_RAISE_DIST_MIN_WINDOW_M;
+    if (m > PALETTE_RAISE_DIST_MIN_ENTER_M) {
+        m = PALETTE_RAISE_DIST_MIN_ENTER_M;
+    }
+    return m > PALETTE_RAISE_DIST_FLOOR_M ? m : PALETTE_RAISE_DIST_FLOOR_M;
+}
+
+float paletteRaiseDistMinExitM(const PaletteState* st) {
+    float m = paletteRaiseDistMinEnterM(st) - (PALETTE_RAISE_DIST_MIN_ENTER_M - PALETTE_RAISE_DIST_MIN_EXIT_M);
+    return m > SCREEN_HEAD_UI_MIN_M ? m : SCREEN_HEAD_UI_MIN_M;
+}
+
 // A spot that would be behind (or at) a near picture, seen from the head
 static int pastNearScreen(const PaletteState* st, Vec3 pos, Vec3 head) {
     float len = vecLen(vecSub(pos, head));
@@ -1046,13 +1059,13 @@ int paletteRaiseStep(PaletteState* st, const PaletteRaiseIn* in) {
         geomEnterOk = palmOk
                 && gazeDeg <= PALETTE_RAISE_GAZE_ENTER_DEG
                 && normDeg <= PALETTE_RAISE_NORM_ENTER_DEG
-                && distM >= PALETTE_RAISE_DIST_MIN_ENTER_M
+                && distM >= paletteRaiseDistMinEnterM(st)
                 && distM <= paletteRaiseDistMaxEnterM(st);
 
         geomStayOk = palmOk
                 && gazeDeg <= PALETTE_RAISE_GAZE_EXIT_DEG
                 && normDeg <= PALETTE_RAISE_NORM_EXIT_DEG
-                && distM >= PALETTE_RAISE_DIST_MIN_EXIT_M
+                && distM >= paletteRaiseDistMinExitM(st)
                 && distM <= paletteRaiseDistMaxExitM(st);
     }
 

@@ -459,7 +459,7 @@ static void testScreenPickThroughNearScreen(void) {
         CHECK(screenPick(aim, screen, W, H, radius, curved, &pu, &pv));
         CHECK_NEAR(pu, refU, 1e-3);
         CHECK_NEAR(pv, refV, 1e-3);
-        int projectLost = 0;
+        int projectLost = 0, ahead = 0, behind = 0, wrong = 0;
         for (float fwd = 0.25f; fwd <= D + SCREEN_PICK_BACK_M - 0.05f; fwd += 0.01f) {
             aim.position.z = -fwd;
             float u = 0.0f, v = 0.0f;
@@ -470,9 +470,18 @@ static void testScreenPickThroughNearScreen(void) {
             CHECK(screenPick(aim, screen, W, H, radius, curved, &u, &v));
             CHECK_NEAR(u, refU, 1e-3);
             CHECK_NEAR(v, refV, 1e-3);
+            // The ray is drawn from the hand to the hit only while the hit is ahead of it: once
+            // the hand is through the surface, from the hand it ran backwards to the hit
+            Vec3 hitPt = screenPoint(u, v, screen, W, H, radius, curved);
+            float hand = aim.position.z, surf = hitPt.z;
+            int isAhead = beamEndAhead(aim, hitPt);
+            if (isAhead) ahead++;
+            else behind++;
+            if (isAhead != (surf < hand)) wrong++;
         }
         // The plain projection does lose it past the plane, which is the case
         CHECK(projectLost);
+        CHECK(ahead > 5 && behind > 5 && wrong == 0);
 
         // Pointing back at the viewer is not a pick, flat or curved
         XrPosef back = aim;

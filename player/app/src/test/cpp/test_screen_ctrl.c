@@ -2036,15 +2036,23 @@ static void testScreenDragSquaresUpToTheViewer(void) {
         CHECK_NEAR(pose.position.y, 2.0f * sinf(88.0f * deg2rad), 1e-3f);
         checkSquareToHead(pose, head, SCREEN_DRAG_FACE, 0.0f, 1.6f, 0.9f, 0.0f, 0);
         CHECK_NEAR(screenPosePitch(pose.orientation), -SCREEN_LEVEL_PITCH_MAX_RAD, 1e-4f);
-        // Within 5 deg of the zenith the aim's heading is held, so jitter there cannot spin
-        // the screen round the head
-        float heldYaw = lvl.turretYaw;
+        // Near the zenith the heading the screen squares up with is held, so jitter there
+        // cannot spin the screen round the head, and the screen goes no further than the aim
+        float heldYaw = lvl.faceYaw;
+        CHECK(lvl.yawHeld == 1);
         XrPosef nearZenith = grabAim;
         nearZenith.orientation = quatNorm(quatMul(axisAngleQuat(yLocal, 2.0f),
                                                   axisAngleQuat(xLocal, 87.0f * deg2rad)));
-        (void)screenSphereDragLevel(&lvl, start, grabAim, nearZenith, head, head,
-                                    SCREEN_LEVEL_EASE_NS);
-        CHECK_NEAR(lvl.turretYaw, heldYaw, 1e-6f);
+        XrPosef jittered = screenSphereDragLevel(&lvl, start, grabAim, nearZenith, head, head,
+                                                 SCREEN_LEVEL_EASE_NS + frameNs);
+        CHECK_NEAR(lvl.faceYaw, heldYaw, 1e-6f);
+        CHECK(quatAngleBetween(pose.orientation, jittered.orientation) < 1.5f * deg2rad);
+        Vec3 jp = { jittered.position.x - pose.position.x, jittered.position.y - pose.position.y,
+                    jittered.position.z - pose.position.z };
+        Vec3 ahead = { 0.0f, 0.0f, -1.0f };
+        float aimArc = acosf(fminf(1.0f, vecDot(quatRotate(up88.orientation, ahead),
+                                                quatRotate(nearZenith.orientation, ahead))));
+        CHECK(sqrtf(vecDot(jp, jp)) <= 1.4f * 2.0f * aimArc + 1e-4f);
     }
 
     // Let go halfway through the ease: it finishes on its own toward the head as it was at the
@@ -3642,6 +3650,59 @@ static void testDragReviewFixesFaceRefPoleAimLostDetentViewDist(void) {
         moved.position.x = 0.4f;
         float exact = sqrtf(0.4f * 0.4f + 2.7f * 2.7f);
         CHECK_NEAR(screenViewDistStep(&vd, moved, (Vec3){ 0.0f, 0.0f, -0.3f }), exact, 1e-5f);
+        // Second review: a screen nudged by less than the band is carried by the nudge, not
+        // re-seeded to the live head. Before: 1 mm put it at the head's 2.851 m (15 cm at once).
+        {
+            ScreenViewDist nv;
+            memset(&nv, 0, sizeof(nv));
+            XrPosef s3 = reviewFacing((Vec3){ 0.0f, 0.0f, -3.0f }, origin, 0.0f, 0.0f);
+            Vec3 lean = { 0.0f, 0.0f, -0.15f };
+            CHECK_NEAR(screenViewDistStep(&nv, s3, origin), 3.0f, 1e-5f);
+            CHECK_NEAR(screenViewDistStep(&nv, s3, lean), 3.0f, 1e-5f);
+            XrPosef s3n = s3;
+            s3n.position.z -= 0.001f;
+            CHECK_NEAR(screenViewDistStep(&nv, s3n, lean), 3.001f, 1e-5f);
+            // Nudged +-1 mm for 600 frames: it goes with the screen, never towards the head
+            float worstOff = 0.0f;
+            for (int i = 0; i < 600; i++) {
+                XrPosef p = s3;
+                p.position.z -= (i & 1) ? 0.001f : 0.0f;
+                float d = screenViewDistStep(&nv, p, lean);
+                float want = 3.0f + ((i & 1) ? 0.001f : 0.0f);
+                if (fabsf(d - want) > worstOff) worstOff = fabsf(d - want);
+            }
+            CHECK(worstOff < 1e-4f);
+            // Carried 1 m nearer in 1 mm steps: it ends within the band of the live distance
+            float d = 0.0f;
+            for (int i = 1; i <= 1000; i++) {
+                XrPosef p = s3;
+                p.position.z = -3.0f + 0.001f * (float)i;
+                d = screenViewDistStep(&nv, p, lean);
+            }
+            float live = 2.0f - 0.15f;
+            CHECK(d > live);
+            CHECK(d - live <= SCREEN_VIEW_DIST_BAND_FRAC * d + 2e-3f);
+        }
+        // Where the screen was put (ScreenSetDist): the stick's distance while the screen is where
+        // it left it, the origin's once anything else moves it
+        {
+            ScreenSetDist sd;
+            memset(&sd, 0, sizeof(sd));
+            XrPosef put = reviewFacing((Vec3){ 0.0f, 0.0f, -1.25f }, origin, 0.0f, 0.0f);
+            CHECK_NEAR(screenSetDistRead(&sd, put), 1.25f, 1e-5f);
+            screenSetDistStamp(&sd, put, 1.2f);
+            CHECK_NEAR(screenSetDistRead(&sd, put), 1.2f, 1e-6f);
+            XrPosef other = put;
+            other.position.z -= 0.001f;
+            CHECK_NEAR(screenSetDistRead(&sd, other), 1.251f, 1e-5f);
+            CHECK_NEAR(screenSetDistRead(&sd, put), 1.2f, 1e-6f);
+            CHECK_NEAR(screenSetDistRead(NULL, put), 1.25f, 1e-5f);
+            screenSetDistStamp(&sd, put, NAN);
+            CHECK_NEAR(screenSetDistRead(&sd, put), 1.25f, 1e-5f);
+            screenSetDistStamp(&sd, put, 0.0f);
+            CHECK(sd.valid == 0);
+            screenSetDistStamp(NULL, put, 1.2f);
+        }
         // A head right at the screen reads the 0.25 m floor, not 3 m
         XrPosef nearS = reviewFacing((Vec3){ 0.0f, 0.0f, -0.5f }, origin, 0.0f, 0.0f);
         CHECK_NEAR(screenViewDistStep(&vd, nearS, (Vec3){ 0.0f, 0.0f, -0.45f }),
@@ -3659,6 +3720,299 @@ static void testDragReviewFixesFaceRefPoleAimLostDetentViewDist(void) {
                    SCREEN_VIEW_DIST_MIN_M, 1e-6f);
         CHECK_NEAR(screenViewDistStep(NULL, nearS, (Vec3){ NAN, 0.0f, 0.0f }),
                    SCREEN_VIEW_DIST_MIN_M, 1e-6f);
+    }
+}
+
+// Second review, M1: the aim carried past the zenith or the nadir a few degrees to one side.
+// Before: the frame it left the 5 deg hold picked the heading round the wrong way, so the
+// screen jumped up to 133 mm (sphere, 1 m) and 656 mm (hand carry) in one frame and turned up
+// to 88 deg in one frame; wobbling +-4 deg over the zenith for 10 s jumped 80-90 mm (hand
+// 350-566 mm) 4-5 times and restarted the ease 14 times. Now the screen is carried by the aim's
+// own step and turns round at a bounded rate: every frame it moves at most 1.5 times the aim's
+// arc that frame and turns at most 12 deg, d = 0-6 deg, 30-360 deg/s, 72 and 90 Hz, sphere and
+// hand carry, zenith and nadir, FACE and LEVEL.
+static uint32_t poleRand = 1;
+static float poleNoise(void) {
+    poleRand = poleRand * 1664525u + 1013904223u;
+    return (float)(poleRand >> 8) / 16777216.0f - 0.5f;
+}
+
+typedef struct {
+    float worstRatio;
+    float worstTurn;
+    int turns;
+    float headingTravel;
+    int measured;
+} PoleRun;
+
+// wobble 0: the aim pitched from level on past the pole at speedDeg/s, offDeg beside it.
+// wobble 1: up to the pole over 2 s, then 10 s wobbling ampDeg about it offDeg to the side.
+static PoleRun runPolePass(int wobble, int mode, int hz, int hand, float offDeg, float speedDeg,
+                           int nadir, float ampDeg) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 ahead = { 0.0f, 0.0f, -1.0f };
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    PoleRun r = { 0.0f, 0.0f, 0, 0.0f, 0 };
+    int64_t frameNs = 1000000000LL / hz;
+    float dt = 1.0f / (float)hz;
+    XrPosef screen = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f } };
+    screen.orientation = screenComputeFacingOrientation((Vec3){ 0.0f, 0.0f, -1.0f }, head,
+                                                        0.0f, 0.0f, 0.0f);
+    XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+    if (hand) {
+        grabAim.position.x = 0.2f;
+        grabAim.position.y = -0.3f;
+        grabAim.position.z = -0.25f;
+    }
+    grabAim.orientation = axisAngleQuat(yLocal, wobble ? 0.0f : -offDeg * deg2rad);
+    Vec3 lever = { screen.position.x - grabAim.position.x, screen.position.y - grabAim.position.y,
+                   screen.position.z - grabAim.position.z };
+    float leverM = sqrtf(vecDot(lever, lever));
+    ScreenLevel lvl;
+    int64_t now = 1000000000LL;
+    screenLevelBegin(&lvl, mode, screen, grabAim.orientation, head, now);
+    XrPosef prev = screen;
+    Vec3 prevF = quatRotate(grabAim.orientation, ahead);
+    int pending = 0;
+    float placed = 1.0f;
+    int frames = wobble ? 12 * hz : (int)(200.0f / speedDeg * (float)hz) + 1;
+    poleRand = 1;
+    for (int f = 1; f <= frames; f++) {
+        now += frameNs;
+        float t = (float)f * dt;
+        float pitch;
+        float side = offDeg;
+        if (!wobble) {
+            pitch = speedDeg * t;
+        }
+        else if (t < 2.0f) {
+            pitch = 90.0f * t / 2.0f;
+            side = (offDeg + 0.5f * ampDeg) * t / 2.0f;
+        }
+        else {
+            float tt = t - 2.0f;
+            pitch = 90.0f + ampDeg * sinf(2.0f * (float)M_PI * 0.7f * tt) + 0.3f * poleNoise();
+            side = offDeg + 0.5f * ampDeg * cosf(2.0f * (float)M_PI * 0.45f * tt);
+        }
+        if (nadir) {
+            pitch = -pitch;
+        }
+        XrPosef aim = grabAim;
+        aim.orientation = quatMul(axisAngleQuat(xLocal, pitch * deg2rad),
+                                  axisAngleQuat(yLocal, -side * deg2rad));
+        XrPosef pose = prev;
+        if (hand) {
+            screenGrabMoveStepLevel(&lvl, 0, screen, grabAim, aim, head, 1.0f, head, now,
+                                    &pose, &placed);
+        }
+        else {
+            pose = screenSphereDragLevel(&lvl, screen, grabAim, aim, head, head, now);
+        }
+        Vec3 f1 = quatRotate(aim.orientation, ahead);
+        Vec3 c = vecCross(prevF, f1);
+        float arc = leverM * atan2f(sqrtf(vecDot(c, c)), vecDot(prevF, f1));
+        prevF = f1;
+        int measure = !wobble || t >= 2.05f;
+        // On a pass a hand pulling the screen through the head's 0.5 m floor slides it round
+        // the floor's rim (testGrabDragHoldsNearFloorOffTheHead), which is not the pole: those
+        // frames are left out. Wobbling over the head it stays on the floor and is measured.
+        Vec3 pp = { prev.position.x, prev.position.y, prev.position.z };
+        Vec3 cp = { pose.position.x, pose.position.y, pose.position.z };
+        int onFloor = !wobble && (sqrtf(vecDot(pp, pp)) < lvl.floorM + 1e-3f
+                                  || sqrtf(vecDot(cp, cp)) < lvl.floorM + 1e-3f);
+        if (measure && !onFloor) {
+            Vec3 d = vecSub(cp, pp);
+            float ratio = (sqrtf(vecDot(d, d)) - 1e-4f) / fmaxf(arc, 1e-6f);
+            r.worstRatio = fmaxf(r.worstRatio, ratio);
+            r.measured++;
+        }
+        if (measure) {
+            r.worstTurn = fmaxf(r.worstTurn, quatAngleBetween(prev.orientation, pose.orientation));
+            r.headingTravel += fabsf(atan2f(sinf(screenPoseYaw(pose.orientation)
+                                                 - screenPoseYaw(prev.orientation)),
+                                            cosf(screenPoseYaw(pose.orientation)
+                                                 - screenPoseYaw(prev.orientation))));
+            if (lvl.yawPending && !pending) {
+                r.turns++;
+            }
+        }
+        pending = lvl.yawPending;
+        prev = pose;
+    }
+    return r;
+}
+
+static void testDragBesideThePoleStaysContinuous(void) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    const float offs[] = { 0.0f, 1.0f, 2.0f, 3.0f, 4.5f, 6.0f };
+    const float speeds[] = { 30.0f, 90.0f, 180.0f, 360.0f };
+    const int hzs[] = { 72, 90 };
+    const int modes[] = { SCREEN_DRAG_FACE, SCREEN_DRAG_LEVEL };
+    float worstRatio = 0.0f;
+    float worstTurn = 0.0f;
+    int worstTurns = 0;
+    for (int mi = 0; mi < 2; mi++)
+    for (int hi = 0; hi < 2; hi++)
+    for (int hand = 0; hand <= 1; hand++)
+    for (int oi = 0; oi < 6; oi++)
+    for (int si = 0; si < 4; si++)
+    for (int nadir = 0; nadir <= 1; nadir++) {
+        PoleRun r = runPolePass(0, modes[mi], hzs[hi], hand, offs[oi], speeds[si], nadir, 0.0f);
+        CHECK(r.measured > 10);
+        CHECK(r.worstRatio <= 1.5f);
+        CHECK(r.worstTurn <= 12.0f * deg2rad);
+        // One turn round over the pole, a few short ones where the head's bearing swings
+        // fastest beside it, never one per frame
+        CHECK(r.turns <= 4);
+        worstRatio = fmaxf(worstRatio, r.worstRatio);
+        worstTurn = fmaxf(worstTurn, r.worstTurn);
+        worstTurns = r.turns > worstTurns ? r.turns : worstTurns;
+    }
+    printf("  pole pass: worst step %.2f x the aim's arc, worst turn %.2f deg a frame, "
+           "at most %d turn rounds\n", worstRatio, worstTurn / deg2rad, worstTurns);
+
+    // 10 s of wobble over the pole: no step over 1.5 arcs or turn over 12 deg, a bounded number
+    // of turns, and straight through the pole on the sphere the heading never moves
+    const float amps[] = { 0.5f, 1.0f, 2.0f, 4.0f };
+    const float sides[] = { 0.0f, 1.0f, 2.0f, 3.0f, 6.0f };
+    worstRatio = 0.0f;
+    worstTurn = 0.0f;
+    worstTurns = 0;
+    for (int mi = 0; mi < 2; mi++)
+    for (int hi = 0; hi < 2; hi++)
+    for (int hand = 0; hand <= 1; hand++)
+    for (int oi = 0; oi < 5; oi++)
+    for (int ai = 0; ai < 4; ai++)
+    for (int nadir = 0; nadir <= 1; nadir++) {
+        PoleRun r = runPolePass(1, modes[mi], hzs[hi], hand, sides[oi], 0.0f, nadir, amps[ai]);
+        CHECK(r.measured > 99 * hzs[hi] / 10);
+        CHECK(r.worstRatio <= 1.5f);
+        CHECK(r.worstTurn <= 12.0f * deg2rad);
+        CHECK(r.turns <= 8);
+        if (!hand && sides[oi] == 0.0f) {
+            CHECK(r.turns == 0);
+            CHECK(r.headingTravel < 1e-3f);
+        }
+        worstRatio = fmaxf(worstRatio, r.worstRatio);
+        worstTurn = fmaxf(worstTurn, r.worstTurn);
+        worstTurns = r.turns > worstTurns ? r.turns : worstTurns;
+    }
+    printf("  pole wobble: worst step %.2f x the aim's arc, worst turn %.2f deg a frame, "
+           "at most %d turn rounds in 10 s\n", worstRatio, worstTurn / deg2rad, worstTurns);
+}
+
+// Second review, S1: a saved placement comes back exactly as it was last seen. Drags square the
+// screen to the live head, so the restore re-aiming it at the origin swung it on every launch
+// (14.8 deg at 0.6 m with the head 0.15 m right, 40.6 deg at worst). The reference it was squared
+// to is saved with it, so the first Height nudge after the restart moves it no more than it
+// would have before; old placements (saved by main, facing the origin, no reference) restore
+// unchanged.
+static void testRestoreKeepsTheSavedPoseAndFaceRef(void) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    const float tiltMax = 0.6981f;
+    Vec3 origin = { 0.0f, 0.0f, 0.0f };
+    const Vec3 heads[] = { { 0.3f, 0.0f, 0.0f }, { 0.0f, -0.35f, 0.2f }, { -0.4f, 0.1f, 0.1f },
+                           { 0.15f, 0.05f, 0.05f } };
+    const float dists[] = { 0.6f, 1.0f, 2.0f };
+    float worstBefore = 0.0f;
+    for (int k = 0; k < 4; k++) {
+        for (int j = 0; j < 3; j++) {
+            Vec3 h = heads[k];
+            float d = dists[j];
+            Vec3 sp = { h.x + 0.2f * d, h.y + 0.25f * d, h.z - d };
+            for (int ti = 0; ti < 2; ti++) {
+                float tilt = ti ? 8.0f * deg2rad : 0.0f;
+                XrPosef saved = { screenComputeFacingOrientation(sp, h, tilt, 0.0f, 0.0f),
+                                  { sp.x, sp.y, sp.z } };
+                // Before: re-aimed at the origin
+                XrPosef old = saved;
+                float oldTilt = 0.0f;
+                screenRestorePoseOrientation(&old, origin, 1, 1, tiltMax, &oldTilt);
+                worstBefore = fmaxf(worstBefore,
+                                    quatAngleBetween(saved.orientation, old.orientation));
+                // Now: exactly the saved pose, the tilt read against the saved reference
+                XrPosef back = saved;
+                float tiltBack = -1.0f;
+                Vec3 ref = { 9.0f, 9.0f, 9.0f };
+                screenRestoreSavedPose(&back, 1, 1, 1, h, tiltMax, &tiltBack, &ref);
+                CHECK(memcmp(&back, &saved, sizeof(saved)) == 0);
+                CHECK_NEAR(tiltBack, tilt, 1e-4f);
+                CHECK_NEAR(ref.x, h.x, 0.0f);
+                CHECK_NEAR(ref.y, h.y, 0.0f);
+                CHECK_NEAR(ref.z, h.z, 0.0f);
+                // A Height nudge after the restart turns it no more than it would have before
+                XrPosef nudged = back;
+                float nudgeTilt = tiltBack;
+                screenCogApplyHeightY(&nudged, ref, 1, back.position.y + 0.01f, &nudgeTilt);
+                XrPosef live = saved;
+                float liveTilt = tilt;
+                screenCogApplyHeightY(&live, h, 1, saved.position.y + 0.01f, &liveTilt);
+                CHECK(quatAngleBetween(nudged.orientation, live.orientation) < 1e-4f);
+                CHECK(quatAngleBetween(nudged.orientation, back.orientation) < 1.5f * deg2rad);
+            }
+        }
+    }
+    CHECK(worstBefore > 14.0f * deg2rad);
+    printf("  restore: before turned the screen up to %.1f deg, now 0\n", worstBefore / deg2rad);
+
+    // Old placements, saved by main facing the origin with a cog Tilt and no reference: the
+    // same orientation main restores, the same Tilt read, the reference the origin
+    for (int ti = -1; ti <= 1; ti++) {
+        Vec3 sp = { 0.4f, 0.3f, -1.8f };
+        float tilt = (float)ti * 10.0f * deg2rad;
+        XrPosef saved = { screenComputeFacingOrientation(sp, origin, tilt, 0.0f, 0.0f),
+                          { sp.x, sp.y, sp.z } };
+        XrPosef mainWay = saved;
+        float mainTilt = 0.0f;
+        screenRestorePoseOrientation(&mainWay, origin, 1, 1, tiltMax, &mainTilt);
+        XrPosef back = saved;
+        float tiltBack = 0.0f;
+        Vec3 ref = { 1.0f, 1.0f, 1.0f };
+        Vec3 none = { 0.0f, 0.0f, 0.0f };
+        screenRestoreSavedPose(&back, 1, 1, 0, none, tiltMax, &tiltBack, &ref);
+        // Main's own re-aim gives its saved pose back to within its float round trip (0.04 deg
+        // at -10 deg Tilt)
+        CHECK(quatAngleBetween(back.orientation, mainWay.orientation) < 0.1f * deg2rad);
+        CHECK(memcmp(&back, &saved, sizeof(saved)) == 0);
+        CHECK_NEAR(tiltBack, mainTilt, 1e-5f);
+        CHECK_NEAR(ref.x * ref.x + ref.y * ref.y + ref.z * ref.z, 0.0f, 0.0f);
+    }
+    // Legacy data without the explicit pitch flag is re-derived as it always was, against the
+    // origin whatever reference came with it
+    {
+        Vec3 sp = { 0.0f, 0.5f, -2.0f };
+        XrPosef saved = { { 0.0f, 0.0f, 0.0f, 1.0f }, { sp.x, sp.y, sp.z } };
+        XrPosef mainWay = saved;
+        float mainTilt = 0.0f;
+        screenRestorePoseOrientation(&mainWay, origin, 1, 0, tiltMax, &mainTilt);
+        XrPosef back = saved;
+        float tiltBack = 5.0f;
+        Vec3 ref = { 1.0f, 1.0f, 1.0f };
+        Vec3 bogus = { 0.3f, 0.0f, 0.0f };
+        screenRestoreSavedPose(&back, 1, 0, 1, bogus, tiltMax, &tiltBack, &ref);
+        CHECK(memcmp(&back, &mainWay, sizeof(back)) == 0);
+        CHECK_NEAR(tiltBack, mainTilt, 0.0f);
+        CHECK_NEAR(ref.x, 0.0f, 0.0f);
+    }
+    // Face viewer off: nothing changes; a reference that is not finite reads as the origin
+    {
+        XrPosef saved = { quatNorm(axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, 0.4f)),
+                          { 0.2f, 0.1f, -1.5f } };
+        XrPosef back = saved;
+        float tiltBack = 0.25f;
+        Vec3 ref = { 1.0f, 1.0f, 1.0f };
+        Vec3 h = { 0.1f, 0.0f, 0.0f };
+        screenRestoreSavedPose(&back, 0, 1, 1, h, tiltMax, &tiltBack, &ref);
+        CHECK(memcmp(&back, &saved, sizeof(saved)) == 0);
+        CHECK_NEAR(tiltBack, 0.25f, 0.0f);
+        CHECK_NEAR(ref.x, 0.1f, 0.0f);
+        Vec3 bad = { NAN, 0.0f, 0.0f };
+        screenRestoreSavedPose(&back, 1, 1, 1, bad, tiltMax, &tiltBack, &ref);
+        CHECK_NEAR(ref.x, 0.0f, 0.0f);
+        CHECK(isfinite(tiltBack));
+        screenRestoreSavedPose(NULL, 1, 1, 1, h, tiltMax, NULL, NULL);
     }
 }
 
@@ -3696,5 +4050,7 @@ int main(void) {
     testGrabDragHoldsNearFloorOffTheHead();
     testHeadUiStaysInFrontOfNearScreen();
     testDragReviewFixesFaceRefPoleAimLostDetentViewDist();
+    testDragBesideThePoleStaysContinuous();
+    testRestoreKeepsTheSavedPoseAndFaceRef();
     return checksDone("xr_screen_ctrl");
 }

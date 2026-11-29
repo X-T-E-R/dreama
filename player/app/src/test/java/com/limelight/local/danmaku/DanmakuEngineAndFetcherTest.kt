@@ -1932,6 +1932,161 @@ class DanmakuEngineAndFetcherTest {
     }
 
     @Test
+    fun nearScreenFallbackIsNativesLatchAndCarriesCommentsOverTheSwap() {
+        // Second review M2/S3: native chose band or strip from the held head distance, Kotlin from
+        // the palette's distance, so on the 1.2 m detent 1 mm of lean gave native the strip and
+        // Kotlin the band; and every swap native published wiped the comments on screen. Now
+        // native latches where the screen was put (in below 1.10 m, out at 1.2 m), publishes it
+        // (slot 30) and Kotlin takes it from there; a swap native makes carries comments over.
+        val vFov = DanmakuDepthMath.verticalFovDeg(50.0f, 16.0f / 9.0f)
+        val s = DanmakuSettings(position = DanmakuPosition.SURROUND, rows = 2, sizeTier = TextSizeTier.MEDIUM)
+        fun resolve(d: Float, near: Boolean?) = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = vFov,
+            area = s.area,
+            fontDeg = s.fontAngularDeg(),
+            requestedOverhangDeg = s.overhangDeg,
+            requestedGapDeg = s.gapDeg,
+            requestedRows = s.rows,
+            screenDistM = d,
+            screenNear = near,
+        )
+        // The published state wins over Kotlin's distance either way; without one, the old reading
+        for (d in floatArrayOf(0.9f, 1.0999f, 1.15f, 1.1998f, 1.1999f, 1.2f, 1.3f, 3.0f)) {
+            val band = resolve(d, false)
+            assertEquals("d=$d", DanmakuPosition.SURROUND, band.effectivePos)
+            assertEquals("d=$d", 0, band.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR)
+            val strip = resolve(d, true)
+            assertEquals("d=$d", DanmakuPosition.ABOVE, strip.effectivePos)
+            assertTrue("d=$d", (strip.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+            assertEquals("d=$d", DanmakuDepthMath.surroundAutoTooNear(d), resolve(d, null).effectivePos != DanmakuPosition.SURROUND)
+            assertEquals(
+                "d=$d",
+                DanmakuDepthMath.computeDepthBands(0.0f, s.copy(position = DanmakuPosition.ABOVE), d),
+                DanmakuDepthMath.computeDepthBands(0.0f, s, d, screenNear = true),
+            )
+            assertEquals(
+                "d=$d",
+                DanmakuDepthMath.surroundNearFallbackPos(DanmakuPosition.SURROUND, false, d, false),
+                DanmakuPosition.SURROUND,
+            )
+        }
+        // A band the user placed is never swapped
+        assertEquals(
+            DanmakuPosition.SURROUND,
+            DanmakuDepthMath.surroundNearFallbackPos(DanmakuPosition.SURROUND, true, 0.9f, true),
+        )
+        assertEquals(
+            DanmakuPosition.ABOVE,
+            DanmakuDepthMath.surroundNearFallbackPos(DanmakuPosition.ABOVE, false, 3.0f, false),
+        )
+
+        fun nativeOf(near: Boolean, settings: DanmakuSettings = s): NativeDanmakuResolvedLayout {
+            val lay = resolve(1.2f, near)
+            return NativeDanmakuResolvedLayout(
+                layout = lay,
+                liveDrag = false,
+                reqPos = DanmakuPosition.SURROUND,
+                reqArea = settings.area,
+                reqRows = settings.rows,
+                reqFontDeg = settings.fontAngularDeg(),
+                reqOverhangDeg = settings.overhangDeg,
+                reqGapDeg = settings.gapDeg,
+                reqSurroundManual = false,
+                screenNear = near,
+            )
+        }
+
+        // The JNI contract carries it in slot 30; an array of the old 30 floats is refused
+        assertEquals(31, NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+        for (near in listOf(false, true)) {
+            val n = nativeOf(near)
+            val buf = FloatArray(NativeDanmakuResolvedLayout.NATIVE_FLOAT_COUNT)
+            val l = n.layout
+            buf[0] = l.effectivePos.nativeCode.toFloat(); buf[1] = l.rows.toFloat(); buf[2] = l.trackCount.toFloat()
+            buf[3] = l.widthDeg; buf[4] = l.overhangDeg; buf[5] = l.minWidthDeg; buf[6] = l.maxWidthDeg
+            buf[7] = l.topElevDeg; buf[8] = l.botElevDeg; buf[9] = l.heightDeg; buf[10] = l.gapDeg
+            buf[11] = l.featherDeg; buf[12] = if (l.isViewerCylinder) 1.0f else 0.0f
+            buf[13] = l.clampMask.toFloat(); buf[14] = l.picOverlapTopFrac; buf[15] = l.picOverlapBotFrac
+            buf[16] = l.texW.toFloat(); buf[17] = l.texH.toFloat(); buf[18] = l.texMarginV
+            buf[19] = if (l.surroundManual) 1.0f else 0.0f; buf[20] = l.surroundAzOffsetDeg
+            buf[21] = l.surroundRadiusM; buf[22] = 0.0f
+            buf[23] = DanmakuPosition.SURROUND.nativeCode.toFloat(); buf[24] = s.area.ordinal.toFloat()
+            buf[25] = s.rows.toFloat(); buf[26] = s.fontAngularDeg(); buf[27] = s.overhangDeg
+            buf[28] = s.gapDeg; buf[29] = 0.0f
+            buf[30] = if (near) 1.0f else 0.0f
+            val decoded = NativeDanmakuResolvedLayout.fromNativeArray(buf)
+            assertNotNull(decoded)
+            assertEquals(near, decoded!!.screenNear)
+            assertTrue(decoded.matches(s))
+            assertNull(NativeDanmakuResolvedLayout.fromNativeArray(buf.copyOf(30)))
+        }
+
+        // The engine at Kotlin's own 1.2 m (where it read the band) while native has the strip
+        val clock = VirtualClock(0L)
+        val eng = DanmakuEngine(clock, deferSlotRelease = true)
+        eng.updateScreenContext(50.0f, 16.0f / 9.0f, 1.2f, stereoActive = false, StereoSourceFormat.AUTO, 0.0f)
+        eng.updateSettings(s)
+        assertEquals(DanmakuPosition.SURROUND, eng.computeZoneLayout().effectivePos)
+        eng.applyNativeResolvedLayout(nativeOf(false))
+        eng.ingestWindowItems(
+            listOf(
+                DanmakuRawItem(1L, 100L, "lane-0", mode = DanmakuMode.SCROLL, windowIndex = 0),
+                DanmakuRawItem(2L, 100L, "lane-1", mode = DanmakuMode.SCROLL, windowIndex = 0),
+            ),
+            windowIndex = 0,
+        )
+        eng.step(0L)
+        clock.advance(100L)
+        eng.step(100L).newlySpawned.forEach { it.rasterized = true }
+        val before = eng.activeItems.map { it.runtimeId }.toSet()
+        assertEquals(2, before.size)
+
+        // Native swaps to the strip: the comments are carried over (before: all wiped)
+        assertTrue(eng.applyNativeResolvedLayout(nativeOf(true)))
+        val strip = eng.computeLayoutMetrics()
+        assertEquals(DanmakuPosition.ABOVE, strip.effectivePos)
+        val carried = eng.activeItems.filter { it.trackIndex < strip.scrollTrackCount }.map { it.runtimeId }.toSet()
+        assertEquals(eng.activeItems.map { it.runtimeId }.toSet(), carried)
+        assertEquals(before.filter { id -> eng.activeItems.any { it.runtimeId == id } }.toSet(), carried)
+        assertTrue("carried over, not wiped", carried.isNotEmpty())
+        val stripBands = eng.computeCurrentDepthBands()
+        assertEquals(DanmakuDepthMath.computeDepthBands(0.0f, s.copy(position = DanmakuPosition.ABOVE), 1.2f), stripBands)
+        for (it in eng.activeItems) {
+            assertEquals(stripBands.phiFor(it.layerBand), it.fixedPhiDeg, 1e-6f)
+            val pad = strip.zoneHeightDeg + DanmakuDepthMath.ZONE_TEX_MARGIN_DEG * strip.stripScale
+            val fs = if (stripBands.appliedSpreadPct > 0.1f) it.layerBand.fontScale() else 1.0f
+            assertEquals(strip.pitchDeg * fs, it.hNormInArea * pad, 1e-3f)
+        }
+
+        // A request native has not resolved yet (rows 3) is resolved with native's state, not
+        // Kotlin's 1.2 m: still the strip
+        val s3 = s.copy(rows = 3)
+        eng.updateSettings(s3)
+        val pending = eng.computeZoneLayout()
+        assertEquals(DanmakuPosition.ABOVE, pending.effectivePos)
+        assertTrue((pending.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+        eng.updateSettings(s)
+        assertEquals(DanmakuPosition.ABOVE, eng.computeZoneLayout().effectivePos)
+        assertTrue(eng.applyNativeResolvedLayout(nativeOf(false)))
+
+        // And back to the band, still carried
+        val band = eng.computeLayoutMetrics()
+        assertEquals(DanmakuPosition.SURROUND, band.effectivePos)
+        assertTrue(eng.activeItems.isNotEmpty())
+        assertTrue(eng.activeItems.all { it.runtimeId in carried && it.trackIndex < band.scrollTrackCount })
+        val bandBands = eng.computeCurrentDepthBands()
+        for (it in eng.activeItems) {
+            assertEquals(bandBands.phiFor(it.layerBand), it.fixedPhiDeg, 1e-6f)
+        }
+
+        // The user choosing another position still starts a fresh zone
+        eng.updateSettings(s.copy(position = DanmakuPosition.BELOW))
+        assertTrue(eng.activeItems.none { !it.isPreview })
+    }
+
+    @Test
     fun automaticSurroundBandInFrontOfNearScreenFallsBackToAboveStripLikeNative() {
         // The automatic band keeps its 0.8 m minimum radius, so in front of a screen nearer than
         // 1.2 m it would sit less than the 0.4 m margin in front of the picture (behind it below

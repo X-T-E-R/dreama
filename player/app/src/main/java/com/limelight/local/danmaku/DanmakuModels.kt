@@ -157,6 +157,12 @@ data class NativeDanmakuResolvedLayout(
     val reqOverhangDeg: Float,
     val reqGapDeg: Float,
     val reqSurroundManual: Boolean,
+    /**
+     * Native's latched near-screen state (overlaySurroundNearStep, from where the screen was put
+     * and never the head's distance): what an automatic SURROUND request falls back on. Kotlin
+     * takes it from here rather than reading its own distance, so the two cannot disagree.
+     */
+    val screenNear: Boolean = false,
 ) {
     fun matchesRequest(
         pos: DanmakuPosition,
@@ -194,7 +200,7 @@ data class NativeDanmakuResolvedLayout(
     )
 
     companion object {
-        const val NATIVE_FLOAT_COUNT = 30
+        const val NATIVE_FLOAT_COUNT = 31
 
         @JvmStatic
         fun fromNativeArray(buf: FloatArray): NativeDanmakuResolvedLayout? {
@@ -236,6 +242,7 @@ data class NativeDanmakuResolvedLayout(
                 reqOverhangDeg = buf[27],
                 reqGapDeg = buf[28],
                 reqSurroundManual = buf[29] >= 0.5f,
+                screenNear = buf[30] >= 0.5f,
             )
         }
     }
@@ -579,10 +586,22 @@ object DanmakuDepthMath {
         return d < SURROUND_NEAR_SCREEN_M - 1e-4f
     }
 
-    /** The position the zone resolves to before any strip side fallback (mirrors native resolve). */
+    /**
+     * The position the zone resolves to before any strip side fallback (mirrors native resolve).
+     * [screenNear] is native's latched near-screen state where native has published one; only
+     * without it (no renderer yet) does the stateless reading of [screenDistM] stand in.
+     */
     @JvmStatic
-    fun surroundNearFallbackPos(requestedPos: DanmakuPosition, surroundManual: Boolean, screenDistM: Float): DanmakuPosition =
-        if (requestedPos == DanmakuPosition.SURROUND && !surroundManual && surroundAutoTooNear(screenDistM)) {
+    @JvmOverloads
+    fun surroundNearFallbackPos(
+        requestedPos: DanmakuPosition,
+        surroundManual: Boolean,
+        screenDistM: Float,
+        screenNear: Boolean? = null,
+    ): DanmakuPosition =
+        if (requestedPos == DanmakuPosition.SURROUND && !surroundManual &&
+            (screenNear ?: surroundAutoTooNear(screenDistM))
+        ) {
             DanmakuPosition.ABOVE
         } else {
             requestedPos
@@ -915,10 +934,12 @@ object DanmakuDepthMath {
 
     /** Exact §6.13 percentage depth model + INSIDE cap + auto push + 3-step clamp matching C bit-for-bit. */
     @JvmStatic
+    @JvmOverloads
     fun computeDepthBands(
         contentPhiDeg: Float,
         settings: DanmakuSettings,
         screenDistM: Float,
+        screenNear: Boolean? = null,
     ): DanmakuDepthBands {
         // Native computes the layers for the resolved position, so an automatic band in front of a
         // near screen is layered as the ABOVE strip it falls back to
@@ -928,7 +949,7 @@ object DanmakuDepthMath {
             floatPct = settings.floatPct.toFloat(),
             spreadPct = settings.spreadPct(),
             screenDistM = screenDistM,
-            position = surroundNearFallbackPos(settings.position, settings.surroundManual, screenDistM),
+            position = surroundNearFallbackPos(settings.position, settings.surroundManual, screenDistM, screenNear),
             debugLiftInsideCap = settings.debugLiftInsideCap,
         )
         if (settings.position == DanmakuPosition.SURROUND && settings.surroundManual) {
@@ -1181,6 +1202,7 @@ object DanmakuDepthMath {
         surroundRadiusM: Float = SURROUND_RADIUS_MAX_M,
         screenCurved: Boolean = false,
         screenRadiusM: Float = 0.0f,
+        screenNear: Boolean? = null,
     ): DanmakuZoneLayout {
         val sFov = screenFovDeg.coerceIn(12.0f, 110.0f)
         val vFov = if (screenVFovDeg > 2.0f) screenVFovDeg else verticalFovDeg(sFov, 16.0f / 9.0f)
@@ -1190,10 +1212,11 @@ object DanmakuDepthMath {
         // uses world elevation limits (+55 deg above / -50 deg below) against the possibly tilted screen.
         val elev = screenCenterElevDeg.coerceIn(-85.0f, 85.0f)
         val effPitch = (screenPitchDeg ?: -elev).coerceIn(-85.0f, 85.0f)
-        // Automatic SURROUND in front of a screen nearer than 1.2 m resolves as the ABOVE strip
-        // flagged DANMAKU_CLAMP_SURROUND_NEAR (native overlayResolveDanmakuZoneWithSideLatch)
+        // Automatic SURROUND in front of a near screen resolves as the ABOVE strip flagged
+        // DANMAKU_CLAMP_SURROUND_NEAR (native overlayResolveDanmakuZoneWithSideLatch), by native's
+        // latched state where it has published one
         val surroundNear = requestedPos == DanmakuPosition.SURROUND &&
-            surroundNearFallbackPos(requestedPos, surroundManual, screenDistM) != DanmakuPosition.SURROUND
+            surroundNearFallbackPos(requestedPos, surroundManual, screenDistM, screenNear) != DanmakuPosition.SURROUND
         if (requestedPos == DanmakuPosition.SURROUND && !surroundNear) {
             val r = requestedRows.coerceIn(1, 5)
             val center: Float

@@ -623,6 +623,7 @@ class PaletteController(
             surroundRadiusM = global.dmSurroundRadiusM,
             screenCurved = effCurved,
             screenRadiusM = screenRadiusM,
+            screenNear = nativeLay?.screenNear,
         )
     }
 
@@ -634,6 +635,7 @@ class PaletteController(
             contentPhiDeg = effContent,
             settings = DanmakuSettings.fromGlobalPalette(global),
             screenDistM = global.screenDistM,
+            screenNear = nativeDanmakuLayout?.screenNear,
         )
     }
 
