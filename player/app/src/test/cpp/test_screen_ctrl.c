@@ -1735,12 +1735,16 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
 
     // 1. Continuous sphere drag upward to +40 deg with faceViewer ON:
     //    normal continuously points at headPos with zero roll, distance stays 3.0 m.
+    //    The start pose already faces the head square, so there is nothing to ease out.
     XrPosef dragged = startScreen;
+    ScreenLevel lvl;
+    screenLevelBegin(&lvl, SCREEN_DRAG_FACE, startScreen, grabAim.orientation, head, 0);
     for (int deg = 10; deg <= 40; deg += 10) {
         XrPosef curAim = grabAim;
         // Positive rotation around +X pitches aim -Z upward to +Y!
         curAim.orientation = axisAngleQuat(xLocal, (float)deg * deg2rad);
-        dragged = screenSphereDragFacing(startScreen, grabAim, curAim, head, 0.0f, 0.0f, 1);
+        dragged = screenSphereDragLevel(&lvl, startScreen, grabAim, curAim, head, head,
+                                        (int64_t)deg * 11000000LL);
         float d = sqrtf(dragged.position.x * dragged.position.x
                         + dragged.position.y * dragged.position.y
                         + dragged.position.z * dragged.position.z);
@@ -1760,8 +1764,9 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
     XrPosef barMoved = startScreen;
     float placedDist = 3.0f;
     Vec3 carryUp = { 0.0f, 1.0f, 0.0f }; // +2.0 m up (scale 2.0)
-    screenGrabMoveStepFacing(1, startScreen, grabAim, grabAim, carryUp, 2.0f,
-                             head, 0.0f, 0.0f, 1, &barMoved, &placedDist);
+    screenLevelBegin(&lvl, SCREEN_DRAG_FACE, startScreen, grabAim.orientation, head, 0);
+    screenGrabMoveStepLevel(&lvl, 1, startScreen, grabAim, grabAim, carryUp, 2.0f,
+                            head, 11000000LL, &barMoved, &placedDist);
     Vec3 barPos = { barMoved.position.x, barMoved.position.y, barMoved.position.z };
     Vec3 barN = quatRotate(barMoved.orientation, zLocal);
     Vec3 barR = quatRotate(barMoved.orientation, xLocal);
@@ -1815,17 +1820,287 @@ static void testG2DragSequenceSaveRestoreRecentreAndSettingOff(void) {
     // 5. Setting OFF: sphere drag & move-bar drag keep screen strictly vertical (old behavior)
     XrPosef aimUp40 = grabAim;
     aimUp40.orientation = axisAngleQuat(xLocal, 40.0f * deg2rad);
-    XrPosef draggedOff = screenSphereDragFacing(startScreen, grabAim, aimUp40, head, 0.0f, 0.0f, 0);
+    screenLevelBegin(&lvl, SCREEN_DRAG_LEVEL, startScreen, grabAim.orientation, head, 0);
+    XrPosef draggedOff = screenSphereDragLevel(&lvl, startScreen, grabAim, aimUp40, head, head,
+                                               11000000LL);
     CHECK_NEAR(draggedOff.position.y, 3.0f * sinf(40.0f * deg2rad), 1e-3f);
     Vec3 nOff = quatRotate(draggedOff.orientation, zLocal);
     CHECK_NEAR(nOff.y, 0.0f, 1e-5f);
     CHECK_NEAR(nOff.z, 1.0f, 1e-4f);
 
     XrPosef barMovedOff = startScreen;
-    screenGrabMoveStepFacing(1, startScreen, grabAim, grabAim, carryUp, 2.0f,
-                             head, 0.0f, 0.0f, 0, &barMovedOff, &placedDist);
+    screenLevelBegin(&lvl, SCREEN_DRAG_LEVEL, startScreen, grabAim.orientation, head, 0);
+    screenGrabMoveStepLevel(&lvl, 1, startScreen, grabAim, grabAim, carryUp, 2.0f,
+                            head, 11000000LL, &barMovedOff, &placedDist);
     Vec3 barNOff = quatRotate(barMovedOff.orientation, zLocal);
     CHECK_NEAR(barNOff.y, 0.0f, 1e-5f);
+}
+
+// Angle between two orientations, radians
+static float quatAngleBetween(XrQuaternionf a, XrQuaternionf b) {
+    XrQuaternionf d = quatMul(quatConj(a), b);
+    float w = fabsf(d.w);
+    return 2.0f * acosf(w > 1.0f ? 1.0f : w);
+}
+
+// The screen as the viewer sees it: square to the head with no roll. Its normal points at the
+// head (FACE) or level at it (LEVEL, pitch held), its left and right edges sit at one height
+// and one distance from the head, flat or curved.
+static void checkSquareToHead(XrPosef pose, Vec3 head, int mode, float heldPitch,
+                              float width, float height, float radius, int curved) {
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+    Vec3 pos = { pose.position.x, pose.position.y, pose.position.z };
+    Vec3 n = quatRotate(pose.orientation, zLocal);
+    Vec3 r = quatRotate(pose.orientation, xLocal);
+    Vec3 toHead = vecNorm(vecSub(head, pos));
+    CHECK_NEAR(r.y, 0.0f, 1e-5f);
+    CHECK_NEAR(screenPoseRoll(pose.orientation), 0.0f, 1e-4f);
+    // Horizontally the normal always points at the head
+    float nh = sqrtf(n.x * n.x + n.z * n.z);
+    float th = sqrtf(toHead.x * toHead.x + toHead.z * toHead.z);
+    CHECK_NEAR((n.x * toHead.x + n.z * toHead.z) / (nh * th), 1.0f, 1e-5f);
+    if (mode == SCREEN_DRAG_FACE) {
+        float want = screenAutoFacingPitch(pos, head);
+        if (want > SCREEN_LEVEL_PITCH_MAX_RAD) {
+            want = SCREEN_LEVEL_PITCH_MAX_RAD;
+        }
+        if (want < -SCREEN_LEVEL_PITCH_MAX_RAD) {
+            want = -SCREEN_LEVEL_PITCH_MAX_RAD;
+        }
+        CHECK_NEAR(screenPosePitch(pose.orientation), want, 1e-4f);
+        if (fabsf(want) < SCREEN_LEVEL_PITCH_MAX_RAD) {
+            CHECK_NEAR(vecDot(n, toHead), 1.0f, 1e-5f);
+        }
+    }
+    else {
+        CHECK_NEAR(screenPosePitch(pose.orientation), heldPitch, 1e-4f);
+    }
+    Vec3 left = screenPoint(0.0f, 0.5f, pose, width, height, radius, curved);
+    Vec3 right = screenPoint(1.0f, 0.5f, pose, width, height, radius, curved);
+    CHECK_NEAR(left.y, right.y, 1e-4f);
+    float dl = sqrtf(vecDot(vecSub(left, head), vecSub(left, head)));
+    float dr = sqrtf(vecDot(vecSub(right, head), vecSub(right, head)));
+    CHECK_NEAR(dl, dr, 1e-3f);
+}
+
+// Report 1: the screen faces the viewer while it is dragged and after it is let go. Any drag
+// (sphere or bar, controller rolled, pitched or turned right round) leaves it with no roll and
+// its normal at the live head within the pitch clamp, in FACE and LEVEL, flat and curved, with
+// the head on the origin (world or head locked) or moved off it. Void and passthrough are the
+// same case (neither is a room); a room pins the screen to its wall and is never dragged.
+static void testScreenDragSquaresUpToTheViewer(void) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    const int64_t frameNs = 11111111LL;
+    Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
+    Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
+    Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
+
+    CHECK(screenDragOrientMode(1, 0, 1) == SCREEN_DRAG_FACE);
+    CHECK(screenDragOrientMode(1, 0, 0) == SCREEN_DRAG_LEVEL);
+    CHECK(screenDragOrientMode(1, 1, 1) == SCREEN_DRAG_LEVEL);
+    CHECK(screenFaceViewerActive(1, 1, 1) == 0);
+
+    Vec3 heads[2] = { { 0.0f, 0.0f, 0.0f }, { 0.25f, -0.35f, 0.3f } };
+    for (int mode = SCREEN_DRAG_LEVEL; mode <= SCREEN_DRAG_FACE; mode++) {
+        for (int curved = 0; curved <= 1; curved++) {
+            for (int hi = 0; hi < 2; hi++) {
+                Vec3 head = heads[hi];
+                float width = 2.4f, height = 1.35f, radius = curved ? 3.0f : 0.0f;
+                // Picked up turned off square: a cog Tilt of 12 deg and a Rotate of 30 deg
+                XrPosef start = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.3f, 0.4f, -3.0f } };
+                start.orientation = quatNorm(quatMul(
+                        axisAngleQuat(yLocal, -5.0f * deg2rad),
+                        quatMul(axisAngleQuat(xLocal, 12.0f * deg2rad),
+                                axisAngleQuat(zLocal, 30.0f * deg2rad))));
+                float heldPitch = screenPosePitch(start.orientation);
+                // The controller is held rolled 35 deg and pitched down 10 deg
+                XrPosef grabAim = { quatNorm(quatMul(axisAngleQuat(xLocal, -10.0f * deg2rad),
+                                                     axisAngleQuat(zLocal, 35.0f * deg2rad))),
+                                    { 0.2f, -0.3f, -0.35f } };
+
+                for (int bar = 0; bar <= 1; bar++) {
+                    ScreenLevel lvl;
+                    screenLevelBegin(&lvl, mode, start, grabAim.orientation, head, 0);
+                    XrPosef pose = start;
+                    float dist = 3.0f;
+                    XrQuaternionf prevQ = start.orientation;
+                    float worstStep = 0.0f;
+                    // Sweep: right 40 deg, up 35 deg, wrist rolled a further 50 deg on the way
+                    for (int i = 0; i <= 60; i++) {
+                        float k = (float)i / 60.0f;
+                        XrPosef aim = grabAim;
+                        aim.orientation = quatNorm(quatMul(
+                                axisAngleQuat(yLocal, -40.0f * deg2rad * k),
+                                quatMul(axisAngleQuat(xLocal, (-10.0f + 35.0f * k) * deg2rad),
+                                        axisAngleQuat(zLocal, (35.0f + 50.0f * k) * deg2rad))));
+                        aim.position.x += 0.1f * k;
+                        int64_t now = (int64_t)i * frameNs;
+                        if (bar) {
+                            screenGrabMoveStepLevel(&lvl, 0, start, grabAim, aim,
+                                                    (Vec3){ 0.0f, 0.0f, 0.0f }, 1.0f, head, now,
+                                                    &pose, &dist);
+                        }
+                        else {
+                            pose = screenSphereDragLevel(&lvl, start, grabAim, aim, head, head,
+                                                         now);
+                        }
+                        if (i == 0) {
+                            // No jump at the grab: the first frame is the pose picked up
+                            CHECK(quatAngleBetween(pose.orientation, start.orientation) < 1e-4f);
+                        }
+                        float step = quatAngleBetween(prevQ, pose.orientation);
+                        if (step > worstStep) {
+                            worstStep = step;
+                        }
+                        prevQ = pose.orientation;
+                    }
+                    // A 30 deg roll and a few degrees of tilt eased out over 0.3 s plus the
+                    // sweep itself: never more than 2 deg in one 90 Hz frame
+                    CHECK(worstStep < 2.0f * deg2rad);
+                    checkSquareToHead(pose, head, mode, heldPitch, width, height, radius, curved);
+                    if (!bar) {
+                        Vec3 off = vecSub((Vec3){ pose.position.x, pose.position.y,
+                                                  pose.position.z }, head);
+                        Vec3 off0 = vecSub((Vec3){ start.position.x, start.position.y,
+                                                   start.position.z }, head);
+                        CHECK_NEAR(sqrtf(vecDot(off, off)), sqrtf(vecDot(off0, off0)), 1e-4f);
+                    }
+                    // Released at rest: nothing left to settle
+                    CHECK(screenLevelRelease(&lvl, pose, head) == 0);
+                    CHECK(lvl.active == 0);
+                }
+            }
+        }
+    }
+
+    // Rolling the wrist about the ray moves nothing; main's drag swung the screen round with it
+    {
+        Vec3 head = { 0.0f, 0.0f, 0.0f };
+        XrPosef start = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.8f, -0.2f, -2.5f } };
+        XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.2f, -0.3f, -0.35f } };
+        XrPosef twisted = grabAim;
+        twisted.orientation = axisAngleQuat(zLocal, 60.0f * deg2rad);
+        ScreenLevel lvl;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, head, 0);
+        XrPosef sphere = screenSphereDragLevel(&lvl, start, grabAim, twisted, head, head, 0);
+        CHECK_NEAR(sphere.position.x, start.position.x, 1e-5f);
+        CHECK_NEAR(sphere.position.y, start.position.y, 1e-5f);
+        CHECK_NEAR(sphere.position.z, start.position.z, 1e-5f);
+        XrPosef barPose = start;
+        float d = 0.0f;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, head, 0);
+        screenGrabMoveStepLevel(&lvl, 0, start, grabAim, twisted, (Vec3){ 0.0f, 0.0f, 0.0f },
+                                1.0f, head, 0, &barPose, &d);
+        CHECK_NEAR(barPose.position.x, start.position.x, 1e-5f);
+        CHECK_NEAR(barPose.position.y, start.position.y, 1e-5f);
+        CHECK_NEAR(barPose.position.z, start.position.z, 1e-5f);
+        XrPosef mainSphere = screenSphereDrag(start, grabAim, twisted, head, 0.0f, 0.0f);
+        CHECK(fabsf(mainSphere.position.x - start.position.x) > 0.1f);
+    }
+
+    // Turned right round with the screen, and up through the pitch clamp: the turret keeps the
+    // distance, never jumps, and the screen stays square to the head with no roll
+    {
+        Vec3 head = { 0.0f, 0.0f, 0.0f };
+        XrPosef start = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -2.0f } };
+        XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.2f, -0.3f, -0.35f } };
+        ScreenLevel lvl;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, head, 0);
+        Vec3 prev = { 0.0f, 0.0f, -2.0f };
+        float worstMove = 0.0f;
+        XrPosef pose = start;
+        for (int deg = 0; deg <= 360; deg += 2) {
+            XrPosef aim = grabAim;
+            aim.orientation = axisAngleQuat(yLocal, (float)deg * deg2rad);
+            pose = screenSphereDragLevel(&lvl, start, grabAim, aim, head, head,
+                                         (int64_t)deg * frameNs);
+            Vec3 p = { pose.position.x, pose.position.y, pose.position.z };
+            float mv = sqrtf(vecDot(vecSub(p, prev), vecSub(p, prev)));
+            if (mv > worstMove) {
+                worstMove = mv;
+            }
+            prev = p;
+            CHECK_NEAR(sqrtf(vecDot(p, p)), 2.0f, 1e-4f);
+            CHECK_NEAR(p.y, 0.0f, 1e-4f);
+            checkSquareToHead(pose, head, SCREEN_DRAG_FACE, 0.0f, 1.6f, 0.9f, 0.0f, 0);
+        }
+        // 2 deg of arc at 2 m is 7 cm
+        CHECK(worstMove < 0.08f);
+        // Up to 88 deg: the screen stops pitching at the clamp and keeps its heading
+        XrPosef up88 = grabAim;
+        up88.orientation = axisAngleQuat(xLocal, 88.0f * deg2rad);
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, head, 0);
+        pose = screenSphereDragLevel(&lvl, start, grabAim, up88, head, head, SCREEN_LEVEL_EASE_NS);
+        CHECK_NEAR(pose.position.y, 2.0f * sinf(88.0f * deg2rad), 1e-3f);
+        checkSquareToHead(pose, head, SCREEN_DRAG_FACE, 0.0f, 1.6f, 0.9f, 0.0f, 0);
+        CHECK_NEAR(screenPosePitch(pose.orientation), -SCREEN_LEVEL_PITCH_MAX_RAD, 1e-4f);
+        // Within 5 deg of the zenith the aim's heading is held, so jitter there cannot spin
+        // the screen round the head
+        float heldYaw = lvl.turretYaw;
+        XrPosef nearZenith = grabAim;
+        nearZenith.orientation = quatNorm(quatMul(axisAngleQuat(yLocal, 2.0f),
+                                                  axisAngleQuat(xLocal, 87.0f * deg2rad)));
+        (void)screenSphereDragLevel(&lvl, start, grabAim, nearZenith, head, head,
+                                    SCREEN_LEVEL_EASE_NS);
+        CHECK_NEAR(lvl.turretYaw, heldYaw, 1e-6f);
+    }
+
+    // Let go halfway through the ease: it finishes on its own toward the head as it was at the
+    // release, without a jump, lands exactly square and asks for the pose to be saved
+    {
+        Vec3 head = { 0.1f, -0.2f, 0.15f };
+        XrPosef start = { { 0.0f, 0.0f, 0.0f, 1.0f }, { -0.4f, 0.6f, -2.6f } };
+        start.orientation = quatNorm(axisAngleQuat(zLocal, -25.0f * deg2rad));
+        XrPosef grabAim = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.2f, -0.3f, -0.35f } };
+        XrPosef aim = grabAim;
+        aim.orientation = axisAngleQuat(yLocal, 6.0f * deg2rad);
+        ScreenLevel lvl;
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, head, 0);
+        XrPosef pose = screenSphereDragLevel(&lvl, start, grabAim, aim, head, head,
+                                             SCREEN_LEVEL_EASE_NS / 2);
+        CHECK(fabsf(screenPoseRoll(pose.orientation)) > 5.0f * deg2rad);
+        CHECK(screenLevelRelease(&lvl, pose, head) == 1);
+        XrQuaternionf prevQ = pose.orientation;
+        int landed = 0, landedAt = -1;
+        Vec3 headLater = { 0.6f, 0.3f, -0.4f };  // the head moving after the release is ignored
+        for (int i = 1; i <= 40 && !landed; i++) {
+            int64_t now = SCREEN_LEVEL_EASE_NS / 2 + (int64_t)i * frameNs;
+            (void)headLater;
+            landed = screenLevelSettle(&lvl, &pose, now);
+            CHECK(quatAngleBetween(prevQ, pose.orientation) < 2.0f * deg2rad);
+            prevQ = pose.orientation;
+            if (landed) {
+                landedAt = i;
+            }
+        }
+        CHECK(landed == 1);
+        CHECK(landedAt > 5 && landedAt <= 15);
+        CHECK(lvl.active == 0);
+        checkSquareToHead(pose, head, SCREEN_DRAG_FACE, 0.0f, 1.6f, 0.9f, 0.0f, 0);
+        // Settled: further frames leave it alone
+        XrPosef still = pose;
+        CHECK(screenLevelSettle(&lvl, &pose, SCREEN_LEVEL_EASE_NS * 4) == 0);
+        CHECK(memcmp(&still, &pose, sizeof(XrPosef)) == 0);
+
+        // Something else turning the screen during the settle (recentre, cog, restore) wins
+        screenLevelBegin(&lvl, SCREEN_DRAG_FACE, start, grabAim.orientation, head, 0);
+        pose = screenSphereDragLevel(&lvl, start, grabAim, aim, head, head, frameNs);
+        CHECK(screenLevelRelease(&lvl, pose, head) == 1);
+        pose.orientation = axisAngleQuat(yLocal, 0.3f);
+        XrPosef external = pose;
+        CHECK(screenLevelSettle(&lvl, &pose, 2 * frameNs) == 0);
+        CHECK(lvl.active == 0);
+        CHECK(memcmp(&external, &pose, sizeof(XrPosef)) == 0);
+
+        // Focus lost mid-ease: lands square at once
+        screenLevelBegin(&lvl, SCREEN_DRAG_LEVEL, start, grabAim.orientation, head, 0);
+        pose = screenSphereDragLevel(&lvl, start, grabAim, aim, head, head, frameNs);
+        CHECK(fabsf(screenPoseRoll(pose.orientation)) > 5.0f * deg2rad);
+        screenLevelSnap(&lvl, &pose, head);
+        CHECK(lvl.active == 0);
+        checkSquareToHead(pose, head, SCREEN_DRAG_LEVEL, 0.0f, 1.6f, 0.9f, 0.0f, 0);
+    }
 }
 
 // Part A review fixes: A1 (cog Tilt offset, Rotate roll preservation, single reference point,
@@ -1859,21 +2134,36 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     curAim.orientation = axisAngleQuat(xLocal, 22.0f * deg2rad);
     Vec3 shiftedHead = { 0.12f, 0.18f, -0.09f };
 
-    XrPosef pcSphereOld = screenSphereDrag(pcScreen, grabAim, curAim, shiftedHead, cogTilt, cogRoll);
-    XrPosef pcSphereNew = screenSphereDragFacing(pcScreen, grabAim, curAim, shiftedHead,
-                                                 cogTilt, cogRoll,
-                                                 screenFaceViewerActive(0, 0, 1));
-    CHECK(memcmp(&pcSphereOld, &pcSphereNew, sizeof(XrPosef)) == 0);
+    // PC streaming drags with main's helpers (SCREEN_DRAG_HOLD), whatever the setting or
+    // environment, and those hold the grab's tilt and roll and turn only the yaw to the head
+    CHECK(screenDragOrientMode(0, 0, 1) == SCREEN_DRAG_HOLD);
+    CHECK(screenDragOrientMode(0, 0, 0) == SCREEN_DRAG_HOLD);
+    CHECK(screenDragOrientMode(0, 1, 1) == SCREEN_DRAG_HOLD);
+    XrPosef pcSphere = screenSphereDrag(pcScreen, grabAim, curAim, shiftedHead, cogTilt, cogRoll);
+    CHECK_NEAR(screenPosePitch(pcSphere.orientation), cogTilt, 1e-4f);
+    CHECK_NEAR(screenPoseRoll(pcSphere.orientation), cogRoll, 1e-4f);
+    Vec3 pcSpherePos = { pcSphere.position.x, pcSphere.position.y, pcSphere.position.z };
+    CHECK_NEAR(screenPoseYaw(pcSphere.orientation),
+               screenAutoFacingYaw(pcSpherePos, shiftedHead, 0.0f), 1e-4f);
+    // Main's sphere drag turns the offset by the aim's whole rotation
+    Vec3 pcOff = vecSub((Vec3){ pcScreen.position.x, pcScreen.position.y, pcScreen.position.z },
+                        shiftedHead);
+    Vec3 pcTurned = quatRotate(quatMul(curAim.orientation, quatConj(grabAim.orientation)), pcOff);
+    CHECK_NEAR(pcSphere.position.x, shiftedHead.x + pcTurned.x, 1e-4f);
+    CHECK_NEAR(pcSphere.position.y, shiftedHead.y + pcTurned.y, 1e-4f);
+    CHECK_NEAR(pcSphere.position.z, shiftedHead.z + pcTurned.z, 1e-4f);
 
-    XrPosef pcMoveOld = pcScreen, pcMoveNew = pcScreen;
-    float dOld = 3.0f, dNew = 3.0f;
+    XrPosef pcMove = pcScreen;
+    float dMove = 3.0f;
     Vec3 carry = { 0.2f, 0.4f, -0.1f };
     screenGrabMoveStep(1, pcScreen, grabAim, curAim, carry, 2.0f, shiftedHead, cogTilt, cogRoll,
-                       &pcMoveOld, &dOld);
-    screenGrabMoveStepFacing(1, pcScreen, grabAim, curAim, carry, 2.0f, shiftedHead, cogTilt, cogRoll,
-                             screenFaceViewerActive(0, 0, 1), &pcMoveNew, &dNew);
-    CHECK(memcmp(&pcMoveOld, &pcMoveNew, sizeof(XrPosef)) == 0);
-    CHECK_NEAR(dOld, dNew, 1e-6f);
+                       &pcMove, &dMove);
+    CHECK_NEAR(pcMove.position.x, pcScreen.position.x + 0.4f, 1e-5f);
+    CHECK_NEAR(pcMove.position.y, pcScreen.position.y + 0.8f, 1e-5f);
+    CHECK_NEAR(pcMove.position.z, pcScreen.position.z - 0.2f, 1e-5f);
+    CHECK_NEAR(screenPosePitch(pcMove.orientation), cogTilt, 1e-4f);
+    CHECK_NEAR(screenPoseRoll(pcMove.orientation), cogRoll, 1e-4f);
+    CHECK_NEAR(dMove, screenPlacedDistanceFromOrigin(pcMove), 1e-6f);
 
     XrPosef pcRecMain = poseRecentred(pcScreen);
     XrPosef pcRecNew = screenRecentrePose(pcScreen, screenFaceViewerActive(0, 0, 1));
@@ -1903,46 +2193,69 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     CHECK_NEAR(screenPoseRoll(localScreen.orientation), 30.0f * deg2rad, 1e-4f);
     CHECK_NEAR(screenCogReadTiltRad(localScreen, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
 
-    // Sphere drag with a shifted live headPos STILL orients from canonical screenPlacementOrigin(),
-    // preserves +12 deg tilt offset & +30 deg roll, and restores IDENTICALLY on save/restore!
-    float gPitch = screenPosePitch(localScreen.orientation);
+    // Drag (superseded expectation): a local drag now squares the screen up to the LIVE head
+    // with no roll, easing the +12 deg Tilt offset and +30 deg Rotate out instead of carrying
+    // them through the drag. The grab itself turns nothing (no jump) and what the drag lands
+    // on restores identically.
     float gRoll = screenPoseRoll(localScreen.orientation);
-    XrPosef draggedA1 = screenSphereDragFacing(localScreen, grabAim, curAim, shiftedHead,
-                                               gPitch, gRoll, 1);
-    CHECK_NEAR(screenPoseRoll(draggedA1.orientation), 30.0f * deg2rad, 1e-4f);
-    CHECK_NEAR(screenCogReadTiltRad(draggedA1, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+    ScreenLevel lvlA1;
+    screenLevelBegin(&lvlA1, SCREEN_DRAG_FACE, localScreen, grabAim.orientation, shiftedHead, 0);
+    XrPosef grabbedA1 = screenSphereDragLevel(&lvlA1, localScreen, grabAim, grabAim, shiftedHead,
+                                              shiftedHead, 0);
+    CHECK_NEAR(screenPoseRoll(grabbedA1.orientation), gRoll, 1e-4f);
+    CHECK_NEAR(fabsf(quatMul(quatConj(grabbedA1.orientation), localScreen.orientation).w), 1.0f,
+               1e-6f);
+    XrPosef draggedA1 = screenSphereDragLevel(&lvlA1, localScreen, grabAim, curAim, shiftedHead,
+                                              shiftedHead, SCREEN_LEVEL_EASE_NS);
+    Vec3 draggedA1Pos = { draggedA1.position.x, draggedA1.position.y, draggedA1.position.z };
+    Vec3 nToHead = vecNorm(vecSub(shiftedHead, draggedA1Pos));
+    Vec3 nDragA1 = quatRotate(draggedA1.orientation, zLocal);
+    CHECK_NEAR(screenPoseRoll(draggedA1.orientation), 0.0f, 1e-4f);
+    CHECK_NEAR(vecDot(nDragA1, nToHead), 1.0f, 1e-5f);
 
     XrPosef restoredA1 = draggedA1;
     float recTiltOff = screenCogReadTiltRad(restoredA1, origin, 1, 40.0f * deg2rad);
     screenApplyFaceViewerPose(&restoredA1, origin, recTiltOff, 1);
-    Vec3 nDragA1 = quatRotate(draggedA1.orientation, zLocal);
     Vec3 nRestA1 = quatRotate(restoredA1.orientation, zLocal);
     Vec3 rDragA1 = quatRotate(draggedA1.orientation, xLocal);
     Vec3 rRestA1 = quatRotate(restoredA1.orientation, xLocal);
-    CHECK_NEAR(nDragA1.x, nRestA1.x, 1e-5f);
-    CHECK_NEAR(nDragA1.y, nRestA1.y, 1e-5f);
-    CHECK_NEAR(nDragA1.z, nRestA1.z, 1e-5f);
-    CHECK_NEAR(rDragA1.x, rRestA1.x, 1e-5f);
-    CHECK_NEAR(rDragA1.y, rRestA1.y, 1e-5f);
-    CHECK_NEAR(rDragA1.z, rRestA1.z, 1e-5f);
+    // Restore re-aims the yaw at the origin, the seat the next session starts from; pitch
+    // and roll come back exactly
+    CHECK_NEAR(screenPosePitch(restoredA1.orientation), screenPosePitch(draggedA1.orientation),
+               1e-4f);
+    CHECK_NEAR(screenPoseRoll(restoredA1.orientation), 0.0f, 1e-4f);
+    CHECK_NEAR(rRestA1.y, 0.0f, 1e-5f);
+    CHECK_NEAR(rDragA1.y, 0.0f, 1e-5f);
+    CHECK_NEAR(vecDot(nRestA1, vecNorm(vecSub(origin, draggedA1Pos))),
+               cosf(screenPosePitch(draggedA1.orientation)
+                    - screenAutoFacingPitch(draggedA1Pos, origin)), 1e-4f);
 
-    // Move-bar drag with shifted live headPos also preserves tilt offset & roll and matches restore!
+    // Move-bar drag with a shifted live headPos: square to that head, no roll, once eased
     XrPosef barA1 = localScreen;
     float barDist = 3.0f;
-    screenGrabMoveStepFacing(1, localScreen, grabAim, grabAim, (Vec3){ 0.5f, 0.3f, 0.0f }, 2.0f,
-                             shiftedHead, gPitch, gRoll, 1, &barA1, &barDist);
-    CHECK_NEAR(screenPoseRoll(barA1.orientation), 30.0f * deg2rad, 1e-4f);
-    CHECK_NEAR(screenCogReadTiltRad(barA1, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
+    screenLevelBegin(&lvlA1, SCREEN_DRAG_FACE, localScreen, grabAim.orientation, shiftedHead, 0);
+    screenGrabMoveStepLevel(&lvlA1, 1, localScreen, grabAim, grabAim, (Vec3){ 0.5f, 0.3f, 0.0f },
+                            2.0f, shiftedHead, SCREEN_LEVEL_EASE_NS + 1, &barA1, &barDist);
+    Vec3 barA1Pos = { barA1.position.x, barA1.position.y, barA1.position.z };
+    CHECK_NEAR(screenPoseRoll(barA1.orientation), 0.0f, 1e-4f);
+    CHECK_NEAR(vecDot(quatRotate(barA1.orientation, zLocal),
+                      vecNorm(vecSub(shiftedHead, barA1Pos))), 1.0f, 1e-5f);
 
-    // Recentre with Setting ON keeps main's height (barA1.position.y) AND preserves tilt offset + roll
-    XrPosef recA1 = screenRecentrePose(barA1, 1);
+    // Recentre with Setting ON keeps main's height AND preserves a cog tilt offset + roll.
+    // Taken off a screen set by the cog off to the side, since a drag no longer keeps them.
+    XrPosef sideA1 = localScreen;
+    sideA1.position.x = 1.0f;
+    sideA1.position.y = 0.8f;
+    screenApplyFaceViewerPose(&sideA1, origin, 12.0f * deg2rad, 1);
+    CHECK_NEAR(screenPoseRoll(sideA1.orientation), 30.0f * deg2rad, 1e-4f);
+    XrPosef recA1 = screenRecentrePose(sideA1, 1);
     CHECK_NEAR(recA1.position.x, 0.0f, 1e-5f);
-    CHECK_NEAR(recA1.position.y, barA1.position.y, 1e-5f);
+    CHECK_NEAR(recA1.position.y, sideA1.position.y, 1e-5f);
     CHECK_NEAR(screenPoseRoll(recA1.orientation), 30.0f * deg2rad, 1e-4f);
     CHECK_NEAR(screenCogReadTiltRad(recA1, origin, 1, 40.0f * deg2rad), 12.0f * deg2rad, 1e-4f);
 
     // Live toggle OFF -> ON round-trip preserves tilt offset + roll
-    XrPosef toggled = barA1;
+    XrPosef toggled = sideA1;
     float capturedOff = screenCogReadTiltRad(toggled, origin, 1, 40.0f * deg2rad);
     screenToggleFaceViewerPose(&toggled, origin, capturedOff, 0);
     CHECK_NEAR(screenPosePitch(toggled.orientation), 12.0f * deg2rad, 1e-4f);
@@ -2653,6 +2966,7 @@ int main(void) {
     testG2ScreenTiltsToFaceViewerPoseMath();
     testG2DragSequenceSaveRestoreRecentreAndSettingOff();
     testPartAReviewFixesA1A2A7A12();
+    testScreenDragSquaresUpToTheViewer();
     testG1StickBadgeTimingArmingLimitsAndPose();
     testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine();
     testReviewRound2R1R3R4R8R9();

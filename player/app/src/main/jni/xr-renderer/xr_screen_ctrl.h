@@ -575,24 +575,99 @@ void screenCogApplyTiltRad(XrPosef* screenPose, Vec3 refPos, int faceActive,
 void screenCogApplyHeightY(XrPosef* screenPose, Vec3 refPos, int faceActive,
                            float newY, float* ioTiltOffsetRad);
 
-// Grip-on-screen sphere drag preserving distance from headPos and facing viewer
+// Grip-on-screen sphere drag preserving distance from headPos, yaw at headPos and the grab's
+// pitch and roll held. PC streaming's drag, exactly as on main (SCREEN_DRAG_HOLD).
 XrPosef screenSphereDrag(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                          Vec3 headPos, float grabPitch, float grabRoll);
-XrPosef screenSphereDragFacing(XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                               Vec3 headPos, float grabPitch, float grabRoll,
-                               int faceActive);
 
 // Move-bar GRAB_MOVE step & finish (M1/T1): updates screenPose (gaze-carry or rigid-attach
 // facing viewer) AND refreshes screenPlacedDistM from the canonical reference origin (0, 0, 0).
+// PC streaming's bar drag, exactly as on main (SCREEN_DRAG_HOLD).
 void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
                         Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
-void screenGrabMoveStepFacing(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrPosef curAim,
-                              Vec3 carry, float grabScale, Vec3 headPos,
-                              float grabPitch, float grabRoll, int faceActive,
-                              XrPosef* ioScreenPose, float* ioPlacedDistM);
 void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
+
+// How a dragged screen is turned while it moves and once it is let go.
+// Local playback outside a room squares the screen up to the live head with no
+// roll, the same way a room hangs it on its wall: FACE (the "屏幕朝向我" setting,
+// on by default) also pitches it so its normal points at the head, LEVEL (that
+// setting off) keeps the pitch the grab started with, which is upright unless
+// the cog Tilt set one. PC streaming keeps main's drag (HOLD). A room pins the
+// screen to its wall and never drags it.
+#define SCREEN_DRAG_HOLD  0
+#define SCREEN_DRAG_LEVEL 1
+#define SCREEN_DRAG_FACE  2
+int screenDragOrientMode(int localMedia, int inRoom, int faceViewerPref);
+
+// The pitch a FACE drag stops at, just inside +/- 90 deg so yaw stays defined
+#define SCREEN_LEVEL_PITCH_MAX_RAD 1.52f
+// How long whatever the screen was turned by when it was grabbed (a cog Tilt or
+// Rotate, a head that moved since it was placed) takes to ease out, so the grab
+// never snaps it square. Smoothstep, so it leaves and lands at rest (待头显验证).
+#define SCREEN_LEVEL_EASE_NS 300000000LL
+// The aim's yaw is held while it points within this of straight up or down,
+// where its heading is noise (sin 5 deg)
+#define SCREEN_LEVEL_TURRET_MIN_HORIZ 0.0872f
+
+typedef struct {
+    // A local drag, or the end of its ease after the hand let go, owns the
+    // screen's orientation
+    int active;
+    int mode;
+    // LEVEL keeps the pitch the grab started with
+    float heldPitch;
+    // The aim's heading last frame, held while it points near straight up
+    float turretYaw;
+    // What the screen was turned by off its target at the grab, in the
+    // target's own frame, and when the ease out of it started
+    int easing;
+    int64_t startNs;
+    XrQuaternionf dev;
+    // Let go before the ease finished: it finishes toward the head where it
+    // was at the release, so the screen settles and then stays put
+    int released;
+    Vec3 head;
+    // The orientation the ease last wrote. Anything else turning the screen
+    // in the meantime (recentre, the cog, a restore) ends the ease.
+    XrQuaternionf lastOut;
+} ScreenLevel;
+
+// The orientation a local drag squares the screen at pos up to
+XrQuaternionf screenLevelTarget(Vec3 pos, Vec3 head, int mode, float heldPitch,
+                                float fallbackYaw);
+// The aim's turn since the grab as a turret: its change of heading about world
+// up, then its change of elevation. The aim's twist about its own ray is left
+// out, so rolling the wrist moves nothing. ioYaw holds the heading through the
+// zenith; NULL or NaN starts it at the grab's.
+XrQuaternionf screenAimTurret(XrQuaternionf grabAim, XrQuaternionf curAim, float* ioYaw);
+// Starts a local drag of the screen at `screen`, the head at `head`
+void screenLevelBegin(ScreenLevel* s, int mode, XrPosef screen, XrQuaternionf grabAim,
+                      Vec3 head, int64_t nowNs);
+// The orientation for a screen at pos this frame: the target with what is left
+// of the grab's deviation on top
+XrQuaternionf screenLevelOrient(ScreenLevel* s, Vec3 pos, Vec3 head, float fallbackYaw,
+                                int64_t nowNs);
+// The hand let go with the screen at `pose`, the head at `head`. Says whether
+// the ease is still running and needs screenLevelSettle each frame.
+int screenLevelRelease(ScreenLevel* s, XrPosef pose, Vec3 head);
+// Runs the rest of the ease after the release. Returns 1 on the frame it lands,
+// when the pose is worth saving again.
+int screenLevelSettle(ScreenLevel* s, XrPosef* ioPose, int64_t nowNs);
+// Lands the ease at once, for a release nobody is watching (focus lost)
+void screenLevelSnap(ScreenLevel* s, XrPosef* ioPose, Vec3 head);
+
+// Local sphere drag: the screen orbits orbitCentre by the aim's turret turn at a
+// constant distance, squared up to headNow
+XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAim,
+                              XrPosef curAim, Vec3 orbitCentre, Vec3 headNow, int64_t nowNs);
+// Local bar drag: carried by the gaze hand, or riding on the aim by its turret
+// turn, squared up to headNow
+void screenGrabMoveStepLevel(ScreenLevel* s, int grabByGaze, XrPosef grabScreen,
+                             XrPosef grabAim, XrPosef curAim, Vec3 carry, float grabScale,
+                             Vec3 headNow, int64_t nowNs,
+                             XrPosef* ioScreenPose, float* ioPlacedDistM);
 
 // A7: Resolves which controller hand is holding trigger/grip on the picture so that
 // the same controller's stick adjusts the screen and hosts the stick badge (-1 if none).

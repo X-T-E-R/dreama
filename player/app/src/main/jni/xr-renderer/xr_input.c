@@ -1149,6 +1149,20 @@ static Vec3 gazeDragCarry(XrCtx* ctx, DragRamp* ramp, Vec3 travel, int64_t nowNs
     return carry;
 }
 
+// A move just picked the screen up: local playback outside a room squares it
+// up to the head from here on, PC streaming keeps main's drag
+static void startScreenLevel(XrCtx* ctx) {
+    int mode = screenDragOrientMode(ctx->localMedia, roomEffective(ctx) > 0,
+                                    ctx->screenFaceViewer);
+    if (mode == SCREEN_DRAG_HOLD) {
+        ctx->screenLevel.active = 0;
+        return;
+    }
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    screenLevelBegin(&ctx->screenLevel, mode, ctx->screenPose, ctx->grabAim.orientation, head,
+                     ctx->lastInputNs);
+}
+
 // Move and resize both work off the handle the ray was over when the grip
 // closed. Gripping the picture itself does nothing, which keeps the panel from
 // being dragged by accident while pointing at something.
@@ -1177,6 +1191,10 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             // M1/T1: Refresh placed distance from origin on move-bar release
             if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
                 screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+                // Whatever is left of the ease square finishes after the
+                // release, toward the head where it is now
+                Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+                screenLevelRelease(&ctx->screenLevel, ctx->screenPose, headNow);
             }
             // Persist where it ended up, not every frame of the drag
             ctx->grabMode = GRAB_NONE;
@@ -1252,6 +1270,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             // away over a long move.
             ctx->grabPitch = screenPitch(ctx);
             ctx->grabRoll = screenRoll(ctx);
+            startScreenLevel(ctx);
             return;
         }
 
@@ -1286,16 +1305,21 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             Vec3 travel = vecSub(gazeHandPos(ctx, aims, h), ctx->grabHandStart);
             carry = gazeDragCarry(ctx, &ctx->grabRamp, travel, ctx->lastInputNs);
         }
-        // A1/A2: G2 auto-facing applies to local playback outside rooms only; setting OFF and
-        // PC streaming preserve grabPitch/grabRoll verbatim (exact pre-G2 main path).
-        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
-                                                ctx->screenFaceViewer);
+        // Local playback squares the screen up to the live head with no roll
+        // (pitched at it too with "屏幕朝向我" on); PC streaming keeps main's
+        // drag, grabPitch and grabRoll held verbatim
         Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-        screenGrabMoveStepFacing(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
-                                 carry, ctx->grabScale, headNow,
-                                 ctx->grabPitch, ctx->grabRoll,
-                                 faceActive,
-                                 &ctx->screenPose, &ctx->screenPlacedDistM);
+        if (ctx->screenLevel.active && !ctx->screenLevel.released) {
+            screenGrabMoveStepLevel(&ctx->screenLevel, ctx->grabByGaze, ctx->grabScreen,
+                                    ctx->grabAim, aims[h], carry, ctx->grabScale, headNow,
+                                    ctx->lastInputNs, &ctx->screenPose, &ctx->screenPlacedDistM);
+        }
+        else {
+            screenGrabMoveStep(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
+                               carry, ctx->grabScale, headNow,
+                               ctx->grabPitch, ctx->grabRoll,
+                               &ctx->screenPose, &ctx->screenPlacedDistM);
+        }
         return;
     }
 
@@ -1635,6 +1659,13 @@ static void releaseInput(XrCtx* ctx, float* out) {
     ctx->aimTracked[HAND_RIGHT] = 0;
     // And the eyes are not being asked for, which is not their going missing
     gazeBridgeTrack(&ctx->gazeBridge, 0, 0, 0);
+    if (ctx->screenLevel.active) {
+        // Nobody is watching, so the ease square lands now rather than
+        // finishing late with a jump when focus comes back
+        Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        screenLevelSnap(&ctx->screenLevel, &ctx->screenPose, head);
+        ctx->poseDirty = 1;
+    }
     if (ctx->grabMode != 0) {
         if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
             screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
@@ -4294,6 +4325,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         Vec3 diff = vecSub(sp, head);
         ctx->adjustDirVec = vecDot(diff, diff) > 1e-4f ? vecNorm(diff) : fwdLocal;
         if (ctx->grabMode == GRAB_SPHERE) {
+            // The stick only moves and sizes the screen, so the ease square
+            // runs on to its end underneath it
+            screenLevelRelease(&ctx->screenLevel, ctx->screenPose, head);
             ctx->grabMode = GRAB_NONE;
         }
         LOGEV("depth3d: screen adjust started (fov %.1f deg, dist %.2f m, %s)",
@@ -4344,13 +4378,20 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                 ctx->grabHeadPos = head;
                 ctx->grabPitch = screenPitch(ctx);
                 ctx->grabRoll = screenRoll(ctx);
+                startScreenLevel(ctx);
             }
-            int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
-                                                    ctx->screenFaceViewer);
-            ctx->screenPose = screenSphereDragFacing(ctx->grabScreen, ctx->grabAim,
-                                                     f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
-                                                     ctx->grabPitch, ctx->grabRoll,
-                                                     faceActive);
+            // The screen orbits the head it was grabbed from and squares up
+            // to the head where it is now
+            if (ctx->screenLevel.active && !ctx->screenLevel.released) {
+                ctx->screenPose = screenSphereDragLevel(&ctx->screenLevel, ctx->grabScreen,
+                                                        ctx->grabAim, f->aimPoses[ctx->grabHand],
+                                                        ctx->grabHeadPos, head, ctx->lastInputNs);
+            }
+            else {
+                ctx->screenPose = screenSphereDrag(ctx->grabScreen, ctx->grabAim,
+                                                   f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
+                                                   ctx->grabPitch, ctx->grabRoll);
+            }
             ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
             f->screenPose = ctx->screenPose;
             f->bar = barFrame(ctx);
@@ -4358,6 +4399,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     }
     else if (ctx->grabMode == GRAB_SPHERE) {
         screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+        screenLevelRelease(&ctx->screenLevel, ctx->screenPose, head);
         ctx->grabMode = GRAB_NONE;
         if (!res.adjustStarted && !res.adjustActive && !res.adjustUndone) {
             ctx->poseDirty = 1;
@@ -4627,6 +4669,8 @@ static void padPutPanelsAway(XrCtx* ctx, float* out) {
     if (ctx->grabMode != GRAB_NONE) {
         if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
             screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+            Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+            screenLevelRelease(&ctx->screenLevel, ctx->screenPose, headNow);
         }
         ctx->grabMode = GRAB_NONE;
         ctx->grabByGaze = 0;
@@ -5034,6 +5078,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
                               || ctx->dmZoneOut.claimRay))) {
         applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, f.hover, ctx->hoverCorner,
                   offPicture, f.height, f.curved);
+    }
+    // A local drag let go before its ease square finished lands it here, and
+    // the pose it lands on is the one worth keeping. A new move restarts the
+    // ease; anything else that turns the screen meanwhile ends it.
+    if (screenLevelSettle(&ctx->screenLevel, &ctx->screenPose, ctx->lastInputNs)) {
+        ctx->poseDirty = 1;
     }
     f.screenPose = ctx->screenPose;
     f.height = ctx->screenWidth * videoHOverW;

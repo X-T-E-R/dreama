@@ -1834,11 +1834,16 @@ typedef struct XrCtx {
     float grabWidth;
     float grabHeight;
     float grabRadius;
-    // The tilt and roll the screen was picked up with. A move holds these for
-    // the whole drag and recomputes only the yaw, so the picture keeps the
-    // attitude it had and just turns to stay square to the viewer.
+    // The tilt and roll the screen was picked up with. PC streaming's move
+    // holds these for the whole drag and recomputes only the yaw, so the
+    // picture keeps the attitude it had and just turns to stay square to the
+    // viewer.
     float grabPitch;
     float grabRoll;
+    // Local playback's move instead squares the screen up to the live head
+    // with no roll, easing out of whatever it was turned by when picked up,
+    // and finishing that ease after the hand lets go
+    ScreenLevel screenLevel;
     // Resize scales about the centre, which stays put. These are the corner
     // opposite the one being dragged, and their signs say which corner is held.
     float grabOppX, grabOppY;
