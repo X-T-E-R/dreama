@@ -16,7 +16,7 @@ data class Source(
     val description: String,
 )
 
-enum class SourceKind { LOCAL, WEBDAV, PLUGIN }
+enum class SourceKind { LOCAL, WEBDAV, PLUGIN, SMB }
 
 /** A browsable group inside a source: a library, a folder, "recently added". */
 data class Category(

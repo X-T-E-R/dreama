@@ -56,6 +56,13 @@ import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
+import com.limelight.local.smb.SmbClientPool;
+import com.limelight.local.smb.SmbDataSource;
+import com.limelight.local.smb.SmbFs;
+import com.limelight.local.smb.SmbMediaDataSource;
+import com.limelight.local.smb.SmbRoutingDataSource;
+import com.limelight.local.smb.SmbSidecars;
+import com.limelight.local.smb.SmbStore;
 import com.limelight.local.stream.DepthStrength;
 import com.limelight.local.stream.PrefsStore;
 import com.limelight.local.subtitle.CancelableSidecarSubtitleStreamOpener;
@@ -272,7 +279,7 @@ public class LocalPlayerXR extends Activity
         final Uri uri = getIntent().getData();
         sourceKind = pluginArgs != null
                 ? SourceKind.PLUGIN
-                : (isHttp(uri) ? SourceKind.WEBDAV : SourceKind.LOCAL);
+                : (isHttp(uri) ? SourceKind.WEBDAV : (SmbDataSource.Companion.isSmb(uri) ? SourceKind.SMB : SourceKind.LOCAL));
         final boolean pluginMode = PluginHostGuards.isPluginSource(sourceKind);
 
         if (!pluginMode && uri == null) {
@@ -361,7 +368,9 @@ public class LocalPlayerXR extends Activity
                     });
                     return kotlin.Unit.INSTANCE;
                 },
-                videoUri -> LocalSidecarResolver.discoverSiblingSubtitles(appContext, videoUri));
+                videoUri -> SmbDataSource.Companion.isSmb(videoUri)
+                        ? SmbSidecars.discoverSubtitles(SmbStore.Companion.of(appContext), videoUri.toString())
+                        : LocalSidecarResolver.discoverSiblingSubtitles(appContext, videoUri));
         subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
         refreshCoordinator = createPluginRefreshCoordinator();
         qualitySwitcher = createQualitySwitcher();
@@ -395,7 +404,10 @@ public class LocalPlayerXR extends Activity
                     .setAllowCrossProtocolRedirects(true);
             player = playerBuilder
                     .setTrackSelector(trackSelector)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(appContext, http),
+                    // smb:// goes to the share's own data source, everything else as before; the
+                    // extractors (M2TS, HDMV, MLP) pick by sniffing the bytes, whichever source they came from
+                    .setMediaSourceFactory(new DefaultMediaSourceFactory(new SmbRoutingDataSource.Factory(
+                            new DefaultDataSource.Factory(appContext, http), new SmbDataSource.Factory(appContext)),
                             com.limelight.local.audio.LocalExtractorsFactory.create()))
                     .build();
         }
@@ -667,7 +679,7 @@ public class LocalPlayerXR extends Activity
         }
         // A film of its own loops as it always did; a cast ends, for the phone to send the next
         player.setRepeatMode(castId != 0 ? Player.REPEAT_MODE_OFF : Player.REPEAT_MODE_ONE);
-        player.setWakeMode(isHttp(uri) ? C.WAKE_MODE_NETWORK : C.WAKE_MODE_NONE);
+        player.setWakeMode(isHttp(uri) || SmbDataSource.Companion.isSmb(uri) ? C.WAKE_MODE_NETWORK : C.WAKE_MODE_NONE);
         player.setPlayWhenReady(false);
         audioRetry.startItem(uri != null ? uri.toString() : null);
         player.setMediaItem(item.build());
@@ -843,6 +855,8 @@ public class LocalPlayerXR extends Activity
                 r.showNotice(getString(com.limelight.R.string.plugin_player_opening), title());
             } else if (isHttp(getIntent().getData())) {
                 r.showNotice(getString(com.limelight.R.string.player_buffering_webdav), title());
+            } else if (SmbDataSource.Companion.isSmb(getIntent().getData())) {
+                r.showNotice(getString(com.limelight.R.string.player_buffering_smb), title());
             }
         }
         if (ready && !errored) {
@@ -1312,6 +1326,9 @@ public class LocalPlayerXR extends Activity
             reloadPlugin(qualitySwitcher != null && parsed != null
                     ? qualitySwitcher.qualityForRetry(parsed.getItemId()) : null);
         } else {
+            if (sourceKind == SourceKind.SMB) {
+                SmbClientPool.onUserRetry(); // the user asked again: a refused login may be tried once more
+            }
             startMs = resumePos;
             lastKnownPositionMs = resumePos;
             errored = false;
@@ -1420,7 +1437,8 @@ public class LocalPlayerXR extends Activity
                     qualitySwitcher.onPlayerReady();
                 }
             } else if (state == Player.STATE_BUFFERING && ready && !audioRetry.isQuiet()
-                    && (PluginHostGuards.isPluginSource(sourceKind) || isHttp(getIntent().getData()))) {
+                    && (PluginHostGuards.isPluginSource(sourceKind) || isHttp(getIntent().getData())
+                            || SmbDataSource.Companion.isSmb(getIntent().getData()))) {
                 notice(getString(com.limelight.R.string.player_buffering), null);
             } else if (state == Player.STATE_ENDED) {
                 saveProgress();
@@ -1731,9 +1749,13 @@ public class LocalPlayerXR extends Activity
     private int[] videoSize(Uri uri) {
         PluginHostGuards.requireNonPluginFrameProbe(sourceKind, null, null);
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        android.media.MediaDataSource smbProbe = null;
         try {
             if (isHttp(uri)) {
                 mmr.setDataSource(uri.toString(), headers);
+            } else if (SmbDataSource.Companion.isSmb(uri)) {
+                smbProbe = SmbMediaDataSource.Companion.open(getApplicationContext(), uri.toString());
+                mmr.setDataSource(smbProbe);
             } else {
                 mmr.setDataSource(this, uri);
             }
@@ -1741,21 +1763,28 @@ public class LocalPlayerXR extends Activity
             int h = parse(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 1080);
             int rot = parse(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION), 0);
             return (rot == 90 || rot == 270) ? new int[]{h, w} : new int[]{w, h};
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | java.io.IOException e) {
             return new int[]{1920, 1080};
         } finally {
             try {
                 mmr.release();
             } catch (Exception ignored) {
             }
+            closeQuietly(smbProbe);
         }
     }
 
     private float frameRate(Uri uri) {
         PluginHostGuards.requireNonPluginFrameProbe(sourceKind, null, null);
         MediaExtractor ex = new MediaExtractor();
+        android.media.MediaDataSource smbProbe = null;
         try {
-            ex.setDataSource(this, uri, headers);
+            if (SmbDataSource.Companion.isSmb(uri)) {
+                smbProbe = SmbMediaDataSource.Companion.open(getApplicationContext(), uri.toString());
+                ex.setDataSource(smbProbe);
+            } else {
+                ex.setDataSource(this, uri, headers);
+            }
             for (int i = 0; i < ex.getTrackCount(); i++) {
                 MediaFormat f = ex.getTrackFormat(i);
                 String mime = f.getString(MediaFormat.KEY_MIME);
@@ -1779,8 +1808,17 @@ public class LocalPlayerXR extends Activity
         } catch (Exception ignored) {
         } finally {
             ex.release();
+            closeQuietly(smbProbe);
         }
         return 30f;
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c == null) return;
+        try {
+            c.close();
+        } catch (Exception ignored) {
+        }
     }
 
     private static boolean isHttp(Uri uri) {
@@ -3233,6 +3271,10 @@ public class LocalPlayerXR extends Activity
             if ("http".equals(targetScheme) || "https".equals(targetScheme)) {
                 return openSidecarHttpStream(xmlUrl, reqHeaders, 3000, 4000, null);
             }
+            if (SmbDataSource.Companion.isSmb(parsed)) {
+                return SmbFs.INSTANCE.openStream(SmbStore.Companion.of(getApplicationContext()), xmlUrl,
+                        () -> isDestroyedOrFinishing());
+            }
         } catch (Exception e) {
             LimeLog.info("depth3d: sidecar danmaku XML unavailable (" + e.getClass().getSimpleName() + ")");
         }
@@ -3264,6 +3306,13 @@ public class LocalPlayerXR extends Activity
             }
             if ("http".equals(targetScheme) || "https".equals(targetScheme)) {
                 return openSidecarHttpStream(subUrl, reqHeaders, 3000, 5000, cancelToken);
+            }
+            if (SmbDataSource.Companion.isSmb(parsed)) {
+                InputStream in = SmbFs.INSTANCE.openStream(SmbStore.Companion.of(getApplicationContext()), subUrl,
+                        () -> cancelToken != null && cancelToken.isCancelled());
+                // The token closes the stream on cancel, which wakes a read blocked on the share
+                if (cancelToken != null) cancelToken.register(in);
+                return in;
             }
         } catch (Exception e) {
             if (cancelToken == null || !cancelToken.isCancelled()) {

@@ -57,6 +57,7 @@ import com.limelight.local.library.TmdbStatus
 import com.limelight.local.library.UpNextEntry
 import com.limelight.local.library.UpNextPluginEntry
 import com.limelight.local.library.UpNextResolver
+import com.limelight.local.library.SmbLibraryDriver
 import com.limelight.local.library.WebDavLibraryDriver
 import com.limelight.local.media.Artworks
 import com.limelight.local.media.Item
@@ -68,7 +69,13 @@ import com.limelight.local.media.Shelf
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
+import com.limelight.local.media.SmbSource
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.smb.SmbClientPool
+import com.limelight.local.smb.SmbConnector
+import com.limelight.local.smb.SmbServerConfig
+import com.limelight.local.smb.SmbShareEnum
+import com.limelight.local.smb.SmbStore
 import com.limelight.local.plugin.InstalledPluginEntity
 import com.limelight.local.plugin.PluginCapability
 import com.limelight.local.plugin.PluginInstanceEntity
@@ -144,6 +151,8 @@ data class LibraryTitleBundle(
 class WallModel(app: Application) : AndroidViewModel(app) {
     private val local = LocalVideoSource(app)
     private val webdav = MutableStateFlow(WebDav.load(app)?.let(::WebDavSource))
+    private val smbStore = SmbStore.of(app)
+    private val smbSources = MutableStateFlow<List<MediaSource>>(smbStore.all().map(::SmbSource))
     val pluginHost: PluginHost = PluginHost.get(app)
     private val pluginSources = MutableStateFlow<List<MediaSource>>(emptyList())
 
@@ -159,13 +168,14 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         openSource = { instanceId -> pluginHost.openSource(instanceId) },
     )
 
-    val sources: StateFlow<List<MediaSource>> = combine(webdav, pluginSources) { wd, plugins ->
+    val sources: StateFlow<List<MediaSource>> = combine(webdav, smbSources, pluginSources) { wd, smb, plugins ->
         buildList {
             add(local)
             if (wd != null) add(wd)
+            addAll(smb)
             addAll(plugins)
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, listOfNotNull(local, webdav.value))
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, listOfNotNull(local, webdav.value) + smbSources.value)
 
     val installedPlugins: StateFlow<List<InstalledPluginEntity>> =
         pluginHost.database.pluginPackages().observeAll()
@@ -755,6 +765,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             }
             WebDav.load(app)?.let { server ->
                 scanner.scanIfStale(WebDavSource.ID) { WebDavLibraryDriver(server) }
+            }
+            for (cfg in smbStore.all()) {
+                scanner.scanIfStale(cfg.id) { SmbLibraryDriver(cfg) }
             }
         }
     }
@@ -1379,7 +1392,11 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         return when (sourceId) {
             LocalVideoSource.ID -> app.getString(R.string.source_local_name)
             WebDavSource.ID -> lastKnownWebDavName ?: app.getString(R.string.source_webdav_fallback_name)
-            else -> sourceId
+            else -> if (SmbStore.isSmbSourceId(sourceId)) {
+                smbStore.get(sourceId)?.name ?: app.getString(R.string.source_smb_fallback_name)
+            } else {
+                sourceId
+            }
         }
     }
 
@@ -1412,6 +1429,74 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun savedWebDav(): WebDav.Server? = WebDav.load(getApplication())
+
+    /** Saved SMB shares, newest last; includes the password for the edit form. */
+    fun smbConfigs(): List<SmbServerConfig> = smbStore.all()
+
+    fun smbConfig(sourceId: String): SmbServerConfig? = smbStore.get(sourceId)
+
+    /**
+     * The disk shares [cfg]'s server offers, or null when it refuses to list them (the user then
+     * types the share name). Throws [com.limelight.local.smb.SmbException] when the server is
+     * unreachable or rejects the account, so the form can say which.
+     */
+    suspend fun listSmbShares(cfg: SmbServerConfig): List<SmbShareEnum.ShareInfo>? =
+        withContext(Dispatchers.IO) { SmbConnector.listShares(cfg) }
+
+    /**
+     * Saves an SMB share after connecting to it, like [connectWebDav]: a wrong password, a missing
+     * share or an SMB1-only server fails here with a [com.limelight.local.smb.SmbException] and
+     * nothing is saved. When an edit points the source at another share or folder, the files
+     * scanned from the old place are dropped before the new scan; a new address for the same
+     * share keeps them (see [SmbServerConfig.libraryMovedFrom]).
+     */
+    suspend fun saveSmb(cfg: SmbServerConfig) {
+        val previous = withContext(Dispatchers.IO) {
+            SmbConnector.validate(cfg)
+            val old = smbStore.get(cfg.id)
+            smbStore.save(cfg)
+            old
+        }
+        val moved = previous != null && cfg.libraryMovedFrom(previous)
+        if (previous != null && !previous.sameEndpoint(cfg)) SmbClientPool.shared.evict(previous)
+        reloadSmbSources()
+        pluginManager.cancelSource(cfg.id)
+        shelves.remove(cfg.id)
+        searchAggregator.invalidateSourceCache(cfg.id)
+        refresh(cfg.id)
+        libraryMutationQueue.enqueue {
+            val scanner = LibraryScanner.get(getApplication())
+            if (moved) scanner.removeSource(cfg.id)
+            scanner.scanSource(SmbLibraryDriver(cfg))
+        }
+    }
+
+    fun renameSmb(sourceId: String, name: String) {
+        val cfg = smbStore.get(sourceId) ?: return
+        smbStore.save(cfg.copy(name = name))
+        reloadSmbSources()
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    /** Forgets an SMB share: its account, its scanned files and its pooled session. */
+    suspend fun removeSmb(sourceId: String) {
+        val cfg = withContext(Dispatchers.IO) {
+            smbStore.get(sourceId).also { smbStore.remove(sourceId) }
+        }
+        reloadSmbSources()
+        pluginManager.cancelSource(sourceId)
+        shelves.remove(sourceId)
+        searchAggregator.invalidateSourceCache(sourceId)
+        if (cfg != null && smbStore.all().none { it.sameEndpoint(cfg) }) SmbClientPool.shared.evict(cfg)
+        libraryMutationQueue.enqueue {
+            LibraryScanner.get(getApplication()).removeSource(sourceId)
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    private fun reloadSmbSources() {
+        smbSources.value = smbStore.all().map(::SmbSource)
+    }
 
     private fun snapshotCachedShelfItems(): Map<Pair<String, String>, Item> {
         val out = HashMap<Pair<String, String>, Item>()

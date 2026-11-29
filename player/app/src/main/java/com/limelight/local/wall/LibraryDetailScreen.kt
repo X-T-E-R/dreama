@@ -91,6 +91,7 @@ import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.smb.SmbStore
 import com.limelight.local.stream.DepthStrength
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -2034,7 +2035,7 @@ internal fun MovieVersionsSheet(
                         lead = when (file.sourceId) {
                             LocalVideoSource.ID -> WallIcons.Headset
                             WebDavSource.ID -> WallIcons.Cloud
-                            else -> WallIcons.Server
+                            else -> if (SmbStore.isSmbSourceId(file.sourceId)) WallIcons.Folder else WallIcons.Server
                         },
                         selected = isSelected,
                         subDanger = unreachable,
@@ -2090,7 +2091,7 @@ internal fun SeriesSourceSheet(
                     lead = when (item.sourceId) {
                         LocalVideoSource.ID -> WallIcons.Headset
                         WebDavSource.ID -> WallIcons.Cloud
-                        else -> WallIcons.Server
+                        else -> if (SmbStore.isSmbSourceId(item.sourceId)) WallIcons.Folder else WallIcons.Server
                     },
                     selected = item.sourceId == preferredSourceId,
                     subDanger = !item.isReachable,

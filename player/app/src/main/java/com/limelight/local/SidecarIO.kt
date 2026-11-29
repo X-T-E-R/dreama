@@ -14,6 +14,7 @@ import com.limelight.local.plugin.PluginLogger
 import java.io.Closeable
 import java.io.File
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 
 /**
@@ -333,22 +334,30 @@ object LocalSidecarResolver {
         allowedExts: Set<String>,
         allowLangSuffix: Boolean,
     ): Pair<String, String?>? {
-        val dot = fileName.lastIndexOf('.')
-        if (dot <= 0 || dot >= fileName.length - 1) return null
-        val ext = fileName.substring(dot + 1).lowercase(Locale.US)
+        // Compared in NFC: a name written from macOS (or over SMB from it) spells 'é' or 'が' as
+        // a base letter plus a combining mark, the same title typed elsewhere as one character.
+        // Names already in NFC (every ASCII name among them) come back unchanged.
+        val name = nfc(fileName)
+        val stem = nfc(videoStem)
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot >= name.length - 1) return null
+        val ext = name.substring(dot + 1).lowercase(Locale.US)
         if (ext !in allowedExts) return null
-        val base = fileName.substring(0, dot)
-        if (base.equals(videoStem, ignoreCase = true)) {
+        val base = name.substring(0, dot)
+        if (base.equals(stem, ignoreCase = true)) {
             return ext to null
         }
         if (allowLangSuffix &&
-            base.startsWith("$videoStem.", ignoreCase = true) &&
-            base.length > videoStem.length + 1
+            base.startsWith("$stem.", ignoreCase = true) &&
+            base.length > stem.length + 1
         ) {
-            return ext to base.substring(videoStem.length + 1)
+            return ext to base.substring(stem.length + 1)
         }
         return null
     }
+
+    private fun nfc(s: String): String =
+        if (Normalizer.isNormalized(s, Normalizer.Form.NFC)) s else Normalizer.normalize(s, Normalizer.Form.NFC)
 
     private fun queryMediaStoreSiblings(
         context: Context,

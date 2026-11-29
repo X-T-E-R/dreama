@@ -22,7 +22,7 @@ class WebDavSource(
     private val server: WebDav.Server,
     // A file's first bytes, read only when one whose name the player cannot open is played
     private val head: (String) -> ByteArray? = { WebDav.readHead(server, it, ContainerSniffer.HEAD_BYTES) },
-) : MediaSource {
+) : MediaSource, ReachabilityProbe {
 
     override val source = Source(ID, server.name ?: "Google Drive", SourceKind.WEBDAV,
         "WebDAV · " + server.base.substringAfter("://"))
@@ -77,7 +77,7 @@ class WebDavSource(
      * Cancels the underlying HTTP socket immediately when the calling coroutine is cancelled,
      * and throws [SourceUnavailableException] or [SourceNeedsAuthException] on failure.
      */
-    suspend fun probeReachable(timeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS): Unit = withContext(Dispatchers.IO) {
+    override suspend fun probeReachable(timeoutMs: Long): Unit = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { cont ->
             val handle = WebDav.enqueueProbe(
                 server,
@@ -134,7 +134,7 @@ class WebDavSource(
 
     companion object {
         const val ID = "webdav"
-        const val DEFAULT_PROBE_TIMEOUT_MS = 4_000L
+        const val DEFAULT_PROBE_TIMEOUT_MS = ReachabilityProbe.DEFAULT_PROBE_TIMEOUT_MS
         private const val HOME_ROW = 20
     }
 }

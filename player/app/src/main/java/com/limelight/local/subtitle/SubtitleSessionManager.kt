@@ -70,7 +70,7 @@ class SidecarDeadlineException(
     val deadlineMs: Long,
 ) : IOException("Sidecar $phase exceeded deadline (${deadlineMs}ms)")
 
-/** Discovers local sibling subtitle files for a `file://` or MediaStore `content://` video URI (S10). */
+/** Discovers sibling subtitle files for a `file://`, MediaStore `content://` or `smb://` video URI (S10). */
 fun interface LocalSidecarSubtitleDiscoverer {
     fun discover(videoUri: Uri): List<LocalSidecarEntry>
 }
@@ -578,7 +578,8 @@ class SubtitleSessionManager @JvmOverloads constructor(
         val scheme = videoUri.scheme?.lowercase(Locale.US).orEmpty()
         val out = ArrayList<ExternalSubtitleSpec>()
 
-        if (scheme == "file" || scheme == "content") {
+        // A share is listed like a local folder: one listing, language-suffixed names included
+        if (scheme == "file" || scheme == "content" || scheme == "smb") {
             val entries = localDiscoverer.discover(videoUri)
             for (entry in entries) {
                 coroutineContextCheck()

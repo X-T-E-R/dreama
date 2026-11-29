@@ -111,6 +111,7 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 - **本机**：MediaStore 里的所有视频，按所在文件夹分类，另有「全部视频」。第一次打开会请求存储权限，拒绝后首页那一行有「允许访问」。
 - **Google Drive（WebDAV）**：见下一节。没有配置过时，会在局域网里自动找 `_webdav._tcp`，找到后首页空状态和媒体库里会显示出来，点一下填密码即可；媒体库的「管理播放源」可以改地址和密码。保存前会先连一次，密码错了当场提示。
+- **SMB 共享（Windows 共享 / Samba / NAS）**：见下文「SMB 共享」。
 
 - **Jellyfin / Emby（内置插件）**：设置里的「播放源与插件」或媒体库左栏的「添加播放源」。会在局域网里自动搜索服务器（UDP 7359 探测），也可以手动填地址；地址和账号密码用手机扫码填。加好后首页和媒体库出现它的海报行，电影和剧集有详情页（选季选集、继续看），播放进度回写到服务器。同一页还能管理插件：查看权限、停用、卸载、看日志、添加第三方插件仓库。已知缺口：VR 画面里还不显示外挂字幕；详情页不能选清晰度、字幕和音轨（清晰度可以在播放时从手持画板「字幕音轨」页换，插件列出的音频版本还不能选）；尚未在头显上验证。
 
@@ -118,16 +119,16 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 ### 能放的格式
 
-本机、WebDAV、DLNA 投屏和插件播放用同一套解码器。视频只用头显的 MediaCodec 解码；音频先用 MediaCodec，头显没有的解码器交给内置的 FFmpeg（只有音频解码器，见 `jni/ffmpeg-audio/README.md`）。头显的音频解码器起不来或解到一半出错时，这个条目里这种格式不再交给它，从原位置改用 FFmpeg 重新放一次（写进应用日志，不弹错误，也不显示「缓冲中」）；下一个条目照常先试头显的解码器（起不来常常是上一个播放器还占着解码器），另一个条目也同样失败，本次运行里才不再交给它；FFmpeg 也解不了才报错。默认音轨按本应用自己的规则选（`LocalTrackSelector`），头显和 FFmpeg 能解的格式一视同仁：偏好语言 → 文件里的默认标记 → 正片音轨先于评论、解说音轨 → 系统语言 → 声道多的（5.1 / 7.1 先于 2.0，超过 7.1 的按 7.1 算）→ 编码（TrueHD、DTS-HD、FLAC、ALAC、PCM、E-AC-3 Atmos、E-AC-3、AC-4、DTS、AC-3、DTS Express、AAC、Opus、Vorbis、MP3、MP2）→ 码率。解码器是不是硬件、Media3 认为哪些格式在声道能力内，都不参与：Media3 自己的排序把这两项放在声道数前面，5.1 的 DTS / TrueHD 会输给 2.0 的 AAC，AAC 解码器自称硬件的头显上连 5.1 的 AC-3 也输。在面板里选过的音轨（按视频保存）仍然优先；默认音轨在拿到音轨列表时就定下，出声之前，不会中途换轨。多声道音频统一混成立体声：前左右各进一侧，中置 −3 dB 进两侧，环绕 −3 dB 进各自一侧（7.1 两对环绕各 −6 dB，6.1 后中 −6 dB 进两侧），LFE 不混入（同 ATSC A/52 Lo/Ro），整体再降 3 dB 后过一个不加延迟的峰值限幅器（上限满幅的 98%，150 ms 恢复），不会削波。FFmpeg 解出的声道先按 Android 的声道顺序原样放进对应位置（6.1 的后中、6.0 / 7.0 的环绕都各归其位，增益 1，不经过 swresample 的归一化），所以不管哪个解码器、哪种布局，每个声道进立体声的电平都和 5.1 一样；Android 没有位置的声道（宽声道、顶部声道等）并进最近的位置，超过 8 声道的流折成 8 声道，不会把没混过的多声道交给 AudioTrack；超过 8 声道又都没有声道名的流只保留前 8 个声道。有的布局在某个位置上要叠加到超过满幅（6.0 / 7.0 front、7.1 wide、octagonal、带顶部声道的布局、cube 和更大的布局），整体降 4.6 到 6 dB（22.2 最多 11 dB），叠加的声道不会在限幅器之前削波；常见布局（立体声到 7.1、6.1）不叠加，增益仍是 1。矩阵只要不只是搬动声道，就用浮点混音，16 位输入三个以上声道叠进一个位置时是削波而不是绕回成反相的爆音；纯搬动的仍是逐位相同的 16 位拷贝。
+本机、WebDAV、SMB 共享、DLNA 投屏和插件播放用同一套解码器。视频只用头显的 MediaCodec 解码；音频先用 MediaCodec，头显没有的解码器交给内置的 FFmpeg（只有音频解码器，见 `jni/ffmpeg-audio/README.md`）。头显的音频解码器起不来或解到一半出错时，这个条目里这种格式不再交给它，从原位置改用 FFmpeg 重新放一次（写进应用日志，不弹错误，也不显示「缓冲中」）；下一个条目照常先试头显的解码器（起不来常常是上一个播放器还占着解码器），另一个条目也同样失败，本次运行里才不再交给它；FFmpeg 也解不了才报错。默认音轨按本应用自己的规则选（`LocalTrackSelector`），头显和 FFmpeg 能解的格式一视同仁：偏好语言 → 文件里的默认标记 → 正片音轨先于评论、解说音轨 → 系统语言 → 声道多的（5.1 / 7.1 先于 2.0，超过 7.1 的按 7.1 算）→ 编码（TrueHD、DTS-HD、FLAC、ALAC、PCM、E-AC-3 Atmos、E-AC-3、AC-4、DTS、AC-3、DTS Express、AAC、Opus、Vorbis、MP3、MP2）→ 码率。解码器是不是硬件、Media3 认为哪些格式在声道能力内，都不参与：Media3 自己的排序把这两项放在声道数前面，5.1 的 DTS / TrueHD 会输给 2.0 的 AAC，AAC 解码器自称硬件的头显上连 5.1 的 AC-3 也输。在面板里选过的音轨（按视频保存）仍然优先；默认音轨在拿到音轨列表时就定下，出声之前，不会中途换轨。多声道音频统一混成立体声：前左右各进一侧，中置 −3 dB 进两侧，环绕 −3 dB 进各自一侧（7.1 两对环绕各 −6 dB，6.1 后中 −6 dB 进两侧），LFE 不混入（同 ATSC A/52 Lo/Ro），整体再降 3 dB 后过一个不加延迟的峰值限幅器（上限满幅的 98%，150 ms 恢复），不会削波。FFmpeg 解出的声道先按 Android 的声道顺序原样放进对应位置（6.1 的后中、6.0 / 7.0 的环绕都各归其位，增益 1，不经过 swresample 的归一化），所以不管哪个解码器、哪种布局，每个声道进立体声的电平都和 5.1 一样；Android 没有位置的声道（宽声道、顶部声道等）并进最近的位置，超过 8 声道的流折成 8 声道，不会把没混过的多声道交给 AudioTrack；超过 8 声道又都没有声道名的流只保留前 8 个声道。有的布局在某个位置上要叠加到超过满幅（6.0 / 7.0 front、7.1 wide、octagonal、带顶部声道的布局、cube 和更大的布局），整体降 4.6 到 6 dB（22.2 最多 11 dB），叠加的声道不会在限幅器之前削波；常见布局（立体声到 7.1、6.1）不叠加，增益仍是 1。矩阵只要不只是搬动声道，就用浮点混音，16 位输入三个以上声道叠进一个位置时是削波而不是绕回成反相的爆音；纯搬动的仍是逐位相同的 16 位拷贝。
 
 | 类别 | 能放 | 不能放 |
 |---|---|---|
-| 封装 | MP4 / M4V / MOV / 3GP / 3G2 / F4V、MKV / WebM、TS / TP / TRP（188 字节包）、M2TS / MTS（蓝光和 AVCHD 的 192 字节包）、AVI / DivX、FLV、MPG / MPEG / VOB | RMVB / RM、WMV / ASF、ISO、OGV / OGM：媒体库里照样列出，标「暂不支持」（只看扩展名，列表不读文件）；打开时先读文件开头 4 KB，其实是能放的封装（例如改了扩展名的 MP4 或 TS）就照常播放，否则说明原因，不会进播放器；开头读不到时报播放源自己的错误（连不上可重试、需要登录、文件不存在），不当作不支持；多版本电影不会默认选它，也不会被当作备选版本 |
+| 封装 | MP4 / M4V / MOV / 3GP / 3G2 / F4V、MKV / WebM、TS / TP / TRP（188 字节包）、M2TS / MTS（蓝光和 AVCHD 的 192 字节包）、AVI / DivX、FLV、MPG / MPEG / VOB | RMVB / RM、WMV / ASF、ISO、OGV / OGM：媒体库里照样列出，标「暂不支持」（只看扩展名，列表不读文件）；打开时先读文件开头 4 KB（本机、WebDAV、SMB 都一样），其实是能放的封装（例如改了扩展名的 MP4 或 TS）就照常播放，否则说明原因，不会进播放器；开头读不到时报播放源自己的错误（连不上可重试、需要登录或检查设置、文件不存在），不当作不支持；多版本电影不会默认选它，也不会被当作备选版本 |
 | 视频 | 头显 MediaCodec 有解码器的：H.264（PICO 4 实测）；HEVC、VP9、AV1、MPEG-2、MPEG-4 等取决于头显的硬件和系统解码器（尚未在头显上逐一验证） | 头显没有解码器的（例如 VC-1）：打开时报「这台头显无法解码 VC-1 视频」，不会只放声音不出画面；分辨率或帧率超出解码能力时也会说明 |
 | 音频 | AAC、MP3、Opus、Vorbis、FLAC、ALAC、PCM、G.711、AMR；AC-3、E-AC-3（含 Atmos 的基础声道）、DTS（核心、DTS-HD MA 无损、DTS Express）、TrueHD（含 Atmos 的基础声道）、MP1 / MP2 | DTS UHD / DTS:X P2、AC-4、MPEG-H、IAMF、DSD，MKV 里的 MLP、RealAudio、WavPack 等 Media3 读不了的音轨，以及 M2TS 里的蓝光 LPCM：音轨列表里标「不支持」，不会被默认选中；画板切音轨时跳过它们并提示，没有别的能放就停在原来的音轨；文件只有这类音轨时提示「× 音频无法解码，将静音播放」。解码中途出错（4003）单独提示「× 音频解码出错，请重试」，可以重试 |
 | 字幕 | 内嵌 SRT、ASS / SSA、WebVTT、PGS、VobSub、DVB；外挂 `.srt`、`.ass`、`.ssa`、`.vtt` | 外挂 `.sup`（PGS）和 `.idx` + `.sub`（VobSub） |
 
-M2TS / MTS 由 `M2tsExtractor` 读：每个包去掉前 4 字节的时间戳再交给 TS 解析，跳转位置和时长按 192 ↔ 188 字节换算；它只经过数据源（DataSource），不看文件路径，所以本机、WebDAV 和 DLNA 都一样，以后接入的播放源也一样。TS 和 M2TS 里按蓝光方式放的流都能读到：DTS（0x82）和 DTS-HD（0x85 / 0x86 / 0xA2，经 Media3 的 DTS 读取器）、TrueHD（0x83，带 AC-3 核心的只取 TrueHD）、E-AC-3（0x84 / 0xA1）和 PGS 字幕（0x90）；Media3 自己只认 0x82（打开了 `FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS`），其余由 `HdmvPayloadReaderFactory` 补上。0x80 和 0x86 在普通 TS 里另有含义（DigiCipher II 视频、SCTE-35），只在 M2TS 或带 HDMV 注册描述符的 TS 里按蓝光解释：节目级的（`HdmvTsExtractor` 在 TS 开头约 110 KB 里找节目表）和流级的都算，所以存成 .ts 的蓝光流也保留 DTS-HD MA 和 LPCM。开头被截掉半个包的 M2TS 从第一个完整的包读起，判断规则和格式检查（`ContainerSniffer`）共用。蓝光 LPCM（0x80）和 VC-1（0xEA）没有能用的解码器，照样列出并写明格式：VC-1 画面打开时报无法解码，LPCM 音轨标「不支持」。`.strm` 链接文件不列出。在头显上检查这些格式用的样片（每个声道依次响一声、全声道满幅一段、中置对白压在响亮环绕上一段）可以用 `sh scripts/make-format-samples.sh 输出目录` 生成。
+M2TS / MTS 由 `M2tsExtractor` 读：每个包去掉前 4 字节的时间戳再交给 TS 解析，跳转位置和时长按 192 ↔ 188 字节换算；它只经过数据源（DataSource），不看文件路径，所以本机、WebDAV、SMB 和 DLNA 都一样，以后接入的播放源也一样。TS 和 M2TS 里按蓝光方式放的流都能读到：DTS（0x82）和 DTS-HD（0x85 / 0x86 / 0xA2，经 Media3 的 DTS 读取器）、TrueHD（0x83，带 AC-3 核心的只取 TrueHD）、E-AC-3（0x84 / 0xA1）和 PGS 字幕（0x90）；Media3 自己只认 0x82（打开了 `FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS`），其余由 `HdmvPayloadReaderFactory` 补上。0x80 和 0x86 在普通 TS 里另有含义（DigiCipher II 视频、SCTE-35），只在 M2TS 或带 HDMV 注册描述符的 TS 里按蓝光解释：节目级的（`HdmvTsExtractor` 在 TS 开头约 110 KB 里找节目表）和流级的都算，所以存成 .ts 的蓝光流也保留 DTS-HD MA 和 LPCM。开头被截掉半个包的 M2TS 从第一个完整的包读起，判断规则和格式检查（`ContainerSniffer`）共用。蓝光 LPCM（0x80）和 VC-1（0xEA）没有能用的解码器，照样列出并写明格式：VC-1 画面打开时报无法解码，LPCM 音轨标「不支持」。`.strm` 链接文件不列出。在头显上检查这些格式用的样片（每个声道依次响一声、全声道满幅一段、中置对白压在响亮环绕上一段）可以用 `sh scripts/make-format-samples.sh 输出目录` 生成。
 
 ### 搜索
 
@@ -159,6 +160,27 @@ adb shell am start -n dev.dreama.player.debug/com.limelight.local.wall.WallActiv
 ```
 
 Moonlight 原来的串流入口在「投屏」页的「电脑串流」里。
+
+### SMB 共享
+
+Windows 共享文件夹、Samba、群晖 / 威联通 / OpenMediaVault 这类 NAS 都能直接当播放源，和 WebDAV 地位相同：浏览、媒体库扫描和 TMDB 刮削、文件夹里的海报和 NFO、同名外挂字幕（srt / ass / ssa / vtt，带语言后缀也认）、同名弹幕 XML、续播、出错提示、格式检查和 M2TS 都一样。只用 SMB2 / SMB3（2.0.2 到 3.1.1），不支持 SMB1。
+
+- **添加**：设置里的「播放源与插件」或媒体库左栏的「添加播放源」。局域网里广播了 `_smb._tcp`（mDNS）的服务器会自动列出来，点一下即可；也可以点「SMB 共享」手动填服务器，`192.168.1.10`、`nas.local:4455`、`\\nas\电影\华语` 和 `smb://nas/电影` 几种写法都行。共享名可以留空，连上后列出服务器上能浏览的共享让你选；子文件夹选填；用户名、密码、域选填，不填就以访客连接。地址和账号密码可以用手机扫码填，和 Jellyfin 一样。
+- **保存前先连一次**，失败时分别告诉你是哪一种：连不上主机、用户名或密码不对、服务器不允许访客、没有这个共享、账号没有读取权限、服务器只支持 SMB1。
+- **多个共享**：可以加多个，媒体库的「管理播放源」里每个一行，点进去改或删除。
+- **扫描**：每个文件夹只列一次目录，大小和修改时间都从目录列表里取，不逐个查询文件；只读取 `.nfo`。播放时扫描暂停。服务器关机或断网时扫描直接停下，不会把已有的片子标成丢失。
+- **播放**：Media3 直接读共享（`local/smb/SmbDataSource.kt`），流水线读取（最多 4 个 512 KiB 的读请求同时在路上，刚打开或跳转后从 128 KiB 起步），长度已知、可以随意跳转；断网或空闲断线后自动重连，从断开的那个字节接着读。网线连千兆的 Mac 对 OpenMediaVault 实测：顺序读 29–43 MB/s，20 次随机跳转（每次重新打开并读 2 MB）共 2.4–3.6 秒，单次中位 120–170 ms；80 Mbps 的 4K remux 只需 10 MB/s。头显 Wi-Fi 上尚未实测。播放中卡住时和 WebDAV 一样提示「缓冲中…」；头显的音频解码器出错、改用 FFmpeg 从原位置重新放时，用的还是已登录的会话，不重新登录。Media3 取消读取（跳转、退出播放）时打断读线程，文件句柄照样在服务器上关掉（smbj 在被打断的线程上发不出请求，关闭时暂时清掉打断标记再发）。
+- **格式**：RMVB / RM、WMV / ASF、ISO、OGV / OGM 在浏览和媒体库里标「暂不支持」（只看文件名）；打开时在已登录的会话上读一次文件开头 4 KB（`SmbFs.readHead`，一次打开、一个读请求，不预读），改了扩展名的 MP4 或 TS 照常播放；读不到时是共享本身的错误：连不上或超时提示重试，登录被拒提示检查设置，不显示「暂不支持」。封装按文件内容判断，所以 M2TS / MTS 和存成 .ts 的蓝光流从共享上读和本机一样：192 字节包、跳转换算、在开头约 110 KB 里找 HDMV 节目表都在第一次打开里完成，不多开一次文件。
+- **凭据**：和 WebDAV 一样，明文存在应用私有的 SharedPreferences（`depth3d_smb`）里。播放地址是 `smb://<播放源 id>@主机/共享/路径`，地址里只有播放源 id，不带账号密码。
+- 已知缺口：首页空状态里没有 SMB 的入口卡片（从「添加播放源」进）；不跟随 DFS 引用；弹幕只认和视频同名的 `.xml`。尚未在头显上验证。
+
+实现在 `player/app/src/main/java/com/limelight/local/smb/`，用的是 [smbj](https://github.com/hierynomus/smbj)（Apache-2.0）：只支持 SMB2/3，服务器要求加密时走 SMB3 加密，体积小，签名和加密直接用 App 已有的 Bouncy Castle。列共享用的 SRVSVC `NetrShareEnum` 是自己写的，没有引入依赖 Guava 的 smbj-rpc。没有选 jcifs-ng：它是 LGPL，默认还开着 SMB1，不支持 SMB3 加密，也要把 Bouncy Castle 注册成全局 JCE 提供者。单测全部跑在内存里的假共享上；连真服务器的集成测试只在设置了环境变量时运行，只列目录和读文件：
+
+```bash
+cd player
+DREAMA_SMB_HOST=<主机> DREAMA_SMB_SHARE=<共享> DREAMA_SMB_USER=<用户> DREAMA_SMB_PASS=<密码> \
+  ./gradlew :app:testNonRootDebugUnitTest --rerun --tests 'com.limelight.local.smb.SmbIntegrationTest'
+```
 
 ### 手机投屏（DLNA）
 
@@ -228,6 +250,10 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | quickjs-kt（插件运行时 QuickJS 绑定） | 1.0.18，[dokar3/quickjs-kt](https://github.com/dokar3/quickjs-kt)（内嵌 QuickJS / c-vector） | Apache-2.0（QuickJS 与 c-vector 为 MIT） | `player/app/build.gradle` |
 | jsoup（`ctx.parse.html` / `xml`） | 1.24.1，[jhy/jsoup](https://github.com/jhy/jsoup) | MIT | `player/app/build.gradle` |
 | kotlinx-serialization-json（JSON AST / Schema 校验） | 1.13.0，[Kotlin/kotlinx.serialization](https://github.com/Kotlin/kotlinx.serialization) | Apache-2.0 | `player/app/build.gradle` |
+| smbj（SMB2/3 客户端） | 0.15.0，[hierynomus/smbj](https://github.com/hierynomus/smbj)（另用到 App 已有的 bcprov-jdk18on 1.85.2） | Apache-2.0 | `player/app/build.gradle` |
+| asn-one（随 smbj，SPNEGO 的 ASN.1 编解码） | 0.6.0，[hierynomus/asn-one](https://github.com/hierynomus/asn-one) | Apache-2.0 | `player/app/build.gradle`（传递依赖） |
+| mbassador（随 smbj，连接和会话事件） | 1.3.2，[bennidi/mbassador](https://github.com/bennidi/mbassador) | MIT | `player/app/build.gradle`（传递依赖） |
+| slf4j-api（jmDNS 已在用，smbj 把它从 2.0.7 升到 2.0.18） | 2.0.18，[qos-ch/slf4j](https://github.com/qos-ch/slf4j) | MIT | `player/app/build.gradle`（传递依赖） |
 | quickjs-emscripten（开发工具 QuickJS WASM） | 0.32.0，[justjake/quickjs-emscripten](https://github.com/justjake/quickjs-emscripten) | MIT | `tools/plugin-kit/package.json` |
 | ajv（共用 JSON Schema 校验） | 8.20.0，[ajv-validator/ajv](https://github.com/ajv-validator/ajv) | MIT | `tools/plugin-kit/package.json` |
 | linkedom（开发工具 `ctx.parse.xml`） | 0.18.15，[WebReflection/linkedom](https://github.com/WebReflection/linkedom) | ISC | `tools/plugin-kit/package.json` |
@@ -238,7 +264,7 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | 测试依赖：`mockwebserver` 5.5.0、`kotlinx-coroutines-test` 1.11.0、`sqlite-jdbc` 3.54.1.0、`room-testing` 2.8.5、`robolectric` 4.18.1 | Maven Central | Apache-2.0 / MIT（Robolectric） | `player/app/build.gradle`（`testImplementation`） |
 | Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `depth3d Host.app/Contents/` |
 
-都和本项目的 GPLv3 兼容，许可原文在各自目录里。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
+都和本项目的 GPLv3 兼容，许可原文在各自目录里（Maven 依赖的随各自的 jar 和 POM 发布）。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
 
 ## 原型用法
 

@@ -30,9 +30,9 @@ import com.limelight.local.library.LibraryTab
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.ReachabilityProbe
 import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.UnsupportedFormatException
-import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.stream.RetryAction
@@ -91,6 +91,13 @@ sealed interface Page {
         val returnAfterSuccess: Boolean = false,
     ) : Page
     data class SourceEdit(val instanceId: String) : Page
+    /** Add (no [sourceId]) or edit an SMB share; [prefillHost] comes from LAN discovery. */
+    data class SmbForm(
+        val sourceId: String? = null,
+        val prefillHost: String? = null,
+        val suggestedName: String? = null,
+    ) : Page
+    data class SmbEdit(val sourceId: String) : Page
     data class PluginDetail(val pluginId: String) : Page
     data class RepoBrowse(val repoUrl: String) : Page
     data object PluginDeveloper : Page
@@ -307,7 +314,7 @@ class WallNav(
                     itemId = itemId,
                     fallbackTitle = fallbackTitle,
                     startMs = startMs,
-                    shouldProbeWebDav = src is WebDavSource && (forceProbe || model.isSourceUnavailable(sourceId)),
+                    shouldProbeWebDav = src is ReachabilityProbe && (forceProbe || model.isSourceUnavailable(sourceId)),
                     onWebDavProbeSuccess = { model.refresh(sourceId) },
                 )
                 actions.launchPlayer(info, src.source.id, itemId, parentId)
@@ -407,6 +414,11 @@ class WallNav(
     ) = open(Page.PluginForm(pluginId, instanceId, prefillServerUrl, suggestedName, reloginOnly, returnAfterSuccess))
 
     fun openSourceEdit(instanceId: String) = open(Page.SourceEdit(instanceId))
+
+    fun openSmbForm(sourceId: String? = null, prefillHost: String? = null, suggestedName: String? = null) =
+        open(Page.SmbForm(sourceId, prefillHost, suggestedName))
+
+    fun openSmbEdit(sourceId: String) = open(Page.SmbEdit(sourceId))
 
     fun openPluginDetail(pluginId: String) = open(Page.PluginDetail(pluginId))
 
@@ -571,6 +583,8 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     Page.AddSource -> AddSourceScreen(model, nav)
                     is Page.PluginForm -> PluginFormScreen(model, nav, page)
                     is Page.SourceEdit -> SourceEditScreen(model, nav, page)
+                    is Page.SmbForm -> SmbFormScreen(model, nav, page)
+                    is Page.SmbEdit -> SmbEditScreen(model, nav, page)
                     is Page.PluginDetail -> PluginDetailScreen(model, nav, page)
                     is Page.RepoBrowse -> RepoBrowseScreen(model, nav, page)
                     Page.PluginDeveloper -> PluginDeveloperScreen(model, nav)
@@ -602,8 +616,9 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
 }
 
 /**
- * Resolves [PlaybackInfo] for a merged-library file, running a short cancellable WebDAV reachability
- * probe when [shouldProbeWebDav] is true so offline shares fail fast instead of waiting 60 s.
+ * Resolves [PlaybackInfo] for a merged-library file, running a short cancellable reachability probe
+ * (WebDAV, SMB: any [ReachabilityProbe]) when [shouldProbeWebDav] is true so offline shares fail fast
+ * instead of waiting 60 s.
  * Throws [SourceUnavailableException] on probe timeout so callers treat timeouts as recoverable errors
  * rather than silent coroutine cancellation.
  */
@@ -613,16 +628,16 @@ internal suspend fun resolveLibraryPlaybackInfo(
     fallbackTitle: String?,
     startMs: Long,
     shouldProbeWebDav: Boolean,
-    probeTimeoutMs: Long = WebDavSource.DEFAULT_PROBE_TIMEOUT_MS,
+    probeTimeoutMs: Long = ReachabilityProbe.DEFAULT_PROBE_TIMEOUT_MS,
     onWebDavProbeSuccess: () -> Unit = {},
 ): PlaybackInfo {
-    if (shouldProbeWebDav && src is WebDavSource) {
+    if (shouldProbeWebDav && src is ReachabilityProbe) {
         try {
             withTimeout(probeTimeoutMs + 500L) {
                 src.probeReachable(probeTimeoutMs)
             }
         } catch (te: TimeoutCancellationException) {
-            throw SourceUnavailableException("WebDAV probe timed out", te)
+            throw SourceUnavailableException("${src.source.kind} probe timed out", te)
         }
         onWebDavProbeSuccess()
     }

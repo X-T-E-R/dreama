@@ -1313,6 +1313,49 @@
     <string name="settings_meta_plugins_row_need_confirm">需要在插件管理里确认权限</string>
     <string name="lib_detail_plugin_rating">%1$s %2$.1f</string>
     <string name="lib_detail_meta_user_plugin">手动指定 · %1$s</string>
+
+    <!-- SMB shares (Windows / Samba / NAS) as a playback source -->
+    <string name="source_smb_fallback_name">SMB 共享</string>
+    <string name="add_source_smb_tile">SMB 共享</string>
+    <string name="add_source_smb_lan_sub">SMB 共享 · %1$s</string>
+    <string name="smb_form_title_add">添加 SMB 共享</string>
+    <string name="smb_form_title_edit">编辑「%1$s」</string>
+    <string name="smb_form_phone_name">SMB 共享</string>
+    <string name="smb_field_name">显示名称（选填）</string>
+    <string name="smb_field_name_placeholder">例如 客厅 NAS</string>
+    <string name="smb_field_host">服务器</string>
+    <string name="smb_field_host_placeholder">192.168.1.10 或 nas.local</string>
+    <string name="smb_field_share">共享名（选填，留空则列出服务器上的共享）</string>
+    <string name="smb_field_share_placeholder">例如 Movies</string>
+    <string name="smb_field_subfolder">子文件夹（选填）</string>
+    <string name="smb_field_subfolder_placeholder">例如 影视/电影</string>
+    <string name="smb_field_user">用户名（选填，留空则以访客连接）</string>
+    <string name="smb_field_pass">密码</string>
+    <string name="smb_field_domain">域或工作组（选填）</string>
+    <string name="smb_field_guest">以访客身份连接</string>
+    <string name="smb_form_connect">连接并保存</string>
+    <string name="smb_form_connecting">正在连接…</string>
+    <string name="smb_share_pick_title">选择共享</string>
+    <string name="smb_share_pick_sub">%1$s 上可以访问的共享</string>
+    <string name="smb_share_manual">手动填写共享名</string>
+    <string name="smb_share_manual_sub">共享不在列表里，或想直接填写名称</string>
+    <string name="smb_share_none">这台服务器没有列出共享，请填写共享名。</string>
+    <string name="smb_setup_hint">检查 SMB 共享的服务器地址、共享名和账号。</string>
+    <string name="smb_err_host_required">请填写服务器地址。</string>
+    <string name="smb_err_host_not_found">找不到这台主机：%1$s。请检查名称有没有拼错，或者改填它的 IP 地址。</string>
+    <string name="smb_err_password_again">服务器或域改了，请重新填写密码。保存的密码只会发给原来那台服务器。</string>
+    <string name="smb_err_host_unreachable">连不上 %1$s，请确认地址正确、设备已开机并且在同一个网络里。</string>
+    <string name="smb_err_auth">用户名或密码不对，请检查后重试。</string>
+    <string name="smb_err_guest">这台服务器不允许访客访问，请填写用户名和密码。</string>
+    <string name="smb_err_share_not_found">服务器上没有名为「%1$s」的共享。</string>
+    <string name="smb_err_access_denied">这个账号没有读取「%1$s」的权限。</string>
+    <string name="smb_err_smb1">这台服务器只支持 SMB1。Dreama 只支持 SMB2 和 SMB3，请在服务器设置里启用 SMB2 或更高版本。</string>
+    <string name="smb_err_not_found">找不到这个文件夹，请检查子文件夹路径。</string>
+    <string name="smb_err_timeout">服务器没有及时响应，请稍后重试。</string>
+    <string name="smb_err_connection_lost">和服务器的连接断开了，请重试。</string>
+    <string name="smb_err_protocol">服务器的响应无法识别，请确认它是 SMB 文件共享。</string>
+    <string name="player_buffering_smb">正在从共享缓冲…</string>
+
     <!-- Formats the player cannot open or decode (media/FormatSupport.kt) -->
     <string name="player_error_container_unsupported">暂不支持这种视频封装格式</string>
     <string name="player_error_video_codec_named">这台头显无法解码 %1$s 视频</string>
