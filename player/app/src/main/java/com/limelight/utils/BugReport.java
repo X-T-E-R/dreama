@@ -6,6 +6,7 @@ import android.preference.PreferenceManager;
 
 import com.limelight.BuildConfig;
 import com.limelight.FileLog;
+import com.limelight.local.library.TmdbLogSanitizer;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.io.BufferedReader;
@@ -311,21 +312,68 @@ public final class BugReport {
         return "\n----- " + log.getName() + " -----\n";
     }
 
+    private static final long WHOLE_LOG_REDACT_MAX_BYTES = 8L * 1024 * 1024;
+    private static final int STREAM_REDACT_CHUNK_CHARS = 65536;
+    private static final int STREAM_REDACT_OVERLAP_CHARS = 2048;
+
     private static void appendLog(Writer out, File log) throws IOException {
         if (log == null || !log.isFile()) {
             return;
         }
         out.write(logTitle(log));
+        long length = log.length();
+        if (length <= WHOLE_LOG_REDACT_MAX_BYTES) {
+            // Normal log files (FileLog caps at 5 MB) are redacted as a single string so no
+            // secret or query parameter can ever straddle a chunk boundary.
+            byte[] bytes = readRange(log, 0, length);
+            String fullText = new String(bytes, StandardCharsets.UTF_8);
+            out.write(TmdbLogSanitizer.redactLogText(fullText));
+            return;
+        }
         BufferedReader in = new BufferedReader(new InputStreamReader(
                 new FileInputStream(log), StandardCharsets.UTF_8));
         try {
-            char[] chunk = new char[16384];
-            int read;
-            while ((read = in.read(chunk)) > 0) {
-                out.write(chunk, 0, read);
-            }
+            redactReaderSlidingWindow(in, out, STREAM_REDACT_CHUNK_CHARS, STREAM_REDACT_OVERLAP_CHARS);
         } finally {
             in.close();
+        }
+    }
+
+    /**
+     * Streaming fallback for unusually large log files: redacts complete lines strictly up to the
+     * last newline in the window so a line containing a secret (e.g. {@code api_key=...}) is never
+     * split mid-line before redaction. Falls back to an overlapping sliding window only when a
+     * single line without newlines exceeds {@code chunkChars}.
+     */
+    static void redactReaderSlidingWindow(BufferedReader in, Writer out, int chunkChars, int overlapChars)
+            throws IOException {
+        StringBuilder window = new StringBuilder(chunkChars + overlapChars);
+        char[] readBuf = new char[Math.min(8192, Math.max(256, chunkChars))];
+        int n;
+        while ((n = in.read(readBuf)) != -1) {
+            window.append(readBuf, 0, n);
+            if (window.length() >= chunkChars) {
+                int lastNewline = window.lastIndexOf("\n");
+                if (lastNewline >= 0) {
+                    String completeLines = window.substring(0, lastNewline + 1);
+                    out.write(TmdbLogSanitizer.redactLogText(completeLines));
+                    window.delete(0, lastNewline + 1);
+                } else {
+                    String redacted = TmdbLogSanitizer.redactLogText(window.toString());
+                    int emitLen = redacted.length() - overlapChars;
+                    if (emitLen > 0) {
+                        out.write(redacted, 0, emitLen);
+                        window.setLength(0);
+                        window.append(redacted, emitLen, redacted.length());
+                    } else {
+                        window.setLength(0);
+                        window.append(redacted);
+                    }
+                }
+            }
+        }
+        if (window.length() > 0) {
+            out.write(TmdbLogSanitizer.redactLogText(window.toString()));
         }
     }
 
@@ -382,7 +430,7 @@ public final class BugReport {
             text.insert(0, "----- cut to the newest " + limit + " of the logs, the oldest "
                     + leftOut + " bytes left out -----\n");
         }
-        return text.toString();
+        return TmdbLogSanitizer.redactLogText(text.toString());
     }
 
     // Where the first whole line in a slice starts: after its first newline,

@@ -123,6 +123,11 @@ class WallPluginSourceManager(
             if (inst.instanceId in pendingInstanceIds) continue
             val pkg = pkgsById[inst.pluginId] ?: continue
             if (!pkg.enabled || !inst.enabled) continue
+            val isMetadataOnly = runCatching {
+                val manifest = com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson)
+                com.limelight.local.plugin.PluginExportInspector.isMetadataOnly(pkg, manifest)
+            }.getOrDefault(false)
+            if (isMetadataOnly) continue
             val sourceId = PluginMediaSource.sourceIdFor(inst.instanceId)
             val sig = InstanceSignature(
                 instanceId = inst.instanceId,
@@ -203,6 +208,7 @@ class WallPluginSourceManager(
         source: MediaSource,
         shelves: MutableMap<String, Load<List<Shelf>>>,
         forceLoadingState: Boolean = false,
+        onReady: ((sourceId: String, shelves: List<Shelf>) -> Unit)? = null,
     ): Job {
         val sourceId = source.source.id
         refreshJobs.remove(sourceId)?.cancel()
@@ -220,6 +226,9 @@ class WallPluginSourceManager(
                 Load.Failed(e)
             }
             shelves[sourceId] = outcome
+            if (outcome is Load.Ready) {
+                onReady?.invoke(sourceId, outcome.value)
+            }
         }
         refreshJobs[sourceId] = job
         return job

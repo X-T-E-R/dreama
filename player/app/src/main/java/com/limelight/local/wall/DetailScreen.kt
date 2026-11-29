@@ -143,38 +143,37 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
         }
     }
 
-    val item = detailed
-    val canFavorite = remember(src) { DetailStateLogic.supportsFavorites(src) }
+    val localFavoritePref by remember(model, page.sourceId, detailed.id) {
+        model.observePluginItemFavorite(page.sourceId, detailed.id)
+    }.collectAsState(initial = null)
+    val effectiveFavorite = if (localFavoritePref != null) {
+        localFavoritePref?.favoriteAt != null
+    } else {
+        detailed.favorite == true
+    }
+    val item = detailed.copy(favorite = effectiveFavorite)
+    val canFavorite = remember(src) { src is PluginMediaSource }
     val canPlayed = remember(src) { DetailStateLogic.supportsPlayed(src) }
     var favoriteBusy by remember(page.sourceId, page.item.id) { mutableStateOf(false) }
     var playedBusy by remember(page.sourceId, page.item.id) { mutableStateOf(false) }
 
     fun toggleFavorite() {
-        val pluginSrc = src as? PluginMediaSource ?: return
+        val activeSrc = src ?: return
         if (favoriteBusy) return
-        val prev = item.favorite == true
-        val next = !prev
+        val next = !effectiveFavorite
         favoriteBusy = true
         actionNotice = null
-        detailed = item.copy(favorite = next)
+        detailed = detailed.copy(favorite = next)
         scope.launch {
             try {
-                pluginSrc.setFavorite(item.id, next)
+                // Local-first persistence + best-effort plugin `setFavorite` sync (remote failure
+                // never rolls back local favorite, per `docs/specs/09-infuse-home.md` P6).
+                model.setPluginItemFavorite(activeSrc, item, next)
                 actionNotice = context.getString(
                     if (next) R.string.detail_favorite_added else R.string.detail_favorite_removed,
                 )
             } catch (e: CancellationException) {
-                detailed = item.copy(favorite = prev)
                 throw e
-            } catch (e: Exception) {
-                detailed = item.copy(favorite = prev)
-                actionNotice = SourceErrorDispatcher.dispatch(
-                    error = e,
-                    sourceKind = pluginSrc.source.kind,
-                    sourceName = pluginSrc.source.name,
-                    strings = strings,
-                    needsPermissionReconfirm = model.needsPermissionReconfirm(pluginSrc),
-                ).message
             } finally {
                 favoriteBusy = false
             }

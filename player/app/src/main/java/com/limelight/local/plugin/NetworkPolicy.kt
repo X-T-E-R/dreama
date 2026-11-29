@@ -153,6 +153,56 @@ class NetworkPolicy(
         validateResourceUrl(rawUrl, previousScheme)
 
     /**
+     * Validates an image URL returned by the `metadata` capability (initial request or
+     * redirect hop). Unlike general playback CDN URLs, metadata plugin images MUST stay
+     * strictly within `permissions.hosts` (and `permissions.userHosts` when declared),
+     * enforce HTTPS on public hosts, and obey all §11.3 loopback/private/redirect rules.
+     */
+    fun validateMetadataImageUrl(rawUrl: String, previousScheme: String? = null): ValidatedUrl =
+        validateFetchUrl(rawUrl, previousScheme)
+
+    /**
+     * Fast syntax & host-whitelist precheck for `metadata` capability image URLs BEFORE
+     * fetching. Rejects any host outside `permissions.hosts` (or declared `userHosts`),
+     * non-http(s) schemes, loopback/link-local/reserved literals, disallowed private/LAN
+     * hosts, and plaintext HTTP on public hosts.
+     */
+    fun validateMetadataImageUrlPrecheck(rawUrl: String): HttpUrl {
+        val url = parseAndCheckScheme(rawUrl, previousScheme = null)
+        val host = canonicalizeHost(url.host)
+        rejectForbiddenHostName(host)
+
+        val parsedIp = parseAnyIpLiteral(host)
+        if (parsedIp != null) {
+            checkNoAlwaysBlockedAddresses(host, listOf(parsedIp))
+        }
+
+        val inHosts = matchesWhitelist(host, normalizedHosts)
+        val inUserHosts = permissions.userHosts &&
+            (host in normalizedUserHosts || (parsedIp != null && isUserConfiguredHost(host, listOf(parsedIp))))
+        val inDeclaredScope = inHosts || inUserHosts
+        if (!inDeclaredScope) {
+            throw NetworkPolicyException("资料图片主机不在插件声明的访问白名单内：$host")
+        }
+
+        val isPrivateOrLan = (parsedIp != null && isPrivateAddress(parsedIp)) || isLocalDomain(host)
+        if (isPrivateOrLan && !permissions.lan) {
+            throw NetworkPolicyException("插件未声明局域网权限，禁止访问私有图片地址：$host")
+        }
+
+        if (url.scheme == "http") {
+            if (requireHttpsAlways) {
+                throw NetworkPolicyException("此请求仅允许使用 HTTPS：$host")
+            }
+            val httpAllowed = inUserHosts || (permissions.lan && isPrivateOrLan)
+            if (!httpAllowed) {
+                throw NetworkPolicyException("公网白名单资料图片必须使用 HTTPS，禁止明文 HTTP：$host")
+            }
+        }
+        return url
+    }
+
+    /**
      * Fast syntax & literal-IP check used during manifest/payload mapping BEFORE
      * the resource is actually fetched. Rejects non-http(s), forbidden names
      * (`localhost.`), all non-standard IP literal notations (`127.1`, `0x7f.0.0.1`,

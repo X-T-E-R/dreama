@@ -63,6 +63,8 @@ class PluginBoundaryGuardTest {
         "com/limelight/local/wall/Components.kt",
         // Talks only to a paired depth3d Host over its pinned-certificate control port.
         "com/limelight/local/stream/HostProtocolClient.kt",
+        // Talks only to TMDB metadata endpoints (never plugin URLs or playback).
+        "com/limelight/local/library/TmdbClient.kt",
     )
 
     private val rawPlaybackOrHttpPatterns = listOf(

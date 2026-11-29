@@ -18,7 +18,8 @@
     "subtitles",
     "danmaku",
     "live",
-    "categories"
+    "categories",
+    "metadata"
   ],
   "permissions": {
     "hosts": ["api.reference.invalid", "*.cdn.reference.invalid"],

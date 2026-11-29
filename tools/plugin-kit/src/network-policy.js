@@ -440,6 +440,42 @@ export class NetworkPolicy {
     return url;
   }
 
+  /**
+   * Strict host-whitelist precheck for `metadata` capability image URLs:
+   * image host MUST belong to `permissions.hosts` (or `userHosts` when declared),
+   * and public hosts must use HTTPS.
+   */
+  validateMetadataImageUrlPrecheck(rawUrl) {
+    const url = this._parseAndCheckScheme(rawUrl, null);
+    const host = canonicalizeHost(url.hostname);
+    this._rejectForbiddenHostName(host);
+
+    const parsedIp = parseAnyIpLiteral(host);
+    if (parsedIp) {
+      this._checkNoAlwaysBlocked(host, [parsedIp]);
+    }
+
+    const inHosts = matchesWhitelist(host, this.permissions.hosts);
+    const inUserHosts = this.permissions.userHosts &&
+      (this.userHosts.has(host) || (parsedIp && this._isUserConfiguredHost(host, [parsedIp])));
+    const inDeclaredScope = inHosts || inUserHosts;
+    if (!inDeclaredScope) {
+      throw new NetworkPolicyError(`资料图片主机不在插件声明的访问白名单内：${host}`);
+    }
+
+    const isPrivateOrLan = (parsedIp && isPrivateBytes(parsedIp)) || isLocalDomain(host);
+    if (isPrivateOrLan && !this.permissions.lan) {
+      throw new NetworkPolicyError(`插件未声明局域网权限，禁止访问私有图片地址：${host}`);
+    }
+    if (url.protocol === 'http:') {
+      const httpAllowed = inUserHosts || (this.permissions.lan && isPrivateOrLan);
+      if (!httpAllowed) {
+        throw new NetworkPolicyError(`公网白名单资料图片必须使用 HTTPS，禁止明文 HTTP：${host}`);
+      }
+    }
+    return url;
+  }
+
   validatePlaybackUrlSyntax(rawUrl) {
     return this.validateResourceUrlPrecheck(rawUrl);
   }

@@ -38,7 +38,8 @@ class ManifestAndPermissionTest {
         assertEquals(1, ref.api)
         assertEquals("dev.dreama.reference", ref.id)
         assertEquals(PluginAuthMode.QR, ref.auth)
-        assertEquals(9, ref.capabilities.size)
+        assertEquals(10, ref.capabilities.size)
+        assertTrue(PluginCapability.METADATA in ref.capabilities)
         assertTrue(ref.multiInstance)
 
         val jfJson = File(repoRoot, "plugins/jellyfin/manifest.json").readText()

@@ -24,6 +24,10 @@ object WallIcons {
     val Gear = stroked("gear", gear(), circle(12f, 12f, 3.1f))
     val ChevL = stroked("chev-l", "M14.5 5.5 8 12l6.5 6.5")
     val ChevR = stroked("chev-r", "M9.5 5.5 16 12l-6.5 6.5")
+    val ChevD = stroked("chev-d", "M6 9.5l6 6 6-6")
+    val ChevU = stroked("chev-u", "M6 14.5l6-6 6 6")
+    val UpDown = stroked("updown", "M8 9.5l4-4 4 4M8 14.5l4 4 4-4")
+    val Sliders = stroked("sliders", "M4 7h8.5M17.5 7H20M4 17h2.5M11.5 17H20", circle(15f, 7f, 2.4f), circle(9f, 17f, 2.4f))
     val Plus = stroked("plus", "M12 5v14M5 12h14")
     val Minus = stroked("minus", "M5 12h14")
     val Check = stroked("check", "M5 12.5l4.6 4.6L19 7.5")
@@ -68,6 +72,9 @@ object WallIcons {
     val Danmaku = stroked("danmaku",
         rect(3f, 5f, 18f, 14f, 2.2f),
         "M6.5 9.5h7M15.5 9.5h2M6.5 14.5h3.5M12.5 14.5h5")
+    val Metadata = stroked("metadata",
+        rect(4f, 4f, 16f, 16f, 2.2f),
+        "M8 9h8M8 13h8M8 17h5")
 
     private fun stroked(name: String, vararg paths: String) = build(name, paths, filled = false)
 

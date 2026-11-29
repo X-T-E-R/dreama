@@ -12,6 +12,26 @@ import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.limelight.LimeLog
+import com.limelight.local.library.HomeRowDao
+import com.limelight.local.library.HomeRowEntity
+import com.limelight.local.library.LibraryFileDao
+import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibraryFolderDao
+import com.limelight.local.library.LibraryFolderEntity
+import com.limelight.local.library.LibrarySourceDao
+import com.limelight.local.library.LibrarySourceEntity
+import com.limelight.local.library.MetadataPluginBackoffEntity
+import com.limelight.local.library.MetadataPluginCacheDao
+import com.limelight.local.library.MetadataPluginLookupCacheEntity
+import com.limelight.local.library.TitleDao
+import com.limelight.local.library.TitleEntity
+import com.limelight.local.library.TitleEpisodeEntity
+import com.limelight.local.library.TitlePersonEntity
+import com.limelight.local.library.TitlePrefsDao
+import com.limelight.local.library.TitlePrefsEntity
+import com.limelight.local.library.TitleSeasonEntity
+import com.limelight.local.library.WALL_DATABASE_MIGRATION_3_4
+import com.limelight.local.library.WALL_DATABASE_MIGRATION_4_5
 import com.limelight.local.plugin.InstalledPluginEntity
 import com.limelight.local.plugin.PluginInstanceDao
 import com.limelight.local.plugin.PluginInstanceEntity
@@ -58,11 +78,36 @@ interface WatchProgressDao {
     @Query("SELECT * FROM watch_progress ORDER BY updatedAt DESC LIMIT :limit")
     fun recent(limit: Int): Flow<List<WatchProgress>>
 
+    @Query("SELECT * FROM watch_progress ORDER BY updatedAt DESC LIMIT :limit")
+    suspend fun listRecent(limit: Int): List<WatchProgress>
+
+    @Query(
+        "SELECT CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(updatedAt), 0) || '|' || " +
+            "COALESCE(SUM(positionMs), 0) || '|' || COALESCE(SUM(durationMs), 0) FROM watch_progress",
+    )
+    fun observeRevisionSignal(): Flow<String>
+
     @Query("SELECT * FROM watch_progress WHERE sourceId = :sourceId AND itemId = :itemId")
     suspend fun get(sourceId: String, itemId: String): WatchProgress?
 
     @Query("SELECT * FROM watch_progress WHERE sourceId = :sourceId AND itemId = :itemId")
     fun observe(sourceId: String, itemId: String): Flow<WatchProgress?>
+
+    @Query(
+        "SELECT wp.* FROM watch_progress wp " +
+            "INNER JOIN library_files lf ON lf.sourceId = wp.sourceId AND lf.itemId = wp.itemId " +
+            "WHERE lf.titleKey = :titleKey AND lf.missingSince IS NULL " +
+            "ORDER BY wp.updatedAt DESC",
+    )
+    fun observeForTitle(titleKey: String): Flow<List<WatchProgress>>
+
+    @Query(
+        "SELECT wp.* FROM watch_progress wp " +
+            "INNER JOIN library_files lf ON lf.sourceId = wp.sourceId AND lf.itemId = wp.itemId " +
+            "WHERE lf.titleKey IS NULL AND lf.missingSince IS NULL " +
+            "ORDER BY wp.updatedAt DESC LIMIT :limit",
+    )
+    fun observeForOtherVideos(limit: Int = 500): Flow<List<WatchProgress>>
 
     @Upsert
     suspend fun upsertRow(progress: WatchProgress)
@@ -89,8 +134,19 @@ interface WatchProgressDao {
         InstalledPluginEntity::class,
         PluginInstanceEntity::class,
         PluginRepoEntity::class,
+        LibraryFileEntity::class,
+        TitleEntity::class,
+        TitleSeasonEntity::class,
+        TitleEpisodeEntity::class,
+        TitlePersonEntity::class,
+        TitlePrefsEntity::class,
+        HomeRowEntity::class,
+        LibrarySourceEntity::class,
+        LibraryFolderEntity::class,
+        MetadataPluginLookupCacheEntity::class,
+        MetadataPluginBackoffEntity::class,
     ],
-    version = 3,
+    version = 5,
     exportSchema = true,
 )
 abstract class WallDatabase : RoomDatabase() {
@@ -98,6 +154,13 @@ abstract class WallDatabase : RoomDatabase() {
     abstract fun pluginPackages(): PluginPackageDao
     abstract fun pluginInstances(): PluginInstanceDao
     abstract fun pluginRepos(): PluginRepoDao
+    abstract fun libraryFiles(): LibraryFileDao
+    abstract fun titles(): TitleDao
+    abstract fun titlePrefs(): TitlePrefsDao
+    abstract fun homeRows(): HomeRowDao
+    abstract fun librarySources(): LibrarySourceDao
+    abstract fun libraryFolders(): LibraryFolderDao
+    abstract fun metadataPluginCache(): MetadataPluginCacheDao
 
     companion object {
         val MIGRATION_1_2 = WALL_DATABASE_MIGRATION_1_2
@@ -108,12 +171,15 @@ abstract class WallDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = WALL_DATABASE_MIGRATION_3_4
+        val MIGRATION_4_5 = WALL_DATABASE_MIGRATION_4_5
+
         @Volatile
         private var instance: WallDatabase? = null
 
         fun get(context: Context): WallDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, WallDatabase::class.java, "wall.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build().also { instance = it }
         }
     }
@@ -136,15 +202,18 @@ object WatchHistory {
         positionMs: Long,
         durationMs: Long,
         parentId: String? = null,
+        videoHeight: Int = 0,
     ) {
         if (durationMs <= 0) {
             return
         }
         val app = context.applicationContext
         val cleanParentId = parentId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanHeight = videoHeight.takeIf { it > 0 }
         io.launch {
             try {
-                WallDatabase.get(app).progress().upsert(
+                val db = WallDatabase.get(app)
+                db.progress().upsert(
                     WatchProgress(
                         sourceId = sourceId,
                         itemId = itemId,
@@ -154,6 +223,12 @@ object WatchHistory {
                         updatedAt = System.currentTimeMillis(),
                         parentId = cleanParentId,
                     ),
+                )
+                db.libraryFiles().updatePlaybackFacts(
+                    sourceId = sourceId,
+                    itemId = itemId,
+                    durationMs = durationMs,
+                    height = cleanHeight,
                 )
             } catch (e: Exception) {
                 LimeLog.warning("depth3d: saving progress for $sourceId/$itemId failed: $e")

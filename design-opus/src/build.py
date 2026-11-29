@@ -8,21 +8,22 @@ import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from lib import BASE_CSS
-import pages, vr, palette, search, dmzone
+import pages, wall, vr, palette, search, dmzone
 
 OUT = os.path.normpath(os.path.join(HERE, '..', 'mockups'))
 os.makedirs(OUT, exist_ok=True)
 
 PAGES = [
-    ('home', '首页播放墙', pages.home, [('default', '默认'), ('scrolled', '向下滚动'), ('empty', '没有播放源'), ('loading', '加载中'), ('error', '一个源连不上')]),
-    ('library', '媒体库', pages.library, [('default', '播放源与分类'), ('grid', '分类网格'), ('offline', '源连不上')]),
-    ('movie', '电影详情', pages.movie, [('default', '默认'), ('picker', '3D 设置'), ('loading', '加载中'), ('error', '不能播放')]),
-    ('series', '剧集详情', pages.series, [('default', '选季选集'), ('loading', '切换季')]),
+    ('home', '首页', wall.home, [('default', '接下来看'), ('scrolled', '最近添加 · 电影'), ('bottom', '收藏 · 播放源'), ('end', '到底'), ('firstscan', '正在整理'), ('error', '一个源连不上'), ('empty', '没有播放源'), ('loading', '加载中')]),
+    ('library', '媒体库', wall.library, [('movies', '电影'), ('other', '其他视频'), ('sources', '按播放源'), ('filter', '只看一个源'), ('metaerr', '资料拿不到'), ('offline', '源连不上')]),
+    ('movie', '电影详情', wall.movie, [('default', '默认'), ('versions', '选版本'), ('info', '演员与信息'), ('unsure', '可能认错'), ('picker', '3D 设置'), ('loading', '加载中'), ('error', '这个版本不能播')]),
+    ('series', '剧集详情', wall.series, [('default', '选季选集'), ('source', '先用哪个源'), ('info', '演员与信息'), ('loading', '切换季')]),
+    ('fixmatch', '认错了，改一下', wall.fixmatch, [('default', '候选'), ('searching', '搜索中'), ('byid', '按编号找'), ('scope', '一起改'), ('epnum', '改集数'), ('done', '改好了')]),
     ('sources', '播放源与插件', pages.sources, [('default', '播放源'), ('plugins', '插件'), ('add', '添加'), ('phone', '用手机输入')]),
     ('cast', '投屏接收', pages.cast, [('default', '等待投屏'), ('confirm', '首次确认'), ('connecting', '连接中'), ('pin', '电脑配对'), ('nowifi', '没有网络')]),
     ('onboarding', '首次使用引导', pages.onboarding, [('welcome', '欢迎'), ('sources', '片源'), ('mac', '装 Host'), ('controls', '操作')]),
     ('search', '搜索', search.search_page, [(s, l) for s, l, _ in search.STATES]),
-    ('settings', '设置', pages.settings, [('default', '播放与 3D'), ('screen', '屏幕与环境'), ('about', '关于')]),
+    ('settings', '设置', wall.settings, [('default', '播放与 3D'), ('screen', '屏幕与环境'), ('meta', '资料来源'), ('tmdb', 'TMDB 连不上'), ('proxy', '填代理地址'), ('unmatched', '没认出的'), ('home', '首页的行'), ('homemove', '移动一行'), ('about', '关于')]),
     ('vr-player', 'VR 播放中', vr.vr_page, [('menu', '快捷菜单（旧）'), ('bar', '控制条'), ('paused', '暂停'), ('toast', '提示'), ('next', '下一集'), ('cast', '投屏请求'), ('buffer', '缓冲'), ('clean', '沉浸'), ('measure', '尺寸标注')]),
     ('vr-palette', 'VR 调色板与弹幕', palette.palette_page, [(s, l) for s, l, _ in palette.STATES]),
     ('vr-dmzone', '弹幕区（跨屏与立体弹幕）', dmzone.dmzone_page, [(s, l) for s, l, _ in dmzone.STATES]),

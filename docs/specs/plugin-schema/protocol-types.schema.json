@@ -393,6 +393,116 @@
           ]
         }
       }
+    },
+    "MetaIds": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "tmdb": { "type": ["string", "null"] },
+        "imdb": { "type": ["string", "null"] },
+        "douban": { "type": ["string", "null"] }
+      }
+    },
+    "MetaRating": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["value", "source"],
+          "additionalProperties": true,
+          "properties": {
+            "value": { "type": "number" },
+            "source": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "MetaPerson": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": true,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "role": { "type": ["string", "null"] },
+        "job": { "type": ["string", "null"] },
+        "image": { "$ref": "#/$defs/Image" }
+      }
+    },
+    "MetaEpisode": {
+      "type": "object",
+      "required": ["episode"],
+      "additionalProperties": true,
+      "properties": {
+        "episode": { "type": "integer", "minimum": 0 },
+        "name": { "type": ["string", "null"] },
+        "overview": { "type": ["string", "null"] },
+        "still": { "$ref": "#/$defs/Image" },
+        "airDate": { "type": ["string", "null"] }
+      }
+    },
+    "MetaSeason": {
+      "type": "object",
+      "required": ["season", "episodes"],
+      "additionalProperties": true,
+      "properties": {
+        "season": { "type": "integer", "minimum": 0 },
+        "name": { "type": ["string", "null"] },
+        "poster": { "$ref": "#/$defs/Image" },
+        "episodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MetaEpisode" }
+        }
+      }
+    },
+    "MetaCandidate": {
+      "type": "object",
+      "required": ["id", "kind", "title"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["movie", "series"] },
+        "title": { "type": "string", "minLength": 1 },
+        "originalTitle": { "type": ["string", "null"] },
+        "year": { "type": ["integer", "null"] },
+        "overview": { "type": ["string", "null"] },
+        "poster": { "$ref": "#/$defs/Image" },
+        "ids": { "$ref": "#/$defs/MetaIds" }
+      }
+    },
+    "MetaCandidateList": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/MetaCandidate" }
+    },
+    "MetaDetail": {
+      "type": "object",
+      "required": ["id", "kind", "title"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["movie", "series"] },
+        "title": { "type": "string", "minLength": 1 },
+        "originalTitle": { "type": ["string", "null"] },
+        "year": { "type": ["integer", "null"] },
+        "overview": { "type": ["string", "null"] },
+        "poster": { "$ref": "#/$defs/Image" },
+        "ids": { "$ref": "#/$defs/MetaIds" },
+        "backdrop": { "$ref": "#/$defs/Image" },
+        "rating": { "$ref": "#/$defs/MetaRating" },
+        "genres": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
+        "runtimeMin": { "type": ["integer", "null"] },
+        "people": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/MetaPerson" }
+        },
+        "seasons": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/MetaSeason" }
+        }
+      }
     }
   }
 }

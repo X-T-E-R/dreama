@@ -1,5 +1,12 @@
 package com.limelight.local.wall
 
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -15,31 +22,44 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.limelight.BuildConfig
 import com.limelight.R
 import com.limelight.binding.video.ScreenReadout
@@ -47,6 +67,7 @@ import com.limelight.local.DanmakuArea
 import com.limelight.local.DanmakuSpeed
 import com.limelight.local.DepthLayerLevel
 import com.limelight.local.GlobalPaletteSettings
+import com.limelight.local.LocalSidecarResolver
 import com.limelight.local.PaletteStore
 import com.limelight.local.TextSizeTier
 import com.limelight.local.danmaku.DanmakuBackingMode
@@ -54,10 +75,20 @@ import com.limelight.local.danmaku.DanmakuCurvatureMode
 import com.limelight.local.danmaku.DanmakuDensity
 import com.limelight.local.danmaku.DanmakuDepthMath
 import com.limelight.local.danmaku.DanmakuPosition
-import com.limelight.local.danmaku.DanmakuSettings
-import kotlin.math.abs
-import kotlin.math.roundToInt
 import com.limelight.local.dlna.CastReceiver
+import com.limelight.local.library.HomeRowConfigMerger
+import com.limelight.local.library.HomeRowEntity
+import com.limelight.local.library.HomeRowIds
+import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.MetadataPluginEntry
+import com.limelight.local.library.PluginShelfDescriptor
+import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.TmdbConfigStore
+import com.limelight.local.library.TmdbLanguage
+import com.limelight.local.library.TmdbSaveBaseResult
+import com.limelight.local.library.TmdbStatus
+import com.limelight.local.library.TmdbUrlValidator
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.BitratePreset
 import com.limelight.local.stream.CurvatureDisabledReason
@@ -81,6 +112,23 @@ import com.limelight.local.subtitle.SubtitleBackgroundMode
 import com.limelight.local.subtitle.SubtitleDefaultLang
 import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.preferences.PreferenceConfiguration
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val METADATA_SUBPAGE_TMDB = "tmdb"
+private const val METADATA_SUBPAGE_PLUGINS = "plugins"
+private const val METADATA_SUBPAGE_UNMATCHED = "unmatched"
+internal const val SETTINGS_CATEGORY_METADATA = "metadata"
+internal const val SETTINGS_CATEGORY_HOME = "home"
 
 private enum class SettingsCategory(
     val titleRes: Int,
@@ -88,6 +136,8 @@ private enum class SettingsCategory(
     val icon: ImageVector,
 ) {
     SOURCES(R.string.settings_cat_sources, R.string.settings_cat_sources_sub, WallIcons.Server),
+    METADATA(R.string.settings_cat_metadata, R.string.settings_cat_metadata_sub, WallIcons.Metadata),
+    HOME(R.string.settings_cat_home, R.string.settings_cat_home_sub, WallIcons.Sliders),
     STREAM(R.string.settings_cat_stream, R.string.settings_cat_stream_sub, WallIcons.Computer),
     PLAYBACK_3D(R.string.settings_cat_3d, R.string.settings_cat_3d_sub, WallIcons.Eye),
     SCREEN_ENV(R.string.settings_cat_screen, R.string.settings_cat_screen_sub, WallIcons.Headset),
@@ -110,19 +160,137 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     val isGen1 = remember { PreferenceConfiguration.isXr2Gen1Headset() }
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
+    var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingCategory = nav.pendingSettingsCategory
+    LaunchedEffect(pendingCategory) {
+        if (pendingCategory != null) {
+            when (nav.consumePendingSettingsCategory()) {
+                SETTINGS_CATEGORY_METADATA -> {
+                    selectedCategory = SettingsCategory.METADATA
+                    metadataSubpage = null
+                }
+                SETTINGS_CATEGORY_HOME -> {
+                    selectedCategory = SettingsCategory.HOME
+                    metadataSubpage = null
+                }
+            }
+        }
+    }
     var snapshot by remember { mutableStateOf(StreamSettingsMapper.read(store, isGen1)) }
     var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, isGen1)) }
     val sourcesList by model.sources.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
+    val metadataPlugins by model.metadataPlugins.collectAsState()
+    val libraryStats by model.libraryStats.collectAsState()
+    val homeRows by model.homeRows.collectAsState()
+    val homeLibraryState by model.homeLibraryState.collectAsState()
+    val pluginShelves by remember(sourcesList) {
+        derivedStateOf { model.buildPluginShelfDescriptors() }
+    }
+    var emptyBuiltInHomeRowIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(selectedCategory, homeLibraryState) {
+        if (selectedCategory == SettingsCategory.HOME) {
+            emptyBuiltInHomeRowIds = model.loadEmptyBuiltInHomeRowIds()
+        }
+    }
+    val tmdbClient by model.tmdbClient.collectAsState()
+    val fallbackTmdbStatus = remember { MutableStateFlow<TmdbStatus>(TmdbStatus.Idle) }
+    val tmdbStatus by (tmdbClient?.status ?: fallbackTmdbStatus).collectAsState()
     val dlna by CastReceiver.status.collectAsState()
     var showRenameSheet by remember { mutableStateOf(false) }
     var showLicenseSheet by remember { mutableStateOf(false) }
+    var showTmdbAttributionSheet by remember { mutableStateOf(false) }
+    var tmdbPhoneSheetMode by remember { mutableStateOf<PhoneInputServer.Mode?>(null) }
+    var fixMatchFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
+    val unmatchedFiles by remember(model, selectedCategory, metadataSubpage) {
+        if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_UNMATCHED) {
+            model.observeUnmatchedFilesForSettings()
+        } else {
+            emptyFlow()
+        }
+    }.collectAsState(emptyList())
     var resetPoseConfirmed by remember { mutableStateOf(false) }
     var resetDmZoneConfirmed by remember { mutableStateOf(false) }
     var showResetPairingConfirm by remember { mutableStateOf(false) }
     var resettingPairing by remember { mutableStateOf(false) }
     var resetPairingResult by remember { mutableStateOf<Boolean?>(null) }
+    var sidecarEnabled by remember { mutableStateOf(true) }
+    var tmdbLang by remember { mutableStateOf(TmdbLanguage.defaultForLocale()) }
+    var customApiBase by remember { mutableStateOf<String?>(null) }
+    var customImageBase by remember { mutableStateOf<String?>(null) }
+    var hasUserApiKey by remember { mutableStateOf(false) }
+    var userKeyTail4 by remember { mutableStateOf<String?>(null) }
+    var builtInKeyPresent by remember { mutableStateOf(BuildConfig.TMDB_API_KEY.isNotBlank()) }
+    var retryingTmdb by remember { mutableStateOf(false) }
+    var tmdbClockMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val coroutineScope = rememberCoroutineScope()
+
+    val needsAllFilesCheck = remember(context) {
+        Build.VERSION.SDK_INT >= 30 && LocalSidecarResolver.isManageExternalStorageDeclared(context)
+    }
+    var hasAllFilesAccess by remember {
+        mutableStateOf(!needsAllFilesCheck || runCatching { Environment.isExternalStorageManager() }.getOrDefault(true))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, needsAllFilesCheck) {
+        if (!needsAllFilesCheck) {
+            onDispose { }
+        } else {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    hasAllFilesAccess = runCatching { Environment.isExternalStorageManager() }.getOrDefault(true)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+    }
+
+    suspend fun refreshMetadataConfig(client: TmdbClient?) {
+        withContext(Dispatchers.IO) {
+            val sidecar = LibraryScanner.get(context).sidecarEnabled
+            val resolvedClient = client ?: TmdbClient.get(context)
+            val cfg = resolvedClient.config
+            val lang = cfg.getLanguage()
+            val apiBase = cfg.getCustomApiBaseUrl()
+            val imgBase = cfg.getCustomImageBaseUrl()
+            val hasUserKey = cfg.hasUserApiKey()
+            val tail4 = cfg.userApiKeyTail4()
+            val hasBuiltIn = cfg.builtInKeyPresent()
+            withContext(Dispatchers.Main.immediate) {
+                sidecarEnabled = sidecar
+                tmdbLang = lang
+                customApiBase = apiBase
+                customImageBase = imgBase
+                hasUserApiKey = hasUserKey
+                userKeyTail4 = tail4
+                builtInKeyPresent = hasBuiltIn
+            }
+        }
+    }
+
+    LaunchedEffect(tmdbClient) {
+        refreshMetadataConfig(tmdbClient)
+    }
+
+    LaunchedEffect(selectedCategory, metadataSubpage, tmdbClient) {
+        if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_TMDB) {
+            val client = tmdbClient
+            if (client != null && client.status.value is TmdbStatus.Idle) {
+                runTmdbProbeAction({ retryingTmdb = it }) {
+                    client.ensureReady(forceProbe = false)
+                }
+            }
+            while (true) {
+                tmdbClockMs = System.currentTimeMillis()
+                delay(30_000L)
+            }
+        }
+    }
+
+    BackHandler(enabled = selectedCategory == SettingsCategory.METADATA && metadataSubpage != null && fixMatchFile == null) {
+        metadataSubpage = null
+    }
 
     fun update(block: () -> Unit) {
         block()
@@ -138,7 +306,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         snapshot = StreamSettingsMapper.read(store, isGen1)
     }
 
-    Box(Modifier.fillMaxSize()) {
+    LibraryModalFocusHost(
+        hasOpenSheet = fixMatchFile != null,
+        modifier = Modifier.fillMaxSize(),
+        content = {
+        Box(Modifier.fillMaxSize()) {
         // Left category list (matching design-opus/mockups/settings.html)
         LazyColumn(
             Modifier.offset(40.dp, 112.dp).width(344.dp).height(580.dp),
@@ -154,6 +326,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     selected = selectedCategory == cat,
                 ) {
                     selectedCategory = cat
+                    metadataSubpage = null
                     resetPoseConfirmed = false
                     resetDmZoneConfirmed = false
                     resetPairingResult = null
@@ -161,18 +334,96 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             }
         }
 
-        // Right options pane
+        val shelfDescriptorsByRowId = remember(pluginShelves) { pluginShelves.associateBy { it.rowId } }
+
+        // Right options pane: Settings › 首页 and Settings › 资料来源 › 资料插件 use shared stateful
+        // pick-up + stationary bottom move bar panes.
+        if (selectedCategory == SettingsCategory.HOME) {
+            SettingsHomeEditorPane(
+                rows = homeRows,
+                pluginDescriptors = shelfDescriptorsByRowId,
+                emptyRowIds = emptyBuiltInHomeRowIds,
+                onToggleEnabled = { rowId, next ->
+                    coroutineScope.launch { model.setHomeRowEnabled(rowId, next) }
+                },
+                onMoveUp = { rowId, visibleIds ->
+                    coroutineScope.launch { model.moveHomeRowUp(rowId, visibleIds) }
+                },
+                onMoveDown = { rowId, visibleIds ->
+                    coroutineScope.launch { model.moveHomeRowDown(rowId, visibleIds) }
+                },
+                onResetDefault = {
+                    coroutineScope.launch { model.resetHomeRowsToDefault() }
+                },
+            )
+        } else if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_PLUGINS) {
+            SettingsMetadataPluginsPane(
+                plugins = metadataPlugins,
+                onToggleEnabled = { pluginId, next ->
+                    coroutineScope.launch { model.setMetadataPluginEnabled(pluginId, next) }
+                },
+                onMoveUp = { pluginId ->
+                    coroutineScope.launch { model.moveMetadataPluginUp(pluginId) }
+                },
+                onMoveDown = { pluginId ->
+                    coroutineScope.launch { model.moveMetadataPluginDown(pluginId) }
+                },
+                onBack = { metadataSubpage = null },
+            )
+        } else {
         LazyColumn(
             Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 72.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item("cat-heading") {
-                Text(
-                    stringResource(selectedCategory.titleRes),
-                    style = WallType.Title,
-                    modifier = Modifier.padding(bottom = 16.dp),
-                )
+                if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_TMDB) {
+                    Row(
+                        modifier = Modifier.padding(bottom = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(
+                            icon = WallIcons.ChevL,
+                            onClick = { metadataSubpage = null },
+                            filled = true,
+                        )
+                        Text(
+                            stringResource(R.string.settings_meta_tmdb_title),
+                            style = WallType.Title,
+                        )
+                    }
+                } else if (selectedCategory == SettingsCategory.METADATA && metadataSubpage == METADATA_SUBPAGE_UNMATCHED) {
+                    val headingText = if (unmatchedFiles.isNotEmpty()) {
+                        stringResource(
+                            R.string.settings_meta_unmatched_title,
+                            formatLibraryCount(unmatchedFiles.size),
+                        )
+                    } else {
+                        stringResource(R.string.settings_meta_unmatched_title_empty)
+                    }
+                    Row(
+                        modifier = Modifier.padding(bottom = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(
+                            icon = WallIcons.ChevL,
+                            onClick = { metadataSubpage = null },
+                            filled = true,
+                        )
+                        Text(
+                            headingText,
+                            style = WallType.Title,
+                        )
+                    }
+                } else {
+                    Text(
+                        stringResource(selectedCategory.titleRes),
+                        style = WallType.Title,
+                        modifier = Modifier.padding(bottom = 16.dp),
+                    )
+                }
             }
 
             when (selectedCategory) {
@@ -212,6 +463,228 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                         }
                     }
                 }
+
+                SettingsCategory.METADATA -> {
+                    val (tmdbStatusText, tmdbStatusDanger) = formatTmdbStatusCopy(
+                        context = context,
+                        status = tmdbStatus,
+                        probing = retryingTmdb,
+                        nowMs = tmdbClockMs,
+                    )
+                    if (metadataSubpage == METADATA_SUBPAGE_TMDB) {
+                        item("tmdb-connection") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_conn_title),
+                                sub = tmdbStatusText,
+                                subDanger = tmdbStatusDanger,
+                            ) {
+                                WallButton(
+                                    text = stringResource(R.string.action_retry),
+                                    onClick = {
+                                        if (retryingTmdb) return@WallButton
+                                        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                            runTmdbProbeAction({ retryingTmdb = it }) {
+                                                val client = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
+                                                client.retryNow()
+                                                tmdbClockMs = System.currentTimeMillis()
+                                            }
+                                        }
+                                    },
+                                    small = true,
+                                    enabled = !retryingTmdb,
+                                )
+                            }
+                        }
+                        item("tmdb-api-base") {
+                            val displayApi = customApiBase?.let { TmdbUrlValidator.displayHost(it) }
+                                ?: stringResource(R.string.settings_tmdb_auto)
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_api_base_title),
+                                sub = stringResource(R.string.settings_tmdb_api_base_sub),
+                                onClick = { tmdbPhoneSheetMode = PhoneInputServer.Mode.TMDB_API_BASE },
+                            ) {
+                                SettingRowValueChevron(displayApi)
+                            }
+                        }
+                        item("tmdb-image-base") {
+                            val displayImg = customImageBase?.let { TmdbUrlValidator.displayHost(it) }
+                                ?: stringResource(R.string.settings_tmdb_auto)
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_image_base_title),
+                                sub = stringResource(R.string.settings_tmdb_image_base_sub),
+                                onClick = { tmdbPhoneSheetMode = PhoneInputServer.Mode.TMDB_IMAGE_BASE },
+                            ) {
+                                SettingRowValueChevron(displayImg)
+                            }
+                        }
+                        item("tmdb-api-key") {
+                            val tail = userKeyTail4
+                            val keyValue = when {
+                                tail != null -> stringResource(R.string.settings_tmdb_key_filled_tail, tail)
+                                hasUserApiKey -> stringResource(R.string.settings_tmdb_key_filled_masked)
+                                builtInKeyPresent -> stringResource(R.string.settings_tmdb_key_builtin)
+                                else -> stringResource(R.string.settings_tmdb_key_unset)
+                            }
+                            val keySub = if (builtInKeyPresent || hasUserApiKey) {
+                                stringResource(R.string.settings_tmdb_key_sub)
+                            } else {
+                                stringResource(R.string.settings_tmdb_key_sub_no_builtin)
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_tmdb_key_title),
+                                sub = keySub,
+                                onClick = { tmdbPhoneSheetMode = PhoneInputServer.Mode.TMDB_API_KEY },
+                            ) {
+                                SettingRowValueChevron(keyValue)
+                            }
+                        }
+                        item("tmdb-attribution") {
+                            TmdbAttributionFooter(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 24.dp, start = 8.dp, end = 8.dp),
+                            )
+                        }
+                    } else if (metadataSubpage == METADATA_SUBPAGE_UNMATCHED) {
+                        item("unmatched-sub") {
+                            Text(
+                                text = stringResource(R.string.settings_meta_unmatched_sub),
+                                style = WallType.Caption,
+                                color = Wall.Text2,
+                                modifier = Modifier.padding(bottom = 8.dp),
+                            )
+                        }
+                        if (unmatchedFiles.isEmpty()) {
+                            item("unmatched-empty") {
+                                Box(Modifier.padding(top = 12.dp)) {
+                                    Notice(
+                                        text = stringResource(R.string.settings_meta_unmatched_empty),
+                                        icon = WallIcons.Check,
+                                        danger = false,
+                                    )
+                                }
+                            }
+                        } else {
+                            items(unmatchedFiles, key = { "${it.sourceId}\u0000${it.itemId}" }) { file ->
+                                SettingsUnmatchedFileRow(
+                                    file = file,
+                                    sourceName = model.sourceDisplayName(file.sourceId),
+                                    onFixMatch = { fixMatchFile = file },
+                                )
+                            }
+                        }
+                    } else {
+                        item("meta-sidecar") {
+                            val missingPerm = needsAllFilesCheck && !hasAllFilesAccess
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_sidecar_title),
+                                sub = if (missingPerm) {
+                                    stringResource(R.string.settings_meta_sidecar_need_perm)
+                                } else {
+                                    stringResource(R.string.settings_meta_sidecar_sub)
+                                },
+                                subDanger = missingPerm,
+                                onClick = if (missingPerm) {
+                                    {
+                                        runCatching {
+                                            context.startActivity(LocalSidecarResolver.createAllFilesAccessIntent(context))
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    if (missingPerm) {
+                                        WallButton(
+                                            text = stringResource(R.string.settings_meta_sidecar_grant_btn),
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(LocalSidecarResolver.createAllFilesAccessIntent(context))
+                                                }
+                                            },
+                                            small = true,
+                                        )
+                                    }
+                                    WallSwitch(sidecarEnabled) { enabled ->
+                                        sidecarEnabled = enabled
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            LibraryScanner.get(context).sidecarEnabled = enabled
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item("meta-tmdb") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_tmdb_title),
+                                sub = tmdbStatusText,
+                                subDanger = tmdbStatusDanger,
+                                onClick = { metadataSubpage = METADATA_SUBPAGE_TMDB },
+                            ) {
+                                Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+                            }
+                        }
+                        item("meta-lang") {
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_lang_title),
+                                sub = stringResource(R.string.settings_meta_lang_sub),
+                            ) {
+                                SegmentedControl(
+                                    options = listOf(
+                                        TmdbLanguage.ZH_CN to stringResource(R.string.settings_meta_lang_zh),
+                                        TmdbLanguage.EN_US to stringResource(R.string.settings_meta_lang_en),
+                                    ),
+                                    selected = tmdbLang,
+                                    onSelect = { lang ->
+                                        tmdbLang = lang
+                                        coroutineScope.launch(Dispatchers.IO) {
+                                            val client = tmdbClient ?: TmdbClient.get(context)
+                                            client.config.setLanguage(lang)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        item("meta-plugins") {
+                            SettingsMetadataPluginsSummaryRow(
+                                plugins = metadataPlugins,
+                                onOpenSubpage = { metadataSubpage = METADATA_SUBPAGE_PLUGINS },
+                            )
+                        }
+                        item("meta-progress") {
+                            val fmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
+                            val progressSub = when {
+                                libraryStats.total == 0 -> stringResource(R.string.settings_meta_progress_empty)
+                                libraryStats.pending > 0 -> stringResource(
+                                    R.string.settings_meta_progress_summary_pending,
+                                    fmt.format(libraryStats.total),
+                                    fmt.format(libraryStats.matched),
+                                    fmt.format(libraryStats.pending),
+                                    fmt.format(libraryStats.unmatched),
+                                )
+                                else -> stringResource(
+                                    R.string.settings_meta_progress_summary,
+                                    fmt.format(libraryStats.total),
+                                    fmt.format(libraryStats.matched),
+                                    fmt.format(libraryStats.unmatched),
+                                )
+                            }
+                            SettingRow(
+                                title = stringResource(R.string.settings_meta_progress_title),
+                                sub = progressSub,
+                                onClick = { metadataSubpage = METADATA_SUBPAGE_UNMATCHED },
+                            ) {
+                                Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+                            }
+                        }
+                    }
+                }
+
+                SettingsCategory.HOME -> Unit
 
                 SettingsCategory.STREAM -> {
                     item("res") {
@@ -1545,6 +2018,15 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             )
                         }
                     }
+                    item("about-metadata") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_about_metadata_title),
+                            sub = stringResource(R.string.settings_about_metadata_sub),
+                            onClick = { showTmdbAttributionSheet = true },
+                        ) {
+                            Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+                        }
+                    }
                     item("about-third-party") {
                         Column(
                             Modifier
@@ -1579,6 +2061,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     }
                 }
             }
+        }
         }
 
         NavBar(
@@ -1615,6 +2098,65 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             GplLicenseSheet { showLicenseSheet = false }
         }
 
+        if (showTmdbAttributionSheet) {
+            TmdbAttributionSheet { showTmdbAttributionSheet = false }
+        }
+
+        tmdbPhoneSheetMode?.let { mode ->
+            val initialVal = when (mode) {
+                PhoneInputServer.Mode.TMDB_API_BASE -> customApiBase.orEmpty()
+                PhoneInputServer.Mode.TMDB_IMAGE_BASE -> customImageBase.orEmpty()
+                else -> ""
+            }
+            val clearLabel = when (mode) {
+                PhoneInputServer.Mode.TMDB_API_BASE ->
+                    if (customApiBase != null) stringResource(R.string.phone_input_tmdb_clear_auto) else null
+                PhoneInputServer.Mode.TMDB_IMAGE_BASE ->
+                    if (customImageBase != null) stringResource(R.string.phone_input_tmdb_clear_auto) else null
+                PhoneInputServer.Mode.TMDB_API_KEY ->
+                    if (hasUserApiKey) stringResource(R.string.phone_input_tmdb_clear_key) else null
+                else -> null
+            }
+            PhoneInputSheet(
+                mode = mode,
+                lanIp = model.streaming.localLanIp(),
+                initialValue = initialVal,
+                clearActionLabel = clearLabel,
+                onSubmit = { entered ->
+                    val client = tmdbClient ?: withContext(Dispatchers.IO) { TmdbClient.get(context) }
+                    when (mode) {
+                        PhoneInputServer.Mode.TMDB_API_BASE -> {
+                            when (val res = client.validateAndSaveCustomApiBase(entered)) {
+                                TmdbSaveBaseResult.Saved -> {
+                                    refreshMetadataConfig(client)
+                                    tmdbClockMs = System.currentTimeMillis()
+                                    null
+                                }
+                                is TmdbSaveBaseResult.Rejected -> mapTmdbSaveError(context, res.reason, isImage = false)
+                            }
+                        }
+                        PhoneInputServer.Mode.TMDB_IMAGE_BASE -> {
+                            when (val res = client.validateAndSaveCustomImageBase(entered)) {
+                                TmdbSaveBaseResult.Saved -> {
+                                    refreshMetadataConfig(client)
+                                    null
+                                }
+                                is TmdbSaveBaseResult.Rejected -> mapTmdbSaveError(context, res.reason, isImage = true)
+                            }
+                        }
+                        PhoneInputServer.Mode.TMDB_API_KEY -> {
+                            client.saveUserApiKey(entered)
+                            refreshMetadataConfig(client)
+                            tmdbClockMs = System.currentTimeMillis()
+                            null
+                        }
+                        else -> null
+                    }
+                },
+                onDismiss = { tmdbPhoneSheetMode = null },
+            )
+        }
+
         if (showResetPairingConfirm) {
             ResetPairingConfirmSheet(
                 onConfirm = {
@@ -1626,6 +2168,541 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                     }
                 },
                 onDismiss = { showResetPairingConfirm = false },
+            )
+        }
+        }
+        },
+        modal = {
+            fixMatchFile?.let { target ->
+                FixMatchSheetHost(
+                    model = model,
+                    targetFile = target,
+                    currentTitle = null,
+                    initialMode = FixMatchInitialMode.SEARCH,
+                    onOpenTmdbSettings = {
+                        fixMatchFile = null
+                        selectedCategory = SettingsCategory.METADATA
+                        metadataSubpage = METADATA_SUBPAGE_TMDB
+                    },
+                    onApplied = { applied ->
+                        fixMatchFile = null
+                        nav.showFixMatchUndoToast(
+                            message = formatFixMatchDoneMessage(context, applied),
+                            undoToken = applied.undoToken,
+                        )
+                    },
+                    onDismiss = { fixMatchFile = null },
+                )
+            }
+        },
+    )
+}
+
+internal fun homeRowDisplayTitle(
+    context: Context,
+    rowId: String,
+    descriptor: PluginShelfDescriptor?,
+): String = when (rowId) {
+    HomeRowIds.UP_NEXT -> context.getString(R.string.home_section_upnext)
+    HomeRowIds.RECENT -> context.getString(R.string.home_section_recent)
+    HomeRowIds.MOVIES -> context.getString(R.string.home_section_movies)
+    HomeRowIds.SERIES -> context.getString(R.string.home_section_series)
+    HomeRowIds.FAVORITES -> context.getString(R.string.home_section_favorites)
+    HomeRowIds.OTHER -> context.getString(R.string.home_section_other)
+    else -> descriptor?.displayTitle ?: rowId
+}
+
+internal fun homeRowSettingsSubtitle(
+    context: Context,
+    rowId: String,
+    descriptor: PluginShelfDescriptor?,
+    isEmpty: Boolean,
+): String? {
+    val base = when (rowId) {
+        HomeRowIds.UP_NEXT -> context.getString(R.string.settings_home_row_upnext_sub)
+        HomeRowIds.RECENT -> context.getString(R.string.settings_home_row_recent_sub)
+        HomeRowIds.MOVIES -> context.getString(R.string.settings_home_row_movies_sub)
+        HomeRowIds.SERIES -> context.getString(R.string.settings_home_row_series_sub)
+        HomeRowIds.FAVORITES -> null
+        HomeRowIds.OTHER -> context.getString(R.string.settings_home_row_other_sub)
+        else -> descriptor?.let { context.getString(R.string.settings_home_row_source_sub, it.sourceName) }
+    }
+    return when {
+        isEmpty && base != null -> context.getString(R.string.settings_home_row_sub_with_empty, base)
+        isEmpty -> context.getString(R.string.settings_home_row_empty)
+        else -> base
+    }
+}
+
+/**
+ * Single row inside Settings › 首页 (`settings.html#home` / `#homemove`):
+ * - Row title + description (with `现在是空的` suffix when empty)
+ * - Trailing pick-up move button (`UpDown`, 64dp) and amber `WallSwitch`
+ * - Elevated `.row.pick` surface + shadow when currently picked up for moving.
+ */
+@Composable
+internal fun SettingsHomeRowItem(
+    title: String,
+    sub: String?,
+    enabled: Boolean,
+    isMoving: Boolean,
+    onTogglePick: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg by animateColorAsState(
+        if (isMoving) Wall.Sel else Wall.Surface.copy(alpha = 0.55f),
+        tween(120),
+        label = "home-row-bg",
+    )
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 88.dp)
+            .then(
+                if (isMoving) Modifier.shadow(20.dp, RoundedCornerShape(Wall.Radius))
+                else Modifier,
+            )
+            .clip(RoundedCornerShape(Wall.Radius))
+            .background(bg)
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = WallType.Label,
+                color = Wall.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!sub.isNullOrBlank()) {
+                Text(
+                    text = sub,
+                    style = WallType.Caption,
+                    color = Wall.Text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        RoundButton(
+            icon = WallIcons.UpDown,
+            onClick = onTogglePick,
+            selected = isMoving,
+            contentDescription = stringResource(R.string.settings_home_move_desc, title),
+        )
+        WallSwitch(
+            checked = enabled,
+            onToggle = onToggleEnabled,
+        )
+    }
+}
+
+/**
+ * Fixed bottom move bar for Settings › 首页 (`settings.html#homemove`, `.bar-fixed`):
+ * stationary buttons (`上移`, `下移`, white `完成`) while the picked row animates above.
+ */
+@Composable
+internal fun SettingsHomeMoveBar(
+    rowTitle: String,
+    positionOneBased: Int,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .width(800.dp)
+            .height(88.dp)
+            .shadow(28.dp, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(Wall.Sheet)
+            .padding(start = 28.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.settings_home_moving_bar, rowTitle, positionOneBased),
+            style = WallType.Label,
+            color = Wall.Text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        WallButton(
+            text = stringResource(R.string.settings_home_move_up),
+            onClick = onMoveUp,
+            icon = WallIcons.ChevU,
+            small = true,
+            enabled = canMoveUp,
+        )
+        WallButton(
+            text = stringResource(R.string.settings_home_move_down),
+            onClick = onMoveDown,
+            icon = WallIcons.ChevD,
+            small = true,
+            enabled = canMoveDown,
+        )
+        WallButton(
+            text = stringResource(R.string.settings_home_move_done),
+            onClick = onDone,
+            kind = ButtonKind.Primary,
+            small = true,
+        )
+    }
+}
+
+/**
+ * Stateful Settings › 首页 right pane + stationary bottom move bar (`settings.html#home` / `#homemove`),
+ * mounted directly by [SettingsScreen] and driven directly in Compose tests.
+ */
+@Composable
+internal fun SettingsHomeEditorPane(
+    rows: List<HomeRowEntity>,
+    pluginDescriptors: Map<String, PluginShelfDescriptor>,
+    emptyRowIds: Set<String>,
+    onToggleEnabled: (String, Boolean) -> Unit,
+    onMoveUp: (rowId: String, visibleRowIds: Set<String>) -> Unit,
+    onMoveDown: (rowId: String, visibleRowIds: Set<String>) -> Unit,
+    onResetDefault: () -> Unit,
+) {
+    val context = LocalContext.current
+    var movingRowId by rememberSaveable { mutableStateOf<String?>(null) }
+    val visibleRows = remember(rows, pluginDescriptors) {
+        rows.sortedBy { it.position }.filter { HomeRowConfigMerger.isBuiltIn(it.rowId) || it.rowId in pluginDescriptors }
+    }
+    val visibleRowIdSet = remember(visibleRows) {
+        visibleRows.mapTo(HashSet()) { it.rowId }
+    }
+    val activeMoving = remember(movingRowId, visibleRows) {
+        movingRowId?.let { id ->
+            val idx = visibleRows.indexOfFirst { it.rowId == id }
+            if (idx >= 0) idx to visibleRows[idx] else null
+        }
+    }
+    BackHandler(enabled = activeMoving != null) { movingRowId = null }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item("heading") {
+                Column(Modifier.padding(bottom = 16.dp)) {
+                    Text(stringResource(R.string.settings_cat_home), style = WallType.Title)
+                    Text(
+                        stringResource(R.string.settings_home_sub),
+                        style = WallType.Caption,
+                        color = Wall.Text2,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+            items(visibleRows, key = { "home-row:${it.rowId}" }) { row ->
+                val desc = pluginDescriptors[row.rowId]
+                val isEmpty = if (HomeRowConfigMerger.isBuiltIn(row.rowId)) {
+                    row.rowId in emptyRowIds
+                } else {
+                    desc?.shelf?.items?.isEmpty() != false
+                }
+                val isMoving = movingRowId == row.rowId
+                SettingsHomeRowItem(
+                    title = homeRowDisplayTitle(context, row.rowId, desc),
+                    sub = homeRowSettingsSubtitle(context, row.rowId, desc, isEmpty),
+                    enabled = row.enabled,
+                    isMoving = isMoving,
+                    onTogglePick = { movingRowId = if (isMoving) null else row.rowId },
+                    onToggleEnabled = { next -> onToggleEnabled(row.rowId, next) },
+                    modifier = Modifier.animateItem(placementSpec = tween(120, easing = Wall.Ease)),
+                )
+            }
+            item("home-reset-default") {
+                Box(Modifier.padding(top = 12.dp)) {
+                    WallButton(
+                        text = stringResource(R.string.settings_home_reset_default),
+                        onClick = {
+                            movingRowId = null
+                            onResetDefault()
+                        },
+                        kind = ButtonKind.Ghost,
+                        small = true,
+                    )
+                }
+            }
+        }
+        if (activeMoving != null) {
+            val (idx, entity) = activeMoving
+            SettingsHomeMoveBar(
+                rowTitle = homeRowDisplayTitle(context, entity.rowId, pluginDescriptors[entity.rowId]),
+                positionOneBased = idx + 1,
+                canMoveUp = idx > 0,
+                canMoveDown = idx in 0 until visibleRows.lastIndex,
+                onMoveUp = { onMoveUp(entity.rowId, visibleRowIdSet) },
+                onMoveDown = { onMoveDown(entity.rowId, visibleRowIdSet) },
+                onDone = { movingRowId = null },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = 416.dp, y = (-16).dp),
+            )
+        }
+    }
+}
+
+/**
+ * Row in Settings › 资料来源 for `资料插件` (`ux-spec.md` §3.8.1):
+ * - When no metadata-capable plugins are installed: displays exact empty copy and is non-interactive.
+ * - When installed: summarizes active plugins and opens [SettingsMetadataPluginsPane].
+ */
+@Composable
+internal fun SettingsMetadataPluginsSummaryRow(
+    plugins: List<MetadataPluginEntry>,
+    onOpenSubpage: () -> Unit,
+) {
+    if (plugins.isEmpty()) {
+        SettingRow(
+            title = stringResource(R.string.settings_meta_plugins_title),
+            sub = stringResource(R.string.settings_meta_plugins_empty),
+        ) {}
+    } else {
+        val active = plugins.filter { it.isActive }
+        val summary = when {
+            active.isEmpty() -> stringResource(R.string.settings_meta_plugins_summary_all_off, plugins.size)
+            active.size == 1 -> stringResource(R.string.settings_meta_plugins_summary_one, active.first().displayName)
+            else -> stringResource(
+                R.string.settings_meta_plugins_summary_many,
+                active.first().displayName,
+                active.size,
+            )
+        }
+        SettingRow(
+            title = stringResource(R.string.settings_meta_plugins_title),
+            sub = summary,
+            onClick = onOpenSubpage,
+        ) {
+            Icon(WallIcons.ChevR, null, Modifier.size(28.dp), tint = Wall.Text2)
+        }
+    }
+}
+
+/**
+ * Settings › 资料来源 › 资料插件 subpage (`ux-spec.md` §3.8.1):
+ * - Fixed TMDB priority anchor at top so users see metadata plugins run strictly after TMDB.
+ * - Installed `metadata`-capable plugins below with pick-up + stationary bottom Move Up / Move Down
+ *   / Done bar (matching Settings › 首页) and per-plugin enable toggle.
+ */
+@Composable
+internal fun SettingsMetadataPluginsPane(
+    plugins: List<MetadataPluginEntry>,
+    onToggleEnabled: (String, Boolean) -> Unit,
+    onMoveUp: (String) -> Unit,
+    onMoveDown: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    var movingPluginId by rememberSaveable { mutableStateOf<String?>(null) }
+    val activeMoving = remember(movingPluginId, plugins) {
+        movingPluginId?.let { id ->
+            val idx = plugins.indexOfFirst { it.pluginId == id }
+            if (idx >= 0) idx to plugins[idx] else null
+        }
+    }
+    BackHandler(enabled = activeMoving != null) { movingPluginId = null }
+    val activeRankById = remember(plugins) {
+        var rank = 0
+        buildMap(plugins.size) {
+            for (p in plugins) {
+                if (p.isActive) {
+                    rank += 1
+                    put(p.pluginId, rank)
+                }
+            }
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item("meta-plugins-heading") {
+                Column(Modifier.padding(bottom = 16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(
+                            icon = WallIcons.ChevL,
+                            onClick = {
+                                movingPluginId = null
+                                onBack()
+                            },
+                            filled = true,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_meta_plugins_title),
+                            style = WallType.Title,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.settings_meta_plugins_sub),
+                        style = WallType.Caption,
+                        color = Wall.Text2,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+            item("meta-plugins-tmdb-anchor") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 88.dp)
+                        .clip(RoundedCornerShape(Wall.Radius))
+                        .background(Wall.Surface.copy(alpha = 0.35f))
+                        .padding(horizontal = 24.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_meta_tmdb_title),
+                            style = WallType.Label,
+                            color = Wall.Text2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_meta_plugins_tmdb_fixed_sub),
+                            style = WallType.Caption,
+                            color = Wall.Text3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.settings_meta_plugins_tmdb_fixed_badge),
+                        style = WallType.Caption,
+                        color = Wall.Text3,
+                    )
+                }
+            }
+            if (plugins.isEmpty()) {
+                item("meta-plugins-empty") {
+                    Box(Modifier.padding(top = 12.dp)) {
+                        Notice(
+                            text = stringResource(R.string.settings_meta_plugins_empty),
+                            icon = WallIcons.Info,
+                            danger = false,
+                        )
+                    }
+                }
+            } else {
+                items(plugins, key = { "meta-plugin:${it.pluginId}" }) { entry ->
+                    val isMoving = movingPluginId == entry.pluginId
+                    val sub = when {
+                        !entry.packageEnabled -> stringResource(R.string.settings_meta_plugins_row_pkg_disabled)
+                        entry.needsPermissionReconfirm -> stringResource(R.string.settings_meta_plugins_row_need_confirm)
+                        entry.enabledInMetadata -> {
+                            val activeRank = activeRankById[entry.pluginId] ?: 1
+                            stringResource(R.string.settings_meta_plugins_row_on, activeRank)
+                        }
+                        else -> stringResource(R.string.settings_meta_plugins_row_off)
+                    }
+                    SettingsHomeRowItem(
+                        title = entry.displayName,
+                        sub = sub,
+                        enabled = entry.enabledInMetadata,
+                        isMoving = isMoving,
+                        onTogglePick = { movingPluginId = if (isMoving) null else entry.pluginId },
+                        onToggleEnabled = { next -> onToggleEnabled(entry.pluginId, next) },
+                        modifier = Modifier.animateItem(placementSpec = tween(120, easing = Wall.Ease)),
+                    )
+                }
+            }
+        }
+        if (activeMoving != null) {
+            val (idx, entry) = activeMoving
+            SettingsHomeMoveBar(
+                rowTitle = entry.displayName,
+                positionOneBased = idx + 1,
+                canMoveUp = idx > 0,
+                canMoveDown = idx in 0 until plugins.lastIndex,
+                onMoveUp = { onMoveUp(entry.pluginId) },
+                onMoveDown = { onMoveDown(entry.pluginId) },
+                onDone = { movingPluginId = null },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = 416.dp, y = (-16).dp),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SettingsUnmatchedFileRow(
+    file: LibraryFileEntity,
+    sourceName: String,
+    onFixMatch: () -> Unit,
+) {
+    val subLine = listOfNotNull(
+        sourceName,
+        file.folderPath.takeIf { it.isNotBlank() && it != "/" },
+    ).joinToString(" · ")
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(interaction)
+    val bg by animateColorAsState(
+        if (hovered) Wall.SurfaceHi else Wall.Surface.copy(alpha = 0.55f),
+        tween(120),
+        label = "unmatched-row",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 88.dp)
+            .clip(RoundedCornerShape(Wall.Radius))
+            .background(bg)
+            .ray(interaction, onFixMatch)
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = file.fileName,
+                style = WallType.Label,
+                color = Wall.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subLine.isNotEmpty()) {
+                Text(
+                    text = subLine,
+                    style = WallType.Caption,
+                    color = Wall.Text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .height(60.dp)
+                .clip(RoundedCornerShape(Wall.Radius))
+                .background(if (hovered) Wall.FillHi else Wall.Fill)
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = stringResource(R.string.fix_match_identify),
+                style = WallType.ButtonSmall,
+                color = Wall.Text,
+                maxLines = 1,
             )
         }
     }
@@ -1669,25 +2746,133 @@ private fun ResetPairingConfirmSheet(
 }
 
 @Composable
+private fun SettingRowValueChevron(value: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(value, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
+        Icon(WallIcons.ChevR, null, Modifier.size(26.dp), tint = Wall.Text2)
+    }
+}
+
+internal suspend fun runTmdbProbeAction(
+    setProbing: (Boolean) -> Unit,
+    action: suspend () -> Unit,
+) {
+    setProbing(true)
+    try {
+        action()
+    } finally {
+        setProbing(false)
+    }
+}
+
+private fun formatTmdbStatusCopy(
+    context: Context,
+    status: TmdbStatus,
+    probing: Boolean,
+    nowMs: Long,
+): Pair<String, Boolean> {
+    if (probing) {
+        return context.getString(R.string.settings_meta_tmdb_probing) to false
+    }
+    return when (status) {
+        is TmdbStatus.Ok ->
+            context.getString(R.string.settings_meta_tmdb_ok, TmdbUrlValidator.displayHost(status.baseUrl)) to false
+        TmdbStatus.Idle ->
+            context.getString(R.string.settings_meta_tmdb_idle) to false
+        TmdbStatus.KeyMissing ->
+            context.getString(R.string.settings_meta_tmdb_key_missing) to true
+        is TmdbStatus.KeyRejected -> if (status.usingUserKey) {
+            context.getString(R.string.settings_meta_tmdb_key_rejected_user) to true
+        } else {
+            context.getString(R.string.settings_meta_tmdb_key_rejected_builtin) to true
+        }
+        is TmdbStatus.Unreachable -> {
+            val remMin = (((status.nextRetryAtMs - nowMs).coerceAtLeast(60_000L) + 59_999L) / 60_000L).toInt()
+            val waitText = if (remMin >= 60) {
+                context.getString(R.string.settings_meta_retry_hours, (remMin + 30) / 60)
+            } else {
+                context.getString(R.string.settings_meta_retry_minutes, remMin)
+            }
+            val officialOnly = status.triedBases.size == 2 &&
+                status.triedBases.contains(TmdbConfigStore.DEFAULT_API_BASE_PRIMARY) &&
+                status.triedBases.contains(TmdbConfigStore.DEFAULT_API_BASE_FALLBACK)
+            val text = when {
+                officialOnly -> context.getString(R.string.settings_meta_tmdb_unreachable_official, waitText)
+                status.triedBases.isNotEmpty() ->
+                    context.getString(R.string.settings_meta_tmdb_unreachable_many, status.triedBases.size, waitText)
+                else -> context.getString(R.string.settings_meta_tmdb_unreachable_short, waitText)
+            }
+            text to true
+        }
+    }
+}
+
+private fun mapTmdbSaveError(
+    context: Context,
+    reason: TmdbSaveBaseResult.RejectReason,
+    isImage: Boolean,
+): UserFacingError = when (reason) {
+    TmdbSaveBaseResult.RejectReason.HTTPS_REQUIRED -> UserFacingError(
+        title = context.getString(R.string.err_tmdb_https_required_title),
+        detail = context.getString(R.string.err_tmdb_https_required_detail),
+    )
+    TmdbSaveBaseResult.RejectReason.INVALID_URL -> UserFacingError(
+        title = context.getString(R.string.err_tmdb_invalid_url_title),
+        detail = context.getString(R.string.err_tmdb_invalid_url_detail),
+    )
+    TmdbSaveBaseResult.RejectReason.UNREACHABLE -> UserFacingError(
+        title = context.getString(
+            if (isImage) R.string.err_tmdb_image_unreachable_title else R.string.err_tmdb_not_endpoint_title,
+        ),
+        detail = context.getString(
+            if (isImage) R.string.err_tmdb_image_unreachable_detail else R.string.err_tmdb_not_endpoint_detail,
+        ),
+    )
+    TmdbSaveBaseResult.RejectReason.NOT_TMDB_ENDPOINT -> UserFacingError(
+        title = context.getString(R.string.err_tmdb_not_endpoint_title),
+        detail = context.getString(R.string.err_tmdb_not_endpoint_detail),
+    )
+}
+
+@Composable
 private fun SettingRow(
     title: String,
     sub: String,
     vertical: Boolean = false,
+    subDanger: Boolean = false,
+    onClick: (() -> Unit)? = null,
     control: @Composable () -> Unit,
 ) {
+    val subColor = if (subDanger) Wall.Danger else Wall.Text2
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(interaction)
+    val bg by animateColorAsState(
+        if (onClick != null && hovered) Wall.SurfaceHi else Wall.Surface.copy(alpha = 0.55f),
+        tween(120),
+        label = "setting-row",
+    )
+    val clickMod = if (onClick != null) Modifier.ray(interaction, onClick) else Modifier
     if (vertical) {
         Column(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(Wall.Radius))
-                .background(Wall.Surface.copy(alpha = 0.55f))
+                .background(bg)
+                .then(clickMod)
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Column {
                 Text(title, style = WallType.Label)
-                Text(sub, style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp), color = Wall.Text2,
-                    modifier = Modifier.padding(top = 4.dp))
+                Text(
+                    sub,
+                    style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                    color = subColor,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
             control()
         }
@@ -1697,18 +2882,135 @@ private fun SettingRow(
                 .fillMaxWidth()
                 .heightIn(min = 88.dp)
                 .clip(RoundedCornerShape(Wall.Radius))
-                .background(Wall.Surface.copy(alpha = 0.55f))
+                .background(bg)
+                .then(clickMod)
                 .padding(horizontal = 24.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(24.dp),
         ) {
             Column(Modifier.weight(1f)) {
                 Text(title, style = WallType.Label)
-                Text(sub, style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp), color = Wall.Text2,
-                    modifier = Modifier.padding(top = 4.dp))
+                Text(
+                    sub,
+                    style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                    color = subColor,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
             control()
         }
+    }
+}
+
+@Composable
+private fun TmdbAttributionSheet(onDismiss: () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Wall.Scrim)
+            .clickable(remember { MutableInteractionSource() }, indication = null) { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .width(720.dp)
+                .shadow(40.dp, RoundedCornerShape(Wall.RadiusXl))
+                .clip(RoundedCornerShape(Wall.RadiusXl))
+                .background(Wall.Sheet)
+                .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                .padding(horizontal = 44.dp, vertical = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.settings_about_metadata_title),
+                    style = WallType.Head,
+                    modifier = Modifier.weight(1f),
+                )
+                WallButton(stringResource(R.string.action_close), onDismiss, kind = ButtonKind.Plain, small = true)
+            }
+            // TMDB brand guidelines require official logo smaller than the app's own logo/wordmark.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Wall.Radius))
+                    .background(Wall.Surface)
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                TmdbOfficialLogoMark(logoHeightDp = 18)
+                Text(
+                    stringResource(R.string.settings_about_tmdb_sheet_desc),
+                    style = WallType.Body,
+                    color = Wall.Text,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                stringResource(R.string.settings_about_tmdb_sheet_notice_zh),
+                style = WallType.Body,
+                color = Wall.Text2,
+            )
+            Text(
+                stringResource(R.string.settings_about_tmdb_sheet_notice_en),
+                style = WallType.Caption,
+                color = Wall.Text2,
+            )
+        }
+    }
+}
+
+/**
+ * Footer attribution row shown on Settings › 资料来源 › TMDB. Uses >= 24sp caption text
+ * (ux-spec §1.3 "Nothing under 24") and >= 18dp official TMDB mark (smaller than Dreama's 44sp title).
+ */
+@Composable
+internal fun TmdbAttributionFooter(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        TmdbOfficialLogoMark(logoHeightDp = 18)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_tmdb_attribution_footer),
+                style = WallType.Caption,
+                color = Wall.Text2,
+            )
+            Text(
+                text = stringResource(R.string.settings_about_tmdb_sheet_notice_en),
+                style = WallType.Caption,
+                color = Wall.Text2,
+            )
+        }
+    }
+}
+
+/**
+ * Official TMDB `blue_short` logo (`res/drawable/ic_tmdb_logo_short.xml`) placed on TMDB's
+ * recommended dark-blue backdrop (`#0D253F`) and sized smaller than Dreama's own brand mark
+ * per https://www.themoviedb.org/about/logos-attribution.
+ */
+@Composable
+private fun TmdbOfficialLogoMark(logoHeightDp: Int = 18) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF0D253F))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_tmdb_logo_short),
+            contentDescription = "TMDB",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.height(logoHeightDp.dp),
+        )
     }
 }
 

@@ -23,7 +23,8 @@ enum class PluginCapability(val wireName: String) {
     SUBTITLES("subtitles"),
     DANMAKU("danmaku"),
     LIVE("live"),
-    CATEGORIES("categories");
+    CATEGORIES("categories"),
+    METADATA("metadata");
 
     companion object {
         fun fromWire(value: String): PluginCapability? = entries.firstOrNull { it.wireName == value }
@@ -154,8 +155,23 @@ data class PluginManifest(
     val auth: PluginAuthMode = PluginAuthMode.NONE,
 ) {
     fun hasCapability(cap: PluginCapability): Boolean = cap in capabilities
+
+    /**
+     * True when this plugin declares `metadata` AND its `main.js` default export omits all
+     * playback/browse methods (`home`, `browse`, `detail`, `playback`).
+     * Pure metadata plugins do not appear as playback sources, Home shelves, or Search sources.
+     */
+    fun isMetadataOnly(exportedMethods: Set<String>?): Boolean =
+        hasCapability(PluginCapability.METADATA) &&
+            exportedMethods != null &&
+            PLAYBACK_EXPORT_METHODS.none { it in exportedMethods }
+
     fun passwordConfigKeys(): Set<String> = config.filter { it.type == ConfigFieldType.PASSWORD }.map { it.key }.toSet()
     fun urlConfigKeys(): Set<String> = config.filter { it.type == ConfigFieldType.URL }.map { it.key }.toSet()
+
+    companion object {
+        val PLAYBACK_EXPORT_METHODS: Set<String> = setOf("home", "browse", "detail", "playback")
+    }
 }
 
 data class SemVer(

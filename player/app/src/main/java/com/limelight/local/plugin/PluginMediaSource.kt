@@ -55,6 +55,23 @@ interface PluginCategoriesCapability {
     suspend fun categories(): List<Category>
 }
 
+interface PluginMetadataCapability {
+    suspend fun matchMetadata(
+        query: String,
+        year: Int? = null,
+        kind: String,
+        language: String,
+        timeoutMs: Long = PluginMediaSource.METADATA_CALL_TIMEOUT_MS,
+    ): List<PluginMetaCandidate>
+
+    suspend fun metadataDetail(
+        id: String,
+        kind: String,
+        language: String,
+        timeoutMs: Long = PluginMediaSource.METADATA_CALL_TIMEOUT_MS,
+    ): PluginMetaDetail
+}
+
 interface PluginAuthCapability {
     val authMode: PluginAuthMode
     suspend fun loginForm(): FormLoginResult
@@ -90,6 +107,7 @@ class PluginMediaSource(
     PluginFiltersCapability,
     PluginDanmakuCapability,
     PluginCategoriesCapability,
+    PluginMetadataCapability,
     PluginAuthCapability,
     Closeable {
 
@@ -103,6 +121,12 @@ class PluginMediaSource(
     override val authMode: PluginAuthMode = manifest.auth
     val capabilities: Set<PluginCapability> = manifest.capabilities
     internal val networkPolicy: NetworkPolicy get() = mapper.networkPolicy
+
+    /**
+     * True when this plugin declares `metadata` AND its loaded `main.js` does not export any
+     * playback/browse entry points (`home`, `browse`, `detail`, `playback`).
+     */
+    fun isMetadataOnly(): Boolean = manifest.isMetadataOnly(runtime.currentExportedMethods())
 
     // Bounded LRU caches so long sessions cannot grow memory unboundedly
     private val pageCursors = ConcurrentHashMap<String, ConcurrentHashMap<Int, String>>()
@@ -131,9 +155,20 @@ class PluginMediaSource(
         clockMs = clockMs,
     )
 
-    /** Internal image fetcher; external callers MUST use [PluginImages.loadBytes]. */
+    /** Internal image fetcher; external callers MUST use [PluginImages.loadBitmap]. */
     internal fun createImageFetcher(client: OkHttpClient = okHttpClient): PluginImageFetcher =
         PluginImageFetcher(mapper.networkPolicy, client)
+
+    /** Internal strict host-whitelist image fetcher for `metadata` capability images. */
+    internal fun createMetadataImageFetcher(
+        maxBytes: Int = 10 * 1024 * 1024,
+        client: OkHttpClient = okHttpClient,
+    ): PluginImageFetcher = PluginImageFetcher(
+        networkPolicy = mapper.networkPolicy,
+        baseClient = client,
+        maxImageBytes = maxBytes,
+        strictHostWhitelist = true,
+    )
 
     override suspend fun home(): List<Shelf> = guarded {
         val raw = runtime.invoke("home")
@@ -369,6 +404,51 @@ class PluginMediaSource(
         }
     }
 
+    override suspend fun matchMetadata(
+        query: String,
+        year: Int?,
+        kind: String,
+        language: String,
+        timeoutMs: Long,
+    ): List<PluginMetaCandidate> = guarded {
+        requireCapability(PluginCapability.METADATA)
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@guarded emptyList()
+        val arg = buildJsonObject {
+            put("query", trimmed)
+            if (year != null) put("year", year)
+            put("kind", kind)
+            put("language", language)
+        }
+        val raw = runtime.invoke(
+            method = "matchMetadata",
+            arg = arg,
+            timeoutMsOverride = timeoutMs.coerceAtLeast(1L),
+        )
+        mapper.mapMetaCandidates(raw)
+    }
+
+    override suspend fun metadataDetail(
+        id: String,
+        kind: String,
+        language: String,
+        timeoutMs: Long,
+    ): PluginMetaDetail = guarded {
+        requireCapability(PluginCapability.METADATA)
+        val arg = buildJsonObject {
+            put("id", id)
+            put("kind", kind)
+            put("language", language)
+        }
+        val raw = runtime.invoke(
+            method = "metadataDetail",
+            arg = arg,
+            itemIdForErrors = id,
+            timeoutMsOverride = timeoutMs.coerceAtLeast(1L),
+        )
+        mapper.mapMetaDetail(raw)
+    }
+
     override suspend fun loginForm(): FormLoginResult = guarded {
         if (manifest.auth != PluginAuthMode.FORM) {
             throw SourceUnsupportedException(
@@ -464,6 +544,7 @@ class PluginMediaSource(
     companion object {
         const val MAX_KNOWN_TITLES = 512
         const val DANMAKU_CALL_TIMEOUT_MS = 5_000L
+        const val METADATA_CALL_TIMEOUT_MS = 10_000L
         fun sourceIdFor(instanceId: String): String = "plugin:$instanceId"
     }
 }

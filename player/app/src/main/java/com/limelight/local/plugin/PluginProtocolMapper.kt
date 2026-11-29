@@ -114,6 +114,67 @@ data class LoginPollResult(
     val user: UserProfile? = null,
 )
 
+data class PluginMetaIds(
+    val tmdb: String? = null,
+    val imdb: String? = null,
+    val douban: String? = null,
+)
+
+data class PluginMetaCandidate(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val originalTitle: String? = null,
+    val year: Int? = null,
+    val overview: String? = null,
+    val poster: Artwork? = null,
+    val ids: PluginMetaIds = PluginMetaIds(),
+)
+
+data class PluginMetaRating(
+    val value: Float,
+    val source: String,
+)
+
+data class PluginMetaPerson(
+    val name: String,
+    val role: String? = null,
+    val job: String? = null,
+    val image: Artwork? = null,
+)
+
+data class PluginMetaEpisode(
+    val episode: Int,
+    val name: String? = null,
+    val overview: String? = null,
+    val still: Artwork? = null,
+    val airDate: String? = null,
+)
+
+data class PluginMetaSeason(
+    val season: Int,
+    val name: String? = null,
+    val poster: Artwork? = null,
+    val episodes: List<PluginMetaEpisode> = emptyList(),
+)
+
+data class PluginMetaDetail(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val originalTitle: String? = null,
+    val year: Int? = null,
+    val overview: String? = null,
+    val poster: Artwork? = null,
+    val ids: PluginMetaIds = PluginMetaIds(),
+    val backdrop: Artwork? = null,
+    val rating: PluginMetaRating? = null,
+    val genres: List<String> = emptyList(),
+    val runtimeMin: Int? = null,
+    val people: List<PluginMetaPerson> = emptyList(),
+    val seasons: List<PluginMetaSeason> = emptyList(),
+)
+
 /**
  * Validates raw JSON results against shared `protocol-types.schema.json` and
  * maps them to depth3d models following §11.2 forward-compatibility rules and
@@ -359,6 +420,230 @@ class PluginProtocolMapper(
         )
     }
 
+    fun mapMetaCandidates(element: JsonElement): List<PluginMetaCandidate> {
+        val arr = element as? JsonArray
+            ?: throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.INTERNAL),
+                context = androidContext,
+            )
+        val warn = TruncationWarnOnce(logger, "matchMetadata")
+        if (arr.size > MAX_META_CANDIDATES) {
+            warn.record("candidates count ${arr.size} exceeded cap $MAX_META_CANDIDATES")
+        }
+        val out = ArrayList<PluginMetaCandidate>(minOf(arr.size, MAX_META_CANDIDATES))
+        for (el in arr) {
+            if (out.size >= MAX_META_CANDIDATES) break
+            val obj = el as? JsonObject
+            if (obj == null) {
+                warn.record("dropped non-object candidate entry")
+                continue
+            }
+            val mapped = mapMetaCandidateOrNull(obj, warn)
+            if (mapped == null) {
+                warn.record("dropped invalid candidate entry")
+                continue
+            }
+            out += mapped
+        }
+        return out
+    }
+
+    fun mapMetaDetail(element: JsonElement): PluginMetaDetail {
+        val obj = element as? JsonObject
+            ?: throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.INTERNAL),
+                context = androidContext,
+            )
+        val warn = TruncationWarnOnce(logger, "metadataDetail")
+        val base = mapMetaCandidateOrNull(obj, warn)
+            ?: throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.INTERNAL),
+                context = androidContext,
+            )
+        val ratingObj = obj["rating"] as? JsonObject
+        val rating = if (ratingObj != null) {
+            val v = ratingObj.optFloat("value")?.takeIf { it.isFinite() && it in 0f..10f }
+            val src = sanitizeShortField(ratingObj.optString("source"), MAX_META_SHORT_LEN, warn, "rating.source")
+            if (v != null && src != null) PluginMetaRating(value = v, source = src) else null
+        } else {
+            null
+        }
+        val rawGenres = obj["genres"] as? JsonArray
+        if (rawGenres != null && rawGenres.size > MAX_META_GENRES) {
+            warn.record("genres count ${rawGenres.size} exceeded cap $MAX_META_GENRES")
+        }
+        val genres = rawGenres
+            ?.asSequence()
+            ?.mapNotNull { el ->
+                val raw = (el as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: return@mapNotNull null
+                sanitizeShortField(raw, MAX_META_SHORT_LEN, warn, "genre")
+            }
+            ?.distinct()
+            ?.take(MAX_META_GENRES)
+            ?.toList()
+            ?: emptyList()
+        val runtimeMin = obj.optInt("runtimeMin")?.takeIf { it in 1..2000 }
+        val rawPeople = obj["people"] as? JsonArray
+        if (rawPeople != null && rawPeople.size > MAX_META_PEOPLE) {
+            warn.record("people count ${rawPeople.size} exceeded cap $MAX_META_PEOPLE")
+        }
+        val people = rawPeople
+            ?.asSequence()
+            ?.mapNotNull { pEl ->
+                val p = pEl as? JsonObject ?: return@mapNotNull null
+                val name = sanitizeShortField(p.optString("name"), MAX_META_SHORT_LEN, warn, "person.name")
+                    ?: return@mapNotNull null
+                PluginMetaPerson(
+                    name = name,
+                    role = sanitizeShortField(p.optString("role"), MAX_META_SHORT_LEN, warn, "person.role"),
+                    job = sanitizeShortField(p.optString("job"), MAX_META_SHORT_LEN, warn, "person.job"),
+                    image = p["image"]?.let { mapMetadataImage(it, warn) },
+                )
+            }
+            ?.take(MAX_META_PEOPLE)
+            ?.toList()
+            ?: emptyList()
+        val rawSeasons = obj["seasons"] as? JsonArray
+        if (rawSeasons != null && rawSeasons.size > MAX_META_SEASONS) {
+            warn.record("seasons count ${rawSeasons.size} exceeded cap $MAX_META_SEASONS")
+        }
+        val seasons = rawSeasons
+            ?.asSequence()
+            ?.take(MAX_META_SEASONS)
+            ?.mapNotNull { sEl ->
+                val s = sEl as? JsonObject ?: return@mapNotNull null
+                val seasonNum = s.optInt("season")?.takeIf { it in 0..9999 } ?: return@mapNotNull null
+                val rawEpisodes = s["episodes"] as? JsonArray
+                if (rawEpisodes != null && rawEpisodes.size > MAX_META_EPISODES_PER_SEASON) {
+                    warn.record("season $seasonNum episodes count ${rawEpisodes.size} exceeded cap $MAX_META_EPISODES_PER_SEASON")
+                }
+                val episodes = rawEpisodes
+                    ?.asSequence()
+                    ?.take(MAX_META_EPISODES_PER_SEASON)
+                    ?.mapNotNull { eEl ->
+                        val e = eEl as? JsonObject ?: return@mapNotNull null
+                        val epNum = e.optInt("episode")?.takeIf { it in 0..99999 } ?: return@mapNotNull null
+                        PluginMetaEpisode(
+                            episode = epNum,
+                            name = sanitizeShortField(e.optString("name"), MAX_META_SHORT_LEN, warn, "episode.name"),
+                            overview = sanitizeMultilineField(e.optString("overview"), MAX_META_OVERVIEW_LEN, warn, "episode.overview"),
+                            still = e["still"]?.let { mapMetadataImage(it, warn) },
+                            airDate = sanitizeShortField(e.optString("airDate"), MAX_META_SHORT_LEN, warn, "episode.airDate"),
+                        )
+                    }
+                    ?.toList()
+                    ?: emptyList()
+                PluginMetaSeason(
+                    season = seasonNum,
+                    name = sanitizeShortField(s.optString("name"), MAX_META_SHORT_LEN, warn, "season.name"),
+                    poster = s["poster"]?.let { mapMetadataImage(it, warn) },
+                    episodes = episodes,
+                )
+            }
+            ?.toList()
+            ?: emptyList()
+
+        return PluginMetaDetail(
+            id = base.id,
+            kind = base.kind,
+            title = base.title,
+            originalTitle = base.originalTitle,
+            year = base.year,
+            overview = base.overview,
+            poster = base.poster,
+            ids = base.ids,
+            backdrop = obj["backdrop"]?.let { mapMetadataImage(it, warn) },
+            rating = rating,
+            genres = genres,
+            runtimeMin = runtimeMin,
+            people = people,
+            seasons = seasons,
+        )
+    }
+
+    private class TruncationWarnOnce(
+        private val logger: PluginLogger?,
+        private val method: String,
+    ) {
+        private var warned = false
+        fun record(reason: String) {
+            if (warned) return
+            warned = true
+            logger?.warn("$method payload sanitized: $reason")
+        }
+    }
+
+    private fun sanitizeShortField(
+        raw: String?,
+        maxLen: Int,
+        warn: TruncationWarnOnce,
+        field: String,
+    ): String? {
+        val cleaned = raw
+            ?.replace('\r', ' ')
+            ?.replace('\n', ' ')
+            ?.replace('\u0000', ' ')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (cleaned.length > maxLen) {
+            warn.record("$field length ${cleaned.length} exceeded cap $maxLen")
+            return cleaned.take(maxLen).trimEnd()
+        }
+        return cleaned
+    }
+
+    private fun sanitizeMultilineField(
+        raw: String?,
+        maxLen: Int,
+        warn: TruncationWarnOnce,
+        field: String,
+    ): String? {
+        val cleaned = raw?.replace('\u0000', ' ')?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (cleaned.length > maxLen) {
+            warn.record("$field length ${cleaned.length} exceeded cap $maxLen")
+            return cleaned.take(maxLen).trimEnd()
+        }
+        return cleaned
+    }
+
+    private fun mapMetaCandidateOrNull(obj: JsonObject, warn: TruncationWarnOnce): PluginMetaCandidate? {
+        val rawId = obj.optString("id")?.trim().orEmpty()
+        if (!META_ID_REGEX.matches(rawId)) {
+            warn.record("rejected invalid metadata id")
+            return null
+        }
+        val kind = obj.optString("kind")?.trim()?.lowercase(Locale.ROOT)
+        if (kind != "movie" && kind != "series") return null
+        val title = sanitizeShortField(obj.optString("title"), MAX_META_TITLE_LEN, warn, "title") ?: return null
+        val year = obj.optInt("year")?.takeIf { it in 1800..3000 }
+        val idsObj = obj["ids"] as? JsonObject
+        val rawTmdb = idsObj?.optString("tmdb")?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanTmdb = rawTmdb?.takeIf { TMDB_ID_REGEX.matches(it) }
+        if (rawTmdb != null && cleanTmdb == null) warn.record("dropped invalid ids.tmdb")
+        val rawImdb = idsObj?.optString("imdb")?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanImdb = rawImdb?.takeIf { IMDB_ID_REGEX.matches(it) }
+        if (rawImdb != null && cleanImdb == null) warn.record("dropped invalid ids.imdb")
+        val rawDouban = idsObj?.optString("douban")?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDouban = rawDouban?.takeIf { DOUBAN_ID_REGEX.matches(it) }
+        if (rawDouban != null && cleanDouban == null) warn.record("dropped invalid ids.douban")
+        val ids = PluginMetaIds(
+            tmdb = cleanTmdb,
+            imdb = cleanImdb,
+            douban = cleanDouban,
+        )
+        return PluginMetaCandidate(
+            id = rawId,
+            kind = kind,
+            title = title,
+            originalTitle = sanitizeShortField(obj.optString("originalTitle"), MAX_META_TITLE_LEN, warn, "originalTitle"),
+            year = year,
+            overview = sanitizeMultilineField(obj.optString("overview"), MAX_META_OVERVIEW_LEN, warn, "overview"),
+            poster = obj["poster"]?.let { mapMetadataImage(it, warn) },
+            ids = ids,
+        )
+    }
+
     private fun mapShelf(obj: JsonObject): Shelf {
         val id = (obj["id"] as JsonPrimitive).content
         val title = (obj["title"] as JsonPrimitive).content
@@ -490,6 +775,41 @@ class PluginProtocolMapper(
         }
     }
 
+    /**
+     * Maps and validates an [Artwork] URL returned by the `metadata` capability strictly
+     * against `permissions.hosts` (and declared `userHosts`), rejecting any unlisted host,
+     * non-http(s) scheme, loopback/link-local/reserved IP, or plaintext public HTTP.
+     */
+    private fun mapMetadataImage(el: JsonElement, warn: TruncationWarnOnce? = null): Artwork? {
+        if (el is JsonNull) return null
+        val (url, headers, blurhash) = when (el) {
+            is JsonPrimitive -> {
+                if (!el.isString || el.content.isBlank()) return null
+                Triple(el.content, emptyMap(), null)
+            }
+            is JsonObject -> {
+                val u = el.optString("url") ?: return null
+                Triple(
+                    u,
+                    mapMetadataHeaders(el["headers"] as? JsonObject, warn),
+                    el.optString("blurhash")?.take(MAX_META_SHORT_LEN),
+                )
+            }
+            else -> return null
+        }
+        if (url.length > MAX_META_URL_LEN) {
+            warn?.record("dropped oversized metadata image URL (len=${url.length})")
+            return null
+        }
+        return try {
+            networkPolicy.validateMetadataImageUrlPrecheck(url)
+            Artwork(url = url, headers = headers, blurhash = blurhash, sourceKind = SourceKind.PLUGIN)
+        } catch (e: NetworkPolicyException) {
+            logger?.warn("Rejected disallowed metadata image URL: ${e.message}")
+            null
+        }
+    }
+
     private fun mapUserProfile(obj: JsonObject): UserProfile = UserProfile(
         name = (obj["name"] as JsonPrimitive).content,
         avatar = obj["avatar"]?.let(::mapImage),
@@ -504,9 +824,58 @@ class PluginProtocolMapper(
         if (obj == null) return emptyMap()
         val out = LinkedHashMap<String, String>(obj.size)
         for ((k, v) in obj) {
-            if (v is JsonPrimitive && v !is JsonNull) out[k] = v.content
+            if (v !is JsonPrimitive || v is JsonNull) continue
+            val name = k.trim()
+            val value = v.content
+            if (name.isEmpty() || name.lowercase(Locale.ROOT) in FORBIDDEN_TRANSPORT_HEADERS) continue
+            if (containsHeaderControlChars(name) || containsHeaderControlChars(value)) continue
+            out[name] = value
         }
         return out
+    }
+
+    /**
+     * Strict non-credential header whitelist for persisted metadata-plugin artwork:
+     * allows ONLY safe presentation/anti-hotlink headers (`Referer`, `User-Agent`, `Accept`,
+     * `Accept-Language`) and drops `Host`, `Cookie`, `Authorization`, credentials, and any
+     * non-whitelisted header so secrets can never enter Room or leak across requests.
+     */
+    private fun mapMetadataHeaders(
+        obj: JsonObject?,
+        warn: TruncationWarnOnce? = null,
+    ): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in obj) {
+            if (v !is JsonPrimitive || v is JsonNull) continue
+            val canonical = SAFE_METADATA_IMAGE_HEADERS[k.trim().lowercase(Locale.ROOT)]
+            if (canonical == null) {
+                warn?.record("dropped disallowed metadata image header '$k'")
+                continue
+            }
+            val value = v.content.trim()
+            if (value.isEmpty() || value.length > MAX_META_SHORT_LEN || containsHeaderControlChars(value)) {
+                warn?.record("dropped invalid metadata image header value for '$canonical'")
+                continue
+            }
+            if (canonical == "Referer" && containsUrlUserInfo(value)) {
+                warn?.record("dropped Referer header containing credentials")
+                continue
+            }
+            out[canonical] = value
+        }
+        return out
+    }
+
+    private fun containsHeaderControlChars(s: String): Boolean =
+        s.any { ch -> ch == '\r' || ch == '\n' || ch == '\u0000' || (ch.code < 0x20 && ch != '\t') || ch.code == 0x7F }
+
+    private fun containsUrlUserInfo(raw: String): Boolean {
+        val schemeIdx = raw.indexOf("://")
+        if (schemeIdx < 0) return raw.contains('@')
+        val authorityStart = schemeIdx + 3
+        val authorityEnd = raw.indexOfAny(charArrayOf('/', '?', '#'), authorityStart).let { if (it < 0) raw.length else it }
+        return raw.substring(authorityStart, authorityEnd).contains('@')
     }
 
     private fun parseDanmakuColor(el: JsonElement?): String? {
@@ -604,8 +973,39 @@ class PluginProtocolMapper(
 
     companion object {
         const val MAX_DANMAKU_PER_WINDOW = 2_000
+        const val MAX_META_CANDIDATES = 10
+        const val MAX_META_TITLE_LEN = 256
+        const val MAX_META_OVERVIEW_LEN = 8_000
+        const val MAX_META_SHORT_LEN = 512
+        const val MAX_META_URL_LEN = 2_048
+        const val MAX_META_PEOPLE = 50
+        const val MAX_META_GENRES = 20
+        const val MAX_META_SEASONS = 100
+        const val MAX_META_EPISODES_PER_SEASON = 500
         private const val MAX_DANMAKU_TIME_MS = 86_400_000.0 * 7.0
         private val RANGE_REGEX = Regex("\\A\\d+-\\d+\\z")
         private val HEX_COLOR_REGEX = Regex("\\A#?[0-9a-fA-F]{6}([0-9a-fA-F]{2})?\\z")
+        val META_ID_REGEX = Regex("\\A[A-Za-z0-9._:-]{1,128}\\z")
+        val TMDB_ID_REGEX = Regex("\\A\\d{1,16}\\z")
+        val IMDB_ID_REGEX = Regex("\\Att\\d{5,10}\\z")
+        val DOUBAN_ID_REGEX = Regex("\\A[A-Za-z0-9._:-]{1,64}\\z")
+        private val FORBIDDEN_TRANSPORT_HEADERS = setOf(
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "content-length",
+        )
+        private val SAFE_METADATA_IMAGE_HEADERS = mapOf(
+            "referer" to "Referer",
+            "user-agent" to "User-Agent",
+            "accept" to "Accept",
+            "accept-language" to "Accept-Language",
+        )
     }
 }

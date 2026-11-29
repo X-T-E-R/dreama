@@ -5,7 +5,60 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.limelight.LimeLog
+import com.limelight.R
 import com.limelight.local.WebDav
+import com.limelight.local.library.FileKeyCodec
+import com.limelight.local.library.FixMatchApplyResult
+import com.limelight.local.library.FixMatchBatchScope
+import com.limelight.local.library.FixMatchCandidate
+import com.limelight.local.library.FixMatchEpisodePreview
+import com.limelight.local.library.FixMatchIdLookupResult
+import com.limelight.local.library.FixMatchSearchResult
+import com.limelight.local.library.FixMatchUndoToken
+import com.limelight.local.library.HomeFavoriteRow
+import com.limelight.local.library.HomeFavoriteSync
+import com.limelight.local.library.HomeLibraryDataSource
+import com.limelight.local.library.HomeLibraryFeed
+import com.limelight.local.library.HomeLibrarySnapshot
+import com.limelight.local.library.HomeRowConfigMerger
+import com.limelight.local.library.HomeRowEntity
+import com.limelight.local.library.HomeRowIds
+import com.limelight.local.library.HomeRowLimits
+import com.limelight.local.library.InstalledMetadataPluginInfo
+import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibraryFileStats
+import com.limelight.local.library.LibraryFixMatchManager
+import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.LibrarySortOrder
+import com.limelight.local.library.LibrarySourceEntity
+import com.limelight.local.library.LibraryTab
+import com.limelight.local.library.LibraryTitleCardRow
+import com.limelight.local.library.LibraryWatchState
+import com.limelight.local.library.MediaStoreLocalLibraryDriver
+import com.limelight.local.library.MetaArtCache
+import com.limelight.local.library.MetadataPluginEntry
+import com.limelight.local.library.MetadataPluginOrderMerger
+import com.limelight.local.library.MetadataPluginPrefs
+import com.limelight.local.library.MetadataPluginProvider
+import com.limelight.local.library.PluginFavoriteKey
+import com.limelight.local.library.PluginShelfDescriptor
+import com.limelight.local.library.ScanProgress
+import com.limelight.local.library.SharedPrefsMetadataPluginPrefs
+import com.limelight.local.library.TitleEntity
+import com.limelight.local.library.TitleEpisodeEntity
+import com.limelight.local.library.TitleKind
+import com.limelight.local.library.TitlePersonEntity
+import com.limelight.local.library.TitlePrefsEntity
+import com.limelight.local.library.TitleSeasonEntity
+import com.limelight.local.library.TmdbClient
+import com.limelight.local.library.TmdbProvider
+import com.limelight.local.library.TmdbSeasonDetail
+import com.limelight.local.library.TmdbStatus
+import com.limelight.local.library.UpNextEntry
+import com.limelight.local.library.UpNextPluginEntry
+import com.limelight.local.library.UpNextResolver
+import com.limelight.local.library.WebDavLibraryDriver
+import com.limelight.local.media.Artworks
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.ItemNotFoundException
@@ -32,9 +85,13 @@ import com.limelight.local.search.SearchSourceClassifier
 import com.limelight.local.search.SearchableSource
 import com.limelight.local.stream.AndroidPrefsStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,9 +99,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -61,6 +120,20 @@ sealed interface Load<out T> {
 /** One 继续观看 card: what it is, where it came from, and where it was left. */
 data class Resume(val source: MediaSource, val item: Item, val progress: WatchProgress)
 
+/** Last successful plugin shelves + fetch timestamp for dimmed offline display (`home.html#error`). */
+data class CachedPluginShelves(val shelves: List<Shelf>, val fetchedAtMs: Long)
+
+/** Combined Room-only snapshot powering the merged Movie / Series detail screen (zero live I/O). */
+data class LibraryTitleBundle(
+    val title: TitleEntity?,
+    val files: List<LibraryFileEntity>,
+    val seasons: List<TitleSeasonEntity>,
+    val episodes: List<TitleEpisodeEntity>,
+    val people: List<TitlePersonEntity>,
+    val prefs: TitlePrefsEntity?,
+    val progressList: List<WatchProgress>,
+)
+
 /**
  * The wall's state across pages: the sources (local, WebDAV, and enabled plugin
  * instances), each one's home shelves, and 继续观看 from Room. Sources are asked
@@ -73,6 +146,13 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     private val webdav = MutableStateFlow(WebDav.load(app)?.let(::WebDavSource))
     val pluginHost: PluginHost = PluginHost.get(app)
     private val pluginSources = MutableStateFlow<List<MediaSource>>(emptyList())
+
+    /**
+     * All currently existing plugin source IDs (BOTH enabled and disabled instances whose package
+     * is still installed). Stays `null` on cold start until the first Room emission completes so
+     * [reconcileHomeRows] never strips stored `src:` rows before plugins finish loading.
+     */
+    private val knownPluginSourceIds = MutableStateFlow<Set<String>?>(null)
 
     private val pluginManager = WallPluginSourceManager(
         scope = viewModelScope,
@@ -91,6 +171,78 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         pluginHost.database.pluginPackages().observeAll()
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    private val metadataPluginPrefs: MetadataPluginPrefs = SharedPrefsMetadataPluginPrefs.create(app)
+    private val metadataPluginPrefsVersion = MutableStateFlow(0)
+
+    /** Installed `metadata`-capable plugins ordered and toggleable for Settings › 资料来源 › 资料插件. */
+    val metadataPlugins: StateFlow<List<MetadataPluginEntry>> = combine(
+        installedPlugins,
+        metadataPluginPrefsVersion,
+    ) { pkgs, _ ->
+        withContext(Dispatchers.IO) {
+            val installedMeta = pkgs.mapNotNull { entity ->
+                val manifest = runCatching { pluginHost.localizeManifest(entity) }.getOrNull()
+                    ?: return@mapNotNull null
+                if (PluginCapability.METADATA !in manifest.capabilities) return@mapNotNull null
+                InstalledMetadataPluginInfo(
+                    pluginId = entity.pluginId,
+                    displayName = manifest.name.ifBlank { entity.name },
+                    packageEnabled = entity.enabled,
+                    needsPermissionReconfirm = entity.needsPermissionReconfirm,
+                    installedAt = entity.installedAt,
+                )
+            }
+            MetadataPluginOrderMerger.reconcile(
+                installed = installedMeta,
+                storedOrder = metadataPluginPrefs.getOrder(),
+                disabledIds = metadataPluginPrefs.getDisabledIds(),
+            )
+        }
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    suspend fun setMetadataPluginEnabled(pluginId: String, enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            val currentDisabled = metadataPluginPrefs.getDisabledIds()
+            val nextDisabled = if (enabled) currentDisabled - pluginId else currentDisabled + pluginId
+            metadataPluginPrefs.setDisabledIds(nextDisabled)
+            if (enabled) {
+                pluginHost.invalidateMetadataLookupCacheForPlugin(pluginId)
+            }
+        }
+        pluginHost.invalidateMetadataPluginsCache()
+        metadataPluginPrefsVersion.value++
+    }
+
+    suspend fun moveMetadataPluginUp(pluginId: String) {
+        val current = metadataPlugins.value
+        val nextEntries = MetadataPluginOrderMerger.moveUp(current, pluginId)
+        val movedIds = current.indices
+            .filter { i -> i < nextEntries.size && current[i].pluginId != nextEntries[i].pluginId }
+            .map { nextEntries[it].pluginId }
+            .ifEmpty { listOf(pluginId) }
+        withContext(Dispatchers.IO) {
+            metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
+            movedIds.forEach { pluginHost.invalidateMetadataLookupCacheForPlugin(it) }
+        }
+        pluginHost.invalidateMetadataPluginsCache()
+        metadataPluginPrefsVersion.value++
+    }
+
+    suspend fun moveMetadataPluginDown(pluginId: String) {
+        val current = metadataPlugins.value
+        val nextEntries = MetadataPluginOrderMerger.moveDown(current, pluginId)
+        val movedIds = current.indices
+            .filter { i -> i < nextEntries.size && current[i].pluginId != nextEntries[i].pluginId }
+            .map { nextEntries[it].pluginId }
+            .ifEmpty { listOf(pluginId) }
+        withContext(Dispatchers.IO) {
+            metadataPluginPrefs.setOrder(nextEntries.map { it.pluginId })
+            movedIds.forEach { pluginHost.invalidateMetadataLookupCacheForPlugin(it) }
+        }
+        pluginHost.invalidateMetadataPluginsCache()
+        metadataPluginPrefsVersion.value++
+    }
+
     val pluginInstances: StateFlow<List<PluginInstanceEntity>> =
         pluginHost.database.pluginInstances().observeAll()
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -99,6 +251,16 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     val pluginRepos: StateFlow<List<PluginRepoEntity>> get() = _pluginRepos
 
     val shelves = mutableStateMapOf<String, Load<List<Shelf>>>()
+    val cachedPluginShelves = mutableStateMapOf<String, CachedPluginShelves>()
+
+    private val homeRowsMutex = Mutex()
+
+    /** Ordered and toggleable Home wall rows persisted in Room (`home_rows`). */
+    val homeRows: StateFlow<List<HomeRowEntity>> =
+        WallDatabase.get(app).homeRows().observeAll()
+            .map { stored -> if (stored.isEmpty()) HomeRowIds.defaultBuiltInRows() else stored }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Eagerly, HomeRowIds.defaultBuiltInRows())
 
     fun knownParentIdsForSource(sourceId: String): Map<String, String?> {
         val out = HashMap<String, String?>()
@@ -117,12 +279,35 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     val discovered = MutableStateFlow<String?>(null)
 
     val continueWatching: StateFlow<Load<List<Resume>>> = combine(
-        WallDatabase.get(app).progress().recent(40), sources,
-    ) { rows, srcs -> rows to srcs }
-        .flatMapLatest { (rows, srcs) ->
-            val progressDao = WallDatabase.get(app).progress()
+        WallDatabase.get(app).progress().recent(40),
+        sources,
+        LibraryScanner.playbackActive,
+    ) { rows, srcs, playing -> Triple(rows, srcs, playing) }
+        .flatMapLatest { (rows, srcs, playing) ->
+            // Suspend plugin detail() resolution while video playback is active (§3.11.4).
+            if (playing) return@flatMapLatest emptyFlow()
+            val db = WallDatabase.get(app)
+            val progressDao = db.progress()
+            // Skip resolving rows already indexed in active `library_files` (handled directly from
+            // Room by `UpNextResolver` with zero live source I/O), keeping plugin & unindexed rows.
+            val unindexedRows = withContext(Dispatchers.IO) {
+                if (rows.isEmpty()) {
+                    emptyList()
+                } else {
+                    val indexedPairs = HashSet<Pair<String, String>>()
+                    for ((srcId, group) in rows.groupBy { it.sourceId }) {
+                        val ids = group.map { it.itemId }.distinct()
+                        for (chunk in ids.chunked(500)) {
+                            for (f in db.libraryFiles().listActiveBySourceAndItemIds(srcId, chunk)) {
+                                indexedPairs.add(f.sourceId to f.itemId)
+                            }
+                        }
+                    }
+                    rows.filter { (it.sourceId to it.itemId) !in indexedPairs }
+                }
+            }
             ContinueWatchingResolver.resolveFlow(
-                rows = rows,
+                rows = unindexedRows,
                 sources = srcs,
                 cachedItems = snapshotCachedShelfItems(),
                 runForSource = { kind, block -> pluginManager.runWithConcurrencyLimit(kind, block) },
@@ -132,6 +317,132 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             ).map { Load.Ready(it) }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Load.Loading)
+
+    private val homeDataSource: HomeLibraryDataSource = object : HomeLibraryDataSource {
+        private val db get() = WallDatabase.get(getApplication())
+
+        override suspend fun loadUpNext(limit: Int): List<UpNextEntry> = withContext(Dispatchers.IO) {
+            val progressRows = db.progress().listRecent(200)
+            val matchedFiles = ArrayList<LibraryFileEntity>()
+            for ((srcId, group) in progressRows.groupBy { it.sourceId }) {
+                val ids = group.map { it.itemId }.distinct()
+                for (chunk in ids.chunked(500)) {
+                    matchedFiles += db.libraryFiles().listActiveBySourceAndItemIds(srcId, chunk)
+                }
+            }
+            val candidateTitleKeys = matchedFiles.mapNotNull { it.titleKey }.distinct()
+            val allWorkFiles = ArrayList<LibraryFileEntity>()
+            val titlesByKey = HashMap<String, TitleEntity>()
+            val episodesByKey = HashMap<String, MutableList<TitleEpisodeEntity>>()
+            val prefsByKey = HashMap<String, TitlePrefsEntity>()
+            for (chunk in candidateTitleKeys.chunked(500)) {
+                allWorkFiles += db.libraryFiles().listActiveByTitleKeys(chunk)
+                for (t in db.titles().listByKeys(chunk)) titlesByKey[t.titleKey] = t
+                for (ep in db.titles().listEpisodesByTitleKeys(chunk)) {
+                    episodesByKey.getOrPut(ep.titleKey) { ArrayList() }.add(ep)
+                }
+                for (p in db.titlePrefs().listByKeys(chunk)) prefsByKey[p.titleKey] = p
+            }
+            // Combine work files and "other video" (`titleKey == null`) files matched from progress
+            val combinedFiles = ArrayList<LibraryFileEntity>(allWorkFiles.size + matchedFiles.size)
+            val seenPairs = HashSet<Pair<String, String>>()
+            for (f in allWorkFiles) {
+                if (seenPairs.add(f.sourceId to f.itemId)) combinedFiles += f
+            }
+            for (f in matchedFiles) {
+                if (f.titleKey == null && seenPairs.add(f.sourceId to f.itemId)) combinedFiles += f
+            }
+
+            val pluginResumes = ((continueWatching.value as? Load.Ready)?.value).orEmpty().map { r ->
+                UpNextPluginEntry(
+                    sourceId = r.source.source.id,
+                    sourceName = r.source.source.name,
+                    item = r.item,
+                    progress = r.progress,
+                )
+            }
+            val srcs = sources.value
+            val sourceOrder = srcs.map { it.source.id }
+            val unavailableIds = srcs.filter { isSourceUnavailable(it.source.id) }.mapTo(HashSet()) { it.source.id }
+            UpNextResolver.resolve(
+                progressRows = progressRows,
+                activeFiles = combinedFiles,
+                titlesByKey = titlesByKey,
+                episodesByTitleKey = episodesByKey,
+                prefsByTitleKey = prefsByKey,
+                pluginResumes = pluginResumes,
+                sourceOrder = sourceOrder,
+                unavailableSourceIds = unavailableIds,
+                nowMs = System.currentTimeMillis(),
+                limit = limit,
+            )
+        }
+
+        override suspend fun loadRecent(limit: Int): List<LibraryTitleCardRow> =
+            withContext(Dispatchers.IO) { db.titles().queryHomeRecentTitles(limit) }
+
+        override suspend fun loadMovies(limit: Int): List<LibraryTitleCardRow> =
+            withContext(Dispatchers.IO) { db.titles().queryHomeUnwatchedMovies(limit) }
+
+        override suspend fun loadSeries(limit: Int): List<LibraryTitleCardRow> =
+            withContext(Dispatchers.IO) { db.titles().queryHomeUnwatchedSeries(limit) }
+
+        override suspend fun loadFavorites(limit: Int): List<HomeFavoriteRow> = withContext(Dispatchers.IO) {
+            val activeSourceIds = sources.value.mapTo(HashSet()) { it.source.id }
+            db.titles().queryHomeFavorites(limit * 2)
+                .filter { row ->
+                    val pluginPair = PluginFavoriteKey.decode(row.titleKey)
+                    pluginPair == null || pluginPair.first in activeSourceIds
+                }
+                .take(limit)
+        }
+
+        override suspend fun loadOtherVideos(limit: Int): List<LibraryFileEntity> =
+            withContext(Dispatchers.IO) { db.libraryFiles().queryHomeOtherVideos(limit) }
+
+        override suspend fun findExistingRecentKeys(keys: Collection<String>): Set<String> =
+            chunkedKeyQuery(keys) { db.titles().listExistingRecentTitleKeys(it) }
+
+        override suspend fun findExistingMovieKeys(keys: Collection<String>): Set<String> =
+            chunkedKeyQuery(keys) { db.titles().listExistingUnwatchedMovieKeys(it) }
+
+        override suspend fun findExistingSeriesKeys(keys: Collection<String>): Set<String> =
+            chunkedKeyQuery(keys) { db.titles().listExistingUnwatchedSeriesKeys(it) }
+
+        override suspend fun findExistingFavoriteKeys(keys: Collection<String>): Set<String> = withContext(Dispatchers.IO) {
+            val activeSourceIds = sources.value.mapTo(HashSet()) { it.source.id }
+            val existing = chunkedKeyQuery(keys) { db.titles().listExistingFavoriteTitleKeys(it) }
+            existing.filterTo(HashSet()) { k ->
+                val pluginPair = PluginFavoriteKey.decode(k)
+                pluginPair == null || pluginPair.first in activeSourceIds
+            }
+        }
+
+        override suspend fun findExistingOtherKeys(keys: Collection<String>): Set<String> =
+            findExistingLibraryOtherKeys(sourceId = null, keys = keys)
+
+        private suspend fun chunkedKeyQuery(
+            keys: Collection<String>,
+            query: suspend (List<String>) -> List<String>,
+        ): Set<String> = withContext(Dispatchers.IO) {
+            if (keys.isEmpty()) return@withContext emptySet()
+            val out = HashSet<String>(keys.size)
+            for (chunk in keys.distinct().chunked(500)) {
+                out.addAll(query(chunk))
+            }
+            out
+        }
+    }
+
+    /** Throttled, playback-aware, DB-existence-verified feed powering Home's merged rows (§3.11.4). */
+    val homeLibraryFeed: HomeLibraryFeed = HomeLibraryFeed(
+        dataSource = homeDataSource,
+        enabledRowIdsProvider = {
+            homeRows.value.asSequence().filter { it.enabled }.mapTo(HashSet()) { it.rowId }
+        },
+    )
+
+    val homeLibraryState: StateFlow<HomeLibrarySnapshot> get() = homeLibraryFeed.state
 
     val streaming = com.limelight.local.stream.StreamingController(app) {
         reloadSavedWebDav()
@@ -143,6 +454,129 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     )
 
     val searchAggregator = SearchAggregator(scope = viewModelScope)
+
+    /** Serial FIFO queue for LibraryScanner scan/remove mutations so save -> remove never races. */
+    private val libraryMutationQueue = LibrarySourceMutationQueue(viewModelScope, Dispatchers.IO)
+
+    private val _tmdbClient = MutableStateFlow<TmdbClient?>(null)
+    val tmdbClient: StateFlow<TmdbClient?> get() = _tmdbClient
+
+    private val _libraryScanProgress = MutableStateFlow<Map<String, ScanProgress>>(emptyMap())
+    val libraryScanProgress: StateFlow<Map<String, ScanProgress>> get() = _libraryScanProgress
+
+    private val _lastLibraryTab = MutableStateFlow<LibraryTab?>(cachedLastLibraryTab)
+    val lastLibraryTab: StateFlow<LibraryTab?> get() = _lastLibraryTab
+
+    @Volatile
+    private var lastKnownWebDavName: String? = webdav.value?.source?.name
+
+    /** Live per-source scan metadata from Room (`library_sources`). */
+    val librarySourcesMeta: StateFlow<Map<String, LibrarySourceEntity>> =
+        WallDatabase.get(app).librarySources().observeAll()
+            .map { rows -> rows.associateBy { it.sourceId } }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** Watch progress rows for "Other videos" (`titleKey IS NULL`). */
+    val otherVideosProgressMap: StateFlow<Map<Pair<String, String>, WatchProgress>> =
+        WallDatabase.get(app).progress().observeForOtherVideos(500)
+            .map { rows -> rows.associateBy { it.sourceId to it.itemId } }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** Live library scan counts for Settings › 资料来源. */
+    val libraryStats: StateFlow<LibraryFileStats> =
+        WallDatabase.get(app).libraryFiles().observeStats()
+            .distinctUntilChanged()
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5000),
+                LibraryFileStats(total = 0, matched = 0, unmatched = 0, pending = 0),
+            )
+
+    /** Live list of unmatched files for Settings › 资料来源 › 没认出的 (collected lazily only when opened). */
+    fun observeUnmatchedFilesForSettings(): Flow<List<LibraryFileEntity>> =
+        WallDatabase.get(getApplication()).libraryFiles().observeUnmatchedForSettings()
+            .distinctUntilChanged()
+
+    @Volatile
+    private var fixMatchManagerCache: LibraryFixMatchManager? = null
+
+    private suspend fun getOrCreateFixMatchManager(): LibraryFixMatchManager {
+        fixMatchManagerCache?.let { return it }
+        return withContext(Dispatchers.IO) {
+            fixMatchManagerCache ?: synchronized(this@WallModel) {
+                fixMatchManagerCache ?: run {
+                    val app = getApplication<Application>()
+                    val client = _tmdbClient.value ?: TmdbClient.get(app).also { _tmdbClient.value = it }
+                    LibraryFixMatchManager(
+                        database = WallDatabase.get(app),
+                        tmdbProvider = TmdbProvider(client),
+                        metadataPluginProvider = MetadataPluginProvider(
+                            bridge = pluginHost.createMetadataPluginBridge(metadataPluginPrefs),
+                            languageProvider = { client.config.getLanguage() },
+                        ),
+                        onPrefetchPoster = { posterUrl ->
+                            Artworks.prefetchMetaPoster(app, posterUrl)
+                        },
+                    ).also { fixMatchManagerCache = it }
+                }
+            }
+        }
+    }
+
+    suspend fun fixMatchSearch(query: String, kind: TitleKind): FixMatchSearchResult =
+        getOrCreateFixMatchManager().searchCandidates(query, kind)
+
+    fun fixMatchSearchFlow(query: String, kind: TitleKind): Flow<FixMatchSearchResult> = kotlinx.coroutines.flow.flow {
+        getOrCreateFixMatchManager().searchCandidatesFlow(query, kind).collect { emit(it) }
+    }
+
+    suspend fun fixMatchLookupById(digits: String, kind: TitleKind): FixMatchIdLookupResult =
+        getOrCreateFixMatchManager().lookupByTmdbId(digits, kind)
+
+    suspend fun fixMatchFindBatchScope(targetFile: LibraryFileEntity): FixMatchBatchScope =
+        getOrCreateFixMatchManager().findBatchScope(targetFile)
+
+    suspend fun fixMatchApply(
+        targetFile: LibraryFileEntity,
+        candidate: FixMatchCandidate,
+        applyToSiblings: Boolean,
+    ): FixMatchApplyResult =
+        getOrCreateFixMatchManager().applyMatch(targetFile, candidate, applyToSiblings).also {
+            if (it is FixMatchApplyResult.Applied) homeLibraryFeed.requestImmediateRefresh()
+        }
+
+    suspend fun fixMatchMarkOther(
+        targetFile: LibraryFileEntity,
+        applyToSiblings: Boolean,
+    ): FixMatchApplyResult =
+        getOrCreateFixMatchManager().markAsOther(targetFile, applyToSiblings).also {
+            if (it is FixMatchApplyResult.Applied) homeLibraryFeed.requestImmediateRefresh()
+        }
+
+    suspend fun fixMatchPreviewEpisode(
+        file: LibraryFileEntity,
+        season: Int,
+        episode: Int,
+        seasonCache: MutableMap<Int, TmdbSeasonDetail?>? = null,
+    ): FixMatchEpisodePreview =
+        getOrCreateFixMatchManager().previewEpisodeAdjustment(file, season, episode, seasonCache)
+
+    suspend fun fixMatchAdjustEpisode(
+        file: LibraryFileEntity,
+        season: Int,
+        episode: Int,
+        seasonCache: MutableMap<Int, TmdbSeasonDetail?>? = null,
+    ): FixMatchApplyResult =
+        getOrCreateFixMatchManager().adjustEpisodeNumber(file, season, episode, seasonCache).also {
+            if (it is FixMatchApplyResult.Applied) homeLibraryFeed.requestImmediateRefresh()
+        }
+
+    suspend fun fixMatchUndo(token: FixMatchUndoToken) {
+        getOrCreateFixMatchManager().undo(token)
+        homeLibraryFeed.requestImmediateRefresh()
+    }
 
     /** Local-only recent watch history (both in-progress and finished) for Search idle screen. */
     val recentWatchProgress: StateFlow<List<WatchProgress>> =
@@ -200,19 +634,74 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             ) { pkgs, insts, pendingIds, _ -> Triple(pkgs, insts, pendingIds) }
                 .collect { (pkgs, insts, pendingIds) ->
                     refreshPluginRepos()
+                    val playbackPluginIds = withContext(Dispatchers.IO) {
+                        val ids = HashSet<String>()
+                        for (pkg in pkgs) {
+                            val manifest = runCatching {
+                                com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson)
+                            }.getOrNull()
+                            val isMetaOnly = manifest != null &&
+                                com.limelight.local.plugin.PluginExportInspector.isMetadataOnly(pkg, manifest)
+                            if (!isMetaOnly) {
+                                ids += pkg.pluginId
+                            }
+                        }
+                        ids
+                    }
+                    knownPluginSourceIds.value = insts
+                        .asSequence()
+                        .filter { it.pluginId in playbackPluginIds }
+                        .mapTo(HashSet()) { PluginMediaSource.sourceIdFor(it.instanceId) }
                     val reconciled = pluginManager.reconcile(pkgs, insts, pendingIds)
+                    // Clear transient in-memory runtime caches only; disabled plugins keep their
+                    // persisted `home_rows` order/toggles and plugin favorites so re-enabling
+                    // restores everything intact (actual deletion happens in deletePluginInstance
+                    // and uninstallPlugin).
                     reconciled.removedSourceIds.forEach {
                         shelves.remove(it)
+                        cachedPluginShelves.remove(it)
                         searchAggregator.invalidateSourceCache(it)
                     }
                     reconciled.changedSourceIds.forEach { searchAggregator.invalidateSourceCache(it) }
                     pluginSources.value = reconciled.sources
+                    reconcileHomeRowsAsync()
                     reconciled.sources.forEach { src ->
                         if (src.source.id in reconciled.changedSourceIds || shelves[src.source.id] == null) {
-                            pluginManager.refreshSource(src, shelves)
+                            refresh(src.source.id)
                         }
                     }
                 }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            reconcileHomeRows()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val db = WallDatabase.get(app)
+            val invalidations = merge(
+                db.titles().observeActiveWorkTotalCount().map { Unit },
+                db.libraryFiles().observeOtherVideoCount(null).map { Unit },
+                db.progress().observeRevisionSignal().map { Unit },
+                db.titlePrefs().observeRevisionCount().map { Unit },
+                homeRows.map { rows -> rows.filter { it.enabled }.map { it.rowId } }.distinctUntilChanged().map { Unit },
+                continueWatching.map { Unit },
+                sources.map { srcs -> srcs.map { it.source.id } }.distinctUntilChanged().map { Unit },
+            )
+            homeLibraryFeed.run(
+                invalidationFlow = invalidations,
+                playbackActiveFlow = LibraryScanner.playbackActive,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { MetaArtCache.trimDefault(app) }
+            val uiPrefs = AndroidPrefsStore.namedPrefs(app, LIBRARY_UI_PREFS)
+            val restoredTab = LibraryTab.fromPref(uiPrefs.getString(KEY_LAST_LIBRARY_TAB, null))
+            cachedLastLibraryTab = restoredTab
+            if (_lastLibraryTab.value == null) {
+                _lastLibraryTab.value = restoredTab
+            }
+            _tmdbClient.value = TmdbClient.get(app)
+            val scanner = LibraryScanner.get(app)
+            scanner.progress.collect { _libraryScanProgress.value = it }
         }
         if (webdav.value == null) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -223,6 +712,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        libraryMutationQueue.close()
         searchAggregator.cancelActive()
         pluginManager.cancelAll()
         streaming.onDestroy()
@@ -231,13 +721,41 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     fun reloadSavedWebDav() {
         val loaded = WebDav.load(getApplication())
-        webdav.value = loaded?.let(::WebDavSource)
+        val nextSource = loaded?.let(::WebDavSource)
+        if (nextSource != null) {
+            lastKnownWebDavName = nextSource.source.name
+        }
+        webdav.value = nextSource
         if (loaded != null) {
             discovered.value = null
             refresh(WebDavSource.ID)
+            libraryMutationQueue.enqueue {
+                LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(loaded))
+            }
         } else {
             pluginManager.cancelSource(WebDavSource.ID)
             shelves.remove(WebDavSource.ID)
+            libraryMutationQueue.enqueue {
+                LibraryScanner.get(getApplication()).removeSource(WebDavSource.ID)
+            }
+        }
+    }
+
+    /**
+     * Triggers background incremental scans when the wall comes to foreground for sources whose
+     * last successful scan is older than 6 hours. Serialized through [libraryMutationQueue] so
+     * concurrent WebDAV save/remove mutations execute in strict FIFO order.
+     */
+    fun triggerStaleLibraryScans() {
+        libraryMutationQueue.enqueue {
+            val app = getApplication<Application>()
+            val scanner = LibraryScanner.get(app)
+            if (LocalVideoSource.hasPermission(app)) {
+                scanner.scanIfStale(LocalVideoSource.ID) { MediaStoreLocalLibraryDriver(app) }
+            }
+            WebDav.load(app)?.let { server ->
+                scanner.scanIfStale(WebDavSource.ID) { WebDavLibraryDriver(server) }
+            }
         }
     }
 
@@ -249,7 +767,201 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh(sourceId: String) {
         val src = source(sourceId) ?: return
-        pluginManager.refreshSource(src, shelves)
+        pluginManager.refreshSource(
+            source = src,
+            shelves = shelves,
+            onReady = { sid, list ->
+                if (src.source.kind == SourceKind.PLUGIN) {
+                    cachedPluginShelves[sid] = CachedPluginShelves(list, System.currentTimeMillis())
+                    reconcileHomeRowsAsync()
+                }
+            },
+        )
+    }
+
+    fun refreshHomeImmediate() {
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    fun clearHomeRowHover(rowId: String) {
+        viewModelScope.launch {
+            homeLibraryFeed.clearRowHoverAndFlush(rowId)
+        }
+    }
+
+    fun clearAllHomeHovers() {
+        viewModelScope.launch {
+            homeLibraryFeed.clearAllHovers()
+        }
+    }
+
+    /** Called when Home enters composition: clears any stale hovers and applies buffered updates. */
+    fun onHomeScreenEntered() {
+        viewModelScope.launch {
+            homeLibraryFeed.clearAllHovers()
+            if (homeLibraryFeed.state.value.loadedOnce) {
+                homeLibraryFeed.requestImmediateRefresh()
+            }
+        }
+    }
+
+    /**
+     * Collects all plugin source shelf descriptors (preferring live `Load.Ready`, falling back to
+     * [cachedPluginShelves] when offline so `home.html#error` and Settings › 首页 stay stable).
+     */
+    fun buildPluginShelfDescriptors(): List<PluginShelfDescriptor> {
+        val out = ArrayList<PluginShelfDescriptor>()
+        for (src in sources.value) {
+            if (src.source.kind != SourceKind.PLUGIN) continue
+            val sid = src.source.id
+            val load = shelves[sid]
+            val cached = cachedPluginShelves[sid]
+            val (list, cachedAt, failure) = when (load) {
+                is Load.Ready -> Triple(load.value, null, null)
+                is Load.Failed -> if (cached != null) {
+                    Triple(cached.shelves, cached.fetchedAtMs, load.error)
+                } else {
+                    Triple(emptyList(), null, load.error)
+                }
+                else -> if (cached != null) {
+                    Triple(cached.shelves, cached.fetchedAtMs, null)
+                } else {
+                    Triple(emptyList(), null, null)
+                }
+            }
+            for ((rowId, shelf) in HomeRowConfigMerger.assignShelfRowIds(sid, list)) {
+                val shelfId = rowId.removePrefix(HomeRowIds.sourcePrefix(sid))
+                out += PluginShelfDescriptor(
+                    rowId = rowId,
+                    sourceId = sid,
+                    sourceName = src.source.name,
+                    shelfId = shelfId,
+                    shelf = shelf,
+                    cachedAtMs = cachedAt,
+                    failure = failure,
+                )
+            }
+        }
+        return out
+    }
+
+    private fun reconcileHomeRowsAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            reconcileHomeRows()
+        }
+    }
+
+    private suspend fun reconcileHomeRows() {
+        homeRowsMutex.withLock {
+            val db = WallDatabase.get(getApplication())
+            val stored = db.homeRows().listAll()
+            val discoveredRowIds = buildPluginShelfDescriptors().map { it.rowId }
+            val reconciled = HomeRowConfigMerger.reconcile(
+                stored = stored,
+                discoveredPluginRowIds = discoveredRowIds,
+                knownSourceIds = knownPluginSourceIds.value,
+            )
+            if (reconciled != stored) {
+                db.homeRows().replaceAll(reconciled)
+            }
+        }
+    }
+
+    suspend fun setHomeRowEnabled(rowId: String, enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            homeRowsMutex.withLock {
+                val db = WallDatabase.get(getApplication())
+                val base = HomeRowConfigMerger.reconcile(
+                    stored = db.homeRows().listAll(),
+                    discoveredPluginRowIds = buildPluginShelfDescriptors().map { it.rowId },
+                    knownSourceIds = knownPluginSourceIds.value,
+                )
+                val updated = HomeRowConfigMerger.setEnabled(base, rowId, enabled)
+                db.homeRows().replaceAll(updated)
+            }
+        }
+        if (enabled && HomeRowConfigMerger.isBuiltIn(rowId)) {
+            homeLibraryFeed.requestImmediateRefresh()
+        }
+    }
+
+    suspend fun moveHomeRowUp(rowId: String, visibleRowIds: Set<String>? = null) {
+        withContext(Dispatchers.IO) {
+            homeRowsMutex.withLock {
+                val db = WallDatabase.get(getApplication())
+                val base = HomeRowConfigMerger.reconcile(
+                    stored = db.homeRows().listAll(),
+                    discoveredPluginRowIds = buildPluginShelfDescriptors().map { it.rowId },
+                    knownSourceIds = knownPluginSourceIds.value,
+                )
+                val updated = HomeRowConfigMerger.moveUp(base, rowId, visibleRowIds)
+                if (updated != base) {
+                    db.homeRows().replaceAll(updated)
+                }
+            }
+        }
+    }
+
+    suspend fun moveHomeRowDown(rowId: String, visibleRowIds: Set<String>? = null) {
+        withContext(Dispatchers.IO) {
+            homeRowsMutex.withLock {
+                val db = WallDatabase.get(getApplication())
+                val base = HomeRowConfigMerger.reconcile(
+                    stored = db.homeRows().listAll(),
+                    discoveredPluginRowIds = buildPluginShelfDescriptors().map { it.rowId },
+                    knownSourceIds = knownPluginSourceIds.value,
+                )
+                val updated = HomeRowConfigMerger.moveDown(base, rowId, visibleRowIds)
+                if (updated != base) {
+                    db.homeRows().replaceAll(updated)
+                }
+            }
+        }
+    }
+
+    suspend fun resetHomeRowsToDefault() {
+        withContext(Dispatchers.IO) {
+            homeRowsMutex.withLock {
+                val db = WallDatabase.get(getApplication())
+                val discoveredRowIds = buildPluginShelfDescriptors().map { it.rowId }
+                val known = knownPluginSourceIds.value
+                val preservedDisabled = db.homeRows().listAll()
+                    .asSequence()
+                    .map { it.rowId }
+                    .filter { rid ->
+                        HomeRowConfigMerger.isSourceRow(rid) &&
+                            rid !in discoveredRowIds &&
+                            (known == null || HomeRowConfigMerger.matchSourceId(rid, known) != null)
+                    }
+                    .toList()
+                val defaults = HomeRowConfigMerger.resetDefaults(discoveredRowIds, preservedDisabled)
+                db.homeRows().replaceAll(defaults)
+            }
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    /** Computes which of the 6 built-in Home rows are currently empty (even if disabled) for Settings › 首页. */
+    suspend fun loadEmptyBuiltInHomeRowIds(): Set<String> = withContext(Dispatchers.IO) {
+        val empty = HashSet<String>(6)
+        if (homeDataSource.loadUpNext(1).isEmpty()) empty += HomeRowIds.UP_NEXT
+        if (homeDataSource.loadRecent(1).isEmpty()) empty += HomeRowIds.RECENT
+        if (homeDataSource.loadMovies(1).isEmpty()) empty += HomeRowIds.MOVIES
+        if (homeDataSource.loadSeries(1).isEmpty()) empty += HomeRowIds.SERIES
+        if (homeDataSource.loadFavorites(1).isEmpty()) empty += HomeRowIds.FAVORITES
+        if (homeDataSource.loadOtherVideos(1).isEmpty()) empty += HomeRowIds.OTHER
+        empty
+    }
+
+    /** Looks up a cached plugin [Item] from live/cached shelves so Home 「收藏」 reuses full Artwork. */
+    fun lookupCachedPluginItem(sourceId: String, itemId: String): Item? {
+        val live = (shelves[sourceId] as? Load.Ready)?.value
+            ?: cachedPluginShelves[sourceId]?.shelves
+            ?: return null
+        for (shelf in live) {
+            shelf.items.firstOrNull { it.id == itemId }?.let { return it }
+        }
+        return null
     }
 
     fun pluginIdForSource(source: MediaSource): String? = pluginManager.pluginIdForSource(source)
@@ -321,18 +1033,46 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun uninstallPlugin(entity: InstalledPluginEntity) {
         val strings = com.limelight.local.stream.AndroidStringLookup(getApplication())
-        withContext(Dispatchers.IO) {
+        val removedSourceIds = withContext(Dispatchers.IO) {
+            val instSourceIds = pluginHost.database.pluginInstances()
+                .listForPlugin(entity.pluginId)
+                .map { PluginMediaSource.sourceIdFor(it.instanceId) }
             PluginInstallGuard.uninstallIfAllowed(pluginHost.packageManager(), entity, strings)
+            val db = WallDatabase.get(getApplication())
+            instSourceIds.forEach { sid ->
+                db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sid))
+                db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
+                db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sid))
+            }
+            metadataPluginPrefs.removePlugin(entity.pluginId)
+            pluginHost.invalidateMetadataLookupCacheForPlugin(entity.pluginId)
+            instSourceIds
         }
+        removedSourceIds.forEach { sid ->
+            shelves.remove(sid)
+            cachedPluginShelves.remove(sid)
+        }
+        pluginHost.invalidateMetadataPluginsCache()
+        metadataPluginPrefsVersion.value++
         pluginHost.notifyChanged()
+        reconcileHomeRowsAsync()
+        homeLibraryFeed.requestImmediateRefresh()
     }
 
     suspend fun deletePluginInstance(instanceId: String) {
+        val sourceId = PluginMediaSource.sourceIdFor(instanceId)
         withContext(Dispatchers.IO) {
             pluginHost.packageManager().deleteInstance(instanceId)
+            val db = WallDatabase.get(getApplication())
+            db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sourceId))
+            db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sourceId))
+            db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sourceId))
         }
-        shelves.remove(PluginMediaSource.sourceIdFor(instanceId))
+        shelves.remove(sourceId)
+        cachedPluginShelves.remove(sourceId)
         pluginHost.notifyChanged()
+        reconcileHomeRowsAsync()
+        homeLibraryFeed.requestImmediateRefresh()
     }
 
     suspend fun renamePluginInstance(instanceId: String, newName: String) {
@@ -362,6 +1102,295 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setLastLibraryTab(tab: LibraryTab) {
+        cachedLastLibraryTab = tab
+        _lastLibraryTab.value = tab
+        viewModelScope.launch(Dispatchers.IO) {
+            AndroidPrefsStore.namedPrefs(getApplication(), LIBRARY_UI_PREFS)
+                .putString(KEY_LAST_LIBRARY_TAB, tab.prefValue)
+        }
+    }
+
+    /** Raw Room count Flow (re-emits on any titles/library_files change to trigger paged reloads). */
+    fun observeLibraryTitleCount(kind: TitleKind, sourceId: String?): Flow<Int> =
+        WallDatabase.get(getApplication()).titles().observeActiveTitleCount(kind.name, sourceId)
+
+    /** Raw Room count Flow for 其他视频. */
+    fun observeLibraryOtherCount(sourceId: String?): Flow<Int> =
+        WallDatabase.get(getApplication()).libraryFiles().observeOtherVideoCount(sourceId)
+
+    fun observeTitleCountsBySource(kind: TitleKind): Flow<Map<String, Int>> =
+        WallDatabase.get(getApplication()).titles().observeActiveTitleCountsBySource(kind.name)
+            .map { rows -> rows.associate { it.sourceId to it.itemCount } }
+            .distinctUntilChanged()
+
+    fun observeOtherCountsBySource(): Flow<Map<String, Int>> =
+        WallDatabase.get(getApplication()).libraryFiles().observeOtherVideoCountsBySource()
+            .map { rows -> rows.associate { it.sourceId to it.itemCount } }
+            .distinctUntilChanged()
+
+    fun observeActiveWorkCountBySource(sourceId: String): Flow<Int> =
+        WallDatabase.get(getApplication()).titles().observeActiveWorkCountBySource(sourceId)
+            .distinctUntilChanged()
+
+    suspend fun loadLibraryTitlePage(
+        kind: TitleKind,
+        sourceId: String?,
+        sort: LibrarySortOrder,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow> = withContext(Dispatchers.IO) {
+        val dao = WallDatabase.get(getApplication()).titles()
+        when (sort) {
+            LibrarySortOrder.RECENT_ADDED -> dao.queryActiveTitlePageByRecent(kind.name, sourceId, limit, offset)
+            LibrarySortOrder.NAME -> dao.queryActiveTitlePageByName(kind.name, sourceId, limit, offset)
+            LibrarySortOrder.YEAR -> dao.queryActiveTitlePageByYear(kind.name, sourceId, limit, offset)
+            LibrarySortOrder.RATING -> dao.queryActiveTitlePageByRating(kind.name, sourceId, limit, offset)
+        }
+    }
+
+    suspend fun loadLibraryOtherPage(
+        sourceId: String?,
+        sort: LibrarySortOrder,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryFileEntity> = withContext(Dispatchers.IO) {
+        val dao = WallDatabase.get(getApplication()).libraryFiles()
+        when (sort) {
+            LibrarySortOrder.NAME -> dao.queryOtherVideosPageByName(sourceId, limit, offset)
+            LibrarySortOrder.YEAR -> dao.queryOtherVideosPageByYear(sourceId, limit, offset)
+            LibrarySortOrder.RECENT_ADDED, LibrarySortOrder.RATING ->
+                dao.queryOtherVideosPageByRecent(sourceId, limit, offset)
+        }
+    }
+
+    /** Authoritative DB existence check for loaded title keys (chunks at 500 to stay below SQLite bind limits). */
+    suspend fun findExistingLibraryTitleKeys(
+        kind: TitleKind,
+        sourceId: String?,
+        keys: Collection<String>,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        if (keys.isEmpty()) return@withContext emptySet()
+        val dao = WallDatabase.get(getApplication()).titles()
+        val existing = HashSet<String>(keys.size)
+        for (chunk in keys.distinct().chunked(500)) {
+            existing.addAll(dao.listExistingActiveTitleKeys(kind.name, sourceId, chunk))
+        }
+        existing
+    }
+
+    /** Authoritative DB existence check for loaded other-video composite keys (`"$sourceId\u0000$itemId"`). */
+    suspend fun findExistingLibraryOtherKeys(
+        sourceId: String?,
+        keys: Collection<String>,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        if (keys.isEmpty()) return@withContext emptySet()
+        val requested = keys.toHashSet()
+        val itemIds = keys.mapNotNull { k ->
+            val sep = k.indexOf('\u0000')
+            if (sep >= 0 && sep + 1 < k.length) k.substring(sep + 1) else null
+        }.distinct()
+        if (itemIds.isEmpty()) return@withContext emptySet()
+        val dao = WallDatabase.get(getApplication()).libraryFiles()
+        val existing = HashSet<String>(keys.size)
+        for (chunk in itemIds.chunked(500)) {
+            for (row in dao.listExistingOtherVideoKeys(sourceId, chunk)) {
+                val encoded = "${row.sourceId}\u0000${row.itemId}"
+                if (encoded in requested) existing.add(encoded)
+            }
+        }
+        existing
+    }
+
+    fun observeLibraryTitleBundle(titleKey: String): Flow<LibraryTitleBundle> {
+        val db = WallDatabase.get(getApplication())
+        val workFlow = combine(
+            db.titles().observe(titleKey),
+            db.libraryFiles().observeActiveByTitleKey(titleKey),
+            db.titles().observeSeasons(titleKey),
+            db.titles().observeEpisodes(titleKey),
+        ) { title, files, seasons, episodes ->
+            WorkPart(title, files, seasons, episodes)
+        }
+        val extraFlow = combine(
+            db.titles().observePeople(titleKey),
+            db.titlePrefs().observe(titleKey),
+            db.progress().observeForTitle(titleKey),
+        ) { people, prefs, progress ->
+            ExtraPart(people, prefs, progress)
+        }
+        return combine(workFlow, extraFlow) { work, extra ->
+            LibraryTitleBundle(
+                title = work.title,
+                files = work.files,
+                seasons = work.seasons,
+                episodes = work.episodes,
+                people = extra.people,
+                prefs = extra.prefs,
+                progressList = extra.progress,
+            )
+        }.distinctUntilChanged()
+    }
+
+    private data class WorkPart(
+        val title: TitleEntity?,
+        val files: List<LibraryFileEntity>,
+        val seasons: List<TitleSeasonEntity>,
+        val episodes: List<TitleEpisodeEntity>,
+    )
+
+    private data class ExtraPart(
+        val people: List<TitlePersonEntity>,
+        val prefs: TitlePrefsEntity?,
+        val progress: List<WatchProgress>,
+    )
+
+    suspend fun lookupTitleKeyForFile(sourceId: String, itemId: String): String? =
+        withContext(Dispatchers.IO) {
+            WallDatabase.get(getApplication()).libraryFiles().getTitleKey(sourceId, itemId)
+        }
+
+    suspend fun setTitleFavorite(titleKey: String, favorite: Boolean) {
+        withContext(Dispatchers.IO) {
+            HomeFavoriteSync.setLibraryWorkFavorite(
+                database = WallDatabase.get(getApplication()),
+                titleKey = titleKey,
+                favorite = favorite,
+                syncRemote = { srcId, itemId, fav ->
+                    val pluginSrc = source(srcId) as? PluginMediaSource ?: return@setLibraryWorkFavorite
+                    if (pluginSrc.capabilities.contains(PluginCapability.FAVORITES)) {
+                        pluginSrc.setFavorite(itemId, fav)
+                    }
+                },
+            )
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    /**
+     * Local-first favorite for plugin detail items: always persists in Room (`title_prefs` +
+     * `titles` cache) and best-effort syncs `PluginFavoritesCapability.setFavorite` when supported
+     * (remote failure never rolls back local state, per `docs/specs/09-infuse-home.md` P6).
+     */
+    suspend fun setPluginItemFavorite(source: MediaSource, item: Item, favorite: Boolean) {
+        val pluginSrc = source as? PluginMediaSource
+        val syncRemote: (suspend (Boolean) -> Unit)? = if (
+            pluginSrc != null && pluginSrc.capabilities.contains(PluginCapability.FAVORITES)
+        ) {
+            { fav -> pluginSrc.setFavorite(item.id, fav) }
+        } else {
+            null
+        }
+        withContext(Dispatchers.IO) {
+            HomeFavoriteSync.setPluginItemFavorite(
+                database = WallDatabase.get(getApplication()),
+                sourceId = source.source.id,
+                itemId = item.id,
+                title = item.title,
+                year = item.year,
+                isSeries = DetailStateLogic.isSeriesLayout(item),
+                posterUrl = item.poster?.url ?: item.thumb?.url,
+                backdropUrl = item.backdrop?.url,
+                favorite = favorite,
+                syncRemote = syncRemote,
+            )
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    fun observePluginItemFavorite(sourceId: String, itemId: String): Flow<TitlePrefsEntity?> =
+        WallDatabase.get(getApplication()).titlePrefs().observe(PluginFavoriteKey.encode(sourceId, itemId))
+
+    suspend fun setPreferredMovieFile(titleKey: String, sourceId: String, itemId: String) {
+        withContext(Dispatchers.IO) {
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setPreferredFile(titleKey, FileKeyCodec.encode(sourceId, itemId))
+        }
+    }
+
+    suspend fun setPreferredSeriesSource(titleKey: String, sourceId: String) {
+        withContext(Dispatchers.IO) {
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setPreferredSourceId(titleKey, sourceId)
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    suspend fun dismissTitleFromUpNext(titleKey: String) {
+        withContext(Dispatchers.IO) {
+            WallDatabase.get(getApplication()).titlePrefs()
+                .setUpNextDismissedAt(titleKey, System.currentTimeMillis())
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    suspend fun markLibraryFileWatched(
+        file: LibraryFileEntity,
+        displayTitle: String,
+        fallbackRuntimeMin: Int? = null,
+        parentId: String? = null,
+    ) {
+        withContext(Dispatchers.IO) {
+            val dur = LibraryWatchState.fallbackDurationMsForMarkWatched(file, fallbackRuntimeMin)
+            WallDatabase.get(getApplication()).progress().upsert(
+                WatchProgress(
+                    sourceId = file.sourceId,
+                    itemId = file.itemId,
+                    title = displayTitle.ifBlank { file.fileName },
+                    positionMs = dur,
+                    durationMs = dur,
+                    updatedAt = System.currentTimeMillis(),
+                    parentId = parentId,
+                ),
+            )
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    suspend fun markLibraryFileUnwatched(sourceId: String, itemId: String) {
+        clearProgress(sourceId, itemId)
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    suspend fun retryTmdbNow(): TmdbStatus = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        val client = _tmdbClient.value ?: TmdbClient.get(app).also { _tmdbClient.value = it }
+        val status = client.retryNow()
+        if (status is TmdbStatus.Ok) {
+            LibraryScanner.get(app).processPendingWithTmdb()
+        }
+        status
+    }
+
+    fun isSourceUnavailable(sourceId: String): Boolean {
+        val src = source(sourceId) ?: return true
+        val shelfLoad = shelves[src.source.id]
+        if (shelfLoad is Load.Failed) return true
+        if (shelfLoad is Load.Ready) return false
+        if (sourceId != LocalVideoSource.ID && librarySourcesMeta.value[sourceId]?.lastError != null) {
+            return true
+        }
+        return false
+    }
+
+    fun sourceDisplayName(sourceId: String): String {
+        source(sourceId)?.source?.name?.let { return it }
+        val app = getApplication<Application>()
+        return when (sourceId) {
+            LocalVideoSource.ID -> app.getString(R.string.source_local_name)
+            WebDavSource.ID -> lastKnownWebDavName ?: app.getString(R.string.source_webdav_fallback_name)
+            else -> sourceId
+        }
+    }
+
+    companion object {
+        private const val LIBRARY_UI_PREFS = "depth3d_library_ui"
+        private const val KEY_LAST_LIBRARY_TAB = "last_library_tab"
+
+        @Volatile
+        private var cachedLastLibraryTab: LibraryTab? = null
+    }
+
     /**
      * Saves a WebDAV server after checking that it answers, so a wrong
      * password shows up here and not as a broken row on the wall.
@@ -372,9 +1401,14 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             WebDav.list(server, "/")
             WebDav.save(getApplication(), server)
         }
-        webdav.value = WebDavSource(server)
+        val ws = WebDavSource(server)
+        lastKnownWebDavName = ws.source.name
+        webdav.value = ws
         discovered.value = null
         refresh(WebDavSource.ID)
+        libraryMutationQueue.enqueue {
+            LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(server))
+        }
     }
 
     fun savedWebDav(): WebDav.Server? = WebDav.load(getApplication())
@@ -390,6 +1424,45 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             }
         }
         return out
+    }
+}
+
+/**
+ * Strictly FIFO serial queue for [LibraryScanner] source mutations (`scanSource`, `scanIfStale`,
+ * `removeSource`). Prevents rapid WebDAV save -> remove or remove -> save sequences dispatched
+ * from different coroutines from reordering and resurrecting deleted source rows.
+ */
+internal class LibrarySourceMutationQueue(
+    scope: CoroutineScope,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private val channel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val worker: Job = scope.launch(dispatcher) {
+        for (action in channel) {
+            try {
+                action()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                LimeLog.warning("depth3d: library source mutation failed: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun enqueue(action: suspend () -> Unit) {
+        channel.trySend(action)
+    }
+
+    /** Suspends until all actions enqueued before this call have completed. */
+    suspend fun drain() {
+        val marker = CompletableDeferred<Unit>()
+        channel.send { marker.complete(Unit) }
+        marker.await()
+    }
+
+    fun close() {
+        channel.close()
+        worker.cancel()
     }
 }
 

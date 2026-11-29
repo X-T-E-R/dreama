@@ -59,6 +59,10 @@ ICONS = {
     'mic': '<rect x="9" y="3.4" width="6" height="11.2" rx="3"/><path d="M5.6 11.4a6.4 6.4 0 0 0 12.8 0M12 17.8v2.8"/>',
     'user': '<circle cx="12" cy="8.4" r="3.7"/><path d="M4.8 19.8a7.2 7.2 0 0 1 14.4 0"/>',
     'fill-in': '<path d="M17.5 17.5 7.4 7.4M7 15.2V7h8.2"/>',
+    'chev-u': '<path d="M6 14.5l6-6 6 6"/>',
+    'minus': '<path d="M5 12h14"/>',
+    'updown': '<path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/>',
+    'more': '<circle cx="6" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.6" fill="currentColor" stroke="none"/>',
 }
 
 

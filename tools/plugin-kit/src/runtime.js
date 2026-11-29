@@ -19,6 +19,7 @@ export const MAX_RETURN_BYTES = 8 * 1024 * 1024;
 export const MAX_ACTIVE_TIMERS = 256;
 export const DEFAULT_TIMEOUT_MS = 15_000;
 export const PLAYBACK_TIMEOUT_MS = 30_000;
+export const METADATA_TIMEOUT_MS = 10_000;
 
 /**
  * S9: Single shared bootstrap script loaded from docs/specs/plugin-schema/runtime-bootstrap.js
@@ -100,6 +101,7 @@ export class QuickJsPluginHost {
     memoryLimitBytes = DEFAULT_MEMORY_LIMIT,
     defaultTimeoutMs = DEFAULT_TIMEOUT_MS,
     playbackTimeoutMs = PLAYBACK_TIMEOUT_MS,
+    metadataTimeoutMs = METADATA_TIMEOUT_MS,
     strictAwait = true,
   }) {
     this.manifest = manifest;
@@ -112,6 +114,7 @@ export class QuickJsPluginHost {
     this.memoryLimitBytes = memoryLimitBytes;
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.playbackTimeoutMs = playbackTimeoutMs;
+    this.metadataTimeoutMs = metadataTimeoutMs;
     this.strictAwait = Boolean(strictAwait);
 
     const secretKeys = (manifest.config || []).filter((f) => f.type === 'password').map((f) => f.key);
@@ -252,7 +255,12 @@ export class QuickJsPluginHost {
 
   async invoke(method, arg = undefined, opts = {}) {
     return this._serialized(async () => {
-      const timeoutMs = opts.timeoutMs ?? (method === 'playback' ? this.playbackTimeoutMs : this.defaultTimeoutMs);
+      const defaultForMethod = method === 'playback'
+        ? this.playbackTimeoutMs
+        : (method === 'matchMetadata' || method === 'metadataDetail')
+          ? this.metadataTimeoutMs
+          : this.defaultTimeoutMs;
+      const timeoutMs = opts.timeoutMs ?? defaultForMethod;
       await this._ensureInitialized(timeoutMs);
 
       const gen = ++this.callGen;

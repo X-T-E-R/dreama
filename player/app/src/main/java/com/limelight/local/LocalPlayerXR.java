@@ -49,6 +49,7 @@ import com.limelight.local.danmaku.LocalDanmakuPlaybackBridge;
 import com.limelight.local.dlna.CastReceiver;
 import com.limelight.local.dlna.PlayerLink;
 import com.limelight.local.dlna.PlayerState;
+import com.limelight.local.library.LibraryScanner;
 import com.limelight.local.media.QualityOption;
 import com.limelight.local.media.SourceKind;
 import com.limelight.local.media.SourceUnsupportedException;
@@ -101,6 +102,8 @@ import javax.net.ssl.SSLSocketFactory;
 @OptIn(markerClass = UnstableApi.class)
 public class LocalPlayerXR extends Activity
         implements XrRenderer.InputListener, XrRenderer.SessionListener, PlayerLink.CastPlayer {
+    /** Library-scan pause token; a plain object so no static set ever holds this Activity. */
+    private final Object libraryPlaybackToken = new Object();
 
     private static final int SEEK_STEP_MS = 10_000;
     // An Authorization header for an http source (the WebDAV share)
@@ -275,6 +278,7 @@ public class LocalPlayerXR extends Activity
         // The cast receiver stays up while a film plays, for a phone to cast to
         CastReceiver.hold(appContext);
         held = true;
+        LibraryScanner.acquirePlaybackHold(libraryPlaybackToken);
 
         globalPaletteStore = PaletteStore.defaultGlobalStore(appContext);
         videoPaletteStore = PaletteStore.defaultVideoStore(appContext);
@@ -3514,6 +3518,7 @@ public class LocalPlayerXR extends Activity
         if (p == null || !ready || source == null || item == null) {
             return;
         }
+        int videoHeight = p.getVideoFormat() != null ? Math.max(0, p.getVideoFormat().height) : 0;
         WatchHistory.save(
                 this,
                 source,
@@ -3521,7 +3526,8 @@ public class LocalPlayerXR extends Activity
                 in.getStringExtra(EXTRA_TITLE),
                 position(),
                 duration(),
-                in.getStringExtra(EXTRA_PARENT_ID));
+                in.getStringExtra(EXTRA_PARENT_ID),
+                videoHeight);
     }
 
     // ---- lifecycle ----
@@ -3588,6 +3594,7 @@ public class LocalPlayerXR extends Activity
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
         XrRenderer r;
         synchronized (life) {
             if (destroyed) {

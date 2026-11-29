@@ -2,10 +2,13 @@ package com.limelight.local.media
 
 import com.limelight.local.WebDav
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * A WebDAV share, in practice Google Drive served by rclone on the Mac
@@ -49,6 +52,38 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
             detail(itemId).title)
     }
 
+    /**
+     * Fast, cooperatively cancellable reachability probe with a bounded [timeoutMs] call timeout.
+     * Cancels the underlying HTTP socket immediately when the calling coroutine is cancelled,
+     * and throws [SourceUnavailableException] or [SourceNeedsAuthException] on failure.
+     */
+    suspend fun probeReachable(timeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS): Unit = withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { cont ->
+            val handle = WebDav.enqueueProbe(
+                server,
+                timeoutMs,
+                object : WebDav.ProbeCallback {
+                    override fun onSuccess() {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun onUnauthorized(statusCode: Int) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(SourceNeedsAuthException("HTTP $statusCode"))
+                        }
+                    }
+
+                    override fun onFailure(error: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(SourceUnavailableException(error.message ?: error.toString(), error))
+                        }
+                    }
+                },
+            )
+            cont.invokeOnCancellation { handle.cancel() }
+        }
+    }
+
     private suspend fun list(path: String): List<Item> = withContext(Dispatchers.IO) {
         val listed = try {
             WebDav.list(server, path)
@@ -77,6 +112,7 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
 
     companion object {
         const val ID = "webdav"
+        const val DEFAULT_PROBE_TIMEOUT_MS = 4_000L
         private const val HOME_ROW = 20
     }
 }

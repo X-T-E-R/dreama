@@ -70,6 +70,16 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 头显应用库里叫 **depth3d (Debug)**。基于 MoonlightXR 75d92f2，代码在 `player/app/src/main/java/com/limelight/local/`。从这一版起需要 Android 6.0（API 23）以上，头显都满足。
 
+#### TMDB 密钥注入与署名
+
+构建时按以下优先级从本地未提交配置中读取内置 TMDB 密钥（支持 v4 读取令牌 `eyJ...` 或 v3 API Key）并写入 `BuildConfig.TMDB_API_KEY`，均未设置时为空串（离线模式，仍可在应用内填写用户自己的密钥）：
+
+1. `player/keystore.properties` 的 `tmdbApiKey`（或 `TMDB_READ_TOKEN` / `TMDB_API_KEY`，参考 `player/keystore.properties.example`）
+2. `player/local.properties` 的 `tmdb.apiKey`（或 `TMDB_READ_TOKEN` / `TMDB_API_KEY`）
+3. 环境变量 `TMDB_READ_TOKEN` 或 `TMDB_API_KEY`
+
+> 影片资料和图片来自 [TMDB](https://www.themoviedb.org/)。本产品使用 TMDB API，但未获 TMDB 认可或认证（This product uses the TMDB API but is not endorsed or certified by TMDB.）。
+
 ### 首页（播放墙）
 
 打开后是照 `design-opus` 做的播放墙（Compose，`local/wall/`）：

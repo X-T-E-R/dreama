@@ -15,6 +15,7 @@ const CAPABILITY_EXPORTS = {
   filters: ['filters'],
   danmaku: ['danmaku'],
   categories: ['categories'],
+  metadata: ['matchMetadata', 'metadataDetail'],
 };
 
 const MPD_BASE_URL_RE = /<BaseURL\b[^>]*>\s*([^<]+?)\s*<\/BaseURL>/gi;
@@ -41,6 +42,38 @@ export function validateImageUrl(label, img, policy, errors) {
     policy.validateResourceUrlPrecheck(url);
   } catch (e) {
     errors.push(`${label} rejected by network policy: ${e.message}`);
+  }
+}
+
+export function validateMetadataImageUrl(label, img, policy, errors) {
+  if (img === null || img === undefined) return;
+  const url = typeof img === 'string' ? img : (typeof img === 'object' ? img.url : null);
+  if (!url) return;
+  try {
+    policy.validateMetadataImageUrlPrecheck(url);
+  } catch (e) {
+    errors.push(`${label} rejected by metadata host whitelist: ${e.message}`);
+  }
+}
+
+export function validateMetaCandidateUrls(prefix, cand, policy, errors) {
+  if (!cand || typeof cand !== 'object') return;
+  validateMetadataImageUrl(`${prefix}.poster`, cand.poster, policy, errors);
+}
+
+export function validateMetaDetailUrls(prefix, detail, policy, errors) {
+  if (!detail || typeof detail !== 'object') return;
+  validateMetadataImageUrl(`${prefix}.poster`, detail.poster, policy, errors);
+  validateMetadataImageUrl(`${prefix}.backdrop`, detail.backdrop, policy, errors);
+  for (let i = 0; i < (detail.people || []).length; i++) {
+    validateMetadataImageUrl(`${prefix}.people[${i}].image`, detail.people[i]?.image, policy, errors);
+  }
+  for (let i = 0; i < (detail.seasons || []).length; i++) {
+    const s = detail.seasons[i];
+    validateMetadataImageUrl(`${prefix}.seasons[${i}].poster`, s?.poster, policy, errors);
+    for (let j = 0; j < (s?.episodes || []).length; j++) {
+      validateMetadataImageUrl(`${prefix}.seasons[${i}].episodes[${j}].still`, s.episodes[j]?.still, policy, errors);
+    }
   }
 }
 
@@ -111,6 +144,8 @@ export function validateMethodResult(method, result, manifest, policy) {
     categories: 'CategoriesResult',
     login: 'FormLoginResult',
     loginPoll: 'LoginPollResult',
+    matchMetadata: 'MetaCandidateList',
+    metadataDetail: 'MetaDetail',
   };
   const schemaDef = method === 'loginStart'
     ? (manifest.auth === 'device' ? 'DeviceLoginStartResult' : 'QrLoginStartResult')
@@ -140,6 +175,10 @@ export function validateMethodResult(method, result, manifest, policy) {
     validateImageUrl('login.user.avatar', result.user.avatar, policy, errors);
   } else if (method === 'loginPoll' && result?.user?.avatar) {
     validateImageUrl('loginPoll.user.avatar', result.user.avatar, policy, errors);
+  } else if (method === 'matchMetadata' && Array.isArray(result)) {
+    result.forEach((cand, idx) => validateMetaCandidateUrls(`matchMetadata[${idx}]`, cand, policy, errors));
+  } else if (method === 'metadataDetail' && result) {
+    validateMetaDetailUrls('metadataDetail', result, policy, errors);
   }
 
   return errors;
@@ -202,10 +241,15 @@ export async function checkPlugin(targetPath, opts = {}) {
   try {
     const exportsList = await host.exportedMethods();
     const exportSet = new Set(exportsList);
+    const caps = new Set(manifest.capabilities || []);
+    const hasAnySourceExport = REQUIRED_EXPORTS.some((fn) => exportSet.has(fn));
+    const isMetadataOnly = caps.has('metadata') && !hasAnySourceExport;
 
-    for (const reqFn of REQUIRED_EXPORTS) {
-      if (!exportSet.has(reqFn)) {
-        errors.push(`main.js missing required export: ${reqFn}()`);
+    if (!isMetadataOnly) {
+      for (const reqFn of REQUIRED_EXPORTS) {
+        if (!exportSet.has(reqFn)) {
+          errors.push(`main.js missing required export: ${reqFn}()`);
+        }
       }
     }
     for (const cap of manifest.capabilities || []) {
@@ -261,39 +305,43 @@ export async function checkPlugin(targetPath, opts = {}) {
 
     if (errors.length === 0) {
       try {
-        const shelves = await host.invoke('home');
-        const hErrs = validateMethodResult('home', shelves, manifest, host.networkPolicy);
-        if (hErrs.length) errors.push(...hErrs);
-        else checks.push(`home() schema & image URLs (${shelves.length} shelves)`);
+        let allItems = [];
+        let playable = null;
 
-        const rootPage = await host.invoke('browse', { categoryId: '' });
-        const bErrs = validateMethodResult('browse', rootPage, manifest, host.networkPolicy);
-        if (bErrs.length) errors.push(...bErrs);
-        else checks.push(`browse('') schema & image URLs (${rootPage.items.length} items)`);
+        if (!isMetadataOnly) {
+          const shelves = await host.invoke('home');
+          const hErrs = validateMethodResult('home', shelves, manifest, host.networkPolicy);
+          if (hErrs.length) errors.push(...hErrs);
+          else checks.push(`home() schema & image URLs (${shelves.length} shelves)`);
 
-        const allItems = [
-          ...(Array.isArray(shelves) ? shelves.flatMap((s) => s.items || []) : []),
-          ...(rootPage?.items || []),
-        ];
-        const playable = allItems.find((it) => ['movie', 'video', 'episode', 'live'].includes(it.kind)) || allItems[0];
-        if (playable) {
-          const detailItem = await host.invoke('detail', { itemId: playable.id });
-          const dErrs = validateMethodResult('detail', detailItem, manifest, host.networkPolicy);
-          if (dErrs.length) errors.push(...dErrs);
-          else checks.push(`detail('${playable.id}') schema & image URLs`);
+          const rootPage = await host.invoke('browse', { categoryId: '' });
+          const bErrs = validateMethodResult('browse', rootPage, manifest, host.networkPolicy);
+          if (bErrs.length) errors.push(...bErrs);
+          else checks.push(`browse('') schema & image URLs (${rootPage.items.length} items)`);
 
-          const playTarget = ['movie', 'video', 'episode', 'live'].includes(detailItem?.kind)
-            ? detailItem.id
-            : detailItem?.episodes?.[0]?.id;
-          if (playTarget) {
-            const pb = await host.invoke('playback', { itemId: playTarget });
-            const pErrs = validateMethodResult('playback', pb, manifest, host.networkPolicy);
-            if (pErrs.length) errors.push(...pErrs);
-            else checks.push(`playback('${playTarget}') schema & URL policy`);
+          allItems = [
+            ...(Array.isArray(shelves) ? shelves.flatMap((s) => s.items || []) : []),
+            ...(rootPage?.items || []),
+          ];
+          playable = allItems.find((it) => ['movie', 'video', 'episode', 'live'].includes(it.kind)) || allItems[0];
+          if (playable) {
+            const detailItem = await host.invoke('detail', { itemId: playable.id });
+            const dErrs = validateMethodResult('detail', detailItem, manifest, host.networkPolicy);
+            if (dErrs.length) errors.push(...dErrs);
+            else checks.push(`detail('${playable.id}') schema & image URLs`);
+
+            const playTarget = ['movie', 'video', 'episode', 'live'].includes(detailItem?.kind)
+              ? detailItem.id
+              : detailItem?.episodes?.[0]?.id;
+            if (playTarget) {
+              const pb = await host.invoke('playback', { itemId: playTarget });
+              const pErrs = validateMethodResult('playback', pb, manifest, host.networkPolicy);
+              if (pErrs.length) errors.push(...pErrs);
+              else checks.push(`playback('${playTarget}') schema & URL policy`);
+            }
           }
         }
 
-        const caps = new Set(manifest.capabilities || []);
         if (caps.has('categories')) {
           const cats = await host.invoke('categories');
           const cErrs = validateMethodResult('categories', cats, manifest, host.networkPolicy);
@@ -426,6 +474,75 @@ export async function checkPlugin(targetPath, opts = {}) {
           const dmErrs = validateMethodResult('danmaku', dm, manifest, host.networkPolicy);
           if (dmErrs.length) errors.push(...dmErrs);
           else checks.push('danmaku() schema');
+        }
+        if (caps.has('metadata')) {
+          // 1. Empty & whitespace query must return empty array []
+          for (const emptyQ of ['', '   ']) {
+            const emptyRes = await host.invoke('matchMetadata', {
+              query: emptyQ,
+              kind: 'movie',
+              language: 'zh-CN',
+            });
+            const emptyErrs = validateMethodResult('matchMetadata', emptyRes, manifest, host.networkPolicy);
+            if (emptyErrs.length) {
+              errors.push(...emptyErrs.map((e) => `matchMetadata(${JSON.stringify(emptyQ)}): ${e}`));
+            } else if (!Array.isArray(emptyRes) || emptyRes.length > 0) {
+              errors.push(`matchMetadata(${JSON.stringify(emptyQ)}) must return an empty array []`);
+            }
+          }
+
+          // 2. Probe movie & series candidates and exercise metadataDetail() on the first returned candidate
+          let firstCandidate = null;
+          const movieProbes = ['Interstellar', '星际穿越', 'test'];
+          let movieErrs = [];
+          for (const q of movieProbes) {
+            const res = await host.invoke('matchMetadata', {
+              query: q,
+              kind: 'movie',
+              language: 'zh-CN',
+            });
+            movieErrs = validateMethodResult('matchMetadata', res, manifest, host.networkPolicy);
+            if (movieErrs.length) {
+              errors.push(...movieErrs);
+              break;
+            }
+            if (Array.isArray(res) && res.length > 0) {
+              firstCandidate = res[0];
+              break;
+            }
+          }
+          if (!firstCandidate && movieErrs.length === 0) {
+            const seriesProbes = ['Deep Space', '深空纪元', 'test'];
+            for (const q of seriesProbes) {
+              const res = await host.invoke('matchMetadata', {
+                query: q,
+                kind: 'series',
+                language: 'zh-CN',
+              });
+              const sErrs = validateMethodResult('matchMetadata', res, manifest, host.networkPolicy);
+              if (sErrs.length) {
+                errors.push(...sErrs);
+                break;
+              }
+              if (Array.isArray(res) && res.length > 0) {
+                firstCandidate = res[0];
+                break;
+              }
+            }
+          }
+          if (movieErrs.length === 0) {
+            checks.push('matchMetadata() schema, empty query & image host whitelist');
+          }
+          if (firstCandidate) {
+            const detailRes = await host.invoke('metadataDetail', {
+              id: firstCandidate.id,
+              kind: firstCandidate.kind,
+              language: 'zh-CN',
+            });
+            const mdErrs = validateMethodResult('metadataDetail', detailRes, manifest, host.networkPolicy);
+            if (mdErrs.length) errors.push(...mdErrs);
+            else checks.push(`metadataDetail('${firstCandidate.id}') schema & image host whitelist`);
+          }
         }
         if (manifest.auth === 'qr' || manifest.auth === 'device') {
           const ls = await host.invoke('loginStart');

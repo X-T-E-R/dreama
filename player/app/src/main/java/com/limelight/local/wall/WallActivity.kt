@@ -17,6 +17,7 @@ import com.limelight.local.PluginPlayerLaunch
 import com.limelight.local.WebDav
 import com.limelight.local.airplay.AirPlayService
 import com.limelight.local.dlna.CastReceiver
+import com.limelight.local.library.LibraryScanner
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.plugin.PluginHostGuards
@@ -37,6 +38,7 @@ class WallActivity : ComponentActivity(), WallActions {
     private val storage = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             model.refresh(LocalVideoSource.ID)
+            model.triggerStaleLibraryScans()
         } else if (askedByUser && !shouldShowRequestPermissionRationale(LocalVideoSource.permission)) {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
         }
@@ -132,6 +134,7 @@ class WallActivity : ComponentActivity(), WallActions {
         super.onStart()
         CastReceiver.hold(this)
         model.streaming.onStart()
+        model.triggerStaleLibraryScans()
     }
 
     override fun onStop() {
@@ -142,6 +145,7 @@ class WallActivity : ComponentActivity(), WallActions {
 
     override fun onDestroy() {
         if (isFinishing) {
+            LibraryScanner.getIfInitialized()?.cancelAll()
             AirPlayService.stop(this)
         }
         super.onDestroy()
@@ -150,8 +154,9 @@ class WallActivity : ComponentActivity(), WallActions {
     override fun onRestart() {
         super.onRestart()
         // Back from the player, streaming session or system settings: files may have
-        // been added and a server may have come up
+        // been added and a server may have come up; recompute Home once on return (§3.11.4).
         model.refreshAll()
+        model.refreshHomeImmediate()
     }
 
     private fun applyInitialTab(intent: Intent?) {

@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicSecureTextField
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldDecorator
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -65,17 +67,22 @@ fun PhoneInputSheet(
     mode: PhoneInputServer.Mode,
     lanIp: String?,
     initialValue: String = "",
+    clearActionLabel: String? = null,
     onSubmit: suspend (String) -> UserFacingError?,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val allowEmpty = mode == PhoneInputServer.Mode.TMDB_API_BASE ||
+        mode == PhoneInputServer.Mode.TMDB_IMAGE_BASE ||
+        mode == PhoneInputServer.Mode.TMDB_API_KEY
+    val isSecret = mode == PhoneInputServer.Mode.TMDB_API_KEY
     var useHeadsetKeyboard by remember { mutableStateOf(lanIp == null) }
     var busy by remember { mutableStateOf(false) }
     var lockedOut by remember { mutableStateOf(false) }
     var serverGeneration by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf<UserFacingError?>(null) }
-    val textFieldState = rememberTextFieldState(initialValue)
+    val textFieldState = rememberTextFieldState(if (isSecret) "" else initialValue)
 
     var serverInfo by remember { mutableStateOf<Triple<String, String, QrCodeMatrix>?>(null) }
 
@@ -105,6 +112,9 @@ fun PhoneInputSheet(
                 PhoneInputServer(
                     copy = copy,
                     displayHost = lanIp,
+                    allowEmpty = allowEmpty,
+                    isSecret = isSecret,
+                    initialValue = if (isSecret) "" else initialValue,
                     onSubmitted = { submitted ->
                         // Invoked on PhoneInputServer's worker thread: wait for the headset to
                         // actually accept or reject the submitted value before replying to the phone.
@@ -187,6 +197,10 @@ fun PhoneInputSheet(
             PhoneInputServer.Mode.PLUGIN_REPO -> R.string.phone_input_repo_title
             PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> R.string.phone_input_dev_title
             PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> R.string.phone_input_direct_title
+            PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_title
+            PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_title
+            PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_title
+            PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_title
         },
     )
     val sub = stringResource(
@@ -196,6 +210,10 @@ fun PhoneInputSheet(
             PhoneInputServer.Mode.PLUGIN_REPO -> R.string.phone_input_repo_sub
             PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> R.string.phone_input_dev_sub
             PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> R.string.phone_input_direct_sub
+            PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_sub
+            PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_sub
+            PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_sub
+            PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_sub
         },
     )
 
@@ -310,6 +328,10 @@ fun PhoneInputSheet(
                         PhoneInputServer.Mode.PLUGIN_REPO -> R.string.phone_input_repo_label
                         PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> R.string.phone_input_dev_label
                         PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> R.string.phone_input_direct_label
+                        PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_label
+                        PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_label
+                        PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_label
+                        PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_label
                     },
                 )
                 val placeholder = stringResource(
@@ -319,38 +341,63 @@ fun PhoneInputSheet(
                         PhoneInputServer.Mode.PLUGIN_REPO -> R.string.phone_input_repo_placeholder
                         PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> R.string.phone_input_dev_placeholder
                         PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> R.string.phone_input_direct_placeholder
+                        PhoneInputServer.Mode.TMDB_API_BASE -> R.string.phone_input_tmdb_api_placeholder
+                        PhoneInputServer.Mode.TMDB_IMAGE_BASE -> R.string.phone_input_tmdb_image_placeholder
+                        PhoneInputServer.Mode.TMDB_API_KEY -> R.string.phone_input_tmdb_key_placeholder
+                        PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.phone_input_fix_match_placeholder
                     },
                 )
+                val fieldDecorator = TextFieldDecorator { inner ->
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(72.dp)
+                            .clip(RoundedCornerShape(Wall.Radius))
+                            .background(Wall.Surface)
+                            .padding(horizontal = 24.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (textFieldState.text.isEmpty()) {
+                            Text(placeholder, style = WallType.Body, color = Wall.Text3)
+                        }
+                        inner()
+                    }
+                }
                 Column(Modifier.padding(top = 28.dp)) {
                     Text(fieldLabel, style = WallType.Caption, color = Wall.Text2)
-                    BasicTextField(
-                        state = textFieldState,
-                        modifier = Modifier.padding(top = 8.dp).fillMaxWidth(),
-                        textStyle = WallType.Body,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = if (mode == PhoneInputServer.Mode.DEVICE_NAME) KeyboardType.Text else KeyboardType.Uri,
-                            autoCorrectEnabled = false,
-                            imeAction = ImeAction.Done,
-                        ),
-                        lineLimits = TextFieldLineLimits.SingleLine,
-                        cursorBrush = SolidColor(Wall.Accent),
-                        decorator = TextFieldDecorator { inner ->
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(72.dp)
-                                    .clip(RoundedCornerShape(Wall.Radius))
-                                    .background(Wall.Surface)
-                                    .padding(horizontal = 24.dp),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                if (textFieldState.text.isEmpty()) {
-                                    Text(placeholder, style = WallType.Body, color = Wall.Text3)
-                                }
-                                inner()
-                            }
-                        },
-                    )
+                    if (isSecret) {
+                        BasicSecureTextField(
+                            state = textFieldState,
+                            modifier = Modifier.padding(top = 8.dp).fillMaxWidth(),
+                            textStyle = WallType.Body,
+                            textObfuscationMode = TextObfuscationMode.Hidden,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Done,
+                            ),
+                            cursorBrush = SolidColor(Wall.Accent),
+                            decorator = fieldDecorator,
+                        )
+                    } else {
+                        BasicTextField(
+                            state = textFieldState,
+                            modifier = Modifier.padding(top = 8.dp).fillMaxWidth(),
+                            textStyle = WallType.Body,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = if (mode == PhoneInputServer.Mode.DEVICE_NAME || mode == PhoneInputServer.Mode.FIX_MATCH_QUERY) {
+                                    KeyboardType.Text
+                                } else {
+                                    KeyboardType.Uri
+                                },
+                                autoCorrectEnabled = false,
+                                imeAction = if (mode == PhoneInputServer.Mode.FIX_MATCH_QUERY) ImeAction.Search else ImeAction.Done,
+                            ),
+                            lineLimits = TextFieldLineLimits.SingleLine,
+                            cursorBrush = SolidColor(Wall.Accent),
+                            decorator = fieldDecorator,
+                        )
+                    }
                 }
             }
 
@@ -376,9 +423,13 @@ fun PhoneInputSheet(
                         text = if (busy) stringResource(R.string.phone_input_connecting)
                         else stringResource(
                             when (mode) {
-                                PhoneInputServer.Mode.DEVICE_NAME -> R.string.action_save
+                                PhoneInputServer.Mode.DEVICE_NAME,
+                                PhoneInputServer.Mode.TMDB_API_BASE,
+                                PhoneInputServer.Mode.TMDB_IMAGE_BASE,
+                                PhoneInputServer.Mode.TMDB_API_KEY -> R.string.action_save
                                 PhoneInputServer.Mode.PLUGIN_DEV_SERVER -> R.string.plugins_action_load
                                 PhoneInputServer.Mode.PLUGIN_DIRECT_URL -> R.string.plugins_action_download
+                                PhoneInputServer.Mode.FIX_MATCH_QUERY -> R.string.action_search
                                 else -> R.string.action_add
                             },
                         ),
@@ -409,6 +460,13 @@ fun PhoneInputSheet(
                             }
                         },
                         icon = WallIcons.Keyboard,
+                        kind = ButtonKind.Plain,
+                    )
+                }
+                if (clearActionLabel != null && !busy) {
+                    WallButton(
+                        text = clearActionLabel,
+                        onClick = { triggerSubmitFromKeyboard("") },
                         kind = ButtonKind.Plain,
                     )
                 }

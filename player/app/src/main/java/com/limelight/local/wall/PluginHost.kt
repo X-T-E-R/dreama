@@ -2,11 +2,25 @@ package com.limelight.local.wall
 
 import android.content.Context
 import com.limelight.LimeLog
+import com.limelight.local.library.ActiveMetadataPlugin
+import com.limelight.local.library.InstalledMetadataPluginInfo
+import com.limelight.local.library.LibraryScanner
+import com.limelight.local.library.MetadataPluginBridge
+import com.limelight.local.library.MetadataPluginOrderMerger
+import com.limelight.local.library.MetadataPluginPrefs
+import com.limelight.local.library.MetadataPluginProvider
+import com.limelight.local.library.RoomMetadataPluginLookupCache
+import com.limelight.local.library.TitleKind
+import com.limelight.local.media.Artwork
+import com.limelight.local.media.Artworks
+import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.plugin.AndroidKeystoreSecretBox
 import com.limelight.local.plugin.DeviceInfo
 import com.limelight.local.plugin.InstalledPluginEntity
 import com.limelight.local.plugin.ManifestParser
+import com.limelight.local.plugin.PluginCapability
+import com.limelight.local.plugin.PluginImages
 import com.limelight.local.plugin.PluginInstallPreview
 import com.limelight.local.plugin.PluginLocale
 import com.limelight.local.plugin.PluginLogEntry
@@ -14,6 +28,8 @@ import com.limelight.local.plugin.PluginLogLevel
 import com.limelight.local.plugin.PluginLogger
 import com.limelight.local.plugin.PluginManifest
 import com.limelight.local.plugin.PluginMediaSource
+import com.limelight.local.plugin.PluginMetaCandidate
+import com.limelight.local.plugin.PluginMetaDetail
 import com.limelight.local.plugin.PluginPackageArchive
 import com.limelight.local.plugin.PluginPackageManager
 import com.limelight.local.plugin.PluginRepositoryClient
@@ -385,6 +401,10 @@ class PluginHost private constructor(
                     appVersion = PLUGIN_HOST_VERSION,
                     deviceInfo = deviceInfo,
                     androidContext = appContext,
+                    onPluginStateInvalidated = { pluginId ->
+                        invalidateMetadataPluginsCache()
+                        invalidateMetadataLookupCacheForPlugin(pluginId)
+                    },
                 )
             } catch (e: CancellationException) {
                 packageManagerDeferred.cancel(e)
@@ -429,8 +449,43 @@ class PluginHost private constructor(
         _pendingInstanceIds.update { it - instanceId }
     }
 
+    @Volatile
+    private var activeMetaCacheLock = Any()
+
+    @Volatile
+    private var cachedActiveMetaKey: Triple<Long, List<String>, Set<String>>? = null
+
+    @Volatile
+    private var cachedActiveMetaPlugins: List<ActiveMetadataPlugin>? = null
+
+    @Volatile
+    internal var activeMetaCacheMissCountForTest: Int = 0
+
     fun notifyChanged() {
+        invalidateMetadataPluginsCache()
         _changes.value = _changes.value + 1L
+    }
+
+    /** Invalidates cached active metadata plugins list after package or metadata-order changes (`P7 R1 #10`). */
+    fun invalidateMetadataPluginsCache() {
+        synchronized(activeMetaCacheLock) {
+            cachedActiveMetaKey = null
+            cachedActiveMetaPlugins = null
+        }
+    }
+
+    /**
+     * Clears persisted/in-memory failure cache & cross-scan backoff for [pluginId] via the single
+     * shared [RoomMetadataPluginLookupCache] repository after plugin upgrade, config edit,
+     * re-enable, reorder, or uninstall (`P7 R2 #3`, `P7 R3 #4`).
+     */
+    fun invalidateMetadataLookupCacheForPlugin(pluginId: String) {
+        val shared = RoomMetadataPluginLookupCache.get(appContext)
+        shared.invalidatePlugin(pluginId)
+        val scanner = LibraryScanner.getIfInitialized()
+        if (scanner != null && scanner.lookupCacheOrNull() !== shared) {
+            scanner.invalidateMetadataPluginCache(pluginId)
+        }
     }
 
     suspend fun openSource(instanceId: String): PluginMediaSource =
@@ -458,6 +513,101 @@ class PluginHost private constructor(
     fun recentLogs(pluginId: String): List<PluginLogEntry> = logBuffer.recentEntries(pluginId)
 
     fun clearLogs(pluginId: String) = logBuffer.clear(pluginId)
+
+    /**
+     * Fetches image bytes for a `plugin-meta://` artwork via the originating plugin's
+     * strict host-whitelist [PluginImages.fetchMetadataArt] pipeline.
+     */
+    suspend fun fetchMetadataArtBytes(
+        pluginId: String,
+        url: String,
+        headers: Map<String, String>,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            val source = packageManager().openMetadataSource(pluginId)
+            PluginImages.fetchMetadataArt(
+                source = source,
+                artwork = Artwork(url = url, headers = headers, sourceKind = SourceKind.PLUGIN),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            LimeLog.warning("depth3d: plugin metadata art failed ($pluginId): ${t.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /** Creates a [MetadataPluginBridge] backed by this [PluginHost] and [prefs], with cached active plugin lookup. */
+    fun createMetadataPluginBridge(prefs: MetadataPluginPrefs): MetadataPluginBridge = object : MetadataPluginBridge {
+        override suspend fun listActivePlugins(): List<ActiveMetadataPlugin> {
+            val cacheKey = Triple(_changes.value, prefs.getOrder(), prefs.getDisabledIds())
+            synchronized(activeMetaCacheLock) {
+                if (cachedActiveMetaKey == cacheKey) {
+                    cachedActiveMetaPlugins?.let { return it }
+                }
+            }
+            val computed = withContext(Dispatchers.IO) {
+                activeMetaCacheMissCountForTest += 1
+                val installed = store.listPackages().mapNotNull { entity ->
+                    val manifest = runCatching { localizeManifest(entity) }.getOrNull() ?: return@mapNotNull null
+                    if (!manifest.hasCapability(PluginCapability.METADATA)) return@mapNotNull null
+                    InstalledMetadataPluginInfo(
+                        pluginId = entity.pluginId,
+                        displayName = manifest.name.ifBlank { entity.name },
+                        packageEnabled = entity.enabled,
+                        needsPermissionReconfirm = entity.needsPermissionReconfirm,
+                        installedAt = entity.installedAt,
+                    )
+                }
+                MetadataPluginOrderMerger.reconcile(
+                    installed = installed,
+                    storedOrder = cacheKey.second,
+                    disabledIds = cacheKey.third,
+                ).filter { it.isActive }.map { ActiveMetadataPlugin(it.pluginId, it.displayName) }
+            }
+            synchronized(activeMetaCacheLock) {
+                if (_changes.value == cacheKey.first) {
+                    cachedActiveMetaKey = cacheKey
+                    cachedActiveMetaPlugins = computed
+                }
+            }
+            return computed
+        }
+
+        override suspend fun matchMetadata(
+            pluginId: String,
+            query: String,
+            year: Int?,
+            kind: TitleKind,
+            language: String,
+            timeoutMs: Long,
+        ): List<PluginMetaCandidate> = withContext(Dispatchers.IO) {
+            val source = packageManager().openMetadataSource(pluginId)
+            source.matchMetadata(
+                query = query,
+                year = year,
+                kind = MetadataPluginProvider.kindToWire(kind),
+                language = language,
+                timeoutMs = timeoutMs,
+            )
+        }
+
+        override suspend fun metadataDetail(
+            pluginId: String,
+            id: String,
+            kind: TitleKind,
+            language: String,
+            timeoutMs: Long,
+        ): PluginMetaDetail = withContext(Dispatchers.IO) {
+            val source = packageManager().openMetadataSource(pluginId)
+            source.metadataDetail(
+                id = id,
+                kind = MetadataPluginProvider.kindToWire(kind),
+                language = language,
+                timeoutMs = timeoutMs,
+            )
+        }
+    }
 
     companion object {
         const val PLUGIN_SOURCE_PREFIX = "plugin:"
@@ -497,6 +647,9 @@ class PluginHost private constructor(
                     loadAssets = { ctx -> loadBuiltInAssets(ctx) },
                 ).also { host ->
                     instance = host
+                    Artworks.pluginMetaArtFetcher = { pluginId, url, headers ->
+                        host.fetchMetadataArtBytes(pluginId, url, headers)
+                    }
                     host.startBackgroundInit()
                 }
             }

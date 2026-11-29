@@ -131,12 +131,48 @@ interface Track { id: string, url: string, backupUrls?: string[], mime: string, 
                   bandwidth: number, width?: number, height?: number, frameRate?: number,
                   quality?: string,    // 对应 qualities[].id
                   initRange?: string, indexRange?: string }   // SegmentBase 用
+
+// 资料插件（metadata 能力）数据结构
+type MetadataKind = 'movie' | 'series'
+
+interface MetaIds {
+  tmdb?: string                // 纯数字 TMDB 编号；给出时宿主按 tmdb:movie:<id> / tmdb:tv:<id> 与 TMDB 结果合并
+  imdb?: string
+  douban?: string
+}
+
+interface MetaCandidate {
+  id: string                   // 必需：插件内部作品标识
+  kind: MetadataKind           // 必需：'movie' | 'series'
+  title: string                // 必需
+  originalTitle?: string
+  year?: number
+  overview?: string
+  poster?: Image               // 必须落在 permissions.hosts（或已声明的 userHosts）白名单内
+  ids?: MetaIds
+}
+
+interface MetaDetail extends MetaCandidate {
+  backdrop?: Image
+  rating?: { value: number, source: string }   // value 范围 0–10，source 如 '豆瓣'
+  genres?: string[]
+  runtimeMin?: number
+  people?: { name: string, role?: string, job?: string, image?: Image }[]
+  seasons?: {
+    season: number
+    name?: string
+    poster?: Image
+    episodes: { episode: number, name?: string, overview?: string, still?: Image, airDate?: string }[]
+  }[]
+}
 ```
 
 ## 4. 插件要实现的函数
 `main.js` 导出一个对象（`export default { ... }`）。所有函数都可以是 async。第一个参数之外，每次调用 App 都会注入当前实例的上下文 `ctx`（见 §5）。
 
-### 4.1 必需
+### 4.1 必需（播放源插件）
+播放源插件必须导出以下 4 个核心函数；**纯资料插件**（在 `capabilities` 中声明 `"metadata"` 且不提供播放源入口）可省略这 4 个函数，仅导出 `matchMetadata` 与 `metadataDetail`。
+
 | 函数 | 说明 |
 |---|---|
 | `home(ctx): Shelf[]` | 首页分区。未登录时可以返回公开内容，也可以抛 `NeedsAuth` |
@@ -156,6 +192,7 @@ interface Track { id: string, url: string, backupUrls?: string[], mime: string, 
 | `danmaku` | `danmaku(ctx, { itemId, fromMs, toMs }): { timeMs, text, color?, mode?: 'scroll'|'top'|'bottom' }[]`，App 按时间段分批取 |
 | `live` | 表示会出现 `kind: 'live'` 的条目 |
 | `categories` | `categories(ctx): { id, title, icon? }[]`，媒体库左侧的分类列表；不实现时用 `browse('')` 的结果 |
+| `metadata` | `matchMetadata(ctx, { query, year?, kind: 'movie'\|'series', language }): MetaCandidate[]`（最多 10 个，空查询返回 `[]`）；`metadataDetail(ctx, { id, kind: 'movie'\|'series', language }): MetaDetail`。单次调用超时 **10 秒**；返回的所有图片地址（`poster`/`backdrop`/`people[].image`/`seasons[].poster`/`episodes[].still`）均必须满足该插件 `permissions.hosts` 白名单。宿主仅在插件给出纯数字 `ids.tmdb` 时按 `tmdb:` 与 TMDB 作品合并，否则使用 `meta:<pluginId>:<movie\|tv>:<id>`（绝不按片名加年份合并）。 |
 
 ### 4.3 登录
 - `auth: 'form'`：App 渲染 config 表单后调用 `login(ctx): { ok: true, user?: { name, avatar? } }`，失败抛 `AuthFailed`（带给用户看的原因）。
@@ -261,6 +298,7 @@ WebSocket 与直播弹幕推送、下载到本地、插件间共享的刮削器�
 - 播放器替插件拉取的一切——播放地址、备用地址、MPD/HLS 清单里出现的每个地址、分片、字幕、图片，以及它们的每一跳重定向——都只允许 http(s)，并在**每个请求**上按解析后的实际地址检查：回环、链路本地、保留地址一律拒绝；私有网段只有在该主机属于 `lan` 放开的范围时才允许。地址的各种写法（省略写法、十六进制、八进制、IPv4 映射/兼容的 IPv6、NAT64）都按解析结果判断，并且连接的就是检查过的那个地址。https 不得降级重定向到 http。
 - `PlaybackInfo.headers` 只发给插件明确给出的地址（主地址、备用地址、清单里与它们同源的地址）；跨源重定向时去掉 `Authorization`、`Cookie` 及插件自定的头。
 - 图片地址同上规则；`file:`、`content:` 等一律拒绝。
+- 资料插件（`metadata` 能力）返回的图片地址（`poster`、`backdrop`、`people[].image`、`seasons[].poster`、`seasons[].episodes[].still`）额外受 `permissions.hosts`（及已声明 `userHosts`）白名单约束，初始地址与每一跳重定向均必须落在声明范围内；越界图片会被宿主丢弃，不影响文本资料。`matchMetadata` 与 `metadataDetail` 单次调用超时均为 10 秒。
 
 ### 11.4 安装与更新
 - 插件的身份是「id + 来源」：来源是安装它的仓库地址（或单包地址的源）。同 id 但来源不同的包不是更新，而是替换，必须由用户确认，并且**不继承**原实例的配置、存储和 cookie。

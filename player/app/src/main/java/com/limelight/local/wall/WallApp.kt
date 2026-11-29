@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -19,21 +20,32 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import com.limelight.R
+import com.limelight.local.library.FixMatchUndoToken
+import com.limelight.local.library.LibraryTab
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.SourceUnavailableException
+import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.stream.RetryAction
 import com.limelight.local.stream.StreamFlowState
 import com.limelight.local.stream.StreamingComputer
 import com.limelight.nvstream.http.NvApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 /** What the wall needs from the Activity: everything that leaves Compose. */
 interface WallActions {
@@ -63,6 +75,7 @@ sealed interface Page {
         val focusEpisodeId: String? = null,
         val resolveEpisodeParent: Boolean = false,
     ) : Page
+    data class LibraryTitle(val titleKey: String) : Page
     data object Search : Page
     data class PcApps(val computer: StreamingComputer) : Page
     data object Settings : Page
@@ -98,6 +111,13 @@ class WallNav(
     var refreshSignal by mutableIntStateOf(0)
         private set
     var pendingLibrarySourceId by mutableStateOf<String?>(null)
+        private set
+    var pendingLibraryTab by mutableStateOf<LibraryTab?>(null)
+        private set
+    var pendingSettingsCategory by mutableStateOf<String?>(null)
+        private set
+    private var fixMatchToastSeq = 0
+    var fixMatchUndoToast by mutableStateOf<FixMatchUndoToastState?>(null)
         private set
     private var authReturnSeq = 0
     var lastAuthenticatedSource by mutableStateOf<Pair<String, Int>?>(null)
@@ -156,6 +176,159 @@ class WallNav(
         val v = pendingLibrarySourceId
         pendingLibrarySourceId = null
         return v
+    }
+
+    fun openLibraryTab(targetTab: LibraryTab) {
+        pendingLibraryTab = targetTab
+        tab(Tab.Library)
+    }
+
+    fun consumePendingLibraryTab(): LibraryTab? {
+        val v = pendingLibraryTab
+        pendingLibraryTab = null
+        return v
+    }
+
+    fun openSettingsMetadata() {
+        pendingSettingsCategory = SETTINGS_CATEGORY_METADATA
+        open(Page.Settings)
+    }
+
+    fun openSettingsHome() {
+        pendingSettingsCategory = SETTINGS_CATEGORY_HOME
+        open(Page.Settings)
+    }
+
+    fun consumePendingSettingsCategory(): String? {
+        val v = pendingSettingsCategory
+        pendingSettingsCategory = null
+        return v
+    }
+
+    fun openLibraryTitle(titleKey: String) = open(Page.LibraryTitle(titleKey))
+
+    /** Replaces the active detail page's `titleKey` in place when Fix Match changes a title's key. */
+    fun replaceTopLibraryTitle(newTitleKey: String) {
+        val lastIdx = stack.lastIndex
+        if (lastIdx >= 0 && stack[lastIdx] is Page.LibraryTitle) {
+            val prev = stack[lastIdx]
+            val next = Page.LibraryTitle(newTitleKey)
+            if (prev != next) {
+                stack[lastIdx] = next
+                if (prev !in stack) {
+                    closeAndEvictKept(prev)
+                }
+            }
+        }
+    }
+
+    /** Shows the 5-second floating Fix Match Undo toast (`fixmatch.html#done`) above any screen. */
+    fun showFixMatchUndoToast(
+        message: String,
+        undoToken: FixMatchUndoToken,
+        switchedToTitleKey: String? = null,
+        backedOutFromDetail: Boolean = false,
+    ) {
+        fixMatchUndoToast = FixMatchUndoToastState(
+            id = ++fixMatchToastSeq,
+            message = message,
+            undoToken = undoToken,
+            switchedToTitleKey = switchedToTitleKey,
+            backedOutFromDetail = backedOutFromDetail,
+        )
+    }
+
+    fun dismissFixMatchUndoToast(toastId: Int) {
+        if (fixMatchUndoToast?.id == toastId) {
+            fixMatchUndoToast = null
+        }
+    }
+
+    fun performFixMatchUndo(toast: FixMatchUndoToastState) {
+        if (fixMatchUndoToast?.id != toast.id) return
+        fixMatchUndoToast = null
+        scope.launch {
+            model.fixMatchUndo(toast.undoToken)
+            val prevKey = toast.undoToken.previousTitleKey
+            if (prevKey != null) {
+                val curTop = top
+                if (curTop is Page.LibraryTitle && toast.switchedToTitleKey != null && curTop.titleKey == toast.switchedToTitleKey) {
+                    replaceTopLibraryTitle(prevKey)
+                } else if (toast.backedOutFromDetail && curTop !is Page.LibraryTitle) {
+                    openLibraryTitle(prevKey)
+                }
+            }
+            actions.toast(actions.hostActivity.getString(R.string.fix_match_undone))
+        }
+    }
+
+    /**
+     * Plays a file from the merged library (Movies, Series, Other Videos).
+     * When [onError] is supplied (e.g. inside `LibraryDetailScreen`), connection/source errors
+     * are delivered inline instead of popping a toast or leaving the detail page (§3.3).
+     */
+    fun playLibraryFile(
+        sourceId: String,
+        itemId: String,
+        fallbackTitle: String?,
+        startMs: Long,
+        parentId: String? = null,
+        forceProbe: Boolean = false,
+        onError: ((Throwable) -> Unit)? = null,
+        onComplete: (() -> Unit)? = null,
+    ) {
+        val src = model.source(sourceId)
+        if (src == null) {
+            val err = SourceUnavailableException("Source $sourceId unavailable")
+            if (onError != null) onError(err) else actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+            onComplete?.invoke()
+            return
+        }
+        if (PluginHostGuards.isPluginSource(src.source.kind)) {
+            val instanceId = (src as? PluginMediaSource)?.instanceId
+                ?: src.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
+            actions.launchPluginPlayer(
+                instanceId = instanceId,
+                sourceId = src.source.id,
+                itemId = itemId,
+                title = fallbackTitle,
+                startMs = startMs,
+                durationMs = null,
+                parentId = parentId,
+            )
+            onComplete?.invoke()
+            return
+        }
+        scope.launch {
+            try {
+                val info = resolveLibraryPlaybackInfo(
+                    src = src,
+                    itemId = itemId,
+                    fallbackTitle = fallbackTitle,
+                    startMs = startMs,
+                    shouldProbeWebDav = src is WebDavSource && (forceProbe || model.isSourceUnavailable(sourceId)),
+                    onWebDavProbeSuccess = { model.refresh(sourceId) },
+                )
+                actions.launchPlayer(info, src.source.id, itemId, parentId)
+            } catch (te: TimeoutCancellationException) {
+                val wrapped = SourceUnavailableException("WebDAV probe timed out", te)
+                if (onError != null) {
+                    onError(wrapped)
+                } else {
+                    actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (onError != null) {
+                    onError(e)
+                } else {
+                    actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+                }
+            } finally {
+                onComplete?.invoke()
+            }
+        }
     }
 
     fun open(p: Page) {
@@ -386,6 +559,7 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     }
                     is Page.Grid -> GridScreen(model, nav, page)
                     is Page.Detail -> DetailScreen(model, nav, page)
+                    is Page.LibraryTitle -> LibraryDetailScreen(model, nav, page)
                     Page.Search -> SearchScreen(model, nav)
                     is Page.PcApps -> PcAppsScreen(model, nav, page)
                     Page.Settings -> SettingsScreen(model, nav)
@@ -409,7 +583,51 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     onCleared = { actions.toast(actions.hostActivity.getString(R.string.plugin_logs_cleared)) },
                 )
             }
+            nav.fixMatchUndoToast?.let { toast ->
+                FixMatchUndoBanner(
+                    toast = toast,
+                    onUndo = { nav.performFixMatchUndo(toast) },
+                    onTimeout = { nav.dismissFixMatchUndoToast(toast.id) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 36.dp),
+                )
+            }
         }
+    }
+}
+
+/**
+ * Resolves [PlaybackInfo] for a merged-library file, running a short cancellable WebDAV reachability
+ * probe when [shouldProbeWebDav] is true so offline shares fail fast instead of waiting 60 s.
+ * Throws [SourceUnavailableException] on probe timeout so callers treat timeouts as recoverable errors
+ * rather than silent coroutine cancellation.
+ */
+internal suspend fun resolveLibraryPlaybackInfo(
+    src: MediaSource,
+    itemId: String,
+    fallbackTitle: String?,
+    startMs: Long,
+    shouldProbeWebDav: Boolean,
+    probeTimeoutMs: Long = WebDavSource.DEFAULT_PROBE_TIMEOUT_MS,
+    onWebDavProbeSuccess: () -> Unit = {},
+): PlaybackInfo {
+    if (shouldProbeWebDav && src is WebDavSource) {
+        try {
+            withTimeout(probeTimeoutMs + 500L) {
+                src.probeReachable(probeTimeoutMs)
+            }
+        } catch (te: TimeoutCancellationException) {
+            throw SourceUnavailableException("WebDAV probe timed out", te)
+        }
+        onWebDavProbeSuccess()
+    }
+    return withContext(Dispatchers.IO) {
+        val base = src.playback(itemId)
+        base.copy(
+            title = fallbackTitle?.takeIf { it.isNotBlank() } ?: base.title,
+            startPositionMs = startMs,
+        )
     }
 }
 

@@ -20,6 +20,27 @@ def canSign = signingProps.containsKey('storePassword')
 // reports on the device and says it has no collector, see tools/report-worker.
 def reportUrl = signingProps.getProperty('reportUrl', project.findProperty('moonlightReportUrl') ?: '')
 def reportToken = signingProps.getProperty('reportToken', project.findProperty('moonlightReportToken') ?: '')
+
+// Built-in TMDB API key / v4 read access token injected ONLY at build time (never committed):
+// priority order: player/keystore.properties -> player/local.properties -> environment variable -> "".
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def firstNonBlank = { List candidates ->
+    candidates.find { it != null && !it.toString().trim().isEmpty() }?.toString()?.trim() ?: ''
+}
+def tmdbApiKey = firstNonBlank([
+    signingProps.getProperty('tmdbApiKey'),
+    signingProps.getProperty('TMDB_READ_TOKEN'),
+    signingProps.getProperty('TMDB_API_KEY'),
+    localProps.getProperty('tmdb.apiKey'),
+    localProps.getProperty('TMDB_READ_TOKEN'),
+    localProps.getProperty('TMDB_API_KEY'),
+    System.getenv('TMDB_READ_TOKEN'),
+    System.getenv('TMDB_API_KEY'),
+])
 // A report carries the log, so it only ever travels over https. The app treats
 // any other address as no collector, and the build says so rather than ship one.
 if (!reportUrl.toString().trim().isEmpty()
@@ -282,6 +303,7 @@ android {
         // Where reports go and the token the collector expects, read above
         buildConfigField "String", "REPORT_URL", javaString(reportUrl.toString())
         buildConfigField "String", "REPORT_TOKEN", javaString(reportToken.toString())
+        buildConfigField "String", "TMDB_API_KEY", javaString(tmdbApiKey.toString())
         buildConfigField "String", "GIT_HASH", javaString(gitHash)
     }
 
@@ -486,6 +508,9 @@ dependencies {
     testImplementation 'com.squareup.okhttp3:mockwebserver:5.5.0'
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0'
     testImplementation 'androidx.room:room-testing:2.8.5'
+    testImplementation composeBom
+    testImplementation 'androidx.compose.ui:ui-test-junit4'
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
     testImplementation 'org.robolectric:robolectric:4.18.1'
     testImplementation 'org.xerial:sqlite-jdbc:3.54.1.0'
 }

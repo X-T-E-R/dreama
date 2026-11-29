@@ -10,6 +10,7 @@ import android.widget.Toast;
 
 import com.limelight.LimeLog;
 import com.limelight.binding.video.XrLeakDiagnostics;
+import com.limelight.local.library.LibraryScanner;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
 import com.limelight.binding.video.XrStartFailure;
@@ -33,6 +34,8 @@ import java.util.Locale;
  */
 public class AirPlayPlayerXR extends Activity
         implements XrRenderer.InputListener, XrRenderer.SessionListener, AirPlayState.Listener {
+    /** Library-scan pause token; a plain object so no static set ever holds this Activity. */
+    private final Object libraryPlaybackToken = new Object();
     static final String EXTRA_SESSION = "session";
     // The largest screen the renderer is given; the device is offered the
     // same (AirPlayService.OFFER_WIDTH x OFFER_HEIGHT)
@@ -65,6 +68,7 @@ public class AirPlayPlayerXR extends Activity
             return;
         }
         session = now.getSession();
+        LibraryScanner.acquirePlaybackHold(libraryPlaybackToken);
         AirPlayState.addListener(this);
         new Thread(this::startSession, "airplay-start").start();
     }
@@ -162,6 +166,7 @@ public class AirPlayPlayerXR extends Activity
     public void onStatus(AirPlayState.Status status) {
         if (status.getPhase() != AirPlayState.Phase.MIRRORING) {
             ended = true;
+            LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
             main.post(this::finish);
         } else if (!ended) {
             // Another device took over within the grace: same screen
@@ -224,6 +229,7 @@ public class AirPlayPlayerXR extends Activity
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
         AirPlayState.removeListener(this);
         main.removeCallbacksAndMessages(null);
         XrRenderer r;
