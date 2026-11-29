@@ -56,6 +56,7 @@ import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
+import com.limelight.local.privacy.PrivacyLaunchGate;
 import com.limelight.local.smb.SmbClientPool;
 import com.limelight.local.smb.SmbDataSource;
 import com.limelight.local.smb.SmbFs;
@@ -266,6 +267,12 @@ public class LocalPlayerXR extends Activity
         super.onCreate(savedInstanceState);
         XrLeakDiagnostics.onLocalPlayerCreated();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        // An intent from outside the app that plays a locked source goes to the wall's PIN first
+        if (PrivacyLaunchGate.interceptIfLocked(this, getIntent())) {
+            finish();
+            return;
+        }
 
         final PluginLaunchArgs pluginArgs;
         try {
@@ -1677,6 +1684,9 @@ public class LocalPlayerXR extends Activity
         super.onNewIntent(intent);
         ExoPlayer p = player;
         if (p == null || relaunch != null) {
+            return;
+        }
+        if (PrivacyLaunchGate.interceptIfLocked(this, intent)) {
             return;
         }
         final PluginLaunchArgs incomingPlugin;

@@ -22,7 +22,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -95,7 +97,9 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
     val scope = rememberCoroutineScope()
 
     var activeTab by rememberSaveable { mutableStateOf(initialTab) }
-    val sources by model.sources.collectAsState()
+    // Every configured source, hidden and locked ones too: this is where they are managed
+    val sources by model.configuredSources.collectAsState()
+    val privacy by model.privacy.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
     val pluginInstances by model.pluginInstances.collectAsState()
     val pluginRepos by model.pluginRepos.collectAsState()
@@ -210,7 +214,9 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                         icon = WallIcons.Headset,
                         title = stringResource(R.string.source_local_name),
                         sub = sub,
-                        onClick = { nav.openLibrarySelecting(LocalVideoSource.ID) },
+                        locked = privacy.isProtected(LocalVideoSource.ID),
+                        mutedStatus = privacyStatus(privacy, LocalVideoSource.ID),
+                        onClick = { nav.openSourceManage(LocalVideoSource.ID) },
                     )
                 }
 
@@ -226,8 +232,10 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                             icon = WallIcons.Cloud,
                             title = wd.source.name,
                             sub = wd.source.description,
-                            dangerStatus = problem,
-                            onClick = { nav.editWebDav() },
+                            dangerStatus = problem.takeUnless { privacy.isHidden(wd.source.id) },
+                            locked = privacy.isProtected(wd.source.id),
+                            mutedStatus = privacyStatus(privacy, wd.source.id),
+                            onClick = { nav.openSourceManage(wd.source.id) },
                         )
                     }
                 }
@@ -244,7 +252,9 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                         icon = WallIcons.Folder,
                         title = smb.source.name,
                         sub = smb.source.description,
-                        dangerStatus = problem,
+                        dangerStatus = problem.takeUnless { privacy.isHidden(smb.source.id) },
+                        locked = privacy.isProtected(smb.source.id),
+                        mutedStatus = privacyStatus(privacy, smb.source.id),
                         onClick = { nav.openSmbEdit(smb.source.id) },
                     )
                 }
@@ -284,7 +294,9 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                         icon = WallIcons.Server,
                         title = inst.displayName,
                         sub = sub,
-                        dangerStatus = problem,
+                        dangerStatus = problem.takeUnless { privacy.isHidden(sourceId) },
+                        locked = privacy.isProtected(sourceId),
+                        mutedStatus = privacyStatus(privacy, sourceId),
                         onClick = { nav.openSourceEdit(inst.instanceId) },
                     )
                 }
@@ -541,7 +553,7 @@ fun AddSourceScreen(model: WallModel, nav: WallNav) {
         onDispose { smbBrowser.stop() }
     }
     val smbLan by smbBrowser.services.collectAsState()
-    val sourcesNow by model.sources.collectAsState()
+    val sourcesNow by model.configuredSources.collectAsState()
     val savedSmbHosts = remember(sourcesNow) {
         model.smbConfigs().mapTo(HashSet()) { it.host.lowercase() to it.port }
     }
@@ -815,7 +827,12 @@ fun SourceEditScreen(model: WallModel, nav: WallNav, page: Page.SourceEdit) {
             }
         } else {
             Column(
-                Modifier.offset(64.dp, 136.dp).width(920.dp),
+                Modifier
+                    .offset(64.dp, 136.dp)
+                    .width(920.dp)
+                    .height(584.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 48.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
@@ -867,8 +884,16 @@ fun SourceEditScreen(model: WallModel, nav: WallNav, page: Page.SourceEdit) {
                     title = stringResource(R.string.sources_delete_btn),
                     sub = stringResource(R.string.sources_delete_confirm_body),
                     dangerStatus = null,
-                    onClick = { showDeleteConfirm = true },
+                    onClick = {
+                        val sourceId = PluginMediaSource.sourceIdFor(inst.instanceId)
+                        if (model.privacy.value.isProtected(sourceId)) {
+                            nav.requirePin(PinReason.DELETE) { showDeleteConfirm = true }
+                        } else {
+                            showDeleteConfirm = true
+                        }
+                    },
                 )
+                SourcePrivacyRows(model, nav, PluginMediaSource.sourceIdFor(inst.instanceId))
             }
         }
 
@@ -1156,7 +1181,19 @@ fun PluginDetailScreen(model: WallModel, nav: WallNav, page: Page.PluginDetail) 
                         if (!isBuiltIn) {
                             WallButton(
                                 text = stringResource(R.string.plugins_detail_uninstall),
-                                onClick = { showUninstallConfirm = true },
+                                onClick = {
+                                    // Uninstalling removes its sources too: a protected one asks for the PIN first
+                                    val privacy = model.privacy.value
+                                    val guarded = model.pluginInstances.value.any { inst ->
+                                        inst.pluginId == entity.pluginId &&
+                                            privacy.isProtected(PluginMediaSource.sourceIdFor(inst.instanceId))
+                                    }
+                                    if (guarded) {
+                                        nav.requirePin(PinReason.UNINSTALL) { showUninstallConfirm = true }
+                                    } else {
+                                        showUninstallConfirm = true
+                                    }
+                                },
                                 icon = WallIcons.Trash,
                                 kind = ButtonKind.Ghost,
                             )
@@ -1667,6 +1704,7 @@ internal fun ManagementRow(
     dangerStatus: String? = null,
     mutedStatus: String? = null,
     trailingAction: (@Composable () -> Unit)? = null,
+    locked: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1700,6 +1738,14 @@ internal fun ManagementRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (locked) {
+                    Icon(
+                        WallIcons.Lock,
+                        stringResource(R.string.privacy_badge_locked),
+                        Modifier.size(26.dp),
+                        tint = Wall.Text2,
+                    )
+                }
                 if (!badgeText.isNullOrBlank()) {
                     Box(
                         Modifier
@@ -1826,3 +1872,8 @@ internal fun BusyModal(message: String, onCancel: () -> Unit) {
 }
 
 private const val SMB_MDNS_TYPE = "_smb._tcp"
+
+/** 已隐藏 on a source's row in 播放源与插件; a locked source shows its lock beside the name. */
+@Composable
+private fun privacyStatus(privacy: com.limelight.local.privacy.PrivacySnapshot, sourceId: String): String? =
+    if (privacy.isHidden(sourceId)) stringResource(R.string.privacy_status_hidden) else null

@@ -34,6 +34,14 @@ class SearchHistoryStore(
     private val _entries = MutableStateFlow(if (_rememberEnabled.value) readEntries() else emptyList())
     val entries: StateFlow<List<String>> = _entries.asStateFlow()
 
+    private val _wipes = MutableStateFlow(0)
+
+    /**
+     * How many times the history was wiped from outside the search page (忘记密码 clears the
+     * backing store itself). An undo snapshot taken before a wipe is void: see [restore].
+     */
+    val wipes: StateFlow<Int> = _wipes.asStateFlow()
+
     fun isRememberEnabled(): Boolean = synchronized(lock) {
         val enabled = readRememberFlag()
         if (_rememberEnabled.value != enabled) {
@@ -92,8 +100,13 @@ class SearchHistoryStore(
         snapshot
     }
 
-    /** Restores a previously captured undo snapshot when 「记住搜索记录」 is still enabled. */
-    fun restore(snapshot: List<String>): List<String> = synchronized(lock) {
+    /**
+     * Restores a previously captured undo snapshot when 「记住搜索记录」 is still enabled and
+     * nothing wiped the history since: [wipesAtClear] is [wipes] as it was when the snapshot
+     * was taken.
+     */
+    fun restore(snapshot: List<String>, wipesAtClear: Int = _wipes.value): List<String> = synchronized(lock) {
+        if (wipesAtClear != _wipes.value) return _entries.value
         if (!readRememberFlag()) {
             _rememberEnabled.value = false
             return emptyList()
@@ -127,6 +140,15 @@ class SearchHistoryStore(
         } else {
             _entries.value = readEntries()
         }
+    }
+
+    /**
+     * Someone else wiped the backing store (忘记密码): re-reads it, and voids every undo
+     * snapshot taken before, so the search page's 撤销 cannot bring the entries back.
+     */
+    fun onWipedElsewhere() = synchronized(lock) {
+        _wipes.value += 1
+        reload()
     }
 
     private fun readRememberFlag(): Boolean =

@@ -569,6 +569,42 @@ class SearchPaginationAndSuggestionsTest {
     }
 
     @Test
+    fun anUndoTakenBeforeAWipeFromElsewhereBringsNothingBack() {
+        val historyPrefs = MapPrefsStore()
+        val store = SearchHistoryStore(historyPrefs, MapPrefsStore(), maxEntries = 20)
+        store.record("私密 片名")
+        store.record("雾港")
+
+        // The search page's 清空, with its 撤销 still on screen
+        val wipesAtClear = store.wipes.value
+        val snap = store.clearWithUndoSnapshot()
+        assertEquals(listOf("雾港", "私密 片名"), snap)
+
+        // 忘记密码 clears the backing store itself, then tells the store
+        historyPrefs.remove(SearchHistoryStore.KEY_HISTORY_JSON)
+        store.onWipedElsewhere()
+        assertEquals(wipesAtClear + 1, store.wipes.value)
+
+        store.restore(snap, wipesAtClear)
+        assertTrue(store.entries.value.isEmpty())
+        assertNull(historyPrefs.getString(SearchHistoryStore.KEY_HISTORY_JSON, null))
+
+        // Entries recorded before the wipe are re-read as gone, not kept from memory
+        store.record("晚班")
+        val stale = SearchHistoryStore(historyPrefs, MapPrefsStore(), maxEntries = 20)
+        historyPrefs.remove(SearchHistoryStore.KEY_HISTORY_JSON)
+        stale.onWipedElsewhere()
+        assertTrue(stale.entries.value.isEmpty())
+
+        // An undo taken after the wipe still works
+        store.record("冬至以后")
+        val afterWipe = store.wipes.value
+        val fresh = store.clearWithUndoSnapshot()
+        store.restore(fresh, afterWipe)
+        assertEquals(fresh, store.entries.value)
+    }
+
+    @Test
     fun idleDataBuilderIncludesWatchedAndResumableLocallyAndBuildsLocalCatalog() {
         val s1 = StubMediaSource("s1", "NAS")
         val s2 = StubMediaSource("s2", "本机")

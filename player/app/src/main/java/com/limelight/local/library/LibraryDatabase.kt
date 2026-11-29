@@ -9,6 +9,7 @@ import androidx.room.Transaction
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.limelight.local.privacy.PRIVACY_EXCLUDED_SOURCES_SQL
 import kotlinx.coroutines.flow.Flow
 
 enum class MatchState {
@@ -361,13 +362,13 @@ interface LibraryFileDao {
     suspend fun listActiveByTitleKey(titleKey: String): List<LibraryFileEntity>
 
     @Query(
-        "SELECT * FROM library_files WHERE titleKey = :titleKey AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey = :titleKey AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "ORDER BY season ASC, episode ASC, height DESC, sizeBytes DESC",
     )
     fun observeActiveByTitleKey(titleKey: String): Flow<List<LibraryFileEntity>>
 
     @Query(
-        "SELECT * FROM library_files WHERE titleKey IN (:titleKeys) AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey IN (:titleKeys) AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "ORDER BY season ASC, episode ASC, height DESC, sizeBytes DESC",
     )
     suspend fun listActiveByTitleKeys(titleKeys: List<String>): List<LibraryFileEntity>
@@ -378,7 +379,7 @@ interface LibraryFileDao {
     suspend fun listActiveBySourceAndItemIds(sourceId: String, itemIds: List<String>): List<LibraryFileEntity>
 
     @Query(
-        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "ORDER BY firstSeenAt DESC, fileName COLLATE NOCASE ASC, itemId ASC LIMIT :limit",
     )
     suspend fun queryHomeOtherVideos(limit: Int): List<LibraryFileEntity>
@@ -390,7 +391,7 @@ interface LibraryFileDao {
      */
     @Query(
         "SELECT sourceId, itemId, titleKey, season, episode, height, firstSeenAt " +
-            "FROM library_files WHERE missingSince IS NULL ORDER BY firstSeenAt DESC LIMIT :limit",
+            "FROM library_files WHERE missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " ORDER BY firstSeenAt DESC LIMIT :limit",
     )
     fun observeAllActive(limit: Int = DEFAULT_ACTIVE_LIMIT): Flow<List<ActiveFileSummary>>
 
@@ -399,39 +400,39 @@ interface LibraryFileDao {
      * UI consumers in P4+ should apply `.distinctUntilChanged()`.
      */
     @Query(
-        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "ORDER BY firstSeenAt DESC LIMIT :limit",
     )
     fun observeOtherVideos(limit: Int = DEFAULT_ACTIVE_LIMIT): Flow<List<LibraryFileEntity>>
 
     @Query(
-        "SELECT COUNT(*) FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+        "SELECT COUNT(*) FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR sourceId = :sourceId)",
     )
     fun observeOtherVideoCount(sourceId: String?): Flow<Int>
 
     @Query(
         "SELECT sourceId AS sourceId, COUNT(*) AS itemCount FROM library_files " +
-            "WHERE titleKey IS NULL AND missingSince IS NULL GROUP BY sourceId",
+            "WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " GROUP BY sourceId",
     )
     fun observeOtherVideoCountsBySource(): Flow<List<SourceItemCount>>
 
     @Query(
-        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
             "ORDER BY firstSeenAt DESC, fileName COLLATE NOCASE ASC, itemId ASC LIMIT :limit OFFSET :offset",
     )
     suspend fun queryOtherVideosPageByRecent(sourceId: String?, limit: Int, offset: Int): List<LibraryFileEntity>
 
     @Query(
-        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
             "ORDER BY parsedTitle COLLATE NOCASE ASC, fileName COLLATE NOCASE ASC, itemId ASC LIMIT :limit OFFSET :offset",
     )
     suspend fun queryOtherVideosPageByName(sourceId: String?, limit: Int, offset: Int): List<LibraryFileEntity>
 
     @Query(
-        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL " +
+        "SELECT * FROM library_files WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
             "ORDER BY CASE WHEN parsedYear IS NULL THEN 1 ELSE 0 END ASC, parsedYear DESC, firstSeenAt DESC, itemId ASC " +
             "LIMIT :limit OFFSET :offset",
@@ -440,7 +441,7 @@ interface LibraryFileDao {
 
     @Query(
         "SELECT sourceId, itemId FROM library_files " +
-            "WHERE titleKey IS NULL AND missingSince IS NULL " +
+            "WHERE titleKey IS NULL AND missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR sourceId = :sourceId) " +
             "AND itemId IN (:itemIds)",
     )
@@ -510,7 +511,7 @@ interface LibraryFileDao {
     fun observePendingCount(): Flow<Int>
 
     @Query(
-        "SELECT * FROM library_files WHERE missingSince IS NULL AND " +
+        "SELECT * FROM library_files WHERE missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " AND " +
             "(matchState = 'UNMATCHED' OR (matchState = 'OTHER' AND NOT (locked = 1 AND matchSource = 'USER'))) " +
             "ORDER BY firstSeenAt DESC",
     )
@@ -527,7 +528,7 @@ interface LibraryFileDao {
             "COALESCE(SUM(CASE WHEN matchState = 'MATCHED' THEN 1 ELSE 0 END), 0) AS matched, " +
             "COALESCE(SUM(CASE WHEN matchState = 'UNMATCHED' OR (matchState = 'OTHER' AND NOT (locked = 1 AND matchSource = 'USER')) THEN 1 ELSE 0 END), 0) AS unmatched, " +
             "COALESCE(SUM(CASE WHEN matchState = 'PENDING' THEN 1 ELSE 0 END), 0) AS pending " +
-            "FROM library_files WHERE missingSince IS NULL",
+            "FROM library_files WHERE missingSince IS NULL AND sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL,
     )
     fun observeStats(): Flow<LibraryFileStats>
 
@@ -574,21 +575,21 @@ interface TitleDao {
 
     @Query(
         "SELECT COUNT(*) FROM titles t " +
-            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL)",
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ")",
     )
     fun observeActiveWorkTotalCount(): Flow<Int>
 
     @Query(
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t " +
-            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeRecentTitles(limit: Int): List<LibraryTitleCardRow>
 
     @Query(
         "SELECT t.titleKey FROM titles t WHERE t.titleKey IN (:titleKeys) " +
-            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL)",
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ")",
     )
     suspend fun listExistingRecentTitleKeys(titleKeys: List<String>): List<String>
 
@@ -602,7 +603,7 @@ interface TitleDao {
             "SELECT f.titleKey " +
             "FROM library_files f " +
             "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey IS NOT NULL AND f.missingSince IS NULL " +
+            "WHERE f.titleKey IS NOT NULL AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "GROUP BY f.titleKey " +
             "HAVING (MAX(wp.updatedAt * 2 + (" +
             "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
@@ -615,7 +616,7 @@ interface TitleDao {
             "LEFT JOIN watched_movies wm ON wm.titleKey = t.titleKey " +
             "WHERE t.kind = 'MOVIE' " +
             "AND wm.titleKey IS NULL " +
-            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeUnwatchedMovies(limit: Int): List<LibraryTitleCardRow>
@@ -625,7 +626,7 @@ interface TitleDao {
             "SELECT f.titleKey " +
             "FROM library_files f " +
             "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "GROUP BY f.titleKey " +
             "HAVING (MAX(wp.updatedAt * 2 + (" +
             "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
@@ -637,7 +638,7 @@ interface TitleDao {
             "LEFT JOIN watched_movies wm ON wm.titleKey = t.titleKey " +
             "WHERE t.kind = 'MOVIE' AND t.titleKey IN (:titleKeys) " +
             "AND wm.titleKey IS NULL " +
-            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL)",
+            "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ")",
     )
     suspend fun listExistingUnwatchedMovieKeys(titleKeys: List<String>): List<String>
 
@@ -651,7 +652,7 @@ interface TitleDao {
             "SELECT f.titleKey " +
             "FROM library_files f " +
             "INNER JOIN titles t ON t.titleKey = f.titleKey AND t.kind = 'SERIES' " +
-            "WHERE f.missingSince IS NULL AND COALESCE(f.season, 1) > 0 " +
+            "WHERE f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " AND COALESCE(f.season, 1) > 0 " +
             "GROUP BY f.titleKey" +
             "), " +
             "watched_slots AS (" +
@@ -660,7 +661,7 @@ interface TitleDao {
             "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN '' ELSE f.sourceId || char(0) || f.itemId END AS unnumberedKey " +
             "FROM library_files f " +
             "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey IS NOT NULL AND f.missingSince IS NULL " +
+            "WHERE f.titleKey IS NOT NULL AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey " +
             "HAVING (MAX(wp.updatedAt * 2 + (" +
             "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
@@ -675,7 +676,7 @@ interface TitleDao {
             "FROM library_files f " +
             "INNER JOIN titles t ON t.titleKey = f.titleKey AND t.kind = 'SERIES' " +
             "LEFT JOIN series_has_regular r ON r.titleKey = f.titleKey " +
-            "WHERE f.missingSince IS NULL " +
+            "WHERE f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (COALESCE(f.season, 1) > 0 OR r.titleKey IS NULL) " +
             "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey" +
             "), " +
@@ -698,7 +699,7 @@ interface TitleDao {
         "WITH series_has_regular AS (" +
             "SELECT f.titleKey " +
             "FROM library_files f " +
-            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL AND COALESCE(f.season, 1) > 0 " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " AND COALESCE(f.season, 1) > 0 " +
             "GROUP BY f.titleKey" +
             "), " +
             "watched_slots AS (" +
@@ -707,7 +708,7 @@ interface TitleDao {
             "CASE WHEN f.episode IS NOT NULL AND f.episode > 0 THEN '' ELSE f.sourceId || char(0) || f.itemId END AS unnumberedKey " +
             "FROM library_files f " +
             "INNER JOIN watch_progress wp ON wp.sourceId = f.sourceId AND wp.itemId = f.itemId " +
-            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey " +
             "HAVING (MAX(wp.updatedAt * 2 + (" +
             "CASE WHEN wp.durationMs > 0 AND wp.positionMs > 0 " +
@@ -722,7 +723,7 @@ interface TitleDao {
             "FROM library_files f " +
             "INNER JOIN titles t ON t.titleKey = f.titleKey AND t.kind = 'SERIES' " +
             "LEFT JOIN series_has_regular r ON r.titleKey = f.titleKey " +
-            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL " +
+            "WHERE f.titleKey IN (:titleKeys) AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (COALESCE(f.season, 1) > 0 OR r.titleKey IS NULL) " +
             "GROUP BY f.titleKey, effSeason, effEpisode, unnumberedKey" +
             ") " +
@@ -740,7 +741,7 @@ interface TitleDao {
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.backdropUrl, t.provider, t.lastAddedAt, p.favoriteAt " +
             "FROM titles t INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
             "WHERE p.favoriteAt IS NOT NULL AND (" +
-            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "OR SUBSTR(t.titleKey, 1, 7) = 'plugin:'" +
             ") ORDER BY p.favoriteAt DESC, t.titleKey ASC LIMIT :limit",
     )
@@ -749,7 +750,7 @@ interface TitleDao {
     @Query(
         "SELECT t.titleKey FROM titles t INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
             "WHERE t.titleKey IN (:titleKeys) AND p.favoriteAt IS NOT NULL AND (" +
-            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "OR SUBSTR(t.titleKey, 1, 7) = 'plugin:'" +
             ")",
     )
@@ -762,7 +763,7 @@ interface TitleDao {
      */
     @Query(
         "SELECT t.* FROM titles t " +
-            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY t.lastAddedAt DESC LIMIT :limit",
     )
     fun observeAllActive(limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
@@ -774,14 +775,14 @@ interface TitleDao {
     @Query(
         "SELECT t.* FROM titles t " +
             "WHERE t.kind = :kind AND " +
-            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY t.lastAddedAt DESC LIMIT :limit",
     )
     fun observeActiveByKind(kind: String, limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
 
     @Query(
         "SELECT COUNT(*) FROM titles t WHERE t.kind = :kind AND EXISTS (" +
-            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId))",
     )
     fun observeActiveTitleCount(kind: String, sourceId: String?): Flow<Int>
@@ -789,21 +790,21 @@ interface TitleDao {
     @Query(
         "SELECT f.sourceId AS sourceId, COUNT(DISTINCT f.titleKey) AS itemCount " +
             "FROM library_files f INNER JOIN titles t ON t.titleKey = f.titleKey " +
-            "WHERE t.kind = :kind AND f.missingSince IS NULL GROUP BY f.sourceId",
+            "WHERE t.kind = :kind AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " GROUP BY f.sourceId",
     )
     fun observeActiveTitleCountsBySource(kind: String): Flow<List<SourceItemCount>>
 
     @Query(
         "SELECT COUNT(DISTINCT f.titleKey) FROM library_files f " +
             "INNER JOIN titles t ON t.titleKey = f.titleKey " +
-            "WHERE f.sourceId = :sourceId AND f.missingSince IS NULL",
+            "WHERE f.sourceId = :sourceId AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "",
     )
     fun observeActiveWorkCountBySource(sourceId: String): Flow<Int>
 
     @Query(
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
-            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit OFFSET :offset",
     )
@@ -817,7 +818,7 @@ interface TitleDao {
     @Query(
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
-            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
             "ORDER BY t.title COLLATE NOCASE ASC, t.year DESC, t.titleKey ASC LIMIT :limit OFFSET :offset",
     )
@@ -831,7 +832,7 @@ interface TitleDao {
     @Query(
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
-            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
             "ORDER BY CASE WHEN t.year IS NULL THEN 1 ELSE 0 END ASC, t.year DESC, t.lastAddedAt DESC, t.titleKey ASC " +
             "LIMIT :limit OFFSET :offset",
@@ -846,7 +847,7 @@ interface TitleDao {
     @Query(
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
-            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
             "ORDER BY CASE WHEN t.rating IS NULL OR t.rating <= 0 " +
             "OR (t.voteCount IS NOT NULL AND t.voteCount < 20) " +
@@ -863,7 +864,7 @@ interface TitleDao {
 
     @Query(
         "SELECT t.titleKey FROM titles t WHERE t.kind = :kind AND t.titleKey IN (:titleKeys) AND EXISTS (" +
-            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL " +
+            "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId))",
     )
     suspend fun listExistingActiveTitleKeys(
@@ -878,7 +879,7 @@ interface TitleDao {
      */
     @Query(
         "SELECT t.* FROM titles t " +
-            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY t.lastAddedAt DESC LIMIT :limit",
     )
     fun observeRecentActive(limit: Int): Flow<List<TitleEntity>>
@@ -891,7 +892,7 @@ interface TitleDao {
         "SELECT t.* FROM titles t " +
             "INNER JOIN title_prefs p ON p.titleKey = t.titleKey " +
             "WHERE p.favoriteAt IS NOT NULL AND " +
-            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL) " +
+            "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY p.favoriteAt DESC LIMIT :limit",
     )
     fun observeFavoritesActive(limit: Int): Flow<List<TitleEntity>>
