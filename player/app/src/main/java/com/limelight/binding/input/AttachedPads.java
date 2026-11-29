@@ -1,5 +1,8 @@
 package com.limelight.binding.input;
 
+import com.limelight.headset.Headsets;
+import com.limelight.headset.QuestPlatform;
+
 import java.util.List;
 
 /**
@@ -17,7 +20,7 @@ import java.util.List;
 public final class AttachedPads {
 
     // Meta's USB vendor id, which only its headsets and their controllers use
-    static final int VENDOR_META = 0x2833;
+    static final int VENDOR_META = QuestPlatform.INPUT_VENDOR_ID;
 
     /** One input device as the count sees it. */
     public static final class Device {
@@ -35,7 +38,7 @@ public final class AttachedPads {
 
     /** Whether an input device is the headset's own rather than a pad someone attached. */
     public static boolean headsetOwn(int vendorId) {
-        return vendorId == VENDOR_META;
+        return Headsets.isOwnInputVendor(vendorId);
     }
 
     /** Whether an input device counts as a pad attached. */

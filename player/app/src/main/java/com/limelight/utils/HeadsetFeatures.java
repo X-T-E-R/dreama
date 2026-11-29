@@ -6,6 +6,8 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 
+import com.limelight.headset.Headsets;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -20,10 +22,8 @@ import java.util.Map;
  */
 public final class HeadsetFeatures {
 
-    private static final String[] PREFIXES = {
-            "android.hardware.vr.", "android.hardware.xr.", "android.software.xr.",
-            "oculus.", "com.oculus.", "pvr."
-    };
+    // Every platform's, Android's own, Meta's and PICO's
+    private static final String[] PREFIXES = Headsets.FEATURE_PREFIXES;
 
     private HeadsetFeatures() {
     }

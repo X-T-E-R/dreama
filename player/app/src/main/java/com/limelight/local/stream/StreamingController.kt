@@ -19,6 +19,7 @@ import com.limelight.binding.PlatformBinding
 import com.limelight.binding.crypto.AndroidCryptoProvider
 import com.limelight.computers.ComputerManagerListener
 import com.limelight.computers.ComputerManagerService
+import com.limelight.headset.Headsets
 import com.limelight.local.WebDav
 import com.limelight.local.dlna.CastReceiver
 import com.limelight.local.dlna.NetIface
@@ -28,7 +29,6 @@ import com.limelight.nvstream.http.NvApp
 import com.limelight.nvstream.http.NvHTTP
 import com.limelight.nvstream.http.PairingManager
 import com.limelight.nvstream.wol.WakeOnLanSender
-import com.limelight.preferences.PreferenceConfiguration
 import com.limelight.utils.DesktopLaunch
 import com.limelight.utils.ServerHelper
 import kotlinx.coroutines.CancellationException
@@ -382,8 +382,7 @@ class StreamingController(
     fun checkDecoderCrashRecovery() {
         val tombstone = AndroidPrefsStore.namedPrefs(app, DecoderCrashRecovery.TOMBSTONE_PREFS_NAME)
         val streamingPrefs = AndroidPrefsStore.defaultPrefs(app)
-        val isGen1 = PreferenceConfiguration.isXr2Gen1Headset()
-        val prompt = DecoderCrashRecovery.checkAndPrepare(tombstone, streamingPrefs, isGen1)
+        val prompt = DecoderCrashRecovery.checkAndPrepare(tombstone, streamingPrefs, Headsets.profile())
         if (prompt != null) {
             _crashPrompt.value = prompt
         }
@@ -392,8 +391,7 @@ class StreamingController(
     fun resetStreamingAfterCrash() {
         val tombstone = AndroidPrefsStore.namedPrefs(app, DecoderCrashRecovery.TOMBSTONE_PREFS_NAME)
         val streamingPrefs = AndroidPrefsStore.defaultPrefs(app)
-        val isGen1 = PreferenceConfiguration.isXr2Gen1Headset()
-        DecoderCrashRecovery.resetDefaultsAndClear(tombstone, streamingPrefs, isGen1)
+        DecoderCrashRecovery.resetDefaultsAndClear(tombstone, streamingPrefs, Headsets.profile())
         _crashPrompt.value = null
         _bannerNotice.value = app.getString(R.string.stream_crash_reset_done)
     }

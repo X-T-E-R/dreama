@@ -189,6 +189,21 @@ public class BugReportTest {
     }
 
     @Test
+    public void thePlatformAndModelFollowTheHeadsetLine() {
+        BugReport.Details d = details();
+        d.platform = "Meta Quest";
+        d.headsetModel = "Quest 2, profile xr2-gen1, untested";
+        String text = BugReport.compose("x", "", d);
+        assertTrue(text.contains("headset true\nplatform Meta Quest\n"
+                + "headset model Quest 2, profile xr2-gen1, untested\nruntime Oculus 1.2.3\n"));
+        // Left out where detection has not been asked, as an older caller leaves them
+        String bare = BugReport.compose("x", "", details());
+        assertFalse(bare.contains("platform"));
+        assertFalse(bare.contains("headset model"));
+        assertTrue(bare.contains("headset true\nruntime Oculus 1.2.3\n"));
+    }
+
+    @Test
     public void aFailedVrStartComesStraightAfterTheNote() {
         BugReport.Details d = details();
         d.startFailure = "VR session did not start, 2026-10-01 21:40:00\n"

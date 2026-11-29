@@ -7,6 +7,8 @@ import com.limelight.binding.video.DepthPresets
 import com.limelight.binding.video.EnvironmentIds
 import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
+import com.limelight.headset.HeadsetProfile
+import com.limelight.headset.Headsets
 import com.limelight.preferences.PreferenceConfiguration
 import kotlin.math.roundToInt
 
@@ -354,7 +356,7 @@ data class Depth3dSettingsSnapshot(
     val clickSound: Boolean,
     val fileLog: FileLogMode,
     val rememberSearchHistory: Boolean = true,
-    val isGen1Headset: Boolean,
+    val headset: HeadsetProfile,
     val screenFovDeg: Float = ScreenReadout.clampDistFov(
         ScreenReadout.fovDegFromFlatWidth(actualScreenSizeDm / 10f, actualScreenDistanceDm / 10f),
     ),
@@ -480,9 +482,9 @@ object StreamSettingsMapper {
         customMbps: Int,
     ): Int = bitrateKbpsForPreset(preset, resolution.width, resolution.height, fps.fps, customMbps)
 
-    fun read(store: PrefsStore, isGen1Headset: Boolean): Depth3dSettingsSnapshot {
+    fun read(store: PrefsStore, headset: HeadsetProfile): Depth3dSettingsSnapshot {
         val prefs = store.asSharedPreferences()
-        val cfg = PreferenceConfiguration.readPreferences(prefs, isGen1Headset)
+        val cfg = PreferenceConfiguration.readPreferences(prefs, headset)
 
         val resolution = StreamResolution.fromDimensionsOrNull(cfg.width, cfg.height)
         val fps = StreamFps.fromFpsOrNull(cfg.fps)
@@ -578,7 +580,7 @@ object StreamSettingsMapper {
             clickSound = cfg.vrClickSound,
             fileLog = FileLogMode.fromPref(cfg.fileLogLevel),
             rememberSearchHistory = store.getBoolean(KEY_REMEMBER_SEARCH_HISTORY, true),
-            isGen1Headset = isGen1Headset,
+            headset = headset,
             screenFovDeg = fovDeg,
             screenDiagonalInches = diagInches,
             triggerScreenAdjust = cfg.vrTriggerScreenAdjust,
@@ -625,8 +627,8 @@ object StreamSettingsMapper {
         }
     }
 
-    fun setResolution(store: PrefsStore, resolution: StreamResolution, isGen1: Boolean) {
-        val current = read(store, isGen1)
+    fun setResolution(store: PrefsStore, resolution: StreamResolution, headset: HeadsetProfile) {
+        val current = read(store, headset)
         store.putString(KEY_RESOLUTION, resolution.prefValue)
         if (current.bitratePreset != BitratePreset.CUSTOM) {
             store.putInt(
@@ -636,8 +638,8 @@ object StreamSettingsMapper {
         }
     }
 
-    fun setFps(store: PrefsStore, fps: StreamFps, isGen1: Boolean) {
-        val current = read(store, isGen1)
+    fun setFps(store: PrefsStore, fps: StreamFps, headset: HeadsetProfile) {
+        val current = read(store, headset)
         store.putString(KEY_FPS, fps.prefValue)
         store.putBoolean(KEY_UNLOCK_FPS, fps.fps > 60)
         if (current.bitratePreset != BitratePreset.CUSTOM) {
@@ -648,8 +650,8 @@ object StreamSettingsMapper {
         }
     }
 
-    fun setBitratePreset(store: PrefsStore, preset: BitratePreset, isGen1: Boolean) {
-        val current = read(store, isGen1)
+    fun setBitratePreset(store: PrefsStore, preset: BitratePreset, headset: HeadsetProfile) {
+        val current = read(store, headset)
         store.putString(KEY_BITRATE_PRESET, preset.prefValue)
         val kbps = bitrateKbpsForPreset(preset, current.actualWidth, current.actualHeight, current.actualFps, current.bitrateMbps)
         store.putInt(KEY_BITRATE_KBPS, kbps)
@@ -907,7 +909,7 @@ object StreamSettingsMapper {
     /** Java-friendly helper for the in-VR Stream quick menu tab. */
     @JvmStatic
     fun readVrStreamCells(context: Context): IntArray {
-        val snap = read(AndroidPrefsStore.defaultPrefs(context), PreferenceConfiguration.isXr2Gen1Headset())
+        val snap = read(AndroidPrefsStore.defaultPrefs(context), Headsets.profile())
         val resCell = snap.resolution?.ordinal ?: -1
         val bitrateCell = when (snap.bitratePreset) {
             BitratePreset.SMOOTH -> 0
@@ -924,7 +926,7 @@ object StreamSettingsMapper {
         setResolution(
             AndroidPrefsStore.defaultPrefs(context),
             StreamResolution.fromCellIndex(cell),
-            PreferenceConfiguration.isXr2Gen1Headset(),
+            Headsets.profile(),
         )
     }
 
@@ -933,7 +935,7 @@ object StreamSettingsMapper {
         setBitratePreset(
             AndroidPrefsStore.defaultPrefs(context),
             BitratePreset.fromVrQuickCell(cell),
-            PreferenceConfiguration.isXr2Gen1Headset(),
+            Headsets.profile(),
         )
     }
 
@@ -964,7 +966,7 @@ object DecoderCrashRecovery {
     fun checkAndPrepare(
         tombstone: PrefsStore,
         streamingPrefs: PrefsStore,
-        isGen1: Boolean,
+        headset: HeadsetProfile,
     ): CrashRecoveryPrompt? {
         val crashCount = tombstone.getInt(KEY_CRASH_COUNT, 0)
         val lastNotified = tombstone.getInt(KEY_LAST_NOTIFIED, 0)
@@ -975,7 +977,7 @@ object DecoderCrashRecovery {
             // M3: Run auto-reset at most once per crash count even across repeated onStart() calls
             // before the user dismisses the recovery card.
             if (tombstone.getInt(KEY_LAST_AUTO_RESET, 0) != crashCount) {
-                PreferenceConfiguration.resetStreamingSettings(streamingPrefs.asSharedPreferences(), isGen1)
+                PreferenceConfiguration.resetStreamingSettings(streamingPrefs.asSharedPreferences(), headset)
                 tombstone.putInt(KEY_LAST_AUTO_RESET, crashCount)
             }
             CrashRecoveryPrompt(crashCount = crashCount, autoResetApplied = true)
@@ -987,9 +989,9 @@ object DecoderCrashRecovery {
     fun resetDefaultsAndClear(
         tombstone: PrefsStore,
         streamingPrefs: PrefsStore,
-        isGen1: Boolean,
+        headset: HeadsetProfile,
     ) {
-        PreferenceConfiguration.resetStreamingSettings(streamingPrefs.asSharedPreferences(), isGen1)
+        PreferenceConfiguration.resetStreamingSettings(streamingPrefs.asSharedPreferences(), headset)
         tombstone.putInt(KEY_CRASH_COUNT, 0)
         tombstone.putInt(KEY_LAST_NOTIFIED, 0)
         tombstone.putInt(KEY_LAST_AUTO_RESET, 0)

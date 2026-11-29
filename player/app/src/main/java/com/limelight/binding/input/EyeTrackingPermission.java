@@ -9,6 +9,10 @@ import android.os.Build;
 import android.text.TextUtils;
 
 import com.limelight.FileLog;
+import com.limelight.headset.GenericOpenXrPlatform;
+import com.limelight.headset.Headsets;
+import com.limelight.headset.PicoPlatform;
+import com.limelight.headset.QuestPlatform;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -28,18 +32,17 @@ import java.util.List;
  */
 public final class EyeTrackingPermission {
 
-    public static final String META = "com.oculus.permission.EYE_TRACKING";
-    public static final String PICO = "com.picovr.permission.EYE_TRACKING";
+    public static final String META = QuestPlatform.EYE_TRACKING_PERMISSION;
+    public static final String PICO = PicoPlatform.EYE_TRACKING_PERMISSION;
     // Android XR's name for gaze as an input, the one XR_EXT_eye_gaze_interaction wants
-    public static final String ANDROID_XR = "android.permission.EYE_TRACKING_FINE";
-    static final String[] NAMES = { META, PICO, ANDROID_XR };
+    public static final String ANDROID_XR = GenericOpenXrPlatform.EYE_TRACKING_PERMISSION;
+    // Every platform's, whichever this is: only those the system here defines
+    // as runtime permissions are ever asked for
+    static final String[] NAMES = Headsets.EYE_TRACKING_PERMISSIONS;
 
     // The system feature each platform declares for eye tracking, the same
-    // three the manifest lists
-    static final String[] FEATURES = {
-            "oculus.software.eye_tracking", "pvr.software.eyetracking",
-            "android.hardware.xr.input.eye_tracking"
-    };
+    // ones the manifest lists
+    static final String[] FEATURES = Headsets.EYE_TRACKING_FEATURES;
 
     /** Whether the system declares a feature: the PackageManager, or a test's own set. */
     interface Features {

@@ -3,6 +3,7 @@ package com.limelight.preferences;
 import android.content.SharedPreferences;
 
 import com.limelight.binding.video.XrShared;
+import com.limelight.headset.HeadsetProfile;
 
 import org.junit.Test;
 
@@ -20,8 +21,8 @@ public class DepthRatePrefsTest {
     @Test
     public void theStartingRatesAreWhatTheCadencesGave() {
         // Every third frame of 60 fps, and every sixth of a Gen 1 headset's 72
-        assertEquals(20, PreferenceConfiguration.DEFAULT_VR_DEPTH_RATE);
-        assertEquals(12, PreferenceConfiguration.GEN1_DEPTH_RATE);
+        assertEquals(20, HeadsetProfile.STANDARD.defaultDepthRate);
+        assertEquals(12, HeadsetProfile.XR2_GEN1.defaultDepthRate);
         assertEquals(5, XrShared.DEPTH_RATE_MIN);
         assertEquals(45, XrShared.DEPTH_RATE_MAX);
     }
@@ -77,15 +78,15 @@ public class DepthRatePrefsTest {
     @Test
     public void theStoredRateIsReadInRange() {
         FakePrefs prefs = new FakePrefs();
-        assertEquals(20, PreferenceConfiguration.storedDepthRate(prefs, false));
-        assertEquals(12, PreferenceConfiguration.storedDepthRate(prefs, true));
+        assertEquals(20, PreferenceConfiguration.storedDepthRate(prefs, HeadsetProfile.STANDARD));
+        assertEquals(12, PreferenceConfiguration.storedDepthRate(prefs, HeadsetProfile.XR2_GEN1));
         prefs.values.put("seekbar_vr_inference_cadence", 30);
-        assertEquals(30, PreferenceConfiguration.storedDepthRate(prefs, false));
-        assertEquals(30, PreferenceConfiguration.storedDepthRate(prefs, true));
+        assertEquals(30, PreferenceConfiguration.storedDepthRate(prefs, HeadsetProfile.STANDARD));
+        assertEquals(30, PreferenceConfiguration.storedDepthRate(prefs, HeadsetProfile.XR2_GEN1));
         prefs.values.put("seekbar_vr_inference_cadence", 2);
-        assertEquals(5, PreferenceConfiguration.storedDepthRate(prefs, false));
+        assertEquals(5, PreferenceConfiguration.storedDepthRate(prefs, HeadsetProfile.STANDARD));
         prefs.values.put("seekbar_vr_inference_cadence", 90);
-        assertEquals(45, PreferenceConfiguration.storedDepthRate(prefs, false));
+        assertEquals(45, PreferenceConfiguration.storedDepthRate(prefs, HeadsetProfile.STANDARD));
     }
 
     @Test

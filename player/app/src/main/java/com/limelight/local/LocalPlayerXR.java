@@ -363,7 +363,7 @@ public class LocalPlayerXR extends Activity
         initPaletteForIntent(getIntent(), false);
 
         SubtitleDefaultLang prefSubLang = PaletteStore.readGlobal(
-                globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
+                globalPaletteStore, com.limelight.headset.Headsets.profile()).getSubtitleDefaultLang();
         trackSelector = createTrackSelector(appContext, prefSubLang);
 
         boolean alignEligibleAtLaunch = AlignedDepthRenderersFactory.isEligibleAtLaunch(
@@ -2849,7 +2849,7 @@ public class LocalPlayerXR extends Activity
         String uriStr = intent != null && intent.getData() != null ? intent.getData().toString() : null;
         final String key = PaletteStore.videoKey(srcId, itemId, uriStr);
         final GlobalPaletteSettings global = PaletteStore.readGlobal(
-                globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset());
+                globalPaletteStore, com.limelight.headset.Headsets.profile());
         final VideoPaletteOverrides video = PaletteStore.readVideoOverrides(videoPaletteStore, key);
         final PaletteStrings strings = buildPaletteStrings();
         final boolean qualityRow = PluginHostGuards.isPluginSource(sourceKind);
@@ -3344,7 +3344,7 @@ public class LocalPlayerXR extends Activity
         DefaultTrackSelector ts = trackSelector;
         if (ts != null && globalPaletteStore != null) {
             SubtitleDefaultLang prefLang = PaletteStore.readGlobal(
-                    globalPaletteStore, PreferenceConfiguration.isXr2Gen1Headset()).getSubtitleDefaultLang();
+                    globalPaletteStore, com.limelight.headset.Headsets.profile()).getSubtitleDefaultLang();
             applyPreferredSubtitleLanguage(ts, prefLang);
         }
     }
