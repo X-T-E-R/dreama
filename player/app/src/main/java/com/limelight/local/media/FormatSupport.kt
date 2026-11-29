@@ -48,12 +48,53 @@ object ContainerSupport {
         return s.substring(dot + 1).lowercase(Locale.ROOT)
     }
 
+    /**
+     * MPEG-TS by extension only: a TypeScript source is a .ts too, and a code
+     * repository on a share holds thousands of them. These names are looked
+     * into on opening ([requirePlayable]) and listed only from a size up
+     * ([isVideoFile]).
+     */
+    private val TS_NAMES = setOf("ts", "tp", "trp")
+
+    /**
+     * The size from which a .ts/.tp/.trp is listed as a video whatever its
+     * exact length. A transport stream of even a couple of seconds is larger
+     * (2 s at 2 Mbit/s is 500 KB); a TypeScript source almost never is. A
+     * smaller one is listed when it is a whole number of 188- or 192-byte
+     * packets, as a short clip cut by a recorder or an editor is; about one
+     * TypeScript source in a hundred is too, and gets 「这不是视频文件」 on
+     * opening rather than a container error.
+     */
+    const val MIN_TS_BYTES = 512L * 1024
+
+    /** What opening a file that is a video only by its name says. */
+    const val NOT_A_VIDEO = "这不是视频文件"
+
     /** Whether a file is listed as a video: one the player opens, or one it says it cannot. */
     @JvmStatic
     fun isVideoName(name: String?): Boolean {
         val ext = extensionOf(name) ?: return false
         return ext in PLAYABLE || ext in UNSUPPORTED
     }
+
+    /**
+     * As [isVideoName], for a listing that knows the file's size: a
+     * .ts/.tp/.trp under [MIN_TS_BYTES] that is not a whole number of
+     * packets, an empty one, or a TypeScript declaration file (.d.ts), is not
+     * listed. [sizeBytes] below 0 is a size the listing did not give, and the
+     * name alone decides.
+     */
+    @JvmStatic
+    fun isVideoFile(name: String?, sizeBytes: Long): Boolean {
+        if (!isVideoName(name)) return false
+        if (extensionOf(name) !in TS_NAMES) return true
+        if (name!!.substringAfterLast('/').lowercase(Locale.ROOT).endsWith(".d.ts")) return false
+        if (sizeBytes < 0 || sizeBytes >= MIN_TS_BYTES) return true
+        return sizeBytes > 0 && (sizeBytes % TS_PACKET == 0L || sizeBytes % M2TS_PACKET == 0L)
+    }
+
+    private const val TS_PACKET = 188L
+    private const val M2TS_PACKET = 192L
 
     /** The format's name if the player cannot open this file ("RMVB"), else null. */
     @JvmStatic
@@ -84,10 +125,22 @@ object ContainerSupport {
      * makes the file unsupported. A read that fails (the source is down, it
      * timed out, it wants signing in again) is not a verdict on the format: it
      * is thrown on as it came, for the source to report as its own failure.
+     *
+     * A .ts/.tp/.trp is looked at too, since a TypeScript source has the same
+     * name: a head that was read and is no container the player opens (an
+     * empty one included) is [NOT_A_VIDEO]. No head at all plays, as the name
+     * says.
      */
     @JvmStatic
     fun requirePlayable(nameOrUrl: String?, head: () -> ByteArray?) {
-        unsupportedFormat(nameOrUrl)?.let { requireSniffed(it, head) }
+        val ext = extensionOf(nameOrUrl) ?: return
+        UNSUPPORTED[ext]?.let { return requireSniffed(it, head) }
+        if (ext in TS_NAMES) {
+            val b = head() ?: return
+            if (ContainerSniffer.playable(b) == null) {
+                throw UnsupportedFormatException("MPEG-TS", NOT_A_VIDEO, notAVideo = true)
+            }
+        }
     }
 
     /** The second half of [requirePlayable], for a file already known to be named as [formatName]. */
@@ -107,9 +160,14 @@ object ContainerSupport {
 
 /**
  * The file can be listed but not played (see [ContainerSupport]). The message
- * is what the user is shown: 「暂不支持 RMVB 格式」.
+ * is what the user is shown: 「暂不支持 RMVB 格式」, or 「这不是视频文件」
+ * ([notAVideo]) for one that is a video only by its name.
  */
-class UnsupportedFormatException(val formatName: String, message: String) : Exception(message)
+class UnsupportedFormatException(
+    val formatName: String,
+    message: String,
+    val notAVideo: Boolean = false,
+) : Exception(message)
 
 /** Short names for codecs, as track labels and error messages show them. */
 object CodecNames {

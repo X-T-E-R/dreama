@@ -20,7 +20,8 @@ import kotlin.coroutines.resumeWithException
  */
 class WebDavSource(
     private val server: WebDav.Server,
-    // A file's first bytes, read only when one whose name the player cannot open is played
+    // A file's first bytes, read only when one whose name the player cannot open is played,
+    // or a .ts that may be a TypeScript source
     private val head: (String) -> ByteArray? = { WebDav.readHead(server, it, ContainerSniffer.HEAD_BYTES) },
 ) : MediaSource, ReachabilityProbe {
 

@@ -83,6 +83,17 @@ class SmbLoadRetryTest {
     }
 
     @Test
+    fun aHostNameThatDoesNotResolveIsNotRetried() {
+        // Was ten seconds of Media3 retries before the error showed
+        val e = openFailure(SmbFailure.HOST_NOT_FOUND)
+        assertEquals(C.TIME_UNSET, retryDelay(e))
+        // Still the 重试 kind of error, with the host-not-found sentence
+        val unavailable = (e as DataSourceException).cause as SmbUnavailableException
+        assertEquals(SmbFailure.HOST_NOT_FOUND, unavailable.failure)
+        assertTrue(unavailable.cause is SmbNotRetriableException)
+    }
+
+    @Test
     fun aSourceThatWasRemovedIsNotRetried() {
         val e = openFailure(SmbFailure.AUTH_FAILED, resolve = { null })
         assertEquals(C.TIME_UNSET, retryDelay(e))
@@ -92,8 +103,8 @@ class SmbLoadRetryTest {
     @Test
     fun networkTroubleIsStillRetried() {
         for (failure in listOf(
-            SmbFailure.HOST_UNREACHABLE, SmbFailure.HOST_NOT_FOUND, SmbFailure.TIMEOUT,
-            SmbFailure.CONNECTION_LOST, SmbFailure.SESSION_EXPIRED, SmbFailure.PROTOCOL,
+            SmbFailure.HOST_UNREACHABLE, SmbFailure.TIMEOUT, SmbFailure.CONNECTION_LOST,
+            SmbFailure.SESSION_EXPIRED, SmbFailure.PROTOCOL, SmbFailure.FILE_IN_USE,
         )) {
             val e = openFailure(failure)
             assertNotEquals(failure.name, C.TIME_UNSET, retryDelay(e))
@@ -131,5 +142,109 @@ class SmbLoadRetryTest {
         runCatching { SmbjFileOpener(pool).open(cfg, path) }
         runCatching { SmbFs.list(cfg, "/电影", pool) }
         assertEquals(1, server.sessionSetups.get())
+    }
+
+    /**
+     * The reviewer's case, end to end: a share named `nas-box.local` plays, the Wi-Fi drops for
+     * 2 s (connections cut, connects refused, mDNS and DNS silent) and comes back. Media3's
+     * retries meanwhile hear "unreachable", never "no such host", and the film plays on from
+     * the byte it was at without an error.
+     */
+    @Test
+    fun aWifiDropOnANamedHostRecoversByItself() {
+        val content = fakeContent(3 * 1024 * 1024)
+        val server = FakeSmb2Server(files = mapOf(path to content)).also { servers += it }
+        val link = DroppableLink(server.port)
+        val networkUp = java.util.concurrent.atomic.AtomicBoolean(true)
+        val lookups = java.util.concurrent.atomic.AtomicInteger()
+        val lookupsWhileDown = java.util.concurrent.atomic.AtomicInteger()
+        val resolver = SmbHostResolver(
+            mdns = {
+                lookups.incrementAndGet()
+                if (networkUp.get()) java.net.InetAddress.getLoopbackAddress() else null.also { lookupsWhileDown.incrementAndGet() }
+            },
+            dns = { throw java.net.UnknownHostException(it) },
+        )
+        val pool = SmbClientPool(connectTimeoutMs = 2_000, requestTimeoutMs = 4_000, resolver = resolver).also { pools += it }
+        val cfg = TEST_CFG.copy(host = "nas-box.local", port = link.port)
+        val factory = SmbDataSource.Factory({ cfg }, SmbjFileOpener(pool))
+        val uri = Uri.parse(cfg.urlFor(path))
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        val failures = ArrayList<SmbFailure>()
+
+        try {
+            var ds = factory.createDataSource().apply { open(DataSpec(uri)) }
+            var errors = 0
+            var dropped = false
+            val t0 = System.nanoTime()
+            while (out.size() < content.size) {
+                if (!dropped && out.size() >= 1024 * 1024) {
+                    dropped = true
+                    networkUp.set(false)
+                    link.drop()
+                    Thread({
+                        Thread.sleep(2_000)
+                        link.restore()
+                        networkUp.set(true)
+                    }, "network-back").apply { isDaemon = true }.start()
+                }
+                val n = try {
+                    ds.read(buf, 0, buf.size)
+                } catch (e: IOException) {
+                    // What Media3's Loader does: ask the policy, wait, open again where it was
+                    var failed: IOException? = e
+                    while (failed != null) {
+                        errors++
+                        failures += when (val c = failed.cause) {
+                            is SmbUnavailableException -> c.failure
+                            is SmbSetupException -> c.failure
+                            else -> SmbErrors.classify(failed)
+                        }
+                        val delay = retryDelay(failed, errors)
+                        if (delay == C.TIME_UNSET) throw AssertionError("the playback failed after ${failures}", failed)
+                        Thread.sleep(delay)
+                        runCatching { ds.close() }
+                        ds = factory.createDataSource()
+                        failed = try {
+                            ds.open(DataSpec.Builder().setUri(uri).setPosition(out.size().toLong()).build())
+                            null
+                        } catch (again: IOException) {
+                            again
+                        }
+                    }
+                    continue
+                }
+                if (n == C.RESULT_END_OF_INPUT) break
+                out.write(buf, 0, n)
+                assertTrue("still not playing 10 s later", System.nanoTime() - t0 < 10_000_000_000L)
+            }
+            ds.close()
+        } finally {
+            link.close()
+        }
+        assertTrue("the drop was felt", failures.isNotEmpty())
+        assertTrue("names were asked for while the network was down", lookupsWhileDown.get() > 0)
+        assertTrue("never 找不到这台主机: $failures", SmbFailure.HOST_NOT_FOUND !in failures)
+        assertTrue(java.util.Arrays.equals(content, out.toByteArray()))
+    }
+
+    /** A name that has never resolved is a typo: the first open fails the playback, at once. */
+    @Test
+    fun aNameThatNeverResolvedFailsOnTheFirstAttempt() {
+        val resolver = SmbHostResolver(mdns = { null }, dns = { throw java.net.UnknownHostException(it) })
+        val pool = SmbClientPool(connectTimeoutMs = 2_000, requestTimeoutMs = 4_000, resolver = resolver).also { pools += it }
+        val cfg = TEST_CFG.copy(host = "nas-typo.local", port = 445)
+        val t0 = System.nanoTime()
+        val e = try {
+            SmbDataSource.Factory({ cfg }, SmbjFileOpener(pool)).createDataSource().open(DataSpec(Uri.parse(cfg.urlFor(path))))
+            fail("nothing to connect to")
+            return
+        } catch (e: IOException) {
+            e
+        }
+        assertTrue(System.nanoTime() - t0 < 1_000_000_000L)
+        assertEquals(C.TIME_UNSET, retryDelay(e))
+        assertEquals(SmbFailure.HOST_NOT_FOUND, ((e as DataSourceException).cause as SmbUnavailableException).failure)
     }
 }

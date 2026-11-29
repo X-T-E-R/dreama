@@ -2093,6 +2093,7 @@ public class LocalPlayerXR extends Activity
     // few times a second while it shows. Each round also tells a casting
     // phone where the player is, and ticks plugin expiry refresh / progress reports.
     private void tickBar() {
+        if (audioRetry.quietRanOut()) events.onPlaybackStateChanged(Player.STATE_BUFFERING); // a stall after all
         main.removeCallbacks(barTick);
         ExoPlayer p = player;
         if (p == null) {

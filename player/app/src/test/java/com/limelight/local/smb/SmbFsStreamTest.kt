@@ -154,7 +154,7 @@ class SmbFsStreamTest {
         val opener = FakeOpener(mapOf(film to small, "/空.wmv" to ByteArray(0)))
         assertArrayEquals(small, SmbFs.readHead(TEST_CFG, film, 4096, opener))
         assertEquals(listOf(0L to 1_000), opener.opened[0].requests.toList())
-        assertNull(SmbFs.readHead(TEST_CFG, "/空.wmv", 4096, opener))
+        assertArrayEquals(ByteArray(0), SmbFs.readHead(TEST_CFG, "/空.wmv", 4096, opener))
         assertTrue(opener.opened[1].requests.isEmpty())
         assertTrue(opener.opened.all { it.closed.get() })
     }

@@ -7,6 +7,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -140,6 +141,87 @@ class SmbClientPoolFakeServerTest {
     }
 
     @Test
+    fun anAddressThatCouldNotBeReachedIsLookedUpAgain() {
+        val lookups = AtomicInteger()
+        val loopback = java.net.InetAddress.getLoopbackAddress()
+        val resolver = SmbHostResolver(mdns = { lookups.incrementAndGet(); loopback }, dns = { throw java.net.UnknownHostException(it) })
+        val pool = SmbClientPool(connectTimeoutMs = 2_000, requestTimeoutMs = 4_000, resolver = resolver).also { pools += it }
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+        val cfg = cfg(closedPort).copy(host = "nas-box.local")
+        repeat(2) { assertEquals(SmbFailure.HOST_UNREACHABLE, failureOf { pool.acquire(cfg).close() }) }
+        assertEquals("a refused connect drops the remembered address", 2, lookups.get())
+
+        // One that connects stays remembered
+        val server = server()
+        pool.acquire(cfg(server.port).copy(host = "nas-box.local")).close()
+        pool.closeAll()
+        pool.acquire(cfg(server.port).copy(host = "nas-box.local")).close()
+        assertEquals(3, lookups.get())
+    }
+
+    @Test
+    fun aStaleRememberedAddressIsLookedUpOnceMoreBeforeReporting() {
+        val server = server()
+        val lookups = AtomicInteger()
+        // The address the name had (nothing listens on the IPv6 loopback at this port), then
+        // the one it has now, as after a new DHCP lease or on another network
+        var answer: java.net.InetAddress = java.net.InetAddress.getByName("::1")
+        val resolver = SmbHostResolver(mdns = { lookups.incrementAndGet(); answer }, dns = { throw java.net.UnknownHostException(it) })
+        val pool = SmbClientPool(connectTimeoutMs = 2_000, requestTimeoutMs = 4_000, resolver = resolver).also { pools += it }
+        val cfg = cfg(server.port).copy(host = "nas-box.local")
+        resolver.resolve(cfg.host)
+        answer = java.net.InetAddress.getLoopbackAddress()
+
+        // The remembered address is refused: one fresh lookup, and its answer connects, no error
+        pool.acquire(cfg).close()
+        assertEquals(2, lookups.get())
+        assertEquals(1, server.connections.get())
+
+        // A fresh lookup that answers the same unreachable address reports it, after one more ask
+        pool.closeAll()
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+        val gone = cfg(closedPort).copy(host = "nas-box.local")
+        assertEquals(SmbFailure.HOST_UNREACHABLE, failureOf { pool.acquire(gone).close() })
+        assertEquals(3, lookups.get())
+    }
+
+    @Test
+    fun anInterruptWhileAnotherThreadConnectsIsACancellation() {
+        // A server that takes the connection and never answers NEGOTIATE: the first thread is
+        // stuck connecting, the second waits for it to finish with the same server
+        val silent = java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())
+        val accepted = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
+        Thread({ while (!silent.isClosed) runCatching { accepted += silent.accept() } }, "silent-smb").apply { isDaemon = true }.start()
+        val pool = pool(requestTimeoutMs = 10_000)
+        val cfg = cfg(silent.localPort)
+        try {
+            val first = Thread { runCatching { pool.acquire(cfg).close() } }.apply { start() }
+            val t0 = System.nanoTime()
+            while (accepted.isEmpty() && System.nanoTime() - t0 < TimeUnit.SECONDS.toNanos(3)) Thread.sleep(5)
+            assertEquals(1, accepted.size)
+
+            val result = AtomicReference<Throwable?>()
+            val second = Thread { result.set(runCatching { pool.acquire(cfg).close() }.exceptionOrNull()) }.apply { start() }
+            Thread.sleep(200)
+            assertTrue("waiting for the other connect", second.isAlive)
+            val t1 = System.nanoTime()
+            second.interrupt()
+            second.join(5_000)
+            val ms = (System.nanoTime() - t1) / 1_000_000
+            val e = result.get()
+            assertTrue("ended ${ms}ms after the interrupt: ${e?.javaClass?.simpleName}", e is InterruptedIOException)
+            assertTrue(ms < 1_000)
+            assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(e!!))
+            assertEquals("no second connection", 1, accepted.size)
+            first.interrupt()
+            first.join(5_000)
+        } finally {
+            silent.close()
+            accepted.forEach { runCatching { it.close() } }
+        }
+    }
+
+    @Test
     fun withoutMultiCreditAReadIsOneCreditWhateverTheServerAdvertises() {
         // SMB 2.0.2 offering an 8 MiB MaxReadSize: smbj still puts at most 64 KiB on the wire
         val s202 = server(dialect = 0x0202, maxRead = 8 * 1024 * 1024)
@@ -246,9 +328,54 @@ class SmbClientPoolFakeServerTest {
 
     }
 
-    private fun awaitClosed(server: FakeSmb2Server) {
+    @Test
+    fun twentyOpensInterruptedWhileTheServerOpensTheFileLeaveNoHandleOpen() {
+        // Each CREATE is interrupted after it reached the server and before its answer: the file
+        // is open there, so a caller that just gave up would leave a handle for every seek
+        val path = "/电影/a.mkv"
+        val server = FakeSmb2Server(files = mapOf(path to ByteArray(100_000))).also { servers += it }
+        val pool = pool()
+        val cfg = cfg(server.port)
+        val opener = SmbjFileOpener(pool)
+        opener.open(cfg, path).close() // logged in already, as when a seek reopens the file
+        awaitClosed(server)
+        val logins = server.sessionSetups.get()
+        server.createDelayMs = 250
+
+        var slowest = 0L
+        repeat(20) { i ->
+            val received = server.createsReceived.get()
+            val result = AtomicReference<Throwable?>()
+            val t = Thread { result.set(runCatching { opener.open(cfg, path).close() }.exceptionOrNull()) }
+            t.start()
+            val t0 = System.nanoTime()
+            while (server.createsReceived.get() == received && System.nanoTime() - t0 < TimeUnit.SECONDS.toNanos(3)) {
+                Thread.sleep(1)
+            }
+            assertEquals("CREATE $i reached the server", received + 1, server.createsReceived.get())
+            val t1 = System.nanoTime()
+            t.interrupt()
+            t.join(5_000)
+            slowest = maxOf(slowest, (System.nanoTime() - t1) / 1_000_000)
+            val e = result.get()
+            assertTrue("open $i: ${e?.javaClass?.simpleName}", e is InterruptedIOException)
+            assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(e!!))
+        }
+        // The caller returned before the answer came, not after it
+        assertTrue("an interrupted open waited ${slowest}ms", slowest < 200)
+        awaitClosed(server, waitMs = 10_000)
+        assertEquals(21, server.creates.get())
+        // Closed on the session already open: no new login, no second connection
+        assertEquals(logins, server.sessionSetups.get())
+        assertEquals(1, server.connections.get())
+        server.createDelayMs = 0
+        opener.open(cfg, path).close()
+        awaitClosed(server)
+    }
+
+    private fun awaitClosed(server: FakeSmb2Server, waitMs: Long = 3_000) {
         val t0 = System.nanoTime()
-        while (server.openFiles > 0 && System.nanoTime() - t0 < TimeUnit.SECONDS.toNanos(3)) Thread.sleep(10)
+        while (server.openFiles > 0 && System.nanoTime() - t0 < TimeUnit.MILLISECONDS.toNanos(waitMs)) Thread.sleep(10)
         assertEquals("handles still open on the server", 0, server.openFiles)
     }
 }

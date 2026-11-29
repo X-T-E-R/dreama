@@ -46,6 +46,9 @@ import java.util.List;
  *   <li>the container's default flag;
  *   <li>a main track (or one with no role) before commentary or a description;
  *   <li>the system language;
+ *   <li>within {@link Parameters#maxAudioChannelCount} and
+ *       {@link Parameters#maxAudioBitrate}, where Media3 has them too (one
+ *       beyond them only with {@link Parameters#exceedAudioConstraintsIfNecessary});
  *   <li>more channels, up to {@value #MAX_RANKED_CHANNELS} (7.1): 5.1 and 7.1
  *       before 2.0, before mono; more than 7.1 ranks as 7.1, as it is folded
  *       into it;
@@ -55,10 +58,11 @@ import java.util.List;
  *   <li>the higher bitrate, then the higher sample rate, then the first.
  * </ol>
  *
- * <p>Media3's own pick stands when it is the same track (so an adaptive
- * selection within a group, which only Media3 builds, is kept); otherwise the
- * pick here is taken as a fixed selection. It is made with the tracks, before
- * anything is rendered, so the track never switches audibly.
+ * <p>The rule picks the group; within it, Media3's own selection stands when
+ * it holds the track picked here, so an adaptive selection (an HLS or DASH
+ * rendition with several bitrates, which only Media3 builds) stays adaptive.
+ * Otherwise the pick here is taken as a fixed selection. It is made with the
+ * tracks, before anything is rendered, so the track never switches audibly.
  */
 @OptIn(markerClass = UnstableApi.class)
 public class LocalTrackSelector extends DefaultTrackSelector {
@@ -109,10 +113,42 @@ public class LocalTrackSelector extends DefaultTrackSelector {
         if (best == null) {
             return media3;
         }
-        if (media3 != null && media3.first.group == best.group && contains(media3.first.tracks, best.track)) {
+        if (holds(media3, best)) {
             return media3;
         }
+        if (best.group.length > 1) {
+            // Media3's selection within the chosen group alone: adaptive where Media3 would adapt it
+            Pair<ExoTrackSelection.Definition, Integer> within = super.selectAudioTrack(mappedTrackInfo,
+                    onlyGroup(mappedTrackInfo, rendererFormatSupports, best.group),
+                    rendererMixedMimeTypeAdaptationSupports, params);
+            if (holds(within, best)) {
+                return within;
+            }
+        }
         return Pair.create(new ExoTrackSelection.Definition(best.group, best.track), best.renderer);
+    }
+
+    /** Whether a selection is of the rank's group and holds its track. */
+    private static boolean holds(@Nullable Pair<ExoTrackSelection.Definition, Integer> selection, Rank rank) {
+        return selection != null && selection.second == rank.renderer && selection.first.group == rank.group
+                && contains(selection.first.tracks, rank.track);
+    }
+
+    /** The audio renderers' format supports with every track outside the group unsupported. */
+    private static int[][][] onlyGroup(MappedTrackInfo mappedTrackInfo, int[][][] supports, TrackGroup group) {
+        int[][][] only = supports.clone();
+        for (int r = 0; r < mappedTrackInfo.getRendererCount(); r++) {
+            if (mappedTrackInfo.getRendererType(r) != C.TRACK_TYPE_AUDIO) {
+                continue;
+            }
+            TrackGroupArray groups = mappedTrackInfo.getTrackGroups(r);
+            only[r] = new int[supports[r].length][];
+            for (int g = 0; g < supports[r].length; g++) {
+                only[r][g] = g < groups.length && groups.get(g) == group
+                        ? supports[r][g] : new int[supports[r][g].length]; // C.FORMAT_UNSUPPORTED_TYPE
+            }
+        }
+        return only;
     }
 
     private static boolean contains(int[] tracks, int track) {
@@ -138,6 +174,7 @@ public class LocalTrackSelector extends DefaultTrackSelector {
         private final boolean withinCapabilities;
         private final int languageIndex;
         private final int languageScore;
+        private final boolean withinConstraints;
         private final boolean isDefault;
         private final boolean isMain;
         private final int systemLanguageIndex;
@@ -148,7 +185,7 @@ public class LocalTrackSelector extends DefaultTrackSelector {
         private final int sampleRate;
 
         private Rank(int renderer, TrackGroup group, int track, boolean withinCapabilities, int[] language,
-                     int[] systemLanguage) {
+                     boolean withinConstraints, int[] systemLanguage) {
             Format format = group.getFormat(track);
             this.renderer = renderer;
             this.group = group;
@@ -156,6 +193,7 @@ public class LocalTrackSelector extends DefaultTrackSelector {
             this.withinCapabilities = withinCapabilities;
             languageIndex = language[0];
             languageScore = language[1];
+            this.withinConstraints = withinConstraints;
             isDefault = (format.selectionFlags & C.SELECTION_FLAG_DEFAULT) != 0;
             isMain = format.roleFlags == 0 || (format.roleFlags & C.ROLE_FLAG_MAIN) != 0;
             systemLanguageIndex = systemLanguage[0];
@@ -186,7 +224,7 @@ public class LocalTrackSelector extends DefaultTrackSelector {
             return new Rank(renderer, group, track,
                     RendererCapabilities.isFormatSupported(support, /* allowExceedsCapabilities= */ false),
                     bestLanguage(format, params.preferredAudioLanguages.toArray(new String[0])),
-                    bestLanguage(format, systemLanguages));
+                    withinConstraints, bestLanguage(format, systemLanguages));
         }
 
         /** The first of the languages the format's matches, and how well: {index, score}. */
@@ -209,6 +247,7 @@ public class LocalTrackSelector extends DefaultTrackSelector {
             if (c == 0) c = Boolean.compare(isMain, o.isMain);
             if (c == 0) c = Integer.compare(o.systemLanguageIndex, systemLanguageIndex);
             if (c == 0) c = Integer.compare(systemLanguageScore, o.systemLanguageScore);
+            if (c == 0) c = Boolean.compare(withinConstraints, o.withinConstraints);
             if (c == 0) c = Integer.compare(channels, o.channels);
             if (c == 0) c = Integer.compare(codec, o.codec);
             if (c == 0) c = Integer.compare(bitrate, o.bitrate);
