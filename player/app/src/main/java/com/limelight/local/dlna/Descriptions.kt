@@ -25,11 +25,15 @@ object Descriptions {
     const val DEVICE_TYPE = "urn:schemas-upnp-org:device:MediaRenderer:1"
     const val DESCRIPTION_PATH = "/dlna/description.xml"
 
-    /** What the receiver says it takes. Specific types first for senders that check, then anything. */
+    /**
+     * What the receiver says it takes. Specific types first for senders that check, then anything.
+     * No WMV: there is no ASF extractor, so a sender that can transcode should.
+     * video/vnd.dlna.mpeg-tts is MPEG-TS with 192-byte timestamped packets (.m2ts).
+     */
     val SINK_PROTOCOL_INFO = listOf(
         "video/mp4", "video/x-flv", "video/flv", "application/x-mpegURL", "application/vnd.apple.mpegurl",
         "video/x-mpegurl", "application/dash+xml", "video/x-matroska", "video/webm", "video/mp2t",
-        "video/MP2T", "video/mpeg", "video/quicktime", "video/3gpp", "video/x-ms-wmv", "video/avi",
+        "video/MP2T", "video/vnd.dlna.mpeg-tts", "video/mpeg", "video/quicktime", "video/3gpp", "video/avi",
         "audio/mpeg", "audio/mp4", "audio/aac", "audio/x-flac", "audio/flac", "audio/wav",
     ).joinToString(",") { "http-get:*:$it:*" } + ",http-get:*:*:*"
 

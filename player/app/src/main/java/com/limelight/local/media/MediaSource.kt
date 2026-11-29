@@ -32,3 +32,16 @@ interface MediaSource {
         const val ROOT = ""
     }
 }
+
+/**
+ * A network source that can say quickly whether it is reachable, so the wall fails fast on an
+ * offline share instead of letting the player wait out a long network timeout.
+ * Throws [SourceUnavailableException] (or a setup/auth exception) when it is not.
+ */
+interface ReachabilityProbe {
+    suspend fun probeReachable(timeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS)
+
+    companion object {
+        const val DEFAULT_PROBE_TIMEOUT_MS = 4_000L
+    }
+}

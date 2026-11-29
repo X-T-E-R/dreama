@@ -445,6 +445,16 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
+            // SmbIntegrationTest reads these: another server, share or account reruns the tests
+            // instead of reporting the last result as up to date. The password goes in as a hash
+            // only, so it never lands in Gradle's caches.
+            all { test ->
+                ['DREAMA_SMB_HOST', 'DREAMA_SMB_SHARE', 'DREAMA_SMB_USER', 'DREAMA_SMB_VIDEO',
+                 'DREAMA_SMB_TUNING', 'DREAMA_SMB_SEQ_MB'].each { name ->
+                    test.inputs.property(name, System.getenv(name) ?: '')
+                }
+                test.inputs.property('DREAMA_SMB_PASS_SHA256', (System.getenv('DREAMA_SMB_PASS') ?: '').digest('SHA-256'))
+            }
         }
     }
 }
@@ -470,6 +480,9 @@ dependencies {
     implementation 'com.squareup.okhttp3:okhttp:5.5.0'
     implementation 'org.jmdns:jmdns:3.6.3'
     implementation 'com.github.cgutman:ShieldControllerExtensions:1.0.1'
+    // SMB2/3 shares as a playback source (smbj, Apache 2.0; pulls asn-one Apache 2.0,
+    // mbassador MIT, and the same bcprov-jdk18on 1.85.2 as above)
+    implementation 'com.hierynomus:smbj:0.15.0'
 
     // Plugin runtime: QuickJS binding (Apache 2.0; QuickJS MIT), HTML/XML DOM
     // parser (MIT), and Kotlin JSON AST (Apache 2.0).

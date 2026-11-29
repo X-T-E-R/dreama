@@ -1,5 +1,6 @@
 package com.limelight.local
 
+import com.limelight.local.media.CodecNames
 import com.limelight.local.subtitle.ExternalSubtitleDescriptor
 import com.limelight.local.subtitle.SubtitleDefaultLang
 import java.util.Locale
@@ -109,13 +110,18 @@ object PaletteTrackManager {
             lang.isNotEmpty() -> lang
             else -> String.format(Locale.getDefault(), strings.audioOrdinalFmt, ordinal)
         }
-        val ch = when {
-            raw.channelCount >= 8 -> "7.1"
-            raw.channelCount >= 6 -> "5.1"
-            raw.channelCount == 2 -> "2.0"
-            else -> ""
+        // "英语 · DTS-HD 7.1": the codec and layout, unless the track's own name says them
+        val codec = CodecNames.audio(raw.sampleMimeType).orEmpty()
+        val ch = CodecNames.channels(raw.channelCount)
+        val what = listOf(codec, ch)
+            .filter { it.isNotEmpty() && !base.contains(it, ignoreCase = true) }
+            .joinToString(" ")
+        val named = if (what.isNotEmpty()) "$base · $what" else base
+        return if (!raw.isSupported && !named.contains(strings.unsupportedSuffix)) {
+            "$named (${strings.unsupportedSuffix})"
+        } else {
+            named
         }
-        return if (ch.isNotEmpty() && !base.contains(ch)) "$base · $ch" else base
     }
 
     /**
@@ -254,13 +260,18 @@ object PaletteTrackManager {
             audSeen[baseKey] = dup + 1
             val id = if (dup == 0) baseKey else buildStableTrackId("aud", raw, dup)
             val label = formatAudioLabel(raw, auds.size + 1, strings)
-            auds.add(PaletteAudioTrack(id, label, raw.groupIndex, raw.trackIndex))
-            if (raw.isSelected && selectedAudId == null) selectedAudId = id
-            if (raw.isDefaultFlag && flagDefaultAudId == null) flagDefaultAudId = id
+            val unsupported = !raw.isSupported
+            auds.add(PaletteAudioTrack(id, label, raw.groupIndex, raw.trackIndex, unsupported))
+            // Never the default while a playable track exists: it would play silence
+            if (!unsupported) {
+                if (raw.isSelected && selectedAudId == null) selectedAudId = id
+                if (raw.isDefaultFlag && flagDefaultAudId == null) flagDefaultAudId = id
+            }
         }
 
         val naturalSub = selectedSubId ?: flagDefaultSubId ?: PaletteController.SUBTITLE_OFF_ID
-        val naturalAud = selectedAudId ?: flagDefaultAudId ?: auds.firstOrNull()?.id
+        val naturalAud = selectedAudId ?: flagDefaultAudId
+            ?: auds.firstOrNull { !it.isUnsupported }?.id ?: auds.firstOrNull()?.id
         return BuiltTrackSnapshot(
             subtitles = subs,
             audios = auds,
@@ -399,8 +410,11 @@ object PaletteTrackManager {
         val disableText = hasSubtitles && !useEmbeddedText
         val textG = if (useEmbeddedText) selectedSubtitle.groupIndex else -1
         val textT = if (useEmbeddedText) selectedSubtitle.trackIndex else -1
-        val audG = selectedAudio?.groupIndex ?: -1
-        val audT = selectedAudio?.trackIndex ?: -1
+        // An unsupported audio track is never handed to the player (no renderer would take
+        // it, or one would fail on it): whatever played before keeps playing
+        val playableAudio = selectedAudio?.takeIf { !it.isUnsupported }
+        val audG = playableAudio?.groupIndex ?: -1
+        val audT = playableAudio?.trackIndex ?: -1
         return TrackSelectorPlan(
             resetAll = false,
             disableText = disableText,

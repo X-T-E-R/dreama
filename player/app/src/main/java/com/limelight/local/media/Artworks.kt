@@ -9,6 +9,8 @@ import android.os.Build
 import android.util.LruCache
 import com.limelight.LimeLog
 import com.limelight.local.WebDav
+import com.limelight.local.smb.SmbFs
+import com.limelight.local.smb.SmbStore
 import com.limelight.local.library.MetaArtCache
 import com.limelight.local.library.MetaArtKind
 import com.limelight.local.library.PluginMetaArtLocator
@@ -197,7 +199,12 @@ object Artworks {
                         null
                     }
                 }
-                else -> null
+                else -> if (SmbStore.isSmbSourceId(sidecar.sourceId)) {
+                    val cfg = SmbStore.of(context).get(sidecar.sourceId) ?: return null
+                    runCatching { SmbFs.readBytes(cfg, sidecar.path, MAX_META_ART_BYTES) }.getOrNull()
+                } else {
+                    null
+                }
             }
         }
         return null

@@ -9,6 +9,8 @@ import android.provider.MediaStore
 import com.limelight.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
+import java.io.IOException
 
 /**
  * Every video MediaStore knows about on the headset. There is no metadata
@@ -37,6 +39,8 @@ class LocalVideoSource(context: Context) : MediaSource {
         val bucketId: String,
         val bucket: String,
         val modified: Long,
+        /** The container's name when the player cannot open it ("WMV"). */
+        val unsupported: String? = null,
     )
 
     override suspend fun home(): List<Shelf> {
@@ -69,6 +73,21 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     override suspend fun playback(itemId: String): PlaybackInfo {
         val row = byId(itemId) ?: throw ItemNotFoundException(itemId)
+        // A name the player cannot open is checked against the file's first bytes, here only.
+        // A file that cannot be read is gone or locked, not of an unsupported format
+        row.unsupported?.let { format ->
+            withContext(Dispatchers.IO) {
+                try {
+                    ContainerSupport.requireSniffed(format) { head(uri(row.id)) }
+                } catch (e: FileNotFoundException) {
+                    throw ItemNotFoundException(itemId)
+                } catch (e: SecurityException) {
+                    throw SourceNeedsSetupException(app.getString(R.string.home_empty_local_perm))
+                } catch (e: IOException) {
+                    throw SourceUnavailableException(e.message ?: e.toString(), e)
+                }
+            }
+        }
         return PlaybackInfo(uri(row.id).toString(), title = row.title)
     }
 
@@ -97,10 +116,23 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     private fun uri(id: Long) = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
 
+    // The first bytes of a file, for ContainerSniffer
+    private fun head(uri: android.net.Uri): ByteArray? = app.contentResolver.openInputStream(uri)?.use { s ->
+        val b = ByteArray(ContainerSniffer.HEAD_BYTES)
+        var n = 0
+        while (n < b.size) {
+            val r = s.read(b, n, b.size - n)
+            if (r < 0) break
+            n += r
+        }
+        b.copyOf(n)
+    }
+
     private fun art(r: Row) = Artwork(uri(r.id).toString(), isVideoFrame = true, cacheKey = "local:${r.id}:${r.modified}")
 
     private fun item(r: Row): Item {
         val size = if (r.width > 0 && r.height > 0) "${r.width}×${r.height}" else null
+        val unsupported = r.unsupported?.let(ContainerSupport::badge)
         return Item(
             id = "v:${r.id}",
             kind = ItemKind.VIDEO,
@@ -108,7 +140,8 @@ class LocalVideoSource(context: Context) : MediaSource {
             poster = art(r),
             backdrop = art(r),
             durationMs = r.durationMs.takeIf { it > 0 },
-            subtitle = listOfNotNull(r.bucket.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            subtitle = listOfNotNull(unsupported, r.bucket.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            badges = listOfNotNull(unsupported),
         )
     }
 
@@ -140,6 +173,7 @@ class LocalVideoSource(context: Context) : MediaSource {
                     bucketId = c.getString(5) ?: "",
                     bucket = c.getString(6) ?: "",
                     modified = c.getLong(7),
+                    unsupported = ContainerSupport.unsupportedFormat(name),
                 )
             }
         }

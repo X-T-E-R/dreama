@@ -64,6 +64,7 @@ import com.limelight.local.plugin.PluginPackageManager
 import com.limelight.local.plugin.PluginRepoEntity
 import com.limelight.local.plugin.PluginSourceMismatchException
 import com.limelight.local.plugin.RepoPluginEntry
+import com.limelight.local.smb.SmbPaths
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.DiscoveredLanService
 import com.limelight.local.stream.NsdServiceBrowser
@@ -229,6 +230,23 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                             onClick = { nav.editWebDav() },
                         )
                     }
+                }
+
+                // SMB shares, one row each
+                val smbSources = sources.filter { it.source.kind == SourceKind.SMB }
+                items(smbSources, key = { "smb:${it.source.id}" }) { smb ->
+                    val problem = when ((model.shelves[smb.source.id] as? Load.Failed)?.error) {
+                        null -> null
+                        is SourceNeedsSetupException -> stringResource(R.string.plugin_status_needs_setup)
+                        else -> stringResource(R.string.plugin_status_unreachable)
+                    }
+                    ManagementRow(
+                        icon = WallIcons.Folder,
+                        title = smb.source.name,
+                        sub = smb.source.description,
+                        dangerStatus = problem,
+                        onClick = { nav.openSmbEdit(smb.source.id) },
+                    )
                 }
 
                 // Plugin playback instances (exclude pure metadata-only plugins which are not playback sources)
@@ -426,7 +444,8 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
 /**
  * Add Source screen matching `design-opus/mockups/sources.html#add`:
  * - Automatic LAN discovery reusing [NsdServiceBrowser] from `HostDiscovery.kt`
- * - Manual grid of enabled plugins (respecting `multiInstance`) + WebDAV
+ * - Manual grid of enabled plugins (respecting `multiInstance`) + WebDAV + SMB
+ * - SMB servers found through `_smb._tcp` on the same [NsdServiceBrowser]
  */
 @Composable
 fun AddSourceScreen(model: WallModel, nav: WallNav) {
@@ -515,6 +534,18 @@ fun AddSourceScreen(model: WallModel, nav: WallNav) {
         }
     }
 
+    // SMB shares advertise `_smb._tcp` (Samba via Avahi on NAS boxes, macOS file sharing)
+    val smbBrowser = remember(rescanToken) { NsdServiceBrowser(context, SMB_MDNS_TYPE, logTag = "smb mDNS") }
+    DisposableEffect(smbBrowser) {
+        smbBrowser.start()
+        onDispose { smbBrowser.stop() }
+    }
+    val smbLan by smbBrowser.services.collectAsState()
+    val sourcesNow by model.sources.collectAsState()
+    val savedSmbHosts = remember(sourcesNow) {
+        model.smbConfigs().mapTo(HashSet()) { it.host.lowercase() to it.port }
+    }
+
     // Host-side UDP 7359 broadcast probe for Jellyfin/Emby:
     // Re-probes on a 5s cadence measured from round start while on AddSourceScreen, evicts servers
     // missing for 2 consecutive rounds via UdpDiscoveryWindow, cancels & closes socket immediately
@@ -601,7 +632,7 @@ fun AddSourceScreen(model: WallModel, nav: WallNav) {
             Modifier.offset(40.dp, 180.dp).width(1200.dp).height(200.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (allLanItems.isEmpty() && discoveredWebDav == null) {
+            if (allLanItems.isEmpty() && discoveredWebDav == null && smbLan.isEmpty()) {
                 item("searching") {
                     Row(
                         Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
@@ -659,6 +690,36 @@ fun AddSourceScreen(model: WallModel, nav: WallNav) {
                     },
                 )
             }
+            items(smbLan, key = { "smb:" + it.endpointKey }) { svc ->
+                val port = if (svc.port > 0) svc.port else SmbPaths.DEFAULT_PORT
+                val alreadyAdded = (svc.address.lowercase() to port) in savedSmbHosts
+                val hostText = SmbFormLogic.hostField(svc.address, port)
+                val open = { nav.openSmbForm(prefillHost = hostText, suggestedName = svc.serviceName) }
+                ManagementRow(
+                    icon = WallIcons.Folder,
+                    title = svc.serviceName,
+                    sub = stringResource(R.string.add_source_smb_lan_sub, hostText),
+                    trailingAction = {
+                        if (alreadyAdded) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(WallIcons.Check, null, Modifier.size(24.dp), tint = Wall.Text2)
+                                Text(stringResource(R.string.add_source_lan_added), style = WallType.Caption, color = Wall.Text2)
+                            }
+                        } else {
+                            WallButton(
+                                text = stringResource(R.string.action_add),
+                                onClick = open,
+                                small = true,
+                            )
+                        }
+                    },
+                    // A second share on the same server is still one tap away
+                    onClick = open,
+                )
+            }
             discoveredWebDav?.let { wdUrl ->
                 item("lan-webdav") {
                     ManagementRow(
@@ -701,6 +762,13 @@ fun AddSourceScreen(model: WallModel, nav: WallNav) {
                     label = stringResource(R.string.add_source_webdav_tile),
                     icon = WallIcons.Cloud,
                     onClick = { nav.editWebDav() },
+                )
+            }
+            item("manual-smb") {
+                ManualSourceTile(
+                    label = stringResource(R.string.add_source_smb_tile),
+                    icon = WallIcons.Folder,
+                    onClick = { nav.openSmbForm() },
                 )
             }
         }
@@ -1756,3 +1824,5 @@ internal fun BusyModal(message: String, onCancel: () -> Unit) {
         }
     }
 }
+
+private const val SMB_MDNS_TYPE = "_smb._tcp"

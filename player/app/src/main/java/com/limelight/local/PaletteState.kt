@@ -124,6 +124,8 @@ data class PaletteAudioTrack(
     val label: String,
     val groupIndex: Int = -1,
     val trackIndex: Int = -1,
+    /** Nothing here decodes it: listed and labelled 不支持, never selected in the player. */
+    val isUnsupported: Boolean = false,
 )
 
 /** Localized strings injected from Android resources (or stubbed cleanly in JVM tests). */
@@ -279,6 +281,8 @@ data class PaletteStrings(
     val qualityNotOfferedReason: String = "片源没有给出这个清晰度。",
     val toastQualityUnavailableNow: String = "现在不能切换清晰度",
     val qualityPendingSuffix: String = "即将切换",
+    val audioUnsupportedNotice: String = "这条音轨无法解码，仍在播放原来的音轨",
+    val audioUnsupportedSkipped: String = "跳过了无法解码的音轨",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -792,21 +796,24 @@ class PaletteController(
     val canClickStoragePermAction: Boolean
         get() = activeStoragePermHintVisible && canOpenAllFilesSettings
 
-    /** Selected audio index: 0..N-1 in audioTracks (or -1 if empty). */
+    /**
+     * Selected audio index: 0..N-1 in audioTracks (or -1 if empty). Always the track that
+     * plays: an unsupported one is never handed to the player, so one chosen in an earlier
+     * session (or before its decoder went) shows the default instead.
+     */
     val selectedAudioIndex: Int
         get() {
             if (audioTracks.isEmpty()) return -1
-            val wanted = video.audioId ?: defaultAudioId
-            if (wanted != null) {
+            for (wanted in listOfNotNull(video.audioId, defaultAudioId)) {
                 val idx = audioTracks.indexOfFirst { it.id == wanted }
-                if (idx >= 0) return idx
+                if (idx >= 0 && !audioTracks[idx].isUnsupported) return idx
                 val normalizedWanted = PaletteTrackManager.normalizeLegacyTrackId(wanted)
                 if (normalizedWanted != wanted) {
                     val nIdx = audioTracks.indexOfFirst { it.id == normalizedWanted }
-                    if (nIdx >= 0) return nIdx
+                    if (nIdx >= 0 && !audioTracks[nIdx].isUnsupported) return nIdx
                 }
             }
-            return 0
+            return audioTracks.indexOfFirst { !it.isUnsupported }.coerceAtLeast(0)
         }
 
     val selectedAudioTrack: PaletteAudioTrack?
@@ -2613,12 +2620,26 @@ class PaletteController(
         )
     }
 
+    // Steps to the next track the player can play: the selection stays on the track that plays,
+    // and an unsupported one is passed over, saying so
     private fun stepAudioTrack(steps: Int): PaletteActionResult {
         if (audioTracks.size <= 1) return PaletteActionResult()
         val total = audioTracks.size
         val cur = selectedAudioIndex.coerceAtLeast(0)
-        val next = ((cur + steps) % total + total) % total
+        val dir = if (steps < 0) -1 else 1
+        var next = ((cur + steps) % total + total) % total
         if (next == cur) return PaletteActionResult()
+        var skipped = 0
+        while (next != cur && audioTracks[next].isUnsupported) {
+            skipped++
+            next = ((next + dir) % total + total) % total
+        }
+        if (next == cur) {
+            return PaletteActionResult(
+                hapticKind = XrShared.PALETTE_HAPTIC_LIMIT,
+                toastMessage = strings.audioUnsupportedNotice,
+            )
+        }
         val id = audioTracks[next].id
         video = video.copy(audioId = if (id == defaultAudioId) null else id)
         return PaletteActionResult(
@@ -2627,6 +2648,7 @@ class PaletteController(
             hapticKind = XrShared.PALETTE_HAPTIC_TICK,
             clickSound = true,
             saveVideoOverrides = true,
+            toastMessage = if (skipped > 0) strings.audioUnsupportedSkipped else null,
         )
     }
 

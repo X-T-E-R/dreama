@@ -101,6 +101,7 @@ import com.limelight.local.media.SourceNeedsAuthException
 import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.smb.SmbStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,12 +115,14 @@ private fun MediaSource.icon() = when (source.kind) {
     SourceKind.LOCAL -> WallIcons.Headset
     SourceKind.WEBDAV -> WallIcons.Cloud
     SourceKind.PLUGIN -> WallIcons.Server
+    SourceKind.SMB -> WallIcons.Folder
 }
 
 private fun sourceIconForId(sourceId: String, source: MediaSource?): ImageVector = when {
     source != null -> source.icon()
     sourceId == LocalVideoSource.ID -> WallIcons.Headset
     sourceId == WebDavSource.ID -> WallIcons.Cloud
+    SmbStore.isSmbSourceId(sourceId) -> WallIcons.Folder
     else -> WallIcons.Server
 }
 

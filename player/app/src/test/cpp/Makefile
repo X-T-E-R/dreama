@@ -16,10 +16,21 @@ TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/tes
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
          $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay
 
+# The FFmpeg decoder's channel matrix against a real libswresample, where the
+# machine has one (brew install ffmpeg, apt install libswresample-dev)
+FFMPEG_AUDIO := ../../main/jni/ffmpeg-audio
+SWR_FLAGS := $(shell pkg-config --cflags --libs libswresample libavutil 2>/dev/null)
+ifneq ($(SWR_FLAGS),)
+TESTS += $(OUT)/test_swr_matrix
+endif
+
 .PHONY: test clean
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
+ifeq ($(SWR_FLAGS),)
+	@echo "swr_matrix: skipped, no libswresample (pkg-config)"
+endif
 
 $(OUT)/test_math: test_math.c check.h $(SRC)/xr_math.c $(SRC)/xr_math.h
 	@mkdir -p $(OUT)
@@ -141,6 +152,10 @@ $(OUT)/test_overlay: test_overlay.c check.h $(SRC)/xr_overlay.c $(SRC)/xr_overla
 $(OUT)/test_audio: test_audio.c check.h $(AUDIO)/xr_audio.c $(AUDIO)/xr_audio.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -O2 $(INCLUDES) -I$(AUDIO) -o $@ test_audio.c $(AUDIO)/xr_audio.c -lm
+
+$(OUT)/test_swr_matrix: test_swr_matrix.c check.h $(FFMPEG_AUDIO)/channel_matrix.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -I$(FFMPEG_AUDIO) -o $@ test_swr_matrix.c $(SWR_FLAGS) -lm
 
 clean:
 	rm -rf $(OUT)
