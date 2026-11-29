@@ -1,0 +1,66 @@
+name: Bug 反馈 / Bug report
+description: 报告一个问题 / Report a problem
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索已有 Issue。安全漏洞请不要在这里报告，见 SECURITY.md。
+        Thanks! Please search existing issues first. Do not report security vulnerabilities here; see SECURITY.md.
+  - type: input
+    id: headset
+    attributes:
+      label: 头显型号和系统版本 / Headset and OS version
+      placeholder: PICO 4，系统 5.x
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Dreama 版本或提交号 / Dreama version or commit
+      placeholder: 12.1-xr0.4.3 / 45af9fe
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及的部分 / Area
+      multiple: true
+      options:
+        - 2D→3D 画面 / 2D-to-3D picture
+        - 本机播放 / Local playback
+        - SMB / WebDAV
+        - Jellyfin / Emby / 插件 / plugins
+        - DLNA 投屏 / DLNA casting
+        - AirPlay 镜像 / AirPlay mirroring
+        - 电脑串流 / PC streaming (depth3d Host)
+        - 弹幕 / 字幕 / Danmaku / subtitles
+        - 界面与交互 / UI and interaction
+        - 其他 / Other
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么，期望是什么 / What happened, and what did you expect
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: media
+    attributes:
+      label: 片源信息（如相关）/ Media info (if relevant)
+      description: 封装、视频和音频编码、分辨率、帧率；来源（本机 / SMB / 插件……）。MediaInfo 的输出最好。
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: Debug 构建的日志在 Android/data/dev.dreama.player.debug/files/logs/。请先去掉其中的服务器地址、账号等个人信息。
+      render: text

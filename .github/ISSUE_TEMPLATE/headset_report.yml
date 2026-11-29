@@ -1,0 +1,32 @@
+name: 头显适配报告 / Headset compatibility report
+description: 在 PICO 4 以外的头显上试用的结果 / Results on headsets other than PICO 4
+labels: [headset-support]
+body:
+  - type: input
+    id: headset
+    attributes:
+      label: 头显型号和系统版本 / Headset and OS version
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Dreama 版本或提交号 / Dreama version or commit
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: 哪些正常 / What works
+      options:
+        - label: 能启动并显示首页 / Launches and shows the home screen
+        - label: 能播放本机视频 / Plays local video
+        - label: 3D 效果正常 / 3D looks right
+        - label: 手柄交互正常 / Controllers work
+        - label: 手势追踪正常 / Hand tracking works
+        - label: 帧率流畅 / Frame rate is smooth
+  - type: textarea
+    id: notes
+    attributes:
+      label: 问题和备注 / Problems and notes
+      description: 日志开头 `headset …` 那一行的内容很有用 / The `headset …` line near the start of the log is very useful.
