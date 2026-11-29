@@ -115,15 +115,17 @@ static int roomAssetsReady(XrCtx* ctx, int style);
 // The room drawn now. Usually roomEffective's once its assets are in and the
 // void until then; across a switch from one baked room to another, the one
 // standing until the next is whole, for as long as it is coming
-// (roomMeshShownStyle has the rule).
+// (roomMeshShownStyle has the rule). The grace is read against the clock taken as this frame
+// began, so every call in one frame gives the same room; before the first frame, the clock.
 int roomShown(XrCtx* ctx) {
     int wanted = roomEffective(ctx);
     int built = ctx->roomBuiltStyle;
     // Only the room that was on screen as the pick moved off it is held
     int held = built == wanted || built == ctx->roomHoldStyle ? built : 0;
+    int64_t now = ctx->roomFrameNs != 0 ? ctx->roomFrameNs : nowNs();
     return roomMeshShownStyle(wanted, wanted > 0 && roomAssetsReady(ctx, wanted), held,
                               held > 0 && roomAssetsReady(ctx, held), ctx->roomComingStyle,
-                              ctx->roomWantedSinceNs, nowNs(), ROOM_HOLD_GRACE_NS);
+                              ctx->roomWantedSinceNs, now, ROOM_HOLD_GRACE_NS);
 }
 
 // The room the picture hangs in, is resized against and glows for: the one
@@ -392,6 +394,11 @@ static float roomDim(XrCtx* ctx) {
 void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
     int roomOn = style > 0;
     if (roomOn && !ctx->roomHoldingScreen) {
+        // A drag, or the ease square after one, lands before the placement is
+        // put aside, so what comes back on the way out is square to the head
+        // rather than one frame of the ease (the wall's pose ends the ease)
+        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        screenLevelSnap(&ctx->screenLevel, &ctx->screenPose, headNow);
         ctx->savedScreenPose = ctx->screenPose;
         ctx->savedScreenWidth = ctx->screenWidth;
         ctx->savedScreenRadius = ctx->screenRadius;

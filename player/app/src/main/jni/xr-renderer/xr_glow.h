@@ -16,6 +16,17 @@
 // layers in the order they are handed over, so the picture still covers it.
 #define GLOW_SCALE 1.7f
 #define GLOW_PROUD_M 0.05f
+// Nearer than this the glow comes in toward the picture, so it is never more
+// proud of it, in the angle between the two eyes' views (its crossed disparity
+// over the picture's), than it is here: a glow drawn under a picture but seen
+// floating well in front of it, around a near picture's edge, is a depth the
+// eyes and the drawing disagree on. From here out it is GLOW_PROUD_M as it was.
+#define GLOW_PROUD_KNEE_M 1.2f
+// How proud of the picture the glow sits for a viewer viewDistM from it:
+// GLOW_PROUD_M from GLOW_PROUD_KNEE_M out (and for no distance at all), and in
+// nearer the depth that keeps the knee's disparity, d·d·k / (1 + d·k) with
+// k = GLOW_PROUD_M / (knee · (knee - GLOW_PROUD_M)): 8.9 mm at 0.5 m
+float glowProudM(float viewDistM);
 
 // The glow's colour comes from the picture and its brightness from the glow
 // level: each sample texel is scaled to this luma, so a bright frame and a dark
@@ -70,6 +81,9 @@ typedef struct {
     int rectWidth;
 } GlowCylinder;
 
+// The same with the glow proudM inside the picture's radius instead of GLOW_PROUD_M
+int glowCylinderForProud(float screenWidth, float screenHeight, float screenRadius,
+                         float proudM, GlowCylinder* out);
 // 0, and nothing written, when there is no cylinder to be had
 int glowCylinderFor(float screenWidth, float screenHeight, float screenRadius,
                     GlowCylinder* out);

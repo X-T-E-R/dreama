@@ -1434,20 +1434,6 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
         surroundAnchorPos = dm->surroundAnchor.pos;
     }
 
-    // SURROUND levels its band where the viewer looks: head yaw in the anchor's (LOCAL) frame,
-    // 0 when head-locked (the band then sits in the head frame, levelled straight ahead).
-    if (headLocked && !roomOn) {
-        dm->surroundHeadYawRad = 0.0f;
-        dm->surroundHeadYawValid = 1;
-    }
-    else if (ctx->headWorldPoseValid) {
-        int yawValid = 0;
-        dm->surroundHeadYawRad = overlaySurroundStepHeadYaw(
-                ctx->headWorldPose.orientation, dm->surroundHeadYawRad,
-                dm->surroundHeadYawValid, &yawValid);
-        dm->surroundHeadYawValid = yawValid;
-    }
-
     // Screen bottom-edge elevation profile across its full azimuth span relative to surround anchor
     OverlaySurroundEdgeProfile scrBotProfile;
     overlayComputeScreenBottomEdgeProfile(
@@ -1588,14 +1574,51 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
     // projection for headset A/B comparison).
     // The band is levelled at the viewer's head yaw (no tracked head yet: at the content centre,
     // i.e. the fixed band of a viewer facing it).
-    float surroundHeadYaw = dm->surroundHeadYawValid
+    // SURROUND levels its band where the viewer looks: in the anchor's (LOCAL) frame, the yaw
+    // that makes the band level where the gaze column crosses it (the head's heading with the
+    // head at the anchor), 0 when head-locked (the band then sits in the head frame, levelled
+    // straight ahead). From the head's orientation whenever tracking has one: with
+    // orientation-only tracking the position is the last one known and the band still turns.
+    if (headLocked && !roomOn) {
+        dm->surroundHeadYawRad = 0.0f;
+        dm->surroundHeadYawValid = 1;
+    }
+    else if (ctx->headWorldOriValid || ctx->headWorldPoseValid) {
+        XrQuaternionf ori = ctx->headWorldOriValid ? ctx->headWorldOri
+                                                   : ctx->headWorldPose.orientation;
+        Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+        int yawValid = 0;
+        dm->surroundHeadYawRad = overlaySurroundStepLevelYaw(
+                ori, headNow, surroundAnchorPos, &dm->lastLayout, screenDistM,
+                dm->surroundHeadYawRad, dm->surroundHeadYawValid, &yawValid);
+        dm->surroundHeadYawValid = yawValid;
+    }
+    float surroundLevelYaw = dm->surroundHeadYawValid
             ? dm->surroundHeadYawRad
             : overlaySurroundContentYawRad(surroundAnchorPos, screenPose, &dm->lastLayout);
+    float surroundCenterElevDeg = 0.5f * (dm->lastLayout.topElevDeg + dm->lastLayout.botElevDeg);
+    // The texture (band frame, comment layout, clearance fade) follows the level yaw in steps;
+    // every surface below is computed at the texture yaw and then turned onto the level yaw.
+    if (dm->surroundHeadYawValid) {
+        dm->surroundTexYawRad = overlaySurroundStepTexYaw(
+                surroundLevelYaw, surroundCenterElevDeg, dm->surroundTexYawRad,
+                dm->surroundTexYawValid);
+        dm->surroundTexYawValid = 1;
+    }
+    else {
+        dm->surroundTexYawRad = surroundLevelYaw;
+        dm->surroundTexYawValid = 0;
+    }
+    float surroundHeadYaw = dm->surroundTexYawRad;
+    int surroundTurnLayer = dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND ? 1 : 0;
     if (dm->lastLayout.effectivePos == DANMAKU_POS_SURROUND) {
         int surCylSup = (ctx->dmProjEnabled == 2) ? 0 : ctx->cylinderSupported;
         dm->lastSurfaceValid = overlayComputeSurroundSurfaceAtHeadYaw(
                 surroundAnchorPos, screenPose, screenDistM,
                 surCylSup, &dm->lastLayout, surroundHeadYaw, &dm->lastSurface);
+        overlaySurroundApplyLevelResidual(&dm->lastSurface, surroundAnchorPos,
+                                          surroundCenterElevDeg, surroundHeadYaw,
+                                          surroundLevelYaw);
         overlayComputeSurroundBandFrame(surroundAnchorPos, screenPose, &dm->lastLayout,
                                         surroundHeadYaw, &dm->surroundBand);
     }
@@ -1677,9 +1700,10 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                 surroundClr.stackBot = stackBotProfile;
             }
         }
-        visible = overlaySurroundRemapInstances(&dm->surroundBand,
-                                                surroundClr.active ? &surroundClr : NULL,
-                                                dm->gpuInst, visible);
+        visible = overlaySurroundRemapInstancesCached(&dm->surroundBand,
+                                                      surroundClr.active ? &surroundClr : NULL,
+                                                      &dm->surroundRemapCache,
+                                                      dm->gpuInst, visible);
         renderBand = *renderLayout;
         renderBand.widthDeg = dm->surroundBand.bandWidthDeg;
         float hole[4];
@@ -1755,6 +1779,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                 screenRadius, screenCurved, ctx->cylinderSupported, roomOn,
                 screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
                 &dm->lastLayout, surroundHeadYaw, &dm->lastSurface);
+        if (surroundTurnLayer) {
+            overlaySurroundApplyLevelResidual(&dm->lastSurface, surroundAnchorPos,
+                                              surroundCenterElevDeg, surroundHeadYaw,
+                                              surroundLevelYaw);
+        }
         needConicalProj = 0;
         dm->projSwapCacheValid = 0;
     }
@@ -1823,6 +1852,11 @@ void danmakuRenderEyes(XrCtx* ctx, XrPosef screenPose,
                     screenRadius, screenCurved, ctx->cylinderSupported, roomOn,
                     screenDistM, screenCenterElevDeg, snap.nextDepth.midDistM,
                     &dm->lastLayout, surroundHeadYaw, &dm->lastSurface);
+            if (surroundTurnLayer) {
+                overlaySurroundApplyLevelResidual(&dm->lastSurface, surroundAnchorPos,
+                                                  surroundCenterElevDeg, surroundHeadYaw,
+                                                  surroundLevelYaw);
+            }
             needConicalProj = 0;
             dm->projSwapCacheValid = 0;
         }

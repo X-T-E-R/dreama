@@ -555,7 +555,49 @@ static void testCylinderEdgeCases(void) {
     CHECK(g.rectX == 0 && g.rectWidth == GLOW_TEX);
 }
 
+// C9: the angle between the eyes' views of the glow and of the picture, in degrees
+static double glowDisparityDeg(double d, double proud) {
+    const double ipd = 0.063;
+    return (2.0 * atan(ipd / 2.0 / (d - proud)) - 2.0 * atan(ipd / 2.0 / d)) * 180.0 / M_PI;
+}
+
+// C9: a near picture's glow comes in toward it, so it never floats further in
+// front of it to the eyes than at GLOW_PROUD_KNEE_M; from there out nothing changes
+static void testGlowProudFollowsNearPicture(void) {
+    // From the knee out, and with no distance, exactly as before
+    const float far[] = { GLOW_PROUD_KNEE_M, 1.5f, 2.0f, 3.0f, 8.0f, 0.0f, -1.0f };
+    for (int i = 0; i < (int)(sizeof(far) / sizeof(far[0])); i++) {
+        CHECK(glowProudM(far[i]) == GLOW_PROUD_M);
+    }
+    CHECK(glowProudM(NAN) == GLOW_PROUD_M);
+    double atKnee = glowDisparityDeg(GLOW_PROUD_KNEE_M, GLOW_PROUD_M);
+    CHECK_NEAR(atKnee, 0.1315, 0.001);
+    // Before, at 0.5 m the glow stood 0.80 degrees in front of the picture
+    CHECK(glowDisparityDeg(0.5, GLOW_PROUD_M) > 0.79);
+    CHECK_NEAR(glowProudM(0.5f), 0.0089f, 0.0001f);
+    int over = 0, jumps = 0;
+    float prev = glowProudM(0.25f);
+    for (float d = 0.25f; d < GLOW_PROUD_KNEE_M + 0.1f; d += 0.005f) {
+        float p = glowProudM(d);
+        // Held to the knee's to 0.003 degrees (the small-angle sum behind glowProudM)
+        if (d < GLOW_PROUD_KNEE_M && fabs(glowDisparityDeg(d, p) - atKnee) > 3e-3) over++;
+        if (!(p > 0.0f) || p > GLOW_PROUD_M + 1e-6f || p + 1e-6f < prev
+                || p - prev > 0.001f) jumps++;
+        prev = p;
+    }
+    CHECK(over == 0);
+    CHECK(jumps == 0);
+
+    // The curved glow takes the same depth inside the picture's radius
+    GlowCylinder a, b;
+    CHECK(glowCylinderForProud(0.27f, 0.15f, 0.5f, glowProudM(0.5f), &a));
+    CHECK_NEAR(a.radius, 0.5f - glowProudM(0.5f), 1e-6f);
+    CHECK(glowCylinderFor(3.0f, 1.6875f, 3.0f, &b));
+    CHECK_NEAR(b.radius, 3.0f - GLOW_PROUD_M, 1e-6f);
+}
+
 int main(void) {
+    testGlowProudFollowsNearPicture();
     testSteadyLuma();
     testBlackStaysDark();
     testKneeIsSmooth();

@@ -205,11 +205,17 @@ typedef struct {
     // swapchains sized for >= headset native px/deg. Falls back to cylinder/quad on GL/XR failure.
     OverlaySurroundAnchor surroundAnchor;
     int surroundReanchorPending;
-    // SURROUND band levelled at the viewer's head yaw: the yaw it was last levelled at (held
-    // through tracking loss and jitter below 0.05 deg) and the band frame of the last surface.
+    // SURROUND band levelled where the viewer looks: the yaw it was last levelled at (held
+    // through tracking loss and jitter below 0.05 deg), the yaw its texture is laid out for
+    // (following it in steps of overlaySurroundTexYawStepDeg, so head turning alone redraws the
+    // texture once per step; the layer is turned the rest of the way), the band frame of that
+    // texture, and the clearance fade tables kept between frames.
     float surroundHeadYawRad;
     int surroundHeadYawValid;
+    float surroundTexYawRad;
+    int surroundTexYawValid;
     OverlaySurroundBandFrame surroundBand;
+    OverlaySurroundRemapCache surroundRemapCache;
     GLuint surroundProjProg;
     GLint surroundProjVpUniform;
     GLint surroundProjTexUniform;

@@ -1254,6 +1254,10 @@ typedef struct XrCtx {
     float roomWantedScale;
     // And which room was to be shown then, which a hold ending moves on its own
     int roomShownSeen;
+    // The clock roomShown reads the hold's grace against: taken once as each frame begins,
+    // so the grace cannot run out between two calls in one frame and give the layers, the
+    // glow and the input different rooms. 0 until the first frame.
+    int64_t roomFrameNs;
     int roomEyeWidth;
     int roomEyeHeight;
     int roomReady;
@@ -1274,6 +1278,10 @@ typedef struct XrCtx {
     // Always located in localSpace even when head-locked, so the floor stays world-fixed.
     XrPosef headWorldPose;
     int headWorldPoseValid;
+    // The head's orientation in the local space whenever tracking gives one, position or not
+    // (orientation-only tracking still turns the danmaku band with the head)
+    XrQuaternionf headWorldOri;
+    int headWorldOriValid;
     float roomSpillGain;
     // How far the room in the buffers reaches, as the far plane it is drawn
     // with
@@ -1853,8 +1861,11 @@ typedef struct XrCtx {
     XrPosef screenPose;
     float screenWidth;
     float screenRadius;
-    // B2: screen placement distance (updated only when screen is placed/adjusted, NOT when leaning)
+    // B2: screen placement distance (updated only when screen is placed/adjusted, NOT when leaning).
+    // Local playback outside a room, world locked, holds the head's distance here instead, once a
+    // frame from screenViewDist (screenViewDistStep): it does not follow the head's sway.
     float screenPlacedDistM;
+    ScreenViewDist screenViewDist;
     int placementValid;
     int sliderSeen;
     float lastDistance;
@@ -1904,6 +1915,11 @@ typedef struct XrCtx {
     int screenFaceViewer;
     // A1: User's cog Tilt offset (rad) added on top of auto-facing pitch when screenFaceViewer is active
     float screenTiltOffset;
+    // With face viewer on, the point the screen was last squared to: the live head a drag left
+    // it facing (screenFaceRefAfterDrag), the placement origin after a restore, recentre or
+    // reseed (all zero = the origin). Cog Height, cog Tilt, the Tilt readout and the face
+    // toggle work against it, so touching them after a drag turns nothing.
+    Vec3 screenFaceRef;
     // A7: Controller hand currently holding trigger/grip on picture for stick adjust & badge (-1 = none)
     int screenAdjustHand;
     ScreenInputState screenCtrl;

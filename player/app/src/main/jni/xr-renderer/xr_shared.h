@@ -905,6 +905,9 @@
 #define DANMAKU_CLAMP_NO_CYL         32
 #define DANMAKU_CLAMP_ROOM_WIDTH     64
 #define DANMAKU_CLAMP_FALLBACK_BELOW 128
+// Requested SURROUND, automatic placement, screen nearer than 1.2 m: the band cannot keep its
+// 0.4 m margin in front of the picture, so the strip above the screen is shown instead
+#define DANMAKU_CLAMP_SURROUND_NEAR  256
 
 // depth3d G3: single-layer static subtitle surface (§6.11)
 #define SUBTITLE_TEX_W               1440

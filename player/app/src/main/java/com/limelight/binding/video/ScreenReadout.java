@@ -54,6 +54,14 @@ public final class ScreenReadout {
     public static final int MAX_SCREEN_SIZE_DM = 360;
     public static final int MIN_SCREEN_DIST_DM = 5;
     public static final int MAX_SCREEN_DIST_DM = 120;
+    // The same placement in centimetres, kept beside the decimetre keys: a screen
+    // pulled in to 0.54 m would come back at 0.5 m and a 0.27 m width at 0.3 m
+    // (33.4 deg for 30) off decimetres alone. The width floor is native's
+    // SCREEN_MIN_WIDTH, 0.25 m.
+    public static final int MIN_SCREEN_SIZE_CM = 25;
+    public static final int MAX_SCREEN_SIZE_CM = MAX_SCREEN_SIZE_DM * 10;
+    public static final int MIN_SCREEN_DIST_CM = MIN_SCREEN_DIST_DM * 10;
+    public static final int MAX_SCREEN_DIST_CM = MAX_SCREEN_DIST_DM * 10;
 
     // R9: C4 legibility floors on far distance pushes
     public static final float TRANSPORT_MIN_ANGULAR_H_DEG = 2.2f;
@@ -684,5 +692,27 @@ public final class ScreenReadout {
                 surroundElevNorm(elevDeg),
                 new float[] { 0.0f, 0.5f, 1.0f },
                 new String[] { "-70°", "0°", "+70°" });
+    }
+
+    /**
+     * A local placement value in centimetres, from its decimetre key and the centimetre key
+     * beside it. The centimetre key counts only while it still rounds to the decimetre key:
+     * anything that writes decimetres alone (an older build, 2D Settings) has moved the value
+     * since, and what it wrote stands. Without one (stores from before the centimetre keys)
+     * the decimetres are the value.
+     */
+    public static int localCentimetres(int dm, boolean hasCm, int cm) {
+        if (hasCm && Math.abs(cm - dm * 10) <= 5) {
+            return cm;
+        }
+        return dm * 10;
+    }
+
+    public static int clampLocalDistCm(int cm) {
+        return Math.max(MIN_SCREEN_DIST_CM, Math.min(MAX_SCREEN_DIST_CM, cm));
+    }
+
+    public static int clampLocalSizeCm(int cm) {
+        return Math.max(MIN_SCREEN_SIZE_CM, Math.min(MAX_SCREEN_SIZE_CM, cm));
     }
 }

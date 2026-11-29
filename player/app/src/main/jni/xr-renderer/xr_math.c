@@ -349,6 +349,56 @@ int screenProject(XrPosef aim, XrPosef screen, float width, float height,
     return 1;
 }
 
+int screenPick(XrPosef aim, XrPosef screen, float width, float height,
+               float radius, int curved, float* outU, float* outV) {
+    Vec3 forward = { 0.0f, 0.0f, -1.0f };
+    Vec3 dirW = quatRotate(aim.orientation, forward);
+    XrPosef back = aim;
+    back.position.x -= dirW.x * SCREEN_PICK_BACK_M;
+    back.position.y -= dirW.y * SCREEN_PICK_BACK_M;
+    back.position.z -= dirW.z * SCREEN_PICK_BACK_M;
+    if (!curved) {
+        return screenProject(back, screen, width, height, radius, 0, outU, outV);
+    }
+    XrQuaternionf inv = quatConj(screen.orientation);
+    Vec3 aimPos = { back.position.x, back.position.y, back.position.z };
+    Vec3 screenPos = { screen.position.x, screen.position.y, screen.position.z };
+    Vec3 o = quatRotate(inv, vecSub(aimPos, screenPos));
+    Vec3 d = quatRotate(inv, dirW);
+    // Pulled back, the start can be outside the cylinder (behind its axis on a near,
+    // tightly curved screen), where the ray meets it twice. The picture is seen from
+    // inside, so it is where the ray leaves the cylinder (the far root), and only on the
+    // picture's side of the axis: the near root is the back of the cylinder coming in,
+    // and a far root behind the axis is a ray going back past the viewer, or one that
+    // came in through the picture from behind
+    float cz = radius;
+    float ox = o.x, oz = o.z - cz;
+    float a = d.x * d.x + d.z * d.z;
+    float b = 2.0f * (ox * d.x + oz * d.z);
+    float c = ox * ox + oz * oz - radius * radius;
+    if (a < 1e-6f || !(radius > 1e-4f)) {
+        return 0;
+    }
+    float disc = b * b - 4.0f * a * c;
+    if (disc < 0.0f) {
+        return 0;
+    }
+    float t = (-b + sqrtf(disc)) / (2.0f * a);
+    if (!(t > 0.0f)) {
+        return 0;
+    }
+    float px = o.x + t * d.x;
+    float py = o.y + t * d.y;
+    float pz = o.z + t * d.z;
+    if (!(cz - pz > 0.0f)) {
+        return 0;
+    }
+    float angle = atan2f(px, cz - pz);
+    *outU = angle / cylinderAngle(width, radius) + 0.5f;
+    *outV = 0.5f - py / (height * cylinderFit(width, radius));
+    return 1;
+}
+
 // The inverse of screenHit: where a texture coordinate sits in space. The beam
 // is drawn to the filtered point rather than the raw one, so the ray and the
 // cursor agree instead of the ray shaking around a steady cursor.

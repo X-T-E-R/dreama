@@ -433,6 +433,72 @@ static void testRecentre(void) {
     CHECK_NEAR(quatAgreement(squared.orientation, ahead.orientation), 1.0, 1e-6);
 }
 
+// A screen pulled in nearer than an outstretched arm is still picked once the
+// hand has gone through its plane: the pick starts the ray SCREEN_PICK_BACK_M
+// behind the hand, and lands where the hand's own ray would have from in front
+static void testScreenPickThroughNearScreen(void) {
+    const float D = 0.5f;
+    const float W = 2.0f * D * tanf(15.0f * 3.1415927f / 180.0f);
+    const float H = W * 9.0f / 16.0f;
+    XrPosef screen;
+    screen.position.x = screen.position.y = 0.0f;
+    screen.position.z = -D;
+    screen.orientation = identity();
+    const float radii[3] = { 0.0f, 1.0f, 0.3f };
+    for (int r = 0; r < 3; r++) {
+        int curved = radii[r] > 0.0f;
+        float radius = radii[r];
+        float refU = 0.0f, refV = 0.0f;
+        XrPosef aim;
+        aim.orientation = identity();
+        aim.position.x = 0.15f;
+        aim.position.y = -0.25f;
+        aim.position.z = -0.25f;
+        CHECK(screenProject(aim, screen, W, H, radius, curved, &refU, &refV));
+        float pu = 0.0f, pv = 0.0f;
+        CHECK(screenPick(aim, screen, W, H, radius, curved, &pu, &pv));
+        CHECK_NEAR(pu, refU, 1e-3);
+        CHECK_NEAR(pv, refV, 1e-3);
+        int projectLost = 0;
+        for (float fwd = 0.25f; fwd <= D + SCREEN_PICK_BACK_M - 0.05f; fwd += 0.01f) {
+            aim.position.z = -fwd;
+            float u = 0.0f, v = 0.0f;
+            if (!screenProject(aim, screen, W, H, radius, curved, &u, &v)
+                    || fabsf(u - refU) > 1e-3f) {
+                projectLost = 1;
+            }
+            CHECK(screenPick(aim, screen, W, H, radius, curved, &u, &v));
+            CHECK_NEAR(u, refU, 1e-3);
+            CHECK_NEAR(v, refV, 1e-3);
+        }
+        // The plain projection does lose it past the plane, which is the case
+        CHECK(projectLost);
+
+        // Pointing back at the viewer is not a pick, flat or curved
+        XrPosef back = aim;
+        back.position.z = -0.3f;
+        Vec3 up = { 0.0f, 1.0f, 0.0f };
+        back.orientation = axisAngleQuat(up, 3.1415927f);
+        CHECK(!screenPick(back, screen, W, H, radius, curved, &pu, &pv));
+    }
+
+    // Standing off at the usual distances, the pick is the projection
+    XrPosef far = screen;
+    far.position.z = -3.0f;
+    for (int curved = 0; curved < 2; curved++) {
+        XrPosef aim;
+        aim.orientation = identity();
+        aim.position.x = 0.2f;
+        aim.position.y = -0.3f;
+        aim.position.z = -0.3f;
+        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+        CHECK(screenProject(aim, far, 3.0f, 1.6875f, 3.0f, curved, &u0, &v0));
+        CHECK(screenPick(aim, far, 3.0f, 1.6875f, 3.0f, curved, &u1, &v1));
+        CHECK_NEAR(u0, u1, 1e-4);
+        CHECK_NEAR(v0, v1, 1e-4);
+    }
+}
+
 int main(void) {
     testVectors();
     testQuaternions();
@@ -445,5 +511,6 @@ int main(void) {
     testYawBetween();
     testPoseInFrame();
     testRecentre();
+    testScreenPickThroughNearScreen();
     return checksDone("xr_math");
 }

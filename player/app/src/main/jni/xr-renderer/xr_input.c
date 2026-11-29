@@ -828,6 +828,9 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     ctx->screenPose = ps.screenPose;
     ctx->screenWidth = ps.screenWidth;
     ctx->screenRadius = ps.screenRadius;
+    if (reseeded) {
+        ctx->screenFaceRef = origin;
+    }
     if (reseeded || ctx->screenPlacedDistM < 0.25f) {
         ctx->screenPlacedDistM = reseeded ? distance : screenPlacedDistanceFromOrigin(ctx->screenPose);
     }
@@ -992,6 +995,11 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
 // it is stay as they were set. A room hangs its own picture on its wall, so
 // there it is the placement waiting behind the room that comes round.
 void recentreScreen(XrCtx* ctx) {
+    // A drag, or the ease square after one, lands first: the recentre keeps
+    // the roll and tilt it is handed, and the ease could not finish on a pose
+    // something else set
+    Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    screenLevelSnap(&ctx->screenLevel, &ctx->screenPose, headNow);
     ctx->grabMode = GRAB_NONE;
     subtitleAvoidanceReset(&ctx->subtitleAvoid);
     ctx->subtitleBelowDanmakuAvoiding = 0;
@@ -1008,7 +1016,8 @@ void recentreScreen(XrCtx* ctx) {
     int faceActive = screenFaceViewerActive(ctx->localMedia,
                                             inRoom || roomEffective(ctx) > 0,
                                             ctx->screenFaceViewer);
-    *pose = screenRecentrePose(was, faceActive);
+    *pose = screenRecentrePoseFrom(was, faceActive, ctx->screenFaceRef);
+    ctx->screenFaceRef = screenPlacementOrigin();
     if (inRoom) {
         // Written when the room hands it back, since what is saved from a
         // room's frames is the wall's placement rather than the user's
@@ -1234,7 +1243,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         ctx->grabByGaze = hand == SRC_GAZE;
         if (ctx->grabByGaze) {
             float gu, gv;
-            if (!screenProject(aims[hand], ctx->screenPose, ctx->screenWidth, height,
+            if (!screenPick(aims[hand], ctx->screenPose, ctx->screenWidth, height,
                                ctx->screenRadius, curved, &gu, &gv)) {
                 ctx->grabByGaze = 0;
                 return;
@@ -1252,6 +1261,13 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
                  mover, ctx->grabScale);
         }
 
+        if (hover == HOVER_CORNER) {
+            // A resize holds the pose it picked up, so an ease square still
+            // running from the last move lands now rather than stopping
+            // part way for good
+            Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+            screenLevelSnap(&ctx->screenLevel, &ctx->screenPose, headNow);
+        }
         ctx->grabHand = mover;
         ctx->grabAim = aims[mover];
         ctx->grabScreen = ctx->screenPose;
@@ -1277,7 +1293,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         // Outside a room the hit itself is not needed any more, but a ray that
         // misses the plane has nothing to measure the drag against
         float u, v;
-        if (!screenProject(aims[hand], ctx->grabScreen, ctx->screenWidth, height,
+        if (!screenPick(aims[hand], ctx->grabScreen, ctx->screenWidth, height,
                            ctx->screenRadius, curved, &u, &v)) {
             return;
         }
@@ -1313,6 +1329,8 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
             screenGrabMoveStepLevel(&ctx->screenLevel, ctx->grabByGaze, ctx->grabScreen,
                                     ctx->grabAim, aims[h], carry, ctx->grabScale, headNow,
                                     ctx->lastInputNs, &ctx->screenPose, &ctx->screenPlacedDistM);
+            ctx->screenFaceRef = screenFaceRefAfterDrag(&ctx->screenLevel, ctx->screenFaceRef,
+                                                        headNow);
         }
         else {
             screenGrabMoveStep(ctx->grabByGaze, ctx->grabScreen, ctx->grabAim, aims[h],
@@ -1340,7 +1358,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
     }
     else {
         float u, v;
-        if (!screenProject(aims[h], ctx->grabScreen, ctx->grabWidth, ctx->grabHeight,
+        if (!screenPick(aims[h], ctx->grabScreen, ctx->grabWidth, ctx->grabHeight,
                            ctx->grabRadius, curved, &u, &v)) {
             return;
         }
@@ -1761,7 +1779,7 @@ static int furnitureHover(XrCtx* ctx, int hover, float u, float v, const BarFram
 static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
     float pu = 0.0f, pv = 0.0f;
     int picture = HOVER_NONE;
-    if (screenProject(f->aimPoses[h], f->screenPose, ctx->screenWidth, f->height,
+    if (screenPick(f->aimPoses[h], f->screenPose, ctx->screenWidth, f->height,
                       f->radius, f->curved, &pu, &pv)) {
         picture = hoverTest(pu, pv, ctx->screenWidth, f->height, f->cornerSide,
                             &f->corners[h]);
@@ -1789,7 +1807,7 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
     float su, sv;
     const BarFrame* bar = &f->bar;
     int row = HOVER_NONE;
-    if (screenProject(f->aimPoses[h], bar->pose, bar->width, bar->height, bar->radius,
+    if (screenPick(f->aimPoses[h], bar->pose, bar->width, bar->height, bar->radius,
                       bar->curved, &su, &sv)) {
         int unused;
         row = furnitureHover(ctx, hoverTest(su, sv, bar->width, bar->height, 0.0f, &unused),
@@ -1837,7 +1855,7 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
         f->hitV[h] = kbV;
     }
     else if (!f->roomOn) {
-        if (screenProject(f->aimPoses[h], f->screenPose, ctx->screenWidth, f->height,
+        if (screenPick(f->aimPoses[h], f->screenPose, ctx->screenWidth, f->height,
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], ctx->screenWidth, f->height,
                                   f->cornerSide, &f->corners[h]);
@@ -2128,6 +2146,14 @@ static void setHandsLocked(XrCtx* ctx, int locked, const char* from) {
         ctx->stillFor = 0.0f;
         ctx->movingFor = 0.0f;
         if (ctx->grabMode != GRAB_NONE) {
+            if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
+                // Let go like a release: what is left of the ease square
+                // finishes toward the head, rather than the roll and tilt of
+                // this frame of it staying for good
+                screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+                Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+                screenLevelRelease(&ctx->screenLevel, ctx->screenPose, headNow);
+            }
             ctx->grabMode = GRAB_NONE;
             ctx->grabByGaze = 0;
             ctx->poseDirty = 1;
@@ -4319,7 +4345,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     }
 
     if (res.adjustStarted) {
-        screenAdjustSnapshotCapture(&ctx->adjustSnap, ctx->screenPose, ctx->screenWidth,
+        // B puts back the pose a drag's ease square lands on, not the frame of
+        // it the stick happened to start on, whose roll would then stay
+        XrPosef undoPose = screenLevelLandedPose(&ctx->screenLevel, ctx->screenPose, head);
+        screenAdjustSnapshotCapture(&ctx->adjustSnap, undoPose, ctx->screenWidth,
                                     ctx->screenRadius, ctx->screenPlacedDistM);
         ctx->adjustRefHeadPos = head;
         Vec3 diff = vecSub(sp, head);
@@ -4369,7 +4398,21 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     // Grip-on-screen sphere drag (preserves distance from snapshotted viewer head)
     if (res.sphereDragActive && (ctx->grabMode == GRAB_NONE || ctx->grabMode == GRAB_SPHERE)) {
         int gh = ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT : HAND_LEFT;
-        if (f->aimValid[gh]) {
+        if (ctx->grabMode == GRAB_SPHERE && !f->aimValid[ctx->grabHand]) {
+            // The aim dropped out mid drag: the screen stays where it is but keeps squaring up
+            // to the head (and held off it) while the ease clock runs, so nothing jumps when
+            // the aim comes back
+            if (ctx->screenLevel.active && !ctx->screenLevel.released) {
+                ctx->screenPose = screenLevelHoldPose(&ctx->screenLevel, ctx->screenPose, head,
+                                                      ctx->lastInputNs);
+                ctx->screenFaceRef = screenFaceRefAfterDrag(&ctx->screenLevel,
+                                                            ctx->screenFaceRef, head);
+                ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+                f->screenPose = ctx->screenPose;
+                f->bar = barFrame(ctx);
+            }
+        }
+        else if (f->aimValid[gh]) {
             if (ctx->grabMode != GRAB_SPHERE) {
                 ctx->grabMode = GRAB_SPHERE;
                 ctx->grabHand = gh;
@@ -4386,6 +4429,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                 ctx->screenPose = screenSphereDragLevel(&ctx->screenLevel, ctx->grabScreen,
                                                         ctx->grabAim, f->aimPoses[ctx->grabHand],
                                                         ctx->grabHeadPos, head, ctx->lastInputNs);
+                ctx->screenFaceRef = screenFaceRefAfterDrag(&ctx->screenLevel,
+                                                            ctx->screenFaceRef, head);
             }
             else {
                 ctx->screenPose = screenSphereDrag(ctx->grabScreen, ctx->grabAim,
@@ -4980,6 +5025,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // and flattens it whatever the preference and the panel say.
     f.roomOn = roomEffective(ctx) > 0;
     f.xform.toHead = headLocked && !f.roomOn;
+    // What the palette shows in front of the face stays in front of a near picture:
+    // the viewing distance the layers settled last frame, kept only where the picture
+    // can come that near (local playback, world locked, out of a room)
+    ctx->palette.screenViewDistM = ctx->screenViewDist.valid ? ctx->screenViewDist.heldM : 0.0f;
     float videoHOverW = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                                     ctx->stereoSourceFormat);
     f.height = ctx->screenWidth * videoHOverW;
@@ -5008,6 +5057,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     if (f.xform.ok) {
         ctx->headWorldPose = head.pose;
         ctx->headWorldPoseValid = 1;
+    }
+    if (headOk && (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+        ctx->headWorldOri = head.pose.orientation;
+        ctx->headWorldOriValid = 1;
     }
     if (f.xform.toHead) {
         // In its own frame the head is always at the origin looking down -z
@@ -5167,7 +5220,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
                 : ((f.hand >= 0 && f.hand < HAND_COUNT && f.aimValid[f.hand]) ? f.hand : -1);
         if (ah >= 0) {
             float au = 0.5f, av = 0.5f;
-            if (screenProject(f.aimPoses[ah], f.screenPose, ctx->screenWidth, f.height,
+            if (screenPick(f.aimPoses[ah], f.screenPose, ctx->screenWidth, f.height,
                               f.radius, f.curved, &au, &av)) {
                 if (au < 0.0f) au = 0.0f;
                 if (au > 1.0f) au = 1.0f;
@@ -5266,6 +5319,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
         screenRestorePoseOrientation(&ctx->screenPose, screenPlacementOrigin(), faceActive,
                                      hasExplicitPitch ? 1 : 0, COG_TILT_MAX,
                                      &ctx->screenTiltOffset);
+        ctx->screenFaceRef = screenPlacementOrigin();
     }
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
@@ -5319,10 +5373,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* en
     int prev = ctx->screenFaceViewer;
     ctx->screenFaceViewer = next;
     if (ctx->localMedia && ctx->placementValid && roomEffective(ctx) <= 0 && next != prev) {
-        Vec3 refPos = screenPlacementOrigin();
+        // Off: the offset is read against, and the yaw kept toward, the point the screen faces
+        // now. On: it faces the viewer where they are, as the next drag would.
+        Vec3 refPos = ctx->screenFaceRef;
         if (!next) {
             // Turning OFF: capture current cog tilt offset (if any) before removing auto-pitch
             ctx->screenTiltOffset = screenCogReadTiltRad(ctx->screenPose, refPos, 1, COG_TILT_MAX);
+        }
+        else {
+            refPos = (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+            ctx->screenFaceRef = refPos;
         }
         screenToggleFaceViewerPose(&ctx->screenPose, refPos, ctx->screenTiltOffset, next);
     }

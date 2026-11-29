@@ -638,11 +638,18 @@ static void addGlowLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
         // cover a flat glow's, leaving it only above and below, so the glow
         // curves with it: the same axis, a little inside the same radius,
         // around the picture as drawn
+        // How proud of it is the viewer's distance's business: a near picture's
+        // glow comes in toward it (glowProudM)
+        float viewDist = ctx->screenPlacedDistM >= 0.25f
+                ? ctx->screenPlacedDistM : overlayViewerDistM(view->screenPose, view->headLocked,
+                                                              view->roomOn, (Vec3){ ctx->headPos.x,
+                                                              ctx->headPos.y, ctx->headPos.z });
+        float proud = glowProudM(viewDist);
         GlowCylinder shape;
         float fit = cylinderFit(view->screenWidth, ctx->screenRadius);
         if (view->screenCurved
-                && glowCylinderFor(view->screenWidth * fit, view->screenHeight * fit,
-                                   ctx->screenRadius, &shape)) {
+                && glowCylinderForProud(view->screenWidth * fit, view->screenHeight * fit,
+                                        ctx->screenRadius, proud, &shape)) {
             XrCompositionLayerCylinderKHR* cyl = &layers->glowCylinder;
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
@@ -666,7 +673,7 @@ static void addGlowLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
         // Local +z is toward the viewer, the side the cylinder puts its axis,
         // so this sits just proud of the picture. The layer order is what
         // keeps it under the picture, not the depth.
-        Vec3 proudLocal = { 0.0f, 0.0f, GLOW_PROUD_M };
+        Vec3 proudLocal = { 0.0f, 0.0f, proud };
         quadLayer(&layers->glow, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                   ctx->glowSwapchain, GLOW_TEX, GLOW_TEX, view->space,
                   poseOffset(view->screenPose, proudLocal),
@@ -774,7 +781,9 @@ static void addDanmakuLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     if (dm->drawnShadow && dm->shadowSwapchain != XR_NULL_HANDLE
             && dm->lastLayout.picOverlapBotFrac > dm->lastLayout.picOverlapTopFrac + 0.001f) {
         float screenDist = ctx->screenPlacedDistM >= 0.25f
-                ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view->screenPose);
+                ? ctx->screenPlacedDistM : overlayViewerDistM(view->screenPose, view->headLocked,
+                                                              view->roomOn, (Vec3){ ctx->headPos.x,
+                                                              ctx->headPos.y, ctx->headPos.z });
         OverlaySurfaceGeom shSurf;
         if (overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
                                   ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
@@ -2531,6 +2540,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (!(viewerDistForClamp > 0.1f)) {
         viewerDistForClamp = distance > 0.1f ? distance : 3.0f;
     }
+    if (ctx->localMedia && !view.roomOn && !view.headLocked && ctx->placementValid) {
+        // What the overlays size against is the head's distance, held through its sway,
+        // rather than the origin's, which is wrong by as much as the head is off it
+        ctx->screenPlacedDistM = screenViewDistStep(&ctx->screenViewDist, view.screenPose,
+                                                    headNow);
+    }
+    else {
+        ctx->screenViewDist.valid = 0;
+    }
     float effScreenWidthM = view.screenCurved
             ? view.screenWidth * cylinderFit(view.screenWidth, ctx->screenRadius)
             : view.screenWidth;
@@ -2728,10 +2746,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     int64_t dmWallNs = 0;
     // depth3d G4/G5a: render instanced cross-screen stereoscopic danmaku layers strictly for local playback
     if (ctx->localMedia && ctx->shouldRender && ctx->everRendered) {
-        // B2/M1: Use screen placement distance for stable angular layout & ignoring light head
-        // lean, while passing the real viewer distance so the 1.50 m comfort floor is always held.
+        // B2/M1: Use the held viewing distance (screenViewDistStep: the head's, through its
+        // sway) for a stable angular layout, while passing the real viewer distance so the
+        // 1.50 m comfort floor is always held.
         float refDist = ctx->screenPlacedDistM >= 0.25f
-                ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(view.screenPose);
+                ? ctx->screenPlacedDistM : viewerDistForClamp;
         float viewerDist = viewerDistForClamp;
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
@@ -2808,6 +2827,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // control-bar yield after final subtitle placement.
         Vec3 dmSurroundAnchor = (ctx->danmaku.surroundAnchor.valid && !(view.headLocked && !view.roomOn))
                 ? ctx->danmaku.surroundAnchor.pos : (Vec3){ 0.0f, 0.0f, 0.0f };
+        // A manual band's footprint on the screen is taken at the yaw the band is levelled at,
+        // held in steps (B3)
+        overlayDanmakuAvoidanceCacheSetHeadYaw(&ctx->danmakuAvoidCache,
+                                               ctx->danmaku.surroundHeadYawValid,
+                                               ctx->danmaku.surroundHeadYawRad);
         overlayComputeDanmakuAvoidanceInputsForScreenCached(
                 &ctx->danmakuAvoidCache,
                 ctx->danmaku.zoneActive, &ctx->danmaku.lastLayout,

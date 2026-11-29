@@ -56,7 +56,9 @@ public final class HeadsetProfile {
     /**
      * The XR2 Gen 1 headsets (PICO 4, Quest 2, Quest Pro), which have a lot
      * less GPU headroom than the Gen 2 devices the stream was tuned on. The
-     * depth model is most of the cost of a 3D frame, so its rate is the big
+     * PICO Neo 3 has the same chip: it is not among them only because it is
+     * untested, so it runs on STANDARD until it has been tried. The depth
+     * model is most of the cost of a 3D frame, so its rate is the big
      * lever, and 72 is what these panels run at natively. They have neither
      * the memory nor the fill rate for a full size room, so they start on the
      * smallest tier and the 2048 atlases.

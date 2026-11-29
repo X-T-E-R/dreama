@@ -429,7 +429,7 @@ class ScreenReadoutAndPrefsTest {
         val oldLocal = com.limelight.local.PaletteStore.readGlobal(oldStore)
         assertEquals(1.2f, oldLocal.screenDistM, 1e-5f)
         assertEquals(50.0f, oldLocal.screenFovDeg, 3.0f)
-        assertEquals(12, PreferenceConfiguration.readPreferences(oldStore, false).vrLocalDistance)
+        assertEquals(12, PreferenceConfiguration.readPreferences(oldStore, HeadsetProfile.STANDARD).vrLocalDistance)
 
         // A new near placement saves and loads at 0.5 m (5 dm), not clamped back to 1.2 m
         val nearStore = MapPrefsStore()
@@ -437,23 +437,92 @@ class ScreenReadoutAndPrefsTest {
             nearStore,
             com.limelight.local.PaletteStore.readGlobal(nearStore).copy(screenFovDeg = 30.0f, screenDistM = 0.5f),
         )
-        assertEquals(5, PreferenceConfiguration.readPreferences(nearStore, false).vrLocalDistance)
+        assertEquals(5, PreferenceConfiguration.readPreferences(nearStore, HeadsetProfile.STANDARD).vrLocalDistance)
         val nearLocal = com.limelight.local.PaletteStore.readGlobal(nearStore)
         assertEquals(0.5f, nearLocal.screenDistM, 1e-5f)
-        // Decimetre size keys round the 0.27 m width to 0.3 m (待改: centimetre keys), so it reloads
-        // a few degrees wider than it was saved
-        assertTrue(nearLocal.screenFovDeg >= 30.0f && nearLocal.screenFovDeg < 35.0f)
+        // The centimetre keys beside the decimetre ones keep the 0.27 m width, so it reloads at
+        // the 30 deg it was saved at rather than the 33.4 deg 0.3 m would give
+        assertEquals(30.0f, nearLocal.screenFovDeg, 0.3f)
         // Below the floor it is held at 0.5 m
         nearStore.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, 2)
-        assertEquals(5, PreferenceConfiguration.readPreferences(nearStore, false).vrLocalDistance)
+        assertEquals(5, PreferenceConfiguration.readPreferences(nearStore, HeadsetProfile.STANDARD).vrLocalDistance)
         assertEquals(0.5f, com.limelight.local.PaletteStore.readGlobal(nearStore).screenDistM, 1e-5f)
 
         // PC streaming keeps 2..8 m even when handed a near local distance
         val stream = MapPrefsStore()
         StreamSettingsMapper.setScreenDistanceMeters(stream, 0.5f)
-        assertEquals(20, StreamSettingsMapper.read(stream, false).actualScreenDistanceDm)
+        assertEquals(20, StreamSettingsMapper.read(stream, HeadsetProfile.STANDARD).actualScreenDistanceDm)
         val dims = PreferenceConfiguration.clampStreamingScreenDimensions(5, 3)
         assertEquals(20, dims[0])
+    }
+
+    @Test
+    fun localPlacementPersistsInCentimetresAndOlderDecimetreStoresStillLoad() {
+        // A screen pulled in to 0.54 m at 30 deg comes back there, not at 0.5 m / 33.4 deg
+        val store = MapPrefsStore()
+        com.limelight.local.PaletteStore.saveGlobal(
+            store,
+            com.limelight.local.PaletteStore.readGlobal(store).copy(screenFovDeg = 30.0f, screenDistM = 0.54f),
+        )
+        assertEquals(5, store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, -1))
+        assertEquals(54, store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, -1))
+        val back = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals(0.54f, back.screenDistM, 1e-4f)
+        assertEquals(30.0f, back.screenFovDeg, 0.3f)
+        val cfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
+        assertEquals(5, cfg.vrLocalDistance)
+        assertEquals(54, cfg.vrLocalDistanceCm)
+        assertEquals(29, cfg.vrLocalScreenSizeCm)
+        // What a decimetre store alone would have given back
+        assertEquals(
+            33.4f,
+            ScreenReadout.fovDegFromFlatWidth(cfg.vrLocalScreenSize / 10.0f, cfg.vrLocalDistance / 10.0f),
+            0.1f,
+        )
+        // Saved again unchanged, it stays put: no creep over repeated adjusts
+        com.limelight.local.PaletteStore.saveGlobal(store, back)
+        assertEquals(0.54f, com.limelight.local.PaletteStore.readGlobal(store).screenDistM, 1e-4f)
+        assertEquals(30.0f, com.limelight.local.PaletteStore.readGlobal(store).screenFovDeg, 0.3f)
+
+        // A store from before the centimetre keys loads its decimetres exactly as before
+        val old = MapPrefsStore()
+        old.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, 14)
+        old.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING, 16)
+        val oldCfg = PreferenceConfiguration.readPreferences(old, HeadsetProfile.STANDARD)
+        assertEquals(140, oldCfg.vrLocalDistanceCm)
+        assertEquals(160, oldCfg.vrLocalScreenSizeCm)
+        assertEquals(1.4f, com.limelight.local.PaletteStore.readGlobal(old).screenDistM, 1e-5f)
+
+        // A decimetre key moved since (an older build writing decimetres alone) wins over a
+        // centimetre key that no longer rounds to it
+        store.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, 20)
+        assertEquals(200, PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrLocalDistanceCm)
+        assertEquals(2.0f, com.limelight.local.PaletteStore.readGlobal(store).screenDistM, 1e-5f)
+        assertEquals(54, ScreenReadout.localCentimetres(5, true, 54))
+        assertEquals(55, ScreenReadout.localCentimetres(5, true, 55))
+        assertEquals(50, ScreenReadout.localCentimetres(5, true, 56))
+        assertEquals(50, ScreenReadout.localCentimetres(5, false, 54))
+
+        // 2D Settings sets decimetre defaults and takes the finer keys with it, even where its
+        // value would still round to them
+        val twoD = MapPrefsStore()
+        com.limelight.local.PaletteStore.saveGlobal(
+            twoD,
+            com.limelight.local.PaletteStore.readGlobal(twoD).copy(screenFovDeg = 50.0f, screenDistM = 2.04f),
+        )
+        StreamSettingsMapper.setScreenDistanceMeters(twoD, 2.0f)
+        assertFalse(twoD.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING))
+        assertFalse(twoD.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING))
+        assertEquals(2.0f, com.limelight.local.PaletteStore.readGlobal(twoD).screenDistM, 1e-5f)
+        assertEquals(200, PreferenceConfiguration.readPreferences(twoD, HeadsetProfile.STANDARD).vrLocalDistanceCm)
+
+        // The smallest screen keeps its 0.27 m width instead of the 0.3 m decimetre floor
+        val smallest = MapPrefsStore()
+        PreferenceConfiguration.saveLocalScreenDimensions(smallest.asSharedPreferences(), 30.0f, 0.5f)
+        val smallCfg = PreferenceConfiguration.readPreferences(smallest, HeadsetProfile.STANDARD)
+        assertEquals(50, smallCfg.vrLocalDistanceCm)
+        assertEquals(27, smallCfg.vrLocalScreenSizeCm)
+        assertEquals(3, smallCfg.vrLocalScreenSize)
     }
 
     @Test

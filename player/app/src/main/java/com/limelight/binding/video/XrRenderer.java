@@ -1176,13 +1176,21 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
             }
             if (prefConfig != null) {
-                prefConfig.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
-                        Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
-                prefConfig.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
-                        Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
-                                Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
+                setLocalPrefDimensions(prefConfig, fovDeg, distM);
             }
         }
+    }
+
+    // What a later start places a local screen at, in decimetres and the centimetres it uses
+    private static void setLocalPrefDimensions(PreferenceConfiguration config, float fovDeg,
+                                               float distM) {
+        float flatW = ScreenReadout.flatWidthMeters(fovDeg, distM);
+        config.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
+                Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
+        config.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
+                Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM, Math.round(flatW * 10.0f)));
+        config.vrLocalDistanceCm = ScreenReadout.clampLocalDistCm(Math.round(distM * 100.0f));
+        config.vrLocalScreenSizeCm = ScreenReadout.clampLocalSizeCm(Math.round(flatW * 100.0f));
     }
 
     public void setLocalEnvironment(int envCell, boolean passthroughDim) {
@@ -2136,8 +2144,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         float distance;
         float quadWidth;
         if (localMedia) {
-            distance = prefs.vrLocalDistance / 10.0f;
-            quadWidth = prefs.vrLocalScreenSize / 10.0f;
+            distance = prefs.vrLocalDistanceCm / 100.0f;
+            quadWidth = prefs.vrLocalScreenSizeCm / 100.0f;
         } else {
             int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
                     prefs.vrDistance, prefs.vrScreenSize);
@@ -3397,11 +3405,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 PreferenceConfiguration.saveLocalScreenDimensions(
                         PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
                 if (prefConfig != null) {
-                    prefConfig.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
-                            Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
-                    prefConfig.vrLocalScreenSize = Math.max(ScreenReadout.MIN_SCREEN_SIZE_DM,
-                            Math.min(ScreenReadout.MAX_SCREEN_SIZE_DM,
-                                    Math.round(ScreenReadout.flatWidthMeters(fovDeg, distM) * 10.0f)));
+                    setLocalPrefDimensions(prefConfig, fovDeg, distM);
                 }
             } else {
                 PreferenceConfiguration.saveGlobalScreenDimensions(
@@ -3961,7 +3965,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             int minWTenths = (int)inputState[IN_DMZONE_MIN_WIDTH_TENTHS];
             int maxWTenths = (int)inputState[IN_DMZONE_MAX_WIDTH_TENTHS];
             float fallbackFov = prefConfig != null ? ScreenReadout.fovDegFromFlatWidth(
-                    prefConfig.vrLocalScreenSize / 10.0f, prefConfig.vrLocalDistance / 10.0f) : 50.0f;
+                    prefConfig.vrLocalScreenSizeCm / 100.0f, prefConfig.vrLocalDistanceCm / 100.0f) : 50.0f;
             // S5: Use drawn width and effective min/max exported directly from native lastLayout.
             float effW = effWTenths > 0 ? (effWTenths / 10.0f) : (fallbackFov + 2.0f * (ovhTenths / 10.0f));
             float minW = minWTenths > 0 ? (minWTenths / 10.0f) : (fallbackFov + 8.0f);

@@ -594,7 +594,7 @@ float cogSliderValue(XrCtx* ctx, int face, int slider) {
         // Level (or zero offset when G2 auto-facing is active) sits at the middle of the track
         int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
-        float tilt = screenCogReadTiltRad(ctx->screenPose, screenPlacementOrigin(),
+        float tilt = screenCogReadTiltRad(ctx->screenPose, ctx->screenFaceRef,
                                           faceActive, COG_TILT_MAX);
         t = (tilt + COG_TILT_MAX) / (2.0f * COG_TILT_MAX);
     }
@@ -737,12 +737,13 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
     else if (slider == COG_SLIDER_HEIGHT) {
         // Straight up and down, so raising the screen does not also bring it
         // nearer the way an arc about the viewer would. When G2 auto-facing is active
-        // in local playback, re-tilt to face the canonical placement origin preserving
+        // in local playback, re-tilt to face the point the screen was last squared to
+        // (the head a drag left it facing, else the placement origin) preserving
         // both cog Tilt offset and Rotate roll (A1).
         float newY = COG_HEIGHT_MIN + t * (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
         int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
-        screenCogApplyHeightY(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+        screenCogApplyHeightY(&ctx->screenPose, ctx->screenFaceRef, faceActive,
                               newY, &ctx->screenTiltOffset);
     }
     else if (slider == COG_SLIDER_TILT) {
@@ -758,7 +759,7 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         // A1: When G2 auto-facing is active in local playback, Tilt is an offset on autoPitch.
         int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
-        screenCogApplyTiltRad(&ctx->screenPose, screenPlacementOrigin(), faceActive,
+        screenCogApplyTiltRad(&ctx->screenPose, ctx->screenFaceRef, faceActive,
                               target, &ctx->screenTiltOffset);
     }
     else if (slider == COG_SLIDER_ROTATE) {

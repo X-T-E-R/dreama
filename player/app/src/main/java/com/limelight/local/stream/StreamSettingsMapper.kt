@@ -421,6 +421,10 @@ object StreamSettingsMapper {
     const val KEY_SCREEN_DISTANCE = PreferenceConfiguration.VR_DISTANCE_PREF_STRING
     const val KEY_LOCAL_SCREEN_SIZE = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING
     const val KEY_LOCAL_SCREEN_DISTANCE = PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING
+    // 2D Settings sets decimetre defaults, so the finer centimetre keys the player writes go
+    // with any decimetre key written here, or one that still rounds to it would stand
+    const val KEY_LOCAL_SCREEN_SIZE_CM = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING
+    const val KEY_LOCAL_SCREEN_DISTANCE_CM = PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING
     const val KEY_CURVATURE = PreferenceConfiguration.VR_CURVATURE_PREF_STRING
     const val KEY_SCREEN_FACE_VIEWER = PreferenceConfiguration.VR_SCREEN_FACE_VIEWER_PREF_STRING
     const val KEY_TRIGGER_SCREEN_ADJUST = PreferenceConfiguration.VR_TRIGGER_SCREEN_ADJUST_PREF_STRING
@@ -730,6 +734,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, preset.decimeters)
             b.putInt(KEY_LOCAL_SCREEN_SIZE, preset.decimeters)
+            b.remove(KEY_LOCAL_SCREEN_SIZE_CM)
         }
     }
 
@@ -737,6 +742,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_DISTANCE, preset.decimeters)
             b.putInt(KEY_LOCAL_SCREEN_DISTANCE, preset.decimeters)
+            b.remove(KEY_LOCAL_SCREEN_DISTANCE_CM)
         }
     }
 
@@ -768,6 +774,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, flatWidthDm)
             b.putInt(KEY_LOCAL_SCREEN_SIZE, localSizeDm)
+            b.remove(KEY_LOCAL_SCREEN_SIZE_CM)
         }
     }
 
@@ -809,6 +816,8 @@ object StreamSettingsMapper {
             b.putInt(KEY_SCREEN_SIZE, newSizeDm)
             b.putInt(KEY_LOCAL_SCREEN_DISTANCE, newDistDm)
             b.putInt(KEY_LOCAL_SCREEN_SIZE, localNewSizeDm)
+            b.remove(KEY_LOCAL_SCREEN_DISTANCE_CM)
+            b.remove(KEY_LOCAL_SCREEN_SIZE_CM)
         }
     }
 

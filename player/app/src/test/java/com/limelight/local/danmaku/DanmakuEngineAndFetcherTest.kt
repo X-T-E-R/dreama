@@ -1932,6 +1932,85 @@ class DanmakuEngineAndFetcherTest {
     }
 
     @Test
+    fun automaticSurroundBandInFrontOfNearScreenFallsBackToAboveStripLikeNative() {
+        // The automatic band keeps its 0.8 m minimum radius, so in front of a screen nearer than
+        // 1.2 m it would sit less than the 0.4 m margin in front of the picture (behind it below
+        // 0.8 m). There it resolves as the ABOVE strip flagged DANMAKU_CLAMP_SURROUND_NEAR, as in
+        // native testSurroundBandDroppedInFrontOfNearScreen.
+        assertEquals(1.2f, DanmakuDepthMath.SURROUND_NEAR_SCREEN_M, 1e-6f)
+        var strips = 0
+        var bands = 0
+        for (i in 0..250) {
+            val d = 0.5f + 0.01f * i
+            val lay = DanmakuDepthMath.resolveZoneLayout(
+                requestedPos = DanmakuPosition.SURROUND,
+                screenFovDeg = 50.0f,
+                screenVFovDeg = 28.125f,
+                requestedRows = 2,
+                screenDistM = d,
+            )
+            val near = d < 1.2f - 1e-4f
+            assertEquals("d=$d", near, DanmakuDepthMath.surroundAutoTooNear(d))
+            if (lay.effectivePos == DanmakuPosition.SURROUND) {
+                bands++
+                assertFalse("d=$d", near)
+                assertTrue("d=$d", d - lay.surroundRadiusM >= DanmakuDepthMath.SURROUND_SCREEN_MARGIN_M - 1e-5f)
+                assertEquals(0, lay.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR)
+            } else {
+                strips++
+                assertTrue("d=$d", near)
+                val above = DanmakuDepthMath.resolveZoneLayout(
+                    requestedPos = DanmakuPosition.ABOVE,
+                    screenFovDeg = 50.0f,
+                    screenVFovDeg = 28.125f,
+                    requestedRows = 2,
+                    screenDistM = d,
+                )
+                assertEquals("d=$d", above.copy(clampMask = above.clampMask or XrShared.DANMAKU_CLAMP_SURROUND_NEAR), lay)
+            }
+        }
+        assertEquals(70, strips)
+        assertEquals(181, bands)
+
+        // Unset distance reads as 3 m; a band the user placed keeps its radius
+        assertFalse(DanmakuDepthMath.surroundAutoTooNear(0.0f))
+        assertFalse(DanmakuDepthMath.surroundAutoTooNear(Float.NaN))
+        val manual = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenDistM = 0.6f,
+            surroundManual = true,
+            surroundElevDeg = -30.0f,
+            surroundRadiusM = 2.5f,
+        )
+        assertEquals(DanmakuPosition.SURROUND, manual.effectivePos)
+        assertEquals(2.5f, manual.surroundRadiusM, 1e-6f)
+
+        // A high near screen takes the usual ABOVE -> BELOW fallback, still flagged
+        val high = DanmakuDepthMath.resolveZoneLayout(
+            requestedPos = DanmakuPosition.SURROUND,
+            screenFovDeg = 50.0f,
+            screenVFovDeg = 28.125f,
+            screenCenterElevDeg = 40.0f,
+            requestedRows = 2,
+            screenDistM = 0.9f,
+        )
+        assertEquals(DanmakuPosition.BELOW, high.effectivePos)
+        assertTrue((high.clampMask and XrShared.DANMAKU_CLAMP_FALLBACK_BELOW) != 0)
+        assertTrue((high.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+
+        // Depth bands follow the resolved strip, not the 0.8 m band radius
+        val auto = DanmakuSettings(position = DanmakuPosition.SURROUND)
+        val nearBands = DanmakuDepthMath.computeDepthBands(0.0f, auto, 0.9f)
+        assertEquals(DanmakuDepthMath.computeDepthBands(0.0f, auto.copy(position = DanmakuPosition.ABOVE), 0.9f), nearBands)
+        assertTrue(nearBands.farDistM > 0.85f && nearBands.farDistM <= 0.9f + 1e-4f)
+        assertEquals(1.1f, DanmakuDepthMath.computeDepthBands(0.0f, auto, 1.5f).farDistM, 1e-5f)
+        val placed = auto.copy(surroundManual = true, surroundRadiusM = 2.5f)
+        assertEquals(2.5f, DanmakuDepthMath.computeDepthBands(0.0f, placed, 0.9f).farDistM, 1e-6f)
+    }
+
+    @Test
     fun partBSurroundDanmakuRadiusVerticalTravelTimeEndFadesAndFixedPlacement() {
         // 1. Band radius rule (R6): R = clamp(screenDist - 0.4, 0.8, 1.8)
         assertEquals(1.6f, DanmakuDepthMath.surroundRadiusM(2.0f), 1e-4f)

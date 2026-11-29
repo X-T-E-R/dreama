@@ -2283,7 +2283,95 @@ static void testAimMountNaturalHoldAndGripInAim(void) {
     CHECK_NEAR(gia1.gripZInAim.z, gia0.gripZInAim.z, 1e-4f);
 }
 
+static float distFromOrigin(XrPosef p) {
+    return sqrtf(p.position.x * p.position.x + p.position.y * p.position.y
+                 + p.position.z * p.position.z);
+}
+
+// C8: what the palette shows in front of the face stays in front of a near
+// picture (0.85 of its viewing distance, screenHeadUiDistM), the pinned one
+// keeping the angle it covers at PALETTE_PIN_DIST_M
+static void testPaletteStaysInFrontOfNearScreen(void) {
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    Vec3 headPos = { 0.0f, 0.0f, 0.0f };
+    PaletteState st;
+    paletteInit(&st);
+
+    // No near picture (streaming, a room, head locked) or a far one: as it was
+    CHECK_NEAR(palettePinDistM(&st), PALETTE_PIN_DIST_M, 1e-6f);
+    CHECK_NEAR(paletteRaiseDistMaxEnterM(&st), PALETTE_RAISE_DIST_MAX_ENTER_M, 1e-6f);
+    CHECK_NEAR(paletteRaiseDistMaxExitM(&st), PALETTE_RAISE_DIST_MAX_EXIT_M, 1e-6f);
+    st.screenViewDistM = 2.0f;
+    CHECK_NEAR(palettePinDistM(&st), PALETTE_PIN_DIST_M, 1e-6f);
+    CHECK_NEAR(paletteRaiseDistMaxEnterM(&st), PALETTE_RAISE_DIST_MAX_ENTER_M, 1e-6f);
+    CHECK_NEAR(paletteRaiseDistMaxExitM(&st), PALETTE_RAISE_DIST_MAX_EXIT_M, 1e-6f);
+    paletteOpenFromBar(&st, head, 1, MS(1000));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteWidthM(&st), PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT, 1e-6f);
+
+    // A picture at 0.5 m: before, the pinned palette opened at 0.5 m, at the picture
+    // and drawn over it; the raise window let a palette in up to 0.6 m and kept it to 0.7
+    paletteInit(&st);
+    st.screenViewDistM = 0.5f;
+    CHECK_NEAR(palettePinDistM(&st), 0.425f, 1e-5f);
+    CHECK_NEAR(paletteRaiseDistMaxEnterM(&st), 0.425f, 1e-5f);
+    CHECK_NEAR(paletteRaiseDistMaxExitM(&st), 0.475f, 1e-5f);
+    CHECK(paletteRaiseDistMaxExitM(&st) < st.screenViewDistM);
+    paletteOpenFromBar(&st, head, 1, MS(1000));
+    CHECK(st.open && st.pinned);
+    float pinD = distFromOrigin(st.pinnedPose);
+    CHECK_NEAR(pinD, 0.425f, 1e-4f);
+    CHECK(pinD < st.screenViewDistM);
+    // The same angle as at PALETTE_PIN_DIST_M: width over distance unchanged
+    CHECK_NEAR(paletteWidthM(&st) / pinD,
+               PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT / PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteHeightM(&st) / pinD,
+               PALETTE_H_M * PALETTE_MOUNT_SCALE_DEFAULT / PALETTE_PIN_DIST_M, 1e-4f);
+
+    // Dragged out past the picture, it stops in front of it on the line from the eyes
+    XrPosef aim = identityPose(0.0f, -0.1f, -0.1f);
+    paletteStartDrag(&st, aim, headPos, 1, MS(1100));
+    XrPosef pushed = aim;
+    pushed.position.z = -0.6f;
+    paletteStepDrag(&st, pushed, headPos);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), 0.425f, 1e-3f);
+    // Pulled back in, it follows the hand again
+    XrPosef pulled = aim;
+    pulled.position.z = -0.05f;
+    paletteStepDrag(&st, pulled, headPos);
+    CHECK(distFromOrigin(st.pinnedPose) < 0.42f);
+    paletteEndDrag(&st);
+
+    // Pinned at 0.5 m before the picture came nearer: reopened in view, it does not
+    // come back at the old spot behind the picture
+    paletteInit(&st);
+    paletteOpenFromMenu(&st, head, head, 0, 1, MS(2000));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    paletteClose(&st, MS(2100));
+    st.screenViewDistM = 0.5f;
+    paletteOpenFromMenu(&st, head, head, 0, 1, MS(3000));
+    CHECK(st.open && st.pinned);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), 0.425f, 1e-4f);
+    // One still in front of it is reused where it was
+    paletteClose(&st, MS(3100));
+    st.screenViewDistM = 0.6f;
+    paletteOpenFromMenu(&st, head, head, 0, 1, MS(4000));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), 0.425f, 1e-4f);
+
+    // Pinned where it stood (taken off the hand), it keeps its own size
+    paletteInit(&st);
+    st.screenViewDistM = 0.5f;
+    st.open = 1;
+    st.pinned = 0;
+    st.poseValid = 1;
+    st.currentPose = identityPose(0.0f, -0.2f, -0.3f);
+    paletteTogglePin(&st, headPos, 0, MS(5000));
+    CHECK(st.pinned);
+    CHECK_NEAR(paletteWidthM(&st), PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT, 1e-6f);
+}
+
 int main(void) {
+    testPaletteStaysInFrontOfNearScreen();
     testHandMountPoseAndRightHandMirror();
     testMountParamsGeometryParsingAndClamping();
     testThumbWebNearRayPinAndFlyBack();

@@ -505,6 +505,8 @@ object DanmakuDepthMath {
     const val SURROUND_DRAG_MIN_ELEV_DEG = -70.0f
     const val SURROUND_DRAG_MAX_ELEV_DEG = 70.0f
     const val SURROUND_SCREEN_MARGIN_M = 0.4f
+    /** Mirrors native `OVERLAY_SURROUND_NEAR_SCREEN_M`: nearer screens show automatic SURROUND as the ABOVE strip. */
+    const val SURROUND_NEAR_SCREEN_M = SURROUND_RADIUS_MIN_M + SURROUND_SCREEN_MARGIN_M
     const val SURROUND_DEFAULT_CENTER_DEG = -28.0f
     const val SURROUND_MIN_CENTER_DEG = -50.0f
     const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
@@ -565,6 +567,26 @@ object DanmakuDepthMath {
         val d = if (screenDistM > 0.0f) screenDistM else 3.0f
         return (d - SURROUND_SCREEN_MARGIN_M).coerceIn(SURROUND_RADIUS_MIN_M, SURROUND_RADIUS_MAX_M)
     }
+
+    /**
+     * Mirrors native `overlaySurroundAutoTooNear`: an automatic band keeps at least
+     * [SURROUND_RADIUS_MIN_M], so in front of a screen nearer than [SURROUND_NEAR_SCREEN_M] it would sit
+     * less than [SURROUND_SCREEN_MARGIN_M] in front of the picture (behind it below 0.8 m).
+     */
+    @JvmStatic
+    fun surroundAutoTooNear(screenDistM: Float): Boolean {
+        val d = if (screenDistM > 0.0f) screenDistM else 3.0f
+        return d < SURROUND_NEAR_SCREEN_M - 1e-4f
+    }
+
+    /** The position the zone resolves to before any strip side fallback (mirrors native resolve). */
+    @JvmStatic
+    fun surroundNearFallbackPos(requestedPos: DanmakuPosition, surroundManual: Boolean, screenDistM: Float): DanmakuPosition =
+        if (requestedPos == DanmakuPosition.SURROUND && !surroundManual && surroundAutoTooNear(screenDistM)) {
+            DanmakuPosition.ABOVE
+        } else {
+            requestedPos
+        }
 
     /**
      * Maximum centre elevation (deg) of a great-circle surround band of angular half-height
@@ -898,13 +920,15 @@ object DanmakuDepthMath {
         settings: DanmakuSettings,
         screenDistM: Float,
     ): DanmakuDepthBands {
+        // Native computes the layers for the resolved position, so an automatic band in front of a
+        // near screen is layered as the ABOVE strip it falls back to
         val bands = computeDepthBandsPct(
             contentPhiDeg = contentPhiDeg,
             floatAuto = settings.floatAuto,
             floatPct = settings.floatPct.toFloat(),
             spreadPct = settings.spreadPct(),
             screenDistM = screenDistM,
-            position = settings.position,
+            position = surroundNearFallbackPos(settings.position, settings.surroundManual, screenDistM),
             debugLiftInsideCap = settings.debugLiftInsideCap,
         )
         if (settings.position == DanmakuPosition.SURROUND && settings.surroundManual) {
@@ -1166,7 +1190,11 @@ object DanmakuDepthMath {
         // uses world elevation limits (+55 deg above / -50 deg below) against the possibly tilted screen.
         val elev = screenCenterElevDeg.coerceIn(-85.0f, 85.0f)
         val effPitch = (screenPitchDeg ?: -elev).coerceIn(-85.0f, 85.0f)
-        if (requestedPos == DanmakuPosition.SURROUND) {
+        // Automatic SURROUND in front of a screen nearer than 1.2 m resolves as the ABOVE strip
+        // flagged DANMAKU_CLAMP_SURROUND_NEAR (native overlayResolveDanmakuZoneWithSideLatch)
+        val surroundNear = requestedPos == DanmakuPosition.SURROUND &&
+            surroundNearFallbackPos(requestedPos, surroundManual, screenDistM) != DanmakuPosition.SURROUND
+        if (requestedPos == DanmakuPosition.SURROUND && !surroundNear) {
             val r = requestedRows.coerceIn(1, 5)
             val center: Float
             val top: Float
@@ -1282,8 +1310,8 @@ object DanmakuDepthMath {
         val maxStripW = max(sFov, min(sFov + 2.0f * (CROSS_MAX_OVERHANG_DEG * stripScale), stripAbsMaxW))
         val minStripW = min(sFov + 2.0f * (STRIP_MIN_OVERHANG_DEG * stripScale), maxStripW)
 
-        var pos = requestedPos
-        var clampMask = 0
+        var pos = if (surroundNear) DanmakuPosition.ABOVE else requestedPos
+        var clampMask = if (surroundNear) XrShared.DANMAKU_CLAMP_SURROUND_NEAR else 0
 
         if (pos == DanmakuPosition.CROSS && !canCurve && (sFov + 2.0f * CROSS_MIN_OVERHANG_DEG > baseMaxW + 1e-3f)) {
             pos = DanmakuPosition.INSIDE

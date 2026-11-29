@@ -8505,7 +8505,933 @@ static void testNearScreenOverlaysSitOnTheScreenPlane(void) {
     CHECK(sur.nearPct == 0.0f);
 }
 
+// B4 / pole: exact image of a surround band (double precision, independent of xr_overlay.c's
+// own maths): the band's midline tilt where it crosses the gaze column, seen from an eye at E
+typedef struct { double x, y, z; } B4V;
+#define B4_DEG2RAD ((float)M_PI / 180.0f)
+#define B4_RAD2DEG (180.0f / (float)M_PI)
+static B4V b4Rot(XrQuaternionf q, B4V v) {
+    double qw = q.w, qx = q.x, qy = q.y, qz = q.z;
+    double tx = 2.0 * (qy * v.z - qz * v.y), ty = 2.0 * (qz * v.x - qx * v.z),
+           tz = 2.0 * (qx * v.y - qy * v.x);
+    B4V r = { v.x + qw * tx + (qy * tz - qz * ty), v.y + qw * ty + (qz * tx - qx * tz),
+              v.z + qw * tz + (qx * ty - qy * tx) };
+    return r;
+}
+static B4V b4CylPoint(const OverlaySurfaceGeom* s, double ang, double y) {
+    B4V loc = { -s->radius * sin(ang), y, -s->radius * cos(ang) };
+    B4V w = b4Rot(s->axisPose.orientation, loc);
+    B4V r = { w.x + s->axisPose.position.x, w.y + s->axisPose.position.y,
+              w.z + s->axisPose.position.z };
+    return r;
+}
+static int b4Img(B4V e, XrQuaternionf head, B4V p, double* ix, double* iy) {
+    XrQuaternionf inv = { -head.x, -head.y, -head.z, head.w };
+    B4V d = { p.x - e.x, p.y - e.y, p.z - e.z };
+    B4V c = b4Rot(inv, d);
+    if (c.z > -1e-6) return 0;
+    *ix = c.x / -c.z;
+    *iy = c.y / -c.z;
+    return 1;
+}
+// Tilt (deg) of the band midline at the image column x = 0, the crossing nearest the gaze
+static int b4GazeTilt(const OverlaySurfaceGeom* s, B4V e, XrQuaternionf head, double* outTilt,
+                      double* outIyDeg) {
+    const int n = 2000;
+    double c0 = -0.5 * s->centralAngle, c1 = 0.5 * s->centralAngle;
+    double pa = 0.0, px = NAN, bestIy = 1e9;
+    int found = 0;
+    for (int i = 0; i <= n; i++) {
+        double a = c0 + (c1 - c0) * i / n, ix, iy;
+        if (!b4Img(e, head, b4CylPoint(s, a, 0.0), &ix, &iy)) { px = NAN; continue; }
+        if (!isnan(px) && px * ix <= 0.0 && fabs(ix - px) < 1.0) {
+            double aa = pa + (a - pa) * (0.0 - px) / (ix - px);
+            double h = 1e-5, x0, y0, x1, y1;
+            if (b4Img(e, head, b4CylPoint(s, aa - h, 0.0), &x0, &y0)
+                && b4Img(e, head, b4CylPoint(s, aa + h, 0.0), &x1, &y1)) {
+                double qy = 0.5 * (y0 + y1);
+                if (fabs(qy) < fabs(bestIy)) {
+                    double t = atan2(y1 - y0, x1 - x0) * 180.0 / M_PI;
+                    while (t > 90.0) t -= 180.0;
+                    while (t <= -90.0) t += 180.0;
+                    bestIy = qy;
+                    *outTilt = t;
+                    found = 1;
+                }
+            }
+        }
+        pa = a;
+        px = ix;
+    }
+    if (found) *outIyDeg = atan(bestIy) * 180.0 / M_PI;
+    return found;
+}
+static XrQuaternionf b4Head(float yawDeg, float pitchDeg, float rollDeg) {
+    return quatNorm(quatMul(quatMul(
+            axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, yawDeg * B4_DEG2RAD),
+            axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, pitchDeg * B4_DEG2RAD)),
+            axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, rollDeg * B4_DEG2RAD)));
+}
+static void b4Layout(OverlayDanmakuZoneLayout* l, float e, float radius) {
+    memset(l, 0, sizeof(*l));
+    l->effectivePos = DANMAKU_POS_SURROUND;
+    l->widthDeg = 150.0f;
+    l->topElevDeg = e + 4.0f;
+    l->botElevDeg = e - 4.0f;
+    l->heightDeg = 8.0f;
+    l->surroundManual = 1;
+    l->surroundRadiusM = radius;
+    l->texMarginV = 1.0f / 10.0f;
+    l->texW = 2048;
+    l->texH = 256;
+}
+
+// B4: off the anchor the band is level where the gaze column crosses it (before, levelled at
+// the head's heading, it tilted there 1.4 deg 0.2 m off a 0.8 m sphere and 13.5 deg 0.5 m off);
+// with the head at the anchor it is the heading. Pole NIT: the yaw is roll-free up to 80 deg
+// of pitch (before 8.4 deg at roll 10, pitch 80) and continuous through straight up / down
+// (before it flipped 180 deg at pitch 104.6), from orientation alone.
+static void testBandLevelAtGazeAndThroughPole(void) {
+    XrPosef scr;
+    memset(&scr, 0, sizeof(scr));
+    scr.orientation.w = 1.0f;
+    scr.position.z = -3.0f;
+    Vec3 anchor = { 0.0f, 0.0f, 0.0f };
+    const float offs[4] = { 0.1f, 0.2f, 0.3f, 0.5f };
+    const float radii[5] = { 0.8f, 1.2f, 1.8f, 3.0f, 6.0f };
+    const float elevs[4] = { -50.0f, -28.0f, 0.0f, 40.0f };
+    const B4V dirs[6] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 },
+                          { 0, 0, -1 } };
+    double before[4][5], after[4][5], maxDev[4];
+    int measured = 0;
+    for (int io = 0; io < 4; io++) {
+        maxDev[io] = 0.0;
+        for (int ir = 0; ir < 5; ir++) {
+            before[io][ir] = 0.0;
+            after[io][ir] = 0.0;
+            for (int ie = 0; ie < 4; ie++) {
+                OverlayDanmakuZoneLayout lay;
+                b4Layout(&lay, elevs[ie], radii[ir]);
+                for (int yaw = 0; yaw < 360; yaw += 30) {
+                    for (int d = 0; d < 6; d++) {
+                        B4V e = { dirs[d].x * offs[io], dirs[d].y * offs[io], dirs[d].z * offs[io] };
+                        Vec3 ef = { (float)e.x, (float)e.y, (float)e.z };
+                        XrQuaternionf head = b4Head((float)yaw, elevs[ie], 0.0f);
+                        int ok = 0;
+                        float h = overlaySurroundStepHeadYaw(head, 0.0f, 0, &ok);
+                        float psi = overlaySurroundStepLevelYaw(head, ef, anchor, &lay, 3.0f, 0.0f, 0, &ok);
+                        CHECK(ok == 1);
+                        double dev = fabs(levelTestWrapDeg((psi - h) * B4_RAD2DEG));
+                        if (dev > maxDev[io]) maxDev[io] = dev;
+                        for (int k = 0; k < 2; k++) {
+                            OverlaySurfaceGeom sg;
+                            if (!overlayComputeSurroundSurfaceAtHeadYaw(anchor, scr, 3.0f, 1, &lay,
+                                                                        k ? psi : h, &sg)) continue;
+                            double t = 0.0, iy = 0.0;
+                            if (!b4GazeTilt(&sg, e, head, &t, &iy) || fabs(iy) > 40.0) continue;
+                            double* slot = k ? &after[io][ir] : &before[io][ir];
+                            if (fabs(t) > *slot) *slot = fabs(t);
+                            measured++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(measured > 4000);
+    // before: the reviewer's numbers
+    CHECK(before[1][0] > 1.3 && before[3][0] > 13.0);
+    for (int io = 0; io < 4; io++) {
+        for (int ir = 0; ir < 5; ir++) {
+            if (io == 3 && ir == 0) {
+                CHECK(after[io][ir] < 2.0);   // 0.5 m off a 0.8 m sphere: 13.5 -> 1.5 deg
+            }
+            else {
+                CHECK(after[io][ir] < 0.05);
+            }
+            CHECK(after[io][ir] <= before[io][ir] + 1e-3);
+        }
+    }
+    // It stays near the heading (the band's top/bottom still where the viewer faces)
+    CHECK(maxDev[0] < 1.0 && maxDev[1] < 3.0 && maxDev[2] < 6.0 && maxDev[3] < 20.0);
+
+    // With the head at the anchor, or no usable position, it is the heading
+    {
+        OverlayDanmakuZoneLayout lay;
+        b4Layout(&lay, -28.0f, 1.2f);
+        for (int yaw = -180; yaw < 180; yaw += 20) {
+            for (int p = -60; p <= 60; p += 20) {
+                XrQuaternionf head = b4Head((float)yaw, (float)p, 7.0f);
+                int ok = 0;
+                float h = overlaySurroundStepHeadYaw(head, 0.0f, 0, &ok);
+                float a = overlaySurroundStepLevelYaw(head, anchor, anchor, &lay, 3.0f, 0.0f, 0, &ok);
+                Vec3 nanPos = { NAN, 0.0f, 0.0f };
+                float b = overlaySurroundStepLevelYaw(head, nanPos, anchor, &lay, 3.0f, 0.0f, 0, &ok);
+                CHECK(ok == 1);
+                CHECK(fabsf(levelTestWrapDeg((a - h) * B4_RAD2DEG)) < 1e-3f);
+                CHECK(fabsf(levelTestWrapDeg((b - h) * B4_RAD2DEG)) < 1e-3f);
+            }
+        }
+        // Sway of 1 mm moves psi less than the deadband: it is held exactly
+        XrQuaternionf head = b4Head(25.0f, -20.0f, 0.0f);
+        Vec3 p0 = { 0.2f, 0.0f, -0.1f };
+        Vec3 p1 = { 0.201f, 0.0005f, -0.1f };
+        int ok = 0;
+        float y0 = overlaySurroundStepLevelYaw(head, p0, anchor, &lay, 3.0f, 0.0f, 0, &ok);
+        CHECK(overlaySurroundStepLevelYaw(head, p1, anchor, &lay, 3.0f, y0, 1, &ok) == y0);
+        // Nothing usable from tracking: the previous yaw is held
+        XrQuaternionf lost = { NAN, NAN, NAN, NAN };
+        CHECK(overlaySurroundStepLevelYaw(lost, p0, anchor, &lay, 3.0f, y0, 1, &ok) == y0 && ok == 1);
+    }
+
+    // Pole: roll-free to 80 deg of pitch, continuous through the pole, exact without roll
+    {
+        for (int p = 60; p <= 80; p += 2) {
+            for (int r = -20; r <= 20; r += 10) {
+                int ok = 0;
+                float y = overlaySurroundStepHeadYaw(b4Head(30.0f, (float)p, (float)r), 0.0f, 0, &ok);
+                CHECK(fabsf(levelTestWrapDeg(y * B4_RAD2DEG - 30.0f)) < 0.01f);
+                y = overlaySurroundStepHeadYaw(b4Head(30.0f, (float)-p, (float)r), 0.0f, 0, &ok);
+                CHECK(fabsf(levelTestWrapDeg(y * B4_RAD2DEG - 30.0f)) < 0.01f);
+            }
+        }
+        for (int ir = 0; ir < 2; ir++) {
+            float roll = ir ? 10.0f : 0.0f;
+            OverlayDanmakuZoneLayout lay;
+            b4Layout(&lay, -28.0f, 1.2f);
+            for (int which = 0; which < 2; which++) {
+                float prev = 0.0f, maxStep = 0.0f, maxErr = 0.0f;
+                int prevValid = 0;
+                for (int i = 0; i <= 4800; i++) {
+                    float p = -120.0f + 0.05f * (float)i;
+                    XrQuaternionf head = b4Head(30.0f, p, roll);
+                    Vec3 pos = { 0.2f, 0.05f, -0.1f };
+                    int valid = 0;
+                    float y = which ? overlaySurroundStepLevelYaw(head, pos, anchor, &lay, 3.0f, prev,
+                                                                  prevValid, &valid)
+                                    : overlaySurroundStepHeadYaw(head, prev, prevValid, &valid);
+                    CHECK(valid == 1);
+                    if (i > 0) {
+                        float st = fabsf(levelTestWrapDeg((y - prev) * B4_RAD2DEG));
+                        if (st > maxStep) maxStep = st;
+                    }
+                    float er = fabsf(levelTestWrapDeg(y * B4_RAD2DEG - 30.0f));
+                    if (er > maxErr) maxErr = er;
+                    prev = y;
+                    prevValid = valid;
+                }
+                CHECK(maxStep < 0.2f);
+                if (!which && roll == 0.0f) CHECK(maxErr < 1e-3f);
+                if (!which && roll != 0.0f) CHECK(maxErr < roll + 0.1f);
+            }
+        }
+    }
+}
+
+// B3: where a manual band levelled at head yaw psi crosses a flat screen at -dRef in front
+// of the anchor: the highest point of its top edge on the screen, densely sampled in double
+// (independent of overlay's own sampling), as screen-relative degrees
+static int b3DrawnTopOnFlatScreen(double psi, double e, double halfH, double winW, double W,
+                                  double dRef, double* outTop) {
+    double ce = cos(e);
+    double aL = -psi + winW / 2.0, aR = -psi - winW / 2.0;
+    double thL = atan2(sin(aL) * ce, cos(aL));
+    double thR = atan2(sin(aR) * ce, cos(aR));
+    int any = 0;
+    double top = -90.0;
+    for (int i = 0; i <= 20000; i++) {
+        double th = thR + (thL - thR) * i / 20000.0;
+        // Band frame: yaw psi then pitch e; the edge at band angle th, halfH up
+        double ux = -cos(halfH) * sin(th), uy = sin(halfH), uz = -cos(halfH) * cos(th);
+        // Pitch about +x by e, then yaw about +y by psi
+        double py = uy * cos(e) - uz * sin(e);
+        double pz = uy * sin(e) + uz * cos(e);
+        double px = ux;
+        double wx = px * cos(psi) + pz * sin(psi);
+        double wz = -px * sin(psi) + pz * cos(psi);
+        double wy = py;
+        if (wz > -1e-6) continue;
+        double t = -dRef / wz;
+        double hx = wx * t, hy = wy * t;
+        if (fabs(hx) > W / 2.0) continue;
+        double rel = atan2(hy, dRef) * 180.0 / M_PI;
+        if (rel > top) top = rel;
+        any = 1;
+    }
+    *outTop = top;
+    return any;
+}
+
+// B3: what subtitles and the control bar avoid follows the yaw the manual band is levelled at,
+// held in OVERLAY_SURROUND_AVOID_YAW_STEP_DEG steps: the band as drawn never rises over it,
+// a sway inside a step changes nothing, and no held yaw is the gaze on the screen centre
+static void testManualBandAvoidanceFollowsHeldHeadYaw(void) {
+    const double dRef = 3.0;
+    const float S = 70.0f;
+    float V = overlayVerticalFovDeg(S, 9.0f / 16.0f);
+    float Wd = screenFlatWidth(S, (float)dRef), Hd = Wd * 9.0f / 16.0f;
+    XrPosef sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.orientation.w = 1.0f;
+    sp.position.z = -(float)dRef;
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_SURROUND;
+    cfg.screenFovDeg = S;
+    cfg.screenVFovDeg = V;
+    cfg.screenDistM = 3.0f;
+    cfg.cylinderSupported = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedRows = 3;
+    cfg.surroundManual = 1;
+    cfg.surroundElevDeg = -26.0f;
+    cfg.surroundRadiusM = 1.8f;
+    OverlayDanmakuZoneLayout L;
+    overlayResolveDanmakuZone(&cfg, &L);
+    double halfH = 0.5 * (L.topElevDeg - L.botElevDeg) * M_PI / 180.0;
+    double em = 0.5 * (L.topElevDeg + L.botElevDeg) * M_PI / 180.0;
+    Vec3 anchor = { 0.0f, 0.0f, 0.0f };
+
+    OverlayDanmakuAvoidance atGaze;
+    overlayComputeDanmakuAvoidanceInputsForScreen(1, &L, 0, 0.0f, anchor, sp, Wd, Hd, 0.0f, 0,
+                                                  (float)dRef, S, V, 0.0f, 0.0f, &atGaze);
+    CHECK(atGaze.belowSubOccActive);
+
+    // Before, the boundary was the gaze-centre one whatever the head did: turned 30 deg the
+    // band stood 12.2 deg over it on the screen's far side, 20.6 at 45
+    double drawn30 = 0.0;
+    CHECK(b3DrawnTopOnFlatScreen(30.0 * M_PI / 180.0, em, halfH, L.widthDeg * M_PI / 180.0,
+                                 Wd, dRef, &drawn30));
+    CHECK(drawn30 - atGaze.belowSubOccTopRelDeg > 10.0);
+
+    const double turns[] = { 0.0, 10.0, 20.0, 30.0, 45.0 };
+    double worst = -1e9;
+    for (int t = 0; t < 5; t++) {
+        OverlayDanmakuAvoidanceCache c;
+        overlayDanmakuAvoidanceCacheInit(&c);
+        overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 1, (float)(turns[t] * M_PI / 180.0));
+        OverlayDanmakuAvoidance av;
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
+                                                            0.0f, 0, (float)dRef, S, V, 0.0f,
+                                                            0.0f, &av);
+        CHECK(av.belowSubOccActive);
+        // Anywhere the drawn band can be while this yaw is held
+        for (double j = -OVERLAY_SURROUND_AVOID_YAW_STEP_DEG; j <= OVERLAY_SURROUND_AVOID_YAW_STEP_DEG;
+             j += 0.5) {
+            double top = 0.0;
+            if (b3DrawnTopOnFlatScreen((turns[t] + j) * M_PI / 180.0, em, halfH,
+                                       L.widthDeg * M_PI / 180.0, Wd, dRef, &top)) {
+                double over = top - av.belowSubOccTopRelDeg;
+                if (over > worst) worst = over;
+            }
+        }
+    }
+    CHECK(worst < 0.02);
+
+    // Swaying 2 deg either side for 900 frames: one projection, the boundary never moves
+    OverlayDanmakuAvoidanceCache c;
+    overlayDanmakuAvoidanceCacheInit(&c);
+    OverlayDanmakuAvoidance av;
+    float first = 0.0f;
+    int changes = 0;
+    for (int i = 0; i < 900; i++) {
+        overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 1, (float)(2.0 * sin(i * 0.05) * M_PI / 180.0));
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
+                                                            0.0f, 0, (float)dRef, S, V, 0.0f,
+                                                            0.0f, &av);
+        if (i == 0) first = av.belowSubOccTopRelDeg;
+        else if (av.belowSubOccTopRelDeg != first) changes++;
+    }
+    CHECK(changes == 0);
+    CHECK(c.projRecomputeCount == 1);
+    // A slow 45 deg turn moves it in steps: one projection per step
+    overlayDanmakuAvoidanceCacheInit(&c);
+    for (int i = 0; i <= 450; i++) {
+        overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 1, (float)(0.1 * i * M_PI / 180.0));
+        overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
+                                                            0.0f, 0, (float)dRef, S, V, 0.0f,
+                                                            0.0f, &av);
+    }
+    CHECK(c.projRecomputeCount <= 16);
+    CHECK(av.belowSubOccTopRelDeg > atGaze.belowSubOccTopRelDeg + 15.0f);
+
+    // No held yaw: the gaze-centre footprint, exactly as before
+    overlayDanmakuAvoidanceCacheSetHeadYaw(&c, 0, 0.0f);
+    overlayComputeDanmakuAvoidanceInputsForScreenCached(&c, 1, &L, 0, 0.0f, anchor, sp, Wd, Hd,
+                                                        0.0f, 0, (float)dRef, S, V, 0.0f, 0.0f, &av);
+    CHECK(av.belowSubOccTopRelDeg == atGaze.belowSubOccTopRelDeg);
+    CHECK(av.belowSubOccBotRelDeg == atGaze.belowSubOccBotRelDeg);
+}
+
+
+// B5 helpers: a signature of what the band texture is drawn from (comment rects and alphas, band
+// width, backing hole), and auto-placement inputs with the real screen / stack clearance
+static uint32_t b5Sig(const DanmakuGpuInstance* inst, int n, const OverlaySurroundBandFrame* bf,
+                      const OverlaySurroundClearance* clr, float zoneVMin) {
+    uint32_t h = 2166136261u;
+    float hole[4];
+    overlaySurroundClearanceBackingHole(bf, clr, zoneVMin, hole);
+    float extra[5] = { bf->bandWidthDeg, hole[0], hole[1], hole[2], hole[3] };
+    const unsigned char* p = (const unsigned char*)extra;
+    for (size_t k = 0; k < sizeof(extra); k++) h = (h ^ p[k]) * 16777619u;
+    for (int i = 0; i < n; i++) {
+        float f[5] = { inst[i].rect[0], inst[i].rect[1], inst[i].rect[2], inst[i].rect[3],
+                       inst[i].colorAlpha[3] };
+        p = (const unsigned char*)f;
+        for (size_t k = 0; k < sizeof(f); k++) h = (h ^ p[k]) * 16777619u;
+    }
+    return h;
+}
+typedef struct {
+    Vec3 anchor;
+    XrPosef screenPose;
+    float screenYawDeg;
+    float distM;
+    OverlayDanmakuZoneLayout lay;
+    OverlaySurroundClearance clr;
+} B5Scene;
+static void b5AutoScene(B5Scene* sc, float screenDx) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    const float aspect = 9.0f / 16.0f;
+    memset(sc, 0, sizeof(*sc));
+    sc->anchor = (Vec3){ 0.05f, 1.6f, -0.02f };
+    sc->screenYawDeg = 12.0f;
+    sc->distM = 3.0f;
+    const float sFov = 50.0f;
+    const float sW = screenFlatWidth(sFov, sc->distM);
+    const float sH = sW * aspect;
+    sc->screenPose.orientation = axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, sc->screenYawDeg * deg2rad);
+    sc->screenPose.position.x = sc->anchor.x - sc->distM * sinf(sc->screenYawDeg * deg2rad) + screenDx;
+    sc->screenPose.position.y = sc->anchor.y;
+    sc->screenPose.position.z = sc->anchor.z - sc->distM * cosf(sc->screenYawDeg * deg2rad);
+    OverlaySurroundEdgeProfile scrProf, stackProf;
+    overlayComputeScreenBottomEdgeProfile(sc->anchor, sc->screenPose, sW, sH, 0.0f, 0, &scrProf);
+    overlayComputeUnderScreenStackBottomEdgeProfile(sc->anchor, sc->screenPose, sW, 0.0f, 0,
+                                                    sc->distM, -24.0f, &stackProf);
+    OverlayDanmakuZoneConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.requestedPos = DANMAKU_POS_SURROUND;
+    cfg.screenFovDeg = sFov;
+    cfg.screenVFovDeg = overlayVerticalFovDeg(sFov, aspect);
+    cfg.screenDistM = sc->distM;
+    cfg.cylinderSupported = 1;
+    cfg.fontDeg = 1.4f;
+    cfg.requestedRows = 3;
+    cfg.hasScreenBotProfile = 1;
+    cfg.screenBotProfile = scrProf;
+    cfg.hasUnderScreenStackBotProfile = 1;
+    cfg.underScreenStackBotProfile = stackProf;
+    overlayResolveDanmakuZone(&cfg, &sc->lay);
+    sc->clr.active = 1;
+    sc->clr.screenBot = scrProf;
+    sc->clr.hasStackBot = 1;
+    sc->clr.stackBot = stackProf;
+}
+// Static comments: n items over the layout's rows, x spread over the window, tagged by index
+static void b5Items(const OverlayDanmakuZoneLayout* lay, DanmakuGpuInstance* inst, int n,
+                    int rows, float xShift) {
+    float rowH = (1.0f - 2.0f * lay->texMarginV) / (float)rows;
+    uint32_t r = 12345u;
+    for (int i = 0; i < n; i++) {
+        memset(&inst[i], 0, sizeof(inst[i]));
+        r = r * 1103515245u + 12345u;
+        float x = (float)((r >> 8) & 0xFFFF) / 65535.0f;
+        r = r * 1103515245u + 12345u;
+        float w = 0.02f + 0.05f * (float)((r >> 8) & 0xFFFF) / 65535.0f;
+        inst[i].rect[0] = fmodf(x + xShift, 1.1f) - 0.05f;
+        inst[i].rect[1] = lay->texMarginV + rowH * (float)(i % rows);
+        inst[i].rect[2] = w;
+        inst[i].rect[3] = rowH;
+        inst[i].colorAlpha[0] = (float)i;
+        inst[i].colorAlpha[3] = 1.0f;
+    }
+}
+// Cached against exact remap of the same items: worst alpha difference, and items kept by one
+// path only with an alpha above 0.02 (counted into *mismatch); rects must agree exactly
+static float b5CompareCached(const OverlaySurroundBandFrame* bf, const OverlaySurroundClearance* clr,
+                             OverlaySurroundRemapCache* cache, const DanmakuGpuInstance* src,
+                             int n, int* mismatch, int* rectDiff) {
+    static DanmakuGpuInstance a[512], b[512];
+    memcpy(a, src, sizeof(DanmakuGpuInstance) * (size_t)n);
+    memcpy(b, src, sizeof(DanmakuGpuInstance) * (size_t)n);
+    int na = overlaySurroundRemapInstancesCached(bf, clr, cache, a, n);
+    int nb = overlaySurroundRemapInstances(bf, clr, b, n);
+    float worst = 0.0f;
+    int ia = 0, ib = 0;
+    while (ia < na || ib < nb) {
+        if (ia < na && ib < nb && a[ia].colorAlpha[0] == b[ib].colorAlpha[0]) {
+            float d = fabsf(a[ia].colorAlpha[3] - b[ib].colorAlpha[3]);
+            if (d > worst) worst = d;
+            if (a[ia].rect[0] != b[ib].rect[0] || a[ia].rect[2] != b[ib].rect[2]) (*rectDiff)++;
+            ia++;
+            ib++;
+        }
+        else if (ib < nb && (ia >= na || b[ib].colorAlpha[0] < a[ia].colorAlpha[0])) {
+            if (b[ib].colorAlpha[3] > 0.02f) (*mismatch)++;
+            ib++;
+        }
+        else {
+            if (a[ia].colorAlpha[3] > 0.02f) (*mismatch)++;
+            ia++;
+        }
+    }
+    return worst;
+}
+
+// B5: with static content, head turning alone no longer changes what the band texture is drawn
+// from on every 0.05 deg yaw step (600 changes over a 30 deg turn before): the texture yaw
+// follows the level yaw in steps (0.5..2 deg by band elevation) and the layer is turned the rest
+// of the way, rigidly about the anchor, so the band's axis is the level band's exactly and
+// content sits within ~0.1 deg (30 deg of the gaze) / ~0.4 deg (to 75 deg) of the exact band.
+// The clearance fade is read from tables kept between frames: within 0.01 of the exact alpha
+// (same kept comments, same rects), nothing recomputed while nothing changes, almost nothing on
+// a head turn (the tables do not depend on the band yaw), the exact path on a new band shape.
+static OverlaySurroundRemapCache g_b5Cache;
+static void testSurroundTexYawStepsAndRemapCache(void) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    const float rad2deg = 180.0f / (float)M_PI;
+
+    // 1. Step by band elevation: fine where the band is steep, 2 deg near the horizon
+    CHECK_NEAR(overlaySurroundTexYawStepDeg(0.0f), OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG, 1e-6f);
+    CHECK_NEAR(overlaySurroundTexYawStepDeg(-50.0f), OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG, 1e-6f);
+    float s28 = overlaySurroundTexYawStepDeg(-28.0f);
+    CHECK(s28 > 1.2f && s28 < 1.45f);
+    float s40 = overlaySurroundTexYawStepDeg(40.0f);
+    CHECK(s40 > 0.5f && s40 < 0.65f);
+    CHECK_NEAR(overlaySurroundTexYawStepDeg(NAN), OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG, 1e-6f);
+    for (int e = 1; e <= 90; e++) {
+        float a = overlaySurroundTexYawStepDeg((float)e);
+        CHECK(a <= overlaySurroundTexYawStepDeg((float)(e - 1)) + 1e-6f);
+        CHECK(a == overlaySurroundTexYawStepDeg(-(float)e));
+        CHECK(a >= OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG && a <= OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG);
+    }
+
+    // 2. Hysteresis: held within a step (also across +-pi), snapped to the level yaw beyond it
+    float st = s28 * deg2rad;
+    CHECK(overlaySurroundStepTexYaw(0.3f, -28.0f, 0.0f, 0) == 0.3f);
+    CHECK(overlaySurroundStepTexYaw(0.3f + 0.9f * st, -28.0f, 0.3f, 1) == 0.3f);
+    CHECK(overlaySurroundStepTexYaw(0.3f - 0.9f * st, -28.0f, 0.3f, 1) == 0.3f);
+    CHECK(overlaySurroundStepTexYaw(0.3f + 1.1f * st, -28.0f, 0.3f, 1) == 0.3f + 1.1f * st);
+    float nearPi = (float)M_PI - 0.2f * st;
+    CHECK(overlaySurroundStepTexYaw(-(float)M_PI + 0.3f * st, -28.0f, nearPi, 1) == nearPi);
+    CHECK(overlaySurroundStepTexYaw(NAN, -28.0f, 0.4f, 1) == 0.4f);
+    CHECK(overlaySurroundStepTexYaw(NAN, -28.0f, 0.4f, 0) == 0.0f);
+
+    // 3. Static content, a 30 deg head turn in 0.05 deg steps (the level yaw's deadband)
+    B5Scene sc;
+    b5AutoScene(&sc, 0.0f);
+    CHECK(sc.lay.effectivePos == DANMAKU_POS_SURROUND && sc.lay.surroundManual == 0);
+    float eC = 0.5f * (sc.lay.topElevDeg + sc.lay.botElevDeg);
+    CHECK(eC < -28.0f);
+    float stepC = overlaySurroundTexYawStepDeg(eC);
+    static DanmakuGpuInstance src[400], work[400];
+    b5Items(&sc.lay, src, 120, sc.lay.rows, 0.0f);
+    {
+        memset(&g_b5Cache, 0, sizeof(g_b5Cache));
+        uint32_t prevBefore = 0, prevAfter = 0;
+        int changesBefore = 0, changesAfter = 0;
+        float tex = 0.0f;
+        int texValid = 0;
+        for (int k = 0; k <= 600; k++) {
+            float level = (sc.screenYawDeg + 0.05f * (float)k) * deg2rad;
+            OverlaySurroundBandFrame bf;
+            CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &sc.lay, level, &bf) == 1);
+            memcpy(work, src, sizeof(DanmakuGpuInstance) * 120);
+            int n = overlaySurroundRemapInstances(&bf, &sc.clr, work, 120);
+            uint32_t sb = b5Sig(work, n, &bf, &sc.clr, sc.lay.texMarginV);
+            if (k > 0 && sb != prevBefore) changesBefore++;
+            prevBefore = sb;
+
+            tex = overlaySurroundStepTexYaw(level, eC, tex, texValid);
+            texValid = 1;
+            CHECK(fabsf(level - tex) <= stepC * deg2rad + 1e-6f);
+            CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &sc.lay, tex, &bf) == 1);
+            memcpy(work, src, sizeof(DanmakuGpuInstance) * 120);
+            n = overlaySurroundRemapInstancesCached(&bf, &sc.clr, &g_b5Cache, work, 120);
+            uint32_t sa = b5Sig(work, n, &bf, &sc.clr, sc.lay.texMarginV);
+            if (k > 0 && sa != prevAfter) changesAfter++;
+            prevAfter = sa;
+        }
+        CHECK(changesBefore >= 590);
+        CHECK(changesAfter >= (int)(30.0f / stepC) - 1);
+        CHECK(changesAfter <= (int)(30.0f / stepC) + 1);
+    }
+
+    // 4. The turned layer: the level band's axis exactly, content within the pop bound
+    {
+        const float es[5] = { -50.0f, -28.0f, -10.0f, 10.0f, 40.0f };
+        for (int ie = 0; ie < 5; ie++) {
+            OverlayDanmakuZoneLayout lay;
+            b4Layout(&lay, es[ie], 2.0f);
+            float stepDeg = overlaySurroundTexYawStepDeg(es[ie]);
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+                float level = 0.4f;
+                float tex = level - (float)sgn * 0.999f * stepDeg * deg2rad;
+                OverlaySurfaceGeom sT, sL;
+                OverlaySurroundBandFrame bT, bL;
+                CHECK(overlayComputeSurroundSurfaceAtHeadYaw(sc.anchor, sc.screenPose, 3.0f, 1, &lay,
+                                                             tex, &sT) == 1);
+                CHECK(overlayComputeSurroundSurfaceAtHeadYaw(sc.anchor, sc.screenPose, 3.0f, 1, &lay,
+                                                             level, &sL) == 1);
+                CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &lay, tex, &bT) == 1);
+                CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &lay, level, &bL) == 1);
+                OverlaySurfaceGeom before = sT;
+                overlaySurroundApplyLevelResidual(&sT, sc.anchor, es[ie], tex, level);
+                Vec3 nT = quatRotate(sT.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+                Vec3 nL = quatRotate(sL.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+                Vec3 n0 = quatRotate(before.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+                CHECK(vecDot(n0, nL) < 1.0f - 1e-6f || fabsf(es[ie]) < 1e-3f);
+                CHECK_NEAR(nT.x, nL.x, 2e-5f);
+                CHECK_NEAR(nT.y, nL.y, 2e-5f);
+                CHECK_NEAR(nT.z, nL.z, 2e-5f);
+                CHECK_NEAR(sT.axisPose.position.x, sc.anchor.x, 1e-6f);
+                CHECK_NEAR(sT.axisPose.position.y, sc.anchor.y, 1e-6f);
+                CHECK_NEAR(sT.axisPose.position.z, sc.anchor.z, 1e-6f);
+                Vec3 qd = { sT.quadPose.position.x - sc.anchor.x, sT.quadPose.position.y - sc.anchor.y,
+                            sT.quadPose.position.z - sc.anchor.z };
+                CHECK_NEAR(sqrtf(vecDot(qd, qd)), sT.radius, 1e-4f);
+                CHECK(sT.radius == sL.radius && sT.centralAngle == before.centralAngle);
+                double nearMax = 0.0, farMax = 0.0;
+                for (int d = -75; d <= 75; d++) {
+                    float A = level * rad2deg + (float)d;
+                    float thT = overlaySurroundBandAngleForAzimuth(es[ie], 0.0f, A - tex * rad2deg);
+                    float thL = overlaySurroundBandAngleForAzimuth(es[ie], 0.0f, A - level * rad2deg);
+                    B4V pT = b4CylPoint(&sT, (thT - bT.bandCenterDeg) * deg2rad, 0.0);
+                    B4V pL = b4CylPoint(&sL, (thL - bL.bandCenterDeg) * deg2rad, 0.0);
+                    B4V a = { pT.x - sc.anchor.x, pT.y - sc.anchor.y, pT.z - sc.anchor.z };
+                    B4V b = { pL.x - sc.anchor.x, pL.y - sc.anchor.y, pL.z - sc.anchor.z };
+                    double azL = atan2(-b.x, -b.z) * 180.0 / M_PI;
+                    double dAz = azL - A;
+                    while (dAz > 180.0) dAz -= 360.0;
+                    while (dAz < -180.0) dAz += 360.0;
+                    CHECK(fabs(dAz) < 0.01);
+                    double c = (a.x * b.x + a.y * b.y + a.z * b.z)
+                            / sqrt((a.x * a.x + a.y * a.y + a.z * a.z) * (b.x * b.x + b.y * b.y + b.z * b.z));
+                    double ang = acos(c > 1.0 ? 1.0 : c) * 180.0 / M_PI;
+                    if (d >= -30 && d <= 30) { if (ang > nearMax) nearMax = ang; }
+                    else if (ang > farMax) farMax = ang;
+                }
+                CHECK(nearMax <= 0.12);
+                CHECK(farMax <= 0.45);
+            }
+        }
+        // Nothing to turn, or nothing finite to turn by: unchanged
+        OverlayDanmakuZoneLayout lay;
+        b4Layout(&lay, -28.0f, 2.0f);
+        OverlaySurfaceGeom s0, s1;
+        CHECK(overlayComputeSurroundSurfaceAtHeadYaw(sc.anchor, sc.screenPose, 3.0f, 1, &lay, 0.2f, &s0) == 1);
+        s1 = s0;
+        overlaySurroundApplyLevelResidual(&s1, sc.anchor, -28.0f, 0.2f, 0.2f);
+        CHECK(memcmp(&s0, &s1, sizeof(s0)) == 0);
+        overlaySurroundApplyLevelResidual(&s1, sc.anchor, -28.0f, 0.2f, NAN);
+        CHECK(memcmp(&s0, &s1, sizeof(s0)) == 0);
+        overlaySurroundApplyLevelResidual(&s1, sc.anchor, NAN, 0.2f, 0.21f);
+        CHECK(memcmp(&s0, &s1, sizeof(s0)) == 0);
+        overlaySurroundApplyLevelResidual(NULL, sc.anchor, -28.0f, 0.2f, 0.21f);
+    }
+
+    // 5. Cached fade against the exact one: 400 comments, head yaws across +-60 deg, scrolled
+    {
+        memset(&g_b5Cache, 0, sizeof(g_b5Cache));
+        float worst = 0.0f;
+        int mismatch = 0, rectDiff = 0, compared = 0;
+        for (int k = -60; k <= 60; k += 3) {
+            float yaw = (sc.screenYawDeg + (float)k + 0.37f) * deg2rad;
+            OverlaySurroundBandFrame bf;
+            CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &sc.lay, yaw, &bf) == 1);
+            for (int sh = 0; sh < 5; sh++) {
+                b5Items(&sc.lay, src, 400, sc.lay.rows, 0.0137f * (float)sh);
+                float w = b5CompareCached(&bf, &sc.clr, &g_b5Cache, src, 400, &mismatch, &rectDiff);
+                if (w > worst) worst = w;
+                compared++;
+            }
+        }
+        CHECK(compared == 41 * 5);
+        CHECK(worst <= 0.01f);
+        CHECK(mismatch == 0);
+        CHECK(rectDiff == 0);
+        CHECK(g_b5Cache.exactCalls == 1);    // the first call (no band shape yet)
+    }
+
+    // 6. Nothing computed while nothing changes; a head turn computes almost nothing
+    {
+        memset(&g_b5Cache, 0, sizeof(g_b5Cache));
+        b5Items(&sc.lay, src, 400, sc.lay.rows, 0.0f);
+        OverlaySurroundBandFrame bf;
+        CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &sc.lay,
+                                              sc.screenYawDeg * deg2rad, &bf) == 1);
+        for (int k = 0; k < 3; k++) {
+            memcpy(work, src, sizeof(work));
+            overlaySurroundRemapInstancesCached(&bf, &sc.clr, &g_b5Cache, work, 400);
+        }
+        long rows0 = g_b5Cache.rowSamplesComputed, ceil0 = g_b5Cache.ceilSamplesComputed;
+        long exact0 = g_b5Cache.exactCalls;
+        CHECK(rows0 > 0 && ceil0 > 0);
+        for (int k = 0; k < 10; k++) {
+            memcpy(work, src, sizeof(work));
+            overlaySurroundRemapInstancesCached(&bf, &sc.clr, &g_b5Cache, work, 400);
+        }
+        CHECK(g_b5Cache.rowSamplesComputed == rows0);
+        CHECK(g_b5Cache.ceilSamplesComputed == ceil0);
+        // 30 deg head turn, texture yaw in steps: only band angles / azimuths newly in reach
+        float tex = sc.screenYawDeg * deg2rad;
+        long exactEvals = 0;
+        for (int k = 0; k <= 600; k++) {
+            float level = (sc.screenYawDeg + 0.05f * (float)k) * deg2rad;
+            tex = overlaySurroundStepTexYaw(level, eC, tex, 1);
+            CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &sc.lay, tex, &bf) == 1);
+            memcpy(work, src, sizeof(work));
+            overlaySurroundRemapInstancesCached(&bf, &sc.clr, &g_b5Cache, work, 400);
+            exactEvals += 400 * 6;   // what the exact path evaluates at most per frame
+        }
+        long newRows = g_b5Cache.rowSamplesComputed - rows0;
+        long newCeil = g_b5Cache.ceilSamplesComputed - ceil0;
+        CHECK(g_b5Cache.exactCalls == exact0);
+        CHECK(newRows <= 4L * 36L * 2L);          // ~30 new 1 deg samples per row
+        CHECK(newCeil <= 2L * 330L);              // ~30 deg of new 0.1 deg ceiling samples
+        CHECK((newRows + newCeil) * 100L < exactEvals);
+        // The screen moves: that frame reads the ceiling directly (still matching the exact fade),
+        // the next refills the table; a new band shape takes the exact path
+        B5Scene moved;
+        b5AutoScene(&moved, 0.01f);
+        CHECK(overlayComputeSurroundBandFrame(moved.anchor, moved.screenPose, &sc.lay, tex, &bf) == 1);
+        long ceilBefore = g_b5Cache.ceilSamplesComputed;
+        int mismatch = 0, rectDiff = 0;
+        float w = b5CompareCached(&bf, &moved.clr, &g_b5Cache, src, 400, &mismatch, &rectDiff);
+        CHECK(g_b5Cache.ceilSamplesComputed == ceilBefore);
+        CHECK(g_b5Cache.clrStable == 0);
+        w = fmaxf(w, b5CompareCached(&bf, &moved.clr, &g_b5Cache, src, 400, &mismatch, &rectDiff));
+        CHECK(g_b5Cache.clrStable == 1);
+        CHECK(g_b5Cache.ceilSamplesComputed > ceilBefore);
+        CHECK(w <= 0.01f && mismatch == 0 && rectDiff == 0);
+        OverlayDanmakuZoneLayout taller = sc.lay;
+        taller.topElevDeg += 1.0f;
+        taller.heightDeg += 1.0f;
+        CHECK(overlayComputeSurroundBandFrame(moved.anchor, moved.screenPose, &taller, tex, &bf) == 1);
+        memcpy(work, src, sizeof(work));
+        static DanmakuGpuInstance ref[400];
+        memcpy(ref, src, sizeof(ref));
+        long exactBefore = g_b5Cache.exactCalls;
+        int na = overlaySurroundRemapInstancesCached(&bf, &moved.clr, &g_b5Cache, work, 400);
+        int nb = overlaySurroundRemapInstances(&bf, &moved.clr, ref, 400);
+        CHECK(g_b5Cache.exactCalls == exactBefore + 1);
+        CHECK(na == nb && memcmp(work, ref, sizeof(DanmakuGpuInstance) * (size_t)na) == 0);
+    }
+
+    // 7. More row tops in one frame than the tables hold, a band whose lower rows pass under the
+    //    nadir, no cache and no clearance: all as the exact path
+    {
+        memset(&g_b5Cache, 0, sizeof(g_b5Cache));
+        OverlaySurroundBandFrame bf;
+        CHECK(overlayComputeSurroundBandFrame(sc.anchor, sc.screenPose, &sc.lay,
+                                              (sc.screenYawDeg + 5.0f) * deg2rad, &bf) == 1);
+        int rowsMany = OVERLAY_SURROUND_ENV_ROWS + 8;
+        int mismatch = 0, rectDiff = 0;
+        float worst = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            b5Items(&sc.lay, src, 400, rowsMany, 0.01f * (float)k);
+            for (int i = 0; i < 400; i++) src[i].rect[3] = 0.03f;
+            worst = fmaxf(worst, b5CompareCached(&bf, &sc.clr, &g_b5Cache, src, 400, &mismatch, &rectDiff));
+        }
+        CHECK(worst <= 0.01f && mismatch == 0 && rectDiff == 0);
+
+        OverlaySurroundBandFrame deep = bf;
+        deep.centerElevDeg = -70.0f;
+        deep.halfSpanDeg = 30.0f;
+        OverlaySurroundClearance high = sc.clr;
+        for (int i = 0; i < high.screenBot.count; i++) high.screenBot.worldElevDeg[i] = -60.0f;
+        for (int i = 0; i < high.stackBot.count; i++) high.stackBot.worldElevDeg[i] = -66.0f;
+        mismatch = rectDiff = 0;
+        worst = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            b5Items(&sc.lay, src, 400, 6, 0.01f * (float)k);
+            worst = fmaxf(worst, b5CompareCached(&deep, &high, &g_b5Cache, src, 400, &mismatch, &rectDiff));
+        }
+        CHECK(worst <= 0.01f && mismatch == 0 && rectDiff == 0);
+
+        b5Items(&sc.lay, src, 400, sc.lay.rows, 0.0f);
+        static DanmakuGpuInstance ref[400];
+        memcpy(work, src, sizeof(work));
+        memcpy(ref, src, sizeof(ref));
+        int na = overlaySurroundRemapInstancesCached(&bf, &sc.clr, NULL, work, 400);
+        int nb = overlaySurroundRemapInstances(&bf, &sc.clr, ref, 400);
+        CHECK(na == nb && memcmp(work, ref, sizeof(DanmakuGpuInstance) * (size_t)na) == 0);
+        memcpy(work, src, sizeof(work));
+        memcpy(ref, src, sizeof(ref));
+        na = overlaySurroundRemapInstancesCached(&bf, NULL, &g_b5Cache, work, 400);
+        nb = overlaySurroundRemapInstances(&bf, NULL, ref, 400);
+        CHECK(na == nb && memcmp(work, ref, sizeof(DanmakuGpuInstance) * (size_t)na) == 0);
+        CHECK(overlaySurroundRemapInstancesCached(&bf, &sc.clr, &g_b5Cache, work, 0) == 0);
+        CHECK(overlaySurroundRemapInstancesCached(&bf, &sc.clr, &g_b5Cache, NULL, 4) == 0);
+    }
+}
+
+// Near screen review: an automatic surround band keeps its 0.8 m minimum radius, so in front of a
+// screen nearer than 1.2 m it cannot stay OVERLAY_SURROUND_SCREEN_MARGIN_M in front of the picture
+// (behind it below 0.8 m). Automatic SURROUND resolves there to the ABOVE strip, flagged and not
+// draggable; a band the user placed keeps its radius.
+static void nearSurroundCfg(OverlayDanmakuZoneConfig* c, float distM) {
+    memset(c, 0, sizeof(*c));
+    c->requestedPos = DANMAKU_POS_SURROUND;
+    c->screenFovDeg = 50.0f;
+    c->screenVFovDeg = 28.125f;
+    c->screenDistM = distM;
+    c->cylinderSupported = 1;
+    c->fontDeg = 1.4f;
+    c->requestedOverhangDeg = OVERLAY_STRIP_DEFAULT_OVERHANG_DEG;
+    c->requestedGapDeg = OVERLAY_STRIP_DEFAULT_GAP_DEG;
+    c->requestedRows = 2;
+}
+
+static void testSurroundBandDroppedInFrontOfNearScreen(void) {
+    CHECK_NEAR(OVERLAY_SURROUND_NEAR_SCREEN_M, 1.2f, 1e-6f);
+    CHECK(DANMAKU_CLAMP_SURROUND_NEAR != 0);
+    CHECK((DANMAKU_CLAMP_SURROUND_NEAR & (DANMAKU_CLAMP_DIST | DANMAKU_CLAMP_INSIDE
+            | DANMAKU_CLAMP_TOP_LIMIT | DANMAKU_CLAMP_BOT_LIMIT | DANMAKU_CLAMP_FALLBACK_ABOVE
+            | DANMAKU_CLAMP_NO_CYL | DANMAKU_CLAMP_ROOM_WIDTH | DANMAKU_CLAMP_FALLBACK_BELOW)) == 0);
+
+    // Before the fix every distance kept the band: at 0.5 m it was 0.3 m behind the screen and
+    // from 0.8 to 1.2 m it was 0 to 0.4 m in front of it. Sweep 0.50 .. 3.00 m in 1 cm steps.
+    int bandBreaksMargin = 0, strips = 0, bands = 0, flagMismatch = 0, notIdentical = 0;
+    float worstBandMarginM = 1e9f;
+    for (int i = 0; i <= 250; i++) {
+        float d = 0.5f + 0.01f * (float)i;
+        OverlayDanmakuZoneConfig c;
+        nearSurroundCfg(&c, d);
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&c, &lay);
+        int near = d < 1.2f - 1e-4f;
+        if (overlaySurroundAutoTooNear(d) != near) flagMismatch++;
+        if (lay.effectivePos == DANMAKU_POS_SURROUND) {
+            bands++;
+            float margin = d - lay.surroundRadiusM;
+            if (margin < worstBandMarginM) worstBandMarginM = margin;
+            if (margin < OVERLAY_SURROUND_SCREEN_MARGIN_M - 1e-5f) bandBreaksMargin++;
+            if ((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) != 0) flagMismatch++;
+            if (near) flagMismatch++;
+        }
+        else {
+            strips++;
+            if (!near || (lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) == 0) flagMismatch++;
+            // The stand-in is exactly the ABOVE strip for the same screen, plus the flag
+            OverlayDanmakuZoneConfig a = c;
+            a.requestedPos = DANMAKU_POS_ABOVE;
+            OverlayDanmakuZoneLayout above;
+            overlayResolveDanmakuZone(&a, &above);
+            above.clampMask |= DANMAKU_CLAMP_SURROUND_NEAR;
+            if (memcmp(&above, &lay, sizeof(lay)) != 0) notIdentical++;
+        }
+    }
+    printf("near-screen band: %d band distances (worst margin %.3f m), %d strip distances\n",
+           bands, worstBandMarginM, strips);
+    CHECK(bandBreaksMargin == 0);
+    CHECK(flagMismatch == 0);
+    CHECK(notIdentical == 0);
+    CHECK(strips == 70);   // 0.50 .. 1.19 m
+    CHECK(bands == 181);   // 1.20 .. 3.00 m
+    CHECK_NEAR(worstBandMarginM, OVERLAY_SURROUND_SCREEN_MARGIN_M, 1e-5f);
+
+    // The boundary: exactly 1.2 m keeps the band at 0.8 m (the full margin), 1.19 m drops it
+    OverlayDanmakuZoneConfig c;
+    OverlayDanmakuZoneLayout lay;
+    nearSurroundCfg(&c, 1.2f);
+    overlayResolveDanmakuZone(&c, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+    CHECK_NEAR(lay.surroundRadiusM, OVERLAY_SURROUND_RADIUS_MIN_M, 1e-6f);
+    nearSurroundCfg(&c, 1.19f);
+    overlayResolveDanmakuZone(&c, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) != 0);
+    CHECK(lay.surroundManual == 0 && lay.surroundRadiusM == 0.0f);
+
+    // An unset or broken distance reads as 3 m, like overlaySurroundRadiusM
+    float odd[3] = { 0.0f, -1.0f, NAN };
+    for (int i = 0; i < 3; i++) {
+        CHECK(overlaySurroundAutoTooNear(odd[i]) == 0);
+        nearSurroundCfg(&c, odd[i]);
+        overlayResolveDanmakuZone(&c, &lay);
+        CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+        CHECK_NEAR(lay.surroundRadiusM, OVERLAY_SURROUND_RADIUS_MAX_M, 1e-6f);
+    }
+
+    // A band the user placed keeps its own radius in front of a near screen
+    nearSurroundCfg(&c, 0.6f);
+    c.surroundManual = 1;
+    c.surroundElevDeg = -30.0f;
+    c.surroundRadiusM = 2.5f;
+    overlayResolveDanmakuZone(&c, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+    CHECK(lay.surroundManual == 1);
+    CHECK_NEAR(lay.surroundRadiusM, 2.5f, 1e-6f);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) == 0);
+
+    // The side latch path drops the same way, and the band comes back once the screen is pushed out
+    DanmakuStripSideState side;
+    overlayStripSideInit(&side);
+    nearSurroundCfg(&c, 0.9f);
+    overlayResolveDanmakuZoneWithSideLatch(&c, &side, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_ABOVE);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) != 0);
+    nearSurroundCfg(&c, 1.5f);
+    overlayResolveDanmakuZoneWithSideLatch(&c, &side, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+    CHECK_NEAR(lay.surroundRadiusM, 1.1f, 1e-5f);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) == 0);
+
+    // A high near screen with no room above takes the usual ABOVE -> BELOW fallback, still flagged
+    nearSurroundCfg(&c, 0.9f);
+    c.screenCenterElevDeg = 40.0f;
+    overlayResolveDanmakuZone(&c, &lay);
+    CHECK(lay.effectivePos == DANMAKU_POS_BELOW);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_FALLBACK_BELOW) != 0);
+    CHECK((lay.clampMask & DANMAKU_CLAMP_SURROUND_NEAR) != 0);
+
+    // Depth: the strip stand-in is layered as a strip at the screen, not at the 0.8 m band radius
+    OverlayDepthLayers dl;
+    overlayComputeDepthLayersPctForViewer(0.0f, 1, 20.0f, 10.0f, 0.9f, 0.9f, DANMAKU_POS_ABOVE, 0, &dl);
+    CHECK(dl.farDistM > 0.85f && dl.farDistM <= 0.9f + 1e-4f);
+
+    // The stand-in strip is not draggable (its width, gap and rows would land in the ABOVE
+    // settings); the same strip without the flag is
+    nearSurroundCfg(&c, 0.9f);
+    overlayResolveDanmakuZone(&c, &lay);
+    for (int flagged = 1; flagged >= 0; flagged--) {
+        DanmakuZoneDragState ds;
+        danmakuZoneDragInit(&ds);
+        DanmakuZoneDragInput din;
+        DanmakuZoneDragOutput dout;
+        memset(&din, 0, sizeof(din));
+        memset(&dout, 0, sizeof(dout));
+        din.eligible = 1;
+        din.triggerAdjustEnabled = 1;
+        din.rayHitsOffPictureZone = 1;
+        din.layout = lay;
+        if (!flagged) din.layout.clampMask &= ~DANMAKU_CLAMP_SURROUND_NEAR;
+        din.curOverhangDeg = lay.overhangDeg;
+        din.curGapDeg = lay.gapDeg;
+        din.curRows = lay.rows;
+        din.nowNs = 1000000000LL;
+        din.dt = 0.016f;
+        din.aimElevDeg = 20.0f;
+        din.gripDown = 1;
+        overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+        CHECK(dout.active == !flagged);
+        CHECK(dout.claimRay == !flagged);
+        din.nowNs += 200000000LL;
+        din.rStickX = 1.0f;
+        overlayStepDanmakuZoneDrag(&ds, &din, &dout);
+        CHECK(ds.active == !flagged);
+        if (flagged) {
+            CHECK(dout.hover == 0 && dout.started == 0 && dout.saved == 0);
+        }
+    }
+}
+
 int main(void) {
+    testBandLevelAtGazeAndThroughPole();
+    testSurroundBandDroppedInFrontOfNearScreen();
+    testSurroundTexYawStepsAndRemapCache();
+    testManualBandAvoidanceFollowsHeldHeadYaw();
     testDisparityDistanceTableAndCeilings();
     testContentDepthSmoothingAndHistogram98();
     testSharedCurvedAndChordOverlaySurfaces();

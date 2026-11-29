@@ -57,6 +57,9 @@
 #define OVERLAY_SURROUND_ZENITH_HOLD_DEG  80.0f
 #define OVERLAY_SURROUND_HOVER_HAPTIC_COOLDOWN_NS 600000000LL
 #define OVERLAY_SURROUND_SCREEN_MARGIN_M  0.4f
+// Below this screen distance an automatic band (radius >= RADIUS_MIN) cannot stay SCREEN_MARGIN in
+// front of the picture, so automatic SURROUND resolves to the ABOVE strip (DANMAKU_CLAMP_SURROUND_NEAR)
+#define OVERLAY_SURROUND_NEAR_SCREEN_M    (OVERLAY_SURROUND_RADIUS_MIN_M + OVERLAY_SURROUND_SCREEN_MARGIN_M)
 #define OVERLAY_SURROUND_SPAN_DEG         150.0f
 #define OVERLAY_SURROUND_DEFAULT_CENTER_DEG (-28.0f)
 #define OVERLAY_SURROUND_MIN_CENTER_DEG   (-50.0f)
@@ -489,6 +492,9 @@ typedef struct {
 
 // Surround great-circle danmaku band pure-C geometry helpers (S1/R6).
 float overlaySurroundRadiusM(float screenDistM);
+// 1 when an automatically placed SURROUND band would sit less than OVERLAY_SURROUND_SCREEN_MARGIN_M
+// in front of a screen at screenDistM (screen nearer than OVERLAY_SURROUND_NEAR_SCREEN_M).
+int overlaySurroundAutoTooNear(float screenDistM);
 // Maximum great-circle band centre elevation (deg) such that the band top edge (angular
 // half-height `halfHeightDeg`) stays at or below `maxTopWorldElevDeg` at azimuth offset `azOffsetDeg`.
 float overlaySurroundMaxCenterElevForAzimuth(float maxTopWorldElevDeg,
@@ -580,13 +586,38 @@ typedef struct {
 } OverlaySurroundBandFrame;
 
 // Head yaw driving the band (radians, left-positive). Exact from the head's forward vector for
-// any roll; near straight up/down (|pitch| 70..85 deg) it blends to the yaw implied by the
-// head's right vector so psi stays continuous through the pole, and holds the previous value
-// only when both are degenerate. No smoothing: a 0.05 deg hysteresis keeps psi (and the band
-// texture) unchanged under tracking jitter while the head is still.
+// any roll up to OVERLAY_SURROUND_POLE_BLEND_FROM_DEG of pitch; from there to
+// OVERLAY_SURROUND_POLE_BLEND_TO_DEG it blends to the yaw the head's up vector gives, which
+// goes through straight up or down without a step, and carries on the same way past it (the
+// head pitched back over, the forward vector pointing behind). It holds the previous value only
+// when both are degenerate. No smoothing: a 0.05 deg hysteresis keeps psi (and the band
+// texture) unchanged under tracking jitter while the head is still. Orientation alone is enough.
 #define OVERLAY_SURROUND_HEAD_YAW_DEADBAND_DEG 0.05f
+#define OVERLAY_SURROUND_POLE_BLEND_FROM_DEG 80.0f
+#define OVERLAY_SURROUND_POLE_BLEND_TO_DEG 89.5f
+// A manual band is levelled at the head yaw, so where it crosses the screen moves as the head
+// turns. What subtitles and the control bar avoid follows a held head yaw that moves only
+// once the band's yaw is this far from it, and is the band's reach over the held yaw and this
+// either side, so the band as drawn never rises over it while the yaw is held
+#define OVERLAY_SURROUND_AVOID_YAW_STEP_DEG 3.0f
 float overlaySurroundStepHeadYaw(XrQuaternionf headOri, float prevYawRad, int prevValid,
                                  int* outValid);
+// The yaw a band about anchorPos is levelled at for a head at headPos (B4), so the band looks
+// level where the gaze column crosses it while the head is off the anchor (levelled at the
+// head's own heading it tilted there by 1.4 deg 0.2 m off a 0.8 m sphere and 13.5 deg 0.5 m
+// off). With the head at the anchor it is the heading (overlaySurroundStepHeadYaw); it stays
+// within OVERLAY_SURROUND_LEVEL_MAX_DEG of the heading, goes back to it as the band's crossing
+// leaves the view (50..80 deg from the gaze) and near straight up or down, and the same
+// deadband holds it under jitter. Needs only the layout's elevation and
+// sphere (the band frame's yaw does not feed back into either).
+#define OVERLAY_SURROUND_LEVEL_MAX_DEG 45.0f
+#define OVERLAY_SURROUND_LEVEL_DAMP 0.05f
+#define OVERLAY_SURROUND_LEVEL_ITERS 12
+#define OVERLAY_SURROUND_LEVEL_FADE_FROM_DEG 50.0f
+#define OVERLAY_SURROUND_LEVEL_FADE_TO_DEG 80.0f
+float overlaySurroundStepLevelYaw(XrQuaternionf headOri, Vec3 headPos, Vec3 anchorPos,
+                                  const OverlayDanmakuZoneLayout* layout, float screenDistM,
+                                  float prevYawRad, int prevValid, int* outValid);
 // Midline band angle (deg) of world azimuth offset azRelDeg from psi: atan2(sin d cos e, cos d),
 // unwrapped onto the same turn as azRelDeg (monotonic in azRelDeg).
 float overlaySurroundMidlineBandAngleDeg(float centerElevDeg, float azRelDeg);
@@ -858,6 +889,8 @@ typedef struct {
     float screenVFovDeg;
     float screenCenterElevDeg;
     float screenPitchDeg;
+    int turnValid;
+    float turnYawRad;
 } OverlayDanmakuAvoidanceFullKey;
 
 typedef struct {
@@ -874,6 +907,8 @@ typedef struct {
     int screenCurved;
     float screenDistM;
     float screenFovDeg;
+    int turnValid;
+    float turnYawRad;
 } OverlayDanmakuAvoidanceProjKey;
 
 typedef struct {
@@ -888,9 +923,18 @@ typedef struct {
     float projFootTopWorld;
     float projFootBotWorld;
     uint32_t projRecomputeCount;
+    // The held head yaw (anchor frame) a manual band's footprint is taken at; with none, the
+    // gaze on the screen centre
+    int turnValid;
+    float turnYawRad;
 } OverlayDanmakuAvoidanceCache;
 
 void overlayDanmakuAvoidanceCacheInit(OverlayDanmakuAvoidanceCache* cache);
+// Hands the cache the yaw the manual band is levelled at this frame; the held yaw moves to it
+// once it is more than OVERLAY_SURROUND_AVOID_YAW_STEP_DEG away (or none was held), and is
+// dropped with valid 0
+void overlayDanmakuAvoidanceCacheSetHeadYaw(OverlayDanmakuAvoidanceCache* cache, int valid,
+                                            float bandHeadYawRad);
 
 // Returns 1 on exact full-input cache hit (copied cached result without recomputing), or 0 on
 // miss (recomputed *out and updated *cache; reuses cached 3D projection footprint when only
@@ -1180,6 +1224,71 @@ int overlaySurroundRemapInstances(const OverlaySurroundBandFrame* bf,
                                   const OverlaySurroundClearance* clr,
                                   DanmakuGpuInstance* inst, int count);
 
+// The same remap with the clearance fade read from tables kept between frames. The fade needs,
+// along each row top, the band's world elevation and azimuth (which depend only on the band's
+// elevation and height, not on its yaw or the screen) and the clearance ceiling (which depends
+// only on the clearance, in screen-relative azimuth). Each is tabulated lazily (a sample is
+// computed the first time it is needed) and read by linear interpolation: rows every
+// OVERLAY_SURROUND_ENV_ROW_STEP_DEG of band angle, the ceiling every
+// OVERLAY_SURROUND_ENV_CEIL_STEP_DEG. So a head turn (a new band yaw) reuses everything; a new
+// clearance (screen moved) reads the ceiling directly until it holds for a frame; a new band
+// elevation or height, or more rows than OVERLAY_SURROUND_ENV_ROWS in one frame, takes the exact
+// path. A NULL cache is overlaySurroundRemapInstances.
+#define OVERLAY_SURROUND_ENV_ROWS 32
+#define OVERLAY_SURROUND_ENV_ROW_STEP_DEG 1.0f
+#define OVERLAY_SURROUND_ENV_ROW_SAMPLES 360
+#define OVERLAY_SURROUND_ENV_CEIL_STEP_DEG 0.1f
+#define OVERLAY_SURROUND_ENV_CEIL_SAMPLES 3601
+#define OVERLAY_SURROUND_ENV_CLR_KEY_MAX (3 + 4 * OVERLAY_SURROUND_EDGE_SAMPLES)
+typedef struct {
+    int used;
+    unsigned stamp;         // call the row was last used in
+    uint32_t vTopBits;      // texture v of the row top
+    uint32_t hBits;         // item height phiCenterDeg is for
+    float phiTopDeg;
+    float phiCenterDeg;
+    float elevDeg[OVERLAY_SURROUND_ENV_ROW_SAMPLES];   // NaN until computed
+    float azDevDeg[OVERLAY_SURROUND_ENV_ROW_SAMPLES];  // world azimuth minus band angle
+} OverlaySurroundEnvRow;
+typedef struct {
+    int geomValid;
+    float geomKey[2];       // band centre elevation and half height the rows are for
+    int clrValid;
+    int clrStable;          // the clearance was the same on the previous call
+    int clrKeyCount;
+    float clrKey[OVERLAY_SURROUND_ENV_CLR_KEY_MAX];
+    unsigned stamp;
+    int nextRow;
+    int lastRow;
+    long rowSamplesComputed;    // exact evaluations made (none while nothing changes)
+    long ceilSamplesComputed;
+    long exactCalls;            // calls that took the exact path
+    float ceilDeg[OVERLAY_SURROUND_ENV_CEIL_SAMPLES];
+    OverlaySurroundEnvRow rows[OVERLAY_SURROUND_ENV_ROWS];
+} OverlaySurroundRemapCache;
+int overlaySurroundRemapInstancesCached(const OverlaySurroundBandFrame* bf,
+                                        const OverlaySurroundClearance* clr,
+                                        OverlaySurroundRemapCache* cache,
+                                        DanmakuGpuInstance* inst, int count);
+
+// The band texture is laid out for a texture yaw that follows the band's level yaw in steps,
+// so head turning alone redraws it once per step, not every 0.05 deg. In between, the layer is
+// turned rigidly about the anchor from the texture yaw's band onto the level yaw's band (the
+// shortest turn between their normals, about the line where the two bands cross), so the band
+// stays level where it is looked at. Content then sits within a small pop of where the exact
+// band would put it (it re-lands there at the next step), growing with the band's elevation;
+// the step is sized for at most ~0.1 deg within 30 deg of the gaze and ~0.4 deg beyond:
+// OVERLAY_SURROUND_TEX_YAW_POP_DEG / (0.6 tan^2 e + 0.02), within 0.5..2 deg.
+#define OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG 0.5f
+#define OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG 2.0f
+#define OVERLAY_SURROUND_TEX_YAW_POP_DEG 0.25f
+float overlaySurroundTexYawStepDeg(float centerElevDeg);
+float overlaySurroundStepTexYaw(float levelYawRad, float centerElevDeg, float prevTexYawRad,
+                                int prevValid);
+// Turns a surround surface computed at texYawRad onto the band levelled at levelYawRad.
+void overlaySurroundApplyLevelResidual(OverlaySurfaceGeom* s, Vec3 anchorPos,
+                                       float centerElevDeg, float texYawRad, float levelYawRad);
+
 void danmakuPipelineInit(DanmakuFramePipeline* pipe);
 int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
                              const DanmakuUploadSlotEvent* uploads, int uploadCount,
@@ -1268,6 +1377,11 @@ void overlayStepSubtitlePlacement(SubtitleAvoidanceState* avoid,
 
 // Pure-C canonical screen context for subtitles (fixes head-locked viewSpace vs localSpace
 // mismatch and live head-height drift; computes exact vertical FOV and screen-plane pitch).
+// The distance an overlay sizes against where no held one is to hand (placed distance under
+// 0.25 m): from the head, not the origin, whose 3 m fallback near it sized everything for a
+// far screen. A head-locked screen's pose is head-relative and a room's is the wall's, so
+// both keep the origin's.
+float overlayViewerDistM(XrPosef screenPose, int headLocked, int roomOn, Vec3 headPos);
 void overlayComputeSubtitleScreenContext(XrPosef screenPose, int headLocked, int roomOn,
                                          Vec3 headPos, float screenWidth, float aspect,
                                          float screenRadius, int screenCurved,

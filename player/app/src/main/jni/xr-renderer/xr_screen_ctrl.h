@@ -124,9 +124,11 @@
 // old 1.2 m floor, and are drawn over the picture. A screen pulled nearer than
 // their 0.80 m (below ~0.94 m) brings them in to this fraction of its distance,
 // so they stay in front of the picture rather than behind what they cover
-// (待头显验证). Their angular size is kept.
+// (待头显验证). Their angular size is kept. There is no comfort floor under
+// that: a head leaning in to a screen nearer than ~0.29 m would put a 0.25 m
+// floor behind the picture it is drawn over. Only the near plane holds it.
 #define SCREEN_HEAD_UI_NEAR_FRAC   0.85f
-#define SCREEN_HEAD_UI_MIN_M       0.25f
+#define SCREEN_HEAD_UI_MIN_M       0.05f
 
 // G1: Controller-attached stick badge timing & geometry (local playback only)
 #define STICK_BADGE_DELAY_NS         120000000LL // 120 ms hold before appearing
@@ -480,6 +482,24 @@ float screenDistanceFrom(XrPosef screenPose, Vec3 refPos);
 // T1: Canonical placed distance from the reference origin at eye height (0, 0, 0), ignoring head lean
 float screenPlacedDistanceFromOrigin(XrPosef screenPose);
 
+// Local playback's viewing distance as the overlays size against it (danmaku field of view,
+// subtitle scale, the transport bar's growth). The origin is wrong for it once the head is
+// off it: lying down, leaning, or after a drag held off the live head (±60% at 0.5 m with
+// the head 0.3 m off). The head's own distance breathes with every sway, so it is held:
+// it follows exactly whenever the screen moves, and otherwise only once the head has gone
+// further than SCREEN_VIEW_DIST_BAND_FRAC of it (at least SCREEN_VIEW_DIST_BAND_MIN_M)
+// from what is held, keeping that much play. Rooms, streaming and head-locked screens keep
+// the origin's distance.
+#define SCREEN_VIEW_DIST_BAND_FRAC  0.06f
+#define SCREEN_VIEW_DIST_BAND_MIN_M 0.03f
+#define SCREEN_VIEW_DIST_MIN_M      0.25f
+typedef struct {
+    float heldM;
+    Vec3 screenPos;
+    int valid;
+} ScreenViewDist;
+float screenViewDistStep(ScreenViewDist* s, XrPosef screenPose, Vec3 viewer);
+
 // Continuous curvature radius R = D / c (0 when flat, c <= SCREEN_CURVE_EPS)
 float screenCurvatureRadius(float distM, float curve);
 // Cylinder arc width that preserves horizontal angular width fovDeg from viewer
@@ -584,6 +604,9 @@ void screenRestorePoseOrientation(XrPosef* pose, Vec3 refPos, int faceActive,
 void screenToggleFaceViewerPose(XrPosef* pose, Vec3 refPos, float tiltOffsetRad, int enabled);
 // A1/A2: Recentre keeps main's poseRecentred height & roll/tilt; when faceActive != 0 re-orients via shared helper.
 XrPosef screenRecentrePose(XrPosef screen, int faceActive);
+// The same, reading the cog Tilt offset against faceRef (the point the screen was last squared
+// to, see screenFaceRefAfterDrag) rather than the origin; the recentred screen faces the origin.
+XrPosef screenRecentrePoseFrom(XrPosef screen, int faceActive, Vec3 faceRef);
 // A1: Cog Tilt & Height helpers honoring screenFaceViewerActive (Tilt = offset on top of autoPitch; Height re-tilts).
 float screenCogReadTiltRad(XrPosef screenPose, Vec3 refPos, int faceActive, float maxTiltRad);
 void screenCogApplyTiltRad(XrPosef* screenPose, Vec3 refPos, int faceActive,
@@ -648,6 +671,13 @@ typedef struct {
     // The orientation the ease last wrote. Anything else turning the screen
     // in the meantime (recentre, the cog, a restore) ends the ease.
     XrQuaternionf lastOut;
+    // The target last frame. Its heading is what the screen keeps straight over or under the
+    // head (the shown one would feed the ease's own turn back in). A target whose heading
+    // turns more than 90 deg in a frame has been carried over (or under) the head, where it
+    // comes out upright again turned round: the ease restarts from what was shown, so the
+    // screen spins round over SCREEN_LEVEL_EASE_NS rather than in one frame.
+    XrQuaternionf target;
+    int targetValid;
     // No local drag carries the screen nearer the head than the stick can put
     // it, SCREEN_DIST_MIN_M. One picked up nearer than that (the head leant
     // in) starts with that distance as its floor, so the grab opens without a
@@ -679,8 +709,19 @@ int screenLevelRelease(ScreenLevel* s, XrPosef pose, Vec3 head);
 // Runs the rest of the ease after the release. Returns 1 on the frame it lands,
 // when the pose is worth saving again.
 int screenLevelSettle(ScreenLevel* s, XrPosef* ioPose, int64_t nowNs);
-// Lands the ease at once, for a release nobody is watching (focus lost)
+// Lands the ease at once, for a release nobody is watching (focus lost), or for
+// anything that takes the screen over mid ease (hands locked, a room, recentre,
+// a corner resize), which would otherwise keep that frame's roll and tilt
 void screenLevelSnap(ScreenLevel* s, XrPosef* ioPose, Vec3 head);
+// The pose an ease running on s would land on, leaving s as it is: what an undo
+// snapshot should hold rather than one frame of the ease
+XrPosef screenLevelLandedPose(const ScreenLevel* s, XrPosef pose, Vec3 head);
+// Face viewer's reference point. A local drag squares the screen to the LIVE head, so once it
+// has the screen in FACE mode the point the screen faces is that head, not the placement
+// origin: cog Height, cog Tilt, the Tilt readout and the face toggle all work against it, so
+// touching them after a drag turns nothing and the readout reads 0. A restore, recentre or
+// reseed faces the origin again (the caller resets the reference to screenPlacementOrigin()).
+Vec3 screenFaceRefAfterDrag(const ScreenLevel* level, Vec3 prevRef, Vec3 headNow);
 
 // Holds a dragged screen's position *ioPos at least s->floorM from head. Inside
 // the floor it keeps its offset across offDir and is pushed out along offDir,
@@ -693,6 +734,10 @@ int screenLevelHoldOffHead(ScreenLevel* s, Vec3* ioPos, Vec3 head);
 // constant distance, held off headNow (screenLevelHoldOffHead) and squared up to it
 XrPosef screenSphereDragLevel(ScreenLevel* s, XrPosef grabScreen, XrPosef grabAim,
                               XrPosef curAim, Vec3 orbitCentre, Vec3 headNow, int64_t nowNs);
+// A local drag whose aim dropped out this frame: the screen stays at pose's position (held
+// off headNow) and keeps squaring up to headNow while the ease clock runs, so the frame the
+// aim comes back continues the same ease instead of jumping by what it ran on meanwhile
+XrPosef screenLevelHoldPose(ScreenLevel* s, XrPosef pose, Vec3 headNow, int64_t nowNs);
 // Local bar drag: carried by the gaze hand, or riding on the aim by its turret
 // turn, held off headNow (screenLevelHoldOffHead) and squared up to it
 void screenGrabMoveStepLevel(ScreenLevel* s, int grabByGaze, XrPosef grabScreen,

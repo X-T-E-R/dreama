@@ -283,6 +283,8 @@ object PaletteStore {
         val localDistM: Float
         val localFovDeg: Float
         if (hasLocalDims) {
+            // Centimetres where they still agree with the decimetre keys, so a screen
+            // at 0.54 m comes back at 0.54 m rather than 0.5 m (and 30 deg, not 33.4)
             val localDistDm = store.getInt(
                 PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING,
                 snap.actualScreenDistanceDm,
@@ -291,9 +293,23 @@ object PaletteStore {
                 PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING,
                 snap.actualScreenSizeDm,
             ).coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
-            localDistM = ScreenReadout.clampDist(localDistDm / 10f)
+            val localDistCm = ScreenReadout.clampLocalDistCm(
+                ScreenReadout.localCentimetres(
+                    localDistDm,
+                    store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING),
+                    store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, 0),
+                ),
+            )
+            val localSizeCm = ScreenReadout.clampLocalSizeCm(
+                ScreenReadout.localCentimetres(
+                    localSizeDm,
+                    store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING),
+                    store.getInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, 0),
+                ),
+            )
+            localDistM = ScreenReadout.clampDist(localDistCm / 100f)
             localFovDeg = ScreenReadout.clampDistFov(
-                ScreenReadout.fovDegFromFlatWidth(localSizeDm / 10f, localDistM),
+                ScreenReadout.fovDegFromFlatWidth(localSizeCm / 100f, localDistM),
             )
         } else {
             localDistM = snap.actualScreenDistanceDm / 10f
@@ -388,6 +404,10 @@ object PaletteStore {
             .coerceIn(ScreenReadout.MIN_SCREEN_DIST_DM, ScreenReadout.MAX_SCREEN_DIST_DM)
         val sizeDm = (ScreenReadout.flatWidthMeters(clampedFov, clampedDist) * 10f).roundToInt()
             .coerceIn(ScreenReadout.MIN_SCREEN_SIZE_DM, ScreenReadout.MAX_SCREEN_SIZE_DM)
+        val distCm = ScreenReadout.clampLocalDistCm((clampedDist * 100f).roundToInt())
+        val sizeCm = ScreenReadout.clampLocalSizeCm(
+            (ScreenReadout.flatWidthMeters(clampedFov, clampedDist) * 100f).roundToInt(),
+        )
         val curvePct = ScreenReadout.quantizeCurvature(settings.screenCurvaturePct)
 
         store.batch { b ->
@@ -404,6 +424,8 @@ object PaletteStore {
             // local poses (0.5..12 m, 12..110 deg) never contaminate PC streaming's global keys.
             b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING, distDm)
             b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING, sizeDm)
+            b.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, distCm)
+            b.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, sizeCm)
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
 
             if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {
