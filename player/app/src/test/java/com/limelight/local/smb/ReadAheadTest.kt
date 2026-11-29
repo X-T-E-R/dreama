@@ -92,6 +92,40 @@ class ReadAheadTest {
     }
 
     @Test
+    fun creditLimitedReadsAskOnlyForWhatIsMissing() {
+        // smbj sends at most one credit's 64 KiB per READ without multi-credit, however much
+        // the reader asks for: 16 MiB is then 256 READs, none of them for bytes already here
+        val content = fakeContent(16 * 1024 * 1024)
+        val f = FakeRemoteFile(content, maxReadSize = 8 * 1024 * 1024).apply { perReadCap = 64 * 1024 }
+        val ahead = ReadAhead(f, 0, f.length, ReadAhead.Tuning())
+        assertArrayEquals(content, drain(ahead, 256 * 1024))
+        val reads = f.requests.size
+        assertTrue("$reads READs", reads in 256..260)
+        assertEquals("no range asked twice", reads, f.requests.map { it.first }.toSet().size)
+        val asked = f.requests.sumOf { it.second.toLong() }
+        assertTrue("asked for $asked bytes", asked <= content.size + 256 * 1024)
+        // What came back tiles the file: every READ starts where the bytes before it ended
+        val starts = f.requests.map { it.first }.sorted()
+        assertEquals((0 until 256).map { it * 64L * 1024 }, starts.take(256))
+        assertTrue("still pipelined", f.maxInFlight.get() > 1)
+        // Later requests were sized to what the server grants
+        assertTrue(f.requests.drop(20).all { it.second <= 64 * 1024 })
+    }
+
+    @Test
+    fun aShortReadKeepsTheRequestsAlreadyInFlight() {
+        val content = fakeContent(400_000)
+        val f = FakeRemoteFile(content)
+        f.shortAtOffset = 8 * 1024 // the second request comes back with 1_000 of its 16 KiB
+        f.shortCount = 1_000
+        f.latencyMs = 2
+        assertArrayEquals(content, drain(ReadAhead(f, 0, f.length, tuning), 10_000))
+        // The rest of it is asked for once; nothing already requested is asked again
+        assertTrue(f.requests.contains(8 * 1024L + 1_000 to 16 * 1024 - 1_000))
+        assertEquals(f.requests.size, f.requests.map { it.first }.toSet().size)
+    }
+
+    @Test
     fun endOfFileFromTheServerEndsTheStreamEarly() {
         // The server says EOF before the length known at open (file truncated meanwhile)
         val content = fakeContent(50_000)

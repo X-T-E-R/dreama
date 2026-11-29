@@ -127,6 +127,35 @@ class SmbFormLogicTest {
     }
 
     @Test
+    fun aSavedPasswordIsNeverSentToAnotherServer() {
+        val existing = SmbServerConfig(id = "smb-1", name = "N", host = "nas-box", share = "s", user = "alice", password = "saved", domain = "WG")
+        val again = SmbFormLogic.Draft.Invalid(strings.get(R.string.smb_err_password_again))
+        // Another host, port or domain with the password left empty: asked again, nothing saved
+        for (values in listOf(
+            form("192.168.1.20", share = "s", user = "alice", domain = "WG"),
+            form("other-nas", share = "s", user = "alice", domain = "WG"),
+            form("nas-box:4455", share = "s", user = "alice", domain = "WG"),
+            form("nas-box", share = "s", user = "alice", domain = "HOME"),
+            form("nas-box", share = "s", user = "HOME\\alice"),
+        )) {
+            assertEquals(values.toString(), again, SmbFormLogic.buildDraft(values, existing, { "smb-new" }, strings))
+        }
+        // The same server spelt differently, or another share or folder on it: kept
+        assertEquals("saved", ready(form("NAS-BOX", share = "s", user = "alice", domain = "wg"), existing).password)
+        assertEquals("saved", ready(form("\\\\nas-box\\other\\sub", user = "WG\\alice"), existing).password)
+        assertEquals("saved", ready(form("nas-box:445", share = "电影", user = "alice", domain = "WG"), existing).password)
+        // A new password typed with the new host is simply used
+        assertEquals("typed", ready(form("192.168.1.20", share = "s", user = "alice", password = "typed", domain = "WG"), existing).password)
+        // An account saved without a password has nothing to leak
+        val noPassword = existing.copy(password = "")
+        assertEquals("", ready(form("192.168.1.20", share = "s", user = "alice", domain = "WG"), noPassword).password)
+        // Guest to guest needs no password at all
+        val guest = existing.copy(guest = true, user = "", password = "")
+        assertTrue(ready(form("192.168.1.20", share = "s"), guest).guest)
+        assertTrue(again.message.contains("密码"))
+    }
+
+    @Test
     fun aMissingOrBrokenHostIsReportedNotSaved() {
         for (bad in listOf("", "   ", "my nas", "\\\\", "smb://")) {
             val d = SmbFormLogic.buildDraft(form(bad), null, { "smb-new" }, strings)
@@ -176,12 +205,14 @@ class SmbFormLogicTest {
     fun everyFailureHasItsOwnSentence() {
         val messages = SmbFailure.values().associateWith { SmbFormLogic.failureMessage(it, "nas.local", "影视", strings) }
         assertTrue(messages.getValue(SmbFailure.HOST_UNREACHABLE).contains("nas.local"))
+        assertTrue(messages.getValue(SmbFailure.HOST_NOT_FOUND).contains("nas.local"))
+        assertTrue(messages.getValue(SmbFailure.HOST_NOT_FOUND).contains("IP"))
         assertTrue(messages.getValue(SmbFailure.SHARE_NOT_FOUND).contains("「影视」"))
         assertTrue(messages.getValue(SmbFailure.ACCESS_DENIED).contains("「影视」"))
         assertTrue(messages.getValue(SmbFailure.SMB1_ONLY).contains("SMB1"))
         // The five validation outcomes the form must tell apart
         val distinct = listOf(
-            SmbFailure.HOST_UNREACHABLE, SmbFailure.AUTH_FAILED, SmbFailure.GUEST_REJECTED,
+            SmbFailure.HOST_UNREACHABLE, SmbFailure.HOST_NOT_FOUND, SmbFailure.AUTH_FAILED, SmbFailure.GUEST_REJECTED,
             SmbFailure.SHARE_NOT_FOUND, SmbFailure.ACCESS_DENIED, SmbFailure.SMB1_ONLY,
         ).map(messages::getValue)
         assertEquals(distinct.size, distinct.toSet().size)
@@ -193,6 +224,23 @@ class SmbFormLogicTest {
             SmbFormLogic.failureMessage(ConnectException("refused"), cfg, strings),
         )
         assertEquals(SmbFailure.ACCESS_DENIED, SmbFormLogic.failureOf(SmbException(SmbFailure.ACCESS_DENIED, "x"), false))
+        // A name that resolves nowhere says so, instead of "cannot connect"
+        assertEquals(
+            strings.get(R.string.smb_err_host_not_found, "nas-typo.local"),
+            SmbFormLogic.failureMessage(java.net.UnknownHostException("nas-typo.local"), cfg.copy(host = "nas-typo.local"), strings),
+        )
+    }
+
+    @Test
+    fun theHostPlaceholderIsAnAddressThatWorks() {
+        // A .local name now resolves (mDNS), so the hint may show one; no smb:// or UNC prefix
+        val hint = SmbFormLogic.phoneFields(SmbFormLogic.initialValues(null, null, null), isEditing = false, strings)
+            .single { it.key == KEY_HOST }.placeholder
+        assertEquals(strings.get(R.string.smb_field_host_placeholder), hint)
+        for (example in hint!!.split(" 或 ")) {
+            val parsed = com.limelight.local.smb.SmbPaths.parseHostInput(example)
+            assertEquals(example, example.trim(), parsed?.host)
+        }
     }
 
     @Test

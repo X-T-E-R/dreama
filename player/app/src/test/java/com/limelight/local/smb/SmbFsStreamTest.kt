@@ -55,6 +55,50 @@ class SmbFsStreamTest {
         input.close()
     }
 
+    /** Runs one read on another thread against a server that never answers, then [wake]s it. */
+    private fun blockedReadEndsAfter(wake: (Thread) -> Unit, flag: () -> Boolean = { false }): Pair<Throwable?, Long> {
+        val opener = FakeOpener(mapOf(subs to content)) { _, f -> f.hang = true }
+        val outcome = AtomicReference<Throwable?>()
+        val started = CountDownLatch(1)
+        val reader = Thread {
+            try {
+                SmbFs.openStream(TEST_CFG, subs, opener, flag).use {
+                    started.countDown()
+                    it.read(ByteArray(4096))
+                }
+            } catch (t: Throwable) {
+                outcome.set(t)
+            }
+        }
+        reader.start()
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        Thread.sleep(150)
+        val t0 = System.nanoTime()
+        wake(reader)
+        reader.join(5_000)
+        assertTrue("reader still blocked", !reader.isAlive)
+        assertTrue(opener.opened.single().closed.get())
+        assertTrue(opener.opened.single().hanging.all { it.isCancelled })
+        return outcome.get() to (System.nanoTime() - t0) / 1_000_000
+    }
+
+    @Test
+    fun theCancelFlagAlsoEndsAReadWaitingOnADeadLink() {
+        // The player's danmaku XML stream: the flag is "the player is finishing"
+        val finishing = java.util.concurrent.atomic.AtomicBoolean(false)
+        val (e, ms) = blockedReadEndsAfter({ finishing.set(true) }) { finishing.get() }
+        assertTrue("$e", e is InterruptedIOException)
+        assertTrue("woke in $ms ms", ms < 1_000)
+    }
+
+    @Test
+    fun anInterruptEndsABlockedRead() {
+        // What the danmaku manager's close does to its IO thread (shutdownNow)
+        val (e, ms) = blockedReadEndsAfter({ it.interrupt() })
+        assertTrue("$e", e is InterruptedIOException)
+        assertTrue("woke in $ms ms", ms < 1_000)
+    }
+
     @Test
     fun closingFromAnotherThreadWakesABlockedRead() {
         val opener = FakeOpener(mapOf(subs to content)) { _, f -> f.hang = true }

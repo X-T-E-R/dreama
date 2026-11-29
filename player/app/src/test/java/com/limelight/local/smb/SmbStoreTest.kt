@@ -116,6 +116,39 @@ class SmbStoreTest {
         assertFalse(g1.sameAccount(a))
     }
 
+    /** WallModel.saveSmb drops the scanned files of an edited source only when this says so. */
+    @Test
+    fun theLibraryMovesOnlyWithTheShareOrTheFolder() {
+        val a = cfg("smb-a", host = "nas.local", share = "Media", subfolder = "/电影")
+        // A new address, port or account still reaches the same files: the library stays
+        for (edited in listOf(
+            a.copy(host = "192.168.1.20"),
+            a.copy(host = "NAS.LOCAL"),
+            a.copy(port = 4455),
+            a.copy(user = "bob", password = "other"),
+            a.copy(domain = "WORKGROUP"),
+            a.copy(guest = true, user = "", password = ""),
+            a.copy(name = "Renamed"),
+            a.copy(share = "MEDIA"),
+            a.copy(subfolder = "电影/"),
+            a.copy(subfolder = "\\电影\\"),
+        )) {
+            assertFalse(edited.toString(), edited.libraryMovedFrom(a))
+        }
+        // Another share or another folder is another library
+        for (edited in listOf(
+            a.copy(share = "Photos"),
+            a.copy(subfolder = "/"),
+            a.copy(subfolder = "/电影/华语"),
+            a.copy(subfolder = "/电视剧"),
+            a.copy(host = "192.168.1.20", share = "Photos"),
+        )) {
+            assertTrue(edited.toString(), edited.libraryMovedFrom(a))
+        }
+        // Folder names are case-sensitive on a Samba share, so a case change is a move
+        assertTrue(a.copy(subfolder = "/Movies").libraryMovedFrom(a.copy(subfolder = "/movies")))
+    }
+
     @Test
     fun displayAddressAndIds() {
         assertEquals("nas/media", cfg("x").displayAddress)

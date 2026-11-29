@@ -35,6 +35,15 @@ data class SmbServerConfig(
 
     fun urlFor(path: String): String = SmbPaths.toUrl(id, host, port, share, path)
 
+    /**
+     * Whether what was scanned for [previous] (the same source before an edit) no longer belongs
+     * here: another share, or another folder in it. Library items and watch history are keyed by
+     * the source id and the path inside the share, so a new address for the same share (the NAS
+     * got another IP, or `nas.local` replaced it) keeps them.
+     */
+    fun libraryMovedFrom(previous: SmbServerConfig): Boolean =
+        !share.equals(previous.share, ignoreCase = true) || rootPath != previous.rootPath
+
     /** Same server, share and account: two configs that can share one session. */
     fun sameEndpoint(other: SmbServerConfig): Boolean =
         host.equals(other.host, ignoreCase = true) && port == other.port &&
@@ -138,10 +147,12 @@ class SmbStore(private val prefs: PrefsStore) {
 
         /**
          * The process-wide store, so every caller goes through one lock for the id list.
-         * Keeps only the application context, never the [context] passed in.
+         * Keeps only the application context, never the [context] passed in: a context without
+         * one (an Activity cannot be one, but a bare ContextImpl can) gets a store of its own
+         * that holds just the SharedPreferences and is not kept.
          */
         fun of(context: Context): SmbStore {
-            val app = context.applicationContext ?: context
+            val app = context.applicationContext ?: return uncached(context)
             shared?.let { (c, store) -> if (c === app) return store }
             return synchronized(this) {
                 shared?.takeIf { it.first === app }?.second
@@ -149,5 +160,8 @@ class SmbStore(private val prefs: PrefsStore) {
                         .also { shared = app to it }
             }
         }
+
+        private fun uncached(context: Context): SmbStore =
+            SmbStore(AndroidPrefsStore(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)))
     }
 }

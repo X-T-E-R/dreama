@@ -53,6 +53,38 @@ class SmbMediaDataSourceTest {
     }
 
     @Test
+    fun readsThatComeBackShortStillFillWholeBlocks() {
+        // A credit-limited server answers each READ with at most 64 KiB, whatever was asked
+        val big = fakeContent(2 * 1024 * 1024)
+        val f = FakeRemoteFile(big).apply { perReadCap = 64 * 1024 }
+        val ds = SmbMediaDataSource(f)
+        val buf = ByteArray(1000)
+        for (at in listOf(100_000, 300_000, block - 500, 2 * 1024 * 1024 - 1000)) {
+            assertEquals("readAt($at)", 1000, ds.readAt(at.toLong(), buf, 0, 1000))
+            assertArrayEquals(big.copyOfRange(at, at + 1000), buf)
+        }
+        assertEquals(10, ds.readAt(big.size - 10L, ByteArray(100), 0, 100))
+        assertEquals(-1, ds.readAt(big.size.toLong(), ByteArray(10), 0, 10))
+        // Each block took its four 64 KiB READs, and only the missing part was asked again
+        val blocks = f.requests.groupBy { it.first / block }
+        assertTrue(blocks.values.all { it.size == block / (64 * 1024) })
+        assertEquals(f.requests.size, f.requests.map { it.first }.toSet().size)
+    }
+
+    @Test
+    fun aFileThatShrankEndsTheBlockWhereTheDataEnds() {
+        // The open saw 3 blocks + 12_345 bytes; the server now has only 300_000
+        val f = object : RemoteFile by FakeRemoteFile(content.copyOf(300_000)) {
+            override val length: Long = content.size.toLong()
+        }
+        val ds = SmbMediaDataSource(f)
+        val buf = ByteArray(1000)
+        assertEquals(1000, ds.readAt(block + 1_000L, buf, 0, 1000))
+        assertEquals(300_000 - (block + 30_000), ds.readAt(block + 30_000L, ByteArray(100_000), 0, 100_000))
+        assertEquals(-1, ds.readAt(310_000, buf, 0, 1000))
+    }
+
+    @Test
     fun aServerErrorIsAnIOExceptionAndCloseReleasesTheHandle() {
         val f = FakeRemoteFile(content)
         f.failAtOffset = 0

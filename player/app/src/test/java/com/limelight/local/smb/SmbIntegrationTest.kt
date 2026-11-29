@@ -46,7 +46,7 @@ class SmbIntegrationTest {
         val share = System.getenv("DREAMA_SMB_SHARE").orEmpty()
         assumeTrue("DREAMA_SMB_HOST/SHARE not set; skipping the real-network test", host.isNotBlank() && share.isNotBlank())
         // Never touch a backup target, even read-only
-        assumeTrue(!share.equals("timemachine", ignoreCase = true))
+        skipUnless(!share.equals("timemachine", ignoreCase = true), "a Time Machine share is never opened")
         val user = System.getenv("DREAMA_SMB_USER").orEmpty()
         cfg = SmbServerConfig(
             id = "smb-it",
@@ -79,6 +79,13 @@ class SmbIntegrationTest {
         if (!cfg.guest) {
             val badPass = cfg.copy(password = cfg.password + "-wrong")
             assertEquals(SmbFailure.AUTH_FAILED, failureOf { SmbConnector.validate(badPass, pool) })
+            // What follows a refused playback (probe, sidecars, Media3's own retry) is answered
+            // from memory: one refused login on the server, not one per request
+            val r0 = System.nanoTime()
+            repeat(5) { assertEquals(SmbFailure.AUTH_FAILED, failureOf { SmbjFileOpener(pool).open(badPass, "/a.mkv") }) }
+            val rMs = (System.nanoTime() - r0) / 1_000_000
+            println("smb-it: 5 opens with the refused password answered in $rMs ms without logging in")
+            assertTrue(rMs < 500)
         }
 
         val noHost = cfg.copy(host = "192.0.2.1") // TEST-NET-1: never routed
@@ -87,24 +94,48 @@ class SmbIntegrationTest {
         assertTrue("connect timeout honoured", (System.nanoTime() - t0) / 1_000_000 < 10_000)
     }
 
-    /** Breadth-first over at most [maxFolders] folders, three levels deep; (share path, size) of each video. */
+    /**
+     * Breadth-first over at most [maxFolders] folders, three levels deep; (share path, size) of
+     * each video. The share root must list (a failure there fails the test, it does not turn
+     * into "no video found"); a subfolder this account may not read is counted and skipped.
+     */
     private suspend fun walk(maxFolders: Int): Pair<Int, List<Pair<String, Long>>> {
         val driver = SmbLibraryDriver(cfg, lister = { c, p -> SmbFs.list(c, p, pool) })
         val videos = ArrayList<Pair<String, Long>>()
-        val queue = ArrayDeque(listOf(driver.rootFolder()))
+        val root = driver.rootFolder()
+        val queue = ArrayDeque(listOf(root))
         var folders = 0
+        var unreadable = 0
         while (queue.isNotEmpty() && folders < maxFolders) {
             val f: DiscoveredFolder = queue.removeFirst()
             val listing = try {
                 driver.listFolder(f)
             } catch (e: Exception) {
+                if (f === root) throw AssertionError("the share root does not list", e)
+                unreadable++
                 continue
             }
             folders++
             listing.videos.forEach { videos += it.itemId to it.sizeBytes }
             if (f.depth < 3) queue.addAll(listing.subfolders)
         }
+        if (unreadable > 0) println("smb-it: $unreadable subfolders could not be listed and were skipped")
         return folders to videos
+    }
+
+    /** One mkv and one mp4 when the share has them, else whatever video it has. */
+    private suspend fun byteCompareSamples(): List<Pair<String, Long>> {
+        val (folders, videos) = walk(40)
+        val preferred = listOf("mkv", "mp4").mapNotNull { ext -> videos.firstOrNull { SmbPaths.extension(it.first) == ext } }
+        val samples = preferred.ifEmpty { videos.take(1) }
+        skipUnless(samples.isNotEmpty(), "no video in the first $folders folders of this share to compare bytes with")
+        return samples
+    }
+
+    /** A skip that says why in the test output too (Gradle does not print assumption messages). */
+    private fun skipUnless(condition: Boolean, reason: String) {
+        if (!condition) println("smb-it: SKIPPED: $reason")
+        assumeTrue(reason, condition)
     }
 
     @Test
@@ -118,7 +149,7 @@ class SmbIntegrationTest {
 
         val target = System.getenv("DREAMA_SMB_VIDEO")?.takeIf { it.isNotBlank() }?.let { SmbPaths.normalize(it) }
             ?: videos.maxByOrNull { it.second }?.first
-        assumeTrue("no video found to measure", target != null && WebDav.isVideo(target))
+        skipUnless(target != null && WebDav.isVideo(target), "no video in the first $folders folders of this share to measure")
         val path = target!!
         val tuning = System.getenv("DREAMA_SMB_TUNING")?.split(',')?.mapNotNull { it.trim().toIntOrNull() }
             ?.takeIf { it.size == 3 }
@@ -191,9 +222,8 @@ class SmbIntegrationTest {
 
     @Test
     fun probeReadsThroughMediaDataSourceMatchSmbj() = runBlocking {
-        val (_, videos) = walk(15)
-        val samples = listOf("mkv", "mp4").mapNotNull { ext -> videos.firstOrNull { SmbPaths.extension(it.first) == ext } }
-        assumeTrue("no mkv/mp4 found to probe", samples.isNotEmpty())
+        val samples = byteCompareSamples().filter { it.second >= 300_000 }
+        skipUnless(samples.isNotEmpty(), "every sample video is too small for the scattered probe reads")
         for ((path, size) in samples) {
             val ds = SmbMediaDataSource(SmbjFileOpener(pool).open(cfg, path))
             try {
@@ -212,14 +242,98 @@ class SmbIntegrationTest {
         }
     }
 
+    /**
+     * The READ size this server settles on, and how many READs 16 MiB takes: without
+     * multi-credit smbj puts at most 64 KiB on the wire whatever is asked, so asking for more
+     * must not cost a second round trip for the rest of every request.
+     */
+    @Test
+    fun readSizeAndRequestCountMatchWhatTheServerGrants() = runBlocking {
+        val (path, size) = byteCompareSamples().maxByOrNull { it.second }!!
+        skipUnless(size >= 16L * 1024 * 1024, "no sample video of 16 MiB or more")
+        val opened = SmbjFileOpener(pool).open(cfg, path)
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val shortReads = java.util.concurrent.atomic.AtomicInteger()
+        val asked = java.util.concurrent.atomic.AtomicLong()
+        val counting = object : RemoteFile by opened {
+            override fun readAsync(offset: Long, length: Int): java.util.concurrent.Future<ReadResult> {
+                requests.incrementAndGet()
+                asked.addAndGet(length.toLong())
+                val f = opened.readAsync(offset, length)
+                return object : java.util.concurrent.Future<ReadResult> by f {
+                    override fun get(timeout: Long, unit: java.util.concurrent.TimeUnit): ReadResult =
+                        f.get(timeout, unit).also { if (it.count in 0 until length) shortReads.incrementAndGet() }
+                }
+            }
+        }
+        val multiCredit: Boolean
+        val negotiated: Int
+        pool.acquire(cfg).use { lease ->
+            multiCredit = lease.entry.connection.connectionContext.supportsMultiCredit()
+            negotiated = lease.entry.connection.negotiatedProtocol.maxReadSize
+            println("smb-it: dialect ${lease.entry.dialect}, multi-credit $multiCredit, server MaxReadSize ${negotiated / 1024} KiB, " +
+                "reads sized ${lease.entry.maxReadSize / 1024} KiB")
+            assertEquals(SmbClientPool.effectiveMaxReadSize(multiCredit, negotiated), lease.entry.maxReadSize)
+            if (!multiCredit) assertEquals(64 * 1024, lease.entry.maxReadSize)
+        }
+        val want = 16 * 1024 * 1024
+        val ahead = ReadAhead(counting, 0, want.toLong(), ReadAhead.Tuning())
+        val out = ByteArray(want)
+        var got = 0
+        val t0 = System.nanoTime()
+        try {
+            while (got < want) {
+                val n = ahead.read(out, got, minOf(256 * 1024, want - got))
+                if (n < 0) break
+                got += n
+            }
+        } finally {
+            ahead.cancel()
+            counting.close()
+        }
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        assertEquals(want, got)
+        val perRead = minOf(ReadAhead.Tuning().chunkSize, SmbClientPool.effectiveMaxReadSize(multiCredit, negotiated))
+        println("smb-it: 16 MiB in ${requests.get()} READs ($shortReads short, ${asked.get() / 1024} KiB asked) in $ms ms")
+        assertTrue("${requests.get()} READs", requests.get() <= want / perRead + 8)
+        assertTrue("${asked.get()} bytes asked", asked.get() <= want + 1024L * 1024)
+        assertTrue(out.contentEquals(smbjRead(path, 0, want)))
+    }
+
+    /** An interrupt while a file opens is a cancellation, and the session stays usable. */
+    @Test
+    fun anInterruptedOpenIsACancellationAndTheSessionSurvives() = runBlocking {
+        val (path, _) = byteCompareSamples().first()
+        val opener = SmbjFileOpener(pool)
+        opener.open(cfg, path).close() // logged in, as when a seek reopens the file
+        var ok = 0
+        var cancelled = 0
+        val other = ArrayList<String>()
+        for (i in 0 until 30) {
+            val res = java.util.concurrent.atomic.AtomicReference<Any?>()
+            val t = Thread { res.set(runCatching { opener.open(cfg, path).close() }.exceptionOrNull() ?: "ok") }
+            t.start()
+            Thread.sleep(0, (i % 10) * 100_000)
+            t.interrupt()
+            t.join(5_000)
+            assertTrue("open still running 5 s after the interrupt", !t.isAlive)
+            when (val r = res.get()) {
+                "ok" -> ok++
+                is java.io.InterruptedIOException -> cancelled++
+                else -> other += "${(r as? Throwable)?.javaClass?.simpleName}/${(r as? SmbException)?.failure}"
+            }
+        }
+        println("smb-it: 30 interrupted opens: $ok finished first, $cancelled cancelled, others $other")
+        assertEquals("an interrupt is a cancellation, never a server error", emptyList<String>(), other)
+        opener.open(cfg, path).close()
+        assertEquals(1, pool.openConnectionCount())
+    }
+
     /** Our pipelined READs against smbj's own File.read, byte for byte, at the start, middle and end. */
     @Test
     fun pipelinedReadsMatchSmbjsOwnReader() = runBlocking {
-        val (_, videos) = walk(15)
-        val samples = listOf("mkv", "mp4").mapNotNull { ext -> videos.firstOrNull { SmbPaths.extension(it.first) == ext } }
-        assumeTrue("no mkv/mp4 found", samples.isNotEmpty())
         val factory = SmbDataSource.Factory({ cfg }, SmbjFileOpener(pool))
-        for ((path, size) in samples) {
+        for ((path, size) in byteCompareSamples()) {
             for (at in listOf(0L, size / 2, maxOf(0L, size - 3_000_000))) {
                 val want = minOf(3_000_000L, size - at).toInt()
                 val ours = ByteArray(want)

@@ -1,6 +1,7 @@
 package com.limelight.local.smb
 
 import com.hierynomus.mssmb2.SMB2Dialect
+import com.hierynomus.mssmb2.messages.SMB2Logoff
 import com.hierynomus.security.bc.BCSecurityProvider
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
@@ -35,6 +36,11 @@ import javax.net.SocketFactory
  * - **Reconnect**: a lease whose connection dropped (Wi-Fi blip, server idle disconnect,
  *   expired session) is [Lease.invalidate]d; the next [acquire] builds a fresh session.
  *   [withShare] does that once automatically.
+ * - **One refused login per user action**: a wrong password or refused guest is remembered per
+ *   key for [authFailureTtlMs], so the probes, sidecar lookups and scans that follow a failed
+ *   open get the same answer without logging in again (a server may lock the account after a
+ *   few failures). Editing the source ([evict]), the form's checks and 重试 / 检查设置
+ *   ([forgetAuthFailures]) clear it.
  *
  * Holds no Android Context. Credentials stay inside smbj's AuthenticationContext and the
  * entry key keeps only a SHA-256 of the password.
@@ -44,6 +50,9 @@ class SmbClientPool(
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
     private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
     private val multiProtocolNegotiate: Boolean = false,
+    private val authFailureTtlMs: Long = DEFAULT_AUTH_FAILURE_TTL_MS,
+    private val resolver: SmbHostResolver = SmbHostResolver(),
+    private val nanoClock: () -> Long = System::nanoTime,
 ) {
 
     internal data class Key(
@@ -70,16 +79,29 @@ class SmbClientPool(
         private val closed = AtomicBoolean(false)
 
         val dialect: SMB2Dialect get() = connection.negotiatedProtocol.dialect
-        val maxReadSize: Int get() = connection.negotiatedProtocol.maxReadSize
+
+        /** The largest READ worth asking for on this connection (see [effectiveMaxReadSize]). */
+        val maxReadSize: Int
+            get() = effectiveMaxReadSize(
+                connection.connectionContext.supportsMultiCredit(),
+                connection.negotiatedProtocol.maxReadSize,
+            )
 
         internal fun usable(): Boolean = !broken.get() && !closed.get() && connection.isConnected && share.isConnected
 
-        /** Logs off and drops the TCP connection. [graceful] sends LOGOFF first (blocking up to the request timeout). */
+        /**
+         * Drops the TCP connection. [graceful] first sends a LOGOFF (which also ends the tree
+         * connect) and waits at most [GRACEFUL_CLOSE_MS] for its answer: the server frees the
+         * session when the connection closes anyway, and smbj's own close would wait the whole
+         * request timeout per step on a host that went away, holding up the reaper thread.
+         */
         internal fun closeNow(graceful: Boolean) {
             if (!closed.compareAndSet(false, true)) return
             if (graceful && connection.isConnected) {
-                runCatching { share.close() }
-                runCatching { session.close() }
+                runCatching {
+                    session.send<SMB2Logoff>(SMB2Logoff(dialect, session.sessionId))
+                        .get(GRACEFUL_CLOSE_MS, TimeUnit.MILLISECONDS)
+                }
             }
             runCatching { connection.close(true) }
             runCatching { client.close() }
@@ -105,6 +127,8 @@ class SmbClientPool(
 
     private val entries = HashMap<Key, Entry>()
     private val connectLocks = HashMap<Key, Any>()
+    /** Refused logins: key to (failure, nanoClock deadline). Guarded by itself. */
+    private val authFailures = HashMap<Key, Pair<SmbFailure, Long>>()
     private val liveConnections = AtomicInteger(0)
 
     private val reaper = ScheduledThreadPoolExecutor(1, ThreadFactory { r ->
@@ -125,6 +149,11 @@ class SmbClientPool(
         .withDfsEnabled(false)
         .withSigningRequired(false)
         .withEncryptData(false)
+        // No directory leases: smbj would keep a handle open on the NAS for every folder it
+        // lists (a library scan lists thousands) and close each of them, waiting for an answer,
+        // when the connection closes; after a LOGOFF or on a host that went away that is the
+        // whole request timeout per folder, on the reaper thread
+        .withDirectoryLeasingEnabled(false)
         .withReadBufferSize(MAX_READ_BUFFER)
         .withTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
         .withSocketFactory(ConnectTimeoutSocketFactory(connectTimeoutMs))
@@ -186,14 +215,19 @@ class SmbClientPool(
 
     /** Closes every pooled session now (used by tests and when a source is removed). */
     fun closeAll() {
+        forgetAuthFailures()
         val all = synchronized(entries) { entries.values.toList().also { entries.clear() } }
         for (e in all) e.broken.set(true)
         all.filter { it.leases == 0 }.forEach { e -> reaper.execute { e.closeNow(graceful = true) } }
     }
 
-    /** Closes sessions for [cfg]'s server/account so a changed password or removed source is not reused. */
+    /**
+     * Closes sessions for [cfg]'s server/account so a changed password or removed source is not
+     * reused, and forgets a refused login for it, so the next attempt asks the server again.
+     */
     fun evict(cfg: SmbServerConfig) {
         val key = keyOf(cfg)
+        forgetAuthFailure(cfg)
         val e = synchronized(entries) { entries.remove(key) } ?: return
         e.broken.set(true)
         if (e.leases == 0) reaper.execute { e.closeNow(graceful = true) }
@@ -201,6 +235,34 @@ class SmbClientPool(
 
     /** For tests and diagnostics: TCP connections this pool currently holds open. */
     fun openConnectionCount(): Int = liveConnections.get()
+
+    /** The user asked again (重试, 检查设置): every remembered refusal is tried once more. */
+    fun forgetAuthFailures() {
+        synchronized(authFailures) { authFailures.clear() }
+    }
+
+    /** As [forgetAuthFailures], for [cfg]'s key only. */
+    fun forgetAuthFailure(cfg: SmbServerConfig) {
+        val key = keyOf(cfg)
+        synchronized(authFailures) { authFailures.remove(key) }
+    }
+
+    private fun recentAuthFailure(key: Key): SmbFailure? = synchronized(authFailures) {
+        val (failure, until) = authFailures[key] ?: return null
+        if (nanoClock() - until >= 0) {
+            authFailures.remove(key)
+            null
+        } else {
+            failure
+        }
+    }
+
+    private fun rememberAuthFailure(key: Key, failure: SmbFailure) {
+        if (authFailureTtlMs <= 0) return
+        synchronized(authFailures) {
+            authFailures[key] = failure to (nanoClock() + TimeUnit.MILLISECONDS.toNanos(authFailureTtlMs))
+        }
+    }
 
     private fun release(e: Entry) {
         var closeBroken = false
@@ -269,10 +331,18 @@ class SmbClientPool(
     }
 
     private fun connectAndLogin(cfg: SmbServerConfig): Triple<SMBClient, Connection, Session> {
+        val key = keyOf(cfg)
+        recentAuthFailure(key)?.let { failure ->
+            // Refused a moment ago: say so again without another login attempt
+            throw SmbException(failure, "smb connect: $failure (refused moments ago, not tried again)")
+        }
         val client = SMBClient(config)
         var connection: Connection? = null
         try {
-            connection = client.connect(cfg.host, cfg.port)
+            // Resolved here, mDNS included, and connected by address: smbj would otherwise
+            // resolve the name through DNS alone, which knows no `.local` names on Android
+            val address = resolver.resolve(cfg.host)
+            connection = client.connect(address.hostAddress, cfg.port)
             liveConnections.incrementAndGet()
             return Triple(client, connection, authenticate(connection, cfg))
         } catch (t: Throwable) {
@@ -282,7 +352,10 @@ class SmbClientPool(
             }
             runCatching { client.close() }
             if (t is Error) throw t
-            throw SmbErrors.toIOException(t, cfg.guest, "smb connect")
+            val e = SmbErrors.toIOException(t, cfg.guest, "smb connect")
+            val failure = (e as? SmbException)?.failure
+            if (failure == SmbFailure.AUTH_FAILED || failure == SmbFailure.GUEST_REJECTED) rememberAuthFailure(key, failure)
+            throw e
         }
     }
 
@@ -356,13 +429,39 @@ class SmbClientPool(
         const val DEFAULT_IDLE_MS = 30_000L
         const val DEFAULT_CONNECT_TIMEOUT_MS = 5_000
         const val DEFAULT_REQUEST_TIMEOUT_MS = 15_000L
+        /** How long a refused login is answered from memory (see the class comment). */
+        const val DEFAULT_AUTH_FAILURE_TTL_MS = 30_000L
         /** Upper bound smbj will accept for one READ; the reader picks its own size below this. */
         const val MAX_READ_BUFFER = 8 * 1024 * 1024
+        /** One credit's worth of payload: the most a READ carries without multi-credit. */
+        const val SINGLE_CREDIT_READ = 64 * 1024
+        /** How long a graceful close waits for the LOGOFF answer before it just hangs up. */
+        const val GRACEFUL_CLOSE_MS = 1_000L
         private const val SOCKET_BUFFER = 4 * 1024 * 1024
         private val IDLE_SLACK_NS = TimeUnit.MILLISECONDS.toNanos(50)
 
+        private val sharedPool = lazy { SmbClientPool() }
+
         /** The pool every playback, scan and listing in the app shares. */
-        val shared: SmbClientPool by lazy { SmbClientPool() }
+        val shared: SmbClientPool by sharedPool
+
+        /**
+         * The user pressed 重试 or 检查设置 on an SMB source: refused logins are tried again.
+         * Does not start the shared pool when nothing used SMB yet.
+         */
+        @JvmStatic
+        fun onUserRetry() {
+            if (sharedPool.isInitialized()) shared.forgetAuthFailures()
+        }
+
+        /**
+         * The READ size to ask for. Without multi-credit (SMB 2.0.2, or a server that does not
+         * offer LARGE_MTU) smbj sends at most one credit's 64 KiB whatever the request says,
+         * although it reports the server's larger MaxReadSize; asking for more then only comes
+         * back short. With multi-credit, the negotiated MaxReadSize, within what smbj buffers.
+         */
+        internal fun effectiveMaxReadSize(multiCredit: Boolean, negotiated: Int): Int =
+            if (!multiCredit) SINGLE_CREDIT_READ else negotiated.coerceIn(SINGLE_CREDIT_READ, MAX_READ_BUFFER)
 
         private fun sha256(s: String): String {
             val d = MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))

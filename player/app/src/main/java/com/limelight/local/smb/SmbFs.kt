@@ -1,5 +1,6 @@
 package com.limelight.local.smb
 
+import com.limelight.local.library.FileNameParser
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -23,6 +24,8 @@ data class SmbEntry(
  */
 object SmbFs {
 
+    private const val FILE_ATTRIBUTE_HIDDEN = 0x2L
+    private const val FILE_ATTRIBUTE_SYSTEM = 0x4L
     private const val FILE_ATTRIBUTE_DIRECTORY = 0x10L
 
     /**
@@ -35,7 +38,7 @@ object SmbFs {
         val out = ArrayList<SmbEntry>(raw.size)
         for (info in raw) {
             val name = info.fileName ?: continue
-            if (!isListable(name)) continue
+            if (!isListable(name, info.fileAttributes)) continue
             out += SmbEntry(
                 name = name,
                 path = SmbPaths.join(dir, name),
@@ -47,10 +50,20 @@ object SmbFs {
         return sorted(out)
     }
 
-    /** Dot entries, macOS AppleDouble `._x.mkv` shadows and Office lock files are never media. */
-    fun isListable(name: String): Boolean =
-        name != "." && name != ".." && !name.startsWith("._") && !name.startsWith("~$") &&
-            !name.equals(".DS_Store", ignoreCase = true) && !name.equals("Thumbs.db", ignoreCase = true)
+    /**
+     * The one rule for what a share shows, browsing and scanning alike (both list through
+     * [list]): no dot entries (as WebDAV; that covers `.DS_Store`, AppleDouble `._x.mkv`
+     * shadows and `.recycle`), no NAS or OS housekeeping folders ([FileNameParser.isSystemEntry]:
+     * `#recycle`, `@eaDir`, `$RECYCLE.BIN`, `System Volume Information`, `lost+found`, ...), nothing
+     * Windows marks hidden and system at once, and no Office lock files or `Thumbs.db`. The scan
+     * then also skips Extras, Trailers and the like ([FileNameParser.shouldSkipFolder]).
+     */
+    fun isListable(name: String, attributes: Long = 0L): Boolean {
+        if (name.isEmpty() || FileNameParser.isSystemEntry(name)) return false
+        val hiddenSystem = FILE_ATTRIBUTE_HIDDEN or FILE_ATTRIBUTE_SYSTEM
+        if (attributes and hiddenSystem == hiddenSystem) return false
+        return !name.startsWith("~$") && !name.equals("Thumbs.db", ignoreCase = true)
+    }
 
     fun sorted(entries: List<SmbEntry>): List<SmbEntry> =
         entries.sortedWith(compareBy<SmbEntry> { !it.dir }.thenBy { it.name.lowercase(Locale.ROOT) })
@@ -85,7 +98,8 @@ object SmbFs {
 
     /**
      * A sequential stream with read-ahead, for subtitles, danmaku XML and sidecar art.
-     * [isCancelled] is polled between chunks; interrupting the reading thread also works.
+     * [isCancelled] is polled before each read and while one waits on the server, so it ends a
+     * read blocked on a dead link too; interrupting the reading thread also works.
      */
     fun openStream(
         cfg: SmbServerConfig,
@@ -114,7 +128,11 @@ object SmbFs {
         private val file: RemoteFile,
         private val isCancelled: () -> Boolean,
     ) : InputStream() {
-        private val ahead = ReadAhead(file, 0L, file.length, ReadAhead.Tuning(chunkSize = 512 * 1024, depth = 2, firstChunk = 64 * 1024))
+        private val ahead = ReadAhead(
+            file, 0L, file.length,
+            ReadAhead.Tuning(chunkSize = 512 * 1024, depth = 2, firstChunk = 64 * 1024),
+            isCancelled,
+        )
 
         // close() may come from a cancel token on another thread while a read waits
         private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -149,7 +167,8 @@ object SmbConnector {
      * thing that is wrong. Throws [SmbException] with a specific [SmbFailure].
      */
     fun validate(cfg: SmbServerConfig, pool: SmbClientPool = SmbClientPool.shared) {
-        // A fresh login: a changed password must not be masked by a pooled session
+        // A fresh login: a changed password must not be masked by a pooled session, nor a
+        // fixed one by a refusal remembered from a moment ago
         pool.evict(cfg)
         try {
             pool.withShare(cfg) { share -> share.list(SmbPaths.toSmbjPath(cfg.rootPath)) }
@@ -163,12 +182,14 @@ object SmbConnector {
      * server refused enumeration (the user types the share name then).
      */
     fun listShares(cfg: SmbServerConfig, pool: SmbClientPool = SmbClientPool.shared): List<SmbShareEnum.ShareInfo>? {
+        // The form asked: a login refused a moment ago is tried again, once
+        pool.forgetAuthFailure(cfg)
         return try {
             SmbShareEnum.list(cfg, pool).filter(SmbShareEnum::isBrowsableDisk).sortedBy { it.name.lowercase(Locale.ROOT) }
         } catch (e: SmbException) {
             when (e.failure) {
-                SmbFailure.HOST_UNREACHABLE, SmbFailure.AUTH_FAILED, SmbFailure.GUEST_REJECTED,
-                SmbFailure.TIMEOUT, SmbFailure.CANCELLED -> throw e
+                SmbFailure.HOST_UNREACHABLE, SmbFailure.HOST_NOT_FOUND, SmbFailure.AUTH_FAILED,
+                SmbFailure.GUEST_REJECTED, SmbFailure.TIMEOUT, SmbFailure.CANCELLED -> throw e
                 SmbFailure.CONNECTION_LOST -> throw refineNegotiationFailure(cfg, e)
                 else -> null
             }

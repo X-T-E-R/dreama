@@ -66,7 +66,9 @@ class SmbErrorsTest {
         assertEquals(SmbFailure.SHARE_NOT_FOUND, SmbErrors.classify(wrapped))
         assertEquals(SmbFailure.SMB1_ONLY, SmbErrors.classify(TransportException(SMB1NotSupportedException())))
         assertEquals(SmbFailure.HOST_UNREACHABLE, SmbErrors.classify(TransportException(ConnectException("refused"))))
-        assertEquals(SmbFailure.HOST_UNREACHABLE, SmbErrors.classify(UnknownHostException("nas.local")))
+        // A name nothing resolves is its own failure (找不到这台主机), not "unreachable"
+        assertEquals(SmbFailure.HOST_NOT_FOUND, SmbErrors.classify(UnknownHostException("nas.local")))
+        assertEquals(SmbFailure.HOST_NOT_FOUND, SmbErrors.classify(TransportException(UnknownHostException("nas"))))
         assertEquals(SmbFailure.HOST_UNREACHABLE, SmbErrors.classify(NoRouteToHostException()))
         // A connect timeout is "unreachable", not "timeout"
         assertEquals(
@@ -81,6 +83,9 @@ class SmbErrorsTest {
         assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(SMBRuntimeException(InterruptedException())))
         assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(InterruptedIOException()))
         assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(java.util.concurrent.CancellationException()))
+        // smbj's credit wait swallows the InterruptedException and keeps only this message
+        assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(SMBRuntimeException("Got interrupted waiting for 1 to be available. Credits available at this moment: 0")))
+        assertEquals(SmbFailure.CANCELLED, SmbErrors.classify(TransportException(SMBRuntimeException("Got interrupted"))))
         assertEquals(SmbFailure.PROTOCOL, SmbErrors.classify(IllegalStateException("weird")))
         // Our own exception wins over whatever caused it
         assertEquals(SmbFailure.ACCESS_DENIED, SmbErrors.classify(SmbException(SmbFailure.ACCESS_DENIED, "x", EOFException())))
@@ -98,6 +103,9 @@ class SmbErrorsTest {
         assertTrue(SmbErrors.toIOException(InterruptedException()) is InterruptedIOException)
         val own = SmbException(SmbFailure.TIMEOUT, "x")
         assertSame(own, SmbErrors.toIOException(own))
+        // A cancellation is an InterruptedIOException, whatever smbj threw for it
+        assertTrue(SmbErrors.toIOException(SMBRuntimeException("Got interrupted waiting for 1 to be available")) is InterruptedIOException)
+        assertTrue(SmbErrors.toIOException(SmbException(SmbFailure.CANCELLED, "x")) is InterruptedIOException)
 
         // Server and socket messages may hold paths or user names; only kinds and types are kept
         val leaky = SMBRuntimeException("open \\\\nas\\private\\alice-secret-folder failed", api(0xC0000022L))
@@ -122,7 +130,7 @@ class SmbErrorsTest {
             assertTrue(f.needsSetup)
             assertFalse(f.reconnectable)
         }
-        for (f in listOf(SmbFailure.HOST_UNREACHABLE, SmbFailure.TIMEOUT, SmbFailure.CONNECTION_LOST, SmbFailure.SESSION_EXPIRED, SmbFailure.PROTOCOL)) {
+        for (f in listOf(SmbFailure.HOST_UNREACHABLE, SmbFailure.HOST_NOT_FOUND, SmbFailure.TIMEOUT, SmbFailure.CONNECTION_LOST, SmbFailure.SESSION_EXPIRED, SmbFailure.PROTOCOL)) {
             val e = SmbErrors.toSourceException(SmbException(f, "x"), host = "nas", share = "s")
             assertTrue(f.name, e is SmbUnavailableException && e is SourceUnavailableException)
             assertEquals(f, (e as SmbUnavailableException).failure)

@@ -59,6 +59,45 @@ class SmbSidecarsTest {
     }
 
     @Test
+    fun namesWrittenFromAMacMatchTheSameTitleTypedElsewhere() {
+        // The film's name in NFC (one code point per accented letter), its subtitles saved from
+        // macOS in NFD (base letter + combining mark), as Finder writes them over SMB
+        val nfcFolder = "/电影/Amélie (2001)"
+        val nfcVideo = "$nfcFolder/Amélie (2001).mkv"
+        val nfd = java.text.Normalizer.normalize("Amélie (2001)", java.text.Normalizer.Form.NFD)
+        val nfdBlue = java.text.Normalizer.normalize("ブルーレイ", java.text.Normalizer.Form.NFD)
+        assertTrue(nfd != "Amélie (2001)")
+        val names = listOf("$nfd.fr.srt", "$nfd.ass", "Amélie (2001).zh.srt", "$nfdBlue.srt")
+        val found = SmbSidecars.discoverSubtitles(TEST_CFG.urlFor(nfcVideo), { TEST_CFG }) { _, _ ->
+            names.map { SmbEntry(it, "$nfcFolder/$it", false, 10, 0) }
+        }
+        assertEquals(listOf("ass" to null, "srt" to "fr", "srt" to "zh"), found.map { it.extension to it.languageSuffix }.sortedBy { "${it.first}${it.second}" })
+        // Opened by the name the server has, not the normalised one
+        val fr = found.single { it.languageSuffix == "fr" }
+        assertEquals("$nfcFolder/$nfd.fr.srt", SmbPaths.parse(fr.uriString)!!.path)
+
+        // The other way round: an NFD film name, NFC subtitles
+        val nfdVideo = "$nfcFolder/$nfd.mkv"
+        val reverse = SmbSidecars.discoverSubtitles(TEST_CFG.urlFor(nfdVideo), { TEST_CFG }) { _, _ ->
+            listOf(SmbEntry("Amélie (2001).srt", "$nfcFolder/Amélie (2001).srt", false, 10, 0))
+        }
+        assertEquals(1, reverse.size)
+        assertEquals(null, reverse.single().languageSuffix)
+    }
+
+    @Test
+    fun theMatcherComparesInNfcAndKeepsTheLanguageSuffix() {
+        val exts = setOf("srt", "ass")
+        val nfd = java.text.Normalizer.normalize("Pokémon", java.text.Normalizer.Form.NFD)
+        assertEquals("srt" to null, com.limelight.local.LocalSidecarResolver.matchSidecarFileName("$nfd.srt", "Pokémon", exts, true))
+        assertEquals("ass" to "zh-Hans", com.limelight.local.LocalSidecarResolver.matchSidecarFileName("$nfd.zh-Hans.ASS", "Pokémon", exts, true))
+        assertEquals("srt" to null, com.limelight.local.LocalSidecarResolver.matchSidecarFileName("POKÉMON.srt", nfd, exts, true))
+        assertEquals(null, com.limelight.local.LocalSidecarResolver.matchSidecarFileName("$nfd.fr.srt", "Pokémon", exts, false))
+        assertEquals(null, com.limelight.local.LocalSidecarResolver.matchSidecarFileName("Pokemon.srt", "Pokémon", exts, true))
+        assertEquals(null, com.limelight.local.LocalSidecarResolver.matchSidecarFileName("$nfd.nfo", "Pokémon", exts, true))
+    }
+
+    @Test
     fun nothingToFindIsQuietAndNeverThrows() {
         assertEquals(emptyList<Any>(), discover(null))
         assertEquals(emptyList<Any>(), discover("https://example.invalid/a.mkv"))

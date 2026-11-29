@@ -178,6 +178,44 @@ class SmbShareEnumTest {
         expectIo { SmbShareEnum.checkBindAck(ByteArray(4)) }
     }
 
+    @Test
+    fun aStringLengthThatWouldWrapAroundIsRejected() {
+        // actual count * 2 overflows an Int to a small number: it must not "fit"
+        for (actual in listOf(0x80000001L, 0x7FFFFFFFL, 0xFFFFFFFFL, 1_000L)) {
+            val w = NdrWriter()
+            w.u32(actual); w.u32(0); w.u32(actual)
+            w.u32(0x00410041) // "AA", far shorter than any count above
+            expectIo { NdrReader(w.bytes()).conformantString() }
+        }
+        val ok = NdrWriter().apply { conformantString("影视") }
+        assertEquals("影视", NdrReader(ok.bytes()).conformantString())
+    }
+
+    @Test
+    fun reassemblyStopsAtTheFragmentAndSizeBounds() {
+        val many = SmbShareEnum.StubAssembler(maxBytes = 1_000, maxFragments = 4)
+        repeat(4) { many.add(ByteArray(10) { i -> i.toByte() }) }
+        assertEquals(40, many.bytes().size)
+        expectIo { many.add(ByteArray(0)) }
+
+        val big = SmbShareEnum.StubAssembler(maxBytes = 1_000, maxFragments = 100)
+        big.add(ByteArray(600))
+        big.add(ByteArray(400)) // exactly the bound
+        assertEquals(1_000, big.bytes().size)
+        expectIo { big.add(ByteArray(1)) }
+        expectIo { SmbShareEnum.StubAssembler(maxBytes = 1_000).add(ByteArray(1_001)) }
+
+        // The defaults hold a real answer many times over, not an endless one
+        val real = response(List(500) { Share("share-$it", 0, "remark $it") })
+        val d = SmbShareEnum.StubAssembler()
+        real.toList().chunked(4_256).forEach { d.add(it.toByteArray()) }
+        assertEquals(500, SmbShareEnum.parseShareEnumResponse(d.bytes()).size)
+        val endless = SmbShareEnum.StubAssembler()
+        expectIo { repeat(SmbShareEnum.MAX_FRAGMENTS + 1) { endless.add(ByteArray(16)) } }
+        val huge = SmbShareEnum.StubAssembler()
+        expectIo { repeat(SmbShareEnum.MAX_STUB_BYTES / 64_000 + 1) { huge.add(ByteArray(64_000)) } }
+    }
+
     private fun expectIo(block: () -> Unit) {
         try {
             block()

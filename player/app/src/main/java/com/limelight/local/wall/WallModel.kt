@@ -1447,7 +1447,8 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      * Saves an SMB share after connecting to it, like [connectWebDav]: a wrong password, a missing
      * share or an SMB1-only server fails here with a [com.limelight.local.smb.SmbException] and
      * nothing is saved. When an edit points the source at another share or folder, the files
-     * scanned from the old place are dropped before the new scan.
+     * scanned from the old place are dropped before the new scan; a new address for the same
+     * share keeps them (see [SmbServerConfig.libraryMovedFrom]).
      */
     suspend fun saveSmb(cfg: SmbServerConfig) {
         val previous = withContext(Dispatchers.IO) {
@@ -1456,9 +1457,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             smbStore.save(cfg)
             old
         }
-        val moved = previous != null &&
-            (!previous.host.equals(cfg.host, ignoreCase = true) || previous.port != cfg.port ||
-                !previous.share.equals(cfg.share, ignoreCase = true) || previous.rootPath != cfg.rootPath)
+        val moved = previous != null && cfg.libraryMovedFrom(previous)
         if (previous != null && !previous.sameEndpoint(cfg)) SmbClientPool.shared.evict(previous)
         reloadSmbSources()
         pluginManager.cancelSource(cfg.id)

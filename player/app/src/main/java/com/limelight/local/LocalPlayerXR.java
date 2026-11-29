@@ -56,6 +56,7 @@ import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
+import com.limelight.local.smb.SmbClientPool;
 import com.limelight.local.smb.SmbDataSource;
 import com.limelight.local.smb.SmbFs;
 import com.limelight.local.smb.SmbMediaDataSource;
@@ -1259,6 +1260,9 @@ public class LocalPlayerXR extends Activity
             reloadPlugin(qualitySwitcher != null && parsed != null
                     ? qualitySwitcher.qualityForRetry(parsed.getItemId()) : null);
         } else {
+            if (sourceKind == SourceKind.SMB) {
+                SmbClientPool.onUserRetry(); // the user asked again: a refused login may be tried once more
+            }
             startMs = resumePos;
             lastKnownPositionMs = resumePos;
             errored = false;
@@ -3174,7 +3178,8 @@ public class LocalPlayerXR extends Activity
                 return openSidecarHttpStream(xmlUrl, reqHeaders, 3000, 4000, null);
             }
             if (SmbDataSource.Companion.isSmb(parsed)) {
-                return SmbFs.INSTANCE.openStream(SmbStore.Companion.of(getApplicationContext()), xmlUrl, () -> false);
+                return SmbFs.INSTANCE.openStream(SmbStore.Companion.of(getApplicationContext()), xmlUrl,
+                        () -> isDestroyedOrFinishing());
             }
         } catch (Exception e) {
             LimeLog.info("depth3d: sidecar danmaku XML unavailable (" + e.getClass().getSimpleName() + ")");

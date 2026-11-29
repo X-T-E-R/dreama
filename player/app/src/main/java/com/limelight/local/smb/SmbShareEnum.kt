@@ -48,17 +48,17 @@ object SmbShareEnum {
                     val bindAck = pipe.transact(bindPdu(callId = 1))
                     checkBindAck(bindAck)
                     var response = pipe.transact(requestPdu(callId = 2, opnum = OPNUM_NETR_SHARE_ENUM, stub = shareEnumStub(cfg.host)))
-                    val stub = ByteArrayOutputStream()
+                    val stub = StubAssembler()
                     while (true) {
                         val frag = parseResponseFragment(response)
-                        stub.write(frag.stub)
+                        stub.add(frag.stub)
                         if (frag.last) break
                         val next = ByteArray(MAX_FRAG)
                         val n = pipe.read(next)
                         if (n <= 0) throw IOException("srvsvc: truncated response")
                         response = next.copyOf(n)
                     }
-                    return parseShareEnumResponse(stub.toByteArray())
+                    return parseShareEnumResponse(stub.bytes())
                 } finally {
                     runCatching { pipe.close() }
                 }
@@ -83,6 +83,9 @@ object SmbShareEnum {
     private const val PTYPE_BIND_NAK = 13
     private const val PFC_FIRST_FRAG = 0x01
     private const val PFC_LAST_FRAG = 0x02
+    /** Bounds on a reassembled NetrShareEnum answer (thousands of shares fit in far less). */
+    internal const val MAX_STUB_BYTES = 1024 * 1024
+    internal const val MAX_FRAGMENTS = 256
     private const val MAX_FRAG = 4280
     internal const val OPNUM_NETR_SHARE_ENUM = 15
 
@@ -233,6 +236,26 @@ object SmbShareEnum {
         fun bytes(): ByteArray = out.toByteArray()
     }
 
+    /**
+     * Joins response fragments, within bounds: a share list is a few KiB, so a server that keeps
+     * sending fragments (or a huge one) ends the listing instead of filling the memory.
+     */
+    internal class StubAssembler(
+        private val maxBytes: Int = MAX_STUB_BYTES,
+        private val maxFragments: Int = MAX_FRAGMENTS,
+    ) {
+        private val out = ByteArrayOutputStream()
+        private var fragments = 0
+
+        fun add(stub: ByteArray) {
+            if (++fragments > maxFragments) throw IOException("srvsvc: too many fragments")
+            if (stub.size > maxBytes - out.size()) throw IOException("srvsvc: response too large")
+            out.write(stub)
+        }
+
+        fun bytes(): ByteArray = out.toByteArray()
+    }
+
     internal class NdrReader(private val b: ByteArray) {
         private var pos = 0
 
@@ -248,10 +271,12 @@ object SmbShareEnum {
         fun conformantString(): String {
             u32() // max count
             u32() // offset
-            val actual = u32().toInt()
-            if (actual < 0 || pos + actual * 2 > b.size) throw IOException("srvsvc: bad string")
-            val s = String(b, pos, actual * 2, Charsets.UTF_16LE)
-            pos += actual * 2
+            val actual = u32()
+            // Long arithmetic: a count near 2^31 must not wrap round into a "fits" answer
+            if (actual > (b.size - pos).toLong() / 2) throw IOException("srvsvc: bad string")
+            val bytes = actual.toInt() * 2
+            val s = String(b, pos, bytes, Charsets.UTF_16LE)
+            pos += bytes
             return s.trimEnd('\u0000')
         }
 

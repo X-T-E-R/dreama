@@ -31,6 +31,8 @@ internal class FakeRemoteFile(
     /** Return at most this many bytes for the read starting at [shortAtOffset]. */
     @Volatile var shortAtOffset: Long = -1
     @Volatile var shortCount: Int = 0
+    /** Every read returns at most this many bytes, as smbj does when credits cap a READ. */
+    @Volatile var perReadCap: Int = Int.MAX_VALUE
 
     val requests = CopyOnWriteArrayList<Pair<Long, Int>>()
     val hanging = CopyOnWriteArrayList<CompletableFuture<ReadResult>>()
@@ -52,6 +54,7 @@ internal class FakeRemoteFile(
                 if (offset >= content.size) return@submit ReadResult.EOF
                 var n = minOf(length.toLong(), content.size - offset).toInt()
                 if (offset == shortAtOffset) n = minOf(n, shortCount)
+                n = minOf(n, perReadCap)
                 ReadResult(content.copyOfRange(offset.toInt(), offset.toInt() + n), n)
             } finally {
                 inFlight.decrementAndGet()

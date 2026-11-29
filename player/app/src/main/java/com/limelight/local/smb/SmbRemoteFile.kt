@@ -11,6 +11,7 @@ import com.hierynomus.mssmb2.messages.SMB2ReadRequest
 import com.hierynomus.mssmb2.messages.SMB2ReadResponse
 import com.hierynomus.smbj.common.SMBRuntimeException
 import java.io.Closeable
+import java.io.InterruptedIOException
 import java.util.EnumSet
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
@@ -80,7 +81,10 @@ class SmbjFileOpener(private val pool: SmbClientPool = SmbClientPool.shared) : R
                 }
                 return SmbjRemoteFile(lease, file, length)
             } catch (t: Throwable) {
-                val failure = SmbErrors.classify(t, cfg.guest)
+                // An interrupt reaches here in many shapes (smbj's credit wait throws a bare
+                // "Got interrupted" runtime exception, without a cause): the flag decides
+                val interrupted = Thread.currentThread().isInterrupted
+                val failure = if (interrupted) SmbFailure.CANCELLED else SmbErrors.classify(t, cfg.guest)
                 if (failure.reconnectable || failure == SmbFailure.TIMEOUT) lease.invalidate()
                 lease.close()
                 if (attempt == 0 && failure.reconnectable) {
@@ -88,6 +92,7 @@ class SmbjFileOpener(private val pool: SmbClientPool = SmbClientPool.shared) : R
                     continue
                 }
                 if (t is Error) throw t
+                if (interrupted) throw (t as? InterruptedIOException ?: InterruptedIOException("smb open interrupted").also { it.initCause(t) })
                 throw SmbErrors.toIOException(t, cfg.guest, "smb open")
             }
         }
@@ -106,7 +111,7 @@ private class SmbjRemoteFile(
     private val sessionId = lease.session.sessionId
     private val treeId = lease.share.treeConnect.treeId
 
-    override val maxReadSize: Int = entry.maxReadSize.coerceIn(64 * 1024, SmbClientPool.MAX_READ_BUFFER)
+    override val maxReadSize: Int = entry.maxReadSize
 
     override fun readAsync(offset: Long, length: Int): Future<ReadResult> {
         if (closed.get()) throw SmbException(SmbFailure.CONNECTION_LOST, "smb read after close")

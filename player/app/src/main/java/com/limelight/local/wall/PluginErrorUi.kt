@@ -25,6 +25,7 @@ import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.media.SourceRateLimitedException
 import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.SourceUnsupportedException
+import com.limelight.local.smb.SmbClientPool
 import com.limelight.local.smb.SmbSetupException
 import com.limelight.local.smb.SmbUnavailableException
 import com.limelight.local.stream.AndroidStringLookup
@@ -364,6 +365,9 @@ fun SourceErrorActionButtons(
     }
 
     fun invokeAction(kind: SourceErrorActionKind) {
+        // A refused SMB login is answered from memory for a while; the user asking again is
+        // what lets it reach the server once more
+        if (source.source.kind == SourceKind.SMB) SmbClientPool.onUserRetry()
         when (kind) {
             SourceErrorActionKind.LOGIN -> nav.pluginLogin(source)
             SourceErrorActionKind.RETRY, SourceErrorActionKind.RETRY_AFTER_COOLDOWN -> onRetry()

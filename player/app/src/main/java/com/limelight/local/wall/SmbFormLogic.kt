@@ -121,7 +121,9 @@ internal object SmbFormLogic {
     /**
      * Reads the form. The host field may carry a whole UNC path (`\\nas\share\sub`) or URL, so
      * share and subfolder come from it when their own fields are empty. An empty user name means
-     * guest. Editing with an empty password keeps the saved one for the same account.
+     * guest. Editing with an empty password keeps the saved one for the same account on the same
+     * server; a saved password is never sent to another host, port or domain, so changing one of
+     * those asks for the password again.
      */
     fun buildDraft(
         values: Map<String, String>,
@@ -154,6 +156,11 @@ internal object SmbFormLogic {
         val guest = values[KEY_GUEST].equals("true", ignoreCase = true) || user.isEmpty()
         var password = values[KEY_PASSWORD].orEmpty()
         if (password.isEmpty() && existing != null && !guest && !existing.guest && existing.user == user) {
+            val sameServer = existing.host.equals(parsed.host, ignoreCase = true) && existing.port == parsed.port &&
+                existing.domain.equals(domain, ignoreCase = true)
+            if (!sameServer && existing.password.isNotEmpty()) {
+                return Draft.Invalid(strings.get(R.string.smb_err_password_again))
+            }
             password = existing.password
         }
 
@@ -188,6 +195,7 @@ internal object SmbFormLogic {
     /** One plain sentence per failure; [host] and [share] fill the ones that name them. */
     fun failureMessage(failure: SmbFailure, host: String, share: String, strings: StringLookup): String = when (failure) {
         SmbFailure.HOST_UNREACHABLE -> strings.get(R.string.smb_err_host_unreachable, host)
+        SmbFailure.HOST_NOT_FOUND -> strings.get(R.string.smb_err_host_not_found, host)
         SmbFailure.AUTH_FAILED -> strings.get(R.string.smb_err_auth)
         SmbFailure.GUEST_REJECTED -> strings.get(R.string.smb_err_guest)
         SmbFailure.SHARE_NOT_FOUND -> strings.get(R.string.smb_err_share_not_found, share)

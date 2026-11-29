@@ -19,8 +19,9 @@ import java.util.concurrent.TimeoutException
  * every open would make seeks slower, not faster.
  *
  * One instance per open, read by one thread. [cancel] may come from any thread (a player
- * release, a sidecar cancel token): the reader then fails within [POLL_MS] with
- * InterruptedIOException, even when the link is dead and no answer will arrive.
+ * release, a sidecar cancel token), and [isCancelled] is asked while waiting: the reader then
+ * fails within [POLL_MS] with InterruptedIOException, even when the link is dead and no answer
+ * will arrive.
  */
 class ReadAhead(
     private val file: RemoteFile,
@@ -28,6 +29,7 @@ class ReadAhead(
     /** Exclusive end offset this reader may request up to. */
     private val end: Long,
     private val tuning: Tuning,
+    private val isCancelled: () -> Boolean = { false },
 ) {
     /**
      * Defaults measured against a Samba NAS on gigabit LAN (SmbIntegrationTest): 512 KiB x 4
@@ -54,6 +56,8 @@ class ReadAhead(
     private var bufPos = 0
     private var bufEnd = 0
     private var eof = false
+    /** The largest READ the server has been seen to answer in full; lowered by short reads. */
+    private var learnedCap = Int.MAX_VALUE
 
     /** Offset of the next byte [read] returns. */
     var position: Long = start
@@ -103,21 +107,28 @@ class ReadAhead(
             drop()
             return false
         }
-        if (r.count < p.size) {
-            // Short read before the end: everything queued after it starts at the wrong offset
-            drop()
-            nextOffset = p.offset + r.count
+        val n = minOf(r.count, p.size)
+        if (n < p.size) {
+            // The server granted less than asked (a READ is capped at 64 KiB without multi-credit,
+            // and at MaxReadSize with it). Ask again for just the rest, ahead of the requests
+            // already in flight: those still start at the right offsets, so none is wasted.
+            learnedCap = minOf(learnedCap, maxOf(MIN_LEARNED_CAP, n))
+            val restOffset = p.offset + n
+            val restSize = p.size - n
+            synchronized(lock) {
+                if (!cancelled) queue.addFirst(Pending(restOffset, restSize, file.readAsync(restOffset, restSize)))
+            }
         }
         buf = r.data
         bufPos = 0
-        bufEnd = r.count
+        bufEnd = n
         topUp()
         return true
     }
 
     private fun topUp() {
         val allowed = minOf(tuning.depth, 1 + completed).coerceAtLeast(1)
-        val chunkCap = minOf(tuning.chunkSize, file.maxReadSize).coerceAtLeast(1)
+        val chunkCap = minOf(tuning.chunkSize, file.maxReadSize, learnedCap).coerceAtLeast(1)
         synchronized(lock) {
             while (!cancelled && queue.size < allowed && nextOffset < end) {
                 val ramp = tuning.firstChunk.toLong() shl minOf(issued, 20)
@@ -133,8 +144,9 @@ class ReadAhead(
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(tuning.readTimeoutMs)
         try {
             while (true) {
-                if (cancelled) {
+                if (cancelled || isCancelled()) {
                     p.future.cancel(true)
+                    cancel()
                     throw InterruptedIOException("smb read cancelled")
                 }
                 val left = deadline - System.nanoTime()
@@ -176,5 +188,7 @@ class ReadAhead(
         const val POLL_MS = 100L
         private val POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(POLL_MS)
         private val EMPTY = ByteArray(0)
+        /** A short read never shrinks later requests below this (a READ every server grants). */
+        private const val MIN_LEARNED_CAP = 64 * 1024
     }
 }

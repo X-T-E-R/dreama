@@ -51,9 +51,12 @@ class SmbDataSource(
             ?: throw DataSourceException("not an smb url", PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
         val config = resolve(parsed)
             ?: throw DataSourceException(
-                SmbSetupException(
-                    SmbFailure.AUTH_FAILED, "smb: no saved source for this share",
-                    SmbPaths.formatHost(parsed.host), parsed.share,
+                notRetriable(
+                    SmbSetupException(
+                        SmbFailure.AUTH_FAILED, "smb: no saved source for this share",
+                        SmbPaths.formatHost(parsed.host), parsed.share,
+                    ),
+                    SmbFailure.AUTH_FAILED,
                 ),
                 PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
             )
@@ -153,7 +156,7 @@ class SmbDataSource(
         const val MAX_REOPENS = 2
 
         fun storeResolver(context: Context): (SmbPaths.Parsed) -> SmbServerConfig? {
-            val store = SmbStore.of(context.applicationContext)
+            val store = SmbStore.of(context)
             return { parsed -> store.resolve(parsed) }
         }
 
@@ -163,12 +166,17 @@ class SmbDataSource(
          * Media3's exception with an error code, around the wall's domain exception
          * ([SmbSetupException], [SmbUnavailableException], ItemNotFoundException) so the player
          * shows the same sentence the add-source form does, with the host and share in it.
+         *
+         * Failures only a settings change fixes, and a file that is not there, fail the playback
+         * on the first attempt (see [SmbNotRetriableException]); network trouble keeps Media3's
+         * retries.
          */
         fun toDataSourceException(e: IOException, cfg: SmbServerConfig? = null, path: String? = null): IOException {
             if (e is InterruptedIOException || e is DataSourceException) return e
             val failure = (e as? SmbException)?.failure ?: SmbErrors.classify(e, cfg?.guest ?: false)
             val code = when (failure) {
-                SmbFailure.HOST_UNREACHABLE, SmbFailure.CONNECTION_LOST, SmbFailure.SESSION_EXPIRED ->
+                SmbFailure.HOST_UNREACHABLE, SmbFailure.HOST_NOT_FOUND, SmbFailure.CONNECTION_LOST,
+                SmbFailure.SESSION_EXPIRED ->
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
                 SmbFailure.TIMEOUT -> PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
                 SmbFailure.NOT_FOUND -> PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
@@ -183,10 +191,31 @@ class SmbDataSource(
                 host = cfg?.let { SmbPaths.formatHost(it.host) }.orEmpty(),
                 share = cfg?.share.orEmpty(),
             )
-            return DataSourceException(domain, code)
+            val fatal = failure.needsSetup || failure == SmbFailure.NOT_FOUND
+            return DataSourceException(if (fatal) notRetriable(domain, failure) else domain, code)
+        }
+
+        /**
+         * Puts the not-retriable marker under [domain] (as its cause), so the domain exception
+         * stays the DataSourceException's direct cause for the player and wall to find.
+         */
+        internal fun notRetriable(domain: Exception, failure: SmbFailure): Exception {
+            val marker = SmbNotRetriableException(failure)
+            if (domain.cause == null && runCatching { domain.initCause(marker) }.isSuccess) return domain
+            return marker.also { it.initCause(domain) }
         }
     }
 }
+
+/**
+ * Marks an SMB load that trying again cannot fix: a refused account, a missing share, an
+ * SMB1-only server, a file that is not there. Media3's DefaultLoadErrorHandlingPolicy never
+ * retries a load with a FileNotFoundException anywhere in its cause chain, so with this in the
+ * chain the first failed open fails the playback, instead of logging in again (and maybe
+ * getting the account locked) on every retry. Nothing else in Dreama looks for it.
+ */
+class SmbNotRetriableException(val failure: SmbFailure) :
+    java.io.FileNotFoundException("smb: $failure, not retried")
 
 /**
  * Sends `smb://` to [SmbDataSource] and everything else to [fallback] (Media3's

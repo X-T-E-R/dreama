@@ -56,6 +56,21 @@ object FileNameParser {
         "ogm", "ogv", "iso", "strm", "f4v", "asf", "divx", "tp", "trp",
     )
 
+    /**
+     * NAS and OS housekeeping folders (recycle bins, thumbnail and snapshot stores, file system
+     * leftovers). Never media, so hidden when browsing a share as well as skipped when scanning.
+     */
+    private val SYSTEM_FOLDERS = setOf(
+        "@eadir",
+        "#recycle",
+        "@recycle",
+        "#snapshot",
+        "@recently-snapshot",
+        "\$recycle.bin",
+        "system volume information",
+        "lost+found",
+    )
+
     private val SKIP_FOLDERS = setOf(
         "extras",
         "featurettes",
@@ -64,11 +79,8 @@ object FileNameParser {
         "trailers",
         "sample",
         ".actors",
-        "@eadir",
-        "#recycle",
         ".@__thumb",
-        "\$recycle.bin",
-    )
+    ) + SYSTEM_FOLDERS
 
     private val SKIP_FILENAME_TRAILER_OR_SAMPLE =
         Regex("""-(?:trailer|sample)(?:$|[^a-z])""", RegexOption.IGNORE_CASE)
@@ -297,6 +309,18 @@ object FileNameParser {
         if (trimmed.isEmpty()) return false
         if (trimmed.startsWith(".")) return true
         return trimmed.lowercase(Locale.ROOT) in SKIP_FOLDERS
+    }
+
+    /**
+     * Entries no listing shows, browsing or scanning: dot-prefixed names (as WebDAV hides them)
+     * and the [SYSTEM_FOLDERS]. Narrower than [shouldSkipFolder], which also skips Extras,
+     * Trailers and the like when scanning.
+     */
+    fun isSystemEntry(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.startsWith(".")) return true
+        return trimmed.lowercase(Locale.ROOT) in SYSTEM_FOLDERS
     }
 
     /**

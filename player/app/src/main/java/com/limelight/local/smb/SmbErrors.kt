@@ -20,8 +20,10 @@ import java.util.concurrent.TimeoutException
 
 /** What went wrong talking to an SMB server, in the terms the user can act on. */
 enum class SmbFailure {
-    /** No route, connection refused, DNS failure or connect timeout. */
+    /** No route, connection refused or connect timeout. */
     HOST_UNREACHABLE,
+    /** The name does not resolve, neither by mDNS nor by DNS (a typo, or a NAS that is off). */
+    HOST_NOT_FOUND,
     /** The server rejected the user name, password or domain. */
     AUTH_FAILED,
     /** Guest/anonymous login was refused; the server needs an account. */
@@ -150,10 +152,14 @@ object SmbErrors {
         ) {
             return SmbFailure.CANCELLED
         }
+        // smbj reports an interrupt while it waits for credits as a bare runtime exception with no cause
+        if (chain.any { it is SMBRuntimeException && (it.message ?: "").startsWith("Got interrupted") }) {
+            return SmbFailure.CANCELLED
+        }
         if (chain.any { it is SMB1NotSupportedException }) return SmbFailure.SMB1_ONLY
         chain.firstOrNull { it is SMBApiException }?.let { return classifyStatus((it as SMBApiException).statusCode, guest) }
-        if (chain.any { it is UnknownHostException || it is ConnectException || it is NoRouteToHostException ||
-                it is PortUnreachableException }
+        if (chain.any { it is UnknownHostException }) return SmbFailure.HOST_NOT_FOUND
+        if (chain.any { it is ConnectException || it is NoRouteToHostException || it is PortUnreachableException }
         ) {
             return SmbFailure.HOST_UNREACHABLE
         }
@@ -175,7 +181,8 @@ object SmbErrors {
      * types, never paths with credentials.
      */
     fun toIOException(t: Throwable, guest: Boolean = false, what: String = "smb"): IOException {
-        if (t is SmbException) return t
+        // A cancellation leaves as InterruptedIOException, which callers treat as "stop quietly"
+        if (t is SmbException && t.failure != SmbFailure.CANCELLED) return t
         val failure = classify(t, guest)
         if (failure == SmbFailure.CANCELLED) {
             return (t as? InterruptedIOException) ?: InterruptedIOException("$what cancelled").also { it.initCause(t) }

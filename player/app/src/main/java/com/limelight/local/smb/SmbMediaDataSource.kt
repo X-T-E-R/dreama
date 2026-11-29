@@ -43,16 +43,32 @@ class SmbMediaDataSource internal constructor(private val file: RemoteFile) : Me
         file.close()
     }
 
+    /**
+     * The whole block, or up to the true end of the file. A server may answer with fewer bytes
+     * than asked (a READ is capped at its MaxReadSize, 64 KiB without multi-credit), so this
+     * keeps reading the rest; a short block cached as if it were whole would make every read
+     * past its end look like EOF.
+     */
     private fun fetch(index: Long): ByteArray {
         val start = index * BLOCK
         val want = minOf(BLOCK.toLong(), file.length - start).toInt()
-        val r = try {
-            file.readAsync(start, want).get(TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: Exception) {
-            throw SmbErrors.toIOException((e as? java.util.concurrent.ExecutionException)?.cause ?: e, what = "smb probe")
+        val out = ByteArray(want)
+        var got = 0
+        while (got < want) {
+            val r = try {
+                file.readAsync(start + got, want - got).get(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.io.InterruptedIOException("smb probe interrupted")
+            } catch (e: Exception) {
+                throw SmbErrors.toIOException((e as? java.util.concurrent.ExecutionException)?.cause ?: e, what = "smb probe")
+            }
+            if (r.count <= 0) break // the file really ends here (it shrank since it was opened)
+            val n = minOf(r.count, want - got)
+            System.arraycopy(r.data, 0, out, got, n)
+            got += n
         }
-        if (r.count <= 0) return ByteArray(0)
-        return if (r.count == r.data.size) r.data else r.data.copyOf(r.count)
+        return if (got == want) out else out.copyOf(got)
     }
 
     companion object {
