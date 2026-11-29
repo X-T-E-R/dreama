@@ -1313,4 +1313,17 @@
     <string name="settings_meta_plugins_row_need_confirm">需要在插件管理里确认权限</string>
     <string name="lib_detail_plugin_rating">%1$s %2$.1f</string>
     <string name="lib_detail_meta_user_plugin">手动指定 · %1$s</string>
+    <!-- Formats the player cannot open or decode (media/FormatSupport.kt) -->
+    <string name="player_error_container_unsupported">暂不支持这种视频封装格式</string>
+    <string name="player_error_video_codec_named">这台头显无法解码 %1$s 视频</string>
+    <string name="player_error_video_codec">这台头显无法解码这个视频的画面</string>
+    <string name="player_error_video_exceeds_named">%1$s 视频的分辨率或帧率超出了这台头显的解码能力</string>
+    <string name="player_error_video_exceeds">视频的分辨率或帧率超出了这台头显的解码能力</string>
+    <string name="player_error_video_decode_failed">视频解码出错，请重试</string>
+    <string name="player_error_audio_codec_named">%1$s 音频无法解码</string>
+    <string name="player_error_audio_codec">这个视频的音频无法解码</string>
+    <string name="player_error_audio_output">声音输出失败，请重试</string>
+    <string name="player_notice_audio_silent_named">%1$s 音频无法解码，将静音播放</string>
+    <string name="player_notice_audio_silent">音频无法解码，将静音播放</string>
+    <string name="vr_palette_audio_unsupported_notice">这条音轨无法解码，仍在播放原来的音轨</string>
 </resources>

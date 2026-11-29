@@ -213,6 +213,8 @@ public class LocalPlayerXR extends Activity
     /** A plugin load is running: the player holds only the stopped stream of what it replaces. */
     private boolean pluginLoadPending;
     private boolean errored;
+    // The item the 「音频无法解码」 notice was shown for, so it shows once
+    private MediaItem undecodableAudioNoticed;
     private String errorReason;
     private boolean errorCanRetry = true;
     private boolean checkShape;
@@ -371,9 +373,10 @@ public class LocalPlayerXR extends Activity
                 PreferenceConfiguration.readPreferences(appContext).vrDepthAligned,
                 XrRenderer.readDebugDepthAlignedOverride());
         alignRenderersFactory = alignEligibleAtLaunch ? new AlignedDepthRenderersFactory(appContext) : null;
-        ExoPlayer.Builder playerBuilder = alignRenderersFactory != null
-                ? new ExoPlayer.Builder(appContext, alignRenderersFactory)
-                : new ExoPlayer.Builder(appContext);
+        // Either way audio the headset cannot decode falls back to FFmpeg
+        ExoPlayer.Builder playerBuilder = new ExoPlayer.Builder(appContext, alignRenderersFactory != null
+                ? alignRenderersFactory
+                : new com.limelight.local.audio.LocalRenderersFactory(appContext));
         if (pluginMode) {
             // Plugin sources NEVER use DefaultHttpDataSource: every manifest, segment,
             // backup URL, and subtitle goes strictly through PluginPlayback + NetworkPolicy.
@@ -389,7 +392,8 @@ public class LocalPlayerXR extends Activity
                     .setAllowCrossProtocolRedirects(true);
             player = playerBuilder
                     .setTrackSelector(trackSelector)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(appContext, http)))
+                    .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(appContext, http),
+                            com.limelight.local.audio.LocalExtractorsFactory.create()))
                     .build();
         }
         player.setAudioAttributes(new AudioAttributes.Builder()
@@ -874,11 +878,65 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    /**
+     * A file whose video nothing here decodes would otherwise play its sound over a black
+     * screen: that is an error, named after the codec. Audio nothing decodes only gets a
+     * notice, once per item, since the picture still plays. True when playback was stopped.
+     */
+    private boolean checkUndecodableTracks(Tracks tracks) {
+        if (tracks.isEmpty() || errored) {
+            return false;
+        }
+        List<kotlin.Pair<String, Boolean>> video = new ArrayList<>();
+        List<kotlin.Pair<String, Boolean>> audio = new ArrayList<>();
+        Format firstVideo = null;
+        for (Tracks.Group g : tracks.getGroups()) {
+            int type = g.getType();
+            if (type != C.TRACK_TYPE_VIDEO && type != C.TRACK_TYPE_AUDIO) {
+                continue;
+            }
+            for (int i = 0; i < g.length; i++) {
+                Format f = g.getTrackFormat(i);
+                // A track only beyond the decoder's stated limits is still tried
+                kotlin.Pair<String, Boolean> t = new kotlin.Pair<>(f.sampleMimeType, g.isTrackSupported(i, true));
+                if (type == C.TRACK_TYPE_VIDEO) {
+                    video.add(t);
+                    if (firstVideo == null) {
+                        firstVideo = f;
+                    }
+                } else {
+                    audio.add(t);
+                }
+            }
+        }
+        ExoPlayer p = player;
+        if (com.limelight.local.media.PlaybackFormatErrors.undecodableVideo(video) != null && p != null) {
+            LimeLog.warning("depth3d: no decoder for the video (" + firstVideo.sampleMimeType + ")");
+            p.setPlayWhenReady(false);
+            handlePlaybackFailure(androidx.media3.exoplayer.ExoPlaybackException.createForRenderer(
+                    new IllegalStateException("no decoder for " + firstVideo.sampleMimeType),
+                    "video", 0, firstVideo, C.FORMAT_UNSUPPORTED_SUBTYPE, false,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED));
+            return true;
+        }
+        String silent = com.limelight.local.media.PlaybackFormatErrors.undecodableAudio(audio);
+        MediaItem item = p != null ? p.getCurrentMediaItem() : null;
+        if (silent != null && item != null && item != undecodableAudioNoticed) {
+            undecodableAudioNoticed = item;
+            LimeLog.warning("depth3d: no decoder for any audio track (" + silent + ")");
+            notice(silent.isEmpty()
+                    ? getString(R.string.player_notice_audio_silent)
+                    : getString(R.string.player_notice_audio_silent_named, silent), null);
+        }
+        return false;
+    }
+
     private void handlePlaybackFailure(Throwable error) {
         String srcName = pluginSession != null ? pluginSession.getSourceName() : "";
         boolean needsPermReconfirm = pluginSession != null && pluginSession.getNeedsPermissionReconfirm();
+        Uri data = getIntent().getData();
         PlayerErrorUi ui = PluginPlayerSession.formatPlayerError(
-                this, error, sourceKind, srcName, needsPermReconfirm);
+                this, error, sourceKind, srcName, needsPermReconfirm, data != null ? data.toString() : null);
         errored = true;
         errorReason = ui.getReason();
         errorCanRetry = ui.getCanRetry();
@@ -1431,6 +1489,9 @@ public class LocalPlayerXR extends Activity
         public void onTracksChanged(Tracks tracks) {
             latestTracks = tracks;
             updatePaletteTracksFromExo(tracks);
+            if (checkUndecodableTracks(tracks)) {
+                return;
+            }
             if (tracks.isEmpty() || probed.getCount() == 0) {
                 return;
             }
@@ -2600,10 +2661,15 @@ public class LocalPlayerXR extends Activity
         final boolean applyAud = res.getAudioTrackChanged();
         final boolean barRefresh = (wasOpen != paletteOpenUi) || res.getDanmakuChanged();
         if (applySub || applyAud) {
+            PaletteAudioTrack selAud = palette.getSelectedAudioTrack();
+            if (applyAud && selAud != null && selAud.isUnsupported()) {
+                final String why = getString(R.string.vr_palette_audio_unsupported_notice);
+                main.post(() -> notice(why, null));
+            }
             final TrackSelectorPlan plan = PaletteTrackManager.planSelection(
                     !palette.getSubtitleTracks().isEmpty(),
                     palette.getSelectedSubtitleTrack(),
-                    palette.getSelectedAudioTrack());
+                    selAud);
             main.post(() -> {
                 applyExoTrackSelectionPlan(latestTracks, plan);
                 if (barRefresh) {
@@ -3360,10 +3426,9 @@ public class LocalPlayerXR extends Activity
                 continue;
             }
             for (int tIdx = 0; tIdx < g.length; tIdx++) {
+                // Unsupported audio is listed too, marked, so the palette says what
+                // the file has; PaletteTrackManager never defaults to it
                 boolean supported = g.isTrackSupported(tIdx);
-                if (type == C.TRACK_TYPE_AUDIO && !supported) {
-                    continue;
-                }
                 Format fmt = g.getTrackFormat(tIdx);
                 RawTrackInfo info = new RawTrackInfo(
                         gIdx,

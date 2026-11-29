@@ -124,6 +124,8 @@ data class PaletteAudioTrack(
     val label: String,
     val groupIndex: Int = -1,
     val trackIndex: Int = -1,
+    /** Nothing here decodes it: listed and labelled 不支持, never selected in the player. */
+    val isUnsupported: Boolean = false,
 )
 
 /** Localized strings injected from Android resources (or stubbed cleanly in JVM tests). */

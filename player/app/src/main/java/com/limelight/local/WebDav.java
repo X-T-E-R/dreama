@@ -101,22 +101,13 @@ public final class WebDav {
         }
     }
 
-    private static final String[] VIDEO_EXT = {
-            ".mp4", ".m4v", ".mkv", ".mov", ".webm", ".ts", ".m2ts", ".3gp", ".avi"
-    };
-
     private static final String[] IMAGE_EXT = {
             ".jpg", ".jpeg", ".png", ".webp"
     };
 
+    /** Videos the player opens and those it lists as 「暂不支持」 (RMVB, WMV, ISO…). */
     public static boolean isVideo(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        for (String e : VIDEO_EXT) {
-            if (n.endsWith(e)) {
-                return true;
-            }
-        }
-        return false;
+        return com.limelight.local.media.ContainerSupport.isVideoName(name);
     }
 
     public static boolean isNfo(String name) {

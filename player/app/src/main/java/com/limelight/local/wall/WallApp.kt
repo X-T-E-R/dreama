@@ -31,6 +31,7 @@ import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.media.SourceUnavailableException
+import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
@@ -322,6 +323,8 @@ class WallNav(
             } catch (e: Exception) {
                 if (onError != null) {
                     onError(e)
+                } else if (e is UnsupportedFormatException) {
+                    actions.toast(e.message.orEmpty())
                 } else {
                     actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
                 }
@@ -523,7 +526,8 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                         val info = source.playback(item.id).copy(startPositionMs = startMs)
                         actions.launchPlayer(info, source.source.id, item.id, item.parentId)
                     } catch (e: Exception) {
-                        actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
+                        actions.toast((e as? UnsupportedFormatException)?.message
+                            ?: actions.hostActivity.getString(R.string.wall_play_failed))
                     }
                 }
             }

@@ -1,5 +1,6 @@
 package com.limelight.local.library
 
+import com.limelight.local.media.ContainerSupport
 import com.limelight.local.media.WatchProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
@@ -172,6 +173,8 @@ object LibraryVersionSelector {
         val rankBySource = sourceOrder.withIndex().associate { it.value to it.index }
         return files.sortedWith(
             compareBy<LibraryFileEntity>(
+                // A format the player cannot open goes last, even behind an offline copy
+                { if (isUnsupported(it)) 1 else 0 },
                 { if (it.sourceId in unavailableSourceIds) 1 else 0 },
                 { rankBySource[it.sourceId] ?: Int.MAX_VALUE },
                 { it.part ?: Int.MAX_VALUE },
@@ -201,7 +204,8 @@ object LibraryVersionSelector {
     ): LibraryFileEntity? {
         if (files.isEmpty()) return null
         val reachable = files.filter { it.sourceId !in unavailableSourceIds }
-        val pool = reachable.ifEmpty { files }
+        // Never a version whose format cannot play while one that can exists
+        val pool = reachable.ifEmpty { files }.let { p -> p.filter { !isUnsupported(it) }.ifEmpty { p } }
         val preferredPair = FileKeyCodec.decode(prefs?.preferredFile)
         if (preferredPair != null) {
             pool.firstOrNull { it.sourceId == preferredPair.first && it.itemId == preferredPair.second }
@@ -232,8 +236,12 @@ object LibraryVersionSelector {
     ): LibraryFileEntity? = sortVersions(files, sourceOrder)
         .firstOrNull { f ->
             (f.sourceId != current.sourceId || f.itemId != current.itemId) &&
-                f.sourceId !in unavailableSourceIds
+                f.sourceId !in unavailableSourceIds &&
+                !isUnsupported(f)
         }
+
+    /** The file's container is one the player lists but cannot open (RMVB, WMV, ISO…). */
+    fun isUnsupported(file: LibraryFileEntity): Boolean = ContainerSupport.unsupportedFormat(file.fileName) != null
 
     /**
      * True iff both versions have known positive durations and their relative duration difference

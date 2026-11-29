@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
 import androidx.media3.exoplayer.video.VideoRendererEventListener;
 
 import com.limelight.binding.video.XrRenderer;
+import com.limelight.local.audio.LocalRenderersFactory;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -32,9 +33,12 @@ import java.util.ArrayList;
  * while depth runs yields 0 ms A/V offset, frame-exact depth warping, and automatic
  * subtitle/danmaku sync across seek, pause/resume, playback speed changes, track switches,
  * and end-of-stream.
+ *
+ * <p>Audio renderers and sink come from {@link LocalRenderersFactory}, the same as
+ * without alignment.
  */
 @OptIn(markerClass = UnstableApi.class)
-public class AlignedDepthRenderersFactory extends DefaultRenderersFactory {
+public class AlignedDepthRenderersFactory extends LocalRenderersFactory {
 
     /**
      * Pure, Android-free A/V clock bookkeeping helpers shared by the video renderer and

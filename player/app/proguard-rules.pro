@@ -53,3 +53,13 @@
 -keepclassmembers class org.jsoup.nodes.FormElement {
     private final java.util.ArrayList linkedEls;
 }
+
+# FFmpeg audio decoders (jni/ffmpeg-audio): libffmpegJNI registers its
+# natives on these classes by name and calls growOutputBuffer back. As
+# Media3 1.11.1's decoder_ffmpeg/proguard-rules.txt.
+-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.** {
+    native <methods>;
+}
+-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {
+    private java.nio.ByteBuffer growOutputBuffer(androidx.media3.decoder.SimpleDecoderOutputBuffer, int);
+}

@@ -48,6 +48,7 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
         if (itemId.endsWith("/")) {
             throw ItemNotFoundException(itemId)
         }
+        ContainerSupport.requirePlayable(WebDav.decode(itemId))
         return PlaybackInfo(server.base + itemId, mapOf("Authorization" to server.auth()),
             detail(itemId).title)
     }
@@ -102,11 +103,13 @@ class WebDavSource(private val server: WebDav.Server) : MediaSource {
     private fun video(href: String, name: String, bytes: Long): Item {
         val folder = WebDav.decode(href).substringBeforeLast('/', "").substringAfterLast('/')
         val size = if (bytes > 0) String.format(Locale.ROOT, "%.1f GB", bytes / 1e9) else null
+        val unsupported = ContainerSupport.unsupportedFormat(name)?.let(ContainerSupport::badge)
         return Item(
             id = href,
             kind = ItemKind.VIDEO,
             title = name.substringBeforeLast('.', name),
-            subtitle = listOfNotNull(folder.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            subtitle = listOfNotNull(unsupported, folder.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            badges = listOfNotNull(unsupported),
         )
     }
 

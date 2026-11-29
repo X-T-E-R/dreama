@@ -37,6 +37,8 @@ class LocalVideoSource(context: Context) : MediaSource {
         val bucketId: String,
         val bucket: String,
         val modified: Long,
+        /** The container's name when the player cannot open it ("WMV"). */
+        val unsupported: String? = null,
     )
 
     override suspend fun home(): List<Shelf> {
@@ -69,6 +71,7 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     override suspend fun playback(itemId: String): PlaybackInfo {
         val row = byId(itemId) ?: throw ItemNotFoundException(itemId)
+        row.unsupported?.let { throw UnsupportedFormatException(it, ContainerSupport.message(it)) }
         return PlaybackInfo(uri(row.id).toString(), title = row.title)
     }
 
@@ -101,6 +104,7 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     private fun item(r: Row): Item {
         val size = if (r.width > 0 && r.height > 0) "${r.width}×${r.height}" else null
+        val unsupported = r.unsupported?.let(ContainerSupport::badge)
         return Item(
             id = "v:${r.id}",
             kind = ItemKind.VIDEO,
@@ -108,7 +112,8 @@ class LocalVideoSource(context: Context) : MediaSource {
             poster = art(r),
             backdrop = art(r),
             durationMs = r.durationMs.takeIf { it > 0 },
-            subtitle = listOfNotNull(r.bucket.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            subtitle = listOfNotNull(unsupported, r.bucket.takeIf { it.isNotEmpty() }, size).joinToString(" · "),
+            badges = listOfNotNull(unsupported),
         )
     }
 
@@ -140,6 +145,7 @@ class LocalVideoSource(context: Context) : MediaSource {
                     bucketId = c.getString(5) ?: "",
                     bucket = c.getString(6) ?: "",
                     modified = c.getLong(7),
+                    unsupported = ContainerSupport.unsupportedFormat(name),
                 )
             }
         }
