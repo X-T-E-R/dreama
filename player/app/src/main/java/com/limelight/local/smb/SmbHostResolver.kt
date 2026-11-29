@@ -3,6 +3,7 @@ package com.limelight.local.smb
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
@@ -21,17 +22,55 @@ import kotlin.random.Random
  * - any other name asks DNS first, and a bare name without a dot (`nas`) then tries
  *   `nas.local`, which is how Samba, Synology and QNAP announce themselves.
  * A name nothing resolves is an [UnknownHostException], shown as 找不到这台主机.
+ *
+ * A name that resolved is remembered for [cacheMs] (each seek reopens the file, and a reconnect
+ * after a Wi-Fi blip should not depend on an mDNS answer arriving in time); [forget] drops it
+ * when the address it gave could not be reached. A name that did not resolve is asked again.
  */
 class SmbHostResolver(
     private val mdns: (String) -> InetAddress? = { MdnsLookup().lookup(it) },
     private val dns: (String) -> InetAddress = { InetAddress.getByName(it) },
+    private val cacheMs: Long = DEFAULT_CACHE_MS,
+    private val nanoClock: () -> Long = System::nanoTime,
 ) {
+    /** Name to (address, nanoClock deadline). Guarded by itself. */
+    private val cache = HashMap<String, Pair<InetAddress, Long>>()
+
     fun resolve(host: String): InetAddress {
         val h = host.trim().removePrefix("[").removeSuffix("]")
         if (h.isEmpty()) throw UnknownHostException("empty host")
-        // Literals never touch a resolver (InetAddress parses them itself)
-        if (IPV4.matches(h) || ':' in h) return InetAddress.getByName(h)
+        // Literals never touch a resolver. A dotted quad is read here, in decimal (the C parser
+        // under Android's reads 010 as octal); one that is not an address (999.1.1.1) is a typo,
+        // not a name to look up
+        if (DOTTED_NUMBERS.matches(h)) return ipv4(h) ?: throw UnknownHostException(h)
+        if (':' in h) return InetAddress.getByName(h)
         val name = h.trimEnd('.').lowercase(Locale.ROOT)
+        cached(name)?.let { return it }
+        return lookUp(h, name).also { address ->
+            synchronized(cache) { cache[name] = address to nanoClock() + TimeUnit.MILLISECONDS.toNanos(cacheMs) }
+        }
+    }
+
+    /** Drops what [host] resolved to, so the next [resolve] asks again. */
+    fun forget(host: String) {
+        val name = host.trim().removePrefix("[").removeSuffix("]").trimEnd('.').lowercase(Locale.ROOT)
+        synchronized(cache) { cache.remove(name) }
+    }
+
+    private fun ipv4(h: String): InetAddress? {
+        val octets = h.trimEnd('.').split('.').map { if (it.length <= 3) it.toInt() else return null }
+        if (octets.any { it > 255 }) return null
+        return InetAddress.getByAddress(ByteArray(4) { octets[it].toByte() })
+    }
+
+    private fun cached(name: String): InetAddress? = synchronized(cache) {
+        val (address, deadline) = cache[name] ?: return null
+        if (nanoClock() - deadline < 0) return address
+        cache.remove(name)
+        null
+    }
+
+    private fun lookUp(h: String, name: String): InetAddress {
         if (name.endsWith(".local")) {
             mdns(name)?.let { return it }
             return dnsOrNull(h) ?: throw UnknownHostException(h)
@@ -47,13 +86,15 @@ class SmbHostResolver(
         null
     }
 
-    private companion object {
-        val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
+    companion object {
+        const val DEFAULT_CACHE_MS = 60_000L
+        private val DOTTED_NUMBERS = Regex("""\d+(\.\d+){3}\.?""")
     }
 }
 
 /**
- * One-shot mDNS lookup of an IPv4 address (RFC 6762). The query goes to the mDNS group from an
+ * One-shot mDNS lookup of a host address (RFC 6762): its A record, or its AAAA record when it
+ * has no IPv4 address. The query goes to the mDNS group from an
  * ephemeral port, which makes it a "legacy unicast" query (section 6.7): responders answer
  * straight back to that port by unicast, so no Wi-Fi multicast lock is needed and nothing is
  * left running afterwards. JmDNS, which the WebDAV discovery uses, has no host name lookup and
@@ -120,17 +161,21 @@ class MdnsLookup(
         const val MDNS_GROUP = "224.0.0.251"
         const val MDNS_PORT = 5353
         private const val TYPE_A = 1
+        private const val TYPE_AAAA = 28
         private const val CLASS_IN = 1
 
-        /** A standard query for the A record of [name]. */
+        /** A standard query for the A and the AAAA record of [name]. */
         internal fun buildQuery(id: Int, name: String): ByteArray {
             val out = java.io.ByteArrayOutputStream()
             out.write(id shr 8 and 0xFF); out.write(id and 0xFF)
             out.write(0); out.write(0) // flags: standard query
-            out.write(0); out.write(1) // one question
+            out.write(0); out.write(2) // two questions
             repeat(6) { out.write(0) } // no answer, authority or additional records
             writeName(out, name)
             out.write(0); out.write(TYPE_A)
+            out.write(0); out.write(CLASS_IN)
+            out.write(0xC0); out.write(12) // the same name, compressed
+            out.write(0); out.write(TYPE_AAAA)
             out.write(0); out.write(CLASS_IN)
             return out.toByteArray()
         }
@@ -149,9 +194,11 @@ class MdnsLookup(
         }
 
         /**
-         * The IPv4 address for [name] in a response to query [id], from any section (responders
-         * put it in answers, some also in additional records). Null for anything else; never
-         * throws on a malformed packet.
+         * The address for [name] in a response to query [id], from any section (responders put
+         * it in answers, some also in additional records): IPv4 when the packet has one, else a
+         * routable IPv6 one. A link-local IPv6 address is passed over, as it cannot be connected
+         * to without naming the interface. Null for anything else; never throws on a malformed
+         * packet.
          */
         internal fun parseAnswer(b: ByteArray, len: Int, id: Int, name: String): InetAddress? {
             if (len < 12 || len > b.size) return null
@@ -166,18 +213,23 @@ class MdnsLookup(
                     r.skip(4)
                 }
                 val want = name.trimEnd('.').lowercase(Locale.ROOT)
+                var v6: InetAddress? = null
                 repeat(records) {
                     val rrName = r.name()
                     val type = r.u16()
                     val cls = r.u16() and 0x7FFF // top bit is mDNS cache-flush
                     r.skip(4) // TTL
                     val rdLen = r.u16()
-                    if (type == TYPE_A && cls == CLASS_IN && rdLen == 4 && rrName.lowercase(Locale.ROOT) == want) {
-                        return Inet4Address.getByAddress(name, r.bytes(4))
+                    val ours = cls == CLASS_IN && rrName.lowercase(Locale.ROOT) == want
+                    if (ours && type == TYPE_A && rdLen == 4) return Inet4Address.getByAddress(name, r.bytes(4))
+                    if (ours && type == TYPE_AAAA && rdLen == 16 && v6 == null) {
+                        val a = InetAddress.getByAddress(name, r.bytes(16))
+                        if (a is Inet6Address && !a.isLinkLocalAddress) v6 = a
+                    } else {
+                        r.skip(rdLen)
                     }
-                    r.skip(rdLen)
                 }
-                null
+                v6
             } catch (e: IndexOutOfBoundsException) {
                 null
             } catch (e: IllegalStateException) {

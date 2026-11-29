@@ -39,6 +39,8 @@ class LocalVideoSource(context: Context) : MediaSource {
         val bucketId: String,
         val bucket: String,
         val modified: Long,
+        /** The file name, which decides whether opening it first looks inside (ContainerSupport). */
+        val fileName: String,
         /** The container's name when the player cannot open it ("WMV"). */
         val unsupported: String? = null,
     )
@@ -73,19 +75,18 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     override suspend fun playback(itemId: String): PlaybackInfo {
         val row = byId(itemId) ?: throw ItemNotFoundException(itemId)
-        // A name the player cannot open is checked against the file's first bytes, here only.
-        // A file that cannot be read is gone or locked, not of an unsupported format
-        row.unsupported?.let { format ->
-            withContext(Dispatchers.IO) {
-                try {
-                    ContainerSupport.requireSniffed(format) { head(uri(row.id)) }
-                } catch (e: FileNotFoundException) {
-                    throw ItemNotFoundException(itemId)
-                } catch (e: SecurityException) {
-                    throw SourceNeedsSetupException(app.getString(R.string.home_empty_local_perm))
-                } catch (e: IOException) {
-                    throw SourceUnavailableException(e.message ?: e.toString(), e)
-                }
+        // A name the player cannot open, or a .ts that may be a TypeScript source, is checked
+        // against the file's first bytes, here only. A file that cannot be read is gone or
+        // locked, not of an unsupported format
+        withContext(Dispatchers.IO) {
+            try {
+                ContainerSupport.requirePlayable(row.fileName) { head(uri(row.id)) }
+            } catch (e: FileNotFoundException) {
+                throw ItemNotFoundException(itemId)
+            } catch (e: SecurityException) {
+                throw SourceNeedsSetupException(app.getString(R.string.home_empty_local_perm))
+            } catch (e: IOException) {
+                throw SourceUnavailableException(e.message ?: e.toString(), e)
             }
         }
         return PlaybackInfo(uri(row.id).toString(), title = row.title)
@@ -116,8 +117,10 @@ class LocalVideoSource(context: Context) : MediaSource {
 
     private fun uri(id: Long) = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
 
-    // The first bytes of a file, for ContainerSniffer
-    private fun head(uri: android.net.Uri): ByteArray? = app.contentResolver.openInputStream(uri)?.use { s ->
+    // The first bytes of a file, for ContainerSniffer. A provider that gives no stream has
+    // nothing to say about the format: the file cannot be read now, which is the source's failure
+    private fun head(uri: android.net.Uri): ByteArray = (app.contentResolver.openInputStream(uri)
+        ?: throw IOException("no stream for $uri")).use { s ->
         val b = ByteArray(ContainerSniffer.HEAD_BYTES)
         var n = 0
         while (n < b.size) {
@@ -158,12 +161,17 @@ class LocalVideoSource(context: Context) : MediaSource {
             MediaStore.Video.Media.BUCKET_ID,
             MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
             MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.SIZE,
         )
         val out = ArrayList<Row>()
         app.contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cols, where, args,
             "${MediaStore.Video.Media.DATE_ADDED} DESC")?.use { c ->
             while (c.moveToNext()) {
                 val name = c.getString(1) ?: continue
+                // MediaStore files a TypeScript source under video/mp2t by its name. Only that
+                // rule applies here: MediaStore's other video names stay, ours or not
+                val bytes = if (c.isNull(8)) -1L else c.getLong(8)
+                if (ContainerSupport.isVideoName(name) && !ContainerSupport.isVideoFile(name, bytes)) continue
                 out += Row(
                     id = c.getLong(0),
                     title = name.substringBeforeLast('.', name),
@@ -173,6 +181,7 @@ class LocalVideoSource(context: Context) : MediaSource {
                     bucketId = c.getString(5) ?: "",
                     bucket = c.getString(6) ?: "",
                     modified = c.getLong(7),
+                    fileName = name,
                     unsupported = ContainerSupport.unsupportedFormat(name),
                 )
             }

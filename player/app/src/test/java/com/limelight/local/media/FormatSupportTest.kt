@@ -52,6 +52,66 @@ class FormatSupportTest {
         assertEquals("暂不支持 RMVB", ContainerSupport.badge("RMVB"))
     }
 
+    private fun head(name: String): ByteArray =
+        javaClass.classLoader!!.getResourceAsStream("test-media/heads/$name.head")!!.use { it.readBytes() }
+
+    @Test
+    fun aSmallTsIsATypeScriptSourceNotAVideo() {
+        val min = ContainerSupport.MIN_TS_BYTES
+        // A transport stream of even a few seconds is well over the threshold; TypeScript sources
+        // in a code folder share the extension and are almost always under it
+        assertTrue(min in 256L * 1024..1024L * 1024)
+        for (ext in listOf("ts", "tp", "trp", "TS")) {
+            assertFalse(ext, ContainerSupport.isVideoFile("index.$ext", 3_000))
+            assertFalse(ext, ContainerSupport.isVideoFile("index.$ext", min - 1))
+            assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", min))
+            assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", 4_000_000_000L))
+            // A listing that gives no size keeps the file (the open says what it is)
+            assertTrue(ext, ContainerSupport.isVideoFile("Clip.$ext", -1))
+        }
+        // Type declarations are code whatever their size
+        assertFalse(ContainerSupport.isVideoFile("lib.dom.d.ts", 2_000_000))
+        assertFalse(ContainerSupport.isVideoFile("src/types/Index.D.TS", -1))
+        // The size rule is the .ts family's alone
+        for (name in listOf("a.mkv", "a.mp4", "a.m2ts", "a.mts", "a.rmvb")) assertTrue(name, ContainerSupport.isVideoFile(name, 10))
+        assertFalse(ContainerSupport.isVideoFile("a.srt", 4_000_000))
+        assertFalse(ContainerSupport.isVideoFile(null, 4_000_000))
+    }
+
+    @Test
+    fun aTsThatIsNotAStreamSaysItIsNotAVideo() {
+        val code = "export const answer: number = 42;\n".repeat(200).toByteArray()
+        for (name in listOf("Clip.ts", "Clip.TP", "Clip.trp")) {
+            for (bytes in listOf(code, ByteArray(0), ByteArray(4096) { (it % 7).toByte() })) {
+                try {
+                    ContainerSupport.requirePlayable(name) { bytes }
+                    fail("$name played ${bytes.size} bytes")
+                } catch (e: UnsupportedFormatException) {
+                    assertTrue(e.notAVideo)
+                    assertEquals("这不是视频文件", e.message)
+                    assertEquals(ContainerSupport.NOT_A_VIDEO, e.message)
+                }
+            }
+            // A real stream plays, 188- or 192-byte packets alike, and an unreadable head is
+            // left to the player
+            ContainerSupport.requirePlayable(name) { head("ts") }
+            ContainerSupport.requirePlayable(name) { head("m2ts") }
+            ContainerSupport.requirePlayable(name) { null }
+        }
+        // Other playable names are not looked into
+        for (name in listOf("Film.mkv", "Film.m2ts", "Film.mp4")) {
+            ContainerSupport.requirePlayable(name) { throw AssertionError("$name was read") }
+        }
+        // An unsupported container keeps its own message
+        try {
+            ContainerSupport.requirePlayable("Film.rmvb") { code }
+            fail()
+        } catch (e: UnsupportedFormatException) {
+            assertFalse(e.notAVideo)
+            assertEquals("RMVB", e.formatName)
+        }
+    }
+
     @Test
     fun otherFilesAreNotVideos() {
         for (name in listOf("Film.srt", "Film.nfo", "poster.jpg", "Film.strm", "README", "Film.", ".mkv.part", "")) {

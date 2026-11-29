@@ -110,6 +110,11 @@ public final class WebDav {
         return com.limelight.local.media.ContainerSupport.isVideoName(name);
     }
 
+    /** As [isVideo], for a listing that gives the size (-1 when it does not): a small .ts is a TypeScript source. */
+    public static boolean isVideo(String name, long size) {
+        return com.limelight.local.media.ContainerSupport.isVideoFile(name, size);
+    }
+
     public static boolean isNfo(String name) {
         return name.toLowerCase(Locale.ROOT).endsWith(".nfo");
     }
@@ -325,7 +330,7 @@ public final class WebDav {
 
     /**
      * The first [bytes] bytes of a file however large it is (fewer when it is
-     * shorter), through one ranged GET; null for an empty file (416). For
+     * shorter), through one ranged GET; none for an empty file (416). For
      * telling a container by its signature when a file is opened. Any other
      * answer throws [WebDavException]: 401 as UNAUTHORIZED, a missing file
      * (404) and the rest as HTTP_ERROR with the status.
@@ -348,7 +353,7 @@ public final class WebDav {
         try (Response r = client.newCall(req).execute()) {
             int code = r.code();
             if (code == 416) {
-                return null;
+                return new byte[0];  // nothing at byte 0: an empty file
             }
             if (code != 200 && code != 206) {
                 throw new WebDavException(code == 401 ? WebDavException.Reason.UNAUTHORIZED
@@ -388,7 +393,7 @@ public final class WebDav {
         try (Response r = http.newCall(req).execute()) {
             int code = r.code();
             if (code == 416) {
-                return null;
+                return new byte[0];  // nothing at byte 0: an empty file
             }
             if (code == 401) {
                 throw new WebDavException(WebDavException.Reason.UNAUTHORIZED, 401, "HTTP 401", null);
@@ -535,7 +540,7 @@ public final class WebDav {
                     if (name.startsWith(".")) {
                         continue;
                     }
-                    boolean keep = dir || isVideo(name)
+                    boolean keep = dir || isVideo(name, size)
                             || (includeSidecars && (isNfo(name) || isSidecarImage(name)));
                     if (keep) {
                         out.add(new Item(path, name, dir, size, modifiedAt, etag));

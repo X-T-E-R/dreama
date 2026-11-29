@@ -49,6 +49,10 @@ internal class FakeSmb2Server(
 
     /** CREATEs answered, i.e. files opened. */
     val creates = AtomicInteger()
+    /** CREATEs that arrived, counted before any [createDelayMs]. */
+    val createsReceived = AtomicInteger()
+    /** How long a CREATE's answer is held back: the file is open on the server meanwhile. */
+    @Volatile var createDelayMs: Long = 0
     /** Every READ answered: offset and length asked for, in arrival order. */
     val reads: MutableList<Pair<Long, Int>> = Collections.synchronizedList(ArrayList())
     private val open = java.util.concurrent.ConcurrentHashMap<Long, ByteArray>()
@@ -125,6 +129,8 @@ internal class FakeSmb2Server(
                         val content = files["/" + name.replace('\\', '/')] ?: continue
                         val id = nextFileId.getAndIncrement()
                         open[id] = content
+                        createsReceived.incrementAndGet()
+                        if (createDelayMs > 0) Thread.sleep(createDelayMs)
                         creates.incrementAndGet()
                         STATUS_SUCCESS to createBody(id, content.size.toLong())
                     }

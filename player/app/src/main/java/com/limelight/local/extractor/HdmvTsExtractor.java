@@ -76,9 +76,9 @@ public final class HdmvTsExtractor implements Extractor {
     @Override
     public int read(ExtractorInput input, PositionHolder seekPosition) throws IOException {
         if (!scanned) {
-            // The streams are created as TsExtractor reads the program table, after this
+            // The streams are created as TsExtractor reads the program table, after this; it reads
+            // from the input's position, whatever was peeked
             payloadReaders.setProgramHdmv(programIsHdmv(input));
-            input.resetPeekPosition();
             scanned = true;
         }
         return ts.read(input, seekPosition);
@@ -103,7 +103,7 @@ public final class HdmvTsExtractor implements Extractor {
     /**
      * Whether the first program table within {@link #SCAN_BYTES} of the
      * input's position, of a program the association table names, carries an
-     * "HDMV" registration descriptor. Peeks; the caller resets the peek position.
+     * "HDMV" registration descriptor. Peeks only, from the input's position.
      */
     static boolean programIsHdmv(ExtractorInput input) throws IOException {
         byte[] head = new byte[2 * PACKET];

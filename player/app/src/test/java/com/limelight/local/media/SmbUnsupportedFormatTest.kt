@@ -118,6 +118,30 @@ class SmbUnsupportedFormatTest {
     }
 
     @Test
+    fun aTypeScriptSourceNamedTsSaysItIsNotAVideo() = runBlocking {
+        val opener = FakeOpener(mapOf(
+            "/代码/src/index.ts" to "export const answer: number = 42;\n".repeat(300).toByteArray(),
+            "/电影/Clip.ts" to head("ts") + fakeContent(1_000_000),
+            "/电影/Disc.TRP" to head("m2ts") + fakeContent(1_000_000),
+        ))
+        val share = shareOf(opener)
+        try {
+            share.playback("/代码/src/index.ts")
+            fail("played a TypeScript source")
+        } catch (e: UnsupportedFormatException) {
+            // Not a container message: it is not a video at all
+            assertTrue(e.notAVideo)
+            assertEquals("这不是视频文件", e.message)
+        }
+        assertEquals(cfg().urlFor("/电影/Clip.ts"), share.playback("/电影/Clip.ts").url)
+        assertEquals(cfg().urlFor("/电影/Disc.TRP"), share.playback("/电影/Disc.TRP").url)
+        // One small read at the start of each, every handle closed again
+        assertEquals(listOf("/代码/src/index.ts", "/电影/Clip.ts", "/电影/Disc.TRP"), opener.openedPaths.toList())
+        assertTrue(opener.opened.all { f -> f.requests.toList() == listOf(0L to ContainerSniffer.HEAD_BYTES) })
+        assertTrue(opener.opened.all { it.closed.get() })
+    }
+
+    @Test
     fun aHeadThatCannotBeReadIsTheShareFailing() = runBlocking {
         val opener = FakeOpener(mapOf("/电影/Old.rmvb" to head("rm") + fakeContent(10_000))) { _, f -> f.failAtOffset = 0 }
         val share = shareOf(opener)

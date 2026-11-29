@@ -18,11 +18,13 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -69,6 +71,15 @@ class AudioTrackChoiceTest {
         override fun supportsMixedMimeTypeAdaptation() = RendererCapabilities.ADAPTIVE_NOT_SUPPORTED
     }
 
+    /** Takes WebVTT subtitles. */
+    private class TextRenderer : RendererCapabilities {
+        override fun getName() = "TextRenderer"
+        override fun getTrackType() = C.TRACK_TYPE_TEXT
+        override fun supportsFormat(format: Format): Int = RendererCapabilities.create(
+            if (format.sampleMimeType == MimeTypes.TEXT_VTT) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_TYPE)
+        override fun supportsMixedMimeTypeAdaptation() = RendererCapabilities.ADAPTIVE_NOT_SUPPORTED
+    }
+
     private val ffmpegTypes = setOf(MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_DTS,
         MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_FLAC)
 
@@ -106,10 +117,12 @@ class AudioTrackChoiceTest {
         renderers: Array<RendererCapabilities> = this.renderers,
         selector: DefaultTrackSelector = LocalPlayerXR.createTrackSelector(app),
         override: ((TrackGroupArray) -> TrackSelectionOverride)? = null,
+        parameters: (DefaultTrackSelector.Parameters.Builder) -> Unit = {},
     ): String {
         if (audioLanguage != null) {
             selector.setParameters(selector.buildUponParameters().setPreferredAudioLanguage(audioLanguage))
         }
+        selector.setParameters(selector.buildUponParameters().also(parameters))
         val groups = TrackGroupArray(*tracks.map { TrackGroup(it) }.toTypedArray())
         if (override != null) {
             selector.setParameters(selector.buildUponParameters().setOverrideForType(override(groups)))
@@ -119,6 +132,19 @@ class AudioTrackChoiceTest {
         val selected = result.selections.filterNotNull()
         assertEquals("one audio track", 1, selected.size)
         return selected[0].selectedFormat.id!!
+    }
+
+    /** Everything the app's selector (or [selector]) selects of [groups]. */
+    private fun selections(
+        groups: List<TrackGroup>,
+        renderers: Array<RendererCapabilities> = this.renderers,
+        selector: DefaultTrackSelector = LocalPlayerXR.createTrackSelector(app),
+        parameters: (DefaultTrackSelector.Parameters.Builder) -> Unit = {},
+    ): List<ExoTrackSelection> {
+        selector.setParameters(selector.buildUponParameters().also(parameters))
+        selector.init({}, DefaultBandwidthMeter.Builder(app).build())
+        return selector.selectTracks(renderers, TrackGroupArray(*groups.toTypedArray()),
+            MediaSource.MediaPeriodId(Any()), Timeline.EMPTY).selections.filterNotNull()
     }
 
     @Test
@@ -277,5 +303,110 @@ class AudioTrackChoiceTest {
         assertTrue(LocalPlayerXR.playable(g, 0))
         assertTrue(LocalPlayerXR.playable(g, 1))
         assertFalse(LocalPlayerXR.playable(g, 2))
+    }
+
+    @Test
+    fun aTrackNeitherDecoderPlaysIsPassedOver() {
+        // MPEG-H and Opus: neither the headset nor FFmpeg here, however they rank otherwise
+        assertEquals("aac", chosen(track("mpegh", MimeTypes.AUDIO_MPEGH_MHA1, 8, default = true),
+            track("aac", MimeTypes.AUDIO_AAC, 2)))
+        assertEquals("ac3", chosen(track("ac3", MimeTypes.AUDIO_AC3, 6), track("opus", MimeTypes.AUDIO_OPUS, 8)))
+        // With none either plays, no audio track at all, and no error
+        assertTrue(selections(listOf(TrackGroup(track("mpegh", MimeTypes.AUDIO_MPEGH_MHA1, 8)),
+            TrackGroup(track("opus", MimeTypes.AUDIO_OPUS, 2)))).isEmpty())
+    }
+
+    /**
+     * A forced subtitle goes with the audio's language, and that is the
+     * language of the track the rule picks, not of Media3's: Media3 gives its
+     * text selection the audio selection this selector returns.
+     */
+    @Test
+    fun aForcedSubtitleFollowsTheAudioLanguageThePlayerStartsWith() {
+        val system = Util.getSystemLanguageCodes()[0]
+        val (a, b) = listOf("ja", "ko", "fr").filter { !system.startsWith(it) }
+        fun forced(id: String, language: String) = Format.Builder().setId(id).setSampleMimeType(MimeTypes.TEXT_VTT)
+            .setLanguage(language).setSelectionFlags(C.SELECTION_FLAG_FORCED).build()
+        val groups = listOf(
+            TrackGroup(track("aac", MimeTypes.AUDIO_AAC, 2, a)), TrackGroup(track("dts", MimeTypes.AUDIO_DTS, 6, b)),
+            TrackGroup(forced("forced-$a", a)), TrackGroup(forced("forced-$b", b)))
+        val renderers = arrayOf(*renderers, TextRenderer())
+        fun ids(selected: List<ExoTrackSelection>) = selected.map { it.selectedFormat.id }.toSet()
+
+        // The 5.1 DTS track, and the forced subtitle in its language
+        assertEquals(setOf("dts", "forced-$b"), ids(selections(groups, renderers)))
+        // With the preferred audio language changed, the stereo track, and the subtitle with it
+        assertEquals(setOf("aac", "forced-$a"),
+            ids(selections(groups, renderers) { it.setPreferredAudioLanguage(a) }))
+        // Media3's own, for the record, took the stereo track to begin with
+        assertEquals(setOf("aac", "forced-$a"), ids(selections(groups, renderers, DefaultTrackSelector(app))))
+    }
+
+    /**
+     * Media3's maxAudioChannelCount: a track within it before one beyond it,
+     * after the languages, the default flag and the role, where Media3 has it;
+     * beyond it only when no track is within it, and not at all without
+     * exceedAudioConstraintsIfNecessary.
+     */
+    @Test
+    fun aMaximumChannelCountIsKept() {
+        val stereo: (DefaultTrackSelector.Parameters.Builder) -> Unit = { it.setMaxAudioChannelCount(2) }
+        assertEquals("aac", chosen(track("aac", MimeTypes.AUDIO_AAC, 2), track("ac3", MimeTypes.AUDIO_AC3, 6),
+            parameters = stereo))
+        assertEquals("aac", chosen(track("truehd", MimeTypes.AUDIO_TRUEHD, 8),
+            track("aac", MimeTypes.AUDIO_AAC, 2), parameters = stereo))
+        assertEquals("ja", chosen(track("ja", MimeTypes.AUDIO_AC3, 6, "ja"), track("ko", MimeTypes.AUDIO_AAC, 2, "ko"),
+            audioLanguage = "ja", parameters = stereo))
+        // None within it: the rule as ever
+        assertEquals("truehd", chosen(track("ac3", MimeTypes.AUDIO_AC3, 6), track("truehd", MimeTypes.AUDIO_TRUEHD, 8),
+            parameters = stereo))
+        // Not to be exceeded: only the track within it, or none
+        val strictly: (DefaultTrackSelector.Parameters.Builder) -> Unit =
+            { it.setMaxAudioChannelCount(2).setExceedAudioConstraintsIfNecessary(false) }
+        assertEquals("aac", chosen(track("ac3", MimeTypes.AUDIO_AC3, 6), track("aac", MimeTypes.AUDIO_AAC, 2),
+            parameters = strictly))
+        assertTrue(selections(listOf(TrackGroup(track("ac3", MimeTypes.AUDIO_AC3, 6))), parameters = strictly).isEmpty())
+    }
+
+    /**
+     * An HLS or DASH rendition with several bitrates stays adaptive when the
+     * rule picks it over the one Media3 would: here the 5.1 AC-3 one FFmpeg
+     * decodes, over a stereo AAC one the headset decodes in hardware, which
+     * Media3 ranks first.
+     */
+    @Test
+    fun anAdaptiveRenditionTheRulePicksStaysAdaptive() {
+        class Adaptive(private val name: String, private val mime: String, private val hardware: Boolean) :
+            RendererCapabilities {
+            override fun getName() = name
+            override fun getTrackType() = C.TRACK_TYPE_AUDIO
+            override fun supportsFormat(format: Format): Int = RendererCapabilities.create(
+                if (format.sampleMimeType == mime) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_SUBTYPE,
+                RendererCapabilities.ADAPTIVE_SEAMLESS, RendererCapabilities.TUNNELING_NOT_SUPPORTED,
+                if (hardware) RendererCapabilities.HARDWARE_ACCELERATION_SUPPORTED
+                else RendererCapabilities.HARDWARE_ACCELERATION_NOT_SUPPORTED,
+                RendererCapabilities.DECODER_SUPPORT_PRIMARY)
+            override fun supportsMixedMimeTypeAdaptation() = RendererCapabilities.ADAPTIVE_NOT_SUPPORTED
+        }
+        val renderers = arrayOf<RendererCapabilities>(
+            Adaptive("MediaCodecAudioRenderer", MimeTypes.AUDIO_AAC, hardware = true),
+            Adaptive("FfmpegAudioRenderer", MimeTypes.AUDIO_AC3, hardware = false),
+        )
+        fun rendition(name: String, mime: String, channels: Int, vararg bitrates: Int) = TrackGroup(name,
+            *bitrates.map { track("$name-$it", mime, channels, bitrate = it) }.toTypedArray())
+        val stereo = rendition("stereo", MimeTypes.AUDIO_AAC, 2, 64_000, 128_000, 256_000)
+        val surround = rendition("surround", MimeTypes.AUDIO_AC3, 6, 192_000, 384_000, 640_000)
+
+        val ours = selections(listOf(stereo, surround), renderers).single()
+        assertSame(surround, ours.trackGroup)
+        assertEquals("all three bitrates", 3, ours.length())
+        // Media3's own: the stereo one, as adaptive
+        val media3 = selections(listOf(stereo, surround), renderers, DefaultTrackSelector(app)).single()
+        assertSame(stereo, media3.trackGroup)
+        assertEquals(3, media3.length())
+        // Where Media3 picks the same rendition, its selection is the one kept, as before
+        val alone = selections(listOf(surround), renderers).single()
+        assertSame(surround, alone.trackGroup)
+        assertEquals(3, alone.length())
     }
 }

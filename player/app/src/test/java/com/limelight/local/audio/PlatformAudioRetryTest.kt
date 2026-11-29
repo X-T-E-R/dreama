@@ -90,6 +90,52 @@ class PlatformAudioRetryTest {
         assertFalse(retry.isQuiet)
     }
 
+    /**
+     * The quiet lasts [PlatformAudioRetry.QUIET_MS] at most: a retry still
+     * buffering after that is a stall, said once, when the player next polls.
+     */
+    @Test
+    fun aRetryStillBufferingAfterTheQuietIsAStall() {
+        var now = 10_000L
+        val retry = PlatformAudioRetry({ true }, { now })
+        retry.startItem("/films/a.m2ts")
+        assertSame(ac3, retry.onPlayerError(failure(PlaybackException.ERROR_CODE_DECODING_FAILED)))
+        retry.onPlaybackStateChanged(Player.STATE_IDLE)
+        retry.onPlaybackStateChanged(Player.STATE_BUFFERING)
+        now += PlatformAudioRetry.QUIET_MS - 1
+        assertTrue(retry.isQuiet)
+        assertFalse(retry.quietRanOut())
+        now += 1
+        assertFalse(retry.isQuiet)
+        assertTrue("still buffering: shown now", retry.quietRanOut())
+        assertFalse("once", retry.quietRanOut())
+        assertFalse(retry.isQuiet)
+
+        // Ready in time: nothing to say, then or later
+        PlatformAudioDecoders.clear()
+        retry.startItem("/films/b.m2ts")
+        assertSame(ac3, retry.onPlayerError(failure(PlaybackException.ERROR_CODE_DECODING_FAILED)))
+        retry.onPlaybackStateChanged(Player.STATE_BUFFERING)
+        now += 500
+        retry.onPlaybackStateChanged(Player.STATE_READY)
+        now += PlatformAudioRetry.QUIET_MS
+        assertFalse(retry.quietRanOut())
+        retry.onPlaybackStateChanged(Player.STATE_BUFFERING)
+        assertFalse(retry.isQuiet)
+        assertFalse(retry.quietRanOut())
+
+        // Past the quiet before buffering again: that buffering is shown as it comes
+        PlatformAudioDecoders.clear()
+        retry.startItem("/films/c.m2ts")
+        assertSame(ac3, retry.onPlayerError(failure(PlaybackException.ERROR_CODE_DECODING_FAILED)))
+        retry.onPlaybackStateChanged(Player.STATE_IDLE)
+        now += PlatformAudioRetry.QUIET_MS
+        assertFalse(retry.quietRanOut())
+        retry.onPlaybackStateChanged(Player.STATE_BUFFERING)
+        assertFalse(retry.isQuiet)
+        assertFalse(retry.quietRanOut())
+    }
+
     @Test
     fun aFormatFfmpegCannotDecodeGoesToTheUser() {
         val retry = PlatformAudioRetry { it != MimeTypes.AUDIO_AC3 }

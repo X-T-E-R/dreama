@@ -23,6 +23,7 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.SocketFactory
 
 /**
@@ -48,7 +49,7 @@ import javax.net.SocketFactory
 class SmbClientPool(
     private val idleMs: Long = DEFAULT_IDLE_MS,
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
-    private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    internal val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
     private val multiProtocolNegotiate: Boolean = false,
     private val authFailureTtlMs: Long = DEFAULT_AUTH_FAILURE_TTL_MS,
     private val resolver: SmbHostResolver = SmbHostResolver(),
@@ -126,7 +127,7 @@ class SmbClientPool(
     }
 
     private val entries = HashMap<Key, Entry>()
-    private val connectLocks = HashMap<Key, Any>()
+    private val connectLocks = HashMap<Key, ReentrantLock>()
     /** Refused logins: key to (failure, nanoClock deadline). Guarded by itself. */
     private val authFailures = HashMap<Key, Pair<SmbFailure, Long>>()
     private val liveConnections = AtomicInteger(0)
@@ -172,8 +173,16 @@ class SmbClientPool(
                 if (e.leases == 0) reaper.execute { e.closeNow(graceful = false) }
             }
         }
-        val lock = synchronized(connectLocks) { connectLocks.getOrPut(key) { Any() } }
-        synchronized(lock) {
+        val lock = synchronized(connectLocks) { connectLocks.getOrPut(key) { ReentrantLock() } }
+        // Another thread may be connecting to the same server for up to the connect timeout;
+        // a seek or the player's release must not wait that out
+        try {
+            lock.lockInterruptibly()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw SmbErrors.toIOException(e, what = "smb connect")
+        }
+        try {
             // Someone else may have connected while this thread waited for the lock
             synchronized(entries) {
                 entries[key]?.takeIf { it.usable() }?.let { e ->
@@ -188,6 +197,8 @@ class SmbClientPool(
                 fresh.leases = 1
             }
             return Lease(fresh)
+        } finally {
+            lock.unlock()
         }
     }
 
@@ -349,6 +360,9 @@ class SmbClientPool(
             if (connection != null) {
                 runCatching { connection.close(true) }
                 liveConnections.decrementAndGet()
+            } else {
+                // The address may be stale (a new DHCP lease): the next attempt looks it up again
+                resolver.forget(cfg.host)
             }
             runCatching { client.close() }
             if (t is Error) throw t

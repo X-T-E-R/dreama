@@ -83,6 +83,17 @@ class SmbLoadRetryTest {
     }
 
     @Test
+    fun aHostNameThatDoesNotResolveIsNotRetried() {
+        // Was ten seconds of Media3 retries before the error showed
+        val e = openFailure(SmbFailure.HOST_NOT_FOUND)
+        assertEquals(C.TIME_UNSET, retryDelay(e))
+        // Still the 重试 kind of error, with the host-not-found sentence
+        val unavailable = (e as DataSourceException).cause as SmbUnavailableException
+        assertEquals(SmbFailure.HOST_NOT_FOUND, unavailable.failure)
+        assertTrue(unavailable.cause is SmbNotRetriableException)
+    }
+
+    @Test
     fun aSourceThatWasRemovedIsNotRetried() {
         val e = openFailure(SmbFailure.AUTH_FAILED, resolve = { null })
         assertEquals(C.TIME_UNSET, retryDelay(e))
@@ -92,8 +103,8 @@ class SmbLoadRetryTest {
     @Test
     fun networkTroubleIsStillRetried() {
         for (failure in listOf(
-            SmbFailure.HOST_UNREACHABLE, SmbFailure.HOST_NOT_FOUND, SmbFailure.TIMEOUT,
-            SmbFailure.CONNECTION_LOST, SmbFailure.SESSION_EXPIRED, SmbFailure.PROTOCOL,
+            SmbFailure.HOST_UNREACHABLE, SmbFailure.TIMEOUT, SmbFailure.CONNECTION_LOST,
+            SmbFailure.SESSION_EXPIRED, SmbFailure.PROTOCOL, SmbFailure.FILE_IN_USE,
         )) {
             val e = openFailure(failure)
             assertNotEquals(failure.name, C.TIME_UNSET, retryDelay(e))

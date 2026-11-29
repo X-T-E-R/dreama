@@ -30,6 +30,15 @@ class SmbErrorsTest {
         SMBApiException(status, cmd, "fake", null)
 
     @Test
+    fun aFileInUseIsWorthAnotherTryNotASettingsCheck() {
+        // A download still writing the file opens it without sharing; that ends on its own
+        val e = SmbErrors.toSourceException(api(0xC0000043L), itemId = "/a.mkv", host = "nas.local", share = "影视")
+        assertTrue(e is SmbUnavailableException)
+        assertEquals(SmbFailure.FILE_IN_USE, (e as SmbUnavailableException).failure)
+        assertFalse(SmbFailure.FILE_IN_USE.needsSetup)
+    }
+
+    @Test
     fun statusCodesMapToWhatTheUserCanDo() {
         val cases = mapOf(
             0xC000006DL to SmbFailure.AUTH_FAILED,        // LOGON_FAILURE
@@ -39,6 +48,7 @@ class SmbErrorsTest {
             0xC00000CCL to SmbFailure.SHARE_NOT_FOUND,    // BAD_NETWORK_NAME
             0xC0000022L to SmbFailure.ACCESS_DENIED,      // ACCESS_DENIED
             0xC00000CAL to SmbFailure.ACCESS_DENIED,      // NETWORK_ACCESS_DENIED
+            0xC0000043L to SmbFailure.FILE_IN_USE,        // SHARING_VIOLATION
             0xC0000034L to SmbFailure.NOT_FOUND,          // OBJECT_NAME_NOT_FOUND
             0xC000003AL to SmbFailure.NOT_FOUND,          // OBJECT_PATH_NOT_FOUND
             0xC000000FL to SmbFailure.NOT_FOUND,          // NO_SUCH_FILE
