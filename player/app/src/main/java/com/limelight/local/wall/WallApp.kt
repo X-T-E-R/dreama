@@ -538,14 +538,17 @@ class WallNav(
     }
 
     /**
-     * The privacy state changed. When sources dropped out (hidden, or locked again) every page
-     * that could show something of theirs goes: their folders and details, merged title pages
-     * left with nothing of a source still shown, search, and the config pages of locked ones.
+     * The privacy state changed. When sources dropped out of the wall ([dropped]: hidden, or
+     * being deleted) every page that could show something of theirs goes: their folders and
+     * details, merged title pages left with nothing of a source still shown, search. When
+     * sources closed ([closed]: see [PrivacySnapshot.closedSourceIds], hidden ones too) their
+     * config pages and sheets go.
      */
-    fun onPrivacyChanged(privacy: PrivacySnapshot, dropped: Set<String>) {
-        if (dropped.isEmpty()) return
-        val webDavLocked = privacy.isLockedNow(WebDavSource.ID)
-        if (webDavLocked) webDavSheet = null
+    fun onPrivacyChanged(privacy: PrivacySnapshot, dropped: Set<String>, closed: Set<String>) {
+        if (dropped.isEmpty() && closed.isEmpty()) return
+        if (privacy.isLockedNow(WebDavSource.ID) || privacy.isResetPending(WebDavSource.ID)) webDavSheet = null
+        // The logs sheet is per plugin and can name what an instance of it holds
+        if (closed.any { it.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX) }) pluginLogsSheet = null
         privacyPrompt?.let { prompt ->
             // A sheet that would act on a source that just went away is dropped with it
             if (prompt is PrivacyPrompt.Verify) privacyPrompt = null
@@ -870,12 +873,17 @@ fun WallApp(
             val before = previous
             previous = privacy
             if (before == null) return@collect
-            val dropped = privacy.excludedSourceIds - before.excludedSourceIds
-            // 忘记密码 locks too; it drops just the pages of what it deletes (onPrivacyChanged)
-            if (before.unlocked && !privacy.unlocked && dropped.isNotEmpty() && !privacy.resetPending) {
+            // A hidden protected source drops out of nothing when it locks (it was never shown),
+            // so the relock is told by what is protected, not by what dropped out
+            if (privacy.relockedSince(before)) {
                 nav.onRelocked()
             } else {
-                nav.onPrivacyChanged(privacy, dropped)
+                // 忘记密码 locks too; it drops just the pages of what it deletes
+                nav.onPrivacyChanged(
+                    privacy,
+                    dropped = privacy.excludedSourceIds - before.excludedSourceIds,
+                    closed = privacy.closedSourceIds - before.closedSourceIds,
+                )
             }
         }
     }

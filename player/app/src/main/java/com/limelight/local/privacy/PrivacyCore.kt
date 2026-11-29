@@ -319,8 +319,22 @@ data class PrivacySnapshot(
     /** Protected sources that are listed (not hidden) but closed right now: shown with a lock. */
     val lockedVisibleIds: Set<String> = if (unlocked) emptySet() else lockedIds - hiddenIds - resetPendingIds
 
+    /**
+     * Sources none of whose own pages (config, plugin logs) may be open right now: every
+     * protected one while the session is locked, hidden or not, and those 忘记密码 is deleting.
+     */
+    val closedSourceIds: Set<String> = (if (unlocked) emptySet() else lockedIds) + resetPendingIds
+
     /** 忘记密码 has not finished deleting yet. */
     val resetPending: Boolean get() = resetPendingIds.isNotEmpty()
+
+    /**
+     * The session locked again, after [before], while something is protected (hidden or not):
+     * the wall shuts every sheet and page and goes back to Home. 忘记密码 locks too, but is
+     * not this: it takes only the pages of what it deletes.
+     */
+    fun relockedSince(before: PrivacySnapshot): Boolean =
+        before.unlocked && !unlocked && lockedIds.isNotEmpty() && !resetPending
 
     /**
      * Search history and history-based suggestions stay off while anything is locked: past

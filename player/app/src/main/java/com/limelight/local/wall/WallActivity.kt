@@ -59,14 +59,8 @@ class WallActivity : ComponentActivity(), WallActions {
         super.onCreate(savedInstanceState)
         // The wall is exported: extras another app built by hand must not crash it
         PrivacyLaunchGate.dropUnreadableExtras(intent)
-        // adb can still hand over a server, as with the old Google Drive page:
-        //   am start -n …/com.limelight.local.wall.WallActivity --es base http://… --es pass …
-        intent.getStringExtra("base")?.let {
-            WebDav.save(
-                this,
-                WebDav.Server(it, intent.getStringExtra("user") ?: "depth3d", intent.getStringExtra("pass") ?: ""),
-            )
-        }
+        // Debug builds only: adb can hand over a WebDAV server (see WallDebugExtras)
+        WallDebugExtras.takeWebDavServer(intent)?.let { WebDav.save(this, it) }
         applyInitialTab(intent)
         takePendingPlayback(intent)
         debugInstallPlugin(intent)

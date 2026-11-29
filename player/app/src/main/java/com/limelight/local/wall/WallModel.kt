@@ -898,7 +898,8 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      */
     private val forgottenPinListener = object : ForgottenPinReset.Listener {
         override suspend fun onSearchHistoryCleared() {
-            withContext(Dispatchers.Main.immediate) { searchHistory.reload() }
+            // Also voids the search page's 撤销 of an earlier 清空
+            withContext(Dispatchers.Main.immediate) { searchHistory.onWipedElsewhere() }
         }
 
         override suspend fun onSourcesDeleted(sourceIds: Set<String>) {

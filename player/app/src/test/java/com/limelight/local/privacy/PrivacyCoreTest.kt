@@ -355,4 +355,52 @@ class PrivacyCoreTest {
         val deleting = none.copy(pinSet = false, unlocked = true, resetPendingIds = setOf("smb:a"))
         assertTrue(deleting.hidesSearchHistory)
     }
+
+    @Test
+    fun aHiddenProtectedSourceLockingIsARelockThatClosesItsPages() {
+        // The only protected source is hidden: nothing drops out of the wall when it locks
+        val open = PrivacySnapshot(
+            loaded = true,
+            flags = mapOf("plugin:j" to SourcePrivacyFlags(hidden = true, locked = true)),
+            pinSet = true,
+            unlocked = true,
+        )
+        val locked = open.copy(unlocked = false)
+        assertEquals(emptySet<String>(), locked.excludedSourceIds - open.excludedSourceIds)
+        assertTrue(locked.relockedSince(open))
+        // Its config pages and the plugin's logs are what has to go
+        assertEquals(emptySet<String>(), open.closedSourceIds)
+        assertEquals(setOf("plugin:j"), locked.closedSourceIds - open.closedSourceIds)
+
+        val shown = open.copy(flags = mapOf("smb:a" to SourcePrivacyFlags(locked = true)))
+        assertTrue(shown.copy(unlocked = false).relockedSince(shown))
+    }
+
+    @Test
+    fun onlyAnOpenSessionClosingOverSomethingProtectedIsARelock() {
+        val hiddenOnly = PrivacySnapshot(
+            loaded = true,
+            flags = mapOf("local" to SourcePrivacyFlags(hidden = true)),
+            pinSet = true,
+            unlocked = true,
+        )
+        assertFalse("nothing protected", hiddenOnly.copy(unlocked = false).relockedSince(hiddenOnly))
+        assertEquals(emptySet<String>(), hiddenOnly.copy(unlocked = false).closedSourceIds)
+
+        val protected = hiddenOnly.copy(flags = mapOf("smb:a" to SourcePrivacyFlags(locked = true)), unlocked = false)
+        assertFalse("already locked", protected.relockedSince(protected))
+        assertFalse("opening", protected.copy(unlocked = true).relockedSince(protected))
+
+        // 忘记密码 locks too, but takes only the pages of what it deletes
+        val before = protected.copy(unlocked = true)
+        val resetting = before.copy(pinSet = false, unlocked = false, resetPendingIds = setOf("smb:a"))
+        assertFalse(resetting.relockedSince(before))
+        assertEquals(setOf("smb:a"), resetting.closedSourceIds - before.closedSourceIds)
+        // A hidden protected source being deleted closes too, with nothing dropping out
+        val hiddenBefore = before.copy(flags = mapOf("plugin:j" to SourcePrivacyFlags(hidden = true, locked = true)))
+        val hiddenResetting = hiddenBefore.copy(pinSet = false, unlocked = false, resetPendingIds = setOf("plugin:j"))
+        assertFalse(hiddenResetting.relockedSince(hiddenBefore))
+        assertEquals(emptySet<String>(), hiddenResetting.excludedSourceIds - hiddenBefore.excludedSourceIds)
+        assertEquals(setOf("plugin:j"), hiddenResetting.closedSourceIds - hiddenBefore.closedSourceIds)
+    }
 }

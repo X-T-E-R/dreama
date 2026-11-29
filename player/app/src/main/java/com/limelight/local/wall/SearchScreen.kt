@@ -144,6 +144,9 @@ private class SearchUiHolder : Closeable {
     var isEditing by mutableStateOf(false)
     var kindFilter by mutableStateOf(SearchKindFilter.ALL)
     var undoHistorySnapshot by mutableStateOf<List<String>?>(null)
+
+    /** [com.limelight.local.search.SearchHistoryStore.wipes] when [undoHistorySnapshot] was taken; a wipe since voids it. */
+    var undoHistoryWipes = 0
     var expandedPaginator by mutableStateOf<ExpandedSourcePaginator?>(null)
     var expandedMediaSource by mutableStateOf<MediaSource?>(null)
     val idleListState = LazyListState()
@@ -191,6 +194,13 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
     // Past queries can name what a locked source holds: none shown, nor suggested, while anything is locked
     val historyHidden = privacy.hidesSearchHistory
     val history = if (historyHidden) emptyList() else storedHistory
+    // 忘记密码 wiped the history: an undo taken before must not bring it back (the holder
+    // can outlive the wipe, kept while a detail page is on top)
+    val historyWipes by model.searchHistory.wipes.collectAsState()
+    LaunchedEffect(historyWipes) {
+        if (holder.undoHistoryWipes != historyWipes) holder.undoHistorySnapshot = null
+    }
+    val undoHistory = holder.undoHistorySnapshot?.takeIf { holder.undoHistoryWipes == historyWipes }
     val recentProgress by model.recentWatchProgress.collectAsState()
     val progressMap by model.recentWatchProgressMap.collectAsState()
     val aggState by model.searchAggregator.state.collectAsState()
@@ -440,15 +450,16 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
                 SearchIdleView(
                     listState = holder.idleListState,
                     history = history,
-                    undoSnapshot = if (historyHidden) null else holder.undoHistorySnapshot,
+                    undoSnapshot = if (historyHidden) null else undoHistory,
                     recentWatched = recentWatched,
                     onSelectHistory = { submitSearch(it) },
                     onClearHistory = {
+                        holder.undoHistoryWipes = model.searchHistory.wipes.value
                         holder.undoHistorySnapshot = model.searchHistory.clearWithUndoSnapshot()
                     },
                     onUndoClearHistory = {
                         holder.undoHistorySnapshot?.let { snap ->
-                            model.searchHistory.restore(snap)
+                            model.searchHistory.restore(snap, wipesAtClear = holder.undoHistoryWipes)
                         }
                         holder.undoHistorySnapshot = null
                     },
