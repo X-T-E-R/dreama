@@ -2032,6 +2032,50 @@ class PluginDevAndFileInstallTest {
     }
 
     @Test
+    fun verifyInstalledPluginLoadRetriesWhenConcurrentReloadClosesHandedOutRuntime() = runBlocking {
+        val store = InMemoryPluginStore()
+        val pm = PluginPackageManager(
+            rootDir = tempFolder.newFolder("verify-load-closed-runtime"),
+            store = store,
+            secretBox = SoftwareAesSecretBox(),
+            appVersion = "1.0.0",
+            deviceInfo = DeviceInfo.detect("1.0.0"),
+        )
+        val pluginId = "com.example.verifyclosed"
+        val devUrl = "http://192.168.1.50:8787"
+
+        try {
+            val v0 = buildZip(makeManifest(id = pluginId, version = "1.0.0"), simpleMainJs("Closed-0"))
+            pm.installFromBytes(v0, sourceUrl = "$devUrl/plugin.d3plugin", devServerUrl = devUrl)
+            val inst = pm.createInstance(pluginId, "Verify Inst", emptyMap())
+            val firstRuntime = pm.openSource(inst.instanceId)
+
+            // Same-version reload lands after openSource() handed out the runtime but before
+            // verifyInitialized() runs on it: shutdownRuntimesForPlugin closes that runtime.
+            val hookCalls = AtomicInteger(0)
+            pm.afterOpenBeforeVerifyHookForTesting = {
+                if (hookCalls.incrementAndGet() == 1) {
+                    val v1 = buildZip(makeManifest(id = pluginId, version = "1.0.0"), simpleMainJs("Closed-1"))
+                    pm.installFromBytes(v1, sourceUrl = "$devUrl/plugin.d3plugin", devServerUrl = devUrl)
+                }
+            }
+
+            val err = pm.verifyInstalledPluginLoad(pluginId)
+            pm.afterOpenBeforeVerifyHookForTesting = null
+
+            assertTrue("The handed-out runtime must have been closed by the reload", firstRuntime.isClosed)
+            assertNull("Verification must re-verify the reloaded package, not report the closed runtime: $err", err)
+            assertEquals("Verification must retry exactly once on a fresh runtime", 2, hookCalls.get())
+            val current = pm.openSource(inst.instanceId)
+            assertTrue("The reload must have replaced the cached runtime", current !== firstRuntime)
+            assertFalse("The runtime verified for the reloaded package must stay open", current.isClosed)
+        } finally {
+            pm.afterOpenBeforeVerifyHookForTesting = null
+            pm.shutdownAll()
+        }
+    }
+
+    @Test
     fun developerAndPhoneErrorPathRedactsCookiesAndStorageTokensAndNeverLeaksToPhone() = runBlocking {
         val store = InMemoryPluginStore()
         val pm = PluginPackageManager(
