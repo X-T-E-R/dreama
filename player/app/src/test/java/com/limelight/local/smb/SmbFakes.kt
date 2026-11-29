@@ -100,3 +100,65 @@ internal val TEST_CFG = SmbServerConfig(
     user = "alice",
     password = "not-a-real-secret",
 )
+
+/**
+ * A TCP hop to a fake server that drops the way Wi-Fi does: [drop] cuts every connection
+ * through it and stops listening, so a connect is refused; [restore] listens on the same port
+ * again, as the network coming back.
+ */
+internal class DroppableLink(private val targetPort: Int) : java.io.Closeable {
+    private val loopback = java.net.InetAddress.getLoopbackAddress()
+    private val sockets = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
+    @Volatile private var listener: java.net.ServerSocket = listen(0)
+    val port: Int = listener.localPort
+
+    private fun listen(port: Int): java.net.ServerSocket = java.net.ServerSocket().also { ss ->
+        ss.reuseAddress = true
+        ss.bind(java.net.InetSocketAddress(loopback, port), 16)
+        Thread({
+            while (!ss.isClosed) {
+                val client = runCatching { ss.accept() }.getOrNull() ?: break
+                val upstream = runCatching { java.net.Socket(loopback, targetPort) }.getOrNull()
+                if (upstream == null) {
+                    client.close()
+                    continue
+                }
+                sockets += client
+                sockets += upstream
+                pump(client, upstream)
+                pump(upstream, client)
+            }
+        }, "link-accept").apply { isDaemon = true }.start()
+    }
+
+    private fun pump(from: java.net.Socket, to: java.net.Socket) = Thread({
+        val buf = ByteArray(64 * 1024)
+        try {
+            val input = from.getInputStream()
+            val output = to.getOutputStream()
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                output.write(buf, 0, n)
+                output.flush()
+            }
+        } catch (_: java.io.IOException) {
+        }
+        runCatching { from.close() }
+        runCatching { to.close() }
+    }, "link-pump").apply { isDaemon = true }.start()
+
+    fun drop() {
+        runCatching { listener.close() }
+        synchronized(sockets) {
+            sockets.forEach { runCatching { it.close() } }
+            sockets.clear()
+        }
+    }
+
+    fun restore() {
+        listener = listen(port)
+    }
+
+    override fun close() = drop()
+}

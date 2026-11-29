@@ -31,13 +31,17 @@ import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.media.ReachabilityProbe
+import com.limelight.local.media.SmbSource
+import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
+import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.RetryAction
 import com.limelight.local.stream.StreamFlowState
 import com.limelight.local.stream.StreamingComputer
+import com.limelight.local.stream.StringLookup
 import com.limelight.nvstream.http.NvApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -109,7 +113,7 @@ class WallNav(
     private val model: WallModel,
     private val actions: WallActions,
     private val scope: CoroutineScope,
-    private val starter: (MediaSource, Item, Long) -> Unit,
+    private val starter: (MediaSource, Item, Long, ((Throwable) -> Unit)?) -> Unit,
 ) {
     val stack = mutableStateListOf<Page>(Page.Tabs(Tab.Home))
     var webDavSheet by mutableStateOf<String?>(null)
@@ -292,6 +296,9 @@ class WallNav(
             onComplete?.invoke()
             return
         }
+        fun failed(e: Throwable) {
+            if (onError != null) onError(e) else actions.toast(playFailureText(e, src, AndroidStringLookup(actions.hostActivity)))
+        }
         if (PluginHostGuards.isPluginSource(src.source.kind)) {
             val instanceId = (src as? PluginMediaSource)?.instanceId
                 ?: src.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
@@ -319,22 +326,11 @@ class WallNav(
                 )
                 actions.launchPlayer(info, src.source.id, itemId, parentId)
             } catch (te: TimeoutCancellationException) {
-                val wrapped = SourceUnavailableException("WebDAV probe timed out", te)
-                if (onError != null) {
-                    onError(wrapped)
-                } else {
-                    actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
-                }
+                failed(SourceUnavailableException("WebDAV probe timed out", te))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                if (onError != null) {
-                    onError(e)
-                } else if (e is UnsupportedFormatException) {
-                    actions.toast(e.message.orEmpty())
-                } else {
-                    actions.toast(actions.hostActivity.getString(R.string.wall_play_failed))
-                }
+                failed(e)
             } finally {
                 onComplete?.invoke()
             }
@@ -394,7 +390,13 @@ class WallNav(
     fun item(source: MediaSource, item: Item) =
         if (item.isFolder) category(source, item.id, item.title, item.childCount) else detail(source, item)
 
-    fun play(source: MediaSource, item: Item, startMs: Long) = starter(source, item, startMs)
+    /**
+     * Plays a browsed item. When [onError] is supplied (DetailScreen), a play that cannot start
+     * is shown there with the source's 重试 / 检查设置; otherwise a toast says it
+     * ([playFailureText]).
+     */
+    fun play(source: MediaSource, item: Item, startMs: Long, onError: ((Throwable) -> Unit)? = null) =
+        starter(source, item, startMs, onError)
 
     fun openSearch() = open(Page.Search)
 
@@ -519,7 +521,7 @@ class WallNav(
 fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>) {
     val scope = rememberCoroutineScope()
     val nav = remember {
-        WallNav(model, actions, scope) { source, item, startMs ->
+        WallNav(model, actions, scope) { source, item, startMs, onError ->
             if (PluginHostGuards.isPluginSource(source.source.kind)) {
                 val instanceId = (source as? PluginMediaSource)?.instanceId
                     ?: source.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
@@ -533,13 +535,25 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     parentId = item.parentId,
                 )
             } else {
+                // Started as a library file is: the same resolve, the same failures
                 scope.launch {
                     try {
-                        val info = source.playback(item.id).copy(startPositionMs = startMs)
+                        val info = resolveLibraryPlaybackInfo(
+                            src = source,
+                            itemId = item.id,
+                            fallbackTitle = null,
+                            startMs = startMs,
+                            shouldProbeWebDav = false,
+                        )
                         actions.launchPlayer(info, source.source.id, item.id, item.parentId)
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (e: Exception) {
-                        actions.toast((e as? UnsupportedFormatException)?.message
-                            ?: actions.hostActivity.getString(R.string.wall_play_failed))
+                        if (onError != null) {
+                            onError(e)
+                        } else {
+                            actions.toast(playFailureText(e, source, AndroidStringLookup(actions.hostActivity)))
+                        }
                     }
                 }
             }
@@ -616,7 +630,8 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
 }
 
 /**
- * Resolves [PlaybackInfo] for a merged-library file, running a short cancellable reachability probe
+ * Resolves [PlaybackInfo] for a play the user starts: a merged-library file, or an item browsed
+ * in a source's folders (no probe), running a short cancellable reachability probe
  * (WebDAV, SMB: any [ReachabilityProbe]) when [shouldProbeWebDav] is true so offline shares fail fast
  * instead of waiting 60 s.
  * Throws [SourceUnavailableException] on probe timeout so callers treat timeouts as recoverable errors
@@ -631,6 +646,11 @@ internal suspend fun resolveLibraryPlaybackInfo(
     probeTimeoutMs: Long = ReachabilityProbe.DEFAULT_PROBE_TIMEOUT_MS,
     onWebDavProbeSuccess: () -> Unit = {},
 ): PlaybackInfo {
+    // Every play the user starts, from the library or a browsed folder, comes through here. An
+    // SMB login refused a moment ago is answered from memory so the probe, the format check and
+    // the player's own retries that follow do not log in again; the user starting a play is
+    // what asks the server once more (the password may have been fixed on the server since)
+    (src as? SmbSource)?.forgetRefusedLogin()
     if (shouldProbeWebDav && src is ReachabilityProbe) {
         try {
             withTimeout(probeTimeoutMs + 500L) {
@@ -648,6 +668,20 @@ internal suspend fun resolveLibraryPlaybackInfo(
             startPositionMs = startMs,
         )
     }
+}
+
+/**
+ * What a toast says about a play that could not start when no page shows it inline: a format
+ * the player cannot open in its own words, and an SMB or WebDAV failure as
+ * [SourceErrorDispatcher] puts it on the library and source pages (the host that cannot be
+ * reached, the login the share refused), not a generic 「无法播放」.
+ */
+internal fun playFailureText(e: Throwable, source: MediaSource, strings: StringLookup): String {
+    val kind = source.source.kind
+    if (e !is UnsupportedFormatException && kind != SourceKind.SMB && kind != SourceKind.WEBDAV) {
+        return strings.get(R.string.wall_play_failed)
+    }
+    return SourceErrorDispatcher.dispatch(e, kind, source.source.name, strings).message
 }
 
 /** "剩 65 分钟": the time left, in whole minutes, rounded up so it never says 0. */

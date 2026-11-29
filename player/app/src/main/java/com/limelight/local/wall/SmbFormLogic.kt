@@ -202,6 +202,7 @@ internal object SmbFormLogic {
         SmbFailure.ACCESS_DENIED -> strings.get(R.string.smb_err_access_denied, share)
         SmbFailure.SMB1_ONLY -> strings.get(R.string.smb_err_smb1)
         SmbFailure.NOT_FOUND -> strings.get(R.string.smb_err_not_found)
+        SmbFailure.FILE_IN_USE -> strings.get(R.string.smb_err_file_in_use)
         SmbFailure.TIMEOUT -> strings.get(R.string.smb_err_timeout)
         SmbFailure.CONNECTION_LOST, SmbFailure.SESSION_EXPIRED, SmbFailure.CANCELLED ->
             strings.get(R.string.smb_err_connection_lost)

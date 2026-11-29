@@ -66,7 +66,8 @@ false，播放和以前一样。
   超出满刻度时削顶，不会像 16 位整数路径那样回绕成反相的爆音。`FfmpegAudioRenderer`
   按并过之后的声道数问 `AudioSink`。测试：`ChannelPlacementTest` 覆盖 FFmpeg 命名的全部
   布局；`src/test/cpp/test_swr_matrix.c` 用本机的 libswresample（pkg-config 找得到时）
-  验证削顶、逐位拷贝和缩过的矩阵不超满刻度。
+  验证削顶、逐位拷贝和缩过的矩阵不超满刻度；它链接的是本机装的 FFmpeg（版本随机器，比如
+  Homebrew 的），不是随应用发布的 7.1.5，发布的静态库只有 arm64-v8a Android 版，链不进桌面程序。
 - `0002-no-checker-qual.patch`：去掉 `FfmpegLibrary` 对 checker-qual 注解的依赖（应用里没有这个库）。
 
 ## 重新生成

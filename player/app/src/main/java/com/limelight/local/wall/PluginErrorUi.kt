@@ -25,6 +25,7 @@ import com.limelight.local.media.SourceNeedsSetupException
 import com.limelight.local.media.SourceRateLimitedException
 import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.SourceUnsupportedException
+import com.limelight.local.media.UnsupportedFormatException
 import com.limelight.local.smb.SmbClientPool
 import com.limelight.local.smb.SmbSetupException
 import com.limelight.local.smb.SmbUnavailableException
@@ -252,6 +253,17 @@ object SourceErrorDispatcher {
             } else {
                 null
             },
+        )
+
+        // A file the player cannot open (「暂不支持 RMVB 格式…」, 「这不是视频文件」): said in its own
+        // words; retrying cannot change it
+        is UnsupportedFormatException -> SourceErrorPresentation(
+            message = error.message?.takeIf { it.isNotBlank() } ?: strings.get(R.string.plugin_error_unsupported),
+            danger = false,
+            primary = SourceErrorAction(
+                kind = SourceErrorActionKind.DISMISS_OR_SWITCH_QUALITY,
+                label = strings.get(R.string.action_got_it),
+            ),
         )
 
         is SourceUnavailableException -> {

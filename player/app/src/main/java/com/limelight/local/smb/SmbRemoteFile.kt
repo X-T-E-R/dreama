@@ -8,14 +8,19 @@ import com.hierynomus.mssmb2.SMB2FileId
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.messages.SMB2Close
+import com.hierynomus.mssmb2.messages.SMB2CreateRequest
+import com.hierynomus.mssmb2.messages.SMB2CreateResponse
 import com.hierynomus.mssmb2.messages.SMB2ReadRequest
 import com.hierynomus.mssmb2.messages.SMB2ReadResponse
 import com.hierynomus.smbj.common.SMBRuntimeException
+import com.hierynomus.smbj.common.SmbPath
 import java.io.Closeable
 import java.io.InterruptedIOException
 import java.util.EnumSet
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -64,30 +69,37 @@ class SmbjFileOpener(private val pool: SmbClientPool = SmbClientPool.shared) : R
         var attempt = 0
         while (true) {
             val lease = pool.acquire(cfg)
+            // Whether this thread still owns the lease (not handed to LateCreates)
+            var leaseHeld = true
             try {
-                val file = lease.share.openFile(
-                    SmbPaths.toSmbjPath(path),
-                    EnumSet.of(AccessMask.FILE_READ_DATA, AccessMask.FILE_READ_ATTRIBUTES, AccessMask.SYNCHRONIZE),
-                    null,
-                    // Never lock others out: the NAS may be writing or seeding the same file
-                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE, SMB2ShareAccess.FILE_SHARE_DELETE),
-                    SMB2CreateDisposition.FILE_OPEN,
-                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
-                )
+                // The CREATE is sent and waited for here rather than through smbj's openFile, whose
+                // wait gives up on an interrupt and drops the answer, handle and all
+                val sent: Future<SMB2CreateResponse> = lease.session.send(createRequest(lease, path))
+                val created = try {
+                    MappedFuture(sent) { it }.get(pool.requestTimeoutMs, TimeUnit.MILLISECONDS)
+                } catch (e: Exception) {
+                    if (e is InterruptedException || e is TimeoutException) {
+                        LateCreates.closeWhenAnswered(sent, lease, pool.requestTimeoutMs)
+                        leaseHeld = false
+                    }
+                    throw e
+                }
+                if (created.header.statusCode != STATUS_SUCCESS) throw SMBApiException(created.header, "CREATE failed")
+                val fileId = created.fileId
                 val length = try {
-                    file.getFileInformation(FileStandardInformation::class.java).endOfFile
+                    lease.share.getFileInformation(fileId, FileStandardInformation::class.java).endOfFile
                 } catch (t: Throwable) {
-                    sendClose(lease, file.fileId)
+                    sendClose(lease, fileId)
                     throw t
                 }
-                return SmbjRemoteFile(lease, file, length)
+                return SmbjRemoteFile(lease, fileId, length)
             } catch (t: Throwable) {
                 // An interrupt reaches here in many shapes (smbj's credit wait throws a bare
                 // "Got interrupted" runtime exception, without a cause): the flag decides
                 val interrupted = Thread.currentThread().isInterrupted
                 val failure = if (interrupted) SmbFailure.CANCELLED else SmbErrors.classify(t, cfg.guest)
                 if (failure.reconnectable || failure == SmbFailure.TIMEOUT) lease.invalidate()
-                lease.close()
+                if (leaseHeld) lease.close()
                 if (attempt == 0 && failure.reconnectable) {
                     attempt++
                     continue
@@ -98,17 +110,64 @@ class SmbjFileOpener(private val pool: SmbClientPool = SmbClientPool.shared) : R
             }
         }
     }
+
+    /** A read-only open that never locks others out (the NAS may be writing or seeding the file). */
+    private fun createRequest(lease: SmbClientPool.Lease, path: String) = SMB2CreateRequest(
+        lease.entry.dialect,
+        lease.session.sessionId,
+        lease.share.treeConnect.treeId,
+        null, // smbj's own default, as its openFile sends
+        EnumSet.of(AccessMask.FILE_READ_DATA, AccessMask.FILE_READ_ATTRIBUTES, AccessMask.SYNCHRONIZE),
+        null,
+        EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE, SMB2ShareAccess.FILE_SHARE_DELETE),
+        SMB2CreateDisposition.FILE_OPEN,
+        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+        SmbPath(lease.share.getSmbPath(), SmbPaths.toSmbjPath(path)), // the field of that name is protected
+    )
+
+    private companion object {
+        const val STATUS_SUCCESS = 0L
+    }
+}
+
+/**
+ * Opens whose caller stopped waiting while the CREATE was on the wire: Media3 interrupts its
+ * loading thread on every seek during a load and on release, and a slow server may run past
+ * the request timeout. The server opens the file all the same, and the handle in its late
+ * answer would stay open for as long as the pooled session lives (a seek-heavy session leaks
+ * one per seek). The caller returns at once; the answer is waited for here, off its thread,
+ * and its handle closed. The lease goes with it, so the session is neither reaped nor logged
+ * off under the late answer.
+ */
+private object LateCreates {
+    private val executor = ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue()) { r ->
+        Thread(r, "dreama-smb-late-close").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+
+    fun closeWhenAnswered(sent: Future<SMB2CreateResponse>, lease: SmbClientPool.Lease, waitMs: Long) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+        executor.execute {
+            try {
+                // An answer that never comes (the host went away) is given up at the deadline;
+                // the session's end then releases whatever the server holds
+                val left = (deadline - System.nanoTime()).coerceAtLeast(0)
+                val created = runCatching { MappedFuture(sent) { it }.get(left, TimeUnit.NANOSECONDS) }.getOrNull()
+                if (created != null && created.header.statusCode == 0L) sendClose(lease, created.fileId)
+            } finally {
+                lease.close()
+            }
+        }
+    }
 }
 
 private class SmbjRemoteFile(
     private val lease: SmbClientPool.Lease,
-    private val file: com.hierynomus.smbj.share.File,
+    private val fileId: SMB2FileId,
     override val length: Long,
 ) : RemoteFile {
 
     private val closed = AtomicBoolean(false)
     private val entry = lease.entry
-    private val fileId = file.fileId
     private val sessionId = lease.session.sessionId
     private val treeId = lease.share.treeConnect.treeId
 

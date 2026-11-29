@@ -116,7 +116,7 @@ class WebDavLibraryDriver(
                         depth = folder.depth + 1,
                     )
                 }
-                WebDav.isVideo(item.name) -> {
+                WebDav.isVideo(item.name, item.size) -> {
                     videos += DiscoveredVideo(
                         itemId = item.href,
                         fileName = item.name,
@@ -219,12 +219,14 @@ class LocalDirectoryLibraryDriver(
                     depth = folder.depth + 1,
                 )
             } else if (child.isFile) {
+                // Only a video name costs a stat for the size (a small .ts is a TypeScript source)
+                val videoBytes = if (WebDav.isVideo(name)) child.length().coerceAtLeast(0L) else -1L
                 when {
-                    WebDav.isVideo(name) -> {
+                    videoBytes >= 0 && WebDav.isVideo(name, videoBytes) -> {
                         videos += DiscoveredVideo(
                             itemId = itemIdForFile(child),
                             fileName = name,
-                            sizeBytes = child.length().coerceAtLeast(0L),
+                            sizeBytes = videoBytes,
                             modifiedAt = child.lastModified().coerceAtLeast(0L),
                         )
                     }

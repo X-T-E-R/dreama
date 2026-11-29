@@ -36,6 +36,11 @@ enum class SmbFailure {
     SMB1_ONLY,
     /** The file or folder does not exist (any more). */
     NOT_FOUND,
+    /**
+     * Something else has the file open and keeps readers out (STATUS_SHARING_VIOLATION: a
+     * download or copy still writing it). It passes when that ends, so it is tried again.
+     */
+    FILE_IN_USE,
     /** The server stopped answering a request in time. */
     TIMEOUT,
     /** The TCP connection dropped (Wi-Fi blip, server restart, idle disconnect). */
@@ -129,7 +134,8 @@ object SmbErrors {
     fun classifyStatus(status: Long, guest: Boolean = false): SmbFailure = when (status and 0xFFFFFFFFL) {
         in AUTH_STATUSES -> if (guest) SmbFailure.GUEST_REJECTED else SmbFailure.AUTH_FAILED
         STATUS_BAD_NETWORK_NAME -> SmbFailure.SHARE_NOT_FOUND
-        STATUS_ACCESS_DENIED, STATUS_NETWORK_ACCESS_DENIED, STATUS_SHARING_VIOLATION -> SmbFailure.ACCESS_DENIED
+        STATUS_ACCESS_DENIED, STATUS_NETWORK_ACCESS_DENIED -> SmbFailure.ACCESS_DENIED
+        STATUS_SHARING_VIOLATION -> SmbFailure.FILE_IN_USE
         in NOT_FOUND_STATUSES -> SmbFailure.NOT_FOUND
         STATUS_NETWORK_SESSION_EXPIRED, STATUS_USER_SESSION_DELETED, STATUS_NETWORK_NAME_DELETED ->
             SmbFailure.SESSION_EXPIRED

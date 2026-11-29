@@ -97,8 +97,8 @@ object SmbFs {
     }
 
     /**
-     * The first [bytes] bytes of a file however large it is (fewer when it is shorter), null
-     * for an empty one. For telling a container by its signature when a file is opened, as
+     * The first [bytes] bytes of a file however large it is (fewer when it is shorter), none
+     * for an empty one (looked into, nothing there: not a video whatever its name). For telling a container by its signature when a file is opened, as
      * [com.limelight.local.WebDav.readHead] does over HTTP: one CREATE and one READ on the pooled
      * session, no read-ahead; a server that answers short is asked again only for the rest.
      * Interrupting the thread ends a read waiting on the server.
@@ -112,7 +112,7 @@ object SmbFs {
         if (bytes <= 0) return null
         opener.open(cfg, path).use { file ->
             val want = minOf(file.length, bytes.toLong()).toInt()
-            if (want <= 0) return null
+            if (want <= 0) return ByteArray(0)
             val reader = ReadAhead(file, 0L, want.toLong(), ReadAhead.Tuning(chunkSize = want, depth = 1, firstChunk = want))
             val out = ByteArray(want)
             var n = 0
@@ -122,7 +122,6 @@ object SmbFs {
                 n += got
             }
             return when (n) {
-                0 -> null
                 want -> out
                 else -> out.copyOf(n)
             }

@@ -1351,6 +1351,7 @@
     <string name="smb_err_access_denied">这个账号没有读取「%1$s」的权限。</string>
     <string name="smb_err_smb1">这台服务器只支持 SMB1。Dreama 只支持 SMB2 和 SMB3，请在服务器设置里启用 SMB2 或更高版本。</string>
     <string name="smb_err_not_found">找不到这个文件夹，请检查子文件夹路径。</string>
+    <string name="smb_err_file_in_use">这个文件正被其他程序占用（可能还在下载或复制），请稍后重试。</string>
     <string name="smb_err_timeout">服务器没有及时响应，请稍后重试。</string>
     <string name="smb_err_connection_lost">和服务器的连接断开了，请重试。</string>
     <string name="smb_err_protocol">服务器的响应无法识别，请确认它是 SMB 文件共享。</string>

@@ -52,7 +52,7 @@ class SmbLibraryDriver(
                     name = e.name,
                     depth = folder.depth + 1,
                 )
-                WebDav.isVideo(e.name) -> videos += DiscoveredVideo(
+                WebDav.isVideo(e.name, e.size) -> videos += DiscoveredVideo(
                     itemId = SmbPaths.normalize(e.path),
                     fileName = e.name,
                     sizeBytes = e.size,

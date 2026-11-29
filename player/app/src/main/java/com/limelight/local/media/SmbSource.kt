@@ -26,7 +26,8 @@ import java.util.concurrent.ConcurrentHashMap
 class SmbSource(
     val config: SmbServerConfig,
     private val pool: SmbClientPool = SmbClientPool.shared,
-    // A file's first bytes, read only when one whose name the player cannot open is played
+    // A file's first bytes, read only when one whose name the player cannot open is played,
+    // or a .ts that may be a TypeScript source
     private val head: (String) -> ByteArray? = {
         SmbFs.readHead(config, it, ContainerSniffer.HEAD_BYTES, SmbjFileOpener(pool))
     },
@@ -99,6 +100,13 @@ class SmbSource(
         }
     }
 
+    /**
+     * The user is starting a play on this share: a login it refused a moment ago is asked again
+     * once (the password may have been fixed on the server since). What follows from the same
+     * play (the format check, the player's open and its retries) shares that one attempt.
+     */
+    fun forgetRefusedLogin() = pool.forgetAuthFailure(config)
+
     private suspend fun list(folderId: String): List<Item> = withContext(Dispatchers.IO) {
         val listed = try {
             runInterruptible { SmbFs.list(config, folderId, pool) }
@@ -122,7 +130,7 @@ class SmbSource(
 
     private fun item(e: SmbEntry): Item? = when {
         e.dir -> folder(e.path, e.name)
-        ContainerSupport.isVideoName(e.name) -> video(e.path, e.name, e.size)
+        ContainerSupport.isVideoFile(e.name, e.size) -> video(e.path, e.name, e.size)
         else -> null
     }
 

@@ -167,9 +167,9 @@ class SmbDataSource(
          * ([SmbSetupException], [SmbUnavailableException], ItemNotFoundException) so the player
          * shows the same sentence the add-source form does, with the host and share in it.
          *
-         * Failures only a settings change fixes, and a file that is not there, fail the playback
-         * on the first attempt (see [SmbNotRetriableException]); network trouble keeps Media3's
-         * retries.
+         * Failures only a settings change fixes, a file that is not there and a host name that
+         * does not resolve fail the playback on the first attempt (see [SmbNotRetriableException]);
+         * network trouble and a file in use keep Media3's retries.
          */
         fun toDataSourceException(e: IOException, cfg: SmbServerConfig? = null, path: String? = null): IOException {
             if (e is InterruptedIOException || e is DataSourceException) return e
@@ -191,17 +191,25 @@ class SmbDataSource(
                 host = cfg?.let { SmbPaths.formatHost(it.host) }.orEmpty(),
                 share = cfg?.share.orEmpty(),
             )
-            val fatal = failure.needsSetup || failure == SmbFailure.NOT_FOUND
+            // Only a name that has never resolved in this process is "not found" (SmbHostResolver):
+            // one that did and now does not gives its last address, so a Wi-Fi drop is unreachable
+            // and retried, and this is a typo, which the next seconds will not fix
+            val fatal = failure.needsSetup || failure == SmbFailure.NOT_FOUND || failure == SmbFailure.HOST_NOT_FOUND
             return DataSourceException(if (fatal) notRetriable(domain, failure) else domain, code)
         }
 
         /**
          * Puts the not-retriable marker under [domain] (as its cause), so the domain exception
-         * stays the DataSourceException's direct cause for the player and wall to find.
+         * stays the DataSourceException's direct cause for the player and wall to find. An
+         * unavailable share already carries the smbj error; it moves under the marker.
          */
         internal fun notRetriable(domain: Exception, failure: SmbFailure): Exception {
             val marker = SmbNotRetriableException(failure)
             if (domain.cause == null && runCatching { domain.initCause(marker) }.isSuccess) return domain
+            if (domain is SmbUnavailableException) {
+                marker.initCause(domain.cause)
+                return SmbUnavailableException(domain.failure, domain.message ?: failure.name, marker, domain.host, domain.share)
+            }
             return marker.also { it.initCause(domain) }
         }
     }
@@ -209,7 +217,7 @@ class SmbDataSource(
 
 /**
  * Marks an SMB load that trying again cannot fix: a refused account, a missing share, an
- * SMB1-only server, a file that is not there. Media3's DefaultLoadErrorHandlingPolicy never
+ * SMB1-only server, a file that is not there, a host name that has never resolved. Media3's DefaultLoadErrorHandlingPolicy never
  * retries a load with a FileNotFoundException anywhere in its cause chain, so with this in the
  * chain the first failed open fails the playback, instead of logging in again (and maybe
  * getting the account locked) on every retry. Nothing else in Dreama looks for it.

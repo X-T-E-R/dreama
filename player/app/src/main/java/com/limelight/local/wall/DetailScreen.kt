@@ -64,6 +64,7 @@ import com.limelight.local.media.Artworks
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
+import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.stream.AndroidStringLookup
@@ -106,6 +107,26 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
     var detailError by remember(page.sourceId, page.item.id) { mutableStateOf<Throwable?>(null) }
     var retryToken by remember(page.sourceId, page.item.id) { mutableIntStateOf(0) }
     var actionNotice by remember(page.sourceId, page.item.id) { mutableStateOf<String?>(null) }
+    // A play on an SMB or WebDAV share that could not start is shown where the detail's own
+    // errors are, with the source's 重试 / 检查设置 (as the library's detail does); 重试 plays it again
+    var playAgain by remember(page.sourceId, page.item.id) { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun play(target: Item, startMs: Long) {
+        val s = src ?: return
+        val inline = s.source.kind == SourceKind.SMB || s.source.kind == SourceKind.WEBDAV
+        detailError = null
+        playAgain = null
+        nav.play(s, target, startMs, onError = if (!inline) null else { e ->
+            detailError = e
+            playAgain = { play(target, startMs) }
+        })
+    }
+
+    fun retry() {
+        val again = playAgain
+        playAgain = null
+        if (again != null) again() else retryToken++
+    }
 
     LaunchedEffect(
         src?.source?.id,
@@ -234,8 +255,12 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
                 playedBusy = playedBusy,
                 onToggleFavorite = ::toggleFavorite,
                 onTogglePlayed = ::togglePlayed,
-                onRetryDetail = { retryToken++ },
-                onDismissError = { detailError = null },
+                onRetryDetail = ::retry,
+                onDismissError = {
+                    detailError = null
+                    playAgain = null
+                },
+                onPlay = ::play,
                 strings = strings,
                 focusSeasonId = resolvedFocusSeasonId,
                 focusEpisodeId = resolvedFocusEpisodeId,
@@ -255,8 +280,12 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
                 playedBusy = playedBusy,
                 onToggleFavorite = ::toggleFavorite,
                 onTogglePlayed = ::togglePlayed,
-                onRetryDetail = { retryToken++ },
-                onDismissError = { detailError = null },
+                onRetryDetail = ::retry,
+                onDismissError = {
+                    detailError = null
+                    playAgain = null
+                },
+                onPlay = ::play,
                 strings = strings,
                 onOpenSeries = resolvedFallbackParentId?.let { parentId ->
                     {
@@ -299,6 +328,7 @@ private fun MovieDetailContent(
     onTogglePlayed: () -> Unit,
     onRetryDetail: () -> Unit,
     onDismissError: () -> Unit,
+    onPlay: (Item, Long) -> Unit,
     strings: AndroidStringLookup,
     onOpenSeries: (() -> Unit)? = null,
 ) {
@@ -395,19 +425,19 @@ private fun MovieDetailContent(
                     } else if (inProgress != null) {
                         WallButton(
                             text = stringResource(R.string.home_action_resume),
-                            onClick = { nav.play(source, item, inProgress.positionMs) },
+                            onClick = { onPlay(item, inProgress.positionMs) },
                             icon = WallIcons.Play,
                             kind = ButtonKind.Primary,
                         )
                         WallButton(
                             text = stringResource(R.string.detail_restart),
-                            onClick = { nav.play(source, item, 0L) },
+                            onClick = { onPlay(item, 0L) },
                             icon = WallIcons.Restart,
                         )
                     } else {
                         WallButton(
                             text = stringResource(R.string.home_action_play),
-                            onClick = { nav.play(source, item, 0L) },
+                            onClick = { onPlay(item, 0L) },
                             icon = WallIcons.Play,
                             kind = ButtonKind.Primary,
                         )
@@ -555,6 +585,7 @@ private fun SeriesDetailContent(
     onTogglePlayed: () -> Unit,
     onRetryDetail: () -> Unit,
     onDismissError: () -> Unit,
+    onPlay: (Item, Long) -> Unit,
     strings: AndroidStringLookup,
     focusSeasonId: String? = null,
     focusEpisodeId: String? = null,
@@ -842,7 +873,7 @@ private fun SeriesDetailContent(
                             } else {
                                 target.episode
                             }
-                            nav.play(source, epWithParent, target.resumePositionMs)
+                            onPlay(epWithParent, target.resumePositionMs)
                         },
                         icon = WallIcons.Play,
                         kind = ButtonKind.Primary,
@@ -1016,7 +1047,7 @@ private fun SeriesDetailContent(
                                     } else {
                                         ep
                                     }
-                                    nav.play(source, epWithParent, startAt)
+                                    onPlay(epWithParent, startAt)
                                 },
                             )
                         }
