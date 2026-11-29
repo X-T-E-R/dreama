@@ -2770,8 +2770,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         float viewerDist = viewerDistForClamp;
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
-        // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect.
-        float curVFov = overlayVerticalFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f));
+        // B6a: Exact vertical FOV 2*atan(tan(H/2)*aspect) instead of linear H*aspect, and on a
+        // curved screen the height it is drawn at (overlayPictureVFovDeg)
+        float curVFov = overlayPictureVFovDeg(curFov, view.aspect > 0.1f ? view.aspect : (9.0f / 16.0f),
+                                              view.screenWidth, ctx->screenRadius,
+                                              view.screenCurved, refDist);
         ctx->lastScreenFovDeg = curFov;
         ctx->lastScreenVFovDeg = curVFov;
         // F3/A6: Compute canonical screen-centre elevation & plane pitch relative to (0, 0, 0).

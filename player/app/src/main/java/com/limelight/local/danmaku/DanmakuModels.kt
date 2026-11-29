@@ -514,6 +514,8 @@ object DanmakuDepthMath {
     const val SURROUND_SCREEN_MARGIN_M = 0.4f
     /** Mirrors native `OVERLAY_SURROUND_NEAR_SCREEN_M`: nearer screens show automatic SURROUND as the ABOVE strip. */
     const val SURROUND_NEAR_SCREEN_M = SURROUND_RADIUS_MIN_M + SURROUND_SCREEN_MARGIN_M
+    /** Mirrors native `OVERLAY_SURROUND_NEAR_ENTER_M`: the latch takes the strip only nearer than this. */
+    const val SURROUND_NEAR_ENTER_M = 1.10f
     const val SURROUND_DEFAULT_CENTER_DEG = -28.0f
     const val SURROUND_MIN_CENTER_DEG = -50.0f
     const val SURROUND_SCREEN_CLEARANCE_DEG = 4.0f
@@ -584,6 +586,19 @@ object DanmakuDepthMath {
     fun surroundAutoTooNear(screenDistM: Float): Boolean {
         val d = if (screenDistM > 0.0f) screenDistM else 3.0f
         return d < SURROUND_NEAR_SCREEN_M - 1e-4f
+    }
+
+    /**
+     * Where native's near-screen latch (`overlaySurroundNearStep`) starts, for Kotlin's layout
+     * until native publishes its own: the state saved with the placement ([saved], what native
+     * restores it in), else (none saved) on the band's side unless nearer than
+     * [SURROUND_NEAR_ENTER_M], as the unseeded latch starts.
+     */
+    @JvmStatic
+    fun surroundNearStart(saved: Boolean?, screenDistM: Float): Boolean {
+        if (saved != null) return saved
+        val d = if (screenDistM.isFinite() && screenDistM > 0.0f) screenDistM else 3.0f
+        return d < SURROUND_NEAR_ENTER_M
     }
 
     /**

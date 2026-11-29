@@ -366,7 +366,24 @@ object PaletteStore {
             ),
             danmakuShadowOn = store.getBoolean(KEY_DANMAKU_SHADOW_ON, false),
             debugLiftInsideCap = store.getBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, false),
+            screenNearSaved = readSavedScreenNear(store),
         )
+    }
+
+    /**
+     * The near-screen state saved with the screen's placement (`XrRenderer.saveScreenPose`), read
+     * from the key the local restore reads (the local one, else the streaming one), so Kotlin
+     * starts in the state native restores. Null where none was saved: no placement yet, or one
+     * saved before the state was.
+     */
+    @JvmStatic
+    fun readSavedScreenNear(store: PrefsStore): Boolean? {
+        val saved = store.getString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, null)
+            ?: store.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null)
+            ?: return null
+        val near = FloatArray(3)
+        val ok = ScreenReadout.parseSavedPose(saved, FloatArray(10), BooleanArray(1), FloatArray(4), near)
+        return if (ok && near[2] != 0.0f) near[0] >= 0.5f else null
     }
 
     @JvmStatic

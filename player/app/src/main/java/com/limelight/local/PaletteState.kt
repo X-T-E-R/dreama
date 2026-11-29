@@ -342,6 +342,10 @@ data class GlobalPaletteSettings(
     val danmakuBackingMode: DanmakuBackingMode = DanmakuBackingMode.AUTO,
     val danmakuShadowOn: Boolean = false,
     val debugLiftInsideCap: Boolean = false,
+    // The near-screen state saved with the screen's placement (PaletteStore.readSavedScreenNear;
+    // null where none was): what the automatic band's near-screen fallback starts from until
+    // native publishes its own. The renderer's to save, never saved from here.
+    val screenNearSaved: Boolean? = null,
 ) {
     fun activeDanmakuOverhangDeg(): Float = when (danmakuPosition) {
         DanmakuPosition.CROSS -> dmCrossOverhangDeg
@@ -627,7 +631,8 @@ class PaletteController(
             surroundRadiusM = global.dmSurroundRadiusM,
             screenCurved = effCurved,
             screenRadiusM = screenRadiusM,
-            screenNear = nativeLay?.screenNear,
+            screenNear = nativeLay?.screenNear
+                ?: DanmakuDepthMath.surroundNearStart(global.screenNearSaved, global.screenDistM),
         )
     }
 
@@ -639,7 +644,8 @@ class PaletteController(
             contentPhiDeg = effContent,
             settings = DanmakuSettings.fromGlobalPalette(global),
             screenDistM = global.screenDistM,
-            screenNear = nativeDanmakuLayout?.screenNear,
+            screenNear = nativeDanmakuLayout?.screenNear
+                ?: DanmakuDepthMath.surroundNearStart(global.screenNearSaved, global.screenDistM),
         )
     }
 

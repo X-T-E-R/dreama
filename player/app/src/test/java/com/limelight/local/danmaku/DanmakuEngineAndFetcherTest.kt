@@ -2087,6 +2087,102 @@ class DanmakuEngineAndFetcherTest {
     }
 
     @Test
+    fun nearScreenStartsInTheStateSavedWithThePlacement() {
+        // Third review NIT: native's latch began every session unseeded (the band at 1.15 m) while
+        // Kotlin read its 1.15 m against 1.2 m (the strip), so a saved 1.15 m screen came up as
+        // the strip here and swapped at native's first layout, and one left as the strip came back
+        // as the band. Now the state is saved with the placement, native restores it (native
+        // testSurroundNearLatchSurvivesARestart) and Kotlin's first layout starts from it.
+        assertEquals(1.10f, DanmakuDepthMath.SURROUND_NEAR_ENTER_M, 0f)
+        for (d in floatArrayOf(0.9f, 1.05f, 1.0999f, 1.10f, 1.15f, 1.1999f, 1.3f, 3.0f)) {
+            assertTrue("d=$d", DanmakuDepthMath.surroundNearStart(true, d))
+            assertFalse("d=$d", DanmakuDepthMath.surroundNearStart(false, d))
+            // Nothing saved: where native's unseeded latch starts
+            assertEquals("d=$d", d < 1.10f, DanmakuDepthMath.surroundNearStart(null, d))
+        }
+        assertFalse(DanmakuDepthMath.surroundNearStart(null, 0.0f))
+        assertFalse(DanmakuDepthMath.surroundNearStart(null, Float.NaN))
+
+        var beforeSwaps = 0
+        var afterSwaps = 0
+        for (saved in listOf<Boolean?>(true, false, null)) {
+            for (d in floatArrayOf(1.05f, 1.15f, 1.3f)) {
+                // What native starts in: the saved state, else its unseeded start
+                val nativeNear = saved ?: (d < 1.10f)
+                val wantPos = if (nativeNear) DanmakuPosition.ABOVE else DanmakuPosition.SURROUND
+                val palette = PaletteController(
+                    initialGlobal = GlobalPaletteSettings(
+                        danmakuPosition = DanmakuPosition.SURROUND,
+                        dmAboveRows = 2,
+                        screenDistM = d,
+                        screenNearSaved = saved,
+                    ),
+                )
+                val eng = DanmakuEngine(VirtualClock(0L), deferSlotRelease = true)
+                DanmakuContextSync.syncFromPalette(palette, eng, 1920, 1080, 0.0f, 0.0f, null, 0.0f, null)
+                val palLay = palette.computeCurrentZoneLayout()
+                val engLay = eng.computeZoneLayout()
+                assertEquals("saved=$saved d=$d", wantPos, palLay.effectivePos)
+                assertEquals("saved=$saved d=$d", wantPos, engLay.effectivePos)
+                assertEquals(nativeNear, (engLay.clampMask and XrShared.DANMAKU_CLAMP_SURROUND_NEAR) != 0)
+                val bandsBefore = eng.computeCurrentDepthBands()
+                // Before, Kotlin started from its distance against 1.2 m
+                if (DanmakuDepthMath.surroundAutoTooNear(d) != nativeNear) beforeSwaps++
+
+                // Native's first layout, in the same state: nothing changes position
+                val req = DanmakuSettings.fromGlobalPalette(palette.global)
+                fun nativeOf(near: Boolean) = NativeDanmakuResolvedLayout(
+                    layout = DanmakuDepthMath.resolveZoneLayout(
+                        requestedPos = DanmakuPosition.SURROUND,
+                        screenFovDeg = palette.global.screenFovDeg,
+                        screenVFovDeg = DanmakuDepthMath.verticalFovDeg(palette.global.screenFovDeg, 16.0f / 9.0f),
+                        area = req.area,
+                        fontDeg = req.fontAngularDeg(),
+                        requestedOverhangDeg = req.overhangDeg,
+                        requestedGapDeg = req.gapDeg,
+                        requestedRows = req.rows,
+                        screenDistM = d,
+                        screenNear = near,
+                    ),
+                    liveDrag = false,
+                    reqPos = DanmakuPosition.SURROUND,
+                    reqArea = req.area,
+                    reqRows = req.rows,
+                    reqFontDeg = req.fontAngularDeg(),
+                    reqOverhangDeg = req.overhangDeg,
+                    reqGapDeg = req.gapDeg,
+                    reqSurroundManual = false,
+                    screenNear = near,
+                )
+                eng.applyNativeResolvedLayout(nativeOf(nativeNear))
+                if (eng.computeZoneLayout().effectivePos != engLay.effectivePos) afterSwaps++
+                assertEquals(bandsBefore, eng.computeCurrentDepthBands())
+                palette.nativeDanmakuLayout = nativeOf(nativeNear)
+                if (palette.computeCurrentZoneLayout().effectivePos != palLay.effectivePos) afterSwaps++
+                // Once native has published, its state wins over the saved one
+                eng.applyNativeResolvedLayout(nativeOf(!nativeNear))
+                assertEquals(!nativeNear, eng.computeZoneLayout().effectivePos == DanmakuPosition.ABOVE)
+                palette.nativeDanmakuLayout = nativeOf(!nativeNear)
+                assertEquals(!nativeNear, palette.computeCurrentZoneLayout().effectivePos == DanmakuPosition.ABOVE)
+            }
+        }
+        println("near-screen start against native's first layout: swaps before $beforeSwaps after $afterSwaps")
+        assertTrue(beforeSwaps > 0)
+        assertEquals(0, afterSwaps)
+
+        // What is saved reaches the palette's settings from the prefs (PaletteStore.readGlobal)
+        val pose = "0.0,1.2,-1.15,0.0,0.0,0.0,1.0,1.0,0.0,0.0,1,0.0,1.2,0.0"
+        for ((suffix, want) in listOf(",1,1.15" to true, ",0,1.15" to false, "" to null)) {
+            val store = MapPrefsStore()
+            store.asSharedPreferences().edit()
+                .putString(com.limelight.preferences.PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, pose + suffix)
+                .apply()
+            assertEquals("suffix=$suffix", want, PaletteStore.readGlobal(store).screenNearSaved)
+        }
+        assertNull(PaletteStore.readGlobal(MapPrefsStore()).screenNearSaved)
+    }
+
+    @Test
     fun automaticSurroundBandInFrontOfNearScreenFallsBackToAboveStripLikeNative() {
         // The automatic band keeps its 0.8 m minimum radius, so in front of a screen nearer than
         // 1.2 m it would sit less than the 0.4 m margin in front of the picture (behind it below

@@ -377,7 +377,12 @@
 // placement reads its cog Tilt against it (FACE_REF_VALUES in all)
 #define IN_POSE_FACE_REF (IN_SUBTITLE_BELOW_RESERVE_TENTHS + 1)
 #define FACE_REF_VALUES 3
-#define IN_SLOTS    (IN_POSE_FACE_REF + FACE_REF_VALUES)
+// The near-screen latch the placement is in (1 the strip, 0 the band) and the distance it reads
+// (metres, where the screen was put), handed back with the pose so a restored screen starts in
+// the same state (overlaySurroundNearSave; NEAR_VALUES in all)
+#define IN_POSE_NEAR (IN_POSE_FACE_REF + FACE_REF_VALUES)
+#define NEAR_VALUES 2
+#define IN_SLOTS    (IN_POSE_NEAR + NEAR_VALUES)
 
 #define STICK_BADGE_TEX_SIZE 256
 #define STICK_BADGE_LIMIT_FAR 1

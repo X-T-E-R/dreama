@@ -283,6 +283,18 @@ public final class ScreenReadout {
      */
     public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch,
                                          float[] faceRef, int faceRefOffset) {
+        return formatSavedPose(src, offset, hasExplicitPitch, faceRef, faceRefOffset, null, 0);
+    }
+
+    /**
+     * The same, followed after the face reference by the near-screen state the placement is in
+     * (field 15: 1 the strip, 0 the band) and the distance it reads (field 16, metres: where the
+     * screen was put), so a restored screen starts in the same state. Left out with the face
+     * reference, or when null or not usable.
+     */
+    public static String formatSavedPose(float[] src, int offset, boolean hasExplicitPitch,
+                                         float[] faceRef, int faceRefOffset,
+                                         float[] near, int nearOffset) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 10; i++) {
             if (i > 0) sb.append(',');
@@ -297,6 +309,12 @@ public final class ScreenReadout {
             if (finite) {
                 for (int i = 0; i < 3; i++) {
                     sb.append(',').append(faceRef[faceRefOffset + i]);
+                }
+                if (near != null && near.length >= nearOffset + 2
+                        && Float.isFinite(near[nearOffset]) && Float.isFinite(near[nearOffset + 1])
+                        && near[nearOffset + 1] > 0.0f) {
+                    sb.append(',').append(near[nearOffset] >= 0.5f ? '1' : '0');
+                    sb.append(',').append(near[nearOffset + 1]);
                 }
             }
         }
@@ -318,6 +336,16 @@ public final class ScreenReadout {
      */
     public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch,
                                          float[] outFaceRef) {
+        return parseSavedPose(saved, outPose, outHasExplicitPitch, outFaceRef, null);
+    }
+
+    /**
+     * The same, also reading the near-screen state and its distance (fields 15-16) into
+     * outNear[0..1], with outNear[2] set to 1 when they were there and 0 when not (a pose saved by
+     * an earlier build, or malformed fields, still parses, without them).
+     */
+    public static boolean parseSavedPose(String saved, float[] outPose, boolean[] outHasExplicitPitch,
+                                         float[] outFaceRef, float[] outNear) {
         if (saved == null || outPose == null || outPose.length < 10) {
             return false;
         }
@@ -352,6 +380,22 @@ public final class ScreenReadout {
                     }
                 } catch (NumberFormatException e) {
                     // The pose itself is good: restore it against the origin
+                }
+            }
+        }
+        if (outNear != null && outNear.length >= 3) {
+            outNear[2] = 0.0f;
+            if (parts.length >= 16) {
+                try {
+                    String state = parts[14].trim();
+                    float d = Float.parseFloat(parts[15]);
+                    if (("0".equals(state) || "1".equals(state)) && Float.isFinite(d) && d > 0.0f) {
+                        outNear[0] = "1".equals(state) ? 1.0f : 0.0f;
+                        outNear[1] = d;
+                        outNear[2] = 1.0f;
+                    }
+                } catch (NumberFormatException e) {
+                    // The pose itself is good: the latch starts unseeded, as for an earlier build's
                 }
             }
         }

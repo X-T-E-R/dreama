@@ -770,6 +770,17 @@ float overlayVerticalFovDeg(float hFovDeg, float heightOverWidth) {
     return 2.0f * atanf(tanf(degToRad(h * 0.5f)) * ratio) * (180.0f / (float)M_PI);
 }
 
+float overlayPictureVFovDeg(float hFovDeg, float heightOverWidth, float screenWidth,
+                            float screenRadius, int screenCurved, float distM) {
+    if (!screenCurved || screenRadius <= 1e-4f || screenWidth <= 1e-4f || distM <= 1e-4f) {
+        return overlayVerticalFovDeg(hFovDeg, heightOverWidth);
+    }
+    float ratio = heightOverWidth > 0.05f ? heightOverWidth : (9.0f / 16.0f);
+    float drawnH = screenWidth * ratio * cylinderFit(screenWidth, screenRadius);
+    float v = 2.0f * atanf(0.5f * drawnH / distM) * (180.0f / (float)M_PI);
+    return clampf(v, 1.0f, 170.0f);
+}
+
 int overlayShouldInitDanmakuGl(int wantEnabled, int outlineMode) {
     (void)outlineMode;
     return wantEnabled ? 1 : 0;
@@ -1991,6 +2002,31 @@ int overlaySurroundNearStep(int* latched, int* seeded, float placedDistM) {
         *latched = 1;
     }
     return *latched;
+}
+
+void overlaySurroundNearSave(int latched, int seeded, float setDistM, float* out) {
+    if (out == NULL) {
+        return;
+    }
+    int n = latched;
+    int sd = seeded;
+    out[0] = (float)overlaySurroundNearStep(&n, &sd, setDistM);
+    out[1] = setDistM;
+}
+
+int overlaySurroundNearRestore(const float* saved, XrPosef screenPose, ScreenSetDist* stamp,
+                               int* latched, int* seeded) {
+    if (saved == NULL || !isfinite(saved[0]) || !isfinite(saved[1]) || !(saved[1] > 0.0f)) {
+        return 0;
+    }
+    screenSetDistStamp(stamp, screenPose, saved[1]);
+    if (latched != NULL) {
+        *latched = saved[0] >= 0.5f ? 1 : 0;
+    }
+    if (seeded != NULL) {
+        *seeded = 1;
+    }
+    return 1;
 }
 
 float overlaySurroundMaxCenterElevForAzimuth(float maxTopWorldElevDeg,
@@ -4317,7 +4353,7 @@ static void accumBandFootprintAtYaw(AvoidFootprint* fp, float headYawRad, int fu
 
 float overlaySurroundAvoidYawHalfRangeDeg(float screenFovDeg) {
     float S = isfinite(screenFovDeg) && screenFovDeg > 1.0f ? screenFovDeg : 50.0f;
-    return clampf(0.5f * S + 0.5f * OVERLAY_HEADSET_HFOV_DEG, 0.0f,
+    return clampf(0.5f * S + OVERLAY_SURROUND_AVOID_FIELD_HALF_DEG, 0.0f,
                   OVERLAY_SURROUND_AVOID_YAW_RANGE_MAX_DEG);
 }
 
@@ -4421,8 +4457,8 @@ static void computeDanmakuAvoidanceForScreenInternal(
         // screen at a 45 deg turn with the band at -26. With the band following the head
         // (overlayDanmakuAvoidanceCacheSetBandFollowsHead) the footprint is the union, over every
         // head yaw from which any of the screen can be in view (overlaySurroundAvoidYawHalfRangeDeg
-        // either side of it), of the part of the band that yaw has in its field (half
-        // OVERLAY_HEADSET_HFOV_DEG either side; what the band does on a part of the screen out of
+        // either side of it), of the part of the band that yaw has in its field
+        // (OVERLAY_SURROUND_AVOID_FIELD_HALF_DEG either side; what the band does on a part of the screen out of
         // view cannot be seen over anything, and counted it would reach +21.5 deg on that screen,
         // past the picture's top). It is fixed for as long as the screen, band and subtitles stay
         // where they are, so nothing that avoids it moves when the head turns. A band edge below
@@ -4439,7 +4475,7 @@ static void computeDanmakuAvoidanceForScreenInternal(
         }
         else {
             float half = degToRad(overlaySurroundAvoidYawHalfRangeDeg(S));
-            float view = degToRad(0.5f * OVERLAY_HEADSET_HFOV_DEG);
+            float view = degToRad(OVERLAY_SURROUND_AVOID_FIELD_HALF_DEG);
             fp.viewCut = 1;
             fp.viewHalfRad = view;
             accumBandFootprintAtYaw(&fp, screenYawRad, 1, -1);
@@ -4465,6 +4501,39 @@ static void computeDanmakuAvoidanceForScreenInternal(
             float grid = degToRad(OVERLAY_SURROUND_AVOID_YAW_GRID_DEG);
             for (float y = screenYawRad - half + grid; y < screenYawRad + half - 1e-4f; y += grid) {
                 accumBandFootprintAtYaw(&fp, y, 0, -1);
+            }
+            // A rolled screen's sides lean, so where the footprint's top (bottom) meets a side is
+            // that far off its middle in yaw: the side columns again at those heights, where the
+            // field's edge meets them (0.2 deg short at the top of a 70 deg screen rolled 8 deg
+            // with the 70 deg field)
+            if (fp.any) {
+                float edgeY[2] = { dRef * tanf(degToRad(clampf(fp.relTop, -80.0f, 80.0f))),
+                                   dRef * tanf(degToRad(clampf(fp.relBot, -80.0f, 80.0f))) };
+                for (int yi = 0; yi < 2; yi++) {
+                    avoidFootprintColumns(&fp, edgeY[yi]);
+                    for (int si = 0; si < 2; si++) {
+                        int i = si ? AVOID_COLUMNS - 1 : 0;
+                        if (!fp.colOk[i]) {
+                            continue;
+                        }
+                        for (int k = -1; k <= 1; k += 2) {
+                            float y = fp.colYawRad[i] + (float)k * view;
+                            if (fabsf(wrapAngleRad(y - screenYawRad)) <= half + 1e-4f) {
+                                accumBandFootprintAtYaw(&fp, y, 1, -1);
+                            }
+                        }
+                    }
+                }
+            }
+            // A head off the anchor sees the band cross the screen off where it does from it
+            if (fp.any) {
+                float sh = OVERLAY_SURROUND_AVOID_HEAD_SHIFT_M;
+                float rB = surroundEffectiveRadiusM(layout, dRef);
+                float m = fabsf(radToDeg(atanf(sh / rB) - atanf(sh / dRef)));
+                fp.relTop = fminf(fp.relTop + m, 85.0f);
+                fp.relBot = fmaxf(fp.relBot - m, -85.0f);
+                fp.worldTop = fminf(fp.worldTop + m, 90.0f);
+                fp.worldBot = fmaxf(fp.worldBot - m, -90.0f);
             }
         }
         anyOverlap = fp.any;
@@ -6461,12 +6530,14 @@ void overlayComputeSubtitleScreenContext(XrPosef screenPose, int headLocked, int
     //    a level centered head-locked screen yields (0, 0), while a tilted one reports its real pitch.
     // 2. In world-locked mode, use canonical placement origin (0, 0, 0) matching danmakuRenderEyes
     //    so standing/sitting taller never shifts screenCenterElevDeg negative and hoists subtitles.
-    // 3. Use exact overlayVerticalFovDeg instead of linear curFov * aspect.
+    // 3. Use the picture's exact vertical angle as drawn (overlayPictureVFovDeg, curved too)
+    //    instead of linear curFov * aspect.
     float effAspect = aspect > 0.1f ? aspect : (9.0f / 16.0f);
     float dist = placedDistM >= 0.25f ? placedDistM
             : overlayViewerDistM(screenPose, headLocked, roomOn, headPos);
     float curFov = screenFovFromPlacement(screenWidth, dist, screenRadius, screenCurved);
-    float vFov = overlayVerticalFovDeg(curFov, effAspect);
+    float vFov = overlayPictureVFovDeg(curFov, effAspect, screenWidth, screenRadius, screenCurved,
+                                       dist);
     float centerElev = 0.0f;
     float pitchDeg = 0.0f;
     {
@@ -6543,6 +6614,8 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
     int canPlaceBelow = (availBelow >= gapDeg + slotH - 1e-3f) ? 1 : 0;
     float placedTop = normalTop;
     int avoidState = 0;
+    // A manual band took the slot and under it was too deep: inside first, above last
+    int bandFallback = 0;
     float occTop = cfg->belowDanmakuOccTopRelDeg;
     float occBot = cfg->belowDanmakuOccBotRelDeg;
     if (occTop < occBot) {
@@ -6563,9 +6636,13 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
                 underTop = normalTop;
             }
             float underSlotBot = underTop - slotH;
+            float underMinRel = fmaxf(minBotRel,
+                                      computeScreenPlaneRelLimitDeg(elev, pitch,
+                                                                    OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT,
+                                                                    0));
             float minAllowBot = (prevState == 2)
-                    ? (minBotRel + OVERLAY_SUBTITLE_BELOW_FALLBACK_HYST_DEG)
-                    : (minBotRel - 1e-3f);
+                    ? (underMinRel + OVERLAY_SUBTITLE_BELOW_FALLBACK_HYST_DEG)
+                    : (underMinRel - 1e-3f);
             if (underSlotBot >= minAllowBot) {
                 placedTop = underTop;
                 avoidState = 1;
@@ -6573,6 +6650,7 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
             else {
                 canPlaceBelow = 0;
                 avoidState = 2;
+                bandFallback = 1;
             }
         }
     }
@@ -6592,13 +6670,37 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
         out->belowReserveDeg = cfg->active ? (picBot - out->slotBotElevDeg) : 0.0f;
     }
     else {
+        // Inside the picture's lower edge (T8), lifted clear of a manual band reaching in
+        float basePosDeg = (cfg->inPicturePosDeg > 0.1f)
+                ? clampf(cfg->inPicturePosDeg, 1.0f, 12.0f) : 2.0f;
+        float inPicPos = basePosDeg * stripScale;
+        float inPicBot = picBot + inPicPos;
+        float maxInPicBot = picTop - contentH;
+        int insideClear = 1;
+        if (cfg->belowDanmakuOccActive
+                && inPicBot < occTop + gapDeg && inPicBot + contentH > occBot - gapDeg) {
+            float lifted = occTop + gapDeg;
+            if (lifted <= maxInPicBot) {
+                inPicBot = lifted;
+            }
+            else {
+                insideClear = 0;
+            }
+        }
+        if (inPicBot > maxInPicBot) {
+            inPicBot = maxInPicBot;
+        }
+        if (inPicBot < picBot) {
+            inPicBot = picBot;
+        }
         // No room below (-50 deg world limit) -> try ABOVE screen (and above ABOVE danmaku strip
         // if present) within +55 deg world elevation limit (OVERLAY_SUBTITLE_ABOVE_MAX_TOP, T8).
+        // Put out of the slot by a manual band, above only when inside cannot clear it.
         float anchorBot = cfg->aboveDanmakuActive
                 ? (cfg->aboveDanmakuTopElevDeg + gapDeg)
                 : (picTop + gapDeg);
         float neededAboveH = slotH > contentH ? slotH : contentH;
-        if (anchorBot + neededAboveH <= maxTopRel + 1e-3f) {
+        if ((!bandFallback || !insideClear) && anchorBot + neededAboveH <= maxTopRel + 1e-3f) {
             out->placedBelow = 0;
             out->fallbackAbove = 1;
             out->fallbackInside = 0;
@@ -6613,25 +6715,8 @@ void overlayResolveSubtitleBelowPlacement(const OverlaySubtitlePlacementConfig* 
             out->belowReserveDeg = 0.0f;
         }
         else {
-            // T8: Both below (-50 deg) and above (+55 deg) limits exceeded -> fall back to in-picture bottom!
-            float basePosDeg = (cfg->inPicturePosDeg > 0.1f)
-                    ? clampf(cfg->inPicturePosDeg, 1.0f, 12.0f) : 2.0f;
-            float inPicPos = basePosDeg * stripScale;
-            float inPicBot = picBot + inPicPos;
-            float maxInPicBot = picTop - contentH;
-            if (cfg->belowDanmakuOccActive
-                    && inPicBot < occTop + gapDeg && inPicBot + contentH > occBot - gapDeg) {
-                float lifted = occTop + gapDeg;
-                if (lifted <= maxInPicBot) {
-                    inPicBot = lifted;
-                }
-            }
-            if (inPicBot > maxInPicBot) {
-                inPicBot = maxInPicBot;
-            }
-            if (inPicBot < picBot) {
-                inPicBot = picBot;
-            }
+            // T8: Both below (-50 deg) and above (+55 deg) limits exceeded -> fall back to in-picture
+            // bottom! (or put out of the slot by a manual band, inside first)
             out->placedBelow = 0;
             out->fallbackAbove = 0;
             out->fallbackInside = 1;
@@ -6746,8 +6831,13 @@ int overlayComputeSubtitlePlaneSurface(XrPosef screenPose, float screenWidth, fl
                                0.12f, 1.0f);
     float yTopLocal;
     if (lay->placedBelow) {
+        // Where it was solved, as eased (contentTopElevDeg: under a manual band, or gliding
+        // there), never above the drawn edge less the gap. Before, it was always drawn at the
+        // edge, so a subtitle solved under the band was drawn on it (6.8 deg deep at 70 deg)
         float botEdgeRad = atanf(-(drawnH * 0.5f) / d);
-        float topRad = clampf(botEdgeRad - gapRad, degToRad(-82.0f), degToRad(82.0f));
+        float topRad = fminf(degToRad(clampf(lay->contentTopElevDeg, -82.0f, 82.0f)),
+                             botEdgeRad - gapRad);
+        topRad = clampf(topRad, degToRad(-82.0f), degToRad(82.0f));
         yTopLocal = d * tanf(topRad);
     }
     else if (lay->fallbackAbove) {

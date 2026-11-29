@@ -616,9 +616,9 @@ void screenRestorePoseOrientation(XrPosef* pose, Vec3 refPos, int faceActive,
 // Puts back a saved placement exactly as it was last seen: the saved orientation is kept (a
 // drag squares the screen to the live head, so re-aiming it at the origin would swing it
 // round on every launch). Only the cog Tilt offset is read back, against the point it was
-// squared to (outFaceRef): the saved one when hasFaceRef, otherwise the origin, which is what
-// every placement saved without one faced. Legacy data without the explicit pitch flag is
-// re-derived as before (screenRestorePoseOrientation). Nothing changes with faceActive 0.
+// squared to (outFaceRef), saved with it. A placement saved without one (by main, with or
+// without the explicit pitch flag) is restored exactly as main does: re-aimed at the origin
+// (screenRestorePoseOrientation), the reference the origin. Nothing changes with faceActive 0.
 void screenRestoreSavedPose(XrPosef* pose, int faceActive, int hasExplicitPitch,
                             int hasFaceRef, Vec3 savedFaceRef, float maxTiltRad,
                             float* outTiltOffsetRad, Vec3* outFaceRef);
@@ -648,7 +648,11 @@ void screenGrabMoveStep(int grabByGaze, XrPosef grabScreen, XrPosef grabAim, XrP
                         Vec3 carry, float grabScale, Vec3 headPos,
                         float grabPitch, float grabRoll,
                         XrPosef* ioScreenPose, float* ioPlacedDistM);
-void screenGrabMoveFinish(XrPosef screenPose, float* ioPlacedDistM);
+// The finish also stamps where the screen was put (ioSetDist, may be NULL) as its distance from
+// the head it was let go at: what the stick's readout starts from there, and so what the
+// near-screen latch reads, rather than the origin's, off by as much as the head is off it.
+void screenGrabMoveFinish(XrPosef screenPose, Vec3 head, float* ioPlacedDistM,
+                          ScreenSetDist* ioSetDist);
 
 // How a dragged screen is turned while it moves and once it is let go.
 // Local playback outside a room squares the screen up to the live head with no
@@ -668,16 +672,24 @@ int screenDragOrientMode(int localMedia, int inRoom, int faceViewerPref);
 // Rotate, a head that moved since it was placed) takes to ease out, so the grab
 // never snaps it square. Smoothstep, so it leaves and lands at rest (待头显验证).
 #define SCREEN_LEVEL_EASE_NS 300000000LL
-// The drag turns the screen by the aim's own step each frame (the least rotation taking last
-// frame's ray to this one's), so it can never move faster than the aim, over the poles or
-// beside them. Away from the poles that turn is drawn toward the turret's (heading about world
-// up, then elevation, so horizontal stays horizontal and a loop of the aim comes back to where
-// it began), by at most SCREEN_LEVEL_TURN_PULL of the step: from no pull with the aim within
-// SCREEN_LEVEL_TURN_POLE_LO (sin 10 deg) of straight up or down, to the whole pull past
-// SCREEN_LEVEL_TURN_POLE_HI (sin 25 deg). A screen never moves more than 1.4 times the aim's arc.
+// The drag turns the screen as the turret turns (heading about world up, then elevation, so
+// horizontal stays horizontal and wherever the aim goes and comes back the screen comes back
+// with it), the reading of it (on this side of the pole or over it) nearer the turn so far.
+// Near the poles, where the turret's heading swings round, the turn is instead carried by the
+// aim's own step each frame (the least rotation taking last frame's ray to this one's), so it
+// never moves faster than the aim there: carried alone with the aim within
+// SCREEN_LEVEL_TURN_POLE_LO (sin 10 deg) of straight up or down, stepping as the turret steps
+// past SCREEN_LEVEL_TURN_POLE_HI (sin 19.5 deg, so up to 70 deg elevation every drag is the
+// turret's), blended in between (smoothstep, the turret's
+// twist about the ray added in part). What carrying it near a pole leaves between the turn and
+// the turret (a pass 6 deg beside the pole, about 30 deg about the ray) is drawn in by at most
+// SCREEN_LEVEL_TURN_PULL of each step after; a drag that never goes near a pole is the turret's
+// throughout. Before, carried everywhere and only drawn toward the turret by that 0.4, a grab
+// off the screen centre twisted away as the aim swept sideways high up (a 90 deg round trip at
+// 50 deg left the centre 214 mm off).
 #define SCREEN_LEVEL_TURN_PULL    0.4f
 #define SCREEN_LEVEL_TURN_POLE_LO 0.1736f
-#define SCREEN_LEVEL_TURN_POLE_HI 0.4226f
+#define SCREEN_LEVEL_TURN_POLE_HI 0.3338f
 // The heading the screen squares up with follows the head's bearing from it at no more than
 // SCREEN_LEVEL_YAW_RATE (600 deg/s), and is held while the head is within
 // SCREEN_LEVEL_YAW_HOLD_IN (sin 6 deg) of straight below or above it, until it is past
@@ -746,7 +758,8 @@ void screenLevelBegin(ScreenLevel* s, int mode, XrPosef screen, XrQuaternionf gr
 XrQuaternionf screenLevelOrient(ScreenLevel* s, Vec3 pos, Vec3 head, float fallbackYaw,
                                 int64_t nowNs);
 // The hand let go with the screen at `pose`, the head at `head`. Says whether
-// the ease is still running and needs screenLevelSettle each frame.
+// the ease or the turn toward the head's bearing is still running and needs
+// screenLevelSettle each frame (which says when it lands, to save that pose).
 int screenLevelRelease(ScreenLevel* s, XrPosef pose, Vec3 head);
 // Runs the rest of the ease after the release. Returns 1 on the frame it lands,
 // when the pose is worth saving again.

@@ -321,7 +321,9 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_SCREEN_PITCH_TENTHS + 1, XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS)
         assertEquals(XrShared.IN_SUBTITLE_BELOW_RESERVE_TENTHS + 1, XrShared.IN_POSE_FACE_REF)
         assertEquals(3, XrShared.FACE_REF_VALUES)
-        assertEquals(XrShared.IN_POSE_FACE_REF + XrShared.FACE_REF_VALUES, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_POSE_FACE_REF + XrShared.FACE_REF_VALUES, XrShared.IN_POSE_NEAR)
+        assertEquals(2, XrShared.NEAR_VALUES)
+        assertEquals(XrShared.IN_POSE_NEAR + XrShared.NEAR_VALUES, XrShared.IN_SLOTS)
         assertEquals(256, XrShared.STICK_BADGE_TEX_SIZE)
         assertEquals(1, XrShared.STICK_BADGE_LIMIT_FAR)
         assertEquals(2, XrShared.STICK_BADGE_LIMIT_NEAR)
@@ -652,6 +654,76 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(11, ScreenReadout.formatSavedPose(pose, 0, true, nanRef, 0).split(",").size)
         assertEquals(11, ScreenReadout.formatSavedPose(pose, 0, true, null, 0).split(",").size)
         assertEquals(ScreenReadout.formatSavedPose(pose, 0, true), ScreenReadout.formatSavedPose(pose, 0, true, null, 0))
+    }
+
+    @Test
+    fun savedPoseCarriesItsNearScreenStateAndOlderPosesStillParse() {
+        // The near-screen latch and the distance it reads, saved after the face reference
+        // (fields 15-16) so a restored screen and Kotlin's first layout start in the state it
+        // was left in; anything older or malformed parses without them
+        val pose = floatArrayOf(0.1f, 1.2f, -1.15f, 0.0f, 0.2f, 0.0f, 0.98f, 1.4f, 0.0f, 0.0f)
+        val ref = floatArrayOf(0.15f, 1.6f, -0.02f)
+        for ((state, dist) in listOf(1.0f to 1.15f, 0.0f to 1.15f, 1.0f to 1.0499f, 0.0f to 3.7f)) {
+            val near = floatArrayOf(7.0f, state, dist)
+            val encoded = ScreenReadout.formatSavedPose(pose, 0, true, ref, 0, near, 1)
+            assertEquals(16, encoded.split(",").size)
+            val outPose = FloatArray(10)
+            val outRef = FloatArray(4)
+            val outNear = FloatArray(3)
+            assertTrue(ScreenReadout.parseSavedPose(encoded, outPose, BooleanArray(1), outRef, outNear))
+            for (i in 0 until 10) assertEquals(pose[i], outPose[i], 0f)
+            assertEquals(1.0f, outRef[3], 0f)
+            assertEquals(state, outNear[0], 0f)
+            assertEquals(dist, outNear[1], 0f)
+            assertEquals(1.0f, outNear[2], 0f)
+            // The four-argument parse reads the same pose and reference
+            val outRef4 = FloatArray(4)
+            assertTrue(ScreenReadout.parseSavedPose(encoded, FloatArray(10), BooleanArray(1), outRef4))
+            assertEquals(outRef.toList(), outRef4.toList())
+            // As the palette reads it: the local key, else the streaming one
+            val local = MapPrefsStore()
+            local.asSharedPreferences().edit()
+                .putString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, encoded).apply()
+            assertEquals(state >= 0.5f, com.limelight.local.PaletteStore.readSavedScreenNear(local))
+            val stream = MapPrefsStore()
+            stream.asSharedPreferences().edit()
+                .putString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, encoded).apply()
+            assertEquals(state >= 0.5f, com.limelight.local.PaletteStore.readSavedScreenNear(stream))
+        }
+        // Not written without the face reference before it, or when not usable
+        val near = floatArrayOf(1.0f, 1.15f)
+        assertEquals(11, ScreenReadout.formatSavedPose(pose, 0, true, null, 0, near, 0).split(",").size)
+        assertEquals(11, ScreenReadout.formatSavedPose(pose, 0, true, floatArrayOf(Float.NaN, 0f, 0f), 0, near, 0).split(",").size)
+        for (bad in listOf(floatArrayOf(Float.NaN, 1.15f), floatArrayOf(1.0f, 0.0f), floatArrayOf(1.0f, Float.NaN),
+                           floatArrayOf(1.0f, -1.0f), floatArrayOf(1.0f))) {
+            assertEquals(14, ScreenReadout.formatSavedPose(pose, 0, true, ref, 0, bad, 0).split(",").size)
+        }
+        assertEquals(ScreenReadout.formatSavedPose(pose, 0, true, ref, 0),
+                     ScreenReadout.formatSavedPose(pose, 0, true, ref, 0, null, 0))
+        // Saved by an earlier build, or malformed: the pose and reference still parse, without it
+        val base = "0.1,1.2,-1.15,0.0,0.2,0.0,0.98,1.4,0.0,0.0"
+        for (old in listOf(base, "$base,1", "$base,1,0.15,1.6,-0.02", "$base,1,0.15,1.6,-0.02,1",
+                           "$base,1,0.15,1.6,-0.02,2,1.15", "$base,1,0.15,1.6,-0.02,1,x",
+                           "$base,1,0.15,1.6,-0.02,1,NaN", "$base,1,0.15,1.6,-0.02,1,0",
+                           "$base,1,0.15,1.6,-0.02,1,-1.15", "$base,1,0.15,1.6,-0.02,x,1.15")) {
+            val p = FloatArray(10)
+            val n = floatArrayOf(5f, 5f, 5f)
+            assertTrue(old, ScreenReadout.parseSavedPose(old, p, BooleanArray(1), FloatArray(4), n))
+            assertEquals(old, 0.0f, n[2], 0f)
+            assertEquals(1.2f, p[1], 0f)
+            val store = MapPrefsStore()
+            store.asSharedPreferences().edit()
+                .putString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, old).apply()
+            assertNull(old, com.limelight.local.PaletteStore.readSavedScreenNear(store))
+        }
+        // The local key wins over the streaming one, as the local restore reads them
+        val both = MapPrefsStore()
+        both.asSharedPreferences().edit()
+            .putString(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING, "$base,1,0.15,1.6,-0.02,0,1.15")
+            .putString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, "$base,1,0.15,1.6,-0.02,1,1.15")
+            .apply()
+        assertEquals(false, com.limelight.local.PaletteStore.readSavedScreenNear(both))
+        assertNull(com.limelight.local.PaletteStore.readSavedScreenNear(MapPrefsStore()))
     }
 
     @Test

@@ -1056,6 +1056,12 @@ void recentreScreen(XrCtx* ctx) {
           ctx->headLockedPref);
 }
 
+// A move or sphere drag let go, from the head where it is now (screenGrabMoveFinish)
+static void grabMoveFinished(XrCtx* ctx) {
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    screenGrabMoveFinish(ctx->screenPose, head, &ctx->screenPlacedDistM, &ctx->screenSetDist);
+}
+
 // Handed back only when a grab ends, so preferences are written once per move
 // rather than every frame of it
 static void writeInputPose(XrCtx* ctx, float* out) {
@@ -1077,6 +1083,12 @@ static void writeInputPose(XrCtx* ctx, float* out) {
     out[IN_POSE_FACE_REF + 0] = ctx->screenFaceRef.x;
     out[IN_POSE_FACE_REF + 1] = ctx->screenFaceRef.y;
     out[IN_POSE_FACE_REF + 2] = ctx->screenFaceRef.z;
+    // The near-screen state the placement is in and the distance it reads, as xr_layers.c and
+    // the danmaku read them, so it comes back in the same state (and Kotlin starts in it)
+    float setDistM = screenSetDistRead(roomPlaced(ctx) > 0 ? NULL : &ctx->screenSetDist,
+                                       ctx->screenPose);
+    overlaySurroundNearSave(ctx->danmaku.screenNear, ctx->danmaku.screenNearSeeded, setDistM,
+                            &out[IN_POSE_NEAR]);
 }
 
 // How far along the half diagonal to the held corner a point on the picture
@@ -1207,7 +1219,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         if (!stillHeld || !stillThere) {
             // M1/T1: Refresh placed distance from origin on move-bar release
             if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
-                screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+                grabMoveFinished(ctx);
                 // Whatever is left of the ease square finishes after the
                 // release, toward the head where it is now
                 Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
@@ -1694,7 +1706,7 @@ static void releaseInput(XrCtx* ctx, float* out) {
     }
     if (ctx->grabMode != 0) {
         if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
-            screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+            grabMoveFinished(ctx);
         }
         // Dropping focus mid grab has to count as letting go, or the
         // anchor is stale when focus comes back and the screen jumps
@@ -2158,7 +2170,7 @@ static void setHandsLocked(XrCtx* ctx, int locked, const char* from) {
                 // Let go like a release: what is left of the ease square
                 // finishes toward the head, rather than the roll and tilt of
                 // this frame of it staying for good
-                screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+                grabMoveFinished(ctx);
                 Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
                 screenLevelRelease(&ctx->screenLevel, ctx->screenPose, headNow);
             }
@@ -4460,7 +4472,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         }
     }
     else if (ctx->grabMode == GRAB_SPHERE) {
-        screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+        grabMoveFinished(ctx);
         screenLevelRelease(&ctx->screenLevel, ctx->screenPose, head);
         ctx->grabMode = GRAB_NONE;
         if (!res.adjustStarted && !res.adjustActive && !res.adjustUndone) {
@@ -4730,7 +4742,7 @@ static void padPutPanelsAway(XrCtx* ctx, float* out) {
     }
     if (ctx->grabMode != GRAB_NONE) {
         if (ctx->grabMode == GRAB_MOVE || ctx->grabMode == GRAB_SPHERE) {
-            screenGrabMoveFinish(ctx->screenPose, &ctx->screenPlacedDistM);
+            grabMoveFinished(ctx);
             Vec3 headNow = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
             screenLevelRelease(&ctx->screenLevel, ctx->screenPose, headNow);
         }
@@ -5304,7 +5316,8 @@ JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, jobject thiz,
                                                                 jlong handle, jfloatArray poseArr,
                                                                 jboolean hasExplicitPitch,
-                                                                jfloatArray faceRefArr) {
+                                                                jfloatArray faceRefArr,
+                                                                jfloatArray nearArr) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || poseArr == NULL) {
         return;
@@ -5335,8 +5348,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     {
         // The pose comes back exactly as it was last seen. The cog Tilt offset is read against
         // the point it was squared to, saved with it, so the first Height or Tilt nudge after a
-        // restart does not swing it. Legacy data without the explicit pitch flag (R8) is
-        // re-derived against the origin as before.
+        // restart does not swing it. A pose saved without that point (by an earlier build) is
+        // restored exactly as those did: re-aimed at the origin.
         int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
         float ref[FACE_REF_VALUES] = { 0.0f, 0.0f, 0.0f };
@@ -5353,6 +5366,18 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     ctx->screenWidth = p[7];
     ctx->screenRadius = p[8];
     ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+    {
+        // Where it was put and the near-screen state it was in, saved with it: the latch goes
+        // on reading the distance the user set rather than the origin's, from the state it was
+        // left in, so a screen at 1.15 m comes back as the band or the strip it went as
+        float nv[NEAR_VALUES] = { 0.0f, 0.0f };
+        int hasNear = nearArr != NULL && (*env)->GetArrayLength(env, nearArr) >= NEAR_VALUES;
+        if (hasNear) {
+            (*env)->GetFloatArrayRegion(env, nearArr, 0, NEAR_VALUES, nv);
+        }
+        overlaySurroundNearRestore(hasNear ? nv : NULL, ctx->screenPose, &ctx->screenSetDist,
+                                   &ctx->danmaku.screenNear, &ctx->danmaku.screenNearSeeded);
+    }
     ctx->danmaku.surroundReanchorPending = 1;
     ctx->placementValid = 1;
     ctx->poseNeedsCurveMigration = 1;

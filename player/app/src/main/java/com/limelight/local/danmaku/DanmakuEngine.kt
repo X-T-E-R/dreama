@@ -75,6 +75,9 @@ class DanmakuEngine(
     private var screenRadiusM: Float = 0.0f
     private var belowTopOffsetDeg: Float = 0.0f
     private var nativeResolvedLayout: NativeDanmakuResolvedLayout? = null
+    // The near-screen state saved with the placement (GlobalPaletteSettings.screenNearSaved),
+    // what the layout starts from until native publishes its own
+    private var screenNearSaved: Boolean? = null
     private var lastAdoptedNativePos: DanmakuPosition? = null
     private var lastAdoptedNativeRows: Int = 0
     private var lastAdoptedAutoSurroundRows: Int = 0
@@ -227,7 +230,8 @@ class DanmakuEngine(
             surroundRadiusM = settings.surroundRadiusM,
             screenCurved = screenCurved,
             screenRadiusM = screenRadiusM,
-            screenNear = nativeResolvedLayout?.screenNear,
+            screenNear = nativeResolvedLayout?.screenNear
+                ?: DanmakuDepthMath.surroundNearStart(screenNearSaved, screenDistM),
         )
     }
 
@@ -645,6 +649,7 @@ class DanmakuEngine(
             screenRadiusM = screenRadiusM,
             screenPitchDeg = screenPitchDeg,
             belowTopOffsetDeg = belowTopOffsetDeg,
+            screenNearSaved = global.screenNearSaved,
         )
     }
 
@@ -665,6 +670,7 @@ class DanmakuEngine(
         screenRadiusM: Float = this.screenRadiusM,
         screenPitchDeg: Float? = this.screenPitchDeg,
         belowTopOffsetDeg: Float = this.belowTopOffsetDeg,
+        screenNearSaved: Boolean? = this.screenNearSaved,
     ) {
         val prevMetrics = computeLayoutMetrics()
         val wasUsingPreviewClock = usingPreviewClock
@@ -680,6 +686,7 @@ class DanmakuEngine(
             || abs(screenRadiusM - this.screenRadiusM) > 0.01f
             || pitchChanged
             || abs(belowTopOffsetDeg - this.belowTopOffsetDeg) > 0.05f
+            || screenNearSaved != this.screenNearSaved
         if (geomChanged || stereoActive != this.stereoActive || sourceFormat != this.sourceFormat) {
             dirtySnapshot = true
         }
@@ -694,6 +701,7 @@ class DanmakuEngine(
         this.screenRadiusM = screenRadiusM
         this.screenPitchDeg = screenPitchDeg
         this.belowTopOffsetDeg = belowTopOffsetDeg
+        this.screenNearSaved = screenNearSaved
         this.stereoActive = stereoActive
         this.sourceFormat = sourceFormat
         this.contentPhiDeg = contentPhiDeg.coerceIn(0.0f, DanmakuDepthMath.MAX_NEAR_PHI_DEG)
@@ -1280,7 +1288,10 @@ class DanmakuEngine(
 
     fun computeCurrentDepthBands(): DanmakuDepthBands {
         val effContent = DanmakuDepthMath.resolveContentPhi(stereoActive, sourceFormat, contentPhiDeg)
-        return DanmakuDepthMath.computeDepthBands(effContent, settings, screenDistM, nativeResolvedLayout?.screenNear)
+        return DanmakuDepthMath.computeDepthBands(
+            effContent, settings, screenDistM,
+            nativeResolvedLayout?.screenNear ?: DanmakuDepthMath.surroundNearStart(screenNearSaved, screenDistM),
+        )
     }
 
     private fun tryPlaceItem(

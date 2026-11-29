@@ -143,9 +143,16 @@
 #define OVERLAY_SUBTITLE_BELOW_MIN_BOT    (-50.0f)
 #define OVERLAY_SUBTITLE_ABOVE_MAX_TOP    55.0f
 #define OVERLAY_SUBTITLE_BELOW_OCC_HYST_DEG 1.0f
-// Back from the above-screen fallback to under a manual band only with this much room to spare
-// beneath the -50 deg limit, so a band or screen dragged near the point where the subtitles no
-// longer fit under it does not flip them over the picture and back
+// A manual band over the slot under the picture: the subtitles go, in order, (1) in that slot
+// when the band's footprint clears it, (2) under the band while their bottom stays at or above
+// OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT world elevation (no deeper to read them), (3) inside the
+// picture's lower edge (fallbackInside, lifted clear of the band where it reaches in), and (4)
+// above the screen only when the band leaves no room inside either. Before, they were pushed
+// under the band to -50 deg (-43 at 70 deg) and from there jumped 72 deg over the picture.
+#define OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT (-32.0f)
+// Back from the fallback to under a manual band only with this much room to spare beneath the
+// limit, so a band or screen dragged near the point where the subtitles no longer fit under it
+// does not flip them into the picture and back
 #define OVERLAY_SUBTITLE_BELOW_FALLBACK_HYST_DEG 3.0f
 // Direct danmaku-zone manipulation hitbox, rates & hand-tracking thresholds (§6.13)
 #define OVERLAY_DMZONE_HIT_PAD_DEG        1.0f
@@ -358,6 +365,13 @@ float overlayEyeShiftNormU(float deltaPhiDeg, float surfaceWidthDeg, int eyeInde
 
 // Exact vertical FOV for a rectangular screen: 2 * atan(tan(H/2) * heightOverWidth).
 float overlayVerticalFovDeg(float hFovDeg, float heightOverWidth);
+// The picture's vertical angle from distM in front of its centre, as drawn: flat, the above off
+// its horizontal angle hFovDeg; curved, 2 atan(h/2 / distM) with h the height the cylinder is
+// drawn at (cylinderFit), since its edges come nearer than its centre and the flat formula off
+// the curved horizontal angle put the picture's bottom 2.5 deg out at 70 deg, 5.6 at 90 and
+// about 10 at 110, so whatever placed itself under the picture sat that far off it.
+float overlayPictureVFovDeg(float hFovDeg, float heightOverWidth, float screenWidth,
+                            float screenRadius, int screenCurved, float distM);
 
 // Lazy GL init gate (B4): returns 1 only when danmaku is enabled (never initializes when OFF).
 int overlayShouldInitDanmakuGl(int wantEnabled, int outlineMode);
@@ -514,6 +528,16 @@ int overlaySurroundAutoTooNear(float screenDistM);
 // starts on the band's side. Independent of the requested position, so a switch to SURROUND
 // finds the state the screen is in. Returns the new state.
 int overlaySurroundNearStep(int* latched, int* seeded, float placedDistM);
+// What a placement saves of that latch (out[0] the state, out[1] the distance it reads; NEAR_VALUES
+// in all): the state setDistM puts it in (a copy stepped, as the next frame steps it), so a pose
+// saved the frame the stick or a drag puts the screen down carries the state it lands in.
+void overlaySurroundNearSave(int latched, int seeded, float setDistM, float* out);
+// Puts back what overlaySurroundNearSave saved with a restored placement: the stamp reads the
+// saved distance while the screen sits where it was restored, and the latch starts in the saved
+// state. saved NULL or unusable (a pose saved by an earlier build has neither) leaves both alone:
+// the latch starts unseeded and reads the origin's distance, as before. Returns 1 when used.
+int overlaySurroundNearRestore(const float* saved, XrPosef screenPose, ScreenSetDist* stamp,
+                               int* latched, int* seeded);
 // Maximum great-circle band centre elevation (deg) such that the band top edge (angular
 // half-height `halfHeightDeg`) stays at or below `maxTopWorldElevDeg` at azimuth offset `azOffsetDeg`.
 float overlaySurroundMaxCenterElevForAzimuth(float maxTopWorldElevDeg,
@@ -616,12 +640,19 @@ typedef struct {
 #define OVERLAY_SURROUND_POLE_BLEND_TO_DEG 89.5f
 // A manual band is levelled at the head yaw, so where it crosses the screen moves as the head
 // turns. What subtitles and the control bar avoid is its reach over every head yaw from which
-// any of the screen can be in view: the screen's half width plus half the headset's horizontal
-// field either side of the screen (PICO 4: 105 deg), at most 90 deg, so it depends on where the
-// screen, band and subtitles are and never moves with the head
-#define OVERLAY_HEADSET_HFOV_DEG 105.0f
-#define OVERLAY_SURROUND_AVOID_YAW_RANGE_MAX_DEG 90.0f
+// any of the screen can be in view: the screen's half width plus OVERLAY_SURROUND_AVOID_FIELD_
+// HALF_DEG either side of the screen, at most 125 deg, so it depends on where the screen, band
+// and subtitles are and never moves with the head. The field taken is 70 deg either side of the
+// head's yaw rather than the headset's 52.5 (PICO 4: 105 deg across) so it holds with the head
+// pitched down or rolled, which brings more of the band's sides into view (at 52.5 and 90 the
+// subtitles under a band at -26 were crossed with the head pitched 15-45 deg or rolled 20).
+#define OVERLAY_SURROUND_AVOID_FIELD_HALF_DEG 70.0f
+#define OVERLAY_SURROUND_AVOID_YAW_RANGE_MAX_DEG 125.0f
 #define OVERLAY_SURROUND_AVOID_YAW_GRID_DEG 10.0f
+// The head may stand this far off where the footprint is taken from: the band, nearer (or
+// farther) than the screen, then crosses it up to atan(s / rB) - atan(s / D) off, which the
+// footprint is grown by either way
+#define OVERLAY_SURROUND_AVOID_HEAD_SHIFT_M 0.2f
 float overlaySurroundAvoidYawHalfRangeDeg(float screenFovDeg);
 float overlaySurroundStepHeadYaw(XrQuaternionf headOri, float prevYawRad, int prevValid,
                                  int* outValid);
@@ -641,9 +672,11 @@ float overlaySurroundStepHeadYaw(XrQuaternionf headOri, float prevYawRad, int pr
 // ... and back to the heading as the head nears the band's sphere: from 0.65 of its radius out
 // the gaze column's crossing swings round and levelling there tilts the band worse than the
 // heading does (0.6 m off a 0.8 m sphere, the worst over the gaze directions: 50 deg against
-// 25). Faded over 0.63..0.65 no gaze sees it tilt more than with the heading. The re-anchor
-// (0.5 m) keeps the head within 0.625 of the smallest sphere; this keeps the yaw safe without it.
-#define OVERLAY_SURROUND_LEVEL_OFFSET_FADE_FROM 0.63f
+// 25). Faded over 0.50..0.65 no gaze sees it tilt more than with the heading, and walking out
+// through it turns the yaw at most 1.5 deg per cm (over 0.63..0.65, 16 mm on the smallest
+// sphere: 17 deg per cm). The re-anchor (0.5 m) keeps the head within 0.625 of the smallest
+// sphere; this keeps the yaw safe without it.
+#define OVERLAY_SURROUND_LEVEL_OFFSET_FADE_FROM 0.50f
 #define OVERLAY_SURROUND_LEVEL_OFFSET_FADE_TO 0.65f
 float overlaySurroundStepLevelYaw(XrQuaternionf headOri, Vec3 headPos, Vec3 anchorPos,
                                   const OverlayDanmakuZoneLayout* layout, float screenDistM,
@@ -1420,6 +1453,7 @@ void overlayComputeSubtitleScreenContext(XrPosef screenPose, int headLocked, int
 // Below-screen subtitle placement solver (default SUBTITLE_POS_BELOW):
 // - Places panel centered under screen bottom edge (0.6 deg gap), screen plane depth, max width = screen width.
 // - Falls back ABOVE screen (and above ABOVE danmaku strip if present) when below hits -50 deg world limit.
+// - Under a manual band, see OVERLAY_SUBTITLE_UNDER_BAND_MIN_BOT for the order it takes.
 // - Exports belowReserveDeg so BELOW danmaku strip and transport bar stack cleanly below subtitles.
 typedef struct {
     int posMode;                // SUBTITLE_POS_BELOW or SUBTITLE_POS_INSIDE
@@ -1444,7 +1478,8 @@ typedef struct {
 typedef struct {
     int placedBelow;            // 1 if below screen, 0 if fallback above or inside
     int fallbackAbove;          // 1 if BELOW had no room above -50 deg and fell back ABOVE (within +55 deg)
-    int fallbackInside;         // 1 if BOTH below (-50 deg) and above (+55 deg) had no room -> in-picture bottom (T8)
+    int fallbackInside;         // 1 if BOTH below (-50 deg) and above (+55 deg) had no room -> in-picture bottom (T8),
+                                // or a manual band took the slot and under it was too deep
     int aboveDanmakuAnchored;   // 1 if fallbackAbove is stacked above an active ABOVE danmaku strip
     int belowDanmakuAvoidState; // hysteresis latch for next frame (0=normal, 1=under-band, 2=fallback)
     float gapDeg;               // gap between screen (or ABOVE danmaku) and visible text

@@ -690,7 +690,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                           boolean pointerEnabled, boolean gazeEnabled,
                                           boolean pointerSleep, float[] out);
     private native void nativeSetScreenPose(long ctx, float[] pose, boolean hasExplicitPitch,
-                                            float[] faceRef);
+                                            float[] faceRef, float[] near);
     // The room's assets name the picker cell they belong to, which the native
     // side turns into its own room style
     private native void nativeUploadRoomModel(long ctx, ByteBuffer mesh, int length, int cell);
@@ -4358,7 +4358,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         boolean hasExplicitPitch = localMedia && prefConfig != null && prefConfig.vrScreenFaceViewer
                 && !EnvironmentIds.isRoomCell(environmentChoice);
         String encoded = ScreenReadout.formatSavedPose(inputState, IN_POSE, hasExplicitPitch,
-                inputState, IN_POSE_FACE_REF);
+                inputState, IN_POSE_FACE_REF, inputState, IN_POSE_NEAR);
         String key = localMedia
                 ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
                 : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
@@ -4387,15 +4387,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         float[] pose = new float[POSE_VALUES];
         boolean[] hasExplicitPitch = new boolean[1];
         float[] faceRef = new float[FACE_REF_VALUES + 1];
-        if (!ScreenReadout.parseSavedPose(saved, pose, hasExplicitPitch, faceRef)) {
+        float[] near = new float[NEAR_VALUES + 1];
+        if (!ScreenReadout.parseSavedPose(saved, pose, hasExplicitPitch, faceRef, near)) {
             return;
         }
 
-        // Without a saved reference (a pose from an earlier build) native reads it against the
-        // origin, which is what those faced
+        // Without a saved reference (a pose saved by an earlier build) native restores it
+        // exactly as those builds did: re-aimed at the origin, the cog Tilt read against it.
+        // Without the near-screen state (a pose saved before it was) the latch starts unseeded,
+        // on the band's side
         nativeSetScreenPose(nativeCtx, pose, hasExplicitPitch[0],
                 faceRef[FACE_REF_VALUES] != 0.0f
-                        ? java.util.Arrays.copyOf(faceRef, FACE_REF_VALUES) : null);
+                        ? java.util.Arrays.copyOf(faceRef, FACE_REF_VALUES) : null,
+                near[NEAR_VALUES] != 0.0f ? java.util.Arrays.copyOf(near, NEAR_VALUES) : null);
     }
 
     /**
