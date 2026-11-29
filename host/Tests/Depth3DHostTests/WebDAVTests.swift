@@ -27,6 +27,13 @@ final class WebDAVTests: XCTestCase {
         XCTAssertFalse(WebDAVAuth.verify(authorizationHeader: "Bearer abc", credentials: creds))
     }
 
+    func testUnauthorizedResponseNamesProductInRealm() {
+        let resp = WebDAVHandler.unauthorizedResponse()
+        XCTAssertEqual(resp.statusCode, 401)
+        let challenge = resp.headers.first(where: { $0.0 == "WWW-Authenticate" })?.1
+        XCTAssertEqual(challenge, "Basic realm=\"Dreama\"")
+    }
+
     func testPathSanitizerRejectsTraversal() {
         XCTAssertEqual(WebDAVPathSanitizer.resolve("/")?.segments, [])
         XCTAssertEqual(

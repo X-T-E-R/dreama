@@ -1,4 +1,4 @@
-# depth3d Host (macOS)
+# Dreama Host (macOS)
 
 macOS 14+ 原生伴侣应用（Swift + SwiftUI，GPL-3.0-only）。用户只需在 Mac 上安装这一个应用，完成引导即可：
 
@@ -6,15 +6,17 @@ macOS 14+ 原生伴侣应用（Swift + SwiftUI，GPL-3.0-only）。用户只需�
 - 自动发现（`_depth3d-host._tcp`）并弹窗确认免 PIN 配对（同时保留兼容旧版头显的 4 位数字配对入口）；
 - 将本机文件夹与已配置的网盘（可选 rclone）统一以带认证的只读 WebDAV 共享给已配对头显。
 
+> 应用原名 depth3d Host，2026-11-30 起对外名称改为 **Dreama Host**（`.app` 文件名、菜单栏、关于、权限弹窗）。为了不丢配对和权限，下面这些保持旧名：bundle id `dev.depth3d.host`、数据目录 `~/Library/Application Support/depth3d Host/`、Swift 模块与 target 名（`Depth3DHost*`）、辅助程序 `depth3d-child-guard` / `depth3d-stream-engine`、mDNS 服务类型 `_depth3d-host._tcp` 和控制接口 `/depth3d/v1/*`。
+
 ## 构建与测试
 
 ```bash
 # 1. 运行单元测试（含协议、mTLS、引擎配置/日志、音频静音控制、WebDAV Range）
 cd host && swift test
 
-# 2. 构建可运行的 depth3d Host.app（自动下载校验内置引擎、生成工程并 ad-hoc 签名）
+# 2. 构建可运行的 Dreama Host.app（自动下载校验内置引擎、生成工程并 ad-hoc 签名）
 host/scripts/build.sh --arch arm64 --config Release
-# 产出：host/build/depth3d Host.app
+# 产出：host/build/Dreama Host.app
 ```
 
 > 仅验证 Intel 编译：
@@ -31,7 +33,7 @@ host/scripts/build.sh --arch arm64 --config Release
   DEPTH3D_HOST_ENGINE_PORT=57989 \
   DEPTH3D_HOST_CONTROL_PORT=58090 \
   DEPTH3D_HOST_WEBDAV_PORT=18890 \
-  "host/build/depth3d Host.app/Contents/MacOS/depth3d Host"
+  "host/build/Dreama Host.app/Contents/MacOS/Dreama Host"
   ```
 
 ## 关键架构决策
@@ -42,7 +44,7 @@ host/scripts/build.sh --arch arm64 --config Release
 - **零孤儿与零目录污染**：子进程通过内置看护工具 `Contents/Helpers/depth3d-child-guard`（kqueue `EVFILT_PROC` `NOTE_EXIT`）监视宿主 PID，并将子进程放入独立的子进程组（`POSIX_SPAWN_SETPGROUP`），配合 `running-children.json` PID + 启动时间账本与 `proc_pidpath` 校验，即使主进程崩溃、正常停止或被 `SIGKILL`，引擎、rclone 及子进程组内的孙进程都会自动退出并在下次启动兜底清理；引擎运行期将 `HOME`、`XDG_CONFIG_HOME` 与 `log_path` 全部隔离在 `~/Library/Application Support/depth3d Host/engine/` 下，完全不触碰用户的 `~/.config/sunshine`。
   - *已知限制*：子进程组清理依赖进程组归属；如果某个孙进程主动调用 `setsid()` / `setpgid()` 脱离了子进程组，无法在无私有 API 的情况下仅靠进程组信号追踪并回收。
 - **画质档位**：直接映射到 VideoToolbox 实际生效的 `max_bitrate`（流畅 20 Mbps / 均衡 50 Mbps / 清晰 0 不限）与 `vt_coder` 参数（不使用 VideoToolbox 忽略的 `qp`）。
-- **权限归属透明**：引擎以无独立 `Info.plist` 的辅助二进制放在 `Contents/Helpers/depth3d-stream-engine`，macOS TCC 将屏幕录制、辅助功能、本地网络和系统音频权限直接归属给 `depth3d Host.app`，用户永远不会在系统设置里看到上游组件名。
+- **权限归属透明**：引擎以无独立 `Info.plist` 的辅助二进制放在 `Contents/Helpers/depth3d-stream-engine`，macOS TCC 将屏幕录制、辅助功能、本地网络和系统音频权限直接归属给 `Dreama Host.app`，用户永远不会在系统设置里看到上游组件名。
 - **代价**：应用包体积较大（包含引擎及其动态库未压缩约 95 MB）；重启引擎切换显示器或画质时有约 1–2 秒中断；IPC 通过本机回环 HTTPS API 与日志管道进行（暂无法在编码前零拷贝拦截 `CVPixelBuffer`，3D 深度卸载阶段需改用自编译引擎，见 `docs/specs/host-depth-offload.md`）。
 
 ### 2. 系统声音抓取（无需 BlackHole）
@@ -70,9 +72,9 @@ host/scripts/build.sh --arch arm64 --config Release
    - 在 `host/Sources/Depth3DHost/Resources/depth3dHost.entitlements` 中配置 Hardened Runtime 所需 entitlements（`com.apple.security.cs.disable-library-validation` 视 Qt/引擎签名一致性决定，优先对所有嵌入 dylib/framework 用同一 Team ID 签名以保持库校验开启；加上 `com.apple.security.device.audio-input` 如需兼容回退）；
    - 构建时传入 `DEPTH3D_CODESIGN_IDENTITY="Developer ID Application: <Team Name> (<Team ID>)" host/scripts/build.sh`（脚本已自动附加 `--options runtime --timestamp`）。
 2. **Apple 公证（Notarization）与装订（Stapling）**：
-   - 将签名后的 `depth3d Host.app` 打包为 ZIP 或 DMG（如 `create-dmg` / `hdiutil create`）；
-   - 运行 `xcrun notarytool submit "depth3d Host.dmg" --keychain-profile "<profile>" --wait`；
-   - 公证通过后运行 `xcrun stapler staple "depth3d Host.dmg"` 与 `spctl --assess --type execute --verbose "depth3d Host.app"` 校验 Gatekeeper。
+   - 将签名后的 `Dreama Host.app` 打包为 ZIP 或 DMG（如 `create-dmg` / `hdiutil create`）；
+   - 运行 `xcrun notarytool submit "Dreama Host.dmg" --keychain-profile "<profile>" --wait`；
+   - 公证通过后运行 `xcrun stapler staple "Dreama Host.dmg"` 与 `spctl --assess --type execute --verbose "Dreama Host.app"` 校验 Gatekeeper。
 3. **自动更新（Sparkle 2，MIT 许可，与 GPLv3 兼容）**：
    - 在 `project.yml` / `Package.swift` 中引入 `https://github.com/sparkle-project/Sparkle`；
    - 使用 Sparkle 的 `generate_keys` 生成 EdDSA 公私钥，将公钥写入 `Info.plist` 的 `SUPublicEDKey`，设置 `SUFeedURL` 指向托管的 `appcast.xml`；

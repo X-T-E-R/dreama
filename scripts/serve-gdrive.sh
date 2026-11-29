@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve a Google Drive rclone remote as WebDAV on the LAN for the depth3d
+# Serve a Google Drive rclone remote as WebDAV on the LAN for the Dreama
 # player, and announce it over Bonjour (_webdav._tcp) so the headset finds it.
 #
 #   scripts/serve-gdrive.sh [remote:path] [port]
@@ -19,7 +19,7 @@ PASS="$(cat "$CONF/webdav-pass")"
 IP="$(ipconfig getifaddr en0 || ipconfig getifaddr en1 || echo '?')"
 echo "WebDAV: http://$IP:$PORT/  user depth3d  password $PASS"
 
-dns-sd -R "depth3d $(scutil --get ComputerName)" _webdav._tcp local "$PORT" path=/ >/dev/null &
+dns-sd -R "Dreama $(scutil --get ComputerName)" _webdav._tcp local "$PORT" path=/ >/dev/null &
 DNSSD=$!
 trap 'kill $DNSSD 2>/dev/null' EXIT
 

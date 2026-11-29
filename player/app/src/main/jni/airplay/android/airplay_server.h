@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    const char *name;               /* what the iPad lists, e.g. "depth3d" */
+    const char *name;               /* what the iPad lists, e.g. "Dreama" */
     const unsigned char *hw_addr;   /* the 6-byte device id */
     int hw_addr_len;
     int width, height;              /* the display offered to the client */

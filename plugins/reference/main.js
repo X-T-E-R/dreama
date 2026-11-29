@@ -1,4 +1,4 @@
-// depth3d Protocol v1 Reference Plugin (updated for protocol §11)
+// Dreama Protocol v1 Reference Plugin (updated for protocol §11)
 // Deterministic fixture plugin covering every protocol field, capability,
 // error code, async storage/cookies, login flow (form / qr / device), and
 // video-platform pattern (separated DASH + Referer + durationMs, locked
@@ -25,7 +25,7 @@ const CATALOG = {
       blurhash: 'L6PZfSi_.AyE_3t7t7R**0o#DgR4',
     },
     year: 2014,
-    overview: '用于验证 depth3d 插件协议所有可选字段的完整影片条目。',
+    overview: '用于验证 Dreama 插件协议所有可选字段的完整影片条目。',
     rating: 9.4,
     durationMs: 10_140_000,
     progressMs: 1_234_000,

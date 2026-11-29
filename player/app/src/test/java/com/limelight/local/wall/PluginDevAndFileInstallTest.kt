@@ -1709,7 +1709,7 @@ class PluginDevAndFileInstallTest {
             assertTrue("Timeout failure must include offline/IP-change hint: $timeoutSummary", timeoutSummary.contains("保留当前安装的版本"))
 
             val (minAppSummary, _) = PluginInstallGuard.formatDevReloadError(
-                PackageInstallException("此插件需要 depth3d 9.9.0 及以上版本（当前版本 1.0.0）"),
+                PackageInstallException("此插件需要 Dreama 9.9.0 及以上版本（当前版本 1.0.0）"),
                 strings,
             )
             assertFalse("minApp error must NOT append offline hint: $minAppSummary", minAppSummary.contains("电脑暂时连不上"))

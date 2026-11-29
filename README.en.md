@@ -23,7 +23,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 - Local storage, **SMB** (Windows, Samba, NAS; SMB2/3), **WebDAV**, **Jellyfin** and **Emby**.
 - **DLNA**: cast from phone video apps.
 - **AirPlay** screen mirroring from iPad and iPhone.
-- **PC streaming** based on Moonlight, with the macOS companion app *depth3d Host* (built-in streaming engine, system audio, PIN-less pairing).
+- **PC streaming** based on Moonlight, with the macOS companion app *Dreama Host* (built-in streaming engine, system audio, PIN-less pairing).
 - **Plugins**: third-party sources run in a QuickJS sandbox (`plugins/`, `tools/plugin-kit/`, [docs/plugin-dev.md](docs/plugin-dev.md)). Plugins in their own repositories: [Bilibili](https://github.com/yexrob/dreama-plugin-bilibili).
 
 **Cinema**
@@ -48,7 +48,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 | Quest 2 / Pro / 3 / 3S | Untested; the code has a platform layer, and reports are welcome |
 | Other OpenXR Android headsets | Untested |
 
-The app needs Android 6.0 (API 23) or later. *depth3d Host* needs macOS 14 or later.
+The app needs Android 6.0 (API 23) or later. *Dreama Host* needs macOS 14 or later.
 
 ## Building
 
@@ -83,7 +83,7 @@ See [host/README.md](host/README.md).
 
 ```
 player/   headset app (Android/OpenXR; Kotlin, Java, C)
-host/     macOS companion app depth3d Host (Swift/SwiftUI)
+host/     macOS companion app Dreama Host (Swift/SwiftUI)
 plugins/  source plugins (reference, Jellyfin)
 tools/    plugin-kit developer tools
 proto/    desktop prototype (Python)

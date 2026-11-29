@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate depth3d Host macOS AppIcon assets (pure Python, zero third-party deps).
+"""Generate Dreama Host macOS AppIcon assets (pure Python, zero third-party deps).
 
 Design follows design-opus/ux-spec.md:
   - Restrained theater dark canvas (#0E0F12) with subtle rounded squircle frame
