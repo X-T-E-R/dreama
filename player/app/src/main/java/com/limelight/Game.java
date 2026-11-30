@@ -641,7 +641,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 + " hands=" + prefConfig.vrHandTracking
                 + " gaze=" + prefConfig.vrGaze
                 + " " + PreferenceConfiguration.inputLabel(prefConfig.vrPointerSleep,
-                        prefConfig.vrShowRay, prefConfig.vrControllerModel, "=")
+                        prefConfig.vrShowRay, prefConfig.vrControllerModel,
+                        prefConfig.vrControllerHands, "=")
                 + " " + PreferenceConfiguration.headAimLabel(prefConfig.vrHeadAim,
                         prefConfig.vrHeadAimSensitivity, prefConfig.vrHeadAimDeadZone, "=")
                 + " " + PreferenceConfiguration.gamepadToggleLabel(prefConfig.vrGamepadToggle, "=")

@@ -284,9 +284,10 @@ public class PreferenceConfiguration {
     // The beam from a controller to the screen. Off leaves the dot where it
     // lands, for a lightgun game, and the bar turns it over for a session.
     static final boolean DEFAULT_VR_SHOW_RAY = true;
-    // A generic controller drawn in each hand, where the real one is. Off, as
-    // every new drawing starts.
-    static final boolean DEFAULT_VR_CONTROLLER_MODEL = false;
+    // Something drawn in each hand where the real controller is: a hand, or
+    // a generic controller, as the look below says. On, since the hands are
+    // the look a new install starts with; switched off in VR it stays off.
+    static final boolean DEFAULT_VR_CONTROLLER_MODEL = true;
     // Hands, the way the headset's own home draws its controllers
     static final String DEFAULT_VR_CONTROLLER_LOOK = VR_CONTROLLER_LOOK_HAND;
     // Turning the head moves the host's mouse while the screen is locked to
@@ -901,9 +902,11 @@ public class PreferenceConfiguration {
      * line, joined the way that line joins its keys to their values
      */
     public static String inputLabel(boolean pointerSleep, boolean showRay, boolean controllerModel,
-                                    String join) {
+                                    boolean controllerHands, String join) {
         return "pointerSleep" + join + pointerSleep + " showRay" + join + showRay
-                + " controllerModel" + join + controllerModel;
+                + " controllerModel" + join + controllerModel
+                + " controllerLook" + join + (controllerHands ? VR_CONTROLLER_LOOK_HAND
+                        : VR_CONTROLLER_LOOK_CONTROLLER);
     }
 
     /**

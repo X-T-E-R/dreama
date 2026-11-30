@@ -1640,12 +1640,14 @@ typedef struct XrCtx {
     XrAction scrollAction;
     XrAction grabAction;
     XrAction toggleAction;
-    // The index on the trigger and the thumb on the face of the controller,
-    // capacitive, for the hands drawn in place of the model only. Offered to
-    // the profiles that have the sensors and dropped first where one will not
-    // take them, so they never cost anything else its binding.
+    // The index on the trigger, the thumb on the stick or a face button, and
+    // the thumb on a thumb rest, capacitive, for the hands drawn in place of
+    // the model only. Offered to the profiles that have the sensors and
+    // dropped first where one will not take them, so they never cost
+    // anything else its binding.
     XrAction triggerTouchAction;
     XrAction thumbTouchAction;
+    XrAction thumbrestTouchAction;
     int touchBound;
     // The hands' own aim, pinch and grasp, read in place of aim, trigger and
     // grab while a hand is on a hand profile
@@ -1870,6 +1872,7 @@ typedef struct XrCtx {
     GLint handBonesUniform;
     GLint handEyeUniform;
     GLint handAlphaUniform;
+    GLint handAlphaCutUniform;
     int handsReady;
     int handsFailed;
     // Whether this frame draws hands, and each one's pose: the smoothed

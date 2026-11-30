@@ -39,19 +39,34 @@ static const FingerSpec FINGERS[HAND_FINGERS] = {
 static const Vec3 THUMB_DIR = { -0.55f, 0.78f, -0.30f };
 static const Vec3 THUMB_NAIL = { -0.70f, -0.05f, 0.71f };
 
-// Flexion of the knuckle, the middle joint and the end joint, with the finger
-// open and closed round the handle; the index hooked on the trigger at rest
-// (curl HAND_INDEX_ON_TRIGGER) and with the trigger pulled all the way, its
-// pad on the trigger's face both times; and the index in a pinch
-static const float FINGER_OPEN[3] = { 0.06f, 0.10f, 0.06f };
-static const float FINGER_FIST[3] = { 1.30f, 1.62f, 1.00f };
+// Flexion of the knuckle, the middle joint and the end joint. The index
+// straight out; hooked on the trigger at rest (curl HAND_INDEX_ON_TRIGGER)
+// and with the trigger pulled all the way, its pad on the trigger's face both
+// times and its knuckle well bent at the end, so a full grip and a full pull
+// make a fist; and the index in a pinch, its pad on the thumb's.
+static const float INDEX_OPEN[3] = { 0.06f, 0.10f, 0.06f };
 static const float INDEX_ON_TRIGGER[3] = { 0.11f, 1.22f, 0.76f };
-static const float INDEX_FIST[3] = { 0.22f, 1.40f, 0.88f };
-static const float INDEX_PINCH[3] = { 1.04f, 1.14f, 0.50f };
-// What a grip pressed all the way adds to every joint of the three fingers
-#define SQUEEZE_FLEX 0.10f
-// How much of its fan a finger gives up as it closes
+static const float INDEX_FIST[3] = { 0.62f, 1.32f, 0.92f };
+static const float INDEX_PINCH[3] = { 1.37f, 0.39f, 0.59f };
+// The middle, ring and little fingers lying on the handle with nothing
+// pressed, and closed on it with the grip pressed. Solved against the bundled
+// controller model: at rest each touches it without going in, gripped each
+// wraps it pressing in 2-3 mm as a squeezing hand's skin does, and every step
+// between goes in under 2 mm, so a half pressed grip never sinks a finger
+// through. The middle sits
+// under the trigger, where the handle is deep, so it curls the least.
+static const float FINGER_REST[HAND_FINGERS][3] = {
+    { 0 }, { 0 }, { 1.20f, 0.80f, 0.60f }, { 0.75f, 1.90f, 1.00f }, { 0.85f, 1.90f, 1.00f },
+};
+static const float FINGER_GRIP[HAND_FINGERS][3] = {
+    { 0 }, { 0 }, { 1.42f, 1.22f, 0.76f }, { 1.00f, 1.90f, 1.30f }, { 1.10f, 1.90f, 1.30f },
+};
+// What a grip pressed all the way adds to the three fingers' knuckles
+#define SQUEEZE_FLEX 0.03f
+// How much of its fan the index gives up as it curls, and each of the other
+// three round the handle
 #define FAN_CLOSE 0.6f
+#define FAN_HELD 0.48f
 
 // The thumb's three poses: flexion, spread and twist of the metacarpal, then
 // flexion of the two joints past it. Lifted off the controller, resting on
@@ -65,11 +80,19 @@ typedef struct {
 } ThumbKey;
 
 // Solved against the bundled controller model: at rest the pad lies on the
-// stick, lifted it stands a few centimetres over the top of the controller,
-// and in a pinch its pad meets the index's
-static const ThumbKey THUMB_LIFT = { -0.27f, 0.33f, 0.10f, -0.07f, -0.20f };
-static const ThumbKey THUMB_REST = { -0.47f, 0.53f, -0.63f, 0.97f, -0.20f };
-static const ThumbKey THUMB_PINCH = { 0.09f, 0.32f, -0.56f, 1.05f, -0.20f };
+// stick with the thumb laid flat along the face, lifted it stands up well
+// clear of the top of the controller, a thumb up, so the two read apart at a
+// glance, and in a pinch its pad meets the index's with neither in the
+// controller by more than a couple of millimetres
+static const ThumbKey THUMB_LIFT = { -0.87f, 0.98f, -0.57f, 0.31f, -0.11f };
+static const ThumbKey THUMB_REST = { -0.48f, 0.21f, -0.07f, 0.77f, 0.34f };
+static const ThumbKey THUMB_PINCH = { 0.38f, 0.41f, -0.62f, 0.66f, -0.12f };
+// A straight mix of two of those cuts through the controller on the way: up
+// through the tracking ring from lifted to resting, down through the face
+// into a pinch. Each way is bowed out round it instead, by these added in
+// full halfway and not at all at either end. Solved against the same model.
+static const ThumbKey THUMB_REST_ARC = { 0.0f, -0.40f, 0.0f, 0.0f, 0.0f };
+static const ThumbKey THUMB_PINCH_ARC = { 0.0f, 0.40f, 0.0f, 0.0f, 0.0f };
 
 // Where the hand sits on the grip, fitted to the bundled controller model as
 // it is drawn there (models/controller.room): +y up out of the top of the
@@ -299,14 +322,17 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
         indexBase = HAND_INDEX_LIFTED;
     }
     out->index = indexBase + (1.0f - indexBase) * trigger;
-    out->middle = HAND_REST_MIDDLE + (1.0f - HAND_REST_MIDDLE) * grip;
-    out->ring = HAND_REST_RING + (1.0f - HAND_REST_RING) * grip;
-    out->pinky = HAND_REST_PINKY + (1.0f - HAND_REST_PINKY) * grip;
+    // The other three lie on the handle and the grip closes them on it
+    out->middle = grip;
+    out->ring = grip;
+    out->pinky = grip;
 
-    // The thumb is down on the face where the controller feels it there, or
-    // wherever it is pressing something; where nothing can feel it, it hovers
-    // most of the way down, as a thumb mostly is
-    if (in->thumbTouch == 1 || in->thumbPress) {
+    // The thumb is down on the face where the controller feels it there, on
+    // the stick, a button or a thumb rest, or wherever it is pressing
+    // something; where nothing can feel it, it hovers most of the way down,
+    // as a thumb mostly is
+    int onControls = in->thumbTouch == 1 || in->thumbPress;
+    if (onControls || in->thumbrestTouch == 1) {
         out->thumbRest = 1.0f;
     }
     else if (in->thumbTouch == 0) {
@@ -316,9 +342,13 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
         out->thumbRest = HAND_THUMB_UNKNOWN;
     }
 
-    // Index pulled with the thumb down and the hand open: the two meet. With
-    // the grip closed as well it is a fist with the thumb on top instead.
-    out->pinch = trigger * out->thumbRest * (1.0f - grip);
+    // The trigger is the pointer's click, so a pull only pinches with the
+    // thumb known to be off the stick and the buttons: lifted, or on a thumb
+    // rest. A thumb on the stick stays there while the index pulls, and
+    // where the controller cannot feel the thumb it is never taken as free.
+    // With the grip closed as well it is a fist instead.
+    int thumbFree = !onControls && in->thumbTouch == 0;
+    out->pinch = thumbFree ? trigger * (1.0f - grip) : 0.0f;
     out->squeeze = smoothstepf(0.90f, 1.0f, grip);
 }
 
@@ -348,10 +378,15 @@ void handPoseFilterStep(HandPoseFilter* filter, const HandPose* target, float dt
     p->squeeze = follow(p->squeeze, target->squeeze, dt, HAND_TAU_SQUEEZE_S);
 }
 
-static ThumbKey mixThumb(ThumbKey a, ThumbKey b, float t) {
-    ThumbKey out = { mixf(a.metaFlex, b.metaFlex, t), mixf(a.metaSpread, b.metaSpread, t),
-                     mixf(a.metaTwist, b.metaTwist, t), mixf(a.baseFlex, b.baseFlex, t),
-                     mixf(a.tipFlex, b.tipFlex, t) };
+// From a to b as t goes from 0 to 1, bowed out by arc: all of it at t = 0.5,
+// none at either end
+static ThumbKey mixThumb(ThumbKey a, ThumbKey b, ThumbKey arc, float t) {
+    float bow = 4.0f * t * (1.0f - t);
+    ThumbKey out = { mixf(a.metaFlex, b.metaFlex, t) + bow * arc.metaFlex,
+                     mixf(a.metaSpread, b.metaSpread, t) + bow * arc.metaSpread,
+                     mixf(a.metaTwist, b.metaTwist, t) + bow * arc.metaTwist,
+                     mixf(a.baseFlex, b.baseFlex, t) + bow * arc.baseFlex,
+                     mixf(a.tipFlex, b.tipFlex, t) + bow * arc.tipFlex };
     return out;
 }
 
@@ -367,7 +402,7 @@ void handPoseAngles(const HandPose* pose, HandAngles* out) {
             if (f == HAND_INDEX) {
                 // Open to hooked on the trigger, then on round the pull
                 if (c <= HAND_INDEX_ON_TRIGGER) {
-                    flex = mixf(FINGER_OPEN[j], INDEX_ON_TRIGGER[j], c / HAND_INDEX_ON_TRIGGER);
+                    flex = mixf(INDEX_OPEN[j], INDEX_ON_TRIGGER[j], c / HAND_INDEX_ON_TRIGGER);
                 }
                 else {
                     flex = mixf(INDEX_ON_TRIGGER[j], INDEX_FIST[j],
@@ -376,15 +411,20 @@ void handPoseAngles(const HandPose* pose, HandAngles* out) {
                 flex = mixf(flex, INDEX_PINCH[j], pinch);
             }
             else {
-                flex = mixf(FINGER_OPEN[j], FINGER_FIST[j], c) + SQUEEZE_FLEX * squeeze;
+                // From lying on the handle to closed on it
+                flex = mixf(FINGER_REST[f][j], FINGER_GRIP[f][j], c);
+                if (j == 0) {
+                    flex += SQUEEZE_FLEX * squeeze;
+                }
             }
             out->flex[HAND_BONE(f, j)] = flex;
         }
-        out->spread[HAND_BONE(f, 0)] = -FINGERS[f].fan * FAN_CLOSE * c;
+        float fanClose = f == HAND_INDEX ? FAN_CLOSE * c : FAN_HELD;
+        out->spread[HAND_BONE(f, 0)] = -FINGERS[f].fan * fanClose;
     }
 
-    ThumbKey thumb = mixThumb(THUMB_LIFT, THUMB_REST, clamp01(pose->thumbRest));
-    thumb = mixThumb(thumb, THUMB_PINCH, pinch);
+    ThumbKey thumb = mixThumb(THUMB_LIFT, THUMB_REST, THUMB_REST_ARC, clamp01(pose->thumbRest));
+    thumb = mixThumb(thumb, THUMB_PINCH, THUMB_PINCH_ARC, pinch);
     out->flex[HAND_BONE(HAND_THUMB, 0)] = thumb.metaFlex;
     out->spread[HAND_BONE(HAND_THUMB, 0)] = thumb.metaSpread;
     out->twist[HAND_BONE(HAND_THUMB, 0)] = thumb.metaTwist;
@@ -740,9 +780,14 @@ static void addPalm(MeshOut* m) {
     const PalmSection* last = &PALM[PALM_SECTIONS - 1];
     Vec3 top = { PALM_CENTRE_X, last->y + 0.0012f, PALM_CENTRE_Z };
     int pole = addVertex(m, top, HAND_BONE_WRIST, HAND_BONE_WRIST, 1.0f, 1.0f);
+    // The wrist's end closed too, as faded out as the ring round it, so the
+    // palm is shut all round and nothing looks into it from below
+    Vec3 bottom = { PALM_CENTRE_X, PALM[0].y - 0.0012f, PALM_CENTRE_Z };
+    int pole0 = addVertex(m, bottom, HAND_BONE_WRIST, HAND_BONE_WRIST, 1.0f, PALM[0].alpha);
     for (int s = 0; s + 1 < PALM_SECTIONS; s++) {
         stitchRings(m, firstRing + s * PALM_SIDES, firstRing + (s + 1) * PALM_SIDES, PALM_SIDES);
     }
+    capBottom(m, pole0, firstRing, PALM_SIDES);
     capTop(m, pole, firstRing + (PALM_SECTIONS - 1) * PALM_SIDES, PALM_SIDES);
     partNormals(m, firstVertex, firstIndex);
 }

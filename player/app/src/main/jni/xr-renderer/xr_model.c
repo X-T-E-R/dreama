@@ -159,6 +159,7 @@ static int initHands(XrCtx* ctx) {
     ctx->handBonesUniform = glGetUniformLocation(program, "u_bones");
     ctx->handEyeUniform = glGetUniformLocation(program, "u_eye");
     ctx->handAlphaUniform = glGetUniformLocation(program, "u_alpha");
+    ctx->handAlphaCutUniform = glGetUniformLocation(program, "u_alphaCut");
     ctx->handIndexCount = indexCount;
     ctx->handsReady = 1;
     ctx->handsFailed = 0;
@@ -289,6 +290,8 @@ static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
     in->grip = handFloat(ctx, ctx->grabAction, hand);
     in->triggerTouch = handTouch(ctx, ctx->triggerTouchAction, hand);
     in->thumbTouch = handTouch(ctx, ctx->thumbTouchAction, hand);
+    // Unknown on a controller without a thumb rest, where nothing binds it
+    in->thumbrestTouch = handTouch(ctx, ctx->thumbrestTouchAction, hand);
     int stick = 0;
     if (ctx->scrollAction != XR_NULL_HANDLE) {
         XrActionStateGetInfo get = { XR_TYPE_ACTION_STATE_GET_INFO };
@@ -434,13 +437,16 @@ void updateControllerModels(XrCtx* ctx) {
 // Both hands into the pass's image for one eye: their depth first and then
 // their colour over it, so each pixel shows only the nearest skin and a hand
 // reads as one translucent surface rather than its fingers through each
-// other. Premultiplied, as the layer is composed.
+// other. The depth pass leaves out the faded wrist, which would otherwise
+// cut a hole in the other hand behind it. Premultiplied, as the layer is
+// composed.
 static void drawHandsForEye(XrCtx* ctx, const float* models) {
     for (int pass = 0; pass < 2; pass++) {
         GLboolean colour = pass == 1 ? GL_TRUE : GL_FALSE;
         glColorMask(colour, colour, colour, colour);
         glDepthMask(pass == 0 ? GL_TRUE : GL_FALSE);
         glDepthFunc(pass == 0 ? GL_LESS : GL_LEQUAL);
+        glUniform1f(ctx->handAlphaCutUniform, pass == 0 ? HAND_DEPTH_ALPHA_CUT : 0.0f);
         for (int h = 0; h < HAND_COUNT; h++) {
             if (!ctx->modelShown[h] || ctx->handAlpha[h] <= 0.0f) {
                 continue;

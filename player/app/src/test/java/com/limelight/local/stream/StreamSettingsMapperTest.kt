@@ -495,6 +495,8 @@ class StreamSettingsMapperTest {
         val store = MapPrefsStore()
         assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
         assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerHands)
+        // and drawn from the start: the model's switch starts on
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerModel)
 
         StreamSettingsMapper.setControllerLook(store, ControllerLook.CONTROLLER)
         assertEquals("controller", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
@@ -503,7 +505,7 @@ class StreamSettingsMapperTest {
         assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
         // The ray and the model's own switch are left where they were
         assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).showRay)
-        assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerModel)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerModel)
 
         StreamSettingsMapper.setControllerLook(store, ControllerLook.HAND)
         assertEquals("hand", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))

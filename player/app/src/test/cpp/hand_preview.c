@@ -245,11 +245,19 @@ static Vec3 project(const Camera* cam, Vec3 p, float* outW) {
     return s;
 }
 
+// The controller model in one opaque pass; a hand in the headset's two, its
+// depth first, where the mesh is at least HAND_DEPTH_ALPHA_CUT opaque, then
+// its colour where it is the nearest thing
+#define PASS_MODEL 0
+#define PASS_HAND_DEPTH 1
+#define PASS_HAND_COLOUR 2
+
 // Triangles with a depth test and, for the hand, premultiplied blending over
 // what is there, both faces culled as the headset culls them: counter
 // clockwise in front, clockwise where mirror says the hand is mirrored
 static void drawTriangles(Image* im, const Camera* cam, const DrawVertex* v, const uint32_t* idx,
-                          int indexCount, int hand, int mirror) {
+                          int indexCount, int pass, int mirror) {
+    int hand = pass != PASS_MODEL;
     for (int t = 0; t + 2 < indexCount; t += 3) {
         const DrawVertex* tv[3] = { &v[idx[t]], &v[idx[t + 1]], &v[idx[t + 2]] };
         Vec3 s[3];
@@ -294,7 +302,15 @@ static void drawTriangles(Image* im, const Camera* cam, const DrawVertex* v, con
                 }
                 float z = w0 * s[0].z + w1 * s[1].z + w2 * s[2].z;
                 size_t at = (size_t)y * im->w + x;
-                if (z >= im->depth[at]) {
+                // GL_LESS, and GL_LEQUAL for the colour over the hand's depth
+                if (pass == PASS_HAND_COLOUR ? z > im->depth[at] : z >= im->depth[at]) {
+                    continue;
+                }
+                if (pass == PASS_HAND_DEPTH) {
+                    float va = w0 * tv[0]->alpha + w1 * tv[1]->alpha + w2 * tv[2]->alpha;
+                    if (va >= HAND_DEPTH_ALPHA_CUT) {
+                        im->depth[at] = z;
+                    }
                     continue;
                 }
                 Vec3 n = { w0 * tv[0]->normal.x + w1 * tv[1]->normal.x + w2 * tv[2]->normal.x,
@@ -316,8 +332,8 @@ static void drawTriangles(Image* im, const Camera* cam, const DrawVertex* v, con
                                  w0 * tv[0]->color.y + w1 * tv[1]->color.y + w2 * tv[2]->color.y,
                                  w0 * tv[0]->color.z + w1 * tv[1]->color.z + w2 * tv[2]->color.z };
                     shadeModel(n, col, rgb, &a);
+                    im->depth[at] = z;
                 }
-                im->depth[at] = z;
                 for (int c = 0; c < 3; c++) {
                     im->rgb[at * 3 + c] = rgb[c] * a + im->rgb[at * 3 + c] * (1.0f - a);
                 }
@@ -361,8 +377,9 @@ static Vec3 poseApply(XrPosef pose, Vec3 p) {
     return out;
 }
 
+// One of a hand's two passes, PASS_HAND_DEPTH or PASS_HAND_COLOUR
 static void drawHand(Image* im, const Camera* cam, const HandPose* pose, int left,
-                     XrPosef grip, const Vec3* aimGrip) {
+                     XrPosef grip, const Vec3* aimGrip, int pass) {
     HandAngles angles;
     handPoseAngles(pose, &angles);
     if (aimGrip != NULL) {
@@ -396,7 +413,7 @@ static void drawHand(Image* im, const Camera* cam, const HandPose* pose, int lef
         out[i].normal = wn;
         out[i].alpha = handVerts[(size_t)i * HAND_VERTEX_FLOATS + 9];
     }
-    drawTriangles(im, cam, out, handIdx, handIndexCount, 1, left);
+    drawTriangles(im, cam, out, handIdx, handIndexCount, pass, left);
 }
 
 static void drawModel(Image* im, const Camera* cam, int left, XrPosef grip) {
@@ -418,7 +435,7 @@ static void drawModel(Image* im, const Camera* cam, int left, XrPosef grip) {
         out[i].color = modelVerts[i].color;
         out[i].alpha = 1.0f;
     }
-    drawTriangles(im, cam, out, modelIdx, modelIndexCount, 0, 0);
+    drawTriangles(im, cam, out, modelIdx, modelIndexCount, PASS_MODEL, 0);
 }
 
 static int loadModel(const char* path) {
@@ -467,23 +484,30 @@ typedef struct {
     HandInput input;
 } PoseCase;
 
+// The thumb rest's touch is left unknown throughout, as on PICO's controllers,
+// which have none
 static const PoseCase CASES[] = {
-    // Nothing touched: the hand loose round the handle, the thumb lifted
-    { "relaxed", { 0.0f, 0.0f, 0, 0, 0 } },
-    // Index on the trigger, thumb on the face: how the controller is held
-    { "resting", { 0.0f, 0.0f, 1, 1, 0 } },
-    // Grip closed, index off the trigger: pointing
-    { "point", { 0.0f, 1.0f, 0, 1, 0 } },
-    // Grip and trigger closed with the thumb down: a fist
-    { "fist", { 1.0f, 1.0f, 1, 1, 0 } },
-    // Grip and trigger closed, thumb lifted: thumb up
-    { "thumbup", { 1.0f, 1.0f, 1, 0, 0 } },
-    // Trigger pulled, thumb down, grip open: a pinch
-    { "pinch", { 1.0f, 0.0f, 1, 1, 0 } },
-    // Half a trigger, half a grip
-    { "half", { 0.5f, 0.5f, 1, 1, 0 } },
-    // A runtime with no touch sensing and nothing pressed
-    { "notouch", { 0.0f, 0.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0 } },
+    // Nothing touched or pressed: the three fingers lying on the handle, the
+    // index off the trigger, the thumb lifted up off the face
+    { "relaxed", { 0.0f, 0.0f, 0, 0, 0, HAND_TOUCH_UNKNOWN } },
+    // Index on the trigger, thumb on the stick: how the controller is held
+    { "resting", { 0.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    // Grip closed, index off the trigger, thumb on the stick: pointing
+    { "point", { 0.0f, 1.0f, 0, 1, 0, HAND_TOUCH_UNKNOWN } },
+    // Grip and trigger closed with the thumb on the stick: a fist
+    { "fist", { 1.0f, 1.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    // Grip and trigger closed, the thumb lifted: a thumb up
+    { "thumbup", { 1.0f, 1.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN } },
+    // Trigger pulled with the thumb on the stick: a click, the thumb stays
+    { "click", { 1.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    // Trigger pulled with the thumb lifted off everything, grip open: a pinch
+    { "pinch", { 1.0f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN } },
+    // Half the trigger with the thumb lifted: half way into the pinch
+    { "halfpinch", { 0.5f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN } },
+    // Half a trigger, half a grip, thumb on the stick
+    { "half", { 0.5f, 0.5f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    // A runtime with no touch sensing and nothing pressed: the thumb hovers
+    { "notouch", { 0.0f, 0.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0, HAND_TOUCH_UNKNOWN } },
 };
 #define CASE_COUNT ((int)(sizeof(CASES) / sizeof(CASES[0])))
 
@@ -493,7 +517,7 @@ static HandPose poseFor(const HandInput* in) {
     // Run the filter long enough to settle, as the headset would
     HandPoseFilter filter = { 0 };
     HandPose start;
-    HandInput idle = { 0.0f, 0.0f, 0, 0, 0 };
+    HandInput idle = { 0.0f, 0.0f, 0, 0, 0, HAND_TOUCH_UNKNOWN };
     handPoseTarget(&idle, &start);
     handPoseFilterStep(&filter, &start, 0.0f);
     for (int i = 0; i < 90; i++) {
@@ -535,7 +559,8 @@ static void renderCase(const char* dir, const PoseCase* pc, int withModel) {
             if (row == 1) {
                 drawModel(&im, &cams[v], 0, grip);
             }
-            drawHand(&im, &cams[v], &pose, 0, grip, &aim);
+            drawHand(&im, &cams[v], &pose, 0, grip, &aim, PASS_HAND_DEPTH);
+            drawHand(&im, &cams[v], &pose, 0, grip, &aim, PASS_HAND_COLOUR);
         }
     }
     char path[512];
@@ -559,8 +584,12 @@ static void renderPair(const char* dir, const char* name, const HandInput* leftI
     cam.proj[0] /= aspect;
     HandPose l = poseFor(leftIn), r = poseFor(rightIn);
     Vec3 aim = { 0.0f, -0.10f, -0.995f };
-    drawHand(&im, &cam, &l, 1, gripPose(1), &aim);
-    drawHand(&im, &cam, &r, 0, gripPose(0), &aim);
+    // Each hand its depth then its colour, the left first, as the headset
+    // draws them
+    drawHand(&im, &cam, &l, 1, gripPose(1), &aim, PASS_HAND_DEPTH);
+    drawHand(&im, &cam, &l, 1, gripPose(1), &aim, PASS_HAND_COLOUR);
+    drawHand(&im, &cam, &r, 0, gripPose(0), &aim, PASS_HAND_DEPTH);
+    drawHand(&im, &cam, &r, 0, gripPose(0), &aim, PASS_HAND_COLOUR);
     char path[512];
     snprintf(path, sizeof(path), "%s/hands-%s.png", dir, name);
     if (writePng(path, &im)) {
@@ -588,12 +617,14 @@ int main(int argc, char** argv) {
     for (int c = 0; c < CASE_COUNT; c++) {
         renderCase(dir, &CASES[c], withModel);
     }
-    HandInput resting = { 0.0f, 0.0f, 1, 1, 0 };
-    HandInput point = { 0.0f, 1.0f, 0, 1, 0 };
-    HandInput pinch = { 1.0f, 0.0f, 1, 1, 0 };
-    HandInput fist = { 1.0f, 1.0f, 1, 1, 0 };
+    HandInput resting = { 0.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
+    HandInput point = { 0.0f, 1.0f, 0, 1, 0, HAND_TOUCH_UNKNOWN };
+    HandInput pinch = { 1.0f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN };
+    HandInput fist = { 1.0f, 1.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
+    HandInput click = { 1.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
     renderPair(dir, "resting", &resting, &resting);
     renderPair(dir, "point-pinch", &point, &pinch);
     renderPair(dir, "fist-resting", &fist, &resting);
+    renderPair(dir, "resting-click", &resting, &click);
     return 0;
 }

@@ -44,18 +44,21 @@
 typedef struct {
     float trigger;
     float grip;
-    // The index on the trigger, and the thumb on the face buttons, the stick
-    // or a thumb rest
+    // The index on the trigger, and the thumb on the stick or a face button
     int triggerTouch;
     int thumbTouch;
     // A face button or the stick pressed, or the stick pushed over: the thumb
-    // is down whether or not the controller can feel it
+    // is on them whether or not the controller can feel it
     int thumbPress;
+    // The thumb on a rest of its own beside the buttons, which only some
+    // controllers have: down on the face, but not on anything it works
+    int thumbrestTouch;
 } HandInput;
 
 // The pose as a handful of weights, each 0 to 1, which is what is smoothed
-// from frame to frame. Curl 0 is a finger straight out and 1 one wrapped
-// round the handle (the index round the trigger).
+// from frame to frame. The index's curl is 0 straight out and 1 round the
+// trigger pulled all the way. The other three never leave the handle: their
+// curl is 0 lying on it, as a hand holds a controller, and 1 gripping it.
 typedef struct {
     float index;
     float middle;
@@ -63,7 +66,8 @@ typedef struct {
     float pinky;
     // 1 with the thumb down on the face of the controller, 0 lifted off it
     float thumbRest;
-    // How far the index and thumb have come together
+    // How far the index and thumb have come together: the trigger pulled
+    // with the thumb on nothing it works
     float pinch;
     // The grip pressed all the way: the fingers squeeze in a little more
     float squeeze;
@@ -71,11 +75,7 @@ typedef struct {
 
 #define HAND_POSE_FIELDS 7
 
-// Where each finger sits with nothing pressed, and the index resting on the
-// trigger, as curls
-#define HAND_REST_MIDDLE 0.30f
-#define HAND_REST_RING 0.34f
-#define HAND_REST_PINKY 0.38f
+// Where the index sits off the trigger and resting on it, as curls
 #define HAND_INDEX_LIFTED 0.0f
 #define HAND_INDEX_ON_TRIGGER 0.30f
 // Where the index rests where nothing says whether it is on the trigger
@@ -167,6 +167,12 @@ void handGripMatrix(int leftHand, float* out16);
 
 // Hand space to the space the grip pose is given in
 void handModelMatrix(XrPosef grip, int leftHand, float* out16);
+
+// The depth pass, which keeps the far side of a hand from showing through
+// its near side, leaves out what of the mesh is less opaque than this: the
+// wrist fading into nothing, which would otherwise hide the other hand, or
+// the picture, behind a part that is barely drawn
+#define HAND_DEPTH_ALPHA_CUT 0.5f
 
 // How opaque a hand that came into view sinceS seconds ago is drawn
 #define HAND_FADE_IN_S 0.12f

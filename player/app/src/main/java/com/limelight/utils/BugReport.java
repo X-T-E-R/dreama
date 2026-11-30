@@ -698,7 +698,7 @@ public final class BugReport {
                         : prefs.vrRoomLevels.describe(" "))
                 + " hands " + prefs.vrHandTracking + " gaze " + prefs.vrGaze
                 + " " + PreferenceConfiguration.inputLabel(prefs.vrPointerSleep,
-                        prefs.vrShowRay, prefs.vrControllerModel, " ")
+                        prefs.vrShowRay, prefs.vrControllerModel, prefs.vrControllerHands, " ")
                 + " " + PreferenceConfiguration.headAimLabel(prefs.vrHeadAim,
                         prefs.vrHeadAimSensitivity, prefs.vrHeadAimDeadZone, " ")
                 + " " + PreferenceConfiguration.gamepadToggleLabel(prefs.vrGamepadToggle, " ")

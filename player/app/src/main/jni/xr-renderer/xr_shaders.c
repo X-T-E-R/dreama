@@ -1037,7 +1037,10 @@ const char* const HAND_VERTEX_SRC =
 // Soft and matte: a wrapped key light from the same place as the model's,
 // over a sky to ground ambient, with a cool rim where the surface turns away
 // from the eye that also thins it a little there. Written premultiplied, as
-// the models' layer is composed.
+// the models' layer is composed. u_alphaCut is HAND_DEPTH_ALPHA_CUT in the
+// depth pass and 0 in the colour pass: the depth pass leaves out the faded
+// wrist, so a barely drawn part never hides what is behind it. It reads the
+// mesh's own fade only, so a whole hand fading in keeps its depth.
 const char* const HAND_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision mediump float;\n"
@@ -1045,8 +1048,12 @@ const char* const HAND_FRAGMENT_SRC =
     "in vec3 v_toEye;\n"
     "in float v_alpha;\n"
     "uniform float u_alpha;\n"
+    "uniform float u_alphaCut;\n"
     "out vec4 fragColor;\n"
     "void main() {\n"
+    "    if (v_alpha < u_alphaCut) {\n"
+    "        discard;\n"
+    "    }\n"
     "    vec3 n = normalize(v_normal);\n"
     "    vec3 e = normalize(v_toEye);\n"
     "    float wrap = max((dot(n, vec3(-0.303, 0.808, 0.505)) + 0.6) / 1.6, 0.0);\n"

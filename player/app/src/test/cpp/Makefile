@@ -164,11 +164,15 @@ $(OUT)/test_swr_matrix: test_swr_matrix.c check.h $(FFMPEG_AUDIO)/channel_matrix
 	$(CC) $(CFLAGS) -I$(FFMPEG_AUDIO) -o $@ test_swr_matrix.c $(SWR_FLAGS) -lm
 
 # The hands drawn for the controllers: the pose each input asks for, the
-# smoothing, the skeleton and its skinning, the mesh, and where the hand sits
-# on the grip
-$(OUT)/test_hand: test_hand.c check.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h
+# smoothing, the skeleton and its skinning, the mesh, where the hand sits on
+# the grip and how it fits round the bundled controller model, and the hand
+# shader's depth cut
+$(OUT)/test_hand: test_hand.c check.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
+                  $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h \
+                  ../../main/assets/models/controller.room
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c $(SRC)/xr_hand.c $(SRC)/xr_math.c -lm
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c $(SRC)/xr_hand.c $(SRC)/xr_math.c $(SRC)/xr_roommesh.c \
+		$(SRC)/xr_shaders.c -lm
 
 # Pictures of the hands in each pose, drawn in software the way the headset
 # draws them, with the bundled controller in hand for the fit. Not a test.

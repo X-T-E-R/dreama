@@ -67,12 +67,20 @@ public class ControllerPrefsTest {
     }
 
     @Test
-    public void theModelIsOffUntilSwitchedOn() {
+    public void theModelIsOnUntilSwitchedOff() {
         assertEquals("checkbox_vr_controller_model",
                 PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING);
-        assertFalse(PreferenceConfiguration.DEFAULT_VR_CONTROLLER_MODEL);
+        // On from the start, so the hands the look starts with are drawn
+        assertTrue(PreferenceConfiguration.DEFAULT_VR_CONTROLLER_MODEL);
 
         FakePrefs prefs = new FakePrefs();
+        assertTrue(PreferenceConfiguration.controllerModelOn(prefs));
+        assertTrue(PreferenceConfiguration.controllerHands(prefs));
+        // Switched off it stays off, whichever look is chosen
+        prefs.putBoolean(PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING, false);
+        assertFalse(PreferenceConfiguration.controllerModelOn(prefs));
+        prefs.putString(PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING,
+                PreferenceConfiguration.VR_CONTROLLER_LOOK_HAND);
         assertFalse(PreferenceConfiguration.controllerModelOn(prefs));
         prefs.putBoolean(PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING, true);
         assertTrue(PreferenceConfiguration.controllerModelOn(prefs));
@@ -94,7 +102,7 @@ public class ControllerPrefsTest {
                 PreferenceConfiguration.VR_CONTROLLER_LOOK_CONTROLLER);
         assertFalse(PreferenceConfiguration.controllerHands(prefs));
         // Its own setting: the model's switch and the ray's are untouched
-        assertFalse(PreferenceConfiguration.controllerModelOn(prefs));
+        assertTrue(PreferenceConfiguration.controllerModelOn(prefs));
         assertTrue(PreferenceConfiguration.rayShown(prefs));
         prefs.putString(PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING,
                 PreferenceConfiguration.VR_CONTROLLER_LOOK_HAND);
@@ -115,10 +123,27 @@ public class ControllerPrefsTest {
 
     @Test
     public void theLogLinesSayHowTheControllersAreDrawn() {
-        assertTrue(PreferenceConfiguration.inputLabel(true, false, true, "=")
-                .endsWith(" showRay=false controllerModel=true"));
-        assertTrue(PreferenceConfiguration.inputLabel(true, true, false, " ")
-                .endsWith(" showRay true controllerModel false"));
+        assertTrue(PreferenceConfiguration.inputLabel(true, false, true, true, "=")
+                .endsWith(" showRay=false controllerModel=true controllerLook=hand"));
+        assertTrue(PreferenceConfiguration.inputLabel(true, true, false, false, " ")
+                .endsWith(" showRay true controllerModel false controllerLook controller"));
+    }
+
+    @Test
+    public void bothLogLinesCarryTheLook() throws Exception {
+        // The session's line and the bug report's both hand the look in
+        Pattern call = Pattern.compile("inputLabel\\([^;]*\\.vrControllerModel,\\s*[a-zA-Z]+\\.vrControllerHands,",
+                Pattern.DOTALL);
+        assertTrue(call.matcher(source("Game.java")).find());
+        assertTrue(call.matcher(source("utils/BugReport.java")).find());
+    }
+
+    private static String source(String path) throws Exception {
+        File f = new File("src/main/java/com/limelight/" + path);
+        if (!f.isFile()) {
+            f = new File("app/src/main/java/com/limelight/" + path);
+        }
+        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
     }
 
     private static final class FakePrefs implements SharedPreferences, SharedPreferences.Editor {

@@ -98,6 +98,23 @@ static XrAction makeAction(XrCtx* ctx, XrActionType type, const char* name, cons
 #define BIND_FULL 1
 #define BIND_MENU 2
 
+// The most bindings one profile is offered: the two hands' full set with the
+// menu button, the vibration and touch comes to 29
+#define BINDINGS_MAX 32
+
+// One binding onto the list, or none and a warning where the list is full, so
+// a set grown past it is cut short rather than written past the end
+static void addBinding(XrCtx* ctx, XrActionSuggestedBinding* b, uint32_t* n, XrAction action,
+                       const char* path) {
+    if (*n >= BINDINGS_MAX) {
+        LOGW("binding %s dropped, the list of %d is full", path, BINDINGS_MAX);
+        return;
+    }
+    b[*n].action = action;
+    b[*n].binding = toPath(ctx, path);
+    (*n)++;
+}
+
 // One unsupported path rejects a whole profile, so the full set is offered
 // first and a runtime that does not recognise this controller falls back to
 // aim and trigger, which every profile has. The touch sensors go first of
@@ -105,7 +122,7 @@ static XrAction makeAction(XrCtx* ctx, XrActionType type, const char* name, cons
 // any would cost the drawn hands their touch, gamepad mode its rumble, or its
 // Start and switch, rather than the pointer anything.
 static void suggestBindings(XrCtx* ctx, const char* profile, int level, int haptic, int touch) {
-    XrActionSuggestedBinding b[32];
+    XrActionSuggestedBinding b[BINDINGS_MAX];
     uint32_t n = 0;
     int full = level >= BIND_FULL;
     int menu = 0;
@@ -125,28 +142,24 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
         char path[XR_MAX_PATH_LENGTH];
 
         snprintf(path, sizeof(path), "%s/input/aim/pose", hands[h]);
-        b[n].action = ctx->aimAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->aimAction, path);
 
         snprintf(path, sizeof(path), "%s/%s", hands[h],
                  simple ? "input/select/click" : "input/trigger/value");
-        b[n].action = ctx->triggerAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->triggerAction, path);
 
         // Where the controller model is drawn. Every controller profile has
         // a grip, but it is left out of the fallback all the same, so a
         // runtime that refused it would still point.
         if (full && ctx->gripAction != XR_NULL_HANDLE) {
             snprintf(path, sizeof(path), "%s/input/grip/pose", hands[h]);
-            b[n].action = ctx->gripAction;
-            b[n++].binding = toPath(ctx, path);
+            addBinding(ctx, b, &n, ctx->gripAction, path);
         }
 
         // Every controller profile has an output for it
         if (haptic && ctx->hapticAction != XR_NULL_HANDLE) {
             snprintf(path, sizeof(path), "%s/output/haptic", hands[h]);
-            b[n].action = ctx->hapticAction;
-            b[n++].binding = toPath(ctx, path);
+            addBinding(ctx, b, &n, ctx->hapticAction, path);
         }
 
         if (!full || simple) {
@@ -154,46 +167,42 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
         }
 
         snprintf(path, sizeof(path), "%s/%s", hands[h], rightClick[h]);
-        b[n].action = ctx->rightClickAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->rightClickAction, path);
 
         snprintf(path, sizeof(path), "%s/%s", hands[h], middleClick[h]);
-        b[n].action = ctx->middleClickAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->middleClickAction, path);
 
         snprintf(path, sizeof(path), "%s/input/thumbstick", hands[h]);
-        b[n].action = ctx->scrollAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->scrollAction, path);
 
         snprintf(path, sizeof(path), "%s/input/thumbstick/click", hands[h]);
-        b[n].action = ctx->toggleAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->toggleAction, path);
 
         snprintf(path, sizeof(path), "%s/input/squeeze/value", hands[h]);
-        b[n].action = ctx->grabAction;
-        b[n++].binding = toPath(ctx, path);
+        addBinding(ctx, b, &n, ctx->grabAction, path);
 
         // Only the left: the right controller's is the system's
         if (level >= BIND_MENU && h == HAND_LEFT && ctx->menuAction != XR_NULL_HANDLE) {
             snprintf(path, sizeof(path), "%s/input/menu/click", hands[h]);
-            b[n].action = ctx->menuAction;
-            b[n++].binding = toPath(ctx, path);
+            addBinding(ctx, b, &n, ctx->menuAction, path);
             menu = 1;
         }
 
         // Only for posing the hands drawn in place of the controller model:
-        // the index on the trigger, the thumb anywhere on the face
+        // the index on the trigger, the thumb on the stick or a button, and
+        // apart from those the thumb on a rest, where a pull still pinches
         if (touch) {
             snprintf(path, sizeof(path), "%s/input/trigger/touch", hands[h]);
-            b[n].action = ctx->triggerTouchAction;
-            b[n++].binding = toPath(ctx, path);
+            addBinding(ctx, b, &n, ctx->triggerTouchAction, path);
 
-            const char* thumb[4] = { "input/thumbstick/touch", lowerTouch[h], upperTouch[h],
-                                     thumbrest ? "input/thumbrest/touch" : NULL };
-            for (int t = 0; t < 4 && thumb[t] != NULL; t++) {
+            const char* thumb[3] = { "input/thumbstick/touch", lowerTouch[h], upperTouch[h] };
+            for (int t = 0; t < 3; t++) {
                 snprintf(path, sizeof(path), "%s/%s", hands[h], thumb[t]);
-                b[n].action = ctx->thumbTouchAction;
-                b[n++].binding = toPath(ctx, path);
+                addBinding(ctx, b, &n, ctx->thumbTouchAction, path);
+            }
+            if (thumbrest && ctx->thumbrestTouchAction != XR_NULL_HANDLE) {
+                snprintf(path, sizeof(path), "%s/input/thumbrest/touch", hands[h]);
+                addBinding(ctx, b, &n, ctx->thumbrestTouchAction, path);
             }
         }
     }
@@ -348,7 +357,9 @@ int initXrInput(XrCtx* ctx) {
     ctx->triggerTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "triggertouch",
                                          "Finger on the trigger");
     ctx->thumbTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbtouch",
-                                       "Thumb on the controller");
+                                       "Thumb on the stick or a button");
+    ctx->thumbrestTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbresttouch",
+                                           "Thumb on the thumb rest");
 
     if (ctx->aimAction == XR_NULL_HANDLE || ctx->triggerAction == XR_NULL_HANDLE) {
         return 0;
