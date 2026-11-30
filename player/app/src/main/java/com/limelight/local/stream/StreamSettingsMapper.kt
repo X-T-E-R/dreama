@@ -734,6 +734,8 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, preset.decimeters)
             LocalScreenDims.putSizeCm(b, preset.decimeters * 10)
+            // A new size set here: the width it makes is the screen's (no nominal width kept)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -741,6 +743,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_DISTANCE, preset.decimeters)
             LocalScreenDims.putDistCm(b, preset.decimeters * 10)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -772,6 +775,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, flatWidthDm)
             LocalScreenDims.putSizeM(b, localSizeM)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -811,6 +815,7 @@ object StreamSettingsMapper {
             b.putInt(KEY_SCREEN_SIZE, newSizeDm)
             LocalScreenDims.putDistCm(b, newDistDm * 10)
             LocalScreenDims.putSizeCm(b, localNewSizeCm)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 

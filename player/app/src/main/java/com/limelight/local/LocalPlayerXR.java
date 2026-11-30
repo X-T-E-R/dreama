@@ -2546,13 +2546,13 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
-    public void onVrScreenDimensionsSaved(float fovDeg, float distM) {
+    public void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) {
         // Through the palette mailbox, ahead of this frame's palette input: a press that landed
         // a glide edits the screen where it came to rest
         if (paletteWorkerClosed) {
             return;
         }
-        if (paletteMailbox.offerSavedScreenDims(fovDeg, distM)) {
+        if (paletteMailbox.offerSavedScreenDims(fovDeg, distM, nominalWidthM)) {
             Handler h = paletteHandler;
             if (h != null && !paletteWorkerClosed) {
                 h.post(paletteDrainTask);
@@ -2913,11 +2913,13 @@ public class LocalPlayerXR extends Activity
             // The 巨幕 preset moves the screen as well as sizing it
             GlobalPaletteSettings g = palette.getGlobal();
             r.setLocalScreenGiant(g.getScreenGiant(),
-                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
+                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
+                    palette.getScreenNominalWidthM());
         } else if (res.getScreenChanged()) {
             GlobalPaletteSettings g = palette.getGlobal();
             r.setLocalScreenDimensions(
-                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
+                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
+                    palette.getScreenNominalWidthM());
         }
         if (res.getEnvironmentChanged() && globalPaletteStore != null) {
             PaletteEnvironment env = palette.getGlobal().getEnvironment();
