@@ -127,39 +127,27 @@ int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float* outFovDeg, float* outDistM) {
     float fov0 = screenClampDistFov(curFovDeg);
     float d0 = screenClampDist(curDistM);
-    // C2 + A12: Distance push is limited ONLY by distance [0.5..40 m] and resulting
-    // angular width [12..110 deg] (NOT the 30..90 deg size-axis clamp).
-    if (targetDistM > d0 + 1e-6f && fov0 <= SCREEN_DIST_FOV_MIN_DEG + 1e-4f) {
-        if (outFovDeg != NULL) *outFovDeg = SCREEN_DIST_FOV_MIN_DEG;
-        if (outDistM != NULL) *outDistM = d0;
-        return 1;
-    }
-    if (targetDistM < d0 - 1e-6f && fov0 >= SCREEN_DIST_FOV_MAX_DEG - 1e-4f) {
-        if (outFovDeg != NULL) *outFovDeg = SCREEN_DIST_FOV_MAX_DEG;
-        if (outDistM != NULL) *outDistM = d0;
-        return 1;
-    }
+    // The distance's own ends, 0.5 and 40 m, are the only limits: every screen reaches both
+    // whatever its size, so "as far as it goes" is one place and resizing never moves it. The
+    // physical width is kept until the angular width would leave 12..110 deg; past that the
+    // width follows the distance instead (pushed on out, the screen grows to stay 12 deg wide,
+    // pulled on in it shrinks to stay 110 deg), so the distance never sticks. Before, the
+    // 12 / 110 deg ends stopped the distance where they fell (a 50 deg screen at 3 m could go
+    // no further than 13.3 m), and enlarging it then moved that far end.
+    float target = isfinite(targetDistM) ? targetDistM : d0;
     float physW = screenFlatWidth(fov0, d0);
-    float minDistForMaxFov = physW / (2.0f * tanf(SCREEN_DIST_FOV_MAX_DEG * (float)M_PI / 360.0f));
-    float maxDistForMinFov = physW / (2.0f * tanf(SCREEN_DIST_FOV_MIN_DEG * (float)M_PI / 360.0f));
-    float lo = SCREEN_DIST_MIN_M > minDistForMaxFov ? SCREEN_DIST_MIN_M : minDistForMaxFov;
-    float hi = SCREEN_DIST_MAX_M < maxDistForMinFov ? SCREEN_DIST_MAX_M : maxDistForMinFov;
-    if (lo > hi) {
-        lo = d0;
-        hi = d0;
-    }
     int hitLimit = 0;
-    float dNew = targetDistM;
-    if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-4f) {
-        dNew = lo;
+    float dNew;
+    if (target > d0 + 1e-6f && target >= SCREEN_DIST_MAX_M - 1e-4f) {
+        dNew = SCREEN_DIST_MAX_M;
         hitLimit = 1;
     }
-    else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-4f) {
-        dNew = hi;
+    else if (target < d0 - 1e-6f && target <= SCREEN_DIST_MIN_M + 1e-4f) {
+        dNew = SCREEN_DIST_MIN_M;
         hitLimit = 1;
     }
     else {
-        dNew = clampf(dNew, lo, hi);
+        dNew = screenClampDist(target);
     }
     float fovNew = screenClampDistFov(screenFovFromFlatWidth(physW, dNew));
     if (outFovDeg != NULL) {
@@ -1411,25 +1399,16 @@ int screenResolveAdjustControllerHand(int prevHoldHand, int opHand,
 int screenComputeStickBadgeLimits(float fovDeg, float distM, int distLimitDir, int sizeLimitDir) {
     float fov = screenClampDistFov(fovDeg);
     float dist = screenClampDist(distM);
-    float tanHalfCur = tanf(fov * ((float)M_PI / 360.0f));
-    float tanHalfDistMin = tanf(SCREEN_DIST_FOV_MIN_DEG * ((float)M_PI / 360.0f));
-    float tanHalfDistMax = tanf(SCREEN_DIST_FOV_MAX_DEG * ((float)M_PI / 360.0f));
-    float halfW = dist * tanHalfCur;
-    float maxDist = halfW / tanHalfDistMin;
-    if (maxDist > SCREEN_DIST_MAX_M) maxDist = SCREEN_DIST_MAX_M;
-    float minDist = halfW / tanHalfDistMax;
-    if (minDist < SCREEN_DIST_MIN_M) minDist = SCREEN_DIST_MIN_M;
-
-    int atDistMinFov = fov <= SCREEN_DIST_FOV_MIN_DEG + 0.15f;
-    int atDistMaxFov = fov >= SCREEN_DIST_FOV_MAX_DEG - 0.15f;
+    // Distance stops only at its own ends (screenApplyDistanceKeepingPhysicalWidth): the
+    // 12 / 110 deg angular ends change the width there, not where the screen can go
     int atSizeMinFov = fov <= SCREEN_FOV_MIN_DEG + 0.15f;
     int atSizeMaxFov = fov >= SCREEN_FOV_MAX_DEG - 0.15f;
 
     int mask = 0;
-    if (distLimitDir > 0 || atDistMinFov || dist >= maxDist - 0.02f) {
+    if (distLimitDir > 0 || dist >= SCREEN_DIST_MAX_M - 0.02f) {
         mask |= STICK_BADGE_LIMIT_FAR;
     }
-    if (distLimitDir < 0 || atDistMaxFov || dist <= minDist + 0.02f) {
+    if (distLimitDir < 0 || dist <= SCREEN_DIST_MIN_M + 0.02f) {
         mask |= STICK_BADGE_LIMIT_NEAR;
     }
     if (sizeLimitDir < 0 || atSizeMinFov) {
@@ -2525,9 +2504,10 @@ static void stepStickAdjust(ScreenInputState* st, const ScreenInputFrame* in,
     }
 
     // Y axis: forward (+Y) pushes screen farther away at CONSTANT PHYSICAL WIDTH,
-    // so angular size shrinks receding and grows approaching, stopping at FOV/dist limits.
-    // A12: Latch distLimitDir until stick Y returns to centre (dirY == 0) so hitting FOV 30°/90°
-    // or distance limits emits ONE haptic tick and never buzzes repeatedly.
+    // so angular size shrinks receding and grows approaching; past 12 / 110 deg the width
+    // gives way instead, and the distance stops only at 0.5 / 40 m.
+    // A12: Latch distLimitDir until stick Y returns to centre (dirY == 0) so hitting the
+    // distance limit emits ONE haptic tick and never buzzes repeatedly.
     int landed = 0;
     float dLog = axisStep(&st->distMotion, (float)dirY * curveY * logf(SCREEN_DIST_LOG_RATE),
                           dirY != 0, dt, SCREEN_ADJUST_REST_LOG_DIST_S, &landed);

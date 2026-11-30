@@ -500,7 +500,9 @@ class PaletteStateAndPersistenceTest {
         assertEquals(distBeforeSize, c.global.screenDistM, 1e-4f)
         assertEquals(Math.round(fovBeforeSize) + 4f, c.global.screenFovDeg, 1e-3f)
 
-        // C2: Dragging distance slider past 12 deg angular-width floor stops cleanly with latched PALETTE_HAPTIC_LIMIT!
+        // C2: Dragging the distance slider to its end takes a small screen all the way to 40 m
+        // (12 deg wide from 9.4 m on: it grows to hold 12 deg) and stops there with a latched
+        // PALETTE_HAPTIC_LIMIT
         val cSmall = PaletteController(
             initialGlobal = GlobalPaletteSettings(screenFovDeg = 50f, screenDistM = 2.0f),
         )
@@ -514,8 +516,7 @@ class PaletteStateAndPersistenceTest {
         )
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, rLimit1.hapticKind)
         assertEquals(com.limelight.binding.video.ScreenReadout.DIST_FOV_MIN_DEG, cSmall.global.screenFovDeg, 1e-2f)
-        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
-        assertEquals(expectedMaxD, cSmall.global.screenDistM, 1e-2f)
+        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_MAX_M, cSmall.global.screenDistM, 1e-3f)
         // Holding at limit does not buzz every frame
         val rLimit2 = cSmall.processFrameInput(
             open = true, pinned = false, handTrackingMode = false, dimFallback = false,
@@ -1896,9 +1897,10 @@ class PaletteStateAndPersistenceTest {
         c.toggleScreenGiant()
         c.resetRow(1)
         assertFalse(c.global.screenGiant)
-        // The reset keeps the width as every distance change does: 50.3 m stops at 110 deg, 17.6 m
+        // The reset goes to 3 m as every distance change gets where it is sent: the 50.3 m wide
+        // screen shrinks to hold 110 deg on the way in
         assertEquals(com.limelight.binding.video.ScreenReadout.DIST_FOV_MAX_DEG, c.global.screenFovDeg, 1e-2f)
-        assertEquals(17.63f, c.global.screenDistM, 0.02f)
+        assertEquals(PaletteController.DEFAULT_DIST_M, c.global.screenDistM, 1e-3f)
 
         // The stick adjust's save: the same numbers keep it on, others put it off
         c.toggleScreenGiant()

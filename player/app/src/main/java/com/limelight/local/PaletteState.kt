@@ -2472,7 +2472,10 @@ class PaletteController(
         return setScreenDist(snapped, hitDetent = isDistDetent(snapped), fromDrag = false)
     }
 
-    /** F4: Distance slider keeps physical screen width constant, deriving new FOV and clamping at FOV/dist limits. */
+    /**
+     * F4: Distance slider keeps physical screen width constant, deriving the new FOV; past 12° / 110°
+     * the width gives way instead, so it stops (with the limit haptic) only at 0.5 / 40 m.
+     */
     private fun setScreenDist(distM: Float, hitDetent: Boolean, fromDrag: Boolean = false): PaletteActionResult {
         val out = FloatArray(2)
         val hitLimit = ScreenReadout.applyDistanceKeepingPhysicalWidth(

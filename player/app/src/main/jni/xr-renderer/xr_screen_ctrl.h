@@ -26,7 +26,9 @@
 // Shared default screen physical width bounds (metres) match PC streaming / main (16 m).
 // Local playback distance push (C2) uses SCREEN_LOCAL_MAX_WIDTH (120 m) to cover
 // 110 deg flat width at 40 m (2 * 40 * tan(55 deg) = 114.25 m); the far 巨幕 placement
-// (80 deg at 30 m) is 50.3 m wide flat.
+// (80 deg at 30 m) is 50.3 m wide flat. Every local screen is 12..110 deg wide at 0.5..40 m
+// (the distance push holds those angles by resizing), flat or curved no wider than that
+// 114.25 m, so the cap never binds and never stops a push.
 #define SCREEN_MIN_WIDTH           SCREEN_STREAM_MIN_WIDTH
 #define SCREEN_MAX_WIDTH           SCREEN_STREAM_MAX_WIDTH
 #define SCREEN_LOCAL_MAX_WIDTH     120.0f
@@ -39,7 +41,9 @@
 
 // Screen size (horizontal angular width, degrees) and detents (§6.12).
 // Size axis (stick X / size slider) keeps 30..90 deg; distance push (stick Y /
-// distance slider, C2) allows resulting angular width 12..110 deg across 0.5..40 m.
+// distance slider, C2) keeps the physical width while the angular width stays within
+// 12..110 deg, and past either end resizes the screen to hold it there, so the distance
+// always reaches both 0.5 and 40 m whatever the screen's size.
 #define SCREEN_FOV_MIN_DEG        30.0f
 #define SCREEN_FOV_MAX_DEG        90.0f
 #define SCREEN_DIST_FOV_MIN_DEG   12.0f
@@ -535,8 +539,10 @@ float screenSubtitlePhysicalScale(float curFovDeg, float distM);
 // the screen screenViewerDistM from them: baseM, or in front of a nearer screen
 float screenHeadUiDistM(float baseM, float screenViewerDistM);
 // F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
-// Limited only by distance [0.5..40 m] and resulting angular width [12..110 deg].
-// Returns 1 if clamped against either distance or angular-width limit in the direction of movement.
+// The distance is limited only by its own ends [0.5..40 m], the same for every screen. The
+// resulting angular width is held within [12..110 deg]: past 12 deg pushing away the width
+// grows to stay 12 deg wide (it still recedes), past 110 deg pulling in it shrinks to stay
+// 110 deg. Returns 1 if the move was clamped at 0.5 or 40 m in the direction of movement.
 int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float targetDistM,
                                             float* outFovDeg, float* outDistM);

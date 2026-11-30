@@ -225,47 +225,28 @@ public final class ScreenReadout {
     /**
      * F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
      * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
-     * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
-     * against either distance [0.5..40.0 m] or angular width [12°..110°] in the movement direction.
+     * The distance stops only at its own ends [0.5..40.0 m], the same for every screen size; the
+     * angular width is held within [12°..110°] by resizing past either end (pushed out past 12°
+     * the screen grows to stay 12° wide, pulled in past 110° it shrinks). Writes
+     * [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if the move was
+     * clamped at 0.5 or 40 m in its direction.
      */
     public static boolean applyDistanceKeepingPhysicalWidth(
             float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
         float fov0 = clampDistFov(curFovDeg);
         float d0 = clampDist(curDistM);
-        // C2 + A12: Consistent angular-width boundary check matching native xr_screen_ctrl.c
-        if (targetDistM > d0 + 1e-6f && fov0 <= DIST_FOV_MIN_DEG + 1e-4f) {
-            if (outFovAndDist != null && outFovAndDist.length >= 2) {
-                outFovAndDist[0] = DIST_FOV_MIN_DEG;
-                outFovAndDist[1] = d0;
-            }
-            return true;
-        }
-        if (targetDistM < d0 - 1e-6f && fov0 >= DIST_FOV_MAX_DEG - 1e-4f) {
-            if (outFovAndDist != null && outFovAndDist.length >= 2) {
-                outFovAndDist[0] = DIST_FOV_MAX_DEG;
-                outFovAndDist[1] = d0;
-            }
-            return true;
-        }
+        float target = Float.isFinite(targetDistM) ? targetDistM : d0;
         float physW = flatWidthMeters(fov0, d0);
-        float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MAX_DEG * 0.5))));
-        float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MIN_DEG * 0.5))));
-        float lo = Math.max(DIST_MIN_M, minDistForMaxFov);
-        float hi = Math.min(DIST_MAX_M, maxDistForMinFov);
-        if (lo > hi) {
-            lo = d0;
-            hi = d0;
-        }
         boolean hitLimit = false;
-        float dNew = targetDistM;
-        if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-4f) {
-            dNew = lo;
+        float dNew;
+        if (target > d0 + 1e-6f && target >= DIST_MAX_M - 1e-4f) {
+            dNew = DIST_MAX_M;
             hitLimit = true;
-        } else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-4f) {
-            dNew = hi;
+        } else if (target < d0 - 1e-6f && target <= DIST_MIN_M + 1e-4f) {
+            dNew = DIST_MIN_M;
             hitLimit = true;
         } else {
-            dNew = Math.max(lo, Math.min(hi, dNew));
+            dNew = clampDist(target);
         }
         float fovNew = clampDistFov(fovDegFromFlatWidth(physW, dNew));
         if (outFovAndDist != null && outFovAndDist.length >= 2) {

@@ -332,7 +332,7 @@ class ScreenReadoutAndPrefsTest {
     }
 
     @Test
-    fun f4ApplyDistanceKeepingPhysicalWidthPreservesWidthAndStopsAtC2Limits() {
+    fun f4ApplyDistanceKeepingPhysicalWidthPreservesWidthAndStopsOnlyAtTheDistanceEnds() {
         // Increasing distance from 3.0 -> 4.0 m shrinks FOV while keeping 2*D*tan(fov/2) constant
         val origHalfW = 3.0 * kotlin.math.tan(Math.toRadians(60.0 * 0.5))
         val out = FloatArray(2)
@@ -343,33 +343,31 @@ class ScreenReadoutAndPrefsTest {
         val newHalfW = out[1] * kotlin.math.tan(Math.toRadians(out[0] * 0.5))
         assertEquals(origHalfW, newHalfW, 1e-3)
 
-        // C2: Small 30 deg screen at 2.0 m pushes past old 30 deg floor all the way to 12 deg (~5.10 m)!
+        // C2: Small 30 deg screen at 2.0 m pushes past old 30 deg floor to 12 deg (~5.10 m) and,
+        // the distance being no longer bound to the size, on out to 12 m at 12 deg
         val hitMinFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(30f, 2.0f, 12.0f, out)
-        assertTrue(hitMinFov)
+        assertFalse(hitMinFov)
         assertEquals(ScreenReadout.DIST_FOV_MIN_DEG, out[0], 1e-3f)
-        val expectedMaxD = (2.0 * kotlin.math.tan(Math.toRadians(15.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
-        assertEquals(expectedMaxD, out[1], 1e-3f)
+        assertEquals(12.0f, out[1], 1e-4f)
 
-        // C2: Large 80 deg screen at 6.0 m pulls near past old 90 deg cap all the way to 110 deg!
+        // C2: Large 80 deg screen at 6.0 m pulls near past old 90 deg cap to 110 deg (~3.53 m),
+        // then on in to 1.2 m at 110 deg
         val hitMaxFov = ScreenReadout.applyDistanceKeepingPhysicalWidth(80f, 6.0f, 1.2f, out)
-        assertTrue(hitMaxFov)
+        assertFalse(hitMaxFov)
         assertEquals(ScreenReadout.DIST_FOV_MAX_DEG, out[0], 1e-3f)
-        val expectedMinD = (6.0 * kotlin.math.tan(Math.toRadians(40.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
-        assertEquals(expectedMinD, out[1], 1e-3f)
+        assertEquals(1.2f, out[1], 1e-4f)
 
         // C2: 50 deg screen at 3.0 m travels out to 12.0 m without hitting either clamp now...
         val hit12 = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 12.0f, out)
         assertFalse(hit12)
         assertEquals(12.0f, out[1], 1e-3f)
         assertTrue(out[0] > 12.5f && out[0] < 14.5f)
-        // ...and on out until its 2.80 m width is 12 deg, at 13.31 m (the 40 m cap is for
-        // screens wider than 8.41 m), exactly as native's C2 test
+        // ...and on out to the 40 m end: 12 deg wide from 13.31 m on, so 8.41 m wide there,
+        // exactly as native's C2 test
         val hitFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 40.0f, out)
         assertTrue(hitFar)
+        assertEquals(ScreenReadout.DIST_MAX_M, out[1], 1e-4f)
         assertEquals(ScreenReadout.DIST_FOV_MIN_DEG, out[0], 1e-3f)
-        val expectedFarD = (3.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(6.0))).toFloat()
-        assertEquals(expectedFarD, out[1], 1e-3f)
-        assertEquals(13.31f, out[1], 0.01f)
         // The 巨幕 (80 deg at 30 m, 50.3 m wide) goes out to the 40 m cap, 64.3 deg wide there
         val giantFar = ScreenReadout.applyDistanceKeepingPhysicalWidth(
             ScreenReadout.GIANT_FOV_DEG, ScreenReadout.GIANT_DIST_M, 60.0f, out,
@@ -382,13 +380,15 @@ class ScreenReadoutAndPrefsTest {
         assertFalse(atComfort)
         assertEquals(1.2f, out[1], 1e-3f)
         assertTrue(out[0] > 97.0f && out[0] < 101.0f)
-        // ...and pulling on to 0.5 m stops where its 2.80 m width reaches 110 deg, at 0.98 m
+        // ...and pulling on reaches the 0.5 m end: 110 deg wide from 0.98 m in
         val hitNear = ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 0.5f, out)
         assertTrue(hitNear)
+        assertEquals(ScreenReadout.DIST_MIN_M, out[1], 1e-5f)
         assertEquals(ScreenReadout.DIST_FOV_MAX_DEG, out[0], 1e-3f)
-        val expectedNearD = (3.0 * kotlin.math.tan(Math.toRadians(25.0)) / kotlin.math.tan(Math.toRadians(55.0))).toFloat()
-        assertEquals(expectedNearD, out[1], 1e-3f)
-        assertEquals(0.98f, out[1], 0.01f)
+        // A non-finite target stays put
+        assertFalse(ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, Float.NaN, out))
+        assertEquals(3.0f, out[1], 1e-5f)
+        assertEquals(50.0f, out[0], 1e-3f)
         // A small 30 deg screen at 1.5 m (0.80 m wide) does reach 0.5 m, at 77.6 deg
         val hitFloor = ScreenReadout.applyDistanceKeepingPhysicalWidth(30f, 1.5f, 0.3f, out)
         assertTrue(hitFloor)
@@ -402,6 +402,47 @@ class ScreenReadoutAndPrefsTest {
             12.0f,
         )
         assertEquals(refAt3, refAt12, 1e-3f)
+    }
+
+    @Test
+    fun farthestStaysFarthestAcrossAResize() {
+        // Headset report: pushed all the way out, then resized, it was no longer all the way
+        // out. The ends are 40 m and 0.5 m for every size and a resize keeps the distance.
+        val out = FloatArray(2)
+        assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 1000f, out))
+        assertEquals(ScreenReadout.DIST_MAX_M, out[1], 1e-4f)
+        for (raw in floatArrayOf(5f, 30f, 50f, 64f, 90f, 200f)) {
+            val fov = ScreenReadout.clampLocalSizeTarget(out[0], raw)
+            val again = FloatArray(2)
+            // Pushing on after the resize is the limit at once and moves nothing
+            assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(fov, ScreenReadout.DIST_MAX_M, 41f, again))
+            assertEquals(ScreenReadout.DIST_MAX_M, again[1], 1e-5f)
+            assertEquals(fov, again[0], 1e-3f)
+        }
+        assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3.0f, 0.01f, out))
+        assertEquals(ScreenReadout.DIST_MIN_M, out[1], 1e-5f)
+        for (raw in floatArrayOf(5f, 30f, 50f, 90f, 200f)) {
+            val fov = ScreenReadout.clampLocalSizeTarget(out[0], raw)
+            val again = FloatArray(2)
+            assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(fov, ScreenReadout.DIST_MIN_M, 0.4f, again))
+            assertEquals(ScreenReadout.DIST_MIN_M, again[1], 1e-5f)
+        }
+        // Every size from every start reaches both ends, inside 12..110 deg and the 120 m cap
+        for (fi in 0..20) {
+            val f0 = 12f + 98f * fi / 20f
+            for (di in 0..20) {
+                val d0 = (ScreenReadout.DIST_MIN_M * Math.pow(
+                    (ScreenReadout.DIST_MAX_M / ScreenReadout.DIST_MIN_M).toDouble(), di / 20.0,
+                )).toFloat()
+                assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(f0, d0, 1000f, out))
+                assertEquals(ScreenReadout.DIST_MAX_M, out[1], 1e-5f)
+                assertTrue(out[0] >= ScreenReadout.DIST_FOV_MIN_DEG - 1e-4f && out[0] <= ScreenReadout.DIST_FOV_MAX_DEG + 1e-4f)
+                assertTrue(ScreenReadout.flatWidthMeters(out[0], out[1]) < 120f)
+                assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(f0, d0, 0.01f, out))
+                assertEquals(ScreenReadout.DIST_MIN_M, out[1], 1e-6f)
+                assertTrue(out[0] >= ScreenReadout.DIST_FOV_MIN_DEG - 1e-4f && out[0] <= ScreenReadout.DIST_FOV_MAX_DEG + 1e-4f)
+            }
+        }
     }
 
     @Test
