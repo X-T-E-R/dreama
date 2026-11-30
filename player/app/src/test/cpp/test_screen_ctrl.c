@@ -5791,6 +5791,70 @@ static void testCornerResizeKeepsWAcrossRestart(void) {
     }
 }
 
+// Review report: the 巨幕 W (50.3 m) pulled in to 0.6 m (110 deg), moved by the bar out to 1.0 m
+// (81.2 deg, the screen keeps its width), then pushed by the stick to 1.05 m jumped to 110 deg:
+// W still read 50 m. The move's end now checks W against the screen where it was let go
+// (screenNominalWidthAfterMove, from grabMoveFinished), so the push goes on from 81 deg.
+static void testMoveRechecksNominalWidth(void) {
+    const float wGiant = 50.3f;
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    XrPosef pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.orientation.w = 1.0f;
+
+    float pw = 0.0f, pr = 0.0f;
+    screenPlacementForLocal(110.0f, 0.6f, 0.0f, 1, &pw, &pr);
+    pose.position.z = -1.0f;
+    float shown = screenFovFromPlacement(pw, 1.0f, pr, 0);
+    CHECK_NEAR(shown, 81.2f, 0.1f);
+    float w = screenNominalWidthAfterMove(wGiant, pose, head, pw, pr, 0);
+    CHECK_NEAR(w, pw, 1e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w, 1.0f), shown, 0.05f);
+    float pushed = screenFovForNominalWidth(w, 1.05f);
+    CHECK_NEAR(pushed, 78.4f, 0.15f);
+    // What it did before: 110 deg at 1.05 m
+    CHECK_NEAR(screenFovForNominalWidth(wGiant, 1.05f), 110.0f, 1e-3f);
+    // ...and the stick's distance step from there agrees
+    float outFov = 0.0f;
+    float outDist = 0.0f;
+    screenApplyDistanceNominal(w, 1.0f, 1.05f, &outFov, &outDist);
+    CHECK_NEAR(outDist, 1.05f, 1e-4f);
+    CHECK_NEAR(outFov, pushed, 0.05f);
+
+    // Off the head's axis (moved sideways and up): the head's distance is the one read
+    pose.position.x = 0.6f;
+    pose.position.y = 0.8f;
+    pose.position.z = 0.0f;
+    CHECK_NEAR(screenNominalWidthAfterMove(wGiant, pose, head, pw, pr, 0), pw, 1e-3f);
+
+    // A move that leaves the angle where W puts it keeps W: 12 deg at 40 m moved sideways
+    // (still 40 m) keeps the narrower width it was pushed out with
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    float fw = 0.0f, fr = 0.0f;
+    screenPlacementForLocal(12.0f, 40.0f, 0.0f, 1, &fw, &fr);
+    pose.position.x = 40.0f * sinf(0.5f);
+    pose.position.y = 0.0f;
+    pose.position.z = -40.0f * cosf(0.5f);
+    CHECK_NEAR(screenNominalWidthAfterMove(w0, pose, head, fw, fr, 0), w0, 1e-5f);
+    // ...and a mid-range screen moved, not nearer or farther, keeps its own
+    float mw = 0.0f, mr = 0.0f;
+    screenPlacementForLocal(70.0f, 3.0f, 0.0f, 1, &mw, &mr);
+    float w70 = screenFlatWidth(70.0f, 3.0f);
+    pose.position.x = 3.0f * sinf(-0.4f);
+    pose.position.z = -3.0f * cosf(-0.4f);
+    CHECK_NEAR(screenNominalWidthAfterMove(w70, pose, head, mw, mr, 0), w70, 1e-5f);
+
+    // Curved: the same, by the angle the arc shows from the head
+    float cw = 0.0f, cr = 0.0f;
+    screenPlacementForLocal(110.0f, 0.6f, 0.5f, 1, &cw, &cr);
+    pose.position.x = 0.0f;
+    pose.position.z = -1.0f;
+    float cShown = screenFovFromPlacement(cw, 1.0f, cr, 1);
+    float cwN = screenNominalWidthAfterMove(wGiant, pose, head, cw, cr, 1);
+    CHECK_NEAR(screenFovForNominalWidth(cwN, 1.0f), cShown, 0.05f);
+    CHECK(screenFovForNominalWidth(cwN, 1.05f) < cShown);
+}
+
 // Headset report: pushed as far as it goes, then made bigger or smaller, the screen was no longer
 // as far as it goes (the far end was where the screen got to 12 deg wide, so it moved with the
 // size). Now the far end is 40 m and the near end 0.5 m for every size, and a resize never
@@ -5965,5 +6029,6 @@ int main(void) {
     testNominalWidthRoundTrip();
     testNominalWidthSurvivesTheHead();
     testCornerResizeKeepsWAcrossRestart();
+    testMoveRechecksNominalWidth();
     return checksDone("xr_screen_ctrl");
 }

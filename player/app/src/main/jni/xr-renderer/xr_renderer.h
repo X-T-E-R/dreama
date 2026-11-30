@@ -1886,6 +1886,7 @@ typedef struct XrCtx {
     int resizeSavePending;
     float resizeFovDeg;
     float resizeDistM;
+    float resizeNominalW;
     ScreenViewDist screenViewDist;
     // Where the screen was put, as a distance (screenSetDistRead: the stick's own distance
     // while the screen sits where it left it, else the origin's), once a frame; what the

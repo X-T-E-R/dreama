@@ -158,6 +158,12 @@ float screenNominalWidthForPlacement(float keptW, float width, float placedDistM
     return screenNominalWidthFor(keptW, screenFovFromPlacement(width, d, radius, curved), d);
 }
 
+float screenNominalWidthAfterMove(float keptW, XrPosef screenPose, Vec3 head, float width,
+                                  float radius, int curved) {
+    return screenNominalWidthForPlacement(keptW, width, screenDistanceFrom(screenPose, head),
+                                          radius, curved);
+}
+
 float screenFovForNominalWidth(float nominalW, float distM) {
     return screenClampDistFov(screenFovFromFlatWidth(nominalW, screenClampDist(distM)));
 }

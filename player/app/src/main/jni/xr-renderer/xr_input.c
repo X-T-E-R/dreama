@@ -1153,6 +1153,17 @@ void recentreScreen(XrCtx* ctx) {
 static void grabMoveFinished(XrCtx* ctx) {
     Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     screenGrabMoveFinish(ctx->screenPose, head, &ctx->screenPlacedDistM, &ctx->screenSetDist);
+    if (ctx->localMedia && ctx->screenNominalW > 0.0f && ctx->grabMode == GRAB_MOVE
+            && roomEffective(ctx) <= 0 && !immersiveActive(ctx)) {
+        // Moved, the screen keeps its width and the distance changed under it: W checked
+        // against the screen where it was let go (a 巨幕 W of 50 m pulled in to 0.6 m at
+        // 110 deg and moved out to 1.0 m shows 81 deg; pushed to 1.05 m it went to 110 deg)
+        int curved = effectiveCurvature(ctx) > SCREEN_CURVE_EPS && ctx->cylinderSupported;
+        ctx->screenNominalW = screenNominalWidthAfterMove(ctx->screenNominalW, ctx->screenPose,
+                                                          head, ctx->screenWidth,
+                                                          ctx->screenRadius, curved);
+        ctx->screenNominalCheckPending = 0;
+    }
 }
 
 // Handed back only when a grab ends, so preferences are written once per move
@@ -1527,6 +1538,7 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         ctx->resizeSavePending = 1;
         ctx->resizeFovDeg = screenClampDistFov(clampedFov);
         ctx->resizeDistM = screenClampDist(d);
+        ctx->resizeNominalW = ctx->screenNominalW;
     }
     else {
         // R1: PC streaming corner resize matches main strictly (30..90 deg, max width 16 m)
@@ -1790,18 +1802,26 @@ static int canPoint(XrCtx* ctx, const InputFrame* f, int h) {
 // A local corner resize let go (whichever way the grab ended): saved as a stick adjust is,
 // so the local size and distance keys, the palette and the nominal width all take the new
 // size, and a later palette save writes it rather than the one from before. Nothing in a
-// room or round the viewer (their placement is not the one saved), nor over an adjust's own
-// save on the same frame.
-static void emitResizeSave(XrCtx* ctx, float* out, int skip) {
+// room or round the viewer (their placement is not the one saved). A stick adjust under way
+// (hold: begun on the frame the grab let go) puts it off: the adjust's own save, from the
+// resized screen, stands for it; one undone puts the resized screen back, and it is saved then.
+static void emitResizeSave(XrCtx* ctx, float* out, int inRoom, int hold) {
     if (!ctx->resizeSavePending || ctx->grabMode == GRAB_RESIZE) {
         return;
     }
-    ctx->resizeSavePending = 0;
-    if (!ctx->localMedia || skip || out[IN_ADJUST_SAVED] != 0.0f) {
+    if (!ctx->localMedia || inRoom || out[IN_ADJUST_SAVED] != 0.0f) {
+        // Not saved here, or the adjust saved this frame already has the screen as it is
+        ctx->resizeSavePending = 0;
         return;
     }
+    if (hold) {
+        return;
+    }
+    ctx->resizeSavePending = 0;
     float fovDeg = ctx->resizeFovDeg;
     float distM = ctx->resizeDistM;
+    // The resize's (an adjust undone after it, or a focus loss's, has its own back by now)
+    ctx->screenNominalW = ctx->resizeNominalW;
     out[IN_ADJUST_SAVED] = 1.0f;
     out[IN_ADJUST_FOV_TENTHS] = roundf(fovDeg * 10.0f);
     out[IN_ADJUST_DIST_CM] = roundf(distM * 100.0f);
@@ -1852,7 +1872,6 @@ static void releaseInput(XrCtx* ctx, float* out) {
         ctx->grabByGaze = 0;
         ctx->poseDirty = 1;
     }
-    emitResizeSave(ctx, out, roomEffective(ctx) > 0 || immersiveActive(ctx));
     float fovDeg = 0.0f;
     float distM = 0.0f;
     if (screenInputLandGlide(&ctx->screenCtrl, &fovDeg, &distM)) {
@@ -1876,7 +1895,14 @@ static void releaseInput(XrCtx* ctx, float* out) {
         screenAdjustSnapshotRestore(&ctx->adjustSnap, &ctx->screenPose, &ctx->screenWidth,
                                     &ctx->screenRadius, &ctx->screenPlacedDistM);
         ctx->screenAdjustActive = 0;
+        if (ctx->screenCtrl.preAdjustNominalW > 0.0f) {
+            // ...and the nominal width it had, as B's undo puts it back
+            ctx->screenNominalW = ctx->screenCtrl.preAdjustNominalW;
+        }
     }
+    // A corner resize the focus loss let go, or one an adjust held off and the focus loss
+    // undid: saved now (a glide landed above has saved the screen as it is instead)
+    emitResizeSave(ctx, out, roomEffective(ctx) > 0 || immersiveActive(ctx), 0);
     ctx->uiHapticSecondAtNs = 0;
     screenInputReset(&ctx->screenCtrl);
     screenStickBadgeReset(&ctx->stickBadge);
@@ -4519,10 +4545,13 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
             && !in.inRoom && ctx->grabMode == GRAB_NONE
             && !ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustGliding) {
         // The saved W, once, against the screen as it was put back: its width at the distance
-        // it was placed at (not the head's, which moves). One that does not fit it (a resize
+        // it was set at (not the head's, which moves). One that does not fit it (a resize
         // saved by a build that did not keep W with it) is the width that screen makes
         ctx->screenNominalCheckPending = 0;
-        float placed = ctx->screenPlacedDistM >= 0.25f ? ctx->screenPlacedDistM : dist;
+        // The distance the screen was set at, restored with the pose (the stick's stamp, else
+        // the placement's from the origin), as the palette reads it
+        float setDist = screenSetDistRead(screenSetDistInForce(ctx), ctx->screenPose);
+        float placed = setDist >= 0.25f ? setDist : dist;
         ctx->screenNominalW = screenNominalWidthForPlacement(ctx->screenNominalW,
                                                              ctx->screenWidth, placed,
                                                              ctx->screenRadius, f->curved);
@@ -4813,7 +4842,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     f->out[IN_STICK_BADGE_STICK_Y] = badgeOut.stickY;
     f->out[IN_STICK_BADGE_LIMITS] = (float)badgeOut.limitMask;
 
-    emitResizeSave(ctx, f->out, in.inRoom || res.adjustActive || res.adjustGliding);
+    emitResizeSave(ctx, f->out, in.inRoom, res.adjustActive || res.adjustGliding);
 
     // Only clicks that began on a control (e.g. visible TransportBar) pass
     // VR_BUTTON_LEFT to Java; screen clicks use IN_LOCAL_PLAY_PAUSE instead.

@@ -578,6 +578,12 @@ float screenKeptNominalWidth(float keptW, float fovDeg, float distM);
 // screen makes at that distance is the one checked
 float screenNominalWidthForPlacement(float keptW, float width, float placedDistM, float radius,
                                      int curved);
+// The same after a move (the bar's or a drag's): the screen keeps its width and the distance is
+// the head's from where it was let go, so a W the new angle no longer fits (a 巨幕 W pulled in to
+// 110 deg and moved back out to 81 deg) is the width it now shows, and the stick's next push
+// starts from the angle the screen shows rather than jumping to 110 deg
+float screenNominalWidthAfterMove(float keptW, XrPosef screenPose, Vec3 head, float width,
+                                  float radius, int curved);
 // The angular width a screen of nominal width W shows at distM: clamped to 12..110 deg
 float screenFovForNominalWidth(float nominalW, float distM);
 // F4/C2: Applies a distance change to a screen of nominal width W. The distance is limited only by
