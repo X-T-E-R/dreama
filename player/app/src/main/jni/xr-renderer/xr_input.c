@@ -100,11 +100,12 @@ static XrAction makeAction(XrCtx* ctx, XrActionType type, const char* name, cons
 
 // One unsupported path rejects a whole profile, so the full set is offered
 // first and a runtime that does not recognise this controller falls back to
-// aim and trigger, which every profile has. The vibration goes first of all,
-// then the menu button, so a runtime that refused either would cost gamepad
-// mode its rumble, or its Start and switch, rather than the pointer anything.
-static void suggestBindings(XrCtx* ctx, const char* profile, int level, int haptic) {
-    XrActionSuggestedBinding b[24];
+// aim and trigger, which every profile has. The touch sensors go first of
+// all, then the vibration, then the menu button, so a runtime that refused
+// any would cost the drawn hands their touch, gamepad mode its rumble, or its
+// Start and switch, rather than the pointer anything.
+static void suggestBindings(XrCtx* ctx, const char* profile, int level, int haptic, int touch) {
+    XrActionSuggestedBinding b[32];
     uint32_t n = 0;
     int full = level >= BIND_FULL;
     int menu = 0;
@@ -112,7 +113,13 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
     // x and y on the left controller, a and b on the right
     static const char* rightClick[HAND_COUNT] = { "input/x/click", "input/a/click" };
     static const char* middleClick[HAND_COUNT] = { "input/y/click", "input/b/click" };
+    static const char* lowerTouch[HAND_COUNT] = { "input/x/touch", "input/a/touch" };
+    static const char* upperTouch[HAND_COUNT] = { "input/y/touch", "input/b/touch" };
     int simple = strstr(profile, "/khr/") != NULL;
+    // Only Touch has a rest for the thumb beside the buttons
+    int thumbrest = strstr(profile, "/oculus/") != NULL;
+    touch = touch && full && !simple && ctx->triggerTouchAction != XR_NULL_HANDLE
+            && ctx->thumbTouchAction != XR_NULL_HANDLE;
 
     for (int h = 0; h < HAND_COUNT; h++) {
         char path[XR_MAX_PATH_LENGTH];
@@ -173,6 +180,22 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
             b[n++].binding = toPath(ctx, path);
             menu = 1;
         }
+
+        // Only for posing the hands drawn in place of the controller model:
+        // the index on the trigger, the thumb anywhere on the face
+        if (touch) {
+            snprintf(path, sizeof(path), "%s/input/trigger/touch", hands[h]);
+            b[n].action = ctx->triggerTouchAction;
+            b[n++].binding = toPath(ctx, path);
+
+            const char* thumb[4] = { "input/thumbstick/touch", lowerTouch[h], upperTouch[h],
+                                     thumbrest ? "input/thumbrest/touch" : NULL };
+            for (int t = 0; t < 4 && thumb[t] != NULL; t++) {
+                snprintf(path, sizeof(path), "%s/%s", hands[h], thumb[t]);
+                b[n].action = ctx->thumbTouchAction;
+                b[n++].binding = toPath(ctx, path);
+            }
+        }
     }
 
     XrInteractionProfileSuggestedBinding suggest = { XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
@@ -183,24 +206,29 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
     int vibration = haptic && ctx->hapticAction != XR_NULL_HANDLE;
     XrResult res = xrSuggestInteractionProfileBindings(ctx->instance, &suggest);
     if (XR_SUCCEEDED(res)) {
-        LOGI("bindings accepted for %s (%s%s)", profile,
+        LOGI("bindings accepted for %s (%s%s%s)", profile,
              menu ? "full, with the menu button" : (full ? "full" : "reduced"),
-             vibration ? ", with the vibration" : "");
+             vibration ? ", with the vibration" : "", touch ? ", with touch" : "");
         ctx->menuBound |= menu;
         ctx->hapticBound |= vibration;
+        ctx->touchBound |= touch;
+    }
+    else if (touch) {
+        LOGW("bindings with touch rejected for %s (%d), trying without it", profile, res);
+        suggestBindings(ctx, profile, level, haptic, 0);
     }
     else if (vibration) {
         LOGW("bindings with the vibration rejected for %s (%d), trying without it", profile, res);
-        suggestBindings(ctx, profile, level, 0);
+        suggestBindings(ctx, profile, level, 0, 0);
     }
     else if (menu) {
         LOGW("full bindings with the menu button rejected for %s (%d), trying without it",
              profile, res);
-        suggestBindings(ctx, profile, BIND_FULL, 0);
+        suggestBindings(ctx, profile, BIND_FULL, 0, 0);
     }
     else if (full) {
         LOGW("full bindings rejected for %s (%d), trying aim and trigger only", profile, res);
-        suggestBindings(ctx, profile, BIND_REDUCED, 0);
+        suggestBindings(ctx, profile, BIND_REDUCED, 0, 0);
     }
     else {
         LOGW("bindings rejected for %s (%d)", profile, res);
@@ -316,6 +344,11 @@ int initXrInput(XrCtx* ctx) {
     // Only the host's rumble in gamepad mode drives it
     ctx->hapticAction = makeAction(ctx, XR_ACTION_TYPE_VIBRATION_OUTPUT, "rumble",
                                    "Rumble from the game");
+    // Only for posing the hands drawn in place of the controller model
+    ctx->triggerTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "triggertouch",
+                                         "Finger on the trigger");
+    ctx->thumbTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbtouch",
+                                       "Thumb on the controller");
 
     if (ctx->aimAction == XR_NULL_HANDLE || ctx->triggerAction == XR_NULL_HANDLE) {
         return 0;
@@ -324,13 +357,14 @@ int initXrInput(XrCtx* ctx) {
     // The simple controller has no thumbstick or face buttons for the
     // pointer or the pad, so it is offered aim, trigger, grip and the
     // vibration alone
-    suggestBindings(ctx, "/interaction_profiles/khr/simple_controller", BIND_FULL, 1);
-    suggestBindings(ctx, "/interaction_profiles/oculus/touch_controller", BIND_MENU, 1);
+    suggestBindings(ctx, "/interaction_profiles/khr/simple_controller", BIND_FULL, 1, 0);
+    suggestBindings(ctx, "/interaction_profiles/oculus/touch_controller", BIND_MENU, 1, 1);
     if (ctx->picoInteraction) {
         // The one extension covers both. Without its own suggestion a Pico Neo 3
         // drops to the simple controller and loses the stick and buttons.
-        suggestBindings(ctx, "/interaction_profiles/bytedance/pico4_controller", BIND_MENU, 1);
-        suggestBindings(ctx, "/interaction_profiles/bytedance/pico_neo3_controller", BIND_MENU, 1);
+        suggestBindings(ctx, "/interaction_profiles/bytedance/pico4_controller", BIND_MENU, 1, 1);
+        suggestBindings(ctx, "/interaction_profiles/bytedance/pico_neo3_controller", BIND_MENU, 1,
+                        1);
     }
 
     // Hands. aim_activate is the spec's own name for pointing at something out

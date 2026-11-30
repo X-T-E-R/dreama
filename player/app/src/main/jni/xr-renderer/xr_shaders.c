@@ -1004,6 +1004,61 @@ const char* const MODEL_FRAGMENT_SRC =
     "    fragColor = vec4(v_color, 1.0);\n"
     "}\n";
 
+// The hands drawn in place of the controller model (xr_hand.h). Each vertex
+// follows two of the sixteen bones, blended by its weight; the mesh is made in
+// hand space and u_model puts it at the grip. The 3x3s are turns, at most a
+// mirror for the left hand, so they carry the normals as they are.
+const char* const HAND_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec3 a_position;\n"
+    "in vec3 a_normal;\n"
+    "in vec2 a_bones;\n"
+    "in vec2 a_weightAlpha;\n"
+    "uniform mat4 u_viewproj;\n"
+    "uniform mat4 u_model;\n"
+    "uniform mat4 u_bones[16];\n"
+    "uniform vec3 u_eye;\n"
+    "out vec3 v_normal;\n"
+    "out vec3 v_toEye;\n"
+    "out float v_alpha;\n"
+    "void main() {\n"
+    "    int b0 = clamp(int(a_bones.x + 0.5), 0, 15);\n"
+    "    int b1 = clamp(int(a_bones.y + 0.5), 0, 15);\n"
+    "    float w = a_weightAlpha.x;\n"
+    "    mat4 skin = u_bones[b0] * w + u_bones[b1] * (1.0 - w);\n"
+    "    vec4 p = u_model * (skin * vec4(a_position, 1.0));\n"
+    "    v_normal = mat3(u_model) * (mat3(skin) * a_normal);\n"
+    "    v_toEye = u_eye - p.xyz;\n"
+    "    v_alpha = a_weightAlpha.y;\n"
+    "    gl_Position = u_viewproj * p;\n"
+    "}\n";
+
+// Soft and matte: a wrapped key light from the same place as the model's,
+// over a sky to ground ambient, with a cool rim where the surface turns away
+// from the eye that also thins it a little there. Written premultiplied, as
+// the models' layer is composed.
+const char* const HAND_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "in vec3 v_normal;\n"
+    "in vec3 v_toEye;\n"
+    "in float v_alpha;\n"
+    "uniform float u_alpha;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    vec3 n = normalize(v_normal);\n"
+    "    vec3 e = normalize(v_toEye);\n"
+    "    float wrap = max((dot(n, vec3(-0.303, 0.808, 0.505)) + 0.6) / 1.6, 0.0);\n"
+    "    vec3 amb = mix(vec3(0.52, 0.50, 0.50), vec3(0.70, 0.72, 0.76), n.y * 0.5 + 0.5);\n"
+    "    float rim = 1.0 - clamp(dot(n, e), 0.0, 1.0);\n"
+    "    float fres = rim * rim * rim;\n"
+    "    vec3 rgb = vec3(0.80, 0.78, 0.76) * (amb * 0.55 + 0.62 * wrap)\n"
+    "            + vec3(0.30, 0.31, 0.33) * fres;\n"
+    "    float a = (0.94 - 0.40 * fres) * v_alpha * u_alpha;\n"
+    "    fragColor = vec4(min(rgb, vec3(1.0)) * a, a);\n"
+    "}\n";
+
 // depth3d G4/G5a: instanced danmaku quad pass into per-eye overlay textures placed at
 // real mid distance d_mid. Coordinates a_rect = (x0, y0, w, h) in top-down normalized
 // [0..1] zone space. Per-eye relative disparity shifts FAR backward and NEAR forward

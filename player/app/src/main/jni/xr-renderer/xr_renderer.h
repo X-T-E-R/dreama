@@ -58,6 +58,7 @@
 #include "xr_overlay.h"
 #include "xr_danmaku.h"
 #include "xr_immersive.h"
+#include "xr_hand.h"
 
 #define TAG "moonlight-xr"
 
@@ -1639,6 +1640,13 @@ typedef struct XrCtx {
     XrAction scrollAction;
     XrAction grabAction;
     XrAction toggleAction;
+    // The index on the trigger and the thumb on the face of the controller,
+    // capacitive, for the hands drawn in place of the model only. Offered to
+    // the profiles that have the sensors and dropped first where one will not
+    // take them, so they never cost anything else its binding.
+    XrAction triggerTouchAction;
+    XrAction thumbTouchAction;
+    int touchBound;
     // The hands' own aim, pinch and grasp, read in place of aim, trigger and
     // grab while a hand is on a hand profile
     XrAction handAimAction;
@@ -1847,6 +1855,31 @@ typedef struct XrCtx {
     // The input pass synced the actions this frame, which the grips are read
     // through, so they are not synced twice
     int actionsSynced;
+    // What the model is drawn as: 0 a hand at each grip, posed from the
+    // trigger, grip and thumb (xr_hand.h), the default; 1 the bundled
+    // controller. Handed down from the settings before the first frame.
+    int modelLookController;
+    // The hands' own buffers and program, made the first time one shows. One
+    // failure is enough to stop trying, and the controller is drawn instead.
+    GLuint handVertexBuffer;
+    GLuint handIndexBuffer;
+    int handIndexCount;
+    GLuint handProgram;
+    GLint handViewProjUniform;
+    GLint handMatrixUniform;
+    GLint handBonesUniform;
+    GLint handEyeUniform;
+    GLint handAlphaUniform;
+    int handsReady;
+    int handsFailed;
+    // Whether this frame draws hands, and each one's pose: the smoothed
+    // weights, the bones' skinning matrices and how far it has faded in
+    int handsDrawn;
+    HandPoseFilter handFilter[HAND_COUNT];
+    float handSkin[HAND_COUNT][HAND_BONE_COUNT][16];
+    float handAlpha[HAND_COUNT];
+    XrTime handShownSince[HAND_COUNT];
+    XrTime handLastTime;
     XrVector3f beamStart;
     XrVector3f beamEnd;
     XrVector3f headPos;

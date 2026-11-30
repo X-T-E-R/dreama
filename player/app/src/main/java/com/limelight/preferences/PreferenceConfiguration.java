@@ -120,6 +120,11 @@ public class PreferenceConfiguration {
     public static final String VR_DOFF_GRACE_PREF_STRING = "checkbox_vr_doff_grace";
     public static final String VR_SHOW_RAY_PREF_STRING = "checkbox_vr_show_ray";
     public static final String VR_CONTROLLER_MODEL_PREF_STRING = "checkbox_vr_controller_model";
+    // What that model is drawn as: a hand at each grip, posed from the
+    // trigger, grip and thumb, or the bundled controller
+    public static final String VR_CONTROLLER_LOOK_PREF_STRING = "list_vr_controller_look";
+    public static final String VR_CONTROLLER_LOOK_HAND = "hand";
+    public static final String VR_CONTROLLER_LOOK_CONTROLLER = "controller";
     // Head aim, and its pixels a degree and dead zone in degrees a second, in
     // the whole units of the HEAD_AIM_ lanes in XrShared
     public static final String VR_HEAD_AIM_PREF_STRING = "checkbox_vr_head_aim";
@@ -282,6 +287,8 @@ public class PreferenceConfiguration {
     // A generic controller drawn in each hand, where the real one is. Off, as
     // every new drawing starts.
     static final boolean DEFAULT_VR_CONTROLLER_MODEL = false;
+    // Hands, the way the headset's own home draws its controllers
+    static final String DEFAULT_VR_CONTROLLER_LOOK = VR_CONTROLLER_LOOK_HAND;
     // Turning the head moves the host's mouse while the screen is locked to
     // it. Off, since it takes the mouse over for a game that wants it.
     static final boolean DEFAULT_VR_HEAD_AIM = false;
@@ -435,6 +442,8 @@ public class PreferenceConfiguration {
     public boolean vrShowRay;
     // Whether the bundled controller model is drawn at each hand
     public boolean vrControllerModel;
+    // Whether it is drawn as a hand rather than the controller
+    public boolean vrControllerHands;
     // Whether a session starts with head aim on, how many pixels the mouse
     // moves for a degree the head turns, and how slow a turn in degrees a
     // second sends nothing
@@ -720,6 +729,13 @@ public class PreferenceConfiguration {
 
     static boolean controllerModelOn(SharedPreferences prefs) {
         return prefs.getBoolean(VR_CONTROLLER_MODEL_PREF_STRING, DEFAULT_VR_CONTROLLER_MODEL);
+    }
+
+    // Hands unless the controller was chosen: a value this build does not
+    // know reads as the default
+    static boolean controllerHands(SharedPreferences prefs) {
+        return !VR_CONTROLLER_LOOK_CONTROLLER.equals(
+                prefs.getString(VR_CONTROLLER_LOOK_PREF_STRING, DEFAULT_VR_CONTROLLER_LOOK));
     }
 
     static boolean headAimOn(SharedPreferences prefs) {
@@ -1666,6 +1682,7 @@ public class PreferenceConfiguration {
         config.vrDoffGrace = doffGraceOn(prefs);
         config.vrShowRay = rayShown(prefs);
         config.vrControllerModel = controllerModelOn(prefs);
+        config.vrControllerHands = controllerHands(prefs);
         config.vrHeadAim = headAimOn(prefs);
         config.vrHeadAimSensitivity = headAimSensitivity(prefs);
         config.vrHeadAimDeadZone = headAimDeadZone(prefs);

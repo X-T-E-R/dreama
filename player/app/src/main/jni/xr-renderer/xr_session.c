@@ -918,6 +918,12 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     if (ctx->modelProgram != 0) {
         glDeleteProgram(ctx->modelProgram);
     }
+    // And the hands drawn in their place, which exist once one has shown
+    glDeleteBuffers(1, &ctx->handVertexBuffer);
+    glDeleteBuffers(1, &ctx->handIndexBuffer);
+    if (ctx->handProgram != 0) {
+        glDeleteProgram(ctx->handProgram);
+    }
     free(ctx->roomModelVerts);
     free(ctx->roomModelIndices);
     freeComingRoom(ctx);

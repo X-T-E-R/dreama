@@ -438,6 +438,10 @@
     <string name="settings_hand_tracking_sub">放下手柄时用双手指向并捏合点击，连续捏合三次可锁定防误触</string>
     <string name="settings_show_ray_title">显示手柄射线</string>
     <string name="settings_show_ray_sub">关闭后只保留屏幕上的落点光斑</string>
+    <string name="settings_controller_look_title">手柄外观</string>
+    <string name="settings_controller_look_sub">VR 里的手柄画成一只手，扣扳机、握紧、按键时手指跟着动；需在 VR 显示面板打开「手柄模型」</string>
+    <string name="settings_controller_look_hand">手</string>
+    <string name="settings_controller_look_controller">手柄</string>
     <string name="settings_pointer_sleep_title">静止时隐藏指针</string>
     <string name="settings_pointer_sleep_sub">手柄放着不动几秒后自动收起指针，移动时恢复</string>
     <string name="settings_head_aim_title">头部瞄准</string>

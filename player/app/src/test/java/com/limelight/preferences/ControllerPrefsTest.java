@@ -83,6 +83,37 @@ public class ControllerPrefsTest {
     }
 
     @Test
+    public void theModelIsDrawnAsHandsUnlessTheControllerIsChosen() {
+        assertEquals("list_vr_controller_look",
+                PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING);
+        assertEquals("hand", PreferenceConfiguration.DEFAULT_VR_CONTROLLER_LOOK);
+
+        FakePrefs prefs = new FakePrefs();
+        assertTrue(PreferenceConfiguration.controllerHands(prefs));
+        prefs.putString(PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING,
+                PreferenceConfiguration.VR_CONTROLLER_LOOK_CONTROLLER);
+        assertFalse(PreferenceConfiguration.controllerHands(prefs));
+        // Its own setting: the model's switch and the ray's are untouched
+        assertFalse(PreferenceConfiguration.controllerModelOn(prefs));
+        assertTrue(PreferenceConfiguration.rayShown(prefs));
+        prefs.putString(PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING,
+                PreferenceConfiguration.VR_CONTROLLER_LOOK_HAND);
+        assertTrue(PreferenceConfiguration.controllerHands(prefs));
+        // Anything else is the default
+        prefs.putString(PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING, "glove");
+        assertTrue(PreferenceConfiguration.controllerHands(prefs));
+    }
+
+    @Test
+    public void theLookIsChosenInTheSettingsWithItsOwnStrings() throws Exception {
+        String strings = new String(Files.readAllBytes(res("values/strings_depth3d.xml").toPath()),
+                StandardCharsets.UTF_8);
+        assertTrue(strings.contains("<string name=\"settings_controller_look_title\">手柄外观</string>"));
+        assertTrue(strings.contains("<string name=\"settings_controller_look_hand\">手</string>"));
+        assertTrue(strings.contains("<string name=\"settings_controller_look_controller\">手柄</string>"));
+    }
+
+    @Test
     public void theLogLinesSayHowTheControllersAreDrawn() {
         assertTrue(PreferenceConfiguration.inputLabel(true, false, true, "=")
                 .endsWith(" showRay=false controllerModel=true"));

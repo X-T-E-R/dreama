@@ -703,6 +703,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // Whether the controller model is drawn, which the Display tab's row
     // then writes back
     private native void nativeSetControllerModel(long ctx, boolean on);
+    // Whether that model is drawn as a hand at each grip rather than the
+    // controller, from the settings
+    private native void nativeSetControllerLook(long ctx, boolean hands);
     private native void nativeUploadPicker(long ctx, ByteBuffer grid, ByteBuffer button, int cells);
     private native void nativeUploadCogSheet(long ctx, int art, ByteBuffer sheet);
     private native void nativeUploadCogButton(long ctx, ByteBuffer button);
@@ -2677,6 +2680,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         // one way the controllers switch themselves
         nativeSetGamepad(nativeCtx, prefs.vrGamepadToggle, prefs.deadzonePercentage);
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
+        nativeSetControllerLook(nativeCtx, prefs.vrControllerHands);
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
         nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);

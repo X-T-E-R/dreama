@@ -75,6 +75,7 @@ class StreamSettingsMapperTest {
         assertEquals(cfg.vrDoffGrace, snap.doffGrace)
         assertEquals(cfg.vrHandTracking, snap.handTracking)
         assertEquals(cfg.vrShowRay, snap.showRay)
+        assertEquals(cfg.vrControllerHands, snap.controllerLook == ControllerLook.HAND)
         assertEquals(cfg.vrPointerSleep, snap.pointerSleep)
         assertEquals(cfg.vrHeadAim, snap.headAim)
         assertEquals(cfg.vrClickSound, snap.clickSound)
@@ -487,5 +488,32 @@ class StreamSettingsMapperTest {
         upgraded.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
         assertTrue(StreamSettingsMapper.read(upgraded, HeadsetProfile.STANDARD).paletteRaiseToShow)
         assertTrue(PreferenceConfiguration.readPreferences(upgraded, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
+    }
+
+    @Test
+    fun controllerLookDefaultsToHandsAndPersists() {
+        val store = MapPrefsStore()
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerHands)
+
+        StreamSettingsMapper.setControllerLook(store, ControllerLook.CONTROLLER)
+        assertEquals("controller", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
+        assertEquals(ControllerLook.CONTROLLER, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerHands)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+        // The ray and the model's own switch are left where they were
+        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).showRay)
+        assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerModel)
+
+        StreamSettingsMapper.setControllerLook(store, ControllerLook.HAND)
+        assertEquals("hand", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+
+        // A value from another build reads as the default
+        store.putString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, "glove")
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+        assertEquals(ControllerLook.HAND, ControllerLook.fromPref(null))
+        assertEquals(ControllerLook.CONTROLLER, ControllerLook.fromPref("controller"))
     }
 }
