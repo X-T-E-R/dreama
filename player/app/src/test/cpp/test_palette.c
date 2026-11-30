@@ -5,6 +5,7 @@
 // palette-hand suppression, grip & hand-tracking drag, and 40% adjust dimming.
 
 #include "check.h"
+#include "hand_bounds.h"
 #include "xr_palette.h"
 #include "xr_hand.h"
 #include "xr_roommesh.h"
@@ -75,7 +76,7 @@ static void testHandMountPoseAndRightHandMirror(void) {
     CHECK_NEAR(pL.position.z,  pR.position.z, 1e-4f);
 
     // 1. Identity grip pose (side-held tablet plane in controller GRIP space):
-    // Bottom edge sits at grip (+14.8 cm, +0.2 cm, -0.1 cm) for left hand (nearest edge +4.8 cm).
+    // Bottom edge sits at grip (+14.8 cm, +1.0 cm, +0.1 cm) for left hand (nearest edge +4.8 cm).
     // Normal tilts 42 deg from grip +Y toward +Z: n = (0, cos42, sin42); text-up points
     // forward-up: u = (0, sin42, -cos42); no roll: r = (1, 0, 0).
     float tiltRad = PALETTE_MOUNT_TILT_DEG_DEFAULT * (float)M_PI / 180.0f;
@@ -88,8 +89,8 @@ static void testHandMountPoseAndRightHandMirror(void) {
     CHECK_NEAR(PALETTE_H_M, 0.15f, 1e-5f);
     CHECK_NEAR(PALETTE_HAND_CLEARANCE_M, 0.015f, 1e-5f);
     CHECK_NEAR(PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT, 14.8f, 1e-4f);
-    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT, 0.2f, 1e-4f);
-    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT, -0.1f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT, 1.0f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT, 0.1f, 1e-4f);
     CHECK_NEAR(PALETTE_MOUNT_TILT_DEG_DEFAULT, 42.0f, 1e-4f);
     CHECK_NEAR(PALETTE_MOUNT_SCALE_DEFAULT, 1.0f, 1e-4f);
     CHECK_NEAR(pL.position.y, -0.25f + centerYLocal, 1e-4f);
@@ -2181,24 +2182,24 @@ static void testThumbWebNearRayPinAndFlyBack(void) {
     CHECK_NEAR(rp.pose.position.z, expectedTarget.position.z, 1e-4f);
 }
 
-// Amendment: Natural hold visibility & forward extent (aim pitched +15 deg and -30 deg,
+// Amendment: Natural hold visibility & forward extent (grip pitched +15 deg and -30 deg,
 // eye 35 cm above and 35 cm behind): front face must be visible from eye (normal within
-// 75 deg of eye direction) and panel must extend forward ahead of aim origin (not behind
+// 75 deg of eye direction) and panel must extend forward ahead of grip origin (not behind
 // toward the wrist). Also tests paletteComputeGripInAim diagnostic transform.
-static void testAimMountNaturalHoldAndGripInAim(void) {
+static void testGripMountNaturalHoldAndGripInAim(void) {
     Vec3 localX = { 1.0f, 0.0f, 0.0f };
     Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
     Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
-    Vec3 aimOrigin = { -0.10f, -0.35f, -0.35f };
-    // Eye sits 35 cm above and 35 cm behind the aim origin
-    Vec3 eye = { aimOrigin.x, aimOrigin.y + 0.35f, aimOrigin.z + 0.35f };
+    Vec3 gripOrigin = { -0.10f, -0.35f, -0.35f };
+    // Eye sits 35 cm above and 35 cm behind the grip origin
+    Vec3 eye = { gripOrigin.x, gripOrigin.y + 0.35f, gripOrigin.z + 0.35f };
     const float pitchesDeg[2] = { 15.0f, -30.0f };
     float halfH = PALETTE_H_M * 0.5f;
 
     for (int i = 0; i < 2; i++) {
-        XrPosef aim = identityPose(aimOrigin.x, aimOrigin.y, aimOrigin.z);
-        aim.orientation = axisAngleQuat(localX, pitchesDeg[i] * (float)M_PI / 180.0f);
-        XrPosef pal = paletteComputeHandBasePose(aim, 0, 0);
+        XrPosef grip = identityPose(gripOrigin.x, gripOrigin.y, gripOrigin.z);
+        grip.orientation = axisAngleQuat(localX, pitchesDeg[i] * (float)M_PI / 180.0f);
+        XrPosef pal = paletteComputeHandBasePose(grip, 0, 0);
 
         // Front face visible from eye: normal within 75 deg of eye direction
         float normAngleDeg = paletteNormalAngleDeg(pal, eye);
@@ -2207,7 +2208,7 @@ static void testAimMountNaturalHoldAndGripInAim(void) {
         Vec3 toEye = vecSub(eye, (Vec3){ pal.position.x, pal.position.y, pal.position.z });
         CHECK(vecDot(palN, toEye) > 0.0f);
 
-        // Panel extends forward ahead of the aim origin (does not pass behind toward wrist)
+        // Panel extends forward ahead of the grip origin (does not pass behind toward wrist)
         Vec3 palU = quatRotate(pal.orientation, yLocal);
         Vec3 topWorld = {
             pal.position.x + halfH * palU.x,
@@ -2219,18 +2220,18 @@ static void testAimMountNaturalHoldAndGripInAim(void) {
             pal.position.y - halfH * palU.y,
             pal.position.z - halfH * palU.z
         };
-        CHECK(pal.position.z < aim.position.z);
+        CHECK(pal.position.z < grip.position.z);
         CHECK(topWorld.z < pal.position.z);
-        CHECK(botWorld.z <= aim.position.z + 0.030f);
+        CHECK(botWorld.z <= grip.position.z + 0.030f);
 
         // In grip local frame: centre and top are strictly forward (-Z), bottom anchored at default bottomZ
-        XrPosef palInAim = poseInFrame(aim, pal);
-        Vec3 uInAim = quatRotate(palInAim.orientation, yLocal);
-        CHECK(palInAim.position.z < 0.0f);
-        CHECK(uInAim.z < 0.0f);
-        CHECK_NEAR(palInAim.position.z - halfH * uInAim.z,
+        XrPosef palInGrip = poseInFrame(grip, pal);
+        Vec3 uInGrip = quatRotate(palInGrip.orientation, yLocal);
+        CHECK(palInGrip.position.z < 0.0f);
+        CHECK(uInGrip.z < 0.0f);
+        CHECK_NEAR(palInGrip.position.z - halfH * uInGrip.z,
                    PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT * 0.01f, 1e-4f);
-        CHECK(palInAim.position.z + halfH * uInAim.z < palInAim.position.z);
+        CHECK(palInGrip.position.z + halfH * uInGrip.z < palInGrip.position.z);
     }
 
     // Diagnostic aim->grip relative transform: exact quaternion, axes & world-pose invariance
@@ -3404,23 +3405,48 @@ static void testDockPressScrubAndTap(void) {
 }
 
 // Samples the hand-mounted palette+dock card rectangles against the swept bounding
-// volumes of BOTH the hand (all non-hold poses, and hold-pose non-pinching body) and
-// the bundled controller model (models/controller.room), for BOTH handedness mirrors,
-// asserting zero intersection and >= PALETTE_HAND_CLEARANCE_M (1.5 cm). Also verifies
-// chest-height ergonomics, near-ray/poke reachability, and unchanged pinned/far-pin poses.
+// volumes of BOTH the hand (all standard poses + handSteerIndex extremes + pairwise
+// transition intermediates + handPoseFilterStep trajectories, and hold-pose non-pinching
+// body) and the bundled controller model (models/controller.room), for BOTH handedness
+// mirrors, asserting zero intersection and >= PALETTE_HAND_CLEARANCE_M (1.5 cm).
+// Data-driven: reads whatever mesh handMeshBuild() produces and whatever controller.room
+// is on disk. Also verifies chest-height ergonomics, near-ray/poke reachability, and
+// unchanged pinned/far-pin poses.
 static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
     FILE* f = fopen("../../main/assets/models/controller.room", "rb");
     CHECK(f != NULL);
+    if (f == NULL) {
+        return;
+    }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
+    CHECK(sz > 0);
+    if (sz <= 0) {
+        fclose(f);
+        return;
+    }
     unsigned char* raw = (unsigned char*)malloc((size_t)sz);
     CHECK(raw != NULL);
-    CHECK((long)fread(raw, 1, (size_t)sz, f) == sz);
+    if (raw == NULL) {
+        fclose(f);
+        return;
+    }
+    long nread = (long)fread(raw, 1, (size_t)sz, f);
     fclose(f);
+    CHECK(nread == sz);
+    if (nread != sz) {
+        free(raw);
+        return;
+    }
 
     RoomMeshInfo info;
-    CHECK(roomMeshParse(raw, (size_t)sz, &info) == 1);
+    int parsed = roomMeshParse(raw, (size_t)sz, &info);
+    CHECK(parsed == 1);
+    if (parsed != 1) {
+        free(raw);
+        return;
+    }
     const float* ctrlVerts = (const float*)(raw + info.vertexOffset);
 
     XrPosef idGrip = identityPose(0.0f, 0.0f, 0.0f);
@@ -3428,7 +3454,8 @@ static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
         int leftHand = onRightHand ? 0 : 1;
         XrPosef palPose = paletteComputeHandBasePose(idGrip, onRightHand, 0);
 
-        // 1. Controller mode: palette + dock clears controller.room swept AABB by >= 1.5 cm
+        // 1. Controller mode: palette + dock clears controller.room swept AABB and
+        //    every mesh vertex (incl. tracking ring) by >= 1.5 cm
         HandBounds ctrlBounds;
         CHECK(handControllerBounds(ctrlVerts, (int)info.vertexCount,
                                    ROOM_MESH_VERTEX_FLOATS, leftHand, &ctrlBounds) == 1);
@@ -3437,40 +3464,26 @@ static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
         CHECK(dCtrlAabb > 0.0f);
         CHECK(dCtrlAabb >= PALETTE_HAND_CLEARANCE_M);
 
-        // Exact per-vertex check against controller.room (including tracking ring)
-        float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
-        Vec3 palR = quatRotate(palPose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
-        Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
-        Vec3 palN = quatRotate(palPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
-        Vec3 palC = { palPose.position.x, palPose.position.y, palPose.position.z };
-        float minCtrlVert = 1e9f;
-        float xSign = leftHand ? -1.0f : 1.0f;
-        for (uint32_t i = 0; i < info.vertexCount; i++) {
-            const float* v = ctrlVerts + i * ROOM_MESH_VERTEX_FLOATS;
-            Vec3 p = { xSign * v[0], v[1], v[2] };
-            Vec3 rel = vecSub(p, palC);
-            float lx = vecDot(rel, palR);
-            float ly = vecDot(rel, palU);
-            float lz = vecDot(rel, palN);
-            float cx = lx < -0.5f * PALETTE_W_M ? -0.5f * PALETTE_W_M
-                    : (lx > 0.5f * PALETTE_W_M ? 0.5f * PALETTE_W_M : lx);
-            float cy = ly < -0.5f * PALETTE_H_M ? -0.5f * PALETTE_H_M
-                    : (ly > 0.5f * PALETTE_H_M + dockH ? 0.5f * PALETTE_H_M + dockH : ly);
-            float dx = lx - cx, dy = ly - cy;
-            float d = sqrtf(dx * dx + dy * dy + lz * lz);
-            if (d < minCtrlVert) {
-                minCtrlVert = d;
-            }
-        }
+        float minCtrlVert = handControllerMinCardDist(ctrlVerts, (int)info.vertexCount,
+                                                      ROOM_MESH_VERTEX_FLOATS, leftHand,
+                                                      palPose, PALETTE_W_M, PALETTE_H_M, 1);
         CHECK(minCtrlVert >= PALETTE_HAND_CLEARANCE_M);
 
-        // 2. Hand mode: palette + dock clears swept volume of ALL standard non-hold poses by >= 1.5 cm
+        // 2. Hand mode: palette + dock clears swept AABB of all standard poses (incl.
+        //    handSteerIndex extremes) AND exact 3D vertex clearance across ALL pairwise
+        //    intermediate transitions + handPoseFilterStep trajectories + steer extremes
+        //    by >= 1.5 cm
         HandBounds handStdBounds;
         CHECK(handSweptBounds(leftHand, HAND_SWEPT_STANDARD, &handStdBounds) == 1);
         float dHandStd = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
                                                    handStdBounds.lo, handStdBounds.hi, 48);
         CHECK(dHandStd > 0.0f);
         CHECK(dHandStd >= PALETTE_HAND_CLEARANCE_M);
+
+        float minTransVert = handSweptMinCardDist(leftHand, 1, 1, palPose,
+                                                  PALETTE_W_M, PALETTE_H_M, 1);
+        CHECK(minTransVert > 0.0f);
+        CHECK(minTransVert >= PALETTE_HAND_CLEARANCE_M);
 
         // 3. Hold pose non-pinching body (palm/wrist/ring/little) also clears by >= 1.5 cm
         HandBounds holdBodyBounds;
@@ -3484,6 +3497,8 @@ static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
         //    by >= 1.5 cm (in addition to clearing HAND_SWEPT_STANDARD above)
         HandBounds handHoldBounds;
         CHECK(handSweptBounds(leftHand, HAND_SWEPT_HOLD, &handHoldBounds) == 1);
+        float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
+        Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
         XrPosef dockPose = palPose;
         dockPose.position.x += palU.x * 0.5f * (PALETTE_H_M + dockH);
         dockPose.position.y += palU.y * 0.5f * (PALETTE_H_M + dockH);
@@ -3603,7 +3618,7 @@ int main(void) {
     testHandMountPoseAndRightHandMirror();
     testMountParamsGeometryParsingAndClamping();
     testThumbWebNearRayPinAndFlyBack();
-    testAimMountNaturalHoldAndGripInAim();
+    testGripMountNaturalHoldAndGripInAim();
     testTrackingFadeAndNoAngleCullInControllerMode();
     testPinInPlaceUnpinFlyBackAndHandTracking();
     testStrictNoSnapNoDeadzoneNoStickyHover();

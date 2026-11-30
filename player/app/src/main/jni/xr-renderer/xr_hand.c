@@ -2,7 +2,6 @@
 // length is in metres and every angle in radians.
 #include "xr_hand.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -51,13 +50,15 @@ static const float INDEX_POINT[3] = { 0.06f, 0.10f, 0.06f };
 static const float INDEX_ON_TRIGGER[3] = { 0.11f, 1.22f, 0.76f };
 static const float INDEX_FIST[3] = { 0.62f, 1.32f, 0.92f };
 static const float INDEX_PINCH[3] = { 1.37f, 0.39f, 0.59f };
-// Holding the hand-mounted palette edge: index and middle curled behind the
-// lower inner corner while ring and little stay relaxed. Solved against the
-// side-held card plane in controller grip space (x=+14.8 cm, y=+0.2 cm,
-// z=-0.1 cm, tilt=42 deg) so the index pad sits 1.2 mm behind the card and
-// middle curls cleanly behind it with zero penetration across all blends.
-static const float INDEX_HOLD[3] = { 1.35f, 0.35f, 0.25f };
-static const float INDEX_HOLD_SPREAD = -0.12f;
+// Palette edge pinch-hold constants (retune together with THUMB_HOLD /
+// THUMB_HOLD_ARC when swapping the hand mesh, e.g. for the Blender mesh;
+// clearance & penetration tests in test_hand.c / test_palette.c are
+// data-driven): index and middle curl behind the lower inner corner of the
+// side-held card (x=+14.8 cm, y=+1.0 cm, z=+0.1 cm, tilt=42 deg) while ring
+// and little stay relaxed. Index pad sits ~1.1 mm behind the card; middle
+// curls cleanly behind it with zero penetration across all blends.
+static const float INDEX_HOLD[3] = { 1.42f, 0.57f, 0.10f };
+static const float INDEX_HOLD_SPREAD = 0.00f;
 static const float MIDDLE_HOLD[3] = { 1.35f, 0.52f, 0.38f };
 static const float MIDDLE_HOLD_SPREAD = -0.16f;
 // The middle, ring and little fingers relaxed with the grip let go, loose in
@@ -125,11 +126,12 @@ static const ThumbKey THUMB_ON[HAND_SPOTS] = {
     { -0.57f, 0.07f, -0.20f, 0.68f, 0.57f },
 };
 static const ThumbKey THUMB_PINCH = { 0.38f, 0.41f, -0.62f, 0.66f, -0.12f };
-// Thumb pad resting on the front face of the hand-mounted palette near its
-// lower inner corner (~1.1 mm off the card plane, pad normal aligned ~0.92),
-// and the upward bow arc that lifts it clear of the card edge while moving
+// Palette edge pinch-hold thumb constants (retune together with INDEX_HOLD /
+// MIDDLE_HOLD when swapping hand mesh): thumb pad resting on the front face of
+// the hand-mounted palette near its lower inner corner (~1.2 mm off the card
+// plane), and the upward bow arc lifting it clear of the card edge while moving
 // to or from the stick, buttons or relaxed pose.
-static const ThumbKey THUMB_HOLD = { 0.62f, 0.51f, -0.80f, 0.22f, 0.15f };
+static const ThumbKey THUMB_HOLD = { 0.53f, 0.61f, -0.85f, 0.30f, 0.15f };
 static const ThumbKey THUMB_HOLD_ARC = { -0.25f, 0.25f, 0.15f, -0.15f, -0.10f };
 // A straight mix of two of those can cut through the controller on the way:
 // from loose to a thumb up through the ring, from a thumb up down onto the
@@ -740,218 +742,6 @@ Vec3 handAimDirection(XrQuaternionf aimInGrip, int leftHand) {
 
 float handFadeIn(float sinceS) {
     return smoothstepf(0.0f, HAND_FADE_IN_S, sinceS);
-}
-
-// ---------------------------------------------------------------------------
-// Offline swept bounding volumes in controller grip space
-
-static void boundsInit(HandBounds* b) {
-    b->lo = (Vec3){ 1e9f, 1e9f, 1e9f };
-    b->hi = (Vec3){ -1e9f, -1e9f, -1e9f };
-}
-
-static void boundsAdd(HandBounds* b, Vec3 p) {
-    if (p.x < b->lo.x) b->lo.x = p.x;
-    if (p.y < b->lo.y) b->lo.y = p.y;
-    if (p.z < b->lo.z) b->lo.z = p.z;
-    if (p.x > b->hi.x) b->hi.x = p.x;
-    if (p.y > b->hi.y) b->hi.y = p.y;
-    if (p.z > b->hi.z) b->hi.z = p.z;
-}
-
-static int accumPoseBounds(const float* verts, int nv, const float* gripMat,
-                           const HandAngles* angles, unsigned int boneMask, HandBounds* b) {
-    float world[HAND_BONE_COUNT][16], skin[HAND_BONE_COUNT][16];
-    handPoseBones(angles, world);
-    handSkinMatrices(world, skin);
-    int any = 0;
-    for (int i = 0; i < nv; i++) {
-        const float* v = verts + i * HAND_VERTEX_FLOATS;
-        if (v[9] < 0.01f) {
-            continue;
-        }
-        int b0 = (int)v[6];
-        if (boneMask != 0u && (b0 < 0 || b0 >= HAND_BONE_COUNT || ((boneMask & (1u << b0)) == 0u))) {
-            continue;
-        }
-        Vec3 pos, nrm;
-        handSkinVertex(v, skin, &pos, &nrm);
-        boundsAdd(b, matPoint(gripMat, pos));
-        any = 1;
-    }
-    return any;
-}
-
-int handPoseBounds(int leftHand, const HandAngles* angles, unsigned int boneMask,
-                   HandBounds* out) {
-    if (angles == NULL || out == NULL) {
-        return 0;
-    }
-    float* verts = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
-    uint16_t* indices = (uint16_t*)malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
-    if (verts == NULL || indices == NULL) {
-        free(verts);
-        free(indices);
-        return 0;
-    }
-    int nv = 0, ni = 0;
-    int ok = handMeshBuild(verts, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX, &nv, &ni);
-    free(indices);
-    if (!ok || nv <= 0) {
-        free(verts);
-        return 0;
-    }
-    float gripMat[16];
-    handGripMatrix(leftHand, gripMat);
-    boundsInit(out);
-    int any = accumPoseBounds(verts, nv, gripMat, angles, boneMask, out);
-    free(verts);
-    return any;
-}
-
-int handSweptBounds(int leftHand, int poseSet, HandBounds* out) {
-    if (out == NULL) {
-        return 0;
-    }
-    float* verts = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
-    uint16_t* indices = (uint16_t*)malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
-    if (verts == NULL || indices == NULL) {
-        free(verts);
-        free(indices);
-        return 0;
-    }
-    int nv = 0, ni = 0;
-    int ok = handMeshBuild(verts, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX, &nv, &ni);
-    free(indices);
-    if (!ok || nv <= 0) {
-        free(verts);
-        return 0;
-    }
-
-    float gripMat[16];
-    handGripMatrix(leftHand, gripMat);
-    boundsInit(out);
-
-    // Every standard controller pose (non-hold)
-    HandInput stdInputs[13];
-    memset(stdInputs, 0, sizeof(stdInputs));
-    // 0: relaxed
-    // 1: resting (trigger + stick touch)
-    stdInputs[1].triggerTouch = 1;
-    stdInputs[1].thumbTouch[HAND_SPOT_STICK] = 1;
-    // 2: full grip
-    stdInputs[2].grip = 1.0f;
-    // 3: point (full grip, index lifted, thumb on stick)
-    stdInputs[3].grip = 1.0f;
-    stdInputs[3].thumbTouch[HAND_SPOT_STICK] = 1;
-    // 4: fist (trigger + grip + stick)
-    stdInputs[4].trigger = 1.0f;
-    stdInputs[4].grip = 1.0f;
-    stdInputs[4].triggerTouch = 1;
-    stdInputs[4].thumbTouch[HAND_SPOT_STICK] = 1;
-    // 5: thumbup (trigger + grip, thumb lifted)
-    stdInputs[5].trigger = 1.0f;
-    stdInputs[5].grip = 1.0f;
-    stdInputs[5].triggerTouch = 1;
-    // 6: trigger pulled (thumb resting on stick)
-    stdInputs[6].trigger = 1.0f;
-    stdInputs[6].triggerTouch = 1;
-    stdInputs[6].thumbTouch[HAND_SPOT_STICK] = 1;
-    // 7: thumb on stick
-    stdInputs[7].thumbTouch[HAND_SPOT_STICK] = 1;
-    stdInputs[7].thumbPress[HAND_SPOT_STICK] = 1;
-    // 8: thumb on lower button (X/A)
-    stdInputs[8].thumbTouch[HAND_SPOT_LOWER] = 1;
-    stdInputs[8].thumbPress[HAND_SPOT_LOWER] = 1;
-    // 9: thumb on upper button (Y/B)
-    stdInputs[9].thumbTouch[HAND_SPOT_UPPER] = 1;
-    stdInputs[9].thumbPress[HAND_SPOT_UPPER] = 1;
-    // 10: thumb on menu button
-    handThumbPresses(0, 0, 0, 1, stdInputs[10].thumbPress);
-    // 11: thumbrest touch
-    stdInputs[11].thumbrestTouch = 1;
-    // 12: no capacitive sensors (all HAND_TOUCH_UNKNOWN)
-    stdInputs[12].triggerTouch = HAND_TOUCH_UNKNOWN;
-    stdInputs[12].thumbTouch[0] = HAND_TOUCH_UNKNOWN;
-    stdInputs[12].thumbTouch[1] = HAND_TOUCH_UNKNOWN;
-    stdInputs[12].thumbTouch[2] = HAND_TOUCH_UNKNOWN;
-    stdInputs[12].thumbrestTouch = HAND_TOUCH_UNKNOWN;
-
-    // Hold pose + active control variants while holding
-    HandInput holdInputs[7];
-    memset(holdInputs, 0, sizeof(holdInputs));
-    for (int i = 0; i < 7; i++) {
-        holdInputs[i].paletteHold = 1;
-    }
-    // 0: idle hold
-    // 1: hold + thumb on stick
-    holdInputs[1].thumbTouch[HAND_SPOT_STICK] = 1;
-    holdInputs[1].thumbPress[HAND_SPOT_STICK] = 1;
-    // 2: hold + thumb on lower
-    holdInputs[2].thumbTouch[HAND_SPOT_LOWER] = 1;
-    holdInputs[2].thumbPress[HAND_SPOT_LOWER] = 1;
-    // 3: hold + thumb on upper
-    holdInputs[3].thumbTouch[HAND_SPOT_UPPER] = 1;
-    holdInputs[3].thumbPress[HAND_SPOT_UPPER] = 1;
-    // 4: hold + thumb on menu
-    handThumbPresses(0, 0, 0, 1, holdInputs[4].thumbPress);
-    // 5: hold + trigger pulled
-    holdInputs[5].trigger = 1.0f;
-    holdInputs[5].triggerTouch = 1;
-    // 6: hold + full grip
-    holdInputs[6].grip = 1.0f;
-
-    int any = 0;
-    if (poseSet == HAND_SWEPT_STANDARD || poseSet == HAND_SWEPT_ALL) {
-        for (int i = 0; i < 13; i++) {
-            HandPose hp;
-            HandAngles ha;
-            handPoseTarget(&stdInputs[i], &hp);
-            handPoseAngles(&hp, &ha);
-            any |= accumPoseBounds(verts, nv, gripMat, &ha, 0u, out);
-        }
-    }
-    if (poseSet == HAND_SWEPT_ALL || poseSet == HAND_SWEPT_HOLD) {
-        int count = (poseSet == HAND_SWEPT_ALL) ? 7 : 1;
-        for (int i = 0; i < count; i++) {
-            HandPose hp;
-            HandAngles ha;
-            handPoseTarget(&holdInputs[i], &hp);
-            handPoseAngles(&hp, &ha);
-            any |= accumPoseBounds(verts, nv, gripMat, &ha, 0u, out);
-        }
-    }
-    else if (poseSet == HAND_SWEPT_HOLD_BODY) {
-        // Wrist/palm + ring + little (everything except the pinching thumb/index/middle)
-        unsigned int bodyMask = (1u << HAND_BONE_WRIST);
-        for (int j = 0; j < 3; j++) {
-            bodyMask |= (1u << HAND_BONE(HAND_RING, j));
-            bodyMask |= (1u << HAND_BONE(HAND_PINKY, j));
-        }
-        HandPose hp;
-        HandAngles ha;
-        handPoseTarget(&holdInputs[0], &hp);
-        handPoseAngles(&hp, &ha);
-        any |= accumPoseBounds(verts, nv, gripMat, &ha, bodyMask, out);
-    }
-
-    free(verts);
-    return any;
-}
-
-int handControllerBounds(const float* roomVerts, int vertexCount, int strideFloats,
-                         int leftHand, HandBounds* out) {
-    if (roomVerts == NULL || vertexCount <= 0 || strideFloats < 3 || out == NULL) {
-        return 0;
-    }
-    boundsInit(out);
-    float xSign = leftHand ? -1.0f : 1.0f;
-    for (int i = 0; i < vertexCount; i++) {
-        const float* v = roomVerts + i * strideFloats;
-        Vec3 p = { xSign * v[0], v[1], v[2] };
-        boundsAdd(out, p);
-    }
-    return 1;
 }
 
 // ---------------------------------------------------------------------------

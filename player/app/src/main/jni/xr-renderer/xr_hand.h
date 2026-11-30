@@ -224,37 +224,4 @@ void handModelMatrix(XrPosef grip, int leftHand, float* out16);
 #define HAND_FADE_IN_S 0.12f
 float handFadeIn(float sinceS);
 
-// Axis-aligned bounding volume in the controller grip frame (metres)
-typedef struct {
-    Vec3 lo;
-    Vec3 hi;
-} HandBounds;
-
-// Pose sets for handSweptBounds (in controller grip frame):
-// - HAND_SWEPT_STANDARD: all non-hold controller poses (relaxed, resting, full grip,
-//   point, fist, thumbup, trigger, thumb on stick/lower/upper/menu, thumbrest, notouch)
-// - HAND_SWEPT_ALL: standard poses plus the palette hold pose and hold+control variants
-// - HAND_SWEPT_HOLD_BODY: non-pinching body of the hold pose (wrist/palm, ring, little)
-// - HAND_SWEPT_HOLD: full hold pose alone
-#define HAND_SWEPT_STANDARD  0
-#define HAND_SWEPT_ALL       1
-#define HAND_SWEPT_HOLD_BODY 2
-#define HAND_SWEPT_HOLD      3
-
-// Computes the AABB of a single posed hand in the controller grip frame.
-// When boneMask != 0, only vertices whose primary bone bit (1u << bone) is set
-// are included. Returns 1 on success, 0 on failure.
-int handPoseBounds(int leftHand, const HandAngles* angles, unsigned int boneMask,
-                   HandBounds* out);
-
-// Computes the swept AABB of the hand across poseSet in the controller grip frame.
-// Returns 1 on success, 0 on failure.
-int handSweptBounds(int leftHand, int poseSet, HandBounds* out);
-
-// Computes the AABB of a controller .room mesh (vertex positions at strideFloats)
-// in the controller grip frame (leftHand = 1 mirrors X as controllerModelMatrix does).
-// Returns 1 on success, 0 on failure.
-int handControllerBounds(const float* roomVerts, int vertexCount, int strideFloats,
-                         int leftHand, HandBounds* out);
-
 #endif

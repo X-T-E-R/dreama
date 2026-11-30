@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "check.h"
+#include "hand_bounds.h"
 #include "xr_hand.h"
 #include "xr_palette.h"
 #include "xr_roommesh.h"
@@ -1548,9 +1549,11 @@ static void testPaletteHoldPoseAndSweptBounds(void) {
     }
 
     // 4. Swept-volume functions: exact left/right X-mirror symmetry and nesting invariants
-    HandBounds stdL, stdR, allL, holdL, bodyL;
+    HandBounds stdL, stdR, transL, transR, allL, holdL, bodyL;
     CHECK(handSweptBounds(1, HAND_SWEPT_STANDARD, &stdL) == 1);
     CHECK(handSweptBounds(0, HAND_SWEPT_STANDARD, &stdR) == 1);
+    CHECK(handSweptBounds(1, HAND_SWEPT_STANDARD_TRANSITIONS, &transL) == 1);
+    CHECK(handSweptBounds(0, HAND_SWEPT_STANDARD_TRANSITIONS, &transR) == 1);
     CHECK(handSweptBounds(1, HAND_SWEPT_ALL, &allL) == 1);
     CHECK(handSweptBounds(1, HAND_SWEPT_HOLD, &holdL) == 1);
     CHECK(handSweptBounds(1, HAND_SWEPT_HOLD_BODY, &bodyL) == 1);
@@ -1560,6 +1563,10 @@ static void testPaletteHoldPoseAndSweptBounds(void) {
     CHECK_NEAR(stdL.hi.y, stdR.hi.y, 1e-5f);
     CHECK_NEAR(stdL.lo.z, stdR.lo.z, 1e-5f);
     CHECK_NEAR(stdL.hi.z, stdR.hi.z, 1e-5f);
+    CHECK_NEAR(transL.lo.x, -transR.hi.x, 1e-5f);
+    CHECK_NEAR(transL.hi.x, -transR.lo.x, 1e-5f);
+    // TRANSITIONS encloses STANDARD (captures curling mid-pose arcs + steer extremes)
+    CHECK(transL.lo.x <= stdL.lo.x + 1e-5f && transL.hi.x >= stdL.hi.x - 1e-5f);
     // ALL encloses both STANDARD and HOLD
     CHECK(allL.lo.x <= stdL.lo.x + 1e-5f && allL.hi.x >= stdL.hi.x - 1e-5f);
     CHECK(allL.lo.x <= holdL.lo.x + 1e-5f && allL.hi.x >= holdL.hi.x - 1e-5f);
