@@ -126,6 +126,11 @@ sealed class EndReason {
     data class HostBye(val reason: Int, val message: String) : EndReason()
     /** The paired Mac's certificate changed: 「电脑的身份变了，需要重新配对」. */
     object IdentityChanged : EndReason()
+    /**
+     * A Mac this headset trusts (same hostId and certificate) said HELLO_ACK.paired = 0: it no longer knows
+     * this headset. Ends without pairing unless the user asked to pair (connect's `repair`).
+     */
+    object HostForgotHeadset : EndReason()
     object VersionMismatch : EndReason()
     data class PairingFailed(val outcome: PairingOutcome) : EndReason()
     /** 5 s without media. */
@@ -262,13 +267,24 @@ class DreamaHostSession(
 
     private fun setState(s: SessionState): Boolean = stateCell.set(s)
 
-    /** Connects, authenticates and pairs if needed. Throws [DreamaHostException] on failure. */
-    suspend fun connect(endpoint: DreamaHostEndpoint, pinProvider: PinProvider): HostInfo {
+    /**
+     * Connects, authenticates and pairs if needed. Throws [DreamaHostException] on failure.
+     *
+     * A Mac the headset has never paired with is paired here. A Mac it already trusts that answers
+     * paired = 0 is paired again only when [repair] is set, which callers do only on an explicit pair action
+     * by the user; otherwise the session ends with [EndReason.HostForgotHeadset] and sends no PAIR_START.
+     */
+    suspend fun connect(endpoint: DreamaHostEndpoint, repair: Boolean, pinProvider: PinProvider): HostInfo {
         check(started.compareAndSet(false, true)) { "a session connects once" }
-        return endOnCancel { connectInner(endpoint, pinProvider) }
+        return endOnCancel { connectInner(endpoint, pinProvider, repair) }
     }
 
-    private suspend fun connectInner(endpoint: DreamaHostEndpoint, pinProvider: PinProvider): HostInfo {
+    /** [connect] without `repair`: never pairs a Mac this headset already trusts. */
+    suspend fun connect(endpoint: DreamaHostEndpoint, pinProvider: PinProvider): HostInfo =
+        connect(endpoint, repair = false, pinProvider)
+
+    private suspend fun connectInner(endpoint: DreamaHostEndpoint, pinProvider: PinProvider,
+                                     repair: Boolean): HostInfo {
         setState(SessionState.Connecting)
         val pinnedRecord = endpoint.hostId?.let { trustStore.get(it) }
         val tls = try {
@@ -311,6 +327,10 @@ class DreamaHostSession(
         val info: HostInfo
         if (trusted && ack.paired) {
             info = HostInfo(ack.hostId, ack.hostName, ack.hostVersion, ack.hostCaps, fp, pairedNow = false)
+        } else if (trusted && !repair) {
+            // The Mac removed this headset. Pairing again needs the user (and pairing opened on the Mac).
+            log.info("host ${ack.hostId} no longer knows this headset; not pairing without the user")
+            throw fail(EndReason.HostForgotHeadset, ByeReason.NORMAL)
         } else {
             pair(conn, ack, fp, pinProvider)
             info = HostInfo(ack.hostId, ack.hostName, ack.hostVersion, ack.hostCaps, fp, pairedNow = true)
@@ -511,6 +531,7 @@ class DreamaHostSession(
     private fun byeMessage(reason: EndReason): String = when (reason) {
         EndReason.Local -> "headset closed the session"
         is EndReason.PairingFailed -> "pairing failed"
+        EndReason.HostForgotHeadset -> "not paired on the host"
         is EndReason.ProtocolError -> "protocol error"
         EndReason.MediaTimeout -> "media timeout"
         else -> "closing"

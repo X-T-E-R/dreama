@@ -485,6 +485,8 @@ data class DreamaHostCard(
     val manualKey: String?,
     /** The Mac speaks another protocol version (TXT `v`). */
     val versionMismatch: Boolean = false,
+    /** Paired here, but the Mac said it no longer knows this headset: opening the card pairs again. */
+    val needsRepair: Boolean = false,
 )
 
 object DreamaHostCardMerger {

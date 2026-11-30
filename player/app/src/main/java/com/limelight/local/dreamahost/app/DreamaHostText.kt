@@ -16,6 +16,7 @@ fun DreamaEndKind.messageRes(): Int = when (this) {
     DreamaEndKind.MEDIA_TIMEOUT -> R.string.dreama_end_media_timeout
     DreamaEndKind.VERSION_MISMATCH -> R.string.dreama_end_version
     DreamaEndKind.NOT_PAIRED -> R.string.dreama_end_not_paired
+    DreamaEndKind.HOST_FORGOT_HEADSET -> R.string.dreama_end_host_forgot
     DreamaEndKind.IDENTITY_CHANGED -> R.string.dreama_end_identity
     DreamaEndKind.HOST_EXITING -> R.string.dreama_end_host_exiting
     DreamaEndKind.TOO_MANY -> R.string.dreama_end_too_many
@@ -25,6 +26,7 @@ fun DreamaEndKind.messageRes(): Int = when (this) {
     DreamaEndKind.PAIR_BUSY -> R.string.dreama_end_pair_busy
     DreamaEndKind.PAIR_REJECTED -> R.string.dreama_end_pair_rejected
     DreamaEndKind.PAIR_CANCELLED -> R.string.dreama_end_pair_cancelled
+    DreamaEndKind.PAIR_CLOSED -> R.string.dreama_end_pair_closed
     DreamaEndKind.CONNECTION_FAILED -> R.string.dreama_end_connection_failed
     DreamaEndKind.CONNECTION_LOST -> R.string.dreama_end_connection_lost
     DreamaEndKind.TIMEOUT -> R.string.dreama_end_timeout

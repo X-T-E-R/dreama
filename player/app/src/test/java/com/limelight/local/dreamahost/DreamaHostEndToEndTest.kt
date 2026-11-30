@@ -314,6 +314,111 @@ class DreamaHostEndToEndTest {
         assertArrayEquals(ByteArray(32) { 7 }, trust.get(h.hostId)!!.hostFingerprint)
     }
 
+    private fun pairStarts(h: FakeDreamaHost) = h.received.count { it is ControlMessage.PairStart }
+
+    @Test
+    fun pairingNotOpenOnTheMacEndsWithoutAPin() {
+        val h = host()
+        h.pairingOpen = false
+        val trust = InMemoryTrustStore()
+        val e = expectFailure {
+            runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port)) { fail("asked for a PIN"); null } }
+        }
+        assertEquals(EndReason.PairingFailed(PairingOutcome.PairingClosed), e.reason)
+        assertEquals(DreamaEndKind.PAIR_CLOSED, DreamaEndKind.of(e.reason))
+        assertEquals(1, pairStarts(h))
+        assertTrue(trust.all().isEmpty())
+        assertTrue(h.pairedClients.isEmpty())
+        // Once the user opens pairing on the Mac, the same pair action works.
+        h.pairingOpen = true
+        val info = runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+        assertTrue(info.pairedNow)
+    }
+
+    @Test
+    fun aTrustedMacThatForgotTheHeadsetEndsWithoutPairing() {
+        val h = host()
+        val trust = InMemoryTrustStore()
+        runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+        val record = trust.get(h.hostId)!!
+        // The Mac removed this headset: HELLO_ACK now says paired = 0.
+        h.pairedClients.clear()
+        val startsBefore = pairStarts(h)
+        for (endpoint in listOf(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), DreamaHostEndpoint("127.0.0.1", h.port))) {
+            val s = session(trust, Recorder())
+            val e = expectFailure { runBlocking { s.connect(endpoint) { fail("asked for a PIN"); null } } }
+            assertEquals(EndReason.HostForgotHeadset, e.reason)
+            assertEquals(DreamaEndKind.HOST_FORGOT_HEADSET, DreamaEndKind.of(e.reason))
+            assertEquals(SessionState.Ended(EndReason.HostForgotHeadset), s.state.value)
+        }
+        waitFor("BYE") { h.received.count { it is ControlMessage.Bye } >= 2 }
+        assertEquals("no PAIR_START without the user", startsBefore, pairStarts(h))
+        assertTrue(h.pairedClients.isEmpty())
+        assertEquals(record, trust.get(h.hostId))
+    }
+
+    @Test
+    fun theRepairFlagPairsATrustedMacAgain() {
+        val h = host()
+        val trust = InMemoryTrustStore()
+        runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+        h.pairedClients.clear()
+        val pins = CopyOnWriteArrayList<PinRequest>()
+        val info = runBlocking {
+            session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), repair = true) { req ->
+                pins.add(req); "%06d".format(h.pin)
+            }
+        }
+        assertTrue(info.pairedNow)
+        assertEquals(1, pins.size)
+        assertEquals(Hex.encode(headsetIdentity.fingerprint), h.pairedClients.single())
+        assertArrayEquals(h.fingerprint, trust.get(h.hostId)!!.hostFingerprint)
+        // Trusted again on both sides: the next connect needs no PIN and no flag.
+        val again = runBlocking {
+            session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId)) { fail("asked for a PIN"); null }
+        }
+        assertFalse(again.pairedNow)
+    }
+
+    @Test
+    fun anUnknownMacPairsWithOrWithoutTheRepairFlag() {
+        val h = host()
+        for (repair in listOf(false, true)) {
+            val trust = InMemoryTrustStore()
+            val info = runBlocking {
+                session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port), repair, pinFor(h))
+            }
+            assertTrue("repair=$repair", info.pairedNow)
+            assertArrayEquals(h.fingerprint, trust.get(h.hostId)!!.hostFingerprint)
+        }
+    }
+
+    @Test
+    fun theRepairFlagKeepsTheIdentityChecks() {
+        val h = host()
+        h.pairedClients.add(Hex.encode(headsetIdentity.fingerprint))
+        // A known hostId with another certificate: refused before any pairing, by address or by hostId.
+        val wrongFp = InMemoryTrustStore().apply { put(TrustRecord(h.hostId, h.hostName, ByteArray(32) { 7 }, 1)) }
+        for (endpoint in listOf(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), DreamaHostEndpoint("127.0.0.1", h.port))) {
+            val e = expectFailure {
+                runBlocking { session(wrongFp, Recorder()).connect(endpoint, repair = true, pinFor(h)) }
+            }
+            assertEquals(EndReason.IdentityChanged, e.reason)
+        }
+        // The pinned certificate answering with another hostId is an identity change too.
+        val otherId = InMemoryTrustStore().apply { put(TrustRecord("other-mac", "Other", h.fingerprint, 1)) }
+        val e = expectFailure {
+            runBlocking {
+                session(otherId, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port, "other-mac"),
+                    repair = true, pinFor(h))
+            }
+        }
+        assertEquals(EndReason.IdentityChanged, e.reason)
+        assertEquals(0, pairStarts(h))
+        assertArrayEquals(ByteArray(32) { 7 }, wrongFp.get(h.hostId)!!.hostFingerprint)
+        assertTrue(otherId.get(h.hostId) == null)
+    }
+
     @Test
     fun manInTheMiddleRelayCannotPair() {
         val h = host()

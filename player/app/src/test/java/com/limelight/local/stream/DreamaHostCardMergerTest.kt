@@ -104,6 +104,10 @@ class DreamaHostCardMergerTest {
             assertTrue("$kind is Chinese: $text", text.any { it.code in 0x4E00..0x9FFF })
         }
         assertTrue(XmlStringLookup.get(DreamaEndKind.NO_SCREEN_RECORDING.messageRes()).contains("录屏"))
+        assertEquals("Mac 上还没有打开配对。请在 Mac 菜单栏选「配对新头显」，再在头显上重新配对",
+            XmlStringLookup.get(DreamaEndKind.PAIR_CLOSED.messageRes()))
+        assertEquals("这台 Mac 已经不认识这台头显，需要重新配对。请先在 Mac 菜单栏选「配对新头显」，再在头显上重新配对",
+            XmlStringLookup.get(DreamaEndKind.HOST_FORGOT_HEADSET.messageRes()))
         val xml = listOf(File("src/main/res/values/strings_depth3d.xml"), File("app/src/main/res/values/strings_depth3d.xml"))
             .first { it.isFile }.readLines().filter { it.contains("name=\"dreama_") }
         assertTrue(xml.size > 50)

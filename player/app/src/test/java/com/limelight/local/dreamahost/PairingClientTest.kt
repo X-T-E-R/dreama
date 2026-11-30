@@ -185,7 +185,19 @@ class PairingClientTest {
         assertEquals(PairingOutcome.TimedOut, outcome(2, 0))
         assertEquals(PairingOutcome.Busy(60), outcome(3, 60))
         assertEquals(PairingOutcome.RejectedOnHost, outcome(4, 0))
+        assertEquals(PairingOutcome.PairingClosed, outcome(5, 0))
         assertTrue(outcome(9, 0) is PairingOutcome.ProtocolError)
+    }
+
+    @Test
+    fun pairingNotOpenOnTheMacIsItsOwnOutcomeAndCrossesTheWire() {
+        // Result 5 answers PAIR_START outside the Mac's pairing window; the decoder takes it as is.
+        val frame = ControlCodec.frame(ControlMessage.PairResult(PairResultCode.PAIRING_CLOSED, 0))
+        val decoded = ControlFrameDecoder().feed(frame, 0, frame.size).single()
+        assertEquals(ControlMessage.PairResult(5, 0), decoded)
+        assertEquals(PairingOutcome.PairingClosed, PairingOutcome.fromResult(5, 0))
+        assertEquals(DreamaEndKind.PAIR_CLOSED, DreamaEndKind.of(EndReason.PairingFailed(PairingOutcome.PairingClosed)))
+        assertFalse(DreamaEndKind.PAIR_CLOSED.retriable)
     }
 
     @Test

@@ -343,6 +343,21 @@ object ByeReason {
     const val TOO_MANY_CONNECTIONS = 5
 }
 
+/**
+ * PAIR_RESULT result codes (spec "配对"). The decoder takes any u8; [PairingOutcome.fromResult] maps the
+ * ones it knows and calls anything else a protocol error.
+ */
+object PairResultCode {
+    const val OK = 0
+    const val WRONG_PIN = 1
+    const val TIMED_OUT = 2
+    /** Busy, rate limited, or the Mac could not save the record; retryAfterSec says when to try again. */
+    const val BUSY = 3
+    const val REJECTED = 4
+    /** Pairing is not open on the Mac (menu 「配对新头显…」 opens it for 120 s); answers PAIR_START. */
+    const val PAIRING_CLOSED = 5
+}
+
 /** STOP_STREAM reasons. */
 object StopReason {
     const val NORMAL = 0

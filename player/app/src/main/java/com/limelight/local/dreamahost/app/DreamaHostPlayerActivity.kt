@@ -194,8 +194,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         l.owner = s
         session = s
         try {
-            // Pairing happens on the cast page; a Mac that wants a PIN here is not (or no longer) paired.
-            val h = s.connect(endpoint, PinProvider { pinAsked = true; null })
+            // Pairing happens on the cast page (repair stays off here): a trusted Mac that no longer knows this
+            // headset ends with HOST_FORGOT_HEADSET; one that wants a PIN here was never paired.
+            val h = s.connect(endpoint, repair = false, PinProvider { pinAsked = true; null })
             host = h
             if (hostName.isEmpty()) hostName = h.hostName
             val req = settings.toStartStreamRequest(decoders, h.hostCaps)
@@ -458,6 +459,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             session = null
             main.postDelayed({ if (!destroyed) scope.launch { reconnectNow() } }, delay)
             return
+        }
+        if (kind == DreamaEndKind.HOST_FORGOT_HEADSET || kind == DreamaEndKind.NOT_PAIRED) {
+            // The player never pairs: the Mac's card on the cast page offers 配对 from now on.
+            DreamaHostDirectory.markNeedsRepair(endpoint.hostId ?: host?.hostId)
         }
         fail(getString(kind.messageRes()))
     }

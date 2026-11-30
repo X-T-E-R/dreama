@@ -106,6 +106,7 @@
     <string name="dreama_card_unpaired">未配对 · 点按配对</string>
     <string name="dreama_card_manual">手动添加 · 点按配对</string>
     <string name="dreama_card_offline">已配对 · 现在不在网络上</string>
+    <string name="dreama_card_needs_repair">需要重新配对 · 点按配对</string>
     <string name="dreama_card_version">版本不兼容，请更新 Dreama Host 串流预览版</string>
     <string name="dreama_action_connect">连接</string>
     <string name="dreama_action_pair">配对</string>
@@ -135,6 +136,8 @@
     <string name="dreama_end_pair_busy">Mac 正在和别的设备配对，请稍后再试</string>
     <string name="dreama_end_pair_rejected">配对在 Mac 上被拒绝了</string>
     <string name="dreama_end_pair_cancelled">已取消配对</string>
+    <string name="dreama_end_pair_closed">Mac 上还没有打开配对。请在 Mac 菜单栏选「配对新头显」，再在头显上重新配对</string>
+    <string name="dreama_end_host_forgot">这台 Mac 已经不认识这台头显，需要重新配对。请先在 Mac 菜单栏选「配对新头显」，再在头显上重新配对</string>
     <string name="dreama_end_connection_failed">连不上这台 Mac。请确认它和头显在同一网络，并且 Dreama Host 串流预览版正在运行</string>
     <string name="dreama_end_connection_lost">和 Mac 的连接断了</string>
     <string name="dreama_end_timeout">Mac 没有响应</string>

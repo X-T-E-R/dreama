@@ -104,6 +104,7 @@ private fun DreamaHostCardView(card: DreamaHostCard, onClick: () -> Unit, onMore
     val status = when {
         card.versionMismatch -> stringResource(R.string.dreama_card_version)
         card.address == null -> stringResource(R.string.dreama_card_offline)
+        card.needsRepair -> stringResource(R.string.dreama_card_needs_repair)
         card.paired && card.online -> stringResource(R.string.dreama_card_paired)
         card.paired -> stringResource(R.string.dreama_card_paired_manual)
         card.online -> stringResource(R.string.dreama_card_unpaired)
@@ -179,7 +180,8 @@ fun DreamaHostOverlays(
             Spacer(Modifier.height(10.dp))
             if (card.address != null) {
                 ListRow(
-                    stringResource(if (card.paired) R.string.dreama_action_connect else R.string.dreama_action_pair),
+                    stringResource(if (card.paired && !card.needsRepair) R.string.dreama_action_connect
+                    else R.string.dreama_action_pair),
                     lead = WallIcons.Play,
                 ) {
                     onMenuDismiss()

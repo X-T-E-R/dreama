@@ -100,6 +100,9 @@ object DreamaHostDirectory {
     @Volatile private var identity: ClientIdentity? = null
     @Volatile private var decoderSupport: DecoderSupport? = null
 
+    /** hostIds of trusted Macs that said they no longer know this headset (this process only). */
+    private val repairHostIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     /** The decoders this headset has; the codec list is read once, off the main thread. */
     suspend fun decoders(): DecoderSupport = decoderSupport ?: withContext(Dispatchers.IO) {
         HostVideoDecoder.probe()
@@ -156,6 +159,17 @@ object DreamaHostDirectory {
     fun refresh() {
         val ctx = appContext ?: return
         _cards.value = DreamaHostCardMerger.merge(discovered.value, manualStore(ctx).all(), trustStore(ctx).all())
+            .map { if (it.paired && it.hostId in repairHostIds) it.copy(needsRepair = true) else it }
+    }
+
+    /**
+     * The Mac [hostId] no longer knows this headset (the player ended with HOST_FORGOT_HEADSET or NOT_PAIRED):
+     * its card now offers pairing, which the user starts by opening it. Main thread.
+     */
+    fun markNeedsRepair(hostId: String?) {
+        if (hostId == null || !repairHostIds.add(hostId)) return
+        LimeLog.info("depth3d: dreama-host: $hostId needs pairing again")
+        refresh()
     }
 
     /** Adds a Mac by address; false when [text] is not an address. */
@@ -168,6 +182,7 @@ object DreamaHostDirectory {
 
     fun forget(context: Context, card: DreamaHostCard) {
         card.hostId?.let { id ->
+            repairHostIds.remove(id)
             trustStore(context).remove(id)
             manualStore(context).removeHostId(id)
         }
@@ -177,14 +192,16 @@ object DreamaHostDirectory {
 
     /**
      * Opens [card]: a paired Mac goes straight to the player; otherwise this connects first (the Mac shows a
-     * PIN, the user types it in [submitPin]) and opens the player once paired.
+     * PIN, the user types it in [submitPin]) and opens the player once paired. Opening a card that shows
+     * 配对 (unpaired, or [DreamaHostCard.needsRepair]) is the user's explicit pair action, so a Mac this
+     * headset already trusts is paired again here; the player never pairs.
      */
     fun open(context: Context, card: DreamaHostCard) {
         val address = card.address ?: run {
             _pair.value = DreamaPairState.Failed(card.name, DreamaEndKind.CONNECTION_FAILED)
             return
         }
-        if (card.paired && card.hostId != null) {
+        if (card.paired && card.hostId != null && !card.needsRepair) {
             launchPlayer(context, address, card.port, card.hostId, card.name)
             return
         }
@@ -213,8 +230,9 @@ object DreamaHostDirectory {
                 }
             }
             try {
-                val info = session.connect(DreamaHostEndpoint(address, card.port, card.hostId), pins)
+                val info = session.connect(DreamaHostEndpoint(address, card.port, card.hostId), repair = true, pins)
                 session.stop()
+                repairHostIds.remove(info.hostId)
                 card.manualKey?.let { manualStore(app).put(ManualHost(address, card.port, info.hostId, info.hostName)) }
                 refresh()
                 _pair.value = DreamaPairState.Idle

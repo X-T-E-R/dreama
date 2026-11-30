@@ -72,6 +72,8 @@ sealed class PairingOutcome {
     object TimedOut : PairingOutcome()
     data class Busy(val retryAfterSec: Int) : PairingOutcome()
     object RejectedOnHost : PairingOutcome()
+    /** PAIR_RESULT(5): pairing is not open on the Mac (its 「配对新头显…」 window). No PIN was made. */
+    object PairingClosed : PairingOutcome()
     /** The user dismissed the PIN prompt. */
     object Cancelled : PairingOutcome()
     data class ProtocolError(val detail: String) : PairingOutcome()
@@ -79,10 +81,11 @@ sealed class PairingOutcome {
 
     companion object {
         fun fromResult(result: Int, retryAfterSec: Int): PairingOutcome = when (result) {
-            1 -> WrongPinOrInsecure
-            2 -> TimedOut
-            3 -> Busy(retryAfterSec)
-            4 -> RejectedOnHost
+            PairResultCode.WRONG_PIN -> WrongPinOrInsecure
+            PairResultCode.TIMED_OUT -> TimedOut
+            PairResultCode.BUSY -> Busy(retryAfterSec)
+            PairResultCode.REJECTED -> RejectedOnHost
+            PairResultCode.PAIRING_CLOSED -> PairingClosed
             else -> ProtocolError("unexpected PAIR_RESULT $result")
         }
     }
@@ -173,7 +176,7 @@ class PairingClient(
     private fun onResult(msg: ControlMessage.PairResult): Step {
         val wasAwaitingResult = phase == Phase.AWAIT_RESULT
         phase = Phase.DONE
-        if (msg.result == 0) {
+        if (msg.result == PairResultCode.OK) {
             return if (wasAwaitingResult) Step.Finished(Outcome.Verified)
             else Step.Finished(Outcome.Failed(PairingOutcome.ProtocolError("PAIR_RESULT(0) before PAIR_DONE"), true))
         }

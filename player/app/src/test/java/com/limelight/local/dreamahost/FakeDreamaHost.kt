@@ -71,6 +71,8 @@ class FakeDreamaHost(
 
     /** PAIR_READY.digits the host announces (a real Mac always says 6). */
     @Volatile var pairDigits: Int = DreamaProtocol.PIN_DIGITS
+    /** False: the user has not opened pairing on the Mac, so PAIR_START gets PAIR_RESULT(5) and no PIN. */
+    @Volatile var pairingOpen: Boolean = true
     /** When set, STREAM_STARTED carries this udpPort instead of the media sender's (a broken host). */
     @Volatile var udpPortOverride: Int? = null
     /** When set, STREAM_STARTED carries this depth size instead of the requested one (a broken host). */
@@ -236,8 +238,12 @@ class FakeDreamaHost(
                 is ControlMessage.Hello -> write(ControlMessage.HelloAck(DreamaProtocol.VERSION, 0x0F, paired, hostId,
                     hostName, "0.0-test"))
                 is ControlMessage.PairStart -> {
-                    pairing = true; round = 0
-                    write(ControlMessage.PairReady(pairDigits, 120))
+                    if (!pairingOpen) {
+                        write(ControlMessage.PairResult(PairResultCode.PAIRING_CLOSED, 0))
+                    } else {
+                        pairing = true; round = 0
+                        write(ControlMessage.PairReady(pairDigits, 120))
+                    }
                 }
                 is ControlMessage.PairCommit -> {
                     if (!pairing || m.type != ControlType.PAIR_COMMIT_C || m.round != round) return protocolError()

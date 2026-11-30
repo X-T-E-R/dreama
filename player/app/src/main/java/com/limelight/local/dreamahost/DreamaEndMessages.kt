@@ -16,6 +16,8 @@ enum class DreamaEndKind(val retriable: Boolean) {
     MEDIA_TIMEOUT(true),
     VERSION_MISMATCH(false),
     NOT_PAIRED(false),
+    /** A Mac this headset trusts said it is not paired (removed on the Mac): pair again on the headset. */
+    HOST_FORGOT_HEADSET(false),
     IDENTITY_CHANGED(false),
     HOST_EXITING(false),
     TOO_MANY(false),
@@ -26,6 +28,8 @@ enum class DreamaEndKind(val retriable: Boolean) {
     PAIR_BUSY(false),
     PAIR_REJECTED(false),
     PAIR_CANCELLED(false),
+    /** PAIR_RESULT(5): the user has not opened pairing on the Mac. */
+    PAIR_CLOSED(false),
     CONNECTION_FAILED(true),
     CONNECTION_LOST(true),
     TIMEOUT(true),
@@ -51,6 +55,7 @@ enum class DreamaEndKind(val retriable: Boolean) {
                 else -> NORMAL
             }
             EndReason.IdentityChanged -> IDENTITY_CHANGED
+            EndReason.HostForgotHeadset -> HOST_FORGOT_HEADSET
             EndReason.VersionMismatch -> VERSION_MISMATCH
             is EndReason.PairingFailed -> when (reason.outcome) {
                 PairingOutcome.WrongPinOrInsecure -> PIN_WRONG
@@ -59,6 +64,7 @@ enum class DreamaEndKind(val retriable: Boolean) {
                 is PairingOutcome.Busy -> PAIR_BUSY
                 PairingOutcome.RejectedOnHost -> PAIR_REJECTED
                 PairingOutcome.Cancelled -> PAIR_CANCELLED
+                PairingOutcome.PairingClosed -> PAIR_CLOSED
                 is PairingOutcome.ProtocolError -> PROTOCOL_ERROR
                 is PairingOutcome.ConnectionLost -> CONNECTION_LOST
                 is PairingOutcome.Success -> NORMAL
