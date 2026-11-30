@@ -2,8 +2,13 @@
 // and drawn at each hand's grip, lit by a fixed light. Its own pass and its
 // own projection layer, cleared to nothing round the models and put up over
 // the picture and the panels, so a controller held up in front of the screen
-// is never lost behind it. Only the beam, the dot and what hangs off the head
-// go over it.
+// is never lost behind it. The ray and its dot are drawn into it too, after
+// the hands and against their depth, and before anything the depth of the
+// palette and the dock, the panels held near enough to have a hand behind
+// them (xr_pointer_geom.h): with no depth between the compositor's layers,
+// that is the only way a finger hides the beam and the palette hides a hand.
+// Only the stick's badge, the splash, the toast on a flat screen, and the
+// ray's quads where the pass could not draw it go over it.
 //
 // What it draws at each grip is a hand by default (xr_hand.h), posed from
 // the controller's trigger, grip and thumb, or the bundled controller where
@@ -554,6 +559,179 @@ static void drawControllers(XrCtx* ctx) {
     }
 }
 
+// The program the ray, its dot and the near panels' depth are drawn with in
+// the models' layer (xr_pointer_geom.h), the first time it draws them. One
+// failure is enough: they are the quads they always were from then on.
+static int initPointerProgram(XrCtx* ctx) {
+    if (ctx->pointerProgram != 0) {
+        return 1;
+    }
+    if (ctx->pointerProgramFailed) {
+        return 0;
+    }
+    ctx->pointerProgramFailed = 1;
+    GLuint vs = compileShader(GL_VERTEX_SHADER, POINTER_VERTEX_SRC);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, POINTER_FRAGMENT_SRC);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) {
+            glDeleteShader(vs);
+        }
+        if (fs != 0) {
+            glDeleteShader(fs);
+        }
+        LOGE("pointer: shaders did not compile, the ray stays a quad over the models");
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glBindAttribLocation(program, 0, "a_position");
+    glBindAttribLocation(program, 1, "a_coord");
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        LOGE("pointer: program link failed, the ray stays a quad over the models: %s", log);
+        glDeleteProgram(program);
+        return 0;
+    }
+    ctx->pointerProgram = program;
+    ctx->pointerViewProjUniform = glGetUniformLocation(program, "u_viewproj");
+    ctx->pointerShapeUniform = glGetUniformLocation(program, "u_shape");
+    ctx->pointerRectUniform = glGetUniformLocation(program, "u_rect");
+    ctx->pointerProgramFailed = 0;
+    LOGEV("pointer drawn in the models' layer, the near panels' depth with it");
+    return 1;
+}
+
+// One eye's view and projection for the models' image, as the models have it
+static void modelEyeViewProj(const XrCtx* ctx, int eye, float* out) {
+    float proj[16];
+    float view[16];
+    projectionFromFov(proj, ctx->modelViews[eye].fov, ROOM_NEAR_M, ROOM_FAR_MIN_M);
+    viewFromPose(view, ctx->modelViews[eye].pose);
+    matMul(out, proj, view);
+}
+
+// The pointer program's two inputs from vertices of PTR_VERTEX_FLOATS, client
+// side with no buffer bound, as the other passes draw
+static void pointerArrays(const float* verts) {
+    GLsizei stride = PTR_VERTEX_FLOATS * sizeof(float);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, verts);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, verts + 3);
+}
+
+// The near panels' depth before the models, so a hand behind the palette is
+// hidden by it as it would be, and a beam going behind it. Depth alone, the
+// colour masked off, and pushed a hair back so the beam's end and the dot on
+// a panel are never lost in it.
+static void drawPointerProxies(XrCtx* ctx, const PointerScene* sc) {
+    if (sc->proxyCount <= 0) {
+        return;
+    }
+    float quads[POINTER_PROXY_MAX][PTR_QUAD_VERTS * PTR_VERTEX_FLOATS];
+    int count = sc->proxyCount < POINTER_PROXY_MAX ? sc->proxyCount : POINTER_PROXY_MAX;
+    for (int i = 0; i < count; i++) {
+        const PointerProxy* p = &sc->proxy[i];
+        pointerBuildQuad(pointerPoseToLocal(sc, p->pose), p->halfW, p->halfH, p->halfW,
+                         p->halfH, 1.0f, quads[i]);
+    }
+    glUseProgram(ctx->pointerProgram);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glUniform1i(ctx->pointerShapeUniform, 2);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.0f, 4.0f);
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * ctx->modelEyeWidth, 0, ctx->modelEyeWidth, ctx->modelEyeHeight);
+        float viewProj[16];
+        modelEyeViewProj(ctx, eye, viewProj);
+        glUniformMatrix4fv(ctx->pointerViewProjUniform, 1, GL_FALSE, viewProj);
+        for (int i = 0; i < count; i++) {
+            const PointerProxy* p = &sc->proxy[i];
+            glUniform3f(ctx->pointerRectUniform, p->halfW, p->halfH, p->radius);
+            pointerArrays(quads[i]);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, PTR_QUAD_VERTS);
+        }
+    }
+    glPolygonOffset(0.0f, 0.0f);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
+// The beam and then the dot over the models, where the depth the models and
+// the panels left says they are seen: a finger in front of the beam hides it,
+// the dot behind a hand is behind it. Neither writes depth, so the dot lies
+// over the beam's end. Premultiplied, as the layer is composed.
+static void drawPointer(XrCtx* ctx, const PointerScene* sc) {
+    if (!sc->beam && !sc->dot) {
+        return;
+    }
+    // Between the eyes, which the ribbon faces and its width is held from
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        head.x += ctx->modelViews[eye].pose.position.x / (float)ROOM_EYES;
+        head.y += ctx->modelViews[eye].pose.position.y / (float)ROOM_EYES;
+        head.z += ctx->modelViews[eye].pose.position.z / (float)ROOM_EYES;
+    }
+    // Pixels a radian across the middle of the left eye's image, near enough
+    // for both
+    float span = tanf(ctx->modelViews[0].fov.angleRight) - tanf(ctx->modelViews[0].fov.angleLeft);
+    float pxPerRad = span > 1e-3f ? (float)ctx->modelEyeWidth / span : 0.0f;
+
+    float beam[PTR_BEAM_VERTS * PTR_VERTEX_FLOATS];
+    float dot[PTR_QUAD_VERTS * PTR_VERTEX_FLOATS];
+    int beamVerts = 0;
+    int dotVerts = 0;
+    if (sc->beam) {
+        beamVerts = pointerBuildBeam(pointerToLocal(sc, sc->start), pointerToLocal(sc, sc->end),
+                                     head, sc->beamWidthM, pxPerRad, PTR_BEAM_MIN_PX,
+                                     &sc->profile, beam, PTR_BEAM_VERTS);
+    }
+    if (sc->dot && sc->dotSizeM > 0.0f) {
+        float half = sc->dotSizeM * 0.5f;
+        dotVerts = pointerBuildQuad(pointerPoseToLocal(sc, sc->dotPose), half, half, 1.0f, 1.0f,
+                                    1.0f, dot);
+    }
+    if (beamVerts == 0 && dotVerts == 0) {
+        return;
+    }
+    glUseProgram(ctx->pointerProgram);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * ctx->modelEyeWidth, 0, ctx->modelEyeWidth, ctx->modelEyeHeight);
+        float viewProj[16];
+        modelEyeViewProj(ctx, eye, viewProj);
+        glUniformMatrix4fv(ctx->pointerViewProjUniform, 1, GL_FALSE, viewProj);
+        if (beamVerts > 0) {
+            glUniform1i(ctx->pointerShapeUniform, 0);
+            pointerArrays(beam);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, beamVerts);
+        }
+        if (dotVerts > 0) {
+            glUniform1i(ctx->pointerShapeUniform, 1);
+            pointerArrays(dot);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, dotVerts);
+        }
+    }
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
 // The models' own pass, every display frame one shows, picture or not: a
 // controller moves on its own, and the compositor only moves an image with
 // the head. Queued after the warp, so the picture never waits on it. Both
@@ -610,11 +788,26 @@ void renderControllerModels(XrCtx* ctx) {
     glClearDepthf(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
+    // The ray and the near panels go into this image too where they can, so
+    // the one depth buffer sorts them with the hands: the panels' depth
+    // first, then the models, then the ray and its dot over what is in front
+    // of them (xr_pointer_geom.h). Where they cannot, the quads draw the ray.
+    const PointerScene* scene = &ctx->pointerScene;
+    int pointer = scene->placed && initPointerProgram(ctx);
+    if (pointer) {
+        drawPointerProxies(ctx, scene);
+    }
     if (hands) {
         drawHands(ctx);
     }
     else {
         drawControllers(ctx);
+    }
+    if (pointer) {
+        // The models' attributes past the first two are no use to it
+        glDisableVertexAttribArray(2);
+        glDisableVertexAttribArray(3);
+        drawPointer(ctx, scene);
     }
 
     if (timing) {
@@ -636,6 +829,11 @@ void renderControllerModels(XrCtx* ctx) {
     XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(ctx->modelSwapchain, &release);
     ctx->modelRendered = 1;
+    if (pointer != ctx->modelImagePointer) {
+        LOGI("ray and cursor %s", pointer ? "drawn in the models' layer"
+                                          : "drawn as quads over the models' layer");
+    }
+    ctx->modelImagePointer = pointer;
 }
 
 // The model, a .room file painted from its vertex colours, read off the assets

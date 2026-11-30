@@ -44,6 +44,8 @@ extern const char* const MODEL_VERTEX_SRC;
 extern const char* const MODEL_FRAGMENT_SRC;
 extern const char* const HAND_VERTEX_SRC;
 extern const char* const HAND_FRAGMENT_SRC;
+extern const char* const POINTER_VERTEX_SRC;
+extern const char* const POINTER_FRAGMENT_SRC;
 extern const char* const DANMAKU_VERTEX_SRC;
 extern const char* const DANMAKU_FRAGMENT_SRC;
 extern const char* const DANMAKU_BG_VERTEX_SRC;

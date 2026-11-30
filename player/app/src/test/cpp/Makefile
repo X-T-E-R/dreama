@@ -15,7 +15,7 @@ TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/tes
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
          $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay \
-         $(OUT)/test_immersive $(OUT)/test_hand
+         $(OUT)/test_immersive $(OUT)/test_hand $(OUT)/test_pointer
 
 # The FFmpeg decoder's channel matrix against a real libswresample, where the
 # machine has one (brew install ffmpeg, apt install libswresample-dev)
@@ -173,6 +173,18 @@ $(OUT)/test_hand: test_hand.c check.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/x
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c $(SRC)/xr_hand.c $(SRC)/xr_math.c $(SRC)/xr_roommesh.c \
 		$(SRC)/xr_shaders.c -lm
+
+# The ray and its dot drawn in the controller models' layer: how far the ray
+# runs and how its light falls, where it ends round the viewer, its width far
+# off, the ribbon, the dot, the near panels' cards, which layer draws the
+# pointer, and the pass's shader
+$(OUT)/test_pointer: test_pointer.c check.h $(SRC)/xr_pointer_geom.c $(SRC)/xr_pointer_geom.h \
+                     $(SRC)/xr_palette.c $(SRC)/xr_palette.h $(SRC)/xr_screen_ctrl.c \
+                     $(SRC)/xr_screen_ctrl.h $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
+                     $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_pointer.c $(SRC)/xr_pointer_geom.c $(SRC)/xr_palette.c \
+		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c $(SRC)/xr_shaders.c -lm
 
 # Pictures of the hands in each pose, drawn in software the way the headset
 # draws them, with the bundled controller in hand for the fit. Not a test.

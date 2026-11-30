@@ -1066,6 +1066,63 @@ const char* const HAND_FRAGMENT_SRC =
     "    fragColor = vec4(min(rgb, vec3(1.0)) * a, a);\n"
     "}\n";
 
+// The ray, its dot and the near panels' depth, in the models' own layer
+// (xr_pointer_geom.h). Every vertex is where it is in the room and three more
+// values: where in its shape (across and along the beam, or x and y on a
+// quad) and its light.
+const char* const POINTER_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec3 a_position;\n"
+    "layout(location = 1) in vec3 a_coord;\n"
+    "uniform mat4 u_viewproj;\n"
+    "out vec3 v_coord;\n"
+    "void main() {\n"
+    "    v_coord = a_coord;\n"
+    "    gl_Position = u_viewproj * vec4(a_position, 1.0);\n"
+    "}\n";
+
+// u_shape 0, the beam: the strip of art's gaussian across it (x from -1 to
+// 1), its light along it from the vertices. 1, the dot: the art's solid core,
+// soft edge and darker rim, x and y from -1 to 1. Both premultiplied, as the
+// layer is composed. 2, a panel's depth alone: a rounded rectangle u_rect
+// (half width, half height, corner radius, in metres, x and y the same),
+// nothing written outside it, and only depth inside, the colour masked off.
+const char* const POINTER_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec3 v_coord;\n"
+    "uniform int u_shape;\n"
+    "uniform vec3 u_rect;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    if (u_shape == 2) {\n"
+    "        vec2 q = abs(v_coord.xy) - (u_rect.xy - vec2(u_rect.z));\n"
+    "        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_rect.z;\n"
+    "        if (d > 0.0) {\n"
+    "            discard;\n"
+    "        }\n"
+    "        fragColor = vec4(0.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    float a;\n"
+    "    float shade = 1.0;\n"
+    "    if (u_shape == 1) {\n"
+    "        float r = length(v_coord.xy);\n"
+    "        a = r < 0.45 ? 1.0 : clamp((0.75 - r) / 0.30, 0.0, 1.0);\n"
+    "        shade = r < 0.35 ? 1.0 : 0.25;\n"
+    "    }\n"
+    "    else {\n"
+    "        float t = v_coord.x * 3.2;\n"
+    "        a = exp(-t * t);\n"
+    "    }\n"
+    "    a *= clamp(v_coord.z, 0.0, 1.0);\n"
+    "    if (a < 0.002) {\n"
+    "        discard;\n"
+    "    }\n"
+    "    fragColor = vec4(vec3(a * shade), a);\n"
+    "}\n";
+
 // depth3d G4/G5a: instanced danmaku quad pass into per-eye overlay textures placed at
 // real mid distance d_mid. Coordinates a_rect = (x0, y0, w, h) in top-down normalized
 // [0..1] zone space. Per-eye relative disparity shifts FAR backward and NEAR forward

@@ -924,6 +924,10 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     if (ctx->handProgram != 0) {
         glDeleteProgram(ctx->handProgram);
     }
+    // And the ray's, drawn with them
+    if (ctx->pointerProgram != 0) {
+        glDeleteProgram(ctx->pointerProgram);
+    }
     free(ctx->roomModelVerts);
     free(ctx->roomModelIndices);
     freeComingRoom(ctx);

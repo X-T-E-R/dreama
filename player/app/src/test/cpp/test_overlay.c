@@ -2591,6 +2591,73 @@ static void testKeepSphereAlone(void) {
     CHECK(overlayKeepSphereAlone(frame, 0, 0, 1, keep) == 0);
 }
 
+// The models' layer with the ray drawn into it has a slot of its own: the ray
+// and the cursor go with it, which as quads of their own were never dropped,
+// so it is the very last optional layer a short frame gives up, after the
+// stick badge. The models alone still go where they always did. The probe of
+// the sphere alone leaves it out like everything else outside the sphere.
+static void testModelsCarryingPointerDropLast(void) {
+    enum {
+        I_SPHERE_L = 0, I_SPHERE_R, I_DIM, I_SUBTITLE, I_PALETTE, I_DOCK, I_TOAST, I_MODELS,
+        I_BADGE, I_COUNT
+    };
+    int frame[I_COUNT];
+    frame[I_SPHERE_L] = OVERLAY_SLOT_OTHER;
+    frame[I_SPHERE_R] = OVERLAY_SLOT_OTHER;
+    frame[I_DIM] = OVERLAY_SLOT_IMMERSIVE_DIM;
+    frame[I_SUBTITLE] = OVERLAY_SLOT_SUBTITLE;
+    frame[I_PALETTE] = OVERLAY_SLOT_OTHER;
+    frame[I_DOCK] = OVERLAY_SLOT_OTHER;
+    frame[I_TOAST] = OVERLAY_SLOT_TOAST;
+    frame[I_MODELS] = OVERLAY_SLOT_MODELS_POINTER;
+    frame[I_BADGE] = OVERLAY_SLOT_STICK_BADGE;
+    int keep[I_COUNT];
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT, keep) == I_COUNT);
+    // Toast, dim, subtitle, badge: four short and the models are still up
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 4, keep) == I_COUNT - 4);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_SUBTITLE] == 0
+          && keep[I_BADGE] == 0);
+    CHECK(keep[I_MODELS] == 1);
+    // Five short: the models with the ray, the only optional layer left
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 5, keep) == I_COUNT - 5);
+    CHECK(keep[I_MODELS] == 0);
+    CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1 && keep[I_PALETTE] == 1
+          && keep[I_DOCK] == 1);
+    // One short: the toast, never the models
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
+    CHECK(keep[I_TOAST] == 0 && keep[I_MODELS] == 1 && keep[I_BADGE] == 1);
+
+    // The models without the ray go where they always did: after the dim,
+    // before the subtitle and the badge
+    frame[I_MODELS] = OVERLAY_SLOT_MODELS;
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 3, keep) == I_COUNT - 3);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_MODELS] == 0);
+    CHECK(keep[I_SUBTITLE] == 1 && keep[I_BADGE] == 1);
+
+    // The sphere alone: the models, ray and all, are left out with the rest
+    frame[I_MODELS] = OVERLAY_SLOT_MODELS_POINTER;
+    CHECK(overlayKeepSphereAlone(frame, I_COUNT, I_SPHERE_L, I_SPHERE_R + 1, keep) == 2);
+    CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1);
+    CHECK(keep[I_MODELS] == 0 && keep[I_DIM] == 0 && keep[I_TOAST] == 0 && keep[I_BADGE] == 0);
+
+    // The fullest frame of xr_layers.c's count: the head locked screen tab
+    // with the models carrying the ray and the toast is 19, and sheds the
+    // toast, the hover ring and the cog button to make 16, the models kept
+    int tab[19];
+    for (int i = 0; i < 19; i++) {
+        tab[i] = OVERLAY_SLOT_OTHER;
+    }
+    tab[14] = OVERLAY_SLOT_COG_BUTTON;
+    tab[15] = OVERLAY_SLOT_COG_CLOCK;
+    tab[16] = OVERLAY_SLOT_COG_HOVER;
+    tab[17] = OVERLAY_SLOT_MODELS_POINTER;
+    tab[18] = OVERLAY_SLOT_TOAST;
+    int keep19[19];
+    CHECK(overlayApplyLayerBudget(tab, 19, 16, keep19) == 16);
+    CHECK(keep19[18] == 0 && keep19[16] == 0 && keep19[14] == 0);
+    CHECK(keep19[15] == 1 && keep19[17] == 1);
+}
+
 // Review Round 2 fixes: R2 (exact 16-layer adjusting budget & drop order with stick badge last),
 // R6 (surround radius min 0.8 m), R7 (surround horizontal cos(elev) compensation),
 // and R9 (ABOVE & BELOW strip physical invariance + subtitle bottom-anchored far legibility scaling).
@@ -11916,6 +11983,7 @@ static void testSurroundNearLatchSurvivesARestart(void) {
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
+    testModelsCarryingPointerDropLast();
     testBandLevelAtGazeAndThroughPole();
     testSurroundBandDroppedInFrontOfNearScreen();
     testSurroundNearFallbackReadsWherePutAndIsLatched();

@@ -6168,7 +6168,8 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         OVERLAY_SLOT_DANMAKU_SHADOW,
         OVERLAY_SLOT_DANMAKU,
         OVERLAY_SLOT_SUBTITLE,
-        OVERLAY_SLOT_STICK_BADGE
+        OVERLAY_SLOT_STICK_BADGE,
+        OVERLAY_SLOT_MODELS_POINTER
     };
     const int numStages = (int)(sizeof(DROP_ORDER) / sizeof(DROP_ORDER[0]));
     for (int s = 0; s < numStages && kept > limit; s++) {

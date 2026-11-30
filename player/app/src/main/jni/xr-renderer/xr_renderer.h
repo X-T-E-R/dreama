@@ -59,6 +59,7 @@
 #include "xr_danmaku.h"
 #include "xr_immersive.h"
 #include "xr_hand.h"
+#include "xr_pointer_geom.h"
 
 #define TAG "moonlight-xr"
 
@@ -249,8 +250,8 @@ static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) 
 #define TOAST_DISTANCE_M 0.80f
 #define TOAST_DROP_M 0.14f
 
-// How far the ray runs when it is aimed at nothing at all, in metres
-#define FREE_BEAM_M 4.0f
+// How far the ray runs when it is aimed at nothing at all: FREE_BEAM_M and
+// pointerFreeBeamLengthM (xr_pointer_geom.h)
 
 // How long head aim drops frames after the local space is recentred, past the
 // last frame, however soon the runtime says the change lands
@@ -1878,6 +1879,18 @@ typedef struct XrCtx {
     // Whether this frame draws hands, and each one's pose: the smoothed
     // weights, the bones' skinning matrices and how far it has faded in
     int handsDrawn;
+    // The ray, its dot and the near panels' depth as the frame worked them out
+    // before the models' pass (xr_pointer_geom.h), and what that pass draws
+    // them with, made the first time it does. Its image holds them when
+    // modelImagePointer is set, and the beam and dot quads are then left out;
+    // one failure to make the program and they are quads from then on.
+    PointerScene pointerScene;
+    GLuint pointerProgram;
+    GLint pointerViewProjUniform;
+    GLint pointerShapeUniform;
+    GLint pointerRectUniform;
+    int pointerProgramFailed;
+    int modelImagePointer;
     HandPoseFilter handFilter[HAND_COUNT];
     float handSkin[HAND_COUNT][HAND_BONE_COUNT][16];
     float handAlpha[HAND_COUNT];

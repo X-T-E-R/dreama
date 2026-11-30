@@ -3572,7 +3572,9 @@ static void updateScroll(XrCtx* ctx, InputFrame* f, int hit) {
 // Aimed at nothing at all, so the ray runs off into the room rather than
 // blinking out. A laser that comes and goes is harder to aim than one that
 // always shows where the hand is looking, so the only thing that retires it
-// is the controller being put down.
+// is the controller being put down. Round the viewer it is short and fades
+// out (pointerFreeBeamLengthM): the picture there is no surface, and a ray
+// running on for metres looked as if it landed on one.
 static void beamIntoRoom(XrCtx* ctx, InputFrame* f) {
     if (!ctx->beamVisible && ctx->pointerAwake && f->headValid && !ctx->beamGaze) {
         int free = f->hand;
@@ -3585,11 +3587,13 @@ static void beamIntoRoom(XrCtx* ctx, InputFrame* f) {
         if (free >= 0) {
             Vec3 forward = { 0.0f, 0.0f, -1.0f };
             Vec3 d = quatRotate(f->aimPoses[free].orientation, forward);
+            float reach = pointerFreeBeamLengthM(ctx->localMedia && immersiveActive(ctx));
             ctx->beamStart = f->aimPoses[free].position;
-            ctx->beamEnd.x = ctx->beamStart.x + d.x * FREE_BEAM_M;
-            ctx->beamEnd.y = ctx->beamStart.y + d.y * FREE_BEAM_M;
-            ctx->beamEnd.z = ctx->beamStart.z + d.z * FREE_BEAM_M;
+            ctx->beamEnd.x = ctx->beamStart.x + d.x * reach;
+            ctx->beamEnd.y = ctx->beamStart.y + d.y * reach;
+            ctx->beamEnd.z = ctx->beamStart.z + d.z * reach;
             ctx->beamVisible = 1;
+            ctx->beamDotOnly = 0;
             // No target, so no cursor. The dot is what says a click would
             // land somewhere.
             ctx->beamFree = 1;
@@ -5646,6 +5650,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         beamToFurniture(ctx, &f);
     }
     sendPointer(ctx, &f, hit);
+    // Round the viewer the picture's panel is only where the subtitles hang,
+    // and not drawn: a ray ended on it ran 8 m out to a dot on nothing. Java
+    // still has the point; the ray runs free as aimed at nothing, unless the
+    // bar is on that panel (no dock could be made).
+    if (hit && ctx->beamVisible
+            && !pointerEndsOnPanel(ctx->localMedia && immersiveActive(ctx),
+                                   immersiveTransportShown(ctx))) {
+        ctx->beamVisible = 0;
+        ctx->beamDotOnly = 0;
+    }
     // C5: While adjusting screen distance/size with controller, keep the laser ray visibly
     // ending on the screen at its live distance (re-projected against the updated screenPose),
     // where the ray meets the screen: pointing off it, at its nearest edge; pointing away from
