@@ -403,7 +403,10 @@
 // the same state (overlaySurroundNearSave; NEAR_VALUES in all)
 #define IN_POSE_NEAR (IN_POSE_FACE_REF + FACE_REF_VALUES)
 #define NEAR_VALUES 2
-#define IN_SLOTS    (IN_POSE_NEAR + NEAR_VALUES)
+// With a VR180/360 picture round the viewer and nothing up over it, the ray is not drawn and
+// a trigger or pinch asks for the bar instead of pointing (1 the frame it is pressed)
+#define IN_LOCAL_SUMMON (IN_POSE_NEAR + NEAR_VALUES)
+#define IN_SLOTS    (IN_LOCAL_SUMMON + 1)
 
 #define STICK_BADGE_TEX_SIZE 256
 #define STICK_BADGE_LIMIT_FAR 1

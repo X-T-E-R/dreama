@@ -92,8 +92,20 @@ float immersiveRecentredYaw(float headYaw, float spaceYaw);
 
 // The panel nobody sees that the subtitles, the bar and the pointer go
 // against with the picture round the viewer: always this far, and this wide
-// as an angle from there, whatever the screen is set to (巨幕, a room)
-#define IMMERSIVE_PANEL_DIST_M 2.5f
+// as an angle from there, whatever the screen is set to (巨幕, a room).
+//
+// Far, because the picture is at infinity: watching it the eyes are all but
+// parallel, and anything near makes them converge to read it and diverge
+// again after. At 2.5 m that was 1.44 degrees of vergence (0.4 dioptres) to
+// put on and take off at every glance; at 8 m it is 0.45 (0.125 D), inside
+// the 15 to 30 arcminutes of fusion slack, and no nearer than the lenses' own
+// focus either way. Not farther: past about 10 m the gain is a few
+// hundredths of a degree, while the ray from the hand gets long and its end
+// harder to hold still. The width keeps the same 50 degrees, so everything on
+// it is as big to the eye as it was (the bar's texture is about 32 texels a
+// degree, the subtitles' about 29, both over the display's 20 or so pixels a
+// degree).
+#define IMMERSIVE_PANEL_DIST_M 8.0f
 #define IMMERSIVE_PANEL_FOV_DEG 50.0f
 
 // Its width in metres
@@ -103,6 +115,97 @@ float immersivePanelWidthM(void);
 // picture was centred) toward heading yaw, its face turned back to the anchor.
 // pos is x, y, z and quat x, y, z, w.
 void immersivePanelPlace(float yaw, const float anchor[3], float pos[3], float quat[4]);
+
+// What hangs off the head round the viewer (the notices and the readouts)
+// goes as far as the panel, at the size to the eye it has at its own
+// distance: a thing baseWidthM wide at baseDistM, out at the panel
+float immersiveHeadUiWidthM(float baseWidthM, float baseDistM);
+
+// Whether something is up for the viewer to point at round the viewer, which
+// the ray and the dim follow. The ray (and its dot) is drawn only then, so a
+// hand moving in the lap never puts a line across the picture: the bar (its
+// error card too), an open panel, a grab, or the palette in use, which is
+// the palette pinned, pointed at, dragged, raised by a hand, or looked at (in
+// from ENTER degrees off the gaze, out past EXIT, so a look on the edge of it
+// does not flicker the ray).
+#define IMMERSIVE_PALETTE_LOOK_ENTER_DEG 30.0f
+#define IMMERSIVE_PALETTE_LOOK_EXIT_DEG 40.0f
+
+typedef struct {
+    int transportShown;
+    int modalOpen;
+    int grabbing;
+    int paletteShown;
+    int palettePinned;
+    int paletteHovered;
+    int paletteDragging;
+    int paletteHandMode;
+    // Between the head's forward and the palette, negative when not known
+    float paletteGazeDeg;
+} ImmersiveUiIn;
+
+typedef struct {
+    int lookingAtPalette;
+} ImmersiveUiState;
+
+void immersiveUiReset(ImmersiveUiState* st);
+
+// One input frame: 1 when something is up to point at
+int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in);
+
+// With nothing up, a press of the trigger (or a pinch) is not a click on the
+// picture: it brings the controls up, and with them the ray. 1 when this
+// frame's press does that, which the caller then swallows.
+int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed);
+
+// The dim over the picture while something is up over it, so what is read is
+// the brightest thing in view and the picture behind it quieter to look
+// through. One level from 0 (none) to 1 (full), taken off the picture's light
+// as 1 - DEPTH x level: at full the picture keeps 40 % of its light, about
+// two thirds of its brightness to the eye. A notice alone dims it half as
+// much; the bar, a panel or the palette in use dim it fully. It comes on over
+// RISE_NS and goes over FALL_NS, a little slower, so it lifts rather than
+// snaps. The depth is the dimmer art's alpha (DIMMER_ALPHA_BYTE), which the
+// compositor's sphere is dimmed with.
+#define IMMERSIVE_DIM_ALPHA_BYTE 153
+#define IMMERSIVE_DIM_DEPTH ((float)IMMERSIVE_DIM_ALPHA_BYTE / 255.0f)
+#define IMMERSIVE_DIM_UI 1.0f
+#define IMMERSIVE_DIM_NOTICE 0.5f
+#define IMMERSIVE_DIM_RISE_NS 200000000LL
+#define IMMERSIVE_DIM_FALL_NS 400000000LL
+// Where the runtime cannot scale a layer's colour the dim quad is all or
+// nothing: on from this level, so a notice alone never dims there
+#define IMMERSIVE_DIM_CUT_MIN 0.75f
+// The quad that dims the compositor's sphere hangs off the head as far as the
+// panel, so nothing about it is near, and reaches this far either side of the
+// gaze, past the edge of the view
+#define IMMERSIVE_DIM_QUAD_DIST_M IMMERSIVE_PANEL_DIST_M
+#define IMMERSIVE_DIM_QUAD_HALF_DEG 75.0f
+// The gamma our own pass's encoded values are taken at
+#define IMMERSIVE_DIM_GAMMA 2.2f
+
+// The level to head for: full with something up, half for a notice alone
+float immersiveDimTarget(int uiShown, int noticeShown);
+
+// The level dtNs later, heading for target at the rise or the fall rate
+float immersiveDimStep(float level, float target, int64_t dtNs);
+
+// The picture's light kept at a level, as a linear multiplier
+float immersiveDimBrightness(float level);
+
+// The same for our own pass, which writes encoded values into an sRGB image
+// the compositor decodes: the multiplier on the encoded value whose decoded
+// light is the dim quad's over the compositor's sphere, so the two ways up
+// dim alike
+float immersiveDimEncodedScale(float level);
+
+// The dim quad's colour scale at a level: the level itself where the runtime
+// scales colour, else 1 (the whole of the art) from CUT_MIN up and 0 (no
+// quad) under it
+float immersiveDimQuadScale(float level, int colorScaleSupported);
+
+// The dim quad's side, square, at its distance
+float immersiveDimQuadSizeM(void);
 
 // A new file's picture is held back until Java knows its shape (whether it
 // goes round the viewer, which only its tracks may say), so a round picture

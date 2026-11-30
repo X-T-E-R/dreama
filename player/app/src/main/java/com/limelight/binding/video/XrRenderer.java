@@ -481,6 +481,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrLocalBack(int action) { }
         default void onVrLocalToggleDanmaku() { }
         default void onVrLocalTogglePalette() { }
+        // A VR180/360 picture is round the viewer with nothing up over it, so the ray was not
+        // drawn, and a trigger or pinch asked for the controls instead of landing on the picture
+        default void onVrLocalSummonControls() { }
         default void onVrScreenAdjustChanged(boolean active) { }
         // Local-playback VR Quick Palette frame state & events (G2)
         default void onVrPaletteFrame(boolean open, boolean pinned, boolean handTrackingMode,
@@ -3355,6 +3358,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
                 if (inputState[IN_LOCAL_MENU] != 0.0f) {
                     inputListener.onVrLocalTogglePalette();
+                }
+                if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
+                    inputListener.onVrLocalSummonControls();
                 }
                 if (adjustSavedThisFrame()) {
                     // Ahead of the palette input from the same frame: a palette press that

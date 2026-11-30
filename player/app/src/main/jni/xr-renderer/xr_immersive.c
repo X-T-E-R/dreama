@@ -601,7 +601,10 @@ static const char* const IMMERSIVE_VERTEX_SRC =
 // across the pixel's footprint stand in for them. The seam at the back of a
 // 360, where u wraps from 1 to 0, is kept out of the footprint by measuring u
 // both ways round and taking the smaller. Colour as the flat picture's: the
-// frame's own gamma encoded values, graded the same, written as they are.
+// frame's own gamma encoded values, graded the same, written as they are,
+// times the dim while something is up over the picture (u_dim, already
+// encoded by immersiveDimEncodedScale, so the light it leaves is the same as
+// the dim quad leaves over the compositor's sphere).
 static const char* const IMMERSIVE_FRAGMENT_SRC =
     "#version 300 es\n"
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
@@ -616,6 +619,9 @@ static const char* const IMMERSIVE_FRAGMENT_SRC =
     "uniform vec2 u_eyeTexels;\n"
     "uniform float u_halfSpan;\n"
     "uniform float u_wrap;\n"
+    // The dim while something is up over the picture, on the encoded value
+    // (immersiveDimEncodedScale), 1 for none
+    "uniform float u_dim;\n"
     GRADE_GLSL
     "out vec4 fragColor;\n"
     "const float PI = 3.14159265358979;\n"
@@ -663,7 +669,7 @@ static const char* const IMMERSIVE_FRAGMENT_SRC =
     "    if (u_wrap < 0.5) {\n"
     "        c *= clamp((u_halfSpan - abs(lon)) / max(lonW, 1e-6) + 0.5, 0.0, 1.0);\n"
     "    }\n"
-    "    fragColor = vec4(c, 1.0);\n"
+    "    fragColor = vec4(c * u_dim, 1.0);\n"
     "}\n";
 
 static GLuint linkImmersiveProgram(void) {
@@ -723,8 +729,10 @@ static int initMesh(XrCtx* ctx) {
         im->meshWrap = glGetUniformLocation(p, "u_wrap");
         im->meshGradeOn = glGetUniformLocation(p, "u_gradeOn");
         im->meshGrade = glGetUniformLocation(p, "u_grade");
+        im->meshDim = glGetUniformLocation(p, "u_dim");
         glUseProgram(p);
         glUniform1i(glGetUniformLocation(p, "u_texture"), 0);
+        glUniform1f(im->meshDim, 1.0f);
         glUseProgram(0);
     }
     if (im->fbo == 0) {
@@ -853,6 +861,10 @@ int immersiveRender(XrCtx* ctx, const float* texMatrix, int eyeSwap) {
     glUniform1f(im->meshHalfSpan, immersiveHalfSpan(im->projection));
     glUniform1f(im->meshWrap, im->projection == IMMERSIVE_PROJ_360 ? 1.0f : 0.0f);
     setGradeUniforms(ctx, im->meshGradeOn, im->meshGrade, ctx->gradeOn);
+    // Dimmed here rather than by a quad over it: the same light as the quad
+    // gives the compositor's sphere, faded smoothly whatever the runtime
+    // offers, at no layer's cost
+    glUniform1f(im->meshDim, immersiveDimEncodedScale(im->dimLevel));
 
     // The decoded frame's own size, which the half texel hold and the
     // footprint are measured in

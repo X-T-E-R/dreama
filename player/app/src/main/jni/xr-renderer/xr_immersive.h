@@ -127,6 +127,19 @@ typedef struct {
     GLint meshWrap;
     GLint meshGradeOn;
     GLint meshGrade;
+    GLint meshDim;
+
+    // Whether something is up to point at (immersiveUiStep), which the ray
+    // is drawn for and a press with nothing up brings, worked out in the
+    // input pass; and the dim over the picture it and the notices bring,
+    // stepped as the frame is put together, which our own pass draws with
+    // and the dim quad over the compositor's sphere is faded by
+    ImmersiveUiState ui;
+    int uiShown;
+    int uiShownSaid;
+    float dimLevel;
+    int64_t dimLastNs;
+    int dimSaid;
 
     // Said once a session
     int saidPath;

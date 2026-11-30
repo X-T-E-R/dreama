@@ -1794,8 +1794,10 @@ public class LocalPlayerXR extends Activity
     }
 
     /**
-     * Once a video, as it is ready: says 自动 put it round the viewer, and how to bring its middle
-     * to the front. True while the picture is round, so the screen's own hint stays back.
+     * As a video is ready: says 自动 put it round the viewer, and how to bring its middle to the
+     * front, the first time a run of the app does that with each projection
+     * ({@link ImmersiveNoticePolicy}). True while the picture is round, so the screen's own hint
+     * stays back.
      */
     private boolean showImmersiveNotice(XrRenderer r) {
         StereoSourceFormat f = activeSourceFormatUi;
@@ -1804,9 +1806,13 @@ public class LocalPlayerXR extends Activity
         }
         if (immersiveNoticePending && savedVideoSourceOverride == null && r != null) {
             immersiveNoticePending = false;
-            r.showNotice(getString(f == StereoSourceFormat.VR360
-                            ? R.string.imm_notice_title_360 : R.string.imm_notice_title_180),
-                    getString(R.string.imm_notice_sub));
+            if (ImmersiveNoticePolicy.PROCESS.take(f)) {
+                r.showNotice(getString(f == StereoSourceFormat.VR360
+                                ? R.string.imm_notice_title_360 : R.string.imm_notice_title_180),
+                        getString(R.string.imm_notice_sub));
+            } else {
+                LimeLog.info("depth3d: immersive notice already said this run for " + f);
+            }
         }
         return true;
     }
@@ -2463,6 +2469,19 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrExit() {
         main.post(this::finish);
+    }
+
+    // A trigger or pinch with a round picture and nothing up over it: the bar comes up for its
+    // linger, as a move of the pointer would bring it over a flat screen, and the ray with it
+    @Override
+    public void onVrLocalSummonControls() {
+        main.post(() -> {
+            if (player == null) {
+                return;
+            }
+            pointerMovedMs = System.currentTimeMillis();
+            tickBar();
+        });
     }
 
     @Override

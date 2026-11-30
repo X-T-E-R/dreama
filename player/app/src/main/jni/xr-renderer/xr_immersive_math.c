@@ -178,6 +178,104 @@ void immersivePanelPlace(float yaw, const float anchor[3], float pos[3], float q
     immersiveYawQuat(yaw, quat);
 }
 
+float immersiveHeadUiWidthM(float baseWidthM, float baseDistM) {
+    if (!(baseDistM > 0.0f)) {
+        return baseWidthM;
+    }
+    return baseWidthM * (IMMERSIVE_PANEL_DIST_M / baseDistM);
+}
+
+void immersiveUiReset(ImmersiveUiState* st) {
+    st->lookingAtPalette = 0;
+}
+
+int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in) {
+    // The look only counts while there is a palette to look at, and starts
+    // over each time it shows
+    if (!in->paletteShown || in->paletteGazeDeg < 0.0f) {
+        st->lookingAtPalette = 0;
+    }
+    else if (st->lookingAtPalette) {
+        st->lookingAtPalette = in->paletteGazeDeg <= IMMERSIVE_PALETTE_LOOK_EXIT_DEG;
+    }
+    else {
+        st->lookingAtPalette = in->paletteGazeDeg <= IMMERSIVE_PALETTE_LOOK_ENTER_DEG;
+    }
+    // A drag carries on wherever the palette has got to; the rest need it shown
+    int paletteInUse = in->paletteDragging
+            || (in->paletteShown && (in->palettePinned || in->paletteHovered
+                                     || in->paletteHandMode || st->lookingAtPalette));
+    return (in->transportShown || in->modalOpen || in->grabbing || paletteInUse) ? 1 : 0;
+}
+
+int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed) {
+    return (!uiShown && pressEdge && !pressSwallowed) ? 1 : 0;
+}
+
+float immersiveDimTarget(int uiShown, int noticeShown) {
+    if (uiShown) {
+        return IMMERSIVE_DIM_UI;
+    }
+    return noticeShown ? IMMERSIVE_DIM_NOTICE : 0.0f;
+}
+
+float immersiveDimStep(float level, float target, int64_t dtNs) {
+    if (!(level >= 0.0f)) {
+        level = 0.0f;
+    }
+    if (level > 1.0f) {
+        level = 1.0f;
+    }
+    if (target < 0.0f) {
+        target = 0.0f;
+    }
+    if (target > 1.0f) {
+        target = 1.0f;
+    }
+    if (dtNs <= 0) {
+        return level;
+    }
+    // Full scale in the rise or the fall time, whichever way it is going
+    if (target > level) {
+        float step = (float)dtNs / (float)IMMERSIVE_DIM_RISE_NS;
+        return level + step >= target ? target : level + step;
+    }
+    float step = (float)dtNs / (float)IMMERSIVE_DIM_FALL_NS;
+    return level - step <= target ? target : level - step;
+}
+
+float immersiveDimBrightness(float level) {
+    if (!(level > 0.0f)) {
+        return 1.0f;
+    }
+    if (level > 1.0f) {
+        level = 1.0f;
+    }
+    return 1.0f - IMMERSIVE_DIM_DEPTH * level;
+}
+
+float immersiveDimEncodedScale(float level) {
+    return powf(immersiveDimBrightness(level), 1.0f / IMMERSIVE_DIM_GAMMA);
+}
+
+float immersiveDimQuadScale(float level, int colorScaleSupported) {
+    if (!(level > 0.0f)) {
+        return 0.0f;
+    }
+    if (level > 1.0f) {
+        level = 1.0f;
+    }
+    if (colorScaleSupported) {
+        return level;
+    }
+    return level >= IMMERSIVE_DIM_CUT_MIN ? 1.0f : 0.0f;
+}
+
+float immersiveDimQuadSizeM(void) {
+    return 2.0f * IMMERSIVE_DIM_QUAD_DIST_M
+            * tanf(IMMERSIVE_DIM_QUAD_HALF_DEG * (IMM_PI / 180.0f));
+}
+
 int pictureHoldStep(PictureHold* h, int held, int newFrame, int64_t nowNs) {
     if (!held) {
         h->sawFrame = 0;
