@@ -1916,7 +1916,7 @@ static void testS9NearBeamOrientationIndependent(void) {
 }
 
 // H2: Parameterized mount pose (identity default, tilt=90 upright, tilt=0 flat, size_scale & x_cm)
-// and debug.dreama.palette.mount string parsing / clamping (valid, partial, garbage).
+// and debug.dreama.palette.gripmount string parsing / clamping (valid, partial, garbage).
 static void testMountParamsGeometryParsingAndClamping(void) {
     XrPosef idGrip = identityPose(0.0f, 0.0f, 0.0f);
     Vec3 xLocal = { 1.0f, 0.0f, 0.0f };
@@ -3610,6 +3610,73 @@ static void testPaletteHoldPosePredicateAndDockPoke(void) {
     CHECK(palettePokeStep(&st, pal, hoverDock, 1, 0xF, 0, 0, MS(2050), &hit, &pressEdge, &releaseEdge) == 0);
 }
 
+// L1: grip->aim fallback must not jump the card when a runtime grip-in-aim offset
+// has been observed, and must land on a comfortable aim-space viewing plane when
+// grip has never been valid yet.
+static void testGripToAimFallbackContinuity(void) {
+    Vec3 xAxis = { 1.0f, 0.0f, 0.0f };
+    Vec3 yAxis = { 0.0f, 1.0f, 0.0f };
+    Vec3 zAxis = { 0.0f, 0.0f, 1.0f };
+
+    // 1. Simulate a controller with a non-trivial aim->grip offset (e.g. PICO 4),
+    //    observed once on frame A, then grip drops out on frame B after hand moves/rotates.
+    XrPosef trueGripInAim = identityPose(0.008f, -0.024f, 0.045f);
+    trueGripInAim.orientation = quatNorm(quatMul(
+            axisAngleQuat(xAxis, -26.0f * (float)M_PI / 180.0f),
+            axisAngleQuat(yAxis, 5.0f * (float)M_PI / 180.0f)));
+
+    // Frame A: both aim and grip valid -> cache lastGripInAim = poseInFrame(aimA, gripA)
+    XrPosef aimA = identityPose(-0.20f, 1.18f, -0.40f);
+    aimA.orientation = quatNorm(quatMul(
+            axisAngleQuat(yAxis, 0.35f),
+            axisAngleQuat(xAxis, -0.20f)));
+    XrPosef gripA = paletteResolveGripFallbackFromAim(aimA, &trueGripInAim, 1);
+    XrPosef cached = poseInFrame(aimA, gripA);
+
+    // Frame B: hand moves & rotates freely; grip drops out -> reconstruct from aimB + cached
+    XrPosef aimB = identityPose(-0.14f, 1.29f, -0.34f);
+    aimB.orientation = quatNorm(quatMul(
+            axisAngleQuat(zAxis, -0.25f),
+            quatMul(axisAngleQuat(yAxis, -0.40f), axisAngleQuat(xAxis, 0.30f))));
+    XrPosef expectedGripB = paletteResolveGripFallbackFromAim(aimB, &trueGripInAim, 1);
+    XrPosef fallbackGripB = paletteResolveGripFallbackFromAim(aimB, &cached, 1);
+
+    for (int onRightHand = 0; onRightHand <= 1; onRightHand++) {
+        XrPosef palExpected = paletteComputeHandBasePose(expectedGripB, onRightHand, 0);
+        XrPosef palFallback = paletteComputeHandBasePose(fallbackGripB, onRightHand, 0);
+        // Zero-jump continuity: exact match in position (< 0.01 mm) and orientation
+        CHECK_NEAR(palFallback.position.x, palExpected.position.x, 1e-5f);
+        CHECK_NEAR(palFallback.position.y, palExpected.position.y, 1e-5f);
+        CHECK_NEAR(palFallback.position.z, palExpected.position.z, 1e-5f);
+        Vec3 nExp = quatRotate(palExpected.orientation, zAxis);
+        Vec3 nFb  = quatRotate(palFallback.orientation, zAxis);
+        CHECK(vecDot(nExp, nFb) > 0.999999f);
+    }
+
+    // 2. Cold start (grip never valid yet: hasCachedGripInAim == 0):
+    //    Applies built-in aim->grip fallback so card sits comfortably beside aim at ~20-deg tilt
+    //    facing the viewer rather than pitching steeply onto the raw aim frame.
+    XrPosef idAim = identityPose(-0.17f, 1.24f, -0.38f);
+    XrPosef coldGrip = paletteResolveGripFallbackFromAim(idAim, NULL, 0);
+    XrPosef palCold = paletteComputeHandBasePose(coldGrip, 0, 0);
+    Vec3 nCold = quatRotate(palCold.orientation, zAxis);
+    float expectedTiltRad = 20.0f * (float)M_PI / 180.0f;
+    CHECK_NEAR(nCold.x, 0.0f, 1e-4f);
+    CHECK_NEAR(nCold.y, cosf(expectedTiltRad), 1e-4f);
+    CHECK_NEAR(nCold.z, sinf(expectedTiltRad), 1e-4f);
+    // Lateral offset stays cleanly outside the controller on the left hand (+14.8 cm)
+    CHECK_NEAR(palCold.position.x - idAim.position.x,
+               PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT * 0.01f, 1e-4f);
+    // Front face clearly visible from head at natural chest height (both level and +10 deg held)
+    Vec3 head = { 0.0f, 1.55f, 0.0f };
+    CHECK(paletteNormalAngleDeg(palCold, head) < PALETTE_CULL_ANGLE_DEG);
+    XrPosef heldAim = idAim;
+    heldAim.orientation = axisAngleQuat(xAxis, 10.0f * (float)M_PI / 180.0f);
+    XrPosef palColdHeld = paletteComputeHandBasePose(
+            paletteResolveGripFallbackFromAim(heldAim, NULL, 0), 0, 0);
+    CHECK(paletteNormalAngleDeg(palColdHeld, head) < PALETTE_RAISE_NORM_ENTER_DEG);
+}
+
 int main(void) {
     testPaletteStaysInFrontOfNearScreen();
     testPaletteFarPin();
@@ -3647,5 +3714,6 @@ int main(void) {
     testDockPressScrubAndTap();
     testPaletteClearedOfHandAndControllerSweptVolumes();
     testPaletteHoldPosePredicateAndDockPoke();
+    testGripToAimFallbackContinuity();
     return checksDone("xr_palette");
 }

@@ -719,6 +719,38 @@ void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim
     out->gripZInAim = quatRotate(q, ez);
 }
 
+// Built-in default aim -> grip transform when grip has never been valid in this
+// session yet: places the 42-deg grip mount near the ~20-deg aim viewing angle
+// (rotX(-22 deg) * rotX(42-90 deg) = rotX(-70 deg)) and shifts bottom edge to
+// the comfortable aim-space offset (~y=+3.0 cm, z=+1.7 cm, x=+-14.8 cm).
+#define PALETTE_AIM_FALLBACK_PITCH_DEG (-22.0f)
+#define PALETTE_AIM_FALLBACK_POS_Y_M   0.020f
+#define PALETTE_AIM_FALLBACK_POS_Z_M   0.020f
+
+XrPosef paletteResolveGripFallbackFromAim(XrPosef aimPose, const XrPosef* cachedGripInAim,
+                                          int hasCachedGripInAim) {
+    XrPosef rel;
+    if (hasCachedGripInAim && cachedGripInAim != NULL) {
+        rel = *cachedGripInAim;
+    }
+    else {
+        Vec3 localX = { 1.0f, 0.0f, 0.0f };
+        rel.orientation = axisAngleQuat(localX, degToRad(PALETTE_AIM_FALLBACK_PITCH_DEG));
+        rel.position.x = 0.0f;
+        rel.position.y = PALETTE_AIM_FALLBACK_POS_Y_M;
+        rel.position.z = PALETTE_AIM_FALLBACK_POS_Z_M;
+    }
+    XrPosef out;
+    out.orientation = quatNorm(quatMul(aimPose.orientation, rel.orientation));
+    Vec3 off = quatRotate(aimPose.orientation, (Vec3){
+        rel.position.x, rel.position.y, rel.position.z
+    });
+    out.position.x = aimPose.position.x + off.x;
+    out.position.y = aimPose.position.y + off.y;
+    out.position.z = aimPose.position.z + off.z;
+    return out;
+}
+
 // First-principles derivation of controller hand-mount pose in controller GRIP space:
 //
 // 1. Controller GRIP pose axes (/user/hand/{left,right}/input/grip/pose), matching
@@ -749,10 +781,11 @@ void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim
 //
 // 4. Position (bottom edge anchored beside/in front of grip, size W x H = 20 x 15 cm):
 //    - bottom_grip = (onRightHand ? -x : +x, bottomY, bottomZ)
-//      Default (left hand): (+0.1480, +0.0020, -0.0010) m -> nearest edge at x = +4.8 cm,
-//      clearing controller.room (>= 22.3 mm) and all non-hold hand poses (>= 15.8 mm) by
-//      at least PALETTE_HAND_CLEARANCE_M (1.5 cm), while letting the hold pose pinch the
-//      lower inner corner cleanly (thumb on front, index and middle behind).
+//      Default (left hand): (+0.1480, +0.0100, +0.0010) m -> nearest edge at x = +4.8 cm,
+//      clearing controller.room (>= 22.3 mm), all non-hold hand poses & steer extremes
+//      (>= 15.8 mm AABB) and all pairwise pose transitions (>= 16.2 mm exact) by at least
+//      PALETTE_HAND_CLEARANCE_M (1.5 cm), while letting the hold pose pinch the lower
+//      inner corner cleanly (thumb on front, index and middle behind).
 //    - With H = PALETTE_H_M * sizeScale (0.15 m at scale 1.0, H/2 = 0.075 m):
 //      centre_grip = bottom_grip + (H/2) * u_grip
 //

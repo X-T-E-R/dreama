@@ -119,7 +119,7 @@ typedef struct {
     XrCompositionLayerQuad transport;
     XrCompositionLayerCylinderKHR transportCylinder;
     XrCompositionLayerQuad palette;
-    // The transport's dock over the palette's top edge round the viewer
+    // The transport's dock over the palette's top edge (flat and immersive local playback)
     XrCompositionLayerQuad dock;
     XrCompositionLayerQuad stickBadge;
     XrCompositionLayerQuad handle;

@@ -42,7 +42,7 @@
 #define PALETTE_MOUNT_TILT_DEG_DEFAULT      42.0f
 #define PALETTE_MOUNT_SCALE_DEFAULT         1.0f
 
-// Clamping bounds for live mount tuning (debug.dreama.palette.mount)
+// Clamping bounds for live mount tuning (debug.dreama.palette.gripmount)
 #define PALETTE_MOUNT_X_CM_MIN             -25.0f
 #define PALETTE_MOUNT_X_CM_MAX              25.0f
 #define PALETTE_MOUNT_Y_CM_MIN             -5.0f
@@ -212,13 +212,14 @@ typedef struct {
     int modeLogged[2];
 } PaletteTrackingLatch;
 
-// Controller hand-mount tuning parameters in AIM space (default in release, live-tunable in debug).
+// Controller hand-mount tuning parameters in controller GRIP space (default in
+// release, live-tunable in debug via debug.dreama.palette.gripmount).
 typedef struct {
-    float bottomYCm; // aim +Y of bottom edge centre, cm [-5..30], default 3.0
-    float bottomZCm; // aim +Z of bottom edge centre, cm [-30..15] (negative = forward), default +2.0
-    float tiltDeg;   // normal tilt from aim +Y toward +Z, deg [-30..120] (0=flat, 90=upright), default 20
+    float bottomYCm; // grip +Y of bottom edge centre, cm [-5..30], default 1.0
+    float bottomZCm; // grip +Z of bottom edge centre, cm [-30..15] (negative = forward), default +0.1
+    float tiltDeg;   // normal tilt from grip +Y toward +Z, deg [-30..120] (0=flat, 90=upright), default 42
     float sizeScale; // uniform panel size multiplier [0.5..1.5], default 1.0
-    float xCm;       // lateral offset of bottom edge centre, cm [-10..10] (mirrored on right hand), default 0
+    float xCm;       // lateral offset of bottom edge centre, cm [-25..25] (mirrored on right hand), default 14.8
 } PaletteMountParams;
 
 // Diagnostic relative transform aim -> grip (logged as "depth3d: grip-in-aim")
@@ -491,6 +492,13 @@ void paletteSetMountParams(PaletteState* st, PaletteMountParams params);
 float paletteWidthM(const PaletteState* st);
 float paletteHeightM(const PaletteState* st);
 void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim* out);
+// Reconstructs a controller GRIP pose when grip drops out and only AIM is valid:
+// composes aimPose * cachedGripInAim for exact zero-jump continuity when a runtime
+// grip-in-aim offset has been seen for this hand, or applies a built-in default
+// aim->grip offset (landing near the ~20-deg aim viewing angle) when grip has never
+// been valid yet.
+XrPosef paletteResolveGripFallbackFromAim(XrPosef aimPose, const XrPosef* cachedGripInAim,
+                                          int hasCachedGripInAim);
 
 // Pure spatial pose calculators
 // Single parameterized hand/palm mount pose function (NULL params = built-in defaults)
